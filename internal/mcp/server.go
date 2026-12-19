@@ -93,7 +93,7 @@ func (s *Server) handleRequest(ctx context.Context, req rpcRequest) rpcResponse 
 				"protocolVersion": ProtocolVersion,
 				"serverInfo": map[string]any{
 					"name":    "seigo",
-					"version": "0.2.0-alpha.1",
+					"version": "0.3.0",
 				},
 				"capabilities": map[string]any{
 					"tools": map[string]any{},

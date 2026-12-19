@@ -11,7 +11,7 @@ Seigo derives a deterministic SHA-256 operation identity, refuses blind replay o
 On macOS or Linux with Go 1.26 or newer, run these commands in an empty directory.
 
 ```bash
-go install github.com/sheringfords/seigo/cmd/seigo@v0.2.0-alpha.1
+go install github.com/sheringfords/seigo/cmd/seigo@v0.3.0
 seigo init
 seigo run example.record --key example:42
 seigo run example.record --key example:42

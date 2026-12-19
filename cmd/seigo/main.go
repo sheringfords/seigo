@@ -19,7 +19,7 @@ import (
 	"github.com/sheringfords/seigo/internal/store"
 )
 
-const version = "0.2.0-alpha.1"
+const version = "0.3.0"
 
 type inputList []string
 
