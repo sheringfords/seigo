@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/sheringfords/seigo/internal/alert"
 	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/identity"
 	"github.com/sheringfords/seigo/internal/proof"
@@ -64,6 +65,7 @@ type Engine struct {
 	Identity *proof.Identity
 	WorkDir  string
 	Drivers  map[string]reconcile.Driver
+	Notifier *alert.Notifier
 
 	activeMu sync.Mutex
 	active   map[string]struct{}
@@ -353,6 +355,16 @@ func (e *Engine) handleExistingRun(
 		drv, drvErr := e.driverForAction(actionName, act)
 		if drvErr == nil && drv != nil {
 			return e.handleUncertainWithDriver(ctx, existing, drv, act, renderedCmd, renderedVerify, actor)
+		}
+		if e.Notifier != nil {
+			e.Notifier.Emit(alert.Payload{
+				Event:          "blocked_blind_replay",
+				RunID:          existing.ID,
+				ActionName:     existing.ActionName,
+				IdempotencyKey: existing.IdempotencyKey,
+				State:          existing.State,
+				Detail:         existing.ErrorSummary,
+			})
 		}
 		return &RunResult{
 			Run:                existing,
@@ -704,6 +716,16 @@ func (e *Engine) dispatchClaimed(
 			},
 		}); err != nil {
 			return nil, fmt.Errorf("record uncertain event: %w", err)
+		}
+		if e.Notifier != nil {
+			e.Notifier.Emit(alert.Payload{
+				Event:          "uncertain",
+				RunID:          run.ID,
+				ActionName:     run.ActionName,
+				IdempotencyKey: run.IdempotencyKey,
+				State:          run.State,
+				Detail:         targetSummary,
+			})
 		}
 		return &RunResult{Run: run}, nil
 	}

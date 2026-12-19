@@ -7,10 +7,13 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
+	"github.com/sheringfords/seigo/internal/alert"
 	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/engine"
 	"github.com/sheringfords/seigo/internal/mcp"
@@ -20,6 +23,11 @@ import (
 )
 
 const version = "0.3.0"
+
+var (
+	globalStateDir   string
+	globalWebhookURL string
+)
 
 type inputList []string
 
@@ -34,6 +42,9 @@ func main() {
 }
 
 func runCLI(args []string) int {
+	globalStateDir = ""
+	globalWebhookURL = ""
+	args = parseLeadingGlobalFlags(args)
 	if len(args) == 0 {
 		printUsage()
 		return 2
@@ -64,6 +75,12 @@ func runCLI(args []string) int {
 		return cmdMCP(args[1:])
 	case "proxy":
 		return cmdProxy(args[1:])
+	case "watch":
+		return cmdWatch(args[1:])
+	case "doctor":
+		return cmdDoctor(args[1:])
+	case "wrap":
+		return cmdWrap(args[1:])
 	default:
 		fmt.Fprintf(os.Stderr, "unknown command: %s\n\n", args[0])
 		printUsage()
@@ -71,20 +88,62 @@ func runCLI(args []string) int {
 	}
 }
 
+func parseLeadingGlobalFlags(args []string) []string {
+	for len(args) > 0 {
+		switch {
+		case args[0] == "--state" && len(args) >= 2:
+			globalStateDir = args[1]
+			args = args[2:]
+		case strings.HasPrefix(args[0], "--state="):
+			globalStateDir = strings.TrimPrefix(args[0], "--state=")
+			args = args[1:]
+		case args[0] == "--webhook" && len(args) >= 2:
+			globalWebhookURL = args[1]
+			args = args[2:]
+		case strings.HasPrefix(args[0], "--webhook="):
+			globalWebhookURL = strings.TrimPrefix(args[0], "--webhook=")
+			args = args[1:]
+		default:
+			return args
+		}
+	}
+	return args
+}
+
+func resolveStateFlag(subFlag string) string {
+	if strings.TrimSpace(subFlag) != "" {
+		return subFlag
+	}
+	return globalStateDir
+}
+
+func resolveWebhookFlag(subFlag string) string {
+	if strings.TrimSpace(subFlag) != "" {
+		return subFlag
+	}
+	return globalWebhookURL
+}
+
 func printUsage() {
-	fmt.Print(`Seigo — Safe execution boundary for consequential actions (Action -> Run -> Proof)
+	fmt.Print(`Seigo — Crash-safe execution, MCP effect proxy, and reconciliation kernel
 
 Usage:
-  seigo init
-  seigo run <action> [--key <idempotency-key>] [--input k=v ...] [--approve]
-  seigo status <run-id>
-  seigo list [--limit N]
+  seigo [--state <dir>] [--webhook <url>] <command> [args...]
+
+Commands:
+  seigo init [--state <dir>]
+  seigo run <action> [--key <idempotency-key>] [--input k=v ...] [--approve] [--state <dir>] [--webhook <url>]
+  seigo status <run-id> [--state <dir>]
+  seigo list [--limit N] [--state <dir>]
   seigo reconcile <run-id> --disposition <succeeded|failed|rolled_back> --reason "..." [--actor "..."]
   seigo reconcile --auto <run-id>
-  seigo proof <run-id> [--format terminal|markdown|json]
+  seigo proof <run-id> [--format terminal|markdown|json] [--state <dir>]
   seigo verify <proof.json>
-  seigo mcp
-  seigo proxy [--scope <name>] [--read-only-tools t1,t2] [--timeout 60s] -- <downstream-mcp-cmd> [args...]
+  seigo mcp [--state <dir>]
+  seigo proxy [--scope <name>] [--state <dir>] [--read-only-tools t1,t2] [--mutating-tools t3,t4] [--timeout 60s] [--webhook <url>] -- <downstream-mcp-cmd> [args...]
+  seigo watch [--interval 500ms] [--json] [--from-start] [--state <dir>]
+  seigo doctor [--state <dir>]
+  seigo wrap <claude|codex|cursor|generic> [--scope <name>] [--state <dir>] -- <mcp-cmd> [args...]
 `)
 }
 
@@ -99,33 +158,48 @@ func workDir() string {
 	return wd
 }
 
-func openEngine() (*engine.Engine, func(), error) {
+func openEngineWithOptions(requireConfig bool, stateFlag, webhookFlag string) (*engine.Engine, func(), error) {
 	wd := workDir()
 	cfgPath := filepath.Join(wd, config.DefaultConfigFile)
 	cfg, err := config.Load(cfgPath)
 	if err != nil {
-		return nil, nil, fmt.Errorf("%w (run `seigo init` first)", err)
+		if requireConfig || !errors.Is(err, os.ErrNotExist) {
+			return nil, nil, fmt.Errorf("%w (run `seigo init` first)", err)
+		}
+		cfg = &config.Config{Version: 1, Actions: map[string]config.Action{}}
 	}
-	stateDir := filepath.Join(wd, config.DefaultStateDir)
-	id, _, err := proof.LoadOrCreateIdentity(stateDir)
+	res := config.ResolveStateDir(wd, resolveStateFlag(stateFlag))
+	id, _, err := proof.LoadOrCreateIdentity(res.Dir)
 	if err != nil {
 		return nil, nil, err
 	}
-	st, err := store.Open(stateDir)
+	st, err := store.Open(res.Dir)
 	if err != nil {
 		return nil, nil, err
 	}
 	eng := engine.New(cfg, st, id, wd)
-	return eng, func() { _ = st.Close() }, nil
+	eng.Notifier = alert.New(resolveWebhookFlag(webhookFlag))
+	return eng, func() {
+		if eng.Notifier != nil {
+			eng.Notifier.Flush(2 * time.Second)
+		}
+		_ = st.Close()
+	}, nil
+}
+
+func openEngine() (*engine.Engine, func(), error) {
+	return openEngineWithOptions(true, "", "")
 }
 
 func cmdInit(args []string) int {
 	fs := flag.NewFlagSet("init", flag.ContinueOnError)
+	stateFlag := fs.String("state", "", "shared state directory (defaults to git common dir or .seigo)")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
 	wd := workDir()
-	stateDir := filepath.Join(wd, config.DefaultStateDir)
+	res := config.ResolveStateDir(wd, resolveStateFlag(*stateFlag))
+	stateDir := res.Dir
 
 	createdCfg, err := config.WriteStarter(wd)
 	if err != nil {
@@ -154,7 +228,7 @@ func cmdInit(args []string) int {
 	} else {
 		fmt.Printf("Loaded existing Ed25519 signing key (%s)\n", id.KeyID)
 	}
-	fmt.Printf("Initialized SQLite store (WAL mode) at %s\n", filepath.Join(stateDir, store.DBFilename))
+	fmt.Printf("Initialized SQLite store (WAL mode) at %s (source=%s)\n", filepath.Join(stateDir, store.DBFilename), res.Source)
 	return 0
 }
 
@@ -169,6 +243,8 @@ func cmdRun(args []string) int {
 	key := fs.String("key", "", "stable business idempotency key (optional; auto-derived from action+inputs if omitted)")
 	approve := fs.Bool("approve", false, "explicitly approve an action requiring approval")
 	actor := fs.String("actor", "", "actor name recorded in signed proof events")
+	stateFlag := fs.String("state", "", "shared state directory")
+	webhookFlag := fs.String("webhook", "", "webhook URL for UNCERTAIN/blocked replay alerts")
 	var rawInputs inputList
 	fs.Var(&rawInputs, "input", "action input as key=value (repeatable)")
 	if err := fs.Parse(args[1:]); err != nil {
@@ -185,7 +261,7 @@ func cmdRun(args []string) int {
 		inputs[strings.TrimSpace(k)] = v
 	}
 
-	eng, cleanup, err := openEngine()
+	eng, cleanup, err := openEngineWithOptions(true, *stateFlag, *webhookFlag)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		return 1
@@ -248,17 +324,37 @@ func cmdRun(args []string) int {
 
 func cmdStatus(args []string) int {
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: seigo status <run-id>")
+		fmt.Fprintln(os.Stderr, "usage: seigo status <run-id> [--state <dir>]")
 		return 2
 	}
-	eng, cleanup, err := openEngine()
+	var runID string
+	var flagArgs []string
+	if !strings.HasPrefix(args[0], "-") {
+		runID = args[0]
+		flagArgs = args[1:]
+	} else {
+		flagArgs = args
+	}
+	fs := flag.NewFlagSet("status", flag.ContinueOnError)
+	stateFlag := fs.String("state", "", "shared state directory")
+	if err := fs.Parse(flagArgs); err != nil {
+		return 2
+	}
+	if runID == "" && fs.NArg() > 0 {
+		runID = fs.Arg(0)
+	}
+	if runID == "" {
+		fmt.Fprintln(os.Stderr, "usage: seigo status <run-id> [--state <dir>]")
+		return 2
+	}
+	eng, cleanup, err := openEngineWithOptions(false, *stateFlag, "")
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		return 1
 	}
 	defer cleanup()
 
-	r, err := eng.GetRun(context.Background(), args[0])
+	r, err := eng.GetRun(context.Background(), runID)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		return 1
@@ -284,10 +380,11 @@ func cmdStatus(args []string) int {
 func cmdList(args []string) int {
 	fs := flag.NewFlagSet("list", flag.ContinueOnError)
 	limit := fs.Int("limit", 25, "maximum runs to display")
+	stateFlag := fs.String("state", "", "shared state directory")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
-	eng, cleanup, err := openEngine()
+	eng, cleanup, err := openEngineWithOptions(false, *stateFlag, "")
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		return 1
@@ -333,6 +430,7 @@ func cmdReconcile(args []string) int {
 	disposition := fs.String("disposition", "", "human disposition: succeeded, failed, or rolled_back")
 	reason := fs.String("reason", "", "audit reason explaining how external state was verified")
 	actor := fs.String("actor", "", "operator label (defaults to local-operator)")
+	stateFlag := fs.String("state", "", "shared state directory")
 	if err := fs.Parse(flagArgs); err != nil {
 		return 2
 	}
@@ -345,7 +443,7 @@ func cmdReconcile(args []string) int {
 		return 2
 	}
 
-	eng, cleanup, err := openEngine()
+	eng, cleanup, err := openEngineWithOptions(false, *stateFlag, "")
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		return 1
@@ -399,11 +497,12 @@ func cmdProof(args []string) int {
 	runID := args[0]
 	fs := flag.NewFlagSet("proof", flag.ContinueOnError)
 	format := fs.String("format", "terminal", "output format: terminal, markdown, or json")
+	stateFlag := fs.String("state", "", "shared state directory")
 	if err := fs.Parse(args[1:]); err != nil {
 		return 2
 	}
 
-	eng, cleanup, err := openEngine()
+	eng, cleanup, err := openEngineWithOptions(false, *stateFlag, "")
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		return 1
@@ -483,6 +582,8 @@ func cmdMCP(args []string) int {
 func cmdProxy(args []string) int {
 	fs := flag.NewFlagSet("proxy", flag.ContinueOnError)
 	scope := fs.String("scope", "", "logical server scope for canonical operation identity (defaults to downstream command basename)")
+	stateFlag := fs.String("state", "", "shared state directory (defaults to git common dir or .seigo)")
+	webhookFlag := fs.String("webhook", "", "webhook URL for UNCERTAIN/blocked replay alerts")
 	readOnlyCSV := fs.String("read-only-tools", "", "comma-separated tool names treated as read-only")
 	mutatingCSV := fs.String("mutating-tools", "", "comma-separated tool names forced to be treated as mutating")
 	timeoutStr := fs.String("timeout", "60s", "per-call timeout waiting for downstream MCP response")
@@ -491,7 +592,7 @@ func cmdProxy(args []string) int {
 	}
 	cmdArgs := fs.Args()
 	if len(cmdArgs) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: seigo proxy [--scope <name>] [--read-only-tools t1,t2] [--mutating-tools t3,t4] [--timeout 60s] -- <downstream-mcp-cmd> [args...]")
+		fmt.Fprintln(os.Stderr, "usage: seigo proxy [--scope <name>] [--state <dir>] [--read-only-tools t1,t2] [--mutating-tools t3,t4] [--timeout 60s] [--webhook <url>] -- <downstream-mcp-cmd> [args...]")
 		return 2
 	}
 	timeout, err := time.ParseDuration(strings.TrimSpace(*timeoutStr))
@@ -501,13 +602,13 @@ func cmdProxy(args []string) int {
 	}
 
 	wd := workDir()
-	stateDir := filepath.Join(wd, config.DefaultStateDir)
-	id, _, err := proof.LoadOrCreateIdentity(stateDir)
+	res := config.ResolveStateDir(wd, resolveStateFlag(*stateFlag))
+	id, _, err := proof.LoadOrCreateIdentity(res.Dir)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		return 1
 	}
-	st, err := store.Open(stateDir)
+	st, err := store.Open(res.Dir)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		return 1
@@ -519,12 +620,14 @@ func cmdProxy(args []string) int {
 		resolvedScope = filepath.Base(cmdArgs[0])
 	}
 
+	notifier := alert.New(resolveWebhookFlag(*webhookFlag))
 	p, err := proxy.New(proxy.Options{
 		Scope:         resolvedScope,
 		ReadOnlyTools: splitCSV(*readOnlyCSV),
 		MutatingTools: splitCSV(*mutatingCSV),
 		CallTimeout:   timeout,
 		WorkDir:       wd,
+		Notifier:      notifier,
 		Store:         st,
 		Identity:      id,
 	})
@@ -533,11 +636,295 @@ func cmdProxy(args []string) int {
 		return 1
 	}
 
-	if err := p.RunCommand(context.Background(), os.Stdin, os.Stdout, os.Stderr, cmdArgs[0], cmdArgs[1:]); err != nil {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := p.RunCommand(ctx, os.Stdin, os.Stdout, os.Stderr, cmdArgs[0], cmdArgs[1:]); err != nil {
 		fmt.Fprintf(os.Stderr, "proxy error: %v\n", err)
 		return 1
 	}
 	return 0
+}
+
+func cmdWatch(args []string) int {
+	fs := flag.NewFlagSet("watch", flag.ContinueOnError)
+	intervalStr := fs.String("interval", "500ms", "polling interval for new events")
+	asJSON := fs.Bool("json", false, "emit newline-delimited JSON events")
+	fromStart := fs.Bool("from-start", false, "replay existing events from the beginning before tailing")
+	stateFlag := fs.String("state", "", "shared state directory")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	interval, err := time.ParseDuration(strings.TrimSpace(*intervalStr))
+	if err != nil || interval <= 0 {
+		fmt.Fprintf(os.Stderr, "error: invalid --interval %q\n", *intervalStr)
+		return 2
+	}
+
+	res := config.ResolveStateDir(workDir(), resolveStateFlag(*stateFlag))
+	st, err := store.Open(res.Dir)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
+	defer func() { _ = st.Close() }()
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	var cursor int64
+	if !*fromStart {
+		cursor, err = st.LatestEventID(ctx)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			return 1
+		}
+	}
+
+	if !*asJSON {
+		fmt.Fprintf(os.Stderr, "Watching Seigo events in %s (source=%s, interval=%s)...\n", res.Dir, res.Source, interval)
+	}
+
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetEscapeHTML(false)
+
+	emitBatch := func() error {
+		events, err := st.ListEventsSince(ctx, cursor, 200)
+		if err != nil {
+			return err
+		}
+		for _, se := range events {
+			cursor = se.ID
+			if *asJSON {
+				_ = enc.Encode(se)
+				continue
+			}
+			fmt.Printf("[%s] %-16s %-22s %-24s %-22s %s\n",
+				se.Event.TimestampUTC,
+				se.RunState,
+				se.Event.RunID,
+				se.Event.ActionName,
+				se.Event.EventType,
+				se.Event.Summary,
+			)
+		}
+		return nil
+	}
+
+	if err := emitBatch(); err != nil && !errors.Is(err, context.Canceled) {
+		fmt.Fprintf(os.Stderr, "watch error: %v\n", err)
+		return 1
+	}
+
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return 0
+		case <-ticker.C:
+			if err := emitBatch(); err != nil && !errors.Is(err, context.Canceled) {
+				fmt.Fprintf(os.Stderr, "watch error: %v\n", err)
+				return 1
+			}
+		}
+	}
+}
+
+func cmdDoctor(args []string) int {
+	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
+	stateFlag := fs.String("state", "", "shared state directory")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+
+	wd := workDir()
+	res := config.ResolveStateDir(wd, resolveStateFlag(*stateFlag))
+	fmt.Printf("Seigo Doctor (v%s)\n", version)
+	fmt.Printf("============================================================\n")
+	fmt.Printf("Work Dir:        %s\n", wd)
+	fmt.Printf("State Dir:       %s (source: %s)\n", res.Dir, res.Source)
+
+	okAll := true
+
+	// Check Ed25519 signing key presence & permissions.
+	privPath := filepath.Join(res.Dir, proof.PrivateKeyFilename)
+	if info, err := os.Stat(privPath); err != nil {
+		if os.IsNotExist(err) {
+			fmt.Printf("Signing Key:     NOT INITIALIZED (%s — will be created on first run/proxy)\n", privPath)
+		} else {
+			fmt.Printf("Signing Key:     ERROR (%v)\n", err)
+			okAll = false
+		}
+	} else {
+		perm := info.Mode().Perm()
+		if perm&0o077 != 0 {
+			fmt.Printf("Signing Key:     WARN %s has permissions %04o (expected 0600)\n", privPath, perm)
+			okAll = false
+		} else {
+			id, _, err := proof.LoadOrCreateIdentity(res.Dir)
+			if err != nil {
+				fmt.Printf("Signing Key:     ERROR (%v)\n", err)
+				okAll = false
+			} else {
+				fmt.Printf("Signing Key:     OK (%s, mode %04o)\n", id.KeyID, perm)
+			}
+		}
+	}
+
+	// Check SQLite WAL health.
+	dbPath := filepath.Join(res.Dir, store.DBFilename)
+	if _, err := os.Stat(dbPath); os.IsNotExist(err) {
+		fmt.Printf("SQLite Store:    NOT INITIALIZED (%s — run `seigo init` or `seigo proxy`)\n", dbPath)
+	} else {
+		st, err := store.Open(res.Dir)
+		if err != nil {
+			fmt.Printf("SQLite Store:    ERROR (%v)\n", err)
+			okAll = false
+		} else {
+			health, herr := st.CheckHealth(context.Background())
+			_ = st.Close()
+			if herr != nil {
+				fmt.Printf("SQLite Store:    ERROR (%v)\n", herr)
+				okAll = false
+			} else {
+				walOK := strings.EqualFold(health.JournalMode, "wal") && strings.EqualFold(health.QuickCheck, "ok")
+				status := "OK"
+				if !walOK {
+					status = "WARN"
+					okAll = false
+				}
+				fmt.Printf("SQLite Store:    %s (journal=%s, quick_check=%s, runs=%d, events=%d)\n",
+					status, health.JournalMode, health.QuickCheck, health.RunCount, health.EventCount)
+			}
+		}
+	}
+
+	// Check optional seigo.yaml config.
+	cfgPath := filepath.Join(wd, config.DefaultConfigFile)
+	if cfg, err := config.Load(cfgPath); err == nil {
+		fmt.Printf("Config File:     OK (%s, %d actions)\n", cfgPath, len(cfg.Actions))
+	} else if errors.Is(err, os.ErrNotExist) {
+		fmt.Printf("Config File:     none (%s not required for `seigo proxy`)\n", config.DefaultConfigFile)
+	} else {
+		fmt.Printf("Config File:     ERROR (%v)\n", err)
+		okAll = false
+	}
+
+	if wh := resolveWebhookFlag(""); wh != "" {
+		fmt.Printf("Webhook Alert:   configured (%s)\n", wh)
+	} else if envWH := strings.TrimSpace(os.Getenv("SEIGO_WEBHOOK_URL")); envWH != "" {
+		fmt.Printf("Webhook Alert:   configured via SEIGO_WEBHOOK_URL (%s)\n", envWH)
+	} else {
+		fmt.Printf("Webhook Alert:   not configured (set --webhook or SEIGO_WEBHOOK_URL)\n")
+	}
+
+	if okAll {
+		fmt.Printf("Overall:         HEALTHY\n")
+		return 0
+	}
+	fmt.Printf("Overall:         ISSUES DETECTED\n")
+	return 1
+}
+
+func cmdWrap(args []string) int {
+	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
+		fmt.Fprintln(os.Stderr, "usage: seigo wrap <claude|codex|cursor|generic> [--scope <name>] [--state <dir>] [--read-only-tools t1,t2] -- <mcp-cmd> [args...]")
+		return 2
+	}
+	target := strings.ToLower(strings.TrimSpace(args[0]))
+	fs := flag.NewFlagSet("wrap", flag.ContinueOnError)
+	scope := fs.String("scope", "", "logical server scope (defaults to derived server name)")
+	stateFlag := fs.String("state", "", "explicit shared state directory")
+	readOnly := fs.String("read-only-tools", "", "comma-separated read-only tool names")
+	if err := fs.Parse(args[1:]); err != nil {
+		return 2
+	}
+	cmdArgs := fs.Args()
+	if len(cmdArgs) == 0 {
+		fmt.Fprintln(os.Stderr, "usage: seigo wrap <claude|codex|cursor|generic> [--scope <name>] [--state <dir>] -- <mcp-cmd> [args...]")
+		return 2
+	}
+
+	serverName := strings.TrimSpace(*scope)
+	if serverName == "" {
+		serverName = deriveMCPServerName(cmdArgs)
+	}
+
+	proxyArgs := []string{"proxy", "--scope", serverName}
+	if st := resolveStateFlag(*stateFlag); strings.TrimSpace(st) != "" {
+		proxyArgs = append(proxyArgs, "--state", st)
+	}
+	if ro := strings.TrimSpace(*readOnly); ro != "" {
+		proxyArgs = append(proxyArgs, "--read-only-tools", ro)
+	}
+	proxyArgs = append(proxyArgs, "--")
+	proxyArgs = append(proxyArgs, cmdArgs...)
+
+	switch target {
+	case "claude":
+		var parts []string
+		parts = append(parts, "claude", "mcp", "add", serverName, "--", "seigo")
+		for _, a := range proxyArgs {
+			parts = append(parts, shellQuote(a))
+		}
+		fmt.Println(strings.Join(parts, " "))
+		return 0
+
+	case "codex":
+		fmt.Printf("[mcp_servers.%s]\n", serverName)
+		fmt.Printf("command = \"seigo\"\n")
+		quoted := make([]string, len(proxyArgs))
+		for i, a := range proxyArgs {
+			b, _ := json.Marshal(a)
+			quoted[i] = string(b)
+		}
+		fmt.Printf("args = [%s]\n", strings.Join(quoted, ", "))
+		return 0
+
+	case "cursor", "generic":
+		snippet := map[string]any{
+			"mcpServers": map[string]any{
+				serverName: map[string]any{
+					"command": "seigo",
+					"args":    proxyArgs,
+				},
+			},
+		}
+		out, _ := json.MarshalIndent(snippet, "", "  ")
+		fmt.Println(string(out))
+		return 0
+
+	default:
+		fmt.Fprintf(os.Stderr, "error: unknown wrap target %q (expected claude, codex, cursor, or generic)\n", target)
+		return 2
+	}
+}
+
+func deriveMCPServerName(cmdArgs []string) string {
+	for i := len(cmdArgs) - 1; i >= 0; i-- {
+		arg := cmdArgs[i]
+		if strings.HasPrefix(arg, "-") {
+			continue
+		}
+		base := filepath.Base(arg)
+		base = strings.TrimPrefix(base, "server-")
+		base = strings.TrimSuffix(base, ".js")
+		base = strings.TrimSuffix(base, ".py")
+		if base != "" && base != "npx" && base != "uvx" && base != "node" && base != "python3" {
+			return base
+		}
+	}
+	return filepath.Base(cmdArgs[0])
+}
+
+func shellQuote(s string) string {
+	if s == "" {
+		return "''"
+	}
+	if !strings.ContainsAny(s, " \t\n'\"\\$`!#&*()[]{}|;<>?") {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'"
 }
 
 func splitCSV(s string) []string {

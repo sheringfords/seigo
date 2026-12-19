@@ -45,18 +45,26 @@ type rpcError struct {
 
 // Serve reads JSON-RPC requests line-by-line from r and writes responses to w until EOF or ctx cancel.
 func (s *Server) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
-	scanner := bufio.NewScanner(r)
-	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+	reader := bufio.NewReaderSize(r, 256*1024)
 	enc := json.NewEncoder(w)
 	enc.SetEscapeHTML(false)
 
-	for scanner.Scan() {
+	for {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		default:
 		}
-		line := scanner.Bytes()
+		line, err := reader.ReadBytes('\n')
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				if len(line) == 0 {
+					return nil
+				}
+			} else {
+				return err
+			}
+		}
 		if len(line) == 0 {
 			continue
 		}
@@ -80,7 +88,6 @@ func (s *Server) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 			return err
 		}
 	}
-	return scanner.Err()
 }
 
 func (s *Server) handleRequest(ctx context.Context, req rpcRequest) rpcResponse {

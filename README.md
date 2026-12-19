@@ -6,21 +6,55 @@ Seigo is a local crash-safe execution, MCP effect proxy, and authoritative recon
 For example, a backfill endpoint or downstream MCP tool accepts a write and then crashes or drops the connection.
 Seigo derives a deterministic SHA-256 operation identity, refuses blind replay on uncertain outcomes, and either auto-reconciles via an authoritative read-only target driver (`http`, `sql`, `cmd`) or escalates to an operator.
 
-## Try the alpha
+## 10-Second Install (No Go Required)
 
-On macOS or Linux with Go 1.26 or newer, run these commands in an empty directory.
+```bash
+curl -fsSL https://raw.githubusercontent.com/sheringfords/seigo/main/scripts/install.sh | sh
+```
+
+The installer detects `darwin`/`linux` + `amd64`/`arm64`, verifies `SHA256SUMS`, and installs `seigo` to `~/.local/bin`. Or install with Go 1.26+:
 
 ```bash
 go install github.com/sheringfords/seigo/cmd/seigo@v0.3.0
+```
+
+## 1-Line MCP Protection (`seigo proxy` & `seigo wrap`)
+
+Wrap any stdio MCP server without changing the agent or the server:
+
+```bash
+# Print the exact copy-pasteable config for Claude Code, Codex, Cursor, or generic JSON:
+seigo wrap claude -- npx -y @modelcontextprotocol/server-postgres
+
+# Or run directly as a transparent stdio JSON-RPC 2.0 MCP proxy:
+seigo proxy --scope postgres -- npx -y @modelcontextprotocol/server-postgres
+```
+
+- Passes `initialize`, `tools/list`, `resources/*`, `prompts/*`, server→client notifications, >100KB frames, and read-only tools (`annotations.readOnlyHint: true` or `--read-only-tools`) through transparently.
+- Computes a canonical SHA-256 operation fingerprint (`op:<sha256>`) from `(server_scope, tool_name, canonical_sorted_json(arguments))` so retries across restarts, context compactions, or reordered JSON arguments map to the same operation.
+- Persists every mutating `tools/call` to SQLite WAL + Ed25519 hash-chained events *before* forwarding. If the downstream MCP process crashes, drops stdout, or times out mid-call, the run transitions to `UNCERTAIN` and blind replay is blocked.
+
+## Swarm Shared State, Live Watch & Webhooks
+
+- **Automatic multi-worktree sharing:** Inside a git repository or `git worktree`, Seigo automatically resolves `git rev-parse --git-common-dir` so multiple swarm workers across separate worktrees share one SQLite WAL store (override with `--state <dir>` or `SEIGO_STATE_DIR`; falls back to `.seigo/` outside git).
+- **Live event stream:** Tail signed events across all agents and swarm workers in real time:
+  ```bash
+  seigo watch --interval 500ms        # or --json for NDJSON
+  ```
+- **Webhook alerts:** Pass `--webhook <url>` or set `SEIGO_WEBHOOK_URL` to emit non-blocking, timeout-bounded JSON POST alerts whenever a run enters `UNCERTAIN` or blocks a blind replay.
+- **Diagnostics:** Run `seigo doctor` to inspect shared state resolution, SQLite WAL health, and Ed25519 key permissions.
+- **Python & TypeScript helpers:** Drop-in wrappers for LangGraph / OpenAI Agents and Vercel AI SDK live in [examples/python/seigo_guard.py](examples/python/seigo_guard.py) and [examples/ts/seigo_guard.ts](examples/ts/seigo_guard.ts).
+
+## Quick CLI Trial
+
+```bash
 seigo init
 seigo run example.record --key example:42
 seigo run example.record --key example:42
 wc -l .seigo/example.log   # one line
 ```
 
-Put your Go binary directory on PATH first. The starter action writes only a local receipt.
-For an existing workspace, init preserves your configuration. Review old starter actions
-before use. Earlier versions included simulated deploys and checks that only printed text.
+The starter action writes only a local receipt. For an existing workspace, `seigo init` preserves your configuration.
 
 ## Wrap a real command
 
@@ -54,18 +88,6 @@ seigo run backfill.start --key backfill:orders:42 --input job=orders-42 --approv
 # On UNCERTAIN runs with a configured driver, probe the target authoritatively:
 seigo reconcile --auto <run-id>
 ```
-
-## Transparent MCP Effect Proxy (`seigo proxy`)
-
-Wrap any downstream stdio MCP server without modifying the agent or the server:
-
-```bash
-seigo proxy --scope billing-mcp -- npx -y @example/billing-mcp-server
-```
-
-- Passes `initialize`, `tools/list`, `resources/*`, `prompts/*`, and read-only tools (`annotations.readOnlyHint: true` or `--read-only-tools`) through transparently.
-- Derives a canonical SHA-256 operation fingerprint (`op:<sha256>`) from `(server_scope, tool_name, canonical_sorted_json(arguments))` so retries across agent restarts, context compactions, or reordered JSON arguments map to the same operation.
-- Persists every mutating `tools/call` to SQLite WAL + Ed25519 hash-chained events *before* forwarding. If the downstream MCP process crashes, drops stdout, or times out mid-call, the run transitions to `UNCERTAIN` and blind replay is blocked.
 
 ## Authoritative Target Reconciliation Drivers
 
@@ -166,16 +188,19 @@ From a checkout:
 ## CLI Reference
 
 ```bash
-seigo init
-seigo run <action> [--key <idempotency-key>] [--input k=v ...] [--approve]
-seigo status <run-id>
-seigo list [--limit N]
+seigo init [--state <dir>]
+seigo run <action> [--key <idempotency-key>] [--input k=v ...] [--approve] [--state <dir>] [--webhook <url>]
+seigo status <run-id> [--state <dir>]
+seigo list [--limit N] [--state <dir>]
 seigo reconcile <run-id> --disposition <succeeded|failed|rolled_back> --reason "..." [--actor "..."]
 seigo reconcile --auto <run-id>
-seigo proof <run-id> [--format terminal|markdown|json]
+seigo proof <run-id> [--format terminal|markdown|json] [--state <dir>]
 seigo verify <proof.json>
-seigo mcp
-seigo proxy [--scope <name>] [--read-only-tools t1,t2] [--mutating-tools t3,t4] [--timeout 60s] -- <downstream-mcp-cmd> [args...]
+seigo mcp [--state <dir>]
+seigo proxy [--scope <name>] [--state <dir>] [--read-only-tools t1,t2] [--mutating-tools t3,t4] [--timeout 60s] [--webhook <url>] -- <downstream-mcp-cmd> [args...]
+seigo watch [--interval 500ms] [--json] [--from-start] [--state <dir>]
+seigo doctor [--state <dir>]
+seigo wrap <claude|codex|cursor|generic> [--scope <name>] [--state <dir>] -- <mcp-cmd> [args...]
 ```
 
 ## Development

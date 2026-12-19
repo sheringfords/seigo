@@ -6,9 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
+	"time"
 
 	"github.com/sheringfords/seigo/internal/proof"
 	_ "modernc.org/sqlite"
@@ -60,20 +63,25 @@ func Open(stateDir string) (*Store, error) {
 	db.SetMaxOpenConns(1)
 
 	pragmas := []string{
-		// WAL initialization can contend with other CLI processes during recovery.
-		"PRAGMA busy_timeout=5000;",
+		// WAL initialization and multi-process swarm writers can contend heavily.
+		"PRAGMA busy_timeout=15000;",
 		"PRAGMA journal_mode=WAL;",
 		"PRAGMA synchronous=FULL;",
 		"PRAGMA foreign_keys=ON;",
 	}
 	for _, p := range pragmas {
-		if _, err := db.Exec(p); err != nil {
+		if err := retryBusy(context.Background(), func() error {
+			_, err := db.Exec(p)
+			return err
+		}); err != nil {
 			_ = db.Close()
 			return nil, fmt.Errorf("exec %q: %w", p, err)
 		}
 	}
 
-	if err := migrate(db); err != nil {
+	if err := retryBusy(context.Background(), func() error {
+		return migrate(db)
+	}); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("init schema: %w", err)
 	}
@@ -144,29 +152,75 @@ CREATE INDEX IF NOT EXISTS idx_events_run_seq ON events(run_id, seq ASC);
 }
 
 // withImmediateTx executes fn inside a SQLite BEGIN IMMEDIATE transaction,
-// serializing concurrent writers safely both in-process and across processes.
+// serializing concurrent writers safely both in-process and across processes,
+// with bounded jittered retries on transient SQLITE_BUSY / SQLITE_LOCKED errors.
 func (s *Store) withImmediateTx(ctx context.Context, fn func(conn *sql.Conn) error) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	return retryBusy(ctx, func() error {
+		s.mu.Lock()
+		defer s.mu.Unlock()
 
-	conn, err := s.db.Conn(ctx)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = conn.Close() }()
+		conn, err := s.db.Conn(ctx)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = conn.Close() }()
 
-	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
-		return err
+		if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+			return err
+		}
+		if err := fn(conn); err != nil {
+			_, _ = conn.ExecContext(context.Background(), "ROLLBACK")
+			return err
+		}
+		if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
+			_, _ = conn.ExecContext(context.Background(), "ROLLBACK")
+			return err
+		}
+		return nil
+	})
+}
+
+func isSQLiteBusy(err error) bool {
+	if err == nil {
+		return false
 	}
-	if err := fn(conn); err != nil {
-		_, _ = conn.ExecContext(context.Background(), "ROLLBACK")
-		return err
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "database is locked") ||
+		strings.Contains(msg, "database table is locked") ||
+		strings.Contains(msg, "sqlite_busy") ||
+		strings.Contains(msg, "sqlite_locked")
+}
+
+func retryBusy(ctx context.Context, fn func() error) error {
+	const maxAttempts = 24
+	backoff := 5 * time.Millisecond
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		err := fn()
+		if err == nil || !isSQLiteBusy(err) {
+			return err
+		}
+		lastErr = err
+		jitter := time.Duration(rand.IntN(15)) * time.Millisecond
+		sleep := backoff + jitter
+		if sleep > 250*time.Millisecond {
+			sleep = 250 * time.Millisecond
+		}
+		timer := time.NewTimer(sleep)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+		if backoff < 160*time.Millisecond {
+			backoff *= 2
+		}
 	}
-	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
-		_, _ = conn.ExecContext(context.Background(), "ROLLBACK")
-		return err
-	}
-	return nil
+	return lastErr
 }
 
 // CreateRun inserts a new Run row.
@@ -292,42 +346,58 @@ WHERE id = ?`,
 
 // GetRunByID fetches a Run by its ID.
 func (s *Store) GetRunByID(ctx context.Context, id string) (*RunRecord, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	row := s.db.QueryRowContext(ctx, selectRunSQL+` WHERE id = ?`, id)
-	return scanRun(row)
+	var rec *RunRecord
+	err := retryBusy(ctx, func() error {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		row := s.db.QueryRowContext(ctx, selectRunSQL+` WHERE id = ?`, id)
+		var err error
+		rec, err = scanRun(row)
+		return err
+	})
+	return rec, err
 }
 
 // GetRunByIdempotencyKey fetches a Run by its business idempotency key.
 func (s *Store) GetRunByIdempotencyKey(ctx context.Context, key string) (*RunRecord, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	row := s.db.QueryRowContext(ctx, selectRunSQL+` WHERE idempotency_key = ?`, key)
-	return scanRun(row)
+	var rec *RunRecord
+	err := retryBusy(ctx, func() error {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		row := s.db.QueryRowContext(ctx, selectRunSQL+` WHERE idempotency_key = ?`, key)
+		var err error
+		rec, err = scanRun(row)
+		return err
+	})
+	return rec, err
 }
 
 // ListRuns returns recent runs newest-first.
 func (s *Store) ListRuns(ctx context.Context, limit int) ([]RunRecord, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if limit <= 0 {
 		limit = 50
 	}
-	rows, err := s.db.QueryContext(ctx, selectRunSQL+` ORDER BY created_at DESC LIMIT ?`, limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
 	var out []RunRecord
-	for rows.Next() {
-		r, err := scanRun(rows)
+	err := retryBusy(ctx, func() error {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		rows, err := s.db.QueryContext(ctx, selectRunSQL+` ORDER BY created_at DESC LIMIT ?`, limit)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		out = append(out, *r)
-	}
-	return out, rows.Err()
+		defer rows.Close()
+
+		out = out[:0]
+		for rows.Next() {
+			r, err := scanRun(rows)
+			if err != nil {
+				return err
+			}
+			out = append(out, *r)
+		}
+		return rows.Err()
+	})
+	return out, err
 }
 
 // AppendEvent atomically computes the next seq + previous_event_hash, signs the event, and inserts it.
@@ -476,41 +546,143 @@ INSERT INTO events (
 	return signed, err
 }
 
+// StoredEvent pairs a signed Event with its monotonic SQLite row ID and current Run state.
+type StoredEvent struct {
+	ID       int64       `json:"id"`
+	RunState string      `json:"run_state"`
+	Event    proof.Event `json:"event"`
+}
+
+// LatestEventID returns the highest recorded event row ID (0 if none).
+func (s *Store) LatestEventID(ctx context.Context) (int64, error) {
+	var id int64
+	err := retryBusy(ctx, func() error {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return s.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(id), 0) FROM events`).Scan(&id)
+	})
+	return id, err
+}
+
+// ListEventsSince returns newly recorded signed events with id > afterID in ascending ID order.
+func (s *Store) ListEventsSince(ctx context.Context, afterID int64, limit int) ([]StoredEvent, error) {
+	if limit <= 0 {
+		limit = 200
+	}
+	var out []StoredEvent
+	err := retryBusy(ctx, func() error {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		rows, err := s.db.QueryContext(ctx, `
+SELECT e.id, r.state, e.seq, e.schema_version, e.run_id, e.action_name, e.idempotency_key,
+       e.event_type, e.timestamp_utc, e.actor, e.summary, e.details_json, e.key_id,
+       e.previous_event_hash, e.event_hash, e.signature
+FROM events e
+JOIN runs r ON r.id = e.run_id
+WHERE e.id > ?
+ORDER BY e.id ASC
+LIMIT ?`, afterID, limit)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+
+		out = out[:0]
+		for rows.Next() {
+			var se StoredEvent
+			var detailsJSON string
+			if err := rows.Scan(
+				&se.ID, &se.RunState,
+				&se.Event.Seq, &se.Event.SchemaVersion, &se.Event.RunID, &se.Event.ActionName, &se.Event.IdempotencyKey,
+				&se.Event.EventType, &se.Event.TimestampUTC, &se.Event.Actor, &se.Event.Summary, &detailsJSON, &se.Event.KeyID,
+				&se.Event.PreviousEventHash, &se.Event.EventHash, &se.Event.Signature,
+			); err != nil {
+				return err
+			}
+			if detailsJSON != "" && detailsJSON != "{}" && detailsJSON != "null" {
+				var d map[string]any
+				if err := json.Unmarshal([]byte(detailsJSON), &d); err != nil {
+					return err
+				}
+				se.Event.Details = d
+			}
+			out = append(out, se)
+		}
+		return rows.Err()
+	})
+	return out, err
+}
+
+// HealthReport summarizes SQLite WAL and table diagnostics for `seigo doctor`.
+type HealthReport struct {
+	JournalMode string
+	QuickCheck  string
+	RunCount    int
+	EventCount  int
+}
+
+// CheckHealth verifies SQLite WAL mode, integrity quick_check, and row counts.
+func (s *Store) CheckHealth(ctx context.Context) (*HealthReport, error) {
+	rep := &HealthReport{}
+	err := retryBusy(ctx, func() error {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if err := s.db.QueryRowContext(ctx, `PRAGMA journal_mode;`).Scan(&rep.JournalMode); err != nil {
+			return err
+		}
+		if err := s.db.QueryRowContext(ctx, `PRAGMA quick_check;`).Scan(&rep.QuickCheck); err != nil {
+			return err
+		}
+		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM runs;`).Scan(&rep.RunCount); err != nil {
+			return err
+		}
+		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM events;`).Scan(&rep.EventCount); err != nil {
+			return err
+		}
+		return nil
+	})
+	return rep, err
+}
+
 // ListEvents returns all signed events for a Run in sequence order.
 func (s *Store) ListEvents(ctx context.Context, runID string) ([]proof.Event, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	rows, err := s.db.QueryContext(ctx, `
+	var events []proof.Event
+	err := retryBusy(ctx, func() error {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		rows, err := s.db.QueryContext(ctx, `
 SELECT seq, schema_version, run_id, action_name, idempotency_key, event_type,
        timestamp_utc, actor, summary, details_json, key_id,
        previous_event_hash, event_hash, signature
 FROM events WHERE run_id = ? ORDER BY seq ASC`, runID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
 
-	var events []proof.Event
-	for rows.Next() {
-		var ev proof.Event
-		var detailsJSON string
-		if err := rows.Scan(
-			&ev.Seq, &ev.SchemaVersion, &ev.RunID, &ev.ActionName, &ev.IdempotencyKey, &ev.EventType,
-			&ev.TimestampUTC, &ev.Actor, &ev.Summary, &detailsJSON, &ev.KeyID,
-			&ev.PreviousEventHash, &ev.EventHash, &ev.Signature,
-		); err != nil {
-			return nil, err
-		}
-		if detailsJSON != "" && detailsJSON != "{}" && detailsJSON != "null" {
-			var d map[string]any
-			if err := json.Unmarshal([]byte(detailsJSON), &d); err != nil {
-				return nil, err
+		events = events[:0]
+		for rows.Next() {
+			var ev proof.Event
+			var detailsJSON string
+			if err := rows.Scan(
+				&ev.Seq, &ev.SchemaVersion, &ev.RunID, &ev.ActionName, &ev.IdempotencyKey, &ev.EventType,
+				&ev.TimestampUTC, &ev.Actor, &ev.Summary, &detailsJSON, &ev.KeyID,
+				&ev.PreviousEventHash, &ev.EventHash, &ev.Signature,
+			); err != nil {
+				return err
 			}
-			ev.Details = d
+			if detailsJSON != "" && detailsJSON != "{}" && detailsJSON != "null" {
+				var d map[string]any
+				if err := json.Unmarshal([]byte(detailsJSON), &d); err != nil {
+					return err
+				}
+				ev.Details = d
+			}
+			events = append(events, ev)
 		}
-		events = append(events, ev)
-	}
-	return events, rows.Err()
+		return rows.Err()
+	})
+	return events, err
 }
 
 const selectRunSQL = `

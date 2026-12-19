@@ -17,6 +17,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/sheringfords/seigo/internal/alert"
 	"github.com/sheringfords/seigo/internal/engine"
 	"github.com/sheringfords/seigo/internal/identity"
 	"github.com/sheringfords/seigo/internal/proof"
@@ -26,20 +27,20 @@ import (
 
 const (
 	DefaultCallTimeout = 60 * time.Second
-	maxLineBytes       = 8 * 1024 * 1024
 	maxAutoRetries     = 1
 )
 
 // Options configures the transparent MCP effect proxy.
 type Options struct {
-	Scope          string
-	ReadOnlyTools  []string
-	MutatingTools  []string
-	CallTimeout    time.Duration
-	WorkDir        string
-	Drivers        map[string]reconcile.Driver
-	Store          *store.Store
-	Identity       *proof.Identity
+	Scope         string
+	ReadOnlyTools []string
+	MutatingTools []string
+	CallTimeout   time.Duration
+	WorkDir       string
+	Drivers       map[string]reconcile.Driver
+	Notifier      *alert.Notifier
+	Store         *store.Store
+	Identity      *proof.Identity
 }
 
 // Proxy is a transparent stdio JSON-RPC 2.0 MCP proxy that intercepts mutating
@@ -47,14 +48,15 @@ type Options struct {
 // runs and Ed25519-signed events before forwarding, and blocks blind replay on
 // uncertain outcomes.
 type Proxy struct {
-	scope         string
-	store         *store.Store
-	identity      *proof.Identity
-	workDir       string
-	callTimeout   time.Duration
-	drivers       map[string]reconcile.Driver
-	explicitRO    map[string]bool
-	explicitMut   map[string]bool
+	scope       string
+	store       *store.Store
+	identity    *proof.Identity
+	workDir     string
+	callTimeout time.Duration
+	drivers     map[string]reconcile.Driver
+	notifier    *alert.Notifier
+	explicitRO  map[string]bool
+	explicitMut map[string]bool
 
 	metaMu        sync.RWMutex
 	toolReadOnly  map[string]bool // populated from downstream tools/list annotations.readOnlyHint
@@ -98,6 +100,7 @@ func New(opts Options) (*Proxy, error) {
 		workDir:      opts.WorkDir,
 		callTimeout:  timeout,
 		drivers:      opts.Drivers,
+		notifier:     opts.Notifier,
 		explicitRO:   ro,
 		explicitMut:  mut,
 		toolReadOnly: make(map[string]bool),
@@ -169,16 +172,20 @@ type toolCallParams struct {
 	Arguments json.RawMessage `json:"arguments"`
 }
 
-// RunCommand spawns the downstream MCP server command and proxies stdio until
-// upstream EOF, context cancellation, or fatal transport error.
+// RunCommand spawns the downstream MCP server command in its own process group,
+// passes stderr through cleanly, proxies stdio, and guarantees clean SIGTERM/SIGKILL
+// process-group teardown with zero zombie children on EOF or signal cancellation.
 func (p *Proxy) RunCommand(ctx context.Context, clientIn io.Reader, clientOut io.Writer, stderr io.Writer, cmdName string, cmdArgs []string) error {
-	cmd := exec.CommandContext(ctx, cmdName, cmdArgs...)
+	cmd := exec.Command(cmdName, cmdArgs...)
 	if p.workDir != "" {
 		cmd.Dir = p.workDir
 	}
 	if stderr != nil {
 		cmd.Stderr = stderr
 	}
+	// Isolate child into its own process group for clean teardown of subshells/npx trees.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+
 	downIn, err := cmd.StdinPipe()
 	if err != nil {
 		return fmt.Errorf("downstream stdin pipe: %w", err)
@@ -190,11 +197,69 @@ func (p *Proxy) RunCommand(ctx context.Context, clientIn io.Reader, clientOut io
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("start downstream mcp %q: %w", cmdName, err)
 	}
-	defer func() {
-		_ = downIn.Close()
-		_ = cmd.Wait()
+
+	waitDone := make(chan error, 1)
+	go func() {
+		waitDone <- cmd.Wait()
 	}()
-	return p.Serve(ctx, clientIn, clientOut, downOut, downIn)
+
+	teardown := func() {
+		_ = downIn.Close()
+		if cmd.Process == nil {
+			return
+		}
+		// Give child a brief grace window after closing stdin, then SIGTERM -> SIGKILL its process group.
+		select {
+		case <-waitDone:
+			return
+		case <-time.After(150 * time.Millisecond):
+		}
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
+		select {
+		case <-waitDone:
+			return
+		case <-time.After(1500 * time.Millisecond):
+		}
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		<-waitDone
+	}
+	defer teardown()
+
+	// If ctx cancels (SIGINT/SIGTERM), tear down the child process group immediately so Serve unblocks.
+	stopWatch := make(chan struct{})
+	defer close(stopWatch)
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = downIn.Close()
+			if cmd.Process != nil {
+				_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
+			}
+		case <-stopWatch:
+		}
+	}()
+
+	err = p.Serve(ctx, clientIn, clientOut, downOut, downIn)
+	if p.notifier != nil {
+		p.notifier.Flush(2 * time.Second)
+	}
+	if errors.Is(err, context.Canceled) {
+		return nil
+	}
+	return err
+}
+
+// readFrameLine reads a single newline-delimited JSON-RPC frame of arbitrary size
+// using bufio.Reader (avoiding bufio.Scanner's 64KB default token limit).
+func readFrameLine(r *bufio.Reader) ([]byte, error) {
+	line, err := r.ReadBytes('\n')
+	if err != nil {
+		if errors.Is(err, io.EOF) && len(line) > 0 {
+			return bytes.TrimRight(line, "\r\n"), nil
+		}
+		return nil, err
+	}
+	return bytes.TrimRight(line, "\r\n"), nil
 }
 
 type downEvent struct {
@@ -250,10 +315,17 @@ func (p *Proxy) Serve(ctx context.Context, clientIn io.Reader, clientOut io.Writ
 	}
 
 	go func() {
-		scanner := bufio.NewScanner(downOut)
-		scanner.Buffer(make([]byte, 0, 64*1024), maxLineBytes)
-		for scanner.Scan() {
-			line := append([]byte(nil), scanner.Bytes()...)
+		reader := bufio.NewReaderSize(downOut, 256*1024)
+		for {
+			line, err := readFrameLine(reader)
+			if err != nil {
+				if errors.Is(err, io.EOF) {
+					markDownDead(io.EOF)
+				} else {
+					markDownDead(err)
+				}
+				return
+			}
 			if len(bytes.TrimSpace(line)) == 0 {
 				continue
 			}
@@ -275,13 +347,8 @@ func (p *Proxy) Serve(ctx context.Context, clientIn io.Reader, clientOut io.Writ
 					continue
 				}
 			}
-			// Notification or server-initiated message: forward transparently.
+			// Server->client notification or server-initiated message: forward transparently.
 			_ = writeClient(line)
-		}
-		if err := scanner.Err(); err != nil {
-			markDownDead(err)
-		} else {
-			markDownDead(io.EOF)
 		}
 	}()
 
@@ -348,16 +415,21 @@ func (p *Proxy) Serve(ctx context.Context, clientIn io.Reader, clientOut io.Writ
 		}
 	}
 
-	scanner := bufio.NewScanner(clientIn)
-	scanner.Buffer(make([]byte, 0, 64*1024), maxLineBytes)
+	clientReader := bufio.NewReaderSize(clientIn, 256*1024)
 
-	for scanner.Scan() {
+	for {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		default:
 		}
-		rawLine := append([]byte(nil), scanner.Bytes()...)
+		rawLine, err := readFrameLine(clientReader)
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
+			return err
+		}
 		if len(bytes.TrimSpace(rawLine)) == 0 {
 			continue
 		}
@@ -438,7 +510,6 @@ func (p *Proxy) Serve(ctx context.Context, clientIn io.Reader, clientOut io.Writ
 			}
 		}
 	}
-	return scanner.Err()
 }
 
 func (p *Proxy) inspectToolsList(respLine []byte) {
@@ -614,6 +685,16 @@ func (p *Proxy) handleExistingProxyRun(
 	case engine.StateUncertain:
 		if drv := p.driverForTool(params.Name, existing.ActionName); drv != nil {
 			return p.handleUncertainProxyRunWithDriver(ctx, reqID, existing, drv, params, rawLine, roundTrip)
+		}
+		if p.notifier != nil {
+			p.notifier.Emit(alert.Payload{
+				Event:          "blocked_blind_replay",
+				RunID:          existing.ID,
+				ActionName:     existing.ActionName,
+				IdempotencyKey: existing.IdempotencyKey,
+				State:          existing.State,
+				Detail:         existing.ErrorSummary,
+			})
 		}
 		return toolErrorResponse(reqID, map[string]any{
 			"error":                engine.ErrBlindReplayBlocked.Error(),
@@ -912,6 +993,16 @@ func (p *Proxy) transitionUncertain(ctx context.Context, run *store.RunRecord, r
 			"reason": reason,
 		},
 	})
+	if p.notifier != nil {
+		p.notifier.Emit(alert.Payload{
+			Event:          "uncertain",
+			RunID:          run.ID,
+			ActionName:     run.ActionName,
+			IdempotencyKey: run.IdempotencyKey,
+			State:          run.State,
+			Detail:         reason,
+		})
+	}
 }
 
 func (p *Proxy) recoverIfStaleDispatched(ctx context.Context, run *store.RunRecord) error {

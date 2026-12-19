@@ -316,3 +316,83 @@ func TestProxyTimeoutEntersUncertainAndBlocksReplay(t *testing.T) {
 		t.Fatalf("expected exactly 1 downstream write, got %d", got)
 	}
 }
+
+func TestProxyLargeFramesAndServerNotifications(t *testing.T) {
+	dir := t.TempDir()
+	stateDir := filepath.Join(dir, config.DefaultStateDir)
+	id, _, err := proof.LoadOrCreateIdentity(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	p, err := proxy.New(proxy.Options{
+		Scope:         "large-mcp",
+		ReadOnlyTools: []string{"fetch_blob"},
+		CallTimeout:   2 * time.Second,
+		WorkDir:       dir,
+		Store:         st,
+		Identity:      id,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Custom downstream that emits a server->client notification AND a >160KB response frame.
+	bigPayload := strings.Repeat("A", 160*1024)
+	downInR, downInW := io.Pipe()
+	downOutR, downOutW := io.Pipe()
+	go func() {
+		defer func() { _ = downOutW.Close() }()
+		sc := bufio.NewScanner(downInR)
+		enc := json.NewEncoder(downOutW)
+		for sc.Scan() {
+			var req struct {
+				ID     json.RawMessage `json:"id"`
+				Method string          `json:"method"`
+			}
+			if err := json.Unmarshal(sc.Bytes(), &req); err != nil {
+				continue
+			}
+			if len(req.ID) == 0 {
+				continue
+			}
+			// Emit progress notification before replying.
+			_ = enc.Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"method":  "notifications/progress",
+				"params":  map[string]any{"progress": 50, "total": 100},
+			})
+			_ = enc.Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result": map[string]any{
+					"content": []map[string]any{{"type": "text", "text": bigPayload}},
+					"isError": false,
+				},
+			})
+		}
+	}()
+
+	var clientOut bytes.Buffer
+	clientIn := strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"fetch_blob","arguments":{}}}` + "\n")
+	if err := p.Serve(context.Background(), clientIn, &clientOut, downOutR, downInW); err != nil {
+		t.Fatalf("Serve failed on >160KB frame: %v", err)
+	}
+	_ = downInW.Close()
+
+	lines := strings.Split(strings.TrimSpace(clientOut.String()), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 frames (notification + large response), got %d", len(lines))
+	}
+	if !strings.Contains(lines[0], "notifications/progress") {
+		t.Fatalf("expected progress notification first, got %s", lines[0])
+	}
+	if len(lines[1]) < 160*1024 || !strings.Contains(lines[1], bigPayload[:100]) {
+		t.Fatalf("expected intact >160KB response frame, got len=%d", len(lines[1]))
+	}
+}

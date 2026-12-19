@@ -1,0 +1,27 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Vet
+        run: go vet ./...
+      - name: Test with race detector
+        run: go test -race -count=1 ./...
+      - name: Deterministic 1,000-schedule simulation
+        run: make sim
+      - name: Build static binary & stress tests
+        run: |
+          make build
+          python3 examples/stress.py
+          python3 examples/swarm_mcp_test.py
+          sh -n scripts/install.sh
