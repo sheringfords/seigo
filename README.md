@@ -43,7 +43,10 @@ seigo proxy --scope postgres -- npx -y @modelcontextprotocol/server-postgres
   ```
 - **Webhook alerts:** Pass `--webhook <url>` or set `SEIGO_WEBHOOK_URL` to emit non-blocking, timeout-bounded JSON POST alerts whenever a run enters `UNCERTAIN` or blocks a blind replay.
 - **Diagnostics:** Run `seigo doctor` to inspect shared state resolution, SQLite WAL health, and Ed25519 key permissions.
-- **Python & TypeScript helpers:** Drop-in wrappers for LangGraph / OpenAI Agents and Vercel AI SDK live in [examples/python/seigo_guard.py](examples/python/seigo_guard.py) and [examples/ts/seigo_guard.ts](examples/ts/seigo_guard.ts).
+- **Control Plane, HTTP/MCP Proxy & Embedded UI:** Run `seigo serve --listen 127.0.0.1:7700` (or `seigo ui`) for a single-binary HTTP/REST effect proxy (`/proxy/<target>/*`), Streamable-HTTP MCP proxy (`/mcp/<target>`), Control Plane API + SSE (`/v1/*`), and an embedded Linear-style web UI (`http://127.0.0.1:7700/`).
+- **Distributed PostgreSQL backend:** Pass `--dsn postgres://...` or set `SEIGO_DSN` to switch from local SQLite WAL to distributed PostgreSQL (`pgx/v5`) for multi-container swarms.
+- **Parameter-aware policies & circuit breakers:** Configure `deny_if`, `require_approval_if`, `auto_approve_if`, `max_runs_per_window` + `window`, and `max_open_uncertain` directly in `seigo.yaml` (deterministic, fail-closed, zero arbitrary code eval).
+- **Native async Python & TypeScript SDKs:** Zero-dependency HTTP clients with typed errors (`UncertainError`, `ApprovalRequiredError`, `PolicyDeniedError`, `CircuitBreakerOpenError`) and `@client.guard` / `seigoGuard(...)` live in [sdk/python/](sdk/python/) and [sdk/ts/](sdk/ts/).
 
 ## Quick CLI Trial
 
@@ -95,6 +98,9 @@ Configure `reconcile:` per action with one of three read-only drivers:
 
 - **`http`**: Read-only `GET` probe matching HTTP status codes (`committed_status`, `absent_status`) and optional nested `json_field` / `json_equals` assertions, plus `Idempotency-Key` header support.
 - **`sql`**: Read-only parameterized `SELECT EXISTS(...)` / `WITH` query against a target SQLite/SQL database (`PRAGMA query_only=ON`).
+- **`postgres`**: Read-only PostgreSQL transaction (`SET TRANSACTION READ ONLY`) running a parameterized `SELECT EXISTS(...)` probe via `pgx/v5`.
+- **`stripe`**: Injects `Idempotency-Key` and probes Stripe-compatible REST endpoints (`/v1/refunds`, `/v1/charges`, `/v1/payment_intents`) by metadata/key.
+- **`github`**: Probes GitHub REST API (`release`, `tag`, `pr`, `comment`) before permitting duplicate creation.
 - **`cmd`**: Generalized read-only `probe_cmd` shell probe (exit `0` = committed, configured `absent_exit_code` = absent, any other exit/signal/timeout = inconclusive).
 
 Every driver returns one of three honest verdicts:
@@ -199,6 +205,8 @@ seigo verify <proof.json>
 seigo mcp [--state <dir>]
 seigo proxy [--scope <name>] [--state <dir>] [--read-only-tools t1,t2] [--mutating-tools t3,t4] [--timeout 60s] [--webhook <url>] -- <downstream-mcp-cmd> [args...]
 seigo watch [--interval 500ms] [--json] [--from-start] [--state <dir>]
+seigo serve [--listen 127.0.0.1:7700] [--state <dir>] [--dsn postgres://...] [--webhook <url>]
+seigo ui [--listen 127.0.0.1:7700] [--state <dir>] [--dsn postgres://...]
 seigo doctor [--state <dir>]
 seigo wrap <claude|codex|cursor|generic> [--scope <name>] [--state <dir>] -- <mcp-cmd> [args...]
 ```

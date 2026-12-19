@@ -16,3 +16,6 @@
 *.db-wal
 *.db-shm
 coverage.out
+
+__pycache__/
+*.pyc

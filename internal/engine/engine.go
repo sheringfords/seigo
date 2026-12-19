@@ -18,6 +18,7 @@ import (
 	"github.com/sheringfords/seigo/internal/alert"
 	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/identity"
+	"github.com/sheringfords/seigo/internal/policy"
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/reconcile"
 	"github.com/sheringfords/seigo/internal/store"
@@ -61,7 +62,7 @@ const (
 // verification, Reconciliation, and signed Proof generation.
 type Engine struct {
 	Config   *config.Config
-	Store    *store.Store
+	Store    store.Backend
 	Identity *proof.Identity
 	WorkDir  string
 	Drivers  map[string]reconcile.Driver
@@ -112,7 +113,7 @@ type ReconcileRequest struct {
 }
 
 // New constructs an Engine.
-func New(cfg *config.Config, st *store.Store, id *proof.Identity, workDir string) *Engine {
+func New(cfg *config.Config, st store.Backend, id *proof.Identity, workDir string) *Engine {
 	return &Engine{
 		Config:   cfg,
 		Store:    st,
@@ -273,6 +274,27 @@ func (e *Engine) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 		return e.handleExistingRun(ctx, run, actionName, inputHash, act, renderedCmd, renderedVerify, req.Approve, actor)
 	}
 
+	// Evaluate global circuit breaker and action-level parameter-aware policy (fail-closed).
+	params := policy.ParamsFromStrings(inputs)
+	if e.Config != nil && e.Config.CircuitBreaker != nil {
+		if _, err := policy.Evaluate(ctx, e.Store, actionName, e.Config.CircuitBreaker, params, false); err != nil {
+			run.State = StateFailed
+			run.ErrorSummary = err.Error()
+			run.UpdatedAt = nowUTC()
+			_ = e.Store.UpdateRun(ctx, run)
+			return nil, err
+		}
+	}
+	polRes, err := policy.Evaluate(ctx, e.Store, actionName, act.Policy, params, act.RequireApproval)
+	if err != nil {
+		run.State = StateFailed
+		run.ErrorSummary = err.Error()
+		run.UpdatedAt = nowUTC()
+		_ = e.Store.UpdateRun(ctx, run)
+		return nil, err
+	}
+	effectiveRequireApproval := polRes.Decision == policy.DecisionRequireApproval
+
 	// New Run created by this caller.
 	if _, err := e.Store.AppendEvent(ctx, e.Identity, proof.Event{
 		RunID:          run.ID,
@@ -285,7 +307,7 @@ func (e *Engine) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 		Details: map[string]any{
 			"input_hash":       run.InputHash,
 			"redacted_inputs":  proof.RedactInputs(inputs),
-			"require_approval": act.RequireApproval,
+			"require_approval": effectiveRequireApproval,
 			"key_source":       keySource,
 		},
 	}); err != nil {
@@ -293,7 +315,7 @@ func (e *Engine) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 	}
 
 	// Approval gate.
-	if act.RequireApproval && !req.Approve {
+	if effectiveRequireApproval && !req.Approve {
 		run.State = StateAwaitingApproval
 		run.UpdatedAt = nowUTC()
 		if err := e.Store.UpdateRun(ctx, run); err != nil {

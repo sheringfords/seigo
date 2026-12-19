@@ -25,8 +25,59 @@ var validActionName = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{1,63}$`)
 
 // Config is the root seigo.yaml configuration.
 type Config struct {
-	Version int               `yaml:"version"`
-	Actions map[string]Action `yaml:"actions"`
+	Version        int                     `yaml:"version"`
+	Actions        map[string]Action       `yaml:"actions,omitempty"`
+	Targets        map[string]TargetConfig `yaml:"targets,omitempty"`
+	CircuitBreaker *PolicyConfig           `yaml:"circuit_breaker,omitempty"`
+}
+
+// StringList unmarshals either a single YAML string or a YAML sequence of strings.
+type StringList []string
+
+func (s *StringList) UnmarshalYAML(value *yaml.Node) error {
+	switch value.Kind {
+	case yaml.ScalarNode:
+		var single string
+		if err := value.Decode(&single); err != nil {
+			return err
+		}
+		if strings.TrimSpace(single) != "" {
+			*s = []string{single}
+		}
+		return nil
+	case yaml.SequenceNode:
+		var list []string
+		if err := value.Decode(&list); err != nil {
+			return err
+		}
+		*s = list
+		return nil
+	default:
+		return fmt.Errorf("expected string or list of strings, got YAML kind %d", value.Kind)
+	}
+}
+
+// PolicyConfig defines deterministic parameter-aware threshold rules, rate limits,
+// and circuit-breaker limits (no arbitrary code eval).
+type PolicyConfig struct {
+	DenyIf            StringList `yaml:"deny_if,omitempty"`
+	RequireApprovalIf StringList `yaml:"require_approval_if,omitempty"`
+	AutoApproveIf     StringList `yaml:"auto_approve_if,omitempty"`
+	MaxRunsPerWindow  int        `yaml:"max_runs_per_window,omitempty"`
+	Window            string     `yaml:"window,omitempty"`
+	MaxOpenUncertain  int        `yaml:"max_open_uncertain,omitempty"`
+	GlobalCircuit     bool       `yaml:"global_circuit,omitempty"`
+}
+
+// TargetConfig configures a downstream HTTP/REST or Streamable-HTTP MCP upstream
+// served by `seigo serve` under `/proxy/<name>/*` or `/mcp/<name>`.
+type TargetConfig struct {
+	BaseURL         string            `yaml:"base_url"`
+	Headers         map[string]string `yaml:"headers,omitempty"`
+	Timeout         string            `yaml:"timeout,omitempty"`
+	RequireApproval bool              `yaml:"require_approval,omitempty"`
+	Policy          *PolicyConfig     `yaml:"policy,omitempty"`
+	Reconcile       *ReconcileConfig  `yaml:"reconcile,omitempty"`
 }
 
 // Action defines a named, operator-configured consequential operation.
@@ -38,12 +89,13 @@ type Action struct {
 	VerifyTimeout   string           `yaml:"verify_timeout,omitempty"`
 	RequireApproval bool             `yaml:"require_approval,omitempty"`
 	RequiredInputs  []string         `yaml:"required_inputs,omitempty"`
+	Policy          *PolicyConfig    `yaml:"policy,omitempty"`
 	Reconcile       *ReconcileConfig `yaml:"reconcile,omitempty"`
 }
 
 // ReconcileConfig configures an authoritative read-only target reconciliation driver.
 type ReconcileConfig struct {
-	Driver           string            `yaml:"driver"` // "http", "sql", or "cmd"
+	Driver           string            `yaml:"driver"` // "http", "sql", "cmd", "postgres", "stripe", "github"
 	Timeout          string            `yaml:"timeout,omitempty"`
 	URL              string            `yaml:"url,omitempty"`
 	Headers          map[string]string `yaml:"headers,omitempty"`
@@ -58,6 +110,18 @@ type ReconcileConfig struct {
 	Args             []string          `yaml:"args,omitempty"`
 	ProbeCmd         string            `yaml:"probe_cmd,omitempty"`
 	AbsentExitCode   *int              `yaml:"absent_exit_code,omitempty"`
+	// Stripe driver fields
+	BaseURL     string `yaml:"base_url,omitempty"`
+	APIKey      string `yaml:"api_key,omitempty"`
+	APIKeyEnv   string `yaml:"api_key_env,omitempty"`
+	Resource    string `yaml:"resource,omitempty"` // "refunds", "charges", "payment_intents"
+	MetadataKey string `yaml:"metadata_key,omitempty"`
+	// GitHub driver fields
+	Repo     string `yaml:"repo,omitempty"`  // "owner/repo"
+	Token    string `yaml:"token,omitempty"`
+	TokenEnv string `yaml:"token_env,omitempty"`
+	Kind     string `yaml:"kind,omitempty"`  // "release", "tag", "pr", "comment"
+	Match    string `yaml:"match,omitempty"` // tag name, PR head/title, or comment marker
 }
 
 // TimeoutDuration parses the reconcile probe timeout, defaulting to 10s.
@@ -148,8 +212,8 @@ func (c *Config) Validate() error {
 	if c.Version != 1 {
 		return fmt.Errorf("unsupported config version %d (expected 1)", c.Version)
 	}
-	if len(c.Actions) == 0 {
-		return errors.New("at least one action must be configured")
+	if len(c.Actions) == 0 && len(c.Targets) == 0 {
+		return errors.New("at least one action or target must be configured")
 	}
 	for name, act := range c.Actions {
 		if !validActionName.MatchString(name) {
@@ -190,12 +254,20 @@ func validateReconcileConfig(actionName string, rc *ReconcileConfig) error {
 		if strings.TrimSpace(rc.URL) == "" {
 			return fmt.Errorf("action %q reconcile.url is required for http driver", actionName)
 		}
-	case "sql":
+	case "sql", "postgres":
 		if strings.TrimSpace(rc.DSN) == "" {
-			return fmt.Errorf("action %q reconcile.dsn is required for sql driver", actionName)
+			return fmt.Errorf("action %q reconcile.dsn is required for %s driver", actionName, rc.Driver)
 		}
 		if strings.TrimSpace(rc.Query) == "" {
-			return fmt.Errorf("action %q reconcile.query is required for sql driver", actionName)
+			return fmt.Errorf("action %q reconcile.query is required for %s driver", actionName, rc.Driver)
+		}
+	case "stripe":
+		if strings.TrimSpace(rc.Resource) == "" {
+			return fmt.Errorf("action %q reconcile.resource is required for stripe driver", actionName)
+		}
+	case "github":
+		if strings.TrimSpace(rc.Repo) == "" {
+			return fmt.Errorf("action %q reconcile.repo is required for github driver", actionName)
 		}
 	case "cmd":
 		if strings.TrimSpace(rc.ProbeCmd) == "" {
@@ -205,7 +277,7 @@ func validateReconcileConfig(actionName string, rc *ReconcileConfig) error {
 			return fmt.Errorf("action %q reconcile.probe_cmd: %w", actionName, err)
 		}
 	default:
-		return fmt.Errorf("action %q: unsupported reconcile.driver %q (expected http, sql, or cmd)", actionName, rc.Driver)
+		return fmt.Errorf("action %q: unsupported reconcile.driver %q (expected http, sql, postgres, stripe, github, or cmd)", actionName, rc.Driver)
 	}
 	return nil
 }

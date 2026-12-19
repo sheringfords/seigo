@@ -1,0 +1,141 @@
+/**
+ * Zero-dependency native async TypeScript SDK for `seigo serve`.
+ * Works with Node 18+, Bun, Deno, and Vercel AI SDK tool handlers.
+ */
+
+export class SeigoError extends Error {
+  constructor(
+    message: string,
+    public readonly status = 0,
+    public readonly runId?: string,
+    public readonly payload: Record<string, unknown> = {},
+  ) {
+    super(message);
+    this.name = "SeigoError";
+  }
+}
+
+export class UncertainError extends SeigoError {
+  constructor(message: string, status: number, runId?: string, payload?: Record<string, unknown>) {
+    super(message, status, runId, payload);
+    this.name = "UncertainError";
+  }
+}
+
+export class ApprovalRequiredError extends SeigoError {
+  constructor(message: string, status: number, runId?: string, payload?: Record<string, unknown>) {
+    super(message, status, runId, payload);
+    this.name = "ApprovalRequiredError";
+  }
+}
+
+export class PolicyDeniedError extends SeigoError {
+  constructor(message: string, status: number, runId?: string, payload?: Record<string, unknown>) {
+    super(message, status, runId, payload);
+    this.name = "PolicyDeniedError";
+  }
+}
+
+export class CircuitBreakerOpenError extends SeigoError {
+  constructor(message: string, status: number, runId?: string, payload?: Record<string, unknown>) {
+    super(message, status, runId, payload);
+    this.name = "CircuitBreakerOpenError";
+  }
+}
+
+export class SeigoClient {
+  private readonly baseUrl: string;
+
+  constructor(baseUrl = "http://127.0.0.1:7700") {
+    this.baseUrl = baseUrl.replace(/\/+$/, "");
+  }
+
+  private async request(
+    method: string,
+    path: string,
+    body?: Record<string, unknown>,
+    extraHeaders?: Record<string, string>,
+  ): Promise<{ status: number; data: Record<string, unknown> }> {
+    const headers: Record<string, string> = { Accept: "application/json", ...extraHeaders };
+    if (body !== undefined) headers["Content-Type"] = "application/json";
+
+    const res = await fetch(`${this.baseUrl}/${path.replace(/^\/+/, "")}`, {
+      method,
+      headers,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+    const text = await res.text();
+    let data: Record<string, unknown> = {};
+    try {
+      data = text.trim() ? (JSON.parse(text) as Record<string, unknown>) : {};
+    } catch {
+      data = { raw: text };
+    }
+    return { status: res.status, data };
+  }
+
+  async proxyPost(
+    target: string,
+    path: string,
+    payload: Record<string, unknown>,
+    opts?: { key?: string },
+  ): Promise<Record<string, unknown>> {
+    const headers: Record<string, string> = {};
+    if (opts?.key) headers["X-Seigo-Key"] = opts.key;
+    const { status, data } = await this.request("POST", `/proxy/${target}/${path.replace(/^\/+/, "")}`, payload, headers);
+    const runId = typeof data.run_id === "string" ? data.run_id : undefined;
+
+    if (status === 202 || data.approval_required === true) {
+      throw new ApprovalRequiredError(String(data.reason ?? "approval required"), status, runId, data);
+    }
+    if (status === 403 || data.error === "policy_denied") {
+      throw new PolicyDeniedError(String(data.detail ?? data.error ?? "policy denied"), status, runId, data);
+    }
+    if (status === 503 || data.error === "circuit_breaker_open") {
+      throw new CircuitBreakerOpenError(String(data.detail ?? data.error ?? "circuit breaker open"), status, runId, data);
+    }
+    if (status === 409 || status === 502 || data.state === "UNCERTAIN" || data.blocked_blind_replay === true) {
+      throw new UncertainError(String(data.detail ?? data.error ?? "uncertain outcome"), status, runId, data);
+    }
+    if (status >= 400) {
+      throw new SeigoError(`seigo proxy HTTP ${status}`, status, runId, data);
+    }
+    return data;
+  }
+
+  async health(): Promise<Record<string, unknown>> {
+    const { status, data } = await this.request("GET", "/v1/health");
+    if (status !== 200) throw new SeigoError(`health HTTP ${status}`, status, undefined, data);
+    return data;
+  }
+
+  async approve(runId: string, actor = "ts-sdk-operator"): Promise<Record<string, unknown>> {
+    const { status, data } = await this.request("POST", `/v1/runs/${runId}/approve`, { actor });
+    if (status >= 400) throw new SeigoError(`approve HTTP ${status}`, status, runId, data);
+    return data;
+  }
+
+  async reconcile(runId: string, disposition: "succeeded" | "failed" | "rolled_back", reason: string, actor = "ts-sdk-operator"): Promise<Record<string, unknown>> {
+    const { status, data } = await this.request("POST", `/v1/runs/${runId}/reconcile`, { disposition, reason, actor });
+    if (status >= 400) throw new SeigoError(`reconcile HTTP ${status}`, status, runId, data);
+    return data;
+  }
+
+  async verifyProof(runId: string): Promise<Record<string, unknown>> {
+    const { status, data } = await this.request("GET", `/v1/runs/${runId}/proof?verify=true`);
+    if (status >= 400) throw new SeigoError(`verify proof HTTP ${status}`, status, runId, data);
+    return data;
+  }
+}
+
+export function seigoGuard<TArgs extends unknown[]>(
+  client: SeigoClient,
+  target: string,
+  path: string,
+  buildPayload: (...args: TArgs) => Promise<Record<string, unknown>> | Record<string, unknown>,
+): (...args: TArgs) => Promise<Record<string, unknown>> {
+  return async (...args: TArgs) => {
+    const payload = await buildPayload(...args);
+    return client.proxyPost(target, path, payload);
+  };
+}

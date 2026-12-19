@@ -400,6 +400,34 @@ func (s *Store) ListRuns(ctx context.Context, limit int) ([]RunRecord, error) {
 	return out, err
 }
 
+// CountRunsSince counts runs created at or after sinceUTC (optionally filtered by actionName).
+func (s *Store) CountRunsSince(ctx context.Context, actionName, sinceUTC string) (int, error) {
+	var n int
+	err := retryBusy(ctx, func() error {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if actionName == "" {
+			return s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM runs WHERE created_at >= ?`, sinceUTC).Scan(&n)
+		}
+		return s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM runs WHERE action_name = ? AND created_at >= ?`, actionName, sinceUTC).Scan(&n)
+	})
+	return n, err
+}
+
+// CountOpenUncertain counts runs currently in UNCERTAIN state (optionally filtered by actionName).
+func (s *Store) CountOpenUncertain(ctx context.Context, actionName string) (int, error) {
+	var n int
+	err := retryBusy(ctx, func() error {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if actionName == "" {
+			return s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM runs WHERE state = 'UNCERTAIN'`).Scan(&n)
+		}
+		return s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM runs WHERE state = 'UNCERTAIN' AND action_name = ?`, actionName).Scan(&n)
+	})
+	return n, err
+}
+
 // AppendEvent atomically computes the next seq + previous_event_hash, signs the event, and inserts it.
 func (s *Store) AppendEvent(ctx context.Context, id *proof.Identity, ev proof.Event) (proof.Event, error) {
 	var signed proof.Event

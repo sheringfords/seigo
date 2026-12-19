@@ -36,6 +36,32 @@ func FromConfig(rc *config.ReconcileConfig) (Driver, error) {
 			Args:       rc.Args,
 			Timeout:    timeout,
 		}, nil
+	case "postgres":
+		return &PostgresDriver{
+			DSN:     rc.DSN,
+			Query:   rc.Query,
+			Args:    rc.Args,
+			Timeout: timeout,
+		}, nil
+	case "stripe":
+		return &StripeDriver{
+			BaseURL:     rc.BaseURL,
+			APIKey:      rc.APIKey,
+			APIKeyEnv:   rc.APIKeyEnv,
+			Resource:    rc.Resource,
+			MetadataKey: rc.MetadataKey,
+			Timeout:     timeout,
+		}, nil
+	case "github":
+		return &GitHubDriver{
+			BaseURL:  rc.BaseURL,
+			Repo:     rc.Repo,
+			Token:    rc.Token,
+			TokenEnv: rc.TokenEnv,
+			Kind:     rc.Kind,
+			Match:    rc.Match,
+			Timeout:  timeout,
+		}, nil
 	case "cmd":
 		return &CmdDriver{
 			Command:        rc.ProbeCmd,

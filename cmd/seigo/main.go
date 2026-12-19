@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -19,6 +20,7 @@ import (
 	"github.com/sheringfords/seigo/internal/mcp"
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/proxy"
+	"github.com/sheringfords/seigo/internal/server"
 	"github.com/sheringfords/seigo/internal/store"
 )
 
@@ -27,6 +29,7 @@ const version = "0.3.0"
 var (
 	globalStateDir   string
 	globalWebhookURL string
+	globalDSN        string
 )
 
 type inputList []string
@@ -44,6 +47,7 @@ func main() {
 func runCLI(args []string) int {
 	globalStateDir = ""
 	globalWebhookURL = ""
+	globalDSN = ""
 	args = parseLeadingGlobalFlags(args)
 	if len(args) == 0 {
 		printUsage()
@@ -81,6 +85,10 @@ func runCLI(args []string) int {
 		return cmdDoctor(args[1:])
 	case "wrap":
 		return cmdWrap(args[1:])
+	case "serve":
+		return cmdServe(args[1:])
+	case "ui":
+		return cmdServe(args[1:])
 	default:
 		fmt.Fprintf(os.Stderr, "unknown command: %s\n\n", args[0])
 		printUsage()
@@ -103,11 +111,24 @@ func parseLeadingGlobalFlags(args []string) []string {
 		case strings.HasPrefix(args[0], "--webhook="):
 			globalWebhookURL = strings.TrimPrefix(args[0], "--webhook=")
 			args = args[1:]
+		case args[0] == "--dsn" && len(args) >= 2:
+			globalDSN = args[1]
+			args = args[2:]
+		case strings.HasPrefix(args[0], "--dsn="):
+			globalDSN = strings.TrimPrefix(args[0], "--dsn=")
+			args = args[1:]
 		default:
 			return args
 		}
 	}
 	return args
+}
+
+func resolveDSNFlag(subFlag string) string {
+	if strings.TrimSpace(subFlag) != "" {
+		return subFlag
+	}
+	return globalDSN
 }
 
 func resolveStateFlag(subFlag string) string {
@@ -142,6 +163,8 @@ Commands:
   seigo mcp [--state <dir>]
   seigo proxy [--scope <name>] [--state <dir>] [--read-only-tools t1,t2] [--mutating-tools t3,t4] [--timeout 60s] [--webhook <url>] -- <downstream-mcp-cmd> [args...]
   seigo watch [--interval 500ms] [--json] [--from-start] [--state <dir>]
+  seigo serve [--listen 127.0.0.1:7700] [--state <dir>] [--dsn postgres://...] [--webhook <url>]
+  seigo ui [--listen 127.0.0.1:7700] [--state <dir>] [--dsn postgres://...]
   seigo doctor [--state <dir>]
   seigo wrap <claude|codex|cursor|generic> [--scope <name>] [--state <dir>] -- <mcp-cmd> [args...]
 `)
@@ -173,7 +196,7 @@ func openEngineWithOptions(requireConfig bool, stateFlag, webhookFlag string) (*
 	if err != nil {
 		return nil, nil, err
 	}
-	st, err := store.Open(res.Dir)
+	st, _, err := store.OpenBackend(context.Background(), res.Dir, resolveDSNFlag(""))
 	if err != nil {
 		return nil, nil, err
 	}
@@ -925,6 +948,83 @@ func shellQuote(s string) string {
 		return s
 	}
 	return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'"
+}
+
+func cmdServe(args []string) int {
+	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
+	listen := fs.String("listen", "127.0.0.1:7700", "HTTP listen address")
+	stateFlag := fs.String("state", "", "shared state directory (for SQLite backend)")
+	dsnFlag := fs.String("dsn", "", "PostgreSQL DSN (or set SEIGO_DSN)")
+	webhookFlag := fs.String("webhook", "", "webhook URL for UNCERTAIN/blocked replay alerts")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+
+	wd := workDir()
+	cfgPath := filepath.Join(wd, config.DefaultConfigFile)
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			return 1
+		}
+		cfg = &config.Config{Version: 1, Actions: map[string]config.Action{}, Targets: map[string]config.TargetConfig{}}
+	}
+
+	res := config.ResolveStateDir(wd, resolveStateFlag(*stateFlag))
+	id, _, err := proof.LoadOrCreateIdentity(res.Dir)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	be, backendKind, err := store.OpenBackend(ctx, res.Dir, resolveDSNFlag(*dsnFlag))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
+	defer func() { _ = be.Close() }()
+
+	notifier := alert.New(resolveWebhookFlag(*webhookFlag))
+	defer func() {
+		if notifier != nil {
+			notifier.Flush(2 * time.Second)
+		}
+	}()
+
+	srv := server.New(server.Options{
+		Config:      cfg,
+		Store:       be,
+		Identity:    id,
+		Notifier:    notifier,
+		WorkDir:     wd,
+		StateDir:    res.Dir,
+		BackendKind: backendKind,
+		Version:     version,
+	})
+
+	httpSrv := &http.Server{
+		Addr:              *listen,
+		Handler:           srv,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+
+	go func() {
+		<-ctx.Done()
+		shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = httpSrv.Shutdown(shutCtx)
+	}()
+
+	fmt.Fprintf(os.Stderr, "Seigo Control Plane & Proxy listening on http://%s (backend=%s, state=%s)\n", *listen, backendKind, res.Dir)
+	if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		fmt.Fprintf(os.Stderr, "server error: %v\n", err)
+		return 1
+	}
+	return 0
 }
 
 func splitCSV(s string) []string {

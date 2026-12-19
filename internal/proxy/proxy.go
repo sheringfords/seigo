@@ -39,7 +39,7 @@ type Options struct {
 	WorkDir       string
 	Drivers       map[string]reconcile.Driver
 	Notifier      *alert.Notifier
-	Store         *store.Store
+	Store         store.Backend
 	Identity      *proof.Identity
 }
 
@@ -49,7 +49,7 @@ type Options struct {
 // uncertain outcomes.
 type Proxy struct {
 	scope       string
-	store       *store.Store
+	store       store.Backend
 	identity    *proof.Identity
 	workDir     string
 	callTimeout time.Duration

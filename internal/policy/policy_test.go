@@ -1,0 +1,81 @@
+package policy_test
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/sheringfords/seigo/internal/config"
+	"github.com/sheringfords/seigo/internal/policy"
+	"github.com/sheringfords/seigo/internal/store"
+)
+
+func TestPolicyThresholdsDenyApproveAutoApprove(t *testing.T) {
+	pol := &config.PolicyConfig{
+		DenyIf:            config.StringList{"amount > 100000", "env == forbidden"},
+		RequireApprovalIf: config.StringList{"amount >= 5000"},
+		AutoApproveIf:     config.StringList{"amount < 5000"},
+	}
+	ctx := context.Background()
+
+	// 1. amount=150000 -> DENY
+	res, err := policy.Evaluate(ctx, nil, "refund", pol, map[string]any{"amount": 150000}, false)
+	if !errors.Is(err, policy.ErrPolicyDenied) || res.Decision != policy.DecisionDeny {
+		t.Fatalf("expected DENY, got res=%+v err=%v", res, err)
+	}
+
+	// 2. amount=10000 -> REQUIRE_APPROVAL
+	res, err = policy.Evaluate(ctx, nil, "refund", pol, map[string]any{"amount": 10000}, false)
+	if err != nil || res.Decision != policy.DecisionRequireApproval {
+		t.Fatalf("expected REQUIRE_APPROVAL, got res=%+v err=%v", res, err)
+	}
+
+	// 3. amount=2500 -> ALLOW (auto-approved even when defaultRequireApproval=true)
+	res, err = policy.Evaluate(ctx, nil, "refund", pol, map[string]any{"amount": 2500}, true)
+	if err != nil || res.Decision != policy.DecisionAllow {
+		t.Fatalf("expected ALLOW via auto_approve_if, got res=%+v err=%v", res, err)
+	}
+
+	// 4. String equality deny
+	res, err = policy.Evaluate(ctx, nil, "refund", pol, map[string]any{"amount": 100, "env": "forbidden"}, false)
+	if !errors.Is(err, policy.ErrPolicyDenied) {
+		t.Fatalf("expected string deny_if to block, got res=%+v err=%v", res, err)
+	}
+}
+
+func TestCircuitBreakerAndSlidingWindowRateLimit(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+	ctx := context.Background()
+	now := time.Now().UTC().Format("2006-01-02T15:04:05.000000Z")
+
+	// Seed 2 UNCERTAIN runs for action "billing.refund".
+	for i, id := range []string{"run_u1", "run_u2"} {
+		if err := st.CreateRun(ctx, store.RunRecord{
+			ID: id, ActionName: "billing.refund", IdempotencyKey: "k-u-" + id,
+			Inputs: map[string]string{}, InputHash: "h", State: "UNCERTAIN",
+			CreatedAt: now, UpdatedAt: now,
+		}); err != nil {
+			t.Fatalf("seed %d: %v", i, err)
+		}
+	}
+
+	// Circuit breaker trips at max_open_uncertain=2.
+	pol := &config.PolicyConfig{MaxOpenUncertain: 2}
+	res, err := policy.Evaluate(ctx, st, "billing.refund", pol, map[string]any{}, false)
+	if !errors.Is(err, policy.ErrCircuitBreakerOpen) || res.Decision != policy.DecisionCircuitOpen {
+		t.Fatalf("expected circuit breaker open, got res=%+v err=%v", res, err)
+	}
+
+	// Sliding-window rate limit trips at max_runs_per_window=2 in 1m.
+	ratePol := &config.PolicyConfig{MaxRunsPerWindow: 2, Window: "1m"}
+	res, err = policy.Evaluate(ctx, st, "billing.refund", ratePol, map[string]any{}, false)
+	if !errors.Is(err, policy.ErrCircuitBreakerOpen) || res.Decision != policy.DecisionCircuitOpen {
+		t.Fatalf("expected rate limit trip, got res=%+v err=%v", res, err)
+	}
+}
