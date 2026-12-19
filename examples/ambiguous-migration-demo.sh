@@ -35,7 +35,7 @@ echo "==> 2. Agent requests migrate.database without approval (fails closed -> A
 "$BIN" run migrate.database \
   --key "mig:prod:0042" \
   --input database=prod_ledger \
-  --input migration=0042_add_ledger_index
+  --input migration=0042_add_ledger_index && exit 1 || test "$?" -eq 4
 
 echo ""
 echo "==> 3. Operator approves & dispatches — command times out mid-flight (-> UNCERTAIN)..."
@@ -47,6 +47,7 @@ RUN_OUT="$("$BIN" run migrate.database \
   --approve 2>&1)"
 RUN_EXIT=$?
 set -e
+test "$RUN_EXIT" -eq 3
 echo "$RUN_OUT"
 echo "(exit code: $RUN_EXIT)"
 
@@ -62,6 +63,7 @@ set +e
   --approve
 RETRY_EXIT=$?
 set -e
+test "$RETRY_EXIT" -eq 3
 echo "(blind retry exit code: $RETRY_EXIT — blocked as expected)"
 
 echo ""
@@ -89,6 +91,7 @@ set +e
 "$BIN" verify proof_tampered.json
 TAMPER_EXIT=$?
 set -e
+test "$TAMPER_EXIT" -eq 1
 echo "(tampered verify exit code: $TAMPER_EXIT — rejected as expected)"
 
 echo ""

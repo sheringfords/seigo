@@ -9,7 +9,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"os/user"
+
 	"strings"
 	"sync"
 	"syscall"
@@ -25,6 +25,7 @@ const (
 	StatePending          = "PENDING"
 	StateAwaitingApproval = "AWAITING_APPROVAL"
 	StateDispatched       = "DISPATCHED"
+	StateReported         = "REPORTED_SUCCESS"
 	StateVerified         = "VERIFIED"
 	StateFailed           = "FAILED"
 	StateUncertain        = "UNCERTAIN"
@@ -75,6 +76,12 @@ type RunResult struct {
 	Deduplicated       bool
 	BlockedBlindReplay bool
 	AwaitingApproval   bool
+}
+
+// Succeeded excludes in-flight work and unsuccessful operator dispositions.
+func (r RunResult) Succeeded() bool {
+	return r.Run.State == StateVerified || r.Run.State == StateReported ||
+		(r.Run.State == StateReconciled && r.Run.ReconciliationDisposition == DispositionSucceeded)
 }
 
 // ReconcileRequest records an explicit human disposition for an UNCERTAIN Run.
@@ -327,6 +334,9 @@ func (e *Engine) handleExistingRun(
 	}
 
 	if existing.State == StateAwaitingApproval && approve {
+		if existing.CommandRendered != renderedCmd.Command {
+			return nil, errors.New("command changed since approval request; inspect the action before submitting a new request")
+		}
 		return e.claimAndDispatch(ctx, existing, StateAwaitingApproval, act, renderedCmd, renderedVerify, actor)
 	}
 
@@ -455,8 +465,8 @@ func (e *Engine) claimAndDispatch(
 		return nil, fmt.Errorf("record target_reported event: %w", err)
 	}
 
-	// Case A: Ambiguous execution (timeout, signal, or ambiguous exit code).
-	if execRes.IsAmbiguous() {
+	// A command may fail after committing a write. An exit code alone cannot rule that out.
+	if !execRes.successful() {
 		run.State = StateUncertain
 		run.ErrorSummary = targetSummary
 		run.UpdatedAt = nowUTC()
@@ -482,32 +492,7 @@ func (e *Engine) claimAndDispatch(
 		return &RunResult{Run: run}, nil
 	}
 
-	// Case B: Clean non-zero failure.
-	if execRes.ExitCode != 0 {
-		run.State = StateFailed
-		run.ErrorSummary = fmt.Sprintf("command exited with code %d", execRes.ExitCode)
-		run.UpdatedAt = nowUTC()
-		if err := e.Store.UpdateRun(ctx, run); err != nil {
-			return nil, fmt.Errorf("update failed state: %w", err)
-		}
-		if _, err := e.Store.AppendEvent(ctx, e.Identity, proof.Event{
-			RunID:          run.ID,
-			ActionName:     run.ActionName,
-			IdempotencyKey: run.IdempotencyKey,
-			EventType:      proof.EventFailed,
-			TimestampUTC:   nowUTC(),
-			Actor:          "seigo",
-			Summary:        fmt.Sprintf("Run failed cleanly with exit code %d", execRes.ExitCode),
-			Details: map[string]any{
-				"exit_code": execRes.ExitCode,
-			},
-		}); err != nil {
-			return nil, fmt.Errorf("record failed event: %w", err)
-		}
-		return &RunResult{Run: run}, nil
-	}
-
-	// Case C: Target reported exit 0. Run independent verify_cmd if configured.
+	// Target reported exit 0. Run independent verify_cmd if configured.
 	if strings.TrimSpace(act.VerifyCmd) != "" {
 		vTimeout, err := act.VerifyTimeoutDuration()
 		if err != nil {
@@ -516,7 +501,7 @@ func (e *Engine) claimAndDispatch(
 		vRes := runShellCommand(ctx, e.WorkDir, renderedVerify.Command, append(renderedVerify.Env, metaEnv...), vTimeout)
 		run.VerifyOutput = vRes.Output
 
-		if vRes.ExitCode == 0 && !vRes.IsAmbiguous() {
+		if vRes.successful() {
 			run.State = StateVerified
 			run.UpdatedAt = nowUTC()
 			if err := e.Store.UpdateRun(ctx, run); err != nil {
@@ -578,7 +563,7 @@ func (e *Engine) claimAndDispatch(
 		return &RunResult{Run: run}, nil
 	}
 
-	run.State = StateVerified
+	run.State = StateReported
 	run.UpdatedAt = nowUTC()
 	if err := e.Store.UpdateRun(ctx, run); err != nil {
 		return nil, fmt.Errorf("update verified state: %w", err)
@@ -617,10 +602,7 @@ func (e *Engine) Reconcile(ctx context.Context, req ReconcileRequest) (*store.Ru
 	run.ReconciledAt = now
 	run.UpdatedAt = now
 
-	if err := e.Store.UpdateRun(ctx, *run); err != nil {
-		return nil, fmt.Errorf("update reconciled run: %w", err)
-	}
-	if _, err := e.Store.AppendEvent(ctx, e.Identity, proof.Event{
+	if err := e.Store.Reconcile(ctx, e.Identity, *run, proof.Event{
 		RunID:          run.ID,
 		ActionName:     run.ActionName,
 		IdempotencyKey: run.IdempotencyKey,
@@ -730,17 +712,8 @@ type shellResult struct {
 	DurationMS  int64
 }
 
-func (r shellResult) IsAmbiguous() bool {
-	if r.TimedOut || r.Signaled {
-		return true
-	}
-	// Standard ambiguous/interrupted exit codes:
-	// 124 = timeout, 130 = SIGINT, 137 = SIGKILL, 143 = SIGTERM, 75 = EX_TEMPFAIL.
-	switch r.ExitCode {
-	case 75, 124, 130, 137, 143:
-		return true
-	}
-	return !r.HasExitCode && r.ErrText != ""
+func (r shellResult) successful() bool {
+	return r.HasExitCode && r.ExitCode == 0 && !r.TimedOut && !r.Signaled && r.ErrText == ""
 }
 
 func runShellCommand(parentCtx context.Context, workDir, command string, extraEnv []string, timeout time.Duration) shellResult {
@@ -845,9 +818,7 @@ func resolveActor(actor string) string {
 	if s := strings.TrimSpace(actor); s != "" {
 		return s
 	}
-	if u, err := user.Current(); err == nil && u.Username != "" {
-		return u.Username
-	}
+
 	return "local-operator"
 }
 

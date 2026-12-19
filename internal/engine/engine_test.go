@@ -118,7 +118,12 @@ func TestApprovalGate(t *testing.T) {
 		t.Fatalf("expected no execution output before approval, got %q", res1.Run.TargetOutput)
 	}
 
-	// With --approve and same key: dispatches the exact same Run and verifies.
+	original := eng.Config.Actions["deploy.production"]
+	eng.Config.Actions["deploy.production"] = config.Action{Command: "echo changed", RequireApproval: true}
+	if _, err := eng.Run(ctx, engine.RunRequest{ActionName: "deploy.production", IdempotencyKey: "prod-rel-9", Approve: true}); err == nil {
+		t.Fatal("approved a changed command")
+	}
+	eng.Config.Actions["deploy.production"] = original
 	res2, err := eng.Run(ctx, engine.RunRequest{
 		ActionName:     "deploy.production",
 		IdempotencyKey: "prod-rel-9",
@@ -128,8 +133,8 @@ func TestApprovalGate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("approved run failed: %v", err)
 	}
-	if res2.Run.ID != res1.Run.ID || res2.Run.State != engine.StateVerified {
-		t.Fatalf("expected same run %s in VERIFIED, got %s %s", res1.Run.ID, res2.Run.ID, res2.Run.State)
+	if res2.Run.ID != res1.Run.ID || res2.Run.State != engine.StateReported {
+		t.Fatalf("expected same run %s in REPORTED_SUCCESS, got %s %s", res1.Run.ID, res2.Run.ID, res2.Run.State)
 	}
 	if res2.Run.TargetOutput != "prod-ok" {
 		t.Fatalf("unexpected output: %q", res2.Run.TargetOutput)
@@ -218,7 +223,7 @@ func TestVerifyCmdFailureMovesRunToUncertain(t *testing.T) {
 	}
 }
 
-func TestCleanNonZeroExitEntersFailed(t *testing.T) {
+func TestNonZeroExitNeedsReconciliation(t *testing.T) {
 	eng, _ := newTestEngine(t, map[string]config.Action{
 		"publish.package": {
 			Command: "echo 'invalid token' && exit 2",
@@ -232,8 +237,8 @@ func TestCleanNonZeroExitEntersFailed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if res.Run.State != engine.StateFailed {
-		t.Fatalf("expected FAILED on clean exit 2, got %s", res.Run.State)
+	if res.Run.State != engine.StateUncertain {
+		t.Fatalf("expected UNCERTAIN on exit 2, got %s", res.Run.State)
 	}
 }
 
@@ -413,8 +418,8 @@ func TestShellInjectionBlockedEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Run failed: %v", err)
 	}
-	if res.Run.State != engine.StateVerified {
-		t.Fatalf("expected VERIFIED, got %s", res.Run.State)
+	if res.Run.State != engine.StateReported {
+		t.Fatalf("expected REPORTED_SUCCESS, got %s", res.Run.State)
 	}
 	if _, statErr := os.Stat(canary); statErr == nil {
 		t.Fatal("SHELL INJECTION EXECUTED through Engine.Run!")

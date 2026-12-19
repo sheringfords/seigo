@@ -385,7 +385,6 @@ type VerifyResult struct {
 	RootHash       string
 	RunID          string
 	ActionName     string
-	State          string
 }
 
 // VerifyBundle performs strict, fail-closed offline verification of a Proof Bundle.
@@ -460,7 +459,6 @@ func VerifyBundle(b Bundle) (*VerifyResult, error) {
 		RootHash:       b.RootHash,
 		RunID:          b.Run.RunID,
 		ActionName:     b.Run.ActionName,
-		State:          b.Run.State,
 	}, nil
 }
 

@@ -93,7 +93,7 @@ func (s *Server) handleRequest(ctx context.Context, req rpcRequest) rpcResponse 
 				"protocolVersion": ProtocolVersion,
 				"serverInfo": map[string]any{
 					"name":    "seigo",
-					"version": "0.1.0",
+					"version": "0.2.0-alpha.1",
 				},
 				"capabilities": map[string]any{
 					"tools": map[string]any{},
@@ -171,11 +171,13 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 		if err := json.Unmarshal(rawArgs, &args); err != nil {
 			return map[string]any{"error": "invalid arguments: " + err.Error()}, true
 		}
+		if args.Approve {
+			return map[string]any{"error": "approval requires the operator CLI"}, true
+		}
 		res, err := s.engine.Run(ctx, engine.RunRequest{
 			ActionName:     args.Action,
 			IdempotencyKey: args.IdempotencyKey,
 			Inputs:         args.Inputs,
-			Approve:        args.Approve,
 			Actor:          "mcp-agent",
 		})
 		if err != nil {
@@ -198,7 +200,8 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 			"target_output":     res.Run.TargetOutput,
 			"verify_output":     res.Run.VerifyOutput,
 			"error_summary":     res.Run.ErrorSummary,
-		}, false
+			"disposition":       res.Run.ReconciliationDisposition,
+		}, !res.Succeeded()
 
 	case "seigo_get_run":
 		var args struct {
@@ -283,10 +286,6 @@ func toolDefinitions() []map[string]any {
 						"type":                 "object",
 						"additionalProperties": map[string]any{"type": "string"},
 						"description":          "Key-value inputs for the action command template.",
-					},
-					"approve": map[string]any{
-						"type":        "boolean",
-						"description": "Explicitly approve an action that has require_approval: true.",
 					},
 				},
 				"required": []string{"action", "idempotency_key"},

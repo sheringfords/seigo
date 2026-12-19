@@ -18,4 +18,4 @@ demo:
 	bash examples/ambiguous-migration-demo.sh
 
 clean:
-	rm -rf bin/ seigo .seigo/
+	rm -f $(BIN) seigo

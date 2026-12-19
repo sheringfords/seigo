@@ -17,7 +17,7 @@ import (
 	"github.com/sheringfords/seigo/internal/store"
 )
 
-const version = "0.1.0"
+const version = "0.2.0-alpha.1"
 
 type inputList []string
 
@@ -224,16 +224,19 @@ func cmdRun(args []string) int {
 	}
 
 	switch r.State {
+	case engine.StatePending, engine.StateDispatched:
+		return 4
 	case engine.StateAwaitingApproval:
 		fmt.Printf("\nApproval required. Re-run with `--approve` and the same `--key %s` to dispatch.\n", r.IdempotencyKey)
-		return 0
+		return 4
 	case engine.StateUncertain:
 		fmt.Printf("\nExternal effect is UNCERTAIN. Blind replay is blocked.\nInspect external state, then run:\n  seigo reconcile %s --disposition <succeeded|failed|rolled_back> --reason \"...\"\n", r.ID)
 		return 3
-	case engine.StateFailed:
-		return 1
 	default:
-		return 0
+		if res.Succeeded() {
+			return 0
+		}
+		return 1
 	}
 }
 
@@ -310,7 +313,7 @@ func cmdReconcile(args []string) int {
 	fs := flag.NewFlagSet("reconcile", flag.ContinueOnError)
 	disposition := fs.String("disposition", "", "human disposition: succeeded, failed, or rolled_back")
 	reason := fs.String("reason", "", "audit reason explaining how external state was verified")
-	actor := fs.String("actor", "", "operator identity (defaults to OS user)")
+	actor := fs.String("actor", "", "operator label (defaults to local-operator)")
 	if err := fs.Parse(args[1:]); err != nil {
 		return 2
 	}
@@ -405,10 +408,9 @@ func cmdVerify(args []string) int {
 		fmt.Fprintf(os.Stderr, "VERIFY FAILED: %v\n", err)
 		return 1
 	}
-	fmt.Printf("VERIFIED OK\n")
+	fmt.Printf("EVENT SIGNATURES VERIFIED (bundled key only, excludes summary and claims)\n")
 	fmt.Printf("  Run ID:          %s\n", res.RunID)
 	fmt.Printf("  Action:          %s\n", res.ActionName)
-	fmt.Printf("  State:           %s\n", res.State)
 	fmt.Printf("  Events Verified: %d\n", res.EventsVerified)
 	fmt.Printf("  Signing Key:     %s\n", res.KeyID)
 	fmt.Printf("  Root Hash:       %s\n", res.RootHash)

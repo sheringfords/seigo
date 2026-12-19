@@ -1,61 +1,77 @@
 # Seigo
 
-**Safe execution boundary for consequential coding-agent actions: Action → Run → Proof (and exceptional Reconciliation).**
+**Stop an agent from repeating a command when the first attempt may already have worked.**
 
-Single static Go binary (`CGO_ENABLED=0`). Embedded SQLite (WAL mode). Ed25519-signed, hash-linked Proof bundles. Native stdio MCP server. Zero Docker, zero Postgres, zero signup.
+Seigo is a local CLI and stdio MCP server for operator-defined shell commands.
+For example, a backfill endpoint accepts a job and then drops the connection.
+With the same business key and workspace, Seigo refuses to submit it again.
+An operator checks the job system and records the outcome.
 
----
+## Try the alpha
 
-## Why Seigo
-
-Coding agents are great at proposing deploys, database migrations, and package releases — and dangerous when networks flake, commands time out, or retries happen blindly.
-
-Seigo routes consequential operations through named, operator-configured **Actions** (`seigo.yaml`), tracks every attempt as a durable, idempotent **Run** (`.seigo/seigo.db`), blocks blind replay whenever an external effect is **UNCERTAIN** (including if `seigo` itself crashes mid-dispatch), and produces an offline-verifiable Ed25519-signed **Proof** + ready-to-paste **GitHub PR Proof Card**.
-
-### Honest State Machine
-
-```text
-PENDING -> AWAITING_APPROVAL -> DISPATCHED -> VERIFIED | FAILED | UNCERTAIN -> RECONCILED
-```
-
-- **Idempotency (`--key`):** Concurrent or repeated submissions with the same business key deduplicate to the single Run; reusing a key with different action/inputs fails closed.
-- **No blind replay:** If a dispatched command times out, is killed, crashes mid-dispatch, or fails independent `verify_cmd`, the Run enters `UNCERTAIN` and **refuses blind replay** until an operator explicitly runs `seigo reconcile`.
-- **Shell-injection safe:** `--input k=v` values are bound strictly via environment variables (`SEIGO_INPUT_*`), never interpolated raw into the shell parser.
-- **Honest Proof:** Ed25519 signatures and SHA-256 hash links prove integrity and provenance of Seigo-observed events. They never pretend to cryptographically prove external-world correctness or exactly-once external side effects.
-
----
-
-## 60-Second Quick Start
+On macOS or Linux with Go 1.26 or newer, run these commands in an empty directory.
 
 ```bash
-# 1. Build the static single binary (bin/seigo)
-make build
-
-# 2. Run the 60-second ambiguous migration demo
-#    (approval gate -> mid-flight timeout -> UNCERTAIN -> blocked blind retry ->
-#     human reconciliation -> GitHub PR Proof Card -> offline verify + tamper rejection)
-make demo
+go install github.com/sheringfords/seigo/cmd/seigo@v0.2.0-alpha.1
+seigo init
+seigo run example.record --key example:42
+seigo run example.record --key example:42
+wc -l .seigo/example.log   # one line
 ```
 
-Or initialize in your own repo:
+Put your Go binary directory on PATH first. The starter action writes only a local receipt.
+For an existing workspace, init preserves your configuration. Review old starter actions
+before use. Earlier versions included simulated deploys and checks that only printed text.
+
+## Wrap a real command
+
+Replace the example in `seigo.yaml` with a command you control. For example, if you already
+have a backfill script and a read-only lookup script, use this configuration.
+
+```yaml
+version: 1
+actions:
+  backfill.start:
+    command: './ops/start-backfill --job {{.job}}'
+    verify_cmd: './ops/check-backfill-accepted --job {{.job}}'
+    required_inputs: [job]
+    require_approval: true
+    timeout: 30s
+```
+
+The scripts are yours to supply. Pass `SEIGO_IDEMPOTENCY_KEY` through to the target
+when supported. Disable unsafe retries inside the script or HTTP client.
 
 ```bash
-./bin/seigo init
-
-./bin/seigo run deploy.staging \
-  --key "deploy:api:v1.4.2" \
-  --input service=api \
-  --input version=v1.4.2
-
-./bin/seigo list
-./bin/seigo proof <run-id> --format markdown
-
-# Offline cryptographic verification
-./bin/seigo proof <run-id> --format json > proof.json
-./bin/seigo verify proof.json
+seigo run backfill.start --key backfill:orders:42 --input job=orders-42
+# After reviewing the command, scripts and target, an operator runs
+seigo run backfill.start --key backfill:orders:42 --input job=orders-42 --approve
 ```
 
----
+## What the result means
+
+- Exit 0 means the command reported success (`REPORTED_SUCCESS`), the configured check also passed (`VERIFIED`), or an operator recorded success (`RECONCILED`).
+- Exit 4 means approval is pending or work is in progress. Inspect the run before continuing.
+- Exit 3 means the outcome is uncertain. A timeout, nonzero exit, detected dispatch crash or failed check requires inspection. Wait for outstanding work to settle. Use `seigo reconcile` only after checking the target.
+- Exit 1 covers errors and failed or rolled-back dispositions. Exit 2 indicates invalid usage.
+
+A key stays consumed after reconciliation. A new key is a new operation.
+Existing records keep their original state labels, including older `VERIFIED` records without a check.
+
+## Trust and recovery limits
+
+- Use one initialized, persistent workspace per operation scope. Different keys, copies of the workspace, deleted state and independent CI runners can cause duplicate writes. Back up the SQLite database and signing key together.
+- MCP cannot grant approval. An agent with shell access, write access to scripts or configuration, or direct target credentials can bypass this control. Isolate those permissions. Actor names are labels.
+- Use trusted commands. Inputs, command output and reasons can be stored or included in exports. Keep secrets out of them and review proofs before sharing.
+- Offline verification checks the supplied event chain against its bundled key. Compare the key and chain tip with trusted records. Summary fields and claims are unsigned. A valid chain alone cannot establish completeness or external state.
+- This alpha does not atomically commit every state change with its event. An abrupt crash can leave incomplete evidence or a pending run. Inspect the target before any new submission.
+
+## Reproduce the failure tests
+
+From a checkout, run `make build && python3 examples/stress.py` with Python 3 and curl.
+A temporary loopback HTTP service counts every POST without deduplication. The test races CLI
+processes, drops replies, kills Seigo after the write, races operator decisions and checks MCP approval.
+`make demo` separately illustrates a simulated migration and offline event verification.
 
 ## Example GitHub PR Proof Card (`seigo proof <run-id> --format markdown`)
 
@@ -131,7 +147,7 @@ seigo mcp
 ## Development
 
 ```bash
-make build   # CGO_ENABLED=0 static binary -> bin/seigo
+make build   # CGO_ENABLED=0 binary -> bin/seigo
 make test    # go vet + go test
 make race    # go vet + go test -race
 make demo    # 60-second ambiguous migration demo

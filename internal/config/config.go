@@ -82,41 +82,13 @@ func (a Action) VerifyTimeoutDuration() (time.Duration, error) {
 func StarterYAML() string {
 	return `version: 1
 
-# Named consequential actions governed by Seigo (Action -> Run -> Proof).
-# Agents request actions by name with a stable business --key (idempotency key).
-# Inputs ({{.key}}) are passed safely via environment variables, never raw shell interpolation.
+# Local example only. Replace with an operator-reviewed command and check.
 actions:
-  deploy.staging:
-    description: "Deploy a build artifact to the staging environment"
-    command: "echo \"Deploying {{.service}}@{{.version}} to staging\""
-    verify_cmd: "echo \"Verified staging health for {{.service}}@{{.version}}\""
-    timeout: "30s"
-    require_approval: false
-    required_inputs: ["service", "version"]
-
-  deploy.production:
-    description: "Deploy a verified build to production (approval required)"
-    command: "echo \"Deploying {{.service}}@{{.version}} to production\""
-    verify_cmd: "echo \"Verified production health for {{.service}}@{{.version}}\""
-    timeout: "60s"
-    require_approval: true
-    required_inputs: ["service", "version"]
-
-  migrate.database:
-    description: "Apply a database migration with post-apply verification"
-    command: "echo \"Applying migration {{.migration}} to {{.database}}\""
-    verify_cmd: "echo \"Verified schema version {{.migration}} on {{.database}}\""
-    timeout: "30s"
-    require_approval: true
-    required_inputs: ["database", "migration"]
-
-  publish.package:
-    description: "Publish a versioned package release (approval required)"
-    command: "echo \"Publishing {{.package}}@{{.version}}\""
-    verify_cmd: "echo \"Verified {{.package}}@{{.version}} in registry\""
-    timeout: "60s"
-    require_approval: true
-    required_inputs: ["package", "version"]
+  example.record:
+    description: "Append a local receipt and check the recorded run ID"
+    command: 'printf "%s\n" "$SEIGO_RUN_ID" >> .seigo/example.log'
+    verify_cmd: 'grep -Fxq "$SEIGO_RUN_ID" .seigo/example.log'
+    timeout: "5s"
 `
 }
 

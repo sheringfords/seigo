@@ -59,10 +59,11 @@ func Open(stateDir string) (*Store, error) {
 	db.SetMaxOpenConns(1)
 
 	pragmas := []string{
+		// WAL initialization can contend with other CLI processes during recovery.
+		"PRAGMA busy_timeout=5000;",
 		"PRAGMA journal_mode=WAL;",
 		"PRAGMA synchronous=FULL;",
 		"PRAGMA foreign_keys=ON;",
-		"PRAGMA busy_timeout=5000;",
 	}
 	for _, p := range pragmas {
 		if _, err := db.Exec(p); err != nil {
@@ -327,45 +328,73 @@ func (s *Store) ListRuns(ctx context.Context, limit int) ([]RunRecord, error) {
 func (s *Store) AppendEvent(ctx context.Context, id *proof.Identity, ev proof.Event) (proof.Event, error) {
 	var signed proof.Event
 	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
-		var lastSeq int
-		var lastHash string
-		err := conn.QueryRowContext(ctx,
-			`SELECT seq, event_hash FROM events WHERE run_id = ? ORDER BY seq DESC LIMIT 1`,
-			ev.RunID,
-		).Scan(&lastSeq, &lastHash)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return err
-		}
+		var err error
+		signed, err = appendEvent(ctx, conn, id, ev)
+		return err
+	})
+	return signed, err
+}
 
-		ev.Seq = lastSeq + 1
-		ev.PreviousEventHash = lastHash
-
-		signed, err = id.SignEvent(ev)
+// Reconcile commits a single operator decision and its signed event together.
+func (s *Store) Reconcile(ctx context.Context, id *proof.Identity, r RunRecord, ev proof.Event) error {
+	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		result, err := conn.ExecContext(ctx, `UPDATE runs SET state = 'RECONCILED',
+            reconciliation_disposition = ?, reconciliation_reason = ?, reconciliation_actor = ?,
+            reconciled_at = ?, updated_at = ? WHERE id = ? AND state = 'UNCERTAIN'`,
+			r.ReconciliationDisposition, r.ReconciliationReason, r.ReconciliationActor, r.ReconciledAt, r.UpdatedAt, r.ID)
 		if err != nil {
 			return err
 		}
-
-		detailsJSON := "{}"
-		if len(signed.Details) > 0 {
-			b, err := json.Marshal(signed.Details)
-			if err != nil {
-				return err
-			}
-			detailsJSON = string(b)
+		n, err := result.RowsAffected()
+		if err != nil {
+			return err
 		}
+		if n != 1 {
+			return errors.New("run no longer uncertain")
+		}
+		_, err = appendEvent(ctx, conn, id, ev)
+		return err
+	})
+}
 
-		_, err = conn.ExecContext(ctx, `
+func appendEvent(ctx context.Context, conn *sql.Conn, id *proof.Identity, ev proof.Event) (proof.Event, error) {
+	var lastSeq int
+	var lastHash string
+	err := conn.QueryRowContext(ctx,
+		`SELECT seq, event_hash FROM events WHERE run_id = ? ORDER BY seq DESC LIMIT 1`,
+		ev.RunID,
+	).Scan(&lastSeq, &lastHash)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return proof.Event{}, err
+	}
+
+	ev.Seq = lastSeq + 1
+	ev.PreviousEventHash = lastHash
+
+	signed, err := id.SignEvent(ev)
+	if err != nil {
+		return proof.Event{}, err
+	}
+
+	detailsJSON := "{}"
+	if len(signed.Details) > 0 {
+		b, err := json.Marshal(signed.Details)
+		if err != nil {
+			return proof.Event{}, err
+		}
+		detailsJSON = string(b)
+	}
+
+	_, err = conn.ExecContext(ctx, `
 INSERT INTO events (
 	run_id, seq, schema_version, action_name, idempotency_key, event_type,
 	timestamp_utc, actor, summary, details_json, key_id,
 	previous_event_hash, event_hash, signature
 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			signed.RunID, signed.Seq, signed.SchemaVersion, signed.ActionName, signed.IdempotencyKey, signed.EventType,
-			signed.TimestampUTC, signed.Actor, signed.Summary, detailsJSON, signed.KeyID,
-			signed.PreviousEventHash, signed.EventHash, signed.Signature,
-		)
-		return err
-	})
+		signed.RunID, signed.Seq, signed.SchemaVersion, signed.ActionName, signed.IdempotencyKey, signed.EventType,
+		signed.TimestampUTC, signed.Actor, signed.Summary, detailsJSON, signed.KeyID,
+		signed.PreviousEventHash, signed.EventHash, signed.Signature,
+	)
 	return signed, err
 }
 
