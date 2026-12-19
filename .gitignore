@@ -1,0 +1,18 @@
+# Seigo local state & keys
+.seigo/
+
+# Built binaries
+/seigo
+/bin/
+*.exe
+
+# Local env & OS files
+.env
+.env.*
+.DS_Store
+
+# SQLite & test artifacts
+*.db
+*.db-wal
+*.db-shm
+coverage.out

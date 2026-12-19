@@ -1,0 +1,565 @@
+package proof
+
+import (
+	"bytes"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+)
+
+const (
+	SchemaVersion      = "seigo.proof.v1"
+	EventSchemaVersion = "1"
+	PrivateKeyFilename = "signing.key"
+	PublicKeyFilename  = "signing.pub"
+)
+
+// Event types recorded in a Run's hash-linked, Ed25519-signed log.
+const (
+	EventAuthorized            = "authorized"
+	EventApprovalRequested     = "approval_requested"
+	EventApproved              = "approved"
+	EventDispatched            = "dispatched"
+	EventTargetReported        = "target_reported"
+	EventIndependentlyVerified = "independently_verified"
+	EventVerificationFailed    = "verification_failed"
+	EventFailed                = "failed"
+	EventUncertain             = "uncertain"
+	EventReconciled            = "reconciled"
+)
+
+// Identity holds a local Ed25519 signing keypair.
+type Identity struct {
+	PrivateKey ed25519.PrivateKey
+	PublicKey  ed25519.PublicKey
+	KeyID      string
+	PublicPEM  string
+}
+
+// Event is a single hash-linked, Ed25519-signed record in a Run's proof log.
+type Event struct {
+	SchemaVersion     string         `json:"schema_version"`
+	Seq               int            `json:"seq"`
+	RunID             string         `json:"run_id"`
+	ActionName        string         `json:"action_name"`
+	IdempotencyKey    string         `json:"idempotency_key"`
+	EventType         string         `json:"event_type"`
+	TimestampUTC      string         `json:"timestamp_utc"`
+	Actor             string         `json:"actor,omitempty"`
+	Summary           string         `json:"summary"`
+	Details           map[string]any `json:"details,omitempty"`
+	KeyID             string         `json:"key_id"`
+	PreviousEventHash string         `json:"previous_event_hash"`
+	EventHash         string         `json:"event_hash"`
+	Signature         string         `json:"signature"`
+}
+
+// ClaimBoundary explicitly separates what Seigo observed, verified, and cannot prove.
+type ClaimBoundary struct {
+	Authorized            string `json:"authorized"`
+	Dispatched            string `json:"dispatched"`
+	TargetReported        string `json:"target_reported"`
+	IndependentlyVerified string `json:"independently_verified"`
+	Uncertain             string `json:"uncertain"`
+	Reconciled            string `json:"reconciled"`
+	ExternalWorldNotice   string `json:"external_world_notice"`
+}
+
+// RunSummary captures the immutable Run metadata inside a Proof bundle.
+type RunSummary struct {
+	RunID                     string            `json:"run_id"`
+	ActionName                string            `json:"action_name"`
+	IdempotencyKey            string            `json:"idempotency_key"`
+	State                     string            `json:"state"`
+	InputHash                 string            `json:"input_hash"`
+	RedactedInputs            map[string]string `json:"redacted_inputs,omitempty"`
+	ExitCode                  *int              `json:"exit_code,omitempty"`
+	ReconciliationDisposition string            `json:"reconciliation_disposition,omitempty"`
+	ReconciliationReason      string            `json:"reconciliation_reason,omitempty"`
+	ReconciliationActor       string            `json:"reconciliation_actor,omitempty"`
+	ReconciledAt              string            `json:"reconciled_at,omitempty"`
+	CreatedAt                 string            `json:"created_at"`
+	UpdatedAt                 string            `json:"updated_at"`
+}
+
+// Bundle is the self-contained, offline-verifiable Proof artifact for a Run.
+type Bundle struct {
+	SchemaVersion string        `json:"schema_version"`
+	GeneratedAt   string        `json:"generated_at"`
+	Run           RunSummary    `json:"run"`
+	KeyID         string        `json:"key_id"`
+	PublicKeyPEM  string        `json:"public_key_pem"`
+	RootHash      string        `json:"root_hash"`
+	Claims        ClaimBoundary `json:"claims"`
+	Events        []Event       `json:"events"`
+}
+
+// KeyIDFor derives the canonical key ID: "ed25519:<first-16-hex-of-sha256(raw-pubkey)>".
+func KeyIDFor(pub ed25519.PublicKey) string {
+	sum := sha256.Sum256(pub)
+	return "ed25519:" + hex.EncodeToString(sum[:])[:16]
+}
+
+// LoadOrCreateIdentity loads `.seigo/signing.key` or creates a new Ed25519 keypair.
+func LoadOrCreateIdentity(stateDir string) (*Identity, bool, error) {
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		return nil, false, fmt.Errorf("create state dir %s: %w", stateDir, err)
+	}
+	privPath := filepath.Join(stateDir, PrivateKeyFilename)
+	pubPath := filepath.Join(stateDir, PublicKeyFilename)
+
+	if data, err := os.ReadFile(privPath); err == nil {
+		id, err := parsePrivateKeyPEM(data)
+		if err != nil {
+			return nil, false, fmt.Errorf("load %s: %w", privPath, err)
+		}
+		if _, statErr := os.Stat(pubPath); os.IsNotExist(statErr) {
+			_ = os.WriteFile(pubPath, []byte(id.PublicPEM), 0o644)
+		}
+		return id, false, nil
+	} else if !os.IsNotExist(err) {
+		return nil, false, fmt.Errorf("read %s: %w", privPath, err)
+	}
+
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		return nil, false, fmt.Errorf("generate ed25519 key: %w", err)
+	}
+	privDER, err := x509.MarshalPKCS8PrivateKey(priv)
+	if err != nil {
+		return nil, false, fmt.Errorf("marshal private key: %w", err)
+	}
+	privPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: privDER})
+
+	pubDER, err := x509.MarshalPKIXPublicKey(pub)
+	if err != nil {
+		return nil, false, fmt.Errorf("marshal public key: %w", err)
+	}
+	pubPEM := pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: pubDER})
+
+	if err := os.WriteFile(privPath, privPEM, 0o600); err != nil {
+		return nil, false, fmt.Errorf("write %s: %w", privPath, err)
+	}
+	if err := os.WriteFile(pubPath, pubPEM, 0o644); err != nil {
+		return nil, false, fmt.Errorf("write %s: %w", pubPath, err)
+	}
+
+	return &Identity{
+		PrivateKey: priv,
+		PublicKey:  pub,
+		KeyID:      KeyIDFor(pub),
+		PublicPEM:  string(pubPEM),
+	}, true, nil
+}
+
+func parsePrivateKeyPEM(data []byte) (*Identity, error) {
+	block, _ := pem.Decode(data)
+	if block == nil {
+		return nil, errors.New("invalid PEM block")
+	}
+	parsed, err := x509.ParsePKCS8PrivateKey(block.Bytes)
+	if err != nil {
+		return nil, fmt.Errorf("parse PKCS8 private key: %w", err)
+	}
+	priv, ok := parsed.(ed25519.PrivateKey)
+	if !ok {
+		return nil, errors.New("key is not Ed25519")
+	}
+	pub := priv.Public().(ed25519.PublicKey)
+	pubDER, err := x509.MarshalPKIXPublicKey(pub)
+	if err != nil {
+		return nil, err
+	}
+	pubPEM := pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: pubDER})
+	return &Identity{
+		PrivateKey: priv,
+		PublicKey:  pub,
+		KeyID:      KeyIDFor(pub),
+		PublicPEM:  string(pubPEM),
+	}, nil
+}
+
+// ParsePublicKeyPEM decodes an Ed25519 PKIX public key PEM.
+func ParsePublicKeyPEM(pemStr string) (ed25519.PublicKey, error) {
+	block, _ := pem.Decode([]byte(pemStr))
+	if block == nil {
+		return nil, errors.New("invalid public key PEM")
+	}
+	parsed, err := x509.ParsePKIXPublicKey(block.Bytes)
+	if err != nil {
+		return nil, fmt.Errorf("parse PKIX public key: %w", err)
+	}
+	pub, ok := parsed.(ed25519.PublicKey)
+	if !ok {
+		return nil, errors.New("public key is not Ed25519")
+	}
+	return pub, nil
+}
+
+// CanonicalJSON serializes any JSON-compatible value into compact UTF-8 JSON
+// with lexicographically sorted keys and no HTML escaping.
+func CanonicalJSON(v any) ([]byte, error) {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return nil, err
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var generic any
+	if err := dec.Decode(&generic); err != nil {
+		return nil, err
+	}
+	var buf bytes.Buffer
+	if err := writeCanonical(&buf, generic); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+func writeCanonical(buf *bytes.Buffer, v any) error {
+	switch val := v.(type) {
+	case nil:
+		buf.WriteString("null")
+	case bool:
+		if val {
+			buf.WriteString("true")
+		} else {
+			buf.WriteString("false")
+		}
+	case json.Number:
+		buf.WriteString(val.String())
+	case string:
+		b, err := marshalStringNoEscape(val)
+		if err != nil {
+			return err
+		}
+		buf.Write(b)
+	case []any:
+		buf.WriteByte('[')
+		for i, item := range val {
+			if i > 0 {
+				buf.WriteByte(',')
+			}
+			if err := writeCanonical(buf, item); err != nil {
+				return err
+			}
+		}
+		buf.WriteByte(']')
+	case map[string]any:
+		keys := make([]string, 0, len(val))
+		for k := range val {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		buf.WriteByte('{')
+		for i, k := range keys {
+			if i > 0 {
+				buf.WriteByte(',')
+			}
+			kb, err := marshalStringNoEscape(k)
+			if err != nil {
+				return err
+			}
+			buf.Write(kb)
+			buf.WriteByte(':')
+			if err := writeCanonical(buf, val[k]); err != nil {
+				return err
+			}
+		}
+		buf.WriteByte('}')
+	default:
+		return fmt.Errorf("unsupported canonical JSON type %T", v)
+	}
+	return nil
+}
+
+func marshalStringNoEscape(s string) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(s); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
+}
+
+// HashInputs computes a deterministic SHA-256 hex digest of an input map.
+func HashInputs(inputs map[string]string) (string, error) {
+	if inputs == nil {
+		inputs = map[string]string{}
+	}
+	canon, err := CanonicalJSON(inputs)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(canon)
+	return hex.EncodeToString(sum[:]), nil
+}
+
+// RedactInputs returns a copy of inputs with secret-like keys masked.
+func RedactInputs(inputs map[string]string) map[string]string {
+	if len(inputs) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(inputs))
+	for k, v := range inputs {
+		lower := strings.ToLower(k)
+		if strings.Contains(lower, "secret") ||
+			strings.Contains(lower, "token") ||
+			strings.Contains(lower, "password") ||
+			strings.Contains(lower, "passwd") ||
+			strings.Contains(lower, "api_key") ||
+			strings.Contains(lower, "apikey") ||
+			strings.Contains(lower, "private_key") ||
+			strings.Contains(lower, "dsn") ||
+			strings.Contains(lower, "auth") {
+			out[k] = "[REDACTED]"
+		} else {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+// unsignedEventPayload returns the map of all event fields except event_hash and signature.
+func unsignedEventPayload(ev Event) (map[string]any, error) {
+	raw, err := json.Marshal(ev)
+	if err != nil {
+		return nil, err
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var m map[string]any
+	if err := dec.Decode(&m); err != nil {
+		return nil, err
+	}
+	delete(m, "event_hash")
+	delete(m, "signature")
+	return m, nil
+}
+
+// EventDigest computes the raw 32-byte SHA-256 digest of the canonical unsigned event.
+func EventDigest(ev Event) ([]byte, error) {
+	payload, err := unsignedEventPayload(ev)
+	if err != nil {
+		return nil, err
+	}
+	canon, err := CanonicalJSON(payload)
+	if err != nil {
+		return nil, err
+	}
+	sum := sha256.Sum256(canon)
+	return sum[:], nil
+}
+
+// SignEvent populates SchemaVersion, KeyID, EventHash, and Ed25519 Signature over the raw SHA-256 digest.
+func (id *Identity) SignEvent(ev Event) (Event, error) {
+	ev.SchemaVersion = EventSchemaVersion
+	ev.KeyID = id.KeyID
+	digest, err := EventDigest(ev)
+	if err != nil {
+		return Event{}, fmt.Errorf("compute event digest: %w", err)
+	}
+	ev.EventHash = hex.EncodeToString(digest)
+	sig := ed25519.Sign(id.PrivateKey, digest)
+	ev.Signature = base64.StdEncoding.EncodeToString(sig)
+	return ev, nil
+}
+
+// VerifyResult summarizes offline verification of a Proof Bundle.
+type VerifyResult struct {
+	Valid          bool
+	EventsVerified int
+	KeyID          string
+	RootHash       string
+	RunID          string
+	ActionName     string
+	State          string
+}
+
+// VerifyBundle performs strict, fail-closed offline verification of a Proof Bundle.
+// Any tampered byte in any event, broken hash link, wrong key, or invalid signature fails loudly.
+func VerifyBundle(b Bundle) (*VerifyResult, error) {
+	if b.SchemaVersion != SchemaVersion {
+		return nil, fmt.Errorf("unsupported proof schema_version %q (expected %q)", b.SchemaVersion, SchemaVersion)
+	}
+	if len(b.Events) == 0 {
+		return nil, errors.New("proof bundle contains zero events")
+	}
+	pub, err := ParsePublicKeyPEM(b.PublicKeyPEM)
+	if err != nil {
+		return nil, fmt.Errorf("invalid public_key_pem: %w", err)
+	}
+	derivedKeyID := KeyIDFor(pub)
+	if b.KeyID != derivedKeyID {
+		return nil, fmt.Errorf("key_id mismatch: bundle claims %q, public key derives %q", b.KeyID, derivedKeyID)
+	}
+
+	prevHash := ""
+	for i, ev := range b.Events {
+		expectedSeq := i + 1
+		if ev.Seq != expectedSeq {
+			return nil, fmt.Errorf("event %d: sequence mismatch (got %d, expected %d)", i, ev.Seq, expectedSeq)
+		}
+		if ev.SchemaVersion != EventSchemaVersion {
+			return nil, fmt.Errorf("event #%d: unsupported event schema_version %q", ev.Seq, ev.SchemaVersion)
+		}
+		if ev.RunID != b.Run.RunID {
+			return nil, fmt.Errorf("event #%d: run_id %q does not match bundle run_id %q", ev.Seq, ev.RunID, b.Run.RunID)
+		}
+		if ev.ActionName != b.Run.ActionName {
+			return nil, fmt.Errorf("event #%d: action_name %q does not match bundle action_name %q", ev.Seq, ev.ActionName, b.Run.ActionName)
+		}
+		if ev.IdempotencyKey != b.Run.IdempotencyKey {
+			return nil, fmt.Errorf("event #%d: idempotency_key mismatch", ev.Seq)
+		}
+		if ev.KeyID != derivedKeyID {
+			return nil, fmt.Errorf("event #%d: key_id %q does not match bundle key %q", ev.Seq, ev.KeyID, derivedKeyID)
+		}
+		if ev.PreviousEventHash != prevHash {
+			return nil, fmt.Errorf("event #%d: hash chain broken (got previous_event_hash %q, expected %q)", ev.Seq, ev.PreviousEventHash, prevHash)
+		}
+
+		digest, err := EventDigest(ev)
+		if err != nil {
+			return nil, fmt.Errorf("event #%d: compute digest: %w", ev.Seq, err)
+		}
+		expectedHash := hex.EncodeToString(digest)
+		if ev.EventHash != expectedHash {
+			return nil, fmt.Errorf("event #%d (%s): event_hash mismatch (tampered payload: recorded %s, computed %s)", ev.Seq, ev.EventType, ev.EventHash, expectedHash)
+		}
+		sigBytes, err := base64.StdEncoding.DecodeString(ev.Signature)
+		if err != nil {
+			return nil, fmt.Errorf("event #%d: invalid base64 signature: %w", ev.Seq, err)
+		}
+		if !ed25519.Verify(pub, digest, sigBytes) {
+			return nil, fmt.Errorf("event #%d (%s): Ed25519 signature verification failed", ev.Seq, ev.EventType)
+		}
+		prevHash = ev.EventHash
+	}
+
+	if b.RootHash != prevHash {
+		return nil, fmt.Errorf("root_hash mismatch: bundle claims %q, chain tail is %q", b.RootHash, prevHash)
+	}
+
+	return &VerifyResult{
+		Valid:          true,
+		EventsVerified: len(b.Events),
+		KeyID:          derivedKeyID,
+		RootHash:       b.RootHash,
+		RunID:          b.Run.RunID,
+		ActionName:     b.Run.ActionName,
+		State:          b.Run.State,
+	}, nil
+}
+
+// FormatJSON returns pretty-printed JSON of a Proof Bundle.
+func FormatJSON(b Bundle) (string, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(b); err != nil {
+		return "", err
+	}
+	return buf.String(), nil
+}
+
+// FormatTerminal renders a crisp human-readable proof summary for the terminal.
+func FormatTerminal(b Bundle) string {
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "SEIGO PROOF — %s\n", b.Run.RunID)
+	fmt.Fprintf(&sb, "============================================================\n")
+	fmt.Fprintf(&sb, "Action:          %s\n", b.Run.ActionName)
+	fmt.Fprintf(&sb, "Idempotency Key: %s\n", b.Run.IdempotencyKey)
+	fmt.Fprintf(&sb, "Final State:     %s\n", b.Run.State)
+	fmt.Fprintf(&sb, "Signing Key:     %s\n", b.KeyID)
+	fmt.Fprintf(&sb, "Root Hash:       %s\n", b.RootHash)
+	fmt.Fprintf(&sb, "\nHonest Claim Boundary:\n")
+	fmt.Fprintf(&sb, "  Authorized:             %s\n", b.Claims.Authorized)
+	fmt.Fprintf(&sb, "  Dispatched:             %s\n", b.Claims.Dispatched)
+	fmt.Fprintf(&sb, "  Target Reported:        %s\n", b.Claims.TargetReported)
+	fmt.Fprintf(&sb, "  Independently Verified: %s\n", b.Claims.IndependentlyVerified)
+	fmt.Fprintf(&sb, "  Uncertain:              %s\n", b.Claims.Uncertain)
+	fmt.Fprintf(&sb, "  Reconciled:             %s\n", b.Claims.Reconciled)
+	fmt.Fprintf(&sb, "\nSigned Event Chain (%d events):\n", len(b.Events))
+	for _, ev := range b.Events {
+		shortHash := ev.EventHash
+		if len(shortHash) > 12 {
+			shortHash = shortHash[:12]
+		}
+		fmt.Fprintf(&sb, "  #%d  %-22s  %s  [%s] %s\n", ev.Seq, ev.EventType, ev.TimestampUTC, shortHash, ev.Summary)
+	}
+	fmt.Fprintf(&sb, "\nNotice: %s\n", b.Claims.ExternalWorldNotice)
+	return sb.String()
+}
+
+// FormatMarkdown renders a ready-to-paste GitHub PR Proof Card.
+func FormatMarkdown(b Bundle) string {
+	badge := statusBadge(b.Run.State)
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "### %s Seigo Proof Card — `%s`\n\n", badge, b.Run.ActionName)
+	fmt.Fprintf(&sb, "| Field | Value |\n")
+	fmt.Fprintf(&sb, "| :--- | :--- |\n")
+	fmt.Fprintf(&sb, "| **Run ID** | `%s` |\n", b.Run.RunID)
+	fmt.Fprintf(&sb, "| **Action** | `%s` |\n", b.Run.ActionName)
+	fmt.Fprintf(&sb, "| **Idempotency Key** | `%s` |\n", b.Run.IdempotencyKey)
+	fmt.Fprintf(&sb, "| **State** | **%s** |\n", b.Run.State)
+	fmt.Fprintf(&sb, "| **Signing Key** | `%s` |\n", b.KeyID)
+	fmt.Fprintf(&sb, "| **Chain Root Hash** | `%s` |\n", b.RootHash)
+	if b.Run.ReconciliationDisposition != "" {
+		fmt.Fprintf(&sb, "| **Reconciliation** | `%s` by `%s` — %s |\n", b.Run.ReconciliationDisposition, b.Run.ReconciliationActor, b.Run.ReconciliationReason)
+	}
+
+	fmt.Fprintf(&sb, "\n#### Claim Boundary\n")
+	fmt.Fprintf(&sb, "- **Authorized:** %s\n", b.Claims.Authorized)
+	fmt.Fprintf(&sb, "- **Dispatched:** %s\n", b.Claims.Dispatched)
+	fmt.Fprintf(&sb, "- **Target Reported:** %s\n", b.Claims.TargetReported)
+	fmt.Fprintf(&sb, "- **Independently Verified:** %s\n", b.Claims.IndependentlyVerified)
+	fmt.Fprintf(&sb, "- **Uncertain:** %s\n", b.Claims.Uncertain)
+	fmt.Fprintf(&sb, "- **Reconciled:** %s\n", b.Claims.Reconciled)
+
+	fmt.Fprintf(&sb, "\n#### Signed Event Log (%d events, Ed25519 + SHA-256 chain)\n\n", len(b.Events))
+	fmt.Fprintf(&sb, "| # | Event | Timestamp (UTC) | Hash | Summary |\n")
+	fmt.Fprintf(&sb, "| ---: | :--- | :--- | :--- | :--- |\n")
+	for _, ev := range b.Events {
+		shortHash := ev.EventHash
+		if len(shortHash) > 12 {
+			shortHash = shortHash[:12]
+		}
+		summary := strings.ReplaceAll(ev.Summary, "|", "\\|")
+		fmt.Fprintf(&sb, "| %d | `%s` | `%s` | `%s` | %s |\n", ev.Seq, ev.EventType, ev.TimestampUTC, shortHash, summary)
+	}
+
+	fmt.Fprintf(&sb, "\n> **Integrity Notice:** %s\n", b.Claims.ExternalWorldNotice)
+	fmt.Fprintf(&sb, "> Verify offline: `seigo proof %s --format json > proof.json && seigo verify proof.json`\n", b.Run.RunID)
+	return sb.String()
+}
+
+func statusBadge(state string) string {
+	switch state {
+	case "VERIFIED":
+		return "[VERIFIED]"
+	case "RECONCILED":
+		return "[RECONCILED]"
+	case "UNCERTAIN":
+		return "[UNCERTAIN]"
+	case "AWAITING_APPROVAL":
+		return "[AWAITING APPROVAL]"
+	case "FAILED":
+		return "[FAILED]"
+	default:
+		return "[" + state + "]"
+	}
+}
