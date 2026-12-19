@@ -280,7 +280,7 @@ func toolDefinitions() []map[string]any {
 					},
 					"idempotency_key": map[string]any{
 						"type":        "string",
-						"description": "Stable business idempotency key for this Run.",
+						"description": "Optional business idempotency key (auto-derived from action+inputs if omitted).",
 					},
 					"inputs": map[string]any{
 						"type":                 "object",
@@ -288,7 +288,7 @@ func toolDefinitions() []map[string]any {
 						"description":          "Key-value inputs for the action command template.",
 					},
 				},
-				"required": []string{"action", "idempotency_key"},
+				"required": []string{"action"},
 			},
 		},
 		{

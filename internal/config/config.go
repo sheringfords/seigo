@@ -31,13 +31,48 @@ type Config struct {
 
 // Action defines a named, operator-configured consequential operation.
 type Action struct {
-	Description     string   `yaml:"description,omitempty"`
-	Command         string   `yaml:"command"`
-	VerifyCmd       string   `yaml:"verify_cmd,omitempty"`
-	Timeout         string   `yaml:"timeout,omitempty"`
-	VerifyTimeout   string   `yaml:"verify_timeout,omitempty"`
-	RequireApproval bool     `yaml:"require_approval,omitempty"`
-	RequiredInputs  []string `yaml:"required_inputs,omitempty"`
+	Description     string           `yaml:"description,omitempty"`
+	Command         string           `yaml:"command"`
+	VerifyCmd       string           `yaml:"verify_cmd,omitempty"`
+	Timeout         string           `yaml:"timeout,omitempty"`
+	VerifyTimeout   string           `yaml:"verify_timeout,omitempty"`
+	RequireApproval bool             `yaml:"require_approval,omitempty"`
+	RequiredInputs  []string         `yaml:"required_inputs,omitempty"`
+	Reconcile       *ReconcileConfig `yaml:"reconcile,omitempty"`
+}
+
+// ReconcileConfig configures an authoritative read-only target reconciliation driver.
+type ReconcileConfig struct {
+	Driver           string            `yaml:"driver"` // "http", "sql", or "cmd"
+	Timeout          string            `yaml:"timeout,omitempty"`
+	URL              string            `yaml:"url,omitempty"`
+	Headers          map[string]string `yaml:"headers,omitempty"`
+	CommittedStatus  []int             `yaml:"committed_status,omitempty"`
+	AbsentStatus     []int             `yaml:"absent_status,omitempty"`
+	JSONField        string            `yaml:"json_field,omitempty"`
+	JSONEquals       string            `yaml:"json_equals,omitempty"`
+	JSONAbsentEquals string            `yaml:"json_absent_equals,omitempty"`
+	SQLDriver        string            `yaml:"sql_driver,omitempty"`
+	DSN              string            `yaml:"dsn,omitempty"`
+	Query            string            `yaml:"query,omitempty"`
+	Args             []string          `yaml:"args,omitempty"`
+	ProbeCmd         string            `yaml:"probe_cmd,omitempty"`
+	AbsentExitCode   *int              `yaml:"absent_exit_code,omitempty"`
+}
+
+// TimeoutDuration parses the reconcile probe timeout, defaulting to 10s.
+func (r *ReconcileConfig) TimeoutDuration() (time.Duration, error) {
+	if r == nil || strings.TrimSpace(r.Timeout) == "" {
+		return 10 * time.Second, nil
+	}
+	d, err := time.ParseDuration(strings.TrimSpace(r.Timeout))
+	if err != nil {
+		return 0, fmt.Errorf("invalid reconcile.timeout %q: %w", r.Timeout, err)
+	}
+	if d <= 0 {
+		return 0, fmt.Errorf("reconcile.timeout must be positive, got %q", r.Timeout)
+	}
+	return d, nil
 }
 
 // RenderedCommand holds a shell command whose input placeholders reference
@@ -137,6 +172,40 @@ func (c *Config) Validate() error {
 				return fmt.Errorf("action %q: %w", name, err)
 			}
 		}
+		if act.Reconcile != nil {
+			if err := validateReconcileConfig(name, act.Reconcile); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func validateReconcileConfig(actionName string, rc *ReconcileConfig) error {
+	if _, err := rc.TimeoutDuration(); err != nil {
+		return fmt.Errorf("action %q: %w", actionName, err)
+	}
+	switch strings.ToLower(strings.TrimSpace(rc.Driver)) {
+	case "http":
+		if strings.TrimSpace(rc.URL) == "" {
+			return fmt.Errorf("action %q reconcile.url is required for http driver", actionName)
+		}
+	case "sql":
+		if strings.TrimSpace(rc.DSN) == "" {
+			return fmt.Errorf("action %q reconcile.dsn is required for sql driver", actionName)
+		}
+		if strings.TrimSpace(rc.Query) == "" {
+			return fmt.Errorf("action %q reconcile.query is required for sql driver", actionName)
+		}
+	case "cmd":
+		if strings.TrimSpace(rc.ProbeCmd) == "" {
+			return fmt.Errorf("action %q reconcile.probe_cmd is required for cmd driver", actionName)
+		}
+		if err := validateTemplateQuoting(rc.ProbeCmd); err != nil {
+			return fmt.Errorf("action %q reconcile.probe_cmd: %w", actionName, err)
+		}
+	default:
+		return fmt.Errorf("action %q: unsupported reconcile.driver %q (expected http, sql, or cmd)", actionName, rc.Driver)
 	}
 	return nil
 }

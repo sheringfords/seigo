@@ -1,4 +1,4 @@
-.PHONY: build test race demo clean
+.PHONY: build test race sim demo clean
 
 BIN := bin/seigo
 
@@ -13,6 +13,9 @@ test:
 race:
 	go vet ./...
 	go test -race -count=1 ./...
+
+sim:
+	go run ./cmd/seigo-sim --seed 20260301 --schedules 1000
 
 demo:
 	bash examples/ambiguous-migration-demo.sh

@@ -2,10 +2,9 @@
 
 **Stop an agent from repeating a command when the first attempt may already have worked.**
 
-Seigo is a local CLI and stdio MCP server for operator-defined shell commands.
-For example, a backfill endpoint accepts a job and then drops the connection.
-With the same business key and workspace, Seigo refuses to submit it again.
-An operator checks the job system and records the outcome.
+Seigo is a local crash-safe execution, MCP effect proxy, and authoritative reconciliation kernel for autonomous agents.
+For example, a backfill endpoint or downstream MCP tool accepts a write and then crashes or drops the connection.
+Seigo derives a deterministic SHA-256 operation identity, refuses blind replay on uncertain outcomes, and either auto-reconciles via an authoritative read-only target driver (`http`, `sql`, `cmd`) or escalates to an operator.
 
 ## Try the alpha
 
@@ -37,16 +36,49 @@ actions:
     required_inputs: [job]
     require_approval: true
     timeout: 30s
+    reconcile:
+      driver: http               # http | sql | cmd
+      url: 'http://127.0.0.1:8080/jobs/{{.job}}'
+      json_field: status
+      json_equals: committed
 ```
 
 The scripts are yours to supply. Pass `SEIGO_IDEMPOTENCY_KEY` through to the target
 when supported. Disable unsafe retries inside the script or HTTP client.
 
 ```bash
+# Explicit --key override, or omit --key to auto-derive op:<sha256> from action + canonical inputs
 seigo run backfill.start --key backfill:orders:42 --input job=orders-42
 # After reviewing the command, scripts and target, an operator runs
 seigo run backfill.start --key backfill:orders:42 --input job=orders-42 --approve
+# On UNCERTAIN runs with a configured driver, probe the target authoritatively:
+seigo reconcile --auto <run-id>
 ```
+
+## Transparent MCP Effect Proxy (`seigo proxy`)
+
+Wrap any downstream stdio MCP server without modifying the agent or the server:
+
+```bash
+seigo proxy --scope billing-mcp -- npx -y @example/billing-mcp-server
+```
+
+- Passes `initialize`, `tools/list`, `resources/*`, `prompts/*`, and read-only tools (`annotations.readOnlyHint: true` or `--read-only-tools`) through transparently.
+- Derives a canonical SHA-256 operation fingerprint (`op:<sha256>`) from `(server_scope, tool_name, canonical_sorted_json(arguments))` so retries across agent restarts, context compactions, or reordered JSON arguments map to the same operation.
+- Persists every mutating `tools/call` to SQLite WAL + Ed25519 hash-chained events *before* forwarding. If the downstream MCP process crashes, drops stdout, or times out mid-call, the run transitions to `UNCERTAIN` and blind replay is blocked.
+
+## Authoritative Target Reconciliation Drivers
+
+Configure `reconcile:` per action with one of three read-only drivers:
+
+- **`http`**: Read-only `GET` probe matching HTTP status codes (`committed_status`, `absent_status`) and optional nested `json_field` / `json_equals` assertions, plus `Idempotency-Key` header support.
+- **`sql`**: Read-only parameterized `SELECT EXISTS(...)` / `WITH` query against a target SQLite/SQL database (`PRAGMA query_only=ON`).
+- **`cmd`**: Generalized read-only `probe_cmd` shell probe (exit `0` = committed, configured `absent_exit_code` = absent, any other exit/signal/timeout = inconclusive).
+
+Every driver returns one of three honest verdicts:
+- `CONFIRMED_COMMITTED` → atomically transitions `UNCERTAIN → RECONCILED` (actor `seigo-auto:<driver>`, signed probe evidence attached).
+- `CONFIRMED_ABSENT` → records signed `probe_confirmed_absent` evidence and permits at most one controlled retry (or records an absent disposition via `seigo reconcile --auto`).
+- `INCONCLUSIVE` → fails closed, remains `UNCERTAIN`, blocks blind replay, and escalates to human `seigo reconcile`.
 
 ## What the result means
 
@@ -66,12 +98,12 @@ Existing records keep their original state labels, including older `VERIFIED` re
 - Offline verification checks the supplied event chain against its bundled key. Compare the key and chain tip with trusted records. Summary fields and claims are unsigned. A valid chain alone cannot establish completeness or external state.
 - This alpha does not atomically commit every state change with its event. An abrupt crash can leave incomplete evidence or a pending run. Inspect the target before any new submission.
 
-## Reproduce the failure tests
+## Reproduce the failure tests & 1,000-schedule simulation
 
-From a checkout, run `make build && python3 examples/stress.py` with Python 3 and curl.
-A temporary loopback HTTP service counts every POST without deduplication. The test races CLI
-processes, drops replies, kills Seigo after the write, races operator decisions and checks MCP approval.
-`make demo` separately illustrates a simulated migration and offline event verification.
+From a checkout:
+- `make sim` runs 1,000 deterministic fault-injection schedules (pinned seed `20260301`) across the HTTP driver, SQL driver, and MCP proxy (crashing before write, crashing after write before ACK, dropped TCP/EOF, concurrent duplicate callers, missing/reordered keys, inconclusive probe timeouts, and 1-byte proof tampering), asserting `duplicate_writes == 0`, `silent_false_success == 0`, `unreconciled_blind_replay == 0`, and `tamper_escapes == 0`.
+- `make build && python3 examples/stress.py` exercises the compiled CLI against a non-deduplicating loopback HTTP service with 16 concurrent workers, dropped replies, SIGKILLs after POST, concurrent reconciliations, and MCP approval checks.
+- `make demo` illustrates a simulated migration and offline event verification.
 
 ## Example GitHub PR Proof Card (`seigo proof <run-id> --format markdown`)
 
@@ -135,13 +167,15 @@ processes, drops replies, kills Seigo after the write, races operator decisions 
 
 ```bash
 seigo init
-seigo run <action> --key <idempotency-key> [--input k=v ...] [--approve]
+seigo run <action> [--key <idempotency-key>] [--input k=v ...] [--approve]
 seigo status <run-id>
 seigo list [--limit N]
 seigo reconcile <run-id> --disposition <succeeded|failed|rolled_back> --reason "..." [--actor "..."]
+seigo reconcile --auto <run-id>
 seigo proof <run-id> [--format terminal|markdown|json]
 seigo verify <proof.json>
 seigo mcp
+seigo proxy [--scope <name>] [--read-only-tools t1,t2] [--mutating-tools t3,t4] [--timeout 60s] -- <downstream-mcp-cmd> [args...]
 ```
 
 ## Development
@@ -150,6 +184,7 @@ seigo mcp
 make build   # CGO_ENABLED=0 binary -> bin/seigo
 make test    # go vet + go test
 make race    # go vet + go test -race
+make sim     # 1,000-schedule deterministic crash & fault-injection simulation
 make demo    # 60-second ambiguous migration demo
 ```
 

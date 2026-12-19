@@ -1,0 +1,88 @@
+package reconcile
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"strings"
+	"text/template"
+	"time"
+)
+
+// Verdict is the honest three-valued outcome of an authoritative target probe.
+type Verdict string
+
+const (
+	// VerdictConfirmedCommitted means the target independently confirmed the write landed.
+	VerdictConfirmedCommitted Verdict = "CONFIRMED_COMMITTED"
+	// VerdictConfirmedAbsent means the target independently confirmed the write did NOT land.
+	VerdictConfirmedAbsent Verdict = "CONFIRMED_ABSENT"
+	// VerdictInconclusive means the target was unreachable, ambiguous, or lacked authoritative proof.
+	VerdictInconclusive Verdict = "INCONCLUSIVE"
+)
+
+// DefaultProbeTimeout is used when a driver or request does not specify one.
+const DefaultProbeTimeout = 10 * time.Second
+
+// ProbeRequest carries the immutable context of an uncertain Run for probing.
+type ProbeRequest struct {
+	RunID          string
+	ActionName     string
+	IdempotencyKey string
+	Inputs         map[string]string
+	WorkDir        string
+	Timeout        time.Duration
+}
+
+// ProbeResult is the structured, auditable result of a Driver.Probe call.
+type ProbeResult struct {
+	Verdict    Verdict        `json:"verdict"`
+	Driver     string         `json:"driver"`
+	Reason     string         `json:"reason"`
+	Evidence   map[string]any `json:"evidence,omitempty"`
+	DurationMS int64          `json:"duration_ms"`
+}
+
+// Driver performs a read-only authoritative target probe for an uncertain Run.
+type Driver interface {
+	Name() string
+	Probe(ctx context.Context, req ProbeRequest) ProbeResult
+}
+
+// templateVars builds the standard template variable map for probe URLs, headers, and SQL args.
+func templateVars(req ProbeRequest) map[string]string {
+	vars := make(map[string]string, len(req.Inputs)+3)
+	for k, v := range req.Inputs {
+		vars[k] = v
+	}
+	vars["run_id"] = req.RunID
+	vars["action"] = req.ActionName
+	vars["idempotency_key"] = req.IdempotencyKey
+	return vars
+}
+
+// renderValue renders a Go text/template string with missingkey=error.
+func renderValue(tmplStr string, vars map[string]string) (string, error) {
+	if !strings.Contains(tmplStr, "{{") {
+		return tmplStr, nil
+	}
+	t, err := template.New("probe").Option("missingkey=error").Parse(tmplStr)
+	if err != nil {
+		return "", fmt.Errorf("parse template %q: %w", tmplStr, err)
+	}
+	var buf bytes.Buffer
+	if err := t.Execute(&buf, vars); err != nil {
+		return "", fmt.Errorf("render template %q: %w", tmplStr, err)
+	}
+	return buf.String(), nil
+}
+
+func effectiveTimeout(driverTimeout, reqTimeout time.Duration) time.Duration {
+	if reqTimeout > 0 {
+		return reqTimeout
+	}
+	if driverTimeout > 0 {
+		return driverTimeout
+	}
+	return DefaultProbeTimeout
+}

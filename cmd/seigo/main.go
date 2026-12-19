@@ -9,11 +9,13 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/engine"
 	"github.com/sheringfords/seigo/internal/mcp"
 	"github.com/sheringfords/seigo/internal/proof"
+	"github.com/sheringfords/seigo/internal/proxy"
 	"github.com/sheringfords/seigo/internal/store"
 )
 
@@ -60,6 +62,8 @@ func runCLI(args []string) int {
 		return cmdVerify(args[1:])
 	case "mcp":
 		return cmdMCP(args[1:])
+	case "proxy":
+		return cmdProxy(args[1:])
 	default:
 		fmt.Fprintf(os.Stderr, "unknown command: %s\n\n", args[0])
 		printUsage()
@@ -72,13 +76,15 @@ func printUsage() {
 
 Usage:
   seigo init
-  seigo run <action> --key <idempotency-key> [--input k=v ...] [--approve]
+  seigo run <action> [--key <idempotency-key>] [--input k=v ...] [--approve]
   seigo status <run-id>
   seigo list [--limit N]
   seigo reconcile <run-id> --disposition <succeeded|failed|rolled_back> --reason "..." [--actor "..."]
+  seigo reconcile --auto <run-id>
   seigo proof <run-id> [--format terminal|markdown|json]
   seigo verify <proof.json>
   seigo mcp
+  seigo proxy [--scope <name>] [--read-only-tools t1,t2] [--timeout 60s] -- <downstream-mcp-cmd> [args...]
 `)
 }
 
@@ -154,13 +160,13 @@ func cmdInit(args []string) int {
 
 func cmdRun(args []string) int {
 	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
-		fmt.Fprintln(os.Stderr, "usage: seigo run <action> --key <idempotency-key> [--input k=v ...] [--approve]")
+		fmt.Fprintln(os.Stderr, "usage: seigo run <action> [--key <idempotency-key>] [--input k=v ...] [--approve]")
 		return 2
 	}
 	actionName := args[0]
 
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
-	key := fs.String("key", "", "stable business idempotency key (required)")
+	key := fs.String("key", "", "stable business idempotency key (optional; auto-derived from action+inputs if omitted)")
 	approve := fs.Bool("approve", false, "explicitly approve an action requiring approval")
 	actor := fs.String("actor", "", "actor name recorded in signed proof events")
 	var rawInputs inputList
@@ -305,16 +311,37 @@ func cmdList(args []string) int {
 }
 
 func cmdReconcile(args []string) int {
-	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
+	if len(args) == 0 {
 		fmt.Fprintln(os.Stderr, "usage: seigo reconcile <run-id> --disposition <succeeded|failed|rolled_back> --reason \"...\" [--actor \"...\"]")
+		fmt.Fprintln(os.Stderr, "   or: seigo reconcile --auto <run-id>")
 		return 2
 	}
-	runID := args[0]
+
+	// Support both `seigo reconcile --auto <run-id>` and `seigo reconcile <run-id> --auto`
+	// as well as `seigo reconcile <run-id> --disposition ... --reason ...`.
+	var runID string
+	var flagArgs []string
+	if !strings.HasPrefix(args[0], "-") {
+		runID = args[0]
+		flagArgs = args[1:]
+	} else {
+		flagArgs = args
+	}
+
 	fs := flag.NewFlagSet("reconcile", flag.ContinueOnError)
+	auto := fs.Bool("auto", false, "probe configured authoritative reconciliation driver instead of human disposition")
 	disposition := fs.String("disposition", "", "human disposition: succeeded, failed, or rolled_back")
 	reason := fs.String("reason", "", "audit reason explaining how external state was verified")
 	actor := fs.String("actor", "", "operator label (defaults to local-operator)")
-	if err := fs.Parse(args[1:]); err != nil {
+	if err := fs.Parse(flagArgs); err != nil {
+		return 2
+	}
+	if runID == "" && fs.NArg() > 0 {
+		runID = fs.Arg(0)
+	}
+	if runID == "" {
+		fmt.Fprintln(os.Stderr, "usage: seigo reconcile <run-id> --disposition <succeeded|failed|rolled_back> --reason \"...\" [--actor \"...\"]")
+		fmt.Fprintln(os.Stderr, "   or: seigo reconcile --auto <run-id>")
 		return 2
 	}
 
@@ -324,6 +351,26 @@ func cmdReconcile(args []string) int {
 		return 1
 	}
 	defer cleanup()
+
+	if *auto {
+		res, err := eng.AutoReconcile(context.Background(), runID)
+		if err != nil {
+			if errors.Is(err, engine.ErrProbeInconclusive) && res != nil {
+				fmt.Fprintf(os.Stderr, "INCONCLUSIVE (%s): %s\n", res.Probe.Driver, res.Probe.Reason)
+				fmt.Fprintf(os.Stderr, "Run %s remains UNCERTAIN; human reconciliation required.\n", res.Run.ID)
+				return 3
+			}
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			return 1
+		}
+		fmt.Printf("Auto-Reconciled Run %s\n", res.Run.ID)
+		fmt.Printf("Verdict:     %s (%s)\n", res.Probe.Verdict, res.Probe.Driver)
+		fmt.Printf("State:       %s\n", res.Run.State)
+		fmt.Printf("Disposition: %s\n", res.Run.ReconciliationDisposition)
+		fmt.Printf("Actor:       %s\n", res.Run.ReconciliationActor)
+		fmt.Printf("Reason:      %s\n", res.Run.ReconciliationReason)
+		return 0
+	}
 
 	r, err := eng.Reconcile(context.Background(), engine.ReconcileRequest{
 		RunID:       runID,
@@ -431,4 +478,78 @@ func cmdMCP(args []string) int {
 		return 1
 	}
 	return 0
+}
+
+func cmdProxy(args []string) int {
+	fs := flag.NewFlagSet("proxy", flag.ContinueOnError)
+	scope := fs.String("scope", "", "logical server scope for canonical operation identity (defaults to downstream command basename)")
+	readOnlyCSV := fs.String("read-only-tools", "", "comma-separated tool names treated as read-only")
+	mutatingCSV := fs.String("mutating-tools", "", "comma-separated tool names forced to be treated as mutating")
+	timeoutStr := fs.String("timeout", "60s", "per-call timeout waiting for downstream MCP response")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	cmdArgs := fs.Args()
+	if len(cmdArgs) == 0 {
+		fmt.Fprintln(os.Stderr, "usage: seigo proxy [--scope <name>] [--read-only-tools t1,t2] [--mutating-tools t3,t4] [--timeout 60s] -- <downstream-mcp-cmd> [args...]")
+		return 2
+	}
+	timeout, err := time.ParseDuration(strings.TrimSpace(*timeoutStr))
+	if err != nil || timeout <= 0 {
+		fmt.Fprintf(os.Stderr, "error: invalid --timeout %q\n", *timeoutStr)
+		return 2
+	}
+
+	wd := workDir()
+	stateDir := filepath.Join(wd, config.DefaultStateDir)
+	id, _, err := proof.LoadOrCreateIdentity(stateDir)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
+	st, err := store.Open(stateDir)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
+	defer func() { _ = st.Close() }()
+
+	resolvedScope := strings.TrimSpace(*scope)
+	if resolvedScope == "" {
+		resolvedScope = filepath.Base(cmdArgs[0])
+	}
+
+	p, err := proxy.New(proxy.Options{
+		Scope:         resolvedScope,
+		ReadOnlyTools: splitCSV(*readOnlyCSV),
+		MutatingTools: splitCSV(*mutatingCSV),
+		CallTimeout:   timeout,
+		WorkDir:       wd,
+		Store:         st,
+		Identity:      id,
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
+
+	if err := p.RunCommand(context.Background(), os.Stdin, os.Stdout, os.Stderr, cmdArgs[0], cmdArgs[1:]); err != nil {
+		fmt.Fprintf(os.Stderr, "proxy error: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+func splitCSV(s string) []string {
+	if strings.TrimSpace(s) == "" {
+		return nil
+	}
+	parts := strings.Split(s, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if t := strings.TrimSpace(p); t != "" {
+			out = append(out, t)
+		}
+	}
+	return out
 }

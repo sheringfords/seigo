@@ -1,0 +1,1000 @@
+package proxy
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/sheringfords/seigo/internal/engine"
+	"github.com/sheringfords/seigo/internal/identity"
+	"github.com/sheringfords/seigo/internal/proof"
+	"github.com/sheringfords/seigo/internal/reconcile"
+	"github.com/sheringfords/seigo/internal/store"
+)
+
+const (
+	DefaultCallTimeout = 60 * time.Second
+	maxLineBytes       = 8 * 1024 * 1024
+	maxAutoRetries     = 1
+)
+
+// Options configures the transparent MCP effect proxy.
+type Options struct {
+	Scope          string
+	ReadOnlyTools  []string
+	MutatingTools  []string
+	CallTimeout    time.Duration
+	WorkDir        string
+	Drivers        map[string]reconcile.Driver
+	Store          *store.Store
+	Identity       *proof.Identity
+}
+
+// Proxy is a transparent stdio JSON-RPC 2.0 MCP proxy that intercepts mutating
+// tools/call requests, derives canonical SHA-256 operation identities, persists
+// runs and Ed25519-signed events before forwarding, and blocks blind replay on
+// uncertain outcomes.
+type Proxy struct {
+	scope         string
+	store         *store.Store
+	identity      *proof.Identity
+	workDir       string
+	callTimeout   time.Duration
+	drivers       map[string]reconcile.Driver
+	explicitRO    map[string]bool
+	explicitMut   map[string]bool
+
+	metaMu        sync.RWMutex
+	toolReadOnly  map[string]bool // populated from downstream tools/list annotations.readOnlyHint
+
+	activeMu      sync.Mutex
+	activeRuns    map[string]struct{}
+}
+
+// New creates a Proxy backed by Seigo's SQLite WAL store and Ed25519 signing identity.
+func New(opts Options) (*Proxy, error) {
+	if opts.Store == nil {
+		return nil, errors.New("proxy requires a non-nil Store")
+	}
+	if opts.Identity == nil {
+		return nil, errors.New("proxy requires a non-nil Identity")
+	}
+	scope := strings.TrimSpace(opts.Scope)
+	if scope == "" {
+		scope = "mcp"
+	}
+	timeout := opts.CallTimeout
+	if timeout <= 0 {
+		timeout = DefaultCallTimeout
+	}
+	ro := make(map[string]bool, len(opts.ReadOnlyTools))
+	for _, t := range opts.ReadOnlyTools {
+		if s := strings.TrimSpace(t); s != "" {
+			ro[s] = true
+		}
+	}
+	mut := make(map[string]bool, len(opts.MutatingTools))
+	for _, t := range opts.MutatingTools {
+		if s := strings.TrimSpace(t); s != "" {
+			mut[s] = true
+		}
+	}
+	return &Proxy{
+		scope:        scope,
+		store:        opts.Store,
+		identity:     opts.Identity,
+		workDir:      opts.WorkDir,
+		callTimeout:  timeout,
+		drivers:      opts.Drivers,
+		explicitRO:   ro,
+		explicitMut:  mut,
+		toolReadOnly: make(map[string]bool),
+		activeRuns:   make(map[string]struct{}),
+	}, nil
+}
+
+// IsReadOnly reports whether toolName is classified as read-only.
+// Classification precedence (fail-closed):
+//  1. explicitMut (--mutating-tools) -> false
+//  2. explicitRO (--read-only-tools) -> true
+//  3. downstream tools/list annotations.readOnlyHint == true -> true
+//  4. default -> false (treated as mutating)
+func (p *Proxy) IsReadOnly(toolName string) bool {
+	if p.explicitMut[toolName] {
+		return false
+	}
+	if p.explicitRO[toolName] {
+		return true
+	}
+	p.metaMu.RLock()
+	ro := p.toolReadOnly[toolName]
+	p.metaMu.RUnlock()
+	return ro
+}
+
+func (p *Proxy) setToolReadOnly(toolName string, ro bool) {
+	p.metaMu.Lock()
+	p.toolReadOnly[toolName] = ro
+	p.metaMu.Unlock()
+}
+
+func (p *Proxy) markActive(runID string) {
+	p.activeMu.Lock()
+	p.activeRuns[runID] = struct{}{}
+	p.activeMu.Unlock()
+}
+
+func (p *Proxy) unmarkActive(runID string) {
+	p.activeMu.Lock()
+	delete(p.activeRuns, runID)
+	p.activeMu.Unlock()
+}
+
+func (p *Proxy) isActive(runID string) bool {
+	p.activeMu.Lock()
+	_, ok := p.activeRuns[runID]
+	p.activeMu.Unlock()
+	return ok
+}
+
+type rpcMessage struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id,omitempty"`
+	Method  string          `json:"method,omitempty"`
+	Params  json.RawMessage `json:"params,omitempty"`
+	Result  json.RawMessage `json:"result,omitempty"`
+	Error   *rpcError       `json:"error,omitempty"`
+}
+
+type rpcError struct {
+	Code    int             `json:"code"`
+	Message string          `json:"message"`
+	Data    json.RawMessage `json:"data,omitempty"`
+}
+
+type toolCallParams struct {
+	Name      string          `json:"name"`
+	Arguments json.RawMessage `json:"arguments"`
+}
+
+// RunCommand spawns the downstream MCP server command and proxies stdio until
+// upstream EOF, context cancellation, or fatal transport error.
+func (p *Proxy) RunCommand(ctx context.Context, clientIn io.Reader, clientOut io.Writer, stderr io.Writer, cmdName string, cmdArgs []string) error {
+	cmd := exec.CommandContext(ctx, cmdName, cmdArgs...)
+	if p.workDir != "" {
+		cmd.Dir = p.workDir
+	}
+	if stderr != nil {
+		cmd.Stderr = stderr
+	}
+	downIn, err := cmd.StdinPipe()
+	if err != nil {
+		return fmt.Errorf("downstream stdin pipe: %w", err)
+	}
+	downOut, err := cmd.StdoutPipe()
+	if err != nil {
+		return fmt.Errorf("downstream stdout pipe: %w", err)
+	}
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("start downstream mcp %q: %w", cmdName, err)
+	}
+	defer func() {
+		_ = downIn.Close()
+		_ = cmd.Wait()
+	}()
+	return p.Serve(ctx, clientIn, clientOut, downOut, downIn)
+}
+
+type downEvent struct {
+	line []byte
+	err  error
+}
+
+// Serve proxies newline-delimited JSON-RPC 2.0 MCP traffic between an upstream
+// agent (clientIn/clientOut) and a downstream MCP server (downOut/downIn).
+func (p *Proxy) Serve(ctx context.Context, clientIn io.Reader, clientOut io.Writer, downOut io.Reader, downIn io.Writer) error {
+	var clientWriteMu sync.Mutex
+	writeClient := func(raw []byte) error {
+		clientWriteMu.Lock()
+		defer clientWriteMu.Unlock()
+		if _, err := clientOut.Write(raw); err != nil {
+			return err
+		}
+		if len(raw) == 0 || raw[len(raw)-1] != '\n' {
+			if _, err := clientOut.Write([]byte{'\n'}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	writeClientJSON := func(v any) error {
+		b, err := json.Marshal(v)
+		if err != nil {
+			return err
+		}
+		return writeClient(b)
+	}
+
+	// Demux downstream stdout: route responses by ID to waiting callers, and
+	// forward server-initiated notifications directly to the upstream client.
+	var pendingMu sync.Mutex
+	pending := make(map[string]chan downEvent)
+	downDead := make(chan error, 1)
+	var downClosedOnce sync.Once
+	markDownDead := func(err error) {
+		downClosedOnce.Do(func() {
+			if err == nil {
+				err = io.EOF
+			}
+			pendingMu.Lock()
+			for k, ch := range pending {
+				ch <- downEvent{err: err}
+				delete(pending, k)
+			}
+			pendingMu.Unlock()
+			downDead <- err
+		})
+	}
+
+	go func() {
+		scanner := bufio.NewScanner(downOut)
+		scanner.Buffer(make([]byte, 0, 64*1024), maxLineBytes)
+		for scanner.Scan() {
+			line := append([]byte(nil), scanner.Bytes()...)
+			if len(bytes.TrimSpace(line)) == 0 {
+				continue
+			}
+			var msg rpcMessage
+			if err := json.Unmarshal(line, &msg); err != nil {
+				continue
+			}
+			// Response to a request has an ID and no Method.
+			if len(msg.ID) > 0 && string(msg.ID) != "null" && msg.Method == "" {
+				key := canonicalID(msg.ID)
+				pendingMu.Lock()
+				ch, ok := pending[key]
+				if ok {
+					delete(pending, key)
+				}
+				pendingMu.Unlock()
+				if ok {
+					ch <- downEvent{line: line}
+					continue
+				}
+			}
+			// Notification or server-initiated message: forward transparently.
+			_ = writeClient(line)
+		}
+		if err := scanner.Err(); err != nil {
+			markDownDead(err)
+		} else {
+			markDownDead(io.EOF)
+		}
+	}()
+
+	var downWriteMu sync.Mutex
+	sendDownstream := func(raw []byte) error {
+		downWriteMu.Lock()
+		defer downWriteMu.Unlock()
+		if _, err := downIn.Write(raw); err != nil {
+			return err
+		}
+		if len(raw) == 0 || raw[len(raw)-1] != '\n' {
+			if _, err := downIn.Write([]byte{'\n'}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	roundTripDownstream := func(reqCtx context.Context, id json.RawMessage, raw []byte) ([]byte, error) {
+		key := canonicalID(id)
+		ch := make(chan downEvent, 1)
+		pendingMu.Lock()
+		// Check if downstream already died.
+		select {
+		case derr := <-downDead:
+			pendingMu.Unlock()
+			// Put it back for future callers.
+			select {
+			case downDead <- derr:
+			default:
+			}
+			return nil, fmt.Errorf("downstream MCP server closed: %w", derr)
+		default:
+			pending[key] = ch
+		}
+		pendingMu.Unlock()
+
+		if err := sendDownstream(raw); err != nil {
+			pendingMu.Lock()
+			delete(pending, key)
+			pendingMu.Unlock()
+			return nil, fmt.Errorf("write to downstream MCP server: %w", err)
+		}
+
+		timer := time.NewTimer(p.callTimeout)
+		defer timer.Stop()
+
+		select {
+		case ev := <-ch:
+			if ev.err != nil {
+				return nil, fmt.Errorf("downstream MCP server terminated before response: %w", ev.err)
+			}
+			return ev.line, nil
+		case <-timer.C:
+			pendingMu.Lock()
+			delete(pending, key)
+			pendingMu.Unlock()
+			return nil, fmt.Errorf("downstream MCP call timed out after %s", p.callTimeout)
+		case <-reqCtx.Done():
+			pendingMu.Lock()
+			delete(pending, key)
+			pendingMu.Unlock()
+			return nil, reqCtx.Err()
+		}
+	}
+
+	scanner := bufio.NewScanner(clientIn)
+	scanner.Buffer(make([]byte, 0, 64*1024), maxLineBytes)
+
+	for scanner.Scan() {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		default:
+		}
+		rawLine := append([]byte(nil), scanner.Bytes()...)
+		if len(bytes.TrimSpace(rawLine)) == 0 {
+			continue
+		}
+		var req rpcMessage
+		if err := json.Unmarshal(rawLine, &req); err != nil {
+			_ = writeClientJSON(rpcMessage{
+				JSONRPC: "2.0",
+				Error:   &rpcError{Code: -32700, Message: "parse error: " + err.Error()},
+			})
+			continue
+		}
+
+		// Notifications (no ID) pass straight through to downstream.
+		if len(req.ID) == 0 || string(req.ID) == "null" {
+			_ = sendDownstream(rawLine)
+			continue
+		}
+
+		switch req.Method {
+		case "tools/list":
+			respLine, err := roundTripDownstream(ctx, req.ID, rawLine)
+			if err != nil {
+				_ = writeClientJSON(rpcMessage{
+					JSONRPC: "2.0",
+					ID:      req.ID,
+					Error:   &rpcError{Code: -32000, Message: err.Error()},
+				})
+				continue
+			}
+			p.inspectToolsList(respLine)
+			if err := writeClient(respLine); err != nil {
+				return err
+			}
+
+		case "tools/call":
+			var params toolCallParams
+			if err := json.Unmarshal(req.Params, &params); err != nil {
+				_ = writeClientJSON(rpcMessage{
+					JSONRPC: "2.0",
+					ID:      req.ID,
+					Error:   &rpcError{Code: -32602, Message: "invalid tools/call params: " + err.Error()},
+				})
+				continue
+			}
+			if p.IsReadOnly(params.Name) {
+				respLine, err := roundTripDownstream(ctx, req.ID, rawLine)
+				if err != nil {
+					_ = writeClientJSON(rpcMessage{
+						JSONRPC: "2.0",
+						ID:      req.ID,
+						Error:   &rpcError{Code: -32000, Message: err.Error()},
+					})
+					continue
+				}
+				if err := writeClient(respLine); err != nil {
+					return err
+				}
+				continue
+			}
+			respMsg := p.handleMutatingToolCall(ctx, req.ID, params, rawLine, roundTripDownstream)
+			if err := writeClientJSON(respMsg); err != nil {
+				return err
+			}
+
+		default:
+			// initialize, ping, resources/*, prompts/*, etc. pass through transparently.
+			respLine, err := roundTripDownstream(ctx, req.ID, rawLine)
+			if err != nil {
+				_ = writeClientJSON(rpcMessage{
+					JSONRPC: "2.0",
+					ID:      req.ID,
+					Error:   &rpcError{Code: -32000, Message: err.Error()},
+				})
+				continue
+			}
+			if err := writeClient(respLine); err != nil {
+				return err
+			}
+		}
+	}
+	return scanner.Err()
+}
+
+func (p *Proxy) inspectToolsList(respLine []byte) {
+	var msg struct {
+		Result struct {
+			Tools []struct {
+				Name        string `json:"name"`
+				Annotations struct {
+					ReadOnlyHint bool `json:"readOnlyHint"`
+				} `json:"annotations"`
+			} `json:"tools"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(respLine, &msg); err != nil {
+		return
+	}
+	for _, t := range msg.Result.Tools {
+		if t.Name != "" {
+			p.setToolReadOnly(t.Name, t.Annotations.ReadOnlyHint)
+		}
+	}
+}
+
+func (p *Proxy) handleMutatingToolCall(
+	ctx context.Context,
+	reqID json.RawMessage,
+	params toolCallParams,
+	rawLine []byte,
+	roundTrip func(context.Context, json.RawMessage, []byte) ([]byte, error),
+) rpcMessage {
+	opKey, err := identity.ForMCPTool(p.scope, params.Name, params.Arguments)
+	if err != nil {
+		return toolErrorResponse(reqID, map[string]any{
+			"error": fmt.Sprintf("compute canonical operation identity: %v", err),
+		})
+	}
+	canonArgs, err := identity.CanonicalArgsJSON(params.Arguments)
+	if err != nil {
+		return toolErrorResponse(reqID, map[string]any{
+			"error": fmt.Sprintf("canonicalize tool arguments: %v", err),
+		})
+	}
+	actionName := "mcp:" + p.scope + ":" + params.Name
+	inputs := map[string]string{
+		"tool":      params.Name,
+		"scope":     p.scope,
+		"arguments": string(canonArgs),
+	}
+	inputHash, err := proof.HashInputs(inputs)
+	if err != nil {
+		return toolErrorResponse(reqID, map[string]any{"error": err.Error()})
+	}
+
+	now := nowUTC()
+	candidate := store.RunRecord{
+		ID:              newRunID(),
+		ActionName:      actionName,
+		IdempotencyKey:  opKey,
+		Inputs:          inputs,
+		InputHash:       inputHash,
+		State:           engine.StatePending,
+		CommandRendered: fmt.Sprintf("mcp tools/call %s", params.Name),
+		CreatedAt:       now,
+		UpdatedAt:       now,
+	}
+
+	run, created, err := p.store.CreateRunIfNotExists(ctx, candidate)
+	if err != nil {
+		return toolErrorResponse(reqID, map[string]any{
+			"error": fmt.Sprintf("persist proxy run: %v", err),
+		})
+	}
+
+	if !created {
+		return p.handleExistingProxyRun(ctx, reqID, run, params, rawLine, roundTrip)
+	}
+
+	// Persist authorized event BEFORE claiming DISPATCHED and forwarding.
+	if _, err := p.store.AppendEvent(ctx, p.identity, proof.Event{
+		RunID:          run.ID,
+		ActionName:     run.ActionName,
+		IdempotencyKey: run.IdempotencyKey,
+		EventType:      proof.EventAuthorized,
+		TimestampUTC:   nowUTC(),
+		Actor:          "mcp-proxy",
+		Summary:        fmt.Sprintf("Authorized proxied MCP tool %s (scope=%s, key=%s)", params.Name, p.scope, opKey),
+		Details: map[string]any{
+			"scope":      p.scope,
+			"tool":       params.Name,
+			"input_hash": run.InputHash,
+			"key_source": "canonical_mcp",
+		},
+	}); err != nil {
+		return toolErrorResponse(reqID, map[string]any{
+			"error": fmt.Sprintf("record authorized event: %v", err),
+		})
+	}
+
+	pid := os.Getpid()
+	p.markActive(run.ID)
+	claimed, err := p.store.ClaimTransition(ctx, run.ID, engine.StatePending, engine.StateDispatched, pid, "", nowUTC())
+	if err != nil {
+		p.unmarkActive(run.ID)
+		return toolErrorResponse(reqID, map[string]any{"error": fmt.Sprintf("claim dispatch: %v", err)})
+	}
+	if !claimed {
+		p.unmarkActive(run.ID)
+		refreshed, err := p.store.GetRunByID(ctx, run.ID)
+		if err != nil {
+			return toolErrorResponse(reqID, map[string]any{"error": err.Error()})
+		}
+		return p.handleExistingProxyRun(ctx, reqID, *refreshed, params, rawLine, roundTrip)
+	}
+	defer p.unmarkActive(run.ID)
+
+	run.State = engine.StateDispatched
+	run.DispatchPID = pid
+	return p.forwardClaimedCall(ctx, reqID, run, params, rawLine, roundTrip)
+}
+
+func (p *Proxy) handleExistingProxyRun(
+	ctx context.Context,
+	reqID json.RawMessage,
+	existing store.RunRecord,
+	params toolCallParams,
+	rawLine []byte,
+	roundTrip func(context.Context, json.RawMessage, []byte) ([]byte, error),
+) rpcMessage {
+	if err := p.recoverIfStaleDispatched(ctx, &existing); err != nil {
+		return toolErrorResponse(reqID, map[string]any{"error": err.Error()})
+	}
+
+	switch existing.State {
+	case engine.StateReported, engine.StateVerified:
+		// Deduplicated: return original cached MCP result if valid JSON, else summary.
+		if len(existing.TargetOutput) > 0 && json.Valid([]byte(existing.TargetOutput)) {
+			return rpcMessage{
+				JSONRPC: "2.0",
+				ID:      reqID,
+				Result:  json.RawMessage(existing.TargetOutput),
+			}
+		}
+		return toolTextResponse(reqID, map[string]any{
+			"deduplicated":    true,
+			"run_id":          existing.ID,
+			"operation_key":   existing.IdempotencyKey,
+			"state":           existing.State,
+			"replayed_result": existing.TargetOutput,
+		}, false)
+
+	case engine.StateReconciled:
+		if existing.ReconciliationDisposition == engine.DispositionSucceeded {
+			return toolTextResponse(reqID, map[string]any{
+				"deduplicated":  true,
+				"reconciled":    true,
+				"run_id":        existing.ID,
+				"operation_key": existing.IdempotencyKey,
+				"state":         existing.State,
+				"disposition":   existing.ReconciliationDisposition,
+				"actor":         existing.ReconciliationActor,
+				"reason":        existing.ReconciliationReason,
+			}, false)
+		}
+		return toolErrorResponse(reqID, map[string]any{
+			"error":         "operation was reconciled with non-succeeded disposition; refusing to replay",
+			"run_id":        existing.ID,
+			"operation_key": existing.IdempotencyKey,
+			"state":         existing.State,
+			"disposition":   existing.ReconciliationDisposition,
+			"reason":        existing.ReconciliationReason,
+		})
+
+	case engine.StateUncertain:
+		if drv := p.driverForTool(params.Name, existing.ActionName); drv != nil {
+			return p.handleUncertainProxyRunWithDriver(ctx, reqID, existing, drv, params, rawLine, roundTrip)
+		}
+		return toolErrorResponse(reqID, map[string]any{
+			"error":                engine.ErrBlindReplayBlocked.Error(),
+			"blocked_blind_replay": true,
+			"run_id":               existing.ID,
+			"operation_key":        existing.IdempotencyKey,
+			"state":                existing.State,
+			"detail":               existing.ErrorSummary,
+			"reconcile_hint":       fmt.Sprintf("seigo reconcile %s --disposition <succeeded|failed|rolled_back> --reason \"...\"", existing.ID),
+		})
+
+	default:
+		// PENDING or live DISPATCHED in flight.
+		return toolErrorResponse(reqID, map[string]any{
+			"error":         "operation is already in flight; refusing concurrent duplicate dispatch",
+			"run_id":        existing.ID,
+			"operation_key": existing.IdempotencyKey,
+			"state":         existing.State,
+		})
+	}
+}
+
+func (p *Proxy) driverForTool(toolName, actionName string) reconcile.Driver {
+	if p.drivers == nil {
+		return nil
+	}
+	if d, ok := p.drivers[toolName]; ok && d != nil {
+		return d
+	}
+	if d, ok := p.drivers[actionName]; ok && d != nil {
+		return d
+	}
+	return nil
+}
+
+func (p *Proxy) handleUncertainProxyRunWithDriver(
+	ctx context.Context,
+	reqID json.RawMessage,
+	existing store.RunRecord,
+	drv reconcile.Driver,
+	params toolCallParams,
+	rawLine []byte,
+	roundTrip func(context.Context, json.RawMessage, []byte) ([]byte, error),
+) rpcMessage {
+	probeRes := drv.Probe(ctx, reconcile.ProbeRequest{
+		RunID:          existing.ID,
+		ActionName:     existing.ActionName,
+		IdempotencyKey: existing.IdempotencyKey,
+		Inputs:         existing.Inputs,
+		WorkDir:        p.workDir,
+	})
+	autoActor := "seigo-auto:" + probeRes.Driver
+
+	switch probeRes.Verdict {
+	case reconcile.VerdictConfirmedCommitted:
+		now := nowUTC()
+		reconciled := existing
+		reconciled.State = engine.StateReconciled
+		reconciled.ReconciliationDisposition = engine.DispositionSucceeded
+		reconciled.ReconciliationReason = probeRes.Reason
+		reconciled.ReconciliationActor = autoActor
+		reconciled.ReconciledAt = now
+		reconciled.UpdatedAt = now
+
+		probeEv := proof.Event{
+			RunID:          existing.ID,
+			ActionName:     existing.ActionName,
+			IdempotencyKey: existing.IdempotencyKey,
+			EventType:      proof.EventProbeConfirmedCommitted,
+			TimestampUTC:   now,
+			Actor:          autoActor,
+			Summary:        fmt.Sprintf("Authoritative %s probe confirmed write committed: %s", probeRes.Driver, probeRes.Reason),
+			Details: map[string]any{
+				"driver":   probeRes.Driver,
+				"verdict":  string(probeRes.Verdict),
+				"reason":   probeRes.Reason,
+				"evidence": probeRes.Evidence,
+			},
+		}
+		reconcileEv := proof.Event{
+			RunID:          existing.ID,
+			ActionName:     existing.ActionName,
+			IdempotencyKey: existing.IdempotencyKey,
+			EventType:      proof.EventReconciled,
+			TimestampUTC:   now,
+			Actor:          autoActor,
+			Summary:        fmt.Sprintf("Auto-reconciled as succeeded by %s: %s", autoActor, probeRes.Reason),
+			Details: map[string]any{
+				"disposition": engine.DispositionSucceeded,
+				"reason":      probeRes.Reason,
+				"actor":       autoActor,
+				"driver":      probeRes.Driver,
+				"evidence":    probeRes.Evidence,
+			},
+		}
+		_, err := p.store.AutoReconcile(ctx, p.identity, reconciled, probeEv, reconcileEv)
+		if err != nil {
+			return toolErrorResponse(reqID, map[string]any{"error": err.Error()})
+		}
+		return toolTextResponse(reqID, map[string]any{
+			"deduplicated":    true,
+			"auto_reconciled": true,
+			"run_id":          existing.ID,
+			"operation_key":   existing.IdempotencyKey,
+			"state":           engine.StateReconciled,
+			"disposition":     engine.DispositionSucceeded,
+			"actor":           autoActor,
+			"reason":          probeRes.Reason,
+		}, false)
+
+	case reconcile.VerdictConfirmedAbsent:
+		pid := os.Getpid()
+		now := nowUTC()
+		probeEv := proof.Event{
+			RunID:          existing.ID,
+			ActionName:     existing.ActionName,
+			IdempotencyKey: existing.IdempotencyKey,
+			EventType:      proof.EventProbeConfirmedAbsent,
+			TimestampUTC:   now,
+			Actor:          autoActor,
+			Summary:        fmt.Sprintf("Authoritative %s probe confirmed write absent; permitting single controlled retry: %s", probeRes.Driver, probeRes.Reason),
+			Details: map[string]any{
+				"driver":   probeRes.Driver,
+				"verdict":  string(probeRes.Verdict),
+				"reason":   probeRes.Reason,
+				"evidence": probeRes.Evidence,
+			},
+		}
+		p.markActive(existing.ID)
+		claimed, err := p.store.ClaimAbsentRetry(ctx, p.identity, existing.ID, pid, now, maxAutoRetries, probeEv)
+		if err != nil {
+			p.unmarkActive(existing.ID)
+			return toolErrorResponse(reqID, map[string]any{"error": err.Error()})
+		}
+		if !claimed {
+			p.unmarkActive(existing.ID)
+			return toolErrorResponse(reqID, map[string]any{
+				"error":                engine.ErrBlindReplayBlocked.Error(),
+				"blocked_blind_replay": true,
+				"run_id":               existing.ID,
+				"operation_key":        existing.IdempotencyKey,
+				"state":                engine.StateUncertain,
+				"detail":               "controlled retry budget exhausted; escalate to human reconciliation",
+			})
+		}
+		defer p.unmarkActive(existing.ID)
+		existing.State = engine.StateDispatched
+		existing.DispatchPID = pid
+		existing.RetryCount++
+		return p.forwardClaimedCall(ctx, reqID, existing, params, rawLine, roundTrip)
+
+	default:
+		_, _ = p.store.AppendEvent(ctx, p.identity, proof.Event{
+			RunID:          existing.ID,
+			ActionName:     existing.ActionName,
+			IdempotencyKey: existing.IdempotencyKey,
+			EventType:      proof.EventProbeInconclusive,
+			TimestampUTC:   nowUTC(),
+			Actor:          autoActor,
+			Summary:        fmt.Sprintf("Authoritative %s probe inconclusive: %s", probeRes.Driver, probeRes.Reason),
+			Details: map[string]any{
+				"driver":   probeRes.Driver,
+				"verdict":  string(probeRes.Verdict),
+				"reason":   probeRes.Reason,
+				"evidence": probeRes.Evidence,
+			},
+		})
+		return toolErrorResponse(reqID, map[string]any{
+			"error":                engine.ErrBlindReplayBlocked.Error(),
+			"blocked_blind_replay": true,
+			"run_id":               existing.ID,
+			"operation_key":        existing.IdempotencyKey,
+			"state":                existing.State,
+			"probe_verdict":        string(probeRes.Verdict),
+			"probe_reason":         probeRes.Reason,
+		})
+	}
+}
+
+func (p *Proxy) forwardClaimedCall(
+	ctx context.Context,
+	reqID json.RawMessage,
+	run store.RunRecord,
+	params toolCallParams,
+	rawLine []byte,
+	roundTrip func(context.Context, json.RawMessage, []byte) ([]byte, error),
+) rpcMessage {
+	if _, err := p.store.AppendEvent(ctx, p.identity, proof.Event{
+		RunID:          run.ID,
+		ActionName:     run.ActionName,
+		IdempotencyKey: run.IdempotencyKey,
+		EventType:      proof.EventDispatched,
+		TimestampUTC:   nowUTC(),
+		Actor:          "mcp-proxy",
+		Summary:        fmt.Sprintf("Forwarded MCP tools/call %s to downstream server", params.Name),
+		Details: map[string]any{
+			"tool":    params.Name,
+			"timeout": p.callTimeout.String(),
+			"pid":     run.DispatchPID,
+		},
+	}); err != nil {
+		return toolErrorResponse(reqID, map[string]any{"error": fmt.Sprintf("record dispatched event: %v", err)})
+	}
+
+	respLine, err := roundTrip(ctx, reqID, rawLine)
+	run.DispatchPID = 0
+
+	if err != nil {
+		reason := fmt.Sprintf("downstream MCP failure mid-call: %v", err)
+		p.transitionUncertain(ctx, &run, reason)
+		return toolErrorResponse(reqID, map[string]any{
+			"error":         reason,
+			"run_id":        run.ID,
+			"operation_key": run.IdempotencyKey,
+			"state":         engine.StateUncertain,
+			"detail":        "External effect is UNCERTAIN; blind replay is blocked until reconciled.",
+		})
+	}
+
+	var downResp rpcMessage
+	if unmarshalErr := json.Unmarshal(respLine, &downResp); unmarshalErr != nil {
+		reason := fmt.Sprintf("invalid JSON response from downstream MCP server: %v", unmarshalErr)
+		p.transitionUncertain(ctx, &run, reason)
+		return toolErrorResponse(reqID, map[string]any{
+			"error":         reason,
+			"run_id":        run.ID,
+			"operation_key": run.IdempotencyKey,
+			"state":         engine.StateUncertain,
+		})
+	}
+
+	// Check JSON-RPC error or MCP tool isError=true -> transition to UNCERTAIN
+	// because a downstream error does not prove the write did not partially land.
+	if downResp.Error != nil {
+		reason := fmt.Sprintf("downstream MCP returned JSON-RPC error %d: %s", downResp.Error.Code, downResp.Error.Message)
+		p.transitionUncertain(ctx, &run, reason)
+		return downResp
+	}
+
+	var toolRes struct {
+		IsError bool `json:"isError"`
+	}
+	_ = json.Unmarshal(downResp.Result, &toolRes)
+	if toolRes.IsError {
+		reason := fmt.Sprintf("downstream MCP tool %s returned isError=true (external effect unknown)", params.Name)
+		p.transitionUncertain(ctx, &run, reason)
+		return downResp
+	}
+
+	// Clean success reported by downstream MCP server.
+	run.State = engine.StateReported
+	run.TargetOutput = string(downResp.Result)
+	run.UpdatedAt = nowUTC()
+	if err := p.store.UpdateRun(ctx, run); err != nil {
+		return toolErrorResponse(reqID, map[string]any{"error": fmt.Sprintf("persist reported_success: %v", err)})
+	}
+	_, _ = p.store.AppendEvent(ctx, p.identity, proof.Event{
+		RunID:          run.ID,
+		ActionName:     run.ActionName,
+		IdempotencyKey: run.IdempotencyKey,
+		EventType:      proof.EventTargetReported,
+		TimestampUTC:   nowUTC(),
+		Actor:          "downstream-mcp",
+		Summary:        fmt.Sprintf("Downstream MCP tool %s reported success", params.Name),
+		Details: map[string]any{
+			"tool": params.Name,
+		},
+	})
+	return downResp
+}
+
+func (p *Proxy) transitionUncertain(ctx context.Context, run *store.RunRecord, reason string) {
+	now := nowUTC()
+	run.State = engine.StateUncertain
+	run.ErrorSummary = reason
+	run.UpdatedAt = now
+	_ = p.store.UpdateRun(ctx, *run)
+	_, _ = p.store.AppendEvent(ctx, p.identity, proof.Event{
+		RunID:          run.ID,
+		ActionName:     run.ActionName,
+		IdempotencyKey: run.IdempotencyKey,
+		EventType:      proof.EventTargetReported,
+		TimestampUTC:   now,
+		Actor:          "downstream-mcp",
+		Summary:        reason,
+	})
+	_, _ = p.store.AppendEvent(ctx, p.identity, proof.Event{
+		RunID:          run.ID,
+		ActionName:     run.ActionName,
+		IdempotencyKey: run.IdempotencyKey,
+		EventType:      proof.EventUncertain,
+		TimestampUTC:   nowUTC(),
+		Actor:          "mcp-proxy",
+		Summary:        "External effect is uncertain; blind replay is blocked until reconciled",
+		Details: map[string]any{
+			"reason": reason,
+		},
+	})
+}
+
+func (p *Proxy) recoverIfStaleDispatched(ctx context.Context, run *store.RunRecord) error {
+	if run.State != engine.StateDispatched {
+		return nil
+	}
+	if p.isActive(run.ID) {
+		return nil
+	}
+	if run.DispatchPID > 0 && run.DispatchPID != os.Getpid() && isProcessAlive(run.DispatchPID) {
+		return nil
+	}
+	reason := fmt.Sprintf("Dispatching proxy process (pid=%d) terminated before recording outcome; external effect is unknown", run.DispatchPID)
+	now := nowUTC()
+	claimed, err := p.store.ClaimTransition(ctx, run.ID, engine.StateDispatched, engine.StateUncertain, 0, reason, now)
+	if err != nil {
+		return err
+	}
+	if claimed {
+		_, _ = p.store.AppendEvent(ctx, p.identity, proof.Event{
+			RunID:          run.ID,
+			ActionName:     run.ActionName,
+			IdempotencyKey: run.IdempotencyKey,
+			EventType:      proof.EventUncertain,
+			TimestampUTC:   now,
+			Actor:          "mcp-proxy",
+			Summary:        reason + "; blind replay is blocked until reconciled",
+			Details: map[string]any{
+				"stale_dispatch_pid": run.DispatchPID,
+				"recovery_reason":    "proxy_crashed_while_dispatched",
+			},
+		})
+		run.State = engine.StateUncertain
+		run.DispatchPID = 0
+		run.ErrorSummary = reason
+		run.UpdatedAt = now
+		return nil
+	}
+	refreshed, err := p.store.GetRunByID(ctx, run.ID)
+	if err != nil {
+		return err
+	}
+	*run = *refreshed
+	return nil
+}
+
+func toolErrorResponse(id json.RawMessage, payload map[string]any) rpcMessage {
+	return toolTextResponse(id, payload, true)
+}
+
+func toolTextResponse(id json.RawMessage, payload map[string]any, isErr bool) rpcMessage {
+	text, _ := json.MarshalIndent(payload, "", "  ")
+	res, _ := json.Marshal(map[string]any{
+		"content": []map[string]any{
+			{"type": "text", "text": string(text)},
+		},
+		"isError": isErr,
+	})
+	return rpcMessage{
+		JSONRPC: "2.0",
+		ID:      id,
+		Result:  res,
+	}
+}
+
+func canonicalID(raw json.RawMessage) string {
+	return string(bytes.TrimSpace(raw))
+}
+
+func isProcessAlive(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	err := syscall.Kill(pid, 0)
+	return err == nil || errors.Is(err, syscall.EPERM)
+}
+
+func newRunID() string {
+	b := make([]byte, 8)
+	_, _ = rand.Read(b)
+	return "run_" + hex.EncodeToString(b)
+}
+
+func nowUTC() string {
+	return time.Now().UTC().Format("2006-01-02T15:04:05.000000Z")
+}

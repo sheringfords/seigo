@@ -16,7 +16,9 @@ import (
 	"time"
 
 	"github.com/sheringfords/seigo/internal/config"
+	"github.com/sheringfords/seigo/internal/identity"
 	"github.com/sheringfords/seigo/internal/proof"
+	"github.com/sheringfords/seigo/internal/reconcile"
 	"github.com/sheringfords/seigo/internal/store"
 )
 
@@ -45,9 +47,14 @@ var (
 	ErrIdempotencyConflict = errors.New("idempotency key already used for a different action or input")
 	ErrBlindReplayBlocked  = errors.New("blind replay blocked: run is in UNCERTAIN state and requires explicit human reconciliation")
 	ErrNotReconcilable     = errors.New("run is not in UNCERTAIN state and cannot be reconciled")
+	ErrNoReconcileDriver   = errors.New("no authoritative reconciliation driver configured for this action")
+	ErrProbeInconclusive   = errors.New("authoritative probe was inconclusive; run remains UNCERTAIN and requires human reconciliation")
 )
 
-const maxCapturedOutput = 8192
+const (
+	maxCapturedOutput = 8192
+	maxAutoRetries    = 1
+)
 
 // Engine coordinates Action validation, Run durability, command execution,
 // verification, Reconciliation, and signed Proof generation.
@@ -56,6 +63,7 @@ type Engine struct {
 	Store    *store.Store
 	Identity *proof.Identity
 	WorkDir  string
+	Drivers  map[string]reconcile.Driver
 
 	activeMu sync.Mutex
 	active   map[string]struct{}
@@ -76,6 +84,15 @@ type RunResult struct {
 	Deduplicated       bool
 	BlockedBlindReplay bool
 	AwaitingApproval   bool
+	AutoReconciled     bool
+	RetriedAfterAbsent bool
+	ProbeResult        *reconcile.ProbeResult
+}
+
+// AutoReconcileResult is returned by Engine.AutoReconcile.
+type AutoReconcileResult struct {
+	Run   store.RunRecord
+	Probe reconcile.ProbeResult
 }
 
 // Succeeded excludes in-flight work and unsuccessful operator dispositions.
@@ -190,10 +207,6 @@ func (e *Engine) recoverIfStaleDispatched(ctx context.Context, run *store.RunRec
 // Run executes or deduplicates an Action Run according to the honest state machine.
 func (e *Engine) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 	actionName := strings.TrimSpace(req.ActionName)
-	key := strings.TrimSpace(req.IdempotencyKey)
-	if key == "" {
-		return nil, ErrMissingKey
-	}
 	act, ok := e.Config.Actions[actionName]
 	if !ok {
 		return nil, fmt.Errorf("%w: %q", ErrUnknownAction, actionName)
@@ -206,6 +219,16 @@ func (e *Engine) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 		if strings.TrimSpace(inputs[reqInput]) == "" {
 			return nil, fmt.Errorf("action %q requires input %q (--input %s=...)", actionName, reqInput, reqInput)
 		}
+	}
+	key := strings.TrimSpace(req.IdempotencyKey)
+	keySource := "explicit"
+	if key == "" {
+		derived, err := identity.ForAction(actionName, inputs)
+		if err != nil {
+			return nil, fmt.Errorf("derive canonical operation key: %w", err)
+		}
+		key = derived
+		keySource = "auto"
 	}
 	inputHash, err := proof.HashInputs(inputs)
 	if err != nil {
@@ -261,6 +284,7 @@ func (e *Engine) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 			"input_hash":       run.InputHash,
 			"redacted_inputs":  proof.RedactInputs(inputs),
 			"require_approval": act.RequireApproval,
+			"key_source":       keySource,
 		},
 	}); err != nil {
 		return nil, fmt.Errorf("record authorized event: %w", err)
@@ -326,6 +350,10 @@ func (e *Engine) handleExistingRun(
 	}
 
 	if existing.State == StateUncertain {
+		drv, drvErr := e.driverForAction(actionName, act)
+		if drvErr == nil && drv != nil {
+			return e.handleUncertainWithDriver(ctx, existing, drv, act, renderedCmd, renderedVerify, actor)
+		}
 		return &RunResult{
 			Run:                existing,
 			Deduplicated:       true,
@@ -345,6 +373,183 @@ func (e *Engine) handleExistingRun(
 		Deduplicated:     true,
 		AwaitingApproval: existing.State == StateAwaitingApproval,
 	}, nil
+}
+
+func (e *Engine) driverForAction(actionName string, act config.Action) (reconcile.Driver, error) {
+	if e.Drivers != nil {
+		if drv, ok := e.Drivers[actionName]; ok && drv != nil {
+			return drv, nil
+		}
+	}
+	if act.Reconcile == nil {
+		return nil, nil
+	}
+	return reconcile.FromConfig(act.Reconcile)
+}
+
+func (e *Engine) probeEventDetails(res reconcile.ProbeResult) map[string]any {
+	details := map[string]any{
+		"driver":      res.Driver,
+		"verdict":     string(res.Verdict),
+		"reason":      res.Reason,
+		"duration_ms": res.DurationMS,
+	}
+	if len(res.Evidence) > 0 {
+		details["evidence"] = res.Evidence
+	}
+	return details
+}
+
+func (e *Engine) handleUncertainWithDriver(
+	ctx context.Context,
+	existing store.RunRecord,
+	drv reconcile.Driver,
+	act config.Action,
+	renderedCmd, renderedVerify config.RenderedCommand,
+	actor string,
+) (*RunResult, error) {
+	probeRes := drv.Probe(ctx, reconcile.ProbeRequest{
+		RunID:          existing.ID,
+		ActionName:     existing.ActionName,
+		IdempotencyKey: existing.IdempotencyKey,
+		Inputs:         existing.Inputs,
+		WorkDir:        e.WorkDir,
+	})
+	autoActor := "seigo-auto:" + probeRes.Driver
+
+	switch probeRes.Verdict {
+	case reconcile.VerdictConfirmedCommitted:
+		now := nowUTC()
+		reconciled := existing
+		reconciled.State = StateReconciled
+		reconciled.ReconciliationDisposition = DispositionSucceeded
+		reconciled.ReconciliationReason = probeRes.Reason
+		reconciled.ReconciliationActor = autoActor
+		reconciled.ReconciledAt = now
+		reconciled.UpdatedAt = now
+
+		probeEv := proof.Event{
+			RunID:          existing.ID,
+			ActionName:     existing.ActionName,
+			IdempotencyKey: existing.IdempotencyKey,
+			EventType:      proof.EventProbeConfirmedCommitted,
+			TimestampUTC:   now,
+			Actor:          autoActor,
+			Summary:        fmt.Sprintf("Authoritative %s probe confirmed write committed: %s", probeRes.Driver, probeRes.Reason),
+			Details:        e.probeEventDetails(probeRes),
+		}
+		reconcileEv := proof.Event{
+			RunID:          existing.ID,
+			ActionName:     existing.ActionName,
+			IdempotencyKey: existing.IdempotencyKey,
+			EventType:      proof.EventReconciled,
+			TimestampUTC:   now,
+			Actor:          autoActor,
+			Summary:        fmt.Sprintf("Auto-reconciled as succeeded by %s: %s", autoActor, probeRes.Reason),
+			Details: map[string]any{
+				"disposition": DispositionSucceeded,
+				"reason":      probeRes.Reason,
+				"actor":       autoActor,
+				"driver":      probeRes.Driver,
+				"evidence":    probeRes.Evidence,
+			},
+		}
+		claimed, err := e.Store.AutoReconcile(ctx, e.Identity, reconciled, probeEv, reconcileEv)
+		if err != nil {
+			return nil, fmt.Errorf("auto-reconcile committed run: %w", err)
+		}
+		if !claimed {
+			refreshed, err := e.Store.GetRunByID(ctx, existing.ID)
+			if err != nil {
+				return nil, err
+			}
+			return &RunResult{
+				Run:            *refreshed,
+				Deduplicated:   true,
+				AutoReconciled: refreshed.State == StateReconciled,
+				ProbeResult:    &probeRes,
+			}, nil
+		}
+		return &RunResult{
+			Run:            reconciled,
+			Deduplicated:   true,
+			AutoReconciled: true,
+			ProbeResult:    &probeRes,
+		}, nil
+
+	case reconcile.VerdictConfirmedAbsent:
+		pid := os.Getpid()
+		now := nowUTC()
+		probeEv := proof.Event{
+			RunID:          existing.ID,
+			ActionName:     existing.ActionName,
+			IdempotencyKey: existing.IdempotencyKey,
+			EventType:      proof.EventProbeConfirmedAbsent,
+			TimestampUTC:   now,
+			Actor:          autoActor,
+			Summary:        fmt.Sprintf("Authoritative %s probe confirmed write absent; permitting single controlled retry: %s", probeRes.Driver, probeRes.Reason),
+			Details:        e.probeEventDetails(probeRes),
+		}
+
+		e.markActive(existing.ID)
+		claimed, err := e.Store.ClaimAbsentRetry(ctx, e.Identity, existing.ID, pid, now, maxAutoRetries, probeEv)
+		if err != nil {
+			e.unmarkActive(existing.ID)
+			return nil, fmt.Errorf("claim controlled retry after absent probe: %w", err)
+		}
+		if !claimed {
+			e.unmarkActive(existing.ID)
+			refreshed, err := e.Store.GetRunByID(ctx, existing.ID)
+			if err != nil {
+				return nil, err
+			}
+			if refreshed.State == StateUncertain {
+				return &RunResult{
+					Run:                *refreshed,
+					Deduplicated:       true,
+					BlockedBlindReplay: true,
+					ProbeResult:        &probeRes,
+				}, fmt.Errorf("%w: run %s (controlled retry budget exhausted; escalate to human reconciliation)", ErrBlindReplayBlocked, refreshed.ID)
+			}
+			return &RunResult{
+				Run:          *refreshed,
+				Deduplicated: true,
+				ProbeResult:  &probeRes,
+			}, nil
+		}
+		defer e.unmarkActive(existing.ID)
+
+		existing.State = StateDispatched
+		existing.DispatchPID = pid
+		existing.RetryCount++
+		existing.ErrorSummary = ""
+		existing.UpdatedAt = now
+		res, err := e.dispatchClaimed(ctx, existing, act, renderedCmd, renderedVerify, actor)
+		if res != nil {
+			res.RetriedAfterAbsent = true
+			res.ProbeResult = &probeRes
+		}
+		return res, err
+
+	default:
+		// VerdictInconclusive: record signed evidence and fail closed.
+		_, _ = e.Store.AppendEvent(ctx, e.Identity, proof.Event{
+			RunID:          existing.ID,
+			ActionName:     existing.ActionName,
+			IdempotencyKey: existing.IdempotencyKey,
+			EventType:      proof.EventProbeInconclusive,
+			TimestampUTC:   nowUTC(),
+			Actor:          autoActor,
+			Summary:        fmt.Sprintf("Authoritative %s probe inconclusive: %s", probeRes.Driver, probeRes.Reason),
+			Details:        e.probeEventDetails(probeRes),
+		})
+		return &RunResult{
+			Run:                existing,
+			Deduplicated:       true,
+			BlockedBlindReplay: true,
+			ProbeResult:        &probeRes,
+		}, fmt.Errorf("%w: run %s (key=%s; %s probe inconclusive: %s) — inspect target state and run `seigo reconcile %s --disposition <succeeded|failed|rolled_back> --reason \"...\"`", ErrBlindReplayBlocked, existing.ID, existing.IdempotencyKey, probeRes.Driver, probeRes.Reason, existing.ID)
+	}
 }
 
 // claimAndDispatch atomically claims the transition from expectedFromState -> DISPATCHED
@@ -407,6 +612,17 @@ func (e *Engine) claimAndDispatch(
 		}
 	}
 
+	return e.dispatchClaimed(ctx, run, act, renderedCmd, renderedVerify, actor)
+}
+
+func (e *Engine) dispatchClaimed(
+	ctx context.Context,
+	run store.RunRecord,
+	act config.Action,
+	renderedCmd, renderedVerify config.RenderedCommand,
+	actor string,
+) (*RunResult, error) {
+	pid := run.DispatchPID
 	timeout, err := act.TimeoutDuration()
 	if err != nil {
 		return nil, err
@@ -621,6 +837,155 @@ func (e *Engine) Reconcile(ctx context.Context, req ReconcileRequest) (*store.Ru
 	return run, nil
 }
 
+// AutoReconcile probes the authoritative reconciliation driver configured for
+// an UNCERTAIN Run and transitions it only on an authoritative verdict.
+//   - CONFIRMED_COMMITTED -> UNCERTAIN -> RECONCILED (disposition=succeeded, actor=seigo-auto:<driver>)
+//   - CONFIRMED_ABSENT    -> records signed probe_confirmed_absent and transitions to RECONCILED (disposition=failed)
+//   - INCONCLUSIVE        -> records signed probe_inconclusive, stays UNCERTAIN, returns ErrProbeInconclusive
+func (e *Engine) AutoReconcile(ctx context.Context, runID string) (*AutoReconcileResult, error) {
+	run, err := e.GetRun(ctx, runID)
+	if err != nil {
+		return nil, err
+	}
+	if run.State != StateUncertain {
+		return nil, fmt.Errorf("%w: run %s is in state %s", ErrNotReconcilable, run.ID, run.State)
+	}
+
+	var act config.Action
+	if e.Config != nil {
+		act = e.Config.Actions[run.ActionName]
+	}
+	drv, err := e.driverForAction(run.ActionName, act)
+	if err != nil {
+		return nil, fmt.Errorf("initialize reconcile driver: %w", err)
+	}
+	if drv == nil {
+		return nil, fmt.Errorf("%w: action %q", ErrNoReconcileDriver, run.ActionName)
+	}
+
+	probeRes := drv.Probe(ctx, reconcile.ProbeRequest{
+		RunID:          run.ID,
+		ActionName:     run.ActionName,
+		IdempotencyKey: run.IdempotencyKey,
+		Inputs:         run.Inputs,
+		WorkDir:        e.WorkDir,
+	})
+	autoActor := "seigo-auto:" + probeRes.Driver
+
+	switch probeRes.Verdict {
+	case reconcile.VerdictConfirmedCommitted:
+		now := nowUTC()
+		run.State = StateReconciled
+		run.ReconciliationDisposition = DispositionSucceeded
+		run.ReconciliationReason = probeRes.Reason
+		run.ReconciliationActor = autoActor
+		run.ReconciledAt = now
+		run.UpdatedAt = now
+
+		probeEv := proof.Event{
+			RunID:          run.ID,
+			ActionName:     run.ActionName,
+			IdempotencyKey: run.IdempotencyKey,
+			EventType:      proof.EventProbeConfirmedCommitted,
+			TimestampUTC:   now,
+			Actor:          autoActor,
+			Summary:        fmt.Sprintf("Authoritative %s probe confirmed write committed: %s", probeRes.Driver, probeRes.Reason),
+			Details:        e.probeEventDetails(probeRes),
+		}
+		reconcileEv := proof.Event{
+			RunID:          run.ID,
+			ActionName:     run.ActionName,
+			IdempotencyKey: run.IdempotencyKey,
+			EventType:      proof.EventReconciled,
+			TimestampUTC:   now,
+			Actor:          autoActor,
+			Summary:        fmt.Sprintf("Auto-reconciled as succeeded by %s: %s", autoActor, probeRes.Reason),
+			Details: map[string]any{
+				"disposition": DispositionSucceeded,
+				"reason":      probeRes.Reason,
+				"actor":       autoActor,
+				"driver":      probeRes.Driver,
+				"evidence":    probeRes.Evidence,
+			},
+		}
+		claimed, err := e.Store.AutoReconcile(ctx, e.Identity, *run, probeEv, reconcileEv)
+		if err != nil {
+			return nil, fmt.Errorf("auto-reconcile committed run: %w", err)
+		}
+		if !claimed {
+			refreshed, err := e.Store.GetRunByID(ctx, run.ID)
+			if err != nil {
+				return nil, err
+			}
+			return &AutoReconcileResult{Run: *refreshed, Probe: probeRes}, nil
+		}
+		return &AutoReconcileResult{Run: *run, Probe: probeRes}, nil
+
+	case reconcile.VerdictConfirmedAbsent:
+		now := nowUTC()
+		run.State = StateReconciled
+		run.ReconciliationDisposition = DispositionFailed
+		run.ReconciliationReason = probeRes.Reason
+		run.ReconciliationActor = autoActor
+		run.ReconciledAt = now
+		run.UpdatedAt = now
+
+		probeEv := proof.Event{
+			RunID:          run.ID,
+			ActionName:     run.ActionName,
+			IdempotencyKey: run.IdempotencyKey,
+			EventType:      proof.EventProbeConfirmedAbsent,
+			TimestampUTC:   now,
+			Actor:          autoActor,
+			Summary:        fmt.Sprintf("Authoritative %s probe confirmed write absent: %s", probeRes.Driver, probeRes.Reason),
+			Details:        e.probeEventDetails(probeRes),
+		}
+		reconcileEv := proof.Event{
+			RunID:          run.ID,
+			ActionName:     run.ActionName,
+			IdempotencyKey: run.IdempotencyKey,
+			EventType:      proof.EventReconciled,
+			TimestampUTC:   now,
+			Actor:          autoActor,
+			Summary:        fmt.Sprintf("Auto-reconciled as failed (confirmed absent) by %s: %s", autoActor, probeRes.Reason),
+			Details: map[string]any{
+				"disposition": DispositionFailed,
+				"reason":      probeRes.Reason,
+				"actor":       autoActor,
+				"driver":      probeRes.Driver,
+				"evidence":    probeRes.Evidence,
+			},
+		}
+		claimed, err := e.Store.AutoReconcile(ctx, e.Identity, *run, probeEv, reconcileEv)
+		if err != nil {
+			return nil, fmt.Errorf("auto-reconcile absent run: %w", err)
+		}
+		if !claimed {
+			refreshed, err := e.Store.GetRunByID(ctx, run.ID)
+			if err != nil {
+				return nil, err
+			}
+			return &AutoReconcileResult{Run: *refreshed, Probe: probeRes}, nil
+		}
+		return &AutoReconcileResult{Run: *run, Probe: probeRes}, nil
+
+	default:
+		if _, err := e.Store.AppendEvent(ctx, e.Identity, proof.Event{
+			RunID:          run.ID,
+			ActionName:     run.ActionName,
+			IdempotencyKey: run.IdempotencyKey,
+			EventType:      proof.EventProbeInconclusive,
+			TimestampUTC:   nowUTC(),
+			Actor:          autoActor,
+			Summary:        fmt.Sprintf("Authoritative %s probe inconclusive: %s", probeRes.Driver, probeRes.Reason),
+			Details:        e.probeEventDetails(probeRes),
+		}); err != nil {
+			return nil, fmt.Errorf("record probe_inconclusive event: %w", err)
+		}
+		return &AutoReconcileResult{Run: *run, Probe: probeRes}, fmt.Errorf("%w: %s", ErrProbeInconclusive, probeRes.Reason)
+	}
+}
+
 // BuildProof constructs the self-contained, offline-verifiable Proof Bundle for a Run.
 func (e *Engine) BuildProof(ctx context.Context, runID string) (*proof.Bundle, error) {
 	run, err := e.GetRun(ctx, runID)
@@ -691,9 +1056,20 @@ func buildClaims(run store.RunRecord, events []proof.Event) proof.ClaimBoundary 
 			c.IndependentlyVerified = fmt.Sprintf("FAILED: %s (%s)", ev.Summary, ev.TimestampUTC)
 		case proof.EventUncertain:
 			c.Uncertain = fmt.Sprintf("%s (%s)", ev.Summary, ev.TimestampUTC)
+		case proof.EventProbeConfirmedCommitted:
+			c.IndependentlyVerified = fmt.Sprintf("PROBE COMMITTED: %s (%s)", ev.Summary, ev.TimestampUTC)
+		case proof.EventProbeConfirmedAbsent:
+			c.IndependentlyVerified = fmt.Sprintf("PROBE ABSENT: %s (%s)", ev.Summary, ev.TimestampUTC)
+		case proof.EventProbeInconclusive:
+			c.IndependentlyVerified = fmt.Sprintf("PROBE INCONCLUSIVE: %s (%s)", ev.Summary, ev.TimestampUTC)
 		case proof.EventReconciled:
-			c.Reconciled = fmt.Sprintf("Human disposition=%q by %s at %s — %s (operator assertion, not cryptographic proof of external state)",
-				run.ReconciliationDisposition, run.ReconciliationActor, run.ReconciledAt, run.ReconciliationReason)
+			if strings.HasPrefix(run.ReconciliationActor, "seigo-auto:") {
+				c.Reconciled = fmt.Sprintf("Auto-reconciled disposition=%q by %s at %s — %s",
+					run.ReconciliationDisposition, run.ReconciliationActor, run.ReconciledAt, run.ReconciliationReason)
+			} else {
+				c.Reconciled = fmt.Sprintf("Human disposition=%q by %s at %s — %s (operator assertion, not cryptographic proof of external state)",
+					run.ReconciliationDisposition, run.ReconciliationActor, run.ReconciledAt, run.ReconciliationReason)
+			}
 		}
 	}
 	if run.State == StateUncertain {

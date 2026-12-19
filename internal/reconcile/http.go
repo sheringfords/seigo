@@ -1,0 +1,272 @@
+package reconcile
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"slices"
+	"strings"
+	"time"
+)
+
+const maxProbeBodyBytes = 64 * 1024
+
+// HTTPDriver probes an HTTP endpoint with a read-only GET request and optionally
+// injects Idempotency-Key on outbound HTTP dispatches.
+type HTTPDriver struct {
+	URL              string
+	Headers          map[string]string
+	CommittedStatus  []int
+	AbsentStatus     []int
+	JSONField        string
+	JSONEquals       string
+	JSONAbsentEquals string
+	Timeout          time.Duration
+	Client           *http.Client
+}
+
+func (d *HTTPDriver) Name() string { return "http" }
+
+// NewDispatchRequest builds an outbound HTTP request with the Idempotency-Key header injected.
+func (d *HTTPDriver) NewDispatchRequest(ctx context.Context, method, rawURL string, body io.Reader, idempotencyKey string, extraHeaders map[string]string) (*http.Request, error) {
+	req, err := http.NewRequestWithContext(ctx, method, rawURL, body)
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(idempotencyKey) != "" {
+		req.Header.Set("Idempotency-Key", idempotencyKey)
+	}
+	for k, v := range d.Headers {
+		req.Header.Set(k, v)
+	}
+	for k, v := range extraHeaders {
+		req.Header.Set(k, v)
+	}
+	return req, nil
+}
+
+// Probe issues a read-only HTTP GET to verify whether the write landed.
+func (d *HTTPDriver) Probe(ctx context.Context, req ProbeRequest) ProbeResult {
+	start := time.Now()
+	timeout := effectiveTimeout(d.Timeout, req.Timeout)
+	probeCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	vars := templateVars(req)
+	renderedURL, err := renderValue(d.URL, vars)
+	if err != nil {
+		return ProbeResult{
+			Verdict:    VerdictInconclusive,
+			Driver:     d.Name(),
+			Reason:     fmt.Sprintf("render probe URL: %v", err),
+			DurationMS: time.Since(start).Milliseconds(),
+		}
+	}
+
+	httpReq, err := http.NewRequestWithContext(probeCtx, http.MethodGet, renderedURL, nil)
+	if err != nil {
+		return ProbeResult{
+			Verdict:    VerdictInconclusive,
+			Driver:     d.Name(),
+			Reason:     fmt.Sprintf("build GET request: %v", err),
+			DurationMS: time.Since(start).Milliseconds(),
+		}
+	}
+	if strings.TrimSpace(req.IdempotencyKey) != "" {
+		httpReq.Header.Set("Idempotency-Key", req.IdempotencyKey)
+	}
+	for k, v := range d.Headers {
+		rv, err := renderValue(v, vars)
+		if err != nil {
+			return ProbeResult{
+				Verdict:    VerdictInconclusive,
+				Driver:     d.Name(),
+				Reason:     fmt.Sprintf("render header %q: %v", k, err),
+				DurationMS: time.Since(start).Milliseconds(),
+			}
+		}
+		httpReq.Header.Set(k, rv)
+	}
+
+	client := d.Client
+	if client == nil {
+		client = &http.Client{Timeout: timeout}
+	}
+	resp, err := client.Do(httpReq)
+	if err != nil {
+		return ProbeResult{
+			Verdict: VerdictInconclusive,
+			Driver:  d.Name(),
+			Reason:  fmt.Sprintf("HTTP probe request failed: %v", err),
+			Evidence: map[string]any{
+				"url": renderedURL,
+			},
+			DurationMS: time.Since(start).Milliseconds(),
+		}
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxProbeBodyBytes))
+	durMS := time.Since(start).Milliseconds()
+	evidence := map[string]any{
+		"url":         renderedURL,
+		"http_status": resp.StatusCode,
+	}
+
+	if readErr != nil {
+		return ProbeResult{
+			Verdict:    VerdictInconclusive,
+			Driver:     d.Name(),
+			Reason:     fmt.Sprintf("read HTTP probe body: %v", readErr),
+			Evidence:   evidence,
+			DurationMS: durMS,
+		}
+	}
+
+	committedCodes := d.CommittedStatus
+	if len(committedCodes) == 0 {
+		committedCodes = []int{http.StatusOK}
+	}
+	absentCodes := d.AbsentStatus
+	if len(absentCodes) == 0 {
+		absentCodes = []int{http.StatusNotFound}
+	}
+
+	if slices.Contains(absentCodes, resp.StatusCode) {
+		return ProbeResult{
+			Verdict:    VerdictConfirmedAbsent,
+			Driver:     d.Name(),
+			Reason:     fmt.Sprintf("GET %s returned HTTP %d (confirmed absent)", renderedURL, resp.StatusCode),
+			Evidence:   evidence,
+			DurationMS: durMS,
+		}
+	}
+
+	if !slices.Contains(committedCodes, resp.StatusCode) {
+		return ProbeResult{
+			Verdict:    VerdictInconclusive,
+			Driver:     d.Name(),
+			Reason:     fmt.Sprintf("GET %s returned unexpected HTTP %d", renderedURL, resp.StatusCode),
+			Evidence:   evidence,
+			DurationMS: durMS,
+		}
+	}
+
+	// Status matched committedCodes. If no JSON field assertion is configured, commit is confirmed.
+	if strings.TrimSpace(d.JSONField) == "" {
+		return ProbeResult{
+			Verdict:    VerdictConfirmedCommitted,
+			Driver:     d.Name(),
+			Reason:     fmt.Sprintf("GET %s returned HTTP %d (confirmed committed)", renderedURL, resp.StatusCode),
+			Evidence:   evidence,
+			DurationMS: durMS,
+		}
+	}
+
+	val, found, parseErr := extractJSONPath(body, d.JSONField)
+	if parseErr != nil {
+		return ProbeResult{
+			Verdict:    VerdictInconclusive,
+			Driver:     d.Name(),
+			Reason:     fmt.Sprintf("GET %s returned HTTP %d but JSON parse failed: %v", renderedURL, resp.StatusCode, parseErr),
+			Evidence:   evidence,
+			DurationMS: durMS,
+		}
+	}
+	evidence["json_field"] = d.JSONField
+	if !found {
+		return ProbeResult{
+			Verdict:    VerdictInconclusive,
+			Driver:     d.Name(),
+			Reason:     fmt.Sprintf("GET %s returned HTTP %d but JSON field %q was missing", renderedURL, resp.StatusCode, d.JSONField),
+			Evidence:   evidence,
+			DurationMS: durMS,
+		}
+	}
+	valStr := stringifyJSONValue(val)
+	evidence["json_value"] = valStr
+
+	expectedCommitted, err := renderValue(d.JSONEquals, vars)
+	if err != nil {
+		return ProbeResult{
+			Verdict:    VerdictInconclusive,
+			Driver:     d.Name(),
+			Reason:     fmt.Sprintf("render json_equals: %v", err),
+			Evidence:   evidence,
+			DurationMS: durMS,
+		}
+	}
+	if valStr == expectedCommitted {
+		return ProbeResult{
+			Verdict:    VerdictConfirmedCommitted,
+			Driver:     d.Name(),
+			Reason:     fmt.Sprintf("GET %s returned HTTP %d with %s=%q (confirmed committed)", renderedURL, resp.StatusCode, d.JSONField, valStr),
+			Evidence:   evidence,
+			DurationMS: durMS,
+		}
+	}
+
+	if strings.TrimSpace(d.JSONAbsentEquals) != "" {
+		expectedAbsent, err := renderValue(d.JSONAbsentEquals, vars)
+		if err == nil && valStr == expectedAbsent {
+			return ProbeResult{
+				Verdict:    VerdictConfirmedAbsent,
+				Driver:     d.Name(),
+				Reason:     fmt.Sprintf("GET %s returned HTTP %d with %s=%q (confirmed absent)", renderedURL, resp.StatusCode, d.JSONField, valStr),
+				Evidence:   evidence,
+				DurationMS: durMS,
+			}
+		}
+	}
+
+	return ProbeResult{
+		Verdict:    VerdictInconclusive,
+		Driver:     d.Name(),
+		Reason:     fmt.Sprintf("GET %s returned HTTP %d with %s=%q (expected %q)", renderedURL, resp.StatusCode, d.JSONField, valStr, expectedCommitted),
+		Evidence:   evidence,
+		DurationMS: durMS,
+	}
+}
+
+func extractJSONPath(body []byte, path string) (any, bool, error) {
+	dec := json.NewDecoder(strings.NewReader(string(body)))
+	dec.UseNumber()
+	var root any
+	if err := dec.Decode(&root); err != nil {
+		return nil, false, err
+	}
+	curr := root
+	for _, seg := range strings.Split(path, ".") {
+		m, ok := curr.(map[string]any)
+		if !ok {
+			return nil, false, nil
+		}
+		next, exists := m[seg]
+		if !exists {
+			return nil, false, nil
+		}
+		curr = next
+	}
+	return curr, true, nil
+}
+
+func stringifyJSONValue(v any) string {
+	switch val := v.(type) {
+	case nil:
+		return "null"
+	case string:
+		return val
+	case json.Number:
+		return val.String()
+	case bool:
+		if val {
+			return "true"
+		}
+		return "false"
+	default:
+		b, _ := json.Marshal(val)
+		return string(b)
+	}
+}

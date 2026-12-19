@@ -36,6 +36,7 @@ type RunRecord struct {
 	ReconciliationReason      string
 	ReconciliationActor       string
 	ReconciledAt              string
+	RetryCount                int
 	CreatedAt                 string
 	UpdatedAt                 string
 }
@@ -106,6 +107,7 @@ CREATE TABLE IF NOT EXISTS runs (
 	reconciliation_reason TEXT NOT NULL DEFAULT '',
 	reconciliation_actor TEXT NOT NULL DEFAULT '',
 	reconciled_at TEXT NOT NULL DEFAULT '',
+	retry_count INTEGER NOT NULL DEFAULT 0,
 	created_at TEXT NOT NULL,
 	updated_at TEXT NOT NULL
 );
@@ -133,8 +135,12 @@ CREATE TABLE IF NOT EXISTS events (
 
 CREATE INDEX IF NOT EXISTS idx_events_run_seq ON events(run_id, seq ASC);
 `
-	_, err := db.Exec(schema)
-	return err
+	if _, err := db.Exec(schema); err != nil {
+		return err
+	}
+	// Idempotent migration for databases created before retry_count existed.
+	_, _ = db.Exec(`ALTER TABLE runs ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0`)
+	return nil
 }
 
 // withImmediateTx executes fn inside a SQLite BEGIN IMMEDIATE transaction,
@@ -357,6 +363,78 @@ func (s *Store) Reconcile(ctx context.Context, id *proof.Identity, r RunRecord, 
 	})
 }
 
+// AutoReconcile atomically transitions an UNCERTAIN run to RECONCILED with signed
+// probe evidence and a reconciled event in a single SQLite transaction.
+// Returns (true, nil) if this caller won the transition, or (false, nil) if
+// another caller already moved the run out of UNCERTAIN.
+func (s *Store) AutoReconcile(ctx context.Context, id *proof.Identity, r RunRecord, probeEv, reconcileEv proof.Event) (bool, error) {
+	var claimed bool
+	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		result, err := conn.ExecContext(ctx, `UPDATE runs SET state = 'RECONCILED',
+            reconciliation_disposition = ?, reconciliation_reason = ?, reconciliation_actor = ?,
+            reconciled_at = ?, updated_at = ? WHERE id = ? AND state = 'UNCERTAIN'`,
+			r.ReconciliationDisposition, r.ReconciliationReason, r.ReconciliationActor, r.ReconciledAt, r.UpdatedAt, r.ID)
+		if err != nil {
+			return err
+		}
+		n, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n != 1 {
+			claimed = false
+			return nil
+		}
+		if _, err := appendEvent(ctx, conn, id, probeEv); err != nil {
+			return err
+		}
+		if _, err := appendEvent(ctx, conn, id, reconcileEv); err != nil {
+			return err
+		}
+		claimed = true
+		return nil
+	})
+	return claimed, err
+}
+
+// ClaimAbsentRetry atomically transitions an UNCERTAIN run back to DISPATCHED
+// for a single controlled retry after an authoritative probe confirms the prior
+// attempt did not land, recording the signed probe_confirmed_absent event in the
+// same transaction. Returns (false, nil) if retry_count >= maxRetries or the run
+// is no longer UNCERTAIN.
+func (s *Store) ClaimAbsentRetry(ctx context.Context, id *proof.Identity, runID string, dispatchPID int, updatedAt string, maxRetries int, probeEv proof.Event) (bool, error) {
+	var claimed bool
+	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		result, err := conn.ExecContext(ctx, `
+UPDATE runs
+SET state = 'DISPATCHED',
+    dispatch_pid = ?,
+    retry_count = retry_count + 1,
+    error_summary = '',
+    updated_at = ?
+WHERE id = ? AND state = 'UNCERTAIN' AND retry_count < ?`,
+			dispatchPID, updatedAt, runID, maxRetries,
+		)
+		if err != nil {
+			return err
+		}
+		n, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n != 1 {
+			claimed = false
+			return nil
+		}
+		if _, err := appendEvent(ctx, conn, id, probeEv); err != nil {
+			return err
+		}
+		claimed = true
+		return nil
+	})
+	return claimed, err
+}
+
 func appendEvent(ctx context.Context, conn *sql.Conn, id *proof.Identity, ev proof.Event) (proof.Event, error) {
 	var lastSeq int
 	var lastHash string
@@ -439,7 +517,7 @@ const selectRunSQL = `
 SELECT id, action_name, idempotency_key, input_json, input_hash, state, dispatch_pid,
        command_rendered, exit_code, target_output, verify_output, error_summary,
        reconciliation_disposition, reconciliation_reason, reconciliation_actor, reconciled_at,
-       created_at, updated_at
+       retry_count, created_at, updated_at
 FROM runs`
 
 type rowScanner interface {
@@ -454,7 +532,7 @@ func scanRun(row rowScanner) (*RunRecord, error) {
 		&r.ID, &r.ActionName, &r.IdempotencyKey, &inputJSON, &r.InputHash, &r.State, &r.DispatchPID,
 		&r.CommandRendered, &exitCode, &r.TargetOutput, &r.VerifyOutput, &r.ErrorSummary,
 		&r.ReconciliationDisposition, &r.ReconciliationReason, &r.ReconciliationActor, &r.ReconciledAt,
-		&r.CreatedAt, &r.UpdatedAt,
+		&r.RetryCount, &r.CreatedAt, &r.UpdatedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound

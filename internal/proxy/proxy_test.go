@@ -1,0 +1,318 @@
+package proxy_test
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/sheringfords/seigo/internal/config"
+	"github.com/sheringfords/seigo/internal/engine"
+	"github.com/sheringfords/seigo/internal/proof"
+	"github.com/sheringfords/seigo/internal/proxy"
+	"github.com/sheringfords/seigo/internal/store"
+)
+
+type fakeDownstream struct {
+	readCalls  atomic.Int32
+	writeCalls atomic.Int32
+	crashOnN   int32 // crash (close stdout after applying write) on Nth mutating call if > 0
+	hangWrite  bool
+}
+
+func (f *fakeDownstream) serve(in io.Reader, out io.WriteCloser) {
+	defer func() { _ = out.Close() }()
+	scanner := bufio.NewScanner(in)
+	enc := json.NewEncoder(out)
+	for scanner.Scan() {
+		var req struct {
+			JSONRPC string          `json:"jsonrpc"`
+			ID      json.RawMessage `json:"id"`
+			Method  string          `json:"method"`
+			Params  json.RawMessage `json:"params"`
+		}
+		if err := json.Unmarshal(scanner.Bytes(), &req); err != nil {
+			continue
+		}
+		if len(req.ID) == 0 || string(req.ID) == "null" {
+			continue
+		}
+		switch req.Method {
+		case "initialize":
+			_ = enc.Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result":  map[string]any{"protocolVersion": "2024-11-05"},
+			})
+		case "tools/list":
+			_ = enc.Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result": map[string]any{
+					"tools": []map[string]any{
+						{
+							"name":        "get_balance",
+							"annotations": map[string]any{"readOnlyHint": true},
+						},
+						{
+							"name":        "transfer_funds",
+							"annotations": map[string]any{"readOnlyHint": false},
+						},
+					},
+				},
+			})
+		case "resources/list":
+			_ = enc.Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result":  map[string]any{"resources": []any{}},
+			})
+		case "prompts/list":
+			_ = enc.Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result":  map[string]any{"prompts": []any{}},
+			})
+		case "tools/call":
+			var p struct {
+				Name      string          `json:"name"`
+				Arguments json.RawMessage `json:"arguments"`
+			}
+			_ = json.Unmarshal(req.Params, &p)
+			if p.Name == "get_balance" {
+				n := f.readCalls.Add(1)
+				_ = enc.Encode(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      req.ID,
+					"result": map[string]any{
+						"content": []map[string]any{{"type": "text", "text": "balance_ok"}},
+						"call_n":  n,
+					},
+				})
+				continue
+			}
+			n := f.writeCalls.Add(1)
+			if f.hangWrite {
+				time.Sleep(500 * time.Millisecond)
+				return
+			}
+			if f.crashOnN > 0 && n == f.crashOnN {
+				// Simulate downstream crash AFTER write committed, dropping stdout before ACK.
+				return
+			}
+			_ = enc.Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result": map[string]any{
+					"content": []map[string]any{{"type": "text", "text": "transferred"}},
+					"isError": false,
+				},
+			})
+		}
+	}
+}
+
+func runProxySession(t *testing.T, p *proxy.Proxy, down *fakeDownstream, requests []string) []string {
+	t.Helper()
+	downInR, downInW := io.Pipe()
+	downOutR, downOutW := io.Pipe()
+	go down.serve(downInR, downOutW)
+
+	var clientOut bytes.Buffer
+	clientIn := strings.NewReader(strings.Join(requests, "\n") + "\n")
+	if err := p.Serve(context.Background(), clientIn, &clientOut, downOutR, downInW); err != nil {
+		t.Fatalf("proxy.Serve: %v", err)
+	}
+	_ = downInW.Close()
+
+	trimmed := strings.TrimSpace(clientOut.String())
+	if trimmed == "" {
+		return nil
+	}
+	return strings.Split(trimmed, "\n")
+}
+
+func TestProxyPassthroughReadOnlyAndCanonicalDeduplication(t *testing.T) {
+	dir := t.TempDir()
+	stateDir := filepath.Join(dir, config.DefaultStateDir)
+	id, _, err := proof.LoadOrCreateIdentity(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	p, err := proxy.New(proxy.Options{
+		Scope:       "ledger-mcp",
+		CallTimeout: 2 * time.Second,
+		WorkDir:     dir,
+		Store:       st,
+		Identity:    id,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	down := &fakeDownstream{}
+	reqs := []string{
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`,
+		`{"jsonrpc":"2.0","id":3,"method":"resources/list"}`,
+		`{"jsonrpc":"2.0","id":4,"method":"prompts/list"}`,
+		// Read-only tool called twice -> both must hit downstream.
+		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"get_balance","arguments":{"acct":"a1"}}}`,
+		`{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"get_balance","arguments":{"acct":"a1"}}}`,
+		// Mutating tool called twice with DIFFERENT JSON key order -> must deduplicate via canonical fingerprint!
+		`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"transfer_funds","arguments":{"to":"bob","from":"alice","amount":50}}}`,
+		`{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"transfer_funds","arguments":{"amount":50,"from":"alice","to":"bob"}}}`,
+	}
+
+	lines := runProxySession(t, p, down, reqs)
+	if len(lines) != 8 {
+		t.Fatalf("expected 8 responses, got %d:\n%s", len(lines), strings.Join(lines, "\n"))
+	}
+	if got := down.readCalls.Load(); got != 2 {
+		t.Fatalf("expected read-only tool to execute 2 times, got %d", got)
+	}
+	if got := down.writeCalls.Load(); got != 1 {
+		t.Fatalf("expected mutating tool to execute exactly 1 time, got %d", got)
+	}
+	if !strings.Contains(lines[7], `"transferred"`) {
+		t.Fatalf("expected deduplicated response to return cached result, got %s", lines[7])
+	}
+}
+
+func TestProxyCrashMidCallEntersUncertainAndBlocksBlindReplayAcrossRestart(t *testing.T) {
+	dir := t.TempDir()
+	stateDir := filepath.Join(dir, config.DefaultStateDir)
+	id, _, err := proof.LoadOrCreateIdentity(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	// Session 1: downstream crashes mid-call AFTER applying write.
+	p1, err := proxy.New(proxy.Options{
+		Scope:       "billing-mcp",
+		CallTimeout: 2 * time.Second,
+		WorkDir:     dir,
+		Store:       st,
+		Identity:    id,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	down1 := &fakeDownstream{crashOnN: 1}
+	lines1 := runProxySession(t, p1, down1, []string{
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"transfer_funds","arguments":{"from":"a","to":"b","amount":99}}}`,
+	})
+	if len(lines1) != 1 {
+		t.Fatalf("expected 1 response, got %d", len(lines1))
+	}
+	if !strings.Contains(lines1[0], "UNCERTAIN") {
+		t.Fatalf("expected UNCERTAIN response on downstream crash, got %s", lines1[0])
+	}
+	if got := down1.writeCalls.Load(); got != 1 {
+		t.Fatalf("expected 1 write in session 1, got %d", got)
+	}
+
+	// Session 2 (fresh Proxy instance simulating agent/proxy restart with reordered JSON args):
+	// MUST block blind replay and NOT forward to downstream!
+	p2, err := proxy.New(proxy.Options{
+		Scope:       "billing-mcp",
+		CallTimeout: 2 * time.Second,
+		WorkDir:     dir,
+		Store:       st,
+		Identity:    id,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	down2 := &fakeDownstream{}
+	lines2 := runProxySession(t, p2, down2, []string{
+		`{"jsonrpc":"2.0","id":42,"method":"tools/call","params":{"name":"transfer_funds","arguments":{"amount":99,"to":"b","from":"a"}}}`,
+	})
+	if len(lines2) != 1 {
+		t.Fatalf("expected 1 response, got %d", len(lines2))
+	}
+	if !strings.Contains(lines2[0], "blocked_blind_replay") {
+		t.Fatalf("expected blocked_blind_replay on retry after crash, got %s", lines2[0])
+	}
+	if got := down2.writeCalls.Load(); got != 0 {
+		t.Fatalf("BLIND REPLAY OCCURRED! downstream saw %d writes in session 2", got)
+	}
+
+	// Verify durable Run state and offline Ed25519 proof chain.
+	runs, err := st.ListRuns(context.Background(), 10)
+	if err != nil || len(runs) != 1 {
+		t.Fatalf("expected 1 persisted run, got len=%d err=%v", len(runs), err)
+	}
+	if runs[0].State != engine.StateUncertain {
+		t.Fatalf("expected run state UNCERTAIN, got %s", runs[0].State)
+	}
+	eng := engine.New(&config.Config{Version: 1}, st, id, dir)
+	bundle, err := eng.BuildProof(context.Background(), runs[0].ID)
+	if err != nil {
+		t.Fatalf("BuildProof: %v", err)
+	}
+	vr, err := proof.VerifyBundle(*bundle)
+	if err != nil || !vr.Valid {
+		t.Fatalf("VerifyBundle failed: %v", err)
+	}
+}
+
+func TestProxyTimeoutEntersUncertainAndBlocksReplay(t *testing.T) {
+	dir := t.TempDir()
+	stateDir := filepath.Join(dir, config.DefaultStateDir)
+	id, _, err := proof.LoadOrCreateIdentity(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	p, err := proxy.New(proxy.Options{
+		Scope:       "slow-mcp",
+		CallTimeout: 60 * time.Millisecond,
+		WorkDir:     dir,
+		Store:       st,
+		Identity:    id,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	down := &fakeDownstream{hangWrite: true}
+	lines := runProxySession(t, p, down, []string{
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"transfer_funds","arguments":{"id":"t-1"}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"transfer_funds","arguments":{"id":"t-1"}}}`,
+	})
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 responses, got %d", len(lines))
+	}
+	if !strings.Contains(lines[0], "UNCERTAIN") {
+		t.Fatalf("expected first call to enter UNCERTAIN on timeout, got %s", lines[0])
+	}
+	if !strings.Contains(lines[1], "blocked_blind_replay") {
+		t.Fatalf("expected second call to block blind replay, got %s", lines[1])
+	}
+	if got := down.writeCalls.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 downstream write, got %d", got)
+	}
+}

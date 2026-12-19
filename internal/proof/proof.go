@@ -27,16 +27,19 @@ const (
 
 // Event types recorded in a Run's hash-linked, Ed25519-signed log.
 const (
-	EventAuthorized            = "authorized"
-	EventApprovalRequested     = "approval_requested"
-	EventApproved              = "approved"
-	EventDispatched            = "dispatched"
-	EventTargetReported        = "target_reported"
-	EventIndependentlyVerified = "independently_verified"
-	EventVerificationFailed    = "verification_failed"
-	EventFailed                = "failed"
-	EventUncertain             = "uncertain"
-	EventReconciled            = "reconciled"
+	EventAuthorized              = "authorized"
+	EventApprovalRequested       = "approval_requested"
+	EventApproved                = "approved"
+	EventDispatched              = "dispatched"
+	EventTargetReported          = "target_reported"
+	EventIndependentlyVerified   = "independently_verified"
+	EventVerificationFailed      = "verification_failed"
+	EventFailed                  = "failed"
+	EventUncertain               = "uncertain"
+	EventProbeConfirmedCommitted = "probe_confirmed_committed"
+	EventProbeConfirmedAbsent    = "probe_confirmed_absent"
+	EventProbeInconclusive       = "probe_inconclusive"
+	EventReconciled              = "reconciled"
 )
 
 // Identity holds a local Ed25519 signing keypair.
