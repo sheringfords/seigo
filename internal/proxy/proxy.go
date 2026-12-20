@@ -572,16 +572,46 @@ func (p *Proxy) handleMutatingToolCall(
 	}
 	actionName := "mcp:" + p.scope + ":" + params.Name
 
+	// M-e: Resolve per-tool / per-target PolicyConfig and GuardPolicy from seigo.yaml.
+	var (
+		globalGP        *config.GuardPolicy
+		localGP         *config.GuardPolicy
+		localPol        *config.PolicyConfig
+		requireApproval bool
+	)
+	if p.cfg != nil {
+		globalGP = p.cfg.Guards
+		if t, ok := p.cfg.Targets[p.scope]; ok {
+			localGP = t.Guards
+			localPol = t.Policy
+			requireApproval = t.RequireApproval
+		}
+		if act, ok := p.cfg.Actions[actionName]; ok {
+			if act.Guards != nil {
+				localGP = act.Guards
+			}
+			if act.Policy != nil {
+				localPol = act.Policy
+			}
+			requireApproval = requireApproval || act.RequireApproval
+		} else if act, ok := p.cfg.Actions[params.Name]; ok {
+			if act.Guards != nil {
+				localGP = act.Guards
+			}
+			if act.Policy != nil {
+				localPol = act.Policy
+			}
+			requireApproval = requireApproval || act.RequireApproval
+		}
+	}
+
 	// C2/D1: Enforce Airlock quarantine & Checkpoint Epoch via shared guard kernel BEFORE creating/replaying any run.
 	gReq := p.baseGuard
 	gReq.ActionName = actionName
 	gReq.DefaultResource = params.Name
 	gReq.OwnerID = p.ownerID
-	var globalGP *config.GuardPolicy
-	if p.cfg != nil {
-		globalGP = p.cfg.Guards
-	}
-	gp := guard.MergePolicy(globalGP, nil)
+	gReq.MinLockTTL = p.callTimeout + 30*time.Second
+	gp := guard.MergePolicy(globalGP, localGP)
 	if err := p.guards.CheckIdentityAndEpoch(gReq, gp); err != nil {
 		return toolErrorResponse(reqID, map[string]any{"error": err.Error()})
 	}
@@ -626,14 +656,39 @@ func (p *Proxy) handleMutatingToolCall(
 		return p.handleExistingProxyRun(ctx, reqID, run, params, rawLine, roundTrip)
 	}
 
-	// Enforce global circuit breaker if configured.
+	// Enforce global circuit breaker AND per-tool/target policy if configured (H-1/M-e).
+	policyScope := "mcp:" + p.scope + ":*"
 	if p.cfg != nil && p.cfg.CircuitBreaker != nil {
-		if polRes, err := policy.Evaluate(ctx, p.store, actionName, p.cfg.CircuitBreaker, argParams, false); err != nil {
+		if polRes, err := policy.Evaluate(ctx, p.store, policyScope, p.cfg.CircuitBreaker, argParams, false); err != nil {
 			run.State = engine.StateFailed
 			run.ErrorSummary = err.Error()
 			run.UpdatedAt = nowUTC()
-			_ = p.store.UpdateRun(ctx, run)
+			if uErr := p.store.UpdateRun(ctx, run); uErr != nil {
+				return toolErrorResponse(reqID, map[string]any{"error": fmt.Sprintf("persist circuit failure: %v", uErr), "run_id": run.ID})
+			}
 			return toolErrorResponse(reqID, map[string]any{"error": "circuit_breaker_open", "detail": polRes.Reason, "run_id": run.ID})
+		}
+	}
+	if localPol != nil || requireApproval {
+		polRes, err := policy.Evaluate(ctx, p.store, policyScope, localPol, argParams, requireApproval)
+		if err != nil {
+			run.State = engine.StateFailed
+			run.ErrorSummary = err.Error()
+			run.UpdatedAt = nowUTC()
+			if uErr := p.store.UpdateRun(ctx, run); uErr != nil {
+				return toolErrorResponse(reqID, map[string]any{"error": fmt.Sprintf("persist policy failure: %v", uErr), "run_id": run.ID})
+			}
+			return toolErrorResponse(reqID, map[string]any{"error": "policy_denied", "detail": polRes.Reason, "run_id": run.ID})
+		}
+		if polRes.Decision == policy.DecisionRequireApproval {
+			run.State = engine.StateAwaitingApproval
+			run.UpdatedAt = nowUTC()
+			if uErr := p.store.UpdateRun(ctx, run); uErr != nil {
+				return toolErrorResponse(reqID, map[string]any{"error": fmt.Sprintf("persist awaiting_approval: %v", uErr), "run_id": run.ID})
+			}
+			return toolErrorResponse(reqID, map[string]any{
+				"approval_required": true, "state": engine.StateAwaitingApproval, "run_id": run.ID, "reason": polRes.Reason,
+			})
 		}
 	}
 
@@ -660,10 +715,14 @@ func (p *Proxy) handleMutatingToolCall(
 
 	fenceTok, gErr := p.guards.CheckExecutionAndAcquire(gReq, gp, argParams)
 	if gErr != nil {
-		run.State = engine.StateFailed
-		run.ErrorSummary = gErr.Error()
-		run.UpdatedAt = nowUTC()
-		_ = p.store.UpdateRun(ctx, run)
+		if !errors.Is(gErr, guard.ErrResourceConflict) {
+			run.State = engine.StateFailed
+			run.ErrorSummary = gErr.Error()
+			run.UpdatedAt = nowUTC()
+			if uErr := p.store.UpdateRun(ctx, run); uErr != nil {
+				return toolErrorResponse(reqID, map[string]any{"error": fmt.Sprintf("persist guard failure: %v", uErr), "run_id": run.ID})
+			}
+		}
 		return toolErrorResponse(reqID, map[string]any{"error": gErr.Error(), "run_id": run.ID})
 	}
 
@@ -674,12 +733,12 @@ func (p *Proxy) handleMutatingToolCall(
 	gen, claimed, err := p.store.ClaimDispatchLease(ctx, run.ID, engine.StatePending, p.ownerID, leaseExp, nowUTC())
 	if err != nil {
 		p.unmarkActive(run.ID)
-		p.guards.AbortFence(fenceTok)
+		_ = p.guards.AbortFence(fenceTok)
 		return toolErrorResponse(reqID, map[string]any{"error": fmt.Sprintf("claim dispatch: %v", err)})
 	}
 	if !claimed {
 		p.unmarkActive(run.ID)
-		p.guards.AbortFence(fenceTok)
+		_ = p.guards.AbortFence(fenceTok)
 		refreshed, err := p.store.GetRunByID(ctx, run.ID)
 		if err != nil {
 			return toolErrorResponse(reqID, map[string]any{"error": err.Error()})
@@ -1044,18 +1103,42 @@ func (p *Proxy) forwardClaimedCall(
 		return downResp
 	}
 
-	var toolRes struct {
-		IsError bool `json:"isError"`
+	// M-d: Strictly validate downResp.Result as a JSON object with optional boolean isError.
+	// Null, missing, malformed, or non-object result -> UNCERTAIN (never REPORTED_SUCCESS).
+	trimmedRes := bytes.TrimSpace(downResp.Result)
+	if len(trimmedRes) == 0 || bytes.Equal(trimmedRes, []byte("null")) {
+		reason := fmt.Sprintf("downstream MCP tool %s returned empty/null result", params.Name)
+		_ = p.transitionUncertain(finCtx, &run, reason)
+		return toolErrorResponse(reqID, map[string]any{
+			"error": reason, "run_id": run.ID, "operation_key": run.IdempotencyKey, "state": engine.StateUncertain,
+		})
 	}
-	_ = json.Unmarshal(downResp.Result, &toolRes)
-	if toolRes.IsError {
-		reason := fmt.Sprintf("downstream MCP tool %s returned isError=true", params.Name)
-		if fErr := p.transitionFailed(finCtx, &run, string(downResp.Result), reason); fErr != nil {
-			p.guards.AbortFence(fenceTok)
-			return toolErrorResponse(reqID, map[string]any{"error": fmt.Sprintf("persist failed mcp run: %v", fErr)})
+	var resObj map[string]any
+	if err := json.Unmarshal(trimmedRes, &resObj); err != nil || resObj == nil {
+		reason := fmt.Sprintf("downstream MCP tool %s returned malformed/non-object result", params.Name)
+		_ = p.transitionUncertain(finCtx, &run, reason)
+		return toolErrorResponse(reqID, map[string]any{
+			"error": reason, "run_id": run.ID, "operation_key": run.IdempotencyKey, "state": engine.StateUncertain,
+		})
+	}
+	if rawIsErr, exists := resObj["isError"]; exists {
+		isErrBool, ok := rawIsErr.(bool)
+		if !ok {
+			reason := fmt.Sprintf("downstream MCP tool %s returned non-boolean isError field", params.Name)
+			_ = p.transitionUncertain(finCtx, &run, reason)
+			return toolErrorResponse(reqID, map[string]any{
+				"error": reason, "run_id": run.ID, "operation_key": run.IdempotencyKey, "state": engine.StateUncertain,
+			})
 		}
-		p.guards.AbortFence(fenceTok)
-		return downResp
+		if isErrBool {
+			reason := fmt.Sprintf("downstream MCP tool %s returned isError=true", params.Name)
+			if fErr := p.transitionFailed(finCtx, &run, string(downResp.Result), reason); fErr != nil {
+				_ = p.guards.AbortFence(fenceTok)
+				return toolErrorResponse(reqID, map[string]any{"error": fmt.Sprintf("persist failed mcp run: %v", fErr)})
+			}
+			_ = p.guards.AbortFence(fenceTok)
+			return downResp
+		}
 	}
 
 	// Clean success reported by downstream MCP server.

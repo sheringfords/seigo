@@ -1127,7 +1127,10 @@ func runTxSagaSchedule(ctx context.Context, eng *engine.Engine, st *store.Store,
 			Timeout:   "40ms",
 		}
 		_ = coord.AddStep(txID, tx.Step{ID: "A", Action: "reserve", CompensateAction: "sim.undo.slow"})
-		_ = coord.CommitStep(txID, "A", "")
+		now := time.Now().UTC().Format("2006-01-02T15:04:05.000000Z")
+		ridA := newSimRunID()
+		_ = st.CreateRun(ctx, store.RunRecord{ID: ridA, ActionName: "reserve", IdempotencyKey: "k_" + ridA, State: engine.StateReported, CreatedAt: now, UpdatedAt: now})
+		_ = coord.CommitStep(txID, "A", ridA)
 		intRep, err := coord.FailStepAndCompensate(ctx, txID, "B", "step B failed", tx.EngineCompensator(eng, txID))
 		if err != nil || intRep.FinalState != tx.StateCompensationUncertain {
 			rep.OrphanedSagaStates++
@@ -1177,9 +1180,20 @@ func runTxSagaSchedule(ctx context.Context, eng *engine.Engine, st *store.Store,
 		commitOrder = []string{"A", "C", "B", "D"}
 	}
 	nCommit := 2 + rng.Intn(3) // 2..4
+	stepActions := map[string]string{"A": "reserve", "B": "charge", "C": "allocate", "D": "ship"}
+	now := time.Now().UTC().Format("2006-01-02T15:04:05.000000Z")
 	for i := 0; i < nCommit; i++ {
-		if err := coord.CommitStep(txID, commitOrder[i], ""); err != nil {
-			rep.Violations = append(rep.Violations, fmt.Sprintf("tx %s commit %s: %v", txID, commitOrder[i], err))
+		sid := commitOrder[i]
+		rid := newSimRunID()
+		if err := st.CreateRun(ctx, store.RunRecord{
+			ID: rid, ActionName: stepActions[sid], IdempotencyKey: "k_" + rid,
+			State: engine.StateReported, CreatedAt: now, UpdatedAt: now,
+		}); err != nil {
+			rep.Violations = append(rep.Violations, fmt.Sprintf("tx %s create run %s: %v", txID, sid, err))
+			return
+		}
+		if err := coord.CommitStep(txID, sid, rid); err != nil {
+			rep.Violations = append(rep.Violations, fmt.Sprintf("tx %s commit %s: %v", txID, sid, err))
 			return
 		}
 	}

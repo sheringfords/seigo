@@ -433,7 +433,11 @@ func TestRound2_C5_C1_M5_CLI_Proxy_Quarantine_LeaseLost_TxCLI(t *testing.T) {
 	coord := tx.NewCoordinatorWithBackend(id, st)
 	_, _ = coord.Begin("tx_c1_timeout")
 	_ = coord.AddStep("tx_c1_timeout", tx.Step{ID: "A", Action: "charge", CompensateAction: "slow_undo"})
-	_ = coord.CommitStep("tx_c1_timeout", "A", "")
+	_ = st.CreateRun(context.Background(), store.RunRecord{
+		ID: "run_c1_a", ActionName: "charge", IdempotencyKey: "k_c1_a",
+		State: engine.StateReported, CreatedAt: now, UpdatedAt: now,
+	})
+	_ = coord.CommitStep("tx_c1_timeout", "A", "run_c1_a")
 	rep1, err := coord.FailStepAndCompensate(context.Background(), "tx_c1_timeout", "B", "step B failed", tx.EngineCompensator(eng, "tx_c1_timeout"))
 	if err != nil || rep1.FinalState != tx.StateCompensationUncertain {
 		t.Fatalf("expected COMPENSATION_UNCERTAIN on inverse timeout, got %+v err=%v", rep1, err)
@@ -476,7 +480,7 @@ func TestRound2_C5_C1_M5_CLI_Proxy_Quarantine_LeaseLost_TxCLI(t *testing.T) {
 		t.Fatalf("build seigo binary: %v\n%s", err, out)
 	}
 	cliDir := t.TempDir()
-	yamlCfg := "version: 1\nactions:\n  undo_a:\n    command: \"echo undone\"\n    verify_cmd: \"true\"\n"
+	yamlCfg := "version: 1\nactions:\n  do_a:\n    command: \"echo done\"\n  undo_a:\n    command: \"echo undone\"\n    verify_cmd: \"true\"\n"
 	if err := os.WriteFile(filepath.Join(cliDir, config.DefaultConfigFile), []byte(yamlCfg), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -489,9 +493,19 @@ func TestRound2_C5_C1_M5_CLI_Proxy_Quarantine_LeaseLost_TxCLI(t *testing.T) {
 		}
 		return string(out)
 	}
+	doOut := runCLI("run", "do_a", "--key", "k_do_a", "--state", filepath.Join(cliDir, ".seigo"))
+	var doRunID string
+	for _, line := range strings.Split(doOut, "\n") {
+		if strings.HasPrefix(line, "Run ID:") {
+			doRunID = strings.TrimSpace(strings.TrimPrefix(line, "Run ID:"))
+		}
+	}
+	if doRunID == "" {
+		t.Fatalf("failed to parse Run ID from seigo run output:\n%s", doOut)
+	}
 	runCLI("tx", "begin", "t1", "--state", filepath.Join(cliDir, ".seigo"))
 	runCLI("tx", "step", "t1", "--step", "s1", "--action", "do_a", "--compensate", "undo_a", "--state", filepath.Join(cliDir, ".seigo"))
-	runCLI("tx", "commit-step", "t1", "--step", "s1", "--state", filepath.Join(cliDir, ".seigo"))
+	runCLI("tx", "commit-step", "t1", "--step", "s1", "--run", doRunID, "--state", filepath.Join(cliDir, ".seigo"))
 	out := runCLI("tx", "compensate", "t1", "--step", "s2", "--reason", "failed", "--state", filepath.Join(cliDir, ".seigo"))
 	if !strings.Contains(out, "state=COMPENSATED") {
 		t.Fatalf("seigo tx compensate unexpected output: %s", out)

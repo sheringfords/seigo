@@ -297,12 +297,16 @@ func (c *Coordinator) AddStep(txID string, step Step) error {
 }
 
 // CommitStep marks a PENDING step COMMITTED after verifying all depends_on steps
-// are COMMITTED, preventing duplicate recommits, and validating runID (existence,
+// are COMMITTED, preventing duplicate recommits, and validating runID (required,
 // committed/successful state, and matching action) when backed by store.Backend.
 func (c *Coordinator) CommitStep(txID, stepID, runID string) error {
 	var validatedRun *store.RunRecord
-	if c.be != nil && strings.TrimSpace(runID) != "" {
-		rec, err := c.be.GetRunByID(context.Background(), strings.TrimSpace(runID))
+	if c.be != nil {
+		rid := strings.TrimSpace(runID)
+		if rid == "" {
+			return errors.New("run_id is required when saga coordinator is backed by store.Backend")
+		}
+		rec, err := c.be.GetRunByID(context.Background(), rid)
 		if err != nil {
 			return fmt.Errorf("validate run_id %q: %w", runID, err)
 		}

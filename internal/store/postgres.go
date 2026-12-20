@@ -445,6 +445,9 @@ func (p *PostgresStore) CountRunsSince(ctx context.Context, actionName, sinceUTC
 	var err error
 	if actionName == "" {
 		err = p.pool.QueryRow(ctx, `SELECT COUNT(*) FROM runs WHERE created_at >= $1 AND state NOT IN ('PENDING', 'FAILED')`, sinceUTC).Scan(&n)
+	} else if len(actionName) > 0 && actionName[len(actionName)-1] == '*' {
+		prefix := actionName[:len(actionName)-1] + "%"
+		err = p.pool.QueryRow(ctx, `SELECT COUNT(*) FROM runs WHERE action_name LIKE $1 AND created_at >= $2 AND state NOT IN ('PENDING', 'FAILED')`, prefix, sinceUTC).Scan(&n)
 	} else {
 		err = p.pool.QueryRow(ctx, `SELECT COUNT(*) FROM runs WHERE action_name = $1 AND created_at >= $2 AND state NOT IN ('PENDING', 'FAILED')`, actionName, sinceUTC).Scan(&n)
 	}
@@ -456,6 +459,9 @@ func (p *PostgresStore) CountOpenUncertain(ctx context.Context, actionName strin
 	var err error
 	if actionName == "" {
 		err = p.pool.QueryRow(ctx, `SELECT COUNT(*) FROM runs WHERE state = 'UNCERTAIN'`).Scan(&n)
+	} else if len(actionName) > 0 && actionName[len(actionName)-1] == '*' {
+		prefix := actionName[:len(actionName)-1] + "%"
+		err = p.pool.QueryRow(ctx, `SELECT COUNT(*) FROM runs WHERE state = 'UNCERTAIN' AND action_name LIKE $1`, prefix).Scan(&n)
 	} else {
 		err = p.pool.QueryRow(ctx, `SELECT COUNT(*) FROM runs WHERE state = 'UNCERTAIN' AND action_name = $1`, actionName).Scan(&n)
 	}

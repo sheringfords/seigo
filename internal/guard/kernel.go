@@ -43,6 +43,7 @@ type Request struct {
 	ResourceKey     string
 	ExpectedVersion uint64
 	LockTTL         time.Duration
+	MinLockTTL      time.Duration
 	ActionName      string
 	DefaultResource string
 	OwnerID         string
@@ -118,18 +119,51 @@ func (k *Kernel) CheckIdentityAndEpoch(req Request, gp config.GuardPolicy) error
 	return nil
 }
 
-// CheckExecutionAndAcquire enforces Capability Leases and Resource-Keyed Concurrency
-// Fencing immediately before external dispatch.
+// CheckExecutionAndAcquire enforces Resource-Keyed Concurrency Fencing BEFORE
+// charging Capability Leases (so a transient 409 conflict never burns lease call budget).
+// Note: lease max_amount is enforced as a per-call ceiling.
 func (k *Kernel) CheckExecutionAndAcquire(req Request, gp config.GuardPolicy, params map[string]any) (*concurrency.FenceToken, error) {
-	// 1. Monotonic Capability Leases.
+	// 1. Resource-Keyed Concurrency Control (Fencing) FIRST.
+	var fenceTok *concurrency.FenceToken
+	rk := strings.TrimSpace(req.ResourceKey)
+	if rk == "" {
+		if gp.RequireFencing {
+			return nil, fmt.Errorf("%w: resource_key fencing required by policy", ErrResourceConflict)
+		}
+	} else {
+		ttl := req.LockTTL
+		if ttl <= 0 {
+			ttl = 30 * time.Second
+		}
+		if req.MinLockTTL > ttl {
+			ttl = req.MinLockTTL
+		}
+		if ttl > concurrency.MaxLockTTL {
+			ttl = concurrency.MaxLockTTL
+		}
+		holderRun := randomID("fence_")
+		agent := req.AgentID
+		if agent == "" {
+			agent = req.OwnerID
+		}
+		tok, err := k.Concurrency.Acquire(rk, holderRun, agent, req.ExpectedVersion, ttl)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrResourceConflict, err)
+		}
+		fenceTok = &tok
+	}
+
+	// 2. Monotonic Capability Leases (charged only after fencing succeeds).
 	rawLease := strings.TrimSpace(req.RawLease)
 	if rawLease == "" {
 		if gp.RequireLease {
+			_ = k.AbortFence(fenceTok)
 			return nil, fmt.Errorf("%w: capability lease required by policy", ErrLeaseDenied)
 		}
 	} else {
 		l, err := ParseLease(rawLease)
 		if err != nil {
+			_ = k.AbortFence(fenceTok)
 			return nil, fmt.Errorf("%w: invalid lease: %v", ErrLeaseDenied, err)
 		}
 		resForLease := req.ResourceKey
@@ -142,38 +176,16 @@ func (k *Kernel) CheckExecutionAndAcquire(req Request, gp config.GuardPolicy, pa
 		}
 		amount, err := ExtractAmountStrict(params, amountField)
 		if err != nil {
+			_ = k.AbortFence(fenceTok)
 			return nil, fmt.Errorf("%w: %v", ErrLeaseDenied, err)
 		}
 		if err := k.Leases.AuthorizeAndConsume(&l, req.ActionName, resForLease, amount); err != nil {
+			_ = k.AbortFence(fenceTok)
 			return nil, fmt.Errorf("%w: %v", ErrLeaseDenied, err)
 		}
 	}
 
-	// 2. Resource-Keyed Concurrency Control (Fencing).
-	rk := strings.TrimSpace(req.ResourceKey)
-	if rk == "" {
-		if gp.RequireFencing {
-			return nil, fmt.Errorf("%w: resource_key fencing required by policy", ErrResourceConflict)
-		}
-		return nil, nil
-	}
-	ttl := req.LockTTL
-	if ttl <= 0 {
-		ttl = 30 * time.Second
-	}
-	if ttl > concurrency.MaxLockTTL {
-		ttl = concurrency.MaxLockTTL
-	}
-	holderRun := randomID("fence_")
-	agent := req.AgentID
-	if agent == "" {
-		agent = req.OwnerID
-	}
-	tok, err := k.Concurrency.Acquire(rk, holderRun, agent, req.ExpectedVersion, ttl)
-	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrResourceConflict, err)
-	}
-	return &tok, nil
+	return fenceTok, nil
 }
 
 // RecordProvenance persists the provenance DAG edge in Airlock.
@@ -194,11 +206,19 @@ func (k *Kernel) CommitFence(tok *concurrency.FenceToken) error {
 }
 
 // AbortFence releases an acquired fencing token on clean failure.
-func (k *Kernel) AbortFence(tok *concurrency.FenceToken) {
+func (k *Kernel) AbortFence(tok *concurrency.FenceToken) error {
 	if tok == nil {
-		return
+		return nil
 	}
-	k.Concurrency.Abort(*tok)
+	return k.Concurrency.Abort(*tok)
+}
+
+// RenewFence extends an active fencing token's expiration during long dispatches.
+func (k *Kernel) RenewFence(tok *concurrency.FenceToken, ttl time.Duration) error {
+	if tok == nil {
+		return nil
+	}
+	return k.Concurrency.Renew(*tok, ttl)
 }
 
 // PersistToInputs stores guard metadata on a RunRecord's Inputs map so approved or
@@ -294,7 +314,8 @@ func ParseLease(raw string) (lease.Lease, error) {
 }
 
 // ExtractAmountStrict looks up amountField (supports dot-notation like "payment.amount")
-// and fails closed if the field is present but non-numeric, NaN, or Inf.
+// and fails closed if a literal dotted key shadows a nested path or if the value is
+// non-numeric, NaN, Inf, or negative.
 func ExtractAmountStrict(params map[string]any, amountField string) (float64, error) {
 	if params == nil {
 		return 0, nil
@@ -302,7 +323,10 @@ func ExtractAmountStrict(params map[string]any, amountField string) (float64, er
 	if amountField == "" {
 		amountField = "amount"
 	}
-	v, ok := policy.LookupField(params, amountField)
+	v, ok, err := policy.LookupFieldStrict(params, amountField)
+	if err != nil {
+		return 0, err
+	}
 	if !ok {
 		return 0, nil
 	}
@@ -317,17 +341,41 @@ func ExtractAmountStrict(params map[string]any, amountField string) (float64, er
 }
 
 // StartLeaseRenewer starts a background goroutine that periodically calls
-// RenewDispatchLease for (runID, ownerID, generation) until stop() is called.
+// RenewDispatchLease (and optionally renews an active fence token) until stop() is called.
 func StartLeaseRenewer(ctx context.Context, be store.Backend, runID, ownerID string, generation int64, leaseTTL time.Duration) func() {
-	if be == nil || ownerID == "" || generation <= 0 {
+	return StartLeaseRenewerWithFence(ctx, be, runID, ownerID, generation, leaseTTL, nil, nil, nil)
+}
+
+// StartLeaseRenewerWithFence renews both the dispatch lease and an optional fencing token.
+// If RenewDispatchLease reports lease loss (!renewed), onLeaseLost (if non-nil) is called
+// so the caller can cancel the in-flight execution context.
+func StartLeaseRenewerWithFence(
+	ctx context.Context,
+	be store.Backend,
+	runID, ownerID string,
+	generation int64,
+	leaseTTL time.Duration,
+	kernel *Kernel,
+	fenceTok *concurrency.FenceToken,
+	onLeaseLost func(),
+) func() {
+	if (be == nil || ownerID == "" || generation <= 0) && (kernel == nil || fenceTok == nil) {
 		return func() {}
 	}
-	if leaseTTL < 3*time.Second {
-		leaseTTL = 3 * time.Second
+	if leaseTTL <= 0 {
+		leaseTTL = 30 * time.Second
 	}
 	interval := leaseTTL / 3
-	if interval < 500*time.Millisecond {
-		interval = 500 * time.Millisecond
+	if fenceTok != nil && !fenceTok.ExpiresAt.IsZero() {
+		if rem := time.Until(fenceTok.ExpiresAt); rem > 0 && rem/3 < interval {
+			interval = rem / 3
+		}
+	}
+	if interval < 50*time.Millisecond {
+		interval = 50 * time.Millisecond
+	}
+	if interval > 10*time.Second {
+		interval = 10 * time.Second
 	}
 	renewCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	done := make(chan struct{})
@@ -340,14 +388,25 @@ func StartLeaseRenewer(ctx context.Context, be store.Backend, runID, ownerID str
 			case <-renewCtx.Done():
 				return
 			case <-ticker.C:
-				rCtx, rCancel := context.WithTimeout(renewCtx, 2*time.Second)
-				now := time.Now().UTC()
-				_, _ = be.RenewDispatchLease(
-					rCtx, runID, ownerID, generation,
-					now.Add(leaseTTL).Format(time.RFC3339Nano),
-					now.Format("2006-01-02T15:04:05.000000Z"),
-				)
-				rCancel()
+				if be != nil && ownerID != "" && generation > 0 {
+					rCtx, rCancel := context.WithTimeout(renewCtx, 2*time.Second)
+					now := time.Now().UTC()
+					renewed, err := be.RenewDispatchLease(
+						rCtx, runID, ownerID, generation,
+						now.Add(leaseTTL).Format(time.RFC3339Nano),
+						now.Format("2006-01-02T15:04:05.000000Z"),
+					)
+					rCancel()
+					if err == nil && !renewed {
+						if onLeaseLost != nil {
+							onLeaseLost()
+						}
+						return
+					}
+				}
+				if kernel != nil && fenceTok != nil {
+					_ = kernel.RenewFence(fenceTok, leaseTTL)
+				}
 			}
 		}
 	}()

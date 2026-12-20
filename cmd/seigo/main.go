@@ -660,6 +660,10 @@ func cmdProxy(args []string) int {
 	if resolvedScope == "" {
 		resolvedScope = filepath.Base(cmdArgs[0])
 	}
+	resolvedAgentID := strings.TrimSpace(*agentIDFlag)
+	if resolvedAgentID == "" {
+		resolvedAgentID = "mcp-proxy:" + resolvedScope
+	}
 
 	notifier := alert.New(resolveWebhookFlag(*webhookFlag))
 	p, err := proxy.New(proxy.Options{
@@ -669,7 +673,7 @@ func cmdProxy(args []string) int {
 		CallTimeout:   timeout,
 		WorkDir:       wd,
 		Config:        cfg,
-		Guard:         guard.Request{AgentID: strings.TrimSpace(*agentIDFlag)},
+		Guard:         guard.Request{AgentID: resolvedAgentID},
 		Notifier:      notifier,
 		Store:         st,
 		Identity:      id,
@@ -1087,6 +1091,7 @@ func cmdServe(args []string) int {
 		Addr:              *listen,
 		Handler:           srv,
 		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
 		IdleTimeout:       60 * time.Second,
 		MaxHeaderBytes:    1 << 20,
 	}

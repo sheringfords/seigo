@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -253,8 +254,8 @@ func EvalRuleDetailed(expr string, params map[string]any) (matched bool, indeter
 	if err != nil {
 		return false, false, err
 	}
-	raw, ok := lookupField(params, r.Field)
-	if !ok {
+	raw, ok, lErr := LookupFieldStrict(params, r.Field)
+	if lErr != nil || !ok {
 		return false, true, nil
 	}
 
@@ -428,34 +429,52 @@ func ParamsFromJSON(raw []byte) map[string]any {
 	return m
 }
 
-func lookupField(params map[string]any, path string) (any, bool) {
+var (
+	ErrAmbiguousField = errors.New("ambiguous dotted field: literal key shadows nested path")
+	jsonNumberRe      = regexp.MustCompile(`^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$`)
+)
+
+// LookupFieldStrict resolves a top-level or dot-separated nested field from params.
+// For dotted paths (e.g. "payment.amount"), it resolves ONLY the nested path and
+// fails closed with ErrAmbiguousField if a literal top-level key with that exact
+// dotted name also exists.
+func LookupFieldStrict(params map[string]any, path string) (any, bool, error) {
 	if params == nil {
-		return nil, false
+		return nil, false, nil
 	}
-	if v, ok := params[path]; ok {
-		return v, true
-	}
-	var curr any = params
-	for _, seg := range strings.Split(path, ".") {
-		m, ok := curr.(map[string]any)
-		if !ok {
-			return nil, false
+	if strings.Contains(path, ".") {
+		if _, hasLiteral := params[path]; hasLiteral {
+			return nil, false, fmt.Errorf("%w: %q", ErrAmbiguousField, path)
 		}
-		next, exists := m[seg]
-		if !exists {
-			return nil, false
+		var curr any = params
+		for _, seg := range strings.Split(path, ".") {
+			m, ok := curr.(map[string]any)
+			if !ok {
+				return nil, false, nil
+			}
+			next, exists := m[seg]
+			if !exists {
+				return nil, false, nil
+			}
+			curr = next
 		}
-		curr = next
+		return curr, true, nil
 	}
-	return curr, true
+	v, ok := params[path]
+	return v, ok, nil
 }
 
 // LookupField resolves a top-level or dot-separated nested field from params.
 func LookupField(params map[string]any, path string) (any, bool) {
-	return lookupField(params, path)
+	v, ok, err := LookupFieldStrict(params, path)
+	if err != nil {
+		return nil, false
+	}
+	return v, ok
 }
 
-// StrictFloat converts a JSON/numeric/string value to a finite float64, rejecting NaN and Inf.
+// StrictFloat converts a JSON/numeric/string value to a finite float64,
+// rejecting NaN, Inf, and non-JSON numeric formats (e.g. "0x1p10", "1_000", "5,000").
 func StrictFloat(v any) (float64, bool) {
 	return toFloat(v)
 }
@@ -470,14 +489,22 @@ func toFloat(v any) (float64, bool) {
 	case int64:
 		f = float64(x)
 	case json.Number:
+		s := strings.TrimSpace(x.String())
+		if !jsonNumberRe.MatchString(s) {
+			return 0, false
+		}
 		var err error
-		f, err = x.Float64()
+		f, err = strconv.ParseFloat(s, 64)
 		if err != nil {
 			return 0, false
 		}
 	case string:
+		s := strings.TrimSpace(x)
+		if !jsonNumberRe.MatchString(s) {
+			return 0, false
+		}
 		var err error
-		f, err = strconv.ParseFloat(strings.TrimSpace(x), 64)
+		f, err = strconv.ParseFloat(s, 64)
 		if err != nil {
 			return 0, false
 		}

@@ -117,25 +117,28 @@ func (s *Server) enforceIdentityAndEpochGuards(
 	return &guardContext{req: req}, true
 }
 
-// enforceExecutionGuards enforces Capability Leases and Resource-Keyed Concurrency Fencing
+// enforceExecutionGuards enforces Resource-Keyed Concurrency Fencing and Capability Leases
 // immediately before claiming dispatch and executing an external side effect.
+// Returns the error (after writing the HTTP response) so callers can distinguish
+// transient resource conflicts (keep run PENDING for retry) from permanent denials.
 func (s *Server) enforceExecutionGuards(
 	w http.ResponseWriter,
 	gc *guardContext,
 	target config.TargetConfig,
 	params map[string]any,
-) bool {
+) error {
 	if gc == nil {
-		return true
+		return nil
 	}
+	gc.req.MinLockTTL = targetTimeout(target) + 30*time.Second
 	gp := s.guardPolicyForTarget(target)
 	tok, err := s.guards.CheckExecutionAndAcquire(gc.req, gp, params)
 	if err != nil {
 		writeGuardError(w, err)
-		return false
+		return err
 	}
 	gc.fencingTok = tok
-	return true
+	return nil
 }
 
 func (s *Server) recordGuardProvenance(gc *guardContext, runID string) {
@@ -153,7 +156,7 @@ func (s *Server) finalizeFencing(gc *guardContext, succeeded bool, failedCleanly
 		return s.guards.CommitFence(gc.fencingTok)
 	}
 	if failedCleanly {
-		s.guards.AbortFence(gc.fencingTok)
+		return s.guards.AbortFence(gc.fencingTok)
 	}
 	// On UNCERTAIN (succeeded=false, failedCleanly=false), keep the fencing lock held
 	// until TTL/reconciliation so concurrent conflicting writes cannot slip through.

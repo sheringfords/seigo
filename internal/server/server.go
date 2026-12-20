@@ -323,11 +323,19 @@ func (s *Server) handleApproveRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Otherwise it's a configured CLI Action.
+	// Otherwise it's a configured CLI Action. Strip internal _guard_* / _seigo_* keys
+	// before calling engine.Run so the recomputed InputHash matches the original submission (H-5).
+	cleanInputs := make(map[string]string, len(run.Inputs))
+	for k, v := range run.Inputs {
+		if strings.HasPrefix(k, "_guard_") || strings.HasPrefix(k, "_seigo_") {
+			continue
+		}
+		cleanInputs[k] = v
+	}
 	res, err := s.engine.Run(r.Context(), engine.RunRequest{
 		ActionName:     run.ActionName,
 		IdempotencyKey: run.IdempotencyKey,
-		Inputs:         run.Inputs,
+		Inputs:         cleanInputs,
 		Approve:        true,
 		Actor:          actor,
 	})
@@ -407,12 +415,12 @@ func (s *Server) handleProbeRun(w http.ResponseWriter, r *http.Request) {
 		payload := map[string]any{"error": err.Error()}
 		if res != nil {
 			payload["run"] = redactRunRecord(res.Run)
-			payload["probe"] = res.Probe
+			payload["probe"] = redactProbeResult(res.Probe)
 		}
 		writeJSON(w, status, payload)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"run": redactRunRecord(res.Run), "probe": res.Probe})
+	writeJSON(w, http.StatusOK, map[string]any{"run": redactRunRecord(res.Run), "probe": redactProbeResult(res.Probe)})
 }
 
 func (s *Server) handleProofRun(w http.ResponseWriter, r *http.Request) {
@@ -648,9 +656,10 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Evaluate global circuit breaker and target policy (fail-closed).
+	// H-1: Key rate limits and circuit breaker by target scope (never variable path/query).
+	policyScope := "http:" + targetName + ":*"
 	if s.cfg.CircuitBreaker != nil {
-		if polRes, err := policy.Evaluate(r.Context(), s.store, actionName, s.cfg.CircuitBreaker, params, false); err != nil {
+		if polRes, err := policy.Evaluate(r.Context(), s.store, policyScope, s.cfg.CircuitBreaker, params, false); err != nil {
 			if fErr := s.failPolicyRun(r.Context(), run, err.Error()); fErr != nil {
 				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": fmt.Sprintf("persist circuit failure: %v", fErr)})
 				return
@@ -661,7 +670,7 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	polRes, err := policy.Evaluate(r.Context(), s.store, actionName, target.Policy, params, target.RequireApproval)
+	polRes, err := policy.Evaluate(r.Context(), s.store, policyScope, target.Policy, params, target.RequireApproval)
 	if err != nil {
 		if fErr := s.failPolicyRun(r.Context(), run, err.Error()); fErr != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": fmt.Sprintf("persist policy failure: %v", fErr)})
@@ -723,8 +732,12 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if !s.enforceExecutionGuards(w, gc, target, params) {
-		_ = s.failPolicyRun(r.Context(), run, "execution guard denied (lease or resource conflict)")
+	if gErr := s.enforceExecutionGuards(w, gc, target, params); gErr != nil {
+		// M-a: On transient resource conflict (409), keep run PENDING so retrying the same
+		// idempotency key after the lock clears succeeds cleanly instead of burning the key!
+		if !errors.Is(gErr, guard.ErrResourceConflict) {
+			_ = s.failPolicyRun(r.Context(), run, gErr.Error())
+		}
 		return
 	}
 
@@ -853,7 +866,7 @@ func (s *Server) handleExistingRESTRun(
 				w.Header().Set("X-Seigo-State", engine.StateReconciled)
 				writeJSON(w, http.StatusOK, map[string]any{
 					"auto_reconciled": true, "deduplicated": true, "run_id": existing.ID,
-					"state": engine.StateReconciled, "actor": autoActor, "probe": probeRes,
+					"state": engine.StateReconciled, "actor": autoActor, "probe": redactProbeResult(probeRes),
 				})
 				return
 
@@ -931,6 +944,68 @@ func (s *Server) handleExistingRESTRun(
 			"detail":               existing.ErrorSummary,
 		})
 
+	case engine.StatePending:
+		// M-a: A run still in PENDING (e.g. after a transient 409 resource_conflict) can be cleanly claimed on retry.
+		restoredReq := guard.RestoreFromInputs(existing.Inputs, existing.ActionName, existing.ActionName, s.ownerID)
+		restoredReq.MinLockTTL = targetTimeout(target) + 30*time.Second
+		gp := s.guardPolicyForTarget(target)
+		if err := s.guards.CheckIdentityAndEpoch(restoredReq, gp); err != nil {
+			writeGuardError(w, err)
+			return
+		}
+		storedBody := bodyBytes
+		if b, ok := existing.Inputs["_http_body"]; ok {
+			storedBody = []byte(b)
+		}
+		retryParams := policy.ParamsFromJSON(storedBody)
+		if isMCP {
+			var rpc struct {
+				Params struct {
+					Arguments json.RawMessage `json:"arguments"`
+				} `json:"params"`
+			}
+			if json.Unmarshal(storedBody, &rpc) == nil && len(rpc.Params.Arguments) > 0 {
+				retryParams = policy.ParamsFromJSON(rpc.Params.Arguments)
+			}
+		}
+		tok, gErr := s.guards.CheckExecutionAndAcquire(restoredReq, gp, retryParams)
+		if gErr != nil {
+			writeGuardError(w, gErr)
+			return
+		}
+		retryGC := &guardContext{req: restoredReq, fencingTok: tok}
+		leaseTTL := targetTimeout(target) + 30*time.Second
+		leaseExp := time.Now().UTC().Add(leaseTTL).Format(time.RFC3339Nano)
+		gen, claimed, err := s.store.ClaimDispatchLease(r.Context(), existing.ID, engine.StatePending, s.ownerID, leaseExp, nowUTC())
+		if err != nil {
+			_ = s.finalizeFencing(retryGC, false, true)
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": fmt.Sprintf("claim pending lease: %v", err)})
+			return
+		}
+		if !claimed {
+			_ = s.finalizeFencing(retryGC, false, true)
+			writeJSON(w, http.StatusConflict, map[string]any{"error": "operation_in_flight", "run_id": existing.ID, "state": existing.State})
+			return
+		}
+		s.recordGuardProvenance(retryGC, existing.ID)
+		existing.State = engine.StateDispatched
+		existing.DispatchOwner = s.ownerID
+		existing.DispatchGeneration = gen
+		existing.LeaseExpiresAt = leaseExp
+		storedMethod := existing.Inputs["_http_method"]
+		if storedMethod == "" {
+			storedMethod = r.Method
+		}
+		storedURL := existing.Inputs["_http_url"]
+		if storedURL == "" {
+			storedURL = upstreamURL
+		}
+		storedCT := existing.Inputs["_content_type"]
+		if storedCT == "" {
+			storedCT = r.Header.Get("Content-Type")
+		}
+		s.dispatchRESTClaimed(w, r.Context(), existing, target, storedMethod, storedURL, storedCT, storedBody, isMCP, retryGC)
+
 	default:
 		writeJSON(w, http.StatusConflict, map[string]any{
 			"error": "operation_in_flight", "run_id": existing.ID, "state": existing.State,
@@ -959,13 +1034,18 @@ func (s *Server) dispatchRESTClaimed(
 		return
 	}
 
-	// Start background lease renewal so long upstream calls never expire prematurely.
-	leaseTTL := targetTimeout(target) + 30*time.Second
-	stopRenew := guard.StartLeaseRenewer(ctx, s.store, run.ID, run.DispatchOwner, run.DispatchGeneration, leaseTTL)
-	defer stopRenew()
-
 	reqCtx, reqCancel := context.WithTimeout(ctx, targetTimeout(target))
 	defer reqCancel()
+
+	// Start background lease + fence renewal so long upstream calls never expire prematurely (H-2/C5).
+	// If the dispatch lease is lost, cancel reqCtx immediately.
+	leaseTTL := targetTimeout(target) + 30*time.Second
+	var fenceTok *concurrency.FenceToken
+	if gc != nil {
+		fenceTok = gc.fencingTok
+	}
+	stopRenew := guard.StartLeaseRenewerWithFence(reqCtx, s.store, run.ID, run.DispatchOwner, run.DispatchGeneration, leaseTTL, s.guards, fenceTok, reqCancel)
+	defer stopRenew()
 
 	req, err := http.NewRequestWithContext(reqCtx, method, upstreamURL, bytes.NewReader(bodyBytes))
 	if err != nil {
@@ -1122,8 +1202,14 @@ func (s *Server) dispatchRESTClaimed(
 		return
 	}
 	if fErr := s.finalizeFencing(gc, true, false); fErr != nil {
-		writeJSON(w, http.StatusConflict, map[string]any{"error": "fencing_commit_failed", "detail": fErr.Error(), "run_id": run.ID})
-		return
+		// H-2: Never return a non-2xx HTTP status after upstream REPORTED_SUCCESS;
+		// record warning header and event instead.
+		w.Header().Set("X-Seigo-Fence-Warning", fErr.Error())
+		_, _ = s.store.AppendEvent(finCtx, s.identity, proof.Event{
+			RunID: run.ID, ActionName: run.ActionName, IdempotencyKey: run.IdempotencyKey,
+			EventType: "fencing_warning", TimestampUTC: nowUTC(), Actor: "http-proxy",
+			Summary: fmt.Sprintf("Fence commit warning after REPORTED_SUCCESS: %v", fErr),
+		})
 	}
 
 	w.Header().Set("X-Seigo-Run-Id", run.ID)
@@ -1149,6 +1235,7 @@ func (s *Server) dispatchApprovedProxyRun(ctx context.Context, run store.RunReco
 	}
 	// C2: Re-enforce persisted Airlock, Epoch, Lease, and Fencing guards at approval dispatch time!
 	restoredReq := guard.RestoreFromInputs(run.Inputs, run.ActionName, run.ActionName, s.ownerID)
+	restoredReq.MinLockTTL = targetTimeout(target) + 30*time.Second
 	gp := s.guardPolicyForTarget(target)
 	if err := s.guards.CheckIdentityAndEpoch(restoredReq, gp); err != nil {
 		code := http.StatusForbidden
@@ -1315,9 +1402,10 @@ func (s *Server) handleHTTPMCPProxy(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": argErr.Error()})
 		return
 	}
-	// Enforce global circuit breaker AND target policy (ALLOW / DENY / REQUIRE_APPROVAL) on HTTP MCP!
+	// H-1: Enforce global circuit breaker AND target policy keyed by target scope.
+	policyScope := "mcp-http:" + targetName + ":*"
 	if s.cfg.CircuitBreaker != nil {
-		if polRes, err := policy.Evaluate(r.Context(), s.store, actionName, s.cfg.CircuitBreaker, argParams, false); err != nil {
+		if polRes, err := policy.Evaluate(r.Context(), s.store, policyScope, s.cfg.CircuitBreaker, argParams, false); err != nil {
 			if fErr := s.failPolicyRun(r.Context(), run, err.Error()); fErr != nil {
 				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": fmt.Sprintf("persist circuit failure: %v", fErr)})
 				return
@@ -1328,7 +1416,7 @@ func (s *Server) handleHTTPMCPProxy(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	polRes, err := policy.Evaluate(r.Context(), s.store, actionName, target.Policy, argParams, target.RequireApproval)
+	polRes, err := policy.Evaluate(r.Context(), s.store, policyScope, target.Policy, argParams, target.RequireApproval)
 	if err != nil {
 		if fErr := s.failPolicyRun(r.Context(), run, err.Error()); fErr != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": fmt.Sprintf("persist policy failure: %v", fErr)})
@@ -1382,8 +1470,10 @@ func (s *Server) handleHTTPMCPProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if !s.enforceExecutionGuards(w, gc, target, argParams) {
-		_ = s.failPolicyRun(r.Context(), run, "execution guard denied (lease or resource conflict)")
+	if gErr := s.enforceExecutionGuards(w, gc, target, argParams); gErr != nil {
+		if !errors.Is(gErr, guard.ErrResourceConflict) {
+			_ = s.failPolicyRun(r.Context(), run, gErr.Error())
+		}
 		return
 	}
 

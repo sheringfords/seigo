@@ -37,6 +37,7 @@ type QuarantineReport struct {
 	Reason            string   `json:"reason"`
 	QuarantinedAgents []string `json:"quarantined_agents"`
 	QuarantinedRuns   []string `json:"quarantined_runs"`
+	QuarantinedTxs    []string `json:"quarantined_txs,omitempty"`
 	QuarantinedAt     string   `json:"quarantined_at"`
 }
 
@@ -44,6 +45,7 @@ type persistedState struct {
 	Nodes             map[string]ProvenanceNode `json:"nodes"`
 	QuarantinedAgents map[string]string         `json:"quarantined_agents"`
 	QuarantinedRuns   map[string]string         `json:"quarantined_runs"`
+	QuarantinedTxs    map[string]string         `json:"quarantined_txs"`
 }
 
 func newPersistedState() *persistedState {
@@ -51,6 +53,7 @@ func newPersistedState() *persistedState {
 		Nodes:             make(map[string]ProvenanceNode),
 		QuarantinedAgents: make(map[string]string),
 		QuarantinedRuns:   make(map[string]string),
+		QuarantinedTxs:    make(map[string]string),
 	}
 }
 
@@ -102,6 +105,9 @@ func normalizeState(ps *persistedState) {
 	}
 	if ps.QuarantinedRuns == nil {
 		ps.QuarantinedRuns = make(map[string]string)
+	}
+	if ps.QuarantinedTxs == nil {
+		ps.QuarantinedTxs = make(map[string]string)
 	}
 }
 
@@ -203,6 +209,7 @@ func (a *Airlock) Quarantine(target, reason string) (*QuarantineReport, error) {
 	err := a.mutate(func(ps *persistedState) error {
 		children := make(map[string][]string)
 		agentRuns := make(map[string][]string)
+		txRuns := make(map[string][]string)
 		for _, n := range ps.Nodes {
 			if n.ParentRunID != "" {
 				children[n.ParentRunID] = append(children[n.ParentRunID], n.RunID)
@@ -210,17 +217,32 @@ func (a *Airlock) Quarantine(target, reason string) (*QuarantineReport, error) {
 			if n.AgentID != "" {
 				agentRuns[n.AgentID] = append(agentRuns[n.AgentID], n.RunID)
 			}
+			if n.TxID != "" {
+				txRuns[n.TxID] = append(txRuns[n.TxID], n.RunID)
+			}
 		}
 
 		var queue []string
 		taintedRuns := make(map[string]bool)
 		taintedAgents := make(map[string]bool)
+		taintedTxs := make(map[string]bool)
 
 		if node, isRun := ps.Nodes[target]; isRun {
 			taintedRuns[node.RunID] = true
 			queue = append(queue, node.RunID)
 			if node.AgentID != "" {
 				taintedAgents[node.AgentID] = true
+			}
+		} else if runsForTx, isTx := txRuns[target]; isTx || strings.HasPrefix(target, "tx:") || strings.HasPrefix(target, "tx_") {
+			taintedTxs[target] = true
+			for _, rid := range runsForTx {
+				if !taintedRuns[rid] {
+					taintedRuns[rid] = true
+					queue = append(queue, rid)
+					if n, ok := ps.Nodes[rid]; ok && n.AgentID != "" {
+						taintedAgents[n.AgentID] = true
+					}
+				}
 			}
 		} else {
 			taintedAgents[target] = true
@@ -256,14 +278,21 @@ func (a *Airlock) Quarantine(target, reason string) (*QuarantineReport, error) {
 			ps.QuarantinedAgents[aid] = reason
 			agentsOut = append(agentsOut, aid)
 		}
+		var txsOut []string
+		for tid := range taintedTxs {
+			ps.QuarantinedTxs[tid] = reason
+			txsOut = append(txsOut, tid)
+		}
 		sort.Strings(runsOut)
 		sort.Strings(agentsOut)
+		sort.Strings(txsOut)
 
 		report = QuarantineReport{
 			Target:            target,
 			Reason:            reason,
 			QuarantinedAgents: agentsOut,
 			QuarantinedRuns:   runsOut,
+			QuarantinedTxs:    txsOut,
 			QuarantinedAt:     time.Now().UTC().Format("2006-01-02T15:04:05.000000Z"),
 		}
 		return nil
@@ -274,18 +303,22 @@ func (a *Airlock) Quarantine(target, reason string) (*QuarantineReport, error) {
 	return &report, nil
 }
 
-// CheckAllowed fails closed with ErrQuarantined if the agent, parent run, or run
-// lies inside a quarantined provenance subgraph. Healthy branches return nil.
-func (a *Airlock) CheckAllowed(agentID, parentRunID, runID string) error {
+// CheckAllowed fails closed with ErrQuarantined if global wildcard ("*"),
+// the agent, parent run, run ID, or tx ID lies inside a quarantined provenance
+// subgraph. Healthy branches return nil.
+func (a *Airlock) CheckAllowed(agentID, parentRunID, txOrRunID string) error {
 	ps, err := a.loadReadOnly()
 	if err != nil {
 		return fmt.Errorf("%w: airlock state error: %v", ErrQuarantined, err)
+	}
+	if reason, global := ps.QuarantinedAgents["*"]; global {
+		return fmt.Errorf("%w: global quarantine (*) active (%s)", ErrQuarantined, reason)
 	}
 	if reason, bad := ps.QuarantinedAgents[strings.TrimSpace(agentID)]; bad {
 		return fmt.Errorf("%w: agent %q is quarantined (%s)", ErrQuarantined, agentID, reason)
 	}
 	if reason, bad := ps.QuarantinedRuns[strings.TrimSpace(parentRunID)]; bad {
-		if rid := strings.TrimSpace(runID); rid != "" {
+		if rid := strings.TrimSpace(txOrRunID); rid != "" {
 			_ = a.mutate(func(s *persistedState) error {
 				s.QuarantinedRuns[rid] = "descendant of quarantined run " + parentRunID
 				return nil
@@ -293,8 +326,14 @@ func (a *Airlock) CheckAllowed(agentID, parentRunID, runID string) error {
 		}
 		return fmt.Errorf("%w: parent_run_id %q is quarantined (%s)", ErrQuarantined, parentRunID, reason)
 	}
-	if reason, bad := ps.QuarantinedRuns[strings.TrimSpace(runID)]; bad {
-		return fmt.Errorf("%w: run %q is quarantined (%s)", ErrQuarantined, runID, reason)
+	id := strings.TrimSpace(txOrRunID)
+	if id != "" {
+		if reason, bad := ps.QuarantinedRuns[id]; bad {
+			return fmt.Errorf("%w: run %q is quarantined (%s)", ErrQuarantined, id, reason)
+		}
+		if reason, bad := ps.QuarantinedTxs[id]; bad {
+			return fmt.Errorf("%w: tx %q is quarantined (%s)", ErrQuarantined, id, reason)
+		}
 	}
 	return nil
 }

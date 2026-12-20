@@ -338,7 +338,9 @@ func (e *Engine) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 			run.State = StateFailed
 			run.ErrorSummary = err.Error()
 			run.UpdatedAt = nowUTC()
-			_ = e.Store.UpdateRun(ctx, run)
+			if uErr := e.Store.UpdateRun(ctx, run); uErr != nil {
+				return nil, fmt.Errorf("%w (persist failed state: %v)", err, uErr)
+			}
 			return nil, err
 		}
 	}
@@ -347,7 +349,9 @@ func (e *Engine) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 		run.State = StateFailed
 		run.ErrorSummary = err.Error()
 		run.UpdatedAt = nowUTC()
-		_ = e.Store.UpdateRun(ctx, run)
+		if uErr := e.Store.UpdateRun(ctx, run); uErr != nil {
+			return nil, fmt.Errorf("%w (persist failed state: %v)", err, uErr)
+		}
 		return nil, err
 	}
 	effectiveRequireApproval := polRes.Decision == policy.DecisionRequireApproval
@@ -450,6 +454,11 @@ func (e *Engine) handleExistingRun(
 			Deduplicated:       true,
 			BlockedBlindReplay: true,
 		}, fmt.Errorf("%w: run %s (key=%s) — inspect target state and run `seigo reconcile %s --disposition <succeeded|failed|rolled_back> --reason \"...\"`", ErrBlindReplayBlocked, existing.ID, existing.IdempotencyKey, existing.ID)
+	}
+
+	if existing.State == StatePending {
+		// M-a: Allow clean re-claim of a PENDING run that was previously blocked by a transient guard conflict.
+		return e.claimAndDispatch(ctx, existing, StatePending, act, renderedCmd, renderedVerify, actor)
 	}
 
 	if existing.State == StateAwaitingApproval && approve {
@@ -690,17 +699,16 @@ func (e *Engine) claimAndDispatch(
 	if err := e.guardKernel().CheckIdentityAndEpoch(gReq, gp); err != nil {
 		return nil, err
 	}
+	timeout, err := act.TimeoutDuration()
+	if err != nil {
+		return nil, err
+	}
+	leaseTTL := timeout + 30*time.Second
+	gReq.MinLockTTL = leaseTTL
 	fenceTok, gErr := e.guardKernel().CheckExecutionAndAcquire(gReq, gp, policy.ParamsFromStrings(run.Inputs))
 	if gErr != nil {
 		return nil, gErr
 	}
-
-	timeout, err := act.TimeoutDuration()
-	if err != nil {
-		e.guardKernel().AbortFence(fenceTok)
-		return nil, err
-	}
-	leaseTTL := timeout + 30*time.Second
 	leaseExp := time.Now().UTC().Add(leaseTTL).Format(time.RFC3339Nano)
 
 	// Mark active BEFORE claiming DISPATCHED so a concurrent in-process caller
@@ -798,8 +806,10 @@ func (e *Engine) dispatchClaimed(
 		return nil, fmt.Errorf("record dispatched event: %w", err)
 	}
 
-	// Start background lease renewal during command execution (C5).
-	stopRenew := guard.StartLeaseRenewer(ctx, e.Store, run.ID, run.DispatchOwner, run.DispatchGeneration, timeout+30*time.Second)
+	// Start background lease + fence renewal during command execution (C5/H-2).
+	cmdCtx, cmdCancel := context.WithCancel(ctx)
+	defer cmdCancel()
+	stopRenew := guard.StartLeaseRenewerWithFence(cmdCtx, e.Store, run.ID, run.DispatchOwner, run.DispatchGeneration, timeout+30*time.Second, e.guardKernel(), fenceTok, cmdCancel)
 	defer stopRenew()
 
 	metaEnv := []string{
@@ -810,7 +820,7 @@ func (e *Engine) dispatchClaimed(
 	if fenceTok != nil {
 		metaEnv = append(metaEnv, fmt.Sprintf("SEIGO_FENCE_TOKEN=%s:%d:%d", fenceTok.ResourceKey, fenceTok.FenceEpoch, fenceTok.Version))
 	}
-	execRes := runShellCommand(ctx, e.WorkDir, renderedCmd.Command, append(renderedCmd.Env, metaEnv...), timeout)
+	execRes := runShellCommand(cmdCtx, e.WorkDir, renderedCmd.Command, append(renderedCmd.Env, metaEnv...), timeout)
 
 	// Detached bounded finalization context so caller cancellation cannot drop UNCERTAIN/terminal state (H4).
 	finCtx, finCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)

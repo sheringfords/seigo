@@ -348,10 +348,17 @@ func TestPhase4_H1_H2_H6_M2_DurablePersistenceAcrossReopen(t *testing.T) {
 	if err := tx1.AddStep("tx-persist", tx.Step{ID: "s1", Action: "a1", CompensateAction: "undo-a1"}); err != nil {
 		t.Fatalf("add step: %v", err)
 	}
-	if err := tx1.CommitStep("tx-persist", "s1", ""); err != nil {
+	nowStr := time.Now().UTC().Format("2006-01-02T15:04:05.000000Z")
+	if err := st1.CreateRun(context.Background(), store.RunRecord{
+		ID: "run_tx_s1", ActionName: "a1", IdempotencyKey: "k_tx_s1",
+		State: "REPORTED_SUCCESS", CreatedAt: nowStr, UpdatedAt: nowStr,
+	}); err != nil {
+		t.Fatalf("create step run: %v", err)
+	}
+	if err := tx1.CommitStep("tx-persist", "s1", "run_tx_s1"); err != nil {
 		t.Fatalf("commit step: %v", err)
 	}
-	if err := tx1.CommitStep("tx-persist", "s1", ""); err == nil {
+	if err := tx1.CommitStep("tx-persist", "s1", "run_tx_s1"); err == nil {
 		t.Fatalf("expected duplicate CommitStep to fail")
 	}
 	timeoutCtx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)

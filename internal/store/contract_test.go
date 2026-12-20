@@ -2,6 +2,8 @@ package store_test
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -99,7 +101,81 @@ func runBackendContractSuite(t *testing.T, be store.Backend, id *proof.Identity)
 		t.Fatalf("ListKV: len=%d err=%v", len(all), err)
 	}
 
-	// 5. Health check.
+	// 5. CompleteDispatchedRun (stale owner/gen -> ErrLeaseLost) + ClaimAbsentRetryLease.
+	leaseRunID := "run_lease_contract_" + time.Now().UTC().Format("150405.000000")
+	if err := be.CreateRun(ctx, store.RunRecord{
+		ID: leaseRunID, ActionName: "contract.lease", IdempotencyKey: "k_" + leaseRunID,
+		State: "PENDING", CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("CreateRun lease: %v", err)
+	}
+	gen1, claimed1, err := be.ClaimDispatchLease(ctx, leaseRunID, "PENDING", "owner-1", time.Now().UTC().Add(time.Minute).Format(time.RFC3339Nano), now)
+	if err != nil || !claimed1 || gen1 != 1 {
+		t.Fatalf("ClaimDispatchLease: gen=%d claimed=%v err=%v", gen1, claimed1, err)
+	}
+	// Wrong owner or stale generation MUST fail with ErrLeaseLost.
+	badRec := store.RunRecord{ID: leaseRunID, State: "REPORTED_SUCCESS", UpdatedAt: now}
+	if err := be.CompleteDispatchedRun(ctx, "wrong-owner", gen1, badRec); !errors.Is(err, store.ErrLeaseLost) {
+		t.Fatalf("CompleteDispatchedRun wrong owner: got %v, want ErrLeaseLost", err)
+	}
+	// Mark UNCERTAIN via valid owner-1, then ClaimAbsentRetryLease bumps gen -> 2.
+	uncRec := store.RunRecord{ID: leaseRunID, State: "UNCERTAIN", ErrorSummary: "timeout", UpdatedAt: now}
+	if err := be.CompleteDispatchedRun(ctx, "owner-1", gen1, uncRec); err != nil {
+		t.Fatalf("CompleteDispatchedRun to UNCERTAIN: %v", err)
+	}
+	gen2, retryClaimed, err := be.ClaimAbsentRetryLease(ctx, id, leaseRunID, "owner-2", time.Now().UTC().Add(time.Minute).Format(time.RFC3339Nano), now, 1, proof.Event{
+		RunID: leaseRunID, ActionName: "contract.lease", IdempotencyKey: "k_" + leaseRunID,
+		EventType: proof.EventProbeConfirmedAbsent, TimestampUTC: now, Actor: "seigo-auto:test", Summary: "absent",
+	})
+	if err != nil || !retryClaimed || gen2 != 2 {
+		t.Fatalf("ClaimAbsentRetryLease: gen=%d claimed=%v err=%v", gen2, retryClaimed, err)
+	}
+	// Stale owner-1 gen1 cannot complete gen2 run!
+	if err := be.CompleteDispatchedRun(ctx, "owner-1", gen1, badRec); !errors.Is(err, store.ErrLeaseLost) {
+		t.Fatalf("stale gen1 after retry: got %v, want ErrLeaseLost", err)
+	}
+	// Valid owner-2 gen2 completes cleanly!
+	if err := be.CompleteDispatchedRun(ctx, "owner-2", gen2, badRec); err != nil {
+		t.Fatalf("valid gen2 complete: %v", err)
+	}
+
+	// 6. Concurrent UpdateKV serialization (10 goroutines incrementing a counter -> exact 10).
+	const incWorkers = 10
+	kvKey := "counter_" + time.Now().UTC().Format("150405.000000")
+	var kvWG sync.WaitGroup
+	kvStart := make(chan struct{})
+	for i := 0; i < incWorkers; i++ {
+		kvWG.Add(1)
+		go func() {
+			defer kvWG.Done()
+			<-kvStart
+			if err := be.UpdateKV(ctx, "test_ns", kvKey, func(cur []byte, exists bool) ([]byte, error) {
+				var c struct{ N int `json:"n"` }
+				if exists && len(cur) > 0 {
+					if err := json.Unmarshal(cur, &c); err != nil {
+						return nil, err
+					}
+				}
+				c.N++
+				return json.Marshal(c)
+			}); err != nil {
+				t.Errorf("concurrent UpdateKV: %v", err)
+			}
+		}()
+	}
+	close(kvStart)
+	kvWG.Wait()
+	rawCounter, found, err := be.GetKV(ctx, "test_ns", kvKey)
+	if err != nil || !found {
+		t.Fatalf("GetKV counter: found=%v err=%v", found, err)
+	}
+	var finalC struct{ N int `json:"n"` }
+	_ = json.Unmarshal(rawCounter, &finalC)
+	if finalC.N != incWorkers {
+		t.Fatalf("concurrent UpdateKV lost updates: got %d, want %d", finalC.N, incWorkers)
+	}
+
+	// 7. Health check.
 	health, err := be.CheckHealth(ctx)
 	if err != nil || health.QuickCheck != "ok" {
 		t.Fatalf("CheckHealth: %+v err=%v", health, err)

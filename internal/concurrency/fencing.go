@@ -177,10 +177,52 @@ func (c *Controller) Commit(tok FenceToken) (uint64, error) {
 	return newVersion, nil
 }
 
-// Abort releases the exclusive lock without advancing the committed version.
-func (c *Controller) Abort(tok FenceToken) {
+// Renew extends the exclusive lock's expiration iff tok still matches the active holder and fence epoch.
+func (c *Controller) Renew(tok FenceToken, ttl time.Duration) error {
+	if ttl <= 0 {
+		ttl = 30 * time.Second
+	} else if ttl > MaxLockTTL {
+		ttl = MaxLockTTL
+	}
+	now := c.now()
+	apply := func(slot *resourceSlot) error {
+		if slot.HolderRun != tok.HolderRunID || slot.FenceEpoch != tok.FenceEpoch {
+			return fmt.Errorf("%w: resource=%s epoch=%d", ErrInvalidFence, tok.ResourceKey, tok.FenceEpoch)
+		}
+		if now.After(slot.ExpiresAt) {
+			return fmt.Errorf("%w: resource=%s epoch=%d expired", ErrInvalidFence, tok.ResourceKey, tok.FenceEpoch)
+		}
+		slot.ExpiresAt = now.Add(ttl)
+		return nil
+	}
 	if c.be != nil {
-		_ = c.be.UpdateKV(context.Background(), kvNamespace, tok.ResourceKey, func(cur []byte, exists bool) ([]byte, error) {
+		return c.be.UpdateKV(context.Background(), kvNamespace, tok.ResourceKey, func(cur []byte, exists bool) ([]byte, error) {
+			if !exists || len(cur) == 0 {
+				return nil, fmt.Errorf("%w: resource=%s", ErrInvalidFence, tok.ResourceKey)
+			}
+			slot := &resourceSlot{}
+			if err := json.Unmarshal(cur, slot); err != nil {
+				return nil, err
+			}
+			if err := apply(slot); err != nil {
+				return nil, err
+			}
+			return json.Marshal(slot)
+		})
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	slot, ok := c.slots[tok.ResourceKey]
+	if !ok {
+		return fmt.Errorf("%w: resource=%s", ErrInvalidFence, tok.ResourceKey)
+	}
+	return apply(slot)
+}
+
+// Abort releases the exclusive lock without advancing the committed version.
+func (c *Controller) Abort(tok FenceToken) error {
+	if c.be != nil {
+		return c.be.UpdateKV(context.Background(), kvNamespace, tok.ResourceKey, func(cur []byte, exists bool) ([]byte, error) {
 			if !exists || len(cur) == 0 {
 				return cur, nil
 			}
@@ -195,7 +237,6 @@ func (c *Controller) Abort(tok FenceToken) {
 			}
 			return json.Marshal(slot)
 		})
-		return
 	}
 
 	c.mu.Lock()
@@ -206,6 +247,7 @@ func (c *Controller) Abort(tok FenceToken) {
 		slot.HolderAgt = ""
 		slot.ExpiresAt = time.Time{}
 	}
+	return nil
 }
 
 // ValidateFence verifies that tok is still the active, un-expired owner of its resource_key.
