@@ -1,0 +1,180 @@
+# RFC-006: Seigo Effect Wire Protocol v1
+
+| Field | Value |
+| :--- | :--- |
+| Status | Accepted (v0.6). Implementation lands separately in `internal/protocol/` and `seigo connect` |
+| Protocol identifier | `seigo-effect/1` |
+| Depends on | RFC-001 … RFC-005 |
+
+## 1. Summary
+
+Seigo already speaks three transports:
+
+- the CLI;
+- stdio MCP (`seigo proxy`);
+- HTTP and Streamable-HTTP MCP (`seigo serve`).
+
+The transports use ad-hoc `X-Seigo-*` headers. RFC-006 freezes them into one
+**harness-agnostic wire protocol**. Any agent harness, whether Claude Code,
+Codex, Cursor, a custom planner or a CI bot, can use the protocol to obtain
+the RFC-001 guarantees over MCP, HTTP, Git or SQL without linking Seigo code.
+The protocol defines:
+
+1. a **canonical operation descriptor** and its operation key;
+2. request and response **headers** (HTTP) and **`_meta` keys** (MCP);
+3. **capability lease**, **epoch** and **fork token** propagation;
+4. **asynchronous approval** with webhooks;
+5. portable, signed **Execution Receipt Bundles**.
+
+## 2. Canonical operation descriptor
+
+```json
+{
+  "protocol":  "seigo-effect/1",
+  "transport": "http",                  // http | mcp | git | sql | cli
+  "target":    "payments",
+  "operation": "POST /v1/refunds",      // http: METHOD + normalized path?canonical-query
+                                        // mcp: tool name; git: push <ref>; sql: statement kind
+  "resource":  "customer:42",           // fence resource key (optional)
+  "effect":    "idempotent",            // RFC-002 class
+  "args_sha256": "…"                    // SHA-256 of canonical JSON args / body / statement params
+}
+```
+
+- Canonical JSON: sorted keys, no insignificant whitespace, UTF-8, numbers as
+  shortest round-trip form (`proof.CanonicalJSON`).
+- **Operation key**: `op:` + hex(SHA-256(canonical(descriptor without
+  effect))). The key is stable across retries, restarts, context compaction
+  and argument reordering. Leaving `effect` out means that reclassifying a
+  target never splits one operation into two keys.
+- Per-transport normalisation:
+
+| Transport | `operation` | `args_sha256` over |
+| :--- | :--- | :--- |
+| HTTP | `METHOD /clean/path?sorted=query` | canonical JSON body (raw bytes if not JSON) |
+| MCP | tool name | canonical `params.arguments` |
+| Git | `push <remote> <ref>` | `{old_sha, new_sha, force}` |
+| SQL | `exec <verb>` (`insert`, `update`, `delete`, `ddl`) | `{normalized_statement, params}` (whitespace-collapsed, literals parameterised) |
+| CLI | action name | canonical inputs |
+
+## 3. Headers and `_meta`
+
+### 3.1 Request (agent → Seigo)
+
+| HTTP header | MCP `_meta` key | Meaning |
+| :--- | :--- | :--- |
+| `Idempotency-Key` / `X-Seigo-Key` | `seigo/key` | Explicit operation key (else derived, §2) |
+| `X-Seigo-Protocol` | `seigo/protocol` | `seigo-effect/1` |
+| `X-Seigo-Lease` | `seigo/lease` | Capability lease (RFC-003), base64url JSON |
+| `X-Seigo-Session-Id`, `X-Seigo-Epoch` | `seigo/session`, `seigo/epoch` | Checkpoint epoch continuity |
+| `X-Seigo-Fork-Token` | `seigo/fork` | `<session>:<epoch>:<branch>:<sig>`, signed by Seigo when a session is forked (VM or worktree fork). It binds a fork to its parent epoch, so replays from a rolled-back branch are refused |
+| `X-Seigo-Branch-Id`, `X-Seigo-Approval-Id` | `seigo/branch`, `seigo/approval` | Epoch branch and approval references |
+| `X-Seigo-Resource-Key`, `X-Seigo-Expected-Version`, `X-Seigo-Lock-TTL-Ms` | `seigo/resource`, … | Resource fencing |
+| `X-Seigo-Parent-Run-Id`, `X-Seigo-Tx-Id` | `seigo/parent_run`, `seigo/tx` | Provenance DAG and saga membership |
+| `X-Seigo-Taint`, `X-Seigo-Arg-Labels` | `seigo/labels` | IFC labels (RFC-004), add-only |
+| `Authorization: Bearer` | transport auth | RBAC principal |
+
+Workload identity is **never** taken from the agent when auth is enforced. It
+comes from mTLS or the bearer principal (RFC-003 §4.4).
+
+### 3.2 Response (Seigo → agent)
+
+| Header | Meaning |
+| :--- | :--- |
+| `X-Seigo-Protocol` | `seigo-effect/1` |
+| `X-Seigo-Run-Id`, `X-Seigo-Operation-Key` | Durable run and its key |
+| `X-Seigo-State` | RFC-001 state after this request |
+| `X-Seigo-Deduplicated`, `X-Seigo-Reconciled` | Replay served from the durable record |
+| `X-Seigo-Effect` | Resolved RFC-002 class |
+| `X-Seigo-Receipt` | URL of the Execution Receipt (`/v1/runs/{id}/receipt`) |
+
+Status mapping: `202` awaiting approval, `409` blocked blind replay / conflict
+/ stale epoch, `403` policy, lease, IFC or quarantine denial, `502` uncertain
+outcome, `503` circuit open. Error bodies are
+`{"error": "<code>", "detail": "…", "run_id": "…", "state": "…"}`. The codes
+are a closed set exported as `protocol.Err*` constants.
+
+### 3.3 Downstream (Seigo → target)
+
+The headers below are set by Seigo. Agent-supplied values are discarded.
+
+| Header | Meaning |
+| :--- | :--- |
+| `Idempotency-Key` | The operation key. `idempotent` targets MUST dedupe on it |
+| `X-Seigo-Fence-Token` | `<resource>:<fence_epoch>:<version>`. Fencing-aware targets SHOULD reject non-monotonic tokens |
+| `X-Seigo-Run-Id`, `X-Seigo-Generation` | For target-side audit and fencing on the dispatch generation |
+| broker-injected credentials | RFC-003. Never visible upstream of Seigo |
+
+## 4. Asynchronous approval
+
+1. Seigo answers `202` with `{"approval_required": true, "run_id",
+   "operation_key", "receipt_url"}`.
+2. If `approval_webhook` is configured, Seigo POSTs a signed
+   `{"event": "approval_requested", "run_id", "descriptor", "labels",
+   "effect"}` with `X-Seigo-Signature: ed25519=<sig over body>`.
+3. An operator calls `POST /v1/runs/{id}/approve` (self-approval rejected).
+   Seigo dispatches the *stored* request (method, URL, body), never a re-sent
+   one.
+4. The agent polls `GET /v1/runs/{id}`, or re-sends the identical request,
+   which deduplicates to the final state.
+
+## 5. Execution Receipt Bundle
+
+A portable, offline-verifiable statement of what Seigo observed:
+
+```json
+{
+  "receipt_version": "seigo-receipt/1",
+  "protocol": "seigo-effect/1",
+  "descriptor": { … },                 // §2
+  "operation_key": "op:…",
+  "run": { "run_id", "state", "effect", "disposition", "dispatch_generation", … },
+  "proof": { … },                      // the existing seigo.proof.v1 Bundle (hash-chained, signed events)
+  "workload": "principal:agent-a",
+  "lease_id": "lease_…",
+  "issued_at": "…",
+  "issuer": { "key_id": "ed25519:…", "public_key_pem": "…" },
+  "signature": "base64(ed25519(canonical(receipt without signature)))"
+}
+```
+
+`seigo receipt verify <file> [--trusted-key <pem>]` performs four checks:
+
+1. the detached receipt signature;
+2. the embedded event chain (`proof.VerifyBundleWithKeys`);
+3. that `run.state` equals the state implied by the last event;
+4. that `operation_key` equals the key recomputed from `descriptor`.
+
+As with proofs (README "Trust and recovery limits"), a receipt shows the
+integrity and provenance of what Seigo observed. It does not prove the
+external world's state.
+
+## 6. `seigo connect`: zero-config remote harness shim
+
+```bash
+# On the agent host. No secrets, no Seigo state, no config file:
+SEIGO_AGENT_TOKEN=… seigo connect https://seigo.internal:7700 --target tickets
+```
+
+`seigo connect` is a stdio MCP server that bridges JSON-RPC frames to
+`POST <server>/mcp/<target>` (Streamable-HTTP). It adds `Authorization`,
+`X-Seigo-Protocol`, the session, epoch and fork token, and the lease. It
+passes `202` approval and `409` replay-blocked results back as MCP tool
+errors with structured content. Harness configuration is one line, for
+example `{"command": "seigo", "args": ["connect", "<url>", "--target",
+"tickets"]}`. `seigo connect --http` instead prints the `HTTP_PROXY`-style
+base URL and headers for HTTP-native harnesses.
+
+## 7. Versioning
+
+- `seigo-effect/1` is additive-only. New optional headers and `_meta` keys may
+  be added. Semantics of existing ones never change.
+- A server receiving an unknown major version (`seigo-effect/2`) on
+  `X-Seigo-Protocol` answers `400 unsupported_protocol`.
+
+## 8. References
+
+- Model Context Protocol specification (stdio and Streamable HTTP transports, `_meta`).
+- IETF draft "The Idempotency-Key HTTP Header Field".
+- RFC 8785, JSON Canonicalization Scheme.
+- in-toto / SLSA attestation formats (receipt design inspiration).

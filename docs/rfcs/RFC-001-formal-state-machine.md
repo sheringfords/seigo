@@ -1,0 +1,214 @@
+# RFC-001: Formal State Machine of the Seigo Effect Kernel
+
+| Field | Value |
+| :--- | :--- |
+| Status | Accepted (v0.6) |
+| Spec | [`spec/SeigoKernel.tla`](../../spec/SeigoKernel.tla), [`spec/SeigoKernel.cfg`](../../spec/SeigoKernel.cfg) |
+| Implementation | `internal/store/statemachine.go`, `internal/tx/statemachine.go`, CAS methods in `internal/store` (SQLite + PostgreSQL) |
+| Depends on | none |
+| Required by | RFC-002, RFC-005, RFC-006 |
+
+## 1. Summary
+
+Seigo's main guarantee is that an agent cannot repeat an effect when the first
+attempt may already have worked. Before v0.6 this guarantee was spread across
+`engine`, `server`, `proxy` and `tx`. Each transport issued its own
+`UPDATE runs SET state = ... WHERE state = ...` statements. The code had no
+single statement of which state jumps are legal.
+
+This RFC:
+
+1. Specifies the kernel as a TLA+ module (`SeigoKernel.tla`). The module covers
+   the Run lifecycle, CAS transitions out of `PENDING`, monotonic dispatch-lease
+   generations, rate-limit admission, and the compensation lifecycle.
+2. Defines seven safety properties that every implementation must preserve:
+   five named invariants and two supporting ones.
+3. Makes the transition relation **executable**. `internal/store` refuses to
+   persist any state jump outside `LegalTransitions`, and a Go test fails the
+   build if the Go table drifts from the TLA+ text.
+
+## 2. States
+
+| State | Meaning | Terminal |
+| :--- | :--- | :---: |
+| `PENDING` | Run row created atomically for the idempotency key; gates not yet passed | |
+| `RETRYABLE_CONFLICT` | Resource fence held by another run; the same key may be reclaimed later | |
+| `AWAITING_APPROVAL` | Policy requires a human approval before dispatch | |
+| `DISPATCHED` | A worker holds the dispatch lease `(owner, generation)` and may send the effect | |
+| `UNCERTAIN` | The effect may or may not have happened. Blind replay is blocked | |
+| `REPORTED_SUCCESS` | The target reported success | ✔ |
+| `VERIFIED` (a.k.a. **CONFIRMED**) | The target reported success and an independent `verify_cmd` confirmed it | ✔ |
+| `FAILED` | Denied, rate-limited, rejected, or a clean target failure (effect known not applied) | ✔ |
+| `RECONCILED` | An authoritative probe or a human recorded a disposition for an `UNCERTAIN` run | ✔ |
+
+The compensation lifecycle (`internal/tx`) is a product state machine attached
+to each successful Run:
+
+| Compensation state | Meaning |
+| :--- | :--- |
+| `NONE` | No compensation requested |
+| `COMPENSATING` | Inverse action durably marked as in progress *before* execution |
+| `COMPENSATION_UNCERTAIN` | The inverse action may or may not have happened. Replay is blocked until it is reconciled |
+| `COMPENSATED` | The inverse action is confirmed (terminal) |
+
+## 3. Transition relation
+
+```
+                      ┌──────────────┐  fence held   ┌────────────────────┐
+           ┌─────────▶│   PENDING    │──────────────▶│ RETRYABLE_CONFLICT │
+           │ CAS      └──────┬───────┘               └───┬─────────┬──────┘
+    CreateRunIfNotExists     │ approval required         │         │
+                             ▼                           │         │
+                    ┌──────────────────┐◀────────────────┘         │
+                    │ AWAITING_APPROVAL│                           │
+                    └────────┬─────────┘                           │
+          policy/rate deny   │ approve + all gates                 │ gates
+       ┌─────────────────────┼─────────────────────────────────────┘
+       ▼                     ▼
+  ┌────────┐  clean   ┌────────────┐ success  ┌──────────────────┐
+  │ FAILED │◀─────────│ DISPATCHED │─────────▶│ REPORTED_SUCCESS │
+  └────────┘  failure │ (owner,gen)│─────────▶│ VERIFIED         │
+                      └──────┬─────┘ verified └──────────────────┘
+          timeout / crash /  │  ▲ CONFIRMED_ABSENT probe
+          5xx / lease expiry ▼  │ (bounded, gen+1, gates re-checked)
+                      ┌────────────┐ probe committed / human ┌────────────┐
+                      │ UNCERTAIN  │────────────────────────▶│ RECONCILED │
+                      └────────────┘                         └────────────┘
+```
+
+The relation as data (the block between `BEGIN-LEGAL-TRANSITIONS` and
+`END-LEGAL-TRANSITIONS` in the spec):
+
+| From | To |
+| :--- | :--- |
+| `PENDING` | `AWAITING_APPROVAL`, `RETRYABLE_CONFLICT`, `DISPATCHED`, `FAILED` |
+| `RETRYABLE_CONFLICT` | `AWAITING_APPROVAL`, `DISPATCHED`, `FAILED` |
+| `AWAITING_APPROVAL` | `DISPATCHED`, `FAILED` |
+| `DISPATCHED` | `REPORTED_SUCCESS`, `VERIFIED`, `FAILED`, `UNCERTAIN` |
+| `UNCERTAIN` | `DISPATCHED` (controlled retry), `RECONCILED` |
+| terminal states | none |
+
+No transition enters `PENDING`. A run is born there exactly once, through
+`CreateRunIfNotExists`, which is atomic on the unique idempotency key.
+
+## 4. Mechanisms the model captures
+
+### 4.1 CAS out of `PENDING`
+
+Every state change is `UPDATE … WHERE id = ? AND state = <from>`. Only the
+caller whose CAS affects one row proceeds. Losers re-read the row and
+deduplicate. The model's `CAS(r, from, to)` operator is the only way `state`
+changes, and it also requires `<<from, to>> ∈ LegalTransitions`.
+
+### 4.2 Dispatch lease generation fencing
+
+`ClaimDispatchLease` and `ClaimAbsentRetryLease` atomically set
+`state = DISPATCHED`, `dispatch_owner = w`, and
+`dispatch_generation = dispatch_generation + 1`. `CompleteDispatchedRun` and
+`RenewDispatchLease` match on `(state = DISPATCHED, owner, generation)`. A
+crashed or paused worker ("zombie") keeps a stale generation, so every write it
+attempts after recovery or a retry claim is fenced out (`ErrLeaseLost`). In the
+model this is `held[w][r]` versus `gen[r]`.
+
+### 4.3 Rate-limit admission
+
+`policy.Evaluate` counts runs in the configured window before admitting a new
+one (`max_runs_per_window`). The model abstracts the window as a monotone
+`admitted` set bounded by `RateLimit`. A run that is not admitted moves to
+`FAILED` and is never dispatched.
+
+### 4.4 Compensation safety
+
+The compensator persists `COMPENSATING` together with an attempt ID *before* it
+runs the inverse action. A timeout becomes `COMPENSATION_UNCERTAIN`. Resuming
+(`COMPENSATION_UNCERTAIN → COMPENSATING`) is allowed only after the previous
+attempt has been reconciled as absent. `EngineCompensator` refuses to rotate
+attempt keys while any prior attempt is `UNCERTAIN`, `DISPATCHED`,
+`AWAITING_APPROVAL` or `PENDING`.
+
+### 4.5 Assumption A1: bounded delay
+
+A dispatch lease never expires while a request it authorised is still in flight.
+Seigo implements A1 in three ways:
+
+- lease TTL = transport timeout + 30 s;
+- a renewer cancels the request context on lease loss;
+- `LeaseExpire` requires `inflight = 0`.
+
+When A1 cannot be guaranteed (for example, a target that queues requests), the
+target itself must check the fencing token or the `Idempotency-Key`. RFC-002
+defines that boundary.
+
+## 5. Safety properties
+
+| Property | TLA+ name | Statement |
+| :--- | :--- | :--- |
+| No double execution | `NoDoubleExecution` | `∀r: applied[r] ≤ 1`: the external target applies each Run's effect at most once |
+| No policy bypass | `NoPolicyBypass` | Any run ever dispatched passed policy, rate-limit admission and, if required, approval |
+| No unreconciled compensation replay | `NoUnreconciledCompensationReplay` | `∀r: compApplied[r] ≤ 1` |
+| Monotonic lease ownership | `MonotonicLeaseOwnership`, `LeaseMonotonic` | Generations only grow. Each generation has a unique holder. The recorded owner holds the current generation |
+| Terminal immutability | `TerminalImmutability`, `TerminalStutters` | A terminal Run never changes state again |
+| Rate-limit admission | `RateLimitAdmission` | `Cardinality(admitted) ≤ RateLimit` |
+| Bounded retry | `BoundedRetry` | Controlled retries ≤ `MaxRetries` |
+
+`OnlyLegalTransitions` is the action-level form of the transition table.
+
+## 6. Making the spec executable
+
+1. **Single transition table.** `internal/store/statemachine.go` exports
+   `LegalRunTransitions`, `IsTerminal` and `ValidateRunTransition`. Every
+   state-changing store method validates `(from, to)` *before* it issues SQL and
+   fails closed with `ErrIllegalTransition`. This covers both the SQLite and the
+   PostgreSQL backends:
+   - `ClaimTransition`
+   - `TransitionRunState`
+   - `ClaimDispatchLease`
+   - `CompleteDispatchedRun`
+   - `Reconcile`
+   - `AutoReconcile`
+   - `ClaimAbsentRetryLease`
+   - `UpdateRun`
+2. **Terminal immutability in SQL.** `UpdateRun` (previously an unconditional
+   overwrite) now reads the current state inside the same `BEGIN IMMEDIATE` (or
+   `SELECT … FOR UPDATE`) transaction. It refuses to modify a terminal row or to
+   make an illegal jump.
+3. **Runtime invariant assertions.** `store.CheckRunInvariants` asserts
+   structural invariants, for example:
+   - `RECONCILED ⇒ disposition ∈ {succeeded, failed, rolled_back}`;
+   - `DISPATCHED ⇒ owner or PID recorded`;
+   - `retry_count ≤ MaxAbsentRetries`.
+
+   Completion paths call it before they write.
+4. **Saga table.** `internal/tx/statemachine.go` encodes the saga and step
+   lifecycles. `Coordinator.mutateSaga` validates every saga-state and
+   step-state change and refuses illegal mutations. One example of an illegal
+   mutation is overwriting `COMPENSATION_UNCERTAIN` with `FAILED`.
+5. **Drift detection.** `TestTransitionTableMatchesTLASpec` parses
+   `LegalTransitions` and `CompTransitions` out of `SeigoKernel.tla`. It fails if
+   the Go tables differ.
+6. **Exhaustive model check in Go.** `TestKernelModelExhaustive` explores the
+   same bounded model as `SeigoKernel.cfg` with breadth-first search:
+   2 runs, 2 workers, `MaxGen = 3`, `MaxRetries = 1`, and `RateLimit` set to 1
+   and 2. It uses the *production* `ValidateRunTransition` as its CAS guard and
+   asserts every invariant in §5 in every reachable state. This lets CI check
+   the design without a JVM. TLC remains the reference checker for the `.tla`
+   text.
+
+## 7. Non-goals and limits
+
+- **Liveness.** The spec is safety-only. An `UNCERTAIN` run may stay
+  `UNCERTAIN` forever by design, because Seigo prefers a stuck run to a
+  duplicate effect.
+- **Honest operators.** A human `RECONCILED` disposition is modelled as an
+  honest assertion. Ed25519-signed events make the assertion attributable. They
+  do not make it true.
+- **Single rate window.** The rate window is modelled as a single
+  non-resetting window. Window rollover only adds admissions and cannot violate
+  per-window safety.
+
+## 8. References
+
+- L. Lamport, *Specifying Systems* (TLA+), 2002.
+- M. Kleppmann, "How to do distributed locking", 2016 (fencing tokens).
+- H. Garcia-Molina, K. Salem, "Sagas", SIGMOD 1987.
+- Jepsen analyses of lease-based systems (lease expiry versus paused processes).
