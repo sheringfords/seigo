@@ -18,6 +18,7 @@ import (
 	"github.com/sheringfords/seigo/internal/alert"
 	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/engine"
+	"github.com/sheringfords/seigo/internal/guard"
 	"github.com/sheringfords/seigo/internal/mcp"
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/proxy"
@@ -173,6 +174,9 @@ Commands:
   seigo quarantine <agent-or-run-id> [--reason "..."] [--state <dir>]
   seigo doctor [--state <dir>]
   seigo wrap <claude|codex|cursor|generic> [--scope <name>] [--state <dir>] -- <mcp-cmd> [args...]
+  seigo serve [--listen 127.0.0.1:7700] [--dsn postgres://...] [--agent-token <tok>] [--agent-tokens name:tok,...] [--operator-token <tok>] [--allow-insecure-no-auth]
+  seigo tx <begin|step|commit-step|commit|compensate|status|list> <tx-id> [flags]
+  seigo quarantine <agent-or-run-id> [--reason "..."] [--state <dir>] [--dsn <dsn>]
 `)
 }
 
@@ -617,12 +621,13 @@ func cmdProxy(args []string) int {
 	readOnlyCSV := fs.String("read-only-tools", "", "comma-separated tool names treated as read-only")
 	mutatingCSV := fs.String("mutating-tools", "", "comma-separated tool names forced to be treated as mutating")
 	timeoutStr := fs.String("timeout", "60s", "per-call timeout waiting for downstream MCP response")
+	agentIDFlag := fs.String("agent-id", "", "agent identity for Airlock quarantine & provenance tracking")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
 	cmdArgs := fs.Args()
 	if len(cmdArgs) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: seigo proxy [--scope <name>] [--state <dir>] [--read-only-tools t1,t2] [--mutating-tools t3,t4] [--timeout 60s] [--webhook <url>] -- <downstream-mcp-cmd> [args...]")
+		fmt.Fprintln(os.Stderr, "usage: seigo proxy [--scope <name>] [--agent-id <id>] [--state <dir>] [--read-only-tools t1,t2] [--mutating-tools t3,t4] [--timeout 60s] [--webhook <url>] -- <downstream-mcp-cmd> [args...]")
 		return 2
 	}
 	timeout, err := time.ParseDuration(strings.TrimSpace(*timeoutStr))
@@ -632,6 +637,12 @@ func cmdProxy(args []string) int {
 	}
 
 	wd := workDir()
+	cfgPath := filepath.Join(wd, config.DefaultConfigFile)
+	cfg, cfgErr := config.Load(cfgPath)
+	if cfgErr != nil && !errors.Is(cfgErr, os.ErrNotExist) {
+		fmt.Fprintf(os.Stderr, "error: %v\n", cfgErr)
+		return 1
+	}
 	res := config.ResolveStateDir(wd, resolveStateFlag(*stateFlag))
 	id, _, err := proof.LoadOrCreateIdentity(res.Dir)
 	if err != nil {
@@ -657,6 +668,8 @@ func cmdProxy(args []string) int {
 		MutatingTools: splitCSV(*mutatingCSV),
 		CallTimeout:   timeout,
 		WorkDir:       wd,
+		Config:        cfg,
+		Guard:         guard.Request{AgentID: strings.TrimSpace(*agentIDFlag)},
 		Notifier:      notifier,
 		Store:         st,
 		Identity:      id,
@@ -974,30 +987,11 @@ func cmdServe(args []string) int {
 	dsnFlag := fs.String("dsn", "", "PostgreSQL DSN (or set SEIGO_DSN)")
 	webhookFlag := fs.String("webhook", "", "webhook URL for UNCERTAIN/blocked replay alerts")
 	agentToken := fs.String("agent-token", "", "Bearer token for agent role (or set SEIGO_AGENT_TOKEN)")
+	agentTokens := fs.String("agent-tokens", "", "named agent tokens as principal:token,principal2:token2")
 	operatorToken := fs.String("operator-token", "", "Bearer token for operator role (or set SEIGO_OPERATOR_TOKEN)")
+	operatorTokens := fs.String("operator-tokens", "", "named operator tokens as principal:token,principal2:token2")
 	allowInsecure := fs.Bool("allow-insecure-no-auth", false, "allow binding non-loopback address without auth tokens")
 	if err := fs.Parse(args); err != nil {
-		return 2
-	}
-
-	authCfg := server.AuthConfig{
-		AgentTokens:    map[string]string{},
-		OperatorTokens: map[string]string{},
-	}
-	if tok := strings.TrimSpace(*agentToken); tok != "" {
-		authCfg.AgentTokens[tok] = "agent"
-	} else if envTok := strings.TrimSpace(os.Getenv("SEIGO_AGENT_TOKEN")); envTok != "" {
-		authCfg.AgentTokens[envTok] = "agent"
-	}
-	if tok := strings.TrimSpace(*operatorToken); tok != "" {
-		authCfg.OperatorTokens[tok] = "operator"
-	} else if envTok := strings.TrimSpace(os.Getenv("SEIGO_OPERATOR_TOKEN")); envTok != "" {
-		authCfg.OperatorTokens[envTok] = "operator"
-	}
-
-	// Refuse non-loopback bind without auth tokens unless --allow-insecure-no-auth is explicitly set.
-	if !isLoopbackListen(*listen) && !authCfg.Enabled() && !*allowInsecure {
-		fmt.Fprintf(os.Stderr, "error: refusing to bind non-loopback address %q without --agent-token/--operator-token (pass --allow-insecure-no-auth to override)\n", *listen)
 		return 2
 	}
 
@@ -1010,6 +1004,47 @@ func cmdServe(args []string) int {
 			return 1
 		}
 		cfg = &config.Config{Version: 1, Actions: map[string]config.Action{}, Targets: map[string]config.TargetConfig{}}
+	}
+
+	authCfg := server.AuthConfig{
+		AgentTokens:    map[string]string{},
+		OperatorTokens: map[string]string{},
+	}
+	for name, tok := range cfg.AgentTokens {
+		if strings.TrimSpace(tok) != "" {
+			authCfg.AgentTokens[strings.TrimSpace(tok)] = strings.TrimSpace(name)
+		}
+	}
+	for name, tok := range cfg.OperatorTokens {
+		if strings.TrimSpace(tok) != "" {
+			authCfg.OperatorTokens[strings.TrimSpace(tok)] = strings.TrimSpace(name)
+		}
+	}
+	if tok := strings.TrimSpace(*agentToken); tok != "" {
+		authCfg.AgentTokens[tok] = "agent"
+	} else if envTok := strings.TrimSpace(os.Getenv("SEIGO_AGENT_TOKEN")); envTok != "" {
+		authCfg.AgentTokens[envTok] = "agent"
+	}
+	for _, entry := range splitCSV(*agentTokens) {
+		if name, tok, ok := strings.Cut(entry, ":"); ok && strings.TrimSpace(tok) != "" {
+			authCfg.AgentTokens[strings.TrimSpace(tok)] = strings.TrimSpace(name)
+		}
+	}
+	if tok := strings.TrimSpace(*operatorToken); tok != "" {
+		authCfg.OperatorTokens[tok] = "operator"
+	} else if envTok := strings.TrimSpace(os.Getenv("SEIGO_OPERATOR_TOKEN")); envTok != "" {
+		authCfg.OperatorTokens[envTok] = "operator"
+	}
+	for _, entry := range splitCSV(*operatorTokens) {
+		if name, tok, ok := strings.Cut(entry, ":"); ok && strings.TrimSpace(tok) != "" {
+			authCfg.OperatorTokens[strings.TrimSpace(tok)] = strings.TrimSpace(name)
+		}
+	}
+
+	// Refuse non-loopback bind without auth tokens unless --allow-insecure-no-auth is explicitly set.
+	if !isLoopbackListen(*listen) && !authCfg.Enabled() && !*allowInsecure {
+		fmt.Fprintf(os.Stderr, "error: refusing to bind non-loopback address %q without --agent-token/--operator-token (pass --allow-insecure-no-auth to override)\n", *listen)
+		return 2
 	}
 
 	res := config.ResolveStateDir(wd, resolveStateFlag(*stateFlag))
@@ -1086,6 +1121,7 @@ func cmdTx(args []string) int {
 	compensate := fs.String("compensate", "", "inverse compensation action name")
 	runID := fs.String("run", "", "associated Seigo run ID")
 	reason := fs.String("reason", "", "failure/compensation reason")
+	allowUnverified := fs.Bool("allow-unverified", false, "allow compensation actions without verify_cmd/reconcile")
 
 	var posID string
 	rest := args[1:]
@@ -1156,13 +1192,13 @@ func cmdTx(args []string) int {
 		return 0
 	case "compensate":
 		wd := workDir()
-		cfg, err := config.Load(wd)
+		cfg, err := config.Load(filepath.Join(wd, config.DefaultConfigFile))
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "error: %v\n", err)
 			return 1
 		}
 		eng := engine.New(cfg, be, id, wd)
-		rep, err := coord.FailStepAndCompensate(context.Background(), posID, *stepID, *reason, tx.EngineCompensator(eng, posID))
+		rep, err := coord.FailStepAndCompensate(context.Background(), posID, *stepID, *reason, tx.EngineCompensatorWithOptions(eng, posID, *allowUnverified))
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "error: %v\n", err)
 			return 1

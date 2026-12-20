@@ -25,12 +25,23 @@ const (
 
 var validActionName = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{1,63}$`)
 
+// GuardPolicy configures mandatory v0.6 swarm execution guards (fail-closed when enabled).
+type GuardPolicy struct {
+	RequireLease   bool   `yaml:"require_lease,omitempty"`
+	RequireEpoch   bool   `yaml:"require_epoch,omitempty"`
+	RequireFencing bool   `yaml:"require_fencing,omitempty"`
+	AmountField    string `yaml:"amount_field,omitempty"`
+}
+
 // Config is the root seigo.yaml configuration.
 type Config struct {
 	Version        int                     `yaml:"version"`
 	Actions        map[string]Action       `yaml:"actions,omitempty"`
 	Targets        map[string]TargetConfig `yaml:"targets,omitempty"`
 	CircuitBreaker *PolicyConfig           `yaml:"circuit_breaker,omitempty"`
+	Guards         *GuardPolicy            `yaml:"guards,omitempty"`
+	AgentTokens    map[string]string       `yaml:"agent_tokens,omitempty"`    // principal -> bearer token
+	OperatorTokens map[string]string       `yaml:"operator_tokens,omitempty"` // principal -> bearer token
 }
 
 // StringList unmarshals either a single YAML string or a YAML sequence of strings.
@@ -80,6 +91,7 @@ type TargetConfig struct {
 	RequireApproval bool              `yaml:"require_approval,omitempty"`
 	Policy          *PolicyConfig     `yaml:"policy,omitempty"`
 	Reconcile       *ReconcileConfig  `yaml:"reconcile,omitempty"`
+	Guards          *GuardPolicy      `yaml:"guards,omitempty"`
 }
 
 // Action defines a named, operator-configured consequential operation.
@@ -93,6 +105,7 @@ type Action struct {
 	RequiredInputs  []string         `yaml:"required_inputs,omitempty"`
 	Policy          *PolicyConfig    `yaml:"policy,omitempty"`
 	Reconcile       *ReconcileConfig `yaml:"reconcile,omitempty"`
+	Guards          *GuardPolicy     `yaml:"guards,omitempty"`
 }
 
 // ReconcileConfig configures an authoritative read-only target reconciliation driver.

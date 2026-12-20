@@ -16,7 +16,9 @@ import (
 	"time"
 
 	"github.com/sheringfords/seigo/internal/alert"
+	"github.com/sheringfords/seigo/internal/concurrency"
 	"github.com/sheringfords/seigo/internal/config"
+	"github.com/sheringfords/seigo/internal/guard"
 	"github.com/sheringfords/seigo/internal/identity"
 	"github.com/sheringfords/seigo/internal/policy"
 	"github.com/sheringfords/seigo/internal/proof"
@@ -67,6 +69,8 @@ type Engine struct {
 	WorkDir  string
 	Drivers  map[string]reconcile.Driver
 	Notifier *alert.Notifier
+	Guards   *guard.Kernel
+	ownerID  string
 
 	activeMu sync.Mutex
 	active   map[string]struct{}
@@ -79,6 +83,7 @@ type RunRequest struct {
 	Inputs         map[string]string
 	Approve        bool
 	Actor          string
+	Guard          guard.Request
 }
 
 // RunResult is returned by Engine.Run.
@@ -119,8 +124,26 @@ func New(cfg *config.Config, st store.Backend, id *proof.Identity, workDir strin
 		Store:    st,
 		Identity: id,
 		WorkDir:  workDir,
+		Guards:   guard.New(st, id),
+		ownerID:  fmt.Sprintf("eng-%d-%s", os.Getpid(), newRunID()),
 		active:   make(map[string]struct{}),
 	}
+}
+
+func (e *Engine) guardKernel() *guard.Kernel {
+	if e.Guards != nil {
+		return e.Guards
+	}
+	e.Guards = guard.New(e.Store, e.Identity)
+	return e.Guards
+}
+
+func (e *Engine) guardPolicy(act config.Action) config.GuardPolicy {
+	var global *config.GuardPolicy
+	if e.Config != nil {
+		global = e.Config.Guards
+	}
+	return guard.MergePolicy(global, act.Guards)
 }
 
 func (e *Engine) markActive(runID string) {
@@ -170,8 +193,13 @@ func (e *Engine) recoverIfStaleDispatched(ctx context.Context, run *store.RunRec
 	if e.isActiveInProcess(run.ID) {
 		return nil
 	}
-	// If the run holds an unexpired durable dispatch lease, it is actively owned.
-	if run.LeaseExpiresAt != "" {
+	// On local SQLite, if the owning OS process is provably dead (e.g. SIGKILL),
+	// recover immediately even before lease_expires_at elapses. On distributed
+	// PostgreSQL (different hosts/containers), respect lease_expires_at.
+	_, isLocalSQLite := e.Store.(*store.Store)
+	if isLocalSQLite && run.DispatchPID > 0 && run.DispatchPID != os.Getpid() && !isProcessAlive(run.DispatchPID) {
+		// Local process is dead; proceed to recover DISPATCHED -> UNCERTAIN.
+	} else if run.LeaseExpiresAt != "" {
 		if exp, err := time.Parse(time.RFC3339Nano, run.LeaseExpiresAt); err == nil && time.Now().UTC().Before(exp) {
 			return nil
 		}
@@ -250,6 +278,19 @@ func (e *Engine) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 	}
 	actor := resolveActor(req.Actor)
 
+	// C2/D1: Enforce Airlock quarantine & Checkpoint Epoch via shared guard kernel BEFORE creating/replaying any run.
+	gReq := req.Guard
+	if gReq.AgentID == "" {
+		gReq.AgentID = actor
+	}
+	gReq.ActionName = actionName
+	gReq.DefaultResource = actionName
+	gReq.OwnerID = e.ownerID
+	gp := e.guardPolicy(act)
+	if err := e.guardKernel().CheckIdentityAndEpoch(gReq, gp); err != nil {
+		return nil, err
+	}
+
 	// Render commands upfront so template errors fail closed before persisting.
 	renderedCmd, err := config.RenderCommand(act.Command, inputs)
 	if err != nil {
@@ -265,11 +306,16 @@ func (e *Engine) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 
 	// Atomically create a new PENDING Run or fetch the existing Run for this key.
 	now := nowUTC()
+	storedInputs := make(map[string]string, len(inputs)+8)
+	for k, v := range inputs {
+		storedInputs[k] = v
+	}
+	guard.PersistToInputs(storedInputs, gReq)
 	candidate := store.RunRecord{
 		ID:              newRunID(),
 		ActionName:      actionName,
 		IdempotencyKey:  key,
-		Inputs:          inputs,
+		Inputs:          storedInputs,
 		InputHash:       inputHash,
 		State:           StatePending,
 		CommandRendered: renderedCmd.Command,
@@ -523,8 +569,27 @@ func (e *Engine) handleUncertainWithDriver(
 		}, nil
 
 	case reconcile.VerdictConfirmedAbsent:
+		// Re-enforce persisted guards before absent retry.
+		gReq := guard.RestoreFromInputs(existing.Inputs, existing.ActionName, existing.ActionName, e.ownerID)
+		if gReq.AgentID == "" {
+			gReq.AgentID = actor
+		}
+		gp := e.guardPolicy(act)
+		if err := e.guardKernel().CheckIdentityAndEpoch(gReq, gp); err != nil {
+			return nil, err
+		}
+		fenceTok, gErr := e.guardKernel().CheckExecutionAndAcquire(gReq, gp, policy.ParamsFromStrings(existing.Inputs))
+		if gErr != nil {
+			return nil, gErr
+		}
+		timeout, err := act.TimeoutDuration()
+		if err != nil {
+			e.guardKernel().AbortFence(fenceTok)
+			return nil, err
+		}
 		pid := os.Getpid()
 		now := nowUTC()
+		leaseExp := time.Now().UTC().Add(timeout + 30*time.Second).Format(time.RFC3339Nano)
 		probeEv := proof.Event{
 			RunID:          existing.ID,
 			ActionName:     existing.ActionName,
@@ -537,13 +602,15 @@ func (e *Engine) handleUncertainWithDriver(
 		}
 
 		e.markActive(existing.ID)
-		claimed, err := e.Store.ClaimAbsentRetry(ctx, e.Identity, existing.ID, pid, now, maxAutoRetries, probeEv)
+		gen, claimed, err := e.Store.ClaimAbsentRetryLease(ctx, e.Identity, existing.ID, e.ownerID, leaseExp, now, maxAutoRetries, probeEv)
 		if err != nil {
 			e.unmarkActive(existing.ID)
+			e.guardKernel().AbortFence(fenceTok)
 			return nil, fmt.Errorf("claim controlled retry after absent probe: %w", err)
 		}
 		if !claimed {
 			e.unmarkActive(existing.ID)
+			e.guardKernel().AbortFence(fenceTok)
 			refreshed, err := e.Store.GetRunByID(ctx, existing.ID)
 			if err != nil {
 				return nil, err
@@ -566,10 +633,13 @@ func (e *Engine) handleUncertainWithDriver(
 
 		existing.State = StateDispatched
 		existing.DispatchPID = pid
+		existing.DispatchOwner = e.ownerID
+		existing.DispatchGeneration = gen
+		existing.LeaseExpiresAt = leaseExp
 		existing.RetryCount++
 		existing.ErrorSummary = ""
 		existing.UpdatedAt = now
-		res, err := e.dispatchClaimed(ctx, existing, act, renderedCmd, renderedVerify, actor)
+		res, err := e.dispatchClaimed(ctx, existing, act, renderedCmd, renderedVerify, actor, fenceTok)
 		if res != nil {
 			res.RetriedAfterAbsent = true
 			res.ProbeResult = &probeRes
@@ -610,16 +680,41 @@ func (e *Engine) claimAndDispatch(
 	pid := os.Getpid()
 	now := nowUTC()
 
+	// C2/D1: Re-enforce persisted Airlock, Epoch, Lease, and Fencing guards before dispatch
+	// (covers direct dispatch, approval dispatch, and absent-retry dispatch uniformly).
+	gReq := guard.RestoreFromInputs(run.Inputs, run.ActionName, run.ActionName, e.ownerID)
+	if gReq.AgentID == "" {
+		gReq.AgentID = actor
+	}
+	gp := e.guardPolicy(act)
+	if err := e.guardKernel().CheckIdentityAndEpoch(gReq, gp); err != nil {
+		return nil, err
+	}
+	fenceTok, gErr := e.guardKernel().CheckExecutionAndAcquire(gReq, gp, policy.ParamsFromStrings(run.Inputs))
+	if gErr != nil {
+		return nil, gErr
+	}
+
+	timeout, err := act.TimeoutDuration()
+	if err != nil {
+		e.guardKernel().AbortFence(fenceTok)
+		return nil, err
+	}
+	leaseTTL := timeout + 30*time.Second
+	leaseExp := time.Now().UTC().Add(leaseTTL).Format(time.RFC3339Nano)
+
 	// Mark active BEFORE claiming DISPATCHED so a concurrent in-process caller
 	// seeing DISPATCHED immediately knows this run is live, not crashed.
 	e.markActive(run.ID)
-	claimed, err := e.Store.ClaimTransition(ctx, run.ID, expectedFromState, StateDispatched, pid, "", now)
+	gen, claimed, err := e.Store.ClaimDispatchLease(ctx, run.ID, expectedFromState, e.ownerID, leaseExp, now)
 	if err != nil {
 		e.unmarkActive(run.ID)
-		return nil, fmt.Errorf("claim dispatch transition: %w", err)
+		e.guardKernel().AbortFence(fenceTok)
+		return nil, fmt.Errorf("claim dispatch lease: %w", err)
 	}
 	if !claimed {
 		e.unmarkActive(run.ID)
+		e.guardKernel().AbortFence(fenceTok)
 		refreshed, err := e.Store.GetRunByID(ctx, run.ID)
 		if err != nil {
 			return nil, err
@@ -639,8 +734,12 @@ func (e *Engine) claimAndDispatch(
 	}
 	defer e.unmarkActive(run.ID)
 
+	_ = e.guardKernel().RecordProvenance(run.ID, gReq)
 	run.State = StateDispatched
 	run.DispatchPID = pid
+	run.DispatchOwner = e.ownerID
+	run.DispatchGeneration = gen
+	run.LeaseExpiresAt = leaseExp
 	run.UpdatedAt = now
 
 	if expectedFromState == StateAwaitingApproval {
@@ -653,11 +752,19 @@ func (e *Engine) claimAndDispatch(
 			Actor:          actor,
 			Summary:        fmt.Sprintf("Run approved by %s", actor),
 		}); err != nil {
+			e.guardKernel().AbortFence(fenceTok)
 			return nil, fmt.Errorf("record approved event: %w", err)
 		}
 	}
 
-	return e.dispatchClaimed(ctx, run, act, renderedCmd, renderedVerify, actor)
+	return e.dispatchClaimed(ctx, run, act, renderedCmd, renderedVerify, actor, fenceTok)
+}
+
+func (e *Engine) completeDispatched(ctx context.Context, run store.RunRecord) error {
+	if run.DispatchOwner != "" && run.DispatchGeneration > 0 {
+		return e.Store.CompleteDispatchedRun(ctx, run.DispatchOwner, run.DispatchGeneration, run)
+	}
+	return e.Store.UpdateRun(ctx, run)
 }
 
 func (e *Engine) dispatchClaimed(
@@ -666,10 +773,12 @@ func (e *Engine) dispatchClaimed(
 	act config.Action,
 	renderedCmd, renderedVerify config.RenderedCommand,
 	actor string,
+	fenceTok *concurrency.FenceToken,
 ) (*RunResult, error) {
 	pid := run.DispatchPID
 	timeout, err := act.TimeoutDuration()
 	if err != nil {
+		e.guardKernel().AbortFence(fenceTok)
 		return nil, err
 	}
 	if _, err := e.Store.AppendEvent(ctx, e.Identity, proof.Event{
@@ -685,15 +794,28 @@ func (e *Engine) dispatchClaimed(
 			"pid":     pid,
 		},
 	}); err != nil {
+		e.guardKernel().AbortFence(fenceTok)
 		return nil, fmt.Errorf("record dispatched event: %w", err)
 	}
+
+	// Start background lease renewal during command execution (C5).
+	stopRenew := guard.StartLeaseRenewer(ctx, e.Store, run.ID, run.DispatchOwner, run.DispatchGeneration, timeout+30*time.Second)
+	defer stopRenew()
 
 	metaEnv := []string{
 		"SEIGO_ACTION=" + run.ActionName,
 		"SEIGO_RUN_ID=" + run.ID,
 		"SEIGO_IDEMPOTENCY_KEY=" + run.IdempotencyKey,
 	}
+	if fenceTok != nil {
+		metaEnv = append(metaEnv, fmt.Sprintf("SEIGO_FENCE_TOKEN=%s:%d:%d", fenceTok.ResourceKey, fenceTok.FenceEpoch, fenceTok.Version))
+	}
 	execRes := runShellCommand(ctx, e.WorkDir, renderedCmd.Command, append(renderedCmd.Env, metaEnv...), timeout)
+
+	// Detached bounded finalization context so caller cancellation cannot drop UNCERTAIN/terminal state (H4).
+	finCtx, finCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer finCancel()
+
 	run.TargetOutput = execRes.Output
 	run.DispatchPID = 0
 	if execRes.HasExitCode {
@@ -707,7 +829,7 @@ func (e *Engine) dispatchClaimed(
 	} else if execRes.Signaled {
 		targetSummary = fmt.Sprintf("Command terminated by signal (%s)", execRes.ErrText)
 	}
-	if _, err := e.Store.AppendEvent(ctx, e.Identity, proof.Event{
+	if _, err := e.Store.AppendEvent(finCtx, e.Identity, proof.Event{
 		RunID:          run.ID,
 		ActionName:     run.ActionName,
 		IdempotencyKey: run.IdempotencyKey,
@@ -731,10 +853,10 @@ func (e *Engine) dispatchClaimed(
 		run.State = StateUncertain
 		run.ErrorSummary = targetSummary
 		run.UpdatedAt = nowUTC()
-		if err := e.Store.UpdateRun(ctx, run); err != nil {
+		if err := e.completeDispatched(finCtx, run); err != nil {
 			return nil, fmt.Errorf("update uncertain state: %w", err)
 		}
-		if _, err := e.Store.AppendEvent(ctx, e.Identity, proof.Event{
+		if _, err := e.Store.AppendEvent(finCtx, e.Identity, proof.Event{
 			RunID:          run.ID,
 			ActionName:     run.ActionName,
 			IdempotencyKey: run.IdempotencyKey,
@@ -775,10 +897,10 @@ func (e *Engine) dispatchClaimed(
 		if vRes.successful() {
 			run.State = StateVerified
 			run.UpdatedAt = nowUTC()
-			if err := e.Store.UpdateRun(ctx, run); err != nil {
+			if err := e.completeDispatched(finCtx, run); err != nil {
 				return nil, fmt.Errorf("update verified state: %w", err)
 			}
-			if _, err := e.Store.AppendEvent(ctx, e.Identity, proof.Event{
+			if _, err := e.Store.AppendEvent(finCtx, e.Identity, proof.Event{
 				RunID:          run.ID,
 				ActionName:     run.ActionName,
 				IdempotencyKey: run.IdempotencyKey,
@@ -794,6 +916,9 @@ func (e *Engine) dispatchClaimed(
 			}); err != nil {
 				return nil, fmt.Errorf("record independently_verified event: %w", err)
 			}
+			if err := e.guardKernel().CommitFence(fenceTok); err != nil {
+				return nil, fmt.Errorf("commit fencing token: %w", err)
+			}
 			return &RunResult{Run: run}, nil
 		}
 
@@ -801,10 +926,10 @@ func (e *Engine) dispatchClaimed(
 		run.State = StateUncertain
 		run.ErrorSummary = vReason
 		run.UpdatedAt = nowUTC()
-		if err := e.Store.UpdateRun(ctx, run); err != nil {
+		if err := e.completeDispatched(finCtx, run); err != nil {
 			return nil, fmt.Errorf("update uncertain after verify failure: %w", err)
 		}
-		if _, err := e.Store.AppendEvent(ctx, e.Identity, proof.Event{
+		if _, err := e.Store.AppendEvent(finCtx, e.Identity, proof.Event{
 			RunID:          run.ID,
 			ActionName:     run.ActionName,
 			IdempotencyKey: run.IdempotencyKey,
@@ -820,7 +945,7 @@ func (e *Engine) dispatchClaimed(
 		}); err != nil {
 			return nil, fmt.Errorf("record verification_failed event: %w", err)
 		}
-		if _, err := e.Store.AppendEvent(ctx, e.Identity, proof.Event{
+		if _, err := e.Store.AppendEvent(finCtx, e.Identity, proof.Event{
 			RunID:          run.ID,
 			ActionName:     run.ActionName,
 			IdempotencyKey: run.IdempotencyKey,
@@ -836,8 +961,11 @@ func (e *Engine) dispatchClaimed(
 
 	run.State = StateReported
 	run.UpdatedAt = nowUTC()
-	if err := e.Store.UpdateRun(ctx, run); err != nil {
-		return nil, fmt.Errorf("update verified state: %w", err)
+	if err := e.completeDispatched(finCtx, run); err != nil {
+		return nil, fmt.Errorf("update reported state: %w", err)
+	}
+	if err := e.guardKernel().CommitFence(fenceTok); err != nil {
+		return nil, fmt.Errorf("commit fencing token: %w", err)
 	}
 	return &RunResult{Run: run}, nil
 }
@@ -1069,7 +1197,7 @@ func (e *Engine) BuildProof(ctx context.Context, runID string) (*proof.Bundle, e
 		GeneratedAt:   nowUTC(),
 		Run: proof.RunSummary{
 			RunID:                     run.ID,
-			ActionName:                run.ActionName,
+			ActionName:                proof.RedactTextSecrets(run.ActionName),
 			IdempotencyKey:            run.IdempotencyKey,
 			State:                     run.State,
 			InputHash:                 run.InputHash,

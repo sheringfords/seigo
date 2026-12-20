@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -90,30 +92,8 @@ func Evaluate(
 		}
 	}
 
-	// 2. Sliding-window rate limit.
-	if pol.MaxRunsPerWindow > 0 && strings.TrimSpace(pol.Window) != "" && be != nil {
-		win, err := time.ParseDuration(strings.TrimSpace(pol.Window))
-		if err != nil || win <= 0 {
-			return Result{Decision: DecisionCircuitOpen, Reason: "invalid policy window"},
-				fmt.Errorf("%w: invalid policy window %q", ErrCircuitBreakerOpen, pol.Window)
-		}
-		sinceUTC := time.Now().UTC().Add(-win).Format("2006-01-02T15:04:05.000000Z")
-		count, err := be.CountRunsSince(ctx, actionName, sinceUTC)
-		if err != nil {
-			return Result{Decision: DecisionCircuitOpen, Reason: fmt.Sprintf("rate limit check failed: %v", err)},
-				fmt.Errorf("%w: %v", ErrCircuitBreakerOpen, err)
-		}
-		if count >= pol.MaxRunsPerWindow {
-			reason := fmt.Sprintf("rate limit exceeded: %d runs in last %s (limit=%d)", count, win, pol.MaxRunsPerWindow)
-			return Result{
-				Decision:     DecisionCircuitOpen,
-				Reason:       reason,
-				RunsInWindow: count,
-			}, fmt.Errorf("%w: %s", ErrCircuitBreakerOpen, reason)
-		}
-	}
-
-	// 3. deny_if (fail-closed on match, malformed rule, or indeterminate operand).
+	// 2. deny_if (fail-closed on match, malformed rule, or indeterminate operand).
+	// Evaluated before rate-limit reservation so denied payloads cannot exhaust rate budgets.
 	for _, ruleStr := range pol.DenyIf {
 		matched, indeterminate, err := EvalRuleDetailed(ruleStr, params)
 		if err != nil {
@@ -129,6 +109,62 @@ func Evaluate(
 			reason := fmt.Sprintf("matched deny_if rule %q", ruleStr)
 			return Result{Decision: DecisionDeny, Reason: reason, MatchedRule: ruleStr},
 				fmt.Errorf("%w: %s", ErrPolicyDenied, reason)
+		}
+	}
+
+	// 3. Atomic sliding-window rate limit (serialized inside store.Backend UpdateKV
+	// so N concurrent callers with limit=1 admit at most 1).
+	if pol.MaxRunsPerWindow > 0 && strings.TrimSpace(pol.Window) != "" && be != nil {
+		win, err := time.ParseDuration(strings.TrimSpace(pol.Window))
+		if err != nil || win <= 0 {
+			return Result{Decision: DecisionCircuitOpen, Reason: "invalid policy window"},
+				fmt.Errorf("%w: invalid policy window %q", ErrCircuitBreakerOpen, pol.Window)
+		}
+		now := time.Now().UTC()
+		nowStr := now.Format(time.RFC3339Nano)
+		sinceStr := now.Add(-win).Format(time.RFC3339Nano)
+		sinceDB := now.Add(-win).Format("2006-01-02T15:04:05.000000Z")
+		dbCount, dbErr := be.CountRunsSince(ctx, actionName, sinceDB)
+		if dbErr != nil {
+			return Result{Decision: DecisionCircuitOpen, Reason: fmt.Sprintf("rate limit check failed: %v", dbErr)},
+				fmt.Errorf("%w: %v", ErrCircuitBreakerOpen, dbErr)
+		}
+		var countInWin int
+		errRateExceeded := errors.New("rate_limit_exceeded")
+		rlErr := be.UpdateKV(ctx, "rate_limits", actionName, func(cur []byte, exists bool) ([]byte, error) {
+			var stamps []string
+			if exists && len(cur) > 0 {
+				if err := json.Unmarshal(cur, &stamps); err != nil {
+					return nil, err
+				}
+			}
+			active := make([]string, 0, len(stamps)+1)
+			for _, ts := range stamps {
+				if ts >= sinceStr {
+					active = append(active, ts)
+				}
+			}
+			countInWin = len(active)
+			if dbCount > countInWin {
+				countInWin = dbCount
+			}
+			if countInWin >= pol.MaxRunsPerWindow {
+				return nil, errRateExceeded
+			}
+			active = append(active, nowStr)
+			return json.Marshal(active)
+		})
+		if errors.Is(rlErr, errRateExceeded) {
+			reason := fmt.Sprintf("rate limit exceeded: %d runs in last %s (limit=%d)", countInWin, win, pol.MaxRunsPerWindow)
+			return Result{
+				Decision:     DecisionCircuitOpen,
+				Reason:       reason,
+				RunsInWindow: countInWin,
+			}, fmt.Errorf("%w: %s", ErrCircuitBreakerOpen, reason)
+		}
+		if rlErr != nil {
+			return Result{Decision: DecisionCircuitOpen, Reason: fmt.Sprintf("rate limit check failed: %v", rlErr)},
+				fmt.Errorf("%w: %v", ErrCircuitBreakerOpen, rlErr)
 		}
 	}
 
@@ -277,7 +313,8 @@ func EvalRuleDetailed(expr string, params map[string]any) (matched bool, indeter
 	return false, false, fmt.Errorf("unsupported operator %q", r.Op)
 }
 
-// ParamsFromJSONStrict parses a JSON object strictly, failing closed on malformed JSON.
+// ParamsFromJSONStrict parses a single JSON object strictly, failing closed on
+// malformed JSON, trailing JSON values, or duplicate object keys.
 // Empty/whitespace bodies return an empty map without error.
 func ParamsFromJSONStrict(raw []byte) (map[string]any, error) {
 	trimmed := strings.TrimSpace(string(raw))
@@ -286,14 +323,86 @@ func ParamsFromJSONStrict(raw []byte) (map[string]any, error) {
 	}
 	dec := json.NewDecoder(strings.NewReader(trimmed))
 	dec.UseNumber()
-	var m map[string]any
-	if err := dec.Decode(&m); err != nil {
+	val, err := decodeUniqueJSON(dec)
+	if err != nil {
 		return nil, fmt.Errorf("malformed JSON body: %w", err)
 	}
-	if m == nil {
+	// Reject any trailing tokens (e.g. `{"a":1}{"a":2}`).
+	if _, trailingErr := dec.Token(); !errors.Is(trailingErr, io.EOF) {
+		return nil, errors.New("malformed JSON body: trailing data after JSON value")
+	}
+	if val == nil {
 		return map[string]any{}, nil
 	}
+	m, ok := val.(map[string]any)
+	if !ok {
+		return nil, errors.New("malformed JSON body: expected JSON object")
+	}
 	return m, nil
+}
+
+func decodeUniqueJSON(dec *json.Decoder) (any, error) {
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, err
+	}
+	return decodeUniqueJSONWithFirst(dec, tok)
+}
+
+func decodeUniqueJSONWithFirst(dec *json.Decoder, tok json.Token) (any, error) {
+	delim, isDelim := tok.(json.Delim)
+	if !isDelim {
+		return tok, nil
+	}
+	switch delim {
+	case '{':
+		obj := make(map[string]any)
+		for dec.More() {
+			kTok, err := dec.Token()
+			if err != nil {
+				return nil, err
+			}
+			key, ok := kTok.(string)
+			if !ok {
+				return nil, fmt.Errorf("expected string key, got %T", kTok)
+			}
+			if _, dup := obj[key]; dup {
+				return nil, fmt.Errorf("duplicate JSON key %q", key)
+			}
+			v, err := decodeUniqueJSON(dec)
+			if err != nil {
+				return nil, err
+			}
+			obj[key] = v
+		}
+		end, err := dec.Token()
+		if err != nil {
+			return nil, err
+		}
+		if end != json.Delim('}') {
+			return nil, fmt.Errorf("expected '}', got %v", end)
+		}
+		return obj, nil
+	case '[':
+		var arr []any
+		for dec.More() {
+			v, err := decodeUniqueJSON(dec)
+			if err != nil {
+				return nil, err
+			}
+			arr = append(arr, v)
+		}
+		end, err := dec.Token()
+		if err != nil {
+			return nil, err
+		}
+		if end != json.Delim(']') {
+			return nil, fmt.Errorf("expected ']', got %v", end)
+		}
+		return arr, nil
+	default:
+		return nil, fmt.Errorf("unexpected delimiter %q", delim)
+	}
 }
 
 // ParamsFromStrings converts string input maps to generic policy parameter maps.
@@ -341,23 +450,44 @@ func lookupField(params map[string]any, path string) (any, bool) {
 	return curr, true
 }
 
+// LookupField resolves a top-level or dot-separated nested field from params.
+func LookupField(params map[string]any, path string) (any, bool) {
+	return lookupField(params, path)
+}
+
+// StrictFloat converts a JSON/numeric/string value to a finite float64, rejecting NaN and Inf.
+func StrictFloat(v any) (float64, bool) {
+	return toFloat(v)
+}
+
 func toFloat(v any) (float64, bool) {
+	var f float64
 	switch x := v.(type) {
 	case float64:
-		return x, true
+		f = x
 	case int:
-		return float64(x), true
+		f = float64(x)
 	case int64:
-		return float64(x), true
+		f = float64(x)
 	case json.Number:
-		f, err := x.Float64()
-		return f, err == nil
+		var err error
+		f, err = x.Float64()
+		if err != nil {
+			return 0, false
+		}
 	case string:
-		f, err := strconv.ParseFloat(strings.TrimSpace(x), 64)
-		return f, err == nil
+		var err error
+		f, err = strconv.ParseFloat(strings.TrimSpace(x), 64)
+		if err != nil {
+			return 0, false
+		}
 	default:
 		return 0, false
 	}
+	if math.IsNaN(f) || math.IsInf(f, 0) {
+		return 0, false
+	}
+	return f, true
 }
 
 func toString(v any) string {

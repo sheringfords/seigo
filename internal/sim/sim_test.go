@@ -2,15 +2,20 @@ package sim_test
 
 import (
 	"context"
+	"os"
 	"testing"
 
 	"github.com/sheringfords/seigo/internal/sim"
 )
 
-func TestDeterministicCrashSimulation5000Schedules(t *testing.T) {
+func TestDeterministicCrashSimulation(t *testing.T) {
+	schedules := 400
+	if os.Getenv("SEIGO_SIM_FULL") == "1" {
+		schedules = 5000
+	}
 	rep, err := sim.Run(context.Background(), sim.Options{
 		Seed:      sim.DefaultSeed,
-		Schedules: 5000,
+		Schedules: schedules,
 	})
 	if err != nil {
 		t.Fatalf("sim.Run failed: %v", err)
@@ -19,7 +24,7 @@ func TestDeterministicCrashSimulation5000Schedules(t *testing.T) {
 		t.Fatalf("simulation invariants violated:\n%s", rep.FormatTable())
 	}
 	if rep.SagasCompensated == 0 || rep.ConflictsBlocked == 0 || rep.SubgraphsQuarantined == 0 ||
-		rep.EscalationsBlocked == 0 || rep.StaleEpochsRejected == 0 {
-		t.Fatalf("expected all 5 foundational primitives to be exercised:\n%s", rep.FormatTable())
+		rep.EscalationsBlocked == 0 || rep.StaleEpochsRejected == 0 || rep.DBReopens == 0 {
+		t.Fatalf("expected all 5 foundational primitives and DB reopens to be exercised:\n%s", rep.FormatTable())
 	}
 }

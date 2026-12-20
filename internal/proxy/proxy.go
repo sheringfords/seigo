@@ -18,8 +18,12 @@ import (
 	"time"
 
 	"github.com/sheringfords/seigo/internal/alert"
+	"github.com/sheringfords/seigo/internal/concurrency"
+	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/engine"
+	"github.com/sheringfords/seigo/internal/guard"
 	"github.com/sheringfords/seigo/internal/identity"
+	"github.com/sheringfords/seigo/internal/policy"
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/reconcile"
 	"github.com/sheringfords/seigo/internal/store"
@@ -37,6 +41,8 @@ type Options struct {
 	MutatingTools []string
 	CallTimeout   time.Duration
 	WorkDir       string
+	Config        *config.Config
+	Guard         guard.Request
 	Drivers       map[string]reconcile.Driver
 	Notifier      *alert.Notifier
 	Store         store.Backend
@@ -52,17 +58,21 @@ type Proxy struct {
 	store       store.Backend
 	identity    *proof.Identity
 	workDir     string
+	cfg         *config.Config
+	baseGuard   guard.Request
+	guards      *guard.Kernel
+	ownerID     string
 	callTimeout time.Duration
 	drivers     map[string]reconcile.Driver
 	notifier    *alert.Notifier
 	explicitRO  map[string]bool
 	explicitMut map[string]bool
 
-	metaMu        sync.RWMutex
-	toolReadOnly  map[string]bool // populated from downstream tools/list annotations.readOnlyHint
+	metaMu       sync.RWMutex
+	toolReadOnly map[string]bool // populated from downstream tools/list annotations.readOnlyHint
 
-	activeMu      sync.Mutex
-	activeRuns    map[string]struct{}
+	activeMu   sync.Mutex
+	activeRuns map[string]struct{}
 }
 
 // New creates a Proxy backed by Seigo's SQLite WAL store and Ed25519 signing identity.
@@ -93,11 +103,19 @@ func New(opts Options) (*Proxy, error) {
 			mut[s] = true
 		}
 	}
+	baseGuard := opts.Guard
+	if strings.TrimSpace(baseGuard.AgentID) == "" {
+		baseGuard.AgentID = "mcp-proxy:" + scope
+	}
 	return &Proxy{
 		scope:        scope,
 		store:        opts.Store,
 		identity:     opts.Identity,
 		workDir:      opts.WorkDir,
+		cfg:          opts.Config,
+		baseGuard:    baseGuard,
+		guards:       guard.New(opts.Store, opts.Identity),
+		ownerID:      fmt.Sprintf("mcp-%d-%s", os.Getpid(), newRunID()),
 		callTimeout:  timeout,
 		drivers:      opts.Drivers,
 		notifier:     opts.Notifier,
@@ -553,11 +571,32 @@ func (p *Proxy) handleMutatingToolCall(
 		})
 	}
 	actionName := "mcp:" + p.scope + ":" + params.Name
+
+	// C2/D1: Enforce Airlock quarantine & Checkpoint Epoch via shared guard kernel BEFORE creating/replaying any run.
+	gReq := p.baseGuard
+	gReq.ActionName = actionName
+	gReq.DefaultResource = params.Name
+	gReq.OwnerID = p.ownerID
+	var globalGP *config.GuardPolicy
+	if p.cfg != nil {
+		globalGP = p.cfg.Guards
+	}
+	gp := guard.MergePolicy(globalGP, nil)
+	if err := p.guards.CheckIdentityAndEpoch(gReq, gp); err != nil {
+		return toolErrorResponse(reqID, map[string]any{"error": err.Error()})
+	}
+
+	argParams, argErr := policy.ParamsFromJSONStrict(params.Arguments)
+	if argErr != nil {
+		return toolErrorResponse(reqID, map[string]any{"error": argErr.Error()})
+	}
+
 	inputs := map[string]string{
 		"tool":      params.Name,
 		"scope":     p.scope,
 		"arguments": string(canonArgs),
 	}
+	guard.PersistToInputs(inputs, gReq)
 	inputHash, err := proof.HashInputs(inputs)
 	if err != nil {
 		return toolErrorResponse(reqID, map[string]any{"error": err.Error()})
@@ -587,6 +626,17 @@ func (p *Proxy) handleMutatingToolCall(
 		return p.handleExistingProxyRun(ctx, reqID, run, params, rawLine, roundTrip)
 	}
 
+	// Enforce global circuit breaker if configured.
+	if p.cfg != nil && p.cfg.CircuitBreaker != nil {
+		if polRes, err := policy.Evaluate(ctx, p.store, actionName, p.cfg.CircuitBreaker, argParams, false); err != nil {
+			run.State = engine.StateFailed
+			run.ErrorSummary = err.Error()
+			run.UpdatedAt = nowUTC()
+			_ = p.store.UpdateRun(ctx, run)
+			return toolErrorResponse(reqID, map[string]any{"error": "circuit_breaker_open", "detail": polRes.Reason, "run_id": run.ID})
+		}
+	}
+
 	// Persist authorized event BEFORE claiming DISPATCHED and forwarding.
 	if _, err := p.store.AppendEvent(ctx, p.identity, proof.Event{
 		RunID:          run.ID,
@@ -608,15 +658,28 @@ func (p *Proxy) handleMutatingToolCall(
 		})
 	}
 
+	fenceTok, gErr := p.guards.CheckExecutionAndAcquire(gReq, gp, argParams)
+	if gErr != nil {
+		run.State = engine.StateFailed
+		run.ErrorSummary = gErr.Error()
+		run.UpdatedAt = nowUTC()
+		_ = p.store.UpdateRun(ctx, run)
+		return toolErrorResponse(reqID, map[string]any{"error": gErr.Error(), "run_id": run.ID})
+	}
+
 	pid := os.Getpid()
+	leaseTTL := p.callTimeout + 30*time.Second
+	leaseExp := time.Now().UTC().Add(leaseTTL).Format(time.RFC3339Nano)
 	p.markActive(run.ID)
-	claimed, err := p.store.ClaimTransition(ctx, run.ID, engine.StatePending, engine.StateDispatched, pid, "", nowUTC())
+	gen, claimed, err := p.store.ClaimDispatchLease(ctx, run.ID, engine.StatePending, p.ownerID, leaseExp, nowUTC())
 	if err != nil {
 		p.unmarkActive(run.ID)
+		p.guards.AbortFence(fenceTok)
 		return toolErrorResponse(reqID, map[string]any{"error": fmt.Sprintf("claim dispatch: %v", err)})
 	}
 	if !claimed {
 		p.unmarkActive(run.ID)
+		p.guards.AbortFence(fenceTok)
 		refreshed, err := p.store.GetRunByID(ctx, run.ID)
 		if err != nil {
 			return toolErrorResponse(reqID, map[string]any{"error": err.Error()})
@@ -625,9 +688,13 @@ func (p *Proxy) handleMutatingToolCall(
 	}
 	defer p.unmarkActive(run.ID)
 
+	_ = p.guards.RecordProvenance(run.ID, gReq)
 	run.State = engine.StateDispatched
 	run.DispatchPID = pid
-	return p.forwardClaimedCall(ctx, reqID, run, params, rawLine, roundTrip)
+	run.DispatchOwner = p.ownerID
+	run.DispatchGeneration = gen
+	run.LeaseExpiresAt = leaseExp
+	return p.forwardClaimedCall(ctx, reqID, run, params, rawLine, roundTrip, fenceTok)
 }
 
 func (p *Proxy) handleExistingProxyRun(
@@ -806,8 +873,27 @@ func (p *Proxy) handleUncertainProxyRunWithDriver(
 		}, false)
 
 	case reconcile.VerdictConfirmedAbsent:
+		// Re-enforce persisted guards before absent retry.
+		restoredReq := guard.RestoreFromInputs(existing.Inputs, existing.ActionName, params.Name, p.ownerID)
+		if restoredReq.AgentID == "" {
+			restoredReq.AgentID = p.baseGuard.AgentID
+		}
+		var globalGP *config.GuardPolicy
+		if p.cfg != nil {
+			globalGP = p.cfg.Guards
+		}
+		gp := guard.MergePolicy(globalGP, nil)
+		if err := p.guards.CheckIdentityAndEpoch(restoredReq, gp); err != nil {
+			return toolErrorResponse(reqID, map[string]any{"error": err.Error()})
+		}
+		fenceTok, gErr := p.guards.CheckExecutionAndAcquire(restoredReq, gp, policy.ParamsFromJSON(params.Arguments))
+		if gErr != nil {
+			return toolErrorResponse(reqID, map[string]any{"error": gErr.Error()})
+		}
+
 		pid := os.Getpid()
 		now := nowUTC()
+		leaseExp := time.Now().UTC().Add(p.callTimeout + 30*time.Second).Format(time.RFC3339Nano)
 		probeEv := proof.Event{
 			RunID:          existing.ID,
 			ActionName:     existing.ActionName,
@@ -824,13 +910,15 @@ func (p *Proxy) handleUncertainProxyRunWithDriver(
 			},
 		}
 		p.markActive(existing.ID)
-		claimed, err := p.store.ClaimAbsentRetry(ctx, p.identity, existing.ID, pid, now, maxAutoRetries, probeEv)
+		gen, claimed, err := p.store.ClaimAbsentRetryLease(ctx, p.identity, existing.ID, p.ownerID, leaseExp, now, maxAutoRetries, probeEv)
 		if err != nil {
 			p.unmarkActive(existing.ID)
+			p.guards.AbortFence(fenceTok)
 			return toolErrorResponse(reqID, map[string]any{"error": err.Error()})
 		}
 		if !claimed {
 			p.unmarkActive(existing.ID)
+			p.guards.AbortFence(fenceTok)
 			return toolErrorResponse(reqID, map[string]any{
 				"error":                engine.ErrBlindReplayBlocked.Error(),
 				"blocked_blind_replay": true,
@@ -843,8 +931,11 @@ func (p *Proxy) handleUncertainProxyRunWithDriver(
 		defer p.unmarkActive(existing.ID)
 		existing.State = engine.StateDispatched
 		existing.DispatchPID = pid
+		existing.DispatchOwner = p.ownerID
+		existing.DispatchGeneration = gen
+		existing.LeaseExpiresAt = leaseExp
 		existing.RetryCount++
-		return p.forwardClaimedCall(ctx, reqID, existing, params, rawLine, roundTrip)
+		return p.forwardClaimedCall(ctx, reqID, existing, params, rawLine, roundTrip, fenceTok)
 
 	default:
 		_, _ = p.store.AppendEvent(ctx, p.identity, proof.Event{
@@ -874,6 +965,13 @@ func (p *Proxy) handleUncertainProxyRunWithDriver(
 	}
 }
 
+func (p *Proxy) completeDispatched(ctx context.Context, run store.RunRecord) error {
+	if run.DispatchOwner != "" && run.DispatchGeneration > 0 {
+		return p.store.CompleteDispatchedRun(ctx, run.DispatchOwner, run.DispatchGeneration, run)
+	}
+	return p.store.UpdateRun(ctx, run)
+}
+
 func (p *Proxy) forwardClaimedCall(
 	ctx context.Context,
 	reqID json.RawMessage,
@@ -881,6 +979,7 @@ func (p *Proxy) forwardClaimedCall(
 	params toolCallParams,
 	rawLine []byte,
 	roundTrip func(context.Context, json.RawMessage, []byte) ([]byte, error),
+	fenceTok *concurrency.FenceToken,
 ) rpcMessage {
 	if _, err := p.store.AppendEvent(ctx, p.identity, proof.Event{
 		RunID:          run.ID,
@@ -896,15 +995,23 @@ func (p *Proxy) forwardClaimedCall(
 			"pid":     run.DispatchPID,
 		},
 	}); err != nil {
+		p.guards.AbortFence(fenceTok)
 		return toolErrorResponse(reqID, map[string]any{"error": fmt.Sprintf("record dispatched event: %v", err)})
 	}
+
+	stopRenew := guard.StartLeaseRenewer(ctx, p.store, run.ID, run.DispatchOwner, run.DispatchGeneration, p.callTimeout+30*time.Second)
+	defer stopRenew()
 
 	respLine, err := roundTrip(ctx, reqID, rawLine)
 	run.DispatchPID = 0
 
+	// Detached bounded finalization context so client disconnect cannot drop UNCERTAIN/terminal state (H4).
+	finCtx, finCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer finCancel()
+
 	if err != nil {
 		reason := fmt.Sprintf("downstream MCP failure mid-call: %v", err)
-		p.transitionUncertain(ctx, &run, reason)
+		_ = p.transitionUncertain(finCtx, &run, reason)
 		return toolErrorResponse(reqID, map[string]any{
 			"error":         reason,
 			"run_id":        run.ID,
@@ -917,7 +1024,7 @@ func (p *Proxy) forwardClaimedCall(
 	var downResp rpcMessage
 	if unmarshalErr := json.Unmarshal(respLine, &downResp); unmarshalErr != nil {
 		reason := fmt.Sprintf("invalid JSON response from downstream MCP server: %v", unmarshalErr)
-		p.transitionUncertain(ctx, &run, reason)
+		_ = p.transitionUncertain(finCtx, &run, reason)
 		return toolErrorResponse(reqID, map[string]any{
 			"error":         reason,
 			"run_id":        run.ID,
@@ -926,11 +1033,14 @@ func (p *Proxy) forwardClaimedCall(
 		})
 	}
 
-	// Check JSON-RPC error or MCP tool isError=true -> transition to UNCERTAIN
-	// because a downstream error does not prove the write did not partially land.
+	// Align stdio MCP JSON-RPC error and isError=true classification to FAILED (H3).
 	if downResp.Error != nil {
 		reason := fmt.Sprintf("downstream MCP returned JSON-RPC error %d: %s", downResp.Error.Code, downResp.Error.Message)
-		p.transitionUncertain(ctx, &run, reason)
+		if fErr := p.transitionFailed(finCtx, &run, string(respLine), reason); fErr != nil {
+			p.guards.AbortFence(fenceTok)
+			return toolErrorResponse(reqID, map[string]any{"error": fmt.Sprintf("persist failed mcp run: %v", fErr)})
+		}
+		p.guards.AbortFence(fenceTok)
 		return downResp
 	}
 
@@ -939,8 +1049,12 @@ func (p *Proxy) forwardClaimedCall(
 	}
 	_ = json.Unmarshal(downResp.Result, &toolRes)
 	if toolRes.IsError {
-		reason := fmt.Sprintf("downstream MCP tool %s returned isError=true (external effect unknown)", params.Name)
-		p.transitionUncertain(ctx, &run, reason)
+		reason := fmt.Sprintf("downstream MCP tool %s returned isError=true", params.Name)
+		if fErr := p.transitionFailed(finCtx, &run, string(downResp.Result), reason); fErr != nil {
+			p.guards.AbortFence(fenceTok)
+			return toolErrorResponse(reqID, map[string]any{"error": fmt.Sprintf("persist failed mcp run: %v", fErr)})
+		}
+		p.guards.AbortFence(fenceTok)
 		return downResp
 	}
 
@@ -948,10 +1062,10 @@ func (p *Proxy) forwardClaimedCall(
 	run.State = engine.StateReported
 	run.TargetOutput = string(downResp.Result)
 	run.UpdatedAt = nowUTC()
-	if err := p.store.UpdateRun(ctx, run); err != nil {
+	if err := p.completeDispatched(finCtx, run); err != nil {
 		return toolErrorResponse(reqID, map[string]any{"error": fmt.Sprintf("persist reported_success: %v", err)})
 	}
-	_, _ = p.store.AppendEvent(ctx, p.identity, proof.Event{
+	if _, err := p.store.AppendEvent(finCtx, p.identity, proof.Event{
 		RunID:          run.ID,
 		ActionName:     run.ActionName,
 		IdempotencyKey: run.IdempotencyKey,
@@ -962,17 +1076,45 @@ func (p *Proxy) forwardClaimedCall(
 		Details: map[string]any{
 			"tool": params.Name,
 		},
-	})
+	}); err != nil {
+		return toolErrorResponse(reqID, map[string]any{"error": fmt.Sprintf("persist target_reported event: %v", err)})
+	}
+	if fErr := p.guards.CommitFence(fenceTok); fErr != nil {
+		return toolErrorResponse(reqID, map[string]any{"error": fmt.Sprintf("commit fencing token: %v", fErr)})
+	}
 	return downResp
 }
 
-func (p *Proxy) transitionUncertain(ctx context.Context, run *store.RunRecord, reason string) {
+func (p *Proxy) transitionFailed(ctx context.Context, run *store.RunRecord, output, reason string) error {
+	now := nowUTC()
+	run.State = engine.StateFailed
+	run.TargetOutput = output
+	run.ErrorSummary = reason
+	run.UpdatedAt = now
+	if err := p.completeDispatched(ctx, *run); err != nil {
+		return err
+	}
+	_, err := p.store.AppendEvent(ctx, p.identity, proof.Event{
+		RunID:          run.ID,
+		ActionName:     run.ActionName,
+		IdempotencyKey: run.IdempotencyKey,
+		EventType:      proof.EventFailed,
+		TimestampUTC:   now,
+		Actor:          "downstream-mcp",
+		Summary:        reason,
+	})
+	return err
+}
+
+func (p *Proxy) transitionUncertain(ctx context.Context, run *store.RunRecord, reason string) error {
 	now := nowUTC()
 	run.State = engine.StateUncertain
 	run.ErrorSummary = reason
 	run.UpdatedAt = now
-	_ = p.store.UpdateRun(ctx, *run)
-	_, _ = p.store.AppendEvent(ctx, p.identity, proof.Event{
+	if err := p.completeDispatched(ctx, *run); err != nil {
+		return err
+	}
+	if _, err := p.store.AppendEvent(ctx, p.identity, proof.Event{
 		RunID:          run.ID,
 		ActionName:     run.ActionName,
 		IdempotencyKey: run.IdempotencyKey,
@@ -980,8 +1122,10 @@ func (p *Proxy) transitionUncertain(ctx context.Context, run *store.RunRecord, r
 		TimestampUTC:   now,
 		Actor:          "downstream-mcp",
 		Summary:        reason,
-	})
-	_, _ = p.store.AppendEvent(ctx, p.identity, proof.Event{
+	}); err != nil {
+		return err
+	}
+	if _, err := p.store.AppendEvent(ctx, p.identity, proof.Event{
 		RunID:          run.ID,
 		ActionName:     run.ActionName,
 		IdempotencyKey: run.IdempotencyKey,
@@ -992,7 +1136,9 @@ func (p *Proxy) transitionUncertain(ctx context.Context, run *store.RunRecord, r
 		Details: map[string]any{
 			"reason": reason,
 		},
-	})
+	}); err != nil {
+		return err
+	}
 	if p.notifier != nil {
 		p.notifier.Emit(alert.Payload{
 			Event:          "uncertain",
@@ -1003,6 +1149,7 @@ func (p *Proxy) transitionUncertain(ctx context.Context, run *store.RunRecord, r
 			Detail:         reason,
 		})
 	}
+	return nil
 }
 
 func (p *Proxy) recoverIfStaleDispatched(ctx context.Context, run *store.RunRecord) error {

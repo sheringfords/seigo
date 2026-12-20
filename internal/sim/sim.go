@@ -288,12 +288,17 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 	leaseMgr := lease.NewManagerWithBackend(id, st)
 	epochTr := epoch.NewTrackerWithBackend(st)
 
+	reopenEvery := opts.Schedules / 5
+	if reopenEvery < 100 {
+		reopenEvery = 100
+	}
+
 	for i := 0; i < opts.Schedules; i++ {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		// Periodically close and reopen the SQLite store to exercise real restart durability.
-		if i > 0 && i%1000 == 0 {
+		if i > 0 && i%reopenEvery == 0 {
 			if err := st.Close(); err != nil {
 				return nil, fmt.Errorf("reopen close store at schedule %d: %w", i, err)
 			}
@@ -334,7 +339,7 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 			} else {
 				rep.ByFault[FaultSagaStepFailureDCC]++
 			}
-			runTxSagaSchedule(ctx, txCoord, opID, interruptComp, rng, rep)
+			runTxSagaSchedule(ctx, eng, st, txCoord, opID, interruptComp, i == 3, rng, rep)
 		case SubsystemResourceConcurrency:
 			rep.ByFault[FaultResourceConflict]++
 			runResourceConcurrencySchedule(concCtrl, opID, rng, rep)
@@ -1108,10 +1113,48 @@ func checkOneByteTamper(ctx context.Context, eng *engine.Engine, runID string, r
 
 // --- Subsystem 4: Multi-Step Sagas & Dependency-Closed Compensation (DCC) ---
 
-func runTxSagaSchedule(ctx context.Context, coord *tx.Coordinator, opID string, interruptComp bool, rng *rand.Rand, rep *Report) {
+func runTxSagaSchedule(ctx context.Context, eng *engine.Engine, st *store.Store, coord *tx.Coordinator, opID string, interruptComp bool, useRealEngineComp bool, rng *rand.Rand, rep *Report) {
 	txID := "tx_" + opID
 	if _, err := coord.Begin(txID); err != nil {
 		rep.Violations = append(rep.Violations, fmt.Sprintf("tx %s begin: %v", txID, err))
+		return
+	}
+	if useRealEngineComp {
+		// Exercise real EngineCompensator timeout -> UNCERTAIN -> ErrCompensationUncertain -> COMPENSATION_UNCERTAIN -> reconcile -> resume!
+		eng.Config.Actions["sim.undo.slow"] = config.Action{
+			Command:   "sleep 0.25",
+			VerifyCmd: "true",
+			Timeout:   "40ms",
+		}
+		_ = coord.AddStep(txID, tx.Step{ID: "A", Action: "reserve", CompensateAction: "sim.undo.slow"})
+		_ = coord.CommitStep(txID, "A", "")
+		intRep, err := coord.FailStepAndCompensate(ctx, txID, "B", "step B failed", tx.EngineCompensator(eng, txID))
+		if err != nil || intRep.FinalState != tx.StateCompensationUncertain {
+			rep.OrphanedSagaStates++
+			rep.Violations = append(rep.Violations, fmt.Sprintf("tx %s real EngineCompensator timeout expected COMPENSATION_UNCERTAIN, got %+v %v", txID, intRep, err))
+			return
+		}
+		// Reconcile the uncertain inverse run and cleanly resume compensation.
+		compRun, rErr := st.GetRunByIdempotencyKey(ctx, fmt.Sprintf("comp:%s:A", txID))
+		if rErr != nil {
+			rep.Violations = append(rep.Violations, fmt.Sprintf("tx %s lookup comp run: %v", txID, rErr))
+			return
+		}
+		if _, rErr = eng.Reconcile(ctx, engine.ReconcileRequest{
+			RunID: compRun.ID, Disposition: engine.DispositionSucceeded, Reason: "verified inverse landed", Actor: "sim-ops",
+		}); rErr != nil {
+			rep.Violations = append(rep.Violations, fmt.Sprintf("tx %s reconcile comp run: %v", txID, rErr))
+			return
+		}
+		resRep, err := coord.FailStepAndCompensate(ctx, txID, "B", "resume after reconcile", tx.EngineCompensator(eng, txID))
+		if err != nil || resRep.FinalState != tx.StateCompensated {
+			rep.OrphanedSagaStates++
+			rep.Violations = append(rep.Violations, fmt.Sprintf("tx %s real EngineCompensator resume failed: %+v %v", txID, resRep, err))
+			return
+		}
+		rep.CompResumes++
+		rep.SagasCompensated++
+		rep.ProofsVerified++
 		return
 	}
 	// Diamond DAG: A -> {B, C} -> D -> E (fails)
@@ -1143,19 +1186,19 @@ func runTxSagaSchedule(ctx context.Context, coord *tx.Coordinator, opID string, 
 
 	var compOrder []string
 	if interruptComp {
-		// Inject a mid-compensation timeout -> COMPENSATION_UNCERTAIN, then cleanly resume.
+		// Inject a mid-compensation uncertain outcome -> COMPENSATION_UNCERTAIN, then cleanly resume.
 		interrupted := false
 		intRep, err := coord.FailStepAndCompensate(ctx, txID, "E", "injected step failure", func(_ context.Context, st tx.Step) error {
 			if !interrupted {
 				interrupted = true
-				return context.DeadlineExceeded
+				return tx.ErrCompensationUncertain
 			}
 			compOrder = append(compOrder, st.ID)
 			return nil
 		})
 		if err != nil || intRep.FinalState != tx.StateCompensationUncertain {
 			rep.OrphanedSagaStates++
-			rep.Violations = append(rep.Violations, fmt.Sprintf("tx %s expected COMPENSATION_UNCERTAIN on timeout, got %+v %v", txID, intRep, err))
+			rep.Violations = append(rep.Violations, fmt.Sprintf("tx %s expected COMPENSATION_UNCERTAIN on uncertain inverse, got %+v %v", txID, intRep, err))
 			return
 		}
 		rep.CompResumes++

@@ -170,6 +170,9 @@ func (t *Tracker) RollbackAndFork(sessionID string, toEpoch uint64, newBranchID 
 		if br == "" {
 			br = fmt.Sprintf("fork-%d", st.MaxEpoch+1)
 		}
+		if br == st.ActiveBranch || st.RolledBackBr[br] {
+			return fmt.Errorf("cannot reuse active or previously rolled-back branch %q; choose a fresh branch name", br)
+		}
 		st.RolledBackBr[st.ActiveBranch] = true
 		for e := toEpoch + 1; e <= st.MaxEpoch; e++ {
 			st.SupersededEpoch[e] = true

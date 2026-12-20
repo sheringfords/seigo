@@ -149,10 +149,13 @@ func targetTimeout(t config.TargetConfig) time.Duration {
 	return 30 * time.Second
 }
 
-// redactRunRecord returns a copy of r with inputs and outputs recursively redacted
-// for safe exposure on Control Plane REST APIs and SSE streams.
+// redactRunRecord returns a copy of r with inputs, URLs, commands, and outputs
+// recursively redacted for safe exposure on Control Plane REST APIs and SSE streams.
 func redactRunRecord(r store.RunRecord) store.RunRecord {
 	cp := r
+	cp.ActionName = proof.RedactTextSecrets(r.ActionName)
+	cp.CommandRendered = proof.RedactTextSecrets(r.CommandRendered)
+	cp.ErrorSummary = proof.RedactTextSecrets(r.ErrorSummary)
 	cp.Inputs = proof.RedactInputs(r.Inputs)
 	if s, ok := proof.RedactAny(r.TargetOutput).(string); ok {
 		cp.TargetOutput = s
@@ -167,6 +170,8 @@ func redactEvents(events []proof.Event) []proof.Event {
 	out := make([]proof.Event, len(events))
 	for i, ev := range events {
 		cp := ev
+		cp.ActionName = proof.RedactTextSecrets(ev.ActionName)
+		cp.Summary = proof.RedactTextSecrets(ev.Summary)
 		if len(ev.Details) > 0 {
 			if m, ok := proof.RedactAny(ev.Details).(map[string]any); ok {
 				cp.Details = m

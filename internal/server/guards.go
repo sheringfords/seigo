@@ -1,8 +1,8 @@
 package server
 
 import (
-	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -10,15 +10,89 @@ import (
 	"time"
 
 	"github.com/sheringfords/seigo/internal/concurrency"
+	"github.com/sheringfords/seigo/internal/config"
+	"github.com/sheringfords/seigo/internal/guard"
 	"github.com/sheringfords/seigo/internal/lease"
 )
 
 type guardContext struct {
-	agentID     string
-	parentRunID string
-	txID        string
-	resourceKey string
-	fencingTok  *concurrency.FenceToken
+	req        guard.Request
+	fencingTok *concurrency.FenceToken
+}
+
+func (s *Server) buildGuardRequest(r *http.Request, principal authPrincipal, actionName, defaultResource string) (guard.Request, error) {
+	// C2: When Bearer auth is enforced, derive agent identity strictly from the
+	// authenticated principal (never trust caller-supplied X-Seigo-Agent-Id).
+	var agentID string
+	if principal.Enforced {
+		agentID = principal.Principal
+	} else {
+		agentID = strings.TrimSpace(r.Header.Get("X-Seigo-Agent-Id"))
+		if agentID == "" {
+			agentID = principal.Principal
+		}
+	}
+
+	req := guard.Request{
+		AgentID:         agentID,
+		ParentRunID:     strings.TrimSpace(r.Header.Get("X-Seigo-Parent-Run-Id")),
+		TxID:            strings.TrimSpace(r.Header.Get("X-Seigo-Tx-Id")),
+		SessionID:       strings.TrimSpace(r.Header.Get("X-Seigo-Session-Id")),
+		BranchID:        strings.TrimSpace(r.Header.Get("X-Seigo-Branch-Id")),
+		ApprovalID:      strings.TrimSpace(r.Header.Get("X-Seigo-Approval-Id")),
+		RawLease:        strings.TrimSpace(r.Header.Get("X-Seigo-Lease")),
+		ResourceKey:     strings.TrimSpace(r.Header.Get("X-Seigo-Resource-Key")),
+		ActionName:      actionName,
+		DefaultResource: defaultResource,
+		OwnerID:         s.ownerID,
+	}
+
+	if req.SessionID != "" {
+		epochStr := strings.TrimSpace(r.Header.Get("X-Seigo-Epoch"))
+		callEpoch, err := strconv.ParseUint(epochStr, 10, 64)
+		if err != nil || callEpoch == 0 {
+			return req, fmt.Errorf("%w: X-Seigo-Epoch must be a positive integer when X-Seigo-Session-Id is set", guard.ErrInvalidGuardInput)
+		}
+		req.Epoch = callEpoch
+	}
+	if expStr := strings.TrimSpace(r.Header.Get("X-Seigo-Expected-Version")); expStr != "" {
+		v, err := strconv.ParseUint(expStr, 10, 64)
+		if err != nil {
+			return req, fmt.Errorf("%w: X-Seigo-Expected-Version must be a non-negative integer", guard.ErrInvalidGuardInput)
+		}
+		req.ExpectedVersion = v
+	}
+	if ttlStr := strings.TrimSpace(r.Header.Get("X-Seigo-Lock-TTL-Ms")); ttlStr != "" {
+		ms, err := strconv.Atoi(ttlStr)
+		if err != nil || ms <= 0 {
+			return req, fmt.Errorf("%w: X-Seigo-Lock-TTL-Ms must be a positive integer", guard.ErrInvalidGuardInput)
+		}
+		req.LockTTL = time.Duration(ms) * time.Millisecond
+	}
+	return req, nil
+}
+
+func writeGuardError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, guard.ErrQuarantined):
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "quarantined", "detail": err.Error()})
+	case errors.Is(err, guard.ErrLeaseDenied):
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "lease_denied", "detail": err.Error()})
+	case errors.Is(err, guard.ErrEpochRejected):
+		writeJSON(w, http.StatusConflict, map[string]any{"error": "stale_epoch_replay", "detail": err.Error()})
+	case errors.Is(err, guard.ErrResourceConflict):
+		writeJSON(w, http.StatusConflict, map[string]any{"error": "resource_conflict", "detail": err.Error()})
+	default:
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_guard_input", "detail": err.Error()})
+	}
+}
+
+func (s *Server) guardPolicyForTarget(target config.TargetConfig) config.GuardPolicy {
+	var global *config.GuardPolicy
+	if s.cfg != nil {
+		global = s.cfg.Guards
+	}
+	return guard.MergePolicy(global, target.Guards)
 }
 
 // enforceIdentityAndEpochGuards enforces Airlock quarantine and Checkpoint Epoch continuity
@@ -27,204 +101,63 @@ func (s *Server) enforceIdentityAndEpochGuards(
 	w http.ResponseWriter,
 	r *http.Request,
 	principal authPrincipal,
+	target config.TargetConfig,
+	actionName, defaultResource string,
 ) (*guardContext, bool) {
-	agentID := strings.TrimSpace(r.Header.Get("X-Seigo-Agent-Id"))
-	if agentID == "" {
-		agentID = principal.Principal
-	}
-	parentRunID := strings.TrimSpace(r.Header.Get("X-Seigo-Parent-Run-Id"))
-	txID := strings.TrimSpace(r.Header.Get("X-Seigo-Tx-Id"))
-	resourceKey := strings.TrimSpace(r.Header.Get("X-Seigo-Resource-Key"))
-
-	// 1. Airlock: Surgical Swarm Blast-Radius Containment.
-	if err := s.airlock.CheckAllowed(agentID, parentRunID, txID); err != nil {
-		writeJSON(w, http.StatusForbidden, map[string]any{
-			"error":  "quarantined",
-			"detail": err.Error(),
-		})
+	req, err := s.buildGuardRequest(r, principal, actionName, defaultResource)
+	if err != nil {
+		writeGuardError(w, err)
 		return nil, false
 	}
-
-	// 2. Checkpoint Epoch Continuity Safety.
-	sessionID := strings.TrimSpace(r.Header.Get("X-Seigo-Session-Id"))
-	if sessionID != "" {
-		epochStr := strings.TrimSpace(r.Header.Get("X-Seigo-Epoch"))
-		callEpoch, err := strconv.ParseUint(epochStr, 10, 64)
-		if err != nil || callEpoch == 0 {
-			writeJSON(w, http.StatusBadRequest, map[string]any{
-				"error":  "invalid_epoch_header",
-				"detail": "X-Seigo-Epoch must be a positive integer when X-Seigo-Session-Id is set",
-			})
-			return nil, false
-		}
-		branchID := strings.TrimSpace(r.Header.Get("X-Seigo-Branch-Id"))
-		approvalID := strings.TrimSpace(r.Header.Get("X-Seigo-Approval-Id"))
-		if err := s.epochs.ValidateCall(sessionID, callEpoch, branchID, approvalID); err != nil {
-			writeJSON(w, http.StatusConflict, map[string]any{
-				"error":  "stale_epoch_replay",
-				"detail": err.Error(),
-			})
-			return nil, false
-		}
+	gp := s.guardPolicyForTarget(target)
+	if err := s.guards.CheckIdentityAndEpoch(req, gp); err != nil {
+		writeGuardError(w, err)
+		return nil, false
 	}
-
-	return &guardContext{
-		agentID:     agentID,
-		parentRunID: parentRunID,
-		txID:        txID,
-		resourceKey: resourceKey,
-	}, true
+	return &guardContext{req: req}, true
 }
 
 // enforceExecutionGuards enforces Capability Leases and Resource-Keyed Concurrency Fencing
 // immediately before claiming dispatch and executing an external side effect.
 func (s *Server) enforceExecutionGuards(
 	w http.ResponseWriter,
-	r *http.Request,
 	gc *guardContext,
-	actionName string,
-	defaultResource string,
+	target config.TargetConfig,
 	params map[string]any,
 ) bool {
 	if gc == nil {
 		return true
 	}
-
-	// 3. Monotonic Capability Leases.
-	rawLease := strings.TrimSpace(r.Header.Get("X-Seigo-Lease"))
-	if rawLease != "" {
-		l, err := parseLeaseHeader(rawLease)
-		if err != nil {
-			writeJSON(w, http.StatusForbidden, map[string]any{
-				"error":  "lease_denied",
-				"detail": fmt.Sprintf("invalid X-Seigo-Lease: %v", err),
-			})
-			return false
-		}
-		resForLease := gc.resourceKey
-		if resForLease == "" {
-			resForLease = defaultResource
-		}
-		amount := extractNumericAmount(params)
-		if err := s.leases.AuthorizeAndConsume(&l, actionName, resForLease, amount); err != nil {
-			writeJSON(w, http.StatusForbidden, map[string]any{
-				"error":  "lease_denied",
-				"detail": err.Error(),
-			})
-			return false
-		}
+	gp := s.guardPolicyForTarget(target)
+	tok, err := s.guards.CheckExecutionAndAcquire(gc.req, gp, params)
+	if err != nil {
+		writeGuardError(w, err)
+		return false
 	}
-
-	// 4. Resource-Keyed Concurrency Control (Fencing).
-	if gc.resourceKey != "" {
-		var expectedVersion uint64
-		if expStr := strings.TrimSpace(r.Header.Get("X-Seigo-Expected-Version")); expStr != "" {
-			v, err := strconv.ParseUint(expStr, 10, 64)
-			if err != nil {
-				writeJSON(w, http.StatusBadRequest, map[string]any{
-					"error":  "invalid_expected_version",
-					"detail": "X-Seigo-Expected-Version must be a non-negative integer",
-				})
-				return false
-			}
-			expectedVersion = v
-		}
-		ttl := 30 * time.Second
-		if ttlStr := strings.TrimSpace(r.Header.Get("X-Seigo-Lock-TTL-Ms")); ttlStr != "" {
-			ms, err := strconv.Atoi(ttlStr)
-			if err != nil || ms <= 0 {
-				writeJSON(w, http.StatusBadRequest, map[string]any{
-					"error":  "invalid_lock_ttl",
-					"detail": "X-Seigo-Lock-TTL-Ms must be a positive integer",
-				})
-				return false
-			}
-			ttl = time.Duration(ms) * time.Millisecond
-		}
-		holderRun := newRunID()
-		agent := gc.agentID
-		if agent == "" {
-			agent = s.ownerID
-		}
-		tok, err := s.concurrency.Acquire(gc.resourceKey, holderRun, agent, expectedVersion, ttl)
-		if err != nil {
-			writeJSON(w, http.StatusConflict, map[string]any{
-				"error":  "resource_conflict",
-				"detail": err.Error(),
-			})
-			return false
-		}
-		gc.fencingTok = &tok
-	}
-
+	gc.fencingTok = tok
 	return true
 }
 
-func (s *Server) recordGuardProvenance(gc *guardContext, runID, _ string) {
+func (s *Server) recordGuardProvenance(gc *guardContext, runID string) {
 	if gc == nil {
 		return
 	}
-	if gc.agentID != "" || gc.parentRunID != "" || gc.txID != "" {
-		_ = s.airlock.RecordProvenance(runID, gc.agentID, gc.parentRunID, gc.txID)
-	}
+	_ = s.guards.RecordProvenance(runID, gc.req)
 }
 
-func (s *Server) finalizeFencing(gc *guardContext, succeeded bool, failedCleanly bool) {
+func (s *Server) finalizeFencing(gc *guardContext, succeeded bool, failedCleanly bool) error {
 	if gc == nil || gc.fencingTok == nil {
-		return
+		return nil
 	}
 	if succeeded {
-		_, _ = s.concurrency.Commit(*gc.fencingTok)
-	} else if failedCleanly {
-		s.concurrency.Abort(*gc.fencingTok)
+		return s.guards.CommitFence(gc.fencingTok)
 	}
-}
-
-func parseLeaseHeader(raw string) (lease.Lease, error) {
-	var l lease.Lease
-	if strings.HasPrefix(raw, "{") {
-		if err := json.Unmarshal([]byte(raw), &l); err != nil {
-			return lease.Lease{}, err
-		}
-		return l, nil
+	if failedCleanly {
+		s.guards.AbortFence(gc.fencingTok)
 	}
-	decoded, err := base64.StdEncoding.DecodeString(raw)
-	if err != nil {
-		decoded, err = base64.RawURLEncoding.DecodeString(raw)
-		if err != nil {
-			return lease.Lease{}, err
-		}
-	}
-	if err := json.Unmarshal(decoded, &l); err != nil {
-		return lease.Lease{}, err
-	}
-	return l, nil
-}
-
-func extractNumericAmount(params map[string]any) float64 {
-	if params == nil {
-		return 0
-	}
-	v, ok := params["amount"]
-	if !ok {
-		return 0
-	}
-	switch n := v.(type) {
-	case float64:
-		return n
-	case int:
-		return float64(n)
-	case int64:
-		return float64(n)
-	case json.Number:
-		f, _ := n.Float64()
-		return f
-	case string:
-		f, _ := strconv.ParseFloat(n, 64)
-		return f
-	default:
-		return 0
-	}
+	// On UNCERTAIN (succeeded=false, failedCleanly=false), keep the fencing lock held
+	// until TTL/reconciliation so concurrent conflicting writes cannot slip through.
+	return nil
 }
 
 // --- Additional Control Plane Endpoints for v0.6 Primitives ---
@@ -244,6 +177,15 @@ func (s *Server) handleLeaseIssue(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.requireRole(w, r, RoleOperator); !ok {
 		return
 	}
+	body, err := readBodyStrict(w, r, 64*1024)
+	if err != nil {
+		if errors.Is(err, errBodyTooLarge) {
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
 	var req struct {
 		ParentLease    *lease.Lease `json:"parent_lease,omitempty"`
 		AllowedActions []string     `json:"allowed_actions"`
@@ -252,7 +194,7 @@ func (s *Server) handleLeaseIssue(w http.ResponseWriter, r *http.Request) {
 		MaxAmount      float64      `json:"max_amount"`
 		TTLSeconds     int          `json:"ttl_seconds"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := json.Unmarshal(body, &req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid JSON"})
 		return
 	}
@@ -267,10 +209,7 @@ func (s *Server) handleLeaseIssue(w http.ResponseWriter, r *http.Request) {
 		MaxAmount:      req.MaxAmount,
 		ExpiresAt:      time.Now().UTC().Add(ttl).Format(time.RFC3339Nano),
 	}
-	var (
-		issued *lease.Lease
-		err    error
-	)
+	var issued *lease.Lease
 	if req.ParentLease != nil {
 		issued, err = s.leases.Attenuate(req.ParentLease, spec)
 	} else {
@@ -288,7 +227,10 @@ func (s *Server) handleLeaseRevoke(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.PathValue("id")
-	s.leases.Revoke(id)
+	if err := s.leases.Revoke(id); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"revoked": id})
 }
 
@@ -296,10 +238,19 @@ func (s *Server) handleEpochStart(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.requireRole(w, r, RoleOperator); !ok {
 		return
 	}
+	body, err := readBodyStrict(w, r, 64*1024)
+	if err != nil {
+		if errors.Is(err, errBodyTooLarge) {
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
 	var req struct {
 		SessionID string `json:"session_id"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := json.Unmarshal(body, &req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid JSON"})
 		return
 	}
@@ -311,8 +262,75 @@ func (s *Server) handleEpochStart(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, st)
 }
 
+func (s *Server) handleEpochAdvance(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.requireRole(w, r, RoleOperator); !ok {
+		return
+	}
+	body, err := readBodyStrict(w, r, 64*1024)
+	if err != nil {
+		if errors.Is(err, errBodyTooLarge) {
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	var req struct {
+		SessionID string `json:"session_id"`
+	}
+	if err := json.Unmarshal(body, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid JSON"})
+		return
+	}
+	cp, err := s.epochs.Advance(req.SessionID)
+	if err != nil {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, cp)
+}
+
+func (s *Server) handleEpochRecordApproval(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.requireRole(w, r, RoleOperator); !ok {
+		return
+	}
+	body, err := readBodyStrict(w, r, 64*1024)
+	if err != nil {
+		if errors.Is(err, errBodyTooLarge) {
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	var req struct {
+		SessionID  string `json:"session_id"`
+		ApprovalID string `json:"approval_id"`
+		Epoch      uint64 `json:"epoch"`
+		BranchID   string `json:"branch_id"`
+	}
+	if err := json.Unmarshal(body, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid JSON"})
+		return
+	}
+	if err := s.epochs.RecordApproval(req.SessionID, req.ApprovalID, req.Epoch, req.BranchID); err != nil {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"recorded": req.ApprovalID})
+}
+
 func (s *Server) handleEpochRollback(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.requireRole(w, r, RoleOperator); !ok {
+		return
+	}
+	body, err := readBodyStrict(w, r, 64*1024)
+	if err != nil {
+		if errors.Is(err, errBodyTooLarge) {
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	}
 	var req struct {
@@ -320,7 +338,7 @@ func (s *Server) handleEpochRollback(w http.ResponseWriter, r *http.Request) {
 		ToEpoch   uint64 `json:"to_epoch"`
 		NewBranch string `json:"new_branch"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := json.Unmarshal(body, &req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid JSON"})
 		return
 	}

@@ -19,7 +19,10 @@ import (
 
 const DBFilename = "seigo.db"
 
-var ErrNotFound = errors.New("run not found")
+var (
+	ErrNotFound  = errors.New("run not found")
+	ErrLeaseLost = errors.New("dispatch lease lost or run already transitioned")
+)
 
 // RunRecord represents a persisted durable Run in SQLite.
 type RunRecord struct {
@@ -184,7 +187,9 @@ CREATE INDEX IF NOT EXISTS idx_events_run_seq ON events(run_id, seq ASC);
 	}
 	for _, m := range migrations {
 		var exists int
-		_ = db.QueryRow(`SELECT COUNT(*) FROM schema_migrations WHERE version = ?`, m.version).Scan(&exists)
+		if err := db.QueryRow(`SELECT COUNT(*) FROM schema_migrations WHERE version = ?`, m.version).Scan(&exists); err != nil {
+			return fmt.Errorf("sqlite migration check v%d: %w", m.version, err)
+		}
 		if exists > 0 {
 			continue
 		}
@@ -196,7 +201,9 @@ CREATE INDEX IF NOT EXISTS idx_events_run_seq ON events(run_id, seq ASC);
 				}
 			}
 		}
-		_, _ = db.Exec(`INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)`, m.version, time.Now().UTC().Format(time.RFC3339Nano))
+		if _, err := db.Exec(`INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)`, m.version, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
+			return fmt.Errorf("sqlite record migration v%d: %w", m.version, err)
+		}
 	}
 	return nil
 }
@@ -370,12 +377,13 @@ func (s *Store) ClaimDispatchLease(ctx context.Context, runID, fromState, ownerI
 		res, err := conn.ExecContext(ctx, `
 UPDATE runs
 SET state = 'DISPATCHED',
+    dispatch_pid = ?,
     dispatch_owner = ?,
     dispatch_generation = dispatch_generation + 1,
     lease_expires_at = ?,
     updated_at = ?
 WHERE id = ? AND state = ?`,
-			ownerID, leaseExpiresAt, updatedAt, runID, fromState,
+			os.Getpid(), ownerID, leaseExpiresAt, updatedAt, runID, fromState,
 		)
 		if err != nil {
 			return err
@@ -486,6 +494,46 @@ ON CONFLICT(namespace, key) DO UPDATE SET value_json = excluded.value_json, upda
 			namespace, key, string(nextBytes), time.Now().UTC().Format(time.RFC3339Nano),
 		)
 		return err
+	})
+}
+
+// CompleteDispatchedRun conditionally updates a DISPATCHED run ONLY if it is still
+// owned by (ownerID, generation) in state DISPATCHED. Returns ErrLeaseLost if the
+// lease expired and another worker/recovery already transitioned the run (e.g. to UNCERTAIN).
+func (s *Store) CompleteDispatchedRun(ctx context.Context, ownerID string, generation int64, r RunRecord) error {
+	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		res, err := conn.ExecContext(ctx, `
+UPDATE runs SET
+	state = ?,
+	dispatch_pid = ?,
+	dispatch_owner = '',
+	lease_expires_at = '',
+	command_rendered = ?,
+	exit_code = ?,
+	target_output = ?,
+	verify_output = ?,
+	error_summary = ?,
+	reconciliation_disposition = ?,
+	reconciliation_reason = ?,
+	reconciliation_actor = ?,
+	reconciled_at = ?,
+	updated_at = ?
+WHERE id = ? AND state = 'DISPATCHED' AND dispatch_owner = ? AND dispatch_generation = ?`,
+			r.State, r.DispatchPID, r.CommandRendered, r.ExitCode, r.TargetOutput, r.VerifyOutput, r.ErrorSummary,
+			r.ReconciliationDisposition, r.ReconciliationReason, r.ReconciliationActor, r.ReconciledAt,
+			r.UpdatedAt, r.ID, ownerID, generation,
+		)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return ErrLeaseLost
+		}
+		return nil
 	})
 }
 
@@ -674,23 +722,35 @@ func (s *Store) AutoReconcile(ctx context.Context, id *proof.Identity, r RunReco
 	return claimed, err
 }
 
-// ClaimAbsentRetry atomically transitions an UNCERTAIN run back to DISPATCHED
-// for a single controlled retry after an authoritative probe confirms the prior
-// attempt did not land, recording the signed probe_confirmed_absent event in the
-// same transaction. Returns (false, nil) if retry_count >= maxRetries or the run
-// is no longer UNCERTAIN.
+// ClaimAbsentRetry delegates to ClaimAbsentRetryLease with a PID-scoped owner and default lease.
 func (s *Store) ClaimAbsentRetry(ctx context.Context, id *proof.Identity, runID string, dispatchPID int, updatedAt string, maxRetries int, probeEv proof.Event) (bool, error) {
-	var claimed bool
+	owner := fmt.Sprintf("pid-%d", dispatchPID)
+	leaseExp := time.Now().UTC().Add(60 * time.Second).Format(time.RFC3339Nano)
+	_, claimed, err := s.ClaimAbsentRetryLease(ctx, id, runID, owner, leaseExp, updatedAt, maxRetries, probeEv)
+	return claimed, err
+}
+
+// ClaimAbsentRetryLease atomically transitions an UNCERTAIN run back to DISPATCHED
+// for a single controlled retry with a fresh monotonic dispatch_generation and lease,
+// recording the signed probe_confirmed_absent event in the same transaction.
+func (s *Store) ClaimAbsentRetryLease(ctx context.Context, id *proof.Identity, runID, ownerID, leaseExpiresAt, updatedAt string, maxRetries int, probeEv proof.Event) (int64, bool, error) {
+	var (
+		gen     int64
+		claimed bool
+	)
 	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
 		result, err := conn.ExecContext(ctx, `
 UPDATE runs
 SET state = 'DISPATCHED',
     dispatch_pid = ?,
+    dispatch_owner = ?,
+    dispatch_generation = dispatch_generation + 1,
+    lease_expires_at = ?,
     retry_count = retry_count + 1,
     error_summary = '',
     updated_at = ?
 WHERE id = ? AND state = 'UNCERTAIN' AND retry_count < ?`,
-			dispatchPID, updatedAt, runID, maxRetries,
+			os.Getpid(), ownerID, leaseExpiresAt, updatedAt, runID, maxRetries,
 		)
 		if err != nil {
 			return err
@@ -703,13 +763,16 @@ WHERE id = ? AND state = 'UNCERTAIN' AND retry_count < ?`,
 			claimed = false
 			return nil
 		}
+		if err := conn.QueryRowContext(ctx, `SELECT dispatch_generation FROM runs WHERE id = ?`, runID).Scan(&gen); err != nil {
+			return err
+		}
 		if _, err := appendEvent(ctx, conn, id, probeEv); err != nil {
 			return err
 		}
 		claimed = true
 		return nil
 	})
-	return claimed, err
+	return gen, claimed, err
 }
 
 func appendEvent(ctx context.Context, conn *sql.Conn, id *proof.Identity, ev proof.Event) (proof.Event, error) {
@@ -806,13 +869,11 @@ LIMIT ?`, afterID, limit)
 			); err != nil {
 				return err
 			}
-			if detailsJSON != "" && detailsJSON != "{}" && detailsJSON != "null" {
-				var d map[string]any
-				if err := json.Unmarshal([]byte(detailsJSON), &d); err != nil {
-					return err
-				}
-				se.Event.Details = d
+			d, err := decodeEventDetails(detailsJSON)
+			if err != nil {
+				return err
 			}
+			se.Event.Details = d
 			out = append(out, se)
 		}
 		return rows.Err()

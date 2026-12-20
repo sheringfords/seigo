@@ -12,8 +12,10 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 )
@@ -151,10 +153,35 @@ func LoadOrCreateIdentity(stateDir string) (*Identity, bool, error) {
 	}
 	pubPEM := pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: pubDER})
 
-	f, err := os.OpenFile(privPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	tmp, err := os.CreateTemp(stateDir, ".signing-key-*.tmp")
 	if err != nil {
+		return nil, false, fmt.Errorf("create temp signing key: %w", err)
+	}
+	tmpPath := tmp.Name()
+	cleanupTmp := func() { _ = os.Remove(tmpPath) }
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		cleanupTmp()
+		return nil, false, fmt.Errorf("chmod temp key: %w", err)
+	}
+	if _, err := tmp.Write(privPEM); err != nil {
+		_ = tmp.Close()
+		cleanupTmp()
+		return nil, false, fmt.Errorf("write temp key: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		cleanupTmp()
+		return nil, false, fmt.Errorf("sync temp key: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		cleanupTmp()
+		return nil, false, fmt.Errorf("close temp key: %w", err)
+	}
+	if err := os.Link(tmpPath, privPath); err != nil {
+		cleanupTmp()
 		if errors.Is(err, os.ErrExist) {
-			// Another process won the atomic creation race; load the winner's key.
+			// Another process won the atomic link race; its key file is already complete.
 			data, rErr := os.ReadFile(privPath)
 			if rErr != nil {
 				return nil, false, fmt.Errorf("read winning %s: %w", privPath, rErr)
@@ -165,20 +192,9 @@ func LoadOrCreateIdentity(stateDir string) (*Identity, bool, error) {
 			}
 			return id, false, nil
 		}
-		return nil, false, fmt.Errorf("create %s: %w", privPath, err)
+		return nil, false, fmt.Errorf("link %s: %w", privPath, err)
 	}
-	if _, err := f.Write(privPEM); err != nil {
-		_ = f.Close()
-		_ = os.Remove(privPath)
-		return nil, false, fmt.Errorf("write %s: %w", privPath, err)
-	}
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		return nil, false, fmt.Errorf("sync %s: %w", privPath, err)
-	}
-	if err := f.Close(); err != nil {
-		return nil, false, fmt.Errorf("close %s: %w", privPath, err)
-	}
+	cleanupTmp()
 	if err := os.WriteFile(pubPath, pubPEM, 0o644); err != nil {
 		return nil, false, fmt.Errorf("write %s: %w", pubPath, err)
 	}
@@ -352,8 +368,52 @@ func isSecretKey(k string) bool {
 		strings.Contains(lower, "bearer")
 }
 
+var (
+	urlTokenRe    = regexp.MustCompile(`https?://[^\s"'<>)]+`)
+	queryParamRe  = regexp.MustCompile(`(?i)([?&](?:[^=&\s]*(?:secret|token|password|passwd|api_key|apikey|private_key|auth|credential|key|sig|signature)[^=&\s]*)=)([^&\s"'<>)]*)`)
+	bearerTokenRe = regexp.MustCompile(`(?i)(Bearer\s+)([A-Za-z0-9._\-~+/]+=*)`)
+)
+
+// RedactTextSecrets redacts secret-bearing query parameters in URLs (including
+// relative paths with query strings) and Bearer tokens in free-form strings.
+func RedactTextSecrets(s string) string {
+	if s == "" {
+		return s
+	}
+	out := urlTokenRe.ReplaceAllStringFunc(s, func(raw string) string {
+		u, err := url.Parse(raw)
+		if err != nil {
+			return queryParamRe.ReplaceAllString(raw, "${1}[REDACTED]")
+		}
+		changed := false
+		if u.User != nil {
+			u.User = url.UserPassword("[REDACTED]", "[REDACTED]")
+			changed = true
+		}
+		if u.RawQuery != "" {
+			q := u.Query()
+			for k := range q {
+				if isSecretKey(k) || strings.EqualFold(k, "key") || strings.EqualFold(k, "sig") || strings.EqualFold(k, "signature") {
+					q.Set(k, "[REDACTED]")
+					changed = true
+				}
+			}
+			if changed {
+				u.RawQuery = q.Encode()
+			}
+		}
+		if changed {
+			return u.String()
+		}
+		return raw
+	})
+	out = queryParamRe.ReplaceAllString(out, "${1}[REDACTED]")
+	out = bearerTokenRe.ReplaceAllString(out, "${1}[REDACTED]")
+	return out
+}
+
 // RedactAny recursively redacts secret-like keys across nested maps, slices,
-// and JSON-encoded string values.
+// JSON-encoded string values, and URL query strings.
 func RedactAny(v any) any {
 	switch val := v.(type) {
 	case map[string]any:
@@ -388,7 +448,7 @@ func RedactAny(v any) any {
 				}
 			}
 		}
-		return val
+		return RedactTextSecrets(val)
 	default:
 		return v
 	}
@@ -543,8 +603,8 @@ func VerifyBundle(b Bundle) (*VerifyResult, error) {
 	}, nil
 }
 
-// VerifyBundleWithKeys verifies a Proof Bundle whose events may have been signed
-// by multiple trusted Ed25519 keys (e.g., distributed PostgreSQL swarm workers).
+// VerifyBundleWithKeys verifies a Proof Bundle strictly against caller-supplied
+// trusted Ed25519 public keys (never self-trusting the bundle's embedded public key).
 func VerifyBundleWithKeys(b Bundle, trustedKeys map[string]ed25519.PublicKey) (*VerifyResult, error) {
 	if b.SchemaVersion != SchemaVersion {
 		return nil, fmt.Errorf("unsupported proof schema_version %q (expected %q)", b.SchemaVersion, SchemaVersion)
@@ -552,14 +612,12 @@ func VerifyBundleWithKeys(b Bundle, trustedKeys map[string]ed25519.PublicKey) (*
 	if len(b.Events) == 0 {
 		return nil, errors.New("proof bundle contains zero events")
 	}
-	keys := make(map[string]ed25519.PublicKey, len(trustedKeys)+1)
+	if len(trustedKeys) == 0 {
+		return nil, errors.New("trustedKeys must be non-empty")
+	}
+	keys := make(map[string]ed25519.PublicKey, len(trustedKeys))
 	for k, v := range trustedKeys {
 		keys[k] = v
-	}
-	if b.PublicKeyPEM != "" {
-		if pub, err := ParsePublicKeyPEM(b.PublicKeyPEM); err == nil {
-			keys[KeyIDFor(pub)] = pub
-		}
 	}
 	prevHash := ""
 	for i, ev := range b.Events {

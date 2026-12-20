@@ -54,7 +54,7 @@ func TestPhase4_C2_ProductionDispatchGuards(t *testing.T) {
 		WorkDir:  stateDir,
 		StateDir: stateDir,
 		Auth: AuthConfig{
-			AgentTokens:    map[string]string{"agent-tok": "agent-a"},
+			AgentTokens:    map[string]string{"agent-tok": "healthy-agent", "rogue-tok": "rogue-agent"},
 			OperatorTokens: map[string]string{"op-tok": "ops-1"},
 		},
 	})
@@ -87,9 +87,7 @@ func TestPhase4_C2_ProductionDispatchGuards(t *testing.T) {
 		t.Fatalf("quarantine status = %d, want 200", qResp.StatusCode)
 	}
 
-	blocked := doReq(http.MethodPost, "/proxy/api/orders", "agent-tok", map[string]string{
-		"X-Seigo-Agent-Id": "rogue-agent",
-	}, `{"order":"ord-1"}`)
+	blocked := doReq(http.MethodPost, "/proxy/api/orders", "rogue-tok", nil, `{"order":"ord-1"}`)
 	_ = blocked.Body.Close()
 	if blocked.StatusCode != http.StatusForbidden {
 		t.Fatalf("quarantined REST call status = %d, want 403", blocked.StatusCode)
@@ -252,9 +250,7 @@ func TestPhase4_C2_ProductionDispatchGuards(t *testing.T) {
 	}
 
 	// 5. HTTP MCP also enforces Airlock quarantine.
-	mcpBlocked := doReq(http.MethodPost, "/mcp/mcp", "agent-tok", map[string]string{
-		"X-Seigo-Agent-Id": "rogue-agent",
-	}, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"deploy","arguments":{"env":"prod"}}}`)
+	mcpBlocked := doReq(http.MethodPost, "/mcp/mcp", "rogue-tok", nil, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"deploy","arguments":{"env":"prod"}}}`)
 	_ = mcpBlocked.Body.Close()
 	if mcpBlocked.StatusCode != http.StatusForbidden {
 		t.Fatalf("quarantined MCP call status = %d, want 403", mcpBlocked.StatusCode)

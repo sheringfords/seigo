@@ -316,12 +316,12 @@ func (m *Manager) AuthorizeAndConsume(l *Lease, action, resourceKey string, amou
 }
 
 // Revoke durably revokes leaseID (and transitively invalidates all descendants).
-func (m *Manager) Revoke(leaseID string) {
+func (m *Manager) Revoke(leaseID string) error {
 	lid := strings.TrimSpace(leaseID)
 	if lid == "" {
-		return
+		return errors.New("lease_id is required")
 	}
-	_ = m.withRegistry(func(reg *leaseRegistry) error {
+	return m.withRegistry(func(reg *leaseRegistry) error {
 		rec, ok := reg.Records[lid]
 		if !ok {
 			reg.Records[lid] = &leaseRecord{Lease: Lease{ID: lid}, Revoked: true}

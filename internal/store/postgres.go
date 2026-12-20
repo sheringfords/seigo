@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -124,7 +125,10 @@ func OpenPostgres(ctx context.Context, dsn string) (*PostgresStore, error) {
 				return nil, fmt.Errorf("postgres migration v%d: %w", m.version, err)
 			}
 		}
-		_, _ = pool.Exec(ctx, `INSERT INTO schema_migrations(version, applied_at) VALUES ($1, $2) ON CONFLICT DO NOTHING`, m.version, time.Now().UTC().Format(time.RFC3339Nano))
+		if _, err := pool.Exec(ctx, `INSERT INTO schema_migrations(version, applied_at) VALUES ($1, $2) ON CONFLICT DO NOTHING`, m.version, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
+			pool.Close()
+			return nil, fmt.Errorf("postgres record migration v%d: %w", m.version, err)
+		}
 	}
 	return &PostgresStore{pool: pool}, nil
 }
@@ -308,6 +312,37 @@ ON CONFLICT (namespace, key) DO UPDATE SET value_json = EXCLUDED.value_json, upd
 		return err
 	}
 	return tx.Commit(ctx)
+}
+
+func (p *PostgresStore) CompleteDispatchedRun(ctx context.Context, ownerID string, generation int64, r RunRecord) error {
+	tag, err := p.pool.Exec(ctx, `
+UPDATE runs SET
+	state = $1,
+	dispatch_pid = $2,
+	dispatch_owner = '',
+	lease_expires_at = '',
+	command_rendered = $3,
+	exit_code = $4,
+	target_output = $5,
+	verify_output = $6,
+	error_summary = $7,
+	reconciliation_disposition = $8,
+	reconciliation_reason = $9,
+	reconciliation_actor = $10,
+	reconciled_at = $11,
+	updated_at = $12
+WHERE id = $13 AND state = 'DISPATCHED' AND dispatch_owner = $14 AND dispatch_generation = $15`,
+		r.State, r.DispatchPID, r.CommandRendered, r.ExitCode, r.TargetOutput, r.VerifyOutput, r.ErrorSummary,
+		r.ReconciliationDisposition, r.ReconciliationReason, r.ReconciliationActor, r.ReconciledAt,
+		r.UpdatedAt, r.ID, ownerID, generation,
+	)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrLeaseLost
+	}
+	return nil
 }
 
 func (p *PostgresStore) UpdateRun(ctx context.Context, r RunRecord) error {
@@ -508,35 +543,47 @@ WHERE id = $6 AND state = 'UNCERTAIN'`,
 }
 
 func (p *PostgresStore) ClaimAbsentRetry(ctx context.Context, id *proof.Identity, runID string, dispatchPID int, updatedAt string, maxRetries int, probeEv proof.Event) (bool, error) {
+	owner := fmt.Sprintf("pid-%d", dispatchPID)
+	leaseExp := time.Now().UTC().Add(60 * time.Second).Format(time.RFC3339Nano)
+	_, claimed, err := p.ClaimAbsentRetryLease(ctx, id, runID, owner, leaseExp, updatedAt, maxRetries, probeEv)
+	return claimed, err
+}
+
+func (p *PostgresStore) ClaimAbsentRetryLease(ctx context.Context, id *proof.Identity, runID, ownerID, leaseExpiresAt, updatedAt string, maxRetries int, probeEv proof.Event) (int64, bool, error) {
 	tx, err := p.pool.Begin(ctx)
 	if err != nil {
-		return false, err
+		return 0, false, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	tag, err := tx.Exec(ctx, `
+	var gen int64
+	err = tx.QueryRow(ctx, `
 UPDATE runs
 SET state = 'DISPATCHED',
     dispatch_pid = $1,
+    dispatch_owner = $2,
+    dispatch_generation = dispatch_generation + 1,
+    lease_expires_at = $3,
     retry_count = retry_count + 1,
     error_summary = '',
-    updated_at = $2
-WHERE id = $3 AND state = 'UNCERTAIN' AND retry_count < $4`,
-		dispatchPID, updatedAt, runID, maxRetries,
-	)
-	if err != nil {
-		return false, err
+    updated_at = $4
+WHERE id = $5 AND state = 'UNCERTAIN' AND retry_count < $6
+RETURNING dispatch_generation`,
+		os.Getpid(), ownerID, leaseExpiresAt, updatedAt, runID, maxRetries,
+	).Scan(&gen)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, false, nil
 	}
-	if tag.RowsAffected() != 1 {
-		return false, nil
+	if err != nil {
+		return 0, false, err
 	}
 	if _, err := pgAppendEvent(ctx, tx, id, probeEv); err != nil {
-		return false, err
+		return 0, false, err
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return false, err
+		return 0, false, err
 	}
-	return true, nil
+	return gen, true, nil
 }
 
 func pgAppendEvent(ctx context.Context, tx pgx.Tx, id *proof.Identity, ev proof.Event) (proof.Event, error) {
@@ -602,13 +649,11 @@ FROM events WHERE run_id = $1 ORDER BY seq ASC`, runID)
 		); err != nil {
 			return nil, err
 		}
-		if detailsJSON != "" && detailsJSON != "{}" && detailsJSON != "null" {
-			var d map[string]any
-			if err := json.Unmarshal([]byte(detailsJSON), &d); err != nil {
-				return nil, err
-			}
-			ev.Details = d
+		d, err := decodeEventDetails(detailsJSON)
+		if err != nil {
+			return nil, err
 		}
+		ev.Details = d
 		events = append(events, ev)
 	}
 	return events, rows.Err()

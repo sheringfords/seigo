@@ -8,6 +8,20 @@ on:
 jobs:
   verify:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: seigo_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -15,13 +29,18 @@ jobs:
           go-version-file: go.mod
       - name: Vet
         run: go vet ./...
-      - name: Test with race detector
+      - name: Test with race detector (SQLite + unit + sim)
         run: go test -race -count=1 ./...
-      - name: Deterministic 1,000-schedule simulation
+      - name: PostgreSQL Backend Contract Tests
+        env:
+          SEIGO_TEST_PG_DSN: postgres://postgres:postgres@127.0.0.1:5432/seigo_test?sslmode=disable
+        run: go test -race -count=1 -v ./internal/store/...
+      - name: Deterministic 5,000-schedule simulation
         run: make sim
       - name: Build static binary & stress tests
         run: |
           make build
           python3 examples/stress.py
           python3 examples/swarm_mcp_test.py
+          python3 examples/sdk_e2e_test.py
           sh -n scripts/install.sh

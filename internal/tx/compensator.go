@@ -11,8 +11,15 @@ import (
 
 // EngineCompensator returns a CompensateFunc that executes each step's inverse
 // CompensateAction through Seigo's durable Engine with a deterministic operation key.
-// Unconfigured actions, failed executions, or uncertain outcomes fail closed.
+// By default it requires independent verification (verify_cmd or reconcile driver)
+// so unverified REPORTED_SUCCESS is not blindly certified as compensated.
 func EngineCompensator(eng *engine.Engine, txID string) CompensateFunc {
+	return EngineCompensatorWithOptions(eng, txID, false)
+}
+
+// EngineCompensatorWithOptions allows opting in to allowUnverified=true when an
+// operator explicitly accepts REPORTED_SUCCESS without verify_cmd/reconcile.
+func EngineCompensatorWithOptions(eng *engine.Engine, txID string, allowUnverified bool) CompensateFunc {
 	return func(ctx context.Context, step Step) error {
 		if eng == nil {
 			return errors.New("compensation engine is nil")
@@ -24,8 +31,12 @@ func EngineCompensator(eng *engine.Engine, txID string) CompensateFunc {
 		if eng.Config == nil {
 			return fmt.Errorf("compensation action %q not configured (no seigo.yaml loaded)", actionName)
 		}
-		if _, exists := eng.Config.Actions[actionName]; !exists {
+		act, exists := eng.Config.Actions[actionName]
+		if !exists {
 			return fmt.Errorf("compensation action %q is not configured in seigo.yaml", actionName)
+		}
+		if !allowUnverified && strings.TrimSpace(act.VerifyCmd) == "" && act.Reconcile == nil {
+			return fmt.Errorf("%w: action %q has neither verify_cmd nor reconcile driver (pass allow_unverified to override)", ErrUnverifiedCompensation, actionName)
 		}
 
 		res, err := eng.Run(ctx, engine.RunRequest{
@@ -35,15 +46,26 @@ func EngineCompensator(eng *engine.Engine, txID string) CompensateFunc {
 			Actor:          "seigo-tx-compensator",
 		})
 		if err != nil {
+			if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+				return fmt.Errorf("%w: execute compensation %q for step %q: %v", ErrCompensationUncertain, actionName, step.ID, err)
+			}
 			return fmt.Errorf("execute compensation %q for step %q: %w", actionName, step.ID, err)
 		}
-		if res == nil || !res.Succeeded() {
-			state := "UNKNOWN"
-			if res != nil {
-				state = res.Run.State
-			}
-			return fmt.Errorf("compensation %q for step %q did not succeed (state=%s)", actionName, step.ID, state)
+		if res == nil {
+			return fmt.Errorf("%w: compensation %q for step %q returned nil result", ErrCompensationUncertain, actionName, step.ID)
 		}
-		return nil
+		switch res.Run.State {
+		case engine.StateUncertain, engine.StateDispatched, engine.StateAwaitingApproval:
+			return fmt.Errorf("%w: compensation %q for step %q ended in %s", ErrCompensationUncertain, actionName, step.ID, res.Run.State)
+		case engine.StateVerified, engine.StateReconciled:
+			return nil
+		case engine.StateReported:
+			if allowUnverified {
+				return nil
+			}
+			return fmt.Errorf("%w: compensation %q for step %q only reached REPORTED_SUCCESS (not VERIFIED/RECONCILED)", ErrUnverifiedCompensation, actionName, step.ID)
+		default:
+			return fmt.Errorf("compensation %q for step %q did not succeed (state=%s)", actionName, step.ID, res.Run.State)
+		}
 	}
 }

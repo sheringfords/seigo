@@ -5,7 +5,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"strings"
 
 	"github.com/sheringfords/seigo/internal/proof"
@@ -109,6 +111,9 @@ func decodeRaw(raw []byte) (any, error) {
 	var generic any
 	if err := dec.Decode(&generic); err != nil {
 		return nil, err
+	}
+	if _, trailingErr := dec.Token(); !errors.Is(trailingErr, io.EOF) {
+		return nil, errors.New("trailing data after JSON value")
 	}
 	if generic == nil {
 		return map[string]any{}, nil

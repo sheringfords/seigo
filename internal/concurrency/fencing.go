@@ -18,7 +18,10 @@ var (
 	ErrInvalidFence     = errors.New("invalid or expired fencing token")
 )
 
-const kvNamespace = "resource_locks"
+const (
+	kvNamespace = "resource_locks"
+	MaxLockTTL  = 5 * time.Minute
+)
 
 // FenceToken proves exclusive serializable ownership of a resource_key at a monotonic epoch.
 type FenceToken struct {
@@ -74,6 +77,8 @@ func (c *Controller) Acquire(resourceKey, holderRunID, agentID string, expectedV
 	}
 	if ttl <= 0 {
 		ttl = 30 * time.Second
+	} else if ttl > MaxLockTTL {
+		ttl = MaxLockTTL
 	}
 	now := c.now()
 

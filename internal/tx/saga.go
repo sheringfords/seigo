@@ -52,6 +52,9 @@ var (
 	ErrCycleDetected           = errors.New("dependency cycle detected in saga DAG")
 	ErrNilCompensateExecutor   = errors.New("compensation executor is required (refusing to sign unexecuted compensation)")
 	ErrMissingCompensateAction = errors.New("step has no registered compensate_action")
+	ErrCompensationUncertain   = errors.New("compensation outcome is uncertain")
+	ErrUnverifiedCompensation  = errors.New("compensation action lacks independent verification")
+	ErrCompensationInProgress  = errors.New("saga compensation is already in progress by another owner")
 )
 
 // Step represents one action node in a multi-step saga DAG.
@@ -71,14 +74,16 @@ type Step struct {
 
 // Saga is a durable multi-step transaction group with an Ed25519 hash-chained event log.
 type Saga struct {
-	TxID      string           `json:"tx_id"`
-	State     string           `json:"state"`
-	Steps     map[string]*Step `json:"steps"`
-	StepOrder []string         `json:"step_order"`
-	CommitSeq int              `json:"commit_seq"`
-	Events    []proof.Event    `json:"events"`
-	CreatedAt string           `json:"created_at"`
-	UpdatedAt string           `json:"updated_at"`
+	TxID               string           `json:"tx_id"`
+	State              string           `json:"state"`
+	Steps              map[string]*Step `json:"steps"`
+	StepOrder          []string         `json:"step_order"`
+	CommitSeq          int              `json:"commit_seq"`
+	CompOwner          string           `json:"comp_owner,omitempty"`
+	CompLeaseExpiresAt string           `json:"comp_lease_expires_at,omitempty"`
+	Events             []proof.Event    `json:"events"`
+	CreatedAt          string           `json:"created_at"`
+	UpdatedAt          string           `json:"updated_at"`
 }
 
 // CompensationReport summarizes a Dependency-Closed Compensation (DCC) execution.
@@ -292,12 +297,24 @@ func (c *Coordinator) AddStep(txID string, step Step) error {
 }
 
 // CommitStep marks a PENDING step COMMITTED after verifying all depends_on steps
-// are COMMITTED, preventing duplicate recommits, and validating runID when backed by store.Backend.
+// are COMMITTED, preventing duplicate recommits, and validating runID (existence,
+// committed/successful state, and matching action) when backed by store.Backend.
 func (c *Coordinator) CommitStep(txID, stepID, runID string) error {
+	var validatedRun *store.RunRecord
 	if c.be != nil && strings.TrimSpace(runID) != "" {
-		if _, err := c.be.GetRunByID(context.Background(), strings.TrimSpace(runID)); err != nil {
+		rec, err := c.be.GetRunByID(context.Background(), strings.TrimSpace(runID))
+		if err != nil {
 			return fmt.Errorf("validate run_id %q: %w", runID, err)
 		}
+		switch rec.State {
+		case "REPORTED_SUCCESS", "VERIFIED", "RECONCILED":
+			if rec.State == "RECONCILED" && rec.ReconciliationDisposition != "" && rec.ReconciliationDisposition != "succeeded" {
+				return fmt.Errorf("run_id %q reconciled with non-succeeded disposition %q", runID, rec.ReconciliationDisposition)
+			}
+		default:
+			return fmt.Errorf("run_id %q is in non-committed state %q", runID, rec.State)
+		}
+		validatedRun = rec
 	}
 	_, err := c.mutateSaga(txID, false, func(s *Saga) error {
 		if s.State != StateOpen {
@@ -306,6 +323,9 @@ func (c *Coordinator) CommitStep(txID, stepID, runID string) error {
 		st, ok := s.Steps[stepID]
 		if !ok {
 			return fmt.Errorf("%w: %s", ErrStepNotFound, stepID)
+		}
+		if validatedRun != nil && strings.TrimSpace(st.Action) != "" && validatedRun.ActionName != st.Action {
+			return fmt.Errorf("run_id %q action %q does not match step %q action %q", runID, validatedRun.ActionName, stepID, st.Action)
 		}
 		if st.State == StepCommitted {
 			return fmt.Errorf("%w: step %q in saga %s", ErrStepAlreadyCommitted, stepID, txID)
@@ -357,9 +377,19 @@ func (c *Coordinator) FailStepAndCompensate(ctx context.Context, txID, failedSte
 		return nil, ErrNilCompensateExecutor
 	}
 
+	compOwner := fmt.Sprintf("comp-%d-%d", os.Getpid(), time.Now().UTC().UnixNano())
 	var order []string
 	_, err := c.mutateSaga(txID, false, func(s *Saga) error {
-		if s.State != StateOpen && s.State != StateCompensating && s.State != StateCompensationUncertain {
+		switch s.State {
+		case StateOpen, StateCompensationUncertain, StateAborted:
+			// Allowed to start or resume compensation.
+		case StateCompensating:
+			if s.CompOwner != "" && s.CompLeaseExpiresAt != "" {
+				if exp, parseErr := time.Parse(time.RFC3339Nano, s.CompLeaseExpiresAt); parseErr == nil && time.Now().UTC().Before(exp) {
+					return fmt.Errorf("%w: %s held by %s", ErrCompensationInProgress, txID, s.CompOwner)
+				}
+			}
+		default:
 			return fmt.Errorf("%w: %s is %s", ErrTxClosed, txID, s.State)
 		}
 		var oErr error
@@ -379,6 +409,8 @@ func (c *Coordinator) FailStepAndCompensate(ctx context.Context, txID, failedSte
 			}
 		}
 		s.State = StateCompensating
+		s.CompOwner = compOwner
+		s.CompLeaseExpiresAt = time.Now().UTC().Add(defaultCompStepTimeout + 15*time.Second).Format(time.RFC3339Nano)
 		s.UpdatedAt = nowUTC()
 		return c.appendSigned(s, "saga_compensation_started", "seigo-tx",
 			fmt.Sprintf("Starting Dependency-Closed Compensation for %s (failed=%s: %s)", txID, failedStepID, reason),
@@ -398,19 +430,28 @@ func (c *Coordinator) FailStepAndCompensate(ctx context.Context, txID, failedSte
 	uncertain := false
 
 	for _, stepID := range order {
-		var stepSnapshot Step
+		var (
+			stepSnapshot Step
+			stepOrphans  int
+		)
 		// 1. Durably persist COMPENSATING + attempt ID BEFORE external execution (no lock held during execFn!).
 		_, err := c.mutateSaga(txID, false, func(s *Saga) error {
+			if s.CompOwner != compOwner {
+				return fmt.Errorf("%w: ownership lost on %s", ErrCompensationInProgress, txID)
+			}
 			st := s.Steps[stepID]
+			localOrphans := 0
 			for _, other := range s.Steps {
-				if (other.State == StepCommitted || other.State == StepCompensating || other.State == StepCompensationUncertain) &&
+				if (other.State == StepCommitted || other.State == StepCompensating || other.State == StepCompensationUncertain || other.State == StepCompensationFailed) &&
 					containsStr(other.DependsOn, st.ID) {
-					report.OrphanedDependents++
+					localOrphans++
 				}
 			}
+			stepOrphans = localOrphans
 			st.CompAttempt++
 			st.CompAttemptID = fmt.Sprintf("comp:%s:%s:%d", txID, st.ID, st.CompAttempt)
 			st.State = StepCompensating
+			s.CompLeaseExpiresAt = time.Now().UTC().Add(defaultCompStepTimeout + 15*time.Second).Format(time.RFC3339Nano)
 			s.UpdatedAt = nowUTC()
 			stepSnapshot = *st
 			return nil
@@ -418,6 +459,7 @@ func (c *Coordinator) FailStepAndCompensate(ctx context.Context, txID, failedSte
 		if err != nil {
 			return report, err
 		}
+		report.OrphanedDependents += stepOrphans
 
 		// 2. Execute inverse action OUTSIDE any mutex with bounded timeout.
 		stepCtx := ctx
@@ -433,11 +475,11 @@ func (c *Coordinator) FailStepAndCompensate(ctx context.Context, txID, failedSte
 		// 3. Durably persist post-execution outcome.
 		if compErr != nil {
 			allOK = false
-			isUncertain := errors.Is(compErr, context.DeadlineExceeded) || errors.Is(compErr, context.Canceled)
+			isUncertain := errors.Is(compErr, ErrCompensationUncertain) || errors.Is(compErr, context.DeadlineExceeded) || errors.Is(compErr, context.Canceled)
 			if isUncertain {
 				uncertain = true
 			}
-			_, _ = c.mutateSaga(txID, false, func(s *Saga) error {
+			if _, persistErr := c.mutateSaga(txID, false, func(s *Saga) error {
 				st := s.Steps[stepID]
 				if isUncertain {
 					st.State = StepCompensationUncertain
@@ -450,7 +492,9 @@ func (c *Coordinator) FailStepAndCompensate(ctx context.Context, txID, failedSte
 					fmt.Sprintf("Compensation %s for step %s: %v", st.State, st.ID, compErr),
 					map[string]any{"step_id": st.ID, "attempt_id": st.CompAttemptID, "compensate_action": st.CompensateAction, "error": compErr.Error()},
 				)
-			})
+			}); persistErr != nil {
+				return report, fmt.Errorf("persist compensation failure for step %s: %w", stepID, persistErr)
+			}
 			// Halt upstream compensation so dependent state is never orphaned!
 			break
 		}
@@ -471,6 +515,8 @@ func (c *Coordinator) FailStepAndCompensate(ctx context.Context, txID, failedSte
 	}
 
 	finalSaga, err := c.mutateSaga(txID, false, func(s *Saga) error {
+		s.CompOwner = ""
+		s.CompLeaseExpiresAt = ""
 		switch {
 		case allOK:
 			s.State = StateCompensated
@@ -586,7 +632,7 @@ func (c *Coordinator) VerifyProof(txID string) (*proof.VerifyResult, error) {
 func reverseTopoCommitted(s *Saga) ([]string, error) {
 	committed := make(map[string]*Step)
 	for id, st := range s.Steps {
-		if st.State == StepCommitted || st.State == StepCompensating || st.State == StepCompensationUncertain {
+		if st.State == StepCommitted || st.State == StepCompensating || st.State == StepCompensationUncertain || st.State == StepCompensationFailed {
 			committed[id] = st
 		}
 	}

@@ -1,0 +1,364 @@
+package guard
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/sheringfords/seigo/internal/airlock"
+	"github.com/sheringfords/seigo/internal/concurrency"
+	"github.com/sheringfords/seigo/internal/config"
+	"github.com/sheringfords/seigo/internal/epoch"
+	"github.com/sheringfords/seigo/internal/lease"
+	"github.com/sheringfords/seigo/internal/policy"
+	"github.com/sheringfords/seigo/internal/proof"
+	"github.com/sheringfords/seigo/internal/store"
+)
+
+var (
+	ErrQuarantined       = errors.New("quarantined")
+	ErrEpochRejected     = errors.New("stale_epoch_replay")
+	ErrLeaseDenied       = errors.New("lease_denied")
+	ErrResourceConflict  = errors.New("resource_conflict")
+	ErrInvalidGuardInput = errors.New("invalid_guard_input")
+)
+
+// Request carries the transport-agnostic v0.6 guard metadata for a single execution.
+type Request struct {
+	AgentID         string
+	ParentRunID     string
+	TxID            string
+	SessionID       string
+	Epoch           uint64
+	BranchID        string
+	ApprovalID      string
+	RawLease        string
+	ResourceKey     string
+	ExpectedVersion uint64
+	LockTTL         time.Duration
+	ActionName      string
+	DefaultResource string
+	OwnerID         string
+}
+
+// Kernel is the shared execution guard kernel invoked by CLI (engine), stdio MCP (proxy),
+// and HTTP/HTTP-MCP (server) so all three transports enforce identical safety semantics.
+type Kernel struct {
+	Airlock     *airlock.Airlock
+	Concurrency *concurrency.Controller
+	Leases      *lease.Manager
+	Epochs      *epoch.Tracker
+}
+
+// New constructs a durable Kernel backed by store.Backend (SQLite WAL or PostgreSQL).
+func New(be store.Backend, id *proof.Identity) *Kernel {
+	if be != nil {
+		return &Kernel{
+			Airlock:     airlock.NewWithBackend(be),
+			Concurrency: concurrency.NewControllerWithBackend(be),
+			Leases:      lease.NewManagerWithBackend(id, be),
+			Epochs:      epoch.NewTrackerWithBackend(be),
+		}
+	}
+	al, _ := airlock.New("")
+	return &Kernel{
+		Airlock:     al,
+		Concurrency: concurrency.NewController(),
+		Leases:      lease.NewManager(id),
+		Epochs:      epoch.NewTracker(),
+	}
+}
+
+// MergePolicy combines global and per-target/per-action GuardPolicy (OR for booleans,
+// local override for AmountField).
+func MergePolicy(global, local *config.GuardPolicy) config.GuardPolicy {
+	var out config.GuardPolicy
+	if global != nil {
+		out = *global
+	}
+	if local != nil {
+		out.RequireLease = out.RequireLease || local.RequireLease
+		out.RequireEpoch = out.RequireEpoch || local.RequireEpoch
+		out.RequireFencing = out.RequireFencing || local.RequireFencing
+		if strings.TrimSpace(local.AmountField) != "" {
+			out.AmountField = strings.TrimSpace(local.AmountField)
+		}
+	}
+	if out.AmountField == "" {
+		out.AmountField = "amount"
+	}
+	return out
+}
+
+// CheckIdentityAndEpoch enforces Airlock quarantine and Checkpoint Epoch continuity
+// BEFORE creating or replaying any run.
+func (k *Kernel) CheckIdentityAndEpoch(req Request, gp config.GuardPolicy) error {
+	if err := k.Airlock.CheckAllowed(req.AgentID, req.ParentRunID, req.TxID); err != nil {
+		return fmt.Errorf("%w: %v", ErrQuarantined, err)
+	}
+	if req.SessionID == "" {
+		if gp.RequireEpoch {
+			return fmt.Errorf("%w: checkpoint epoch required by policy (missing session_id/epoch)", ErrEpochRejected)
+		}
+		return nil
+	}
+	if req.Epoch == 0 {
+		return fmt.Errorf("%w: epoch must be a positive integer when session_id is set", ErrInvalidGuardInput)
+	}
+	if err := k.Epochs.ValidateCall(req.SessionID, req.Epoch, req.BranchID, req.ApprovalID); err != nil {
+		return fmt.Errorf("%w: %v", ErrEpochRejected, err)
+	}
+	return nil
+}
+
+// CheckExecutionAndAcquire enforces Capability Leases and Resource-Keyed Concurrency
+// Fencing immediately before external dispatch.
+func (k *Kernel) CheckExecutionAndAcquire(req Request, gp config.GuardPolicy, params map[string]any) (*concurrency.FenceToken, error) {
+	// 1. Monotonic Capability Leases.
+	rawLease := strings.TrimSpace(req.RawLease)
+	if rawLease == "" {
+		if gp.RequireLease {
+			return nil, fmt.Errorf("%w: capability lease required by policy", ErrLeaseDenied)
+		}
+	} else {
+		l, err := ParseLease(rawLease)
+		if err != nil {
+			return nil, fmt.Errorf("%w: invalid lease: %v", ErrLeaseDenied, err)
+		}
+		resForLease := req.ResourceKey
+		if resForLease == "" {
+			resForLease = req.DefaultResource
+		}
+		amountField := gp.AmountField
+		if amountField == "" {
+			amountField = "amount"
+		}
+		amount, err := ExtractAmountStrict(params, amountField)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrLeaseDenied, err)
+		}
+		if err := k.Leases.AuthorizeAndConsume(&l, req.ActionName, resForLease, amount); err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrLeaseDenied, err)
+		}
+	}
+
+	// 2. Resource-Keyed Concurrency Control (Fencing).
+	rk := strings.TrimSpace(req.ResourceKey)
+	if rk == "" {
+		if gp.RequireFencing {
+			return nil, fmt.Errorf("%w: resource_key fencing required by policy", ErrResourceConflict)
+		}
+		return nil, nil
+	}
+	ttl := req.LockTTL
+	if ttl <= 0 {
+		ttl = 30 * time.Second
+	}
+	if ttl > concurrency.MaxLockTTL {
+		ttl = concurrency.MaxLockTTL
+	}
+	holderRun := randomID("fence_")
+	agent := req.AgentID
+	if agent == "" {
+		agent = req.OwnerID
+	}
+	tok, err := k.Concurrency.Acquire(rk, holderRun, agent, req.ExpectedVersion, ttl)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrResourceConflict, err)
+	}
+	return &tok, nil
+}
+
+// RecordProvenance persists the provenance DAG edge in Airlock.
+func (k *Kernel) RecordProvenance(runID string, req Request) error {
+	if req.AgentID == "" && req.ParentRunID == "" && req.TxID == "" {
+		return nil
+	}
+	return k.Airlock.RecordProvenance(runID, req.AgentID, req.ParentRunID, req.TxID)
+}
+
+// CommitFence commits an acquired fencing token and propagates any persistence/expiry error.
+func (k *Kernel) CommitFence(tok *concurrency.FenceToken) error {
+	if tok == nil {
+		return nil
+	}
+	_, err := k.Concurrency.Commit(*tok)
+	return err
+}
+
+// AbortFence releases an acquired fencing token on clean failure.
+func (k *Kernel) AbortFence(tok *concurrency.FenceToken) {
+	if tok == nil {
+		return
+	}
+	k.Concurrency.Abort(*tok)
+}
+
+// PersistToInputs stores guard metadata on a RunRecord's Inputs map so approved or
+// absent-retried dispatches re-enforce the exact same guards (never passing nil!).
+func PersistToInputs(inputs map[string]string, req Request) {
+	if inputs == nil {
+		return
+	}
+	if req.AgentID != "" {
+		inputs["_guard_agent_id"] = req.AgentID
+	}
+	if req.ParentRunID != "" {
+		inputs["_guard_parent_run_id"] = req.ParentRunID
+	}
+	if req.TxID != "" {
+		inputs["_guard_tx_id"] = req.TxID
+	}
+	if req.SessionID != "" {
+		inputs["_guard_session_id"] = req.SessionID
+		inputs["_guard_epoch"] = strconv.FormatUint(req.Epoch, 10)
+	}
+	if req.BranchID != "" {
+		inputs["_guard_branch_id"] = req.BranchID
+	}
+	if req.ApprovalID != "" {
+		inputs["_guard_approval_id"] = req.ApprovalID
+	}
+	if req.RawLease != "" {
+		inputs["_guard_lease"] = req.RawLease
+	}
+	if req.ResourceKey != "" {
+		inputs["_guard_resource_key"] = req.ResourceKey
+		inputs["_guard_expected_version"] = strconv.FormatUint(req.ExpectedVersion, 10)
+	}
+	if req.LockTTL > 0 {
+		inputs["_guard_lock_ttl_ms"] = strconv.FormatInt(req.LockTTL.Milliseconds(), 10)
+	}
+}
+
+// RestoreFromInputs reconstructs a guard.Request from a persisted RunRecord's Inputs.
+func RestoreFromInputs(inputs map[string]string, actionName, defaultResource, ownerID string) Request {
+	req := Request{
+		ActionName:      actionName,
+		DefaultResource: defaultResource,
+		OwnerID:         ownerID,
+	}
+	if inputs == nil {
+		return req
+	}
+	req.AgentID = inputs["_guard_agent_id"]
+	if req.AgentID == "" {
+		req.AgentID = inputs["_seigo_submitter"]
+	}
+	req.ParentRunID = inputs["_guard_parent_run_id"]
+	req.TxID = inputs["_guard_tx_id"]
+	req.SessionID = inputs["_guard_session_id"]
+	if v, err := strconv.ParseUint(inputs["_guard_epoch"], 10, 64); err == nil {
+		req.Epoch = v
+	}
+	req.BranchID = inputs["_guard_branch_id"]
+	req.ApprovalID = inputs["_guard_approval_id"]
+	req.RawLease = inputs["_guard_lease"]
+	req.ResourceKey = inputs["_guard_resource_key"]
+	if v, err := strconv.ParseUint(inputs["_guard_expected_version"], 10, 64); err == nil {
+		req.ExpectedVersion = v
+	}
+	if ms, err := strconv.ParseInt(inputs["_guard_lock_ttl_ms"], 10, 64); err == nil && ms > 0 {
+		req.LockTTL = time.Duration(ms) * time.Millisecond
+	}
+	return req
+}
+
+// ParseLease decodes a raw JSON or base64-encoded JSON Lease.
+func ParseLease(raw string) (lease.Lease, error) {
+	var l lease.Lease
+	if strings.HasPrefix(raw, "{") {
+		if err := json.Unmarshal([]byte(raw), &l); err != nil {
+			return lease.Lease{}, err
+		}
+		return l, nil
+	}
+	decoded, err := base64.StdEncoding.DecodeString(raw)
+	if err != nil {
+		decoded, err = base64.RawURLEncoding.DecodeString(raw)
+		if err != nil {
+			return lease.Lease{}, err
+		}
+	}
+	if err := json.Unmarshal(decoded, &l); err != nil {
+		return lease.Lease{}, err
+	}
+	return l, nil
+}
+
+// ExtractAmountStrict looks up amountField (supports dot-notation like "payment.amount")
+// and fails closed if the field is present but non-numeric, NaN, or Inf.
+func ExtractAmountStrict(params map[string]any, amountField string) (float64, error) {
+	if params == nil {
+		return 0, nil
+	}
+	if amountField == "" {
+		amountField = "amount"
+	}
+	v, ok := policy.LookupField(params, amountField)
+	if !ok {
+		return 0, nil
+	}
+	f, valid := policy.StrictFloat(v)
+	if !valid {
+		return 0, fmt.Errorf("unparsable or non-finite amount field %q: %v", amountField, v)
+	}
+	if f < 0 {
+		return 0, fmt.Errorf("negative amount field %q: %v", amountField, f)
+	}
+	return f, nil
+}
+
+// StartLeaseRenewer starts a background goroutine that periodically calls
+// RenewDispatchLease for (runID, ownerID, generation) until stop() is called.
+func StartLeaseRenewer(ctx context.Context, be store.Backend, runID, ownerID string, generation int64, leaseTTL time.Duration) func() {
+	if be == nil || ownerID == "" || generation <= 0 {
+		return func() {}
+	}
+	if leaseTTL < 3*time.Second {
+		leaseTTL = 3 * time.Second
+	}
+	interval := leaseTTL / 3
+	if interval < 500*time.Millisecond {
+		interval = 500 * time.Millisecond
+	}
+	renewCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-renewCtx.Done():
+				return
+			case <-ticker.C:
+				rCtx, rCancel := context.WithTimeout(renewCtx, 2*time.Second)
+				now := time.Now().UTC()
+				_, _ = be.RenewDispatchLease(
+					rCtx, runID, ownerID, generation,
+					now.Add(leaseTTL).Format(time.RFC3339Nano),
+					now.Format("2006-01-02T15:04:05.000000Z"),
+				)
+				rCancel()
+			}
+		}
+	}()
+	return func() {
+		cancel()
+		<-done
+	}
+}
+
+func randomID(prefix string) string {
+	b := make([]byte, 8)
+	_, _ = rand.Read(b)
+	return prefix + hex.EncodeToString(b)
+}
