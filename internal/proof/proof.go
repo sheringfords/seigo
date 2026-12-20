@@ -151,8 +151,33 @@ func LoadOrCreateIdentity(stateDir string) (*Identity, bool, error) {
 	}
 	pubPEM := pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: pubDER})
 
-	if err := os.WriteFile(privPath, privPEM, 0o600); err != nil {
+	f, err := os.OpenFile(privPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		if errors.Is(err, os.ErrExist) {
+			// Another process won the atomic creation race; load the winner's key.
+			data, rErr := os.ReadFile(privPath)
+			if rErr != nil {
+				return nil, false, fmt.Errorf("read winning %s: %w", privPath, rErr)
+			}
+			id, pErr := parsePrivateKeyPEM(data)
+			if pErr != nil {
+				return nil, false, fmt.Errorf("load winning %s: %w", privPath, pErr)
+			}
+			return id, false, nil
+		}
+		return nil, false, fmt.Errorf("create %s: %w", privPath, err)
+	}
+	if _, err := f.Write(privPEM); err != nil {
+		_ = f.Close()
+		_ = os.Remove(privPath)
 		return nil, false, fmt.Errorf("write %s: %w", privPath, err)
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return nil, false, fmt.Errorf("sync %s: %w", privPath, err)
+	}
+	if err := f.Close(); err != nil {
+		return nil, false, fmt.Errorf("close %s: %w", privPath, err)
 	}
 	if err := os.WriteFile(pubPath, pubPEM, 0o644); err != nil {
 		return nil, false, fmt.Errorf("write %s: %w", pubPath, err)
@@ -512,6 +537,62 @@ func VerifyBundle(b Bundle) (*VerifyResult, error) {
 		Valid:          true,
 		EventsVerified: len(b.Events),
 		KeyID:          derivedKeyID,
+		RootHash:       b.RootHash,
+		RunID:          b.Run.RunID,
+		ActionName:     b.Run.ActionName,
+	}, nil
+}
+
+// VerifyBundleWithKeys verifies a Proof Bundle whose events may have been signed
+// by multiple trusted Ed25519 keys (e.g., distributed PostgreSQL swarm workers).
+func VerifyBundleWithKeys(b Bundle, trustedKeys map[string]ed25519.PublicKey) (*VerifyResult, error) {
+	if b.SchemaVersion != SchemaVersion {
+		return nil, fmt.Errorf("unsupported proof schema_version %q (expected %q)", b.SchemaVersion, SchemaVersion)
+	}
+	if len(b.Events) == 0 {
+		return nil, errors.New("proof bundle contains zero events")
+	}
+	keys := make(map[string]ed25519.PublicKey, len(trustedKeys)+1)
+	for k, v := range trustedKeys {
+		keys[k] = v
+	}
+	if b.PublicKeyPEM != "" {
+		if pub, err := ParsePublicKeyPEM(b.PublicKeyPEM); err == nil {
+			keys[KeyIDFor(pub)] = pub
+		}
+	}
+	prevHash := ""
+	for i, ev := range b.Events {
+		if ev.Seq != i+1 {
+			return nil, fmt.Errorf("event %d: sequence mismatch (got %d, expected %d)", i, ev.Seq, i+1)
+		}
+		if ev.PreviousEventHash != prevHash {
+			return nil, fmt.Errorf("event #%d: hash chain broken", ev.Seq)
+		}
+		pub, ok := keys[ev.KeyID]
+		if !ok {
+			return nil, fmt.Errorf("event #%d: untrusted key_id %q", ev.Seq, ev.KeyID)
+		}
+		digest, err := EventDigest(ev)
+		if err != nil {
+			return nil, err
+		}
+		if ev.EventHash != hex.EncodeToString(digest) {
+			return nil, fmt.Errorf("event #%d: event_hash mismatch", ev.Seq)
+		}
+		sigBytes, err := base64.StdEncoding.DecodeString(ev.Signature)
+		if err != nil || !ed25519.Verify(pub, digest, sigBytes) {
+			return nil, fmt.Errorf("event #%d: signature verification failed", ev.Seq)
+		}
+		prevHash = ev.EventHash
+	}
+	if b.RootHash != prevHash {
+		return nil, fmt.Errorf("root_hash mismatch")
+	}
+	return &VerifyResult{
+		Valid:          true,
+		EventsVerified: len(b.Events),
+		KeyID:          b.KeyID,
 		RootHash:       b.RootHash,
 		RunID:          b.Run.RunID,
 		ActionName:     b.Run.ActionName,

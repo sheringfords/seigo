@@ -30,6 +30,9 @@ type RunRecord struct {
 	InputHash                 string
 	State                     string
 	DispatchPID               int
+	DispatchOwner             string
+	DispatchGeneration        int64
+	LeaseExpiresAt            string
 	CommandRendered           string
 	ExitCode                  *int
 	TargetOutput              string
@@ -146,8 +149,55 @@ CREATE INDEX IF NOT EXISTS idx_events_run_seq ON events(run_id, seq ASC);
 	if _, err := db.Exec(schema); err != nil {
 		return err
 	}
-	// Idempotent migration for databases created before retry_count existed.
-	_, _ = db.Exec(`ALTER TABLE runs ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0`)
+	// Versioned idempotent migrations for upgrading legacy SQLite databases.
+	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);`); err != nil {
+		return err
+	}
+	migrations := []struct {
+		version int
+		stmts   []string
+	}{
+		{
+			version: 2,
+			stmts:   []string{`ALTER TABLE runs ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0`},
+		},
+		{
+			version: 3,
+			stmts: []string{
+				`ALTER TABLE runs ADD COLUMN dispatch_owner TEXT NOT NULL DEFAULT ''`,
+				`ALTER TABLE runs ADD COLUMN dispatch_generation INTEGER NOT NULL DEFAULT 0`,
+				`ALTER TABLE runs ADD COLUMN lease_expires_at TEXT NOT NULL DEFAULT ''`,
+			},
+		},
+		{
+			version: 4,
+			stmts: []string{
+				`CREATE TABLE IF NOT EXISTS kv_state (
+					namespace TEXT NOT NULL,
+					key TEXT NOT NULL,
+					value_json TEXT NOT NULL,
+					updated_at TEXT NOT NULL,
+					PRIMARY KEY (namespace, key)
+				);`,
+			},
+		},
+	}
+	for _, m := range migrations {
+		var exists int
+		_ = db.QueryRow(`SELECT COUNT(*) FROM schema_migrations WHERE version = ?`, m.version).Scan(&exists)
+		if exists > 0 {
+			continue
+		}
+		for _, stmt := range m.stmts {
+			if _, err := db.Exec(stmt); err != nil {
+				// Ignore duplicate column error if already present on fresh CREATE TABLE.
+				if !strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
+					return fmt.Errorf("sqlite migration v%d: %w", m.version, err)
+				}
+			}
+		}
+		_, _ = db.Exec(`INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)`, m.version, time.Now().UTC().Format(time.RFC3339Nano))
+	}
 	return nil
 }
 
@@ -309,6 +359,134 @@ WHERE id = ? AND state = ?`,
 		return nil
 	})
 	return claimed, err
+}
+
+// ClaimDispatchLease atomically claims DISPATCHED with a durable owner_id,
+// monotonic generation, and lease_expires_at timestamp.
+func (s *Store) ClaimDispatchLease(ctx context.Context, runID, fromState, ownerID, leaseExpiresAt, updatedAt string) (int64, bool, error) {
+	var gen int64
+	var claimed bool
+	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		res, err := conn.ExecContext(ctx, `
+UPDATE runs
+SET state = 'DISPATCHED',
+    dispatch_owner = ?,
+    dispatch_generation = dispatch_generation + 1,
+    lease_expires_at = ?,
+    updated_at = ?
+WHERE id = ? AND state = ?`,
+			ownerID, leaseExpiresAt, updatedAt, runID, fromState,
+		)
+		if err != nil {
+			return err
+		}
+		n, _ := res.RowsAffected()
+		if n != 1 {
+			return nil
+		}
+		claimed = true
+		return conn.QueryRowContext(ctx, `SELECT dispatch_generation FROM runs WHERE id = ?`, runID).Scan(&gen)
+	})
+	return gen, claimed, err
+}
+
+// RenewDispatchLease extends lease_expires_at iff owner_id and generation still match.
+func (s *Store) RenewDispatchLease(ctx context.Context, runID, ownerID string, generation int64, leaseExpiresAt, updatedAt string) (bool, error) {
+	var renewed bool
+	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		res, err := conn.ExecContext(ctx, `
+UPDATE runs
+SET lease_expires_at = ?, updated_at = ?
+WHERE id = ? AND state = 'DISPATCHED' AND dispatch_owner = ? AND dispatch_generation = ?`,
+			leaseExpiresAt, updatedAt, runID, ownerID, generation,
+		)
+		if err != nil {
+			return err
+		}
+		n, _ := res.RowsAffected()
+		renewed = n == 1
+		return nil
+	})
+	return renewed, err
+}
+
+// GetKV reads a durable JSON blob from kv_state.
+func (s *Store) GetKV(ctx context.Context, namespace, key string) ([]byte, bool, error) {
+	var val string
+	var found bool
+	err := retryBusy(ctx, func() error {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		err := s.db.QueryRowContext(ctx, `SELECT value_json FROM kv_state WHERE namespace = ? AND key = ?`, namespace, key).Scan(&val)
+		if errors.Is(err, sql.ErrNoRows) {
+			found = false
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		found = true
+		return nil
+	})
+	if err != nil || !found {
+		return nil, false, err
+	}
+	return []byte(val), true, nil
+}
+
+// ListKV returns all key->value blobs in a namespace.
+func (s *Store) ListKV(ctx context.Context, namespace string) (map[string][]byte, error) {
+	out := make(map[string][]byte)
+	err := retryBusy(ctx, func() error {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		rows, err := s.db.QueryContext(ctx, `SELECT key, value_json FROM kv_state WHERE namespace = ?`, namespace)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var k, v string
+			if err := rows.Scan(&k, &v); err != nil {
+				return err
+			}
+			out[k] = []byte(v)
+		}
+		return rows.Err()
+	})
+	return out, err
+}
+
+// UpdateKV transactionally reads, transforms, and persists a kv_state entry inside BEGIN IMMEDIATE.
+func (s *Store) UpdateKV(ctx context.Context, namespace, key string, fn func(current []byte, exists bool) ([]byte, error)) error {
+	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		var current string
+		exists := true
+		err := conn.QueryRowContext(ctx, `SELECT value_json FROM kv_state WHERE namespace = ? AND key = ?`, namespace, key).Scan(&current)
+		if errors.Is(err, sql.ErrNoRows) {
+			exists = false
+		} else if err != nil {
+			return err
+		}
+		var curBytes []byte
+		if exists {
+			curBytes = []byte(current)
+		}
+		nextBytes, err := fn(curBytes, exists)
+		if err != nil {
+			return err
+		}
+		if nextBytes == nil {
+			_, err = conn.ExecContext(ctx, `DELETE FROM kv_state WHERE namespace = ? AND key = ?`, namespace, key)
+			return err
+		}
+		_, err = conn.ExecContext(ctx, `
+INSERT INTO kv_state (namespace, key, value_json, updated_at) VALUES (?, ?, ?, ?)
+ON CONFLICT(namespace, key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
+			namespace, key, string(nextBytes), time.Now().UTC().Format(time.RFC3339Nano),
+		)
+		return err
+	})
 }
 
 // UpdateRun updates mutable fields of an existing Run row.
@@ -716,6 +894,7 @@ FROM events WHERE run_id = ? ORDER BY seq ASC`, runID)
 
 const selectRunSQL = `
 SELECT id, action_name, idempotency_key, input_json, input_hash, state, dispatch_pid,
+       dispatch_owner, dispatch_generation, lease_expires_at,
        command_rendered, exit_code, target_output, verify_output, error_summary,
        reconciliation_disposition, reconciliation_reason, reconciliation_actor, reconciled_at,
        retry_count, created_at, updated_at
@@ -731,6 +910,7 @@ func scanRun(row rowScanner) (*RunRecord, error) {
 	var exitCode sql.NullInt64
 	err := row.Scan(
 		&r.ID, &r.ActionName, &r.IdempotencyKey, &inputJSON, &r.InputHash, &r.State, &r.DispatchPID,
+		&r.DispatchOwner, &r.DispatchGeneration, &r.LeaseExpiresAt,
 		&r.CommandRendered, &exitCode, &r.TargetOutput, &r.VerifyOutput, &r.ErrorSummary,
 		&r.ReconciliationDisposition, &r.ReconciliationReason, &r.ReconciliationActor, &r.ReconciledAt,
 		&r.RetryCount, &r.CreatedAt, &r.UpdatedAt,
@@ -745,8 +925,10 @@ func scanRun(row rowScanner) (*RunRecord, error) {
 		v := int(exitCode.Int64)
 		r.ExitCode = &v
 	}
-	if inputJSON != "" {
-		_ = json.Unmarshal([]byte(inputJSON), &r.Inputs)
+	inputs, err := decodeRunInputs(inputJSON)
+	if err != nil {
+		return nil, err
 	}
+	r.Inputs = inputs
 	return &r, nil
 }

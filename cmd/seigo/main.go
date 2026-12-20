@@ -611,6 +611,7 @@ func cmdProxy(args []string) int {
 	fs := flag.NewFlagSet("proxy", flag.ContinueOnError)
 	scope := fs.String("scope", "", "logical server scope for canonical operation identity (defaults to downstream command basename)")
 	stateFlag := fs.String("state", "", "shared state directory (defaults to git common dir or .seigo)")
+	dsnFlag := fs.String("dsn", "", "PostgreSQL DSN (or set SEIGO_DSN)")
 	webhookFlag := fs.String("webhook", "", "webhook URL for UNCERTAIN/blocked replay alerts")
 	readOnlyCSV := fs.String("read-only-tools", "", "comma-separated tool names treated as read-only")
 	mutatingCSV := fs.String("mutating-tools", "", "comma-separated tool names forced to be treated as mutating")
@@ -636,7 +637,7 @@ func cmdProxy(args []string) int {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		return 1
 	}
-	st, err := store.Open(res.Dir)
+	st, _, err := store.OpenBackend(context.Background(), res.Dir, resolveDSNFlag(*dsnFlag))
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		return 1
@@ -679,6 +680,7 @@ func cmdWatch(args []string) int {
 	asJSON := fs.Bool("json", false, "emit newline-delimited JSON events")
 	fromStart := fs.Bool("from-start", false, "replay existing events from the beginning before tailing")
 	stateFlag := fs.String("state", "", "shared state directory")
+	dsnFlag := fs.String("dsn", "", "PostgreSQL DSN (or set SEIGO_DSN)")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -689,7 +691,7 @@ func cmdWatch(args []string) int {
 	}
 
 	res := config.ResolveStateDir(workDir(), resolveStateFlag(*stateFlag))
-	st, err := store.Open(res.Dir)
+	st, _, err := store.OpenBackend(context.Background(), res.Dir, resolveDSNFlag(*dsnFlag))
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		return 1

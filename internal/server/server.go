@@ -55,6 +55,7 @@ type Server struct {
 	notifier     *alert.Notifier
 	auth         AuthConfig
 	maxBodyBytes int64
+	ownerID      string
 	workDir      string
 	stateDir     string
 	backendKind  string
@@ -94,6 +95,7 @@ func New(opts Options) *Server {
 		notifier:     opts.Notifier,
 		auth:         opts.Auth,
 		maxBodyBytes: maxBody,
+		ownerID:      fmt.Sprintf("srv-%d-%s", os.Getpid(), newRunID()),
 		workDir:      opts.WorkDir,
 		stateDir:     opts.StateDir,
 		backendKind:  opts.BackendKind,
@@ -207,7 +209,8 @@ func (s *Server) handleGetRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.PathValue("id")
-	run, err := s.engine.GetRun(r.Context(), id)
+	// Observational read-only lookup: never mutates or falsely crashes an active DISPATCHED run.
+	run, err := s.engine.GetRunReadOnly(r.Context(), id)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeJSON(w, http.StatusNotFound, map[string]any{"error": "run not found"})
@@ -364,17 +367,12 @@ func (s *Server) handleProbeRun(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
 	}
-	// Wire target-level reconcile driver if this run came from /proxy/<target> or /mcp/<target>.
+	var drv reconcile.Driver
 	if targetName := run.Inputs["_seigo_target"]; targetName != "" {
-		if drv, _ := s.driverForTarget(targetName); drv != nil {
-			if s.engine.Drivers == nil {
-				s.engine.Drivers = map[string]reconcile.Driver{}
-			}
-			s.engine.Drivers[run.ActionName] = drv
-		}
+		drv, _ = s.driverForTarget(targetName)
 	}
 
-	res, err := s.engine.AutoReconcile(r.Context(), id)
+	res, err := s.engine.AutoReconcileWithDriver(r.Context(), id, drv)
 	if err != nil {
 		status := http.StatusConflict
 		if errors.Is(err, engine.ErrProbeInconclusive) {
@@ -672,9 +670,10 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	claimed, err := s.store.ClaimTransition(r.Context(), run.ID, engine.StatePending, engine.StateDispatched, os.Getpid(), "", nowUTC())
+	leaseExp := time.Now().UTC().Add(targetTimeout(target) + 30*time.Second).Format(time.RFC3339Nano)
+	gen, claimed, err := s.store.ClaimDispatchLease(r.Context(), run.ID, engine.StatePending, s.ownerID, leaseExp, nowUTC())
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": fmt.Sprintf("claim dispatch transition: %v", err)})
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": fmt.Sprintf("claim dispatch lease: %v", err)})
 		return
 	}
 	if !claimed {
@@ -682,6 +681,9 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	run.State = engine.StateDispatched
+	run.DispatchOwner = s.ownerID
+	run.DispatchGeneration = gen
+	run.LeaseExpiresAt = leaseExp
 	s.dispatchRESTClaimed(w, r.Context(), run, target, r.Method, upstreamURL, r.Header.Get("Content-Type"), bodyBytes, false)
 }
 
@@ -989,13 +991,18 @@ func (s *Server) dispatchApprovedProxyRun(ctx context.Context, run store.RunReco
 	if !ok {
 		return nil, http.StatusNotFound, fmt.Errorf("unknown target %q", targetName)
 	}
-	claimed, err := s.store.ClaimTransition(ctx, run.ID, engine.StateAwaitingApproval, engine.StateDispatched, os.Getpid(), "", nowUTC())
+	leaseExp := time.Now().UTC().Add(targetTimeout(target) + 30*time.Second).Format(time.RFC3339Nano)
+	gen, claimed, err := s.store.ClaimDispatchLease(ctx, run.ID, engine.StateAwaitingApproval, s.ownerID, leaseExp, nowUTC())
 	if err != nil {
-		return nil, http.StatusInternalServerError, fmt.Errorf("claim approval transition: %w", err)
+		return nil, http.StatusInternalServerError, fmt.Errorf("claim approval lease: %w", err)
 	}
 	if !claimed {
 		return nil, http.StatusConflict, errors.New("run is no longer awaiting approval")
 	}
+	run.State = engine.StateDispatched
+	run.DispatchOwner = s.ownerID
+	run.DispatchGeneration = gen
+	run.LeaseExpiresAt = leaseExp
 	if _, err := s.store.AppendEvent(ctx, s.identity, proof.Event{
 		RunID: run.ID, ActionName: run.ActionName, IdempotencyKey: run.IdempotencyKey,
 		EventType: proof.EventApproved, TimestampUTC: nowUTC(), Actor: actor,
@@ -1157,9 +1164,10 @@ func (s *Server) handleHTTPMCPProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	claimed, err := s.store.ClaimTransition(r.Context(), run.ID, engine.StatePending, engine.StateDispatched, os.Getpid(), "", nowUTC())
+	leaseExp := time.Now().UTC().Add(targetTimeout(target) + 30*time.Second).Format(time.RFC3339Nano)
+	gen, claimed, err := s.store.ClaimDispatchLease(r.Context(), run.ID, engine.StatePending, s.ownerID, leaseExp, nowUTC())
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": fmt.Sprintf("claim dispatch transition: %v", err)})
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": fmt.Sprintf("claim dispatch lease: %v", err)})
 		return
 	}
 	if !claimed {
@@ -1167,6 +1175,9 @@ func (s *Server) handleHTTPMCPProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	run.State = engine.StateDispatched
+	run.DispatchOwner = s.ownerID
+	run.DispatchGeneration = gen
+	run.LeaseExpiresAt = leaseExp
 	s.dispatchRESTClaimed(w, r.Context(), run, target, http.MethodPost, target.BaseURL, "application/json", rawBody, true)
 }
 

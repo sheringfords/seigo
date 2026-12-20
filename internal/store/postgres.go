@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -29,6 +30,9 @@ CREATE TABLE IF NOT EXISTS runs (
 	input_hash TEXT NOT NULL,
 	state TEXT NOT NULL,
 	dispatch_pid INTEGER NOT NULL DEFAULT 0,
+	dispatch_owner TEXT NOT NULL DEFAULT '',
+	dispatch_generation BIGINT NOT NULL DEFAULT 0,
+	lease_expires_at TEXT NOT NULL DEFAULT '',
 	command_rendered TEXT NOT NULL DEFAULT '',
 	exit_code INTEGER,
 	target_output TEXT NOT NULL DEFAULT '',
@@ -66,10 +70,23 @@ CREATE TABLE IF NOT EXISTS events (
 );
 
 CREATE INDEX IF NOT EXISTS idx_events_run_seq ON events(run_id, seq ASC);
+
+CREATE TABLE IF NOT EXISTS schema_migrations (
+	version INTEGER PRIMARY KEY,
+	applied_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS kv_state (
+	namespace TEXT NOT NULL,
+	key TEXT NOT NULL,
+	value_json TEXT NOT NULL,
+	updated_at TEXT NOT NULL,
+	PRIMARY KEY (namespace, key)
+);
 `
 }
 
-// OpenPostgres connects to PostgreSQL using pgxpool and ensures schema exists.
+// OpenPostgres connects to PostgreSQL using pgxpool and runs versioned migrations.
 func OpenPostgres(ctx context.Context, dsn string) (*PostgresStore, error) {
 	cfg, err := pgxpool.ParseConfig(dsn)
 	if err != nil {
@@ -86,6 +103,28 @@ func OpenPostgres(ctx context.Context, dsn string) (*PostgresStore, error) {
 	if _, err := pool.Exec(ctx, PostgresSchemaSQL()); err != nil {
 		pool.Close()
 		return nil, fmt.Errorf("init postgres schema: %w", err)
+	}
+	// Idempotent migrations for upgrading legacy PostgreSQL tables missing v0.3/v0.6 columns.
+	pgMigrations := []struct {
+		version int
+		stmts   []string
+	}{
+		{version: 2, stmts: []string{`ALTER TABLE runs ADD COLUMN IF NOT EXISTS retry_count INTEGER NOT NULL DEFAULT 0`}},
+		{version: 3, stmts: []string{
+			`ALTER TABLE runs ADD COLUMN IF NOT EXISTS dispatch_owner TEXT NOT NULL DEFAULT ''`,
+			`ALTER TABLE runs ADD COLUMN IF NOT EXISTS dispatch_generation BIGINT NOT NULL DEFAULT 0`,
+			`ALTER TABLE runs ADD COLUMN IF NOT EXISTS lease_expires_at TEXT NOT NULL DEFAULT ''`,
+		}},
+		{version: 4, stmts: []string{`SELECT 1`}},
+	}
+	for _, m := range pgMigrations {
+		for _, stmt := range m.stmts {
+			if _, err := pool.Exec(ctx, stmt); err != nil {
+				pool.Close()
+				return nil, fmt.Errorf("postgres migration v%d: %w", m.version, err)
+			}
+		}
+		_, _ = pool.Exec(ctx, `INSERT INTO schema_migrations(version, applied_at) VALUES ($1, $2) ON CONFLICT DO NOTHING`, m.version, time.Now().UTC().Format(time.RFC3339Nano))
 	}
 	return &PostgresStore{pool: pool}, nil
 }
@@ -164,6 +203,113 @@ WHERE id = $5 AND state = $6`,
 	return tag.RowsAffected() == 1, nil
 }
 
+func (p *PostgresStore) ClaimDispatchLease(ctx context.Context, runID, fromState, ownerID, leaseExpiresAt, updatedAt string) (int64, bool, error) {
+	var gen int64
+	err := p.pool.QueryRow(ctx, `
+UPDATE runs
+SET state = 'DISPATCHED',
+    dispatch_owner = $1,
+    dispatch_generation = dispatch_generation + 1,
+    lease_expires_at = $2,
+    updated_at = $3
+WHERE id = $4 AND state = $5
+RETURNING dispatch_generation`,
+		ownerID, leaseExpiresAt, updatedAt, runID, fromState,
+	).Scan(&gen)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	return gen, true, nil
+}
+
+func (p *PostgresStore) RenewDispatchLease(ctx context.Context, runID, ownerID string, generation int64, leaseExpiresAt, updatedAt string) (bool, error) {
+	tag, err := p.pool.Exec(ctx, `
+UPDATE runs
+SET lease_expires_at = $1, updated_at = $2
+WHERE id = $3 AND state = 'DISPATCHED' AND dispatch_owner = $4 AND dispatch_generation = $5`,
+		leaseExpiresAt, updatedAt, runID, ownerID, generation,
+	)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
+}
+
+func (p *PostgresStore) GetKV(ctx context.Context, namespace, key string) ([]byte, bool, error) {
+	var val string
+	err := p.pool.QueryRow(ctx, `SELECT value_json FROM kv_state WHERE namespace = $1 AND key = $2`, namespace, key).Scan(&val)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	return []byte(val), true, nil
+}
+
+func (p *PostgresStore) ListKV(ctx context.Context, namespace string) (map[string][]byte, error) {
+	rows, err := p.pool.Query(ctx, `SELECT key, value_json FROM kv_state WHERE namespace = $1`, namespace)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string][]byte)
+	for rows.Next() {
+		var k, v string
+		if err := rows.Scan(&k, &v); err != nil {
+			return nil, err
+		}
+		out[k] = []byte(v)
+	}
+	return out, rows.Err()
+}
+
+func (p *PostgresStore) UpdateKV(ctx context.Context, namespace, key string, fn func(current []byte, exists bool) ([]byte, error)) error {
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	// Serialize concurrent inserts/updates for (namespace, key) via transactional advisory lock.
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))`, namespace, key); err != nil {
+		return err
+	}
+	var current string
+	exists := true
+	err = tx.QueryRow(ctx, `SELECT value_json FROM kv_state WHERE namespace = $1 AND key = $2 FOR UPDATE`, namespace, key).Scan(&current)
+	if errors.Is(err, pgx.ErrNoRows) {
+		exists = false
+	} else if err != nil {
+		return err
+	}
+	var curBytes []byte
+	if exists {
+		curBytes = []byte(current)
+	}
+	nextBytes, err := fn(curBytes, exists)
+	if err != nil {
+		return err
+	}
+	if nextBytes == nil {
+		if _, err := tx.Exec(ctx, `DELETE FROM kv_state WHERE namespace = $1 AND key = $2`, namespace, key); err != nil {
+			return err
+		}
+		return tx.Commit(ctx)
+	}
+	if _, err := tx.Exec(ctx, `
+INSERT INTO kv_state (namespace, key, value_json, updated_at) VALUES ($1, $2, $3, $4)
+ON CONFLICT (namespace, key) DO UPDATE SET value_json = EXCLUDED.value_json, updated_at = EXCLUDED.updated_at`,
+		namespace, key, string(nextBytes), time.Now().UTC().Format(time.RFC3339Nano),
+	); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
 func (p *PostgresStore) UpdateRun(ctx context.Context, r RunRecord) error {
 	tag, err := p.pool.Exec(ctx, `
 UPDATE runs SET
@@ -195,6 +341,7 @@ WHERE id = $13`,
 
 const pgSelectRunSQL = `
 SELECT id, action_name, idempotency_key, input_json, input_hash, state, dispatch_pid,
+       dispatch_owner, dispatch_generation, lease_expires_at,
        command_rendered, exit_code, target_output, verify_output, error_summary,
        reconciliation_disposition, reconciliation_reason, reconciliation_actor, reconciled_at,
        retry_count, created_at, updated_at
@@ -206,6 +353,7 @@ func scanPGRun(row pgx.Row) (*RunRecord, error) {
 	var exitCode sql.NullInt64
 	err := row.Scan(
 		&r.ID, &r.ActionName, &r.IdempotencyKey, &inputJSON, &r.InputHash, &r.State, &r.DispatchPID,
+		&r.DispatchOwner, &r.DispatchGeneration, &r.LeaseExpiresAt,
 		&r.CommandRendered, &exitCode, &r.TargetOutput, &r.VerifyOutput, &r.ErrorSummary,
 		&r.ReconciliationDisposition, &r.ReconciliationReason, &r.ReconciliationActor, &r.ReconciledAt,
 		&r.RetryCount, &r.CreatedAt, &r.UpdatedAt,
@@ -220,9 +368,11 @@ func scanPGRun(row pgx.Row) (*RunRecord, error) {
 		v := int(exitCode.Int64)
 		r.ExitCode = &v
 	}
-	if inputJSON != "" {
-		_ = json.Unmarshal([]byte(inputJSON), &r.Inputs)
+	inputs, err := decodeRunInputs(inputJSON)
+	if err != nil {
+		return nil, err
 	}
+	r.Inputs = inputs
 	return &r, nil
 }
 

@@ -142,8 +142,14 @@ func (e *Engine) isActiveInProcess(runID string) bool {
 	return ok
 }
 
+// GetRunReadOnly fetches a Run by ID without mutating or recovering its state.
+// Use this for observational status/inspect endpoints so active runs are never disturbed.
+func (e *Engine) GetRunReadOnly(ctx context.Context, runID string) (*store.RunRecord, error) {
+	return e.Store.GetRunByID(ctx, strings.TrimSpace(runID))
+}
+
 // GetRun returns a Run by ID, automatically recovering any crashed DISPATCHED
-// run into UNCERTAIN so status/reconcile/proof always reflect truthful state.
+// run (whose dispatch lease has expired or whose legacy PID is dead) into UNCERTAIN.
 func (e *Engine) GetRun(ctx context.Context, runID string) (*store.RunRecord, error) {
 	run, err := e.Store.GetRunByID(ctx, strings.TrimSpace(runID))
 	if err != nil {
@@ -155,7 +161,7 @@ func (e *Engine) GetRun(ctx context.Context, runID string) (*store.RunRecord, er
 	return run, nil
 }
 
-// recoverIfStaleDispatched detects if the seigo process crashed while this Run
+// recoverIfStaleDispatched detects if the dispatching worker crashed while this Run
 // was in DISPATCHED state and atomically transitions it to UNCERTAIN.
 func (e *Engine) recoverIfStaleDispatched(ctx context.Context, run *store.RunRecord) error {
 	if run.State != StateDispatched {
@@ -164,8 +170,13 @@ func (e *Engine) recoverIfStaleDispatched(ctx context.Context, run *store.RunRec
 	if e.isActiveInProcess(run.ID) {
 		return nil
 	}
-	// If another live OS process is actively dispatching this run, leave it DISPATCHED.
-	if run.DispatchPID > 0 && run.DispatchPID != os.Getpid() && isProcessAlive(run.DispatchPID) {
+	// If the run holds an unexpired durable dispatch lease, it is actively owned.
+	if run.LeaseExpiresAt != "" {
+		if exp, err := time.Parse(time.RFC3339Nano, run.LeaseExpiresAt); err == nil && time.Now().UTC().Before(exp) {
+			return nil
+		}
+	} else if run.DispatchPID > 0 && run.DispatchPID != os.Getpid() && isProcessAlive(run.DispatchPID) {
+		// Legacy PID-only row: another live OS process is actively dispatching this run.
 		return nil
 	}
 
@@ -883,10 +894,13 @@ func (e *Engine) Reconcile(ctx context.Context, req ReconcileRequest) (*store.Ru
 
 // AutoReconcile probes the authoritative reconciliation driver configured for
 // an UNCERTAIN Run and transitions it only on an authoritative verdict.
-//   - CONFIRMED_COMMITTED -> UNCERTAIN -> RECONCILED (disposition=succeeded, actor=seigo-auto:<driver>)
-//   - CONFIRMED_ABSENT    -> records signed probe_confirmed_absent and transitions to RECONCILED (disposition=failed)
-//   - INCONCLUSIVE        -> records signed probe_inconclusive, stays UNCERTAIN, returns ErrProbeInconclusive
 func (e *Engine) AutoReconcile(ctx context.Context, runID string) (*AutoReconcileResult, error) {
+	return e.AutoReconcileWithDriver(ctx, runID, nil)
+}
+
+// AutoReconcileWithDriver probes overrideDriver (if non-nil) or the action's
+// configured reconciliation driver without mutating Engine.Drivers (race-free).
+func (e *Engine) AutoReconcileWithDriver(ctx context.Context, runID string, overrideDriver reconcile.Driver) (*AutoReconcileResult, error) {
 	run, err := e.GetRun(ctx, runID)
 	if err != nil {
 		return nil, err
@@ -895,13 +909,16 @@ func (e *Engine) AutoReconcile(ctx context.Context, runID string) (*AutoReconcil
 		return nil, fmt.Errorf("%w: run %s is in state %s", ErrNotReconcilable, run.ID, run.State)
 	}
 
-	var act config.Action
-	if e.Config != nil {
-		act = e.Config.Actions[run.ActionName]
-	}
-	drv, err := e.driverForAction(run.ActionName, act)
-	if err != nil {
-		return nil, fmt.Errorf("initialize reconcile driver: %w", err)
+	drv := overrideDriver
+	if drv == nil {
+		var act config.Action
+		if e.Config != nil {
+			act = e.Config.Actions[run.ActionName]
+		}
+		drv, err = e.driverForAction(run.ActionName, act)
+		if err != nil {
+			return nil, fmt.Errorf("initialize reconcile driver: %w", err)
+		}
 	}
 	if drv == nil {
 		return nil, fmt.Errorf("%w: action %q", ErrNoReconcileDriver, run.ActionName)

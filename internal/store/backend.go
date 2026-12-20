@@ -15,6 +15,8 @@ type Backend interface {
 	CreateRun(ctx context.Context, r RunRecord) error
 	CreateRunIfNotExists(ctx context.Context, r RunRecord) (RunRecord, bool, error)
 	ClaimTransition(ctx context.Context, runID, fromState, toState string, dispatchPID int, errorSummary, updatedAt string) (bool, error)
+	ClaimDispatchLease(ctx context.Context, runID, fromState, ownerID, leaseExpiresAt, updatedAt string) (int64, bool, error)
+	RenewDispatchLease(ctx context.Context, runID, ownerID string, generation int64, leaseExpiresAt, updatedAt string) (bool, error)
 	UpdateRun(ctx context.Context, r RunRecord) error
 	GetRunByID(ctx context.Context, id string) (*RunRecord, error)
 	GetRunByIdempotencyKey(ctx context.Context, key string) (*RunRecord, error)
@@ -29,6 +31,10 @@ type Backend interface {
 	LatestEventID(ctx context.Context) (int64, error)
 	ListEventsSince(ctx context.Context, afterID int64, limit int) ([]StoredEvent, error)
 	CheckHealth(ctx context.Context) (*HealthReport, error)
+	// Transactional KV persistence for durable v0.6 primitives (sagas, airlock, leases, locks, epochs).
+	GetKV(ctx context.Context, namespace, key string) ([]byte, bool, error)
+	ListKV(ctx context.Context, namespace string) (map[string][]byte, error)
+	UpdateKV(ctx context.Context, namespace, key string, fn func(current []byte, exists bool) ([]byte, error)) error
 }
 
 var _ Backend = (*Store)(nil)
