@@ -38,8 +38,10 @@ var (
 	ErrTxNotFound      = errors.New("transaction not found")
 	ErrTxClosed        = errors.New("transaction is not open")
 	ErrStepNotFound    = errors.New("step not found")
-	ErrDependencyUnmet = errors.New("step dependency is not committed")
-	ErrCycleDetected   = errors.New("dependency cycle detected in saga DAG")
+	ErrDependencyUnmet         = errors.New("step dependency is not committed")
+	ErrCycleDetected           = errors.New("dependency cycle detected in saga DAG")
+	ErrNilCompensateExecutor   = errors.New("compensation executor is required (refusing to sign unexecuted compensation)")
+	ErrMissingCompensateAction = errors.New("step has no registered compensate_action")
 )
 
 // Step represents one action node in a multi-step saga DAG.
@@ -279,7 +281,14 @@ func (c *Coordinator) CommitTx(txID string) error {
 // it computes the exact reverse topological order over all COMMITTED steps
 // (guaranteeing dependents are always compensated before their dependencies)
 // and executes each step's inverse compensation with signed Ed25519 proof events.
+//
+// Fail-closed: execFn MUST be non-nil and every committed step MUST declare a
+// non-empty CompensateAction; Seigo never signs proof of unexecuted compensations.
 func (c *Coordinator) FailStepAndCompensate(ctx context.Context, txID, failedStepID, reason string, execFn CompensateFunc) (*CompensationReport, error) {
+	if execFn == nil {
+		return nil, ErrNilCompensateExecutor
+	}
+
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
@@ -290,6 +299,17 @@ func (c *Coordinator) FailStepAndCompensate(ctx context.Context, txID, failedSte
 	if s.State != StateOpen && s.State != StateCompensating {
 		return nil, fmt.Errorf("%w: %s is %s", ErrTxClosed, txID, s.State)
 	}
+
+	order, err := reverseTopoCommitted(s)
+	if err != nil {
+		return nil, err
+	}
+	for _, stepID := range order {
+		if strings.TrimSpace(s.Steps[stepID].CompensateAction) == "" {
+			return nil, fmt.Errorf("%w: step %q in saga %s", ErrMissingCompensateAction, stepID, txID)
+		}
+	}
+
 	if failedStepID != "" {
 		if st, exists := s.Steps[failedStepID]; exists {
 			st.State = StepFailed
@@ -298,13 +318,10 @@ func (c *Coordinator) FailStepAndCompensate(ctx context.Context, txID, failedSte
 	}
 	s.State = StateCompensating
 	s.UpdatedAt = nowUTC()
-	_ = c.appendSignedLocked(s, "saga_compensation_started", "seigo-tx",
+	if err := c.appendSignedLocked(s, "saga_compensation_started", "seigo-tx",
 		fmt.Sprintf("Starting Dependency-Closed Compensation for %s (failed=%s: %s)", txID, failedStepID, reason),
 		map[string]any{"failed_step_id": failedStepID, "reason": reason},
-	)
-
-	order, err := reverseTopoCommitted(s)
-	if err != nil {
+	); err != nil {
 		return nil, err
 	}
 
@@ -323,10 +340,7 @@ func (c *Coordinator) FailStepAndCompensate(ctx context.Context, txID, failedSte
 			}
 		}
 
-		var compErr error
-		if execFn != nil {
-			compErr = execFn(ctx, *st)
-		}
+		compErr := execFn(ctx, *st)
 		if compErr != nil {
 			allOK = false
 			st.State = StepCompensationFailed
@@ -341,10 +355,12 @@ func (c *Coordinator) FailStepAndCompensate(ctx context.Context, txID, failedSte
 
 		st.State = StepCompensated
 		report.CompensatedOrder = append(report.CompensatedOrder, st.ID)
-		_ = c.appendSignedLocked(s, "saga_step_compensated", "seigo-tx",
+		if err := c.appendSignedLocked(s, "saga_step_compensated", "seigo-tx",
 			fmt.Sprintf("Compensated step %s via %s", st.ID, st.CompensateAction),
 			map[string]any{"step_id": st.ID, "compensate_action": st.CompensateAction},
-		)
+		); err != nil {
+			return report, err
+		}
 	}
 
 	if allOK {

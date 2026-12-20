@@ -259,9 +259,9 @@ func (p *PostgresStore) CountRunsSince(ctx context.Context, actionName, sinceUTC
 	var n int
 	var err error
 	if actionName == "" {
-		err = p.pool.QueryRow(ctx, `SELECT COUNT(*) FROM runs WHERE created_at >= $1`, sinceUTC).Scan(&n)
+		err = p.pool.QueryRow(ctx, `SELECT COUNT(*) FROM runs WHERE created_at >= $1 AND state NOT IN ('PENDING', 'FAILED')`, sinceUTC).Scan(&n)
 	} else {
-		err = p.pool.QueryRow(ctx, `SELECT COUNT(*) FROM runs WHERE action_name = $1 AND created_at >= $2`, actionName, sinceUTC).Scan(&n)
+		err = p.pool.QueryRow(ctx, `SELECT COUNT(*) FROM runs WHERE action_name = $1 AND created_at >= $2 AND state NOT IN ('PENDING', 'FAILED')`, actionName, sinceUTC).Scan(&n)
 	}
 	return n, err
 }

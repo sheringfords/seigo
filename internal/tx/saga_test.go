@@ -75,3 +75,40 @@ func TestDependencyClosedCompensationReverseTopologicalOrderAndSignedProof(t *te
 		t.Fatalf("VerifyProof failed: vr=%+v err=%v", vr, err)
 	}
 }
+
+func TestNilExecutorAndMissingCompensateActionFailClosed(t *testing.T) {
+	dir := t.TempDir()
+	id, _, err := proof.LoadOrCreateIdentity(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	coord, err := tx.NewCoordinator(id, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = coord.Begin("tx_nil_exec")
+	_ = coord.AddStep("tx_nil_exec", tx.Step{ID: "A", Action: "write", CompensateAction: "undo"})
+	_ = coord.CommitStep("tx_nil_exec", "A", "run_a")
+
+	// C1: nil executor MUST fail closed and NOT mark step compensated or sign saga_step_compensated.
+	if _, err := coord.FailStepAndCompensate(context.Background(), "tx_nil_exec", "B", "boom", nil); !errors.Is(err, tx.ErrNilCompensateExecutor) {
+		t.Fatalf("expected ErrNilCompensateExecutor, got %v", err)
+	}
+	s, _ := coord.Get("tx_nil_exec")
+	if s.Steps["A"].State != tx.StepCommitted {
+		t.Fatalf("step A should remain COMMITTED after nil executor rejection, got %s", s.Steps["A"].State)
+	}
+	for _, ev := range s.Events {
+		if ev.EventType == "saga_step_compensated" {
+			t.Fatal("signed saga_step_compensated event despite nil executor!")
+		}
+	}
+
+	// Missing CompensateAction MUST also fail closed.
+	_, _ = coord.Begin("tx_missing_comp")
+	_ = coord.AddStep("tx_missing_comp", tx.Step{ID: "A", Action: "write"})
+	_ = coord.CommitStep("tx_missing_comp", "A", "run_a")
+	if _, err := coord.FailStepAndCompensate(context.Background(), "tx_missing_comp", "B", "boom", func(context.Context, tx.Step) error { return nil }); !errors.Is(err, tx.ErrMissingCompensateAction) {
+		t.Fatalf("expected ErrMissingCompensateAction, got %v", err)
+	}
+}

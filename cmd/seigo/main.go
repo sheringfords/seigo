@@ -1102,7 +1102,13 @@ func cmdTx(args []string) int {
 		fmt.Printf("Committed step %s in saga %s\n", *stepID, posID)
 		return 0
 	case "compensate":
-		rep, err := coord.FailStepAndCompensate(context.Background(), posID, *stepID, *reason, nil)
+		eng, cleanup, err := openEngineWithOptions(true, *stateFlag, "")
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			return 1
+		}
+		defer cleanup()
+		rep, err := coord.FailStepAndCompensate(context.Background(), posID, *stepID, *reason, tx.EngineCompensator(eng, posID))
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "error: %v\n", err)
 			return 1

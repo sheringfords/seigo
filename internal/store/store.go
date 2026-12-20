@@ -400,16 +400,17 @@ func (s *Store) ListRuns(ctx context.Context, limit int) ([]RunRecord, error) {
 	return out, err
 }
 
-// CountRunsSince counts runs created at or after sinceUTC (optionally filtered by actionName).
+// CountRunsSince counts active/completed runs created at or after sinceUTC
+// (excluding PENDING candidates being evaluated and FAILED/policy-denied runs).
 func (s *Store) CountRunsSince(ctx context.Context, actionName, sinceUTC string) (int, error) {
 	var n int
 	err := retryBusy(ctx, func() error {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		if actionName == "" {
-			return s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM runs WHERE created_at >= ?`, sinceUTC).Scan(&n)
+			return s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM runs WHERE created_at >= ? AND state NOT IN ('PENDING', 'FAILED')`, sinceUTC).Scan(&n)
 		}
-		return s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM runs WHERE action_name = ? AND created_at >= ?`, actionName, sinceUTC).Scan(&n)
+		return s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM runs WHERE action_name = ? AND created_at >= ? AND state NOT IN ('PENDING', 'FAILED')`, actionName, sinceUTC).Scan(&n)
 	})
 	return n, err
 }
