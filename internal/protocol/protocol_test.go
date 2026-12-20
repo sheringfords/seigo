@@ -89,7 +89,7 @@ func TestRequestHeadersRoundTripOverHTTP(t *testing.T) {
 		t.Fatal(err)
 	}
 	if req.Header.Get(protocol.HeaderIdempotencyKey) != want.IdempotencyKey || req.Header.Get(protocol.HeaderLockTTLMs) != "1500" ||
-		req.Header.Get(protocol.HeaderFenceToken) != "db:ledger:row-17:3:12" || req.Header.Get(protocol.HeaderTaintLabels) != "secret,untrusted_web" {
+		req.Header.Get(protocol.HeaderFenceToken) != "ft1.ZGI6bGVkZ2VyOnJvdy0xNw.3.12" || req.Header.Get(protocol.HeaderTaintLabels) != "secret,untrusted_web" {
 		t.Fatalf("rendered headers: %v", req.Header)
 	}
 	resp, err := http.DefaultClient.Do(req)
@@ -516,6 +516,8 @@ func TestReceiptConcurrentVerify(t *testing.T) {
 // --- Harness connection shims ----------------------------------------------
 
 func TestRenderHarnessConfigLiteralToken(t *testing.T) {
+	// B2-H10: a literal token is validated but never embedded in rendered
+	// output; every harness references the token environment variable.
 	const url, target, tok = "https://seigo.example.test/base/", "payments", "tok_abc.DEF-123~+/="
 	const endpoint = "https://seigo.example.test/base/mcp/payments"
 
@@ -523,7 +525,7 @@ func TestRenderHarnessConfigLiteralToken(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := "claude mcp add --transport http seigo-payments '" + endpoint + "' --header 'Authorization: Bearer " + tok + "' --header 'X-Seigo-Protocol: seigo.wire.v1'\n"
+	want := "claude mcp add --transport http seigo-payments '" + endpoint + "' --header \"Authorization: Bearer ${SEIGO_TOKEN}\" --header 'X-Seigo-Protocol: seigo.wire.v1'\n"
 	if claude != want {
 		t.Fatalf("claude:\n got %q\nwant %q", claude, want)
 	}
@@ -532,9 +534,8 @@ func TestRenderHarnessConfigLiteralToken(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantCodex := "[mcp_servers.seigo-payments]\nurl = \"" + endpoint + "\"\nhttp_headers = { \"Authorization\" = \"Bearer " + tok + "\", \"X-Seigo-Protocol\" = \"seigo.wire.v1\" }\n"
-	if codex != wantCodex {
-		t.Fatalf("codex:\n got %q\nwant %q", codex, wantCodex)
+	if !strings.Contains(codex, `bearer_token_env_var = "SEIGO_TOKEN"`) || !strings.Contains(codex, `url = "`+endpoint+`"`) {
+		t.Fatalf("codex:\n%s", codex)
 	}
 
 	for _, h := range []string{"cursor", "mcp-http"} {
@@ -553,7 +554,7 @@ func TestRenderHarnessConfigLiteralToken(t *testing.T) {
 			t.Fatalf("%s: %v\n%s", h, err, out)
 		}
 		s := doc.MCPServers["seigo-payments"]
-		if s.URL != endpoint || s.Headers["Authorization"] != "Bearer "+tok || s.Headers[protocol.HeaderProtocol] != protocol.ProtocolVersion {
+		if s.URL != endpoint || !strings.Contains(s.Headers["Authorization"], "SEIGO_TOKEN}") || s.Headers[protocol.HeaderProtocol] != protocol.ProtocolVersion {
 			t.Fatalf("%s: %+v", h, s)
 		}
 		if (h == "mcp-http") != (s.Type == "http") {
@@ -569,16 +570,25 @@ func TestRenderHarnessConfigLiteralToken(t *testing.T) {
 	if err := json.Unmarshal([]byte(gen), &g); err != nil {
 		t.Fatal(err)
 	}
-	if g["protocol"] != protocol.ProtocolVersion || g["endpoint"] != endpoint || g["transport"] != "streamable-http" || g["token_env_var"] != nil {
+	if g["protocol"] != protocol.ProtocolVersion || g["endpoint"] != endpoint || g["transport"] != "streamable-http" || g["token_env_var"] != "SEIGO_TOKEN" {
 		t.Fatalf("generic: %v", g)
 	}
-	// Deterministic.
 	for _, h := range protocol.SupportedHarnesses {
-		a, _ := protocol.RenderHarnessConfig(h, url, target, tok)
+		a, err := protocol.RenderHarnessConfig(h, url, target, tok)
+		if err != nil {
+			t.Fatal(err)
+		}
 		b, _ := protocol.RenderHarnessConfig(h, url, target, tok)
 		if a != b || a == "" {
 			t.Fatalf("%s: non-deterministic output", h)
 		}
+		if strings.Contains(a, "tok_abc") || strings.Contains(a, "DEF-123") {
+			t.Fatalf("%s: rendered output leaks the bearer token:\n%s", h, a)
+		}
+	}
+	// The literal token is still validated.
+	if _, err := protocol.RenderHarnessConfig("claude", url, target, "bad token\n"); err == nil {
+		t.Fatal("invalid literal token accepted")
 	}
 }
 
