@@ -811,6 +811,10 @@ func (p *Proxy) handleExistingProxyRun(
 	if err := p.recoverIfStaleDispatched(ctx, &existing); err != nil {
 		return toolErrorResponse(reqID, map[string]any{"error": err.Error()})
 	}
+	// Round 5 B1-M1: a PENDING run whose creator crashed must not brick its key.
+	if _, err := store.RecoverStalePending(ctx, p.store, &existing, store.DefaultPendingStaleAfter, time.Now().UTC()); err != nil {
+		return toolErrorResponse(reqID, map[string]any{"error": err.Error()})
+	}
 
 	switch existing.State {
 	case engine.StateReported, engine.StateVerified:
@@ -1177,7 +1181,10 @@ func (p *Proxy) completeDispatched(ctx context.Context, run store.RunRecord) err
 	if run.DispatchOwner != "" && run.DispatchGeneration > 0 {
 		return p.store.CompleteDispatchedRun(ctx, run.DispatchOwner, run.DispatchGeneration, run)
 	}
-	return p.store.UpdateRun(ctx, run)
+	// Round 5 B1-C4: an outcome write is ALWAYS fenced by (owner, generation).
+	// A run without a dispatch lease never had the right to dispatch, so there
+	// is no unfenced UpdateRun fallback.
+	return fmt.Errorf("%w: run %s has no dispatch lease (owner=%q generation=%d); refusing unfenced outcome write", store.ErrLeaseLost, run.ID, run.DispatchOwner, run.DispatchGeneration)
 }
 
 func (p *Proxy) forwardClaimedCall(

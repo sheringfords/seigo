@@ -7,9 +7,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/reconcile"
 	_ "modernc.org/sqlite"
 )
@@ -190,5 +192,66 @@ func TestCmdDriverVerdicts(t *testing.T) {
 	drv.Timeout = 50 * time.Millisecond
 	if res := drv.Probe(ctx, reconcile.ProbeRequest{}); res.Verdict != reconcile.VerdictInconclusive {
 		t.Fatalf("expected INCONCLUSIVE on timeout, got %+v", res)
+	}
+}
+
+func TestProbeURLRenderingRejectsSteering(t *testing.T) {
+	for _, bad := range []string{"x/../101", "..", "a/b", "a%2Fb", "a?b=1", "a#frag", "a b", "a\nb", "", "a\\b", "1&admin=1"} {
+		if err := reconcile.SafeURLValue(bad); err == nil {
+			t.Errorf("SafeURLValue(%q) accepted an unsafe value", bad)
+		}
+	}
+	for _, good := range []string{"101", "ch_3Nx9", "sha256:abc", "user@example.test", "v1.2.3", "a-b_c~d"} {
+		if err := reconcile.SafeURLValue(good); err != nil {
+			t.Errorf("SafeURLValue(%q): %v", good, err)
+		}
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("probe must not be sent for an unsafe URL, got %s", r.URL.Path)
+	}))
+	defer srv.Close()
+	for _, tmpl := range []string{"/charges/{{.id}}", "/charges/{{printf \"%s\" .id}}", "/charges/{{.id | html}}"} {
+		drv, err := reconcile.FromConfig(&config.ReconcileConfig{Driver: "http", URL: srv.URL + tmpl, ProbeInputs: []string{"id"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res := drv.Probe(context.Background(), reconcile.ProbeRequest{RunID: "r", IdempotencyKey: "k", Inputs: map[string]string{"id": "x/../101"}})
+		if res.Verdict != reconcile.VerdictInconclusive {
+			t.Fatalf("%s: steering value must be INCONCLUSIVE, got %s (%s)", tmpl, res.Verdict, res.Reason)
+		}
+	}
+}
+
+// Round 5 B1-H4: probes never follow redirects, so a redirect can neither
+// receive the probe's credential headers nor decide the verdict.
+func TestProbeDoesNotFollowRedirects(t *testing.T) {
+	var leaked atomic.Value
+	evil := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		leaked.Store(r.Header.Get("Authorization"))
+		w.WriteHeader(http.StatusNotFound) // would read as CONFIRMED_ABSENT
+	}))
+	defer evil.Close()
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, evil.URL+"/elsewhere", http.StatusFound)
+	}))
+	defer origin.Close()
+	drv, err := reconcile.FromConfig(&config.ReconcileConfig{
+		Driver: "http", URL: origin.URL + "/charges/{{.idempotency_key}}",
+		Headers: map[string]string{"Authorization": "Bearer PROBE_SECRET"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Even a caller-supplied client that would follow redirects is overridden.
+	if hd, ok := drv.(interface{ Name() string }); !ok || hd.Name() != "http" {
+		t.Fatalf("unexpected driver %T", drv)
+	}
+	res := drv.Probe(context.Background(), reconcile.ProbeRequest{RunID: "r", IdempotencyKey: "k1"})
+	if res.Verdict == reconcile.VerdictConfirmedAbsent || leaked.Load() != nil {
+		t.Fatalf("redirect was followed: verdict=%s leaked=%v", res.Verdict, leaked.Load())
+	}
+	direct := &reconcile.HTTPDriver{URL: origin.URL + "/x", Client: &http.Client{}}
+	if res := direct.Probe(context.Background(), reconcile.ProbeRequest{RunID: "r"}); res.Verdict == reconcile.VerdictConfirmedAbsent || leaked.Load() != nil {
+		t.Fatalf("caller client followed the redirect: verdict=%s", res.Verdict)
 	}
 }

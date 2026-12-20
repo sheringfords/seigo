@@ -25,6 +25,8 @@ const (
 
 var validActionName = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{1,63}$`)
 
+var validProbeInput = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_]{0,63}$`)
+
 // GuardPolicy configures mandatory v0.6 swarm execution guards (fail-closed when enabled).
 type GuardPolicy struct {
 	RequireLease   bool   `yaml:"require_lease,omitempty"`
@@ -134,6 +136,10 @@ type Action struct {
 type ReconcileConfig struct {
 	Driver           string            `yaml:"driver"` // "http", "sql", "cmd", "postgres", "stripe", "github"
 	Timeout          string            `yaml:"timeout,omitempty"`
+	// ProbeInputs is the explicit allowlist of run inputs a probe template may
+	// reference ({{.name}}). run_id, idempotency_key and action are always
+	// available; every other input is invisible to the probe (Round 5 B1-C2).
+	ProbeInputs []string `yaml:"probe_inputs,omitempty"`
 	URL              string            `yaml:"url,omitempty"`
 	Headers          map[string]string `yaml:"headers,omitempty"`
 	CommittedStatus  []int             `yaml:"committed_status,omitempty"`
@@ -377,6 +383,14 @@ func validatePolicyConfig(scope string, p *PolicyConfig) error {
 func validateReconcileConfig(actionName string, rc *ReconcileConfig) error {
 	if _, err := rc.TimeoutDuration(); err != nil {
 		return fmt.Errorf("action %q: %w", actionName, err)
+	}
+	for _, in := range rc.ProbeInputs {
+		if !validProbeInput.MatchString(in) {
+			return fmt.Errorf("action %q reconcile.probe_inputs entry %q must be a simple identifier", actionName, in)
+		}
+		if strings.HasPrefix(in, "_") {
+			return fmt.Errorf("action %q reconcile.probe_inputs entry %q: server-owned (_-prefixed) inputs are never visible to probes", actionName, in)
+		}
 	}
 	switch strings.ToLower(strings.TrimSpace(rc.Driver)) {
 	case "http":

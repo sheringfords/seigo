@@ -93,10 +93,11 @@ func TestAutoReconcileCommittedOnRetryHTTPDriver(t *testing.T) {
 			Command: `curl -fsS -X POST ` + srv.URL + `/charges/{{.id}}`,
 			Timeout: "5s",
 			Reconcile: &config.ReconcileConfig{
-				Driver:     "http",
-				URL:        srv.URL + "/charges/{{.id}}",
-				JSONField:  "status",
-				JSONEquals: "committed",
+				Driver:      "http",
+				URL:         srv.URL + "/charges/{{.id}}",
+				ProbeInputs: []string{"id"},
+				JSONField:   "status",
+				JSONEquals:  "committed",
 			},
 		},
 	})
@@ -176,10 +177,11 @@ exit 0
 			Command: scriptPath,
 			Timeout: "10s",
 			Reconcile: &config.ReconcileConfig{
-				Driver: "sql",
-				DSN:    dbPath,
-				Query:  "SELECT EXISTS(SELECT 1 FROM applied WHERE id = ?)",
-				Args:   []string{"{{.mig}}"},
+				Driver:      "sql",
+				DSN:         dbPath,
+				Query:       "SELECT EXISTS(SELECT 1 FROM applied WHERE id = ?)",
+				Args:        []string{"{{.mig}}"},
+				ProbeInputs: []string{"mig"},
 			},
 		},
 	})

@@ -8,7 +8,16 @@ import (
 )
 
 // FromConfig constructs a concrete reconciliation Driver from YAML configuration.
+// The driver only ever sees the inputs named in probe_inputs (Round 5 B1-C2).
 func FromConfig(rc *config.ReconcileConfig) (Driver, error) {
+	d, err := fromConfig(rc)
+	if err != nil || d == nil {
+		return d, err
+	}
+	return RestrictInputs(d, rc.ProbeInputs), nil
+}
+
+func fromConfig(rc *config.ReconcileConfig) (Driver, error) {
 	if rc == nil {
 		return nil, nil
 	}

@@ -73,10 +73,19 @@ type Engine struct {
 	Drivers  map[string]reconcile.Driver
 	Notifier *alert.Notifier
 	Guards   *guard.Kernel
-	ownerID  string
+	// PendingStaleAfter overrides store.DefaultPendingStaleAfter (tests).
+	PendingStaleAfter time.Duration
+	ownerID           string
 
 	activeMu sync.Mutex
 	active   map[string]struct{}
+}
+
+func (e *Engine) pendingStaleAfter() time.Duration {
+	if e.PendingStaleAfter > 0 {
+		return e.PendingStaleAfter
+	}
+	return store.DefaultPendingStaleAfter
 }
 
 // RunRequest requests execution (or approval) of a configured Action.
@@ -266,6 +275,10 @@ func (e *Engine) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 	if inputs == nil {
 		inputs = map[string]string{}
 	}
+	// Round 5 B1-C1: server-owned metadata namespaces are never caller-supplied.
+	if err := store.ValidateCallerInputs(inputs); err != nil {
+		return nil, err
+	}
 	for _, reqInput := range act.RequiredInputs {
 		if strings.TrimSpace(inputs[reqInput]) == "" {
 			return nil, fmt.Errorf("action %q requires input %q (--input %s=...)", actionName, reqInput, reqInput)
@@ -415,7 +428,11 @@ func (e *Engine) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 		}, nil
 	}
 
-	if requiresApproval(act) && req.Approve {
+	// Round 5 B1-M4: record the inline approval whenever approval was required —
+	// by require_approval, a require_approval_if policy rule, or the effect
+	// class — so the signed log never shows an approval-gated dispatch without
+	// its approval.
+	if effectiveRequireApproval && req.Approve {
 		if _, err := e.Store.AppendEvent(ctx, e.Identity, proof.Event{
 			RunID:          run.ID,
 			ActionName:     run.ActionName,
@@ -423,7 +440,8 @@ func (e *Engine) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 			EventType:      proof.EventApproved,
 			TimestampUTC:   nowUTC(),
 			Actor:          actor,
-			Summary:        fmt.Sprintf("Run approved inline by %s", actor),
+			Summary:        fmt.Sprintf("Run approved inline by %s (%s)", actor, polRes.Reason),
+			Details:        map[string]any{"matched_rule": polRes.MatchedRule},
 		}); err != nil {
 			return nil, fmt.Errorf("record approved event: %w", err)
 		}
@@ -447,6 +465,10 @@ func (e *Engine) handleExistingRun(
 
 	// Detect crashed DISPATCHED runs and transition them to UNCERTAIN.
 	if err := e.recoverIfStaleDispatched(ctx, &existing); err != nil {
+		return nil, err
+	}
+	// Round 5 B1-M1: a PENDING run whose creator crashed must not brick its key.
+	if _, err := store.RecoverStalePending(ctx, e.Store, &existing, e.pendingStaleAfter(), time.Now().UTC()); err != nil {
 		return nil, err
 	}
 
@@ -863,7 +885,10 @@ func (e *Engine) completeDispatched(ctx context.Context, run store.RunRecord) er
 	if run.DispatchOwner != "" && run.DispatchGeneration > 0 {
 		return e.Store.CompleteDispatchedRun(ctx, run.DispatchOwner, run.DispatchGeneration, run)
 	}
-	return e.Store.UpdateRun(ctx, run)
+	// Round 5 B1-C4: an outcome write is ALWAYS fenced by (owner, generation).
+	// A run without a dispatch lease never had the right to dispatch, so there
+	// is no unfenced UpdateRun fallback.
+	return fmt.Errorf("%w: run %s has no dispatch lease (owner=%q generation=%d); refusing unfenced outcome write", store.ErrLeaseLost, run.ID, run.DispatchOwner, run.DispatchGeneration)
 }
 
 func (e *Engine) dispatchClaimed(
