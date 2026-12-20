@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/sheringfords/seigo/internal/engine"
+	"github.com/sheringfords/seigo/internal/store"
 )
 
 // EngineCompensator returns a CompensateFunc that executes each step's inverse
@@ -39,12 +40,57 @@ func EngineCompensatorWithOptions(eng *engine.Engine, txID string, allowUnverifi
 			return fmt.Errorf("%w: action %q has neither verify_cmd nor reconcile driver (pass allow_unverified to override)", ErrUnverifiedCompensation, actionName)
 		}
 
-		idemKey := fmt.Sprintf("comp:%s:%s", txID, step.ID)
-		// If a prior compensation attempt cleanly FAILED (never UNCERTAIN), allow a fresh attempt key
-		// on subsequent retries so a transient failure does not permanently burn comp:<tx>:<step>.
-		if eng.Store != nil && step.CompAttempt > 1 {
-			if prev, gErr := eng.Store.GetRunByIdempotencyKey(ctx, idemKey); gErr == nil && prev.State == engine.StateFailed {
-				idemKey = fmt.Sprintf("comp:%s:%s:%d", txID, step.ID, step.CompAttempt)
+		// N-2: Walk ALL existing compensation attempt keys (comp:<tx>:<step>, :2, :3, ...)
+		// before choosing a key:
+		//  - If ANY existing attempt is UNCERTAIN/DISPATCHED/AWAITING_APPROVAL -> fail closed
+		//    with ErrCompensationUncertain and NEVER rotate to a new key (prevents double refund).
+		//  - If ANY existing attempt already succeeded (VERIFIED, RECONCILED succeeded, or
+		//    REPORTED_SUCCESS when allowUnverified) -> treat as already compensated.
+		//  - Only rotate to :<n+1> when all existing attempts are confirmed FAILED / non-succeeded.
+		baseKey := fmt.Sprintf("comp:%s:%s", txID, step.ID)
+		idemKey := baseKey
+		if eng.Store != nil {
+			const maxAttempts = 64
+			for attempt := 1; attempt <= maxAttempts; attempt++ {
+				cand := baseKey
+				if attempt > 1 {
+					cand = fmt.Sprintf("%s:%d", baseKey, attempt)
+				}
+				prev, gErr := eng.Store.GetRunByIdempotencyKey(ctx, cand)
+				if errors.Is(gErr, store.ErrNotFound) {
+					idemKey = cand
+					break
+				}
+				if gErr != nil {
+					return fmt.Errorf("inspect compensation attempt %q: %w", cand, gErr)
+				}
+				switch prev.State {
+				case engine.StateUncertain, engine.StateDispatched, engine.StateAwaitingApproval, engine.StatePending:
+					return fmt.Errorf("%w: prior compensation attempt %q is in state %s (reconcile before resuming)", ErrCompensationUncertain, cand, prev.State)
+				case engine.StateVerified:
+					return nil
+				case engine.StateReconciled:
+					if prev.ReconciliationDisposition == "" || prev.ReconciliationDisposition == engine.DispositionSucceeded {
+						return nil
+					}
+					// Reconciled as failed or rolled_back -> safe to check next attempt slot.
+				case engine.StateReported:
+					if allowUnverified {
+						return nil
+					}
+					return fmt.Errorf("%w: prior compensation attempt %q only reached REPORTED_SUCCESS", ErrUnverifiedCompensation, cand)
+				case engine.StateFailed:
+					// Confirmed failed -> safe to check next attempt slot.
+				case engine.StateRetryableConflict:
+					// Reuse this attempt key so it can be cleanly reclaimed.
+					idemKey = cand
+					attempt = maxAttempts // break loop
+				default:
+					return fmt.Errorf("%w: prior compensation attempt %q in unexpected state %s", ErrCompensationUncertain, cand, prev.State)
+				}
+				if attempt == maxAttempts && idemKey == baseKey {
+					return fmt.Errorf("compensation attempt limit (%d) exceeded for step %q", maxAttempts, step.ID)
+				}
 			}
 		}
 
@@ -66,8 +112,13 @@ func EngineCompensatorWithOptions(eng *engine.Engine, txID string, allowUnverifi
 		switch res.Run.State {
 		case engine.StateUncertain, engine.StateDispatched, engine.StateAwaitingApproval:
 			return fmt.Errorf("%w: compensation %q for step %q ended in %s", ErrCompensationUncertain, actionName, step.ID, res.Run.State)
-		case engine.StateVerified, engine.StateReconciled:
+		case engine.StateVerified:
 			return nil
+		case engine.StateReconciled:
+			if res.Run.ReconciliationDisposition == "" || res.Run.ReconciliationDisposition == engine.DispositionSucceeded {
+				return nil
+			}
+			return fmt.Errorf("compensation %q for step %q reconciled as %s", actionName, step.ID, res.Run.ReconciliationDisposition)
 		case engine.StateReported:
 			if allowUnverified {
 				return nil

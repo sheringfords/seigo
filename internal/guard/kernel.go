@@ -405,7 +405,12 @@ func StartLeaseRenewerWithFence(
 					}
 				}
 				if kernel != nil && fenceTok != nil {
-					_ = kernel.RenewFence(fenceTok, leaseTTL)
+					if err := kernel.RenewFence(fenceTok, leaseTTL); err != nil {
+						if onLeaseLost != nil {
+							onLeaseLost()
+						}
+						return
+					}
 				}
 			}
 		}

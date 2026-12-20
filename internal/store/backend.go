@@ -15,6 +15,7 @@ type Backend interface {
 	CreateRun(ctx context.Context, r RunRecord) error
 	CreateRunIfNotExists(ctx context.Context, r RunRecord) (RunRecord, bool, error)
 	ClaimTransition(ctx context.Context, runID, fromState, toState string, dispatchPID int, errorSummary, updatedAt string) (bool, error)
+	TransitionRunState(ctx context.Context, runID, fromState, toState, errorSummary, updatedAt string) (bool, error)
 	ClaimDispatchLease(ctx context.Context, runID, fromState, ownerID, leaseExpiresAt, updatedAt string) (int64, bool, error)
 	RenewDispatchLease(ctx context.Context, runID, ownerID string, generation int64, leaseExpiresAt, updatedAt string) (bool, error)
 	CompleteDispatchedRun(ctx context.Context, ownerID string, generation int64, r RunRecord) error

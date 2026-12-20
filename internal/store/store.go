@@ -497,6 +497,31 @@ ON CONFLICT(namespace, key) DO UPDATE SET value_json = excluded.value_json, upda
 	})
 }
 
+// TransitionRunState performs a strict compare-and-swap state transition
+// (`WHERE id = ? AND state = ?`) so a creator can never overwrite a run
+// that has already moved out of fromState (e.g. PENDING).
+func (s *Store) TransitionRunState(ctx context.Context, runID, fromState, toState, errorSummary, updatedAt string) (bool, error) {
+	var ok bool
+	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		res, err := conn.ExecContext(ctx, `
+UPDATE runs
+SET state = ?, error_summary = ?, updated_at = ?
+WHERE id = ? AND state = ?`,
+			toState, errorSummary, updatedAt, runID, fromState,
+		)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		ok = n == 1
+		return nil
+	})
+	return ok, err
+}
+
 // CompleteDispatchedRun conditionally updates a DISPATCHED run ONLY if it is still
 // owned by (ownerID, generation) in state DISPATCHED. Returns ErrLeaseLost if the
 // lease expired and another worker/recovery already transitioned the run (e.g. to UNCERTAIN).
@@ -627,26 +652,26 @@ func (s *Store) ListRuns(ctx context.Context, limit int) ([]RunRecord, error) {
 }
 
 // CountRunsSince counts active/completed runs created at or after sinceUTC
-// (excluding PENDING candidates being evaluated and FAILED/policy-denied runs).
-// Supports trailing "*" prefix matching (e.g. "http:stripe:*").
+// (excluding PENDING, RETRYABLE_CONFLICT, and FAILED/policy-denied runs).
+// Supports exact case-sensitive trailing "*" prefix matching (immune to LIKE wildcards).
 func (s *Store) CountRunsSince(ctx context.Context, actionName, sinceUTC string) (int, error) {
 	var n int
 	err := retryBusy(ctx, func() error {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		if actionName == "" {
-			return s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM runs WHERE created_at >= ? AND state NOT IN ('PENDING', 'FAILED')`, sinceUTC).Scan(&n)
+			return s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM runs WHERE created_at >= ? AND state NOT IN ('PENDING', 'RETRYABLE_CONFLICT', 'FAILED')`, sinceUTC).Scan(&n)
 		}
 		if strings.HasSuffix(actionName, "*") {
-			prefix := strings.TrimSuffix(actionName, "*") + "%"
-			return s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM runs WHERE action_name LIKE ? AND created_at >= ? AND state NOT IN ('PENDING', 'FAILED')`, prefix, sinceUTC).Scan(&n)
+			prefix := strings.TrimSuffix(actionName, "*")
+			return s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM runs WHERE substr(action_name, 1, length(?)) = ? AND created_at >= ? AND state NOT IN ('PENDING', 'RETRYABLE_CONFLICT', 'FAILED')`, prefix, prefix, sinceUTC).Scan(&n)
 		}
-		return s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM runs WHERE action_name = ? AND created_at >= ? AND state NOT IN ('PENDING', 'FAILED')`, actionName, sinceUTC).Scan(&n)
+		return s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM runs WHERE action_name = ? AND created_at >= ? AND state NOT IN ('PENDING', 'RETRYABLE_CONFLICT', 'FAILED')`, actionName, sinceUTC).Scan(&n)
 	})
 	return n, err
 }
 
-// CountOpenUncertain counts runs currently in UNCERTAIN state (optionally filtered by actionName or trailing "*" prefix).
+// CountOpenUncertain counts runs currently in UNCERTAIN state (optionally filtered by actionName or exact trailing "*" prefix).
 func (s *Store) CountOpenUncertain(ctx context.Context, actionName string) (int, error) {
 	var n int
 	err := retryBusy(ctx, func() error {
@@ -656,8 +681,8 @@ func (s *Store) CountOpenUncertain(ctx context.Context, actionName string) (int,
 			return s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM runs WHERE state = 'UNCERTAIN'`).Scan(&n)
 		}
 		if strings.HasSuffix(actionName, "*") {
-			prefix := strings.TrimSuffix(actionName, "*") + "%"
-			return s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM runs WHERE state = 'UNCERTAIN' AND action_name LIKE ?`, prefix).Scan(&n)
+			prefix := strings.TrimSuffix(actionName, "*")
+			return s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM runs WHERE state = 'UNCERTAIN' AND substr(action_name, 1, length(?)) = ?`, prefix, prefix).Scan(&n)
 		}
 		return s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM runs WHERE state = 'UNCERTAIN' AND action_name = ?`, actionName).Scan(&n)
 	})

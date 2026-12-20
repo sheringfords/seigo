@@ -551,6 +551,46 @@ func (p *Proxy) inspectToolsList(respLine []byte) {
 	}
 }
 
+func (p *Proxy) resolveToolPolicy(actionName, toolName string) (gp config.GuardPolicy, localPol *config.PolicyConfig, requireApproval bool) {
+	var globalGP, localGP *config.GuardPolicy
+	if p.cfg != nil {
+		globalGP = p.cfg.Guards
+		if t, ok := p.cfg.Targets[p.scope]; ok {
+			localGP = t.Guards
+			localPol = t.Policy
+			requireApproval = t.RequireApproval
+		}
+		if act, ok := p.cfg.Actions[actionName]; ok {
+			if act.Guards != nil {
+				localGP = act.Guards
+			}
+			if act.Policy != nil {
+				localPol = act.Policy
+			}
+			requireApproval = requireApproval || act.RequireApproval
+		} else if act, ok := p.cfg.Actions[toolName]; ok {
+			if act.Guards != nil {
+				localGP = act.Guards
+			}
+			if act.Policy != nil {
+				localPol = act.Policy
+			}
+			requireApproval = requireApproval || act.RequireApproval
+		}
+	}
+	return guard.MergePolicy(globalGP, localGP), localPol, requireApproval
+}
+
+func sanitizeProxyProbe(pr reconcile.ProbeResult) reconcile.ProbeResult {
+	pr.Reason = proof.RedactTextSecrets(pr.Reason)
+	if len(pr.Evidence) > 0 {
+		if m, ok := proof.RedactAny(pr.Evidence).(map[string]any); ok {
+			pr.Evidence = m
+		}
+	}
+	return pr
+}
+
 func (p *Proxy) handleMutatingToolCall(
 	ctx context.Context,
 	reqID json.RawMessage,
@@ -572,38 +612,7 @@ func (p *Proxy) handleMutatingToolCall(
 	}
 	actionName := "mcp:" + p.scope + ":" + params.Name
 
-	// M-e: Resolve per-tool / per-target PolicyConfig and GuardPolicy from seigo.yaml.
-	var (
-		globalGP        *config.GuardPolicy
-		localGP         *config.GuardPolicy
-		localPol        *config.PolicyConfig
-		requireApproval bool
-	)
-	if p.cfg != nil {
-		globalGP = p.cfg.Guards
-		if t, ok := p.cfg.Targets[p.scope]; ok {
-			localGP = t.Guards
-			localPol = t.Policy
-			requireApproval = t.RequireApproval
-		}
-		if act, ok := p.cfg.Actions[actionName]; ok {
-			if act.Guards != nil {
-				localGP = act.Guards
-			}
-			if act.Policy != nil {
-				localPol = act.Policy
-			}
-			requireApproval = requireApproval || act.RequireApproval
-		} else if act, ok := p.cfg.Actions[params.Name]; ok {
-			if act.Guards != nil {
-				localGP = act.Guards
-			}
-			if act.Policy != nil {
-				localPol = act.Policy
-			}
-			requireApproval = requireApproval || act.RequireApproval
-		}
-	}
+	gp, localPol, requireApproval := p.resolveToolPolicy(actionName, params.Name)
 
 	// C2/D1: Enforce Airlock quarantine & Checkpoint Epoch via shared guard kernel BEFORE creating/replaying any run.
 	gReq := p.baseGuard
@@ -611,7 +620,6 @@ func (p *Proxy) handleMutatingToolCall(
 	gReq.DefaultResource = params.Name
 	gReq.OwnerID = p.ownerID
 	gReq.MinLockTTL = p.callTimeout + 30*time.Second
-	gp := guard.MergePolicy(globalGP, localGP)
 	if err := p.guards.CheckIdentityAndEpoch(gReq, gp); err != nil {
 		return toolErrorResponse(reqID, map[string]any{"error": err.Error()})
 	}
@@ -656,14 +664,11 @@ func (p *Proxy) handleMutatingToolCall(
 		return p.handleExistingProxyRun(ctx, reqID, run, params, rawLine, roundTrip)
 	}
 
-	// Enforce global circuit breaker AND per-tool/target policy if configured (H-1/M-e).
+	// Enforce global circuit breaker AND per-tool/target policy if configured (H-1/M-e/N-1).
 	policyScope := "mcp:" + p.scope + ":*"
 	if p.cfg != nil && p.cfg.CircuitBreaker != nil {
 		if polRes, err := policy.Evaluate(ctx, p.store, policyScope, p.cfg.CircuitBreaker, argParams, false); err != nil {
-			run.State = engine.StateFailed
-			run.ErrorSummary = err.Error()
-			run.UpdatedAt = nowUTC()
-			if uErr := p.store.UpdateRun(ctx, run); uErr != nil {
+			if _, uErr := p.store.TransitionRunState(ctx, run.ID, engine.StatePending, engine.StateFailed, err.Error(), nowUTC()); uErr != nil {
 				return toolErrorResponse(reqID, map[string]any{"error": fmt.Sprintf("persist circuit failure: %v", uErr), "run_id": run.ID})
 			}
 			return toolErrorResponse(reqID, map[string]any{"error": "circuit_breaker_open", "detail": polRes.Reason, "run_id": run.ID})
@@ -672,18 +677,13 @@ func (p *Proxy) handleMutatingToolCall(
 	if localPol != nil || requireApproval {
 		polRes, err := policy.Evaluate(ctx, p.store, policyScope, localPol, argParams, requireApproval)
 		if err != nil {
-			run.State = engine.StateFailed
-			run.ErrorSummary = err.Error()
-			run.UpdatedAt = nowUTC()
-			if uErr := p.store.UpdateRun(ctx, run); uErr != nil {
+			if _, uErr := p.store.TransitionRunState(ctx, run.ID, engine.StatePending, engine.StateFailed, err.Error(), nowUTC()); uErr != nil {
 				return toolErrorResponse(reqID, map[string]any{"error": fmt.Sprintf("persist policy failure: %v", uErr), "run_id": run.ID})
 			}
 			return toolErrorResponse(reqID, map[string]any{"error": "policy_denied", "detail": polRes.Reason, "run_id": run.ID})
 		}
 		if polRes.Decision == policy.DecisionRequireApproval {
-			run.State = engine.StateAwaitingApproval
-			run.UpdatedAt = nowUTC()
-			if uErr := p.store.UpdateRun(ctx, run); uErr != nil {
+			if _, uErr := p.store.TransitionRunState(ctx, run.ID, engine.StatePending, engine.StateAwaitingApproval, "", nowUTC()); uErr != nil {
 				return toolErrorResponse(reqID, map[string]any{"error": fmt.Sprintf("persist awaiting_approval: %v", uErr), "run_id": run.ID})
 			}
 			return toolErrorResponse(reqID, map[string]any{
@@ -715,11 +715,12 @@ func (p *Proxy) handleMutatingToolCall(
 
 	fenceTok, gErr := p.guards.CheckExecutionAndAcquire(gReq, gp, argParams)
 	if gErr != nil {
-		if !errors.Is(gErr, guard.ErrResourceConflict) {
-			run.State = engine.StateFailed
-			run.ErrorSummary = gErr.Error()
-			run.UpdatedAt = nowUTC()
-			if uErr := p.store.UpdateRun(ctx, run); uErr != nil {
+		if errors.Is(gErr, guard.ErrResourceConflict) {
+			if _, uErr := p.store.TransitionRunState(ctx, run.ID, engine.StatePending, engine.StateRetryableConflict, gErr.Error(), nowUTC()); uErr != nil {
+				return toolErrorResponse(reqID, map[string]any{"error": fmt.Sprintf("persist retryable_conflict: %v", uErr), "run_id": run.ID})
+			}
+		} else {
+			if _, uErr := p.store.TransitionRunState(ctx, run.ID, engine.StatePending, engine.StateFailed, gErr.Error(), nowUTC()); uErr != nil {
 				return toolErrorResponse(reqID, map[string]any{"error": fmt.Sprintf("persist guard failure: %v", uErr), "run_id": run.ID})
 			}
 		}
@@ -832,6 +833,68 @@ func (p *Proxy) handleExistingProxyRun(
 			"reconcile_hint":       fmt.Sprintf("seigo reconcile %s --disposition <succeeded|failed|rolled_back> --reason \"...\"", existing.ID),
 		})
 
+	case engine.StateRetryableConflict:
+		// M-4/N-1: Re-run full policy + per-target/tool GuardPolicy + guards before reclaiming RETRYABLE_CONFLICT.
+		gp, localPol, requireApproval := p.resolveToolPolicy(existing.ActionName, params.Name)
+		restoredReq := guard.RestoreFromInputs(existing.Inputs, existing.ActionName, params.Name, p.ownerID)
+		if restoredReq.AgentID == "" {
+			restoredReq.AgentID = p.baseGuard.AgentID
+		}
+		restoredReq.MinLockTTL = p.callTimeout + 30*time.Second
+		if err := p.guards.CheckIdentityAndEpoch(restoredReq, gp); err != nil {
+			return toolErrorResponse(reqID, map[string]any{"error": err.Error()})
+		}
+		argParams, argErr := policy.ParamsFromJSONStrict(params.Arguments)
+		if argErr != nil {
+			return toolErrorResponse(reqID, map[string]any{"error": argErr.Error()})
+		}
+		policyScope := "mcp:" + p.scope + ":*"
+		if p.cfg != nil && p.cfg.CircuitBreaker != nil {
+			if polRes, err := policy.Evaluate(ctx, p.store, policyScope, p.cfg.CircuitBreaker, argParams, false); err != nil {
+				return toolErrorResponse(reqID, map[string]any{"error": "circuit_breaker_open", "detail": polRes.Reason, "run_id": existing.ID})
+			}
+		}
+		if localPol != nil || requireApproval {
+			polRes, err := policy.Evaluate(ctx, p.store, policyScope, localPol, argParams, requireApproval)
+			if err != nil {
+				return toolErrorResponse(reqID, map[string]any{"error": "policy_denied", "detail": polRes.Reason, "run_id": existing.ID})
+			}
+			if polRes.Decision == policy.DecisionRequireApproval {
+				_, _ = p.store.TransitionRunState(ctx, existing.ID, engine.StateRetryableConflict, engine.StateAwaitingApproval, "", nowUTC())
+				return toolErrorResponse(reqID, map[string]any{
+					"approval_required": true, "state": engine.StateAwaitingApproval, "run_id": existing.ID, "reason": polRes.Reason,
+				})
+			}
+		}
+		fenceTok, gErr := p.guards.CheckExecutionAndAcquire(restoredReq, gp, argParams)
+		if gErr != nil {
+			return toolErrorResponse(reqID, map[string]any{"error": gErr.Error(), "run_id": existing.ID})
+		}
+		pid := os.Getpid()
+		leaseExp := time.Now().UTC().Add(p.callTimeout + 30*time.Second).Format(time.RFC3339Nano)
+		p.markActive(existing.ID)
+		gen, claimed, err := p.store.ClaimDispatchLease(ctx, existing.ID, engine.StateRetryableConflict, p.ownerID, leaseExp, nowUTC())
+		if err != nil {
+			p.unmarkActive(existing.ID)
+			_ = p.guards.AbortFence(fenceTok)
+			return toolErrorResponse(reqID, map[string]any{"error": err.Error()})
+		}
+		if !claimed {
+			p.unmarkActive(existing.ID)
+			_ = p.guards.AbortFence(fenceTok)
+			return toolErrorResponse(reqID, map[string]any{
+				"error": "operation is already in flight; refusing concurrent duplicate dispatch",
+				"run_id": existing.ID, "operation_key": existing.IdempotencyKey, "state": existing.State,
+			})
+		}
+		defer p.unmarkActive(existing.ID)
+		existing.State = engine.StateDispatched
+		existing.DispatchPID = pid
+		existing.DispatchOwner = p.ownerID
+		existing.DispatchGeneration = gen
+		existing.LeaseExpiresAt = leaseExp
+		return p.forwardClaimedCall(ctx, reqID, existing, params, rawLine, roundTrip, fenceTok)
+
 	default:
 		// PENDING or live DISPATCHED in flight.
 		return toolErrorResponse(reqID, map[string]any{
@@ -865,13 +928,13 @@ func (p *Proxy) handleUncertainProxyRunWithDriver(
 	rawLine []byte,
 	roundTrip func(context.Context, json.RawMessage, []byte) ([]byte, error),
 ) rpcMessage {
-	probeRes := drv.Probe(ctx, reconcile.ProbeRequest{
+	probeRes := sanitizeProxyProbe(drv.Probe(ctx, reconcile.ProbeRequest{
 		RunID:          existing.ID,
 		ActionName:     existing.ActionName,
 		IdempotencyKey: existing.IdempotencyKey,
 		Inputs:         existing.Inputs,
 		WorkDir:        p.workDir,
-	})
+	}))
 	autoActor := "seigo-auto:" + probeRes.Driver
 
 	switch probeRes.Verdict {
@@ -932,16 +995,13 @@ func (p *Proxy) handleUncertainProxyRunWithDriver(
 		}, false)
 
 	case reconcile.VerdictConfirmedAbsent:
-		// Re-enforce persisted guards before absent retry.
+		// M-4/M-7: Re-enforce persisted guards with per-target/tool GuardPolicy and MinLockTTL before absent retry.
+		gp, _, _ := p.resolveToolPolicy(existing.ActionName, params.Name)
 		restoredReq := guard.RestoreFromInputs(existing.Inputs, existing.ActionName, params.Name, p.ownerID)
 		if restoredReq.AgentID == "" {
 			restoredReq.AgentID = p.baseGuard.AgentID
 		}
-		var globalGP *config.GuardPolicy
-		if p.cfg != nil {
-			globalGP = p.cfg.Guards
-		}
-		gp := guard.MergePolicy(globalGP, nil)
+		restoredReq.MinLockTTL = p.callTimeout + 30*time.Second
 		if err := p.guards.CheckIdentityAndEpoch(restoredReq, gp); err != nil {
 			return toolErrorResponse(reqID, map[string]any{"error": err.Error()})
 		}

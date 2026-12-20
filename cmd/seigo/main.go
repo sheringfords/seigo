@@ -1245,6 +1245,7 @@ func cmdQuarantine(args []string) int {
 	reason := fs.String("reason", "operator quarantine", "reason for surgical quarantine")
 	stateFlag := fs.String("state", "", "shared state directory")
 	dsnFlag := fs.String("dsn", "", "PostgreSQL DSN (overrides SEIGO_DSN)")
+	isTx := fs.Bool("tx", false, "explicitly quarantine target as a transaction ID")
 	if err := fs.Parse(rest); err != nil {
 		return 2
 	}
@@ -1252,7 +1253,7 @@ func cmdQuarantine(args []string) int {
 		target = fs.Arg(0)
 	}
 	if target == "" {
-		fmt.Fprintln(os.Stderr, "usage: seigo quarantine <agent-or-run-id> [--reason \"...\"] [--state <dir>]")
+		fmt.Fprintln(os.Stderr, "usage: seigo quarantine <agent-or-run-id> [--tx] [--reason \"...\"] [--state <dir>]")
 		return 2
 	}
 
@@ -1268,7 +1269,12 @@ func cmdQuarantine(args []string) int {
 	}
 	defer func() { _ = be.Close() }()
 	al := airlock.NewWithBackend(be)
-	rep, err := al.Quarantine(target, *reason)
+	var rep *airlock.QuarantineReport
+	if *isTx {
+		rep, err = al.QuarantineTx(target, *reason)
+	} else {
+		rep, err = al.Quarantine(target, *reason)
+	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		return 1

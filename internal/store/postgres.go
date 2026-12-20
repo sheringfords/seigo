@@ -314,6 +314,19 @@ ON CONFLICT (namespace, key) DO UPDATE SET value_json = EXCLUDED.value_json, upd
 	return tx.Commit(ctx)
 }
 
+func (p *PostgresStore) TransitionRunState(ctx context.Context, runID, fromState, toState, errorSummary, updatedAt string) (bool, error) {
+	tag, err := p.pool.Exec(ctx, `
+UPDATE runs
+SET state = $1, error_summary = $2, updated_at = $3
+WHERE id = $4 AND state = $5`,
+		toState, errorSummary, updatedAt, runID, fromState,
+	)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
+}
+
 func (p *PostgresStore) CompleteDispatchedRun(ctx context.Context, ownerID string, generation int64, r RunRecord) error {
 	tag, err := p.pool.Exec(ctx, `
 UPDATE runs SET
@@ -444,12 +457,12 @@ func (p *PostgresStore) CountRunsSince(ctx context.Context, actionName, sinceUTC
 	var n int
 	var err error
 	if actionName == "" {
-		err = p.pool.QueryRow(ctx, `SELECT COUNT(*) FROM runs WHERE created_at >= $1 AND state NOT IN ('PENDING', 'FAILED')`, sinceUTC).Scan(&n)
+		err = p.pool.QueryRow(ctx, `SELECT COUNT(*) FROM runs WHERE created_at >= $1 AND state NOT IN ('PENDING', 'RETRYABLE_CONFLICT', 'FAILED')`, sinceUTC).Scan(&n)
 	} else if len(actionName) > 0 && actionName[len(actionName)-1] == '*' {
-		prefix := actionName[:len(actionName)-1] + "%"
-		err = p.pool.QueryRow(ctx, `SELECT COUNT(*) FROM runs WHERE action_name LIKE $1 AND created_at >= $2 AND state NOT IN ('PENDING', 'FAILED')`, prefix, sinceUTC).Scan(&n)
+		prefix := actionName[:len(actionName)-1]
+		err = p.pool.QueryRow(ctx, `SELECT COUNT(*) FROM runs WHERE left(action_name, length($1)) = $1 AND created_at >= $2 AND state NOT IN ('PENDING', 'RETRYABLE_CONFLICT', 'FAILED')`, prefix, sinceUTC).Scan(&n)
 	} else {
-		err = p.pool.QueryRow(ctx, `SELECT COUNT(*) FROM runs WHERE action_name = $1 AND created_at >= $2 AND state NOT IN ('PENDING', 'FAILED')`, actionName, sinceUTC).Scan(&n)
+		err = p.pool.QueryRow(ctx, `SELECT COUNT(*) FROM runs WHERE action_name = $1 AND created_at >= $2 AND state NOT IN ('PENDING', 'RETRYABLE_CONFLICT', 'FAILED')`, actionName, sinceUTC).Scan(&n)
 	}
 	return n, err
 }
@@ -460,8 +473,8 @@ func (p *PostgresStore) CountOpenUncertain(ctx context.Context, actionName strin
 	if actionName == "" {
 		err = p.pool.QueryRow(ctx, `SELECT COUNT(*) FROM runs WHERE state = 'UNCERTAIN'`).Scan(&n)
 	} else if len(actionName) > 0 && actionName[len(actionName)-1] == '*' {
-		prefix := actionName[:len(actionName)-1] + "%"
-		err = p.pool.QueryRow(ctx, `SELECT COUNT(*) FROM runs WHERE state = 'UNCERTAIN' AND action_name LIKE $1`, prefix).Scan(&n)
+		prefix := actionName[:len(actionName)-1]
+		err = p.pool.QueryRow(ctx, `SELECT COUNT(*) FROM runs WHERE state = 'UNCERTAIN' AND left(action_name, length($1)) = $1`, prefix).Scan(&n)
 	} else {
 		err = p.pool.QueryRow(ctx, `SELECT COUNT(*) FROM runs WHERE state = 'UNCERTAIN' AND action_name = $1`, actionName).Scan(&n)
 	}

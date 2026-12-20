@@ -303,6 +303,76 @@ func (a *Airlock) Quarantine(target, reason string) (*QuarantineReport, error) {
 	return &report, nil
 }
 
+// QuarantineTx explicitly quarantines a transaction ID (including unprefixed unseen tx IDs
+// like "payroll-batch-7") along with any recorded runs/agents belonging to that tx and their
+// downstream provenance subgraphs.
+func (a *Airlock) QuarantineTx(txID, reason string) (*QuarantineReport, error) {
+	tid := strings.TrimSpace(txID)
+	if tid == "" {
+		return nil, errors.New("tx_id is required")
+	}
+	if strings.TrimSpace(reason) == "" {
+		reason = "tx quarantined by operator/airlock"
+	}
+	var report QuarantineReport
+	err := a.mutate(func(ps *persistedState) error {
+		children := make(map[string][]string)
+		var queue []string
+		taintedRuns := make(map[string]bool)
+		taintedAgents := make(map[string]bool)
+		for _, n := range ps.Nodes {
+			if n.ParentRunID != "" {
+				children[n.ParentRunID] = append(children[n.ParentRunID], n.RunID)
+			}
+			if n.TxID == tid {
+				taintedRuns[n.RunID] = true
+				queue = append(queue, n.RunID)
+				if n.AgentID != "" {
+					taintedAgents[n.AgentID] = true
+				}
+			}
+		}
+		for len(queue) > 0 {
+			curr := queue[0]
+			queue = queue[1:]
+			for _, childRunID := range children[curr] {
+				if !taintedRuns[childRunID] {
+					taintedRuns[childRunID] = true
+					queue = append(queue, childRunID)
+					if childNode, ok := ps.Nodes[childRunID]; ok && childNode.AgentID != "" {
+						taintedAgents[childNode.AgentID] = true
+					}
+				}
+			}
+		}
+		ps.QuarantinedTxs[tid] = reason
+		var runsOut, agentsOut []string
+		for rid := range taintedRuns {
+			ps.QuarantinedRuns[rid] = reason
+			runsOut = append(runsOut, rid)
+		}
+		for aid := range taintedAgents {
+			ps.QuarantinedAgents[aid] = reason
+			agentsOut = append(agentsOut, aid)
+		}
+		sort.Strings(runsOut)
+		sort.Strings(agentsOut)
+		report = QuarantineReport{
+			Target:            tid,
+			Reason:            reason,
+			QuarantinedAgents: agentsOut,
+			QuarantinedRuns:   runsOut,
+			QuarantinedTxs:    []string{tid},
+			QuarantinedAt:     time.Now().UTC().Format("2006-01-02T15:04:05.000000Z"),
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &report, nil
+}
+
 // CheckAllowed fails closed with ErrQuarantined if global wildcard ("*"),
 // the agent, parent run, run ID, or tx ID lies inside a quarantined provenance
 // subgraph. Healthy branches return nil.

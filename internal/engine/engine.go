@@ -28,14 +28,15 @@ import (
 
 // Honest Run states.
 const (
-	StatePending          = "PENDING"
-	StateAwaitingApproval = "AWAITING_APPROVAL"
-	StateDispatched       = "DISPATCHED"
-	StateReported         = "REPORTED_SUCCESS"
-	StateVerified         = "VERIFIED"
-	StateFailed           = "FAILED"
-	StateUncertain        = "UNCERTAIN"
-	StateReconciled       = "RECONCILED"
+	StatePending           = "PENDING"
+	StateRetryableConflict = "RETRYABLE_CONFLICT"
+	StateAwaitingApproval  = "AWAITING_APPROVAL"
+	StateDispatched        = "DISPATCHED"
+	StateReported          = "REPORTED_SUCCESS"
+	StateVerified          = "VERIFIED"
+	StateFailed            = "FAILED"
+	StateUncertain         = "UNCERTAIN"
+	StateReconciled        = "RECONCILED"
 )
 
 // Valid Reconciliation dispositions.
@@ -335,10 +336,7 @@ func (e *Engine) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 	params := policy.ParamsFromStrings(inputs)
 	if e.Config != nil && e.Config.CircuitBreaker != nil {
 		if _, err := policy.Evaluate(ctx, e.Store, actionName, e.Config.CircuitBreaker, params, false); err != nil {
-			run.State = StateFailed
-			run.ErrorSummary = err.Error()
-			run.UpdatedAt = nowUTC()
-			if uErr := e.Store.UpdateRun(ctx, run); uErr != nil {
+			if _, uErr := e.Store.TransitionRunState(ctx, run.ID, StatePending, StateFailed, err.Error(), nowUTC()); uErr != nil {
 				return nil, fmt.Errorf("%w (persist failed state: %v)", err, uErr)
 			}
 			return nil, err
@@ -346,10 +344,7 @@ func (e *Engine) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 	}
 	polRes, err := policy.Evaluate(ctx, e.Store, actionName, act.Policy, params, act.RequireApproval)
 	if err != nil {
-		run.State = StateFailed
-		run.ErrorSummary = err.Error()
-		run.UpdatedAt = nowUTC()
-		if uErr := e.Store.UpdateRun(ctx, run); uErr != nil {
+		if _, uErr := e.Store.TransitionRunState(ctx, run.ID, StatePending, StateFailed, err.Error(), nowUTC()); uErr != nil {
 			return nil, fmt.Errorf("%w (persist failed state: %v)", err, uErr)
 		}
 		return nil, err
@@ -375,13 +370,22 @@ func (e *Engine) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 		return nil, fmt.Errorf("record authorized event: %w", err)
 	}
 
-	// Approval gate.
+	// Approval gate (CAS PENDING -> AWAITING_APPROVAL so concurrent callers can never race).
 	if effectiveRequireApproval && !req.Approve {
-		run.State = StateAwaitingApproval
-		run.UpdatedAt = nowUTC()
-		if err := e.Store.UpdateRun(ctx, run); err != nil {
+		nowApp := nowUTC()
+		ok, err := e.Store.TransitionRunState(ctx, run.ID, StatePending, StateAwaitingApproval, "", nowApp)
+		if err != nil {
 			return nil, fmt.Errorf("update awaiting approval: %w", err)
 		}
+		if !ok {
+			refreshed, gErr := e.Store.GetRunByID(ctx, run.ID)
+			if gErr != nil {
+				return nil, gErr
+			}
+			return &RunResult{Run: *refreshed, Deduplicated: true, AwaitingApproval: refreshed.State == StateAwaitingApproval}, nil
+		}
+		run.State = StateAwaitingApproval
+		run.UpdatedAt = nowApp
 		if _, err := e.Store.AppendEvent(ctx, e.Identity, proof.Event{
 			RunID:          run.ID,
 			ActionName:     run.ActionName,
@@ -456,9 +460,24 @@ func (e *Engine) handleExistingRun(
 		}, fmt.Errorf("%w: run %s (key=%s) — inspect target state and run `seigo reconcile %s --disposition <succeeded|failed|rolled_back> --reason \"...\"`", ErrBlindReplayBlocked, existing.ID, existing.IdempotencyKey, existing.ID)
 	}
 
-	if existing.State == StatePending {
-		// M-a: Allow clean re-claim of a PENDING run that was previously blocked by a transient guard conflict.
-		return e.claimAndDispatch(ctx, existing, StatePending, act, renderedCmd, renderedVerify, actor)
+	if existing.State == StateRetryableConflict {
+		// Re-run full policy + circuit breaker + guards before reclaiming a RETRYABLE_CONFLICT run (N-1).
+		params := policy.ParamsFromStrings(existing.Inputs)
+		if e.Config != nil && e.Config.CircuitBreaker != nil {
+			if _, err := policy.Evaluate(ctx, e.Store, actionName, e.Config.CircuitBreaker, params, false); err != nil {
+				return nil, err
+			}
+		}
+		polRes, err := policy.Evaluate(ctx, e.Store, actionName, act.Policy, params, act.RequireApproval)
+		if err != nil {
+			return nil, err
+		}
+		if polRes.Decision == policy.DecisionRequireApproval && !approve {
+			_, _ = e.Store.TransitionRunState(ctx, existing.ID, StateRetryableConflict, StateAwaitingApproval, "", nowUTC())
+			existing.State = StateAwaitingApproval
+			return &RunResult{Run: existing, Deduplicated: true, AwaitingApproval: true}, nil
+		}
+		return e.claimAndDispatch(ctx, existing, StateRetryableConflict, act, renderedCmd, renderedVerify, actor)
 	}
 
 	if existing.State == StateAwaitingApproval && approve {
@@ -500,6 +519,16 @@ func (e *Engine) probeEventDetails(res reconcile.ProbeResult) map[string]any {
 	return details
 }
 
+func sanitizeProbe(p reconcile.ProbeResult) reconcile.ProbeResult {
+	p.Reason = proof.RedactTextSecrets(p.Reason)
+	if len(p.Evidence) > 0 {
+		if m, ok := proof.RedactAny(p.Evidence).(map[string]any); ok {
+			p.Evidence = m
+		}
+	}
+	return p
+}
+
 func (e *Engine) handleUncertainWithDriver(
 	ctx context.Context,
 	existing store.RunRecord,
@@ -508,13 +537,13 @@ func (e *Engine) handleUncertainWithDriver(
 	renderedCmd, renderedVerify config.RenderedCommand,
 	actor string,
 ) (*RunResult, error) {
-	probeRes := drv.Probe(ctx, reconcile.ProbeRequest{
+	probeRes := sanitizeProbe(drv.Probe(ctx, reconcile.ProbeRequest{
 		RunID:          existing.ID,
 		ActionName:     existing.ActionName,
 		IdempotencyKey: existing.IdempotencyKey,
 		Inputs:         existing.Inputs,
 		WorkDir:        e.WorkDir,
-	})
+	}))
 	autoActor := "seigo-auto:" + probeRes.Driver
 
 	switch probeRes.Verdict {
@@ -707,6 +736,13 @@ func (e *Engine) claimAndDispatch(
 	gReq.MinLockTTL = leaseTTL
 	fenceTok, gErr := e.guardKernel().CheckExecutionAndAcquire(gReq, gp, policy.ParamsFromStrings(run.Inputs))
 	if gErr != nil {
+		if expectedFromState == StatePending {
+			if errors.Is(gErr, guard.ErrResourceConflict) {
+				_, _ = e.Store.TransitionRunState(ctx, run.ID, StatePending, StateRetryableConflict, gErr.Error(), nowUTC())
+			} else {
+				_, _ = e.Store.TransitionRunState(ctx, run.ID, StatePending, StateFailed, gErr.Error(), nowUTC())
+			}
+		}
 		return nil, gErr
 	}
 	leaseExp := time.Now().UTC().Add(leaseTTL).Format(time.RFC3339Nano)
@@ -1062,13 +1098,13 @@ func (e *Engine) AutoReconcileWithDriver(ctx context.Context, runID string, over
 		return nil, fmt.Errorf("%w: action %q", ErrNoReconcileDriver, run.ActionName)
 	}
 
-	probeRes := drv.Probe(ctx, reconcile.ProbeRequest{
+	probeRes := sanitizeProbe(drv.Probe(ctx, reconcile.ProbeRequest{
 		RunID:          run.ID,
 		ActionName:     run.ActionName,
 		IdempotencyKey: run.IdempotencyKey,
 		Inputs:         run.Inputs,
 		WorkDir:        e.WorkDir,
-	})
+	}))
 	autoActor := "seigo-auto:" + probeRes.Driver
 
 	switch probeRes.Verdict {
@@ -1214,7 +1250,7 @@ func (e *Engine) BuildProof(ctx context.Context, runID string) (*proof.Bundle, e
 			RedactedInputs:            proof.RedactInputs(run.Inputs),
 			ExitCode:                  run.ExitCode,
 			ReconciliationDisposition: run.ReconciliationDisposition,
-			ReconciliationReason:      run.ReconciliationReason,
+			ReconciliationReason:      proof.RedactTextSecrets(run.ReconciliationReason),
 			ReconciliationActor:       run.ReconciliationActor,
 			ReconciledAt:              run.ReconciledAt,
 			CreatedAt:                 run.CreatedAt,

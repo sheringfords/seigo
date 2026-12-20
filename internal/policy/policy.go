@@ -358,6 +358,7 @@ func decodeUniqueJSONWithFirst(dec *json.Decoder, tok json.Token) (any, error) {
 	switch delim {
 	case '{':
 		obj := make(map[string]any)
+		seenLower := make(map[string]string)
 		for dec.More() {
 			kTok, err := dec.Token()
 			if err != nil {
@@ -367,9 +368,11 @@ func decodeUniqueJSONWithFirst(dec *json.Decoder, tok json.Token) (any, error) {
 			if !ok {
 				return nil, fmt.Errorf("expected string key, got %T", kTok)
 			}
-			if _, dup := obj[key]; dup {
-				return nil, fmt.Errorf("duplicate JSON key %q", key)
+			lower := strings.ToLower(key)
+			if prev, dup := seenLower[lower]; dup {
+				return nil, fmt.Errorf("duplicate JSON key %q (conflicts with %q)", key, prev)
 			}
+			seenLower[lower] = key
 			v, err := decodeUniqueJSON(dec)
 			if err != nil {
 				return nil, err
@@ -435,33 +438,38 @@ var (
 )
 
 // LookupFieldStrict resolves a top-level or dot-separated nested field from params.
-// For dotted paths (e.g. "payment.amount"), it resolves ONLY the nested path and
-// fails closed with ErrAmbiguousField if a literal top-level key with that exact
-// dotted name also exists.
+// For dotted paths (e.g. "a.b.c"), it resolves ONLY the nested path and fails closed
+// with ErrAmbiguousField if a literal key matches the full path OR any partial dotted
+// prefix at any object level (e.g. "a.b" alongside {"a":{"b":{"c":1}}}).
 func LookupFieldStrict(params map[string]any, path string) (any, bool, error) {
 	if params == nil {
 		return nil, false, nil
 	}
-	if strings.Contains(path, ".") {
-		if _, hasLiteral := params[path]; hasLiteral {
-			return nil, false, fmt.Errorf("%w: %q", ErrAmbiguousField, path)
-		}
-		var curr any = params
-		for _, seg := range strings.Split(path, ".") {
-			m, ok := curr.(map[string]any)
-			if !ok {
-				return nil, false, nil
-			}
-			next, exists := m[seg]
-			if !exists {
-				return nil, false, nil
-			}
-			curr = next
-		}
-		return curr, true, nil
+	if !strings.Contains(path, ".") {
+		v, ok := params[path]
+		return v, ok, nil
 	}
-	v, ok := params[path]
-	return v, ok, nil
+	segs := strings.Split(path, ".")
+	var curr any = params
+	for i := 0; i < len(segs); i++ {
+		m, ok := curr.(map[string]any)
+		if !ok {
+			return nil, false, nil
+		}
+		// Reject any literal dotted prefix at this level (e.g. "a.b" or "a.b.c").
+		for end := i + 2; end <= len(segs); end++ {
+			dotted := strings.Join(segs[i:end], ".")
+			if _, hasLiteral := m[dotted]; hasLiteral {
+				return nil, false, fmt.Errorf("%w: %q (literal key %q)", ErrAmbiguousField, path, dotted)
+			}
+		}
+		next, exists := m[segs[i]]
+		if !exists {
+			return nil, false, nil
+		}
+		curr = next
+	}
+	return curr, true, nil
 }
 
 // LookupField resolves a top-level or dot-separated nested field from params.

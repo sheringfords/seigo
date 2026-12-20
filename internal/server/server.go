@@ -702,10 +702,13 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if polRes.Decision == policy.DecisionRequireApproval {
-		run.State = engine.StateAwaitingApproval
-		run.UpdatedAt = nowUTC()
-		if err := s.store.UpdateRun(r.Context(), run); err != nil {
+		ok, err := s.store.TransitionRunState(r.Context(), run.ID, engine.StatePending, engine.StateAwaitingApproval, "", nowUTC())
+		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": fmt.Sprintf("persist awaiting_approval: %v", err)})
+			return
+		}
+		if !ok {
+			writeJSON(w, http.StatusConflict, map[string]any{"error": "concurrent state transition", "run_id": run.ID})
 			return
 		}
 		if _, err := s.store.AppendEvent(r.Context(), s.identity, proof.Event{
@@ -733,9 +736,12 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if gErr := s.enforceExecutionGuards(w, gc, target, params); gErr != nil {
-		// M-a: On transient resource conflict (409), keep run PENDING so retrying the same
-		// idempotency key after the lock clears succeeds cleanly instead of burning the key!
-		if !errors.Is(gErr, guard.ErrResourceConflict) {
+		// N-1/M-a: On transient resource conflict (409), transition PENDING -> RETRYABLE_CONFLICT
+		// via CAS so retrying the same idempotency key after the lock clears succeeds cleanly,
+		// while raw PENDING runs can never be stolen mid-evaluation.
+		if errors.Is(gErr, guard.ErrResourceConflict) {
+			_, _ = s.store.TransitionRunState(r.Context(), run.ID, engine.StatePending, engine.StateRetryableConflict, gErr.Error(), nowUTC())
+		} else {
 			_ = s.failPolicyRun(r.Context(), run, gErr.Error())
 		}
 		return
@@ -834,10 +840,11 @@ func (s *Server) handleExistingRESTRun(
 
 	case engine.StateUncertain:
 		if drv, _ := s.driverForTarget(targetName); drv != nil {
-			probeRes := drv.Probe(r.Context(), reconcile.ProbeRequest{
+			// H-6: Redact probe reason and evidence URL secrets BEFORE persisting or returning!
+			probeRes := redactProbeResult(drv.Probe(r.Context(), reconcile.ProbeRequest{
 				RunID: existing.ID, ActionName: existing.ActionName,
 				IdempotencyKey: existing.IdempotencyKey, Inputs: existing.Inputs, WorkDir: s.workDir,
-			})
+			}))
 			autoActor := "seigo-auto:" + probeRes.Driver
 			switch probeRes.Verdict {
 			case reconcile.VerdictConfirmedCommitted:
@@ -866,13 +873,14 @@ func (s *Server) handleExistingRESTRun(
 				w.Header().Set("X-Seigo-State", engine.StateReconciled)
 				writeJSON(w, http.StatusOK, map[string]any{
 					"auto_reconciled": true, "deduplicated": true, "run_id": existing.ID,
-					"state": engine.StateReconciled, "actor": autoActor, "probe": redactProbeResult(probeRes),
+					"state": engine.StateReconciled, "actor": autoActor, "probe": probeRes,
 				})
 				return
 
 			case reconcile.VerdictConfirmedAbsent:
-				// Re-enforce persisted Airlock, Epoch, Lease, and Fencing guards before absent retry!
+				// Re-enforce persisted Airlock, Epoch, Lease, and Fencing guards (with MinLockTTL) before absent retry!
 				restoredReq := guard.RestoreFromInputs(existing.Inputs, existing.ActionName, existing.ActionName, s.ownerID)
+				restoredReq.MinLockTTL = targetTimeout(target) + 30*time.Second
 				gp := s.guardPolicyForTarget(target)
 				if err := s.guards.CheckIdentityAndEpoch(restoredReq, gp); err != nil {
 					writeGuardError(w, err)
@@ -944,8 +952,9 @@ func (s *Server) handleExistingRESTRun(
 			"detail":               existing.ErrorSummary,
 		})
 
-	case engine.StatePending:
-		// M-a: A run still in PENDING (e.g. after a transient 409 resource_conflict) can be cleanly claimed on retry.
+	case engine.StateRetryableConflict:
+		// N-1/M-a: Only explicitly RETRYABLE_CONFLICT runs (which already passed initial creation)
+		// may be reclaimed on retry, AND we re-run FULL policy, circuit breaker, approval, and guards!
 		restoredReq := guard.RestoreFromInputs(existing.Inputs, existing.ActionName, existing.ActionName, s.ownerID)
 		restoredReq.MinLockTTL = targetTimeout(target) + 30*time.Second
 		gp := s.guardPolicyForTarget(target)
@@ -958,7 +967,9 @@ func (s *Server) handleExistingRESTRun(
 			storedBody = []byte(b)
 		}
 		retryParams := policy.ParamsFromJSON(storedBody)
+		policyScope := "http:" + targetName + ":*"
 		if isMCP {
+			policyScope = "mcp-http:" + targetName + ":*"
 			var rpc struct {
 				Params struct {
 					Arguments json.RawMessage `json:"arguments"`
@@ -968,6 +979,29 @@ func (s *Server) handleExistingRESTRun(
 				retryParams = policy.ParamsFromJSON(rpc.Params.Arguments)
 			}
 		}
+		if s.cfg.CircuitBreaker != nil {
+			if polRes, err := policy.Evaluate(r.Context(), s.store, policyScope, s.cfg.CircuitBreaker, retryParams, false); err != nil {
+				writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "circuit_breaker_open", "detail": polRes.Reason, "run_id": existing.ID})
+				return
+			}
+		}
+		polRes, polErr := policy.Evaluate(r.Context(), s.store, policyScope, target.Policy, retryParams, target.RequireApproval)
+		if polErr != nil {
+			if errors.Is(polErr, policy.ErrCircuitBreakerOpen) {
+				writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "circuit_breaker_open", "detail": polRes.Reason, "run_id": existing.ID})
+				return
+			}
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "policy_denied", "detail": polRes.Reason, "run_id": existing.ID})
+			return
+		}
+		if polRes.Decision == policy.DecisionRequireApproval {
+			_, _ = s.store.TransitionRunState(r.Context(), existing.ID, engine.StateRetryableConflict, engine.StateAwaitingApproval, "", nowUTC())
+			writeJSON(w, http.StatusAccepted, map[string]any{
+				"approval_required": true, "state": engine.StateAwaitingApproval,
+				"run_id": existing.ID, "operation_key": existing.IdempotencyKey, "reason": polRes.Reason,
+			})
+			return
+		}
 		tok, gErr := s.guards.CheckExecutionAndAcquire(restoredReq, gp, retryParams)
 		if gErr != nil {
 			writeGuardError(w, gErr)
@@ -976,10 +1010,10 @@ func (s *Server) handleExistingRESTRun(
 		retryGC := &guardContext{req: restoredReq, fencingTok: tok}
 		leaseTTL := targetTimeout(target) + 30*time.Second
 		leaseExp := time.Now().UTC().Add(leaseTTL).Format(time.RFC3339Nano)
-		gen, claimed, err := s.store.ClaimDispatchLease(r.Context(), existing.ID, engine.StatePending, s.ownerID, leaseExp, nowUTC())
+		gen, claimed, err := s.store.ClaimDispatchLease(r.Context(), existing.ID, engine.StateRetryableConflict, s.ownerID, leaseExp, nowUTC())
 		if err != nil {
 			_ = s.finalizeFencing(retryGC, false, true)
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": fmt.Sprintf("claim pending lease: %v", err)})
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": fmt.Sprintf("claim retryable lease: %v", err)})
 			return
 		}
 		if !claimed {
@@ -1444,10 +1478,13 @@ func (s *Server) handleHTTPMCPProxy(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if polRes.Decision == policy.DecisionRequireApproval {
-		run.State = engine.StateAwaitingApproval
-		run.UpdatedAt = nowUTC()
-		if err := s.store.UpdateRun(r.Context(), run); err != nil {
+		ok, err := s.store.TransitionRunState(r.Context(), run.ID, engine.StatePending, engine.StateAwaitingApproval, "", nowUTC())
+		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": fmt.Sprintf("persist awaiting_approval: %v", err)})
+			return
+		}
+		if !ok {
+			writeJSON(w, http.StatusConflict, map[string]any{"error": "concurrent state transition", "run_id": run.ID})
 			return
 		}
 		if _, err := s.store.AppendEvent(r.Context(), s.identity, proof.Event{
@@ -1471,7 +1508,9 @@ func (s *Server) handleHTTPMCPProxy(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if gErr := s.enforceExecutionGuards(w, gc, target, argParams); gErr != nil {
-		if !errors.Is(gErr, guard.ErrResourceConflict) {
+		if errors.Is(gErr, guard.ErrResourceConflict) {
+			_, _ = s.store.TransitionRunState(r.Context(), run.ID, engine.StatePending, engine.StateRetryableConflict, gErr.Error(), nowUTC())
+		} else {
 			_ = s.failPolicyRun(r.Context(), run, gErr.Error())
 		}
 		return
@@ -1652,10 +1691,8 @@ func (s *Server) forwardRawPOST(w http.ResponseWriter, ctx context.Context, upst
 }
 
 func (s *Server) failPolicyRun(ctx context.Context, run store.RunRecord, reason string) error {
-	run.State = engine.StateFailed
-	run.ErrorSummary = reason
-	run.UpdatedAt = nowUTC()
-	return s.store.UpdateRun(ctx, run)
+	_, err := s.store.TransitionRunState(ctx, run.ID, engine.StatePending, engine.StateFailed, reason, nowUTC())
+	return err
 }
 
 func (s *Server) markProxyUncertain(ctx context.Context, run *store.RunRecord, reason string) error {
@@ -1862,12 +1899,18 @@ func (s *Server) handleQuarantine(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Target string `json:"target"`
 		Reason string `json:"reason"`
+		Scope  string `json:"scope,omitempty"` // optional: "tx" to explicitly quarantine a tx ID
 	}
 	if err := json.Unmarshal(body, &req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid JSON"})
 		return
 	}
-	rep, err := s.airlock.Quarantine(req.Target, req.Reason)
+	var rep *airlock.QuarantineReport
+	if strings.EqualFold(strings.TrimSpace(req.Scope), "tx") {
+		rep, err = s.airlock.QuarantineTx(req.Target, req.Reason)
+	} else {
+		rep, err = s.airlock.Quarantine(req.Target, req.Reason)
+	}
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return

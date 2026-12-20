@@ -157,6 +157,7 @@ func redactRunRecord(r store.RunRecord) store.RunRecord {
 	cp.ActionName = proof.RedactTextSecrets(r.ActionName)
 	cp.CommandRendered = proof.RedactTextSecrets(r.CommandRendered)
 	cp.ErrorSummary = proof.RedactTextSecrets(r.ErrorSummary)
+	cp.ReconciliationReason = proof.RedactTextSecrets(r.ReconciliationReason)
 	cp.Inputs = proof.RedactInputs(r.Inputs)
 	if s, ok := proof.RedactAny(r.TargetOutput).(string); ok {
 		cp.TargetOutput = s
