@@ -2,11 +2,17 @@
 
 | Field | Value |
 | :--- | :--- |
-| Status | Implemented (v0.6, local branch) |
-| Implementation | `internal/dst/` (`clock.go`, `rng.go`, `fault.go`, `oracle.go`, `backend.go` with frozen-instance SIGKILL, `sched.go` cooperative yield points, `env.go` deterministic env/executor/HTTP), `internal/sim/` |
+| Status | Partially implemented (v0.6, local branch): DST utilities implemented; production integration pending |
+| Implementation | `internal/dst/` (`clock.go`, `rng.go`, `fault.go`, `oracle.go`, `backend.go` with frozen-instance SIGKILL, `sched.go` cooperative yield points, `env.go` deterministic env/executor/HTTP); integration into `internal/sim/` pending |
 | Depends on | RFC-001 (oracles are the TLA+ invariants) |
 
 ## 1. Summary
+
+The `internal/dst/` primitives and their unit tests exist. The production
+`engine.Engine`, `server.Server`, `tx.Coordinator`, and `guard.Kernel` do not
+yet accept the simulated environment. `internal/sim` does not import
+`internal/dst`, and `RunDST` is not implemented. The architecture below is the
+remaining design, not a description of completed integration.
 
 `make sim` already runs 5,000 seeded fault schedules. Most of those schedules
 drive *re-implementations* of the protocol, such as hand-written CAS sequences
@@ -26,10 +32,10 @@ RFC-005 adopts the FoundationDB / TigerBeetle discipline:
 | Randomness | `crypto/rand` (run IDs, owner IDs, lease IDs) | `dst.RNG`: seeded PCG stream. IDs are derived from it |
 | Network | `net/http` client, stdio pipes | `dst.Network`: in-memory transport with seeded drop-before-write, drop-after-write (TCP EOF after commit), delay, duplicate and reorder |
 | Storage | SQLite WAL / PostgreSQL | `dst.FaultyBackend`: wraps a real `store.Backend` and injects `fail_before`, `fail_after_commit` ("crash after write, before ack") and latency at named points |
-| Process crash | `SIGKILL` | `dst.Crash`: abandons an `engine.Engine`, `server.Server` or `tx.Coordinator` instance mid-operation (its goroutine is fenced out by context cancellation) and restarts a fresh instance on the same store with a new owner ID |
+| Process crash | `SIGKILL` | `dst.FaultyBackend.KillAt` freezes an instance before or after a durable operation. Every later operation fails, including finalization. Recovery uses a fresh instance on the same store. Context cancellation alone models graceful shutdown, not process death |
 | Signing key | random Ed25519 | `ed25519.NewKeyFromSeed(seed)`, so event hashes are reproducible |
 
-Production code receives these through narrow interfaces injected at
+The proposed integration supplies these through narrow interfaces injected at
 construction time (`engine.Engine.Clock`, `server.Options.Clock`,
 `tx.Coordinator.Clock`, `guard.Kernel` managers' `now` functions,
 `store.Backend` wrappers). Each interface defaults to the real
@@ -43,7 +49,7 @@ type Fault interface { Should(point string) bool } // seeded per point
 
 ## 3. Harness
 
-`internal/sim` gains a DST harness (`sim.RunDST(seed, steps)`):
+The proposed DST harness (`sim.RunDST(seed, steps)`) must:
 
 1. Build the **real** `engine.Engine`, `server.Server` (via `httptest`
    handlers on the in-memory network), `tx.Coordinator` and `guard.Kernel` on
@@ -91,9 +97,14 @@ type Fault interface { Should(point string) bool } // seeded per point
 
 ## 6. Integration with `make sim`
 
-`make sim` keeps its 5,000-schedule budget and adds a `dst_kernel` subsystem,
-so it reports one combined pass/fail with zero violations required. A separate
-`make dst` target runs long seeds in CI soak jobs.
+Currently, `make sim` runs the existing 5,000-schedule harness. It has no
+`dst_kernel` subsystem. Neither the `--dst` and `--steps` flags shown in the
+proposed replay command nor a `make dst` target exists.
+
+Completion requires wiring the simulated environment into production components,
+implementing `RunDST` and its replay flags, and adding the `dst_kernel`
+subsystem to `make sim`. The production harness must prove repeated-seed trace
+equality and the oracles in section 4 before this RFC is marked implemented.
 
 ## 7. References
 
