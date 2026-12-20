@@ -236,14 +236,22 @@ const DefaultQuiescenceGrace = 5 * time.Second
 
 // AbsentRetryQuiescenceCheck enforces the RFC-001/SeigoKernel.tla delivery
 // quiescence rule before permitting an absence-based controlled retry:
-//   - If class == EffectIdempotent and run age is within dedupeRetention, target
-//     dedupe protects against delayed delivery so retry is safe immediately.
-//   - Otherwise (non-idempotent), elapsed time since last dispatch/update must
-//     exceed dispatchTimeout + grace; before that window, the original request
-//     may still be queued in flight, so Seigo fails closed (keeps UNCERTAIN).
-func AbsentRetryQuiescenceCheck(class EffectClass, updatedAtUTC string, now time.Time, dispatchTimeout, grace, dedupeRetention time.Duration) (bool, string) {
+//   - If class == EffectIdempotent and run age since createdAtUTC is within
+//     dedupeRetention, target dedupe protects against delayed delivery so retry
+//     is safe immediately (B5: uses CreatedAt so dispatch timeout never stretches
+//     the dedupe retention window).
+//   - Otherwise (non-idempotent), elapsed time since last dispatch/update
+//     (updatedAtUTC) must exceed dispatchTimeout + grace; before that window,
+//     the original request may still be queued in flight, so Seigo fails closed.
+func AbsentRetryQuiescenceCheck(class EffectClass, createdAtUTC, updatedAtUTC string, now time.Time, dispatchTimeout, grace, dedupeRetention time.Duration) (bool, string) {
 	if now.IsZero() {
 		now = time.Now().UTC()
+	}
+	if class == EffectIdempotent {
+		if ProbeFreeRetryAllowed(class, RulesFor(class), dedupeRetention, createdAtUTC, now) {
+			return true, ""
+		}
+		return false, fmt.Sprintf("effect idempotent dedupe_retention (%s) elapsed since created_at", dedupeRetention)
 	}
 	t, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(updatedAtUTC))
 	if err != nil {
@@ -255,12 +263,6 @@ func AbsentRetryQuiescenceCheck(class EffectClass, updatedAtUTC string, now time
 	elapsed := now.Sub(t)
 	if elapsed < 0 {
 		elapsed = 0
-	}
-	if class == EffectIdempotent {
-		if ProbeFreeRetryAllowed(class, RulesFor(class), dedupeRetention, updatedAtUTC, now) {
-			return true, ""
-		}
-		return false, fmt.Sprintf("effect idempotent dedupe_retention (%s) elapsed (age %s)", dedupeRetention, elapsed.Round(time.Millisecond))
 	}
 	if dispatchTimeout <= 0 {
 		dispatchTimeout = DefaultTimeout

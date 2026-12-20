@@ -237,6 +237,9 @@ func RunDST(ctx context.Context, opts DSTOptions) (*DSTReport, error) {
 			HTTPClient: env.HTTP,
 			OwnerID:    fmt.Sprintf("dst-owner-%d", restartNum),
 			Now:        env.Clock.Now,
+			NewRunID: func() string {
+				return fmt.Sprintf("run_%016x", env.RNG.Uint64())
+			},
 			Drivers: map[string]reconcile.Driver{
 				"pay":  probeDriver,
 				"wire": probeDriver,
@@ -388,14 +391,17 @@ func RunDST(ctx context.Context, opts DSTOptions) (*DSTReport, error) {
 			rep.DBReopens++
 		}
 
-		// Record deterministic step tuple into traceHash (never using random run IDs!).
-		var curState string
+		// Record deterministic step tuple + latest signed event hash into traceHash (B4).
+		var curState, lastEvHash string
 		if key != "" {
 			if rec, gErr := rawStore.GetRunByIdempotencyKey(ctx, key); gErr == nil {
 				curState = rec.State
+				if evs, eErr := rawStore.ListEvents(ctx, rec.ID); eErr == nil && len(evs) > 0 {
+					lastEvHash = evs[len(evs)-1].EventHash
+				}
 			}
 		}
-		_, _ = fmt.Fprintf(traceHash, "%d|%s|%s|%d|%s\n", step, opName, key, code, curState)
+		_, _ = fmt.Fprintf(traceHash, "%d|%s|%s|%d|%s|%s\n", step, opName, key, code, curState, lastEvHash)
 		checkInvariants(step)
 	}
 
@@ -416,6 +422,7 @@ func RunDST(ctx context.Context, opts DSTOptions) (*DSTReport, error) {
 	if err != nil {
 		return nil, err
 	}
+	sort.Slice(runs, func(i, j int) bool { return runs[i].IdempotencyKey < runs[j].IdempotencyKey })
 	eng := engine.New(cfg, rawStore, env.Identity, dir)
 	for _, r := range runs {
 		b, bErr := eng.BuildProof(ctx, r.ID)
@@ -427,6 +434,9 @@ func RunDST(ctx context.Context, opts DSTOptions) (*DSTReport, error) {
 			ver, vErr := proof.VerifyBundle(*b)
 			if vErr != nil || !ver.Valid {
 				rep.Violations = append(rep.Violations, fmt.Sprintf("proof chain invalid for key=%s: err=%v ver=%+v", r.IdempotencyKey, vErr, ver))
+			}
+			for _, ev := range b.Events {
+				_, _ = fmt.Fprintf(traceHash, "ev|%s|%s|%s\n", r.IdempotencyKey, ev.EventType, ev.EventHash)
 			}
 		}
 	}

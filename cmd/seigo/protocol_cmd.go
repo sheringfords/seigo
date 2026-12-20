@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"flag"
@@ -66,10 +67,9 @@ func cmdConnect(args []string) int {
 			}
 			protocol.CopyMCPHeaders(sessionHdrs, resp.Header)
 			body, _ := io.ReadAll(io.LimitReader(resp.Body, 8*1024*1024))
+			ct := resp.Header.Get("Content-Type")
 			_ = resp.Body.Close()
-			if len(body) > 0 {
-				fmt.Println(strings.TrimSpace(string(body)))
-			}
+			writeBridgeResponse(os.Stdout, ct, body)
 		}
 		if err := scanner.Err(); err != nil {
 			fmt.Fprintf(os.Stderr, "stdin error: %v\n", err)
@@ -84,6 +84,58 @@ func cmdConnect(args []string) int {
 	}
 	fmt.Println(rendered)
 	return 0
+}
+
+// writeBridgeResponse writes an HTTP MCP response to a stdio JSON-RPC stream.
+// When the upstream returns text/event-stream (SSE), it parses SSE event blocks
+// (stripping event:/id:/retry:/comment lines and joining multi-line data: blocks)
+// and emits one compact JSON-RPC message per line.
+func writeBridgeResponse(w io.Writer, contentType string, body []byte) {
+	if len(bytes.TrimSpace(body)) == 0 {
+		return
+	}
+	if !strings.HasPrefix(strings.ToLower(strings.TrimSpace(contentType)), "text/event-stream") {
+		_, _ = fmt.Fprintln(w, strings.TrimSpace(string(body)))
+		return
+	}
+	var dataLines []string
+	flush := func() {
+		if len(dataLines) == 0 {
+			return
+		}
+		joined := strings.TrimSpace(strings.Join(dataLines, "\n"))
+		dataLines = dataLines[:0]
+		if joined == "" {
+			return
+		}
+		// Compact multi-line JSON onto a single line for NDJSON stdio framing.
+		var compact bytes.Buffer
+		if json.Compact(&compact, []byte(joined)) == nil {
+			_, _ = fmt.Fprintln(w, compact.String())
+			return
+		}
+		_, _ = fmt.Fprintln(w, strings.ReplaceAll(joined, "\n", " "))
+	}
+	sc := bufio.NewScanner(bytes.NewReader(body))
+	sc.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
+	for sc.Scan() {
+		line := strings.TrimRight(sc.Text(), "\r")
+		if line == "" {
+			flush()
+			continue
+		}
+		if strings.HasPrefix(line, ":") {
+			continue
+		}
+		if strings.HasPrefix(line, "data:") {
+			val := strings.TrimPrefix(line, "data:")
+			if strings.HasPrefix(val, " ") {
+				val = val[1:]
+			}
+			dataLines = append(dataLines, val)
+		}
+	}
+	flush()
 }
 
 func cmdReceipt(args []string) int {

@@ -166,3 +166,26 @@ func TestProbeFreeRetryWindow(t *testing.T) {
 		t.Fatal("read_only targets need no window")
 	}
 }
+
+// B5 (LOW): idempotent dedupe_retention uses CreatedAt, not UpdatedAt, so a
+// long dispatch timeout cannot stretch the dedupe window.
+func TestAbsentRetryQuiescenceIdempotentUsesCreatedAt(t *testing.T) {
+	now := time.Date(2026, 12, 20, 12, 0, 30, 0, time.UTC)
+	createdAt := now.Add(-20 * time.Second).Format(time.RFC3339Nano) // older than 10s retention
+	updatedAt := now.Add(-1 * time.Second).Format(time.RFC3339Nano)  // fresher than 10s retention
+
+	ok, reason := AbsentRetryQuiescenceCheck(EffectIdempotent, createdAt, updatedAt, now, 30*time.Second, DefaultQuiescenceGrace, 10*time.Second)
+	if ok {
+		t.Fatalf("expected false when CreatedAt (20s ago) exceeds dedupe_retention (10s) even if UpdatedAt is 1s ago")
+	}
+	if reason == "" {
+		t.Fatal("expected non-empty refusal reason")
+	}
+
+	// When CreatedAt is within dedupe_retention, allowed immediately.
+	freshCreated := now.Add(-2 * time.Second).Format(time.RFC3339Nano)
+	ok2, _ := AbsentRetryQuiescenceCheck(EffectIdempotent, freshCreated, updatedAt, now, 30*time.Second, DefaultQuiescenceGrace, 10*time.Second)
+	if !ok2 {
+		t.Fatal("expected true when CreatedAt is within dedupe_retention")
+	}
+}

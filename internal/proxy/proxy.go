@@ -1089,7 +1089,7 @@ func (p *Proxy) handleUncertainProxyRunWithDriver(
 				"detail":               fmt.Sprintf("effect class %s: CONFIRMED_ABSENT requires human reconciliation, never automatic retry", class),
 			})
 		}
-		if ok, qReason := config.AbsentRetryQuiescenceCheck(class, existing.UpdatedAt, time.Now().UTC(), p.callTimeout, config.DefaultQuiescenceGrace, retention); !ok {
+		if ok, qReason := config.AbsentRetryQuiescenceCheck(class, existing.CreatedAt, existing.UpdatedAt, time.Now().UTC(), p.callTimeout, config.DefaultQuiescenceGrace, retention); !ok {
 			probeEv.Summary = fmt.Sprintf("Authoritative %s probe confirmed write absent, but automatic retry refused (%s): %s", probeRes.Driver, qReason, probeRes.Reason)
 			_, _ = p.store.AppendEvent(ctx, p.identity, probeEv)
 			return toolErrorResponse(reqID, map[string]any{
