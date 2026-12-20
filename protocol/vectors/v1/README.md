@@ -1,0 +1,58 @@
+# Seigo v1 conformance vectors
+
+`vectors.json` is the single checked-in source of expected results for Go,
+Python, and Node interoperability tests. All inputs are synthetic and public.
+The pinned PEM is a test trust anchor; it must never be used as an operator or
+production trust anchor. No production signing keys are included.
+
+Run from the repository root:
+
+```
+go test -race -count=1 ./internal/protocol/...
+python3 sdk/python/test_vectors.py
+node sdk/ts/test_vectors.mjs
+```
+
+Python uses only the standard library plus the installed `openssl` command
+(OpenSSL 3+ with Ed25519 `pkeyutl -rawin` support). Node uses built-in `crypto`
+(Node 18+). The Python and Node runners are independent reference test code;
+they do not claim that the existing HTTP SDKs expose wire key/receipt APIs.
+Go exercises the actual production protocol functions.
+
+The file has the following sections:
+
+- `jcs`: raw JSON text and its expected RFC 8785 canonical UTF-8 text. Includes
+  `1`, `1.0`, `1e0`, `1e2`, negative zero, exponent boundaries, Unicode UTF-16
+  object-member sorting, and escaping. `jcs_invalid` pins duplicate members,
+  lone surrogates, overflow, an inexact integer, and trailing data rejection.
+- `canonical_keys`: authenticated principal/target namespace coordinates,
+  optional explicit key, tool and raw arguments, expected canonical key and
+  expected downstream key. Top-level `_meta` is excluded. Reusing an explicit
+  key across principals or targets yields distinct keys. Numeric-equivalent
+  arguments yield the same derived key.
+- `fence_tokens`: resource and unsigned epoch/version as decimal **strings**,
+  expected structured `ft1` encoding, and legacy encoding. Strings preserve
+  all uint64 values, including `18446744073709551615`, across JSON runtimes.
+  `fence_invalid` covers malformed and noncanonical encodings.
+- `receipt`: pinned trusted PEM, canonical descriptor, and a real signed
+  `ExecutionReceiptBundle` with three signed, hash-linked events. Every runner
+  checks the pinned key, descriptor digest, event hashes and signatures,
+  chain/root binding, receipt digest and signature, and tamper rejection.
+
+Wire JCS and the existing receipt/proof signature profile are distinct. JCS
+normalizes JSON numbers and sorts UTF-16 keys. Existing proof signatures sort
+UTF-8 object keys and preserve number spellings using `proof.CanonicalJSON`.
+Receipt digests exclude `receipt_hash` and `signature`, then hash
+`seigo.receipt.v1 NUL || canonical payload`. Event digests exclude `event_hash`
+and `signature`, without a domain prefix. Ed25519 signs the raw 32-byte digest,
+not its hexadecimal spelling. Receipt vectors deliberately use ASCII object
+keys and integer numbers, on which the profiles agree. The foreign-language
+runners verify this fixture profile; they are not general-purpose receipt
+parsers and must not normalize arbitrary signed receipts through JCS.
+
+Expected results are static reviewable fixtures, not recomputed by the tests
+under test. Changes to a vector require explaining the contract change and
+running all three runners. A new incompatible contract belongs in a new vector
+version; do not silently reinterpret v1. A valid signature establishes the
+included worker observations relative to a pinned key, not completeness or
+external-world truth.
