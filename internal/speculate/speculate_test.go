@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -201,7 +202,7 @@ func branchResult(t *testing.T, id *proof.Identity, req BranchRequest, state str
 	t.Helper()
 	result := []byte(`{"operation":"recorded"}`)
 	sum := sha256.Sum256(result)
-	ev, err := id.SignEvent(proof.Event{Seq: 1, RunID: "run", ActionName: "mutate", IdempotencyKey: "key", EventType: proof.EventTargetReported, Summary: "target reported result", TimestampUTC: "2026-01-01T00:00:00Z", Details: map[string]any{ResultHashDetail: hex.EncodeToString(sum[:]), PrincipalDetail: req.Principal}})
+	ev, err := id.SignEvent(proof.Event{Seq: 1, RunID: "run", ActionName: "mutate", IdempotencyKey: "key", EventType: proof.EventTargetReported, Summary: "target reported result", TimestampUTC: "2026-01-01T00:00:00Z", Details: map[string]any{ResultHashDetail: hex.EncodeToString(sum[:]), PrincipalDetail: req.Principal, "large_number": json.Number("9007199254740993")}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -257,6 +258,9 @@ func TestBranchDeduplicationAndImmutableSharedResult(t *testing.T) {
 		count++
 		if got.Receipt.ReceiptHash != out.Receipt.ReceiptHash || !bytes.Equal(got.Result, out.Result) || got.Receipt.Context.BranchID != "winner" {
 			t.Fatal("branches did not share exact receipt/result")
+		}
+		if number, ok := got.Receipt.Events[0].Details["large_number"].(json.Number); !ok || number.String() != "9007199254740993" {
+			t.Fatal("signed integer changed during sharing")
 		}
 		got.Receipt.Events[0].Details[PrincipalDetail] = "changed"
 		got.Receipt.Run.State = "FAILED"
@@ -408,5 +412,69 @@ func TestBranchNoTrustAnchorDoesNotExecute(t *testing.T) {
 		return BranchResult{}, nil
 	}); !errors.Is(err, ErrUnverifiedResult) {
 		t.Fatal(err)
+	}
+}
+
+func TestWaitingBranchCancellationDoesNotCancelWinner(t *testing.T) {
+	id := identity(t)
+	req := request()
+	out := branchResult(t, id, req, "VERIFIED")
+	d := NewBranchDeduplicator(id, 1)
+	started, release := make(chan struct{}), make(chan struct{})
+	winner := make(chan error, 1)
+	go func() {
+		_, err := d.Do(context.Background(), req, func(ctx context.Context) (BranchResult, error) {
+			close(started)
+			<-release
+			if err := ctx.Err(); err != nil {
+				return BranchResult{}, err
+			}
+			return out, nil
+		})
+		winner <- err
+	}()
+	<-started
+	ctx, cancel := context.WithCancel(context.Background())
+	waiter := make(chan error, 1)
+	go func() {
+		_, err := d.Do(ctx, req, func(context.Context) (BranchResult, error) {
+			t.Error("waiter was elected while a winner existed")
+			return BranchResult{}, nil
+		})
+		waiter <- err
+	}()
+	cancel()
+	if err := <-waiter; !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	close(release)
+	if err := <-winner; err != nil {
+		t.Fatal("waiter canceled winner", err)
+	}
+}
+
+func TestParallelBranchesShareUncertainty(t *testing.T) {
+	id := identity(t)
+	req := request()
+	out := branchResult(t, id, req, "UNCERTAIN")
+	d := NewBranchDeduplicator(id, 1)
+	var calls atomic.Int32
+	var wg sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := d.Do(context.Background(), req, func(context.Context) (BranchResult, error) {
+				calls.Add(1)
+				return out, nil
+			})
+			if !errors.Is(err, ErrUncertain) {
+				t.Error(err)
+			}
+		}()
+	}
+	wg.Wait()
+	if calls.Load() != 1 {
+		t.Fatal("uncertain mutation replayed", calls.Load())
 	}
 }

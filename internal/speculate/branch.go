@@ -1,6 +1,7 @@
 package speculate
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
@@ -142,12 +143,23 @@ func (d *BranchDeduplicator) Do(ctx context.Context, req BranchRequest, execute 
 		if f.err != nil {
 			return BranchResult{}, f.err
 		}
-		var receipt protocol.ExecutionReceiptBundle
-		if err := json.Unmarshal(f.receipt, &receipt); err != nil {
+		receipt, err := decodeReceipt(f.receipt)
+		if err != nil {
 			return BranchResult{}, ErrUnverifiedResult
 		}
-		return BranchResult{&receipt, append([]byte(nil), f.result...)}, nil
+		return BranchResult{receipt, append([]byte(nil), f.result...)}, nil
 	}
+}
+
+func decodeReceipt(raw []byte) (*protocol.ExecutionReceiptBundle, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	// Signed event details may contain integers outside float64's exact range.
+	dec.UseNumber()
+	var r protocol.ExecutionReceiptBundle
+	if err := dec.Decode(&r); err != nil {
+		return nil, err
+	}
+	return &r, nil
 }
 
 func (d *BranchDeduplicator) verify(key CacheKey, effect protocol.EffectClass, out BranchResult) ([]byte, []byte, error) {
@@ -159,12 +171,12 @@ func (d *BranchDeduplicator) verify(key CacheKey, effect protocol.EffectClass, o
 	if err != nil || len(raw) > 4<<20 {
 		return nil, nil, ErrUnverifiedResult
 	}
-	var r protocol.ExecutionReceiptBundle
-	if err := json.Unmarshal(raw, &r); err != nil {
+	r, err := decodeReceipt(raw)
+	if err != nil {
 		return nil, nil, ErrUnverifiedResult
 	}
 	result := append([]byte(nil), out.Result...)
-	vr, err := protocol.VerifyReceipt(&r, protocol.VerifyOptions{TrustedKeys: d.keys})
+	vr, err := protocol.VerifyReceipt(r, protocol.VerifyOptions{TrustedKeys: d.keys})
 	if err != nil || vr.DescriptorHash != key.DescriptorHash || r.EffectClass != effect || r.Context.SessionID != key.SessionID || r.Context.Epoch != key.Epoch {
 		return nil, nil, ErrUnverifiedResult
 	}
