@@ -1,0 +1,429 @@
+// Package memory implements receipt-grounded, taint-partitioned agent memory.
+// Its APIs are trusted server boundaries; use Handler for untrusted HTTP callers.
+package memory
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/json"
+	"errors"
+	"sort"
+	"strings"
+	"sync"
+
+	"github.com/sheringfords/seigo/internal/ifc"
+	"github.com/sheringfords/seigo/internal/proof"
+	"github.com/sheringfords/seigo/internal/store"
+)
+
+const Namespace = "agent_memory"
+const stateKey = "state"
+
+type EntryKind string
+
+const (
+	Fact                EntryKind = "fact"
+	Assertion           EntryKind = "assertion"
+	ExecutionOutcome    EntryKind = "execution_outcome"
+	TrustedUser                   = "trusted_user"
+	UntrustedWeb                  = "untrusted_web"
+	UntrustedToolOutput           = "untrusted_tool_output"
+	ReceiptPrefix                 = "execution_receipt:"
+)
+
+var (
+	ErrUnverifiedMemoryWrite = errors.New("memory: unverified execution receipt")
+	ErrInvalidEntry          = errors.New("memory: invalid entry")
+	ErrEntryExists           = errors.New("memory: immutable entry already exists")
+	ErrCapacity              = errors.New("memory: occupancy limit reached")
+	ErrRolledBack            = errors.New("memory: epoch, branch or transaction was rolled back")
+)
+
+type Entry struct {
+	ID          string       `json:"id"`
+	Content     string       `json:"content"`
+	Provenance  string       `json:"provenance"`
+	Principal   string       `json:"principal"`
+	SessionID   string       `json:"session_id"`
+	Epoch       uint64       `json:"epoch"`
+	BranchID    string       `json:"branch_id"`
+	TxID        string       `json:"tx_id,omitempty"`
+	TaintLabels ifc.LabelSet `json:"taint_labels"`
+	EntryKind   EntryKind    `json:"entry_kind"`
+	RunID       string       `json:"run_id,omitempty"`
+	EventHash   string       `json:"event_hash,omitempty"`
+	Sequence    uint64       `json:"sequence"`
+	Quarantined bool         `json:"quarantined"`
+}
+
+type Options struct {
+	PerPrincipalCap int
+	PerPartitionCap int
+	MaxPartitions   int
+}
+
+type QueryOptions struct {
+	Principal    string
+	AllowedTaint ifc.LabelSet
+	MaxResults   int
+	// False includes quarantined entries for audit only. Never feed them to inference.
+	ExcludeQuarantined bool
+}
+
+type epochFence struct {
+	Principal string `json:"principal,omitempty"`
+	SessionID string `json:"session_id"`
+	BranchID  string `json:"branch_id"`
+	FromEpoch uint64 `json:"from_epoch"`
+}
+
+type txFence struct {
+	Principal string `json:"principal,omitempty"`
+	TxID      string `json:"tx_id"`
+}
+
+type state struct {
+	Entries     []Entry      `json:"entries"`
+	Sequence    uint64       `json:"sequence"`
+	EpochFences []epochFence `json:"epoch_fences"`
+	TxFences    []txFence    `json:"tx_fences"`
+}
+
+type Store struct {
+	mu   sync.Mutex
+	be   store.Backend
+	pub  ed25519.PublicKey
+	opts Options
+	data []byte
+}
+
+// New uses an isolated in-memory fallback when be is nil. Receipt writes always
+// require a real backend and the server's pinned public key, even in fallback mode.
+func New(be store.Backend, identity *proof.Identity, opts Options) *Store {
+	if opts.PerPrincipalCap <= 0 {
+		opts.PerPrincipalCap = 256
+	}
+	if opts.PerPartitionCap <= 0 {
+		opts.PerPartitionCap = 64
+	}
+	if opts.MaxPartitions <= 0 {
+		opts.MaxPartitions = 16
+	}
+	m := &Store{be: be, opts: opts}
+	if identity != nil {
+		m.pub = append(ed25519.PublicKey(nil), identity.PublicKey...)
+	}
+	return m
+}
+
+func decode(raw []byte) (state, error) {
+	var s state
+	if len(raw) == 0 {
+		return s, nil
+	}
+	err := json.Unmarshal(raw, &s)
+	return s, err
+}
+
+func (m *Store) update(ctx context.Context, fn func(*state) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	apply := func(raw []byte, _ bool) ([]byte, error) {
+		s, err := decode(raw)
+		if err != nil {
+			return nil, err
+		}
+		if err := fn(&s); err != nil {
+			return nil, err
+		}
+		return json.Marshal(s)
+	}
+	if m.be != nil {
+		return m.be.UpdateKV(ctx, Namespace, stateKey, apply)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	next, err := apply(m.data, len(m.data) != 0)
+	if err == nil {
+		m.data = next
+	}
+	return err
+}
+
+func (m *Store) snapshot(ctx context.Context) (state, error) {
+	if err := ctx.Err(); err != nil {
+		return state{}, err
+	}
+	if m.be != nil {
+		raw, _, err := m.be.GetKV(ctx, Namespace, stateKey)
+		if err != nil {
+			return state{}, err
+		}
+		return decode(raw)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return decode(m.data)
+}
+
+func grounded(e Entry) bool { return strings.HasPrefix(e.Provenance, ReceiptPrefix) }
+
+func partition(e Entry) string {
+	trust := "trusted"
+	if e.TaintLabels.HasUntrusted() {
+		trust = "untrusted"
+	}
+	if grounded(e) {
+		trust = "receipt"
+	}
+	return trust + ":" + e.TaintLabels.String()
+}
+
+func evictable(e Entry) bool { return !grounded(e) && e.TaintLabels.HasUntrusted() }
+
+func (m *Store) verify(ctx context.Context, e Entry) error {
+	if e.EntryKind != ExecutionOutcome && !grounded(e) {
+		return nil
+	}
+	if m.be == nil || len(m.pub) != ed25519.PublicKeySize || !grounded(e) || e.RunID == "" || e.EventHash == "" || e.Provenance != ReceiptPrefix+e.EventHash {
+		return ErrUnverifiedMemoryWrite
+	}
+	run, err := m.be.GetRunByID(ctx, e.RunID)
+	if err != nil || run == nil || run.Inputs["_seigo_submitter"] != e.Principal {
+		return ErrUnverifiedMemoryWrite
+	}
+	events, err := m.be.ListEvents(ctx, e.RunID)
+	if err != nil || len(events) == 0 {
+		return ErrUnverifiedMemoryWrite
+	}
+	found := false
+	for _, ev := range events {
+		if ev.SchemaVersion != proof.EventSchemaVersion || ev.RunID != run.ID || ev.ActionName != run.ActionName || ev.IdempotencyKey != run.IdempotencyKey {
+			return ErrUnverifiedMemoryWrite
+		}
+		if ev.EventHash == e.EventHash {
+			// Ground the actual claim, not merely an unrelated receipt hash.
+			if e.Content != ev.Summary {
+				return ErrUnverifiedMemoryWrite
+			}
+			found = true
+		}
+	}
+	_, err = proof.VerifyBundleWithKeys(proof.Bundle{
+		SchemaVersion: proof.SchemaVersion,
+		Run:           proof.RunSummary{RunID: run.ID},
+		RootHash:      events[len(events)-1].EventHash, Events: events,
+	}, map[string]ed25519.PublicKey{proof.KeyIDFor(m.pub): m.pub})
+	if err != nil || !found {
+		return ErrUnverifiedMemoryWrite
+	}
+	return nil
+}
+
+func valid(e Entry) bool {
+	return strings.TrimSpace(e.Principal) != "" && len(e.Principal) <= 256 && e.SessionID != "" && len(e.SessionID) <= 256 && e.BranchID != "" && len(e.BranchID) <= 256 && e.Epoch > 0 && len(e.TxID) <= 256 && e.Content != "" && len(e.Content) <= 32768 && len(e.ID) <= 256 && e.TaintLabels.Len() <= 32 && (e.EntryKind == Fact || e.EntryKind == Assertion || e.EntryKind == ExecutionOutcome)
+}
+
+func blocked(s *state, e Entry) bool {
+	for _, f := range s.EpochFences {
+		if (f.Principal == "" || f.Principal == e.Principal) && f.SessionID == e.SessionID && f.BranchID == e.BranchID && e.Epoch >= f.FromEpoch {
+			return true
+		}
+	}
+	for _, f := range s.TxFences {
+		if (f.Principal == "" || f.Principal == e.Principal) && e.TxID != "" && f.TxID == e.TxID {
+			return true
+		}
+	}
+	return false
+}
+
+// Write is append-only. IDs cannot be overwritten, including after quarantine.
+// Admission order is assigned by the transaction, never supplied by the caller.
+func (m *Store) Write(ctx context.Context, e Entry) (Entry, error) {
+	if !valid(e) {
+		return Entry{}, ErrInvalidEntry
+	}
+	switch e.Provenance {
+	case TrustedUser, UntrustedWeb, UntrustedToolOutput:
+		ls, _ := ifc.NewLabelSet(ifc.Label(e.Provenance))
+		e.TaintLabels = e.TaintLabels.Join(ls)
+	default:
+		if !grounded(e) {
+			return Entry{}, ErrInvalidEntry
+		}
+	}
+	if err := m.verify(ctx, e); err != nil {
+		return Entry{}, err
+	}
+	if e.ID == "" {
+		e.ID = rand.Text()
+	}
+	e.Sequence, e.Quarantined = 0, false
+	err := m.update(ctx, func(s *state) error {
+		if blocked(s, e) {
+			return ErrRolledBack
+		}
+		for _, old := range s.Entries {
+			if old.Principal == e.Principal && old.ID == e.ID {
+				return ErrEntryExists
+			}
+		}
+		count, partCount := 0, 0
+		parts := map[string]bool{}
+		for _, old := range s.Entries {
+			if old.Principal != e.Principal {
+				continue
+			}
+			count++
+			parts[partition(old)] = true
+			if partition(old) == partition(e) {
+				partCount++
+			}
+		}
+		if !parts[partition(e)] && len(parts) >= m.opts.MaxPartitions {
+			return ErrCapacity
+		}
+		// A single eviction must satisfy both limits; choose oldest eligible.
+		for count >= m.opts.PerPrincipalCap || partCount >= m.opts.PerPartitionCap {
+			victim := -1
+			for i, old := range s.Entries {
+				if old.Principal != e.Principal || !evictable(old) {
+					continue
+				}
+				if partCount >= m.opts.PerPartitionCap && partition(old) != partition(e) {
+					continue
+				}
+				if victim == -1 || old.Sequence < s.Entries[victim].Sequence {
+					victim = i
+				}
+			}
+			if victim == -1 {
+				return ErrCapacity
+			}
+			count--
+			if partition(s.Entries[victim]) == partition(e) {
+				partCount--
+			}
+			s.Entries = append(s.Entries[:victim], s.Entries[victim+1:]...)
+		}
+		if s.Sequence == ^uint64(0) {
+			return ErrCapacity
+		}
+		s.Sequence++
+		e.Sequence = s.Sequence
+		s.Entries = append(s.Entries, e)
+		return nil
+	})
+	if err != nil {
+		return Entry{}, err
+	}
+	return e, nil
+}
+
+// Query filters before ranking. Protected entries precede untrusted entries;
+// each taint partition then receives one slot per round, newest first.
+func (m *Store) Query(ctx context.Context, opts QueryOptions) ([]Entry, error) {
+	if opts.Principal == "" || opts.MaxResults < 1 || opts.MaxResults > 256 {
+		return nil, ErrInvalidEntry
+	}
+	s, err := m.snapshot(ctx)
+	if err != nil {
+		return nil, err
+	}
+	parts := map[string][]Entry{}
+	for _, e := range s.Entries {
+		if e.Principal != opts.Principal || (e.Quarantined && opts.ExcludeQuarantined) || !e.TaintLabels.FlowsTo(opts.AllowedTaint) {
+			continue
+		}
+		parts[partition(e)] = append(parts[partition(e)], e)
+	}
+	keys := make([]string, 0, len(parts))
+	for k := range parts {
+		keys = append(keys, k)
+		sort.Slice(parts[k], func(i, j int) bool { return parts[k][i].Sequence > parts[k][j].Sequence })
+	}
+	sort.Strings(keys) // receipt, trusted, untrusted; stable within trust tiers.
+	out := []Entry{}
+	for _, untrusted := range []bool{false, true} {
+		for round := 0; len(out) < opts.MaxResults; round++ {
+			added := false
+			for _, k := range keys {
+				if strings.HasPrefix(k, "untrusted:") != untrusted || round >= len(parts[k]) {
+					continue
+				}
+				out = append(out, parts[k][round])
+				added = true
+				if len(out) == opts.MaxResults {
+					break
+				}
+			}
+			if !added {
+				break
+			}
+		}
+	}
+	return out, nil
+}
+
+func (m *Store) rollbackEpoch(ctx context.Context, principal, sessionID, branchID string, fromEpoch uint64) error {
+	if sessionID == "" || branchID == "" || fromEpoch == 0 {
+		return ErrInvalidEntry
+	}
+	return m.update(ctx, func(s *state) error {
+		f := epochFence{principal, sessionID, branchID, fromEpoch}
+		for i, old := range s.EpochFences {
+			if old.Principal == principal && old.SessionID == sessionID && old.BranchID == branchID {
+				if fromEpoch < old.FromEpoch {
+					s.EpochFences[i] = f
+				}
+				goto quarantine
+			}
+		}
+		s.EpochFences = append(s.EpochFences, f)
+	quarantine:
+		for i := range s.Entries {
+			if blocked(s, s.Entries[i]) {
+				s.Entries[i].Quarantined = true
+			}
+		}
+		return nil
+	})
+}
+
+// RollbackEpoch is an operator API spanning all principals with these coordinates.
+func (m *Store) RollbackEpoch(ctx context.Context, sessionID, branchID string, fromEpoch uint64) error {
+	return m.rollbackEpoch(ctx, "", sessionID, branchID, fromEpoch)
+}
+
+func (m *Store) rollbackTx(ctx context.Context, principal, txID string) error {
+	if txID == "" {
+		return ErrInvalidEntry
+	}
+	return m.update(ctx, func(s *state) error {
+		f := txFence{principal, txID}
+		found := false
+		for _, old := range s.TxFences {
+			if old == f {
+				found = true
+				break
+			}
+		}
+		if !found {
+			s.TxFences = append(s.TxFences, f)
+		}
+		for i := range s.Entries {
+			if blocked(s, s.Entries[i]) {
+				s.Entries[i].Quarantined = true
+			}
+		}
+		return nil
+	})
+}
+
+// RollbackTx is an operator API; HTTP rollback is scoped to its principal.
+func (m *Store) RollbackTx(ctx context.Context, txID string) error {
+	return m.rollbackTx(ctx, "", txID)
+}
