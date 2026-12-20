@@ -35,7 +35,7 @@ func webhookFixture(t *testing.T) (*Webhook, store.Backend, []byte) {
 }
 func callbackBody(t *testing.T, event Event) []byte {
 	t.Helper()
-	body, err := json.Marshal(Callback{EventID: event.ID, Nonce: event.Nonce, Decision: "approve", Approver: "operator:test"})
+	body, err := json.Marshal(Callback{Kind: event.Kind, EventID: event.ID, Nonce: event.Nonce, Decision: "approve", Approver: "operator:test"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -246,5 +246,28 @@ func TestWebhookHTTPSDeliveryAndRedirectRefusal(t *testing.T) {
 	}
 	if err := w.Deliver(ctx, "http://mesh.test/", Generic, "", event); err == nil {
 		t.Fatal("plaintext delivery accepted")
+	}
+}
+
+func TestWebhookCallbackRejectsAmbiguousJSON(t *testing.T) {
+	w, _, key := webhookFixture(t)
+	event, err := w.Prepare(context.Background(), "strict-callback", ApprovalPending, "Review", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := callbackBody(t, event)
+	for _, extra := range []string{`,"decision":"deny"}`, `,"Decision":"deny"}`, `,"extra":"value"}`} {
+		invalid := append(bytes.Clone(body[:len(body)-1]), []byte(extra)...)
+		signature, err := SignWebhook(key, invalid, w.now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.VerifyCallback(context.Background(), signature, invalid); !errors.Is(err, ErrCallback) {
+			t.Fatalf("ambiguous callback accepted: %v", err)
+		}
+	}
+	signature, _ := SignWebhook(key, body, w.now())
+	if _, err := w.VerifyCallback(context.Background(), signature, body); err != nil {
+		t.Fatalf("rejected schema consumed nonce: %v", err)
 	}
 }

@@ -51,6 +51,7 @@ type Event struct {
 }
 
 type Callback struct {
+	Kind     string `json:"kind"`
 	EventID  string `json:"event_id"`
 	Nonce    string `json:"nonce"`
 	Decision string `json:"decision"` // approve | deny
@@ -239,6 +240,9 @@ func (w *Webhook) VerifyCallback(ctx context.Context, signature string, body []b
 	if err := VerifySignature(w.inboundKey, signature, body, w.now(), w.window); err != nil {
 		return Callback{}, err
 	}
+	if !uniqueCallbackJSON(body) {
+		return Callback{}, ErrCallback
+	}
 	var callback Callback
 	decoder := json.NewDecoder(bytes.NewReader(body))
 	decoder.DisallowUnknownFields()
@@ -248,7 +252,7 @@ func (w *Webhook) VerifyCallback(ctx context.Context, signature string, body []b
 	if err := decoder.Decode(new(any)); err != io.EOF {
 		return Callback{}, ErrCallback
 	}
-	if callback.EventID == "" || len(callback.EventID) > 256 || len(callback.Nonce) != 64 || len(callback.Approver) > 256 || strings.TrimSpace(callback.Approver) == "" || (callback.Decision != "approve" && callback.Decision != "deny") {
+	if (callback.Kind != ApprovalPending && callback.Kind != AirlockQuarantined) || callback.EventID == "" || len(callback.EventID) > 256 || len(callback.Nonce) != 64 || len(callback.Approver) > 256 || strings.TrimSpace(callback.Approver) == "" || (callback.Decision != "approve" && callback.Decision != "deny") {
 		return Callback{}, ErrCallback
 	}
 	decoded, err := hex.DecodeString(callback.Nonce)
@@ -257,7 +261,7 @@ func (w *Webhook) VerifyCallback(ctx context.Context, signature string, body []b
 	}
 	err = w.backend.UpdateKV(ctx, w.namespace, nonceKey(callback.Nonce), func(raw []byte, exists bool) ([]byte, error) {
 		var record callbackRecord
-		if !exists || json.Unmarshal(raw, &record) != nil || record.Consumed || record.EventID != callback.EventID || !record.ExpiresAt.After(w.now()) {
+		if !exists || json.Unmarshal(raw, &record) != nil || record.Consumed || record.EventID != callback.EventID || record.Kind != callback.Kind || !record.ExpiresAt.After(w.now()) {
 			return nil, ErrCallback
 		}
 		record.Consumed = true
@@ -288,4 +292,35 @@ func (w *Webhook) AcceptedCallbacks(ctx context.Context) ([]Callback, error) {
 		}
 	}
 	return callbacks, nil
+}
+
+// Callback objects are flat and must not contain duplicate JSON member names.
+func uniqueCallbackJSON(body []byte) bool {
+	decoder := json.NewDecoder(bytes.NewReader(body))
+	token, err := decoder.Token()
+	if err != nil || token != json.Delim('{') {
+		return false
+	}
+	seen := make(map[string]bool)
+	for decoder.More() {
+		token, err = decoder.Token()
+		if err != nil {
+			return false
+		}
+		key, ok := token.(string)
+		if !ok || seen[key] || (key != "kind" && key != "event_id" && key != "nonce" && key != "decision" && key != "approver") {
+			return false
+		}
+		seen[key] = true
+		var raw json.RawMessage
+		if decoder.Decode(&raw) != nil {
+			return false
+		}
+	}
+	token, err = decoder.Token()
+	if err != nil || token != json.Delim('}') {
+		return false
+	}
+	_, err = decoder.Token()
+	return err == io.EOF
 }

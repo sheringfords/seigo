@@ -204,7 +204,7 @@ func (v *DPoPVerifier) Verify(ctx context.Context, proof string, request DPoPReq
 		return fail()
 	}
 	parts := strings.Split(proof, ".")
-	if len(parts) != 3 {
+	if len(parts) != 3 || strings.ContainsAny(proof, "\r\n\t ") {
 		return fail()
 	}
 	header, e1 := base64.RawURLEncoding.Strict().DecodeString(parts[0])
@@ -221,13 +221,24 @@ func (v *DPoPVerifier) Verify(ctx context.Context, proof string, request DPoPReq
 	if uniqueDPoPJSON(header) != nil || uniqueDPoPJSON(payload) != nil {
 		return fail()
 	}
+
+	headerMembers, err := exactDPoPMembers(header, []string{"typ", "alg", "jwk"}, nil)
+	if err != nil {
+		return fail()
+	}
+	if _, err := exactDPoPMembers(headerMembers["jwk"], []string{"kty", "crv", "x"}, nil); err != nil {
+		return fail()
+	}
+	if _, err := exactDPoPMembers(payload, []string{"jti", "htm", "htu", "iat", "ath"}, []string{"nonce"}); err != nil {
+		return fail()
+	}
 	decoder := json.NewDecoder(strings.NewReader(string(header)))
 	decoder.DisallowUnknownFields() // rejects crit, b64, private JWK material, and remote keys
 	if decoder.Decode(&h) != nil || h.Typ != "dpop+jwt" || h.Alg != "EdDSA" || h.JWK.Kty != "OKP" || h.JWK.Crv != "Ed25519" {
 		return fail()
 	}
 	public, err := base64.RawURLEncoding.Strict().DecodeString(h.JWK.X)
-	if err != nil || len(public) != ed25519.PublicKeySize || subtle.ConstantTimeCompare([]byte(jwkThumbprint(h.JWK)), []byte(request.JKT)) != 1 || !ed25519.Verify(public, []byte(parts[0]+"."+parts[1]), signature) {
+	if err != nil || len(public) != ed25519.PublicKeySize || base64.RawURLEncoding.EncodeToString(public) != h.JWK.X || subtle.ConstantTimeCompare([]byte(jwkThumbprint(h.JWK)), []byte(request.JKT)) != 1 || !ed25519.Verify(public, []byte(parts[0]+"."+parts[1]), signature) {
 		return fail()
 	}
 	var claims DPoPClaims
@@ -241,10 +252,10 @@ func (v *DPoPVerifier) Verify(ctx context.Context, proof string, request DPoPReq
 		return fail()
 	}
 	now := v.Now()
-	issued := time.Unix(claims.IAT, 0)
-	if issued.After(now.Add(v.ClockSkew)) || !issued.Add(v.MaxAge).After(now.Add(-v.ClockSkew)) {
+	if claims.IAT > now.Add(v.ClockSkew).Unix() || claims.IAT <= now.Add(-v.MaxAge-v.ClockSkew).Unix() {
 		return fail()
 	}
+	issued := time.Unix(claims.IAT, 0)
 	if err := v.Replay.Consume(ctx, dpopHash([]byte(request.JKT+"\x00"+claims.JTI)), issued.Add(v.MaxAge+v.ClockSkew), now); err != nil {
 		return DPoPClaims{}, err
 	}
@@ -258,6 +269,31 @@ func (v *DPoPVerifier) VerifyHTTPRequest(ctx context.Context, r *http.Request, e
 		return DPoPClaims{}, ErrDPoPInvalid
 	}
 	return v.Verify(ctx, r.Header.Get("DPoP"), DPoPRequest{Method: r.Method, URL: externalURL, AccessToken: token, JKT: jkt})
+}
+
+// JSON struct decoding accepts case-insensitive names; JOSE members and claims
+// are case-sensitive. Check required names and reject aliases before decoding.
+func exactDPoPMembers(data []byte, required, optional []string) (map[string]json.RawMessage, error) {
+	var members map[string]json.RawMessage
+	if json.Unmarshal(data, &members) != nil {
+		return nil, ErrDPoPInvalid
+	}
+	canonical := make(map[string]bool)
+	for _, name := range required {
+		if _, exists := members[name]; !exists {
+			return nil, ErrDPoPInvalid
+		}
+		canonical[name] = true
+	}
+	for _, name := range optional {
+		canonical[name] = true
+	}
+	for name := range members {
+		if canonical[strings.ToLower(name)] && strings.ToLower(name) != name {
+			return nil, ErrDPoPInvalid
+		}
+	}
+	return members, nil
 }
 
 // Reject duplicate object members (including nested JWKs), ambiguous JSON, and
