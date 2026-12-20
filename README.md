@@ -29,43 +29,7 @@ No LLM, agent harness, or VM sandbox solves the five failure modes that happen t
 
 ## How It Works
 
-```mermaid
-flowchart TD
-    subgraph Hosts["Agent Hosts - Zero Raw Secrets"]
-        A1["Laptop / CLI Agent"]
-        A2["Mac Mini / Local Swarm"]
-        A3["Cloud VM / Forked Sandbox"]
-    end
-
-    W1["Seigo Effect Wire Protocol v1 - seigo connect / MCP / HTTP / CLI"]
-
-    subgraph Kernel["Seigo Kernel - seigo serve / proxy / run"]
-        K1["1. Strict JSON, Policy, Rate Limit, Circuit Breaker"]
-        K2["2. IFC Taint Guard and Airlock Quarantine"]
-        K3["3. Resource Fencing, Checkpoint Epochs, Effect Class"]
-        K4["4. Attenuated Capability Lease and Zero-Secret Broker"]
-        K5["5. Transactional CAS Ledger - SQLite WAL / PostgreSQL"]
-        K1 --> K2
-        K2 --> K3
-        K3 --> K4
-        K4 --> K5
-    end
-
-    subgraph World["External World and Verification"]
-        E1["External Targets - APIs, DBs, Git, MCP"]
-        E2["Read-Only Probes - http, sql, postgres, stripe, github, cmd"]
-        E3["Signed Execution Receipt Bundle - Ed25519"]
-    end
-
-    A1 --> W1
-    A2 --> W1
-    A3 --> W1
-    W1 --> K1
-    K5 -->|"Origin-Pinned Dispatch and Secret Injection"| E1
-    E1 -.->|"UNCERTAIN triggers authoritative probe"| E2
-    E2 -.-> K5
-    K5 -->|"GET /v1/runs/:id/receipt"| E3
-```
+![Seigo Execution Substrate Topology](docs/architecture.svg)
 
 ---
 
