@@ -1,0 +1,194 @@
+package lease
+
+import (
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/sheringfords/seigo/internal/proof"
+)
+
+func TestRFC003SegmentAwareWorkloadPrefix(t *testing.T) {
+	// Round 5 B1-H7: fork-7 must NEVER match fork-70!
+	if MatchWorkloadPrefix("spiffe://example.internal/agent/fork-70", "spiffe://example.internal/agent/fork-7") {
+		t.Fatal("fork-70 must not match prefix fork-7")
+	}
+	if !MatchWorkloadPrefix("spiffe://example.internal/agent/fork-7", "spiffe://example.internal/agent/fork-7") {
+		t.Fatal("exact match should succeed")
+	}
+	if !MatchWorkloadPrefix("spiffe://example.internal/agent/fork-7/child", "spiffe://example.internal/agent/fork-7") {
+		t.Fatal("segment descendant should succeed")
+	}
+	if !MatchWorkloadPrefix("spiffe://example.internal/agent/fork-7", "spiffe://example.internal/agent/") {
+		t.Fatal("trailing-slash prefix should match")
+	}
+}
+
+func TestRFC003CaveatsAttenuationAndWorkloadBinding(t *testing.T) {
+	id, _, err := proof.LoadOrCreateIdentity(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr := NewManager(id)
+	exp := time.Now().UTC().Add(10 * time.Minute).Format(time.RFC3339Nano)
+
+	root, err := mgr.Issue(Lease{
+		AllowedActions:      []string{"http:pay:post:/v1/refunds", "http:pay:get:/v1/refunds"},
+		MaxCalls:            5,
+		ExpiresAt:           exp,
+		BoundWorkload:       "spiffe://example.internal/agent/fork-7",
+		Caveats:             []Caveat{{Type: "transport", Value: "http"}},
+		AllowFineGrainedIFC: false,
+	})
+	if err != nil {
+		t.Fatalf("Issue: %v", err)
+	}
+	if root.Version != 2 {
+		t.Fatalf("expected Version=2 for v0.6 lease, got %d", root.Version)
+	}
+
+	// Dropping parent caveat fails.
+	if _, err := mgr.Attenuate(root, Lease{
+		AllowedActions: []string{"http:pay:post:/v1/refunds"},
+		MaxCalls:       2,
+		ExpiresAt:      exp,
+		BoundWorkload:  "spiffe://example.internal/agent/fork-7/sub",
+	}); !errors.Is(err, ErrPrivilegeEscalation) {
+		t.Fatalf("expected ErrPrivilegeEscalation when dropping caveat, got %v", err)
+	}
+
+	// Widening workload (fork-70 vs fork-7) fails.
+	if _, err := mgr.Attenuate(root, Lease{
+		AllowedActions: []string{"http:pay:post:/v1/refunds"},
+		MaxCalls:       2,
+		ExpiresAt:      exp,
+		BoundWorkload:  "spiffe://example.internal/agent/fork-70",
+		Caveats:        []Caveat{{Type: "transport", Value: "http"}},
+	}); !errors.Is(err, ErrPrivilegeEscalation) {
+		t.Fatalf("expected ErrPrivilegeEscalation for fork-70 vs fork-7, got %v", err)
+	}
+
+	// Enabling AllowFineGrainedIFC when parent has false fails (Round 5 B2-H1).
+	if _, err := mgr.Attenuate(root, Lease{
+		AllowedActions:      []string{"http:pay:post:/v1/refunds"},
+		MaxCalls:            2,
+		ExpiresAt:           exp,
+		BoundWorkload:       "spiffe://example.internal/agent/fork-7/sub",
+		Caveats:             []Caveat{{Type: "transport", Value: "http"}},
+		AllowFineGrainedIFC: true,
+	}); !errors.Is(err, ErrPrivilegeEscalation) {
+		t.Fatalf("expected ErrPrivilegeEscalation for AllowFineGrainedIFC escalation, got %v", err)
+	}
+
+	// Valid narrowed child.
+	child, err := mgr.Attenuate(root, Lease{
+		AllowedActions: []string{"http:pay:post:/v1/refunds"},
+		MaxCalls:       2,
+		ExpiresAt:      exp,
+		BoundWorkload:  "spiffe://example.internal/agent/fork-7/sub",
+		Caveats: []Caveat{
+			{Type: "transport", Value: "http"},
+			{Type: "method", Value: "POST"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Attenuate valid child: %v", err)
+	}
+	if len(child.Ancestors) != 1 || child.Ancestors[0] != root.ID {
+		t.Fatalf("expected signed Ancestors=[%s], got %v", root.ID, child.Ancestors)
+	}
+
+	// Wrong workload rejected.
+	if err := mgr.AuthorizeAndConsumeWithContext(child, AuthContext{
+		Action: "http:pay:post:/v1/refunds", Method: "POST", Transport: "http",
+		WorkloadID: "spiffe://example.internal/agent/fork-70/sub",
+	}); !errors.Is(err, ErrWorkloadMismatch) {
+		t.Fatalf("expected ErrWorkloadMismatch, got %v", err)
+	}
+
+	// Wrong method rejected.
+	if err := mgr.AuthorizeAndConsumeWithContext(child, AuthContext{
+		Action: "http:pay:post:/v1/refunds", Method: "GET", Transport: "http",
+		WorkloadID: "spiffe://example.internal/agent/fork-7/sub",
+	}); !errors.Is(err, ErrCaveatDenied) {
+		t.Fatalf("expected ErrCaveatDenied for GET, got %v", err)
+	}
+
+	// Matching context succeeds.
+	if err := mgr.AuthorizeAndConsumeWithContext(child, AuthContext{
+		Action: "http:pay:post:/v1/refunds", Method: "POST", Transport: "http",
+		WorkloadID: "spiffe://example.internal/agent/fork-7/sub",
+	}); err != nil {
+		t.Fatalf("expected valid AuthorizeAndConsumeWithContext, got %v", err)
+	}
+}
+
+func TestRFC003OfflineVerificationAndMonotonicRevocationReplay(t *testing.T) {
+	id, _, err := proof.LoadOrCreateIdentity(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr := NewManager(id)
+	exp := time.Now().UTC().Add(10 * time.Minute).Format(time.RFC3339Nano)
+
+	root, err := mgr.Issue(Lease{
+		AllowedActions: []string{"deploy"},
+		MaxCalls:       5,
+		ExpiresAt:      exp,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	child, err := mgr.Attenuate(root, Lease{
+		AllowedActions: []string{"deploy"},
+		MaxCalls:       2,
+		ExpiresAt:      exp,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	grandchild, err := mgr.Attenuate(child, Lease{
+		AllowedActions: []string{"deploy"},
+		MaxCalls:       1,
+		ExpiresAt:      exp,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rl0, err := mgr.SignedRevocations()
+	if err != nil {
+		t.Fatal(err)
+	}
+	actx := AuthContext{Action: "deploy", Now: time.Now().UTC()}
+
+	if err := VerifyOfflineWithRevocations(*grandchild, id.PublicKey, id.KeyID, rl0, time.Minute, 0, actx); err != nil {
+		t.Fatalf("expected offline verify pass before revocation, got %v", err)
+	}
+
+	// Revoke root -> seq advances to 1; grandchild must fail via signed Ancestors chain!
+	if err := mgr.Revoke(root.ID); err != nil {
+		t.Fatal(err)
+	}
+	rl1, err := mgr.SignedRevocations()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rl1.Seq != rl0.Seq+1 {
+		t.Fatalf("expected monotonic seq %d, got %d", rl0.Seq+1, rl1.Seq)
+	}
+	if err := VerifyOfflineWithRevocations(*grandchild, id.PublicKey, id.KeyID, rl1, time.Minute, rl1.Seq, actx); !errors.Is(err, ErrLeaseRevoked) {
+		t.Fatalf("expected grandchild ErrLeaseRevoked via signed Ancestors, got %v", err)
+	}
+
+	// Replaying stale rl0 when minSeq == rl1.Seq must fail (Round 5 B1-H8).
+	if err := VerifyOfflineWithRevocations(*grandchild, id.PublicKey, id.KeyID, rl0, time.Minute, rl1.Seq, actx); !errors.Is(err, ErrRevocationReplay) {
+		t.Fatalf("expected ErrRevocationReplay for old rl0, got %v", err)
+	}
+
+	// Stale revocation list fails closed.
+	staleCtx := AuthContext{Action: "deploy", Now: time.Now().UTC().Add(5 * time.Minute)}
+	if err := VerifyOfflineWithRevocations(*grandchild, id.PublicKey, id.KeyID, rl1, time.Minute, 0, staleCtx); !errors.Is(err, ErrRevocationStale) {
+		t.Fatalf("expected ErrRevocationStale, got %v", err)
+	}
+}

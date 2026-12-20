@@ -16,6 +16,7 @@ import (
 
 	"github.com/sheringfords/seigo/internal/airlock"
 	"github.com/sheringfords/seigo/internal/alert"
+	"github.com/sheringfords/seigo/internal/broker"
 	"github.com/sheringfords/seigo/internal/concurrency"
 	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/engine"
@@ -72,6 +73,7 @@ type Server struct {
 	concurrency       *concurrency.Controller
 	leases            *lease.Manager
 	epochs            *epoch.Tracker
+	broker            *broker.Broker
 	httpClient        *http.Client
 	mux               *http.ServeMux
 }
@@ -128,6 +130,7 @@ func New(opts Options) *Server {
 		concurrency: gk.Concurrency,
 		leases:      gk.Leases,
 		epochs:      gk.Epochs,
+		broker:      broker.New(),
 		// Disable keep-alives (prevents silent net/http POST retry on TCP EOF),
 		// disable automatic redirects (prevents SSRF/cross-origin redirect leaks),
 		// and omit hardcoded client Timeout so per-target reqCtx timeouts govern.
@@ -212,6 +215,11 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	// Strip host filesystem path from unauthenticated /v1/health when auth is enabled.
 	if p, ok := s.authenticate(r); !s.auth.Enabled() || (ok && p.Role == RoleOperator) {
 		resp["state_dir"] = s.stateDir
+		if s.broker != nil && s.cfg != nil {
+			if summary := s.broker.HealthSummary(r.Context(), s.cfg.Targets); len(summary) > 0 {
+				resp["secret_refs"] = summary
+			}
+		}
 	}
 	writeJSON(w, http.StatusOK, resp)
 }
@@ -1194,12 +1202,49 @@ func (s *Server) dispatchRESTClaimed(
 	stopRenew := guard.StartLeaseRenewerWithFence(reqCtx, s.store, run.ID, run.DispatchOwner, run.DispatchGeneration, leaseTTL, s.guards, fenceTok, reqCancel)
 	defer stopRenew()
 
-	req, err := http.NewRequestWithContext(reqCtx, method, upstreamURL, bytes.NewReader(bodyBytes))
+	// RFC-003 + Round 5 B1-C1/B1-M5: expand templated URL secrets and inject
+	// broker SecretRefs ONLY after CAS claim + policy + guards + approval pass,
+	// pinned to exact (origin, path_prefix).
+	var injected *broker.Injected
+	dispatchURL := upstreamURL
+	var clearance broker.Clearance
+	if len(target.SecretRefs) > 0 && s.broker != nil {
+		origin, pathPrefix, oErr := broker.ClearanceOriginFromBaseURL(target.BaseURL)
+		if oErr != nil {
+			finCtx, finCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer finCancel()
+			_ = s.markProxyUncertain(finCtx, &run, "broker origin error: "+oErr.Error())
+			writeJSON(w, http.StatusBadGateway, map[string]any{"error": "broker_origin_error", "run_id": run.ID})
+			return
+		}
+		clearance = broker.Clearance{
+			RunID:              run.ID,
+			Owner:              run.DispatchOwner,
+			Generation:         run.DispatchGeneration,
+			PolicyPassed:       true,
+			GuardsPassed:       true,
+			Approved:           true,
+			ExpectedOrigin:     origin,
+			ExpectedPathPrefix: pathPrefix,
+		}
+		expURL, urlInj, expErr := s.broker.ExpandURL(reqCtx, upstreamURL, target.SecretRefs, clearance)
+		if expErr != nil {
+			finCtx, finCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer finCancel()
+			_ = s.markProxyUncertain(finCtx, &run, "broker url expansion failed: "+expErr.Error())
+			writeJSON(w, http.StatusBadGateway, map[string]any{"error": "broker_secret_error", "run_id": run.ID})
+			return
+		}
+		dispatchURL = expURL
+		injected = injected.Merge(urlInj)
+	}
+
+	req, err := http.NewRequestWithContext(reqCtx, method, dispatchURL, bytes.NewReader(bodyBytes))
 	if err != nil {
 		finCtx, finCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer finCancel()
-		_ = s.markProxyUncertain(finCtx, &run, err.Error())
-		writeJSON(w, http.StatusBadGateway, map[string]any{"error": "uncertain_outcome", "state": engine.StateUncertain, "run_id": run.ID, "detail": err.Error()})
+		_ = s.markProxyUncertain(finCtx, &run, injected.ScrubString(err.Error()))
+		writeJSON(w, http.StatusBadGateway, map[string]any{"error": "uncertain_outcome", "state": engine.StateUncertain, "run_id": run.ID, "detail": injected.ScrubString(err.Error())})
 		return
 	}
 	if contentType != "" {
@@ -1212,6 +1257,17 @@ func (s *Server) dispatchRESTClaimed(
 	for k, v := range target.Headers {
 		req.Header.Set(k, v)
 	}
+	if len(target.SecretRefs) > 0 && s.broker != nil {
+		hdrInj, injErr := s.broker.Inject(reqCtx, req, target.SecretRefs, clearance)
+		if injErr != nil {
+			finCtx, finCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer finCancel()
+			_ = s.markProxyUncertain(finCtx, &run, "broker inject failed: "+injErr.Error())
+			writeJSON(w, http.StatusBadGateway, map[string]any{"error": "broker_secret_error", "run_id": run.ID})
+			return
+		}
+		injected = injected.Merge(hdrInj)
+	}
 
 	resp, err := s.httpClient.Do(req)
 	// Detached bounded finalization context ensures client disconnect cannot drop terminal/UNCERTAIN persistence.
@@ -1219,7 +1275,7 @@ func (s *Server) dispatchRESTClaimed(
 	defer finCancel()
 
 	if err != nil {
-		if mErr := s.markProxyUncertain(finCtx, &run, fmt.Sprintf("upstream transport error: %v", err)); errors.Is(mErr, store.ErrLeaseLost) {
+		if mErr := s.markProxyUncertain(finCtx, &run, injected.ScrubString(fmt.Sprintf("upstream transport error: %v", err))); errors.Is(mErr, store.ErrLeaseLost) {
 			writeJSON(w, http.StatusConflict, map[string]any{"error": "dispatch_lease_lost", "run_id": run.ID})
 			return
 		}
@@ -1237,6 +1293,7 @@ func (s *Server) dispatchRESTClaimed(
 		maxResp = DefaultMaxBodyBytes
 	}
 	respBody, readErr := io.ReadAll(io.LimitReader(resp.Body, maxResp+1))
+	respBody = injected.Scrub(respBody)
 	if int64(len(respBody)) > maxResp {
 		reason := fmt.Sprintf("upstream response exceeded max size (%d bytes)", maxResp)
 		_ = s.markProxyUncertain(finCtx, &run, reason)
@@ -1771,9 +1828,25 @@ func (s *Server) forwardPassthrough(w http.ResponseWriter, r *http.Request, upst
 	if body != nil {
 		bodyReader = bytes.NewReader(body)
 	}
-	req, err := http.NewRequestWithContext(reqCtx, r.Method, upstreamURL, bodyReader)
+	var injected *broker.Injected
+	dispatchURL := upstreamURL
+	var clearance broker.Clearance
+	if len(target.SecretRefs) > 0 && s.broker != nil {
+		if origin, pathPrefix, oErr := broker.ClearanceOriginFromBaseURL(target.BaseURL); oErr == nil {
+			clearance = broker.Clearance{
+				ReadOnly:           true,
+				ExpectedOrigin:     origin,
+				ExpectedPathPrefix: pathPrefix,
+			}
+			if expURL, urlInj, expErr := s.broker.ExpandURL(reqCtx, upstreamURL, target.SecretRefs, clearance); expErr == nil {
+				dispatchURL = expURL
+				injected = injected.Merge(urlInj)
+			}
+		}
+	}
+	req, err := http.NewRequestWithContext(reqCtx, r.Method, dispatchURL, bodyReader)
 	if err != nil {
-		writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+		writeJSON(w, http.StatusBadGateway, map[string]any{"error": injected.ScrubString(err.Error())})
 		return
 	}
 	if body != nil {
@@ -1784,9 +1857,17 @@ func (s *Server) forwardPassthrough(w http.ResponseWriter, r *http.Request, upst
 	for k, v := range target.Headers {
 		req.Header.Set(k, v)
 	}
+	if len(target.SecretRefs) > 0 && s.broker != nil && clearance.ExpectedOrigin != "" {
+		hdrInj, injErr := s.broker.Inject(reqCtx, req, target.SecretRefs, clearance)
+		if injErr != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"error": "broker_secret_error"})
+			return
+		}
+		injected = injected.Merge(hdrInj)
+	}
 	resp, err := s.httpClient.Do(req)
 	if err != nil {
-		writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+		writeJSON(w, http.StatusBadGateway, map[string]any{"error": injected.ScrubString(err.Error())})
 		return
 	}
 	defer func() { _ = resp.Body.Close() }()
@@ -1794,11 +1875,13 @@ func (s *Server) forwardPassthrough(w http.ResponseWriter, r *http.Request, upst
 	if maxResp <= 0 {
 		maxResp = DefaultMaxBodyBytes
 	}
+	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, maxResp))
+	respBody = injected.Scrub(respBody)
 	if ct := resp.Header.Get("Content-Type"); ct != "" {
 		w.Header().Set("Content-Type", ct)
 	}
 	w.WriteHeader(resp.StatusCode)
-	_, _ = io.Copy(w, io.LimitReader(resp.Body, maxResp))
+	_, _ = w.Write(respBody)
 }
 
 func (s *Server) forwardRawPOST(w http.ResponseWriter, ctx context.Context, upstreamURL string, target config.TargetConfig, body []byte, idemKey string) {

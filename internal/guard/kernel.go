@@ -47,6 +47,9 @@ type Request struct {
 	ActionName      string
 	DefaultResource string
 	OwnerID         string
+	Method          string
+	Transport       string
+	WorkloadID      string
 }
 
 // Kernel is the shared execution guard kernel invoked by CLI (engine), stdio MCP (proxy),
@@ -194,7 +197,14 @@ func (k *Kernel) CheckExecutionAndAcquire(req Request, gp config.GuardPolicy, pa
 			_ = k.AbortFence(fenceTok)
 			return nil, fmt.Errorf("%w: %v", ErrLeaseDenied, err)
 		}
-		if err := k.Leases.AuthorizeAndConsume(&l, req.ActionName, resForLease, amount); err != nil {
+		if err := k.Leases.AuthorizeAndConsumeWithContext(&l, lease.AuthContext{
+			Action:      req.ActionName,
+			ResourceKey: resForLease,
+			Method:      req.Method,
+			Transport:   req.Transport,
+			WorkloadID:  req.WorkloadID,
+			Amount:      amount,
+		}); err != nil {
 			_ = k.AbortFence(fenceTok)
 			return nil, fmt.Errorf("%w: %v", ErrLeaseDenied, err)
 		}
