@@ -51,6 +51,8 @@ func EngineCompensatorWithOptions(eng *engine.Engine, txID string, allowUnverifi
 		idemKey := baseKey
 		if eng.Store != nil {
 			const maxAttempts = 64
+			chosen := false
+		scan:
 			for attempt := 1; attempt <= maxAttempts; attempt++ {
 				cand := baseKey
 				if attempt > 1 {
@@ -58,8 +60,8 @@ func EngineCompensatorWithOptions(eng *engine.Engine, txID string, allowUnverifi
 				}
 				prev, gErr := eng.Store.GetRunByIdempotencyKey(ctx, cand)
 				if errors.Is(gErr, store.ErrNotFound) {
-					idemKey = cand
-					break
+					idemKey, chosen = cand, true
+					break scan
 				}
 				if gErr != nil {
 					return fmt.Errorf("inspect compensation attempt %q: %w", cand, gErr)
@@ -70,10 +72,15 @@ func EngineCompensatorWithOptions(eng *engine.Engine, txID string, allowUnverifi
 				case engine.StateVerified:
 					return nil
 				case engine.StateReconciled:
-					if prev.ReconciliationDisposition == "" || prev.ReconciliationDisposition == engine.DispositionSucceeded {
+					switch prev.ReconciliationDisposition {
+					case engine.DispositionSucceeded:
 						return nil
+					case engine.DispositionFailed, engine.DispositionRolledBack:
+						// Reconciled as not applied -> safe to check next attempt slot.
+					default:
+						// Fail closed: an empty/unknown disposition proves nothing.
+						return fmt.Errorf("%w: prior compensation attempt %q reconciled without a valid disposition (%q)", ErrCompensationUncertain, cand, prev.ReconciliationDisposition)
 					}
-					// Reconciled as failed or rolled_back -> safe to check next attempt slot.
 				case engine.StateReported:
 					if allowUnverified {
 						return nil
@@ -83,14 +90,14 @@ func EngineCompensatorWithOptions(eng *engine.Engine, txID string, allowUnverifi
 					// Confirmed failed -> safe to check next attempt slot.
 				case engine.StateRetryableConflict:
 					// Reuse this attempt key so it can be cleanly reclaimed.
-					idemKey = cand
-					attempt = maxAttempts // break loop
+					idemKey, chosen = cand, true
+					break scan
 				default:
 					return fmt.Errorf("%w: prior compensation attempt %q in unexpected state %s", ErrCompensationUncertain, cand, prev.State)
 				}
-				if attempt == maxAttempts && idemKey == baseKey {
-					return fmt.Errorf("compensation attempt limit (%d) exceeded for step %q", maxAttempts, step.ID)
-				}
+			}
+			if !chosen {
+				return fmt.Errorf("compensation attempt limit (%d) exceeded for step %q", maxAttempts, step.ID)
 			}
 		}
 
@@ -115,10 +122,14 @@ func EngineCompensatorWithOptions(eng *engine.Engine, txID string, allowUnverifi
 		case engine.StateVerified:
 			return nil
 		case engine.StateReconciled:
-			if res.Run.ReconciliationDisposition == "" || res.Run.ReconciliationDisposition == engine.DispositionSucceeded {
+			switch res.Run.ReconciliationDisposition {
+			case engine.DispositionSucceeded:
 				return nil
+			case engine.DispositionFailed, engine.DispositionRolledBack:
+				return fmt.Errorf("compensation %q for step %q reconciled as %s", actionName, step.ID, res.Run.ReconciliationDisposition)
+			default:
+				return fmt.Errorf("%w: compensation %q for step %q reconciled without a valid disposition (%q)", ErrCompensationUncertain, actionName, step.ID, res.Run.ReconciliationDisposition)
 			}
-			return fmt.Errorf("compensation %q for step %q reconciled as %s", actionName, step.ID, res.Run.ReconciliationDisposition)
 		case engine.StateReported:
 			if allowUnverified {
 				return nil

@@ -31,6 +31,10 @@ type GuardPolicy struct {
 	RequireEpoch   bool   `yaml:"require_epoch,omitempty"`
 	RequireFencing bool   `yaml:"require_fencing,omitempty"`
 	AmountField    string `yaml:"amount_field,omitempty"`
+	// DefaultResourceFence (derived from the RFC-002 pivot effect class, never
+	// configured directly) fences on the operation itself when no explicit
+	// resource key is supplied.
+	DefaultResourceFence bool `yaml:"-"`
 }
 
 // Config is the root seigo.yaml configuration.
@@ -92,6 +96,17 @@ type TargetConfig struct {
 	Policy          *PolicyConfig     `yaml:"policy,omitempty"`
 	Reconcile       *ReconcileConfig  `yaml:"reconcile,omitempty"`
 	Guards          *GuardPolicy      `yaml:"guards,omitempty"`
+	// Effect is the RFC-002 effect class of every operation on this target
+	// (read_only, idempotent, compensatable, pivot); ToolEffects overrides it per MCP tool.
+	Effect      string            `yaml:"effect,omitempty"`
+	ToolEffects map[string]string `yaml:"tool_effects,omitempty"`
+	// ReadOnlyRoutes is the strict allowlist ("METHOD /path-prefix") of mutating
+	// requests a read_only target may pass through without a durable run.
+	ReadOnlyRoutes []string `yaml:"read_only_routes,omitempty"`
+	// DedupeRetention is how long the target remembers an Idempotency-Key
+	// (required for effect idempotent); ToolDedupeRetention overrides it per tool.
+	DedupeRetention     string            `yaml:"dedupe_retention,omitempty"`
+	ToolDedupeRetention map[string]string `yaml:"tool_dedupe_retention,omitempty"`
 }
 
 // Action defines a named, operator-configured consequential operation.
@@ -106,6 +121,13 @@ type Action struct {
 	Policy          *PolicyConfig    `yaml:"policy,omitempty"`
 	Reconcile       *ReconcileConfig `yaml:"reconcile,omitempty"`
 	Guards          *GuardPolicy     `yaml:"guards,omitempty"`
+	// Effect is the RFC-002 effect class (read_only, idempotent, compensatable, pivot).
+	Effect string `yaml:"effect,omitempty"`
+	// CompensateAction names the configured inverse action (required for compensatable).
+	CompensateAction string `yaml:"compensate_action,omitempty"`
+	// DedupeRetention is how long the action's target remembers its
+	// idempotency key (required for effect idempotent).
+	DedupeRetention string `yaml:"dedupe_retention,omitempty"`
 }
 
 // ReconcileConfig configures an authoritative read-only target reconciliation driver.
@@ -261,6 +283,9 @@ func (c *Config) Validate() error {
 				return err
 			}
 		}
+		if err := validateActionEffect(name, act, c.Actions); err != nil {
+			return err
+		}
 	}
 	if c.CircuitBreaker != nil {
 		if err := validatePolicyConfig("circuit_breaker", c.CircuitBreaker); err != nil {
@@ -290,6 +315,9 @@ func (c *Config) Validate() error {
 			if err := validateReconcileConfig("target "+name, tgt.Reconcile); err != nil {
 				return err
 			}
+		}
+		if err := validateTargetEffect(name, tgt); err != nil {
+			return err
 		}
 	}
 	return nil

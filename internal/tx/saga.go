@@ -28,13 +28,13 @@ const (
 
 // Step lifecycle states.
 const (
-	StepPending                = "PENDING"
-	StepCommitted              = "COMMITTED"
-	StepFailed                 = "FAILED"
-	StepCompensating           = "COMPENSATING"
-	StepCompensated            = "COMPENSATED"
-	StepCompensationUncertain  = "COMPENSATION_UNCERTAIN"
-	StepCompensationFailed     = "COMPENSATION_FAILED"
+	StepPending               = "PENDING"
+	StepCommitted             = "COMMITTED"
+	StepFailed                = "FAILED"
+	StepCompensating          = "COMPENSATING"
+	StepCompensated           = "COMPENSATED"
+	StepCompensationUncertain = "COMPENSATION_UNCERTAIN"
+	StepCompensationFailed    = "COMPENSATION_FAILED"
 )
 
 const (
@@ -55,6 +55,18 @@ var (
 	ErrCompensationUncertain   = errors.New("compensation outcome is uncertain")
 	ErrUnverifiedCompensation  = errors.New("compensation action lacks independent verification")
 	ErrCompensationInProgress  = errors.New("saga compensation is already in progress by another owner")
+	// ErrPivotOrdering rejects a saga shape that could strand an irreversible
+	// pivot step (RFC-002 §2.3): nothing after a pivot may need compensation.
+	ErrPivotOrdering = errors.New("pivot ordering violation")
+	// ErrPivotCommitted refuses backward compensation once a pivot step has
+	// committed: the saga can only be completed by forward recovery.
+	ErrPivotCommitted = errors.New("saga passed its pivot step; only forward recovery is allowed")
+)
+
+// Effect classes a step may declare (mirrors config.EffectClass, RFC-002).
+const (
+	effectPivot         = "pivot"
+	effectCompensatable = "compensatable"
 )
 
 // Step represents one action node in a multi-step saga DAG.
@@ -65,11 +77,14 @@ type Step struct {
 	DependsOn        []string          `json:"depends_on,omitempty"`
 	CompensateAction string            `json:"compensate_action,omitempty"`
 	CompensateInputs map[string]string `json:"compensate_inputs,omitempty"`
-	State            string            `json:"state"`
-	CommitSeq        int               `json:"commit_seq,omitempty"`
-	CompAttempt      int               `json:"comp_attempt,omitempty"`
-	CompAttemptID    string            `json:"comp_attempt_id,omitempty"`
-	ErrorSummary     string            `json:"error_summary,omitempty"`
+	// Effect is the RFC-002 effect class of Action (resolved from seigo.yaml
+	// when the coordinator has an effect resolver and the caller left it empty).
+	Effect        string `json:"effect,omitempty"`
+	State         string `json:"state"`
+	CommitSeq     int    `json:"commit_seq,omitempty"`
+	CompAttempt   int    `json:"comp_attempt,omitempty"`
+	CompAttemptID string `json:"comp_attempt_id,omitempty"`
+	ErrorSummary  string `json:"error_summary,omitempty"`
 }
 
 // Saga is a durable multi-step transaction group with an Ed25519 hash-chained event log.
@@ -106,6 +121,15 @@ type Coordinator struct {
 	sagas     map[string]*Saga
 	identity  *proof.Identity
 	stateFile string
+	effectOf  func(action string) string
+}
+
+// SetEffectResolver installs a lookup from action name to its configured
+// RFC-002 effect class, used for steps registered without an explicit Effect.
+func (c *Coordinator) SetEffectResolver(fn func(action string) string) {
+	c.mu.Lock()
+	c.effectOf = fn
+	c.mu.Unlock()
 }
 
 // NewCoordinatorWithBackend creates a durable saga coordinator persisted
@@ -285,12 +309,32 @@ func (c *Coordinator) AddStep(txID string, step Step) error {
 	if step.ID == "" {
 		return errors.New("step id is required")
 	}
+	c.mu.Lock()
+	resolver := c.effectOf
+	c.mu.Unlock()
+	step.Effect = strings.ToLower(strings.TrimSpace(step.Effect))
+	if step.Effect == "" && resolver != nil {
+		step.Effect = strings.ToLower(strings.TrimSpace(resolver(step.Action)))
+	}
+	if step.Effect == effectPivot && strings.TrimSpace(step.CompensateAction) != "" {
+		return fmt.Errorf("%w: pivot step %q is irreversible and cannot declare compensate_action", ErrPivotOrdering, step.ID)
+	}
 	_, err := c.mutateSaga(txID, false, func(s *Saga) error {
 		if s.State != StateOpen {
 			return fmt.Errorf("%w: %s is %s", ErrTxClosed, txID, s.State)
 		}
 		if _, dup := s.Steps[step.ID]; dup {
 			return fmt.Errorf("duplicate step id %q in saga %s", step.ID, txID)
+		}
+		// RFC-002 §2.3 pivot ordering: once a pivot step is registered, every later
+		// step must be retriable (no compensation, no second pivot), so a failure
+		// after the pivot is resolved by forward recovery only.
+		for _, prevID := range s.StepOrder {
+			if prev := s.Steps[prevID]; prev != nil && prev.Effect == effectPivot {
+				if step.Effect == effectPivot || step.Effect == effectCompensatable || strings.TrimSpace(step.CompensateAction) != "" {
+					return fmt.Errorf("%w: step %q follows pivot step %q and must be retriable (no compensate_action, not compensatable or pivot)", ErrPivotOrdering, step.ID, prevID)
+				}
+			}
 		}
 		for _, dep := range step.DependsOn {
 			if dep == step.ID {
@@ -331,7 +375,9 @@ func (c *Coordinator) CommitStep(txID, stepID, runID string) error {
 		}
 		switch rec.State {
 		case "REPORTED_SUCCESS", "VERIFIED", "RECONCILED":
-			if rec.State == "RECONCILED" && rec.ReconciliationDisposition != "" && rec.ReconciliationDisposition != "succeeded" {
+			// Fail closed: a RECONCILED run without an explicit succeeded
+			// disposition is never evidence that the step's effect happened.
+			if rec.State == "RECONCILED" && rec.ReconciliationDisposition != "succeeded" {
 				return fmt.Errorf("run_id %q reconciled with non-succeeded disposition %q", runID, rec.ReconciliationDisposition)
 			}
 		default:
@@ -414,6 +460,11 @@ func (c *Coordinator) FailStepAndCompensate(ctx context.Context, txID, failedSte
 			}
 		default:
 			return fmt.Errorf("%w: %s is %s", ErrTxClosed, txID, s.State)
+		}
+		for _, id := range s.StepOrder {
+			if st := s.Steps[id]; st != nil && st.Effect == effectPivot && st.State == StepCommitted {
+				return fmt.Errorf("%w: pivot step %q committed in saga %s", ErrPivotCommitted, id, txID)
+			}
 		}
 		var oErr error
 		order, oErr = reverseTopoCommitted(s)

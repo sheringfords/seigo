@@ -1124,6 +1124,7 @@ func cmdTx(args []string) int {
 	action := fs.String("action", "", "step action name")
 	depends := fs.String("depends-on", "", "comma-separated dependency step IDs")
 	compensate := fs.String("compensate", "", "inverse compensation action name")
+	effect := fs.String("effect", "", "RFC-002 effect class of the step (default: the action's effect in seigo.yaml)")
 	runID := fs.String("run", "", "associated Seigo run ID")
 	reason := fs.String("reason", "", "failure/compensation reason")
 	allowUnverified := fs.Bool("allow-unverified", false, "allow compensation actions without verify_cmd/reconcile")
@@ -1158,6 +1159,9 @@ func cmdTx(args []string) int {
 	}
 	defer func() { _ = be.Close() }()
 	coord := tx.NewCoordinatorWithBackend(id, be)
+	if txCfg, cfgErr := config.Load(filepath.Join(workDir(), config.DefaultConfigFile)); cfgErr == nil && txCfg != nil {
+		coord.SetEffectResolver(func(action string) string { return txCfg.Actions[action].Effect })
+	}
 
 	switch sub {
 	case "begin":
@@ -1174,6 +1178,7 @@ func cmdTx(args []string) int {
 			Action:           *action,
 			DependsOn:        splitCSV(*depends),
 			CompensateAction: *compensate,
+			Effect:           *effect,
 		})
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "error: %v\n", err)

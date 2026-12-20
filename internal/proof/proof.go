@@ -42,6 +42,9 @@ const (
 	EventProbeConfirmedAbsent    = "probe_confirmed_absent"
 	EventProbeInconclusive       = "probe_inconclusive"
 	EventReconciled              = "reconciled"
+	// EventEffectRetryAuthorized records an RFC-002 effect-class retry of an
+	// UNCERTAIN run (read_only / idempotent) authorized WITHOUT a probe.
+	EventEffectRetryAuthorized = "effect_retry_authorized"
 )
 
 // Identity holds a local Ed25519 signing keypair.

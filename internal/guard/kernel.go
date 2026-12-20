@@ -98,6 +98,17 @@ func MergePolicy(global, local *config.GuardPolicy) config.GuardPolicy {
 	return out
 }
 
+// ApplyEffect hardens a merged GuardPolicy with the RFC-002 rules of an effect
+// class: pivot operations always require a resource fence, defaulting to the
+// operation itself when the caller supplies no explicit resource key.
+func ApplyEffect(gp config.GuardPolicy, class config.EffectClass) config.GuardPolicy {
+	if config.RulesFor(class).ForceFencing {
+		gp.RequireFencing = true
+		gp.DefaultResourceFence = true
+	}
+	return gp
+}
+
 // CheckIdentityAndEpoch enforces Airlock quarantine and Checkpoint Epoch continuity
 // BEFORE creating or replaying any run.
 func (k *Kernel) CheckIdentityAndEpoch(req Request, gp config.GuardPolicy) error {
@@ -126,6 +137,10 @@ func (k *Kernel) CheckExecutionAndAcquire(req Request, gp config.GuardPolicy, pa
 	// 1. Resource-Keyed Concurrency Control (Fencing) FIRST.
 	var fenceTok *concurrency.FenceToken
 	rk := strings.TrimSpace(req.ResourceKey)
+	if rk == "" && gp.DefaultResourceFence && strings.TrimSpace(req.DefaultResource) != "" {
+		// RFC-002: pivot effects are serialized per operation even without X-Seigo-Resource-Key.
+		rk = "effect:" + strings.TrimSpace(req.DefaultResource)
+	}
 	if rk == "" {
 		if gp.RequireFencing {
 			return nil, fmt.Errorf("%w: resource_key fencing required by policy", ErrResourceConflict)

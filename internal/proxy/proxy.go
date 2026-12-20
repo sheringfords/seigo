@@ -130,14 +130,18 @@ func New(opts Options) (*Proxy, error) {
 // Classification precedence (fail-closed):
 //  1. explicitMut (--mutating-tools) -> false
 //  2. explicitRO (--read-only-tools) -> true
-//  3. downstream tools/list annotations.readOnlyHint == true -> true
-//  4. default -> false (treated as mutating)
+//  3. operator-declared RFC-002 effect class in seigo.yaml -> (effect == read_only)
+//  4. downstream tools/list annotations.readOnlyHint == true -> true
+//  5. default -> false (treated as mutating)
 func (p *Proxy) IsReadOnly(toolName string) bool {
 	if p.explicitMut[toolName] {
 		return false
 	}
 	if p.explicitRO[toolName] {
 		return true
+	}
+	if _, rules, _, declared := p.effectRules(toolName, "mcp:"+p.scope+":"+toolName); declared {
+		return rules.Passthrough
 	}
 	p.metaMu.RLock()
 	ro := p.toolReadOnly[toolName]
@@ -551,7 +555,43 @@ func (p *Proxy) inspectToolsList(respLine []byte) {
 	}
 }
 
+// effectRules resolves the operator-declared RFC-002 effect class for a tool —
+// the scope target's tool_effects / effect (target rules), else a same-named
+// action's effect (action rules: never a passthrough) — with its kernel rules
+// and declared dedupe retention.
+func (p *Proxy) effectRules(toolName, actionName string) (config.EffectClass, config.EffectRules, time.Duration, bool) {
+	if p.cfg == nil {
+		return config.EffectUnspecified, config.RulesFor(config.EffectUnspecified), 0, false
+	}
+	if t, ok := p.cfg.Targets[p.scope]; ok && t.DeclaresEffect(toolName) {
+		c := t.EffectFor(toolName)
+		return c, config.RulesFor(c), t.DedupeRetentionFor(toolName), true
+	}
+	for _, name := range []string{actionName, toolName} {
+		if act, ok := p.cfg.Actions[name]; ok && strings.TrimSpace(act.Effect) != "" {
+			return act.EffectClass(), act.EffectRules(), act.DedupeRetentionDuration(), true
+		}
+	}
+	return config.EffectUnspecified, config.RulesFor(config.EffectUnspecified), 0, false
+}
+
+func (p *Proxy) toolEffect(toolName, actionName string) config.EffectClass {
+	class, _, _, _ := p.effectRules(toolName, actionName)
+	return class
+}
+
+func (p *Proxy) toolRules(toolName, actionName string) config.EffectRules {
+	_, rules, _, _ := p.effectRules(toolName, actionName)
+	return rules
+}
+
 func (p *Proxy) resolveToolPolicy(actionName, toolName string) (gp config.GuardPolicy, localPol *config.PolicyConfig, requireApproval bool) {
+	effect := p.toolEffect(toolName, actionName)
+	defer func() {
+		// RFC-002: pivot effects always require approval and a resource fence.
+		gp = guard.ApplyEffect(gp, effect)
+		requireApproval = requireApproval || p.toolRules(toolName, actionName).ForceApproval
+	}()
 	var globalGP, localGP *config.GuardPolicy
 	if p.cfg != nil {
 		globalGP = p.cfg.Guards
@@ -682,6 +722,9 @@ func (p *Proxy) handleMutatingToolCall(
 			}
 			return toolErrorResponse(reqID, map[string]any{"error": "policy_denied", "detail": polRes.Reason, "run_id": run.ID})
 		}
+		if p.toolRules(params.Name, actionName).ForceApproval {
+			polRes.Decision = policy.DecisionRequireApproval
+		}
 		if polRes.Decision == policy.DecisionRequireApproval {
 			if _, uErr := p.store.TransitionRunState(ctx, run.ID, engine.StatePending, engine.StateAwaitingApproval, "", nowUTC()); uErr != nil {
 				return toolErrorResponse(reqID, map[string]any{"error": fmt.Sprintf("persist awaiting_approval: %v", uErr), "run_id": run.ID})
@@ -810,6 +853,20 @@ func (p *Proxy) handleExistingProxyRun(
 		})
 
 	case engine.StateUncertain:
+		if class, rules, retention, _ := p.effectRules(params.Name, existing.ActionName); config.ProbeFreeRetryAllowed(class, rules, retention, existing.CreatedAt, time.Now().UTC()) {
+			// RFC-002: idempotent / read_only tools permit one bounded same-key re-dispatch without a probe.
+			ev := proof.Event{
+				RunID:          existing.ID,
+				ActionName:     existing.ActionName,
+				IdempotencyKey: existing.IdempotencyKey,
+				EventType:      proof.EventEffectRetryAuthorized,
+				TimestampUTC:   nowUTC(),
+				Actor:          "mcp-proxy",
+				Summary:        fmt.Sprintf("Effect class %s permits a bounded same-key re-dispatch of an UNCERTAIN run without a probe (RFC-002)", class),
+				Details:        map[string]any{"effect": string(class), "tool": params.Name},
+			}
+			return p.controlledProxyRetry(ctx, reqID, existing, params, rawLine, roundTrip, ev)
+		}
 		if drv := p.driverForTool(params.Name, existing.ActionName); drv != nil {
 			return p.handleUncertainProxyRunWithDriver(ctx, reqID, existing, drv, params, rawLine, roundTrip)
 		}
@@ -858,6 +915,9 @@ func (p *Proxy) handleExistingProxyRun(
 			polRes, err := policy.Evaluate(ctx, p.store, policyScope, localPol, argParams, requireApproval)
 			if err != nil {
 				return toolErrorResponse(reqID, map[string]any{"error": "policy_denied", "detail": polRes.Reason, "run_id": existing.ID})
+			}
+			if p.toolRules(params.Name, existing.ActionName).ForceApproval {
+				polRes.Decision = policy.DecisionRequireApproval
 			}
 			if polRes.Decision == policy.DecisionRequireApproval {
 				_, _ = p.store.TransitionRunState(ctx, existing.ID, engine.StateRetryableConflict, engine.StateAwaitingApproval, "", nowUTC())
@@ -995,30 +1055,12 @@ func (p *Proxy) handleUncertainProxyRunWithDriver(
 		}, false)
 
 	case reconcile.VerdictConfirmedAbsent:
-		// M-4/M-7: Re-enforce persisted guards with per-target/tool GuardPolicy and MinLockTTL before absent retry.
-		gp, _, _ := p.resolveToolPolicy(existing.ActionName, params.Name)
-		restoredReq := guard.RestoreFromInputs(existing.Inputs, existing.ActionName, params.Name, p.ownerID)
-		if restoredReq.AgentID == "" {
-			restoredReq.AgentID = p.baseGuard.AgentID
-		}
-		restoredReq.MinLockTTL = p.callTimeout + 30*time.Second
-		if err := p.guards.CheckIdentityAndEpoch(restoredReq, gp); err != nil {
-			return toolErrorResponse(reqID, map[string]any{"error": err.Error()})
-		}
-		fenceTok, gErr := p.guards.CheckExecutionAndAcquire(restoredReq, gp, policy.ParamsFromJSON(params.Arguments))
-		if gErr != nil {
-			return toolErrorResponse(reqID, map[string]any{"error": gErr.Error()})
-		}
-
-		pid := os.Getpid()
-		now := nowUTC()
-		leaseExp := time.Now().UTC().Add(p.callTimeout + 30*time.Second).Format(time.RFC3339Nano)
 		probeEv := proof.Event{
 			RunID:          existing.ID,
 			ActionName:     existing.ActionName,
 			IdempotencyKey: existing.IdempotencyKey,
 			EventType:      proof.EventProbeConfirmedAbsent,
-			TimestampUTC:   now,
+			TimestampUTC:   nowUTC(),
 			Actor:          autoActor,
 			Summary:        fmt.Sprintf("Authoritative %s probe confirmed write absent; permitting single controlled retry: %s", probeRes.Driver, probeRes.Reason),
 			Details: map[string]any{
@@ -1028,33 +1070,21 @@ func (p *Proxy) handleUncertainProxyRunWithDriver(
 				"evidence": probeRes.Evidence,
 			},
 		}
-		p.markActive(existing.ID)
-		gen, claimed, err := p.store.ClaimAbsentRetryLease(ctx, p.identity, existing.ID, p.ownerID, leaseExp, now, maxAutoRetries, probeEv)
-		if err != nil {
-			p.unmarkActive(existing.ID)
-			p.guards.AbortFence(fenceTok)
-			return toolErrorResponse(reqID, map[string]any{"error": err.Error()})
-		}
-		if !claimed {
-			p.unmarkActive(existing.ID)
-			p.guards.AbortFence(fenceTok)
+		if class := p.toolEffect(params.Name, existing.ActionName); !p.toolRules(params.Name, existing.ActionName).AllowAbsentRetry {
+			// RFC-002: a pivot (irreversible) effect is never retried automatically.
+			probeEv.Summary = fmt.Sprintf("Authoritative %s probe confirmed write absent, but effect class %s forbids automatic retry; escalating to human reconciliation: %s", probeRes.Driver, class, probeRes.Reason)
+			_, _ = p.store.AppendEvent(ctx, p.identity, probeEv)
 			return toolErrorResponse(reqID, map[string]any{
 				"error":                engine.ErrBlindReplayBlocked.Error(),
 				"blocked_blind_replay": true,
 				"run_id":               existing.ID,
 				"operation_key":        existing.IdempotencyKey,
 				"state":                engine.StateUncertain,
-				"detail":               "controlled retry budget exhausted; escalate to human reconciliation",
+				"effect":               string(class),
+				"detail":               fmt.Sprintf("effect class %s: CONFIRMED_ABSENT requires human reconciliation, never automatic retry", class),
 			})
 		}
-		defer p.unmarkActive(existing.ID)
-		existing.State = engine.StateDispatched
-		existing.DispatchPID = pid
-		existing.DispatchOwner = p.ownerID
-		existing.DispatchGeneration = gen
-		existing.LeaseExpiresAt = leaseExp
-		existing.RetryCount++
-		return p.forwardClaimedCall(ctx, reqID, existing, params, rawLine, roundTrip, fenceTok)
+		return p.controlledProxyRetry(ctx, reqID, existing, params, rawLine, roundTrip, probeEv)
 
 	default:
 		_, _ = p.store.AppendEvent(ctx, p.identity, proof.Event{
@@ -1082,6 +1112,65 @@ func (p *Proxy) handleUncertainProxyRunWithDriver(
 			"probe_reason":         probeRes.Reason,
 		})
 	}
+}
+
+// controlledProxyRetry re-enforces persisted guards and claims a single bounded
+// retry (UNCERTAIN -> DISPATCHED, fresh generation) recording authEv atomically.
+func (p *Proxy) controlledProxyRetry(
+	ctx context.Context,
+	reqID json.RawMessage,
+	existing store.RunRecord,
+	params toolCallParams,
+	rawLine []byte,
+	roundTrip func(context.Context, json.RawMessage, []byte) ([]byte, error),
+	authEv proof.Event,
+) rpcMessage {
+	// M-4/M-7: Re-enforce persisted guards with per-target/tool GuardPolicy and MinLockTTL before retry.
+	gp, _, _ := p.resolveToolPolicy(existing.ActionName, params.Name)
+	restoredReq := guard.RestoreFromInputs(existing.Inputs, existing.ActionName, params.Name, p.ownerID)
+	if restoredReq.AgentID == "" {
+		restoredReq.AgentID = p.baseGuard.AgentID
+	}
+	restoredReq.MinLockTTL = p.callTimeout + 30*time.Second
+	if err := p.guards.CheckIdentityAndEpoch(restoredReq, gp); err != nil {
+		return toolErrorResponse(reqID, map[string]any{"error": err.Error()})
+	}
+	fenceTok, gErr := p.guards.CheckExecutionAndAcquire(restoredReq, gp, policy.ParamsFromJSON(params.Arguments))
+	if gErr != nil {
+		return toolErrorResponse(reqID, map[string]any{"error": gErr.Error()})
+	}
+
+	pid := os.Getpid()
+	now := nowUTC()
+	authEv.TimestampUTC = now
+	leaseExp := time.Now().UTC().Add(p.callTimeout + 30*time.Second).Format(time.RFC3339Nano)
+	p.markActive(existing.ID)
+	gen, claimed, err := p.store.ClaimAbsentRetryLease(ctx, p.identity, existing.ID, p.ownerID, leaseExp, now, maxAutoRetries, authEv)
+	if err != nil {
+		p.unmarkActive(existing.ID)
+		p.guards.AbortFence(fenceTok)
+		return toolErrorResponse(reqID, map[string]any{"error": err.Error()})
+	}
+	if !claimed {
+		p.unmarkActive(existing.ID)
+		p.guards.AbortFence(fenceTok)
+		return toolErrorResponse(reqID, map[string]any{
+			"error":                engine.ErrBlindReplayBlocked.Error(),
+			"blocked_blind_replay": true,
+			"run_id":               existing.ID,
+			"operation_key":        existing.IdempotencyKey,
+			"state":                engine.StateUncertain,
+			"detail":               "controlled retry budget exhausted; escalate to human reconciliation",
+		})
+	}
+	defer p.unmarkActive(existing.ID)
+	existing.State = engine.StateDispatched
+	existing.DispatchPID = pid
+	existing.DispatchOwner = p.ownerID
+	existing.DispatchGeneration = gen
+	existing.LeaseExpiresAt = leaseExp
+	existing.RetryCount++
+	return p.forwardClaimedCall(ctx, reqID, existing, params, rawLine, roundTrip, fenceTok)
 }
 
 func (p *Proxy) completeDispatched(ctx context.Context, run store.RunRecord) error {

@@ -2,8 +2,8 @@
 
 | Field | Value |
 | :--- | :--- |
-| Status | Accepted (v0.6) |
-| Implementation | `internal/config/effect.go`, effect enforcement in `internal/guard`, `internal/engine`, `internal/server`, `internal/proxy` |
+| Status | Implemented (v0.6, local branch) |
+| Implementation | `internal/config/effect.go` (`RulesFor`, `ActionRules`, `EffectForRequest`, `ProbeFreeRetryAllowed`); enforcement in `internal/guard/kernel.go` (`ApplyEffect`), `internal/engine/engine.go`, `internal/server/server.go`, `internal/proxy/proxy.go`, `internal/tx/saga.go` (pivot ordering) |
 | Depends on | RFC-001 |
 
 ## 1. Summary
@@ -23,20 +23,24 @@ targets:
   payments:
     base_url: https://payments.internal
     effect: pivot                 # irreversible: approval + fence + reconcile required
-    reconcile: { driver: http, url: "https://payments.internal/v1/transfers/{{.key}}" }
+    reconcile: { driver: http, url: "https://payments.internal/v1/transfers/{{.idempotency_key}}" }
   search:
     base_url: https://search.internal
-    effect: read_only             # POST /query is a read: passthrough, no run persisted
+    effect: read_only             # only the allowlisted routes below pass through
+    read_only_routes: ["POST /query"]
   tickets:
     base_url: https://mcp.tickets.internal/mcp
     effect: compensatable
+    reconcile: { driver: http, url: "https://mcp.tickets.internal/v1/ops/{{.idempotency_key}}" }
+    dedupe_retention: 24h         # how long the target remembers an Idempotency-Key
     tool_effects:
-      list_tickets: read_only
+      list_tickets: read_only     # MCP tools are read_only only when named here
       close_ticket: idempotent
 actions:
   refund.issue:
     command: ./ops/refund --charge {{.charge}}
     effect: idempotent            # target dedupes on SEIGO_IDEMPOTENCY_KEY
+    dedupe_retention: 24h
   user.create:
     command: ./ops/create-user --email {{.email}}
     effect: compensatable
@@ -80,33 +84,69 @@ compensations `C1…Cn`. Later saga literature adds three kinds of step:
 The four Seigo classes map one-to-one onto this vocabulary, with `read_only`
 added for the degenerate case of no effect.
 
+Seigo enforces the pivot ordering rule of the saga literature inside
+`internal/tx` (`ErrPivotOrdering`, `ErrPivotCommitted`):
+
+- a `pivot` step can never declare a `compensate_action`;
+- every step registered after a pivot must be retriable: no
+  `compensate_action`, and neither `compensatable` nor a second `pivot`;
+- once a pivot step has **committed**, `FailStepAndCompensate` refuses to
+  compensate any pre-pivot step. The saga stays `OPEN` and can only be
+  completed by forward recovery (retrying the remaining retriable steps).
+
+A step's effect is taken from the step itself or, when empty, from the
+action's `effect` in `seigo.yaml` (`Coordinator.SetEffectResolver`).
+
 ## 3. Taxonomy
 
 | Class | Saga role | Retry on `UNCERTAIN` | Approval | Resource fence | Reconciliation | Compensation |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| `read_only` | none | **Free**: no durable run is created on proxies. On CLI the run may be re-dispatched once without a probe | Never forced | Not required | Not required (forbidden to declare a driver) | Forbidden |
-| `idempotent` | retriable | **Same key, once**: the target dedupes on `Idempotency-Key` / `SEIGO_IDEMPOTENCY_KEY`, so a controlled re-dispatch is safe without a probe | Policy-driven | Optional | Optional | Not needed |
+| `read_only` | none | **Free** on proxies, and only for allowlisted routes / explicitly named tools: no durable run is created, but the airlock (quarantine, epoch) is still enforced. On CLI actions it is **probe-gated** like an unset class | Never forced | Not required | Proxies: forbidden on a plain `read_only` target. CLI actions: **required** (Seigo cannot observe that a command is side-effect free) | Forbidden |
+| `idempotent` | retriable | **Same key, once, inside the dedupe window**: the target dedupes on `Idempotency-Key` / `SEIGO_IDEMPOTENCY_KEY`, so a controlled re-dispatch is safe without a probe while `now - created_at < dedupe_retention / 2`. Past that window the run falls back to the probe path | Policy-driven | Optional | Optional | Not needed |
 | `compensatable` | compensatable | **Only after a probe**: `CONFIRMED_ABSENT` allows one controlled retry; otherwise blocked | Policy-driven | Optional | **Required** (`reconcile` driver or `verify_cmd`) | **Required** for actions (`compensate_action`) |
 | `pivot` | pivot | **Never automatic**: even `CONFIRMED_ABSENT` escalates to a human | **Always** | **Always** (defaults to the action/target name when no resource key is supplied) | **Required** | Not possible |
 | *(unset)* | legacy | v0.5 behaviour: probe-gated retry | Policy-driven | Policy-driven | Optional | Optional |
 
 ### 3.1 Enforcement points
 
-The effect class is resolved once, by `config.ResolveEffect` (actions) or
-`config.TargetConfig.EffectFor(tool)` (targets and tools). It is then enforced
-on every transport.
+The effect class is resolved once, by `config.Action.EffectClass` (actions),
+`config.TargetConfig.EffectForRequest(method, path)` (REST requests) or
+`config.TargetConfig.EffectFor(tool)` (MCP tools). It is then enforced on every
+transport.
+
+### 3.2 `read_only` is an allowlist, not a label
+
+`read_only` is the one class that *removes* protection, so it is the one class
+an operator can most easily misdeclare. Seigo therefore narrows it:
+
+- **REST targets.** `effect: read_only` requires `read_only_routes`, a list of
+  `"METHOD /path-prefix"` entries (`POST`, `PUT`, `PATCH` or `DELETE`; clean
+  absolute paths; no query, fragment, escape or wildcard). Prefix matching is
+  segment-aware (`/search` matches `/search/x`, never `/searches`). A mutating
+  request that matches no entry gets the unset class: a durable, probe-gated
+  run.
+- **MCP tools.** A target-level `read_only` is never inherited by a tool. A
+  tool is `read_only` only when `tool_effects` names it explicitly.
+- **CLI actions.** A shell command cannot be observed to be side-effect free,
+  so a `read_only` action must declare a `reconcile` driver and is never a
+  probe-free retry (`config.ActionRules`).
+- **The airlock still applies.** A passthrough does not create a run, but it
+  still runs the identity, quarantine and epoch guards, so a quarantined agent
+  cannot read through Seigo either. Passthrough responses are the ingress point
+  for RFC-004 taint labelling, which must not be bypassed for `read_only`.
 
 | Rule | CLI (`engine`) | HTTP proxy (`server`) | HTTP MCP (`server`) | stdio MCP (`proxy`) |
 | :--- | :--- | :--- | :--- | :--- |
-| `read_only` passthrough | n/a (run is cheap; probe-free retry) | Mutating methods forwarded without a run | `tools/call` forwarded raw | Tool treated as read-only |
+| `read_only` passthrough | never (probe-gated durable run) | Allowlisted `read_only_routes` forwarded without a run, after the airlock guards | Explicit `tool_effects` entries forwarded raw, after the airlock guards | Explicit `tool_effects` entries treated as read-only |
 | `pivot` forces approval | `RequireApproval ∨ pivot` | same | same | same |
 | `pivot` forces fencing | `GuardPolicy.RequireFencing` + default resource | same | same | same |
 | `pivot` blocks absent-retry | `CONFIRMED_ABSENT` keeps the run `UNCERTAIN` and escalates | same | same | same |
-| `idempotent` same-key retry | `UNCERTAIN` re-dispatched once with the same key | same, with `Idempotency-Key` forwarded | same | same |
-| config validation | `compensatable` needs reconcile/verify and `compensate_action`; `pivot` needs reconcile/verify; `read_only` forbids reconcile/compensate | `pivot`/`compensatable` targets need `reconcile` | same | same |
+| `idempotent` same-key retry | `UNCERTAIN` re-dispatched once with the same key while inside `dedupe_retention / 2` | same, with `Idempotency-Key` forwarded | same | same |
+| config validation | `compensatable` needs reconcile/verify and `compensate_action`; `pivot` needs reconcile/verify and forbids `compensate_action`; `read_only` needs `reconcile`; `idempotent` needs `dedupe_retention` | `pivot`/`compensatable` targets need `reconcile`; `read_only` needs `read_only_routes`; `idempotent` needs `dedupe_retention` | same | same |
 
-Every rule is expressed as a pure function, `config.RulesFor(class)`. Tests can
-therefore assert the table above directly.
+Every rule is expressed as a pure function, `config.RulesFor(class)` (proxies)
+and `config.ActionRules(class)` (CLI actions). Tests can therefore assert the
+table above directly.
 
 ## 4. The boundary of monotonic fencing
 
@@ -153,9 +193,10 @@ yields safety where they are enforced. Seigo states the boundary explicitly.
 ### 4.3 Decision procedure on `UNCERTAIN`
 
 ```
-UNCERTAIN ──► class = read_only ? ──yes──► re-dispatch (bounded, no probe)
+UNCERTAIN ──► class = read_only (proxy) ? ──yes──► re-dispatch (bounded, no probe)
      │no
-     ├──► class = idempotent ? ──yes──► re-dispatch ONCE with SAME key (bounded)
+     ├──► class = idempotent AND now - created_at < dedupe_retention / 2 ?
+     │        └─yes─► re-dispatch ONCE with SAME key (bounded)
      │no
      ├──► probe driver configured ?
      │        ├─ CONFIRMED_COMMITTED ─► RECONCILED(succeeded)
@@ -168,6 +209,14 @@ Every retry path goes through `ClaimAbsentRetryLease` (bounded by
 `retry_count`, fresh generation). Each path also re-checks the airlock, epoch,
 lease and fence guards, so RFC-001's `NoPolicyBypass` and `BoundedRetry` still
 hold.
+
+Why half the retention: the retry must reach the target while it still
+remembers the key. Measuring from `created_at` (the first dispatch can only be
+later) and stopping at half the declared retention leaves the other half as
+margin for the retry's own transit time and for clock skew between Seigo and
+the target. Operators should declare the retention the target *guarantees*, not
+the one it usually achieves. A probe-free retry is recorded as a signed
+`effect_retry_authorized` event, never disguised as a probe verdict.
 
 ## 5. Compatibility
 
