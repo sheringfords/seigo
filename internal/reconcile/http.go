@@ -55,7 +55,7 @@ func (d *HTTPDriver) Probe(ctx context.Context, req ProbeRequest) ProbeResult {
 	defer cancel()
 
 	vars := templateVars(req)
-	renderedURL, err := renderValue(d.URL, vars)
+	renderedURL, err := renderURL(d.URL, vars)
 	if err != nil {
 		return ProbeResult{
 			Verdict:    VerdictInconclusive,
@@ -90,10 +90,7 @@ func (d *HTTPDriver) Probe(ctx context.Context, req ProbeRequest) ProbeResult {
 		httpReq.Header.Set(k, rv)
 	}
 
-	client := d.Client
-	if client == nil {
-		client = &http.Client{Timeout: timeout}
-	}
+	client := probeClient(d.Client, timeout)
 	resp, err := client.Do(httpReq)
 	if err != nil {
 		return ProbeResult{

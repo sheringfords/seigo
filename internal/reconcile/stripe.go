@@ -91,10 +91,7 @@ func (d *StripeDriver) Probe(ctx context.Context, req ProbeRequest) ProbeResult 
 		httpReq.Header.Set("Idempotency-Key", req.IdempotencyKey)
 	}
 
-	client := d.Client
-	if client == nil {
-		client = &http.Client{Timeout: timeout}
-	}
+	client := probeClient(d.Client, timeout)
 	resp, err := client.Do(httpReq)
 	durMS := time.Since(start).Milliseconds()
 	if err != nil {

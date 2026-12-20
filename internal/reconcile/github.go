@@ -53,7 +53,7 @@ func (d *GitHubDriver) Probe(ctx context.Context, req ProbeRequest) ProbeResult 
 	defer cancel()
 
 	vars := templateVars(req)
-	repo, err := renderValue(strings.TrimSpace(d.Repo), vars)
+	repo, err := renderURL(strings.TrimSpace(d.Repo), vars)
 	if err != nil || repo == "" {
 		return ProbeResult{Verdict: VerdictInconclusive, Driver: d.Name(), Reason: "invalid github repo", DurationMS: time.Since(start).Milliseconds()}
 	}
@@ -95,10 +95,7 @@ func (d *GitHubDriver) Probe(ctx context.Context, req ProbeRequest) ProbeResult 
 		httpReq.Header.Set("Authorization", "Bearer "+tok)
 	}
 
-	client := d.Client
-	if client == nil {
-		client = &http.Client{Timeout: timeout}
-	}
+	client := probeClient(d.Client, timeout)
 	resp, err := client.Do(httpReq)
 	durMS := time.Since(start).Milliseconds()
 	if err != nil {

@@ -44,6 +44,8 @@ type Options struct {
 	BackendKind  string
 	Version      string
 	Drivers      map[string]reconcile.Driver
+	// PendingStaleAfter overrides store.DefaultPendingStaleAfter (tests).
+	PendingStaleAfter time.Duration
 }
 
 // Server exposes the headless transparent REST effect proxy (/proxy/<target>/*),
@@ -57,19 +59,21 @@ type Server struct {
 	auth         AuthConfig
 	maxBodyBytes int64
 	ownerID      string
-	workDir      string
-	stateDir     string
-	backendKind  string
-	version      string
-	drivers      map[string]reconcile.Driver
-	txCoord      *tx.Coordinator
-	guards       *guard.Kernel
-	airlock      *airlock.Airlock
-	concurrency  *concurrency.Controller
-	leases       *lease.Manager
-	epochs       *epoch.Tracker
-	httpClient   *http.Client
-	mux          *http.ServeMux
+	// pendingStaleAfter bounds how long a crashed creator can hold a key in PENDING.
+	pendingStaleAfter time.Duration
+	workDir           string
+	stateDir          string
+	backendKind       string
+	version           string
+	drivers           map[string]reconcile.Driver
+	txCoord           *tx.Coordinator
+	guards            *guard.Kernel
+	airlock           *airlock.Airlock
+	concurrency       *concurrency.Controller
+	leases            *lease.Manager
+	epochs            *epoch.Tracker
+	httpClient        *http.Client
+	mux               *http.ServeMux
 }
 
 // New constructs a Server ready to mount on an http.Server or httptest.Server.
@@ -107,17 +111,23 @@ func New(opts Options) *Server {
 		auth:         opts.Auth,
 		maxBodyBytes: maxBody,
 		ownerID:      fmt.Sprintf("srv-%d-%s", os.Getpid(), newRunID()),
-		workDir:      opts.WorkDir,
-		stateDir:     opts.StateDir,
-		backendKind:  opts.BackendKind,
-		version:      opts.Version,
-		drivers:      opts.Drivers,
-		txCoord:      txCoord,
-		guards:       gk,
-		airlock:      gk.Airlock,
-		concurrency:  gk.Concurrency,
-		leases:       gk.Leases,
-		epochs:       gk.Epochs,
+		pendingStaleAfter: func() time.Duration {
+			if opts.PendingStaleAfter > 0 {
+				return opts.PendingStaleAfter
+			}
+			return store.DefaultPendingStaleAfter
+		}(),
+		workDir:     opts.WorkDir,
+		stateDir:    opts.StateDir,
+		backendKind: opts.BackendKind,
+		version:     opts.Version,
+		drivers:     opts.Drivers,
+		txCoord:     txCoord,
+		guards:      gk,
+		airlock:     gk.Airlock,
+		concurrency: gk.Concurrency,
+		leases:      gk.Leases,
+		epochs:      gk.Epochs,
 		// Disable keep-alives (prevents silent net/http POST retry on TCP EOF),
 		// disable automatic redirects (prevents SSRF/cross-origin redirect leaks),
 		// and omit hardcoded client Timeout so per-target reqCtx timeouts govern.
@@ -311,7 +321,12 @@ func (s *Server) handleApproveRun(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// If this is a proxied HTTP/MCP run, dispatch the stored request directly.
-	if targetName := run.Inputs["_seigo_target"]; targetName != "" {
+	targetName, isProxy, tampered := s.proxyRunTarget(*run)
+	if tampered {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": "run_metadata_rejected: run carries proxy routing metadata but was not created by the proxy", "run_id": run.ID})
+		return
+	}
+	if isProxy {
 		res, status, dispatchErr := s.dispatchApprovedProxyRun(r.Context(), *run, targetName, actor)
 		if dispatchErr != nil {
 			payload := map[string]any{"error": dispatchErr.Error()}
@@ -406,7 +421,12 @@ func (s *Server) handleProbeRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var drv reconcile.Driver
-	if targetName := run.Inputs["_seigo_target"]; targetName != "" {
+	targetName, isProxy, tampered := s.proxyRunTarget(*run)
+	if tampered {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": "run_metadata_rejected: run carries proxy routing metadata but was not created by the proxy", "run_id": run.ID})
+		return
+	}
+	if isProxy {
 		drv, _ = s.driverForTarget(targetName)
 	}
 
@@ -626,6 +646,7 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 		"_seigo_submitter": principal.Principal,
 		"_http_method":     r.Method,
 		"_http_url":        upstreamURL,
+		"_http_path":       cleanPath,
 		"_http_body":       string(bodyBytes),
 		"_content_type":    r.Header.Get("Content-Type"),
 	}
@@ -801,6 +822,11 @@ func (s *Server) handleExistingRESTRun(
 	isMCP bool,
 	incomingRPCID json.RawMessage,
 ) {
+	// Round 5 B1-M1: a PENDING run whose creator crashed must not brick its key.
+	if _, err := store.RecoverStalePending(r.Context(), s.store, &existing, s.pendingStaleAfter, time.Now().UTC()); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": fmt.Sprintf("recover stale pending: %v", err)})
+		return
+	}
 	w.Header().Set("X-Seigo-Run-Id", existing.ID)
 	w.Header().Set("X-Seigo-State", existing.State)
 
@@ -1026,15 +1052,11 @@ func (s *Server) handleExistingRESTRun(
 		if storedMethod == "" {
 			storedMethod = r.Method
 		}
-		storedURL := existing.Inputs["_http_url"]
-		if storedURL == "" {
-			storedURL = upstreamURL
-		}
 		storedCT := existing.Inputs["_content_type"]
 		if storedCT == "" {
 			storedCT = r.Header.Get("Content-Type")
 		}
-		s.dispatchRESTClaimed(w, r.Context(), existing, target, storedMethod, storedURL, storedCT, storedBody, isMCP, retryGC)
+		s.dispatchRESTClaimed(w, r.Context(), existing, target, storedMethod, s.upstreamForRun(target, existing, upstreamURL), storedCT, storedBody, isMCP, retryGC)
 
 	default:
 		writeJSON(w, http.StatusConflict, map[string]any{
@@ -1101,15 +1123,11 @@ func (s *Server) controlledRESTRetry(
 	if storedMethod == "" {
 		storedMethod = r.Method
 	}
-	storedURL := existing.Inputs["_http_url"]
-	if storedURL == "" {
-		storedURL = upstreamURL
-	}
 	storedCT := existing.Inputs["_content_type"]
 	if storedCT == "" {
 		storedCT = r.Header.Get("Content-Type")
 	}
-	s.dispatchRESTClaimed(w, r.Context(), existing, target, storedMethod, storedURL, storedCT, storedBody, isMCP, retryGC)
+	s.dispatchRESTClaimed(w, r.Context(), existing, target, storedMethod, s.upstreamForRun(target, existing, upstreamURL), storedCT, storedBody, isMCP, retryGC)
 	return true
 }
 
@@ -1123,6 +1141,26 @@ func (s *Server) dispatchRESTClaimed(
 	isMCP bool,
 	gc *guardContext,
 ) {
+	// Round 5 B1-C1: the outbound URL is pinned to the target's origin and base
+	// path. A run whose stored descriptor points anywhere else is FAILED before a
+	// single byte (or credential header) leaves the gateway.
+	if pinErr := pinToTargetOrigin(target, upstreamURL, isMCP); pinErr != nil {
+		run.State = engine.StateFailed
+		run.DispatchPID = 0
+		run.ErrorSummary = "origin_pin_violation: " + pinErr.Error()
+		run.UpdatedAt = nowUTC()
+		finCtx, finCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer finCancel()
+		_ = s.completeDispatched(finCtx, run)
+		_, _ = s.store.AppendEvent(finCtx, s.identity, proof.Event{
+			RunID: run.ID, ActionName: run.ActionName, IdempotencyKey: run.IdempotencyKey,
+			EventType: proof.EventFailed, TimestampUTC: nowUTC(), Actor: "http-proxy",
+			Summary: run.ErrorSummary,
+		})
+		_ = s.finalizeFencing(gc, false, true)
+		writeJSON(w, http.StatusConflict, map[string]any{"error": "origin_pin_violation", "detail": pinErr.Error(), "run_id": run.ID})
+		return
+	}
 	// Never dispatch externally if recording the dispatched event fails.
 	if _, err := s.store.AppendEvent(ctx, s.identity, proof.Event{
 		RunID: run.ID, ActionName: run.ActionName, IdempotencyKey: run.IdempotencyKey,
@@ -1325,7 +1363,10 @@ func (s *Server) completeDispatched(ctx context.Context, run store.RunRecord) er
 	if run.DispatchOwner != "" && run.DispatchGeneration > 0 {
 		return s.store.CompleteDispatchedRun(ctx, run.DispatchOwner, run.DispatchGeneration, run)
 	}
-	return s.store.UpdateRun(ctx, run)
+	// Round 5 B1-C4: an outcome write is ALWAYS fenced by (owner, generation).
+	// A run without a dispatch lease never had the right to dispatch, so there
+	// is no unfenced UpdateRun fallback.
+	return fmt.Errorf("%w: run %s has no dispatch lease (owner=%q generation=%d); refusing unfenced outcome write", store.ErrLeaseLost, run.ID, run.DispatchOwner, run.DispatchGeneration)
 }
 
 func (s *Server) dispatchApprovedProxyRun(ctx context.Context, run store.RunRecord, targetName, actor string) (*store.RunRecord, int, error) {
@@ -1356,6 +1397,26 @@ func (s *Server) dispatchApprovedProxyRun(ctx context.Context, run store.RunReco
 			bodyParams = policy.ParamsFromJSON(rpc.Params.Arguments)
 		}
 	}
+	// Round 5 B1-C1/B1-H3: re-evaluate the target policy on the exact stored
+	// bytes at approval (dispatch) time. Approval satisfies require_approval; it
+	// never overrides a deny that holds now.
+	isMCPRun := run.Inputs["_seigo_is_mcp"] == "true"
+	policyScope := "http:" + targetName + ":*"
+	if isMCPRun {
+		policyScope = "mcp-http:" + targetName + ":*"
+	}
+	effect := effectForRun(target, run.Inputs)
+	if _, polErr := s.evaluateTargetPolicy(ctx, policyScope, target, effect, bodyParams); polErr != nil {
+		reason := "policy denied at approval time: " + polErr.Error()
+		if ok, _ := s.store.TransitionRunState(ctx, run.ID, engine.StateAwaitingApproval, engine.StateFailed, reason, nowUTC()); ok {
+			_, _ = s.store.AppendEvent(ctx, s.identity, proof.Event{
+				RunID: run.ID, ActionName: run.ActionName, IdempotencyKey: run.IdempotencyKey,
+				EventType: proof.EventFailed, TimestampUTC: nowUTC(), Actor: actor, Summary: reason,
+			})
+		}
+		updated, _ := s.store.GetRunByID(ctx, run.ID)
+		return updated, http.StatusForbidden, errors.New(reason)
+	}
 	tok, gErr := s.guards.CheckExecutionAndAcquire(restoredReq, gp, bodyParams)
 	if gErr != nil {
 		code := http.StatusConflict
@@ -1364,7 +1425,7 @@ func (s *Server) dispatchApprovedProxyRun(ctx context.Context, run store.RunReco
 		}
 		return nil, code, gErr
 	}
-	gc := &guardContext{req: restoredReq, fencingTok: tok}
+	gc := &guardContext{req: restoredReq, fencingTok: tok, effect: effect}
 
 	leaseExp := time.Now().UTC().Add(targetTimeout(target) + 30*time.Second).Format(time.RFC3339Nano)
 	gen, claimed, err := s.store.ClaimDispatchLease(ctx, run.ID, engine.StateAwaitingApproval, s.ownerID, leaseExp, nowUTC())
@@ -1390,9 +1451,8 @@ func (s *Server) dispatchApprovedProxyRun(ctx context.Context, run store.RunReco
 		return nil, http.StatusInternalServerError, fmt.Errorf("persist approved event: %w", err)
 	}
 
-	isMCP := run.Inputs["_seigo_is_mcp"] == "true"
 	recW := &captureResponseWriter{header: http.Header{}}
-	s.dispatchRESTClaimed(recW, ctx, run, target, run.Inputs["_http_method"], run.Inputs["_http_url"], run.Inputs["_content_type"], storedBody, isMCP, gc)
+	s.dispatchRESTClaimed(recW, ctx, run, target, run.Inputs["_http_method"], s.upstreamForRun(target, run, ""), run.Inputs["_content_type"], storedBody, isMCPRun, gc)
 	updated, err := s.store.GetRunByID(ctx, run.ID)
 	if err != nil {
 		return nil, http.StatusInternalServerError, err

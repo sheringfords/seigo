@@ -205,3 +205,96 @@ func isLoopbackAddr(addr string) bool {
 	host = strings.Trim(host, "[]")
 	return host == "127.0.0.1" || host == "localhost" || host == "::1"
 }
+
+// proxyRunTarget identifies a run created by the REST or HTTP MCP proxy. A run
+// is a proxy run only when its routing metadata, its action name and the
+// configured target all agree; a run that carries _seigo_target but fails any
+// check is reported as tampered (Round 5 B1-C1) and is never dispatched or
+// probed as a proxy run.
+func (s *Server) proxyRunTarget(run store.RunRecord) (targetName string, isProxy, tampered bool) {
+	targetName = run.Inputs["_seigo_target"]
+	if targetName == "" {
+		return "", false, false
+	}
+	if s.cfg == nil {
+		return "", false, true
+	}
+	if _, isAction := s.cfg.Actions[run.ActionName]; isAction {
+		return "", false, true
+	}
+	if _, ok := s.cfg.Targets[targetName]; !ok {
+		return "", false, true
+	}
+	prefix := "http:" + targetName + ":"
+	if run.Inputs["_seigo_is_mcp"] == "true" {
+		prefix = "mcp-http:" + targetName + ":"
+	}
+	if !strings.HasPrefix(run.ActionName, prefix) {
+		return "", false, true
+	}
+	return targetName, true, false
+}
+
+// upstreamForRun rebuilds a proxy run's outbound URL from the target's
+// configured base_url and the stored, re-validated relative path. MCP runs
+// always go to base_url. Runs persisted before v0.6 (no _http_path) fall back
+// to the stored URL, which dispatch still pins to the target origin.
+func (s *Server) upstreamForRun(target config.TargetConfig, run store.RunRecord, fallback string) string {
+	if run.Inputs["_seigo_is_mcp"] == "true" {
+		return target.BaseURL
+	}
+	if p, ok := run.Inputs["_http_path"]; ok {
+		// The query is taken from the stored URL (never stored separately, so
+		// output redaction of _http_url keeps covering query-string secrets);
+		// scheme, host and path always come from base_url + _http_path.
+		query := ""
+		if su, err := url.Parse(run.Inputs["_http_url"]); err == nil {
+			query = su.RawQuery
+		}
+		u, _, _, err := resolveSafeUpstreamURL(target.BaseURL, strings.TrimPrefix(p, "/"), query)
+		if err != nil {
+			return "invalid://" + err.Error()
+		}
+		return u
+	}
+	if u := run.Inputs["_http_url"]; u != "" {
+		return u
+	}
+	return fallback
+}
+
+// pinToTargetOrigin verifies that rawURL has exactly the target's scheme and
+// host, carries no userinfo or fragment, and stays under the target's base
+// path (segment-aware). MCP dispatches must equal base_url exactly.
+func pinToTargetOrigin(target config.TargetConfig, rawURL string, isMCP bool) error {
+	base, err := url.Parse(strings.TrimSpace(target.BaseURL))
+	if err != nil || base.Host == "" {
+		return fmt.Errorf("invalid target base_url")
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return fmt.Errorf("unparsable upstream URL")
+	}
+	if u.Scheme != base.Scheme || u.Host != base.Host || u.User != nil || u.Fragment != "" {
+		return fmt.Errorf("upstream %s://%s is not the target origin %s://%s", u.Scheme, u.Host, base.Scheme, base.Host)
+	}
+	if isMCP {
+		if u.Path != base.Path || u.RawQuery != base.RawQuery {
+			return fmt.Errorf("MCP dispatch must target base_url exactly")
+		}
+		return nil
+	}
+	bp := strings.TrimRight(base.Path, "/")
+	if bp != "" && u.Path != bp && !strings.HasPrefix(u.Path, bp+"/") {
+		return fmt.Errorf("upstream path escapes the target base path")
+	}
+	for _, seg := range strings.Split(u.Path, "/") {
+		if seg == "." || seg == ".." {
+			return fmt.Errorf("upstream path contains dot segments")
+		}
+	}
+	if strings.Contains(strings.ToLower(u.EscapedPath()), "%2f") {
+		return fmt.Errorf("upstream path contains an encoded slash")
+	}
+	return nil
+}

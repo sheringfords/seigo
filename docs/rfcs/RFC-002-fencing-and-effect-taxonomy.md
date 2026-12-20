@@ -180,7 +180,36 @@ yields safety where they are enforced. Seigo states the boundary explicitly.
   3. an **authoritative read-only probe** (`reconcile.*` drivers) establishes
      `CONFIRMED_COMMITTED` or `CONFIRMED_ABSENT` before any retry. The probe
      must read the same linearizable source of truth that the effect writes;
-     a lagging replica can return a stale `CONFIRMED_ABSENT`.
+     a lagging replica can return a stale `CONFIRMED_ABSENT`. The probe must
+     also address the *same resource* the effect wrote; see §4.2.1.
+
+#### 4.2.1 Probe integrity: the probe must not be steerable
+
+A `CONFIRMED_ABSENT` verdict authorises a second dispatch, so anything that can
+make a probe look at the wrong place can cause double execution. Concretely: an
+agent passes `id = "x/../101"`. The effect's HTTP client normalises
+`/charges/x/../101` to `/charges/101` and creates the charge; a naive probe
+requests the literal `/charges/x/../101`, receives `404`, and reports
+`CONFIRMED_ABSENT`. Seigo closes this in `internal/reconcile` (`safe.go`):
+
+- **Input allowlist.** A probe sees only `run_id`, `idempotency_key`,
+  `action` and the inputs the operator lists in `reconcile.probe_inputs`.
+  Server-owned (`_`-prefixed) inputs can never be listed. An undeclared
+  reference is `INCONCLUSIVE`.
+- **Strict URL rendering.** URL templates (`http` driver `url`, `github`
+  driver `repo`) may contain only simple `{{.field}}` substitutions. Every
+  substituted value must match `[A-Za-z0-9_.:@~-]{1,256}` and contain no `..`;
+  path separators, `%`-escapes (including `%2F`), `?`, `#`, `&`, whitespace and
+  control characters are rejected, and the value is then path-escaped. A
+  violation is `INCONCLUSIVE`, never `CONFIRMED_ABSENT`.
+- **No redirects.** Probe HTTP clients never follow redirects (also when a
+  caller supplies its own client). A redirect would forward the probe's
+  credential headers to another host and let that host decide the verdict;
+  a `3xx` is classified as-is (`INCONCLUSIVE` unless explicitly listed).
+- **Prefer key-addressed probes.** The most robust probe looks the effect up by
+  `{{.idempotency_key}}` (which Seigo derives or the operator supplies, and
+  which the target stored with the write) rather than by an agent-chosen
+  resource identifier.
 - **Credentials held by the agent.** If the agent host holds a raw API key, it
   can call the target directly and no fence applies. RFC-003 removes the key.
 - **Pivot effects.** No fencing scheme can make an irreversible effect
@@ -198,7 +227,7 @@ UNCERTAIN ──► class = read_only (proxy) ? ──yes──► re-dispatch (
      ├──► class = idempotent AND now - created_at < dedupe_retention / 2 ?
      │        └─yes─► re-dispatch ONCE with SAME key (bounded)
      │no
-     ├──► probe driver configured ?
+     ├──► probe driver configured ? (inputs allowlisted, URL values validated, no redirects: §4.2.1)
      │        ├─ CONFIRMED_COMMITTED ─► RECONCILED(succeeded)
      │        ├─ CONFIRMED_ABSENT ────► class = pivot ? escalate : one controlled retry (gen+1)
      │        └─ INCONCLUSIVE ────────► stay UNCERTAIN, escalate
