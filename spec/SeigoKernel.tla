@@ -514,6 +514,20 @@ CompReconcile(r) ==
     /\ UNCHANGED <<runVars, gateVars, histVars, compInflight, compApplied>>
 
 -----------------------------------------------------------------------------
+\* Explicit terminal stutter (Round 5 B1-C3): once every run is terminal,
+\* quiescent and its compensation settled, the system may idle.  This keeps
+\* TLC's deadlock check meaningful: any OTHER state without a successor is a
+\* real deadlock and is reported.
+Settled(r) ==
+    /\ state[r] \in TerminalStates
+    /\ Quiescent(r)
+    /\ ~compInflight[r]
+    /\ comp[r] \in {"NONE", "COMPENSATED"}
+
+Terminated ==
+    /\ \A r \in Runs : Settled(r)
+    /\ UNCHANGED vars
+
 Next ==
     \/ \E r \in Runs :
           \/ PolicyDeny(r) \/ Admit(r) \/ RateLimited(r)
@@ -530,20 +544,6 @@ Next ==
           \/ ReportSuccess(w, r) \/ ReportFailure(w, r) \/ ReportUncertain(w, r)
           \/ ProbeAbsentRetry(w, r)
     \/ Terminated
-
-\* Explicit terminal stutter (Round 5 B1-C3): once every run is terminal,
-\* quiescent and its compensation settled, the system may idle.  This keeps
-\* TLC's deadlock check meaningful: any OTHER state without a successor is a
-\* real deadlock and is reported.
-Settled(r) ==
-    /\ state[r] \in TerminalStates
-    /\ Quiescent(r)
-    /\ ~compInflight[r]
-    /\ comp[r] \in {"NONE", "COMPENSATED"}
-
-Terminated ==
-    /\ \A r \in Runs : Settled(r)
-    /\ UNCHANGED vars
 
 Spec == Init /\ [][Next]_vars
 
