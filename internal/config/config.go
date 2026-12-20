@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"text/template"
 	"time"
@@ -240,6 +242,92 @@ func (c *Config) Validate() error {
 			if err := validateReconcileConfig(name, act.Reconcile); err != nil {
 				return err
 			}
+		}
+		if act.Policy != nil {
+			if err := validatePolicyConfig("action "+name, act.Policy); err != nil {
+				return err
+			}
+		}
+	}
+	if c.CircuitBreaker != nil {
+		if err := validatePolicyConfig("circuit_breaker", c.CircuitBreaker); err != nil {
+			return err
+		}
+	}
+	for name, tgt := range c.Targets {
+		if !validActionName.MatchString(name) {
+			return fmt.Errorf("invalid target name %q", name)
+		}
+		u, err := url.Parse(strings.TrimSpace(tgt.BaseURL))
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return fmt.Errorf("target %q: invalid base_url %q (must be http:// or https:// with host)", name, tgt.BaseURL)
+		}
+		if strings.TrimSpace(tgt.Timeout) != "" {
+			d, err := time.ParseDuration(strings.TrimSpace(tgt.Timeout))
+			if err != nil || d <= 0 {
+				return fmt.Errorf("target %q: invalid timeout %q", name, tgt.Timeout)
+			}
+		}
+		if tgt.Policy != nil {
+			if err := validatePolicyConfig("target "+name, tgt.Policy); err != nil {
+				return err
+			}
+		}
+		if tgt.Reconcile != nil {
+			if err := validateReconcileConfig("target "+name, tgt.Reconcile); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func validatePolicyConfig(scope string, p *PolicyConfig) error {
+	if strings.TrimSpace(p.Window) != "" {
+		d, err := time.ParseDuration(strings.TrimSpace(p.Window))
+		if err != nil || d <= 0 {
+			return fmt.Errorf("%s: invalid policy window %q", scope, p.Window)
+		}
+	}
+	if p.MaxRunsPerWindow < 0 || p.MaxOpenUncertain < 0 {
+		return fmt.Errorf("%s: policy limits must be non-negative", scope)
+	}
+	validateRule := func(kind, expr string) error {
+		s := strings.TrimSpace(expr)
+		ops := []string{">=", "<=", "==", "!=", ">", "<", " in "}
+		for _, op := range ops {
+			idx := strings.Index(s, op)
+			if idx <= 0 {
+				continue
+			}
+			field := strings.TrimSpace(s[:idx])
+			val := strings.TrimSpace(s[idx+len(op):])
+			if field == "" || val == "" {
+				return fmt.Errorf("%s: malformed %s rule %q", scope, kind, expr)
+			}
+			opTrim := strings.TrimSpace(op)
+			if opTrim == ">" || opTrim == ">=" || opTrim == "<" || opTrim == "<=" {
+				if _, err := strconv.ParseFloat(strings.Trim(val, `"'`), 64); err != nil {
+					return fmt.Errorf("%s: %s rule %q requires numeric threshold", scope, kind, expr)
+				}
+			}
+			return nil
+		}
+		return fmt.Errorf("%s: unsupported or missing operator in %s rule %q", scope, kind, expr)
+	}
+	for _, r := range p.DenyIf {
+		if err := validateRule("deny_if", r); err != nil {
+			return err
+		}
+	}
+	for _, r := range p.RequireApprovalIf {
+		if err := validateRule("require_approval_if", r); err != nil {
+			return err
+		}
+	}
+	for _, r := range p.AutoApproveIf {
+		if err := validateRule("auto_approve_if", r); err != nil {
+			return err
 		}
 	}
 	return nil

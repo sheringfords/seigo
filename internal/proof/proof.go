@@ -310,24 +310,77 @@ func HashInputs(inputs map[string]string) (string, error) {
 	return hex.EncodeToString(sum[:]), nil
 }
 
-// RedactInputs returns a copy of inputs with secret-like keys masked.
+// isSecretKey reports whether a field name looks like a credential or secret.
+func isSecretKey(k string) bool {
+	lower := strings.ToLower(k)
+	return strings.Contains(lower, "secret") ||
+		strings.Contains(lower, "token") ||
+		strings.Contains(lower, "password") ||
+		strings.Contains(lower, "passwd") ||
+		strings.Contains(lower, "api_key") ||
+		strings.Contains(lower, "apikey") ||
+		strings.Contains(lower, "private_key") ||
+		strings.Contains(lower, "dsn") ||
+		strings.Contains(lower, "auth") ||
+		strings.Contains(lower, "cookie") ||
+		strings.Contains(lower, "credential") ||
+		strings.Contains(lower, "bearer")
+}
+
+// RedactAny recursively redacts secret-like keys across nested maps, slices,
+// and JSON-encoded string values.
+func RedactAny(v any) any {
+	switch val := v.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(val))
+		for k, item := range val {
+			if isSecretKey(k) {
+				out[k] = "[REDACTED]"
+			} else {
+				out[k] = RedactAny(item)
+			}
+		}
+		return out
+	case map[string]string:
+		return RedactInputs(val)
+	case []any:
+		out := make([]any, len(val))
+		for i, item := range val {
+			out[i] = RedactAny(item)
+		}
+		return out
+	case string:
+		trimmed := strings.TrimSpace(val)
+		if (strings.HasPrefix(trimmed, "{") && strings.HasSuffix(trimmed, "}")) ||
+			(strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]")) {
+			dec := json.NewDecoder(strings.NewReader(trimmed))
+			dec.UseNumber()
+			var parsed any
+			if err := dec.Decode(&parsed); err == nil {
+				redacted := RedactAny(parsed)
+				if b, err := json.Marshal(redacted); err == nil {
+					return string(b)
+				}
+			}
+		}
+		return val
+	default:
+		return v
+	}
+}
+
+// RedactInputs returns a copy of inputs with secret-like keys (and nested JSON
+// bodies/arguments) recursively masked.
 func RedactInputs(inputs map[string]string) map[string]string {
 	if len(inputs) == 0 {
 		return nil
 	}
 	out := make(map[string]string, len(inputs))
 	for k, v := range inputs {
-		lower := strings.ToLower(k)
-		if strings.Contains(lower, "secret") ||
-			strings.Contains(lower, "token") ||
-			strings.Contains(lower, "password") ||
-			strings.Contains(lower, "passwd") ||
-			strings.Contains(lower, "api_key") ||
-			strings.Contains(lower, "apikey") ||
-			strings.Contains(lower, "private_key") ||
-			strings.Contains(lower, "dsn") ||
-			strings.Contains(lower, "auth") {
+		if isSecretKey(k) {
 			out[k] = "[REDACTED]"
+		} else if s, ok := RedactAny(v).(string); ok {
+			out[k] = s
 		} else {
 			out[k] = v
 		}

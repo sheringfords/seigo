@@ -113,12 +113,17 @@ func Evaluate(
 		}
 	}
 
-	// 3. deny_if (fail-closed on match or malformed rule).
+	// 3. deny_if (fail-closed on match, malformed rule, or indeterminate operand).
 	for _, ruleStr := range pol.DenyIf {
-		matched, err := EvalRule(ruleStr, params)
+		matched, indeterminate, err := EvalRuleDetailed(ruleStr, params)
 		if err != nil {
 			return Result{Decision: DecisionDeny, Reason: err.Error(), MatchedRule: ruleStr},
 				fmt.Errorf("%w: invalid deny_if rule %q: %v", ErrPolicyDenied, ruleStr, err)
+		}
+		if indeterminate {
+			reason := fmt.Sprintf("fail-closed: indeterminate operand for deny_if rule %q", ruleStr)
+			return Result{Decision: DecisionDeny, Reason: reason, MatchedRule: ruleStr},
+				fmt.Errorf("%w: %s", ErrPolicyDenied, reason)
 		}
 		if matched {
 			reason := fmt.Sprintf("matched deny_if rule %q", ruleStr)
@@ -127,11 +132,18 @@ func Evaluate(
 		}
 	}
 
-	// 4. require_approval_if.
+	// 4. require_approval_if (fail-closed on malformed rule or indeterminate operand).
 	for _, ruleStr := range pol.RequireApprovalIf {
-		matched, err := EvalRule(ruleStr, params)
+		matched, indeterminate, err := EvalRuleDetailed(ruleStr, params)
 		if err != nil {
 			return Result{Decision: DecisionRequireApproval, Reason: fmt.Sprintf("fail-closed on rule %q: %v", ruleStr, err), MatchedRule: ruleStr}, nil
+		}
+		if indeterminate {
+			return Result{
+				Decision:    DecisionRequireApproval,
+				Reason:      fmt.Sprintf("fail-closed: indeterminate operand for require_approval_if rule %q", ruleStr),
+				MatchedRule: ruleStr,
+			}, nil
 		}
 		if matched {
 			return Result{
@@ -142,10 +154,10 @@ func Evaluate(
 		}
 	}
 
-	// 5. auto_approve_if.
+	// 5. auto_approve_if (only allows when deterministically true; indeterminate -> false).
 	for _, ruleStr := range pol.AutoApproveIf {
-		matched, err := EvalRule(ruleStr, params)
-		if err == nil && matched {
+		matched, indeterminate, err := EvalRuleDetailed(ruleStr, params)
+		if err == nil && !indeterminate && matched {
 			return Result{
 				Decision:    DecisionAllow,
 				Reason:      fmt.Sprintf("matched auto_approve_if rule %q", ruleStr),
@@ -193,31 +205,42 @@ func ParseRule(expr string) (Rule, error) {
 
 // EvalRule evaluates a single deterministic threshold rule against params.
 func EvalRule(expr string, params map[string]any) (bool, error) {
+	matched, _, err := EvalRuleDetailed(expr, params)
+	return matched, err
+}
+
+// EvalRuleDetailed evaluates expr and explicitly distinguishes indeterminate
+// predicates (missing field or non-numeric operand on numeric comparisons) from
+// deterministic false predicates so callers can fail closed on DENY/REQUIRE_APPROVAL.
+func EvalRuleDetailed(expr string, params map[string]any) (matched bool, indeterminate bool, err error) {
 	r, err := ParseRule(expr)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	raw, ok := lookupField(params, r.Field)
 	if !ok {
-		return false, nil
+		return false, true, nil
 	}
 
 	switch r.Op {
 	case ">", ">=", "<", "<=":
 		lhs, ok1 := toFloat(raw)
 		rhs, err2 := strconv.ParseFloat(strings.Trim(r.Value, `"'`), 64)
-		if !ok1 || err2 != nil {
-			return false, nil
+		if err2 != nil {
+			return false, false, fmt.Errorf("numeric rule %q has non-numeric threshold %q", expr, r.Value)
+		}
+		if !ok1 {
+			return false, true, nil
 		}
 		switch r.Op {
 		case ">":
-			return lhs > rhs, nil
+			return lhs > rhs, false, nil
 		case ">=":
-			return lhs >= rhs, nil
+			return lhs >= rhs, false, nil
 		case "<":
-			return lhs < rhs, nil
+			return lhs < rhs, false, nil
 		case "<=":
-			return lhs <= rhs, nil
+			return lhs <= rhs, false, nil
 		}
 
 	case "==", "!=":
@@ -226,18 +249,18 @@ func EvalRule(expr string, params map[string]any) (bool, error) {
 			if rhs, err2 := strconv.ParseFloat(strings.Trim(r.Value, `"'`), 64); err2 == nil {
 				eq := lhs == rhs
 				if r.Op == "!=" {
-					return !eq, nil
+					return !eq, false, nil
 				}
-				return eq, nil
+				return eq, false, nil
 			}
 		}
 		lhsStr := toString(raw)
 		rhsStr := strings.Trim(r.Value, `"'`)
 		eq := lhsStr == rhsStr
 		if r.Op == "!=" {
-			return !eq, nil
+			return !eq, false, nil
 		}
-		return eq, nil
+		return eq, false, nil
 
 	case "in":
 		lhsStr := toString(raw)
@@ -246,12 +269,31 @@ func EvalRule(expr string, params map[string]any) (bool, error) {
 		listStr = strings.TrimSuffix(listStr, "]")
 		for _, item := range strings.Split(listStr, ",") {
 			if lhsStr == strings.Trim(strings.TrimSpace(item), `"'`) {
-				return true, nil
+				return true, false, nil
 			}
 		}
-		return false, nil
+		return false, false, nil
 	}
-	return false, fmt.Errorf("unsupported operator %q", r.Op)
+	return false, false, fmt.Errorf("unsupported operator %q", r.Op)
+}
+
+// ParamsFromJSONStrict parses a JSON object strictly, failing closed on malformed JSON.
+// Empty/whitespace bodies return an empty map without error.
+func ParamsFromJSONStrict(raw []byte) (map[string]any, error) {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" {
+		return map[string]any{}, nil
+	}
+	dec := json.NewDecoder(strings.NewReader(trimmed))
+	dec.UseNumber()
+	var m map[string]any
+	if err := dec.Decode(&m); err != nil {
+		return nil, fmt.Errorf("malformed JSON body: %w", err)
+	}
+	if m == nil {
+		return map[string]any{}, nil
+	}
+	return m, nil
 }
 
 // ParamsFromStrings converts string input maps to generic policy parameter maps.

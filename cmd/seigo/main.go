@@ -945,6 +945,15 @@ func deriveMCPServerName(cmdArgs []string) string {
 	return filepath.Base(cmdArgs[0])
 }
 
+func isLoopbackListen(addr string) bool {
+	host := addr
+	if idx := strings.LastIndex(addr, ":"); idx >= 0 {
+		host = addr[:idx]
+	}
+	host = strings.Trim(host, "[]")
+	return host == "127.0.0.1" || host == "localhost" || host == "::1"
+}
+
 func shellQuote(s string) string {
 	if s == "" {
 		return "''"
@@ -961,7 +970,31 @@ func cmdServe(args []string) int {
 	stateFlag := fs.String("state", "", "shared state directory (for SQLite backend)")
 	dsnFlag := fs.String("dsn", "", "PostgreSQL DSN (or set SEIGO_DSN)")
 	webhookFlag := fs.String("webhook", "", "webhook URL for UNCERTAIN/blocked replay alerts")
+	agentToken := fs.String("agent-token", "", "Bearer token for agent role (or set SEIGO_AGENT_TOKEN)")
+	operatorToken := fs.String("operator-token", "", "Bearer token for operator role (or set SEIGO_OPERATOR_TOKEN)")
+	allowInsecure := fs.Bool("allow-insecure-no-auth", false, "allow binding non-loopback address without auth tokens")
 	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+
+	authCfg := server.AuthConfig{
+		AgentTokens:    map[string]string{},
+		OperatorTokens: map[string]string{},
+	}
+	if tok := strings.TrimSpace(*agentToken); tok != "" {
+		authCfg.AgentTokens[tok] = "agent"
+	} else if envTok := strings.TrimSpace(os.Getenv("SEIGO_AGENT_TOKEN")); envTok != "" {
+		authCfg.AgentTokens[envTok] = "agent"
+	}
+	if tok := strings.TrimSpace(*operatorToken); tok != "" {
+		authCfg.OperatorTokens[tok] = "operator"
+	} else if envTok := strings.TrimSpace(os.Getenv("SEIGO_OPERATOR_TOKEN")); envTok != "" {
+		authCfg.OperatorTokens[envTok] = "operator"
+	}
+
+	// Refuse non-loopback bind without auth tokens unless --allow-insecure-no-auth is explicitly set.
+	if !isLoopbackListen(*listen) && !authCfg.Enabled() && !*allowInsecure {
+		fmt.Fprintf(os.Stderr, "error: refusing to bind non-loopback address %q without --agent-token/--operator-token (pass --allow-insecure-no-auth to override)\n", *listen)
 		return 2
 	}
 
@@ -1005,6 +1038,7 @@ func cmdServe(args []string) int {
 		Store:       be,
 		Identity:    id,
 		Notifier:    notifier,
+		Auth:        authCfg,
 		WorkDir:     wd,
 		StateDir:    res.Dir,
 		BackendKind: backendKind,
@@ -1015,6 +1049,8 @@ func cmdServe(args []string) int {
 		Addr:              *listen,
 		Handler:           srv,
 		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    1 << 20,
 	}
 
 	go func() {

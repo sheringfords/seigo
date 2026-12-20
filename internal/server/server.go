@@ -31,38 +31,42 @@ import (
 
 // Options configures the headless Seigo HTTP/MCP proxy and Control Plane server.
 type Options struct {
-	Config      *config.Config
-	Store       store.Backend
-	Identity    *proof.Identity
-	Engine      *engine.Engine
-	Notifier    *alert.Notifier
-	WorkDir     string
-	StateDir    string
-	BackendKind string
-	Version     string
-	Drivers     map[string]reconcile.Driver
+	Config       *config.Config
+	Store        store.Backend
+	Identity     *proof.Identity
+	Engine       *engine.Engine
+	Notifier     *alert.Notifier
+	Auth         AuthConfig
+	MaxBodyBytes int64
+	WorkDir      string
+	StateDir     string
+	BackendKind  string
+	Version      string
+	Drivers      map[string]reconcile.Driver
 }
 
 // Server exposes the headless transparent REST effect proxy (/proxy/<target>/*),
 // Streamable-HTTP MCP proxy (/mcp/<target>), and Control Plane REST + SSE API (/v1/*).
 type Server struct {
-	cfg         *config.Config
-	store       store.Backend
-	identity    *proof.Identity
-	engine      *engine.Engine
-	notifier    *alert.Notifier
-	workDir     string
-	stateDir    string
-	backendKind string
-	version     string
-	drivers     map[string]reconcile.Driver
-	txCoord     *tx.Coordinator
-	airlock     *airlock.Airlock
-	concurrency *concurrency.Controller
-	leases      *lease.Manager
-	epochs      *epoch.Tracker
-	httpClient  *http.Client
-	mux         *http.ServeMux
+	cfg          *config.Config
+	store        store.Backend
+	identity     *proof.Identity
+	engine       *engine.Engine
+	notifier     *alert.Notifier
+	auth         AuthConfig
+	maxBodyBytes int64
+	workDir      string
+	stateDir     string
+	backendKind  string
+	version      string
+	drivers      map[string]reconcile.Driver
+	txCoord      *tx.Coordinator
+	airlock      *airlock.Airlock
+	concurrency  *concurrency.Controller
+	leases       *lease.Manager
+	epochs       *epoch.Tracker
+	httpClient   *http.Client
+	mux          *http.ServeMux
 }
 
 // New constructs a Server ready to mount on an http.Server or httptest.Server.
@@ -78,26 +82,36 @@ func New(opts Options) *Server {
 	}
 	txCoord, _ := tx.NewCoordinator(opts.Identity, opts.StateDir)
 	al, _ := airlock.New(opts.StateDir)
+	maxBody := opts.MaxBodyBytes
+	if maxBody <= 0 {
+		maxBody = DefaultMaxBodyBytes
+	}
 	s := &Server{
-		cfg:         cfg,
-		store:       opts.Store,
-		identity:    opts.Identity,
-		engine:      eng,
-		notifier:    opts.Notifier,
-		workDir:     opts.WorkDir,
-		stateDir:    opts.StateDir,
-		backendKind: opts.BackendKind,
-		version:     opts.Version,
-		drivers:     opts.Drivers,
-		txCoord:     txCoord,
-		airlock:     al,
-		concurrency: concurrency.NewController(),
-		leases:      lease.NewManager(opts.Identity),
-		epochs:      epoch.NewTracker(),
-		// Disable keep-alives so Go's net/http NEVER silently retries mutating POSTs on TCP EOF.
+		cfg:          cfg,
+		store:        opts.Store,
+		identity:     opts.Identity,
+		engine:       eng,
+		notifier:     opts.Notifier,
+		auth:         opts.Auth,
+		maxBodyBytes: maxBody,
+		workDir:      opts.WorkDir,
+		stateDir:     opts.StateDir,
+		backendKind:  opts.BackendKind,
+		version:      opts.Version,
+		drivers:      opts.Drivers,
+		txCoord:      txCoord,
+		airlock:      al,
+		concurrency:  concurrency.NewController(),
+		leases:       lease.NewManager(opts.Identity),
+		epochs:       epoch.NewTracker(),
+		// Disable keep-alives (prevents silent net/http POST retry on TCP EOF)
+		// and disable automatic redirects (prevents SSRF/cross-origin redirect leaks).
 		httpClient: &http.Client{
 			Timeout:   30 * time.Second,
 			Transport: &http.Transport{DisableKeepAlives: true},
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
 		},
 		mux: http.NewServeMux(),
 	}
@@ -167,20 +181,31 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleListRuns(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.requireRole(w, r, RoleOperator); !ok {
+		return
+	}
 	runs, err := s.store.ListRuns(r.Context(), 100)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
 	}
+	redacted := make([]store.RunRecord, len(runs))
+	for i, run := range runs {
+		redacted[i] = redactRunRecord(run)
+	}
 	cs := s.circuitStatus(r.Context())
 	writeJSON(w, http.StatusOK, map[string]any{
-		"runs":           runs,
+		"runs":           redacted,
 		"open_uncertain": cs.OpenUncertain,
 		"circuit_open":   cs.Open,
 	})
 }
 
 func (s *Server) handleGetRun(w http.ResponseWriter, r *http.Request) {
+	principal, ok := s.requireRole(w, r, RoleAgent)
+	if !ok {
+		return
+	}
 	id := r.PathValue("id")
 	run, err := s.engine.GetRun(r.Context(), id)
 	if err != nil {
@@ -191,26 +216,52 @@ func (s *Server) handleGetRun(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
 	}
+	if principal.Enforced && principal.Role == RoleAgent && run.Inputs["_seigo_submitter"] != principal.Principal {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden: agents may only inspect their own runs"})
+		return
+	}
 	events, err := s.store.ListEvents(r.Context(), run.ID)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"run":    run,
-		"events": events,
+		"run":    redactRunRecord(*run),
+		"events": redactEvents(events),
 	})
 }
 
 func (s *Server) handleApproveRun(w http.ResponseWriter, r *http.Request) {
+	principal, ok := s.requireRole(w, r, RoleOperator)
+	if !ok {
+		return
+	}
 	id := r.PathValue("id")
+	body, err := readBodyStrict(w, r, 64*1024)
+	if err != nil {
+		if errors.Is(err, errBodyTooLarge) {
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
 	var req struct {
 		Actor string `json:"actor"`
 	}
-	_ = json.NewDecoder(r.Body).Decode(&req)
-	actor := strings.TrimSpace(req.Actor)
-	if actor == "" {
-		actor = "api-operator"
+	if len(bytes.TrimSpace(body)) > 0 {
+		if err := json.Unmarshal(body, &req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid JSON body"})
+			return
+		}
+	}
+	// Derive approver identity strictly from authenticated principal when auth is enabled.
+	actor := principal.Principal
+	if !principal.Enforced {
+		actor = strings.TrimSpace(req.Actor)
+		if actor == "" {
+			actor = "api-operator"
+		}
 	}
 
 	run, err := s.engine.GetRun(r.Context(), id)
@@ -226,15 +277,20 @@ func (s *Server) handleApproveRun(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusConflict, map[string]any{"error": fmt.Sprintf("run %s is in state %s (not AWAITING_APPROVAL)", run.ID, run.State)})
 		return
 	}
+	// Reject self-approval when authenticated principal matches run submitter.
+	if submitter := run.Inputs["_seigo_submitter"]; principal.Enforced && submitter != "" && submitter == actor {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "self_approval_forbidden: submitter cannot approve own run"})
+		return
+	}
 
 	// If this is a proxied HTTP/MCP run, dispatch the stored request directly.
 	if targetName := run.Inputs["_seigo_target"]; targetName != "" {
 		res, status, dispatchErr := s.dispatchApprovedProxyRun(r.Context(), *run, targetName, actor)
 		if dispatchErr != nil {
-			writeJSON(w, status, map[string]any{"error": dispatchErr.Error(), "run": res})
+			writeJSON(w, status, map[string]any{"error": dispatchErr.Error(), "run": redactRunRecord(*res)})
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"approved": true, "run": res})
+		writeJSON(w, http.StatusOK, map[string]any{"approved": true, "approved_by": actor, "run": redactRunRecord(*res)})
 		return
 	}
 
@@ -250,34 +306,54 @@ func (s *Server) handleApproveRun(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"approved": true, "run": res.Run})
+	writeJSON(w, http.StatusOK, map[string]any{"approved": true, "approved_by": actor, "run": redactRunRecord(res.Run)})
 }
 
 func (s *Server) handleReconcileRun(w http.ResponseWriter, r *http.Request) {
+	principal, ok := s.requireRole(w, r, RoleOperator)
+	if !ok {
+		return
+	}
 	id := r.PathValue("id")
+	body, err := readBodyStrict(w, r, 64*1024)
+	if err != nil {
+		if errors.Is(err, errBodyTooLarge) {
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
 	var req struct {
 		Disposition string `json:"disposition"`
 		Reason      string `json:"reason"`
 		Actor       string `json:"actor"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := json.Unmarshal(body, &req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid JSON body"})
 		return
+	}
+	actor := principal.Principal
+	if !principal.Enforced {
+		actor = req.Actor
 	}
 	run, err := s.engine.Reconcile(r.Context(), engine.ReconcileRequest{
 		RunID:       id,
 		Disposition: req.Disposition,
 		Reason:      req.Reason,
-		Actor:       req.Actor,
+		Actor:       actor,
 	})
 	if err != nil {
 		writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"run": run})
+	writeJSON(w, http.StatusOK, map[string]any{"run": redactRunRecord(*run)})
 }
 
 func (s *Server) handleProbeRun(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.requireRole(w, r, RoleOperator); !ok {
+		return
+	}
 	id := r.PathValue("id")
 	run, err := s.engine.GetRun(r.Context(), id)
 	if err != nil {
@@ -316,7 +392,26 @@ func (s *Server) handleProbeRun(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleProofRun(w http.ResponseWriter, r *http.Request) {
+	principal, ok := s.requireRole(w, r, RoleAgent)
+	if !ok {
+		return
+	}
 	id := r.PathValue("id")
+	if principal.Enforced && principal.Role == RoleAgent {
+		run, rErr := s.store.GetRunByID(r.Context(), id)
+		if rErr != nil {
+			if errors.Is(rErr, store.ErrNotFound) {
+				writeJSON(w, http.StatusNotFound, map[string]any{"error": "run not found"})
+				return
+			}
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": rErr.Error()})
+			return
+		}
+		if run.Inputs["_seigo_submitter"] != principal.Principal {
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden: agents may only view proofs for their own runs"})
+			return
+		}
+	}
 	bundle, err := s.engine.BuildProof(r.Context(), id)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
@@ -350,6 +445,9 @@ func (s *Server) handleProofRun(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleEventsSSE(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.requireRole(w, r, RoleOperator); !ok {
+		return
+	}
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
@@ -379,6 +477,11 @@ func (s *Server) handleEventsSSE(w http.ResponseWriter, r *http.Request) {
 			}
 			for _, se := range events {
 				cursor = se.ID
+				if len(se.Event.Details) > 0 {
+					if m, ok := proof.RedactAny(se.Event.Details).(map[string]any); ok {
+						se.Event.Details = m
+					}
+				}
 				b, _ := json.Marshal(se)
 				_, _ = fmt.Fprintf(w, "id: %d\ndata: %s\n\n", se.ID, b)
 			}
@@ -392,6 +495,10 @@ func (s *Server) handleEventsSSE(w http.ResponseWriter, r *http.Request) {
 // --- Transparent REST Effect Proxy (/proxy/<target>/*) ---
 
 func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
+	principal, ok := s.requireRole(w, r, RoleAgent)
+	if !ok {
+		return
+	}
 	trimmed := strings.TrimPrefix(r.URL.Path, "/proxy/")
 	targetName, rest, _ := strings.Cut(trimmed, "/")
 	targetName = strings.TrimSpace(targetName)
@@ -401,9 +508,10 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	upstreamURL := strings.TrimRight(target.BaseURL, "/") + "/" + rest
-	if r.URL.RawQuery != "" {
-		upstreamURL += "?" + r.URL.RawQuery
+	upstreamURL, cleanPath, canonQuery, urlErr := resolveSafeUpstreamURL(target.BaseURL, rest, r.URL.RawQuery)
+	if urlErr != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": urlErr.Error()})
+		return
 	}
 
 	// Read-only HTTP methods pass through directly.
@@ -413,32 +521,55 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Mutating HTTP method (POST/PUT/PATCH/DELETE).
-	bodyBytes, err := io.ReadAll(io.LimitReader(r.Body, 4*1024*1024))
+	// Mutating HTTP method (POST/PUT/PATCH/DELETE) with strict max body limit (413).
+	bodyBytes, err := readBodyStrict(w, r, s.maxBodyBytes)
 	if err != nil {
+		if errors.Is(err, errBodyTooLarge) {
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": err.Error()})
+			return
+		}
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": fmt.Sprintf("read body: %v", err)})
 		return
 	}
 
+	// Fail-closed strict JSON parsing when Content-Type is JSON or body starts with '{'/'['.
+	params, jsonErr := policy.ParamsFromJSONStrict(bodyBytes)
+	if jsonErr != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": jsonErr.Error()})
+		return
+	}
+
+	// Canonical descriptor includes method, normalized path, canonical query string, and body.
+	opPath := cleanPath
+	if canonQuery != "" {
+		opPath += "?" + canonQuery
+	}
 	opKey := strings.TrimSpace(r.Header.Get("X-Seigo-Key"))
 	if opKey == "" {
-		opKey, err = identity.Fingerprint("http:"+targetName, r.Method+" /"+rest, bodyBytes)
+		opKey, err = identity.Fingerprint("http:"+targetName, r.Method+" "+opPath, bodyBytes)
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": fmt.Sprintf("compute operation identity: %v", err)})
 			return
 		}
 	}
 
-	actionName := "http:" + targetName + ":" + strings.ToLower(r.Method) + ":/" + rest
-	params := policy.ParamsFromJSON(bodyBytes)
+	actionName := "http:" + targetName + ":" + strings.ToLower(r.Method) + ":" + opPath
+	canonBody, _ := identity.CanonicalArgsJSON(bodyBytes)
 	inputs := map[string]string{
-		"_seigo_target": targetName,
-		"_http_method":  r.Method,
-		"_http_url":     upstreamURL,
-		"_http_body":    string(bodyBytes),
-		"_content_type": r.Header.Get("Content-Type"),
+		"_seigo_target":    targetName,
+		"_seigo_submitter": principal.Principal,
+		"_http_method":     r.Method,
+		"_http_url":        upstreamURL,
+		"_http_body":       string(bodyBytes),
+		"_content_type":    r.Header.Get("Content-Type"),
 	}
-	inputHash, _ := proof.HashInputs(inputs)
+	// InputHash binds the key to the immutable canonical descriptor (target, method, path+query, body).
+	descriptorHash, _ := proof.HashInputs(map[string]string{
+		"target": targetName,
+		"method": r.Method,
+		"path":   opPath,
+		"body":   string(canonBody),
+	})
 	now := nowUTC()
 
 	candidate := store.RunRecord{
@@ -446,7 +577,7 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 		ActionName:      actionName,
 		IdempotencyKey:  opKey,
 		Inputs:          inputs,
-		InputHash:       inputHash,
+		InputHash:       descriptorHash,
 		State:           engine.StatePending,
 		CommandRendered: r.Method + " " + upstreamURL,
 		CreatedAt:       now,
@@ -460,6 +591,14 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if !created {
+		if run.ActionName != actionName || run.InputHash != descriptorHash {
+			writeJSON(w, http.StatusConflict, map[string]any{
+				"error":   "idempotency_conflict",
+				"detail":  "idempotency key already used for a different target, path, query, or body",
+				"run_id":  run.ID,
+			})
+			return
+		}
 		s.handleExistingRESTRun(w, r, run, targetName, target, upstreamURL, bodyBytes, false, nil)
 		return
 	}
@@ -732,7 +871,10 @@ func (s *Server) dispatchRESTClaimed(
 		return
 	}
 
-	req, err := http.NewRequestWithContext(ctx, method, upstreamURL, bytes.NewReader(bodyBytes))
+	reqCtx, reqCancel := context.WithTimeout(ctx, targetTimeout(target))
+	defer reqCancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, method, upstreamURL, bytes.NewReader(bodyBytes))
 	if err != nil {
 		finCtx, finCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer finCancel()
@@ -875,6 +1017,10 @@ func (s *Server) dispatchApprovedProxyRun(ctx context.Context, run store.RunReco
 // --- Streamable-HTTP MCP Proxy (/mcp/<target>) ---
 
 func (s *Server) handleHTTPMCPProxy(w http.ResponseWriter, r *http.Request) {
+	principal, ok := s.requireRole(w, r, RoleAgent)
+	if !ok {
+		return
+	}
 	targetName := strings.Trim(strings.TrimPrefix(r.URL.Path, "/mcp/"), "/")
 	target, ok := s.cfg.Targets[targetName]
 	if !ok || strings.TrimSpace(target.BaseURL) == "" {
@@ -882,8 +1028,12 @@ func (s *Server) handleHTTPMCPProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	rawBody, err := io.ReadAll(io.LimitReader(r.Body, 4*1024*1024))
+	rawBody, err := readBodyStrict(w, r, s.maxBodyBytes)
 	if err != nil {
+		if errors.Is(err, errBodyTooLarge) {
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": err.Error()})
+			return
+		}
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	}
@@ -919,13 +1069,14 @@ func (s *Server) handleHTTPMCPProxy(w http.ResponseWriter, r *http.Request) {
 	}
 	actionName := "mcp-http:" + targetName + ":" + params.Name
 	inputs := map[string]string{
-		"_seigo_target": targetName,
-		"_seigo_is_mcp": "true",
-		"_http_method":  http.MethodPost,
-		"_http_url":     target.BaseURL,
-		"_http_body":    string(rawBody),
-		"_content_type": "application/json",
-		"tool":          params.Name,
+		"_seigo_target":    targetName,
+		"_seigo_submitter": principal.Principal,
+		"_seigo_is_mcp":    "true",
+		"_http_method":     http.MethodPost,
+		"_http_url":        target.BaseURL,
+		"_http_body":       string(rawBody),
+		"_content_type":    "application/json",
+		"tool":             params.Name,
 	}
 	inputHash, _ := proof.HashInputs(inputs)
 	now := nowUTC()
@@ -1169,6 +1320,9 @@ func nowUTC() string {
 // --- Multi-Step Sagas (/v1/tx/*) & Surgical Quarantine (/v1/quarantine) ---
 
 func (s *Server) handleTxBegin(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.requireRole(w, r, RoleOperator); !ok {
+		return
+	}
 	var req struct {
 		TxID string `json:"tx_id"`
 	}
@@ -1184,11 +1338,17 @@ func (s *Server) handleTxBegin(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, saga)
 }
 
-func (s *Server) handleTxList(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) handleTxList(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.requireRole(w, r, RoleOperator); !ok {
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"sagas": s.txCoord.List()})
 }
 
 func (s *Server) handleTxGet(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.requireRole(w, r, RoleOperator); !ok {
+		return
+	}
 	saga, err := s.txCoord.Get(r.PathValue("id"))
 	if err != nil {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": err.Error()})
@@ -1198,6 +1358,9 @@ func (s *Server) handleTxGet(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleTxAddStep(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.requireRole(w, r, RoleOperator); !ok {
+		return
+	}
 	var st tx.Step
 	if err := json.NewDecoder(r.Body).Decode(&st); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid JSON"})
@@ -1211,6 +1374,9 @@ func (s *Server) handleTxAddStep(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleTxCommitStep(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.requireRole(w, r, RoleOperator); !ok {
+		return
+	}
 	var req struct {
 		StepID string `json:"step_id"`
 		RunID  string `json:"run_id"`
@@ -1227,6 +1393,9 @@ func (s *Server) handleTxCommitStep(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleTxCompensate(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.requireRole(w, r, RoleOperator); !ok {
+		return
+	}
 	var req struct {
 		FailedStepID string `json:"failed_step_id"`
 		Reason       string `json:"reason"`
@@ -1242,6 +1411,9 @@ func (s *Server) handleTxCompensate(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleQuarantine(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.requireRole(w, r, RoleOperator); !ok {
+		return
+	}
 	var req struct {
 		Target string `json:"target"`
 		Reason string `json:"reason"`
@@ -1258,7 +1430,10 @@ func (s *Server) handleQuarantine(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, rep)
 }
 
-func (s *Server) handleQuarantineStatus(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) handleQuarantineStatus(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.requireRole(w, r, RoleOperator); !ok {
+		return
+	}
 	agents, runs := s.airlock.Status()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"quarantined_agents": agents,
