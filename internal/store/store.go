@@ -350,6 +350,9 @@ INSERT OR IGNORE INTO runs (
 // ClaimTransition atomically transitions a Run from fromState to toState inside
 // a BEGIN IMMEDIATE transaction. Returns true iff this caller won the transition.
 func (s *Store) ClaimTransition(ctx context.Context, runID, fromState, toState string, dispatchPID int, errorSummary, updatedAt string) (bool, error) {
+	if err := ValidateRunTransition(fromState, toState); err != nil {
+		return false, err
+	}
 	var claimed bool
 	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
 		res, err := conn.ExecContext(ctx, `
@@ -371,6 +374,9 @@ WHERE id = ? AND state = ?`,
 // ClaimDispatchLease atomically claims DISPATCHED with a durable owner_id,
 // monotonic generation, and lease_expires_at timestamp.
 func (s *Store) ClaimDispatchLease(ctx context.Context, runID, fromState, ownerID, leaseExpiresAt, updatedAt string) (int64, bool, error) {
+	if err := ValidateRunTransition(fromState, StateDispatched); err != nil {
+		return 0, false, err
+	}
 	var gen int64
 	var claimed bool
 	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
@@ -501,6 +507,9 @@ ON CONFLICT(namespace, key) DO UPDATE SET value_json = excluded.value_json, upda
 // (`WHERE id = ? AND state = ?`) so a creator can never overwrite a run
 // that has already moved out of fromState (e.g. PENDING).
 func (s *Store) TransitionRunState(ctx context.Context, runID, fromState, toState, errorSummary, updatedAt string) (bool, error) {
+	if err := ValidateRunTransition(fromState, toState); err != nil {
+		return false, err
+	}
 	var ok bool
 	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
 		res, err := conn.ExecContext(ctx, `
@@ -526,6 +535,12 @@ WHERE id = ? AND state = ?`,
 // owned by (ownerID, generation) in state DISPATCHED. Returns ErrLeaseLost if the
 // lease expired and another worker/recovery already transitioned the run (e.g. to UNCERTAIN).
 func (s *Store) CompleteDispatchedRun(ctx context.Context, ownerID string, generation int64, r RunRecord) error {
+	if err := ValidateRunTransition(StateDispatched, r.State); err != nil {
+		return err
+	}
+	if err := CheckRunInvariants(r); err != nil {
+		return err
+	}
 	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
 		res, err := conn.ExecContext(ctx, `
 UPDATE runs SET
@@ -562,8 +577,14 @@ WHERE id = ? AND state = 'DISPATCHED' AND dispatch_owner = ? AND dispatch_genera
 	})
 }
 
-// UpdateRun updates mutable fields of an existing Run row.
+// UpdateRun updates mutable fields of an existing Run row. It fails closed with
+// ErrIllegalTransition when the row is terminal (TerminalImmutability) or when
+// the state change is not in LegalRunTransitions (RFC-001).
 func (s *Store) UpdateRun(ctx context.Context, r RunRecord) error {
+	if err := CheckRunInvariants(r); err != nil {
+		return err
+	}
+	allowed := statesAllowedBefore(r.State)
 	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
 		res, err := conn.ExecContext(ctx, `
 UPDATE runs SET
@@ -579,20 +600,57 @@ UPDATE runs SET
 	reconciliation_actor = ?,
 	reconciled_at = ?,
 	updated_at = ?
-WHERE id = ?`,
-			r.State, r.DispatchPID, r.CommandRendered, r.ExitCode, r.TargetOutput, r.VerifyOutput, r.ErrorSummary,
-			r.ReconciliationDisposition, r.ReconciliationReason, r.ReconciliationActor, r.ReconciledAt,
-			r.UpdatedAt, r.ID,
+WHERE id = ? AND state IN (`+sqlPlaceholders(len(allowed))+`)`,
+			append([]any{
+				r.State, r.DispatchPID, r.CommandRendered, r.ExitCode, r.TargetOutput, r.VerifyOutput, r.ErrorSummary,
+				r.ReconciliationDisposition, r.ReconciliationReason, r.ReconciliationActor, r.ReconciledAt,
+				r.UpdatedAt, r.ID,
+			}, stringsToAny(allowed)...)...,
 		)
 		if err != nil {
 			return err
 		}
 		n, _ := res.RowsAffected()
-		if n == 0 {
-			return ErrNotFound
+		if n == 1 {
+			return nil
 		}
-		return nil
+		var current string
+		if err := conn.QueryRowContext(ctx, `SELECT state FROM runs WHERE id = ?`, r.ID).Scan(&current); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrNotFound
+			}
+			return err
+		}
+		if current == r.State {
+			return fmt.Errorf("%w: %s is terminal and immutable", ErrIllegalTransition, current)
+		}
+		return ValidateRunTransition(current, r.State)
 	})
+}
+
+func sqlPlaceholders(n int) string {
+	if n <= 0 {
+		return "NULL"
+	}
+	return strings.TrimSuffix(strings.Repeat("?,", n), ",")
+}
+
+func stringsToAny(in []string) []any {
+	out := make([]any, len(in))
+	for i, v := range in {
+		out[i] = v
+	}
+	return out
+}
+
+// checkReconciled validates the UNCERTAIN -> RECONCILED transition and the
+// RECONCILED structural invariants (disposition required) before persisting.
+func checkReconciled(r RunRecord) error {
+	if err := ValidateRunTransition(StateUncertain, StateReconciled); err != nil {
+		return err
+	}
+	r.State = StateReconciled
+	return CheckRunInvariants(r)
 }
 
 // GetRunByID fetches a Run by its ID.
@@ -702,6 +760,9 @@ func (s *Store) AppendEvent(ctx context.Context, id *proof.Identity, ev proof.Ev
 
 // Reconcile commits a single operator decision and its signed event together.
 func (s *Store) Reconcile(ctx context.Context, id *proof.Identity, r RunRecord, ev proof.Event) error {
+	if err := checkReconciled(r); err != nil {
+		return err
+	}
 	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
 		result, err := conn.ExecContext(ctx, `UPDATE runs SET state = 'RECONCILED',
             reconciliation_disposition = ?, reconciliation_reason = ?, reconciliation_actor = ?,
@@ -727,6 +788,9 @@ func (s *Store) Reconcile(ctx context.Context, id *proof.Identity, r RunRecord, 
 // Returns (true, nil) if this caller won the transition, or (false, nil) if
 // another caller already moved the run out of UNCERTAIN.
 func (s *Store) AutoReconcile(ctx context.Context, id *proof.Identity, r RunRecord, probeEv, reconcileEv proof.Event) (bool, error) {
+	if err := checkReconciled(r); err != nil {
+		return false, err
+	}
 	var claimed bool
 	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
 		result, err := conn.ExecContext(ctx, `UPDATE runs SET state = 'RECONCILED',
@@ -768,6 +832,9 @@ func (s *Store) ClaimAbsentRetry(ctx context.Context, id *proof.Identity, runID 
 // for a single controlled retry with a fresh monotonic dispatch_generation and lease,
 // recording the signed probe_confirmed_absent event in the same transaction.
 func (s *Store) ClaimAbsentRetryLease(ctx context.Context, id *proof.Identity, runID, ownerID, leaseExpiresAt, updatedAt string, maxRetries int, probeEv proof.Event) (int64, bool, error) {
+	if err := ValidateRunTransition(StateUncertain, StateDispatched); err != nil {
+		return 0, false, err
+	}
 	var (
 		gen     int64
 		claimed bool

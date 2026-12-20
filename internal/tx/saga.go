@@ -148,6 +148,9 @@ func (c *Coordinator) mutateSaga(txID string, createOnly bool, fn func(*Saga) er
 				if err := fn(s); err != nil {
 					return nil, err
 				}
+				if err := validateSagaMutation(nil, s); err != nil {
+					return nil, err
+				}
 				out = *cloneSaga(s)
 				return json.Marshal(s)
 			}
@@ -161,7 +164,11 @@ func (c *Coordinator) mutateSaga(txID string, createOnly bool, fn func(*Saga) er
 			if s.Steps == nil {
 				s.Steps = make(map[string]*Step)
 			}
+			before := cloneSaga(&s)
 			if err := fn(&s); err != nil {
+				return nil, err
+			}
+			if err := validateSagaMutation(before, &s); err != nil {
 				return nil, err
 			}
 			out = *cloneSaga(&s)
@@ -183,19 +190,31 @@ func (c *Coordinator) mutateSaga(txID string, createOnly bool, fn func(*Saga) er
 		if err := fn(s); err != nil {
 			return nil, err
 		}
+		if err := validateSagaMutation(nil, s); err != nil {
+			return nil, err
+		}
 		c.sagas[txID] = s
 		if err := c.saveFileLocked(); err != nil {
 			return nil, err
 		}
 		return cloneSaga(s), nil
 	}
-	s, ok := c.sagas[txID]
+	current, ok := c.sagas[txID]
 	if !ok {
 		return nil, fmt.Errorf("%w: %s", ErrTxNotFound, txID)
+	}
+	// Mutate a working copy so a failed or illegal mutation never leaks into memory.
+	s := cloneSaga(current)
+	if s.Steps == nil {
+		s.Steps = make(map[string]*Step)
 	}
 	if err := fn(s); err != nil {
 		return nil, err
 	}
+	if err := validateSagaMutation(current, s); err != nil {
+		return nil, err
+	}
+	c.sagas[txID] = s
 	if err := c.saveFileLocked(); err != nil {
 		return nil, err
 	}
@@ -407,8 +426,13 @@ func (c *Coordinator) FailStepAndCompensate(ctx context.Context, txID, failedSte
 			}
 		}
 		if failedStepID != "" {
-			if st, exists := s.Steps[failedStepID]; exists && st.State != StepCompensated {
-				st.State = StepFailed
+			// RFC-001: only a PENDING step may be marked FAILED. A committed or
+			// compensating step keeps its state so it is compensated (or stays
+			// COMPENSATION_UNCERTAIN) instead of silently losing its history.
+			if st, exists := s.Steps[failedStepID]; exists {
+				if st.State == StepPending {
+					st.State = StepFailed
+				}
 				st.ErrorSummary = reason
 			}
 		}
