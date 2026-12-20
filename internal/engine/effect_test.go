@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/engine"
@@ -180,9 +181,14 @@ func TestPivotNeverAutoRetriesOnConfirmedAbsent(t *testing.T) {
 	if !hasEvent(t, eng, res.Run.ID, proof.EventProbeConfirmedAbsent) {
 		t.Fatal("pivot escalation must still record the signed probe evidence")
 	}
-	// Contrast: compensatable keeps the probe-gated single controlled retry.
-	if r, _ := eng.Run(ctx, engine.RunRequest{ActionName: "user.create", IdempotencyKey: "c1"}); r.Run.State != engine.StateUncertain {
-		t.Fatalf("compensatable first: %s", r.Run.State)
+	// Contrast: compensatable keeps the probe-gated single controlled retry (after quiescence).
+	r1, _ := eng.Run(ctx, engine.RunRequest{ActionName: "user.create", IdempotencyKey: "c1"})
+	if r1.Run.State != engine.StateUncertain {
+		t.Fatalf("compensatable first: %s", r1.Run.State)
+	}
+	r1.Run.UpdatedAt = time.Now().UTC().Add(-2 * time.Minute).Format(time.RFC3339Nano)
+	if err := eng.Store.UpdateRun(ctx, r1.Run); err != nil {
+		t.Fatalf("backdate compensatable run: %v", err)
 	}
 	r, _ := eng.Run(ctx, engine.RunRequest{ActionName: "user.create", IdempotencyKey: "c1"})
 	if r == nil || !r.RetriedAfterAbsent || countLines(t, log+".comp") != 2 {

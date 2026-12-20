@@ -1074,7 +1074,8 @@ func (p *Proxy) handleUncertainProxyRunWithDriver(
 				"evidence": probeRes.Evidence,
 			},
 		}
-		if class := p.toolEffect(params.Name, existing.ActionName); !p.toolRules(params.Name, existing.ActionName).AllowAbsentRetry {
+		class, rules, retention, _ := p.effectRules(params.Name, existing.ActionName)
+		if !rules.AllowAbsentRetry {
 			// RFC-002: a pivot (irreversible) effect is never retried automatically.
 			probeEv.Summary = fmt.Sprintf("Authoritative %s probe confirmed write absent, but effect class %s forbids automatic retry; escalating to human reconciliation: %s", probeRes.Driver, class, probeRes.Reason)
 			_, _ = p.store.AppendEvent(ctx, p.identity, probeEv)
@@ -1086,6 +1087,19 @@ func (p *Proxy) handleUncertainProxyRunWithDriver(
 				"state":                engine.StateUncertain,
 				"effect":               string(class),
 				"detail":               fmt.Sprintf("effect class %s: CONFIRMED_ABSENT requires human reconciliation, never automatic retry", class),
+			})
+		}
+		if ok, qReason := config.AbsentRetryQuiescenceCheck(class, existing.UpdatedAt, time.Now().UTC(), p.callTimeout, config.DefaultQuiescenceGrace, retention); !ok {
+			probeEv.Summary = fmt.Sprintf("Authoritative %s probe confirmed write absent, but automatic retry refused (%s): %s", probeRes.Driver, qReason, probeRes.Reason)
+			_, _ = p.store.AppendEvent(ctx, p.identity, probeEv)
+			return toolErrorResponse(reqID, map[string]any{
+				"error":                engine.ErrBlindReplayBlocked.Error(),
+				"blocked_blind_replay": true,
+				"run_id":               existing.ID,
+				"operation_key":        existing.IdempotencyKey,
+				"state":                engine.StateUncertain,
+				"effect":               string(class),
+				"detail":               fmt.Sprintf("quiescence_pending: %s", qReason),
 			})
 		}
 		return p.controlledProxyRetry(ctx, reqID, existing, params, rawLine, roundTrip, probeEv)

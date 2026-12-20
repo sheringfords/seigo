@@ -615,9 +615,13 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Seigo-Effect", string(effect))
 	}
 
-	// Read-only HTTP methods pass through directly.
+	// Read-only HTTP methods pass through directly, after IFC sink check.
 	switch r.Method {
 	case http.MethodGet, http.MethodHead, http.MethodOptions:
+		w.Header().Set(protocol.HeaderProtocol, protocol.ProtocolVersion)
+		if !s.enforceIFCSinkGuard(w, r, principal, targetName, target, cleanPath, nil) {
+			return
+		}
 		s.forwardPassthrough(w, r, upstreamURL, target, nil)
 		return
 	}
@@ -640,6 +644,10 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 	if config.RulesFor(effect).Passthrough {
 		roAction := "http:" + targetName + ":" + strings.ToLower(r.Method) + ":" + proof.RedactTextSecrets(cleanPath)
 		if _, ok := s.enforceIdentityAndEpochGuards(w, r, principal, target, roAction, cleanPath, effect); !ok {
+			return
+		}
+		w.Header().Set(protocol.HeaderProtocol, protocol.ProtocolVersion)
+		if !s.enforceIFCSinkGuard(w, r, principal, targetName, target, cleanPath, bodyBytes) {
 			return
 		}
 		s.forwardPassthrough(w, r, upstreamURL, target, bodyBytes)
@@ -672,8 +680,33 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	opKey := strings.TrimSpace(r.Header.Get("X-Seigo-Key"))
-	if opKey == "" {
+	// RFC-006: resolve explicit key (X-Seigo-Key / Idempotency-Key must agree) and
+	// namespace by (principal, target) when auth is enforced so principals never collide.
+	explicitKey := strings.TrimSpace(r.Header.Get("X-Seigo-Key"))
+	idemHdr := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
+	if explicitKey != "" && idemHdr != "" && explicitKey != idemHdr {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "conflicting X-Seigo-Key and Idempotency-Key headers"})
+		return
+	}
+	if explicitKey == "" {
+		explicitKey = idemHdr
+	}
+	var opKey string
+	if explicitKey != "" {
+		if principal.Enforced && strings.TrimSpace(principal.Principal) != "" {
+			opKey, err = protocol.CanonicalKey(protocol.KeyInput{
+				Principal:   principal.Principal,
+				Target:      targetName,
+				ExplicitKey: explicitKey,
+			})
+			if err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": fmt.Sprintf("invalid explicit key: %v", err)})
+				return
+			}
+		} else {
+			opKey = explicitKey
+		}
+	} else {
 		opKey, err = identity.Fingerprint("http:"+targetName, r.Method+" "+opPath, bodyBytes)
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": fmt.Sprintf("compute operation identity: %v", err)})
@@ -993,6 +1026,11 @@ func (s *Server) handleExistingRESTRun(
 					probeEv.Summary = fmt.Sprintf("probe confirmed absent, but effect class %s forbids automatic retry; human reconciliation required: %s", uncEffect, probeRes.Reason)
 					_, _ = s.store.AppendEvent(r.Context(), s.identity, probeEv)
 					blockedDetail = fmt.Sprintf("effect class %s: CONFIRMED_ABSENT requires human reconciliation, never automatic retry", uncEffect)
+				} else if ok, qReason := config.AbsentRetryQuiescenceCheck(uncEffect, existing.UpdatedAt, s.nowFn(), targetTimeout(target), config.DefaultQuiescenceGrace, retentionForRun(target, existing.Inputs)); !ok {
+					// RFC-001/SeigoKernel.tla quiescence gate: refuse absence-based retry before quiescence.
+					probeEv.Summary = fmt.Sprintf("probe confirmed absent, but automatic retry refused (%s): %s", qReason, probeRes.Reason)
+					_, _ = s.store.AppendEvent(r.Context(), s.identity, probeEv)
+					blockedDetail = fmt.Sprintf("quiescence_pending: %s", qReason)
 				} else if s.controlledRESTRetry(w, r, existing, target, uncEffect, upstreamURL, bodyBytes, isMCP, probeEv) {
 					return
 				}
@@ -1285,7 +1323,20 @@ func (s *Server) dispatchRESTClaimed(
 	}
 	req.Header.Set("Idempotency-Key", run.IdempotencyKey)
 	if gc != nil && gc.fencingTok != nil {
-		req.Header.Set("X-Seigo-Fence-Token", fmt.Sprintf("%s:%d:%d", gc.fencingTok.ResourceKey, gc.fencingTok.FenceEpoch, gc.fencingTok.Version))
+		// RFC-006 structured fence token format ("ft1.<b64url(resource)>.<epoch>.<version>").
+		req.Header.Set(protocol.HeaderFenceToken, protocol.FenceToken{
+			ResourceKey: gc.fencingTok.ResourceKey,
+			Epoch:       gc.fencingTok.FenceEpoch,
+			Version:     gc.fencingTok.Version,
+		}.String())
+	}
+	if isMCP {
+		// RFC-006: preserve MCP Streamable-HTTP transport headers on outbound dispatch.
+		for _, hdr := range protocol.MCPTransportHeaders {
+			if v := strings.TrimSpace(run.Inputs["_mcp_hdr_"+strings.ToLower(hdr)]); v != "" {
+				req.Header.Set(hdr, v)
+			}
+		}
 	}
 	for k, v := range target.Headers {
 		req.Header.Set(k, v)
@@ -1413,6 +1464,9 @@ func (s *Server) dispatchRESTClaimed(
 		_ = s.finalizeFencing(gc, false, true)
 		w.Header().Set("X-Seigo-Run-Id", run.ID)
 		w.Header().Set("X-Seigo-State", run.State)
+		if isMCP {
+			protocol.CopyMCPHeaders(w.Header(), resp.Header)
+		}
 		if ct := resp.Header.Get("Content-Type"); ct != "" {
 			w.Header().Set("Content-Type", ct)
 		}
@@ -1451,6 +1505,9 @@ func (s *Server) dispatchRESTClaimed(
 
 	w.Header().Set("X-Seigo-Run-Id", run.ID)
 	w.Header().Set("X-Seigo-State", run.State)
+	if isMCP {
+		protocol.CopyMCPHeaders(w.Header(), resp.Header)
+	}
 	if ct := resp.Header.Get("Content-Type"); ct != "" {
 		w.Header().Set("Content-Type", ct)
 	}
@@ -1580,7 +1637,7 @@ func (s *Server) handleHTTPMCPProxy(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if rpcReq.Method != "tools/call" {
-		s.forwardRawPOST(w, r.Context(), target.BaseURL, target, rawBody, "")
+		s.forwardRawPOST(w, r, target.BaseURL, target, rawBody, "")
 		return
 	}
 
@@ -1599,18 +1656,28 @@ func (s *Server) handleHTTPMCPProxy(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Seigo-Effect", string(effect))
 	}
 	// RFC-002: tools explicitly declared read_only perform no external write;
-	// forward without a durable run, but still through the airlock.
+	// forward without a durable run, but still through the airlock and IFC sink guard.
 	if config.RulesFor(effect).Passthrough {
 		if _, ok := s.enforceIdentityAndEpochGuards(w, r, principal, target, actionName, params.Name, effect); !ok {
 			return
 		}
-		s.forwardRawPOST(w, r.Context(), target.BaseURL, target, rawBody, "")
+		w.Header().Set(protocol.HeaderProtocol, protocol.ProtocolVersion)
+		if !s.enforceIFCSinkGuard(w, r, principal, targetName, target, params.Name, rawBody) {
+			return
+		}
+		s.forwardRawPOST(w, r, target.BaseURL, target, rawBody, "")
 		return
 	}
 
 	// Enforce Airlock quarantine & Checkpoint Epoch continuity before creating/replaying any MCP run.
 	gc, ok := s.enforceIdentityAndEpochGuards(w, r, principal, target, actionName, params.Name, effect)
 	if !ok {
+		return
+	}
+
+	// RFC-004: enforce IFC taint sink guard on HTTP MCP mutations.
+	w.Header().Set(protocol.HeaderProtocol, protocol.ProtocolVersion)
+	if !s.enforceIFCSinkGuard(w, r, principal, targetName, target, params.Name, rawBody) {
 		return
 	}
 
@@ -1628,6 +1695,11 @@ func (s *Server) handleHTTPMCPProxy(w http.ResponseWriter, r *http.Request) {
 		"_http_body":       string(rawBody),
 		"_content_type":    "application/json",
 		"tool":             params.Name,
+	}
+	for _, hdr := range protocol.MCPTransportHeaders {
+		if v := strings.TrimSpace(r.Header.Get(hdr)); v != "" {
+			inputs["_mcp_hdr_"+strings.ToLower(hdr)] = v
+		}
 	}
 	guard.PersistToInputs(inputs, gc.req)
 	inputHash, _ := proof.HashInputs(inputs)
@@ -1923,24 +1995,50 @@ func (s *Server) forwardPassthrough(w http.ResponseWriter, r *http.Request, upst
 	_, _ = w.Write(respBody)
 }
 
-func (s *Server) forwardRawPOST(w http.ResponseWriter, ctx context.Context, upstreamURL string, target config.TargetConfig, body []byte, idemKey string) {
-	reqCtx, cancel := context.WithTimeout(ctx, targetTimeout(target))
+func (s *Server) forwardRawPOST(w http.ResponseWriter, r *http.Request, upstreamURL string, target config.TargetConfig, body []byte, idemKey string) {
+	reqCtx, cancel := context.WithTimeout(r.Context(), targetTimeout(target))
 	defer cancel()
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, upstreamURL, bytes.NewReader(body))
+	var injected *broker.Injected
+	dispatchURL := upstreamURL
+	var clearance broker.Clearance
+	if len(target.SecretRefs) > 0 && s.broker != nil {
+		if origin, pathPrefix, oErr := broker.ClearanceOriginFromBaseURL(target.BaseURL); oErr == nil {
+			clearance = broker.Clearance{
+				ReadOnly:           true,
+				ExpectedOrigin:     origin,
+				ExpectedPathPrefix: pathPrefix,
+			}
+			if expURL, urlInj, expErr := s.broker.ExpandURL(reqCtx, upstreamURL, target.SecretRefs, clearance); expErr == nil {
+				dispatchURL = expURL
+				injected = injected.Merge(urlInj)
+			}
+		}
+	}
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, dispatchURL, bytes.NewReader(body))
 	if err != nil {
-		writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+		writeJSON(w, http.StatusBadGateway, map[string]any{"error": injected.ScrubString(err.Error())})
 		return
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if idemKey != "" {
 		req.Header.Set("Idempotency-Key", idemKey)
 	}
+	// RFC-006: preserve MCP Streamable-HTTP transport headers on outbound request.
+	protocol.CopyMCPHeaders(req.Header, r.Header)
 	for k, v := range target.Headers {
 		req.Header.Set(k, v)
 	}
+	if len(target.SecretRefs) > 0 && s.broker != nil && clearance.ExpectedOrigin != "" {
+		hdrInj, injErr := s.broker.Inject(reqCtx, req, target.SecretRefs, clearance)
+		if injErr != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"error": "broker_secret_error"})
+			return
+		}
+		injected = injected.Merge(hdrInj)
+	}
 	resp, err := s.httpClient.Do(req)
 	if err != nil {
-		writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+		writeJSON(w, http.StatusBadGateway, map[string]any{"error": injected.ScrubString(err.Error())})
 		return
 	}
 	defer func() { _ = resp.Body.Close() }()
@@ -1948,11 +2046,20 @@ func (s *Server) forwardRawPOST(w http.ResponseWriter, ctx context.Context, upst
 	if maxResp <= 0 {
 		maxResp = DefaultMaxBodyBytes
 	}
+	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, maxResp))
+	respBody = injected.Scrub(respBody)
+	// RFC-004: persist read-only MCP response taint BEFORE returning bytes.
+	if err := s.recordPassthroughIFCTaint(r, target); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "ifc_taint_persist_failed", "detail": err.Error()})
+		return
+	}
+	w.Header().Set(protocol.HeaderProtocol, protocol.ProtocolVersion)
+	protocol.CopyMCPHeaders(w.Header(), resp.Header)
 	if ct := resp.Header.Get("Content-Type"); ct != "" {
 		w.Header().Set("Content-Type", ct)
 	}
 	w.WriteHeader(resp.StatusCode)
-	_, _ = io.Copy(w, io.LimitReader(resp.Body, maxResp))
+	_, _ = w.Write(respBody)
 }
 
 func (s *Server) failPolicyRun(ctx context.Context, run store.RunRecord, reason string) error {

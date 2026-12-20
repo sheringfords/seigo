@@ -115,14 +115,20 @@ func (c Clearance) CheckURL(u *url.URL) error {
 }
 
 // ClearanceOriginFromBaseURL extracts normalized ExpectedOrigin and ExpectedPathPrefix
-// from a target's configured BaseURL.
+// from a target's configured BaseURL. If BaseURL contains a {{secret.<name>}}
+// placeholder in its path, ExpectedPathPrefix stops before the placeholder segment
+// so both templated and expanded URLs pass origin/path pinning.
 func ClearanceOriginFromBaseURL(baseURL string) (origin, pathPrefix string, err error) {
 	u, err := url.Parse(strings.TrimSpace(baseURL))
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return "", "", fmt.Errorf("invalid base_url %q", baseURL)
 	}
 	origin = strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host)
-	p := strings.TrimRight(u.Path, "/")
+	rawP := u.Path
+	if idx := strings.Index(rawP, "{{secret."); idx >= 0 {
+		rawP = rawP[:idx]
+	}
+	p := strings.TrimRight(rawP, "/")
 	if p != "" && p != "/" {
 		pathPrefix = path.Clean(p)
 	}

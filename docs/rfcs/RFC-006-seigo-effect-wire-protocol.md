@@ -153,18 +153,20 @@ external world's state.
 ## 6. `seigo connect`: zero-config remote harness shim
 
 ```bash
-# On the agent host. No secrets, no Seigo state, no config file:
-SEIGO_AGENT_TOKEN=… seigo connect https://seigo.internal:7700 --target tickets
+# Generate token-free harness config (references ${SEIGO_TOKEN}, never prints secrets):
+seigo connect --harness claude --server https://seigo.internal:7700 --target tickets
+seigo connect --harness http   --server https://seigo.internal:7700 --target tickets
+
+# Or bridge stdio JSON-RPC directly to Streamable-HTTP using SEIGO_TOKEN from env:
+SEIGO_TOKEN=… seigo connect --stdio --server https://seigo.internal:7700 --target tickets
 ```
 
-`seigo connect` is a stdio MCP server that bridges JSON-RPC frames to
-`POST <server>/mcp/<target>` (Streamable-HTTP). It adds `Authorization`,
-`X-Seigo-Protocol`, the session, epoch and fork token, and the lease. It
-passes `202` approval and `409` replay-blocked results back as MCP tool
-errors with structured content. Harness configuration is one line, for
-example `{"command": "seigo", "args": ["connect", "<url>", "--target",
-"tickets"]}`. `seigo connect --http` instead prints the `HTTP_PROXY`-style
-base URL and headers for HTTP-native harnesses.
+`seigo connect` renders zero-config harness snippets (`claude`, `codex`, `cursor`,
+`mcp`, `http`) via `protocol.Render` referencing `SEIGO_TOKEN` (never printing
+raw bearer tokens to stdout), and with `--stdio` bridges line-delimited JSON-RPC
+frames over stdin/stdout to `POST <server>/mcp/<target>` via `protocol.ConnectClient`
+(refusing redirects, requiring HTTPS off-loopback, stripping agent-supplied
+`_meta.seigo/*` identity keys, and preserving MCP Streamable-HTTP headers).
 
 ## 7. Versioning
 

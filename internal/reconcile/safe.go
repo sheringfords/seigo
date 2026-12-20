@@ -74,10 +74,11 @@ func AllowedProbeInputs(d Driver) []string {
 }
 
 var (
-	anyAction      = regexp.MustCompile(`\{\{.*?\}\}`)
-	simpleField    = regexp.MustCompile(`^\{\{\s*\.([A-Za-z_][A-Za-z0-9_]*)\s*\}\}$`)
-	safeURLValue   = regexp.MustCompile(`^[A-Za-z0-9_.:@~-]{1,256}$`)
-	errUnsafeProbe = fmt.Errorf("unsafe probe URL")
+	anyAction       = regexp.MustCompile(`\{\{.*?\}\}`)
+	simpleField     = regexp.MustCompile(`^\{\{\s*\.([A-Za-z_][A-Za-z0-9_]*)\s*\}\}$`)
+	secretURLAction = regexp.MustCompile(`^\{\{\s*secret\.([A-Za-z0-9_.-]+)\s*\}\}$`)
+	safeURLValue    = regexp.MustCompile(`^[A-Za-z0-9_.:@~-]{1,256}$`)
+	errUnsafeProbe  = fmt.Errorf("unsafe probe URL")
 )
 
 // SafeURLValue reports whether v may be substituted into a probe URL.
@@ -99,9 +100,14 @@ func renderURL(tmpl string, vars map[string]string) (string, error) {
 		if firstErr != nil {
 			return ""
 		}
+		// RFC-003 + Round 5 B1-M5: preserve validated {{secret.<name>}} placeholders
+		// verbatim so broker.ExpandURL resolves them right before outbound dispatch.
+		if sm := secretURLAction.FindStringSubmatch(action); sm != nil {
+			return "{{secret." + sm[1] + "}}"
+		}
 		m := simpleField.FindStringSubmatch(action)
 		if m == nil {
-			firstErr = fmt.Errorf("%w: only {{.field}} substitutions are allowed in probe URLs, got %s", errUnsafeProbe, action)
+			firstErr = fmt.Errorf("%w: only {{.field}} or {{secret.<name>}} substitutions are allowed in probe URLs, got %s", errUnsafeProbe, action)
 			return ""
 		}
 		v, ok := vars[m[1]]
@@ -118,10 +124,20 @@ func renderURL(tmpl string, vars map[string]string) (string, error) {
 	if firstErr != nil {
 		return "", firstErr
 	}
-	if strings.Contains(out, "{{") || strings.Contains(out, "}}") {
+	if hasUnresolvedNonSecretBraces(out) {
 		return "", fmt.Errorf("%w: unbalanced template delimiters", errUnsafeProbe)
 	}
 	return out, nil
+}
+
+func hasUnresolvedNonSecretBraces(s string) bool {
+	stripped := anyAction.ReplaceAllStringFunc(s, func(action string) string {
+		if secretURLAction.MatchString(action) {
+			return ""
+		}
+		return action
+	})
+	return strings.Contains(stripped, "{{") || strings.Contains(stripped, "}}")
 }
 
 // probeClient returns the HTTP client a probe uses. Probes NEVER follow

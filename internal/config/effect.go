@@ -229,6 +229,53 @@ func parseReadOnlyRoute(s string) (method, prefix string, err error) {
 	return method, strings.TrimSuffix(prefix, "/"), nil
 }
 
+// DefaultQuiescenceGrace is the grace margin added to a target/action timeout
+// before a CONFIRMED_ABSENT probe may authorize an automatic retry on a
+// non-idempotent operation (RFC-001/SeigoKernel.tla quiescence invariant).
+const DefaultQuiescenceGrace = 5 * time.Second
+
+// AbsentRetryQuiescenceCheck enforces the RFC-001/SeigoKernel.tla delivery
+// quiescence rule before permitting an absence-based controlled retry:
+//   - If class == EffectIdempotent and run age is within dedupeRetention, target
+//     dedupe protects against delayed delivery so retry is safe immediately.
+//   - Otherwise (non-idempotent), elapsed time since last dispatch/update must
+//     exceed dispatchTimeout + grace; before that window, the original request
+//     may still be queued in flight, so Seigo fails closed (keeps UNCERTAIN).
+func AbsentRetryQuiescenceCheck(class EffectClass, updatedAtUTC string, now time.Time, dispatchTimeout, grace, dedupeRetention time.Duration) (bool, string) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	t, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(updatedAtUTC))
+	if err != nil {
+		t, err = time.Parse(time.RFC3339, strings.TrimSpace(updatedAtUTC))
+	}
+	if err != nil {
+		return false, "delivery quiescence cannot be verified (missing/invalid run timestamp)"
+	}
+	elapsed := now.Sub(t)
+	if elapsed < 0 {
+		elapsed = 0
+	}
+	if class == EffectIdempotent {
+		if ProbeFreeRetryAllowed(class, RulesFor(class), dedupeRetention, updatedAtUTC, now) {
+			return true, ""
+		}
+		return false, fmt.Sprintf("effect idempotent dedupe_retention (%s) elapsed (age %s)", dedupeRetention, elapsed.Round(time.Millisecond))
+	}
+	if dispatchTimeout <= 0 {
+		dispatchTimeout = DefaultTimeout
+	}
+	if grace < 0 {
+		grace = DefaultQuiescenceGrace
+	}
+	window := dispatchTimeout + grace
+	if elapsed < window {
+		rem := (window - elapsed).Round(time.Millisecond)
+		return false, fmt.Sprintf("delivery quiescence window not yet elapsed (%s remaining of %s; original effect may still be in flight)", rem, window)
+	}
+	return true, ""
+}
+
 // pathHasPrefix is a segment-aware prefix match: "/search" matches "/search"
 // and "/search/x" but never "/searches".
 func pathHasPrefix(p, prefix string) bool {

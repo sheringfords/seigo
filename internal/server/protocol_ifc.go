@@ -172,6 +172,10 @@ func (s *Server) recordPassthroughIFCTaint(r *http.Request, target config.Target
 	if sessID == "" {
 		sessID = strings.TrimSpace(r.Header.Get("X-Seigo-Session-Id"))
 	}
+	if sessID == "" {
+		_, err = s.ifcTracker.TaintPrincipal(r.Context(), pName, "passthrough:"+r.URL.Path, ls)
+		return err
+	}
 	_, err = s.ifcTracker.RecordObservation(r.Context(), ifc.SessionRef{
 		Principal: pName,
 		SessionID: sessID,
