@@ -101,6 +101,10 @@ func TestDPoPRejectsInvalidBindingsAndJOSE(t *testing.T) {
 		{name: "algorithm", header: func(h map[string]any) { h["alg"] = "none" }},
 		{name: "critical", header: func(h map[string]any) { h["crit"] = []string{"unknown"} }},
 		{name: "private JWK", header: func(h map[string]any) { h["jwk"].(map[string]any)["d"] = "private" }},
+		{name: "case sensitive header", header: func(h map[string]any) { h["Typ"] = h["typ"]; delete(h, "typ") }},
+		{name: "case sensitive claim", claims: func(c map[string]any) { c["HTM"] = c["htm"]; delete(c, "htm") }},
+		{name: "case alias claim", claims: func(c map[string]any) { c["HTM"] = c["htm"] }},
+		{name: "extreme iat", claims: func(c map[string]any) { c["iat"] = int64(9223372036854775807) }},
 		{name: "jti", claims: func(c map[string]any) { delete(c, "jti") }},
 		{name: "ath", claims: func(c map[string]any) { delete(c, "ath") }},
 		{name: "query in htu", claims: func(c map[string]any) { c["htu"] = "https://mesh.test/resource?ignored=yes" }},
@@ -184,5 +188,28 @@ func TestDPoPHTTPHelperAndStrictJSON(t *testing.T) {
 	raw := `{"crv":"Ed25519","kty":"OKP","x":"` + base64.RawURLEncoding.EncodeToString(key.private.Public().(ed25519.PublicKey)) + `"}`
 	if key.Thumbprint() != dpopHash([]byte(raw)) {
 		t.Fatal("incorrect thumbprint")
+	}
+}
+
+func TestDPoPSignatureTamperAndRejectedProofDoesNotConsume(t *testing.T) {
+	key, verifier, request, now := dpopFixture(t)
+	proof := mustDPoP(t, key, request, now)
+	parts := strings.Split(proof, ".")
+	signature, err := base64.RawURLEncoding.DecodeString(parts[2])
+	if err != nil {
+		t.Fatal(err)
+	}
+	signature[0] ^= 1
+	parts[2] = base64.RawURLEncoding.EncodeToString(signature)
+	if _, err := verifier.Verify(context.Background(), strings.Join(parts, "."), request); err == nil {
+		t.Fatal("tampered signature accepted")
+	}
+	wrong := request
+	wrong.AccessToken = "wrong-token"
+	if _, err := verifier.Verify(context.Background(), proof, wrong); err == nil {
+		t.Fatal("wrong token accepted")
+	}
+	if _, err := verifier.Verify(context.Background(), proof, request); err != nil {
+		t.Fatalf("invalid request consumed valid proof: %v", err)
 	}
 }

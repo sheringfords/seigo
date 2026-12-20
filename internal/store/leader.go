@@ -64,9 +64,8 @@ func (l *Leader) TryAcquire(ctx context.Context) (token Leadership, acquired boo
 	}
 	if pg, ok := l.backend.(*PostgresStore); ok {
 		pooled, acquireErr := pg.pool.Acquire(ctx)
-		err = acquireErr
-		if err != nil {
-			return Leadership{}, false, err
+		if acquireErr != nil {
+			return Leadership{}, false, acquireErr
 		}
 		l.conn = pooled.Hijack()
 		var locked bool
@@ -218,6 +217,8 @@ func LeaderLoop(ctx context.Context, leader *Leader, interval time.Duration, wor
 
 func runLeader(ctx context.Context, leader *Leader, interval time.Duration, token Leadership, work func(context.Context, Leadership) error) error {
 	workCtx, cancel := context.WithCancel(ctx)
+	expiry := time.AfterFunc(time.Until(token.ExpiresAt), cancel)
+	defer expiry.Stop()
 	done := make(chan error, 1)
 	var current atomic.Value
 	current.Store(token)
@@ -255,6 +256,13 @@ func runLeader(ctx context.Context, leader *Leader, interval time.Duration, toke
 			cancel()
 			<-done
 			return ctx.Err()
+		case <-workCtx.Done():
+			cancel()
+			<-done
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return ErrLeadershipLost
 		case err := <-done:
 			return err
 		case <-renew.C:
@@ -267,6 +275,12 @@ func runLeader(ctx context.Context, leader *Leader, interval time.Duration, toke
 				<-done
 				return err
 			}
+			if !expiry.Stop() {
+				cancel()
+				<-done
+				return ErrLeadershipLost
+			}
+			expiry.Reset(time.Until(next.ExpiresAt))
 			token = next
 			current.Store(next)
 		}

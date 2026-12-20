@@ -281,3 +281,59 @@ func TestLeaderPostgresSessionLockAndFailover(t *testing.T) {
 	}
 	defer final.Release(context.Background())
 }
+
+// Simulate a driver which stalls beyond the renewal deadline. Work cancellation
+// must not depend on that driver returning or on advisory-lock cleanup finishing.
+type blockedRenewBackend struct {
+	Backend
+	calls   atomic.Int32
+	entered chan struct{}
+	unblock chan struct{}
+}
+
+func (b *blockedRenewBackend) UpdateKV(ctx context.Context, namespace, key string, fn func([]byte, bool) ([]byte, error)) error {
+	if namespace == leaderNamespace && b.calls.Add(1) == 2 {
+		close(b.entered)
+		<-b.unblock
+		return errors.New("renewal storage unavailable")
+	}
+	return b.Backend.UpdateKV(ctx, namespace, key, fn)
+}
+func TestLeaderLoopExpiryCancelsWorkDuringBlockedRenewal(t *testing.T) {
+	backend, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer backend.Close()
+	blocked := &blockedRenewBackend{Backend: backend, entered: make(chan struct{}), unblock: make(chan struct{})}
+	var unblockOnce sync.Once
+	unblock := func() { unblockOnce.Do(func() { close(blocked.unblock) }) }
+	defer unblock()
+	leader := testLeader(t, blocked, "blocked-renewal", 500*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	stopped := make(chan struct{})
+	result := make(chan error, 1)
+	go func() {
+		result <- LeaderLoop(ctx, leader, time.Second, func(ctx context.Context, _ Leadership) error { <-ctx.Done(); close(stopped); return ctx.Err() })
+	}()
+	select {
+	case <-blocked.entered:
+	case <-ctx.Done():
+		t.Fatal("renewal did not start")
+	}
+	select {
+	case <-stopped:
+	case <-ctx.Done():
+		t.Fatal("expiry did not cancel work independently of blocked storage")
+	}
+	unblock()
+	select {
+	case err := <-result:
+		if err == nil {
+			t.Fatal("renewal failure reported success")
+		}
+	case <-ctx.Done():
+		t.Fatal("loop did not join canceled work")
+	}
+}
