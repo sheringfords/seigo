@@ -88,11 +88,24 @@ type PolicyConfig struct {
 	GlobalCircuit     bool       `yaml:"global_circuit,omitempty"`
 }
 
+// SecretRef declares a zero-secret credential resolved exclusively inside
+// seigo serve and injected only after all RFC-001/002/003 gates pass.
+type SecretRef struct {
+	Name         string `yaml:"name" json:"name"`
+	Provider     string `yaml:"provider" json:"provider"`                       // "env", "file", "vault"
+	Ref          string `yaml:"ref" json:"ref"`                                 // env var name, file path, or vault path#field
+	Header       string `yaml:"header,omitempty" json:"header,omitempty"`       // outbound header name (e.g. Authorization)
+	Format       string `yaml:"format,omitempty" json:"format,omitempty"`       // e.g. "Bearer {{secret}}" (defaults to "{{secret}}")
+	URLVar       string `yaml:"url_var,omitempty" json:"url_var,omitempty"`     // optional {{secret.<url_var>}} placeholder in URL (B1-M5)
+	InjectOnRead bool   `yaml:"inject_on_read,omitempty" json:"inject_on_read,omitempty"`
+}
+
 // TargetConfig configures a downstream HTTP/REST or Streamable-HTTP MCP upstream
 // served by `seigo serve` under `/proxy/<name>/*` or `/mcp/<name>`.
 type TargetConfig struct {
 	BaseURL         string            `yaml:"base_url"`
 	Headers         map[string]string `yaml:"headers,omitempty"`
+	SecretRefs      []SecretRef       `yaml:"secret_refs,omitempty"`
 	Timeout         string            `yaml:"timeout,omitempty"`
 	RequireApproval bool              `yaml:"require_approval,omitempty"`
 	Policy          *PolicyConfig     `yaml:"policy,omitempty"`
@@ -142,6 +155,7 @@ type ReconcileConfig struct {
 	ProbeInputs []string `yaml:"probe_inputs,omitempty"`
 	URL              string            `yaml:"url,omitempty"`
 	Headers          map[string]string `yaml:"headers,omitempty"`
+	SecretRefs       []SecretRef       `yaml:"secret_refs,omitempty"`
 	CommittedStatus  []int             `yaml:"committed_status,omitempty"`
 	AbsentStatus     []int             `yaml:"absent_status,omitempty"`
 	JSONField        string            `yaml:"json_field,omitempty"`
@@ -325,6 +339,35 @@ func (c *Config) Validate() error {
 		if err := validateTargetEffect(name, tgt); err != nil {
 			return err
 		}
+		if err := validateSecretRefs("target "+name, tgt.SecretRefs); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateSecretRefs(scope string, refs []SecretRef) error {
+	seen := make(map[string]bool, len(refs))
+	for _, r := range refs {
+		name := strings.TrimSpace(r.Name)
+		if name == "" {
+			return fmt.Errorf("%s: secret_ref name is required", scope)
+		}
+		if seen[name] {
+			return fmt.Errorf("%s: duplicate secret_ref name %q", scope, name)
+		}
+		seen[name] = true
+		switch strings.ToLower(strings.TrimSpace(r.Provider)) {
+		case "env", "file", "vault":
+		default:
+			return fmt.Errorf("%s: secret_ref %q has unsupported provider %q (expected env, file, or vault)", scope, name, r.Provider)
+		}
+		if strings.TrimSpace(r.Ref) == "" {
+			return fmt.Errorf("%s: secret_ref %q ref is required", scope, name)
+		}
+		if strings.TrimSpace(r.Header) == "" && strings.TrimSpace(r.URLVar) == "" {
+			return fmt.Errorf("%s: secret_ref %q must specify header or url_var", scope, name)
+		}
 	}
 	return nil
 }
@@ -391,6 +434,9 @@ func validateReconcileConfig(actionName string, rc *ReconcileConfig) error {
 		if strings.HasPrefix(in, "_") {
 			return fmt.Errorf("action %q reconcile.probe_inputs entry %q: server-owned (_-prefixed) inputs are never visible to probes", actionName, in)
 		}
+	}
+	if err := validateSecretRefs("action "+actionName+" reconcile", rc.SecretRefs); err != nil {
+		return err
 	}
 	switch strings.ToLower(strings.TrimSpace(rc.Driver)) {
 	case "http":

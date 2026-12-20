@@ -92,14 +92,10 @@ the following fields:
 | `GuardsPassed` | Airlock, epoch, capability lease and resource fence acquired (`guard.Kernel.CheckExecutionAndAcquire`) |
 | `Approved` | `true` if approval was required and granted, or not required |
 | `ReadOnly` | Passthrough path; injection only for refs with `inject_on_read` |
+| `Probe` | Reconcile probe path (`ReconcileConfig.SecretRefs`); redirects disabled (`http.ErrUseLastResponse`) |
+| `ExpectedOrigin`, `ExpectedPathPrefix` | Exact target `scheme://host` and normalized segment-aware base path prefix; `Inject` and `ExpandURL` fail closed on any origin or path-prefix mismatch |
 
-`Inject` refuses an incomplete clearance. It overwrites any same-named header
-the agent may have supplied. The proxy never forwards agent headers except
-`Content-Type`, so the agent cannot smuggle an `Authorization` header. `Inject`
-returns a `broker.Injected` handle whose `Scrub([]byte)` replaces every
-injected value, and its base64 and URL-encoded forms, with the redaction
-marker. The server scrubs the upstream response before it is written to the
-agent or persisted as `target_output`.
+`Inject` refuses an incomplete clearance or an origin/path mismatch. It overwrites any same-named header the agent may have supplied. `ExpandURL` expands `{{secret.<url_var>}}` placeholders in templated target/probe URLs at dispatch time so path-embedded secrets are never stored in plain URLs. The proxy never forwards agent headers except `Content-Type`, so the agent cannot smuggle an `Authorization` header. `Inject` and `ExpandURL` return a `broker.Injected` handle whose `Scrub([]byte)` replaces every injected value (raw, standard/URL-safe base64, and query/path URL-encoded forms) with the redaction marker. The server scrubs the upstream response before it is written to the agent or persisted as `target_output`.
 
 ### 3.4 What the agent sees
 
@@ -115,10 +111,12 @@ one resolved, never a value.
 ```json
 {
   "id": "lease_…", "parent_lease_id": "lease_…",
+  "version": 2, "ancestors": ["lease_parent", "lease_root"],
   "allowed_actions": ["http:payments:post:/v1/refunds"],
   "max_calls": 3, "resource_prefix": "customer:42/", "max_amount": 50,
   "expires_at": "2026-12-20T18:00:00Z",
   "bound_workload": "spiffe://example.internal/agent/fork-7",
+  "allow_fine_grained_ifc": false,
   "caveats": [
     {"type": "method", "value": "POST"},
     {"type": "transport", "value": "http"},
@@ -128,8 +126,7 @@ one resolved, never a value.
 }
 ```
 
-`bound_workload` and `caveats` are included in the Ed25519 signed digest only
-when they are non-empty. Leases issued by v0.5 still verify byte-for-byte.
+`version`, `ancestors`, `bound_workload`, `caveats`, and `allow_fine_grained_ifc` are included in the Ed25519 signed digest only when non-empty/non-zero. Leases issued by v0.5 still verify byte-for-byte. Workload prefix matching is strictly segment-aware (`fork-7` matches `fork-7` and `fork-7/...`, never `fork-70`). `allow_fine_grained_ifc` is a top-level field that attenuation may only clear, never enable.
 
 ### 4.2 Attenuation rules (child versus parent)
 
@@ -166,8 +163,7 @@ agent**:
 
 1. mTLS peer certificate URI SAN `spiffe://…` (SPIFFE X.509-SVID), if present;
 2. otherwise `principal:<name>` from the authenticated bearer token (RBAC);
-3. only when auth is disabled (loopback development), the
-   `X-Seigo-Workload-Id` header.
+3. only when auth is disabled AND the connection originates from a loopback address (`127.0.0.1`/`::1`), the `X-Seigo-Workload-Id` header.
 
 Ephemeral forks and remote runners receive a lease bound to their SVID or
 principal. A lease exfiltrated to another host fails with
@@ -177,13 +173,13 @@ principal. A lease exfiltrated to another host fails with
 
 - `lease.VerifyOffline(l, pubKey, ctx)` checks the signature, expiry and caveats
   with only the issuer's public key. Remote verifiers do not need the store.
-- `Manager.SignedRevocations()` returns a `RevocationList`:
-  `{issuer_key_id, seq, issued_at, revoked: [ids…], signature}`.
-  `seq` grows by one on every revocation.
-- `lease.VerifyOfflineWithRevocations(l, pub, rl, maxStaleness, ctx)` performs
+- `Manager.SignedRevocations()` returns a signed `RevocationList`:
+  `{version, issuer_key_id, seq, issued_at, revoked: [ids…], signature}`.
+  `seq` is persisted durably in `store.Backend` and grows monotonically by one on every revocation.
+- `lease.VerifyOfflineWithRevocations(l, pub, keyID, rl, maxStaleness, minSeq, ctx)` performs
   these checks:
-  - It rejects a lease if the lease **or any ancestor ID listed in the lease
-    chain** is revoked.
+  - It rejects a revocation list whose `seq < minSeq` (`ErrRevocationReplay`), preventing replay of older signed revocation snapshots.
+  - It rejects a lease if `l.ID`, `l.ParentLeaseID`, **or any cryptographically signed ancestor ID in `l.Ancestors`** is revoked.
   - It **fails closed** if `now − rl.issued_at > maxStaleness`. A partitioned
     verifier stops honouring leases instead of trusting a revocation list it
     can no longer refresh. This is the availability/safety trade-off made

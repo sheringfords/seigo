@@ -30,6 +30,7 @@ func fromConfig(rc *config.ReconcileConfig) (Driver, error) {
 		return &HTTPDriver{
 			URL:              rc.URL,
 			Headers:          rc.Headers,
+			SecretRefs:       rc.SecretRefs,
 			CommittedStatus:  rc.CommittedStatus,
 			AbsentStatus:     rc.AbsentStatus,
 			JSONField:        rc.JSONField,

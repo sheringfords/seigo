@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"path"
@@ -315,4 +316,44 @@ func storedPolicyParams(inputs map[string]string, body []byte) map[string]any {
 		}
 	}
 	return policy.ParamsFromJSON(body)
+}
+
+// deriveWorkloadID derives the caller's RFC-003 workload identity from the
+// transport or auth layer (never trusted from an unauthenticated non-loopback
+// header, Round 5 B1-H7):
+//  1. mTLS peer certificate URI SAN starting with "spiffe://"
+//  2. authenticated bearer principal as "principal:<name>"
+//  3. X-Seigo-Workload-Id ONLY when auth is disabled AND r.RemoteAddr is loopback
+func deriveWorkloadID(r *http.Request, principal authPrincipal, authEnabled bool) string {
+	if r != nil && r.TLS != nil && len(r.TLS.PeerCertificates) > 0 {
+		for _, uri := range r.TLS.PeerCertificates[0].URIs {
+			if uri != nil && strings.EqualFold(uri.Scheme, "spiffe") {
+				return uri.String()
+			}
+		}
+	}
+	if authEnabled && principal.Enforced && strings.TrimSpace(principal.Principal) != "" {
+		return "principal:" + strings.TrimSpace(principal.Principal)
+	}
+	if !authEnabled && r != nil && isLoopbackRemoteAddr(r.RemoteAddr) {
+		if hdr := strings.TrimSpace(r.Header.Get("X-Seigo-Workload-Id")); hdr != "" {
+			return hdr
+		}
+	}
+	if strings.TrimSpace(principal.Principal) != "" {
+		return "principal:" + strings.TrimSpace(principal.Principal)
+	}
+	return ""
+}
+
+func isLoopbackRemoteAddr(remoteAddr string) bool {
+	if strings.TrimSpace(remoteAddr) == "" {
+		return false
+	}
+	host := remoteAddr
+	if h, _, err := net.SplitHostPort(remoteAddr); err == nil {
+		host = h
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }

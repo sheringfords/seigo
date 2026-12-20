@@ -6,9 +6,13 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/sheringfords/seigo/internal/broker"
+	"github.com/sheringfords/seigo/internal/config"
 )
 
 const maxProbeBodyBytes = 64 * 1024
@@ -18,6 +22,8 @@ const maxProbeBodyBytes = 64 * 1024
 type HTTPDriver struct {
 	URL              string
 	Headers          map[string]string
+	SecretRefs       []config.SecretRef
+	Broker           *broker.Broker
 	CommittedStatus  []int
 	AbsentStatus     []int
 	JSONField        string
@@ -65,12 +71,41 @@ func (d *HTTPDriver) Probe(ctx context.Context, req ProbeRequest) ProbeResult {
 		}
 	}
 
-	httpReq, err := http.NewRequestWithContext(probeCtx, http.MethodGet, renderedURL, nil)
+	// RFC-003 + Round 5 B1-H4/B1-M5: resolve probe SecretRefs (URL + header)
+	// via broker with origin-pinned Probe clearance and scrub all outputs.
+	var injected *broker.Injected
+	var probeClearance broker.Clearance
+	dispatchURL := renderedURL
+	if len(d.SecretRefs) > 0 {
+		brk := d.Broker
+		if brk == nil {
+			brk = broker.New()
+		}
+		if pu, pErr := url.Parse(renderedURL); pErr == nil && pu.Scheme != "" && pu.Host != "" {
+			probeClearance = broker.Clearance{
+				Probe:          true,
+				ExpectedOrigin: strings.ToLower(pu.Scheme) + "://" + strings.ToLower(pu.Host),
+			}
+		}
+		expURL, urlInj, expErr := brk.ExpandURL(probeCtx, renderedURL, d.SecretRefs, probeClearance)
+		if expErr != nil {
+			return ProbeResult{
+				Verdict:    VerdictInconclusive,
+				Driver:     d.Name(),
+				Reason:     fmt.Sprintf("resolve probe secret URL: %v", expErr),
+				DurationMS: time.Since(start).Milliseconds(),
+			}
+		}
+		dispatchURL = expURL
+		injected = injected.Merge(urlInj)
+	}
+
+	httpReq, err := http.NewRequestWithContext(probeCtx, http.MethodGet, dispatchURL, nil)
 	if err != nil {
 		return ProbeResult{
 			Verdict:    VerdictInconclusive,
 			Driver:     d.Name(),
-			Reason:     fmt.Sprintf("build GET request: %v", err),
+			Reason:     injected.ScrubString(fmt.Sprintf("build GET request: %v", err)),
 			DurationMS: time.Since(start).Milliseconds(),
 		}
 	}
@@ -89,6 +124,22 @@ func (d *HTTPDriver) Probe(ctx context.Context, req ProbeRequest) ProbeResult {
 		}
 		httpReq.Header.Set(k, rv)
 	}
+	if len(d.SecretRefs) > 0 {
+		brk := d.Broker
+		if brk == nil {
+			brk = broker.New()
+		}
+		hdrInj, injErr := brk.Inject(probeCtx, httpReq, d.SecretRefs, probeClearance)
+		if injErr != nil {
+			return ProbeResult{
+				Verdict:    VerdictInconclusive,
+				Driver:     d.Name(),
+				Reason:     injected.ScrubString(fmt.Sprintf("inject probe secret_refs: %v", injErr)),
+				DurationMS: time.Since(start).Milliseconds(),
+			}
+		}
+		injected = injected.Merge(hdrInj)
+	}
 
 	client := probeClient(d.Client, timeout)
 	resp, err := client.Do(httpReq)
@@ -96,9 +147,9 @@ func (d *HTTPDriver) Probe(ctx context.Context, req ProbeRequest) ProbeResult {
 		return ProbeResult{
 			Verdict: VerdictInconclusive,
 			Driver:  d.Name(),
-			Reason:  fmt.Sprintf("HTTP probe request failed: %v", err),
+			Reason:  injected.ScrubString(fmt.Sprintf("HTTP probe request failed: %v", err)),
 			Evidence: map[string]any{
-				"url": renderedURL,
+				"url": injected.ScrubString(renderedURL),
 			},
 			DurationMS: time.Since(start).Milliseconds(),
 		}
@@ -106,9 +157,10 @@ func (d *HTTPDriver) Probe(ctx context.Context, req ProbeRequest) ProbeResult {
 	defer func() { _ = resp.Body.Close() }()
 
 	body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxProbeBodyBytes))
+	body = injected.Scrub(body)
 	durMS := time.Since(start).Milliseconds()
 	evidence := map[string]any{
-		"url":         renderedURL,
+		"url":         injected.ScrubString(renderedURL),
 		"http_status": resp.StatusCode,
 	}
 

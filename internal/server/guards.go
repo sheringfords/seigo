@@ -72,6 +72,10 @@ func (s *Server) buildGuardRequest(r *http.Request, principal authPrincipal, act
 		}
 	}
 
+	transport := "http"
+	if strings.HasPrefix(actionName, "mcp:") {
+		transport = "mcp"
+	}
 	req := guard.Request{
 		AgentID:         agentID,
 		ParentRunID:     strings.TrimSpace(r.Header.Get("X-Seigo-Parent-Run-Id")),
@@ -84,6 +88,9 @@ func (s *Server) buildGuardRequest(r *http.Request, principal authPrincipal, act
 		ActionName:      actionName,
 		DefaultResource: defaultResource,
 		OwnerID:         s.ownerID,
+		Method:          r.Method,
+		Transport:       transport,
+		WorkloadID:      deriveWorkloadID(r, principal, s.auth.Enabled()),
 	}
 
 	if req.SessionID != "" {

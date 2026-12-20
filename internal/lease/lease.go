@@ -27,6 +27,11 @@ var (
 	ErrLeaseRevoked        = errors.New("capability lease has been revoked")
 	ErrLeaseScopeDenied    = errors.New("operation outside capability lease scope")
 	ErrDelegationDepth     = errors.New("capability lease delegation depth or cycle limit exceeded")
+	ErrWorkloadMismatch    = errors.New("lease_denied: workload binding mismatch")
+	ErrCaveatDenied        = errors.New("lease_denied: caveat not satisfied")
+	ErrUnknownCaveat       = errors.New("lease_denied: unknown caveat type")
+	ErrRevocationStale     = errors.New("lease_denied: revocation list is stale")
+	ErrRevocationReplay    = errors.New("lease_denied: revocation list sequence regression")
 )
 
 const (
@@ -37,15 +42,20 @@ const (
 
 // Lease is an Ed25519-signed, short-lived, call-bounded capability token.
 type Lease struct {
-	ID             string   `json:"id"`
-	ParentLeaseID  string   `json:"parent_lease_id,omitempty"`
-	AllowedActions []string `json:"allowed_actions"`
-	MaxCalls       int      `json:"max_calls"`
-	ResourcePrefix string   `json:"resource_prefix,omitempty"`
-	MaxAmount      float64  `json:"max_amount,omitempty"`
-	ExpiresAt      string   `json:"expires_at"`
-	KeyID          string   `json:"key_id"`
-	Signature      string   `json:"signature"`
+	ID                  string   `json:"id"`
+	ParentLeaseID       string   `json:"parent_lease_id,omitempty"`
+	Version             int      `json:"version,omitempty"`
+	Ancestors           []string `json:"ancestors,omitempty"`
+	AllowedActions      []string `json:"allowed_actions"`
+	MaxCalls            int      `json:"max_calls"`
+	ResourcePrefix      string   `json:"resource_prefix,omitempty"`
+	MaxAmount           float64  `json:"max_amount,omitempty"`
+	ExpiresAt           string   `json:"expires_at"`
+	BoundWorkload       string   `json:"bound_workload,omitempty"`
+	Caveats             []Caveat `json:"caveats,omitempty"`
+	AllowFineGrainedIFC bool     `json:"allow_fine_grained_ifc,omitempty"`
+	KeyID               string   `json:"key_id"`
+	Signature           string   `json:"signature"`
 }
 
 type leaseRecord struct {
@@ -55,7 +65,8 @@ type leaseRecord struct {
 }
 
 type leaseRegistry struct {
-	Records map[string]*leaseRecord `json:"records"`
+	Records       map[string]*leaseRecord `json:"records"`
+	RevocationSeq uint64                  `json:"revocation_seq,omitempty"`
 }
 
 // Manager issues, attenuates, verifies, consumes, and revokes capability leases.
@@ -152,6 +163,12 @@ func (m *Manager) Issue(spec Lease) (*Lease, error) {
 	if _, err := time.Parse(time.RFC3339Nano, spec.ExpiresAt); err != nil {
 		return nil, fmt.Errorf("invalid expires_at: %w", err)
 	}
+	if err := validateCaveats(spec.Caveats); err != nil {
+		return nil, err
+	}
+	if spec.hasV2Fields() && spec.Version < 2 {
+		spec.Version = 2
+	}
 	var out Lease
 	err := m.withRegistry(func(reg *leaseRegistry) error {
 		if strings.TrimSpace(spec.ID) == "" {
@@ -212,6 +229,23 @@ func (m *Manager) Attenuate(parent *Lease, child Lease) (*Lease, error) {
 	if parent.MaxAmount > 0 && (child.MaxAmount <= 0 || child.MaxAmount > parent.MaxAmount) {
 		return nil, fmt.Errorf("%w: child max_amount=%v widens parent max_amount=%v", ErrPrivilegeEscalation, child.MaxAmount, parent.MaxAmount)
 	}
+	// RFC-003 §4.2 + Round 5 B1-H7: segment-aware workload narrowing.
+	if parent.BoundWorkload != "" {
+		if child.BoundWorkload == "" || !MatchWorkloadPrefix(child.BoundWorkload, parent.BoundWorkload) {
+			return nil, fmt.Errorf("%w: child bound_workload %q widens parent %q", ErrPrivilegeEscalation, child.BoundWorkload, parent.BoundWorkload)
+		}
+	}
+	// RFC-003 §4.2: Macaroons rule — child must carry every parent caveat verbatim.
+	if err := validateCaveats(child.Caveats); err != nil {
+		return nil, err
+	}
+	if !caveatsSuperset(child.Caveats, parent.Caveats) {
+		return nil, fmt.Errorf("%w: child caveats must include every parent caveat verbatim", ErrPrivilegeEscalation)
+	}
+	// Round 5 B2-H1: AllowFineGrainedIFC can only be cleared by attenuation, never set.
+	if !parent.AllowFineGrainedIFC && child.AllowFineGrainedIFC {
+		return nil, fmt.Errorf("%w: child cannot enable allow_fine_grained_ifc when parent disables it", ErrPrivilegeEscalation)
+	}
 
 	var out Lease
 	err = m.withRegistry(func(reg *leaseRegistry) error {
@@ -249,6 +283,14 @@ func (m *Manager) Attenuate(parent *Lease, child Lease) (*Lease, error) {
 			return fmt.Errorf("duplicate lease id %q", child.ID)
 		}
 		child.ParentLeaseID = parent.ID
+		// Round 5 B1-H8: cryptographically chain the full ancestor list & sign version.
+		ancestors := make([]string, 0, 1+len(parent.Ancestors))
+		ancestors = append(ancestors, parent.ID)
+		ancestors = append(ancestors, parent.Ancestors...)
+		child.Ancestors = ancestors
+		if child.hasV2Fields() && child.Version < 2 {
+			child.Version = 2
+		}
 		if err := m.sign(&child); err != nil {
 			return err
 		}
@@ -265,26 +307,31 @@ func (m *Manager) Attenuate(parent *Lease, child Lease) (*Lease, error) {
 // AuthorizeAndConsume validates signature, scope, amount, and transactionally
 // checks and charges the ENTIRE ancestor chain up to the root lease.
 func (m *Manager) AuthorizeAndConsume(l *Lease, action, resourceKey string, amount float64) error {
+	return m.AuthorizeAndConsumeWithContext(l, AuthContext{
+		Action:      action,
+		ResourceKey: resourceKey,
+		Amount:      amount,
+		Now:         m.now(),
+	})
+}
+
+// AuthorizeAndConsumeWithContext validates signature, expiry, action, resource,
+// amount, workload binding, and all caveats, then transactionally checks and
+// charges the ENTIRE ancestor chain up to the root lease.
+func (m *Manager) AuthorizeAndConsumeWithContext(l *Lease, actx AuthContext) error {
 	if l == nil {
 		return ErrLeaseInvalid
 	}
 	if err := m.VerifySignature(*l); err != nil {
 		return err
 	}
-	now := m.now()
-	exp, err := time.Parse(time.RFC3339Nano, l.ExpiresAt)
-	if err != nil || now.After(exp) {
-		return ErrLeaseExpired
+	if actx.Now.IsZero() {
+		actx.Now = m.now()
 	}
-	if !slices.Contains(l.AllowedActions, action) {
-		return fmt.Errorf("%w: action %q not in lease allowlist", ErrLeaseScopeDenied, action)
+	if err := checkLeaseClaims(*l, actx); err != nil {
+		return err
 	}
-	if l.ResourcePrefix != "" && !strings.HasPrefix(resourceKey, l.ResourcePrefix) {
-		return fmt.Errorf("%w: resource %q outside prefix %q", ErrLeaseScopeDenied, resourceKey, l.ResourcePrefix)
-	}
-	if l.MaxAmount > 0 && amount > l.MaxAmount {
-		return fmt.Errorf("%w: amount %v exceeds lease max_amount %v", ErrLeaseScopeDenied, amount, l.MaxAmount)
-	}
+	now := actx.Now
 
 	return m.withRegistry(func(reg *leaseRegistry) error {
 		if _, ok := reg.Records[l.ID]; !ok {
@@ -307,6 +354,13 @@ func (m *Manager) AuthorizeAndConsume(l *Lease, action, resourceKey string, amou
 				return fmt.Errorf("%w: lease %s exhausted (%d/%d)", ErrLeaseConsumed, rec.Lease.ID, rec.Used, rec.Lease.MaxCalls)
 			}
 		}
+		// Also check signed Ancestors list for revocations even if an intermediate
+		// ancestor record was not persisted locally (B1-H8).
+		for _, ancID := range l.Ancestors {
+			if rec, ok := reg.Records[ancID]; ok && rec.Revoked {
+				return ErrLeaseRevoked
+			}
+		}
 		// Atomically charge every lease in the ancestor chain up to the root!
 		for _, rec := range chain {
 			rec.Used++
@@ -315,7 +369,8 @@ func (m *Manager) AuthorizeAndConsume(l *Lease, action, resourceKey string, amou
 	})
 }
 
-// Revoke durably revokes leaseID (and transitively invalidates all descendants).
+// Revoke durably revokes leaseID (and transitively invalidates all descendants),
+// advancing the durable monotonic revocation sequence number (B1-H8).
 func (m *Manager) Revoke(leaseID string) error {
 	lid := strings.TrimSpace(leaseID)
 	if lid == "" {
@@ -325,9 +380,10 @@ func (m *Manager) Revoke(leaseID string) error {
 		rec, ok := reg.Records[lid]
 		if !ok {
 			reg.Records[lid] = &leaseRecord{Lease: Lease{ID: lid}, Revoked: true}
-			return nil
+		} else {
+			rec.Revoked = true
 		}
-		rec.Revoked = true
+		reg.RevocationSeq++
 		return nil
 	})
 }
@@ -364,6 +420,22 @@ func leaseDigest(l Lease) ([]byte, error) {
 		"max_amount":      l.MaxAmount,
 		"expires_at":      l.ExpiresAt,
 		"key_id":          l.KeyID,
+	}
+	// Backwards-compatible v0.6 fields: included in signed digest only when set.
+	if l.Version > 0 {
+		payload["version"] = l.Version
+	}
+	if len(l.Ancestors) > 0 {
+		payload["ancestors"] = l.Ancestors
+	}
+	if l.BoundWorkload != "" {
+		payload["bound_workload"] = l.BoundWorkload
+	}
+	if len(l.Caveats) > 0 {
+		payload["caveats"] = l.Caveats
+	}
+	if l.AllowFineGrainedIFC {
+		payload["allow_fine_grained_ifc"] = true
 	}
 	canon, err := proof.CanonicalJSON(payload)
 	if err != nil {
