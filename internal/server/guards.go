@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,11 +14,49 @@ import (
 	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/guard"
 	"github.com/sheringfords/seigo/internal/lease"
+	"github.com/sheringfords/seigo/internal/policy"
 )
 
 type guardContext struct {
 	req        guard.Request
 	fencingTok *concurrency.FenceToken
+	effect     config.EffectClass
+}
+
+// effectForRun resolves the RFC-002 effect class of a persisted proxy run. A
+// REST run on a read_only target only exists because the request matched no
+// read_only_routes entry, so it carries the unspecified (durable) semantics.
+func effectForRun(target config.TargetConfig, inputs map[string]string) config.EffectClass {
+	tool := ""
+	if inputs["_seigo_is_mcp"] == "true" {
+		tool = inputs["tool"]
+	}
+	c := target.EffectFor(tool)
+	if tool == "" && c == config.EffectReadOnly {
+		return config.EffectUnspecified
+	}
+	return c
+}
+
+// retentionForRun is the declared dedupe retention for a persisted proxy run.
+func retentionForRun(target config.TargetConfig, inputs map[string]string) time.Duration {
+	tool := ""
+	if inputs["_seigo_is_mcp"] == "true" {
+		tool = inputs["tool"]
+	}
+	return target.DedupeRetentionFor(tool)
+}
+
+// evaluateTargetPolicy evaluates target policy and enforces the RFC-002 rule that
+// pivot effects always require approval (auto_approve_if can never waive it).
+func (s *Server) evaluateTargetPolicy(ctx context.Context, scope string, target config.TargetConfig, effect config.EffectClass, params map[string]any) (policy.Result, error) {
+	force := config.RulesFor(effect).ForceApproval
+	res, err := policy.Evaluate(ctx, s.store, scope, target.Policy, params, target.RequireApproval || force)
+	if err == nil && force && res.Decision == policy.DecisionAllow {
+		res.Decision = policy.DecisionRequireApproval
+		res.Reason = fmt.Sprintf("effect class %s always requires approval", effect)
+	}
+	return res, err
 }
 
 func (s *Server) buildGuardRequest(r *http.Request, principal authPrincipal, actionName, defaultResource string) (guard.Request, error) {
@@ -87,12 +126,12 @@ func writeGuardError(w http.ResponseWriter, err error) {
 	}
 }
 
-func (s *Server) guardPolicyForTarget(target config.TargetConfig) config.GuardPolicy {
+func (s *Server) guardPolicyForTarget(target config.TargetConfig, effect config.EffectClass) config.GuardPolicy {
 	var global *config.GuardPolicy
 	if s.cfg != nil {
 		global = s.cfg.Guards
 	}
-	return guard.MergePolicy(global, target.Guards)
+	return guard.ApplyEffect(guard.MergePolicy(global, target.Guards), effect)
 }
 
 // enforceIdentityAndEpochGuards enforces Airlock quarantine and Checkpoint Epoch continuity
@@ -103,18 +142,19 @@ func (s *Server) enforceIdentityAndEpochGuards(
 	principal authPrincipal,
 	target config.TargetConfig,
 	actionName, defaultResource string,
+	effect config.EffectClass,
 ) (*guardContext, bool) {
 	req, err := s.buildGuardRequest(r, principal, actionName, defaultResource)
 	if err != nil {
 		writeGuardError(w, err)
 		return nil, false
 	}
-	gp := s.guardPolicyForTarget(target)
+	gp := s.guardPolicyForTarget(target, effect)
 	if err := s.guards.CheckIdentityAndEpoch(req, gp); err != nil {
 		writeGuardError(w, err)
 		return nil, false
 	}
-	return &guardContext{req: req}, true
+	return &guardContext{req: req, effect: effect}, true
 }
 
 // enforceExecutionGuards enforces Resource-Keyed Concurrency Fencing and Capability Leases
@@ -131,7 +171,7 @@ func (s *Server) enforceExecutionGuards(
 		return nil
 	}
 	gc.req.MinLockTTL = targetTimeout(target) + 30*time.Second
-	gp := s.guardPolicyForTarget(target)
+	gp := s.guardPolicyForTarget(target, gc.effect)
 	tok, err := s.guards.CheckExecutionAndAcquire(gc.req, gp, params)
 	if err != nil {
 		writeGuardError(w, err)

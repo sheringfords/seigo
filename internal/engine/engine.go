@@ -146,7 +146,13 @@ func (e *Engine) guardPolicy(act config.Action) config.GuardPolicy {
 	if e.Config != nil {
 		global = e.Config.Guards
 	}
-	return guard.MergePolicy(global, act.Guards)
+	return guard.ApplyEffect(guard.MergePolicy(global, act.Guards), act.EffectClass())
+}
+
+// requiresApproval combines the action's require_approval flag with the RFC-002
+// effect-class rule (pivot effects always require approval).
+func requiresApproval(act config.Action) bool {
+	return act.RequireApproval || act.EffectRules().ForceApproval
 }
 
 func (e *Engine) markActive(runID string) {
@@ -344,7 +350,7 @@ func (e *Engine) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 			return nil, err
 		}
 	}
-	polRes, err := policy.Evaluate(ctx, e.Store, actionName, act.Policy, params, act.RequireApproval)
+	polRes, err := policy.Evaluate(ctx, e.Store, actionName, act.Policy, params, requiresApproval(act))
 	if err != nil {
 		if _, uErr := e.Store.TransitionRunState(ctx, run.ID, StatePending, StateFailed, err.Error(), nowUTC()); uErr != nil {
 			return nil, fmt.Errorf("%w (persist failed state: %v)", err, uErr)
@@ -352,6 +358,10 @@ func (e *Engine) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 		return nil, err
 	}
 	effectiveRequireApproval := polRes.Decision == policy.DecisionRequireApproval
+	if act.EffectRules().ForceApproval {
+		// RFC-002: auto_approve_if can never waive approval of an irreversible (pivot) effect.
+		effectiveRequireApproval = true
+	}
 
 	// New Run created by this caller.
 	if _, err := e.Store.AppendEvent(ctx, e.Identity, proof.Event{
@@ -405,7 +415,7 @@ func (e *Engine) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 		}, nil
 	}
 
-	if act.RequireApproval && req.Approve {
+	if requiresApproval(act) && req.Approve {
 		if _, err := e.Store.AppendEvent(ctx, e.Identity, proof.Event{
 			RunID:          run.ID,
 			ActionName:     run.ActionName,
@@ -441,6 +451,20 @@ func (e *Engine) handleExistingRun(
 	}
 
 	if existing.State == StateUncertain {
+		if config.ProbeFreeRetryAllowed(act.EffectClass(), act.EffectRules(), act.DedupeRetentionDuration(), existing.CreatedAt, time.Now().UTC()) {
+			class := act.EffectClass()
+			ev := proof.Event{
+				RunID:          existing.ID,
+				ActionName:     existing.ActionName,
+				IdempotencyKey: existing.IdempotencyKey,
+				EventType:      proof.EventEffectRetryAuthorized,
+				TimestampUTC:   nowUTC(),
+				Actor:          "seigo",
+				Summary:        fmt.Sprintf("Effect class %s permits a bounded same-key re-dispatch of an UNCERTAIN run without a probe (RFC-002)", class),
+				Details:        map[string]any{"effect": string(class), "idempotency_key": existing.IdempotencyKey},
+			}
+			return e.controlledRetry(ctx, existing, act, renderedCmd, renderedVerify, actor, ev, nil)
+		}
 		drv, drvErr := e.driverForAction(actionName, act)
 		if drvErr == nil && drv != nil {
 			return e.handleUncertainWithDriver(ctx, existing, drv, act, renderedCmd, renderedVerify, actor)
@@ -470,11 +494,12 @@ func (e *Engine) handleExistingRun(
 				return nil, err
 			}
 		}
-		polRes, err := policy.Evaluate(ctx, e.Store, actionName, act.Policy, params, act.RequireApproval)
+		polRes, err := policy.Evaluate(ctx, e.Store, actionName, act.Policy, params, requiresApproval(act))
 		if err != nil {
 			return nil, err
 		}
-		if polRes.Decision == policy.DecisionRequireApproval && !approve {
+		needApproval := polRes.Decision == policy.DecisionRequireApproval || act.EffectRules().ForceApproval
+		if needApproval && !approve {
 			_, _ = e.Store.TransitionRunState(ctx, existing.ID, StateRetryableConflict, StateAwaitingApproval, "", nowUTC())
 			existing.State = StateAwaitingApproval
 			return &RunResult{Run: existing, Deduplicated: true, AwaitingApproval: true}, nil
@@ -609,82 +634,30 @@ func (e *Engine) handleUncertainWithDriver(
 		}, nil
 
 	case reconcile.VerdictConfirmedAbsent:
-		// Re-enforce persisted guards before absent retry.
-		gReq := guard.RestoreFromInputs(existing.Inputs, existing.ActionName, existing.ActionName, e.ownerID)
-		if gReq.AgentID == "" {
-			gReq.AgentID = actor
-		}
-		gp := e.guardPolicy(act)
-		if err := e.guardKernel().CheckIdentityAndEpoch(gReq, gp); err != nil {
-			return nil, err
-		}
-		fenceTok, gErr := e.guardKernel().CheckExecutionAndAcquire(gReq, gp, policy.ParamsFromStrings(existing.Inputs))
-		if gErr != nil {
-			return nil, gErr
-		}
-		timeout, err := act.TimeoutDuration()
-		if err != nil {
-			e.guardKernel().AbortFence(fenceTok)
-			return nil, err
-		}
-		pid := os.Getpid()
-		now := nowUTC()
-		leaseExp := time.Now().UTC().Add(timeout + 30*time.Second).Format(time.RFC3339Nano)
 		probeEv := proof.Event{
 			RunID:          existing.ID,
 			ActionName:     existing.ActionName,
 			IdempotencyKey: existing.IdempotencyKey,
 			EventType:      proof.EventProbeConfirmedAbsent,
-			TimestampUTC:   now,
+			TimestampUTC:   nowUTC(),
 			Actor:          autoActor,
 			Summary:        fmt.Sprintf("Authoritative %s probe confirmed write absent; permitting single controlled retry: %s", probeRes.Driver, probeRes.Reason),
 			Details:        e.probeEventDetails(probeRes),
 		}
-
-		e.markActive(existing.ID)
-		gen, claimed, err := e.Store.ClaimAbsentRetryLease(ctx, e.Identity, existing.ID, e.ownerID, leaseExp, now, maxAutoRetries, probeEv)
-		if err != nil {
-			e.unmarkActive(existing.ID)
-			e.guardKernel().AbortFence(fenceTok)
-			return nil, fmt.Errorf("claim controlled retry after absent probe: %w", err)
-		}
-		if !claimed {
-			e.unmarkActive(existing.ID)
-			e.guardKernel().AbortFence(fenceTok)
-			refreshed, err := e.Store.GetRunByID(ctx, existing.ID)
-			if err != nil {
-				return nil, err
-			}
-			if refreshed.State == StateUncertain {
-				return &RunResult{
-					Run:                *refreshed,
-					Deduplicated:       true,
-					BlockedBlindReplay: true,
-					ProbeResult:        &probeRes,
-				}, fmt.Errorf("%w: run %s (controlled retry budget exhausted; escalate to human reconciliation)", ErrBlindReplayBlocked, refreshed.ID)
+		if class := act.EffectClass(); !act.EffectRules().AllowAbsentRetry {
+			// RFC-002: a pivot (irreversible) effect is never retried automatically.
+			probeEv.Summary = fmt.Sprintf("Authoritative %s probe confirmed write absent, but effect class %s forbids automatic retry; escalating to human reconciliation: %s", probeRes.Driver, class, probeRes.Reason)
+			if _, err := e.Store.AppendEvent(ctx, e.Identity, probeEv); err != nil {
+				return nil, fmt.Errorf("record probe_confirmed_absent event: %w", err)
 			}
 			return &RunResult{
-				Run:          *refreshed,
-				Deduplicated: true,
-				ProbeResult:  &probeRes,
-			}, nil
+				Run:                existing,
+				Deduplicated:       true,
+				BlockedBlindReplay: true,
+				ProbeResult:        &probeRes,
+			}, fmt.Errorf("%w: run %s (effect class %s: CONFIRMED_ABSENT requires human reconciliation, never automatic retry)", ErrBlindReplayBlocked, existing.ID, class)
 		}
-		defer e.unmarkActive(existing.ID)
-
-		existing.State = StateDispatched
-		existing.DispatchPID = pid
-		existing.DispatchOwner = e.ownerID
-		existing.DispatchGeneration = gen
-		existing.LeaseExpiresAt = leaseExp
-		existing.RetryCount++
-		existing.ErrorSummary = ""
-		existing.UpdatedAt = now
-		res, err := e.dispatchClaimed(ctx, existing, act, renderedCmd, renderedVerify, actor, fenceTok)
-		if res != nil {
-			res.RetriedAfterAbsent = true
-			res.ProbeResult = &probeRes
-		}
-		return res, err
+		return e.controlledRetry(ctx, existing, act, renderedCmd, renderedVerify, actor, probeEv, &probeRes)
 
 	default:
 		// VerdictInconclusive: record signed evidence and fail closed.
@@ -705,6 +678,86 @@ func (e *Engine) handleUncertainWithDriver(
 			ProbeResult:        &probeRes,
 		}, fmt.Errorf("%w: run %s (key=%s; %s probe inconclusive: %s) — inspect target state and run `seigo reconcile %s --disposition <succeeded|failed|rolled_back> --reason \"...\"`", ErrBlindReplayBlocked, existing.ID, existing.IdempotencyKey, probeRes.Driver, probeRes.Reason, existing.ID)
 	}
+}
+
+// controlledRetry re-enforces every persisted guard and then atomically claims a
+// single bounded retry (UNCERTAIN -> DISPATCHED, fresh generation, retry_count+1)
+// recording authEv in the same store transaction (RFC-001 ProbeAbsentRetry).
+func (e *Engine) controlledRetry(
+	ctx context.Context,
+	existing store.RunRecord,
+	act config.Action,
+	renderedCmd, renderedVerify config.RenderedCommand,
+	actor string,
+	authEv proof.Event,
+	probeRes *reconcile.ProbeResult,
+) (*RunResult, error) {
+	gReq := guard.RestoreFromInputs(existing.Inputs, existing.ActionName, existing.ActionName, e.ownerID)
+	if gReq.AgentID == "" {
+		gReq.AgentID = actor
+	}
+	gp := e.guardPolicy(act)
+	if err := e.guardKernel().CheckIdentityAndEpoch(gReq, gp); err != nil {
+		return nil, err
+	}
+	timeout, err := act.TimeoutDuration()
+	if err != nil {
+		return nil, err
+	}
+	gReq.MinLockTTL = timeout + 30*time.Second
+	fenceTok, gErr := e.guardKernel().CheckExecutionAndAcquire(gReq, gp, policy.ParamsFromStrings(existing.Inputs))
+	if gErr != nil {
+		return nil, gErr
+	}
+	pid := os.Getpid()
+	now := nowUTC()
+	leaseExp := time.Now().UTC().Add(timeout + 30*time.Second).Format(time.RFC3339Nano)
+	authEv.TimestampUTC = now
+
+	e.markActive(existing.ID)
+	gen, claimed, err := e.Store.ClaimAbsentRetryLease(ctx, e.Identity, existing.ID, e.ownerID, leaseExp, now, maxAutoRetries, authEv)
+	if err != nil {
+		e.unmarkActive(existing.ID)
+		e.guardKernel().AbortFence(fenceTok)
+		return nil, fmt.Errorf("claim controlled retry: %w", err)
+	}
+	if !claimed {
+		e.unmarkActive(existing.ID)
+		e.guardKernel().AbortFence(fenceTok)
+		refreshed, err := e.Store.GetRunByID(ctx, existing.ID)
+		if err != nil {
+			return nil, err
+		}
+		if refreshed.State == StateUncertain {
+			return &RunResult{
+				Run:                *refreshed,
+				Deduplicated:       true,
+				BlockedBlindReplay: true,
+				ProbeResult:        probeRes,
+			}, fmt.Errorf("%w: run %s (controlled retry budget exhausted; escalate to human reconciliation)", ErrBlindReplayBlocked, refreshed.ID)
+		}
+		return &RunResult{
+			Run:          *refreshed,
+			Deduplicated: true,
+			ProbeResult:  probeRes,
+		}, nil
+	}
+	defer e.unmarkActive(existing.ID)
+
+	existing.State = StateDispatched
+	existing.DispatchPID = pid
+	existing.DispatchOwner = e.ownerID
+	existing.DispatchGeneration = gen
+	existing.LeaseExpiresAt = leaseExp
+	existing.RetryCount++
+	existing.ErrorSummary = ""
+	existing.UpdatedAt = now
+	res, err := e.dispatchClaimed(ctx, existing, act, renderedCmd, renderedVerify, actor, fenceTok)
+	if res != nil {
+		res.RetriedAfterAbsent = true
+		res.ProbeResult = probeRes
+	}
+	return res, err
 }
 
 // claimAndDispatch atomically claims the transition from expectedFromState -> DISPATCHED

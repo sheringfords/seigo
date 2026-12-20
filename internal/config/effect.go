@@ -1,0 +1,369 @@
+package config
+
+import (
+	"fmt"
+	"net/http"
+	"path"
+	"sort"
+	"strings"
+	"time"
+)
+
+// EffectClass is the RFC-002 effect taxonomy of an action, target, or MCP tool.
+type EffectClass string
+
+const (
+	// EffectUnspecified keeps v0.5 semantics (probe-gated retry, policy-driven approval).
+	EffectUnspecified EffectClass = ""
+	// EffectReadOnly performs no external write: free to retry, never fenced.
+	EffectReadOnly EffectClass = "read_only"
+	// EffectIdempotent writes, but the target dedupes on Idempotency-Key, so a
+	// bounded same-key re-dispatch of an UNCERTAIN run is safe without a probe.
+	EffectIdempotent EffectClass = "idempotent"
+	// EffectCompensatable writes and can be semantically undone by an inverse
+	// action; UNCERTAIN runs are retried only after an authoritative probe.
+	EffectCompensatable EffectClass = "compensatable"
+	// EffectPivot is irreversible: always approved, always fenced, never
+	// retried automatically (even on CONFIRMED_ABSENT).
+	EffectPivot EffectClass = "pivot"
+)
+
+// EffectRules are the kernel rules derived from an EffectClass (RFC-002 §3).
+type EffectRules struct {
+	// Passthrough: proxies forward the call without creating a durable run.
+	Passthrough bool
+	// ForceApproval: an operator approval is required regardless of policy.
+	ForceApproval bool
+	// ForceFencing: a resource fence is mandatory; when no resource key is
+	// supplied the action/target operation itself is used as the resource.
+	ForceFencing bool
+	// RequireReconcile: config must declare an authoritative reconcile driver
+	// (or, for CLI actions, a verify_cmd).
+	RequireReconcile bool
+	// RequireCompensation: CLI actions must declare compensate_action.
+	RequireCompensation bool
+	// ForbidReconcile: declaring a reconcile driver/compensation is a config error.
+	ForbidReconcile bool
+	// RetryWithoutProbe: an UNCERTAIN run may be re-dispatched (bounded, same
+	// idempotency key, fresh lease generation) without an authoritative probe.
+	RetryWithoutProbe bool
+	// AllowAbsentRetry: a CONFIRMED_ABSENT probe verdict permits one controlled retry.
+	AllowAbsentRetry bool
+}
+
+// AllEffectClasses lists the declarable effect classes in deterministic order.
+func AllEffectClasses() []EffectClass {
+	return []EffectClass{EffectReadOnly, EffectIdempotent, EffectCompensatable, EffectPivot}
+}
+
+// ParseEffect parses a configured effect class name ("" = unspecified).
+func ParseEffect(s string) (EffectClass, error) {
+	switch c := EffectClass(strings.ToLower(strings.TrimSpace(s))); c {
+	case EffectUnspecified, EffectReadOnly, EffectIdempotent, EffectCompensatable, EffectPivot:
+		return c, nil
+	default:
+		return EffectPivot, fmt.Errorf("unknown effect class %q (expected read_only, idempotent, compensatable, or pivot)", s)
+	}
+}
+
+// normalizeEffect parses s, failing closed to the most restrictive class (pivot)
+// for values that were never validated (e.g. programmatically built configs).
+func normalizeEffect(s string) EffectClass {
+	c, err := ParseEffect(s)
+	if err != nil {
+		return EffectPivot
+	}
+	return c
+}
+
+// RulesFor returns the kernel rules for an effect class.
+func RulesFor(c EffectClass) EffectRules {
+	switch c {
+	case EffectReadOnly:
+		return EffectRules{Passthrough: true, ForbidReconcile: true, RetryWithoutProbe: true, AllowAbsentRetry: true}
+	case EffectIdempotent:
+		return EffectRules{RetryWithoutProbe: true, AllowAbsentRetry: true}
+	case EffectCompensatable:
+		return EffectRules{RequireReconcile: true, RequireCompensation: true, AllowAbsentRetry: true}
+	case EffectPivot:
+		return EffectRules{ForceApproval: true, ForceFencing: true, RequireReconcile: true}
+	default:
+		return EffectRules{AllowAbsentRetry: true}
+	}
+}
+
+// ActionRules adapts RulesFor to a local CLI action. Seigo cannot observe that a
+// shell command is side-effect free, so a read_only action is NOT a passthrough
+// and its UNCERTAIN runs stay probe-gated: it must declare a reconcile driver
+// (RFC-002 §3.2).
+func ActionRules(c EffectClass) EffectRules {
+	r := RulesFor(c)
+	if c == EffectReadOnly {
+		r.Passthrough = false
+		r.RetryWithoutProbe = false
+		r.ForbidReconcile = false
+		r.RequireReconcile = true
+	}
+	return r
+}
+
+// EffectClass returns the action's declared effect class.
+func (a Action) EffectClass() EffectClass { return normalizeEffect(a.Effect) }
+
+// EffectRules returns the kernel rules for the action (see ActionRules).
+func (a Action) EffectRules() EffectRules { return ActionRules(a.EffectClass()) }
+
+// EffectFor resolves the effect class of a target operation: the per-tool
+// override in tool_effects (MCP), else the target-level effect. A target-level
+// read_only is never inherited by an MCP tool (RFC-002 §3.2): a tool is
+// read_only only when tool_effects names it explicitly.
+func (t TargetConfig) EffectFor(tool string) EffectClass {
+	if tool != "" {
+		if v, ok := t.ToolEffects[tool]; ok {
+			return normalizeEffect(v)
+		}
+		if c := normalizeEffect(t.Effect); c != EffectReadOnly {
+			return c
+		}
+		return EffectUnspecified
+	}
+	return normalizeEffect(t.Effect)
+}
+
+// EffectForRequest resolves the effect class of a REST request. A target-level
+// read_only applies only to requests that match a read_only_routes entry
+// (method + segment-aware path prefix); every other mutating request on the
+// target keeps the unspecified (durable, probe-gated) semantics.
+func (t TargetConfig) EffectForRequest(method, cleanPath string) EffectClass {
+	c := normalizeEffect(t.Effect)
+	if c != EffectReadOnly {
+		return c
+	}
+	for _, rt := range t.ReadOnlyRoutes {
+		m, prefix, err := parseReadOnlyRoute(rt)
+		if err == nil && m == strings.ToUpper(method) && pathHasPrefix(cleanPath, prefix) {
+			return EffectReadOnly
+		}
+	}
+	return EffectUnspecified
+}
+
+// DeclaresEffect reports whether the target declares an effect for tool
+// (either via tool_effects or a non-read_only target-level effect).
+func (t TargetConfig) DeclaresEffect(tool string) bool {
+	if _, ok := t.ToolEffects[tool]; ok && tool != "" {
+		return true
+	}
+	c := normalizeEffect(t.Effect)
+	if tool != "" && c == EffectReadOnly {
+		return false
+	}
+	return strings.TrimSpace(t.Effect) != ""
+}
+
+// DedupeRetentionFor returns the declared upstream Idempotency-Key retention
+// for a target operation (per-tool override, else target-level). Zero means
+// undeclared.
+func (t TargetConfig) DedupeRetentionFor(tool string) time.Duration {
+	if tool != "" {
+		if v, ok := t.ToolDedupeRetention[tool]; ok {
+			d, _ := time.ParseDuration(strings.TrimSpace(v))
+			return d
+		}
+	}
+	d, _ := time.ParseDuration(strings.TrimSpace(t.DedupeRetention))
+	return d
+}
+
+// DedupeRetentionDuration returns the action's declared dedupe retention.
+func (a Action) DedupeRetentionDuration() time.Duration {
+	d, _ := time.ParseDuration(strings.TrimSpace(a.DedupeRetention))
+	return d
+}
+
+// IdempotentRetryWindow is how long after a run was created a probe-free
+// same-key retry of an idempotent effect stays safe: half of the target's
+// declared dedupe retention, so the retry always lands well inside the window
+// in which the target still remembers the key (RFC-002 §4.3).
+func IdempotentRetryWindow(retention time.Duration) time.Duration {
+	if retention <= 0 {
+		return 0
+	}
+	return retention / 2
+}
+
+// ProbeFreeRetryAllowed reports whether rules permit re-dispatching an UNCERTAIN
+// run created at createdAt (RFC3339) without an authoritative probe. For an
+// idempotent effect the run must still be inside IdempotentRetryWindow.
+func ProbeFreeRetryAllowed(c EffectClass, rules EffectRules, retention time.Duration, createdAt string, now time.Time) bool {
+	if !rules.RetryWithoutProbe {
+		return false
+	}
+	if c != EffectIdempotent {
+		return true
+	}
+	window := IdempotentRetryWindow(retention)
+	created, err := time.Parse(time.RFC3339Nano, createdAt)
+	if window <= 0 || err != nil {
+		return false
+	}
+	return now.Sub(created) < window
+}
+
+// parseReadOnlyRoute parses "METHOD /path/prefix".
+func parseReadOnlyRoute(s string) (method, prefix string, err error) {
+	fields := strings.Fields(s)
+	if len(fields) != 2 {
+		return "", "", fmt.Errorf("read_only_routes entry %q must be \"METHOD /path\"", s)
+	}
+	method = strings.ToUpper(fields[0])
+	switch method {
+	case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
+	default:
+		return "", "", fmt.Errorf("read_only_routes entry %q: method must be POST, PUT, PATCH, or DELETE (GET/HEAD/OPTIONS already pass through)", s)
+	}
+	prefix = fields[1]
+	if !strings.HasPrefix(prefix, "/") || strings.ContainsAny(prefix, "?#%*") || path.Clean(prefix) != strings.TrimSuffix(prefix, "/") && prefix != "/" {
+		return "", "", fmt.Errorf("read_only_routes entry %q: path must be a clean absolute path without query, fragment, escapes, or wildcards", s)
+	}
+	return method, strings.TrimSuffix(prefix, "/"), nil
+}
+
+// pathHasPrefix is a segment-aware prefix match: "/search" matches "/search"
+// and "/search/x" but never "/searches".
+func pathHasPrefix(p, prefix string) bool {
+	if prefix == "" {
+		return true
+	}
+	return p == prefix || strings.HasPrefix(p, prefix+"/")
+}
+
+func validateActionEffect(name string, act Action, all map[string]Action) error {
+	c, err := ParseEffect(act.Effect)
+	if err != nil {
+		return fmt.Errorf("action %q: %w", name, err)
+	}
+	comp := strings.TrimSpace(act.CompensateAction)
+	if comp != "" {
+		if comp == name {
+			return fmt.Errorf("action %q: compensate_action cannot reference itself", name)
+		}
+		if _, ok := all[comp]; !ok {
+			return fmt.Errorf("action %q: compensate_action %q is not a configured action", name, comp)
+		}
+	}
+	rules := ActionRules(c)
+	hasCheck := act.Reconcile != nil || strings.TrimSpace(act.VerifyCmd) != ""
+	if c == EffectReadOnly {
+		if act.Reconcile == nil {
+			return fmt.Errorf("action %q: effect read_only on a CLI action requires a reconcile driver (Seigo cannot observe that a command is side-effect free)", name)
+		}
+		if comp != "" {
+			return fmt.Errorf("action %q: effect read_only has no external effect to compensate", name)
+		}
+	}
+	if rules.RequireReconcile && !hasCheck {
+		return fmt.Errorf("action %q: effect %s requires a reconcile driver or verify_cmd", name, c)
+	}
+	if rules.RequireCompensation && comp == "" {
+		return fmt.Errorf("action %q: effect %s requires compensate_action", name, c)
+	}
+	if c == EffectPivot && comp != "" {
+		return fmt.Errorf("action %q: effect pivot is irreversible and cannot declare compensate_action", name)
+	}
+	if err := validateRetention(fmt.Sprintf("action %q", name), c, act.DedupeRetention); err != nil {
+		return err
+	}
+	return nil
+}
+
+func validateRetention(where string, c EffectClass, v string) error {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		if c == EffectIdempotent {
+			return fmt.Errorf("%s: effect idempotent requires dedupe_retention (how long the target remembers an Idempotency-Key)", where)
+		}
+		return nil
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil || d <= 0 {
+		return fmt.Errorf("%s: dedupe_retention %q must be a positive duration", where, v)
+	}
+	if c != EffectIdempotent {
+		return fmt.Errorf("%s: dedupe_retention only applies to effect idempotent", where)
+	}
+	return nil
+}
+
+func validateTargetEffect(name string, tgt TargetConfig) error {
+	c, err := ParseEffect(tgt.Effect)
+	if err != nil {
+		return fmt.Errorf("target %q: %w", name, err)
+	}
+	classes := []EffectClass{c}
+	tools := make([]string, 0, len(tgt.ToolEffects))
+	for tool := range tgt.ToolEffects {
+		tools = append(tools, tool)
+	}
+	sort.Strings(tools)
+	for _, tool := range tools {
+		if strings.TrimSpace(tool) == "" {
+			return fmt.Errorf("target %q: tool_effects has an empty tool name", name)
+		}
+		tc, err := ParseEffect(tgt.ToolEffects[tool])
+		if err != nil {
+			return fmt.Errorf("target %q tool %q: %w", name, tool, err)
+		}
+		if tc == EffectUnspecified {
+			return fmt.Errorf("target %q tool %q: tool_effects entries must name an effect class", name, tool)
+		}
+		classes = append(classes, tc)
+	}
+	for _, cl := range classes {
+		if RulesFor(cl).RequireReconcile && tgt.Reconcile == nil {
+			return fmt.Errorf("target %q: effect %s requires a reconcile driver", name, cl)
+		}
+	}
+	if c == EffectReadOnly && len(tgt.ReadOnlyRoutes) == 0 {
+		return fmt.Errorf("target %q: effect read_only requires an explicit read_only_routes allowlist (\"METHOD /path\")", name)
+	}
+	if c != EffectReadOnly && len(tgt.ReadOnlyRoutes) > 0 {
+		return fmt.Errorf("target %q: read_only_routes requires effect read_only", name)
+	}
+	for _, rt := range tgt.ReadOnlyRoutes {
+		if _, _, err := parseReadOnlyRoute(rt); err != nil {
+			return fmt.Errorf("target %q: %w", name, err)
+		}
+	}
+	if err := validateRetention(fmt.Sprintf("target %q", name), c, tgt.DedupeRetention); err != nil {
+		// A target-level retention also serves idempotent tools.
+		if !(c != EffectIdempotent && strings.TrimSpace(tgt.DedupeRetention) != "" && hasToolClass(tgt, EffectIdempotent)) {
+			return err
+		}
+	}
+	for _, tool := range tools {
+		tc, _ := ParseEffect(tgt.ToolEffects[tool])
+		v := tgt.ToolDedupeRetention[tool]
+		if strings.TrimSpace(v) == "" && tc == EffectIdempotent {
+			v = tgt.DedupeRetention
+		}
+		if err := validateRetention(fmt.Sprintf("target %q tool %q", name, tool), tc, v); err != nil {
+			return err
+		}
+	}
+	for tool := range tgt.ToolDedupeRetention {
+		if _, ok := tgt.ToolEffects[tool]; !ok {
+			return fmt.Errorf("target %q: tool_dedupe_retention names %q, which has no tool_effects entry", name, tool)
+		}
+	}
+	return nil
+}
+
+func hasToolClass(tgt TargetConfig, want EffectClass) bool {
+	for _, v := range tgt.ToolEffects {
+		if c, err := ParseEffect(v); err == nil && c == want {
+			return true
+		}
+	}
+	return false
+}

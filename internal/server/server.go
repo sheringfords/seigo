@@ -89,6 +89,10 @@ func New(opts Options) *Server {
 	} else {
 		txCoord, _ = tx.NewCoordinator(opts.Identity, opts.StateDir)
 	}
+	if txCoord != nil && opts.Config != nil {
+		cfg := opts.Config
+		txCoord.SetEffectResolver(func(action string) string { return cfg.Actions[action].Effect })
+	}
 	gk := guard.New(opts.Store, opts.Identity)
 	maxBody := opts.MaxBodyBytes
 	if maxBody <= 0 {
@@ -551,10 +555,15 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	effect := target.EffectForRequest(r.Method, cleanPath)
+	if effect != config.EffectUnspecified {
+		w.Header().Set("X-Seigo-Effect", string(effect))
+	}
+
 	// Read-only HTTP methods pass through directly.
 	switch r.Method {
 	case http.MethodGet, http.MethodHead, http.MethodOptions:
-		s.forwardPassthrough(w, r, upstreamURL, target)
+		s.forwardPassthrough(w, r, upstreamURL, target, nil)
 		return
 	}
 
@@ -566,6 +575,19 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": fmt.Sprintf("read body: %v", err)})
+		return
+	}
+
+	// RFC-002 §3.2: a request matching the target's read_only_routes allowlist
+	// (e.g. POST /search) performs no external write, so it is forwarded without a
+	// durable run. It still crosses the airlock: quarantine and epoch continuity
+	// are enforced exactly as for a write.
+	if config.RulesFor(effect).Passthrough {
+		roAction := "http:" + targetName + ":" + strings.ToLower(r.Method) + ":" + proof.RedactTextSecrets(cleanPath)
+		if _, ok := s.enforceIdentityAndEpochGuards(w, r, principal, target, roAction, cleanPath, effect); !ok {
+			return
+		}
+		s.forwardPassthrough(w, r, upstreamURL, target, bodyBytes)
 		return
 	}
 
@@ -584,7 +606,7 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 	actionName := "http:" + targetName + ":" + strings.ToLower(r.Method) + ":" + proof.RedactTextSecrets(opPath)
 
 	// Enforce Airlock quarantine & Checkpoint Epoch continuity before creating/replaying any run.
-	gc, ok := s.enforceIdentityAndEpochGuards(w, r, principal, target, actionName, opPath)
+	gc, ok := s.enforceIdentityAndEpochGuards(w, r, principal, target, actionName, opPath, effect)
 	if !ok {
 		return
 	}
@@ -670,7 +692,7 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	polRes, err := policy.Evaluate(r.Context(), s.store, policyScope, target.Policy, params, target.RequireApproval)
+	polRes, err := s.evaluateTargetPolicy(r.Context(), policyScope, target, effect, params)
 	if err != nil {
 		if fErr := s.failPolicyRun(r.Context(), run, err.Error()); fErr != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": fmt.Sprintf("persist policy failure: %v", fErr)})
@@ -839,7 +861,23 @@ func (s *Server) handleExistingRESTRun(
 		})
 
 	case engine.StateUncertain:
-		if drv, _ := s.driverForTarget(targetName); drv != nil {
+		uncEffect := effectForRun(target, existing.Inputs)
+		uncRules := config.RulesFor(uncEffect)
+		blockedDetail := existing.ErrorSummary
+		if config.ProbeFreeRetryAllowed(uncEffect, uncRules, retentionForRun(target, existing.Inputs), existing.CreatedAt, time.Now().UTC()) {
+			// RFC-002: read_only / idempotent targets permit one bounded same-key
+			// re-dispatch without a probe (the target dedupes on Idempotency-Key).
+			ev := proof.Event{
+				RunID: existing.ID, ActionName: existing.ActionName, IdempotencyKey: existing.IdempotencyKey,
+				EventType: proof.EventEffectRetryAuthorized, TimestampUTC: nowUTC(), Actor: "seigo",
+				Summary: fmt.Sprintf("Effect class %s permits a bounded same-key re-dispatch of an UNCERTAIN run without a probe (RFC-002)", uncEffect),
+				Details: map[string]any{"effect": string(uncEffect)},
+			}
+			if s.controlledRESTRetry(w, r, existing, target, uncEffect, upstreamURL, bodyBytes, isMCP, ev) {
+				return
+			}
+			blockedDetail = "controlled retry budget exhausted; escalate to human reconciliation"
+		} else if drv, _ := s.driverForTarget(targetName); drv != nil {
 			// H-6: Redact probe reason and evidence URL secrets BEFORE persisting or returning!
 			probeRes := redactProbeResult(drv.Probe(r.Context(), reconcile.ProbeRequest{
 				RunID: existing.ID, ActionName: existing.ActionName,
@@ -878,62 +916,19 @@ func (s *Server) handleExistingRESTRun(
 				return
 
 			case reconcile.VerdictConfirmedAbsent:
-				// Re-enforce persisted Airlock, Epoch, Lease, and Fencing guards (with MinLockTTL) before absent retry!
-				restoredReq := guard.RestoreFromInputs(existing.Inputs, existing.ActionName, existing.ActionName, s.ownerID)
-				restoredReq.MinLockTTL = targetTimeout(target) + 30*time.Second
-				gp := s.guardPolicyForTarget(target)
-				if err := s.guards.CheckIdentityAndEpoch(restoredReq, gp); err != nil {
-					writeGuardError(w, err)
-					return
-				}
-				storedBody := bodyBytes
-				if b, ok := existing.Inputs["_http_body"]; ok {
-					storedBody = []byte(b)
-				}
-				retryParams := policy.ParamsFromJSON(storedBody)
-				retryTok, gErr := s.guards.CheckExecutionAndAcquire(restoredReq, gp, retryParams)
-				if gErr != nil {
-					writeGuardError(w, gErr)
-					return
-				}
-				retryGC := &guardContext{req: restoredReq, fencingTok: retryTok}
-
-				now := nowUTC()
-				leaseTTL := targetTimeout(target) + 30*time.Second
-				leaseExp := time.Now().UTC().Add(leaseTTL).Format(time.RFC3339Nano)
 				probeEv := proof.Event{
 					RunID: existing.ID, ActionName: existing.ActionName, IdempotencyKey: existing.IdempotencyKey,
-					EventType: proof.EventProbeConfirmedAbsent, TimestampUTC: now, Actor: autoActor,
+					EventType: proof.EventProbeConfirmedAbsent, TimestampUTC: nowUTC(), Actor: autoActor,
 					Summary: probeRes.Reason, Details: map[string]any{"driver": probeRes.Driver, "evidence": probeRes.Evidence},
 				}
-				gen, claimed, err := s.store.ClaimAbsentRetryLease(r.Context(), s.identity, existing.ID, s.ownerID, leaseExp, now, 1, probeEv)
-				if err != nil {
-					_ = s.finalizeFencing(retryGC, false, true)
-					writeJSON(w, http.StatusInternalServerError, map[string]any{"error": fmt.Sprintf("claim absent retry: %v", err)})
+				if !uncRules.AllowAbsentRetry {
+					// RFC-002: a pivot (irreversible) effect is never retried automatically.
+					probeEv.Summary = fmt.Sprintf("probe confirmed absent, but effect class %s forbids automatic retry; human reconciliation required: %s", uncEffect, probeRes.Reason)
+					_, _ = s.store.AppendEvent(r.Context(), s.identity, probeEv)
+					blockedDetail = fmt.Sprintf("effect class %s: CONFIRMED_ABSENT requires human reconciliation, never automatic retry", uncEffect)
+				} else if s.controlledRESTRetry(w, r, existing, target, uncEffect, upstreamURL, bodyBytes, isMCP, probeEv) {
 					return
 				}
-				if claimed {
-					existing.State = engine.StateDispatched
-					existing.DispatchOwner = s.ownerID
-					existing.DispatchGeneration = gen
-					existing.LeaseExpiresAt = leaseExp
-					// Dispatch from stored immutable descriptor when present.
-					storedMethod := existing.Inputs["_http_method"]
-					if storedMethod == "" {
-						storedMethod = r.Method
-					}
-					storedURL := existing.Inputs["_http_url"]
-					if storedURL == "" {
-						storedURL = upstreamURL
-					}
-					storedCT := existing.Inputs["_content_type"]
-					if storedCT == "" {
-						storedCT = r.Header.Get("Content-Type")
-					}
-					s.dispatchRESTClaimed(w, r.Context(), existing, target, storedMethod, storedURL, storedCT, storedBody, isMCP, retryGC)
-					return
-				}
-				_ = s.finalizeFencing(retryGC, false, true)
 			}
 		}
 
@@ -949,15 +944,16 @@ func (s *Server) handleExistingRESTRun(
 			"run_id":               existing.ID,
 			"operation_key":        existing.IdempotencyKey,
 			"state":                existing.State,
-			"detail":               existing.ErrorSummary,
+			"detail":               blockedDetail,
 		})
 
 	case engine.StateRetryableConflict:
 		// N-1/M-a: Only explicitly RETRYABLE_CONFLICT runs (which already passed initial creation)
 		// may be reclaimed on retry, AND we re-run FULL policy, circuit breaker, approval, and guards!
+		retryEffect := effectForRun(target, existing.Inputs)
 		restoredReq := guard.RestoreFromInputs(existing.Inputs, existing.ActionName, existing.ActionName, s.ownerID)
 		restoredReq.MinLockTTL = targetTimeout(target) + 30*time.Second
-		gp := s.guardPolicyForTarget(target)
+		gp := s.guardPolicyForTarget(target, retryEffect)
 		if err := s.guards.CheckIdentityAndEpoch(restoredReq, gp); err != nil {
 			writeGuardError(w, err)
 			return
@@ -985,7 +981,7 @@ func (s *Server) handleExistingRESTRun(
 				return
 			}
 		}
-		polRes, polErr := policy.Evaluate(r.Context(), s.store, policyScope, target.Policy, retryParams, target.RequireApproval)
+		polRes, polErr := s.evaluateTargetPolicy(r.Context(), policyScope, target, retryEffect, retryParams)
 		if polErr != nil {
 			if errors.Is(polErr, policy.ErrCircuitBreakerOpen) {
 				writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "circuit_breaker_open", "detail": polRes.Reason, "run_id": existing.ID})
@@ -1045,6 +1041,76 @@ func (s *Server) handleExistingRESTRun(
 			"error": "operation_in_flight", "run_id": existing.ID, "state": existing.State,
 		})
 	}
+}
+
+// controlledRESTRetry re-enforces every persisted guard and claims a single bounded
+// retry (UNCERTAIN -> DISPATCHED with a fresh generation), recording authEv in the
+// same transaction, then dispatches the stored immutable descriptor. It returns
+// true when it has written the HTTP response, false when the retry budget is
+// exhausted (the caller then reports blocked_blind_replay).
+func (s *Server) controlledRESTRetry(
+	w http.ResponseWriter,
+	r *http.Request,
+	existing store.RunRecord,
+	target config.TargetConfig,
+	effect config.EffectClass,
+	upstreamURL string,
+	bodyBytes []byte,
+	isMCP bool,
+	authEv proof.Event,
+) bool {
+	restoredReq := guard.RestoreFromInputs(existing.Inputs, existing.ActionName, existing.ActionName, s.ownerID)
+	restoredReq.MinLockTTL = targetTimeout(target) + 30*time.Second
+	gp := s.guardPolicyForTarget(target, effect)
+	if err := s.guards.CheckIdentityAndEpoch(restoredReq, gp); err != nil {
+		writeGuardError(w, err)
+		return true
+	}
+	storedBody := bodyBytes
+	if b, ok := existing.Inputs["_http_body"]; ok {
+		storedBody = []byte(b)
+	}
+	retryParams := policy.ParamsFromJSON(storedBody)
+	retryTok, gErr := s.guards.CheckExecutionAndAcquire(restoredReq, gp, retryParams)
+	if gErr != nil {
+		writeGuardError(w, gErr)
+		return true
+	}
+	retryGC := &guardContext{req: restoredReq, fencingTok: retryTok, effect: effect}
+
+	now := nowUTC()
+	authEv.TimestampUTC = now
+	leaseTTL := targetTimeout(target) + 30*time.Second
+	leaseExp := time.Now().UTC().Add(leaseTTL).Format(time.RFC3339Nano)
+	gen, claimed, err := s.store.ClaimAbsentRetryLease(r.Context(), s.identity, existing.ID, s.ownerID, leaseExp, now, 1, authEv)
+	if err != nil {
+		_ = s.finalizeFencing(retryGC, false, true)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": fmt.Sprintf("claim controlled retry: %v", err)})
+		return true
+	}
+	if !claimed {
+		_ = s.finalizeFencing(retryGC, false, true)
+		return false
+	}
+	existing.State = engine.StateDispatched
+	existing.DispatchOwner = s.ownerID
+	existing.DispatchGeneration = gen
+	existing.LeaseExpiresAt = leaseExp
+	// Dispatch from stored immutable descriptor when present.
+	storedMethod := existing.Inputs["_http_method"]
+	if storedMethod == "" {
+		storedMethod = r.Method
+	}
+	storedURL := existing.Inputs["_http_url"]
+	if storedURL == "" {
+		storedURL = upstreamURL
+	}
+	storedCT := existing.Inputs["_content_type"]
+	if storedCT == "" {
+		storedCT = r.Header.Get("Content-Type")
+	}
+	s.dispatchRESTClaimed(w, r.Context(), existing, target, storedMethod, storedURL, storedCT, storedBody, isMCP, retryGC)
+	return true
 }
 
 func (s *Server) dispatchRESTClaimed(
@@ -1270,7 +1336,7 @@ func (s *Server) dispatchApprovedProxyRun(ctx context.Context, run store.RunReco
 	// C2: Re-enforce persisted Airlock, Epoch, Lease, and Fencing guards at approval dispatch time!
 	restoredReq := guard.RestoreFromInputs(run.Inputs, run.ActionName, run.ActionName, s.ownerID)
 	restoredReq.MinLockTTL = targetTimeout(target) + 30*time.Second
-	gp := s.guardPolicyForTarget(target)
+	gp := s.guardPolicyForTarget(target, effectForRun(target, run.Inputs))
 	if err := s.guards.CheckIdentityAndEpoch(restoredReq, gp); err != nil {
 		code := http.StatusForbidden
 		if errors.Is(err, guard.ErrEpochRejected) {
@@ -1383,9 +1449,22 @@ func (s *Server) handleHTTPMCPProxy(w http.ResponseWriter, r *http.Request) {
 	}
 
 	actionName := "mcp-http:" + targetName + ":" + params.Name
+	effect := target.EffectFor(params.Name)
+	if effect != config.EffectUnspecified {
+		w.Header().Set("X-Seigo-Effect", string(effect))
+	}
+	// RFC-002: tools explicitly declared read_only perform no external write;
+	// forward without a durable run, but still through the airlock.
+	if config.RulesFor(effect).Passthrough {
+		if _, ok := s.enforceIdentityAndEpochGuards(w, r, principal, target, actionName, params.Name, effect); !ok {
+			return
+		}
+		s.forwardRawPOST(w, r.Context(), target.BaseURL, target, rawBody, "")
+		return
+	}
 
 	// Enforce Airlock quarantine & Checkpoint Epoch continuity before creating/replaying any MCP run.
-	gc, ok := s.enforceIdentityAndEpochGuards(w, r, principal, target, actionName, params.Name)
+	gc, ok := s.enforceIdentityAndEpochGuards(w, r, principal, target, actionName, params.Name, effect)
 	if !ok {
 		return
 	}
@@ -1450,7 +1529,7 @@ func (s *Server) handleHTTPMCPProxy(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	polRes, err := policy.Evaluate(r.Context(), s.store, policyScope, target.Policy, argParams, target.RequireApproval)
+	polRes, err := s.evaluateTargetPolicy(r.Context(), policyScope, target, effect, argParams)
 	if err != nil {
 		if fErr := s.failPolicyRun(r.Context(), run, err.Error()); fErr != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": fmt.Sprintf("persist policy failure: %v", fErr)})
@@ -1630,13 +1709,22 @@ func (s *Server) driverForTarget(targetName string) (reconcile.Driver, error) {
 	return nil, nil
 }
 
-func (s *Server) forwardPassthrough(w http.ResponseWriter, r *http.Request, upstreamURL string, target config.TargetConfig) {
+func (s *Server) forwardPassthrough(w http.ResponseWriter, r *http.Request, upstreamURL string, target config.TargetConfig, body []byte) {
 	reqCtx, cancel := context.WithTimeout(r.Context(), targetTimeout(target))
 	defer cancel()
-	req, err := http.NewRequestWithContext(reqCtx, r.Method, upstreamURL, nil)
+	var bodyReader io.Reader
+	if body != nil {
+		bodyReader = bytes.NewReader(body)
+	}
+	req, err := http.NewRequestWithContext(reqCtx, r.Method, upstreamURL, bodyReader)
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
 		return
+	}
+	if body != nil {
+		if ct := r.Header.Get("Content-Type"); ct != "" {
+			req.Header.Set("Content-Type", ct)
+		}
 	}
 	for k, v := range target.Headers {
 		req.Header.Set(k, v)
