@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/engine"
@@ -115,6 +116,11 @@ func TestAutoReconcileCommittedOnRetryHTTPDriver(t *testing.T) {
 	if res1.Run.State != engine.StateUncertain {
 		t.Fatalf("expected UNCERTAIN, got %s", res1.Run.State)
 	}
+	// Advance past delivery quiescence window before probing for absent-retry.
+	res1.Run.UpdatedAt = time.Now().UTC().Add(-2 * time.Minute).Format(time.RFC3339Nano)
+	if err := eng.Store.UpdateRun(ctx, res1.Run); err != nil {
+		t.Fatalf("backdate run for quiescence: %v", err)
+	}
 
 	// 2. Retry automatically probes HTTP driver -> CONFIRMED_COMMITTED -> RECONCILED without re-posting.
 	res2, err := eng.Run(ctx, engine.RunRequest{
@@ -198,6 +204,11 @@ exit 0
 	}
 	if res1.Run.State != engine.StateUncertain {
 		t.Fatalf("expected UNCERTAIN, got %s", res1.Run.State)
+	}
+	// Advance past delivery quiescence window before probing for absent-retry.
+	res1.Run.UpdatedAt = time.Now().UTC().Add(-2 * time.Minute).Format(time.RFC3339Nano)
+	if err := eng.Store.UpdateRun(ctx, res1.Run); err != nil {
+		t.Fatalf("backdate run for quiescence: %v", err)
 	}
 
 	// 2. Retry probes SQLite -> CONFIRMED_ABSENT -> records probe_confirmed_absent -> single controlled retry succeeds!

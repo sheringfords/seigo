@@ -902,6 +902,16 @@ func runMCPProxySchedule(
 			rep.SilentFalseSuccess++
 			return
 		}
+		// Advance past delivery quiescence window before restarted worker probes for absent-retry.
+		if runs, lErr := st.ListRuns(ctx, 20); lErr == nil {
+			past := time.Now().UTC().Add(-2 * time.Minute).Format(time.RFC3339Nano)
+			for _, r := range runs {
+				if r.State == engine.StateUncertain {
+					r.UpdatedAt = past
+					_ = st.UpdateRun(ctx, r)
+				}
+			}
+		}
 		// Restart proxy WITH HTTP driver -> probe sees 404 (CONFIRMED_ABSENT) -> single controlled retry succeeds!
 		p2, _ := proxy.New(proxy.Options{
 			Scope: "sim-mcp", Store: st, Identity: id, WorkDir: workDir, CallTimeout: 500 * time.Millisecond,

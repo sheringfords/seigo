@@ -679,6 +679,21 @@ func (e *Engine) handleUncertainWithDriver(
 				ProbeResult:        &probeRes,
 			}, fmt.Errorf("%w: run %s (effect class %s: CONFIRMED_ABSENT requires human reconciliation, never automatic retry)", ErrBlindReplayBlocked, existing.ID, class)
 		}
+		// RFC-001/SeigoKernel.tla quiescence gate: refuse absence-based retry while
+		// the original effect could still be queued in flight unless idempotent within retention.
+		actTimeout, _ := act.TimeoutDuration()
+		if ok, qReason := config.AbsentRetryQuiescenceCheck(act.EffectClass(), existing.UpdatedAt, time.Now().UTC(), actTimeout, config.DefaultQuiescenceGrace, act.DedupeRetentionDuration()); !ok {
+			probeEv.Summary = fmt.Sprintf("Authoritative %s probe confirmed write absent, but automatic retry refused (%s): %s", probeRes.Driver, qReason, probeRes.Reason)
+			if _, err := e.Store.AppendEvent(ctx, e.Identity, probeEv); err != nil {
+				return nil, fmt.Errorf("record probe_confirmed_absent event: %w", err)
+			}
+			return &RunResult{
+				Run:                existing,
+				Deduplicated:       true,
+				BlockedBlindReplay: true,
+				ProbeResult:        &probeRes,
+			}, fmt.Errorf("%w: run %s (%s)", ErrBlindReplayBlocked, existing.ID, qReason)
+		}
 		return e.controlledRetry(ctx, existing, act, renderedCmd, renderedVerify, actor, probeEv, &probeRes)
 
 	default:

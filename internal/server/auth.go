@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"path"
+	"regexp"
 	"strings"
 	"time"
 
@@ -118,17 +119,28 @@ func resolveSafeUpstreamURL(baseRaw, remainderPath, rawQuery string) (fullURL st
 	if strings.Contains(remainderPath, "://") || strings.HasPrefix(remainderPath, "//") {
 		return "", "", "", errors.New("path smuggling rejected")
 	}
+	if strings.Contains(remainderPath, "{{") || strings.Contains(remainderPath, "}}") {
+		return "", "", "", errors.New("caller path may not contain template delimiters")
+	}
 	// Clean the relative path and ensure no leading ".." escapes the base path.
 	cleaned := path.Clean("/" + remainderPath)
 	if cleaned == "/" && remainderPath == "" {
 		cleaned = ""
 	}
+	// Preserve operator-configured {{secret.<name>}} placeholders in base.Path
+	// without percent-encoding them so broker.ExpandURL can resolve them at dispatch.
+	var placeholders []string
+	maskedBasePath := secretPlaceholderRe.ReplaceAllStringFunc(base.Path, func(m string) string {
+		idx := len(placeholders)
+		placeholders = append(placeholders, m)
+		return fmt.Sprintf("__SEIGO_SEC_%d__", idx)
+	})
 	u := *base
-	basePath := strings.TrimRight(base.Path, "/")
+	basePath := strings.TrimRight(maskedBasePath, "/")
 	if cleaned != "" {
 		u.Path = basePath + cleaned
 	} else {
-		u.Path = base.Path
+		u.Path = maskedBasePath
 	}
 	if rawQuery != "" {
 		q, qErr := url.ParseQuery(rawQuery)
@@ -141,8 +153,14 @@ func resolveSafeUpstreamURL(baseRaw, remainderPath, rawQuery string) (fullURL st
 	if u.Scheme != base.Scheme || u.Host != base.Host {
 		return "", "", "", errors.New("resolved URL escaped target host or scheme")
 	}
-	return u.String(), cleaned, canonicalQuery, nil
+	resolvedStr := u.String()
+	for i, ph := range placeholders {
+		resolvedStr = strings.ReplaceAll(resolvedStr, fmt.Sprintf("__SEIGO_SEC_%d__", i), ph)
+	}
+	return resolvedStr, cleaned, canonicalQuery, nil
 }
+
+var secretPlaceholderRe = regexp.MustCompile(`\{\{secret\.[A-Za-z0-9_.-]+\}\}`)
 
 func targetTimeout(t config.TargetConfig) time.Duration {
 	if s := strings.TrimSpace(t.Timeout); s != "" {

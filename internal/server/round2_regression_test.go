@@ -25,6 +25,7 @@ import (
 	"github.com/sheringfords/seigo/internal/guard"
 	"github.com/sheringfords/seigo/internal/lease"
 	"github.com/sheringfords/seigo/internal/proof"
+	"github.com/sheringfords/seigo/internal/protocol"
 	"github.com/sheringfords/seigo/internal/proxy"
 	"github.com/sheringfords/seigo/internal/store"
 	"github.com/sheringfords/seigo/internal/tx"
@@ -210,8 +211,10 @@ func TestRound2_C2_QuarantineSpoofing_ApprovalFencing_MandatoryGuards(t *testing
 	if appOK.StatusCode != http.StatusOK || upstreamCalls.Load() != 2 {
 		t.Fatalf("approval after lock release failed: status=%d upstream=%d", appOK.StatusCode, upstreamCalls.Load())
 	}
-	if ft, _ := lastFenceHeader.Load().(string); !strings.HasPrefix(ft, "acct:42:") {
-		t.Fatalf("expected X-Seigo-Fence-Token header starting with acct:42:, got %q", ft)
+	ft, _ := lastFenceHeader.Load().(string)
+	parsedFT, ftErr := protocol.ParseFenceToken(ft)
+	if ftErr != nil || parsedFT.ResourceKey != "acct:42" {
+		t.Fatalf("expected RFC-006 X-Seigo-Fence-Token for acct:42, got %q (err=%v)", ft, ftErr)
 	}
 
 	// 4. Mandatory guards on target `strict` fail closed when headers are omitted.

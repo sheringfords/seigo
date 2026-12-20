@@ -1,9 +1,13 @@
 package main
 
 import (
+	"bufio"
+	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
+	"net/http"
 	"os"
 	"strings"
 
@@ -19,6 +23,7 @@ func cmdConnect(args []string) int {
 	serverName := fs.String("server-name", "", "MCP server name in harness config (defaults to seigo-<target>)")
 	agentID := fs.String("agent-id", "", "optional X-Seigo-Agent-Id header value")
 	allowHTTP := fs.Bool("allow-insecure-http", false, "allow plain http:// for non-loopback servers")
+	stdioMode := fs.Bool("stdio", false, "run live stdio JSON-RPC bridge to <server>/mcp/<target> using token from --token-env")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -26,7 +31,7 @@ func cmdConnect(args []string) int {
 		fmt.Fprintln(os.Stderr, "error: --target is required")
 		return 2
 	}
-	rendered, err := protocol.Render(protocol.ConnectConfig{
+	cfg := protocol.ConnectConfig{
 		Harness:           strings.TrimSpace(*harness),
 		ServerURL:         strings.TrimSpace(*serverURL),
 		Target:            strings.TrimSpace(*target),
@@ -34,7 +39,45 @@ func cmdConnect(args []string) int {
 		ServerName:        strings.TrimSpace(*serverName),
 		AgentID:           strings.TrimSpace(*agentID),
 		AllowInsecureHTTP: *allowHTTP,
-	})
+	}
+	if *stdioMode {
+		envName := cfg.TokenEnvVar
+		if envName == "" {
+			envName = protocol.DefaultTokenEnvVar
+		}
+		cfg.Token = strings.TrimSpace(os.Getenv(envName))
+		client, err := protocol.NewConnectClient(cfg, nil)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			return 1
+		}
+		scanner := bufio.NewScanner(os.Stdin)
+		scanner.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
+		sessionHdrs := make(http.Header)
+		for scanner.Scan() {
+			line := strings.TrimSpace(scanner.Text())
+			if line == "" {
+				continue
+			}
+			resp, err := client.Send(context.Background(), []byte(line), sessionHdrs)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "bridge error: %v\n", err)
+				continue
+			}
+			protocol.CopyMCPHeaders(sessionHdrs, resp.Header)
+			body, _ := io.ReadAll(io.LimitReader(resp.Body, 8*1024*1024))
+			_ = resp.Body.Close()
+			if len(body) > 0 {
+				fmt.Println(strings.TrimSpace(string(body)))
+			}
+		}
+		if err := scanner.Err(); err != nil {
+			fmt.Fprintf(os.Stderr, "stdin error: %v\n", err)
+			return 1
+		}
+		return 0
+	}
+	rendered, err := protocol.Render(cfg)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		return 1

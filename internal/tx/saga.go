@@ -312,9 +312,20 @@ func (c *Coordinator) AddStep(txID string, step Step) error {
 	c.mu.Lock()
 	resolver := c.effectOf
 	c.mu.Unlock()
-	step.Effect = strings.ToLower(strings.TrimSpace(step.Effect))
-	if step.Effect == "" && resolver != nil {
-		step.Effect = strings.ToLower(strings.TrimSpace(resolver(step.Action)))
+	callerEffect := strings.ToLower(strings.TrimSpace(step.Effect))
+	if resolver != nil {
+		configuredEffect := strings.ToLower(strings.TrimSpace(resolver(step.Action)))
+		if configuredEffect != "" {
+			if callerEffect != "" && callerEffect != configuredEffect {
+				return fmt.Errorf("%w: step %q caller effect %q conflicts with configured effect %q for action %q",
+					ErrPivotOrdering, step.ID, callerEffect, configuredEffect, step.Action)
+			}
+			step.Effect = configuredEffect
+		} else {
+			step.Effect = callerEffect
+		}
+	} else {
+		step.Effect = callerEffect
 	}
 	if step.Effect == effectPivot && strings.TrimSpace(step.CompensateAction) != "" {
 		return fmt.Errorf("%w: pivot step %q is irreversible and cannot declare compensate_action", ErrPivotOrdering, step.ID)
