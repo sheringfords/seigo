@@ -6,12 +6,15 @@
 package protocol
 
 import (
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/sheringfords/seigo/internal/ifc"
 )
@@ -42,8 +45,12 @@ const (
 	HeaderLockTTLMs       = "X-Seigo-Lock-TTL-Ms"      // requested lock TTL in milliseconds
 	HeaderTaintLabels     = "X-Seigo-Taint-Labels"     // RFC-004 IFC labels (comma-separated)
 
+	// HeaderForkToken carries a server-issued, MAC-authenticated fork token
+	// (see IssueForkToken); clients never mint one.
+	HeaderForkToken = "X-Seigo-Fork-Token"
+
 	// Seigo -> upstream target.
-	HeaderFenceToken = "X-Seigo-Fence-Token" // "<resource>:<epoch>:<version>"
+	HeaderFenceToken = "X-Seigo-Fence-Token" // structured "ft1.<b64url resource>.<epoch>.<version>"
 
 	// Response (Seigo -> harness).
 	HeaderRunID        = "X-Seigo-Run-Id"
@@ -51,7 +58,26 @@ const (
 	HeaderFenceWarning = "X-Seigo-Fence-Warning"
 	HeaderDeduplicated = "X-Seigo-Deduplicated"
 	HeaderReconciled   = "X-Seigo-Reconciled"
+
+	// MCP Streamable-HTTP transport headers that proxies and shims must
+	// preserve end to end.
+	HeaderMCPSessionID       = "Mcp-Session-Id"
+	HeaderMCPProtocolVersion = "MCP-Protocol-Version"
+	HeaderLastEventID        = "Last-Event-ID"
 )
+
+// MCPTransportHeaders lists the MCP Streamable-HTTP headers to preserve.
+var MCPTransportHeaders = []string{HeaderMCPSessionID, HeaderMCPProtocolVersion, HeaderLastEventID}
+
+// CopyMCPHeaders copies the MCP transport headers (and only those) from src
+// to dst, replacing any existing values.
+func CopyMCPHeaders(dst, src http.Header) {
+	for _, h := range MCPTransportHeaders {
+		if vs := src.Values(h); len(vs) > 0 {
+			dst[http.CanonicalHeaderKey(h)] = slices.Clone(vs)
+		}
+	}
+}
 
 // MaxHeaderValueLen bounds every Seigo header value.
 const MaxHeaderValueLen = 1024
@@ -71,15 +97,52 @@ type FenceToken struct {
 	Version     uint64
 }
 
-// String renders "<resource>:<epoch>:<version>".
+// fenceV1Prefix marks the structured fence-token encoding.
+const fenceV1Prefix = "ft1."
+
+// String renders the structured v1 form
+// "ft1.<base64url(resource)>.<epoch>.<version>". The resource key is
+// base64url-encoded (alphabet without '.'), so no agent-chosen resource
+// string can be confused with the numeric fields.
 func (f FenceToken) String() string {
+	return fmt.Sprintf("%s%s.%d.%d", fenceV1Prefix, base64.RawURLEncoding.EncodeToString([]byte(f.ResourceKey)), f.Epoch, f.Version)
+}
+
+// LegacyString renders the pre-v1 "<resource>:<epoch>:<version>" form sent
+// by older servers.
+func (f FenceToken) LegacyString() string {
 	return fmt.Sprintf("%s:%d:%d", f.ResourceKey, f.Epoch, f.Version)
 }
 
-// ParseFenceToken parses the String form. The resource key may itself
-// contain ':'; epoch and version are taken from the right.
+func parseCanonicalUint(s string) (uint64, error) {
+	v, err := strconv.ParseUint(s, 10, 64)
+	if err != nil || strconv.FormatUint(v, 10) != s {
+		return 0, fmt.Errorf("%q is not a canonical unsigned integer", s)
+	}
+	return v, nil
+}
+
+// ParseFenceToken parses the structured v1 form, and (for compatibility
+// with pre-v1 servers) the legacy colon form, whose numeric fields are taken
+// from the right.
 func ParseFenceToken(s string) (FenceToken, error) {
 	s = strings.TrimSpace(s)
+	if rest, ok := strings.CutPrefix(s, fenceV1Prefix); ok {
+		parts := strings.Split(rest, ".")
+		if len(parts) != 3 {
+			return FenceToken{}, fmt.Errorf("%w: fence token must have 3 fields", ErrInvalidHeader)
+		}
+		res, err := base64.RawURLEncoding.Strict().DecodeString(parts[0])
+		if err != nil || len(res) == 0 || !utf8.Valid(res) {
+			return FenceToken{}, fmt.Errorf("%w: fence token resource is not canonical base64url", ErrInvalidHeader)
+		}
+		epoch, err1 := parseCanonicalUint(parts[1])
+		ver, err2 := parseCanonicalUint(parts[2])
+		if err1 != nil || err2 != nil {
+			return FenceToken{}, fmt.Errorf("%w: fence token epoch/version", ErrInvalidHeader)
+		}
+		return FenceToken{ResourceKey: string(res), Epoch: epoch, Version: ver}, nil
+	}
 	j := strings.LastIndexByte(s, ':')
 	if j <= 0 {
 		return FenceToken{}, fmt.Errorf("%w: fence token %q", ErrInvalidHeader, s)
@@ -88,8 +151,8 @@ func ParseFenceToken(s string) (FenceToken, error) {
 	if i <= 0 {
 		return FenceToken{}, fmt.Errorf("%w: fence token %q", ErrInvalidHeader, s)
 	}
-	epoch, err1 := strconv.ParseUint(s[i+1:j], 10, 64)
-	ver, err2 := strconv.ParseUint(s[j+1:], 10, 64)
+	epoch, err1 := parseCanonicalUint(s[i+1 : j])
+	ver, err2 := parseCanonicalUint(s[j+1:])
 	if err1 != nil || err2 != nil {
 		return FenceToken{}, fmt.Errorf("%w: fence token %q has non-numeric epoch/version", ErrInvalidHeader, s)
 	}
@@ -113,6 +176,8 @@ type RequestHeaders struct {
 	LockTTL         time.Duration
 	TaintLabels     ifc.LabelSet
 	FenceToken      *FenceToken
+	// ForkToken is an opaque server-issued token (see VerifyForkToken).
+	ForkToken string
 }
 
 // ResponseHeaders are the headers Seigo returns for an effect request.
@@ -171,6 +236,7 @@ func (r RequestHeaders) Validate() error {
 		HeaderKey: r.IdempotencyKey, HeaderAgentID: r.AgentID, HeaderParentRunID: r.ParentRunID,
 		HeaderTxID: r.TxID, HeaderSessionID: r.SessionID, HeaderBranchID: r.BranchID,
 		HeaderApprovalID: r.ApprovalID, HeaderLease: r.Lease, HeaderResourceKey: r.ResourceKey,
+		HeaderForkToken: r.ForkToken,
 	}
 	for name, v := range strs {
 		if err := checkValue(name, v); err != nil {
@@ -230,10 +296,18 @@ func (r RequestHeaders) Apply(h http.Header) error {
 	if r.FenceToken != nil {
 		h.Set(HeaderFenceToken, r.FenceToken.String())
 	}
+	setIf(h, HeaderForkToken, r.ForkToken)
 	return nil
 }
 
-// ParseRequestHeaders strictly decodes request headers: repeated headers,
+// ParseRequestHeaders strictly decodes request headers. Key precedence:
+// X-Seigo-Key and Idempotency-Key are aliases for the same explicit key; if
+// both are present they must be byte-identical, otherwise the request is
+// rejected (never "first wins" or "last wins"). The explicit key is then
+// namespaced by (principal, target) via CanonicalKey before use, and the
+// downstream Idempotency-Key is derived from it (DownstreamIdempotencyKey).
+//
+// Rejected: repeated headers,
 // control bytes, malformed numbers, an epoch-less session, conflicting
 // idempotency keys and foreign protocol versions are all rejected.
 func ParseRequestHeaders(h http.Header) (RequestHeaders, error) {
@@ -256,6 +330,7 @@ func ParseRequestHeaders(h http.Header) (RequestHeaders, error) {
 		{HeaderEpoch, &epoch}, {HeaderBranchID, &r.BranchID}, {HeaderApprovalID, &r.ApprovalID},
 		{HeaderLease, &r.Lease}, {HeaderResourceKey, &r.ResourceKey}, {HeaderExpectedVersion, &expected},
 		{HeaderLockTTLMs, &ttl}, {HeaderTaintLabels, &taint}, {HeaderFenceToken, &fence},
+		{HeaderForkToken, &r.ForkToken},
 	} {
 		if err := get(f.name, f.dst); err != nil {
 			return RequestHeaders{}, err

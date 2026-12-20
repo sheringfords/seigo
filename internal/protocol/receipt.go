@@ -49,7 +49,36 @@ func (c EffectClass) Valid() bool {
 	return false
 }
 
+// Receipt finality markers.
+const (
+	FinalityTerminal    = "terminal"
+	FinalityNonTerminal = "non_terminal"
+)
+
+// IsTerminalState reports whether a run state is final. Anything else —
+// including UNCERTAIN, DISPATCHED, AWAITING_APPROVAL and unknown states — is
+// non-terminal: a receipt for it records progress, not an outcome.
+func IsTerminalState(state string) bool {
+	switch state {
+	case "VERIFIED", "REPORTED_SUCCESS", "FAILED", "RECONCILED":
+		return true
+	}
+	return false
+}
+
+func finalityOf(state string) string {
+	if IsTerminalState(state) {
+		return FinalityTerminal
+	}
+	return FinalityNonTerminal
+}
+
 var (
+	// ErrNoTrustAnchor is returned when verification is attempted without a
+	// pinned trust anchor.
+	ErrNoTrustAnchor = errors.New("protocol: no pinned trust anchor (trusted key) supplied")
+	// ErrNonTerminalReceipt is returned when a terminal receipt is required.
+	ErrNonTerminalReceipt = errors.New("protocol: receipt is for a non-terminal run")
 	// ErrInvalidReceipt is returned for malformed receipts or export inputs.
 	ErrInvalidReceipt = errors.New("protocol: invalid execution receipt")
 	// ErrReceiptVerification is returned when a receipt fails verification.
@@ -78,6 +107,7 @@ type ExecutionReceiptBundle struct {
 	Protocol       string           `json:"protocol"`
 	GeneratedAt    string           `json:"generated_at"`
 	Run            proof.RunSummary `json:"run"`
+	Finality       string           `json:"finality"`
 	Context        ReceiptContext   `json:"context"`
 	DescriptorHash string           `json:"descriptor_hash"`
 	EffectClass    EffectClass      `json:"effect_class"`
@@ -113,11 +143,12 @@ type ReceiptInput struct {
 	OmitPublicKey bool
 }
 
-// DescriptorHash returns the hex SHA-256 of the canonical JSON of desc.
+// DescriptorHash returns the hex SHA-256 of the RFC 8785 (JCS) form of desc,
+// so equivalent descriptors (key order, 1 vs 1.0, escapes) hash identically.
 func DescriptorHash(desc any) (string, error) {
-	canon, err := proof.CanonicalJSON(desc)
+	canon, err := JCSValue(desc)
 	if err != nil {
-		return "", fmt.Errorf("%w: descriptor is not canonical JSON: %v", ErrInvalidReceipt, err)
+		return "", fmt.Errorf("%w: descriptor: %v", ErrInvalidReceipt, err)
 	}
 	sum := sha256.Sum256(canon)
 	return hex.EncodeToString(sum[:]), nil
@@ -251,6 +282,7 @@ func ExportReceipt(id *proof.Identity, in ReceiptInput) (*ExecutionReceiptBundle
 		Protocol:       ProtocolVersion,
 		GeneratedAt:    gen.UTC().Format(TimeFormat),
 		Run:            in.Run,
+		Finality:       finalityOf(in.Run.State),
 		Context:        in.Context,
 		DescriptorHash: dh,
 		EffectClass:    class,
@@ -321,9 +353,36 @@ func ParseReceipt(data []byte) (*ExecutionReceiptBundle, error) {
 	return &r, nil
 }
 
+// ParseTrustedKeys builds a trust-anchor map from PEM-encoded Ed25519 public
+// keys (for example the values of repeated --trusted-key flags).
+func ParseTrustedKeys(pems ...string) (map[string]ed25519.PublicKey, error) {
+	if len(pems) == 0 {
+		return nil, ErrNoTrustAnchor
+	}
+	out := make(map[string]ed25519.PublicKey, len(pems))
+	for i, p := range pems {
+		pub, err := proof.ParsePublicKeyPEM(p)
+		if err != nil {
+			return nil, fmt.Errorf("trusted key %d: %w", i, err)
+		}
+		out[proof.KeyIDFor(pub)] = pub
+	}
+	return out, nil
+}
+
+// VerifyOptions configures VerifyReceipt.
+type VerifyOptions struct {
+	// TrustedKeys are the pinned trust anchors (required; the receipt's
+	// embedded key is never trusted).
+	TrustedKeys map[string]ed25519.PublicKey
+	// RequireTerminal rejects receipts for non-terminal runs.
+	RequireTerminal bool
+}
+
 // ReceiptVerification summarizes a successful verification.
 type ReceiptVerification struct {
 	Valid          bool
+	Terminal       bool
 	RunID          string
 	ActionName     string
 	State          string
@@ -348,11 +407,19 @@ func verr(format string, args ...any) error {
 // count, per-event run binding, canonical signatures, hash chain, every event
 // signature against trusted keys, and root hash.
 func VerifyReceiptWithKeys(r *ExecutionReceiptBundle, trustedKeys map[string]ed25519.PublicKey) (*ReceiptVerification, error) {
+	return VerifyReceipt(r, VerifyOptions{TrustedKeys: trustedKeys})
+}
+
+// VerifyReceipt is VerifyReceiptWithKeys with options. The signed digest
+// covers the chain head (root_hash), event_count and finality, so none can
+// be altered without invalidating the signature.
+func VerifyReceipt(r *ExecutionReceiptBundle, opts VerifyOptions) (*ReceiptVerification, error) {
+	trustedKeys := opts.TrustedKeys
 	if r == nil {
 		return nil, verr("nil receipt")
 	}
 	if len(trustedKeys) == 0 {
-		return nil, verr("trustedKeys must be non-empty")
+		return nil, fmt.Errorf("%w: %w", ErrReceiptVerification, ErrNoTrustAnchor)
 	}
 	for kid, pub := range trustedKeys {
 		if len(pub) != ed25519.PublicKeySize || proof.KeyIDFor(pub) != kid {
@@ -376,6 +443,9 @@ func VerifyReceiptWithKeys(r *ExecutionReceiptBundle, trustedKeys map[string]ed2
 	}
 	if strings.TrimSpace(r.Run.RunID) == "" {
 		return nil, verr("run.run_id is empty")
+	}
+	if r.Finality != finalityOf(r.Run.State) {
+		return nil, verr("finality %q does not match run state %q", r.Finality, r.Run.State)
 	}
 	pub, ok := trustedKeys[r.KeyID]
 	if !ok {
@@ -411,8 +481,13 @@ func VerifyReceiptWithKeys(r *ExecutionReceiptBundle, trustedKeys map[string]ed2
 	if root != r.RootHash {
 		return nil, verr("root_hash mismatch")
 	}
+	terminal := r.Finality == FinalityTerminal
+	if opts.RequireTerminal && !terminal {
+		return nil, fmt.Errorf("%w: %w (state %s)", ErrReceiptVerification, ErrNonTerminalReceipt, r.Run.State)
+	}
 	return &ReceiptVerification{
 		Valid:          true,
+		Terminal:       terminal,
 		RunID:          r.Run.RunID,
 		ActionName:     r.Run.ActionName,
 		State:          r.Run.State,

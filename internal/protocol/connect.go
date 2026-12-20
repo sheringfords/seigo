@@ -44,8 +44,9 @@ type ConnectConfig struct {
 	Harness   string
 	ServerURL string
 	Target    string
-	// Token is a literal bearer token to embed. When empty, the rendered
-	// config references TokenEnvVar instead so no secret is written to disk.
+	// Token is a bearer token. It is validated and used by ConnectClient,
+	// but Render never prints it: rendered configs always reference
+	// TokenEnvVar, so no secret reaches stdout, shell history or disk.
 	Token string
 	// TokenEnvVar defaults to DefaultTokenEnvVar.
 	TokenEnvVar string
@@ -134,14 +135,10 @@ func (c ConnectConfig) Endpoint() (string, error) {
 // header is one rendered HTTP header.
 type header struct{ name, value string }
 
-// headers returns the static headers; tokenRef is substituted for the token
-// when no literal token is configured.
+// headers returns the static headers with tokenRef (an environment-variable
+// reference in the harness's syntax) in place of the token.
 func (c ConnectConfig) headers(tokenRef string) []header {
-	tok := c.Token
-	if tok == "" {
-		tok = tokenRef
-	}
-	hs := []header{{"Authorization", "Bearer " + tok}, {HeaderProtocol, ProtocolVersion}}
+	hs := []header{{"Authorization", "Bearer " + tokenRef}, {HeaderProtocol, ProtocolVersion}}
 	if c.AgentID != "" {
 		hs = append(hs, header{HeaderAgentID, c.AgentID})
 	}
@@ -197,9 +194,9 @@ func Render(c ConnectConfig) (string, error) {
 		parts := []string{"claude", "mcp", "add", "--transport", "http", c.ServerName, shellSingle(endpoint)}
 		for _, h := range c.headers("${" + c.TokenEnvVar + "}") {
 			line := h.name + ": " + h.value
-			if c.Token == "" && h.name == "Authorization" {
-				// Double quotes so the shell expands the env reference;
-				// every other byte is from a quote-free validated alphabet.
+			if h.name == "Authorization" {
+				// Double quotes so the shell expands the env reference; every
+				// byte is from a quote-free validated alphabet.
 				parts = append(parts, "--header", `"`+line+`"`)
 				continue
 			}
@@ -211,12 +208,10 @@ func Render(c ConnectConfig) (string, error) {
 		var sb strings.Builder
 		fmt.Fprintf(&sb, "[mcp_servers.%s]\n", c.ServerName)
 		fmt.Fprintf(&sb, "url = %s\n", tomlString(endpoint))
-		if c.Token == "" {
-			fmt.Fprintf(&sb, "bearer_token_env_var = %s\n", tomlString(c.TokenEnvVar))
-		}
+		fmt.Fprintf(&sb, "bearer_token_env_var = %s\n", tomlString(c.TokenEnvVar))
 		var kv []string
 		for _, h := range c.headers("") {
-			if h.name == "Authorization" && c.Token == "" {
+			if h.name == "Authorization" {
 				continue
 			}
 			kv = append(kv, fmt.Sprintf("%s = %s", tomlString(h.name), tomlString(h.value)))
@@ -238,31 +233,30 @@ func Render(c ConnectConfig) (string, error) {
 		}}})
 
 	default: // HarnessGeneric
-		desc := map[string]any{
-			"protocol":    ProtocolVersion,
-			"transport":   "streamable-http",
-			"server_name": c.ServerName,
-			"endpoint":    endpoint,
-			"headers":     headerMap(c.headers("${" + c.TokenEnvVar + "}")),
+		return jsonOut(map[string]any{
+			"protocol":      ProtocolVersion,
+			"transport":     "streamable-http",
+			"server_name":   c.ServerName,
+			"endpoint":      endpoint,
+			"token_env_var": c.TokenEnvVar,
+			"headers":       headerMap(c.headers("${" + c.TokenEnvVar + "}")),
 			"request_headers": []string{
 				HeaderKey, HeaderIdempotencyKey, HeaderAgentID, HeaderParentRunID, HeaderTxID,
 				HeaderSessionID, HeaderEpoch, HeaderBranchID, HeaderApprovalID, HeaderLease,
-				HeaderResourceKey, HeaderExpectedVersion, HeaderLockTTLMs, HeaderTaintLabels,
+				HeaderResourceKey, HeaderExpectedVersion, HeaderLockTTLMs, HeaderTaintLabels, HeaderForkToken,
 			},
-			"response_headers": []string{HeaderRunID, HeaderState, HeaderFenceWarning, HeaderDeduplicated, HeaderReconciled, HeaderTaintLabels},
-			"upstream_headers": []string{HeaderFenceToken},
-		}
-		if c.Token == "" {
-			desc["token_env_var"] = c.TokenEnvVar
-		}
-		return jsonOut(desc)
+			"response_headers":  []string{HeaderRunID, HeaderState, HeaderFenceWarning, HeaderDeduplicated, HeaderReconciled, HeaderTaintLabels},
+			"upstream_headers":  []string{HeaderFenceToken},
+			"preserved_headers": MCPTransportHeaders,
+			"key_precedence":    "X-Seigo-Key and Idempotency-Key are aliases; if both are sent they must be identical. Seigo namespaces the key by (principal, target) and sends a derived Idempotency-Key downstream.",
+		})
 	}
 }
 
 // RenderHarnessConfig renders a zero-config remote harness shim for harness
 // (claude, codex, cursor, mcp-http or generic) pointing at
-// <serverURL>/mcp/<target>. An empty token renders a reference to the
-// SEIGO_TOKEN environment variable instead of a literal secret.
+// <serverURL>/mcp/<target>. The output always references the SEIGO_TOKEN
+// environment variable; a supplied token is validated but never printed.
 func RenderHarnessConfig(harness, serverURL, target, token string) (string, error) {
 	return Render(ConnectConfig{Harness: harness, ServerURL: serverURL, Target: target, Token: token})
 }
