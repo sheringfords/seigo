@@ -45,6 +45,12 @@ const (
 	FaultRetryMissingOrReorderedKey = "retry_changed_or_missing_key"
 	FaultProbeTimeoutInconclusive   = "probe_timeout_inconclusive"
 	FaultProofOneByteTamper         = "proof_1byte_tamper"
+	FaultSagaStepFailureDCC         = "saga_step_failure_dcc"
+	FaultSagaCompInterrupted        = "saga_comp_interrupted_resume"
+	FaultResourceConflict           = "resource_concurrent_conflict"
+	FaultAirlockTaintCut            = "airlock_taint_subgraph_cut"
+	FaultLeaseEscalation            = "lease_privilege_escalation"
+	FaultCheckpointStaleEpoch       = "checkpoint_stale_epoch_replay"
 )
 
 const (
@@ -58,6 +64,16 @@ const (
 	SubsystemCheckpointEpoch     = "checkpoint_epoch"
 )
 
+var coreTransportFaults = []string{
+	FaultCrashBeforeWrite,
+	FaultCrashAfterWriteBeforeAck,
+	FaultDroppedTCPEOF,
+	FaultConcurrentDuplicate,
+	FaultRetryMissingOrReorderedKey,
+	FaultProbeTimeoutInconclusive,
+	FaultProofOneByteTamper,
+}
+
 var allFaults = []string{
 	FaultCrashBeforeWrite,
 	FaultCrashAfterWriteBeforeAck,
@@ -66,6 +82,12 @@ var allFaults = []string{
 	FaultRetryMissingOrReorderedKey,
 	FaultProbeTimeoutInconclusive,
 	FaultProofOneByteTamper,
+	FaultSagaStepFailureDCC,
+	FaultSagaCompInterrupted,
+	FaultResourceConflict,
+	FaultAirlockTaintCut,
+	FaultLeaseEscalation,
+	FaultCheckpointStaleEpoch,
 }
 
 var allSubsystems = []string{
@@ -118,6 +140,8 @@ type Report struct {
 	SubgraphsQuarantined      int
 	EscalationsBlocked        int
 	StaleEpochsRejected       int
+	DBReopens                 int
+	CompResumes               int
 
 	Violations []string
 }
@@ -180,6 +204,8 @@ func (r *Report) FormatTable() string {
 	fmt.Fprintf(&sb, "  %-32s %d\n", "subgraphs_quarantined", r.SubgraphsQuarantined)
 	fmt.Fprintf(&sb, "  %-32s %d\n", "lease_escalations_blocked", r.EscalationsBlocked)
 	fmt.Fprintf(&sb, "  %-32s %d\n", "stale_epochs_rejected", r.StaleEpochsRejected)
+	fmt.Fprintf(&sb, "  %-32s %d\n", "db_reopens_verified", r.DBReopens)
+	fmt.Fprintf(&sb, "  %-32s %d\n", "saga_comp_resumes", r.CompResumes)
 	if len(r.Violations) > 0 {
 		fmt.Fprintf(&sb, "\nViolations (%d):\n", len(r.Violations))
 		limit := len(r.Violations)
@@ -256,44 +282,70 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 		ByFault:     make(map[string]int),
 	}
 
-	txCoord, err := tx.NewCoordinator(id, "")
-	if err != nil {
-		return nil, err
-	}
-	concCtrl := concurrency.NewController()
-	al, err := airlock.New("")
-	if err != nil {
-		return nil, err
-	}
-	leaseMgr := lease.NewManager(id)
-	epochTr := epoch.NewTracker()
+	txCoord := tx.NewCoordinatorWithBackend(id, st)
+	concCtrl := concurrency.NewControllerWithBackend(st)
+	al := airlock.NewWithBackend(st)
+	leaseMgr := lease.NewManagerWithBackend(id, st)
+	epochTr := epoch.NewTrackerWithBackend(st)
 
 	for i := 0; i < opts.Schedules; i++ {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
+		// Periodically close and reopen the SQLite store to exercise real restart durability.
+		if i > 0 && i%1000 == 0 {
+			if err := st.Close(); err != nil {
+				return nil, fmt.Errorf("reopen close store at schedule %d: %w", i, err)
+			}
+			st, err = store.Open(stateDir)
+			if err != nil {
+				return nil, fmt.Errorf("reopen open store at schedule %d: %w", i, err)
+			}
+			eng = engine.New(&config.Config{Version: 1, Actions: map[string]config.Action{}}, st, id, tmpDir)
+			txCoord = tx.NewCoordinatorWithBackend(id, st)
+			concCtrl = concurrency.NewControllerWithBackend(st)
+			al = airlock.NewWithBackend(st)
+			leaseMgr = lease.NewManagerWithBackend(id, st)
+			epochTr = epoch.NewTrackerWithBackend(st)
+			rep.DBReopens++
+		}
+
 		subsystem := allSubsystems[i%len(allSubsystems)]
-		fault := allFaults[rng.Intn(len(allFaults))]
 		rep.BySubsystem[subsystem]++
-		rep.ByFault[fault]++
 
 		opID := fmt.Sprintf("s%d_%05d", opts.Seed, i)
 		switch subsystem {
 		case SubsystemHTTP:
+			fault := coreTransportFaults[rng.Intn(len(coreTransportFaults))]
+			rep.ByFault[fault]++
 			runHTTPSchedule(ctx, eng, st, id, httpSrv.URL, httpTarget, opID, fault, rng, rep)
 		case SubsystemSQL:
+			fault := coreTransportFaults[rng.Intn(len(coreTransportFaults))]
+			rep.ByFault[fault]++
 			runSQLSchedule(ctx, eng, st, id, targetDB, targetDBPath, opID, fault, rng, rep)
 		case SubsystemMCPProxy:
+			fault := coreTransportFaults[rng.Intn(len(coreTransportFaults))]
+			rep.ByFault[fault]++
 			runMCPProxySchedule(ctx, eng, st, id, tmpDir, httpSrv.URL, httpTarget, opID, fault, rng, rep)
 		case SubsystemTxSaga:
-			runTxSagaSchedule(ctx, txCoord, opID, rng, rep)
+			interruptComp := rng.Intn(4) == 0
+			if interruptComp {
+				rep.ByFault[FaultSagaCompInterrupted]++
+			} else {
+				rep.ByFault[FaultSagaStepFailureDCC]++
+			}
+			runTxSagaSchedule(ctx, txCoord, opID, interruptComp, rng, rep)
 		case SubsystemResourceConcurrency:
+			rep.ByFault[FaultResourceConflict]++
 			runResourceConcurrencySchedule(concCtrl, opID, rng, rep)
 		case SubsystemAirlockQuarantine:
+			rep.ByFault[FaultAirlockTaintCut]++
 			runAirlockSchedule(al, opID, rng, rep)
 		case SubsystemCapabilityLease:
+			rep.ByFault[FaultLeaseEscalation]++
 			runLeaseSchedule(leaseMgr, opID, rng, rep)
 		case SubsystemCheckpointEpoch:
+			rep.ByFault[FaultCheckpointStaleEpoch]++
 			runEpochSchedule(epochTr, opID, rng, rep)
 		}
 	}
@@ -584,6 +636,9 @@ func runHTTPSchedule(
 	if wc := target.writeCount(opID); wc > 1 {
 		rep.DuplicateWrites += wc - 1
 		rep.Violations = append(rep.Violations, fmt.Sprintf("http %s (%s): duplicate writes=%d", opID, fault, wc))
+	} else if wc != 1 {
+		rep.SilentFalseSuccess++
+		rep.Violations = append(rep.Violations, fmt.Sprintf("http %s (%s): expected exactly 1 write, got %d", opID, fault, wc))
 	}
 }
 
@@ -741,6 +796,9 @@ func runSQLSchedule(
 	if wc > 1 {
 		rep.DuplicateWrites += wc - 1
 		rep.Violations = append(rep.Violations, fmt.Sprintf("sql %s (%s): duplicate writes=%d", opID, fault, wc))
+	} else if wc != 1 {
+		rep.SilentFalseSuccess++
+		rep.Violations = append(rep.Violations, fmt.Sprintf("sql %s (%s): expected exactly 1 write, got %d", opID, fault, wc))
 	}
 }
 
@@ -927,6 +985,9 @@ func runMCPProxySchedule(
 	if got := int(writes.Load()); got > 1 {
 		rep.DuplicateWrites += got - 1
 		rep.Violations = append(rep.Violations, fmt.Sprintf("mcp %s (%s): duplicate writes=%d", opID, fault, got))
+	} else if got != 1 {
+		rep.SilentFalseSuccess++
+		rep.Violations = append(rep.Violations, fmt.Sprintf("mcp %s (%s): expected exactly 1 write, got %d", opID, fault, got))
 	}
 }
 
@@ -1047,7 +1108,7 @@ func checkOneByteTamper(ctx context.Context, eng *engine.Engine, runID string, r
 
 // --- Subsystem 4: Multi-Step Sagas & Dependency-Closed Compensation (DCC) ---
 
-func runTxSagaSchedule(ctx context.Context, coord *tx.Coordinator, opID string, rng *rand.Rand, rep *Report) {
+func runTxSagaSchedule(ctx context.Context, coord *tx.Coordinator, opID string, interruptComp bool, rng *rand.Rand, rep *Report) {
 	txID := "tx_" + opID
 	if _, err := coord.Begin(txID); err != nil {
 		rep.Violations = append(rep.Violations, fmt.Sprintf("tx %s begin: %v", txID, err))
@@ -1074,13 +1135,32 @@ func runTxSagaSchedule(ctx context.Context, coord *tx.Coordinator, opID string, 
 	}
 	nCommit := 2 + rng.Intn(3) // 2..4
 	for i := 0; i < nCommit; i++ {
-		if err := coord.CommitStep(txID, commitOrder[i], "run_"+opID+"_"+commitOrder[i]); err != nil {
+		if err := coord.CommitStep(txID, commitOrder[i], ""); err != nil {
 			rep.Violations = append(rep.Violations, fmt.Sprintf("tx %s commit %s: %v", txID, commitOrder[i], err))
 			return
 		}
 	}
 
 	var compOrder []string
+	if interruptComp {
+		// Inject a mid-compensation timeout -> COMPENSATION_UNCERTAIN, then cleanly resume.
+		interrupted := false
+		intRep, err := coord.FailStepAndCompensate(ctx, txID, "E", "injected step failure", func(_ context.Context, st tx.Step) error {
+			if !interrupted {
+				interrupted = true
+				return context.DeadlineExceeded
+			}
+			compOrder = append(compOrder, st.ID)
+			return nil
+		})
+		if err != nil || intRep.FinalState != tx.StateCompensationUncertain {
+			rep.OrphanedSagaStates++
+			rep.Violations = append(rep.Violations, fmt.Sprintf("tx %s expected COMPENSATION_UNCERTAIN on timeout, got %+v %v", txID, intRep, err))
+			return
+		}
+		rep.CompResumes++
+	}
+
 	compRep, err := coord.FailStepAndCompensate(ctx, txID, "E", "injected step failure", func(_ context.Context, st tx.Step) error {
 		compOrder = append(compOrder, st.ID)
 		return nil

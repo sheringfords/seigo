@@ -43,11 +43,11 @@ seigo proxy --scope postgres -- npx -y @modelcontextprotocol/server-postgres
   ```
 - **Webhook alerts:** Pass `--webhook <url>` or set `SEIGO_WEBHOOK_URL` to emit non-blocking, timeout-bounded JSON POST alerts whenever a run enters `UNCERTAIN` or blocks a blind replay.
 - **Diagnostics:** Run `seigo doctor` to inspect shared state resolution, SQLite WAL health, and Ed25519 key permissions.
-- **Headless Control Plane & HTTP/MCP Proxy:** Run `seigo serve --listen 127.0.0.1:7700` for a single-binary headless HTTP/REST effect proxy (`/proxy/<target>/*`), Streamable-HTTP MCP proxy (`/mcp/<target>`), and Control Plane API + SSE (`/v1/*`).
+- **Headless Control Plane & HTTP/MCP Proxy:** Run `seigo serve --listen 127.0.0.1:7700` for a single-binary headless HTTP/REST effect proxy (`/proxy/<target>/*`), Streamable-HTTP MCP proxy (`/mcp/<target>`), and Control Plane API + SSE (`/v1/*`). Supports Bearer-token RBAC (`--agent-token`, `--operator-token` / `SEIGO_AGENT_TOKEN`, `SEIGO_OPERATOR_TOKEN`) with self-approval rejection and refuses non-loopback bind without auth unless `--allow-insecure-no-auth` is passed.
 - **Distributed PostgreSQL backend:** Pass `--dsn postgres://...` or set `SEIGO_DSN` to switch from local SQLite WAL to distributed PostgreSQL (`pgx/v5`) for multi-container swarms.
-- **Parameter-aware policies & circuit breakers:** Configure `deny_if`, `require_approval_if`, `auto_approve_if`, `max_runs_per_window` + `window`, and `max_open_uncertain` directly in `seigo.yaml` (deterministic, fail-closed, zero arbitrary code eval).
-- **Multi-step sagas & Dependency-Closed Compensation (DCC):** Group dependent actions under `seigo tx` / `/v1/tx/*` with explicit `depends_on` edges and inverse `compensate` actions executed in exact reverse topological order with Ed25519-signed compensation proofs.
-- **Swarm safety primitives:** Resource-keyed concurrency fencing (`internal/concurrency/`), surgical Fence-then-Prune quarantine (`seigo quarantine` / `POST /v1/quarantine`, `internal/airlock/`), Ed25519-signed monotonic capability leases (`internal/lease/`), and checkpoint/rollback epoch continuity (`internal/epoch/`).
+- **Parameter-aware policies & circuit breakers:** Configure `deny_if`, `require_approval_if`, `auto_approve_if`, `max_runs_per_window` + `window`, and `max_open_uncertain` directly in `seigo.yaml` (deterministic, fail-closed, validated at config load, zero arbitrary code eval).
+- **Multi-step sagas & Dependency-Closed Compensation (DCC):** Group dependent actions under `seigo tx` / `/v1/tx/*` with explicit `depends_on` edges and inverse `compensate` actions executed through `engine.Engine` in exact reverse topological order with Ed25519-signed compensation proofs and resumable `COMPENSATION_UNCERTAIN` recovery.
+- **Swarm safety primitives (persisted in SQLite/PostgreSQL & enforced on dispatch):** Resource-keyed concurrency fencing (`X-Seigo-Resource-Key`, `internal/concurrency/`), surgical Fence-then-Prune quarantine (`seigo quarantine` / `POST /v1/quarantine`, `internal/airlock/`), Ed25519-signed monotonic capability leases with ancestor-chain budget accounting (`X-Seigo-Lease`, `internal/lease/`), and checkpoint/rollback epoch continuity (`X-Seigo-Session-Id` / `X-Seigo-Epoch`, `internal/epoch/`).
 - **Native async Python & TypeScript SDKs:** Zero-dependency HTTP clients with typed errors (`UncertainError`, `ApprovalRequiredError`, `PolicyDeniedError`, `CircuitBreakerOpenError`) and `@client.guard` / `seigoGuard(...)` live in [sdk/python/](sdk/python/) and [sdk/ts/](sdk/ts/).
 
 ## Quick CLI Trial
@@ -96,7 +96,7 @@ seigo reconcile --auto <run-id>
 
 ## Authoritative Target Reconciliation Drivers
 
-Configure `reconcile:` per action with one of three read-only drivers:
+Configure `reconcile:` per action with one of six read-only drivers:
 
 - **`http`**: Read-only `GET` probe matching HTTP status codes (`committed_status`, `absent_status`) and optional nested `json_field` / `json_equals` assertions, plus `Idempotency-Key` header support.
 - **`sql`**: Read-only parameterized `SELECT EXISTS(...)` / `WITH` query against a target SQLite/SQL database (`PRAGMA query_only=ON`).

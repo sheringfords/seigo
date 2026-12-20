@@ -16,7 +16,7 @@ import (
 	"github.com/sheringfords/seigo/internal/store"
 )
 
-func TestControlPlaneProxyPolicyApproveStripeReconcileAndUI(t *testing.T) {
+func TestControlPlaneProxyPolicyApproveStripeReconcile(t *testing.T) {
 	dir := t.TempDir()
 	id, _, err := proof.LoadOrCreateIdentity(dir)
 	if err != nil {

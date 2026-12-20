@@ -26,7 +26,8 @@ import (
 	"github.com/sheringfords/seigo/internal/tx"
 )
 
-const version = "0.3.0"
+// version is overridable at build time via -ldflags "-X main.version=..."
+var version = "0.6.0-dev"
 
 var (
 	globalStateDir   string
