@@ -2,8 +2,9 @@
 
 | Field | Value |
 | :--- | :--- |
-| Status | Accepted (v0.6). Implementation lands separately in `internal/protocol/` and `seigo connect` |
-| Protocol identifier | `seigo-effect/1` |
+| Status | Implemented (v0.6, local branch) |
+| Implementation | `internal/protocol/` (`wire.go`, `jcs.go`, `key.go`, `fork.go`, `receipt.go`, `connect.go`, `client.go`), `internal/server/protocol_ifc.go` (`GET /v1/runs/{id}/receipt`, `X-Seigo-Protocol: seigo.wire.v1`), `cmd/seigo/protocol_cmd.go` (`seigo connect`, `seigo receipt verify`) |
+| Protocol identifier | `seigo.wire.v1` |
 | Depends on | RFC-001 … RFC-005 |
 
 ## 1. Summary

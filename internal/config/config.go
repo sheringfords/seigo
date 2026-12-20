@@ -100,12 +100,23 @@ type SecretRef struct {
 	InjectOnRead bool   `yaml:"inject_on_read,omitempty" json:"inject_on_read,omitempty"`
 }
 
+// IFCConfig configures RFC-004 Information Flow Control sink policies and
+// response taint labels for a target.
+type IFCConfig struct {
+	SinkClass      string   `yaml:"sink_class,omitempty" json:"sink_class,omitempty"`
+	AllowedLabels  []string `yaml:"allowed_labels,omitempty" json:"allowed_labels,omitempty"`
+	BlockedLabels  []string `yaml:"blocked_labels,omitempty" json:"blocked_labels,omitempty"`
+	OutputLabels   []string `yaml:"output_labels,omitempty" json:"output_labels,omitempty"`
+	AutoQuarantine bool     `yaml:"auto_quarantine,omitempty" json:"auto_quarantine,omitempty"`
+}
+
 // TargetConfig configures a downstream HTTP/REST or Streamable-HTTP MCP upstream
 // served by `seigo serve` under `/proxy/<name>/*` or `/mcp/<name>`.
 type TargetConfig struct {
 	BaseURL         string            `yaml:"base_url"`
 	Headers         map[string]string `yaml:"headers,omitempty"`
 	SecretRefs      []SecretRef       `yaml:"secret_refs,omitempty"`
+	IFC             *IFCConfig        `yaml:"ifc,omitempty"`
 	Timeout         string            `yaml:"timeout,omitempty"`
 	RequireApproval bool              `yaml:"require_approval,omitempty"`
 	Policy          *PolicyConfig     `yaml:"policy,omitempty"`

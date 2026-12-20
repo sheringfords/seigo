@@ -23,9 +23,11 @@ import (
 	"github.com/sheringfords/seigo/internal/epoch"
 	"github.com/sheringfords/seigo/internal/guard"
 	"github.com/sheringfords/seigo/internal/identity"
+	"github.com/sheringfords/seigo/internal/ifc"
 	"github.com/sheringfords/seigo/internal/lease"
 	"github.com/sheringfords/seigo/internal/policy"
 	"github.com/sheringfords/seigo/internal/proof"
+	"github.com/sheringfords/seigo/internal/protocol"
 	"github.com/sheringfords/seigo/internal/reconcile"
 	"github.com/sheringfords/seigo/internal/store"
 	"github.com/sheringfords/seigo/internal/tx"
@@ -74,6 +76,7 @@ type Server struct {
 	leases            *lease.Manager
 	epochs            *epoch.Tracker
 	broker            *broker.Broker
+	ifcTracker        *ifc.Tracker
 	httpClient        *http.Client
 	mux               *http.ServeMux
 }
@@ -131,6 +134,7 @@ func New(opts Options) *Server {
 		leases:      gk.Leases,
 		epochs:      gk.Epochs,
 		broker:      broker.New(),
+		ifcTracker:  ifc.NewTracker(opts.Store),
 		// Disable keep-alives (prevents silent net/http POST retry on TCP EOF),
 		// disable automatic redirects (prevents SSRF/cross-origin redirect leaks),
 		// and omit hardcoded client Timeout so per-target reqCtx timeouts govern.
@@ -158,7 +162,10 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /v1/runs/{id}/reconcile", s.handleReconcileRun)
 	s.mux.HandleFunc("POST /v1/runs/{id}/probe", s.handleProbeRun)
 	s.mux.HandleFunc("GET /v1/runs/{id}/proof", s.handleProofRun)
+	s.mux.HandleFunc("GET /v1/runs/{id}/receipt", s.handleReceiptRun)
 	s.mux.HandleFunc("GET /v1/events", s.handleEventsSSE)
+	s.mux.HandleFunc("POST /v1/ifc/sessions", s.handleIFCIssueSession)
+	s.mux.HandleFunc("POST /v1/ifc/taint", s.handleIFCRecordTaint)
 
 	// Multi-Step Sagas (DCC) & Surgical Quarantine Airlock APIs.
 	s.mux.HandleFunc("POST /v1/tx", s.handleTxBegin)
@@ -636,6 +643,12 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 	// Enforce Airlock quarantine & Checkpoint Epoch continuity before creating/replaying any run.
 	gc, ok := s.enforceIdentityAndEpochGuards(w, r, principal, target, actionName, opPath, effect)
 	if !ok {
+		return
+	}
+
+	// RFC-004: enforce IFC taint sink guard when target declares ifc: or caller sends taint labels.
+	w.Header().Set(protocol.HeaderProtocol, protocol.ProtocolVersion)
+	if !s.enforceIFCSinkGuard(w, r, principal, targetName, target, opPath, bodyBytes) {
 		return
 	}
 
@@ -1877,6 +1890,12 @@ func (s *Server) forwardPassthrough(w http.ResponseWriter, r *http.Request, upst
 	}
 	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, maxResp))
 	respBody = injected.Scrub(respBody)
+	// RFC-004 + Round 5 B2-C2/B2-H2: persist read-only response taint BEFORE writing response bytes.
+	if err := s.recordPassthroughIFCTaint(r, target); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "ifc_taint_persist_failed", "detail": err.Error()})
+		return
+	}
+	w.Header().Set(protocol.HeaderProtocol, protocol.ProtocolVersion)
 	if ct := resp.Header.Get("Content-Type"); ct != "" {
 		w.Header().Set("Content-Type", ct)
 	}

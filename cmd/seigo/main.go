@@ -95,6 +95,10 @@ func runCLI(args []string) int {
 		return cmdTx(args[1:])
 	case "quarantine":
 		return cmdQuarantine(args[1:])
+	case "connect":
+		return cmdConnect(args[1:])
+	case "receipt":
+		return cmdReceipt(args[1:])
 	default:
 		fmt.Fprintf(os.Stderr, "unknown command: %s\n\n", args[0])
 		printUsage()

@@ -1,0 +1,104 @@
+package main
+
+import (
+	"encoding/json"
+	"flag"
+	"fmt"
+	"os"
+	"strings"
+
+	"github.com/sheringfords/seigo/internal/protocol"
+)
+
+func cmdConnect(args []string) int {
+	fs := flag.NewFlagSet("connect", flag.ContinueOnError)
+	harness := fs.String("harness", protocol.HarnessClaude, "target harness: claude, codex, cursor, mcp, http")
+	serverURL := fs.String("server", "http://127.0.0.1:8787", "Seigo server base URL")
+	target := fs.String("target", "", "configured target name on the Seigo server (required)")
+	tokenEnv := fs.String("token-env", protocol.DefaultTokenEnvVar, "environment variable holding bearer token (token is never printed)")
+	serverName := fs.String("server-name", "", "MCP server name in harness config (defaults to seigo-<target>)")
+	agentID := fs.String("agent-id", "", "optional X-Seigo-Agent-Id header value")
+	allowHTTP := fs.Bool("allow-insecure-http", false, "allow plain http:// for non-loopback servers")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if strings.TrimSpace(*target) == "" {
+		fmt.Fprintln(os.Stderr, "error: --target is required")
+		return 2
+	}
+	rendered, err := protocol.Render(protocol.ConnectConfig{
+		Harness:           strings.TrimSpace(*harness),
+		ServerURL:         strings.TrimSpace(*serverURL),
+		Target:            strings.TrimSpace(*target),
+		TokenEnvVar:       strings.TrimSpace(*tokenEnv),
+		ServerName:        strings.TrimSpace(*serverName),
+		AgentID:           strings.TrimSpace(*agentID),
+		AllowInsecureHTTP: *allowHTTP,
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
+	fmt.Println(rendered)
+	return 0
+}
+
+func cmdReceipt(args []string) int {
+	if len(args) == 0 || args[0] != "verify" {
+		fmt.Fprintln(os.Stderr, "usage: seigo receipt verify <receipt.json> --trusted-key <pub.pem> [--require-terminal]")
+		return 2
+	}
+	fs := flag.NewFlagSet("receipt verify", flag.ContinueOnError)
+	var keyPaths inputList
+	fs.Var(&keyPaths, "trusted-key", "path to pinned Ed25519 public key PEM (repeatable, required)")
+	requireTerminal := fs.Bool("require-terminal", false, "reject non-terminal execution receipts")
+	if err := fs.Parse(args[1:]); err != nil {
+		return 2
+	}
+	if fs.NArg() != 1 {
+		fmt.Fprintln(os.Stderr, "error: receipt file path is required")
+		return 2
+	}
+	if len(keyPaths) == 0 {
+		fmt.Fprintln(os.Stderr, "error: at least one --trusted-key <pub.pem> is required")
+		return 2
+	}
+	var pems []string
+	for _, p := range keyPaths {
+		b, err := os.ReadFile(p)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error reading trusted key %q: %v\n", p, err)
+			return 1
+		}
+		pems = append(pems, string(b))
+	}
+	keys, err := protocol.ParseTrustedKeys(pems...)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error parsing trusted keys: %v\n", err)
+		return 1
+	}
+	raw, err := os.ReadFile(fs.Arg(0))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error reading receipt: %v\n", err)
+		return 1
+	}
+	bundle, err := protocol.ParseReceipt(raw)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error parsing receipt: %v\n", err)
+		return 1
+	}
+	ver, err := protocol.VerifyReceipt(bundle, protocol.VerifyOptions{
+		TrustedKeys:     keys,
+		RequireTerminal: *requireTerminal,
+	})
+	out, _ := json.MarshalIndent(ver, "", "  ")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "INVALID RECEIPT: %v\n", err)
+		if len(out) > 0 && string(out) != "null" {
+			fmt.Println(string(out))
+		}
+		return 1
+	}
+	fmt.Println(string(out))
+	return 0
+}
