@@ -2,17 +2,18 @@
 
 | Field | Value |
 | :--- | :--- |
-| Status | Partially implemented (v0.6, local branch): DST utilities implemented; production integration pending |
-| Implementation | `internal/dst/` (`clock.go`, `rng.go`, `fault.go`, `oracle.go`, `backend.go` with frozen-instance SIGKILL, `sched.go` cooperative yield points, `env.go` deterministic env/executor/HTTP); integration into `internal/sim/` pending |
+| Status | Implemented (v0.6, local branch) |
+| Implementation | `internal/dst/` (`clock.go`, `rng.go`, `fault.go`, `oracle.go`, `backend.go`, `sched.go`, `env.go`), `internal/sim/dst_harness.go` (`sim.RunDST`), `internal/sim/dst_harness_test.go`, `cmd/seigo-sim/main.go` (`--dst --seed --steps`), `internal/server/server.go` (`Options.HTTPClient`, `Options.Now`, `Options.OwnerID`) |
 | Depends on | RFC-001 (oracles are the TLA+ invariants) |
 
 ## 1. Summary
 
-The `internal/dst/` primitives and their unit tests exist. The production
-`engine.Engine`, `server.Server`, `tx.Coordinator`, and `guard.Kernel` do not
-yet accept the simulated environment. `internal/sim` does not import
-`internal/dst`, and `RunDST` is not implemented. The architecture below is the
-remaining design, not a description of completed integration.
+`internal/dst/` provides the deterministic primitives and `internal/sim/dst_harness.go`
+(`sim.RunDST`, invoked via `go run ./cmd/seigo-sim --dst --seed <s> --steps <n>`)
+drives the real compiled `server.Server`, `engine.Engine`, `reconcile.HTTPDriver`,
+`guard.Kernel`, and SQLite `store.Store` through `dst.FaultyBackend`, `dst.SimClock`,
+`dst.SimRNG`, `dst.SimTransport`, and `dst.EffectOracle` with bit-for-bit seed
+reproducibility (`TestRunDSTReproducibilityBitForBit`).
 
 `make sim` already runs 5,000 seeded fault schedules. Most of those schedules
 drive *re-implementations* of the protocol, such as hand-written CAS sequences
