@@ -1,0 +1,188 @@
+package lease
+
+import (
+	"context"
+	"crypto/ed25519"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/sheringfords/seigo/internal/store"
+)
+
+func dpopFixture(t *testing.T) (*DeviceKey, *DPoPVerifier, DPoPRequest, time.Time) {
+	t.Helper()
+	key, err := NewDeviceKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().Truncate(time.Second)
+	verifier := NewDPoPVerifier(NewDPoPReplayCache(nil))
+	verifier.Now = func() time.Time { return now }
+	request := DPoPRequest{Method: "POST", URL: "https://mesh.test/resource?ignored=yes", AccessToken: "test-token", JKT: key.Thumbprint(), Nonce: "challenge"}
+	return key, verifier, request, now
+}
+func mustDPoP(t *testing.T, key *DeviceKey, request DPoPRequest, now time.Time) string {
+	t.Helper()
+	proof, err := key.Proof(request.Method, request.URL, request.AccessToken, request.Nonce, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return proof
+}
+func rewriteDPoP(t *testing.T, key *DeviceKey, proof string, header func(map[string]any), claims func(map[string]any)) string {
+	t.Helper()
+	parts := strings.Split(proof, ".")
+	for i, mutate := range []func(map[string]any){header, claims} {
+		if mutate != nil {
+			raw, err := base64.RawURLEncoding.DecodeString(parts[i])
+			if err != nil {
+				t.Fatal(err)
+			}
+			var value map[string]any
+			if err := json.Unmarshal(raw, &value); err != nil {
+				t.Fatal(err)
+			}
+			mutate(value)
+			raw, err = json.Marshal(value)
+			if err != nil {
+				t.Fatal(err)
+			}
+			parts[i] = base64.RawURLEncoding.EncodeToString(raw)
+		}
+	}
+	message := parts[0] + "." + parts[1]
+	return message + "." + base64.RawURLEncoding.EncodeToString(ed25519.Sign(key.private, []byte(message)))
+}
+func TestDPoPValidAndConcurrentReplay(t *testing.T) {
+	key, verifier, request, now := dpopFixture(t)
+	proof := mustDPoP(t, key, request, now)
+	var successes atomic.Int32
+	var wg sync.WaitGroup
+	for range 24 {
+		wg.Go(func() {
+			if _, err := verifier.Verify(context.Background(), proof, request); err == nil {
+				successes.Add(1)
+			} else if !errors.Is(err, ErrDPoPReplay) {
+				t.Errorf("unexpected error: %v", err)
+			}
+		})
+	}
+	wg.Wait()
+	if successes.Load() != 1 {
+		t.Fatalf("accepted %d times", successes.Load())
+	}
+}
+func TestDPoPRejectsInvalidBindingsAndJOSE(t *testing.T) {
+	cases := []struct {
+		name          string
+		modifyRequest func(*DPoPRequest)
+		header        func(map[string]any)
+		claims        func(map[string]any)
+		age           time.Duration
+	}{
+		{name: "method", modifyRequest: func(r *DPoPRequest) { r.Method = "GET" }},
+		{name: "case sensitive method", modifyRequest: func(r *DPoPRequest) { r.Method = "post" }},
+		{name: "origin", modifyRequest: func(r *DPoPRequest) { r.URL = "https://other.test/resource" }},
+		{name: "path", modifyRequest: func(r *DPoPRequest) { r.URL = "https://mesh.test/other" }},
+		{name: "token", modifyRequest: func(r *DPoPRequest) { r.AccessToken = "other-token" }},
+		{name: "thumbprint", modifyRequest: func(r *DPoPRequest) { r.JKT = strings.Repeat("x", 43) }},
+		{name: "nonce", modifyRequest: func(r *DPoPRequest) { r.Nonce = "other-challenge" }},
+		{name: "expired", age: -2 * time.Minute},
+		{name: "future", age: time.Minute},
+		{name: "typ", header: func(h map[string]any) { h["typ"] = "JWT" }},
+		{name: "algorithm", header: func(h map[string]any) { h["alg"] = "none" }},
+		{name: "critical", header: func(h map[string]any) { h["crit"] = []string{"unknown"} }},
+		{name: "private JWK", header: func(h map[string]any) { h["jwk"].(map[string]any)["d"] = "private" }},
+		{name: "jti", claims: func(c map[string]any) { delete(c, "jti") }},
+		{name: "ath", claims: func(c map[string]any) { delete(c, "ath") }},
+		{name: "query in htu", claims: func(c map[string]any) { c["htu"] = "https://mesh.test/resource?ignored=yes" }},
+		{name: "fragment in htu", claims: func(c map[string]any) { c["htu"] = "https://mesh.test/resource#" }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			key, v, request, now := dpopFixture(t)
+			proof := mustDPoP(t, key, request, now.Add(tc.age))
+			proof = rewriteDPoP(t, key, proof, tc.header, tc.claims)
+			if tc.modifyRequest != nil {
+				tc.modifyRequest(&request)
+			}
+			if _, err := v.Verify(context.Background(), proof, request); err == nil {
+				t.Fatal("invalid proof accepted")
+			}
+		})
+	}
+}
+func TestDPoPDurableReplayAndDeviceRotation(t *testing.T) {
+	ctx := context.Background()
+	backend, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer backend.Close()
+	key, v, request, now := dpopFixture(t)
+	v.Replay = NewDPoPReplayCache(backend)
+	binding, err := BindDevice(ctx, backend, "spiffe://mesh.test/worker", "boot-1", key.Thumbprint(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proof := mustDPoP(t, key, request, now)
+	if _, err := v.VerifyBoundDPoP(ctx, backend, binding, proof, request); err != nil {
+		t.Fatal(err)
+	}
+	restarted := NewDPoPVerifier(NewDPoPReplayCache(backend))
+	restarted.Now = v.Now
+	if _, err := restarted.Verify(ctx, proof, request); !errors.Is(err, ErrDPoPReplay) {
+		t.Fatalf("durable replay: %v", err)
+	}
+	newKey, err := NewDeviceKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if newKey.Thumbprint() == key.Thumbprint() {
+		t.Fatal("boot key reused")
+	}
+	next, err := BindDevice(ctx, backend, binding.WorkloadID, "boot-2", newKey.Thumbprint(), binding.Epoch)
+	if err != nil || next.Epoch != 2 {
+		t.Fatalf("rotation: %v", err)
+	}
+	if _, err := BindDevice(ctx, backend, binding.WorkloadID, "fork", key.Thumbprint(), binding.Epoch); !errors.Is(err, ErrDeviceFork) {
+		t.Fatalf("stale fork enrollment: %v", err)
+	}
+	if _, err := v.VerifyBoundDPoP(ctx, backend, binding, mustDPoP(t, key, request, now), request); !errors.Is(err, ErrDeviceFork) {
+		t.Fatalf("old binding accepted: %v", err)
+	}
+	request.JKT = newKey.Thumbprint()
+	if _, err := v.VerifyBoundDPoP(ctx, backend, next, mustDPoP(t, newKey, request, now), request); err != nil {
+		t.Fatal(err)
+	}
+}
+func TestDPoPHTTPHelperAndStrictJSON(t *testing.T) {
+	key, v, request, now := dpopFixture(t)
+	r := httptest.NewRequest(http.MethodPost, request.URL, nil)
+	r.Header.Set("DPoP", mustDPoP(t, key, request, now))
+	if _, err := v.VerifyHTTPRequest(context.Background(), r, request.URL, request.AccessToken, request.JKT); err != nil {
+		t.Fatal(err)
+	}
+	r.Header.Add("DPoP", "second")
+	if _, err := v.VerifyHTTPRequest(context.Background(), r, request.URL, request.AccessToken, request.JKT); err == nil {
+		t.Fatal("multiple DPoP headers accepted")
+	}
+	for _, raw := range []string{`{"jti":"a","jti":"b"}`, `{"jwk":{"x":"a","x":"b"}}`, `{} {}`, `null`} {
+		if err := uniqueDPoPJSON([]byte(raw)); err == nil {
+			t.Fatalf("ambiguous JSON accepted: %s", raw)
+		}
+	}
+	// RFC 7638 canonical member ordering, independently assembled.
+	raw := `{"crv":"Ed25519","kty":"OKP","x":"` + base64.RawURLEncoding.EncodeToString(key.private.Public().(ed25519.PublicKey)) + `"}`
+	if key.Thumbprint() != dpopHash([]byte(raw)) {
+		t.Fatal("incorrect thumbprint")
+	}
+}
