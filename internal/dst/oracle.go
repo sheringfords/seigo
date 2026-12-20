@@ -412,3 +412,68 @@ func checkRegister(ops []*Operation, limit int) (ok, conclusive bool) {
 	}
 	return search(make([]uint64, words), regState{})
 }
+
+// Policy-oracle violation kinds.
+const (
+	ViolationPolicyBypass       ViolationKind = "policy_bypass"
+	ViolationUndecidedDelivery  ViolationKind = "undecided_delivery"
+	ViolationDeniedButDelivered ViolationKind = "denied_but_delivered"
+)
+
+// PolicyOracle recomputes the policy over the bytes the target actually
+// received, rather than trusting what the gateway believed it forwarded.
+// It catches parser differentials (the gateway decided on one reading of a
+// request, the target acted on another), header/body mismatches, requests
+// that reached the target without any gateway decision, and requests
+// delivered despite a denial (for example late, delayed deliveries).
+type PolicyOracle struct {
+	// Policy returns nil if the delivered request is allowed.
+	Policy func(DeliveredRequest) error
+	// DecisionKey extracts the key linking a delivered request to its
+	// gateway decision (for example the Idempotency-Key header).
+	DecisionKey func(DeliveredRequest) string
+
+	mu        sync.Mutex
+	decisions map[string]bool
+}
+
+// RecordDecision records the gateway's allow/deny decision for key.
+func (o *PolicyOracle) RecordDecision(key string, allowed bool) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.decisions == nil {
+		o.decisions = make(map[string]bool)
+	}
+	// A key once denied stays denied: a later allow cannot launder an
+	// earlier denial of the same operation.
+	if prev, ok := o.decisions[key]; ok && !prev {
+		return
+	}
+	o.decisions[key] = allowed
+}
+
+// Check evaluates every delivered request.
+func (o *PolicyOracle) Check(delivered []DeliveredRequest) []Violation {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	var out []Violation
+	for _, d := range delivered {
+		key := ""
+		if o.DecisionKey != nil {
+			key = o.DecisionKey(d)
+		}
+		allowed, decided := o.decisions[key]
+		switch {
+		case !decided:
+			out = append(out, Violation{ViolationUndecidedDelivery, key, fmt.Sprintf("request #%d %s %s reached the target without a gateway decision", d.Seq, d.Method, d.URL)})
+		case !allowed:
+			out = append(out, Violation{ViolationDeniedButDelivered, key, fmt.Sprintf("request #%d was denied but delivered (late=%v)", d.Seq, d.Late)})
+		}
+		if o.Policy != nil {
+			if err := o.Policy(d); err != nil {
+				out = append(out, Violation{ViolationPolicyBypass, key, fmt.Sprintf("request #%d violates policy on received bytes: %v", d.Seq, err)})
+			}
+		}
+	}
+	return out
+}
