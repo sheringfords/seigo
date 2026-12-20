@@ -49,6 +49,12 @@ type Options struct {
 	Drivers      map[string]reconcile.Driver
 	// PendingStaleAfter overrides store.DefaultPendingStaleAfter (tests).
 	PendingStaleAfter time.Duration
+	// HTTPClient overrides the outbound HTTP client (used by RFC-005 DST).
+	HTTPClient *http.Client
+	// OwnerID overrides the server's dispatch owner identifier (used by RFC-005 DST).
+	OwnerID string
+	// Now overrides the clock used for timestamps (used by RFC-005 DST).
+	Now func() time.Time
 }
 
 // Server exposes the headless transparent REST effect proxy (/proxy/<target>/*),
@@ -78,6 +84,7 @@ type Server struct {
 	broker            *broker.Broker
 	ifcTracker        *ifc.Tracker
 	httpClient        *http.Client
+	nowFn             func() time.Time
 	mux               *http.ServeMux
 }
 
@@ -107,6 +114,26 @@ func New(opts Options) *Server {
 	if maxBody <= 0 {
 		maxBody = DefaultMaxBodyBytes
 	}
+	ownerID := strings.TrimSpace(opts.OwnerID)
+	if ownerID == "" {
+		ownerID = fmt.Sprintf("srv-%d-%s", os.Getpid(), newRunID())
+	}
+	httpClient := opts.HTTPClient
+	if httpClient == nil {
+		// Disable keep-alives (prevents silent net/http POST retry on TCP EOF),
+		// disable automatic redirects (prevents SSRF/cross-origin redirect leaks),
+		// and omit hardcoded client Timeout so per-target reqCtx timeouts govern.
+		httpClient = &http.Client{
+			Transport: &http.Transport{DisableKeepAlives: true},
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
+	}
+	nowFn := opts.Now
+	if nowFn == nil {
+		nowFn = func() time.Time { return time.Now().UTC() }
+	}
 	s := &Server{
 		cfg:          cfg,
 		store:        opts.Store,
@@ -115,7 +142,7 @@ func New(opts Options) *Server {
 		notifier:     opts.Notifier,
 		auth:         opts.Auth,
 		maxBodyBytes: maxBody,
-		ownerID:      fmt.Sprintf("srv-%d-%s", os.Getpid(), newRunID()),
+		ownerID:      ownerID,
 		pendingStaleAfter: func() time.Duration {
 			if opts.PendingStaleAfter > 0 {
 				return opts.PendingStaleAfter
@@ -135,16 +162,9 @@ func New(opts Options) *Server {
 		epochs:      gk.Epochs,
 		broker:      broker.New(),
 		ifcTracker:  ifc.NewTracker(opts.Store),
-		// Disable keep-alives (prevents silent net/http POST retry on TCP EOF),
-		// disable automatic redirects (prevents SSRF/cross-origin redirect leaks),
-		// and omit hardcoded client Timeout so per-target reqCtx timeouts govern.
-		httpClient: &http.Client{
-			Transport: &http.Transport{DisableKeepAlives: true},
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-		},
-		mux: http.NewServeMux(),
+		httpClient:  httpClient,
+		nowFn:       nowFn,
+		mux:         http.NewServeMux(),
 	}
 	s.registerRoutes()
 	return s
