@@ -3,7 +3,12 @@
 // virtual SimClock, a seeded SimRNG, a deterministic FaultInjector that
 // records a replayable trace, and an EffectOracle that checks simulated
 // histories for linearizability, exactly-once effects, duplicate writes and
-// stale-lease commits.
+// stale-lease commits. FaultyBackend models SIGKILL by freezing a
+// store.Backend at a kill point; Scheduler interleaves cooperative tasks at
+// seeded Yield/Sleep points; Env bundles a deterministic clock, RNG, HTTP
+// client (SimTransport, with delayed delivery), subprocess Executor and
+// signing identity; PolicyOracle recomputes policy over the bytes a target
+// actually received.
 //
 // Determinism contract: given the same seed, FaultConfig and the same
 // sequence of calls, every SimRNG draw, SimClock reading and FaultInjector

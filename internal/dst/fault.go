@@ -23,6 +23,26 @@ const (
 	FaultStorageBusy  FaultKind = "storage_busy"  // SQLITE_BUSY / lock contention
 	FaultStorageCrash FaultKind = "storage_crash" // process crash before the write is durable
 	FaultClockSkew    FaultKind = "clock_skew"    // node clock jumps by ±MaxClockSkew
+	// FaultNetDelay: the caller gives up (timeout) but the request is
+	// delivered later, after Delay, possibly after the caller retried.
+	FaultNetDelay FaultKind = "net_delayed_delivery"
+	// FaultProcessKill: SIGKILL at a storage operation. Phase "before" kills
+	// before the write is applied, "after" kills after it is durable but
+	// before the caller learns of it. The instance is frozen: no further
+	// operation, including cleanup/finalization, runs.
+	FaultProcessKill FaultKind = "process_kill"
+	// FaultStaleRead: a reconciliation probe is served by a stale replica.
+	FaultStaleRead FaultKind = "stale_replica_read"
+	// FaultDedupeExpiry: the target has forgotten (expired) an idempotency key.
+	FaultDedupeExpiry FaultKind = "dedupe_key_expired"
+	// FaultExecCrash: a subprocess is killed (phase before/after its effect).
+	FaultExecCrash FaultKind = "exec_crash"
+)
+
+// Kill / crash phases.
+const (
+	PhaseBefore = "before"
+	PhaseAfter  = "after"
 )
 
 // Fault domains.
@@ -30,6 +50,9 @@ const (
 	DomainNetwork = "network"
 	DomainStorage = "storage"
 	DomainClock   = "clock"
+	DomainProbe   = "probe"
+	DomainDedupe  = "dedupe"
+	DomainExec    = "exec"
 )
 
 // Injected fault errors.
@@ -40,6 +63,7 @@ var (
 	ErrStorageCrash   = errors.New("dst: injected storage crash before durable commit")
 	ErrInvalidConfig  = errors.New("dst: invalid fault config")
 	ErrReplayDiverged = errors.New("dst: replay diverged from recorded trace")
+	ErrProcessKilled  = errors.New("dst: process killed (SIGKILL); instance frozen")
 )
 
 // FaultConfig sets per-decision fault probabilities. Rates within one domain
@@ -51,6 +75,13 @@ type FaultConfig struct {
 	StorageBusyRate    float64 `json:"storage_busy_rate"`
 	StorageCrashRate   float64 `json:"storage_crash_rate"`
 	ClockSkewRate      float64 `json:"clock_skew_rate"`
+	NetworkDelayRate   float64 `json:"network_delay_rate"`
+	StorageKillRate    float64 `json:"storage_kill_rate"`
+	StaleReadRate      float64 `json:"stale_read_rate"`
+	DedupeExpiryRate   float64 `json:"dedupe_expiry_rate"`
+	ExecCrashRate      float64 `json:"exec_crash_rate"`
+	// DelayedDelivery is how late a FaultNetDelay request lands (default 45s).
+	DelayedDelivery time.Duration `json:"delayed_delivery"`
 	// MaxClockSkew bounds the magnitude of an injected skew (default 5s).
 	MaxClockSkew time.Duration `json:"max_clock_skew"`
 	// TimeoutDelay is the simulated time a timed-out caller waits (default 30s).
@@ -65,19 +96,22 @@ func (c FaultConfig) Validate() error {
 		"network_drop_rate": c.NetworkDropRate, "network_timeout_rate": c.NetworkTimeoutRate,
 		"network_5xx_rate": c.Network5xxRate, "storage_busy_rate": c.StorageBusyRate,
 		"storage_crash_rate": c.StorageCrashRate, "clock_skew_rate": c.ClockSkewRate,
+		"network_delay_rate": c.NetworkDelayRate, "storage_kill_rate": c.StorageKillRate,
+		"stale_read_rate": c.StaleReadRate, "dedupe_expiry_rate": c.DedupeExpiryRate,
+		"exec_crash_rate": c.ExecCrashRate,
 	}
 	for name, r := range rates {
 		if math.IsNaN(r) || r < 0 || r > 1 {
 			return fmt.Errorf("%w: %s=%v must be within [0,1]", ErrInvalidConfig, name, r)
 		}
 	}
-	if s := c.NetworkDropRate + c.NetworkTimeoutRate + c.Network5xxRate; s > 1 {
+	if s := c.NetworkDropRate + c.NetworkTimeoutRate + c.Network5xxRate + c.NetworkDelayRate; s > 1 {
 		return fmt.Errorf("%w: network rates sum to %v > 1", ErrInvalidConfig, s)
 	}
-	if s := c.StorageBusyRate + c.StorageCrashRate; s > 1 {
+	if s := c.StorageBusyRate + c.StorageCrashRate + c.StorageKillRate; s > 1 {
 		return fmt.Errorf("%w: storage rates sum to %v > 1", ErrInvalidConfig, s)
 	}
-	if c.MaxClockSkew < 0 || c.TimeoutDelay < 0 || c.MaxFaults < 0 {
+	if c.MaxClockSkew < 0 || c.TimeoutDelay < 0 || c.DelayedDelivery < 0 || c.MaxFaults < 0 {
 		return fmt.Errorf("%w: durations and max_faults must be non-negative", ErrInvalidConfig)
 	}
 	return nil
@@ -95,6 +129,7 @@ type FaultEvent struct {
 	Status     int           `json:"status,omitempty"`
 	Skew       time.Duration `json:"skew_ns,omitempty"`
 	Delay      time.Duration `json:"delay_ns,omitempty"`
+	Phase      string        `json:"phase,omitempty"`
 	AtUnixNano int64         `json:"at_unix_nano"`
 	Suppressed bool          `json:"suppressed,omitempty"`
 }
@@ -107,8 +142,11 @@ type NetworkFault struct {
 	Seq    uint64
 	Kind   FaultKind
 	Status int           // HTTP status for FaultNet5xx
-	Delay  time.Duration // simulated wait for FaultNetTimeout
+	Delay  time.Duration // caller wait (timeout) or late-delivery delay (delayed)
 }
+
+// Delivered reports whether the request reaches the server now.
+func (n NetworkFault) Delivered() bool { return n.Kind == FaultNone || n.Kind == FaultNetTimeout }
 
 // Err returns the transport error the caller should observe (nil for none
 // and for 5xx, which is a delivered response).
@@ -116,7 +154,7 @@ func (n NetworkFault) Err() error {
 	switch n.Kind {
 	case FaultNetDrop:
 		return ErrNetworkDrop
-	case FaultNetTimeout:
+	case FaultNetTimeout, FaultNetDelay:
 		return ErrNetworkTimeout
 	}
 	return nil
@@ -146,9 +184,9 @@ type FaultInjector struct {
 	replay     []FaultEvent
 	diverged   error
 
-	netDrop, netTimeout, net5xx uint64
-	stBusy, stCrash             uint64
-	skew                        uint64
+	netDrop, netTimeout, net5xx, netDelay uint64
+	stBusy, stCrash, stKill               uint64
+	skew, stale, dedupe, execCrash        uint64
 }
 
 // NewFaultInjector returns an injector seeded with seed. clock (may be nil)
@@ -163,6 +201,9 @@ func NewFaultInjector(seed uint64, cfg FaultConfig, clock Clock) (*FaultInjector
 	if cfg.TimeoutDelay == 0 {
 		cfg.TimeoutDelay = 30 * time.Second
 	}
+	if cfg.DelayedDelivery == 0 {
+		cfg.DelayedDelivery = 45 * time.Second
+	}
 	f := &FaultInjector{
 		cfg:        cfg,
 		seed:       seed,
@@ -173,9 +214,14 @@ func NewFaultInjector(seed uint64, cfg FaultConfig, clock Clock) (*FaultInjector
 	f.netDrop = threshold(cfg.NetworkDropRate)
 	f.netTimeout = f.netDrop + threshold(cfg.NetworkTimeoutRate)
 	f.net5xx = f.netTimeout + threshold(cfg.Network5xxRate)
+	f.netDelay = f.net5xx + threshold(cfg.NetworkDelayRate)
 	f.stBusy = threshold(cfg.StorageBusyRate)
 	f.stCrash = f.stBusy + threshold(cfg.StorageCrashRate)
+	f.stKill = f.stCrash + threshold(cfg.StorageKillRate)
 	f.skew = threshold(cfg.ClockSkewRate)
+	f.stale = threshold(cfg.StaleReadRate)
+	f.dedupe = threshold(cfg.DedupeExpiryRate)
+	f.execCrash = threshold(cfg.ExecCrashRate)
 	return f, nil
 }
 
@@ -274,31 +320,97 @@ func (f *FaultInjector) Network(op, target string) NetworkFault {
 			return FaultEvent{Kind: FaultNetTimeout, Delay: f.cfg.TimeoutDelay}
 		case roll < f.net5xx:
 			return FaultEvent{Kind: FaultNet5xx, Status: []int{500, 502, 503}[aux%3]}
+		case roll < f.netDelay:
+			return FaultEvent{Kind: FaultNetDelay, Delay: f.cfg.DelayedDelivery}
 		}
 		return FaultEvent{Kind: FaultNone}
 	})
 	return NetworkFault{Seq: ev.Seq, Kind: ev.Kind, Status: ev.Status, Delay: ev.Delay}
 }
 
-// Storage decides the fate of one storage operation; it returns nil,
-// ErrSQLiteBusy or ErrStorageCrash.
-func (f *FaultInjector) Storage(op, key string) error {
-	ev := f.decide(DomainStorage, op, key, func(roll, _ uint64) FaultEvent {
+// StorageFault is the injector's decision for one storage operation.
+type StorageFault struct {
+	Seq   uint64
+	Kind  FaultKind
+	Phase string // PhaseBefore / PhaseAfter for FaultProcessKill
+}
+
+// Err returns the error the storage caller observes.
+func (s StorageFault) Err() error {
+	switch s.Kind {
+	case FaultStorageBusy:
+		return ErrSQLiteBusy
+	case FaultStorageCrash:
+		return ErrStorageCrash
+	case FaultProcessKill:
+		return ErrProcessKilled
+	}
+	return nil
+}
+
+// StorageDecision decides the fate of one storage operation.
+func (f *FaultInjector) StorageDecision(op, key string) StorageFault {
+	ev := f.decide(DomainStorage, op, key, func(roll, aux uint64) FaultEvent {
 		switch {
 		case roll < f.stBusy:
 			return FaultEvent{Kind: FaultStorageBusy}
 		case roll < f.stCrash:
 			return FaultEvent{Kind: FaultStorageCrash}
+		case roll < f.stKill:
+			return FaultEvent{Kind: FaultProcessKill, Phase: []string{PhaseBefore, PhaseAfter}[aux%2]}
 		}
 		return FaultEvent{Kind: FaultNone}
 	})
-	switch ev.Kind {
-	case FaultStorageBusy:
-		return ErrSQLiteBusy
-	case FaultStorageCrash:
-		return ErrStorageCrash
-	}
-	return nil
+	return StorageFault{Seq: ev.Seq, Kind: ev.Kind, Phase: ev.Phase}
+}
+
+// Storage decides the fate of one storage operation; it returns nil,
+// ErrSQLiteBusy, ErrStorageCrash or ErrProcessKilled.
+func (f *FaultInjector) Storage(op, key string) error { return f.StorageDecision(op, key).Err() }
+
+// StaleRead decides whether a reconciliation probe of target is answered by
+// a stale replica (one that has not yet seen recent writes).
+func (f *FaultInjector) StaleRead(op, target string) bool {
+	return f.decide(DomainProbe, op, target, func(roll, _ uint64) FaultEvent {
+		if roll < f.stale {
+			return FaultEvent{Kind: FaultStaleRead}
+		}
+		return FaultEvent{Kind: FaultNone}
+	}).Kind == FaultStaleRead
+}
+
+// DedupeExpired decides whether the target has expired the idempotency key.
+func (f *FaultInjector) DedupeExpired(key string) bool {
+	return f.decide(DomainDedupe, "lookup", key, func(roll, _ uint64) FaultEvent {
+		if roll < f.dedupe {
+			return FaultEvent{Kind: FaultDedupeExpiry}
+		}
+		return FaultEvent{Kind: FaultNone}
+	}).Kind == FaultDedupeExpiry
+}
+
+// ExecFault is the injector's decision for one subprocess execution.
+type ExecFault struct {
+	Seq   uint64
+	Kind  FaultKind
+	Phase string
+}
+
+// Exec decides whether a subprocess named name is killed, and in which phase.
+func (f *FaultInjector) Exec(name string) ExecFault {
+	ev := f.decide(DomainExec, "run", name, func(roll, aux uint64) FaultEvent {
+		if roll < f.execCrash {
+			return FaultEvent{Kind: FaultExecCrash, Phase: []string{PhaseBefore, PhaseAfter}[aux%2]}
+		}
+		return FaultEvent{Kind: FaultNone}
+	})
+	return ExecFault{Seq: ev.Seq, Kind: ev.Kind, Phase: ev.Phase}
+}
+
+// LeaseExpiry returns node's (possibly skewed) view of a lease expiry: a
+// clock-skew fault shifts the instant the node believes the lease ends.
+func (f *FaultInjector) LeaseExpiry(node string, expires time.Time) time.Time {
+	return expires.Add(-f.ClockSkew(node))
 }
 
 // ClockSkew decides whether node's clock jumps, returning the skew to apply
