@@ -75,7 +75,9 @@ type Engine struct {
 	Guards   *guard.Kernel
 	// PendingStaleAfter overrides store.DefaultPendingStaleAfter (tests).
 	PendingStaleAfter time.Duration
-	ownerID           string
+	// Now optionally overrides wall-clock time for deterministic simulation (RFC-005).
+	Now     func() time.Time
+	ownerID string
 
 	activeMu sync.Mutex
 	active   map[string]struct{}
@@ -555,12 +557,23 @@ func (e *Engine) driverForAction(actionName string, act config.Action) (reconcil
 	return reconcile.FromConfig(act.Reconcile)
 }
 
+func (e *Engine) nowUTC() string {
+	if e != nil && e.Now != nil {
+		return e.Now().UTC().Format("2006-01-02T15:04:05.000000Z")
+	}
+	return nowUTC()
+}
+
 func (e *Engine) probeEventDetails(res reconcile.ProbeResult) map[string]any {
+	durMS := res.DurationMS
+	if e != nil && e.Now != nil {
+		durMS = 0
+	}
 	details := map[string]any{
 		"driver":      res.Driver,
 		"verdict":     string(res.Verdict),
 		"reason":      res.Reason,
-		"duration_ms": res.DurationMS,
+		"duration_ms": durMS,
 	}
 	if len(res.Evidence) > 0 {
 		details["evidence"] = res.Evidence
@@ -597,7 +610,7 @@ func (e *Engine) handleUncertainWithDriver(
 
 	switch probeRes.Verdict {
 	case reconcile.VerdictConfirmedCommitted:
-		now := nowUTC()
+		now := e.nowUTC()
 		reconciled := existing
 		reconciled.State = StateReconciled
 		reconciled.ReconciliationDisposition = DispositionSucceeded
@@ -682,7 +695,7 @@ func (e *Engine) handleUncertainWithDriver(
 		// RFC-001/SeigoKernel.tla quiescence gate: refuse absence-based retry while
 		// the original effect could still be queued in flight unless idempotent within retention.
 		actTimeout, _ := act.TimeoutDuration()
-		if ok, qReason := config.AbsentRetryQuiescenceCheck(act.EffectClass(), existing.UpdatedAt, time.Now().UTC(), actTimeout, config.DefaultQuiescenceGrace, act.DedupeRetentionDuration()); !ok {
+		if ok, qReason := config.AbsentRetryQuiescenceCheck(act.EffectClass(), existing.CreatedAt, existing.UpdatedAt, time.Now().UTC(), actTimeout, config.DefaultQuiescenceGrace, act.DedupeRetentionDuration()); !ok {
 			probeEv.Summary = fmt.Sprintf("Authoritative %s probe confirmed write absent, but automatic retry refused (%s): %s", probeRes.Driver, qReason, probeRes.Reason)
 			if _, err := e.Store.AppendEvent(ctx, e.Identity, probeEv); err != nil {
 				return nil, fmt.Errorf("record probe_confirmed_absent event: %w", err)
@@ -703,7 +716,7 @@ func (e *Engine) handleUncertainWithDriver(
 			ActionName:     existing.ActionName,
 			IdempotencyKey: existing.IdempotencyKey,
 			EventType:      proof.EventProbeInconclusive,
-			TimestampUTC:   nowUTC(),
+			TimestampUTC:   e.nowUTC(),
 			Actor:          autoActor,
 			Summary:        fmt.Sprintf("Authoritative %s probe inconclusive: %s", probeRes.Driver, probeRes.Reason),
 			Details:        e.probeEventDetails(probeRes),
@@ -1216,7 +1229,7 @@ func (e *Engine) AutoReconcileWithDriver(ctx context.Context, runID string, over
 
 	switch probeRes.Verdict {
 	case reconcile.VerdictConfirmedCommitted:
-		now := nowUTC()
+		now := e.nowUTC()
 		run.State = StateReconciled
 		run.ReconciliationDisposition = DispositionSucceeded
 		run.ReconciliationReason = probeRes.Reason
@@ -1264,7 +1277,7 @@ func (e *Engine) AutoReconcileWithDriver(ctx context.Context, runID string, over
 		return &AutoReconcileResult{Run: *run, Probe: probeRes}, nil
 
 	case reconcile.VerdictConfirmedAbsent:
-		now := nowUTC()
+		now := e.nowUTC()
 		run.State = StateReconciled
 		run.ReconciliationDisposition = DispositionFailed
 		run.ReconciliationReason = probeRes.Reason
@@ -1317,7 +1330,7 @@ func (e *Engine) AutoReconcileWithDriver(ctx context.Context, runID string, over
 			ActionName:     run.ActionName,
 			IdempotencyKey: run.IdempotencyKey,
 			EventType:      proof.EventProbeInconclusive,
-			TimestampUTC:   nowUTC(),
+			TimestampUTC:   e.nowUTC(),
 			Actor:          autoActor,
 			Summary:        fmt.Sprintf("Authoritative %s probe inconclusive: %s", probeRes.Driver, probeRes.Reason),
 			Details:        e.probeEventDetails(probeRes),
@@ -1347,7 +1360,7 @@ func (e *Engine) BuildProof(ctx context.Context, runID string) (*proof.Bundle, e
 
 	bundle := &proof.Bundle{
 		SchemaVersion: proof.SchemaVersion,
-		GeneratedAt:   nowUTC(),
+		GeneratedAt:   e.nowUTC(),
 		Run: proof.RunSummary{
 			RunID:                     run.ID,
 			ActionName:                proof.RedactTextSecrets(run.ActionName),

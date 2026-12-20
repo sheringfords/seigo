@@ -1,7 +1,9 @@
 package server
 
 import (
+	"crypto/rand"
 	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -127,20 +129,36 @@ func resolveSafeUpstreamURL(baseRaw, remainderPath, rawQuery string) (fullURL st
 	if cleaned == "/" && remainderPath == "" {
 		cleaned = ""
 	}
-	// Preserve operator-configured {{secret.<name>}} placeholders in base.Path
-	// without percent-encoding them so broker.ExpandURL can resolve them at dispatch.
+	// B3 (HIGH): preserve operator-configured {{secret.<name>}} placeholders ONLY
+	// within base.Path using a per-call random nonce marker, and unmask ONLY the
+	// base segment BEFORE appending caller path and query — so caller-supplied
+	// strings (e.g. ?echo=__SEIGO_SEC_0__) can NEVER expand into a secret.
+	var nonceBuf [12]byte
+	_, _ = rand.Read(nonceBuf[:])
+	noncePrefix := "__SEIGO_SEC_" + hex.EncodeToString(nonceBuf[:]) + "_"
 	var placeholders []string
 	maskedBasePath := secretPlaceholderRe.ReplaceAllStringFunc(base.Path, func(m string) string {
 		idx := len(placeholders)
 		placeholders = append(placeholders, m)
-		return fmt.Sprintf("__SEIGO_SEC_%d__", idx)
+		return fmt.Sprintf("%s%d__", noncePrefix, idx)
 	})
-	u := *base
-	basePath := strings.TrimRight(maskedBasePath, "/")
+
+	uBase := &url.URL{Scheme: base.Scheme, Host: base.Host, Path: strings.TrimRight(maskedBasePath, "/")}
+	if cleaned == "" {
+		uBase.Path = maskedBasePath
+	}
+	if uBase.Scheme != base.Scheme || uBase.Host != base.Host {
+		return "", "", "", errors.New("resolved URL escaped target host or scheme")
+	}
+	basePart := uBase.String()
+	for i, ph := range placeholders {
+		basePart = strings.ReplaceAll(basePart, fmt.Sprintf("%s%d__", noncePrefix, i), ph)
+	}
+
+	var callerPathPart string
 	if cleaned != "" {
-		u.Path = basePath + cleaned
-	} else {
-		u.Path = maskedBasePath
+		uCaller := &url.URL{Path: cleaned}
+		callerPathPart = uCaller.EscapedPath()
 	}
 	if rawQuery != "" {
 		q, qErr := url.ParseQuery(rawQuery)
@@ -148,14 +166,10 @@ func resolveSafeUpstreamURL(baseRaw, remainderPath, rawQuery string) (fullURL st
 			return "", "", "", fmt.Errorf("invalid query string: %w", qErr)
 		}
 		canonicalQuery = q.Encode()
-		u.RawQuery = canonicalQuery
 	}
-	if u.Scheme != base.Scheme || u.Host != base.Host {
-		return "", "", "", errors.New("resolved URL escaped target host or scheme")
-	}
-	resolvedStr := u.String()
-	for i, ph := range placeholders {
-		resolvedStr = strings.ReplaceAll(resolvedStr, fmt.Sprintf("__SEIGO_SEC_%d__", i), ph)
+	resolvedStr := basePart + callerPathPart
+	if canonicalQuery != "" {
+		resolvedStr += "?" + canonicalQuery
 	}
 	return resolvedStr, cleaned, canonicalQuery, nil
 }

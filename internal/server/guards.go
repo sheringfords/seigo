@@ -257,7 +257,7 @@ func (s *Server) handleLeaseIssue(w http.ResponseWriter, r *http.Request) {
 		ResourcePrefix: req.ResourcePrefix,
 		MaxCalls:       req.MaxCalls,
 		MaxAmount:      req.MaxAmount,
-		ExpiresAt:      time.Now().UTC().Add(ttl).Format(time.RFC3339Nano),
+		ExpiresAt:      s.now().Add(ttl).Format(time.RFC3339Nano),
 	}
 	var issued *lease.Lease
 	if req.ParentLease != nil {

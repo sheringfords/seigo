@@ -55,6 +55,8 @@ type Options struct {
 	OwnerID string
 	// Now overrides the clock used for timestamps (used by RFC-005 DST).
 	Now func() time.Time
+	// NewRunID overrides run ID generation (used by RFC-005 DST for deterministic event hashes).
+	NewRunID func() string
 }
 
 // Server exposes the headless transparent REST effect proxy (/proxy/<target>/*),
@@ -85,6 +87,7 @@ type Server struct {
 	ifcTracker        *ifc.Tracker
 	httpClient        *http.Client
 	nowFn             func() time.Time
+	newRunIDFn        func() string
 	mux               *http.ServeMux
 }
 
@@ -98,6 +101,7 @@ func New(opts Options) *Server {
 	if eng == nil {
 		eng = engine.New(cfg, opts.Store, opts.Identity, opts.WorkDir)
 		eng.Notifier = opts.Notifier
+		eng.Now = opts.Now
 	}
 	var txCoord *tx.Coordinator
 	if opts.Store != nil {
@@ -134,6 +138,10 @@ func New(opts Options) *Server {
 	if nowFn == nil {
 		nowFn = func() time.Time { return time.Now().UTC() }
 	}
+	newRunIDFn := opts.NewRunID
+	if newRunIDFn == nil {
+		newRunIDFn = newRunID
+	}
 	s := &Server{
 		cfg:          cfg,
 		store:        opts.Store,
@@ -164,6 +172,7 @@ func New(opts Options) *Server {
 		ifcTracker:  ifc.NewTracker(opts.Store),
 		httpClient:  httpClient,
 		nowFn:       nowFn,
+		newRunIDFn:  newRunIDFn,
 		mux:         http.NewServeMux(),
 	}
 	s.registerRoutes()
@@ -732,10 +741,10 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 		"path":   opPath,
 		"body":   string(canonBody),
 	})
-	now := nowUTC()
+	now := s.nowUTC()
 
 	candidate := store.RunRecord{
-		ID:              newRunID(),
+		ID:              s.newRunID(),
 		ActionName:      actionName,
 		IdempotencyKey:  opKey,
 		Inputs:          inputs,
@@ -810,7 +819,7 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 		ActionName:     run.ActionName,
 		IdempotencyKey: run.IdempotencyKey,
 		EventType:      proof.EventAuthorized,
-		TimestampUTC:   nowUTC(),
+		TimestampUTC:   s.nowUTC(),
 		Actor:          "http-proxy",
 		Summary:        fmt.Sprintf("Authorized %s %s (key=%s)", r.Method, proof.RedactTextSecrets(upstreamURL), opKey),
 	}); err != nil {
@@ -819,7 +828,7 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if polRes.Decision == policy.DecisionRequireApproval {
-		ok, err := s.store.TransitionRunState(r.Context(), run.ID, engine.StatePending, engine.StateAwaitingApproval, "", nowUTC())
+		ok, err := s.store.TransitionRunState(r.Context(), run.ID, engine.StatePending, engine.StateAwaitingApproval, "", s.nowUTC())
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": fmt.Sprintf("persist awaiting_approval: %v", err)})
 			return
@@ -833,7 +842,7 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 			ActionName:     run.ActionName,
 			IdempotencyKey: run.IdempotencyKey,
 			EventType:      proof.EventApprovalRequested,
-			TimestampUTC:   nowUTC(),
+			TimestampUTC:   s.nowUTC(),
 			Actor:          "http-proxy",
 			Summary:        fmt.Sprintf("Approval required (%s)", polRes.Reason),
 		}); err != nil {
@@ -857,7 +866,7 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 		// via CAS so retrying the same idempotency key after the lock clears succeeds cleanly,
 		// while raw PENDING runs can never be stolen mid-evaluation.
 		if errors.Is(gErr, guard.ErrResourceConflict) {
-			_, _ = s.store.TransitionRunState(r.Context(), run.ID, engine.StatePending, engine.StateRetryableConflict, gErr.Error(), nowUTC())
+			_, _ = s.store.TransitionRunState(r.Context(), run.ID, engine.StatePending, engine.StateRetryableConflict, gErr.Error(), s.nowUTC())
 		} else {
 			_ = s.failPolicyRun(r.Context(), run, gErr.Error())
 		}
@@ -865,8 +874,8 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 	}
 
 	leaseTTL := targetTimeout(target) + 30*time.Second
-	leaseExp := time.Now().UTC().Add(leaseTTL).Format(time.RFC3339Nano)
-	gen, claimed, err := s.store.ClaimDispatchLease(r.Context(), run.ID, engine.StatePending, s.ownerID, leaseExp, nowUTC())
+	leaseExp := s.now().Add(leaseTTL).Format(time.RFC3339Nano)
+	gen, claimed, err := s.store.ClaimDispatchLease(r.Context(), run.ID, engine.StatePending, s.ownerID, leaseExp, s.nowUTC())
 	if err != nil {
 		_ = s.finalizeFencing(gc, false, true)
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": fmt.Sprintf("claim dispatch lease: %v", err)})
@@ -897,7 +906,7 @@ func (s *Server) handleExistingRESTRun(
 	incomingRPCID json.RawMessage,
 ) {
 	// Round 5 B1-M1: a PENDING run whose creator crashed must not brick its key.
-	if _, err := store.RecoverStalePending(r.Context(), s.store, &existing, s.pendingStaleAfter, time.Now().UTC()); err != nil {
+	if _, err := store.RecoverStalePending(r.Context(), s.store, &existing, s.pendingStaleAfter, s.now()); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": fmt.Sprintf("recover stale pending: %v", err)})
 		return
 	}
@@ -964,12 +973,12 @@ func (s *Server) handleExistingRESTRun(
 		uncEffect := effectForRun(target, existing.Inputs)
 		uncRules := config.RulesFor(uncEffect)
 		blockedDetail := existing.ErrorSummary
-		if config.ProbeFreeRetryAllowed(uncEffect, uncRules, retentionForRun(target, existing.Inputs), existing.CreatedAt, time.Now().UTC()) {
+		if config.ProbeFreeRetryAllowed(uncEffect, uncRules, retentionForRun(target, existing.Inputs), existing.CreatedAt, s.now()) {
 			// RFC-002: read_only / idempotent targets permit one bounded same-key
 			// re-dispatch without a probe (the target dedupes on Idempotency-Key).
 			ev := proof.Event{
 				RunID: existing.ID, ActionName: existing.ActionName, IdempotencyKey: existing.IdempotencyKey,
-				EventType: proof.EventEffectRetryAuthorized, TimestampUTC: nowUTC(), Actor: "seigo",
+				EventType: proof.EventEffectRetryAuthorized, TimestampUTC: s.nowUTC(), Actor: "seigo",
 				Summary: fmt.Sprintf("Effect class %s permits a bounded same-key re-dispatch of an UNCERTAIN run without a probe (RFC-002)", uncEffect),
 				Details: map[string]any{"effect": string(uncEffect)},
 			}
@@ -986,7 +995,7 @@ func (s *Server) handleExistingRESTRun(
 			autoActor := "seigo-auto:" + probeRes.Driver
 			switch probeRes.Verdict {
 			case reconcile.VerdictConfirmedCommitted:
-				now := nowUTC()
+				now := s.nowUTC()
 				reconciled := existing
 				reconciled.State = engine.StateReconciled
 				reconciled.ReconciliationDisposition = engine.DispositionSucceeded
@@ -1018,7 +1027,7 @@ func (s *Server) handleExistingRESTRun(
 			case reconcile.VerdictConfirmedAbsent:
 				probeEv := proof.Event{
 					RunID: existing.ID, ActionName: existing.ActionName, IdempotencyKey: existing.IdempotencyKey,
-					EventType: proof.EventProbeConfirmedAbsent, TimestampUTC: nowUTC(), Actor: autoActor,
+					EventType: proof.EventProbeConfirmedAbsent, TimestampUTC: s.nowUTC(), Actor: autoActor,
 					Summary: probeRes.Reason, Details: map[string]any{"driver": probeRes.Driver, "evidence": probeRes.Evidence},
 				}
 				if !uncRules.AllowAbsentRetry {
@@ -1026,7 +1035,7 @@ func (s *Server) handleExistingRESTRun(
 					probeEv.Summary = fmt.Sprintf("probe confirmed absent, but effect class %s forbids automatic retry; human reconciliation required: %s", uncEffect, probeRes.Reason)
 					_, _ = s.store.AppendEvent(r.Context(), s.identity, probeEv)
 					blockedDetail = fmt.Sprintf("effect class %s: CONFIRMED_ABSENT requires human reconciliation, never automatic retry", uncEffect)
-				} else if ok, qReason := config.AbsentRetryQuiescenceCheck(uncEffect, existing.UpdatedAt, s.nowFn(), targetTimeout(target), config.DefaultQuiescenceGrace, retentionForRun(target, existing.Inputs)); !ok {
+				} else if ok, qReason := config.AbsentRetryQuiescenceCheck(uncEffect, existing.CreatedAt, existing.UpdatedAt, s.now(), targetTimeout(target), config.DefaultQuiescenceGrace, retentionForRun(target, existing.Inputs)); !ok {
 					// RFC-001/SeigoKernel.tla quiescence gate: refuse absence-based retry before quiescence.
 					probeEv.Summary = fmt.Sprintf("probe confirmed absent, but automatic retry refused (%s): %s", qReason, probeRes.Reason)
 					_, _ = s.store.AppendEvent(r.Context(), s.identity, probeEv)
@@ -1096,7 +1105,7 @@ func (s *Server) handleExistingRESTRun(
 			return
 		}
 		if polRes.Decision == policy.DecisionRequireApproval {
-			_, _ = s.store.TransitionRunState(r.Context(), existing.ID, engine.StateRetryableConflict, engine.StateAwaitingApproval, "", nowUTC())
+			_, _ = s.store.TransitionRunState(r.Context(), existing.ID, engine.StateRetryableConflict, engine.StateAwaitingApproval, "", s.nowUTC())
 			writeJSON(w, http.StatusAccepted, map[string]any{
 				"approval_required": true, "state": engine.StateAwaitingApproval,
 				"run_id": existing.ID, "operation_key": existing.IdempotencyKey, "reason": polRes.Reason,
@@ -1110,8 +1119,8 @@ func (s *Server) handleExistingRESTRun(
 		}
 		retryGC := &guardContext{req: restoredReq, fencingTok: tok}
 		leaseTTL := targetTimeout(target) + 30*time.Second
-		leaseExp := time.Now().UTC().Add(leaseTTL).Format(time.RFC3339Nano)
-		gen, claimed, err := s.store.ClaimDispatchLease(r.Context(), existing.ID, engine.StateRetryableConflict, s.ownerID, leaseExp, nowUTC())
+		leaseExp := s.now().Add(leaseTTL).Format(time.RFC3339Nano)
+		gen, claimed, err := s.store.ClaimDispatchLease(r.Context(), existing.ID, engine.StateRetryableConflict, s.ownerID, leaseExp, s.nowUTC())
 		if err != nil {
 			_ = s.finalizeFencing(retryGC, false, true)
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": fmt.Sprintf("claim retryable lease: %v", err)})
@@ -1188,10 +1197,10 @@ func (s *Server) controlledRESTRetry(
 	}
 	retryGC := &guardContext{req: restoredReq, fencingTok: retryTok, effect: effect}
 
-	now := nowUTC()
+	now := s.nowUTC()
 	authEv.TimestampUTC = now
 	leaseTTL := targetTimeout(target) + 30*time.Second
-	leaseExp := time.Now().UTC().Add(leaseTTL).Format(time.RFC3339Nano)
+	leaseExp := s.now().Add(leaseTTL).Format(time.RFC3339Nano)
 	gen, claimed, err := s.store.ClaimAbsentRetryLease(r.Context(), s.identity, existing.ID, s.ownerID, leaseExp, now, store.MaxAbsentRetries, authEv)
 	if err != nil {
 		_ = s.finalizeFencing(retryGC, false, true)
@@ -1236,13 +1245,13 @@ func (s *Server) dispatchRESTClaimed(
 		run.State = engine.StateFailed
 		run.DispatchPID = 0
 		run.ErrorSummary = "origin_pin_violation: " + pinErr.Error()
-		run.UpdatedAt = nowUTC()
+		run.UpdatedAt = s.nowUTC()
 		finCtx, finCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer finCancel()
 		_ = s.completeDispatched(finCtx, run)
 		_, _ = s.store.AppendEvent(finCtx, s.identity, proof.Event{
 			RunID: run.ID, ActionName: run.ActionName, IdempotencyKey: run.IdempotencyKey,
-			EventType: proof.EventFailed, TimestampUTC: nowUTC(), Actor: "http-proxy",
+			EventType: proof.EventFailed, TimestampUTC: s.nowUTC(), Actor: "http-proxy",
 			Summary: run.ErrorSummary,
 		})
 		_ = s.finalizeFencing(gc, false, true)
@@ -1252,7 +1261,7 @@ func (s *Server) dispatchRESTClaimed(
 	// Never dispatch externally if recording the dispatched event fails.
 	if _, err := s.store.AppendEvent(ctx, s.identity, proof.Event{
 		RunID: run.ID, ActionName: run.ActionName, IdempotencyKey: run.IdempotencyKey,
-		EventType: proof.EventDispatched, TimestampUTC: nowUTC(), Actor: "http-proxy",
+		EventType: proof.EventDispatched, TimestampUTC: s.nowUTC(), Actor: "http-proxy",
 		Summary: fmt.Sprintf("Dispatched %s %s with Idempotency-Key", method, proof.RedactTextSecrets(upstreamURL)),
 	}); err != nil {
 		_ = s.finalizeFencing(gc, false, true)
@@ -1408,7 +1417,7 @@ func (s *Server) dispatchRESTClaimed(
 	run.ExitCode = &statusCode
 	run.DispatchPID = 0
 	run.TargetOutput = string(respBody)
-	run.UpdatedAt = nowUTC()
+	run.UpdatedAt = s.nowUTC()
 
 	// Only HTTP 2xx with valid non-error MCP payload is REPORTED_SUCCESS;
 	// 4xx or MCP error/isError is FAILED; unparsable MCP 2xx is UNCERTAIN.
@@ -1454,7 +1463,7 @@ func (s *Server) dispatchRESTClaimed(
 		}
 		if _, err := s.store.AppendEvent(finCtx, s.identity, proof.Event{
 			RunID: run.ID, ActionName: run.ActionName, IdempotencyKey: run.IdempotencyKey,
-			EventType: proof.EventFailed, TimestampUTC: nowUTC(), Actor: "upstream-http",
+			EventType: proof.EventFailed, TimestampUTC: s.nowUTC(), Actor: "upstream-http",
 			Summary: run.ErrorSummary,
 		}); err != nil {
 			_ = s.finalizeFencing(gc, false, true)
@@ -1486,7 +1495,7 @@ func (s *Server) dispatchRESTClaimed(
 	}
 	if _, err := s.store.AppendEvent(finCtx, s.identity, proof.Event{
 		RunID: run.ID, ActionName: run.ActionName, IdempotencyKey: run.IdempotencyKey,
-		EventType: proof.EventTargetReported, TimestampUTC: nowUTC(), Actor: "upstream-http",
+		EventType: proof.EventTargetReported, TimestampUTC: s.nowUTC(), Actor: "upstream-http",
 		Summary: fmt.Sprintf("Upstream returned HTTP %d", statusCode),
 	}); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": fmt.Sprintf("persist target_reported event: %v", err), "run_id": run.ID})
@@ -1498,7 +1507,7 @@ func (s *Server) dispatchRESTClaimed(
 		w.Header().Set("X-Seigo-Fence-Warning", fErr.Error())
 		_, _ = s.store.AppendEvent(finCtx, s.identity, proof.Event{
 			RunID: run.ID, ActionName: run.ActionName, IdempotencyKey: run.IdempotencyKey,
-			EventType: "fencing_warning", TimestampUTC: nowUTC(), Actor: "http-proxy",
+			EventType: "fencing_warning", TimestampUTC: s.nowUTC(), Actor: "http-proxy",
 			Summary: fmt.Sprintf("Fence commit warning after REPORTED_SUCCESS: %v", fErr),
 		})
 	}
@@ -1550,10 +1559,10 @@ func (s *Server) dispatchApprovedProxyRun(ctx context.Context, run store.RunReco
 	effect := effectForRun(target, run.Inputs)
 	if _, polErr := policy.EvaluateDeny(target.Policy, bodyParams); polErr != nil {
 		reason := "policy denied at approval time: " + polErr.Error()
-		if ok, _ := s.store.TransitionRunState(ctx, run.ID, engine.StateAwaitingApproval, engine.StateFailed, reason, nowUTC()); ok {
+		if ok, _ := s.store.TransitionRunState(ctx, run.ID, engine.StateAwaitingApproval, engine.StateFailed, reason, s.nowUTC()); ok {
 			_, _ = s.store.AppendEvent(ctx, s.identity, proof.Event{
 				RunID: run.ID, ActionName: run.ActionName, IdempotencyKey: run.IdempotencyKey,
-				EventType: proof.EventFailed, TimestampUTC: nowUTC(), Actor: actor, Summary: reason,
+				EventType: proof.EventFailed, TimestampUTC: s.nowUTC(), Actor: actor, Summary: reason,
 			})
 		}
 		updated, _ := s.store.GetRunByID(ctx, run.ID)
@@ -1569,8 +1578,8 @@ func (s *Server) dispatchApprovedProxyRun(ctx context.Context, run store.RunReco
 	}
 	gc := &guardContext{req: restoredReq, fencingTok: tok, effect: effect}
 
-	leaseExp := time.Now().UTC().Add(targetTimeout(target) + 30*time.Second).Format(time.RFC3339Nano)
-	gen, claimed, err := s.store.ClaimDispatchLease(ctx, run.ID, engine.StateAwaitingApproval, s.ownerID, leaseExp, nowUTC())
+	leaseExp := s.now().Add(targetTimeout(target) + 30*time.Second).Format(time.RFC3339Nano)
+	gen, claimed, err := s.store.ClaimDispatchLease(ctx, run.ID, engine.StateAwaitingApproval, s.ownerID, leaseExp, s.nowUTC())
 	if err != nil {
 		_ = s.finalizeFencing(gc, false, true)
 		return nil, http.StatusInternalServerError, fmt.Errorf("claim approval lease: %w", err)
@@ -1586,7 +1595,7 @@ func (s *Server) dispatchApprovedProxyRun(ctx context.Context, run store.RunReco
 	run.LeaseExpiresAt = leaseExp
 	if _, err := s.store.AppendEvent(ctx, s.identity, proof.Event{
 		RunID: run.ID, ActionName: run.ActionName, IdempotencyKey: run.IdempotencyKey,
-		EventType: proof.EventApproved, TimestampUTC: nowUTC(), Actor: actor,
+		EventType: proof.EventApproved, TimestampUTC: s.nowUTC(), Actor: actor,
 		Summary: fmt.Sprintf("Run approved by %s", actor),
 	}); err != nil {
 		_ = s.finalizeFencing(gc, false, true)
@@ -1637,6 +1646,12 @@ func (s *Server) handleHTTPMCPProxy(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if rpcReq.Method != "tools/call" {
+		// B1 (CRITICAL): enforce IFC sink guard on ALL HTTP-MCP methods (ping,
+		// resources/read, prompts/get, completion/complete, etc.), not just tools/call.
+		w.Header().Set(protocol.HeaderProtocol, protocol.ProtocolVersion)
+		if !s.enforceIFCSinkGuard(w, r, principal, targetName, target, rpcReq.Method, rawBody) {
+			return
+		}
 		s.forwardRawPOST(w, r, target.BaseURL, target, rawBody, "")
 		return
 	}
@@ -1681,10 +1696,43 @@ func (s *Server) handleHTTPMCPProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	opKey, err := identity.ForMCPTool("http-mcp:"+targetName, params.Name, params.Arguments)
-	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+	// B2 (HIGH): honor explicit X-Seigo-Key / Idempotency-Key (rejecting mismatches
+	// with 400) and namespace both explicit and implicit MCP keys by authenticated
+	// principal so two principals never collide with 403.
+	explicitKey := strings.TrimSpace(r.Header.Get("X-Seigo-Key"))
+	idemHdr := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
+	if explicitKey != "" && idemHdr != "" && explicitKey != idemHdr {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "conflicting X-Seigo-Key and Idempotency-Key headers"})
 		return
+	}
+	if explicitKey == "" {
+		explicitKey = idemHdr
+	}
+	var opKey string
+	if explicitKey != "" {
+		if principal.Enforced && strings.TrimSpace(principal.Principal) != "" {
+			opKey, err = protocol.CanonicalKey(protocol.KeyInput{
+				Principal:   principal.Principal,
+				Target:      "mcp:" + targetName,
+				ExplicitKey: explicitKey,
+			})
+			if err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": fmt.Sprintf("invalid explicit key: %v", err)})
+				return
+			}
+		} else {
+			opKey = explicitKey
+		}
+	} else {
+		mcpScope := "http-mcp:" + targetName
+		if principal.Enforced && strings.TrimSpace(principal.Principal) != "" {
+			mcpScope = "http-mcp:" + principal.Principal + ":" + targetName
+		}
+		opKey, err = identity.ForMCPTool(mcpScope, params.Name, params.Arguments)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
 	}
 	inputs := map[string]string{
 		"_seigo_target":    targetName,
@@ -1703,10 +1751,10 @@ func (s *Server) handleHTTPMCPProxy(w http.ResponseWriter, r *http.Request) {
 	}
 	guard.PersistToInputs(inputs, gc.req)
 	inputHash, _ := proof.HashInputs(inputs)
-	now := nowUTC()
+	now := s.nowUTC()
 
 	run, created, err := s.store.CreateRunIfNotExists(r.Context(), store.RunRecord{
-		ID: newRunID(), ActionName: actionName, IdempotencyKey: opKey,
+		ID: s.newRunID(), ActionName: actionName, IdempotencyKey: opKey,
 		Inputs: inputs, InputHash: inputHash, State: engine.StatePending,
 		CommandRendered: "mcp-http " + params.Name, CreatedAt: now, UpdatedAt: now,
 	})
@@ -1766,7 +1814,7 @@ func (s *Server) handleHTTPMCPProxy(w http.ResponseWriter, r *http.Request) {
 
 	if _, err := s.store.AppendEvent(r.Context(), s.identity, proof.Event{
 		RunID: run.ID, ActionName: run.ActionName, IdempotencyKey: run.IdempotencyKey,
-		EventType: proof.EventAuthorized, TimestampUTC: nowUTC(), Actor: "mcp-http-proxy",
+		EventType: proof.EventAuthorized, TimestampUTC: s.nowUTC(), Actor: "mcp-http-proxy",
 		Summary: fmt.Sprintf("Authorized HTTP MCP tool %s", params.Name),
 	}); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": fmt.Sprintf("persist authorized event: %v", err)})
@@ -1774,7 +1822,7 @@ func (s *Server) handleHTTPMCPProxy(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if polRes.Decision == policy.DecisionRequireApproval {
-		ok, err := s.store.TransitionRunState(r.Context(), run.ID, engine.StatePending, engine.StateAwaitingApproval, "", nowUTC())
+		ok, err := s.store.TransitionRunState(r.Context(), run.ID, engine.StatePending, engine.StateAwaitingApproval, "", s.nowUTC())
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": fmt.Sprintf("persist awaiting_approval: %v", err)})
 			return
@@ -1785,7 +1833,7 @@ func (s *Server) handleHTTPMCPProxy(w http.ResponseWriter, r *http.Request) {
 		}
 		if _, err := s.store.AppendEvent(r.Context(), s.identity, proof.Event{
 			RunID: run.ID, ActionName: run.ActionName, IdempotencyKey: run.IdempotencyKey,
-			EventType: proof.EventApprovalRequested, TimestampUTC: nowUTC(), Actor: "mcp-http-proxy",
+			EventType: proof.EventApprovalRequested, TimestampUTC: s.nowUTC(), Actor: "mcp-http-proxy",
 			Summary: fmt.Sprintf("Approval required (%s)", polRes.Reason),
 		}); err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": fmt.Sprintf("persist approval_requested: %v", err)})
@@ -1805,15 +1853,15 @@ func (s *Server) handleHTTPMCPProxy(w http.ResponseWriter, r *http.Request) {
 
 	if gErr := s.enforceExecutionGuards(w, gc, target, argParams); gErr != nil {
 		if errors.Is(gErr, guard.ErrResourceConflict) {
-			_, _ = s.store.TransitionRunState(r.Context(), run.ID, engine.StatePending, engine.StateRetryableConflict, gErr.Error(), nowUTC())
+			_, _ = s.store.TransitionRunState(r.Context(), run.ID, engine.StatePending, engine.StateRetryableConflict, gErr.Error(), s.nowUTC())
 		} else {
 			_ = s.failPolicyRun(r.Context(), run, gErr.Error())
 		}
 		return
 	}
 
-	leaseExp := time.Now().UTC().Add(targetTimeout(target) + 30*time.Second).Format(time.RFC3339Nano)
-	gen, claimed, err := s.store.ClaimDispatchLease(r.Context(), run.ID, engine.StatePending, s.ownerID, leaseExp, nowUTC())
+	leaseExp := s.now().Add(targetTimeout(target) + 30*time.Second).Format(time.RFC3339Nano)
+	gen, claimed, err := s.store.ClaimDispatchLease(r.Context(), run.ID, engine.StatePending, s.ownerID, leaseExp, s.nowUTC())
 	if err != nil {
 		_ = s.finalizeFencing(gc, false, true)
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": fmt.Sprintf("claim dispatch lease: %v", err)})
@@ -2063,12 +2111,12 @@ func (s *Server) forwardRawPOST(w http.ResponseWriter, r *http.Request, upstream
 }
 
 func (s *Server) failPolicyRun(ctx context.Context, run store.RunRecord, reason string) error {
-	_, err := s.store.TransitionRunState(ctx, run.ID, engine.StatePending, engine.StateFailed, reason, nowUTC())
+	_, err := s.store.TransitionRunState(ctx, run.ID, engine.StatePending, engine.StateFailed, reason, s.nowUTC())
 	return err
 }
 
 func (s *Server) markProxyUncertain(ctx context.Context, run *store.RunRecord, reason string) error {
-	now := nowUTC()
+	now := s.nowUTC()
 	run.State = engine.StateUncertain
 	run.DispatchPID = 0
 	run.ErrorSummary = reason
@@ -2114,6 +2162,24 @@ func newRunID() string {
 	b := make([]byte, 8)
 	_, _ = rand.Read(b)
 	return "run_" + hex.EncodeToString(b)
+}
+
+func (s *Server) now() time.Time {
+	if s != nil && s.nowFn != nil {
+		return s.nowFn().UTC()
+	}
+	return time.Now().UTC()
+}
+
+func (s *Server) nowUTC() string {
+	return s.now().Format("2006-01-02T15:04:05.000000Z")
+}
+
+func (s *Server) newRunID() string {
+	if s != nil && s.newRunIDFn != nil {
+		return s.newRunIDFn()
+	}
+	return newRunID()
 }
 
 func nowUTC() string {
