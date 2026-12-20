@@ -1,0 +1,103 @@
+# RFC-005: Deterministic Simulation Testing of the Real Kernel
+
+| Field | Value |
+| :--- | :--- |
+| Status | Accepted (v0.6). Implementation lands separately in `internal/dst/` and `internal/sim/` |
+| Depends on | RFC-001 (oracles are the TLA+ invariants) |
+
+## 1. Summary
+
+`make sim` already runs 5,000 seeded fault schedules. Most of those schedules
+drive *re-implementations* of the protocol, such as hand-written CAS sequences
+against the store. They do not run the compiled `engine`, `server` and `tx`
+code paths under fault.
+
+RFC-005 adopts the FoundationDB / TigerBeetle discipline:
+
+> The production protocol code runs, unmodified, inside a simulator that owns
+> every source of non-determinism. Any failing seed reproduces bit-for-bit.
+
+## 2. Sources of non-determinism
+
+| Source | Production | Simulation |
+| :--- | :--- | :--- |
+| Clock | `time.Now()` | `dst.SimClock`: virtual time that advances only through `Advance(d)` or the scheduler's timers |
+| Randomness | `crypto/rand` (run IDs, owner IDs, lease IDs) | `dst.RNG`: seeded PCG stream. IDs are derived from it |
+| Network | `net/http` client, stdio pipes | `dst.Network`: in-memory transport with seeded drop-before-write, drop-after-write (TCP EOF after commit), delay, duplicate and reorder |
+| Storage | SQLite WAL / PostgreSQL | `dst.FaultyBackend`: wraps a real `store.Backend` and injects `fail_before`, `fail_after_commit` ("crash after write, before ack") and latency at named points |
+| Process crash | `SIGKILL` | `dst.Crash`: abandons an `engine.Engine`, `server.Server` or `tx.Coordinator` instance mid-operation (its goroutine is fenced out by context cancellation) and restarts a fresh instance on the same store with a new owner ID |
+| Signing key | random Ed25519 | `ed25519.NewKeyFromSeed(seed)`, so event hashes are reproducible |
+
+Production code receives these through narrow interfaces injected at
+construction time (`engine.Engine.Clock`, `server.Options.Clock`,
+`tx.Coordinator.Clock`, `guard.Kernel` managers' `now` functions,
+`store.Backend` wrappers). Each interface defaults to the real
+implementation, so production behaviour does not change.
+
+```go
+type Clock interface { Now() time.Time; After(d time.Duration) <-chan time.Time }
+type RNG   interface { Uint64() uint64; Intn(n int) int }
+type Fault interface { Should(point string) bool } // seeded per point
+```
+
+## 3. Harness
+
+`internal/sim` gains a DST harness (`sim.RunDST(seed, steps)`):
+
+1. Build the **real** `engine.Engine`, `server.Server` (via `httptest`
+   handlers on the in-memory network), `tx.Coordinator` and `guard.Kernel` on
+   a `FaultyBackend` over a temporary SQLite store.
+2. A seeded scheduler picks the next step from a weighted menu:
+   - submit a run (CLI, HTTP or MCP);
+   - duplicate-submit the same key;
+   - approve;
+   - advance the clock past a lease TTL;
+   - crash and restart an instance;
+   - run a probe;
+   - compensate a saga;
+   - reopen the database.
+3. The external target is a deterministic in-memory model that counts *applied*
+   effects per operation key. This is the ground truth the TLA+ spec calls
+   `applied[r]`.
+4. After every step the harness checks the oracles below. On violation it
+   prints the seed, the step index and a minimal replay command:
+   `go run ./cmd/seigo-sim --dst --seed <s> --steps <n>`.
+
+## 4. Oracles
+
+| Oracle | Checks | Source |
+| :--- | :--- | :--- |
+| Effect count | `applied[key] ≤ 1` for non-idempotent classes; ≤ 1 *distinct* application for `idempotent` (dedupe at target) | `NoDoubleExecution` |
+| Transition legality | Every observed `(from, to)` state change of every run is in `store.LegalRunTransitions` | `OnlyLegalTransitions` |
+| Terminal immutability | Once terminal, a run's state, disposition and output never change | `TerminalImmutability` |
+| Policy | Every dispatched run has `authorized` (and `approved` when required) events before `dispatched` | `NoPolicyBypass` |
+| Lease monotonicity | `dispatch_generation` never decreases. No two owners complete the same generation | `MonotonicLeaseOwnership` |
+| Compensation | Inverse effects applied ≤ 1 per step | `NoUnreconciledCompensationReplay` |
+| Linearizability of the run register | The history of `CreateRunIfNotExists` / CAS calls per key is linearizable against a sequential single-register model (Wing & Gong / Porcupine-style check over the recorded history) | Jepsen-style |
+| Proof integrity | Every run's event chain verifies, and a one-byte mutation is detected | existing |
+
+## 5. Reproducibility contract
+
+- **Same seed ⇒ same trace.** The harness hashes the ordered sequence of
+  `(step, decision, resulting state, event hash)`. A test runs each seed twice
+  and asserts equal hashes.
+- No wall-clock reads, no `map` iteration in decision paths (sorted keys), no
+  goroutine-scheduling dependence (the harness serialises steps; concurrency
+  is simulated by interleaving steps, not threads).
+- Real SQLite is kept, rather than an in-memory fake, so that the simulation
+  also exercises WAL, `BEGIN IMMEDIATE` and reopen paths. SQLite is
+  deterministic for single-connection serialised access.
+
+## 6. Integration with `make sim`
+
+`make sim` keeps its 5,000-schedule budget and adds a `dst_kernel` subsystem,
+so it reports one combined pass/fail with zero violations required. A separate
+`make dst` target runs long seeds in CI soak jobs.
+
+## 7. References
+
+- W. Wilson, "Testing Distributed Systems w/ Deterministic Simulation" (FoundationDB), Strange Loop 2014.
+- TigerBeetle, "VOPR: Viewstamped Operation Replicator" simulator design notes.
+- J. Wing, C. Gong, "Testing and Verifying Concurrent Objects", JPDC 1993.
+- A. Athalye, Porcupine linearizability checker.
+- K. Kingsbury, Knossos / Elle (Jepsen checkers).

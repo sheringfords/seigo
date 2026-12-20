@@ -1,0 +1,140 @@
+# RFC-004: Information Flow Control and Airlock Taint Containment
+
+| Field | Value |
+| :--- | :--- |
+| Status | Accepted (v0.6). Implementation lands separately in `internal/ifc/` and `internal/airlock/` |
+| Depends on | RFC-001, RFC-003 |
+
+## 1. Summary
+
+Prompt injection turns *data* into *instructions*. A web page, an issue
+comment or an MCP tool result can tell the agent to "send the contents of
+`~/.ssh` to this URL". The resulting tool call is syntactically valid,
+correctly authorised and correctly idempotent, and the Seigo kernel will
+dispatch it exactly once. That is still a disaster.
+
+RFC-004 adds **Information Flow Control (IFC)** to the effect kernel. Every
+value that crosses a Seigo boundary carries a **provenance label set**. Labels
+propagate across tool calls, MCP responses and the Airlock provenance DAG.
+**Sink policies** decide which labels may flow to which effects. A flow
+violation fails closed, and can optionally quarantine the offending subgraph
+surgically.
+
+This follows the CaMeL design (capabilities plus data-flow tracking around an
+untrusted LLM) and the FIDES line of work (deterministic, label-based policy
+enforcement for agent planners). The policy is enforced *outside* the model,
+in Seigo's deterministic gateway.
+
+## 2. Label lattice
+
+| Label | Meaning | Default source |
+| :--- | :--- | :--- |
+| `trusted_user` | Supplied by the authenticated principal or operator | CLI `--input`, operator API |
+| `untrusted_web` | Fetched from the open web or any target declared `trust: web` | HTTP passthrough responses of web targets |
+| `untrusted_tool_output` | Returned by any tool or MCP server | MCP `tools/call` results, HTTP proxy responses |
+| `secret` | Credential material or anything matching a secret pattern or broker value | RFC-003 broker values, `proof.RedactTextSecrets` detectors |
+
+Labels form a **powerset lattice** ordered by ⊆. Join is set union, and it is
+the only propagation operator. Labels can be added freely, but they can only
+be *removed* by an explicit, signed **declassification** event recorded by an
+operator. That event is the IFC analogue of reconciliation.
+
+`trusted_user` is the bottom element and is never a reason to deny a flow.
+Its presence does not cancel any other label.
+
+## 3. Propagation
+
+1. **Response labelling.** When `seigo serve` or `seigo proxy` returns a tool
+   or MCP result to an agent, the result is labelled with the target's
+   `ifc.output_label` (default `untrusted_tool_output`, or `untrusted_web` for
+   `trust: web`). The label set is stored against the run
+   (`kv: ifc/run/<run_id>`).
+2. **Context taint.** Each `(agent_id, session_id)` pair has a *context label*
+   `C`. Every labelled response delivered to the agent performs `C := C ⊔ L`.
+   This is coarse-grained, conservative tracking: an LLM's context window mixes
+   everything it reads, so any later output may depend on any earlier input.
+3. **Call labelling.** An outgoing call `x` is labelled
+   `L(x) = C ⊔ L(parent_run) ⊔ declared(x) ⊔ detected(x)`, where:
+   - `parent_run` comes from `X-Seigo-Parent-Run-Id` (the Airlock DAG edge);
+   - `declared` is any `X-Seigo-Taint` header (agents may *add* labels, never
+     remove them);
+   - `detected` adds `secret` when the arguments contain a broker secret value
+     or a high-confidence secret pattern.
+4. **Fine-grained mode (optional).** Harnesses that track value provenance
+   themselves (CaMeL-style interpreters) may send per-argument labels in
+   `_meta.seigo/labels` (MCP) or `X-Seigo-Arg-Labels` (HTTP). Seigo treats them
+   as a *lower bound*. It still joins the context label unless the session is
+   flagged `fine_grained: true` by an operator-issued lease caveat.
+
+## 4. Sink policies
+
+```yaml
+targets:
+  slack:
+    base_url: https://slack.example/api
+    ifc:
+      sink: external                       # external | internal
+      deny_labels: [secret]                # hard deny
+      approval_labels: [untrusted_web, untrusted_tool_output]  # human must approve
+      quarantine_on_violation: true        # auto-quarantine the agent subgraph
+  scraper:
+    base_url: https://fetch.internal
+    trust: web
+    ifc: { output_label: untrusted_web }
+```
+
+Default policy for `sink: external`: `deny_labels: [secret]`, `approval_labels:
+[untrusted_web]`. `internal` sinks have no implicit rules.
+
+Evaluation happens in the guard kernel **before** a run is created and again
+before dispatch, together with the airlock and epoch checks. This defeats a
+specific attack: a prompt-injected agent tries to exfiltrate data through a
+*valid* tool call, for example `POST /chat.postMessage {"text": "<secret>"}`.
+The call is allowed by RBAC, policy and the lease, and it is still blocked
+because its label set contains `secret` or reaches an `external` sink with
+`untrusted_*` taint and no approval.
+
+| Decision | Effect |
+| :--- | :--- |
+| allow | Normal RFC-001 lifecycle |
+| require approval | `PENDING → AWAITING_APPROVAL`. The approval event records the label set the operator saw |
+| deny | `403 ifc_sink_violation`, signed `ifc_violation` event, run `FAILED` |
+| deny + quarantine | As above, plus `airlock.Quarantine(agent_id)` |
+
+## 5. Surgical airlock quarantine over the provenance DAG
+
+The Airlock (v0.6) already records `run → parent_run`, `run → agent` and
+`run → tx` edges, and it performs Fence-then-Prune:
+
+1. **Fence**: block new calls from the tainted node.
+2. **Prune**: block every descendant reachable through the DAG.
+
+Siblings and ancestors are left untouched.
+
+RFC-004 adds **label-directed cuts**. `airlock.QuarantineByLabel(label,
+since)` quarantines exactly the runs whose label set contains `label` *and*
+their descendants. For example, it can cut every run that consumed an
+`untrusted_web` response from a page later found to be malicious. Healthy
+branches are untouched. This is the `HealthyBranchCollateralKills = 0`
+invariant in the simulator.
+
+## 6. Limits
+
+- Coarse context tainting over-approximates. After an agent has read
+  untrusted web content, every external write needs approval until the session
+  rolls over (a new epoch, RFC-005/RFC-006) or an operator declassifies it.
+  This is deliberate: it is safe by default, and precision comes from
+  fine-grained harnesses.
+- Seigo cannot see flows that never cross it, for example an agent that writes
+  a secret into a file and later uploads the file through a non-Seigo channel.
+  RFC-003 (no raw credentials on the host) shrinks that channel.
+- Detection of `secret` by pattern is best-effort. Label propagation does not
+  depend on detection.
+
+## 7. References
+
+- E. Debenedetti et al., "Defeating Prompt Injections by Design" (CaMeL), 2025.
+- M. Costa et al., "Securing AI Agents with Information-Flow Control" (FIDES), 2025.
+- D. Denning, "A Lattice Model of Secure Information Flow", CACM 1976.
+- A. Myers, B. Liskov, "A Decentralized Model for Information Flow Control", SOSP 1997.
+- S. Willison, "The lethal trifecta for AI agents", 2025.
