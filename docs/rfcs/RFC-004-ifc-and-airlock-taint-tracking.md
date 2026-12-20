@@ -2,7 +2,7 @@
 
 | Field | Value |
 | :--- | :--- |
-| Status | Implemented (v0.6, local branch) |
+| Status | Implemented (v0.6.0) |
 | Implementation | `internal/ifc/` (`label.go`, `tracker.go`, `sink.go`, `argjson.go`, `declass.go`, `stream.go`), `internal/airlock/`, wired in `internal/server/protocol_ifc.go` (`POST /v1/ifc/sessions`, `POST /v1/ifc/taint`, passthrough read-only taint persistence, sink guard + auto-quarantine) |
 | Depends on | RFC-001, RFC-003 |
 

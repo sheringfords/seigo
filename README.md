@@ -15,7 +15,7 @@ curl -fsSL https://raw.githubusercontent.com/sheringfords/seigo/main/scripts/ins
 The installer detects `darwin`/`linux` + `amd64`/`arm64`, verifies `SHA256SUMS`, and installs `seigo` to `~/.local/bin`. Or install with Go 1.26+:
 
 ```bash
-go install github.com/sheringfords/seigo/cmd/seigo@v0.3.0
+go install github.com/sheringfords/seigo/cmd/seigo@v0.6.0
 ```
 
 ## 1-Line MCP Protection (`seigo proxy` & `seigo wrap`)

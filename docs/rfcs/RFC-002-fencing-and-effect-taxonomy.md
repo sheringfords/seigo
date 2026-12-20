@@ -2,7 +2,7 @@
 
 | Field | Value |
 | :--- | :--- |
-| Status | Implemented (v0.6, local branch) |
+| Status | Implemented (v0.6.0) |
 | Implementation | `internal/config/effect.go` (`RulesFor`, `ActionRules`, `EffectForRequest`, `ProbeFreeRetryAllowed`); enforcement in `internal/guard/kernel.go` (`ApplyEffect`), `internal/engine/engine.go`, `internal/server/server.go`, `internal/proxy/proxy.go`, `internal/tx/saga.go` (pivot ordering) |
 | Depends on | RFC-001 |
 

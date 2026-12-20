@@ -2,7 +2,7 @@
 
 | Field | Value |
 | :--- | :--- |
-| Status | Implemented (v0.6, local branch) |
+| Status | Implemented (v0.6.0) |
 | Spec | [`spec/SeigoKernel.tla`](../../spec/SeigoKernel.tla), [`spec/SeigoKernel.cfg`](../../spec/SeigoKernel.cfg) |
 | Implementation | `internal/store/statemachine.go`, `internal/tx/statemachine.go`, CAS methods in `internal/store` (SQLite + PostgreSQL) |
 | Depends on | none |
