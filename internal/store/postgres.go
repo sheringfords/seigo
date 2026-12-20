@@ -192,6 +192,9 @@ ON CONFLICT (idempotency_key) DO NOTHING`,
 }
 
 func (p *PostgresStore) ClaimTransition(ctx context.Context, runID, fromState, toState string, dispatchPID int, errorSummary, updatedAt string) (bool, error) {
+	if err := ValidateRunTransition(fromState, toState); err != nil {
+		return false, err
+	}
 	tag, err := p.pool.Exec(ctx, `
 UPDATE runs
 SET state = $1,
@@ -208,6 +211,9 @@ WHERE id = $5 AND state = $6`,
 }
 
 func (p *PostgresStore) ClaimDispatchLease(ctx context.Context, runID, fromState, ownerID, leaseExpiresAt, updatedAt string) (int64, bool, error) {
+	if err := ValidateRunTransition(fromState, StateDispatched); err != nil {
+		return 0, false, err
+	}
 	var gen int64
 	err := p.pool.QueryRow(ctx, `
 UPDATE runs
@@ -315,6 +321,9 @@ ON CONFLICT (namespace, key) DO UPDATE SET value_json = EXCLUDED.value_json, upd
 }
 
 func (p *PostgresStore) TransitionRunState(ctx context.Context, runID, fromState, toState, errorSummary, updatedAt string) (bool, error) {
+	if err := ValidateRunTransition(fromState, toState); err != nil {
+		return false, err
+	}
 	tag, err := p.pool.Exec(ctx, `
 UPDATE runs
 SET state = $1, error_summary = $2, updated_at = $3
@@ -328,6 +337,12 @@ WHERE id = $4 AND state = $5`,
 }
 
 func (p *PostgresStore) CompleteDispatchedRun(ctx context.Context, ownerID string, generation int64, r RunRecord) error {
+	if err := ValidateRunTransition(StateDispatched, r.State); err != nil {
+		return err
+	}
+	if err := CheckRunInvariants(r); err != nil {
+		return err
+	}
 	tag, err := p.pool.Exec(ctx, `
 UPDATE runs SET
 	state = $1,
@@ -358,7 +373,13 @@ WHERE id = $13 AND state = 'DISPATCHED' AND dispatch_owner = $14 AND dispatch_ge
 	return nil
 }
 
+// UpdateRun updates mutable fields of an existing Run row, failing closed with
+// ErrIllegalTransition on terminal rows or illegal state jumps (RFC-001).
 func (p *PostgresStore) UpdateRun(ctx context.Context, r RunRecord) error {
+	if err := CheckRunInvariants(r); err != nil {
+		return err
+	}
+	allowed := statesAllowedBefore(r.State)
 	tag, err := p.pool.Exec(ctx, `
 UPDATE runs SET
 	state = $1,
@@ -373,18 +394,28 @@ UPDATE runs SET
 	reconciliation_actor = $10,
 	reconciled_at = $11,
 	updated_at = $12
-WHERE id = $13`,
+WHERE id = $13 AND state = ANY($14)`,
 		r.State, r.DispatchPID, r.CommandRendered, r.ExitCode, r.TargetOutput, r.VerifyOutput, r.ErrorSummary,
 		r.ReconciliationDisposition, r.ReconciliationReason, r.ReconciliationActor, r.ReconciledAt,
-		r.UpdatedAt, r.ID,
+		r.UpdatedAt, r.ID, allowed,
 	)
 	if err != nil {
 		return err
 	}
-	if tag.RowsAffected() == 0 {
-		return ErrNotFound
+	if tag.RowsAffected() == 1 {
+		return nil
 	}
-	return nil
+	var current string
+	if err := p.pool.QueryRow(ctx, `SELECT state FROM runs WHERE id = $1`, r.ID).Scan(&current); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		return err
+	}
+	if current == r.State {
+		return fmt.Errorf("%w: %s is terminal and immutable", ErrIllegalTransition, current)
+	}
+	return ValidateRunTransition(current, r.State)
 }
 
 const pgSelectRunSQL = `
@@ -504,6 +535,9 @@ func (p *PostgresStore) AppendEvent(ctx context.Context, id *proof.Identity, ev 
 }
 
 func (p *PostgresStore) Reconcile(ctx context.Context, id *proof.Identity, r RunRecord, ev proof.Event) error {
+	if err := checkReconciled(r); err != nil {
+		return err
+	}
 	tx, err := p.pool.Begin(ctx)
 	if err != nil {
 		return err
@@ -530,6 +564,9 @@ WHERE id = $6 AND state = 'UNCERTAIN'`,
 }
 
 func (p *PostgresStore) AutoReconcile(ctx context.Context, id *proof.Identity, r RunRecord, probeEv, reconcileEv proof.Event) (bool, error) {
+	if err := checkReconciled(r); err != nil {
+		return false, err
+	}
 	tx, err := p.pool.Begin(ctx)
 	if err != nil {
 		return false, err
@@ -569,6 +606,9 @@ func (p *PostgresStore) ClaimAbsentRetry(ctx context.Context, id *proof.Identity
 }
 
 func (p *PostgresStore) ClaimAbsentRetryLease(ctx context.Context, id *proof.Identity, runID, ownerID, leaseExpiresAt, updatedAt string, maxRetries int, probeEv proof.Event) (int64, bool, error) {
+	if err := ValidateRunTransition(StateUncertain, StateDispatched); err != nil {
+		return 0, false, err
+	}
 	tx, err := p.pool.Begin(ctx)
 	if err != nil {
 		return 0, false, err

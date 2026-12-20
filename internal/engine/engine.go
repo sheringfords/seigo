@@ -26,24 +26,26 @@ import (
 	"github.com/sheringfords/seigo/internal/store"
 )
 
-// Honest Run states.
+// Honest Run states (RFC-001). The single source of truth for the state set
+// and the legal transition relation is internal/store/statemachine.go, which is
+// checked against spec/SeigoKernel.tla.
 const (
-	StatePending           = "PENDING"
-	StateRetryableConflict = "RETRYABLE_CONFLICT"
-	StateAwaitingApproval  = "AWAITING_APPROVAL"
-	StateDispatched        = "DISPATCHED"
-	StateReported          = "REPORTED_SUCCESS"
-	StateVerified          = "VERIFIED"
-	StateFailed            = "FAILED"
-	StateUncertain         = "UNCERTAIN"
-	StateReconciled        = "RECONCILED"
+	StatePending           = store.StatePending
+	StateRetryableConflict = store.StateRetryableConflict
+	StateAwaitingApproval  = store.StateAwaitingApproval
+	StateDispatched        = store.StateDispatched
+	StateReported          = store.StateReported
+	StateVerified          = store.StateVerified
+	StateFailed            = store.StateFailed
+	StateUncertain         = store.StateUncertain
+	StateReconciled        = store.StateReconciled
 )
 
 // Valid Reconciliation dispositions.
 const (
-	DispositionSucceeded  = "succeeded"
-	DispositionFailed     = "failed"
-	DispositionRolledBack = "rolled_back"
+	DispositionSucceeded  = store.DispositionSucceeded
+	DispositionFailed     = store.DispositionFailed
+	DispositionRolledBack = store.DispositionRolledBack
 )
 
 var (

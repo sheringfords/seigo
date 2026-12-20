@@ -150,7 +150,9 @@ func runBackendContractSuite(t *testing.T, be store.Backend, id *proof.Identity)
 			defer kvWG.Done()
 			<-kvStart
 			if err := be.UpdateKV(ctx, "test_ns", kvKey, func(cur []byte, exists bool) ([]byte, error) {
-				var c struct{ N int `json:"n"` }
+				var c struct {
+					N int `json:"n"`
+				}
 				if exists && len(cur) > 0 {
 					if err := json.Unmarshal(cur, &c); err != nil {
 						return nil, err
@@ -169,7 +171,9 @@ func runBackendContractSuite(t *testing.T, be store.Backend, id *proof.Identity)
 	if err != nil || !found {
 		t.Fatalf("GetKV counter: found=%v err=%v", found, err)
 	}
-	var finalC struct{ N int `json:"n"` }
+	var finalC struct {
+		N int `json:"n"`
+	}
 	_ = json.Unmarshal(rawCounter, &finalC)
 	if finalC.N != incWorkers {
 		t.Fatalf("concurrent UpdateKV lost updates: got %d, want %d", finalC.N, incWorkers)
