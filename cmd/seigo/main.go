@@ -28,7 +28,7 @@ import (
 )
 
 // version is overridable at build time via -ldflags "-X main.version=..."
-var version = "0.6.0-dev"
+var version = "0.6.0"
 
 var (
 	globalStateDir   string

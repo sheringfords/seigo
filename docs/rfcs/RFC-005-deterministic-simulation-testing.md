@@ -2,7 +2,7 @@
 
 | Field | Value |
 | :--- | :--- |
-| Status | Implemented (v0.6, local branch) |
+| Status | Implemented (v0.6.0) |
 | Implementation | `internal/dst/` (`clock.go`, `rng.go`, `fault.go`, `oracle.go`, `backend.go`, `sched.go`, `env.go`), `internal/sim/dst_harness.go` (`sim.RunDST`), `internal/sim/dst_harness_test.go`, `cmd/seigo-sim/main.go` (`--dst --seed --steps`), `internal/server/server.go` (`Options.HTTPClient`, `Options.Now`, `Options.OwnerID`) |
 | Depends on | RFC-001 (oracles are the TLA+ invariants) |
 

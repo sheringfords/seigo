@@ -2,7 +2,7 @@
 
 | Field | Value |
 | :--- | :--- |
-| Status | Implemented (v0.6, local branch) |
+| Status | Implemented (v0.6.0) |
 | Implementation | `internal/broker/broker.go` (env/file/vault providers, `(origin, path_prefix)` clearance binding, templated URL expansion, response scrubbing), `internal/lease/lease.go`, `internal/lease/rfc003.go` (caveats, segment-aware workload binding, signed ancestors, offline verification, monotonic signed revocation lists), wired in `internal/server/server.go`, `internal/server/auth.go`, `internal/reconcile/http.go` |
 | Depends on | RFC-001, RFC-002 |
 
