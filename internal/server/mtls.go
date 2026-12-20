@@ -1,0 +1,120 @@
+package server
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
+	"net"
+	"net/http"
+)
+
+var ErrMeshIdentity = errors.New("verified mesh identity required")
+
+// TLSConfig builds a server configuration which requires a client certificate
+// chained to the explicitly supplied trust pool. Identity does not confer a role.
+func TLSConfig(cert tls.Certificate, clientCAs *x509.CertPool) (*tls.Config, error) {
+	if len(cert.Certificate) == 0 || cert.PrivateKey == nil || clientCAs == nil || len(clientCAs.Subjects()) == 0 {
+		return nil, errors.New("server certificate and nonempty client CA pool required")
+	}
+	return &tls.Config{
+		MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{cert},
+		ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: clientCAs.Clone(),
+	}, nil
+}
+
+// MeshIdentity contains authenticated attributes, never caller-supplied headers.
+// Role assignment must use an operator-configured allowlist after authentication.
+type MeshIdentity struct {
+	Principal  string
+	WorkloadID string
+	SPIFFEID   string
+	CommonName string
+	DNSNames   []string
+	NodeID     string
+	UserID     string
+}
+
+// MTLSIdentity accepts only a leaf present in a successfully verified TLS chain.
+// SPIFFE takes precedence over DNS and legacy CN. Ambiguous SPIFFE IDs fail closed.
+func MTLSIdentity(r *http.Request) (MeshIdentity, error) {
+	if r == nil || r.TLS == nil || len(r.TLS.PeerCertificates) == 0 || len(r.TLS.VerifiedChains) == 0 {
+		return MeshIdentity{}, ErrMeshIdentity
+	}
+	leaf := r.TLS.PeerCertificates[0]
+	verified := false
+	for _, chain := range r.TLS.VerifiedChains {
+		if len(chain) > 0 && bytes.Equal(leaf.Raw, chain[0].Raw) {
+			verified = true
+		}
+	}
+	if !verified {
+		return MeshIdentity{}, ErrMeshIdentity
+	}
+	id := MeshIdentity{CommonName: leaf.Subject.CommonName, DNSNames: append([]string(nil), leaf.DNSNames...)}
+	for _, uri := range leaf.URIs {
+		if uri == nil || uri.Scheme != "spiffe" {
+			continue
+		}
+		if id.SPIFFEID != "" || uri.Host == "" || uri.User != nil || uri.Port() != "" || uri.RawQuery != "" || uri.ForceQuery || uri.Fragment != "" || uri.Opaque != "" {
+			return MeshIdentity{}, ErrMeshIdentity
+		}
+		id.SPIFFEID = uri.String()
+	}
+	switch {
+	case id.SPIFFEID != "":
+		id.Principal, id.WorkloadID = id.SPIFFEID, id.SPIFFEID
+	case len(id.DNSNames) > 0:
+		id.Principal, id.WorkloadID = id.DNSNames[0], "dns:"+id.DNSNames[0]
+	case id.CommonName != "":
+		id.Principal, id.WorkloadID = id.CommonName, "cn:"+id.CommonName
+	default:
+		return MeshIdentity{}, ErrMeshIdentity
+	}
+	return id, nil
+}
+
+// ListenerProvider matches net.Listen and tsnet.Server.Listen through a small
+// adapter, without importing a tunnel implementation into the server package.
+type ListenerProvider interface {
+	Listen(network, address string) (net.Listener, error)
+}
+
+// WhoIsProvider adapts an authenticated tailnet control-plane lookup. Implementors
+// must validate node/user membership; an IP address alone is not an identity.
+type WhoIsProvider interface {
+	WhoIs(ctx context.Context, remoteAddr string) (MeshIdentity, error)
+}
+
+func TailnetIdentity(ctx context.Context, r *http.Request, provider WhoIsProvider) (MeshIdentity, error) {
+	if r == nil || provider == nil {
+		return MeshIdentity{}, ErrMeshIdentity
+	}
+	if _, _, err := net.SplitHostPort(r.RemoteAddr); err != nil {
+		return MeshIdentity{}, ErrMeshIdentity
+	}
+	id, err := provider.WhoIs(ctx, r.RemoteAddr)
+	if err != nil || id.Principal == "" || id.WorkloadID == "" || id.NodeID == "" {
+		return MeshIdentity{}, ErrMeshIdentity
+	}
+	return id, nil
+}
+
+// ListenMesh adds mTLS to either a normal or a tunnel-provided listener.
+func ListenMesh(provider ListenerProvider, network, address string, config *tls.Config) (net.Listener, error) {
+	if config == nil || config.MinVersion < tls.VersionTLS13 || config.ClientAuth != tls.RequireAndVerifyClientCert || config.ClientCAs == nil {
+		return nil, errors.New("mesh listener requires TLS 1.3 and verified client certificates")
+	}
+	var listener net.Listener
+	var err error
+	if provider == nil {
+		listener, err = net.Listen(network, address)
+	} else {
+		listener, err = provider.Listen(network, address)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return tls.NewListener(listener, config.Clone()), nil
+}

@@ -1,0 +1,368 @@
+package lease
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/sheringfords/seigo/internal/store"
+)
+
+var (
+	ErrDPoPInvalid = errors.New("invalid DPoP proof")
+	ErrDPoPReplay  = errors.New("DPoP proof already used")
+	ErrDeviceFork  = errors.New("device binding epoch or boot key mismatch")
+)
+
+// DeviceKey is generated once by the VM boot supervisor, kept only in memory,
+// and replaced after boot/fork. Never persist it in an image or checkpoint.
+// A live memory clone can copy this key: DPoP alone cannot detect that clone.
+type DeviceKey struct{ private ed25519.PrivateKey }
+
+func NewDeviceKey() (*DeviceKey, error) {
+	_, private, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		return nil, err
+	}
+	return &DeviceKey{private: private}, nil
+}
+
+type dpopJWK struct {
+	Kty string `json:"kty"`
+	Crv string `json:"crv"`
+	X   string `json:"x"`
+}
+
+func (k *DeviceKey) jwk() dpopJWK {
+	return dpopJWK{Kty: "OKP", Crv: "Ed25519", X: base64.RawURLEncoding.EncodeToString(k.private.Public().(ed25519.PublicKey))}
+}
+
+// Thumbprint is RFC 7638's SHA-256 thumbprint over the canonical public JWK.
+func (k *DeviceKey) Thumbprint() string { return jwkThumbprint(k.jwk()) }
+func jwkThumbprint(k dpopJWK) string {
+	// These members have fixed values except for the base64url public key.
+	return dpopHash([]byte(`{"crv":"Ed25519","kty":"OKP","x":"` + k.X + `"}`))
+}
+func dpopHash(b []byte) string {
+	sum := sha256.Sum256(b)
+	return base64.RawURLEncoding.EncodeToString(sum[:])
+}
+
+type DPoPClaims struct {
+	JTI   string `json:"jti"`
+	HTM   string `json:"htm"`
+	HTU   string `json:"htu"`
+	IAT   int64  `json:"iat"`
+	ATH   string `json:"ath"`
+	Nonce string `json:"nonce,omitempty"`
+}
+
+// Proof signs an access-token-bound resource request. Query and fragment are
+// excluded from htu per RFC 9449. Each call gets a fresh random jti.
+func (k *DeviceKey) Proof(method, target, token, nonce string, now time.Time) (string, error) {
+	uri, err := dpopURI(target)
+	if err != nil || !validDPoPMethod(method) || token == "" {
+		return "", ErrDPoPInvalid
+	}
+	var random [24]byte
+	if _, err := rand.Read(random[:]); err != nil {
+		return "", err
+	}
+	header, _ := json.Marshal(struct {
+		Typ string  `json:"typ"`
+		Alg string  `json:"alg"`
+		JWK dpopJWK `json:"jwk"`
+	}{"dpop+jwt", "EdDSA", k.jwk()})
+	payload, _ := json.Marshal(DPoPClaims{base64.RawURLEncoding.EncodeToString(random[:]), method, uri, now.Unix(), dpopHash([]byte(token)), nonce})
+	message := base64.RawURLEncoding.EncodeToString(header) + "." + base64.RawURLEncoding.EncodeToString(payload)
+	return message + "." + base64.RawURLEncoding.EncodeToString(ed25519.Sign(k.private, []byte(message))), nil
+}
+
+func validDPoPMethod(method string) bool {
+	if method == "" {
+		return false
+	}
+	for _, c := range method {
+		if !strings.ContainsRune("!#$%&'*+-.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz", c) {
+			return false
+		}
+	}
+	return true
+}
+
+func dpopURI(raw string) (string, error) {
+	u, err := url.Parse(raw)
+	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.Hostname() == "" || u.User != nil || u.Opaque != "" {
+		return "", ErrDPoPInvalid
+	}
+	u.Scheme = "https"
+	host := strings.ToLower(u.Hostname())
+	if strings.Contains(host, ":") {
+		host = "[" + host + "]"
+	}
+	if port := u.Port(); port != "" && port != "443" {
+		host = net.JoinHostPort(strings.ToLower(u.Hostname()), port)
+	}
+	u.Host = host
+	u.RawQuery, u.Fragment, u.RawFragment, u.ForceQuery = "", "", "", false
+	if u.Path == "" {
+		u.Path = "/"
+	}
+	return u.String(), nil
+}
+
+// DPoPReplayCache must atomically reserve key through expiresAt. All accepting
+// replicas must share it. Implementations fail closed on exhaustion/storage error.
+type DPoPReplayCache interface {
+	Consume(ctx context.Context, key string, expiresAt, now time.Time) error
+}
+
+type replayEntries map[string]int64
+
+type dpopReplayCache struct {
+	backend store.Backend
+	mu      sync.Mutex
+	entries replayEntries
+}
+
+// NewDPoPReplayCache uses transactional durable state when backend is nonnil;
+// nil is suitable only for a single process where restart invalidates all tokens.
+func NewDPoPReplayCache(backend store.Backend) DPoPReplayCache {
+	return &dpopReplayCache{backend: backend, entries: make(replayEntries)}
+}
+func (c *dpopReplayCache) Consume(ctx context.Context, key string, expiresAt, now time.Time) error {
+	consume := func(entries replayEntries) error {
+		for key, expiry := range entries {
+			if expiry <= now.UnixNano() {
+				delete(entries, key)
+			}
+		}
+		if _, found := entries[key]; found {
+			return ErrDPoPReplay
+		}
+		if len(entries) >= 10000 || !expiresAt.After(now) {
+			return ErrDPoPInvalid
+		}
+		entries[key] = expiresAt.UnixNano()
+		return nil
+	}
+	if c.backend == nil {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		return consume(c.entries)
+	}
+	return c.backend.UpdateKV(ctx, "mesh_dpop_replay", "entries", func(current []byte, exists bool) ([]byte, error) {
+		entries := make(replayEntries)
+		if exists {
+			if err := json.Unmarshal(current, &entries); err != nil || entries == nil {
+				return nil, ErrDPoPInvalid
+			}
+		}
+		if err := consume(entries); err != nil {
+			return nil, err
+		}
+		return json.Marshal(entries)
+	})
+}
+
+type DPoPRequest struct {
+	Method      string
+	URL         string // trusted external URL; never derive from untrusted forwarded headers
+	AccessToken string // already authenticated, including expiry/audience/permissions
+	JKT         string // issuer-authenticated cnf.jkt, never copied from the proof itself
+	Nonce       string // optional server challenge, compared when nonempty
+}
+
+type DPoPVerifier struct {
+	Replay    DPoPReplayCache
+	MaxAge    time.Duration
+	ClockSkew time.Duration
+	Now       func() time.Time
+}
+
+func NewDPoPVerifier(replay DPoPReplayCache) *DPoPVerifier {
+	return &DPoPVerifier{Replay: replay, MaxAge: time.Minute, ClockSkew: 5 * time.Second, Now: time.Now}
+}
+
+// Verify validates the EdDSA-only RFC 9449 resource-server profile, then consumes
+// jti. It authenticates possession, not the access token or application roles.
+func (v *DPoPVerifier) Verify(ctx context.Context, proof string, request DPoPRequest) (DPoPClaims, error) {
+	fail := func() (DPoPClaims, error) { return DPoPClaims{}, ErrDPoPInvalid }
+	if v.Replay == nil || v.MaxAge <= 0 || v.MaxAge > 10*time.Minute || v.ClockSkew < 0 || v.ClockSkew > time.Minute || v.Now == nil || request.AccessToken == "" || request.JKT == "" || !validDPoPMethod(request.Method) || len(proof) > 16384 {
+		return fail()
+	}
+	parts := strings.Split(proof, ".")
+	if len(parts) != 3 {
+		return fail()
+	}
+	header, e1 := base64.RawURLEncoding.Strict().DecodeString(parts[0])
+	payload, e2 := base64.RawURLEncoding.Strict().DecodeString(parts[1])
+	signature, e3 := base64.RawURLEncoding.Strict().DecodeString(parts[2])
+	if e1 != nil || e2 != nil || e3 != nil || len(signature) != ed25519.SignatureSize {
+		return fail()
+	}
+	var h struct {
+		Typ string  `json:"typ"`
+		Alg string  `json:"alg"`
+		JWK dpopJWK `json:"jwk"`
+	}
+	if uniqueDPoPJSON(header) != nil || uniqueDPoPJSON(payload) != nil {
+		return fail()
+	}
+	decoder := json.NewDecoder(strings.NewReader(string(header)))
+	decoder.DisallowUnknownFields() // rejects crit, b64, private JWK material, and remote keys
+	if decoder.Decode(&h) != nil || h.Typ != "dpop+jwt" || h.Alg != "EdDSA" || h.JWK.Kty != "OKP" || h.JWK.Crv != "Ed25519" {
+		return fail()
+	}
+	public, err := base64.RawURLEncoding.Strict().DecodeString(h.JWK.X)
+	if err != nil || len(public) != ed25519.PublicKeySize || subtle.ConstantTimeCompare([]byte(jwkThumbprint(h.JWK)), []byte(request.JKT)) != 1 || !ed25519.Verify(public, []byte(parts[0]+"."+parts[1]), signature) {
+		return fail()
+	}
+	var claims DPoPClaims
+	if json.Unmarshal(payload, &claims) != nil || claims.JTI == "" || len(claims.JTI) > 256 || claims.IAT <= 0 || claims.HTM != request.Method || subtle.ConstantTimeCompare([]byte(claims.ATH), []byte(dpopHash([]byte(request.AccessToken)))) != 1 {
+		return fail()
+	}
+	expected, err := dpopURI(request.URL)
+	actual, err2 := dpopURI(claims.HTU)
+	parsed, _ := url.Parse(claims.HTU)
+	if err != nil || err2 != nil || parsed == nil || parsed.RawQuery != "" || parsed.ForceQuery || strings.Contains(claims.HTU, "#") || actual != expected || (request.Nonce != "" && subtle.ConstantTimeCompare([]byte(claims.Nonce), []byte(request.Nonce)) != 1) {
+		return fail()
+	}
+	now := v.Now()
+	issued := time.Unix(claims.IAT, 0)
+	if issued.After(now.Add(v.ClockSkew)) || !issued.Add(v.MaxAge).After(now.Add(-v.ClockSkew)) {
+		return fail()
+	}
+	if err := v.Replay.Consume(ctx, dpopHash([]byte(request.JKT+"\x00"+claims.JTI)), issued.Add(v.MaxAge+v.ClockSkew), now); err != nil {
+		return DPoPClaims{}, err
+	}
+	return claims, nil
+}
+
+// VerifyHTTPRequest can be called from server/auth.go after token verification.
+// The caller provides the trusted public URL and issuer-verified confirmation key.
+func (v *DPoPVerifier) VerifyHTTPRequest(ctx context.Context, r *http.Request, externalURL, token, jkt string) (DPoPClaims, error) {
+	if r == nil || len(r.Header.Values("DPoP")) != 1 {
+		return DPoPClaims{}, ErrDPoPInvalid
+	}
+	return v.Verify(ctx, r.Header.Get("DPoP"), DPoPRequest{Method: r.Method, URL: externalURL, AccessToken: token, JKT: jkt})
+}
+
+// Reject duplicate object members (including nested JWKs), ambiguous JSON, and
+// excessive nesting before unmarshalling protocol data.
+func uniqueDPoPJSON(data []byte) error {
+	decoder := json.NewDecoder(strings.NewReader(string(data)))
+	var value func(int) error
+	value = func(depth int) error {
+		if depth > 8 {
+			return ErrDPoPInvalid
+		}
+		token, err := decoder.Token()
+		if err != nil {
+			return err
+		}
+		delimiter, ok := token.(json.Delim)
+		if !ok {
+			return nil
+		}
+		if delimiter != '{' && delimiter != '[' {
+			return ErrDPoPInvalid
+		}
+		seen := map[string]bool{}
+		for decoder.More() {
+			if delimiter == '{' {
+				member, err := decoder.Token()
+				if err != nil {
+					return err
+				}
+				key, ok := member.(string)
+				if !ok || seen[key] {
+					return ErrDPoPInvalid
+				}
+				seen[key] = true
+			}
+			if err := value(depth + 1); err != nil {
+				return err
+			}
+		}
+		_, err = decoder.Token()
+		return err
+	}
+	if len(data) == 0 || data[0] != '{' {
+		return ErrDPoPInvalid
+	}
+	if err := value(0); err != nil {
+		return err
+	}
+	if _, err := decoder.Token(); err != io.EOF {
+		return ErrDPoPInvalid
+	}
+	return nil
+}
+
+// DeviceBinding is authenticated server-side state. Tokens must carry both JKT
+// and Epoch in issuer-signed claims (or an equivalent durable token registry).
+type DeviceBinding struct {
+	WorkloadID string `json:"workload_id"`
+	BootID     string `json:"boot_id"`
+	JKT        string `json:"jkt"`
+	Epoch      uint64 `json:"epoch"`
+}
+
+// BindDevice is an enrollment/control-plane operation, NOT a bearer-token route.
+// A trusted boot/fork supervisor must supply a fresh BootID and key. expectedEpoch
+// provides CAS: competing enrollments from the same epoch detect a fork. Rotation
+// invalidates tokens from the old epoch; callers must reissue them explicitly.
+func BindDevice(ctx context.Context, backend store.Backend, workload, bootID, jkt string, expectedEpoch uint64) (DeviceBinding, error) {
+	key, err := base64.RawURLEncoding.Strict().DecodeString(jkt)
+	if backend == nil || workload == "" || bootID == "" || err != nil || len(key) != sha256.Size || expectedEpoch == ^uint64(0) {
+		return DeviceBinding{}, ErrDeviceFork
+	}
+	var result DeviceBinding
+	err = backend.UpdateKV(ctx, "mesh_devices", workload, func(current []byte, exists bool) ([]byte, error) {
+		var old DeviceBinding
+		if exists {
+			if json.Unmarshal(current, &old) != nil || old.WorkloadID != workload || old.Epoch == 0 {
+				return nil, ErrDeviceFork
+			}
+		}
+		if old.Epoch != expectedEpoch || (exists && (old.BootID == bootID || old.JKT == jkt)) {
+			return nil, ErrDeviceFork
+		}
+		result = DeviceBinding{workload, bootID, jkt, old.Epoch + 1}
+		return json.Marshal(result)
+	})
+	if err != nil {
+		return DeviceBinding{}, err
+	}
+	return result, nil
+}
+
+// VerifyBoundDPoP validates current boot state before accepting a proof. Issued
+// must come from the authenticated token, never from request JSON or headers.
+func (v *DPoPVerifier) VerifyBoundDPoP(ctx context.Context, backend store.Backend, issued DeviceBinding, proof string, request DPoPRequest) (DPoPClaims, error) {
+	if backend == nil || issued.WorkloadID == "" || issued.BootID == "" || issued.Epoch == 0 || issued.JKT == "" || request.JKT != issued.JKT {
+		return DPoPClaims{}, ErrDeviceFork
+	}
+	raw, exists, err := backend.GetKV(ctx, "mesh_devices", issued.WorkloadID)
+	if err != nil {
+		return DPoPClaims{}, err
+	}
+	var current DeviceBinding
+	if !exists || json.Unmarshal(raw, &current) != nil || current != issued {
+		return DPoPClaims{}, ErrDeviceFork
+	}
+	return v.Verify(ctx, proof, request)
+}
