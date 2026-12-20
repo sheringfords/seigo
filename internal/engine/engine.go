@@ -60,7 +60,7 @@ var (
 
 const (
 	maxCapturedOutput = 8192
-	maxAutoRetries    = 1
+	maxAutoRetries    = store.MaxAbsentRetries
 )
 
 // Engine coordinates Action validation, Run durability, command execution,
@@ -721,6 +721,18 @@ func (e *Engine) controlledRetry(
 	gp := e.guardPolicy(act)
 	if err := e.guardKernel().CheckIdentityAndEpoch(gReq, gp); err != nil {
 		return nil, err
+	}
+	// Round 5 B1-H3: a retry is a new dispatch; the inputs must satisfy the
+	// policy in force now (the run stays UNCERTAIN if it no longer does).
+	callerInputs := make(map[string]string, len(existing.Inputs))
+	for k, v := range existing.Inputs {
+		if !store.IsReservedInputKey(k) {
+			callerInputs[k] = v
+		}
+	}
+	if _, err := policy.EvaluateDeny(act.Policy, policy.ParamsFromStrings(callerInputs)); err != nil {
+		return &RunResult{Run: existing, Deduplicated: true, BlockedBlindReplay: true, ProbeResult: probeRes},
+			fmt.Errorf("%w: run %s retry refused by current policy: %v", ErrBlindReplayBlocked, existing.ID, err)
 	}
 	timeout, err := act.TimeoutDuration()
 	if err != nil {
