@@ -43,9 +43,11 @@ seigo proxy --scope postgres -- npx -y @modelcontextprotocol/server-postgres
   ```
 - **Webhook alerts:** Pass `--webhook <url>` or set `SEIGO_WEBHOOK_URL` to emit non-blocking, timeout-bounded JSON POST alerts whenever a run enters `UNCERTAIN` or blocks a blind replay.
 - **Diagnostics:** Run `seigo doctor` to inspect shared state resolution, SQLite WAL health, and Ed25519 key permissions.
-- **Control Plane, HTTP/MCP Proxy & Embedded UI:** Run `seigo serve --listen 127.0.0.1:7700` (or `seigo ui`) for a single-binary HTTP/REST effect proxy (`/proxy/<target>/*`), Streamable-HTTP MCP proxy (`/mcp/<target>`), Control Plane API + SSE (`/v1/*`), and an embedded Linear-style web UI (`http://127.0.0.1:7700/`).
+- **Headless Control Plane & HTTP/MCP Proxy:** Run `seigo serve --listen 127.0.0.1:7700` for a single-binary headless HTTP/REST effect proxy (`/proxy/<target>/*`), Streamable-HTTP MCP proxy (`/mcp/<target>`), and Control Plane API + SSE (`/v1/*`).
 - **Distributed PostgreSQL backend:** Pass `--dsn postgres://...` or set `SEIGO_DSN` to switch from local SQLite WAL to distributed PostgreSQL (`pgx/v5`) for multi-container swarms.
 - **Parameter-aware policies & circuit breakers:** Configure `deny_if`, `require_approval_if`, `auto_approve_if`, `max_runs_per_window` + `window`, and `max_open_uncertain` directly in `seigo.yaml` (deterministic, fail-closed, zero arbitrary code eval).
+- **Multi-step sagas & Dependency-Closed Compensation (DCC):** Group dependent actions under `seigo tx` / `/v1/tx/*` with explicit `depends_on` edges and inverse `compensate` actions executed in exact reverse topological order with Ed25519-signed compensation proofs.
+- **Swarm safety primitives:** Resource-keyed concurrency fencing (`internal/concurrency/`), surgical Fence-then-Prune quarantine (`seigo quarantine` / `POST /v1/quarantine`, `internal/airlock/`), Ed25519-signed monotonic capability leases (`internal/lease/`), and checkpoint/rollback epoch continuity (`internal/epoch/`).
 - **Native async Python & TypeScript SDKs:** Zero-dependency HTTP clients with typed errors (`UncertainError`, `ApprovalRequiredError`, `PolicyDeniedError`, `CircuitBreakerOpenError`) and `@client.guard` / `seigoGuard(...)` live in [sdk/python/](sdk/python/) and [sdk/ts/](sdk/ts/).
 
 ## Quick CLI Trial
@@ -126,10 +128,10 @@ Existing records keep their original state labels, including older `VERIFIED` re
 - Offline verification checks the supplied event chain against its bundled key. Compare the key and chain tip with trusted records. Summary fields and claims are unsigned. A valid chain alone cannot establish completeness or external state.
 - This alpha does not atomically commit every state change with its event. An abrupt crash can leave incomplete evidence or a pending run. Inspect the target before any new submission.
 
-## Reproduce the failure tests & 1,000-schedule simulation
+## Reproduce the failure tests & 5,000-schedule simulation
 
 From a checkout:
-- `make sim` runs 1,000 deterministic fault-injection schedules (pinned seed `20260301`) across the HTTP driver, SQL driver, and MCP proxy (crashing before write, crashing after write before ACK, dropped TCP/EOF, concurrent duplicate callers, missing/reordered keys, inconclusive probe timeouts, and 1-byte proof tampering), asserting `duplicate_writes == 0`, `silent_false_success == 0`, `unreconciled_blind_replay == 0`, and `tamper_escapes == 0`.
+- `make sim` runs 5,000 deterministic fault-injection schedules (pinned seed `20260301`) across HTTP, SQL, MCP proxy, multi-step sagas (DCC), resource concurrency, airlock quarantine, monotonic capability leases, and checkpoint epochs — asserting 0 violations across all 10 hard safety invariants.
 - `make build && python3 examples/stress.py` exercises the compiled CLI against a non-deduplicating loopback HTTP service with 16 concurrent workers, dropped replies, SIGKILLs after POST, concurrent reconciliations, and MCP approval checks.
 - `make demo` illustrates a simulated migration and offline event verification.
 
@@ -206,7 +208,8 @@ seigo mcp [--state <dir>]
 seigo proxy [--scope <name>] [--state <dir>] [--read-only-tools t1,t2] [--mutating-tools t3,t4] [--timeout 60s] [--webhook <url>] -- <downstream-mcp-cmd> [args...]
 seigo watch [--interval 500ms] [--json] [--from-start] [--state <dir>]
 seigo serve [--listen 127.0.0.1:7700] [--state <dir>] [--dsn postgres://...] [--webhook <url>]
-seigo ui [--listen 127.0.0.1:7700] [--state <dir>] [--dsn postgres://...]
+seigo tx <begin|step|commit-step|compensate|status|list> [args...]
+seigo quarantine <agent-or-run-id> [--reason "..."] [--state <dir>]
 seigo doctor [--state <dir>]
 seigo wrap <claude|codex|cursor|generic> [--scope <name>] [--state <dir>] -- <mcp-cmd> [args...]
 ```
@@ -217,7 +220,7 @@ seigo wrap <claude|codex|cursor|generic> [--scope <name>] [--state <dir>] -- <mc
 make build   # CGO_ENABLED=0 binary -> bin/seigo
 make test    # go vet + go test
 make race    # go vet + go test -race
-make sim     # 1,000-schedule deterministic crash & fault-injection simulation
+make sim     # 5,000-schedule deterministic crash & swarm fault-injection simulation
 make demo    # 60-second ambiguous migration demo
 ```
 

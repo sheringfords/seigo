@@ -108,12 +108,12 @@ func TestControlPlaneProxyPolicyApproveStripeReconcileAndUI(t *testing.T) {
 	ts := httptest.NewServer(srv)
 	defer ts.Close()
 
-	// 1. Embedded UI loads cleanly.
-	uiResp, err := http.Get(ts.URL + "/")
-	if err != nil || uiResp.StatusCode != http.StatusOK {
-		t.Fatalf("GET /: status=%v err=%v", uiResp, err)
+	// 1. Headless Control Plane health check returns 200 OK (no embedded HTML UI).
+	hResp, err := http.Get(ts.URL + "/v1/health")
+	if err != nil || hResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /v1/health: status=%v err=%v", hResp, err)
 	}
-	_ = uiResp.Body.Close()
+	_ = hResp.Body.Close()
 
 	// 2. Policy denial (amount > 100000 -> 403).
 	resp, err := http.Post(ts.URL+"/proxy/stripe/v1/refunds", "application/json", strings.NewReader(`{"amount":250000}`))

@@ -15,7 +15,7 @@ race:
 	go test -race -count=1 ./...
 
 sim:
-	go run ./cmd/seigo-sim --seed 20260301 --schedules 1000
+	go run ./cmd/seigo-sim --seed 20260301 --schedules 5000
 
 demo:
 	bash examples/ambiguous-migration-demo.sh

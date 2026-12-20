@@ -11,7 +11,7 @@ import (
 
 func main() {
 	seed := flag.Int64("seed", sim.DefaultSeed, "deterministic PRNG seed")
-	schedules := flag.Int("schedules", 1000, "number of deterministic fault-injection schedules to run")
+	schedules := flag.Int("schedules", 5000, "number of deterministic fault-injection schedules to run")
 	flag.Parse()
 
 	rep, err := sim.Run(context.Background(), sim.Options{

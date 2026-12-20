@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
-	"embed"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -15,20 +14,22 @@ import (
 	"strings"
 	"time"
 
+	"github.com/sheringfords/seigo/internal/airlock"
 	"github.com/sheringfords/seigo/internal/alert"
+	"github.com/sheringfords/seigo/internal/concurrency"
 	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/engine"
+	"github.com/sheringfords/seigo/internal/epoch"
 	"github.com/sheringfords/seigo/internal/identity"
+	"github.com/sheringfords/seigo/internal/lease"
 	"github.com/sheringfords/seigo/internal/policy"
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/reconcile"
 	"github.com/sheringfords/seigo/internal/store"
+	"github.com/sheringfords/seigo/internal/tx"
 )
 
-//go:embed ui/index.html
-var embeddedUI embed.FS
-
-// Options configures the Seigo HTTP/MCP proxy and Control Plane server.
+// Options configures the headless Seigo HTTP/MCP proxy and Control Plane server.
 type Options struct {
 	Config      *config.Config
 	Store       store.Backend
@@ -42,9 +43,8 @@ type Options struct {
 	Drivers     map[string]reconcile.Driver
 }
 
-// Server exposes the transparent REST effect proxy (/proxy/<target>/*),
-// Streamable-HTTP MCP proxy (/mcp/<target>), Control Plane REST + SSE API (/v1/*),
-// and embedded Control Plane UI (/).
+// Server exposes the headless transparent REST effect proxy (/proxy/<target>/*),
+// Streamable-HTTP MCP proxy (/mcp/<target>), and Control Plane REST + SSE API (/v1/*).
 type Server struct {
 	cfg         *config.Config
 	store       store.Backend
@@ -56,6 +56,11 @@ type Server struct {
 	backendKind string
 	version     string
 	drivers     map[string]reconcile.Driver
+	txCoord     *tx.Coordinator
+	airlock     *airlock.Airlock
+	concurrency *concurrency.Controller
+	leases      *lease.Manager
+	epochs      *epoch.Tracker
 	httpClient  *http.Client
 	mux         *http.ServeMux
 }
@@ -71,6 +76,8 @@ func New(opts Options) *Server {
 		eng = engine.New(cfg, opts.Store, opts.Identity, opts.WorkDir)
 		eng.Notifier = opts.Notifier
 	}
+	txCoord, _ := tx.NewCoordinator(opts.Identity, opts.StateDir)
+	al, _ := airlock.New(opts.StateDir)
 	s := &Server{
 		cfg:         cfg,
 		store:       opts.Store,
@@ -82,6 +89,11 @@ func New(opts Options) *Server {
 		backendKind: opts.BackendKind,
 		version:     opts.Version,
 		drivers:     opts.Drivers,
+		txCoord:     txCoord,
+		airlock:     al,
+		concurrency: concurrency.NewController(),
+		leases:      lease.NewManager(opts.Identity),
+		epochs:      epoch.NewTracker(),
 		// Disable keep-alives so Go's net/http NEVER silently retries mutating POSTs on TCP EOF.
 		httpClient: &http.Client{
 			Timeout:   30 * time.Second,
@@ -98,7 +110,6 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) registerRoutes() {
-	s.mux.HandleFunc("GET /{$}", s.handleUI)
 	s.mux.HandleFunc("GET /v1/health", s.handleHealth)
 	s.mux.HandleFunc("GET /v1/runs", s.handleListRuns)
 	s.mux.HandleFunc("GET /v1/runs/{id}", s.handleGetRun)
@@ -108,19 +119,19 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /v1/runs/{id}/proof", s.handleProofRun)
 	s.mux.HandleFunc("GET /v1/events", s.handleEventsSSE)
 
+	// Multi-Step Sagas (DCC) & Surgical Quarantine Airlock APIs.
+	s.mux.HandleFunc("POST /v1/tx", s.handleTxBegin)
+	s.mux.HandleFunc("GET /v1/tx", s.handleTxList)
+	s.mux.HandleFunc("GET /v1/tx/{id}", s.handleTxGet)
+	s.mux.HandleFunc("POST /v1/tx/{id}/step", s.handleTxAddStep)
+	s.mux.HandleFunc("POST /v1/tx/{id}/commit-step", s.handleTxCommitStep)
+	s.mux.HandleFunc("POST /v1/tx/{id}/compensate", s.handleTxCompensate)
+	s.mux.HandleFunc("POST /v1/quarantine", s.handleQuarantine)
+	s.mux.HandleFunc("GET /v1/quarantine", s.handleQuarantineStatus)
+
 	// Transparent REST Effect Proxy & Streamable-HTTP MCP Proxy.
 	s.mux.HandleFunc("/proxy/", s.handleRESTProxy)
 	s.mux.HandleFunc("/mcp/", s.handleHTTPMCPProxy)
-}
-
-func (s *Server) handleUI(w http.ResponseWriter, r *http.Request) {
-	data, err := embeddedUI.ReadFile("ui/index.html")
-	if err != nil {
-		http.Error(w, "ui asset missing", http.StatusInternalServerError)
-		return
-	}
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_, _ = w.Write(data)
 }
 
 func (s *Server) circuitStatus(ctx context.Context) policy.CircuitStatus {
@@ -940,4 +951,103 @@ func newRunID() string {
 
 func nowUTC() string {
 	return time.Now().UTC().Format("2006-01-02T15:04:05.000000Z")
+}
+
+// --- Multi-Step Sagas (/v1/tx/*) & Surgical Quarantine (/v1/quarantine) ---
+
+func (s *Server) handleTxBegin(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		TxID string `json:"tx_id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid JSON"})
+		return
+	}
+	saga, err := s.txCoord.Begin(req.TxID)
+	if err != nil {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusCreated, saga)
+}
+
+func (s *Server) handleTxList(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"sagas": s.txCoord.List()})
+}
+
+func (s *Server) handleTxGet(w http.ResponseWriter, r *http.Request) {
+	saga, err := s.txCoord.Get(r.PathValue("id"))
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, saga)
+}
+
+func (s *Server) handleTxAddStep(w http.ResponseWriter, r *http.Request) {
+	var st tx.Step
+	if err := json.NewDecoder(r.Body).Decode(&st); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid JSON"})
+		return
+	}
+	if err := s.txCoord.AddStep(r.PathValue("id"), st); err != nil {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"added": st.ID})
+}
+
+func (s *Server) handleTxCommitStep(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		StepID string `json:"step_id"`
+		RunID  string `json:"run_id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid JSON"})
+		return
+	}
+	if err := s.txCoord.CommitStep(r.PathValue("id"), req.StepID, req.RunID); err != nil {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"committed": req.StepID})
+}
+
+func (s *Server) handleTxCompensate(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		FailedStepID string `json:"failed_step_id"`
+		Reason       string `json:"reason"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+	rep, err := s.txCoord.FailStepAndCompensate(r.Context(), r.PathValue("id"), req.FailedStepID, req.Reason, nil)
+	if err != nil {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, rep)
+}
+
+func (s *Server) handleQuarantine(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Target string `json:"target"`
+		Reason string `json:"reason"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid JSON"})
+		return
+	}
+	rep, err := s.airlock.Quarantine(req.Target, req.Reason)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, rep)
+}
+
+func (s *Server) handleQuarantineStatus(w http.ResponseWriter, _ *http.Request) {
+	agents, runs := s.airlock.Status()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"quarantined_agents": agents,
+		"quarantined_runs":   runs,
+	})
 }

@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/sheringfords/seigo/internal/airlock"
 	"github.com/sheringfords/seigo/internal/alert"
 	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/engine"
@@ -22,6 +23,7 @@ import (
 	"github.com/sheringfords/seigo/internal/proxy"
 	"github.com/sheringfords/seigo/internal/server"
 	"github.com/sheringfords/seigo/internal/store"
+	"github.com/sheringfords/seigo/internal/tx"
 )
 
 const version = "0.3.0"
@@ -87,8 +89,10 @@ func runCLI(args []string) int {
 		return cmdWrap(args[1:])
 	case "serve":
 		return cmdServe(args[1:])
-	case "ui":
-		return cmdServe(args[1:])
+	case "tx":
+		return cmdTx(args[1:])
+	case "quarantine":
+		return cmdQuarantine(args[1:])
 	default:
 		fmt.Fprintf(os.Stderr, "unknown command: %s\n\n", args[0])
 		printUsage()
@@ -164,7 +168,8 @@ Commands:
   seigo proxy [--scope <name>] [--state <dir>] [--read-only-tools t1,t2] [--mutating-tools t3,t4] [--timeout 60s] [--webhook <url>] -- <downstream-mcp-cmd> [args...]
   seigo watch [--interval 500ms] [--json] [--from-start] [--state <dir>]
   seigo serve [--listen 127.0.0.1:7700] [--state <dir>] [--dsn postgres://...] [--webhook <url>]
-  seigo ui [--listen 127.0.0.1:7700] [--state <dir>] [--dsn postgres://...]
+  seigo tx <begin|step|commit-step|compensate|status|list> [args...]
+  seigo quarantine <agent-or-run-id> [--reason "..."] [--state <dir>]
   seigo doctor [--state <dir>]
   seigo wrap <claude|codex|cursor|generic> [--scope <name>] [--state <dir>] -- <mcp-cmd> [args...]
 `)
@@ -1024,6 +1029,146 @@ func cmdServe(args []string) int {
 		fmt.Fprintf(os.Stderr, "server error: %v\n", err)
 		return 1
 	}
+	return 0
+}
+
+func cmdTx(args []string) int {
+	if len(args) == 0 {
+		fmt.Fprintln(os.Stderr, "usage: seigo tx <begin|step|commit-step|compensate|status|list> [args...]")
+		return 2
+	}
+	sub := args[0]
+	fs := flag.NewFlagSet("tx "+sub, flag.ContinueOnError)
+	stateFlag := fs.String("state", "", "shared state directory")
+	stepID := fs.String("step", "", "step ID")
+	action := fs.String("action", "", "step action name")
+	depends := fs.String("depends-on", "", "comma-separated dependency step IDs")
+	compensate := fs.String("compensate", "", "inverse compensation action name")
+	runID := fs.String("run", "", "associated Seigo run ID")
+	reason := fs.String("reason", "", "failure/compensation reason")
+
+	var posID string
+	rest := args[1:]
+	if len(rest) > 0 && !strings.HasPrefix(rest[0], "-") {
+		posID = rest[0]
+		rest = rest[1:]
+	}
+	if err := fs.Parse(rest); err != nil {
+		return 2
+	}
+	if posID == "" && fs.NArg() > 0 {
+		posID = fs.Arg(0)
+	}
+
+	res := config.ResolveStateDir(workDir(), resolveStateFlag(*stateFlag))
+	id, _, err := proof.LoadOrCreateIdentity(res.Dir)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
+	coord, err := tx.NewCoordinator(id, res.Dir)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
+
+	switch sub {
+	case "begin":
+		s, err := coord.Begin(posID)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			return 1
+		}
+		fmt.Printf("Started saga %s (state=%s)\n", s.TxID, s.State)
+		return 0
+	case "step":
+		err := coord.AddStep(posID, tx.Step{
+			ID:               *stepID,
+			Action:           *action,
+			DependsOn:        splitCSV(*depends),
+			CompensateAction: *compensate,
+		})
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			return 1
+		}
+		fmt.Printf("Added step %s to saga %s\n", *stepID, posID)
+		return 0
+	case "commit-step":
+		if err := coord.CommitStep(posID, *stepID, *runID); err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			return 1
+		}
+		fmt.Printf("Committed step %s in saga %s\n", *stepID, posID)
+		return 0
+	case "compensate":
+		rep, err := coord.FailStepAndCompensate(context.Background(), posID, *stepID, *reason, nil)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			return 1
+		}
+		fmt.Printf("Compensated saga %s (state=%s, order=%v, orphaned=%d)\n", rep.TxID, rep.FinalState, rep.CompensatedOrder, rep.OrphanedDependents)
+		return 0
+	case "status":
+		s, err := coord.Get(posID)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			return 1
+		}
+		b, _ := json.MarshalIndent(s, "", "  ")
+		fmt.Println(string(b))
+		return 0
+	case "list":
+		for _, s := range coord.List() {
+			fmt.Printf("%-24s %-14s steps=%d events=%d\n", s.TxID, s.State, len(s.StepOrder), len(s.Events))
+		}
+		return 0
+	default:
+		fmt.Fprintf(os.Stderr, "unknown tx subcommand %q\n", sub)
+		return 2
+	}
+}
+
+func cmdQuarantine(args []string) int {
+	if len(args) == 0 {
+		fmt.Fprintln(os.Stderr, "usage: seigo quarantine <agent-or-run-id> [--reason \"...\"] [--state <dir>]")
+		return 2
+	}
+	var target string
+	rest := args
+	if !strings.HasPrefix(args[0], "-") {
+		target = args[0]
+		rest = args[1:]
+	}
+	fs := flag.NewFlagSet("quarantine", flag.ContinueOnError)
+	reason := fs.String("reason", "operator quarantine", "reason for surgical quarantine")
+	stateFlag := fs.String("state", "", "shared state directory")
+	if err := fs.Parse(rest); err != nil {
+		return 2
+	}
+	if target == "" && fs.NArg() > 0 {
+		target = fs.Arg(0)
+	}
+	if target == "" {
+		fmt.Fprintln(os.Stderr, "usage: seigo quarantine <agent-or-run-id> [--reason \"...\"] [--state <dir>]")
+		return 2
+	}
+
+	res := config.ResolveStateDir(workDir(), resolveStateFlag(*stateFlag))
+	al, err := airlock.New(res.Dir)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
+	rep, err := al.Quarantine(target, *reason)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
+	fmt.Printf("Quarantined target: %s\n", rep.Target)
+	fmt.Printf("Agents fenced:      %v\n", rep.QuarantinedAgents)
+	fmt.Printf("Runs fenced:        %v\n", rep.QuarantinedRuns)
+	fmt.Printf("Reason:             %s\n", rep.Reason)
 	return 0
 }
 

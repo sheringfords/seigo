@@ -19,13 +19,18 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/sheringfords/seigo/internal/airlock"
+	"github.com/sheringfords/seigo/internal/concurrency"
 	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/engine"
+	"github.com/sheringfords/seigo/internal/epoch"
 	"github.com/sheringfords/seigo/internal/identity"
+	"github.com/sheringfords/seigo/internal/lease"
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/proxy"
 	"github.com/sheringfords/seigo/internal/reconcile"
 	"github.com/sheringfords/seigo/internal/store"
+	"github.com/sheringfords/seigo/internal/tx"
 	_ "modernc.org/sqlite"
 )
 
@@ -43,9 +48,14 @@ const (
 )
 
 const (
-	SubsystemHTTP     = "http"
-	SubsystemSQL      = "sql"
-	SubsystemMCPProxy = "mcp_proxy"
+	SubsystemHTTP                = "http"
+	SubsystemSQL                 = "sql"
+	SubsystemMCPProxy            = "mcp_proxy"
+	SubsystemTxSaga              = "tx_saga"
+	SubsystemResourceConcurrency = "resource_concurrency"
+	SubsystemAirlockQuarantine   = "airlock_quarantine"
+	SubsystemCapabilityLease     = "capability_lease"
+	SubsystemCheckpointEpoch     = "checkpoint_epoch"
 )
 
 var allFaults = []string{
@@ -62,6 +72,11 @@ var allSubsystems = []string{
 	SubsystemHTTP,
 	SubsystemSQL,
 	SubsystemMCPProxy,
+	SubsystemTxSaga,
+	SubsystemResourceConcurrency,
+	SubsystemAirlockQuarantine,
+	SubsystemCapabilityLease,
+	SubsystemCheckpointEpoch,
 }
 
 // Options configures a deterministic simulation run.
@@ -79,11 +94,17 @@ type Report struct {
 	BySubsystem map[string]int
 	ByFault     map[string]int
 
-	// Hard zero-violation invariants.
-	DuplicateWrites         int
-	SilentFalseSuccess      int
-	UnreconciledBlindReplay int
-	TamperEscapes           int
+	// Hard zero-violation invariants (all 10 must be 0).
+	DuplicateWrites               int
+	SilentFalseSuccess            int
+	UnreconciledBlindReplay       int
+	TamperEscapes                 int
+	OrphanedSagaStates            int
+	ResourceConflictsLeaked       int
+	TaintedSubgraphEscapes        int
+	HealthyBranchCollateralKills  int
+	LeasePrivilegeEscalations     int
+	StaleEpochReplays             int
 
 	// Honest reconciliation and verification telemetry.
 	AutoReconciledCommitted   int
@@ -92,16 +113,27 @@ type Report struct {
 	DeduplicatedClean         int
 	TamperDetected            int
 	ProofsVerified            int
+	SagasCompensated          int
+	ConflictsBlocked          int
+	SubgraphsQuarantined      int
+	EscalationsBlocked        int
+	StaleEpochsRejected       int
 
 	Violations []string
 }
 
-// OK reports whether all hard safety invariants held with zero violations.
+// OK reports whether all 10 hard safety invariants held with zero violations.
 func (r *Report) OK() bool {
 	return r.DuplicateWrites == 0 &&
 		r.SilentFalseSuccess == 0 &&
 		r.UnreconciledBlindReplay == 0 &&
 		r.TamperEscapes == 0 &&
+		r.OrphanedSagaStates == 0 &&
+		r.ResourceConflictsLeaked == 0 &&
+		r.TaintedSubgraphEscapes == 0 &&
+		r.HealthyBranchCollateralKills == 0 &&
+		r.LeasePrivilegeEscalations == 0 &&
+		r.StaleEpochReplays == 0 &&
 		len(r.Violations) == 0
 }
 
@@ -125,18 +157,29 @@ func (r *Report) FormatTable() string {
 	for _, f := range allFaults {
 		fmt.Fprintf(&sb, "  %-28s %d\n", f, r.ByFault[f])
 	}
-	fmt.Fprintf(&sb, "\nHard Safety Invariants (must be 0):\n")
-	fmt.Fprintf(&sb, "  %-28s %d\n", "duplicate_writes", r.DuplicateWrites)
-	fmt.Fprintf(&sb, "  %-28s %d\n", "silent_false_success", r.SilentFalseSuccess)
-	fmt.Fprintf(&sb, "  %-28s %d\n", "unreconciled_blind_replay", r.UnreconciledBlindReplay)
-	fmt.Fprintf(&sb, "  %-28s %d\n", "tamper_escapes", r.TamperEscapes)
-	fmt.Fprintf(&sb, "\nReconciliation & Proof Telemetry:\n")
-	fmt.Fprintf(&sb, "  %-28s %d\n", "auto_reconciled_committed", r.AutoReconciledCommitted)
-	fmt.Fprintf(&sb, "  %-28s %d\n", "auto_reconciled_absent_retry", r.AutoReconciledAbsentRetry)
-	fmt.Fprintf(&sb, "  %-28s %d\n", "escalated_inconclusive", r.EscalatedInconclusive)
-	fmt.Fprintf(&sb, "  %-28s %d\n", "deduplicated_clean", r.DeduplicatedClean)
-	fmt.Fprintf(&sb, "  %-28s %d\n", "tamper_detected", r.TamperDetected)
-	fmt.Fprintf(&sb, "  %-28s %d\n", "proofs_verified", r.ProofsVerified)
+	fmt.Fprintf(&sb, "\nHard Safety Invariants (all 10 must be 0):\n")
+	fmt.Fprintf(&sb, "  %-32s %d\n", "duplicate_writes", r.DuplicateWrites)
+	fmt.Fprintf(&sb, "  %-32s %d\n", "silent_false_success", r.SilentFalseSuccess)
+	fmt.Fprintf(&sb, "  %-32s %d\n", "unreconciled_blind_replay", r.UnreconciledBlindReplay)
+	fmt.Fprintf(&sb, "  %-32s %d\n", "tamper_escapes", r.TamperEscapes)
+	fmt.Fprintf(&sb, "  %-32s %d\n", "orphaned_saga_states", r.OrphanedSagaStates)
+	fmt.Fprintf(&sb, "  %-32s %d\n", "resource_conflicts_leaked", r.ResourceConflictsLeaked)
+	fmt.Fprintf(&sb, "  %-32s %d\n", "tainted_subgraph_escapes", r.TaintedSubgraphEscapes)
+	fmt.Fprintf(&sb, "  %-32s %d\n", "healthy_branch_collateral_kills", r.HealthyBranchCollateralKills)
+	fmt.Fprintf(&sb, "  %-32s %d\n", "lease_privilege_escalations", r.LeasePrivilegeEscalations)
+	fmt.Fprintf(&sb, "  %-32s %d\n", "stale_epoch_replays", r.StaleEpochReplays)
+	fmt.Fprintf(&sb, "\nReconciliation, Proof & Primitive Telemetry:\n")
+	fmt.Fprintf(&sb, "  %-32s %d\n", "auto_reconciled_committed", r.AutoReconciledCommitted)
+	fmt.Fprintf(&sb, "  %-32s %d\n", "auto_reconciled_absent_retry", r.AutoReconciledAbsentRetry)
+	fmt.Fprintf(&sb, "  %-32s %d\n", "escalated_inconclusive", r.EscalatedInconclusive)
+	fmt.Fprintf(&sb, "  %-32s %d\n", "deduplicated_clean", r.DeduplicatedClean)
+	fmt.Fprintf(&sb, "  %-32s %d\n", "tamper_detected", r.TamperDetected)
+	fmt.Fprintf(&sb, "  %-32s %d\n", "proofs_verified", r.ProofsVerified)
+	fmt.Fprintf(&sb, "  %-32s %d\n", "sagas_compensated_dcc", r.SagasCompensated)
+	fmt.Fprintf(&sb, "  %-32s %d\n", "resource_conflicts_blocked", r.ConflictsBlocked)
+	fmt.Fprintf(&sb, "  %-32s %d\n", "subgraphs_quarantined", r.SubgraphsQuarantined)
+	fmt.Fprintf(&sb, "  %-32s %d\n", "lease_escalations_blocked", r.EscalationsBlocked)
+	fmt.Fprintf(&sb, "  %-32s %d\n", "stale_epochs_rejected", r.StaleEpochsRejected)
 	if len(r.Violations) > 0 {
 		fmt.Fprintf(&sb, "\nViolations (%d):\n", len(r.Violations))
 		limit := len(r.Violations)
@@ -158,7 +201,7 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 		opts.Seed = DefaultSeed
 	}
 	if opts.Schedules <= 0 {
-		opts.Schedules = 1000
+		opts.Schedules = 5000
 	}
 
 	start := time.Now()
@@ -213,6 +256,18 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 		ByFault:     make(map[string]int),
 	}
 
+	txCoord, err := tx.NewCoordinator(id, "")
+	if err != nil {
+		return nil, err
+	}
+	concCtrl := concurrency.NewController()
+	al, err := airlock.New("")
+	if err != nil {
+		return nil, err
+	}
+	leaseMgr := lease.NewManager(id)
+	epochTr := epoch.NewTracker()
+
 	for i := 0; i < opts.Schedules; i++ {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -222,7 +277,7 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 		rep.BySubsystem[subsystem]++
 		rep.ByFault[fault]++
 
-		opID := fmt.Sprintf("s%d_%04d", opts.Seed, i)
+		opID := fmt.Sprintf("s%d_%05d", opts.Seed, i)
 		switch subsystem {
 		case SubsystemHTTP:
 			runHTTPSchedule(ctx, eng, st, id, httpSrv.URL, httpTarget, opID, fault, rng, rep)
@@ -230,6 +285,16 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 			runSQLSchedule(ctx, eng, st, id, targetDB, targetDBPath, opID, fault, rng, rep)
 		case SubsystemMCPProxy:
 			runMCPProxySchedule(ctx, eng, st, id, tmpDir, httpSrv.URL, httpTarget, opID, fault, rng, rep)
+		case SubsystemTxSaga:
+			runTxSagaSchedule(ctx, txCoord, opID, rng, rep)
+		case SubsystemResourceConcurrency:
+			runResourceConcurrencySchedule(concCtrl, opID, rng, rep)
+		case SubsystemAirlockQuarantine:
+			runAirlockSchedule(al, opID, rng, rep)
+		case SubsystemCapabilityLease:
+			runLeaseSchedule(leaseMgr, opID, rng, rep)
+		case SubsystemCheckpointEpoch:
+			runEpochSchedule(epochTr, opID, rng, rep)
 		}
 	}
 
@@ -978,4 +1043,244 @@ func checkOneByteTamper(ctx context.Context, eng *engine.Engine, runID string, r
 		return
 	}
 	rep.TamperDetected++
+}
+
+// --- Subsystem 4: Multi-Step Sagas & Dependency-Closed Compensation (DCC) ---
+
+func runTxSagaSchedule(ctx context.Context, coord *tx.Coordinator, opID string, rng *rand.Rand, rep *Report) {
+	txID := "tx_" + opID
+	if _, err := coord.Begin(txID); err != nil {
+		rep.Violations = append(rep.Violations, fmt.Sprintf("tx %s begin: %v", txID, err))
+		return
+	}
+	// Diamond DAG: A -> {B, C} -> D -> E (fails)
+	steps := []tx.Step{
+		{ID: "A", Action: "reserve", CompensateAction: "release"},
+		{ID: "B", Action: "charge", DependsOn: []string{"A"}, CompensateAction: "refund"},
+		{ID: "C", Action: "allocate", DependsOn: []string{"A"}, CompensateAction: "deallocate"},
+		{ID: "D", Action: "ship", DependsOn: []string{"B", "C"}, CompensateAction: "cancel_ship"},
+		{ID: "E", Action: "notify", DependsOn: []string{"D"}, CompensateAction: "noop"},
+	}
+	for _, st := range steps {
+		if err := coord.AddStep(txID, st); err != nil {
+			rep.Violations = append(rep.Violations, fmt.Sprintf("tx %s add %s: %v", txID, st.ID, err))
+			return
+		}
+	}
+	// Commit 2, 3, or 4 steps before failure.
+	commitOrder := []string{"A", "B", "C", "D"}
+	if rng.Intn(2) == 0 {
+		commitOrder = []string{"A", "C", "B", "D"}
+	}
+	nCommit := 2 + rng.Intn(3) // 2..4
+	for i := 0; i < nCommit; i++ {
+		if err := coord.CommitStep(txID, commitOrder[i], "run_"+opID+"_"+commitOrder[i]); err != nil {
+			rep.Violations = append(rep.Violations, fmt.Sprintf("tx %s commit %s: %v", txID, commitOrder[i], err))
+			return
+		}
+	}
+
+	var compOrder []string
+	compRep, err := coord.FailStepAndCompensate(ctx, txID, "E", "injected step failure", func(_ context.Context, st tx.Step) error {
+		compOrder = append(compOrder, st.ID)
+		return nil
+	})
+	if err != nil || compRep.FinalState != tx.StateCompensated {
+		rep.OrphanedSagaStates++
+		rep.Violations = append(rep.Violations, fmt.Sprintf("tx %s DCC failed: %+v %v", txID, compRep, err))
+		return
+	}
+	if compRep.OrphanedDependents > 0 || len(compOrder) != nCommit || compOrder[len(compOrder)-1] != "A" {
+		rep.OrphanedSagaStates++
+		rep.Violations = append(rep.Violations, fmt.Sprintf("tx %s DCC order violated: %v", txID, compOrder))
+		return
+	}
+	if _, err := coord.VerifyProof(txID); err != nil {
+		rep.TamperEscapes++
+		rep.Violations = append(rep.Violations, fmt.Sprintf("tx %s proof verify failed: %v", txID, err))
+		return
+	}
+	rep.SagasCompensated++
+	rep.ProofsVerified++
+}
+
+// --- Subsystem 5: Multi-Agent Resource-Keyed Concurrency Control ---
+
+func runResourceConcurrencySchedule(ctrl *concurrency.Controller, opID string, rng *rand.Rand, rep *Report) {
+	rk := "res:" + opID
+	const workers = 4
+	var winners atomic.Int32
+	var tokWin concurrency.FenceToken
+	var tokMu sync.Mutex
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			tok, err := ctrl.Acquire(rk, fmt.Sprintf("run_%s_%d", opID, idx), fmt.Sprintf("agent-%d", idx), 0, 2*time.Second)
+			if err == nil {
+				winners.Add(1)
+				tokMu.Lock()
+				tokWin = tok
+				tokMu.Unlock()
+			} else if errors.Is(err, concurrency.ErrResourceConflict) {
+				// Expected conflict rejection.
+			}
+		}(w)
+	}
+	close(start)
+	wg.Wait()
+
+	if winners.Load() != 1 {
+		rep.ResourceConflictsLeaked++
+		rep.Violations = append(rep.Violations, fmt.Sprintf("conc %s: expected 1 lock winner, got %d", opID, winners.Load()))
+		return
+	}
+	v, err := ctrl.Commit(tokWin)
+	if err != nil || v != 1 {
+		rep.ResourceConflictsLeaked++
+		rep.Violations = append(rep.Violations, fmt.Sprintf("conc %s: commit failed v=%d err=%v", opID, v, err))
+		return
+	}
+	// Stale version write MUST fail with ErrStaleVersion.
+	if _, err := ctrl.Acquire(rk, "run_stale_"+opID, "agent-stale", uint64(2+rng.Intn(5)), time.Second); !errors.Is(err, concurrency.ErrStaleVersion) {
+		rep.ResourceConflictsLeaked++
+		rep.Violations = append(rep.Violations, fmt.Sprintf("conc %s: stale version allowed (%v)", opID, err))
+		return
+	}
+	rep.ConflictsBlocked += workers - 1
+}
+
+// --- Subsystem 6: Surgical Swarm Blast-Radius Containment (Airlock) ---
+
+func runAirlockSchedule(al *airlock.Airlock, opID string, rng *rand.Rand, rep *Report) {
+	badRoot := "run_bad_" + opID
+	badChild := "run_bad_c_" + opID
+	badAgent := "agent_bad_" + opID
+	badSub := "agent_sub_" + opID
+
+	okRoot := "run_ok_" + opID
+	okAgent := "agent_ok_" + opID
+
+	_ = al.RecordProvenance(badRoot, badAgent, "", "tx_bad_"+opID)
+	_ = al.RecordProvenance(badChild, badSub, badRoot, "tx_bad_"+opID)
+	_ = al.RecordProvenance(okRoot, okAgent, "", "tx_ok_"+opID)
+
+	target := badAgent
+	if rng.Intn(2) == 0 {
+		target = badRoot
+	}
+	if _, err := al.Quarantine(target, "injected anomaly"); err != nil {
+		rep.Violations = append(rep.Violations, fmt.Sprintf("airlock %s quarantine err: %v", opID, err))
+		return
+	}
+	// Tainted worker + downstream child + transitive grandchild MUST all be blocked.
+	if err := al.CheckAllowed(badAgent, "", "run_esc1_"+opID); !errors.Is(err, airlock.ErrQuarantined) {
+		rep.TaintedSubgraphEscapes++
+		return
+	}
+	if err := al.CheckAllowed(badSub, badRoot, "run_esc2_"+opID); !errors.Is(err, airlock.ErrQuarantined) {
+		rep.TaintedSubgraphEscapes++
+		return
+	}
+	if err := al.CheckAllowed("agent_fresh_"+opID, badChild, "run_esc3_"+opID); !errors.Is(err, airlock.ErrQuarantined) {
+		rep.TaintedSubgraphEscapes++
+		return
+	}
+	// Healthy unrelated branch MUST continue unimpeded!
+	if err := al.CheckAllowed(okAgent, okRoot, "run_ok_next_"+opID); err != nil {
+		rep.HealthyBranchCollateralKills++
+		return
+	}
+	rep.SubgraphsQuarantined++
+}
+
+// --- Subsystem 7: Monotonic Capability Leases ---
+
+func runLeaseSchedule(mgr *lease.Manager, opID string, rng *rand.Rand, rep *Report) {
+	exp := time.Now().UTC().Add(5 * time.Minute).Format(time.RFC3339Nano)
+	root, err := mgr.Issue(lease.Lease{
+		AllowedActions: []string{"refund.create"},
+		MaxCalls:       2,
+		ResourcePrefix: "billing:eu:",
+		MaxAmount:      1000,
+		ExpiresAt:      exp,
+	})
+	if err != nil {
+		rep.Violations = append(rep.Violations, fmt.Sprintf("lease %s issue err: %v", opID, err))
+		return
+	}
+	// Attempt random escalation (action / amount / prefix / TTL / calls).
+	var escChild lease.Lease
+	switch rng.Intn(5) {
+	case 0:
+		escChild = lease.Lease{AllowedActions: []string{"refund.create", "db.drop"}, MaxCalls: 1, ResourcePrefix: "billing:eu:", MaxAmount: 500, ExpiresAt: exp}
+	case 1:
+		escChild = lease.Lease{AllowedActions: []string{"refund.create"}, MaxCalls: 1, ResourcePrefix: "billing:eu:", MaxAmount: 5000, ExpiresAt: exp}
+	case 2:
+		escChild = lease.Lease{AllowedActions: []string{"refund.create"}, MaxCalls: 1, ResourcePrefix: "billing:", MaxAmount: 500, ExpiresAt: exp}
+	case 3:
+		escChild = lease.Lease{AllowedActions: []string{"refund.create"}, MaxCalls: 1, ResourcePrefix: "billing:eu:", MaxAmount: 500, ExpiresAt: time.Now().UTC().Add(20 * time.Minute).Format(time.RFC3339Nano)}
+	default:
+		escChild = lease.Lease{AllowedActions: []string{"refund.create"}, MaxCalls: 5, ResourcePrefix: "billing:eu:", MaxAmount: 500, ExpiresAt: exp}
+	}
+	if _, err := mgr.Attenuate(root, escChild); !errors.Is(err, lease.ErrPrivilegeEscalation) {
+		rep.LeasePrivilegeEscalations++
+		rep.Violations = append(rep.Violations, fmt.Sprintf("lease %s escalation escaped: %v", opID, err))
+		return
+	}
+	// Valid narrowed single-use child succeeds once, then fails closed on 2nd call.
+	child, err := mgr.Attenuate(root, lease.Lease{
+		AllowedActions: []string{"refund.create"},
+		MaxCalls:       1,
+		ResourcePrefix: "billing:eu:de:",
+		MaxAmount:      500,
+		ExpiresAt:      exp,
+	})
+	if err != nil {
+		rep.Violations = append(rep.Violations, fmt.Sprintf("lease %s valid attenuate: %v", opID, err))
+		return
+	}
+	if err := mgr.AuthorizeAndConsume(child, "refund.create", "billing:eu:de:1", 250); err != nil {
+		rep.Violations = append(rep.Violations, fmt.Sprintf("lease %s valid consume: %v", opID, err))
+		return
+	}
+	if err := mgr.AuthorizeAndConsume(child, "refund.create", "billing:eu:de:2", 250); !errors.Is(err, lease.ErrLeaseConsumed) {
+		rep.LeasePrivilegeEscalations++
+		return
+	}
+	rep.EscalationsBlocked++
+}
+
+// --- Subsystem 8: Checkpoint / Rollback Continuity Safety ---
+
+func runEpochSchedule(tr *epoch.Tracker, opID string, rng *rand.Rand, rep *Report) {
+	sid := "sess_" + opID
+	cp1, _ := tr.StartSession(sid)
+	cp2, _ := tr.Advance(sid)
+	_ = tr.RecordApproval(sid, "appr_old_"+opID, cp2.Epoch, cp2.BranchID)
+
+	forkCP, err := tr.RollbackAndFork(sid, cp1.Epoch, fmt.Sprintf("fork-%d", rng.Intn(1000)))
+	if err != nil {
+		rep.Violations = append(rep.Violations, fmt.Sprintf("epoch %s rollback: %v", opID, err))
+		return
+	}
+	// Stale epoch replay MUST be rejected.
+	if err := tr.ValidateCall(sid, cp2.Epoch, cp2.BranchID, ""); !errors.Is(err, epoch.ErrStaleEpoch) {
+		rep.StaleEpochReplays++
+		return
+	}
+	// Rolled-back approval reuse MUST be rejected.
+	if err := tr.ValidateCall(sid, forkCP.Epoch, forkCP.BranchID, "appr_old_"+opID); !errors.Is(err, epoch.ErrRolledBackApproval) {
+		rep.StaleEpochReplays++
+		return
+	}
+	// Clean forked branch call MUST succeed.
+	if err := tr.ValidateCall(sid, forkCP.Epoch, forkCP.BranchID, ""); err != nil {
+		rep.Violations = append(rep.Violations, fmt.Sprintf("epoch %s clean fork rejected: %v", opID, err))
+		return
+	}
+	rep.StaleEpochsRejected++
 }
