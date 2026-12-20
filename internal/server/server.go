@@ -81,8 +81,26 @@ func New(opts Options) *Server {
 		eng = engine.New(cfg, opts.Store, opts.Identity, opts.WorkDir)
 		eng.Notifier = opts.Notifier
 	}
-	txCoord, _ := tx.NewCoordinator(opts.Identity, opts.StateDir)
-	al, _ := airlock.New(opts.StateDir)
+	var (
+		txCoord *tx.Coordinator
+		al      *airlock.Airlock
+		conc    *concurrency.Controller
+		lm      *lease.Manager
+		ep      *epoch.Tracker
+	)
+	if opts.Store != nil {
+		txCoord = tx.NewCoordinatorWithBackend(opts.Identity, opts.Store)
+		al = airlock.NewWithBackend(opts.Store)
+		conc = concurrency.NewControllerWithBackend(opts.Store)
+		lm = lease.NewManagerWithBackend(opts.Identity, opts.Store)
+		ep = epoch.NewTrackerWithBackend(opts.Store)
+	} else {
+		txCoord, _ = tx.NewCoordinator(opts.Identity, opts.StateDir)
+		al, _ = airlock.New(opts.StateDir)
+		conc = concurrency.NewController()
+		lm = lease.NewManager(opts.Identity)
+		ep = epoch.NewTracker()
+	}
 	maxBody := opts.MaxBodyBytes
 	if maxBody <= 0 {
 		maxBody = DefaultMaxBodyBytes
@@ -103,9 +121,9 @@ func New(opts Options) *Server {
 		drivers:      opts.Drivers,
 		txCoord:      txCoord,
 		airlock:      al,
-		concurrency:  concurrency.NewController(),
-		leases:       lease.NewManager(opts.Identity),
-		epochs:       epoch.NewTracker(),
+		concurrency:  conc,
+		leases:       lm,
+		epochs:       ep,
 		// Disable keep-alives (prevents silent net/http POST retry on TCP EOF)
 		// and disable automatic redirects (prevents SSRF/cross-origin redirect leaks).
 		httpClient: &http.Client{
@@ -141,9 +159,15 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /v1/tx/{id}", s.handleTxGet)
 	s.mux.HandleFunc("POST /v1/tx/{id}/step", s.handleTxAddStep)
 	s.mux.HandleFunc("POST /v1/tx/{id}/commit-step", s.handleTxCommitStep)
+	s.mux.HandleFunc("POST /v1/tx/{id}/commit", s.handleTxCommit)
 	s.mux.HandleFunc("POST /v1/tx/{id}/compensate", s.handleTxCompensate)
 	s.mux.HandleFunc("POST /v1/quarantine", s.handleQuarantine)
 	s.mux.HandleFunc("GET /v1/quarantine", s.handleQuarantineStatus)
+	s.mux.HandleFunc("POST /v1/leases", s.handleLeaseIssue)
+	s.mux.HandleFunc("POST /v1/leases/{id}/revoke", s.handleLeaseRevoke)
+	s.mux.HandleFunc("POST /v1/epochs/start", s.handleEpochStart)
+	s.mux.HandleFunc("POST /v1/epochs/rollback", s.handleEpochRollback)
+	s.mux.HandleFunc("GET /v1/concurrency/{key}", s.handleConcurrencyStatus)
 
 	// Transparent REST Effect Proxy & Streamable-HTTP MCP Proxy.
 	s.mux.HandleFunc("/proxy/", s.handleRESTProxy)
@@ -537,6 +561,12 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Enforce Airlock quarantine & Checkpoint Epoch continuity before creating/replaying any run.
+	gc, ok := s.enforceIdentityAndEpochGuards(w, r, principal)
+	if !ok {
+		return
+	}
+
 	// Canonical descriptor includes method, normalized path, canonical query string, and body.
 	opPath := cleanPath
 	if canonQuery != "" {
@@ -670,21 +700,29 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if !s.enforceExecutionGuards(w, r, gc, actionName, opPath, params) {
+		s.failPolicyRun(r.Context(), run, "execution guard denied (lease or resource conflict)")
+		return
+	}
+
 	leaseExp := time.Now().UTC().Add(targetTimeout(target) + 30*time.Second).Format(time.RFC3339Nano)
 	gen, claimed, err := s.store.ClaimDispatchLease(r.Context(), run.ID, engine.StatePending, s.ownerID, leaseExp, nowUTC())
 	if err != nil {
+		s.finalizeFencing(gc, false, true)
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": fmt.Sprintf("claim dispatch lease: %v", err)})
 		return
 	}
 	if !claimed {
+		s.finalizeFencing(gc, false, true)
 		writeJSON(w, http.StatusConflict, map[string]any{"error": "concurrent dispatch claim failed", "run_id": run.ID})
 		return
 	}
+	s.recordGuardProvenance(gc, run.ID, actionName)
 	run.State = engine.StateDispatched
 	run.DispatchOwner = s.ownerID
 	run.DispatchGeneration = gen
 	run.LeaseExpiresAt = leaseExp
-	s.dispatchRESTClaimed(w, r.Context(), run, target, r.Method, upstreamURL, r.Header.Get("Content-Type"), bodyBytes, false)
+	s.dispatchRESTClaimed(w, r.Context(), run, target, r.Method, upstreamURL, r.Header.Get("Content-Type"), bodyBytes, false, gc)
 }
 
 func (s *Server) handleExistingRESTRun(
@@ -826,7 +864,7 @@ func (s *Server) handleExistingRESTRun(
 					if storedCT == "" {
 						storedCT = r.Header.Get("Content-Type")
 					}
-					s.dispatchRESTClaimed(w, r.Context(), existing, target, storedMethod, storedURL, storedCT, storedBody, isMCP)
+					s.dispatchRESTClaimed(w, r.Context(), existing, target, storedMethod, storedURL, storedCT, storedBody, isMCP, nil)
 					return
 				}
 			}
@@ -862,6 +900,7 @@ func (s *Server) dispatchRESTClaimed(
 	method, upstreamURL, contentType string,
 	bodyBytes []byte,
 	isMCP bool,
+	gc *guardContext,
 ) {
 	// Never dispatch externally if recording the dispatched event fails.
 	if _, err := s.store.AppendEvent(ctx, s.identity, proof.Event{
@@ -869,6 +908,7 @@ func (s *Server) dispatchRESTClaimed(
 		EventType: proof.EventDispatched, TimestampUTC: nowUTC(), Actor: "http-proxy",
 		Summary: fmt.Sprintf("Dispatched %s %s with Idempotency-Key", method, upstreamURL),
 	}); err != nil {
+		s.finalizeFencing(gc, false, true)
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": fmt.Sprintf("persist dispatched event: %v", err), "run_id": run.ID})
 		return
 	}
@@ -945,6 +985,7 @@ func (s *Server) dispatchRESTClaimed(
 			run.ErrorSummary = fmt.Sprintf("upstream returned non-2xx HTTP %d", statusCode)
 		}
 		if err := s.store.UpdateRun(finCtx, run); err != nil {
+			s.finalizeFencing(gc, false, true)
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": fmt.Sprintf("persist failed run: %v", err), "run_id": run.ID})
 			return
 		}
@@ -953,6 +994,7 @@ func (s *Server) dispatchRESTClaimed(
 			EventType: proof.EventFailed, TimestampUTC: nowUTC(), Actor: "upstream-http",
 			Summary: run.ErrorSummary,
 		})
+		s.finalizeFencing(gc, false, true)
 		w.Header().Set("X-Seigo-Run-Id", run.ID)
 		w.Header().Set("X-Seigo-State", run.State)
 		if ct := resp.Header.Get("Content-Type"); ct != "" {
@@ -976,6 +1018,7 @@ func (s *Server) dispatchRESTClaimed(
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": fmt.Sprintf("persist target_reported event: %v", err), "run_id": run.ID})
 		return
 	}
+	s.finalizeFencing(gc, true, false)
 
 	w.Header().Set("X-Seigo-Run-Id", run.ID)
 	w.Header().Set("X-Seigo-State", run.State)
@@ -1013,7 +1056,7 @@ func (s *Server) dispatchApprovedProxyRun(ctx context.Context, run store.RunReco
 
 	isMCP := run.Inputs["_seigo_is_mcp"] == "true"
 	recW := &captureResponseWriter{header: http.Header{}}
-	s.dispatchRESTClaimed(recW, ctx, run, target, run.Inputs["_http_method"], run.Inputs["_http_url"], run.Inputs["_content_type"], []byte(run.Inputs["_http_body"]), isMCP)
+	s.dispatchRESTClaimed(recW, ctx, run, target, run.Inputs["_http_method"], run.Inputs["_http_url"], run.Inputs["_content_type"], []byte(run.Inputs["_http_body"]), isMCP, nil)
 	updated, err := s.store.GetRunByID(ctx, run.ID)
 	if err != nil {
 		return nil, http.StatusInternalServerError, err
@@ -1066,6 +1109,12 @@ func (s *Server) handleHTTPMCPProxy(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := json.Unmarshal(rpcReq.Params, &params); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"jsonrpc": "2.0", "id": rpcReq.ID, "error": map[string]any{"code": -32602, "message": "invalid params"}})
+		return
+	}
+
+	// Enforce Airlock quarantine & Checkpoint Epoch continuity before creating/replaying any MCP run.
+	gc, ok := s.enforceIdentityAndEpochGuards(w, r, principal)
+	if !ok {
 		return
 	}
 
@@ -1164,21 +1213,29 @@ func (s *Server) handleHTTPMCPProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if !s.enforceExecutionGuards(w, r, gc, actionName, params.Name, argParams) {
+		s.failPolicyRun(r.Context(), run, "execution guard denied (lease or resource conflict)")
+		return
+	}
+
 	leaseExp := time.Now().UTC().Add(targetTimeout(target) + 30*time.Second).Format(time.RFC3339Nano)
 	gen, claimed, err := s.store.ClaimDispatchLease(r.Context(), run.ID, engine.StatePending, s.ownerID, leaseExp, nowUTC())
 	if err != nil {
+		s.finalizeFencing(gc, false, true)
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": fmt.Sprintf("claim dispatch lease: %v", err)})
 		return
 	}
 	if !claimed {
+		s.finalizeFencing(gc, false, true)
 		writeJSON(w, http.StatusConflict, map[string]any{"error": "concurrent claim failed", "run_id": run.ID})
 		return
 	}
+	s.recordGuardProvenance(gc, run.ID, actionName)
 	run.State = engine.StateDispatched
 	run.DispatchOwner = s.ownerID
 	run.DispatchGeneration = gen
 	run.LeaseExpiresAt = leaseExp
-	s.dispatchRESTClaimed(w, r.Context(), run, target, http.MethodPost, target.BaseURL, "application/json", rawBody, true)
+	s.dispatchRESTClaimed(w, r.Context(), run, target, http.MethodPost, target.BaseURL, "application/json", rawBody, true, gc)
 }
 
 func detectMCPError(respBody []byte) string {

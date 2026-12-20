@@ -13,31 +13,41 @@ import (
 	"time"
 
 	"github.com/sheringfords/seigo/internal/proof"
+	"github.com/sheringfords/seigo/internal/store"
 )
 
 // Saga lifecycle states.
 const (
-	StateOpen         = "OPEN"
-	StateCommitted    = "COMMITTED"
-	StateCompensating = "COMPENSATING"
-	StateCompensated  = "COMPENSATED"
-	StateAborted      = "ABORTED"
+	StateOpen                  = "OPEN"
+	StateCommitted             = "COMMITTED"
+	StateCompensating          = "COMPENSATING"
+	StateCompensated           = "COMPENSATED"
+	StateCompensationUncertain = "COMPENSATION_UNCERTAIN"
+	StateAborted               = "ABORTED"
 )
 
 // Step lifecycle states.
 const (
-	StepPending            = "PENDING"
-	StepCommitted          = "COMMITTED"
-	StepFailed             = "FAILED"
-	StepCompensated        = "COMPENSATED"
-	StepCompensationFailed = "COMPENSATION_FAILED"
+	StepPending                = "PENDING"
+	StepCommitted              = "COMMITTED"
+	StepFailed                 = "FAILED"
+	StepCompensating           = "COMPENSATING"
+	StepCompensated            = "COMPENSATED"
+	StepCompensationUncertain  = "COMPENSATION_UNCERTAIN"
+	StepCompensationFailed     = "COMPENSATION_FAILED"
+)
+
+const (
+	kvNamespace            = "sagas"
+	defaultCompStepTimeout = 30 * time.Second
 )
 
 var (
-	ErrTxExists        = errors.New("transaction already exists")
-	ErrTxNotFound      = errors.New("transaction not found")
-	ErrTxClosed        = errors.New("transaction is not open")
-	ErrStepNotFound    = errors.New("step not found")
+	ErrTxExists                = errors.New("transaction already exists")
+	ErrTxNotFound              = errors.New("transaction not found")
+	ErrTxClosed                = errors.New("transaction is not open")
+	ErrStepNotFound            = errors.New("step not found")
+	ErrStepAlreadyCommitted    = errors.New("step is already committed")
 	ErrDependencyUnmet         = errors.New("step dependency is not committed")
 	ErrCycleDetected           = errors.New("dependency cycle detected in saga DAG")
 	ErrNilCompensateExecutor   = errors.New("compensation executor is required (refusing to sign unexecuted compensation)")
@@ -54,6 +64,8 @@ type Step struct {
 	CompensateInputs map[string]string `json:"compensate_inputs,omitempty"`
 	State            string            `json:"state"`
 	CommitSeq        int               `json:"commit_seq,omitempty"`
+	CompAttempt      int               `json:"comp_attempt,omitempty"`
+	CompAttemptID    string            `json:"comp_attempt_id,omitempty"`
 	ErrorSummary     string            `json:"error_summary,omitempty"`
 }
 
@@ -81,16 +93,27 @@ type CompensationReport struct {
 // CompensateFunc executes the inverse action for a committed step during DCC.
 type CompensateFunc func(ctx context.Context, step Step) error
 
-// Coordinator manages multi-step sagas with optional file persistence and Ed25519 signing.
+// Coordinator manages multi-step sagas backed by store.Backend (SQLite/PostgreSQL)
+// or optional local file persistence, with Ed25519 signing.
 type Coordinator struct {
 	mu        sync.Mutex
+	be        store.Backend
 	sagas     map[string]*Saga
 	identity  *proof.Identity
 	stateFile string
 }
 
-// NewCoordinator creates a saga coordinator. If stateDir != "", sagas are persisted
-// atomically to <stateDir>/sagas.json across CLI/server invocations.
+// NewCoordinatorWithBackend creates a durable saga coordinator persisted
+// transactionally in store.Backend (SQLite WAL or PostgreSQL).
+func NewCoordinatorWithBackend(id *proof.Identity, be store.Backend) *Coordinator {
+	return &Coordinator{
+		be:       be,
+		sagas:    make(map[string]*Saga),
+		identity: id,
+	}
+}
+
+// NewCoordinator creates a saga coordinator with optional file persistence.
 func NewCoordinator(id *proof.Identity, stateDir string) (*Coordinator, error) {
 	c := &Coordinator{
 		sagas:    make(map[string]*Saga),
@@ -108,7 +131,73 @@ func NewCoordinator(id *proof.Identity, stateDir string) (*Coordinator, error) {
 	return c, nil
 }
 
-func (c *Coordinator) saveLocked() error {
+func (c *Coordinator) mutateSaga(txID string, createOnly bool, fn func(*Saga) error) (*Saga, error) {
+	if c.be != nil {
+		var out Saga
+		err := c.be.UpdateKV(context.Background(), kvNamespace, txID, func(cur []byte, exists bool) ([]byte, error) {
+			if createOnly {
+				if exists {
+					return nil, fmt.Errorf("%w: %s", ErrTxExists, txID)
+				}
+				s := &Saga{TxID: txID, Steps: make(map[string]*Step)}
+				if err := fn(s); err != nil {
+					return nil, err
+				}
+				out = *cloneSaga(s)
+				return json.Marshal(s)
+			}
+			if !exists {
+				return nil, fmt.Errorf("%w: %s", ErrTxNotFound, txID)
+			}
+			var s Saga
+			if err := json.Unmarshal(cur, &s); err != nil {
+				return nil, err
+			}
+			if s.Steps == nil {
+				s.Steps = make(map[string]*Step)
+			}
+			if err := fn(&s); err != nil {
+				return nil, err
+			}
+			out = *cloneSaga(&s)
+			return json.Marshal(&s)
+		})
+		if err != nil {
+			return nil, err
+		}
+		return &out, nil
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if createOnly {
+		if _, exists := c.sagas[txID]; exists {
+			return nil, fmt.Errorf("%w: %s", ErrTxExists, txID)
+		}
+		s := &Saga{TxID: txID, Steps: make(map[string]*Step)}
+		if err := fn(s); err != nil {
+			return nil, err
+		}
+		c.sagas[txID] = s
+		if err := c.saveFileLocked(); err != nil {
+			return nil, err
+		}
+		return cloneSaga(s), nil
+	}
+	s, ok := c.sagas[txID]
+	if !ok {
+		return nil, fmt.Errorf("%w: %s", ErrTxNotFound, txID)
+	}
+	if err := fn(s); err != nil {
+		return nil, err
+	}
+	if err := c.saveFileLocked(); err != nil {
+		return nil, err
+	}
+	return cloneSaga(s), nil
+}
+
+func (c *Coordinator) saveFileLocked() error {
 	if c.stateFile == "" {
 		return nil
 	}
@@ -123,7 +212,7 @@ func (c *Coordinator) saveLocked() error {
 	return os.Rename(tmp, c.stateFile)
 }
 
-func (c *Coordinator) appendSignedLocked(s *Saga, eventType, actor, summary string, details map[string]any) error {
+func (c *Coordinator) appendSigned(s *Saga, eventType, actor, summary string, details map[string]any) error {
 	if c.identity == nil {
 		return nil
 	}
@@ -153,175 +242,150 @@ func (c *Coordinator) appendSignedLocked(s *Saga, eventType, actor, summary stri
 
 // Begin starts a new multi-step saga transaction group.
 func (c *Coordinator) Begin(txID string) (*Saga, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
 	txID = strings.TrimSpace(txID)
 	if txID == "" {
 		return nil, errors.New("tx_id is required")
 	}
-	if _, exists := c.sagas[txID]; exists {
-		return nil, fmt.Errorf("%w: %s", ErrTxExists, txID)
-	}
-	now := nowUTC()
-	s := &Saga{
-		TxID:      txID,
-		State:     StateOpen,
-		Steps:     make(map[string]*Step),
-		CreatedAt: now,
-		UpdatedAt: now,
-	}
-	if err := c.appendSignedLocked(s, "saga_begun", "seigo-tx", fmt.Sprintf("Started saga %s", txID), nil); err != nil {
-		return nil, err
-	}
-	c.sagas[txID] = s
-	if err := c.saveLocked(); err != nil {
-		return nil, err
-	}
-	return cloneSaga(s), nil
+	return c.mutateSaga(txID, true, func(s *Saga) error {
+		now := nowUTC()
+		s.State = StateOpen
+		s.CreatedAt = now
+		s.UpdatedAt = now
+		return c.appendSigned(s, "saga_begun", "seigo-tx", fmt.Sprintf("Started saga %s", txID), nil)
+	})
 }
 
 // AddStep registers a step and its explicit depends_on edges in an open saga.
 func (c *Coordinator) AddStep(txID string, step Step) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	s, ok := c.sagas[txID]
-	if !ok {
-		return fmt.Errorf("%w: %s", ErrTxNotFound, txID)
-	}
-	if s.State != StateOpen {
-		return fmt.Errorf("%w: %s is %s", ErrTxClosed, txID, s.State)
-	}
 	step.ID = strings.TrimSpace(step.ID)
 	if step.ID == "" {
 		return errors.New("step id is required")
 	}
-	if _, dup := s.Steps[step.ID]; dup {
-		return fmt.Errorf("duplicate step id %q in saga %s", step.ID, txID)
-	}
-	for _, dep := range step.DependsOn {
-		if dep == step.ID {
-			return fmt.Errorf("%w: step %q cannot depend on itself", ErrCycleDetected, step.ID)
+	_, err := c.mutateSaga(txID, false, func(s *Saga) error {
+		if s.State != StateOpen {
+			return fmt.Errorf("%w: %s is %s", ErrTxClosed, txID, s.State)
 		}
-		if _, exists := s.Steps[dep]; !exists {
-			return fmt.Errorf("%w: dependency %q not registered before %q", ErrStepNotFound, dep, step.ID)
+		if _, dup := s.Steps[step.ID]; dup {
+			return fmt.Errorf("duplicate step id %q in saga %s", step.ID, txID)
 		}
-	}
-	step.State = StepPending
-	cp := step
-	s.Steps[step.ID] = &cp
-	s.StepOrder = append(s.StepOrder, step.ID)
-	if hasCycle(s) {
-		delete(s.Steps, step.ID)
-		s.StepOrder = s.StepOrder[:len(s.StepOrder)-1]
-		return ErrCycleDetected
-	}
-	s.UpdatedAt = nowUTC()
-	return c.saveLocked()
+		for _, dep := range step.DependsOn {
+			if dep == step.ID {
+				return fmt.Errorf("%w: step %q cannot depend on itself", ErrCycleDetected, step.ID)
+			}
+			if _, exists := s.Steps[dep]; !exists {
+				return fmt.Errorf("%w: dependency %q not registered before %q", ErrStepNotFound, dep, step.ID)
+			}
+		}
+		step.State = StepPending
+		cp := step
+		s.Steps[step.ID] = &cp
+		s.StepOrder = append(s.StepOrder, step.ID)
+		if hasCycle(s) {
+			delete(s.Steps, step.ID)
+			s.StepOrder = s.StepOrder[:len(s.StepOrder)-1]
+			return ErrCycleDetected
+		}
+		s.UpdatedAt = nowUTC()
+		return nil
+	})
+	return err
 }
 
-// CommitStep marks a step COMMITTED after verifying all its depends_on steps are COMMITTED.
+// CommitStep marks a PENDING step COMMITTED after verifying all depends_on steps
+// are COMMITTED, preventing duplicate recommits, and validating runID when backed by store.Backend.
 func (c *Coordinator) CommitStep(txID, stepID, runID string) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	s, ok := c.sagas[txID]
-	if !ok {
-		return fmt.Errorf("%w: %s", ErrTxNotFound, txID)
-	}
-	if s.State != StateOpen {
-		return fmt.Errorf("%w: %s is %s", ErrTxClosed, txID, s.State)
-	}
-	st, ok := s.Steps[stepID]
-	if !ok {
-		return fmt.Errorf("%w: %s", ErrStepNotFound, stepID)
-	}
-	for _, dep := range st.DependsOn {
-		if s.Steps[dep].State != StepCommitted {
-			return fmt.Errorf("%w: step %q requires %q (state=%s)", ErrDependencyUnmet, stepID, dep, s.Steps[dep].State)
+	if c.be != nil && strings.TrimSpace(runID) != "" {
+		if _, err := c.be.GetRunByID(context.Background(), strings.TrimSpace(runID)); err != nil {
+			return fmt.Errorf("validate run_id %q: %w", runID, err)
 		}
 	}
-	s.CommitSeq++
-	st.State = StepCommitted
-	st.RunID = runID
-	st.CommitSeq = s.CommitSeq
-	s.UpdatedAt = nowUTC()
-	if err := c.appendSignedLocked(s, "saga_step_committed", "seigo-tx",
-		fmt.Sprintf("Committed step %s (action=%s, run=%s)", st.ID, st.Action, runID),
-		map[string]any{"step_id": st.ID, "action": st.Action, "run_id": runID, "depends_on": st.DependsOn},
-	); err != nil {
-		return err
-	}
-	return c.saveLocked()
+	_, err := c.mutateSaga(txID, false, func(s *Saga) error {
+		if s.State != StateOpen {
+			return fmt.Errorf("%w: %s is %s", ErrTxClosed, txID, s.State)
+		}
+		st, ok := s.Steps[stepID]
+		if !ok {
+			return fmt.Errorf("%w: %s", ErrStepNotFound, stepID)
+		}
+		if st.State == StepCommitted {
+			return fmt.Errorf("%w: step %q in saga %s", ErrStepAlreadyCommitted, stepID, txID)
+		}
+		for _, dep := range st.DependsOn {
+			if s.Steps[dep].State != StepCommitted {
+				return fmt.Errorf("%w: step %q requires %q (state=%s)", ErrDependencyUnmet, stepID, dep, s.Steps[dep].State)
+			}
+		}
+		s.CommitSeq++
+		st.State = StepCommitted
+		st.RunID = runID
+		st.CommitSeq = s.CommitSeq
+		s.UpdatedAt = nowUTC()
+		return c.appendSigned(s, "saga_step_committed", "seigo-tx",
+			fmt.Sprintf("Committed step %s (action=%s, run=%s)", st.ID, st.Action, runID),
+			map[string]any{"step_id": st.ID, "action": st.Action, "run_id": runID, "depends_on": st.DependsOn},
+		)
+	})
+	return err
 }
 
 // CommitTx finalizes an OPEN saga once all registered steps are COMMITTED.
 func (c *Coordinator) CommitTx(txID string) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	s, ok := c.sagas[txID]
-	if !ok {
-		return fmt.Errorf("%w: %s", ErrTxNotFound, txID)
-	}
-	if s.State != StateOpen {
-		return fmt.Errorf("%w: %s is %s", ErrTxClosed, txID, s.State)
-	}
-	for _, id := range s.StepOrder {
-		if s.Steps[id].State != StepCommitted {
-			return fmt.Errorf("%w: step %q is %s", ErrDependencyUnmet, id, s.Steps[id].State)
+	_, err := c.mutateSaga(txID, false, func(s *Saga) error {
+		if s.State != StateOpen {
+			return fmt.Errorf("%w: %s is %s", ErrTxClosed, txID, s.State)
 		}
-	}
-	s.State = StateCommitted
-	s.UpdatedAt = nowUTC()
-	if err := c.appendSignedLocked(s, "saga_committed", "seigo-tx", fmt.Sprintf("Committed saga %s (%d steps)", txID, len(s.StepOrder)), nil); err != nil {
-		return err
-	}
-	return c.saveLocked()
+		for _, id := range s.StepOrder {
+			if s.Steps[id].State != StepCommitted {
+				return fmt.Errorf("%w: step %q is %s", ErrDependencyUnmet, id, s.Steps[id].State)
+			}
+		}
+		s.State = StateCommitted
+		s.UpdatedAt = nowUTC()
+		return c.appendSigned(s, "saga_committed", "seigo-tx", fmt.Sprintf("Committed saga %s (%d steps)", txID, len(s.StepOrder)), nil)
+	})
+	return err
 }
 
-// FailStepAndCompensate executes Dependency-Closed Compensation (DCC):
-// it computes the exact reverse topological order over all COMMITTED steps
-// (guaranteeing dependents are always compensated before their dependencies)
-// and executes each step's inverse compensation with signed Ed25519 proof events.
-//
-// Fail-closed: execFn MUST be non-nil and every committed step MUST declare a
-// non-empty CompensateAction; Seigo never signs proof of unexecuted compensations.
+// FailStepAndCompensate executes crash-safe, resumable Dependency-Closed Compensation (DCC):
+//   - Fails closed if execFn is nil or any committed step lacks a CompensateAction.
+//   - Persists each step transition BEFORE and AFTER external execution without
+//     holding any global mutex across network/command calls.
+//   - Transitions timed-out or interrupted compensations to COMPENSATION_UNCERTAIN
+//     and halts upstream compensation so dependent state is never orphaned.
 func (c *Coordinator) FailStepAndCompensate(ctx context.Context, txID, failedStepID, reason string, execFn CompensateFunc) (*CompensationReport, error) {
 	if execFn == nil {
 		return nil, ErrNilCompensateExecutor
 	}
 
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	s, ok := c.sagas[txID]
-	if !ok {
-		return nil, fmt.Errorf("%w: %s", ErrTxNotFound, txID)
-	}
-	if s.State != StateOpen && s.State != StateCompensating {
-		return nil, fmt.Errorf("%w: %s is %s", ErrTxClosed, txID, s.State)
-	}
-
-	order, err := reverseTopoCommitted(s)
+	var order []string
+	_, err := c.mutateSaga(txID, false, func(s *Saga) error {
+		if s.State != StateOpen && s.State != StateCompensating && s.State != StateCompensationUncertain {
+			return fmt.Errorf("%w: %s is %s", ErrTxClosed, txID, s.State)
+		}
+		var oErr error
+		order, oErr = reverseTopoCommitted(s)
+		if oErr != nil {
+			return oErr
+		}
+		for _, stepID := range order {
+			if strings.TrimSpace(s.Steps[stepID].CompensateAction) == "" {
+				return fmt.Errorf("%w: step %q in saga %s", ErrMissingCompensateAction, stepID, txID)
+			}
+		}
+		if failedStepID != "" {
+			if st, exists := s.Steps[failedStepID]; exists && st.State != StepCompensated {
+				st.State = StepFailed
+				st.ErrorSummary = reason
+			}
+		}
+		s.State = StateCompensating
+		s.UpdatedAt = nowUTC()
+		return c.appendSigned(s, "saga_compensation_started", "seigo-tx",
+			fmt.Sprintf("Starting Dependency-Closed Compensation for %s (failed=%s: %s)", txID, failedStepID, reason),
+			map[string]any{"failed_step_id": failedStepID, "reason": reason},
+		)
+	})
 	if err != nil {
-		return nil, err
-	}
-	for _, stepID := range order {
-		if strings.TrimSpace(s.Steps[stepID].CompensateAction) == "" {
-			return nil, fmt.Errorf("%w: step %q in saga %s", ErrMissingCompensateAction, stepID, txID)
-		}
-	}
-
-	if failedStepID != "" {
-		if st, exists := s.Steps[failedStepID]; exists {
-			st.State = StepFailed
-			st.ErrorSummary = reason
-		}
-	}
-	s.State = StateCompensating
-	s.UpdatedAt = nowUTC()
-	if err := c.appendSignedLocked(s, "saga_compensation_started", "seigo-tx",
-		fmt.Sprintf("Starting Dependency-Closed Compensation for %s (failed=%s: %s)", txID, failedStepID, reason),
-		map[string]any{"failed_step_id": failedStepID, "reason": reason},
-	); err != nil {
 		return nil, err
 	}
 
@@ -331,57 +395,122 @@ func (c *Coordinator) FailStepAndCompensate(ctx context.Context, txID, failedSte
 	}
 
 	allOK := true
+	uncertain := false
+
 	for _, stepID := range order {
-		st := s.Steps[stepID]
-		// Invariant check: no dependent of st may still be COMMITTED.
-		for _, other := range s.Steps {
-			if other.State == StepCommitted && containsStr(other.DependsOn, st.ID) {
-				report.OrphanedDependents++
+		var stepSnapshot Step
+		// 1. Durably persist COMPENSATING + attempt ID BEFORE external execution (no lock held during execFn!).
+		_, err := c.mutateSaga(txID, false, func(s *Saga) error {
+			st := s.Steps[stepID]
+			for _, other := range s.Steps {
+				if (other.State == StepCommitted || other.State == StepCompensating || other.State == StepCompensationUncertain) &&
+					containsStr(other.DependsOn, st.ID) {
+					report.OrphanedDependents++
+				}
 			}
+			st.CompAttempt++
+			st.CompAttemptID = fmt.Sprintf("comp:%s:%s:%d", txID, st.ID, st.CompAttempt)
+			st.State = StepCompensating
+			s.UpdatedAt = nowUTC()
+			stepSnapshot = *st
+			return nil
+		})
+		if err != nil {
+			return report, err
 		}
 
-		compErr := execFn(ctx, *st)
+		// 2. Execute inverse action OUTSIDE any mutex with bounded timeout.
+		stepCtx := ctx
+		var cancel context.CancelFunc
+		if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+			stepCtx, cancel = context.WithTimeout(ctx, defaultCompStepTimeout)
+		}
+		compErr := execFn(stepCtx, stepSnapshot)
+		if cancel != nil {
+			cancel()
+		}
+
+		// 3. Durably persist post-execution outcome.
 		if compErr != nil {
 			allOK = false
-			st.State = StepCompensationFailed
-			st.ErrorSummary = compErr.Error()
-			_ = c.appendSignedLocked(s, "saga_step_compensation_failed", "seigo-tx",
-				fmt.Sprintf("Compensation failed for step %s: %v", st.ID, compErr),
-				map[string]any{"step_id": st.ID, "compensate_action": st.CompensateAction, "error": compErr.Error()},
-			)
-			// Stop compensating upstream dependencies to prevent orphaning this failed dependent!
+			isUncertain := errors.Is(compErr, context.DeadlineExceeded) || errors.Is(compErr, context.Canceled)
+			if isUncertain {
+				uncertain = true
+			}
+			_, _ = c.mutateSaga(txID, false, func(s *Saga) error {
+				st := s.Steps[stepID]
+				if isUncertain {
+					st.State = StepCompensationUncertain
+				} else {
+					st.State = StepCompensationFailed
+				}
+				st.ErrorSummary = compErr.Error()
+				s.UpdatedAt = nowUTC()
+				return c.appendSigned(s, "saga_step_compensation_failed", "seigo-tx",
+					fmt.Sprintf("Compensation %s for step %s: %v", st.State, st.ID, compErr),
+					map[string]any{"step_id": st.ID, "attempt_id": st.CompAttemptID, "compensate_action": st.CompensateAction, "error": compErr.Error()},
+				)
+			})
+			// Halt upstream compensation so dependent state is never orphaned!
 			break
 		}
 
-		st.State = StepCompensated
-		report.CompensatedOrder = append(report.CompensatedOrder, st.ID)
-		if err := c.appendSignedLocked(s, "saga_step_compensated", "seigo-tx",
-			fmt.Sprintf("Compensated step %s via %s", st.ID, st.CompensateAction),
-			map[string]any{"step_id": st.ID, "compensate_action": st.CompensateAction},
-		); err != nil {
+		_, err = c.mutateSaga(txID, false, func(s *Saga) error {
+			st := s.Steps[stepID]
+			st.State = StepCompensated
+			s.UpdatedAt = nowUTC()
+			return c.appendSigned(s, "saga_step_compensated", "seigo-tx",
+				fmt.Sprintf("Compensated step %s via %s", st.ID, st.CompensateAction),
+				map[string]any{"step_id": st.ID, "attempt_id": st.CompAttemptID, "compensate_action": st.CompensateAction},
+			)
+		})
+		if err != nil {
 			return report, err
 		}
+		report.CompensatedOrder = append(report.CompensatedOrder, stepID)
 	}
 
-	if allOK {
-		s.State = StateCompensated
-		_ = c.appendSignedLocked(s, "saga_compensated", "seigo-tx",
-			fmt.Sprintf("Saga %s fully compensated (%d steps in reverse topological order)", txID, len(report.CompensatedOrder)),
-			map[string]any{"order": report.CompensatedOrder},
-		)
-	} else {
-		s.State = StateAborted
-	}
-	report.FinalState = s.State
-	s.UpdatedAt = nowUTC()
-	if err := c.saveLocked(); err != nil {
+	finalSaga, err := c.mutateSaga(txID, false, func(s *Saga) error {
+		switch {
+		case allOK:
+			s.State = StateCompensated
+			if err := c.appendSigned(s, "saga_compensated", "seigo-tx",
+				fmt.Sprintf("Saga %s fully compensated (%d steps in reverse topological order)", txID, len(report.CompensatedOrder)),
+				map[string]any{"order": report.CompensatedOrder},
+			); err != nil {
+				return err
+			}
+		case uncertain:
+			s.State = StateCompensationUncertain
+		default:
+			s.State = StateAborted
+		}
+		s.UpdatedAt = nowUTC()
+		return nil
+	})
+	if err != nil {
 		return report, err
 	}
+	report.FinalState = finalSaga.State
 	return report, nil
 }
 
 // Get returns a snapshot of a saga by txID.
 func (c *Coordinator) Get(txID string) (*Saga, error) {
+	if c.be != nil {
+		cur, exists, err := c.be.GetKV(context.Background(), kvNamespace, txID)
+		if err != nil {
+			return nil, err
+		}
+		if !exists {
+			return nil, fmt.Errorf("%w: %s", ErrTxNotFound, txID)
+		}
+		var s Saga
+		if err := json.Unmarshal(cur, &s); err != nil {
+			return nil, err
+		}
+		return &s, nil
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	s, ok := c.sagas[txID]
@@ -393,6 +522,25 @@ func (c *Coordinator) Get(txID string) (*Saga, error) {
 
 // List returns all sagas sorted by txID.
 func (c *Coordinator) List() []*Saga {
+	if c.be != nil {
+		all, err := c.be.ListKV(context.Background(), kvNamespace)
+		if err != nil {
+			return nil
+		}
+		ids := make([]string, 0, len(all))
+		for id := range all {
+			ids = append(ids, id)
+		}
+		sort.Strings(ids)
+		out := make([]*Saga, 0, len(ids))
+		for _, id := range ids {
+			var s Saga
+			if json.Unmarshal(all[id], &s) == nil {
+				out = append(out, &s)
+			}
+		}
+		return out
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	ids := make([]string, 0, len(c.sagas))
@@ -409,11 +557,9 @@ func (c *Coordinator) List() []*Saga {
 
 // VerifyProof verifies the Ed25519 hash-chained event log of a saga offline.
 func (c *Coordinator) VerifyProof(txID string) (*proof.VerifyResult, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	s, ok := c.sagas[txID]
-	if !ok {
-		return nil, fmt.Errorf("%w: %s", ErrTxNotFound, txID)
+	s, err := c.Get(txID)
+	if err != nil {
+		return nil, err
 	}
 	if c.identity == nil || len(s.Events) == 0 {
 		return nil, errors.New("saga has no signed events")
@@ -437,12 +583,10 @@ func (c *Coordinator) VerifyProof(txID string) (*proof.VerifyResult, error) {
 	return proof.VerifyBundle(bundle)
 }
 
-// reverseTopoCommitted returns all COMMITTED steps in exact reverse topological order:
-// if B depends_on A, then B ALWAYS appears before A.
 func reverseTopoCommitted(s *Saga) ([]string, error) {
 	committed := make(map[string]*Step)
 	for id, st := range s.Steps {
-		if st.State == StepCommitted {
+		if st.State == StepCommitted || st.State == StepCompensating || st.State == StepCompensationUncertain {
 			committed[id] = st
 		}
 	}
@@ -450,8 +594,6 @@ func reverseTopoCommitted(s *Saga) ([]string, error) {
 		return nil, nil
 	}
 
-	// Build reverse-edge in-degree: for each committed B depending on committed A,
-	// add edge B -> A (B must be compensated before A), so inDegree[A]++.
 	inDegree := make(map[string]int, len(committed))
 	revAdj := make(map[string][]string, len(committed))
 	for id := range committed {
@@ -466,7 +608,6 @@ func reverseTopoCommitted(s *Saga) ([]string, error) {
 		}
 	}
 
-	// Ready set: committed steps with no remaining committed dependents.
 	var ready []string
 	for id, deg := range inDegree {
 		if deg == 0 {

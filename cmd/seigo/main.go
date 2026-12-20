@@ -1072,12 +1072,13 @@ func cmdServe(args []string) int {
 
 func cmdTx(args []string) int {
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: seigo tx <begin|step|commit-step|compensate|status|list> [args...]")
+		fmt.Fprintln(os.Stderr, "usage: seigo tx <begin|step|commit-step|commit|compensate|status|list> [args...]")
 		return 2
 	}
 	sub := args[0]
 	fs := flag.NewFlagSet("tx "+sub, flag.ContinueOnError)
 	stateFlag := fs.String("state", "", "shared state directory")
+	dsnFlag := fs.String("dsn", "", "PostgreSQL DSN (overrides SEIGO_DSN)")
 	stepID := fs.String("step", "", "step ID")
 	action := fs.String("action", "", "step action name")
 	depends := fs.String("depends-on", "", "comma-separated dependency step IDs")
@@ -1104,11 +1105,17 @@ func cmdTx(args []string) int {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		return 1
 	}
-	coord, err := tx.NewCoordinator(id, res.Dir)
+	dsn := strings.TrimSpace(*dsnFlag)
+	if dsn == "" {
+		dsn = strings.TrimSpace(os.Getenv("SEIGO_DSN"))
+	}
+	be, _, err := store.OpenBackend(context.Background(), res.Dir, dsn)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		return 1
 	}
+	defer func() { _ = be.Close() }()
+	coord := tx.NewCoordinatorWithBackend(id, be)
 
 	switch sub {
 	case "begin":
@@ -1139,13 +1146,21 @@ func cmdTx(args []string) int {
 		}
 		fmt.Printf("Committed step %s in saga %s\n", *stepID, posID)
 		return 0
+	case "commit":
+		if err := coord.CommitTx(posID); err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			return 1
+		}
+		fmt.Printf("Committed saga %s\n", posID)
+		return 0
 	case "compensate":
-		eng, cleanup, err := openEngineWithOptions(true, *stateFlag, "")
+		wd := workDir()
+		cfg, err := config.Load(wd)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "error: %v\n", err)
 			return 1
 		}
-		defer cleanup()
+		eng := engine.New(cfg, be, id, wd)
 		rep, err := coord.FailStepAndCompensate(context.Background(), posID, *stepID, *reason, tx.EngineCompensator(eng, posID))
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "error: %v\n", err)
@@ -1187,6 +1202,7 @@ func cmdQuarantine(args []string) int {
 	fs := flag.NewFlagSet("quarantine", flag.ContinueOnError)
 	reason := fs.String("reason", "operator quarantine", "reason for surgical quarantine")
 	stateFlag := fs.String("state", "", "shared state directory")
+	dsnFlag := fs.String("dsn", "", "PostgreSQL DSN (overrides SEIGO_DSN)")
 	if err := fs.Parse(rest); err != nil {
 		return 2
 	}
@@ -1199,11 +1215,17 @@ func cmdQuarantine(args []string) int {
 	}
 
 	res := config.ResolveStateDir(workDir(), resolveStateFlag(*stateFlag))
-	al, err := airlock.New(res.Dir)
+	dsn := strings.TrimSpace(*dsnFlag)
+	if dsn == "" {
+		dsn = strings.TrimSpace(os.Getenv("SEIGO_DSN"))
+	}
+	be, _, err := store.OpenBackend(context.Background(), res.Dir, dsn)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		return 1
 	}
+	defer func() { _ = be.Close() }()
+	al := airlock.NewWithBackend(be)
 	rep, err := al.Quarantine(target, *reason)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)

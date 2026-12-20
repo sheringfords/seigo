@@ -1,11 +1,15 @@
 package concurrency
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/sheringfords/seigo/internal/store"
 )
 
 var (
@@ -13,6 +17,8 @@ var (
 	ErrStaleVersion     = errors.New("stale version: resource_key was modified by another agent")
 	ErrInvalidFence     = errors.New("invalid or expired fencing token")
 )
+
+const kvNamespace = "resource_locks"
 
 // FenceToken proves exclusive serializable ownership of a resource_key at a monotonic epoch.
 type FenceToken struct {
@@ -25,22 +31,24 @@ type FenceToken struct {
 }
 
 type resourceSlot struct {
-	version    uint64
-	fenceEpoch uint64
-	holderRun  string
-	holderAgt  string
-	expiresAt  time.Time
+	Version    uint64    `json:"version"`
+	FenceEpoch uint64    `json:"fence_epoch"`
+	HolderRun  string    `json:"holder_run,omitempty"`
+	HolderAgt  string    `json:"holder_agt,omitempty"`
+	ExpiresAt  time.Time `json:"expires_at,omitempty"`
 }
 
 // Controller enforces multi-agent resource-keyed concurrency control using
 // exclusive per-resource locks, monotonic fencing epochs, and optimistic version checks.
+// When backed by store.Backend, lock state is persisted transactionally in SQLite/PostgreSQL.
 type Controller struct {
 	mu    sync.Mutex
+	be    store.Backend
 	slots map[string]*resourceSlot
 	now   func() time.Time
 }
 
-// NewController constructs a resource-keyed concurrency controller.
+// NewController constructs an in-memory resource-keyed concurrency controller.
 func NewController() *Controller {
 	return &Controller{
 		slots: make(map[string]*resourceSlot),
@@ -48,13 +56,18 @@ func NewController() *Controller {
 	}
 }
 
-// Acquire claims exclusive serializable access to resourceKey for holderRunID.
-// If expectedVersion > 0, it also enforces optimistic version fencing against
-// the last committed version.
-func (c *Controller) Acquire(resourceKey, holderRunID, agentID string, expectedVersion uint64, ttl time.Duration) (FenceToken, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+// NewControllerWithBackend constructs a durable resource-keyed concurrency controller
+// persisted transactionally in store.Backend (SQLite WAL or PostgreSQL).
+func NewControllerWithBackend(be store.Backend) *Controller {
+	return &Controller{
+		be:    be,
+		slots: make(map[string]*resourceSlot),
+		now:   func() time.Time { return time.Now().UTC() },
+	}
+}
 
+// Acquire claims exclusive serializable access to resourceKey for holderRunID.
+func (c *Controller) Acquire(resourceKey, holderRunID, agentID string, expectedVersion uint64, ttl time.Duration) (FenceToken, error) {
 	rk := strings.TrimSpace(resourceKey)
 	if rk == "" {
 		return FenceToken{}, errors.New("resource_key is required")
@@ -64,72 +77,157 @@ func (c *Controller) Acquire(resourceKey, holderRunID, agentID string, expectedV
 	}
 	now := c.now()
 
+	var tok FenceToken
+	apply := func(slot *resourceSlot) error {
+		if slot.HolderRun != "" && slot.HolderRun != holderRunID && now.Before(slot.ExpiresAt) {
+			return fmt.Errorf("%w: resource=%s held_by=%s (epoch=%d)", ErrResourceConflict, rk, slot.HolderRun, slot.FenceEpoch)
+		}
+		if expectedVersion > 0 && slot.Version != expectedVersion {
+			return fmt.Errorf("%w: resource=%s expected_v=%d actual_v=%d", ErrStaleVersion, rk, expectedVersion, slot.Version)
+		}
+		slot.FenceEpoch++
+		slot.HolderRun = holderRunID
+		slot.HolderAgt = agentID
+		slot.ExpiresAt = now.Add(ttl)
+		tok = FenceToken{
+			ResourceKey: rk,
+			HolderRunID: holderRunID,
+			AgentID:     agentID,
+			Version:     slot.Version,
+			FenceEpoch:  slot.FenceEpoch,
+			ExpiresAt:   slot.ExpiresAt,
+		}
+		return nil
+	}
+
+	if c.be != nil {
+		err := c.be.UpdateKV(context.Background(), kvNamespace, rk, func(cur []byte, exists bool) ([]byte, error) {
+			slot := &resourceSlot{}
+			if exists && len(cur) > 0 {
+				if err := json.Unmarshal(cur, slot); err != nil {
+					return nil, err
+				}
+			}
+			if err := apply(slot); err != nil {
+				return nil, err
+			}
+			return json.Marshal(slot)
+		})
+		return tok, err
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	slot, ok := c.slots[rk]
 	if !ok {
 		slot = &resourceSlot{}
 		c.slots[rk] = slot
 	}
-
-	// Reject concurrent conflicting mutation if another live holder owns this resource_key.
-	if slot.holderRun != "" && slot.holderRun != holderRunID && now.Before(slot.expiresAt) {
-		return FenceToken{}, fmt.Errorf("%w: resource=%s held_by=%s (epoch=%d)", ErrResourceConflict, rk, slot.holderRun, slot.fenceEpoch)
+	if err := apply(slot); err != nil {
+		return FenceToken{}, err
 	}
-
-	// Enforce optimistic version check when caller specifies expectedVersion.
-	if expectedVersion > 0 && slot.version != expectedVersion {
-		return FenceToken{}, fmt.Errorf("%w: resource=%s expected_v=%d actual_v=%d", ErrStaleVersion, rk, expectedVersion, slot.version)
-	}
-
-	slot.fenceEpoch++
-	slot.holderRun = holderRunID
-	slot.holderAgt = agentID
-	slot.expiresAt = now.Add(ttl)
-
-	return FenceToken{
-		ResourceKey: rk,
-		HolderRunID: holderRunID,
-		AgentID:     agentID,
-		Version:     slot.version,
-		FenceEpoch:  slot.fenceEpoch,
-		ExpiresAt:   slot.expiresAt,
-	}, nil
+	return tok, nil
 }
 
-// Commit validates the fencing token, advances the committed resource version,
-// and releases the exclusive lock.
+// Commit validates the fencing token (including expiration!), advances the
+// committed resource version, and releases the exclusive lock atomically.
 func (c *Controller) Commit(tok FenceToken) (uint64, error) {
+	now := c.now()
+	var newVersion uint64
+
+	apply := func(slot *resourceSlot, exists bool) error {
+		if !exists || slot.HolderRun != tok.HolderRunID || slot.FenceEpoch != tok.FenceEpoch || now.After(slot.ExpiresAt) {
+			return fmt.Errorf("%w: resource=%s epoch=%d", ErrInvalidFence, tok.ResourceKey, tok.FenceEpoch)
+		}
+		slot.Version++
+		slot.HolderRun = ""
+		slot.HolderAgt = ""
+		slot.ExpiresAt = time.Time{}
+		newVersion = slot.Version
+		return nil
+	}
+
+	if c.be != nil {
+		err := c.be.UpdateKV(context.Background(), kvNamespace, tok.ResourceKey, func(cur []byte, exists bool) ([]byte, error) {
+			slot := &resourceSlot{}
+			if exists && len(cur) > 0 {
+				if err := json.Unmarshal(cur, slot); err != nil {
+					return nil, err
+				}
+			}
+			if err := apply(slot, exists); err != nil {
+				return nil, err
+			}
+			return json.Marshal(slot)
+		})
+		return newVersion, err
+	}
+
 	c.mu.Lock()
 	defer c.mu.Unlock()
-
 	slot, ok := c.slots[tok.ResourceKey]
-	if !ok || slot.holderRun != tok.HolderRunID || slot.fenceEpoch != tok.FenceEpoch {
-		return 0, fmt.Errorf("%w: resource=%s epoch=%d", ErrInvalidFence, tok.ResourceKey, tok.FenceEpoch)
+	if err := apply(slot, ok); err != nil {
+		return 0, err
 	}
-	slot.version++
-	slot.holderRun = ""
-	slot.holderAgt = ""
-	slot.expiresAt = time.Time{}
-	return slot.version, nil
+	return newVersion, nil
 }
 
 // Abort releases the exclusive lock without advancing the committed version.
 func (c *Controller) Abort(tok FenceToken) {
+	if c.be != nil {
+		_ = c.be.UpdateKV(context.Background(), kvNamespace, tok.ResourceKey, func(cur []byte, exists bool) ([]byte, error) {
+			if !exists || len(cur) == 0 {
+				return cur, nil
+			}
+			slot := &resourceSlot{}
+			if err := json.Unmarshal(cur, slot); err != nil {
+				return nil, err
+			}
+			if slot.HolderRun == tok.HolderRunID && slot.FenceEpoch == tok.FenceEpoch {
+				slot.HolderRun = ""
+				slot.HolderAgt = ""
+				slot.ExpiresAt = time.Time{}
+			}
+			return json.Marshal(slot)
+		})
+		return
+	}
+
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	slot, ok := c.slots[tok.ResourceKey]
-	if ok && slot.holderRun == tok.HolderRunID && slot.fenceEpoch == tok.FenceEpoch {
-		slot.holderRun = ""
-		slot.holderAgt = ""
-		slot.expiresAt = time.Time{}
+	if ok && slot.HolderRun == tok.HolderRunID && slot.FenceEpoch == tok.FenceEpoch {
+		slot.HolderRun = ""
+		slot.HolderAgt = ""
+		slot.ExpiresAt = time.Time{}
 	}
 }
 
-// ValidateFence verifies that tok is still the active, un-fenced owner of its resource_key.
+// ValidateFence verifies that tok is still the active, un-expired owner of its resource_key.
 func (c *Controller) ValidateFence(tok FenceToken) error {
+	now := c.now()
+	if c.be != nil {
+		cur, exists, err := c.be.GetKV(context.Background(), kvNamespace, tok.ResourceKey)
+		if err != nil {
+			return err
+		}
+		if !exists {
+			return fmt.Errorf("%w: resource=%s epoch=%d", ErrInvalidFence, tok.ResourceKey, tok.FenceEpoch)
+		}
+		var slot resourceSlot
+		if err := json.Unmarshal(cur, &slot); err != nil {
+			return err
+		}
+		if slot.HolderRun != tok.HolderRunID || slot.FenceEpoch != tok.FenceEpoch || now.After(slot.ExpiresAt) {
+			return fmt.Errorf("%w: resource=%s epoch=%d", ErrInvalidFence, tok.ResourceKey, tok.FenceEpoch)
+		}
+		return nil
+	}
+
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	slot, ok := c.slots[tok.ResourceKey]
-	if !ok || slot.holderRun != tok.HolderRunID || slot.fenceEpoch != tok.FenceEpoch || c.now().After(slot.expiresAt) {
+	if !ok || slot.HolderRun != tok.HolderRunID || slot.FenceEpoch != tok.FenceEpoch || now.After(slot.ExpiresAt) {
 		return fmt.Errorf("%w: resource=%s epoch=%d", ErrInvalidFence, tok.ResourceKey, tok.FenceEpoch)
 	}
 	return nil
@@ -137,10 +235,22 @@ func (c *Controller) ValidateFence(tok FenceToken) error {
 
 // Version returns the latest committed version for resourceKey.
 func (c *Controller) Version(resourceKey string) uint64 {
+	if c.be != nil {
+		cur, exists, err := c.be.GetKV(context.Background(), kvNamespace, resourceKey)
+		if err != nil || !exists {
+			return 0
+		}
+		var slot resourceSlot
+		if json.Unmarshal(cur, &slot) == nil {
+			return slot.Version
+		}
+		return 0
+	}
+
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if slot, ok := c.slots[resourceKey]; ok {
-		return slot.version
+		return slot.Version
 	}
 	return 0
 }

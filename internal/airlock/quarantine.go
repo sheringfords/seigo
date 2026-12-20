@@ -1,6 +1,7 @@
 package airlock
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,9 +11,16 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/sheringfords/seigo/internal/store"
 )
 
 var ErrQuarantined = errors.New("operation blocked by airlock quarantine")
+
+const (
+	kvNamespace = "airlock"
+	kvStateKey  = "state"
+)
 
 // ProvenanceNode records a single swarm execution node in the provenance DAG.
 type ProvenanceNode struct {
@@ -38,28 +46,37 @@ type persistedState struct {
 	QuarantinedRuns   map[string]string         `json:"quarantined_runs"`
 }
 
+func newPersistedState() *persistedState {
+	return &persistedState{
+		Nodes:             make(map[string]ProvenanceNode),
+		QuarantinedAgents: make(map[string]string),
+		QuarantinedRuns:   make(map[string]string),
+	}
+}
+
 // Airlock tracks swarm provenance DAG edges and performs surgical Fence-then-Prune
 // quarantine over tainted workers and their downstream subgraphs without disturbing
 // unrelated healthy swarm branches.
 type Airlock struct {
-	mu                sync.Mutex
-	nodes             map[string]ProvenanceNode
-	children          map[string][]string // parentRunID -> []childRunID
-	agentRuns         map[string][]string // agentID -> []runID
-	quarantinedAgents map[string]string   // agentID -> reason
-	quarantinedRuns   map[string]string   // runID -> reason
-	stateFile         string
+	mu        sync.Mutex
+	be        store.Backend
+	state     *persistedState
+	stateFile string
 }
 
-// New constructs an Airlock, optionally persisting state to <stateDir>/airlock.json.
-func New(stateDir string) (*Airlock, error) {
-	a := &Airlock{
-		nodes:             make(map[string]ProvenanceNode),
-		children:          make(map[string][]string),
-		agentRuns:         make(map[string][]string),
-		quarantinedAgents: make(map[string]string),
-		quarantinedRuns:   make(map[string]string),
+// NewWithBackend creates a durable Airlock persisted transactionally in store.Backend
+// (SQLite WAL or PostgreSQL) so concurrent CLI + server calls never lose updates.
+func NewWithBackend(be store.Backend) *Airlock {
+	return &Airlock{
+		be:    be,
+		state: newPersistedState(),
 	}
+}
+
+// New constructs an Airlock, optionally persisting state to <stateDir>/airlock.json
+// when a store.Backend is not supplied.
+func New(stateDir string) (*Airlock, error) {
+	a := &Airlock{state: newPersistedState()}
 	if strings.TrimSpace(stateDir) != "" {
 		if err := os.MkdirAll(stateDir, 0o700); err != nil {
 			return nil, err
@@ -68,84 +85,112 @@ func New(stateDir string) (*Airlock, error) {
 		if data, err := os.ReadFile(a.stateFile); err == nil && len(data) > 0 {
 			var ps persistedState
 			if err := json.Unmarshal(data, &ps); err == nil {
-				if ps.Nodes != nil {
-					a.nodes = ps.Nodes
-				}
-				if ps.QuarantinedAgents != nil {
-					a.quarantinedAgents = ps.QuarantinedAgents
-				}
-				if ps.QuarantinedRuns != nil {
-					a.quarantinedRuns = ps.QuarantinedRuns
-				}
-				for _, n := range a.nodes {
-					if n.ParentRunID != "" {
-						a.children[n.ParentRunID] = append(a.children[n.ParentRunID], n.RunID)
-					}
-					if n.AgentID != "" {
-						a.agentRuns[n.AgentID] = append(a.agentRuns[n.AgentID], n.RunID)
-					}
-				}
+				normalizeState(&ps)
+				a.state = &ps
 			}
 		}
 	}
 	return a, nil
 }
 
-func (a *Airlock) saveLocked() error {
-	if a.stateFile == "" {
-		return nil
+func normalizeState(ps *persistedState) {
+	if ps.Nodes == nil {
+		ps.Nodes = make(map[string]ProvenanceNode)
 	}
-	b, err := json.MarshalIndent(persistedState{
-		Nodes:             a.nodes,
-		QuarantinedAgents: a.quarantinedAgents,
-		QuarantinedRuns:   a.quarantinedRuns,
-	}, "", "  ")
-	if err != nil {
+	if ps.QuarantinedAgents == nil {
+		ps.QuarantinedAgents = make(map[string]string)
+	}
+	if ps.QuarantinedRuns == nil {
+		ps.QuarantinedRuns = make(map[string]string)
+	}
+}
+
+func (a *Airlock) mutate(fn func(ps *persistedState) error) error {
+	if a.be != nil {
+		return a.be.UpdateKV(context.Background(), kvNamespace, kvStateKey, func(cur []byte, exists bool) ([]byte, error) {
+			ps := newPersistedState()
+			if exists && len(cur) > 0 {
+				if err := json.Unmarshal(cur, ps); err != nil {
+					return nil, err
+				}
+				normalizeState(ps)
+			}
+			if err := fn(ps); err != nil {
+				return nil, err
+			}
+			return json.Marshal(ps)
+		})
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if err := fn(a.state); err != nil {
 		return err
 	}
-	tmp := a.stateFile + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
-		return err
+	if a.stateFile != "" {
+		b, err := json.MarshalIndent(a.state, "", "  ")
+		if err != nil {
+			return err
+		}
+		tmp := a.stateFile + ".tmp"
+		if err := os.WriteFile(tmp, b, 0o600); err != nil {
+			return err
+		}
+		return os.Rename(tmp, a.stateFile)
 	}
-	return os.Rename(tmp, a.stateFile)
+	return nil
+}
+
+func (a *Airlock) loadReadOnly() (*persistedState, error) {
+	if a.be != nil {
+		cur, exists, err := a.be.GetKV(context.Background(), kvNamespace, kvStateKey)
+		if err != nil {
+			return nil, err
+		}
+		ps := newPersistedState()
+		if exists && len(cur) > 0 {
+			if err := json.Unmarshal(cur, ps); err != nil {
+				return nil, err
+			}
+			normalizeState(ps)
+		}
+		return ps, nil
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	b, _ := json.Marshal(a.state)
+	ps := newPersistedState()
+	_ = json.Unmarshal(b, ps)
+	normalizeState(ps)
+	return ps, nil
 }
 
 // RecordProvenance registers a swarm run's provenance edges (agent_id, parent_run_id, tx_id).
 func (a *Airlock) RecordProvenance(runID, agentID, parentRunID, txID string) error {
-	a.mu.Lock()
-	defer a.mu.Unlock()
 	runID = strings.TrimSpace(runID)
 	agentID = strings.TrimSpace(agentID)
 	parentRunID = strings.TrimSpace(parentRunID)
 	if runID == "" {
 		return errors.New("run_id is required")
 	}
-	if _, exists := a.nodes[runID]; exists {
+	return a.mutate(func(ps *persistedState) error {
+		if _, exists := ps.Nodes[runID]; exists {
+			return nil
+		}
+		ps.Nodes[runID] = ProvenanceNode{
+			RunID:       runID,
+			AgentID:     agentID,
+			ParentRunID: parentRunID,
+			TxID:        strings.TrimSpace(txID),
+			RecordedAt:  time.Now().UTC().Format("2006-01-02T15:04:05.000000Z"),
+		}
 		return nil
-	}
-	a.nodes[runID] = ProvenanceNode{
-		RunID:       runID,
-		AgentID:     agentID,
-		ParentRunID: parentRunID,
-		TxID:        strings.TrimSpace(txID),
-		RecordedAt:  time.Now().UTC().Format("2006-01-02T15:04:05.000000Z"),
-	}
-	if parentRunID != "" {
-		a.children[parentRunID] = append(a.children[parentRunID], runID)
-	}
-	if agentID != "" {
-		a.agentRuns[agentID] = append(a.agentRuns[agentID], runID)
-	}
-	return a.saveLocked()
+	})
 }
 
 // Quarantine performs a surgical Fence-then-Prune cut starting at target (either
 // an agent_id or a run_id), fencing ONLY the tainted worker and its reachable
 // downstream provenance subgraph while leaving healthy unrelated branches intact.
 func (a *Airlock) Quarantine(target, reason string) (*QuarantineReport, error) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-
 	target = strings.TrimSpace(target)
 	if target == "" {
 		return nil, errors.New("quarantine target (agent_id or run_id) is required")
@@ -154,85 +199,101 @@ func (a *Airlock) Quarantine(target, reason string) (*QuarantineReport, error) {
 		reason = "quarantined by operator/airlock"
 	}
 
-	var queue []string
-	taintedRuns := make(map[string]bool)
-	taintedAgents := make(map[string]bool)
-
-	// Determine whether target is a known run_id or an agent_id (or both).
-	if node, isRun := a.nodes[target]; isRun {
-		taintedRuns[node.RunID] = true
-		queue = append(queue, node.RunID)
-		if node.AgentID != "" {
-			taintedAgents[node.AgentID] = true
-		}
-	} else {
-		// Treat as agent_id even if it hasn't emitted runs yet (pre-emptive fence).
-		taintedAgents[target] = true
-		for _, rid := range a.agentRuns[target] {
-			if !taintedRuns[rid] {
-				taintedRuns[rid] = true
-				queue = append(queue, rid)
+	var report QuarantineReport
+	err := a.mutate(func(ps *persistedState) error {
+		children := make(map[string][]string)
+		agentRuns := make(map[string][]string)
+		for _, n := range ps.Nodes {
+			if n.ParentRunID != "" {
+				children[n.ParentRunID] = append(children[n.ParentRunID], n.RunID)
+			}
+			if n.AgentID != "" {
+				agentRuns[n.AgentID] = append(agentRuns[n.AgentID], n.RunID)
 			}
 		}
-	}
 
-	// BFS along directed downstream provenance edges (parent_run_id -> child_run_id).
-	for len(queue) > 0 {
-		curr := queue[0]
-		queue = queue[1:]
-		for _, childRunID := range a.children[curr] {
-			if !taintedRuns[childRunID] {
-				taintedRuns[childRunID] = true
-				queue = append(queue, childRunID)
-				if childNode, ok := a.nodes[childRunID]; ok && childNode.AgentID != "" {
-					taintedAgents[childNode.AgentID] = true
+		var queue []string
+		taintedRuns := make(map[string]bool)
+		taintedAgents := make(map[string]bool)
+
+		if node, isRun := ps.Nodes[target]; isRun {
+			taintedRuns[node.RunID] = true
+			queue = append(queue, node.RunID)
+			if node.AgentID != "" {
+				taintedAgents[node.AgentID] = true
+			}
+		} else {
+			taintedAgents[target] = true
+			for _, rid := range agentRuns[target] {
+				if !taintedRuns[rid] {
+					taintedRuns[rid] = true
+					queue = append(queue, rid)
 				}
 			}
 		}
-	}
 
-	var runsOut []string
-	for rid := range taintedRuns {
-		a.quarantinedRuns[rid] = reason
-		runsOut = append(runsOut, rid)
-	}
-	var agentsOut []string
-	for aid := range taintedAgents {
-		a.quarantinedAgents[aid] = reason
-		agentsOut = append(agentsOut, aid)
-	}
-	sort.Strings(runsOut)
-	sort.Strings(agentsOut)
+		for len(queue) > 0 {
+			curr := queue[0]
+			queue = queue[1:]
+			for _, childRunID := range children[curr] {
+				if !taintedRuns[childRunID] {
+					taintedRuns[childRunID] = true
+					queue = append(queue, childRunID)
+					if childNode, ok := ps.Nodes[childRunID]; ok && childNode.AgentID != "" {
+						taintedAgents[childNode.AgentID] = true
+					}
+				}
+			}
+		}
 
-	if err := a.saveLocked(); err != nil {
+		var runsOut []string
+		for rid := range taintedRuns {
+			ps.QuarantinedRuns[rid] = reason
+			runsOut = append(runsOut, rid)
+		}
+		var agentsOut []string
+		for aid := range taintedAgents {
+			ps.QuarantinedAgents[aid] = reason
+			agentsOut = append(agentsOut, aid)
+		}
+		sort.Strings(runsOut)
+		sort.Strings(agentsOut)
+
+		report = QuarantineReport{
+			Target:            target,
+			Reason:            reason,
+			QuarantinedAgents: agentsOut,
+			QuarantinedRuns:   runsOut,
+			QuarantinedAt:     time.Now().UTC().Format("2006-01-02T15:04:05.000000Z"),
+		}
+		return nil
+	})
+	if err != nil {
 		return nil, err
 	}
-	return &QuarantineReport{
-		Target:            target,
-		Reason:            reason,
-		QuarantinedAgents: agentsOut,
-		QuarantinedRuns:   runsOut,
-		QuarantinedAt:     time.Now().UTC().Format("2006-01-02T15:04:05.000000Z"),
-	}, nil
+	return &report, nil
 }
 
 // CheckAllowed fails closed with ErrQuarantined if the agent, parent run, or run
 // lies inside a quarantined provenance subgraph. Healthy branches return nil.
 func (a *Airlock) CheckAllowed(agentID, parentRunID, runID string) error {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-
-	if reason, bad := a.quarantinedAgents[strings.TrimSpace(agentID)]; bad {
+	ps, err := a.loadReadOnly()
+	if err != nil {
+		return fmt.Errorf("%w: airlock state error: %v", ErrQuarantined, err)
+	}
+	if reason, bad := ps.QuarantinedAgents[strings.TrimSpace(agentID)]; bad {
 		return fmt.Errorf("%w: agent %q is quarantined (%s)", ErrQuarantined, agentID, reason)
 	}
-	if reason, bad := a.quarantinedRuns[strings.TrimSpace(parentRunID)]; bad {
-		// Transitive containment: a child spawned from a quarantined parent is also fenced.
+	if reason, bad := ps.QuarantinedRuns[strings.TrimSpace(parentRunID)]; bad {
 		if rid := strings.TrimSpace(runID); rid != "" {
-			a.quarantinedRuns[rid] = "descendant of quarantined run " + parentRunID
+			_ = a.mutate(func(s *persistedState) error {
+				s.QuarantinedRuns[rid] = "descendant of quarantined run " + parentRunID
+				return nil
+			})
 		}
 		return fmt.Errorf("%w: parent_run_id %q is quarantined (%s)", ErrQuarantined, parentRunID, reason)
 	}
-	if reason, bad := a.quarantinedRuns[strings.TrimSpace(runID)]; bad {
+	if reason, bad := ps.QuarantinedRuns[strings.TrimSpace(runID)]; bad {
 		return fmt.Errorf("%w: run %q is quarantined (%s)", ErrQuarantined, runID, reason)
 	}
 	return nil
@@ -240,15 +301,9 @@ func (a *Airlock) CheckAllowed(agentID, parentRunID, runID string) error {
 
 // Status returns all currently quarantined agents and runs.
 func (a *Airlock) Status() (agents map[string]string, runs map[string]string) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	agents = make(map[string]string, len(a.quarantinedAgents))
-	for k, v := range a.quarantinedAgents {
-		agents[k] = v
+	ps, err := a.loadReadOnly()
+	if err != nil {
+		return map[string]string{}, map[string]string{}
 	}
-	runs = make(map[string]string, len(a.quarantinedRuns))
-	for k, v := range a.quarantinedRuns {
-		runs[k] = v
-	}
-	return agents, runs
+	return ps.QuarantinedAgents, ps.QuarantinedRuns
 }
