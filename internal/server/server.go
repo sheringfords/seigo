@@ -25,10 +25,12 @@ import (
 	"github.com/sheringfords/seigo/internal/identity"
 	"github.com/sheringfords/seigo/internal/ifc"
 	"github.com/sheringfords/seigo/internal/lease"
+	"github.com/sheringfords/seigo/internal/memory"
 	"github.com/sheringfords/seigo/internal/policy"
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/protocol"
 	"github.com/sheringfords/seigo/internal/reconcile"
+	"github.com/sheringfords/seigo/internal/speculate"
 	"github.com/sheringfords/seigo/internal/store"
 	"github.com/sheringfords/seigo/internal/tx"
 )
@@ -85,6 +87,7 @@ type Server struct {
 	epochs            *epoch.Tracker
 	broker            *broker.Broker
 	ifcTracker        *ifc.Tracker
+	memory            *memory.Store
 	httpClient        *http.Client
 	nowFn             func() time.Time
 	newRunIDFn        func() string
@@ -170,6 +173,7 @@ func New(opts Options) *Server {
 		epochs:      gk.Epochs,
 		broker:      broker.New(),
 		ifcTracker:  ifc.NewTracker(opts.Store),
+		memory:      memory.New(opts.Store, opts.Identity, memory.Options{}),
 		httpClient:  httpClient,
 		nowFn:       nowFn,
 		newRunIDFn:  newRunIDFn,
@@ -195,6 +199,29 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /v1/events", s.handleEventsSSE)
 	s.mux.HandleFunc("POST /v1/ifc/sessions", s.handleIFCIssueSession)
 	s.mux.HandleFunc("POST /v1/ifc/taint", s.handleIFCRecordTaint)
+	if s.memory != nil {
+		memHandler := s.memory.Handler(func(r *http.Request) (memory.Access, bool) {
+			p, ok := s.authenticate(r)
+			if s.auth.Enabled() && !ok {
+				return memory.Access{}, false
+			}
+			pName := strings.TrimSpace(p.Principal)
+			if pName == "" {
+				pName = strings.TrimSpace(r.Header.Get("X-Seigo-Agent-Id"))
+			}
+			if pName == "" {
+				pName = "default-agent"
+			}
+			isOp := !s.auth.Enabled() || p.Role == RoleOperator
+			return memory.Access{
+				Principal:       pName,
+				CanWriteTrusted: isOp,
+				CanRollback:     isOp,
+			}, true
+		})
+		s.mux.Handle("/v1/memory", memHandler)
+		s.mux.Handle("/v1/memory/", memHandler)
+	}
 
 	// Multi-Step Sagas (DCC) & Surgical Quarantine Airlock APIs.
 	s.mux.HandleFunc("POST /v1/tx", s.handleTxBegin)
@@ -851,6 +878,7 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 		}
 		w.Header().Set("X-Seigo-Run-Id", run.ID)
 		w.Header().Set("X-Seigo-State", engine.StateAwaitingApproval)
+		speculate.ApplyWaitHeaders(w.Header(), speculate.ClassifyWait(engine.StateAwaitingApproval, protocol.EffectClass(effect), 0))
 		writeJSON(w, http.StatusAccepted, map[string]any{
 			"approval_required": true,
 			"state":             engine.StateAwaitingApproval,
@@ -1514,6 +1542,7 @@ func (s *Server) dispatchRESTClaimed(
 
 	w.Header().Set("X-Seigo-Run-Id", run.ID)
 	w.Header().Set("X-Seigo-State", run.State)
+	speculate.ApplyWaitHeaders(w.Header(), speculate.ClassifyWait(run.State, protocol.EffectClass(""), 0))
 	if isMCP {
 		protocol.CopyMCPHeaders(w.Header(), resp.Header)
 	}
@@ -1841,6 +1870,7 @@ func (s *Server) handleHTTPMCPProxy(w http.ResponseWriter, r *http.Request) {
 		}
 		w.Header().Set("X-Seigo-Run-Id", run.ID)
 		w.Header().Set("X-Seigo-State", engine.StateAwaitingApproval)
+		speculate.ApplyWaitHeaders(w.Header(), speculate.ClassifyWait(engine.StateAwaitingApproval, protocol.EffectClass(effect), 0))
 		writeJSON(w, http.StatusAccepted, map[string]any{
 			"approval_required": true,
 			"state":             engine.StateAwaitingApproval,
