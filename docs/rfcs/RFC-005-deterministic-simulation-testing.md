@@ -2,7 +2,8 @@
 
 | Field | Value |
 | :--- | :--- |
-| Status | Accepted (v0.6). Implementation lands separately in `internal/dst/` and `internal/sim/` |
+| Status | Implemented (v0.6, local branch) |
+| Implementation | `internal/dst/` (`clock.go`, `rng.go`, `fault.go`, `oracle.go`, `backend.go` with frozen-instance SIGKILL, `sched.go` cooperative yield points, `env.go` deterministic env/executor/HTTP), `internal/sim/` |
 | Depends on | RFC-001 (oracles are the TLA+ invariants) |
 
 ## 1. Summary
