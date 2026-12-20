@@ -1,0 +1,183 @@
+package memory
+
+import (
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"strconv"
+
+	"github.com/sheringfords/seigo/internal/ifc"
+)
+
+// Access must be derived by the host's authentication and authorization layer,
+// including its server-owned session taint. Headers/body are not authority.
+type Access struct {
+	Principal       string
+	AllowedTaint    ifc.LabelSet
+	WriteTaint      ifc.LabelSet
+	CanWriteTrusted bool
+	CanRollback     bool
+}
+
+type AuthFunc func(*http.Request) (Access, bool)
+
+func respond(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func readBody(w http.ResponseWriter, r *http.Request, v any) error {
+	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(v); err != nil {
+		return ErrInvalidEntry
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return ErrInvalidEntry
+	}
+	return nil
+}
+
+func memoryError(w http.ResponseWriter, err error) {
+	status, message := http.StatusInternalServerError, "memory operation failed"
+	switch {
+	case errors.Is(err, ErrUnverifiedMemoryWrite):
+		status, message = http.StatusForbidden, ErrUnverifiedMemoryWrite.Error()
+	case errors.Is(err, ErrInvalidEntry):
+		status, message = http.StatusBadRequest, ErrInvalidEntry.Error()
+	case errors.Is(err, ErrCapacity):
+		status, message = http.StatusConflict, ErrCapacity.Error()
+	case errors.Is(err, ErrEntryExists):
+		status, message = http.StatusConflict, ErrEntryExists.Error()
+	case errors.Is(err, ErrRolledBack):
+		status, message = http.StatusConflict, ErrRolledBack.Error()
+	}
+	respond(w, status, map[string]string{"error": message})
+}
+
+// Handler is mountable at /v1/memory and /v1/memory/. It never mounts itself
+// on a global mux; a nil auth function denies every request.
+func (m *Store) Handler(authFn AuthFunc) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		var access Access
+		var ok bool
+		if authFn != nil {
+			access, ok = authFn(r)
+		}
+		if !ok || access.Principal == "" {
+			respond(w, http.StatusUnauthorized, map[string]string{"error": "authentication required"})
+			return
+		}
+		switch r.URL.Path {
+		case "/v1/memory":
+			if r.Method != http.MethodPost {
+				w.Header().Set("Allow", "POST")
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+			var e Entry
+			if err := readBody(w, r, &e); err != nil {
+				memoryError(w, err)
+				return
+			}
+			if (e.Principal != "" && e.Principal != access.Principal) || (e.Provenance == TrustedUser && !access.CanWriteTrusted) {
+				respond(w, http.StatusForbidden, map[string]string{"error": "memory write denied"})
+				return
+			}
+			e.Principal = access.Principal
+			e.TaintLabels = e.TaintLabels.Join(access.WriteTaint)
+			out, err := m.Write(r.Context(), e)
+			if err != nil {
+				memoryError(w, err)
+				return
+			}
+			respond(w, http.StatusCreated, out)
+		case "/v1/memory/query":
+			if r.Method != http.MethodGet {
+				w.Header().Set("Allow", "GET")
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+			q := r.URL.Query()
+			if p := q.Get("principal"); p != "" && p != access.Principal {
+				respond(w, http.StatusForbidden, map[string]string{"error": "memory query denied"})
+				return
+			}
+			allowed := access.AllowedTaint
+			if q.Has("allowed_taint") {
+				var err error
+				allowed, err = ifc.ParseLabelSet(q.Get("allowed_taint"))
+				if err != nil {
+					memoryError(w, ErrInvalidEntry)
+					return
+				}
+				if !allowed.FlowsTo(access.AllowedTaint) {
+					respond(w, http.StatusForbidden, map[string]string{"error": "taint scope denied"})
+					return
+				}
+			}
+			maxResults := 32
+			if q.Has("max_results") {
+				var err error
+				maxResults, err = strconv.Atoi(q.Get("max_results"))
+				if err != nil {
+					memoryError(w, ErrInvalidEntry)
+					return
+				}
+			}
+			// Quarantined entries are exposed only through the trusted audit API.
+			if q.Has("exclude_quarantined") && q.Get("exclude_quarantined") != "true" {
+				memoryError(w, ErrInvalidEntry)
+				return
+			}
+			out, err := m.Query(r.Context(), QueryOptions{access.Principal, allowed, maxResults, true})
+			if err != nil {
+				memoryError(w, err)
+				return
+			}
+			respond(w, http.StatusOK, out)
+		case "/v1/memory/rollback":
+			if r.Method != http.MethodPost {
+				w.Header().Set("Allow", "POST")
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+			if !access.CanRollback {
+				respond(w, http.StatusForbidden, map[string]string{"error": "rollback denied"})
+				return
+			}
+			var req struct {
+				SessionID string `json:"session_id"`
+				BranchID  string `json:"branch_id"`
+				FromEpoch uint64 `json:"from_epoch"`
+				TxID      string `json:"tx_id"`
+			}
+			if err := readBody(w, r, &req); err != nil {
+				memoryError(w, err)
+				return
+			}
+			var err error
+			if req.TxID != "" {
+				if req.SessionID != "" || req.BranchID != "" || req.FromEpoch != 0 {
+					memoryError(w, ErrInvalidEntry)
+					return
+				}
+				err = m.rollbackTx(r.Context(), access.Principal, req.TxID)
+			} else {
+				err = m.rollbackEpoch(r.Context(), access.Principal, req.SessionID, req.BranchID, req.FromEpoch)
+			}
+			if err != nil {
+				memoryError(w, err)
+				return
+			}
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			http.NotFound(w, r)
+		}
+	})
+}
