@@ -8,6 +8,11 @@
 | [RFC-004](RFC-004-ifc-and-airlock-taint-tracking.md) | IFC & airlock taint containment | `internal/ifc/`, `internal/airlock/` |
 | [RFC-005](RFC-005-deterministic-simulation-testing.md) | Deterministic simulation testing | `internal/dst/`, `internal/sim/dst_harness.go` (`sim.RunDST`, `seigo-sim --dst`) |
 | [RFC-006](RFC-006-seigo-effect-wire-protocol.md) | Seigo Effect Wire Protocol v1 | `internal/protocol/`, `seigo connect` |
+| [RFC-007](RFC-007-zero-trust-mesh.md) | Multi-Machine Zero-Trust Mesh | `internal/server/mtls.go`, `internal/lease/dpop.go`, `internal/notify/`, `internal/store/leader.go` |
+| [RFC-008](RFC-008-verifiable-agent-memory.md) | Verifiable, Rollback-Safe Agent Memory | `internal/memory/` (`/v1/memory/*`) |
+| [RFC-009](RFC-009-inference-aware-speculation.md) | Inference-Aware Execution & Safe Speculation | `internal/speculate/` |
+| [RFC-010](RFC-010-transactional-multi-agent-git.md) | Transactional Multi-Agent Git & Deploy Probes | `internal/gitfence/`, `internal/reconcile/git.go`, `internal/reconcile/deploy.go` |
+| [RFC-011](RFC-011-conformance-and-inspector.md) | Cross-Language Wire Conformance & Read-Only Inspector | `protocol/vectors/v1/`, `sdk/python/test_vectors.py`, `sdk/ts/test_vectors.mjs`, `cmd/seigo-inspect/` |
 
 RFCs are numbered in dependency order. Each RFC names the invariants it relies on
 from RFC-001 so that changes to the kernel state machine can be traced to every

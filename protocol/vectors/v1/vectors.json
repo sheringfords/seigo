@@ -1,0 +1,215 @@
+{
+  "canonical_keys": [
+    {
+      "arguments": "{\"n\":1}",
+      "canonical_key": "sk1_77849ad29e7e63fde23fc42c5ae66762785821173db22ee6038d7cc6f8d0fe3c",
+      "downstream_key": "seigo-20afce02b6101adb7df79107ded56fa0a146d602",
+      "explicit_key": "",
+      "principal": "agent-a",
+      "target": "service-a",
+      "tool": "write"
+    },
+    {
+      "arguments": "{\"n\":1.0,\"_meta\":{\"ignored\":true}}",
+      "canonical_key": "sk1_77849ad29e7e63fde23fc42c5ae66762785821173db22ee6038d7cc6f8d0fe3c",
+      "downstream_key": "seigo-20afce02b6101adb7df79107ded56fa0a146d602",
+      "explicit_key": "",
+      "principal": "agent-a",
+      "target": "service-a",
+      "tool": "write"
+    },
+    {
+      "arguments": "{\"n\":1e2}",
+      "canonical_key": "sk1_e498c949709d7d1c56be6e2936a5f9905c1404407da9e3a40f4dbaf42b4ac42a",
+      "downstream_key": "seigo-e03e47db3a4563c76dac0abb6964f94365cf9e57",
+      "explicit_key": "",
+      "principal": "agent-a",
+      "target": "service-a",
+      "tool": "write"
+    },
+    {
+      "arguments": "",
+      "canonical_key": "sk1x_7a6852f9e08665ea39a255cee33700343cd9d9ceda66da684efbf8c7517a026f",
+      "downstream_key": "seigo-af6889d5a6d1385b31137f4489f9e46a038358ef",
+      "explicit_key": "same-key",
+      "principal": "agent-a",
+      "target": "service-a",
+      "tool": ""
+    },
+    {
+      "arguments": "",
+      "canonical_key": "sk1x_a39eba47a25b0fc6781ada7054ca8c63524ab89965f120874637042e35d821e5",
+      "downstream_key": "seigo-aa4a9fda235af0b73ca9af59c04889ff58db8358",
+      "explicit_key": "same-key",
+      "principal": "agent-b",
+      "target": "service-a",
+      "tool": ""
+    },
+    {
+      "arguments": "",
+      "canonical_key": "sk1x_43c3be2d9bde0a40bca1c7472c45428a715674d4af606c5c9771f4e21c72eee2",
+      "downstream_key": "seigo-61aee3862024012d738d2bc0ebe4b0be7993a932",
+      "explicit_key": "same-key",
+      "principal": "agent-a",
+      "target": "service-b",
+      "tool": ""
+    },
+    {
+      "arguments": "null",
+      "canonical_key": "sk1_70d2a69ff6b152bf69fe4ddc9dd5150089c4424f0d41d2c6e29c476a1e022044",
+      "downstream_key": "seigo-8506fc35f9d4e469099b75e560e4db74ed021c56",
+      "explicit_key": "",
+      "principal": "agent-a",
+      "target": "service-a",
+      "tool": "write"
+    }
+  ],
+  "fence_invalid": [
+    "ft1.YQ.01.1",
+    "ft1.YQ.1.-1",
+    "ft1.YQ==.1.1",
+    "ft1..1.1",
+    "ft1.YQ.18446744073709551616.1",
+    "a:01:1"
+  ],
+  "fence_tokens": [
+    {
+      "encoded": "ft1.cmVwbzphcHAvcGtnOmF1dGg.7.2",
+      "epoch": "7",
+      "legacy": "repo:app/pkg:auth:7:2",
+      "resource_key": "repo:app/pkg:auth",
+      "version": "2"
+    },
+    {
+      "encoded": "ft1.cmVzb3VyY2U6d2l0aDpjb2xvbnM.0.0",
+      "epoch": "0",
+      "legacy": "resource:with:colons:0:0",
+      "resource_key": "resource:with:colons",
+      "version": "0"
+    },
+    {
+      "encoded": "ft1.cmVzb3VyY2Ut5LiW55WM.18446744073709551615.18446744073709551615",
+      "epoch": "18446744073709551615",
+      "legacy": "resource-世界:18446744073709551615:18446744073709551615",
+      "resource_key": "resource-世界",
+      "version": "18446744073709551615"
+    }
+  ],
+  "jcs": [
+    {
+      "canonical": "1",
+      "input": "1"
+    },
+    {
+      "canonical": "1",
+      "input": "1.0"
+    },
+    {
+      "canonical": "1",
+      "input": "1e0"
+    },
+    {
+      "canonical": "100",
+      "input": "1e2"
+    },
+    {
+      "canonical": "0",
+      "input": "-0.0"
+    },
+    {
+      "canonical": "{\"a\":[100,0.000001,1e-7,1e+21],\"z\":1}",
+      "input": "{\"z\":1.0,\"a\":[1e2,0.000001,1e-7,1e21]}"
+    },
+    {
+      "canonical": "{\"a\":\"\u003c\u003e\u0026\\n\",\"😀\":2,\"\":1}",
+      "input": "{\"\\ue000\":1,\"\\ud83d\\ude00\":2,\"a\":\"\u003c\u003e\u0026\\n\"}"
+    }
+  ],
+  "jcs_invalid": [
+    "{\"a\":1,\"a\":2}",
+    "\"\\ud800\"",
+    "1e999",
+    "9007199254740993",
+    "{} {}"
+  ],
+  "receipt": {
+    "bundle": {
+      "schema_version": "seigo.receipt.v1",
+      "protocol": "seigo.wire.v1",
+      "generated_at": "2026-01-01T00:00:00.000000Z",
+      "run": {
+        "run_id": "run-vector-1",
+        "action_name": "write",
+        "idempotency_key": "sk1_77849ad29e7e63fde23fc42c5ae66762785821173db22ee6038d7cc6f8d0fe3c",
+        "state": "VERIFIED",
+        "input_hash": "f16d05ec6b29248d2c61adb1e9263f78e4f7bace1b955014a2d17872cfe4064d",
+        "created_at": "2026-01-01T00:00:00.000000Z",
+        "updated_at": "2026-01-01T00:00:00.000000Z"
+      },
+      "finality": "terminal",
+      "context": {},
+      "descriptor_hash": "6902b87bf63cdf150440a20a4fc6a8fd389d615314b4211c266575eecce98b84",
+      "effect_class": "idempotent",
+      "taint_labels": [],
+      "event_count": 3,
+      "events": [
+        {
+          "schema_version": "1",
+          "seq": 1,
+          "run_id": "run-vector-1",
+          "action_name": "write",
+          "idempotency_key": "sk1_77849ad29e7e63fde23fc42c5ae66762785821173db22ee6038d7cc6f8d0fe3c",
+          "event_type": "authorized",
+          "timestamp_utc": "2026-01-01T00:00:00.000000Z",
+          "summary": "authorized",
+          "key_id": "ed25519:37ab2c8272539368",
+          "previous_event_hash": "",
+          "event_hash": "54f3972ab55a8bc649f6fcc2d464e34043629796b894e791ab7c02c5c2068d41",
+          "signature": "DDwSb1J5vg2YJMS3I9HECn15MOenr7Y4qiAK0XN9Tu5KTOP2dsxqOoRI2051sqDWPle7smtWGVfqhrVbfb/UAQ=="
+        },
+        {
+          "schema_version": "1",
+          "seq": 2,
+          "run_id": "run-vector-1",
+          "action_name": "write",
+          "idempotency_key": "sk1_77849ad29e7e63fde23fc42c5ae66762785821173db22ee6038d7cc6f8d0fe3c",
+          "event_type": "dispatched",
+          "timestamp_utc": "2026-01-01T00:00:00.000000Z",
+          "summary": "dispatched",
+          "key_id": "ed25519:37ab2c8272539368",
+          "previous_event_hash": "54f3972ab55a8bc649f6fcc2d464e34043629796b894e791ab7c02c5c2068d41",
+          "event_hash": "604b436fb6cb836e7cc2da3c2468a629d2cc17a510811bdc7a40b616789a6f35",
+          "signature": "heKfo9U/3HaUFd5T+4FcTsz+BDGHkwRrbuAYU2KOtTMAeAFz890yR/ytw6hOUs1a84HZEXf7qFTQjeZ9diUsAg=="
+        },
+        {
+          "schema_version": "1",
+          "seq": 3,
+          "run_id": "run-vector-1",
+          "action_name": "write",
+          "idempotency_key": "sk1_77849ad29e7e63fde23fc42c5ae66762785821173db22ee6038d7cc6f8d0fe3c",
+          "event_type": "independently_verified",
+          "timestamp_utc": "2026-01-01T00:00:00.000000Z",
+          "summary": "independently_verified",
+          "key_id": "ed25519:37ab2c8272539368",
+          "previous_event_hash": "604b436fb6cb836e7cc2da3c2468a629d2cc17a510811bdc7a40b616789a6f35",
+          "event_hash": "9ee44c1e4c3ddbff11c34bd13aab044d20ea0d61831c5e141c3b11f585a7c8ea",
+          "signature": "h8r6/m9IvMbpmzwpIO/efwugEWg636XjVuRGFW1GE/sSUSI1FrYP/DTqNHxiB9YBonvW3aqFWkYLFlv5UliyDw=="
+        }
+      ],
+      "root_hash": "9ee44c1e4c3ddbff11c34bd13aab044d20ea0d61831c5e141c3b11f585a7c8ea",
+      "key_id": "ed25519:37ab2c8272539368",
+      "public_key_pem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAHu546I5B2XGYtQ6yUO11MohjNgo/vhdlWyurIV9i1fI=\n-----END PUBLIC KEY-----\n",
+      "receipt_hash": "2a94c82b509e72212ab6a2ecaa74faa2be0d894cf6a0b5347d284fb898084cde",
+      "signature": "Kccm41aeOk9tPAJ2a6g2SQWbfzsi7+TfuodGqse6hajHysyz3RTH3lP4O5asuUfnl6ERmHC/wrXwPgFLdxBpDg=="
+    },
+    "descriptor": {
+      "arguments": {
+        "n": 1
+      },
+      "target": "service-a",
+      "tool": "write"
+    },
+    "trusted_public_key_pem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAHu546I5B2XGYtQ6yUO11MohjNgo/vhdlWyurIV9i1fI=\n-----END PUBLIC KEY-----\n"
+  },
+  "schema": "seigo.conformance.v1"
+}
