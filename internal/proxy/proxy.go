@@ -31,7 +31,7 @@ import (
 
 const (
 	DefaultCallTimeout = 60 * time.Second
-	maxAutoRetries     = 1
+	maxAutoRetries     = store.MaxAbsentRetries
 )
 
 // Options configures the transparent MCP effect proxy.
@@ -1130,7 +1130,15 @@ func (p *Proxy) controlledProxyRetry(
 	authEv proof.Event,
 ) rpcMessage {
 	// M-4/M-7: Re-enforce persisted guards with per-target/tool GuardPolicy and MinLockTTL before retry.
-	gp, _, _ := p.resolveToolPolicy(existing.ActionName, params.Name)
+	gp, localPol, _ := p.resolveToolPolicy(existing.ActionName, params.Name)
+	// Round 5 B1-H3: a retry is a new dispatch; the stored arguments must
+	// satisfy the policy in force now.
+	if _, polErr := policy.EvaluateDeny(localPol, policy.ParamsFromJSON(params.Arguments)); polErr != nil {
+		return toolErrorResponse(reqID, map[string]any{
+			"error": "policy_denied", "detail": "retry refused: " + polErr.Error(),
+			"run_id": existing.ID, "state": existing.State,
+		})
+	}
 	restoredReq := guard.RestoreFromInputs(existing.Inputs, existing.ActionName, params.Name, p.ownerID)
 	if restoredReq.AgentID == "" {
 		restoredReq.AgentID = p.baseGuard.AgentID

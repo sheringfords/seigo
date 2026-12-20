@@ -2,6 +2,7 @@ package store
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 )
 
@@ -52,6 +53,13 @@ const (
 	oLost
 )
 
+// Reconciliation dispositions (TLA Dispositions).
+const (
+	dNone uint8 = iota
+	dPresent
+	dAbsent
+)
+
 // Compensation states.
 const (
 	cNone uint8 = iota
@@ -70,16 +78,24 @@ var mCompLegal = map[[2]uint8]bool{
 
 type kstate struct {
 	st, gen, sent, inflight, outcome, applied, retries, firstTerm [mRuns]uint8
+	late, disp, gatedGen                                          [mRuns]uint8
 	comp, compApplied                                             [mRuns]uint8
 	owner                                                         [mRuns]int8
 	held                                                          [mWorkers][mRuns]uint8
-	policyOK, needsApproval, approved, admitted, everDispatched   [mRuns]bool
+	policyOK, needsApproval, approved, admitted                   [mRuns]bool
 	compSent, compInflight                                        [mRuns]bool
 	fence                                                         int8
 }
 
 type kparams struct {
 	maxRetries, rateLimit, maxGen uint8
+	dedupe                        [mRuns]bool // TLA DedupeRuns
+
+	// Mutations (non-vacuity tests only): each re-introduces one bug the
+	// Round 5 TLC review found, and the checker must report it.
+	mutAbsentRetryIgnoresLate bool // ProbeAbsentRetry without quiescence/dedupe gate
+	mutReconciledIsSuccess    bool // BeginComp on any RECONCILED run
+	mutRetrySkipsPolicy       bool // ProbeAbsentRetry without re-evaluating policy
 }
 
 func (s *kstate) cas(r int, from, to uint8) bool {
@@ -126,7 +142,28 @@ func (s *kstate) compStep(r int, from, to uint8) bool {
 	return true
 }
 
-func isSucceeded(st uint8) bool { return st == sReported || st == sVerified || st == sRecon }
+// succeeded mirrors TLA Succeeded(r): RECONCILED counts only as CONFIRMED_PRESENT.
+func (s *kstate) succeeded(r int, p kparams) bool {
+	if s.st[r] == sReported || s.st[r] == sVerified {
+		return true
+	}
+	return s.st[r] == sRecon && (s.disp[r] == dPresent || p.mutReconciledIsSuccess)
+}
+
+func (s *kstate) quiescent(r int) bool { return s.inflight[r] == 0 && s.late[r] == 0 }
+
+// apply mirrors TLA Apply(r): a deduping target applies a key at most once.
+func (s *kstate) apply(r int, p kparams) {
+	if p.dedupe[r] && s.applied[r] > 0 {
+		return
+	}
+	s.applied[r]++
+}
+
+// settled mirrors TLA Settled(r) (the Terminated stutter step's guard).
+func (s *kstate) settled(r int) bool {
+	return IsTerminal(mStates[s.st[r]]) && s.quiescent(r) && !s.compInflight[r] && (s.comp[r] == cNone || s.comp[r] == cCompensated)
+}
 
 // successors enumerates every enabled action (mirrors SeigoKernel!Next).
 func successors(s kstate, p kparams) []kstate {
@@ -164,24 +201,52 @@ func successors(s kstate, p kparams) []kstate {
 			return true
 		})
 		try(func(n *kstate) bool { return !n.approved[r] && n.cas(r, sAwaiting, sFailed) }) // RejectApproval
-		try(func(n *kstate) bool {                                                          // FenceConflict
+		try(func(n *kstate) bool {                                                          // PolicyRevoke
+			if !n.policyOK[r] {
+				return false
+			}
+			n.policyOK[r] = false
+			return true
+		})
+		try(func(n *kstate) bool { // ApprovalDispatchDenied
+			return n.approved[r] && !n.policyOK[r] && n.cas(r, sAwaiting, sFailed)
+		})
+		try(func(n *kstate) bool { // FenceConflict
 			return n.admitted[r] && !n.fenceFree(r) && n.cas(r, sPending, sRetryable)
 		})
 		try(func(n *kstate) bool { return n.cas(r, sRetryable, sFailed) }) // ConflictAbandon
-		for _, oc := range []uint8{oApplied, oRejected, oLost} {           // Deliver / Reject / Lose
+		for _, oc := range []uint8{oApplied, oRejected, oLost} {           // Deliver / Reject / Timeout
 			oc := oc
 			try(func(n *kstate) bool {
 				if n.inflight[r] == 0 {
 					return false
 				}
-				if oc == oApplied {
-					n.applied[r]++
+				switch oc {
+				case oApplied:
+					n.apply(r, p)
+				case oLost:
+					n.late[r] = n.inflight[r] // the request may still land
 				}
 				n.inflight[r] = 0
 				n.outcome[r] = oc
 				return true
 			})
 		}
+		try(func(n *kstate) bool { // LateDeliver
+			if n.late[r] == 0 {
+				return false
+			}
+			n.apply(r, p)
+			n.late[r] = 0
+			return true
+		})
+		try(func(n *kstate) bool { // LateDrop
+			if n.late[r] == 0 {
+				return false
+			}
+			n.late[r] = 0
+			return true
+		})
 		try(func(n *kstate) bool { // LeaseExpire
 			if n.inflight[r] != 0 || !n.cas(r, sDisp, sUnc) {
 				return false
@@ -193,26 +258,33 @@ func successors(s kstate, p kparams) []kstate {
 			if n.applied[r] == 0 || !n.cas(r, sUnc, sRecon) {
 				return false
 			}
+			n.disp[r] = dPresent
 			n.releaseFence(r)
 			return true
 		})
 		try(func(n *kstate) bool { // ProbeAbsentDispose
-			if n.applied[r] != 0 || n.inflight[r] != 0 || !n.cas(r, sUnc, sRecon) {
+			if n.applied[r] != 0 || !n.quiescent(r) || !n.cas(r, sUnc, sRecon) {
 				return false
 			}
+			n.disp[r] = dAbsent
 			n.releaseFence(r)
 			return true
 		})
 		try(func(n *kstate) bool { // HumanReconcile
-			if n.inflight[r] != 0 || !n.cas(r, sUnc, sRecon) {
+			if !n.quiescent(r) || !n.cas(r, sUnc, sRecon) {
 				return false
+			}
+			if n.applied[r] > 0 {
+				n.disp[r] = dPresent
+			} else {
+				n.disp[r] = dAbsent
 			}
 			n.releaseFence(r)
 			return true
 		})
 		// Compensation lifecycle.
 		try(func(n *kstate) bool { // BeginComp
-			if !isSucceeded(n.st[r]) || !n.compStep(r, cNone, cCompensating) {
+			if !n.succeeded(r, p) || !n.compStep(r, cNone, cCompensating) {
 				return false
 			}
 			n.compSent[r] = false
@@ -273,7 +345,7 @@ func successors(s kstate, p kparams) []kstate {
 					n.held[w][r] = n.gen[r]
 					n.outcome[r] = oNone
 					n.fence = int8(r)
-					n.everDispatched[r] = true
+					n.gatedGen[r] = n.gen[r]
 					return true
 				})
 			}
@@ -315,7 +387,9 @@ func successors(s kstate, p kparams) []kstate {
 				return true
 			})
 			try(func(n *kstate) bool { // ProbeAbsentRetry
-				if n.applied[r] != 0 || n.inflight[r] != 0 || n.retries[r] >= p.maxRetries || !n.passedGates(r) ||
+				lateOK := n.late[r] == 0 || p.dedupe[r] || p.mutAbsentRetryIgnoresLate
+				gatesOK := n.passedGates(r) || (p.mutRetrySkipsPolicy && n.admitted[r])
+				if n.applied[r] != 0 || n.inflight[r] != 0 || !lateOK || n.retries[r] >= p.maxRetries || !gatesOK ||
 					!n.fenceFree(r) || n.gen[r] >= p.maxGen || !n.cas(r, sUnc, sDisp) {
 					return false
 				}
@@ -325,7 +399,9 @@ func successors(s kstate, p kparams) []kstate {
 				n.outcome[r] = oNone
 				n.retries[r]++
 				n.fence = int8(r)
-				n.everDispatched[r] = true
+				if n.passedGates(r) {
+					n.gatedGen[r] = n.gen[r]
+				}
 				return true
 			})
 		}
@@ -341,8 +417,24 @@ func checkInvariants(s kstate, p kparams) error {
 		if s.applied[r] > 1 {
 			return fmt.Errorf("NoDoubleExecution violated for run %d", r)
 		}
-		if s.everDispatched[r] && !s.passedGates(r) {
-			return fmt.Errorf("NoPolicyBypass violated for run %d", r)
+		if s.sent[r] > s.gatedGen[r] {
+			return fmt.Errorf("NoPolicyBypass violated for run %d (sent gen %d, gated gen %d)", r, s.sent[r], s.gatedGen[r])
+		}
+		if s.comp[r] != cNone && s.applied[r] == 0 {
+			return fmt.Errorf("NoCompensationWithoutEffect violated for run %d", r)
+		}
+		switch s.disp[r] {
+		case dAbsent:
+			if s.applied[r] != 0 || s.late[r] != 0 {
+				return fmt.Errorf("SoundDisposition: run %d CONFIRMED_ABSENT but applied=%d late=%d", r, s.applied[r], s.late[r])
+			}
+		case dPresent:
+			if s.applied[r] == 0 {
+				return fmt.Errorf("SoundDisposition: run %d CONFIRMED_PRESENT but nothing applied", r)
+			}
+		}
+		if (s.disp[r] != dNone) != (s.st[r] == sRecon) {
+			return fmt.Errorf("SoundDisposition: run %d disposition/state mismatch", r)
 		}
 		if s.compApplied[r] > 1 {
 			return fmt.Errorf("NoUnreconciledCompensationReplay violated for run %d", r)
@@ -392,6 +484,15 @@ func checkStep(a, b kstate) error {
 
 func exploreKernelModel(t *testing.T, p kparams) (int, map[string]bool) {
 	t.Helper()
+	n, reached, err := exploreKernelModelErr(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return n, reached
+}
+
+// exploreKernelModelErr runs the BFS and returns the first violation found.
+func exploreKernelModelErr(p kparams) (int, map[string]bool, error) {
 	var inits []kstate
 	for mask := 0; mask < 1<<(2*mRuns); mask++ {
 		var s kstate
@@ -409,7 +510,7 @@ func exploreKernelModel(t *testing.T, p kparams) (int, map[string]bool) {
 	queue := make([]kstate, 0, 1<<12)
 	for _, s := range inits {
 		if err := checkInvariants(s, p); err != nil {
-			t.Fatalf("initial state violates invariant: %v", err)
+			return 0, nil, fmt.Errorf("initial state violates invariant: %v", err)
 		}
 		seen[s] = struct{}{}
 		queue = append(queue, s)
@@ -421,38 +522,57 @@ func exploreKernelModel(t *testing.T, p kparams) (int, map[string]bool) {
 		for r := 0; r < mRuns; r++ {
 			reachedStates[mStates[cur.st[r]]] = true
 		}
-		for _, nxt := range successors(cur, p) {
+		succ := successors(cur, p)
+		if len(succ) == 0 {
+			// TLA Next also has the Terminated stutter step; any other state
+			// without a successor is a deadlock (CHECK_DEADLOCK TRUE).
+			for r := 0; r < mRuns; r++ {
+				if !cur.settled(r) {
+					return len(seen), reachedStates, fmt.Errorf("deadlock: run %d stuck in %s\nstate %+v", r, mStates[cur.st[r]], cur)
+				}
+			}
+		}
+		for _, nxt := range succ {
 			if err := checkStep(cur, nxt); err != nil {
-				t.Fatalf("action property violated: %v\nfrom %+v\nto   %+v", err, cur, nxt)
+				return len(seen), reachedStates, fmt.Errorf("action property violated: %v\nfrom %+v\nto   %+v", err, cur, nxt)
 			}
 			if _, ok := seen[nxt]; ok {
 				continue
 			}
 			if err := checkInvariants(nxt, p); err != nil {
-				t.Fatalf("invariant violated: %v\nstate %+v", err, nxt)
+				return len(seen), reachedStates, fmt.Errorf("invariant violated: %v\nstate %+v", err, nxt)
 			}
 			seen[nxt] = struct{}{}
 			queue = append(queue, nxt)
 		}
 	}
-	return len(seen), reachedStates
+	return len(seen), reachedStates, nil
+}
+
+// cfgParams are the SeigoKernel.cfg bounds: r1's target does not dedupe, r2's does.
+func cfgParams() kparams {
+	return kparams{maxRetries: 1, rateLimit: 2, maxGen: 3, dedupe: [mRuns]bool{false, true}}
 }
 
 // TestKernelModelExhaustive model-checks the RFC-001 kernel (SeigoKernel.cfg bounds)
-// using the production transition table as the CAS guard.
+// using the production transition table as the CAS guard, including the
+// deadlock check (every successor-free state must be settled).
 func TestKernelModelExhaustive(t *testing.T) {
+	saturated := cfgParams()
+	saturated.rateLimit = 1
 	cases := []struct {
+		name     string
 		p        kparams
 		allReach bool // every kernel state must be reachable (non-vacuity)
 	}{
-		{kparams{maxRetries: 1, rateLimit: 2, maxGen: 3}, true},  // SeigoKernel.cfg
-		{kparams{maxRetries: 1, rateLimit: 1, maxGen: 3}, false}, // saturated rate limiter: no fence contention
+		{"cfg", cfgParams(), true},
+		{"saturated-rate-limiter", saturated, false}, // no fence contention
 	}
 	for _, tc := range cases {
-		p := tc.p
-		t.Run(fmt.Sprintf("retries=%d_rate=%d_gen=%d", p.maxRetries, p.rateLimit, p.maxGen), func(t *testing.T) {
-			n, reached := exploreKernelModel(t, p)
-			t.Logf("explored %d distinct reachable states with 0 invariant violations", n)
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			n, reached := exploreKernelModel(t, tc.p)
+			t.Logf("explored %d distinct reachable states: 0 invariant violations, 0 deadlocks", n)
 			for _, s := range mStates {
 				if tc.allReach && !reached[s] {
 					t.Errorf("model never reaches state %s (vacuous spec?)", s)
@@ -465,11 +585,44 @@ func TestKernelModelExhaustive(t *testing.T) {
 	}
 }
 
-// TestKernelModelDetectsUnsafeTable proves the model checker is not vacuous:
-// widening the production table with a blind-replay edge (UNCERTAIN -> DISPATCHED
-// without a probe) must be caught as a NoDoubleExecution violation.
+// TestKernelModelMutationsAreCaught proves the checker is not vacuous: each
+// mutation re-introduces one defect the Round 5 TLC review found in the
+// committed spec, and the checker must report the matching invariant.
+func TestKernelModelMutationsAreCaught(t *testing.T) {
+	cases := []struct {
+		name string
+		mut  func(*kparams)
+		want string
+	}{
+		{"absent-retry-ignores-late-delivery", func(p *kparams) { p.mutAbsentRetryIgnoresLate = true }, "NoDoubleExecution"},
+		{"reconciled-counts-as-success", func(p *kparams) { p.mutReconciledIsSuccess = true }, "NoCompensationWithoutEffect"},
+		{"absent-retry-skips-policy", func(p *kparams) { p.mutRetrySkipsPolicy = true }, "NoPolicyBypass"},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			p := cfgParams()
+			tc.mut(&p)
+			_, _, err := exploreKernelModelErr(p)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("mutation not caught: want %s violation, got %v", tc.want, err)
+			}
+		})
+	}
+	// With a deduping target, a late duplicate of the original request is
+	// harmless, so even the ignore-late mutation cannot double-apply there.
+	p := cfgParams()
+	p.dedupe = [mRuns]bool{true, true}
+	p.mutAbsentRetryIgnoresLate = true
+	if _, _, err := exploreKernelModelErr(p); err != nil {
+		t.Fatalf("deduping targets must tolerate late delivery: %v", err)
+	}
+}
+
+// TestKernelModelDetectsUnsafeTable: widening the production table with a
+// blind-replay edge must be caught as a NoDoubleExecution violation.
 func TestKernelModelDetectsUnsafeTable(t *testing.T) {
-	p := kparams{maxRetries: 1, rateLimit: 2, maxGen: 3}
+	p := cfgParams()
 	var s kstate
 	s.fence = noneIdx
 	for r := 0; r < mRuns; r++ {
@@ -483,13 +636,12 @@ func TestKernelModelDetectsUnsafeTable(t *testing.T) {
 	if !s.cas(0, sPending, sDisp) {
 		t.Fatal("claim failed")
 	}
-	s.gen[0], s.owner[0], s.held[0][0], s.fence, s.everDispatched[0] = 1, 0, 1, 0, true
+	s.gen[0], s.gatedGen[0], s.owner[0], s.held[0][0], s.fence = 1, 1, 0, 1, 0
 	s.sent[0], s.applied[0], s.outcome[0] = 1, 1, oApplied
 	if !s.cas(0, sDisp, sUnc) {
 		t.Fatal("expire failed")
 	}
 	s.owner[0] = noneIdx
-	// A blind replay (ignoring the applied[r]=0 probe precondition) re-dispatches.
 	blind := s
 	if !blind.cas(0, sUnc, sDisp) {
 		t.Fatal("UNCERTAIN -> DISPATCHED must be legal (probe-gated retry)")
@@ -501,7 +653,6 @@ func TestKernelModelDetectsUnsafeTable(t *testing.T) {
 	if err := checkInvariants(blind, p); err == nil {
 		t.Fatal("model checker failed to flag a blind replay double execution")
 	}
-	// And the real action set never enables that successor.
 	for _, n := range successors(s, p) {
 		if n.st[0] == sDisp {
 			t.Fatalf("ProbeAbsentRetry enabled although the effect was applied: %+v", n)

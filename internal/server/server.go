@@ -1092,7 +1092,16 @@ func (s *Server) controlledRESTRetry(
 	if b, ok := existing.Inputs["_http_body"]; ok {
 		storedBody = []byte(b)
 	}
-	retryParams := policy.ParamsFromJSON(storedBody)
+	retryParams := storedPolicyParams(existing.Inputs, storedBody)
+	// Round 5 B1-H3: a probe-authorised (or effect-authorised) retry is a new
+	// dispatch, so the stored bytes must satisfy the policy in force NOW.
+	if _, polErr := policy.EvaluateDeny(target.Policy, retryParams); polErr != nil {
+		writeJSON(w, http.StatusForbidden, map[string]any{
+			"error": "policy_denied", "detail": "retry refused: " + polErr.Error(),
+			"run_id": existing.ID, "state": existing.State,
+		})
+		return true
+	}
 	retryTok, gErr := s.guards.CheckExecutionAndAcquire(restoredReq, gp, retryParams)
 	if gErr != nil {
 		writeGuardError(w, gErr)
@@ -1104,7 +1113,7 @@ func (s *Server) controlledRESTRetry(
 	authEv.TimestampUTC = now
 	leaseTTL := targetTimeout(target) + 30*time.Second
 	leaseExp := time.Now().UTC().Add(leaseTTL).Format(time.RFC3339Nano)
-	gen, claimed, err := s.store.ClaimAbsentRetryLease(r.Context(), s.identity, existing.ID, s.ownerID, leaseExp, now, 1, authEv)
+	gen, claimed, err := s.store.ClaimAbsentRetryLease(r.Context(), s.identity, existing.ID, s.ownerID, leaseExp, now, store.MaxAbsentRetries, authEv)
 	if err != nil {
 		_ = s.finalizeFencing(retryGC, false, true)
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": fmt.Sprintf("claim controlled retry: %v", err)})
@@ -1386,27 +1395,13 @@ func (s *Server) dispatchApprovedProxyRun(ctx context.Context, run store.RunReco
 		return nil, code, err
 	}
 	storedBody := []byte(run.Inputs["_http_body"])
-	bodyParams := policy.ParamsFromJSON(storedBody)
-	if run.Inputs["_seigo_is_mcp"] == "true" {
-		var rpc struct {
-			Params struct {
-				Arguments json.RawMessage `json:"arguments"`
-			} `json:"params"`
-		}
-		if json.Unmarshal(storedBody, &rpc) == nil && len(rpc.Params.Arguments) > 0 {
-			bodyParams = policy.ParamsFromJSON(rpc.Params.Arguments)
-		}
-	}
+	bodyParams := storedPolicyParams(run.Inputs, storedBody)
 	// Round 5 B1-C1/B1-H3: re-evaluate the target policy on the exact stored
 	// bytes at approval (dispatch) time. Approval satisfies require_approval; it
 	// never overrides a deny that holds now.
 	isMCPRun := run.Inputs["_seigo_is_mcp"] == "true"
-	policyScope := "http:" + targetName + ":*"
-	if isMCPRun {
-		policyScope = "mcp-http:" + targetName + ":*"
-	}
 	effect := effectForRun(target, run.Inputs)
-	if _, polErr := s.evaluateTargetPolicy(ctx, policyScope, target, effect, bodyParams); polErr != nil {
+	if _, polErr := policy.EvaluateDeny(target.Policy, bodyParams); polErr != nil {
 		reason := "policy denied at approval time: " + polErr.Error()
 		if ok, _ := s.store.TransitionRunState(ctx, run.ID, engine.StateAwaitingApproval, engine.StateFailed, reason, nowUTC()); ok {
 			_, _ = s.store.AppendEvent(ctx, s.identity, proof.Event{

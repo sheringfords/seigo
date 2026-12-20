@@ -56,6 +56,36 @@ type CircuitStatus struct {
 //  4. require_approval_if rules
 //  5. auto_approve_if rules
 //  6. defaultRequireApproval fallback
+// EvaluateDeny re-evaluates only the side-effect-free content rules (deny_if)
+// of pol against params. It is used at every dispatch that is not the first
+// one — approval-time dispatch and probe-authorised retries — so the bytes
+// that leave the gateway satisfy the policy in force at dispatch time
+// (RFC-001 NoPolicyBypass, Round 5 B1-H3) without re-reserving rate-limit
+// budget or counting the run's own UNCERTAIN state against the breaker.
+func EvaluateDeny(pol *config.PolicyConfig, params map[string]any) (Result, error) {
+	if pol == nil {
+		return Result{Decision: DecisionAllow}, nil
+	}
+	for _, ruleStr := range pol.DenyIf {
+		matched, indeterminate, err := EvalRuleDetailed(ruleStr, params)
+		if err != nil {
+			return Result{Decision: DecisionDeny, Reason: err.Error(), MatchedRule: ruleStr},
+				fmt.Errorf("%w: invalid deny_if rule %q: %v", ErrPolicyDenied, ruleStr, err)
+		}
+		if indeterminate {
+			reason := fmt.Sprintf("fail-closed: indeterminate operand for deny_if rule %q", ruleStr)
+			return Result{Decision: DecisionDeny, Reason: reason, MatchedRule: ruleStr},
+				fmt.Errorf("%w: %s", ErrPolicyDenied, reason)
+		}
+		if matched {
+			reason := fmt.Sprintf("matched deny_if rule %q", ruleStr)
+			return Result{Decision: DecisionDeny, Reason: reason, MatchedRule: ruleStr},
+				fmt.Errorf("%w: %s", ErrPolicyDenied, reason)
+		}
+	}
+	return Result{Decision: DecisionAllow}, nil
+}
+
 func Evaluate(
 	ctx context.Context,
 	be store.Backend,
@@ -95,22 +125,8 @@ func Evaluate(
 
 	// 2. deny_if (fail-closed on match, malformed rule, or indeterminate operand).
 	// Evaluated before rate-limit reservation so denied payloads cannot exhaust rate budgets.
-	for _, ruleStr := range pol.DenyIf {
-		matched, indeterminate, err := EvalRuleDetailed(ruleStr, params)
-		if err != nil {
-			return Result{Decision: DecisionDeny, Reason: err.Error(), MatchedRule: ruleStr},
-				fmt.Errorf("%w: invalid deny_if rule %q: %v", ErrPolicyDenied, ruleStr, err)
-		}
-		if indeterminate {
-			reason := fmt.Sprintf("fail-closed: indeterminate operand for deny_if rule %q", ruleStr)
-			return Result{Decision: DecisionDeny, Reason: reason, MatchedRule: ruleStr},
-				fmt.Errorf("%w: %s", ErrPolicyDenied, reason)
-		}
-		if matched {
-			reason := fmt.Sprintf("matched deny_if rule %q", ruleStr)
-			return Result{Decision: DecisionDeny, Reason: reason, MatchedRule: ruleStr},
-				fmt.Errorf("%w: %s", ErrPolicyDenied, reason)
-		}
+	if res, err := EvaluateDeny(pol, params); err != nil {
+		return res, err
 	}
 
 	// 3. Atomic sliding-window rate limit (serialized inside store.Backend UpdateKV

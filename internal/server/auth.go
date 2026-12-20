@@ -2,6 +2,7 @@ package server
 
 import (
 	"crypto/subtle"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/sheringfords/seigo/internal/config"
+	"github.com/sheringfords/seigo/internal/policy"
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/reconcile"
 	"github.com/sheringfords/seigo/internal/store"
@@ -297,4 +299,20 @@ func pinToTargetOrigin(target config.TargetConfig, rawURL string, isMCP bool) er
 		return fmt.Errorf("upstream path contains an encoded slash")
 	}
 	return nil
+}
+
+// storedPolicyParams extracts the policy parameters of a stored proxy request:
+// the JSON body for REST, the tools/call arguments for MCP.
+func storedPolicyParams(inputs map[string]string, body []byte) map[string]any {
+	if inputs["_seigo_is_mcp"] == "true" {
+		var rpc struct {
+			Params struct {
+				Arguments json.RawMessage `json:"arguments"`
+			} `json:"params"`
+		}
+		if json.Unmarshal(body, &rpc) == nil && len(rpc.Params.Arguments) > 0 {
+			return policy.ParamsFromJSON(rpc.Params.Arguments)
+		}
+	}
+	return policy.ParamsFromJSON(body)
 }

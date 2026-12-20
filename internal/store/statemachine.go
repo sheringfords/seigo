@@ -119,12 +119,16 @@ func statesAllowedBefore(to string) []string {
 
 // CheckRunInvariants asserts structural kernel invariants on a run record
 // before it is persisted by a completion path (RFC-001 §6.3).
+// MaxAbsentRetries bounds controlled retries of one run (TLA MaxRetries,
+// BoundedRetry). Every transport passes it to ClaimAbsentRetryLease.
+const MaxAbsentRetries = 1
+
 func CheckRunInvariants(r RunRecord) error {
 	if !IsKnownState(r.State) {
 		return fmt.Errorf("%w: run %s has unknown state %q", ErrInvariantViolation, r.ID, r.State)
 	}
-	if r.RetryCount < 0 {
-		return fmt.Errorf("%w: run %s has negative retry_count", ErrInvariantViolation, r.ID)
+	if r.RetryCount < 0 || r.RetryCount > MaxAbsentRetries {
+		return fmt.Errorf("%w: run %s has retry_count %d outside [0, %d] (BoundedRetry)", ErrInvariantViolation, r.ID, r.RetryCount, MaxAbsentRetries)
 	}
 	if r.DispatchGeneration < 0 {
 		return fmt.Errorf("%w: run %s has negative dispatch_generation", ErrInvariantViolation, r.ID)

@@ -21,6 +21,13 @@
 (* the target actually applied Run r's effect, and `compApplied[r]` for    *)
 (* the inverse (compensating) effect.                                      *)
 (*                                                                         *)
+(* Delivery is DELAYED, not instantly lost (Round 5): when the gateway     *)
+(* gives up on a request (timeout, transport error), the bytes may still   *)
+(* be in the network or a target-side queue (`late[r]`) and may be         *)
+(* applied later (LateDeliver).  A CONFIRMED_ABSENT probe is therefore     *)
+(* only authoritative once delivery is quiescent, or when the target       *)
+(* dedupes on the Idempotency-Key (DedupeRuns).                            *)
+(*                                                                         *)
 (* Assumption A1 (bounded delay): a dispatch lease never expires while a   *)
 (* request it authorised is still in flight.  Seigo realises A1 by         *)
 (* setting lease TTL = transport timeout + 30s and cancelling the request  *)
@@ -39,17 +46,22 @@ CONSTANTS
     MaxRetries,  \* bound on probe-confirmed-absent controlled retries
     RateLimit,   \* max runs admitted in the (single, modelled) rate window
     MaxGen,      \* bound on lease generations (keeps the state space finite)
+    DedupeRuns,  \* runs whose target dedupes on Idempotency-Key (RFC-002)
     None         \* model value: "no worker" / "no resource holder"
+
+ASSUME DedupeRuns \subseteq Runs
 
 RunStates == {"PENDING", "RETRYABLE_CONFLICT", "AWAITING_APPROVAL",
               "DISPATCHED", "UNCERTAIN", "REPORTED_SUCCESS", "VERIFIED",
               "FAILED", "RECONCILED"}
 
 TerminalStates  == {"REPORTED_SUCCESS", "VERIFIED", "FAILED", "RECONCILED"}
-SucceededStates == {"REPORTED_SUCCESS", "VERIFIED", "RECONCILED"}
 ClaimableStates == {"PENDING", "RETRYABLE_CONFLICT", "AWAITING_APPROVAL"}
 CompStates      == {"NONE", "COMPENSATING", "COMPENSATION_UNCERTAIN", "COMPENSATED"}
 Outcomes        == {"none", "applied", "rejected", "lost"}
+\* Reconciliation disposition of a RECONCILED run (Round 5): only
+\* CONFIRMED_PRESENT (store: "succeeded") counts as a successful effect.
+Dispositions    == {"NONE", "CONFIRMED_PRESENT", "CONFIRMED_ABSENT"}
 
 (***************************************************************************)
 (* The run-level transition relation.  internal/store/statemachine.go      *)
@@ -96,7 +108,9 @@ VARIABLES
     sent,           \* sent[r]: last generation for which the effect was sent
     inflight,       \* inflight[r]: generation of an in-flight request (0 = none)
     outcome,        \* outcome[r]: what happened to the last request
+    late,           \* late[r]: generation of a request the gateway gave up on that may still land (0 = none)
     applied,        \* applied[r]: times the external target applied r's effect
+    disposition,    \* disposition[r] \in Dispositions (set by reconciliation)
     retries,        \* retries[r]: controlled retries after a CONFIRMED_ABSENT probe
     policyOK,       \* policyOK[r]: static policy decision (deny_if etc.)
     needsApproval,  \* needsApproval[r]: static approval requirement
@@ -104,15 +118,16 @@ VARIABLES
     admitted,       \* runs admitted by the rate limiter
     fence,          \* resource fence holder (resource-keyed concurrency), or None
     everDispatched, \* history: r was ever claimed for dispatch
+    gatedGen,       \* history: highest generation whose claim evaluated ALL gates at claim time
     firstTerminal,  \* history: first terminal state reached by r ("NONE" if none)
     comp,           \* comp[r] \in CompStates
     compSent,       \* the current compensation attempt has been sent
     compInflight,   \* a compensation request is in flight
     compApplied     \* times the target applied r's compensating effect
 
-runVars  == <<state, gen, owner, held, sent, inflight, outcome, applied, retries>>
+runVars  == <<state, gen, owner, held, sent, inflight, outcome, late, applied, disposition, retries>>
 gateVars == <<policyOK, needsApproval, approved, admitted, fence>>
-histVars == <<everDispatched, firstTerminal>>
+histVars == <<everDispatched, gatedGen, firstTerminal>>
 compVars == <<comp, compSent, compInflight, compApplied>>
 vars     == <<runVars, gateVars, histVars, compVars>>
 
@@ -134,6 +149,19 @@ PassedGates(r) ==
     /\ r \in admitted
     /\ needsApproval[r] => approved[r]
 
+\* A successful effect: reported/verified, or reconciled as CONFIRMED_PRESENT.
+\* RECONCILED alone is NOT success (Round 5: TLC found compensation of an
+\* effect that never happened when RECONCILED counted as succeeded).
+Succeeded(r) ==
+    \/ state[r] \in {"REPORTED_SUCCESS", "VERIFIED"}
+    \/ state[r] = "RECONCILED" /\ disposition[r] = "CONFIRMED_PRESENT"
+
+\* No request of r can still land: nothing in flight, nothing late.
+Quiescent(r) == inflight[r] = 0 /\ late[r] = 0
+
+\* Applying an effect at the target. A deduping target applies a key at most once.
+Apply(r) == IF r \in DedupeRuns /\ applied[r] > 0 THEN applied[r] ELSE applied[r] + 1
+
 -----------------------------------------------------------------------------
 TypeOK ==
     /\ state \in [Runs -> RunStates]
@@ -143,7 +171,9 @@ TypeOK ==
     /\ sent \in [Runs -> 0..MaxGen]
     /\ inflight \in [Runs -> 0..MaxGen]
     /\ outcome \in [Runs -> Outcomes]
+    /\ late \in [Runs -> 0..MaxGen]
     /\ applied \in [Runs -> Nat]
+    /\ disposition \in [Runs -> Dispositions]
     /\ retries \in [Runs -> 0..MaxRetries]
     /\ policyOK \in [Runs -> BOOLEAN]
     /\ needsApproval \in [Runs -> BOOLEAN]
@@ -151,6 +181,7 @@ TypeOK ==
     /\ admitted \subseteq Runs
     /\ fence \in Runs \cup {None}
     /\ everDispatched \in [Runs -> BOOLEAN]
+    /\ gatedGen \in [Runs -> 0..MaxGen]
     /\ firstTerminal \in [Runs -> TerminalStates \cup {"NONE"}]
     /\ comp \in [Runs -> CompStates]
     /\ compSent \in [Runs -> BOOLEAN]
@@ -165,7 +196,9 @@ Init ==
     /\ sent = [r \in Runs |-> 0]
     /\ inflight = [r \in Runs |-> 0]
     /\ outcome = [r \in Runs |-> "none"]
+    /\ late = [r \in Runs |-> 0]
     /\ applied = [r \in Runs |-> 0]
+    /\ disposition = [r \in Runs |-> "NONE"]
     /\ retries = [r \in Runs |-> 0]
     /\ policyOK \in [Runs -> BOOLEAN]
     /\ needsApproval \in [Runs -> BOOLEAN]
@@ -173,6 +206,7 @@ Init ==
     /\ admitted = {}
     /\ fence = None
     /\ everDispatched = [r \in Runs |-> FALSE]
+    /\ gatedGen = [r \in Runs |-> 0]
     /\ firstTerminal = [r \in Runs |-> "NONE"]
     /\ comp = [r \in Runs |-> "NONE"]
     /\ compSent = [r \in Runs |-> FALSE]
@@ -185,8 +219,8 @@ Init ==
 PolicyDeny(r) ==
     /\ ~policyOK[r]
     /\ CAS(r, "PENDING", "FAILED")
-    /\ UNCHANGED <<gen, owner, held, sent, inflight, outcome, applied, retries,
-                   gateVars, everDispatched, compVars>>
+    /\ UNCHANGED <<gen, owner, held, sent, inflight, outcome, late, applied, disposition, retries,
+                   gateVars, everDispatched, gatedGen, compVars>>
 
 Admit(r) ==
     /\ state[r] = "PENDING"
@@ -201,8 +235,8 @@ RateLimited(r) ==
     /\ r \notin admitted
     /\ Cardinality(admitted) >= RateLimit
     /\ CAS(r, "PENDING", "FAILED")
-    /\ UNCHANGED <<gen, owner, held, sent, inflight, outcome, applied, retries,
-                   gateVars, everDispatched, compVars>>
+    /\ UNCHANGED <<gen, owner, held, sent, inflight, outcome, late, applied, disposition, retries,
+                   gateVars, everDispatched, gatedGen, compVars>>
 
 RequestApproval(r) ==
     /\ r \in admitted
@@ -210,8 +244,25 @@ RequestApproval(r) ==
     /\ ~approved[r]
     /\ \/ CAS(r, "PENDING", "AWAITING_APPROVAL")
        \/ CAS(r, "RETRYABLE_CONFLICT", "AWAITING_APPROVAL")
-    /\ UNCHANGED <<gen, owner, held, sent, inflight, outcome, applied, retries,
-                   gateVars, everDispatched, compVars>>
+    /\ UNCHANGED <<gen, owner, held, sent, inflight, outcome, late, applied, disposition, retries,
+                   gateVars, everDispatched, gatedGen, compVars>>
+
+\* Policy is re-evaluated at every dispatch, and it may change between
+\* admission and dispatch (an operator tightens deny_if, a circuit breaker
+\* trips).  PolicyRevoke models that change (Round 5 B1-H3).
+PolicyRevoke(r) ==
+    /\ policyOK[r]
+    /\ policyOK' = [policyOK EXCEPT ![r] = FALSE]
+    /\ UNCHANGED <<runVars, needsApproval, approved, admitted, fence, histVars, compVars>>
+
+\* Approval-time policy re-evaluation (Round 5 B1-C1): an approved run whose
+\* policy no longer passes is FAILED instead of dispatched.
+ApprovalDispatchDenied(r) ==
+    /\ approved[r]
+    /\ ~policyOK[r]
+    /\ CAS(r, "AWAITING_APPROVAL", "FAILED")
+    /\ UNCHANGED <<gen, owner, held, sent, inflight, outcome, late, applied, disposition, retries,
+                   gateVars, everDispatched, gatedGen, compVars>>
 
 Approve(r) ==
     /\ state[r] = "AWAITING_APPROVAL"
@@ -222,20 +273,20 @@ Approve(r) ==
 RejectApproval(r) ==
     /\ ~approved[r]
     /\ CAS(r, "AWAITING_APPROVAL", "FAILED")
-    /\ UNCHANGED <<gen, owner, held, sent, inflight, outcome, applied, retries,
-                   gateVars, everDispatched, compVars>>
+    /\ UNCHANGED <<gen, owner, held, sent, inflight, outcome, late, applied, disposition, retries,
+                   gateVars, everDispatched, gatedGen, compVars>>
 
 FenceConflict(r) ==
     /\ r \in admitted
     /\ fence \notin {None, r}
     /\ CAS(r, "PENDING", "RETRYABLE_CONFLICT")
-    /\ UNCHANGED <<gen, owner, held, sent, inflight, outcome, applied, retries,
-                   gateVars, everDispatched, compVars>>
+    /\ UNCHANGED <<gen, owner, held, sent, inflight, outcome, late, applied, disposition, retries,
+                   gateVars, everDispatched, gatedGen, compVars>>
 
 ConflictAbandon(r) ==
     /\ CAS(r, "RETRYABLE_CONFLICT", "FAILED")
-    /\ UNCHANGED <<gen, owner, held, sent, inflight, outcome, applied, retries,
-                   gateVars, everDispatched, compVars>>
+    /\ UNCHANGED <<gen, owner, held, sent, inflight, outcome, late, applied, disposition, retries,
+                   gateVars, everDispatched, gatedGen, compVars>>
 
 -----------------------------------------------------------------------------
 (* Dispatch lease: CAS out of a claimable state with generation bump *)
@@ -252,7 +303,8 @@ Claim(w, r) ==
     /\ outcome' = [outcome EXCEPT ![r] = "none"]
     /\ fence' = r
     /\ everDispatched' = [everDispatched EXCEPT ![r] = TRUE]
-    /\ UNCHANGED <<sent, inflight, applied, retries, policyOK, needsApproval,
+    /\ gatedGen' = [gatedGen EXCEPT ![r] = gen[r] + 1]
+    /\ UNCHANGED <<sent, inflight, late, applied, disposition, retries, policyOK, needsApproval,
                    approved, admitted, compVars>>
 
 \* The gateway sends the effect only while holding the CURRENT generation.
@@ -264,27 +316,43 @@ Send(w, r) ==
     /\ inflight[r] = 0
     /\ sent' = [sent EXCEPT ![r] = gen[r]]
     /\ inflight' = [inflight EXCEPT ![r] = gen[r]]
-    /\ UNCHANGED <<state, gen, owner, held, outcome, applied, retries,
+    /\ UNCHANGED <<state, gen, owner, held, outcome, late, applied, disposition, retries,
                    gateVars, histVars, compVars>>
 
 Deliver(r) ==
     /\ inflight[r] > 0
-    /\ applied' = [applied EXCEPT ![r] = applied[r] + 1]
+    /\ applied' = [applied EXCEPT ![r] = Apply(r)]
     /\ inflight' = [inflight EXCEPT ![r] = 0]
     /\ outcome' = [outcome EXCEPT ![r] = "applied"]
-    /\ UNCHANGED <<state, gen, owner, held, sent, retries, gateVars, histVars, compVars>>
+    /\ UNCHANGED <<state, gen, owner, held, sent, late, disposition, retries, gateVars, histVars, compVars>>
 
 Reject(r) ==
     /\ inflight[r] > 0
     /\ inflight' = [inflight EXCEPT ![r] = 0]
     /\ outcome' = [outcome EXCEPT ![r] = "rejected"]
-    /\ UNCHANGED <<state, gen, owner, held, sent, applied, retries, gateVars, histVars, compVars>>
+    /\ UNCHANGED <<state, gen, owner, held, sent, late, applied, disposition, retries, gateVars, histVars, compVars>>
 
-Lose(r) ==
+\* The gateway stops waiting (timeout / transport error / lost response), but
+\* the request is NOT gone: it becomes `late` and may still be applied.
+Timeout(r) ==
     /\ inflight[r] > 0
+    /\ late' = [late EXCEPT ![r] = inflight[r]]
     /\ inflight' = [inflight EXCEPT ![r] = 0]
     /\ outcome' = [outcome EXCEPT ![r] = "lost"]
-    /\ UNCHANGED <<state, gen, owner, held, sent, applied, retries, gateVars, histVars, compVars>>
+    /\ UNCHANGED <<state, gen, owner, held, sent, applied, disposition, retries, gateVars, histVars, compVars>>
+
+\* A late request lands at the target, whatever Seigo has concluded meanwhile.
+LateDeliver(r) ==
+    /\ late[r] > 0
+    /\ applied' = [applied EXCEPT ![r] = Apply(r)]
+    /\ late' = [late EXCEPT ![r] = 0]
+    /\ UNCHANGED <<state, gen, owner, held, sent, inflight, outcome, disposition, retries, gateVars, histVars, compVars>>
+
+\* The delivery bound elapses: the late request was really lost.
+LateDrop(r) ==
+    /\ late[r] > 0
+    /\ late' = [late EXCEPT ![r] = 0]
+    /\ UNCHANGED <<state, gen, owner, held, sent, inflight, outcome, applied, disposition, retries, gateVars, histVars, compVars>>
 
 \* Outcome recording is fenced on (owner, generation): CompleteDispatchedRun.
 Fenced(w, r) ==
@@ -301,8 +369,8 @@ ReportSuccess(w, r) ==
        \/ CAS(r, "DISPATCHED", "VERIFIED")
     /\ owner' = [owner EXCEPT ![r] = None]
     /\ fence' = IF fence = r THEN None ELSE fence
-    /\ UNCHANGED <<gen, held, sent, inflight, outcome, applied, retries,
-                   policyOK, needsApproval, approved, admitted, everDispatched, compVars>>
+    /\ UNCHANGED <<gen, held, sent, inflight, outcome, late, applied, disposition, retries,
+                   policyOK, needsApproval, approved, admitted, everDispatched, gatedGen, compVars>>
 
 ReportFailure(w, r) ==
     /\ Fenced(w, r)
@@ -310,8 +378,8 @@ ReportFailure(w, r) ==
     /\ CAS(r, "DISPATCHED", "FAILED")
     /\ owner' = [owner EXCEPT ![r] = None]
     /\ fence' = IF fence = r THEN None ELSE fence
-    /\ UNCHANGED <<gen, held, sent, inflight, outcome, applied, retries,
-                   policyOK, needsApproval, approved, admitted, everDispatched, compVars>>
+    /\ UNCHANGED <<gen, held, sent, inflight, outcome, late, applied, disposition, retries,
+                   policyOK, needsApproval, approved, admitted, everDispatched, gatedGen, compVars>>
 
 \* Timeout, transport error, 5xx, unparsable reply: any outcome may be UNCERTAIN.
 \* The resource fence stays held until reconciliation.
@@ -319,8 +387,8 @@ ReportUncertain(w, r) ==
     /\ Fenced(w, r)
     /\ CAS(r, "DISPATCHED", "UNCERTAIN")
     /\ owner' = [owner EXCEPT ![r] = None]
-    /\ UNCHANGED <<gen, held, sent, inflight, outcome, applied, retries,
-                   gateVars, everDispatched, compVars>>
+    /\ UNCHANGED <<gen, held, sent, inflight, outcome, late, applied, disposition, retries,
+                   gateVars, everDispatched, gatedGen, compVars>>
 
 \* Crash recovery: an expired lease moves DISPATCHED -> UNCERTAIN (A1: nothing in flight).
 \* The crashed worker keeps its stale `held` generation (a zombie) but every later
@@ -329,8 +397,8 @@ LeaseExpire(r) ==
     /\ inflight[r] = 0
     /\ CAS(r, "DISPATCHED", "UNCERTAIN")
     /\ owner' = [owner EXCEPT ![r] = None]
-    /\ UNCHANGED <<gen, held, sent, inflight, outcome, applied, retries,
-                   gateVars, everDispatched, compVars>>
+    /\ UNCHANGED <<gen, held, sent, inflight, outcome, late, applied, disposition, retries,
+                   gateVars, everDispatched, gatedGen, compVars>>
 
 -----------------------------------------------------------------------------
 (* Reconciliation: authoritative probe or human disposition *)
@@ -338,15 +406,20 @@ LeaseExpire(r) ==
 ProbeCommitted(r) ==
     /\ applied[r] > 0
     /\ CAS(r, "UNCERTAIN", "RECONCILED")
+    /\ disposition' = [disposition EXCEPT ![r] = "CONFIRMED_PRESENT"]
     /\ fence' = IF fence = r THEN None ELSE fence
-    /\ UNCHANGED <<gen, owner, held, sent, inflight, outcome, applied, retries,
-                   policyOK, needsApproval, approved, admitted, everDispatched, compVars>>
+    /\ UNCHANGED <<gen, owner, held, sent, inflight, outcome, late, applied, retries,
+                   policyOK, needsApproval, approved, admitted, everDispatched, gatedGen, compVars>>
 
 \* CONFIRMED_ABSENT permits at most MaxRetries controlled retries, each with a
-\* fresh generation, after re-checking every admission gate.
+\* fresh generation, after re-checking every admission gate (policy is
+\* re-evaluated now, B1-H3).  The absent verdict is only trusted once delivery
+\* is quiescent, unless the target dedupes on the Idempotency-Key, in which
+\* case a late duplicate of the original request is harmless (B1-H2).
 ProbeAbsentRetry(w, r) ==
     /\ applied[r] = 0
     /\ inflight[r] = 0
+    /\ late[r] = 0 \/ r \in DedupeRuns
     /\ retries[r] < MaxRetries
     /\ PassedGates(r)
     /\ fence \in {None, r}
@@ -359,23 +432,28 @@ ProbeAbsentRetry(w, r) ==
     /\ retries' = [retries EXCEPT ![r] = retries[r] + 1]
     /\ fence' = r
     /\ everDispatched' = [everDispatched EXCEPT ![r] = TRUE]
-    /\ UNCHANGED <<sent, inflight, applied, policyOK, needsApproval, approved,
+    /\ gatedGen' = [gatedGen EXCEPT ![r] = gen[r] + 1]
+    /\ UNCHANGED <<sent, inflight, late, applied, disposition, policyOK, needsApproval, approved,
                    admitted, compVars>>
 
 ProbeAbsentDispose(r) ==
     /\ applied[r] = 0
-    /\ inflight[r] = 0
+    /\ Quiescent(r)
     /\ CAS(r, "UNCERTAIN", "RECONCILED")
+    /\ disposition' = [disposition EXCEPT ![r] = "CONFIRMED_ABSENT"]
     /\ fence' = IF fence = r THEN None ELSE fence
-    /\ UNCHANGED <<gen, owner, held, sent, inflight, outcome, applied, retries,
-                   policyOK, needsApproval, approved, admitted, everDispatched, compVars>>
+    /\ UNCHANGED <<gen, owner, held, sent, inflight, outcome, late, applied, retries,
+                   policyOK, needsApproval, approved, admitted, everDispatched, gatedGen, compVars>>
 
+\* An operator inspects the target (after quiescence) and records what it saw.
 HumanReconcile(r) ==
-    /\ inflight[r] = 0
+    /\ Quiescent(r)
     /\ CAS(r, "UNCERTAIN", "RECONCILED")
+    /\ disposition' = [disposition EXCEPT ![r] =
+                          IF applied[r] > 0 THEN "CONFIRMED_PRESENT" ELSE "CONFIRMED_ABSENT"]
     /\ fence' = IF fence = r THEN None ELSE fence
-    /\ UNCHANGED <<gen, owner, held, sent, inflight, outcome, applied, retries,
-                   policyOK, needsApproval, approved, admitted, everDispatched, compVars>>
+    /\ UNCHANGED <<gen, owner, held, sent, inflight, outcome, late, applied, retries,
+                   policyOK, needsApproval, approved, admitted, everDispatched, gatedGen, compVars>>
 
 -----------------------------------------------------------------------------
 (* Compensation (Dependency-Closed Compensation, internal/tx) *)
@@ -386,7 +464,7 @@ CompStep(r, from, to) ==
     /\ comp' = [comp EXCEPT ![r] = to]
 
 BeginComp(r) ==
-    /\ state[r] \in SucceededStates
+    /\ Succeeded(r)
     /\ CompStep(r, "NONE", "COMPENSATING")
     /\ compSent' = [compSent EXCEPT ![r] = FALSE]
     /\ UNCHANGED <<runVars, gateVars, histVars, compInflight, compApplied>>
@@ -439,9 +517,11 @@ CompReconcile(r) ==
 Next ==
     \/ \E r \in Runs :
           \/ PolicyDeny(r) \/ Admit(r) \/ RateLimited(r)
+          \/ PolicyRevoke(r) \/ ApprovalDispatchDenied(r)
           \/ RequestApproval(r) \/ Approve(r) \/ RejectApproval(r)
           \/ FenceConflict(r) \/ ConflictAbandon(r)
-          \/ Deliver(r) \/ Reject(r) \/ Lose(r) \/ LeaseExpire(r)
+          \/ Deliver(r) \/ Reject(r) \/ Timeout(r) \/ LeaseExpire(r)
+          \/ LateDeliver(r) \/ LateDrop(r)
           \/ ProbeCommitted(r) \/ ProbeAbsentDispose(r) \/ HumanReconcile(r)
           \/ BeginComp(r) \/ CompSend(r) \/ CompDeliver(r) \/ CompLose(r)
           \/ CompAck(r) \/ CompTimeout(r) \/ CompReconcile(r)
@@ -449,6 +529,21 @@ Next ==
           \/ Claim(w, r) \/ Send(w, r)
           \/ ReportSuccess(w, r) \/ ReportFailure(w, r) \/ ReportUncertain(w, r)
           \/ ProbeAbsentRetry(w, r)
+    \/ Terminated
+
+\* Explicit terminal stutter (Round 5 B1-C3): once every run is terminal,
+\* quiescent and its compensation settled, the system may idle.  This keeps
+\* TLC's deadlock check meaningful: any OTHER state without a successor is a
+\* real deadlock and is reported.
+Settled(r) ==
+    /\ state[r] \in TerminalStates
+    /\ Quiescent(r)
+    /\ ~compInflight[r]
+    /\ comp[r] \in {"NONE", "COMPENSATED"}
+
+Terminated ==
+    /\ \A r \in Runs : Settled(r)
+    /\ UNCHANGED vars
 
 Spec == Init /\ [][Next]_vars
 
@@ -458,10 +553,24 @@ Spec == Init /\ [][Next]_vars
 \* The external target applies each Run's effect at most once.
 NoDoubleExecution == \A r \in Runs : applied[r] <= 1
 
-\* Nothing is ever dispatched without passing policy, rate-limit admission and
-\* (when required) explicit approval.
+\* Every generation whose bytes were sent was claimed by an action that
+\* evaluated policy, rate-limit admission and approval AT THAT CLAIM (B1-H3):
+\* the dispatched bytes satisfy the policy in force at dispatch time, even if
+\* policy changed after admission or before an absent-retry.
 NoPolicyBypass ==
-    \A r \in Runs : everDispatched[r] => PassedGates(r)
+    \A r \in Runs : sent[r] <= gatedGen[r]
+
+\* Compensation only ever undoes an effect that actually happened (B1-H1).
+NoCompensationWithoutEffect ==
+    \A r \in Runs : comp[r] # "NONE" => applied[r] > 0
+
+\* A reconciliation disposition is sound: CONFIRMED_ABSENT is only recorded
+\* when nothing was (or can still be) applied.
+SoundDisposition ==
+    \A r \in Runs :
+        /\ disposition[r] = "CONFIRMED_ABSENT" => applied[r] = 0 /\ late[r] = 0
+        /\ disposition[r] = "CONFIRMED_PRESENT" => applied[r] > 0
+        /\ disposition[r] # "NONE" <=> state[r] = "RECONCILED"
 
 \* A compensating (inverse) effect is never replayed while a prior attempt is
 \* unreconciled: the target applies each compensation at most once.
@@ -490,6 +599,8 @@ SafetyInvariant ==
     /\ TypeOK
     /\ NoDoubleExecution
     /\ NoPolicyBypass
+    /\ NoCompensationWithoutEffect
+    /\ SoundDisposition
     /\ NoUnreconciledCompensationReplay
     /\ MonotonicLeaseOwnership
     /\ TerminalImmutability

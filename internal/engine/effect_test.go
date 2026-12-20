@@ -189,3 +189,27 @@ func TestPivotNeverAutoRetriesOnConfirmedAbsent(t *testing.T) {
 		t.Fatalf("compensatable must allow one probe-gated retry: %+v", r)
 	}
 }
+
+// Round 5 B1-H3 (RFC-001 NoPolicyBypass): a probe-authorised retry is a new
+// dispatch, so it must satisfy the policy in force at retry time.
+func TestAbsentRetryReevaluatesPolicy(t *testing.T) {
+	dir := t.TempDir()
+	log := filepath.Join(dir, "sent.log")
+	eng, _ := newTestEngine(t, map[string]config.Action{
+		"payout.send": {Command: "echo x >> " + log + " && exit 1", Timeout: "5s", VerifyCmd: "true"},
+	})
+	eng.Drivers = map[string]reconcile.Driver{"payout.send": fixedDriver{reconcile.VerdictConfirmedAbsent}}
+	ctx := context.Background()
+	in := map[string]string{"amount": "5000"}
+	if r1, _ := eng.Run(ctx, engine.RunRequest{ActionName: "payout.send", IdempotencyKey: "po-1", Inputs: in}); r1.Run.State != engine.StateUncertain {
+		t.Fatalf("first attempt: %s", r1.Run.State)
+	}
+	// The operator tightens policy while the run is UNCERTAIN.
+	act := eng.Config.Actions["payout.send"]
+	act.Policy = &config.PolicyConfig{DenyIf: config.StringList{"amount > 1000"}}
+	eng.Config.Actions["payout.send"] = act
+	r2, err := eng.Run(ctx, engine.RunRequest{ActionName: "payout.send", IdempotencyKey: "po-1", Inputs: in})
+	if !errors.Is(err, engine.ErrBlindReplayBlocked) || r2.Run.State != engine.StateUncertain || countLines(t, log) != 1 {
+		t.Fatalf("retry under a now-denying policy must be refused: err=%v state=%v sends=%d", err, r2.Run.State, countLines(t, log))
+	}
+}
