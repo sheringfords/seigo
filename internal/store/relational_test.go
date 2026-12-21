@@ -144,6 +144,41 @@ func runRelational50GoroutineSuite(t *testing.T, rel RelationalStore) {
 	if err != nil || inc < 2 {
 		t.Fatalf("expected authority_incarnation >= 2, got %d err=%v", inc, err)
 	}
+
+	// 6. Stage 2 migration v6 tables: workload_enrollments, enrollment_challenges, revoked_principals.
+	if s2, ok := rel.(Stage2Store); ok {
+		chID := prefix + "ch-1"
+		wid := prefix + "workload-1"
+		if err := s2.CreateEnrollmentChallenge(ctx, EnrollmentChallengeRow{
+			ChallengeID: chID, WorkloadID: wid, Nonce: "nonce-1", ExpiresAt: futureUTC, CreatedAt: nowUTC,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s2.ConsumeEnrollmentChallenge(ctx, chID, wid, nowUTC); err != nil {
+			t.Fatalf("consume challenge: %v", err)
+		}
+		if _, err := s2.ConsumeEnrollmentChallenge(ctx, chID, wid, nowUTC); err == nil {
+			t.Fatal("challenge replay must fail")
+		}
+		en1, err := s2.UpsertWorkloadEnrollment(ctx, WorkloadEnrollmentRow{
+			WorkloadID: wid, Profile: "attested_incarnation", BootID: "b1", JKT: "jkt-1", AuthorityIncarnation: 1, UpdatedAt: nowUTC,
+		}, 0)
+		if err != nil || en1.Incarnation != 1 {
+			t.Fatalf("enroll inc 1: %+v err=%v", en1, err)
+		}
+		en2, err := s2.UpsertWorkloadEnrollment(ctx, WorkloadEnrollmentRow{
+			WorkloadID: wid, Profile: "attested_incarnation", BootID: "b2", JKT: "jkt-2", AuthorityIncarnation: 1, UpdatedAt: nowUTC,
+		}, 1)
+		if err != nil || en2.Incarnation != 2 {
+			t.Fatalf("enroll inc 2: %+v err=%v", en2, err)
+		}
+		if err := s2.RevokePrincipal(ctx, wid, "compromised", nowUTC); err != nil {
+			t.Fatal(err)
+		}
+		if reason, rev, err := s2.IsPrincipalRevoked(ctx, wid); err != nil || !rev || reason != "compromised" {
+			t.Fatalf("expected revoked principal, got rev=%v reason=%q err=%v", rev, reason, err)
+		}
+	}
 }
 
 func TestRelational50GoroutineConcurrencySQLite(t *testing.T) {

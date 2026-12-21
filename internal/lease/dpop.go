@@ -451,10 +451,13 @@ func uniqueDPoPJSON(data []byte) error {
 // DeviceBinding is authenticated server-side state. Tokens must carry both JKT
 // and Epoch in issuer-signed claims (or an equivalent durable token registry).
 type DeviceBinding struct {
-	WorkloadID string `json:"workload_id"`
-	BootID     string `json:"boot_id"`
-	JKT        string `json:"jkt"`
-	Epoch      uint64 `json:"epoch"`
+	WorkloadID           string `json:"workload_id"`
+	BootID               string `json:"boot_id"`
+	JKT                  string `json:"jkt"`
+	Epoch                uint64 `json:"epoch"`
+	Profile              string `json:"profile,omitempty"`
+	Incarnation          uint64 `json:"incarnation,omitempty"`
+	AuthorityIncarnation uint64 `json:"authority_incarnation,omitempty"`
 }
 
 // BindDevice is an enrollment/control-plane operation, NOT a bearer-token route.
@@ -477,7 +480,7 @@ func BindDevice(ctx context.Context, backend store.Backend, workload, bootID, jk
 		if old.Epoch != expectedEpoch || (exists && (old.BootID == bootID || old.JKT == jkt)) {
 			return nil, ErrDeviceFork
 		}
-		result = DeviceBinding{workload, bootID, jkt, old.Epoch + 1}
+		result = DeviceBinding{WorkloadID: workload, BootID: bootID, JKT: jkt, Epoch: old.Epoch + 1}
 		return json.Marshal(result)
 	})
 	if err != nil {
@@ -497,7 +500,7 @@ func (v *DPoPVerifier) VerifyBoundDPoP(ctx context.Context, backend store.Backen
 		return DPoPClaims{}, err
 	}
 	var current DeviceBinding
-	if !exists || json.Unmarshal(raw, &current) != nil || current != issued {
+	if !exists || json.Unmarshal(raw, &current) != nil || current.WorkloadID != issued.WorkloadID || current.BootID != issued.BootID || current.JKT != issued.JKT || current.Epoch != issued.Epoch {
 		return DPoPClaims{}, ErrDeviceFork
 	}
 	return v.Verify(ctx, proof, request)

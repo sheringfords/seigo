@@ -118,6 +118,7 @@ func OpenPostgres(ctx context.Context, dsn string) (*PostgresStore, error) {
 		}},
 		{version: 4, stmts: []string{`SELECT 1`}},
 		{version: 5, stmts: RelationalMigrationsSQL()},
+		{version: 6, stmts: Stage2PostgresMigrationsSQL()},
 	}
 	for _, m := range pgMigrations {
 		for _, stmt := range m.stmts {
@@ -146,14 +147,18 @@ func (p *PostgresStore) CreateRun(ctx context.Context, r RunRecord) error {
 	if err != nil {
 		return err
 	}
+	tenantID := r.TenantID
+	if tenantID == "" {
+		tenantID = "default"
+	}
 	_, err = p.pool.Exec(ctx, `
 INSERT INTO runs (
-	id, action_name, idempotency_key, input_json, input_hash, state, dispatch_pid,
+	id, tenant_id, principal_id, action_name, idempotency_key, input_json, input_hash, state, dispatch_pid,
 	command_rendered, exit_code, target_output, verify_output, error_summary,
 	reconciliation_disposition, reconciliation_reason, reconciliation_actor, reconciled_at,
 	retry_count, created_at, updated_at
-) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)`,
-		r.ID, r.ActionName, r.IdempotencyKey, string(inputJSON), r.InputHash, r.State, r.DispatchPID,
+) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)`,
+		r.ID, tenantID, r.PrincipalID, r.ActionName, r.IdempotencyKey, string(inputJSON), r.InputHash, r.State, r.DispatchPID,
 		r.CommandRendered, r.ExitCode, r.TargetOutput, r.VerifyOutput, r.ErrorSummary,
 		r.ReconciliationDisposition, r.ReconciliationReason, r.ReconciliationActor, r.ReconciledAt,
 		r.RetryCount, r.CreatedAt, r.UpdatedAt,
@@ -166,15 +171,20 @@ func (p *PostgresStore) CreateRunIfNotExists(ctx context.Context, r RunRecord) (
 	if err != nil {
 		return RunRecord{}, false, err
 	}
+	tenantID := r.TenantID
+	if tenantID == "" {
+		tenantID = "default"
+	}
+	r.TenantID = tenantID
 	tag, err := p.pool.Exec(ctx, `
 INSERT INTO runs (
-	id, action_name, idempotency_key, input_json, input_hash, state, dispatch_pid,
+	id, tenant_id, principal_id, action_name, idempotency_key, input_json, input_hash, state, dispatch_pid,
 	command_rendered, exit_code, target_output, verify_output, error_summary,
 	reconciliation_disposition, reconciliation_reason, reconciliation_actor, reconciled_at,
 	retry_count, created_at, updated_at
-) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)
+) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)
 ON CONFLICT (idempotency_key) DO NOTHING`,
-		r.ID, r.ActionName, r.IdempotencyKey, string(inputJSON), r.InputHash, r.State, r.DispatchPID,
+		r.ID, tenantID, r.PrincipalID, r.ActionName, r.IdempotencyKey, string(inputJSON), r.InputHash, r.State, r.DispatchPID,
 		r.CommandRendered, r.ExitCode, r.TargetOutput, r.VerifyOutput, r.ErrorSummary,
 		r.ReconciliationDisposition, r.ReconciliationReason, r.ReconciliationActor, r.ReconciledAt,
 		r.RetryCount, r.CreatedAt, r.UpdatedAt,

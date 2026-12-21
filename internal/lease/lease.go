@@ -53,8 +53,9 @@ type Lease struct {
 	ExpiresAt           string   `json:"expires_at"`
 	BoundWorkload       string   `json:"bound_workload,omitempty"`
 	Caveats             []Caveat `json:"caveats,omitempty"`
-	AllowFineGrainedIFC bool     `json:"allow_fine_grained_ifc,omitempty"`
-	KeyID               string   `json:"key_id"`
+	AllowFineGrainedIFC  bool     `json:"allow_fine_grained_ifc,omitempty"`
+	AuthorityIncarnation uint64   `json:"authority_incarnation,omitempty"`
+	KeyID                string   `json:"key_id"`
 	Signature           string   `json:"signature"`
 }
 
@@ -73,13 +74,14 @@ type leaseRegistry struct {
 // When backed by store.Backend, all lease records, ancestor chains, revocations,
 // and call usage counters are persisted transactionally in SQLite/PostgreSQL.
 type Manager struct {
-	mu       sync.Mutex
-	be       store.Backend
-	rel      store.RelationalStore
-	migrated bool
-	identity *proof.Identity
-	reg      *leaseRegistry
-	now      func() time.Time
+	mu                      sync.Mutex
+	be                      store.Backend
+	rel                     store.RelationalStore
+	migrated                bool
+	identity                *proof.Identity
+	reg                     *leaseRegistry
+	now                     func() time.Time
+	MinAuthorityIncarnation uint64
 }
 
 // NewManager creates an in-memory lease Manager backed by Seigo's Ed25519 signing identity.
@@ -181,6 +183,9 @@ func (m *Manager) sign(l *Lease) error {
 		return errors.New("lease manager requires Ed25519 identity")
 	}
 	l.KeyID = m.identity.KeyID
+	if m.identity.AuthorityIncarnation > 0 && l.AuthorityIncarnation == 0 {
+		l.AuthorityIncarnation = m.identity.AuthorityIncarnation
+	}
 	digest, err := leaseDigest(*l)
 	if err != nil {
 		return err
@@ -489,6 +494,9 @@ func (m *Manager) AuthorizeAndConsumeWithContext(l *Lease, actx AuthContext) err
 	if err := m.VerifySignature(*l); err != nil {
 		return err
 	}
+	if m.MinAuthorityIncarnation > 0 && l.AuthorityIncarnation < m.MinAuthorityIncarnation {
+		return ErrStaleAuthorityIncarnation
+	}
 	if actx.Now.IsZero() {
 		actx.Now = m.now()
 	}
@@ -679,6 +687,9 @@ func leaseDigest(l Lease) ([]byte, error) {
 	}
 	if l.AllowFineGrainedIFC {
 		payload["allow_fine_grained_ifc"] = true
+	}
+	if l.AuthorityIncarnation > 0 {
+		payload["authority_incarnation"] = l.AuthorityIncarnation
 	}
 	canon, err := proof.CanonicalJSON(payload)
 	if err != nil {

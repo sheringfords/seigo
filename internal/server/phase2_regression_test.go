@@ -157,7 +157,7 @@ func TestPhase2AuthRoleSeparationSelfApprovalRedactionAndHTTPBoundaries(t *testi
 		t.Fatalf("H7: expected 403 fail-closed on non-numeric amount, got %d", resp.StatusCode)
 	}
 
-	// H5: Same X-Seigo-Key with different body -> 409 idempotency_conflict!
+	// H5 + Stage 2 T01: Same X-Seigo-Key with different body -> 422 Unprocessable Entity (RFC 9457)!
 	resp = doReq(http.MethodPost, "/proxy/pay/charge?b=2&a=1", "tok-agent-1", `{"amount":100}`, "explicit-k1")
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusCreated {
@@ -165,8 +165,8 @@ func TestPhase2AuthRoleSeparationSelfApprovalRedactionAndHTTPBoundaries(t *testi
 	}
 	resp = doReq(http.MethodPost, "/proxy/pay/charge?a=1&b=2", "tok-agent-1", `{"amount":200}`, "explicit-k1")
 	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusConflict {
-		t.Fatalf("H5: expected 409 idempotency_conflict on body mismatch, got %d", resp.StatusCode)
+	if resp.StatusCode != http.StatusUnprocessableEntity {
+		t.Fatalf("H5: expected 422 idempotency_conflict on body mismatch, got %d", resp.StatusCode)
 	}
 
 	// M4: Oversized body -> 413 Request Entity Too Large; redirect NOT followed!

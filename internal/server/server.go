@@ -68,6 +68,8 @@ type Options struct {
 	Now func() time.Time
 	// NewRunID overrides run ID generation (used by RFC-005 DST for deterministic event hashes).
 	NewRunID func() string
+	// TrustedProxy allows X-Forwarded-Proto/X-Forwarded-Host when deriving canonical DPoP origin.
+	TrustedProxy bool
 }
 
 // Server exposes the headless transparent REST effect proxy (/proxy/<target>/*),
@@ -76,6 +78,7 @@ type Server struct {
 	publicURL     string
 	requireDPoP   bool
 	allowCNOnly   bool
+	trustedProxy  bool
 	dpop          *lease.DPoPVerifier
 	notifyWebhook *notify.Webhook
 	webhookURL    string
@@ -168,6 +171,7 @@ func New(opts Options) *Server {
 		publicURL:     strings.TrimRight(opts.PublicURL, "/"),
 		requireDPoP:   opts.RequireDPoP,
 		allowCNOnly:   opts.AllowCNOnly,
+		trustedProxy:  opts.TrustedProxy,
 		dpop:          lease.NewDPoPVerifier(lease.NewDPoPReplayCache(opts.Store)),
 		notifyWebhook: opts.NotifyWebhook,
 		webhookURL:    opts.WebhookURL,
@@ -243,7 +247,9 @@ func (s *Server) registerRoutes() {
 	}
 
 	// Multi-Step Sagas (DCC) & Surgical Quarantine Airlock APIs.
+	s.mux.HandleFunc("POST /v1/devices/challenge", s.handleDeviceChallenge)
 	s.mux.HandleFunc("POST /v1/devices/bind", s.handleDeviceBind)
+	s.mux.HandleFunc("POST /v1/principals/revoke", s.handlePrincipalRevoke)
 	s.mux.HandleFunc("POST /v1/webhooks/callback", s.handleWebhookCallback)
 	s.mux.HandleFunc("POST /v1/gitfence/acquire", s.handleGitFenceAcquire)
 	s.mux.HandleFunc("POST /v1/gitfence/release", s.handleGitFenceRelease)
@@ -805,12 +811,16 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 		"path":   opPath,
 		"body":   string(canonBody),
 	})
+	tenantID := tenantFromRequest(r)
+	scopedKey := scopedIdempotencyKey(tenantID, opKey)
 	now := s.nowUTC()
 
 	candidate := store.RunRecord{
 		ID:              s.newRunID(),
+		TenantID:        tenantID,
+		PrincipalID:     principal.Principal,
 		ActionName:      actionName,
-		IdempotencyKey:  opKey,
+		IdempotencyKey:  scopedKey,
 		Inputs:          inputs,
 		InputHash:       descriptorHash,
 		State:           engine.StatePending,
@@ -828,16 +838,14 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 	if !created {
 		// C4/H5: Scope idempotent replay to the authenticated principal (never leak another principal's response).
 		if principal.Enforced && principal.Role == RoleAgent && run.Inputs["_seigo_submitter"] != principal.Principal {
-			writeJSON(w, http.StatusForbidden, map[string]any{
-				"error":  "idempotency_key_forbidden",
-				"detail": "idempotency key belongs to another principal",
+			writeProblem(w, http.StatusForbidden, problemTypePrincipalRevoked, "Idempotency Key Forbidden", "idempotency key belongs to another principal", map[string]any{
+				"error": "idempotency_key_forbidden",
 			})
 			return
 		}
 		if run.ActionName != actionName || run.InputHash != descriptorHash {
-			writeJSON(w, http.StatusConflict, map[string]any{
+			writeProblem(w, http.StatusUnprocessableEntity, problemTypeIdempotencyMismatch, "Idempotency Key Payload Mismatch", "idempotency key already used for a different target, path, query, or body", map[string]any{
 				"error":  "idempotency_conflict",
-				"detail": "idempotency key already used for a different target, path, query, or body",
 				"run_id": run.ID,
 			})
 			return
@@ -1223,7 +1231,7 @@ func (s *Server) handleExistingRESTRun(
 		s.dispatchRESTClaimed(w, r.Context(), existing, target, storedMethod, s.upstreamForRun(target, existing, upstreamURL), storedCT, storedBody, isMCP, retryGC)
 
 	default:
-		writeJSON(w, http.StatusConflict, map[string]any{
+		writeProblem(w, http.StatusConflict, problemTypeInFlight, "Operation In Flight", "an identical idempotent operation is already in flight", map[string]any{
 			"error": "operation_in_flight", "run_id": existing.ID, "state": existing.State,
 		})
 	}
@@ -1845,11 +1853,23 @@ func (s *Server) handleHTTPMCPProxy(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	guard.PersistToInputs(inputs, gc.req)
-	inputHash, _ := proof.HashInputs(inputs)
+	canonArgs := string(params.Arguments)
+	if len(params.Arguments) > 0 {
+		if jcs, err := protocol.JCS(params.Arguments); err == nil {
+			canonArgs = string(jcs)
+		}
+	}
+	inputHash, _ := proof.HashInputs(map[string]string{
+		"target":    targetName,
+		"tool":      params.Name,
+		"arguments": canonArgs,
+	})
 	now := s.nowUTC()
 
+	tenantID := tenantFromRequest(r)
+	scopedKey := scopedIdempotencyKey(tenantID, opKey)
 	run, created, err := s.store.CreateRunIfNotExists(r.Context(), store.RunRecord{
-		ID: s.newRunID(), ActionName: actionName, IdempotencyKey: opKey,
+		ID: s.newRunID(), TenantID: tenantID, PrincipalID: principal.Principal, ActionName: actionName, IdempotencyKey: scopedKey,
 		Inputs: inputs, InputHash: inputHash, State: engine.StatePending,
 		CommandRendered: "mcp-http " + params.Name, CreatedAt: now, UpdatedAt: now,
 	})
@@ -1859,9 +1879,15 @@ func (s *Server) handleHTTPMCPProxy(w http.ResponseWriter, r *http.Request) {
 	}
 	if !created {
 		if principal.Enforced && principal.Role == RoleAgent && run.Inputs["_seigo_submitter"] != principal.Principal {
-			writeJSON(w, http.StatusForbidden, map[string]any{
-				"error":  "idempotency_key_forbidden",
-				"detail": "idempotency key belongs to another principal",
+			writeProblem(w, http.StatusForbidden, problemTypePrincipalRevoked, "Idempotency Key Forbidden", "idempotency key belongs to another principal", map[string]any{
+				"error": "idempotency_key_forbidden",
+			})
+			return
+		}
+		if run.ActionName != actionName || run.InputHash != inputHash {
+			writeProblem(w, http.StatusUnprocessableEntity, problemTypeIdempotencyMismatch, "Idempotency Key Payload Mismatch", "idempotency key already used for a different MCP tool or arguments", map[string]any{
+				"error":  "idempotency_conflict",
+				"run_id": run.ID,
 			})
 			return
 		}
