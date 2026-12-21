@@ -133,6 +133,7 @@ type ReconcileRequest struct {
 
 // New constructs an Engine.
 func New(cfg *config.Config, st store.Backend, id *proof.Identity, workDir string) *Engine {
+	cfg.RegisterBrokerEnv()
 	return &Engine{
 		Config:   cfg,
 		Store:    st,
@@ -1455,7 +1456,8 @@ func runShellCommand(parentCtx context.Context, workDir, command string, extraEn
 	if workDir != "" {
 		cmd.Dir = workDir
 	}
-	cmd.Env = append(os.Environ(), extraEnv...)
+	// T11: never hand broker-held or control-plane secrets to a shell.
+	cmd.Env = config.ChildEnviron(extraEnv...)
 	// Put child in its own process group so timeouts terminate subshells cleanly.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 

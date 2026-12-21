@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/sheringfords/seigo/internal/broker"
 	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/policy"
 	"github.com/sheringfords/seigo/internal/proof"
@@ -155,6 +156,11 @@ func resolveSafeUpstreamURL(baseRaw, remainderPath, rawQuery string) (fullURL st
 	}
 	if strings.Contains(remainderPath, "{{") || strings.Contains(remainderPath, "}}") {
 		return "", "", "", errors.New("caller path may not contain template delimiters")
+	}
+	// T11: reject encodings a target could resolve differently (backslash,
+	// double encoding, "..;", lookalike separators) before any admission.
+	if err := broker.AmbiguousPath(remainderPath); err != nil {
+		return "", "", "", fmt.Errorf("ambiguous path rejected: %w", err)
 	}
 	// Clean the relative path and ensure no leading ".." escapes the base path.
 	cleaned := path.Clean("/" + remainderPath)

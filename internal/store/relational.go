@@ -39,6 +39,9 @@ type MemoryEntryRow struct {
 	Grounded        bool
 	Partition       string
 	Evictable       bool
+	// MetaJSON (migration v7) holds retrieval metadata: tenant, readers,
+	// origin, derived-from references and memory class (T12).
+	MetaJSON string
 }
 
 // MemoryFenceRow represents an epoch or transaction rollback fence.

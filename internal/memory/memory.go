@@ -56,6 +56,15 @@ type Entry struct {
 	EventHash   string       `json:"event_hash,omitempty"`
 	Sequence    uint64       `json:"sequence"`
 	Quarantined bool         `json:"quarantined"`
+	// Retrieval metadata (T12). Tenant and Readers are hard retrieval
+	// predicates; Origins (computed at write) caps one influence domain's
+	// share of a context, including summaries derived from it.
+	Tenant      string      `json:"tenant,omitempty"`
+	Readers     []string    `json:"readers,omitempty"`
+	Origin      string      `json:"origin,omitempty"`
+	DerivedFrom []string    `json:"derived_from,omitempty"`
+	Class       MemoryClass `json:"class,omitempty"`
+	Origins     []string    `json:"origins,omitempty"`
 }
 
 type Options struct {
@@ -204,6 +213,7 @@ func entryToRow(e Entry, nowUTC string) store.MemoryEntryRow {
 		Grounded:        grounded(e),
 		Partition:       partition(e),
 		Evictable:       evictable(e),
+		MetaJSON:        encodeMeta(e),
 	}
 }
 
@@ -214,7 +224,7 @@ func rowToEntry(r store.MemoryEntryRow) (Entry, error) {
 			return Entry{}, err
 		}
 	}
-	return Entry{
+	e := Entry{
 		ID:          r.ID,
 		Content:     r.Content,
 		Provenance:  r.Provenance,
@@ -229,7 +239,11 @@ func rowToEntry(r store.MemoryEntryRow) (Entry, error) {
 		EventHash:   r.EventHash,
 		Sequence:    r.Sequence,
 		Quarantined: r.Quarantined,
-	}, nil
+	}
+	if err := decodeMeta(r.MetaJSON, &e); err != nil {
+		return Entry{}, err
+	}
+	return e, nil
 }
 
 func decode(raw []byte) (state, error) {
@@ -386,6 +400,9 @@ func (m *Store) Write(ctx context.Context, e Entry) (Entry, error) {
 		}
 	}
 	if err := m.verify(ctx, e); err != nil {
+		return Entry{}, err
+	}
+	if err := m.prepareMeta(ctx, &e); err != nil {
 		return Entry{}, err
 	}
 	if e.ID == "" {

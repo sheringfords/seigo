@@ -194,6 +194,10 @@ CREATE INDEX IF NOT EXISTS idx_events_run_seq ON events(run_id, seq ASC);
 			version: 6,
 			stmts:   Stage2SQLiteMigrationsSQL(),
 		},
+		{
+			version: 7,
+			stmts:   []string{`ALTER TABLE memory_entries ADD COLUMN meta_json TEXT NOT NULL DEFAULT ''`},
+		},
 	}
 	for _, m := range migrations {
 		var exists int
@@ -1078,7 +1082,7 @@ SELECT id, action_name, idempotency_key, input_json, input_hash, state, dispatch
        dispatch_owner, dispatch_generation, lease_expires_at,
        command_rendered, exit_code, target_output, verify_output, error_summary,
        reconciliation_disposition, reconciliation_reason, reconciliation_actor, reconciled_at,
-       retry_count, created_at, updated_at
+       retry_count, created_at, updated_at, tenant_id, principal_id
 FROM runs`
 
 type rowScanner interface {
@@ -1094,7 +1098,7 @@ func scanRun(row rowScanner) (*RunRecord, error) {
 		&r.DispatchOwner, &r.DispatchGeneration, &r.LeaseExpiresAt,
 		&r.CommandRendered, &exitCode, &r.TargetOutput, &r.VerifyOutput, &r.ErrorSummary,
 		&r.ReconciliationDisposition, &r.ReconciliationReason, &r.ReconciliationActor, &r.ReconciledAt,
-		&r.RetryCount, &r.CreatedAt, &r.UpdatedAt,
+		&r.RetryCount, &r.CreatedAt, &r.UpdatedAt, &r.TenantID, &r.PrincipalID,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound

@@ -119,6 +119,7 @@ func OpenPostgres(ctx context.Context, dsn string) (*PostgresStore, error) {
 		{version: 4, stmts: []string{`SELECT 1`}},
 		{version: 5, stmts: RelationalMigrationsSQL()},
 		{version: 6, stmts: Stage2PostgresMigrationsSQL()},
+		{version: 7, stmts: []string{`ALTER TABLE memory_entries ADD COLUMN IF NOT EXISTS meta_json TEXT NOT NULL DEFAULT ''`}},
 	}
 	for _, m := range pgMigrations {
 		for _, stmt := range m.stmts {
@@ -434,7 +435,7 @@ SELECT id, action_name, idempotency_key, input_json, input_hash, state, dispatch
        dispatch_owner, dispatch_generation, lease_expires_at,
        command_rendered, exit_code, target_output, verify_output, error_summary,
        reconciliation_disposition, reconciliation_reason, reconciliation_actor, reconciled_at,
-       retry_count, created_at, updated_at
+       retry_count, created_at, updated_at, tenant_id, principal_id
 FROM runs`
 
 func scanPGRun(row pgx.Row) (*RunRecord, error) {
@@ -446,7 +447,7 @@ func scanPGRun(row pgx.Row) (*RunRecord, error) {
 		&r.DispatchOwner, &r.DispatchGeneration, &r.LeaseExpiresAt,
 		&r.CommandRendered, &exitCode, &r.TargetOutput, &r.VerifyOutput, &r.ErrorSummary,
 		&r.ReconciliationDisposition, &r.ReconciliationReason, &r.ReconciliationActor, &r.ReconciledAt,
-		&r.RetryCount, &r.CreatedAt, &r.UpdatedAt,
+		&r.RetryCount, &r.CreatedAt, &r.UpdatedAt, &r.TenantID, &r.PrincipalID,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound

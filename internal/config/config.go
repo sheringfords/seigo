@@ -294,6 +294,7 @@ func Load(path string) (*Config, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, fmt.Errorf("invalid config %s: %w", path, err)
 	}
+	cfg.RegisterBrokerEnv()
 	return &cfg, nil
 }
 

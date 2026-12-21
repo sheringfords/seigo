@@ -21,6 +21,10 @@ const (
 	problemTypeDPoPRequired         = "https://seigo.dev/problems/dpop-required"
 )
 
+// problemTypeBusinessIntentReplanned (T12): business intent already admitted
+// under another operation key.
+const problemTypeBusinessIntentReplanned = "https://seigo.dev/problems/business-intent-replanned"
+
 // writeProblem writes an RFC 9457 Problem Details response
 // (Content-Type: application/problem+json) while optionally merging
 // caller-supplied extension members.
@@ -172,5 +176,7 @@ func (s *Server) handlePrincipalRevoke(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "failed to revoke principal"})
 		return
 	}
+	// T13: revocation purges every cached observation for the principal.
+	s.speculation.InvalidatePrincipal(principal)
 	writeJSON(w, http.StatusOK, map[string]any{"revoked": true, "principal": principal, "reason": reason})
 }

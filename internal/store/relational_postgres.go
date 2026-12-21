@@ -138,12 +138,12 @@ func (p *PostgresStore) InsertMemoryEntry(ctx context.Context, row MemoryEntryRo
 			id, principal, session_id, branch_id, epoch, tx_id,
 			entry_kind, provenance, content, taint_labels_json,
 			run_id, event_hash, sequence, quarantined, expires_at,
-			created_at, grounded, partition_key, evictable
-		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)`,
+			created_at, grounded, partition_key, evictable, meta_json
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)`,
 		row.ID, row.Principal, row.SessionID, row.BranchID, row.Epoch, row.TxID,
 		row.EntryKind, row.Provenance, row.Content, row.TaintLabelsJSON,
 		row.RunID, row.EventHash, seq, boolInt(row.Quarantined), row.ExpiresAt,
-		createdAt, boolInt(row.Grounded), row.Partition, boolInt(row.Evictable),
+		createdAt, boolInt(row.Grounded), row.Partition, boolInt(row.Evictable), row.MetaJSON,
 	); err != nil {
 		return 0, err
 	}
@@ -158,7 +158,7 @@ func (p *PostgresStore) QueryMemoryEntries(ctx context.Context, principal string
 		SELECT id, principal, session_id, branch_id, epoch, tx_id,
 		       entry_kind, provenance, content, taint_labels_json,
 		       run_id, event_hash, sequence, quarantined, expires_at,
-		       created_at, grounded, partition_key, evictable
+		       created_at, grounded, partition_key, evictable, meta_json
 		FROM memory_entries
 		WHERE principal = $1`
 	if !includeQuarantined {
@@ -178,7 +178,7 @@ func (p *PostgresStore) QueryMemoryEntries(ctx context.Context, principal string
 			&r.ID, &r.Principal, &r.SessionID, &r.BranchID, &r.Epoch, &r.TxID,
 			&r.EntryKind, &r.Provenance, &r.Content, &r.TaintLabelsJSON,
 			&r.RunID, &r.EventHash, &r.Sequence, &q, &r.ExpiresAt,
-			&r.CreatedAt, &g, &r.Partition, &ev,
+			&r.CreatedAt, &g, &r.Partition, &ev, &r.MetaJSON,
 		); err != nil {
 			return nil, err
 		}
