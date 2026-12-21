@@ -522,16 +522,27 @@ func validateReconcileConfig(actionName string, rc *ReconcileConfig) error {
 				return fmt.Errorf("action %q deployment_id or revision_id must reference this run", actionName)
 			}
 		} else {
-			if rc.ExpectedETag == "" && rc.ContentLength == nil && len(rc.Metadata) == 0 {
-				return fmt.Errorf("action %q object reconciliation requires a state constraint", actionName)
-			}
 			if rc.ContentLength != nil && *rc.ContentLength < 0 {
 				return fmt.Errorf("action %q content_length must be nonnegative", actionName)
 			}
-			for k := range rc.Metadata {
+			runBound := false
+			for _, field := range reconcileStateField.FindAllStringSubmatch(rc.ExpectedETag, -1) {
+				if field[1] != "action" {
+					runBound = true
+				}
+			}
+			for k, v := range rc.Metadata {
 				if !reconcileMetadataKey.MatchString(k) {
 					return fmt.Errorf("action %q invalid object metadata key", actionName)
 				}
+				for _, field := range reconcileStateField.FindAllStringSubmatch(v, -1) {
+					if field[1] != "action" {
+						runBound = true
+					}
+				}
+			}
+			if !runBound {
+				return fmt.Errorf("action %q object reconciliation requires a run-bound expected_etag or metadata constraint", actionName)
 			}
 		}
 	case "cmd":
