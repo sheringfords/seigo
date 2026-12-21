@@ -271,6 +271,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /v1/runs", s.handleListRuns)
 	s.mux.HandleFunc("GET /v1/runs/{id}", s.handleGetRun)
 	s.mux.HandleFunc("POST /v1/runs/{id}/approve", s.handleApproveRun)
+	s.mux.HandleFunc("POST /v1/runs/{id}/approval-token", s.handleApprovalToken)
 	s.mux.HandleFunc("POST /v1/runs/{id}/reconcile", s.handleReconcileRun)
 	s.mux.HandleFunc("POST /v1/runs/{id}/probe", s.handleProbeRun)
 	s.mux.HandleFunc("GET /v1/runs/{id}/proof", s.handleProofRun)
@@ -355,7 +356,8 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleListRuns(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.requireRole(w, r, RoleOperator); !ok {
+	principal, ok := s.requireRole(w, r, RoleOperator)
+	if !ok {
 		return
 	}
 	runs, err := s.store.ListRuns(r.Context(), 100)
@@ -363,9 +365,13 @@ func (s *Server) handleListRuns(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
 	}
-	redacted := make([]store.RunRecord, len(runs))
-	for i, run := range runs {
-		redacted[i] = redactRunRecord(run)
+	// Tenant-scoped: only runs of the operator's bound tenant, unless it is
+	// a global operator.
+	redacted := make([]store.RunRecord, 0, len(runs))
+	for _, run := range runs {
+		if s.canAccessRun(principal, run) {
+			redacted = append(redacted, redactRunRecord(run))
+		}
 	}
 	cs := s.circuitStatus(r.Context())
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -389,6 +395,10 @@ func (s *Server) handleGetRun(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	if !s.canAccessRun(principal, *run) {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "run not found"})
 		return
 	}
 	if principal.Enforced && principal.Role == RoleAgent && run.Inputs["_seigo_submitter"] != principal.Principal {
@@ -422,7 +432,8 @@ func (s *Server) handleApproveRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Actor string `json:"actor"`
+		Actor         string `json:"actor"`
+		ApprovalToken string `json:"approval_token"`
 	}
 	if len(bytes.TrimSpace(body)) > 0 {
 		if err := json.Unmarshal(body, &req); err != nil {
@@ -439,10 +450,14 @@ func (s *Server) handleApproveRun(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	s.approveRun(w, r, id, principal, actor)
+	s.approveRun(w, r, id, principal, actor, req.ApprovalToken)
 }
 
-func (s *Server) approveRun(w http.ResponseWriter, r *http.Request, id string, principal authPrincipal, actor string) {
+// approveRun approves one AWAITING_APPROVAL run. token is an optional
+// signed approval token (see approval_token.go); without one a token is
+// minted for actor and consumed here, so every approval is bound to
+// (run, input hash, authority incarnation, approver) and used once.
+func (s *Server) approveRun(w http.ResponseWriter, r *http.Request, id string, principal authPrincipal, actor, token string) {
 	run, err := s.engine.GetRun(r.Context(), id)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
@@ -450,6 +465,10 @@ func (s *Server) approveRun(w http.ResponseWriter, r *http.Request, id string, p
 			return
 		}
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	if !s.canAccessRun(principal, *run) {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "run not found"})
 		return
 	}
 	if run.State != engine.StateAwaitingApproval {
@@ -468,6 +487,14 @@ func (s *Server) approveRun(w http.ResponseWriter, r *http.Request, id string, p
 		writeJSON(w, http.StatusConflict, map[string]any{"error": "run_metadata_rejected: run carries proxy routing metadata but was not created by the proxy", "run_id": run.ID})
 		return
 	}
+	if !isProxy && !s.allowShell {
+		// Refuse before a token is consumed.
+		s.refuseShellAction(w, run)
+		return
+	}
+	if !s.redeemApprovalToken(w, r, *run, actor, token) {
+		return
+	}
 	if isProxy {
 		res, status, dispatchErr := s.dispatchApprovedProxyRun(r.Context(), *run, targetName, actor)
 		if dispatchErr != nil {
@@ -484,11 +511,8 @@ func (s *Server) approveRun(w http.ResponseWriter, r *http.Request, id string, p
 		return
 	}
 
-	// Otherwise it's a configured CLI shell Action, which executes on this host.
-	if !s.allowShell {
-		s.refuseShellAction(w, run)
-		return
-	}
+	// Otherwise it's a configured CLI shell Action, which executes on this
+	// host (refused above unless --allow-shell-actions).
 	// Strip internal _guard_* / _seigo_* keys
 	// before calling engine.Run so the recomputed InputHash matches the original submission (H-5).
 	cleanInputs := make(map[string]string, len(run.Inputs))
@@ -540,6 +564,9 @@ func (s *Server) handleReconcileRun(w http.ResponseWriter, r *http.Request) {
 	if !principal.Enforced {
 		actor = req.Actor
 	}
+	if _, ok := s.loadVisibleRun(w, r, principal, id); !ok {
+		return
+	}
 	run, err := s.engine.Reconcile(r.Context(), engine.ReconcileRequest{
 		RunID:       id,
 		Disposition: req.Disposition,
@@ -554,10 +581,14 @@ func (s *Server) handleReconcileRun(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleProbeRun(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.requireRole(w, r, RoleOperator); !ok {
+	principal, ok := s.requireRole(w, r, RoleOperator)
+	if !ok {
 		return
 	}
 	id := r.PathValue("id")
+	if _, ok := s.loadVisibleRun(w, r, principal, id); !ok {
+		return
+	}
 	run, err := s.engine.GetRun(r.Context(), id)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
@@ -604,17 +635,12 @@ func (s *Server) handleProofRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.PathValue("id")
-	if principal.Enforced && principal.Role == RoleAgent {
-		run, rErr := s.store.GetRunByID(r.Context(), id)
-		if rErr != nil {
-			if errors.Is(rErr, store.ErrNotFound) {
-				writeJSON(w, http.StatusNotFound, map[string]any{"error": "run not found"})
-				return
-			}
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": rErr.Error()})
+	if principal.Enforced {
+		run, ok := s.loadVisibleRun(w, r, principal, id)
+		if !ok {
 			return
 		}
-		if run.Inputs["_seigo_submitter"] != principal.Principal {
+		if principal.Role == RoleAgent && run.Inputs["_seigo_submitter"] != principal.Principal {
 			writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden: agents may only view proofs for their own runs"})
 			return
 		}
@@ -652,8 +678,21 @@ func (s *Server) handleProofRun(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleEventsSSE(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.requireRole(w, r, RoleOperator); !ok {
+	principal, ok := s.requireRole(w, r, RoleOperator)
+	if !ok {
 		return
+	}
+	// Tenant-scoped stream: events of runs the operator may not access are
+	// skipped (visibility is cached per run for the life of the stream).
+	visible := map[string]bool{}
+	canSee := func(runID string) bool {
+		if v, ok := visible[runID]; ok {
+			return v
+		}
+		run, err := s.store.GetRunByID(r.Context(), runID)
+		v := err == nil && s.canAccessRun(principal, *run)
+		visible[runID] = v
+		return v
 	}
 	flusher, ok := w.(http.Flusher)
 	if !ok {
@@ -687,6 +726,9 @@ func (s *Server) handleEventsSSE(w http.ResponseWriter, r *http.Request) {
 			}
 			for _, se := range events {
 				cursor = se.ID
+				if !canSee(se.Event.RunID) {
+					continue
+				}
 				se.Event.ActionName = proof.RedactTextSecrets(se.Event.ActionName)
 				se.Event.Summary = proof.RedactTextSecrets(se.Event.Summary)
 				if len(se.Event.Details) > 0 {

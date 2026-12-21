@@ -1074,6 +1074,12 @@ func cmdServe(args []string) int {
 			authCfg.PrincipalTenants[strings.TrimSpace(principal)] = strings.TrimSpace(tenant)
 		}
 	}
+	authCfg.GlobalOperators = map[string]bool{}
+	for _, principal := range cfg.GlobalOperators {
+		if p := strings.TrimSpace(principal); p != "" {
+			authCfg.GlobalOperators[p] = true
+		}
+	}
 	authCfg.MTLS = tlsEnabled
 	authCfg.MTLSOperators = map[string]bool{}
 	for _, workload := range splitCSV(*mtlsOperators) {
