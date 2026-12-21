@@ -483,8 +483,17 @@ func (p *Proxy) Serve(ctx context.Context, clientIn io.Reader, clientOut io.Writ
 			continue
 		}
 
-		// Notifications (no ID) pass straight through to downstream.
+		// Notifications (no ID) pass straight through to downstream, except a
+		// tools/call: it would reach the tool without admission or a durable
+		// record, so it is refused and never forwarded.
 		if len(req.ID) == 0 || string(req.ID) == "null" {
+			if req.Method == "tools/call" {
+				_ = writeClientJSON(rpcMessage{
+					JSONRPC: "2.0",
+					Error:   &rpcError{Code: -32600, Message: "invalid request: tools/call must carry an id"},
+				})
+				continue
+			}
 			_ = sendDownstream(rawLine)
 			continue
 		}
