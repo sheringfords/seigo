@@ -1,7 +1,11 @@
 package reconcile
 
 import (
+	"bytes"
+	"crypto/ed25519"
+	"encoding/base64"
 	"fmt"
+	"os"
 	"strings"
 
 	"github.com/sheringfords/seigo/internal/config"
@@ -10,6 +14,9 @@ import (
 // FromConfig constructs a concrete reconciliation Driver from YAML configuration.
 // The driver only ever sees the inputs named in probe_inputs (Round 5 B1-C2).
 func FromConfig(rc *config.ReconcileConfig) (Driver, error) {
+	if err := rc.Validate(); err != nil {
+		return nil, err
+	}
 	d, err := fromConfig(rc)
 	if err != nil || d == nil {
 		return d, err
@@ -72,6 +79,16 @@ func fromConfig(rc *config.ReconcileConfig) (Driver, error) {
 			Match:    rc.Match,
 			Timeout:  timeout,
 		}, nil
+	case "git":
+		key, err := base64.StdEncoding.Strict().DecodeString(os.Getenv(rc.SigningKeyEnv))
+		if err != nil || len(key) != ed25519.PrivateKeySize || !bytes.Equal(ed25519.NewKeyFromSeed(key[:ed25519.SeedSize]), key) {
+			return nil, fmt.Errorf("git signing_key_env must contain a base64 Ed25519 private key")
+		}
+		return &GitDriver{Repository: rc.Repository, BaseRef: rc.BaseRef, BaseSHA: rc.BaseSHA, Branch: rc.Branch, Command: rc.VerifyCommand, SigningKey: ed25519.PrivateKey(key), Timeout: timeout}, nil
+	case "deploy":
+		return &DeployDriver{URL: rc.URL, Headers: rc.Headers, Provider: rc.Provider, DeploymentID: rc.DeploymentID, RevisionID: rc.RevisionID, IDField: rc.IDField, RevisionField: rc.RevisionField, ReadyField: rc.ReadyField, ReadyValue: rc.ReadyValue, Timeout: timeout}, nil
+	case "object":
+		return &ObjectDriver{URL: rc.URL, Headers: rc.Headers, ExpectedETag: rc.ExpectedETag, ContentLength: rc.ContentLength, Metadata: rc.Metadata, Timeout: timeout}, nil
 	case "cmd":
 		return &CmdDriver{
 			Command:        rc.ProbeCmd,

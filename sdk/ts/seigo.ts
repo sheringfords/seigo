@@ -139,3 +139,6 @@ export function seigoGuard<TArgs extends unknown[]>(
     return client.proxyPost(target, path, payload);
   };
 }
+
+export {canonical_key, downstream_idempotency_key, encode_fence_token,
+  parse_fence_token, jcs, strict_loads, verify_receipt} from "./src/protocol.mjs";

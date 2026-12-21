@@ -26,6 +26,10 @@ const (
 var validActionName = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{1,63}$`)
 
 var validProbeInput = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_]{0,63}$`)
+var reconcileGitOID = regexp.MustCompile(`^(?:[0-9a-f]{40}|[0-9a-f]{64})$`)
+var reconcileEnvName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+var reconcileStateField = regexp.MustCompile(`\{\{\s*\.([A-Za-z_][A-Za-z0-9_]*)\s*\}\}`)
+var reconcileMetadataKey = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]*$`)
 
 // GuardPolicy configures mandatory v0.6 swarm execution guards (fail-closed when enabled).
 type GuardPolicy struct {
@@ -92,11 +96,11 @@ type PolicyConfig struct {
 // seigo serve and injected only after all RFC-001/002/003 gates pass.
 type SecretRef struct {
 	Name         string `yaml:"name" json:"name"`
-	Provider     string `yaml:"provider" json:"provider"`                       // "env", "file", "vault"
-	Ref          string `yaml:"ref" json:"ref"`                                 // env var name, file path, or vault path#field
-	Header       string `yaml:"header,omitempty" json:"header,omitempty"`       // outbound header name (e.g. Authorization)
-	Format       string `yaml:"format,omitempty" json:"format,omitempty"`       // e.g. "Bearer {{secret}}" (defaults to "{{secret}}")
-	URLVar       string `yaml:"url_var,omitempty" json:"url_var,omitempty"`     // optional {{secret.<url_var>}} placeholder in URL (B1-M5)
+	Provider     string `yaml:"provider" json:"provider"`                   // "env", "file", "vault"
+	Ref          string `yaml:"ref" json:"ref"`                             // env var name, file path, or vault path#field
+	Header       string `yaml:"header,omitempty" json:"header,omitempty"`   // outbound header name (e.g. Authorization)
+	Format       string `yaml:"format,omitempty" json:"format,omitempty"`   // e.g. "Bearer {{secret}}" (defaults to "{{secret}}")
+	URLVar       string `yaml:"url_var,omitempty" json:"url_var,omitempty"` // optional {{secret.<url_var>}} placeholder in URL (B1-M5)
 	InjectOnRead bool   `yaml:"inject_on_read,omitempty" json:"inject_on_read,omitempty"`
 }
 
@@ -158,12 +162,12 @@ type Action struct {
 
 // ReconcileConfig configures an authoritative read-only target reconciliation driver.
 type ReconcileConfig struct {
-	Driver           string            `yaml:"driver"` // "http", "sql", "cmd", "postgres", "stripe", "github"
-	Timeout          string            `yaml:"timeout,omitempty"`
+	Driver  string `yaml:"driver"` // http, sql, cmd, postgres, stripe, github, git, deploy, object
+	Timeout string `yaml:"timeout,omitempty"`
 	// ProbeInputs is the explicit allowlist of run inputs a probe template may
 	// reference ({{.name}}). run_id, idempotency_key and action are always
 	// available; every other input is invisible to the probe (Round 5 B1-C2).
-	ProbeInputs []string `yaml:"probe_inputs,omitempty"`
+	ProbeInputs      []string          `yaml:"probe_inputs,omitempty"`
 	URL              string            `yaml:"url,omitempty"`
 	Headers          map[string]string `yaml:"headers,omitempty"`
 	SecretRefs       []SecretRef       `yaml:"secret_refs,omitempty"`
@@ -185,11 +189,29 @@ type ReconcileConfig struct {
 	Resource    string `yaml:"resource,omitempty"` // "refunds", "charges", "payment_intents"
 	MetadataKey string `yaml:"metadata_key,omitempty"`
 	// GitHub driver fields
-	Repo     string `yaml:"repo,omitempty"`  // "owner/repo"
+	Repo     string `yaml:"repo,omitempty"` // "owner/repo"
 	Token    string `yaml:"token,omitempty"`
 	TokenEnv string `yaml:"token_env,omitempty"`
 	Kind     string `yaml:"kind,omitempty"`  // "release", "tag", "pr", "comment"
 	Match    string `yaml:"match,omitempty"` // tag name, PR head/title, or comment marker
+	// Local Git preflight. Signing material is read from an operator-owned env var.
+	Repository    string   `yaml:"repository,omitempty"`
+	BaseRef       string   `yaml:"base_ref,omitempty"`
+	BaseSHA       string   `yaml:"base_sha,omitempty"`
+	Branch        string   `yaml:"branch,omitempty"`
+	VerifyCommand []string `yaml:"verify_command,omitempty"`
+	SigningKeyEnv string   `yaml:"signing_key_env,omitempty"`
+	// Deployment and object authoritative read probes.
+	Provider      string            `yaml:"provider,omitempty"`
+	DeploymentID  string            `yaml:"deployment_id,omitempty"`
+	RevisionID    string            `yaml:"revision_id,omitempty"`
+	IDField       string            `yaml:"id_field,omitempty"`
+	RevisionField string            `yaml:"revision_field,omitempty"`
+	ReadyField    string            `yaml:"ready_field,omitempty"`
+	ReadyValue    any               `yaml:"ready_value,omitempty"`
+	ExpectedETag  string            `yaml:"expected_etag,omitempty"`
+	ContentLength *int64            `yaml:"content_length,omitempty"`
+	Metadata      map[string]string `yaml:"metadata,omitempty"`
 }
 
 // TimeoutDuration parses the reconcile probe timeout, defaulting to 10s.
@@ -469,6 +491,49 @@ func validateReconcileConfig(actionName string, rc *ReconcileConfig) error {
 		if strings.TrimSpace(rc.Repo) == "" {
 			return fmt.Errorf("action %q reconcile.repo is required for github driver", actionName)
 		}
+	case "git":
+		if strings.TrimSpace(rc.Repository) == "" || strings.TrimSpace(rc.Branch) == "" || !reconcileGitOID.MatchString(rc.BaseSHA) || !reconcileEnvName.MatchString(rc.SigningKeyEnv) {
+			return fmt.Errorf("action %q git reconciliation requires repository, branch, full base_sha and signing_key_env", actionName)
+		}
+		if len(rc.VerifyCommand) > 0 && strings.TrimSpace(rc.VerifyCommand[0]) == "" {
+			return fmt.Errorf("action %q git verify_command executable is empty", actionName)
+		}
+	case "deploy", "object":
+		u, err := url.Parse(rc.URL)
+		if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.Fragment != "" {
+			return fmt.Errorf("action %q reconciliation requires an HTTP(S) URL without credentials or fragment", actionName)
+		}
+		if len(rc.SecretRefs) != 0 {
+			return fmt.Errorf("action %q state probes do not support secret_refs", actionName)
+		}
+		if strings.EqualFold(strings.TrimSpace(rc.Driver), "deploy") {
+			switch rc.Provider {
+			case "", "http", "k8s", "vercel", "fly":
+			default:
+				return fmt.Errorf("action %q unsupported deployment provider", actionName)
+			}
+			runBound := false
+			for _, field := range reconcileStateField.FindAllStringSubmatch(rc.DeploymentID+rc.RevisionID, -1) {
+				if field[1] != "action" {
+					runBound = true
+				}
+			}
+			if !runBound {
+				return fmt.Errorf("action %q deployment_id or revision_id must reference this run", actionName)
+			}
+		} else {
+			if rc.ExpectedETag == "" && rc.ContentLength == nil && len(rc.Metadata) == 0 {
+				return fmt.Errorf("action %q object reconciliation requires a state constraint", actionName)
+			}
+			if rc.ContentLength != nil && *rc.ContentLength < 0 {
+				return fmt.Errorf("action %q content_length must be nonnegative", actionName)
+			}
+			for k := range rc.Metadata {
+				if !reconcileMetadataKey.MatchString(k) {
+					return fmt.Errorf("action %q invalid object metadata key", actionName)
+				}
+			}
+		}
 	case "cmd":
 		if strings.TrimSpace(rc.ProbeCmd) == "" {
 			return fmt.Errorf("action %q reconcile.probe_cmd is required for cmd driver", actionName)
@@ -477,7 +542,7 @@ func validateReconcileConfig(actionName string, rc *ReconcileConfig) error {
 			return fmt.Errorf("action %q reconcile.probe_cmd: %w", actionName, err)
 		}
 	default:
-		return fmt.Errorf("action %q: unsupported reconcile.driver %q (expected http, sql, postgres, stripe, github, or cmd)", actionName, rc.Driver)
+		return fmt.Errorf("action %q: unsupported reconcile.driver %q (expected http, sql, postgres, stripe, github, cmd, git, deploy, or object)", actionName, rc.Driver)
 	}
 	return nil
 }
@@ -648,4 +713,12 @@ func WriteStarter(dir string) (bool, error) {
 		return false, fmt.Errorf("write %s: %w", path, err)
 	}
 	return true, nil
+}
+
+// Validate checks a standalone reconciliation configuration before construction.
+func (r *ReconcileConfig) Validate() error {
+	if r == nil {
+		return nil
+	}
+	return validateReconcileConfig("reconcile", r)
 }

@@ -7,7 +7,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"reflect"
 	"regexp"
 	"strconv"
 	"strings"
@@ -41,6 +40,7 @@ func (*DeployDriver) Name() string { return "deploy" }
 type ObjectDriver struct {
 	URL           string
 	Headers       map[string]string
+	ExpectedETag  string // preferred; ETag is retained for source compatibility
 	ETag          string
 	ContentLength *int64
 	Metadata      map[string]string
@@ -116,7 +116,21 @@ func (d *DeployDriver) Probe(ctx context.Context, req ProbeRequest) (res ProbeRe
 	start := time.Now()
 	res = ProbeResult{Driver: d.Name(), Verdict: VerdictInconclusive, Reason: "deployment not independently confirmed"}
 	defer func() { res.DurationMS = time.Since(start).Milliseconds() }()
-	if d.DeploymentID == "" && d.RevisionID == "" {
+	// A static identity can describe an earlier successful rollout. At least
+	// one identity must be bound to this run, rather than merely its URL.
+	if !simpleStateTemplate(d.DeploymentID) && !simpleStateTemplate(d.RevisionID) {
+		res.Reason = "run-bound deployment or revision identity required"
+		return
+	}
+	deploymentID, err := renderStateValue(d.DeploymentID, req)
+	if err != nil {
+		return
+	}
+	revisionID, err := renderStateValue(d.RevisionID, req)
+	if err != nil {
+		return
+	}
+	if deploymentID == "" && revisionID == "" {
 		res.Reason = "deployment or revision identity required"
 		return
 	}
@@ -196,15 +210,15 @@ func (d *DeployDriver) Probe(ctx context.Context, req ProbeRequest) (res ProbeRe
 	if decoder.Decode(&root) != nil {
 		return
 	}
-	if d.DeploymentID != "" {
+	if deploymentID != "" {
 		v, ok := stateField(root, idField)
-		if !ok || jsonID(v) != d.DeploymentID {
+		if !ok || jsonID(v) != deploymentID {
 			return
 		}
 	}
-	if d.RevisionID != "" {
+	if revisionID != "" {
 		v, ok := stateField(root, revisionField)
-		if !ok || jsonID(v) != d.RevisionID {
+		if !ok || jsonID(v) != revisionID {
 			return
 		}
 	}
@@ -220,7 +234,9 @@ func (d *DeployDriver) Probe(ctx context.Context, req ProbeRequest) (res ProbeRe
 		}
 	} else {
 		v, ok := stateField(root, readyField)
-		if !ok || !reflect.DeepEqual(v, readyValue) {
+		actual, actualErr := protocol.JCSValue(v)
+		expected, expectedErr := protocol.JCSValue(readyValue)
+		if !ok || actualErr != nil || expectedErr != nil || string(actual) != string(expected) {
 			return
 		}
 	}
@@ -233,7 +249,24 @@ func (d *ObjectDriver) Probe(ctx context.Context, req ProbeRequest) (res ProbeRe
 	start := time.Now()
 	res = ProbeResult{Driver: d.Name(), Verdict: VerdictInconclusive, Reason: "object state not independently confirmed"}
 	defer func() { res.DurationMS = time.Since(start).Milliseconds() }()
-	if d.ETag == "" && d.ContentLength == nil && len(d.Metadata) == 0 {
+	expectedETag := d.ExpectedETag
+	if expectedETag == "" {
+		expectedETag = d.ETag
+	} else if d.ETag != "" && d.ETag != expectedETag {
+		return
+	}
+	expectedETag, err := renderStateValue(expectedETag, req)
+	if err != nil {
+		return
+	}
+	metadata := make(map[string]string, len(d.Metadata))
+	for k, v := range d.Metadata {
+		metadata[k], err = renderStateValue(v, req)
+		if err != nil {
+			return
+		}
+	}
+	if expectedETag == "" && d.ContentLength == nil && len(metadata) == 0 {
 		res.Reason = "at least one object state constraint required"
 		return
 	}
@@ -267,9 +300,9 @@ func (d *ObjectDriver) Probe(ctx context.Context, req ProbeRequest) (res ProbeRe
 		v := resp.Header.Values(key)
 		return resp.Header.Get(key), len(v) == 1
 	}
-	if d.ETag != "" {
+	if expectedETag != "" {
 		v, ok := singleHeader("ETag")
-		if !ok || v != d.ETag {
+		if !ok || v != expectedETag {
 			return
 		}
 	}
@@ -280,7 +313,7 @@ func (d *ObjectDriver) Probe(ctx context.Context, req ProbeRequest) (res ProbeRe
 			return
 		}
 	}
-	for k, want := range d.Metadata {
+	for k, want := range metadata {
 		v, ok := singleHeader("x-amz-meta-" + k)
 		if !ok || v != want {
 			return
@@ -290,4 +323,31 @@ func (d *ObjectDriver) Probe(ctx context.Context, req ProbeRequest) (res ProbeRe
 	res.Reason = "expected object state matched"
 	res.Evidence["state_matched"] = true
 	return
+}
+
+func simpleStateTemplate(value string) bool {
+	for _, action := range anyAction.FindAllString(value, -1) {
+		if field := simpleField.FindStringSubmatch(action); field != nil && field[1] != "action" {
+			return true
+		}
+	}
+	return false
+}
+
+func renderStateValue(value string, req ProbeRequest) (string, error) {
+	vars := templateVars(req)
+	for _, action := range anyAction.FindAllString(value, -1) {
+		field := simpleField.FindStringSubmatch(action)
+		if field == nil {
+			return "", errors.New("state expectations only allow simple input fields")
+		}
+		v, ok := vars[field[1]]
+		if !ok || SafeURLValue(v) != nil {
+			return "", errors.New("missing or unsafe state identity input")
+		}
+	}
+	if strings.Contains(anyAction.ReplaceAllString(value, ""), "{{") || strings.Contains(anyAction.ReplaceAllString(value, ""), "}}") {
+		return "", errors.New("invalid state identity template")
+	}
+	return renderValue(value, vars)
 }

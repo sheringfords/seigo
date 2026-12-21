@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os/exec"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -17,6 +18,7 @@ const testHost = "127.0.0.1:7701"
 
 func inspectRequest(handler http.Handler, method, path string, headers map[string]string) *httptest.ResponseRecorder {
 	req := httptest.NewRequest(method, "http://"+testHost+path, nil)
+	req.Header.Set("X-Seigo-Inspect-Token", handler.(*inspector).accessToken)
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
@@ -64,7 +66,7 @@ func TestReadOnlyDashboardAndRoutes(t *testing.T) {
 		t.Fatal(page.Code)
 	}
 	html := page.Body.String()
-	for _, label := range []string{"Run Inspector", "Saga ledger", "Live event stream", "READ ONLY", "<svg", "/api/runs", "/api/tx", "/api/events"} {
+	for _, label := range []string{"Run Inspector", "Saga ledger", "Live event stream", "READ ONLY", "<svg", "/app.js"} {
 		if !strings.Contains(html, label) {
 			t.Errorf("missing %q", label)
 		}
@@ -136,6 +138,7 @@ func TestInspectorSSEAndCancellation(t *testing.T) {
 	defer cancel()
 	req, _ := http.NewRequestWithContext(ctx, "GET", local.URL+"/api/events", nil)
 	req.Host = testHost
+	req.Header.Set("X-Seigo-Inspect-Token", handler.accessToken)
 	response, err := local.Client().Do(req)
 	if err != nil {
 		t.Fatal(err)
@@ -234,4 +237,124 @@ func TestInspectorConfiguration(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+}
+
+func TestInspectorLocalAccessToken(t *testing.T) {
+	var calls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if r.Header.Get("X-Seigo-Inspect-Token") != "" || r.Header.Get("Cookie") != "" || r.URL.RawQuery != "" {
+			t.Error("local access credential leaked upstream")
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"runs":[]}`)
+	}))
+	defer upstream.Close()
+	handler, err := newInspector(upstream.URL, "", testHost, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := newInspector(upstream.URL, "", testHost, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(handler.accessToken) < 32 || handler.accessToken == other.accessToken {
+		t.Fatal("missing per-launch randomness")
+	}
+	request := func(path, host, token, cookie string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest("GET", "http://"+testHost+path, nil)
+		req.Host = host
+		if token != "" {
+			req.Header.Set("X-Seigo-Inspect-Token", token)
+		}
+		if cookie != "" {
+			req.Header.Set("Cookie", cookie)
+		}
+		result := httptest.NewRecorder()
+		handler.ServeHTTP(result, req)
+		return result
+	}
+	for _, path := range []string{"/", "/app.js", "/api/runs", "/api/tx", "/api/events"} {
+		if request(path, testHost, "", "").Code != 401 {
+			t.Fatal("unauthenticated request accepted", path)
+		}
+		if request(path, testHost, other.accessToken, "").Code != 401 {
+			t.Fatal("wrong token accepted", path)
+		}
+	}
+	if calls.Load() != 0 {
+		t.Fatal("unauthenticated request reached upstream")
+	}
+	if request("/api/runs", "evil.attacker.example", handler.accessToken, "").Code != 403 {
+		t.Fatal("DNS rebinding accepted")
+	}
+	login := request("/?access_token="+handler.accessToken, testHost, "", "")
+	if login.Code != 303 || login.Header().Get("Location") != "/" {
+		t.Fatal("token not removed from URL")
+	}
+	cookies := login.Result().Cookies()
+	if len(cookies) != 1 || !cookies[0].HttpOnly || cookies[0].SameSite != http.SameSiteStrictMode || cookies[0].Path != "/" {
+		t.Fatal("unsafe local cookie")
+	}
+	if request("/api/runs", testHost, "", cookies[0].String()).Code != 200 {
+		t.Fatal("valid cookie rejected")
+	}
+	if request("/api/runs", testHost, handler.accessToken, "").Code != 200 {
+		t.Fatal("valid header rejected")
+	}
+	if request("/api/runs?access_token="+handler.accessToken, testHost, "", "").Code != 401 {
+		t.Fatal("API query token accepted")
+	}
+	if calls.Load() != 2 {
+		t.Fatal("unexpected upstream requests")
+	}
+	for _, invalid := range []string{"short", strings.Repeat("a", 32) + "\n", strings.Repeat("a", 32) + ";"} {
+		if _, err := inspectAccessToken(invalid); err == nil {
+			t.Fatal("invalid configured access token accepted")
+		}
+	}
+	configured := strings.Repeat("fixture-", 5)
+	if got, err := inspectAccessToken(configured); err != nil || got != configured {
+		t.Fatal("configured access token rejected")
+	}
+	if _, err := newInspector(upstream.URL, "", "0.0.0.0:7701", nil); err == nil {
+		t.Fatal("nonloopback inspector constructed")
+	}
+}
+
+func TestInspectorScriptAndCSP(t *testing.T) {
+	handler, err := newInspector("http://127.0.0.1:7700", "", testHost, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	page := inspectRequest(handler, "GET", "/", nil)
+	csp := page.Header().Get("Content-Security-Policy")
+	if !strings.Contains(csp, "script-src 'self';") || strings.Contains(csp, "'unsafe-inline'") {
+		t.Fatal("unsafe script CSP")
+	}
+	if !strings.Contains(page.Body.String(), `<script src="/app.js" defer></script>`) || strings.Contains(page.Body.String(), "async function") {
+		t.Fatal("inline executable script")
+	}
+	script := inspectRequest(handler, "GET", "/app.js", nil)
+	if script.Code != 200 || script.Header().Get("Content-Type") != "application/javascript; charset=utf-8" || script.Body.String() != dashboardJS {
+		t.Fatal("script asset unavailable")
+	}
+	if strings.Contains(dashboardJS, "innerHTML") || strings.Contains(dashboardJS, "insertAdjacentHTML") {
+		t.Fatal("unsafe dynamic DOM")
+	}
+	if strings.Contains(script.Body.String(), handler.accessToken) {
+		t.Fatal("access credential in script")
+	}
+}
+
+func TestInspectorDashboardRendering(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("Node is required for dashboard execution regression")
+	}
+	out, err := exec.Command(node, "app_test.mjs").CombinedOutput()
+	if err != nil {
+		t.Fatalf("dashboard regression: %v\n%s", err, out)
+	}
+	t.Log(strings.TrimSpace(string(out)))
 }
