@@ -30,14 +30,16 @@ const (
 	DefaultMaxBodyBytes int64 = 4 * 1024 * 1024
 )
 
-// AuthConfig configures Bearer-token authentication with agent/operator role separation.
+// AuthConfig configures bearer and mTLS authentication with agent/operator roles.
 type AuthConfig struct {
+	MTLS           bool              // require a verified certificate when no bearer token is supplied
+	MTLSOperators  map[string]bool   // namespaced workload IDs explicitly granted operator role
 	AgentTokens    map[string]string // token -> principal label
 	OperatorTokens map[string]string // token -> principal label
 }
 
 func (a AuthConfig) Enabled() bool {
-	return len(a.AgentTokens) > 0 || len(a.OperatorTokens) > 0
+	return a.MTLS || len(a.MTLSOperators) > 0 || len(a.AgentTokens) > 0 || len(a.OperatorTokens) > 0
 }
 
 type authPrincipal struct {
@@ -47,7 +49,30 @@ type authPrincipal struct {
 }
 
 func (s *Server) authenticate(r *http.Request) (authPrincipal, bool) {
-	if !s.auth.Enabled() {
+	if cached, ok := r.Context().Value(authContextKey{}).(authenticatedRequest); ok {
+		return cached.principal, cached.ok
+	}
+	return s.authenticateIdentity(r)
+}
+
+func (s *Server) authenticateIdentity(r *http.Request) (authPrincipal, bool) {
+	var mesh *MeshIdentity
+	if r.TLS != nil && len(r.TLS.PeerCertificates) > 0 {
+		id, err := MTLSIdentity(r, MTLSOptions{AllowCNOnly: s.allowCNOnly})
+		if err != nil {
+			return authPrincipal{}, false
+		}
+		mesh = &id
+	}
+	if strings.TrimSpace(r.Header.Get("Authorization")) == "" && mesh != nil {
+		role := RoleAgent
+		if s.auth.MTLSOperators[mesh.WorkloadID] {
+			role = RoleOperator
+		}
+		return authPrincipal{Role: role, Principal: mesh.WorkloadID, Enforced: true}, true
+	}
+
+	if !s.auth.Enabled() && mesh == nil && !s.requireDPoP {
 		return authPrincipal{Role: RoleOperator, Principal: "local-unauthenticated", Enforced: false}, true
 	}
 	hdr := strings.TrimSpace(r.Header.Get("Authorization"))
@@ -57,6 +82,13 @@ func (s *Server) authenticate(r *http.Request) (authPrincipal, bool) {
 	tok := strings.TrimSpace(strings.TrimPrefix(hdr, "Bearer "))
 	if tok == "" {
 		return authPrincipal{}, false
+	}
+	if issued, ok := s.issuedDeviceToken(r.Context(), tok); ok {
+		role := RoleAgent
+		if s.callbackOperator(issued.Binding.WorkloadID) {
+			role = RoleOperator
+		}
+		return authPrincipal{Role: role, Principal: issued.Binding.WorkloadID, Enforced: true}, true
 	}
 	for candidate, name := range s.auth.OperatorTokens {
 		if subtle.ConstantTimeCompare([]byte(tok), []byte(candidate)) == 1 {
@@ -81,7 +113,7 @@ func (s *Server) requireRole(w http.ResponseWriter, r *http.Request, requiredRol
 	p, ok := s.authenticate(r)
 	if !ok {
 		w.Header().Set("WWW-Authenticate", `Bearer realm="seigo"`)
-		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized: valid Bearer token required"})
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized: valid authentication required"})
 		return authPrincipal{}, false
 	}
 	if requiredRole == RoleOperator && p.Role != RoleOperator {
@@ -356,12 +388,10 @@ func storedPolicyParams(inputs map[string]string, body []byte) map[string]any {
 //  1. mTLS peer certificate URI SAN starting with "spiffe://"
 //  2. authenticated bearer principal as "principal:<name>"
 //  3. X-Seigo-Workload-Id ONLY when auth is disabled AND r.RemoteAddr is loopback
-func deriveWorkloadID(r *http.Request, principal authPrincipal, authEnabled bool) string {
-	if r != nil && r.TLS != nil && len(r.TLS.PeerCertificates) > 0 {
-		for _, uri := range r.TLS.PeerCertificates[0].URIs {
-			if uri != nil && strings.EqualFold(uri.Scheme, "spiffe") {
-				return uri.String()
-			}
+func deriveWorkloadID(r *http.Request, principal authPrincipal, authEnabled bool, options ...MTLSOptions) string {
+	if r != nil {
+		if id, err := MTLSIdentity(r, options...); err == nil {
+			return id.WorkloadID
 		}
 	}
 	if authEnabled && principal.Enforced && strings.TrimSpace(principal.Principal) != "" {

@@ -2,11 +2,14 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -20,6 +23,7 @@ import (
 	"github.com/sheringfords/seigo/internal/engine"
 	"github.com/sheringfords/seigo/internal/guard"
 	"github.com/sheringfords/seigo/internal/mcp"
+	"github.com/sheringfords/seigo/internal/notify"
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/proxy"
 	"github.com/sheringfords/seigo/internal/server"
@@ -28,7 +32,7 @@ import (
 )
 
 // version is overridable at build time via -ldflags "-X main.version=..."
-var version = "0.6.0"
+var version = "0.7.0-dev"
 
 var (
 	globalStateDir   string
@@ -999,10 +1003,60 @@ func cmdServe(args []string) int {
 	operatorToken := fs.String("operator-token", "", "Bearer token for operator role (or set SEIGO_OPERATOR_TOKEN)")
 	operatorTokens := fs.String("operator-tokens", "", "named operator tokens as principal:token,principal2:token2")
 	allowInsecure := fs.Bool("allow-insecure-no-auth", false, "allow binding non-loopback address without auth tokens")
+	tlsCert := fs.String("tls-cert", "", "server certificate PEM (requires --tls-key and --mtls-client-ca)")
+	tlsKey := fs.String("tls-key", "", "server private key PEM")
+	clientCA := fs.String("mtls-client-ca", "", "trusted client CA PEM; enables required mTLS")
+	mtlsOperators := fs.String("mtls-operators", "", "comma-separated namespaced workload IDs granted operator role")
+	publicURL := fs.String("public-url", "", "trusted external HTTPS origin for DPoP verification")
+	requireDPoP := fs.Bool("require-dpop", false, "require enrolled device-bound tokens and DPoP proofs (requires mTLS)")
+	notifyURL := fs.String("notify-url", "", "operator-configured HTTPS signed notification endpoint")
+	notifySecret := fs.String("notify-secret", "", "outbound signing key (or SEIGO_NOTIFY_SECRET); at least 32 bytes")
+	notifyInboundSecret := fs.String("notify-inbound-secret", "", "distinct inbound callback key (or SEIGO_NOTIFY_INBOUND_SECRET)")
+	notifyFormat := fs.String("notify-format", "generic", "signed notification format: generic, slack, telegram, discord")
+	notifyChatID := fs.String("notify-chat-id", "", "Telegram notification chat ID")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
 
+	tlsEnabled := *tlsCert != "" || *tlsKey != "" || *clientCA != ""
+	var tlsConfig *tls.Config
+	if tlsEnabled {
+		if *tlsCert == "" || *tlsKey == "" || *clientCA == "" {
+			fmt.Fprintln(os.Stderr, "error: --tls-cert, --tls-key and --mtls-client-ca must be supplied together")
+			return 2
+		}
+		cert, err := tls.LoadX509KeyPair(*tlsCert, *tlsKey)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "error: cannot load TLS certificate/key")
+			return 2
+		}
+		caPEM, err := os.ReadFile(*clientCA)
+		pool := x509.NewCertPool()
+		if err != nil || !pool.AppendCertsFromPEM(caPEM) {
+			fmt.Fprintln(os.Stderr, "error: cannot load client CA pool")
+			return 2
+		}
+		tlsConfig, err = server.TLSConfig(cert, pool)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "error: invalid mTLS configuration")
+			return 2
+		}
+	}
+	if *requireDPoP && !tlsEnabled {
+		fmt.Fprintln(os.Stderr, "error: --require-dpop requires mTLS for trusted device enrollment")
+		return 2
+	}
+	if *requireDPoP {
+		origin, err := url.Parse(*publicURL)
+		if err != nil || origin.Scheme != "https" || origin.Hostname() == "" || origin.User != nil || origin.RawQuery != "" || origin.ForceQuery || origin.Opaque != "" || origin.Fragment != "" || (origin.Path != "" && origin.Path != "/") {
+			fmt.Fprintln(os.Stderr, "error: --require-dpop requires --public-url with the trusted external HTTPS origin")
+			return 2
+		}
+	}
+	if *mtlsOperators != "" && !tlsEnabled {
+		fmt.Fprintln(os.Stderr, "error: --mtls-operators requires mTLS")
+		return 2
+	}
 	wd := workDir()
 	cfgPath := filepath.Join(wd, config.DefaultConfigFile)
 	cfg, err := config.Load(cfgPath)
@@ -1049,6 +1103,15 @@ func cmdServe(args []string) int {
 		}
 	}
 
+	authCfg.MTLS = tlsEnabled
+	authCfg.MTLSOperators = map[string]bool{}
+	for _, workload := range splitCSV(*mtlsOperators) {
+		authCfg.MTLSOperators[workload] = true
+	}
+	if *requireDPoP && len(authCfg.MTLSOperators) == 0 {
+		fmt.Fprintln(os.Stderr, "error: DPoP enrollment requires --mtls-operators with an explicit supervisor workload ID")
+		return 2
+	}
 	// Refuse non-loopback bind without auth tokens unless --allow-insecure-no-auth is explicitly set.
 	if !isLoopbackListen(*listen) && !authCfg.Enabled() && !*allowInsecure {
 		fmt.Fprintf(os.Stderr, "error: refusing to bind non-loopback address %q without --agent-token/--operator-token (pass --allow-insecure-no-auth to override)\n", *listen)
@@ -1079,19 +1142,78 @@ func cmdServe(args []string) int {
 		}
 	}()
 
+	var signedWebhook *notify.Webhook
+	outboundKey := *notifySecret
+	if outboundKey == "" {
+		outboundKey = os.Getenv("SEIGO_NOTIFY_SECRET")
+	}
+	inboundKey := *notifyInboundSecret
+	if inboundKey == "" {
+		inboundKey = os.Getenv("SEIGO_NOTIFY_INBOUND_SECRET")
+	}
+	if *notifyURL != "" || outboundKey != "" || inboundKey != "" {
+		signedWebhook, err = notify.NewWebhook(be, []byte(outboundKey), []byte(inboundKey))
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "error: signed notifications require distinct inbound/outbound keys of at least 32 bytes")
+			return 2
+		}
+		endpoint, parseErr := url.Parse(*notifyURL)
+		if parseErr != nil || endpoint.Scheme != "https" || endpoint.Hostname() == "" || endpoint.User != nil || endpoint.Fragment != "" {
+			fmt.Fprintln(os.Stderr, "error: --notify-url must be an HTTPS endpoint")
+			return 2
+		}
+		if _, err = notify.FormatEvent(notify.Format(*notifyFormat), notify.Event{}, *notifyChatID); err != nil {
+			fmt.Fprintln(os.Stderr, "error: invalid notification format or missing chat ID")
+			return 2
+		}
+	}
 	srv := server.New(server.Options{
-		Config:      cfg,
-		Store:       be,
-		Identity:    id,
-		Notifier:    notifier,
-		Auth:        authCfg,
-		WorkDir:     wd,
-		StateDir:    res.Dir,
-		BackendKind: backendKind,
-		Version:     version,
+		RequireDPoP:   *requireDPoP,
+		PublicURL:     *publicURL,
+		NotifyWebhook: signedWebhook,
+		WebhookURL:    *notifyURL,
+		WebhookFormat: notify.Format(*notifyFormat),
+		WebhookChatID: *notifyChatID,
+		Config:        cfg,
+		Store:         be,
+		Identity:      id,
+		Notifier:      notifier,
+		Auth:          authCfg,
+		WorkDir:       wd,
+		StateDir:      res.Dir,
+		BackendKind:   backendKind,
+		Version:       version,
 	})
 
+	leader, err := store.NewLeader(be, "serve-maintenance", 30*time.Second)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "error: cannot initialize maintenance leader")
+		return 1
+	}
+	maintenanceCtx, cancelMaintenance := context.WithCancel(ctx)
+	maintenanceDone := make(chan struct{})
+	go func() {
+		defer close(maintenanceDone)
+		for maintenanceCtx.Err() == nil {
+			err := store.LeaderLoop(maintenanceCtx, leader, 5*time.Second, srv.Sweep)
+			if maintenanceCtx.Err() != nil {
+				return
+			}
+			if err != nil {
+				fmt.Fprintln(os.Stderr, "maintenance sweep interrupted; retrying")
+			}
+			timer := time.NewTimer(time.Second)
+			select {
+			case <-maintenanceCtx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+		}
+	}()
+	defer func() { cancelMaintenance(); <-maintenanceDone }()
 	httpSrv := &http.Server{
+		TLSConfig:         tlsConfig,
 		Addr:              *listen,
 		Handler:           srv,
 		ReadHeaderTimeout: 10 * time.Second,
@@ -1107,9 +1229,19 @@ func cmdServe(args []string) int {
 		_ = httpSrv.Shutdown(shutCtx)
 	}()
 
-	fmt.Fprintf(os.Stderr, "Seigo Control Plane & Proxy listening on http://%s (backend=%s, state=%s)\n", *listen, backendKind, res.Dir)
-	if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		fmt.Fprintf(os.Stderr, "server error: %v\n", err)
+	scheme := "http"
+	if tlsEnabled {
+		scheme = "https"
+	}
+	fmt.Fprintf(os.Stderr, "Seigo Control Plane & Proxy listening on %s://%s (backend=%s)\n", scheme, *listen, backendKind)
+	var serveErr error
+	if tlsEnabled {
+		serveErr = httpSrv.ListenAndServeTLS("", "")
+	} else {
+		serveErr = httpSrv.ListenAndServe()
+	}
+	if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+		fmt.Fprintln(os.Stderr, "server error: listener stopped unexpectedly")
 		return 1
 	}
 	return 0

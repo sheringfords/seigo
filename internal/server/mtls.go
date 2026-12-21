@@ -36,9 +36,14 @@ type MeshIdentity struct {
 	UserID     string
 }
 
+// MTLSOptions explicitly enables legacy common-name-only identities.
+type MTLSOptions struct {
+	AllowCNOnly bool
+}
+
 // MTLSIdentity accepts only a leaf present in a successfully verified TLS chain.
-// SPIFFE takes precedence over DNS and legacy CN. Ambiguous SPIFFE IDs fail closed.
-func MTLSIdentity(r *http.Request) (MeshIdentity, error) {
+// SPIFFE takes precedence over DNS. CN-only identities require explicit opt-in.
+func MTLSIdentity(r *http.Request, options ...MTLSOptions) (MeshIdentity, error) {
 	if r == nil || r.TLS == nil || len(r.TLS.PeerCertificates) == 0 || len(r.TLS.VerifiedChains) == 0 {
 		return MeshIdentity{}, ErrMeshIdentity
 	}
@@ -66,9 +71,9 @@ func MTLSIdentity(r *http.Request) (MeshIdentity, error) {
 	case id.SPIFFEID != "":
 		id.Principal, id.WorkloadID = id.SPIFFEID, id.SPIFFEID
 	case len(id.DNSNames) > 0:
-		id.Principal, id.WorkloadID = id.DNSNames[0], "dns:"+id.DNSNames[0]
-	case id.CommonName != "":
-		id.Principal, id.WorkloadID = id.CommonName, "cn:"+id.CommonName
+		id.Principal, id.WorkloadID = "dns:"+id.DNSNames[0], "dns:"+id.DNSNames[0]
+	case id.CommonName != "" && len(options) == 1 && options[0].AllowCNOnly:
+		id.Principal, id.WorkloadID = "cn:"+id.CommonName, "cn:"+id.CommonName
 	default:
 		return MeshIdentity{}, ErrMeshIdentity
 	}

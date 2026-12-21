@@ -21,11 +21,13 @@ import (
 	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/engine"
 	"github.com/sheringfords/seigo/internal/epoch"
+	"github.com/sheringfords/seigo/internal/gitfence"
 	"github.com/sheringfords/seigo/internal/guard"
 	"github.com/sheringfords/seigo/internal/identity"
 	"github.com/sheringfords/seigo/internal/ifc"
 	"github.com/sheringfords/seigo/internal/lease"
 	"github.com/sheringfords/seigo/internal/memory"
+	"github.com/sheringfords/seigo/internal/notify"
 	"github.com/sheringfords/seigo/internal/policy"
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/protocol"
@@ -37,18 +39,25 @@ import (
 
 // Options configures the headless Seigo HTTP/MCP proxy and Control Plane server.
 type Options struct {
-	Config       *config.Config
-	Store        store.Backend
-	Identity     *proof.Identity
-	Engine       *engine.Engine
-	Notifier     *alert.Notifier
-	Auth         AuthConfig
-	MaxBodyBytes int64
-	WorkDir      string
-	StateDir     string
-	BackendKind  string
-	Version      string
-	Drivers      map[string]reconcile.Driver
+	PublicURL     string // trusted external HTTPS origin for DPoP; forwarded headers are ignored
+	RequireDPoP   bool
+	AllowCNOnly   bool
+	NotifyWebhook *notify.Webhook
+	WebhookURL    string
+	WebhookFormat notify.Format
+	WebhookChatID string
+	Config        *config.Config
+	Store         store.Backend
+	Identity      *proof.Identity
+	Engine        *engine.Engine
+	Notifier      *alert.Notifier
+	Auth          AuthConfig
+	MaxBodyBytes  int64
+	WorkDir       string
+	StateDir      string
+	BackendKind   string
+	Version       string
+	Drivers       map[string]reconcile.Driver
 	// PendingStaleAfter overrides store.DefaultPendingStaleAfter (tests).
 	PendingStaleAfter time.Duration
 	// HTTPClient overrides the outbound HTTP client (used by RFC-005 DST).
@@ -64,14 +73,24 @@ type Options struct {
 // Server exposes the headless transparent REST effect proxy (/proxy/<target>/*),
 // Streamable-HTTP MCP proxy (/mcp/<target>), and Control Plane REST + SSE API (/v1/*).
 type Server struct {
-	cfg          *config.Config
-	store        store.Backend
-	identity     *proof.Identity
-	engine       *engine.Engine
-	notifier     *alert.Notifier
-	auth         AuthConfig
-	maxBodyBytes int64
-	ownerID      string
+	publicURL     string
+	requireDPoP   bool
+	allowCNOnly   bool
+	dpop          *lease.DPoPVerifier
+	notifyWebhook *notify.Webhook
+	webhookURL    string
+	webhookFormat notify.Format
+	webhookChatID string
+	speculation   *speculate.Cache
+	gitFence      *gitfence.Controller
+	cfg           *config.Config
+	store         store.Backend
+	identity      *proof.Identity
+	engine        *engine.Engine
+	notifier      *alert.Notifier
+	auth          AuthConfig
+	maxBodyBytes  int64
+	ownerID       string
 	// pendingStaleAfter bounds how long a crashed creator can hold a key in PENDING.
 	pendingStaleAfter time.Duration
 	workDir           string
@@ -146,14 +165,23 @@ func New(opts Options) *Server {
 		newRunIDFn = newRunID
 	}
 	s := &Server{
-		cfg:          cfg,
-		store:        opts.Store,
-		identity:     opts.Identity,
-		engine:       eng,
-		notifier:     opts.Notifier,
-		auth:         opts.Auth,
-		maxBodyBytes: maxBody,
-		ownerID:      ownerID,
+		publicURL:     strings.TrimRight(opts.PublicURL, "/"),
+		requireDPoP:   opts.RequireDPoP,
+		allowCNOnly:   opts.AllowCNOnly,
+		dpop:          lease.NewDPoPVerifier(lease.NewDPoPReplayCache(opts.Store)),
+		notifyWebhook: opts.NotifyWebhook,
+		webhookURL:    opts.WebhookURL,
+		webhookFormat: opts.WebhookFormat,
+		webhookChatID: opts.WebhookChatID,
+		speculation:   speculate.NewCache(speculate.CacheOptions{}),
+		cfg:           cfg,
+		store:         opts.Store,
+		identity:      opts.Identity,
+		engine:        eng,
+		notifier:      opts.Notifier,
+		auth:          opts.Auth,
+		maxBodyBytes:  maxBody,
+		ownerID:       ownerID,
 		pendingStaleAfter: func() time.Duration {
 			if opts.PendingStaleAfter > 0 {
 				return opts.PendingStaleAfter
@@ -179,11 +207,19 @@ func New(opts Options) *Server {
 		newRunIDFn:  newRunIDFn,
 		mux:         http.NewServeMux(),
 	}
+	s.gitFence = gitfence.New(s.concurrency)
+	if opts.Store != nil {
+		s.gitFence = gitfence.NewWithBackend(opts.Store)
+	}
 	s.registerRoutes()
 	return s
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	r, ok := s.authenticateRequest(w, r)
+	if !ok {
+		return
+	}
 	s.mux.ServeHTTP(w, r)
 }
 
@@ -200,30 +236,16 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /v1/ifc/sessions", s.handleIFCIssueSession)
 	s.mux.HandleFunc("POST /v1/ifc/taint", s.handleIFCRecordTaint)
 	if s.memory != nil {
-		memHandler := s.memory.Handler(func(r *http.Request) (memory.Access, bool) {
-			p, ok := s.authenticate(r)
-			if s.auth.Enabled() && !ok {
-				return memory.Access{}, false
-			}
-			pName := strings.TrimSpace(p.Principal)
-			if pName == "" {
-				pName = strings.TrimSpace(r.Header.Get("X-Seigo-Agent-Id"))
-			}
-			if pName == "" {
-				pName = "default-agent"
-			}
-			isOp := !s.auth.Enabled() || p.Role == RoleOperator
-			return memory.Access{
-				Principal:       pName,
-				CanWriteTrusted: isOp,
-				CanRollback:     isOp,
-			}, true
-		})
+		memHandler := s.memory.Handler(s.memoryAccess)
 		s.mux.Handle("/v1/memory", memHandler)
 		s.mux.Handle("/v1/memory/", memHandler)
 	}
 
 	// Multi-Step Sagas (DCC) & Surgical Quarantine Airlock APIs.
+	s.mux.HandleFunc("POST /v1/devices/bind", s.handleDeviceBind)
+	s.mux.HandleFunc("POST /v1/webhooks/callback", s.handleWebhookCallback)
+	s.mux.HandleFunc("POST /v1/gitfence/acquire", s.handleGitFenceAcquire)
+	s.mux.HandleFunc("POST /v1/gitfence/release", s.handleGitFenceRelease)
 	s.mux.HandleFunc("POST /v1/tx", s.handleTxBegin)
 	s.mux.HandleFunc("GET /v1/tx", s.handleTxList)
 	s.mux.HandleFunc("GET /v1/tx/{id}", s.handleTxGet)
@@ -372,6 +394,10 @@ func (s *Server) handleApproveRun(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	s.approveRun(w, r, id, principal, actor)
+}
+
+func (s *Server) approveRun(w http.ResponseWriter, r *http.Request, id string, principal authPrincipal, actor string) {
 	run, err := s.engine.GetRun(r.Context(), id)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
@@ -631,6 +657,11 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	releaseIntent, ok := s.enforceGitIntent(w, r, principal)
+	if !ok {
+		return
+	}
+	defer releaseIntent()
 	trimmed := strings.TrimPrefix(r.URL.Path, "/proxy/")
 	targetName, rest, _ := strings.Cut(trimmed, "/")
 	targetName = strings.TrimSpace(targetName)
@@ -658,7 +689,10 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 		if !s.enforceIFCSinkGuard(w, r, principal, targetName, target, cleanPath, nil) {
 			return
 		}
-		s.forwardPassthrough(w, r, upstreamURL, target, nil)
+		if _, ok := s.enforceIdentityAndEpochGuards(w, r, principal, target, "http:"+targetName+":read", cleanPath, config.EffectReadOnly); !ok {
+			return
+		}
+		s.forwardCachedPassthrough(w, r, upstreamURL, target, nil, config.EffectReadOnly)
 		return
 	}
 
@@ -686,7 +720,7 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 		if !s.enforceIFCSinkGuard(w, r, principal, targetName, target, cleanPath, bodyBytes) {
 			return
 		}
-		s.forwardPassthrough(w, r, upstreamURL, target, bodyBytes)
+		s.forwardCachedPassthrough(w, r, upstreamURL, target, bodyBytes, effect)
 		return
 	}
 
@@ -752,13 +786,15 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 
 	canonBody, _ := identity.CanonicalArgsJSON(bodyBytes)
 	inputs := map[string]string{
-		"_seigo_target":    targetName,
-		"_seigo_submitter": principal.Principal,
-		"_http_method":     r.Method,
-		"_http_url":        upstreamURL,
-		"_http_path":       cleanPath,
-		"_http_body":       string(bodyBytes),
-		"_content_type":    r.Header.Get("Content-Type"),
+		"_seigo_target":       targetName,
+		"_seigo_submitter":    principal.Principal,
+		"_seigo_git_intent":   strings.TrimSpace(r.Header.Get("X-Seigo-Git-Intent")),
+		"_seigo_git_lease_id": strings.TrimSpace(r.Header.Get("X-Seigo-Git-Lease-Id")),
+		"_http_method":        r.Method,
+		"_http_url":           upstreamURL,
+		"_http_path":          cleanPath,
+		"_http_body":          string(bodyBytes),
+		"_content_type":       r.Header.Get("Content-Type"),
 	}
 	guard.PersistToInputs(inputs, gc.req)
 	// InputHash binds the key to the immutable canonical descriptor (target, method, path+query, body).
@@ -877,6 +913,7 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		w.Header().Set("X-Seigo-Run-Id", run.ID)
+		s.notifyEvent(r.Context(), w, run.ID, notify.ApprovalPending)
 		w.Header().Set("X-Seigo-State", engine.StateAwaitingApproval)
 		speculate.ApplyWaitHeaders(w.Header(), speculate.ClassifyWait(engine.StateAwaitingApproval, protocol.EffectClass(effect), 0))
 		writeJSON(w, http.StatusAccepted, map[string]any{
@@ -933,6 +970,10 @@ func (s *Server) handleExistingRESTRun(
 	isMCP bool,
 	incomingRPCID json.RawMessage,
 ) {
+	if intent := existing.Inputs["_seigo_git_intent"]; intent != "" && strings.TrimSpace(r.Header.Get("X-Seigo-Git-Intent")) != intent {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": "retry must preserve the original git intent"})
+		return
+	}
 	// Round 5 B1-M1: a PENDING run whose creator crashed must not brick its key.
 	if _, err := store.RecoverStalePending(r.Context(), s.store, &existing, s.pendingStaleAfter, s.now()); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": fmt.Sprintf("recover stale pending: %v", err)})
@@ -992,6 +1033,7 @@ func (s *Server) handleExistingRESTRun(
 		})
 
 	case engine.StateAwaitingApproval:
+		s.notifyEvent(r.Context(), w, existing.ID, notify.ApprovalPending)
 		writeJSON(w, http.StatusAccepted, map[string]any{
 			"approval_required": true, "state": engine.StateAwaitingApproval,
 			"run_id": existing.ID, "operation_key": existing.IdempotencyKey,
@@ -1133,7 +1175,12 @@ func (s *Server) handleExistingRESTRun(
 			return
 		}
 		if polRes.Decision == policy.DecisionRequireApproval {
-			_, _ = s.store.TransitionRunState(r.Context(), existing.ID, engine.StateRetryableConflict, engine.StateAwaitingApproval, "", s.nowUTC())
+			changed, err := s.store.TransitionRunState(r.Context(), existing.ID, engine.StateRetryableConflict, engine.StateAwaitingApproval, "", s.nowUTC())
+			if err != nil || !changed {
+				writeJSON(w, http.StatusConflict, map[string]any{"error": "approval transition conflict"})
+				return
+			}
+			s.notifyEvent(r.Context(), w, existing.ID, notify.ApprovalPending)
 			writeJSON(w, http.StatusAccepted, map[string]any{
 				"approval_required": true, "state": engine.StateAwaitingApproval,
 				"run_id": existing.ID, "operation_key": existing.IdempotencyKey, "reason": polRes.Reason,
@@ -1542,7 +1589,7 @@ func (s *Server) dispatchRESTClaimed(
 
 	w.Header().Set("X-Seigo-Run-Id", run.ID)
 	w.Header().Set("X-Seigo-State", run.State)
-	speculate.ApplyWaitHeaders(w.Header(), speculate.ClassifyWait(run.State, protocol.EffectClass(""), 0))
+	speculate.ApplyWaitHeaders(w.Header(), speculate.ClassifyWait(run.State, protocol.EffectClass(effectForRun(target, run.Inputs)), 0))
 	if isMCP {
 		protocol.CopyMCPHeaders(w.Header(), resp.Header)
 	}
@@ -1567,6 +1614,17 @@ func (s *Server) dispatchApprovedProxyRun(ctx context.Context, run store.RunReco
 	target, ok := s.cfg.Targets[targetName]
 	if !ok {
 		return nil, http.StatusNotFound, fmt.Errorf("unknown target %q", targetName)
+	}
+	if intent := run.Inputs["_seigo_git_intent"]; intent != "" {
+		request, _ := http.NewRequestWithContext(ctx, http.MethodPost, "http://localhost", nil)
+		request.Header.Set("X-Seigo-Git-Intent", intent)
+		request.Header.Set("X-Seigo-Git-Lease-Id", run.Inputs["_seigo_git_lease_id"])
+		response := &captureResponseWriter{header: make(http.Header)}
+		release, ok := s.enforceGitIntent(response, request, authPrincipal{Principal: run.Inputs["_seigo_submitter"], Enforced: true})
+		if !ok {
+			return nil, http.StatusConflict, errors.New("git intent conflict at approval")
+		}
+		defer release()
 	}
 	// C2: Re-enforce persisted Airlock, Epoch, Lease, and Fencing guards at approval dispatch time!
 	restoredReq := guard.RestoreFromInputs(run.Inputs, run.ActionName, run.ActionName, s.ownerID)
@@ -1647,6 +1705,11 @@ func (s *Server) handleHTTPMCPProxy(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	releaseIntent, ok := s.enforceGitIntent(w, r, principal)
+	if !ok {
+		return
+	}
+	defer releaseIntent()
 	targetName := strings.Trim(strings.TrimPrefix(r.URL.Path, "/mcp/"), "/")
 	target, ok := s.cfg.Targets[targetName]
 	if !ok || strings.TrimSpace(target.BaseURL) == "" {
@@ -1709,7 +1772,7 @@ func (s *Server) handleHTTPMCPProxy(w http.ResponseWriter, r *http.Request) {
 		if !s.enforceIFCSinkGuard(w, r, principal, targetName, target, params.Name, rawBody) {
 			return
 		}
-		s.forwardRawPOST(w, r, target.BaseURL, target, rawBody, "")
+		s.forwardCachedPassthrough(w, r, target.BaseURL, target, rawBody, effect, true)
 		return
 	}
 
@@ -1764,14 +1827,16 @@ func (s *Server) handleHTTPMCPProxy(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	inputs := map[string]string{
-		"_seigo_target":    targetName,
-		"_seigo_submitter": principal.Principal,
-		"_seigo_is_mcp":    "true",
-		"_http_method":     http.MethodPost,
-		"_http_url":        target.BaseURL,
-		"_http_body":       string(rawBody),
-		"_content_type":    "application/json",
-		"tool":             params.Name,
+		"_seigo_target":       targetName,
+		"_seigo_submitter":    principal.Principal,
+		"_seigo_git_intent":   strings.TrimSpace(r.Header.Get("X-Seigo-Git-Intent")),
+		"_seigo_git_lease_id": strings.TrimSpace(r.Header.Get("X-Seigo-Git-Lease-Id")),
+		"_seigo_is_mcp":       "true",
+		"_http_method":        http.MethodPost,
+		"_http_url":           target.BaseURL,
+		"_http_body":          string(rawBody),
+		"_content_type":       "application/json",
+		"tool":                params.Name,
 	}
 	for _, hdr := range protocol.MCPTransportHeaders {
 		if v := strings.TrimSpace(r.Header.Get(hdr)); v != "" {
@@ -1869,6 +1934,7 @@ func (s *Server) handleHTTPMCPProxy(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		w.Header().Set("X-Seigo-Run-Id", run.ID)
+		s.notifyEvent(r.Context(), w, run.ID, notify.ApprovalPending)
 		w.Header().Set("X-Seigo-State", engine.StateAwaitingApproval)
 		speculate.ApplyWaitHeaders(w.Header(), speculate.ClassifyWait(engine.StateAwaitingApproval, protocol.EffectClass(effect), 0))
 		writeJSON(w, http.StatusAccepted, map[string]any{
@@ -2058,7 +2124,11 @@ func (s *Server) forwardPassthrough(w http.ResponseWriter, r *http.Request, upst
 	if maxResp <= 0 {
 		maxResp = DefaultMaxBodyBytes
 	}
-	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, maxResp))
+	respBody, readErr := io.ReadAll(io.LimitReader(resp.Body, maxResp+1))
+	if readErr != nil || int64(len(respBody)) > maxResp {
+		writeJSON(w, http.StatusBadGateway, map[string]any{"error": "upstream response incomplete or too large"})
+		return
+	}
 	respBody = injected.Scrub(respBody)
 	// RFC-004 + Round 5 B2-C2/B2-H2: persist read-only response taint BEFORE writing response bytes.
 	if err := s.recordPassthroughIFCTaint(r, target); err != nil {
@@ -2124,7 +2194,11 @@ func (s *Server) forwardRawPOST(w http.ResponseWriter, r *http.Request, upstream
 	if maxResp <= 0 {
 		maxResp = DefaultMaxBodyBytes
 	}
-	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, maxResp))
+	respBody, readErr := io.ReadAll(io.LimitReader(resp.Body, maxResp+1))
+	if readErr != nil || int64(len(respBody)) > maxResp {
+		writeJSON(w, http.StatusBadGateway, map[string]any{"error": "upstream response incomplete or too large"})
+		return
+	}
 	respBody = injected.Scrub(respBody)
 	// RFC-004: persist read-only MCP response taint BEFORE returning bytes.
 	if err := s.recordPassthroughIFCTaint(r, target); err != nil {
@@ -2343,9 +2417,35 @@ func (s *Server) handleTxCompensate(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	txID := r.PathValue("id")
-	rep, err := s.txCoord.FailStepAndCompensate(r.Context(), txID, req.FailedStepID, req.Reason, tx.EngineCompensatorWithOptions(s.engine, txID, req.AllowUnverified))
+	// Terminal compensation retries still repair memory after a partial failure.
+	saga, err := s.txCoord.Get(txID)
 	if err != nil {
-		writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error()})
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "saga not found"})
+		return
+	}
+	if saga.State == tx.StateCompensated {
+		if err := s.memory.RollbackTx(r.Context(), txID); err != nil {
+			writeJSON(w, 500, map[string]any{"error": "memory rollback failed"})
+			return
+		}
+		writeJSON(w, 200, map[string]any{"tx_id": txID, "final_state": saga.State})
+		return
+	}
+	rep, compErr := s.txCoord.FailStepAndCompensate(r.Context(), txID, req.FailedStepID, req.Reason, tx.EngineCompensatorWithOptions(s.engine, txID, req.AllowUnverified))
+	current, getErr := s.txCoord.Get(txID)
+	if getErr != nil {
+		writeJSON(w, 500, map[string]any{"error": "cannot read compensation state"})
+		return
+	}
+	switch current.State {
+	case tx.StateCompensating, tx.StateCompensated, tx.StateCompensationUncertain, tx.StateAborted:
+		if err := s.memory.RollbackTx(r.Context(), txID); err != nil {
+			writeJSON(w, 500, map[string]any{"error": "memory rollback pending recovery"})
+			return
+		}
+	}
+	if compErr != nil {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": compErr.Error()})
 		return
 	}
 	writeJSON(w, http.StatusOK, rep)
@@ -2383,6 +2483,7 @@ func (s *Server) handleQuarantine(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	}
+	s.notifyEvent(r.Context(), w, newRunID(), notify.AirlockQuarantined)
 	writeJSON(w, http.StatusOK, rep)
 }
 
