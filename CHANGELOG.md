@@ -53,6 +53,41 @@
 - **Business intent.** `Seigo-Business-Intent` binds a business action to its
   first operation key; re-planning it under a fresh key returns `409`
   (`business-intent-replanned`).
+- **MCP method allowlist.** `/mcp/<target>` and `seigo proxy` forward only
+  `tools/call` (admitted) and an exact, case-sensitive allowlist:
+  `initialize`, `notifications/initialized`, `ping`, `tools/list`,
+  `resources/list`, `resources/templates/list`, `prompts/list`,
+  `logging/setLevel`. Every other method fails closed, including
+  `resources/read`, `prompts/get`, `completion/complete`, vendor methods and
+  case variants such as `Tools/call`. HTTP returns `403` with JSON-RPC
+  `-32601`; stdio returns `-32601`; unlisted notifications are dropped.
+  Opt in per target with `mcp_passthrough_methods:` or with
+  `seigo proxy --passthrough-methods`. `tools/call` cannot be listed.
+  JSON-RPC members Seigo classifies on (`jsonrpc`, `id`, `method`, `params`,
+  `result`, `error`, `params.name`, `params.arguments`) must be spelled
+  exactly; `"Method"` is refused with `-32700`. A client's response to a
+  server request (no method, with `result` or `error`) is forwarded.
+- **Operators are scoped to their tenant.** Run list, get, approve,
+  approval-token, reconcile, probe, proof, receipt, webhook approval and the
+  `/v1/events` stream only show runs of the operator's bound tenant
+  (`principal_tenants`); other tenants' runs answer `404`. List
+  `global_operators:` in `seigo.yaml` for cross-tenant administrators.
+  Deployments that bound agents to tenants but kept a single unbound
+  operator must add that operator to `global_operators` or bind it.
+  `/v1/tx`, `/v1/quarantine`, leases, epochs and concurrency routes remain
+  global to operators.
+- **Approvals use signed one-shot tokens.** `POST /v1/runs/{id}/approval-token`
+  returns an Ed25519-signed token bound to the run, its input hash, the
+  authority incarnation and the approver. `POST /v1/runs/{id}/approve`
+  accepts it as `approval_token`; without one the server mints and consumes
+  a token itself, so every approval is recorded once with a signed
+  `approval_token_consumed` event. Another run, another approver, a changed
+  input hash, a rotated incarnation or expiry return `403
+  approval-token-invalid`; reuse returns `409 approval-token-reused`.
+- **Derived idempotency keys are `protocol.CanonicalKey`.** Without an explicit
+  key, REST and HTTP-MCP runs are keyed `sk1_…` as the SDKs compute it
+  (RFC-006 §2.1). Runs admitted by earlier versions under the legacy key are
+  still found and reused; a key lookup error fails closed with `500`.
 
 ### Storage and recovery
 
@@ -60,6 +95,23 @@
   tenant/principal round trip on both SQLite and PostgreSQL.
 - The maintenance sweep deadline is derived from the leader lease and the
   injected clock rather than the wall clock.
+- **Evidence before effect is atomic.** The `runs` row and its first signed
+  `admitted` event commit in one transaction on SQLite and PostgreSQL
+  (`store.Backend.CreateRunWithEventIfNotExists`), for REST, HTTP-MCP, stdio
+  proxy and engine admissions. A run can no longer exist without its signed
+  admission record.
+
+### Reconciliation and tooling
+
+- **Witness probes.** `reconcile.witnesses:` adds independent probes. A
+  CONFIRMED_COMMITTED / CONFIRMED_ABSENT disagreement leaves the run
+  UNCERTAIN with reason `CONFLICTING_EVIDENCE`; absence needs every probe to
+  confirm it.
+- **`seigo policy test <policy.yaml> <fixtures.json>`** checks fixture
+  decisions, reports rules no fixture reaches, and searches adversarial
+  variants (key case, number as string, missing field, padded or re-cased
+  strings, literal dotted keys) for blind spots. Exit codes: 1 mismatch,
+  2 usage, 3 blind spots.
 
 ### Tests and evidence
 
@@ -67,6 +119,10 @@
   mutants for the three fixes above; see `docs/conformance/evidence-v1.0.md`.
 - `TestBackendContractPostgres` uses random keys and is now repeatable against
   a reused database.
+- The v0.7.1 security regression tests run on this branch unchanged.
+- Nine more mutants cover the allowlist, atomic admission, approval tokens,
+  tenant RBAC and witness escalation. The mutation harness now reports a
+  mutant that fails to compile as such instead of as a survivor.
 
 ### Documented scope limits for 1.0
 
