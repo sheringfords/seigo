@@ -140,6 +140,13 @@ type TargetConfig struct {
 	// (required for effect idempotent); ToolDedupeRetention overrides it per tool.
 	DedupeRetention     string            `yaml:"dedupe_retention,omitempty"`
 	ToolDedupeRetention map[string]string `yaml:"tool_dedupe_retention,omitempty"`
+	// MCPPassthroughMethods adds exact, case-sensitive MCP method names that
+	// /mcp/<target> forwards without admission, on top of the default set
+	// (initialize, notifications/initialized, ping, tools/list,
+	// resources/list, resources/templates/list, prompts/list,
+	// logging/setLevel). Any other method other than tools/call is refused.
+	// tools/call cannot be listed.
+	MCPPassthroughMethods []string `yaml:"mcp_passthrough_methods,omitempty"`
 }
 
 // Action defines a named, operator-configured consequential operation.
@@ -378,6 +385,14 @@ func (c *Config) Validate() error {
 		}
 		if err := validateSecretRefs("target "+name, tgt.SecretRefs); err != nil {
 			return err
+		}
+		for _, m := range tgt.MCPPassthroughMethods {
+			if m == "" || strings.TrimSpace(m) != m {
+				return fmt.Errorf("target %q: mcp_passthrough_methods entry %q must be a non-empty exact method name", name, m)
+			}
+			if strings.EqualFold(m, "tools/call") {
+				return fmt.Errorf("target %q: mcp_passthrough_methods cannot include tools/call (it is always admitted)", name)
+			}
 		}
 	}
 	return nil

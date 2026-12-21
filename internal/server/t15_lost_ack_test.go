@@ -43,6 +43,15 @@ func (l *lostAckStore) CreateRunIfNotExists(ctx context.Context, r store.RunReco
 	return got, created, err
 }
 
+// Admission is now one atomic call; its acknowledgement can be lost the same way.
+func (l *lostAckStore) CreateRunWithEventIfNotExists(ctx context.Context, id *proof.Identity, r store.RunRecord, ev proof.Event) (store.RunRecord, bool, error) {
+	got, created, err := l.Store.CreateRunWithEventIfNotExists(ctx, id, r, ev)
+	if err == nil && l.dropCreate.Add(-1) >= 0 {
+		return store.RunRecord{}, false, errAckLost
+	}
+	return got, created, err
+}
+
 func (l *lostAckStore) CompleteDispatchedRun(ctx context.Context, owner string, gen int64, r store.RunRecord) error {
 	err := l.Store.CompleteDispatchedRun(ctx, owner, gen, r)
 	if err == nil && l.dropComplete.Add(-1) >= 0 {

@@ -347,7 +347,7 @@ func (e *Engine) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 		CreatedAt:       now,
 		UpdatedAt:       now,
 	}
-	run, created, err := e.Store.CreateRunIfNotExists(ctx, candidate)
+	run, created, err := e.Store.CreateRunWithEventIfNotExists(ctx, e.Identity, candidate, store.AdmittedEvent(candidate, "engine"))
 	if err != nil {
 		return nil, fmt.Errorf("create or lookup run: %w", err)
 	}

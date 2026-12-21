@@ -29,6 +29,10 @@ const (
 
 // Event types recorded in a Run's hash-linked, Ed25519-signed log.
 const (
+	// EventAdmitted is the first signed event of every admitted run. It is
+	// committed in the same transaction as the run row (evidence before
+	// effect) and binds the descriptor hash, tenant and principal.
+	EventAdmitted                = "admitted"
 	EventAuthorized              = "authorized"
 	EventApprovalRequested       = "approval_requested"
 	EventApproved                = "approved"

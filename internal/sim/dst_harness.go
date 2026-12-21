@@ -524,15 +524,18 @@ func RunDST(ctx context.Context, opts DSTOptions) (*DSTReport, error) {
 	for _, r := range runs {
 		b, bErr := eng.BuildProof(ctx, r.ID)
 		if bErr != nil {
-			// Run creation and its first signed event are separate
-			// transactions. A crash between them leaves a run with no audit
-			// record; that is tolerated (and reported) only if the run was
-			// never dispatched.
-			if r.DispatchGeneration == 0 && (r.State == engine.StatePending || r.State == engine.StateRetryableConflict) {
-				rep.Findings = append(rep.Findings, fmt.Sprintf("unaudited never-dispatched run key=%s state=%s: %v", r.IdempotencyKey, r.State, bErr))
-				continue
-			}
+			// Admission commits the run row and its first signed event in one
+			// transaction (store.CreateRunWithEventIfNotExists), so a run with
+			// no audit record is a violation at every fault point.
 			rep.Violations = append(rep.Violations, fmt.Sprintf("build proof key=%s state=%s: %v", r.IdempotencyKey, r.State, bErr))
+			continue
+		}
+		if len(b.Events) == 0 || b.Events[0].EventType != proof.EventAdmitted {
+			first := "none"
+			if len(b.Events) > 0 {
+				first = b.Events[0].EventType
+			}
+			rep.Violations = append(rep.Violations, fmt.Sprintf("run key=%s state=%s: first signed event is %s, want %s", r.IdempotencyKey, r.State, first, proof.EventAdmitted))
 			continue
 		}
 		if len(b.Events) > 0 {

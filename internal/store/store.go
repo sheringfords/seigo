@@ -325,6 +325,23 @@ INSERT INTO runs (
 // returning (r, true, nil). If idempotency_key already exists, it returns
 // (existing, false, nil) without error so concurrent callers deduplicate cleanly.
 func (s *Store) CreateRunIfNotExists(ctx context.Context, r RunRecord) (RunRecord, bool, error) {
+	return s.createRunIfNotExists(ctx, r, nil)
+}
+
+// CreateRunWithEventIfNotExists implements Backend: the run row and its first
+// signed event commit in the same BEGIN IMMEDIATE transaction.
+func (s *Store) CreateRunWithEventIfNotExists(ctx context.Context, id *proof.Identity, r RunRecord, ev proof.Event) (RunRecord, bool, error) {
+	if id == nil {
+		return RunRecord{}, false, errors.New("create run with event: nil identity")
+	}
+	ev.RunID = r.ID
+	return s.createRunIfNotExists(ctx, r, func(conn *sql.Conn) error {
+		_, err := appendEvent(ctx, conn, id, ev)
+		return err
+	})
+}
+
+func (s *Store) createRunIfNotExists(ctx context.Context, r RunRecord, onCreated func(conn *sql.Conn) error) (RunRecord, bool, error) {
 	inputJSON, err := json.Marshal(r.Inputs)
 	if err != nil {
 		return RunRecord{}, false, err
@@ -354,6 +371,11 @@ INSERT OR IGNORE INTO runs (
 		}
 		n, _ := res.RowsAffected()
 		if n == 1 {
+			if onCreated != nil {
+				if err := onCreated(conn); err != nil {
+					return err // rolls back the run insert too
+				}
+			}
 			result = r
 			created = true
 			return nil
