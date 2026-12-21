@@ -1,0 +1,176 @@
+package server
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/sheringfords/seigo/internal/lease"
+	"github.com/sheringfords/seigo/internal/store"
+)
+
+const (
+	problemTypeInFlight             = "https://seigo.dev/problems/idempotency-in-flight"
+	problemTypeIdempotencyMismatch  = "https://seigo.dev/problems/idempotency-mismatch"
+	problemTypeStaleIncarnation     = "https://seigo.dev/problems/stale-incarnation"
+	problemTypePrincipalRevoked     = "https://seigo.dev/problems/principal-revoked"
+	problemTypeAttestationInvalid   = "https://seigo.dev/problems/attestation-invalid"
+	problemTypeDPoPRequired         = "https://seigo.dev/problems/dpop-required"
+)
+
+// writeProblem writes an RFC 9457 Problem Details response
+// (Content-Type: application/problem+json) while optionally merging
+// caller-supplied extension members.
+func writeProblem(w http.ResponseWriter, status int, problemType, title, detail string, extras map[string]any) {
+	body := map[string]any{
+		"type":   problemType,
+		"title":  title,
+		"status": status,
+		"detail": detail,
+	}
+	for k, v := range extras {
+		body[k] = v
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(body)
+}
+
+// canonicalRequestOrigin derives the canonical scheme+authority for DPoP htu
+// verification. Untrusted X-Forwarded-Host / X-Forwarded-Proto headers are
+// ignored unless trustedProxy is explicitly enabled.
+func (s *Server) canonicalRequestOrigin(r *http.Request) string {
+	if s.publicURL != "" {
+		return strings.TrimRight(s.publicURL, "/")
+	}
+	scheme := "http"
+	if r.TLS != nil {
+		scheme = "https"
+	}
+	host := r.Host
+	if s.trustedProxy {
+		if fp := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")); fp == "http" || fp == "https" {
+			scheme = fp
+		}
+		if fh := strings.TrimSpace(r.Header.Get("X-Forwarded-Host")); fh != "" && !strings.ContainsAny(fh, "/\\ \r\n\t") {
+			host = fh
+		}
+	}
+	return scheme + "://" + host
+}
+
+// tenantFromRequest returns the normalized tenant scope for a request.
+func tenantFromRequest(r *http.Request) string {
+	t := strings.TrimSpace(r.Header.Get("X-Seigo-Tenant-Id"))
+	if t == "" {
+		return "default"
+	}
+	return t
+}
+
+// scopedIdempotencyKey binds a caller's idempotency key to its tenant scope so
+// distinct tenants can safely reuse identical keys with zero collision or leak,
+// while preserving exact legacy key formatting for the default tenant.
+func scopedIdempotencyKey(tenantID, opKey string) string {
+	if tenantID == "" || tenantID == "default" {
+		return opKey
+	}
+	return "tenant:" + tenantID + ":" + opKey
+}
+
+// handleDeviceChallenge issues a single-use server attestation challenge for
+// ProfileAttestedIncarnation workload enrollment.
+func (s *Server) handleDeviceChallenge(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.requireRole(w, r, RoleOperator)
+	if !ok {
+		return
+	}
+	if !p.Enforced {
+		writeProblem(w, http.StatusForbidden, problemTypeAttestationInvalid, "Supervisor Required", "authenticated supervisor required", map[string]any{"error": "authenticated supervisor required"})
+		return
+	}
+	supervisor, err := MTLSIdentity(r, MTLSOptions{AllowCNOnly: s.allowCNOnly})
+	if err != nil || !s.callbackOperator(supervisor.WorkloadID) {
+		writeProblem(w, http.StatusForbidden, problemTypeAttestationInvalid, "Authorized Supervisor Required", "explicitly authorized mTLS supervisor required", map[string]any{"error": "explicitly authorized mTLS supervisor required"})
+		return
+	}
+	s2, ok := s.store.(store.Stage2Store)
+	if !ok {
+		writeProblem(w, http.StatusNotImplemented, problemTypeAttestationInvalid, "Attestation Unavailable", "backend does not support attested enrollment challenges", map[string]any{"error": "attestation_unavailable"})
+		return
+	}
+	var req struct {
+		WorkloadID string `json:"workload_id"`
+	}
+	if !decodeWiringBody(w, r, &req) {
+		return
+	}
+	wid := strings.TrimSpace(req.WorkloadID)
+	if wid == "" || len(wid) > 256 {
+		writeProblem(w, http.StatusBadRequest, problemTypeAttestationInvalid, "Invalid Workload ID", "workload_id is required", map[string]any{"error": "invalid workload_id"})
+		return
+	}
+	var nonceBytes [24]byte
+	if _, err := rand.Read(nonceBytes[:]); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "failed to generate challenge"})
+		return
+	}
+	now := s.now().UTC()
+	exp := now.Add(2 * time.Minute)
+	ch := store.EnrollmentChallengeRow{
+		ChallengeID: "ch_" + rand.Text(),
+		WorkloadID:  wid,
+		Nonce:       hex.EncodeToString(nonceBytes[:]),
+		ExpiresAt:   exp.Format(time.RFC3339Nano),
+		CreatedAt:   now.Format(time.RFC3339Nano),
+	}
+	if err := s2.CreateEnrollmentChallenge(r.Context(), ch); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "failed to persist challenge"})
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"challenge_id": ch.ChallengeID,
+		"workload_id":  ch.WorkloadID,
+		"nonce":        ch.Nonce,
+		"expires_at":   ch.ExpiresAt,
+		"profile":      lease.ProfileAttestedIncarnation,
+	})
+}
+
+// handlePrincipalRevoke durably revokes a principal (and any workload
+// enrollment under that principal ID) so subsequent replays fail closed.
+func (s *Server) handlePrincipalRevoke(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.requireRole(w, r, RoleOperator); !ok {
+		return
+	}
+	s2, ok := s.store.(store.Stage2Store)
+	if !ok {
+		writeJSON(w, http.StatusNotImplemented, map[string]any{"error": "principal revocation unsupported on this backend"})
+		return
+	}
+	var req struct {
+		Principal string `json:"principal"`
+		Reason    string `json:"reason"`
+	}
+	if !decodeWiringBody(w, r, &req) {
+		return
+	}
+	principal := strings.TrimSpace(req.Principal)
+	if principal == "" || len(principal) > 256 {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "principal is required"})
+		return
+	}
+	reason := strings.TrimSpace(req.Reason)
+	if reason == "" {
+		reason = "revoked by operator"
+	}
+	if err := s2.RevokePrincipal(r.Context(), principal, reason, s.nowUTC()); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "failed to revoke principal"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"revoked": true, "principal": principal, "reason": reason})
+}

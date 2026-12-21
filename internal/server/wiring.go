@@ -68,29 +68,69 @@ func (s *Server) authenticateRequest(w http.ResponseWriter, r *http.Request) (*h
 		return r, true
 	}
 	p, ok := s.authenticateIdentity(r)
-	if r.URL.Path != "/v1/webhooks/callback" && r.URL.Path != "/v1/devices/bind" {
+	// Revoked-principal replay denial (T07): fail closed BEFORE any proxy
+	// execution, idempotent replay, or cache read.
+	if ok && p.Enforced && p.Principal != "" && r.URL.Path != "/v1/webhooks/callback" {
+		if s2, hasS2 := s.store.(store.Stage2Store); hasS2 {
+			if reason, revoked, revErr := s2.IsPrincipalRevoked(r.Context(), p.Principal); revErr != nil {
+				writeProblem(w, http.StatusInternalServerError, problemTypePrincipalRevoked, "Revocation Check Failed", "unable to verify principal revocation state", map[string]any{"error": "revocation_check_failed"})
+				return r, false
+			} else if revoked {
+				writeProblem(w, http.StatusForbidden, problemTypePrincipalRevoked, "Principal Revoked", "principal has been revoked: "+reason, map[string]any{"error": "principal_revoked"})
+				return r, false
+			}
+		}
+	}
+	if r.URL.Path != "/v1/webhooks/callback" && r.URL.Path != "/v1/devices/bind" && r.URL.Path != "/v1/devices/challenge" {
 		token := strings.TrimSpace(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
 		issued, bound := s.issuedDeviceToken(r.Context(), token)
 		if s.requireDPoP || bound {
 			if r.URL.Path != "/v1/health" || r.Header.Get("Authorization") != "" || (r.TLS != nil && len(r.TLS.PeerCertificates) > 0) {
-				if !ok || !p.Enforced || !bound || s.publicURL == "" || r.TLS == nil || len(r.Header.Values("DPoP")) != 1 {
-					writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "bound DPoP authentication required"})
+				if !ok || !p.Enforced || !bound || r.TLS == nil || len(r.Header.Values("DPoP")) != 1 {
+					writeProblem(w, http.StatusUnauthorized, problemTypeDPoPRequired, "Bound DPoP Required", "bound DPoP authentication required", map[string]any{"error": "bound DPoP authentication required"})
 					return r, false
 				}
 				if len(r.TLS.PeerCertificates) > 0 {
 					certID, certErr := MTLSIdentity(r, MTLSOptions{AllowCNOnly: s.allowCNOnly})
 					if certErr != nil || certID.WorkloadID != issued.Binding.WorkloadID {
-						writeJSON(w, http.StatusForbidden, map[string]any{"error": "mTLS identity does not match DPoP device binding"})
+						writeProblem(w, http.StatusForbidden, problemTypeStaleIncarnation, "Workload Identity Mismatch", "mTLS identity does not match DPoP device binding", map[string]any{"error": "mTLS identity does not match DPoP device binding"})
 						return r, false
 					}
 				}
+				// T06 clone resistance: verify server-enforced workload incarnation & revocation
+				// BEFORE accepting any DPoP proof, even with a cloned private key.
+				if s2, hasS2 := s.store.(store.Stage2Store); hasS2 {
+					if enroll, exists, eErr := s2.GetWorkloadEnrollment(r.Context(), issued.Binding.WorkloadID); eErr != nil {
+						writeProblem(w, http.StatusInternalServerError, problemTypeStaleIncarnation, "Enrollment Lookup Failed", "unable to verify workload incarnation", map[string]any{"error": "enrollment_lookup_failed"})
+						return r, false
+					} else if exists {
+						if enroll.Revoked {
+							writeProblem(w, http.StatusForbidden, problemTypePrincipalRevoked, "Workload Revoked", "workload enrollment has been revoked", map[string]any{"error": "workload_revoked"})
+							return r, false
+						}
+						if issued.Binding.Incarnation != enroll.Incarnation || issued.Binding.JKT != enroll.JKT {
+							writeProblem(w, http.StatusUnauthorized, problemTypeStaleIncarnation, "Stale Workload Incarnation", "workload incarnation superseded (possible clone or re-enrollment)", map[string]any{"error": "stale_incarnation"})
+							return r, false
+						}
+						if s.identity != nil && s.identity.AuthorityIncarnation > 0 && issued.Binding.AuthorityIncarnation < s.identity.AuthorityIncarnation {
+							writeProblem(w, http.StatusUnauthorized, problemTypeStaleIncarnation, "Stale Authority Incarnation", "token bound to stale authority incarnation", map[string]any{"error": "stale_authority_incarnation"})
+							return r, false
+						}
+					}
+				}
+				origin := s.canonicalRequestOrigin(r)
 				_, err := s.dpop.VerifyBoundDPoP(r.Context(), s.store, issued.Binding, r.Header.Get("DPoP"), lease.DPoPRequest{
-					Method: r.Method, URL: s.publicURL + r.URL.EscapedPath(), AccessToken: token, JKT: issued.Binding.JKT,
+					Method: r.Method, URL: origin + r.URL.EscapedPath(), AccessToken: token, JKT: issued.Binding.JKT,
 				})
 				if err != nil {
-					writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "invalid or replayed DPoP proof"})
+					writeProblem(w, http.StatusUnauthorized, problemTypeDPoPRequired, "Invalid DPoP Proof", "invalid or replayed DPoP proof", map[string]any{"error": "invalid or replayed DPoP proof"})
 					return r, false
 				}
+				profile := issued.Binding.Profile
+				if profile == "" {
+					profile = lease.ProfileSoftwareDPoP
+				}
+				w.Header().Set("X-Seigo-Identity-Profile", profile)
 			}
 		}
 	}
@@ -115,10 +155,14 @@ func (s *Server) handleDeviceBind(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		WorkloadID    string `json:"workload_id"`
-		BootID        string `json:"boot_id"`
-		JKT           string `json:"jkt"`
-		ExpectedEpoch uint64 `json:"expected_epoch"`
+		WorkloadID           string `json:"workload_id"`
+		BootID               string `json:"boot_id"`
+		JKT                  string `json:"jkt"`
+		ExpectedEpoch        uint64 `json:"expected_epoch"`
+		Profile              string `json:"profile,omitempty"`
+		ChallengeID          string `json:"challenge_id,omitempty"`
+		PublicKey            string `json:"public_key,omitempty"`
+		AttestationSignature string `json:"attestation_signature,omitempty"`
 	}
 	if !decodeWiringBody(w, r, &req) {
 		return
@@ -127,10 +171,56 @@ func (s *Server) handleDeviceBind(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]any{"error": "invalid device identity"})
 		return
 	}
+	profile := strings.TrimSpace(req.Profile)
+	if profile == "" {
+		profile = lease.ProfileSoftwareDPoP
+	}
+	if profile != lease.ProfileSoftwareDPoP && profile != lease.ProfileAttestedIncarnation {
+		writeProblem(w, http.StatusBadRequest, problemTypeAttestationInvalid, "Unsupported Identity Profile", "profile must be software_dpop or attested_incarnation", map[string]any{"error": "unsupported_profile"})
+		return
+	}
+	if profile == lease.ProfileAttestedIncarnation {
+		s2, hasS2 := s.store.(store.Stage2Store)
+		if !hasS2 {
+			writeProblem(w, http.StatusNotImplemented, problemTypeAttestationInvalid, "Attestation Unavailable", "backend does not support attested enrollment", map[string]any{"error": "attestation_unavailable"})
+			return
+		}
+		ch, chErr := s2.ConsumeEnrollmentChallenge(r.Context(), req.ChallengeID, req.WorkloadID, s.nowUTC())
+		if chErr != nil {
+			writeProblem(w, http.StatusUnauthorized, problemTypeAttestationInvalid, "Invalid Enrollment Challenge", "challenge invalid, expired, or already consumed", map[string]any{"error": "invalid_challenge"})
+			return
+		}
+		if err := lease.VerifyEnrollmentAttestation(req.PublicKey, req.AttestationSignature, ch.Nonce, req.WorkloadID, req.BootID, req.JKT, req.ExpectedEpoch); err != nil {
+			writeProblem(w, http.StatusUnauthorized, problemTypeAttestationInvalid, "Invalid Attestation Signature", "workload attestation signature verification failed", map[string]any{"error": "invalid_attestation"})
+			return
+		}
+	}
 	binding, err := lease.BindDevice(r.Context(), s.store, req.WorkloadID, req.BootID, req.JKT, req.ExpectedEpoch)
 	if err != nil {
-		writeJSON(w, http.StatusConflict, map[string]any{"error": "device binding conflict"})
+		writeProblem(w, http.StatusConflict, problemTypeStaleIncarnation, "Device Binding Conflict", "device binding conflict", map[string]any{"error": "device binding conflict"})
 		return
+	}
+	authInc := uint64(1)
+	if s.identity != nil && s.identity.AuthorityIncarnation > 0 {
+		authInc = s.identity.AuthorityIncarnation
+	}
+	binding.Profile = profile
+	binding.Incarnation = binding.Epoch
+	binding.AuthorityIncarnation = authInc
+	if s2, hasS2 := s.store.(store.Stage2Store); hasS2 {
+		enrolled, enrollErr := s2.UpsertWorkloadEnrollment(r.Context(), store.WorkloadEnrollmentRow{
+			WorkloadID:           binding.WorkloadID,
+			Profile:              profile,
+			BootID:               binding.BootID,
+			JKT:                  binding.JKT,
+			AuthorityIncarnation: authInc,
+			UpdatedAt:            s.nowUTC(),
+		}, req.ExpectedEpoch)
+		if enrollErr != nil {
+			writeProblem(w, http.StatusConflict, problemTypeStaleIncarnation, "Incarnation Conflict", "workload incarnation conflict", map[string]any{"error": "incarnation_conflict"})
+			return
+		}
+		binding.Incarnation = enrolled.Incarnation
 	}
 	token := rand.Text() + rand.Text()
 	issued := issuedDevice{Binding: binding, ExpiresAt: s.now().Add(time.Hour)}

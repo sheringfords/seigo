@@ -27,6 +27,8 @@ var (
 // RunRecord represents a persisted durable Run in SQLite.
 type RunRecord struct {
 	ID                        string
+	TenantID                  string
+	PrincipalID               string
 	ActionName                string
 	IdempotencyKey            string
 	Inputs                    map[string]string
@@ -188,6 +190,10 @@ CREATE INDEX IF NOT EXISTS idx_events_run_seq ON events(run_id, seq ASC);
 			version: 5,
 			stmts:   RelationalMigrationsSQL(),
 		},
+		{
+			version: 6,
+			stmts:   Stage2SQLiteMigrationsSQL(),
+		},
 	}
 	for _, m := range migrations {
 		var exists int
@@ -290,15 +296,19 @@ func (s *Store) CreateRun(ctx context.Context, r RunRecord) error {
 	if err != nil {
 		return err
 	}
+	tenantID := r.TenantID
+	if tenantID == "" {
+		tenantID = "default"
+	}
 	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
 		_, err := conn.ExecContext(ctx, `
 INSERT INTO runs (
-	id, action_name, idempotency_key, input_json, input_hash, state, dispatch_pid,
+	id, tenant_id, principal_id, action_name, idempotency_key, input_json, input_hash, state, dispatch_pid,
 	command_rendered, exit_code, target_output, verify_output, error_summary,
 	reconciliation_disposition, reconciliation_reason, reconciliation_actor, reconciled_at,
 	created_at, updated_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			r.ID, r.ActionName, r.IdempotencyKey, string(inputJSON), r.InputHash, r.State, r.DispatchPID,
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			r.ID, tenantID, r.PrincipalID, r.ActionName, r.IdempotencyKey, string(inputJSON), r.InputHash, r.State, r.DispatchPID,
 			r.CommandRendered, r.ExitCode, r.TargetOutput, r.VerifyOutput, r.ErrorSummary,
 			r.ReconciliationDisposition, r.ReconciliationReason, r.ReconciliationActor, r.ReconciledAt,
 			r.CreatedAt, r.UpdatedAt,
@@ -315,17 +325,22 @@ func (s *Store) CreateRunIfNotExists(ctx context.Context, r RunRecord) (RunRecor
 	if err != nil {
 		return RunRecord{}, false, err
 	}
+	tenantID := r.TenantID
+	if tenantID == "" {
+		tenantID = "default"
+	}
+	r.TenantID = tenantID
 	var result RunRecord
 	var created bool
 	err = s.withImmediateTx(ctx, func(conn *sql.Conn) error {
 		res, err := conn.ExecContext(ctx, `
 INSERT OR IGNORE INTO runs (
-	id, action_name, idempotency_key, input_json, input_hash, state, dispatch_pid,
+	id, tenant_id, principal_id, action_name, idempotency_key, input_json, input_hash, state, dispatch_pid,
 	command_rendered, exit_code, target_output, verify_output, error_summary,
 	reconciliation_disposition, reconciliation_reason, reconciliation_actor, reconciled_at,
 	created_at, updated_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			r.ID, r.ActionName, r.IdempotencyKey, string(inputJSON), r.InputHash, r.State, r.DispatchPID,
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			r.ID, tenantID, r.PrincipalID, r.ActionName, r.IdempotencyKey, string(inputJSON), r.InputHash, r.State, r.DispatchPID,
 			r.CommandRendered, r.ExitCode, r.TargetOutput, r.VerifyOutput, r.ErrorSummary,
 			r.ReconciliationDisposition, r.ReconciliationReason, r.ReconciliationActor, r.ReconciledAt,
 			r.CreatedAt, r.UpdatedAt,
