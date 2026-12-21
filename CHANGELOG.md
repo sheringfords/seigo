@@ -121,6 +121,50 @@
   to the approver as the same RFC 9457 problem. Previously the approver
   received `200` and the run showed the failure.
 
+### Information flow control (Phase C)
+
+- **Labeled envelopes at the HTTP sink guard (T10).** A request may carry
+  `X-Seigo-IFC-Envelope` (base64 of a signed `ifc` envelope). The guard
+  verifies it against the server identity key and `Options.IFCEnvelopeKeys`,
+  requires its payload to equal the forwarded body, enforces per-target
+  `ifc.sensitive_fields` (pointers such as `/to` that must be trusted) and
+  `ifc.require_envelope`, and accepts declassification/endorsement
+  exceptions in `X-Seigo-IFC-Exceptions` only when signed by a registered
+  authority other than the caller (`Options.IFCExceptions`). The ordinary
+  session-taint check still runs: an envelope never relaxes it. Failures are
+  `403` (`ifc_envelope_required`, `ifc_envelope_invalid`,
+  `ifc_envelope_body_mismatch`, `ifc_exception_invalid`,
+  `ifc_exfiltration_blocked`).
+- **Behaviour change:** if the taint lookup itself fails (for example a
+  storage error), the sink guard now runs and refuses, even for a target
+  with no `ifc:` block. It used to skip the guard.
+- **Disposable child scopes (APPA-style).** `POST /v1/ifc/scopes` forks a
+  child of an IFC session with initial labels and a declared exit shape
+  (`enum`, `bool`, bounded `int`, or an `object` of those; there is no
+  string kind; at most 64 bits per exit). `POST /v1/ifc/scopes/{id}/taint`
+  raises only the child. `POST /v1/ifc/scopes/{id}/exit` returns a
+  conforming value with the parent's labels and a server-signed envelope,
+  and retires the child; a nonconforming value is `403
+  appa_exit_nonconforming` and also retires it. Egress with
+  `X-Seigo-IFC-Scope` is judged with the child's labels; a retired scope is
+  `403 ifc_scope_inactive`.
+- **Cross-session memory taint.** `GET /v1/memory/retrieve?taint_session=true`
+  (with `X-Seigo-IFC-Session`) returns entries above the session's label and
+  first records their labels on the session and principal in durable
+  storage, so the taint survives restarts and reaches later sessions.
+- Taint inside a model (neural or causal taint the proxy cannot see) remains
+  out of scope; see evidence §2.6.
+
+### Proofs (Phase C)
+
+- **Merkle epoch roots** (`internal/proof/merkle.go`): RFC 6962 SHA-256
+  trees, O(log N) inclusion proofs, Ed25519-signed epoch roots chained by the
+  previous root's digest, verified offline. No external anchoring.
+  `GET /v1/runs/{id}/proof?merkle=<batch>[&inclusion_seq=<n>]` returns the
+  bundle with a `MerkleAttestation`; `seigo proof <run> --merkle-batch N
+  --merkle-out FILE` writes one; `seigo verify <bundle> --merkle FILE
+  [--merkle-head HEX]` checks it. The proof bundle format is unchanged.
+
 ### Storage and recovery
 
 - **Migration v8** (SQLite and PostgreSQL) adds `runs.semantic_snapshot`
@@ -189,6 +233,20 @@
     0 anomalies, reproducible per seed.
 - Twelve more mutants cover the snapshot, epoch, frontier, memory and repair
   guards.
+- **TLC run recorded (Phase C).** `scripts/check_tlc.sh` (also
+  `.github/workflows/tlc.yml`, not yet run on GitHub) runs TLC 2.19 over
+  `SeigoKernel` (2,636,340 states) and `SeigoMultiAgent` (2,113,164 states),
+  over runtime traces of the real server and over four negative controls that
+  must fail. The README badge now reflects this recorded run.
+- **Trace validation.** `internal/conformance` checks run-state traces of the
+  real kernel under the fault DST against `SeigoKernel.tla`, and multi-agent
+  DST schedules against `SeigoMultiAgent.tla`. This found four places where
+  the multi-agent spec did not describe the server; the spec now models them
+  (`ToolRuns`, `policy`, `Rollback(from)`, `TargetFail`, `RefuseRetain`,
+  `StrictEpochGuard`). Finding: the guard kernel's exact-epoch check means a
+  run admitted before `POST /v1/epochs/advance` can never be approved.
+- Twelve more mutants cover envelopes, child scopes, memory read taint,
+  Merkle roots and trace validation (45 overlay mutants in total).
 
 ### Documented scope limits for 1.0
 
@@ -196,7 +254,7 @@
   so egress-admitted intents stay in the abandonment ledger. The stdio proxy
   registers no intents and pins no snapshot.
 - Minimal-region saga repair is library-level only.
-- IFC envelopes (`ifc/tree.go`, `ifc/flow.go`) and the Speculator are not
-  wired into HTTP routes.
+- The Speculator is not wired into HTTP routes. IFC envelopes are (above);
+  envelopes carry no expiry or nonce and must cover the exact forwarded body.
 
 See `docs/conformance/evidence-v1.0.md` §2.6.
