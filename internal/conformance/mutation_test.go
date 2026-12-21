@@ -251,6 +251,13 @@ var mutants = []mutant{
 		new:  "return st != nil",
 		pkg:  "./internal/server", run: "^TestPhaseBAbandonedEpochMemoryExcluded$",
 	},
+	{
+		name: "semantic snapshot never drifts (multi-agent DST oracle)", invariant: "I9 (phantom-tool)",
+		file: "internal/server/semantic.go",
+		old:  "if len(fields) > 0 {",
+		new:  "if false && len(fields) > 0 {",
+		pkg:  "./internal/sim", run: "^TestMultiAgentDSTZeroAnomalies$",
+	},
 }
 
 func repoRoot(t *testing.T) string {
