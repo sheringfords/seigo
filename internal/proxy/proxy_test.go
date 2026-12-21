@@ -157,6 +157,8 @@ func TestProxyPassthroughReadOnlyAndCanonicalDeduplication(t *testing.T) {
 		WorkDir:     dir,
 		Store:       st,
 		Identity:    id,
+		// Explicit opt-in: this test exercises annotation-classified passthrough.
+		TrustToolAnnotations: true,
 	})
 	if err != nil {
 		t.Fatal(err)

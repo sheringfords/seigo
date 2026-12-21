@@ -32,7 +32,7 @@ import (
 )
 
 // version is overridable at build time via -ldflags "-X main.version=..."
-var version = "0.7.0"
+var version = "0.7.1"
 
 var (
 	globalStateDir   string
@@ -175,7 +175,7 @@ Commands:
   seigo proof <run-id> [--format terminal|markdown|json] [--state <dir>]
   seigo verify <proof.json>
   seigo mcp [--state <dir>]
-  seigo proxy [--scope <name>] [--state <dir>] [--read-only-tools t1,t2] [--mutating-tools t3,t4] [--timeout 60s] [--webhook <url>] -- <downstream-mcp-cmd> [args...]
+  seigo proxy [--scope <name>] [--state <dir>] [--read-only-tools t1,t2] [--mutating-tools t3,t4] [--trust-tool-annotations] [--timeout 60s] [--webhook <url>] -- <downstream-mcp-cmd> [args...]
   seigo watch [--interval 500ms] [--json] [--from-start] [--state <dir>]
   seigo serve [--listen 127.0.0.1:7700] [--state <dir>] [--dsn postgres://...] [--webhook <url>]
   seigo tx <begin|step|commit-step|compensate|status|list> [args...]
@@ -627,6 +627,7 @@ func cmdProxy(args []string) int {
 	dsnFlag := fs.String("dsn", "", "PostgreSQL DSN (or set SEIGO_DSN)")
 	webhookFlag := fs.String("webhook", "", "webhook URL for UNCERTAIN/blocked replay alerts")
 	readOnlyCSV := fs.String("read-only-tools", "", "comma-separated tool names treated as read-only")
+	trustHints := fs.Bool("trust-tool-annotations", false, "let the downstream server's readOnlyHint classify unconfigured tools as read-only (off: unconfigured tools are effectful)")
 	mutatingCSV := fs.String("mutating-tools", "", "comma-separated tool names forced to be treated as mutating")
 	timeoutStr := fs.String("timeout", "60s", "per-call timeout waiting for downstream MCP response")
 	agentIDFlag := fs.String("agent-id", "", "agent identity for Airlock quarantine & provenance tracking")
@@ -635,7 +636,7 @@ func cmdProxy(args []string) int {
 	}
 	cmdArgs := fs.Args()
 	if len(cmdArgs) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: seigo proxy [--scope <name>] [--agent-id <id>] [--state <dir>] [--read-only-tools t1,t2] [--mutating-tools t3,t4] [--timeout 60s] [--webhook <url>] -- <downstream-mcp-cmd> [args...]")
+		fmt.Fprintln(os.Stderr, "usage: seigo proxy [--scope <name>] [--agent-id <id>] [--state <dir>] [--read-only-tools t1,t2] [--mutating-tools t3,t4] [--trust-tool-annotations] [--timeout 60s] [--webhook <url>] -- <downstream-mcp-cmd> [args...]")
 		return 2
 	}
 	timeout, err := time.ParseDuration(strings.TrimSpace(*timeoutStr))
@@ -678,13 +679,15 @@ func cmdProxy(args []string) int {
 		Scope:         resolvedScope,
 		ReadOnlyTools: splitCSV(*readOnlyCSV),
 		MutatingTools: splitCSV(*mutatingCSV),
-		CallTimeout:   timeout,
-		WorkDir:       wd,
-		Config:        cfg,
-		Guard:         guard.Request{AgentID: resolvedAgentID},
-		Notifier:      notifier,
-		Store:         st,
-		Identity:      id,
+		// The downstream server is untrusted unless the operator opts in.
+		TrustToolAnnotations: *trustHints,
+		CallTimeout:          timeout,
+		WorkDir:              wd,
+		Config:               cfg,
+		Guard:                guard.Request{AgentID: resolvedAgentID},
+		Notifier:             notifier,
+		Store:                st,
+		Identity:             id,
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)

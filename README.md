@@ -151,7 +151,7 @@ seigo verify <proof.json>
 seigo serve [--listen 127.0.0.1:7700] [--state <dir>] [--dsn postgres://...] [--webhook <url>]
 seigo connect --harness <claude|codex|cursor|mcp|http> --server <url> --target <name>
 seigo connect --stdio --server <url> --target <name>
-seigo proxy [--scope <name>] [--state <dir>] -- <downstream-mcp-cmd> [args...]
+seigo proxy [--scope <name>] [--state <dir>] [--trust-tool-annotations] -- <downstream-mcp-cmd> [args...]
 seigo wrap <claude|codex|cursor|generic> [--scope <name>] -- <mcp-cmd> [args...]
 seigo tx <begin|step|commit-step|compensate|status|list> [args...]
 seigo quarantine <agent-or-run-id> [--tx <tx-id>] [--reason "..."] [--state <dir>]
