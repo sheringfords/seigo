@@ -52,6 +52,9 @@ type Config struct {
 	Guards         *GuardPolicy            `yaml:"guards,omitempty"`
 	AgentTokens    map[string]string       `yaml:"agent_tokens,omitempty"`    // principal -> bearer token
 	OperatorTokens map[string]string       `yaml:"operator_tokens,omitempty"` // principal -> bearer token
+	// PrincipalTenants binds authenticated principals (token labels or
+	// namespaced workload IDs) to tenants. Tenancy is never caller-selected.
+	PrincipalTenants map[string]string `yaml:"principal_tenants,omitempty"`
 }
 
 // StringList unmarshals either a single YAML string or a YAML sequence of strings.

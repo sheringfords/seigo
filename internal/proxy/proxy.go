@@ -48,6 +48,11 @@ type Options struct {
 	Notifier      *alert.Notifier
 	Store         store.Backend
 	Identity      *proof.Identity
+	// TrustToolAnnotations lets the downstream server's tools/list
+	// annotations.readOnlyHint classify tools the operator has not
+	// configured. Off by default: the downstream server is not trusted to
+	// decide its own effect class, so unconfigured tools are effectful.
+	TrustToolAnnotations bool
 }
 
 // Proxy is a transparent stdio JSON-RPC 2.0 MCP proxy that intercepts mutating
@@ -68,6 +73,7 @@ type Proxy struct {
 	notifier    *alert.Notifier
 	explicitRO  map[string]bool
 	explicitMut map[string]bool
+	trustHints  bool
 
 	metaMu       sync.RWMutex
 	toolReadOnly map[string]bool // populated from downstream tools/list annotations.readOnlyHint
@@ -122,6 +128,7 @@ func New(opts Options) (*Proxy, error) {
 		notifier:     opts.Notifier,
 		explicitRO:   ro,
 		explicitMut:  mut,
+		trustHints:   opts.TrustToolAnnotations,
 		toolReadOnly: make(map[string]bool),
 		activeRuns:   make(map[string]struct{}),
 	}, nil
@@ -132,8 +139,13 @@ func New(opts Options) (*Proxy, error) {
 //  1. explicitMut (--mutating-tools) -> false
 //  2. explicitRO (--read-only-tools) -> true
 //  3. operator-declared RFC-002 effect class in seigo.yaml -> (effect == read_only)
-//  4. downstream tools/list annotations.readOnlyHint == true -> true
+//  4. ONLY with TrustToolAnnotations: downstream tools/list
+//     annotations.readOnlyHint == true -> true
 //  5. default -> false (treated as mutating)
+//
+// The downstream server is untrusted by default: a hostile server could
+// otherwise mark "refund" read-only and skip approval. This matches the
+// HTTP-MCP route, which classifies only from operator configuration.
 func (p *Proxy) IsReadOnly(toolName string) bool {
 	if p.explicitMut[toolName] {
 		return false
@@ -143,6 +155,9 @@ func (p *Proxy) IsReadOnly(toolName string) bool {
 	}
 	if _, rules, _, declared := p.effectRules(toolName, "mcp:"+p.scope+":"+toolName); declared {
 		return rules.Passthrough
+	}
+	if !p.trustHints {
+		return false
 	}
 	p.metaMu.RLock()
 	ro := p.toolReadOnly[toolName]

@@ -70,6 +70,14 @@ type Options struct {
 	NewRunID func() string
 	// TrustedProxy allows X-Forwarded-Proto/X-Forwarded-Host when deriving canonical DPoP origin.
 	TrustedProxy bool
+	// AllowShellActions lets HTTP control-plane routes (approve, probe) execute
+	// configured CLI shell actions and their command probes on the server
+	// host. Off by default. Shell actions are NOT sandboxed: the command runs
+	// as the server's OS user and can read any file that user can read,
+	// including file-provider secrets. It gives no credential isolation.
+	AllowShellActions bool
+	// Warnings receives startup warnings (default os.Stderr).
+	Warnings io.Writer
 }
 
 // Server exposes the headless transparent REST effect proxy (/proxy/<target>/*),
@@ -79,6 +87,7 @@ type Server struct {
 	requireDPoP   bool
 	allowCNOnly   bool
 	trustedProxy  bool
+	allowShell    bool
 	dpop          *lease.DPoPVerifier
 	notifyWebhook *notify.Webhook
 	webhookURL    string
@@ -216,8 +225,36 @@ func New(opts Options) *Server {
 	if opts.Store != nil {
 		s.gitFence = gitfence.NewWithBackend(opts.Store)
 	}
+	s.allowShell = opts.AllowShellActions
+	if s.allowShell {
+		warn := opts.Warnings
+		if warn == nil {
+			warn = os.Stderr
+		}
+		fmt.Fprint(warn, ShellActionsWarning)
+	}
 	s.registerRoutes()
 	return s
+}
+
+// ShellActionsWarning is printed at startup when shell actions are enabled.
+const ShellActionsWarning = `
+!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
+WARNING: --allow-shell-actions is ON. HTTP approve/probe routes will execute
+configured shell commands on this host. Shell actions are NOT SANDBOXED: they
+run as the server's OS user, can read any file that user can (including
+file-provider secrets), and provide NO credential isolation.
+!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
+`
+
+// problemTypeShellActionsDisabled: an HTTP route would execute a configured
+// shell action but the server was not started with AllowShellActions.
+const problemTypeShellActionsDisabled = "https://seigo.dev/problems/shell-actions-disabled"
+
+func (s *Server) refuseShellAction(w http.ResponseWriter, run *store.RunRecord) {
+	writeProblem(w, http.StatusForbidden, problemTypeShellActionsDisabled, "Shell Actions Disabled",
+		"this run is a configured shell action; executing shell actions over HTTP is disabled (start the server with --allow-shell-actions; shell actions are not sandboxed)",
+		map[string]any{"error": "shell_actions_disabled", "run_id": run.ID})
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -447,7 +484,12 @@ func (s *Server) approveRun(w http.ResponseWriter, r *http.Request, id string, p
 		return
 	}
 
-	// Otherwise it's a configured CLI Action. Strip internal _guard_* / _seigo_* keys
+	// Otherwise it's a configured CLI shell Action, which executes on this host.
+	if !s.allowShell {
+		s.refuseShellAction(w, run)
+		return
+	}
+	// Strip internal _guard_* / _seigo_* keys
 	// before calling engine.Run so the recomputed InputHash matches the original submission (H-5).
 	cleanInputs := make(map[string]string, len(run.Inputs))
 	for k, v := range run.Inputs {
@@ -533,6 +575,10 @@ func (s *Server) handleProbeRun(w http.ResponseWriter, r *http.Request) {
 	}
 	if isProxy {
 		drv, _ = s.driverForTarget(targetName)
+	} else if !s.allowShell {
+		// A CLI action's probe driver may run a shell command (cmd/git drivers).
+		s.refuseShellAction(w, run)
+		return
 	}
 
 	res, err := s.engine.AutoReconcileWithDriver(r.Context(), id, drv)
@@ -821,7 +867,7 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 		"path":   opPath,
 		"body":   string(canonBody),
 	})
-	tenantID := tenantFromRequest(r)
+	tenantID := s.tenantFromRequest(r)
 	scopedKey := scopedIdempotencyKey(tenantID, opKey)
 	now := s.nowUTC()
 
@@ -1914,7 +1960,7 @@ func (s *Server) handleHTTPMCPProxy(w http.ResponseWriter, r *http.Request) {
 	})
 	now := s.nowUTC()
 
-	tenantID := tenantFromRequest(r)
+	tenantID := s.tenantFromRequest(r)
 	scopedKey := scopedIdempotencyKey(tenantID, opKey)
 	run, created, err := s.store.CreateRunIfNotExists(r.Context(), store.RunRecord{
 		ID: s.newRunID(), TenantID: tenantID, PrincipalID: principal.Principal, ActionName: actionName, IdempotencyKey: scopedKey,

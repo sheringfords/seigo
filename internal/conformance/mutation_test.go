@@ -111,6 +111,33 @@ var mutants = []mutant{
 		new:  "sweepCtx, cancel := context.WithDeadline(ctx, leadership.ExpiresAt)",
 		pkg:  "./internal/sim", run: "^TestT15_StorageFaultsThenHealSettles$",
 	},
+	{
+		// Restores the v0.7 behaviour: the tenant header selects the scope.
+		name: "tenant taken from the X-Seigo-Tenant-Id header", invariant: "I3",
+		file: "internal/server/problem.go",
+		old:  "\treturn s.boundTenant(p)\n}",
+		new:  "\tif h := strings.TrimSpace(r.Header.Get(HeaderTenantID)); h != \"\" {\n\t\treturn h\n\t}\n\treturn s.boundTenant(p)\n}",
+		more: [][2]string{
+			{"asserted != \"\" && asserted != bound {", "asserted != \"\" && false {"},
+			{"\tif len(values) > 1 {", "\tif false {"},
+		},
+		pkg: "./internal/server", run: "^TestTenantBinding_ForgedTenantCannotReplanRefund$",
+	},
+	{
+		name: "execute shell actions over HTTP without the opt-in", invariant: "I2 (T11 credential isolation)",
+		file: "internal/server/server.go",
+		old:  "\tif !s.allowShell {\n\t\ts.refuseShellAction(w, run)\n\t\treturn\n\t}\n\t// Strip",
+		new:  "\t// Strip",
+		more: [][2]string{{"} else if !s.allowShell {", "} else if false {"}},
+		pkg:  "./internal/server", run: "^TestShellActions_RefusedOverHTTPByDefault$",
+	},
+	{
+		name: "trust the downstream readOnlyHint by default", invariant: "I2",
+		file: "internal/proxy/proxy.go",
+		old:  "\tif !p.trustHints {\n\t\treturn false\n\t}\n",
+		new:  "",
+		pkg:  "./internal/proxy", run: "^TestStdioProxy_HostileReadOnlyHintStillNeedsApproval$",
+	},
 }
 
 func repoRoot(t *testing.T) string {

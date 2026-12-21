@@ -152,6 +152,8 @@ func TestRound3_H2_H3_H5_H6_Ma_FenceRenewal_DottedShadow_CLIApprove_ProbeRedact_
 	}
 	srv := New(Options{
 		Config: cfg, Store: st, Identity: id, WorkDir: dir, StateDir: dir,
+		// H-5 approves a CLI shell action over HTTP: an explicit opt-in.
+		AllowShellActions: true, Warnings: io.Discard,
 		Drivers: map[string]reconcile.Driver{
 			"secretprobe": &reconcile.HTTPDriver{
 				URL:        upstream.URL + "/probe?api_key=SUPERSECRET123",

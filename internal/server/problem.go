@@ -66,13 +66,56 @@ func (s *Server) canonicalRequestOrigin(r *http.Request) string {
 	return scheme + "://" + host
 }
 
-// tenantFromRequest returns the normalized tenant scope for a request.
-func tenantFromRequest(r *http.Request) string {
-	t := strings.TrimSpace(r.Header.Get("X-Seigo-Tenant-Id"))
-	if t == "" {
+// HeaderTenantID names the tenant a caller believes it acts for. It is an
+// assertion checked against the authenticated binding, never a selector.
+const HeaderTenantID = "X-Seigo-Tenant-Id"
+
+// problemTypeTenantMismatch: the request asserted a tenant other than the one
+// bound to its authenticated principal.
+const problemTypeTenantMismatch = "https://seigo.dev/problems/tenant-mismatch"
+
+// boundTenant returns the tenant bound to an authenticated principal.
+//
+// When authentication is enforced the tenant comes only from the server-side
+// binding (AuthConfig.PrincipalTenants, keyed by token label or namespaced
+// workload ID). When no authentication is configured (local development) every
+// request is in the "default" tenant: an unauthenticated caller cannot select
+// a tenant, so multi-tenant isolation requires authentication.
+func (s *Server) boundTenant(p authPrincipal) string {
+	if p.Enforced && p.Principal != "" {
+		if t := strings.TrimSpace(s.auth.PrincipalTenants[p.Principal]); t != "" {
+			return t
+		}
+	}
+	return "default"
+}
+
+// checkTenantAssertion compares an optional X-Seigo-Tenant-Id header with the
+// bound tenant. An absent header means "use the bound tenant"; any other value
+// that differs is refused.
+func (s *Server) checkTenantAssertion(r *http.Request, p authPrincipal) (string, bool) {
+	bound := s.boundTenant(p)
+	values := r.Header.Values(HeaderTenantID)
+	if len(values) > 1 {
+		return bound, false
+	}
+	if len(values) == 1 {
+		if asserted := strings.TrimSpace(values[0]); asserted != "" && asserted != bound {
+			return bound, false
+		}
+	}
+	return bound, true
+}
+
+// tenantFromRequest returns the tenant bound to the request's authenticated
+// principal. It never reads the tenant header: authenticateRequest has already
+// refused requests whose header disagrees with the binding.
+func (s *Server) tenantFromRequest(r *http.Request) string {
+	p, ok := s.authenticate(r)
+	if !ok {
 		return "default"
 	}
-	return t
+	return s.boundTenant(p)
 }
 
 // scopedIdempotencyKey binds a caller's idempotency key to its tenant scope so
