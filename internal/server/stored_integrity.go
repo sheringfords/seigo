@@ -1,0 +1,106 @@
+package server
+
+// T15: stored-request integrity at dispatch.
+//
+// SQLite has no page checksums by default, so a bit flip inside a run row's
+// input_json is read back silently, and PostgreSQL only detects page
+// corruption when data checksums are enabled. A run admitted (and possibly
+// approved) for one request must never dispatch different bytes. Before any
+// dispatch from stored inputs (approval, controlled retry) the admitted
+// descriptor is recomputed from the stored target, method, path, query and
+// body and compared with run.InputHash, which was fixed at admission and is
+// carried in the signed pending/approval events. A mismatch fails closed.
+//
+// Scope: this detects corruption of the fields that define the effect. It
+// does not detect a coordinated rewrite of both the inputs and input_hash
+// (an attacker with database write access); the signed event chain is the
+// control for that, and is verified on export, not on every dispatch.
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/url"
+	"strings"
+
+	"github.com/sheringfords/seigo/internal/config"
+	"github.com/sheringfords/seigo/internal/identity"
+	"github.com/sheringfords/seigo/internal/proof"
+	"github.com/sheringfords/seigo/internal/protocol"
+	"github.com/sheringfords/seigo/internal/store"
+)
+
+const problemTypeStoredRequestCorrupt = "https://seigo.dev/problems/stored-request-corrupt"
+
+var errStoredRequestCorrupt = errors.New("stored request does not match its admitted descriptor (storage corruption suspected); refusing to dispatch")
+
+// storedDescriptorHash recomputes the admission descriptor hash from a run's
+// stored inputs, mirroring the REST and MCP admission paths.
+func storedDescriptorHash(target config.TargetConfig, run store.RunRecord) (string, bool, error) {
+	in := run.Inputs
+	targetName := in["_seigo_target"]
+	if targetName == "" {
+		return "", false, nil // not a proxy run
+	}
+	if in["_seigo_is_mcp"] == "true" {
+		var rpc struct {
+			Params struct {
+				Name      string          `json:"name"`
+				Arguments json.RawMessage `json:"arguments"`
+			} `json:"params"`
+		}
+		if err := json.Unmarshal([]byte(in["_http_body"]), &rpc); err != nil {
+			return "", true, fmt.Errorf("stored MCP body: %w", err)
+		}
+		if rpc.Params.Name != in["tool"] {
+			return "", true, errors.New("stored MCP tool name disagrees with body")
+		}
+		canonArgs := string(rpc.Params.Arguments)
+		if len(rpc.Params.Arguments) > 0 {
+			if jcs, err := protocol.JCS(rpc.Params.Arguments); err == nil {
+				canonArgs = string(jcs)
+			}
+		}
+		h, err := proof.HashInputs(map[string]string{"target": targetName, "tool": rpc.Params.Name, "arguments": canonArgs})
+		return h, true, err
+	}
+	path, ok := in["_http_path"]
+	if !ok {
+		return "", false, nil // legacy run without a stored path: not checkable
+	}
+	query := ""
+	if su, err := url.Parse(in["_http_url"]); err == nil {
+		query = su.RawQuery // same derivation as upstreamForRun
+	}
+	_, cleanPath, canonQuery, err := resolveSafeUpstreamURL(target.BaseURL, strings.TrimPrefix(path, "/"), query)
+	if err != nil {
+		return "", true, err
+	}
+	opPath := cleanPath
+	if canonQuery != "" {
+		opPath += "?" + canonQuery
+	}
+	canonBody, _ := identity.CanonicalArgsJSON([]byte(in["_http_body"]))
+	h, err := proof.HashInputs(map[string]string{"target": targetName, "method": in["_http_method"], "path": opPath, "body": string(canonBody)})
+	return h, true, err
+}
+
+// verifyStoredRequest fails closed when a proxy run's stored request no
+// longer matches its admitted descriptor.
+func verifyStoredRequest(target config.TargetConfig, run store.RunRecord) error {
+	h, checkable, err := storedDescriptorHash(target, run)
+	if !checkable {
+		return nil
+	}
+	if err == nil && h == run.InputHash {
+		return nil
+	}
+	// Rows admitted by v0.7 (MCP) and seeded/legacy rows carry the hash of
+	// the whole inputs map instead of the descriptor. That hash also covers
+	// _http_body, _http_path and _http_url, so it detects the same
+	// corruption.
+	if legacy, lerr := proof.HashInputs(run.Inputs); lerr == nil && legacy == run.InputHash {
+		return nil
+	}
+	return errStoredRequestCorrupt
+}

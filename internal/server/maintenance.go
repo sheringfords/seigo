@@ -148,7 +148,10 @@ func (s *Server) Sweep(ctx context.Context, leadership store.Leadership) error {
 	if leadership.Owner == "" || leadership.Epoch == 0 || !leadership.ExpiresAt.After(s.now()) {
 		return store.ErrLeadershipLost
 	}
-	sweepCtx, cancel := context.WithDeadline(ctx, leadership.ExpiresAt)
+	// The deadline is the leadership's remaining duration on the server's own
+	// clock; a wall-clock deadline from an injected-clock expiry aborted
+	// recovery immediately (found by the T15 heal phase).
+	sweepCtx, cancel := context.WithTimeout(ctx, leadership.ExpiresAt.Sub(s.now()))
 	defer cancel()
 	if err := s.recoverMemoryRollbacks(sweepCtx); err != nil {
 		return err

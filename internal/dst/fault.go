@@ -183,6 +183,7 @@ type FaultInjector struct {
 	allowOnly  map[uint64]bool
 	replay     []FaultEvent
 	diverged   error
+	quiesced   bool
 
 	netDrop, netTimeout, net5xx, netDelay uint64
 	stBusy, stCrash, stKill               uint64
@@ -266,6 +267,15 @@ func (f *FaultInjector) AllowOnly(seqs ...uint64) *FaultInjector {
 	return f
 }
 
+// Quiesce stops all fault injection from now on (the "heal" phase: faults
+// stop and connectivity is restored). Later decisions still consume their
+// RNG draws and are recorded as suppressed, so traces stay aligned.
+func (f *FaultInjector) Quiesce() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.quiesced = true
+}
+
 func (f *FaultInjector) nowLocked() int64 {
 	if f.clock == nil {
 		return 0
@@ -296,7 +306,7 @@ func (f *FaultInjector) decide(domain, op, target string, choose func(roll, aux 
 		if ev.Kind != FaultNone && f.cfg.MaxFaults > 0 && f.injected >= f.cfg.MaxFaults {
 			ev = FaultEvent{Kind: FaultNone}
 		}
-		if ev.Kind != FaultNone && (f.suppressed[f.seq] || (f.allowOnly != nil && !f.allowOnly[f.seq])) {
+		if ev.Kind != FaultNone && (f.quiesced || f.suppressed[f.seq] || (f.allowOnly != nil && !f.allowOnly[f.seq])) {
 			ev = FaultEvent{Kind: FaultNone, Suppressed: true}
 		}
 	}

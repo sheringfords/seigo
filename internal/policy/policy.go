@@ -384,7 +384,9 @@ func decodeUniqueJSONWithFirst(dec *json.Decoder, tok json.Token) (any, error) {
 			if !ok {
 				return nil, fmt.Errorf("expected string key, got %T", kTok)
 			}
-			lower := strings.ToLower(key)
+			// seigo.profile.v1 fold (shared with protocol.FoldKey and the
+			// SDKs): one rule every client can reproduce exactly.
+			lower := foldKey(key)
 			if prev, dup := seenLower[lower]; dup {
 				return nil, fmt.Errorf("duplicate JSON key %q (conflicts with %q)", key, prev)
 			}
@@ -555,4 +557,19 @@ func toString(v any) string {
 	default:
 		return fmt.Sprintf("%v", v)
 	}
+}
+
+// foldKey mirrors protocol.FoldKey (policy cannot import protocol).
+func foldKey(k string) string {
+	return strings.Map(func(r rune) rune {
+		switch {
+		case r >= 'A' && r <= 'Z':
+			return r + ('a' - 'A')
+		case r == '\u212a':
+			return 'k'
+		case r == '\u017f':
+			return 's'
+		}
+		return r
+	}, k)
 }

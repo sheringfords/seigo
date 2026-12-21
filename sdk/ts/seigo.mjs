@@ -122,4 +122,4 @@ export function seigoGuard(client, target, path, buildPayload) {
 }
 
 export {canonical_key, downstream_idempotency_key, encode_fence_token,
-  parse_fence_token, jcs, strict_loads, verify_receipt} from "./src/protocol.mjs";
+  parse_fence_token, jcs, strict_loads, verify_receipt, fold_key} from "./src/protocol.mjs";
