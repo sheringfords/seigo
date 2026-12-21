@@ -134,6 +134,12 @@ func (s *Server) authenticateRequest(w http.ResponseWriter, r *http.Request) (*h
 			}
 		}
 	}
+	if ok {
+		if bound, match := s.checkTenantAssertion(r, p); !match {
+			writeProblem(w, http.StatusForbidden, problemTypeTenantMismatch, "Tenant Mismatch", "request tenant does not match the tenant bound to the authenticated principal", map[string]any{"error": "tenant_mismatch", "bound_tenant": bound})
+			return r, false
+		}
+	}
 	return r.WithContext(context.WithValue(r.Context(), authContextKey{}, authenticatedRequest{p, ok})), true
 }
 
@@ -577,7 +583,7 @@ func (s *Server) forwardCachedPassthrough(w http.ResponseWriter, r *http.Request
 	// observation version and the epoch.
 	key := speculate.CacheKey{
 		Principal: p.Principal, DescriptorHash: hex.EncodeToString(hash[:]), SessionID: session, Epoch: epoch,
-		Tenant: tenantFromRequest(r), ReaderScope: p.Principal, ToolVersion: targetToolVersion(target),
+		Tenant: s.tenantFromRequest(r), ReaderScope: p.Principal, ToolVersion: targetToolVersion(target),
 		ObservationVersion: strings.TrimSpace(r.Header.Get(speculate.HeaderObservationVersion)),
 	}
 	if raw, hit := s.speculation.Get(key); hit {

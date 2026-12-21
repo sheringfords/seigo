@@ -41,7 +41,11 @@ func TestT13_HintsNeverChangeAdmissionAndCacheIsScoped(t *testing.T) {
 	s := v07Server(t, Options{Config: &config.Config{Version: 1, Targets: map[string]config.TargetConfig{
 		"read":     {BaseURL: upstream.URL, Effect: "read_only", ReadOnlyRoutes: []string{"POST /search"}},
 		"approval": {BaseURL: upstream.URL, RequireApproval: true},
-	}}})
+	}}, Auth: AuthConfig{
+		AgentTokens:      map[string]string{"agent-test-token": "worker", "globex-token": "globex-worker"},
+		OperatorTokens:   map[string]string{"operator-test-token": "supervisor", "other-test-token": "other"},
+		PrincipalTenants: map[string]string{"worker": "acme", "globex-worker": "globex"},
+	}})
 	ts := httptest.NewServer(s)
 	defer ts.Close()
 	c := ts.Client()
@@ -90,7 +94,11 @@ func TestT13_HintsNeverChangeAdmissionAndCacheIsScoped(t *testing.T) {
 	if h := read("agent-test-token", hdr(hints)); h.Get("X-Seigo-Speculation-Cache") != "hit" || reads.Load() != 1 {
 		t.Fatal("hints altered the cached read decision")
 	}
-	if h := read("agent-test-token", hdr(map[string]string{"X-Seigo-Tenant-Id": "globex"})); h.Get("X-Seigo-Speculation-Cache") == "hit" || reads.Load() != 2 {
+	// A forged tenant header cannot re-scope the cache: it is refused outright.
+	if status, _, _ := v07Request(t, c, ts.URL, "POST", "/proxy/read/search", "agent-test-token", map[string]any{"q": "same"}, hdr(map[string]string{"X-Seigo-Tenant-Id": "globex"})); status != http.StatusForbidden || reads.Load() != 1 {
+		t.Fatalf("forged tenant header: status=%d reads=%d", status, reads.Load())
+	}
+	if h := read("globex-token", hdr(map[string]string{"X-Seigo-Tenant-Id": "globex"})); h.Get("X-Seigo-Speculation-Cache") == "hit" || reads.Load() != 2 {
 		t.Fatal("cached observation crossed tenants")
 	}
 	if h := read("agent-test-token", hdr(map[string]string{speculate.HeaderObservationVersion: "etag-2"})); h.Get("X-Seigo-Speculation-Cache") == "hit" || reads.Load() != 3 {
@@ -104,8 +112,9 @@ func TestT13_HintsNeverChangeAdmissionAndCacheIsScoped(t *testing.T) {
 	// 3. Revocation purges every cached observation of the principal.
 	status, _, _ = v07Request(t, c, ts.URL, "POST", "/v1/principals/revoke", "operator-test-token", map[string]any{"principal": "worker", "reason": "t13"}, nil)
 	v07Status(t, status, 200)
-	if s.speculation.Len() != 0 {
-		t.Fatalf("revocation left %d cached entries", s.speculation.Len())
+	// Only the other tenant's principal (globex-worker) keeps its one entry.
+	if s.speculation.Len() != 1 {
+		t.Fatalf("revocation left %d cached entries, want only globex-worker's 1", s.speculation.Len())
 	}
 	status, h, _ := v07Request(t, c, ts.URL, "POST", "/proxy/read/search", "agent-test-token", map[string]any{"q": "same"}, hdr(nil))
 	if status == 200 && h.Get("X-Seigo-Speculation-Cache") == "hit" {

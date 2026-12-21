@@ -192,6 +192,12 @@ func TestStage2_T01_T07_TenantUniquenessRFC9457AndRevokedReplayDenial(t *testing
 				"api": {BaseURL: upstream.URL},
 			},
 		},
+		// Tenancy is bound to the authenticated principal, never chosen by a header.
+		Auth: AuthConfig{
+			AgentTokens:      map[string]string{"agent-test-token": "worker", "tenant-b-token": "worker-b"},
+			OperatorTokens:   map[string]string{"operator-test-token": "supervisor"},
+			PrincipalTenants: map[string]string{"worker": "tenant-a", "worker-b": "tenant-b"},
+		},
 	})
 	ts := httptest.NewServer(s)
 	defer ts.Close()
@@ -202,7 +208,7 @@ func TestStage2_T01_T07_TenantUniquenessRFC9457AndRevokedReplayDenial(t *testing
 		"X-Seigo-Tenant-Id": "tenant-a",
 	})
 	v07Status(t, status, 200)
-	status, _, _ = v07Request(t, ts.Client(), ts.URL, "POST", "/proxy/api/charge", "agent-test-token", map[string]any{"amount": 99}, map[string]string{
+	status, _, _ = v07Request(t, ts.Client(), ts.URL, "POST", "/proxy/api/charge", "tenant-b-token", map[string]any{"amount": 99}, map[string]string{
 		"X-Seigo-Key":       "order-shared-1",
 		"X-Seigo-Tenant-Id": "tenant-b",
 	})

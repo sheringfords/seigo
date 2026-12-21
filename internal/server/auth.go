@@ -37,6 +37,11 @@ type AuthConfig struct {
 	MTLSOperators  map[string]bool   // namespaced workload IDs explicitly granted operator role
 	AgentTokens    map[string]string // token -> principal label
 	OperatorTokens map[string]string // token -> principal label
+	// PrincipalTenants binds an authenticated principal (token label or
+	// namespaced mTLS/DPoP workload ID) to its tenant. The tenant is never
+	// taken from the request: an X-Seigo-Tenant-Id header that disagrees with
+	// the bound tenant is refused. Unlisted principals are bound to "default".
+	PrincipalTenants map[string]string
 }
 
 func (a AuthConfig) Enabled() bool {
