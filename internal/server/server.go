@@ -121,8 +121,12 @@ type Server struct {
 	memory            *memory.Store
 	httpClient        *http.Client
 	nowFn             func() time.Time
+	abandon           *epoch.Coordinator
 	newRunIDFn        func() string
 	mux               *http.ServeMux
+
+	// testHookBeforeExecGuards is nil outside tests.
+	testHookBeforeExecGuards func(store.RunRecord)
 }
 
 // New constructs a Server ready to mount on an http.Server or httptest.Server.
@@ -218,6 +222,7 @@ func New(opts Options) *Server {
 		memory:      memory.New(opts.Store, opts.Identity, memory.Options{}),
 		httpClient:  httpClient,
 		nowFn:       nowFn,
+		abandon:     &epoch.Coordinator{KV: opts.Store, Now: nowFn},
 		newRunIDFn:  newRunIDFn,
 		mux:         http.NewServeMux(),
 	}
@@ -492,11 +497,28 @@ func (s *Server) approveRun(w http.ResponseWriter, r *http.Request, id string, p
 		s.refuseShellAction(w, run)
 		return
 	}
+	// v0.8 B1: refuse an approval whose pinned semantic snapshot drifted,
+	// before the one-shot token is consumed. The run stays awaiting
+	// approval; the drift is recorded as a signed event.
+	if err := s.checkSnapshot(r.Context(), *run); err != nil {
+		if d, ok := asDrift(err); ok {
+			s.recordSnapshotDrift(r.Context(), *run, "approval-gate", d)
+			writeSnapshotDrift(w, *run, d)
+			return
+		}
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "semantic_snapshot_unavailable", "run_id": run.ID})
+		return
+	}
 	if !s.redeemApprovalToken(w, r, *run, actor, token) {
 		return
 	}
 	if isProxy {
 		res, status, dispatchErr := s.dispatchApprovedProxyRun(r.Context(), *run, targetName, actor)
+		var problem *capturedProblem
+		if errors.As(dispatchErr, &problem) {
+			problem.write(w)
+			return
+		}
 		if dispatchErr != nil {
 			payload := map[string]any{"error": dispatchErr.Error()}
 			if res != nil {
@@ -951,6 +973,12 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 		inputs["_seigo_business_intent"] = intentID
 	}
 
+	// v0.8 B1/B2: pin the semantic snapshot and bind the validated epoch.
+	snapshot, ok := s.admitSemantics(w, r.Context(), targetName, target, "", false, gc, inputs)
+	if !ok {
+		return
+	}
+
 	candidate := store.RunRecord{
 		ID:              s.newRunID(),
 		TenantID:        tenantID,
@@ -963,6 +991,8 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 		CommandRendered: r.Method + " " + proof.RedactTextSecrets(upstreamURL),
 		CreatedAt:       now,
 		UpdatedAt:       now,
+
+		SemanticSnapshot: snapshot,
 	}
 
 	// Evidence before effect: the run row and its first signed event commit
@@ -989,6 +1019,9 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.handleExistingRESTRun(w, r, run, targetName, target, upstreamURL, bodyBytes, false, nil)
+		return
+	}
+	if !s.registerAdmittedIntent(w, r.Context(), run, gc) {
 		return
 	}
 
@@ -1073,6 +1106,9 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if h := s.testHookBeforeExecGuards; h != nil {
+		h(run) // tests only: interleave a competing request deterministically
+	}
 	if gErr := s.enforceExecutionGuards(w, gc, target, params); gErr != nil {
 		// N-1/M-a: On transient resource conflict (409), transition PENDING -> RETRYABLE_CONFLICT
 		// via CAS so retrying the same idempotency key after the lock clears succeeds cleanly,
@@ -1488,6 +1524,21 @@ func (s *Server) dispatchRESTClaimed(
 		writeJSON(w, http.StatusConflict, map[string]any{"error": "origin_pin_violation", "detail": pinErr.Error(), "run_id": run.ID})
 		return
 	}
+	// v0.8 Phase B: semantic snapshot, epoch abandonment and resource
+	// frontier are re-checked under the dispatch lease, immediately before
+	// egress. A refusal fails the run closed; nothing is sent.
+	if g := s.preDispatchGate(ctx, run); g != nil {
+		run.State = engine.StateFailed
+		run.DispatchPID = 0
+		run.ErrorSummary = g.code + " (not dispatched): " + g.detail
+		run.UpdatedAt = s.nowUTC()
+		finCtx, finCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer finCancel()
+		_ = s.completeDispatched(finCtx, run)
+		_ = s.finalizeFencing(gc, false, true)
+		g.write(w, run.ID)
+		return
+	}
 	// Never dispatch externally if recording the dispatched event fails.
 	if _, err := s.store.AppendEvent(ctx, s.identity, proof.Event{
 		RunID: run.ID, ActionName: run.ActionName, IdempotencyKey: run.IdempotencyKey,
@@ -1850,7 +1901,26 @@ func (s *Server) dispatchApprovedProxyRun(ctx context.Context, run store.RunReco
 	if err != nil {
 		return nil, http.StatusInternalServerError, err
 	}
+	if recW.header.Get("Content-Type") == "application/problem+json" {
+		// A gateway refusal before egress (for example the v0.8 pre-dispatch
+		// gate) is returned to the approver as the same RFC 9457 problem.
+		return updated, recW.status, &capturedProblem{status: recW.status, body: recW.body.Bytes()}
+	}
 	return updated, recW.status, nil
+}
+
+// capturedProblem carries an RFC 9457 problem written by a nested handler.
+type capturedProblem struct {
+	status int
+	body   []byte
+}
+
+func (c *capturedProblem) Error() string { return string(c.body) }
+
+func (c *capturedProblem) write(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(c.status)
+	_, _ = w.Write(c.body)
 }
 
 // --- Streamable-HTTP MCP Proxy (/mcp/<target>) ---
@@ -1930,6 +2000,17 @@ func (s *Server) handleHTTPMCPProxy(w http.ResponseWriter, r *http.Request) {
 		// methods, not just tools/call.
 		w.Header().Set(protocol.HeaderProtocol, protocol.ProtocolVersion)
 		if !s.enforceIFCSinkGuard(w, r, principal, targetName, target, rpcReq.Method, rawBody) {
+			return
+		}
+		if rpcReq.Method == "tools/list" {
+			// v0.8 B1: observe the downstream tool definitions so a run's
+			// pinned tool_schema_hash can detect a redefined or vanished
+			// tool. SSE-framed responses are not parsed (documented gap).
+			tee := &teeWriter{ResponseWriter: w, limit: 4 << 20, status: http.StatusOK}
+			s.forwardRawPOST(tee, r, target.BaseURL, target, rawBody, "")
+			if tee.status == http.StatusOK && tee.limit >= 0 {
+				s.recordToolsList(r.Context(), targetName, rawBody, tee.buf.Bytes())
+			}
 			return
 		}
 		s.forwardRawPOST(w, r, target.BaseURL, target, rawBody, "")
@@ -2061,10 +2142,15 @@ func (s *Server) handleHTTPMCPProxy(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	snapshot, ok := s.admitSemantics(w, r.Context(), targetName, target, params.Name, true, gc, inputs)
+	if !ok {
+		return
+	}
 	mcpCandidate := store.RunRecord{
 		ID: s.newRunID(), TenantID: tenantID, PrincipalID: principal.Principal, ActionName: actionName, IdempotencyKey: scopedKey,
 		Inputs: inputs, InputHash: inputHash, State: engine.StatePending,
 		CommandRendered: "mcp-http " + params.Name, CreatedAt: now, UpdatedAt: now,
+		SemanticSnapshot: snapshot,
 	}
 	run, created, err := s.store.CreateRunWithEventIfNotExists(r.Context(), s.identity, mcpCandidate, store.AdmittedEvent(mcpCandidate, "mcp-http-proxy"))
 	if err != nil {
@@ -2086,6 +2172,9 @@ func (s *Server) handleHTTPMCPProxy(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.handleExistingRESTRun(w, r, run, targetName, target, target.BaseURL, rawBody, true, rpcReq.ID)
+		return
+	}
+	if !s.registerAdmittedIntent(w, r.Context(), run, gc) {
 		return
 	}
 

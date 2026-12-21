@@ -309,6 +309,9 @@ func (s *Server) handleEpochStart(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error()})
 		return
 	}
+	// v0.8 B2: the abandonment ledger follows the checkpoint tracker. A lost
+	// update is caught up lazily at the next admission.
+	_ = s.abandon.EnsureCurrent(r.Context(), req.SessionID, st.Epoch)
 	writeJSON(w, http.StatusCreated, st)
 }
 
@@ -343,6 +346,9 @@ func (s *Server) handleEpochAdvance(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.speculation.InvalidateEpoch(req.SessionID, cp.ParentEpoch)
+	if l, lErr := s.abandon.Ledger(r.Context(), req.SessionID); lErr == nil && l.Current != 0 && l.Current < cp.Epoch {
+		_ = s.abandon.Advance(r.Context(), req.SessionID, l.Current, cp.Epoch)
+	}
 	writeJSON(w, http.StatusOK, cp)
 }
 
@@ -377,7 +383,8 @@ func (s *Server) handleEpochRecordApproval(w http.ResponseWriter, r *http.Reques
 }
 
 func (s *Server) handleEpochRollback(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.requireRole(w, r, RoleOperator); !ok {
+	principal, ok := s.requireRole(w, r, RoleOperator)
+	if !ok {
 		return
 	}
 	body, err := readBodyStrict(w, r, 64*1024)
@@ -406,9 +413,32 @@ func (s *Server) handleEpochRollback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer release()
+	old, err := s.checkpoint(r.Context(), req.SessionID)
+	if err != nil || req.ToEpoch > old.MaxEpoch {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": "invalid rollback checkpoint"})
+		return
+	}
+	if br := strings.TrimSpace(req.NewBranch); br != "" && (br == old.ActiveBranch || old.RolledBack[br]) {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": fmt.Sprintf("cannot reuse active or previously rolled-back branch %q; choose a fresh branch name", br)})
+		return
+	}
 	rollbackKey, pending, err := s.prepareMemoryRollback(r.Context(), req.SessionID, req.ToEpoch)
 	if err != nil {
 		writeJSON(w, http.StatusConflict, map[string]any{"error": "invalid rollback checkpoint"})
+		return
+	}
+	// v0.8 B2 (T12): abandon the active epoch in the ledger before the
+	// tracker forks. Pending intents of the abandoned epoch are cancelled
+	// and can never be admitted to egress; their runs are failed below (or
+	// by the maintenance sweep after a crash).
+	actor := principal.Principal
+	if actor == "" {
+		actor = "operator"
+	}
+	if err := s.abandonEpoch(r.Context(), actor, req.SessionID, old.ActiveEpoch, old.MaxEpoch+1,
+		fmt.Sprintf("%s@%d", req.SessionID, req.ToEpoch), "checkpoint rollback"); err != nil {
+		_ = s.clearMemoryRollback(r.Context(), rollbackKey)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "epoch abandonment failed: " + err.Error()})
 		return
 	}
 	st, err := s.epochs.RollbackAndFork(req.SessionID, req.ToEpoch, req.NewBranch)
@@ -423,6 +453,10 @@ func (s *Server) handleEpochRollback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = s.clearMemoryRollback(r.Context(), rollbackKey)
+	if err := s.failCancelledIntents(r.Context(), req.SessionID); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "checkpoint rolled back; cancelled runs will be failed by the maintenance sweep"})
+		return
+	}
 	writeJSON(w, http.StatusOK, st)
 }
 

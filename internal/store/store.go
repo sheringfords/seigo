@@ -50,6 +50,10 @@ type RunRecord struct {
 	RetryCount                int
 	CreatedAt                 string
 	UpdatedAt                 string
+	// SemanticSnapshot is the JSON semantic snapshot pinned at admission
+	// (policy revision, tool schema hash, memory epoch watermark; migration
+	// v8). Immutable after insert; empty on rows written before v8.
+	SemanticSnapshot string
 }
 
 // Store manages durable Runs and signed Events in embedded SQLite (WAL mode).
@@ -198,6 +202,10 @@ CREATE INDEX IF NOT EXISTS idx_events_run_seq ON events(run_id, seq ASC);
 			version: 7,
 			stmts:   []string{`ALTER TABLE memory_entries ADD COLUMN meta_json TEXT NOT NULL DEFAULT ''`},
 		},
+		{
+			version: 8,
+			stmts:   V8SQLiteMigrationsSQL(),
+		},
 	}
 	for _, m := range migrations {
 		var exists int
@@ -310,12 +318,12 @@ INSERT INTO runs (
 	id, tenant_id, principal_id, action_name, idempotency_key, input_json, input_hash, state, dispatch_pid,
 	command_rendered, exit_code, target_output, verify_output, error_summary,
 	reconciliation_disposition, reconciliation_reason, reconciliation_actor, reconciled_at,
-	created_at, updated_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+	created_at, updated_at, semantic_snapshot
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			r.ID, tenantID, r.PrincipalID, r.ActionName, r.IdempotencyKey, string(inputJSON), r.InputHash, r.State, r.DispatchPID,
 			r.CommandRendered, r.ExitCode, r.TargetOutput, r.VerifyOutput, r.ErrorSummary,
 			r.ReconciliationDisposition, r.ReconciliationReason, r.ReconciliationActor, r.ReconciledAt,
-			r.CreatedAt, r.UpdatedAt,
+			r.CreatedAt, r.UpdatedAt, r.SemanticSnapshot,
 		)
 		return err
 	})
@@ -359,12 +367,12 @@ INSERT OR IGNORE INTO runs (
 	id, tenant_id, principal_id, action_name, idempotency_key, input_json, input_hash, state, dispatch_pid,
 	command_rendered, exit_code, target_output, verify_output, error_summary,
 	reconciliation_disposition, reconciliation_reason, reconciliation_actor, reconciled_at,
-	created_at, updated_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+	created_at, updated_at, semantic_snapshot
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			r.ID, tenantID, r.PrincipalID, r.ActionName, r.IdempotencyKey, string(inputJSON), r.InputHash, r.State, r.DispatchPID,
 			r.CommandRendered, r.ExitCode, r.TargetOutput, r.VerifyOutput, r.ErrorSummary,
 			r.ReconciliationDisposition, r.ReconciliationReason, r.ReconciliationActor, r.ReconciledAt,
-			r.CreatedAt, r.UpdatedAt,
+			r.CreatedAt, r.UpdatedAt, r.SemanticSnapshot,
 		)
 		if err != nil {
 			return err
@@ -1104,7 +1112,7 @@ SELECT id, action_name, idempotency_key, input_json, input_hash, state, dispatch
        dispatch_owner, dispatch_generation, lease_expires_at,
        command_rendered, exit_code, target_output, verify_output, error_summary,
        reconciliation_disposition, reconciliation_reason, reconciliation_actor, reconciled_at,
-       retry_count, created_at, updated_at, tenant_id, principal_id
+       retry_count, created_at, updated_at, tenant_id, principal_id, semantic_snapshot
 FROM runs`
 
 type rowScanner interface {
@@ -1120,7 +1128,7 @@ func scanRun(row rowScanner) (*RunRecord, error) {
 		&r.DispatchOwner, &r.DispatchGeneration, &r.LeaseExpiresAt,
 		&r.CommandRendered, &exitCode, &r.TargetOutput, &r.VerifyOutput, &r.ErrorSummary,
 		&r.ReconciliationDisposition, &r.ReconciliationReason, &r.ReconciliationActor, &r.ReconciledAt,
-		&r.RetryCount, &r.CreatedAt, &r.UpdatedAt, &r.TenantID, &r.PrincipalID,
+		&r.RetryCount, &r.CreatedAt, &r.UpdatedAt, &r.TenantID, &r.PrincipalID, &r.SemanticSnapshot,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound

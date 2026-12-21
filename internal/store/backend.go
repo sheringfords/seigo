@@ -20,6 +20,11 @@ type Backend interface {
 	// effect). If the idempotency key is already used it returns the existing
 	// run and appends nothing.
 	CreateRunWithEventIfNotExists(ctx context.Context, id *proof.Identity, r RunRecord, ev proof.Event) (RunRecord, bool, error)
+	// ClaimResourceFrontier atomically advances the dispatch frontier of
+	// (tenant, resource) to epoch, or fails with ErrStaleResourceFrontier
+	// when the frontier is already past epoch (migration v8).
+	ClaimResourceFrontier(ctx context.Context, tenant, resource string, epoch uint64, runID, now string) (ResourceFrontier, error)
+	GetResourceFrontier(ctx context.Context, tenant, resource string) (ResourceFrontier, bool, error)
 	ClaimTransition(ctx context.Context, runID, fromState, toState string, dispatchPID int, errorSummary, updatedAt string) (bool, error)
 	TransitionRunState(ctx context.Context, runID, fromState, toState, errorSummary, updatedAt string) (bool, error)
 	ClaimDispatchLease(ctx context.Context, runID, fromState, ownerID, leaseExpiresAt, updatedAt string) (int64, bool, error)

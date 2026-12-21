@@ -22,6 +22,15 @@ type Access struct {
 	// EpochValidator must validate both session ownership and the active branch/epoch
 	// against server state. Nil preserves compatibility for trusted hosts without epochs.
 	EpochValidator func(ctx context.Context, principal, sessionID, branchID string, epoch uint64) error
+	// Tenant is the caller's server-bound tenant ("" for the default
+	// tenant). Writes are stamped with it; retrieval is confined to it.
+	Tenant string
+	// Current returns the authoritative current epoch and branch of a
+	// session for /v1/memory/retrieve. Nil disables retrieval.
+	Current func(sessionID string) (epoch uint64, branchID string, err error)
+	// EpochEligible, if set, excludes entries whose epoch was abandoned
+	// (superseded by a checkpoint rollback) from every read path.
+	EpochEligible func(Entry) bool
 }
 
 type AuthFunc func(*http.Request) (Access, bool)
@@ -93,7 +102,12 @@ func (m *Store) Handler(authFn AuthFunc) http.Handler {
 				respond(w, http.StatusForbidden, map[string]string{"error": "memory write denied"})
 				return
 			}
+			if e.Tenant != "" && e.Tenant != access.Tenant {
+				respond(w, http.StatusForbidden, map[string]string{"error": "memory write denied: tenant"})
+				return
+			}
 			e.Principal = access.Principal
+			e.Tenant = access.Tenant
 			if access.EpochValidator != nil {
 				if err := access.EpochValidator(r.Context(), e.Principal, e.SessionID, e.BranchID, e.Epoch); err != nil {
 					memoryError(w, ErrRolledBack)
@@ -150,7 +164,68 @@ func (m *Store) Handler(authFn AuthFunc) http.Handler {
 				memoryError(w, err)
 				return
 			}
+			if access.EpochEligible != nil {
+				kept := out[:0]
+				for _, e := range out {
+					if access.EpochEligible(e) {
+						kept = append(kept, e)
+					}
+				}
+				out = kept
+			}
 			respond(w, http.StatusOK, out)
+		case "/v1/memory/retrieve":
+			if r.Method != http.MethodGet {
+				w.Header().Set("Allow", "GET")
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+			if access.Current == nil {
+				respond(w, http.StatusNotImplemented, map[string]string{"error": "retrieval requires an epoch authority"})
+				return
+			}
+			q := r.URL.Query()
+			rq := RetrievalQuery{
+				Tenant: access.Tenant, Principal: access.Principal, Reader: access.Principal,
+				SessionID: q.Get("session_id"), BranchID: q.Get("branch_id"), Current: access.Current, MaxResults: 32,
+			}
+			if p := q.Get("principal"); p != "" {
+				rq.Principal = p // another partition: its entries' Readers decide
+			}
+			var perr error
+			parseInt := func(key string, dst *int) {
+				if q.Has(key) && perr == nil {
+					*dst, perr = strconv.Atoi(q.Get(key))
+				}
+			}
+			parseInt("max_results", &rq.MaxResults)
+			parseInt("per_origin_cap", &rq.PerOriginCap)
+			if perr == nil {
+				rq.Epoch, perr = strconv.ParseUint(q.Get("epoch"), 10, 64)
+			}
+			if perr != nil {
+				memoryError(w, ErrInvalidEntry)
+				return
+			}
+			allowedFn := func(e Entry) bool {
+				if !e.TaintLabels.FlowsTo(access.AllowedTaint) {
+					return false
+				}
+				return access.EpochEligible == nil || access.EpochEligible(e)
+			}
+			out, dec, err := m.Retrieve(r.Context(), rq, allowedFn)
+			if errors.Is(err, ErrStaleHandle) {
+				respond(w, http.StatusConflict, map[string]string{"error": ErrStaleHandle.Error()})
+				return
+			}
+			if err != nil {
+				memoryError(w, err)
+				return
+			}
+			if out == nil {
+				out = []Entry{}
+			}
+			respond(w, http.StatusOK, map[string]any{"entries": out, "decision": dec})
 		case "/v1/memory/rollback":
 			if r.Method != http.MethodPost {
 				w.Header().Set("Allow", "POST")

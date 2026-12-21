@@ -297,8 +297,52 @@ func (s *Server) memoryAccess(r *http.Request) (memory.Access, bool) {
 			return s.epochs.ValidateCall(sessionID, ep, branchID, "")
 		}
 	}
-	return memory.Access{Principal: p.Principal, CanWriteTrusted: p.Role == RoleOperator, CanRollback: p.Role == RoleOperator,
-		AllowedTaint: labels.Join(ifc.MustLabelSet(ifc.LabelTrustedUser)), WriteTaint: labels, EpochValidator: epochValidator}, true
+	tenant := s.boundTenant(p)
+	if tenant == "default" {
+		tenant = "" // legacy entries carry no tenant
+	}
+	access := memory.Access{Principal: p.Principal, CanWriteTrusted: p.Role == RoleOperator, CanRollback: p.Role == RoleOperator,
+		AllowedTaint: labels.Join(ifc.MustLabelSet(ifc.LabelTrustedUser)), WriteTaint: labels, EpochValidator: epochValidator, Tenant: tenant}
+	if s.store != nil {
+		ctx := r.Context()
+		// v0.8 B2 (T12): reads are confined to live epochs. An entry written
+		// in an epoch that a checkpoint rollback superseded is excluded from
+		// /v1/memory/query and /v1/memory/retrieve even before (or without)
+		// its memory fence; unreadable epoch state excludes the entry.
+		states := map[string]*checkpointState{}
+		lookup := func(session string) (*checkpointState, error) {
+			if st, ok := states[session]; ok {
+				return st, nil
+			}
+			st, err := s.checkpoint(ctx, session)
+			if err != nil {
+				return nil, err
+			}
+			states[session] = &st
+			return &st, nil
+		}
+		access.EpochEligible = func(e memory.Entry) bool {
+			if e.SessionID == "" || e.Epoch == 0 {
+				return true
+			}
+			st, err := lookup(e.SessionID)
+			if errors.Is(err, errUnknownCheckpointSession) {
+				return true // no epoch authority ever governed this session
+			}
+			if err != nil {
+				return false
+			}
+			return !st.SupersededEpoch[e.Epoch]
+		}
+		access.Current = func(session string) (uint64, string, error) {
+			st, err := lookup(session)
+			if err != nil {
+				return 0, "", err
+			}
+			return st.ActiveEpoch, st.ActiveBranch, nil
+		}
+	}
+	return access, true
 }
 
 type notificationDelivery struct {
