@@ -501,7 +501,13 @@ func cmdProof(args []string) int {
 	fs := flag.NewFlagSet("proof", flag.ContinueOnError)
 	format := fs.String("format", "terminal", "output format: terminal, markdown, or json")
 	stateFlag := fs.String("state", "", "shared state directory")
+	merkleBatch := fs.Int("merkle-batch", 0, "also write a signed Merkle epoch-root attestation with this batch size (needs --merkle-out)")
+	merkleOut := fs.String("merkle-out", "", "path for the Merkle attestation JSON")
 	if err := fs.Parse(args[1:]); err != nil {
+		return 2
+	}
+	if (*merkleBatch > 0) != (*merkleOut != "") {
+		fmt.Fprintln(os.Stderr, "error: --merkle-batch and --merkle-out go together")
 		return 2
 	}
 
@@ -516,6 +522,12 @@ func cmdProof(args []string) int {
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		return 1
+	}
+	if *merkleBatch > 0 {
+		if err := writeMerkleAttestation(eng.Identity, *bundle, *merkleBatch, *merkleOut); err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			return 1
+		}
 	}
 
 	switch strings.ToLower(strings.TrimSpace(*format)) {
@@ -539,7 +551,13 @@ func cmdProof(args []string) int {
 
 func cmdVerify(args []string) int {
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: seigo verify <proof.json>")
+		fmt.Fprintln(os.Stderr, "usage: seigo verify <proof.json> [--merkle attestation.json] [--merkle-head <hex>]")
+		return 2
+	}
+	vfs := flag.NewFlagSet("verify", flag.ContinueOnError)
+	merklePath := vfs.String("merkle", "", "Merkle epoch-root attestation to verify against the bundle")
+	merkleHead := vfs.String("merkle-head", "", "expected digest of the last epoch root (detects a truncated tail)")
+	if err := vfs.Parse(args[1:]); err != nil {
 		return 2
 	}
 	data, err := os.ReadFile(args[0])
@@ -563,6 +581,17 @@ func cmdVerify(args []string) int {
 	fmt.Printf("  Events Verified: %d\n", res.EventsVerified)
 	fmt.Printf("  Signing Key:     %s\n", res.KeyID)
 	fmt.Printf("  Root Hash:       %s\n", res.RootHash)
+	if *merklePath != "" {
+		chain, err := verifyMerkleAttestationFile(bundle, *merklePath, *merkleHead)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "VERIFY FAILED: %v\n", err)
+			return 1
+		}
+		fmt.Printf("MERKLE EPOCH ROOTS VERIFIED (offline, no external anchor)\n")
+		fmt.Printf("  Epochs:          %d\n", chain.Epochs)
+		fmt.Printf("  Leaves:          %d\n", chain.Leaves)
+		fmt.Printf("  Head:            %s\n", chain.Head)
+	}
 	return 0
 }
 

@@ -12,6 +12,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -694,6 +695,33 @@ func (s *Server) handleProofRun(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+
+	// v0.8 C2: ?merkle=<batch> adds signed Merkle epoch roots over the
+	// event hashes; &inclusion_seq=<n> adds an O(log batch) proof for event n.
+	if q := r.URL.Query(); q.Has("merkle") {
+		batch, berr := strconv.Atoi(q.Get("merkle"))
+		if berr != nil || batch < 1 || batch > proof.MaxMerkleBatch || s.identity == nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "merkle must be a batch size in [1,4096]"})
+			return
+		}
+		att, merr := proof.BuildMerkleAttestation(s.identity, *bundle, batch)
+		if merr != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": merr.Error()})
+			return
+		}
+		out := map[string]any{"bundle": bundle, "merkle": att}
+		if q.Has("inclusion_seq") {
+			seq, serr := strconv.Atoi(q.Get("inclusion_seq"))
+			inc, ierr := proof.ProveEvent(*bundle, att, seq)
+			if serr != nil || ierr != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "inclusion_seq names no event"})
+				return
+			}
+			out["inclusion"] = inc
+		}
+		writeJSON(w, http.StatusOK, out)
 		return
 	}
 
