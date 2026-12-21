@@ -478,3 +478,130 @@ func TestParallelBranchesShareUncertainty(t *testing.T) {
 		t.Fatal("uncertain mutation replayed", calls.Load())
 	}
 }
+
+func TestCachePrincipalScopedInvalidation(t *testing.T) {
+	c := NewCache(CacheOptions{})
+	a := cacheKey()
+	b := a
+	b.Principal = "principal-b"
+	for _, k := range []CacheKey{a, b} {
+		if err := c.Put(k, protocol.EffectReadOnly, []byte("result")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c.InvalidatePrincipalEpoch("", a.SessionID, a.Epoch)
+	c.InvalidatePrincipalSession("", a.SessionID)
+	if _, ok := c.Get(a); !ok {
+		t.Fatal("empty principal invalidated another principal")
+	}
+	c.InvalidatePrincipalEpoch(a.Principal, a.SessionID, a.Epoch)
+	if _, ok := c.Get(a); ok {
+		t.Fatal("principal epoch still cached")
+	}
+	if _, ok := c.Get(b); !ok {
+		t.Fatal("another principal's cache evicted")
+	}
+	if err := c.Put(a, protocol.EffectReadOnly, nil); !errors.Is(err, ErrInvalidated) {
+		t.Fatal(err)
+	}
+	if err := c.Put(b, protocol.EffectReadOnly, nil); err != nil {
+		t.Fatal(err)
+	}
+	a.Epoch++
+	if err := c.Put(a, protocol.EffectReadOnly, nil); err != nil {
+		t.Fatal(err)
+	}
+	c.InvalidatePrincipalSession(a.Principal, a.SessionID)
+	if _, ok := c.Get(a); ok {
+		t.Fatal("principal session still cached")
+	}
+	if _, ok := c.Get(b); !ok {
+		t.Fatal("another principal's session evicted")
+	}
+	if err := c.Put(b, protocol.EffectReadOnly, nil); err != nil {
+		t.Fatal(err)
+	}
+	a.Epoch++
+	if err := c.Put(a, protocol.EffectReadOnly, nil); !errors.Is(err, ErrInvalidated) {
+		t.Fatal(err)
+	}
+}
+
+func TestBranchDeduplicatorEvictsTerminalLRUAndExpiresUncertainty(t *testing.T) {
+	id := identity(t)
+	now := time.Unix(100, 0)
+	d := NewBranchDeduplicatorWithOptions(id, BranchDeduplicatorOptions{MaxEntries: 2, TTL: time.Minute, Now: func() time.Time { return now }})
+	run := func(ep uint64, state string) error {
+		req := request()
+		req.Epoch = ep
+		out := branchResult(t, id, req, state)
+		_, err := d.Do(context.Background(), req, func(context.Context) (BranchResult, error) { return out, nil })
+		return err
+	}
+	if err := run(1, "VERIFIED"); err != nil {
+		t.Fatal(err)
+	}
+	if err := run(2, "VERIFIED"); err != nil {
+		t.Fatal(err)
+	}
+	if err := run(1, "VERIFIED"); err != nil {
+		t.Fatal(err)
+	} // refresh LRU
+	if err := run(3, "VERIFIED"); err != nil {
+		t.Fatal(err)
+	}
+	for key := range d.flights {
+		if key.Epoch == 2 {
+			t.Fatal("least recently used terminal entry retained")
+		}
+	}
+	for ep := uint64(4); ep < 270; ep++ {
+		if err := run(ep, "VERIFIED"); err != nil {
+			t.Fatalf("coordinator permanently filled: %v", err)
+		}
+	}
+	if len(d.flights) != 2 {
+		t.Fatal("unbounded flights")
+	}
+	d = NewBranchDeduplicatorWithOptions(id, BranchDeduplicatorOptions{MaxEntries: 1, TTL: time.Minute, Now: func() time.Time { return now }})
+	if err := run(1, "UNCERTAIN"); !errors.Is(err, ErrUncertain) {
+		t.Fatal(err)
+	}
+	now = now.Add(time.Minute - time.Nanosecond)
+	if err := run(2, "VERIFIED"); !errors.Is(err, ErrDedupCapacity) {
+		t.Fatal("unexpired uncertainty evicted", err)
+	}
+	now = now.Add(time.Nanosecond)
+	if err := run(2, "VERIFIED"); err != nil {
+		t.Fatal("expired uncertainty blocked new work", err)
+	}
+}
+
+func TestBranchDeduplicatorTTLProtectsActiveFlight(t *testing.T) {
+	id := identity(t)
+	req := request()
+	out := branchResult(t, id, req, "VERIFIED")
+	var tick atomic.Int64
+	d := NewBranchDeduplicatorWithOptions(id, BranchDeduplicatorOptions{MaxEntries: 1, TTL: time.Second, Now: func() time.Time { return time.Unix(tick.Load(), 0) }})
+	started, release := make(chan struct{}), make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		_, err := d.Do(context.Background(), req, func(context.Context) (BranchResult, error) { close(started); <-release; return out, nil })
+		done <- err
+	}()
+	<-started
+	tick.Store(100)
+	other := req
+	other.Epoch++
+	_, err := d.Do(context.Background(), other, func(context.Context) (BranchResult, error) {
+		t.Error("active flight evicted")
+		return BranchResult{}, nil
+	})
+	close(release)
+	if !errors.Is(err, ErrDedupCapacity) {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}

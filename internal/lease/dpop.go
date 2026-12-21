@@ -132,9 +132,10 @@ type DPoPReplayCache interface {
 type replayEntries map[string]int64
 
 type dpopReplayCache struct {
-	backend store.Backend
-	mu      sync.Mutex
-	entries replayEntries
+	backend   store.Backend
+	mu        sync.Mutex
+	entries   replayEntries
+	nextPrune time.Time
 }
 
 // NewDPoPReplayCache uses transactional durable state when backend is nonnil;
@@ -142,39 +143,102 @@ type dpopReplayCache struct {
 func NewDPoPReplayCache(backend store.Backend) DPoPReplayCache {
 	return &dpopReplayCache{backend: backend, entries: make(replayEntries)}
 }
+
+const replayNamespace = "mesh_dpop_replay"
+
 func (c *dpopReplayCache) Consume(ctx context.Context, key string, expiresAt, now time.Time) error {
-	consume := func(entries replayEntries) error {
-		for key, expiry := range entries {
-			if expiry <= now.UnixNano() {
-				delete(entries, key)
-			}
-		}
-		if _, found := entries[key]; found {
-			return ErrDPoPReplay
-		}
-		if len(entries) >= 10000 || !expiresAt.After(now) {
-			return ErrDPoPInvalid
-		}
-		entries[key] = expiresAt.UnixNano()
-		return nil
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if key == "" || !expiresAt.After(now) {
+		return ErrDPoPInvalid
 	}
 	if c.backend == nil {
 		c.mu.Lock()
 		defer c.mu.Unlock()
-		return consume(c.entries)
-	}
-	return c.backend.UpdateKV(ctx, "mesh_dpop_replay", "entries", func(current []byte, exists bool) ([]byte, error) {
-		entries := make(replayEntries)
-		if exists {
-			if err := json.Unmarshal(current, &entries); err != nil || entries == nil {
-				return nil, ErrDPoPInvalid
+		for k, expiry := range c.entries {
+			if expiry <= now.UnixNano() {
+				delete(c.entries, k)
 			}
 		}
-		if err := consume(entries); err != nil {
-			return nil, err
+		if _, found := c.entries[key]; found {
+			return ErrDPoPReplay
 		}
-		return json.Marshal(entries)
+		c.entries[key] = expiresAt.UnixNano()
+		return nil
+	}
+	// Retain replay protection across upgrades from the legacy shared blob.
+	raw, exists, err := c.backend.GetKV(ctx, replayNamespace, "entries")
+	if err != nil {
+		return err
+	}
+	if exists {
+		var legacy replayEntries
+		if json.Unmarshal(raw, &legacy) != nil || legacy == nil {
+			return ErrDPoPInvalid
+		}
+		if legacy[key] > now.UnixNano() {
+			return ErrDPoPReplay
+		}
+	}
+	if err := c.prune(ctx, now); err != nil {
+		return err
+	}
+	return c.backend.UpdateKV(ctx, replayNamespace, "jti:"+dpopHash([]byte(key)), func(raw []byte, exists bool) ([]byte, error) {
+		var expiry int64
+		if exists {
+			if json.Unmarshal(raw, &expiry) != nil {
+				return nil, ErrDPoPInvalid
+			}
+			if expiry > now.UnixNano() {
+				return nil, ErrDPoPReplay
+			}
+		}
+		return json.Marshal(expiresAt.UnixNano())
 	})
+}
+
+// Prune at most once a minute per instance. Recheck under the row transaction so
+// another replica's replacement of an expired jti cannot be deleted by a sweep.
+func (c *dpopReplayCache) prune(ctx context.Context, now time.Time) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if now.Before(c.nextPrune) {
+		return nil
+	}
+	rows, err := c.backend.ListKV(ctx, replayNamespace)
+	if err != nil {
+		return err
+	}
+	for key, raw := range rows {
+		if !strings.HasPrefix(key, "jti:") {
+			continue
+		}
+		var expiry int64
+		if json.Unmarshal(raw, &expiry) != nil {
+			return ErrDPoPInvalid
+		}
+		if expiry > now.UnixNano() {
+			continue
+		}
+		if err := c.backend.UpdateKV(ctx, replayNamespace, key, func(current []byte, exists bool) ([]byte, error) {
+			if !exists {
+				return nil, nil
+			}
+			var expiry int64
+			if json.Unmarshal(current, &expiry) != nil {
+				return nil, ErrDPoPInvalid
+			}
+			if expiry <= now.UnixNano() {
+				return nil, nil
+			}
+			return current, nil
+		}); err != nil {
+			return err
+		}
+	}
+	c.nextPrune = now.Add(time.Minute)
+	return nil
 }
 
 type DPoPRequest struct {

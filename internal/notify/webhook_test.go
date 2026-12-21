@@ -271,3 +271,55 @@ func TestWebhookCallbackRejectsAmbiguousJSON(t *testing.T) {
 		t.Fatalf("rejected schema consumed nonce: %v", err)
 	}
 }
+
+func TestWebhookPrunesExpiredPendingAndConsumedNonces(t *testing.T) {
+	for _, trigger := range []string{"prepare", "verify"} {
+		t.Run(trigger, func(t *testing.T) {
+			w, backend, key := webhookFixture(t)
+			ctx := context.Background()
+			var pending, consumed, live Event
+			for i, dest := range []*Event{&pending, &consumed, &live} {
+				ttl := time.Second
+				if i == 2 {
+					ttl = time.Hour
+				}
+				event, err := w.Prepare(ctx, trigger+string(rune('a'+i)), ApprovalPending, "Review", ttl)
+				if err != nil {
+					t.Fatal(err)
+				}
+				*dest = event
+			}
+			body := callbackBody(t, consumed)
+			sig, _ := SignWebhook(key, body, w.now())
+			if _, err := w.VerifyCallback(ctx, sig, body); err != nil {
+				t.Fatal(err)
+			}
+			later := w.now().Add(time.Second)
+			w.now = func() time.Time { return later }
+			if trigger == "prepare" {
+				if _, err := w.Prepare(ctx, "fresh", ApprovalPending, "Review", time.Hour); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				body = callbackBody(t, live)
+				sig, _ = SignWebhook(key, body, w.now())
+				if _, err := w.VerifyCallback(ctx, sig, body); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, event := range []Event{pending, consumed} {
+				if _, exists, err := backend.GetKV(ctx, w.namespace, nonceKey(event.Nonce)); err != nil || exists {
+					t.Fatal("expired nonce retained", err)
+				}
+				body = callbackBody(t, event)
+				sig, _ = SignWebhook(key, body, w.now())
+				if _, err := w.VerifyCallback(ctx, sig, body); !errors.Is(err, ErrCallback) {
+					t.Fatal("pruning enabled replay", err)
+				}
+			}
+			if _, exists, err := backend.GetKV(ctx, w.namespace, nonceKey(live.Nonce)); err != nil || !exists {
+				t.Fatal("live nonce removed", err)
+			}
+		})
+	}
+}

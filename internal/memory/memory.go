@@ -191,7 +191,7 @@ func (m *Store) verify(ctx context.Context, e Entry) error {
 		return ErrUnverifiedMemoryWrite
 	}
 	run, err := m.be.GetRunByID(ctx, e.RunID)
-	if err != nil || run == nil || run.Inputs["_seigo_submitter"] != e.Principal {
+	if err != nil || run == nil || run.Inputs["_seigo_submitter"] != e.Principal || !committedRun(run) {
 		return ErrUnverifiedMemoryWrite
 	}
 	events, err := m.be.ListEvents(ctx, e.RunID)
@@ -205,7 +205,7 @@ func (m *Store) verify(ctx context.Context, e Entry) error {
 		}
 		if ev.EventHash == e.EventHash {
 			// Ground the actual claim, not merely an unrelated receipt hash.
-			if e.Content != ev.Summary {
+			if e.Content != ev.Summary || !successEvent(ev.EventType) {
 				return ErrUnverifiedMemoryWrite
 			}
 			found = true
@@ -220,6 +220,21 @@ func (m *Store) verify(ctx context.Context, e Entry) error {
 		return ErrUnverifiedMemoryWrite
 	}
 	return nil
+}
+
+func committedRun(run *store.RunRecord) bool {
+	switch run.State {
+	case store.StateVerified, "CONFIRMED", store.StateReported:
+		return true
+	case store.StateReconciled:
+		return run.ReconciliationDisposition == store.DispositionSucceeded || run.ReconciliationDisposition == "CONFIRMED_PRESENT"
+	default:
+		return false
+	}
+}
+
+func successEvent(eventType string) bool {
+	return eventType == proof.EventIndependentlyVerified || eventType == proof.EventProbeConfirmedCommitted || eventType == proof.EventTargetReported
 }
 
 func valid(e Entry) bool {
@@ -263,11 +278,13 @@ func (m *Store) Write(ctx context.Context, e Entry) (Entry, error) {
 	}
 	e.Sequence, e.Quarantined = 0, false
 	err := m.update(ctx, func(s *state) error {
-		if blocked(s, e) {
+		// Verified external-effect facts remain admissible even when their
+		// reporting races rollback. A fence only invalidates episodic beliefs.
+		if !grounded(e) && blocked(s, e) {
 			return ErrRolledBack
 		}
 		for _, old := range s.Entries {
-			if old.Principal == e.Principal && old.ID == e.ID {
+			if old.Principal == e.Principal && (old.ID == e.ID || (grounded(e) && old.EventHash == e.EventHash)) {
 				return ErrEntryExists
 			}
 		}
@@ -385,7 +402,7 @@ func (m *Store) rollbackEpoch(ctx context.Context, principal, sessionID, branchI
 		s.EpochFences = append(s.EpochFences, f)
 	quarantine:
 		for i := range s.Entries {
-			if blocked(s, s.Entries[i]) {
+			if !grounded(s.Entries[i]) && blocked(s, s.Entries[i]) {
 				s.Entries[i].Quarantined = true
 			}
 		}
@@ -415,7 +432,7 @@ func (m *Store) rollbackTx(ctx context.Context, principal, txID string) error {
 			s.TxFences = append(s.TxFences, f)
 		}
 		for i := range s.Entries {
-			if blocked(s, s.Entries[i]) {
+			if !grounded(s.Entries[i]) && blocked(s, s.Entries[i]) {
 				s.Entries[i].Quarantined = true
 			}
 		}
@@ -423,7 +440,7 @@ func (m *Store) rollbackTx(ctx context.Context, principal, txID string) error {
 	})
 }
 
-// RollbackTx is an operator API; HTTP rollback is scoped to its principal.
+// RollbackTx is an operator API spanning all principals.
 func (m *Store) RollbackTx(ctx context.Context, txID string) error {
 	return m.rollbackTx(ctx, "", txID)
 }

@@ -52,13 +52,18 @@ type cached struct {
 	order   uint64
 }
 
+type cacheScope struct {
+	principal string
+	sessionID string
+}
+
 type Cache struct {
 	mu              sync.Mutex
 	opts            CacheOptions
 	entries         map[CacheKey]cached
 	order           uint64
-	invalidThrough  map[string]uint64
-	invalidSessions map[string]bool
+	invalidThrough  map[cacheScope]uint64
+	invalidSessions map[cacheScope]bool
 }
 
 func NewCache(opts CacheOptions) *Cache {
@@ -74,11 +79,13 @@ func NewCache(opts CacheOptions) *Cache {
 	if opts.Now == nil {
 		opts.Now = time.Now
 	}
-	return &Cache{opts: opts, entries: map[CacheKey]cached{}, invalidThrough: map[string]uint64{}, invalidSessions: map[string]bool{}}
+	return &Cache{opts: opts, entries: map[CacheKey]cached{}, invalidThrough: map[cacheScope]uint64{}, invalidSessions: map[cacheScope]bool{}}
 }
 
 func (c *Cache) invalid(k CacheKey) bool {
-	return c.invalidSessions[k.SessionID] || k.Epoch <= c.invalidThrough[k.SessionID]
+	scope := cacheScope{k.Principal, k.SessionID}
+	global := cacheScope{"", k.SessionID}
+	return c.invalidSessions[scope] || c.invalidSessions[global] || k.Epoch <= c.invalidThrough[scope] || k.Epoch <= c.invalidThrough[global]
 }
 
 // Put requires the server-resolved effect class, not a caller's claimed class.
@@ -142,14 +149,29 @@ func (c *Cache) Get(k CacheKey) ([]byte, bool) {
 
 // InvalidateEpoch fences this epoch and all earlier epochs of a session. The
 // fence also rejects late cache fills that began before rollback/advance.
+// InvalidateEpoch is a trusted operator operation spanning all principals.
+// Principal-owned operations must use InvalidatePrincipalEpoch.
 func (c *Cache) InvalidateEpoch(sessionID string, epoch uint64) {
+	c.invalidateEpoch("", sessionID, epoch)
+}
+
+// InvalidatePrincipalEpoch fences only the authenticated principal's session.
+// An empty principal has no authority; use the operator API for global invalidation.
+func (c *Cache) InvalidatePrincipalEpoch(principal, sessionID string, epoch uint64) {
+	if strings.TrimSpace(principal) == "" {
+		return
+	}
+	c.invalidateEpoch(principal, sessionID, epoch)
+}
+
+func (c *Cache) invalidateEpoch(principal, sessionID string, epoch uint64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if epoch > c.invalidThrough[sessionID] {
-		c.invalidThrough[sessionID] = epoch
+	if epoch > c.invalidThrough[cacheScope{principal, sessionID}] {
+		c.invalidThrough[cacheScope{principal, sessionID}] = epoch
 	}
 	for key := range c.entries {
-		if key.SessionID == sessionID && key.Epoch <= epoch {
+		if (principal == "" || key.Principal == principal) && key.SessionID == sessionID && key.Epoch <= epoch {
 			delete(c.entries, key)
 		}
 	}
@@ -157,12 +179,26 @@ func (c *Cache) InvalidateEpoch(sessionID string, epoch uint64) {
 
 // InvalidateSession permanently retires the session ID for this cache lifetime.
 // A restarted or forked session must receive a fresh ID or a new cache instance.
+// InvalidateSession is a trusted operator operation spanning all principals.
+// Principal-owned operations must use InvalidatePrincipalSession.
 func (c *Cache) InvalidateSession(sessionID string) {
+	c.invalidateSession("", sessionID)
+}
+
+// InvalidatePrincipalSession retires only the authenticated principal's session.
+func (c *Cache) InvalidatePrincipalSession(principal, sessionID string) {
+	if strings.TrimSpace(principal) == "" {
+		return
+	}
+	c.invalidateSession(principal, sessionID)
+}
+
+func (c *Cache) invalidateSession(principal, sessionID string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.invalidSessions[sessionID] = true
+	c.invalidSessions[cacheScope{principal, sessionID}] = true
 	for key := range c.entries {
-		if key.SessionID == sessionID {
+		if (principal == "" || key.Principal == principal) && key.SessionID == sessionID {
 			delete(c.entries, key)
 		}
 	}

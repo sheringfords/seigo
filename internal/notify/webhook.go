@@ -95,6 +95,9 @@ func (w *Webhook) Prepare(ctx context.Context, id, kind, summary string, ttl tim
 	if id == "" || len(id) > 256 || (kind != ApprovalPending && kind != AirlockQuarantined) || len(summary) > 8192 || ttl <= 0 || ttl > 24*time.Hour {
 		return Event{}, ErrCallback
 	}
+	if err := w.prune(ctx); err != nil {
+		return Event{}, err
+	}
 	var nonce [32]byte
 	if _, err := rand.Read(nonce[:]); err != nil {
 		return Event{}, err
@@ -255,6 +258,9 @@ func (w *Webhook) VerifyCallback(ctx context.Context, signature string, body []b
 	if (callback.Kind != ApprovalPending && callback.Kind != AirlockQuarantined) || callback.EventID == "" || len(callback.EventID) > 256 || len(callback.Nonce) != 64 || len(callback.Approver) > 256 || strings.TrimSpace(callback.Approver) == "" || (callback.Decision != "approve" && callback.Decision != "deny") {
 		return Callback{}, ErrCallback
 	}
+	if err := w.prune(ctx); err != nil {
+		return Callback{}, err
+	}
 	decoded, err := hex.DecodeString(callback.Nonce)
 	if err != nil || len(decoded) != 32 {
 		return Callback{}, ErrCallback
@@ -274,8 +280,44 @@ func (w *Webhook) VerifyCallback(ctx context.Context, signature string, body []b
 	return callback, nil
 }
 
+// Expired callbacks can no longer authorize a decision. Accepted decision recovery
+// is retained until the same expiry; consumers must drain it within that window.
+func (w *Webhook) prune(ctx context.Context) error {
+	now := w.now()
+	rows, err := w.backend.ListKV(ctx, w.namespace)
+	if err != nil {
+		return err
+	}
+	for key, raw := range rows {
+		var record callbackRecord
+		if json.Unmarshal(raw, &record) != nil {
+			return ErrCallback
+		}
+		if record.ExpiresAt.After(now) {
+			continue
+		}
+		if err := w.backend.UpdateKV(ctx, w.namespace, key, func(current []byte, exists bool) ([]byte, error) {
+			if !exists {
+				return nil, nil
+			}
+			var record callbackRecord
+			if json.Unmarshal(current, &record) != nil {
+				return nil, ErrCallback
+			}
+			if !record.ExpiresAt.After(now) {
+				return nil, nil
+			}
+			return current, nil
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // AcceptedCallbacks is a durable recovery source. Consumers must apply decisions
 // idempotently by nonce and verify application permissions before changing state.
+// Recovery records expire with the prepared event and must be drained before then.
 func (w *Webhook) AcceptedCallbacks(ctx context.Context) ([]Callback, error) {
 	rows, err := w.backend.ListKV(ctx, w.namespace)
 	if err != nil {

@@ -31,15 +31,16 @@ type Leadership struct {
 // a session advisory lock, never returning a locked connection to the pool.
 // Create a distinct instance per contender. Do not copy a Leader.
 type Leader struct {
-	backend     Backend
-	name        string
-	owner       string
-	ttl         time.Duration
-	now         func() time.Time
-	mu          sync.Mutex
-	held        Leadership
-	conn        *pgx.Conn
-	advisoryKey int64
+	backend       Backend
+	name          string
+	owner         string
+	ttl           time.Duration
+	now           func() time.Time
+	mu            sync.Mutex
+	held          Leadership
+	localDeadline time.Time
+	conn          *pgx.Conn
+	advisoryKey   int64
 }
 
 func NewLeader(backend Backend, name string, ttl time.Duration) (*Leader, error) {
@@ -75,6 +76,7 @@ func (l *Leader) TryAcquire(ctx context.Context) (token Leadership, acquired boo
 			return Leadership{}, false, err
 		}
 	}
+	localDeadline := time.Now().Add(l.ttl)
 	err = l.backend.UpdateKV(ctx, leaderNamespace, l.name, func(current []byte, exists bool) ([]byte, error) {
 		var old Leadership
 		if exists {
@@ -103,6 +105,7 @@ func (l *Leader) TryAcquire(ctx context.Context) (token Leadership, acquired boo
 		return Leadership{}, false, err
 	}
 	l.held = token
+	l.localDeadline = localDeadline
 	return token, true, nil
 }
 
@@ -123,6 +126,7 @@ func (l *Leader) Renew(ctx context.Context) (Leadership, error) {
 		return Leadership{}, ErrLeadershipLost
 	}
 	var next Leadership
+	localDeadline := time.Now().Add(l.ttl)
 	err := l.backend.UpdateKV(ctx, leaderNamespace, l.name, func(raw []byte, exists bool) ([]byte, error) {
 		var current Leadership
 		if !exists || json.Unmarshal(raw, &current) != nil {
@@ -145,6 +149,7 @@ func (l *Leader) Renew(ctx context.Context) (Leadership, error) {
 		return Leadership{}, err
 	}
 	l.held = next
+	l.localDeadline = localDeadline
 	return next, nil
 }
 
@@ -215,9 +220,18 @@ func LeaderLoop(ctx context.Context, leader *Leader, interval time.Duration, wor
 	}
 }
 
+// renewDeadline is local and monotonic. Database wall time remains authoritative
+// for the durable lease, but cannot be compared to the process clock.
+func (l *Leader) renewDeadline() time.Time {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.localDeadline
+}
+
 func runLeader(ctx context.Context, leader *Leader, interval time.Duration, token Leadership, work func(context.Context, Leadership) error) error {
 	workCtx, cancel := context.WithCancel(ctx)
-	expiry := time.AfterFunc(time.Until(token.ExpiresAt), cancel)
+	deadline := leader.renewDeadline()
+	expiry := time.AfterFunc(time.Until(deadline), cancel)
 	defer expiry.Stop()
 	done := make(chan error, 1)
 	var current atomic.Value
@@ -267,7 +281,7 @@ func runLeader(ctx context.Context, leader *Leader, interval time.Duration, toke
 			return err
 		case <-renew.C:
 			// Bound storage waits so a blocked renewal cancels work by the lease deadline.
-			renewCtx, renewCancel := context.WithDeadline(ctx, token.ExpiresAt)
+			renewCtx, renewCancel := context.WithDeadline(ctx, deadline)
 			next, err := leader.Renew(renewCtx)
 			renewCancel()
 			if err != nil {
@@ -280,8 +294,8 @@ func runLeader(ctx context.Context, leader *Leader, interval time.Duration, toke
 				<-done
 				return ErrLeadershipLost
 			}
-			expiry.Reset(time.Until(next.ExpiresAt))
-			token = next
+			deadline = leader.renewDeadline()
+			expiry.Reset(time.Until(deadline))
 			current.Store(next)
 		}
 	}
