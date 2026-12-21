@@ -12,17 +12,26 @@ it exercises real code paths or a model.
 
 ## 1. Model evidence
 
+One TLC run was recorded for v0.8 Phase C on the development host
+(x86_64 macOS) with TLC2 2.19 (`tla2tools.jar` v1.7.4, SHA-256
+`936a2620…1e050e88`), Temurin JRE 17, run by `scripts/check_tlc.sh`. The same
+script runs in `.github/workflows/tlc.yml`; that workflow has **not yet run
+on GitHub** (the branch is not pushed).
+
 | Claim | Evidence | Status |
 |---|---|---|
-| Run state machine safety (`spec/SeigoKernel.tla`) | TLC over `spec/SeigoKernel.cfg` | **Not produced in this stage.** No TLC is installed on the build host. No model-checking result is claimed. |
-| Go transition table equals the TLA+ relation | `store.TestTransitionTableMatchesTLASpec` | This is an implementation check of text agreement, not model checking. |
-| Multi-agent anomaly invariants (`spec/SeigoMultiAgent.tla`: NoStaleGeneration, NoPhantomTool, NoCausalCascade, NoReordering) | TLC over `spec/SeigoMultiAgent.cfg` | **Not produced.** No JVM on the build host; the module has not been parsed by SANY or checked by TLC. |
-| The same bounded model (3 runs, 3 epochs, 2 tool contracts), explored in Go | `linearize.TestMultiAgentModelExhaustive` | Model evidence from a hand-written Go mirror, not from TLC. 528,600 reachable states; the four invariants hold. Negative controls: removing each gate condition (snapshot, egress admission, frontier, lease phase discipline) in turn makes the matching invariant fail. The mirror and the TLA+ text are kept in step by hand; no test compares them. |
+| Run state machine safety (`spec/SeigoKernel.tla`, SHA-256 `b0e8b1bb…41363736`; cfg `a4c9e67f…5a17f82d`) | TLC over `spec/SeigoKernel.cfg` (2 runs, 2 workers, MaxRetries 1, RateLimit 2, MaxGen 3, DedupeRuns {r2}) | **TLC: 2,636,340 distinct states, no error** (10 invariants, 3 action properties, deadlock check on). |
+| Multi-agent anomaly invariants (`spec/SeigoMultiAgent.tla`, SHA-256 `150edf93…c61d621b`; cfg `84e23bea…a97b6f92`) | TLC over `spec/SeigoMultiAgent.cfg` (3 runs of which 2 tool runs, MaxEpoch 3, MaxContract 1, MaxPolicy 1, StrictEpochGuard FALSE) | **TLC: 2,113,164 distinct states (10,043,773 generated, depth 20, 29 s), no error.** |
+| Negative controls | the script mutates each spec and requires TLC to reject it | Without the resource-frontier conjunct: **`NoReordering` violated**. Without Idempotency-Key dedupe in `Apply`: **`NoDoubleExecution` violated**. |
+| Runtime traces conform to the specs | 5 kernel traces and 18 per-resource multi-agent traces from the real server's DSTs, rendered as TLA+ modules (§2.9) | **TLC: 23 of 23 accepted.** An illegal kernel transition fails the trace `ASSUME`; a dispatch of an abandoned intent deadlocks the trace spec. |
+| Go transition table equals the TLA+ relation | `store.TestTransitionTableMatchesTLASpec` | Implementation check of text agreement. |
+| Go mirror of the multi-agent model | `linearize.TestMultiAgentModelExhaustive` | Default bound 2 runs (1 tool run): 55,612 states, four negative controls. With `SEIGO_MODEL_FULL=1` it explores the cfg bound: 2,113,164 states, the same count TLC reports. |
 
-No claim of the form "TLA-proven" is made. Before any is made, a TLC run must
-be recorded with the spec digest, the bounded constants, the explored state
-count and at least one negative control (a deliberately broken spec that TLC
-rejects).
+Phase C changed `SeigoMultiAgent.tla` (§2.9: `ToolRuns`, `policy`,
+`Rollback(from)`, `TargetFail`, `RefuseRetain`, `StrictEpochGuard`), so the
+Phase B figure of 528,600 Go-mirror states no longer applies. Bounded model
+checking shows the invariants for these constants only; it is not a proof for
+unbounded runs, epochs or workers.
 
 ## 2. Implementation evidence
 
@@ -201,6 +210,18 @@ keys with `identity.ForMCPTool(scope, …)`.
 | Repair region is the whole saga | I6 | `tx.TestRepairCompensatesOnlyTheMinimalRegion` |
 | Repair ignores the retry policy | I6 | `tx.TestRepairRetriesForwardFirst` |
 | Repair lease ignored after a crash | I6 | `tx.TestRepairCrashRecovery` |
+| Envelope not bound to the request body | I7 | `server.TestPhaseCEnvelopeEnforcementLive` |
+| Envelope sensitive fields ignored | I7 | `server.TestPhaseCEnvelopeEnforcementLive` |
+| Exception producer chosen by the caller | I7 | `server.TestPhaseCEnvelopeEnforcementLive` |
+| APPA exit accepts a free-form string | I7 | `server.TestPhaseCAPPAScopeLive` |
+| APPA failed exit can be retried | I7 | `server.TestPhaseCAPPAScopeLive` |
+| Child-scope egress judged with the parent's labels | I7 | `server.TestPhaseCAPPAScopeLive` |
+| Memory read-up does not taint the reader | I7 | `server.TestPhaseCMemoryTaintSurvivesRestart` |
+| Merkle inclusion ignores the root | I4 | `proof.TestMerkleInclusionProofsExhaustive` |
+| Epoch-root chain link unchecked | I4 | `proof.TestEpochRootChainDetectsTamperOmissionTruncationAndGaps` |
+| Epoch-root signature unchecked | I4 | `proof.TestEpochRootChainDetectsTamperOmissionTruncationAndGaps` |
+| Semantic gate removed (caught by trace validation) | C3 | `conformance.TestMultiAgentDSTTracesConformToSpec` |
+| Kernel trace validator ignores LegalTransitions | C3 | `conformance.TestKernelTraceValidatorRejectsDivergence` |
 
 The shell-action mutant now removes the refusal that runs before an approval
 token is consumed. A mutant that does not compile is reported as an error,
@@ -236,8 +257,21 @@ the behaviour is **not** claimed for the HTTP product at 1.0.
 
   The business-intent guard on REST admission (`Seigo-Business-Intent`) is
   covered by `server.TestT12_BusinessIntentBlocksReplannedRefundOnRESTRoute`.
-- **IFC envelopes (T10) are library-level only.** `ifc/tree.go` and
-  `ifc/flow.go` are not wired into the HTTP IFC sink guard.
+- **IFC envelopes (T10) are wired into the HTTP sink guard (Phase C, §2.9).**
+  At v0.7 `ifc/tree.go` and `ifc/flow.go` were library-level only. Remaining
+  limits: the envelope must cover the exact forwarded body (for MCP, the
+  whole JSON-RPC request); attachments are not supported on HTTP (an
+  envelope with attachments fails closed); envelopes carry no expiry or
+  nonce, so a valid envelope can be replayed for the same body; the stdio
+  proxy does not read envelopes.
+- **Taint inside a model is out of scope.** Seigo labels what crosses its
+  boundary: proxy requests and responses, memory reads and writes, recorded
+  observations. Neural or causal taint inside an LLM (what a model "learned"
+  from tainted context and carried into an output Seigo cannot link to an
+  input) is excluded, as are side channels (timing, traffic volume, crash,
+  shared GPU). A harness that sends tainted text to a model and then calls a
+  sink without telling Seigo which session or child scope it acts for
+  bypasses the label check; that is the trust assumption.
 - **The Speculator (T13) is not wired to any route.** It is disabled by
   default. The route-level T13 test shows only that hints never change
   admission and that the passthrough read cache is scoped.
@@ -286,6 +320,16 @@ The four anomaly classes are named after arXiv:2606.17182. **The paper was not c
 | No anomalies across agents: real store primitives | `linearize.TestRealMultiAgentGatesProduceNoAnomalies`, `…WithoutGatesShowsAnomalies` (negative control, up to 5 rounds) | implementation primitives (lease CAS, persisted fence, `epoch.Coordinator`, `ClaimResourceFrontier`) composed by the test the way the server composes them | Phantom-tool is not in this composition; it is covered by the server and DST tests. |
 | No anomalies across agents: multi-agent DST through the real server | `sim.TestMultiAgentDSTZeroAnomalies` (6 seeds × 160 steps; 4 agents; rollbacks, advances, tool redefinition and removal, policy changes, approvals, replays), `sim.TestMultiAgentDSTReproducible` | implementation (real compiled server over HTTP, SQLite); the schedule is seeded and sequential | Requests are issued one at a time, so in-request races come only from the hook test and the `-race` store histories. The DST assumes every redefinition is re-listed (MCP `list_changed`). In these seeds the epoch-abandoned and stale-frontier refusals never fired: the tracker's exact-epoch check at approval refused first. Those gates are exercised by the server tests above. |
 | Minimal-region saga repair: per-step Retry/Timeout/Compensate policy; region = failed step + transitive dependents, compensated in reverse topological order; persisted, signed, resumable plan | `tx.TestRepairCompensatesOnlyTheMinimalRegion` (negative control: whole-saga compensation undoes 5 steps), `…RetriesForwardFirst`, `…AfterRetriesExhaustedClosesRegion`, `…RetainPolicy`, `…FailsClosed`, `…PlanIsDeterministic` (40 registration orders yield one plan, equal to the signed plan), `…CrashRecovery` (interrupted inverse; in-process "death" by panic with the lease held) | implementation (file-backed coordinator, Ed25519 events; inverse and retry actions are test callbacks) | Library-level only: `POST /v1/tx/{id}/compensate` and `seigo tx compensate` still use whole-saga `FailStepAndCompensate`. The store-backed coordinator is not exercised by these tests. The crash is a panic, not a process kill. |
+
+### 2.9 Phase C (v0.8)
+
+| Item | Tests | Evidence class | Gaps |
+|---|---|---|---|
+| Signed labeled envelopes at the HTTP sink guard (T10): `X-Seigo-IFC-Envelope` verified against the server key and `Options.IFCEnvelopeKeys`; the payload must equal the forwarded body; per-target `require_envelope` and `sensitive_fields`; declassification/endorsement exceptions (`X-Seigo-IFC-Exceptions`) from a separate authority with the caller as producer; strict control profile; the session-context check still runs. A taint-lookup error now runs the guard instead of skipping it. | `server.TestPhaseCEnvelopeEnforcementLive` (missing, tampered, stripped, foreign-key, non-base64 and body-mismatched envelopes; untrusted `/to`; secret leaf blocked, then admitted by a valid exception, refused for another producer or another value; a clean envelope still refused after the session read untrusted web data); upstream request counts checked | implementation (real handlers, SQLite, Ed25519) | See §2.6. Exception keys and producer keys come from `server.Options`; there is no `seigo.yaml` setting or rotation API for them yet. Under a storage fault on the taint lookup, requests to targets with no `ifc:` block are now refused (fail closed); this changes availability under storage faults. |
+| Disposable tainted child scopes (APPA-style): `POST /v1/ifc/scopes`, `GET /v1/ifc/scopes/{id}`, `POST …/taint`, `POST …/exit`; exit shapes enum / bool / bounded int / fixed-field object, no string kind, capacity ≤ 64 bits per exit; child observations never raise the principal or parent session; every exit attempt retires the child; nonconforming exit → `403 appa_exit_nonconforming`; `X-Seigo-IFC-Scope` egress carries the child's labels; a retired or expired scope fails closed (`403 ifc_scope_inactive`) | `ifc.TestExitShapeCapacityAndValidation`, `ifc.TestExitShapeConformIsStrict` (13 smuggling forms), `ifc.TestChildScopeKeepsParentCleanAndRetiresOnExit`, `server.TestPhaseCAPPAScopeLive` (child egress blocked, parent egress allowed, exit envelope admitted by a `require_envelope` target with `sensitive_fields`, five smuggling attempts each retire the child, string shapes refused at fork, foreign principal refused, principal still clean) | implementation | Seigo cannot verify that the harness really runs the child in a separate model context. Enum values are chosen by the parent at fork; an enum with many values is still a channel (bounded by the 64-bit cap). A principal can fork many children: the cap is per exit, not per principal or per time window. Scopes are never garbage-collected. |
+| Cross-session memory taint: `GET /v1/memory/retrieve?taint_session=true` reads above the session label and durably records the returned entries' labels on the IFC session and principal (kv_state) before responding; writes already joined provenance and session taint | `server.TestPhaseCMemoryTaintSurvivesRestart` (write in one process; clean session cannot see it; read-up after a restart taints the session; egress blocked; after a second restart a brand-new session of the principal is still blocked) | implementation (SQLite closed and reopened between three servers) | Read-up is opt-in; without it a session only sees entries whose labels flow to its own. `/v1/memory/query` has no read-up. Taint is principal-wide by design (inherited from RFC-004), so one tainted read taints every later session of that principal. |
+| Merkle epoch roots in `internal/proof`: RFC 6962 SHA-256 tree (leaf 0x00, node 0x01), `BuildMerkleRoot`, `InclusionProof`, `VerifyInclusionProof` (RFC 9162 algorithm, O(log N)), Ed25519-signed epoch roots chained by previous-root digest, `VerifyEpochRootChain` (optional pinned head), `VerifyEpochBatches`, a `MerkleAttestation` next to the unchanged proof bundle; `GET /v1/runs/{id}/proof?merkle=<batch>[&inclusion_seq=n]`, `seigo proof <run> --merkle-batch --merkle-out`, `seigo verify <bundle> --merkle <file> [--merkle-head <hex>]` | `proof.TestMerkleRootKnownValues` (RFC 6962 empty-leaf value), `…InclusionProofsExhaustive` (every leaf of every size ≤ 70; tampered leaf, index, proof node and truncated proof rejected), `…EpochRootChainDetectsTamperOmissionTruncationAndGaps` (tampered, omitted, truncated and reordered leaves; missing middle epoch; truncated chain against a pinned head; edited, foreign-key, forked and re-rooted chains), `…MerkleAttestationOverBundle`, `server.TestPhaseCProofEndpointMerkle`, `cmd/seigo.TestMerkleAttestationFileRoundTrip` | implementation | No external anchoring (by design): dropping trailing epochs leaves a valid shorter chain unless the verifier pins a head out of band. The attestation is produced on request from the stored events, so it attests what the store holds at that moment; epoch roots are not yet produced continuously as events are appended, and there is no cross-run global log. An audit path alone does not bind the tree size; the signed epoch root does. |
+| Runtime trace validation (TraceFix-style): committed run-state changes of the real kernel under the RFC-005 DST with network and storage faults and SIGKILL (`sim.TransitionRecorder` beneath `dst.FaultyBackend`), checked against `Init`, `LegalTransitions` and `TerminalStates` parsed from `SeigoKernel.tla`; multi-agent DST schedules projected onto `SeigoMultiAgent.tla` actions and replayed per resource with the four invariants checked in every state; both rendered as TLA+ modules for TLC | `conformance.TestKernelDSTTracesConformToSpec` (5 seeds, 341 transitions, 8 of the 15 legal pairs exercised), `…KernelTraceValidatorRejectsDivergence` (incl. the real trace against a spec without one used pair), `…MultiAgentDSTTracesConformToSpec` (6 seeds × 3 resources; 354 Admit, 41 Dispatch, 40 Apply, 1 TargetFail, 108 RefuseRetain, 134 FailCancelled, 71 Advance, 53 Rollback, 68 Redefine, 52 Repolicy), `…MultiAgentTraceValidatorRejectsDivergence` (one bad trace per anomaly class and a stale-epoch admission), `…ExportNegativeTLATraces`; TLC: 23 of 23 trace modules accepted, 2 bad traces rejected (§1) | implementation trace vs. spec. The kernel check is a projection onto the `state` variable only; leases, generations, deliveries and the `applied` counter are not observed. The multi-agent projection is derived from HTTP responses and store reads in the DST driver, not from instrumentation inside the gate. | Seven LegalTransitions pairs never occurred in these traces (`AWAITING_APPROVAL→FAILED`, `DISPATCHED→VERIFIED`, `DISPATCHED→FAILED`, `PENDING→FAILED`, `RETRYABLE_CONFLICT→*`), so those are unchecked against runtime. Validation found four places where `SeigoMultiAgent.tla` did not describe the server; the spec was generalized to match (each change keeps the invariants, re-checked by TLC): (1) the semantic snapshot pins the target **policy** for every run, not only the tool contract for MCP runs; (2) a gate refusal leaves the run `AWAITING_APPROVAL` (`RefuseRetain`), and **the server never takes the spec's terminal `Refuse`**; runs end refused only through rollback (`FailCancelled`) or target failure; (3) the v0.6 guard kernel dispatches only the session's **current** epoch (`StrictEpochGuard`), which is stricter than the v0.8 gates, so a run admitted before an `advance` can never be approved and stays awaiting until its epoch is abandoned. This is a liveness gap, not a safety gap; (4) a rollback abandons several epochs (`Rollback(from)`). The model check keeps `StrictEpochGuard = FALSE`, showing the v0.8 gates sufficient without the guard kernel; traces are checked with TRUE. |
 
 ## 3. Integration evidence
 
