@@ -25,6 +25,7 @@ import (
 	"github.com/sheringfords/seigo/internal/identity"
 	"github.com/sheringfords/seigo/internal/policy"
 	"github.com/sheringfords/seigo/internal/proof"
+	"github.com/sheringfords/seigo/internal/protocol"
 	"github.com/sheringfords/seigo/internal/reconcile"
 	"github.com/sheringfords/seigo/internal/store"
 )
@@ -47,6 +48,10 @@ type Options struct {
 	Notifier      *alert.Notifier
 	Store         store.Backend
 	Identity      *proof.Identity
+	// TrustToolAnnotations lets the downstream server's tools/list
+	// annotations.readOnlyHint classify tools the operator has not
+	// configured. Off by default: unconfigured tools are effectful.
+	TrustToolAnnotations bool
 }
 
 // Proxy is a transparent stdio JSON-RPC 2.0 MCP proxy that intercepts mutating
@@ -67,6 +72,7 @@ type Proxy struct {
 	notifier    *alert.Notifier
 	explicitRO  map[string]bool
 	explicitMut map[string]bool
+	trustHints  bool
 
 	metaMu       sync.RWMutex
 	toolReadOnly map[string]bool // populated from downstream tools/list annotations.readOnlyHint
@@ -121,6 +127,7 @@ func New(opts Options) (*Proxy, error) {
 		notifier:     opts.Notifier,
 		explicitRO:   ro,
 		explicitMut:  mut,
+		trustHints:   opts.TrustToolAnnotations,
 		toolReadOnly: make(map[string]bool),
 		activeRuns:   make(map[string]struct{}),
 	}, nil
@@ -131,7 +138,8 @@ func New(opts Options) (*Proxy, error) {
 //  1. explicitMut (--mutating-tools) -> false
 //  2. explicitRO (--read-only-tools) -> true
 //  3. operator-declared RFC-002 effect class in seigo.yaml -> (effect == read_only)
-//  4. downstream tools/list annotations.readOnlyHint == true -> true
+//  4. ONLY with TrustToolAnnotations: downstream tools/list
+//     annotations.readOnlyHint == true -> true
 //  5. default -> false (treated as mutating)
 func (p *Proxy) IsReadOnly(toolName string) bool {
 	if p.explicitMut[toolName] {
@@ -142,6 +150,9 @@ func (p *Proxy) IsReadOnly(toolName string) bool {
 	}
 	if _, rules, _, declared := p.effectRules(toolName, "mcp:"+p.scope+":"+toolName); declared {
 		return rules.Passthrough
+	}
+	if !p.trustHints {
+		return false
 	}
 	p.metaMu.RLock()
 	ro := p.toolReadOnly[toolName]
@@ -456,6 +467,14 @@ func (p *Proxy) Serve(ctx context.Context, clientIn io.Reader, clientOut io.Writ
 			continue
 		}
 		var req rpcMessage
+		// Reject duplicate and case-variant keys before classification.
+		if err := protocol.CheckEnvelopeKeys(rawLine); err != nil {
+			_ = writeClientJSON(rpcMessage{
+				JSONRPC: "2.0",
+				Error:   &rpcError{Code: -32700, Message: "parse error: " + err.Error()},
+			})
+			continue
+		}
 		if err := json.Unmarshal(rawLine, &req); err != nil {
 			_ = writeClientJSON(rpcMessage{
 				JSONRPC: "2.0",

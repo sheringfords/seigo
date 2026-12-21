@@ -1732,6 +1732,11 @@ func (s *Server) handleHTTPMCPProxy(w http.ResponseWriter, r *http.Request) {
 		Method  string          `json:"method"`
 		Params  json.RawMessage `json:"params"`
 	}
+	// Reject duplicate and case-variant keys before classification.
+	if err := protocol.CheckEnvelopeKeys(rawBody); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"jsonrpc": "2.0", "error": map[string]any{"code": -32700, "message": "parse error: ambiguous envelope"}})
+		return
+	}
 	if err := json.Unmarshal(rawBody, &rpcReq); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"jsonrpc": "2.0", "error": map[string]any{"code": -32700, "message": "parse error"}})
 		return
