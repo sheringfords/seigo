@@ -62,6 +62,24 @@
       "principal": "agent-a",
       "target": "service-a",
       "tool": "write"
+    },
+    {
+      "arguments": "{\"body\":{\"_meta\":{\"kept\":true},\"amount\":1,\"order\":\"o-9\"}}",
+      "canonical_key": "sk1_4dd1704e6804b708b2d094c94afaeaee5004d1a502b950ebdd98888608bb8b30",
+      "downstream_key": "seigo-97723cc6c67d31f9139c79cc9f3aa11d19102df2",
+      "explicit_key": "",
+      "principal": "agent-a",
+      "target": "payments",
+      "tool": "POST /v1/refunds?currency=usd"
+    },
+    {
+      "arguments": "{\"order\":\"o-9\",\"amount\":1.0,\"_meta\":{\"progressToken\":7}}",
+      "canonical_key": "sk1_b1b51602b988cfe4435f5b0587207ef9bee56f17d53608b3e00a9f4c51aabee5",
+      "downstream_key": "seigo-ef60edf09c4dd546238b7e211f0d0e6df827686a",
+      "explicit_key": "",
+      "principal": "agent-a",
+      "target": "mcp:payments",
+      "tool": "refund"
     }
   ],
   "fence_invalid": [

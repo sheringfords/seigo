@@ -29,7 +29,10 @@ The file has the following sections:
   optional explicit key, tool and raw arguments, expected canonical key and
   expected downstream key. Top-level `_meta` is excluded. Reusing an explicit
   key across principals or targets yields distinct keys. Numeric-equivalent
-  arguments yield the same derived key.
+  arguments yield the same derived key. Two entries use the shapes `seigo
+  serve` derives for REST (`target` = target name, `tool` = `METHOD
+  /path?query`, `arguments` = `{"body": ...}`) and HTTP-MCP (`target` =
+  `mcp:<name>`), per RFC-006 §2.1.
 - `fence_tokens`: resource and unsigned epoch/version as decimal **strings**,
   expected structured `ft1` encoding, and legacy encoding. Strings preserve
   all uint64 values, including `18446744073709551615`, across JSON runtimes.

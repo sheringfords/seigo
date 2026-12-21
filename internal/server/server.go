@@ -824,7 +824,8 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 	if explicitKey == "" {
 		explicitKey = idemHdr
 	}
-	var opKey string
+	var opKey, legacyKey string
+	derived := explicitKey == ""
 	if explicitKey != "" {
 		if principal.Enforced && strings.TrimSpace(principal.Principal) != "" {
 			opKey, err = protocol.CanonicalKey(protocol.KeyInput{
@@ -840,9 +841,18 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 			opKey = explicitKey
 		}
 	} else {
-		opKey, err = identity.Fingerprint("http:"+targetName, r.Method+" "+opPath, bodyBytes)
-		if err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": fmt.Sprintf("compute operation identity: %v", err)})
+		// RFC-006 derived key: sk1_ CanonicalKey over (principal, target,
+		// "METHOD /path?query", {"body": ...}); the pre-v0.8 fingerprint
+		// is kept only to find runs admitted before the upgrade.
+		in, kerr := restDerivedKeyInput(principal, targetName, r.Method, opPath, bodyBytes)
+		if kerr == nil {
+			opKey, kerr = protocol.CanonicalKey(in)
+		}
+		if kerr == nil {
+			legacyKey, kerr = identity.Fingerprint("http:"+targetName, r.Method+" "+opPath, bodyBytes)
+		}
+		if kerr != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": fmt.Sprintf("compute operation identity: %v", kerr)})
 			return
 		}
 	}
@@ -869,6 +879,12 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 	})
 	tenantID := s.tenantFromRequest(r)
 	scopedKey := scopedIdempotencyKey(tenantID, opKey)
+	if derived {
+		if scopedKey, err = s.resolveDerivedKey(r.Context(), tenantID, opKey, legacyKey); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "idempotency key lookup failed"})
+			return
+		}
+	}
 	now := s.nowUTC()
 
 	// T12: a business intent identity binds once to the first operation key.
@@ -1930,7 +1946,8 @@ func (s *Server) handleHTTPMCPProxy(w http.ResponseWriter, r *http.Request) {
 	if explicitKey == "" {
 		explicitKey = idemHdr
 	}
-	var opKey string
+	var opKey, legacyKey string
+	derived := explicitKey == ""
 	if explicitKey != "" {
 		if principal.Enforced && strings.TrimSpace(principal.Principal) != "" {
 			opKey, err = protocol.CanonicalKey(protocol.KeyInput{
@@ -1950,7 +1967,14 @@ func (s *Server) handleHTTPMCPProxy(w http.ResponseWriter, r *http.Request) {
 		if principal.Enforced && strings.TrimSpace(principal.Principal) != "" {
 			mcpScope = "http-mcp:" + principal.Principal + ":" + targetName
 		}
-		opKey, err = identity.ForMCPTool(mcpScope, params.Name, params.Arguments)
+		// RFC-006 derived key: sk1_ CanonicalKey over (principal,
+		// "mcp:<target>", tool, arguments minus _meta); the pre-v0.8
+		// ForMCPTool key is kept only to find runs admitted before the
+		// upgrade.
+		opKey, err = protocol.CanonicalKey(mcpDerivedKeyInput(principal, targetName, params.Name, params.Arguments))
+		if err == nil {
+			legacyKey, err = identity.ForMCPTool(mcpScope, params.Name, params.Arguments)
+		}
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 			return
@@ -1989,6 +2013,12 @@ func (s *Server) handleHTTPMCPProxy(w http.ResponseWriter, r *http.Request) {
 
 	tenantID := s.tenantFromRequest(r)
 	scopedKey := scopedIdempotencyKey(tenantID, opKey)
+	if derived {
+		if scopedKey, err = s.resolveDerivedKey(r.Context(), tenantID, opKey, legacyKey); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "idempotency key lookup failed"})
+			return
+		}
+	}
 	mcpCandidate := store.RunRecord{
 		ID: s.newRunID(), TenantID: tenantID, PrincipalID: principal.Principal, ActionName: actionName, IdempotencyKey: scopedKey,
 		Inputs: inputs, InputHash: inputHash, State: engine.StatePending,
