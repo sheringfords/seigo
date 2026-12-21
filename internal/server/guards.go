@@ -90,7 +90,7 @@ func (s *Server) buildGuardRequest(r *http.Request, principal authPrincipal, act
 		OwnerID:         s.ownerID,
 		Method:          r.Method,
 		Transport:       transport,
-		WorkloadID:      deriveWorkloadID(r, principal, s.auth.Enabled()),
+		WorkloadID:      deriveWorkloadID(r, principal, s.auth.Enabled(), MTLSOptions{AllowCNOnly: s.allowCNOnly}),
 	}
 
 	if req.SessionID != "" {
@@ -332,11 +332,17 @@ func (s *Server) handleEpochAdvance(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid JSON"})
 		return
 	}
+	release, ok := s.lockCheckpoint(w, r, req.SessionID)
+	if !ok {
+		return
+	}
+	defer release()
 	cp, err := s.epochs.Advance(req.SessionID)
 	if err != nil {
 		writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error()})
 		return
 	}
+	s.speculation.InvalidateEpoch(req.SessionID, cp.ParentEpoch)
 	writeJSON(w, http.StatusOK, cp)
 }
 
@@ -395,9 +401,24 @@ func (s *Server) handleEpochRollback(w http.ResponseWriter, r *http.Request) {
 	if req.ToEpoch == 0 {
 		req.ToEpoch = 1
 	}
+	release, ok := s.lockCheckpoint(w, r, req.SessionID)
+	if !ok {
+		return
+	}
+	defer release()
+	pending, err := s.prepareMemoryRollback(r.Context(), req.SessionID, req.ToEpoch)
+	if err != nil {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": "invalid rollback checkpoint"})
+		return
+	}
 	st, err := s.epochs.RollbackAndFork(req.SessionID, req.ToEpoch, req.NewBranch)
 	if err != nil {
 		writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error()})
+		return
+	}
+	s.speculation.InvalidateEpoch(req.SessionID, st.Epoch-1)
+	if err := s.memory.RollbackEpoch(r.Context(), pending.SessionID, pending.BranchID, pending.FromEpoch); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "checkpoint rolled back; memory recovery pending"})
 		return
 	}
 	writeJSON(w, http.StatusOK, st)

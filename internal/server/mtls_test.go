@@ -94,7 +94,8 @@ func TestMeshRealTLSAuthentication(t *testing.T) {
 		{name: "untrusted CA", cert: ptrMeshCert(meshCert(t, otherCA, otherKey, "unknown", nil))},
 		{name: "SPIFFE", cert: ptrMeshCert(meshCert(t, ca, key, "legacy", []string{"worker.test"}, "spiffe://mesh.test/worker/one")), want: "spiffe://mesh.test/worker/one"},
 		{name: "DNS", cert: ptrMeshCert(meshCert(t, ca, key, "legacy", []string{"worker.test"})), want: "dns:worker.test"},
-		{name: "CN", cert: ptrMeshCert(meshCert(t, ca, key, "legacy", nil)), want: "cn:legacy"},
+		{name: "CN rejected", cert: ptrMeshCert(meshCert(t, ca, key, "legacy", nil))},
+		{name: "CN SPIFFE spoof rejected", cert: ptrMeshCert(meshCert(t, ca, key, "spiffe://prod/admin", nil))},
 		{name: "ambiguous SPIFFE", cert: ptrMeshCert(meshCert(t, ca, key, "legacy", nil, "spiffe://mesh.test/a", "spiffe://mesh.test/b"))},
 	}
 	for _, tc := range cases {
@@ -193,5 +194,18 @@ func TestMeshListenerAndWhoIsAdapters(t *testing.T) {
 	id, err := TailnetIdentity(context.Background(), r, hook)
 	if err != nil || id.NodeID != "node" || hook.remote != r.RemoteAddr {
 		t.Fatalf("WhoIs hook failed: %v", err)
+	}
+}
+
+func TestMeshCNOptInRemainsNamespaced(t *testing.T) {
+	cert := &x509.Certificate{Raw: []byte{1}, Subject: pkix.Name{CommonName: "spiffe://prod/admin"}}
+	r := httptest.NewRequest(http.MethodGet, "https://mesh.test/", nil)
+	r.TLS = &tls.ConnectionState{PeerCertificates: []*x509.Certificate{cert}, VerifiedChains: [][]*x509.Certificate{{cert}}}
+	if _, err := MTLSIdentity(r); err == nil {
+		t.Fatal("CN spoof accepted by default")
+	}
+	id, err := MTLSIdentity(r, MTLSOptions{AllowCNOnly: true})
+	if err != nil || id.Principal != "cn:spiffe://prod/admin" || id.Principal != id.WorkloadID {
+		t.Fatalf("CN namespace lost: %+v %v", id, err)
 	}
 }

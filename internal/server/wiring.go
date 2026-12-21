@@ -1,0 +1,490 @@
+package server
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/sheringfords/seigo/internal/concurrency"
+	"github.com/sheringfords/seigo/internal/config"
+	"github.com/sheringfords/seigo/internal/epoch"
+	"github.com/sheringfords/seigo/internal/gitfence"
+	"github.com/sheringfords/seigo/internal/ifc"
+	"github.com/sheringfords/seigo/internal/lease"
+	"github.com/sheringfords/seigo/internal/memory"
+	"github.com/sheringfords/seigo/internal/notify"
+	"github.com/sheringfords/seigo/internal/proof"
+	"github.com/sheringfords/seigo/internal/protocol"
+	"github.com/sheringfords/seigo/internal/speculate"
+	"github.com/sheringfords/seigo/internal/store"
+)
+
+type authContextKey struct{}
+type authenticatedRequest struct {
+	principal authPrincipal
+	ok        bool
+}
+type issuedDevice struct {
+	Binding   lease.DeviceBinding `json:"binding"`
+	ExpiresAt time.Time           `json:"expires_at"`
+}
+
+func tokenKey(token string) string {
+	h := sha256.Sum256([]byte(token))
+	return hex.EncodeToString(h[:])
+}
+func (s *Server) issuedDeviceToken(ctx context.Context, token string) (issuedDevice, bool) {
+	if s.store == nil || token == "" {
+		return issuedDevice{}, false
+	}
+	raw, exists, err := s.store.GetKV(ctx, "server_device_tokens", tokenKey(token))
+	var issued issuedDevice
+	if err != nil || !exists || json.Unmarshal(raw, &issued) != nil || !issued.ExpiresAt.After(s.now()) {
+		return issuedDevice{}, false
+	}
+	return issued, true
+}
+
+// Authenticate once per request: helpers must not consume the same DPoP jti twice.
+// Proof targets use the configured public origin; forwarded headers are untrusted.
+func (s *Server) authenticateRequest(w http.ResponseWriter, r *http.Request) (*http.Request, bool) {
+	p, ok := s.authenticateIdentity(r)
+	if r.URL.Path != "/v1/webhooks/callback" && r.URL.Path != "/v1/devices/bind" {
+		token := strings.TrimSpace(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
+		issued, bound := s.issuedDeviceToken(r.Context(), token)
+		if s.requireDPoP || bound {
+			if r.URL.Path != "/v1/health" || r.Header.Get("Authorization") != "" || (r.TLS != nil && len(r.TLS.PeerCertificates) > 0) {
+				if !ok || !p.Enforced || !bound || s.publicURL == "" || r.TLS == nil || len(r.Header.Values("DPoP")) != 1 {
+					writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "bound DPoP authentication required"})
+					return r, false
+				}
+				_, err := s.dpop.VerifyBoundDPoP(r.Context(), s.store, issued.Binding, r.Header.Get("DPoP"), lease.DPoPRequest{
+					Method: r.Method, URL: s.publicURL + r.URL.EscapedPath(), AccessToken: token, JKT: issued.Binding.JKT,
+				})
+				if err != nil {
+					writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "invalid or replayed DPoP proof"})
+					return r, false
+				}
+			}
+		}
+	}
+	return r.WithContext(context.WithValue(r.Context(), authContextKey{}, authenticatedRequest{p, ok})), true
+}
+
+// Enrollment is a control-plane operation: a verified TLS supervisor AND an
+// explicit operator grant are required. It issues a new, short-lived, bound token;
+// existing bearer tokens are never silently rebound to a caller-selected key.
+func (s *Server) handleDeviceBind(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.requireRole(w, r, RoleOperator)
+	if !ok {
+		return
+	}
+	if !p.Enforced {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "authenticated supervisor required"})
+		return
+	}
+	supervisor, err := MTLSIdentity(r, MTLSOptions{AllowCNOnly: s.allowCNOnly})
+	if err != nil || !s.callbackOperator(supervisor.WorkloadID) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "explicitly authorized mTLS supervisor required"})
+		return
+	}
+	var req struct {
+		WorkloadID    string `json:"workload_id"`
+		BootID        string `json:"boot_id"`
+		JKT           string `json:"jkt"`
+		ExpectedEpoch uint64 `json:"expected_epoch"`
+	}
+	if !decodeWiringBody(w, r, &req) {
+		return
+	}
+	if strings.TrimSpace(req.WorkloadID) == "" || len(req.WorkloadID) > 256 || len(req.BootID) > 256 {
+		writeJSON(w, 400, map[string]any{"error": "invalid device identity"})
+		return
+	}
+	binding, err := lease.BindDevice(r.Context(), s.store, req.WorkloadID, req.BootID, req.JKT, req.ExpectedEpoch)
+	if err != nil {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": "device binding conflict"})
+		return
+	}
+	token := rand.Text() + rand.Text()
+	issued := issuedDevice{Binding: binding, ExpiresAt: s.now().Add(time.Hour)}
+	err = s.store.UpdateKV(r.Context(), "server_device_tokens", tokenKey(token), func(_ []byte, exists bool) ([]byte, error) {
+		if exists {
+			return nil, errors.New("token collision")
+		}
+		return json.Marshal(issued)
+	})
+	if err != nil {
+		writeJSON(w, 500, map[string]any{"error": "device bound but token issuance failed; rotate with returned epoch", "binding": binding})
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusCreated, map[string]any{"binding": binding, "access_token": token, "expires_at": issued.ExpiresAt})
+}
+
+func decodeWiringBody(w http.ResponseWriter, r *http.Request, out any) bool {
+	body, err := readBodyStrict(w, r, 64*1024)
+	if err != nil {
+		status := http.StatusBadRequest
+		if errors.Is(err, errBodyTooLarge) {
+			status = http.StatusRequestEntityTooLarge
+		}
+		writeJSON(w, status, map[string]any{"error": "invalid request body"})
+		return false
+	}
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.DisallowUnknownFields()
+	if dec.Decode(out) != nil || dec.Decode(new(any)) != io.EOF {
+		writeJSON(w, 400, map[string]any{"error": "invalid JSON body"})
+		return false
+	}
+	return true
+}
+
+func (s *Server) memoryAccess(r *http.Request) (memory.Access, bool) {
+	p, ok := s.authenticate(r)
+	if !ok {
+		return memory.Access{}, false
+	}
+	// Repair interrupted rollbacks before memory is exposed, including before
+	// the next leader sweep. Storage failure denies access rather than serving
+	// entries whose source epoch or saga may already have been invalidated.
+	if s.store != nil {
+		if s.recoverMemoryRollbacks(r.Context()) != nil || s.recoverSagaMemory(r.Context()) != nil {
+			return memory.Access{}, false
+		}
+	}
+	labels, err := s.ifcTracker.PrincipalLabels(r.Context(), p.Principal)
+	if err != nil {
+		return memory.Access{}, false
+	}
+	session := strings.TrimSpace(r.Header.Get("X-Seigo-IFC-Session"))
+	if session != "" {
+		own, err := s.ifcTracker.SessionLabels(r.Context(), ifc.SessionRef{Principal: p.Principal, SessionID: session})
+		if err != nil {
+			return memory.Access{}, false
+		}
+		labels = labels.Join(own)
+	}
+	var epochValidator func(ctx context.Context, principal, sessionID, branchID string, ep uint64) error
+	if s.epochs != nil {
+		epochValidator = func(_ context.Context, _ string, sessionID, branchID string, ep uint64) error {
+			if strings.TrimSpace(sessionID) == "" {
+				return nil
+			}
+			err := s.epochs.ValidateCall(sessionID, ep, branchID, "")
+			if errors.Is(err, epoch.ErrUnknownSession) {
+				return nil
+			}
+			return err
+		}
+	}
+	return memory.Access{Principal: p.Principal, CanWriteTrusted: p.Role == RoleOperator, CanRollback: p.Role == RoleOperator,
+		AllowedTaint: labels.Join(ifc.MustLabelSet(ifc.LabelTrustedUser)), WriteTaint: labels, EpochValidator: epochValidator}, true
+}
+
+type notificationDelivery struct {
+	Event     notify.Event `json:"event"`
+	Delivered bool         `json:"delivered"`
+}
+
+func (s *Server) notifyEvent(ctx context.Context, w http.ResponseWriter, id, kind string) {
+	if s.notifyWebhook == nil {
+		return
+	}
+	key := kind + ":" + id
+	raw, exists, err := s.store.GetKV(ctx, "server_notify_outbox", key)
+	var delivery notificationDelivery
+	if err == nil && exists {
+		err = json.Unmarshal(raw, &delivery)
+	} else if err == nil {
+		delivery.Event, err = s.notifyWebhook.Prepare(ctx, id, kind, kind, 15*time.Minute)
+		if err == nil {
+			err = s.store.UpdateKV(ctx, "server_notify_outbox", key, func(current []byte, exists bool) ([]byte, error) {
+				if exists {
+					if err := json.Unmarshal(current, &delivery); err != nil {
+						return nil, err
+					}
+				}
+				return json.Marshal(delivery)
+			})
+		}
+	}
+	if err != nil {
+		w.Header().Set("X-Seigo-Notify-Status", "prepare_failed")
+		return
+	}
+	if err = s.deliverNotification(ctx, key, delivery); err != nil {
+		w.Header().Set("X-Seigo-Notify-Status", "delivery_unknown")
+		return
+	}
+	w.Header().Set("X-Seigo-Notify-Status", "delivered")
+}
+func (s *Server) deliverNotification(ctx context.Context, key string, delivery notificationDelivery) error {
+	if delivery.Delivered {
+		return nil
+	}
+	if !delivery.Event.ExpiresAt.After(s.now()) {
+		return nil
+	}
+	format := s.webhookFormat
+	if format == "" {
+		format = notify.Generic
+	}
+	if err := s.notifyWebhook.Deliver(ctx, s.webhookURL, format, s.webhookChatID, delivery.Event); err != nil {
+		return err
+	}
+	delivery.Delivered = true
+	return s.store.UpdateKV(ctx, "server_notify_outbox", key, func(_ []byte, _ bool) ([]byte, error) { return json.Marshal(delivery) })
+}
+func (s *Server) callbackOperator(name string) bool {
+	if s.auth.MTLSOperators[name] {
+		return true
+	}
+	for _, n := range s.auth.OperatorTokens {
+		if n == "" {
+			n = "operator"
+		}
+		if n == name {
+			return true
+		}
+	}
+	return false
+}
+func (s *Server) handleWebhookCallback(w http.ResponseWriter, r *http.Request) {
+	if s.notifyWebhook == nil {
+		http.NotFound(w, r)
+		return
+	}
+	body, err := readBodyStrict(w, r, notify.MaxWebhookBody)
+	if err != nil {
+		writeJSON(w, 400, map[string]any{"error": "invalid callback body"})
+		return
+	}
+	callback, err := s.notifyWebhook.VerifyCallback(r.Context(), r.Header.Get("X-Seigo-Signature"), body)
+	if err != nil {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "invalid callback"})
+		return
+	}
+	s.applyWebhookCallback(w, r, callback)
+}
+func (s *Server) applyWebhookCallback(w http.ResponseWriter, r *http.Request, callback notify.Callback) {
+	if callback.Kind != notify.ApprovalPending || !s.callbackOperator(callback.Approver) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "callback operator not authorized"})
+		return
+	}
+	run, err := s.store.GetRunByID(r.Context(), callback.EventID)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "run not found"})
+		return
+	}
+	if run.Inputs["_seigo_submitter"] == callback.Approver {
+		writeJSON(w, 403, map[string]any{"error": "self_approval_forbidden"})
+		return
+	}
+	if run.State != store.StateAwaitingApproval {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": "run is not awaiting approval"})
+		return
+	}
+	if callback.Decision == "deny" {
+		changed, err := s.store.TransitionRunState(r.Context(), run.ID, store.StateAwaitingApproval, store.StateFailed, "approval denied", s.nowUTC())
+		if err != nil || !changed {
+			writeJSON(w, 409, map[string]any{"error": "approval transition conflict"})
+			return
+		}
+		if _, err = s.store.AppendEvent(r.Context(), s.identity, proof.Event{RunID: run.ID, ActionName: run.ActionName, IdempotencyKey: run.IdempotencyKey, EventType: proof.EventFailed, TimestampUTC: s.nowUTC(), Actor: callback.Approver, Summary: "Approval denied by authenticated bridge"}); err != nil {
+			writeJSON(w, 500, map[string]any{"error": "denial persisted; audit append failed"})
+			return
+		}
+		writeJSON(w, 200, map[string]any{"denied": true, "run_id": run.ID})
+		return
+	}
+	s.approveRun(w, r, run.ID, authPrincipal{Role: RoleOperator, Principal: callback.Approver, Enforced: true}, callback.Approver)
+}
+
+type gitFenceRequest struct {
+	Scopes     []string `json:"scopes"`
+	RunID      string   `json:"run_id"`
+	TTLSeconds int      `json:"ttl_seconds"`
+}
+
+func (s *Server) handleGitFenceAcquire(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.requireRole(w, r, RoleAgent)
+	if !ok {
+		return
+	}
+	var req gitFenceRequest
+	if !decodeWiringBody(w, r, &req) {
+		return
+	}
+	l, err := s.gitFence.Acquire(r.Context(), req.Scopes, req.RunID, p.Principal, time.Duration(req.TTLSeconds)*time.Second)
+	if err != nil {
+		status := 400
+		if errors.Is(err, gitfence.ErrOverlap) || errors.Is(err, concurrency.ErrResourceConflict) {
+			status = 409
+		}
+		writeJSON(w, status, map[string]any{"error": "git intent rejected"})
+		return
+	}
+	// Store the server-issued lease, scoped to the authenticated owner. Release
+	// never accepts caller-fabricated fence tokens or a different owner's lease.
+	err = s.store.UpdateKV(r.Context(), "server_git_leases", l.ID, func(_ []byte, _ bool) ([]byte, error) { return json.Marshal(l) })
+	if err != nil {
+		_ = s.gitFence.Release(r.Context(), l)
+		writeJSON(w, 500, map[string]any{"error": "git lease persistence failed"})
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"lease_id": l.ID, "scopes": l.Scopes})
+}
+func (s *Server) handleGitFenceRelease(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.requireRole(w, r, RoleAgent)
+	if !ok {
+		return
+	}
+	var req struct {
+		LeaseID string `json:"lease_id"`
+	}
+	if !decodeWiringBody(w, r, &req) {
+		return
+	}
+	raw, exists, err := s.store.GetKV(r.Context(), "server_git_leases", req.LeaseID)
+	var l gitfence.Lease
+	if err != nil || !exists || json.Unmarshal(raw, &l) != nil || l.AgentID != p.Principal {
+		writeJSON(w, 403, map[string]any{"error": "git lease access denied"})
+		return
+	}
+	if err = s.gitFence.Release(r.Context(), &l); err != nil {
+		writeJSON(w, 409, map[string]any{"error": "git lease release failed"})
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+func (s *Server) enforceGitIntent(w http.ResponseWriter, r *http.Request, p authPrincipal) (func(), bool) {
+	intent := strings.TrimSpace(r.Header.Get("X-Seigo-Git-Intent"))
+	if intent == "" {
+		return func() {}, true
+	}
+	if id := strings.TrimSpace(r.Header.Get("X-Seigo-Git-Lease-Id")); id != "" {
+		raw, exists, err := s.store.GetKV(r.Context(), "server_git_leases", id)
+		var l gitfence.Lease
+		scope, scopeErr := gitfence.Parse(intent)
+		covered := false
+		if err == nil && exists && json.Unmarshal(raw, &l) == nil && l.AgentID == p.Principal && scopeErr == nil {
+			for _, held := range l.Scopes {
+				for _, ancestor := range scope.Ancestors() {
+					if held == ancestor {
+						covered = true
+					}
+				}
+			}
+		}
+		if !covered || s.gitFence.Validate(&l) != nil {
+			writeJSON(w, 403, map[string]any{"error": "invalid git intent lease"})
+			return func() {}, false
+		}
+		return func() {}, true
+	}
+	l, err := s.gitFence.Acquire(r.Context(), []string{intent}, newRunID(), p.Principal, 24*time.Hour)
+	if err != nil {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": "git intent conflict or invalid scope"})
+		return func() {}, false
+	}
+	return func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = s.gitFence.Release(ctx, l)
+	}, true
+}
+
+type speculativeResponse struct {
+	Status      int         `json:"status"`
+	ContentType string      `json:"content_type"`
+	Body        []byte      `json:"body"`
+	Headers     http.Header `json:"headers,omitempty"`
+}
+
+func (s *Server) forwardCachedPassthrough(w http.ResponseWriter, r *http.Request, upstream string, target config.TargetConfig, body []byte, effect config.EffectClass, mcp ...bool) {
+	forward := func(writer http.ResponseWriter) {
+		if len(mcp) > 0 && mcp[0] {
+			s.forwardRawPOST(writer, r, upstream, target, body, "")
+		} else {
+			s.forwardPassthrough(writer, r, upstream, target, body)
+		}
+	}
+	speculate.ApplyWaitHeaders(w.Header(), speculate.ClassifyWait("", protocol.EffectClass(effect), 0))
+	p, ok := s.authenticate(r)
+	session := strings.TrimSpace(r.Header.Get("X-Seigo-Session-Id"))
+	epoch, err := strconv.ParseUint(r.Header.Get("X-Seigo-Epoch"), 10, 64)
+	// Caching is opt-in through a valid server-tracked checkpoint; no unscoped
+	// responses or arbitrary caller epoch claims can seed the cache.
+	if !ok || !p.Enforced || session == "" || err != nil || s.epochs.ValidateCall(session, epoch, r.Header.Get("X-Seigo-Branch-Id"), "") != nil {
+		forward(w)
+		return
+	}
+	mcpHeaders := make(http.Header)
+	protocol.CopyMCPHeaders(mcpHeaders, r.Header)
+	descriptor, _ := json.Marshal(struct {
+		Method, URL, ContentType string
+		Body                     []byte
+		Headers                  map[string]string
+		MCPHeaders               http.Header
+	}{r.Method, upstream, r.Header.Get("Content-Type"), body, target.Headers, mcpHeaders})
+	hash := sha256.Sum256(descriptor)
+	key := speculate.CacheKey{Principal: p.Principal, DescriptorHash: hex.EncodeToString(hash[:]), SessionID: session, Epoch: epoch}
+	if raw, hit := s.speculation.Get(key); hit {
+		var cached speculativeResponse
+		if json.Unmarshal(raw, &cached) == nil {
+			if err := s.recordPassthroughIFCTaint(r, target); err != nil {
+				writeJSON(w, 500, map[string]any{"error": "ifc_taint_persist_failed"})
+				return
+			}
+			protocol.CopyMCPHeaders(w.Header(), cached.Headers)
+			w.Header().Set("X-Seigo-Speculation-Cache", "hit")
+			w.Header().Set("Content-Type", cached.ContentType)
+			w.WriteHeader(cached.Status)
+			_, _ = w.Write(cached.Body)
+			return
+		}
+	}
+	capture := &passthroughCapture{ResponseWriter: w, limit: 1 << 20}
+	forward(capture)
+	if !capture.overflow && capture.status >= 200 && capture.status < 300 {
+		headers := make(http.Header)
+		protocol.CopyMCPHeaders(headers, w.Header())
+		raw, _ := json.Marshal(speculativeResponse{Status: capture.status, ContentType: w.Header().Get("Content-Type"), Body: capture.body.Bytes(), Headers: headers})
+		_ = s.speculation.Put(key, protocol.EffectClass(effect), raw)
+	}
+}
+
+type passthroughCapture struct {
+	http.ResponseWriter
+	status   int
+	body     bytes.Buffer
+	limit    int
+	overflow bool
+}
+
+func (c *passthroughCapture) WriteHeader(status int) {
+	c.status = status
+	c.ResponseWriter.WriteHeader(status)
+}
+func (c *passthroughCapture) Write(b []byte) (int, error) {
+	if c.status == 0 {
+		c.WriteHeader(200)
+	}
+	if c.body.Len()+len(b) > c.limit {
+		c.overflow = true
+	} else if !c.overflow {
+		_, _ = c.body.Write(b)
+	}
+	return c.ResponseWriter.Write(b)
+}
