@@ -24,15 +24,16 @@ import (
 // BuildTestWitness attests only to a local merge and optional command execution.
 // It does not assert that a ref advanced, a deployment occurred, or tests were adequate.
 type BuildTestWitness struct {
-	Schema          string `json:"schema"`
-	BaseSHA         string `json:"base_sha"`
-	BranchSHA       string `json:"branch_sha"`
-	MergedTreeSHA   string `json:"merged_tree_sha"`
-	CommandHash     string `json:"cmd_hash"`
-	ExitCode        int    `json:"exit_code"`
-	VerificationRan bool   `json:"verification_ran"`
-	GeneratedAt     string `json:"generated_at"`
-	Signature       string `json:"signature"`
+	Schema               string `json:"schema"`
+	BaseSHA              string `json:"base_sha"`
+	BranchSHA            string `json:"branch_sha"`
+	MergedTreeSHA        string `json:"merged_tree_sha"`
+	CommandHash          string `json:"cmd_hash"`
+	ExitCode             int    `json:"exit_code"`
+	VerificationRan      bool   `json:"verification_ran"`
+	AuthorityIncarnation uint64 `json:"authority_incarnation,omitempty"`
+	GeneratedAt          string `json:"generated_at"`
+	Signature            string `json:"signature"`
 }
 
 func (w BuildTestWitness) digest() ([]byte, error) {
@@ -70,13 +71,14 @@ var ErrMergeConflict = errors.New("pivot: candidate does not merge cleanly")
 // argv, never a shell template or agent input. An ephemeral directory is NOT a
 // sandbox: run untrusted code only in an externally isolated worker.
 type GitDriver struct {
-	Repository string
-	BaseRef    string // e.g. refs/heads/main; defaults to HEAD
-	BaseSHA    string // mandatory full expected commit object ID
-	Branch     string // candidate commit/ref, resolved once
-	Command    []string
-	SigningKey ed25519.PrivateKey
-	Timeout    time.Duration
+	Repository           string
+	BaseRef              string // e.g. refs/heads/main; defaults to HEAD
+	BaseSHA              string // mandatory full expected commit object ID
+	Branch               string // candidate commit/ref, resolved once
+	Command              []string
+	SigningKey           ed25519.PrivateKey
+	AuthorityIncarnation uint64
+	Timeout              time.Duration
 }
 
 func (*GitDriver) Name() string { return "git" }
@@ -156,7 +158,15 @@ func (d *GitDriver) Check(ctx context.Context) (*BuildTestWitness, error) {
 		return nil, err
 	}
 	cmdHash := sha256.Sum256(commandJSON)
-	w := &BuildTestWitness{Schema: "seigo.build-test-witness.v1", BaseSHA: base, BranchSHA: branch, MergedTreeSHA: tree, CommandHash: hex.EncodeToString(cmdHash[:]), GeneratedAt: time.Now().UTC().Format(time.RFC3339Nano)}
+	w := &BuildTestWitness{
+		Schema:               "seigo.build-test-witness.v1",
+		BaseSHA:              base,
+		BranchSHA:            branch,
+		MergedTreeSHA:        tree,
+		CommandHash:          hex.EncodeToString(cmdHash[:]),
+		AuthorityIncarnation: d.AuthorityIncarnation,
+		GeneratedAt:          time.Now().UTC().Format(time.RFC3339Nano),
+	}
 	if len(command) > 0 {
 		if command[0] == "" {
 			return nil, errors.New("pivot: empty verification executable")
