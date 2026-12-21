@@ -226,6 +226,11 @@ type ReconcileConfig struct {
 	ExpectedETag  string            `yaml:"expected_etag,omitempty"`
 	ContentLength *int64            `yaml:"content_length,omitempty"`
 	Metadata      map[string]string `yaml:"metadata,omitempty"`
+	// Witnesses are independent probes consulted with this one. Conflicting
+	// definitive verdicts escalate to INCONCLUSIVE (CONFLICTING_EVIDENCE);
+	// CONFIRMED_ABSENT requires every probe to confirm absence. A witness
+	// cannot itself have witnesses.
+	Witnesses []ReconcileConfig `yaml:"witnesses,omitempty"`
 }
 
 // TimeoutDuration parses the reconcile probe timeout, defaulting to 10s.
@@ -482,6 +487,15 @@ func validatePolicyConfig(scope string, p *PolicyConfig) error {
 func validateReconcileConfig(actionName string, rc *ReconcileConfig) error {
 	if _, err := rc.TimeoutDuration(); err != nil {
 		return fmt.Errorf("action %q: %w", actionName, err)
+	}
+	for i := range rc.Witnesses {
+		wc := &rc.Witnesses[i]
+		if len(wc.Witnesses) > 0 {
+			return fmt.Errorf("action %q reconcile.witnesses[%d]: a witness cannot have witnesses", actionName, i)
+		}
+		if err := validateReconcileConfig(fmt.Sprintf("%s witness %d", actionName, i), wc); err != nil {
+			return err
+		}
 	}
 	for _, in := range rc.ProbeInputs {
 		if !validProbeInput.MatchString(in) {

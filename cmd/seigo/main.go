@@ -103,6 +103,8 @@ func runCLI(args []string) int {
 		return cmdConnect(args[1:])
 	case "receipt":
 		return cmdReceipt(args[1:])
+	case "policy":
+		return cmdPolicy(args[1:])
 	default:
 		fmt.Fprintf(os.Stderr, "unknown command: %s\n\n", args[0])
 		printUsage()
@@ -185,6 +187,7 @@ Commands:
   seigo serve [--listen 127.0.0.1:7700] [--dsn postgres://...] [--agent-token <tok>] [--agent-tokens name:tok,...] [--operator-token <tok>] [--allow-insecure-no-auth]
   seigo tx <begin|step|commit-step|commit|compensate|status|list> <tx-id> [flags]
   seigo quarantine <agent-or-run-id> [--reason "..."] [--state <dir>] [--dsn <dsn>]
+  seigo policy test [--json] [--allow-blind-spots] <policy.yaml> <fixtures.json>
 `)
 }
 
