@@ -406,7 +406,7 @@ func TestV07LeaderSweepRecoversInterruptedMemoryAndExpiredRuns(t *testing.T) {
 	if _, err := s.memory.Write(ctx, memory.Entry{ID: "before-crash", Content: "pending rollback", Principal: "supervisor", Provenance: memory.TrustedUser, SessionID: "interrupted", BranchID: "main", Epoch: 2, EntryKind: memory.Fact}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.prepareMemoryRollback(ctx, "interrupted", 1); err != nil {
+	if _, _, err := s.prepareMemoryRollback(ctx, "interrupted", 1); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.epochs.RollbackAndFork("interrupted", 1, "recovered"); err != nil {

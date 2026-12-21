@@ -62,27 +62,56 @@ func TestObjectState(t *testing.T) {
 		w.Header().Set("x-amz-meta-revision", "r1")
 	}))
 	defer srv.Close()
-	d := ObjectDriver{URL: srv.URL, ETag: `"opaque-2"`, ContentLength: &length, Metadata: map[string]string{"revision": "r1"}}
-	if r := d.Probe(context.Background(), ProbeRequest{RunID: "run-1"}); r.Verdict != VerdictConfirmedCommitted {
+	req := ProbeRequest{RunID: "run-1", Inputs: map[string]string{"etag": "opaque-2", "rev": "r1"}}
+	d := ObjectDriver{URL: srv.URL, ETag: `"{{.etag}}"`, ContentLength: &length, Metadata: map[string]string{"revision": "{{.rev}}"}}
+	if r := d.Probe(context.Background(), req); r.Verdict != VerdictConfirmedCommitted {
 		t.Fatal(r)
 	}
-	d.ETag = "wrong"
-	if r := d.Probe(context.Background(), ProbeRequest{RunID: "run-1"}); r.Verdict != VerdictInconclusive {
+	if r := d.Probe(context.Background(), ProbeRequest{RunID: "run-1", Inputs: map[string]string{"etag": "wrong", "rev": "r1"}}); r.Verdict != VerdictInconclusive {
 		t.Fatal(r)
 	}
 	d.ETag = ""
 	length = 13
-	if r := d.Probe(context.Background(), ProbeRequest{RunID: "run-1"}); r.Verdict != VerdictInconclusive {
+	if r := d.Probe(context.Background(), req); r.Verdict != VerdictInconclusive {
 		t.Fatal(r)
 	}
 	d.ContentLength = nil
-	d.Metadata = map[string]string{"revision": "other"}
-	if r := d.Probe(context.Background(), ProbeRequest{RunID: "run-1"}); r.Verdict != VerdictInconclusive {
+	if r := d.Probe(context.Background(), ProbeRequest{RunID: "run-1", Inputs: map[string]string{"rev": "other"}}); r.Verdict != VerdictInconclusive {
 		t.Fatal(r)
 	}
 	d.Metadata = nil
-	if r := d.Probe(context.Background(), ProbeRequest{RunID: "run-1"}); r.Verdict != VerdictInconclusive {
+	if r := d.Probe(context.Background(), req); r.Verdict != VerdictInconclusive {
 		t.Fatal(r)
+	}
+}
+
+func TestObjectDriverRejectsStaticAndLengthOnly(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.Header().Set("ETag", `"static-etag"`)
+		w.Header().Set("Content-Length", "42")
+		w.Header().Set("x-amz-meta-rev", "v1")
+	}))
+	defer srv.Close()
+	length := int64(42)
+	for _, tc := range []struct {
+		name string
+		d    ObjectDriver
+	}{
+		{"static-etag", ObjectDriver{URL: srv.URL, ExpectedETag: `"static-etag"`}},
+		{"static-metadata", ObjectDriver{URL: srv.URL, Metadata: map[string]string{"rev": "v1"}}},
+		{"content-length-only", ObjectDriver{URL: srv.URL, ContentLength: &length}},
+		{"action-only-template", ObjectDriver{URL: srv.URL, ExpectedETag: `"{{.action}}"`}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.d.Probe(context.Background(), ProbeRequest{ActionName: "static-etag", RunID: "run-1"}); got.Verdict != VerdictInconclusive {
+				t.Fatalf("%s unexpectedly confirmed: %+v", tc.name, got)
+			}
+		})
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("non-run-bound object probes contacted upstream: %d calls", calls.Load())
 	}
 }
 func TestStateProbesFailClosed(t *testing.T) {
@@ -92,7 +121,7 @@ func TestStateProbesFailClosed(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { http.Redirect(w, r, target.URL, http.StatusFound) }))
 	defer srv.Close()
 	client := &http.Client{}
-	drivers := []Driver{&DeployDriver{URL: srv.URL, DeploymentID: "{{.run_id}}", Client: client}, &ObjectDriver{URL: srv.URL, ETag: "e", Client: client}}
+	drivers := []Driver{&DeployDriver{URL: srv.URL, DeploymentID: "{{.run_id}}", Client: client}, &ObjectDriver{URL: srv.URL, ETag: "{{.run_id}}", Client: client}}
 	for _, d := range drivers {
 		if r := d.Probe(context.Background(), ProbeRequest{RunID: "run-1"}); r.Verdict != VerdictInconclusive {
 			t.Fatal(r)
@@ -103,7 +132,7 @@ func TestStateProbesFailClosed(t *testing.T) {
 	}
 	for _, status := range []int{401, 403, 404, 429, 500} {
 		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(status) }))
-		for _, d := range []Driver{&DeployDriver{URL: s.URL, DeploymentID: "{{.run_id}}"}, &ObjectDriver{URL: s.URL, ETag: "e"}} {
+		for _, d := range []Driver{&DeployDriver{URL: s.URL, DeploymentID: "{{.run_id}}"}, &ObjectDriver{URL: s.URL, ETag: "{{.run_id}}"}} {
 			if d.Probe(context.Background(), ProbeRequest{RunID: "run-1"}).Verdict != VerdictInconclusive {
 				t.Fatal(status)
 			}

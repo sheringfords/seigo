@@ -47,17 +47,25 @@ type memoryRollback struct {
 	FromEpoch uint64 `json:"from_epoch"`
 }
 
-func (s *Server) prepareMemoryRollback(ctx context.Context, session string, to uint64) (memoryRollback, error) {
+func (s *Server) prepareMemoryRollback(ctx context.Context, session string, to uint64) (string, memoryRollback, error) {
 	old, err := s.checkpoint(ctx, session)
 	if err != nil {
-		return memoryRollback{}, err
+		return "", memoryRollback{}, err
 	}
 	if to == 0 || to > old.MaxEpoch || to == ^uint64(0) {
-		return memoryRollback{}, errors.New("invalid rollback epoch")
+		return "", memoryRollback{}, errors.New("invalid rollback epoch")
 	}
 	pending := memoryRollback{session, old.ActiveBranch, to + 1}
-	err = s.store.UpdateKV(ctx, "server_memory_rollbacks", session+":"+old.ActiveBranch+":"+newRunID(), func(_ []byte, _ bool) ([]byte, error) { return json.Marshal(pending) })
-	return pending, err
+	key := session + ":" + old.ActiveBranch + ":" + newRunID()
+	err = s.store.UpdateKV(ctx, "server_memory_rollbacks", key, func(_ []byte, _ bool) ([]byte, error) { return json.Marshal(pending) })
+	return key, pending, err
+}
+
+func (s *Server) clearMemoryRollback(ctx context.Context, key string) error {
+	if key == "" {
+		return nil
+	}
+	return s.store.UpdateKV(ctx, "server_memory_rollbacks", key, func(_ []byte, _ bool) ([]byte, error) { return nil, nil })
 }
 func (s *Server) recoverMemoryRollbacks(ctx context.Context) error {
 	rows, err := s.store.ListKV(ctx, "server_memory_rollbacks")
@@ -93,14 +101,26 @@ func (s *Server) recoverSagaMemory(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	applied, err := s.store.ListKV(ctx, "server_saga_memory_rollbacks")
+	if err != nil {
+		return err
+	}
 	for _, raw := range sagas {
 		var saga tx.Saga
 		if err = json.Unmarshal(raw, &saga); err != nil {
 			return err
 		}
+		if _, done := applied[saga.TxID]; done {
+			continue
+		}
 		switch saga.State {
 		case tx.StateCompensating, tx.StateCompensated, tx.StateCompensationUncertain, tx.StateAborted:
 			if err = s.memory.RollbackTx(ctx, saga.TxID); err != nil {
+				return err
+			}
+			if err = s.store.UpdateKV(ctx, "server_saga_memory_rollbacks", saga.TxID, func(_ []byte, _ bool) ([]byte, error) {
+				return []byte(`{"applied":true}`), nil
+			}); err != nil {
 				return err
 			}
 		}

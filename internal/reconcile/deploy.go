@@ -249,13 +249,26 @@ func (d *ObjectDriver) Probe(ctx context.Context, req ProbeRequest) (res ProbeRe
 	start := time.Now()
 	res = ProbeResult{Driver: d.Name(), Verdict: VerdictInconclusive, Reason: "object state not independently confirmed"}
 	defer func() { res.DurationMS = time.Since(start).Milliseconds() }()
-	expectedETag := d.ExpectedETag
-	if expectedETag == "" {
-		expectedETag = d.ETag
-	} else if d.ETag != "" && d.ETag != expectedETag {
+	rawExpectedETag := d.ExpectedETag
+	if rawExpectedETag == "" {
+		rawExpectedETag = d.ETag
+	} else if d.ETag != "" && d.ETag != rawExpectedETag {
 		return
 	}
-	expectedETag, err := renderStateValue(expectedETag, req)
+	runBound := simpleStateTemplate(rawExpectedETag)
+	for k, v := range d.Metadata {
+		if !metaKey.MatchString(k) {
+			return
+		}
+		if simpleStateTemplate(v) {
+			runBound = true
+		}
+	}
+	if !runBound {
+		res.Reason = "run-bound object expected_etag or metadata constraint required"
+		return
+	}
+	expectedETag, err := renderStateValue(rawExpectedETag, req)
 	if err != nil {
 		return
 	}
@@ -266,17 +279,12 @@ func (d *ObjectDriver) Probe(ctx context.Context, req ProbeRequest) (res ProbeRe
 			return
 		}
 	}
-	if expectedETag == "" && d.ContentLength == nil && len(metadata) == 0 {
+	if expectedETag == "" && len(metadata) == 0 {
 		res.Reason = "at least one object state constraint required"
 		return
 	}
 	if d.ContentLength != nil && *d.ContentLength < 0 {
 		return
-	}
-	for k := range d.Metadata {
-		if !metaKey.MatchString(k) {
-			return
-		}
 	}
 	timeout := effectiveTimeout(d.Timeout, req.Timeout)
 	ctx, cancel := context.WithTimeout(ctx, timeout)

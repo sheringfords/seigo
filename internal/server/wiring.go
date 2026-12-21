@@ -67,6 +67,13 @@ func (s *Server) authenticateRequest(w http.ResponseWriter, r *http.Request) (*h
 					writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "bound DPoP authentication required"})
 					return r, false
 				}
+				if len(r.TLS.PeerCertificates) > 0 {
+					certID, certErr := MTLSIdentity(r, MTLSOptions{AllowCNOnly: s.allowCNOnly})
+					if certErr != nil || certID.WorkloadID != issued.Binding.WorkloadID {
+						writeJSON(w, http.StatusForbidden, map[string]any{"error": "mTLS identity does not match DPoP device binding"})
+						return r, false
+					}
+				}
 				_, err := s.dpop.VerifyBoundDPoP(r.Context(), s.store, issued.Binding, r.Header.Get("DPoP"), lease.DPoPRequest{
 					Method: r.Method, URL: s.publicURL + r.URL.EscapedPath(), AccessToken: token, JKT: issued.Binding.JKT,
 				})
@@ -260,6 +267,8 @@ func (s *Server) callbackOperator(name string) bool {
 	}
 	return false
 }
+var errCallbackRejected = errors.New("callback rejected")
+
 func (s *Server) handleWebhookCallback(w http.ResponseWriter, r *http.Request) {
 	if s.notifyWebhook == nil {
 		http.NotFound(w, r)
@@ -270,8 +279,37 @@ func (s *Server) handleWebhookCallback(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]any{"error": "invalid callback body"})
 		return
 	}
-	callback, err := s.notifyWebhook.VerifyCallback(r.Context(), r.Header.Get("X-Seigo-Signature"), body)
+	var authStatus int
+	var authErrMsg string
+	callback, err := s.notifyWebhook.VerifyCallbackAuthorized(r.Context(), r.Header.Get("X-Seigo-Signature"), body, func(cb notify.Callback) error {
+		if cb.Kind != notify.ApprovalPending || !s.callbackOperator(cb.Approver) {
+			authStatus = http.StatusForbidden
+			authErrMsg = "callback operator not authorized"
+			return errCallbackRejected
+		}
+		run, err := s.store.GetRunByID(r.Context(), cb.EventID)
+		if err != nil {
+			authStatus = http.StatusNotFound
+			authErrMsg = "run not found"
+			return errCallbackRejected
+		}
+		if run.Inputs["_seigo_submitter"] == cb.Approver {
+			authStatus = http.StatusForbidden
+			authErrMsg = "self_approval_forbidden"
+			return errCallbackRejected
+		}
+		if run.State != store.StateAwaitingApproval {
+			authStatus = http.StatusConflict
+			authErrMsg = "run is not awaiting approval"
+			return errCallbackRejected
+		}
+		return nil
+	})
 	if err != nil {
+		if errors.Is(err, errCallbackRejected) {
+			writeJSON(w, authStatus, map[string]any{"error": authErrMsg})
+			return
+		}
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "invalid callback"})
 		return
 	}

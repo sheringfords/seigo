@@ -240,6 +240,14 @@ func (w *Webhook) Deliver(ctx context.Context, endpoint string, format Format, c
 // This does not execute an approval: the coordinator must authorize Approver,
 // check event ownership/current status, and idempotently apply the saved decision.
 func (w *Webhook) VerifyCallback(ctx context.Context, signature string, body []byte) (Callback, error) {
+	return w.VerifyCallbackAuthorized(ctx, signature, body, nil)
+}
+
+// VerifyCallbackAuthorized validates signature, schema, and pending nonce state,
+// runs authorize before consuming the nonce, and only marks the nonce consumed
+// when authorization succeeds. Rejected callbacks leave the nonce available for
+// an authorized operator.
+func (w *Webhook) VerifyCallbackAuthorized(ctx context.Context, signature string, body []byte, authorize func(Callback) error) (Callback, error) {
 	if err := VerifySignature(w.inboundKey, signature, body, w.now(), w.window); err != nil {
 		return Callback{}, err
 	}
@@ -264,6 +272,19 @@ func (w *Webhook) VerifyCallback(ctx context.Context, signature string, body []b
 	decoded, err := hex.DecodeString(callback.Nonce)
 	if err != nil || len(decoded) != 32 {
 		return Callback{}, ErrCallback
+	}
+	if authorize != nil {
+		raw, exists, err := w.backend.GetKV(ctx, w.namespace, nonceKey(callback.Nonce))
+		if err != nil {
+			return Callback{}, err
+		}
+		var record callbackRecord
+		if !exists || json.Unmarshal(raw, &record) != nil || record.Consumed || record.EventID != callback.EventID || record.Kind != callback.Kind || !record.ExpiresAt.After(w.now()) {
+			return Callback{}, ErrCallback
+		}
+		if err := authorize(callback); err != nil {
+			return Callback{}, err
+		}
 	}
 	err = w.backend.UpdateKV(ctx, w.namespace, nonceKey(callback.Nonce), func(raw []byte, exists bool) ([]byte, error) {
 		var record callbackRecord

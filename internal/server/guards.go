@@ -406,13 +406,14 @@ func (s *Server) handleEpochRollback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer release()
-	pending, err := s.prepareMemoryRollback(r.Context(), req.SessionID, req.ToEpoch)
+	rollbackKey, pending, err := s.prepareMemoryRollback(r.Context(), req.SessionID, req.ToEpoch)
 	if err != nil {
 		writeJSON(w, http.StatusConflict, map[string]any{"error": "invalid rollback checkpoint"})
 		return
 	}
 	st, err := s.epochs.RollbackAndFork(req.SessionID, req.ToEpoch, req.NewBranch)
 	if err != nil {
+		_ = s.clearMemoryRollback(r.Context(), rollbackKey)
 		writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error()})
 		return
 	}
@@ -421,6 +422,7 @@ func (s *Server) handleEpochRollback(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "checkpoint rolled back; memory recovery pending"})
 		return
 	}
+	_ = s.clearMemoryRollback(r.Context(), rollbackKey)
 	writeJSON(w, http.StatusOK, st)
 }
 
