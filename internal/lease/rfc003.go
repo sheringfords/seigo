@@ -1,6 +1,7 @@
 package lease
 
 import (
+	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/base64"
@@ -211,25 +212,54 @@ func (m *Manager) SignedRevocations() (*RevocationList, error) {
 		return nil, errors.New("lease manager requires Ed25519 identity")
 	}
 	var rl RevocationList
-	err := m.withRegistry(func(reg *leaseRegistry) error {
+	if m.rel != nil {
+		ctx := context.Background()
+		if err := m.ensureLegacyMigrated(ctx); err != nil {
+			return nil, err
+		}
+		rows, err := m.rel.ListLeases(ctx)
+		if err != nil {
+			return nil, err
+		}
+		seq, err := m.rel.GetRevocationSeq(ctx)
+		if err != nil {
+			return nil, err
+		}
 		var revoked []string
-		for id, rec := range reg.Records {
-			if rec != nil && rec.Revoked {
-				revoked = append(revoked, id)
+		for _, r := range rows {
+			if r.Revoked {
+				revoked = append(revoked, r.LeaseID)
 			}
 		}
 		sort.Strings(revoked)
 		rl = RevocationList{
 			Version:     1,
 			IssuerKeyID: m.identity.KeyID,
-			Seq:         reg.RevocationSeq,
+			Seq:         seq,
 			IssuedAt:    m.now().UTC().Format(time.RFC3339Nano),
 			Revoked:     revoked,
 		}
-		return nil
-	})
-	if err != nil {
-		return nil, err
+	} else {
+		err := m.withRegistry(func(reg *leaseRegistry) error {
+			var revoked []string
+			for id, rec := range reg.Records {
+				if rec != nil && rec.Revoked {
+					revoked = append(revoked, id)
+				}
+			}
+			sort.Strings(revoked)
+			rl = RevocationList{
+				Version:     1,
+				IssuerKeyID: m.identity.KeyID,
+				Seq:         reg.RevocationSeq,
+				IssuedAt:    m.now().UTC().Format(time.RFC3339Nano),
+				Revoked:     revoked,
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
 	}
 	digest, err := revocationDigest(rl)
 	if err != nil {

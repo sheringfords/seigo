@@ -32,7 +32,7 @@ import (
 )
 
 // version is overridable at build time via -ldflags "-X main.version=..."
-var version = "0.7.0"
+var version = "0.8.0-dev"
 
 var (
 	globalStateDir   string
@@ -166,7 +166,7 @@ Usage:
   seigo [--state <dir>] [--webhook <url>] <command> [args...]
 
 Commands:
-  seigo init [--state <dir>]
+  seigo init [--harness claude|codex|cursor|openclaw] [--service launchd|systemd] [--state <dir>]
   seigo run <action> [--key <idempotency-key>] [--input k=v ...] [--approve] [--state <dir>] [--webhook <url>]
   seigo status <run-id> [--state <dir>]
   seigo list [--limit N] [--state <dir>]
@@ -230,47 +230,6 @@ func openEngineWithOptions(requireConfig bool, stateFlag, webhookFlag string) (*
 
 func openEngine() (*engine.Engine, func(), error) {
 	return openEngineWithOptions(true, "", "")
-}
-
-func cmdInit(args []string) int {
-	fs := flag.NewFlagSet("init", flag.ContinueOnError)
-	stateFlag := fs.String("state", "", "shared state directory (defaults to git common dir or .seigo)")
-	if err := fs.Parse(args); err != nil {
-		return 2
-	}
-	wd := workDir()
-	res := config.ResolveStateDir(wd, resolveStateFlag(*stateFlag))
-	stateDir := res.Dir
-
-	createdCfg, err := config.WriteStarter(wd)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: %v\n", err)
-		return 1
-	}
-	id, createdKey, err := proof.LoadOrCreateIdentity(stateDir)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: %v\n", err)
-		return 1
-	}
-	st, err := store.Open(stateDir)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: %v\n", err)
-		return 1
-	}
-	_ = st.Close()
-
-	if createdCfg {
-		fmt.Printf("Created %s\n", filepath.Join(wd, config.DefaultConfigFile))
-	} else {
-		fmt.Printf("Kept existing %s\n", filepath.Join(wd, config.DefaultConfigFile))
-	}
-	if createdKey {
-		fmt.Printf("Created Ed25519 signing key (%s) in %s\n", id.KeyID, stateDir)
-	} else {
-		fmt.Printf("Loaded existing Ed25519 signing key (%s)\n", id.KeyID)
-	}
-	fmt.Printf("Initialized SQLite store (WAL mode) at %s (source=%s)\n", filepath.Join(stateDir, store.DBFilename), res.Source)
-	return 0
 }
 
 func cmdRun(args []string) int {

@@ -117,6 +117,7 @@ func OpenPostgres(ctx context.Context, dsn string) (*PostgresStore, error) {
 			`ALTER TABLE runs ADD COLUMN IF NOT EXISTS lease_expires_at TEXT NOT NULL DEFAULT ''`,
 		}},
 		{version: 4, stmts: []string{`SELECT 1`}},
+		{version: 5, stmts: RelationalMigrationsSQL()},
 	}
 	for _, m := range pgMigrations {
 		for _, stmt := range m.stmts {
