@@ -303,6 +303,19 @@ func (s *Server) memoryAccess(r *http.Request) (memory.Access, bool) {
 	}
 	access := memory.Access{Principal: p.Principal, CanWriteTrusted: p.Role == RoleOperator, CanRollback: p.Role == RoleOperator,
 		AllowedTaint: labels.Join(ifc.MustLabelSet(ifc.LabelTrustedUser)), WriteTaint: labels, EpochValidator: epochValidator, Tenant: tenant}
+	if session != "" {
+		// v0.8 C1: cross-session memory taint. A taint_session read records
+		// the entries' labels on this session and principal in kv_state
+		// (durable), so the taint survives restarts and reaches later sessions.
+		ref := ifc.SessionRef{Principal: p.Principal, SessionID: session}
+		access.ObserveRead = func(ctx context.Context, ls ifc.LabelSet) error {
+			if ls.IsEmpty() {
+				return nil
+			}
+			_, err := s.ifcTracker.RecordObservation(ctx, ref, "memory_read", ls)
+			return err
+		}
+	}
 	if s.store != nil {
 		ctx := r.Context()
 		// v0.8 B2 (T12): reads are confined to live epochs. An entry written

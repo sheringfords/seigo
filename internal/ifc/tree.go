@@ -500,3 +500,16 @@ func labelSetFromStrings(raw []string) (LabelSet, error) {
 	}
 	return NewLabelSet(labels...)
 }
+
+// MatchesPayload reports whether body, strictly parsed, is the same JSON
+// value as the tree's payload. A sink guard uses it to bind a verified
+// envelope to the exact request body it is about to forward.
+func (t *LabeledTree) MatchesPayload(body []byte) bool {
+	doc, err := parseStrictJSON(body)
+	if err != nil {
+		return false
+	}
+	a, err1 := canonicalJSON(doc)
+	b, err2 := canonicalJSON(t.doc)
+	return err1 == nil && err2 == nil && string(a) == string(b)
+}

@@ -279,6 +279,55 @@ var mutants = []mutant{
 		new:  "if exp, perr := time.Parse(time.RFC3339Nano, s.Repair.LeaseExpiresAt); false && perr == nil && now.Before(exp) {",
 		pkg:  "./internal/tx", run: "^TestRepairCrashRecovery$",
 	},
+	{
+		name: "envelope not bound to the request body", invariant: "I7 (T10 HTTP envelopes)",
+		file: "internal/server/ifc_scopes.go",
+		old:  "if !tree.MatchesPayload(body) {",
+		new:  "if false && !tree.MatchesPayload(body) {",
+		pkg:  "./internal/server", run: "^TestPhaseCEnvelopeEnforcementLive$",
+	},
+	{
+		name: "envelope sensitive fields ignored", invariant: "I7 (T10 HTTP envelopes)",
+		file: "internal/server/ifc_scopes.go",
+		old:  "sensitive = target.IFC.SensitiveFields",
+		new:  "sensitive = nil",
+		pkg:  "./internal/server", run: "^TestPhaseCEnvelopeEnforcementLive$",
+	},
+	{
+		name: "exception producer chosen by the caller", invariant: "I7 (T10 HTTP envelopes)",
+		file: "internal/server/ifc_scopes.go",
+		old:  "if strings.TrimSpace(e.Producer) != pName {",
+		new:  "if false && strings.TrimSpace(e.Producer) != pName {",
+		pkg:  "./internal/server", run: "^TestPhaseCEnvelopeEnforcementLive$",
+	},
+	{
+		name: "APPA exit accepts a free-form string", invariant: "I7 (APPA exit channel)",
+		file: "internal/ifc/scope.go",
+		old:  "if str == allowed {",
+		new:  "if str == allowed || str != \"\" {",
+		pkg:  "./internal/server", run: "^TestPhaseCAPPAScopeLive$",
+	},
+	{
+		name: "APPA failed exit can be retried", invariant: "I7 (APPA exit channel)",
+		file: "internal/ifc/scope.go",
+		old:  "c.State, c.CloseReason = ScopeDiscarded, \"nonconforming_exit\"",
+		new:  "c.CloseReason = \"nonconforming_exit\"",
+		pkg:  "./internal/server", run: "^TestPhaseCAPPAScopeLive$",
+	},
+	{
+		name: "child-scope egress judged with the parent's labels", invariant: "I7 (APPA exit channel)",
+		file: "internal/server/protocol_ifc.go",
+		old:  "explicitLabels = explicitLabels.Join(ls)",
+		new:  "explicitLabels = explicitLabels.Join(ifc.LabelSet{}); _ = ls",
+		pkg:  "./internal/server", run: "^TestPhaseCAPPAScopeLive$",
+	},
+	{
+		name: "memory read-up does not taint the reader", invariant: "I7 (cross-session memory taint)",
+		file: "internal/server/wiring.go",
+		old:  "_, err := s.ifcTracker.RecordObservation(ctx, ref, \"memory_read\", ls)",
+		new:  "_, err := s.ifcTracker.PrincipalLabels(ctx, ref.Principal)",
+		pkg:  "./internal/server", run: "^TestPhaseCMemoryTaintSurvivesRestart$",
+	},
 }
 
 func repoRoot(t *testing.T) string {

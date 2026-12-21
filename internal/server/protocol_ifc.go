@@ -202,10 +202,14 @@ func (s *Server) enforceIFCSinkGuard(
 		sessID = strings.TrimSpace(r.Header.Get("X-Seigo-Session-Id"))
 	}
 
+	envHdr := strings.TrimSpace(r.Header.Get(HeaderIFCEnvelope))
+	scopeHdr := strings.TrimSpace(r.Header.Get(HeaderIFCScope))
+
 	// Only run IFC sink guard when the target explicitly configures ifc: OR the
-	// caller has recorded/supplied taint labels (preserves non-IFC v0.5 configs).
-	principalTaint, _ := s.ifcTracker.PrincipalLabels(r.Context(), pName)
-	if target.IFC == nil && hdrTaint == "" && principalTaint.IsEmpty() {
+	// caller has recorded/supplied taint labels, an envelope or a child scope
+	// (preserves non-IFC v0.5 configs). A taint lookup failure runs the guard.
+	principalTaint, perr := s.ifcTracker.PrincipalLabels(r.Context(), pName)
+	if target.IFC == nil && hdrTaint == "" && perr == nil && principalTaint.IsEmpty() && envHdr == "" && scopeHdr == "" {
 		return true
 	}
 
@@ -217,6 +221,17 @@ func (s *Server) enforceIFCSinkGuard(
 			return false
 		}
 		explicitLabels = ls
+	}
+	// v0.8 C1 (APPA): egress on behalf of a child scope carries the child's
+	// labels. An unknown, foreign, exited, discarded or expired scope fails
+	// closed.
+	if scopeHdr != "" {
+		ls, err := s.ifcScopes.ActiveLabels(r.Context(), pName, scopeHdr)
+		if err != nil {
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "ifc_scope_inactive", "detail": err.Error()})
+			return false
+		}
+		explicitLabels = explicitLabels.Join(ls)
 	}
 
 	pol := &ifc.SinkPolicy{}
@@ -239,6 +254,17 @@ func (s *Server) enforceIFCSinkGuard(
 		if target.IFC.AutoQuarantine {
 			quarantiner = s.airlock
 		}
+	}
+
+	// v0.8 C1 (T10): a signed labeled envelope gives per-field labels,
+	// sensitive-field integrity and signed exceptions. It never relaxes the
+	// session-context check below.
+	if envHdr != "" || (target.IFC != nil && target.IFC.RequireEnvelope) {
+		dataLabels, ok := s.checkIFCEnvelope(w, r, pName, sessID, targetName, sinkClass, target, pol, explicitLabels, envHdr, bodyBytes)
+		if !ok {
+			return false
+		}
+		explicitLabels = explicitLabels.Join(dataLabels)
 	}
 
 	g := &ifc.Guard{

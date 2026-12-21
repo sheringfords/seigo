@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -78,6 +79,12 @@ type Options struct {
 	AllowShellActions bool
 	// Warnings receives startup warnings (default os.Stderr).
 	Warnings io.Writer
+	// IFCEnvelopeKeys are Ed25519 keys, besides the server identity, whose
+	// signed labeled envelopes (X-Seigo-IFC-Envelope) the sink guard trusts.
+	IFCEnvelopeKeys []ed25519.PublicKey
+	// IFCExceptions verifies declassification/endorsement exceptions sent in
+	// X-Seigo-IFC-Exceptions. Nil refuses every exception.
+	IFCExceptions *ifc.ExceptionAuthority
 }
 
 // Server exposes the headless transparent REST effect proxy (/proxy/<target>/*),
@@ -118,6 +125,9 @@ type Server struct {
 	epochs            *epoch.Tracker
 	broker            *broker.Broker
 	ifcTracker        *ifc.Tracker
+	ifcScopes         *ifc.ScopeManager
+	ifcEnvelopeKeys   []ed25519.PublicKey
+	ifcExceptions     *ifc.ExceptionAuthority
 	memory            *memory.Store
 	httpClient        *http.Client
 	nowFn             func() time.Time
@@ -226,6 +236,12 @@ func New(opts Options) *Server {
 		newRunIDFn:  newRunIDFn,
 		mux:         http.NewServeMux(),
 	}
+	s.ifcScopes = ifc.NewScopeManager(opts.Store, s.ifcTracker, nowFn)
+	s.ifcEnvelopeKeys = append([]ed25519.PublicKey(nil), opts.IFCEnvelopeKeys...)
+	if opts.Identity != nil {
+		s.ifcEnvelopeKeys = append(s.ifcEnvelopeKeys, opts.Identity.PublicKey)
+	}
+	s.ifcExceptions = opts.IFCExceptions
 	s.gitFence = gitfence.New(s.concurrency)
 	if opts.Store != nil {
 		s.gitFence = gitfence.NewWithBackend(opts.Store)
@@ -284,6 +300,10 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /v1/events", s.handleEventsSSE)
 	s.mux.HandleFunc("POST /v1/ifc/sessions", s.handleIFCIssueSession)
 	s.mux.HandleFunc("POST /v1/ifc/taint", s.handleIFCRecordTaint)
+	s.mux.HandleFunc("POST /v1/ifc/scopes", s.handleIFCForkScope)
+	s.mux.HandleFunc("GET /v1/ifc/scopes/{id}", s.handleIFCGetScope)
+	s.mux.HandleFunc("POST /v1/ifc/scopes/{id}/taint", s.handleIFCScopeTaint)
+	s.mux.HandleFunc("POST /v1/ifc/scopes/{id}/exit", s.handleIFCScopeExit)
 	if s.memory != nil {
 		memHandler := s.memory.Handler(s.memoryAccess)
 		s.mux.Handle("/v1/memory", memHandler)
