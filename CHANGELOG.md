@@ -14,6 +14,11 @@ Security fixes:
   `seigo proxy`, a message containing an object with a duplicate key, or with
   keys that differ only in letter case, is rejected as a parse error (HTTP
   `400` / JSON-RPC `-32700`) before it is classified or forwarded.
+- **`seigo proxy` refuses a `tools/call` sent without a request id.** Such a
+  message is answered with JSON-RPC `-32600` and is not forwarded, because it
+  would reach the tool without admission or a durable record. Other
+  notifications pass through unchanged.
 
-Upgrade note: a client that relied on either behaviour must classify its
-read-only tools explicitly, or send messages with unique keys.
+Upgrade note: a client that relied on the old behaviour must classify its
+read-only tools explicitly, send messages with unique keys, and give every
+`tools/call` an id.
