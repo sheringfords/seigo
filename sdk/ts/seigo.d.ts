@@ -35,3 +35,6 @@ export declare function seigoGuard<TArgs extends unknown[]>(
   path: string,
   buildPayload: (...args: TArgs) => Promise<Record<string, unknown>> | Record<string, unknown>,
 ): (...args: TArgs) => Promise<Record<string, unknown>>;
+
+export {canonical_key, downstream_idempotency_key, encode_fence_token,
+  parse_fence_token, jcs, strict_loads, verify_receipt} from "./src/protocol.mjs";

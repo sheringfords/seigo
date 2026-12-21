@@ -4,6 +4,8 @@ package main
 import (
 	"context"
 	"crypto/rand"
+	"crypto/subtle"
+	_ "embed"
 	"encoding/base64"
 	"flag"
 	"fmt"
@@ -25,13 +27,17 @@ const maxSnapshotBytes = 4 << 20
 var runIdentifier = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
 
 type inspector struct {
-	upstream *url.URL
-	token    string
-	host     string
-	client   *http.Client
+	upstream    *url.URL
+	accessToken string
+	token       string
+	host        string
+	client      *http.Client
 }
 
 func newInspector(raw, token, host string, client *http.Client) (*inspector, error) {
+	if err := loopbackAddress(host); err != nil {
+		return nil, err
+	}
 	u, err := url.Parse(raw)
 	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") {
 		return nil, fmt.Errorf("upstream must be an HTTP(S) origin without credentials, path, query, or fragment")
@@ -56,7 +62,11 @@ func newInspector(raw, token, host string, client *http.Client) (*inspector, err
 	}
 	c.Timeout = 0 // endpoint contexts bound snapshots; SSE lasts until disconnection
 	c.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	return &inspector{upstream: u, token: token, host: host, client: &c}, nil
+	accessToken, err := inspectAccessToken("")
+	if err != nil {
+		return nil, err
+	}
+	return &inspector{upstream: u, token: token, accessToken: accessToken, host: host, client: &c}, nil
 }
 func (s *inspector) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
@@ -82,6 +92,35 @@ func (s *inspector) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "read-only inspector", http.StatusMethodNotAllowed)
 		return
 	}
+	provided := r.Header.Get("X-Seigo-Inspect-Token")
+	if provided == "" {
+		if cookie, err := r.Cookie("seigo_inspect_access"); err == nil {
+			provided = cookie.Value
+		}
+	}
+	query, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		http.Error(w, "invalid query", http.StatusBadRequest)
+		return
+	}
+	if r.URL.Path == "/" && len(query["access_token"]) == 1 {
+		provided = query.Get("access_token")
+	}
+	if s.accessToken == "" || subtle.ConstantTimeCompare([]byte(provided), []byte(s.accessToken)) != 1 {
+		http.Error(w, "inspector access token required", http.StatusUnauthorized)
+		return
+	}
+	if r.URL.Path == "/" {
+		if len(query) != 0 && (len(query) != 1 || len(query["access_token"]) != 1) {
+			http.Error(w, "invalid query", http.StatusBadRequest)
+			return
+		}
+		http.SetCookie(w, &http.Cookie{Name: "seigo_inspect_access", Value: s.accessToken, Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode})
+		if query.Has("access_token") {
+			http.Redirect(w, r, "/", http.StatusSeeOther)
+			return
+		}
+	}
 	var upstreamPath string
 	switch r.URL.Path {
 	case "/":
@@ -95,9 +134,17 @@ func (s *inspector) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		nonce := base64.RawStdEncoding.EncodeToString(random[:])
-		w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'nonce-"+nonce+"'; style-src 'nonce-"+nonce+"'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
+		w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'nonce-"+nonce+"'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		_, _ = io.WriteString(w, strings.ReplaceAll(dashboard, "__NONCE__", nonce))
+		return
+	case "/app.js":
+		if r.URL.RawQuery != "" {
+			http.Error(w, "invalid query", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+		_, _ = io.WriteString(w, dashboardJS)
 		return
 	case "/api/runs":
 		upstreamPath = "/v1/runs"
@@ -218,7 +265,8 @@ func loopbackAddress(raw string) error {
 func main() {
 	listen := flag.String("listen", "127.0.0.1:7701", "literal loopback listen address")
 	upstream := flag.String("upstream", "http://127.0.0.1:7700", "seigo serve origin")
-	tokenEnv := flag.String("token-env", "SEIGO_INSPECT_TOKEN", "environment variable containing an operator bearer token")
+	tokenEnv := flag.String("token-env", "SEIGO_OPERATOR_TOKEN", "environment variable containing the upstream operator bearer token")
+	accessToken := flag.String("access-token", os.Getenv("SEIGO_INSPECT_TOKEN"), "local inspector access token (random per launch by default)")
 	flag.Parse()
 	if err := loopbackAddress(*listen); err != nil {
 		log.Fatal(err)
@@ -227,6 +275,14 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	if *accessToken != "" {
+		handler.accessToken, err = inspectAccessToken(*accessToken)
+		if err != nil {
+			log.Fatal(err)
+		}
+	}
+	// The local access token is intentionally disclosed only to the operator.
+	fmt.Fprintf(os.Stderr, "Open inspector: http://%s/?access_token=%s\n", *listen, url.QueryEscape(handler.accessToken))
 	server := &http.Server{Addr: *listen, Handler: handler, ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 * 1024}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -256,22 +312,21 @@ const dashboard = `<!doctype html>
 <section class="panel wide"><h2>Saga ledger</h2><p id="saga-status" class="muted"></p><div id="sagas" class="ledger"></div></section>
 <section class="panel wide"><h2>Live event stream</h2><p id="stream-status" class="muted">Connecting…</p><div id="events" aria-live="polite"></div></section></div>
 <footer>Observations come from the connected server. Read access uses its existing operator permissions. This view performs no approvals, reconciliation, retries, or writes.<br>Runs are a bounded snapshot. The event stream is live only; reconnects may leave gaps. Receipt authenticity requires separate verification with a pinned key.</footer>
-<script nonce="__NONCE__">
-'use strict';
-const byId=id=>document.getElementById(id), ns='http://www.w3.org/2000/svg';
-const message=(id,text,error=false)=>{byId(id).textContent=text;byId(id).classList.toggle('error',error);};
-async function read(path){const response=await fetch(path,{cache:'no-store',credentials:'omit'});if(!response.ok)throw new Error('Read unavailable (HTTP '+response.status+'). Check the server and operator token.');return response.json();}
-let selected='',detailGeneration=0;
-async function detail(id){selected=id;const generation=++detailGeneration;message('detail','Loading run…');try{const data=await read('/api/run?id='+encodeURIComponent(id));if(generation===detailGeneration)message('detail',JSON.stringify(data,null,2));}catch(error){if(generation===detailGeneration)message('detail',error.message,true);}}
-function node(name,attrs,text){const el=document.createElementNS(ns,name);for(const [key,value] of Object.entries(attrs))el.setAttribute(key,value);if(text!==undefined)el.textContent=text;return el;}
-function topology(runs){const svg=byId('topology');svg.replaceChildren();const shown=runs.slice(0,20);const rows=Math.max(1,Math.ceil(shown.length/5));svg.setAttribute('viewBox','0 0 1000 '+(rows*90));const positions=new Map(shown.map((r,i)=>[r.ID,{x:(i%5)*200+4,y:Math.floor(i/5)*90+8}]));for(const r of shown){const pos=positions.get(r.ID),parent=r.Inputs&&(r.Inputs._seigo_parent_run_id||r.Inputs.parent_run_id),from=positions.get(parent);if(from)svg.append(node('path',{d:'M'+(from.x+90)+' '+(from.y+52)+' L'+(pos.x+90)+' '+pos.y}));}for(const r of shown){const p=positions.get(r.ID);svg.append(node('rect',{x:p.x,y:p.y,width:185,height:58,rx:6}));svg.append(node('text',{x:p.x+10,y:p.y+23},String(r.ID).slice(0,20)));svg.append(node('text',{x:p.x+10,y:p.y+43},r.State));}if(!shown.length)svg.append(node('text',{x:10,y:40},'No observed runs'));}
-async function refreshRuns(){try{const data=await read('/api/runs');const runs=Array.isArray(data.runs)?data.runs:[];byId('runs').replaceChildren();for(const r of runs){const tr=document.createElement('tr'),td=document.createElement('td'),button=document.createElement('button');button.textContent=r.ID;button.addEventListener('click',()=>detail(r.ID));td.append(button);tr.append(td);for(const value of [r.ActionName,r.State]){const cell=document.createElement('td');cell.textContent=value;tr.append(cell);}byId('runs').append(tr);}byId('count').textContent=runs.length;byId('active').textContent=runs.filter(r=>r.State==='DISPATCHED').length;byId('uncertain').textContent=runs.filter(r=>r.State==='UNCERTAIN').length;byId('circuit').textContent=data.circuit_open===true?'OPEN':data.circuit_open===false?'CLOSED':'UNKNOWN';topology(runs);message('status','Snapshot refreshed '+new Date().toLocaleTimeString());}catch(error){message('status',error.message+' Displayed snapshot may be stale.',true);}}
-async function refreshSagas(){try{const data=await read('/api/tx');const sagas=Array.isArray(data.sagas)?data.sagas:[];byId('sagas').replaceChildren();for(const s of sagas){const card=document.createElement('div');card.className='saga';const label=document.createElement('div');label.textContent=s.tx_id+' · '+s.state;card.append(label);for(const id of s.step_order||Object.keys(s.steps||{})){const step=s.steps&&s.steps[id];if(!step)continue;const el=document.createElement('div');el.className='step';el.textContent=id+' → '+step.state+(step.commit_seq?' / #'+step.commit_seq:'');if(step.run_id){const button=document.createElement('button');button.textContent=' · inspect run';button.addEventListener('click',()=>detail(step.run_id));el.append(button);}card.append(el);}byId('sagas').append(card);}message('saga-status',sagas.length?'Persisted saga state':'No sagas reported');}catch(error){message('saga-status',error.message+' Displayed ledger may be stale.',true);}}
-let refreshing=false;
-async function refresh(){if(refreshing)return;refreshing=true;try{await Promise.all([refreshRuns(),refreshSagas()]);}finally{refreshing=false;}}
-const stream=new EventSource('/api/events');let connected=false;
-stream.onopen=()=>{message('stream-status',connected?'Reconnected · events during the gap may be missing':'Connected · live events only');connected=true;};
-stream.onmessage=event=>{const line=document.createElement('div');line.className='event';try{const parsed=JSON.parse(event.data);line.textContent=JSON.stringify(parsed,null,2);}catch{line.textContent=event.data.slice(0,16000);}byId('events').prepend(line);while(byId('events').children.length>200)byId('events').lastChild.remove();refresh();if(selected)detail(selected);};
-stream.onerror=()=>message('stream-status','Stream disconnected or unavailable; reconnecting. Events may be missing.',true);
-refresh();const timer=setInterval(refresh,5000);window.addEventListener('pagehide',()=>{stream.close();clearInterval(timer);});
-</script></body></html>`
+<script src="/app.js" defer></script></body></html>`
+
+//go:embed app.js
+var dashboardJS string
+
+func inspectAccessToken(value string) (string, error) {
+	if value != "" {
+		if len(value) < 32 || len(value) > 256 || strings.IndexFunc(value, func(r rune) bool { return r < 33 || r > 126 || r == ';' || r == '"' || r == ',' || r == '\\' }) >= 0 {
+			return "", fmt.Errorf("access token must be 32-256 cookie-safe ASCII characters")
+		}
+		return value, nil
+	}
+	var random [32]byte
+	if _, err := rand.Read(random[:]); err != nil {
+		return "", fmt.Errorf("cannot generate inspector access token")
+	}
+	return base64.RawURLEncoding.EncodeToString(random[:]), nil
+}

@@ -79,7 +79,7 @@ type GitDriver struct {
 	Timeout    time.Duration
 }
 
-func (*GitDriver) Name() string { return "pivot" }
+func (*GitDriver) Name() string { return "git" }
 func gitEnv(extra ...string) []string {
 	// Do not inherit GIT_DIR, index/worktree overrides, credentials, or arbitrary
 	// application secrets. Git's local configuration is still operator-trusted.

@@ -15,3 +15,11 @@ __all__ = [
     "SeigoError",
     "UncertainError",
 ]
+
+from .protocol import (
+    canonical_key, downstream_idempotency_key, encode_fence_token,
+    parse_fence_token, jcs, strict_loads, verify_receipt,
+)
+
+__all__ += ["canonical_key", "downstream_idempotency_key", "encode_fence_token",
+            "parse_fence_token", "jcs", "strict_loads", "verify_receipt"]

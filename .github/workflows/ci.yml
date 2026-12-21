@@ -27,6 +27,18 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Protocol v1 Go conformance
+        run: go test -count=1 -run '^TestV1ConformanceVectors$' ./internal/protocol/...
+      - name: Protocol v1 Python SDK conformance
+        run: python3 sdk/python/test_vectors.py
+      - name: Protocol v1 Node SDK conformance
+        run: node sdk/ts/test_vectors.mjs
       - name: Vet
         run: go vet ./...
       - name: Test with race detector (SQLite + unit + sim)
