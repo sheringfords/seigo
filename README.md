@@ -116,7 +116,7 @@ Seigo's kernel state machine is formally specified in TLA+ ([spec/SeigoKernel.tl
 | [RFC-005](docs/rfcs/RFC-005-deterministic-simulation-testing.md) | Deterministic Simulation Testing (DST) of the Real Kernel | Implemented (`v0.6.0`) — `internal/dst/`, `internal/sim/dst_harness.go` (`--dst`) |
 | [RFC-006](docs/rfcs/RFC-006-seigo-effect-wire-protocol.md) | Seigo Effect Wire Protocol v1, Receipts & `seigo connect` | Implemented (`v0.6.0`) — `internal/protocol/`, `cmd/seigo/protocol_cmd.go` |
 | [RFC-007](docs/rfcs/RFC-007-zero-trust-mesh.md) | Multi-Machine Zero-Trust Mesh (mTLS, DPoP, Webhooks, Leader) | Implemented (`v0.7.0`) — `internal/server/mtls.go`, `internal/lease/dpop.go`, `internal/notify/`, `internal/store/leader.go` |
-| [RFC-008](docs/rfcs/RFC-008-verifiable-agent-memory.md) | Verifiable, Rollback-Safe Agent Memory | Implemented (`v0.7.0`) — `internal/memory/` (`/v1/memory/*`) |
+| [RFC-008](docs/rfcs/RFC-008-verifiable-agent-memory.md) | Verifiable, Rollback-Safe Agent Memory | Implemented (`v0.7.0`) — `internal/memory/` (`/v1/memory/*`). Epoch/origin retrieval isolation (`memory.Retrieve`) is library-level only at 1.0; see [evidence §2.6](docs/conformance/evidence-v1.0.md). |
 | [RFC-009](docs/rfcs/RFC-009-inference-aware-speculation.md) | Inference-Aware Execution & Safe Speculation | Implemented (`v0.7.0`) — `internal/speculate/` (`X-Seigo-Wait-Class`) |
 | [RFC-010](docs/rfcs/RFC-010-transactional-multi-agent-git.md) | Transactional Multi-Agent Git & Deploy/Object Probes | Implemented (`v0.7.0`) — `internal/gitfence/`, `internal/reconcile/git.go`, `internal/reconcile/deploy.go` |
 | [RFC-011](docs/rfcs/RFC-011-conformance-and-inspector.md) | Cross-Language Wire Conformance & Read-Only Inspector | Implemented (`v0.7.0`) — `protocol/vectors/v1/`, `sdk/python/`, `sdk/ts/`, `cmd/seigo-inspect/` |
@@ -130,6 +130,10 @@ Native zero-dependency SDKs and `seigo.conformance.v1` cross-language vector sui
 Seigo is honest about what a gateway kernel can and cannot prove:
 
 - **Trust boundary:** `seigo serve` (and its SQLite/PostgreSQL store + Ed25519 signing key) is the trust anchor. If an agent holds direct target credentials or shell access to the Seigo host, it can bypass the boundary. Keep raw target secrets exclusively in `seigo serve`'s `secret_refs`.
+- **Tenancy comes from authentication, never from a header:** map principals (token labels or namespaced workload IDs) to tenants with `principal_tenants:` in `seigo.yaml`. `X-Seigo-Tenant-Id` is only checked: a value that differs from the bound tenant is refused with `403` (`tenant-mismatch`). Without authentication configured, every request is in the `default` tenant. Operators are cross-tenant.
+- **Shell actions are not sandboxed:** executing configured shell actions from HTTP (`/v1/runs/{id}/approve`, `/v1/runs/{id}/probe`) is disabled unless `seigo serve --allow-shell-actions` is passed, and the server prints a loud warning when it is. A shell action runs as the server's OS user and can read anything that user can, including file-provider secrets: it provides **no credential isolation**.
+- **Downstream MCP servers are untrusted:** `seigo proxy` treats every tool the operator has not classified as effectful. A downstream `readOnlyHint` annotation is honoured only with `--trust-tool-annotations`.
+- **Memory isolation is library-level at 1.0:** `/v1/memory/*` uses `Query`, not the epoch/origin-filtering `Retrieve`; runs do not record `_seigo_epoch`; checkpoint abandonment is not wired. See [evidence §2.6](docs/conformance/evidence-v1.0.md).
 - **External state vs. receipts:** Ed25519 Execution Receipt Bundles cryptographically prove the integrity and provenance of every event Seigo observed; they do not cryptographically prove external-world state without an authoritative reconciliation probe.
 - **Non-idempotent retries:** When a non-idempotent target enters `UNCERTAIN`, Seigo refuses automatic absence-based retry until the delivery quiescence window (`timeout + 5s`) elapses, or escalates `pivot` operations to human reconciliation (`seigo reconcile`).
 - **Release binaries:** `darwin-amd64` is runtime-tested on macOS; `darwin-arm64`, `linux-amd64`, and `linux-arm64` are cross-compiled with `CGO_ENABLED=0` and verified via `SHA256SUMS`.
@@ -148,10 +152,10 @@ seigo reconcile --auto <run-id>
 seigo proof <run-id> [--format terminal|markdown|json] [--state <dir>]
 seigo receipt verify <receipt.json> --trusted-key <pub.pem> [--require-terminal]
 seigo verify <proof.json>
-seigo serve [--listen 127.0.0.1:7700] [--state <dir>] [--dsn postgres://...] [--webhook <url>]
+seigo serve [--listen 127.0.0.1:7700] [--state <dir>] [--dsn postgres://...] [--webhook <url>] [--allow-shell-actions]
 seigo connect --harness <claude|codex|cursor|mcp|http> --server <url> --target <name>
 seigo connect --stdio --server <url> --target <name>
-seigo proxy [--scope <name>] [--state <dir>] -- <downstream-mcp-cmd> [args...]
+seigo proxy [--scope <name>] [--state <dir>] [--trust-tool-annotations] -- <downstream-mcp-cmd> [args...]
 seigo wrap <claude|codex|cursor|generic> [--scope <name>] -- <mcp-cmd> [args...]
 seigo tx <begin|step|commit-step|compensate|status|list> [args...]
 seigo quarantine <agent-or-run-id> [--tx <tx-id>] [--reason "..."] [--state <dir>]

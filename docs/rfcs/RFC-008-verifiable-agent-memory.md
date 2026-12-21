@@ -146,6 +146,16 @@ records, preserving the same atomicity and anti-resurrection guarantees.
 
 ## HTTP integration contract
 
+> **Scope at 1.0 (library-level isolation only).** The T12 retrieval
+> predicates (`Retrieve`: tenant, readers, epoch, origin and derivation
+> eligibility before ranking) are implemented and tested in
+> `internal/memory`, but the HTTP product does not use them yet:
+> `GET /v1/memory/query` calls `Query`, not `Retrieve`; runs do not record
+> `_seigo_epoch`; and the checkpoint abandonment coordinator
+> (`internal/epoch/abandon.go`) is not wired. Memory epoch/origin isolation
+> is therefore **not** a 1.0 product claim. See
+> `docs/conformance/evidence-v1.0.md` §2.6.
+
 Mount `Handler(authFn)` at `/v1/memory` and `/v1/memory/` on the server mux:
 
 | Route | Behavior |
