@@ -197,9 +197,12 @@ func TestTimeoutEntersUncertainBlocksBlindReplayAndReconciles(t *testing.T) {
 	if err != nil || !vr.Valid {
 		t.Fatalf("VerifyBundle failed: %v", err)
 	}
-	if vr.EventsVerified != 5 {
-		// authorized, dispatched, target_reported, uncertain, reconciled
-		t.Fatalf("expected 5 signed events, got %d", vr.EventsVerified)
+	if vr.EventsVerified != 6 {
+		// admitted, authorized, dispatched, target_reported, uncertain, reconciled
+		t.Fatalf("expected 6 signed events, got %d", vr.EventsVerified)
+	}
+	if bundle.Events[0].EventType != proof.EventAdmitted {
+		t.Fatalf("first signed event must be %q, got %q", proof.EventAdmitted, bundle.Events[0].EventType)
 	}
 }
 

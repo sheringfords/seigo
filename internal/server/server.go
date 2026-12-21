@@ -907,7 +907,9 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 		UpdatedAt:       now,
 	}
 
-	run, created, err := s.store.CreateRunIfNotExists(r.Context(), candidate)
+	// Evidence before effect: the run row and its first signed event commit
+	// together, so a crash after admission never leaves an unaudited run.
+	run, created, err := s.store.CreateRunWithEventIfNotExists(r.Context(), s.identity, candidate, store.AdmittedEvent(candidate, "http-proxy"))
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
@@ -1829,20 +1831,45 @@ func (s *Server) handleHTTPMCPProxy(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"jsonrpc": "2.0", "error": map[string]any{"code": -32700, "message": "parse error: ambiguous or non-profile JSON: " + perr.Error()}})
 		return
 	}
+	if perr := protocol.CheckExactEnvelopeMembers(rawBody); perr != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"jsonrpc": "2.0", "error": map[string]any{"code": -32700, "message": "parse error: " + perr.Error()}})
+		return
+	}
 	var rpcReq struct {
 		JSONRPC string          `json:"jsonrpc"`
 		ID      json.RawMessage `json:"id"`
 		Method  string          `json:"method"`
 		Params  json.RawMessage `json:"params"`
+		Result  json.RawMessage `json:"result"`
+		Error   json.RawMessage `json:"error"`
 	}
 	if err := json.Unmarshal(rawBody, &rpcReq); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"jsonrpc": "2.0", "error": map[string]any{"code": -32700, "message": "parse error"}})
 		return
 	}
 
-	if rpcReq.Method != "tools/call" {
-		// B1 (CRITICAL): enforce IFC sink guard on ALL HTTP-MCP methods (ping,
-		// resources/read, prompts/get, completion/complete, etc.), not just tools/call.
+	if rpcReq.Method != protocol.MCPToolsCall {
+		// Only an exact, case-sensitive allowlist of methods passes without
+		// admission; a client's response to a server request (no method,
+		// with result or error) is forwarded as well. Everything else,
+		// including resources/read, prompts/get, vendor methods and case
+		// variants such as "Tools/call", fails closed unless the target
+		// lists it in mcp_passthrough_methods.
+		isResponse := rpcReq.Method == "" && len(rpcReq.ID) > 0 && (len(rpcReq.Result) > 0 || len(rpcReq.Error) > 0)
+		if !isResponse {
+			allow, aerr := protocol.NewMCPMethodAllowlist(target.MCPPassthroughMethods)
+			if aerr != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]any{"jsonrpc": "2.0", "id": rpcReq.ID, "error": map[string]any{"code": -32603, "message": aerr.Error()}})
+				return
+			}
+			if !allow.Allows(rpcReq.Method) {
+				writeJSON(w, http.StatusForbidden, map[string]any{"jsonrpc": "2.0", "id": rpcReq.ID, "error": map[string]any{"code": -32601,
+					"message": fmt.Sprintf("method %q is not forwarded by Seigo (not in the MCP passthrough allowlist for target %q)", rpcReq.Method, targetName)}})
+				return
+			}
+		}
+		// B1 (CRITICAL): enforce IFC sink guard on ALL forwarded HTTP-MCP
+		// methods, not just tools/call.
 		w.Header().Set(protocol.HeaderProtocol, protocol.ProtocolVersion)
 		if !s.enforceIFCSinkGuard(w, r, principal, targetName, target, rpcReq.Method, rawBody) {
 			return
@@ -1962,11 +1989,12 @@ func (s *Server) handleHTTPMCPProxy(w http.ResponseWriter, r *http.Request) {
 
 	tenantID := s.tenantFromRequest(r)
 	scopedKey := scopedIdempotencyKey(tenantID, opKey)
-	run, created, err := s.store.CreateRunIfNotExists(r.Context(), store.RunRecord{
+	mcpCandidate := store.RunRecord{
 		ID: s.newRunID(), TenantID: tenantID, PrincipalID: principal.Principal, ActionName: actionName, IdempotencyKey: scopedKey,
 		Inputs: inputs, InputHash: inputHash, State: engine.StatePending,
 		CommandRendered: "mcp-http " + params.Name, CreatedAt: now, UpdatedAt: now,
-	})
+	}
+	run, created, err := s.store.CreateRunWithEventIfNotExists(r.Context(), s.identity, mcpCandidate, store.AdmittedEvent(mcpCandidate, "mcp-http-proxy"))
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return

@@ -53,6 +53,12 @@ type Options struct {
 	// configured. Off by default: the downstream server is not trusted to
 	// decide its own effect class, so unconfigured tools are effectful.
 	TrustToolAnnotations bool
+	// PassthroughMethods adds exact, case-sensitive MCP method names that
+	// are forwarded without admission, on top of
+	// protocol.DefaultMCPPassthroughMethods (and the scope target's
+	// mcp_passthrough_methods, when the config has a target named Scope).
+	// Any other method except tools/call is refused with -32601.
+	PassthroughMethods []string
 }
 
 // Proxy is a transparent stdio JSON-RPC 2.0 MCP proxy that intercepts mutating
@@ -74,6 +80,7 @@ type Proxy struct {
 	explicitRO  map[string]bool
 	explicitMut map[string]bool
 	trustHints  bool
+	methods     protocol.MCPMethodAllowlist
 
 	metaMu       sync.RWMutex
 	toolReadOnly map[string]bool // populated from downstream tools/list annotations.readOnlyHint
@@ -110,6 +117,16 @@ func New(opts Options) (*Proxy, error) {
 			mut[s] = true
 		}
 	}
+	extra := append([]string(nil), opts.PassthroughMethods...)
+	if opts.Config != nil {
+		if tgt, ok := opts.Config.Targets[scope]; ok {
+			extra = append(extra, tgt.MCPPassthroughMethods...)
+		}
+	}
+	methods, err := protocol.NewMCPMethodAllowlist(extra)
+	if err != nil {
+		return nil, err
+	}
 	baseGuard := opts.Guard
 	if strings.TrimSpace(baseGuard.AgentID) == "" {
 		baseGuard.AgentID = "mcp-proxy:" + scope
@@ -129,6 +146,7 @@ func New(opts Options) (*Proxy, error) {
 		explicitRO:   ro,
 		explicitMut:  mut,
 		trustHints:   opts.TrustToolAnnotations,
+		methods:      methods,
 		toolReadOnly: make(map[string]bool),
 		activeRuns:   make(map[string]struct{}),
 	}, nil
@@ -492,18 +510,51 @@ func (p *Proxy) Serve(ctx context.Context, clientIn io.Reader, clientOut io.Writ
 			continue
 		}
 
-		// Notifications (no ID) pass straight through to downstream, except
-		// a tools/call: an effect sent as a notification would bypass every
-		// guard, so it is dropped.
+		if perr := protocol.CheckExactEnvelopeMembers(rawLine); perr != nil {
+			_ = writeClientJSON(rpcMessage{
+				JSONRPC: "2.0",
+				ID:      req.ID,
+				Error:   &rpcError{Code: -32700, Message: "parse error: " + perr.Error()},
+			})
+			continue
+		}
+
+		// A response to a request the downstream server sent the client
+		// (sampling, roots, elicitation) has no method: forward it without
+		// waiting for a reply.
+		if req.Method == "" && len(req.ID) > 0 && string(req.ID) != "null" && (len(req.Result) > 0 || req.Error != nil) {
+			_ = sendDownstream(rawLine)
+			continue
+		}
+
+		// Notifications (no ID): a tools/call is refused (an effect sent as
+		// a notification would bypass every guard); other notifications are
+		// forwarded only if allowlisted and otherwise dropped, since a
+		// notification gets no reply.
 		if len(req.ID) == 0 || string(req.ID) == "null" {
-			if req.Method == "tools/call" {
+			if req.Method == protocol.MCPToolsCall {
 				_ = writeClientJSON(rpcMessage{
 					JSONRPC: "2.0",
 					Error:   &rpcError{Code: -32600, Message: "tools/call must carry an id; refusing to forward an unguarded call"},
 				})
 				continue
 			}
-			_ = sendDownstream(rawLine)
+			if p.methods.Allows(req.Method) {
+				_ = sendDownstream(rawLine)
+			}
+			continue
+		}
+
+		// Requests: only tools/call (admitted) and the exact allowlist are
+		// forwarded. Unknown and vendor methods, case variants such as
+		// "Tools/call", and resources/read or prompts/get without an
+		// explicit opt-in fail closed.
+		if req.Method != protocol.MCPToolsCall && !p.methods.Allows(req.Method) {
+			_ = writeClientJSON(rpcMessage{
+				JSONRPC: "2.0",
+				ID:      req.ID,
+				Error:   &rpcError{Code: -32601, Message: fmt.Sprintf("method %q is not forwarded by Seigo (not in the MCP passthrough allowlist)", req.Method)},
+			})
 			continue
 		}
 
@@ -554,7 +605,8 @@ func (p *Proxy) Serve(ctx context.Context, clientIn io.Reader, clientOut io.Writ
 			}
 
 		default:
-			// initialize, ping, resources/*, prompts/*, etc. pass through transparently.
+			// Allowlisted methods (initialize, ping, *list, logging/setLevel
+			// and operator opt-ins) pass through transparently.
 			respLine, err := roundTripDownstream(ctx, req.ID, rawLine)
 			if err != nil {
 				_ = writeClientJSON(rpcMessage{
@@ -730,7 +782,7 @@ func (p *Proxy) handleMutatingToolCall(
 		UpdatedAt:       now,
 	}
 
-	run, created, err := p.store.CreateRunIfNotExists(ctx, candidate)
+	run, created, err := p.store.CreateRunWithEventIfNotExists(ctx, p.identity, candidate, store.AdmittedEvent(candidate, "mcp-proxy:"+p.scope))
 	if err != nil {
 		return toolErrorResponse(reqID, map[string]any{
 			"error": fmt.Sprintf("persist proxy run: %v", err),

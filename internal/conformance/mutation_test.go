@@ -138,6 +138,28 @@ var mutants = []mutant{
 		new:  "",
 		pkg:  "./internal/proxy", run: "^TestStdioProxy_HostileReadOnlyHintStillNeedsApproval$",
 	},
+	{
+		// The run row commits even when its first signed event fails.
+		name: "admission commits without its signed event", invariant: "I1 (evidence before effect)",
+		file: "internal/store/store.go",
+		old:  "return err // rolls back the run insert too",
+		new:  "_ = err",
+		pkg:  "./internal/store", run: "^TestAtomicAdmissionSQLite$",
+	},
+	{
+		name: "forward any HTTP-MCP method", invariant: "I2 (admission before effect)",
+		file: "internal/server/server.go",
+		old:  "if !allow.Allows(rpcReq.Method) {",
+		new:  "if false {",
+		pkg:  "./internal/server", run: "^TestHTTPMCP_MethodAllowlistFailsClosed$",
+	},
+	{
+		name: "forward any stdio MCP method", invariant: "I2 (admission before effect)",
+		file: "internal/proxy/proxy.go",
+		old:  "if req.Method != protocol.MCPToolsCall && !p.methods.Allows(req.Method) {",
+		new:  "if false {",
+		pkg:  "./internal/proxy", run: "^TestStdioProxy_MethodAllowlistFailsClosed$",
+	},
 }
 
 func repoRoot(t *testing.T) string {

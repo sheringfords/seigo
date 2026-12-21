@@ -203,6 +203,60 @@ ON CONFLICT (idempotency_key) DO NOTHING`,
 	return *existing, false, nil
 }
 
+// CreateRunWithEventIfNotExists implements Backend: the run row and its first
+// signed event commit in the same PostgreSQL transaction.
+func (p *PostgresStore) CreateRunWithEventIfNotExists(ctx context.Context, id *proof.Identity, r RunRecord, ev proof.Event) (RunRecord, bool, error) {
+	if id == nil {
+		return RunRecord{}, false, errors.New("create run with event: nil identity")
+	}
+	inputJSON, err := json.Marshal(r.Inputs)
+	if err != nil {
+		return RunRecord{}, false, err
+	}
+	if r.TenantID == "" {
+		r.TenantID = "default"
+	}
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return RunRecord{}, false, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	tag, err := tx.Exec(ctx, `
+INSERT INTO runs (
+	id, tenant_id, principal_id, action_name, idempotency_key, input_json, input_hash, state, dispatch_pid,
+	command_rendered, exit_code, target_output, verify_output, error_summary,
+	reconciliation_disposition, reconciliation_reason, reconciliation_actor, reconciled_at,
+	retry_count, created_at, updated_at
+) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)
+ON CONFLICT (idempotency_key) DO NOTHING`,
+		r.ID, r.TenantID, r.PrincipalID, r.ActionName, r.IdempotencyKey, string(inputJSON), r.InputHash, r.State, r.DispatchPID,
+		r.CommandRendered, r.ExitCode, r.TargetOutput, r.VerifyOutput, r.ErrorSummary,
+		r.ReconciliationDisposition, r.ReconciliationReason, r.ReconciliationActor, r.ReconciledAt,
+		r.RetryCount, r.CreatedAt, r.UpdatedAt,
+	)
+	if err != nil {
+		return RunRecord{}, false, err
+	}
+	if tag.RowsAffected() != 1 {
+		existing, err := scanPGRun(tx.QueryRow(ctx, pgSelectRunSQL+` WHERE idempotency_key = $1`, r.IdempotencyKey))
+		if err != nil {
+			return RunRecord{}, false, err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return RunRecord{}, false, err
+		}
+		return *existing, false, nil
+	}
+	ev.RunID = r.ID
+	if _, err := pgAppendEvent(ctx, tx, id, ev); err != nil {
+		return RunRecord{}, false, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return RunRecord{}, false, err
+	}
+	return r, true, nil
+}
+
 func (p *PostgresStore) ClaimTransition(ctx context.Context, runID, fromState, toState string, dispatchPID int, errorSummary, updatedAt string) (bool, error) {
 	if err := ValidateRunTransition(fromState, toState); err != nil {
 		return false, err
