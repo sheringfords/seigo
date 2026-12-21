@@ -280,6 +280,13 @@ function validString(value) {
   }
 }
 
+/** seigo.profile.v1 key fold: ASCII case, KELVIN SIGN to k, LONG S to s. */
+export function fold_key(key) {
+  return key.replace(/[A-Z\u212a\u017f]/g, (c) =>
+    c === "\u212a" ? "k" : c === "\u017f" ? "s" : c.toLowerCase(),
+  );
+}
+
 /** Parse unambiguous JSON, rejecting duplicate members and inexact integers. */
 export function strict_loads(raw) {
   return parseJSON(raw, false);
@@ -314,6 +321,7 @@ function parseJSON(raw, preserveNumbers) {
     if (raw[pos] === "{" || raw[pos] === "[") {
       const object = raw[pos++] === "{",
         result = object ? Object.create(null) : [],
+        folded = new Set(),
         close = object ? "}" : "]";
       whitespace();
       if (raw[pos] === close) {
@@ -326,6 +334,9 @@ function parseJSON(raw, preserveNumbers) {
           if (raw[pos] !== '"') throw new Error("expected object key");
           const key = string();
           if (Object.hasOwn(result, key)) throw new Error("duplicate member");
+          if (folded.has(fold_key(key)))
+            throw new Error("members differ only in case");
+          folded.add(fold_key(key));
           whitespace();
           if (raw[pos++] !== ":") throw new Error("expected colon");
           result[key] = value(depth + 1);

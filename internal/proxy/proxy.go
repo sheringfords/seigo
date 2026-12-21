@@ -25,6 +25,7 @@ import (
 	"github.com/sheringfords/seigo/internal/identity"
 	"github.com/sheringfords/seigo/internal/policy"
 	"github.com/sheringfords/seigo/internal/proof"
+	"github.com/sheringfords/seigo/internal/protocol"
 	"github.com/sheringfords/seigo/internal/reconcile"
 	"github.com/sheringfords/seigo/internal/store"
 )
@@ -463,9 +464,30 @@ func (p *Proxy) Serve(ctx context.Context, clientIn io.Reader, clientOut io.Writ
 			})
 			continue
 		}
+		// T15: refuse messages whose meaning depends on the parser
+		// (duplicate or case-variant members, inexact numbers, lone
+		// surrogates): Seigo and the downstream server must agree on the
+		// method, tool and arguments.
+		if _, perr := protocol.JCS(rawLine); perr != nil {
+			_ = writeClientJSON(rpcMessage{
+				JSONRPC: "2.0",
+				ID:      req.ID,
+				Error:   &rpcError{Code: -32700, Message: "parse error: ambiguous or non-profile JSON: " + perr.Error()},
+			})
+			continue
+		}
 
-		// Notifications (no ID) pass straight through to downstream.
+		// Notifications (no ID) pass straight through to downstream, except
+		// a tools/call: an effect sent as a notification would bypass every
+		// guard, so it is dropped.
 		if len(req.ID) == 0 || string(req.ID) == "null" {
+			if req.Method == "tools/call" {
+				_ = writeClientJSON(rpcMessage{
+					JSONRPC: "2.0",
+					Error:   &rpcError{Code: -32600, Message: "tools/call must carry an id; refusing to forward an unguarded call"},
+				})
+				continue
+			}
 			_ = sendDownstream(rawLine)
 			continue
 		}

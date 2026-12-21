@@ -1,0 +1,182 @@
+// Package conformance holds the v1.0 mutation suite: each mutant removes one
+// guard from the real source and the named oracle test must FAIL.
+//
+// Mutants are compiled with `go test -overlay`, so the working tree is never
+// modified. Every mutant first checks that its target text occurs exactly
+// once (a refactor that moves the guard makes the mutant fail loudly rather
+// than silently test nothing), then runs the oracle test unmutated (control,
+// must pass) and mutated (must fail).
+//
+// The DST harness carries one more mutant of its own ("probe_always_absent",
+// sim.TestT15_ReplayTwiceAndMinimizeFailingSchedule).
+//
+// The suite compiles each package several times, so it only runs when
+// SEIGO_MUTATION=1.
+package conformance
+
+import (
+	"bytes"
+	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+type mutant struct {
+	name      string
+	invariant string
+	file      string // repo-relative
+	old, new  string
+	// more holds additional replacements in the same file, for guards that
+	// are duplicated on purpose (defense in depth): removing only one would
+	// be an equivalent mutant.
+	more [][2]string
+	pkg  string // ./internal/...
+	run  string // -run regex of the oracle test
+}
+
+var mutants = []mutant{
+	{
+		name: "remove dispatch fence (owner+generation CAS on completion)", invariant: "I3",
+		file: "internal/store/store.go",
+		old:  "WHERE id = ? AND state = 'DISPATCHED' AND dispatch_owner = ? AND dispatch_generation = ?`,\n\t\t\tr.State,",
+		new:  "WHERE id = ? AND state = 'DISPATCHED' AND (dispatch_owner = ? OR 1) AND (dispatch_generation = ? OR 1)`,\n\t\t\tr.State,",
+		pkg:  "./internal/store", run: "^TestBackendContractSQLite$",
+	},
+	{
+		name: "remove shared ancestor budget charge", invariant: "I4",
+		file: "internal/store/relational_sqlite.go",
+		old:  "\t\t\tif _, err := conn.ExecContext(ctx, `UPDATE capability_leases SET used_calls = used_calls + 1, updated_at = ? WHERE lease_id = ?`, nowUTC, id); err != nil {",
+		new:  "\t\t\tif id != leaseID {\n\t\t\t\tcontinue\n\t\t\t}\n\t\t\tif _, err := conn.ExecContext(ctx, `UPDATE capability_leases SET used_calls = used_calls + 1, updated_at = ? WHERE lease_id = ?`, nowUTC, id); err != nil {",
+		pkg:  "./internal/linearize", run: "^TestRealCapabilityBudgetHistoryIsLinearizable$",
+	},
+	{
+		name: "skip the approval check on REST admission", invariant: "I2",
+		file: "internal/server/server.go",
+		old:  "(key=%s)\", r.Method, proof.RedactTextSecrets(upstreamURL), opKey),\n\t}); err != nil {\n\t\twriteJSON(w, http.StatusInternalServerError, map[string]any{\"error\": fmt.Sprintf(\"persist authorized event: %v\", err)})\n\t\treturn\n\t}\n\n\tif polRes.Decision == policy.DecisionRequireApproval {",
+		new:  "(key=%s)\", r.Method, proof.RedactTextSecrets(upstreamURL), opKey),\n\t}); err != nil {\n\t\twriteJSON(w, http.StatusInternalServerError, map[string]any{\"error\": fmt.Sprintf(\"persist authorized event: %v\", err)})\n\t\treturn\n\t}\n\n\tif false && polRes.Decision == policy.DecisionRequireApproval {",
+		pkg:  "./internal/server", run: "^TestT13_HintsNeverChangeAdmissionAndCacheIsScoped$",
+	},
+	{
+		name: "accept an expired DPoP proof", invariant: "I5",
+		file: "internal/lease/dpop.go",
+		old:  "if claims.IAT > now.Add(v.ClockSkew).Unix() || claims.IAT <= now.Add(-v.MaxAge-v.ClockSkew).Unix() {",
+		new:  "if claims.IAT > now.Add(v.ClockSkew).Unix() {",
+		// The replay cache independently refuses an entry whose expiry
+		// (iat+MaxAge+skew) has passed: same boundary, second guard.
+		more: [][2]string{{"if key == \"\" || !expiresAt.After(now) {", "if key == \"\" {"}},
+		pkg:  "./internal/lease", run: "^TestDPoPRejectsInvalidBindingsAndJOSE$",
+	},
+	{
+		name: "drop the memory epoch filter", invariant: "I8",
+		file: "internal/memory/retrieve.go",
+		old:  "\t\tcase e.Epoch > q.Epoch:",
+		new:  "\t\tcase false && e.Epoch > q.Epoch:",
+		pkg:  "./internal/memory", run: "^TestT12_RetrievalIsolationAndOriginOccupancy$",
+	},
+	{
+		name: "drop the stored-request integrity check", invariant: "I1",
+		file: "internal/server/stored_integrity.go",
+		old:  "\treturn errStoredRequestCorrupt\n}",
+		new:  "\treturn nil\n}",
+		pkg:  "./internal/server", run: "^TestT15_PhysicalCorruptionNeverAuthorizesADifferentRequest$",
+	},
+	{
+		name: "drop the profile case-fold rule", invariant: "I6",
+		file: "internal/protocol/jcs.go",
+		old:  "if prev, dup := folded[FoldKey(k)]; dup {",
+		new:  "if prev, dup := folded[FoldKey(k)]; dup && false {",
+		pkg:  "./internal/server", run: "^TestT15_MCPEnvelopeCaseVariantCannotSmuggleATool$",
+	},
+	{
+		name: "speculate a non-observational tool", invariant: "I9",
+		file: "internal/speculate/speculator.go",
+		old:  "if !ok || !reg.Observational || reg.Effect != protocol.EffectReadOnly || reg.SingleUse || reg.ConsumesApproval {",
+		new:  "if !ok {",
+		pkg:  "./internal/speculate", run: "^TestT13_SpeculativeMutationRefusedWithoutExecution$",
+	},
+	{
+		name: "probe credential origin taken from the rendered URL", invariant: "I6",
+		file: "internal/reconcile/http.go",
+		old:  "staticTemplateOrigin(d.URL)",
+		new:  "staticTemplateOrigin(renderedURL)",
+		pkg:  "./internal/server", run: "^TestT11_CredentialDestinationAndOutputEscape$",
+	},
+	{
+		name: "sweep deadline from the wall clock", invariant: "progress (T15 heal)",
+		file: "internal/server/maintenance.go",
+		old:  "sweepCtx, cancel := context.WithTimeout(ctx, leadership.ExpiresAt.Sub(s.now()))",
+		new:  "sweepCtx, cancel := context.WithDeadline(ctx, leadership.ExpiresAt)",
+		pkg:  "./internal/sim", run: "^TestT15_StorageFaultsThenHealSettles$",
+	},
+}
+
+func repoRoot(t *testing.T) string {
+	t.Helper()
+	wd, _ := os.Getwd()
+	return filepath.Clean(filepath.Join(wd, "..", ".."))
+}
+
+func goTest(t *testing.T, root, pkg, run, overlay string) (bool, string) {
+	t.Helper()
+	args := []string{"test", "-count=1", "-v", "-run", run}
+	if overlay != "" {
+		args = append(args, "-overlay", overlay)
+	}
+	args = append(args, pkg)
+	cmd := exec.Command("go", args...)
+	cmd.Dir = root
+	var out bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &out
+	err := cmd.Run()
+	return err == nil, out.String()
+}
+
+func TestMutantsAreKilled(t *testing.T) {
+	if os.Getenv("SEIGO_MUTATION") != "1" {
+		t.Skip("set SEIGO_MUTATION=1 to run the mutation suite")
+	}
+	root := repoRoot(t)
+	for _, m := range mutants {
+		m := m
+		t.Run(m.name, func(t *testing.T) {
+			path := filepath.Join(root, m.file)
+			src, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			edits := append([][2]string{{m.old, m.new}}, m.more...)
+			mut := string(src)
+			for _, e := range edits {
+				if n := strings.Count(mut, e[0]); n != 1 {
+					t.Fatalf("mutation target %q occurs %d times in %s (want exactly 1): the guard moved, update the mutant", e[0], n, m.file)
+				}
+				mut = strings.Replace(mut, e[0], e[1], 1)
+			}
+			ok, out := goTest(t, root, m.pkg, m.run, "")
+			if !ok || !strings.Contains(out, "--- PASS") || strings.Contains(out, "no tests to run") {
+				t.Fatalf("control: oracle %s did not run and pass on unmutated code:\n%s", m.run, out)
+			}
+			dir := t.TempDir()
+			mutated := filepath.Join(dir, filepath.Base(m.file))
+			if err := os.WriteFile(mutated, []byte(mut), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			ov, _ := json.Marshal(map[string]map[string]string{"Replace": {path: mutated}})
+			ovPath := filepath.Join(dir, "overlay.json")
+			if err := os.WriteFile(ovPath, ov, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			ok, out = goTest(t, root, m.pkg, m.run, ovPath)
+			if ok || !strings.Contains(out, "--- FAIL") {
+				t.Fatalf("MUTANT SURVIVED (%s): oracle %s passed with the guard removed", m.invariant, m.run)
+			}
+			if strings.Contains(out, "build failed") || strings.Contains(out, "[setup failed]") {
+				t.Fatalf("mutant did not compile; it proves nothing:\n%s", out)
+			}
+			t.Logf("killed (%s) by %s", m.invariant, m.run)
+		})
+	}
+}

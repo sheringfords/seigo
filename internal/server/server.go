@@ -738,6 +738,15 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": jsonErr.Error()})
 		return
 	}
+	// T15 / seigo.profile.v1: the bytes forwarded must have exactly one
+	// meaning for every client and target (no inexact integers, non-finite
+	// numbers, lone surrogates, duplicate or case-ambiguous members).
+	if len(bytes.TrimSpace(bodyBytes)) > 0 {
+		if _, perr := protocol.JCS(bodyBytes); perr != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "body violates seigo.profile.v1: " + perr.Error()})
+			return
+		}
+	}
 
 	// Canonical descriptor includes method, normalized path, canonical query string, and body.
 	opPath := cleanPath
@@ -1174,6 +1183,10 @@ func (s *Server) handleExistingRESTRun(
 			writeGuardError(w, err)
 			return
 		}
+		if err := verifyStoredRequest(target, existing); err != nil {
+			writeProblem(w, http.StatusConflict, problemTypeStoredRequestCorrupt, "Stored Request Corrupt", err.Error(), map[string]any{"error": "stored_request_corrupt", "run_id": existing.ID})
+			return
+		}
 		storedBody := bodyBytes
 		if b, ok := existing.Inputs["_http_body"]; ok {
 			storedBody = []byte(b)
@@ -1281,6 +1294,10 @@ func (s *Server) controlledRESTRetry(
 	gp := s.guardPolicyForTarget(target, effect)
 	if err := s.guards.CheckIdentityAndEpoch(restoredReq, gp); err != nil {
 		writeGuardError(w, err)
+		return true
+	}
+	if err := verifyStoredRequest(target, existing); err != nil {
+		writeProblem(w, http.StatusConflict, problemTypeStoredRequestCorrupt, "Stored Request Corrupt", err.Error(), map[string]any{"error": "stored_request_corrupt", "run_id": existing.ID})
 		return true
 	}
 	storedBody := bodyBytes
@@ -1637,6 +1654,16 @@ func (s *Server) dispatchApprovedProxyRun(ctx context.Context, run store.RunReco
 	if !ok {
 		return nil, http.StatusNotFound, fmt.Errorf("unknown target %q", targetName)
 	}
+	// T15: never dispatch bytes other than the ones admitted and approved.
+	if err := verifyStoredRequest(target, run); err != nil {
+		if ok, _ := s.store.TransitionRunState(ctx, run.ID, engine.StateAwaitingApproval, engine.StateFailed, err.Error(), s.nowUTC()); ok {
+			_, _ = s.store.AppendEvent(ctx, s.identity, proof.Event{
+				RunID: run.ID, ActionName: run.ActionName, IdempotencyKey: run.IdempotencyKey,
+				EventType: proof.EventFailed, TimestampUTC: s.nowUTC(), Actor: actor, Summary: err.Error(),
+			})
+		}
+		return nil, http.StatusConflict, err
+	}
 	if intent := run.Inputs["_seigo_git_intent"]; intent != "" {
 		request, _ := http.NewRequestWithContext(ctx, http.MethodPost, "http://localhost", nil)
 		request.Header.Set("X-Seigo-Git-Intent", intent)
@@ -1746,6 +1773,14 @@ func (s *Server) handleHTTPMCPProxy(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	// T15: Go decodes struct fields case-insensitively and keeps the last
+	// duplicate; a JS or Python target may not. Reject any envelope that is
+	// not unambiguous under seigo.profile.v1 before classifying it, so Seigo
+	// and the target always see the same method, tool and arguments.
+	if _, perr := protocol.JCS(rawBody); perr != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"jsonrpc": "2.0", "error": map[string]any{"code": -32700, "message": "parse error: ambiguous or non-profile JSON: " + perr.Error()}})
 		return
 	}
 	var rpcReq struct {

@@ -124,3 +124,28 @@ assert.throws(() =>
 console.log(
   "PASS seigo.conformance.v1 (Node/TS): JCS, namespaced keys, downstream keys, fences, pinned Ed25519 receipt and tamper rejection",
 );
+
+const profile = strict_loads(
+  fs.readFileSync(new URL("../../protocol/vectors/v1/profile.json", import.meta.url), "utf8"),
+);
+assert.equal(profile.schema, "seigo.profile.v1");
+for (const c of profile.cases) {
+  const label = `${c.class}/${c.name}`;
+  let canon, key;
+  try {
+    canon = jcs(strict_loads(c.arguments));
+    key = canonical_key({
+      principal: profile.principal,
+      target: profile.target,
+      tool: profile.tool,
+      arguments: c.arguments,
+    });
+  } catch (err) {
+    assert.equal(c.accept, false, `${label}: rejected: ${err.message}`);
+    continue;
+  }
+  assert.equal(c.accept, true, `${label}: accepted a profile-invalid value`);
+  assert.equal(canon, c.canonical, `${label}: canonical`);
+  assert.equal(key, c.canonical_key, `${label}: key`);
+}
+console.log(`PASS seigo.profile.v1 (Node/TS): ${profile.cases.length} cases`);

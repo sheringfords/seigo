@@ -66,6 +66,25 @@ def main():
             continue
         raise AssertionError("accepted tampered receipt")
     print("PASS seigo.conformance.v1: JCS, namespaced keys, downstream keys, fences, pinned Ed25519 receipt and tamper rejection")
+    profile_vectors()
+
+
+def profile_vectors():
+    """seigo.profile.v1: acceptance, canonical form and key agree with Go and TS."""
+    profile = strict_loads((Path(__file__).resolve().parents[2] / "protocol/vectors/v1/profile.json").read_text())
+    assert profile["schema"] == "seigo.profile.v1"
+    for case in profile["cases"]:
+        label = case["class"] + "/" + case["name"]
+        try:
+            canon = jcs(strict_loads(case["arguments"]))
+            key = canonical_key(profile["principal"], profile["target"], profile["tool"], case["arguments"])
+        except (ValueError, OverflowError, UnicodeError) as exc:
+            assert not case["accept"], label + ": rejected: " + str(exc)
+            continue
+        assert case["accept"], label + ": accepted a profile-invalid value"
+        assert canon == case["canonical"], label + ": canonical " + canon
+        assert key == case["canonical_key"], label + ": key " + key
+    print("PASS seigo.profile.v1 (Python): %d cases" % len(profile["cases"]))
 
 
 if __name__ == "__main__":
