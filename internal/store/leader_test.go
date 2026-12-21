@@ -337,3 +337,36 @@ func TestLeaderLoopExpiryCancelsWorkDuringBlockedRenewal(t *testing.T) {
 		t.Fatal("loop did not join canceled work")
 	}
 }
+
+func TestLeaderLoopUsesLocalDeadlineDespiteServerClockSkew(t *testing.T) {
+	for _, skew := range []time.Duration{-time.Hour, time.Hour} {
+		t.Run(skew.String(), func(t *testing.T) {
+			backend, err := Open(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer backend.Close()
+			leader := testLeader(t, backend, "skew", 300*time.Millisecond)
+			leader.now = func() time.Time { return time.Now().Add(skew) }
+			before := time.Now()
+			token, ok, err := leader.TryAcquire(context.Background())
+			if err != nil || !ok {
+				t.Fatal(err)
+			}
+			deadline := leader.renewDeadline()
+			if deadline.Before(before.Add(leader.ttl)) || deadline.After(time.Now().Add(leader.ttl)) {
+				t.Fatal("deadline used server wall clock", deadline)
+			}
+			if token.ExpiresAt.Sub(deadline) < skew-time.Second || token.ExpiresAt.Sub(deadline) > skew+time.Second {
+				t.Fatal("fixture did not skew server clock")
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 180*time.Millisecond)
+			defer cancel()
+			started := time.Now()
+			err = runLeader(ctx, leader, time.Second, token, func(ctx context.Context, _ Leadership) error { <-ctx.Done(); return ctx.Err() })
+			if !errors.Is(err, context.DeadlineExceeded) || time.Since(started) < 150*time.Millisecond {
+				t.Fatalf("clock skew canceled live lease: %v", err)
+			}
+		})
+	}
+}

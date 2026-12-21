@@ -1,6 +1,7 @@
 package memory
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -18,6 +19,9 @@ type Access struct {
 	WriteTaint      ifc.LabelSet
 	CanWriteTrusted bool
 	CanRollback     bool
+	// EpochValidator must validate both session ownership and the active branch/epoch
+	// against server state. Nil preserves compatibility for trusted hosts without epochs.
+	EpochValidator func(ctx context.Context, principal, sessionID, branchID string, epoch uint64) error
 }
 
 type AuthFunc func(*http.Request) (Access, bool)
@@ -90,6 +94,12 @@ func (m *Store) Handler(authFn AuthFunc) http.Handler {
 				return
 			}
 			e.Principal = access.Principal
+			if access.EpochValidator != nil {
+				if err := access.EpochValidator(r.Context(), e.Principal, e.SessionID, e.BranchID, e.Epoch); err != nil {
+					memoryError(w, ErrRolledBack)
+					return
+				}
+			}
 			e.TaintLabels = e.TaintLabels.Join(access.WriteTaint)
 			out, err := m.Write(r.Context(), e)
 			if err != nil {
@@ -152,6 +162,7 @@ func (m *Store) Handler(authFn AuthFunc) http.Handler {
 				return
 			}
 			var req struct {
+				Principal string `json:"principal"`
 				SessionID string `json:"session_id"`
 				BranchID  string `json:"branch_id"`
 				FromEpoch uint64 `json:"from_epoch"`
@@ -167,9 +178,9 @@ func (m *Store) Handler(authFn AuthFunc) http.Handler {
 					memoryError(w, ErrInvalidEntry)
 					return
 				}
-				err = m.rollbackTx(r.Context(), access.Principal, req.TxID)
+				err = m.rollbackTx(r.Context(), req.Principal, req.TxID)
 			} else {
-				err = m.rollbackEpoch(r.Context(), access.Principal, req.SessionID, req.BranchID, req.FromEpoch)
+				err = m.rollbackEpoch(r.Context(), req.Principal, req.SessionID, req.BranchID, req.FromEpoch)
 			}
 			if err != nil {
 				memoryError(w, err)

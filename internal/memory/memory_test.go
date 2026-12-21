@@ -13,6 +13,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/sheringfords/seigo/internal/epoch"
 	"github.com/sheringfords/seigo/internal/ifc"
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/store"
@@ -41,11 +42,16 @@ func openBackend(t *testing.T) (*store.Store, *proof.Identity) {
 
 func receiptEntry(t *testing.T, be store.Backend, id *proof.Identity) Entry {
 	t.Helper()
-	run := store.RunRecord{ID: "run", ActionName: "check", IdempotencyKey: "key", State: "PENDING", Inputs: map[string]string{"_seigo_submitter": "principal-a"}, CreatedAt: "2026-01-01T00:00:00Z", UpdatedAt: "2026-01-01T00:00:00Z"}
+	return receiptEntryForState(t, be, id, store.StateReported, "")
+}
+
+func receiptEntryForState(t *testing.T, be store.Backend, id *proof.Identity, state, disposition string) Entry {
+	t.Helper()
+	run := store.RunRecord{ID: "run", ActionName: "check", IdempotencyKey: "key", State: state, ReconciliationDisposition: disposition, Inputs: map[string]string{"_seigo_submitter": "principal-a"}, CreatedAt: "2026-01-01T00:00:00Z", UpdatedAt: "2026-01-01T00:00:00Z"}
 	if err := be.CreateRun(ctx, run); err != nil {
 		t.Fatal(err)
 	}
-	ev, err := be.AppendEvent(ctx, id, proof.Event{RunID: run.ID, ActionName: run.ActionName, IdempotencyKey: run.IdempotencyKey, EventType: proof.EventAuthorized, Summary: "authorization recorded", TimestampUTC: run.CreatedAt})
+	ev, err := be.AppendEvent(ctx, id, proof.Event{RunID: run.ID, ActionName: run.ActionName, IdempotencyKey: run.IdempotencyKey, EventType: proof.EventTargetReported, Summary: "mutation committed", TimestampUTC: run.CreatedAt})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -94,7 +100,7 @@ func TestReceiptGate(t *testing.T) {
 	pinned := New(be, id, Options{})
 	id.PublicKey = make(ed25519.PublicKey, ed25519.PublicKeySize)
 	e.ID = "second"
-	if _, err := pinned.Write(ctx, e); err != nil {
+	if _, err := pinned.Write(ctx, e); !errors.Is(err, ErrEntryExists) {
 		t.Fatal(err)
 	}
 }
@@ -291,7 +297,7 @@ func TestHTTPAuthorizationAndRollback(t *testing.T) {
 	if _, err := m.Write(ctx, e); err != nil {
 		t.Fatal(err)
 	}
-	if w := call(h, "POST", "/v1/memory/rollback", map[string]any{"tx_id": "saga"}); w.Code != 204 {
+	if w := call(h, "POST", "/v1/memory/rollback", map[string]any{"principal": "principal-a", "tx_id": "saga"}); w.Code != 204 {
 		t.Fatal(w.Code, w.Body.String())
 	}
 	if w := call(h, "GET", "/v1/memory/query", nil); w.Code != 200 || strings.TrimSpace(w.Body.String()) != "[]" {
@@ -331,5 +337,220 @@ func TestCanceledContextAndPartitionLimit(t *testing.T) {
 	}
 	if _, err := m.Query(c, QueryOptions{"principal-a", ifc.LabelSet{}, 1, true}); !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
+	}
+}
+
+func TestRollbackPreservesReceiptsPreventsAmnesia(t *testing.T) {
+	for _, rollback := range []string{"epoch", "tx"} {
+		t.Run(rollback, func(t *testing.T) {
+			be, id := openBackend(t)
+			m := New(be, id, Options{})
+			receipt := receiptEntry(t, be, id)
+			for _, e := range []Entry{receipt, entry("episodic-belief")} {
+				if _, err := m.Write(ctx, e); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var err error
+			if rollback == "epoch" {
+				err = m.RollbackEpoch(ctx, "session", "main", 2)
+			} else {
+				err = m.RollbackTx(ctx, "saga")
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			// A fresh instance must still remember the committed effect after rollback.
+			m = New(be, id, Options{})
+			got, err := m.Query(ctx, QueryOptions{"principal-a", ifc.MustLabelSet(ifc.LabelUntrustedWeb), 10, true})
+			if err != nil || len(got) != 1 || got[0].EventHash != receipt.EventHash || got[0].Quarantined {
+				t.Fatalf("committed effect forgotten: %+v, %v", got, err)
+			}
+			audit, err := m.Query(ctx, QueryOptions{"principal-a", ifc.MustLabelSet(ifc.LabelUntrustedWeb), 10, false})
+			if err != nil || len(audit) != 2 || !audit[1].Quarantined {
+				t.Fatalf("ungrounded belief survived rollback: %+v, %v", audit, err)
+			}
+		})
+	}
+}
+
+func TestReceiptGroundingRequiresCommittedSuccess(t *testing.T) {
+	for _, tc := range []struct {
+		state, disposition string
+		accepted           bool
+	}{
+		{store.StateVerified, "", true}, {"CONFIRMED", "", true}, {store.StateReported, "", true},
+		{store.StateReconciled, store.DispositionSucceeded, true}, {store.StateReconciled, "CONFIRMED_PRESENT", true},
+		{store.StateFailed, "", false}, {store.StateUncertain, "", false}, {store.StatePending, "", false},
+		{store.StateReconciled, store.DispositionFailed, false}, {store.StateReconciled, "CONFIRMED_ABSENT", false},
+	} {
+		t.Run(tc.state+tc.disposition, func(t *testing.T) {
+			be, id := openBackend(t)
+			e := receiptEntryForState(t, be, id, tc.state, tc.disposition)
+			_, err := New(be, id, Options{}).Write(ctx, e)
+			if tc.accepted && err != nil {
+				t.Fatal(err)
+			}
+			if !tc.accepted && !errors.Is(err, ErrUnverifiedMemoryWrite) {
+				t.Fatalf("invalid state accepted: %v", err)
+			}
+		})
+	}
+	for _, eventType := range []string{proof.EventAuthorized, proof.EventProbeInconclusive, proof.EventProbeConfirmedAbsent, proof.EventTargetReported, proof.EventIndependentlyVerified, proof.EventProbeConfirmedCommitted} {
+		t.Run(eventType, func(t *testing.T) {
+			be, id := openBackend(t)
+			e := receiptEntry(t, be, id)
+			ev, err := be.AppendEvent(ctx, id, proof.Event{RunID: e.RunID, ActionName: "check", IdempotencyKey: "key", EventType: eventType, Summary: "receipt claim", TimestampUTC: "2026-01-01T00:00:01Z"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			e.EventHash, e.Provenance, e.Content = ev.EventHash, ReceiptPrefix+ev.EventHash, ev.Summary
+			_, err = New(be, id, Options{}).Write(ctx, e)
+			if successEvent(eventType) {
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else if !errors.Is(err, ErrUnverifiedMemoryWrite) {
+				t.Fatalf("non-success event accepted: %v", err)
+			}
+		})
+	}
+}
+
+func TestReceiptUniquenessAcrossConcurrentWriters(t *testing.T) {
+	be, id := openBackend(t)
+	e := receiptEntry(t, be, id)
+	a, b := New(be, id, Options{}), New(be, id, Options{})
+	var wg sync.WaitGroup
+	results := make(chan error, 16)
+	for i := range 16 {
+		wg.Go(func() {
+			copy := e
+			copy.ID = fmt.Sprint(i)
+			m := a
+			if i%2 == 1 {
+				m = b
+			}
+			_, err := m.Write(ctx, copy)
+			results <- err
+		})
+	}
+	wg.Wait()
+	close(results)
+	accepted := 0
+	for err := range results {
+		if err == nil {
+			accepted++
+		} else if !errors.Is(err, ErrEntryExists) {
+			t.Fatal(err)
+		}
+	}
+	if accepted != 1 {
+		t.Fatalf("single receipt admitted %d times", accepted)
+	}
+}
+
+func TestHTTPAuthoritativeEpochRejectsSpoofing(t *testing.T) {
+	tracker := epoch.NewTracker()
+	if _, err := tracker.StartSession("session"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tracker.Advance("session"); err != nil {
+		t.Fatal(err)
+	}
+	current, err := tracker.RollbackAndFork("session", 1, "resumed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := New(nil, nil, Options{})
+	if err := m.RollbackEpoch(ctx, "session", "main", 2); err != nil {
+		t.Fatal(err)
+	}
+	h := m.Handler(func(*http.Request) (Access, bool) {
+		return Access{Principal: "principal-a", EpochValidator: func(_ context.Context, principal, session, branch string, ep uint64) error {
+			if principal != "principal-a" || session != "session" {
+				return ErrInvalidEntry
+			}
+			return tracker.ValidateCall(session, ep, branch, "")
+		}}, true
+	})
+	for _, tc := range []struct {
+		session, branch string
+		ep              uint64
+		status          int
+	}{
+		{"session", "main", 1, 409}, {"session", "main", 2, 409}, {"foreign", "main", 1, 409}, {current.SessionID, current.BranchID, current.Epoch, 201},
+	} {
+		e := entry(fmt.Sprint(tc.ep, tc.branch))
+		e.SessionID, e.BranchID, e.Epoch = tc.session, tc.branch, tc.ep
+		raw, _ := json.Marshal(e)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest("POST", "/v1/memory", bytes.NewReader(raw)))
+		if w.Code != tc.status {
+			t.Fatalf("epoch validation: got %d, want %d: %s", w.Code, tc.status, w.Body.String())
+		}
+	}
+}
+
+func TestHTTPOperatorRollbackPrincipalAndWildcard(t *testing.T) {
+	for _, target := range []string{"principal-b", ""} {
+		for _, tx := range []bool{false, true} {
+			m := New(nil, nil, Options{})
+			for _, principal := range []string{"principal-a", "principal-b"} {
+				e := entry(principal)
+				e.Principal = principal
+				if _, err := m.Write(ctx, e); err != nil {
+					t.Fatal(err)
+				}
+			}
+			body := map[string]any{"principal": target}
+			if tx {
+				body["tx_id"] = "saga"
+			} else {
+				body["session_id"], body["branch_id"], body["from_epoch"] = "session", "main", 2
+			}
+			raw, _ := json.Marshal(body)
+			for _, operator := range []bool{false, true} {
+				h := m.Handler(func(*http.Request) (Access, bool) { return Access{Principal: "operator", CanRollback: operator}, true })
+				w := httptest.NewRecorder()
+				h.ServeHTTP(w, httptest.NewRequest("POST", "/v1/memory/rollback", bytes.NewReader(raw)))
+				want := 403
+				if operator {
+					want = 204
+				}
+				if w.Code != want {
+					t.Fatal(w.Code, w.Body.String())
+				}
+			}
+			for _, principal := range []string{"principal-a", "principal-b"} {
+				got, err := m.Query(ctx, QueryOptions{principal, ifc.MustLabelSet(ifc.LabelUntrustedWeb), 10, true})
+				want := 1
+				if target == "" || target == principal {
+					want = 0
+				}
+				if err != nil || len(got) != want {
+					t.Fatalf("target %q principal %q: %+v %v", target, principal, got, err)
+				}
+			}
+		}
+	}
+}
+
+func TestRollbackAdmitsLateCommittedReceipts(t *testing.T) {
+	be, id := openBackend(t)
+	e := receiptEntry(t, be, id)
+	m := New(be, id, Options{})
+	if err := m.RollbackEpoch(ctx, e.SessionID, e.BranchID, e.Epoch); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.RollbackTx(ctx, e.TxID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Write(ctx, e); err != nil {
+		t.Fatal("rollback discarded a late report of a committed effect", err)
+	}
+	got, err := m.Query(ctx, QueryOptions{e.Principal, ifc.LabelSet{}, 1, true})
+	if err != nil || len(got) != 1 || got[0].EventHash != e.EventHash {
+		t.Fatal(got, err)
 	}
 }

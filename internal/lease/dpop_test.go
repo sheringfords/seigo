@@ -8,6 +8,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -211,5 +212,74 @@ func TestDPoPSignatureTamperAndRejectedProofDoesNotConsume(t *testing.T) {
 	}
 	if _, err := verifier.Verify(context.Background(), proof, request); err != nil {
 		t.Fatalf("invalid request consumed valid proof: %v", err)
+	}
+}
+
+func TestDPoPReplayPerJTIIsolationAndPruning(t *testing.T) {
+	backend, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer backend.Close()
+	ctx := context.Background()
+	now := time.Unix(100, 0)
+	cache := NewDPoPReplayCache(backend)
+	// One device's burst must not exhaust a global admission cap for other devices.
+	for i := range 10001 {
+		key := "noisy-device:" + strconv.Itoa(i)
+		if err := cache.Consume(ctx, key, now.Add(time.Hour), now); err != nil {
+			t.Fatalf("burst entry %d: %v", i, err)
+		}
+	}
+	if err := cache.Consume(ctx, "unrelated-device", now.Add(time.Hour), now); err != nil {
+		t.Fatal("unrelated device denied", err)
+	}
+	rows, err := backend.ListKV(ctx, replayNamespace)
+	if err != nil || len(rows) != 10002 {
+		t.Fatalf("per-jti persistence: count=%d err=%v", len(rows), err)
+	}
+	if _, exists := rows["entries"]; exists {
+		t.Fatal("global replay blob recreated")
+	}
+	// A fresh replica shares reservations and TTL checks.
+	restarted := NewDPoPReplayCache(backend)
+	if err := restarted.Consume(ctx, "unrelated-device", now.Add(time.Hour), now); !errors.Is(err, ErrDPoPReplay) {
+		t.Fatal(err)
+	}
+	later := now.Add(time.Hour)
+	if err := restarted.Consume(ctx, "fresh-device", later.Add(time.Hour), later); err != nil {
+		t.Fatal(err)
+	}
+	rows, err = backend.ListKV(ctx, replayNamespace)
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("expired jtis not pruned: count=%d err=%v", len(rows), err)
+	}
+	if err := restarted.Consume(ctx, "unrelated-device", later.Add(time.Hour), later); err != nil {
+		t.Fatal("expired key was not reusable", err)
+	}
+	if err := restarted.Consume(ctx, "expired", later, later); !errors.Is(err, ErrDPoPInvalid) {
+		t.Fatal(err)
+	}
+}
+
+func TestDPoPReplayRetainsLegacyReservations(t *testing.T) {
+	backend, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer backend.Close()
+	ctx := context.Background()
+	now := time.Unix(100, 0)
+	if err := backend.UpdateKV(ctx, replayNamespace, "entries", func([]byte, bool) ([]byte, error) {
+		return json.Marshal(replayEntries{"old-jti": now.Add(time.Minute).UnixNano()})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cache := NewDPoPReplayCache(backend)
+	if err := cache.Consume(ctx, "old-jti", now.Add(time.Minute), now); !errors.Is(err, ErrDPoPReplay) {
+		t.Fatal("upgrade forgot reservation", err)
+	}
+	if err := cache.Consume(ctx, "new-jti", now.Add(time.Minute), now); err != nil {
+		t.Fatal(err)
 	}
 }
