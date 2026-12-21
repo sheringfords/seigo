@@ -1,8 +1,6 @@
 # RFC-009: Inference-aware execution and safe speculation
 
-Status: implemented as opt-in primitives in `internal/speculate` for v0.8.
-The host must wire them to authenticated execution, epoch transitions, and its
-inference adapter. Existing server and provider paths are unchanged.
+Status: Implemented (v0.7.0)
 
 ## Motivation and scope
 

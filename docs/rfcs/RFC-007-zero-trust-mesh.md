@@ -1,7 +1,6 @@
 # RFC-007: Multi-Machine Zero-Trust Mesh
 
-Status: v0.7 primitives implemented; server mounting, policy configuration, and
-supervisor integration remain the coordinator's responsibility.
+Status: Implemented (v0.7.0)
 
 Depends on RFC-002 fencing, RFC-003 capability leases, RFC-004 Airlock, and
 RFC-006 asynchronous approvals. No new dependency or schema migration is required.

@@ -1,6 +1,6 @@
 # RFC-010: Transactional multi-agent Git and deployment probes
 
-Status: implemented opt-in libraries, v0.9
+Status: Implemented (v0.7.0)
 
 ## Problem and claim boundary
 
