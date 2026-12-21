@@ -42,6 +42,10 @@ type AuthConfig struct {
 	// taken from the request: an X-Seigo-Tenant-Id header that disagrees with
 	// the bound tenant is refused. Unlisted principals are bound to "default".
 	PrincipalTenants map[string]string
+	// GlobalOperators lists operator principals allowed to see and act on
+	// runs of every tenant. Every other operator is scoped to its bound
+	// tenant.
+	GlobalOperators map[string]bool
 }
 
 func (a AuthConfig) Enabled() bool {

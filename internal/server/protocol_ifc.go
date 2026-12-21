@@ -2,31 +2,25 @@ package server
 
 import (
 	"encoding/json"
-	"errors"
 	"net/http"
 	"strings"
 
 	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/ifc"
 	"github.com/sheringfords/seigo/internal/protocol"
-	"github.com/sheringfords/seigo/internal/store"
 )
 
 // handleReceiptRun exports a portable Ed25519-signed RFC-006 ExecutionReceiptBundle
 // for the requested run ID.
 func (s *Server) handleReceiptRun(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.requireRole(w, r, RoleOperator); !ok {
+	principal, ok := s.requireRole(w, r, RoleOperator)
+	if !ok {
 		return
 	}
 	w.Header().Set(protocol.HeaderProtocol, protocol.ProtocolVersion)
 	runID := r.PathValue("id")
-	runRec, err := s.store.GetRunByID(r.Context(), runID)
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			writeJSON(w, http.StatusNotFound, map[string]any{"error": "run not found"})
-			return
-		}
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+	runRec, ok := s.loadVisibleRun(w, r, principal, runID)
+	if !ok {
 		return
 	}
 	pb, err := s.engine.BuildProof(r.Context(), runID)

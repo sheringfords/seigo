@@ -126,8 +126,8 @@ var mutants = []mutant{
 	{
 		name: "execute shell actions over HTTP without the opt-in", invariant: "I2 (T11 credential isolation)",
 		file: "internal/server/server.go",
-		old:  "\tif !s.allowShell {\n\t\ts.refuseShellAction(w, run)\n\t\treturn\n\t}\n\t// Strip",
-		new:  "\t// Strip",
+		old:  "if !isProxy && !s.allowShell {",
+		new:  "if false {",
 		more: [][2]string{{"} else if !s.allowShell {", "} else if false {"}},
 		pkg:  "./internal/server", run: "^TestShellActions_RefusedOverHTTPByDefault$",
 	},
@@ -150,7 +150,7 @@ var mutants = []mutant{
 		name: "forward any HTTP-MCP method", invariant: "I2 (admission before effect)",
 		file: "internal/server/server.go",
 		old:  "if !allow.Allows(rpcReq.Method) {",
-		new:  "if false {",
+		new:  "if !allow.Allows(rpcReq.Method) && false {",
 		pkg:  "./internal/server", run: "^TestHTTPMCP_MethodAllowlistFailsClosed$",
 	},
 	{
@@ -159,6 +159,27 @@ var mutants = []mutant{
 		old:  "if req.Method != protocol.MCPToolsCall && !p.methods.Allows(req.Method) {",
 		new:  "if false {",
 		pkg:  "./internal/proxy", run: "^TestStdioProxy_MethodAllowlistFailsClosed$",
+	},
+	{
+		name: "approval token jti reusable", invariant: "I5 (one-shot approval)",
+		file: "internal/server/approval_token.go",
+		old:  "\t\tif exists {\n\t\t\treturn nil, errApprovalTokenReused",
+		new:  "\t\tif false {\n\t\t\treturn nil, errApprovalTokenReused",
+		pkg:  "./internal/server", run: "^TestApprovalToken_OneShotBoundToRunApproverAndIncarnation$",
+	},
+	{
+		name: "approval token not bound to its run", invariant: "I5 (one-shot approval)",
+		file: "internal/server/approval_token.go",
+		old:  "case p.RunID != run.ID:",
+		new:  "case false:",
+		pkg:  "./internal/server", run: "^TestApprovalToken_OneShotBoundToRunApproverAndIncarnation$",
+	},
+	{
+		name: "operators see every tenant", invariant: "I3 (tenant isolation)",
+		file: "internal/server/tenant_rbac.go",
+		old:  "if !p.Enforced || s.isGlobalOperator(p) {",
+		new:  "if true {",
+		pkg:  "./internal/server", run: "^TestOperatorRBAC_TenantScopedByDefaultGlobalByOptIn$",
 	},
 }
 
@@ -219,11 +240,11 @@ func TestMutantsAreKilled(t *testing.T) {
 				t.Fatal(err)
 			}
 			ok, out = goTest(t, root, m.pkg, m.run, ovPath)
-			if ok || !strings.Contains(out, "--- FAIL") {
-				t.Fatalf("MUTANT SURVIVED (%s): oracle %s passed with the guard removed", m.invariant, m.run)
-			}
 			if strings.Contains(out, "build failed") || strings.Contains(out, "[setup failed]") {
 				t.Fatalf("mutant did not compile; it proves nothing:\n%s", out)
+			}
+			if ok || !strings.Contains(out, "--- FAIL") {
+				t.Fatalf("MUTANT SURVIVED (%s): oracle %s passed with the guard removed", m.invariant, m.run)
 			}
 			t.Logf("killed (%s) by %s", m.invariant, m.run)
 		})

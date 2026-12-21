@@ -55,6 +55,10 @@ type Config struct {
 	// PrincipalTenants binds authenticated principals (token labels or
 	// namespaced workload IDs) to tenants. Tenancy is never caller-selected.
 	PrincipalTenants map[string]string `yaml:"principal_tenants,omitempty"`
+	// GlobalOperators lists operator principals that may list, inspect and
+	// approve runs of every tenant. Other operators see only their bound
+	// tenant's runs.
+	GlobalOperators []string `yaml:"global_operators,omitempty"`
 }
 
 // StringList unmarshals either a single YAML string or a YAML sequence of strings.

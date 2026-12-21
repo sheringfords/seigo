@@ -426,6 +426,11 @@ func (s *Server) applyWebhookCallback(w http.ResponseWriter, r *http.Request, ca
 		}
 		return
 	}
+	approver := authPrincipal{Role: RoleOperator, Principal: callback.Approver, Enforced: true}
+	if !s.canAccessRun(approver, *run) {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "run not found"})
+		return
+	}
 	if run.Inputs["_seigo_submitter"] == callback.Approver {
 		writeJSON(w, 403, map[string]any{"error": "self_approval_forbidden"})
 		return
@@ -447,7 +452,7 @@ func (s *Server) applyWebhookCallback(w http.ResponseWriter, r *http.Request, ca
 		writeJSON(w, 200, map[string]any{"denied": true, "run_id": run.ID})
 		return
 	}
-	s.approveRun(w, r, run.ID, authPrincipal{Role: RoleOperator, Principal: callback.Approver, Enforced: true}, callback.Approver)
+	s.approveRun(w, r, run.ID, approver, callback.Approver, "")
 }
 
 type gitFenceRequest struct {
