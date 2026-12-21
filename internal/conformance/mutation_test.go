@@ -258,6 +258,27 @@ var mutants = []mutant{
 		new:  "if false && len(fields) > 0 {",
 		pkg:  "./internal/sim", run: "^TestMultiAgentDSTZeroAnomalies$",
 	},
+	{
+		name: "repair region is the whole saga", invariant: "I6 (minimal-region repair)",
+		file: "internal/tx/repair.go",
+		old:  "region := Region(s, failed)",
+		new:  "region := append([]string(nil), s.StepOrder...)",
+		pkg:  "./internal/tx", run: "^TestRepairCompensatesOnlyTheMinimalRegion$",
+	},
+	{
+		name: "repair ignores the retry policy", invariant: "I6 (minimal-region repair)",
+		file: "internal/tx/repair.go",
+		old:  "if st.State != StepPending || st.Attempts >= st.Policy.retries() {",
+		new:  "if true {",
+		pkg:  "./internal/tx", run: "^TestRepairRetriesForwardFirst$",
+	},
+	{
+		name: "repair lease ignored after a crash", invariant: "I6 (minimal-region repair)",
+		file: "internal/tx/repair.go",
+		old:  "if exp, perr := time.Parse(time.RFC3339Nano, s.Repair.LeaseExpiresAt); perr == nil && now.Before(exp) {",
+		new:  "if exp, perr := time.Parse(time.RFC3339Nano, s.Repair.LeaseExpiresAt); false && perr == nil && now.Before(exp) {",
+		pkg:  "./internal/tx", run: "^TestRepairCrashRecovery$",
+	},
 }
 
 func repoRoot(t *testing.T) string {

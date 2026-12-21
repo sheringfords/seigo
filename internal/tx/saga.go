@@ -85,6 +85,14 @@ type Step struct {
 	CompAttempt   int    `json:"comp_attempt,omitempty"`
 	CompAttemptID string `json:"comp_attempt_id,omitempty"`
 	ErrorSummary  string `json:"error_summary,omitempty"`
+	// Policy is the step's repair policy (v0.8 B4); nil means no retry,
+	// default timeout, compensation required.
+	Policy *StepPolicy `json:"policy,omitempty"`
+	// Attempts counts forward retries made by RepairStep.
+	Attempts int `json:"attempts,omitempty"`
+	// Repaired marks a step resolved by minimal-region repair (compensated,
+	// never run, or retained by policy); CommitTx accepts it.
+	Repaired bool `json:"repaired,omitempty"`
 }
 
 // Saga is a durable multi-step transaction group with an Ed25519 hash-chained event log.
@@ -96,9 +104,11 @@ type Saga struct {
 	CommitSeq          int              `json:"commit_seq"`
 	CompOwner          string           `json:"comp_owner,omitempty"`
 	CompLeaseExpiresAt string           `json:"comp_lease_expires_at,omitempty"`
-	Events             []proof.Event    `json:"events"`
-	CreatedAt          string           `json:"created_at"`
-	UpdatedAt          string           `json:"updated_at"`
+	// Repair is the persisted plan of an in-progress minimal-region repair.
+	Repair    *RepairPlan   `json:"repair,omitempty"`
+	Events    []proof.Event `json:"events"`
+	CreatedAt string        `json:"created_at"`
+	UpdatedAt string        `json:"updated_at"`
 }
 
 // CompensationReport summarizes a Dependency-Closed Compensation (DCC) execution.
@@ -327,6 +337,9 @@ func (c *Coordinator) AddStep(txID string, step Step) error {
 	} else {
 		step.Effect = callerEffect
 	}
+	if err := step.Policy.validate(); err != nil {
+		return fmt.Errorf("step %q: %w", step.ID, err)
+	}
 	if step.Effect == effectPivot && strings.TrimSpace(step.CompensateAction) != "" {
 		return fmt.Errorf("%w: pivot step %q is irreversible and cannot declare compensate_action", ErrPivotOrdering, step.ID)
 	}
@@ -434,10 +447,18 @@ func (c *Coordinator) CommitTx(txID string) error {
 		if s.State != StateOpen {
 			return fmt.Errorf("%w: %s is %s", ErrTxClosed, txID, s.State)
 		}
+		if s.Repair != nil {
+			return fmt.Errorf("%w: repair of step %q in progress", ErrRepairInProgress, s.Repair.FailedStep)
+		}
 		for _, id := range s.StepOrder {
-			if s.Steps[id].State != StepCommitted {
-				return fmt.Errorf("%w: step %q is %s", ErrDependencyUnmet, id, s.Steps[id].State)
+			st := s.Steps[id]
+			if st.State == StepCommitted && !st.Repaired {
+				continue
 			}
+			if st.Repaired && (st.State == StepFailed || st.State == StepCompensated || st.State == StepCommitted) {
+				continue // resolved by minimal-region repair
+			}
+			return fmt.Errorf("%w: step %q is %s", ErrDependencyUnmet, id, st.State)
 		}
 		s.State = StateCommitted
 		s.UpdatedAt = nowUTC()
