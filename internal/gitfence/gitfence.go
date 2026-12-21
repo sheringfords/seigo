@@ -24,15 +24,48 @@ var ErrOverlap = errors.New("gitfence: overlapping edit intent")
 var name = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.-]*$`)
 var symbol = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_.]*$`)
 
-// Scope is a validated, canonical repo[/pkg[/sym]] intent.
+// IntentMode distinguishes exclusive write intents from shared read dependencies.
+type IntentMode string
+
+const (
+	ModeWrite IntentMode = "write"
+	ModeRead  IntentMode = "read"
+)
+
+// IntentSpec binds a hierarchical scope to an access mode plus optional
+// (Generation, ContentHash) freshness metadata.
+type IntentSpec struct {
+	Scope       string     `json:"scope"`
+	Mode        IntentMode `json:"mode,omitempty"` // defaults to ModeWrite
+	Generation  uint64     `json:"generation,omitempty"`
+	ContentHash string     `json:"content_hash,omitempty"`
+}
+
+// Scope is a validated, canonical repo[/pkg[/file[/sym]]] intent.
 type Scope struct {
 	value     string
 	ancestors []string
+	// pkgSym identifies a symbol independently of the optional file segment
+	// (Go symbol names are unique per package), so repo:r/pkg:p/sym:X and
+	// repo:r/pkg:p/file:f/sym:X name the same symbol and must overlap.
+	pkgSym string
+	// Parsed segments; empty when absent.
+	repo, pkg, file, sym string
 }
 
 func (s Scope) String() string      { return s.value }
 func (s Scope) Ancestors() []string { return slices.Clone(s.ancestors) }
 
+// Segments returns the parsed repo, pkg, file and sym segments (empty when absent).
+func (s Scope) Segments() (repo, pkg, file, sym string) { return s.repo, s.pkg, s.file, s.sym }
+
+// Parse validates and parses a hierarchical scope using strict segment
+// boundaries (never raw string-prefix matching):
+//   - repo:<r>
+//   - repo:<r>/pkg:<p>
+//   - repo:<r>/pkg:<p>/sym:<s>
+//   - repo:<r>/pkg:<p>/file:<f>
+//   - repo:<r>/pkg:<p>/file:<f>/sym:<s>
 func Parse(raw string) (Scope, error) {
 	bad := func() (Scope, error) { return Scope{}, errors.New("gitfence: invalid intent scope") }
 	if len(raw) > 1024 || !strings.HasPrefix(raw, "repo:") {
@@ -42,40 +75,88 @@ func Parse(raw string) (Scope, error) {
 	if !name.MatchString(repo) || repo == "." || repo == ".." {
 		return bad()
 	}
-	s := Scope{value: raw, ancestors: []string{"repo:" + repo}}
+	s := Scope{value: raw, ancestors: []string{"repo:" + repo}, repo: repo}
 	if !hasPkg {
 		if strings.Contains(repo, "/") {
 			return bad()
 		}
 		return s, nil
 	}
-	pkg, sym, hasSym := strings.Cut(rest, "/sym:")
-	if pkg == "" || path.Clean(pkg) != pkg || strings.HasPrefix(pkg, "/") {
+	// Support optional /file:<f> segment between /pkg:<p> and /sym:<s>.
+	pkgPart := rest
+	filePart := ""
+	symPart := ""
+	hasFile := false
+	hasSym := false
+	if beforeFile, afterFile, ok := strings.Cut(rest, "/file:"); ok {
+		pkgPart = beforeFile
+		hasFile = true
+		if beforeSym, afterSym, okSym := strings.Cut(afterFile, "/sym:"); okSym {
+			filePart = beforeSym
+			symPart = afterSym
+			hasSym = true
+		} else {
+			filePart = afterFile
+		}
+	} else if beforeSym, afterSym, okSym := strings.Cut(rest, "/sym:"); okSym {
+		pkgPart = beforeSym
+		symPart = afterSym
+		hasSym = true
+	}
+
+	if pkgPart == "" || path.Clean(pkgPart) != pkgPart || strings.HasPrefix(pkgPart, "/") {
 		return bad()
 	}
-	components := strings.Split(pkg, "/")
+	components := strings.Split(pkgPart, "/")
 	for i, c := range components {
 		if !name.MatchString(c) || c == "." || c == ".." {
 			return bad()
 		}
 		s.ancestors = append(s.ancestors, "repo:"+repo+"/pkg:"+strings.Join(components[:i+1], "/"))
 	}
+	pkgBase := "repo:" + repo + "/pkg:" + pkgPart
+	s.pkg = pkgPart
+	if hasFile {
+		if !name.MatchString(filePart) || filePart == "." || filePart == ".." {
+			return bad()
+		}
+		s.ancestors = append(s.ancestors, pkgBase+"/file:"+filePart)
+		s.file = filePart
+	}
 	if hasSym {
-		if !symbol.MatchString(sym) {
+		if !symbol.MatchString(symPart) {
 			return bad()
 		}
 		s.ancestors = append(s.ancestors, raw)
+		s.pkgSym = pkgBase + "#sym:" + symPart
+		s.sym = symPart
 	}
 	return s, nil
 }
+
+// Covers reports whether d equals or is a hierarchical ancestor of t, treating
+// a symbol named with or without its file segment as the same symbol.
+func (d Scope) Covers(t Scope) bool {
+	return slices.Contains(t.ancestors, d.value) || (d.pkgSym != "" && d.pkgSym == t.pkgSym)
+}
+
 func overlaps(a, b Scope) bool {
-	return slices.Contains(a.ancestors, b.value) || slices.Contains(b.ancestors, a.value)
+	return a.Covers(b) || b.Covers(a)
+}
+
+func conflicts(a Scope, aMode IntentMode, b Scope, bMode IntentMode) bool {
+	if !overlaps(a, b) {
+		return false
+	}
+	// Shared reads coexist; any write overlapping a read or write conflicts.
+	return aMode != ModeRead || bMode != ModeRead
 }
 
 type entry struct {
-	ID      string    `json:"id"`
-	Scopes  []string  `json:"scopes"`
-	Expires time.Time `json:"expires"`
+	ID      string       `json:"id"`
+	Scopes  []string     `json:"scopes,omitempty"`
+	Intents []IntentSpec `json:"intents,omitempty"`
+	Expires time.Time    `json:"expires"`
 }
 type registry struct {
 	mu      sync.Mutex
@@ -137,31 +218,53 @@ type Lease struct {
 	RunID   string
 	AgentID string
 	Scopes  []string
+	Intents []IntentSpec
 	Tokens  []concurrency.FenceToken
 }
 
-// Acquire atomically admits all scopes or none. Admission locks include every
+// Acquire atomically admits all write scopes or none. Admission locks include every
 // ancestor and exact scope, sorted globally; they are released before returning.
 // Only overlapping active edits conflict; siblings may execute concurrently.
 func (c *Controller) Acquire(ctx context.Context, raw []string, runID, agentID string, ttl time.Duration) (*Lease, error) {
-	if runID == "" || len(raw) == 0 || len(raw) > 256 {
+	specs := make([]IntentSpec, 0, len(raw))
+	for _, r := range raw {
+		specs = append(specs, IntentSpec{Scope: r, Mode: ModeWrite})
+	}
+	return c.AcquireIntents(ctx, specs, runID, agentID, ttl)
+}
+
+// AcquireIntents atomically acquires read and write semantic intents bound to
+// (Generation, ContentHash) in deterministic global lock order. Shared reads
+// coexist; any write overlapping an active read or write fails with ErrOverlap.
+func (c *Controller) AcquireIntents(ctx context.Context, specs []IntentSpec, runID, agentID string, ttl time.Duration) (*Lease, error) {
+	if runID == "" || len(specs) == 0 || len(specs) > 256 {
 		return nil, errors.New("gitfence: run and 1..256 intents required")
 	}
-	scopes := make([]Scope, 0, len(raw))
+	type parsedIntent struct {
+		scope Scope
+		spec  IntentSpec
+	}
+	parsed := make([]parsedIntent, 0, len(specs))
 	var keys []string
-	for _, r := range raw {
-		s, err := Parse(r)
+	for _, sp := range specs {
+		if sp.Mode == "" {
+			sp.Mode = ModeWrite
+		}
+		if sp.Mode != ModeWrite && sp.Mode != ModeRead {
+			return nil, errors.New("gitfence: invalid intent mode")
+		}
+		s, err := Parse(sp.Scope)
 		if err != nil {
 			return nil, err
 		}
-		scopes = append(scopes, s)
+		parsed = append(parsed, parsedIntent{scope: s, spec: sp})
 		keys = append(keys, s.ancestors...)
 	}
 	slices.Sort(keys)
 	keys = slices.Compact(keys)
-	for i, a := range scopes {
-		for _, b := range scopes[:i] {
-			if overlaps(a, b) {
+	for i, a := range parsed {
+		for _, b := range parsed[:i] {
+			if conflicts(a.scope, a.spec.Mode, b.scope, b.spec.Mode) {
 				return nil, ErrOverlap
 			}
 		}
@@ -218,10 +321,21 @@ func (c *Controller) Acquire(ctx context.Context, raw []string, runID, agentID s
 		}
 	}
 	defer func() { _ = release(gates) }()
-	lease := &Lease{ID: id, RunID: runID, AgentID: agentID, Scopes: slices.Clone(raw)}
-	slices.Sort(lease.Scopes)
-	for _, s := range lease.Scopes {
-		tok, err := c.exact.Acquire("gitfence/edit/"+s, id, agentID, 0, ttl)
+	normSpecs := make([]IntentSpec, 0, len(parsed))
+	rawScopes := make([]string, 0, len(parsed))
+	for _, p := range parsed {
+		normSpecs = append(normSpecs, p.spec)
+		rawScopes = append(rawScopes, p.spec.Scope)
+	}
+	slices.Sort(rawScopes)
+	lease := &Lease{ID: id, RunID: runID, AgentID: agentID, Scopes: rawScopes, Intents: normSpecs}
+	// Acquire exact per-scope tokens for write intents (and unique read lock keys for read intents).
+	for _, p := range parsed {
+		lockKey := "gitfence/edit/" + p.spec.Scope
+		if p.spec.Mode == ModeRead {
+			lockKey = "gitfence/read/" + p.spec.Scope + "/" + id
+		}
+		tok, err := c.exact.Acquire(lockKey, id, agentID, 0, ttl)
 		if err != nil {
 			return nil, errors.Join(err, release(lease.Tokens))
 		}
@@ -235,13 +349,23 @@ func (c *Controller) Acquire(ctx context.Context, raw []string, runID, agentID s
 			if !now.Before(e.Expires) {
 				continue
 			}
-			for _, r := range e.Scopes {
-				old, err := Parse(r)
+			existingIntents := e.Intents
+			if len(existingIntents) == 0 {
+				for _, sc := range e.Scopes {
+					existingIntents = append(existingIntents, IntentSpec{Scope: sc, Mode: ModeWrite})
+				}
+			}
+			for _, oldSp := range existingIntents {
+				oldMode := oldSp.Mode
+				if oldMode == "" {
+					oldMode = ModeWrite
+				}
+				old, err := Parse(oldSp.Scope)
 				if err != nil {
 					return nil, err
 				}
-				for _, s := range scopes {
-					if overlaps(s, old) {
+				for _, p := range parsed {
+					if conflicts(p.scope, p.spec.Mode, old, oldMode) {
 						return nil, ErrOverlap
 					}
 				}
@@ -254,7 +378,7 @@ func (c *Controller) Acquire(ctx context.Context, raw []string, runID, agentID s
 				expires = tok.ExpiresAt
 			}
 		}
-		return append(next, entry{ID: id, Scopes: lease.Scopes, Expires: expires}), nil
+		return append(next, entry{ID: id, Scopes: lease.Scopes, Intents: normSpecs, Expires: expires}), nil
 	})
 	if err != nil {
 		return nil, errors.Join(err, release(lease.Tokens))
