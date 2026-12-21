@@ -16,6 +16,8 @@ it exercises real code paths or a model.
 |---|---|---|
 | Run state machine safety (`spec/SeigoKernel.tla`) | TLC over `spec/SeigoKernel.cfg` | **Not produced in this stage.** No TLC is installed on the build host. No model-checking result is claimed. |
 | Go transition table equals the TLA+ relation | `store.TestTransitionTableMatchesTLASpec` | This is an implementation check of text agreement, not model checking. |
+| Multi-agent anomaly invariants (`spec/SeigoMultiAgent.tla`: NoStaleGeneration, NoPhantomTool, NoCausalCascade, NoReordering) | TLC over `spec/SeigoMultiAgent.cfg` | **Not produced.** No JVM on the build host; the module has not been parsed by SANY or checked by TLC. |
+| The same bounded model (3 runs, 3 epochs, 2 tool contracts), explored in Go | `linearize.TestMultiAgentModelExhaustive` | Model evidence from a hand-written Go mirror, not from TLC. 528,600 reachable states; the four invariants hold. Negative controls: removing each gate condition (snapshot, egress admission, frontier, lease phase discipline) in turn makes the matching invariant fail. The mirror and the TLA+ text are kept in step by hand; no test compares them. |
 
 No claim of the form "TLA-proven" is made. Before any is made, a TLC run must
 be recorded with the spec digest, the bounded constants, the explored state
@@ -187,6 +189,18 @@ keys with `identity.ForMCPTool(scope, …)`.
 | Operators see every tenant | I3 | `server.TestOperatorRBAC_TenantScopedByDefaultGlobalByOptIn` |
 | Witness conflict not escalated | I4 | `server.TestWitnessConflict_ProbeKeepsRunUncertain` |
 | Absence confirmed by a single witness | I4 | `reconcile.TestWitnesses_ConflictEscalatesAndAbsenceNeedsUnanimity` |
+| Policy revision drift ignored | I9 | `server.TestPhaseBPolicyDriftRefusesApproval` |
+| Tool schema drift ignored (phantom tool) | I9 | `server.TestPhaseBToolSchemaDriftAndPhantomTool` |
+| Pre-dispatch gate skips the snapshot check | I9 | `server.TestPhaseBPolicyDriftRefusesResumeAtDispatchGate` |
+| Rollback does not abandon the epoch | I8 | `server.TestPhaseBRollbackAbandonsAwaitingRun` |
+| Egress gate admits an abandoned intent | I8 | `server.TestPhaseBAbandonedIntentRefusedAtEgressGate` |
+| Resource frontier not claimed before dispatch | I10 | `server.TestPhaseBStaleResourceFrontierRefused` |
+| Frontier upsert accepts an older epoch | I10 | `store.TestV8SQLiteUpgradePreservesLegacyRowsAndFrontiers` |
+| Abandoned-epoch memory stays readable | I8 | `server.TestPhaseBAbandonedEpochMemoryExcluded` |
+| Semantic snapshot never drifts (multi-agent DST oracle) | I9 | `sim.TestMultiAgentDSTZeroAnomalies` |
+| Repair region is the whole saga | I6 | `tx.TestRepairCompensatesOnlyTheMinimalRegion` |
+| Repair ignores the retry policy | I6 | `tx.TestRepairRetriesForwardFirst` |
+| Repair lease ignored after a crash | I6 | `tx.TestRepairCrashRecovery` |
 
 The shell-action mutant now removes the refusal that runs before an approval
 token is consumed. A mutant that does not compile is reported as an error,
@@ -201,20 +215,27 @@ that expiry is the same boundary. The suite therefore removes both guards.
 These are product-scope limits, not test gaps. Library-level tests exist, but
 the behaviour is **not** claimed for the HTTP product at 1.0.
 
-- **Memory epoch and origin isolation (T12) is library-level only.**
-  `memory.Retrieve` enforces tenant, reader, epoch, origin and derivation
-  eligibility before ranking, and `memory.TestT12_*` proves it. The product
-  does not use it yet:
-  - the HTTP memory route (`/v1/memory/*`) calls `Query`, not `Retrieve`, so
-    epoch and origin eligibility are not applied over HTTP;
-  - runs do not record `_seigo_epoch`, so step evidence cannot be tied to
-    the epoch in which it was admitted;
-  - the abandonment coordinator (`internal/epoch/abandon.go`) is not wired
-    into any route or the maintenance sweep.
+- **Memory epoch and origin isolation (T12) is wired (Phase B, §2.8).**
+  At v0.7 it was library-level only. Now:
+  - runs admitted under a checkpoint session record `_seigo_epoch` and
+    `_seigo_epoch_branch`, and their signed `admitted` event carries them;
+  - `POST /v1/epochs/rollback` abandons the active epoch through
+    `internal/epoch/abandon.go`. That cancels its pending intents, fails
+    their runs with a signed `epoch_abandoned` event, and makes the egress
+    gate refuse them. The maintenance sweep finishes a rollback that was
+    interrupted after the ledger update;
+  - `GET /v1/memory/retrieve` serves `memory.Retrieve`, filtering on tenant,
+    reader, epoch, origin and derivation. `/v1/memory/query` and
+    `/v1/memory/retrieve` both exclude entries written in a superseded
+    epoch.
 
-  The business-intent guard on REST admission (`Seigo-Business-Intent`) *is*
-  wired, and `server.TestT12_BusinessIntentBlocksReplannedRefundOnRESTRoute`
-  covers it.
+  Remaining limits:
+  - `Settle` is not called, so egress-admitted intents stay in the ledger;
+  - the stdio proxy registers no intents;
+  - `/v1/memory/query` stays principal-partitioned without a tenant filter.
+
+  The business-intent guard on REST admission (`Seigo-Business-Intent`) is
+  covered by `server.TestT12_BusinessIntentBlocksReplannedRefundOnRESTRoute`.
 - **IFC envelopes (T10) are library-level only.** `ifc/tree.go` and
   `ifc/flow.go` are not wired into the HTTP IFC sink guard.
 - **The Speculator (T13) is not wired to any route.** It is disabled by
@@ -245,6 +266,26 @@ the behaviour is **not** claimed for the HTTP product at 1.0.
 | Tenant-scoped operator RBAC | `server.TestOperatorRBAC_TenantScopedByDefaultGlobalByOptIn`, `server.TestOperatorRBAC_EventStreamIsTenantScoped` | implementation | The list is filtered after the 100-run page, so a tenant can see fewer than 100 runs while older ones exist. Saga, quarantine, lease, epoch, concurrency, IFC and memory routes are not tenant-scoped. |
 | Witness conflict escalation | `reconcile.TestWitnesses_*`, `server.TestWitnessConflict_ProbeKeepsRunUncertain` | implementation (real HTTP probes) | Witnesses run one after another with the same per-probe timeout. Live provider witnesses are not tested. |
 | `seigo policy test` | `cmd/seigo.TestPolicyTestCLI_*` | implementation | Only content rules are evaluated (no circuit breaker or rate limit). Variants come from a fixed catalogue, not a search. |
+
+### 2.8 Phase B guards (v0.8)
+
+The four anomaly classes are named after arXiv:2606.17182. **The paper was not consulted.** The definitions used here are Seigo's own operationalization (see `internal/linearize/anomalies.go`):
+
+- **stale-generation:** an effect is applied twice, or by a superseded lease generation.
+- **phantom-tool:** an effect is applied under a tool contract other than the admitted one; a tool that has disappeared counts as "absent".
+- **causal-cascade:** an effect is applied although its epoch was abandoned before egress admission.
+- **tool-effect reordering:** on one resource, an older-epoch effect is applied after a newer-epoch effect.
+
+| Guard | Tests | Evidence class | Gaps |
+|---|---|---|---|
+| Semantic snapshot `(policy_rev, tool_schema_hash, memory_epoch_watermark)` pinned at admission (migration v8), verified at approval and before every dispatch; drift returns `409 semantic-snapshot-drift`, records a signed event, and nothing is dispatched | `server.TestPhaseBPolicyDriftRefusesApproval` (0 upstream calls; token not consumed; positive control), `…ResumeAtDispatchGate` (real resource-lock conflict, then retry), `…ToolSchemaDriftAndPhantomTool` (redefined and removed tool), `…LegacyRunWithoutSnapshotPasses`, `store.TestV8*UpgradePreservesLegacyRowsAndFrontiers` | implementation (HTTP handlers, SQLite, PostgreSQL migration) | The tests change the in-process config. A real config change applies only on restart. The watermark is recorded but not compared: epoch drift is handled by the epoch gates. Tool definitions are learned only from non-SSE `tools/list` responses (≤ 4 MiB) seen through `/mcp/<target>`; a redefinition Seigo never observes is not detected. A page of a paginated list never marks a tool absent. The stdio proxy pins no snapshot. A drifted approval leaves the run awaiting approval, so it can be approved again if the configuration reverts. |
+| Epoch binding and abandonment (T12) | `server.TestPhaseBRollbackAbandonsAwaitingRun`, `server.TestPhaseBAbandonedIntentRefusedAtEgressGate` (crash between the ledger update and the tracker fork; sweep) | implementation | `Settle` is not wired. Only runs that carry `X-Seigo-Session-Id` are bound. The crash window is produced by calling the ledger step directly, not by killing a process. |
+| Per-(tenant, resource) frontier, claimed atomically before dispatch; an older epoch returns `409 stale-resource-frontier` | `server.TestPhaseBStaleResourceFrontierRefused` (a test hook runs a competing request at a fixed point inside a live one; negative control: equal epochs both apply), `store` frontier suite on SQLite and PostgreSQL (40 concurrent claims), `linearize.TestRealFrontierClaimHistoryIsLinearizable` | implementation | Assumes one epoch authority per resource: epochs from different sessions are not comparable. Frontier rows are never garbage-collected. The frontier is claimed before the upstream call, so a dispatch that then fails still advances it. |
+| Memory routes filter abandoned epochs; writes are stamped with the bound tenant | `server.TestPhaseBAbandonedEpochMemoryExcluded` (the tracker-only rollback isolates the epoch filter from the memory fence; also the full handler path), `server.TestPhaseBMemoryTenantBinding` | implementation | See §2.6. |
+| No anomalies across agents: checker | `linearize.TestAnomalyChecker*` (each class detected; the per-run check misses the coupled classes) | unit (hand-built histories) | — |
+| No anomalies across agents: real store primitives | `linearize.TestRealMultiAgentGatesProduceNoAnomalies`, `…WithoutGatesShowsAnomalies` (negative control, up to 5 rounds) | implementation primitives (lease CAS, persisted fence, `epoch.Coordinator`, `ClaimResourceFrontier`) composed by the test the way the server composes them | Phantom-tool is not in this composition; it is covered by the server and DST tests. |
+| No anomalies across agents: multi-agent DST through the real server | `sim.TestMultiAgentDSTZeroAnomalies` (6 seeds × 160 steps; 4 agents; rollbacks, advances, tool redefinition and removal, policy changes, approvals, replays), `sim.TestMultiAgentDSTReproducible` | implementation (real compiled server over HTTP, SQLite); the schedule is seeded and sequential | Requests are issued one at a time, so in-request races come only from the hook test and the `-race` store histories. The DST assumes every redefinition is re-listed (MCP `list_changed`). In these seeds the epoch-abandoned and stale-frontier refusals never fired: the tracker's exact-epoch check at approval refused first. Those gates are exercised by the server tests above. |
+| Minimal-region saga repair: per-step Retry/Timeout/Compensate policy; region = failed step + transitive dependents, compensated in reverse topological order; persisted, signed, resumable plan | `tx.TestRepairCompensatesOnlyTheMinimalRegion` (negative control: whole-saga compensation undoes 5 steps), `…RetriesForwardFirst`, `…AfterRetriesExhaustedClosesRegion`, `…RetainPolicy`, `…FailsClosed`, `…PlanIsDeterministic` (40 registration orders yield one plan, equal to the signed plan), `…CrashRecovery` (interrupted inverse; in-process "death" by panic with the lease held) | implementation (file-backed coordinator, Ed25519 events; inverse and retry actions are test callbacks) | Library-level only: `POST /v1/tx/{id}/compensate` and `seigo tx compensate` still use whole-saga `FailStepAndCompensate`. The store-backed coordinator is not exercised by these tests. The crash is a panic, not a process kill. |
 
 ## 3. Integration evidence
 

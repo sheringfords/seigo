@@ -89,7 +89,43 @@
   (RFC-006 §2.1). Runs admitted by earlier versions under the legacy key are
   still found and reused; a key lookup error fails closed with `500`.
 
+- **Semantic snapshot isolation.** Proxy runs pin
+  `(policy_rev, tool_schema_hash, memory_epoch_watermark)` at admission.
+  Approval, resume and every dispatch re-check it. If the target's policy or
+  the tool contract changed meanwhile (base URL, secret refs, dedupe
+  settings, or the MCP tool definition last seen in a `tools/list` through
+  `/mcp/<target>`, including the tool vanishing), the request is refused with
+  `409` (`https://seigo.dev/problems/semantic-snapshot-drift`) and a signed
+  `semantic_snapshot_drift` event, and nothing is sent. A refused approval
+  does not consume its token. Runs stored before v0.8 carry no snapshot and
+  are not checked.
+- **Rollback abandons the active epoch (T12).** Runs admitted with
+  `X-Seigo-Session-Id` record `_seigo_epoch`/`_seigo_epoch_branch` and
+  register an intent. `POST /v1/epochs/rollback` now abandons the session's
+  active epoch first: runs still waiting in it are failed with a signed
+  `epoch_abandoned` event, and the pre-dispatch gate refuses any that remain
+  (`409 epoch-abandoned`). The maintenance sweep finishes an interrupted
+  rollback.
+- **Per-resource frontiers.** A run with `X-Seigo-Resource-Key` claims the
+  resource's frontier at its epoch just before dispatch. A run planned in an
+  older epoch than an effect already dispatched on that resource is refused
+  with `409` (`https://seigo.dev/problems/stale-resource-frontier`). Epochs of
+  one resource must come from one session.
+- **Memory.** `GET /v1/memory/retrieve` serves `memory.Retrieve` (tenant,
+  reader, epoch, origin and derivation filtering).
+  - `/v1/memory/query` and `/v1/memory/retrieve` exclude entries written in
+    an epoch that a rollback superseded.
+  - Memory writes are stamped with the caller's bound tenant; asserting
+    another tenant is refused with `403`.
+- A gateway refusal raised while dispatching an approved run is now returned
+  to the approver as the same RFC 9457 problem. Previously the approver
+  received `200` and the run showed the failure.
+
 ### Storage and recovery
+
+- **Migration v8** (SQLite and PostgreSQL) adds `runs.semantic_snapshot`
+  (empty for existing rows) and the `resource_frontiers` table, keyed by
+  (tenant_id, resource_key).
 
 - Migration v7 adds `meta_json` to memory entries and fixes the run
   tenant/principal round trip on both SQLite and PostgreSQL.
@@ -113,6 +149,23 @@
   strings, literal dotted keys) for blind spots. Exit codes: 1 mismatch,
   2 usage, 3 blind spots.
 
+### Sagas
+
+- **Minimal-region repair (`tx.RepairStep`, library API).** A failed step is
+  first retried forward under its `policy` (`retry`, `timeout_ms`). If it
+  stays failed, only its region (the step and the steps that transitively
+  depend on it) is repaired:
+  - committed steps in the region are compensated in reverse topological
+    order;
+  - region steps that never ran are closed;
+  - steps with `compensate: retain` keep their effect;
+  - every other step keeps its state, so the saga can still commit.
+
+  The plan is a pure function of the DAG, and it is signed and persisted
+  before any inverse runs. A restarted coordinator resumes the plan under a
+  repair lease. The HTTP and CLI compensate commands still use whole-saga
+  compensation.
+
 ### Tests and evidence
 
 - Mutation suite (`SEIGO_MUTATION=1 go test ./internal/conformance`) gains
@@ -123,12 +176,26 @@
 - Nine more mutants cover the allowlist, atomic admission, approval tokens,
   tenant RBAC and witness escalation. The mutation harness now reports a
   mutant that fails to compile as such instead of as a survivor.
+- **Multi-agent anomalies.** The classes are named after arXiv:2606.17182.
+  The definitions are Seigo's own; the paper was not consulted. The four
+  classes are stale-generation, phantom-tool, causal-cascade and tool-effect
+  reordering. Coverage:
+  - a coupled history checker with negative controls (`internal/linearize`);
+  - real-store histories: 0 anomalies with the gates, anomalies without them;
+  - frontier claims checked for linearizability;
+  - `spec/SeigoMultiAgent.tla`, with an exhaustive Go mirror (528,600
+    states, one gate-removal control per invariant). TLC was not run;
+  - a seeded multi-agent DST through the real server (`internal/sim`):
+    0 anomalies, reproducible per seed.
+- Twelve more mutants cover the snapshot, epoch, frontier, memory and repair
+  guards.
 
 ### Documented scope limits for 1.0
 
-- Memory epoch/origin isolation (`memory.Retrieve`) is library-level only:
-  `/v1/memory/*` uses `Query`, runs do not record `_seigo_epoch`, and the
-  abandonment coordinator is not wired.
+- Memory epoch/origin isolation is wired (above). `Settle` is not called,
+  so egress-admitted intents stay in the abandonment ledger. The stdio proxy
+  registers no intents and pins no snapshot.
+- Minimal-region saga repair is library-level only.
 - IFC envelopes (`ifc/tree.go`, `ifc/flow.go`) and the Speculator are not
   wired into HTTP routes.
 
