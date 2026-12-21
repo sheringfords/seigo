@@ -328,6 +328,27 @@ var mutants = []mutant{
 		new:  "_, err := s.ifcTracker.PrincipalLabels(ctx, ref.Principal)",
 		pkg:  "./internal/server", run: "^TestPhaseCMemoryTaintSurvivesRestart$",
 	},
+	{
+		name: "merkle inclusion ignores the root", invariant: "I4 (Merkle epoch roots)",
+		file: "internal/proof/merkle.go",
+		old:  "if !bytes.Equal(r, root) {",
+		new:  "if false && !bytes.Equal(r, root) {",
+		pkg:  "./internal/proof", run: "^TestMerkleInclusionProofsExhaustive$",
+	},
+	{
+		name: "epoch root chain link unchecked", invariant: "I4 (Merkle epoch roots)",
+		file: "internal/proof/merkle.go",
+		old:  "if er.PrevRootHash != prev {",
+		new:  "if false && er.PrevRootHash != prev {",
+		pkg:  "./internal/proof", run: "^TestEpochRootChainDetectsTamperOmissionTruncationAndGaps$",
+	},
+	{
+		name: "epoch root signature unchecked", invariant: "I4 (Merkle epoch roots)",
+		file: "internal/proof/merkle.go",
+		old:  "if err != nil || !ed25519.Verify(pub, d, sig) {",
+		new:  "if err != nil || len(sig)+len(d) < 0 {",
+		pkg:  "./internal/proof", run: "^TestEpochRootChainDetectsTamperOmissionTruncationAndGaps$",
+	},
 }
 
 func repoRoot(t *testing.T) string {
