@@ -173,11 +173,50 @@ explicit-key identities.
 | Speculate a non-observational tool | I9 | `speculate.TestT13_SpeculativeMutationRefusedWithoutExecution` |
 | Probe credential origin from the rendered URL | I6 | `server.TestT11_CredentialDestinationAndOutputEscape` |
 | Sweep deadline from the wall clock | progress | `sim.TestT15_StorageFaultsThenHealSettles` |
+| Tenant taken from the `X-Seigo-Tenant-Id` header (the v0.7 behaviour) | I3 | `server.TestTenantBinding_ForgedTenantCannotReplanRefund` |
+| Execute shell actions over HTTP without the opt-in | I2 | `server.TestShellActions_RefusedOverHTTPByDefault` |
+| Trust the downstream `readOnlyHint` by default (stdio proxy) | I2 | `proxy.TestStdioProxy_HostileReadOnlyHintStillNeedsApproval` |
 | Reconciliation reports ABSENT without looking (DST harness) | I2 | `sim.TestT15_ReplayTwiceAndMinimizeFailingSchedule` |
 
 Removing only the iat check from DPoP verification is an *equivalent* mutant.
 The replay cache independently refuses an entry whose expiry has passed, and
 that expiry is the same boundary. The suite therefore removes both guards.
+
+### 2.6 Scope limits stated for 1.0
+
+These are product-scope limits, not test gaps. Library-level tests exist, but
+the behaviour is **not** claimed for the HTTP product at 1.0.
+
+- **Memory epoch and origin isolation (T12) is library-level only.**
+  `memory.Retrieve` enforces tenant, reader, epoch, origin and derivation
+  eligibility before ranking, and `memory.TestT12_*` proves it. The product
+  does not use it yet:
+  - the HTTP memory route (`/v1/memory/*`) calls `Query`, not `Retrieve`, so
+    epoch and origin eligibility are not applied over HTTP;
+  - runs do not record `_seigo_epoch`, so step evidence cannot be tied to
+    the epoch in which it was admitted;
+  - the abandonment coordinator (`internal/epoch/abandon.go`) is not wired
+    into any route or the maintenance sweep.
+
+  The business-intent guard on REST admission (`Seigo-Business-Intent`) *is*
+  wired, and `server.TestT12_BusinessIntentBlocksReplannedRefundOnRESTRoute`
+  covers it.
+- **IFC envelopes (T10) are library-level only.** `ifc/tree.go` and
+  `ifc/flow.go` are not wired into the HTTP IFC sink guard.
+- **The Speculator (T13) is not wired to any route.** It is disabled by
+  default. The route-level T13 test shows only that hints never change
+  admission and that the passthrough read cache is scoped.
+- **Shell actions are not sandboxed.** HTTP approve/probe of configured
+  shell actions is off by default (`--allow-shell-actions`). When it is
+  enabled, commands run as the server's OS user and can read any file that
+  user can read, including file-provider secrets. There is no credential
+  isolation for shell actions.
+- **Tenancy is bound to authentication.** The tenant comes from
+  `principal_tenants` in `seigo.yaml`, keyed by token label or namespaced
+  workload ID. `X-Seigo-Tenant-Id` is only an assertion: a mismatch returns
+  `403 tenant-mismatch`. With no authentication configured, every request is
+  in the `default` tenant. The operator role is cross-tenant: run listing and
+  approval are not filtered by tenant.
 
 ## 3. Integration evidence
 
