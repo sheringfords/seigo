@@ -3,7 +3,7 @@
 [![CI](https://github.com/sheringfords/seigo/actions/workflows/ci.yml/badge.svg)](https://github.com/sheringfords/seigo/actions/workflows/ci.yml)
 [![Go Version](https://img.shields.io/badge/Go-1.26%2B-00ADD8?logo=go&logoColor=white)](go.mod)
 [![License](https://img.shields.io/badge/License-Apache--2.0%20OR%20MIT-blue.svg)](LICENSE-APACHE)
-[![Release](https://img.shields.io/github/v/release/sheringfords/seigo?label=release)](https://github.com/sheringfords/seigo/releases/tag/v0.6.0)
+[![Release](https://img.shields.io/github/v/release/sheringfords/seigo?label=release)](https://github.com/sheringfords/seigo/releases/tag/v0.7.0)
 [![Protocol](https://img.shields.io/badge/Protocol-Wire%20Protocol%20v1-6366f1)](docs/rfcs/RFC-006-seigo-effect-wire-protocol.md)
 [![TLA+ TLC Verified](https://img.shields.io/badge/TLA%2B%20TLC-2.6M%20states%20%E2%9C%93-10b981)](spec/SeigoKernel.tla)
 
@@ -42,7 +42,7 @@ No LLM, agent harness, or VM sandbox solves the five failure modes that happen t
 curl -fsSL https://raw.githubusercontent.com/sheringfords/seigo/main/scripts/install.sh | sh
 
 # Or install directly with Go 1.26+:
-go install github.com/sheringfords/seigo/cmd/seigo@v0.6.0
+go install github.com/sheringfords/seigo/cmd/seigo@v0.7.0
 ```
 
 ### 1. Run the Headless Proxy & Control Plane (`seigo serve`)
@@ -52,9 +52,10 @@ SEIGO_AGENT_TOKEN=agent-secret SEIGO_OPERATOR_TOKEN=op-secret \
   seigo serve --listen 127.0.0.1:7700 --state .seigo
 ```
 
-- **REST Effect Proxy:** `/proxy/<target>/*` (enforces policy, IFC, fencing, leases, zero-secret injection, and CAS durability).
-- **Streamable-HTTP MCP Proxy:** `/mcp/<target>` (preserves `Mcp-Session-Id`, `MCP-Protocol-Version`, `Last-Event-ID`).
-- **Control Plane API:** `/v1/runs`, `/v1/runs/{id}/approve`, `/v1/runs/{id}/probe`, `/v1/runs/{id}/receipt`, `/v1/tx/*`, `/v1/quarantine`, `/v1/leases`, `/v1/ifc/sessions`, `/v1/events` (SSE).
+- **REST Effect Proxy:** `/proxy/<target>/*` (enforces policy, IFC, fencing, leases, semantic Git intent, zero-secret injection, and CAS durability).
+- **Streamable-HTTP MCP Proxy:** `/mcp/<target>` (preserves `Mcp-Session-Id`, `MCP-Protocol-Version`, `Last-Event-ID`, with epoch-scoped `read_only` speculative caching and `X-Seigo-Wait-Class` scheduling hints).
+- **Zero-Trust Mesh & Control Plane API:** mTLS SPIFFE/DNS workload identity, DPoP device-bound tokens (`/v1/devices/bind`), signed approval webhooks (`/v1/webhooks/callback`), leader-elected recovery sweeps, verifiable rollback-safe agent memory (`/v1/memory/*`), semantic Git intent leases (`/v1/gitfence/*`), plus `/v1/runs`, `/v1/runs/{id}/approve`, `/v1/runs/{id}/probe`, `/v1/runs/{id}/receipt`, `/v1/tx/*`, `/v1/quarantine`, `/v1/leases`, `/v1/ifc/sessions`, `/v1/events` (SSE).
+- **Read-Only Inspector:** `seigo-inspect` serves a loopback-only, token-authenticated dashboard for runs, sagas, receipts, and live SSE events without exposing credentials to the browser.
 - **Distributed Backend:** Pass `--dsn postgres://...` (or `SEIGO_DSN`) to use PostgreSQL (`pgx/v5`) instead of local SQLite WAL.
 
 ### 2. Connect Any Remote Harness with Zero Local Secrets (`seigo connect`)
@@ -114,8 +115,13 @@ Seigo's kernel state machine is formally specified in TLA+ ([spec/SeigoKernel.tl
 | [RFC-004](docs/rfcs/RFC-004-ifc-and-airlock-taint-tracking.md) | Information Flow Control (IFC) & Airlock Taint Containment | Implemented (`v0.6.0`) — `internal/ifc/`, `internal/airlock/` |
 | [RFC-005](docs/rfcs/RFC-005-deterministic-simulation-testing.md) | Deterministic Simulation Testing (DST) of the Real Kernel | Implemented (`v0.6.0`) — `internal/dst/`, `internal/sim/dst_harness.go` (`--dst`) |
 | [RFC-006](docs/rfcs/RFC-006-seigo-effect-wire-protocol.md) | Seigo Effect Wire Protocol v1, Receipts & `seigo connect` | Implemented (`v0.6.0`) — `internal/protocol/`, `cmd/seigo/protocol_cmd.go` |
+| [RFC-007](docs/rfcs/RFC-007-zero-trust-mesh.md) | Multi-Machine Zero-Trust Mesh (mTLS, DPoP, Webhooks, Leader) | Implemented (`v0.7.0`) — `internal/server/mtls.go`, `internal/lease/dpop.go`, `internal/notify/`, `internal/store/leader.go` |
+| [RFC-008](docs/rfcs/RFC-008-verifiable-agent-memory.md) | Verifiable, Rollback-Safe Agent Memory | Implemented (`v0.7.0`) — `internal/memory/` (`/v1/memory/*`) |
+| [RFC-009](docs/rfcs/RFC-009-inference-aware-speculation.md) | Inference-Aware Execution & Safe Speculation | Implemented (`v0.7.0`) — `internal/speculate/` (`X-Seigo-Wait-Class`) |
+| [RFC-010](docs/rfcs/RFC-010-transactional-multi-agent-git.md) | Transactional Multi-Agent Git & Deploy/Object Probes | Implemented (`v0.7.0`) — `internal/gitfence/`, `internal/reconcile/git.go`, `internal/reconcile/deploy.go` |
+| [RFC-011](docs/rfcs/RFC-011-conformance-and-inspector.md) | Cross-Language Wire Conformance & Read-Only Inspector | Implemented (`v0.7.0`) — `protocol/vectors/v1/`, `sdk/python/`, `sdk/ts/`, `cmd/seigo-inspect/` |
 
-Native zero-dependency SDKs live in [sdk/python/](sdk/python/) and [sdk/ts/](sdk/ts/).
+Native zero-dependency SDKs and `seigo.conformance.v1` cross-language vector suites live in [sdk/python/](sdk/python/), [sdk/ts/](sdk/ts/), and [protocol/vectors/v1/](protocol/vectors/v1/).
 
 ---
 

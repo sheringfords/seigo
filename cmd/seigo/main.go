@@ -32,7 +32,7 @@ import (
 )
 
 // version is overridable at build time via -ldflags "-X main.version=..."
-var version = "0.7.0-dev"
+var version = "0.7.0"
 
 var (
 	globalStateDir   string

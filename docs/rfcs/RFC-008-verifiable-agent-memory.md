@@ -1,7 +1,6 @@
 # RFC-008: Verifiable, rollback-safe agent memory
 
-Status: implemented as an opt-in library in `internal/memory` for v0.8.
-Existing server, epoch tracker, and saga callers require explicit integration.
+Status: Implemented (v0.7.0)
 
 ## Problem and claim boundary
 

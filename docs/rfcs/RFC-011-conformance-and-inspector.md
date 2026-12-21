@@ -1,6 +1,6 @@
 # RFC-011: Wire conformance and standalone read-only inspector
 
-Status: implemented opt-in artifacts, v0.9 to v1.0
+Status: Implemented (v0.7.0)
 
 ## Scope and compatibility
 
