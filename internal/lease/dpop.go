@@ -167,6 +167,42 @@ func (c *dpopReplayCache) Consume(ctx context.Context, key string, expiresAt, no
 		c.entries[key] = expiresAt.UnixNano()
 		return nil
 	}
+	if rel, ok := c.backend.(store.RelationalStore); ok {
+		// Retain replay protection across upgrades from the legacy shared blob.
+		raw, exists, err := c.backend.GetKV(ctx, replayNamespace, "entries")
+		if err != nil {
+			return err
+		}
+		if exists {
+			var legacy replayEntries
+			if json.Unmarshal(raw, &legacy) != nil || legacy == nil {
+				return ErrDPoPInvalid
+			}
+			if legacy[key] > now.UnixNano() {
+				return ErrDPoPReplay
+			}
+		}
+		jtiHash := dpopHash([]byte(key))
+		nowUTC := now.UTC().Format(time.RFC3339Nano)
+		expUTC := expiresAt.UTC().Format(time.RFC3339Nano)
+		claimed, err := rel.ClaimDPoPJTI(ctx, jtiHash, expUTC, nowUTC)
+		if err != nil {
+			return err
+		}
+		if !claimed {
+			return ErrDPoPReplay
+		}
+		c.mu.Lock()
+		shouldPrune := !now.Before(c.nextPrune)
+		if shouldPrune {
+			c.nextPrune = now.Add(time.Minute)
+		}
+		c.mu.Unlock()
+		if shouldPrune {
+			_, _ = rel.PruneDPoPJTI(ctx, nowUTC)
+		}
+		return nil
+	}
 	// Retain replay protection across upgrades from the legacy shared blob.
 	raw, exists, err := c.backend.GetKV(ctx, replayNamespace, "entries")
 	if err != nil {

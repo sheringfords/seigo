@@ -54,9 +54,19 @@ func (s *Server) issuedDeviceToken(ctx context.Context, token string) (issuedDev
 	return issued, true
 }
 
+// handleHealthz is a minimal unauthenticated liveness endpoint for k8s,
+// systemd, and Docker probes even when mTLS and --require-dpop are enabled.
+// It deliberately exposes no state_dir, counters, or internal metadata.
+func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"status": "ok"})
+}
+
 // Authenticate once per request: helpers must not consume the same DPoP jti twice.
 // Proof targets use the configured public origin; forwarded headers are untrusted.
 func (s *Server) authenticateRequest(w http.ResponseWriter, r *http.Request) (*http.Request, bool) {
+	if r.URL.Path == "/healthz" {
+		return r, true
+	}
 	p, ok := s.authenticateIdentity(r)
 	if r.URL.Path != "/v1/webhooks/callback" && r.URL.Path != "/v1/devices/bind" {
 		token := strings.TrimSpace(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
@@ -186,13 +196,9 @@ func (s *Server) memoryAccess(r *http.Request) (memory.Access, bool) {
 	if s.epochs != nil {
 		epochValidator = func(_ context.Context, _ string, sessionID, branchID string, ep uint64) error {
 			if strings.TrimSpace(sessionID) == "" {
-				return nil
+				return epoch.ErrUnknownSession
 			}
-			err := s.epochs.ValidateCall(sessionID, ep, branchID, "")
-			if errors.Is(err, epoch.ErrUnknownSession) {
-				return nil
-			}
-			return err
+			return s.epochs.ValidateCall(sessionID, ep, branchID, "")
 		}
 	}
 	return memory.Access{Principal: p.Principal, CanWriteTrusted: p.Role == RoleOperator, CanRollback: p.Role == RoleOperator,
@@ -209,32 +215,22 @@ func (s *Server) notifyEvent(ctx context.Context, w http.ResponseWriter, id, kin
 		return
 	}
 	key := kind + ":" + id
-	raw, exists, err := s.store.GetKV(ctx, "server_notify_outbox", key)
-	var delivery notificationDelivery
-	if err == nil && exists {
-		err = json.Unmarshal(raw, &delivery)
-	} else if err == nil {
-		delivery.Event, err = s.notifyWebhook.Prepare(ctx, id, kind, kind, 15*time.Minute)
-		if err == nil {
-			err = s.store.UpdateKV(ctx, "server_notify_outbox", key, func(current []byte, exists bool) ([]byte, error) {
-				if exists {
-					if err := json.Unmarshal(current, &delivery); err != nil {
-						return nil, err
-					}
-				}
-				return json.Marshal(delivery)
-			})
-		}
-	}
+	event, err := s.notifyWebhook.Prepare(ctx, id, kind, kind, 15*time.Minute)
 	if err != nil {
 		w.Header().Set("X-Seigo-Notify-Status", "prepare_failed")
 		return
 	}
-	if err = s.deliverNotification(ctx, key, delivery); err != nil {
-		w.Header().Set("X-Seigo-Notify-Status", "delivery_unknown")
+	format := s.webhookFormat
+	if format == "" {
+		format = notify.Generic
+	}
+	// Enqueue durably into webhook_outbox without blocking the agent request path;
+	// the HA LeaderLoop drains due rows asynchronously with exponential backoff.
+	if err := notify.EnqueueOutbox(ctx, s.store, key, s.webhookURL, format, s.webhookChatID, event, s.now()); err != nil {
+		w.Header().Set("X-Seigo-Notify-Status", "prepare_failed")
 		return
 	}
-	w.Header().Set("X-Seigo-Notify-Status", "delivered")
+	w.Header().Set("X-Seigo-Notify-Status", "queued")
 }
 func (s *Server) deliverNotification(ctx context.Context, key string, delivery notificationDelivery) error {
 	if delivery.Delivered {
@@ -289,8 +285,13 @@ func (s *Server) handleWebhookCallback(w http.ResponseWriter, r *http.Request) {
 		}
 		run, err := s.store.GetRunByID(r.Context(), cb.EventID)
 		if err != nil {
-			authStatus = http.StatusNotFound
-			authErrMsg = "run not found"
+			if errors.Is(err, store.ErrNotFound) {
+				authStatus = http.StatusNotFound
+				authErrMsg = "run not found"
+			} else {
+				authStatus = http.StatusInternalServerError
+				authErrMsg = "storage error"
+			}
 			return errCallbackRejected
 		}
 		if run.Inputs["_seigo_submitter"] == cb.Approver {
@@ -322,7 +323,11 @@ func (s *Server) applyWebhookCallback(w http.ResponseWriter, r *http.Request, ca
 	}
 	run, err := s.store.GetRunByID(r.Context(), callback.EventID)
 	if err != nil {
-		writeJSON(w, http.StatusNotFound, map[string]any{"error": "run not found"})
+		if errors.Is(err, store.ErrNotFound) {
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": "run not found"})
+		} else {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "storage error"})
+		}
 		return
 	}
 	if run.Inputs["_seigo_submitter"] == callback.Approver {

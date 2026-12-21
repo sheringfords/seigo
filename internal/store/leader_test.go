@@ -2,7 +2,6 @@ package store
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"os"
 	"sync"
@@ -158,13 +157,9 @@ func TestLeaderLoopRenewsLongSweepAndCancels(t *testing.T) {
 	ticker := time.NewTicker(10 * time.Millisecond)
 	defer ticker.Stop()
 	for {
-		raw, exists, err := backend.GetKV(ctx, leaderNamespace, "loop")
+		current, exists, err := backend.GetLeaderLease(ctx, "loop")
 		if err != nil || !exists {
 			t.Fatalf("lease missing: %v", err)
-		}
-		var current Leadership
-		if err := json.Unmarshal(raw, &current); err != nil {
-			t.Fatal(err)
 		}
 		if current.ExpiresAt.After(token.ExpiresAt.Add(100 * time.Millisecond)) {
 			break
@@ -243,9 +238,10 @@ func TestLeaderPostgresSessionLockAndFailover(t *testing.T) {
 	if _, err := a.Renew(ctx); err != nil {
 		t.Fatalf("postgres renewal: %v", err)
 	}
-	// Simulate losing the physical session; PostgreSQL releases the advisory lock.
-	if err := a.conn.Close(ctx); err != nil {
-		t.Fatal(err)
+	// PgBouncer-safe mode does not hijack a session connection; verify a.conn is nil
+	// and that failover occurs cleanly once the 150ms TTL elapses without renewal.
+	if a.conn != nil {
+		t.Fatal("expected PgBouncer-safe relational leader lease without hijacked session conn")
 	}
 	var next Leadership
 	timer := time.NewTicker(20 * time.Millisecond)

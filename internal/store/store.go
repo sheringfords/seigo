@@ -184,6 +184,10 @@ CREATE INDEX IF NOT EXISTS idx_events_run_seq ON events(run_id, seq ASC);
 				);`,
 			},
 		},
+		{
+			version: 5,
+			stmts:   RelationalMigrationsSQL(),
+		},
 	}
 	for _, m := range migrations {
 		var exists int
