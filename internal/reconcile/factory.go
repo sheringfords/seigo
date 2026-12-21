@@ -21,7 +21,19 @@ func FromConfig(rc *config.ReconcileConfig) (Driver, error) {
 	if err != nil || d == nil {
 		return d, err
 	}
-	return RestrictInputs(d, rc.ProbeInputs), nil
+	primary := RestrictInputs(d, rc.ProbeInputs)
+	if len(rc.Witnesses) == 0 {
+		return primary, nil
+	}
+	all := []Driver{primary}
+	for i := range rc.Witnesses {
+		wd, err := FromConfig(&rc.Witnesses[i])
+		if err != nil {
+			return nil, fmt.Errorf("reconcile witness %d: %w", i, err)
+		}
+		all = append(all, wd)
+	}
+	return Witnesses(all...), nil
 }
 
 func fromConfig(rc *config.ReconcileConfig) (Driver, error) {

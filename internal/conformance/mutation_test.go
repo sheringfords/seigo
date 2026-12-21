@@ -181,6 +181,20 @@ var mutants = []mutant{
 		new:  "if true {",
 		pkg:  "./internal/server", run: "^TestOperatorRBAC_TenantScopedByDefaultGlobalByOptIn$",
 	},
+	{
+		name: "witness conflict not escalated", invariant: "I4 (no blind replay)",
+		file: "internal/reconcile/witnesses.go",
+		old:  "case len(committed) > 0 && len(absent) > 0:",
+		new:  "case false:",
+		pkg:  "./internal/server", run: "^TestWitnessConflict_ProbeKeepsRunUncertain$",
+	},
+	{
+		name: "absence confirmed by a single witness", invariant: "I4 (no blind replay)",
+		file: "internal/reconcile/witnesses.go",
+		old:  "case len(absent) == len(results):",
+		new:  "case len(absent) > 0 && len(committed) == 0:",
+		pkg:  "./internal/reconcile", run: "^TestWitnesses_ConflictEscalatesAndAbsenceNeedsUnanimity$",
+	},
 }
 
 func repoRoot(t *testing.T) string {
