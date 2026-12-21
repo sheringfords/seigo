@@ -277,7 +277,7 @@ func (s *Server) enforceIFCSinkGuard(
 			Principal: pName,
 			Attested:  principal.Enforced,
 			SessionID: sessID,
-			RunID:     newRunID(),
+			RunID:     s.newRunID(),
 			ToolName:  targetName + ":" + opPath,
 		},
 		AgentID: pName,
