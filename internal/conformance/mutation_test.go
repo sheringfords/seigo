@@ -194,6 +194,62 @@ var mutants = []mutant{
 		old:  "case len(absent) == len(results):",
 		new:  "case len(absent) > 0 && len(committed) == 0:",
 		pkg:  "./internal/reconcile", run: "^TestWitnesses_ConflictEscalatesAndAbsenceNeedsUnanimity$",
+	}, // v0.8 Phase B.
+	{
+		name: "policy revision drift ignored", invariant: "I9 (semantic snapshot)",
+		file: "internal/server/semantic.go",
+		old:  "if cur.PolicyRev != pinned.PolicyRev {",
+		new:  "if false {",
+		pkg:  "./internal/server", run: "^TestPhaseBPolicyDriftRefusesApproval$",
+	},
+	{
+		name: "tool schema drift ignored (phantom tool)", invariant: "I9 (semantic snapshot)",
+		file: "internal/server/semantic.go",
+		old:  "if cur.ToolSchemaHash != pinned.ToolSchemaHash {",
+		new:  "if false {",
+		pkg:  "./internal/server", run: "^TestPhaseBToolSchemaDriftAndPhantomTool$",
+	},
+	{
+		name: "dispatch gate skips the snapshot check", invariant: "I9 (semantic snapshot)",
+		file: "internal/server/epoch_gate.go",
+		old:  "if err := s.checkSnapshot(ctx, run); err != nil {",
+		new:  "if err := s.checkSnapshot(ctx, run); false && err != nil {",
+		pkg:  "./internal/server", run: "^TestPhaseBPolicyDriftRefusesResumeAtDispatchGate$",
+	},
+	{
+		name: "rollback does not abandon the epoch", invariant: "I8 (T12 epoch abandonment)",
+		file: "internal/server/epoch_gate.go",
+		old:  "_, err = c.Abandon(ctx, actor, session, oldActive, successor, checkpoint, reason)",
+		new:  "_, err = c.Ledger(ctx, session)",
+		pkg:  "./internal/server", run: "^TestPhaseBRollbackAbandonsAwaitingRun$",
+	},
+	{
+		name: "egress gate admits an abandoned intent", invariant: "I8 (T12 epoch abandonment)",
+		file: "internal/server/epoch_gate.go",
+		old:  "\tcase err == nil:\n",
+		new:  "\tcase err == nil, errors.Is(err, epoch.ErrEpochAbandoned):\n",
+		pkg:  "./internal/server", run: "^TestPhaseBAbandonedIntentRefusedAtEgressGate$",
+	},
+	{
+		name: "resource frontier not claimed before dispatch", invariant: "I10 (resource frontier)",
+		file: "internal/server/epoch_gate.go",
+		old:  "\treturn s.frontierGate(ctx, run)\n",
+		new:  "\treturn nil\n",
+		pkg:  "./internal/server", run: "^TestPhaseBStaleResourceFrontierRefused$",
+	},
+	{
+		name: "frontier upsert accepts an older epoch", invariant: "I10 (resource frontier)",
+		file: "internal/store/v8.go",
+		old:  "WHERE resource_frontiers.epoch <= excluded.epoch`",
+		new:  "WHERE 1 = 1`",
+		pkg:  "./internal/store", run: "^TestV8SQLiteUpgradePreservesLegacyRowsAndFrontiers$",
+	},
+	{
+		name: "abandoned-epoch memory stays readable", invariant: "I8 (T12 epoch abandonment)",
+		file: "internal/server/wiring.go",
+		old:  "return !st.SupersededEpoch[e.Epoch]",
+		new:  "return st != nil",
+		pkg:  "./internal/server", run: "^TestPhaseBAbandonedEpochMemoryExcluded$",
 	},
 }
 

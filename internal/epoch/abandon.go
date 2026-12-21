@@ -289,3 +289,34 @@ func (c *Coordinator) Abandon(ctx context.Context, actor, session string, abando
 	})
 	return rec, err
 }
+
+// EnsureCurrent creates the session ledger at epoch when the session has
+// none yet (sessions started before the coordinator was wired). An existing
+// ledger is left unchanged.
+func (c *Coordinator) EnsureCurrent(ctx context.Context, session string, epoch uint64) error {
+	if epoch == 0 {
+		return ErrNotCurrentEpoch
+	}
+	return c.mutate(ctx, session, func(l *SessionLedger) error {
+		if l.Current == 0 {
+			l.Current = epoch
+		}
+		return nil
+	})
+}
+
+// Advance moves the current epoch from `from` to `to` without abandoning
+// `from`: its admitted intents remain valid. It is the ledger side of a
+// checkpoint advance.
+func (c *Coordinator) Advance(ctx context.Context, session string, from, to uint64) error {
+	return c.mutate(ctx, session, func(l *SessionLedger) error {
+		if l.Current == 0 {
+			l.Current = from
+		}
+		if l.Current != from || to <= from {
+			return ErrNotCurrentEpoch
+		}
+		l.Current = to
+		return nil
+	})
+}

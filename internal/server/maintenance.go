@@ -29,13 +29,16 @@ type checkpointState struct {
 	RolledBack      map[string]bool `json:"rolled_back_br"`
 }
 
+// errUnknownCheckpointSession: the session was never started.
+var errUnknownCheckpointSession = errors.New("unknown checkpoint session")
+
 func (s *Server) checkpoint(ctx context.Context, session string) (checkpointState, error) {
 	raw, exists, err := s.store.GetKV(ctx, "checkpoint_epochs", session)
 	if err != nil {
 		return checkpointState{}, err
 	}
 	if !exists {
-		return checkpointState{}, errors.New("unknown checkpoint session")
+		return checkpointState{}, errUnknownCheckpointSession
 	}
 	var st checkpointState
 	err = json.Unmarshal(raw, &st)
@@ -157,6 +160,9 @@ func (s *Server) Sweep(ctx context.Context, leadership store.Leadership) error {
 		return err
 	}
 	if err := s.recoverSagaMemory(sweepCtx); err != nil {
+		return err
+	}
+	if err := s.recoverEpochAbandonments(sweepCtx); err != nil {
 		return err
 	}
 	runs, err := s.store.ListRuns(sweepCtx, int(^uint(0)>>1))

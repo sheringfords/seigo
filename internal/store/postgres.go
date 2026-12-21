@@ -120,6 +120,7 @@ func OpenPostgres(ctx context.Context, dsn string) (*PostgresStore, error) {
 		{version: 5, stmts: RelationalMigrationsSQL()},
 		{version: 6, stmts: Stage2PostgresMigrationsSQL()},
 		{version: 7, stmts: []string{`ALTER TABLE memory_entries ADD COLUMN IF NOT EXISTS meta_json TEXT NOT NULL DEFAULT ''`}},
+		{version: 8, stmts: V8PostgresMigrationsSQL()},
 	}
 	for _, m := range pgMigrations {
 		for _, stmt := range m.stmts {
@@ -157,12 +158,12 @@ INSERT INTO runs (
 	id, tenant_id, principal_id, action_name, idempotency_key, input_json, input_hash, state, dispatch_pid,
 	command_rendered, exit_code, target_output, verify_output, error_summary,
 	reconciliation_disposition, reconciliation_reason, reconciliation_actor, reconciled_at,
-	retry_count, created_at, updated_at
-) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)`,
+	retry_count, created_at, updated_at, semantic_snapshot
+) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22)`,
 		r.ID, tenantID, r.PrincipalID, r.ActionName, r.IdempotencyKey, string(inputJSON), r.InputHash, r.State, r.DispatchPID,
 		r.CommandRendered, r.ExitCode, r.TargetOutput, r.VerifyOutput, r.ErrorSummary,
 		r.ReconciliationDisposition, r.ReconciliationReason, r.ReconciliationActor, r.ReconciledAt,
-		r.RetryCount, r.CreatedAt, r.UpdatedAt,
+		r.RetryCount, r.CreatedAt, r.UpdatedAt, r.SemanticSnapshot,
 	)
 	return err
 }
@@ -182,13 +183,13 @@ INSERT INTO runs (
 	id, tenant_id, principal_id, action_name, idempotency_key, input_json, input_hash, state, dispatch_pid,
 	command_rendered, exit_code, target_output, verify_output, error_summary,
 	reconciliation_disposition, reconciliation_reason, reconciliation_actor, reconciled_at,
-	retry_count, created_at, updated_at
-) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)
+	retry_count, created_at, updated_at, semantic_snapshot
+) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22)
 ON CONFLICT (idempotency_key) DO NOTHING`,
 		r.ID, tenantID, r.PrincipalID, r.ActionName, r.IdempotencyKey, string(inputJSON), r.InputHash, r.State, r.DispatchPID,
 		r.CommandRendered, r.ExitCode, r.TargetOutput, r.VerifyOutput, r.ErrorSummary,
 		r.ReconciliationDisposition, r.ReconciliationReason, r.ReconciliationActor, r.ReconciledAt,
-		r.RetryCount, r.CreatedAt, r.UpdatedAt,
+		r.RetryCount, r.CreatedAt, r.UpdatedAt, r.SemanticSnapshot,
 	)
 	if err != nil {
 		return RunRecord{}, false, err
@@ -226,13 +227,13 @@ INSERT INTO runs (
 	id, tenant_id, principal_id, action_name, idempotency_key, input_json, input_hash, state, dispatch_pid,
 	command_rendered, exit_code, target_output, verify_output, error_summary,
 	reconciliation_disposition, reconciliation_reason, reconciliation_actor, reconciled_at,
-	retry_count, created_at, updated_at
-) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)
+	retry_count, created_at, updated_at, semantic_snapshot
+) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22)
 ON CONFLICT (idempotency_key) DO NOTHING`,
 		r.ID, r.TenantID, r.PrincipalID, r.ActionName, r.IdempotencyKey, string(inputJSON), r.InputHash, r.State, r.DispatchPID,
 		r.CommandRendered, r.ExitCode, r.TargetOutput, r.VerifyOutput, r.ErrorSummary,
 		r.ReconciliationDisposition, r.ReconciliationReason, r.ReconciliationActor, r.ReconciledAt,
-		r.RetryCount, r.CreatedAt, r.UpdatedAt,
+		r.RetryCount, r.CreatedAt, r.UpdatedAt, r.SemanticSnapshot,
 	)
 	if err != nil {
 		return RunRecord{}, false, err
@@ -489,7 +490,7 @@ SELECT id, action_name, idempotency_key, input_json, input_hash, state, dispatch
        dispatch_owner, dispatch_generation, lease_expires_at,
        command_rendered, exit_code, target_output, verify_output, error_summary,
        reconciliation_disposition, reconciliation_reason, reconciliation_actor, reconciled_at,
-       retry_count, created_at, updated_at, tenant_id, principal_id
+       retry_count, created_at, updated_at, tenant_id, principal_id, semantic_snapshot
 FROM runs`
 
 func scanPGRun(row pgx.Row) (*RunRecord, error) {
@@ -501,7 +502,7 @@ func scanPGRun(row pgx.Row) (*RunRecord, error) {
 		&r.DispatchOwner, &r.DispatchGeneration, &r.LeaseExpiresAt,
 		&r.CommandRendered, &exitCode, &r.TargetOutput, &r.VerifyOutput, &r.ErrorSummary,
 		&r.ReconciliationDisposition, &r.ReconciliationReason, &r.ReconciliationActor, &r.ReconciledAt,
-		&r.RetryCount, &r.CreatedAt, &r.UpdatedAt, &r.TenantID, &r.PrincipalID,
+		&r.RetryCount, &r.CreatedAt, &r.UpdatedAt, &r.TenantID, &r.PrincipalID, &r.SemanticSnapshot,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
