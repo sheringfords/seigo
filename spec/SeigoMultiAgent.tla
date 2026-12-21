@@ -26,17 +26,41 @@
 (* (TestMultiAgentModelExhaustive), which also removes each gate condition *)
 (* in turn and requires the matching invariant to fail.                    *)
 (***************************************************************************)
+(*                                                                         *)
+(* v0.8 Phase C3 (trace validation) generalized three actions so that     *)
+(* runtime traces of the real server project onto this module:            *)
+(*   - ToolRuns: only Runs that call the MCP tool pin a contract; REST    *)
+(*     Runs are not affected by a tool redefinition;                       *)
+(*   - Rollback(from) abandons every epoch from..epoch (the old Abandon is *)
+(*     Rollback(epoch));                                                   *)
+(*   - TargetFail(r): the target rejects a dispatched effect; nothing is   *)
+(*     applied and the fence is released;                                  *)
+(*   - RefuseRetain(r): a refusal that leaves the run admitted (the server *)
+(*     answers 409 and the run stays AWAITING_APPROVAL);                   *)
+(*   - policy / Repolicy: the semantic snapshot also pins the target     *)
+(*     policy revision, for every run (internal/server/semantic.go);       *)
+(*   - StrictEpochGuard: the v0.6 guard kernel's epoch check at dispatch   *)
+(*     (only the session's current epoch may dispatch).  The model check   *)
+(*     runs with FALSE so the v0.8 gates are shown sufficient on their     *)
+(*     own; runtime traces are checked with TRUE, the deployed behaviour.  *)
+(* internal/conformance replays exported traces against these actions and *)
+(* scripts/check_tlc.sh replays them under TLC (MultiAgentTrace.tla).     *)
 EXTENDS Naturals
 
-CONSTANTS Runs, MaxEpoch, MaxContract
+CONSTANTS Runs, ToolRuns, MaxEpoch, MaxContract, MaxPolicy, StrictEpochGuard
+
+ASSUME ToolRuns \subseteq Runs
+ASSUME StrictEpochGuard \in BOOLEAN
 
 VARIABLES
     epoch,        \* the session's current epoch
     abandoned,    \* epochs abandoned by a rollback
     contract,     \* the tool's current contract (0 = tool absent)
+    policy,       \* the target's current policy revision
     phase,        \* Run -> "idle" | "admitted" | "inflight" | "applied" | "refused"
     runEpoch,     \* Run -> epoch it was planned in (0 = not admitted)
     runContract,  \* Run -> contract pinned at admission
+    runPolicy,    \* Run -> policy revision pinned at admission
     frontier,     \* newest epoch claimed on the resource
     fenceHolder,  \* the Run holding the resource fence, or "none"
     applied,      \* Run -> number of times the target applied its effect
@@ -44,7 +68,7 @@ VARIABLES
     \* ghost flags set when an anomaly happens
     staleGen, phantom, cascade, reordered
 
-vars == <<epoch, abandoned, contract, phase, runEpoch, runContract, frontier,
+vars == <<epoch, abandoned, contract, policy, phase, runEpoch, runContract, runPolicy, frontier,
           fenceHolder, applied, lastEpoch, staleGen, phantom, cascade, reordered>>
 
 Phases == {"idle", "admitted", "inflight", "applied", "refused"}
@@ -53,6 +77,8 @@ TypeOK ==
     /\ epoch \in 1..MaxEpoch
     /\ abandoned \subseteq 1..MaxEpoch
     /\ contract \in 0..MaxContract
+    /\ policy \in 0..MaxPolicy
+    /\ runPolicy \in [Runs -> 0..MaxPolicy]
     /\ phase \in [Runs -> Phases]
     /\ runEpoch \in [Runs -> 0..MaxEpoch]
     /\ runContract \in [Runs -> 0..MaxContract]
@@ -67,6 +93,8 @@ Init ==
     /\ epoch = 1
     /\ abandoned = {}
     /\ contract = 1
+    /\ policy = 0
+    /\ runPolicy = [r \in Runs |-> 0]
     /\ phase = [r \in Runs |-> "idle"]
     /\ runEpoch = [r \in Runs |-> 0]
     /\ runContract = [r \in Runs |-> 0]
@@ -83,43 +111,53 @@ Admit(r) ==
     /\ phase' = [phase EXCEPT ![r] = "admitted"]
     /\ runEpoch' = [runEpoch EXCEPT ![r] = epoch]
     /\ runContract' = [runContract EXCEPT ![r] = contract]
-    /\ UNCHANGED <<epoch, abandoned, contract, frontier, fenceHolder, applied,
+    /\ runPolicy' = [runPolicy EXCEPT ![r] = policy]
+    /\ UNCHANGED <<epoch, abandoned, contract, policy, frontier, fenceHolder, applied,
                    lastEpoch, staleGen, phantom, cascade, reordered>>
 
 Advance ==
     /\ epoch < MaxEpoch
     /\ epoch' = epoch + 1
-    /\ UNCHANGED <<abandoned, contract, phase, runEpoch, runContract, frontier,
+    /\ UNCHANGED <<abandoned, contract, policy, phase, runEpoch, runContract, runPolicy, frontier,
                    fenceHolder, applied, lastEpoch, staleGen, phantom, cascade, reordered>>
 
-\* Rollback: the current epoch is abandoned and a successor begins.  Runs
-\* still waiting in the abandoned epoch are failed by a separate step
+\* Rollback: epochs from..epoch are abandoned and a successor begins.  Runs
+\* still waiting in an abandoned epoch are failed by a separate step
 \* (FailCancelled: the rollback handler, or the maintenance sweep after a
 \* crash), so the gate must refuse them in between.
-Abandon ==
+Rollback(from) ==
     /\ epoch < MaxEpoch
-    /\ abandoned' = abandoned \cup {epoch}
+    /\ from \in 1..epoch
+    /\ abandoned' = abandoned \cup from..epoch
     /\ epoch' = epoch + 1
-    /\ UNCHANGED <<contract, phase, runEpoch, runContract, frontier, fenceHolder,
+    /\ UNCHANGED <<contract, policy, phase, runEpoch, runContract, runPolicy, frontier, fenceHolder,
                    applied, lastEpoch, staleGen, phantom, cascade, reordered>>
 
 FailCancelled(r) ==
     /\ phase[r] = "admitted"
     /\ runEpoch[r] \in abandoned
     /\ phase' = [phase EXCEPT ![r] = "refused"]
-    /\ UNCHANGED <<epoch, abandoned, contract, runEpoch, runContract, frontier,
+    /\ UNCHANGED <<epoch, abandoned, contract, policy, runEpoch, runContract, runPolicy, frontier,
                    fenceHolder, applied, lastEpoch, staleGen, phantom, cascade, reordered>>
 
 \* The downstream tool is redefined or removed (and re-listed through Seigo).
 Redefine ==
     /\ \E c \in 0..MaxContract \ {contract} : contract' = c
-    /\ UNCHANGED <<epoch, abandoned, phase, runEpoch, runContract, frontier,
+    /\ UNCHANGED <<epoch, abandoned, policy, phase, runEpoch, runContract, runPolicy, frontier,
+                   fenceHolder, applied, lastEpoch, staleGen, phantom, cascade, reordered>>
+
+\* The target policy changes (a new revision, or back to an earlier one).
+Repolicy ==
+    /\ \E p \in 0..MaxPolicy \ {policy} : policy' = p
+    /\ UNCHANGED <<epoch, abandoned, contract, phase, runEpoch, runContract, runPolicy, frontier,
                    fenceHolder, applied, lastEpoch, staleGen, phantom, cascade, reordered>>
 
 GateOK(r) ==
-    /\ runContract[r] = contract          \* semantic snapshot
+    /\ r \in ToolRuns => runContract[r] = contract   \* semantic snapshot: tool
+    /\ runPolicy[r] = policy                         \* semantic snapshot: policy
     /\ runEpoch[r] \notin abandoned       \* egress admission
     /\ runEpoch[r] >= frontier            \* resource frontier
+    /\ StrictEpochGuard => runEpoch[r] = epoch   \* v0.6 guard kernel
 
 \* Under the resource fence, the pre-dispatch gate admits Run r to egress:
 \* the frontier is claimed and the bytes leave.  Ghost flags record what an
@@ -131,9 +169,9 @@ Dispatch(r) ==
     /\ phase' = [phase EXCEPT ![r] = "inflight"]
     /\ fenceHolder' = r
     /\ frontier' = runEpoch[r]
-    /\ phantom' = (phantom \/ runContract[r] # contract)
+    /\ phantom' = (phantom \/ (r \in ToolRuns /\ runContract[r] # contract) \/ runPolicy[r] # policy)
     /\ cascade' = (cascade \/ runEpoch[r] \in abandoned)
-    /\ UNCHANGED <<epoch, abandoned, contract, runEpoch, runContract, applied,
+    /\ UNCHANGED <<epoch, abandoned, contract, policy, runEpoch, runContract, runPolicy, applied,
                    lastEpoch, staleGen, reordered>>
 
 \* The gate refuses: the run fails closed, nothing is sent.
@@ -142,8 +180,16 @@ Refuse(r) ==
     /\ fenceHolder = "none"
     /\ ~GateOK(r)
     /\ phase' = [phase EXCEPT ![r] = "refused"]
-    /\ UNCHANGED <<epoch, abandoned, contract, runEpoch, runContract, frontier,
+    /\ UNCHANGED <<epoch, abandoned, contract, policy, runEpoch, runContract, runPolicy, frontier,
                    fenceHolder, applied, lastEpoch, staleGen, phantom, cascade, reordered>>
+
+\* The gate refuses but the run stays admitted (a later dispatch is possible
+\* once the gate holds again, e.g. the tool returns to the pinned contract).
+RefuseRetain(r) ==
+    /\ phase[r] = "admitted"
+    /\ fenceHolder = "none"
+    /\ ~GateOK(r)
+    /\ UNCHANGED vars
 
 \* The target applies the in-flight effect; the fence is released.
 Apply(r) ==
@@ -155,8 +201,18 @@ Apply(r) ==
     /\ reordered' = (reordered \/ runEpoch[r] < lastEpoch)
     /\ lastEpoch' = runEpoch[r]
     /\ fenceHolder' = "none"
-    /\ UNCHANGED <<epoch, abandoned, contract, runEpoch, runContract, frontier,
+    /\ UNCHANGED <<epoch, abandoned, contract, policy, runEpoch, runContract, runPolicy, frontier,
                    phantom, cascade>>
+
+\* The target rejects the in-flight effect (for example an unknown tool):
+\* nothing is applied, the run fails and the fence is released.
+TargetFail(r) ==
+    /\ phase[r] = "inflight"
+    /\ fenceHolder = r
+    /\ phase' = [phase EXCEPT ![r] = "refused"]
+    /\ fenceHolder' = "none"
+    /\ UNCHANGED <<epoch, abandoned, contract, policy, runEpoch, runContract, runPolicy, frontier,
+                   applied, lastEpoch, staleGen, phantom, cascade, reordered>>
 
 \* Stale generation: a zombie worker holding a superseded lease cannot resend
 \* Run r, because the lease CAS (SeigoKernel: ClaimLease) claims only from
@@ -168,8 +224,9 @@ Done ==
     /\ UNCHANGED vars
 
 Next ==
-    \/ \E r \in Runs : Admit(r) \/ Dispatch(r) \/ Refuse(r) \/ Apply(r) \/ FailCancelled(r)
-    \/ Advance \/ Abandon \/ Redefine
+    \/ \E r \in Runs : Admit(r) \/ Dispatch(r) \/ Refuse(r) \/ RefuseRetain(r) \/ Apply(r) \/ TargetFail(r) \/ FailCancelled(r)
+    \/ \E f \in 1..MaxEpoch : Rollback(f)
+    \/ Advance \/ Redefine \/ Repolicy
     \/ Done
 
 Spec == Init /\ [][Next]_vars

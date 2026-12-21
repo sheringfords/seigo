@@ -73,7 +73,10 @@ type MultiAgentReport struct {
 	Anomalies   map[string]int
 	PolicyDrift int
 	Details     []string
-	trace       []string
+	// Actions is the run projected onto SeigoMultiAgent.tla actions
+	// (v0.8 C3 trace validation).
+	Actions []MAAction
+	trace   []string
 }
 
 // AnomalyFree reports whether no anomaly of any class was observed.
@@ -252,6 +255,41 @@ func RunMultiAgentDST(ctx context.Context, opts MultiAgentOptions) (*MultiAgentR
 	listTools()
 
 	var sent []maOp
+	policyIDs := map[string]int{"": 0}
+	policyIndex := func(text string) int { // caller holds mu
+		if id, ok := policyIDs[text]; ok {
+			return id
+		}
+		policyIDs[text] = len(policyIDs)
+		return policyIDs[text]
+	}
+	resOf := map[string]string{}      // op -> resource
+	specAdmitted := map[string]bool{} // op is "admitted" in the spec
+	runAct := func(act, op string) {
+		mu.Lock()
+		rep.Actions = append(rep.Actions, MAAction{Act: act, Run: op, Resource: resOf[op]})
+		mu.Unlock()
+		if act != "Dispatch" {
+			delete(specAdmitted, op)
+		}
+	}
+	appliedCount := func(op string) int {
+		mu.Lock()
+		defer mu.Unlock()
+		n := 0
+		for _, e := range hist {
+			if e.Kind == linearize.EvApply && e.Run == op {
+				n++
+			}
+		}
+		return n
+	}
+	runState := func(runID string) string {
+		if r, err := st.GetRunByID(ctx, runID); err == nil && r != nil {
+			return r.State
+		}
+		return ""
+	}
 	awaiting := map[string]bool{}
 	runOf := map[string]string{} // op -> run ID
 	findRun := func(op string) string {
@@ -299,7 +337,13 @@ func RunMultiAgentDST(ctx context.Context, opts MultiAgentOptions) (*MultiAgentR
 				}
 				hist = append(hist, ev)
 				admittedPolicy[o.op] = o.policy
+				act := MAAction{Act: "Admit", Run: o.op, Resource: o.resource, Tool: o.isMCP, Epoch: o.epoch, Policy: policyIndex(o.policy)}
+				if o.isMCP {
+					act.Contract = toolVersion
+				}
+				rep.Actions = append(rep.Actions, act)
 				mu.Unlock()
+				resOf[o.op], specAdmitted[o.op] = o.resource, true
 				awaiting[o.op] = true
 				sent = append(sent, o)
 				findRun(o.op)
@@ -319,22 +363,46 @@ func RunMultiAgentDST(ctx context.Context, opts MultiAgentOptions) (*MultiAgentR
 			if runID == "" {
 				continue
 			}
+			wasAwaiting := runState(runID) == store.StateAwaitingApproval
+			before := appliedCount(op)
 			status, m := do(http.MethodPost, "/v1/runs/"+runID+"/approval-token", "tok-approver", "", nil)
 			if status != http.StatusOK {
 				refusal(status, m)
-				continue
+			} else {
+				tok, _ := json.Marshal(map[string]any{"approval_token": m["approval_token"]})
+				status, m = do(http.MethodPost, "/v1/runs/"+runID+"/approve", "tok-approver", string(tok), nil)
+				refusal(status, m)
+				if status == http.StatusOK {
+					rep.Approvals++
+				}
 			}
-			tok, _ := json.Marshal(map[string]any{"approval_token": m["approval_token"]})
-			status, m = do(http.MethodPost, "/v1/runs/"+runID+"/approve", "tok-approver", string(tok), nil)
-			refusal(status, m)
-			if status == http.StatusOK {
-				rep.Approvals++
+			if wasAwaiting && specAdmitted[op] {
+				switch {
+				case status == http.StatusOK && appliedCount(op) > before:
+					runAct("Dispatch", op)
+					runAct("Apply", op)
+				case status == http.StatusOK:
+					runAct("Dispatch", op)
+					runAct("TargetFail", op)
+				case runState(runID) == store.StateFailed:
+					runAct("Refuse", op)
+				case runState(runID) == store.StateAwaitingApproval:
+					if os.Getenv("SEIGO_MA_DEBUG") != "" {
+						fmt.Fprintf(os.Stderr, "retain %s status=%d %v %v\n", op, status, m["type"], m["error"])
+					}
+					mu.Lock()
+					rep.Actions = append(rep.Actions, MAAction{Act: "RefuseRetain", Run: op, Resource: resOf[op]})
+					mu.Unlock()
+				}
 			}
 		case k < 72: // advance
 			if st, _ := do(http.MethodPost, "/v1/epochs/advance", "tok-op", `{"session_id":"`+session+`"}`, nil); st == http.StatusOK {
 				maxEpoch++
 				epochNow = maxEpoch
 				rep.Advances++
+				mu.Lock()
+				rep.Actions = append(rep.Actions, MAAction{Act: "Advance"})
+				mu.Unlock()
 			}
 		case k < 79: // rollback
 			to := uint64(1 + rng.Intn(int(maxEpoch)))
@@ -350,10 +418,21 @@ func RunMultiAgentDST(ctx context.Context, opts MultiAgentOptions) (*MultiAgentR
 				for e := from; e <= maxEpoch; e++ {
 					hist = append(hist, linearize.AnomalyEvent{Kind: linearize.EvAbandon, Session: session, Epoch: e})
 				}
+				rep.Actions = append(rep.Actions, MAAction{Act: "Rollback", From: from})
 				mu.Unlock()
 				maxEpoch++
 				epochNow, branch = maxEpoch, nb
 				rep.Rollbacks++
+				pending := make([]string, 0, len(specAdmitted))
+				for op := range specAdmitted {
+					pending = append(pending, op)
+				}
+				sort.Strings(pending)
+				for _, op := range pending {
+					if id := runOf[op]; id != "" && runState(id) == store.StateFailed {
+						runAct("FailCancelled", op)
+					}
+				}
 			}
 		case k < 86: // the tool is redefined or removed, and re-listed
 			mu.Lock()
@@ -366,6 +445,7 @@ func RunMultiAgentDST(ctx context.Context, opts MultiAgentOptions) (*MultiAgentR
 				toolVersion = 1 + (toolVersion+rng.Intn(2))%3
 			}
 			hist = append(hist, linearize.AnomalyEvent{Kind: linearize.EvContract, Tool: "write", Contract: contract(toolVersion)})
+			rep.Actions = append(rep.Actions, MAAction{Act: "Redefine", Contract: toolVersion})
 			mu.Unlock()
 			listTools()
 			rep.Redefines++
@@ -387,6 +467,9 @@ func RunMultiAgentDST(ctx context.Context, opts MultiAgentOptions) (*MultiAgentR
 				policyText = ""
 				mu.Unlock()
 			}
+			mu.Lock()
+			rep.Actions = append(rep.Actions, MAAction{Act: "Repolicy", Policy: policyIndex(policyText)})
+			mu.Unlock()
 			cfg.Targets["inv"] = tc
 			tc = cfg.Targets["svc"]
 			tc.Policy = cfg.Targets["inv"].Policy

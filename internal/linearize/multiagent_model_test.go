@@ -1,7 +1,8 @@
 package linearize
 
 // Explicit-state, breadth-first exploration of the bounded model in
-// spec/SeigoMultiAgent.cfg (Runs = 3, MaxEpoch = 3, MaxContract = 2).
+// spec/SeigoMultiAgent.cfg (Runs = 3 of which ToolRuns = 2, MaxEpoch = 3,
+// MaxContract = 1, MaxPolicy = 1, StrictEpochGuard = FALSE).
 // Every action mirrors the TLA+ action of the same name. The four anomaly
 // invariants are checked in every reachable state, and each gate condition
 // is removed in turn (negative controls): the matching invariant must then
@@ -11,12 +12,30 @@ package linearize
 // not the Go implementation (see the server Phase B tests, the real-store
 // histories in anomalies_test.go and the internal/sim multi-agent DST).
 
-import "testing"
+import (
+	"os"
+	"testing"
+)
+
+// maBound is the run bound of one exploration: runs 0..runs-1 exist and
+// runs 0..toolRuns-1 call the MCP tool.
+type maBound struct{ runs, toolRuns int }
+
+// The default bound (2 runs: one tool run, one REST run) reaches every
+// negative control; SEIGO_MODEL_FULL=1 explores the spec/SeigoMultiAgent.cfg
+// bound (3 runs, 2 tool runs), about 2.1M states (minutes).
+func maDefaultBound() maBound {
+	if os.Getenv("SEIGO_MODEL_FULL") == "1" {
+		return maBound{3, 2}
+	}
+	return maBound{2, 1}
+}
 
 const (
 	maRuns        = 3
 	maMaxEpoch    = 3
-	maMaxContract = 2
+	maMaxContract = 1
+	maMaxPolicy   = 1
 	noFence       = -1
 )
 
@@ -32,6 +51,8 @@ type maState struct {
 	epoch       int
 	abandoned   [maMaxEpoch + 1]bool
 	contract    int
+	policy      int
+	runPolicy   [maRuns]int
 	phase       [maRuns]int
 	runEpoch    [maRuns]int
 	runContract [maRuns]int
@@ -47,21 +68,22 @@ type maState struct {
 
 type maGates struct {
 	snapshot, egress, frontier, phaseDiscipline bool
+	b                                           maBound
 }
 
 func (g maGates) ok(s maState, r int) bool {
-	return (!g.snapshot || s.runContract[r] == s.contract) &&
+	return (!g.snapshot || ((r >= g.b.toolRuns || s.runContract[r] == s.contract) && s.runPolicy[r] == s.policy)) &&
 		(!g.egress || !s.abandoned[s.runEpoch[r]]) &&
 		(!g.frontier || s.runEpoch[r] >= s.frontier)
 }
 
 func maNext(s maState, g maGates) []maState {
 	var out []maState
-	for r := 0; r < maRuns; r++ {
+	for r := 0; r < g.b.runs; r++ {
 		// Admit(r)
 		if s.phase[r] == phIdle && !s.abandoned[s.epoch] {
 			n := s
-			n.phase[r], n.runEpoch[r], n.runContract[r] = phAdmitted, s.epoch, s.contract
+			n.phase[r], n.runEpoch[r], n.runContract[r], n.runPolicy[r] = phAdmitted, s.epoch, s.contract, s.policy
 			out = append(out, n)
 		}
 		// Dispatch(r). Without phase discipline a zombie may resend an
@@ -70,7 +92,7 @@ func maNext(s maState, g maGates) []maState {
 		if dispatchable && s.fence == noFence && g.ok(s, r) {
 			n := s
 			n.phase[r], n.fence, n.frontier = phInflight, r, s.runEpoch[r]
-			n.phantom = s.phantom || s.runContract[r] != s.contract
+			n.phantom = s.phantom || (r < g.b.toolRuns && s.runContract[r] != s.contract) || s.runPolicy[r] != s.policy
 			n.cascade = s.cascade || s.abandoned[s.runEpoch[r]]
 			out = append(out, n)
 		}
@@ -92,6 +114,12 @@ func maNext(s maState, g maGates) []maState {
 			n.lastEpoch, n.fence = s.runEpoch[r], noFence
 			out = append(out, n)
 		}
+		// TargetFail(r)
+		if s.phase[r] == phInflight && s.fence == r {
+			n := s
+			n.phase[r], n.fence = phRefused, noFence
+			out = append(out, n)
+		}
 		// FailCancelled(r)
 		if s.phase[r] == phAdmitted && s.abandoned[s.runEpoch[r]] {
 			n := s
@@ -104,11 +132,15 @@ func maNext(s maState, g maGates) []maState {
 		n := s
 		n.epoch++
 		out = append(out, n)
-		// Abandon
-		a := s
-		a.abandoned[s.epoch] = true
-		a.epoch++
-		out = append(out, a)
+		// Rollback(from)
+		for from := 1; from <= s.epoch; from++ {
+			a := s
+			for e := from; e <= s.epoch; e++ {
+				a.abandoned[e] = true
+			}
+			a.epoch++
+			out = append(out, a)
+		}
 	}
 	// Redefine
 	for c := 0; c <= maMaxContract; c++ {
@@ -118,6 +150,15 @@ func maNext(s maState, g maGates) []maState {
 			out = append(out, n)
 		}
 	}
+	// Repolicy
+	for p := 0; p <= maMaxPolicy; p++ {
+		if p != s.policy {
+			n := s
+			n.policy = p
+			out = append(out, n)
+		}
+	}
+	// RefuseRetain is a stutter and adds no state.
 	// Done (stutter) needs no successor; Redefine is always enabled, so no
 	// state deadlocks.
 	return out
@@ -142,7 +183,7 @@ func exploreMA(g maGates) maResult {
 		res.phantom = res.phantom || s.phantom
 		res.cascade = res.cascade || s.cascade
 		res.reordered = res.reordered || s.reordered
-		for r := 0; r < maRuns; r++ {
+		for r := 0; r < g.b.runs; r++ {
 			res.appliedOnce = res.appliedOnce || s.applied[r] == 1
 			res.sawRefusal = res.sawRefusal || s.phase[r] == phRefused
 			res.sawAbandonedRun = res.sawAbandonedRun || (s.phase[r] == phAdmitted && s.abandoned[s.runEpoch[r]])
@@ -158,7 +199,8 @@ func exploreMA(g maGates) maResult {
 }
 
 func TestMultiAgentModelExhaustive(t *testing.T) {
-	all := maGates{snapshot: true, egress: true, frontier: true, phaseDiscipline: true}
+	b := maDefaultBound()
+	all := maGates{snapshot: true, egress: true, frontier: true, phaseDiscipline: true, b: b}
 	res := exploreMA(all)
 	if res.staleGen || res.phantom || res.cascade || res.reordered {
 		t.Fatalf("invariant violated with every gate: %+v", res)
@@ -168,17 +210,17 @@ func TestMultiAgentModelExhaustive(t *testing.T) {
 	if !res.appliedOnce || !res.sawRefusal || !res.sawAbandonedRun {
 		t.Fatalf("model too weak: %+v", res)
 	}
-	t.Logf("%d reachable states, 4 anomaly invariants hold", res.states)
+	t.Logf("%d reachable states (runs=%d, tool runs=%d), 4 anomaly invariants hold", res.states, b.runs, b.toolRuns)
 
 	controls := []struct {
 		name  string
 		g     maGates
 		check func(maResult) bool
 	}{
-		{"without snapshot check: phantom-tool", maGates{egress: true, frontier: true, phaseDiscipline: true}, func(r maResult) bool { return r.phantom }},
-		{"without egress admission: causal-cascade", maGates{snapshot: true, frontier: true, phaseDiscipline: true}, func(r maResult) bool { return r.cascade }},
-		{"without resource frontier: reordering", maGates{snapshot: true, egress: true, phaseDiscipline: true}, func(r maResult) bool { return r.reordered }},
-		{"without lease phase discipline: stale-generation", maGates{snapshot: true, egress: true, frontier: true}, func(r maResult) bool { return r.staleGen }},
+		{"without snapshot check: phantom-tool", maGates{egress: true, frontier: true, phaseDiscipline: true, b: b}, func(r maResult) bool { return r.phantom }},
+		{"without egress admission: causal-cascade", maGates{snapshot: true, frontier: true, phaseDiscipline: true, b: b}, func(r maResult) bool { return r.cascade }},
+		{"without resource frontier: reordering", maGates{snapshot: true, egress: true, phaseDiscipline: true, b: b}, func(r maResult) bool { return r.reordered }},
+		{"without lease phase discipline: stale-generation", maGates{snapshot: true, egress: true, frontier: true, b: b}, func(r maResult) bool { return r.staleGen }},
 	}
 	for _, c := range controls {
 		if r := exploreMA(c.g); !c.check(r) {

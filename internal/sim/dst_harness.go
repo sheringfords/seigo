@@ -45,6 +45,9 @@ type DSTOptions struct {
 	// "probe_always_absent" replaces the reconciliation driver with one that
 	// reports CONFIRMED_ABSENT without looking (retry without evidence, I2).
 	Mutant string
+	// Recorder, if set, records every committed run-state transition of the
+	// real store (beneath the fault layer) for trace validation (v0.8 C3).
+	Recorder *TransitionRecorder
 }
 
 // DSTReport summarizes one deterministic real-kernel simulation run.
@@ -268,7 +271,11 @@ func RunDST(ctx context.Context, opts DSTOptions) (*DSTReport, error) {
 	var srv *server.Server
 	buildServer := func() {
 		restartNum++
-		fb = dst.NewFaultyBackend(rawStore, env.Faults)
+		var inner store.Backend = rawStore
+		if opts.Recorder != nil {
+			inner = opts.Recorder.Wrap(rawStore)
+		}
+		fb = dst.NewFaultyBackend(inner, env.Faults)
 		srv = server.New(server.Options{
 			Config:     cfg,
 			Store:      fb,
