@@ -31,6 +31,12 @@ type Access struct {
 	// EpochEligible, if set, excludes entries whose epoch was abandoned
 	// (superseded by a checkpoint rollback) from every read path.
 	EpochEligible func(Entry) bool
+	// ObserveRead, if set, durably joins labels into the reader's IFC
+	// session (and principal). /v1/memory/retrieve?taint_session=true calls
+	// it with the join of every returned entry's labels BEFORE responding,
+	// which lets a session read above its current label: the read taints it,
+	// so later egress from that session is judged with the memory's labels.
+	ObserveRead func(ctx context.Context, labels ifc.LabelSet) error
 }
 
 type AuthFunc func(*http.Request) (Access, bool)
@@ -207,8 +213,20 @@ func (m *Store) Handler(authFn AuthFunc) http.Handler {
 				memoryError(w, ErrInvalidEntry)
 				return
 			}
+			readUp := false
+			if q.Has("taint_session") {
+				if q.Get("taint_session") != "true" {
+					memoryError(w, ErrInvalidEntry)
+					return
+				}
+				if access.ObserveRead == nil {
+					respond(w, http.StatusBadRequest, map[string]string{"error": "taint_session requires an IFC session"})
+					return
+				}
+				readUp = true
+			}
 			allowedFn := func(e Entry) bool {
-				if !e.TaintLabels.FlowsTo(access.AllowedTaint) {
+				if !readUp && !e.TaintLabels.FlowsTo(access.AllowedTaint) {
 					return false
 				}
 				return access.EpochEligible == nil || access.EpochEligible(e)
@@ -224,6 +242,17 @@ func (m *Store) Handler(authFn AuthFunc) http.Handler {
 			}
 			if out == nil {
 				out = []Entry{}
+			}
+			if readUp {
+				var read ifc.LabelSet
+				for _, e := range out {
+					read = read.Join(e.TaintLabels)
+				}
+				// Fail closed: nothing is returned unless the taint is durable.
+				if err := access.ObserveRead(r.Context(), read); err != nil {
+					memoryError(w, err)
+					return
+				}
 			}
 			respond(w, http.StatusOK, map[string]any{"entries": out, "decision": dec})
 		case "/v1/memory/rollback":

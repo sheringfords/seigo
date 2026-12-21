@@ -119,6 +119,12 @@ type IFCConfig struct {
 	BlockedLabels  []string `yaml:"blocked_labels,omitempty" json:"blocked_labels,omitempty"`
 	OutputLabels   []string `yaml:"output_labels,omitempty" json:"output_labels,omitempty"`
 	AutoQuarantine bool     `yaml:"auto_quarantine,omitempty" json:"auto_quarantine,omitempty"`
+	// RequireEnvelope refuses (403) a request to this target that carries no
+	// verified labeled envelope (X-Seigo-IFC-Envelope).
+	RequireEnvelope bool `yaml:"require_envelope,omitempty" json:"require_envelope,omitempty"`
+	// SensitiveFields are JSON pointers into an envelope payload (recipient,
+	// URL, account) whose labels must be trusted.
+	SensitiveFields []string `yaml:"sensitive_fields,omitempty" json:"sensitive_fields,omitempty"`
 }
 
 // TargetConfig configures a downstream HTTP/REST or Streamable-HTTP MCP upstream
