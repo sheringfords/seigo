@@ -1,0 +1,191 @@
+package sim
+
+// Runtime trace export (v0.8 C3).
+//
+// TransitionRecorder wraps the real store beneath dst.FaultyBackend and, after
+// every operation that can change a run's state, re-reads the run and records
+// the committed state if it changed. The result is the exact sequence of
+// durable run states the real kernel produced, in commit order, which
+// internal/conformance validates against LegalTransitions and the terminal
+// rules of spec/SeigoKernel.tla. Run IDs are renamed r1, r2, ... in order of
+// first appearance so a seed always exports the same trace.
+
+import (
+	"context"
+	"fmt"
+	"sync"
+
+	"github.com/sheringfords/seigo/internal/proof"
+	"github.com/sheringfords/seigo/internal/store"
+)
+
+// RunTransition is one committed state change of one run ("" -> initial).
+type RunTransition struct {
+	Run  string `json:"run"`
+	From string `json:"from"`
+	To   string `json:"to"`
+	Op   string `json:"op"`
+}
+
+// KernelTrace is an exported kernel run-state trace.
+type KernelTrace struct {
+	Source      string          `json:"source"`
+	Seed        uint64          `json:"seed"`
+	Steps       int             `json:"steps"`
+	Transitions []RunTransition `json:"transitions"`
+}
+
+// TransitionRecorder collects committed run-state transitions.
+type TransitionRecorder struct {
+	mu    sync.Mutex
+	last  map[string]string
+	names map[string]string
+	trace []RunTransition
+}
+
+// NewTransitionRecorder returns an empty recorder.
+func NewTransitionRecorder() *TransitionRecorder {
+	return &TransitionRecorder{last: map[string]string{}, names: map[string]string{}}
+}
+
+// Transitions returns a copy of the recorded transitions.
+func (t *TransitionRecorder) Transitions() []RunTransition {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return append([]RunTransition(nil), t.trace...)
+}
+
+func (t *TransitionRecorder) note(runID, state, op string) {
+	if runID == "" || state == "" {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	prev, seen := t.last[runID]
+	if seen && prev == state {
+		return
+	}
+	name, ok := t.names[runID]
+	if !ok {
+		name = fmt.Sprintf("r%d", len(t.names)+1)
+		t.names[runID] = name
+	}
+	t.last[runID] = state
+	t.trace = append(t.trace, RunTransition{Run: name, From: prev, To: state, Op: op})
+}
+
+// Wrap returns inner with recording. Reads are not intercepted.
+func (t *TransitionRecorder) Wrap(inner store.Backend) store.Backend {
+	return &recordingBackend{Backend: inner, rec: t}
+}
+
+type recordingBackend struct {
+	store.Backend
+	rec *TransitionRecorder
+}
+
+func (b *recordingBackend) observe(ctx context.Context, runID, op string) {
+	r, err := b.Backend.GetRunByID(context.WithoutCancel(ctx), runID)
+	if err == nil && r != nil {
+		b.rec.note(runID, r.State, op)
+	}
+}
+
+func (b *recordingBackend) CreateRun(ctx context.Context, r store.RunRecord) error {
+	err := b.Backend.CreateRun(ctx, r)
+	b.observe(ctx, r.ID, "CreateRun")
+	return err
+}
+
+func (b *recordingBackend) CreateRunIfNotExists(ctx context.Context, r store.RunRecord) (store.RunRecord, bool, error) {
+	out, created, err := b.Backend.CreateRunIfNotExists(ctx, r)
+	b.observe(ctx, out.ID, "CreateRunIfNotExists")
+	return out, created, err
+}
+
+func (b *recordingBackend) CreateRunWithEventIfNotExists(ctx context.Context, id *proof.Identity, r store.RunRecord, ev proof.Event) (store.RunRecord, bool, error) {
+	out, created, err := b.Backend.CreateRunWithEventIfNotExists(ctx, id, r, ev)
+	b.observe(ctx, out.ID, "CreateRunWithEvent")
+	return out, created, err
+}
+
+func (b *recordingBackend) ClaimTransition(ctx context.Context, runID, from, to string, pid int, summary, at string) (bool, error) {
+	ok, err := b.Backend.ClaimTransition(ctx, runID, from, to, pid, summary, at)
+	b.observe(ctx, runID, "ClaimTransition")
+	return ok, err
+}
+
+func (b *recordingBackend) TransitionRunState(ctx context.Context, runID, from, to, summary, at string) (bool, error) {
+	ok, err := b.Backend.TransitionRunState(ctx, runID, from, to, summary, at)
+	b.observe(ctx, runID, "TransitionRunState")
+	return ok, err
+}
+
+func (b *recordingBackend) ClaimDispatchLease(ctx context.Context, runID, from, owner, exp, at string) (int64, bool, error) {
+	g, ok, err := b.Backend.ClaimDispatchLease(ctx, runID, from, owner, exp, at)
+	b.observe(ctx, runID, "ClaimDispatchLease")
+	return g, ok, err
+}
+
+func (b *recordingBackend) CompleteDispatchedRun(ctx context.Context, owner string, gen int64, r store.RunRecord) error {
+	err := b.Backend.CompleteDispatchedRun(ctx, owner, gen, r)
+	b.observe(ctx, r.ID, "CompleteDispatchedRun")
+	return err
+}
+
+func (b *recordingBackend) UpdateRun(ctx context.Context, r store.RunRecord) error {
+	err := b.Backend.UpdateRun(ctx, r)
+	b.observe(ctx, r.ID, "UpdateRun")
+	return err
+}
+
+func (b *recordingBackend) Reconcile(ctx context.Context, id *proof.Identity, r store.RunRecord, ev proof.Event) error {
+	err := b.Backend.Reconcile(ctx, id, r, ev)
+	b.observe(ctx, r.ID, "Reconcile")
+	return err
+}
+
+func (b *recordingBackend) AutoReconcile(ctx context.Context, id *proof.Identity, r store.RunRecord, probeEv, recEv proof.Event) (bool, error) {
+	ok, err := b.Backend.AutoReconcile(ctx, id, r, probeEv, recEv)
+	b.observe(ctx, r.ID, "AutoReconcile")
+	return ok, err
+}
+
+func (b *recordingBackend) ClaimAbsentRetry(ctx context.Context, id *proof.Identity, runID string, pid int, at string, max int, probeEv proof.Event) (bool, error) {
+	ok, err := b.Backend.ClaimAbsentRetry(ctx, id, runID, pid, at, max, probeEv)
+	b.observe(ctx, runID, "ClaimAbsentRetry")
+	return ok, err
+}
+
+func (b *recordingBackend) ClaimAbsentRetryLease(ctx context.Context, id *proof.Identity, runID, owner, exp, at string, max int, probeEv proof.Event) (int64, bool, error) {
+	g, ok, err := b.Backend.ClaimAbsentRetryLease(ctx, id, runID, owner, exp, at, max, probeEv)
+	b.observe(ctx, runID, "ClaimAbsentRetryLease")
+	return g, ok, err
+}
+
+// MAAction is one SeigoMultiAgent.tla action observed in a multi-agent DST
+// run. Run actions carry the run's resource so a trace can be projected per
+// resource (the spec models one resource).
+type MAAction struct {
+	Act      string `json:"a"`
+	Run      string `json:"r,omitempty"`
+	Resource string `json:"res,omitempty"`
+	Tool     bool   `json:"tool,omitempty"`
+	Epoch    uint64 `json:"epoch,omitempty"`
+	From     uint64 `json:"from,omitempty"`
+	Contract int    `json:"c,omitempty"`
+	// Policy is the target policy revision, numbered in order of first
+	// appearance (0 = no policy).
+	Policy int `json:"p,omitempty"`
+}
+
+// MultiAgentTrace is an exported multi-agent action trace.
+type MultiAgentTrace struct {
+	Source string `json:"source"`
+	// StrictEpochGuard is TRUE for traces of the deployed server, whose
+	// guard kernel dispatches only the session's current epoch.
+	StrictEpochGuard bool       `json:"strict_epoch_guard"`
+	Seed             int64      `json:"seed"`
+	Steps            int        `json:"steps"`
+	Actions          []MAAction `json:"actions"`
+}

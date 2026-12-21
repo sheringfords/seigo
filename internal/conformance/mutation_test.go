@@ -349,6 +349,20 @@ var mutants = []mutant{
 		new:  "if err != nil || len(sig)+len(d) < 0 {",
 		pkg:  "./internal/proof", run: "^TestEpochRootChainDetectsTamperOmissionTruncationAndGaps$",
 	},
+	{
+		name: "semantic gate removed (caught by trace validation)", invariant: "C3 (trace validation, SeigoMultiAgent)",
+		file: "internal/server/semantic.go",
+		old:  "if len(fields) > 0 {",
+		new:  "if false && len(fields) > 0 {",
+		pkg:  "./internal/conformance", run: "^TestMultiAgentDSTTracesConformToSpec$",
+	},
+	{
+		name: "kernel trace validator ignores LegalTransitions", invariant: "C3 (trace validation, SeigoKernel)",
+		file: "internal/conformance/tracecheck.go",
+		old:  "case seen && !ks.Legal[[2]string{prev, t.To}]:",
+		new:  "case false && seen && !ks.Legal[[2]string{prev, t.To}]:",
+		pkg:  "./internal/conformance", run: "^TestKernelTraceValidatorRejectsDivergence$",
+	},
 }
 
 func repoRoot(t *testing.T) string {
