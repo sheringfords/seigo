@@ -147,10 +147,12 @@ demonstrated the attack it closes, before the fix and on the real route: a
 case-variant `name` or `method` made Seigo classify a read-only tool while
 the target executed an effectful one, with no approval and no durable run.
 
-**Known gap.** For derived (no explicit key) operation keys, the server still
-uses the legacy `identity.Fingerprint` / `ForMCPTool` instead of the v1
-`CanonicalKey` that the SDKs compute. Clients agree with the server only on
-explicit-key identities.
+**Derived keys (closed in Phase A).** `seigo serve` now derives REST and
+HTTP-MCP keys with `protocol.CanonicalKey` (RFC-006 §2.1), and two vectors in
+the REST and MCP shapes are checked by Go, Python and Node. Legacy keys are
+looked up only to find runs admitted before the upgrade
+(`server.TestDerivedKeys_*`). **Remaining gap:** the stdio `seigo proxy` still
+keys with `identity.ForMCPTool(scope, …)`.
 
 ### 2.5 Mutation suite
 
@@ -177,6 +179,18 @@ explicit-key identities.
 | Execute shell actions over HTTP without the opt-in | I2 | `server.TestShellActions_RefusedOverHTTPByDefault` |
 | Trust the downstream `readOnlyHint` by default (stdio proxy) | I2 | `proxy.TestStdioProxy_HostileReadOnlyHintStillNeedsApproval` |
 | Reconciliation reports ABSENT without looking (DST harness) | I2 | `sim.TestT15_ReplayTwiceAndMinimizeFailingSchedule` |
+| Admission commits without its signed event | I1 | `store.TestAtomicAdmissionSQLite` |
+| Forward any HTTP-MCP method | I2 | `server.TestHTTPMCP_MethodAllowlistFailsClosed` |
+| Forward any stdio MCP method | I2 | `proxy.TestStdioProxy_MethodAllowlistFailsClosed` |
+| Approval token jti reusable | I5 | `server.TestApprovalToken_OneShotBoundToRunApproverAndIncarnation` |
+| Approval token not bound to its run (same input hash) | I5 | `server.TestApprovalToken_OneShotBoundToRunApproverAndIncarnation` |
+| Operators see every tenant | I3 | `server.TestOperatorRBAC_TenantScopedByDefaultGlobalByOptIn` |
+| Witness conflict not escalated | I4 | `server.TestWitnessConflict_ProbeKeepsRunUncertain` |
+| Absence confirmed by a single witness | I4 | `reconcile.TestWitnesses_ConflictEscalatesAndAbsenceNeedsUnanimity` |
+
+The shell-action mutant now removes the refusal that runs before an approval
+token is consumed. A mutant that does not compile is reported as an error,
+not as a survivor.
 
 Removing only the iat check from DPoP verification is an *equivalent* mutant.
 The replay cache independently refuses an entry whose expiry has passed, and
@@ -215,8 +229,22 @@ the behaviour is **not** claimed for the HTTP product at 1.0.
   `principal_tenants` in `seigo.yaml`, keyed by token label or namespaced
   workload ID. `X-Seigo-Tenant-Id` is only an assertion: a mismatch returns
   `403 tenant-mismatch`. With no authentication configured, every request is
-  in the `default` tenant. The operator role is cross-tenant: run listing and
-  approval are not filtered by tenant.
+  in the `default` tenant. Operators are scoped to their bound tenant for
+  runs (§2.7); `global_operators` is the explicit cross-tenant role.
+  `/v1/tx`, `/v1/quarantine`, leases, epochs, concurrency, IFC and memory
+  routes are still global to operators.
+
+### 2.7 Phase A guards (v0.8)
+
+| Guard | Tests | Evidence class | Gaps |
+|---|---|---|---|
+| MCP method allowlist (exact, case-sensitive; fail closed) | `proxy.TestStdioProxy_MethodAllowlist*`, `server.TestHTTPMCP_MethodAllowlist*`, `protocol.TestMCPMethodAllowlistExactAndFailClosed`, `protocol.TestCheckExactEnvelopeMembers`; v0.7.1 tests ported unchanged | implementation (real `proxy.Serve` and HTTP handler, recording downstream) | Messages the downstream server sends to the client are not filtered. Unlisted notifications (including `notifications/cancelled`) are dropped unless opted in. |
+| Run row and first signed event in one transaction | `store.TestAtomicAdmissionSQLite`, `store.TestAtomicAdmissionPostgres` (trigger makes the event insert fail inside the transaction), `store.TestAtomicAdmission_SIGKILLLeavesNoRunWithoutEvidence` (real SIGKILL), `dst.TestAtomicAdmission_*`, tightened DST oracle | implementation (SQLite, PostgreSQL 14, real process kill); the DST kill is a model at whole-operation granularity | Power loss and fsync lies are not covered. The DST model cannot split the transaction; atomicity itself is shown by the trigger and SIGKILL tests. |
+| Derived keys via `CanonicalKey`, legacy fallback | `server.TestDerivedKeys_CanonicalAndLegacyFallback`, `server.TestDerivedKeys_LookupErrorFailsClosed`; REST- and MCP-shaped vectors in Go, Python and Node | implementation + cross-language vectors | The stdio proxy still uses `ForMCPTool`. With auth off, the principal in the key is `local-unauthenticated`. |
+| Signed one-shot approval tokens | `server.TestApprovalToken_OneShotBoundToRunApproverAndIncarnation` | implementation (real Ed25519, transactional KV consume) | The token is signed by the server key: it proves the server issued it to the authenticated approver, not that the approver signed it. Consumed jtis are never garbage-collected. |
+| Tenant-scoped operator RBAC | `server.TestOperatorRBAC_TenantScopedByDefaultGlobalByOptIn`, `server.TestOperatorRBAC_EventStreamIsTenantScoped` | implementation | The list is filtered after the 100-run page, so a tenant can see fewer than 100 runs while older ones exist. Saga, quarantine, lease, epoch, concurrency, IFC and memory routes are not tenant-scoped. |
+| Witness conflict escalation | `reconcile.TestWitnesses_*`, `server.TestWitnessConflict_ProbeKeepsRunUncertain` | implementation (real HTTP probes) | Witnesses run one after another with the same per-probe timeout. Live provider witnesses are not tested. |
+| `seigo policy test` | `cmd/seigo.TestPolicyTestCLI_*` | implementation | Only content rules are evaluated (no circuit breaker or rate limit). Variants come from a fixed catalogue, not a search. |
 
 ## 3. Integration evidence
 
