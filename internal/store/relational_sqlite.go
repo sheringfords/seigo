@@ -136,12 +136,12 @@ func (s *Store) InsertMemoryEntry(ctx context.Context, row MemoryEntryRow, perPr
 				id, principal, session_id, branch_id, epoch, tx_id,
 				entry_kind, provenance, content, taint_labels_json,
 				run_id, event_hash, sequence, quarantined, expires_at,
-				created_at, grounded, partition_key, evictable
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				created_at, grounded, partition_key, evictable, meta_json
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			row.ID, row.Principal, row.SessionID, row.BranchID, row.Epoch, row.TxID,
 			row.EntryKind, row.Provenance, row.Content, row.TaintLabelsJSON,
 			row.RunID, row.EventHash, seq, boolInt(row.Quarantined), row.ExpiresAt,
-			createdAt, boolInt(row.Grounded), row.Partition, boolInt(row.Evictable),
+			createdAt, boolInt(row.Grounded), row.Partition, boolInt(row.Evictable), row.MetaJSON,
 		)
 		return err
 	})
@@ -157,7 +157,7 @@ func (s *Store) QueryMemoryEntries(ctx context.Context, principal string, includ
 			SELECT id, principal, session_id, branch_id, epoch, tx_id,
 			       entry_kind, provenance, content, taint_labels_json,
 			       run_id, event_hash, sequence, quarantined, expires_at,
-			       created_at, grounded, partition_key, evictable
+			       created_at, grounded, partition_key, evictable, meta_json
 			FROM memory_entries
 			WHERE principal = ?`
 		if !includeQuarantined {
@@ -177,7 +177,7 @@ func (s *Store) QueryMemoryEntries(ctx context.Context, principal string, includ
 				&r.ID, &r.Principal, &r.SessionID, &r.BranchID, &r.Epoch, &r.TxID,
 				&r.EntryKind, &r.Provenance, &r.Content, &r.TaintLabelsJSON,
 				&r.RunID, &r.EventHash, &r.Sequence, &q, &r.ExpiresAt,
-				&r.CreatedAt, &g, &r.Partition, &ev,
+				&r.CreatedAt, &g, &r.Partition, &ev, &r.MetaJSON,
 			); err != nil {
 				return err
 			}

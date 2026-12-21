@@ -117,7 +117,10 @@ func (d *BranchDeduplicator) Do(ctx context.Context, req BranchRequest, execute 
 	if err != nil {
 		return BranchResult{}, ErrInvalidKey
 	}
-	key := CacheKey{req.Principal, hash, req.SessionID, req.Epoch}
+	// The descriptor already carries the full canonical mutation intent
+	// (target, tool, arguments, operation identity); the branch key is a
+	// dedupe identity, not an observational cache key.
+	key := CacheKey{Principal: req.Principal, DescriptorHash: hash, SessionID: req.SessionID, Epoch: req.Epoch, Tenant: "branch-dedup", ToolVersion: "descriptor"}
 	if !key.valid() {
 		return BranchResult{}, ErrInvalidKey
 	}

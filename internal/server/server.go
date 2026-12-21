@@ -122,6 +122,7 @@ func New(opts Options) *Server {
 	if cfg == nil {
 		cfg = &config.Config{Version: 1, Actions: map[string]config.Action{}, Targets: map[string]config.TargetConfig{}}
 	}
+	cfg.RegisterBrokerEnv() // T11: keep broker-held env out of child processes
 	eng := opts.Engine
 	if eng == nil {
 		eng = engine.New(cfg, opts.Store, opts.Identity, opts.WorkDir)
@@ -814,6 +815,28 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 	tenantID := tenantFromRequest(r)
 	scopedKey := scopedIdempotencyKey(tenantID, opKey)
 	now := s.nowUTC()
+
+	// T12: a business intent identity binds once to the first operation key.
+	// Re-planning the same business action under a fresh key is refused,
+	// across retries, restarts and memory-epoch rollback.
+	if intentID := strings.TrimSpace(r.Header.Get(HeaderBusinessIntent)); intentID != "" {
+		claims := &epoch.BusinessIntents{KV: s.store}
+		bound, cErr := claims.Claim(r.Context(), tenantID, "target:"+targetName, intentID, scopedKey)
+		if errors.Is(cErr, epoch.ErrBusinessIntentReplanned) {
+			writeProblem(w, http.StatusConflict, problemTypeBusinessIntentReplanned, "Business Intent Already Admitted",
+				"this business intent was already admitted under a different operation key; retry with the original key or use a new intent", map[string]any{
+					"error":           "business_intent_replanned",
+					"business_intent": intentID,
+					"claimed_at":      bound.ClaimedAt,
+				})
+			return
+		}
+		if cErr != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "business_intent_claim_failed"})
+			return
+		}
+		inputs["_seigo_business_intent"] = intentID
+	}
 
 	candidate := store.RunRecord{
 		ID:              s.newRunID(),
@@ -1557,12 +1580,7 @@ func (s *Server) dispatchRESTClaimed(
 		_ = s.finalizeFencing(gc, false, true)
 		w.Header().Set("X-Seigo-Run-Id", run.ID)
 		w.Header().Set("X-Seigo-State", run.State)
-		if isMCP {
-			protocol.CopyMCPHeaders(w.Header(), resp.Header)
-		}
-		if ct := resp.Header.Get("Content-Type"); ct != "" {
-			w.Header().Set("Content-Type", ct)
-		}
+		copyUpstreamHeaders(w.Header(), resp.Header, isMCP, injected)
 		w.WriteHeader(statusCode)
 		_, _ = w.Write(respBody)
 		return
@@ -1599,12 +1617,7 @@ func (s *Server) dispatchRESTClaimed(
 	w.Header().Set("X-Seigo-Run-Id", run.ID)
 	w.Header().Set("X-Seigo-State", run.State)
 	speculate.ApplyWaitHeaders(w.Header(), speculate.ClassifyWait(run.State, protocol.EffectClass(effectForRun(target, run.Inputs)), 0))
-	if isMCP {
-		protocol.CopyMCPHeaders(w.Header(), resp.Header)
-	}
-	if ct := resp.Header.Get("Content-Type"); ct != "" {
-		w.Header().Set("Content-Type", ct)
-	}
+	copyUpstreamHeaders(w.Header(), resp.Header, isMCP, injected)
 	w.WriteHeader(statusCode)
 	_, _ = w.Write(respBody)
 }
@@ -2163,9 +2176,7 @@ func (s *Server) forwardPassthrough(w http.ResponseWriter, r *http.Request, upst
 		return
 	}
 	w.Header().Set(protocol.HeaderProtocol, protocol.ProtocolVersion)
-	if ct := resp.Header.Get("Content-Type"); ct != "" {
-		w.Header().Set("Content-Type", ct)
-	}
+	copyUpstreamHeaders(w.Header(), resp.Header, false, injected)
 	w.WriteHeader(resp.StatusCode)
 	_, _ = w.Write(respBody)
 }
@@ -2233,10 +2244,7 @@ func (s *Server) forwardRawPOST(w http.ResponseWriter, r *http.Request, upstream
 		return
 	}
 	w.Header().Set(protocol.HeaderProtocol, protocol.ProtocolVersion)
-	protocol.CopyMCPHeaders(w.Header(), resp.Header)
-	if ct := resp.Header.Get("Content-Type"); ct != "" {
-		w.Header().Set("Content-Type", ct)
-	}
+	copyUpstreamHeaders(w.Header(), resp.Header, true, injected)
 	w.WriteHeader(resp.StatusCode)
 	_, _ = w.Write(respBody)
 }
@@ -2524,3 +2532,31 @@ func (s *Server) handleQuarantineStatus(w http.ResponseWriter, r *http.Request) 
 		"quarantined_runs":   runs,
 	})
 }
+
+// copyUpstreamHeaders copies the only upstream response headers Seigo
+// forwards (Content-Type, plus the MCP transport headers for MCP targets).
+// T11: an upstream can reflect an injected credential into a header, so a
+// value that still contains any injected secret representation after
+// scrubbing is dropped rather than forwarded.
+func copyUpstreamHeaders(dst, src http.Header, mcp bool, inj *broker.Injected) {
+	names := []string{"Content-Type"}
+	if mcp {
+		names = append(names, protocol.MCPTransportHeaders...)
+	}
+	for _, h := range names {
+		vs := src.Values(h)
+		if len(vs) == 0 {
+			continue
+		}
+		dst.Del(h)
+		for _, v := range vs {
+			if scrubbed := inj.ScrubString(v); scrubbed == v {
+				dst.Add(h, v)
+			}
+		}
+	}
+}
+
+// HeaderBusinessIntent carries a domain-owned business intent identity
+// (T12). It is optional; when present it must stay stable across retries.
+const HeaderBusinessIntent = "Seigo-Business-Intent"

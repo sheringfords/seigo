@@ -572,7 +572,14 @@ func (s *Server) forwardCachedPassthrough(w http.ResponseWriter, r *http.Request
 		MCPHeaders               http.Header
 	}{r.Method, upstream, r.Header.Get("Content-Type"), body, target.Headers, mcpHeaders})
 	hash := sha256.Sum256(descriptor)
-	key := speculate.CacheKey{Principal: p.Principal, DescriptorHash: hex.EncodeToString(hash[:]), SessionID: session, Epoch: epoch}
+	// T13: the key covers tenant, reader scope, tool/schema version (the
+	// target's registered configuration), canonical request, the requested
+	// observation version and the epoch.
+	key := speculate.CacheKey{
+		Principal: p.Principal, DescriptorHash: hex.EncodeToString(hash[:]), SessionID: session, Epoch: epoch,
+		Tenant: tenantFromRequest(r), ReaderScope: p.Principal, ToolVersion: targetToolVersion(target),
+		ObservationVersion: strings.TrimSpace(r.Header.Get(speculate.HeaderObservationVersion)),
+	}
 	if raw, hit := s.speculation.Get(key); hit {
 		var cached speculativeResponse
 		if json.Unmarshal(raw, &cached) == nil {
@@ -620,4 +627,13 @@ func (c *passthroughCapture) Write(b []byte) (int, error) {
 		_, _ = c.body.Write(b)
 	}
 	return c.ResponseWriter.Write(b)
+}
+
+// targetToolVersion is a digest of the target's registered configuration, so
+// changing a tool's registration (URL, headers, effect rules) invalidates
+// every cached observation for it (T13).
+func targetToolVersion(target config.TargetConfig) string {
+	b, _ := json.Marshal(target)
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:16])
 }
