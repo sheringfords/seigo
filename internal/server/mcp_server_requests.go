@@ -10,6 +10,7 @@ package server
 // answer to nothing, or a second answer, is refused and never forwarded.
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -75,6 +76,11 @@ func (s *Server) updateMCPRequests(ctx context.Context, p mcpPeer, fn func(map[s
 // read or record.
 const headerMCPWarning = "X-Seigo-MCP-Warning"
 
+const (
+	warnAmbiguousResponse = "ambiguous upstream response"
+	warnOutcomeNotTrusted = "ambiguous upstream response; outcome not trusted"
+)
+
 var errNotJSONRPC = errors.New("the response contains a part that is not a JSON-RPC message")
 
 // checkMCPResponse checks the envelope of every message in an upstream
@@ -86,11 +92,24 @@ func checkMCPResponse(contentType string, body []byte) error {
 		if err := protocol.CheckExactEnvelopeMembers(m.Raw); err != nil {
 			return err
 		}
+		if m.Method == "" && len(m.Result) == 0 && len(m.Error) == 0 {
+			ok = false
+		}
 	}
 	if !ok {
 		return errNotJSONRPC
 	}
 	return nil
+}
+
+// storedMCPAmbiguous reports whether a stored response body is ambiguous. Its
+// content type is not stored, so a body that is not JSON is read as SSE.
+func storedMCPAmbiguous(body []byte) bool {
+	ct := "text/event-stream"
+	if b := bytes.TrimSpace(body); len(b) > 0 && (b[0] == '{' || b[0] == '[') {
+		ct = "application/json"
+	}
+	return errors.Is(checkMCPResponse(ct, body), protocol.ErrAmbiguousEnvelope)
 }
 
 // serverRequestIDs returns the IDs of the server requests in an upstream

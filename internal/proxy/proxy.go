@@ -973,7 +973,7 @@ func (p *Proxy) handleExistingProxyRun(
 		})
 
 	case engine.StateUncertain:
-		if class, rules, retention, _ := p.effectRules(params.Name, existing.ActionName); config.ProbeFreeRetryAllowed(class, rules, retention, existing.CreatedAt, time.Now().UTC()) {
+		if class, rules, retention, _ := p.effectRules(params.Name, existing.ActionName); !protocol.IsAmbiguousReply(existing.ErrorSummary) && config.ProbeFreeRetryAllowed(class, rules, retention, existing.CreatedAt, time.Now().UTC()) {
 			// RFC-002: idempotent / read_only tools permit one bounded same-key re-dispatch without a probe.
 			ev := proof.Event{
 				RunID:          existing.ID,
@@ -1191,6 +1191,18 @@ func (p *Proxy) handleUncertainProxyRunWithDriver(
 			},
 		}
 		class, rules, retention, _ := p.effectRules(params.Name, existing.ActionName)
+		if protocol.IsAmbiguousReply(existing.ErrorSummary) {
+			probeEv.Summary = fmt.Sprintf("Authoritative %s probe confirmed write absent, but the downstream reply was ambiguous; escalating to human reconciliation: %s", probeRes.Driver, probeRes.Reason)
+			_, _ = p.store.AppendEvent(ctx, p.identity, probeEv)
+			return toolErrorResponse(reqID, map[string]any{
+				"error":                engine.ErrBlindReplayBlocked.Error(),
+				"blocked_blind_replay": true,
+				"run_id":               existing.ID,
+				"operation_key":        existing.IdempotencyKey,
+				"state":                engine.StateUncertain,
+				"detail":               existing.ErrorSummary,
+			})
+		}
 		if !rules.AllowAbsentRetry {
 			// RFC-002: a pivot (irreversible) effect is never retried automatically.
 			probeEv.Summary = fmt.Sprintf("Authoritative %s probe confirmed write absent, but effect class %s forbids automatic retry; escalating to human reconciliation: %s", probeRes.Driver, class, probeRes.Reason)
@@ -1381,8 +1393,9 @@ func (p *Proxy) forwardClaimedCall(
 		unmarshalErr = protocol.CheckExactEnvelopeMembers(respLine)
 	}
 	if unmarshalErr != nil {
-		reason := fmt.Sprintf("invalid JSON response from downstream MCP server: %v", unmarshalErr)
-		_ = p.transitionUncertain(finCtx, &run, reason)
+		// No target_reported event: the reply proves no outcome.
+		reason := fmt.Sprintf("%sinvalid JSON response from downstream MCP server: %v", protocol.AmbiguousReplyReason, unmarshalErr)
+		_ = p.markUncertain(finCtx, &run, reason)
 		return toolErrorResponse(reqID, map[string]any{
 			"error":         reason,
 			"run_id":        run.ID,
@@ -1488,24 +1501,33 @@ func (p *Proxy) transitionFailed(ctx context.Context, run *store.RunRecord, outp
 	return err
 }
 
+// transitionUncertain records what the downstream reported, then marks the run
+// UNCERTAIN.
 func (p *Proxy) transitionUncertain(ctx context.Context, run *store.RunRecord, reason string) error {
-	now := nowUTC()
-	run.State = engine.StateUncertain
-	run.ErrorSummary = reason
-	run.UpdatedAt = now
-	if err := p.completeDispatched(ctx, *run); err != nil {
-		return err
-	}
-	if _, err := p.store.AppendEvent(ctx, p.identity, proof.Event{
+	return p.markUncertain(ctx, run, reason, proof.Event{
 		RunID:          run.ID,
 		ActionName:     run.ActionName,
 		IdempotencyKey: run.IdempotencyKey,
 		EventType:      proof.EventTargetReported,
-		TimestampUTC:   now,
+		TimestampUTC:   nowUTC(),
 		Actor:          "downstream-mcp",
 		Summary:        reason,
-	}); err != nil {
+	})
+}
+
+// markUncertain persists the run as UNCERTAIN, then appends before and the
+// uncertain event.
+func (p *Proxy) markUncertain(ctx context.Context, run *store.RunRecord, reason string, before ...proof.Event) error {
+	run.State = engine.StateUncertain
+	run.ErrorSummary = reason
+	run.UpdatedAt = nowUTC()
+	if err := p.completeDispatched(ctx, *run); err != nil {
 		return err
+	}
+	for _, ev := range before {
+		if _, err := p.store.AppendEvent(ctx, p.identity, ev); err != nil {
+			return err
+		}
 	}
 	if _, err := p.store.AppendEvent(ctx, p.identity, proof.Event{
 		RunID:          run.ID,

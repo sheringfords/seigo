@@ -11,6 +11,7 @@ package proxy_test
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"io"
 	"path/filepath"
@@ -21,7 +22,9 @@ import (
 
 	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/proof"
+	"github.com/sheringfords/seigo/internal/protocol"
 	"github.com/sheringfords/seigo/internal/proxy"
+	"github.com/sheringfords/seigo/internal/reconcile"
 	"github.com/sheringfords/seigo/internal/store"
 )
 
@@ -30,6 +33,8 @@ type recordingDownstream struct {
 	seen []string // method, or "response:<id>" for a client response
 	// raw, when set, returns lines to send instead of the usual reply.
 	raw func(method string, id json.RawMessage) []string
+	// store is the proxy's store, set by allowlistSessionWith.
+	store *store.Store
 }
 
 func (d *recordingDownstream) serve(in io.Reader, out io.WriteCloser) {
@@ -84,6 +89,7 @@ func allowlistSessionWith(t *testing.T, down *recordingDownstream, opts proxy.Op
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
+	down.store = st
 	opts.Store, opts.Identity, opts.WorkDir, opts.CallTimeout = st, id, dir, 2*time.Second
 	if opts.Scope == "" {
 		opts.Scope = "svc"
@@ -244,5 +250,71 @@ func TestStdioAmbiguousDownstreamMessages(t *testing.T) {
 		if uncertain := strings.Contains(string(raw), "UNCERTAIN"); uncertain != (name != "d") {
 			t.Fatalf("%s: %s", outcome[name], raw)
 		}
+	}
+}
+
+type fixedProbe reconcile.Verdict
+
+func (fixedProbe) Name() string { return "fixed" }
+func (p fixedProbe) Probe(context.Context, reconcile.ProbeRequest) reconcile.ProbeResult {
+	return reconcile.ProbeResult{Verdict: reconcile.Verdict(p), Driver: "fixed", Reason: "test"}
+}
+
+// Sixth review: an ambiguous stdio reply records no target_reported event, and
+// the run is not sent again by itself, not even to a deduplicating tool or
+// after a probe finds no write. The control, an empty result, is retried.
+func TestStdioAmbiguousReplyIsNotRetried(t *testing.T) {
+	const ambiguous, empty = `"result":{},"error":{"code":-1,"message":"x"}`, `"result":null`
+	for _, c := range []struct {
+		name, reply string
+		target      config.TargetConfig
+		drivers     map[string]reconcile.Driver
+		calls       int
+		detail      string
+	}{
+		{"dedupe", ambiguous, config.TargetConfig{Effect: "idempotent", DedupeRetention: "24h"}, nil, 1, protocol.AmbiguousReplyReason},
+		{"dedupe, control", empty, config.TargetConfig{Effect: "idempotent", DedupeRetention: "24h"}, nil, 2, ""},
+		// The probe's own refusal is told apart from the quiescence window by its detail.
+		{"probe absent", ambiguous, config.TargetConfig{Effect: "compensatable"}, map[string]reconcile.Driver{"pay": fixedProbe(reconcile.VerdictConfirmedAbsent)}, 1, protocol.AmbiguousReplyReason},
+		{"probe absent, control", empty, config.TargetConfig{Effect: "compensatable"}, map[string]reconcile.Driver{"pay": fixedProbe(reconcile.VerdictConfirmedAbsent)}, 1, "quiescence_pending"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			calls := 0
+			down := &recordingDownstream{raw: func(method string, id json.RawMessage) []string {
+				if method != "tools/call" {
+					return nil
+				}
+				if calls++; calls > 1 {
+					return []string{`{"jsonrpc":"2.0","id":` + string(id) + `,"result":{}}`}
+				}
+				return []string{`{"jsonrpc":"2.0","id":` + string(id) + `,` + c.reply + `}`}
+			}}
+			c.target.BaseURL = "http://127.0.0.1:1"
+			opts := proxy.Options{Drivers: c.drivers, Config: &config.Config{Version: 1, Targets: map[string]config.TargetConfig{"svc": c.target}}}
+			call := func(id string) string {
+				return `{"jsonrpc":"2.0","id":"` + id + `","method":"tools/call","params":{"name":"pay","arguments":{"n":1}}}`
+			}
+			_, resp := allowlistSessionWith(t, down, opts, []string{call("one"), call("two")})
+			second, _ := json.Marshal(resp[`"two"`])
+			if calls != c.calls || !strings.Contains(string(second), c.detail) {
+				t.Fatalf("sent %d times, second reply %s", calls, second)
+			}
+			runs, err := down.store.ListRuns(t.Context(), 10)
+			if err != nil || len(runs) != 1 {
+				t.Fatalf("runs %v: %v", runs, err)
+			}
+			events, err := down.store.ListEvents(t.Context(), runs[0].ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var reported, uncertain bool
+			for _, ev := range events {
+				reported = reported || ev.EventType == proof.EventTargetReported
+				uncertain = uncertain || ev.EventType == proof.EventUncertain
+			}
+			if !uncertain || reported != (c.reply == empty) {
+				t.Fatalf("uncertain event %v, target_reported event %v", uncertain, reported)
+			}
+		})
 	}
 }

@@ -257,6 +257,13 @@ keys with `identity.ForMCPTool(scope, …)`.
 | Ambiguous MCP response reported as success | I2 | `server.TestAmbiguousMCPOutcomeIsUncertain` |
 | Ambiguous MCP response cached | I2 | `server.TestAmbiguousReadIsNotCached` |
 | Ambiguous stdio server request remembered | I2 | `proxy.TestStdioAmbiguousDownstreamMessages` |
+| Message with result and error accepted | I2 | `server.TestAmbiguousMCPOutcomeIsUncertain` |
+| Malformed SSE event skipped | I2 | `server.TestDetectMCPErrorReadsEveryEvent` |
+| Ambiguous HTTP outcome retried | I2 | `server.TestAmbiguousOutcomeIsNotRetried` |
+| Ambiguous HTTP outcome retried after an absent probe | I2 | `server.TestAmbiguousOutcomeIsNotRetried` |
+| Ambiguous stdio outcome retried | I2 | `proxy.TestStdioAmbiguousReplyIsNotRetried` |
+| Ambiguous stdio outcome retried after an absent probe | I2 | `proxy.TestStdioAmbiguousReplyIsNotRetried` |
+| Ambiguous stdio reply recorded as reported | I2 | `proxy.TestStdioAmbiguousReplyIsNotRetried` |
 | Message with method and result accepted | I2 | `server.TestUnreadableResponseRecordsNoServerRequest` |
 | Dispatch gate skips the quarantine | I3 | `server.TestDispatchGateChecksQuarantine` |
 | Agent named `*` is the wildcard | I3 | `server.TestWildcardQuarantineNeedsGlobalOperator` |
@@ -431,6 +438,15 @@ A fifth review left these.
 | **An ambiguous response proves no outcome.** The envelope of every message in the response to an admitted HTTP-MCP call is checked before the outcome is classified: exact spelling, no repeated member, no `method` with `result` or `error`, one `result.isError`. A violation, or an SSE event that is not JSON-RPC, leaves the run `UNCERTAIN` with `X-Seigo-MCP-Warning`. The stdio proxy applies the same check to the reply of a call. | `server.TestAmbiguousMCPOutcomeIsUncertain`, `proxy.TestStdioAmbiguousDownstreamMessages`, `protocol.TestCheckExactEnvelopeMembers` | Ambiguous keys inside a tool's own data do not change the outcome. When a run is dispatched by approval, the approver sees the `UNCERTAIN` run but not the warning header. |
 | **Ambiguous stdio messages are not remembered** as server requests, so an answer to one is dropped. | `proxy.TestStdioAmbiguousDownstreamMessages` | The message itself still reaches the client. |
 | **Read-only responses with a warning are not cached.** | `server.TestAmbiguousReadIsNotCached` | — |
+
+A sixth review left these.
+
+| Fix | Tests | Gaps |
+|---|---|---|
+| **A message with both `result` and `error` is ambiguous** (JSON-RPC 2.0 §5), also when one of them is `null`. The HTTP outcome is classified from the same messages the envelope check reads, and every one of them must be readable, whichever events surround it. | `protocol.TestCheckExactEnvelopeMembers`, `server.TestAmbiguousMCPOutcomeIsUncertain`, `server.TestDetectMCPErrorReadsEveryEvent` | A server that sends `"error": null` beside a result, as JSON-RPC 1.0 did, leaves each call `UNCERTAIN`. |
+| **An ambiguous stdio reply records no `target_reported` event**, as on HTTP. | `proxy.TestStdioAmbiguousReplyIsNotRetried` | An empty, non-object or non-boolean-`isError` result, and a failure mid-call, still record one. |
+| **A run left `UNCERTAIN` by an ambiguous reply is never sent again automatically**, on HTTP or stdio, whatever its effect class and even if a probe finds no write. An operator reconciles it; a probe that confirms the write still does so too. | `server.TestAmbiguousOutcomeIsNotRetried`, `proxy.TestStdioAmbiguousReplyIsNotRetried` | The mark is the beginning of the stored reason, which is not signed. This includes read-only calls that were admitted as runs, and replies that are not JSON at all. The probe-absent path on stdio is tested through its refusal only: the control stops at the quiescence window. |
+| **A replayed 4xx response keeps `X-Seigo-MCP-Warning`**, and so does the `409` for an ambiguous run. | `server.TestAmbiguousFailureReplayKeepsWarning`, `server.TestAmbiguousMCPOutcomeIsUncertain` | The content type is not stored: a stored body that does not begin like JSON is read as SSE. |
 
 **Tool snapshot freshness contract.** The `tool_schema_hash` pinned on a run
 is the digest of the tool's definition in the *last* `tools/list` response

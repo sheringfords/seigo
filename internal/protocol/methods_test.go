@@ -52,6 +52,8 @@ func TestCheckExactEnvelopeMembers(t *testing.T) {
 		`{"jsonrpc":"2.0","id":1,"method":"ping","result":{}}`,
 		`{"jsonrpc":"2.0","id":1,"method":"ping","result":null}`,
 		`{"jsonrpc":"2.0","id":1,"method":"ping","error":{"code":1,"message":"x"}}`,
+		`{"jsonrpc":"2.0","id":1,"result":{},"error":{"code":-1,"message":"x"}}`,
+		`{"jsonrpc":"2.0","id":1,"result":{},"error":null}`,
 		`{"jsonrpc":"2.0","id":1,"result":{},"result":{}}`,
 		`{"jsonrpc":"2.0","id":1,"error":{"code":1},"error":null,"result":{}}`,
 		`{"jsonrpc":"2.0","id":1,"result":{"isError":true,"isError":false}}`,

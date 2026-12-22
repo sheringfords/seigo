@@ -1310,6 +1310,9 @@ func (s *Server) handleExistingRESTRun(
 		w.Header().Set("X-Seigo-Deduplicated", "true")
 		w.Header().Set("Content-Type", "application/json")
 		if existing.TargetOutput != "" && existing.ExitCode != nil && *existing.ExitCode >= 200 && *existing.ExitCode < 600 {
+			if isMCP && storedMCPAmbiguous([]byte(existing.TargetOutput)) {
+				w.Header().Set(headerMCPWarning, warnAmbiguousResponse)
+			}
 			w.WriteHeader(*existing.ExitCode)
 			out := []byte(existing.TargetOutput)
 			if isMCP && len(incomingRPCID) > 0 {
@@ -1348,7 +1351,8 @@ func (s *Server) handleExistingRESTRun(
 		uncEffect := effectForRun(target, existing.Inputs)
 		uncRules := config.RulesFor(uncEffect)
 		blockedDetail := existing.ErrorSummary
-		if config.ProbeFreeRetryAllowed(uncEffect, uncRules, retentionForRun(target, existing.Inputs), existing.CreatedAt, s.now()) {
+		ambiguous := protocol.IsAmbiguousReply(existing.ErrorSummary)
+		if !ambiguous && config.ProbeFreeRetryAllowed(uncEffect, uncRules, retentionForRun(target, existing.Inputs), existing.CreatedAt, s.now()) {
 			// RFC-002: read_only / idempotent targets permit one bounded same-key
 			// re-dispatch without a probe (the target dedupes on Idempotency-Key).
 			ev := proof.Event{
@@ -1406,7 +1410,10 @@ func (s *Server) handleExistingRESTRun(
 					EventType: proof.EventProbeConfirmedAbsent, TimestampUTC: s.nowUTC(), Actor: autoActor,
 					Summary: probeRes.Reason, Details: map[string]any{"driver": probeRes.Driver, "evidence": probeRes.Evidence},
 				}
-				if !uncRules.AllowAbsentRetry {
+				if ambiguous {
+					probeEv.Summary = "probe confirmed absent, but the target's reply was ambiguous; human reconciliation required: " + probeRes.Reason
+					_, _ = s.store.AppendEvent(r.Context(), s.identity, probeEv)
+				} else if !uncRules.AllowAbsentRetry {
 					// RFC-002: a pivot (irreversible) effect is never retried automatically.
 					probeEv.Summary = fmt.Sprintf("probe confirmed absent, but effect class %s forbids automatic retry; human reconciliation required: %s", uncEffect, probeRes.Reason)
 					_, _ = s.store.AppendEvent(r.Context(), s.identity, probeEv)
@@ -1427,6 +1434,9 @@ func (s *Server) handleExistingRESTRun(
 				Event: "blocked_blind_replay", RunID: existing.ID, ActionName: existing.ActionName,
 				IdempotencyKey: existing.IdempotencyKey, State: existing.State, Detail: existing.ErrorSummary,
 			})
+		}
+		if ambiguous {
+			w.Header().Set(headerMCPWarning, warnOutcomeNotTrusted)
 		}
 		writeJSON(w, http.StatusConflict, map[string]any{
 			"error":                "blocked_blind_replay",
@@ -1841,8 +1851,8 @@ func (s *Server) dispatchRESTClaimed(
 		if envErr := checkMCPResponse(resp.Header.Get("Content-Type"), respBody); envErr != nil {
 			// Another parser could read another outcome: neither success
 			// nor failure is proven.
-			unparsable, reason = true, "ambiguous MCP upstream response (marking UNCERTAIN): "+envErr.Error()
-			w.Header().Set(headerMCPWarning, "ambiguous upstream response; outcome not trusted")
+			unparsable, reason = true, protocol.AmbiguousReplyReason+envErr.Error()
+			w.Header().Set(headerMCPWarning, warnOutcomeNotTrusted)
 		}
 		if unparsable {
 			if mErr := s.markProxyUncertain(finCtx, &run, reason); errors.Is(mErr, store.ErrLeaseLost) {
@@ -1893,7 +1903,7 @@ func (s *Server) dispatchRESTClaimed(
 		w.Header().Set("X-Seigo-State", run.State)
 		copyUpstreamHeaders(w.Header(), resp.Header, isMCP, injected)
 		if isMCP && errors.Is(checkMCPResponse(resp.Header.Get("Content-Type"), respBody), protocol.ErrAmbiguousEnvelope) {
-			w.Header().Set(headerMCPWarning, "ambiguous upstream response")
+			w.Header().Set(headerMCPWarning, warnAmbiguousResponse)
 		}
 		w.WriteHeader(statusCode)
 		_, _ = w.Write(respBody)
@@ -2467,13 +2477,22 @@ func (s *Server) handleHTTPMCPProxy(w http.ResponseWriter, r *http.Request) {
 	s.dispatchRESTClaimed(w, r.Context(), run, target, http.MethodPost, target.BaseURL, "application/json", rawBody, true, gc)
 }
 
-// detectMCPError parses JSON-RPC 2.0 responses (both application/json and text/event-stream SSE).
-// Returns (errReason, unparsable). Unparsable MCP responses fail closed to UNCERTAIN.
-func detectMCPError(contentType string, respBody []byte) (string, bool) {
-	checkJSON := func(payload []byte) (errMsg string, parsed bool) {
+// detectMCPError classifies the response to an MCP call (JSON or SSE) from the
+// messages protocol.MCPMessages reads, the same ones checkMCPResponse checks.
+// Every message must be readable: one that is not makes the whole response
+// unparsable, whatever the others say, and the run UNCERTAIN.
+func detectMCPError(contentType string, respBody []byte) (errReason string, unparsable bool) {
+	msgs, ok := protocol.MCPMessages(contentType, respBody)
+	if !ok || bytes.HasPrefix(bytes.TrimSpace(respBody), []byte("[")) { // a batch does not answer one call
+		return "", true
+	}
+	answered := false
+	for _, m := range msgs {
+		if m.Method != "" {
+			continue // a notification or server request
+		}
 		var msg struct {
-			JSONRPC string `json:"jsonrpc"`
-			Error   *struct {
+			Error *struct {
 				Code    int    `json:"code"`
 				Message string `json:"message"`
 			} `json:"error"`
@@ -2481,59 +2500,19 @@ func detectMCPError(contentType string, respBody []byte) (string, bool) {
 				IsError bool `json:"isError"`
 			} `json:"result"`
 		}
-		if err := json.Unmarshal(payload, &msg); err != nil {
-			return "", false
-		}
-		if msg.Error != nil {
-			return fmt.Sprintf("MCP JSON-RPC error %d: %s", msg.Error.Code, msg.Error.Message), true
-		}
-		if msg.Result != nil {
-			if msg.Result.IsError {
-				return "MCP tool returned isError=true", true
-			}
+		if json.Unmarshal(m.Raw, &msg) != nil || (msg.Error == nil && msg.Result == nil) {
 			return "", true
 		}
-		return "", false
+		answered = true
+		switch {
+		case errReason != "": // the first error is reported
+		case msg.Error != nil:
+			errReason = fmt.Sprintf("MCP JSON-RPC error %d: %s", msg.Error.Code, msg.Error.Message)
+		case msg.Result.IsError:
+			errReason = "MCP tool returned isError=true"
+		}
 	}
-
-	if strings.Contains(strings.ToLower(contentType), "text/event-stream") {
-		var dataLines []string
-		foundValid := false
-		flushEvent := func() (string, bool) {
-			if len(dataLines) == 0 {
-				return "", false
-			}
-			payload := strings.Join(dataLines, "\n")
-			dataLines = dataLines[:0]
-			msg, ok := checkJSON([]byte(payload))
-			if ok {
-				foundValid = true
-			}
-			return msg, ok
-		}
-		for _, line := range strings.Split(strings.ReplaceAll(string(respBody), "\r\n", "\n"), "\n") {
-			if strings.HasPrefix(line, "data:") {
-				dataLines = append(dataLines, strings.TrimSpace(strings.TrimPrefix(line, "data:")))
-			} else if strings.TrimSpace(line) == "" {
-				if msg, _ := flushEvent(); msg != "" {
-					return msg, false
-				}
-			}
-		}
-		if msg, _ := flushEvent(); msg != "" {
-			return msg, false
-		}
-		if !foundValid {
-			return "", true
-		}
-		return "", false
-	}
-
-	errMsg, parsed := checkJSON(respBody)
-	if !parsed {
-		return "", true
-	}
-	return errMsg, false
+	return errReason, !answered
 }
 
 func rewriteJSONRPCID(respBody []byte, newID json.RawMessage) []byte {

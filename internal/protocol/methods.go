@@ -29,6 +29,18 @@ var DefaultMCPPassthroughMethods = []string{
 // them differently.
 var ErrAmbiguousEnvelope = errors.New("protocol: ambiguous JSON-RPC envelope")
 
+// AmbiguousReplyReason begins the stored reason of a run left UNCERTAIN
+// because the reply to its call was not exactly one readable JSON-RPC outcome.
+const AmbiguousReplyReason = "ambiguous MCP upstream response (marking UNCERTAIN): "
+
+// IsAmbiguousReply reports whether an UNCERTAIN run's reason is an ambiguous
+// reply. The target did answer, so Seigo never sends such a run again by
+// itself, whatever its effect class: an operator or a probe that confirms the
+// write must reconcile it.
+func IsAmbiguousReply(reason string) bool {
+	return strings.HasPrefix(reason, AmbiguousReplyReason)
+}
+
 // MCPToolsCall is the one method that goes through admission.
 const MCPToolsCall = "tools/call"
 
@@ -122,7 +134,8 @@ func classifiedMembers(raw []byte, names map[string]string) (map[string]json.Raw
 // decoder would read such a member; an exact-matching downstream server
 // would not, so Seigo and the server would disagree about the message. For
 // the same reason it rejects a message that is both a request (method) and a
-// response (result or error), and one that repeats a classified member or
+// response (result or error), one that has both result and error (JSON-RPC
+// 2.0 section 5), even when one of them is null, and one that repeats a classified member or
 // result.isError.
 func CheckExactEnvelopeMembers(raw []byte) error {
 	top, err := classifiedMembers(raw, envelopeMembers)
@@ -133,6 +146,10 @@ func CheckExactEnvelopeMembers(raw []byte) error {
 		if _, err := classifiedMembers(res, map[string]string{FoldKey("isError"): "isError"}); err != nil {
 			return err
 		}
+	}
+	_, hasResult := top["result"]
+	if _, hasError := top["error"]; hasResult && hasError {
+		return fmt.Errorf("%w: a message cannot have both result and error", ErrAmbiguousEnvelope)
 	}
 	if _, isRequest := top["method"]; isRequest {
 		for _, k := range []string{"result", "error"} {
