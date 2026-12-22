@@ -220,6 +220,29 @@ func (c *Coordinator) AdmitEgress(ctx context.Context, session, intentID string)
 	return outcome
 }
 
+// ReleaseEgress undoes AdmitEgress for an intent whose bytes were never sent:
+// the intent is pending again and its approval unused. If the epoch was
+// abandoned meanwhile, the intent is cancelled and the approval invalidated,
+// as the abandonment would have done.
+func (c *Coordinator) ReleaseEgress(ctx context.Context, session, intentID string) error {
+	return c.mutate(ctx, session, func(l *SessionLedger) error {
+		in, ok := l.Intents[intentID]
+		if !ok || in.Phase != PhaseEgressAdmitted {
+			return ErrIntentPhase
+		}
+		abandoned := slices.Contains(l.Abandoned, in.Epoch)
+		if a, ok := l.Approvals[in.ApprovalID]; ok && a.Consumed && a.ConsumedBy == intentID {
+			a.Consumed, a.ConsumedBy, a.Invalidated = false, "", abandoned
+		}
+		l.Seq++
+		in.Phase, in.Order = PhasePending, l.Seq
+		if abandoned {
+			in.Phase = PhaseCancelled
+		}
+		return nil
+	})
+}
+
 // Settle records that an egress-admitted intent was observed or reconciled.
 func (c *Coordinator) Settle(ctx context.Context, session, intentID string) error {
 	return c.mutate(ctx, session, func(l *SessionLedger) error {

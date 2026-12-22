@@ -81,7 +81,7 @@
   sends are resolved inside its own tenant. A global operator names another
   tenant's session or saga as `tenant/<tenant>/<id>`; anyone else gets
   `403` or `404`. A quarantine stops at the tenant boundary, `*` needs a
-  global operator, and `X-Seigo-Parent-Run-Id` may not name another tenant's
+  global operator (also without authentication, so it is refused there), and `X-Seigo-Parent-Run-Id` may not name another tenant's
   run (`400`). Leases, concurrency keys and git fencing remain global to
   operators.
 - **Approvals use signed one-shot tokens.** `POST /v1/runs/{id}/approval-token`
@@ -117,6 +117,10 @@
   `epoch_abandoned` event, and the pre-dispatch gate refuses any that remain
   (`409 epoch-abandoned`). The maintenance sweep finishes an interrupted
   rollback.
+- **Quarantine covers the run itself.** A run quarantined by its own ID is
+  refused at approval and before dispatch (`403 quarantined`). The principal
+  name `*` is reserved: `seigo serve` refuses to start with it, and
+  `X-Seigo-Agent-Id: *` is `400`.
 - **Per-resource frontiers.** A run with `X-Seigo-Resource-Key` claims the
   resource's frontier at its epoch just before dispatch. A run planned in an
   older epoch than an effect already dispatched on that resource is refused
@@ -289,9 +293,9 @@
   Merkle roots and trace validation.
 - **Independent-review fixes.** An independent review of the Phase C head
   found cross-tenant rollback, dispatch under stale IFC clearance and nine
-  smaller defects. A second review narrowed the rest to eight. All are fixed
-  with regression tests, and 28 more mutants cover them (73 overlay mutants
-  in total). See evidence §2.10, including the
+  smaller defects. A second review narrowed the rest to eight and a third to
+  five. All are fixed with regression tests, and 35 more mutants cover them
+  (80 overlay mutants in total). See evidence §2.10, including the
   tool snapshot freshness contract.
 
 ### Documented scope limits for 1.0

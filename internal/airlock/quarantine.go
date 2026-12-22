@@ -313,7 +313,14 @@ const (
 	KindAgent Kind = "agent"
 	KindRun   Kind = "run"
 	KindTx    Kind = "tx"
+	// KindAll fences every agent. Only this kind does: the agent, run and
+	// saga kinds never act as a wildcard, whatever ID they are given.
+	KindAll Kind = "all"
 )
+
+// wildcard is the stored agent ID of a KindAll quarantine, and the target
+// that Resolve reads as one. It is not a usable agent name.
+const wildcard = "*"
 
 // Limits confines a quarantine to the runs and agents its operator may act
 // on. A run the limit refuses is neither fenced nor followed, so the cut
@@ -338,7 +345,8 @@ func (l Limits) agent(id string) (bool, error) {
 	return l.Agent(id)
 }
 
-// Resolve reports what target names when the caller did not say: a recorded
+// Resolve reports what target names when the caller did not say: "*" is every
+// agent, then a recorded
 // run, then a transaction (recorded, or with the prefix tx: or tx_), then an
 // agent.
 func (a *Airlock) Resolve(target string) (Kind, error) {
@@ -350,6 +358,9 @@ func (a *Airlock) Resolve(target string) (Kind, error) {
 }
 
 func resolveKind(ps *persistedState, target string) Kind {
+	if target == wildcard {
+		return KindAll
+	}
 	if _, ok := ps.Nodes[target]; ok {
 		return KindRun
 	}
@@ -451,7 +462,7 @@ func computeQuarantine(ps *persistedState, kind Kind, target, reason string, lim
 		}
 		runs[id] = true
 		queue = append(queue, id)
-		if agent := ps.Nodes[id].AgentID; agent != "" && !agents[agent] {
+		if agent := ps.Nodes[id].AgentID; agent != "" && agent != wildcard && !agents[agent] {
 			if ok, err = lim.agent(agent); err != nil {
 				return err
 			}
@@ -462,11 +473,17 @@ func computeQuarantine(ps *persistedState, kind Kind, target, reason string, lim
 		return nil
 	}
 	switch kind {
+	case KindAll:
+		target = wildcard
+		agents[wildcard] = true
 	case KindRun:
 		if err := visit(target); err != nil {
 			return nil, err
 		}
 	case KindTx, KindAgent:
+		if kind == KindAgent && target == wildcard {
+			return nil, errors.New("an agent named \"*\" cannot be quarantined: \"*\" is the wildcard for every agent")
+		}
 		if kind == KindTx {
 			txs[target] = true
 		} else {

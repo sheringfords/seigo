@@ -65,7 +65,33 @@ func (s *Server) authenticate(r *http.Request) (authPrincipal, bool) {
 	return s.authenticateIdentity(r)
 }
 
+// reservedPrincipal is the quarantine wildcard. A principal of that name could
+// not be told apart from "every principal", so it never authenticates.
+const reservedPrincipal = "*"
+
+// Validate rejects a configuration that names the reserved principal.
+func (a AuthConfig) Validate() error {
+	reserved := a.GlobalOperators[reservedPrincipal] || a.MTLSOperators[reservedPrincipal]
+	for _, tokens := range []map[string]string{a.AgentTokens, a.OperatorTokens} {
+		for _, name := range tokens {
+			reserved = reserved || strings.TrimSpace(name) == reservedPrincipal
+		}
+	}
+	if _, ok := a.PrincipalTenants[reservedPrincipal]; ok || reserved {
+		return fmt.Errorf("the principal name %q is reserved", reservedPrincipal)
+	}
+	return nil
+}
+
 func (s *Server) authenticateIdentity(r *http.Request) (authPrincipal, bool) {
+	p, ok := s.identify(r)
+	if strings.TrimSpace(p.Principal) == reservedPrincipal {
+		return authPrincipal{}, false
+	}
+	return p, ok
+}
+
+func (s *Server) identify(r *http.Request) (authPrincipal, bool) {
 	var mesh *MeshIdentity
 	if r.TLS != nil && len(r.TLS.PeerCertificates) > 0 {
 		id, err := MTLSIdentity(r, MTLSOptions{AllowCNOnly: s.allowCNOnly})

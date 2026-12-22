@@ -74,6 +74,10 @@ func (s *Server) buildGuardRequest(r *http.Request, principal authPrincipal, act
 		}
 	}
 
+	if agentID == reservedPrincipal {
+		return guard.Request{}, fmt.Errorf("%w: X-Seigo-Agent-Id: %q is reserved", guard.ErrInvalidGuardInput, agentID)
+	}
+
 	transport := "http"
 	if strings.HasPrefix(actionName, "mcp:") {
 		transport = "mcp"

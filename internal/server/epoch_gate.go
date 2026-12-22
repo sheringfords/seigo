@@ -9,9 +9,11 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/epoch"
+	"github.com/sheringfords/seigo/internal/guard"
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/store"
 )
@@ -39,6 +41,7 @@ import (
 // and consumed by the first intent admitted to egress with it.
 
 const (
+	problemTypeQuarantined           = "https://seigo.dev/problems/quarantined"
 	problemTypeEpochAbandoned        = "https://seigo.dev/problems/epoch-abandoned"
 	problemTypeStaleResourceFrontier = "https://seigo.dev/problems/stale-resource-frontier"
 	problemTypeEpochApproval         = "https://seigo.dev/problems/epoch-approval-unusable"
@@ -178,11 +181,16 @@ func (s *Server) registerRunIntent(ctx context.Context, run store.RunRecord) err
 	return s.abandon.RegisterIntent(ctx, session, run.ID, ep, run.Inputs["_guard_approval_id"])
 }
 
-// epochGate refuses a run whose admitting epoch was superseded or
-// abandoned, claims its resource frontier, and only then admits its intent
-// to egress, which consumes the epoch approval: a refused or failed frontier
-// claim leaves the approval usable. A run that is refused after its claim has
-// advanced the frontier only to its own epoch.
+// epochGate refuses a run whose admitting epoch was superseded or abandoned,
+// whose resource frontier is newer, or whose epoch approval is unusable. The
+// frontier claim comes last, so a refused run never becomes the frontier's
+// recorded owner:
+//
+//  1. read the frontier and refuse a stale run;
+//  2. admit the intent to egress, which consumes the epoch approval;
+//  3. claim the frontier. If that fails (a newer epoch claimed it since step
+//     1, or storage failed), nothing was sent, so step 2 is undone and the
+//     approval stays usable.
 func (s *Server) epochGate(ctx context.Context, run store.RunRecord) *gateError {
 	session, ep := run.Inputs["_guard_session_id"], runEpoch(run)
 	if session == "" || ep == 0 {
@@ -205,11 +213,13 @@ func (s *Server) epochGate(ctx context.Context, run store.RunRecord) *gateError 
 	if st.SupersededEpoch[ep] || st.RolledBack[run.Inputs["_seigo_epoch_branch"]] {
 		return abandoned("was rolled back")
 	}
-	if g := s.frontierGate(ctx, run); g != nil {
+	if g := s.frontierGate(ctx, run, false); g != nil {
 		return g
 	}
+	admitted := false
 	switch err := s.abandon.AdmitEgress(ctx, session, run.ID); {
 	case err == nil:
+		admitted = true
 	case errors.Is(err, epoch.ErrEpochAbandoned):
 		return abandoned("was abandoned")
 	case errors.Is(err, epoch.ErrApprovalUnusable):
@@ -222,6 +232,17 @@ func (s *Server) epochGate(ctx context.Context, run store.RunRecord) *gateError 
 	default:
 		return &gateError{status: http.StatusInternalServerError, code: "epoch_ledger_unavailable", detail: err.Error()}
 	}
+	if g := s.frontierGate(ctx, run, true); g != nil {
+		// An intent admitted by an earlier attempt stays admitted: that
+		// attempt may have been sent. If the release fails, the approval
+		// stays consumed.
+		if admitted {
+			relCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cancel()
+			_ = s.abandon.ReleaseEgress(relCtx, session, run.ID)
+		}
+		return g
+	}
 	return nil
 }
 
@@ -231,14 +252,21 @@ func frontierKey(session, resource string) string {
 	return "s:" + url.PathEscape(session) + "/" + resource
 }
 
-// frontierGate claims the resource frontier for a run that names a
-// resource and was admitted in an epoch.
-func (s *Server) frontierGate(ctx context.Context, run store.RunRecord) *gateError {
+// frontierGate checks the resource frontier of a run that names a resource
+// and was admitted in an epoch, and claims it when claim is set.
+func (s *Server) frontierGate(ctx context.Context, run store.RunRecord, claim bool) *gateError {
 	resource, ep := strings.TrimSpace(run.Inputs["_guard_resource_key"]), runEpoch(run)
 	if resource == "" || ep == 0 {
 		return nil
 	}
-	f, err := s.store.ClaimResourceFrontier(ctx, run.TenantID, frontierKey(run.Inputs["_guard_session_id"], resource), ep, run.ID, s.nowUTC())
+	key := frontierKey(run.Inputs["_guard_session_id"], resource)
+	var f store.ResourceFrontier
+	var err error
+	if claim {
+		f, err = s.store.ClaimResourceFrontier(ctx, run.TenantID, key, ep, run.ID, s.nowUTC())
+	} else if f, _, err = s.store.GetResourceFrontier(ctx, run.TenantID, key); err == nil && f.Epoch > ep {
+		err = store.ErrStaleResourceFrontier
+	}
 	if errors.Is(err, store.ErrStaleResourceFrontier) {
 		detail := fmt.Sprintf("resource %q is at epoch %d (run %s); this run was admitted in epoch %d", resource, f.Epoch, f.RunID, ep)
 		_, _ = s.store.AppendEvent(ctx, s.identity, proof.Event{
@@ -257,9 +285,13 @@ func (s *Server) frontierGate(ctx context.Context, run store.RunRecord) *gateErr
 }
 
 // preDispatchGate is the last check before a claimed run's bytes leave the
-// gateway: semantic snapshot, IFC clearance, epoch abandonment, resource
-// frontier, epoch approval.
+// gateway: quarantine, semantic snapshot, IFC clearance, epoch abandonment,
+// epoch approval, resource frontier.
 func (s *Server) preDispatchGate(ctx context.Context, run store.RunRecord) *gateError {
+	if err := s.guards.CheckQuarantine(guard.RestoreFromRun(run, run.ActionName, s.ownerID)); err != nil {
+		return &gateError{status: http.StatusForbidden, problemType: problemTypeQuarantined, title: "Quarantined",
+			code: "quarantined", detail: err.Error()}
+	}
 	if err := s.checkSnapshot(ctx, run); err != nil {
 		if d, ok := asDrift(err); ok {
 			s.recordSnapshotDrift(ctx, run, "dispatch-gate", d)
@@ -271,7 +303,7 @@ func (s *Server) preDispatchGate(ctx context.Context, run store.RunRecord) *gate
 	if g := s.ifcClearanceGate(ctx, run, "dispatch-gate"); g != nil {
 		return g
 	}
-	return s.epochGate(ctx, run) // claims the frontier
+	return s.epochGate(ctx, run)
 }
 
 // failCancelledIntents fails every not-yet-dispatched run whose intent the
