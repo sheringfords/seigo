@@ -82,7 +82,9 @@ var envelopeMembers = map[string]string{
 // member names, or whose params.name / params.arguments, match a classified
 // member only case-insensitively (for example "Method" or "paramſ"). Go's
 // decoder would read such a member; an exact-matching downstream server
-// would not, so Seigo and the server would disagree about the message.
+// would not, so Seigo and the server would disagree about the message. For
+// the same reason it rejects a message that is both a request (method) and a
+// response (result or error).
 func CheckExactEnvelopeMembers(raw []byte) error {
 	var top map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &top); err != nil {
@@ -91,6 +93,13 @@ func CheckExactEnvelopeMembers(raw []byte) error {
 	for k := range top {
 		if want, ok := envelopeMembers[FoldKey(k)]; ok && k != want {
 			return fmt.Errorf("%w: member %q must be spelled %q", ErrAmbiguousEnvelope, k, want)
+		}
+	}
+	if _, isRequest := top["method"]; isRequest {
+		for _, k := range []string{"result", "error"} {
+			if _, both := top[k]; both {
+				return fmt.Errorf("%w: a message cannot have both method and %s", ErrAmbiguousEnvelope, k)
+			}
 		}
 	}
 	p, ok := top["params"]

@@ -117,13 +117,8 @@ func ApplyEffect(gp config.GuardPolicy, class config.EffectClass) config.GuardPo
 // CheckQuarantine refuses a request whose agent, parent run, saga or own run
 // is quarantined.
 func (k *Kernel) CheckQuarantine(req Request) error {
-	if err := k.Airlock.CheckAllowed(req.AgentID, req.ParentRunID, req.TxID); err != nil {
+	if err := k.Airlock.Check(airlock.Subject{AgentID: req.AgentID, ParentRunID: req.ParentRunID, RunID: req.RunID, TxID: req.TxID}); err != nil {
 		return fmt.Errorf("%w: %v", ErrQuarantined, err)
-	}
-	if req.RunID != "" {
-		if err := k.Airlock.CheckAllowed("", "", req.RunID); err != nil {
-			return fmt.Errorf("%w: %v", ErrQuarantined, err)
-		}
 	}
 	return nil
 }

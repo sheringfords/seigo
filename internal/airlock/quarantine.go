@@ -527,18 +527,30 @@ func computeQuarantine(ps *persistedState, kind Kind, target, reason string, lim
 	}, nil
 }
 
-// CheckAllowed fails closed with ErrQuarantined if global wildcard ("*"),
-// the agent, parent run, run ID, or tx ID lies inside a quarantined provenance
-// subgraph. Healthy branches return nil.
+// Subject names what an operation acts as. Each ID is compared only with
+// quarantines of its own kind, so a saga and a run with equal IDs never fence
+// each other. Empty fields are not checked.
+type Subject struct {
+	AgentID, ParentRunID, RunID, TxID string
+}
+
+// CheckAllowed is Check for an ID that may be a run or a transaction: it is
+// compared with both. Use Check when the kind is known.
 func (a *Airlock) CheckAllowed(agentID, parentRunID, txOrRunID string) error {
+	return a.Check(Subject{AgentID: agentID, ParentRunID: parentRunID, RunID: txOrRunID, TxID: txOrRunID})
+}
+
+// Check fails closed with ErrQuarantined if every agent ("*") or the
+// subject's agent, parent run, run or transaction is quarantined. A run whose
+// parent is quarantined is recorded as quarantined too.
+func (a *Airlock) Check(sub Subject) error {
+	aid, prid := strings.TrimSpace(sub.AgentID), strings.TrimSpace(sub.ParentRunID)
+	rid, txid := strings.TrimSpace(sub.RunID), strings.TrimSpace(sub.TxID)
 	if a.rel != nil {
 		ctx := context.Background()
 		if err := a.ensureLegacyMigrated(ctx); err != nil {
 			return fmt.Errorf("%w: airlock state error: %v", ErrQuarantined, err)
 		}
-		aid := strings.TrimSpace(agentID)
-		prid := strings.TrimSpace(parentRunID)
-		id := strings.TrimSpace(txOrRunID)
 		candidates := []string{"agent:*"}
 		if aid != "" {
 			candidates = append(candidates, "agent:"+aid)
@@ -546,19 +558,22 @@ func (a *Airlock) CheckAllowed(agentID, parentRunID, txOrRunID string) error {
 		if prid != "" {
 			candidates = append(candidates, "run:"+prid)
 		}
-		if id != "" {
-			candidates = append(candidates, "run:"+id, "tx:"+id)
+		if rid != "" {
+			candidates = append(candidates, "run:"+rid)
+		}
+		if txid != "" {
+			candidates = append(candidates, "tx:"+txid)
 		}
 		hit, reason, bad, err := a.rel.IsAnyQuarantined(ctx, candidates)
 		if err != nil {
 			return fmt.Errorf("%w: airlock state error: %v", ErrQuarantined, err)
 		}
 		if bad {
-			if prid != "" && hit == "run:"+prid && id != "" {
+			if prid != "" && hit == "run:"+prid && rid != "" {
 				_ = a.rel.UpsertQuarantines(ctx, []store.QuarantineRow{{
-					TargetID:      "run:" + id,
+					TargetID:      "run:" + rid,
 					Kind:          "run",
-					Reason:        "descendant of quarantined run " + parentRunID,
+					Reason:        "descendant of quarantined run " + prid,
 					QuarantinedAt: time.Now().UTC().Format("2006-01-02T15:04:05.000000Z"),
 					Active:        true,
 				}})
@@ -574,26 +589,23 @@ func (a *Airlock) CheckAllowed(agentID, parentRunID, txOrRunID string) error {
 	if reason, global := ps.QuarantinedAgents["*"]; global {
 		return fmt.Errorf("%w: global quarantine (*) active (%s)", ErrQuarantined, reason)
 	}
-	if reason, bad := ps.QuarantinedAgents[strings.TrimSpace(agentID)]; bad {
-		return fmt.Errorf("%w: agent %q is quarantined (%s)", ErrQuarantined, agentID, reason)
+	if reason, bad := ps.QuarantinedAgents[aid]; bad {
+		return fmt.Errorf("%w: agent %q is quarantined (%s)", ErrQuarantined, aid, reason)
 	}
-	if reason, bad := ps.QuarantinedRuns[strings.TrimSpace(parentRunID)]; bad {
-		if rid := strings.TrimSpace(txOrRunID); rid != "" {
+	if reason, bad := ps.QuarantinedRuns[prid]; bad {
+		if rid != "" {
 			_ = a.mutate(func(s *persistedState) error {
-				s.QuarantinedRuns[rid] = "descendant of quarantined run " + parentRunID
+				s.QuarantinedRuns[rid] = "descendant of quarantined run " + prid
 				return nil
 			})
 		}
-		return fmt.Errorf("%w: parent_run_id %q is quarantined (%s)", ErrQuarantined, parentRunID, reason)
+		return fmt.Errorf("%w: parent_run_id %q is quarantined (%s)", ErrQuarantined, prid, reason)
 	}
-	id := strings.TrimSpace(txOrRunID)
-	if id != "" {
-		if reason, bad := ps.QuarantinedRuns[id]; bad {
-			return fmt.Errorf("%w: run %q is quarantined (%s)", ErrQuarantined, id, reason)
-		}
-		if reason, bad := ps.QuarantinedTxs[id]; bad {
-			return fmt.Errorf("%w: tx %q is quarantined (%s)", ErrQuarantined, id, reason)
-		}
+	if reason, bad := ps.QuarantinedRuns[rid]; bad {
+		return fmt.Errorf("%w: run %q is quarantined (%s)", ErrQuarantined, rid, reason)
+	}
+	if reason, bad := ps.QuarantinedTxs[txid]; bad {
+		return fmt.Errorf("%w: tx %q is quarantined (%s)", ErrQuarantined, txid, reason)
 	}
 	return nil
 }

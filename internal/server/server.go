@@ -280,6 +280,13 @@ func (s *Server) refuseShellAction(w http.ResponseWriter, run *store.RunRecord) 
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// Every route: the header names the agent when authentication is off.
+	for _, v := range r.Header.Values(protocol.HeaderAgentID) {
+		if strings.TrimSpace(v) == reservedPrincipal {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_guard_input", "detail": protocol.HeaderAgentID + `: "*" is reserved`})
+			return
+		}
+	}
 	r, ok := s.authenticateRequest(w, r)
 	if !ok {
 		return

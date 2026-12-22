@@ -1,6 +1,6 @@
 package server
 
-// Regression tests for the third v0.8 sign-off review.
+// Regression tests for the third and fourth v0.8 sign-off reviews.
 //
 // Evidence class: implementation. The tests drive the real HTTP handlers over
 // a real SQLite store. Rows, lineage and frontiers that the API cannot
@@ -317,6 +317,8 @@ func TestUnreadableResponseRecordsNoServerRequest(t *testing.T) {
 		"not an object":     sse(ask, `7`),
 		"broken batch item": sse(`[` + ask + `,7]`),
 		"repeated key":      sse(ask, `{"jsonrpc":"2.0","id":2,"id":3,"method":"roots/list"}`),
+		"request+result":    sse(ask, `{"jsonrpc":"2.0","id":1,"method":"ping","result":{}}`),
+		"request+error":     sse(`{"jsonrpc":"2.0","id":9,"method":"roots/list","error":{"code":1,"message":"x"}}`),
 		"case variant":      sse(ask, `{"jsonrpc":"2.0","id":1,"Result":{}}`),
 	} {
 		reply = r
@@ -431,6 +433,144 @@ func TestRefusedApprovalLeavesFrontierUnchanged(t *testing.T) {
 	for i := range 8 {
 		if _, ok := frontier(fmt.Sprintf("race-%d", i)); ok != (i == winner) {
 			t.Fatalf("run %d (winner %d): frontier claimed = %v", i, winner, ok)
+		}
+	}
+}
+
+// Fourth review, High 1: a saga quarantine fences the saga of that ID, not a
+// run that happens to have the same ID, and the other way round.
+func TestRunAndSagaQuarantinesDoNotCollide(t *testing.T) {
+	e := openTenants(t)
+	e.s.auth.OperatorTokens["dflt-op"], e.s.auth.AgentTokens["dflt-agent"] = "dflt-boss", "dflt-worker"
+	submit := func(token, txID, body string) (int, map[string]any) {
+		return e.req(t, http.MethodPost, "/proxy/gated/pay", token, body, map[string]string{"X-Seigo-Tx-Id": txID})
+	}
+	if st, out := submit("acme-agent", "", `{"n":1}`); st != http.StatusAccepted {
+		t.Fatalf("submit: %d %v", st, out)
+	}
+	run := e.only(t, "acme")
+	if st, out := e.req(t, http.MethodPost, "/v1/quarantine", "dflt-op", `{"scope":"tx","target":"`+run.ID+`"}`, nil); st != http.StatusOK {
+		t.Fatalf("quarantine saga: %d %v", st, out)
+	}
+	if st, out := submit("dflt-agent", run.ID, `{"n":2}`); st != http.StatusForbidden || out["error"] != "quarantined" {
+		t.Fatalf("control: the quarantined saga: %d %v", st, out)
+	}
+	if st, out := e.req(t, http.MethodPost, "/v1/runs/"+run.ID+"/approve", "acme-op", `{}`, nil); st != http.StatusOK || e.applied.Load() != 1 {
+		t.Fatalf("another tenant's saga quarantine blocked the run: %d %v", st, out)
+	}
+
+	if st, out := submit("dflt-agent", "", `{"n":3}`); st != http.StatusAccepted {
+		t.Fatalf("submit: %d %v", st, out)
+	}
+	own := e.only(t, "default")
+	if st, out := e.req(t, http.MethodPost, "/v1/quarantine", "dflt-op", `{"target":"`+own.ID+`"}`, nil); st != http.StatusOK {
+		t.Fatalf("quarantine run: %d %v", st, out)
+	}
+	if st, out := submit("dflt-agent", own.ID, `{"n":4}`); st != http.StatusAccepted {
+		t.Fatalf("a run quarantine blocked the saga of the same ID: %d %v", st, out)
+	}
+	st, out := e.req(t, http.MethodPost, "/v1/runs/"+own.ID+"/approve", "dflt-op", `{}`, nil)
+	wantDeny(t, st, out, "quarantined")
+}
+
+// Fourth review, High 2: removing fields the integrity check reads does not
+// skip it.
+func TestStoredRunWithoutPathFailsClosed(t *testing.T) {
+	for name, remove := range map[string][]string{
+		"path":               {"_http_path"},
+		"path and context":   {"_http_path", inputIFCContext},
+		"path, URL replaced": {"_http_path", "_http_url"},
+		"control":            nil,
+	} {
+		t.Run(name, func(t *testing.T) {
+			base, applied := phaseCUpstream(t)
+			dir := t.TempDir()
+			e, _ := openPhaseC(t, dir, base, applied, gatedMod(base))
+			st, out := e.req(t, http.MethodPost, "/proxy/gated/pay", "agent-test-token", `{"n":1}`, map[string]string{"X-Seigo-IFC-Session": e.session(t, "agent-test-token")})
+			if st != http.StatusAccepted {
+				t.Fatalf("submit: %d %v", st, out)
+			}
+			id := out["run_id"].(string)
+			rewriteInputs(t, dir, e.st, id, func(in map[string]string) {
+				if in[inputIFCContext] == "" {
+					t.Fatal("the run stores no IFC context")
+				}
+				for _, k := range remove {
+					delete(in, k)
+				}
+				if len(remove) == 2 && remove[1] == "_http_url" {
+					in["_http_url"] = base + "/admin"
+				}
+			})
+			run := (&phaseBEnv{s: e.s}).run(t, id)
+			if remove != nil {
+				if _, status, err := e.s.dispatchApprovedProxyRun(context.Background(), run, "gated", "supervisor"); err == nil || status != http.StatusConflict {
+					t.Fatalf("dispatch: %d %v", status, err)
+				}
+				if applied.Load() != 0 || (&phaseBEnv{s: e.s}).run(t, id).State != store.StateFailed {
+					t.Fatalf("applied %d", applied.Load())
+				}
+				if err := verifyStoredRequest(e.s.cfg.Targets["gated"], run); err == nil {
+					t.Fatal("verified")
+				}
+				return
+			}
+			if st, out := e.approve(t, id); st != http.StatusOK || applied.Load() != 1 {
+				t.Fatalf("control: %d %v", st, out)
+			}
+		})
+	}
+	t.Run("approval route", func(t *testing.T) {
+		base, applied := phaseCUpstream(t)
+		dir := t.TempDir()
+		e, _ := openPhaseC(t, dir, base, applied, gatedMod(base))
+		_, out := e.req(t, http.MethodPost, "/proxy/gated/pay", "agent-test-token", `{"n":1}`, map[string]string{"X-Seigo-IFC-Session": e.session(t, "agent-test-token")})
+		id := out["run_id"].(string)
+		rewriteInputs(t, dir, e.st, id, func(in map[string]string) { delete(in, "_http_path") })
+		st, out := e.approve(t, id)
+		if msg, _ := out["error"].(string); st != http.StatusConflict || !strings.Contains(msg, "does not match its admitted descriptor") || applied.Load() != 0 {
+			t.Fatalf("approve: %d %v", st, out)
+		}
+	})
+}
+
+// Fourth review, Medium: a client message that is both request and response
+// is refused, so it cannot pass as a request while answering the target.
+func TestRequestWithResultRefused(t *testing.T) {
+	e, m := openMCP(t, func(string) (string, string) { return "application/json", `{"jsonrpc":"2.0","id":1,"result":{}}` })
+	if st, out := e.req(t, http.MethodPost, "/mcp/svc", "agent-test-token", `{"jsonrpc":"2.0","id":1,"method":"ping","result":{}}`, nil); st != http.StatusBadRequest || rpcCode(out) != -32700 || len(m.seen) != 0 {
+		t.Fatalf("%d %v", st, out)
+	}
+	if st, out := e.req(t, http.MethodPost, "/mcp/svc", "agent-test-token", `{"jsonrpc":"2.0","id":1,"method":"ping"}`, nil); st != http.StatusOK {
+		t.Fatalf("control: %d %v", st, out)
+	}
+}
+
+// Fourth review, Low: X-Seigo-Agent-Id: * is refused on every route, with and
+// without authentication.
+func TestReservedAgentIDRefusedOnEveryRoute(t *testing.T) {
+	for _, auth := range []bool{true, false} {
+		e, m := openMCP(t, func(string) (string, string) { return "application/json", `{"jsonrpc":"2.0","id":1,"result":{}}` })
+		if !auth {
+			e.s.auth = AuthConfig{}
+		}
+		for _, c := range [][3]string{
+			{http.MethodPost, "/mcp/svc", `{"jsonrpc":"2.0","id":1,"method":"ping"}`},
+			{http.MethodPost, "/proxy/svc/x", `{"n":1}`},
+			{http.MethodPost, "/v1/ifc/sessions", ""},
+			{http.MethodGet, "/v1/runs", ""},
+		} {
+			for _, agent := range []string{" * ", "ok"} {
+				bad := agent != "ok"
+				st, out := e.req(t, c[0], c[1], "operator-test-token", c[2], map[string]string{"X-Seigo-Agent-Id": agent})
+				if (st == http.StatusBadRequest) != bad {
+					t.Fatalf("auth=%v %s agent %q: %d %v", auth, c[1], agent, st, out)
+				}
+				if bad && len(m.seen) != 0 {
+					t.Fatalf("%s reached the target", c[1])
+				}
+			}
+			m.seen = nil
 		}
 	}
 }
