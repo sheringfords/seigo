@@ -151,7 +151,7 @@ func parseLabelList(raw []string) (ifc.LabelSet, error) {
 
 func scopeView(c ifc.ChildScope) map[string]any {
 	return map[string]any{
-		"scope_id": c.ID, "parent_session": c.ParentSession, "labels": c.Labels.Labels(), "exit": c.Exit,
+		"scope_id": c.ID, "parent_session": c.ParentSession, "labels": c.Labels.Labels(), "exit": c.Exit, "exit_digest": c.ExitDigest,
 		"capacity_bits": c.CapacityBits, "state": c.State, "expires_at": c.ExpiresAt, "close_reason": c.CloseReason,
 	}
 }
@@ -187,6 +187,9 @@ func (s *Server) handleIFCForkScope(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case errors.Is(err, ifc.ErrInvalidShape), errors.Is(err, ifc.ErrInvalidScope):
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_exit_shape", "detail": err.Error()})
+		return
+	case errors.Is(err, ifc.ErrTooManyScopes):
+		writeJSON(w, http.StatusConflict, map[string]any{"error": "too_many_active_scopes", "detail": err.Error()})
 		return
 	case errors.Is(err, ifc.ErrUnknownSession):
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "unknown_session"})
@@ -244,9 +247,13 @@ func (s *Server) handleIFCScopeTaint(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, scopeView(c))
 }
 
-// handleIFCScopeExit returns a shape-conforming value to the parent with the
-// parent's (clean) labels and retires the child. A nonconforming value is a
-// 403 and also retires the child.
+// handleIFCScopeExit returns a shape-conforming value to the parent and
+// retires the child. The shape is the one fixed at fork: the body may repeat
+// it (exit or exit_digest), and a difference is a 403. The value carries the
+// parent's labels joined with the labels that could have influenced the
+// choice of the shape (ChildScope.ForkLabels), which are recorded on the
+// parent session before the value is returned. A refused exit also retires
+// the child.
 func (s *Server) handleIFCScopeExit(w http.ResponseWriter, r *http.Request) {
 	principal, ok := s.requireRole(w, r, RoleAgent)
 	if !ok {
@@ -254,14 +261,19 @@ func (s *Server) handleIFCScopeExit(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set(protocol.HeaderProtocol, protocol.ProtocolVersion)
 	var body struct {
-		Value json.RawMessage `json:"value"`
+		Value      json.RawMessage `json:"value"`
+		Exit       *ifc.ExitShape  `json:"exit"`
+		ExitDigest string          `json:"exit_digest"`
 	}
 	if !decodeStrictBody(w, r, &body) {
 		return
 	}
 	pName := ifcPrincipalName(principal, r)
-	value, c, err := s.ifcScopes.Exit(r.Context(), pName, r.PathValue("id"), body.Value)
+	value, c, err := s.ifcScopes.Exit(r.Context(), pName, r.PathValue("id"), body.Value, ifc.ExitClaim{Shape: body.Exit, Digest: body.ExitDigest})
 	switch {
+	case errors.Is(err, ifc.ErrShapeChanged):
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "appa_exit_shape_changed", "detail": err.Error(), "state": c.State})
+		return
 	case errors.Is(err, ifc.ErrExitShape), errors.Is(err, ifc.ErrInvalidShape):
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "appa_exit_nonconforming", "detail": err.Error(), "state": c.State})
 		return
@@ -278,6 +290,10 @@ func (s *Server) handleIFCScopeExit(w http.ResponseWriter, r *http.Request) {
 		var own ifc.LabelSet
 		own, err = s.ifcTracker.SessionLabels(r.Context(), parent)
 		plabels = plabels.Join(own)
+	}
+	if err == nil && !c.ForkLabels.FlowsTo(plabels) {
+		_, err = s.ifcTracker.RecordObservation(r.Context(), parent, "appa_exit_shape", c.ForkLabels)
+		plabels = plabels.Join(c.ForkLabels)
 	}
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})

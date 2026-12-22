@@ -66,7 +66,9 @@
   JSON-RPC members Seigo classifies on (`jsonrpc`, `id`, `method`, `params`,
   `result`, `error`, `params.name`, `params.arguments`) must be spelled
   exactly; `"Method"` is refused with `-32700`. A client's response to a
-  server request (no method, with `result` or `error`) is forwarded.
+  server request (no method, with `result` or `error`) is forwarded only if
+  Seigo saw the server ask, and only once. Unsolicited answers get `403` on
+  HTTP (`-32600`) and are dropped on stdio.
 - **Operators are scoped to their tenant.** Run list, get, approve,
   approval-token, reconcile, probe, proof, receipt, webhook approval and the
   `/v1/events` stream only show runs of the operator's bound tenant
@@ -74,8 +76,12 @@
   `global_operators:` in `seigo.yaml` for cross-tenant administrators.
   Deployments that bound agents to tenants but kept a single unbound
   operator must add that operator to `global_operators` or bind it.
-  `/v1/tx`, `/v1/quarantine`, leases, epochs and concurrency routes remain
-  global to operators.
+  Epochs, `/v1/tx`, `/v1/quarantine`, memory rollback and principal
+  revocation are scoped the same way: the session and saga IDs a caller
+  sends are resolved inside its own tenant. A global operator names another
+  tenant's session or saga as `tenant/<tenant>/<id>`; anyone else gets
+  `403` or `404`. Leases, concurrency keys and git fencing remain global to
+  operators.
 - **Approvals use signed one-shot tokens.** `POST /v1/runs/{id}/approval-token`
   returns an Ed25519-signed token bound to the run, its input hash, the
   authority incarnation and the approver. `POST /v1/runs/{id}/approve`
@@ -98,7 +104,8 @@
   `409` (`https://seigo.dev/problems/semantic-snapshot-drift`) and a signed
   `semantic_snapshot_drift` event, and nothing is sent. A refused approval
   does not consume its token. Runs stored before v0.8 carry no snapshot and
-  are not checked.
+  are not checked. A `tools/list` response (JSON or SSE) reaches the client
+  only after its definitions are stored; one Seigo cannot read is `502`.
 - **Rollback abandons the active epoch (T12).** Runs admitted with
   `X-Seigo-Session-Id` record `_seigo_epoch`/`_seigo_epoch_branch` and
   register an intent. `POST /v1/epochs/rollback` now abandons the session's
@@ -109,8 +116,9 @@
 - **Per-resource frontiers.** A run with `X-Seigo-Resource-Key` claims the
   resource's frontier at its epoch just before dispatch. A run planned in an
   older epoch than an effect already dispatched on that resource is refused
-  with `409` (`https://seigo.dev/problems/stale-resource-frontier`). Epochs of
-  one resource must come from one session.
+  with `409` (`https://seigo.dev/problems/stale-resource-frontier`).
+  Frontiers are kept per checkpoint session: writes to one resource from two
+  sessions are not ordered against each other.
 - **Memory.** `GET /v1/memory/retrieve` serves `memory.Retrieve` (tenant,
   reader, epoch, origin and derivation filtering).
   - `/v1/memory/query` and `/v1/memory/retrieve` exclude entries written in
@@ -152,6 +160,16 @@
   (with `X-Seigo-IFC-Session`) returns entries above the session's label and
   first records their labels on the session and principal in durable
   storage, so the taint survives restarts and reaches later sessions.
+- **Active child scopes restrict their principal.** While a tainted child
+  scope is active, every egress and memory write of the principal carries the
+  child's labels, even when `X-Seigo-IFC-Scope` is omitted. The exit shape is
+  fixed at fork; an exit that presents another shape is `403
+  appa_exit_shape_changed` and retires the child. A principal can hold at
+  most 64 active scopes.
+- **IFC clearance is checked again at approval and before dispatch.** A run
+  whose child scope was retired or expired, or whose submitter was tainted
+  since admission, is refused with `403`
+  (`https://seigo.dev/problems/ifc-clearance-stale`) and nothing is sent.
 - Taint inside a model (neural or causal taint the proxy cannot see) remains
   out of scope; see evidence §2.6.
 
@@ -164,6 +182,8 @@
   bundle with a `MerkleAttestation`; `seigo proof <run> --merkle-batch N
   --merkle-out FILE` writes one; `seigo verify <bundle> --merkle FILE
   [--merkle-head HEX]` checks it. The proof bundle format is unchanged.
+  `--merkle-head` without `--merkle` is a usage error, and
+  `?merkle=<batch>&verify=true` verifies the attestation it returns.
 
 ### Storage and recovery
 
@@ -210,6 +230,13 @@
   repair lease. The HTTP and CLI compensate commands still use whole-saga
   compensation.
 
+- **Uncertain inverses are not repeated.** Repair and whole-saga compensation
+  hold a step whose earlier inverse has no known outcome as
+  `COMPENSATION_UNCERTAIN`, unless the caller passes
+  `tx.WithIdempotentCompensate()` (or `RepairOptions.IdempotentCompensate`).
+  A late outcome of a superseded attempt is refused
+  (`tx.ErrStaleCompletion`), and only a `PENDING` step can commit.
+
 ### Tests and evidence
 
 - Mutation suite (`SEIGO_MUTATION=1 go test ./internal/conformance`) gains
@@ -246,13 +273,17 @@
   `StrictEpochGuard`). Finding: the guard kernel's exact-epoch check means a
   run admitted before `POST /v1/epochs/advance` can never be approved.
 - Twelve more mutants cover envelopes, child scopes, memory read taint,
-  Merkle roots and trace validation (45 overlay mutants in total).
+  Merkle roots and trace validation.
+- **Independent-review fixes.** An independent review of the Phase C head
+  found cross-tenant rollback, dispatch under stale IFC clearance and nine
+  smaller defects. All are fixed with regression tests, and 18 more mutants
+  cover them (63 overlay mutants in total). See evidence §2.10, including the
+  tool snapshot freshness contract.
 
 ### Documented scope limits for 1.0
 
-- Memory epoch/origin isolation is wired (above). `Settle` is not called,
-  so egress-admitted intents stay in the abandonment ledger. The stdio proxy
-  registers no intents and pins no snapshot.
+- Memory epoch/origin isolation is wired (above). The stdio proxy registers
+  no intents and pins no snapshot.
 - Minimal-region saga repair is library-level only.
 - The Speculator is not wired into HTTP routes. IFC envelopes are (above);
   envelopes carry no expiry or nonce and must cover the exact forwarded body.

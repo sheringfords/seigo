@@ -37,6 +37,42 @@ type Access struct {
 	// which lets a session read above its current label: the read taints it,
 	// so later egress from that session is judged with the memory's labels.
 	ObserveRead func(ctx context.Context, labels ifc.LabelSet) error
+	// ScopeID resolves a caller-supplied session or transaction ID to the
+	// stored ID inside the caller's tenant; an error refuses the request.
+	// UnscopeID is its inverse for responses. Nil means one shared namespace.
+	ScopeID   func(id string) (string, error)
+	UnscopeID func(id string) string
+	// AuthorizeRollback reports whether the caller may roll back entries of
+	// the named principal. It is not consulted for an empty principal, whose
+	// rollback is confined by ScopeID. Nil allows any principal.
+	AuthorizeRollback func(principal string) bool
+}
+
+// scope resolves caller-supplied IDs in place. It reports false (after a 403)
+// when one is refused.
+func (a Access) scope(w http.ResponseWriter, ids ...*string) bool {
+	if a.ScopeID == nil {
+		return true
+	}
+	for _, id := range ids {
+		out, err := a.ScopeID(*id)
+		if err != nil {
+			respond(w, http.StatusForbidden, map[string]string{"error": "session or transaction belongs to another tenant"})
+			return false
+		}
+		*id = out
+	}
+	return true
+}
+
+func (a Access) unscope(entries ...Entry) []Entry {
+	if a.UnscopeID != nil {
+		for i := range entries {
+			entries[i].SessionID = a.UnscopeID(entries[i].SessionID)
+			entries[i].TxID = a.UnscopeID(entries[i].TxID)
+		}
+	}
+	return entries
 }
 
 type AuthFunc func(*http.Request) (Access, bool)
@@ -114,6 +150,9 @@ func (m *Store) Handler(authFn AuthFunc) http.Handler {
 			}
 			e.Principal = access.Principal
 			e.Tenant = access.Tenant
+			if !access.scope(w, &e.SessionID, &e.TxID) {
+				return
+			}
 			if access.EpochValidator != nil {
 				if err := access.EpochValidator(r.Context(), e.Principal, e.SessionID, e.BranchID, e.Epoch); err != nil {
 					memoryError(w, ErrRolledBack)
@@ -126,7 +165,7 @@ func (m *Store) Handler(authFn AuthFunc) http.Handler {
 				memoryError(w, err)
 				return
 			}
-			respond(w, http.StatusCreated, out)
+			respond(w, http.StatusCreated, access.unscope(out)[0])
 		case "/v1/memory/query":
 			if r.Method != http.MethodGet {
 				w.Header().Set("Allow", "GET")
@@ -179,7 +218,7 @@ func (m *Store) Handler(authFn AuthFunc) http.Handler {
 				}
 				out = kept
 			}
-			respond(w, http.StatusOK, out)
+			respond(w, http.StatusOK, access.unscope(out...))
 		case "/v1/memory/retrieve":
 			if r.Method != http.MethodGet {
 				w.Header().Set("Allow", "GET")
@@ -194,6 +233,9 @@ func (m *Store) Handler(authFn AuthFunc) http.Handler {
 			rq := RetrievalQuery{
 				Tenant: access.Tenant, Principal: access.Principal, Reader: access.Principal,
 				SessionID: q.Get("session_id"), BranchID: q.Get("branch_id"), Current: access.Current, MaxResults: 32,
+			}
+			if !access.scope(w, &rq.SessionID) {
+				return
 			}
 			if p := q.Get("principal"); p != "" {
 				rq.Principal = p // another partition: its entries' Readers decide
@@ -254,7 +296,7 @@ func (m *Store) Handler(authFn AuthFunc) http.Handler {
 					return
 				}
 			}
-			respond(w, http.StatusOK, map[string]any{"entries": out, "decision": dec})
+			respond(w, http.StatusOK, map[string]any{"entries": access.unscope(out...), "decision": dec})
 		case "/v1/memory/rollback":
 			if r.Method != http.MethodPost {
 				w.Header().Set("Allow", "POST")
@@ -274,6 +316,13 @@ func (m *Store) Handler(authFn AuthFunc) http.Handler {
 			}
 			if err := readBody(w, r, &req); err != nil {
 				memoryError(w, err)
+				return
+			}
+			if req.Principal != "" && access.AuthorizeRollback != nil && !access.AuthorizeRollback(req.Principal) {
+				respond(w, http.StatusForbidden, map[string]string{"error": "rollback denied: principal belongs to another tenant"})
+				return
+			}
+			if !access.scope(w, &req.SessionID, &req.TxID) {
 				return
 			}
 			var err error

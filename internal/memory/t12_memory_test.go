@@ -188,7 +188,7 @@ func TestT12_RetrievalIsolationAndOriginOccupancy(t *testing.T) {
 	if !got["user-1"] || !got["docs-1"] {
 		t.Fatalf("legitimate low-volume origins must still be retrieved: %v", got)
 	}
-	if dec.Excluded["tenant"] == 0 || dec.Excluded["reader"] == 0 || dec.Excluded["future_epoch"] == 0 || dec.Excluded["session"] == 0 || dec.CappedOut == 0 {
+	if dec.Excluded["tenant"] != 0 || dec.Excluded["reader"] == 0 || dec.Excluded["future_epoch"] == 0 || dec.Excluded["session"] == 0 || dec.CappedOut == 0 {
 		t.Fatalf("decision record must show each exclusion class: %+v", dec)
 	}
 

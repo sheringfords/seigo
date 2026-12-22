@@ -441,7 +441,7 @@ func TestRound2_C5_C1_M5_CLI_Proxy_Quarantine_LeaseLost_TxCLI(t *testing.T) {
 		State: engine.StateReported, CreatedAt: now, UpdatedAt: now,
 	})
 	_ = coord.CommitStep("tx_c1_timeout", "A", "run_c1_a")
-	rep1, err := coord.FailStepAndCompensate(context.Background(), "tx_c1_timeout", "B", "step B failed", tx.EngineCompensator(eng, "tx_c1_timeout"))
+	rep1, err := coord.FailStepAndCompensate(context.Background(), "tx_c1_timeout", "B", "step B failed", tx.EngineCompensator(eng, "tx_c1_timeout"), tx.WithIdempotentCompensate())
 	if err != nil || rep1.FinalState != tx.StateCompensationUncertain {
 		t.Fatalf("expected COMPENSATION_UNCERTAIN on inverse timeout, got %+v err=%v", rep1, err)
 	}
@@ -454,7 +454,7 @@ func TestRound2_C5_C1_M5_CLI_Proxy_Quarantine_LeaseLost_TxCLI(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("reconcile comp run: %v", err)
 	}
-	rep2, err := coord.FailStepAndCompensate(context.Background(), "tx_c1_timeout", "B", "resume", tx.EngineCompensator(eng, "tx_c1_timeout"))
+	rep2, err := coord.FailStepAndCompensate(context.Background(), "tx_c1_timeout", "B", "resume", tx.EngineCompensator(eng, "tx_c1_timeout"), tx.WithIdempotentCompensate())
 	if err != nil || rep2.FinalState != tx.StateCompensated {
 		t.Fatalf("resume after COMPENSATION_UNCERTAIN failed: %+v err=%v", rep2, err)
 	}

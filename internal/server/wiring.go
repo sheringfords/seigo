@@ -280,6 +280,13 @@ func (s *Server) memoryAccess(r *http.Request) (memory.Access, bool) {
 	if err != nil {
 		return memory.Access{}, false
 	}
+	// What the caller writes may derive from its active tainted child scopes.
+	// They raise the write label only: reading with a child's clearance would
+	// put the child's data in the untainted parent.
+	childTaint, err := s.ifcScopes.ActivePrincipalLabels(r.Context(), p.Principal)
+	if err != nil {
+		return memory.Access{}, false
+	}
 	session := strings.TrimSpace(r.Header.Get("X-Seigo-IFC-Session"))
 	if session != "" {
 		own, err := s.ifcTracker.SessionLabels(r.Context(), ifc.SessionRef{Principal: p.Principal, SessionID: session})
@@ -302,7 +309,10 @@ func (s *Server) memoryAccess(r *http.Request) (memory.Access, bool) {
 		tenant = "" // legacy entries carry no tenant
 	}
 	access := memory.Access{Principal: p.Principal, CanWriteTrusted: p.Role == RoleOperator, CanRollback: p.Role == RoleOperator,
-		AllowedTaint: labels.Join(ifc.MustLabelSet(ifc.LabelTrustedUser)), WriteTaint: labels, EpochValidator: epochValidator, Tenant: tenant}
+		AllowedTaint: labels.Join(ifc.MustLabelSet(ifc.LabelTrustedUser)), WriteTaint: labels.Join(childTaint), EpochValidator: epochValidator, Tenant: tenant,
+		ScopeID:           func(id string) (string, error) { return s.scopeCallerID(p, id) },
+		UnscopeID:         func(id string) string { return s.unscopeForCaller(p, id) },
+		AuthorizeRollback: func(target string) bool { return s.canActOnPrincipal(p, target) }}
 	if session != "" {
 		// v0.8 C1: cross-session memory taint. A taint_session read records
 		// the entries' labels on this session and principal in kv_state
@@ -623,7 +633,10 @@ func (s *Server) forwardCachedPassthrough(w http.ResponseWriter, r *http.Request
 	}
 	speculate.ApplyWaitHeaders(w.Header(), speculate.ClassifyWait("", protocol.EffectClass(effect), 0))
 	p, ok := s.authenticate(r)
-	session := strings.TrimSpace(r.Header.Get("X-Seigo-Session-Id"))
+	session, scopeErr := s.scopeCallerID(p, r.Header.Get("X-Seigo-Session-Id"))
+	if scopeErr != nil {
+		session = "" // not the caller's session: forward without the cache
+	}
 	epoch, err := strconv.ParseUint(r.Header.Get("X-Seigo-Epoch"), 10, 64)
 	// Caching is opt-in through a valid server-tracked checkpoint; no unscoped
 	// responses or arbitrary caller epoch claims can seed the cache.

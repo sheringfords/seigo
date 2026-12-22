@@ -315,12 +315,12 @@ func TestRound3_Mb_Mc_Md_Me_StrictFloat(t *testing.T) {
 	if err := coord.CommitStep("tx_mc", "s1", "run_mc_1"); err != nil {
 		t.Fatal(err)
 	}
-	rep1, err := coord.FailStepAndCompensate(context.Background(), "tx_mc", "s2", "boom", tx.EngineCompensator(eng, "tx_mc"))
+	rep1, err := coord.FailStepAndCompensate(context.Background(), "tx_mc", "s2", "boom", tx.EngineCompensator(eng, "tx_mc"), tx.WithIdempotentCompensate())
 	if err != nil || rep1.FinalState != tx.StateCompensationUncertain {
 		t.Fatalf("M-c initial timeout: rep=%+v err=%v", rep1, err)
 	}
 	// Resume WITHOUT reconciling -> ErrBlindReplayBlocked must map to ErrCompensationUncertain -> stays COMPENSATION_UNCERTAIN!
-	rep2, err := coord.FailStepAndCompensate(context.Background(), "tx_mc", "s2", "premature resume", tx.EngineCompensator(eng, "tx_mc"))
+	rep2, err := coord.FailStepAndCompensate(context.Background(), "tx_mc", "s2", "premature resume", tx.EngineCompensator(eng, "tx_mc"), tx.WithIdempotentCompensate())
 	if err != nil || rep2.FinalState != tx.StateCompensationUncertain {
 		t.Fatalf("M-c failed: premature resume downgraded COMPENSATION_UNCERTAIN to %s (err=%v)", rep2.FinalState, err)
 	}

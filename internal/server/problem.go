@@ -191,7 +191,8 @@ func (s *Server) handleDeviceChallenge(w http.ResponseWriter, r *http.Request) {
 // handlePrincipalRevoke durably revokes a principal (and any workload
 // enrollment under that principal ID) so subsequent replays fail closed.
 func (s *Server) handlePrincipalRevoke(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.requireRole(w, r, RoleOperator); !ok {
+	caller, ok := s.requireRole(w, r, RoleOperator)
+	if !ok {
 		return
 	}
 	s2, ok := s.store.(store.Stage2Store)
@@ -209,6 +210,10 @@ func (s *Server) handlePrincipalRevoke(w http.ResponseWriter, r *http.Request) {
 	principal := strings.TrimSpace(req.Principal)
 	if principal == "" || len(principal) > 256 {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "principal is required"})
+		return
+	}
+	if !s.canActOnPrincipal(caller, principal) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "tenant_scope_denied", "detail": "the principal is outside the operator's tenant"})
 		return
 	}
 	reason := strings.TrimSpace(req.Reason)

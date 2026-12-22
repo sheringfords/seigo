@@ -12,6 +12,7 @@ import (
 
 	"github.com/sheringfords/seigo/internal/concurrency"
 	"github.com/sheringfords/seigo/internal/config"
+	"github.com/sheringfords/seigo/internal/epoch"
 	"github.com/sheringfords/seigo/internal/guard"
 	"github.com/sheringfords/seigo/internal/lease"
 	"github.com/sheringfords/seigo/internal/policy"
@@ -76,11 +77,21 @@ func (s *Server) buildGuardRequest(r *http.Request, principal authPrincipal, act
 	if strings.HasPrefix(actionName, "mcp:") {
 		transport = "mcp"
 	}
+	// Sessions and sagas are per tenant: a caller's IDs resolve inside its
+	// authenticated tenant.
+	txID, err := s.scopeCallerID(principal, r.Header.Get("X-Seigo-Tx-Id"))
+	if err != nil {
+		return guard.Request{}, fmt.Errorf("%w: X-Seigo-Tx-Id: %v", guard.ErrInvalidGuardInput, err)
+	}
+	sessionID, err := s.scopeCallerID(principal, r.Header.Get("X-Seigo-Session-Id"))
+	if err != nil {
+		return guard.Request{}, fmt.Errorf("%w: X-Seigo-Session-Id: %v", guard.ErrInvalidGuardInput, err)
+	}
 	req := guard.Request{
 		AgentID:         agentID,
 		ParentRunID:     strings.TrimSpace(r.Header.Get("X-Seigo-Parent-Run-Id")),
-		TxID:            strings.TrimSpace(r.Header.Get("X-Seigo-Tx-Id")),
-		SessionID:       strings.TrimSpace(r.Header.Get("X-Seigo-Session-Id")),
+		TxID:            txID,
+		SessionID:       sessionID,
 		BranchID:        strings.TrimSpace(r.Header.Get("X-Seigo-Branch-Id")),
 		ApprovalID:      strings.TrimSpace(r.Header.Get("X-Seigo-Approval-Id")),
 		RawLease:        strings.TrimSpace(r.Header.Get("X-Seigo-Lease")),
@@ -213,10 +224,15 @@ func (s *Server) finalizeFencing(gc *guardContext, succeeded bool, failedCleanly
 // --- Additional Control Plane Endpoints for v0.6 Primitives ---
 
 func (s *Server) handleTxCommit(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.requireRole(w, r, RoleOperator); !ok {
+	principal, ok := s.requireRole(w, r, RoleOperator)
+	if !ok {
 		return
 	}
-	if err := s.txCoord.CommitTx(r.PathValue("id")); err != nil {
+	saga, ok := s.sagaForCaller(w, r, principal)
+	if !ok {
+		return
+	}
+	if err := s.txCoord.CommitTx(saga.TxID); err != nil {
 		writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error()})
 		return
 	}
@@ -285,7 +301,8 @@ func (s *Server) handleLeaseRevoke(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleEpochStart(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.requireRole(w, r, RoleOperator); !ok {
+	principal, ok := s.requireRole(w, r, RoleOperator)
+	if !ok {
 		return
 	}
 	body, err := readBodyStrict(w, r, 64*1024)
@@ -304,19 +321,25 @@ func (s *Server) handleEpochStart(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid JSON"})
 		return
 	}
-	st, err := s.epochs.StartSession(req.SessionID)
+	session, ok := s.scopedID(w, principal, req.SessionID)
+	if !ok {
+		return
+	}
+	st, err := s.epochs.StartSession(session)
 	if err != nil {
 		writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error()})
 		return
 	}
 	// v0.8 B2: the abandonment ledger follows the checkpoint tracker. A lost
 	// update is caught up lazily at the next admission.
-	_ = s.abandon.EnsureCurrent(r.Context(), req.SessionID, st.Epoch)
+	_ = s.abandon.EnsureCurrent(r.Context(), session, st.Epoch)
+	st.SessionID = s.unscopeForCaller(principal, st.SessionID)
 	writeJSON(w, http.StatusCreated, st)
 }
 
 func (s *Server) handleEpochAdvance(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.requireRole(w, r, RoleOperator); !ok {
+	principal, ok := s.requireRole(w, r, RoleOperator)
+	if !ok {
 		return
 	}
 	body, err := readBodyStrict(w, r, 64*1024)
@@ -335,25 +358,31 @@ func (s *Server) handleEpochAdvance(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid JSON"})
 		return
 	}
-	release, ok := s.lockCheckpoint(w, r, req.SessionID)
+	session, ok := s.scopedID(w, principal, req.SessionID)
+	if !ok {
+		return
+	}
+	release, ok := s.lockCheckpoint(w, r, session)
 	if !ok {
 		return
 	}
 	defer release()
-	cp, err := s.epochs.Advance(req.SessionID)
+	cp, err := s.epochs.Advance(session)
 	if err != nil {
 		writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error()})
 		return
 	}
-	s.speculation.InvalidateEpoch(req.SessionID, cp.ParentEpoch)
-	if l, lErr := s.abandon.Ledger(r.Context(), req.SessionID); lErr == nil && l.Current != 0 && l.Current < cp.Epoch {
-		_ = s.abandon.Advance(r.Context(), req.SessionID, l.Current, cp.Epoch)
+	s.speculation.InvalidateEpoch(session, cp.ParentEpoch)
+	if l, lErr := s.abandon.Ledger(r.Context(), session); lErr == nil && l.Current != 0 && l.Current < cp.Epoch {
+		_ = s.abandon.Advance(r.Context(), session, l.Current, cp.Epoch)
 	}
+	cp.SessionID = s.unscopeForCaller(principal, cp.SessionID)
 	writeJSON(w, http.StatusOK, cp)
 }
 
 func (s *Server) handleEpochRecordApproval(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.requireRole(w, r, RoleOperator); !ok {
+	principal, ok := s.requireRole(w, r, RoleOperator)
+	if !ok {
 		return
 	}
 	body, err := readBodyStrict(w, r, 64*1024)
@@ -375,7 +404,19 @@ func (s *Server) handleEpochRecordApproval(w http.ResponseWriter, r *http.Reques
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid JSON"})
 		return
 	}
-	if err := s.epochs.RecordApproval(req.SessionID, req.ApprovalID, req.Epoch, req.BranchID); err != nil {
+	session, ok := s.scopedID(w, principal, req.SessionID)
+	if !ok {
+		return
+	}
+	if err := s.recordEpochApproval(r.Context(), session, req.ApprovalID, req.Epoch); err != nil {
+		status := http.StatusInternalServerError
+		if errors.Is(err, epoch.ErrNotCurrentEpoch) || errors.Is(err, epoch.ErrApprovalUnusable) || errors.Is(err, errUnknownCheckpointSession) {
+			status = http.StatusConflict
+		}
+		writeJSON(w, status, map[string]any{"error": err.Error()})
+		return
+	}
+	if err := s.epochs.RecordApproval(session, req.ApprovalID, req.Epoch, req.BranchID); err != nil {
 		writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error()})
 		return
 	}
@@ -405,15 +446,19 @@ func (s *Server) handleEpochRollback(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid JSON"})
 		return
 	}
+	session, ok := s.scopedID(w, principal, req.SessionID)
+	if !ok {
+		return
+	}
 	if req.ToEpoch == 0 {
 		req.ToEpoch = 1
 	}
-	release, ok := s.lockCheckpoint(w, r, req.SessionID)
+	release, ok := s.lockCheckpoint(w, r, session)
 	if !ok {
 		return
 	}
 	defer release()
-	old, err := s.checkpoint(r.Context(), req.SessionID)
+	old, err := s.checkpoint(r.Context(), session)
 	if err != nil || req.ToEpoch > old.MaxEpoch {
 		writeJSON(w, http.StatusConflict, map[string]any{"error": "invalid rollback checkpoint"})
 		return
@@ -422,7 +467,7 @@ func (s *Server) handleEpochRollback(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusConflict, map[string]any{"error": fmt.Sprintf("cannot reuse active or previously rolled-back branch %q; choose a fresh branch name", br)})
 		return
 	}
-	rollbackKey, pending, err := s.prepareMemoryRollback(r.Context(), req.SessionID, req.ToEpoch)
+	rollbackKey, pending, err := s.prepareMemoryRollback(r.Context(), session, req.ToEpoch)
 	if err != nil {
 		writeJSON(w, http.StatusConflict, map[string]any{"error": "invalid rollback checkpoint"})
 		return
@@ -435,28 +480,29 @@ func (s *Server) handleEpochRollback(w http.ResponseWriter, r *http.Request) {
 	if actor == "" {
 		actor = "operator"
 	}
-	if err := s.abandonEpoch(r.Context(), actor, req.SessionID, old.ActiveEpoch, old.MaxEpoch+1,
-		fmt.Sprintf("%s@%d", req.SessionID, req.ToEpoch), "checkpoint rollback"); err != nil {
+	if err := s.abandonEpoch(r.Context(), actor, session, old.ActiveEpoch, old.MaxEpoch+1,
+		fmt.Sprintf("%s@%d", session, req.ToEpoch), "checkpoint rollback"); err != nil {
 		_ = s.clearMemoryRollback(r.Context(), rollbackKey)
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "epoch abandonment failed: " + err.Error()})
 		return
 	}
-	st, err := s.epochs.RollbackAndFork(req.SessionID, req.ToEpoch, req.NewBranch)
+	st, err := s.epochs.RollbackAndFork(session, req.ToEpoch, req.NewBranch)
 	if err != nil {
 		_ = s.clearMemoryRollback(r.Context(), rollbackKey)
 		writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error()})
 		return
 	}
-	s.speculation.InvalidateEpoch(req.SessionID, st.Epoch-1)
+	s.speculation.InvalidateEpoch(session, st.Epoch-1)
 	if err := s.memory.RollbackEpoch(r.Context(), pending.SessionID, pending.BranchID, pending.FromEpoch); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "checkpoint rolled back; memory recovery pending"})
 		return
 	}
 	_ = s.clearMemoryRollback(r.Context(), rollbackKey)
-	if err := s.failCancelledIntents(r.Context(), req.SessionID); err != nil {
+	if err := s.failCancelledIntents(r.Context(), session); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "checkpoint rolled back; cancelled runs will be failed by the maintenance sweep"})
 		return
 	}
+	st.SessionID = s.unscopeForCaller(principal, st.SessionID)
 	writeJSON(w, http.StatusOK, st)
 }
 

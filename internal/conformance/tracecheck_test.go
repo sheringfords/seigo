@@ -47,6 +47,9 @@ func kernelTrace(t *testing.T, seed uint64) sim.KernelTrace {
 	if !rep.OK() {
 		t.Fatalf("seed %d: DST violations:\n%s", seed, rep.FormatTable())
 	}
+	if err := rec.Err(); err != nil {
+		t.Fatalf("seed %d: incomplete trace: %v", seed, err)
+	}
 	return sim.KernelTrace{Source: "internal/sim RunDST (faults: network, storage busy/crash, SIGKILL)", Seed: seed, Steps: 120, Transitions: rec.Transitions()}
 }
 

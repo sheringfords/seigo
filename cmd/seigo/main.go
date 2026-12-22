@@ -560,6 +560,10 @@ func cmdVerify(args []string) int {
 	if err := vfs.Parse(args[1:]); err != nil {
 		return 2
 	}
+	if *merkleHead != "" && *merklePath == "" {
+		fmt.Fprintln(os.Stderr, "error: --merkle-head needs --merkle: without an attestation the head is not checked")
+		return 2
+	}
 	data, err := os.ReadFile(args[0])
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "VERIFY FAILED: read %s: %v\n", args[0], err)
@@ -1355,7 +1359,7 @@ func cmdTx(args []string) int {
 			return 1
 		}
 		eng := engine.New(cfg, be, id, wd)
-		rep, err := coord.FailStepAndCompensate(context.Background(), posID, *stepID, *reason, tx.EngineCompensatorWithOptions(eng, posID, *allowUnverified))
+		rep, err := coord.FailStepAndCompensate(context.Background(), posID, *stepID, *reason, tx.EngineCompensatorWithOptions(eng, posID, *allowUnverified), tx.WithIdempotentCompensate())
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "error: %v\n", err)
 			return 1

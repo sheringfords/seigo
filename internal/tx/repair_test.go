@@ -391,7 +391,9 @@ func TestRepairPlanIsDeterministic(t *testing.T) {
 // repair halts with its plan persisted; a restarted coordinator resumes the
 // same plan and finishes. (2) The process dies inside an inverse action
 // (panic): the lease keeps another owner out; the same owner resumes after
-// restart and re-runs only the interrupted step. No step is undone twice.
+// restart and re-runs only the interrupted step. No step is undone twice. In
+// both cases a resume whose executor is not declared idempotent never calls
+// it for the interrupted step: the step stays COMPENSATION_UNCERTAIN.
 func TestRepairCrashRecovery(t *testing.T) {
 	t.Run("interrupted inverse", func(t *testing.T) {
 		dir := t.TempDir()
@@ -411,7 +413,8 @@ func TestRepairCrashRecovery(t *testing.T) {
 		}
 
 		restarted := newRepairCoord(t, dir) // a new process on the same state
-		rep2, err := restarted.RepairStep(context.Background(), "tx", "a", "bad", tx.RepairOptions{Compensate: log.comp(nil), Owner: "node-2"})
+		assertHeld(t, restarted, "node-2", "b", &log)
+		rep2, err := restarted.RepairStep(context.Background(), "tx", "a", "bad", tx.RepairOptions{Compensate: log.comp(nil), Owner: "node-2", IdempotentCompensate: true})
 		if err != nil || !rep2.Complete || !rep2.Resumed || !reflect.DeepEqual(rep2.Plan.Compensate, planned) {
 			t.Fatalf("resume: %v %+v", err, rep2)
 		}
@@ -449,7 +452,8 @@ func TestRepairCrashRecovery(t *testing.T) {
 		if _, err := restarted.RepairStep(context.Background(), "tx", "a", "bad", tx.RepairOptions{Compensate: log.comp(nil), Owner: "node-2"}); !errors.Is(err, tx.ErrRepairInProgress) {
 			t.Fatalf("other owner took a live lease: %v", err)
 		}
-		rep, err := restarted.RepairStep(context.Background(), "tx", "a", "bad", tx.RepairOptions{Compensate: log.comp(nil), Owner: "node-1"})
+		assertHeld(t, restarted, "node-1", interrupted, &log)
+		rep, err := restarted.RepairStep(context.Background(), "tx", "a", "bad", tx.RepairOptions{Compensate: log.comp(nil), Owner: "node-1", IdempotentCompensate: true})
 		if err != nil || !rep.Complete || !rep.Resumed {
 			t.Fatalf("resume: %v %+v", err, rep)
 		}
@@ -462,6 +466,20 @@ func TestRepairCrashRecovery(t *testing.T) {
 			t.Fatalf("proof after crash recovery: %v", err)
 		}
 	})
+}
+
+// assertHeld resumes with a non-idempotent executor and checks that nothing
+// ran and step stayed uncertain.
+func assertHeld(t *testing.T, c *tx.Coordinator, owner, step string, log *execLog) {
+	t.Helper()
+	before := len(log.steps)
+	rep, err := c.RepairStep(context.Background(), "tx", "a", "bad", tx.RepairOptions{Compensate: log.comp(nil), Owner: owner})
+	if err != nil || rep.Complete || !reflect.DeepEqual(rep.Uncertain, []string{step}) {
+		t.Fatalf("non-idempotent resume: %v %+v", err, rep)
+	}
+	if len(log.steps) != before || states(t, c, "tx")[step] != tx.StepCompensationUncertain {
+		t.Fatalf("inverse of %s repeated: ran %v, state %s", step, log.steps[before:], states(t, c, "tx")[step])
+	}
 }
 
 func assertOncePerStep(t *testing.T, ran, planned []string) {

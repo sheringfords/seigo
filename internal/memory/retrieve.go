@@ -234,9 +234,17 @@ func (m *Store) Retrieve(ctx context.Context, q RetrievalQuery, allowed func(Ent
 			return nil, dec, ErrStaleHandle
 		}
 	}
-	all, err := m.allEntries(ctx, q.Principal)
+	partition, err := m.allEntries(ctx, q.Principal)
 	if err != nil {
 		return nil, dec, err
+	}
+	// Another tenant's entries are dropped before anything is counted: even
+	// an exclusion count would tell the caller that they exist.
+	all := make([]Entry, 0, len(partition))
+	for _, e := range partition {
+		if e.Tenant == q.Tenant {
+			all = append(all, e)
+		}
 	}
 	byID := make(map[string]Entry, len(all))
 	for _, e := range all {
@@ -259,8 +267,6 @@ func (m *Store) Retrieve(ctx context.Context, q RetrievalQuery, allowed func(Ent
 	for _, e := range all {
 		reason := ""
 		switch {
-		case e.Tenant != q.Tenant:
-			reason = "tenant"
 		case !readable(e, q.Reader):
 			reason = "reader"
 		case e.Quarantined:

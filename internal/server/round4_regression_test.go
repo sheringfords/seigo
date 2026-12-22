@@ -194,7 +194,7 @@ func TestRound4_N2_CompensationNeverRotatesPastUncertainAttempt(t *testing.T) {
 	}
 
 	// Attempt 1 rotates to comp:tx_n2:A:2 (since base attempt is FAILED), which times out -> UNCERTAIN!
-	rep1, err := coord.FailStepAndCompensate(context.Background(), "tx_n2", "B", "boom", tx.EngineCompensator(eng, "tx_n2"))
+	rep1, err := coord.FailStepAndCompensate(context.Background(), "tx_n2", "B", "boom", tx.EngineCompensator(eng, "tx_n2"), tx.WithIdempotentCompensate())
 	if err != nil || rep1.FinalState != tx.StateCompensationUncertain {
 		t.Fatalf("expected COMPENSATION_UNCERTAIN on :2 timeout, got %+v err=%v", rep1, err)
 	}
@@ -203,7 +203,7 @@ func TestRound4_N2_CompensationNeverRotatesPastUncertainAttempt(t *testing.T) {
 	}
 
 	// Resume WITHOUT reconciling :2 -> MUST stay COMPENSATION_UNCERTAIN and NEVER create comp:tx_n2:A:3!
-	rep2, err := coord.FailStepAndCompensate(context.Background(), "tx_n2", "B", "resume", tx.EngineCompensator(eng, "tx_n2"))
+	rep2, err := coord.FailStepAndCompensate(context.Background(), "tx_n2", "B", "resume", tx.EngineCompensator(eng, "tx_n2"), tx.WithIdempotentCompensate())
 	if err != nil || rep2.FinalState != tx.StateCompensationUncertain {
 		t.Fatalf("expected resume to stay COMPENSATION_UNCERTAIN, got %+v err=%v", rep2, err)
 	}

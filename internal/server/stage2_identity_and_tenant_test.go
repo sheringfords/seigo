@@ -197,6 +197,7 @@ func TestStage2_T01_T07_TenantUniquenessRFC9457AndRevokedReplayDenial(t *testing
 			AgentTokens:      map[string]string{"agent-test-token": "worker", "tenant-b-token": "worker-b"},
 			OperatorTokens:   map[string]string{"operator-test-token": "supervisor"},
 			PrincipalTenants: map[string]string{"worker": "tenant-a", "worker-b": "tenant-b"},
+			GlobalOperators:  map[string]bool{"supervisor": true},
 		},
 	})
 	ts := httptest.NewServer(s)

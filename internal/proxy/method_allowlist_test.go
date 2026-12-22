@@ -49,6 +49,9 @@ func (d *recordingDownstream) serve(in io.Reader, out io.WriteCloser) {
 			d.seen = append(d.seen, m.Method)
 		}
 		d.mu.Unlock()
+		if m.Method == "initialize" { // ask the client for its roots
+			_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": "srv-1", "method": "roots/list"})
+		}
 		if m.Method != "" && len(m.ID) > 0 {
 			_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": m.ID, "result": map[string]any{"ok": m.Method}})
 		}
@@ -133,8 +136,12 @@ func TestStdioProxy_MethodAllowlistFailsClosed(t *testing.T) {
 		`{"jsonrpc":"2.0","id":26,"method":"Ping"}`,
 		`{"jsonrpc":"2.0","method":"vendor/notify"}`,
 		`{"jsonrpc":"2.0","id":27,"Method":"ping"}`,
-		// a client response to a server request is forwarded:
+		// a client response to a server request is forwarded, once:
 		`{"jsonrpc":"2.0","id":"srv-1","result":{"roots":[]}}`,
+		`{"jsonrpc":"2.0","id":"srv-1","result":{"roots":["replayed"]}}`,
+		// unsolicited responses are dropped:
+		`{"jsonrpc":"2.0","id":"srv-2","result":{"roots":[]}}`,
+		`{"jsonrpc":"2.0","id":1,"error":{"code":-1,"message":"x"}}`,
 	}
 	seen, resp := allowlistSession(t, proxy.Options{}, lines)
 	want := []string{"initialize", "notifications/initialized", "ping", "tools/list", "resources/list",

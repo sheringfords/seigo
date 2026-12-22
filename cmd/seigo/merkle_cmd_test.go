@@ -39,3 +39,9 @@ func TestMerkleAttestationFileRoundTrip(t *testing.T) {
 		t.Fatalf("wrong head accepted: %v", err)
 	}
 }
+
+func TestVerifyMerkleHeadNeedsAttestation(t *testing.T) {
+	if got := cmdVerify([]string{filepath.Join(t.TempDir(), "proof.json"), "--merkle-head", "00"}); got != 2 {
+		t.Fatalf("exit %d, want 2 (usage error)", got)
+	}
+}

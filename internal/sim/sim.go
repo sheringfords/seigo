@@ -1141,7 +1141,7 @@ func runTxSagaSchedule(ctx context.Context, eng *engine.Engine, st *store.Store,
 		ridA := newSimRunID()
 		_ = st.CreateRun(ctx, store.RunRecord{ID: ridA, ActionName: "reserve", IdempotencyKey: "k_" + ridA, State: engine.StateReported, CreatedAt: now, UpdatedAt: now})
 		_ = coord.CommitStep(txID, "A", ridA)
-		intRep, err := coord.FailStepAndCompensate(ctx, txID, "B", "step B failed", tx.EngineCompensator(eng, txID))
+		intRep, err := coord.FailStepAndCompensate(ctx, txID, "B", "step B failed", tx.EngineCompensator(eng, txID), tx.WithIdempotentCompensate())
 		if err != nil || intRep.FinalState != tx.StateCompensationUncertain {
 			rep.OrphanedSagaStates++
 			rep.Violations = append(rep.Violations, fmt.Sprintf("tx %s real EngineCompensator timeout expected COMPENSATION_UNCERTAIN, got %+v %v", txID, intRep, err))
@@ -1159,7 +1159,7 @@ func runTxSagaSchedule(ctx context.Context, eng *engine.Engine, st *store.Store,
 			rep.Violations = append(rep.Violations, fmt.Sprintf("tx %s reconcile comp run: %v", txID, rErr))
 			return
 		}
-		resRep, err := coord.FailStepAndCompensate(ctx, txID, "B", "resume after reconcile", tx.EngineCompensator(eng, txID))
+		resRep, err := coord.FailStepAndCompensate(ctx, txID, "B", "resume after reconcile", tx.EngineCompensator(eng, txID), tx.WithIdempotentCompensate())
 		if err != nil || resRep.FinalState != tx.StateCompensated {
 			rep.OrphanedSagaStates++
 			rep.Violations = append(rep.Violations, fmt.Sprintf("tx %s real EngineCompensator resume failed: %+v %v", txID, resRep, err))
@@ -1219,7 +1219,7 @@ func runTxSagaSchedule(ctx context.Context, eng *engine.Engine, st *store.Store,
 			}
 			compOrder = append(compOrder, st.ID)
 			return nil
-		})
+		}, tx.WithIdempotentCompensate())
 		if err != nil || intRep.FinalState != tx.StateCompensationUncertain {
 			rep.OrphanedSagaStates++
 			rep.Violations = append(rep.Violations, fmt.Sprintf("tx %s expected COMPENSATION_UNCERTAIN on uncertain inverse, got %+v %v", txID, intRep, err))
@@ -1231,7 +1231,7 @@ func runTxSagaSchedule(ctx context.Context, eng *engine.Engine, st *store.Store,
 	compRep, err := coord.FailStepAndCompensate(ctx, txID, "E", "injected step failure", func(_ context.Context, st tx.Step) error {
 		compOrder = append(compOrder, st.ID)
 		return nil
-	})
+	}, tx.WithIdempotentCompensate()) // the interrupted callback above applied nothing
 	if err != nil || compRep.FinalState != tx.StateCompensated {
 		rep.OrphanedSagaStates++
 		rep.Violations = append(rep.Violations, fmt.Sprintf("tx %s DCC failed: %+v %v", txID, compRep, err))
