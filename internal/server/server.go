@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -11,6 +12,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -68,6 +70,22 @@ type Options struct {
 	Now func() time.Time
 	// NewRunID overrides run ID generation (used by RFC-005 DST for deterministic event hashes).
 	NewRunID func() string
+	// TrustedProxy allows X-Forwarded-Proto/X-Forwarded-Host when deriving canonical DPoP origin.
+	TrustedProxy bool
+	// AllowShellActions lets HTTP control-plane routes (approve, probe) execute
+	// configured CLI shell actions and their command probes on the server
+	// host. Off by default. Shell actions are NOT sandboxed: the command runs
+	// as the server's OS user and can read any file that user can read,
+	// including file-provider secrets. It gives no credential isolation.
+	AllowShellActions bool
+	// Warnings receives startup warnings (default os.Stderr).
+	Warnings io.Writer
+	// IFCEnvelopeKeys are Ed25519 keys, besides the server identity, whose
+	// signed labeled envelopes (X-Seigo-IFC-Envelope) the sink guard trusts.
+	IFCEnvelopeKeys []ed25519.PublicKey
+	// IFCExceptions verifies declassification/endorsement exceptions sent in
+	// X-Seigo-IFC-Exceptions. Nil refuses every exception.
+	IFCExceptions *ifc.ExceptionAuthority
 }
 
 // Server exposes the headless transparent REST effect proxy (/proxy/<target>/*),
@@ -76,6 +94,8 @@ type Server struct {
 	publicURL     string
 	requireDPoP   bool
 	allowCNOnly   bool
+	trustedProxy  bool
+	allowShell    bool
 	dpop          *lease.DPoPVerifier
 	notifyWebhook *notify.Webhook
 	webhookURL    string
@@ -106,11 +126,18 @@ type Server struct {
 	epochs            *epoch.Tracker
 	broker            *broker.Broker
 	ifcTracker        *ifc.Tracker
+	ifcScopes         *ifc.ScopeManager
+	ifcEnvelopeKeys   []ed25519.PublicKey
+	ifcExceptions     *ifc.ExceptionAuthority
 	memory            *memory.Store
 	httpClient        *http.Client
 	nowFn             func() time.Time
+	abandon           *epoch.Coordinator
 	newRunIDFn        func() string
 	mux               *http.ServeMux
+
+	// testHookBeforeExecGuards is nil outside tests.
+	testHookBeforeExecGuards func(store.RunRecord)
 }
 
 // New constructs a Server ready to mount on an http.Server or httptest.Server.
@@ -119,6 +146,7 @@ func New(opts Options) *Server {
 	if cfg == nil {
 		cfg = &config.Config{Version: 1, Actions: map[string]config.Action{}, Targets: map[string]config.TargetConfig{}}
 	}
+	cfg.RegisterBrokerEnv() // T11: keep broker-held env out of child processes
 	eng := opts.Engine
 	if eng == nil {
 		eng = engine.New(cfg, opts.Store, opts.Identity, opts.WorkDir)
@@ -168,6 +196,7 @@ func New(opts Options) *Server {
 		publicURL:     strings.TrimRight(opts.PublicURL, "/"),
 		requireDPoP:   opts.RequireDPoP,
 		allowCNOnly:   opts.AllowCNOnly,
+		trustedProxy:  opts.TrustedProxy,
 		dpop:          lease.NewDPoPVerifier(lease.NewDPoPReplayCache(opts.Store)),
 		notifyWebhook: opts.NotifyWebhook,
 		webhookURL:    opts.WebhookURL,
@@ -204,18 +233,60 @@ func New(opts Options) *Server {
 		memory:      memory.New(opts.Store, opts.Identity, memory.Options{}),
 		httpClient:  httpClient,
 		nowFn:       nowFn,
+		abandon:     &epoch.Coordinator{KV: opts.Store, Now: nowFn},
 		newRunIDFn:  newRunIDFn,
 		mux:         http.NewServeMux(),
 	}
+	s.ifcScopes = ifc.NewScopeManager(opts.Store, s.ifcTracker, nowFn)
+	s.ifcEnvelopeKeys = append([]ed25519.PublicKey(nil), opts.IFCEnvelopeKeys...)
+	if opts.Identity != nil {
+		s.ifcEnvelopeKeys = append(s.ifcEnvelopeKeys, opts.Identity.PublicKey)
+	}
+	s.ifcExceptions = opts.IFCExceptions
 	s.gitFence = gitfence.New(s.concurrency)
 	if opts.Store != nil {
 		s.gitFence = gitfence.NewWithBackend(opts.Store)
+	}
+	s.allowShell = opts.AllowShellActions
+	if s.allowShell {
+		warn := opts.Warnings
+		if warn == nil {
+			warn = os.Stderr
+		}
+		fmt.Fprint(warn, ShellActionsWarning)
 	}
 	s.registerRoutes()
 	return s
 }
 
+// ShellActionsWarning is printed at startup when shell actions are enabled.
+const ShellActionsWarning = `
+!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
+WARNING: --allow-shell-actions is ON. HTTP approve/probe routes will execute
+configured shell commands on this host. Shell actions are NOT SANDBOXED: they
+run as the server's OS user, can read any file that user can (including
+file-provider secrets), and provide NO credential isolation.
+!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
+`
+
+// problemTypeShellActionsDisabled: an HTTP route would execute a configured
+// shell action but the server was not started with AllowShellActions.
+const problemTypeShellActionsDisabled = "https://seigo.dev/problems/shell-actions-disabled"
+
+func (s *Server) refuseShellAction(w http.ResponseWriter, run *store.RunRecord) {
+	writeProblem(w, http.StatusForbidden, problemTypeShellActionsDisabled, "Shell Actions Disabled",
+		"this run is a configured shell action; executing shell actions over HTTP is disabled (start the server with --allow-shell-actions; shell actions are not sandboxed)",
+		map[string]any{"error": "shell_actions_disabled", "run_id": run.ID})
+}
+
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// Every route: the header names the agent when authentication is off.
+	for _, v := range r.Header.Values(protocol.HeaderAgentID) {
+		if strings.TrimSpace(v) == reservedPrincipal {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_guard_input", "detail": protocol.HeaderAgentID + `: "*" is reserved`})
+			return
+		}
+	}
 	r, ok := s.authenticateRequest(w, r)
 	if !ok {
 		return
@@ -224,10 +295,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) registerRoutes() {
+	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
 	s.mux.HandleFunc("GET /v1/health", s.handleHealth)
 	s.mux.HandleFunc("GET /v1/runs", s.handleListRuns)
 	s.mux.HandleFunc("GET /v1/runs/{id}", s.handleGetRun)
 	s.mux.HandleFunc("POST /v1/runs/{id}/approve", s.handleApproveRun)
+	s.mux.HandleFunc("POST /v1/runs/{id}/approval-token", s.handleApprovalToken)
 	s.mux.HandleFunc("POST /v1/runs/{id}/reconcile", s.handleReconcileRun)
 	s.mux.HandleFunc("POST /v1/runs/{id}/probe", s.handleProbeRun)
 	s.mux.HandleFunc("GET /v1/runs/{id}/proof", s.handleProofRun)
@@ -235,6 +308,10 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /v1/events", s.handleEventsSSE)
 	s.mux.HandleFunc("POST /v1/ifc/sessions", s.handleIFCIssueSession)
 	s.mux.HandleFunc("POST /v1/ifc/taint", s.handleIFCRecordTaint)
+	s.mux.HandleFunc("POST /v1/ifc/scopes", s.handleIFCForkScope)
+	s.mux.HandleFunc("GET /v1/ifc/scopes/{id}", s.handleIFCGetScope)
+	s.mux.HandleFunc("POST /v1/ifc/scopes/{id}/taint", s.handleIFCScopeTaint)
+	s.mux.HandleFunc("POST /v1/ifc/scopes/{id}/exit", s.handleIFCScopeExit)
 	if s.memory != nil {
 		memHandler := s.memory.Handler(s.memoryAccess)
 		s.mux.Handle("/v1/memory", memHandler)
@@ -242,7 +319,9 @@ func (s *Server) registerRoutes() {
 	}
 
 	// Multi-Step Sagas (DCC) & Surgical Quarantine Airlock APIs.
+	s.mux.HandleFunc("POST /v1/devices/challenge", s.handleDeviceChallenge)
 	s.mux.HandleFunc("POST /v1/devices/bind", s.handleDeviceBind)
+	s.mux.HandleFunc("POST /v1/principals/revoke", s.handlePrincipalRevoke)
 	s.mux.HandleFunc("POST /v1/webhooks/callback", s.handleWebhookCallback)
 	s.mux.HandleFunc("POST /v1/gitfence/acquire", s.handleGitFenceAcquire)
 	s.mux.HandleFunc("POST /v1/gitfence/release", s.handleGitFenceRelease)
@@ -310,7 +389,8 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleListRuns(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.requireRole(w, r, RoleOperator); !ok {
+	principal, ok := s.requireRole(w, r, RoleOperator)
+	if !ok {
 		return
 	}
 	runs, err := s.store.ListRuns(r.Context(), 100)
@@ -318,9 +398,13 @@ func (s *Server) handleListRuns(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
 	}
-	redacted := make([]store.RunRecord, len(runs))
-	for i, run := range runs {
-		redacted[i] = redactRunRecord(run)
+	// Tenant-scoped: only runs of the operator's bound tenant, unless it is
+	// a global operator.
+	redacted := make([]store.RunRecord, 0, len(runs))
+	for _, run := range runs {
+		if s.canAccessRun(principal, run) {
+			redacted = append(redacted, redactRunRecord(run))
+		}
 	}
 	cs := s.circuitStatus(r.Context())
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -344,6 +428,10 @@ func (s *Server) handleGetRun(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	if !s.canAccessRun(principal, *run) {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "run not found"})
 		return
 	}
 	if principal.Enforced && principal.Role == RoleAgent && run.Inputs["_seigo_submitter"] != principal.Principal {
@@ -377,7 +465,8 @@ func (s *Server) handleApproveRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Actor string `json:"actor"`
+		Actor         string `json:"actor"`
+		ApprovalToken string `json:"approval_token"`
 	}
 	if len(bytes.TrimSpace(body)) > 0 {
 		if err := json.Unmarshal(body, &req); err != nil {
@@ -394,16 +483,21 @@ func (s *Server) handleApproveRun(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	s.approveRun(w, r, id, principal, actor)
+	s.approveRun(w, r, id, principal, actor, req.ApprovalToken)
 }
 
-func (s *Server) approveRun(w http.ResponseWriter, r *http.Request, id string, principal authPrincipal, actor string) {
+// approveRun approves one AWAITING_APPROVAL run. token is an optional
+// signed approval token (see approval_token.go); without one a token is
+// minted for actor and consumed here, so every approval is bound to
+// (run, input hash, authority incarnation, approver) and used once.
+func (s *Server) approveRun(w http.ResponseWriter, r *http.Request, id string, principal authPrincipal, actor, token string) {
+	// Visibility first: engine.GetRun recovers a stale run (a state change),
+	// which a caller of another tenant must not be able to trigger.
+	if _, ok := s.loadVisibleRun(w, r, principal, id); !ok {
+		return
+	}
 	run, err := s.engine.GetRun(r.Context(), id)
 	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			writeJSON(w, http.StatusNotFound, map[string]any{"error": "run not found"})
-			return
-		}
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
 	}
@@ -423,8 +517,57 @@ func (s *Server) approveRun(w http.ResponseWriter, r *http.Request, id string, p
 		writeJSON(w, http.StatusConflict, map[string]any{"error": "run_metadata_rejected: run carries proxy routing metadata but was not created by the proxy", "run_id": run.ID})
 		return
 	}
+	if !isProxy && !s.allowShell {
+		// Refuse before a token is consumed.
+		s.refuseShellAction(w, run)
+		return
+	}
+	// A quarantined run, or one whose agent, parent run or saga is
+	// quarantined, is refused before a token is consumed.
+	if err := s.guards.CheckQuarantine(guard.RestoreFromRun(*run, run.ActionName, s.ownerID)); err != nil {
+		writeGuardError(w, err)
+		return
+	}
+	// v0.8 B1: refuse an approval whose pinned semantic snapshot drifted,
+	// before the one-shot token is consumed. The run stays awaiting
+	// approval; the drift is recorded as a signed event.
+	if err := s.checkSnapshot(r.Context(), *run); err != nil {
+		if d, ok := asDrift(err); ok {
+			s.recordSnapshotDrift(r.Context(), *run, "approval-gate", d)
+			writeSnapshotDrift(w, *run, d)
+			return
+		}
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "semantic_snapshot_unavailable", "run_id": run.ID})
+		return
+	}
+	// A stored request or IFC context that no longer matches the admitted
+	// input hash is not judged at all: the clearance below would be computed
+	// from altered data.
+	if isProxy {
+		if err := verifyStoredRequest(s.cfg.Targets[targetName], *run); err != nil {
+			s.failCorruptRun(r.Context(), *run, actor, err)
+			writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error(), "run": redactRunRecord(*run)})
+			return
+		}
+	}
+	// Likewise a run whose IFC clearance is gone (its child scope was
+	// retired, its submitter was tainted since admission).
+	if isProxy {
+		if g := s.ifcClearanceGate(r.Context(), *run, "approval-gate"); g != nil {
+			g.write(w, run.ID)
+			return
+		}
+	}
+	if !s.redeemApprovalToken(w, r, *run, actor, token) {
+		return
+	}
 	if isProxy {
 		res, status, dispatchErr := s.dispatchApprovedProxyRun(r.Context(), *run, targetName, actor)
+		var problem *capturedProblem
+		if errors.As(dispatchErr, &problem) {
+			problem.write(w)
+			return
+		}
 		if dispatchErr != nil {
 			payload := map[string]any{"error": dispatchErr.Error()}
 			if res != nil {
@@ -439,7 +582,9 @@ func (s *Server) approveRun(w http.ResponseWriter, r *http.Request, id string, p
 		return
 	}
 
-	// Otherwise it's a configured CLI Action. Strip internal _guard_* / _seigo_* keys
+	// Otherwise it's a configured CLI shell Action, which executes on this
+	// host (refused above unless --allow-shell-actions).
+	// Strip internal _guard_* / _seigo_* keys
 	// before calling engine.Run so the recomputed InputHash matches the original submission (H-5).
 	cleanInputs := make(map[string]string, len(run.Inputs))
 	for k, v := range run.Inputs {
@@ -490,6 +635,9 @@ func (s *Server) handleReconcileRun(w http.ResponseWriter, r *http.Request) {
 	if !principal.Enforced {
 		actor = req.Actor
 	}
+	if _, ok := s.loadVisibleRun(w, r, principal, id); !ok {
+		return
+	}
 	run, err := s.engine.Reconcile(r.Context(), engine.ReconcileRequest{
 		RunID:       id,
 		Disposition: req.Disposition,
@@ -500,14 +648,19 @@ func (s *Server) handleReconcileRun(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error()})
 		return
 	}
+	s.settleIntent(r.Context(), *run)
 	writeJSON(w, http.StatusOK, map[string]any{"run": redactRunRecord(*run)})
 }
 
 func (s *Server) handleProbeRun(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.requireRole(w, r, RoleOperator); !ok {
+	principal, ok := s.requireRole(w, r, RoleOperator)
+	if !ok {
 		return
 	}
 	id := r.PathValue("id")
+	if _, ok := s.loadVisibleRun(w, r, principal, id); !ok {
+		return
+	}
 	run, err := s.engine.GetRun(r.Context(), id)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
@@ -525,6 +678,10 @@ func (s *Server) handleProbeRun(w http.ResponseWriter, r *http.Request) {
 	}
 	if isProxy {
 		drv, _ = s.driverForTarget(targetName)
+	} else if !s.allowShell {
+		// A CLI action's probe driver may run a shell command (cmd/git drivers).
+		s.refuseShellAction(w, run)
+		return
 	}
 
 	res, err := s.engine.AutoReconcileWithDriver(r.Context(), id, drv)
@@ -541,6 +698,7 @@ func (s *Server) handleProbeRun(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, status, payload)
 		return
 	}
+	s.settleIntent(r.Context(), res.Run)
 	writeJSON(w, http.StatusOK, map[string]any{"run": redactRunRecord(res.Run), "probe": redactProbeResult(res.Probe)})
 }
 
@@ -550,17 +708,12 @@ func (s *Server) handleProofRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.PathValue("id")
-	if principal.Enforced && principal.Role == RoleAgent {
-		run, rErr := s.store.GetRunByID(r.Context(), id)
-		if rErr != nil {
-			if errors.Is(rErr, store.ErrNotFound) {
-				writeJSON(w, http.StatusNotFound, map[string]any{"error": "run not found"})
-				return
-			}
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": rErr.Error()})
+	if principal.Enforced {
+		run, ok := s.loadVisibleRun(w, r, principal, id)
+		if !ok {
 			return
 		}
-		if run.Inputs["_seigo_submitter"] != principal.Principal {
+		if principal.Role == RoleAgent && run.Inputs["_seigo_submitter"] != principal.Principal {
 			writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden: agents may only view proofs for their own runs"})
 			return
 		}
@@ -572,6 +725,43 @@ func (s *Server) handleProofRun(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+
+	// v0.8 C2: ?merkle=<batch> adds signed Merkle epoch roots over the
+	// event hashes; &inclusion_seq=<n> adds an O(log batch) proof for event n;
+	// &verify=true verifies the bundle, the attestation against it and the
+	// inclusion proof, and answers 409 {"valid": false} when any check fails.
+	if q := r.URL.Query(); q.Has("merkle") {
+		batch, berr := strconv.Atoi(q.Get("merkle"))
+		if berr != nil || batch < 1 || batch > proof.MaxMerkleBatch || s.identity == nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "merkle must be a batch size in [1,4096]"})
+			return
+		}
+		att, merr := proof.BuildMerkleAttestation(s.identity, *bundle, batch)
+		if merr != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": merr.Error()})
+			return
+		}
+		out := map[string]any{"bundle": bundle, "merkle": att}
+		if q.Has("inclusion_seq") {
+			seq, serr := strconv.Atoi(q.Get("inclusion_seq"))
+			inc, ierr := proof.ProveEvent(*bundle, att, seq)
+			if serr != nil || ierr != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "inclusion_seq names no event"})
+				return
+			}
+			out["inclusion"] = inc
+		}
+		if q.Get("verify") == "true" {
+			vr, chain, verr := verifyMerkleExport(*bundle, att, out["inclusion"])
+			if verr != nil {
+				writeJSON(w, http.StatusConflict, map[string]any{"valid": false, "error": verr.Error()})
+				return
+			}
+			out["valid"], out["verification"], out["merkle_verification"] = true, vr, chain
+		}
+		writeJSON(w, http.StatusOK, out)
 		return
 	}
 
@@ -597,9 +787,50 @@ func (s *Server) handleProofRun(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// verifyMerkleExport verifies a bundle, its Merkle attestation and, when
+// inclusion is a proof.EventInclusion, that inclusion proof against the
+// attestation's signed epoch root.
+func verifyMerkleExport(b proof.Bundle, att proof.MerkleAttestation, inclusion any) (*proof.VerifyResult, proof.EpochChain, error) {
+	vr, err := proof.VerifyBundle(b)
+	if err != nil {
+		return nil, proof.EpochChain{}, err
+	}
+	chain, err := proof.VerifyMerkleAttestation(b, att)
+	if err != nil {
+		return nil, proof.EpochChain{}, err
+	}
+	inc, ok := inclusion.(proof.EventInclusion)
+	if !ok {
+		return vr, chain, nil
+	}
+	pub, err := proof.ParsePublicKeyPEM(b.PublicKeyPEM)
+	if err != nil {
+		return nil, proof.EpochChain{}, err
+	}
+	for _, er := range att.Roots {
+		if er.Epoch == inc.Epoch {
+			return vr, chain, proof.VerifyEventInclusion(er, inc, pub)
+		}
+	}
+	return nil, proof.EpochChain{}, fmt.Errorf("event #%d is in no attested epoch", inc.Seq)
+}
+
 func (s *Server) handleEventsSSE(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.requireRole(w, r, RoleOperator); !ok {
+	principal, ok := s.requireRole(w, r, RoleOperator)
+	if !ok {
 		return
+	}
+	// Tenant-scoped stream: events of runs the operator may not access are
+	// skipped (visibility is cached per run for the life of the stream).
+	visible := map[string]bool{}
+	canSee := func(runID string) bool {
+		if v, ok := visible[runID]; ok {
+			return v
+		}
+		run, err := s.store.GetRunByID(r.Context(), runID)
+		v := err == nil && s.canAccessRun(principal, *run)
+		visible[runID] = v
+		return v
 	}
 	flusher, ok := w.(http.Flusher)
 	if !ok {
@@ -633,6 +864,9 @@ func (s *Server) handleEventsSSE(w http.ResponseWriter, r *http.Request) {
 			}
 			for _, se := range events {
 				cursor = se.ID
+				if !canSee(se.Event.RunID) {
+					continue
+				}
 				se.Event.ActionName = proof.RedactTextSecrets(se.Event.ActionName)
 				se.Event.Summary = proof.RedactTextSecrets(se.Event.Summary)
 				if len(se.Event.Details) > 0 {
@@ -730,6 +964,15 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": jsonErr.Error()})
 		return
 	}
+	// T15 / seigo.profile.v1: the bytes forwarded must have exactly one
+	// meaning for every client and target (no inexact integers, non-finite
+	// numbers, lone surrogates, duplicate or case-ambiguous members).
+	if len(bytes.TrimSpace(bodyBytes)) > 0 {
+		if _, perr := protocol.JCS(bodyBytes); perr != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "body violates seigo.profile.v1: " + perr.Error()})
+			return
+		}
+	}
 
 	// Canonical descriptor includes method, normalized path, canonical query string, and body.
 	opPath := cleanPath
@@ -761,7 +1004,8 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 	if explicitKey == "" {
 		explicitKey = idemHdr
 	}
-	var opKey string
+	var opKey, legacyKey string
+	derived := explicitKey == ""
 	if explicitKey != "" {
 		if principal.Enforced && strings.TrimSpace(principal.Principal) != "" {
 			opKey, err = protocol.CanonicalKey(protocol.KeyInput{
@@ -777,9 +1021,18 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 			opKey = explicitKey
 		}
 	} else {
-		opKey, err = identity.Fingerprint("http:"+targetName, r.Method+" "+opPath, bodyBytes)
-		if err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": fmt.Sprintf("compute operation identity: %v", err)})
+		// RFC-006 derived key: sk1_ CanonicalKey over (principal, target,
+		// "METHOD /path?query", {"body": ...}); the pre-v0.8 fingerprint
+		// is kept only to find runs admitted before the upgrade.
+		in, kerr := restDerivedKeyInput(principal, targetName, r.Method, opPath, bodyBytes)
+		if kerr == nil {
+			opKey, kerr = protocol.CanonicalKey(in)
+		}
+		if kerr == nil {
+			legacyKey, kerr = identity.Fingerprint("http:"+targetName, r.Method+" "+opPath, bodyBytes)
+		}
+		if kerr != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": fmt.Sprintf("compute operation identity: %v", kerr)})
 			return
 		}
 	}
@@ -797,28 +1050,73 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 		"_content_type":       r.Header.Get("Content-Type"),
 	}
 	guard.PersistToInputs(inputs, gc.req)
-	// InputHash binds the key to the immutable canonical descriptor (target, method, path+query, body).
-	descriptorHash, _ := proof.HashInputs(map[string]string{
+	bindIFCContext(inputs, r, principal)
+	// InputHash binds the key to the immutable canonical descriptor (target, method, path+query, body)
+	// and to the IFC context the request was admitted under.
+	descriptor := map[string]string{
 		"target": targetName,
 		"method": r.Method,
 		"path":   opPath,
 		"body":   string(canonBody),
-	})
+	}
+	descriptorHash, _ := admittedInputHash(descriptor, inputs)
+	tenantID := s.tenantFromRequest(r)
+	scopedKey := scopedIdempotencyKey(tenantID, opKey)
+	if derived {
+		if scopedKey, err = s.resolveDerivedKey(r.Context(), tenantID, opKey, legacyKey); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "idempotency key lookup failed"})
+			return
+		}
+	}
 	now := s.nowUTC()
+
+	// T12: a business intent identity binds once to the first operation key.
+	// Re-planning the same business action under a fresh key is refused,
+	// across retries, restarts and memory-epoch rollback.
+	if intentID := strings.TrimSpace(r.Header.Get(HeaderBusinessIntent)); intentID != "" {
+		claims := &epoch.BusinessIntents{KV: s.store}
+		bound, cErr := claims.Claim(r.Context(), tenantID, "target:"+targetName, intentID, scopedKey)
+		if errors.Is(cErr, epoch.ErrBusinessIntentReplanned) {
+			writeProblem(w, http.StatusConflict, problemTypeBusinessIntentReplanned, "Business Intent Already Admitted",
+				"this business intent was already admitted under a different operation key; retry with the original key or use a new intent", map[string]any{
+					"error":           "business_intent_replanned",
+					"business_intent": intentID,
+					"claimed_at":      bound.ClaimedAt,
+				})
+			return
+		}
+		if cErr != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "business_intent_claim_failed"})
+			return
+		}
+		inputs["_seigo_business_intent"] = intentID
+	}
+
+	// v0.8 B1/B2: pin the semantic snapshot and bind the validated epoch.
+	snapshot, ok := s.admitSemantics(w, r.Context(), targetName, target, "", false, gc, inputs)
+	if !ok {
+		return
+	}
 
 	candidate := store.RunRecord{
 		ID:              s.newRunID(),
+		TenantID:        tenantID,
+		PrincipalID:     principal.Principal,
 		ActionName:      actionName,
-		IdempotencyKey:  opKey,
+		IdempotencyKey:  scopedKey,
 		Inputs:          inputs,
 		InputHash:       descriptorHash,
 		State:           engine.StatePending,
 		CommandRendered: r.Method + " " + proof.RedactTextSecrets(upstreamURL),
 		CreatedAt:       now,
 		UpdatedAt:       now,
+
+		SemanticSnapshot: snapshot,
 	}
 
-	run, created, err := s.store.CreateRunIfNotExists(r.Context(), candidate)
+	// Evidence before effect: the run row and its first signed event commit
+	// together, so a crash after admission never leaves an unaudited run.
+	run, created, err := s.store.CreateRunWithEventIfNotExists(r.Context(), s.identity, candidate, store.AdmittedEvent(candidate, "http-proxy"))
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
@@ -827,21 +1125,25 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 	if !created {
 		// C4/H5: Scope idempotent replay to the authenticated principal (never leak another principal's response).
 		if principal.Enforced && principal.Role == RoleAgent && run.Inputs["_seigo_submitter"] != principal.Principal {
-			writeJSON(w, http.StatusForbidden, map[string]any{
-				"error":  "idempotency_key_forbidden",
-				"detail": "idempotency key belongs to another principal",
+			writeProblem(w, http.StatusForbidden, problemTypePrincipalRevoked, "Idempotency Key Forbidden", "idempotency key belongs to another principal", map[string]any{
+				"error": "idempotency_key_forbidden",
 			})
 			return
 		}
-		if run.ActionName != actionName || run.InputHash != descriptorHash {
-			writeJSON(w, http.StatusConflict, map[string]any{
+		if run.ActionName != actionName || !sameAdmittedRequest(target, run, descriptor) {
+			writeProblem(w, http.StatusUnprocessableEntity, problemTypeIdempotencyMismatch, "Idempotency Key Payload Mismatch", "idempotency key already used for a different target, path, query, or body", map[string]any{
 				"error":  "idempotency_conflict",
-				"detail": "idempotency key already used for a different target, path, query, or body",
 				"run_id": run.ID,
 			})
 			return
 		}
 		s.handleExistingRESTRun(w, r, run, targetName, target, upstreamURL, bodyBytes, false, nil)
+		return
+	}
+	if !s.persistIFCEvidence(w, r, run, gc) {
+		return
+	}
+	if !s.registerAdmittedIntent(w, r.Context(), run, gc) {
 		return
 	}
 
@@ -926,6 +1228,9 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if h := s.testHookBeforeExecGuards; h != nil {
+		h(run) // tests only: interleave a competing request deterministically
+	}
 	if gErr := s.enforceExecutionGuards(w, gc, target, params); gErr != nil {
 		// N-1/M-a: On transient resource conflict (409), transition PENDING -> RETRYABLE_CONFLICT
 		// via CAS so retrying the same idempotency key after the lock clears succeeds cleanly,
@@ -1005,6 +1310,9 @@ func (s *Server) handleExistingRESTRun(
 		w.Header().Set("X-Seigo-Deduplicated", "true")
 		w.Header().Set("Content-Type", "application/json")
 		if existing.TargetOutput != "" && existing.ExitCode != nil && *existing.ExitCode >= 200 && *existing.ExitCode < 600 {
+			if isMCP && storedMCPAmbiguous([]byte(existing.TargetOutput)) {
+				w.Header().Set(headerMCPWarning, warnAmbiguousResponse)
+			}
 			w.WriteHeader(*existing.ExitCode)
 			out := []byte(existing.TargetOutput)
 			if isMCP && len(incomingRPCID) > 0 {
@@ -1043,7 +1351,8 @@ func (s *Server) handleExistingRESTRun(
 		uncEffect := effectForRun(target, existing.Inputs)
 		uncRules := config.RulesFor(uncEffect)
 		blockedDetail := existing.ErrorSummary
-		if config.ProbeFreeRetryAllowed(uncEffect, uncRules, retentionForRun(target, existing.Inputs), existing.CreatedAt, s.now()) {
+		ambiguous := protocol.IsAmbiguousReply(existing.ErrorSummary)
+		if !ambiguous && config.ProbeFreeRetryAllowed(uncEffect, uncRules, retentionForRun(target, existing.Inputs), existing.CreatedAt, s.now()) {
 			// RFC-002: read_only / idempotent targets permit one bounded same-key
 			// re-dispatch without a probe (the target dedupes on Idempotency-Key).
 			ev := proof.Event{
@@ -1087,6 +1396,7 @@ func (s *Server) handleExistingRESTRun(
 					writeJSON(w, http.StatusInternalServerError, map[string]any{"error": fmt.Sprintf("persist auto-reconcile: %v", err)})
 					return
 				}
+				s.settleIntent(r.Context(), reconciled)
 				w.Header().Set("X-Seigo-State", engine.StateReconciled)
 				writeJSON(w, http.StatusOK, map[string]any{
 					"auto_reconciled": true, "deduplicated": true, "run_id": existing.ID,
@@ -1100,7 +1410,10 @@ func (s *Server) handleExistingRESTRun(
 					EventType: proof.EventProbeConfirmedAbsent, TimestampUTC: s.nowUTC(), Actor: autoActor,
 					Summary: probeRes.Reason, Details: map[string]any{"driver": probeRes.Driver, "evidence": probeRes.Evidence},
 				}
-				if !uncRules.AllowAbsentRetry {
+				if ambiguous {
+					probeEv.Summary = "probe confirmed absent, but the target's reply was ambiguous; human reconciliation required: " + probeRes.Reason
+					_, _ = s.store.AppendEvent(r.Context(), s.identity, probeEv)
+				} else if !uncRules.AllowAbsentRetry {
 					// RFC-002: a pivot (irreversible) effect is never retried automatically.
 					probeEv.Summary = fmt.Sprintf("probe confirmed absent, but effect class %s forbids automatic retry; human reconciliation required: %s", uncEffect, probeRes.Reason)
 					_, _ = s.store.AppendEvent(r.Context(), s.identity, probeEv)
@@ -1122,6 +1435,9 @@ func (s *Server) handleExistingRESTRun(
 				IdempotencyKey: existing.IdempotencyKey, State: existing.State, Detail: existing.ErrorSummary,
 			})
 		}
+		if ambiguous {
+			w.Header().Set(headerMCPWarning, warnOutcomeNotTrusted)
+		}
 		writeJSON(w, http.StatusConflict, map[string]any{
 			"error":                "blocked_blind_replay",
 			"blocked_blind_replay": true,
@@ -1135,11 +1451,15 @@ func (s *Server) handleExistingRESTRun(
 		// N-1/M-a: Only explicitly RETRYABLE_CONFLICT runs (which already passed initial creation)
 		// may be reclaimed on retry, AND we re-run FULL policy, circuit breaker, approval, and guards!
 		retryEffect := effectForRun(target, existing.Inputs)
-		restoredReq := guard.RestoreFromInputs(existing.Inputs, existing.ActionName, existing.ActionName, s.ownerID)
+		restoredReq := guard.RestoreFromRun(existing, existing.ActionName, s.ownerID)
 		restoredReq.MinLockTTL = targetTimeout(target) + 30*time.Second
 		gp := s.guardPolicyForTarget(target, retryEffect)
 		if err := s.guards.CheckIdentityAndEpoch(restoredReq, gp); err != nil {
 			writeGuardError(w, err)
+			return
+		}
+		if err := verifyStoredRequest(target, existing); err != nil {
+			writeProblem(w, http.StatusConflict, problemTypeStoredRequestCorrupt, "Stored Request Corrupt", err.Error(), map[string]any{"error": "stored_request_corrupt", "run_id": existing.ID})
 			return
 		}
 		storedBody := bodyBytes
@@ -1222,7 +1542,7 @@ func (s *Server) handleExistingRESTRun(
 		s.dispatchRESTClaimed(w, r.Context(), existing, target, storedMethod, s.upstreamForRun(target, existing, upstreamURL), storedCT, storedBody, isMCP, retryGC)
 
 	default:
-		writeJSON(w, http.StatusConflict, map[string]any{
+		writeProblem(w, http.StatusConflict, problemTypeInFlight, "Operation In Flight", "an identical idempotent operation is already in flight", map[string]any{
 			"error": "operation_in_flight", "run_id": existing.ID, "state": existing.State,
 		})
 	}
@@ -1244,11 +1564,15 @@ func (s *Server) controlledRESTRetry(
 	isMCP bool,
 	authEv proof.Event,
 ) bool {
-	restoredReq := guard.RestoreFromInputs(existing.Inputs, existing.ActionName, existing.ActionName, s.ownerID)
+	restoredReq := guard.RestoreFromRun(existing, existing.ActionName, s.ownerID)
 	restoredReq.MinLockTTL = targetTimeout(target) + 30*time.Second
 	gp := s.guardPolicyForTarget(target, effect)
 	if err := s.guards.CheckIdentityAndEpoch(restoredReq, gp); err != nil {
 		writeGuardError(w, err)
+		return true
+	}
+	if err := verifyStoredRequest(target, existing); err != nil {
+		writeProblem(w, http.StatusConflict, problemTypeStoredRequestCorrupt, "Stored Request Corrupt", err.Error(), map[string]any{"error": "stored_request_corrupt", "run_id": existing.ID})
 		return true
 	}
 	storedBody := bodyBytes
@@ -1331,6 +1655,29 @@ func (s *Server) dispatchRESTClaimed(
 		})
 		_ = s.finalizeFencing(gc, false, true)
 		writeJSON(w, http.StatusConflict, map[string]any{"error": "origin_pin_violation", "detail": pinErr.Error(), "run_id": run.ID})
+		return
+	}
+	// v0.8 Phase B: semantic snapshot, epoch abandonment and resource
+	// frontier are re-checked under the dispatch lease, immediately before
+	// egress. A refusal fails the run closed; nothing is sent.
+	if g := s.preDispatchGate(ctx, run); g != nil {
+		finCtx, finCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer finCancel()
+		if run.DispatchGeneration > 1 {
+			// A retry of an UNCERTAIN run: this attempt was not sent, but an
+			// earlier one was, so FAILED would claim too much.
+			_ = s.markProxyUncertain(finCtx, &run, g.code+" (retry not dispatched): "+g.detail)
+			_ = s.finalizeFencing(gc, false, false)
+			g.write(w, run.ID)
+			return
+		}
+		run.State = engine.StateFailed
+		run.DispatchPID = 0
+		run.ErrorSummary = g.code + " (not dispatched): " + g.detail
+		run.UpdatedAt = s.nowUTC()
+		_ = s.completeDispatched(finCtx, run)
+		_ = s.finalizeFencing(gc, false, true)
+		g.write(w, run.ID)
 		return
 	}
 	// Never dispatch externally if recording the dispatched event fails.
@@ -1499,9 +1846,15 @@ func (s *Server) dispatchRESTClaimed(
 	isSuccess := statusCode >= 200 && statusCode < 300
 	mcpErrReason := ""
 	if isSuccess && isMCP {
+		reason := "unparsable MCP upstream response (marking UNCERTAIN)"
 		errMsg, unparsable := detectMCPError(resp.Header.Get("Content-Type"), respBody)
+		if envErr := checkMCPResponse(resp.Header.Get("Content-Type"), respBody); envErr != nil {
+			// Another parser could read another outcome: neither success
+			// nor failure is proven.
+			unparsable, reason = true, protocol.AmbiguousReplyReason+envErr.Error()
+			w.Header().Set(headerMCPWarning, warnOutcomeNotTrusted)
+		}
 		if unparsable {
-			reason := "unparsable MCP upstream response (marking UNCERTAIN)"
 			if mErr := s.markProxyUncertain(finCtx, &run, reason); errors.Is(mErr, store.ErrLeaseLost) {
 				writeJSON(w, http.StatusConflict, map[string]any{"error": "dispatch_lease_lost", "run_id": run.ID})
 				return
@@ -1548,11 +1901,9 @@ func (s *Server) dispatchRESTClaimed(
 		_ = s.finalizeFencing(gc, false, true)
 		w.Header().Set("X-Seigo-Run-Id", run.ID)
 		w.Header().Set("X-Seigo-State", run.State)
-		if isMCP {
-			protocol.CopyMCPHeaders(w.Header(), resp.Header)
-		}
-		if ct := resp.Header.Get("Content-Type"); ct != "" {
-			w.Header().Set("Content-Type", ct)
+		copyUpstreamHeaders(w.Header(), resp.Header, isMCP, injected)
+		if isMCP && errors.Is(checkMCPResponse(resp.Header.Get("Content-Type"), respBody), protocol.ErrAmbiguousEnvelope) {
+			w.Header().Set(headerMCPWarning, warnAmbiguousResponse)
 		}
 		w.WriteHeader(statusCode)
 		_, _ = w.Write(respBody)
@@ -1590,11 +1941,10 @@ func (s *Server) dispatchRESTClaimed(
 	w.Header().Set("X-Seigo-Run-Id", run.ID)
 	w.Header().Set("X-Seigo-State", run.State)
 	speculate.ApplyWaitHeaders(w.Header(), speculate.ClassifyWait(run.State, protocol.EffectClass(effectForRun(target, run.Inputs)), 0))
+	copyUpstreamHeaders(w.Header(), resp.Header, isMCP, injected)
 	if isMCP {
-		protocol.CopyMCPHeaders(w.Header(), resp.Header)
-	}
-	if ct := resp.Header.Get("Content-Type"); ct != "" {
-		w.Header().Set("Content-Type", ct)
+		s.observeServerRequests(finCtx, w, mcpPeer{runTenant(run), run.PrincipalID, run.Inputs["_seigo_target"],
+			mcpSession(resp.Header, run.Inputs["_mcp_hdr_"+strings.ToLower(protocol.HeaderMCPSessionID)])}, resp.Header.Get("Content-Type"), respBody)
 	}
 	w.WriteHeader(statusCode)
 	_, _ = w.Write(respBody)
@@ -1602,7 +1952,14 @@ func (s *Server) dispatchRESTClaimed(
 
 func (s *Server) completeDispatched(ctx context.Context, run store.RunRecord) error {
 	if run.DispatchOwner != "" && run.DispatchGeneration > 0 {
-		return s.store.CompleteDispatchedRun(ctx, run.DispatchOwner, run.DispatchGeneration, run)
+		if err := s.store.CompleteDispatchedRun(ctx, run.DispatchOwner, run.DispatchGeneration, run); err != nil {
+			return err
+		}
+		if intentResolved(run.State) {
+			s.settleIntent(ctx, run)
+			s.dropIFCEvidence(ctx, run)
+		}
+		return nil
 	}
 	// Round 5 B1-C4: an outcome write is ALWAYS fenced by (owner, generation).
 	// A run without a dispatch lease never had the right to dispatch, so there
@@ -1610,10 +1967,26 @@ func (s *Server) completeDispatched(ctx context.Context, run store.RunRecord) er
 	return fmt.Errorf("%w: run %s has no dispatch lease (owner=%q generation=%d); refusing unfenced outcome write", store.ErrLeaseLost, run.ID, run.DispatchOwner, run.DispatchGeneration)
 }
 
+// failCorruptRun fails a run awaiting approval whose stored request does not
+// match its admitted input hash.
+func (s *Server) failCorruptRun(ctx context.Context, run store.RunRecord, actor string, cause error) {
+	if ok, _ := s.store.TransitionRunState(ctx, run.ID, engine.StateAwaitingApproval, engine.StateFailed, cause.Error(), s.nowUTC()); ok {
+		_, _ = s.store.AppendEvent(ctx, s.identity, proof.Event{
+			RunID: run.ID, ActionName: run.ActionName, IdempotencyKey: run.IdempotencyKey,
+			EventType: proof.EventFailed, TimestampUTC: s.nowUTC(), Actor: actor, Summary: cause.Error(),
+		})
+	}
+}
+
 func (s *Server) dispatchApprovedProxyRun(ctx context.Context, run store.RunRecord, targetName, actor string) (*store.RunRecord, int, error) {
 	target, ok := s.cfg.Targets[targetName]
 	if !ok {
 		return nil, http.StatusNotFound, fmt.Errorf("unknown target %q", targetName)
+	}
+	// T15: never dispatch bytes other than the ones admitted and approved.
+	if err := verifyStoredRequest(target, run); err != nil {
+		s.failCorruptRun(ctx, run, actor, err)
+		return nil, http.StatusConflict, err
 	}
 	if intent := run.Inputs["_seigo_git_intent"]; intent != "" {
 		request, _ := http.NewRequestWithContext(ctx, http.MethodPost, "http://localhost", nil)
@@ -1627,7 +2000,7 @@ func (s *Server) dispatchApprovedProxyRun(ctx context.Context, run store.RunReco
 		defer release()
 	}
 	// C2: Re-enforce persisted Airlock, Epoch, Lease, and Fencing guards at approval dispatch time!
-	restoredReq := guard.RestoreFromInputs(run.Inputs, run.ActionName, run.ActionName, s.ownerID)
+	restoredReq := guard.RestoreFromRun(run, run.ActionName, s.ownerID)
 	restoredReq.MinLockTTL = targetTimeout(target) + 30*time.Second
 	gp := s.guardPolicyForTarget(target, effectForRun(target, run.Inputs))
 	if err := s.guards.CheckIdentityAndEpoch(restoredReq, gp); err != nil {
@@ -1695,7 +2068,26 @@ func (s *Server) dispatchApprovedProxyRun(ctx context.Context, run store.RunReco
 	if err != nil {
 		return nil, http.StatusInternalServerError, err
 	}
+	if recW.header.Get("Content-Type") == "application/problem+json" {
+		// A gateway refusal before egress (for example the v0.8 pre-dispatch
+		// gate) is returned to the approver as the same RFC 9457 problem.
+		return updated, recW.status, &capturedProblem{status: recW.status, body: recW.body.Bytes()}
+	}
 	return updated, recW.status, nil
+}
+
+// capturedProblem carries an RFC 9457 problem written by a nested handler.
+type capturedProblem struct {
+	status int
+	body   []byte
+}
+
+func (c *capturedProblem) Error() string { return string(c.body) }
+
+func (c *capturedProblem) write(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(c.status)
+	_, _ = w.Write(c.body)
 }
 
 // --- Streamable-HTTP MCP Proxy (/mcp/<target>) ---
@@ -1726,30 +2118,88 @@ func (s *Server) handleHTTPMCPProxy(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	}
+	// T15: Go decodes struct fields case-insensitively and keeps the last
+	// duplicate; a JS or Python target may not. Reject any envelope that is
+	// not unambiguous under seigo.profile.v1 before classifying it, so Seigo
+	// and the target always see the same method, tool and arguments.
+	if _, perr := protocol.JCS(rawBody); perr != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"jsonrpc": "2.0", "error": map[string]any{"code": -32700, "message": "parse error: ambiguous or non-profile JSON: " + perr.Error()}})
+		return
+	}
+	if perr := protocol.CheckExactEnvelopeMembers(rawBody); perr != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"jsonrpc": "2.0", "error": map[string]any{"code": -32700, "message": "parse error: " + perr.Error()}})
+		return
+	}
 	var rpcReq struct {
 		JSONRPC string          `json:"jsonrpc"`
 		ID      json.RawMessage `json:"id"`
 		Method  string          `json:"method"`
 		Params  json.RawMessage `json:"params"`
-	}
-	// Reject duplicate and case-variant keys before classification.
-	if err := protocol.CheckEnvelopeKeys(rawBody); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"jsonrpc": "2.0", "error": map[string]any{"code": -32700, "message": "parse error: ambiguous envelope"}})
-		return
+		Result  json.RawMessage `json:"result"`
+		Error   json.RawMessage `json:"error"`
 	}
 	if err := json.Unmarshal(rawBody, &rpcReq); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"jsonrpc": "2.0", "error": map[string]any{"code": -32700, "message": "parse error"}})
 		return
 	}
 
-	if rpcReq.Method != "tools/call" {
-		// B1 (CRITICAL): enforce IFC sink guard on ALL HTTP-MCP methods (ping,
-		// resources/read, prompts/get, completion/complete, etc.), not just tools/call.
+	if rpcReq.Method != protocol.MCPToolsCall {
+		// Only an exact, case-sensitive allowlist of methods passes without
+		// admission; a client's response to a server request (no method,
+		// with result or error) is forwarded as well. Everything else,
+		// including resources/read, prompts/get, vendor methods and case
+		// variants such as "Tools/call", fails closed unless the target
+		// lists it in mcp_passthrough_methods. A response must answer a
+		// request the target sent this client (mcp_server_requests.go).
+		isResponse := rpcReq.Method == "" && len(rpcReq.ID) > 0 && (len(rpcReq.Result) > 0 || len(rpcReq.Error) > 0)
+		if !isResponse {
+			allow, aerr := protocol.NewMCPMethodAllowlist(target.MCPPassthroughMethods)
+			if aerr != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]any{"jsonrpc": "2.0", "id": rpcReq.ID, "error": map[string]any{"code": -32603, "message": aerr.Error()}})
+				return
+			}
+			if !allow.Allows(rpcReq.Method) {
+				writeJSON(w, http.StatusForbidden, map[string]any{"jsonrpc": "2.0", "id": rpcReq.ID, "error": map[string]any{"code": -32601,
+					"message": fmt.Sprintf("method %q is not forwarded by Seigo (not in the MCP passthrough allowlist for target %q)", rpcReq.Method, targetName)}})
+				return
+			}
+		}
+		// B1 (CRITICAL): enforce IFC sink guard on ALL forwarded HTTP-MCP
+		// methods, not just tools/call.
 		w.Header().Set(protocol.HeaderProtocol, protocol.ProtocolVersion)
 		if !s.enforceIFCSinkGuard(w, r, principal, targetName, target, rpcReq.Method, rawBody) {
 			return
 		}
-		s.forwardRawPOST(w, r, target.BaseURL, target, rawBody, "")
+		if isResponse {
+			peer := mcpPeer{s.tenantFromRequest(r), principal.Principal, targetName, strings.TrimSpace(r.Header.Get(protocol.HeaderMCPSessionID))}
+			if cerr := s.consumeServerRequest(r.Context(), peer, rpcReq.ID); cerr != nil {
+				status, code := http.StatusForbidden, -32600
+				if !errors.Is(cerr, errUnsolicitedMCPResponse) {
+					status, code = http.StatusInternalServerError, -32603
+				}
+				writeJSON(w, status, map[string]any{"jsonrpc": "2.0", "id": rpcReq.ID, "error": map[string]any{"code": code, "message": cerr.Error()}})
+				return
+			}
+		}
+		if rpcReq.Method == "tools/list" {
+			// v0.8 B1: observe the downstream tool definitions so a run's
+			// pinned tool_schema_hash can detect a redefined or vanished
+			// tool. The list is withheld unless the observation is durable:
+			// a client never acts on a list Seigo could not record.
+			s.forwardRawPOST(w, r, target.BaseURL, target, rawBody, "", func(contentType string, body []byte) error {
+				oerr := s.recordToolsList(r.Context(), targetName, rawBody, contentType, body)
+				if oerr != nil {
+					status := http.StatusInternalServerError
+					if errors.Is(oerr, errToolsListUnobservable) {
+						status = http.StatusBadGateway
+					}
+					writeJSON(w, status, map[string]any{"jsonrpc": "2.0", "id": rpcReq.ID, "error": map[string]any{"code": -32603, "message": "tools/list withheld: " + oerr.Error()}})
+				}
+				return oerr
+			})
+			return
+		}
+		s.forwardRawPOST(w, r, target.BaseURL, target, rawBody, "", nil)
 		return
 	}
 
@@ -1805,7 +2255,8 @@ func (s *Server) handleHTTPMCPProxy(w http.ResponseWriter, r *http.Request) {
 	if explicitKey == "" {
 		explicitKey = idemHdr
 	}
-	var opKey string
+	var opKey, legacyKey string
+	derived := explicitKey == ""
 	if explicitKey != "" {
 		if principal.Enforced && strings.TrimSpace(principal.Principal) != "" {
 			opKey, err = protocol.CanonicalKey(protocol.KeyInput{
@@ -1825,7 +2276,14 @@ func (s *Server) handleHTTPMCPProxy(w http.ResponseWriter, r *http.Request) {
 		if principal.Enforced && strings.TrimSpace(principal.Principal) != "" {
 			mcpScope = "http-mcp:" + principal.Principal + ":" + targetName
 		}
-		opKey, err = identity.ForMCPTool(mcpScope, params.Name, params.Arguments)
+		// RFC-006 derived key: sk1_ CanonicalKey over (principal,
+		// "mcp:<target>", tool, arguments minus _meta); the pre-v0.8
+		// ForMCPTool key is kept only to find runs admitted before the
+		// upgrade.
+		opKey, err = protocol.CanonicalKey(mcpDerivedKeyInput(principal, targetName, params.Name, params.Arguments))
+		if err == nil {
+			legacyKey, err = identity.ForMCPTool(mcpScope, params.Name, params.Arguments)
+		}
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 			return
@@ -1849,27 +2307,65 @@ func (s *Server) handleHTTPMCPProxy(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	guard.PersistToInputs(inputs, gc.req)
-	inputHash, _ := proof.HashInputs(inputs)
+	bindIFCContext(inputs, r, principal)
+	canonArgs := string(params.Arguments)
+	if len(params.Arguments) > 0 {
+		if jcs, err := protocol.JCS(params.Arguments); err == nil {
+			canonArgs = string(jcs)
+		}
+	}
+	descriptor := map[string]string{
+		"target":    targetName,
+		"tool":      params.Name,
+		"arguments": canonArgs,
+	}
+	inputHash, _ := admittedInputHash(descriptor, inputs)
 	now := s.nowUTC()
 
-	run, created, err := s.store.CreateRunIfNotExists(r.Context(), store.RunRecord{
-		ID: s.newRunID(), ActionName: actionName, IdempotencyKey: opKey,
+	tenantID := s.tenantFromRequest(r)
+	scopedKey := scopedIdempotencyKey(tenantID, opKey)
+	if derived {
+		if scopedKey, err = s.resolveDerivedKey(r.Context(), tenantID, opKey, legacyKey); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "idempotency key lookup failed"})
+			return
+		}
+	}
+	snapshot, ok := s.admitSemantics(w, r.Context(), targetName, target, params.Name, true, gc, inputs)
+	if !ok {
+		return
+	}
+	mcpCandidate := store.RunRecord{
+		ID: s.newRunID(), TenantID: tenantID, PrincipalID: principal.Principal, ActionName: actionName, IdempotencyKey: scopedKey,
 		Inputs: inputs, InputHash: inputHash, State: engine.StatePending,
 		CommandRendered: "mcp-http " + params.Name, CreatedAt: now, UpdatedAt: now,
-	})
+		SemanticSnapshot: snapshot,
+	}
+	run, created, err := s.store.CreateRunWithEventIfNotExists(r.Context(), s.identity, mcpCandidate, store.AdmittedEvent(mcpCandidate, "mcp-http-proxy"))
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
 	}
 	if !created {
 		if principal.Enforced && principal.Role == RoleAgent && run.Inputs["_seigo_submitter"] != principal.Principal {
-			writeJSON(w, http.StatusForbidden, map[string]any{
-				"error":  "idempotency_key_forbidden",
-				"detail": "idempotency key belongs to another principal",
+			writeProblem(w, http.StatusForbidden, problemTypePrincipalRevoked, "Idempotency Key Forbidden", "idempotency key belongs to another principal", map[string]any{
+				"error": "idempotency_key_forbidden",
+			})
+			return
+		}
+		if run.ActionName != actionName || !sameAdmittedRequest(target, run, descriptor) {
+			writeProblem(w, http.StatusUnprocessableEntity, problemTypeIdempotencyMismatch, "Idempotency Key Payload Mismatch", "idempotency key already used for a different MCP tool or arguments", map[string]any{
+				"error":  "idempotency_conflict",
+				"run_id": run.ID,
 			})
 			return
 		}
 		s.handleExistingRESTRun(w, r, run, targetName, target, target.BaseURL, rawBody, true, rpcReq.ID)
+		return
+	}
+	if !s.persistIFCEvidence(w, r, run, gc) {
+		return
+	}
+	if !s.registerAdmittedIntent(w, r.Context(), run, gc) {
 		return
 	}
 
@@ -1981,13 +2477,22 @@ func (s *Server) handleHTTPMCPProxy(w http.ResponseWriter, r *http.Request) {
 	s.dispatchRESTClaimed(w, r.Context(), run, target, http.MethodPost, target.BaseURL, "application/json", rawBody, true, gc)
 }
 
-// detectMCPError parses JSON-RPC 2.0 responses (both application/json and text/event-stream SSE).
-// Returns (errReason, unparsable). Unparsable MCP responses fail closed to UNCERTAIN.
-func detectMCPError(contentType string, respBody []byte) (string, bool) {
-	checkJSON := func(payload []byte) (errMsg string, parsed bool) {
+// detectMCPError classifies the response to an MCP call (JSON or SSE) from the
+// messages protocol.MCPMessages reads, the same ones checkMCPResponse checks.
+// Every message must be readable: one that is not makes the whole response
+// unparsable, whatever the others say, and the run UNCERTAIN.
+func detectMCPError(contentType string, respBody []byte) (errReason string, unparsable bool) {
+	msgs, ok := protocol.MCPMessages(contentType, respBody)
+	if !ok || bytes.HasPrefix(bytes.TrimSpace(respBody), []byte("[")) { // a batch does not answer one call
+		return "", true
+	}
+	answered := false
+	for _, m := range msgs {
+		if m.Method != "" {
+			continue // a notification or server request
+		}
 		var msg struct {
-			JSONRPC string `json:"jsonrpc"`
-			Error   *struct {
+			Error *struct {
 				Code    int    `json:"code"`
 				Message string `json:"message"`
 			} `json:"error"`
@@ -1995,59 +2500,19 @@ func detectMCPError(contentType string, respBody []byte) (string, bool) {
 				IsError bool `json:"isError"`
 			} `json:"result"`
 		}
-		if err := json.Unmarshal(payload, &msg); err != nil {
-			return "", false
-		}
-		if msg.Error != nil {
-			return fmt.Sprintf("MCP JSON-RPC error %d: %s", msg.Error.Code, msg.Error.Message), true
-		}
-		if msg.Result != nil {
-			if msg.Result.IsError {
-				return "MCP tool returned isError=true", true
-			}
+		if json.Unmarshal(m.Raw, &msg) != nil || (msg.Error == nil && msg.Result == nil) {
 			return "", true
 		}
-		return "", false
+		answered = true
+		switch {
+		case errReason != "": // the first error is reported
+		case msg.Error != nil:
+			errReason = fmt.Sprintf("MCP JSON-RPC error %d: %s", msg.Error.Code, msg.Error.Message)
+		case msg.Result.IsError:
+			errReason = "MCP tool returned isError=true"
+		}
 	}
-
-	if strings.Contains(strings.ToLower(contentType), "text/event-stream") {
-		var dataLines []string
-		foundValid := false
-		flushEvent := func() (string, bool) {
-			if len(dataLines) == 0 {
-				return "", false
-			}
-			payload := strings.Join(dataLines, "\n")
-			dataLines = dataLines[:0]
-			msg, ok := checkJSON([]byte(payload))
-			if ok {
-				foundValid = true
-			}
-			return msg, ok
-		}
-		for _, line := range strings.Split(strings.ReplaceAll(string(respBody), "\r\n", "\n"), "\n") {
-			if strings.HasPrefix(line, "data:") {
-				dataLines = append(dataLines, strings.TrimSpace(strings.TrimPrefix(line, "data:")))
-			} else if strings.TrimSpace(line) == "" {
-				if msg, _ := flushEvent(); msg != "" {
-					return msg, false
-				}
-			}
-		}
-		if msg, _ := flushEvent(); msg != "" {
-			return msg, false
-		}
-		if !foundValid {
-			return "", true
-		}
-		return "", false
-	}
-
-	errMsg, parsed := checkJSON(respBody)
-	if !parsed {
-		return "", true
-	}
-	return errMsg, false
+	return errReason, !answered
 }
 
 func rewriteJSONRPCID(respBody []byte, newID json.RawMessage) []byte {
@@ -2141,14 +2606,16 @@ func (s *Server) forwardPassthrough(w http.ResponseWriter, r *http.Request, upst
 		return
 	}
 	w.Header().Set(protocol.HeaderProtocol, protocol.ProtocolVersion)
-	if ct := resp.Header.Get("Content-Type"); ct != "" {
-		w.Header().Set("Content-Type", ct)
-	}
+	copyUpstreamHeaders(w.Header(), resp.Header, false, injected)
 	w.WriteHeader(resp.StatusCode)
 	_, _ = w.Write(respBody)
 }
 
-func (s *Server) forwardRawPOST(w http.ResponseWriter, r *http.Request, upstreamURL string, target config.TargetConfig, body []byte, idemKey string) {
+// forwardRawPOST forwards an unadmitted MCP message and returns the response.
+// accept, when set, sees a successful response before anything of it reaches
+// the client; when it returns an error it has written the refusal itself and
+// the response is withheld, with no trace of it left behind.
+func (s *Server) forwardRawPOST(w http.ResponseWriter, r *http.Request, upstreamURL string, target config.TargetConfig, body []byte, idemKey string, accept func(contentType string, body []byte) error) {
 	reqCtx, cancel := context.WithTimeout(r.Context(), targetTimeout(target))
 	defer cancel()
 	var injected *broker.Injected
@@ -2210,10 +2677,19 @@ func (s *Server) forwardRawPOST(w http.ResponseWriter, r *http.Request, upstream
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "ifc_taint_persist_failed", "detail": err.Error()})
 		return
 	}
+	success := resp.StatusCode >= 200 && resp.StatusCode < 300
+	if success && accept != nil && accept(resp.Header.Get("Content-Type"), respBody) != nil {
+		return
+	}
 	w.Header().Set(protocol.HeaderProtocol, protocol.ProtocolVersion)
-	protocol.CopyMCPHeaders(w.Header(), resp.Header)
-	if ct := resp.Header.Get("Content-Type"); ct != "" {
-		w.Header().Set("Content-Type", ct)
+	copyUpstreamHeaders(w.Header(), resp.Header, true, injected)
+	if success {
+		// Last, when the response is certain to be written: a server request
+		// the client never saw must not become answerable.
+		p, _ := s.authenticate(r)
+		targetName := strings.Trim(strings.TrimPrefix(r.URL.Path, "/mcp/"), "/")
+		s.observeServerRequests(r.Context(), w, mcpPeer{s.boundTenant(p), p.Principal, targetName, mcpSession(resp.Header, r.Header.Get(protocol.HeaderMCPSessionID))},
+			resp.Header.Get("Content-Type"), respBody)
 	}
 	w.WriteHeader(resp.StatusCode)
 	_, _ = w.Write(respBody)
@@ -2298,7 +2774,8 @@ func nowUTC() string {
 // --- Multi-Step Sagas (/v1/tx/*) & Surgical Quarantine (/v1/quarantine) ---
 
 func (s *Server) handleTxBegin(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.requireRole(w, r, RoleOperator); !ok {
+	principal, ok := s.requireRole(w, r, RoleOperator)
+	if !ok {
 		return
 	}
 	body, err := readBodyStrict(w, r, 64*1024)
@@ -2317,7 +2794,11 @@ func (s *Server) handleTxBegin(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid JSON"})
 		return
 	}
-	saga, err := s.txCoord.Begin(req.TxID)
+	txID, ok := s.scopedID(w, principal, req.TxID)
+	if !ok {
+		return
+	}
+	saga, err := s.txCoord.Begin(txID)
 	if err != nil {
 		writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error()})
 		return
@@ -2326,26 +2807,35 @@ func (s *Server) handleTxBegin(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleTxList(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.requireRole(w, r, RoleOperator); !ok {
+	principal, ok := s.requireRole(w, r, RoleOperator)
+	if !ok {
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"sagas": s.txCoord.List()})
+	sagas := s.txCoord.List()
+	visible := sagas[:0]
+	for _, saga := range sagas {
+		if s.canAccessScopedID(principal, saga.TxID) {
+			visible = append(visible, saga)
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"sagas": visible})
 }
 
 func (s *Server) handleTxGet(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.requireRole(w, r, RoleOperator); !ok {
+	principal, ok := s.requireRole(w, r, RoleOperator)
+	if !ok {
 		return
 	}
-	saga, err := s.txCoord.Get(r.PathValue("id"))
-	if err != nil {
-		writeJSON(w, http.StatusNotFound, map[string]any{"error": err.Error()})
+	saga, ok := s.sagaForCaller(w, r, principal)
+	if !ok {
 		return
 	}
 	writeJSON(w, http.StatusOK, saga)
 }
 
 func (s *Server) handleTxAddStep(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.requireRole(w, r, RoleOperator); !ok {
+	principal, ok := s.requireRole(w, r, RoleOperator)
+	if !ok {
 		return
 	}
 	body, err := readBodyStrict(w, r, 64*1024)
@@ -2362,7 +2852,11 @@ func (s *Server) handleTxAddStep(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid JSON"})
 		return
 	}
-	if err := s.txCoord.AddStep(r.PathValue("id"), st); err != nil {
+	saga, ok := s.sagaForCaller(w, r, principal)
+	if !ok {
+		return
+	}
+	if err := s.txCoord.AddStep(saga.TxID, st); err != nil {
 		writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error()})
 		return
 	}
@@ -2370,7 +2864,8 @@ func (s *Server) handleTxAddStep(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleTxCommitStep(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.requireRole(w, r, RoleOperator); !ok {
+	principal, ok := s.requireRole(w, r, RoleOperator)
+	if !ok {
 		return
 	}
 	body, err := readBodyStrict(w, r, 64*1024)
@@ -2390,7 +2885,16 @@ func (s *Server) handleTxCommitStep(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid JSON"})
 		return
 	}
-	if err := s.txCoord.CommitStep(r.PathValue("id"), req.StepID, req.RunID); err != nil {
+	saga, ok := s.sagaForCaller(w, r, principal)
+	if !ok {
+		return
+	}
+	// A step may cite only a run the operator can see.
+	if run, err := s.store.GetRunByID(r.Context(), strings.TrimSpace(req.RunID)); err == nil && !s.canAccessRun(principal, *run) {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "run not found"})
+		return
+	}
+	if err := s.txCoord.CommitStep(saga.TxID, req.StepID, req.RunID); err != nil {
 		writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error()})
 		return
 	}
@@ -2398,7 +2902,8 @@ func (s *Server) handleTxCommitStep(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleTxCompensate(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.requireRole(w, r, RoleOperator); !ok {
+	principal, ok := s.requireRole(w, r, RoleOperator)
+	if !ok {
 		return
 	}
 	body, err := readBodyStrict(w, r, 64*1024)
@@ -2421,22 +2926,21 @@ func (s *Server) handleTxCompensate(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	txID := r.PathValue("id")
 	// Terminal compensation retries still repair memory after a partial failure.
-	saga, err := s.txCoord.Get(txID)
-	if err != nil {
-		writeJSON(w, http.StatusNotFound, map[string]any{"error": "saga not found"})
+	saga, ok := s.sagaForCaller(w, r, principal)
+	if !ok {
 		return
 	}
+	txID := saga.TxID
 	if saga.State == tx.StateCompensated {
-		if err := s.memory.RollbackTx(r.Context(), txID); err != nil {
+		if err := s.memory.RollbackTx(r.Context(), memoryTenantOf(txID), txID); err != nil {
 			writeJSON(w, 500, map[string]any{"error": "memory rollback failed"})
 			return
 		}
 		writeJSON(w, 200, map[string]any{"tx_id": txID, "final_state": saga.State})
 		return
 	}
-	rep, compErr := s.txCoord.FailStepAndCompensate(r.Context(), txID, req.FailedStepID, req.Reason, tx.EngineCompensatorWithOptions(s.engine, txID, req.AllowUnverified))
+	rep, compErr := s.txCoord.FailStepAndCompensate(r.Context(), txID, req.FailedStepID, req.Reason, tx.EngineCompensatorWithOptions(s.engine, txID, req.AllowUnverified), tx.WithIdempotentCompensate())
 	current, getErr := s.txCoord.Get(txID)
 	if getErr != nil {
 		writeJSON(w, 500, map[string]any{"error": "cannot read compensation state"})
@@ -2444,7 +2948,7 @@ func (s *Server) handleTxCompensate(w http.ResponseWriter, r *http.Request) {
 	}
 	switch current.State {
 	case tx.StateCompensating, tx.StateCompensated, tx.StateCompensationUncertain, tx.StateAborted:
-		if err := s.memory.RollbackTx(r.Context(), txID); err != nil {
+		if err := s.memory.RollbackTx(r.Context(), memoryTenantOf(txID), txID); err != nil {
 			writeJSON(w, 500, map[string]any{"error": "memory rollback pending recovery"})
 			return
 		}
@@ -2457,7 +2961,8 @@ func (s *Server) handleTxCompensate(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleQuarantine(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.requireRole(w, r, RoleOperator); !ok {
+	principal, ok := s.requireRole(w, r, RoleOperator)
+	if !ok {
 		return
 	}
 	body, err := readBodyStrict(w, r, 64*1024)
@@ -2478,27 +2983,78 @@ func (s *Server) handleQuarantine(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid JSON"})
 		return
 	}
-	var rep *airlock.QuarantineReport
-	if strings.EqualFold(strings.TrimSpace(req.Scope), "tx") {
-		rep, err = s.airlock.QuarantineTx(req.Target, req.Reason)
-	} else {
-		rep, err = s.airlock.Quarantine(req.Target, req.Reason)
+	kind, target, err := s.resolveQuarantine(r.Context(), principal, req.Target, strings.EqualFold(strings.TrimSpace(req.Scope), "tx"))
+	if errors.Is(err, errWildcardScope) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "global_operator_required", "detail": err.Error()})
+		return
 	}
+	if errors.Is(err, errForeignScope) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "tenant_scope_denied", "detail": "the quarantine target is outside the operator's tenant"})
+		return
+	}
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	rep, err := s.airlock.QuarantineWithin(kind, target, req.Reason, s.quarantineLimits(r.Context(), principal))
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	}
 	s.notifyEvent(r.Context(), w, newRunID(), notify.AirlockQuarantined)
+	rep.Target = s.unscopeForCaller(principal, rep.Target)
+	for i, id := range rep.QuarantinedTxs {
+		rep.QuarantinedTxs[i] = s.unscopeForCaller(principal, id)
+	}
 	writeJSON(w, http.StatusOK, rep)
 }
 
 func (s *Server) handleQuarantineStatus(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.requireRole(w, r, RoleOperator); !ok {
+	principal, ok := s.requireRole(w, r, RoleOperator)
+	if !ok {
 		return
 	}
 	agents, runs := s.airlock.Status()
+	for id := range agents {
+		if !s.canActOnPrincipal(principal, id) {
+			delete(agents, id)
+		}
+	}
+	for id := range runs {
+		if ok, err := s.canSeeQuarantine(r.Context(), principal, id); err != nil || !ok {
+			delete(runs, id)
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"quarantined_agents": agents,
 		"quarantined_runs":   runs,
 	})
 }
+
+// copyUpstreamHeaders copies the only upstream response headers Seigo
+// forwards (Content-Type, plus the MCP transport headers for MCP targets).
+// T11: an upstream can reflect an injected credential into a header, so a
+// value that still contains any injected secret representation after
+// scrubbing is dropped rather than forwarded.
+func copyUpstreamHeaders(dst, src http.Header, mcp bool, inj *broker.Injected) {
+	names := []string{"Content-Type"}
+	if mcp {
+		names = append(names, protocol.MCPTransportHeaders...)
+	}
+	for _, h := range names {
+		vs := src.Values(h)
+		if len(vs) == 0 {
+			continue
+		}
+		dst.Del(h)
+		for _, v := range vs {
+			if scrubbed := inj.ScrubString(v); scrubbed == v {
+				dst.Add(h, v)
+			}
+		}
+	}
+}
+
+// HeaderBusinessIntent carries a domain-owned business intent identity
+// (T12). It is optional; when present it must stay stable across retries.
+const HeaderBusinessIntent = "Seigo-Business-Intent"

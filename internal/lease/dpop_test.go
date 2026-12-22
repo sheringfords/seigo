@@ -234,9 +234,13 @@ func TestDPoPReplayPerJTIIsolationAndPruning(t *testing.T) {
 	if err := cache.Consume(ctx, "unrelated-device", now.Add(time.Hour), now); err != nil {
 		t.Fatal("unrelated device denied", err)
 	}
+	count, err := backend.CountDPoPJTI(ctx)
+	if err != nil || count != 10002 {
+		t.Fatalf("per-jti persistence: count=%d err=%v", count, err)
+	}
 	rows, err := backend.ListKV(ctx, replayNamespace)
-	if err != nil || len(rows) != 10002 {
-		t.Fatalf("per-jti persistence: count=%d err=%v", len(rows), err)
+	if err != nil {
+		t.Fatal(err)
 	}
 	if _, exists := rows["entries"]; exists {
 		t.Fatal("global replay blob recreated")
@@ -250,9 +254,9 @@ func TestDPoPReplayPerJTIIsolationAndPruning(t *testing.T) {
 	if err := restarted.Consume(ctx, "fresh-device", later.Add(time.Hour), later); err != nil {
 		t.Fatal(err)
 	}
-	rows, err = backend.ListKV(ctx, replayNamespace)
-	if err != nil || len(rows) != 1 {
-		t.Fatalf("expired jtis not pruned: count=%d err=%v", len(rows), err)
+	count, err = backend.CountDPoPJTI(ctx)
+	if err != nil || count != 1 {
+		t.Fatalf("expired jtis not pruned: count=%d err=%v", count, err)
 	}
 	if err := restarted.Consume(ctx, "unrelated-device", later.Add(time.Hour), later); err != nil {
 		t.Fatal("expired key was not reusable", err)

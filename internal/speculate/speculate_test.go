@@ -19,7 +19,9 @@ import (
 	"github.com/sheringfords/seigo/internal/protocol"
 )
 
-func cacheKey() CacheKey { return CacheKey{"principal-a", strings.Repeat("a", 64), "session", 2} }
+func cacheKey() CacheKey {
+	return CacheKey{Principal: "principal-a", DescriptorHash: strings.Repeat("a", 64), SessionID: "session", Epoch: 2, Tenant: "t", ToolVersion: "v1"}
+}
 
 func TestCacheIsolationTTLAndCopies(t *testing.T) {
 	now := time.Unix(100, 0)

@@ -81,12 +81,19 @@ func (d *HTTPDriver) Probe(ctx context.Context, req ProbeRequest) ProbeResult {
 		if brk == nil {
 			brk = broker.New()
 		}
-		if pu, pErr := url.Parse(renderedURL); pErr == nil && pu.Scheme != "" && pu.Host != "" {
-			probeClearance = broker.Clearance{
-				Probe:          true,
-				ExpectedOrigin: strings.ToLower(pu.Scheme) + "://" + strings.ToLower(pu.Host),
+		// T11: pin credentials to the operator's template origin. A templated
+		// scheme or host (or a rendered URL whose origin differs from the
+		// template's) would let run inputs choose where the secret goes.
+		origin, oErr := staticTemplateOrigin(d.URL)
+		if oErr != nil {
+			return ProbeResult{
+				Verdict:    VerdictInconclusive,
+				Driver:     d.Name(),
+				Reason:     fmt.Sprintf("probe secret_refs require a static origin: %v", oErr),
+				DurationMS: time.Since(start).Milliseconds(),
 			}
 		}
+		probeClearance = broker.Clearance{Probe: true, ExpectedOrigin: origin}
 		expURL, urlInj, expErr := brk.ExpandURL(probeCtx, renderedURL, d.SecretRefs, probeClearance)
 		if expErr != nil {
 			return ProbeResult{
@@ -318,4 +325,30 @@ func stringifyJSONValue(v any) string {
 		b, _ := json.Marshal(val)
 		return string(b)
 	}
+}
+
+// staticTemplateOrigin returns the lowercase scheme://host of a probe URL
+// template, refusing templates whose scheme or authority contains a
+// placeholder or userinfo.
+func staticTemplateOrigin(tmpl string) (string, error) {
+	scheme, rest, ok := strings.Cut(strings.TrimSpace(tmpl), "://")
+	if !ok {
+		return "", fmt.Errorf("url %q has no scheme", tmpl)
+	}
+	authority := rest
+	if i := strings.IndexAny(rest, "/?#"); i >= 0 {
+		authority = rest[:i]
+	}
+	if strings.Contains(scheme, "{{") || strings.Contains(authority, "{{") || strings.Contains(authority, "@") || authority == "" {
+		return "", fmt.Errorf("scheme and host must be literal and carry no userinfo")
+	}
+	scheme = strings.ToLower(scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", fmt.Errorf("unsupported scheme %q", scheme)
+	}
+	u, err := url.Parse(scheme + "://" + authority)
+	if err != nil || u.Host == "" || u.Host != authority {
+		return "", fmt.Errorf("invalid authority %q", authority)
+	}
+	return scheme + "://" + strings.ToLower(u.Host), nil
 }

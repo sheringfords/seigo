@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -95,6 +96,12 @@ func (c Clearance) CheckURL(u *url.URL) error {
 	expU, err := url.Parse(strings.TrimSpace(c.ExpectedOrigin))
 	if err != nil || expU.Scheme == "" || expU.Host == "" {
 		return fmt.Errorf("%w: invalid expected_origin %q", ErrOriginMismatch, c.ExpectedOrigin)
+	}
+	if u.User != nil || u.Opaque != "" {
+		return fmt.Errorf("%w: userinfo or opaque URL rejected", ErrOriginMismatch)
+	}
+	if err := AmbiguousPath(u.Path); err != nil {
+		return fmt.Errorf("%w: %v", ErrOriginMismatch, err)
 	}
 	if !strings.EqualFold(u.Scheme, expU.Scheme) || !strings.EqualFold(u.Host, expU.Host) {
 		return fmt.Errorf("%w: request origin %s://%s does not match clearance %s://%s",
@@ -475,4 +482,38 @@ func (b *Broker) HealthSummary(ctx context.Context, targets map[string]config.Ta
 		out[name] = statuses
 	}
 	return out
+}
+
+// ambiguousRunes are characters that some servers or proxies normalize into
+// a dot or a slash (fullwidth and other lookalikes). Go does not normalize
+// them, so Seigo's own prefix check would disagree with such a target.
+var ambiguousRunes = []rune{'\uFF0E', '\uFF0F', '\u2215', '\u2044', '\u29F8', '\uFE52', '\u2024', '\uFF3C'}
+
+// AmbiguousPath rejects a decoded URL path that a target could interpret
+// differently from Seigo's segment-aware prefix check (T11, invariant I6):
+// backslashes, a percent sign left after decoding (double encoding),
+// control characters, lookalike dots and slashes, and dot segments hidden
+// behind ";" path parameters (for example "..;"). The list is a deliberate
+// denylist of known normalizations, not a proof that every target parses
+// paths the same way as Go.
+func AmbiguousPath(p string) error {
+	for _, r := range p {
+		switch {
+		case r == '\\':
+			return errors.New("backslash in path")
+		case r == '%':
+			return errors.New("percent sign remains after decoding (double encoding)")
+		case r < 0x20 || r == 0x7f:
+			return errors.New("control character in path")
+		case slices.Contains(ambiguousRunes, r):
+			return fmt.Errorf("lookalike separator %U in path", r)
+		}
+	}
+	for _, seg := range strings.Split(p, "/") {
+		base, _, hasParam := strings.Cut(seg, ";")
+		if hasParam && (base == "." || base == "..") {
+			return errors.New("dot segment hidden behind a path parameter")
+		}
+	}
+	return nil
 }

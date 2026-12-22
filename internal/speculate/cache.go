@@ -14,16 +14,27 @@ import (
 
 var (
 	ErrMutationNotCacheable = errors.New("speculate: only read_only effects are cacheable")
-	ErrInvalidKey           = errors.New("speculate: principal, descriptor hash, session and positive epoch required")
+	ErrInvalidKey           = errors.New("speculate: tenant, principal, tool version, descriptor hash, session and positive epoch required")
 	ErrInvalidated          = errors.New("speculate: session or epoch invalidated")
 	ErrValueTooLarge        = errors.New("speculate: cached value exceeds size limit")
 )
 
+// CacheKey scopes one observational result (T13, invariant I9). Equal keys
+// are necessary, never sufficient, for reuse: the host must still recheck
+// current authorization at consumption.
 type CacheKey struct {
 	Principal      string
-	DescriptorHash string
+	DescriptorHash string // canonical tool + arguments (+ request headers)
 	SessionID      string
 	Epoch          uint64
+	// Tenant and ToolVersion are required. ReaderScope partitions results by
+	// who may read them (defaults to Principal). ObservationVersion pins the
+	// data snapshot or ETag the caller asked for; different versions never
+	// share an entry.
+	Tenant             string
+	ReaderScope        string
+	ToolVersion        string
+	ObservationVersion string
 }
 
 func validHash(hash string) bool {
@@ -35,7 +46,16 @@ func validHash(hash string) bool {
 }
 
 func (k CacheKey) valid() bool {
-	return strings.TrimSpace(k.Principal) != "" && len(k.Principal) <= 256 && k.SessionID != "" && len(k.SessionID) <= 256 && k.Epoch > 0 && validHash(k.DescriptorHash)
+	return strings.TrimSpace(k.Principal) != "" && len(k.Principal) <= 256 && k.SessionID != "" && len(k.SessionID) <= 256 && k.Epoch > 0 && validHash(k.DescriptorHash) &&
+		strings.TrimSpace(k.Tenant) != "" && len(k.Tenant) <= 256 && strings.TrimSpace(k.ToolVersion) != "" && len(k.ToolVersion) <= 256 &&
+		len(k.ReaderScope) <= 256 && len(k.ObservationVersion) <= 256
+}
+
+func (k CacheKey) normalized() CacheKey {
+	if k.ReaderScope == "" {
+		k.ReaderScope = k.Principal
+	}
+	return k
 }
 
 type CacheOptions struct {
@@ -64,6 +84,7 @@ type Cache struct {
 	order           uint64
 	invalidThrough  map[cacheScope]uint64
 	invalidSessions map[cacheScope]bool
+	revoked         map[string]bool
 }
 
 func NewCache(opts CacheOptions) *Cache {
@@ -79,10 +100,13 @@ func NewCache(opts CacheOptions) *Cache {
 	if opts.Now == nil {
 		opts.Now = time.Now
 	}
-	return &Cache{opts: opts, entries: map[CacheKey]cached{}, invalidThrough: map[cacheScope]uint64{}, invalidSessions: map[cacheScope]bool{}}
+	return &Cache{opts: opts, entries: map[CacheKey]cached{}, invalidThrough: map[cacheScope]uint64{}, invalidSessions: map[cacheScope]bool{}, revoked: map[string]bool{}}
 }
 
 func (c *Cache) invalid(k CacheKey) bool {
+	if c.revoked[k.Principal] || c.revoked[k.ReaderScope] {
+		return true
+	}
 	scope := cacheScope{k.Principal, k.SessionID}
 	global := cacheScope{"", k.SessionID}
 	return c.invalidSessions[scope] || c.invalidSessions[global] || k.Epoch <= c.invalidThrough[scope] || k.Epoch <= c.invalidThrough[global]
@@ -97,6 +121,7 @@ func (c *Cache) Put(k CacheKey, effect protocol.EffectClass, value []byte) error
 	if !k.valid() {
 		return ErrInvalidKey
 	}
+	k = k.normalized()
 	if len(value) > c.opts.MaxValueBytes {
 		return ErrValueTooLarge
 	}
@@ -131,6 +156,7 @@ func (c *Cache) Get(k CacheKey) ([]byte, bool) {
 	if !k.valid() {
 		return nil, false
 	}
+	k = k.normalized()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.invalid(k) {
@@ -202,4 +228,27 @@ func (c *Cache) invalidateSession(principal, sessionID string) {
 			delete(c.entries, key)
 		}
 	}
+}
+
+// InvalidatePrincipal retires every entry readable by or cached for a revoked
+// principal, and refuses new ones for the cache's lifetime (T13).
+func (c *Cache) InvalidatePrincipal(principal string) {
+	if strings.TrimSpace(principal) == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.revoked[principal] = true
+	for key := range c.entries {
+		if key.Principal == principal || key.ReaderScope == principal {
+			delete(c.entries, key)
+		}
+	}
+}
+
+// Len reports the number of live entries (for tests and metrics).
+func (c *Cache) Len() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.entries)
 }

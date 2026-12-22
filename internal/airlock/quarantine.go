@@ -63,6 +63,8 @@ func newPersistedState() *persistedState {
 type Airlock struct {
 	mu        sync.Mutex
 	be        store.Backend
+	rel       store.RelationalStore
+	migrated  bool
 	state     *persistedState
 	stateFile string
 }
@@ -70,10 +72,104 @@ type Airlock struct {
 // NewWithBackend creates a durable Airlock persisted transactionally in store.Backend
 // (SQLite WAL or PostgreSQL) so concurrent CLI + server calls never lose updates.
 func NewWithBackend(be store.Backend) *Airlock {
-	return &Airlock{
+	a := &Airlock{
 		be:    be,
 		state: newPersistedState(),
 	}
+	if rel, ok := be.(store.RelationalStore); ok {
+		a.rel = rel
+	}
+	return a
+}
+
+func (a *Airlock) ensureLegacyMigrated(ctx context.Context) error {
+	if a.rel == nil {
+		return nil
+	}
+	a.mu.Lock()
+	if a.migrated {
+		a.mu.Unlock()
+		return nil
+	}
+	a.mu.Unlock()
+
+	cur, exists, err := a.be.GetKV(ctx, kvNamespace, kvStateKey)
+	if err != nil {
+		return err
+	}
+	if exists && len(cur) > 0 {
+		ps := newPersistedState()
+		if err := json.Unmarshal(cur, ps); err != nil {
+			return err
+		}
+		normalizeState(ps)
+		nowStr := time.Now().UTC().Format("2006-01-02T15:04:05.000000Z")
+		for _, n := range ps.Nodes {
+			if err := a.rel.UpsertProvenanceNode(ctx, store.ProvenanceRow{
+				ID:          n.RunID,
+				AgentID:     n.AgentID,
+				RunID:       n.RunID,
+				TxID:        n.TxID,
+				ParentRunID: n.ParentRunID,
+				RecordedAt:  n.RecordedAt,
+			}); err != nil {
+				return err
+			}
+		}
+		var qrows []store.QuarantineRow
+		for id, reason := range ps.QuarantinedAgents {
+			qrows = append(qrows, store.QuarantineRow{TargetID: "agent:" + id, Kind: "agent", Reason: reason, QuarantinedAt: nowStr, Active: true})
+		}
+		for id, reason := range ps.QuarantinedRuns {
+			qrows = append(qrows, store.QuarantineRow{TargetID: "run:" + id, Kind: "run", Reason: reason, QuarantinedAt: nowStr, Active: true})
+		}
+		for id, reason := range ps.QuarantinedTxs {
+			qrows = append(qrows, store.QuarantineRow{TargetID: "tx:" + id, Kind: "tx", Reason: reason, QuarantinedAt: nowStr, Active: true})
+		}
+		if err := a.rel.UpsertQuarantines(ctx, qrows); err != nil {
+			return err
+		}
+		_ = a.be.UpdateKV(ctx, kvNamespace, kvStateKey, func(_ []byte, _ bool) ([]byte, error) { return nil, nil })
+	}
+	a.mu.Lock()
+	a.migrated = true
+	a.mu.Unlock()
+	return nil
+}
+
+func (a *Airlock) loadRelationalState(ctx context.Context) (*persistedState, error) {
+	if err := a.ensureLegacyMigrated(ctx); err != nil {
+		return nil, err
+	}
+	nodes, err := a.rel.ListProvenanceNodes(ctx)
+	if err != nil {
+		return nil, err
+	}
+	qrows, err := a.rel.ListActiveQuarantines(ctx)
+	if err != nil {
+		return nil, err
+	}
+	ps := newPersistedState()
+	for _, n := range nodes {
+		ps.Nodes[n.RunID] = ProvenanceNode{
+			RunID:       n.RunID,
+			AgentID:     n.AgentID,
+			ParentRunID: n.ParentRunID,
+			TxID:        n.TxID,
+			RecordedAt:  n.RecordedAt,
+		}
+	}
+	for _, q := range qrows {
+		switch q.Kind {
+		case "agent":
+			ps.QuarantinedAgents[strings.TrimPrefix(q.TargetID, "agent:")] = q.Reason
+		case "run":
+			ps.QuarantinedRuns[strings.TrimPrefix(q.TargetID, "run:")] = q.Reason
+		case "tx":
+			ps.QuarantinedTxs[strings.TrimPrefix(q.TargetID, "tx:")] = q.Reason
+		}
+	}
+	return ps, nil
 }
 
 // New constructs an Airlock, optionally persisting state to <stateDir>/airlock.json
@@ -147,6 +243,9 @@ func (a *Airlock) mutate(fn func(ps *persistedState) error) error {
 }
 
 func (a *Airlock) loadReadOnly() (*persistedState, error) {
+	if a.rel != nil {
+		return a.loadRelationalState(context.Background())
+	}
 	if a.be != nil {
 		cur, exists, err := a.be.GetKV(context.Background(), kvNamespace, kvStateKey)
 		if err != nil {
@@ -178,6 +277,20 @@ func (a *Airlock) RecordProvenance(runID, agentID, parentRunID, txID string) err
 	if runID == "" {
 		return errors.New("run_id is required")
 	}
+	if a.rel != nil {
+		ctx := context.Background()
+		if err := a.ensureLegacyMigrated(ctx); err != nil {
+			return err
+		}
+		return a.rel.UpsertProvenanceNode(ctx, store.ProvenanceRow{
+			ID:          runID,
+			AgentID:     agentID,
+			RunID:       runID,
+			TxID:        strings.TrimSpace(txID),
+			ParentRunID: parentRunID,
+			RecordedAt:  time.Now().UTC().Format("2006-01-02T15:04:05.000000Z"),
+		})
+	}
 	return a.mutate(func(ps *persistedState) error {
 		if _, exists := ps.Nodes[runID]; exists {
 			return nil
@@ -193,190 +306,282 @@ func (a *Airlock) RecordProvenance(runID, agentID, parentRunID, txID string) err
 	})
 }
 
-// Quarantine performs a surgical Fence-then-Prune cut starting at target (either
-// an agent_id or a run_id), fencing ONLY the tainted worker and its reachable
-// downstream provenance subgraph while leaving healthy unrelated branches intact.
-func (a *Airlock) Quarantine(target, reason string) (*QuarantineReport, error) {
-	target = strings.TrimSpace(target)
-	if target == "" {
-		return nil, errors.New("quarantine target (agent_id or run_id) is required")
+// Kind says what a quarantine target names.
+type Kind string
+
+const (
+	KindAgent Kind = "agent"
+	KindRun   Kind = "run"
+	KindTx    Kind = "tx"
+	// KindAll fences every agent. Only this kind does: the agent, run and
+	// saga kinds never act as a wildcard, whatever ID they are given.
+	KindAll Kind = "all"
+)
+
+// wildcard is the stored agent ID of a KindAll quarantine, and the target
+// that Resolve reads as one. It is not a usable agent name.
+const wildcard = "*"
+
+// Limits confines a quarantine to the runs and agents its operator may act
+// on. A run the limit refuses is neither fenced nor followed, so the cut
+// cannot pass through it. A nil function allows everything. An error aborts
+// the quarantine before anything is written.
+type Limits struct {
+	Run   func(runID string) (bool, error)
+	Agent func(agentID string) (bool, error)
+}
+
+func (l Limits) run(id string) (bool, error) {
+	if l.Run == nil {
+		return true, nil
 	}
-	if strings.TrimSpace(reason) == "" {
-		reason = "quarantined by operator/airlock"
+	return l.Run(id)
+}
+
+func (l Limits) agent(id string) (bool, error) {
+	if l.Agent == nil {
+		return true, nil
 	}
+	return l.Agent(id)
+}
 
-	var report QuarantineReport
-	err := a.mutate(func(ps *persistedState) error {
-		children := make(map[string][]string)
-		agentRuns := make(map[string][]string)
-		txRuns := make(map[string][]string)
-		for _, n := range ps.Nodes {
-			if n.ParentRunID != "" {
-				children[n.ParentRunID] = append(children[n.ParentRunID], n.RunID)
-			}
-			if n.AgentID != "" {
-				agentRuns[n.AgentID] = append(agentRuns[n.AgentID], n.RunID)
-			}
-			if n.TxID != "" {
-				txRuns[n.TxID] = append(txRuns[n.TxID], n.RunID)
-			}
-		}
-
-		var queue []string
-		taintedRuns := make(map[string]bool)
-		taintedAgents := make(map[string]bool)
-		taintedTxs := make(map[string]bool)
-
-		if node, isRun := ps.Nodes[target]; isRun {
-			taintedRuns[node.RunID] = true
-			queue = append(queue, node.RunID)
-			if node.AgentID != "" {
-				taintedAgents[node.AgentID] = true
-			}
-		} else if runsForTx, isTx := txRuns[target]; isTx || strings.HasPrefix(target, "tx:") || strings.HasPrefix(target, "tx_") {
-			taintedTxs[target] = true
-			for _, rid := range runsForTx {
-				if !taintedRuns[rid] {
-					taintedRuns[rid] = true
-					queue = append(queue, rid)
-					if n, ok := ps.Nodes[rid]; ok && n.AgentID != "" {
-						taintedAgents[n.AgentID] = true
-					}
-				}
-			}
-		} else {
-			taintedAgents[target] = true
-			for _, rid := range agentRuns[target] {
-				if !taintedRuns[rid] {
-					taintedRuns[rid] = true
-					queue = append(queue, rid)
-				}
-			}
-		}
-
-		for len(queue) > 0 {
-			curr := queue[0]
-			queue = queue[1:]
-			for _, childRunID := range children[curr] {
-				if !taintedRuns[childRunID] {
-					taintedRuns[childRunID] = true
-					queue = append(queue, childRunID)
-					if childNode, ok := ps.Nodes[childRunID]; ok && childNode.AgentID != "" {
-						taintedAgents[childNode.AgentID] = true
-					}
-				}
-			}
-		}
-
-		var runsOut []string
-		for rid := range taintedRuns {
-			ps.QuarantinedRuns[rid] = reason
-			runsOut = append(runsOut, rid)
-		}
-		var agentsOut []string
-		for aid := range taintedAgents {
-			ps.QuarantinedAgents[aid] = reason
-			agentsOut = append(agentsOut, aid)
-		}
-		var txsOut []string
-		for tid := range taintedTxs {
-			ps.QuarantinedTxs[tid] = reason
-			txsOut = append(txsOut, tid)
-		}
-		sort.Strings(runsOut)
-		sort.Strings(agentsOut)
-		sort.Strings(txsOut)
-
-		report = QuarantineReport{
-			Target:            target,
-			Reason:            reason,
-			QuarantinedAgents: agentsOut,
-			QuarantinedRuns:   runsOut,
-			QuarantinedTxs:    txsOut,
-			QuarantinedAt:     time.Now().UTC().Format("2006-01-02T15:04:05.000000Z"),
-		}
-		return nil
-	})
+// Resolve reports what target names when the caller did not say: "*" is every
+// agent, then a recorded
+// run, then a transaction (recorded, or with the prefix tx: or tx_), then an
+// agent.
+func (a *Airlock) Resolve(target string) (Kind, error) {
+	ps, err := a.loadReadOnly()
 	if err != nil {
-		return nil, err
+		return "", err
 	}
-	return &report, nil
+	return resolveKind(ps, strings.TrimSpace(target)), nil
+}
+
+func resolveKind(ps *persistedState, target string) Kind {
+	if target == wildcard {
+		return KindAll
+	}
+	if _, ok := ps.Nodes[target]; ok {
+		return KindRun
+	}
+	if strings.HasPrefix(target, "tx:") || strings.HasPrefix(target, "tx_") {
+		return KindTx
+	}
+	for _, n := range ps.Nodes {
+		if n.TxID != "" && n.TxID == target {
+			return KindTx
+		}
+	}
+	return KindAgent
+}
+
+// Quarantine performs a surgical Fence-then-Prune cut starting at target (an
+// agent, run or transaction ID, see Resolve), fencing ONLY the tainted worker
+// and its reachable downstream provenance subgraph while leaving healthy
+// unrelated branches intact.
+func (a *Airlock) Quarantine(target, reason string) (*QuarantineReport, error) {
+	return a.QuarantineWithin("", target, reason, Limits{})
 }
 
 // QuarantineTx explicitly quarantines a transaction ID (including unprefixed unseen tx IDs
 // like "payroll-batch-7") along with any recorded runs/agents belonging to that tx and their
 // downstream provenance subgraphs.
 func (a *Airlock) QuarantineTx(txID, reason string) (*QuarantineReport, error) {
-	tid := strings.TrimSpace(txID)
-	if tid == "" {
-		return nil, errors.New("tx_id is required")
+	return a.QuarantineWithin(KindTx, txID, reason, Limits{})
+}
+
+// QuarantineWithin quarantines exactly the target of the given kind and those
+// of its recorded descendants that lim allows. The caller authorizes the
+// target itself. An empty kind is resolved (see Resolve).
+func (a *Airlock) QuarantineWithin(kind Kind, target, reason string, lim Limits) (*QuarantineReport, error) {
+	target = strings.TrimSpace(target)
+	if target == "" {
+		return nil, errors.New("quarantine target (agent_id, run_id or tx_id) is required")
 	}
 	if strings.TrimSpace(reason) == "" {
-		reason = "tx quarantined by operator/airlock"
+		reason = "quarantined by operator/airlock"
 	}
-	var report QuarantineReport
-	err := a.mutate(func(ps *persistedState) error {
-		children := make(map[string][]string)
-		var queue []string
-		taintedRuns := make(map[string]bool)
-		taintedAgents := make(map[string]bool)
-		for _, n := range ps.Nodes {
-			if n.ParentRunID != "" {
-				children[n.ParentRunID] = append(children[n.ParentRunID], n.RunID)
-			}
-			if n.TxID == tid {
-				taintedRuns[n.RunID] = true
-				queue = append(queue, n.RunID)
-				if n.AgentID != "" {
-					taintedAgents[n.AgentID] = true
-				}
+	if a.rel != nil {
+		ctx := context.Background()
+		ps, err := a.loadRelationalState(ctx)
+		if err != nil {
+			return nil, err
+		}
+		report, err := computeQuarantine(ps, kind, target, reason, lim)
+		if err != nil {
+			return nil, err
+		}
+		var qrows []store.QuarantineRow
+		add := func(kind Kind, ids []string) {
+			for _, id := range ids {
+				qrows = append(qrows, store.QuarantineRow{TargetID: string(kind) + ":" + id, Kind: string(kind), Reason: reason, QuarantinedAt: report.QuarantinedAt, Active: true})
 			}
 		}
-		for len(queue) > 0 {
-			curr := queue[0]
-			queue = queue[1:]
-			for _, childRunID := range children[curr] {
-				if !taintedRuns[childRunID] {
-					taintedRuns[childRunID] = true
-					queue = append(queue, childRunID)
-					if childNode, ok := ps.Nodes[childRunID]; ok && childNode.AgentID != "" {
-						taintedAgents[childNode.AgentID] = true
-					}
-				}
-			}
+		add(KindTx, report.QuarantinedTxs)
+		add(KindRun, report.QuarantinedRuns)
+		add(KindAgent, report.QuarantinedAgents)
+		if err := a.rel.UpsertQuarantines(ctx, qrows); err != nil {
+			return nil, err
 		}
-		ps.QuarantinedTxs[tid] = reason
-		var runsOut, agentsOut []string
-		for rid := range taintedRuns {
-			ps.QuarantinedRuns[rid] = reason
-			runsOut = append(runsOut, rid)
-		}
-		for aid := range taintedAgents {
-			ps.QuarantinedAgents[aid] = reason
-			agentsOut = append(agentsOut, aid)
-		}
-		sort.Strings(runsOut)
-		sort.Strings(agentsOut)
-		report = QuarantineReport{
-			Target:            tid,
-			Reason:            reason,
-			QuarantinedAgents: agentsOut,
-			QuarantinedRuns:   runsOut,
-			QuarantinedTxs:    []string{tid},
-			QuarantinedAt:     time.Now().UTC().Format("2006-01-02T15:04:05.000000Z"),
-		}
-		return nil
+		return report, nil
+	}
+	var report *QuarantineReport
+	err := a.mutate(func(ps *persistedState) (err error) {
+		report, err = computeQuarantine(ps, kind, target, reason, lim)
+		return err
 	})
 	if err != nil {
 		return nil, err
 	}
-	return &report, nil
+	return report, nil
 }
 
-// CheckAllowed fails closed with ErrQuarantined if global wildcard ("*"),
-// the agent, parent run, run ID, or tx ID lies inside a quarantined provenance
-// subgraph. Healthy branches return nil.
+// computeQuarantine walks the provenance graph and, only when the whole walk
+// succeeded, records the cut in ps.
+func computeQuarantine(ps *persistedState, kind Kind, target, reason string, lim Limits) (*QuarantineReport, error) {
+	children := make(map[string][]string)
+	for _, n := range ps.Nodes {
+		if n.ParentRunID != "" {
+			children[n.ParentRunID] = append(children[n.ParentRunID], n.RunID)
+		}
+	}
+	if kind == "" {
+		kind = resolveKind(ps, target)
+	}
+	runs, agents, txs := map[string]bool{}, map[string]bool{}, map[string]bool{}
+	seen := map[string]bool{}
+	var queue []string
+	visit := func(id string) error {
+		if seen[id] {
+			return nil
+		}
+		seen[id] = true
+		ok, err := lim.run(id)
+		if err != nil || !ok {
+			return err
+		}
+		runs[id] = true
+		queue = append(queue, id)
+		if agent := ps.Nodes[id].AgentID; agent != "" && agent != wildcard && !agents[agent] {
+			if ok, err = lim.agent(agent); err != nil {
+				return err
+			}
+			if ok {
+				agents[agent] = true
+			}
+		}
+		return nil
+	}
+	switch kind {
+	case KindAll:
+		target = wildcard
+		agents[wildcard] = true
+	case KindRun:
+		if err := visit(target); err != nil {
+			return nil, err
+		}
+	case KindTx, KindAgent:
+		if kind == KindAgent && target == wildcard {
+			return nil, errors.New("an agent named \"*\" cannot be quarantined: \"*\" is the wildcard for every agent")
+		}
+		if kind == KindTx {
+			txs[target] = true
+		} else {
+			agents[target] = true
+		}
+		for _, n := range ps.Nodes {
+			if (kind == KindTx && n.TxID == target) || (kind == KindAgent && n.AgentID == target) {
+				if err := visit(n.RunID); err != nil {
+					return nil, err
+				}
+			}
+		}
+	default:
+		return nil, fmt.Errorf("unknown quarantine kind %q", kind)
+	}
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		for _, child := range children[cur] {
+			if err := visit(child); err != nil {
+				return nil, err
+			}
+		}
+	}
+	record := func(set map[string]bool, into map[string]string) []string {
+		var ids []string
+		for id := range set {
+			into[id] = reason
+			ids = append(ids, id)
+		}
+		sort.Strings(ids)
+		return ids
+	}
+	return &QuarantineReport{
+		Target:            target,
+		Reason:            reason,
+		QuarantinedAgents: record(agents, ps.QuarantinedAgents),
+		QuarantinedRuns:   record(runs, ps.QuarantinedRuns),
+		QuarantinedTxs:    record(txs, ps.QuarantinedTxs),
+		QuarantinedAt:     time.Now().UTC().Format("2006-01-02T15:04:05.000000Z"),
+	}, nil
+}
+
+// Subject names what an operation acts as. Each ID is compared only with
+// quarantines of its own kind, so a saga and a run with equal IDs never fence
+// each other. Empty fields are not checked.
+type Subject struct {
+	AgentID, ParentRunID, RunID, TxID string
+}
+
+// CheckAllowed is Check for an ID that may be a run or a transaction: it is
+// compared with both. Use Check when the kind is known.
 func (a *Airlock) CheckAllowed(agentID, parentRunID, txOrRunID string) error {
+	return a.Check(Subject{AgentID: agentID, ParentRunID: parentRunID, RunID: txOrRunID, TxID: txOrRunID})
+}
+
+// Check fails closed with ErrQuarantined if every agent ("*") or the
+// subject's agent, parent run, run or transaction is quarantined. A run whose
+// parent is quarantined is recorded as quarantined too.
+func (a *Airlock) Check(sub Subject) error {
+	aid, prid := strings.TrimSpace(sub.AgentID), strings.TrimSpace(sub.ParentRunID)
+	rid, txid := strings.TrimSpace(sub.RunID), strings.TrimSpace(sub.TxID)
+	if a.rel != nil {
+		ctx := context.Background()
+		if err := a.ensureLegacyMigrated(ctx); err != nil {
+			return fmt.Errorf("%w: airlock state error: %v", ErrQuarantined, err)
+		}
+		candidates := []string{"agent:*"}
+		if aid != "" {
+			candidates = append(candidates, "agent:"+aid)
+		}
+		if prid != "" {
+			candidates = append(candidates, "run:"+prid)
+		}
+		if rid != "" {
+			candidates = append(candidates, "run:"+rid)
+		}
+		if txid != "" {
+			candidates = append(candidates, "tx:"+txid)
+		}
+		hit, reason, bad, err := a.rel.IsAnyQuarantined(ctx, candidates)
+		if err != nil {
+			return fmt.Errorf("%w: airlock state error: %v", ErrQuarantined, err)
+		}
+		if bad {
+			if prid != "" && hit == "run:"+prid && rid != "" {
+				_ = a.rel.UpsertQuarantines(ctx, []store.QuarantineRow{{
+					TargetID:      "run:" + rid,
+					Kind:          "run",
+					Reason:        "descendant of quarantined run " + prid,
+					QuarantinedAt: time.Now().UTC().Format("2006-01-02T15:04:05.000000Z"),
+					Active:        true,
+				}})
+			}
+			return fmt.Errorf("%w: %s is quarantined (%s)", ErrQuarantined, hit, reason)
+		}
+		return nil
+	}
 	ps, err := a.loadReadOnly()
 	if err != nil {
 		return fmt.Errorf("%w: airlock state error: %v", ErrQuarantined, err)
@@ -384,26 +589,23 @@ func (a *Airlock) CheckAllowed(agentID, parentRunID, txOrRunID string) error {
 	if reason, global := ps.QuarantinedAgents["*"]; global {
 		return fmt.Errorf("%w: global quarantine (*) active (%s)", ErrQuarantined, reason)
 	}
-	if reason, bad := ps.QuarantinedAgents[strings.TrimSpace(agentID)]; bad {
-		return fmt.Errorf("%w: agent %q is quarantined (%s)", ErrQuarantined, agentID, reason)
+	if reason, bad := ps.QuarantinedAgents[aid]; bad {
+		return fmt.Errorf("%w: agent %q is quarantined (%s)", ErrQuarantined, aid, reason)
 	}
-	if reason, bad := ps.QuarantinedRuns[strings.TrimSpace(parentRunID)]; bad {
-		if rid := strings.TrimSpace(txOrRunID); rid != "" {
+	if reason, bad := ps.QuarantinedRuns[prid]; bad {
+		if rid != "" {
 			_ = a.mutate(func(s *persistedState) error {
-				s.QuarantinedRuns[rid] = "descendant of quarantined run " + parentRunID
+				s.QuarantinedRuns[rid] = "descendant of quarantined run " + prid
 				return nil
 			})
 		}
-		return fmt.Errorf("%w: parent_run_id %q is quarantined (%s)", ErrQuarantined, parentRunID, reason)
+		return fmt.Errorf("%w: parent_run_id %q is quarantined (%s)", ErrQuarantined, prid, reason)
 	}
-	id := strings.TrimSpace(txOrRunID)
-	if id != "" {
-		if reason, bad := ps.QuarantinedRuns[id]; bad {
-			return fmt.Errorf("%w: run %q is quarantined (%s)", ErrQuarantined, id, reason)
-		}
-		if reason, bad := ps.QuarantinedTxs[id]; bad {
-			return fmt.Errorf("%w: tx %q is quarantined (%s)", ErrQuarantined, id, reason)
-		}
+	if reason, bad := ps.QuarantinedRuns[rid]; bad {
+		return fmt.Errorf("%w: run %q is quarantined (%s)", ErrQuarantined, rid, reason)
+	}
+	if reason, bad := ps.QuarantinedTxs[txid]; bad {
+		return fmt.Errorf("%w: tx %q is quarantined (%s)", ErrQuarantined, txid, reason)
 	}
 	return nil
 }

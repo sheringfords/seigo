@@ -32,6 +32,8 @@ var (
 
 // Request carries the transport-agnostic v0.6 guard metadata for a single execution.
 type Request struct {
+	// RunID is the run about to be dispatched; empty before a run exists.
+	RunID           string
 	AgentID         string
 	ParentRunID     string
 	TxID            string
@@ -112,11 +114,20 @@ func ApplyEffect(gp config.GuardPolicy, class config.EffectClass) config.GuardPo
 	return gp
 }
 
+// CheckQuarantine refuses a request whose agent, parent run, saga or own run
+// is quarantined.
+func (k *Kernel) CheckQuarantine(req Request) error {
+	if err := k.Airlock.Check(airlock.Subject{AgentID: req.AgentID, ParentRunID: req.ParentRunID, RunID: req.RunID, TxID: req.TxID}); err != nil {
+		return fmt.Errorf("%w: %v", ErrQuarantined, err)
+	}
+	return nil
+}
+
 // CheckIdentityAndEpoch enforces Airlock quarantine and Checkpoint Epoch continuity
 // BEFORE creating or replaying any run.
 func (k *Kernel) CheckIdentityAndEpoch(req Request, gp config.GuardPolicy) error {
-	if err := k.Airlock.CheckAllowed(req.AgentID, req.ParentRunID, req.TxID); err != nil {
-		return fmt.Errorf("%w: %v", ErrQuarantined, err)
+	if err := k.CheckQuarantine(req); err != nil {
+		return err
 	}
 	if req.SessionID == "" {
 		if gp.RequireEpoch {
@@ -283,10 +294,12 @@ func PersistToInputs(inputs map[string]string, req Request) {
 	}
 }
 
-// RestoreFromInputs reconstructs a guard.Request from a persisted RunRecord's Inputs.
-func RestoreFromInputs(inputs map[string]string, actionName, defaultResource, ownerID string) Request {
+// RestoreFromRun reconstructs the guard.Request of a persisted run.
+func RestoreFromRun(run store.RunRecord, defaultResource, ownerID string) Request {
+	inputs := run.Inputs
 	req := Request{
-		ActionName:      actionName,
+		RunID:           run.ID,
+		ActionName:      run.ActionName,
 		DefaultResource: defaultResource,
 		OwnerID:         ownerID,
 	}

@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/sheringfords/seigo/internal/ifc"
 	"github.com/sheringfords/seigo/internal/proof"
@@ -55,6 +56,15 @@ type Entry struct {
 	EventHash   string       `json:"event_hash,omitempty"`
 	Sequence    uint64       `json:"sequence"`
 	Quarantined bool         `json:"quarantined"`
+	// Retrieval metadata (T12). Tenant and Readers are hard retrieval
+	// predicates; Origins (computed at write) caps one influence domain's
+	// share of a context, including summaries derived from it.
+	Tenant      string      `json:"tenant,omitempty"`
+	Readers     []string    `json:"readers,omitempty"`
+	Origin      string      `json:"origin,omitempty"`
+	DerivedFrom []string    `json:"derived_from,omitempty"`
+	Class       MemoryClass `json:"class,omitempty"`
+	Origins     []string    `json:"origins,omitempty"`
 }
 
 type Options struct {
@@ -69,9 +79,13 @@ type QueryOptions struct {
 	MaxResults   int
 	// False includes quarantined entries for audit only. Never feed them to inference.
 	ExcludeQuarantined bool
+	// Tenant confines the result to entries of the caller's tenant ("" is
+	// the default tenant).
+	Tenant string
 }
 
 type epochFence struct {
+	Tenant    string `json:"tenant,omitempty"`
 	Principal string `json:"principal,omitempty"`
 	SessionID string `json:"session_id"`
 	BranchID  string `json:"branch_id"`
@@ -79,6 +93,7 @@ type epochFence struct {
 }
 
 type txFence struct {
+	Tenant    string `json:"tenant,omitempty"`
 	Principal string `json:"principal,omitempty"`
 	TxID      string `json:"tx_id"`
 }
@@ -91,11 +106,13 @@ type state struct {
 }
 
 type Store struct {
-	mu   sync.Mutex
-	be   store.Backend
-	pub  ed25519.PublicKey
-	opts Options
-	data []byte
+	mu       sync.Mutex
+	be       store.Backend
+	rel      store.RelationalStore
+	migrated bool
+	pub      ed25519.PublicKey
+	opts     Options
+	data     []byte
 }
 
 // New uses an isolated in-memory fallback when be is nil. Receipt writes always
@@ -111,10 +128,138 @@ func New(be store.Backend, identity *proof.Identity, opts Options) *Store {
 		opts.MaxPartitions = 16
 	}
 	m := &Store{be: be, opts: opts}
+	if rel, ok := be.(store.RelationalStore); ok {
+		m.rel = rel
+	}
 	if identity != nil {
 		m.pub = append(ed25519.PublicKey(nil), identity.PublicKey...)
 	}
 	return m
+}
+
+// ensureLegacyMigrated performs a one-time idempotent migration from legacy
+// kv_state ("agent_memory"/"state") into the indexed memory_entries and
+// memory_fences tables, then removes the legacy KV blob.
+func (m *Store) ensureLegacyMigrated(ctx context.Context) error {
+	if m.rel == nil {
+		return nil
+	}
+	m.mu.Lock()
+	if m.migrated {
+		m.mu.Unlock()
+		return nil
+	}
+	m.mu.Unlock()
+
+	raw, exists, err := m.be.GetKV(ctx, Namespace, stateKey)
+	if err != nil {
+		return err
+	}
+	if exists && len(raw) > 0 {
+		legacy, err := decode(raw)
+		if err != nil {
+			return err
+		}
+		nowUTC := time.Now().UTC().Format(time.RFC3339Nano)
+		entries := make([]store.MemoryEntryRow, 0, len(legacy.Entries))
+		for _, e := range legacy.Entries {
+			entries = append(entries, entryToRow(e, nowUTC))
+		}
+		fences := make([]store.MemoryFenceRow, 0, len(legacy.EpochFences)+len(legacy.TxFences))
+		for _, f := range legacy.EpochFences {
+			fences = append(fences, store.MemoryFenceRow{
+				ID:        "epoch:" + f.Principal + ":" + f.SessionID + ":" + f.BranchID,
+				FenceKind: "epoch",
+				Principal: f.Principal,
+				SessionID: f.SessionID,
+				BranchID:  f.BranchID,
+				FromEpoch: f.FromEpoch,
+				CreatedAt: nowUTC,
+				TenantID:  legacyFenceTenant(f.Tenant),
+			})
+		}
+		for _, f := range legacy.TxFences {
+			fences = append(fences, store.MemoryFenceRow{
+				ID:        "tx:" + f.Principal + ":" + f.TxID,
+				FenceKind: "tx",
+				Principal: f.Principal,
+				TxID:      f.TxID,
+				CreatedAt: nowUTC,
+				TenantID:  legacyFenceTenant(f.Tenant),
+			})
+		}
+		if err := m.rel.ImportLegacyMemory(ctx, entries, fences); err != nil {
+			return err
+		}
+		_ = m.be.UpdateKV(ctx, Namespace, stateKey, func(_ []byte, _ bool) ([]byte, error) { return nil, nil })
+	}
+	m.mu.Lock()
+	m.migrated = true
+	m.mu.Unlock()
+	return nil
+}
+
+// legacyFenceTenant: a fence stored without a tenant predates tenant-scoped
+// fences (or covers the default tenant) and keeps covering every tenant.
+func legacyFenceTenant(tenant string) string {
+	if tenant == "" {
+		return "*"
+	}
+	return tenant
+}
+
+func entryToRow(e Entry, nowUTC string) store.MemoryEntryRow {
+	taintJSON, _ := json.Marshal(e.TaintLabels)
+	return store.MemoryEntryRow{
+		ID:              e.ID,
+		Principal:       e.Principal,
+		SessionID:       e.SessionID,
+		BranchID:        e.BranchID,
+		Epoch:           e.Epoch,
+		TxID:            e.TxID,
+		EntryKind:       string(e.EntryKind),
+		Provenance:      e.Provenance,
+		Content:         e.Content,
+		TaintLabelsJSON: string(taintJSON),
+		RunID:           e.RunID,
+		EventHash:       e.EventHash,
+		Sequence:        e.Sequence,
+		Quarantined:     e.Quarantined,
+		CreatedAt:       nowUTC,
+		Grounded:        grounded(e),
+		Partition:       partition(e),
+		Evictable:       evictable(e),
+		MetaJSON:        encodeMeta(e),
+	}
+}
+
+func rowToEntry(r store.MemoryEntryRow) (Entry, error) {
+	var labels ifc.LabelSet
+	if r.TaintLabelsJSON != "" && r.TaintLabelsJSON != "[]" {
+		if err := json.Unmarshal([]byte(r.TaintLabelsJSON), &labels); err != nil {
+			return Entry{}, err
+		}
+	}
+	e := Entry{
+		ID:          r.ID,
+		Content:     r.Content,
+		Provenance:  r.Provenance,
+		Principal:   r.Principal,
+		SessionID:   r.SessionID,
+		Epoch:       r.Epoch,
+		BranchID:    r.BranchID,
+		TxID:        r.TxID,
+		TaintLabels: labels,
+		EntryKind:   EntryKind(r.EntryKind),
+		RunID:       r.RunID,
+		EventHash:   r.EventHash,
+		Sequence:    r.Sequence,
+		Quarantined: r.Quarantined,
+	}
+	if err := decodeMeta(r.MetaJSON, &e); err != nil {
+		return Entry{}, err
+	}
+	return e, nil
 }
 
 func decode(raw []byte) (state, error) {
@@ -243,12 +388,12 @@ func valid(e Entry) bool {
 
 func blocked(s *state, e Entry) bool {
 	for _, f := range s.EpochFences {
-		if (f.Principal == "" || f.Principal == e.Principal) && f.SessionID == e.SessionID && f.BranchID == e.BranchID && e.Epoch >= f.FromEpoch {
+		if f.Tenant == e.Tenant && (f.Principal == "" || f.Principal == e.Principal) && f.SessionID == e.SessionID && f.BranchID == e.BranchID && e.Epoch >= f.FromEpoch {
 			return true
 		}
 	}
 	for _, f := range s.TxFences {
-		if (f.Principal == "" || f.Principal == e.Principal) && e.TxID != "" && f.TxID == e.TxID {
+		if f.Tenant == e.Tenant && (f.Principal == "" || f.Principal == e.Principal) && e.TxID != "" && f.TxID == e.TxID {
 			return true
 		}
 	}
@@ -273,10 +418,33 @@ func (m *Store) Write(ctx context.Context, e Entry) (Entry, error) {
 	if err := m.verify(ctx, e); err != nil {
 		return Entry{}, err
 	}
+	if err := m.prepareMeta(ctx, &e); err != nil {
+		return Entry{}, err
+	}
 	if e.ID == "" {
 		e.ID = rand.Text()
 	}
 	e.Sequence, e.Quarantined = 0, false
+	if m.rel != nil {
+		if err := m.ensureLegacyMigrated(ctx); err != nil {
+			return Entry{}, err
+		}
+		seq, err := m.rel.InsertMemoryEntry(ctx, entryToRow(e, time.Now().UTC().Format(time.RFC3339Nano)), m.opts.PerPrincipalCap, m.opts.PerPartitionCap, m.opts.MaxPartitions)
+		if err != nil {
+			switch {
+			case errors.Is(err, store.ErrMemoryRolledBack):
+				return Entry{}, ErrRolledBack
+			case errors.Is(err, store.ErrMemoryEntryExists):
+				return Entry{}, ErrEntryExists
+			case errors.Is(err, store.ErrMemoryCapacity):
+				return Entry{}, ErrCapacity
+			default:
+				return Entry{}, err
+			}
+		}
+		e.Sequence = seq
+		return e, nil
+	}
 	err := m.update(ctx, func(s *state) error {
 		// Verified external-effect facts remain admissible even when their
 		// reporting races rollback. A fence only invalidates episodic beliefs.
@@ -346,13 +514,33 @@ func (m *Store) Query(ctx context.Context, opts QueryOptions) ([]Entry, error) {
 	if opts.Principal == "" || opts.MaxResults < 1 || opts.MaxResults > 256 {
 		return nil, ErrInvalidEntry
 	}
-	s, err := m.snapshot(ctx)
-	if err != nil {
-		return nil, err
+	var all []Entry
+	if m.rel != nil {
+		if err := m.ensureLegacyMigrated(ctx); err != nil {
+			return nil, err
+		}
+		rows, err := m.rel.QueryMemoryEntries(ctx, opts.Principal, !opts.ExcludeQuarantined)
+		if err != nil {
+			return nil, err
+		}
+		all = make([]Entry, 0, len(rows))
+		for _, r := range rows {
+			e, err := rowToEntry(r)
+			if err != nil {
+				return nil, err
+			}
+			all = append(all, e)
+		}
+	} else {
+		s, err := m.snapshot(ctx)
+		if err != nil {
+			return nil, err
+		}
+		all = s.Entries
 	}
 	parts := map[string][]Entry{}
-	for _, e := range s.Entries {
-		if e.Principal != opts.Principal || (e.Quarantined && opts.ExcludeQuarantined) || !e.TaintLabels.FlowsTo(opts.AllowedTaint) {
+	for _, e := range all {
+		if e.Tenant != opts.Tenant || e.Principal != opts.Principal || (e.Quarantined && opts.ExcludeQuarantined) || !e.TaintLabels.FlowsTo(opts.AllowedTaint) {
 			continue
 		}
 		parts[partition(e)] = append(parts[partition(e)], e)
@@ -385,14 +573,20 @@ func (m *Store) Query(ctx context.Context, opts QueryOptions) ([]Entry, error) {
 	return out, nil
 }
 
-func (m *Store) rollbackEpoch(ctx context.Context, principal, sessionID, branchID string, fromEpoch uint64) error {
+func (m *Store) rollbackEpoch(ctx context.Context, tenant, principal, sessionID, branchID string, fromEpoch uint64) error {
 	if sessionID == "" || branchID == "" || fromEpoch == 0 {
 		return ErrInvalidEntry
 	}
+	if m.rel != nil {
+		if err := m.ensureLegacyMigrated(ctx); err != nil {
+			return err
+		}
+		return m.rel.AddMemoryEpochFence(ctx, tenant, principal, sessionID, branchID, fromEpoch, time.Now().UTC().Format(time.RFC3339Nano))
+	}
 	return m.update(ctx, func(s *state) error {
-		f := epochFence{principal, sessionID, branchID, fromEpoch}
+		f := epochFence{tenant, principal, sessionID, branchID, fromEpoch}
 		for i, old := range s.EpochFences {
-			if old.Principal == principal && old.SessionID == sessionID && old.BranchID == branchID {
+			if old.Tenant == tenant && old.Principal == principal && old.SessionID == sessionID && old.BranchID == branchID {
 				if fromEpoch < old.FromEpoch {
 					s.EpochFences[i] = f
 				}
@@ -410,17 +604,24 @@ func (m *Store) rollbackEpoch(ctx context.Context, principal, sessionID, branchI
 	})
 }
 
-// RollbackEpoch is an operator API spanning all principals with these coordinates.
-func (m *Store) RollbackEpoch(ctx context.Context, sessionID, branchID string, fromEpoch uint64) error {
-	return m.rollbackEpoch(ctx, "", sessionID, branchID, fromEpoch)
+// RollbackEpoch is an operator API spanning all principals of one tenant (""
+// is the default tenant) with these coordinates.
+func (m *Store) RollbackEpoch(ctx context.Context, tenant, sessionID, branchID string, fromEpoch uint64) error {
+	return m.rollbackEpoch(ctx, tenant, "", sessionID, branchID, fromEpoch)
 }
 
-func (m *Store) rollbackTx(ctx context.Context, principal, txID string) error {
+func (m *Store) rollbackTx(ctx context.Context, tenant, principal, txID string) error {
 	if txID == "" {
 		return ErrInvalidEntry
 	}
+	if m.rel != nil {
+		if err := m.ensureLegacyMigrated(ctx); err != nil {
+			return err
+		}
+		return m.rel.AddMemoryTxFence(ctx, tenant, principal, txID, time.Now().UTC().Format(time.RFC3339Nano))
+	}
 	return m.update(ctx, func(s *state) error {
-		f := txFence{principal, txID}
+		f := txFence{tenant, principal, txID}
 		found := false
 		for _, old := range s.TxFences {
 			if old == f {
@@ -440,7 +641,7 @@ func (m *Store) rollbackTx(ctx context.Context, principal, txID string) error {
 	})
 }
 
-// RollbackTx is an operator API spanning all principals.
-func (m *Store) RollbackTx(ctx context.Context, txID string) error {
-	return m.rollbackTx(ctx, "", txID)
+// RollbackTx is an operator API spanning all principals of one tenant.
+func (m *Store) RollbackTx(ctx context.Context, tenant, txID string) error {
+	return m.rollbackTx(ctx, tenant, "", txID)
 }

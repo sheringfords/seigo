@@ -19,6 +19,17 @@ PostgreSQL across machines, rather than SQLite WAL on a network filesystem.
 Database rollback can restore consumed nonces and old epochs: invalidate affected
 tokens/approval callbacks and rotate integration keys during disaster recovery.
 
+**Tenant binding (v0.8).** A tenant is an attribute of the authenticated
+principal, never of the request. `principal_tenants` in `seigo.yaml` maps a
+token label or namespaced workload ID (the same ID mTLS and DPoP enrollment
+authenticate) to a tenant; unlisted principals are in `default`. The
+`X-Seigo-Tenant-Id` header is an assertion only: when present it MUST equal
+the bound tenant, otherwise the request is refused with `403`
+(`https://seigo.dev/problems/tenant-mismatch`) before any route runs. Repeated
+tenant headers are refused. With no authentication configured, all requests
+are in `default`. Before v0.8 the header selected the tenant, which let a caller
+re-scope idempotency and business-intent identity (see `CHANGELOG.md`).
+
 ## 2. Transport identity: mTLS and Tailscale hooks
 
 `server.TLSConfig(certificate, clientCAs)` requires TLS 1.3 and

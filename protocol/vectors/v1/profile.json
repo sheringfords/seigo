@@ -1,0 +1,312 @@
+{
+ "schema": "seigo.profile.v1",
+ "principal": "agent-a",
+ "target": "service-a",
+ "tool": "write",
+ "key_formula": "sk1_ + hex(SHA-256(\"seigo.key.v1\\u0000\" + JCS({v:1,kind:\"derived\",principal,target,tool,arguments})))",
+ "case_fold": "ASCII A-Z to a-z, U+212A to k, U+017F to s; other code points compared exactly",
+ "cases": [
+  {
+   "class": "duplicate",
+   "name": "exact duplicate, equal values",
+   "arguments": "{\"a\":1,\"a\":1}",
+   "accept": false
+  },
+  {
+   "class": "duplicate",
+   "name": "duplicate after escape decoding",
+   "arguments": "{\"a\":1,\"\\u0061\":2}",
+   "accept": false
+  },
+  {
+   "class": "duplicate",
+   "name": "nested duplicate",
+   "arguments": "{\"x\":{\"b\":1,\"b\":2}}",
+   "accept": false
+  },
+  {
+   "class": "case_variant",
+   "name": "ASCII case variant",
+   "arguments": "{\"amount\":1,\"Amount\":2}",
+   "accept": false
+  },
+  {
+   "class": "case_variant",
+   "name": "all-caps variant",
+   "arguments": "{\"AMOUNT\":1,\"amount\":1}",
+   "accept": false
+  },
+  {
+   "class": "case_variant",
+   "name": "nested case variant",
+   "arguments": "{\"x\":{\"to\":\"a\",\"TO\":\"b\"}}",
+   "accept": false
+  },
+  {
+   "class": "case_variant",
+   "name": "long s folds to s",
+   "arguments": "{\"sum\":1,\"\\u017fum\":2}",
+   "accept": false
+  },
+  {
+   "class": "case_variant",
+   "name": "Kelvin sign folds to k",
+   "arguments": "{\"kind\":1,\"\\u212aind\":2}",
+   "accept": false
+  },
+  {
+   "class": "case_variant",
+   "name": "distinct keys sharing a prefix",
+   "arguments": "{\"amount\":1,\"amount_\":2}",
+   "accept": true,
+   "canonical": "{\"amount\":1,\"amount_\":2}",
+   "canonical_key": "sk1_1f3490ce695e622be4db2dc138b2d6f3550b305aa73809c873e2b5a9553fa0b4"
+  },
+  {
+   "class": "case_variant",
+   "name": "single mixed-case key kept verbatim",
+   "arguments": "{\"Amount\":1}",
+   "accept": true,
+   "canonical": "{\"Amount\":1}",
+   "canonical_key": "sk1_d0b8fe0599ef48927b44f54306ebceba21a095dd3b219dff157681cdd4c61ab5"
+  },
+  {
+   "class": "case_variant",
+   "name": "non-ASCII case pair is not ASCII-ambiguous",
+   "arguments": "{\"\\u03a3\":1,\"\\u03c3\":2}",
+   "accept": true,
+   "canonical": "{\"Σ\":1,\"σ\":2}",
+   "canonical_key": "sk1_c08e2c2c2e05ba5401edb1df0e7ba698f508ec47f4c780933270dbc71048653b"
+  },
+  {
+   "class": "number",
+   "name": "max safe integer",
+   "arguments": "{\"n\":9007199254740991}",
+   "accept": true,
+   "canonical": "{\"n\":9007199254740991}",
+   "canonical_key": "sk1_514ce79ad554e789d7ee267effec6547ecf1f7c22b6608d66008f5deb56c91f3"
+  },
+  {
+   "class": "number",
+   "name": "2^53 is exact",
+   "arguments": "{\"n\":9007199254740992}",
+   "accept": true,
+   "canonical": "{\"n\":9007199254740992}",
+   "canonical_key": "sk1_f6bda8a0a9f5b0bee3a2823e2cdd4b804af97ebda327254eaccf871a7b1220fb"
+  },
+  {
+   "class": "number",
+   "name": "2^53+1 is inexact",
+   "arguments": "{\"n\":9007199254740993}",
+   "accept": false
+  },
+  {
+   "class": "number",
+   "name": "negative 2^53+1",
+   "arguments": "{\"n\":-9007199254740993}",
+   "accept": false
+  },
+  {
+   "class": "number",
+   "name": "20-digit integer",
+   "arguments": "{\"n\":12345678901234567890}",
+   "accept": false
+  },
+  {
+   "class": "number",
+   "name": "overflow to infinity",
+   "arguments": "{\"n\":1e400}",
+   "accept": false
+  },
+  {
+   "class": "number",
+   "name": "negative zero",
+   "arguments": "{\"n\":-0}",
+   "accept": true,
+   "canonical": "{\"n\":0}",
+   "canonical_key": "sk1_1acd3c7943f2a0cc7bab4ad668f6aa27cf526281bcfdb17c47b171b57fc1404a"
+  },
+  {
+   "class": "number",
+   "name": "trailing zeros",
+   "arguments": "{\"n\":1.50}",
+   "accept": true,
+   "canonical": "{\"n\":1.5}",
+   "canonical_key": "sk1_74edc39a920091c7f2c3eb3b3991292d658f7da4233bf85b4509dee84f3e6070"
+  },
+  {
+   "class": "number",
+   "name": "exponent form",
+   "arguments": "{\"n\":1E3}",
+   "accept": true,
+   "canonical": "{\"n\":1000}",
+   "canonical_key": "sk1_75f16ab27581629039761c5e242a3efbea9c69c38e6d1a79dd922438f1bccae6"
+  },
+  {
+   "class": "number",
+   "name": "1e21 switches to exponent",
+   "arguments": "{\"n\":1e21}",
+   "accept": true,
+   "canonical": "{\"n\":1e+21}",
+   "canonical_key": "sk1_1a6cc3f2f633218f537f4b820514f9f5e17095290472767e75ced9344c33638c"
+  },
+  {
+   "class": "number",
+   "name": "1e-7 switches to exponent",
+   "arguments": "{\"n\":0.0000001}",
+   "accept": true,
+   "canonical": "{\"n\":1e-7}",
+   "canonical_key": "sk1_d85e16836d94e4e72af20e69bf94d00af0587540c248a0c08b6478eeaffb9354"
+  },
+  {
+   "class": "number",
+   "name": "smallest subnormal",
+   "arguments": "{\"n\":5e-324}",
+   "accept": true,
+   "canonical": "{\"n\":5e-324}",
+   "canonical_key": "sk1_202599581812f48e3366fa6fb840379a30fa890d9f959d211fda2a7fe108d28e"
+  },
+  {
+   "class": "number",
+   "name": "underflow rounds to zero (lossy, documented)",
+   "arguments": "{\"n\":1e-400}",
+   "accept": true,
+   "canonical": "{\"n\":0}",
+   "canonical_key": "sk1_1acd3c7943f2a0cc7bab4ad668f6aa27cf526281bcfdb17c47b171b57fc1404a"
+  },
+  {
+   "class": "number",
+   "name": "excess decimal precision rounds (lossy, documented)",
+   "arguments": "{\"n\":0.30000000000000001}",
+   "accept": true,
+   "canonical": "{\"n\":0.3}",
+   "canonical_key": "sk1_ec098585739673162274f6e4cc501d62b8d5c04cb2a64c5feb19065bc33ca8d6"
+  },
+  {
+   "class": "number",
+   "name": "largest double",
+   "arguments": "{\"n\":1.7976931348623157e308}",
+   "accept": true,
+   "canonical": "{\"n\":1.7976931348623157e+308}",
+   "canonical_key": "sk1_adbce6d79f3f739513d9fb4711e9acf02b078a607e0194c6937d6d369b7aff8d"
+  },
+  {
+   "class": "unicode",
+   "name": "escaped and literal e-acute agree",
+   "arguments": "{\"s\":\"\\u00e9\"}",
+   "accept": true,
+   "canonical": "{\"s\":\"é\"}",
+   "canonical_key": "sk1_7219359ebbc7ff89b72737ef9e34787baab6704012c4311d7c7715984e3e98b5"
+  },
+  {
+   "class": "unicode",
+   "name": "literal e-acute",
+   "arguments": "{\"s\":\"é\"}",
+   "accept": true,
+   "canonical": "{\"s\":\"é\"}",
+   "canonical_key": "sk1_7219359ebbc7ff89b72737ef9e34787baab6704012c4311d7c7715984e3e98b5"
+  },
+  {
+   "class": "unicode",
+   "name": "NFD is not normalized (distinct identity)",
+   "arguments": "{\"s\":\"e\\u0301\"}",
+   "accept": true,
+   "canonical": "{\"s\":\"é\"}",
+   "canonical_key": "sk1_9fa02597f327db0bafb44cd7566dc9d8677551ee8941a5fcb2b8373d4744f566"
+  },
+  {
+   "class": "unicode",
+   "name": "lone high surrogate",
+   "arguments": "{\"s\":\"\\ud83d\"}",
+   "accept": false
+  },
+  {
+   "class": "unicode",
+   "name": "lone low surrogate",
+   "arguments": "{\"s\":\"\\udc00\"}",
+   "accept": false
+  },
+  {
+   "class": "unicode",
+   "name": "lone surrogate in key",
+   "arguments": "{\"\\ud800\":1}",
+   "accept": false
+  },
+  {
+   "class": "unicode",
+   "name": "escaped surrogate pair",
+   "arguments": "{\"s\":\"\\ud83d\\ude00\"}",
+   "accept": true,
+   "canonical": "{\"s\":\"😀\"}",
+   "canonical_key": "sk1_511ec2174ec28cfe2539805fab34ef96be52bbdf8e4e09e41266a10c9bfb0b7b"
+  },
+  {
+   "class": "unicode",
+   "name": "keys sort by UTF-16 code units",
+   "arguments": "{\"\\ufb01\":1,\"\\ud83d\\ude00\":2}",
+   "accept": true,
+   "canonical": "{\"😀\":2,\"ﬁ\":1}",
+   "canonical_key": "sk1_8fc4d78fd1ad05a766fbcef4e3e9371b8529dfd013d751d2dfb35e1926f9518c"
+  },
+  {
+   "class": "unicode",
+   "name": "control character stays escaped",
+   "arguments": "{\"s\":\"\\u001f\"}",
+   "accept": true,
+   "canonical": "{\"s\":\"\\u001f\"}",
+   "canonical_key": "sk1_ce0dee8c4bcb32926c215f0ce5fa70f087c93d7592915a48b1b141b278ff450e"
+  },
+  {
+   "class": "unicode",
+   "name": "line separator is not escaped",
+   "arguments": "{\"s\":\"\\u2028\"}",
+   "accept": true,
+   "canonical": "{\"s\":\" \"}",
+   "canonical_key": "sk1_eacdd7789db8e0be154093a4181c00a0eb5218789efcbb958e11261c40200c37"
+  },
+  {
+   "class": "unknown_field",
+   "name": "unknown member is part of the identity",
+   "arguments": "{\"amount\":1,\"x_unknown\":true}",
+   "accept": true,
+   "canonical": "{\"amount\":1,\"x_unknown\":true}",
+   "canonical_key": "sk1_4dee39327cec4fc1f6c2a725afb66c3edc82df6ba731a5449fd7a0827cce1c84"
+  },
+  {
+   "class": "unknown_field",
+   "name": "baseline without the unknown member",
+   "arguments": "{\"amount\":1}",
+   "accept": true,
+   "canonical": "{\"amount\":1}",
+   "canonical_key": "sk1_c64c83fcf92040d72ff629544c4ec6d4b271dac7d43d8c61f8e4b2da249db5e1"
+  },
+  {
+   "class": "unknown_field",
+   "name": "top-level _meta is transport metadata",
+   "arguments": "{\"amount\":1,\"_meta\":{\"progressToken\":7}}",
+   "accept": true,
+   "canonical": "{\"_meta\":{\"progressToken\":7},\"amount\":1}",
+   "canonical_key": "sk1_c64c83fcf92040d72ff629544c4ec6d4b271dac7d43d8c61f8e4b2da249db5e1"
+  },
+  {
+   "class": "unknown_field",
+   "name": "nested _meta is data",
+   "arguments": "{\"x\":{\"_meta\":1}}",
+   "accept": true,
+   "canonical": "{\"x\":{\"_meta\":1}}",
+   "canonical_key": "sk1_6243f081f4bddd86b76b1e816e77e3fc640abea94cdb845e31cf7437a73f72b5"
+  },
+  {
+   "class": "structure",
+   "name": "trailing data",
+   "arguments": "{\"a\":1} {\"b\":2}",
+   "accept": false
+  },
+  {
+   "class": "structure",
+   "name": "trailing comma",
+   "arguments": "{\"a\":1,}",
+   "accept": false
+  }
+ ]
+}

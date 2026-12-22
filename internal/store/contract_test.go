@@ -2,6 +2,8 @@ package store_test
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"os"
@@ -24,7 +26,7 @@ func runBackendContractSuite(t *testing.T, be store.Backend, id *proof.Identity)
 	var createdCount atomic.Int32
 	var wg sync.WaitGroup
 	start := make(chan struct{})
-	runID := "run_contract_" + time.Now().UTC().Format("150405.000000")
+	runID := "run_contract_" + newContractNonce(t)
 	key := "contract-key-" + runID
 	for i := 0; i < workers; i++ {
 		wg.Add(1)
@@ -83,16 +85,18 @@ func runBackendContractSuite(t *testing.T, be store.Backend, id *proof.Identity)
 		t.Fatalf("AppendEvent 2 chain broken: ev2=%+v ev1=%+v err=%v", ev2, ev1, err)
 	}
 
-	// 4. Transactional UpdateKV / GetKV / ListKV.
-	if err := be.UpdateKV(ctx, "test_ns", "item1", func(_ []byte, exists bool) ([]byte, error) {
+	// 4. Transactional UpdateKV / GetKV / ListKV. The key is unique per run so
+	// the suite is idempotent against a reused PostgreSQL database.
+	itemKey := "item1_" + newContractNonce(t)
+	if err := be.UpdateKV(ctx, "test_ns", itemKey, func(_ []byte, exists bool) ([]byte, error) {
 		if exists {
-			t.Error("expected item1 not to exist initially")
+			t.Errorf("expected %s not to exist initially", itemKey)
 		}
 		return []byte(`{"v":1}`), nil
 	}); err != nil {
 		t.Fatalf("UpdateKV create: %v", err)
 	}
-	val, found, err := be.GetKV(ctx, "test_ns", "item1")
+	val, found, err := be.GetKV(ctx, "test_ns", itemKey)
 	if err != nil || !found || string(val) != `{"v":1}` {
 		t.Fatalf("GetKV: val=%q found=%v err=%v", string(val), found, err)
 	}
@@ -102,7 +106,7 @@ func runBackendContractSuite(t *testing.T, be store.Backend, id *proof.Identity)
 	}
 
 	// 5. CompleteDispatchedRun (stale owner/gen -> ErrLeaseLost) + ClaimAbsentRetryLease.
-	leaseRunID := "run_lease_contract_" + time.Now().UTC().Format("150405.000000")
+	leaseRunID := "run_lease_contract_" + newContractNonce(t)
 	if err := be.CreateRun(ctx, store.RunRecord{
 		ID: leaseRunID, ActionName: "contract.lease", IdempotencyKey: "k_" + leaseRunID,
 		State: "PENDING", CreatedAt: now, UpdatedAt: now,
@@ -141,7 +145,7 @@ func runBackendContractSuite(t *testing.T, be store.Backend, id *proof.Identity)
 
 	// 6. Concurrent UpdateKV serialization (10 goroutines incrementing a counter -> exact 10).
 	const incWorkers = 10
-	kvKey := "counter_" + time.Now().UTC().Format("150405.000000")
+	kvKey := "counter_" + newContractNonce(t)
 	var kvWG sync.WaitGroup
 	kvStart := make(chan struct{})
 	for i := 0; i < incWorkers; i++ {
@@ -215,4 +219,16 @@ func TestBackendContractPostgres(t *testing.T) {
 	}
 	defer func() { _ = pg.Close() }()
 	runBackendContractSuite(t, pg, id)
+}
+
+// newContractNonce returns a random identifier so repeated runs of the suite
+// never collide on a reused database (the old time-of-day IDs could repeat
+// across days and the KV key was fixed).
+func newContractNonce(t *testing.T) string {
+	t.Helper()
+	var b [12]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		t.Fatal(err)
+	}
+	return hex.EncodeToString(b[:])
 }

@@ -26,6 +26,7 @@ export declare function parse_fence_token(
 ): [resource_key: string, epoch: string, version: string];
 export declare function jcs(value: JSONValue): string;
 export declare function strict_loads(raw: string | Uint8Array): JSONValue;
+export declare function fold_key(key: string): string;
 /** Returns true or throws on failure. Never trusts an embedded public key. */
 export declare function verify_receipt(
   bundle: unknown,

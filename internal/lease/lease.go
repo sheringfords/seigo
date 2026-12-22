@@ -53,8 +53,9 @@ type Lease struct {
 	ExpiresAt           string   `json:"expires_at"`
 	BoundWorkload       string   `json:"bound_workload,omitempty"`
 	Caveats             []Caveat `json:"caveats,omitempty"`
-	AllowFineGrainedIFC bool     `json:"allow_fine_grained_ifc,omitempty"`
-	KeyID               string   `json:"key_id"`
+	AllowFineGrainedIFC  bool     `json:"allow_fine_grained_ifc,omitempty"`
+	AuthorityIncarnation uint64   `json:"authority_incarnation,omitempty"`
+	KeyID                string   `json:"key_id"`
 	Signature           string   `json:"signature"`
 }
 
@@ -73,11 +74,14 @@ type leaseRegistry struct {
 // When backed by store.Backend, all lease records, ancestor chains, revocations,
 // and call usage counters are persisted transactionally in SQLite/PostgreSQL.
 type Manager struct {
-	mu       sync.Mutex
-	be       store.Backend
-	identity *proof.Identity
-	reg      *leaseRegistry
-	now      func() time.Time
+	mu                      sync.Mutex
+	be                      store.Backend
+	rel                     store.RelationalStore
+	migrated                bool
+	identity                *proof.Identity
+	reg                     *leaseRegistry
+	now                     func() time.Time
+	MinAuthorityIncarnation uint64
 }
 
 // NewManager creates an in-memory lease Manager backed by Seigo's Ed25519 signing identity.
@@ -91,12 +95,64 @@ func NewManager(id *proof.Identity) *Manager {
 
 // NewManagerWithBackend creates a durable lease Manager persisted transactionally in store.Backend.
 func NewManagerWithBackend(id *proof.Identity, be store.Backend) *Manager {
-	return &Manager{
+	m := &Manager{
 		be:       be,
 		identity: id,
 		reg:      &leaseRegistry{Records: make(map[string]*leaseRecord)},
 		now:      func() time.Time { return time.Now().UTC() },
 	}
+	if rel, ok := be.(store.RelationalStore); ok {
+		m.rel = rel
+	}
+	return m
+}
+
+func (m *Manager) ensureLegacyMigrated(ctx context.Context) error {
+	if m.rel == nil {
+		return nil
+	}
+	m.mu.Lock()
+	if m.migrated {
+		m.mu.Unlock()
+		return nil
+	}
+	m.mu.Unlock()
+
+	cur, exists, err := m.be.GetKV(ctx, kvNamespace, kvStateKey)
+	if err != nil {
+		return err
+	}
+	if exists && len(cur) > 0 {
+		reg := &leaseRegistry{Records: make(map[string]*leaseRecord)}
+		if err := json.Unmarshal(cur, reg); err != nil {
+			return err
+		}
+		nowUTC := m.now().UTC().Format(time.RFC3339Nano)
+		for _, rec := range reg.Records {
+			if rec == nil {
+				continue
+			}
+			b, _ := json.Marshal(rec.Lease)
+			_ = m.rel.InsertLease(ctx, store.LeaseRow{
+				LeaseID:   rec.Lease.ID,
+				ParentID:  rec.Lease.ParentLeaseID,
+				LeaseJSON: string(b),
+				UsedCalls: rec.Used,
+				MaxCalls:  rec.Lease.MaxCalls,
+				Revoked:   rec.Revoked,
+				ExpiresAt: rec.Lease.ExpiresAt,
+				UpdatedAt: nowUTC,
+			})
+			if rec.Revoked {
+				_, _ = m.rel.RevokeLease(ctx, rec.Lease.ID, nowUTC)
+			}
+		}
+		_ = m.be.UpdateKV(ctx, kvNamespace, kvStateKey, func(_ []byte, _ bool) ([]byte, error) { return nil, nil })
+	}
+	m.mu.Lock()
+	m.migrated = true
+	m.mu.Unlock()
+	return nil
 }
 
 func (m *Manager) withRegistry(fn func(*leaseRegistry) error) error {
@@ -127,6 +183,9 @@ func (m *Manager) sign(l *Lease) error {
 		return errors.New("lease manager requires Ed25519 identity")
 	}
 	l.KeyID = m.identity.KeyID
+	if m.identity.AuthorityIncarnation > 0 && l.AuthorityIncarnation == 0 {
+		l.AuthorityIncarnation = m.identity.AuthorityIncarnation
+	}
 	digest, err := leaseDigest(*l)
 	if err != nil {
 		return err
@@ -168,6 +227,40 @@ func (m *Manager) Issue(spec Lease) (*Lease, error) {
 	}
 	if spec.hasV2Fields() && spec.Version < 2 {
 		spec.Version = 2
+	}
+	if m.rel != nil {
+		ctx := context.Background()
+		if err := m.ensureLegacyMigrated(ctx); err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(spec.ID) == "" {
+			spec.ID = newLeaseID()
+		}
+		if err := m.sign(&spec); err != nil {
+			return nil, err
+		}
+		raw, err := json.Marshal(spec)
+		if err != nil {
+			return nil, err
+		}
+		err = m.rel.InsertLease(ctx, store.LeaseRow{
+			LeaseID:   spec.ID,
+			ParentID:  spec.ParentLeaseID,
+			LeaseJSON: string(raw),
+			UsedCalls: 0,
+			MaxCalls:  spec.MaxCalls,
+			Revoked:   false,
+			ExpiresAt: spec.ExpiresAt,
+			UpdatedAt: m.now().UTC().Format(time.RFC3339Nano),
+		})
+		if errors.Is(err, store.ErrLeaseDuplicate) {
+			return nil, fmt.Errorf("duplicate lease id %q", spec.ID)
+		}
+		if err != nil {
+			return nil, err
+		}
+		out := spec
+		return &out, nil
 	}
 	var out Lease
 	err := m.withRegistry(func(reg *leaseRegistry) error {
@@ -245,6 +338,82 @@ func (m *Manager) Attenuate(parent *Lease, child Lease) (*Lease, error) {
 	// Round 5 B2-H1: AllowFineGrainedIFC can only be cleared by attenuation, never set.
 	if !parent.AllowFineGrainedIFC && child.AllowFineGrainedIFC {
 		return nil, fmt.Errorf("%w: child cannot enable allow_fine_grained_ifc when parent disables it", ErrPrivilegeEscalation)
+	}
+
+	if m.rel != nil {
+		ctx := context.Background()
+		if err := m.ensureLegacyMigrated(ctx); err != nil {
+			return nil, err
+		}
+		// Walk parent ancestor chain via O(1) indexed PK lookups.
+		seen := map[string]bool{}
+		currID := parent.ID
+		depth := 0
+		parentUsed := 0
+		for currID != "" {
+			if seen[currID] {
+				return nil, fmt.Errorf("%w: cycle at lease %q", ErrDelegationDepth, currID)
+			}
+			if depth >= maxDelegationDepth {
+				return nil, fmt.Errorf("%w: depth %d >= max %d", ErrDelegationDepth, depth, maxDelegationDepth)
+			}
+			seen[currID] = true
+			row, exists, err := m.rel.GetLease(ctx, currID)
+			if err != nil {
+				return nil, err
+			}
+			if !exists {
+				break
+			}
+			if row.Revoked {
+				return nil, ErrLeaseRevoked
+			}
+			if currID == parent.ID {
+				parentUsed = row.UsedCalls
+			}
+			depth++
+			currID = row.ParentID
+		}
+		remaining := parent.MaxCalls - parentUsed
+		if child.MaxCalls <= 0 || child.MaxCalls > remaining {
+			return nil, fmt.Errorf("%w: child max_calls=%d exceeds parent remaining=%d", ErrPrivilegeEscalation, child.MaxCalls, remaining)
+		}
+		if strings.TrimSpace(child.ID) == "" {
+			child.ID = newLeaseID()
+		}
+		child.ParentLeaseID = parent.ID
+		ancestors := make([]string, 0, 1+len(parent.Ancestors))
+		ancestors = append(ancestors, parent.ID)
+		ancestors = append(ancestors, parent.Ancestors...)
+		child.Ancestors = ancestors
+		if child.hasV2Fields() && child.Version < 2 {
+			child.Version = 2
+		}
+		if err := m.sign(&child); err != nil {
+			return nil, err
+		}
+		raw, err := json.Marshal(child)
+		if err != nil {
+			return nil, err
+		}
+		err = m.rel.InsertLease(ctx, store.LeaseRow{
+			LeaseID:   child.ID,
+			ParentID:  child.ParentLeaseID,
+			LeaseJSON: string(raw),
+			UsedCalls: 0,
+			MaxCalls:  child.MaxCalls,
+			Revoked:   false,
+			ExpiresAt: child.ExpiresAt,
+			UpdatedAt: m.now().UTC().Format(time.RFC3339Nano),
+		})
+		if errors.Is(err, store.ErrLeaseDuplicate) {
+			return nil, fmt.Errorf("duplicate lease id %q", child.ID)
+		}
+		if err != nil {
+			return nil, err
+		}
+		out := child
+		return &out, nil
 	}
 
 	var out Lease
@@ -325,6 +494,9 @@ func (m *Manager) AuthorizeAndConsumeWithContext(l *Lease, actx AuthContext) err
 	if err := m.VerifySignature(*l); err != nil {
 		return err
 	}
+	if m.MinAuthorityIncarnation > 0 && l.AuthorityIncarnation < m.MinAuthorityIncarnation {
+		return ErrStaleAuthorityIncarnation
+	}
 	if actx.Now.IsZero() {
 		actx.Now = m.now()
 	}
@@ -332,6 +504,77 @@ func (m *Manager) AuthorizeAndConsumeWithContext(l *Lease, actx AuthContext) err
 		return err
 	}
 	now := actx.Now
+
+	if m.rel != nil {
+		ctx := context.Background()
+		if err := m.ensureLegacyMigrated(ctx); err != nil {
+			return err
+		}
+		nowUTC := now.UTC().Format(time.RFC3339Nano)
+		// Ensure the leaf lease row exists (handles externally signed leases).
+		if _, exists, err := m.rel.GetLease(ctx, l.ID); err != nil {
+			return err
+		} else if !exists {
+			raw, _ := json.Marshal(*l)
+			_ = m.rel.InsertLease(ctx, store.LeaseRow{
+				LeaseID:   l.ID,
+				ParentID:  l.ParentLeaseID,
+				LeaseJSON: string(raw),
+				UsedCalls: 0,
+				MaxCalls:  l.MaxCalls,
+				Revoked:   false,
+				ExpiresAt: l.ExpiresAt,
+				UpdatedAt: nowUTC,
+			})
+		}
+		// Walk persisted ancestors + signed Ancestors for revocation & budget charging.
+		var persistedAncestors []string
+		seen := map[string]bool{l.ID: true}
+		currID := l.ParentLeaseID
+		for currID != "" {
+			if seen[currID] {
+				return fmt.Errorf("%w: cycle at lease %q", ErrDelegationDepth, currID)
+			}
+			if len(persistedAncestors)+1 >= maxDelegationDepth {
+				return fmt.Errorf("%w: depth exceeded at %q", ErrDelegationDepth, currID)
+			}
+			seen[currID] = true
+			row, exists, err := m.rel.GetLease(ctx, currID)
+			if err != nil {
+				return err
+			}
+			if !exists {
+				break
+			}
+			persistedAncestors = append(persistedAncestors, currID)
+			currID = row.ParentID
+		}
+		// Check signed Ancestors list for revocations even if intermediate ancestor wasn't persisted.
+		for _, ancID := range l.Ancestors {
+			if !seen[ancID] {
+				row, exists, err := m.rel.GetLease(ctx, ancID)
+				if err != nil {
+					return err
+				}
+				if exists && row.Revoked {
+					return ErrLeaseRevoked
+				}
+			}
+		}
+		err := m.rel.ConsumeLeaseCall(ctx, l.ID, persistedAncestors, nowUTC)
+		switch {
+		case errors.Is(err, store.ErrLeaseRevoked):
+			return ErrLeaseRevoked
+		case errors.Is(err, store.ErrLeaseExpired):
+			return ErrLeaseExpired
+		case errors.Is(err, store.ErrLeaseExhausted):
+			return fmt.Errorf("%w: lease %s exhausted", ErrLeaseConsumed, l.ID)
+		case errors.Is(err, store.ErrLeaseNotFound):
+			return ErrLeaseInvalid
+		default:
+			return err
+		}
+	}
 
 	return m.withRegistry(func(reg *leaseRegistry) error {
 		if _, ok := reg.Records[l.ID]; !ok {
@@ -375,6 +618,14 @@ func (m *Manager) Revoke(leaseID string) error {
 	lid := strings.TrimSpace(leaseID)
 	if lid == "" {
 		return errors.New("lease_id is required")
+	}
+	if m.rel != nil {
+		ctx := context.Background()
+		if err := m.ensureLegacyMigrated(ctx); err != nil {
+			return err
+		}
+		_, err := m.rel.RevokeLease(ctx, lid, m.now().UTC().Format(time.RFC3339Nano))
+		return err
 	}
 	return m.withRegistry(func(reg *leaseRegistry) error {
 		rec, ok := reg.Records[lid]
@@ -436,6 +687,9 @@ func leaseDigest(l Lease) ([]byte, error) {
 	}
 	if l.AllowFineGrainedIFC {
 		payload["allow_fine_grained_ifc"] = true
+	}
+	if l.AuthorityIncarnation > 0 {
+		payload["authority_incarnation"] = l.AuthorityIncarnation
 	}
 	canon, err := proof.CanonicalJSON(payload)
 	if err != nil {

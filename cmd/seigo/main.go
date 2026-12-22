@@ -32,7 +32,7 @@ import (
 )
 
 // version is overridable at build time via -ldflags "-X main.version=..."
-var version = "0.7.1"
+var version = "0.8.0-dev"
 
 var (
 	globalStateDir   string
@@ -103,6 +103,8 @@ func runCLI(args []string) int {
 		return cmdConnect(args[1:])
 	case "receipt":
 		return cmdReceipt(args[1:])
+	case "policy":
+		return cmdPolicy(args[1:])
 	default:
 		fmt.Fprintf(os.Stderr, "unknown command: %s\n\n", args[0])
 		printUsage()
@@ -166,7 +168,7 @@ Usage:
   seigo [--state <dir>] [--webhook <url>] <command> [args...]
 
 Commands:
-  seigo init [--state <dir>]
+  seigo init [--harness claude|codex|cursor|openclaw] [--service launchd|systemd] [--state <dir>]
   seigo run <action> [--key <idempotency-key>] [--input k=v ...] [--approve] [--state <dir>] [--webhook <url>]
   seigo status <run-id> [--state <dir>]
   seigo list [--limit N] [--state <dir>]
@@ -175,7 +177,7 @@ Commands:
   seigo proof <run-id> [--format terminal|markdown|json] [--state <dir>]
   seigo verify <proof.json>
   seigo mcp [--state <dir>]
-  seigo proxy [--scope <name>] [--state <dir>] [--read-only-tools t1,t2] [--mutating-tools t3,t4] [--trust-tool-annotations] [--timeout 60s] [--webhook <url>] -- <downstream-mcp-cmd> [args...]
+  seigo proxy [--scope <name>] [--state <dir>] [--read-only-tools t1,t2] [--mutating-tools t3,t4] [--trust-tool-annotations] [--passthrough-methods m1,m2] [--timeout 60s] [--webhook <url>] -- <downstream-mcp-cmd> [args...]
   seigo watch [--interval 500ms] [--json] [--from-start] [--state <dir>]
   seigo serve [--listen 127.0.0.1:7700] [--state <dir>] [--dsn postgres://...] [--webhook <url>]
   seigo tx <begin|step|commit-step|compensate|status|list> [args...]
@@ -185,6 +187,7 @@ Commands:
   seigo serve [--listen 127.0.0.1:7700] [--dsn postgres://...] [--agent-token <tok>] [--agent-tokens name:tok,...] [--operator-token <tok>] [--allow-insecure-no-auth]
   seigo tx <begin|step|commit-step|commit|compensate|status|list> <tx-id> [flags]
   seigo quarantine <agent-or-run-id> [--reason "..."] [--state <dir>] [--dsn <dsn>]
+  seigo policy test [--json] [--allow-blind-spots] <policy.yaml> <fixtures.json>
 `)
 }
 
@@ -230,47 +233,6 @@ func openEngineWithOptions(requireConfig bool, stateFlag, webhookFlag string) (*
 
 func openEngine() (*engine.Engine, func(), error) {
 	return openEngineWithOptions(true, "", "")
-}
-
-func cmdInit(args []string) int {
-	fs := flag.NewFlagSet("init", flag.ContinueOnError)
-	stateFlag := fs.String("state", "", "shared state directory (defaults to git common dir or .seigo)")
-	if err := fs.Parse(args); err != nil {
-		return 2
-	}
-	wd := workDir()
-	res := config.ResolveStateDir(wd, resolveStateFlag(*stateFlag))
-	stateDir := res.Dir
-
-	createdCfg, err := config.WriteStarter(wd)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: %v\n", err)
-		return 1
-	}
-	id, createdKey, err := proof.LoadOrCreateIdentity(stateDir)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: %v\n", err)
-		return 1
-	}
-	st, err := store.Open(stateDir)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: %v\n", err)
-		return 1
-	}
-	_ = st.Close()
-
-	if createdCfg {
-		fmt.Printf("Created %s\n", filepath.Join(wd, config.DefaultConfigFile))
-	} else {
-		fmt.Printf("Kept existing %s\n", filepath.Join(wd, config.DefaultConfigFile))
-	}
-	if createdKey {
-		fmt.Printf("Created Ed25519 signing key (%s) in %s\n", id.KeyID, stateDir)
-	} else {
-		fmt.Printf("Loaded existing Ed25519 signing key (%s)\n", id.KeyID)
-	}
-	fmt.Printf("Initialized SQLite store (WAL mode) at %s (source=%s)\n", filepath.Join(stateDir, store.DBFilename), res.Source)
-	return 0
 }
 
 func cmdRun(args []string) int {
@@ -539,7 +501,13 @@ func cmdProof(args []string) int {
 	fs := flag.NewFlagSet("proof", flag.ContinueOnError)
 	format := fs.String("format", "terminal", "output format: terminal, markdown, or json")
 	stateFlag := fs.String("state", "", "shared state directory")
+	merkleBatch := fs.Int("merkle-batch", 0, "also write a signed Merkle epoch-root attestation with this batch size (needs --merkle-out)")
+	merkleOut := fs.String("merkle-out", "", "path for the Merkle attestation JSON")
 	if err := fs.Parse(args[1:]); err != nil {
+		return 2
+	}
+	if (*merkleBatch > 0) != (*merkleOut != "") {
+		fmt.Fprintln(os.Stderr, "error: --merkle-batch and --merkle-out go together")
 		return 2
 	}
 
@@ -554,6 +522,12 @@ func cmdProof(args []string) int {
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		return 1
+	}
+	if *merkleBatch > 0 {
+		if err := writeMerkleAttestation(eng.Identity, *bundle, *merkleBatch, *merkleOut); err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			return 1
+		}
 	}
 
 	switch strings.ToLower(strings.TrimSpace(*format)) {
@@ -577,7 +551,17 @@ func cmdProof(args []string) int {
 
 func cmdVerify(args []string) int {
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: seigo verify <proof.json>")
+		fmt.Fprintln(os.Stderr, "usage: seigo verify <proof.json> [--merkle attestation.json] [--merkle-head <hex>]")
+		return 2
+	}
+	vfs := flag.NewFlagSet("verify", flag.ContinueOnError)
+	merklePath := vfs.String("merkle", "", "Merkle epoch-root attestation to verify against the bundle")
+	merkleHead := vfs.String("merkle-head", "", "expected digest of the last epoch root (detects a truncated tail)")
+	if err := vfs.Parse(args[1:]); err != nil {
+		return 2
+	}
+	if *merkleHead != "" && *merklePath == "" {
+		fmt.Fprintln(os.Stderr, "error: --merkle-head needs --merkle: without an attestation the head is not checked")
 		return 2
 	}
 	data, err := os.ReadFile(args[0])
@@ -601,6 +585,17 @@ func cmdVerify(args []string) int {
 	fmt.Printf("  Events Verified: %d\n", res.EventsVerified)
 	fmt.Printf("  Signing Key:     %s\n", res.KeyID)
 	fmt.Printf("  Root Hash:       %s\n", res.RootHash)
+	if *merklePath != "" {
+		chain, err := verifyMerkleAttestationFile(bundle, *merklePath, *merkleHead)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "VERIFY FAILED: %v\n", err)
+			return 1
+		}
+		fmt.Printf("MERKLE EPOCH ROOTS VERIFIED (offline, no external anchor)\n")
+		fmt.Printf("  Epochs:          %d\n", chain.Epochs)
+		fmt.Printf("  Leaves:          %d\n", chain.Leaves)
+		fmt.Printf("  Head:            %s\n", chain.Head)
+	}
 	return 0
 }
 
@@ -629,6 +624,7 @@ func cmdProxy(args []string) int {
 	readOnlyCSV := fs.String("read-only-tools", "", "comma-separated tool names treated as read-only")
 	trustHints := fs.Bool("trust-tool-annotations", false, "let the downstream server's readOnlyHint classify unconfigured tools as read-only (off: unconfigured tools are effectful)")
 	mutatingCSV := fs.String("mutating-tools", "", "comma-separated tool names forced to be treated as mutating")
+	passthroughCSV := fs.String("passthrough-methods", "", "comma-separated exact MCP method names to forward without admission in addition to the default allowlist (e.g. resources/read,prompts/get); tools/call cannot be listed")
 	timeoutStr := fs.String("timeout", "60s", "per-call timeout waiting for downstream MCP response")
 	agentIDFlag := fs.String("agent-id", "", "agent identity for Airlock quarantine & provenance tracking")
 	if err := fs.Parse(args); err != nil {
@@ -636,7 +632,7 @@ func cmdProxy(args []string) int {
 	}
 	cmdArgs := fs.Args()
 	if len(cmdArgs) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: seigo proxy [--scope <name>] [--agent-id <id>] [--state <dir>] [--read-only-tools t1,t2] [--mutating-tools t3,t4] [--trust-tool-annotations] [--timeout 60s] [--webhook <url>] -- <downstream-mcp-cmd> [args...]")
+		fmt.Fprintln(os.Stderr, "usage: seigo proxy [--scope <name>] [--agent-id <id>] [--state <dir>] [--read-only-tools t1,t2] [--mutating-tools t3,t4] [--trust-tool-annotations] [--passthrough-methods m1,m2] [--timeout 60s] [--webhook <url>] -- <downstream-mcp-cmd> [args...]")
 		return 2
 	}
 	timeout, err := time.ParseDuration(strings.TrimSpace(*timeoutStr))
@@ -681,6 +677,7 @@ func cmdProxy(args []string) int {
 		MutatingTools: splitCSV(*mutatingCSV),
 		// The downstream server is untrusted unless the operator opts in.
 		TrustToolAnnotations: *trustHints,
+		PassthroughMethods:   splitCSV(*passthroughCSV),
 		CallTimeout:          timeout,
 		WorkDir:              wd,
 		Config:               cfg,
@@ -1006,6 +1003,7 @@ func cmdServe(args []string) int {
 	operatorToken := fs.String("operator-token", "", "Bearer token for operator role (or set SEIGO_OPERATOR_TOKEN)")
 	operatorTokens := fs.String("operator-tokens", "", "named operator tokens as principal:token,principal2:token2")
 	allowInsecure := fs.Bool("allow-insecure-no-auth", false, "allow binding non-loopback address without auth tokens")
+	allowShell := fs.Bool("allow-shell-actions", false, "let HTTP approve/probe routes execute configured shell actions on this host (NOT sandboxed; no credential isolation)")
 	tlsCert := fs.String("tls-cert", "", "server certificate PEM (requires --tls-key and --mtls-client-ca)")
 	tlsKey := fs.String("tls-key", "", "server private key PEM")
 	clientCA := fs.String("mtls-client-ca", "", "trusted client CA PEM; enables required mTLS")
@@ -1106,10 +1104,26 @@ func cmdServe(args []string) int {
 		}
 	}
 
+	authCfg.PrincipalTenants = map[string]string{}
+	for principal, tenant := range cfg.PrincipalTenants {
+		if strings.TrimSpace(principal) != "" && strings.TrimSpace(tenant) != "" {
+			authCfg.PrincipalTenants[strings.TrimSpace(principal)] = strings.TrimSpace(tenant)
+		}
+	}
+	authCfg.GlobalOperators = map[string]bool{}
+	for _, principal := range cfg.GlobalOperators {
+		if p := strings.TrimSpace(principal); p != "" {
+			authCfg.GlobalOperators[p] = true
+		}
+	}
 	authCfg.MTLS = tlsEnabled
 	authCfg.MTLSOperators = map[string]bool{}
 	for _, workload := range splitCSV(*mtlsOperators) {
 		authCfg.MTLSOperators[workload] = true
+	}
+	if err := authCfg.Validate(); err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 2
 	}
 	if *requireDPoP && len(authCfg.MTLSOperators) == 0 {
 		fmt.Fprintln(os.Stderr, "error: DPoP enrollment requires --mtls-operators with an explicit supervisor workload ID")
@@ -1186,6 +1200,8 @@ func cmdServe(args []string) int {
 		StateDir:      res.Dir,
 		BackendKind:   backendKind,
 		Version:       version,
+		// Shell actions are unsandboxed; server.New prints a loud warning when on.
+		AllowShellActions: *allowShell,
 	})
 
 	leader, err := store.NewLeader(be, "serve-maintenance", 30*time.Second)
@@ -1347,7 +1363,7 @@ func cmdTx(args []string) int {
 			return 1
 		}
 		eng := engine.New(cfg, be, id, wd)
-		rep, err := coord.FailStepAndCompensate(context.Background(), posID, *stepID, *reason, tx.EngineCompensatorWithOptions(eng, posID, *allowUnverified))
+		rep, err := coord.FailStepAndCompensate(context.Background(), posID, *stepID, *reason, tx.EngineCompensatorWithOptions(eng, posID, *allowUnverified), tx.WithIdempotentCompensate())
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "error: %v\n", err)
 			return 1

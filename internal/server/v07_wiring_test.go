@@ -219,9 +219,12 @@ func TestV07LiveMemoryIsolationTaintAndAutomaticRollbacks(t *testing.T) {
 	v07Status(t, status, 409)
 	status, _ = call("POST", "/v1/tx", "operator-test-token", map[string]any{"tx_id": "memory-tx"})
 	v07Status(t, status, 201)
+	status, _ = call("POST", "/v1/epochs/start", "operator-test-token", map[string]any{"session_id": "other-session"})
+	v07Status(t, status, 201)
 	entry.ID = "tx-entry"
 	entry.SessionID = "other-session"
 	entry.Epoch = 1
+	entry.BranchID = "main"
 	entry.TxID = "memory-tx"
 	status, _ = call("POST", "/v1/memory", "operator-test-token", entry)
 	v07Status(t, status, 201)
@@ -263,7 +266,7 @@ func TestV07LiveSignedWebhookApproval(t *testing.T) {
 	defer ts.Close()
 	status, headers, body := v07Request(t, ts.Client(), ts.URL, "POST", "/proxy/approval/write", "agent-test-token", map[string]any{"amount": 1}, nil)
 	v07Status(t, status, 202)
-	if headers.Get("X-Seigo-Notify-Status") != "delivery_unknown" || writes.Load() != 0 {
+	if headers.Get("X-Seigo-Notify-Status") != "queued" || writes.Load() != 0 {
 		t.Fatal("approval notification hook missing or effect dispatched")
 	}
 	var pending struct {

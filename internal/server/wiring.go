@@ -54,34 +54,90 @@ func (s *Server) issuedDeviceToken(ctx context.Context, token string) (issuedDev
 	return issued, true
 }
 
+// handleHealthz is a minimal unauthenticated liveness endpoint for k8s,
+// systemd, and Docker probes even when mTLS and --require-dpop are enabled.
+// It deliberately exposes no state_dir, counters, or internal metadata.
+func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"status": "ok"})
+}
+
 // Authenticate once per request: helpers must not consume the same DPoP jti twice.
 // Proof targets use the configured public origin; forwarded headers are untrusted.
 func (s *Server) authenticateRequest(w http.ResponseWriter, r *http.Request) (*http.Request, bool) {
+	if r.URL.Path == "/healthz" {
+		return r, true
+	}
 	p, ok := s.authenticateIdentity(r)
-	if r.URL.Path != "/v1/webhooks/callback" && r.URL.Path != "/v1/devices/bind" {
+	// Revoked-principal replay denial (T07): fail closed BEFORE any proxy
+	// execution, idempotent replay, or cache read.
+	if ok && p.Enforced && p.Principal != "" && r.URL.Path != "/v1/webhooks/callback" {
+		if s2, hasS2 := s.store.(store.Stage2Store); hasS2 {
+			if reason, revoked, revErr := s2.IsPrincipalRevoked(r.Context(), p.Principal); revErr != nil {
+				writeProblem(w, http.StatusInternalServerError, problemTypePrincipalRevoked, "Revocation Check Failed", "unable to verify principal revocation state", map[string]any{"error": "revocation_check_failed"})
+				return r, false
+			} else if revoked {
+				writeProblem(w, http.StatusForbidden, problemTypePrincipalRevoked, "Principal Revoked", "principal has been revoked: "+reason, map[string]any{"error": "principal_revoked"})
+				return r, false
+			}
+		}
+	}
+	if r.URL.Path != "/v1/webhooks/callback" && r.URL.Path != "/v1/devices/bind" && r.URL.Path != "/v1/devices/challenge" {
 		token := strings.TrimSpace(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
 		issued, bound := s.issuedDeviceToken(r.Context(), token)
 		if s.requireDPoP || bound {
 			if r.URL.Path != "/v1/health" || r.Header.Get("Authorization") != "" || (r.TLS != nil && len(r.TLS.PeerCertificates) > 0) {
-				if !ok || !p.Enforced || !bound || s.publicURL == "" || r.TLS == nil || len(r.Header.Values("DPoP")) != 1 {
-					writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "bound DPoP authentication required"})
+				if !ok || !p.Enforced || !bound || r.TLS == nil || len(r.Header.Values("DPoP")) != 1 {
+					writeProblem(w, http.StatusUnauthorized, problemTypeDPoPRequired, "Bound DPoP Required", "bound DPoP authentication required", map[string]any{"error": "bound DPoP authentication required"})
 					return r, false
 				}
 				if len(r.TLS.PeerCertificates) > 0 {
 					certID, certErr := MTLSIdentity(r, MTLSOptions{AllowCNOnly: s.allowCNOnly})
 					if certErr != nil || certID.WorkloadID != issued.Binding.WorkloadID {
-						writeJSON(w, http.StatusForbidden, map[string]any{"error": "mTLS identity does not match DPoP device binding"})
+						writeProblem(w, http.StatusForbidden, problemTypeStaleIncarnation, "Workload Identity Mismatch", "mTLS identity does not match DPoP device binding", map[string]any{"error": "mTLS identity does not match DPoP device binding"})
 						return r, false
 					}
 				}
+				// T06 clone resistance: verify server-enforced workload incarnation & revocation
+				// BEFORE accepting any DPoP proof, even with a cloned private key.
+				if s2, hasS2 := s.store.(store.Stage2Store); hasS2 {
+					if enroll, exists, eErr := s2.GetWorkloadEnrollment(r.Context(), issued.Binding.WorkloadID); eErr != nil {
+						writeProblem(w, http.StatusInternalServerError, problemTypeStaleIncarnation, "Enrollment Lookup Failed", "unable to verify workload incarnation", map[string]any{"error": "enrollment_lookup_failed"})
+						return r, false
+					} else if exists {
+						if enroll.Revoked {
+							writeProblem(w, http.StatusForbidden, problemTypePrincipalRevoked, "Workload Revoked", "workload enrollment has been revoked", map[string]any{"error": "workload_revoked"})
+							return r, false
+						}
+						if issued.Binding.Incarnation != enroll.Incarnation || issued.Binding.JKT != enroll.JKT {
+							writeProblem(w, http.StatusUnauthorized, problemTypeStaleIncarnation, "Stale Workload Incarnation", "workload incarnation superseded (possible clone or re-enrollment)", map[string]any{"error": "stale_incarnation"})
+							return r, false
+						}
+						if s.identity != nil && s.identity.AuthorityIncarnation > 0 && issued.Binding.AuthorityIncarnation < s.identity.AuthorityIncarnation {
+							writeProblem(w, http.StatusUnauthorized, problemTypeStaleIncarnation, "Stale Authority Incarnation", "token bound to stale authority incarnation", map[string]any{"error": "stale_authority_incarnation"})
+							return r, false
+						}
+					}
+				}
+				origin := s.canonicalRequestOrigin(r)
 				_, err := s.dpop.VerifyBoundDPoP(r.Context(), s.store, issued.Binding, r.Header.Get("DPoP"), lease.DPoPRequest{
-					Method: r.Method, URL: s.publicURL + r.URL.EscapedPath(), AccessToken: token, JKT: issued.Binding.JKT,
+					Method: r.Method, URL: origin + r.URL.EscapedPath(), AccessToken: token, JKT: issued.Binding.JKT,
 				})
 				if err != nil {
-					writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "invalid or replayed DPoP proof"})
+					writeProblem(w, http.StatusUnauthorized, problemTypeDPoPRequired, "Invalid DPoP Proof", "invalid or replayed DPoP proof", map[string]any{"error": "invalid or replayed DPoP proof"})
 					return r, false
 				}
+				profile := issued.Binding.Profile
+				if profile == "" {
+					profile = lease.ProfileSoftwareDPoP
+				}
+				w.Header().Set("X-Seigo-Identity-Profile", profile)
 			}
+		}
+	}
+	if ok {
+		if bound, match := s.checkTenantAssertion(r, p); !match {
+			writeProblem(w, http.StatusForbidden, problemTypeTenantMismatch, "Tenant Mismatch", "request tenant does not match the tenant bound to the authenticated principal", map[string]any{"error": "tenant_mismatch", "bound_tenant": bound})
+			return r, false
 		}
 	}
 	return r.WithContext(context.WithValue(r.Context(), authContextKey{}, authenticatedRequest{p, ok})), true
@@ -105,10 +161,14 @@ func (s *Server) handleDeviceBind(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		WorkloadID    string `json:"workload_id"`
-		BootID        string `json:"boot_id"`
-		JKT           string `json:"jkt"`
-		ExpectedEpoch uint64 `json:"expected_epoch"`
+		WorkloadID           string `json:"workload_id"`
+		BootID               string `json:"boot_id"`
+		JKT                  string `json:"jkt"`
+		ExpectedEpoch        uint64 `json:"expected_epoch"`
+		Profile              string `json:"profile,omitempty"`
+		ChallengeID          string `json:"challenge_id,omitempty"`
+		PublicKey            string `json:"public_key,omitempty"`
+		AttestationSignature string `json:"attestation_signature,omitempty"`
 	}
 	if !decodeWiringBody(w, r, &req) {
 		return
@@ -117,10 +177,56 @@ func (s *Server) handleDeviceBind(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]any{"error": "invalid device identity"})
 		return
 	}
+	profile := strings.TrimSpace(req.Profile)
+	if profile == "" {
+		profile = lease.ProfileSoftwareDPoP
+	}
+	if profile != lease.ProfileSoftwareDPoP && profile != lease.ProfileAttestedIncarnation {
+		writeProblem(w, http.StatusBadRequest, problemTypeAttestationInvalid, "Unsupported Identity Profile", "profile must be software_dpop or attested_incarnation", map[string]any{"error": "unsupported_profile"})
+		return
+	}
+	if profile == lease.ProfileAttestedIncarnation {
+		s2, hasS2 := s.store.(store.Stage2Store)
+		if !hasS2 {
+			writeProblem(w, http.StatusNotImplemented, problemTypeAttestationInvalid, "Attestation Unavailable", "backend does not support attested enrollment", map[string]any{"error": "attestation_unavailable"})
+			return
+		}
+		ch, chErr := s2.ConsumeEnrollmentChallenge(r.Context(), req.ChallengeID, req.WorkloadID, s.nowUTC())
+		if chErr != nil {
+			writeProblem(w, http.StatusUnauthorized, problemTypeAttestationInvalid, "Invalid Enrollment Challenge", "challenge invalid, expired, or already consumed", map[string]any{"error": "invalid_challenge"})
+			return
+		}
+		if err := lease.VerifyEnrollmentAttestation(req.PublicKey, req.AttestationSignature, ch.Nonce, req.WorkloadID, req.BootID, req.JKT, req.ExpectedEpoch); err != nil {
+			writeProblem(w, http.StatusUnauthorized, problemTypeAttestationInvalid, "Invalid Attestation Signature", "workload attestation signature verification failed", map[string]any{"error": "invalid_attestation"})
+			return
+		}
+	}
 	binding, err := lease.BindDevice(r.Context(), s.store, req.WorkloadID, req.BootID, req.JKT, req.ExpectedEpoch)
 	if err != nil {
-		writeJSON(w, http.StatusConflict, map[string]any{"error": "device binding conflict"})
+		writeProblem(w, http.StatusConflict, problemTypeStaleIncarnation, "Device Binding Conflict", "device binding conflict", map[string]any{"error": "device binding conflict"})
 		return
+	}
+	authInc := uint64(1)
+	if s.identity != nil && s.identity.AuthorityIncarnation > 0 {
+		authInc = s.identity.AuthorityIncarnation
+	}
+	binding.Profile = profile
+	binding.Incarnation = binding.Epoch
+	binding.AuthorityIncarnation = authInc
+	if s2, hasS2 := s.store.(store.Stage2Store); hasS2 {
+		enrolled, enrollErr := s2.UpsertWorkloadEnrollment(r.Context(), store.WorkloadEnrollmentRow{
+			WorkloadID:           binding.WorkloadID,
+			Profile:              profile,
+			BootID:               binding.BootID,
+			JKT:                  binding.JKT,
+			AuthorityIncarnation: authInc,
+			UpdatedAt:            s.nowUTC(),
+		}, req.ExpectedEpoch)
+		if enrollErr != nil {
+			writeProblem(w, http.StatusConflict, problemTypeStaleIncarnation, "Incarnation Conflict", "workload incarnation conflict", map[string]any{"error": "incarnation_conflict"})
+			return
+		}
+		binding.Incarnation = enrolled.Incarnation
 	}
 	token := rand.Text() + rand.Text()
 	issued := issuedDevice{Binding: binding, ExpiresAt: s.now().Add(time.Hour)}
@@ -174,6 +280,13 @@ func (s *Server) memoryAccess(r *http.Request) (memory.Access, bool) {
 	if err != nil {
 		return memory.Access{}, false
 	}
+	// What the caller writes may derive from its active tainted child scopes.
+	// They raise the write label only: reading with a child's clearance would
+	// put the child's data in the untainted parent.
+	childTaint, err := s.ifcScopes.ActivePrincipalLabels(r.Context(), p.Principal)
+	if err != nil {
+		return memory.Access{}, false
+	}
 	session := strings.TrimSpace(r.Header.Get("X-Seigo-IFC-Session"))
 	if session != "" {
 		own, err := s.ifcTracker.SessionLabels(r.Context(), ifc.SessionRef{Principal: p.Principal, SessionID: session})
@@ -186,17 +299,74 @@ func (s *Server) memoryAccess(r *http.Request) (memory.Access, bool) {
 	if s.epochs != nil {
 		epochValidator = func(_ context.Context, _ string, sessionID, branchID string, ep uint64) error {
 			if strings.TrimSpace(sessionID) == "" {
+				return epoch.ErrUnknownSession
+			}
+			return s.epochs.ValidateCall(sessionID, ep, branchID, "")
+		}
+	}
+	tenant := s.boundTenant(p)
+	if tenant == "default" {
+		tenant = "" // legacy entries carry no tenant
+	}
+	access := memory.Access{Principal: p.Principal, CanWriteTrusted: p.Role == RoleOperator, CanRollback: p.Role == RoleOperator,
+		AllowedTaint: labels.Join(ifc.MustLabelSet(ifc.LabelTrustedUser)), WriteTaint: labels.Join(childTaint), EpochValidator: epochValidator, Tenant: tenant,
+		ScopeID:           func(id string) (string, error) { return s.scopeCallerID(p, id) },
+		UnscopeID:         func(id string) string { return s.unscopeForCaller(p, id) },
+		TenantOfID:        memoryTenantOf,
+		AuthorizeRollback: func(target string) bool { return s.canActOnPrincipal(p, target) }}
+	if session != "" {
+		// v0.8 C1: cross-session memory taint. A taint_session read records
+		// the entries' labels on this session and principal in kv_state
+		// (durable), so the taint survives restarts and reaches later sessions.
+		ref := ifc.SessionRef{Principal: p.Principal, SessionID: session}
+		access.ObserveRead = func(ctx context.Context, ls ifc.LabelSet) error {
+			if ls.IsEmpty() {
 				return nil
 			}
-			err := s.epochs.ValidateCall(sessionID, ep, branchID, "")
-			if errors.Is(err, epoch.ErrUnknownSession) {
-				return nil
-			}
+			_, err := s.ifcTracker.RecordObservation(ctx, ref, "memory_read", ls)
 			return err
 		}
 	}
-	return memory.Access{Principal: p.Principal, CanWriteTrusted: p.Role == RoleOperator, CanRollback: p.Role == RoleOperator,
-		AllowedTaint: labels.Join(ifc.MustLabelSet(ifc.LabelTrustedUser)), WriteTaint: labels, EpochValidator: epochValidator}, true
+	if s.store != nil {
+		ctx := r.Context()
+		// v0.8 B2 (T12): reads are confined to live epochs. An entry written
+		// in an epoch that a checkpoint rollback superseded is excluded from
+		// /v1/memory/query and /v1/memory/retrieve even before (or without)
+		// its memory fence; unreadable epoch state excludes the entry.
+		states := map[string]*checkpointState{}
+		lookup := func(session string) (*checkpointState, error) {
+			if st, ok := states[session]; ok {
+				return st, nil
+			}
+			st, err := s.checkpoint(ctx, session)
+			if err != nil {
+				return nil, err
+			}
+			states[session] = &st
+			return &st, nil
+		}
+		access.EpochEligible = func(e memory.Entry) bool {
+			if e.SessionID == "" || e.Epoch == 0 {
+				return true
+			}
+			st, err := lookup(e.SessionID)
+			if errors.Is(err, errUnknownCheckpointSession) {
+				return true // no epoch authority ever governed this session
+			}
+			if err != nil {
+				return false
+			}
+			return !st.SupersededEpoch[e.Epoch]
+		}
+		access.Current = func(session string) (uint64, string, error) {
+			st, err := lookup(session)
+			if err != nil {
+				return 0, "", err
+			}
+			return st.ActiveEpoch, st.ActiveBranch, nil
+		}
+	}
+	return access, true
 }
 
 type notificationDelivery struct {
@@ -209,32 +379,22 @@ func (s *Server) notifyEvent(ctx context.Context, w http.ResponseWriter, id, kin
 		return
 	}
 	key := kind + ":" + id
-	raw, exists, err := s.store.GetKV(ctx, "server_notify_outbox", key)
-	var delivery notificationDelivery
-	if err == nil && exists {
-		err = json.Unmarshal(raw, &delivery)
-	} else if err == nil {
-		delivery.Event, err = s.notifyWebhook.Prepare(ctx, id, kind, kind, 15*time.Minute)
-		if err == nil {
-			err = s.store.UpdateKV(ctx, "server_notify_outbox", key, func(current []byte, exists bool) ([]byte, error) {
-				if exists {
-					if err := json.Unmarshal(current, &delivery); err != nil {
-						return nil, err
-					}
-				}
-				return json.Marshal(delivery)
-			})
-		}
-	}
+	event, err := s.notifyWebhook.Prepare(ctx, id, kind, kind, 15*time.Minute)
 	if err != nil {
 		w.Header().Set("X-Seigo-Notify-Status", "prepare_failed")
 		return
 	}
-	if err = s.deliverNotification(ctx, key, delivery); err != nil {
-		w.Header().Set("X-Seigo-Notify-Status", "delivery_unknown")
+	format := s.webhookFormat
+	if format == "" {
+		format = notify.Generic
+	}
+	// Enqueue durably into webhook_outbox without blocking the agent request path;
+	// the HA LeaderLoop drains due rows asynchronously with exponential backoff.
+	if err := notify.EnqueueOutbox(ctx, s.store, key, s.webhookURL, format, s.webhookChatID, event, s.now()); err != nil {
+		w.Header().Set("X-Seigo-Notify-Status", "prepare_failed")
 		return
 	}
-	w.Header().Set("X-Seigo-Notify-Status", "delivered")
+	w.Header().Set("X-Seigo-Notify-Status", "queued")
 }
 func (s *Server) deliverNotification(ctx context.Context, key string, delivery notificationDelivery) error {
 	if delivery.Delivered {
@@ -289,8 +449,13 @@ func (s *Server) handleWebhookCallback(w http.ResponseWriter, r *http.Request) {
 		}
 		run, err := s.store.GetRunByID(r.Context(), cb.EventID)
 		if err != nil {
-			authStatus = http.StatusNotFound
-			authErrMsg = "run not found"
+			if errors.Is(err, store.ErrNotFound) {
+				authStatus = http.StatusNotFound
+				authErrMsg = "run not found"
+			} else {
+				authStatus = http.StatusInternalServerError
+				authErrMsg = "storage error"
+			}
 			return errCallbackRejected
 		}
 		if run.Inputs["_seigo_submitter"] == cb.Approver {
@@ -322,6 +487,15 @@ func (s *Server) applyWebhookCallback(w http.ResponseWriter, r *http.Request, ca
 	}
 	run, err := s.store.GetRunByID(r.Context(), callback.EventID)
 	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": "run not found"})
+		} else {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "storage error"})
+		}
+		return
+	}
+	approver := authPrincipal{Role: RoleOperator, Principal: callback.Approver, Enforced: true}
+	if !s.canAccessRun(approver, *run) {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "run not found"})
 		return
 	}
@@ -346,7 +520,7 @@ func (s *Server) applyWebhookCallback(w http.ResponseWriter, r *http.Request, ca
 		writeJSON(w, 200, map[string]any{"denied": true, "run_id": run.ID})
 		return
 	}
-	s.approveRun(w, r, run.ID, authPrincipal{Role: RoleOperator, Principal: callback.Approver, Enforced: true}, callback.Approver)
+	s.approveRun(w, r, run.ID, approver, callback.Approver, "")
 }
 
 type gitFenceRequest struct {
@@ -453,14 +627,17 @@ type speculativeResponse struct {
 func (s *Server) forwardCachedPassthrough(w http.ResponseWriter, r *http.Request, upstream string, target config.TargetConfig, body []byte, effect config.EffectClass, mcp ...bool) {
 	forward := func(writer http.ResponseWriter) {
 		if len(mcp) > 0 && mcp[0] {
-			s.forwardRawPOST(writer, r, upstream, target, body, "")
+			s.forwardRawPOST(writer, r, upstream, target, body, "", nil)
 		} else {
 			s.forwardPassthrough(writer, r, upstream, target, body)
 		}
 	}
 	speculate.ApplyWaitHeaders(w.Header(), speculate.ClassifyWait("", protocol.EffectClass(effect), 0))
 	p, ok := s.authenticate(r)
-	session := strings.TrimSpace(r.Header.Get("X-Seigo-Session-Id"))
+	session, scopeErr := s.scopeCallerID(p, r.Header.Get("X-Seigo-Session-Id"))
+	if scopeErr != nil {
+		session = "" // not the caller's session: forward without the cache
+	}
 	epoch, err := strconv.ParseUint(r.Header.Get("X-Seigo-Epoch"), 10, 64)
 	// Caching is opt-in through a valid server-tracked checkpoint; no unscoped
 	// responses or arbitrary caller epoch claims can seed the cache.
@@ -477,7 +654,14 @@ func (s *Server) forwardCachedPassthrough(w http.ResponseWriter, r *http.Request
 		MCPHeaders               http.Header
 	}{r.Method, upstream, r.Header.Get("Content-Type"), body, target.Headers, mcpHeaders})
 	hash := sha256.Sum256(descriptor)
-	key := speculate.CacheKey{Principal: p.Principal, DescriptorHash: hex.EncodeToString(hash[:]), SessionID: session, Epoch: epoch}
+	// T13: the key covers tenant, reader scope, tool/schema version (the
+	// target's registered configuration), canonical request, the requested
+	// observation version and the epoch.
+	key := speculate.CacheKey{
+		Principal: p.Principal, DescriptorHash: hex.EncodeToString(hash[:]), SessionID: session, Epoch: epoch,
+		Tenant: s.tenantFromRequest(r), ReaderScope: p.Principal, ToolVersion: targetToolVersion(target),
+		ObservationVersion: strings.TrimSpace(r.Header.Get(speculate.HeaderObservationVersion)),
+	}
 	if raw, hit := s.speculation.Get(key); hit {
 		var cached speculativeResponse
 		if json.Unmarshal(raw, &cached) == nil {
@@ -495,7 +679,8 @@ func (s *Server) forwardCachedPassthrough(w http.ResponseWriter, r *http.Request
 	}
 	capture := &passthroughCapture{ResponseWriter: w, limit: 1 << 20}
 	forward(capture)
-	if !capture.overflow && capture.status >= 200 && capture.status < 300 {
+	// A hit replays only the body, so a response with a warning is not cached.
+	if w.Header().Get(headerMCPWarning) == "" && !capture.overflow && capture.status >= 200 && capture.status < 300 {
 		headers := make(http.Header)
 		protocol.CopyMCPHeaders(headers, w.Header())
 		raw, _ := json.Marshal(speculativeResponse{Status: capture.status, ContentType: w.Header().Get("Content-Type"), Body: capture.body.Bytes(), Headers: headers})
@@ -525,4 +710,13 @@ func (c *passthroughCapture) Write(b []byte) (int, error) {
 		_, _ = c.body.Write(b)
 	}
 	return c.ResponseWriter.Write(b)
+}
+
+// targetToolVersion is a digest of the target's registered configuration, so
+// changing a tool's registration (URL, headers, effect rules) invalidates
+// every cached observation for it (T13).
+func targetToolVersion(target config.TargetConfig) string {
+	b, _ := json.Marshal(target)
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:16])
 }

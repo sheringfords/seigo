@@ -52,6 +52,13 @@ type Config struct {
 	Guards         *GuardPolicy            `yaml:"guards,omitempty"`
 	AgentTokens    map[string]string       `yaml:"agent_tokens,omitempty"`    // principal -> bearer token
 	OperatorTokens map[string]string       `yaml:"operator_tokens,omitempty"` // principal -> bearer token
+	// PrincipalTenants binds authenticated principals (token labels or
+	// namespaced workload IDs) to tenants. Tenancy is never caller-selected.
+	PrincipalTenants map[string]string `yaml:"principal_tenants,omitempty"`
+	// GlobalOperators lists operator principals that may list, inspect and
+	// approve runs of every tenant. Other operators see only their bound
+	// tenant's runs.
+	GlobalOperators []string `yaml:"global_operators,omitempty"`
 }
 
 // StringList unmarshals either a single YAML string or a YAML sequence of strings.
@@ -112,6 +119,12 @@ type IFCConfig struct {
 	BlockedLabels  []string `yaml:"blocked_labels,omitempty" json:"blocked_labels,omitempty"`
 	OutputLabels   []string `yaml:"output_labels,omitempty" json:"output_labels,omitempty"`
 	AutoQuarantine bool     `yaml:"auto_quarantine,omitempty" json:"auto_quarantine,omitempty"`
+	// RequireEnvelope refuses (403) a request to this target that carries no
+	// verified labeled envelope (X-Seigo-IFC-Envelope).
+	RequireEnvelope bool `yaml:"require_envelope,omitempty" json:"require_envelope,omitempty"`
+	// SensitiveFields are JSON pointers into an envelope payload (recipient,
+	// URL, account) whose labels must be trusted.
+	SensitiveFields []string `yaml:"sensitive_fields,omitempty" json:"sensitive_fields,omitempty"`
 }
 
 // TargetConfig configures a downstream HTTP/REST or Streamable-HTTP MCP upstream
@@ -137,6 +150,13 @@ type TargetConfig struct {
 	// (required for effect idempotent); ToolDedupeRetention overrides it per tool.
 	DedupeRetention     string            `yaml:"dedupe_retention,omitempty"`
 	ToolDedupeRetention map[string]string `yaml:"tool_dedupe_retention,omitempty"`
+	// MCPPassthroughMethods adds exact, case-sensitive MCP method names that
+	// /mcp/<target> forwards without admission, on top of the default set
+	// (initialize, notifications/initialized, ping, tools/list,
+	// resources/list, resources/templates/list, prompts/list,
+	// logging/setLevel). Any other method other than tools/call is refused.
+	// tools/call cannot be listed.
+	MCPPassthroughMethods []string `yaml:"mcp_passthrough_methods,omitempty"`
 }
 
 // Action defines a named, operator-configured consequential operation.
@@ -212,6 +232,11 @@ type ReconcileConfig struct {
 	ExpectedETag  string            `yaml:"expected_etag,omitempty"`
 	ContentLength *int64            `yaml:"content_length,omitempty"`
 	Metadata      map[string]string `yaml:"metadata,omitempty"`
+	// Witnesses are independent probes consulted with this one. Conflicting
+	// definitive verdicts escalate to INCONCLUSIVE (CONFLICTING_EVIDENCE);
+	// CONFIRMED_ABSENT requires every probe to confirm absence. A witness
+	// cannot itself have witnesses.
+	Witnesses []ReconcileConfig `yaml:"witnesses,omitempty"`
 }
 
 // TimeoutDuration parses the reconcile probe timeout, defaulting to 10s.
@@ -294,6 +319,7 @@ func Load(path string) (*Config, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, fmt.Errorf("invalid config %s: %w", path, err)
 	}
+	cfg.RegisterBrokerEnv()
 	return &cfg, nil
 }
 
@@ -374,6 +400,14 @@ func (c *Config) Validate() error {
 		}
 		if err := validateSecretRefs("target "+name, tgt.SecretRefs); err != nil {
 			return err
+		}
+		for _, m := range tgt.MCPPassthroughMethods {
+			if m == "" || strings.TrimSpace(m) != m {
+				return fmt.Errorf("target %q: mcp_passthrough_methods entry %q must be a non-empty exact method name", name, m)
+			}
+			if strings.EqualFold(m, "tools/call") {
+				return fmt.Errorf("target %q: mcp_passthrough_methods cannot include tools/call (it is always admitted)", name)
+			}
 		}
 	}
 	return nil
@@ -459,6 +493,15 @@ func validatePolicyConfig(scope string, p *PolicyConfig) error {
 func validateReconcileConfig(actionName string, rc *ReconcileConfig) error {
 	if _, err := rc.TimeoutDuration(); err != nil {
 		return fmt.Errorf("action %q: %w", actionName, err)
+	}
+	for i := range rc.Witnesses {
+		wc := &rc.Witnesses[i]
+		if len(wc.Witnesses) > 0 {
+			return fmt.Errorf("action %q reconcile.witnesses[%d]: a witness cannot have witnesses", actionName, i)
+		}
+		if err := validateReconcileConfig(fmt.Sprintf("%s witness %d", actionName, i), wc); err != nil {
+			return err
+		}
 	}
 	for _, in := range rc.ProbeInputs {
 		if !validProbeInput.MatchString(in) {

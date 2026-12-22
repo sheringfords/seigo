@@ -250,3 +250,18 @@ func HTTPDescriptor(method, rawURL, contentType string, body []byte) (map[string
 	}
 	return d, nil
 }
+
+// RESTKeyArguments is the arguments value of a derived key for a REST
+// effect (RFC-006): {"body": <body>} when the body is profile JSON, else
+// {"body_sha256": <hex SHA-256 of the raw body>} (an empty body included).
+// Wrapping keeps a top-level "_meta" member of a REST body in the key, since
+// only MCP arguments carry transport metadata there.
+func RESTKeyArguments(body []byte) (json.RawMessage, error) {
+	if trimmed := bytes.TrimSpace(body); len(trimmed) > 0 {
+		if v, err := parseStrict(trimmed); err == nil {
+			return JCSValue(map[string]any{"body": v})
+		}
+	}
+	sum := sha256.Sum256(body)
+	return JCSValue(map[string]any{"body_sha256": hex.EncodeToString(sum[:])})
+}

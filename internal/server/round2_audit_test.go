@@ -172,6 +172,8 @@ func TestRound2RecoverSagaMemorySkipsAlreadyAppliedSagas(t *testing.T) {
 
 	status, _, _ := v07Request(t, client, ts.URL, "POST", "/v1/tx", "operator-test-token", map[string]any{"tx_id": "m4-tx"}, nil)
 	v07Status(t, status, 201)
+	status, _, _ = v07Request(t, client, ts.URL, "POST", "/v1/epochs/start", "operator-test-token", map[string]any{"session_id": "m4-session"}, nil)
+	v07Status(t, status, 201)
 	entry := memory.Entry{ID: "m4-entry", Content: "tx-scoped", Provenance: memory.TrustedUser, SessionID: "m4-session", Epoch: 1, BranchID: "main", TxID: "m4-tx", EntryKind: memory.Fact}
 	status, _, _ = v07Request(t, client, ts.URL, "POST", "/v1/memory", "operator-test-token", entry, nil)
 	v07Status(t, status, 201)

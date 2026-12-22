@@ -133,6 +133,7 @@ type ReconcileRequest struct {
 
 // New constructs an Engine.
 func New(cfg *config.Config, st store.Backend, id *proof.Identity, workDir string) *Engine {
+	cfg.RegisterBrokerEnv()
 	return &Engine{
 		Config:   cfg,
 		Store:    st,
@@ -346,7 +347,7 @@ func (e *Engine) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 		CreatedAt:       now,
 		UpdatedAt:       now,
 	}
-	run, created, err := e.Store.CreateRunIfNotExists(ctx, candidate)
+	run, created, err := e.Store.CreateRunWithEventIfNotExists(ctx, e.Identity, candidate, store.AdmittedEvent(candidate, "engine"))
 	if err != nil {
 		return nil, fmt.Errorf("create or lookup run: %w", err)
 	}
@@ -742,7 +743,7 @@ func (e *Engine) controlledRetry(
 	authEv proof.Event,
 	probeRes *reconcile.ProbeResult,
 ) (*RunResult, error) {
-	gReq := guard.RestoreFromInputs(existing.Inputs, existing.ActionName, existing.ActionName, e.ownerID)
+	gReq := guard.RestoreFromRun(existing, existing.ActionName, e.ownerID)
 	if gReq.AgentID == "" {
 		gReq.AgentID = actor
 	}
@@ -837,7 +838,7 @@ func (e *Engine) claimAndDispatch(
 
 	// C2/D1: Re-enforce persisted Airlock, Epoch, Lease, and Fencing guards before dispatch
 	// (covers direct dispatch, approval dispatch, and absent-retry dispatch uniformly).
-	gReq := guard.RestoreFromInputs(run.Inputs, run.ActionName, run.ActionName, e.ownerID)
+	gReq := guard.RestoreFromRun(run, run.ActionName, e.ownerID)
 	if gReq.AgentID == "" {
 		gReq.AgentID = actor
 	}
@@ -1455,7 +1456,8 @@ func runShellCommand(parentCtx context.Context, workDir, command string, extraEn
 	if workDir != "" {
 		cmd.Dir = workDir
 	}
-	cmd.Env = append(os.Environ(), extraEnv...)
+	// T11: never hand broker-held or control-plane secrets to a shell.
+	cmd.Env = config.ChildEnviron(extraEnv...)
 	// Put child in its own process group so timeouts terminate subshells cleanly.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 

@@ -194,6 +194,24 @@ func (f *FaultyBackend) CreateRunIfNotExists(ctx context.Context, r store.RunRec
 	return call2(f, "CreateRunIfNotExists", r.ID, func() (store.RunRecord, bool, error) { return f.inner.CreateRunIfNotExists(ctx, r) })
 }
 
+func (f *FaultyBackend) CreateRunWithEventIfNotExists(ctx context.Context, id *proof.Identity, r store.RunRecord, ev proof.Event) (store.RunRecord, bool, error) {
+	return call2(f, "CreateRunWithEventIfNotExists", r.ID, func() (store.RunRecord, bool, error) {
+		return f.inner.CreateRunWithEventIfNotExists(ctx, id, r, ev)
+	})
+}
+
+func (f *FaultyBackend) ClaimResourceFrontier(ctx context.Context, tenant, resource string, epoch uint64, runID, now string) (store.ResourceFrontier, error) {
+	return call1(f, "ClaimResourceFrontier", tenant+"/"+resource, func() (store.ResourceFrontier, error) {
+		return f.inner.ClaimResourceFrontier(ctx, tenant, resource, epoch, runID, now)
+	})
+}
+
+func (f *FaultyBackend) GetResourceFrontier(ctx context.Context, tenant, resource string) (store.ResourceFrontier, bool, error) {
+	return call2(f, "GetResourceFrontier", tenant+"/"+resource, func() (store.ResourceFrontier, bool, error) {
+		return f.inner.GetResourceFrontier(ctx, tenant, resource)
+	})
+}
+
 func (f *FaultyBackend) ClaimTransition(ctx context.Context, runID, fromState, toState string, dispatchPID int, errorSummary, updatedAt string) (bool, error) {
 	return call1(f, "ClaimTransition", runID, func() (bool, error) {
 		return f.inner.ClaimTransition(ctx, runID, fromState, toState, dispatchPID, errorSummary, updatedAt)

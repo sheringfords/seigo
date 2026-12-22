@@ -503,6 +503,9 @@ func TestSignoffB1_NonToolsCallHTTPMCPBlockedByIFC(t *testing.T) {
 			"ext_mcp": {
 				BaseURL: upstream.URL,
 				IFC:     &config.IFCConfig{SinkClass: "external_http"},
+				// Opted in so the IFC sink guard, not the method allowlist,
+				// is what refuses resources/read here.
+				MCPPassthroughMethods: []string{"resources/read"},
 			},
 		},
 	}
