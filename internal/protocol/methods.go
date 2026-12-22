@@ -1,6 +1,7 @@
 package protocol
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -78,21 +79,59 @@ var envelopeMembers = map[string]string{
 	"jsonrpc": "jsonrpc", "id": "id", "method": "method", "params": "params", "result": "result", "error": "error",
 }
 
+// classifiedMembers returns the members of the JSON object raw. It fails when
+// one of names (keyed by fold) is repeated or not spelled exactly.
+func classifiedMembers(raw []byte, names map[string]string) (map[string]json.RawMessage, error) {
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrAmbiguousEnvelope, err)
+	}
+	if obj == nil {
+		return nil, fmt.Errorf("%w: not an object", ErrAmbiguousEnvelope)
+	}
+	// raw is a valid object: read its keys again, in order.
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	_, _ = dec.Token()
+	seen := map[string]bool{}
+	for dec.More() {
+		tok, err := dec.Token()
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrAmbiguousEnvelope, err)
+		}
+		k, _ := tok.(string)
+		if want, ok := names[FoldKey(k)]; ok {
+			if k != want {
+				return nil, fmt.Errorf("%w: member %q must be spelled %q", ErrAmbiguousEnvelope, k, want)
+			}
+			if seen[k] {
+				return nil, fmt.Errorf("%w: member %q is repeated", ErrAmbiguousEnvelope, k)
+			}
+			seen[k] = true
+		}
+		var skip json.RawMessage
+		if err := dec.Decode(&skip); err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrAmbiguousEnvelope, err)
+		}
+	}
+	return obj, nil
+}
+
 // CheckExactEnvelopeMembers rejects a JSON-RPC message whose top-level
 // member names, or whose params.name / params.arguments, match a classified
 // member only case-insensitively (for example "Method" or "paramſ"). Go's
 // decoder would read such a member; an exact-matching downstream server
 // would not, so Seigo and the server would disagree about the message. For
 // the same reason it rejects a message that is both a request (method) and a
-// response (result or error).
+// response (result or error), and one that repeats a classified member or
+// result.isError.
 func CheckExactEnvelopeMembers(raw []byte) error {
-	var top map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &top); err != nil {
-		return fmt.Errorf("%w: %v", ErrAmbiguousEnvelope, err)
+	top, err := classifiedMembers(raw, envelopeMembers)
+	if err != nil {
+		return err
 	}
-	for k := range top {
-		if want, ok := envelopeMembers[FoldKey(k)]; ok && k != want {
-			return fmt.Errorf("%w: member %q must be spelled %q", ErrAmbiguousEnvelope, k, want)
+	if res := bytes.TrimSpace(top["result"]); len(res) > 0 && res[0] == '{' {
+		if _, err := classifiedMembers(res, map[string]string{FoldKey("isError"): "isError"}); err != nil {
+			return err
 		}
 	}
 	if _, isRequest := top["method"]; isRequest {

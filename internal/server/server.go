@@ -1836,9 +1836,15 @@ func (s *Server) dispatchRESTClaimed(
 	isSuccess := statusCode >= 200 && statusCode < 300
 	mcpErrReason := ""
 	if isSuccess && isMCP {
+		reason := "unparsable MCP upstream response (marking UNCERTAIN)"
 		errMsg, unparsable := detectMCPError(resp.Header.Get("Content-Type"), respBody)
+		if envErr := checkMCPResponse(resp.Header.Get("Content-Type"), respBody); envErr != nil {
+			// Another parser could read another outcome: neither success
+			// nor failure is proven.
+			unparsable, reason = true, "ambiguous MCP upstream response (marking UNCERTAIN): "+envErr.Error()
+			w.Header().Set(headerMCPWarning, "ambiguous upstream response; outcome not trusted")
+		}
 		if unparsable {
-			reason := "unparsable MCP upstream response (marking UNCERTAIN)"
 			if mErr := s.markProxyUncertain(finCtx, &run, reason); errors.Is(mErr, store.ErrLeaseLost) {
 				writeJSON(w, http.StatusConflict, map[string]any{"error": "dispatch_lease_lost", "run_id": run.ID})
 				return
@@ -1886,6 +1892,9 @@ func (s *Server) dispatchRESTClaimed(
 		w.Header().Set("X-Seigo-Run-Id", run.ID)
 		w.Header().Set("X-Seigo-State", run.State)
 		copyUpstreamHeaders(w.Header(), resp.Header, isMCP, injected)
+		if isMCP && errors.Is(checkMCPResponse(resp.Header.Get("Content-Type"), respBody), protocol.ErrAmbiguousEnvelope) {
+			w.Header().Set(headerMCPWarning, "ambiguous upstream response")
+		}
 		w.WriteHeader(statusCode)
 		_, _ = w.Write(respBody)
 		return

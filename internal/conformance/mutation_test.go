@@ -592,6 +592,27 @@ var mutants = []mutant{
 		pkg:  "./internal/server", run: "^TestStoredRunWithoutPathFailsClosed$",
 	},
 	{
+		name: "ambiguous MCP response reported as success", invariant: "I2 (MCP outcome)",
+		file: "internal/server/server.go",
+		old:  "respBody); envErr != nil {",
+		new:  "respBody); false && envErr != nil {",
+		pkg:  "./internal/server", run: "^TestAmbiguousMCPOutcomeIsUncertain$",
+	},
+	{
+		name: "ambiguous MCP response cached", invariant: "I2 (MCP response correlation)",
+		file: "internal/server/wiring.go",
+		old:  "if w.Header().Get(headerMCPWarning) == \"\" && !capture",
+		new:  "if !capture",
+		pkg:  "./internal/server", run: "^TestAmbiguousReadIsNotCached$",
+	},
+	{
+		name: "ambiguous stdio server request remembered", invariant: "I2 (MCP response correlation)",
+		file: "internal/proxy/proxy.go",
+		old:  "key != \"\" && protocol.CheckExactEnvelopeMembers(line) == nil {",
+		new:  "key != \"\" {",
+		pkg:  "./internal/proxy", run: "^TestStdioAmbiguousDownstreamMessages$",
+	},
+	{
 		name: "message with method and result accepted", invariant: "I2 (MCP response correlation)",
 		file: "internal/protocol/methods.go",
 		old:  "if _, both := top[k]; both {",
@@ -629,8 +650,8 @@ var mutants = []mutant{
 	{
 		name: "server requests recorded from a partly unreadable response", invariant: "I2 (MCP response correlation)",
 		file: "internal/server/mcp_server_requests.go",
-		old:  "\tif !ok {\n\t\treturn nil, errors.New(\"the response",
-		new:  "\tif false && !ok {\n\t\treturn nil, errors.New(\"the response",
+		old:  "\tif !ok {\n\t\treturn nil, errNotJSONRPC",
+		new:  "\tif false && !ok {\n\t\treturn nil, errNotJSONRPC",
 		pkg:  "./internal/server", run: "^TestUnreadableResponseRecordsNoServerRequest$",
 	},
 }

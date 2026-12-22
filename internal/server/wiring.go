@@ -679,7 +679,8 @@ func (s *Server) forwardCachedPassthrough(w http.ResponseWriter, r *http.Request
 	}
 	capture := &passthroughCapture{ResponseWriter: w, limit: 1 << 20}
 	forward(capture)
-	if !capture.overflow && capture.status >= 200 && capture.status < 300 {
+	// A hit replays only the body, so a response with a warning is not cached.
+	if w.Header().Get(headerMCPWarning) == "" && !capture.overflow && capture.status >= 200 && capture.status < 300 {
 		headers := make(http.Header)
 		protocol.CopyMCPHeaders(headers, w.Header())
 		raw, _ := json.Marshal(speculativeResponse{Status: capture.status, ContentType: w.Header().Get("Content-Type"), Body: capture.body.Bytes(), Headers: headers})
