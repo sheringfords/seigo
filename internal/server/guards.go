@@ -16,6 +16,7 @@ import (
 	"github.com/sheringfords/seigo/internal/guard"
 	"github.com/sheringfords/seigo/internal/lease"
 	"github.com/sheringfords/seigo/internal/policy"
+	"github.com/sheringfords/seigo/internal/store"
 )
 
 type guardContext struct {
@@ -87,9 +88,20 @@ func (s *Server) buildGuardRequest(r *http.Request, principal authPrincipal, act
 	if err != nil {
 		return guard.Request{}, fmt.Errorf("%w: X-Seigo-Session-Id: %v", guard.ErrInvalidGuardInput, err)
 	}
+	// Lineage stays inside a tenant: a quarantine follows it.
+	parentRunID := strings.TrimSpace(r.Header.Get("X-Seigo-Parent-Run-Id"))
+	if parentRunID != "" && principal.Enforced && s.store != nil {
+		parent, err := s.store.GetRunByID(r.Context(), parentRunID)
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			return guard.Request{}, fmt.Errorf("X-Seigo-Parent-Run-Id: %w", err)
+		}
+		if err == nil && !s.canAccessRun(principal, *parent) {
+			return guard.Request{}, fmt.Errorf("%w: X-Seigo-Parent-Run-Id: the run belongs to another tenant", guard.ErrInvalidGuardInput)
+		}
+	}
 	req := guard.Request{
 		AgentID:         agentID,
-		ParentRunID:     strings.TrimSpace(r.Header.Get("X-Seigo-Parent-Run-Id")),
+		ParentRunID:     parentRunID,
 		TxID:            txID,
 		SessionID:       sessionID,
 		BranchID:        strings.TrimSpace(r.Header.Get("X-Seigo-Branch-Id")),
@@ -493,7 +505,7 @@ func (s *Server) handleEpochRollback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.speculation.InvalidateEpoch(session, st.Epoch-1)
-	if err := s.memory.RollbackEpoch(r.Context(), pending.SessionID, pending.BranchID, pending.FromEpoch); err != nil {
+	if err := s.memory.RollbackEpoch(r.Context(), memoryTenantOf(pending.SessionID), pending.SessionID, pending.BranchID, pending.FromEpoch); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "checkpoint rolled back; memory recovery pending"})
 		return
 	}

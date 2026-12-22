@@ -279,7 +279,7 @@ func (s *Server) ifcSinkGuard(
 			pol.BlockedLabels = append(pol.BlockedLabels, ifc.Label(strings.TrimSpace(raw)))
 		}
 		if target.IFC.AutoQuarantine && storedRunID == "" {
-			quarantiner = s.airlock
+			quarantiner = tenantQuarantiner{s, r.Context(), principal}
 		}
 	}
 

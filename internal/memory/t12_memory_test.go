@@ -201,7 +201,7 @@ func TestT12_RetrievalIsolationAndOriginOccupancy(t *testing.T) {
 	}
 
 	// Quarantining sources removes every summary derived from them.
-	if err := mem.RollbackEpoch(ctx, "s", "main", 2); err != nil {
+	if err := mem.RollbackEpoch(ctx, "acme", "s", "main", 2); err != nil {
 		t.Fatal(err)
 	}
 	q3 := q
@@ -251,7 +251,7 @@ func TestT12_RollbackPreservesReceiptsQuarantinesHypotheses(t *testing.T) {
 	if _, err := mem.Write(ctx, h); err != nil {
 		t.Fatal(err)
 	}
-	if err := mem.RollbackEpoch(ctx, "session", "main", 1); err != nil {
+	if err := mem.RollbackEpoch(ctx, "", "session", "main", 1); err != nil {
 		t.Fatal(err)
 	}
 	all, err := mem.allEntries(ctx, "principal-a")

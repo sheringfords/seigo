@@ -149,6 +149,10 @@ func (s *Server) recordToolsList(ctx context.Context, targetName string, request
 	}
 	var reply *protocol.MCPMessage
 	for i := range msgs {
+		// The client's parser must read the list exactly as this one does.
+		if err := msgs[i].CheckUnambiguous(); err != nil {
+			return bad(err.Error())
+		}
 		if msgs[i].Method != "" || protocol.MCPIDKey(msgs[i].ID) != protocol.MCPIDKey(req.ID) {
 			continue
 		}
@@ -170,6 +174,9 @@ func (s *Server) recordToolsList(ctx context.Context, targetName string, request
 	if err := json.Unmarshal(reply.Result, &result); err != nil || result.Tools == nil {
 		return bad("no tools array")
 	}
+	if err := protocol.CheckExactKeys(reply.Result, "tools", "nextCursor"); err != nil {
+		return bad(err.Error())
+	}
 	complete := req.Params.Cursor == nil && (result.NextCursor == nil || *result.NextCursor == "")
 	defs := map[string]string{}
 	for _, raw := range result.Tools {
@@ -182,6 +189,9 @@ func (s *Server) recordToolsList(ctx context.Context, targetName string, request
 		}
 		if _, dup := defs[t.Name]; dup {
 			return bad("tool " + strconv.Quote(t.Name) + " is defined twice")
+		}
+		if err := protocol.CheckExactKeys(raw, "name"); err != nil {
+			return bad(err.Error())
 		}
 		defs[t.Name] = digest("td1:", v)
 	}

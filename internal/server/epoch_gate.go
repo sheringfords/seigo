@@ -179,7 +179,10 @@ func (s *Server) registerRunIntent(ctx context.Context, run store.RunRecord) err
 }
 
 // epochGate refuses a run whose admitting epoch was superseded or
-// abandoned, and admits its intent to egress otherwise.
+// abandoned, claims its resource frontier, and only then admits its intent
+// to egress, which consumes the epoch approval: a refused or failed frontier
+// claim leaves the approval usable. A run that is refused after its claim has
+// advanced the frontier only to its own epoch.
 func (s *Server) epochGate(ctx context.Context, run store.RunRecord) *gateError {
 	session, ep := run.Inputs["_guard_session_id"], runEpoch(run)
 	if session == "" || ep == 0 {
@@ -201,6 +204,9 @@ func (s *Server) epochGate(ctx context.Context, run store.RunRecord) *gateError 
 	}
 	if st.SupersededEpoch[ep] || st.RolledBack[run.Inputs["_seigo_epoch_branch"]] {
 		return abandoned("was rolled back")
+	}
+	if g := s.frontierGate(ctx, run); g != nil {
+		return g
 	}
 	switch err := s.abandon.AdmitEgress(ctx, session, run.ID); {
 	case err == nil:
@@ -252,7 +258,7 @@ func (s *Server) frontierGate(ctx context.Context, run store.RunRecord) *gateErr
 
 // preDispatchGate is the last check before a claimed run's bytes leave the
 // gateway: semantic snapshot, IFC clearance, epoch abandonment, resource
-// frontier.
+// frontier, epoch approval.
 func (s *Server) preDispatchGate(ctx context.Context, run store.RunRecord) *gateError {
 	if err := s.checkSnapshot(ctx, run); err != nil {
 		if d, ok := asDrift(err); ok {
@@ -265,10 +271,7 @@ func (s *Server) preDispatchGate(ctx context.Context, run store.RunRecord) *gate
 	if g := s.ifcClearanceGate(ctx, run, "dispatch-gate"); g != nil {
 		return g
 	}
-	if g := s.epochGate(ctx, run); g != nil {
-		return g
-	}
-	return s.frontierGate(ctx, run)
+	return s.epochGate(ctx, run) // claims the frontier
 }
 
 // failCancelledIntents fails every not-yet-dispatched run whose intent the

@@ -42,6 +42,10 @@ type Access struct {
 	// UnscopeID is its inverse for responses. Nil means one shared namespace.
 	ScopeID   func(id string) (string, error)
 	UnscopeID func(id string) string
+	// TenantOfID returns the tenant a stored session or transaction ID belongs
+	// to ("" for the default tenant); a rollback touches only that tenant's
+	// entries. Nil means the caller's own tenant.
+	TenantOfID func(id string) string
 	// AuthorizeRollback reports whether the caller may roll back entries of
 	// the named principal. It is not consulted for an empty principal, whose
 	// rollback is confined by ScopeID. Nil allows any principal.
@@ -204,7 +208,7 @@ func (m *Store) Handler(authFn AuthFunc) http.Handler {
 				memoryError(w, ErrInvalidEntry)
 				return
 			}
-			out, err := m.Query(r.Context(), QueryOptions{access.Principal, allowed, maxResults, true})
+			out, err := m.Query(r.Context(), QueryOptions{Tenant: access.Tenant, Principal: access.Principal, AllowedTaint: allowed, MaxResults: maxResults, ExcludeQuarantined: true})
 			if err != nil {
 				memoryError(w, err)
 				return
@@ -325,15 +329,19 @@ func (m *Store) Handler(authFn AuthFunc) http.Handler {
 			if !access.scope(w, &req.SessionID, &req.TxID) {
 				return
 			}
+			tenant := access.Tenant
+			if access.TenantOfID != nil {
+				tenant = access.TenantOfID(req.SessionID + req.TxID) // exactly one is set, or the request is refused below
+			}
 			var err error
 			if req.TxID != "" {
 				if req.SessionID != "" || req.BranchID != "" || req.FromEpoch != 0 {
 					memoryError(w, ErrInvalidEntry)
 					return
 				}
-				err = m.rollbackTx(r.Context(), req.Principal, req.TxID)
+				err = m.rollbackTx(r.Context(), tenant, req.Principal, req.TxID)
 			} else {
-				err = m.rollbackEpoch(r.Context(), req.Principal, req.SessionID, req.BranchID, req.FromEpoch)
+				err = m.rollbackEpoch(r.Context(), tenant, req.Principal, req.SessionID, req.BranchID, req.FromEpoch)
 			}
 			if err != nil {
 				memoryError(w, err)

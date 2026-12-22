@@ -54,6 +54,9 @@ type MemoryFenceRow struct {
 	FromEpoch uint64
 	TxID      string
 	CreatedAt string
+	// TenantID (migration v9) is the tenant the fence covers; "*" covers
+	// every tenant and is used only for fences written before v9.
+	TenantID string
 }
 
 // ProvenanceRow represents a single node in the Airlock provenance DAG.
@@ -116,8 +119,10 @@ type RelationalStore interface {
 	// Memory tables (memory_entries, memory_fences)
 	InsertMemoryEntry(ctx context.Context, row MemoryEntryRow, perPrincipalCap, perPartitionCap, maxPartitions int) (uint64, error)
 	QueryMemoryEntries(ctx context.Context, principal string, includeQuarantined bool) ([]MemoryEntryRow, error)
-	AddMemoryEpochFence(ctx context.Context, principal, sessionID, branchID string, fromEpoch uint64, nowUTC string) error
-	AddMemoryTxFence(ctx context.Context, principal, txID string, nowUTC string) error
+	// Rollback fences cover, and quarantine, entries of one tenant only (""
+	// is the default tenant), whatever IDs other tenants use.
+	AddMemoryEpochFence(ctx context.Context, tenant, principal, sessionID, branchID string, fromEpoch uint64, nowUTC string) error
+	AddMemoryTxFence(ctx context.Context, tenant, principal, txID string, nowUTC string) error
 	QuarantineMemoryEntries(ctx context.Context, principal string, ids []string) error
 	PruneExpiredMemory(ctx context.Context, nowUTC string) (int64, error)
 	ImportLegacyMemory(ctx context.Context, entries []MemoryEntryRow, fences []MemoryFenceRow) error

@@ -206,6 +206,10 @@ CREATE INDEX IF NOT EXISTS idx_events_run_seq ON events(run_id, seq ASC);
 			version: 8,
 			stmts:   V8SQLiteMigrationsSQL(),
 		},
+		{
+			version: 9,
+			stmts:   V9SQLiteMigrationsSQL(),
+		},
 	}
 	for _, m := range migrations {
 		var exists int

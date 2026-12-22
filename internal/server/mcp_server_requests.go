@@ -78,7 +78,7 @@ func (s *Server) observeServerRequests(ctx context.Context, w http.ResponseWrite
 	msgs, _ := protocol.MCPMessages(contentType, body)
 	var ids []string
 	for _, m := range msgs {
-		if m.IsServerRequest() {
+		if m.IsServerRequest() && m.CheckUnambiguous() == nil {
 			ids = append(ids, protocol.MCPIDKey(m.ID))
 		}
 	}

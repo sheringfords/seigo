@@ -3,6 +3,7 @@ package protocol
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"strings"
 )
 
@@ -12,11 +13,41 @@ type MCPMessage struct {
 	Method string          `json:"method"`
 	Result json.RawMessage `json:"result"`
 	Error  json.RawMessage `json:"error"`
+	// Raw is the message as received.
+	Raw json.RawMessage `json:"-"`
 }
 
 // IsServerRequest reports whether a message sent by an MCP server asks the
 // client for a reply (sampling, roots, elicitation).
 func (m MCPMessage) IsServerRequest() bool { return m.Method != "" && MCPIDKey(m.ID) != "" }
+
+// CheckUnambiguous rejects a message another parser could read differently:
+// invalid UTF-8, a repeated key or keys that differ only in case anywhere in
+// it, or a JSON-RPC member not spelled exactly.
+func (m MCPMessage) CheckUnambiguous() error {
+	if _, err := parseStrict(m.Raw); err != nil {
+		return err
+	}
+	return CheckExactEnvelopeMembers(m.Raw)
+}
+
+// CheckExactKeys rejects a JSON object with a key that matches one of names
+// only case-insensitively. Go's decoder would read it as that member; an
+// exact-matching parser would not.
+func CheckExactKeys(raw json.RawMessage, names ...string) error {
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		return fmt.Errorf("%w: %v", ErrAmbiguousEnvelope, err)
+	}
+	for k := range obj {
+		for _, want := range names {
+			if k != want && FoldKey(k) == FoldKey(want) {
+				return fmt.Errorf("%w: member %q must be spelled %q", ErrAmbiguousEnvelope, k, want)
+			}
+		}
+	}
+	return nil
+}
 
 // MCPIDKey returns a comparable form of a JSON-RPC id: two spellings of one
 // JSON value give one key. It is "" for a missing or null id.
@@ -57,6 +88,7 @@ func MCPMessages(contentType string, body []byte) (msgs []MCPMessage, ok bool) {
 				ok = false
 				continue
 			}
+			m.Raw = it
 			msgs = append(msgs, m)
 		}
 	}

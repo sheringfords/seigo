@@ -371,6 +371,14 @@ func (c *Coordinator) AddStep(txID string, step Step) error {
 	c.mu.Lock()
 	resolver := c.effectOf
 	c.mu.Unlock()
+	// Only what a caller declares about a step is taken from it. Execution
+	// state (run, commit order, attempts, repair, outcome) is the
+	// coordinator's own and starts empty.
+	step = Step{
+		ID: step.ID, Action: step.Action, DependsOn: step.DependsOn,
+		CompensateAction: step.CompensateAction, CompensateInputs: step.CompensateInputs,
+		Effect: step.Effect, Policy: step.Policy,
+	}
 	callerEffect := strings.ToLower(strings.TrimSpace(step.Effect))
 	if resolver != nil {
 		configuredEffect := strings.ToLower(strings.TrimSpace(resolver(step.Action)))

@@ -100,7 +100,7 @@ func (s *Server) recoverMemoryRollbacks(ctx context.Context) error {
 			}
 			continue
 		}
-		if err = s.memory.RollbackEpoch(ctx, pending.SessionID, pending.BranchID, pending.FromEpoch); err != nil {
+		if err = s.memory.RollbackEpoch(ctx, memoryTenantOf(pending.SessionID), pending.SessionID, pending.BranchID, pending.FromEpoch); err != nil {
 			return err
 		}
 		if err = s.store.UpdateKV(ctx, "server_memory_rollbacks", key, func(_ []byte, _ bool) ([]byte, error) { return nil, nil }); err != nil {
@@ -131,7 +131,7 @@ func (s *Server) recoverSagaMemory(ctx context.Context) error {
 		}
 		switch saga.State {
 		case tx.StateCompensating, tx.StateCompensated, tx.StateCompensationUncertain, tx.StateAborted:
-			if err = s.memory.RollbackTx(ctx, saga.TxID); err != nil {
+			if err = s.memory.RollbackTx(ctx, memoryTenantOf(saga.TxID), saga.TxID); err != nil {
 				return err
 			}
 			if err = s.store.UpdateKV(ctx, "server_saga_memory_rollbacks", saga.TxID, func(_ []byte, _ bool) ([]byte, error) {

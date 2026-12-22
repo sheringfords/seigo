@@ -80,7 +80,9 @@
   revocation are scoped the same way: the session and saga IDs a caller
   sends are resolved inside its own tenant. A global operator names another
   tenant's session or saga as `tenant/<tenant>/<id>`; anyone else gets
-  `403` or `404`. Leases, concurrency keys and git fencing remain global to
+  `403` or `404`. A quarantine stops at the tenant boundary, `*` needs a
+  global operator, and `X-Seigo-Parent-Run-Id` may not name another tenant's
+  run (`400`). Leases, concurrency keys and git fencing remain global to
   operators.
 - **Approvals use signed one-shot tokens.** `POST /v1/runs/{id}/approval-token`
   returns an Ed25519-signed token bound to the run, its input hash, the
@@ -105,7 +107,9 @@
   `semantic_snapshot_drift` event, and nothing is sent. A refused approval
   does not consume its token. Runs stored before v0.8 carry no snapshot and
   are not checked. A `tools/list` response (JSON or SSE) reaches the client
-  only after its definitions are stored; one Seigo cannot read is `502`.
+  only after its definitions are stored; one that Seigo cannot read, or that
+  another parser could read differently (repeated or case-variant keys), is
+  `502`.
 - **Rollback abandons the active epoch (T12).** Runs admitted with
   `X-Seigo-Session-Id` record `_seigo_epoch`/`_seigo_epoch_branch` and
   register an intent. `POST /v1/epochs/rollback` now abandons the session's
@@ -123,6 +127,7 @@
   reader, epoch, origin and derivation filtering).
   - `/v1/memory/query` and `/v1/memory/retrieve` exclude entries written in
     an epoch that a rollback superseded.
+  - `/v1/memory/query` returns only entries of the caller's bound tenant.
   - Memory writes are stamped with the caller's bound tenant; asserting
     another tenant is refused with `403`.
 - A gateway refusal raised while dispatching an approved run is now returned
@@ -190,6 +195,14 @@
 - **Migration v8** (SQLite and PostgreSQL) adds `runs.semantic_snapshot`
   (empty for existing rows) and the `resource_frontiers` table, keyed by
   (tenant_id, resource_key).
+
+- **Migration v9** (SQLite and PostgreSQL) adds `tenant_id` to
+  `memory_entries` (copied from the entry metadata) and `memory_fences`. A
+  memory rollback touches only its own tenant's rows. Fences written before
+  v9 keep covering every tenant.
+- The run's `input_hash` now also covers the IFC context it was admitted
+  under, so a stored run whose context was removed or altered is refused with
+  `409`.
 
 - Migration v7 adds `meta_json` to memory entries and fixes the run
   tenant/principal round trip on both SQLite and PostgreSQL.
@@ -276,8 +289,9 @@
   Merkle roots and trace validation.
 - **Independent-review fixes.** An independent review of the Phase C head
   found cross-tenant rollback, dispatch under stale IFC clearance and nine
-  smaller defects. All are fixed with regression tests, and 18 more mutants
-  cover them (63 overlay mutants in total). See evidence §2.10, including the
+  smaller defects. A second review narrowed the rest to eight. All are fixed
+  with regression tests, and 28 more mutants cover them (73 overlay mutants
+  in total). See evidence §2.10, including the
   tool snapshot freshness contract.
 
 ### Documented scope limits for 1.0

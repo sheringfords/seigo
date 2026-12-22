@@ -8,7 +8,7 @@ package server
 // approved) for one request must never dispatch different bytes. Before any
 // dispatch from stored inputs (approval, controlled retry) the admitted
 // descriptor is recomputed from the stored target, method, path, query and
-// body and compared with run.InputHash, which was fixed at admission and is
+// body, and the stored IFC admission context, and compared with run.InputHash, which was fixed at admission and is
 // carried in the signed pending/approval events. A mismatch fails closed.
 //
 // Scope: this detects corruption of the fields that define the effect. It
@@ -17,9 +17,12 @@ package server
 // control for that, and is verified on export, not on every dispatch.
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/url"
 	"strings"
 
@@ -33,6 +36,28 @@ import (
 const problemTypeStoredRequestCorrupt = "https://seigo.dev/problems/stored-request-corrupt"
 
 var errStoredRequestCorrupt = errors.New("stored request does not match its admitted descriptor (storage corruption suspected); refusing to dispatch")
+
+// admittedInputHash is the input hash of an admitted request: the descriptor
+// of its effect and, when the run stores one, the digest of the IFC context
+// it was admitted under. Removing or altering the stored context therefore
+// changes the hash. A run stored before contexts existed has none, and its
+// hash covers the descriptor alone.
+func admittedInputHash(descriptor, inputs map[string]string) (string, error) {
+	in := maps.Clone(descriptor)
+	if ifcCtx, ok := inputs[inputIFCContext]; ok {
+		sum := sha256.Sum256([]byte(ifcCtx))
+		in["ifc_context_sha256"] = hex.EncodeToString(sum[:])
+	}
+	return proof.HashInputs(in)
+}
+
+// sameAdmittedRequest reports whether run was admitted for the effect that
+// descriptor names. The IFC context may differ: a retry of one operation can
+// come from another session, and the stored context stays in force.
+func sameAdmittedRequest(run store.RunRecord, descriptor map[string]string) bool {
+	h, err := admittedInputHash(descriptor, run.Inputs)
+	return err == nil && h == run.InputHash
+}
 
 // storedDescriptorHash recomputes the admission descriptor hash from a run's
 // stored inputs, mirroring the REST and MCP admission paths.
@@ -61,7 +86,7 @@ func storedDescriptorHash(target config.TargetConfig, run store.RunRecord) (stri
 				canonArgs = string(jcs)
 			}
 		}
-		h, err := proof.HashInputs(map[string]string{"target": targetName, "tool": rpc.Params.Name, "arguments": canonArgs})
+		h, err := admittedInputHash(map[string]string{"target": targetName, "tool": rpc.Params.Name, "arguments": canonArgs}, in)
 		return h, true, err
 	}
 	path, ok := in["_http_path"]
@@ -81,7 +106,7 @@ func storedDescriptorHash(target config.TargetConfig, run store.RunRecord) (stri
 		opPath += "?" + canonQuery
 	}
 	canonBody, _ := identity.CanonicalArgsJSON([]byte(in["_http_body"]))
-	h, err := proof.HashInputs(map[string]string{"target": targetName, "method": in["_http_method"], "path": opPath, "body": string(canonBody)})
+	h, err := admittedInputHash(map[string]string{"target": targetName, "method": in["_http_method"], "path": opPath, "body": string(canonBody)}, in)
 	return h, true, err
 }
 
