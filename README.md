@@ -5,7 +5,7 @@
 [![License](https://img.shields.io/badge/License-Apache--2.0%20OR%20MIT-blue.svg)](LICENSE-APACHE)
 [![Release](https://img.shields.io/github/v/release/sheringfords/seigo?label=release)](https://github.com/sheringfords/seigo/releases/tag/v0.7.0)
 [![Protocol](https://img.shields.io/badge/Protocol-Wire%20Protocol%20v1-6366f1)](docs/rfcs/RFC-006-seigo-effect-wire-protocol.md)
-[![TLA+ TLC Verified](https://img.shields.io/badge/TLA%2B%20TLC-2.6M%20states%20%E2%9C%93-10b981)](spec/SeigoKernel.tla)
+[![TLA+ TLC (recorded run)](https://img.shields.io/badge/TLA%2B%20TLC-recorded%20run%3A%20kernel%202.6M%20%2B%20multi--agent%202.1M%20states-10b981)](docs/conformance/evidence-v1.0.md#1-model-evidence)
 
 **Seigo makes it safe to let autonomous agents actually mutate the real world (payments, databases, Git/deploys, APIs) across crashes, retries, VM forks, and multi-machine swarms.**
 
@@ -54,7 +54,7 @@ SEIGO_AGENT_TOKEN=agent-secret SEIGO_OPERATOR_TOKEN=op-secret \
 
 - **REST Effect Proxy:** `/proxy/<target>/*` (enforces policy, IFC, fencing, leases, semantic Git intent, zero-secret injection, and CAS durability).
 - **Streamable-HTTP MCP Proxy:** `/mcp/<target>` (preserves `Mcp-Session-Id`, `MCP-Protocol-Version`, `Last-Event-ID`, with epoch-scoped `read_only` speculative caching and `X-Seigo-Wait-Class` scheduling hints).
-- **Zero-Trust Mesh & Control Plane API:** mTLS SPIFFE/DNS workload identity, DPoP device-bound tokens (`/v1/devices/bind`), signed approval webhooks (`/v1/webhooks/callback`), leader-elected recovery sweeps, verifiable rollback-safe agent memory (`/v1/memory/*`), semantic Git intent leases (`/v1/gitfence/*`), plus `/v1/runs`, `/v1/runs/{id}/approve`, `/v1/runs/{id}/probe`, `/v1/runs/{id}/receipt`, `/v1/tx/*`, `/v1/quarantine`, `/v1/leases`, `/v1/ifc/sessions`, `/v1/events` (SSE).
+- **Zero-Trust Mesh & Control Plane API:** mTLS SPIFFE/DNS workload identity, DPoP device-bound tokens (`/v1/devices/bind`), signed approval webhooks (`/v1/webhooks/callback`), leader-elected recovery sweeps, verifiable rollback-safe agent memory (`/v1/memory/*`), semantic Git intent leases (`/v1/gitfence/*`), plus `/v1/runs`, `/v1/runs/{id}/approve`, `/v1/runs/{id}/probe`, `/v1/runs/{id}/receipt`, `/v1/tx/*`, `/v1/quarantine`, `/v1/leases`, `/v1/ifc/sessions`, `/v1/ifc/scopes`, `/v1/events` (SSE).
 - **Read-Only Inspector:** `seigo-inspect` serves a loopback-only, token-authenticated dashboard for runs, sagas, receipts, and live SSE events without exposing credentials to the browser.
 - **Distributed Backend:** Pass `--dsn postgres://...` (or `SEIGO_DSN`) to use PostgreSQL (`pgx/v5`) instead of local SQLite WAL.
 
@@ -104,19 +104,20 @@ go vet ./... && go test -race -count=1 ./...
 
 ## Formal Spec & Protocol RFCs
 
-Seigo's kernel state machine is formally specified in TLA+ ([spec/SeigoKernel.tla](spec/SeigoKernel.tla)) and model-checked with TLC (**2,636,340 distinct states**, **0 errors**, **0 invariant violations**). Every protocol pillar is documented in dependency order:
+Seigo's kernel state machine is formally specified in TLA+ ([spec/SeigoKernel.tla](spec/SeigoKernel.tla)), with a companion multi-agent module ([spec/SeigoMultiAgent.tla](spec/SeigoMultiAgent.tla)). One TLC 2.19 run is recorded in [evidence §1](docs/conformance/evidence-v1.0.md#1-model-evidence): **2,636,340** distinct states for the kernel and **2,113,164** for the multi-agent module, no error, with spec digests, the bounded constants, negative controls that TLC rejects, and runtime traces of the real server checked against both specs. These are bounded model checks for the stated constants, not proofs. [`scripts/check_tlc.sh`](scripts/check_tlc.sh) reproduces the run; `.github/workflows/tlc.yml` runs it in CI. Every protocol pillar is documented in dependency order:
 
 | Document | Pillar | Status & Implementation |
 | :--- | :--- | :--- |
-| [spec/SeigoKernel.tla](spec/SeigoKernel.tla) | Formal TLA+ Kernel Spec | TLC-verified (2,636,340 states, 0 errors) |
+| [spec/SeigoKernel.tla](spec/SeigoKernel.tla) | Formal TLA+ Kernel Spec | TLC, recorded run (2,636,340 states, no error; bounded) |
+| [spec/SeigoMultiAgent.tla](spec/SeigoMultiAgent.tla) | Multi-agent anomaly invariants | TLC, recorded run (2,113,164 states, no error; bounded); real DST traces validated against it |
 | [RFC-001](docs/rfcs/RFC-001-formal-state-machine.md) | Formal State Machine & CAS Transitions | Implemented (`v0.6.0`) — `internal/store/statemachine.go`, `internal/tx/statemachine.go` |
 | [RFC-002](docs/rfcs/RFC-002-fencing-and-effect-taxonomy.md) | Effect Taxonomy (`read_only`, `idempotent`, `compensatable`, `pivot`) & Quiescence | Implemented (`v0.6.0`) — `internal/config/effect.go`, `internal/guard/`, `internal/tx/saga.go` |
 | [RFC-003](docs/rfcs/RFC-003-capabilities-and-zero-secret-broker.md) | Zero-Secret Credential Broker & Attenuated Workload-Bound Capabilities | Implemented (`v0.6.0`) — `internal/broker/`, `internal/lease/` |
-| [RFC-004](docs/rfcs/RFC-004-ifc-and-airlock-taint-tracking.md) | Information Flow Control (IFC) & Airlock Taint Containment | Implemented (`v0.6.0`) — `internal/ifc/`, `internal/airlock/` |
+| [RFC-004](docs/rfcs/RFC-004-ifc-and-airlock-taint-tracking.md) | Information Flow Control (IFC) & Airlock Taint Containment | Implemented (`v0.6.0`) — `internal/ifc/`, `internal/airlock/`. v0.8: signed labeled envelopes at the HTTP sink guard, disposable child scopes with shape-bounded exit (`/v1/ifc/scopes`), durable memory read taint |
 | [RFC-005](docs/rfcs/RFC-005-deterministic-simulation-testing.md) | Deterministic Simulation Testing (DST) of the Real Kernel | Implemented (`v0.6.0`) — `internal/dst/`, `internal/sim/dst_harness.go` (`--dst`) |
 | [RFC-006](docs/rfcs/RFC-006-seigo-effect-wire-protocol.md) | Seigo Effect Wire Protocol v1, Receipts & `seigo connect` | Implemented (`v0.6.0`) — `internal/protocol/`, `cmd/seigo/protocol_cmd.go` |
 | [RFC-007](docs/rfcs/RFC-007-zero-trust-mesh.md) | Multi-Machine Zero-Trust Mesh (mTLS, DPoP, Webhooks, Leader) | Implemented (`v0.7.0`) — `internal/server/mtls.go`, `internal/lease/dpop.go`, `internal/notify/`, `internal/store/leader.go` |
-| [RFC-008](docs/rfcs/RFC-008-verifiable-agent-memory.md) | Verifiable, Rollback-Safe Agent Memory | Implemented (`v0.7.0`) — `internal/memory/` (`/v1/memory/*`) |
+| [RFC-008](docs/rfcs/RFC-008-verifiable-agent-memory.md) | Verifiable, Rollback-Safe Agent Memory | Implemented (`v0.7.0`) — `internal/memory/` (`/v1/memory/*`). Epoch/origin retrieval isolation is served at `/v1/memory/retrieve` and abandoned epochs are excluded on every read path (v0.8); see [evidence §2.6](docs/conformance/evidence-v1.0.md). |
 | [RFC-009](docs/rfcs/RFC-009-inference-aware-speculation.md) | Inference-Aware Execution & Safe Speculation | Implemented (`v0.7.0`) — `internal/speculate/` (`X-Seigo-Wait-Class`) |
 | [RFC-010](docs/rfcs/RFC-010-transactional-multi-agent-git.md) | Transactional Multi-Agent Git & Deploy/Object Probes | Implemented (`v0.7.0`) — `internal/gitfence/`, `internal/reconcile/git.go`, `internal/reconcile/deploy.go` |
 | [RFC-011](docs/rfcs/RFC-011-conformance-and-inspector.md) | Cross-Language Wire Conformance & Read-Only Inspector | Implemented (`v0.7.0`) — `protocol/vectors/v1/`, `sdk/python/`, `sdk/ts/`, `cmd/seigo-inspect/` |
@@ -130,6 +131,14 @@ Native zero-dependency SDKs and `seigo.conformance.v1` cross-language vector sui
 Seigo is honest about what a gateway kernel can and cannot prove:
 
 - **Trust boundary:** `seigo serve` (and its SQLite/PostgreSQL store + Ed25519 signing key) is the trust anchor. If an agent holds direct target credentials or shell access to the Seigo host, it can bypass the boundary. Keep raw target secrets exclusively in `seigo serve`'s `secret_refs`.
+- **Tenancy comes from authentication, never from a header:** map principals (token labels or namespaced workload IDs) to tenants with `principal_tenants:` in `seigo.yaml`. `X-Seigo-Tenant-Id` is only checked: a value that differs from the bound tenant is refused with `403` (`tenant-mismatch`). Without authentication configured, every request is in the `default` tenant. Operators see and act on runs, epochs, sagas, quarantines and memory rollbacks of their own tenant only (leases, concurrency keys and git fencing are not tenant-scoped); list cross-tenant administrators under `global_operators:`.
+- **Shell actions are not sandboxed:** executing configured shell actions from HTTP (`/v1/runs/{id}/approve`, `/v1/runs/{id}/probe`) is disabled unless `seigo serve --allow-shell-actions` is passed, and the server prints a loud warning when it is. A shell action runs as the server's OS user and can read anything that user can, including file-provider secrets: it provides **no credential isolation**.
+- **Downstream MCP servers are untrusted:** `seigo proxy` treats every tool the operator has not classified as effectful. A downstream `readOnlyHint` annotation is honoured only with `--trust-tool-annotations`.
+- **Only known MCP methods pass:** besides admitted `tools/call`, the proxies forward only `initialize`, `notifications/initialized`, `ping`, `tools/list`, `resources/list`, `resources/templates/list`, `prompts/list` and `logging/setLevel` (exact, case-sensitive). `resources/read`, `prompts/get` and anything else must be opted in with `mcp_passthrough_methods:` on the target or `seigo proxy --passthrough-methods`. A client's answer to a server-initiated request is forwarded only if Seigo saw the request, and only once.
+- **Approvals are one-shot:** every approval consumes an Ed25519-signed token bound to the run, its input hash, the authority incarnation and the approver (`POST /v1/runs/{id}/approval-token`, then `approve` with `approval_token`; or `approve` alone, which mints and consumes one).
+- **Epoch abandonment covers session-bound runs only:** runs admitted with `X-Seigo-Session-Id` record `_seigo_epoch` and are abandoned on rollback; the stdio proxy registers no intents, and the semantic snapshot learns tool definitions only from `tools/list` seen through `/mcp/<target>`, so a silent change at the target is not detected until the next list. See [evidence §2.6, §2.8 and §2.10](docs/conformance/evidence-v1.0.md).
+- **IFC sees the proxy boundary only:** labels follow data through Seigo (requests, responses, memory, recorded observations, child scopes). Taint inside a model, and a harness that calls a sink without naming the session or child scope it acts for, are outside what Seigo can check. See [evidence §2.6 and §2.9](docs/conformance/evidence-v1.0.md).
+- **Merkle epoch roots are offline and unanchored:** they detect tampering, omission and gaps in what a verifier holds; a truncated tail is detected only against a head the verifier pins out of band (`seigo verify --merkle-head`).
 - **External state vs. receipts:** Ed25519 Execution Receipt Bundles cryptographically prove the integrity and provenance of every event Seigo observed; they do not cryptographically prove external-world state without an authoritative reconciliation probe.
 - **Non-idempotent retries:** When a non-idempotent target enters `UNCERTAIN`, Seigo refuses automatic absence-based retry until the delivery quiescence window (`timeout + 5s`) elapses, or escalates `pivot` operations to human reconciliation (`seigo reconcile`).
 - **Release binaries:** `darwin-amd64` is runtime-tested on macOS; `darwin-arm64`, `linux-amd64`, and `linux-arm64` are cross-compiled with `CGO_ENABLED=0` and verified via `SHA256SUMS`.
@@ -148,10 +157,11 @@ seigo reconcile --auto <run-id>
 seigo proof <run-id> [--format terminal|markdown|json] [--state <dir>]
 seigo receipt verify <receipt.json> --trusted-key <pub.pem> [--require-terminal]
 seigo verify <proof.json>
-seigo serve [--listen 127.0.0.1:7700] [--state <dir>] [--dsn postgres://...] [--webhook <url>]
+seigo serve [--listen 127.0.0.1:7700] [--state <dir>] [--dsn postgres://...] [--webhook <url>] [--allow-shell-actions]
 seigo connect --harness <claude|codex|cursor|mcp|http> --server <url> --target <name>
 seigo connect --stdio --server <url> --target <name>
-seigo proxy [--scope <name>] [--state <dir>] [--trust-tool-annotations] -- <downstream-mcp-cmd> [args...]
+seigo proxy [--scope <name>] [--state <dir>] [--trust-tool-annotations] [--passthrough-methods m1,m2] -- <downstream-mcp-cmd> [args...]
+seigo policy test [--json] [--allow-blind-spots] <policy.yaml> <fixtures.json>
 seigo wrap <claude|codex|cursor|generic> [--scope <name>] -- <mcp-cmd> [args...]
 seigo tx <begin|step|commit-step|compensate|status|list> [args...]
 seigo quarantine <agent-or-run-id> [--tx <tx-id>] [--reason "..."] [--state <dir>]

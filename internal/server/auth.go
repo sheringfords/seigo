@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/sheringfords/seigo/internal/broker"
 	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/policy"
 	"github.com/sheringfords/seigo/internal/proof"
@@ -36,6 +37,15 @@ type AuthConfig struct {
 	MTLSOperators  map[string]bool   // namespaced workload IDs explicitly granted operator role
 	AgentTokens    map[string]string // token -> principal label
 	OperatorTokens map[string]string // token -> principal label
+	// PrincipalTenants binds an authenticated principal (token label or
+	// namespaced mTLS/DPoP workload ID) to its tenant. The tenant is never
+	// taken from the request: an X-Seigo-Tenant-Id header that disagrees with
+	// the bound tenant is refused. Unlisted principals are bound to "default".
+	PrincipalTenants map[string]string
+	// GlobalOperators lists operator principals allowed to see and act on
+	// runs of every tenant. Every other operator is scoped to its bound
+	// tenant.
+	GlobalOperators map[string]bool
 }
 
 func (a AuthConfig) Enabled() bool {
@@ -55,7 +65,33 @@ func (s *Server) authenticate(r *http.Request) (authPrincipal, bool) {
 	return s.authenticateIdentity(r)
 }
 
+// reservedPrincipal is the quarantine wildcard. A principal of that name could
+// not be told apart from "every principal", so it never authenticates.
+const reservedPrincipal = "*"
+
+// Validate rejects a configuration that names the reserved principal.
+func (a AuthConfig) Validate() error {
+	reserved := a.GlobalOperators[reservedPrincipal] || a.MTLSOperators[reservedPrincipal]
+	for _, tokens := range []map[string]string{a.AgentTokens, a.OperatorTokens} {
+		for _, name := range tokens {
+			reserved = reserved || strings.TrimSpace(name) == reservedPrincipal
+		}
+	}
+	if _, ok := a.PrincipalTenants[reservedPrincipal]; ok || reserved {
+		return fmt.Errorf("the principal name %q is reserved", reservedPrincipal)
+	}
+	return nil
+}
+
 func (s *Server) authenticateIdentity(r *http.Request) (authPrincipal, bool) {
+	p, ok := s.identify(r)
+	if strings.TrimSpace(p.Principal) == reservedPrincipal {
+		return authPrincipal{}, false
+	}
+	return p, ok
+}
+
+func (s *Server) identify(r *http.Request) (authPrincipal, bool) {
 	var mesh *MeshIdentity
 	if r.TLS != nil && len(r.TLS.PeerCertificates) > 0 {
 		id, err := MTLSIdentity(r, MTLSOptions{AllowCNOnly: s.allowCNOnly})
@@ -155,6 +191,11 @@ func resolveSafeUpstreamURL(baseRaw, remainderPath, rawQuery string) (fullURL st
 	}
 	if strings.Contains(remainderPath, "{{") || strings.Contains(remainderPath, "}}") {
 		return "", "", "", errors.New("caller path may not contain template delimiters")
+	}
+	// T11: reject encodings a target could resolve differently (backslash,
+	// double encoding, "..;", lookalike separators) before any admission.
+	if err := broker.AmbiguousPath(remainderPath); err != nil {
+		return "", "", "", fmt.Errorf("ambiguous path rejected: %w", err)
 	}
 	// Clean the relative path and ensure no leading ".." escapes the base path.
 	cleaned := path.Clean("/" + remainderPath)

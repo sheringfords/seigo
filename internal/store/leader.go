@@ -22,13 +22,15 @@ const leaderNamespace = "mesh_leaders"
 // Leadership is a fencing token. Downstream writes must reject older Epochs;
 // cancellation alone cannot stop an in-flight external effect after a partition.
 type Leadership struct {
-	Owner     string    `json:"owner"`
-	Epoch     uint64    `json:"epoch"`
-	ExpiresAt time.Time `json:"expires_at"`
+	Owner                string    `json:"owner"`
+	Epoch                uint64    `json:"epoch"`
+	ExpiresAt            time.Time `json:"expires_at"`
+	AuthorityIncarnation uint64    `json:"authority_incarnation,omitempty"`
 }
 
-// Leader uses a durable TTL row for every backend. PostgreSQL additionally pins
-// a session advisory lock, never returning a locked connection to the pool.
+// Leader uses a PgBouncer-safe relational leader_leases table with atomic SQL
+// CAS acquire/renew/release on both PostgreSQL and SQLite (falling back to
+// transactional KV only for mock/fault-injection backends).
 // Create a distinct instance per contender. Do not copy a Leader.
 type Leader struct {
 	backend       Backend
@@ -63,18 +65,15 @@ func (l *Leader) TryAcquire(ctx context.Context) (token Leadership, acquired boo
 	if l.held.Owner != "" {
 		return Leadership{}, false, errors.New("leader already held; use Renew")
 	}
-	if pg, ok := l.backend.(*PostgresStore); ok {
-		pooled, acquireErr := pg.pool.Acquire(ctx)
-		if acquireErr != nil {
-			return Leadership{}, false, acquireErr
-		}
-		l.conn = pooled.Hijack()
-		var locked bool
-		err = l.conn.QueryRow(ctx, `SELECT pg_try_advisory_lock($1)`, l.advisoryKey).Scan(&locked)
-		if err != nil || !locked {
-			l.dropConnection()
+	if rel, ok := l.backend.(RelationalStore); ok {
+		localDeadline := time.Now().Add(l.ttl)
+		token, acquired, err = rel.AcquireLeaderLease(ctx, l.name, l.owner, l.ttl, l.now().UTC())
+		if err != nil || !acquired {
 			return Leadership{}, false, err
 		}
+		l.held = token
+		l.localDeadline = localDeadline
+		return token, true, nil
 	}
 	localDeadline := time.Now().Add(l.ttl)
 	err = l.backend.UpdateKV(ctx, leaderNamespace, l.name, func(current []byte, exists bool) ([]byte, error) {
@@ -94,11 +93,14 @@ func (l *Leader) TryAcquire(ctx context.Context) (token Leadership, acquired boo
 		if old.Epoch == ^uint64(0) {
 			return nil, errors.New("leadership epoch exhausted")
 		}
-		token = Leadership{l.owner, old.Epoch + 1, now.Add(l.ttl)}
+		inc := old.AuthorityIncarnation
+		if inc == 0 {
+			inc = 1
+		}
+		token = Leadership{Owner: l.owner, Epoch: old.Epoch + 1, ExpiresAt: now.Add(l.ttl), AuthorityIncarnation: inc}
 		return json.Marshal(token)
 	})
 	if err != nil {
-		l.dropConnection()
 		if errors.Is(err, ErrLeadershipLost) {
 			return Leadership{}, false, nil
 		}
@@ -124,6 +126,21 @@ func (l *Leader) Renew(ctx context.Context) (Leadership, error) {
 	defer l.mu.Unlock()
 	if l.held.Owner == "" {
 		return Leadership{}, ErrLeadershipLost
+	}
+	if rel, ok := l.backend.(RelationalStore); ok {
+		localDeadline := time.Now().Add(l.ttl)
+		next, renewed, err := rel.RenewLeaderLease(ctx, l.name, l.owner, l.held.Epoch, l.ttl, l.now().UTC())
+		if err != nil {
+			l.held = Leadership{}
+			return Leadership{}, err
+		}
+		if !renewed {
+			l.held = Leadership{}
+			return Leadership{}, ErrLeadershipLost
+		}
+		l.held = next
+		l.localDeadline = localDeadline
+		return next, nil
 	}
 	var next Leadership
 	localDeadline := time.Now().Add(l.ttl)
@@ -163,6 +180,9 @@ func (l *Leader) Release(ctx context.Context) error {
 	}
 	held := l.held
 	l.held = Leadership{}
+	if rel, ok := l.backend.(RelationalStore); ok {
+		return rel.ReleaseLeaderLease(ctx, l.name, l.owner, held.Epoch, l.now().UTC())
+	}
 	return l.backend.UpdateKV(ctx, leaderNamespace, l.name, func(raw []byte, exists bool) ([]byte, error) {
 		var current Leadership
 		if !exists || json.Unmarshal(raw, &current) != nil {

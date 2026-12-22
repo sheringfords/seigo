@@ -1,0 +1,31 @@
+# syntax=docker/dockerfile:1
+
+FROM golang:1.26-alpine AS builder
+WORKDIR /src
+
+COPY go.mod go.sum ./
+RUN go mod download
+
+COPY . .
+ARG VERSION=0.8.0-dev
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o /out/seigo ./cmd/seigo \
+ && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/seigo-inspect ./cmd/seigo-inspect
+
+FROM alpine:3.21
+RUN apk add --no-cache ca-certificates wget \
+ && adduser -D -u 10001 seigo \
+ && mkdir -p /var/lib/seigo \
+ && chown -R seigo:seigo /var/lib/seigo
+
+COPY --from=builder /out/seigo /usr/local/bin/seigo
+COPY --from=builder /out/seigo-inspect /usr/local/bin/seigo-inspect
+
+USER seigo
+WORKDIR /var/lib/seigo
+EXPOSE 7700 7701
+
+HEALTHCHECK --interval=15s --timeout=3s --start-period=5s --retries=3 \
+  CMD wget -qO- http://127.0.0.1:7700/healthz >/dev/null || exit 1
+
+ENTRYPOINT ["/usr/local/bin/seigo"]
+CMD ["serve", "--listen", "0.0.0.0:7700", "--state", "/var/lib/seigo"]

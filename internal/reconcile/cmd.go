@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"os/exec"
 	"strings"
 	"syscall"
@@ -61,7 +60,8 @@ func (d *CmdDriver) Probe(ctx context.Context, req ProbeRequest) ProbeResult {
 		"SEIGO_RUN_ID=" + req.RunID,
 		"SEIGO_IDEMPOTENCY_KEY=" + req.IdempotencyKey,
 	}
-	cmd.Env = append(os.Environ(), append(rendered.Env, metaEnv...)...)
+	// T11: probes never inherit broker-held or control-plane secrets.
+	cmd.Env = config.ChildEnviron(append(rendered.Env, metaEnv...)...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
 	var outBuf bytes.Buffer

@@ -22,11 +22,15 @@ func (s *Server) lockCheckpoint(w http.ResponseWriter, r *http.Request, session 
 }
 
 type checkpointState struct {
-	ActiveEpoch  uint64          `json:"active_epoch"`
-	ActiveBranch string          `json:"active_branch"`
-	MaxEpoch     uint64          `json:"max_epoch"`
-	RolledBack   map[string]bool `json:"rolled_back_br"`
+	ActiveEpoch     uint64          `json:"active_epoch"`
+	ActiveBranch    string          `json:"active_branch"`
+	MaxEpoch        uint64          `json:"max_epoch"`
+	SupersededEpoch map[uint64]bool `json:"superseded_epoch"`
+	RolledBack      map[string]bool `json:"rolled_back_br"`
 }
+
+// errUnknownCheckpointSession: the session was never started.
+var errUnknownCheckpointSession = errors.New("unknown checkpoint session")
 
 func (s *Server) checkpoint(ctx context.Context, session string) (checkpointState, error) {
 	raw, exists, err := s.store.GetKV(ctx, "checkpoint_epochs", session)
@@ -34,7 +38,7 @@ func (s *Server) checkpoint(ctx context.Context, session string) (checkpointStat
 		return checkpointState{}, err
 	}
 	if !exists {
-		return checkpointState{}, errors.New("unknown checkpoint session")
+		return checkpointState{}, errUnknownCheckpointSession
 	}
 	var st checkpointState
 	err = json.Unmarshal(raw, &st)
@@ -42,9 +46,10 @@ func (s *Server) checkpoint(ctx context.Context, session string) (checkpointStat
 }
 
 type memoryRollback struct {
-	SessionID string `json:"session_id"`
-	BranchID  string `json:"branch_id"`
-	FromEpoch uint64 `json:"from_epoch"`
+	SessionID   string `json:"session_id"`
+	BranchID    string `json:"branch_id"`
+	FromEpoch   uint64 `json:"from_epoch"`
+	TargetEpoch uint64 `json:"target_epoch,omitempty"`
 }
 
 func (s *Server) prepareMemoryRollback(ctx context.Context, session string, to uint64) (string, memoryRollback, error) {
@@ -55,7 +60,7 @@ func (s *Server) prepareMemoryRollback(ctx context.Context, session string, to u
 	if to == 0 || to > old.MaxEpoch || to == ^uint64(0) {
 		return "", memoryRollback{}, errors.New("invalid rollback epoch")
 	}
-	pending := memoryRollback{session, old.ActiveBranch, to + 1}
+	pending := memoryRollback{SessionID: session, BranchID: old.ActiveBranch, FromEpoch: to + 1, TargetEpoch: to}
 	key := session + ":" + old.ActiveBranch + ":" + newRunID()
 	err = s.store.UpdateKV(ctx, "server_memory_rollbacks", key, func(_ []byte, _ bool) ([]byte, error) { return json.Marshal(pending) })
 	return key, pending, err
@@ -84,7 +89,18 @@ func (s *Server) recoverMemoryRollbacks(ctx context.Context) error {
 		if !st.RolledBack[pending.BranchID] {
 			continue
 		}
-		if err = s.memory.RollbackEpoch(ctx, pending.SessionID, pending.BranchID, pending.FromEpoch); err != nil {
+		// Verify that pending.FromEpoch was actually superseded by the rollback.
+		// If a crash occurred between prepareMemoryRollback and a failed
+		// RollbackAndFork, and a later rollback rewound to a higher target_epoch,
+		// pending.FromEpoch will NOT be in SupersededEpoch; clear the stale record
+		// rather than over-fencing valid epochs.
+		if pending.TargetEpoch > 0 && st.SupersededEpoch != nil && !st.SupersededEpoch[pending.FromEpoch] {
+			if err = s.store.UpdateKV(ctx, "server_memory_rollbacks", key, func(_ []byte, _ bool) ([]byte, error) { return nil, nil }); err != nil {
+				return err
+			}
+			continue
+		}
+		if err = s.memory.RollbackEpoch(ctx, memoryTenantOf(pending.SessionID), pending.SessionID, pending.BranchID, pending.FromEpoch); err != nil {
 			return err
 		}
 		if err = s.store.UpdateKV(ctx, "server_memory_rollbacks", key, func(_ []byte, _ bool) ([]byte, error) { return nil, nil }); err != nil {
@@ -115,7 +131,7 @@ func (s *Server) recoverSagaMemory(ctx context.Context) error {
 		}
 		switch saga.State {
 		case tx.StateCompensating, tx.StateCompensated, tx.StateCompensationUncertain, tx.StateAborted:
-			if err = s.memory.RollbackTx(ctx, saga.TxID); err != nil {
+			if err = s.memory.RollbackTx(ctx, memoryTenantOf(saga.TxID), saga.TxID); err != nil {
 				return err
 			}
 			if err = s.store.UpdateKV(ctx, "server_saga_memory_rollbacks", saga.TxID, func(_ []byte, _ bool) ([]byte, error) {
@@ -135,12 +151,18 @@ func (s *Server) Sweep(ctx context.Context, leadership store.Leadership) error {
 	if leadership.Owner == "" || leadership.Epoch == 0 || !leadership.ExpiresAt.After(s.now()) {
 		return store.ErrLeadershipLost
 	}
-	sweepCtx, cancel := context.WithDeadline(ctx, leadership.ExpiresAt)
+	// The deadline is the leadership's remaining duration on the server's own
+	// clock; a wall-clock deadline from an injected-clock expiry aborted
+	// recovery immediately (found by the T15 heal phase).
+	sweepCtx, cancel := context.WithTimeout(ctx, leadership.ExpiresAt.Sub(s.now()))
 	defer cancel()
 	if err := s.recoverMemoryRollbacks(sweepCtx); err != nil {
 		return err
 	}
 	if err := s.recoverSagaMemory(sweepCtx); err != nil {
+		return err
+	}
+	if err := s.recoverEpochAbandonments(sweepCtx); err != nil {
 		return err
 	}
 	runs, err := s.store.ListRuns(sweepCtx, int(^uint(0)>>1))
@@ -188,6 +210,10 @@ func (s *Server) Sweep(ctx context.Context, leadership store.Leadership) error {
 			// Recovery goes through exactly the same authorization and transition path.
 			s.applyWebhookCallback(discardResponse{header: make(http.Header)}, req, callback)
 		}
+		// Drain the durable relational webhook_outbox asynchronously with bounded
+		// concurrency, exponential backoff, max retries, and TTL pruning.
+		_, _ = notify.DrainOutbox(sweepCtx, s.store, s.notifyWebhook, notify.DefaultOutboxConcurrency, s.now())
+		// Drain any legacy KV outbox entries created before v0.8.
 		outbox, err := s.store.ListKV(sweepCtx, "server_notify_outbox")
 		if err != nil {
 			return err

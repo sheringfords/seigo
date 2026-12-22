@@ -17,11 +17,24 @@ import subprocess
 import tempfile
 
 
+_FOLD = {ord(c): c.lower() for c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ"}
+_FOLD.update({0x212A: "k", 0x017F: "s"})
+
+
+def fold_key(key):
+    """seigo.profile.v1 key fold: ASCII case, KELVIN SIGN to k, LONG S to s."""
+    return key.translate(_FOLD)
+
+
 def _pairs(items):
     result = {}
+    folded = {}
     for key, value in items:
         if key in result:
             raise ValueError("duplicate member")
+        if fold_key(key) in folded:
+            raise ValueError("members differ only in case")
+        folded[fold_key(key)] = key
         result[key] = value
     return result
 

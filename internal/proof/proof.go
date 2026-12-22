@@ -29,6 +29,10 @@ const (
 
 // Event types recorded in a Run's hash-linked, Ed25519-signed log.
 const (
+	// EventAdmitted is the first signed event of every admitted run. It is
+	// committed in the same transaction as the run row (evidence before
+	// effect) and binds the descriptor hash, tenant and principal.
+	EventAdmitted                = "admitted"
 	EventAuthorized              = "authorized"
 	EventApprovalRequested       = "approval_requested"
 	EventApproved                = "approved"
@@ -47,12 +51,14 @@ const (
 	EventEffectRetryAuthorized = "effect_retry_authorized"
 )
 
-// Identity holds a local Ed25519 signing keypair.
+// Identity holds a local Ed25519 signing keypair and optional monotonic
+// authority_incarnation fencing counter for rotated control-plane authorities.
 type Identity struct {
-	PrivateKey ed25519.PrivateKey
-	PublicKey  ed25519.PublicKey
-	KeyID      string
-	PublicPEM  string
+	PrivateKey           ed25519.PrivateKey
+	PublicKey            ed25519.PublicKey
+	KeyID                string
+	PublicPEM            string
+	AuthorityIncarnation uint64
 }
 
 // Event is a single hash-linked, Ed25519-signed record in a Run's proof log.
@@ -67,8 +73,9 @@ type Event struct {
 	Actor             string         `json:"actor,omitempty"`
 	Summary           string         `json:"summary"`
 	Details           map[string]any `json:"details,omitempty"`
-	KeyID             string         `json:"key_id"`
-	PreviousEventHash string         `json:"previous_event_hash"`
+	KeyID                string         `json:"key_id"`
+	AuthorityIncarnation uint64         `json:"authority_incarnation,omitempty"`
+	PreviousEventHash    string         `json:"previous_event_hash"`
 	EventHash         string         `json:"event_hash"`
 	Signature         string         `json:"signature"`
 }
@@ -106,8 +113,9 @@ type Bundle struct {
 	SchemaVersion string        `json:"schema_version"`
 	GeneratedAt   string        `json:"generated_at"`
 	Run           RunSummary    `json:"run"`
-	KeyID         string        `json:"key_id"`
-	PublicKeyPEM  string        `json:"public_key_pem"`
+	KeyID                string        `json:"key_id"`
+	AuthorityIncarnation uint64        `json:"authority_incarnation,omitempty"`
+	PublicKeyPEM         string        `json:"public_key_pem"`
 	RootHash      string        `json:"root_hash"`
 	Claims        ClaimBoundary `json:"claims"`
 	Events        []Event       `json:"events"`
@@ -507,10 +515,14 @@ func EventDigest(ev Event) ([]byte, error) {
 	return sum[:], nil
 }
 
-// SignEvent populates SchemaVersion, KeyID, EventHash, and Ed25519 Signature over the raw SHA-256 digest.
+// SignEvent populates SchemaVersion, KeyID, optional AuthorityIncarnation,
+// EventHash, and Ed25519 Signature over the raw SHA-256 digest.
 func (id *Identity) SignEvent(ev Event) (Event, error) {
 	ev.SchemaVersion = EventSchemaVersion
 	ev.KeyID = id.KeyID
+	if id.AuthorityIncarnation > 0 && ev.AuthorityIncarnation == 0 {
+		ev.AuthorityIncarnation = id.AuthorityIncarnation
+	}
 	digest, err := EventDigest(ev)
 	if err != nil {
 		return Event{}, fmt.Errorf("compute event digest: %w", err)
@@ -604,6 +616,35 @@ func VerifyBundle(b Bundle) (*VerifyResult, error) {
 		RunID:          b.Run.RunID,
 		ActionName:     b.Run.ActionName,
 	}, nil
+}
+
+// KeyRing holds multiple versioned Ed25519 public keys indexed by canonical
+// kid ("ed25519:<16-hex>") plus an optional minimum authority_incarnation fence.
+// Historical receipts signed by rotated keys verify cleanly when their kid is
+// in the ring, while receipts from stale authority incarnations fail closed.
+type KeyRing struct {
+	Keys                    map[string]ed25519.PublicKey
+	MinAuthorityIncarnation uint64
+}
+
+// ErrStaleAuthorityIncarnation is returned when a receipt or event carries an
+// authority_incarnation below the verifier's minimum incarnation fence.
+var ErrStaleAuthorityIncarnation = errors.New("stale authority incarnation")
+
+// VerifyBundleWithKeyRing verifies a Proof Bundle against a multi-key KeyRing
+// and enforces MinAuthorityIncarnation when set.
+func VerifyBundleWithKeyRing(b Bundle, ring KeyRing) (*VerifyResult, error) {
+	if ring.MinAuthorityIncarnation > 0 {
+		if b.AuthorityIncarnation < ring.MinAuthorityIncarnation {
+			return nil, fmt.Errorf("%w: bundle incarnation %d < min %d", ErrStaleAuthorityIncarnation, b.AuthorityIncarnation, ring.MinAuthorityIncarnation)
+		}
+		for _, ev := range b.Events {
+			if ev.AuthorityIncarnation < ring.MinAuthorityIncarnation {
+				return nil, fmt.Errorf("%w: event #%d incarnation %d < min %d", ErrStaleAuthorityIncarnation, ev.Seq, ev.AuthorityIncarnation, ring.MinAuthorityIncarnation)
+			}
+		}
+	}
+	return VerifyBundleWithKeys(b, ring.Keys)
 }
 
 // VerifyBundleWithKeys verifies a Proof Bundle strictly against caller-supplied

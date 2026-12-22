@@ -50,8 +50,15 @@ type Options struct {
 	Identity      *proof.Identity
 	// TrustToolAnnotations lets the downstream server's tools/list
 	// annotations.readOnlyHint classify tools the operator has not
-	// configured. Off by default: unconfigured tools are effectful.
+	// configured. Off by default: the downstream server is not trusted to
+	// decide its own effect class, so unconfigured tools are effectful.
 	TrustToolAnnotations bool
+	// PassthroughMethods adds exact, case-sensitive MCP method names that
+	// are forwarded without admission, on top of
+	// protocol.DefaultMCPPassthroughMethods (and the scope target's
+	// mcp_passthrough_methods, when the config has a target named Scope).
+	// Any other method except tools/call is refused with -32601.
+	PassthroughMethods []string
 }
 
 // Proxy is a transparent stdio JSON-RPC 2.0 MCP proxy that intercepts mutating
@@ -73,6 +80,7 @@ type Proxy struct {
 	explicitRO  map[string]bool
 	explicitMut map[string]bool
 	trustHints  bool
+	methods     protocol.MCPMethodAllowlist
 
 	metaMu       sync.RWMutex
 	toolReadOnly map[string]bool // populated from downstream tools/list annotations.readOnlyHint
@@ -109,6 +117,16 @@ func New(opts Options) (*Proxy, error) {
 			mut[s] = true
 		}
 	}
+	extra := append([]string(nil), opts.PassthroughMethods...)
+	if opts.Config != nil {
+		if tgt, ok := opts.Config.Targets[scope]; ok {
+			extra = append(extra, tgt.MCPPassthroughMethods...)
+		}
+	}
+	methods, err := protocol.NewMCPMethodAllowlist(extra)
+	if err != nil {
+		return nil, err
+	}
 	baseGuard := opts.Guard
 	if strings.TrimSpace(baseGuard.AgentID) == "" {
 		baseGuard.AgentID = "mcp-proxy:" + scope
@@ -128,6 +146,7 @@ func New(opts Options) (*Proxy, error) {
 		explicitRO:   ro,
 		explicitMut:  mut,
 		trustHints:   opts.TrustToolAnnotations,
+		methods:      methods,
 		toolReadOnly: make(map[string]bool),
 		activeRuns:   make(map[string]struct{}),
 	}, nil
@@ -141,6 +160,10 @@ func New(opts Options) (*Proxy, error) {
 //  4. ONLY with TrustToolAnnotations: downstream tools/list
 //     annotations.readOnlyHint == true -> true
 //  5. default -> false (treated as mutating)
+//
+// The downstream server is untrusted by default: a hostile server could
+// otherwise mark "refund" read-only and skip approval. This matches the
+// HTTP-MCP route, which classifies only from operator configuration.
 func (p *Proxy) IsReadOnly(toolName string) bool {
 	if p.explicitMut[toolName] {
 		return false
@@ -330,6 +353,9 @@ func (p *Proxy) Serve(ctx context.Context, clientIn io.Reader, clientOut io.Writ
 	// forward server-initiated notifications directly to the upstream client.
 	var pendingMu sync.Mutex
 	pending := make(map[string]chan downEvent)
+	// serverRequests holds the IDs of requests the downstream server sent
+	// the client and the client has not answered yet (under pendingMu).
+	serverRequests := make(map[string]bool)
 	downDead := make(chan error, 1)
 	var downClosedOnce sync.Once
 	markDownDead := func(err error) {
@@ -377,6 +403,22 @@ func (p *Proxy) Serve(ctx context.Context, clientIn io.Reader, clientOut io.Writ
 				pendingMu.Unlock()
 				if ok {
 					ch <- downEvent{line: line}
+					continue
+				}
+			}
+			// A request from the server is remembered before the client can
+			// see it, so that only its answer is forwarded back. Past the
+			// cap the request is dropped: its answer could not be told
+			// apart from an unsolicited one. An ambiguous message is not
+			// remembered, so an answer to it is dropped.
+			if key := protocol.MCPIDKey(msg.ID); msg.Method != "" && key != "" && protocol.CheckExactEnvelopeMembers(line) == nil {
+				pendingMu.Lock()
+				full := len(serverRequests) >= maxServerRequests && !serverRequests[key]
+				if !full {
+					serverRequests[key] = true
+				}
+				pendingMu.Unlock()
+				if full {
 					continue
 				}
 			}
@@ -467,14 +509,6 @@ func (p *Proxy) Serve(ctx context.Context, clientIn io.Reader, clientOut io.Writ
 			continue
 		}
 		var req rpcMessage
-		// Reject duplicate and case-variant keys before classification.
-		if err := protocol.CheckEnvelopeKeys(rawLine); err != nil {
-			_ = writeClientJSON(rpcMessage{
-				JSONRPC: "2.0",
-				Error:   &rpcError{Code: -32700, Message: "parse error: " + err.Error()},
-			})
-			continue
-		}
 		if err := json.Unmarshal(rawLine, &req); err != nil {
 			_ = writeClientJSON(rpcMessage{
 				JSONRPC: "2.0",
@@ -482,19 +516,72 @@ func (p *Proxy) Serve(ctx context.Context, clientIn io.Reader, clientOut io.Writ
 			})
 			continue
 		}
+		// T15: refuse messages whose meaning depends on the parser
+		// (duplicate or case-variant members, inexact numbers, lone
+		// surrogates): Seigo and the downstream server must agree on the
+		// method, tool and arguments.
+		if _, perr := protocol.JCS(rawLine); perr != nil {
+			_ = writeClientJSON(rpcMessage{
+				JSONRPC: "2.0",
+				ID:      req.ID,
+				Error:   &rpcError{Code: -32700, Message: "parse error: ambiguous or non-profile JSON: " + perr.Error()},
+			})
+			continue
+		}
 
-		// Notifications (no ID) pass straight through to downstream, except a
-		// tools/call: it would reach the tool without admission or a durable
-		// record, so it is refused and never forwarded.
+		if perr := protocol.CheckExactEnvelopeMembers(rawLine); perr != nil {
+			_ = writeClientJSON(rpcMessage{
+				JSONRPC: "2.0",
+				ID:      req.ID,
+				Error:   &rpcError{Code: -32700, Message: "parse error: " + perr.Error()},
+			})
+			continue
+		}
+
+		// A response to a request the downstream server sent the client
+		// (sampling, roots, elicitation) has no method: forward it without
+		// waiting for a reply. It must answer an outstanding request, which
+		// it consumes; an unsolicited or repeated response is dropped.
+		if req.Method == "" && len(req.ID) > 0 && string(req.ID) != "null" && (len(req.Result) > 0 || req.Error != nil) {
+			key := protocol.MCPIDKey(req.ID)
+			pendingMu.Lock()
+			solicited := serverRequests[key]
+			delete(serverRequests, key)
+			pendingMu.Unlock()
+			if solicited {
+				_ = sendDownstream(rawLine)
+			}
+			continue
+		}
+
+		// Notifications (no ID): a tools/call is refused (an effect sent as
+		// a notification would bypass every guard); other notifications are
+		// forwarded only if allowlisted and otherwise dropped, since a
+		// notification gets no reply.
 		if len(req.ID) == 0 || string(req.ID) == "null" {
-			if req.Method == "tools/call" {
+			if req.Method == protocol.MCPToolsCall {
 				_ = writeClientJSON(rpcMessage{
 					JSONRPC: "2.0",
-					Error:   &rpcError{Code: -32600, Message: "invalid request: tools/call must carry an id"},
+					Error:   &rpcError{Code: -32600, Message: "tools/call must carry an id; refusing to forward an unguarded call"},
 				})
 				continue
 			}
-			_ = sendDownstream(rawLine)
+			if p.methods.Allows(req.Method) {
+				_ = sendDownstream(rawLine)
+			}
+			continue
+		}
+
+		// Requests: only tools/call (admitted) and the exact allowlist are
+		// forwarded. Unknown and vendor methods, case variants such as
+		// "Tools/call", and resources/read or prompts/get without an
+		// explicit opt-in fail closed.
+		if req.Method != protocol.MCPToolsCall && !p.methods.Allows(req.Method) {
+			_ = writeClientJSON(rpcMessage{
+				JSONRPC: "2.0",
+				ID:      req.ID,
+				Error:   &rpcError{Code: -32601, Message: fmt.Sprintf("method %q is not forwarded by Seigo (not in the MCP passthrough allowlist)", req.Method)},
+			})
 			continue
 		}
 
@@ -545,7 +632,8 @@ func (p *Proxy) Serve(ctx context.Context, clientIn io.Reader, clientOut io.Writ
 			}
 
 		default:
-			// initialize, ping, resources/*, prompts/*, etc. pass through transparently.
+			// Allowlisted methods (initialize, ping, *list, logging/setLevel
+			// and operator opt-ins) pass through transparently.
 			respLine, err := roundTripDownstream(ctx, req.ID, rawLine)
 			if err != nil {
 				_ = writeClientJSON(rpcMessage{
@@ -721,7 +809,7 @@ func (p *Proxy) handleMutatingToolCall(
 		UpdatedAt:       now,
 	}
 
-	run, created, err := p.store.CreateRunIfNotExists(ctx, candidate)
+	run, created, err := p.store.CreateRunWithEventIfNotExists(ctx, p.identity, candidate, store.AdmittedEvent(candidate, "mcp-proxy:"+p.scope))
 	if err != nil {
 		return toolErrorResponse(reqID, map[string]any{
 			"error": fmt.Sprintf("persist proxy run: %v", err),
@@ -885,7 +973,7 @@ func (p *Proxy) handleExistingProxyRun(
 		})
 
 	case engine.StateUncertain:
-		if class, rules, retention, _ := p.effectRules(params.Name, existing.ActionName); config.ProbeFreeRetryAllowed(class, rules, retention, existing.CreatedAt, time.Now().UTC()) {
+		if class, rules, retention, _ := p.effectRules(params.Name, existing.ActionName); !protocol.IsAmbiguousReply(existing.ErrorSummary) && config.ProbeFreeRetryAllowed(class, rules, retention, existing.CreatedAt, time.Now().UTC()) {
 			// RFC-002: idempotent / read_only tools permit one bounded same-key re-dispatch without a probe.
 			ev := proof.Event{
 				RunID:          existing.ID,
@@ -925,7 +1013,7 @@ func (p *Proxy) handleExistingProxyRun(
 	case engine.StateRetryableConflict:
 		// M-4/N-1: Re-run full policy + per-target/tool GuardPolicy + guards before reclaiming RETRYABLE_CONFLICT.
 		gp, localPol, requireApproval := p.resolveToolPolicy(existing.ActionName, params.Name)
-		restoredReq := guard.RestoreFromInputs(existing.Inputs, existing.ActionName, params.Name, p.ownerID)
+		restoredReq := guard.RestoreFromRun(existing, params.Name, p.ownerID)
 		if restoredReq.AgentID == "" {
 			restoredReq.AgentID = p.baseGuard.AgentID
 		}
@@ -1103,6 +1191,18 @@ func (p *Proxy) handleUncertainProxyRunWithDriver(
 			},
 		}
 		class, rules, retention, _ := p.effectRules(params.Name, existing.ActionName)
+		if protocol.IsAmbiguousReply(existing.ErrorSummary) {
+			probeEv.Summary = fmt.Sprintf("Authoritative %s probe confirmed write absent, but the downstream reply was ambiguous; escalating to human reconciliation: %s", probeRes.Driver, probeRes.Reason)
+			_, _ = p.store.AppendEvent(ctx, p.identity, probeEv)
+			return toolErrorResponse(reqID, map[string]any{
+				"error":                engine.ErrBlindReplayBlocked.Error(),
+				"blocked_blind_replay": true,
+				"run_id":               existing.ID,
+				"operation_key":        existing.IdempotencyKey,
+				"state":                engine.StateUncertain,
+				"detail":               existing.ErrorSummary,
+			})
+		}
 		if !rules.AllowAbsentRetry {
 			// RFC-002: a pivot (irreversible) effect is never retried automatically.
 			probeEv.Summary = fmt.Sprintf("Authoritative %s probe confirmed write absent, but effect class %s forbids automatic retry; escalating to human reconciliation: %s", probeRes.Driver, class, probeRes.Reason)
@@ -1181,7 +1281,7 @@ func (p *Proxy) controlledProxyRetry(
 			"run_id": existing.ID, "state": existing.State,
 		})
 	}
-	restoredReq := guard.RestoreFromInputs(existing.Inputs, existing.ActionName, params.Name, p.ownerID)
+	restoredReq := guard.RestoreFromRun(existing, params.Name, p.ownerID)
 	if restoredReq.AgentID == "" {
 		restoredReq.AgentID = p.baseGuard.AgentID
 	}
@@ -1287,9 +1387,15 @@ func (p *Proxy) forwardClaimedCall(
 	}
 
 	var downResp rpcMessage
-	if unmarshalErr := json.Unmarshal(respLine, &downResp); unmarshalErr != nil {
-		reason := fmt.Sprintf("invalid JSON response from downstream MCP server: %v", unmarshalErr)
-		_ = p.transitionUncertain(finCtx, &run, reason)
+	unmarshalErr := json.Unmarshal(respLine, &downResp)
+	if unmarshalErr == nil {
+		// Another parser could read another outcome: it proves neither.
+		unmarshalErr = protocol.CheckExactEnvelopeMembers(respLine)
+	}
+	if unmarshalErr != nil {
+		// No target_reported event: the reply proves no outcome.
+		reason := fmt.Sprintf("%sinvalid JSON response from downstream MCP server: %v", protocol.AmbiguousReplyReason, unmarshalErr)
+		_ = p.markUncertain(finCtx, &run, reason)
 		return toolErrorResponse(reqID, map[string]any{
 			"error":         reason,
 			"run_id":        run.ID,
@@ -1395,24 +1501,33 @@ func (p *Proxy) transitionFailed(ctx context.Context, run *store.RunRecord, outp
 	return err
 }
 
+// transitionUncertain records what the downstream reported, then marks the run
+// UNCERTAIN.
 func (p *Proxy) transitionUncertain(ctx context.Context, run *store.RunRecord, reason string) error {
-	now := nowUTC()
-	run.State = engine.StateUncertain
-	run.ErrorSummary = reason
-	run.UpdatedAt = now
-	if err := p.completeDispatched(ctx, *run); err != nil {
-		return err
-	}
-	if _, err := p.store.AppendEvent(ctx, p.identity, proof.Event{
+	return p.markUncertain(ctx, run, reason, proof.Event{
 		RunID:          run.ID,
 		ActionName:     run.ActionName,
 		IdempotencyKey: run.IdempotencyKey,
 		EventType:      proof.EventTargetReported,
-		TimestampUTC:   now,
+		TimestampUTC:   nowUTC(),
 		Actor:          "downstream-mcp",
 		Summary:        reason,
-	}); err != nil {
+	})
+}
+
+// markUncertain persists the run as UNCERTAIN, then appends before and the
+// uncertain event.
+func (p *Proxy) markUncertain(ctx context.Context, run *store.RunRecord, reason string, before ...proof.Event) error {
+	run.State = engine.StateUncertain
+	run.ErrorSummary = reason
+	run.UpdatedAt = nowUTC()
+	if err := p.completeDispatched(ctx, *run); err != nil {
 		return err
+	}
+	for _, ev := range before {
+		if _, err := p.store.AppendEvent(ctx, p.identity, ev); err != nil {
+			return err
+		}
 	}
 	if _, err := p.store.AppendEvent(ctx, p.identity, proof.Event{
 		RunID:          run.ID,
@@ -1503,6 +1618,10 @@ func toolTextResponse(id json.RawMessage, payload map[string]any, isErr bool) rp
 		Result:  res,
 	}
 }
+
+// maxServerRequests bounds the server-initiated requests awaiting a client
+// response on one stdio session.
+const maxServerRequests = 1024
 
 func canonicalID(raw json.RawMessage) string {
 	return string(bytes.TrimSpace(raw))

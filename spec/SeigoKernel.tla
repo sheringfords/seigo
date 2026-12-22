@@ -617,4 +617,22 @@ OnlyLegalTransitions ==
 TerminalStutters ==
     [][\A r \in Runs : state[r] \in TerminalStates => state'[r] = state[r]]_vars
 
+(***************************************************************************)
+(* Multi-agent anomaly invariants (v0.8 Phase B item 3) live in the       *)
+(* companion module SeigoMultiAgent.tla, which adds epochs, a shared      *)
+(* resource and a tool contract on top of this kernel's lease discipline:  *)
+(*                                                                         *)
+(*   NoStaleGeneration  one lease generation per Run sends                 *)
+(*                      (here: NoDoubleExecution + MonotonicLeaseOwnership)*)
+(*   NoPhantomTool      no send under a tool contract other than the       *)
+(*                      admitted one                                       *)
+(*   NoCausalCascade    no send of an intent whose epoch was abandoned     *)
+(*                      before egress admission                            *)
+(*   NoReordering       no older-epoch effect after a newer-epoch effect   *)
+(*                      on one resource                                    *)
+(*                                                                         *)
+(* They are kept in a separate module so this kernel model, and its        *)
+(* exhaustive Go mirror, keep their state space.                           *)
+(***************************************************************************)
+
 =============================================================================

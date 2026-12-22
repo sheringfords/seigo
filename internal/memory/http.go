@@ -22,6 +22,61 @@ type Access struct {
 	// EpochValidator must validate both session ownership and the active branch/epoch
 	// against server state. Nil preserves compatibility for trusted hosts without epochs.
 	EpochValidator func(ctx context.Context, principal, sessionID, branchID string, epoch uint64) error
+	// Tenant is the caller's server-bound tenant ("" for the default
+	// tenant). Writes are stamped with it; retrieval is confined to it.
+	Tenant string
+	// Current returns the authoritative current epoch and branch of a
+	// session for /v1/memory/retrieve. Nil disables retrieval.
+	Current func(sessionID string) (epoch uint64, branchID string, err error)
+	// EpochEligible, if set, excludes entries whose epoch was abandoned
+	// (superseded by a checkpoint rollback) from every read path.
+	EpochEligible func(Entry) bool
+	// ObserveRead, if set, durably joins labels into the reader's IFC
+	// session (and principal). /v1/memory/retrieve?taint_session=true calls
+	// it with the join of every returned entry's labels BEFORE responding,
+	// which lets a session read above its current label: the read taints it,
+	// so later egress from that session is judged with the memory's labels.
+	ObserveRead func(ctx context.Context, labels ifc.LabelSet) error
+	// ScopeID resolves a caller-supplied session or transaction ID to the
+	// stored ID inside the caller's tenant; an error refuses the request.
+	// UnscopeID is its inverse for responses. Nil means one shared namespace.
+	ScopeID   func(id string) (string, error)
+	UnscopeID func(id string) string
+	// TenantOfID returns the tenant a stored session or transaction ID belongs
+	// to ("" for the default tenant); a rollback touches only that tenant's
+	// entries. Nil means the caller's own tenant.
+	TenantOfID func(id string) string
+	// AuthorizeRollback reports whether the caller may roll back entries of
+	// the named principal. It is not consulted for an empty principal, whose
+	// rollback is confined by ScopeID. Nil allows any principal.
+	AuthorizeRollback func(principal string) bool
+}
+
+// scope resolves caller-supplied IDs in place. It reports false (after a 403)
+// when one is refused.
+func (a Access) scope(w http.ResponseWriter, ids ...*string) bool {
+	if a.ScopeID == nil {
+		return true
+	}
+	for _, id := range ids {
+		out, err := a.ScopeID(*id)
+		if err != nil {
+			respond(w, http.StatusForbidden, map[string]string{"error": "session or transaction belongs to another tenant"})
+			return false
+		}
+		*id = out
+	}
+	return true
+}
+
+func (a Access) unscope(entries ...Entry) []Entry {
+	if a.UnscopeID != nil {
+		for i := range entries {
+			entries[i].SessionID = a.UnscopeID(entries[i].SessionID)
+			entries[i].TxID = a.UnscopeID(entries[i].TxID)
+		}
+	}
+	return entries
 }
 
 type AuthFunc func(*http.Request) (Access, bool)
@@ -93,7 +148,15 @@ func (m *Store) Handler(authFn AuthFunc) http.Handler {
 				respond(w, http.StatusForbidden, map[string]string{"error": "memory write denied"})
 				return
 			}
+			if e.Tenant != "" && e.Tenant != access.Tenant {
+				respond(w, http.StatusForbidden, map[string]string{"error": "memory write denied: tenant"})
+				return
+			}
 			e.Principal = access.Principal
+			e.Tenant = access.Tenant
+			if !access.scope(w, &e.SessionID, &e.TxID) {
+				return
+			}
 			if access.EpochValidator != nil {
 				if err := access.EpochValidator(r.Context(), e.Principal, e.SessionID, e.BranchID, e.Epoch); err != nil {
 					memoryError(w, ErrRolledBack)
@@ -106,7 +169,7 @@ func (m *Store) Handler(authFn AuthFunc) http.Handler {
 				memoryError(w, err)
 				return
 			}
-			respond(w, http.StatusCreated, out)
+			respond(w, http.StatusCreated, access.unscope(out)[0])
 		case "/v1/memory/query":
 			if r.Method != http.MethodGet {
 				w.Header().Set("Allow", "GET")
@@ -145,12 +208,99 @@ func (m *Store) Handler(authFn AuthFunc) http.Handler {
 				memoryError(w, ErrInvalidEntry)
 				return
 			}
-			out, err := m.Query(r.Context(), QueryOptions{access.Principal, allowed, maxResults, true})
+			out, err := m.Query(r.Context(), QueryOptions{Tenant: access.Tenant, Principal: access.Principal, AllowedTaint: allowed, MaxResults: maxResults, ExcludeQuarantined: true})
 			if err != nil {
 				memoryError(w, err)
 				return
 			}
-			respond(w, http.StatusOK, out)
+			if access.EpochEligible != nil {
+				kept := out[:0]
+				for _, e := range out {
+					if access.EpochEligible(e) {
+						kept = append(kept, e)
+					}
+				}
+				out = kept
+			}
+			respond(w, http.StatusOK, access.unscope(out...))
+		case "/v1/memory/retrieve":
+			if r.Method != http.MethodGet {
+				w.Header().Set("Allow", "GET")
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+			if access.Current == nil {
+				respond(w, http.StatusNotImplemented, map[string]string{"error": "retrieval requires an epoch authority"})
+				return
+			}
+			q := r.URL.Query()
+			rq := RetrievalQuery{
+				Tenant: access.Tenant, Principal: access.Principal, Reader: access.Principal,
+				SessionID: q.Get("session_id"), BranchID: q.Get("branch_id"), Current: access.Current, MaxResults: 32,
+			}
+			if !access.scope(w, &rq.SessionID) {
+				return
+			}
+			if p := q.Get("principal"); p != "" {
+				rq.Principal = p // another partition: its entries' Readers decide
+			}
+			var perr error
+			parseInt := func(key string, dst *int) {
+				if q.Has(key) && perr == nil {
+					*dst, perr = strconv.Atoi(q.Get(key))
+				}
+			}
+			parseInt("max_results", &rq.MaxResults)
+			parseInt("per_origin_cap", &rq.PerOriginCap)
+			if perr == nil {
+				rq.Epoch, perr = strconv.ParseUint(q.Get("epoch"), 10, 64)
+			}
+			if perr != nil {
+				memoryError(w, ErrInvalidEntry)
+				return
+			}
+			readUp := false
+			if q.Has("taint_session") {
+				if q.Get("taint_session") != "true" {
+					memoryError(w, ErrInvalidEntry)
+					return
+				}
+				if access.ObserveRead == nil {
+					respond(w, http.StatusBadRequest, map[string]string{"error": "taint_session requires an IFC session"})
+					return
+				}
+				readUp = true
+			}
+			allowedFn := func(e Entry) bool {
+				if !readUp && !e.TaintLabels.FlowsTo(access.AllowedTaint) {
+					return false
+				}
+				return access.EpochEligible == nil || access.EpochEligible(e)
+			}
+			out, dec, err := m.Retrieve(r.Context(), rq, allowedFn)
+			if errors.Is(err, ErrStaleHandle) {
+				respond(w, http.StatusConflict, map[string]string{"error": ErrStaleHandle.Error()})
+				return
+			}
+			if err != nil {
+				memoryError(w, err)
+				return
+			}
+			if out == nil {
+				out = []Entry{}
+			}
+			if readUp {
+				var read ifc.LabelSet
+				for _, e := range out {
+					read = read.Join(e.TaintLabels)
+				}
+				// Fail closed: nothing is returned unless the taint is durable.
+				if err := access.ObserveRead(r.Context(), read); err != nil {
+					memoryError(w, err)
+					return
+				}
+			}
+			respond(w, http.StatusOK, map[string]any{"entries": access.unscope(out...), "decision": dec})
 		case "/v1/memory/rollback":
 			if r.Method != http.MethodPost {
 				w.Header().Set("Allow", "POST")
@@ -172,15 +322,26 @@ func (m *Store) Handler(authFn AuthFunc) http.Handler {
 				memoryError(w, err)
 				return
 			}
+			if req.Principal != "" && access.AuthorizeRollback != nil && !access.AuthorizeRollback(req.Principal) {
+				respond(w, http.StatusForbidden, map[string]string{"error": "rollback denied: principal belongs to another tenant"})
+				return
+			}
+			if !access.scope(w, &req.SessionID, &req.TxID) {
+				return
+			}
+			tenant := access.Tenant
+			if access.TenantOfID != nil {
+				tenant = access.TenantOfID(req.SessionID + req.TxID) // exactly one is set, or the request is refused below
+			}
 			var err error
 			if req.TxID != "" {
 				if req.SessionID != "" || req.BranchID != "" || req.FromEpoch != 0 {
 					memoryError(w, ErrInvalidEntry)
 					return
 				}
-				err = m.rollbackTx(r.Context(), req.Principal, req.TxID)
+				err = m.rollbackTx(r.Context(), tenant, req.Principal, req.TxID)
 			} else {
-				err = m.rollbackEpoch(r.Context(), req.Principal, req.SessionID, req.BranchID, req.FromEpoch)
+				err = m.rollbackEpoch(r.Context(), tenant, req.Principal, req.SessionID, req.BranchID, req.FromEpoch)
 			}
 			if err != nil {
 				memoryError(w, err)

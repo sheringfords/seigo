@@ -58,6 +58,36 @@ The protocol defines:
 | SQL | `exec <verb>` (`insert`, `update`, `delete`, `ddl`) | `{normalized_statement, params}` (whitespace-collapsed, literals parameterised) |
 | CLI | action name | canonical inputs |
 
+### 2.1 Idempotency keys used by `seigo serve` (v0.8)
+
+When the agent sends no explicit key, the server derives the run's
+idempotency key with `protocol.CanonicalKey` (`sk1_` +
+hex(SHA-256("seigo.key.v1\0" + JCS{v, kind:"derived", principal, target,
+tool, arguments}))):
+
+| Route | `principal` | `target` | `tool` | `arguments` |
+| :--- | :--- | :--- | :--- | :--- |
+| REST `/proxy/<t>/…` | authenticated principal (`local-unauthenticated` when auth is off) | `<t>` | `METHOD /path?canonical-query` | `{"body": <body>}` if the body is profile JSON, else `{"body_sha256": "<hex>"}` |
+| HTTP-MCP `/mcp/<t>` | as above | `mcp:<t>` | `params.name` | `params.arguments` without top-level `_meta` |
+
+An explicit `X-Seigo-Key` / `Idempotency-Key` from an authenticated principal
+becomes `sk1x_` + hash(JCS{principal, target, key}) with the same `target`
+values. A non-default tenant prefixes the stored key with
+`tenant:<tenant>:`.
+
+Upgrade rule: runs admitted before v0.8 were keyed with
+`identity.Fingerprint("http:<t>", METHOD+" "+path, body)` (REST) and
+`identity.ForMCPTool("http-mcp:[<principal>:]<t>", tool, args)` (MCP). For a
+derived admission the server looks up the canonical key first, then the
+legacy key, and reuses the first that names an existing run, so a run that
+was UNCERTAIN across the upgrade is reconciled instead of re-executed under a
+new key. A lookup error other than "not found" fails closed (HTTP 500, no
+run). New runs always use the canonical key. The stdio `seigo proxy` still
+keys with `identity.ForMCPTool(scope, …)`.
+
+`protocol/vectors/v1/vectors.json` includes a REST-shaped and an MCP-shaped
+derived key; the Go, Python and Node runners must agree on both.
+
 ## 3. Headers and `_meta`
 
 ### 3.1 Request (agent → Seigo)

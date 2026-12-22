@@ -14,6 +14,17 @@ type Backend interface {
 	Close() error
 	CreateRun(ctx context.Context, r RunRecord) error
 	CreateRunIfNotExists(ctx context.Context, r RunRecord) (RunRecord, bool, error)
+	// CreateRunWithEventIfNotExists inserts r and appends ev (its first signed
+	// event, with ev.RunID forced to r.ID) in ONE transaction, so an admitted
+	// run never exists without its signed audit record (evidence before
+	// effect). If the idempotency key is already used it returns the existing
+	// run and appends nothing.
+	CreateRunWithEventIfNotExists(ctx context.Context, id *proof.Identity, r RunRecord, ev proof.Event) (RunRecord, bool, error)
+	// ClaimResourceFrontier atomically advances the dispatch frontier of
+	// (tenant, resource) to epoch, or fails with ErrStaleResourceFrontier
+	// when the frontier is already past epoch (migration v8).
+	ClaimResourceFrontier(ctx context.Context, tenant, resource string, epoch uint64, runID, now string) (ResourceFrontier, error)
+	GetResourceFrontier(ctx context.Context, tenant, resource string) (ResourceFrontier, bool, error)
 	ClaimTransition(ctx context.Context, runID, fromState, toState string, dispatchPID int, errorSummary, updatedAt string) (bool, error)
 	TransitionRunState(ctx context.Context, runID, fromState, toState, errorSummary, updatedAt string) (bool, error)
 	ClaimDispatchLease(ctx context.Context, runID, fromState, ownerID, leaseExpiresAt, updatedAt string) (int64, bool, error)
@@ -67,4 +78,29 @@ func OpenBackend(ctx context.Context, stateDir, explicitDSN string) (Backend, st
 		return nil, "sqlite", err
 	}
 	return st, "sqlite", nil
+}
+
+// AdmittedEvent builds the first signed event of run r (proof.EventAdmitted),
+// recorded atomically with the run row by CreateRunWithEventIfNotExists. It
+// binds the admission descriptor hash, tenant and principal before any
+// effect can be dispatched.
+func AdmittedEvent(r RunRecord, actor string) proof.Event {
+	tenant := r.TenantID
+	if tenant == "" {
+		tenant = "default"
+	}
+	return proof.Event{
+		RunID:          r.ID,
+		ActionName:     r.ActionName,
+		IdempotencyKey: r.IdempotencyKey,
+		EventType:      proof.EventAdmitted,
+		TimestampUTC:   r.CreatedAt,
+		Actor:          actor,
+		Summary:        "Admitted " + r.ActionName,
+		Details: map[string]any{
+			"input_hash": r.InputHash,
+			"tenant":     tenant,
+			"principal":  r.PrincipalID,
+		},
+	}
 }

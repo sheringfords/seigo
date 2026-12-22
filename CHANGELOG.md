@@ -1,5 +1,323 @@
 # Changelog
 
+## Unreleased (v0.8)
+
+### Behaviour changes (may require configuration)
+
+- **Tenancy is bound to authentication.** The tenant is no longer read from
+  `X-Seigo-Tenant-Id`. Map principals (token labels or namespaced mTLS/DPoP
+  workload IDs) to tenants with `principal_tenants:` in `seigo.yaml`;
+  unlisted principals are in `default`. The header is now only an assertion:
+  if present and different from the bound tenant, or repeated, the request is
+  refused with `403` and problem type
+  `https://seigo.dev/problems/tenant-mismatch`. With no authentication
+  configured (local development) every request is in `default` and a
+  non-default header is refused. Previously a caller could pick another
+  tenant per request, which gave a fresh idempotency and business-intent
+  scope for the same operation.
+- **Shell actions over HTTP are off by default.** `POST /v1/runs/{id}/approve`
+  and `POST /v1/runs/{id}/probe` on a configured shell (CLI) action now return
+  `403` (`https://seigo.dev/problems/shell-actions-disabled`) unless
+  `seigo serve --allow-shell-actions` is passed. When it is, the server prints
+  a loud startup warning. Shell actions are **not sandboxed**: they run as the
+  server's OS user, can read anything that user can (including file-provider
+  secrets) and give no credential isolation. Local `seigo run --approve` is
+  unchanged.
+- **`seigo proxy` no longer trusts downstream `readOnlyHint`.** Tools the
+  operator has not classified (`--read-only-tools`, `--mutating-tools`,
+  `tool_effects`/`effect` in `seigo.yaml`) are treated as effectful, as on the
+  HTTP-MCP route. Pass `--trust-tool-annotations` to restore the old
+  behaviour. Previously a hostile or compromised MCP server could mark a tool
+  such as `refund` read-only and skip approval.
+- **Wire profile `seigo.profile.v1` is enforced on admission.** REST effect
+  bodies, HTTP-MCP and stdio JSON-RPC envelopes must be strict I-JSON:
+  - object keys that differ only by ASCII case (or by U+212A / U+017F folding)
+    are rejected, as are exact duplicate keys. Previously Go's
+    case-insensitive field matching let an envelope such as
+    `{"params":{"name":"refund","NAME":"read_balance"}}` be classified as one
+    tool while the downstream server executed another;
+  - integer literals of magnitude ≥ 2^53 that an IEEE-754 double cannot
+    represent exactly (for example `9007199254740993`) are rejected,
+    including JSON-RPC `id` values (REST: `400`; MCP: JSON-RPC `-32700`).
+    They would otherwise collide with a neighbouring integer across
+    languages. Clients that use large numeric ids should switch to string ids
+    or integers within ±(2^53 − 1);
+  - lone surrogates and invalid UTF-8 are rejected.
+  Read-only REST passthrough bodies are not profile-checked yet.
+- **stdio proxy:** a `tools/call` without an `id` (a notification) is refused
+  with `-32600` instead of being forwarded unrecorded.
+- **Stored request integrity.** Approve and retry recompute the admission
+  descriptor hash from the stored request. A row that no longer matches
+  (storage corruption or tampering) is refused with `409` and never
+  dispatched. Rows written by v0.7 (inputs-map hash) still verify.
+- **Business intent.** `Seigo-Business-Intent` binds a business action to its
+  first operation key; re-planning it under a fresh key returns `409`
+  (`business-intent-replanned`).
+- **MCP method allowlist.** `/mcp/<target>` and `seigo proxy` forward only
+  `tools/call` (admitted) and an exact, case-sensitive allowlist:
+  `initialize`, `notifications/initialized`, `ping`, `tools/list`,
+  `resources/list`, `resources/templates/list`, `prompts/list`,
+  `logging/setLevel`. Every other method fails closed, including
+  `resources/read`, `prompts/get`, `completion/complete`, vendor methods and
+  case variants such as `Tools/call`. HTTP returns `403` with JSON-RPC
+  `-32601`; stdio returns `-32601`; unlisted notifications are dropped.
+  Opt in per target with `mcp_passthrough_methods:` or with
+  `seigo proxy --passthrough-methods`. `tools/call` cannot be listed.
+  JSON-RPC members Seigo classifies on (`jsonrpc`, `id`, `method`, `params`,
+  `result`, `error`, `params.name`, `params.arguments`) must be spelled
+  exactly; `"Method"` is refused with `-32700`, as is a
+  message with both `method` and `result` or `error`. A client's response to a
+  server request (no method, with `result` or `error`) is forwarded only if
+  Seigo saw the server ask, and only once. Unsolicited answers get `403` on
+  HTTP (`-32600`) and are dropped on stdio.
+- **An ambiguous MCP response leaves the run `UNCERTAIN`.** A reply to an
+  admitted `tools/call` with a misspelled or repeated JSON-RPC member, or with
+  two of `method`, `result` and `error` (even `"error": null` beside a
+  result), is neither success nor failure. HTTP answers `502` with
+  `X-Seigo-MCP-Warning`. Seigo never sends such a run again by itself, not even
+  to a target that deduplicates: reconcile it.
+- **Operators are scoped to their tenant.** Run list, get, approve,
+  approval-token, reconcile, probe, proof, receipt, webhook approval and the
+  `/v1/events` stream only show runs of the operator's bound tenant
+  (`principal_tenants`); other tenants' runs answer `404`. List
+  `global_operators:` in `seigo.yaml` for cross-tenant administrators.
+  Deployments that bound agents to tenants but kept a single unbound
+  operator must add that operator to `global_operators` or bind it.
+  Epochs, `/v1/tx`, `/v1/quarantine`, memory rollback and principal
+  revocation are scoped the same way: the session and saga IDs a caller
+  sends are resolved inside its own tenant. A global operator names another
+  tenant's session or saga as `tenant/<tenant>/<id>`; anyone else gets
+  `403` or `404`. A quarantine stops at the tenant boundary, `*` needs a
+  global operator (also without authentication, so it is refused there), and `X-Seigo-Parent-Run-Id` may not name another tenant's
+  run (`400`). Leases, concurrency keys and git fencing remain global to
+  operators.
+- **Approvals use signed one-shot tokens.** `POST /v1/runs/{id}/approval-token`
+  returns an Ed25519-signed token bound to the run, its input hash, the
+  authority incarnation and the approver. `POST /v1/runs/{id}/approve`
+  accepts it as `approval_token`; without one the server mints and consumes
+  a token itself, so every approval is recorded once with a signed
+  `approval_token_consumed` event. Another run, another approver, a changed
+  input hash, a rotated incarnation or expiry return `403
+  approval-token-invalid`; reuse returns `409 approval-token-reused`.
+- **Derived idempotency keys are `protocol.CanonicalKey`.** Without an explicit
+  key, REST and HTTP-MCP runs are keyed `sk1_…` as the SDKs compute it
+  (RFC-006 §2.1). Runs admitted by earlier versions under the legacy key are
+  still found and reused; a key lookup error fails closed with `500`.
+
+- **Semantic snapshot isolation.** Proxy runs pin
+  `(policy_rev, tool_schema_hash, memory_epoch_watermark)` at admission.
+  Approval, resume and every dispatch re-check it. If the target's policy or
+  the tool contract changed meanwhile (base URL, secret refs, dedupe
+  settings, or the MCP tool definition last seen in a `tools/list` through
+  `/mcp/<target>`, including the tool vanishing), the request is refused with
+  `409` (`https://seigo.dev/problems/semantic-snapshot-drift`) and a signed
+  `semantic_snapshot_drift` event, and nothing is sent. A refused approval
+  does not consume its token. Runs stored before v0.8 carry no snapshot and
+  are not checked. A `tools/list` response (JSON or SSE) reaches the client
+  only after its definitions are stored; one that Seigo cannot read, or that
+  another parser could read differently (repeated or case-variant keys), is
+  `502`.
+- **Rollback abandons the active epoch (T12).** Runs admitted with
+  `X-Seigo-Session-Id` record `_seigo_epoch`/`_seigo_epoch_branch` and
+  register an intent. `POST /v1/epochs/rollback` now abandons the session's
+  active epoch first: runs still waiting in it are failed with a signed
+  `epoch_abandoned` event, and the pre-dispatch gate refuses any that remain
+  (`409 epoch-abandoned`). The maintenance sweep finishes an interrupted
+  rollback.
+- **Quarantine covers the run itself.** A run quarantined by its own ID is
+  refused at approval and before dispatch (`403 quarantined`). The principal
+  name `*` is reserved: `seigo serve` refuses to start with it, and
+  `X-Seigo-Agent-Id: *` is `400` on every route. Run and saga quarantines are
+  separate: equal IDs do not fence each other.
+- **Stored runs without a path are not dispatched.** A REST run stored without
+  `_http_path` is refused with `409` unless its whole-input hash verifies.
+- **Per-resource frontiers.** A run with `X-Seigo-Resource-Key` claims the
+  resource's frontier at its epoch just before dispatch. A run planned in an
+  older epoch than an effect already dispatched on that resource is refused
+  with `409` (`https://seigo.dev/problems/stale-resource-frontier`).
+  Frontiers are kept per checkpoint session: writes to one resource from two
+  sessions are not ordered against each other.
+- **Memory.** `GET /v1/memory/retrieve` serves `memory.Retrieve` (tenant,
+  reader, epoch, origin and derivation filtering).
+  - `/v1/memory/query` and `/v1/memory/retrieve` exclude entries written in
+    an epoch that a rollback superseded.
+  - `/v1/memory/query` returns only entries of the caller's bound tenant.
+  - Memory writes are stamped with the caller's bound tenant; asserting
+    another tenant is refused with `403`.
+- A gateway refusal raised while dispatching an approved run is now returned
+  to the approver as the same RFC 9457 problem. Previously the approver
+  received `200` and the run showed the failure.
+
+### Information flow control (Phase C)
+
+- **Labeled envelopes at the HTTP sink guard (T10).** A request may carry
+  `X-Seigo-IFC-Envelope` (base64 of a signed `ifc` envelope). The guard
+  verifies it against the server identity key and `Options.IFCEnvelopeKeys`,
+  requires its payload to equal the forwarded body, enforces per-target
+  `ifc.sensitive_fields` (pointers such as `/to` that must be trusted) and
+  `ifc.require_envelope`, and accepts declassification/endorsement
+  exceptions in `X-Seigo-IFC-Exceptions` only when signed by a registered
+  authority other than the caller (`Options.IFCExceptions`). The ordinary
+  session-taint check still runs: an envelope never relaxes it. Failures are
+  `403` (`ifc_envelope_required`, `ifc_envelope_invalid`,
+  `ifc_envelope_body_mismatch`, `ifc_exception_invalid`,
+  `ifc_exfiltration_blocked`).
+- **Behaviour change:** if the taint lookup itself fails (for example a
+  storage error), the sink guard now runs and refuses, even for a target
+  with no `ifc:` block. It used to skip the guard.
+- **Disposable child scopes (APPA-style).** `POST /v1/ifc/scopes` forks a
+  child of an IFC session with initial labels and a declared exit shape
+  (`enum`, `bool`, bounded `int`, or an `object` of those; there is no
+  string kind; at most 64 bits per exit). `POST /v1/ifc/scopes/{id}/taint`
+  raises only the child. `POST /v1/ifc/scopes/{id}/exit` returns a
+  conforming value with the parent's labels and a server-signed envelope,
+  and retires the child; a nonconforming value is `403
+  appa_exit_nonconforming` and also retires it. Egress with
+  `X-Seigo-IFC-Scope` is judged with the child's labels; a retired scope is
+  `403 ifc_scope_inactive`.
+- **Cross-session memory taint.** `GET /v1/memory/retrieve?taint_session=true`
+  (with `X-Seigo-IFC-Session`) returns entries above the session's label and
+  first records their labels on the session and principal in durable
+  storage, so the taint survives restarts and reaches later sessions.
+- **Active child scopes restrict their principal.** While a tainted child
+  scope is active, every egress and memory write of the principal carries the
+  child's labels, even when `X-Seigo-IFC-Scope` is omitted. The exit shape is
+  fixed at fork; an exit that presents another shape is `403
+  appa_exit_shape_changed` and retires the child. A principal can hold at
+  most 64 active scopes.
+- **IFC clearance is checked again at approval and before dispatch.** A run
+  whose child scope was retired or expired, or whose submitter was tainted
+  since admission, is refused with `403`
+  (`https://seigo.dev/problems/ifc-clearance-stale`) and nothing is sent.
+- Taint inside a model (neural or causal taint the proxy cannot see) remains
+  out of scope; see evidence §2.6.
+
+### Proofs (Phase C)
+
+- **Merkle epoch roots** (`internal/proof/merkle.go`): RFC 6962 SHA-256
+  trees, O(log N) inclusion proofs, Ed25519-signed epoch roots chained by the
+  previous root's digest, verified offline. No external anchoring.
+  `GET /v1/runs/{id}/proof?merkle=<batch>[&inclusion_seq=<n>]` returns the
+  bundle with a `MerkleAttestation`; `seigo proof <run> --merkle-batch N
+  --merkle-out FILE` writes one; `seigo verify <bundle> --merkle FILE
+  [--merkle-head HEX]` checks it. The proof bundle format is unchanged.
+  `--merkle-head` without `--merkle` is a usage error, and
+  `?merkle=<batch>&verify=true` verifies the attestation it returns.
+
+### Storage and recovery
+
+- **Migration v8** (SQLite and PostgreSQL) adds `runs.semantic_snapshot`
+  (empty for existing rows) and the `resource_frontiers` table, keyed by
+  (tenant_id, resource_key).
+
+- **Migration v9** (SQLite and PostgreSQL) adds `tenant_id` to
+  `memory_entries` (copied from the entry metadata) and `memory_fences`. A
+  memory rollback touches only its own tenant's rows. Fences written before
+  v9 keep covering every tenant.
+- The run's `input_hash` now also covers the IFC context it was admitted
+  under, so a stored run whose context was removed or altered is refused with
+  `409`.
+
+- Migration v7 adds `meta_json` to memory entries and fixes the run
+  tenant/principal round trip on both SQLite and PostgreSQL.
+- The maintenance sweep deadline is derived from the leader lease and the
+  injected clock rather than the wall clock.
+- **Evidence before effect is atomic.** The `runs` row and its first signed
+  `admitted` event commit in one transaction on SQLite and PostgreSQL
+  (`store.Backend.CreateRunWithEventIfNotExists`), for REST, HTTP-MCP, stdio
+  proxy and engine admissions. A run can no longer exist without its signed
+  admission record.
+
+### Reconciliation and tooling
+
+- **Witness probes.** `reconcile.witnesses:` adds independent probes. A
+  CONFIRMED_COMMITTED / CONFIRMED_ABSENT disagreement leaves the run
+  UNCERTAIN with reason `CONFLICTING_EVIDENCE`; absence needs every probe to
+  confirm it.
+- **`seigo policy test <policy.yaml> <fixtures.json>`** checks fixture
+  decisions, reports rules no fixture reaches, and searches adversarial
+  variants (key case, number as string, missing field, padded or re-cased
+  strings, literal dotted keys) for blind spots. Exit codes: 1 mismatch,
+  2 usage, 3 blind spots.
+
+### Sagas
+
+- **Minimal-region repair (`tx.RepairStep`, library API).** A failed step is
+  first retried forward under its `policy` (`retry`, `timeout_ms`). If it
+  stays failed, only its region (the step and the steps that transitively
+  depend on it) is repaired:
+  - committed steps in the region are compensated in reverse topological
+    order;
+  - region steps that never ran are closed;
+  - steps with `compensate: retain` keep their effect;
+  - every other step keeps its state, so the saga can still commit.
+
+  The plan is a pure function of the DAG, and it is signed and persisted
+  before any inverse runs. A restarted coordinator resumes the plan under a
+  repair lease. The HTTP and CLI compensate commands still use whole-saga
+  compensation.
+
+- **Uncertain inverses are not repeated.** Repair and whole-saga compensation
+  hold a step whose earlier inverse has no known outcome as
+  `COMPENSATION_UNCERTAIN`, unless the caller passes
+  `tx.WithIdempotentCompensate()` (or `RepairOptions.IdempotentCompensate`).
+  A late outcome of a superseded attempt is refused
+  (`tx.ErrStaleCompletion`), and only a `PENDING` step can commit.
+
+### Tests and evidence
+
+- Mutation suite (`SEIGO_MUTATION=1 go test ./internal/conformance`) gains
+  mutants for the three fixes above; see `docs/conformance/evidence-v1.0.md`.
+- `TestBackendContractPostgres` uses random keys and is now repeatable against
+  a reused database.
+- The v0.7.1 security regression tests run on this branch unchanged.
+- Nine more mutants cover the allowlist, atomic admission, approval tokens,
+  tenant RBAC and witness escalation. The mutation harness now reports a
+  mutant that fails to compile as such instead of as a survivor.
+- **Multi-agent anomalies.** The classes are named after arXiv:2606.17182.
+  The definitions are Seigo's own; the paper was not consulted. The four
+  classes are stale-generation, phantom-tool, causal-cascade and tool-effect
+  reordering. Coverage:
+  - a coupled history checker with negative controls (`internal/linearize`);
+  - real-store histories: 0 anomalies with the gates, anomalies without them;
+  - frontier claims checked for linearizability;
+  - `spec/SeigoMultiAgent.tla`, with an exhaustive Go mirror (528,600
+    states, one gate-removal control per invariant). TLC was not run;
+  - a seeded multi-agent DST through the real server (`internal/sim`):
+    0 anomalies, reproducible per seed.
+- Twelve more mutants cover the snapshot, epoch, frontier, memory and repair
+  guards.
+- **TLC run recorded (Phase C).** `scripts/check_tlc.sh` (also
+  `.github/workflows/tlc.yml`, not yet run on GitHub) runs TLC 2.19 over
+  `SeigoKernel` (2,636,340 states) and `SeigoMultiAgent` (2,113,164 states),
+  over runtime traces of the real server and over four negative controls that
+  must fail. The README badge now reflects this recorded run.
+- **Trace validation.** `internal/conformance` checks run-state traces of the
+  real kernel under the fault DST against `SeigoKernel.tla`, and multi-agent
+  DST schedules against `SeigoMultiAgent.tla`. This found four places where
+  the multi-agent spec did not describe the server; the spec now models them
+  (`ToolRuns`, `policy`, `Rollback(from)`, `TargetFail`, `RefuseRetain`,
+  `StrictEpochGuard`). Finding: the guard kernel's exact-epoch check means a
+  run admitted before `POST /v1/epochs/advance` can never be approved.
+- Twelve more mutants cover envelopes, child scopes, memory read taint,
+  Merkle roots and trace validation.
+- **Independent-review fixes.** An independent review of the Phase C head
+  found cross-tenant rollback, dispatch under stale IFC clearance and nine
+  smaller defects. A second review narrowed the rest to eight, a third to
+  five, a fourth to four, a fifth to three and a sixth to three. All are fixed with regression
+  tests, and 48 more mutants cover them (93 overlay mutants in total). See evidence §2.10, including the
+  tool snapshot freshness contract.
+
+### Documented scope limits for 1.0
+
+- Memory epoch/origin isolation is wired (above). The stdio proxy registers
+  no intents and pins no snapshot.
+- Minimal-region saga repair is library-level only.
+- The Speculator is not wired into HTTP routes. IFC envelopes are (above);
+  envelopes carry no expiry or nonce and must cover the exact forwarded body.
+
+See `docs/conformance/evidence-v1.0.md` §2.6.
+
 ## 0.7.1
 
 Security fixes:

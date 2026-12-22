@@ -27,6 +27,8 @@ var (
 // RunRecord represents a persisted durable Run in SQLite.
 type RunRecord struct {
 	ID                        string
+	TenantID                  string
+	PrincipalID               string
 	ActionName                string
 	IdempotencyKey            string
 	Inputs                    map[string]string
@@ -48,6 +50,10 @@ type RunRecord struct {
 	RetryCount                int
 	CreatedAt                 string
 	UpdatedAt                 string
+	// SemanticSnapshot is the JSON semantic snapshot pinned at admission
+	// (policy revision, tool schema hash, memory epoch watermark; migration
+	// v8). Immutable after insert; empty on rows written before v8.
+	SemanticSnapshot string
 }
 
 // Store manages durable Runs and signed Events in embedded SQLite (WAL mode).
@@ -184,6 +190,26 @@ CREATE INDEX IF NOT EXISTS idx_events_run_seq ON events(run_id, seq ASC);
 				);`,
 			},
 		},
+		{
+			version: 5,
+			stmts:   RelationalMigrationsSQL(),
+		},
+		{
+			version: 6,
+			stmts:   Stage2SQLiteMigrationsSQL(),
+		},
+		{
+			version: 7,
+			stmts:   []string{`ALTER TABLE memory_entries ADD COLUMN meta_json TEXT NOT NULL DEFAULT ''`},
+		},
+		{
+			version: 8,
+			stmts:   V8SQLiteMigrationsSQL(),
+		},
+		{
+			version: 9,
+			stmts:   V9SQLiteMigrationsSQL(),
+		},
 	}
 	for _, m := range migrations {
 		var exists int
@@ -286,18 +312,22 @@ func (s *Store) CreateRun(ctx context.Context, r RunRecord) error {
 	if err != nil {
 		return err
 	}
+	tenantID := r.TenantID
+	if tenantID == "" {
+		tenantID = "default"
+	}
 	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
 		_, err := conn.ExecContext(ctx, `
 INSERT INTO runs (
-	id, action_name, idempotency_key, input_json, input_hash, state, dispatch_pid,
+	id, tenant_id, principal_id, action_name, idempotency_key, input_json, input_hash, state, dispatch_pid,
 	command_rendered, exit_code, target_output, verify_output, error_summary,
 	reconciliation_disposition, reconciliation_reason, reconciliation_actor, reconciled_at,
-	created_at, updated_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			r.ID, r.ActionName, r.IdempotencyKey, string(inputJSON), r.InputHash, r.State, r.DispatchPID,
+	created_at, updated_at, semantic_snapshot
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			r.ID, tenantID, r.PrincipalID, r.ActionName, r.IdempotencyKey, string(inputJSON), r.InputHash, r.State, r.DispatchPID,
 			r.CommandRendered, r.ExitCode, r.TargetOutput, r.VerifyOutput, r.ErrorSummary,
 			r.ReconciliationDisposition, r.ReconciliationReason, r.ReconciliationActor, r.ReconciledAt,
-			r.CreatedAt, r.UpdatedAt,
+			r.CreatedAt, r.UpdatedAt, r.SemanticSnapshot,
 		)
 		return err
 	})
@@ -307,30 +337,57 @@ INSERT INTO runs (
 // returning (r, true, nil). If idempotency_key already exists, it returns
 // (existing, false, nil) without error so concurrent callers deduplicate cleanly.
 func (s *Store) CreateRunIfNotExists(ctx context.Context, r RunRecord) (RunRecord, bool, error) {
+	return s.createRunIfNotExists(ctx, r, nil)
+}
+
+// CreateRunWithEventIfNotExists implements Backend: the run row and its first
+// signed event commit in the same BEGIN IMMEDIATE transaction.
+func (s *Store) CreateRunWithEventIfNotExists(ctx context.Context, id *proof.Identity, r RunRecord, ev proof.Event) (RunRecord, bool, error) {
+	if id == nil {
+		return RunRecord{}, false, errors.New("create run with event: nil identity")
+	}
+	ev.RunID = r.ID
+	return s.createRunIfNotExists(ctx, r, func(conn *sql.Conn) error {
+		_, err := appendEvent(ctx, conn, id, ev)
+		return err
+	})
+}
+
+func (s *Store) createRunIfNotExists(ctx context.Context, r RunRecord, onCreated func(conn *sql.Conn) error) (RunRecord, bool, error) {
 	inputJSON, err := json.Marshal(r.Inputs)
 	if err != nil {
 		return RunRecord{}, false, err
 	}
+	tenantID := r.TenantID
+	if tenantID == "" {
+		tenantID = "default"
+	}
+	r.TenantID = tenantID
 	var result RunRecord
 	var created bool
 	err = s.withImmediateTx(ctx, func(conn *sql.Conn) error {
 		res, err := conn.ExecContext(ctx, `
 INSERT OR IGNORE INTO runs (
-	id, action_name, idempotency_key, input_json, input_hash, state, dispatch_pid,
+	id, tenant_id, principal_id, action_name, idempotency_key, input_json, input_hash, state, dispatch_pid,
 	command_rendered, exit_code, target_output, verify_output, error_summary,
 	reconciliation_disposition, reconciliation_reason, reconciliation_actor, reconciled_at,
-	created_at, updated_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			r.ID, r.ActionName, r.IdempotencyKey, string(inputJSON), r.InputHash, r.State, r.DispatchPID,
+	created_at, updated_at, semantic_snapshot
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			r.ID, tenantID, r.PrincipalID, r.ActionName, r.IdempotencyKey, string(inputJSON), r.InputHash, r.State, r.DispatchPID,
 			r.CommandRendered, r.ExitCode, r.TargetOutput, r.VerifyOutput, r.ErrorSummary,
 			r.ReconciliationDisposition, r.ReconciliationReason, r.ReconciliationActor, r.ReconciledAt,
-			r.CreatedAt, r.UpdatedAt,
+			r.CreatedAt, r.UpdatedAt, r.SemanticSnapshot,
 		)
 		if err != nil {
 			return err
 		}
 		n, _ := res.RowsAffected()
 		if n == 1 {
+			if onCreated != nil {
+				if err := onCreated(conn); err != nil {
+					return err // rolls back the run insert too
+				}
+			}
 			result = r
 			created = true
 			return nil
@@ -1059,7 +1116,7 @@ SELECT id, action_name, idempotency_key, input_json, input_hash, state, dispatch
        dispatch_owner, dispatch_generation, lease_expires_at,
        command_rendered, exit_code, target_output, verify_output, error_summary,
        reconciliation_disposition, reconciliation_reason, reconciliation_actor, reconciled_at,
-       retry_count, created_at, updated_at
+       retry_count, created_at, updated_at, tenant_id, principal_id, semantic_snapshot
 FROM runs`
 
 type rowScanner interface {
@@ -1075,7 +1132,7 @@ func scanRun(row rowScanner) (*RunRecord, error) {
 		&r.DispatchOwner, &r.DispatchGeneration, &r.LeaseExpiresAt,
 		&r.CommandRendered, &exitCode, &r.TargetOutput, &r.VerifyOutput, &r.ErrorSummary,
 		&r.ReconciliationDisposition, &r.ReconciliationReason, &r.ReconciliationActor, &r.ReconciledAt,
-		&r.RetryCount, &r.CreatedAt, &r.UpdatedAt,
+		&r.RetryCount, &r.CreatedAt, &r.UpdatedAt, &r.TenantID, &r.PrincipalID, &r.SemanticSnapshot,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound

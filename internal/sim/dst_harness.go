@@ -29,6 +29,25 @@ import (
 type DSTOptions struct {
 	Seed  uint64
 	Steps int
+	// Faults overrides the default network-only fault mix (T15 adds storage
+	// busy/crash, SIGKILL before/after a durable op, and lost acks).
+	Faults *dst.FaultConfig
+	// AllowFaults, when non-nil, restricts injection to these decision
+	// sequence numbers (used to replay a subset and to shrink).
+	AllowFaults []uint64
+	// HealRounds > 0 adds a heal phase after the schedule: every fault stops,
+	// connectivity is restored, and each round advances the logical clock,
+	// runs recovery and probes uncertain runs. Afterwards every run must be
+	// terminal or in an explicit state: UNCERTAIN, AWAITING_APPROVAL, or
+	// RETRYABLE_CONFLICT (never dispatched; the key may be safely reclaimed).
+	HealRounds int
+	// Mutant deliberately removes one guard, to prove the oracle fails:
+	// "probe_always_absent" replaces the reconciliation driver with one that
+	// reports CONFIRMED_ABSENT without looking (retry without evidence, I2).
+	Mutant string
+	// Recorder, if set, records every committed run-state transition of the
+	// real store (beneath the fault layer) for trace validation (v0.8 C3).
+	Recorder *TransitionRecorder
 }
 
 // DSTReport summarizes one deterministic real-kernel simulation run.
@@ -42,6 +61,15 @@ type DSTReport struct {
 	Probes     int
 	Approvals  int
 	Violations []string
+	// Faults lists the decision sequence numbers that injected a fault;
+	// FaultTraceHash identifies the full fault history bit for bit.
+	Faults         []uint64
+	FaultTraceHash string
+	// Unsettled lists runs still in a non-explicit state after healing.
+	Unsettled   []string
+	FinalStates map[string]int
+	// Findings are tolerated anomalies the oracle reports but does not fail.
+	Findings []string
 }
 
 func (r *DSTReport) OK() bool { return len(r.Violations) == 0 }
@@ -169,9 +197,15 @@ func RunDST(ctx context.Context, opts DSTOptions) (*DSTReport, error) {
 		NetworkTimeoutRate: 0.08,
 		Network5xxRate:     0.05,
 	}
+	if opts.Faults != nil {
+		faultCfg = *opts.Faults
+	}
 	env, err := dst.NewEnv(seed, faultCfg, targetHandler, nil)
 	if err != nil {
 		return nil, fmt.Errorf("dst.NewEnv: %w", err)
+	}
+	if opts.AllowFaults != nil {
+		env.Faults.AllowOnly(opts.AllowFaults...)
 	}
 
 	openSQLite := func() (*store.Store, error) {
@@ -223,12 +257,25 @@ func RunDST(ctx context.Context, opts DSTOptions) (*DSTReport, error) {
 		Client:          env.HTTP,
 	}
 
+	var driver reconcile.Driver = probeDriver
+	switch opts.Mutant {
+	case "":
+	case "probe_always_absent":
+		driver = absentDriver{}
+	default:
+		return nil, fmt.Errorf("unknown mutant %q", opts.Mutant)
+	}
+
 	restartNum := 0
 	var fb *dst.FaultyBackend
 	var srv *server.Server
 	buildServer := func() {
 		restartNum++
-		fb = dst.NewFaultyBackend(rawStore, env.Faults)
+		var inner store.Backend = rawStore
+		if opts.Recorder != nil {
+			inner = opts.Recorder.Wrap(rawStore)
+		}
+		fb = dst.NewFaultyBackend(inner, env.Faults)
 		srv = server.New(server.Options{
 			Config:     cfg,
 			Store:      fb,
@@ -241,8 +288,8 @@ func RunDST(ctx context.Context, opts DSTOptions) (*DSTReport, error) {
 				return fmt.Sprintf("run_%016x", env.RNG.Uint64())
 			},
 			Drivers: map[string]reconcile.Driver{
-				"pay":  probeDriver,
-				"wire": probeDriver,
+				"pay":  driver,
+				"wire": driver,
 			},
 		})
 	}
@@ -256,6 +303,7 @@ func RunDST(ctx context.Context, opts DSTOptions) (*DSTReport, error) {
 	observed := make(map[string]dstObservedRun)
 	var knownKeys []string
 	keyTarget := make(map[string]string)
+	keyBody := make(map[string][]byte)
 	nextKeyIdx := 0
 
 	doHTTP := func(method, path, key string, body []byte) (int, map[string]any) {
@@ -320,11 +368,13 @@ func RunDST(ctx context.Context, opts DSTOptions) (*DSTReport, error) {
 			if env.RNG.Intn(4) == 0 {
 				opName = "submit_pivot"
 				keyTarget[key] = "wire"
-				code, _ = doHTTP(http.MethodPost, "/proxy/wire/v1/wire", key, []byte(fmt.Sprintf(`{"amount":%d}`, 10+nextKeyIdx)))
+				keyBody[key] = []byte(fmt.Sprintf(`{"amount":%d}`, 10+nextKeyIdx))
+				code, _ = doHTTP(http.MethodPost, "/proxy/wire/v1/wire", key, keyBody[key])
 			} else {
 				opName = "submit_pay"
 				keyTarget[key] = "pay"
-				code, _ = doHTTP(http.MethodPost, "/proxy/pay/v1/charges", key, []byte(fmt.Sprintf(`{"amount":%d}`, 10+nextKeyIdx)))
+				keyBody[key] = []byte(fmt.Sprintf(`{"amount":%d}`, 10+nextKeyIdx))
+				code, _ = doHTTP(http.MethodPost, "/proxy/pay/v1/charges", key, keyBody[key])
 			}
 			knownKeys = append(knownKeys, key)
 
@@ -337,7 +387,10 @@ func RunDST(ctx context.Context, opts DSTOptions) (*DSTReport, error) {
 			if tgt == "wire" {
 				path = "/proxy/wire/v1/wire"
 			}
-			code, _ = doHTTP(http.MethodPost, path, key, []byte(`{"amount":10}`))
+			// Same key and same payload: a genuine client retry. (Before
+			// T15 the payload differed, so every duplicate was a 422
+			// mismatch and the retry/reconcile path was never simulated.)
+			code, _ = doHTTP(http.MethodPost, path, key, keyBody[key])
 
 		case roll < 75:
 			// Approve an AWAITING_APPROVAL run if one exists.
@@ -405,6 +458,57 @@ func RunDST(ctx context.Context, opts DSTOptions) (*DSTReport, error) {
 		checkInvariants(step)
 	}
 
+	// Heal: stop all faults, restore connectivity, and give recovery a
+	// bounded number of logical rounds.
+	if opts.HealRounds > 0 {
+		env.Faults.Quiesce()
+		if fb.IsKilled() {
+			buildServer()
+		}
+		for round := 1; round <= opts.HealRounds; round++ {
+			env.Clock.Advance(10 * time.Minute)
+			lead := store.Leadership{Owner: "dst-heal", Epoch: uint64(round), ExpiresAt: env.Clock.Now().Add(time.Hour)}
+			if sErr := srv.Sweep(ctx, lead); sErr != nil {
+				rep.Violations = append(rep.Violations, fmt.Sprintf("heal round %d: sweep failed with faults off: %v", round, sErr))
+			}
+			runs, _ := rawStore.ListRuns(ctx, 500)
+			sort.Slice(runs, func(i, j int) bool { return runs[i].IdempotencyKey < runs[j].IdempotencyKey })
+			for _, r := range runs {
+				if r.State != engine.StateUncertain {
+					continue
+				}
+				// Clients whose calls were in flight retry once connectivity
+				// returns, with the same key and payload; then an operator
+				// probe runs for anything still uncertain.
+				if body, ok := keyBody[r.IdempotencyKey]; ok {
+					path := "/proxy/pay/v1/charges"
+					if keyTarget[r.IdempotencyKey] == "wire" {
+						path = "/proxy/wire/v1/wire"
+					}
+					doHTTP(http.MethodPost, path, r.IdempotencyKey, body)
+				}
+				if cur, gErr := rawStore.GetRunByID(ctx, r.ID); gErr == nil && cur.State == engine.StateUncertain {
+					doHTTP(http.MethodPost, "/v1/runs/"+r.ID+"/probe", "", nil)
+				}
+			}
+			checkInvariants(steps + round)
+		}
+		runs, _ := rawStore.ListRuns(ctx, 500)
+		rep.FinalStates = map[string]int{}
+		for _, r := range runs {
+			rep.FinalStates[r.State]++
+			switch {
+			case store.IsTerminal(r.State), r.State == engine.StateUncertain, r.State == engine.StateAwaitingApproval, r.State == engine.StateRetryableConflict:
+			default:
+				rep.Unsettled = append(rep.Unsettled, r.IdempotencyKey+"="+r.State)
+			}
+		}
+		sort.Strings(rep.Unsettled)
+		for _, u := range rep.Unsettled {
+			rep.Violations = append(rep.Violations, "unsettled after heal: "+u)
+		}
+	}
+
 	// Final oracle checks: EffectOracle (NoDoubleExecution) + Ed25519 proof chain integrity.
 	targetMu.Lock()
 	for _, c := range applied {
@@ -427,7 +531,18 @@ func RunDST(ctx context.Context, opts DSTOptions) (*DSTReport, error) {
 	for _, r := range runs {
 		b, bErr := eng.BuildProof(ctx, r.ID)
 		if bErr != nil {
-			rep.Violations = append(rep.Violations, fmt.Sprintf("build proof key=%s: %v", r.IdempotencyKey, bErr))
+			// Admission commits the run row and its first signed event in one
+			// transaction (store.CreateRunWithEventIfNotExists), so a run with
+			// no audit record is a violation at every fault point.
+			rep.Violations = append(rep.Violations, fmt.Sprintf("build proof key=%s state=%s: %v", r.IdempotencyKey, r.State, bErr))
+			continue
+		}
+		if len(b.Events) == 0 || b.Events[0].EventType != proof.EventAdmitted {
+			first := "none"
+			if len(b.Events) > 0 {
+				first = b.Events[0].EventType
+			}
+			rep.Violations = append(rep.Violations, fmt.Sprintf("run key=%s state=%s: first signed event is %s, want %s", r.IdempotencyKey, r.State, first, proof.EventAdmitted))
 			continue
 		}
 		if len(b.Events) > 0 {
@@ -442,5 +557,16 @@ func RunDST(ctx context.Context, opts DSTOptions) (*DSTReport, error) {
 	}
 
 	rep.TraceHash = hex.EncodeToString(traceHash.Sum(nil))
+	rep.Faults = env.Faults.FaultSeqs()
+	rep.FaultTraceHash = env.Faults.TraceHash()
 	return rep, nil
+}
+
+// absentDriver is the "probe_always_absent" mutant: it claims the write did
+// not land without consulting the target.
+type absentDriver struct{}
+
+func (absentDriver) Name() string { return "mutant-absent" }
+func (absentDriver) Probe(context.Context, reconcile.ProbeRequest) reconcile.ProbeResult {
+	return reconcile.ProbeResult{Verdict: reconcile.VerdictConfirmedAbsent, Driver: "mutant-absent", Reason: "mutant: did not look"}
 }

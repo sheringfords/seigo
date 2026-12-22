@@ -1,0 +1,774 @@
+// Package conformance holds the v1.0 mutation suite: each mutant removes one
+// guard from the real source and the named oracle test must FAIL.
+//
+// Mutants are compiled with `go test -overlay`, so the working tree is never
+// modified. Every mutant first checks that its target text occurs exactly
+// once (a refactor that moves the guard makes the mutant fail loudly rather
+// than silently test nothing), then runs the oracle test unmutated (control,
+// must pass) and mutated (must fail).
+//
+// The DST harness carries one more mutant of its own ("probe_always_absent",
+// sim.TestT15_ReplayTwiceAndMinimizeFailingSchedule).
+//
+// The suite compiles each package several times, so it only runs when
+// SEIGO_MUTATION=1.
+package conformance
+
+import (
+	"bytes"
+	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+type mutant struct {
+	name      string
+	invariant string
+	file      string // repo-relative
+	old, new  string
+	// more holds additional replacements in the same file, for guards that
+	// are duplicated on purpose (defense in depth): removing only one would
+	// be an equivalent mutant.
+	more [][2]string
+	pkg  string // ./internal/...
+	run  string // -run regex of the oracle test
+}
+
+var mutants = []mutant{
+	{
+		name: "remove dispatch fence (owner+generation CAS on completion)", invariant: "I3",
+		file: "internal/store/store.go",
+		old:  "WHERE id = ? AND state = 'DISPATCHED' AND dispatch_owner = ? AND dispatch_generation = ?`,\n\t\t\tr.State,",
+		new:  "WHERE id = ? AND state = 'DISPATCHED' AND (dispatch_owner = ? OR 1) AND (dispatch_generation = ? OR 1)`,\n\t\t\tr.State,",
+		pkg:  "./internal/store", run: "^TestBackendContractSQLite$",
+	},
+	{
+		name: "remove shared ancestor budget charge", invariant: "I4",
+		file: "internal/store/relational_sqlite.go",
+		old:  "\t\t\tif _, err := conn.ExecContext(ctx, `UPDATE capability_leases SET used_calls = used_calls + 1, updated_at = ? WHERE lease_id = ?`, nowUTC, id); err != nil {",
+		new:  "\t\t\tif id != leaseID {\n\t\t\t\tcontinue\n\t\t\t}\n\t\t\tif _, err := conn.ExecContext(ctx, `UPDATE capability_leases SET used_calls = used_calls + 1, updated_at = ? WHERE lease_id = ?`, nowUTC, id); err != nil {",
+		pkg:  "./internal/linearize", run: "^TestRealCapabilityBudgetHistoryIsLinearizable$",
+	},
+	{
+		name: "skip the approval check on REST admission", invariant: "I2",
+		file: "internal/server/server.go",
+		old:  "(key=%s)\", r.Method, proof.RedactTextSecrets(upstreamURL), opKey),\n\t}); err != nil {\n\t\twriteJSON(w, http.StatusInternalServerError, map[string]any{\"error\": fmt.Sprintf(\"persist authorized event: %v\", err)})\n\t\treturn\n\t}\n\n\tif polRes.Decision == policy.DecisionRequireApproval {",
+		new:  "(key=%s)\", r.Method, proof.RedactTextSecrets(upstreamURL), opKey),\n\t}); err != nil {\n\t\twriteJSON(w, http.StatusInternalServerError, map[string]any{\"error\": fmt.Sprintf(\"persist authorized event: %v\", err)})\n\t\treturn\n\t}\n\n\tif false && polRes.Decision == policy.DecisionRequireApproval {",
+		pkg:  "./internal/server", run: "^TestT13_HintsNeverChangeAdmissionAndCacheIsScoped$",
+	},
+	{
+		name: "accept an expired DPoP proof", invariant: "I5",
+		file: "internal/lease/dpop.go",
+		old:  "if claims.IAT > now.Add(v.ClockSkew).Unix() || claims.IAT <= now.Add(-v.MaxAge-v.ClockSkew).Unix() {",
+		new:  "if claims.IAT > now.Add(v.ClockSkew).Unix() {",
+		// The replay cache independently refuses an entry whose expiry
+		// (iat+MaxAge+skew) has passed: same boundary, second guard.
+		more: [][2]string{{"if key == \"\" || !expiresAt.After(now) {", "if key == \"\" {"}},
+		pkg:  "./internal/lease", run: "^TestDPoPRejectsInvalidBindingsAndJOSE$",
+	},
+	{
+		name: "drop the memory epoch filter", invariant: "I8",
+		file: "internal/memory/retrieve.go",
+		old:  "\t\tcase e.Epoch > q.Epoch:",
+		new:  "\t\tcase false && e.Epoch > q.Epoch:",
+		pkg:  "./internal/memory", run: "^TestT12_RetrievalIsolationAndOriginOccupancy$",
+	},
+	{
+		name: "drop the stored-request integrity check", invariant: "I1",
+		file: "internal/server/stored_integrity.go",
+		old:  "\treturn errStoredRequestCorrupt\n}",
+		new:  "\treturn nil\n}",
+		pkg:  "./internal/server", run: "^TestT15_PhysicalCorruptionNeverAuthorizesADifferentRequest$",
+	},
+	{
+		name: "drop the profile case-fold rule", invariant: "I6",
+		file: "internal/protocol/jcs.go",
+		old:  "if prev, dup := folded[FoldKey(k)]; dup {",
+		new:  "if prev, dup := folded[FoldKey(k)]; dup && false {",
+		pkg:  "./internal/server", run: "^TestT15_MCPEnvelopeCaseVariantCannotSmuggleATool$",
+	},
+	{
+		name: "speculate a non-observational tool", invariant: "I9",
+		file: "internal/speculate/speculator.go",
+		old:  "if !ok || !reg.Observational || reg.Effect != protocol.EffectReadOnly || reg.SingleUse || reg.ConsumesApproval {",
+		new:  "if !ok {",
+		pkg:  "./internal/speculate", run: "^TestT13_SpeculativeMutationRefusedWithoutExecution$",
+	},
+	{
+		name: "probe credential origin taken from the rendered URL", invariant: "I6",
+		file: "internal/reconcile/http.go",
+		old:  "staticTemplateOrigin(d.URL)",
+		new:  "staticTemplateOrigin(renderedURL)",
+		pkg:  "./internal/server", run: "^TestT11_CredentialDestinationAndOutputEscape$",
+	},
+	{
+		name: "sweep deadline from the wall clock", invariant: "progress (T15 heal)",
+		file: "internal/server/maintenance.go",
+		old:  "sweepCtx, cancel := context.WithTimeout(ctx, leadership.ExpiresAt.Sub(s.now()))",
+		new:  "sweepCtx, cancel := context.WithDeadline(ctx, leadership.ExpiresAt)",
+		pkg:  "./internal/sim", run: "^TestT15_StorageFaultsThenHealSettles$",
+	},
+	{
+		// Restores the v0.7 behaviour: the tenant header selects the scope.
+		name: "tenant taken from the X-Seigo-Tenant-Id header", invariant: "I3",
+		file: "internal/server/problem.go",
+		old:  "\treturn s.boundTenant(p)\n}",
+		new:  "\tif h := strings.TrimSpace(r.Header.Get(HeaderTenantID)); h != \"\" {\n\t\treturn h\n\t}\n\treturn s.boundTenant(p)\n}",
+		more: [][2]string{
+			{"asserted != \"\" && asserted != bound {", "asserted != \"\" && false {"},
+			{"\tif len(values) > 1 {", "\tif false {"},
+		},
+		pkg: "./internal/server", run: "^TestTenantBinding_ForgedTenantCannotReplanRefund$",
+	},
+	{
+		name: "execute shell actions over HTTP without the opt-in", invariant: "I2 (T11 credential isolation)",
+		file: "internal/server/server.go",
+		old:  "if !isProxy && !s.allowShell {",
+		new:  "if false {",
+		more: [][2]string{{"} else if !s.allowShell {", "} else if false {"}},
+		pkg:  "./internal/server", run: "^TestShellActions_RefusedOverHTTPByDefault$",
+	},
+	{
+		name: "trust the downstream readOnlyHint by default", invariant: "I2",
+		file: "internal/proxy/proxy.go",
+		old:  "\tif !p.trustHints {\n\t\treturn false\n\t}\n",
+		new:  "",
+		pkg:  "./internal/proxy", run: "^TestStdioProxy_HostileReadOnlyHintStillNeedsApproval$",
+	},
+	{
+		// The run row commits even when its first signed event fails.
+		name: "admission commits without its signed event", invariant: "I1 (evidence before effect)",
+		file: "internal/store/store.go",
+		old:  "return err // rolls back the run insert too",
+		new:  "_ = err",
+		pkg:  "./internal/store", run: "^TestAtomicAdmissionSQLite$",
+	},
+	{
+		name: "forward any HTTP-MCP method", invariant: "I2 (admission before effect)",
+		file: "internal/server/server.go",
+		old:  "if !allow.Allows(rpcReq.Method) {",
+		new:  "if !allow.Allows(rpcReq.Method) && false {",
+		pkg:  "./internal/server", run: "^TestHTTPMCP_MethodAllowlistFailsClosed$",
+	},
+	{
+		name: "forward any stdio MCP method", invariant: "I2 (admission before effect)",
+		file: "internal/proxy/proxy.go",
+		old:  "if req.Method != protocol.MCPToolsCall && !p.methods.Allows(req.Method) {",
+		new:  "if false {",
+		pkg:  "./internal/proxy", run: "^TestStdioProxy_MethodAllowlistFailsClosed$",
+	},
+	{
+		name: "approval token jti reusable", invariant: "I5 (one-shot approval)",
+		file: "internal/server/approval_token.go",
+		old:  "\t\tif exists {\n\t\t\treturn nil, errApprovalTokenReused",
+		new:  "\t\tif false {\n\t\t\treturn nil, errApprovalTokenReused",
+		pkg:  "./internal/server", run: "^TestApprovalToken_OneShotBoundToRunApproverAndIncarnation$",
+	},
+	{
+		name: "approval token not bound to its run", invariant: "I5 (one-shot approval)",
+		file: "internal/server/approval_token.go",
+		old:  "case p.RunID != run.ID:",
+		new:  "case false:",
+		pkg:  "./internal/server", run: "^TestApprovalToken_OneShotBoundToRunApproverAndIncarnation$",
+	},
+	{
+		name: "operators see every tenant", invariant: "I3 (tenant isolation)",
+		file: "internal/server/tenant_rbac.go",
+		old:  "if !p.Enforced || s.isGlobalOperator(p) {",
+		new:  "if true {",
+		pkg:  "./internal/server", run: "^TestOperatorRBAC_TenantScopedByDefaultGlobalByOptIn$",
+	},
+	{
+		name: "witness conflict not escalated", invariant: "I4 (no blind replay)",
+		file: "internal/reconcile/witnesses.go",
+		old:  "case len(committed) > 0 && len(absent) > 0:",
+		new:  "case false:",
+		pkg:  "./internal/server", run: "^TestWitnessConflict_ProbeKeepsRunUncertain$",
+	},
+	{
+		name: "absence confirmed by a single witness", invariant: "I4 (no blind replay)",
+		file: "internal/reconcile/witnesses.go",
+		old:  "case len(absent) == len(results):",
+		new:  "case len(absent) > 0 && len(committed) == 0:",
+		pkg:  "./internal/reconcile", run: "^TestWitnesses_ConflictEscalatesAndAbsenceNeedsUnanimity$",
+	}, // v0.8 Phase B.
+	{
+		name: "policy revision drift ignored", invariant: "I9 (semantic snapshot)",
+		file: "internal/server/semantic.go",
+		old:  "if cur.PolicyRev != pinned.PolicyRev {",
+		new:  "if false {",
+		pkg:  "./internal/server", run: "^TestPhaseBPolicyDriftRefusesApproval$",
+	},
+	{
+		name: "tool schema drift ignored (phantom tool)", invariant: "I9 (semantic snapshot)",
+		file: "internal/server/semantic.go",
+		old:  "if cur.ToolSchemaHash != pinned.ToolSchemaHash {",
+		new:  "if false {",
+		pkg:  "./internal/server", run: "^TestPhaseBToolSchemaDriftAndPhantomTool$",
+	},
+	{
+		name: "dispatch gate skips the snapshot check", invariant: "I9 (semantic snapshot)",
+		file: "internal/server/epoch_gate.go",
+		old:  "if err := s.checkSnapshot(ctx, run); err != nil {",
+		new:  "if err := s.checkSnapshot(ctx, run); false && err != nil {",
+		pkg:  "./internal/server", run: "^TestPhaseBPolicyDriftRefusesResumeAtDispatchGate$",
+	},
+	{
+		name: "rollback does not abandon the epoch", invariant: "I8 (T12 epoch abandonment)",
+		file: "internal/server/epoch_gate.go",
+		old:  "_, err = c.Abandon(ctx, actor, session, oldActive, successor, checkpoint, reason)",
+		new:  "_, err = c.Ledger(ctx, session)",
+		pkg:  "./internal/server", run: "^TestPhaseBRollbackAbandonsAwaitingRun$",
+	},
+	{
+		name: "egress gate admits an abandoned intent", invariant: "I8 (T12 epoch abandonment)",
+		file: "internal/server/epoch_gate.go",
+		old:  "\tcase err == nil:\n",
+		new:  "\tcase err == nil, errors.Is(err, epoch.ErrEpochAbandoned):\n",
+		pkg:  "./internal/server", run: "^TestPhaseBAbandonedIntentRefusedAtEgressGate$",
+	},
+	{
+		name: "resource frontier not claimed before dispatch", invariant: "I10 (resource frontier)",
+		file: "internal/server/epoch_gate.go",
+		old:  "if g := s.frontierGate(ctx, run, true); g != nil {",
+		new:  "if g := (*gateError)(nil); g != nil {",
+		pkg:  "./internal/server", run: "^TestPhaseBStaleResourceFrontierRefused$",
+	},
+	{
+		name: "frontier upsert accepts an older epoch", invariant: "I10 (resource frontier)",
+		file: "internal/store/v8.go",
+		old:  "WHERE resource_frontiers.epoch <= excluded.epoch`",
+		new:  "WHERE 1 = 1`",
+		pkg:  "./internal/store", run: "^TestV8SQLiteUpgradePreservesLegacyRowsAndFrontiers$",
+	},
+	{
+		name: "abandoned-epoch memory stays readable", invariant: "I8 (T12 epoch abandonment)",
+		file: "internal/server/wiring.go",
+		old:  "return !st.SupersededEpoch[e.Epoch]",
+		new:  "return st != nil",
+		pkg:  "./internal/server", run: "^TestPhaseBAbandonedEpochMemoryExcluded$",
+	},
+	{
+		name: "semantic snapshot never drifts (multi-agent DST oracle)", invariant: "I9 (phantom-tool)",
+		file: "internal/server/semantic.go",
+		old:  "if len(fields) > 0 {",
+		new:  "if false && len(fields) > 0 {",
+		pkg:  "./internal/sim", run: "^TestMultiAgentDSTZeroAnomalies$",
+	},
+	{
+		name: "repair region is the whole saga", invariant: "I6 (minimal-region repair)",
+		file: "internal/tx/repair.go",
+		old:  "region := Region(s, failed)",
+		new:  "region := append([]string(nil), s.StepOrder...)",
+		pkg:  "./internal/tx", run: "^TestRepairCompensatesOnlyTheMinimalRegion$",
+	},
+	{
+		name: "repair ignores the retry policy", invariant: "I6 (minimal-region repair)",
+		file: "internal/tx/repair.go",
+		old:  "if st.State != StepPending || st.Attempts >= st.Policy.retries() {",
+		new:  "if true {",
+		pkg:  "./internal/tx", run: "^TestRepairRetriesForwardFirst$",
+	},
+	{
+		name: "repair lease ignored after a crash", invariant: "I6 (minimal-region repair)",
+		file: "internal/tx/repair.go",
+		old:  "if s.Repair.Owner != owner && s.Repair.leaseHeld(now) {",
+		new:  "if false && s.Repair.leaseHeld(now) {",
+		pkg:  "./internal/tx", run: "^TestRepairCrashRecovery$",
+	},
+	{
+		name: "envelope not bound to the request body", invariant: "I7 (T10 HTTP envelopes)",
+		file: "internal/server/ifc_scopes.go",
+		old:  "if !tree.MatchesPayload(body) {",
+		new:  "if false && !tree.MatchesPayload(body) {",
+		pkg:  "./internal/server", run: "^TestPhaseCEnvelopeEnforcementLive$",
+	},
+	{
+		name: "envelope sensitive fields ignored", invariant: "I7 (T10 HTTP envelopes)",
+		file: "internal/server/ifc_scopes.go",
+		old:  "sensitive = target.IFC.SensitiveFields",
+		new:  "sensitive = nil",
+		pkg:  "./internal/server", run: "^TestPhaseCEnvelopeEnforcementLive$",
+	},
+	{
+		name: "exception producer chosen by the caller", invariant: "I7 (T10 HTTP envelopes)",
+		file: "internal/server/ifc_scopes.go",
+		old:  "if strings.TrimSpace(e.Producer) != pName {",
+		new:  "if false && strings.TrimSpace(e.Producer) != pName {",
+		pkg:  "./internal/server", run: "^TestPhaseCEnvelopeEnforcementLive$",
+	},
+	{
+		name: "APPA exit accepts a free-form string", invariant: "I7 (APPA exit channel)",
+		file: "internal/ifc/scope.go",
+		old:  "if str == allowed {",
+		new:  "if str == allowed || str != \"\" {",
+		pkg:  "./internal/server", run: "^TestPhaseCAPPAScopeLive$",
+	},
+	{
+		name: "APPA failed exit can be retried", invariant: "I7 (APPA exit channel)",
+		file: "internal/ifc/scope.go",
+		old:  "c.State, c.CloseReason = ScopeDiscarded, \"nonconforming_exit\"",
+		new:  "c.CloseReason = \"nonconforming_exit\"",
+		pkg:  "./internal/server", run: "^TestPhaseCAPPAScopeLive$",
+	},
+	{
+		name: "child-scope egress judged with the parent's labels", invariant: "I7 (APPA exit channel)",
+		file: "internal/server/protocol_ifc.go",
+		old:  "explicitLabels = explicitLabels.Join(ls)",
+		new:  "explicitLabels = explicitLabels.Join(ifc.LabelSet{}); _ = ls",
+		// The labels of every active child are joined too: second guard.
+		more: [][2]string{{"explicitLabels = explicitLabels.Join(childTaint)", ""}},
+		pkg:  "./internal/server", run: "^TestPhaseCAPPAScopeLive$",
+	},
+	{
+		name: "memory read-up does not taint the reader", invariant: "I7 (cross-session memory taint)",
+		file: "internal/server/wiring.go",
+		old:  "_, err := s.ifcTracker.RecordObservation(ctx, ref, \"memory_read\", ls)",
+		new:  "_, err := s.ifcTracker.PrincipalLabels(ctx, ref.Principal)",
+		pkg:  "./internal/server", run: "^TestPhaseCMemoryTaintSurvivesRestart$",
+	},
+	{
+		name: "merkle inclusion ignores the root", invariant: "I4 (Merkle epoch roots)",
+		file: "internal/proof/merkle.go",
+		old:  "if !bytes.Equal(r, root) {",
+		new:  "if false && !bytes.Equal(r, root) {",
+		pkg:  "./internal/proof", run: "^TestMerkleInclusionProofsExhaustive$",
+	},
+	{
+		name: "epoch root chain link unchecked", invariant: "I4 (Merkle epoch roots)",
+		file: "internal/proof/merkle.go",
+		old:  "if er.PrevRootHash != prev {",
+		new:  "if false && er.PrevRootHash != prev {",
+		pkg:  "./internal/proof", run: "^TestEpochRootChainDetectsTamperOmissionTruncationAndGaps$",
+	},
+	{
+		name: "epoch root signature unchecked", invariant: "I4 (Merkle epoch roots)",
+		file: "internal/proof/merkle.go",
+		old:  "if err != nil || !ed25519.Verify(pub, d, sig) {",
+		new:  "if err != nil || len(sig)+len(d) < 0 {",
+		pkg:  "./internal/proof", run: "^TestEpochRootChainDetectsTamperOmissionTruncationAndGaps$",
+	},
+	{
+		name: "semantic gate removed (caught by trace validation)", invariant: "C3 (trace validation, SeigoMultiAgent)",
+		file: "internal/server/semantic.go",
+		old:  "if len(fields) > 0 {",
+		new:  "if false && len(fields) > 0 {",
+		pkg:  "./internal/conformance", run: "^TestMultiAgentDSTTracesConformToSpec$",
+	},
+	{
+		name: "kernel trace validator ignores LegalTransitions", invariant: "C3 (trace validation, SeigoKernel)",
+		file: "internal/conformance/tracecheck.go",
+		old:  "case seen && !ks.Legal[[2]string{prev, t.To}]:",
+		new:  "case false && seen && !ks.Legal[[2]string{prev, t.To}]:",
+		pkg:  "./internal/conformance", run: "^TestKernelTraceValidatorRejectsDivergence$",
+	},
+	{
+		name: "tenant IDs share one namespace", invariant: "I3 (tenant-scoped epochs and sagas)",
+		file: "internal/server/tenant_scope.go",
+		old:  "if tenant == \"\" || tenant == \"default\" {",
+		new:  "if tenant != \"\" {",
+		pkg:  "./internal/server", run: "^TestCrossTenantOperatorCannotTouchAnotherTenant$",
+	},
+	{
+		name: "another tenant's scoped ID accepted", invariant: "I3 (tenant-scoped epochs and sagas)",
+		file: "internal/server/tenant_scope.go",
+		old:  "if !ok || (tenant != own && !s.isGlobalOperator(p)) {",
+		new:  "if !ok || (false && tenant != own) {",
+		pkg:  "./internal/server", run: "^TestCrossTenantOperatorCannotTouchAnotherTenant$",
+	},
+	{
+		name: "operator acts on another tenant's principal", invariant: "I3 (tenant-scoped memory and quarantine)",
+		file: "internal/server/tenant_scope.go",
+		old:  "return s.boundTenant(authPrincipal{Principal: target, Enforced: true}) == s.boundTenant(p)",
+		new:  "return true",
+		pkg:  "./internal/server", run: "^TestCrossTenantOperatorCannotTouchAnotherTenant$",
+	},
+	{
+		name: "operator quarantines another tenant's run", invariant: "I3 (tenant-scoped memory and quarantine)",
+		file: "internal/server/tenant_scope.go",
+		old:  "if err == nil && !ok {",
+		new:  "if false && !ok {",
+		pkg:  "./internal/server", run: "^TestCrossTenantOperatorCannotTouchAnotherTenant$",
+	},
+	{
+		name: "stale IFC clearance ignored", invariant: "I7 (clearance at dispatch)",
+		file: "internal/server/ifc_admission.go",
+		old:  "return &ifcClearanceError{refusal.Error, refusal.Detail}",
+		new:  "return nil",
+		pkg:  "./internal/server", run: "^TestApprovalReverifiesIFCClearance$",
+	},
+	{
+		name: "dispatch gate skips the IFC clearance", invariant: "I7 (clearance at dispatch)",
+		file: "internal/server/epoch_gate.go",
+		old:  "if g := s.ifcClearanceGate(ctx, run, \"dispatch-gate\"); g != nil {",
+		new:  "if g := s.ifcClearanceGate(ctx, run, \"dispatch-gate\"); false && g != nil {",
+		pkg:  "./internal/server", run: "^TestDispatchGateReverifiesIFCClearance$",
+	},
+	{
+		name: "approval skips the IFC clearance", invariant: "I7 (clearance at dispatch)",
+		file: "internal/server/server.go",
+		old:  "if g := s.ifcClearanceGate(r.Context(), *run, \"approval-gate\"); g != nil {",
+		new:  "if g := s.ifcClearanceGate(r.Context(), *run, \"approval-gate\"); false && g != nil {",
+		pkg:  "./internal/server", run: "^TestApprovalReverifiesIFCClearance$",
+	},
+	{
+		name: "admitted envelope digest unchecked", invariant: "I7 (clearance at dispatch)",
+		file: "internal/server/ifc_admission.go",
+		old:  "if !ok || json.Unmarshal(raw, &ev) != nil ||\n\t\t\theaderDigest(ev.Envelope) != adm.EnvelopeSHA256 || headerDigest(ev.Exceptions) != adm.ExceptionsSHA256 {",
+		new:  "if ok && json.Unmarshal(raw, &ev) != nil {",
+		pkg:  "./internal/server", run: "^TestApprovalReverifiesStoredEnvelope$",
+	},
+	{
+		name: "exit shape may change at exit", invariant: "I7 (APPA exit channel)",
+		file: "internal/ifc/scope.go",
+		old:  "if changed {",
+		new:  "if false && changed {",
+		pkg:  "./internal/server", run: "^TestAPPAExitShapeFixedAtFork$",
+	},
+	{
+		name: "active child scope does not restrict unnamed egress", invariant: "I7 (APPA active scopes)",
+		file: "internal/server/protocol_ifc.go",
+		old:  "childTaint, cerr := s.ifcScopes.ActivePrincipalLabels(r.Context(), pName)",
+		new:  "childTaint, cerr := ifc.LabelSet{}, error(nil)",
+		pkg:  "./internal/server", run: "^TestPhaseCAPPAScopeLive$",
+	},
+	{
+		name: "repair repeats an uncertain inverse", invariant: "I6 (at most one unverified inverse)",
+		file: "internal/tx/repair.go",
+		old:  "if held = !opts.IdempotentCompensate && unresolved(st); held {",
+		new:  "if held = false && unresolved(st); held {",
+		pkg:  "./internal/tx", run: "^TestRepairCrashRecovery$",
+	},
+	{
+		name: "saga repeats an uncertain inverse", invariant: "I6 (at most one unverified inverse)",
+		file: "internal/tx/saga.go",
+		old:  "held = !cfg.idempotent && unresolved(st)",
+		new:  "held = false && unresolved(st)",
+		pkg:  "./internal/tx", run: "^TestSagaCompensationNotRepeatedAfterUnknownOutcome$",
+	},
+	{
+		name: "late compensation outcome overwrites a newer attempt", invariant: "I6 (compensation CAS)",
+		file: "internal/tx/saga.go",
+		old:  "if st == nil || holder != owner || st.CompAttemptID != attemptID || st.State != StepCompensating {",
+		new:  "if st == nil {",
+		pkg:  "./internal/tx", run: "^TestStaleRepairCompletionRefused$",
+	},
+	{
+		name: "commit accepted on a compensated step", invariant: "I6 (saga transitions)",
+		file: "internal/tx/saga.go",
+		old:  "if st.State != StepPending {",
+		new:  "if false && st.State != StepPending {",
+		// The saga state machine rejects the transition too: second guard.
+		more: [][2]string{{"if err := validateSagaMutation(current, s); err != nil {", "if err := validateSagaMutation(current, s); false && err != nil {"}},
+		pkg:  "./internal/tx", run: "^TestCommitStepOnlyFromPending$",
+	},
+	{
+		name: "unsolicited HTTP-MCP response forwarded", invariant: "I2 (MCP response correlation)",
+		file: "internal/server/mcp_server_requests.go",
+		old:  "if _, ok := open[k]; k == \"\" || !ok {",
+		new:  "if _, ok := open[k]; false && !ok {",
+		pkg:  "./internal/server", run: "^TestHTTPMCPResponseCorrelation$",
+	},
+	{
+		name: "HTTP-MCP response not consumed on match", invariant: "I2 (MCP response correlation)",
+		file: "internal/server/mcp_server_requests.go",
+		old:  "delete(open, k)",
+		new:  "_ = k",
+		pkg:  "./internal/server", run: "^TestHTTPMCPResponseCorrelation$",
+	},
+	{
+		name: "unsolicited stdio MCP response forwarded", invariant: "I2 (MCP response correlation)",
+		file: "internal/proxy/proxy.go",
+		old:  "if solicited {",
+		new:  "if solicited || req.Method == \"\" {",
+		pkg:  "./internal/proxy", run: "^TestStdioProxy_MethodAllowlistFailsClosed$",
+	},
+	{
+		name: "unrecorded tools/list delivered", invariant: "I9 (snapshot observation)",
+		file: "internal/server/server.go",
+		old:  "oerr := s.recordToolsList(r.Context(), targetName, rawBody, contentType, body)",
+		new:  "oerr := s.recordToolsList(r.Context(), targetName, rawBody, contentType, body); oerr = nil",
+		pkg:  "./internal/server", run: "^TestToolsListObservationFailsClosed$",
+	},
+	{
+		name: "quarantine follows lineage into another tenant", invariant: "I3 (tenant-scoped memory and quarantine)",
+		file: "internal/airlock/quarantine.go",
+		old:  "ok, err := lim.run(id)",
+		new:  "ok, err := true, error(nil)",
+		pkg:  "./internal/server", run: "^TestQuarantineStaysInsideTenant$",
+	},
+	{
+		name: "quarantine target not resolved in the caller's tenant", invariant: "I3 (tenant-scoped memory and quarantine)",
+		file: "internal/server/tenant_scope.go",
+		old:  "scoped, err := s.scopeCallerID(p, target)",
+		new:  "scoped, err := target, error(nil)",
+		pkg:  "./internal/server", run: "^TestQuarantineStaysInsideTenant$",
+	},
+	{
+		name: "epoch rollback without a tenant predicate", invariant: "I3 (tenant-scoped memory and quarantine)",
+		file: "internal/store/relational_sqlite.go",
+		old:  "WHERE grounded = 0 AND tenant_id = ? AND session_id = ?",
+		new:  "WHERE grounded = 0 AND (tenant_id = ? OR 1=1) AND session_id = ?",
+		pkg:  "./internal/store", run: "^TestMemoryRollbackTenantSQLite$",
+	},
+	{
+		name: "transaction rollback without a tenant predicate", invariant: "I3 (tenant-scoped memory and quarantine)",
+		file: "internal/store/relational_sqlite.go",
+		old:  "WHERE grounded = 0 AND tenant_id = ? AND tx_id = ?",
+		new:  "WHERE grounded = 0 AND (tenant_id = ? OR 1=1) AND tx_id = ?",
+		pkg:  "./internal/store", run: "^TestMemoryRollbackTenantSQLite$",
+	},
+	{
+		name: "rollback fence covers every tenant", invariant: "I3 (tenant-scoped memory and quarantine)",
+		file: "internal/store/relational_sqlite.go",
+		old:  "WHERE tenant_id IN (?, '*') AND (",
+		new:  "WHERE (tenant_id IN (?, '*') OR 1=1) AND (",
+		pkg:  "./internal/store", run: "^TestMemoryRollbackTenantSQLite$",
+	},
+	{
+		name: "stored IFC context not covered by the input hash", invariant: "I1 (admitted IFC context)",
+		file: "internal/server/stored_integrity.go",
+		old:  "if ifcCtx, ok := inputs[inputIFCContext]; ok {",
+		new:  "if ifcCtx, ok := inputs[inputIFCContext]; false && ok {",
+		pkg:  "./internal/server", run: "^TestStoredIFCContextIsIntegrityChecked$",
+	},
+	{
+		name: "caller supplies a step's execution state", invariant: "I6 (saga transitions)",
+		file: "internal/tx/saga.go",
+		old:  "\t\tEffect: step.Effect, Policy: step.Policy,\n",
+		new:  "\t\tEffect: step.Effect, Policy: step.Policy, Repaired: step.Repaired, RunID: step.RunID,\n",
+		pkg:  "./internal/server", run: "^TestTxStepIgnoresServerOwnedFields$",
+	},
+	{
+		name: "ambiguous tools/list accepted", invariant: "I9 (snapshot observation)",
+		file: "internal/server/semantic.go",
+		old:  "if err := msgs[i].CheckUnambiguous(); err != nil {",
+		new:  "if err := msgs[i].CheckUnambiguous(); false && err != nil {",
+		pkg:  "./internal/server", run: "^TestWithheldToolsListLeavesNothing$",
+	},
+	{
+		name: "memory query ignores the tenant", invariant: "I3 (tenant-scoped memory and quarantine)",
+		file: "internal/memory/memory.go",
+		old:  "if e.Tenant != opts.Tenant || e.Principal",
+		new:  "if e.Principal",
+		pkg:  "./internal/server", run: "^TestMemoryTenantBoundary$",
+	},
+	{
+		name: "failed frontier claim uses up the epoch approval", invariant: "I8 (epoch approvals)",
+		file: "internal/server/epoch_gate.go",
+		old:  "if admitted {",
+		new:  "if false && admitted {",
+		pkg:  "./internal/server", run: "^TestStaleFrontierKeepsEpochApproval$",
+	},
+	{
+		name: "frontier claimed before the epoch approval is checked", invariant: "I10 (resource frontier)",
+		file: "internal/server/epoch_gate.go",
+		old:  "if g := s.frontierGate(ctx, run, false); g != nil {",
+		new:  "if g := s.frontierGate(ctx, run, true); g != nil {",
+		pkg:  "./internal/server", run: "^TestRefusedApprovalLeavesFrontierUnchanged$",
+	},
+	{
+		name: "run's own quarantine ignored", invariant: "I3 (tenant-scoped memory and quarantine)",
+		file: "internal/guard/kernel.go",
+		old:  "RunID: req.RunID, TxID",
+		new:  "TxID",
+		pkg:  "./internal/server", run: "^TestQuarantinedRunCannotBeApproved$",
+	},
+	{
+		name: "run ID compared with saga quarantines", invariant: "I3 (tenant-scoped memory and quarantine)",
+		file: "internal/airlock/quarantine.go",
+		old:  "candidates = append(candidates, \"run:\"+rid)",
+		new:  "candidates = append(candidates, \"run:\"+rid, \"tx:\"+rid)",
+		pkg:  "./internal/server", run: "^TestRunAndSagaQuarantinesDoNotCollide$",
+	},
+	{
+		name: "stored run without a path not checked", invariant: "I1 (admitted request)",
+		file: "internal/server/stored_integrity.go",
+		old:  "return nil, true, errors.New(\"stored request has no path\")",
+		new:  "return nil, false, nil",
+		pkg:  "./internal/server", run: "^TestStoredRunWithoutPathFailsClosed$",
+	},
+	{
+		name: "ambiguous MCP response reported as success", invariant: "I2 (MCP outcome)",
+		file: "internal/server/server.go",
+		old:  "respBody); envErr != nil {",
+		new:  "respBody); false && envErr != nil {",
+		pkg:  "./internal/server", run: "^TestAmbiguousMCPOutcomeIsUncertain$",
+	},
+	{
+		name: "ambiguous MCP response cached", invariant: "I2 (MCP response correlation)",
+		file: "internal/server/wiring.go",
+		old:  "if w.Header().Get(headerMCPWarning) == \"\" && !capture",
+		new:  "if !capture",
+		pkg:  "./internal/server", run: "^TestAmbiguousReadIsNotCached$",
+	},
+	{
+		name: "ambiguous stdio server request remembered", invariant: "I2 (MCP response correlation)",
+		file: "internal/proxy/proxy.go",
+		old:  "key != \"\" && protocol.CheckExactEnvelopeMembers(line) == nil {",
+		new:  "key != \"\" {",
+		pkg:  "./internal/proxy", run: "^TestStdioAmbiguousDownstreamMessages$",
+	},
+	{
+		name: "message with result and error accepted", invariant: "I2 (MCP outcome)",
+		file: "internal/protocol/methods.go",
+		old:  "hasResult && hasError {",
+		new:  "false && hasResult && hasError {",
+		pkg:  "./internal/server", run: "^TestAmbiguousMCPOutcomeIsUncertain$",
+	},
+	{
+		name: "malformed SSE event skipped", invariant: "I2 (MCP outcome)",
+		file: "internal/server/server.go",
+		old:  "if !ok || bytes.HasPrefix(",
+		new:  "if false && !ok || bytes.HasPrefix(",
+		pkg:  "./internal/server", run: "^TestDetectMCPErrorReadsEveryEvent$",
+	},
+	{
+		name: "ambiguous HTTP outcome retried", invariant: "I2 (no blind replay)",
+		file: "internal/server/server.go",
+		old:  "if !ambiguous && config.ProbeFree",
+		new:  "if config.ProbeFree",
+		pkg:  "./internal/server", run: "^TestAmbiguousOutcomeIsNotRetried$",
+	},
+	{
+		name: "ambiguous HTTP outcome retried after an absent probe", invariant: "I2 (no blind replay)",
+		file: "internal/server/server.go",
+		old:  "if ambiguous {\n\t\t\t\t\tprobeEv",
+		new:  "if false {\n\t\t\t\t\tprobeEv",
+		pkg:  "./internal/server", run: "^TestAmbiguousOutcomeIsNotRetried$",
+	},
+	{
+		name: "ambiguous stdio outcome retried", invariant: "I2 (no blind replay)",
+		file: "internal/proxy/proxy.go",
+		old:  "!protocol.IsAmbiguousReply(existing.ErrorSummary) && config",
+		new:  "config",
+		pkg:  "./internal/proxy", run: "^TestStdioAmbiguousReplyIsNotRetried$",
+	},
+	{
+		name: "ambiguous stdio outcome retried after an absent probe", invariant: "I2 (no blind replay)",
+		file: "internal/proxy/proxy.go",
+		old:  "if protocol.IsAmbiguousReply(existing.ErrorSummary) {",
+		new:  "if false {",
+		pkg:  "./internal/proxy", run: "^TestStdioAmbiguousReplyIsNotRetried$",
+	},
+	{
+		name: "ambiguous stdio reply recorded as reported", invariant: "I2 (MCP outcome)",
+		file: "internal/proxy/proxy.go",
+		old:  "_ = p.markUncertain(finCtx",
+		new:  "_ = p.transitionUncertain(finCtx",
+		pkg:  "./internal/proxy", run: "^TestStdioAmbiguousReplyIsNotRetried$",
+	},
+	{
+		name: "message with method and result accepted", invariant: "I2 (MCP response correlation)",
+		file: "internal/protocol/methods.go",
+		old:  "if _, both := top[k]; both {",
+		new:  "if _, both := top[k]; false && both {",
+		pkg:  "./internal/server", run: "^TestUnreadableResponseRecordsNoServerRequest$",
+	},
+	{
+		name: "dispatch gate skips the quarantine", invariant: "I3 (tenant-scoped memory and quarantine)",
+		file: "internal/server/epoch_gate.go",
+		old:  "s.ownerID)); err != nil {",
+		new:  "s.ownerID)); false && err != nil {",
+		pkg:  "./internal/server", run: "^TestDispatchGateChecksQuarantine$",
+	},
+	{
+		name: "agent named * is the wildcard", invariant: "I3 (tenant-scoped memory and quarantine)",
+		file: "internal/airlock/quarantine.go",
+		old:  "if kind == KindAgent && target == wildcard {",
+		new:  "if false && kind == KindAgent && target == wildcard {",
+		pkg:  "./internal/server", run: "^TestWildcardQuarantineNeedsGlobalOperator$",
+	},
+	{
+		name: "wildcard quarantine without a global operator", invariant: "I3 (tenant-scoped memory and quarantine)",
+		file: "internal/server/tenant_scope.go",
+		old:  "\t\tif !s.isGlobalOperator(p) {\n\t\t\treturn \"\", \"\", errWildcardScope",
+		new:  "\t\tif p.Enforced && !s.isGlobalOperator(p) {\n\t\t\treturn \"\", \"\", errWildcardScope",
+		pkg:  "./internal/server", run: "^TestWildcardRefusedWithoutAuthentication$",
+	},
+	{
+		name: "legacy run matches any request", invariant: "I1 (admitted request)",
+		file: "internal/server/stored_integrity.go",
+		old:  "checkable && maps.Equal(stored, descriptor)",
+		new:  "checkable && (true || maps.Equal(stored, descriptor))",
+		pkg:  "./internal/server", run: "^TestLegacyWholeInputHashRun$",
+	},
+	{
+		name: "server requests recorded from a partly unreadable response", invariant: "I2 (MCP response correlation)",
+		file: "internal/server/mcp_server_requests.go",
+		old:  "\tif !ok {\n\t\treturn nil, errNotJSONRPC",
+		new:  "\tif false && !ok {\n\t\treturn nil, errNotJSONRPC",
+		pkg:  "./internal/server", run: "^TestUnreadableResponseRecordsNoServerRequest$",
+	},
+}
+
+func repoRoot(t *testing.T) string {
+	t.Helper()
+	wd, _ := os.Getwd()
+	return filepath.Clean(filepath.Join(wd, "..", ".."))
+}
+
+func goTest(t *testing.T, root, pkg, run, overlay string) (bool, string) {
+	t.Helper()
+	args := []string{"test", "-count=1", "-v", "-run", run}
+	if overlay != "" {
+		args = append(args, "-overlay", overlay)
+	}
+	args = append(args, pkg)
+	cmd := exec.Command("go", args...)
+	cmd.Dir = root
+	var out bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &out
+	err := cmd.Run()
+	return err == nil, out.String()
+}
+
+func TestMutantsAreKilled(t *testing.T) {
+	if os.Getenv("SEIGO_MUTATION") != "1" {
+		t.Skip("set SEIGO_MUTATION=1 to run the mutation suite")
+	}
+	root := repoRoot(t)
+	for _, m := range mutants {
+		m := m
+		t.Run(m.name, func(t *testing.T) {
+			path := filepath.Join(root, m.file)
+			src, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			edits := append([][2]string{{m.old, m.new}}, m.more...)
+			mut := string(src)
+			for _, e := range edits {
+				if n := strings.Count(mut, e[0]); n != 1 {
+					t.Fatalf("mutation target %q occurs %d times in %s (want exactly 1): the guard moved, update the mutant", e[0], n, m.file)
+				}
+				mut = strings.Replace(mut, e[0], e[1], 1)
+			}
+			ok, out := goTest(t, root, m.pkg, m.run, "")
+			if !ok || !strings.Contains(out, "--- PASS") || strings.Contains(out, "no tests to run") {
+				t.Fatalf("control: oracle %s did not run and pass on unmutated code:\n%s", m.run, out)
+			}
+			dir := t.TempDir()
+			mutated := filepath.Join(dir, filepath.Base(m.file))
+			if err := os.WriteFile(mutated, []byte(mut), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			ov, _ := json.Marshal(map[string]map[string]string{"Replace": {path: mutated}})
+			ovPath := filepath.Join(dir, "overlay.json")
+			if err := os.WriteFile(ovPath, ov, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			ok, out = goTest(t, root, m.pkg, m.run, ovPath)
+			if strings.Contains(out, "build failed") || strings.Contains(out, "[setup failed]") {
+				t.Fatalf("mutant did not compile; it proves nothing:\n%s", out)
+			}
+			if ok || !strings.Contains(out, "--- FAIL") {
+				t.Fatalf("MUTANT SURVIVED (%s): oracle %s passed with the guard removed", m.invariant, m.run)
+			}
+			t.Logf("killed (%s) by %s", m.invariant, m.run)
+		})
+	}
+}

@@ -135,6 +135,7 @@ func decodeStrictValue(dec *json.Decoder, depth int) (any, error) {
 	switch d {
 	case '{':
 		obj := make(map[string]any)
+		folded := make(map[string]string)
 		for dec.More() {
 			kt, err := dec.Token()
 			if err != nil {
@@ -147,6 +148,10 @@ func decodeStrictValue(dec *json.Decoder, depth int) (any, error) {
 			if _, dup := obj[k]; dup {
 				return nil, fmt.Errorf("%w: duplicate object key %q", ErrNonCanonicalJSON, k)
 			}
+			if prev, dup := folded[FoldKey(k)]; dup {
+				return nil, fmt.Errorf("%w: object keys %q and %q differ only in case", ErrNonCanonicalJSON, prev, k)
+			}
+			folded[FoldKey(k)] = k
 			v, err := decodeStrictValue(dec, depth+1)
 			if err != nil {
 				return nil, err
@@ -289,4 +294,24 @@ func writeJCS(buf *bytes.Buffer, v any) error {
 		return fmt.Errorf("%w: unsupported type %T", ErrNonCanonicalJSON, v)
 	}
 	return nil
+}
+
+// FoldKey is the seigo.profile.v1 key fold: ASCII A-Z to a-z, and the two
+// non-ASCII code points that Unicode simple case folding maps into ASCII
+// (U+212A KELVIN SIGN to k, U+017F LATIN SMALL LETTER LONG S to s). Sibling
+// keys equal under FoldKey are ambiguous for case-insensitive decoders such
+// as Go's encoding/json struct mapping, so the profile rejects them. Other
+// code points compare exactly, which every language can reproduce.
+func FoldKey(k string) string {
+	return strings.Map(func(r rune) rune {
+		switch {
+		case r >= 'A' && r <= 'Z':
+			return r + ('a' - 'A')
+		case r == '\u212a':
+			return 'k'
+		case r == '\u017f':
+			return 's'
+		}
+		return r
+	}, k)
 }

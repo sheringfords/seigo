@@ -2,31 +2,25 @@ package server
 
 import (
 	"encoding/json"
-	"errors"
 	"net/http"
 	"strings"
 
 	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/ifc"
 	"github.com/sheringfords/seigo/internal/protocol"
-	"github.com/sheringfords/seigo/internal/store"
 )
 
 // handleReceiptRun exports a portable Ed25519-signed RFC-006 ExecutionReceiptBundle
 // for the requested run ID.
 func (s *Server) handleReceiptRun(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.requireRole(w, r, RoleOperator); !ok {
+	principal, ok := s.requireRole(w, r, RoleOperator)
+	if !ok {
 		return
 	}
 	w.Header().Set(protocol.HeaderProtocol, protocol.ProtocolVersion)
 	runID := r.PathValue("id")
-	runRec, err := s.store.GetRunByID(r.Context(), runID)
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			writeJSON(w, http.StatusNotFound, map[string]any{"error": "run not found"})
-			return
-		}
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+	runRec, ok := s.loadVisibleRun(w, r, principal, runID)
+	if !ok {
 		return
 	}
 	pb, err := s.engine.BuildProof(r.Context(), runID)
@@ -192,6 +186,23 @@ func (s *Server) enforceIFCSinkGuard(
 	opPath string,
 	bodyBytes []byte,
 ) bool {
+	return s.ifcSinkGuard(w, r, principal, targetName, target, opPath, bodyBytes, "")
+}
+
+// ifcSinkGuard is the sink guard. storedRunID is empty for an incoming
+// request; for the re-check of a stored run it names that run, and a refusal
+// then does not quarantine anyone (the request was already judged once, at
+// admission).
+func (s *Server) ifcSinkGuard(
+	w http.ResponseWriter,
+	r *http.Request,
+	principal authPrincipal,
+	targetName string,
+	target config.TargetConfig,
+	opPath string,
+	bodyBytes []byte,
+	storedRunID string,
+) bool {
 	if s.ifcTracker == nil {
 		return true
 	}
@@ -208,10 +219,23 @@ func (s *Server) enforceIFCSinkGuard(
 		sessID = strings.TrimSpace(r.Header.Get("X-Seigo-Session-Id"))
 	}
 
+	envHdr := strings.TrimSpace(r.Header.Get(HeaderIFCEnvelope))
+	scopeHdr := strings.TrimSpace(r.Header.Get(HeaderIFCScope))
+
 	// Only run IFC sink guard when the target explicitly configures ifc: OR the
-	// caller has recorded/supplied taint labels (preserves non-IFC v0.5 configs).
-	principalTaint, _ := s.ifcTracker.PrincipalLabels(r.Context(), pName)
-	if target.IFC == nil && hdrTaint == "" && principalTaint.IsEmpty() {
+	// caller has recorded/supplied taint labels, an envelope or a child scope
+	// (preserves non-IFC v0.5 configs). A taint lookup failure runs the guard.
+	principalTaint, perr := s.ifcTracker.PrincipalLabels(r.Context(), pName)
+	// APPA: while the principal has an active tainted child scope, every
+	// egress of that principal carries the child's labels, named or not.
+	// Seigo cannot tell which context a request really came from, so omitting
+	// HeaderIFCScope must not be a way out.
+	childTaint, cerr := s.ifcScopes.ActivePrincipalLabels(r.Context(), pName)
+	if cerr != nil {
+		ifcDeny(w, "ifc_scope_state_unavailable", cerr.Error())
+		return false
+	}
+	if target.IFC == nil && hdrTaint == "" && perr == nil && principalTaint.IsEmpty() && childTaint.IsEmpty() && envHdr == "" && scopeHdr == "" {
 		return true
 	}
 
@@ -224,6 +248,18 @@ func (s *Server) enforceIFCSinkGuard(
 		}
 		explicitLabels = ls
 	}
+	// v0.8 C1 (APPA): egress on behalf of a child scope carries the child's
+	// labels. An unknown, foreign, exited, discarded or expired scope fails
+	// closed.
+	if scopeHdr != "" {
+		ls, err := s.ifcScopes.ActiveLabels(r.Context(), pName, scopeHdr)
+		if err != nil {
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "ifc_scope_inactive", "detail": err.Error()})
+			return false
+		}
+		explicitLabels = explicitLabels.Join(ls)
+	}
+	explicitLabels = explicitLabels.Join(childTaint)
 
 	pol := &ifc.SinkPolicy{}
 	sinkClass := ifc.SinkExternalHTTP
@@ -242,11 +278,26 @@ func (s *Server) enforceIFCSinkGuard(
 		for _, raw := range target.IFC.BlockedLabels {
 			pol.BlockedLabels = append(pol.BlockedLabels, ifc.Label(strings.TrimSpace(raw)))
 		}
-		if target.IFC.AutoQuarantine {
-			quarantiner = s.airlock
+		if target.IFC.AutoQuarantine && storedRunID == "" {
+			quarantiner = tenantQuarantiner{s, r.Context(), principal}
 		}
 	}
 
+	// v0.8 C1 (T10): a signed labeled envelope gives per-field labels,
+	// sensitive-field integrity and signed exceptions. It never relaxes the
+	// session-context check below.
+	if envHdr != "" || (target.IFC != nil && target.IFC.RequireEnvelope) {
+		dataLabels, ok := s.checkIFCEnvelope(w, r, pName, sessID, targetName, sinkClass, target, pol, explicitLabels, envHdr, bodyBytes)
+		if !ok {
+			return false
+		}
+		explicitLabels = explicitLabels.Join(dataLabels)
+	}
+
+	scopeRunID := storedRunID
+	if scopeRunID == "" {
+		scopeRunID = s.newRunID()
+	}
 	g := &ifc.Guard{
 		Policy:      pol,
 		Tracker:     s.ifcTracker,
@@ -257,7 +308,7 @@ func (s *Server) enforceIFCSinkGuard(
 			Principal: pName,
 			Attested:  principal.Enforced,
 			SessionID: sessID,
-			RunID:     newRunID(),
+			RunID:     scopeRunID,
 			ToolName:  targetName + ":" + opPath,
 		},
 		AgentID: pName,

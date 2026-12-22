@@ -1,0 +1,50 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${SEIGO_PG_USER:-seigo}
+      POSTGRES_PASSWORD: ${SEIGO_PG_PASSWORD:?set SEIGO_PG_PASSWORD}
+      POSTGRES_DB: ${SEIGO_PG_DB:-seigo}
+    volumes:
+      - seigo_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${SEIGO_PG_USER:-seigo} -d ${SEIGO_PG_DB:-seigo}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  seigo:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      SEIGO_DSN: postgres://${SEIGO_PG_USER:-seigo}:${SEIGO_PG_PASSWORD}@postgres:5432/${SEIGO_PG_DB:-seigo}?sslmode=disable
+      SEIGO_AGENT_TOKEN: ${SEIGO_AGENT_TOKEN:?set SEIGO_AGENT_TOKEN}
+      SEIGO_OPERATOR_TOKEN: ${SEIGO_OPERATOR_TOKEN:?set SEIGO_OPERATOR_TOKEN}
+    ports:
+      - "127.0.0.1:7700:7700"
+    volumes:
+      - seigo_state:/var/lib/seigo
+    command: ["serve", "--listen", "0.0.0.0:7700", "--state", "/var/lib/seigo"]
+
+  seigo-inspect:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    depends_on:
+      seigo:
+        condition: service_healthy
+    environment:
+      SEIGO_OPERATOR_TOKEN: ${SEIGO_OPERATOR_TOKEN:?set SEIGO_OPERATOR_TOKEN}
+      SEIGO_INSPECT_TOKEN: ${SEIGO_INSPECT_TOKEN:?set SEIGO_INSPECT_TOKEN}
+    ports:
+      - "127.0.0.1:7701:7701"
+    entrypoint: ["/usr/local/bin/seigo-inspect"]
+    command: ["--listen", "127.0.0.1:7701", "--upstream", "http://seigo:7700"]
+
+volumes:
+  seigo_pgdata:
+  seigo_state:
