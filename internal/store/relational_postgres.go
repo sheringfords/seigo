@@ -3,7 +3,6 @@ package store
 import (
 	"context"
 	"errors"
-	"fmt"
 	"strings"
 	"time"
 
@@ -30,9 +29,10 @@ func (p *PostgresStore) InsertMemoryEntry(ctx context.Context, row MemoryEntryRo
 		var fenced int
 		if err := tx.QueryRow(ctx, `
 			SELECT COUNT(*) FROM memory_fences
-			WHERE (fence_kind = 'epoch' AND (principal = '' OR principal = $1) AND session_id = $2 AND branch_id = $3 AND from_epoch <= $4)
-			   OR (fence_kind = 'tx' AND (principal = '' OR principal = $1) AND tx_id <> '' AND tx_id = $5)`,
-			row.Principal, row.SessionID, row.BranchID, row.Epoch, row.TxID,
+			WHERE tenant_id IN ($6, '*') AND (
+			      (fence_kind = 'epoch' AND (principal = '' OR principal = $1) AND session_id = $2 AND branch_id = $3 AND from_epoch <= $4)
+			   OR (fence_kind = 'tx' AND (principal = '' OR principal = $1) AND tx_id <> '' AND tx_id = $5))`,
+			row.Principal, row.SessionID, row.BranchID, row.Epoch, row.TxID, memoryTenant(row.MetaJSON),
 		).Scan(&fenced); err != nil {
 			return 0, err
 		}
@@ -138,12 +138,12 @@ func (p *PostgresStore) InsertMemoryEntry(ctx context.Context, row MemoryEntryRo
 			id, principal, session_id, branch_id, epoch, tx_id,
 			entry_kind, provenance, content, taint_labels_json,
 			run_id, event_hash, sequence, quarantined, expires_at,
-			created_at, grounded, partition_key, evictable, meta_json
-		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)`,
+			created_at, grounded, partition_key, evictable, meta_json, tenant_id
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)`,
 		row.ID, row.Principal, row.SessionID, row.BranchID, row.Epoch, row.TxID,
 		row.EntryKind, row.Provenance, row.Content, row.TaintLabelsJSON,
 		row.RunID, row.EventHash, seq, boolInt(row.Quarantined), row.ExpiresAt,
-		createdAt, boolInt(row.Grounded), row.Partition, boolInt(row.Evictable), row.MetaJSON,
+		createdAt, boolInt(row.Grounded), row.Partition, boolInt(row.Evictable), row.MetaJSON, memoryTenant(row.MetaJSON),
 	); err != nil {
 		return 0, err
 	}
@@ -190,27 +190,28 @@ func (p *PostgresStore) QueryMemoryEntries(ctx context.Context, principal string
 	return out, rows.Err()
 }
 
-func (p *PostgresStore) AddMemoryEpochFence(ctx context.Context, principal, sessionID, branchID string, fromEpoch uint64, nowUTC string) error {
-	fenceID := fmt.Sprintf("epoch:%s:%s:%s", principal, sessionID, branchID)
+func (p *PostgresStore) AddMemoryEpochFence(ctx context.Context, tenant, principal, sessionID, branchID string, fromEpoch uint64, nowUTC string) error {
+	tenant = normalizeMemoryTenant(tenant)
+	fenceID := memoryFenceID("epoch", tenant, principal, sessionID, branchID)
 	tx, err := p.pool.Begin(ctx)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	if _, err := tx.Exec(ctx, `
-		INSERT INTO memory_fences (id, fence_kind, principal, session_id, branch_id, from_epoch, tx_id, created_at)
-		VALUES ($1, 'epoch', $2, $3, $4, $5, '', $6)
+		INSERT INTO memory_fences (id, fence_kind, principal, session_id, branch_id, from_epoch, tx_id, created_at, tenant_id)
+		VALUES ($1, 'epoch', $2, $3, $4, $5, '', $6, $7)
 		ON CONFLICT(id) DO UPDATE SET from_epoch = LEAST(memory_fences.from_epoch, EXCLUDED.from_epoch)`,
-		fenceID, principal, sessionID, branchID, fromEpoch, nowUTC,
+		fenceID, principal, sessionID, branchID, fromEpoch, nowUTC, tenant,
 	); err != nil {
 		return err
 	}
 	if principal != "" {
-		_, err = tx.Exec(ctx, `UPDATE memory_entries SET quarantined = 1 WHERE grounded = 0 AND principal = $1 AND session_id = $2 AND branch_id = $3 AND epoch >= $4`,
-			principal, sessionID, branchID, fromEpoch)
+		_, err = tx.Exec(ctx, `UPDATE memory_entries SET quarantined = 1 WHERE grounded = 0 AND tenant_id = $1 AND principal = $2 AND session_id = $3 AND branch_id = $4 AND epoch >= $5`,
+			tenant, principal, sessionID, branchID, fromEpoch)
 	} else {
-		_, err = tx.Exec(ctx, `UPDATE memory_entries SET quarantined = 1 WHERE grounded = 0 AND session_id = $1 AND branch_id = $2 AND epoch >= $3`,
-			sessionID, branchID, fromEpoch)
+		_, err = tx.Exec(ctx, `UPDATE memory_entries SET quarantined = 1 WHERE grounded = 0 AND tenant_id = $1 AND session_id = $2 AND branch_id = $3 AND epoch >= $4`,
+			tenant, sessionID, branchID, fromEpoch)
 	}
 	if err != nil {
 		return err
@@ -218,25 +219,26 @@ func (p *PostgresStore) AddMemoryEpochFence(ctx context.Context, principal, sess
 	return tx.Commit(ctx)
 }
 
-func (p *PostgresStore) AddMemoryTxFence(ctx context.Context, principal, txID string, nowUTC string) error {
-	fenceID := fmt.Sprintf("tx:%s:%s", principal, txID)
+func (p *PostgresStore) AddMemoryTxFence(ctx context.Context, tenant, principal, txID string, nowUTC string) error {
+	tenant = normalizeMemoryTenant(tenant)
+	fenceID := memoryFenceID("tx", tenant, principal, txID)
 	tx, err := p.pool.Begin(ctx)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	if _, err := tx.Exec(ctx, `
-		INSERT INTO memory_fences (id, fence_kind, principal, session_id, branch_id, from_epoch, tx_id, created_at)
-		VALUES ($1, 'tx', $2, '', '', 0, $3, $4)
+		INSERT INTO memory_fences (id, fence_kind, principal, session_id, branch_id, from_epoch, tx_id, created_at, tenant_id)
+		VALUES ($1, 'tx', $2, '', '', 0, $3, $4, $5)
 		ON CONFLICT(id) DO NOTHING`,
-		fenceID, principal, txID, nowUTC,
+		fenceID, principal, txID, nowUTC, tenant,
 	); err != nil {
 		return err
 	}
 	if principal != "" {
-		_, err = tx.Exec(ctx, `UPDATE memory_entries SET quarantined = 1 WHERE grounded = 0 AND principal = $1 AND tx_id = $2`, principal, txID)
+		_, err = tx.Exec(ctx, `UPDATE memory_entries SET quarantined = 1 WHERE grounded = 0 AND tenant_id = $1 AND principal = $2 AND tx_id = $3`, tenant, principal, txID)
 	} else {
-		_, err = tx.Exec(ctx, `UPDATE memory_entries SET quarantined = 1 WHERE grounded = 0 AND tx_id = $1`, txID)
+		_, err = tx.Exec(ctx, `UPDATE memory_entries SET quarantined = 1 WHERE grounded = 0 AND tenant_id = $1 AND tx_id = $2`, tenant, txID)
 	}
 	if err != nil {
 		return err
@@ -283,10 +285,10 @@ func (p *PostgresStore) ImportLegacyMemory(ctx context.Context, entries []Memory
 	defer func() { _ = tx.Rollback(ctx) }()
 	for _, f := range fences {
 		if _, err := tx.Exec(ctx, `
-			INSERT INTO memory_fences (id, fence_kind, principal, session_id, branch_id, from_epoch, tx_id, created_at)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+			INSERT INTO memory_fences (id, fence_kind, principal, session_id, branch_id, from_epoch, tx_id, created_at, tenant_id)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
 			ON CONFLICT(id) DO NOTHING`,
-			f.ID, f.FenceKind, f.Principal, f.SessionID, f.BranchID, f.FromEpoch, f.TxID, f.CreatedAt,
+			f.ID, f.FenceKind, f.Principal, f.SessionID, f.BranchID, f.FromEpoch, f.TxID, f.CreatedAt, f.TenantID,
 		); err != nil {
 			return err
 		}
@@ -297,13 +299,13 @@ func (p *PostgresStore) ImportLegacyMemory(ctx context.Context, entries []Memory
 				id, principal, session_id, branch_id, epoch, tx_id,
 				entry_kind, provenance, content, taint_labels_json,
 				run_id, event_hash, sequence, quarantined, expires_at,
-				created_at, grounded, partition_key, evictable
-			) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)
+				created_at, grounded, partition_key, evictable, meta_json, tenant_id
+			) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)
 			ON CONFLICT(id) DO NOTHING`,
 			r.ID, r.Principal, r.SessionID, r.BranchID, r.Epoch, r.TxID,
 			r.EntryKind, r.Provenance, r.Content, r.TaintLabelsJSON,
 			r.RunID, r.EventHash, r.Sequence, boolInt(r.Quarantined), r.ExpiresAt,
-			r.CreatedAt, boolInt(r.Grounded), r.Partition, boolInt(r.Evictable),
+			r.CreatedAt, boolInt(r.Grounded), r.Partition, boolInt(r.Evictable), r.MetaJSON, memoryTenant(r.MetaJSON),
 		); err != nil {
 			return err
 		}

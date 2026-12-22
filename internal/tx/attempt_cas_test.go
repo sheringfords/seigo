@@ -7,6 +7,7 @@ package tx
 import (
 	"context"
 	"errors"
+	"reflect"
 	"testing"
 	"time"
 
@@ -157,5 +158,21 @@ func TestSagaCompensationNotRepeatedAfterUnknownOutcome(t *testing.T) {
 		if _, err := c.FailStepAndCompensate(context.Background(), "tx", "b", "x", undo, WithIdempotentCompensate()); err != nil || calls != 1 {
 			t.Fatalf("control from %s: calls=%d err=%v", state, calls, err)
 		}
+	}
+}
+
+// A caller declares a step; it cannot supply the coordinator's own state.
+func TestAddStepIgnoresExecutionState(t *testing.T) {
+	c := casSaga(t)
+	policy := &StepPolicy{}
+	in := Step{ID: "c", Action: "c", DependsOn: []string{"a"}, CompensateAction: "undo-c", CompensateInputs: map[string]string{"k": "v"}, Policy: policy,
+		RunID: "forged", State: StepCommitted, CommitSeq: 9, CompAttempt: 9, CompAttemptID: "forged", ErrorSummary: "forged", Attempts: 9, Repaired: true}
+	if err := c.AddStep("tx", in); err != nil {
+		t.Fatal(err)
+	}
+	s, _ := c.Get("tx")
+	want := Step{ID: "c", Action: "c", DependsOn: []string{"a"}, CompensateAction: "undo-c", CompensateInputs: map[string]string{"k": "v"}, Policy: policy, State: StepPending}
+	if got := *s.Steps["c"]; !reflect.DeepEqual(got, want) {
+		t.Fatalf("stored step %+v, want %+v", got, want)
 	}
 }

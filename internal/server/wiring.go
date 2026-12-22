@@ -312,6 +312,7 @@ func (s *Server) memoryAccess(r *http.Request) (memory.Access, bool) {
 		AllowedTaint: labels.Join(ifc.MustLabelSet(ifc.LabelTrustedUser)), WriteTaint: labels.Join(childTaint), EpochValidator: epochValidator, Tenant: tenant,
 		ScopeID:           func(id string) (string, error) { return s.scopeCallerID(p, id) },
 		UnscopeID:         func(id string) string { return s.unscopeForCaller(p, id) },
+		TenantOfID:        memoryTenantOf,
 		AuthorizeRollback: func(target string) bool { return s.canActOnPrincipal(p, target) }}
 	if session != "" {
 		// v0.8 C1: cross-session memory taint. A taint_session read records
@@ -626,7 +627,7 @@ type speculativeResponse struct {
 func (s *Server) forwardCachedPassthrough(w http.ResponseWriter, r *http.Request, upstream string, target config.TargetConfig, body []byte, effect config.EffectClass, mcp ...bool) {
 	forward := func(writer http.ResponseWriter) {
 		if len(mcp) > 0 && mcp[0] {
-			s.forwardRawPOST(writer, r, upstream, target, body, "")
+			s.forwardRawPOST(writer, r, upstream, target, body, "", nil)
 		} else {
 			s.forwardPassthrough(writer, r, upstream, target, body)
 		}

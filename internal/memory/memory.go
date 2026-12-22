@@ -79,9 +79,13 @@ type QueryOptions struct {
 	MaxResults   int
 	// False includes quarantined entries for audit only. Never feed them to inference.
 	ExcludeQuarantined bool
+	// Tenant confines the result to entries of the caller's tenant ("" is
+	// the default tenant).
+	Tenant string
 }
 
 type epochFence struct {
+	Tenant    string `json:"tenant,omitempty"`
 	Principal string `json:"principal,omitempty"`
 	SessionID string `json:"session_id"`
 	BranchID  string `json:"branch_id"`
@@ -89,6 +93,7 @@ type epochFence struct {
 }
 
 type txFence struct {
+	Tenant    string `json:"tenant,omitempty"`
 	Principal string `json:"principal,omitempty"`
 	TxID      string `json:"tx_id"`
 }
@@ -170,6 +175,7 @@ func (m *Store) ensureLegacyMigrated(ctx context.Context) error {
 				BranchID:  f.BranchID,
 				FromEpoch: f.FromEpoch,
 				CreatedAt: nowUTC,
+				TenantID:  legacyFenceTenant(f.Tenant),
 			})
 		}
 		for _, f := range legacy.TxFences {
@@ -179,6 +185,7 @@ func (m *Store) ensureLegacyMigrated(ctx context.Context) error {
 				Principal: f.Principal,
 				TxID:      f.TxID,
 				CreatedAt: nowUTC,
+				TenantID:  legacyFenceTenant(f.Tenant),
 			})
 		}
 		if err := m.rel.ImportLegacyMemory(ctx, entries, fences); err != nil {
@@ -190,6 +197,15 @@ func (m *Store) ensureLegacyMigrated(ctx context.Context) error {
 	m.migrated = true
 	m.mu.Unlock()
 	return nil
+}
+
+// legacyFenceTenant: a fence stored without a tenant predates tenant-scoped
+// fences (or covers the default tenant) and keeps covering every tenant.
+func legacyFenceTenant(tenant string) string {
+	if tenant == "" {
+		return "*"
+	}
+	return tenant
 }
 
 func entryToRow(e Entry, nowUTC string) store.MemoryEntryRow {
@@ -372,12 +388,12 @@ func valid(e Entry) bool {
 
 func blocked(s *state, e Entry) bool {
 	for _, f := range s.EpochFences {
-		if (f.Principal == "" || f.Principal == e.Principal) && f.SessionID == e.SessionID && f.BranchID == e.BranchID && e.Epoch >= f.FromEpoch {
+		if f.Tenant == e.Tenant && (f.Principal == "" || f.Principal == e.Principal) && f.SessionID == e.SessionID && f.BranchID == e.BranchID && e.Epoch >= f.FromEpoch {
 			return true
 		}
 	}
 	for _, f := range s.TxFences {
-		if (f.Principal == "" || f.Principal == e.Principal) && e.TxID != "" && f.TxID == e.TxID {
+		if f.Tenant == e.Tenant && (f.Principal == "" || f.Principal == e.Principal) && e.TxID != "" && f.TxID == e.TxID {
 			return true
 		}
 	}
@@ -524,7 +540,7 @@ func (m *Store) Query(ctx context.Context, opts QueryOptions) ([]Entry, error) {
 	}
 	parts := map[string][]Entry{}
 	for _, e := range all {
-		if e.Principal != opts.Principal || (e.Quarantined && opts.ExcludeQuarantined) || !e.TaintLabels.FlowsTo(opts.AllowedTaint) {
+		if e.Tenant != opts.Tenant || e.Principal != opts.Principal || (e.Quarantined && opts.ExcludeQuarantined) || !e.TaintLabels.FlowsTo(opts.AllowedTaint) {
 			continue
 		}
 		parts[partition(e)] = append(parts[partition(e)], e)
@@ -557,7 +573,7 @@ func (m *Store) Query(ctx context.Context, opts QueryOptions) ([]Entry, error) {
 	return out, nil
 }
 
-func (m *Store) rollbackEpoch(ctx context.Context, principal, sessionID, branchID string, fromEpoch uint64) error {
+func (m *Store) rollbackEpoch(ctx context.Context, tenant, principal, sessionID, branchID string, fromEpoch uint64) error {
 	if sessionID == "" || branchID == "" || fromEpoch == 0 {
 		return ErrInvalidEntry
 	}
@@ -565,12 +581,12 @@ func (m *Store) rollbackEpoch(ctx context.Context, principal, sessionID, branchI
 		if err := m.ensureLegacyMigrated(ctx); err != nil {
 			return err
 		}
-		return m.rel.AddMemoryEpochFence(ctx, principal, sessionID, branchID, fromEpoch, time.Now().UTC().Format(time.RFC3339Nano))
+		return m.rel.AddMemoryEpochFence(ctx, tenant, principal, sessionID, branchID, fromEpoch, time.Now().UTC().Format(time.RFC3339Nano))
 	}
 	return m.update(ctx, func(s *state) error {
-		f := epochFence{principal, sessionID, branchID, fromEpoch}
+		f := epochFence{tenant, principal, sessionID, branchID, fromEpoch}
 		for i, old := range s.EpochFences {
-			if old.Principal == principal && old.SessionID == sessionID && old.BranchID == branchID {
+			if old.Tenant == tenant && old.Principal == principal && old.SessionID == sessionID && old.BranchID == branchID {
 				if fromEpoch < old.FromEpoch {
 					s.EpochFences[i] = f
 				}
@@ -588,12 +604,13 @@ func (m *Store) rollbackEpoch(ctx context.Context, principal, sessionID, branchI
 	})
 }
 
-// RollbackEpoch is an operator API spanning all principals with these coordinates.
-func (m *Store) RollbackEpoch(ctx context.Context, sessionID, branchID string, fromEpoch uint64) error {
-	return m.rollbackEpoch(ctx, "", sessionID, branchID, fromEpoch)
+// RollbackEpoch is an operator API spanning all principals of one tenant (""
+// is the default tenant) with these coordinates.
+func (m *Store) RollbackEpoch(ctx context.Context, tenant, sessionID, branchID string, fromEpoch uint64) error {
+	return m.rollbackEpoch(ctx, tenant, "", sessionID, branchID, fromEpoch)
 }
 
-func (m *Store) rollbackTx(ctx context.Context, principal, txID string) error {
+func (m *Store) rollbackTx(ctx context.Context, tenant, principal, txID string) error {
 	if txID == "" {
 		return ErrInvalidEntry
 	}
@@ -601,10 +618,10 @@ func (m *Store) rollbackTx(ctx context.Context, principal, txID string) error {
 		if err := m.ensureLegacyMigrated(ctx); err != nil {
 			return err
 		}
-		return m.rel.AddMemoryTxFence(ctx, principal, txID, time.Now().UTC().Format(time.RFC3339Nano))
+		return m.rel.AddMemoryTxFence(ctx, tenant, principal, txID, time.Now().UTC().Format(time.RFC3339Nano))
 	}
 	return m.update(ctx, func(s *state) error {
-		f := txFence{principal, txID}
+		f := txFence{tenant, principal, txID}
 		found := false
 		for _, old := range s.TxFences {
 			if old == f {
@@ -624,7 +641,7 @@ func (m *Store) rollbackTx(ctx context.Context, principal, txID string) error {
 	})
 }
 
-// RollbackTx is an operator API spanning all principals.
-func (m *Store) RollbackTx(ctx context.Context, txID string) error {
-	return m.rollbackTx(ctx, "", txID)
+// RollbackTx is an operator API spanning all principals of one tenant.
+func (m *Store) RollbackTx(ctx context.Context, tenant, txID string) error {
+	return m.rollbackTx(ctx, tenant, "", txID)
 }

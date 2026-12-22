@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"strings"
 
+	"github.com/sheringfords/seigo/internal/airlock"
 	"github.com/sheringfords/seigo/internal/store"
 	"github.com/sheringfords/seigo/internal/tx"
 )
@@ -100,29 +101,124 @@ func (s *Server) scopedID(w http.ResponseWriter, p authPrincipal, id string) (st
 	return out, true
 }
 
+// memoryTenantOf returns the memory tenant ("" for the default tenant) that a
+// stored session or saga ID belongs to.
+func memoryTenantOf(storedID string) string {
+	if tenant, _, ok := splitScopedID(storedID); ok && tenant != "default" {
+		return tenant
+	}
+	return ""
+}
+
 // canActOnPrincipal reports whether operator p may act on another
 // principal's state: its own tenant's principals, or any for a global
-// operator. An unlisted principal belongs to the default tenant.
+// operator. An unlisted principal belongs to the default tenant. The
+// wildcard "*" means every tenant's principals.
 func (s *Server) canActOnPrincipal(p authPrincipal, target string) bool {
 	if !p.Enforced || s.isGlobalOperator(p) {
 		return true
 	}
+	target = strings.TrimSpace(target)
+	if target == "*" {
+		return false
+	}
 	return s.boundTenant(authPrincipal{Principal: target, Enforced: true}) == s.boundTenant(p)
 }
 
-// canQuarantine reports whether p may quarantine (or see the quarantine of)
-// target, which names an agent or a run.
-func (s *Server) canQuarantine(ctx context.Context, p authPrincipal, target string) (bool, error) {
+// canActOnRunID reports whether p may act on the run named id. A run that
+// does not exist has no tenant, so only an unrestricted caller may.
+func (s *Server) canActOnRunID(ctx context.Context, p authPrincipal, id string) (bool, error) {
 	if !p.Enforced || s.isGlobalOperator(p) {
 		return true, nil
 	}
+	run, err := s.store.GetRunByID(ctx, id)
+	if errors.Is(err, store.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return s.canAccessRun(p, *run), nil
+}
+
+// quarantineLimits confines the descendants of a quarantine to p's tenant.
+func (s *Server) quarantineLimits(ctx context.Context, p authPrincipal) airlock.Limits {
+	return airlock.Limits{
+		Run:   func(id string) (bool, error) { return s.canActOnRunID(ctx, p, id) },
+		Agent: func(id string) (bool, error) { return s.canActOnPrincipal(p, id), nil },
+	}
+}
+
+// tenantQuarantiner is the airlock as an automatic quarantine sees it: it
+// acts for principal p and stays inside p's tenant.
+type tenantQuarantiner struct {
+	s   *Server
+	ctx context.Context
+	p   authPrincipal
+}
+
+func (q tenantQuarantiner) Quarantine(target, reason string) (*airlock.QuarantineReport, error) {
+	return q.s.airlock.QuarantineWithin(airlock.KindAgent, target, reason, q.s.quarantineLimits(q.ctx, q.p))
+}
+
+// resolveQuarantine turns a caller's quarantine target into the exact kind
+// and stored ID that will be quarantined, and authorizes that. The resolved
+// pair is what the airlock then acts on: it does not resolve again.
+func (s *Server) resolveQuarantine(ctx context.Context, p authPrincipal, target string, isTx bool) (airlock.Kind, string, error) {
 	target = strings.TrimSpace(target)
-	run, err := s.store.GetRunByID(ctx, target)
+	if !isTx {
+		_, err := s.store.GetRunByID(ctx, target)
+		if err == nil {
+			ok, err := s.canActOnRunID(ctx, p, target)
+			if err == nil && !ok {
+				err = errForeignScope
+			}
+			return airlock.KindRun, target, err
+		}
+		if !errors.Is(err, store.ErrNotFound) {
+			return "", "", err
+		}
+	}
+	// A transaction ID is resolved inside the caller's tenant.
+	scoped, err := s.scopeCallerID(p, target)
+	if err != nil {
+		return "", "", err
+	}
+	if isTx {
+		return airlock.KindTx, scoped, nil
+	}
+	if strings.HasPrefix(target, "tx:") || strings.HasPrefix(target, "tx_") {
+		return airlock.KindTx, scoped, nil
+	}
+	kind, err := s.airlock.Resolve(scoped)
+	if err != nil {
+		return "", "", err
+	}
+	switch kind {
+	case airlock.KindTx:
+		return kind, scoped, nil
+	case airlock.KindRun:
+		// Recorded in the airlock but not in the run store.
+		if ok, err := s.canActOnRunID(ctx, p, scoped); err != nil || !ok {
+			return "", "", errors.Join(err, errForeignScope)
+		}
+		return kind, scoped, nil
+	}
+	if !s.canActOnPrincipal(p, target) {
+		return "", "", errForeignScope
+	}
+	return airlock.KindAgent, target, nil
+}
+
+// canSeeQuarantine reports whether p may see that id, a run or transaction,
+// is quarantined.
+func (s *Server) canSeeQuarantine(ctx context.Context, p authPrincipal, id string) (bool, error) {
+	run, err := s.store.GetRunByID(ctx, id)
 	switch {
 	case err == nil:
 		return s.canAccessRun(p, *run), nil
 	case errors.Is(err, store.ErrNotFound):
-		return s.canActOnPrincipal(p, target), nil
+		return s.canAccessScopedID(p, id), nil
 	}
 	return false, err
 }

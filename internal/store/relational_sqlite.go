@@ -26,9 +26,10 @@ func (s *Store) InsertMemoryEntry(ctx context.Context, row MemoryEntryRow, perPr
 			var fenced int
 			if err := conn.QueryRowContext(ctx, `
 				SELECT COUNT(*) FROM memory_fences
-				WHERE (fence_kind = 'epoch' AND (principal = '' OR principal = ?) AND session_id = ? AND branch_id = ? AND from_epoch <= ?)
-				   OR (fence_kind = 'tx' AND (principal = '' OR principal = ?) AND tx_id <> '' AND tx_id = ?)`,
-				row.Principal, row.SessionID, row.BranchID, row.Epoch, row.Principal, row.TxID,
+				WHERE tenant_id IN (?, '*') AND (
+				      (fence_kind = 'epoch' AND (principal = '' OR principal = ?) AND session_id = ? AND branch_id = ? AND from_epoch <= ?)
+				   OR (fence_kind = 'tx' AND (principal = '' OR principal = ?) AND tx_id <> '' AND tx_id = ?))`,
+				memoryTenant(row.MetaJSON), row.Principal, row.SessionID, row.BranchID, row.Epoch, row.Principal, row.TxID,
 			).Scan(&fenced); err != nil {
 				return err
 			}
@@ -136,12 +137,12 @@ func (s *Store) InsertMemoryEntry(ctx context.Context, row MemoryEntryRow, perPr
 				id, principal, session_id, branch_id, epoch, tx_id,
 				entry_kind, provenance, content, taint_labels_json,
 				run_id, event_hash, sequence, quarantined, expires_at,
-				created_at, grounded, partition_key, evictable, meta_json
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				created_at, grounded, partition_key, evictable, meta_json, tenant_id
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			row.ID, row.Principal, row.SessionID, row.BranchID, row.Epoch, row.TxID,
 			row.EntryKind, row.Provenance, row.Content, row.TaintLabelsJSON,
 			row.RunID, row.EventHash, seq, boolInt(row.Quarantined), row.ExpiresAt,
-			createdAt, boolInt(row.Grounded), row.Partition, boolInt(row.Evictable), row.MetaJSON,
+			createdAt, boolInt(row.Grounded), row.Partition, boolInt(row.Evictable), row.MetaJSON, memoryTenant(row.MetaJSON),
 		)
 		return err
 	})
@@ -191,8 +192,9 @@ func (s *Store) QueryMemoryEntries(ctx context.Context, principal string, includ
 	return out, err
 }
 
-func (s *Store) AddMemoryEpochFence(ctx context.Context, principal, sessionID, branchID string, fromEpoch uint64, nowUTC string) error {
-	fenceID := fmt.Sprintf("epoch:%s:%s:%s", principal, sessionID, branchID)
+func (s *Store) AddMemoryEpochFence(ctx context.Context, tenant, principal, sessionID, branchID string, fromEpoch uint64, nowUTC string) error {
+	tenant = normalizeMemoryTenant(tenant)
+	fenceID := memoryFenceID("epoch", tenant, principal, sessionID, branchID)
 	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
 		var existing uint64
 		err := conn.QueryRowContext(ctx, `SELECT from_epoch FROM memory_fences WHERE id = ?`, fenceID).Scan(&existing)
@@ -205,9 +207,9 @@ func (s *Store) AddMemoryEpochFence(ctx context.Context, principal, sessionID, b
 			}
 		case errors.Is(err, sql.ErrNoRows):
 			if _, err := conn.ExecContext(ctx, `
-				INSERT INTO memory_fences (id, fence_kind, principal, session_id, branch_id, from_epoch, tx_id, created_at)
-				VALUES (?, 'epoch', ?, ?, ?, ?, '', ?)`,
-				fenceID, principal, sessionID, branchID, fromEpoch, nowUTC,
+				INSERT INTO memory_fences (id, fence_kind, principal, session_id, branch_id, from_epoch, tx_id, created_at, tenant_id)
+				VALUES (?, 'epoch', ?, ?, ?, ?, '', ?, ?)`,
+				fenceID, principal, sessionID, branchID, fromEpoch, nowUTC, tenant,
 			); err != nil {
 				return err
 			}
@@ -217,34 +219,35 @@ func (s *Store) AddMemoryEpochFence(ctx context.Context, principal, sessionID, b
 		if principal != "" {
 			_, err = conn.ExecContext(ctx, `
 				UPDATE memory_entries SET quarantined = 1
-				WHERE grounded = 0 AND principal = ? AND session_id = ? AND branch_id = ? AND epoch >= ?`,
-				principal, sessionID, branchID, fromEpoch)
+				WHERE grounded = 0 AND tenant_id = ? AND principal = ? AND session_id = ? AND branch_id = ? AND epoch >= ?`,
+				tenant, principal, sessionID, branchID, fromEpoch)
 		} else {
 			_, err = conn.ExecContext(ctx, `
 				UPDATE memory_entries SET quarantined = 1
-				WHERE grounded = 0 AND session_id = ? AND branch_id = ? AND epoch >= ?`,
-				sessionID, branchID, fromEpoch)
+				WHERE grounded = 0 AND tenant_id = ? AND session_id = ? AND branch_id = ? AND epoch >= ?`,
+				tenant, sessionID, branchID, fromEpoch)
 		}
 		return err
 	})
 }
 
-func (s *Store) AddMemoryTxFence(ctx context.Context, principal, txID string, nowUTC string) error {
-	fenceID := fmt.Sprintf("tx:%s:%s", principal, txID)
+func (s *Store) AddMemoryTxFence(ctx context.Context, tenant, principal, txID string, nowUTC string) error {
+	tenant = normalizeMemoryTenant(tenant)
+	fenceID := memoryFenceID("tx", tenant, principal, txID)
 	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
 		if _, err := conn.ExecContext(ctx, `
-			INSERT INTO memory_fences (id, fence_kind, principal, session_id, branch_id, from_epoch, tx_id, created_at)
-			VALUES (?, 'tx', ?, '', '', 0, ?, ?)
+			INSERT INTO memory_fences (id, fence_kind, principal, session_id, branch_id, from_epoch, tx_id, created_at, tenant_id)
+			VALUES (?, 'tx', ?, '', '', 0, ?, ?, ?)
 			ON CONFLICT(id) DO NOTHING`,
-			fenceID, principal, txID, nowUTC,
+			fenceID, principal, txID, nowUTC, tenant,
 		); err != nil {
 			return err
 		}
 		if principal != "" {
-			_, err := conn.ExecContext(ctx, `UPDATE memory_entries SET quarantined = 1 WHERE grounded = 0 AND principal = ? AND tx_id = ?`, principal, txID)
+			_, err := conn.ExecContext(ctx, `UPDATE memory_entries SET quarantined = 1 WHERE grounded = 0 AND tenant_id = ? AND principal = ? AND tx_id = ?`, tenant, principal, txID)
 			return err
 		}
-		_, err := conn.ExecContext(ctx, `UPDATE memory_entries SET quarantined = 1 WHERE grounded = 0 AND tx_id = ?`, txID)
+		_, err := conn.ExecContext(ctx, `UPDATE memory_entries SET quarantined = 1 WHERE grounded = 0 AND tenant_id = ? AND tx_id = ?`, tenant, txID)
 		return err
 	})
 }
@@ -286,10 +289,10 @@ func (s *Store) ImportLegacyMemory(ctx context.Context, entries []MemoryEntryRow
 	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
 		for _, f := range fences {
 			if _, err := conn.ExecContext(ctx, `
-				INSERT INTO memory_fences (id, fence_kind, principal, session_id, branch_id, from_epoch, tx_id, created_at)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+				INSERT INTO memory_fences (id, fence_kind, principal, session_id, branch_id, from_epoch, tx_id, created_at, tenant_id)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 				ON CONFLICT(id) DO NOTHING`,
-				f.ID, f.FenceKind, f.Principal, f.SessionID, f.BranchID, f.FromEpoch, f.TxID, f.CreatedAt,
+				f.ID, f.FenceKind, f.Principal, f.SessionID, f.BranchID, f.FromEpoch, f.TxID, f.CreatedAt, f.TenantID,
 			); err != nil {
 				return err
 			}
@@ -300,13 +303,13 @@ func (s *Store) ImportLegacyMemory(ctx context.Context, entries []MemoryEntryRow
 					id, principal, session_id, branch_id, epoch, tx_id,
 					entry_kind, provenance, content, taint_labels_json,
 					run_id, event_hash, sequence, quarantined, expires_at,
-					created_at, grounded, partition_key, evictable
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+					created_at, grounded, partition_key, evictable, meta_json, tenant_id
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 				ON CONFLICT(id) DO NOTHING`,
 				r.ID, r.Principal, r.SessionID, r.BranchID, r.Epoch, r.TxID,
 				r.EntryKind, r.Provenance, r.Content, r.TaintLabelsJSON,
 				r.RunID, r.EventHash, r.Sequence, boolInt(r.Quarantined), r.ExpiresAt,
-				r.CreatedAt, boolInt(r.Grounded), r.Partition, boolInt(r.Evictable),
+				r.CreatedAt, boolInt(r.Grounded), r.Partition, boolInt(r.Evictable), r.MetaJSON, memoryTenant(r.MetaJSON),
 			); err != nil {
 				return err
 			}

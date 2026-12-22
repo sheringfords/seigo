@@ -233,8 +233,8 @@ var mutants = []mutant{
 	{
 		name: "resource frontier not claimed before dispatch", invariant: "I10 (resource frontier)",
 		file: "internal/server/epoch_gate.go",
-		old:  "\treturn s.frontierGate(ctx, run)\n",
-		new:  "\treturn nil\n",
+		old:  "if g := s.frontierGate(ctx, run); g != nil {",
+		new:  "if g := (*gateError)(nil); g != nil {",
 		pkg:  "./internal/server", run: "^TestPhaseBStaleResourceFrontierRefused$",
 	},
 	{
@@ -389,8 +389,8 @@ var mutants = []mutant{
 	{
 		name: "operator quarantines another tenant's run", invariant: "I3 (tenant-scoped memory and quarantine)",
 		file: "internal/server/tenant_scope.go",
-		old:  "return s.canAccessRun(p, *run), nil",
-		new:  "return s.canAccessRun(p, *run) || true, nil",
+		old:  "if err == nil && !ok {",
+		new:  "if false && !ok {",
 		pkg:  "./internal/server", run: "^TestCrossTenantOperatorCannotTouchAnotherTenant$",
 	},
 	{
@@ -489,9 +489,79 @@ var mutants = []mutant{
 	{
 		name: "unrecorded tools/list delivered", invariant: "I9 (snapshot observation)",
 		file: "internal/server/server.go",
-		old:  "rawBody, held.header.Get(\"Content-Type\"), held.body.Bytes()); oerr != nil {",
-		new:  "rawBody, held.header.Get(\"Content-Type\"), held.body.Bytes()); false && oerr != nil {",
+		old:  "oerr := s.recordToolsList(r.Context(), targetName, rawBody, contentType, body)",
+		new:  "oerr := s.recordToolsList(r.Context(), targetName, rawBody, contentType, body); oerr = nil",
 		pkg:  "./internal/server", run: "^TestToolsListObservationFailsClosed$",
+	},
+	{
+		name: "quarantine follows lineage into another tenant", invariant: "I3 (tenant-scoped memory and quarantine)",
+		file: "internal/airlock/quarantine.go",
+		old:  "ok, err := lim.run(id)",
+		new:  "ok, err := true, error(nil)",
+		pkg:  "./internal/server", run: "^TestQuarantineStaysInsideTenant$",
+	},
+	{
+		name: "quarantine target not resolved in the caller's tenant", invariant: "I3 (tenant-scoped memory and quarantine)",
+		file: "internal/server/tenant_scope.go",
+		old:  "scoped, err := s.scopeCallerID(p, target)",
+		new:  "scoped, err := target, error(nil)",
+		pkg:  "./internal/server", run: "^TestQuarantineStaysInsideTenant$",
+	},
+	{
+		name: "epoch rollback without a tenant predicate", invariant: "I3 (tenant-scoped memory and quarantine)",
+		file: "internal/store/relational_sqlite.go",
+		old:  "WHERE grounded = 0 AND tenant_id = ? AND session_id = ?",
+		new:  "WHERE grounded = 0 AND (tenant_id = ? OR 1=1) AND session_id = ?",
+		pkg:  "./internal/store", run: "^TestMemoryRollbackTenantSQLite$",
+	},
+	{
+		name: "transaction rollback without a tenant predicate", invariant: "I3 (tenant-scoped memory and quarantine)",
+		file: "internal/store/relational_sqlite.go",
+		old:  "WHERE grounded = 0 AND tenant_id = ? AND tx_id = ?",
+		new:  "WHERE grounded = 0 AND (tenant_id = ? OR 1=1) AND tx_id = ?",
+		pkg:  "./internal/store", run: "^TestMemoryRollbackTenantSQLite$",
+	},
+	{
+		name: "rollback fence covers every tenant", invariant: "I3 (tenant-scoped memory and quarantine)",
+		file: "internal/store/relational_sqlite.go",
+		old:  "WHERE tenant_id IN (?, '*') AND (",
+		new:  "WHERE (tenant_id IN (?, '*') OR 1=1) AND (",
+		pkg:  "./internal/store", run: "^TestMemoryRollbackTenantSQLite$",
+	},
+	{
+		name: "stored IFC context not covered by the input hash", invariant: "I1 (admitted IFC context)",
+		file: "internal/server/stored_integrity.go",
+		old:  "if ifcCtx, ok := inputs[inputIFCContext]; ok {",
+		new:  "if ifcCtx, ok := inputs[inputIFCContext]; false && ok {",
+		pkg:  "./internal/server", run: "^TestStoredIFCContextIsIntegrityChecked$",
+	},
+	{
+		name: "caller supplies a step's execution state", invariant: "I6 (saga transitions)",
+		file: "internal/tx/saga.go",
+		old:  "\t\tEffect: step.Effect, Policy: step.Policy,\n",
+		new:  "\t\tEffect: step.Effect, Policy: step.Policy, Repaired: step.Repaired, RunID: step.RunID,\n",
+		pkg:  "./internal/server", run: "^TestTxStepIgnoresServerOwnedFields$",
+	},
+	{
+		name: "ambiguous tools/list accepted", invariant: "I9 (snapshot observation)",
+		file: "internal/server/semantic.go",
+		old:  "if err := msgs[i].CheckUnambiguous(); err != nil {",
+		new:  "if err := msgs[i].CheckUnambiguous(); false && err != nil {",
+		pkg:  "./internal/server", run: "^TestWithheldToolsListLeavesNothing$",
+	},
+	{
+		name: "memory query ignores the tenant", invariant: "I3 (tenant-scoped memory and quarantine)",
+		file: "internal/memory/memory.go",
+		old:  "if e.Tenant != opts.Tenant || e.Principal",
+		new:  "if e.Principal",
+		pkg:  "./internal/server", run: "^TestMemoryTenantBoundary$",
+	},
+	{
+		name: "epoch approval consumed before the frontier claim", invariant: "I8 (epoch approvals)",
+		file: "internal/server/epoch_gate.go",
+		old:  "if g := s.frontierGate(ctx, run); g != nil {",
+		new:  "_ = s.abandon.AdmitEgress(ctx, session, run.ID)\n\tif g := s.frontierGate(ctx, run); g != nil {",
+		pkg:  "./internal/server", run: "^TestStaleFrontierKeepsEpochApproval$",
 	},
 }
 
