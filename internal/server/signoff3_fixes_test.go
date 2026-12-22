@@ -1,6 +1,6 @@
 package server
 
-// Regression tests for the third to fifth v0.8 sign-off reviews.
+// Regression tests for the third to sixth v0.8 sign-off reviews.
 //
 // Evidence class: implementation. The tests drive the real HTTP handlers over
 // a real SQLite store. Rows, lineage and frontiers that the API cannot
@@ -19,10 +19,12 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/protocol"
+	"github.com/sheringfords/seigo/internal/reconcile"
 	"github.com/sheringfords/seigo/internal/store"
 )
 
@@ -608,6 +610,11 @@ func TestAmbiguousMCPOutcomeIsUncertain(t *testing.T) {
 		{"case variant", "application/json", `{"jsonrpc":"2.0","id":1,"Result":{}}`, store.StateUncertain},
 		{"SSE, one ambiguous event", "text/event-stream", "data: {\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\",\"result\":{}}\n\ndata: " + clean + "\n\n", store.StateUncertain},
 		{"SSE, one broken event", "text/event-stream", "data: {oops\n\ndata: " + clean + "\n\n", store.StateUncertain},
+		{"result and error", "application/json", `{"jsonrpc":"2.0","id":1,"result":{},"error":{"code":-1,"message":"x"}}`, store.StateUncertain},
+		{"SSE, broken event after the result", "text/event-stream", "data: " + clean + "\n\ndata: {oops\n\n", store.StateUncertain},
+		{"SSE, broken event after an error", "text/event-stream", "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":1,\"message\":\"x\"}}\n\ndata: {oops\n\n", store.StateUncertain},
+		{"SSE, event without an outcome", "text/event-stream", "data: " + clean + "\n\ndata: {\"jsonrpc\":\"2.0\",\"id\":1}\n\n", store.StateUncertain},
+		{"control: SSE notification then result", "text/event-stream", "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n\ndata: " + clean + "\n\n", store.StateReported},
 		{"control: clean", "application/json", clean, store.StateReported},
 		{"control: error", "application/json", `{"jsonrpc":"2.0","id":1,"error":{"code":1,"message":"x"}}`, store.StateFailed},
 		{"control: tool data", "application/json", `{"jsonrpc":"2.0","id":1,"result":{"structuredContent":{"ID":1,"id":1}}}`, store.StateReported},
@@ -627,7 +634,7 @@ func TestAmbiguousMCPOutcomeIsUncertain(t *testing.T) {
 		if st != http.StatusBadGateway || h.Get(headerMCPWarning) == "" || (&phaseBEnv{s: e.s}).hasEvent(t, run.ID, proof.EventTargetReported) {
 			t.Fatalf("%s: %d warning %q", c.name, st, h.Get(headerMCPWarning))
 		}
-		if st, _, out := e.rawMCP(t, "/mcp/svc", body, nil); st != http.StatusConflict || len(m.seen) != sent+1 {
+		if st, h, out := e.rawMCP(t, "/mcp/svc", body, nil); st != http.StatusConflict || h.Get(headerMCPWarning) == "" || len(m.seen) != sent+1 {
 			t.Fatalf("%s: retry: %d %s, sent %d times", c.name, st, out, len(m.seen)-sent)
 		}
 	}
@@ -668,5 +675,137 @@ func TestAmbiguousReadIsNotCached(t *testing.T) {
 	read(2)
 	if h := read(2); h.Get("X-Seigo-Speculation-Cache") != "hit" || reads.Load() != 3 {
 		t.Fatalf("control: a clean response is cached: reads %d", reads.Load())
+	}
+}
+
+// Sixth review: every SSE event is validated, so a result in one event does
+// not hide an unreadable one, and an error in any event is found.
+func TestDetectMCPErrorReadsEveryEvent(t *testing.T) {
+	const good, bad = `{"jsonrpc":"2.0","id":1,"result":{}}`, `{"jsonrpc":"2.0","id":1,"error":{"code":-1,"message":"x"}}`
+	sse := func(events ...string) string { return "data: " + strings.Join(events, "\n\ndata: ") + "\n\n" }
+	for _, c := range []struct {
+		name, ct, body     string
+		failed, unparsable bool
+	}{
+		{"good", "text/event-stream", sse(good), false, false},
+		{"good, broken", "text/event-stream", sse(good, "{oops"), false, true},
+		{"broken, good", "text/event-stream", sse("{oops", good), false, true},
+		{"error, broken", "text/event-stream", sse(bad, "{oops"), false, true},
+		{"good, null result", "text/event-stream", sse(good, `{"jsonrpc":"2.0","id":1,"result":null}`), false, true},
+		{"good, isError not a boolean", "text/event-stream", sse(good, `{"jsonrpc":"2.0","id":1,"result":{"isError":"no"}}`), false, true},
+		{"good, error", "text/event-stream", sse(good, bad), true, false},
+		{"notification, isError", "text/event-stream", sse(`{"jsonrpc":"2.0","method":"n"}`, `{"jsonrpc":"2.0","id":1,"result":{"isError":true}}`), true, false},
+		{"notification only", "text/event-stream", sse(`{"jsonrpc":"2.0","method":"n"}`), false, true},
+		{"JSON", "application/json", good, false, false},
+		{"JSON error", "application/json", bad, true, false},
+		{"JSON batch", "application/json", "[" + good + "]", false, true},
+		{"empty", "application/json", "", false, true},
+	} {
+		if reason, unparsable := detectMCPError(c.ct, []byte(c.body)); (reason != "") != c.failed || unparsable != c.unparsable {
+			t.Errorf("%s: reason %q unparsable %v", c.name, reason, unparsable)
+		}
+	}
+}
+
+type fixedProbe reconcile.Verdict
+
+func (fixedProbe) Name() string { return "fixed" }
+func (p fixedProbe) Probe(context.Context, reconcile.ProbeRequest) reconcile.ProbeResult {
+	return reconcile.ProbeResult{Verdict: reconcile.Verdict(p), Driver: "fixed", Reason: "test"}
+}
+
+// Sixth review: a run left UNCERTAIN by an ambiguous reply is never sent again
+// by itself: not to a deduplicating target, and not when a probe finds
+// no write. A probe that finds the write still reconciles it. The control, an
+// upstream 500, is retried in both cases.
+func TestAmbiguousOutcomeIsNotRetried(t *testing.T) {
+	for _, c := range []struct {
+		name      string
+		target    config.TargetConfig
+		verdict   reconcile.Verdict
+		ambiguous bool
+		status    int
+		sent      int64
+	}{
+		{"dedupe", config.TargetConfig{Effect: "idempotent", DedupeRetention: "24h"}, "", true, http.StatusConflict, 1},
+		{"dedupe, control", config.TargetConfig{Effect: "idempotent", DedupeRetention: "24h"}, "", false, http.StatusOK, 2},
+		{"probe absent", config.TargetConfig{Effect: "compensatable"}, reconcile.VerdictConfirmedAbsent, true, http.StatusConflict, 1},
+		{"probe absent, control", config.TargetConfig{Effect: "compensatable"}, reconcile.VerdictConfirmedAbsent, false, http.StatusOK, 2},
+		{"probe committed", config.TargetConfig{Effect: "compensatable"}, reconcile.VerdictConfirmedCommitted, true, http.StatusOK, 1},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			var sent atomic.Int64
+			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch {
+				case sent.Add(1) > 1:
+					_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":1,"result":{}}`)
+				case c.ambiguous:
+					_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":1,"result":{},"error":{"code":-1,"message":"x"}}`)
+				default:
+					w.WriteHeader(http.StatusInternalServerError)
+				}
+			}))
+			t.Cleanup(up.Close)
+			dir := t.TempDir()
+			e, _ := openPhaseC(t, dir, up.URL, nil, func(o *Options) {
+				c.target.BaseURL = up.URL
+				o.Config.Targets = map[string]config.TargetConfig{"svc": c.target}
+				if c.verdict != "" {
+					o.Drivers = map[string]reconcile.Driver{"svc": fixedProbe(c.verdict)}
+				}
+			})
+			const call = `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"pay","arguments":{"n":1}}}`
+			st, h, out := e.rawMCP(t, "/mcp/svc", call, nil)
+			id := h.Get("X-Seigo-Run-Id")
+			if st != http.StatusBadGateway {
+				t.Fatalf("first: %d %s", st, out)
+			}
+			// Scaffolding: age the run past the quiescence window.
+			db, err := sql.Open("sqlite", filepath.Join(dir, store.DBFilename))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			if _, err := db.Exec("UPDATE runs SET updated_at = ? WHERE id = ?", time.Now().UTC().Add(-time.Hour).Format(time.RFC3339Nano), id); err != nil {
+				t.Fatal(err)
+			}
+			st, h, out = e.rawMCP(t, "/mcp/svc", call, nil)
+			if st != c.status || sent.Load() != c.sent || (h.Get(headerMCPWarning) != "") != (st == http.StatusConflict) {
+				t.Fatalf("replay: %d %s, sent %d times, warning %q", st, out, sent.Load(), h.Get(headerMCPWarning))
+			}
+		})
+	}
+}
+
+// Sixth review: a stored 4xx response keeps its warning when it is replayed.
+func TestAmbiguousFailureReplayKeepsWarning(t *testing.T) {
+	const bad, clean = `{"jsonrpc":"2.0","id":1,"result":{},"error":{"code":-1,"message":"x"}}`, `{"jsonrpc":"2.0","id":1,"error":{"code":-1,"message":"x"}}`
+	for i, c := range []struct {
+		ct, body string
+		warn     bool
+	}{
+		{"application/json", bad, true},
+		{"text/event-stream", "data: " + bad + "\n\n", true},
+		{"application/json", clean, false},
+		{"text/html", "<p>no</p>", false},
+	} {
+		var sent atomic.Int64
+		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			sent.Add(1)
+			w.Header().Set("Content-Type", c.ct)
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, c.body)
+		}))
+		t.Cleanup(up.Close)
+		e, _ := openPhaseC(t, t.TempDir(), up.URL, nil, func(o *Options) {
+			o.Config.Targets = map[string]config.TargetConfig{"svc": {BaseURL: up.URL}}
+		})
+		for range 2 {
+			st, h, out := e.rawMCP(t, "/mcp/svc", `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"pay","arguments":{}}}`, nil)
+			if st != http.StatusBadRequest || (h.Get(headerMCPWarning) != "") != c.warn || sent.Load() != 1 {
+				t.Fatalf("case %d: %d %s warning %q, sent %d times", i, st, out, h.Get(headerMCPWarning), sent.Load())
+			}
+		}
 	}
 }
