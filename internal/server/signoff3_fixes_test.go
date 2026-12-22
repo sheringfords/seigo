@@ -1,6 +1,6 @@
 package server
 
-// Regression tests for the third and fourth v0.8 sign-off reviews.
+// Regression tests for the third to fifth v0.8 sign-off reviews.
 //
 // Evidence class: implementation. The tests drive the real HTTP handlers over
 // a real SQLite store. Rows, lineage and frontiers that the API cannot
@@ -572,5 +572,101 @@ func TestReservedAgentIDRefusedOnEveryRoute(t *testing.T) {
 			}
 			m.seen = nil
 		}
+	}
+}
+
+// rawMCP sends one MCP message and returns the status, headers and body.
+func (e *phaseCEnv) rawMCP(t *testing.T, path, body string, hdr map[string]string) (int, http.Header, string) {
+	t.Helper()
+	r, _ := http.NewRequest(http.MethodPost, e.ts.URL+path, strings.NewReader(body))
+	r.Header.Set("Authorization", "Bearer agent-test-token")
+	for k, v := range hdr {
+		r.Header.Set(k, v)
+	}
+	resp, err := e.ts.Client().Do(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, resp.Header, string(b)
+}
+
+// Fifth review, Medium 1: an ambiguous response to an admitted call proves
+// neither success nor failure. The run is UNCERTAIN and is not sent again.
+func TestAmbiguousMCPOutcomeIsUncertain(t *testing.T) {
+	const call = `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"pay","arguments":{"n":%d}}}`
+	const clean = `{"jsonrpc":"2.0","id":1,"result":{"content":[]}}`
+	var ct, reply string
+	e, m := openMCP(t, func(string) (string, string) { return ct, reply })
+	n := 0
+	for _, c := range []struct{ name, ct, reply, state string }{
+		{"method and result", "application/json", `{"jsonrpc":"2.0","id":1,"method":"ping","result":{}}`, store.StateUncertain},
+		{"method and error", "application/json", `{"jsonrpc":"2.0","id":1,"method":"ping","error":{"code":1,"message":"x"}}`, store.StateUncertain},
+		{"repeated isError", "application/json", `{"jsonrpc":"2.0","id":1,"result":{"isError":true,"isError":false}}`, store.StateUncertain},
+		{"repeated result", "application/json", `{"jsonrpc":"2.0","id":1,"result":{"isError":true},"result":{}}`, store.StateUncertain},
+		{"case variant", "application/json", `{"jsonrpc":"2.0","id":1,"Result":{}}`, store.StateUncertain},
+		{"SSE, one ambiguous event", "text/event-stream", "data: {\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\",\"result\":{}}\n\ndata: " + clean + "\n\n", store.StateUncertain},
+		{"SSE, one broken event", "text/event-stream", "data: {oops\n\ndata: " + clean + "\n\n", store.StateUncertain},
+		{"control: clean", "application/json", clean, store.StateReported},
+		{"control: error", "application/json", `{"jsonrpc":"2.0","id":1,"error":{"code":1,"message":"x"}}`, store.StateFailed},
+		{"control: tool data", "application/json", `{"jsonrpc":"2.0","id":1,"result":{"structuredContent":{"ID":1,"id":1}}}`, store.StateReported},
+	} {
+		n++
+		ct, reply = c.ct, c.reply
+		body := fmt.Sprintf(call, n)
+		sent := len(m.seen)
+		st, h, out := e.rawMCP(t, "/mcp/svc", body, nil)
+		run := (&phaseBEnv{s: e.s}).run(t, h.Get("X-Seigo-Run-Id"))
+		if run.State != c.state {
+			t.Fatalf("%s: state %s (%d %s)", c.name, run.State, st, out)
+		}
+		if c.state != store.StateUncertain {
+			continue
+		}
+		if st != http.StatusBadGateway || h.Get(headerMCPWarning) == "" || (&phaseBEnv{s: e.s}).hasEvent(t, run.ID, proof.EventTargetReported) {
+			t.Fatalf("%s: %d warning %q", c.name, st, h.Get(headerMCPWarning))
+		}
+		if st, _, out := e.rawMCP(t, "/mcp/svc", body, nil); st != http.StatusConflict || len(m.seen) != sent+1 {
+			t.Fatalf("%s: retry: %d %s, sent %d times", c.name, st, out, len(m.seen)-sent)
+		}
+	}
+}
+
+// Fifth review, Low: an ambiguous read-only response is not cached, so no
+// cache hit replays it without its warning.
+func TestAmbiguousReadIsNotCached(t *testing.T) {
+	var reply string
+	var reads atomic.Int64
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		reads.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, reply)
+	}))
+	t.Cleanup(up.Close)
+	e, _ := openPhaseC(t, t.TempDir(), up.URL, nil, func(o *Options) {
+		o.Config.Targets = map[string]config.TargetConfig{"read": {BaseURL: up.URL, ToolEffects: map[string]string{"look": "read_only"}}}
+	})
+	if st, out := e.req(t, http.MethodPost, "/v1/epochs/start", "operator-test-token", `{"session_id":"c"}`, nil); st != http.StatusCreated {
+		t.Fatalf("%d %v", st, out)
+	}
+	read := func(n int) http.Header {
+		t.Helper()
+		st, h, out := e.rawMCP(t, "/mcp/read", fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"look","arguments":{"n":%d}}}`, n), epochHeaders("c", 1, "main", ""))
+		if st != http.StatusOK || out != reply {
+			t.Fatalf("read: %d %s", st, out)
+		}
+		return h
+	}
+	reply = `{"jsonrpc":"2.0","id":1,"method":"ping","result":{}}`
+	for i := int64(1); i <= 2; i++ {
+		if h := read(1); h.Get(headerMCPWarning) == "" || h.Get("X-Seigo-Speculation-Cache") != "" || reads.Load() != i {
+			t.Fatalf("read %d: warning %q cache %q reads %d", i, h.Get(headerMCPWarning), h.Get("X-Seigo-Speculation-Cache"), reads.Load())
+		}
+	}
+	reply = `{"jsonrpc":"2.0","id":1,"result":{}}`
+	read(2)
+	if h := read(2); h.Get("X-Seigo-Speculation-Cache") != "hit" || reads.Load() != 3 {
+		t.Fatalf("control: a clean response is cached: reads %d", reads.Load())
 	}
 }

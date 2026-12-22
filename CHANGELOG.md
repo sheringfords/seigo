@@ -70,6 +70,10 @@
   server request (no method, with `result` or `error`) is forwarded only if
   Seigo saw the server ask, and only once. Unsolicited answers get `403` on
   HTTP (`-32600`) and are dropped on stdio.
+- **An ambiguous MCP response leaves the run `UNCERTAIN`.** A reply to an
+  admitted `tools/call` with a misspelled or repeated JSON-RPC member, or with
+  both `method` and `result` or `error`, is neither success nor failure. HTTP
+  answers `502` with `X-Seigo-MCP-Warning`.
 - **Operators are scoped to their tenant.** Run list, get, approve,
   approval-token, reconcile, probe, proof, receipt, webhook approval and the
   `/v1/events` stream only show runs of the operator's bound tenant
@@ -298,8 +302,8 @@
 - **Independent-review fixes.** An independent review of the Phase C head
   found cross-tenant rollback, dispatch under stale IFC clearance and nine
   smaller defects. A second review narrowed the rest to eight, a third to
-  five and a fourth to four. All are fixed with regression tests, and 38 more
-  mutants cover them (83 overlay mutants in total). See evidence §2.10, including the
+  five, a fourth to four and a fifth to three. All are fixed with regression
+  tests, and 41 more mutants cover them (86 overlay mutants in total). See evidence §2.10, including the
   tool snapshot freshness contract.
 
 ### Documented scope limits for 1.0

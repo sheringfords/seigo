@@ -71,13 +71,35 @@ func (s *Server) updateMCPRequests(ctx context.Context, p mcpPeer, fn func(map[s
 	})
 }
 
+// headerMCPWarning marks an upstream MCP response that Seigo could not fully
+// read or record.
+const headerMCPWarning = "X-Seigo-MCP-Warning"
+
+var errNotJSONRPC = errors.New("the response contains a part that is not a JSON-RPC message")
+
+// checkMCPResponse checks the envelope of every message in an upstream
+// response, on which the outcome of a call is classified. Unlike
+// serverRequestIDs it accepts ambiguous keys inside a tool's own data.
+func checkMCPResponse(contentType string, body []byte) error {
+	msgs, ok := protocol.MCPMessages(contentType, body)
+	for _, m := range msgs {
+		if err := protocol.CheckExactEnvelopeMembers(m.Raw); err != nil {
+			return err
+		}
+	}
+	if !ok {
+		return errNotJSONRPC
+	}
+	return nil
+}
+
 // serverRequestIDs returns the IDs of the server requests in an upstream
 // response. It fails when any message of the response cannot be read, or could
 // be read differently by another parser.
 func serverRequestIDs(contentType string, body []byte) ([]string, error) {
 	msgs, ok := protocol.MCPMessages(contentType, body)
 	if !ok {
-		return nil, errors.New("the response contains a part that is not a JSON-RPC message")
+		return nil, errNotJSONRPC
 	}
 	var ids []string
 	for _, m := range msgs {
@@ -92,8 +114,9 @@ func serverRequestIDs(contentType string, body []byte) ([]string, error) {
 }
 
 // observeServerRequests records the server requests in an upstream response:
-// all of them, or none when any part of the response is unreadable. When it fails, the client's later answers are refused; a warning header
-// tells the client so.
+// all of them, or none when any part of the response is unreadable. When
+// it fails, the client's later answers are refused; a warning header tells
+// the client so.
 func (s *Server) observeServerRequests(ctx context.Context, w http.ResponseWriter, p mcpPeer, contentType string, body []byte) {
 	ids, err := serverRequestIDs(contentType, body)
 	if err == nil && len(ids) > 0 {
@@ -108,7 +131,7 @@ func (s *Server) observeServerRequests(ctx context.Context, w http.ResponseWrite
 		})
 	}
 	if err != nil {
-		w.Header().Set("X-Seigo-MCP-Warning", "server requests not recorded; responses to them will be refused")
+		w.Header().Set(headerMCPWarning, "server requests not recorded; responses to them will be refused")
 	}
 }
 

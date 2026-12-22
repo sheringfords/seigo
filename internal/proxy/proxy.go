@@ -409,8 +409,9 @@ func (p *Proxy) Serve(ctx context.Context, clientIn io.Reader, clientOut io.Writ
 			// A request from the server is remembered before the client can
 			// see it, so that only its answer is forwarded back. Past the
 			// cap the request is dropped: its answer could not be told
-			// apart from an unsolicited one.
-			if key := protocol.MCPIDKey(msg.ID); msg.Method != "" && key != "" {
+			// apart from an unsolicited one. An ambiguous message is not
+			// remembered, so an answer to it is dropped.
+			if key := protocol.MCPIDKey(msg.ID); msg.Method != "" && key != "" && protocol.CheckExactEnvelopeMembers(line) == nil {
 				pendingMu.Lock()
 				full := len(serverRequests) >= maxServerRequests && !serverRequests[key]
 				if !full {
@@ -1374,7 +1375,12 @@ func (p *Proxy) forwardClaimedCall(
 	}
 
 	var downResp rpcMessage
-	if unmarshalErr := json.Unmarshal(respLine, &downResp); unmarshalErr != nil {
+	unmarshalErr := json.Unmarshal(respLine, &downResp)
+	if unmarshalErr == nil {
+		// Another parser could read another outcome: it proves neither.
+		unmarshalErr = protocol.CheckExactEnvelopeMembers(respLine)
+	}
+	if unmarshalErr != nil {
 		reason := fmt.Sprintf("invalid JSON response from downstream MCP server: %v", unmarshalErr)
 		_ = p.transitionUncertain(finCtx, &run, reason)
 		return toolErrorResponse(reqID, map[string]any{

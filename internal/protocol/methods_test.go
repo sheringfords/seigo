@@ -35,6 +35,8 @@ func TestCheckExactEnvelopeMembers(t *testing.T) {
 		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"x","arguments":{"Amount":1}}}`,
 		`{"jsonrpc":"2.0","id":1,"result":{}}`,
 		`{"jsonrpc":"2.0","id":1,"method":"x","params":[1,2]}`,
+		`{"jsonrpc":"2.0","id":1,"result":{"isError":false,"structuredContent":{"ID":1,"id":1}}}`,
+		`{"jsonrpc":"2.0","id":1,"result":null}`,
 	}
 	for _, s := range ok {
 		if err := CheckExactEnvelopeMembers([]byte(s)); err != nil {
@@ -50,6 +52,11 @@ func TestCheckExactEnvelopeMembers(t *testing.T) {
 		`{"jsonrpc":"2.0","id":1,"method":"ping","result":{}}`,
 		`{"jsonrpc":"2.0","id":1,"method":"ping","result":null}`,
 		`{"jsonrpc":"2.0","id":1,"method":"ping","error":{"code":1,"message":"x"}}`,
+		`{"jsonrpc":"2.0","id":1,"result":{},"result":{}}`,
+		`{"jsonrpc":"2.0","id":1,"error":{"code":1},"error":null,"result":{}}`,
+		`{"jsonrpc":"2.0","id":1,"result":{"isError":true,"isError":false}}`,
+		`{"jsonrpc":"2.0","id":1,"result":{"IsError":true}}`,
+		`null`,
 		`[1]`,
 	}
 	for _, s := range bad {
