@@ -39,6 +39,16 @@ func newAllowlistServer(t *testing.T, extra []string) (*httptest.Server, func() 
 		}
 		mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
+		switch m.Method {
+		case "tools/list":
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"tools":[]}}`))
+			return
+		case "ping": // the server uses this response stream to ask for the client's roots
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":\"srv-1\",\"method\":\"roots/list\"}\n\n" +
+				"data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n\n"))
+			return
+		}
 		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{}}`))
 	}))
 	t.Cleanup(upstream.Close)
@@ -100,9 +110,16 @@ func TestHTTPMCP_MethodAllowlistFailsClosed(t *testing.T) {
 	if code, body := postMCP(t, ts, `{"jsonrpc":"2.0","id":9,"Method":"ping"}`); code != http.StatusBadRequest || rpcCode(body) != -32700 {
 		t.Fatalf("case-variant member: want 400/-32700, got %d %v", code, body)
 	}
-	// A client's response to a server request is still forwarded.
+	// A client's response to an outstanding server request is forwarded.
 	if code, _ := postMCP(t, ts, `{"jsonrpc":"2.0","id":"srv-1","result":{"roots":[]}}`); code != http.StatusOK {
 		t.Fatalf("client response refused: %d", code)
+	}
+	// The answer consumed the request; a second answer, and answers to
+	// requests the server never sent, are refused and not forwarded.
+	for _, id := range []string{`"srv-1"`, `"srv-2"`, `1`} {
+		if code, body := postMCP(t, ts, `{"jsonrpc":"2.0","id":`+id+`,"result":{"roots":[]}}`); code != http.StatusForbidden || rpcCode(body) != -32600 {
+			t.Fatalf("unsolicited response %s: want 403/-32600, got %d %v", id, code, body)
+		}
 	}
 	want := append(append([]string(nil), allowed...), `response:"srv-1"`)
 	if got := seen(); strings.Join(got, ",") != strings.Join(want, ",") {

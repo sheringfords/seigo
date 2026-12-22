@@ -276,9 +276,13 @@ func TestPhaseCAPPAScopeLive(t *testing.T) {
 	if applied.Load() != 0 {
 		t.Fatal("child egress reached the upstream")
 	}
-	// The parent stayed clean.
-	if st, out := e.req(t, http.MethodPost, "/proxy/hook/notify", "agent-test-token", `{"msg":"hi"}`, map[string]string{"X-Seigo-IFC-Session": sid}); st != http.StatusOK {
-		t.Fatalf("parent egress: %d %v", st, out)
+	// Leaving the scope header out is not a way around the child's labels:
+	// while the child is active, the principal's egress carries them.
+	parentHdr := map[string]string{"X-Seigo-IFC-Session": sid}
+	st, out = e.req(t, http.MethodPost, "/proxy/hook/notify", "agent-test-token", `{"msg":"hi"}`, parentHdr)
+	wantDeny(t, st, out, "ifc_exfiltration_blocked")
+	if applied.Load() != 0 {
+		t.Fatal("egress without the scope header reached the upstream")
 	}
 
 	st, out = e.req(t, http.MethodPost, "/v1/ifc/scopes/"+scope+"/exit", "agent-test-token", `{"value":{"decision":"approve","to":"acct-1"}}`, nil)
@@ -290,6 +294,10 @@ func TestPhaseCAPPAScopeLive(t *testing.T) {
 	}
 	env, _ := out["envelope_header"].(string)
 	value, _ := json.Marshal(out["value"])
+	// The child is retired and the parent stayed clean: egress works again.
+	if st, out := e.req(t, http.MethodPost, "/proxy/hook/notify", "agent-test-token", `{"msg":"after exit"}`, parentHdr); st != http.StatusOK {
+		t.Fatalf("parent egress after exit: %d %v", st, out)
+	}
 	before := applied.Load()
 	if st, out := e.req(t, http.MethodPost, "/proxy/pay/send", "agent-test-token", string(value), map[string]string{"X-Seigo-IFC-Session": sid, HeaderIFCEnvelope: env}); st != http.StatusOK || applied.Load() != before+1 {
 		t.Fatalf("pay with exit envelope: %d %v", st, out)

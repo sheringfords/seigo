@@ -16,6 +16,9 @@ package tx
 // action runs, and a resumed repair continues the persisted plan instead of
 // recomputing it. Each step is persisted COMPENSATING before its inverse
 // runs and COMPENSATED/UNCERTAIN/FAILED after, as in FailStepAndCompensate.
+// The outcome is written only while the attempt and the repair lease are
+// still the ones it started under, and an attempt whose outcome is unknown is
+// not repeated unless the executor is declared idempotent.
 //
 // The approach is inspired by localized repair in long-running agent
 // workflows; it is Seigo's own deterministic formulation, with no model
@@ -116,6 +119,11 @@ type RepairPlan struct {
 	LeaseExpiresAt string `json:"lease_expires_at,omitempty"`
 }
 
+func (p *RepairPlan) leaseHeld(now time.Time) bool {
+	exp, err := time.Parse(time.RFC3339Nano, p.LeaseExpiresAt)
+	return p.Owner != "" && err == nil && now.Before(exp)
+}
+
 // RetryFunc re-executes step forward (attempt counts from 1) and returns
 // the run that committed it.
 type RetryFunc func(ctx context.Context, step Step, attempt int) (runID string, err error)
@@ -127,6 +135,12 @@ type RepairOptions struct {
 	Retry      RetryFunc
 	Compensate CompensateFunc
 	Owner      string
+	// IdempotentCompensate declares that Compensate applies a step's inverse
+	// at most once however often it is called for that step. Without it, a
+	// resumed repair never calls Compensate again for a step left
+	// COMPENSATING or COMPENSATION_UNCERTAIN: the step stays
+	// COMPENSATION_UNCERTAIN and the repair halts.
+	IdempotentCompensate bool
 }
 
 // RepairReport summarizes a RepairStep call.
@@ -299,10 +313,8 @@ func (c *Coordinator) RepairStep(ctx context.Context, txID, failedStepID, reason
 			if s.Repair.FailedStep != failedStepID {
 				return fmt.Errorf("%w: step %q", ErrRepairInProgress, s.Repair.FailedStep)
 			}
-			if s.Repair.Owner != owner && s.Repair.Owner != "" {
-				if exp, perr := time.Parse(time.RFC3339Nano, s.Repair.LeaseExpiresAt); perr == nil && now.Before(exp) {
-					return fmt.Errorf("%w: held by %s", ErrRepairInProgress, s.Repair.Owner)
-				}
+			if s.Repair.Owner != owner && s.Repair.leaseHeld(now) {
+				return fmt.Errorf("%w: held by %s", ErrRepairInProgress, s.Repair.Owner)
 			}
 			rep.Resumed = true
 			s.Repair.Owner = owner
@@ -347,7 +359,7 @@ func (c *Coordinator) RepairStep(ctx context.Context, txID, failedStepID, reason
 	// 3. Compensate the region in the planned order.
 	for _, stepID := range plan.Compensate {
 		var snap Step
-		skip := false
+		skip, held := false, false
 		_, err := c.mutateSaga(txID, false, func(s *Saga) error {
 			if s.Repair == nil || s.Repair.Owner != owner {
 				return fmt.Errorf("%w: lease lost on %s", ErrRepairInProgress, txID)
@@ -356,6 +368,10 @@ func (c *Coordinator) RepairStep(ctx context.Context, txID, failedStepID, reason
 			if st.State == StepCompensated {
 				skip = true
 				return nil
+			}
+			if held = !opts.IdempotentCompensate && unresolved(st); held {
+				s.Repair.Owner, s.Repair.LeaseExpiresAt = "", ""
+				return c.holdUnresolved(s, st)
 			}
 			st.CompAttempt++
 			st.CompAttemptID = fmt.Sprintf("comp:%s:%s:%d", txID, st.ID, st.CompAttempt)
@@ -372,6 +388,10 @@ func (c *Coordinator) RepairStep(ctx context.Context, txID, failedStepID, reason
 			rep.Compensated = append(rep.Compensated, stepID)
 			continue
 		}
+		if held {
+			rep.Uncertain = append(rep.Uncertain, stepID)
+			return rep, nil
+		}
 		stepCtx, cancel := context.WithTimeout(ctx, snap.Policy.timeout())
 		compErr := opts.Compensate(stepCtx, snap)
 		cancel()
@@ -379,15 +399,16 @@ func (c *Coordinator) RepairStep(ctx context.Context, txID, failedStepID, reason
 			isUncertain := errors.Is(compErr, ErrCompensationUncertain) || errors.Is(compErr, context.DeadlineExceeded) || errors.Is(compErr, context.Canceled)
 			if _, perr := c.mutateSaga(txID, false, func(s *Saga) error {
 				st := s.Steps[stepID]
+				if err := checkCurrentAttempt(st, s.repairOwner(), owner, snap.CompAttemptID); err != nil {
+					return err
+				}
 				if isUncertain {
 					st.State = StepCompensationUncertain
 				} else {
 					st.State = StepCompensationFailed
 				}
 				st.ErrorSummary = compErr.Error()
-				if s.Repair != nil {
-					s.Repair.Owner, s.Repair.LeaseExpiresAt = "", ""
-				}
+				s.Repair.Owner, s.Repair.LeaseExpiresAt = "", ""
 				s.UpdatedAt = nowUTC()
 				return c.appendSigned(s, "saga_step_compensation_failed", "seigo-tx",
 					fmt.Sprintf("Repair compensation %s for step %s: %v", st.State, st.ID, compErr),
@@ -406,6 +427,9 @@ func (c *Coordinator) RepairStep(ctx context.Context, txID, failedStepID, reason
 		}
 		if _, err := c.mutateSaga(txID, false, func(s *Saga) error {
 			st := s.Steps[stepID]
+			if err := checkCurrentAttempt(st, s.repairOwner(), owner, snap.CompAttemptID); err != nil {
+				return err
+			}
 			st.State = StepCompensated
 			s.UpdatedAt = nowUTC()
 			return c.appendSigned(s, "saga_step_compensated", "seigo-tx",
@@ -436,6 +460,14 @@ func (c *Coordinator) RepairStep(ctx context.Context, txID, failedStepID, reason
 	}
 	rep.Complete = true
 	return rep, nil
+}
+
+// repairOwner is the holder of the repair lease, or "" when none.
+func (s *Saga) repairOwner() string {
+	if s.Repair == nil {
+		return ""
+	}
+	return s.Repair.Owner
 }
 
 var errStopRetry = errors.New("stop retry")

@@ -416,9 +416,17 @@ func TestPhase4_H1_H2_H6_M2_DurablePersistenceAcrossReopen(t *testing.T) {
 	if sRec.State != tx.StateCompensationUncertain {
 		t.Fatalf("persisted saga state = %s, want COMPENSATION_UNCERTAIN", sRec.State)
 	}
-	rep, err := tx2.FailStepAndCompensate(context.Background(), "tx-persist", "s2", "resume", func(ctx context.Context, st tx.Step) error {
+	// A non-idempotent executor is not called again for the uncertain step.
+	held, err := tx2.FailStepAndCompensate(context.Background(), "tx-persist", "s2", "resume", func(ctx context.Context, st tx.Step) error {
+		t.Error("inverse repeated for a step whose earlier attempt has no known outcome")
 		return nil
 	})
+	if err != nil || held.FinalState != tx.StateCompensationUncertain {
+		t.Fatalf("non-idempotent resume: %v %+v", err, held)
+	}
+	rep, err := tx2.FailStepAndCompensate(context.Background(), "tx-persist", "s2", "resume", func(ctx context.Context, st tx.Step) error {
+		return nil
+	}, tx.WithIdempotentCompensate())
 	if err != nil {
 		t.Fatalf("resume uncertain saga: %v", err)
 	}

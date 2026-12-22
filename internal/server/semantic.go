@@ -1,7 +1,6 @@
 package server
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -10,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"sort"
+	"strconv"
 
 	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/proof"
@@ -119,53 +119,83 @@ func (s *Server) observedToolDefinition(ctx context.Context, targetName, tool st
 	return toolAbsent, nil
 }
 
+// errToolsListUnobservable: a successful tools/list response from which the
+// tool definitions cannot be read without ambiguity.
+var errToolsListUnobservable = errors.New("the target's tools/list response cannot be observed")
+
 // recordToolsList stores the per-tool definition digests of a tools/list
-// response that passed through /mcp/<target>.
+// response (JSON or SSE framed) that passed through /mcp/<target>. A JSON-RPC
+// error response defines no tools and records nothing. Any other response
+// that cannot be read, and any storage failure, is an error: the caller must
+// not hand the client a list that was not recorded.
 //
 // Only a complete, unpaginated list (no request cursor, no nextCursor)
 // replaces the stored set and so can mark a tool absent; a page of a
 // paginated list only adds or updates definitions.
-func (s *Server) recordToolsList(ctx context.Context, targetName string, request, body []byte) {
-	var msg struct {
-		Result struct {
-			Tools      []json.RawMessage `json:"tools"`
-			NextCursor *string           `json:"nextCursor"`
-		} `json:"result"`
-	}
-	if json.Unmarshal(bytes.TrimSpace(body), &msg) != nil || msg.Result.Tools == nil {
-		return
-	}
+func (s *Server) recordToolsList(ctx context.Context, targetName string, request []byte, contentType string, body []byte) error {
+	bad := func(why string) error { return fmt.Errorf("%w: %s", errToolsListUnobservable, why) }
 	var req struct {
+		ID     json.RawMessage `json:"id"`
 		Params struct {
 			Cursor *string `json:"cursor"`
 		} `json:"params"`
 	}
-	_ = json.Unmarshal(request, &req)
-	complete := req.Params.Cursor == nil && (msg.Result.NextCursor == nil || *msg.Result.NextCursor == "")
+	if err := json.Unmarshal(request, &req); err != nil {
+		return bad("unreadable request")
+	}
+	msgs, ok := protocol.MCPMessages(contentType, body)
+	if !ok {
+		return bad("not a JSON-RPC message")
+	}
+	var reply *protocol.MCPMessage
+	for i := range msgs {
+		if msgs[i].Method != "" || protocol.MCPIDKey(msgs[i].ID) != protocol.MCPIDKey(req.ID) {
+			continue
+		}
+		if reply != nil {
+			return bad("more than one response to the request")
+		}
+		reply = &msgs[i]
+	}
+	if reply == nil {
+		return bad("no response to the request")
+	}
+	if len(reply.Error) > 0 && len(reply.Result) == 0 {
+		return nil
+	}
+	var result struct {
+		Tools      []json.RawMessage `json:"tools"`
+		NextCursor *string           `json:"nextCursor"`
+	}
+	if err := json.Unmarshal(reply.Result, &result); err != nil || result.Tools == nil {
+		return bad("no tools array")
+	}
+	complete := req.Params.Cursor == nil && (result.NextCursor == nil || *result.NextCursor == "")
 	defs := map[string]string{}
-	for _, raw := range msg.Result.Tools {
+	for _, raw := range result.Tools {
 		var t struct {
 			Name string `json:"name"`
 		}
-		if json.Unmarshal(raw, &t) != nil || t.Name == "" {
-			continue
-		}
 		var v any
-		if json.Unmarshal(raw, &v) != nil {
-			continue
+		if json.Unmarshal(raw, &t) != nil || t.Name == "" || json.Unmarshal(raw, &v) != nil {
+			return bad("a tool without a name")
+		}
+		if _, dup := defs[t.Name]; dup {
+			return bad("tool " + strconv.Quote(t.Name) + " is defined twice")
 		}
 		defs[t.Name] = digest("td1:", v)
 	}
-	_ = s.store.UpdateKV(ctx, mcpToolSchemaNamespace, targetName, func(cur []byte, exists bool) ([]byte, error) {
+	return s.store.UpdateKV(ctx, mcpToolSchemaNamespace, targetName, func(cur []byte, exists bool) ([]byte, error) {
 		merged := defs
 		if !complete && exists {
 			prev := map[string]string{}
-			if json.Unmarshal(cur, &prev) == nil {
-				for k, v := range defs {
-					prev[k] = v
-				}
-				merged = prev
+			if err := json.Unmarshal(cur, &prev); err != nil {
+				return nil, fmt.Errorf("stored tool definitions are corrupt: %w", err)
 			}
+			for k, v := range defs {
+				prev[k] = v
+			}
+			merged = prev
 		}
 		return json.Marshal(merged)
 	})
@@ -255,29 +285,4 @@ func asDrift(err error) (*snapshotDriftError, bool) {
 	var d *snapshotDriftError
 	ok := errors.As(err, &d)
 	return d, ok
-}
-
-// teeWriter forwards a response while keeping a bounded copy of its body.
-type teeWriter struct {
-	http.ResponseWriter
-	buf    bytes.Buffer
-	limit  int
-	status int
-}
-
-func (t *teeWriter) WriteHeader(code int) { t.status = code; t.ResponseWriter.WriteHeader(code) }
-func (t *teeWriter) Write(b []byte) (int, error) {
-	if t.buf.Len()+len(b) <= t.limit {
-		t.buf.Write(b)
-	} else {
-		t.limit = -1 // too large: do not record a truncated list
-	}
-	return t.ResponseWriter.Write(b)
-}
-
-// Flush keeps streamed responses streaming through the tee.
-func (t *teeWriter) Flush() {
-	if f, ok := t.ResponseWriter.(http.Flusher); ok {
-		f.Flush()
-	}
 }

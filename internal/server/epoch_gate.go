@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -30,13 +31,17 @@ import (
 //     stale-resource-frontier: an effect planned in an older epoch is never
 //     applied after a newer epoch's effect on the same resource.
 //
-// Assumption: frontier epochs of one resource come from one epoch
-// authority (one checkpoint session, or one orchestrator session shared by
-// the agents writing that resource).
+// A frontier is scoped to (tenant, session, resource): epochs of different
+// sessions are not comparable, so a session never fences an unrelated one.
+// Agents that must be ordered on one resource share one checkpoint session.
+//
+// An approval named by the call (X-Seigo-Approval-Id) is bound to its epoch
+// and consumed by the first intent admitted to egress with it.
 
 const (
 	problemTypeEpochAbandoned        = "https://seigo.dev/problems/epoch-abandoned"
 	problemTypeStaleResourceFrontier = "https://seigo.dev/problems/stale-resource-frontier"
+	problemTypeEpochApproval         = "https://seigo.dev/problems/epoch-approval-unusable"
 	// EventEpochAbandoned records a run refused because its epoch was abandoned.
 	EventEpochAbandoned = "epoch_abandoned"
 	// EventStaleResourceFrontier records a run refused by a resource frontier.
@@ -93,20 +98,15 @@ func (s *Server) bindRunEpoch(ctx context.Context, inputs map[string]string, gc 
 	return nil
 }
 
-// registerRunIntent registers an admitted run in the session's
-// abandonment ledger. It fails when the epoch is no longer current.
-func (s *Server) registerRunIntent(ctx context.Context, run store.RunRecord) error {
-	session, ep := run.Inputs["_guard_session_id"], runEpoch(run)
-	if session == "" || ep == 0 {
-		return nil
-	}
+// syncLedger creates or catches up the session's abandonment ledger to ep,
+// which the caller has verified against the checkpoint tracker (the epoch
+// authority). A ledger that lags (an advance whose ledger update was lost)
+// catches up; a ledger ahead of ep (the epoch is being abandoned) is left
+// alone and refuses the operation that follows.
+func (s *Server) syncLedger(ctx context.Context, session string, ep uint64) error {
 	if err := s.abandon.EnsureCurrent(ctx, session, ep); err != nil {
 		return err
 	}
-	// The checkpoint tracker is the epoch authority and bindRunEpoch
-	// verified ep is its active epoch. A ledger that lags (an advance whose
-	// ledger update was lost) catches up; a ledger ahead of ep (the epoch
-	// is being abandoned) refuses.
 	l, err := s.abandon.Ledger(ctx, session)
 	if err != nil {
 		return err
@@ -116,7 +116,66 @@ func (s *Server) registerRunIntent(ctx context.Context, run store.RunRecord) err
 			return err
 		}
 	}
-	return s.abandon.RegisterIntent(ctx, session, run.ID, ep, "")
+	return nil
+}
+
+// recordEpochApproval records an approval in the ledger. The approval must
+// be issued in the session's current epoch. Recording the same unused
+// approval again is a no-op.
+func (s *Server) recordEpochApproval(ctx context.Context, session, approvalID string, ep uint64) error {
+	st, err := s.checkpoint(ctx, session)
+	if err != nil {
+		return err
+	}
+	if ep == 0 || st.ActiveEpoch != ep {
+		return fmt.Errorf("%w: epoch %d (active %d)", epoch.ErrNotCurrentEpoch, ep, st.ActiveEpoch)
+	}
+	if err := s.syncLedger(ctx, session, ep); err != nil {
+		return err
+	}
+	l, err := s.abandon.Ledger(ctx, session)
+	if err != nil {
+		return err
+	}
+	if a, ok := l.Approvals[approvalID]; ok {
+		if a.Epoch == ep && !a.Consumed && !a.Invalidated {
+			return nil
+		}
+		return epoch.ErrApprovalUnusable
+	}
+	return s.abandon.RecordApproval(ctx, session, approvalID, ep)
+}
+
+// settleIntent records in the ledger that a run's outcome is known, so a
+// later abandonment does not report it as outstanding. Losing the update is
+// harmless: the maintenance sweep repeats it.
+func (s *Server) settleIntent(ctx context.Context, run store.RunRecord) {
+	session := run.Inputs["_guard_session_id"]
+	if session == "" || runEpoch(run) == 0 || !intentResolved(run.State) {
+		return
+	}
+	_ = s.abandon.Settle(ctx, session, run.ID)
+}
+
+func intentResolved(state string) bool {
+	switch state {
+	case store.StateReported, store.StateVerified, store.StateFailed, store.StateReconciled:
+		return true
+	}
+	return false
+}
+
+// registerRunIntent registers an admitted run in the session's
+// abandonment ledger. It fails when the epoch is no longer current.
+func (s *Server) registerRunIntent(ctx context.Context, run store.RunRecord) error {
+	session, ep := run.Inputs["_guard_session_id"], runEpoch(run)
+	if session == "" || ep == 0 {
+		return nil
+	}
+	if err := s.syncLedger(ctx, session, ep); err != nil { // bindRunEpoch verified ep
+		return err
+	}
+	return s.abandon.RegisterIntent(ctx, session, run.ID, ep, run.Inputs["_guard_approval_id"])
 }
 
 // epochGate refuses a run whose admitting epoch was superseded or
@@ -147,6 +206,9 @@ func (s *Server) epochGate(ctx context.Context, run store.RunRecord) *gateError 
 	case err == nil:
 	case errors.Is(err, epoch.ErrEpochAbandoned):
 		return abandoned("was abandoned")
+	case errors.Is(err, epoch.ErrApprovalUnusable):
+		return &gateError{status: http.StatusConflict, problemType: problemTypeEpochApproval, title: "Epoch Approval Unusable",
+			code: "epoch_approval_unusable", detail: "approval " + strconv.Quote(run.Inputs["_guard_approval_id"]) + " was already used, was invalidated, or was not issued in the run's epoch"}
 	case errors.Is(err, epoch.ErrIntentPhase):
 		// Already admitted to egress (a retry of the same intent) or a run
 		// admitted before the ledger was wired; the tracker check above
@@ -157,6 +219,12 @@ func (s *Server) epochGate(ctx context.Context, run store.RunRecord) *gateError 
 	return nil
 }
 
+// frontierKey is the stored resource key of a frontier: the resource inside
+// one checkpoint session.
+func frontierKey(session, resource string) string {
+	return "s:" + url.PathEscape(session) + "/" + resource
+}
+
 // frontierGate claims the resource frontier for a run that names a
 // resource and was admitted in an epoch.
 func (s *Server) frontierGate(ctx context.Context, run store.RunRecord) *gateError {
@@ -164,7 +232,7 @@ func (s *Server) frontierGate(ctx context.Context, run store.RunRecord) *gateErr
 	if resource == "" || ep == 0 {
 		return nil
 	}
-	f, err := s.store.ClaimResourceFrontier(ctx, run.TenantID, resource, ep, run.ID, s.nowUTC())
+	f, err := s.store.ClaimResourceFrontier(ctx, run.TenantID, frontierKey(run.Inputs["_guard_session_id"], resource), ep, run.ID, s.nowUTC())
 	if errors.Is(err, store.ErrStaleResourceFrontier) {
 		detail := fmt.Sprintf("resource %q is at epoch %d (run %s); this run was admitted in epoch %d", resource, f.Epoch, f.RunID, ep)
 		_, _ = s.store.AppendEvent(ctx, s.identity, proof.Event{
@@ -183,7 +251,8 @@ func (s *Server) frontierGate(ctx context.Context, run store.RunRecord) *gateErr
 }
 
 // preDispatchGate is the last check before a claimed run's bytes leave the
-// gateway: semantic snapshot, epoch abandonment, resource frontier.
+// gateway: semantic snapshot, IFC clearance, epoch abandonment, resource
+// frontier.
 func (s *Server) preDispatchGate(ctx context.Context, run store.RunRecord) *gateError {
 	if err := s.checkSnapshot(ctx, run); err != nil {
 		if d, ok := asDrift(err); ok {
@@ -193,6 +262,9 @@ func (s *Server) preDispatchGate(ctx context.Context, run store.RunRecord) *gate
 		}
 		return &gateError{status: http.StatusInternalServerError, code: "semantic_snapshot_unavailable", detail: err.Error()}
 	}
+	if g := s.ifcClearanceGate(ctx, run, "dispatch-gate"); g != nil {
+		return g
+	}
 	if g := s.epochGate(ctx, run); g != nil {
 		return g
 	}
@@ -200,14 +272,16 @@ func (s *Server) preDispatchGate(ctx context.Context, run store.RunRecord) *gate
 }
 
 // failCancelledIntents fails every not-yet-dispatched run whose intent the
-// session's abandonment ledger cancelled.
+// session's abandonment ledger cancelled, and settles admitted intents whose
+// run has a known outcome.
 func (s *Server) failCancelledIntents(ctx context.Context, session string) error {
 	l, err := s.abandon.Ledger(ctx, session)
 	if err != nil {
 		return err
 	}
+	tenant, _, _ := splitScopedID(session)
 	for id, in := range l.Intents {
-		if in.Phase != epoch.PhaseCancelled {
+		if in.Phase != epoch.PhaseCancelled && in.Phase != epoch.PhaseEgressAdmitted {
 			continue
 		}
 		run, err := s.store.GetRunByID(ctx, id)
@@ -216,6 +290,13 @@ func (s *Server) failCancelledIntents(ctx context.Context, session string) error
 		}
 		if err != nil {
 			return err
+		}
+		if runTenant(*run) != tenant {
+			continue // never act on another tenant's run
+		}
+		if in.Phase == epoch.PhaseEgressAdmitted {
+			s.settleIntent(ctx, *run) // no-op while the outcome is unknown
+			continue
 		}
 		for _, from := range []string{store.StateAwaitingApproval, store.StatePending, store.StateRetryableConflict} {
 			if run.State != from {

@@ -45,6 +45,7 @@ func TestT13_HintsNeverChangeAdmissionAndCacheIsScoped(t *testing.T) {
 		AgentTokens:      map[string]string{"agent-test-token": "worker", "globex-token": "globex-worker"},
 		OperatorTokens:   map[string]string{"operator-test-token": "supervisor", "other-test-token": "other"},
 		PrincipalTenants: map[string]string{"worker": "acme", "globex-worker": "globex"},
+		GlobalOperators:  map[string]bool{"supervisor": true},
 	}})
 	ts := httptest.NewServer(s)
 	defer ts.Close()
@@ -71,8 +72,11 @@ func TestT13_HintsNeverChangeAdmissionAndCacheIsScoped(t *testing.T) {
 	}
 
 	// 2. Scoped read cache.
-	status, _, _ := v07Request(t, c, ts.URL, "POST", "/v1/epochs/start", "operator-test-token", map[string]any{"session_id": "t13"}, nil)
-	v07Status(t, status, 201)
+	// Sessions are per tenant: the global operator starts one of each.
+	for _, session := range []string{"tenant/acme/t13", "tenant/globex/t13"} {
+		status, _, _ := v07Request(t, c, ts.URL, "POST", "/v1/epochs/start", "operator-test-token", map[string]any{"session_id": session}, nil)
+		v07Status(t, status, 201)
+	}
 	hdr := func(extra map[string]string) map[string]string {
 		h := map[string]string{"X-Seigo-Session-Id": "t13", "X-Seigo-Epoch": "1", "X-Seigo-Branch-Id": "main", "X-Seigo-Tenant-Id": "acme", speculate.HeaderObservationVersion: "etag-1"}
 		for k, v := range extra {
@@ -110,7 +114,7 @@ func TestT13_HintsNeverChangeAdmissionAndCacheIsScoped(t *testing.T) {
 	}
 
 	// 3. Revocation purges every cached observation of the principal.
-	status, _, _ = v07Request(t, c, ts.URL, "POST", "/v1/principals/revoke", "operator-test-token", map[string]any{"principal": "worker", "reason": "t13"}, nil)
+	status, _, _ := v07Request(t, c, ts.URL, "POST", "/v1/principals/revoke", "operator-test-token", map[string]any{"principal": "worker", "reason": "t13"}, nil)
 	v07Status(t, status, 200)
 	// Only the other tenant's principal (globex-worker) keeps its one entry.
 	if s.speculation.Len() != 1 {

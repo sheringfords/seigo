@@ -14,7 +14,9 @@ import (
 //   - runs.semantic_snapshot: the semantic snapshot pinned at admission
 //     (B1). Rows written before v8 keep '' and are treated as legacy.
 //   - resource_frontiers: per (tenant, resource) the highest epoch that has
-//     been claimed for dispatch against the resource (B2).
+//     been claimed for dispatch against the resource (B2). The server passes
+//     a resource_key that includes the checkpoint session, because epochs of
+//     different sessions are not comparable.
 
 // V8SQLiteMigrationsSQL returns the SQLite statements of migration v8.
 func V8SQLiteMigrationsSQL() []string {

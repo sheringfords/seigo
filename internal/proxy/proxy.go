@@ -353,6 +353,9 @@ func (p *Proxy) Serve(ctx context.Context, clientIn io.Reader, clientOut io.Writ
 	// forward server-initiated notifications directly to the upstream client.
 	var pendingMu sync.Mutex
 	pending := make(map[string]chan downEvent)
+	// serverRequests holds the IDs of requests the downstream server sent
+	// the client and the client has not answered yet (under pendingMu).
+	serverRequests := make(map[string]bool)
 	downDead := make(chan error, 1)
 	var downClosedOnce sync.Once
 	markDownDead := func(err error) {
@@ -400,6 +403,21 @@ func (p *Proxy) Serve(ctx context.Context, clientIn io.Reader, clientOut io.Writ
 				pendingMu.Unlock()
 				if ok {
 					ch <- downEvent{line: line}
+					continue
+				}
+			}
+			// A request from the server is remembered before the client can
+			// see it, so that only its answer is forwarded back. Past the
+			// cap the request is dropped: its answer could not be told
+			// apart from an unsolicited one.
+			if key := protocol.MCPIDKey(msg.ID); msg.Method != "" && key != "" {
+				pendingMu.Lock()
+				full := len(serverRequests) >= maxServerRequests && !serverRequests[key]
+				if !full {
+					serverRequests[key] = true
+				}
+				pendingMu.Unlock()
+				if full {
 					continue
 				}
 			}
@@ -521,9 +539,17 @@ func (p *Proxy) Serve(ctx context.Context, clientIn io.Reader, clientOut io.Writ
 
 		// A response to a request the downstream server sent the client
 		// (sampling, roots, elicitation) has no method: forward it without
-		// waiting for a reply.
+		// waiting for a reply. It must answer an outstanding request, which
+		// it consumes; an unsolicited or repeated response is dropped.
 		if req.Method == "" && len(req.ID) > 0 && string(req.ID) != "null" && (len(req.Result) > 0 || req.Error != nil) {
-			_ = sendDownstream(rawLine)
+			key := protocol.MCPIDKey(req.ID)
+			pendingMu.Lock()
+			solicited := serverRequests[key]
+			delete(serverRequests, key)
+			pendingMu.Unlock()
+			if solicited {
+				_ = sendDownstream(rawLine)
+			}
 			continue
 		}
 
@@ -1564,6 +1590,10 @@ func toolTextResponse(id json.RawMessage, payload map[string]any, isErr bool) rp
 		Result:  res,
 	}
 }
+
+// maxServerRequests bounds the server-initiated requests awaiting a client
+// response on one stdio session.
+const maxServerRequests = 1024
 
 func canonicalID(raw json.RawMessage) string {
 	return string(bytes.TrimSpace(raw))

@@ -432,7 +432,7 @@ func TestPhaseBStaleResourceFrontierRefused(t *testing.T) {
 			if e.applied.Load() != 1 {
 				t.Fatalf("applied %d, want 1 (B only)", e.applied.Load())
 			}
-			f, ok, err := e.s.store.GetResourceFrontier(context.Background(), "default", "R")
+			f, ok, err := e.s.store.GetResourceFrontier(context.Background(), "default", frontierKey("s4", "R"))
 			if err != nil || !ok || f.Epoch != 2 {
 				t.Fatalf("frontier %+v %v %v", f, ok, err)
 			}

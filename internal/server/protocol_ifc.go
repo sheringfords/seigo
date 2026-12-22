@@ -186,6 +186,23 @@ func (s *Server) enforceIFCSinkGuard(
 	opPath string,
 	bodyBytes []byte,
 ) bool {
+	return s.ifcSinkGuard(w, r, principal, targetName, target, opPath, bodyBytes, "")
+}
+
+// ifcSinkGuard is the sink guard. storedRunID is empty for an incoming
+// request; for the re-check of a stored run it names that run, and a refusal
+// then does not quarantine anyone (the request was already judged once, at
+// admission).
+func (s *Server) ifcSinkGuard(
+	w http.ResponseWriter,
+	r *http.Request,
+	principal authPrincipal,
+	targetName string,
+	target config.TargetConfig,
+	opPath string,
+	bodyBytes []byte,
+	storedRunID string,
+) bool {
 	if s.ifcTracker == nil {
 		return true
 	}
@@ -209,7 +226,16 @@ func (s *Server) enforceIFCSinkGuard(
 	// caller has recorded/supplied taint labels, an envelope or a child scope
 	// (preserves non-IFC v0.5 configs). A taint lookup failure runs the guard.
 	principalTaint, perr := s.ifcTracker.PrincipalLabels(r.Context(), pName)
-	if target.IFC == nil && hdrTaint == "" && perr == nil && principalTaint.IsEmpty() && envHdr == "" && scopeHdr == "" {
+	// APPA: while the principal has an active tainted child scope, every
+	// egress of that principal carries the child's labels, named or not.
+	// Seigo cannot tell which context a request really came from, so omitting
+	// HeaderIFCScope must not be a way out.
+	childTaint, cerr := s.ifcScopes.ActivePrincipalLabels(r.Context(), pName)
+	if cerr != nil {
+		ifcDeny(w, "ifc_scope_state_unavailable", cerr.Error())
+		return false
+	}
+	if target.IFC == nil && hdrTaint == "" && perr == nil && principalTaint.IsEmpty() && childTaint.IsEmpty() && envHdr == "" && scopeHdr == "" {
 		return true
 	}
 
@@ -233,6 +259,7 @@ func (s *Server) enforceIFCSinkGuard(
 		}
 		explicitLabels = explicitLabels.Join(ls)
 	}
+	explicitLabels = explicitLabels.Join(childTaint)
 
 	pol := &ifc.SinkPolicy{}
 	sinkClass := ifc.SinkExternalHTTP
@@ -251,7 +278,7 @@ func (s *Server) enforceIFCSinkGuard(
 		for _, raw := range target.IFC.BlockedLabels {
 			pol.BlockedLabels = append(pol.BlockedLabels, ifc.Label(strings.TrimSpace(raw)))
 		}
-		if target.IFC.AutoQuarantine {
+		if target.IFC.AutoQuarantine && storedRunID == "" {
 			quarantiner = s.airlock
 		}
 	}
@@ -267,6 +294,10 @@ func (s *Server) enforceIFCSinkGuard(
 		explicitLabels = explicitLabels.Join(dataLabels)
 	}
 
+	scopeRunID := storedRunID
+	if scopeRunID == "" {
+		scopeRunID = s.newRunID()
+	}
 	g := &ifc.Guard{
 		Policy:      pol,
 		Tracker:     s.ifcTracker,
@@ -277,7 +308,7 @@ func (s *Server) enforceIFCSinkGuard(
 			Principal: pName,
 			Attested:  principal.Enforced,
 			SessionID: sessID,
-			RunID:     s.newRunID(),
+			RunID:     scopeRunID,
 			ToolName:  targetName + ":" + opPath,
 		},
 		AgentID: pName,
