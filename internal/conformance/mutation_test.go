@@ -573,9 +573,30 @@ var mutants = []mutant{
 	{
 		name: "run's own quarantine ignored", invariant: "I3 (tenant-scoped memory and quarantine)",
 		file: "internal/guard/kernel.go",
-		old:  "if req.RunID != \"\" {",
-		new:  "if false && req.RunID != \"\" {",
+		old:  "RunID: req.RunID, TxID",
+		new:  "TxID",
 		pkg:  "./internal/server", run: "^TestQuarantinedRunCannotBeApproved$",
+	},
+	{
+		name: "run ID compared with saga quarantines", invariant: "I3 (tenant-scoped memory and quarantine)",
+		file: "internal/airlock/quarantine.go",
+		old:  "candidates = append(candidates, \"run:\"+rid)",
+		new:  "candidates = append(candidates, \"run:\"+rid, \"tx:\"+rid)",
+		pkg:  "./internal/server", run: "^TestRunAndSagaQuarantinesDoNotCollide$",
+	},
+	{
+		name: "stored run without a path not checked", invariant: "I1 (admitted request)",
+		file: "internal/server/stored_integrity.go",
+		old:  "return nil, true, errors.New(\"stored request has no path\")",
+		new:  "return nil, false, nil",
+		pkg:  "./internal/server", run: "^TestStoredRunWithoutPathFailsClosed$",
+	},
+	{
+		name: "message with method and result accepted", invariant: "I2 (MCP response correlation)",
+		file: "internal/protocol/methods.go",
+		old:  "if _, both := top[k]; both {",
+		new:  "if _, both := top[k]; false && both {",
+		pkg:  "./internal/server", run: "^TestUnreadableResponseRecordsNoServerRequest$",
 	},
 	{
 		name: "dispatch gate skips the quarantine", invariant: "I3 (tenant-scoped memory and quarantine)",

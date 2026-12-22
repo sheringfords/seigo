@@ -427,7 +427,13 @@ func (t *simHTTPTarget) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	case http.MethodGet:
 		if beh.probeSlow {
-			time.Sleep(120 * time.Millisecond)
+			// Answer only after the probe has given up. A fixed delay can
+			// lose to the probe's timeout on a loaded machine.
+			select {
+			case <-r.Context().Done():
+				return
+			case <-time.After(10 * time.Second):
+			}
 		}
 		if beh.probeFail500 {
 			w.WriteHeader(http.StatusInternalServerError)

@@ -80,8 +80,8 @@ func sameAdmittedRequest(target config.TargetConfig, run store.RunRecord, descri
 }
 
 // storedDescriptor rebuilds the admission descriptor from a run's stored
-// inputs, mirroring the REST and MCP admission paths. ok is false when the
-// run stores no descriptor to check.
+// inputs, mirroring the REST and MCP admission paths. ok is false only when
+// the run is not a proxy run.
 func storedDescriptor(target config.TargetConfig, run store.RunRecord) (d map[string]string, ok bool, err error) {
 	in := run.Inputs
 	targetName := in["_seigo_target"]
@@ -111,7 +111,9 @@ func storedDescriptor(target config.TargetConfig, run store.RunRecord) (d map[st
 	}
 	path, ok := in["_http_path"]
 	if !ok {
-		return nil, false, nil // legacy run without a stored path: not checkable
+		// Every version that hashed the descriptor stored the path. Without it
+		// only an intact whole-input hash can vouch for the run.
+		return nil, true, errors.New("stored request has no path")
 	}
 	query := ""
 	if su, err := url.Parse(in["_http_url"]); err == nil {

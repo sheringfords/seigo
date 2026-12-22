@@ -252,6 +252,9 @@ keys with `identity.ForMCPTool(scope, …)`.
 | Failed frontier claim uses up the epoch approval | I8 | `server.TestStaleFrontierKeepsEpochApproval` |
 | Frontier claimed before the epoch approval is checked | I10 | `server.TestRefusedApprovalLeavesFrontierUnchanged` |
 | Run's own quarantine ignored | I3 | `server.TestQuarantinedRunCannotBeApproved` |
+| Run ID compared with saga quarantines | I3 | `server.TestRunAndSagaQuarantinesDoNotCollide` |
+| Stored run without a path not checked | I1 | `server.TestStoredRunWithoutPathFailsClosed` |
+| Message with method and result accepted | I2 | `server.TestUnreadableResponseRecordsNoServerRequest` |
 | Dispatch gate skips the quarantine | I3 | `server.TestDispatchGateChecksQuarantine` |
 | Agent named `*` is the wildcard | I3 | `server.TestWildcardQuarantineNeedsGlobalOperator` |
 | Wildcard quarantine without a global operator | I3 | `server.TestWildcardRefusedWithoutAuthentication` |
@@ -408,6 +411,15 @@ A third review found no blockers and left these.
 | **Runs admitted by v0.7 stay reachable.** An MCP run stored with the hash of its whole inputs map is matched with a retry by comparing its stored request, once that hash verifies. A run that stores an IFC context never takes this path. | `server.TestLegacyWholeInputHashRun` (same, different and altered request; approval; replay; a v0.8 run whose context was removed) | The row is written by the test in the v0.7.1 layout, not by a v0.7.1 binary. |
 | **Server requests are recorded all or none.** One unreadable or ambiguous part in a response means none of its server requests becomes answerable, and `X-Seigo-MCP-Warning` says so. | `server.TestUnreadableResponseRecordsNoServerRequest` | The response itself is still delivered, except for `tools/list`. The stdio proxy correlates message by message. |
 | **A refused run never owns a frontier.** The gate reads the frontier, admits the intent (which consumes the epoch approval) and claims the frontier last. If that claim fails, nothing was sent and the approval is released. | `server.TestRefusedApprovalLeavesFrontierUnchanged` (equal epoch, no frontier, and 8 concurrent runs with one approval), `server.TestStaleFrontierKeepsEpochApproval`, `epoch.TestReleaseEgress` | A crash or storage failure between admission and release leaves the approval consumed, which fails closed. |
+
+A fourth review left these.
+
+| Fix | Tests | Gaps |
+|---|---|---|
+| **Run and saga quarantines are separate.** The guard compares a run ID only with run quarantines and a saga ID only with saga quarantines. | `server.TestRunAndSagaQuarantinesDoNotCollide` (both directions; one across tenants) | Refusing the child of a quarantined run no longer fences the child's saga as a side effect. |
+| **A stored REST run without `_http_path` fails closed** with `409`, unless the hash of its whole inputs map verifies. | `server.TestStoredRunWithoutPathFailsClosed` | Proxy runs stored without a path and without such a hash can no longer be approved or retried. |
+| **A message with `method` and `result` or `error` is ambiguous.** In a response it makes no server request answerable (`tools/list` is withheld); from a client it is refused with `-32700` on HTTP and stdio. | `server.TestUnreadableResponseRecordsNoServerRequest`, `server.TestRequestWithResultRefused`, `protocol.TestCheckExactEnvelopeMembers` | The stdio proxy does not apply this check to messages from the downstream server. |
+| **`X-Seigo-Agent-Id: *` is `400` on every route**, before authentication. | `server.TestReservedAgentIDRefusedOnEveryRoute` | — |
 
 **Tool snapshot freshness contract.** The `tool_schema_hash` pinned on a run
 is the digest of the tool's definition in the *last* `tools/list` response

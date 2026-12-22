@@ -65,7 +65,8 @@
   `seigo proxy --passthrough-methods`. `tools/call` cannot be listed.
   JSON-RPC members Seigo classifies on (`jsonrpc`, `id`, `method`, `params`,
   `result`, `error`, `params.name`, `params.arguments`) must be spelled
-  exactly; `"Method"` is refused with `-32700`. A client's response to a
+  exactly; `"Method"` is refused with `-32700`, as is a
+  message with both `method` and `result` or `error`. A client's response to a
   server request (no method, with `result` or `error`) is forwarded only if
   Seigo saw the server ask, and only once. Unsolicited answers get `403` on
   HTTP (`-32600`) and are dropped on stdio.
@@ -120,7 +121,10 @@
 - **Quarantine covers the run itself.** A run quarantined by its own ID is
   refused at approval and before dispatch (`403 quarantined`). The principal
   name `*` is reserved: `seigo serve` refuses to start with it, and
-  `X-Seigo-Agent-Id: *` is `400`.
+  `X-Seigo-Agent-Id: *` is `400` on every route. Run and saga quarantines are
+  separate: equal IDs do not fence each other.
+- **Stored runs without a path are not dispatched.** A REST run stored without
+  `_http_path` is refused with `409` unless its whole-input hash verifies.
 - **Per-resource frontiers.** A run with `X-Seigo-Resource-Key` claims the
   resource's frontier at its epoch just before dispatch. A run planned in an
   older epoch than an effect already dispatched on that resource is refused
@@ -293,9 +297,9 @@
   Merkle roots and trace validation.
 - **Independent-review fixes.** An independent review of the Phase C head
   found cross-tenant rollback, dispatch under stale IFC clearance and nine
-  smaller defects. A second review narrowed the rest to eight and a third to
-  five. All are fixed with regression tests, and 35 more mutants cover them
-  (80 overlay mutants in total). See evidence §2.10, including the
+  smaller defects. A second review narrowed the rest to eight, a third to
+  five and a fourth to four. All are fixed with regression tests, and 38 more
+  mutants cover them (83 overlay mutants in total). See evidence §2.10, including the
   tool snapshot freshness contract.
 
 ### Documented scope limits for 1.0
