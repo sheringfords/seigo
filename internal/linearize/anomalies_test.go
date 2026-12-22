@@ -25,6 +25,7 @@ import (
 	"math/rand"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -253,10 +254,19 @@ func runMultiAgent(t *testing.T, b store.Backend, gated bool) []ev {
 		}
 	}()
 
+	// frontier is the newest epoch applied per resource; fast counts the
+	// agents other than the slow planner that are still running.
+	var frontierMu sync.Mutex
+	frontier := map[string]uint64{}
+	var fast atomic.Int64
+	fast.Store(5)
 	for a := 0; a < 6; a++ {
 		wg.Add(1)
 		go func(a int) {
 			defer wg.Done()
+			if a != 0 {
+				defer fast.Add(-1)
+			}
 			rng := rand.New(rand.NewSource(int64(a)))
 			owner := fmt.Sprintf("agent-%d", a)
 			for i := 0; i < 30; i++ {
@@ -286,13 +296,19 @@ func runMultiAgent(t *testing.T, b store.Backend, gated bool) []ev {
 				}
 				// Planning latency between admission and dispatch: the window
 				// in which other agents and the operator move on.
-				// Agent 0 is a slow planner: its runs reach dispatch after
-				// faster agents have moved to newer epochs.
-				latency := time.Duration(rng.Intn(4)) * time.Millisecond
-				if a == 0 {
-					latency = 30 * time.Millisecond
+				// Agent 0 is a slow planner: its runs reach dispatch after a
+				// faster agent has applied a newer epoch on the same
+				// resource. It waits for that instead of a fixed time, which
+				// a loaded machine can outlast.
+				time.Sleep(time.Duration(rng.Intn(4)) * time.Millisecond)
+				overtaken := func() bool {
+					frontierMu.Lock()
+					defer frontierMu.Unlock()
+					return frontier[res] > ep
 				}
-				time.Sleep(latency)
+				for a == 0 && fast.Load() > 0 && !overtaken() {
+					time.Sleep(time.Millisecond)
+				}
 				// Every agent that sees the run tries to dispatch it;
 				// only the lease CAS winner may send.
 				gen, ok, err := b.ClaimDispatchLease(ctx, run.ID, store.StatePending, owner, time.Now().Add(time.Minute).UTC().Format(time.RFC3339Nano), now)
@@ -327,6 +343,9 @@ func runMultiAgent(t *testing.T, b store.Backend, gated bool) []ev {
 						}
 						if ferr == nil {
 							log.add(apply(run.ID, uint64(gen))) // the effect lands, under the fence
+							frontierMu.Lock()
+							frontier[res] = max(frontier[res], runEp)
+							frontierMu.Unlock()
 							outcome = store.StateReported
 						}
 					}

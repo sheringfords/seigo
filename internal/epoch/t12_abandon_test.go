@@ -199,3 +199,47 @@ func TestT12_BusinessIntentBlocksReplanWithFreshKey(t *testing.T) {
 		t.Fatalf("[I1] exactly one concurrent claim must win, got %d", wins.Load())
 	}
 }
+
+// Releasing an admitted intent whose bytes were never sent gives its approval
+// back, unless the epoch was abandoned in between. Only the run that consumed
+// the approval can give it back.
+func TestReleaseEgress(t *testing.T) {
+	for _, abandon := range []bool{false, true} {
+		t.Run(fmt.Sprintf("abandoned=%v", abandon), func(t *testing.T) {
+			ctx := context.Background()
+			c := &Coordinator{KV: openKV(t), Authorities: []string{"op"}}
+			must := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			must(c.Activate(ctx, "s", 1))
+			must(c.RecordApproval(ctx, "s", "ok", 1))
+			must(c.RegisterIntent(ctx, "s", "a", 1, "ok"))
+			must(c.RegisterIntent(ctx, "s", "b", 1, "ok"))
+			if err := c.ReleaseEgress(ctx, "s", "a"); !errors.Is(err, ErrIntentPhase) {
+				t.Fatalf("released a pending intent: %v", err)
+			}
+			must(c.AdmitEgress(ctx, "s", "a"))
+			if abandon {
+				_, err := c.Abandon(ctx, "op", "s", 1, 2, "cp", "test")
+				must(err)
+			}
+			must(c.ReleaseEgress(ctx, "s", "a"))
+			l, err := c.Ledger(ctx, "s")
+			must(err)
+			ap, in := l.Approvals["ok"], l.Intents["a"]
+			if ap.Consumed || ap.ConsumedBy != "" || ap.Invalidated != abandon || (in.Phase == PhaseCancelled) != abandon {
+				t.Fatalf("approval %+v intent %+v", ap, in)
+			}
+			err = c.AdmitEgress(ctx, "s", "b")
+			if abandon && !errors.Is(err, ErrEpochAbandoned) || !abandon && err != nil {
+				t.Fatalf("next use: %v", err)
+			}
+			if err := c.ReleaseEgress(ctx, "s", "a"); !errors.Is(err, ErrIntentPhase) {
+				t.Fatalf("second release: %v", err)
+			}
+		})
+	}
+}

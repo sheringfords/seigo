@@ -1012,7 +1012,7 @@ func (p *Proxy) handleExistingProxyRun(
 	case engine.StateRetryableConflict:
 		// M-4/N-1: Re-run full policy + per-target/tool GuardPolicy + guards before reclaiming RETRYABLE_CONFLICT.
 		gp, localPol, requireApproval := p.resolveToolPolicy(existing.ActionName, params.Name)
-		restoredReq := guard.RestoreFromInputs(existing.Inputs, existing.ActionName, params.Name, p.ownerID)
+		restoredReq := guard.RestoreFromRun(existing, params.Name, p.ownerID)
 		if restoredReq.AgentID == "" {
 			restoredReq.AgentID = p.baseGuard.AgentID
 		}
@@ -1268,7 +1268,7 @@ func (p *Proxy) controlledProxyRetry(
 			"run_id": existing.ID, "state": existing.State,
 		})
 	}
-	restoredReq := guard.RestoreFromInputs(existing.Inputs, existing.ActionName, params.Name, p.ownerID)
+	restoredReq := guard.RestoreFromRun(existing, params.Name, p.ownerID)
 	if restoredReq.AgentID == "" {
 		restoredReq.AgentID = p.baseGuard.AgentID
 	}

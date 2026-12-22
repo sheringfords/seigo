@@ -743,7 +743,7 @@ func (e *Engine) controlledRetry(
 	authEv proof.Event,
 	probeRes *reconcile.ProbeResult,
 ) (*RunResult, error) {
-	gReq := guard.RestoreFromInputs(existing.Inputs, existing.ActionName, existing.ActionName, e.ownerID)
+	gReq := guard.RestoreFromRun(existing, existing.ActionName, e.ownerID)
 	if gReq.AgentID == "" {
 		gReq.AgentID = actor
 	}
@@ -838,7 +838,7 @@ func (e *Engine) claimAndDispatch(
 
 	// C2/D1: Re-enforce persisted Airlock, Epoch, Lease, and Fencing guards before dispatch
 	// (covers direct dispatch, approval dispatch, and absent-retry dispatch uniformly).
-	gReq := guard.RestoreFromInputs(run.Inputs, run.ActionName, run.ActionName, e.ownerID)
+	gReq := guard.RestoreFromRun(run, run.ActionName, e.ownerID)
 	if gReq.AgentID == "" {
 		gReq.AgentID = actor
 	}

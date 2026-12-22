@@ -515,6 +515,12 @@ func (s *Server) approveRun(w http.ResponseWriter, r *http.Request, id string, p
 		s.refuseShellAction(w, run)
 		return
 	}
+	// A quarantined run, or one whose agent, parent run or saga is
+	// quarantined, is refused before a token is consumed.
+	if err := s.guards.CheckQuarantine(guard.RestoreFromRun(*run, run.ActionName, s.ownerID)); err != nil {
+		writeGuardError(w, err)
+		return
+	}
 	// v0.8 B1: refuse an approval whose pinned semantic snapshot drifted,
 	// before the one-shot token is consumed. The run stays awaiting
 	// approval; the drift is recorded as a signed event.
@@ -1117,7 +1123,7 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 			})
 			return
 		}
-		if run.ActionName != actionName || !sameAdmittedRequest(run, descriptor) {
+		if run.ActionName != actionName || !sameAdmittedRequest(target, run, descriptor) {
 			writeProblem(w, http.StatusUnprocessableEntity, problemTypeIdempotencyMismatch, "Idempotency Key Payload Mismatch", "idempotency key already used for a different target, path, query, or body", map[string]any{
 				"error":  "idempotency_conflict",
 				"run_id": run.ID,
@@ -1428,7 +1434,7 @@ func (s *Server) handleExistingRESTRun(
 		// N-1/M-a: Only explicitly RETRYABLE_CONFLICT runs (which already passed initial creation)
 		// may be reclaimed on retry, AND we re-run FULL policy, circuit breaker, approval, and guards!
 		retryEffect := effectForRun(target, existing.Inputs)
-		restoredReq := guard.RestoreFromInputs(existing.Inputs, existing.ActionName, existing.ActionName, s.ownerID)
+		restoredReq := guard.RestoreFromRun(existing, existing.ActionName, s.ownerID)
 		restoredReq.MinLockTTL = targetTimeout(target) + 30*time.Second
 		gp := s.guardPolicyForTarget(target, retryEffect)
 		if err := s.guards.CheckIdentityAndEpoch(restoredReq, gp); err != nil {
@@ -1541,7 +1547,7 @@ func (s *Server) controlledRESTRetry(
 	isMCP bool,
 	authEv proof.Event,
 ) bool {
-	restoredReq := guard.RestoreFromInputs(existing.Inputs, existing.ActionName, existing.ActionName, s.ownerID)
+	restoredReq := guard.RestoreFromRun(existing, existing.ActionName, s.ownerID)
 	restoredReq.MinLockTTL = targetTimeout(target) + 30*time.Second
 	gp := s.guardPolicyForTarget(target, effect)
 	if err := s.guards.CheckIdentityAndEpoch(restoredReq, gp); err != nil {
@@ -1968,7 +1974,7 @@ func (s *Server) dispatchApprovedProxyRun(ctx context.Context, run store.RunReco
 		defer release()
 	}
 	// C2: Re-enforce persisted Airlock, Epoch, Lease, and Fencing guards at approval dispatch time!
-	restoredReq := guard.RestoreFromInputs(run.Inputs, run.ActionName, run.ActionName, s.ownerID)
+	restoredReq := guard.RestoreFromRun(run, run.ActionName, s.ownerID)
 	restoredReq.MinLockTTL = targetTimeout(target) + 30*time.Second
 	gp := s.guardPolicyForTarget(target, effectForRun(target, run.Inputs))
 	if err := s.guards.CheckIdentityAndEpoch(restoredReq, gp); err != nil {
@@ -2320,7 +2326,7 @@ func (s *Server) handleHTTPMCPProxy(w http.ResponseWriter, r *http.Request) {
 			})
 			return
 		}
-		if run.ActionName != actionName || !sameAdmittedRequest(run, descriptor) {
+		if run.ActionName != actionName || !sameAdmittedRequest(target, run, descriptor) {
 			writeProblem(w, http.StatusUnprocessableEntity, problemTypeIdempotencyMismatch, "Idempotency Key Payload Mismatch", "idempotency key already used for a different MCP tool or arguments", map[string]any{
 				"error":  "idempotency_conflict",
 				"run_id": run.ID,
@@ -2983,6 +2989,10 @@ func (s *Server) handleQuarantine(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	kind, target, err := s.resolveQuarantine(r.Context(), principal, req.Target, strings.EqualFold(strings.TrimSpace(req.Scope), "tx"))
+	if errors.Is(err, errWildcardScope) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "global_operator_required", "detail": err.Error()})
+		return
+	}
 	if errors.Is(err, errForeignScope) {
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "tenant_scope_denied", "detail": "the quarantine target is outside the operator's tenant"})
 		return

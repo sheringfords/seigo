@@ -30,6 +30,9 @@ import (
 
 const tenantScopePrefix = "tenant/"
 
+// errWildcardScope: only a global operator may quarantine every agent.
+var errWildcardScope = errors.New(`quarantining "*" (every agent) requires an authenticated operator listed in global_operators`)
+
 // errForeignScope: the ID names, or could be confused with, a session or
 // saga outside the caller's tenant.
 var errForeignScope = errors.New("the ID belongs to another tenant or uses the reserved prefix tenant/")
@@ -166,6 +169,13 @@ func (q tenantQuarantiner) Quarantine(target, reason string) (*airlock.Quarantin
 // pair is what the airlock then acts on: it does not resolve again.
 func (s *Server) resolveQuarantine(ctx context.Context, p authPrincipal, target string, isTx bool) (airlock.Kind, string, error) {
 	target = strings.TrimSpace(target)
+	if target == "*" && !isTx {
+		// Also without authentication: nobody is a global operator then.
+		if !s.isGlobalOperator(p) {
+			return "", "", errWildcardScope
+		}
+		return airlock.KindAll, target, nil
+	}
 	if !isTx {
 		_, err := s.store.GetRunByID(ctx, target)
 		if err == nil {

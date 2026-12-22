@@ -1121,6 +1121,10 @@ func cmdServe(args []string) int {
 	for _, workload := range splitCSV(*mtlsOperators) {
 		authCfg.MTLSOperators[workload] = true
 	}
+	if err := authCfg.Validate(); err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 2
+	}
 	if *requireDPoP && len(authCfg.MTLSOperators) == 0 {
 		fmt.Fprintln(os.Stderr, "error: DPoP enrollment requires --mtls-operators with an explicit supervisor workload ID")
 		return 2

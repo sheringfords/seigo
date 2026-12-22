@@ -71,29 +71,43 @@ func (s *Server) updateMCPRequests(ctx context.Context, p mcpPeer, fn func(map[s
 	})
 }
 
-// observeServerRequests records the server requests in an upstream response.
-// When it fails, the client's later answers are refused; a warning header
-// tells the client so.
-func (s *Server) observeServerRequests(ctx context.Context, w http.ResponseWriter, p mcpPeer, contentType string, body []byte) {
-	msgs, _ := protocol.MCPMessages(contentType, body)
+// serverRequestIDs returns the IDs of the server requests in an upstream
+// response. It fails when any message of the response cannot be read, or could
+// be read differently by another parser.
+func serverRequestIDs(contentType string, body []byte) ([]string, error) {
+	msgs, ok := protocol.MCPMessages(contentType, body)
+	if !ok {
+		return nil, errors.New("the response contains a part that is not a JSON-RPC message")
+	}
 	var ids []string
 	for _, m := range msgs {
-		if m.IsServerRequest() && m.CheckUnambiguous() == nil {
+		if err := m.CheckUnambiguous(); err != nil {
+			return nil, err
+		}
+		if m.IsServerRequest() {
 			ids = append(ids, protocol.MCPIDKey(m.ID))
 		}
 	}
-	if len(ids) == 0 {
-		return
+	return ids, nil
+}
+
+// observeServerRequests records the server requests in an upstream response:
+// all of them, or none when any part of the response is unreadable. When it fails, the client's later answers are refused; a warning header
+// tells the client so.
+func (s *Server) observeServerRequests(ctx context.Context, w http.ResponseWriter, p mcpPeer, contentType string, body []byte) {
+	ids, err := serverRequestIDs(contentType, body)
+	if err == nil && len(ids) > 0 {
+		err = s.updateMCPRequests(ctx, p, func(open map[string]time.Time) error {
+			for _, id := range ids {
+				open[id] = s.now().Add(mcpServerRequestTTL)
+			}
+			if len(open) > maxMCPServerRequests {
+				return errTooManyMCPRequests
+			}
+			return nil
+		})
 	}
-	if err := s.updateMCPRequests(ctx, p, func(open map[string]time.Time) error {
-		for _, id := range ids {
-			open[id] = s.now().Add(mcpServerRequestTTL)
-		}
-		if len(open) > maxMCPServerRequests {
-			return errTooManyMCPRequests
-		}
-		return nil
-	}); err != nil {
+	if err != nil {
 		w.Header().Set("X-Seigo-MCP-Warning", "server requests not recorded; responses to them will be refused")
 	}
 }

@@ -51,21 +51,42 @@ func admittedInputHash(descriptor, inputs map[string]string) (string, error) {
 	return proof.HashInputs(in)
 }
 
-// sameAdmittedRequest reports whether run was admitted for the effect that
-// descriptor names. The IFC context may differ: a retry of one operation can
-// come from another session, and the stored context stays in force.
-func sameAdmittedRequest(run store.RunRecord, descriptor map[string]string) bool {
-	h, err := admittedInputHash(descriptor, run.Inputs)
+// legacyInputHash reports whether run carries the hash of its whole inputs map,
+// as MCP runs admitted by v0.7 and seeded rows do. That hash also covers
+// _http_body, _http_path and _http_url, so it detects the same corruption.
+// Those rows predate stored IFC contexts, so a run with one never qualifies.
+func legacyInputHash(run store.RunRecord) bool {
+	if _, ok := run.Inputs[inputIFCContext]; ok {
+		return false
+	}
+	h, err := proof.HashInputs(run.Inputs)
 	return err == nil && h == run.InputHash
 }
 
-// storedDescriptorHash recomputes the admission descriptor hash from a run's
-// stored inputs, mirroring the REST and MCP admission paths.
-func storedDescriptorHash(target config.TargetConfig, run store.RunRecord) (string, bool, error) {
+// sameAdmittedRequest reports whether run was admitted for the effect that
+// descriptor names. The IFC context may differ: a retry of one operation can
+// come from another session, and the stored context stays in force. The hash
+// of a legacy run does not name its effect, so its stored request is compared
+// with descriptor instead.
+func sameAdmittedRequest(target config.TargetConfig, run store.RunRecord, descriptor map[string]string) bool {
+	if h, err := admittedInputHash(descriptor, run.Inputs); err == nil && h == run.InputHash {
+		return true
+	}
+	if !legacyInputHash(run) {
+		return false
+	}
+	stored, checkable, err := storedDescriptor(target, run)
+	return err == nil && checkable && maps.Equal(stored, descriptor)
+}
+
+// storedDescriptor rebuilds the admission descriptor from a run's stored
+// inputs, mirroring the REST and MCP admission paths. ok is false when the
+// run stores no descriptor to check.
+func storedDescriptor(target config.TargetConfig, run store.RunRecord) (d map[string]string, ok bool, err error) {
 	in := run.Inputs
 	targetName := in["_seigo_target"]
 	if targetName == "" {
-		return "", false, nil // not a proxy run
+		return nil, false, nil // not a proxy run
 	}
 	if in["_seigo_is_mcp"] == "true" {
 		var rpc struct {
@@ -75,10 +96,10 @@ func storedDescriptorHash(target config.TargetConfig, run store.RunRecord) (stri
 			} `json:"params"`
 		}
 		if err := json.Unmarshal([]byte(in["_http_body"]), &rpc); err != nil {
-			return "", true, fmt.Errorf("stored MCP body: %w", err)
+			return nil, true, fmt.Errorf("stored MCP body: %w", err)
 		}
 		if rpc.Params.Name != in["tool"] {
-			return "", true, errors.New("stored MCP tool name disagrees with body")
+			return nil, true, errors.New("stored MCP tool name disagrees with body")
 		}
 		canonArgs := string(rpc.Params.Arguments)
 		if len(rpc.Params.Arguments) > 0 {
@@ -86,12 +107,11 @@ func storedDescriptorHash(target config.TargetConfig, run store.RunRecord) (stri
 				canonArgs = string(jcs)
 			}
 		}
-		h, err := admittedInputHash(map[string]string{"target": targetName, "tool": rpc.Params.Name, "arguments": canonArgs}, in)
-		return h, true, err
+		return map[string]string{"target": targetName, "tool": rpc.Params.Name, "arguments": canonArgs}, true, nil
 	}
 	path, ok := in["_http_path"]
 	if !ok {
-		return "", false, nil // legacy run without a stored path: not checkable
+		return nil, false, nil // legacy run without a stored path: not checkable
 	}
 	query := ""
 	if su, err := url.Parse(in["_http_url"]); err == nil {
@@ -99,32 +119,29 @@ func storedDescriptorHash(target config.TargetConfig, run store.RunRecord) (stri
 	}
 	_, cleanPath, canonQuery, err := resolveSafeUpstreamURL(target.BaseURL, strings.TrimPrefix(path, "/"), query)
 	if err != nil {
-		return "", true, err
+		return nil, true, err
 	}
 	opPath := cleanPath
 	if canonQuery != "" {
 		opPath += "?" + canonQuery
 	}
 	canonBody, _ := identity.CanonicalArgsJSON([]byte(in["_http_body"]))
-	h, err := admittedInputHash(map[string]string{"target": targetName, "method": in["_http_method"], "path": opPath, "body": string(canonBody)}, in)
-	return h, true, err
+	return map[string]string{"target": targetName, "method": in["_http_method"], "path": opPath, "body": string(canonBody)}, true, nil
 }
 
 // verifyStoredRequest fails closed when a proxy run's stored request no
 // longer matches its admitted descriptor.
 func verifyStoredRequest(target config.TargetConfig, run store.RunRecord) error {
-	h, checkable, err := storedDescriptorHash(target, run)
+	descriptor, checkable, err := storedDescriptor(target, run)
 	if !checkable {
 		return nil
 	}
-	if err == nil && h == run.InputHash {
-		return nil
+	if err == nil {
+		if h, herr := admittedInputHash(descriptor, run.Inputs); herr == nil && h == run.InputHash {
+			return nil
+		}
 	}
-	// Rows admitted by v0.7 (MCP) and seeded/legacy rows carry the hash of
-	// the whole inputs map instead of the descriptor. That hash also covers
-	// _http_body, _http_path and _http_url, so it detects the same
-	// corruption.
-	if legacy, lerr := proof.HashInputs(run.Inputs); lerr == nil && legacy == run.InputHash {
+	if legacyInputHash(run) {
 		return nil
 	}
 	return errStoredRequestCorrupt
