@@ -4,6 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -388,8 +391,143 @@ func TestShadowPostgresPrivileges(t *testing.T) {
 		}
 		w.want(w.act("agent", id, "discard"), 200, shadow.StateDiscarded)
 	}
+	// The owner of a routine changes: its SECURITY DEFINER rights do too.
+	exec(root, "DROP ROLE IF EXISTS priv_other", "CREATE ROLE priv_other")
+	id := ready("UPDATE invoices SET amount_cents = 300")
+	owned, _ := open("postgres", strings.SplitN(strings.SplitN(admin, "@", 2)[0], ":", 3)[2], "priv")
+	exec(owned, "ALTER FUNCTION audit() OWNER TO priv_other")
+	if r := w.act("steward", id, "promote"); r.code != 409 || !strings.Contains(r.Det, "owner of a production routine") || amount() != 200 {
+		t.Fatalf("owner: %d %s", r.code, r.raw)
+	}
+	// Cleanup must not look for the copies in another database.
+	t.Setenv("PRIV_ADMIN_DSN", strings.Replace(adminDSN, "/priv?", "/postgres?", 1))
+	t.Setenv("PRIV_APP_DSN", os.Getenv("PRIV_OTHER_DSN"))
+	if r := w.want(w.act("agent", id, "discard"), 200, shadow.StateDiscarded); r.Sess.CleanedUp {
+		t.Fatal("cleaned up although the copies are elsewhere")
+	}
+	t.Setenv("PRIV_ADMIN_DSN", adminDSN)
+	t.Setenv("PRIV_APP_DSN", appDSN)
+	if r := w.want(w.act("agent", id, "discard"), 200, shadow.StateDiscarded); !r.Sess.CleanedUp {
+		t.Fatal("not cleaned up")
+	}
 	var left int
 	if err := root.QueryRow("SELECT (SELECT count(*) FROM pg_database WHERE datname ~ '^seigo_(shadow|verify)_') + (SELECT count(*) FROM pg_roles WHERE rolname ~ '^seigo_(shadow|verify)_')").Scan(&left); err != nil || left != 0 {
 		t.Fatalf("%d databases and roles left behind, %v", left, err)
+	}
+}
+
+// free makes the payment target usable outside a promotion.
+func (w *shadowWorld) free() {
+	for _, name := range []string{"billing", "support", "notify"} {
+		w.app(name, func(a *config.ShadowApp) {
+			a.API = []config.ShadowAPI{{Target: "stripe", Allow: []string{"POST /v1/refunds"}, MaxCalls: 2}}
+		})
+	}
+}
+
+// The same request under the same key was sent before, but to another address
+// or as another content type. Its success is not this call's success, and the
+// call must not be sent under a used key either.
+func TestShadowRunAtAnotherAddressIsNotSuccess(t *testing.T) {
+	for name, c := range map[string]struct {
+		contentType string
+		move        bool
+	}{"address": {"application/json", true}, "content type": {"application/vnd.other+json", false}} {
+		t.Run(name, func(t *testing.T) {
+			w := newShadowWorld(t)
+			w.free()
+			w.want(w.do("agent", "POST", "/proxy/stripe/v1/refunds", `{"amount":1}`, "Idempotency-Key", "k", "Content-Type", c.contentType), 200, "")
+			moved := newPaymentAPI(t)
+			if c.move {
+				w.target(func(tg *config.TargetConfig) { tg.BaseURL = moved.URL })
+			}
+			id, _ := w.create("notify")
+			w.want(w.refund(id, "k", `{"amount":1}`), 200, "")
+			w.want(w.act("agent", id, "verify"), 200, shadow.StateVerified)
+			r := w.want(w.act("steward", id, "promote"), 200, shadow.StatePartial)
+			if rc := r.Sess.Receipt; rc.Complete || rc.API[0].Outcome != shadow.OutcomeFailed || rc.API[0].RunID != "" {
+				t.Fatalf("receipt %+v", rc.API)
+			}
+			if w.api.count() != 1 || moved.count() != 0 {
+				t.Fatalf("%d and %d requests", w.api.count(), moved.count())
+			}
+		})
+	}
+}
+
+// The server stops after it noted "calls begin" and before the first call. The
+// policy then changes: nothing has happened, so the old witness is void.
+func TestShadowAPIOnlyResumeChecksPolicyBeforeTheFirstCall(t *testing.T) {
+	for _, stage := range []string{"before-api", "after-api-1"} {
+		t.Run(stage, func(t *testing.T) {
+			w := newShadowWorld(t)
+			id, _ := w.create("notify")
+			w.want(w.refund(id, "a", `{"amount":1}`), 200, "")
+			w.want(w.refund(id, "b", `{"amount":2}`), 200, "")
+			w.want(w.act("agent", id, "verify"), 200, shadow.StateVerified)
+			w.srv.shadow.TestCrash = func(s string) bool { return s == stage }
+			w.act("steward", id, "promote")
+			w.srv = New(w.opts)
+			w.later()
+			if s := w.session(id); !s.Dispatching {
+				t.Fatal("the crash came too early to test anything")
+			}
+			w.target(func(tg *config.TargetConfig) { tg.Policy = &config.PolicyConfig{DenyIf: []string{"amount > 9000"}} })
+			r := w.act("steward", id, "promote")
+			if stage == "after-api-1" { // one call was sent: only forward
+				w.want(r, 200, shadow.StatePromoted)
+				if !w.api.once(2) {
+					t.Fatalf("%d requests", w.api.count())
+				}
+				return
+			}
+			if r.code != 409 || r.Err != "witness_invalid" || w.api.count() != 0 {
+				t.Fatalf("got %d %s after %d requests", r.code, r.raw, w.api.count())
+			}
+			if s := w.session(id); s.State != shadow.StateOpen || s.Dispatching {
+				t.Fatalf("state %s, dispatching %v", s.State, s.Dispatching)
+			}
+			w.want(w.act("agent", id, "verify"), 200, shadow.StateVerified)
+			w.want(w.act("steward", id, "promote"), 200, shadow.StatePromoted)
+			if !w.api.once(2) {
+				t.Fatalf("%d requests", w.api.count())
+			}
+		})
+	}
+}
+
+// Discovery and declared read-only tools stay available on a reserved target.
+func TestShadowExclusiveMCPTargetServesReads(t *testing.T) {
+	w := newShadowWorld(t)
+	calls := 0
+	mcp := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		calls++
+		rw.Header().Set("Content-Type", "application/json")
+		result := `{"content":[]}`
+		if b, _ := io.ReadAll(r.Body); strings.Contains(string(b), "tools/list") {
+			result = `{"tools":[]}`
+		}
+		_, _ = io.WriteString(rw, `{"jsonrpc":"2.0","id":1,"result":`+result+`}`)
+	}))
+	t.Cleanup(mcp.Close)
+	w.target(func(tg *config.TargetConfig) {
+		tg.BaseURL, tg.ToolEffects = mcp.URL, map[string]string{"get_refund": "read_only"}
+	})
+	call := func(method, params string) shadowReply {
+		return w.do("agent", "POST", "/mcp/stripe", `{"jsonrpc":"2.0","id":1,"method":"`+method+`","params":`+params+`}`, "Content-Type", "application/json")
+	}
+	w.want(call("initialize", `{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"t","version":"1"}}`), 200, "")
+	w.want(call("tools/list", `{}`), 200, "")
+	w.want(call("tools/call", `{"name":"get_refund","arguments":{}}`), 200, "")
+	if calls != 3 {
+		t.Fatalf("%d calls arrived", calls)
+	}
+	for _, tool := range []string{"refund", "Get_refund"} {
+		if r := call("tools/call", `{"name":"`+tool+`","arguments":{}}`); r.code != 403 || r.Err != "shadow_only" {
+			t.Errorf("%s: %d %s", tool, r.code, r.raw)
+		}
+	}
+	if calls != 3 {
+		t.Fatal("a write reached the target")
 	}
 }

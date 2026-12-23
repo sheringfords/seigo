@@ -208,8 +208,8 @@ var beforeParen = wordSet(`
 	btrim cardinality cast ceil ceiling char_length character_length coalesce concat concat_ws count date_part date_trunc
 	decode dense_rank div encode exp extract first_value floor format gen_random_uuid generate_series greatest initcap
 	json_agg json_build_array json_build_object jsonb_agg jsonb_build_array jsonb_build_object jsonb_set lag last_value
-	lead least left length ln lower lpad ltrim make_date max md5 min mod nextval now ntile nullif octet_length overlay
-	position power rank regexp_replace repeat replace reverse right round row_number rpad rtrim setval sha256 sign
+	lead least left length ln lower lpad ltrim make_date max md5 min mod now ntile nullif octet_length overlay
+	position power rank regexp_replace repeat replace reverse right round row_number rpad rtrim sha256 sign
 	split_part sqrt string_agg string_to_array strpos substr substring sum to_char to_date to_number to_timestamp
 	translate trim trunc unnest upper`)
 
@@ -217,7 +217,8 @@ var indexMethods = wordSet("btree hash gin gist brin spgist")
 
 // checkRoutines refuses a call of any function that beforeParen does not
 // name, above all one defined in the database: with production's rights it
-// could do anything. Triggers, defaults, views, operators and casts can still
+// could do anything. nextval and setval are not listed because a rollback does
+// not undo them. Triggers, defaults, views, operators and casts can still
 // run such code; they are part of the schema digest instead.
 func checkRoutines(words []string) error {
 	for i := 1; i < len(words); i++ {

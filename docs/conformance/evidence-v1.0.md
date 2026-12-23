@@ -315,6 +315,17 @@ keys with `identity.ForMCPTool(scope, …)`.
 | Unreadable blob taken for an absent file | I8 | `reconcile.TestUnreadableBlobFailsTheScopeCheck` |
 | Verification command may change the database copy | SP2 | `server.TestShadowVerifyCommandMustNotChangeTheCopy` |
 | Stale workload enrollment promoted | SP1 | `server.TestShadowCreatorEnrollmentIsRevalidated` |
+| Shadow call credited with a run at another address | SP4 | `server.TestShadowRunAtAnotherAddressIsNotSuccess` |
+| Shadow call credited with a run of another content type | SP4 | `server.TestShadowRunAtAnotherAddressIsNotSuccess` |
+| Shadow SQL may move a sequence | SP3 | `shadow.TestSplitSQLRefusesRoutineCalls` |
+| Production DSN with several hosts | SP3 | `shadow.TestDSNNamesOneHost` |
+| Mode change of a Go file has no scope | I8 | `reconcile.TestModeChangeReportsTheFile` |
+| API-only promotion skips the policy check before its first call | SP2 | `server.TestShadowAPIOnlyResumeChecksPolicyBeforeTheFirstCall` |
+| Clones dropped in another database count as removed | SP5 | `shadow.TestCleanupRefusesAnotherDatabase` |
+| Exclusive MCP target refuses discovery | SP5 | `server.TestShadowExclusiveMCPTargetServesReads` |
+| Receipt accepted under another author | SP1 | `cmd/seigo.TestShadowCheckReceipt` |
+| Receipt accepted beside other changes | SP2 | `cmd/seigo.TestShadowCheckReceipt` |
+| Receipt accepted beside other results | SP2 | `cmd/seigo.TestShadowCheckReceipt` |
 | Shadow SQL may end the transaction | SP3 | `shadow.TestSplitSQLRefusesEscapes` |
 | Shadow SQL may touch the marker table | SP4 | `shadow.TestSplitSQLRefusesEscapes` |
 | Deleted rows hidden by inserted ones | SP2 | `shadow.TestDiffStatesFindsDestruction` |
@@ -529,13 +540,13 @@ an independent HTTP server that counts API requests. Exceptions are stated.
 | **A failed rehearsal leaves production unchanged** (branch, schema, rows, API requests): destructive migration, duplicate, disallowed or over-limit call, clean merge with broken combined code, failed invariant. | `server.TestShadowProductionFullStory`, `…AgentWithoutRepository`; `examples/shadow-prod/demo.py` (real binary and CLI) | An `UPDATE` that overwrites values is reported as a changed table; only invariants and tests can reject it. |
 | **Only a steward promotes.** Authority comes from authentication, tenant and `stewards:`. Authors, other operators, other tenants, revoked, quarantined or re-enrolled authors, and servers without authentication are refused; a request body is refused. | `server.TestShadowPromotionAuthority`, `…CreatorEnrollmentIsRevalidated` | Re-enrollment is detected for enrolled workloads only; a bearer token has no enrollment. |
 | **Agents cannot start their own code on the server.** `verify_command` needs the server flag and an operator; its environment holds none of the server's variables. | `server.TestShadowLocalVerifyIsGated`, `reconcile.TestVerificationEnvironmentIsClean` | With the flag there is still no sandbox (below). |
-| **Reserved targets stay reserved.** `exclusive: true` refuses direct writes over REST, HTTP-MCP with any method, and the stdio proxy. | `server.TestShadowProductionFullStory`, `…ExclusiveCoversEveryMCPMethod`, `proxy.TestProxyRefusesWritesToExclusiveShadowTarget` | A second target entry with the same base URL is not covered. The stdio proxy must be started with the same `seigo.yaml` and scope name. |
+| **Reserved targets stay reserved.** `exclusive: true` refuses direct writes over REST, HTTP-MCP with any method, and the stdio proxy. MCP discovery and tools that `tool_effects` declares `read_only` still work. | `server.TestShadowProductionFullStory`, `…ExclusiveCoversEveryMCPMethod`, `…ExclusiveMCPTargetServesReads`, `proxy.TestProxyRefusesWritesToExclusiveShadowTarget` | A second target entry with the same base URL is not covered. Methods in `mcp_passthrough_methods` are forwarded: the operator vouches that they write nothing. The stdio proxy must be started with the same `seigo.yaml` and scope name. |
 | **What was verified is what lands.** The witness binds base, combined tree, changes, intents, policy, authority, author, and the database and API addresses. A verification command that alters the database copy fails. Altering the stored session, or any later change, refuses promotion. | `server.TestShadowWitnessBindsTheStoredSession`, `…ChangeAfterVerifyVoidsTheWitness`, `…RefusedWhenProductionMoved`, `…ResumeKeepsItsDestinations`, `…VerifyCommandMustNotChangeTheCopy` | Addresses are compared as configured, not by where DNS leads. The verification command decides what "works"; Seigo only records its exit status. |
 | **Production drift is caught.** Moved branch, changed schema and rows that now break an invariant refuse promotion before anything is committed. | `server.TestShadowPromotionRefusedWhenProductionMoved` | Row changes that no invariant covers do not refuse it. |
-| **Exactly once across crashes.** Stops after the branch moved, after the database commit and after an API call resume without repeating a step; concurrent promotions apply once. The exact commit is stored before the branch moves, and only that commit counts as landed. An answer that belongs to another request under the same key is never a success. | `server.TestShadowPromotionResumesAfterCrash`, `…ConcurrentPromotions`, `…APIOutcomes`, `…LookalikeMergeIsNotThisPromotion`, `…UnstartedPromotionIsCheckedAgain`, `…KeyOfAnotherCallIsNotSuccess` | **Simulated crashes:** the promotion stops at a stage and a new server resumes on the same store. No process is killed. API exactly-once rests on the kernel's effect classes (§2.1). |
-| **PostgreSQL.** Clone while production is connected, agent login refused by production, deferred constraints, transaction escape, crash between branch and commit, removal of clones and roles. Clone logins can connect to no other database. Drift of functions, triggers and domains is refused. The promotion login works without administrative rights and is refused with them. | `server.TestShadowProductionPostgres`, `…PostgresPrivileges`. Removing the routine digest, the trigger state, the role check or the cluster-wide check made them fail (checked by hand, not in §2.5). | Recorded on 14.18 only, on a throwaway cluster. **CI skips it** (needs `SEIGO_SHADOW_PG_DSN`). |
+| **Exactly once across crashes.** Stops after the branch moved, after the database commit and after an API call resume without repeating a step; concurrent promotions apply once. The exact commit is stored before the branch moves, and only that commit counts as landed. An answer that belongs to another request under the same key, or to the same request at another address or content type, is never a success, and such a call is not sent. A promotion that has only noted that calls begin is checked in full again. | `server.TestShadowPromotionResumesAfterCrash`, `…ConcurrentPromotions`, `…APIOutcomes`, `…LookalikeMergeIsNotThisPromotion`, `…UnstartedPromotionIsCheckedAgain`, `…KeyOfAnotherCallIsNotSuccess`, `…RunAtAnotherAddressIsNotSuccess`, `…APIOnlyResumeChecksPolicyBeforeTheFirstCall` | **Simulated crashes:** the promotion stops at a stage and a new server resumes on the same store. No process is killed. API exactly-once rests on the kernel's effect classes (§2.1). |
+| **PostgreSQL.** Clone while production is connected, agent login refused by production, deferred constraints, transaction escape, crash between branch and commit, removal of clones and roles. Clone logins can connect to no other database. Drift of functions, triggers and domains, and a new owner of a routine or relation, is refused. Copies are never reported as removed when the configuration names another database. The promotion login works without administrative rights and is refused with them. | `server.TestShadowProductionPostgres`, `…PostgresPrivileges`, `shadow.TestPostgresDigests`, `shadow.TestDSNNamesOneHost`, `shadow.TestCleanupRefusesAnotherDatabase`. Removing the routine digest, the trigger state, the role check, the cluster-wide check, event trigger tags, policy roles, sequence positions or the owner check made them fail (checked by hand, not in §2.5). | Recorded on 14.18 only, on a throwaway cluster. **CI skips it** (needs `SEIGO_SHADOW_PG_DSN`). |
 | **Change SQL cannot leave its transaction.** Statements are split and allow-listed; PostgreSQL also gets one statement per message and may call only listed built-in functions. | `shadow.TestSplitSQLRefusesEscapes`, `…RefusesRoutineCalls`, `…AllowsPlainChanges`, `shadow.TestDiffStatesFindsDestruction` | Uncommon built-ins are refused too. SQLite has no function list. |
-| **A receipt is checked in context.** The offline check ties it to the session and witness around it and fails for a partial promotion. | `cmd/seigo.TestShadowCheckReceipt`, `server.TestShadowReceiptIsBoundToItsSession` | A bare receipt has no context to check. |
+| **A receipt is checked in context.** The offline check ties it to the session and witness around it, including author, changes, API calls and results, and fails for a partial promotion. | `cmd/seigo.TestShadowCheckReceipt`, `server.TestShadowReceiptIsBoundToItsSession` | A bare receipt has no context to check. The session's `last_verification` and `events` are not compared; events carry their own signatures. |
 
 **What a PostgreSQL promotion can do.** The change runs with the rights of
 `promotion_dsn_env`, or of `dsn_env` if that is not set. Seigo refuses
@@ -547,7 +558,18 @@ Triggers, column defaults, views, operators, casts and overloads of a listed
 function can still run code that is already in the production database, with
 those rights. Seigo does not block this: it puts their definitions in the schema
 digest, so they must be the ones that verification ran. Seigo does not check
-what else the promotion role may read or write.
+what else the promotion role may read or write, and does not notice changed
+`GRANT`s. A clone cannot carry production's owners, so those are compared
+between production at creation and production at promotion.
+
+**Sequences.** `nextval` and `setval` are refused in changes, but an `INSERT`
+into a table with a `serial` or identity column still moves its sequence, and
+PostgreSQL does not undo that when a promotion is refused. This leaves a gap in
+the numbers, no other change. Verification fails if its command moves a sequence
+of the database copy.
+
+**One server.** A URL with several hosts is refused. One host name that resolves
+to several servers is not detected.
 
 
 Not covered by any test:

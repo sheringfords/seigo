@@ -140,8 +140,10 @@ type Witness struct {
 	ShadowDBDigest string `json:"shadow_db_digest,omitempty"`
 	SchemaBefore   string `json:"schema_before_digest,omitempty"`
 	SchemaAfter    string `json:"schema_after_digest,omitempty"`
-	ChangesDigest  string `json:"changes_digest"`
-	IntentsDigest  string `json:"api_intents_digest"`
+	// OwnersBefore covers the owners of production's routines and relations.
+	OwnersBefore  string `json:"owners_before_digest,omitempty"`
+	ChangesDigest string `json:"changes_digest"`
+	IntentsDigest string `json:"api_intents_digest"`
 	// PolicyRev covers the app's configuration and the policy of its targets.
 	PolicyRev string `json:"policy_rev"`
 	// Destinations pins where promotion writes: a digest of the database's
@@ -242,8 +244,12 @@ type Session struct {
 	// target ref. Recovery accepts no other.
 	PlannedCommit string `json:"planned_commit,omitempty"`
 	// Committing is set before the database commit.
-	Committing        bool              `json:"committing,omitempty"`
-	Destinations      map[string]string `json:"destinations,omitempty"` // when created
+	Committing bool `json:"committing,omitempty"`
+	// Destinations, DatabaseDriver and Owners describe production when the
+	// session was created.
+	Destinations      map[string]string `json:"destinations,omitempty"`
+	DatabaseDriver    string            `json:"database_driver,omitempty"`
+	Owners            string            `json:"owners_digest,omitempty"`
 	CreatorEnrollment string            `json:"creator_enrollment,omitempty"`
 	Results           []CallResult      `json:"api_results,omitempty"`
 	Commit            string            `json:"promoted_commit,omitempty"`
@@ -324,7 +330,8 @@ func (r Receipt) Verify(pub ed25519.PublicKey) error {
 }
 
 // CheckReceipt verifies the session's receipt and witness with a trusted key,
-// and that both are about this session.
+// that both are about this session, and that the session's own fields say the
+// same as they do. The events and last_verification are not compared.
 func (s *Session) CheckReceipt(pub ed25519.PublicKey) error {
 	r, w := s.Receipt, s.Witness
 	if r == nil || w == nil {
@@ -336,6 +343,34 @@ func (s *Session) CheckReceipt(pub ed25519.PublicKey) error {
 	if r.SessionID != s.ID || r.App != s.App || r.Tenant != s.Tenant || r.WitnessDigest != w.Digest() ||
 		w.SessionID != s.ID || w.App != s.App || w.Tenant != s.Tenant {
 		return errors.New("shadow: the receipt or the witness belongs to another session")
+	}
+	same := func(a, b any) bool { return digest("", a) == digest("", b) }
+	results := func(r []CallResult) []CallResult { return append([]CallResult{}, r...) }
+	commit, changes := "", w.ChangesDigest
+	if r.Code != nil {
+		commit = r.Code.Commit
+		if r.Code.CombinedTree != w.CombinedTree || r.Code.BaseSHA != w.BaseSHA || r.Code.TargetRef != w.TargetRef {
+			return errors.New("shadow: the receipt names other code than the witness")
+		}
+	}
+	if r.Database != nil {
+		changes = r.Database.ChangesDigest
+	}
+	state := StatePartial
+	if r.Complete {
+		state = StatePromoted
+	}
+	switch {
+	case s.CreatedBy != w.CreatedBy, s.CreatedBy != r.CreatedBy:
+		return errors.New("shadow: the session names another author than the receipt")
+	case changesDigest(s.Changes) != w.ChangesDigest, changes != w.ChangesDigest:
+		return errors.New("shadow: the session lists other database changes than were verified")
+	case intentsDigest(s.Intents) != w.IntentsDigest:
+		return errors.New("shadow: the session lists other API calls than were verified")
+	case !same(results(s.Results), results(r.API)):
+		return errors.New("shadow: the session lists other API results than the receipt")
+	case s.State != state, s.Steward != r.Steward, s.Commit != commit, s.Surfaces != w.Surfaces, !same(s.Destinations, w.Destinations):
+		return errors.New("shadow: the session differs from its receipt or witness")
 	}
 	return nil
 }

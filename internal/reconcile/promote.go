@@ -308,9 +308,9 @@ func diffBranchScopes(ctx context.Context, repo, repoName, baseSHA, branchSHA st
 	// --no-renames: a rename must report both the deleted and the added path,
 	// otherwise the deleted file's symbols escape the declared-scope check.
 	// -z keeps unusual paths unquoted.
-	namesOut, err := gitRun(ctx, repo, nil, "diff", "--no-renames", "--name-status", "-z", baseSHA, branchSHA)
+	namesOut, err := gitRun(ctx, repo, nil, "diff", "--no-renames", "--raw", "--ignore-submodules=none", "--abbrev=40", "-z", baseSHA, branchSHA)
 	if err != nil {
-		return nil, fmt.Errorf("pivot: diff --name-status: %w", err)
+		return nil, fmt.Errorf("pivot: diff --raw: %w", err)
 	}
 	if namesOut == "" {
 		return nil, nil
@@ -321,12 +321,18 @@ func diffBranchScopes(ctx context.Context, repo, repoName, baseSHA, branchSHA st
 		return nil, errors.New("pivot: unexpected diff output")
 	}
 	for i := 0; i < len(fields); i += 2 {
-		status, relPath := fields[i], fields[i+1]
+		// ":<old mode> <new mode> <old ID> <new ID> <status>", then the path.
+		meta, relPath := strings.Fields(fields[i]), fields[i+1]
+		if len(meta) != 5 {
+			return nil, errors.New("pivot: unexpected diff output")
+		}
+		status, modeChanged := meta[4], strings.TrimPrefix(meta[0], ":") != meta[1]
 		dir := path.Dir(relPath)
 		if dir == "." {
 			dir = "root"
 		}
 		fileBase := path.Base(relPath)
+		wholeFile := true // unless Go symbols account for the entire change
 		if strings.HasSuffix(fileBase, ".go") {
 			// Only a side that the diff says is absent may be empty.
 			var beforeSrc, afterSrc []byte
@@ -345,7 +351,9 @@ func diffBranchScopes(ctx context.Context, repo, repoName, baseSHA, branchSHA st
 				return nil, err
 			}
 			all = append(all, sd.ModifiedScopes...)
-		} else {
+			wholeFile = modeChanged || len(sd.ModifiedScopes) == 0
+		}
+		if wholeFile {
 			sc, err := gitfence.Parse(fmt.Sprintf("repo:%s/pkg:%s/file:%s", repoName, dir, fileBase))
 			if err != nil {
 				sc, err = gitfence.Parse(fmt.Sprintf("repo:%s/pkg:%s", repoName, dir))

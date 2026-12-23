@@ -93,16 +93,19 @@ func readDSN(env string) (string, *url.URL, *pgx.ConnConfig, error) {
 	if err != nil {
 		return "", nil, nil, fmt.Errorf("shadow: %s is not a valid PostgreSQL URL", env)
 	}
+	// With several hosts, pg_dump and the promotion could reach different
+	// servers. pgx also lists the same host again to retry without TLS.
+	for _, f := range cfg.Fallbacks {
+		if f.Host != cfg.Host || f.Port != cfg.Port {
+			return "", nil, nil, fmt.Errorf("shadow: %s must name exactly one host", env)
+		}
+	}
 	return dsn, u, cfg, nil
 }
 
-// pgIdentity covers every host the DSN may lead to, and no credential.
+// pgIdentity covers the one host and database of the DSN, and no credential.
 func pgIdentity(cfg *pgx.ConnConfig) string {
-	hosts := []string{fmt.Sprintf("%s:%d", cfg.Host, cfg.Port)}
-	for _, f := range cfg.Fallbacks {
-		hosts = append(hosts, fmt.Sprintf("%s:%d", f.Host, f.Port))
-	}
-	return digest("seigo.shadow-destination.v1", []any{"postgres", slices.Compact(hosts), cfg.Database})
+	return digest("seigo.shadow-destination.v1", []any{"postgres", fmt.Sprintf("%s:%d", cfg.Host, cfg.Port), cfg.Database})
 }
 
 // dbConn is one connection, so that BEGIN and COMMIT apply to it.
@@ -238,6 +241,9 @@ type tableState struct {
 type dbState struct {
 	Schema []string              `json:"schema"`
 	Tables map[string]tableState `json:"tables"`
+	// Sequences holds the position of each PostgreSQL sequence. It is read with
+	// the content only: production's sequences move all the time.
+	Sequences map[string]string `json:"sequences,omitempty"`
 }
 
 func (s dbState) schemaDigest() string { return digest("seigo.shadow-schema.v1", s.Schema) }
@@ -254,7 +260,7 @@ var pgSchemaQueries = []string{
 	`SELECT 'constraint '||c.oid::regclass||' '||quote_ident(k.conname)||' '||pg_get_constraintdef(k.oid)||' '||k.convalidated FROM pg_constraint k JOIN pg_class c ON c.oid=k.conrelid WHERE `,
 	`SELECT 'rule '||pg_get_ruledef(r.oid)||' '||r.ev_enabled FROM pg_rewrite r JOIN pg_class c ON c.oid=r.ev_class WHERE r.rulename<>'_RETURN' AND `,
 	`SELECT 'trigger '||pg_get_triggerdef(t.oid)||' '||t.tgenabled FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid WHERE NOT t.tgisinternal AND `,
-	`SELECT 'policy '||c.oid::regclass||' '||quote_ident(p.polname)||' '||p.polcmd||p.polpermissive||' '||coalesce(pg_get_expr(p.polqual,p.polrelid),'')||' '||coalesce(pg_get_expr(p.polwithcheck,p.polrelid),'') FROM pg_policy p JOIN pg_class c ON c.oid=p.polrelid WHERE `,
+	`SELECT 'policy '||c.oid::regclass||' '||quote_ident(p.polname)||' '||p.polcmd||p.polpermissive||' '||(SELECT string_agg(CASE r WHEN 0 THEN 'public' ELSE r::regrole::text END,',' ORDER BY r) FROM unnest(p.polroles) r)||' '||coalesce(pg_get_expr(p.polqual,p.polrelid),'')||' '||coalesce(pg_get_expr(p.polwithcheck,p.polrelid),'') FROM pg_policy p JOIN pg_class c ON c.oid=p.polrelid WHERE `,
 }
 
 var pgUserRelation = pgUserSchema("c.relnamespace") + ` AND c.relname<>'` + markerTable + `'`
@@ -264,7 +270,7 @@ const pgTypes = `SELECT 'enum '||t.oid::regtype||' '||string_agg(quote_literal(e
 // Code that a statement can run indirectly, and the types it works on.
 var pgCodeQueries = []string{
 	pgTypes,
-	`SELECT 'routine '||p.oid::regprocedure||' '||p.prokind||' '||CASE WHEN p.prokind='a' THEN
+	`SELECT 'routine '||p.oid::regprocedure||' '||p.prokind||' '||p.prosecdef||' '||CASE WHEN p.prokind='a' THEN
 		(SELECT concat_ws(' ',a.aggtransfn::regprocedure,a.aggfinalfn::oid::regprocedure,a.aggtranstype::regtype,a.agginitval) FROM pg_aggregate a WHERE a.aggfnoid=p.oid)
 		ELSE pg_get_functiondef(p.oid) END FROM pg_proc p WHERE ` + pgUserSchema("p.pronamespace"),
 	`SELECT 'domain '||t.oid::regtype||' '||format_type(t.typbasetype,t.typtypmod)||' '||t.typnotnull||' '||coalesce(t.typdefault,'')||' '||
@@ -272,7 +278,7 @@ var pgCodeQueries = []string{
 		FROM pg_type t WHERE t.typtype='d' AND ` + pgUserSchema("t.typnamespace"),
 	`SELECT 'operator '||o.oid::regoperator||' '||o.oprcode::oid::regprocedure FROM pg_operator o WHERE o.oprcode<>0 AND ` + pgUserSchema("o.oprnamespace"),
 	`SELECT 'cast '||k.castsource::regtype||' '||k.casttarget::regtype||' '||k.castcontext||k.castmethod||' '||k.castfunc::regprocedure FROM pg_cast k WHERE k.oid>=16384`,
-	`SELECT 'event trigger '||e.evtname||' '||e.evtevent||' '||e.evtenabled||' '||e.evtfoid::regprocedure FROM pg_event_trigger e`,
+	`SELECT 'event trigger '||e.evtname||' '||e.evtevent||' '||e.evtenabled||' '||coalesce(array_to_string(e.evttags,','),'')||' '||e.evtfoid::regprocedure FROM pg_event_trigger e`,
 }
 
 func pgUserSchema(col string) string {
@@ -286,12 +292,8 @@ func (c *dbConn) state(ctx context.Context, content bool) (dbState, error) {
 	if c.dialect == "sqlite" {
 		return st, c.sqliteState(ctx, content, &st)
 	}
-	// An empty search_path makes PostgreSQL print fully qualified names.
-	prev, err := c.strings(ctx, "SELECT current_setting('search_path')")
+	restorePath, err := c.qualifiedNames(ctx)
 	if err != nil {
-		return st, err
-	}
-	if _, err := c.strings(ctx, "SELECT set_config('search_path','',true)"); err != nil {
 		return st, err
 	}
 	for _, q := range pgSchemaQueries {
@@ -324,8 +326,70 @@ func (c *dbConn) state(ctx context.Context, content bool) (dbState, error) {
 		}
 		st.Tables[t] = ts
 	}
-	_, err = c.strings(ctx, "SELECT set_config('search_path',$1,true)", prev[0])
-	return st, err
+	if content {
+		seqs, err := c.strings(ctx, `SELECT c.oid::regclass::text FROM pg_class c WHERE c.relkind='S' AND `+pgUserRelation)
+		if err != nil {
+			return st, err
+		}
+		st.Sequences = map[string]string{}
+		for _, q := range seqs {
+			if st.Sequences[q], err = c.scalar(ctx, `SELECT last_value||' '||is_called FROM `+q); err != nil {
+				return st, fmt.Errorf("read sequence: %w", err)
+			}
+		}
+	}
+	return st, restorePath()
+}
+
+// qualifiedNames empties the search_path of the open transaction, which makes
+// PostgreSQL print fully qualified names, and returns how to restore it.
+func (c *dbConn) qualifiedNames(ctx context.Context) (restore func() error, err error) {
+	prev, err := c.strings(ctx, "SELECT current_setting('search_path')")
+	if err != nil {
+		return nil, err
+	}
+	set := func(path string) error {
+		_, err := c.strings(ctx, "SELECT set_config('search_path',$1,true)", path)
+		return err
+	}
+	return func() error { return set(prev[0]) }, set("")
+}
+
+// owners is a digest of who owns each routine and relation: SECURITY DEFINER
+// routines and views run with their owner's rights. A clone has other owners,
+// so this is compared between production and production only.
+func (c *dbConn) owners(ctx context.Context) (string, error) {
+	if c.dialect == "sqlite" {
+		return "", nil
+	}
+	restorePath, err := c.qualifiedNames(ctx)
+	if err != nil {
+		return "", err
+	}
+	lines, err := c.strings(ctx, `SELECT 'routine '||p.oid::regprocedure||' '||p.proowner::regrole FROM pg_proc p WHERE `+pgUserSchema("p.pronamespace")+
+		` UNION ALL SELECT 'relation '||c.oid::regclass||' '||c.relowner::regrole FROM pg_class c WHERE c.relkind IN ('r','p','v','m','f','S') AND `+pgUserRelation)
+	if err != nil {
+		return "", err
+	}
+	slices.Sort(lines)
+	return digest("seigo.shadow-owners.v1", append([]string{}, lines...)), restorePath()
+}
+
+// productionOwners reads the owners in a transaction of its own.
+func productionOwners(ctx context.Context, db database) (string, error) {
+	conn, err := db.production(ctx)
+	if err != nil {
+		return "", err
+	}
+	defer conn.close()
+	if conn.dialect == "sqlite" {
+		return "", nil
+	}
+	if err := conn.begin(ctx); err != nil {
+		return "", err
+	}
+	defer conn.rollback()
+	return conn.owners(ctx)
 }
 
 func (c *dbConn) sqliteState(ctx context.Context, content bool, st *dbState) error {
