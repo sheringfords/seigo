@@ -46,6 +46,67 @@ type ShadowApp struct {
 	// --allow-local-shadow-verify and an authenticated operator asks for it.
 	VerifyCommand []string `yaml:"verify_command,omitempty"`
 	VerifyTimeout string   `yaml:"verify_timeout,omitempty"` // default 5m
+
+	Replay *ShadowReplay `yaml:"replay,omitempty"`
+}
+
+// ShadowReplay makes verification send recorded read-only traffic to the
+// candidate and compare its answers with the recorded ones.
+type ShadowReplay struct {
+	// ServeCommand is an operator-chosen argv that serves the app over HTTP on
+	// the address in SEIGO_SHADOW_ADDR (127.0.0.1:port), with the changed
+	// database copy in SEIGO_SHADOW_DATABASE. With a repository it runs in the
+	// combined code tree, otherwise in an empty directory. Like verify_command
+	// it is NOT sandboxed and needs --allow-local-shadow-verify and an operator.
+	ServeCommand []string `yaml:"serve_command"`
+	// Capture lists the targets that lead to this app's production. Seigo
+	// records read-only calls that callers of the app's tenant send to them.
+	Capture []string `yaml:"capture,omitempty"`
+	// IgnoreJSONPaths are answer values that may differ, such as timestamps:
+	// $.a.b, $.items[*].id, $.items[0] or $..request_id. They must still exist.
+	IgnoreJSONPaths []string `yaml:"ignore_json_paths,omitempty"`
+	// SensitiveFields are JSON field names whose values are never stored.
+	// Fields that look like secrets are always treated this way.
+	SensitiveFields []string `yaml:"sensitive_fields,omitempty"`
+	// AllowNewFields accepts JSON fields that the recorded answer did not have.
+	AllowNewFields bool `yaml:"allow_new_fields,omitempty"`
+	// MaxSamples bounds the captured samples of the app (default 200).
+	MaxSamples int `yaml:"max_samples,omitempty"`
+}
+
+const maxShadowSamples = 1000
+
+// Samples returns max_samples or its default.
+func (r ShadowReplay) Samples() int {
+	if r.MaxSamples == 0 {
+		return 200
+	}
+	return r.MaxSamples
+}
+
+var jsonPathSegment = regexp.MustCompile(`^(?:\.\.?([A-Za-z0-9_-]+)|\.(\*)|\[(\*|[0-9]+)\])`)
+
+// ParseJSONPath splits a path such as $.items[*].id or $..id into segments:
+// a name, an index, "*" for every member, and ".." for any depth.
+func ParseJSONPath(path string) ([]string, error) {
+	rest, ok := strings.CutPrefix(path, "$")
+	var out []string
+	for ok && rest != "" {
+		m := jsonPathSegment.FindStringSubmatch(rest)
+		if m == nil {
+			ok = false
+			break
+		}
+		if strings.HasPrefix(rest, "..") {
+			out = append(out, "..")
+		}
+		out = append(out, m[1]+m[2]+m[3])
+		rest = rest[len(m[0]):]
+	}
+	if !ok || len(out) == 0 {
+		return nil, fmt.Errorf("invalid JSON path %q (want for example $.a.b, $.items[*].id or $..id)", path)
+	}
+	return out, nil
 }
 
 // ShadowDatabase names the production database that sessions clone.
@@ -205,6 +266,36 @@ func (c *Config) validateShadowApp(a ShadowApp) error {
 		}
 		if a.Repository == "" && len(db.Invariants) == 0 && len(a.VerifyCommand) == 0 {
 			return errors.New("a database without a repository needs invariants or a verify_command")
+		}
+	}
+	if r := a.Replay; r != nil {
+		if a.Repository == "" && a.Database == nil {
+			return errors.New("replay needs a repository or a database: API calls alone cannot change what the app answers")
+		}
+		if len(r.ServeCommand) == 0 || r.ServeCommand[0] == "" {
+			return errors.New("replay needs a serve_command")
+		}
+		if r.MaxSamples < 0 || r.MaxSamples > maxShadowSamples {
+			return fmt.Errorf("replay max_samples must be at most %d", maxShadowSamples)
+		}
+		for _, p := range r.IgnoreJSONPaths {
+			if _, err := ParseJSONPath(p); err != nil {
+				return err
+			}
+		}
+		for _, f := range r.SensitiveFields {
+			if strings.TrimSpace(f) == "" {
+				return errors.New("replay sensitive_fields has an empty name")
+			}
+		}
+		for _, name := range r.Capture {
+			t, ok := c.Targets[name]
+			if !ok || t.BaseURL == "" {
+				return fmt.Errorf("replay capture target %q needs a base_url under targets", name)
+			}
+			if t.IFC != nil {
+				return fmt.Errorf("replay cannot capture target %q: it has IFC labels, which recorded traffic would lose", name)
+			}
 		}
 	}
 	seen := map[string]bool{}

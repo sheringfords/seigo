@@ -33,10 +33,19 @@ var allowedDDL = map[string][]string{
 var environmentWords = regexp.MustCompile(`(?i)^(current_user|has_\w+_privilege|\w+_to_xml\w*|ts_stat|ts_rewrite|session_user|current_role|current_database|current_catalog|current_setting|set_config|inet_server_addr|inet_server_port|pg_\w+|dblink\w*|lo_\w+|pragma_\w+|load_extension|sqlite_\w+)$`)
 
 // statement is one checked statement. deletes names the table of a DELETE.
-type statement struct{ text, deletes string }
+// words are its tokens without comments: a string starts with ', a quoted name
+// with ".
+type statement struct {
+	text, deletes string
+	words         []string
+}
 
 // splitSQL splits src into statements and checks each one.
 func splitSQL(dialect, src string) ([]statement, error) {
+	return scanSQL(dialect, src, checkStatement)
+}
+
+func scanSQL(dialect, src string, check func(dialect string, words []string) error) ([]statement, error) {
 	if len(src) > maxChangeBytes {
 		return nil, fmt.Errorf("%w: larger than %d bytes", ErrForbiddenSQL, maxChangeBytes)
 	}
@@ -50,10 +59,10 @@ func splitSQL(dialect, src string) ([]statement, error) {
 		if len(words) == 0 { // only space and comments
 			return nil
 		}
-		if err := checkStatement(dialect, words); err != nil {
+		if err := check(dialect, words); err != nil {
 			return err
 		}
-		stmts = append(stmts, statement{strings.TrimSpace(src[start:at]), deletedTable(words)})
+		stmts = append(stmts, statement{strings.TrimSpace(src[start:at]), deletedTable(words), words})
 		words = nil
 		return nil
 	}

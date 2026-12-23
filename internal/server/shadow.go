@@ -30,8 +30,9 @@ const maxShadowBody = 2 << 20
 type shadowDispatchKey struct{}
 
 func (s *Server) newShadowManager() *shadow.Manager {
+	guards, _ := s.store.(store.ShadowStore)
 	return shadow.NewManager(shadow.Options{
-		Store: s.store, Identity: s.identity, Fence: s.gitFence, Config: s.cfg.Shadow, Now: s.now,
+		Store: s.store, Guards: guards, Identity: s.identity, Fence: s.gitFence, Config: s.cfg.Shadow, Now: s.now,
 		Dir:            filepath.Join(s.stateDir, "shadow"),
 		PolicyRevision: func(t string) string { return policyRevision(s.cfg.Targets[t]) + " " + s.cfg.Targets[t].BaseURL },
 		Admit: func(principal string) error {
@@ -104,6 +105,8 @@ func (s *Server) registerShadowRoutes() {
 	s.mux.HandleFunc("/v1/shadow/sessions/{id}/api/{target}/{path...}", s.handleShadowRehearse)
 	s.mux.HandleFunc("POST /v1/shadow/sessions/{id}/verify", s.shadowAction(RoleAgent, s.shadow.Verify))
 	s.mux.HandleFunc("POST /v1/shadow/sessions/{id}/promote", s.shadowAction(RoleOperator, s.shadow.Promote))
+	s.mux.HandleFunc("POST /v1/shadow/sessions/{id}/replay", s.shadowAction(RoleAgent, s.shadow.Replay))
+	s.registerShadowGuardRoutes()
 }
 
 // shadowCaller derives the caller from authentication only.
@@ -149,6 +152,7 @@ func (s *Server) writeShadow(w http.ResponseWriter, status int, sess *shadow.Ses
 	}{
 		{shadow.ErrNotFound, 404, "not_found"},
 		{shadow.ErrStewardOnly, 403, "steward_required"},
+		{shadow.ErrStewardRole, 403, "steward_required"},
 		{shadow.ErrLocalVerify, 403, "local_verify_disabled"},
 		{shadow.ErrVerifyRole, 403, "operator_required"},
 		{shadow.ErrForbidden, 403, "forbidden"},

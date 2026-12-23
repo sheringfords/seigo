@@ -331,6 +331,35 @@ keys with `identity.ForMCPTool(scope, …)`.
 | Moved target strands an unstarted promotion | SP3 | `server.TestShadowMovedTargetReopensAnUnstartedPromotion` |
 | MCP call without a tool name inherits the target's read_only | SP5 | `server.TestShadowExclusiveMCPTargetServesReads` |
 | Submodule parsed as a Go file | I8 | `reconcile.TestSubmoduleNamedLikeGoFile` |
+| Replay regression does not fail verification | SP2 | `server.TestShadowReplayCatchesWhatUnitTestsMiss` |
+| Replay ignores the status | SP2 | `shadow.TestReplayDifferences` |
+| Replay ignores a missing field | SP2 | `shadow.TestReplayDifferences` |
+| Required replay passes without traffic | SP2 | `server.TestShadowReplayCatchesWhatUnitTestsMiss` |
+| Replay digest missing from the witness | SP2 | `server.TestShadowReplayCatchesWhatUnitTestsMiss` |
+| Replay rule dropped with the replay configuration | SP2 | `server.TestShadowReplayRule` |
+| Candidate that does not serve passes replay | SP2 | `server.TestShadowReplayWithoutCode` |
+| Agent starts the serve command | SP5 | `server.TestShadowReplayWithoutCode` |
+| Replay of another candidate keeps the witness | SP2 | `server.TestShadowReplayCatchesWhatUnitTestsMiss` |
+| Receipt accepted beside another replay | SP2 | `server.TestShadowReplayCatchesWhatUnitTestsMiss` |
+| New disengagement rule does not stop a verified session | SP2 | `server.TestShadowDisengagementFlywheelCode` |
+| Later fixture does not stop a verified session | SP2 | `server.TestShadowReplayRule` |
+| SQL rule not enforced | SP2 | `server.TestShadowDisengagementFlywheelCode` |
+| API rule not enforced | SP2 | `server.TestShadowDisengagementFlywheelNoCode` |
+| Replay rule not enforced | SP2 | `server.TestShadowReplayRule` |
+| SQL rule evaded by renaming the table | SP2 | `shadow.TestSQLRuleMatch` |
+| Undecidable API predicate permits the call | SP2 | `shadow.TestAPIRuleMatch` |
+| Rule added during a promotion does not stop unsent calls | SP2 | `server.TestShadowRuleStopsUnsentCalls` |
+| Rule accepted that misses its own case | SP2 | `server.TestShadowDisengagementFlywheelCode` |
+| Rejected session keeps its witness | SP2 | `server.TestShadowDisengagementFlywheelCode` |
+| Disengagement does not deny the waiting run | SP2 | `server.TestShadowDisengagementDeniesARun` |
+| Operator who is no steward makes rules | SP1 | `server.TestShadowDisengagementFlywheelCode` |
+| Traffic recorded for another tenant's app | SP5 | `server.TestShadowGuardsTenantIsolation` |
+| Rules of another tenant listed | SP5 | `store.TestShadowStoreSQLite` |
+| One caller flushes the recorded traffic | SP5 | `store.TestShadowStoreSQLite` |
+| Sensitive answer value recorded | SP5 | `shadow.TestReplayMCPAnswers` |
+| Sensitive request recorded | SP5 | `server.TestShadowReplaySkipsWhatItMustNotStore` |
+| Credential headers recorded | SP5 | `server.TestShadowReplayCatchesWhatUnitTestsMiss` |
+| Failed production answer recorded as right | SP2 | `server.TestShadowCaptureDoesNotChangeTheAnswer` |
 | Shadow SQL may end the transaction | SP3 | `shadow.TestSplitSQLRefusesEscapes` |
 | Shadow SQL may touch the marker table | SP4 | `shadow.TestSplitSQLRefusesEscapes` |
 | Deleted rows hidden by inserted ones | SP2 | `shadow.TestDiffStatesFindsDestruction` |
@@ -551,7 +580,12 @@ an independent HTTP server that counts API requests. Exceptions are stated.
 | **Exactly once across crashes.** Stops after the branch moved, after the database commit and after an API call resume without repeating a step; concurrent promotions apply once. The exact commit is stored before the branch moves, and only that commit counts as landed. An answer that belongs to another request under the same key, or to the same request at another address or content type, is never a success, and such a call is not sent. A promotion that has only noted that calls begin is checked in full again, and opens again if the target has moved. | `server.TestShadowPromotionResumesAfterCrash`, `…ConcurrentPromotions`, `…APIOutcomes`, `…LookalikeMergeIsNotThisPromotion`, `…UnstartedPromotionIsCheckedAgain`, `…KeyOfAnotherCallIsNotSuccess`, `…RunAtAnotherAddressIsNotSuccess`, `…APIOnlyResumeChecksPolicyBeforeTheFirstCall`, `…AdmissionRefusesARunAtAnotherAddress`, `…MovedTargetReopensAnUnstartedPromotion` | **Simulated crashes:** the promotion stops at a stage and a new server resumes on the same store. No process is killed. API exactly-once rests on the kernel's effect classes (§2.1). |
 | **PostgreSQL.** Clone while production is connected, agent login refused by production, deferred constraints, transaction escape, crash between branch and commit, removal of clones and roles. Clone logins can connect to no other database. Drift of functions, triggers, domains and sequence definitions, and a new owner of a routine or relation, is refused. Copies are never reported as removed when the configuration names another database. The promotion login works without administrative rights and is refused with them. | `server.TestShadowProductionPostgres`, `…PostgresPrivileges`, `shadow.TestPostgresDigests`, `shadow.TestDSNNamesOneHost`, `shadow.TestCleanupRefusesAnotherDatabase`. Removing the routine digest, the trigger state, the role check, the cluster-wide check, event trigger tags, policy roles, sequence definitions, sequence positions or the owner check made them fail (checked by hand, not in §2.5). | Recorded on 14.18 only, on a throwaway cluster. **CI skips it** (needs `SEIGO_SHADOW_PG_DSN`). |
 | **Change SQL cannot leave its transaction.** Statements are split and allow-listed; PostgreSQL also gets one statement per message and may call only listed built-in functions. | `shadow.TestSplitSQLRefusesEscapes`, `…RefusesRoutineCalls`, `…AllowsPlainChanges`, `shadow.TestDiffStatesFindsDestruction` | Uncommon built-ins are refused too. SQLite has no function list. |
-| **A receipt is checked in context.** The offline check ties it to the session and witness around it, including author, changes, API calls and results, and fails for a partial promotion. | `cmd/seigo.TestShadowCheckReceipt`, `server.TestShadowReceiptIsBoundToItsSession` | A bare receipt has no context to check. The session's `last_verification` and `events` are not compared; events carry their own signatures. |
+| **A receipt is checked in context.** The offline check ties it to the session and witness around it, including author, changes, API calls and results, and fails for a partial promotion. | `cmd/seigo.TestShadowCheckReceipt`, `server.TestShadowReceiptIsBoundToItsSession` | A bare receipt has no context to check. Of the session's `last_verification` only the replay is compared, and `events` are not; events carry their own signatures. |
+| **Recorded traffic must be answered as before.** With `replay:` configured, Seigo serves the candidate itself from the combined tree and the changed database copy, sends the recorded reads and compares status, content type and JSON body. `200 → 500`, a missing or new field and another value fail verification, as do an empty corpus and a candidate that does not start. The witness carries `replay_digest`; the same candidate and traffic give the same digest. | `server.TestShadowReplayCatchesWhatUnitTestsMiss` (code; HTTP and MCP; the unit tests pass), `…ReplayWithoutCode` (database only), `shadow.TestReplayDifferences`, `…ReplayMCPAnswers` | The baseline is what production answered when it was recorded. If its data changed since, an unchanged candidate can fail until the request is recorded again. Bodies that are not JSON are not compared. Only one request at a time is sent, without credentials. |
+| **Recorded traffic holds no known secret.** Only four harmless request headers are stored; answers lose `sensitive_fields` and secret-looking fields; a request that holds one is not recorded. Captured samples are bounded per app, one caller cannot flush another's, and failed answers are not recorded. | `server.TestShadowReplaySkipsWhatItMustNotStore`, `…CaptureDoesNotChangeTheAnswer`, `store.TestShadowStoreSQLite`, `…Postgres` | Recognition is by field name. Personal data under other names, in a URL path or in free text is stored until you list the field. |
+| **One intervention becomes a permanent rule.** A steward's disengagement compiles into an SQL, API or replay rule. A rule that would not have stopped the recorded case is refused. Later sessions that repeat the mistake fail verification with nobody involved, and a session that was verified before the rule existed is refused at promotion because `rules_digest` changed. | `server.TestShadowDisengagementFlywheelCode` (code), `…FlywheelNoCode` (API only and database only), `…ReplayRule`, `…DisengagementDeniesARun`, `…RuleStopsUnsentCalls`, `shadow.TestSQLRuleMatch`, `…APIRuleMatch`, `…CorpusPrefersRules` | Rules compare SQL tokens and call fields, not meaning. See below. |
+| **Traffic and rules stay in their tenant and app.** Only operators of the tenant read them and only the app's stewards change them. | `server.TestShadowGuardsTenantIsolation`, `store.TestShadowStoreSQLite`, `…Postgres` | Apps of one tenant that capture the same target each record its traffic. |
+| **The same on PostgreSQL** (migration v10): Seigo's state, the app's database and the replayed candidate, across a restart. | `server.TestShadowGuardsPostgres`, `store.TestShadowStorePostgres` (also the upgrade from v9) | Recorded on 14.18 only. **CI skips the server test.** |
 
 **What a PostgreSQL promotion can do.** The change runs with the rights of
 `promotion_dsn_env`, or of `dsn_env` if that is not set. Seigo refuses
@@ -576,9 +610,25 @@ of the database copy.
 **One server.** A URL with several hosts is refused. One host name that resolves
 to several servers is not detected.
 
+**What a rule catches.** An SQL rule counts a table when the statement names it
+anywhere, in any spelling, or by a name that a rename or new view in the same
+changes gave it; a `DELETE` rule also fails when the table simply lost rows. It
+does not see through views that existed before, nor recognize another statement
+with the same effect: for that, write an invariant. An API rule compares target,
+method, path and JSON body fields; a predicate that cannot be decided counts as
+matched. A replay rule needs `replay:` and does not apply to sessions that
+change neither code nor database.
+
+**When rules are read.** At the start of verification and again when promotion
+begins. A rule added in the moment between that second check and the first
+change to production is not seen, except by API calls: each one that was not
+sent yet is checked again. If a rule stops such a call, the promotion stays
+`PROMOTING` until the rule is retired.
 
 Not covered by any test:
 
+- `serve_command` runs like the verification command: not sandboxed, as the
+  server's user. A candidate could recognize the replay and answer it specially.
 - With `--allow-local-shadow-verify` the verification command is not sandboxed.
   It runs candidate code as the server's user, which can read that user's files
   and, depending on the system, the server's memory and environment. No external

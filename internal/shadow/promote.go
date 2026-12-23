@@ -302,6 +302,12 @@ func (p *promotion) checkCurrent(ctx context.Context) error {
 	if w.PolicyRev != p.m.policyRev(p.app) || w.AuthorityIncarnation != p.m.Identity.AuthorityIncarnation {
 		return ErrWitness
 	}
+	// A rule or fixture added since verification was never checked here.
+	if _, now, err := p.m.rulesInForce(ctx, p.s.Tenant, p.s.App); err != nil {
+		return err
+	} else if now != w.RulesDigest {
+		return fmt.Errorf("%w: the app's disengagement rules or fixtures changed since verification", ErrWitness)
+	}
 	for _, in := range p.s.Intents {
 		if err := p.m.checkIntent(p.app, in); err != nil {
 			return fmt.Errorf("API call %d: %w", in.Seq, err)
@@ -416,6 +422,9 @@ func (p *promotion) dispatch(ctx context.Context) (complete bool, err error) {
 		err := p.checkDestinations()
 		if err == nil {
 			err = m.checkIntent(p.app, in)
+		}
+		if err == nil {
+			err = m.checkIntentRules(ctx, s, in)
 		}
 		if err != nil {
 			return false, p.unknown(fmt.Errorf("API call %d: %w", in.Seq, err))

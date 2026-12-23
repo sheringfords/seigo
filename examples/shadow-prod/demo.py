@@ -50,7 +50,7 @@ def check(what, got, want):
 
 def main():
     root = pathlib.Path(tempfile.mkdtemp(prefix="seigo-shadow-demo-")).resolve()
-    server = None
+    server = billing = None
     stripe, stripe_server = stripe_stub.start(STRIPE_KEY)
     try:
         step("Building seigo and a small production: a Git repo, a database and a payment API")
@@ -66,14 +66,20 @@ def main():
                                "INSERT INTO invoices VALUES (1,1,10000),(2,1,2500),(3,2,7000);")
         conn.close()
 
-        with socket.socket() as s:
-            s.bind(("127.0.0.1", 0))
-            url = f"http://127.0.0.1:{s.getsockname()[1]}"
+        def free_address():
+            with socket.socket() as s:
+                s.bind(("127.0.0.1", 0))
+                return f"127.0.0.1:{s.getsockname()[1]}"
+
+        url, billing_addr = "http://" + free_address(), free_address()
         conf = (HERE / "seigo.yaml").read_text()
-        for k, v in {"ROOT": root, "STRIPE": f"http://127.0.0.1:{stripe_server.server_port}", "PYTHON": sys.executable}.items():
+        for k, v in {"ROOT": root, "STRIPE": f"http://127.0.0.1:{stripe_server.server_port}", "BILLING": f"http://{billing_addr}", "PYTHON": sys.executable}.items():
             conf = conf.replace(f"@{k}@", str(v))
         (root / "seigo.yaml").write_text(conf)
         env = {k: os.environ[k] for k in ("PATH", "HOME") if k in os.environ}
+        shutil.copytree(repo, root / "prod" / "live", ignore=shutil.ignore_patterns(".git"))
+        billing = subprocess.Popen([sys.executable, "server.py"], cwd=root / "prod" / "live",
+                                   env={**env, "SEIGO_SHADOW_ADDR": billing_addr, "SEIGO_SHADOW_DATABASE": str(db)})
         server = subprocess.Popen(
             [seigo, "serve", "--allow-local-shadow-verify", "--listen", url[7:], "--state", root / "state", "--agent-tokens", "coding-agent:agent-tok",
              "--operator-tokens", "release-manager:steward-tok"],
@@ -81,6 +87,7 @@ def main():
         for _ in range(100):
             try:
                 urllib.request.urlopen(url + "/healthz")
+                urllib.request.urlopen(f"http://{billing_addr}/customers/1")
                 break
             except OSError:
                 time.sleep(0.1)
@@ -112,6 +119,9 @@ def main():
                 conn.close()
             return git(repo, "rev-parse", "main"), rows, cols, stripe["requests"]
 
+        for customer in (1, 2):  # ordinary traffic, which Seigo records
+            read = urllib.request.Request(f"{url}/proxy/billing-api/customers/{customer}", headers={"Authorization": "Bearer agent-tok"})
+            check(f"production serves customer {customer}", urllib.request.urlopen(read).status, 200)
         before = production()
 
         step("The agent opens a shadow session and works on copies")
@@ -142,7 +152,7 @@ def main():
             "import unittest\n\nimport refunds\n\n\nclass RefundTest(unittest.TestCase):\n    def test_describe(self):\n"
             "        self.assertEqual(refunds.describe(2500), 'Refunded $25.00')\n")
         git(clone, "add", "."), git(clone, "commit", "-qm", "describe refunds")
-        for name in ("billing.py", "test_billing.py"):  # a teammate renames a function
+        for name in ("billing.py", "test_billing.py", "server.py"):  # a teammate renames a function
             p = repo / name
             p.write_text(p.read_text().replace("format_money", "format_cents"))
         git(repo, "commit", "-qam", "rename format_money")
@@ -154,11 +164,20 @@ def main():
             print("    blocked:", f)
         check("production is untouched (ref, rows, columns, API requests)", production(), before)
 
-        step("The agent fixes the code; verification passes and is signed")
+        step("Mistake 3: every unit test passes, but recorded traffic gets another answer")
         for name in ("refunds.py",):
             p = clone / name
             p.write_text(p.read_text().replace("format_money", "format_cents"))
-        git(clone, "commit", "-qam", "follow the rename")
+        api = clone / "server.py"
+        api.write_text(api.read_text().replace('"owes_cents"', '"balance_cents"'))
+        git(clone, "commit", "-qam", "follow the rename, tidy the API")
+        for f in shadow("steward-tok", "verify", sid, ok=False)["session"]["last_verification"]["failures"]:
+            print("    blocked:", f)
+        check("production is untouched", production(), before)
+
+        step("The agent restores the field; verification passes and is signed")
+        api.write_text(api.read_text().replace('"balance_cents"', '"owes_cents"'))
+        git(clone, "commit", "-qam", "keep the field")
         check("verified", shadow("steward-tok", "verify", sid)["state"], "VERIFIED")
         check("the agent cannot promote", shadow("agent-tok", "promote", sid, ok=False)["error"].split(":")[0], "forbidden")
         check("production is still untouched", production(), before)
@@ -183,11 +202,29 @@ def main():
         check("verified", shadow("agent-tok", "verify", sid)["state"], "VERIFIED")
         check("promoted", shadow("steward-tok", "promote", sid)["state"], "PROMOTED")
         check("the credit is applied and the API was called once more", (production()[1], stripe["requests"]), ((3, 18500), 2))
+
+        step("A steward steps in once; Seigo refuses the same mistake from then on")
+        def credit(amount):
+            sid = shadow("agent-tok", "create", "--app", "support-credits", "--surfaces", "api")["session"]["id"]
+            check(f"a refund of {amount} is simulated", refund(sid, f"big-{sid}", amount=amount), 200)
+            return sid
+        first, in_flight = credit(4000), credit(4500)
+        check("both are verified", [shadow("agent-tok", "verify", s)["state"] for s in (first, in_flight)], ["VERIFIED"] * 2)
+        record = shadow("steward-tok", "disengage", "--session", first, "--reason", "refund_too_large")
+        (root / "rule.json").write_text('{"where": ["amount > 3000"]}')
+        shadow("steward-tok", "rule", "--kind", "api", "--spec", root / "rule.json", record["id"])
+        check("the other verified session is refused", shadow("steward-tok", "promote", in_flight, ok=False)["error"], "witness_invalid")
+        for f in shadow("agent-tok", "verify", credit(3500), ok=False)["session"]["last_verification"]["failures"]:
+            print("    blocked:", f)
+        check("a smaller refund still passes", shadow("agent-tok", "verify", credit(100))["state"], "VERIFIED")
+        check("nothing more was sent", stripe["requests"], 2)
+        check("one rule is active", len(shadow("steward-tok", "rules", "--app", "support-credits")["rules"]), 1)
         print("\nAll checks passed.")
     finally:
-        if server:
-            server.terminate()
-            server.wait()
+        for p in (server, billing):
+            if p:
+                p.terminate()
+                p.wait()
         stripe_server.shutdown()
         shutil.rmtree(root, ignore_errors=True)
 

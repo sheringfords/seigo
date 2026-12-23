@@ -169,14 +169,8 @@ func (d *GitDriver) Check(ctx context.Context) (*BuildTestWitness, error) {
 		if err = os.Mkdir(work, 0o700); err != nil {
 			return nil, err
 		}
-		index := filepath.Join(dir, "index")
-		env := []string{"GIT_INDEX_FILE=" + index, "GIT_WORK_TREE=" + work}
-		if _, err = gitRun(ctx, d.Repository, env, "read-tree", tree); err != nil {
-			return nil, errors.New("pivot: cannot read merged tree")
-		}
-		// checkout-index materializes the tree via a private index and worktree.
-		if _, err = gitRun(ctx, d.Repository, env, "checkout-index", "--all", "--force"); err != nil {
-			return nil, errors.New("pivot: cannot materialize merged tree")
+		if err = MaterializeTree(ctx, d.Repository, tree, work, filepath.Join(dir, "index")); err != nil {
+			return nil, err
 		}
 		w.ExitCode, err = RunVerification(ctx, command, work, d.Env, d.Output)
 		if err != nil {
@@ -199,6 +193,19 @@ func (d *GitDriver) Check(ctx context.Context) (*BuildTestWitness, error) {
 	}
 	w.Signature = base64.StdEncoding.EncodeToString(ed25519.Sign(d.SigningKey, digest))
 	return w, nil
+}
+
+// MaterializeTree writes the files of a tree into the empty directory work,
+// using a private index file.
+func MaterializeTree(ctx context.Context, repo, tree, work, index string) error {
+	env := []string{"GIT_INDEX_FILE=" + index, "GIT_WORK_TREE=" + work}
+	if _, err := gitRun(ctx, repo, env, "read-tree", tree); err != nil {
+		return errors.New("pivot: cannot read merged tree")
+	}
+	if _, err := gitRun(ctx, repo, env, "checkout-index", "--all", "--force"); err != nil {
+		return errors.New("pivot: cannot materialize merged tree")
+	}
+	return nil
 }
 
 // MergeTree merges branch into base without touching any checkout or ref and
@@ -227,11 +234,25 @@ func MergeTree(ctx context.Context, repo, base, branch string) (string, error) {
 	return tree, nil
 }
 
-// RunVerification runs an operator-chosen argv in dir with a minimal
-// environment plus env, and returns its exit code. The whole process group is
-// killed when ctx ends. An error means the command gave no usable result. It
-// is not a sandbox.
-func RunVerification(ctx context.Context, command []string, dir string, env []string, output io.Writer) (int, error) {
+// Serve starts an operator-chosen argv like RunVerification does, but returns
+// while it runs. exited is closed when it ends; stop kills its process group.
+func Serve(ctx context.Context, command []string, dir string, env []string, output io.Writer) (exited <-chan struct{}, stop func(), err error) {
+	ctx, cancel := context.WithCancel(ctx)
+	cmd := verificationCmd(ctx, command, dir, env, output)
+	if err := cmd.Start(); err != nil {
+		cancel()
+		return nil, nil, errors.New("pivot: the serve command did not start")
+	}
+	done := make(chan struct{})
+	go func() {
+		_ = cmd.Wait()
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) // what it left behind
+		close(done)
+	}()
+	return done, func() { cancel(); <-done }, nil
+}
+
+func verificationCmd(ctx context.Context, command []string, dir string, env []string, output io.Writer) *exec.Cmd {
 	if output == nil {
 		output = io.Discard
 	}
@@ -250,6 +271,15 @@ func RunVerification(ctx context.Context, command []string, dir string, env []st
 		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 	}
 	cmd.WaitDelay = time.Second
+	return cmd
+}
+
+// RunVerification runs an operator-chosen argv in dir with a minimal
+// environment plus env, and returns its exit code. The whole process group is
+// killed when ctx ends. An error means the command gave no usable result. It
+// is not a sandbox.
+func RunVerification(ctx context.Context, command []string, dir string, env []string, output io.Writer) (int, error) {
+	cmd := verificationCmd(ctx, command, dir, env, output)
 	err := cmd.Run()
 	if ctx.Err() != nil {
 		return 0, ctx.Err()

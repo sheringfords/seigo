@@ -14,6 +14,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/sheringfords/seigo/internal/airlock"
@@ -143,7 +144,9 @@ type Server struct {
 	newRunIDFn        func() string
 	mux               *http.ServeMux
 
-	shadow *shadow.Manager
+	shadow              *shadow.Manager
+	shadowCaptureFailed sync.Once
+	warnings            io.Writer
 
 	// testHookBeforeExecGuards is nil outside tests.
 	testHookBeforeExecGuards func(store.RunRecord)
@@ -256,21 +259,16 @@ func New(opts Options) *Server {
 	if opts.Store != nil {
 		s.gitFence = gitfence.NewWithBackend(opts.Store)
 	}
+	if s.warnings = opts.Warnings; s.warnings == nil {
+		s.warnings = os.Stderr
+	}
 	s.allowShell = opts.AllowShellActions
 	if s.allowShell {
-		warn := opts.Warnings
-		if warn == nil {
-			warn = os.Stderr
-		}
-		fmt.Fprint(warn, ShellActionsWarning)
+		fmt.Fprint(s.warnings, ShellActionsWarning)
 	}
 	s.allowShadowVerify = opts.AllowLocalShadowVerify
 	if s.allowShadowVerify {
-		warn := opts.Warnings
-		if warn == nil {
-			warn = os.Stderr
-		}
-		fmt.Fprint(warn, LocalShadowVerifyWarning)
+		fmt.Fprint(s.warnings, LocalShadowVerifyWarning)
 	}
 	s.registerRoutes()
 	return s
@@ -956,7 +954,9 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 		if _, ok := s.enforceIdentityAndEpochGuards(w, r, principal, target, "http:"+targetName+":read", cleanPath, config.EffectReadOnly); !ok {
 			return
 		}
-		s.forwardCachedPassthrough(w, r, upstreamURL, target, nil, config.EffectReadOnly)
+		rec, record := s.recordForShadow(w, r, principal, targetName, upstreamURL, nil, false)
+		s.forwardCachedPassthrough(rec, r, upstreamURL, target, nil, config.EffectReadOnly)
+		record()
 		return
 	}
 
@@ -988,7 +988,9 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 		if !s.enforceIFCSinkGuard(w, r, principal, targetName, target, cleanPath, bodyBytes) {
 			return
 		}
-		s.forwardCachedPassthrough(w, r, upstreamURL, target, bodyBytes, effect)
+		rec, record := s.recordForShadow(w, r, principal, targetName, upstreamURL, bodyBytes, false)
+		s.forwardCachedPassthrough(rec, r, upstreamURL, target, bodyBytes, effect)
+		record()
 		return
 	}
 
@@ -2264,7 +2266,9 @@ func (s *Server) handleHTTPMCPProxy(w http.ResponseWriter, r *http.Request) {
 		if !s.enforceIFCSinkGuard(w, r, principal, targetName, target, params.Name, rawBody) {
 			return
 		}
-		s.forwardCachedPassthrough(w, r, target.BaseURL, target, rawBody, effect, true)
+		rec, record := s.recordForShadow(w, r, principal, targetName, target.BaseURL, rawBody, true)
+		s.forwardCachedPassthrough(rec, r, target.BaseURL, target, rawBody, effect, true)
+		record()
 		return
 	}
 

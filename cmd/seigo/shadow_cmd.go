@@ -23,8 +23,14 @@ const shadowUsage = `usage:
   seigo shadow changes <session> <file.sql>...      (sessions without migration files)
   seigo shadow verify <session>                     (operators only, when the app has a verify command)
   seigo shadow promote <session>                    (stewards only)
+  seigo shadow replay <session>                     (operators only; needs replay in the app's configuration)
   seigo shadow status [<session>]
   seigo shadow discard <session>
+  seigo shadow traffic --app <app>                  (operators only)
+  seigo shadow disengage (--session <id> | --run <id> --app <app> | --app <app>) --reason <code> [--note <text>] [--repro <file.json>]
+  seigo shadow rule --kind sql|api|replay [--spec <file.json>] <disengagement>
+  seigo shadow rules --app <app>
+  seigo shadow retire-rule <rule>                   (disengage, rule and retire-rule: stewards only)
   seigo shadow check-receipt --public-key <signing.pub> [--allow-partial] <session-or-receipt.json>
 
 The server is --server or SEIGO_SERVER (default http://127.0.0.1:7700).
@@ -56,14 +62,38 @@ func runShadowCmd(args []string, stdout, stderr io.Writer) int {
 	surfaces := fs.String("surfaces", "", "comma-separated subset of code,database,api (create; default all configured)")
 	pubKey := fs.String("public-key", "", "trusted Seigo public key PEM (check-receipt)")
 	allowPartial := fs.Bool("allow-partial", false, "accept the receipt of a promotion in which an API call failed (check-receipt)")
+	session := fs.String("session", "", "the rejected session (disengage)")
+	run := fs.String("run", "", "the run to deny, if it still waits for approval (disengage)")
+	reason := fs.String("reason", "", "reason code, lower_case (disengage)")
+	note := fs.String("note", "", "explanation for people (disengage)")
+	repro := fs.String("repro", "", "JSON file with repro_payload (disengage; default: what the session or run did)")
+	kind := fs.String("kind", "", "sql, api or replay (rule)")
+	spec := fs.String("spec", "", "JSON file that says what the rule forbids (rule; default: taken from the disengagement)")
 	var scopes listFlag
 	fs.Var(&scopes, "scope", "write scope, repeatable (create)")
 	if err := fs.Parse(args[1:]); err != nil {
 		return 2
 	}
 	rest := fs.Args()
-	call := func(method, path string, body any) int {
-		return shadowCall(strings.TrimRight(*base, "/")+"/v1/shadow/sessions"+path, method, body, stdout, stderr)
+	api := func(method, path string, body any) int {
+		return shadowCall(strings.TrimRight(*base, "/")+"/v1/shadow"+path, method, body, stdout, stderr)
+	}
+	call := func(method, path string, body any) int { return api(method, "/sessions"+path, body) }
+	// file reads the optional JSON file of a flag into req[key].
+	file := func(name, key string, req map[string]any) bool {
+		if name == "" {
+			return true
+		}
+		raw, err := os.ReadFile(name)
+		if err == nil && !json.Valid(raw) {
+			err = fmt.Errorf("%s is not JSON", name)
+		}
+		if err != nil {
+			fmt.Fprintf(stderr, "error: %v\n", err)
+			return false
+		}
+		req[key] = json.RawMessage(raw)
+		return true
 	}
 	one := func(method, suffix string, body any) int {
 		return call(method, "/"+url.PathEscape(rest[0])+suffix, body)
@@ -98,6 +128,27 @@ func runShadowCmd(args []string, stdout, stderr io.Writer) int {
 			changes = append(changes, shadow.Change{Name: filepath.Base(f), SQL: string(sql)})
 		}
 		return one(http.MethodPut, "/changes", map[string]any{"changes": changes})
+	case (verb == "traffic" || verb == "rules") && *app != "" && len(rest) == 0:
+		return api(http.MethodGet, "/"+verb+"?app="+url.QueryEscape(*app), nil)
+	case verb == "disengage" && *reason != "" && len(rest) == 0:
+		req := map[string]any{"reason_code": *reason}
+		for k, v := range map[string]string{"app": *app, "session_id": *session, "run_id": *run, "note": *note} {
+			if v != "" {
+				req[k] = v
+			}
+		}
+		if !file(*repro, "repro_payload", req) {
+			return 2
+		}
+		return api(http.MethodPost, "/disengagements", req)
+	case verb == "rule" && *kind != "" && len(rest) == 1:
+		req := map[string]any{"kind": *kind}
+		if !file(*spec, *kind, req) {
+			return 2
+		}
+		return api(http.MethodPost, "/disengagements/"+url.PathEscape(rest[0])+"/rule", req)
+	case verb == "retire-rule" && len(rest) == 1:
+		return api(http.MethodDelete, "/rules/"+url.PathEscape(rest[0]), nil)
 	case verb == "status" && len(rest) == 0:
 		return call(http.MethodGet, "", nil)
 	case verb == "check-receipt" && *pubKey != "" && len(rest) == 1:
@@ -106,7 +157,7 @@ func runShadowCmd(args []string, stdout, stderr io.Writer) int {
 		return usage()
 	case verb == "status":
 		return one(http.MethodGet, "", nil)
-	case verb == "verify" || verb == "promote":
+	case verb == "verify" || verb == "promote" || verb == "replay":
 		return one(http.MethodPost, "/"+verb, nil)
 	case verb == "discard":
 		return one(http.MethodDelete, "", nil)
