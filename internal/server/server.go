@@ -2136,10 +2136,6 @@ func (s *Server) handleHTTPMCPProxy(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": fmt.Sprintf("unknown mcp target %q", targetName)})
 		return
 	}
-	// Whatever the HTTP method: the body decides what an MCP request does.
-	if s.refuseExclusive(w, r, targetName) {
-		return
-	}
 
 	rawBody, err := readBodyStrict(w, r, s.maxBodyBytes)
 	if err != nil {
@@ -2260,6 +2256,12 @@ func (s *Server) handleHTTPMCPProxy(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.forwardCachedPassthrough(w, r, target.BaseURL, target, rawBody, effect, true)
+		return
+	}
+
+	// Discovery and read-only tools were served above. Whatever the HTTP method,
+	// the body decides what an MCP request does.
+	if s.refuseExclusive(w, r, targetName) {
 		return
 	}
 

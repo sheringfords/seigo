@@ -392,7 +392,7 @@ func TestShadowProductionFullStory(t *testing.T) {
 	if r := w.do("agent", "POST", "/proxy/stripe/v1/refunds", refund2); r.code != 403 || r.Err != "shadow_only" {
 		t.Fatalf("direct call: %d %s", r.code, r.raw)
 	}
-	if r := w.do("agent", "POST", "/mcp/stripe", `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`); r.code != 403 || r.Err != "shadow_only" {
+	if r := w.do("agent", "POST", "/mcp/stripe", `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"refund","arguments":{}}}`); r.code != 403 || r.Err != "shadow_only" {
 		t.Fatalf("direct MCP call: %d %s", r.code, r.raw)
 	}
 

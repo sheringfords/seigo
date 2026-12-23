@@ -78,7 +78,8 @@ func (m *Manager) Promote(ctx context.Context, c Caller, id string) (*Session, e
 			}
 			cur.State = StateOpen
 			cur.Witness = nil
-			cur.PlannedCommit, cur.Committing = "", false
+			cur.PlannedCommit, cur.Committing, cur.Dispatching = "", false, false
+			cur.Results, cur.Steward = nil, ""
 			return m.event(cur, "promotion_refused", c.Principal, "Promotion refused; production is unchanged", nil)
 		})
 		return nil, errors.Join(runErr, err)
@@ -138,7 +139,18 @@ func (p *promotion) run(ctx context.Context) error {
 			return p.unknown(err)
 		}
 	}
-	started := codeDone || dbDone || s.Dispatching
+	started := codeDone || dbDone
+	if !started && s.Dispatching {
+		// The flag is stored before the first call. Whether that call was ever
+		// admitted, only the kernel knows.
+		for _, in := range s.Intents {
+			ok, err := m.Started(ctx, s.CreatedBy, s.Tenant, in)
+			if err != nil {
+				return p.unknown(err)
+			}
+			started = started || ok
+		}
+	}
 	if !started {
 		if err := p.checkCurrent(ctx); err != nil {
 			return refuse(err)
@@ -292,6 +304,11 @@ func (p *promotion) applyToProduction(ctx context.Context, conn *dbConn) error {
 	if before.schemaDigest() != w.SchemaBefore {
 		return errors.New("the production schema changed since the snapshot; create a new session")
 	}
+	if owners, err := conn.owners(ctx); err != nil {
+		return err
+	} else if owners != w.OwnersBefore {
+		return errors.New("the owner of a production routine or table changed since the snapshot; create a new session")
+	}
 	deleted, err := conn.apply(ctx, p.s.Changes)
 	if err != nil {
 		return err
@@ -363,6 +380,9 @@ func (p *promotion) dispatch(ctx context.Context) (complete bool, err error) {
 	}
 	if err := save(); err != nil { // before the first call can have an effect
 		return false, p.unknown(err)
+	}
+	if m.crashAt("before-api") {
+		return false, errCrashed
 	}
 	for i, in := range s.Intents {
 		// The rules may have changed since the promotion started.

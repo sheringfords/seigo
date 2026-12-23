@@ -81,6 +81,7 @@ func TestDiffStatesFindsDestruction(t *testing.T) {
 func TestSplitSQLRefusesRoutineCalls(t *testing.T) {
 	for _, sql := range []string{
 		"UPDATE t SET a = wipe()", "UPDATE t SET a = public.wipe (1)", `UPDATE t SET a = "wipe"/* x */(1)`, "INSERT INTO t SELECT * FROM wipe()",
+		"UPDATE t SET a = nextval('s')", "INSERT INTO t SELECT setval('s', 1)", "ALTER TABLE t ALTER COLUMN a SET DEFAULT nextval('s')", "UPDATE t SET a = pg_catalog.setval('s', 1)",
 		"DELETE FROM t WHERE wipe(id)", "ALTER TABLE t ADD COLUMN b int DEFAULT wipe()", "ALTER TABLE t ALTER COLUMN a TYPE int USING wipe(a)",
 		"CREATE INDEX i ON t (wipe(a))", "CREATE INDEX i ON t (a) WHERE wipe(a)", "UPDATE t SET a = 1 FROM x JOIN y ON wipe(x.a)",
 		"CREATE TABLE t (a int CHECK (wipe(a)))", "INSERT INTO t VALUES (other.lower('x'))", "CREATE VIEW v AS SELECT wipe(a) FROM t",

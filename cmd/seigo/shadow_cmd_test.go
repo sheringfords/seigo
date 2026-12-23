@@ -5,9 +5,11 @@ import (
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -32,12 +34,21 @@ func TestShadowCheckReceipt(t *testing.T) {
 		h := sha256.Sum256(append([]byte(domain+"\x00"), raw...))
 		return h[:]
 	}
+	changes := []shadow.Change{{Name: "1.sql", SQL: "DELETE FROM t"}}
+	results := []shadow.CallResult{{Seq: 1, Target: "pay", Outcome: shadow.OutcomeFailed}}
 	session := func(complete bool) shadow.Session {
-		w := shadow.Witness{Schema: "seigo.shadow-witness.v1", SessionID: "s1", App: "a", Tenant: "default"}
+		w := shadow.Witness{Schema: "seigo.shadow-witness.v1", SessionID: "s1", App: "a", Tenant: "default", CreatedBy: "agent",
+			ChangesDigest: hex.EncodeToString(sum("seigo.shadow-changes.v1", changes)), IntentsDigest: hex.EncodeToString(sum("seigo.shadow-intents.v1", []shadow.Intent{}))}
 		w.Signature = base64.StdEncoding.EncodeToString(ed25519.Sign(id.PrivateKey, sum(w.Schema, w)))
-		r := shadow.Receipt{Schema: "seigo.shadow-promotion-receipt.v1", SessionID: "s1", App: "a", Tenant: "default", WitnessDigest: w.Digest(), Complete: complete}
+		r := shadow.Receipt{Schema: "seigo.shadow-promotion-receipt.v1", SessionID: "s1", App: "a", Tenant: "default", CreatedBy: "agent", Steward: "s",
+			WitnessDigest: w.Digest(), Complete: complete, API: results}
 		r.Signature = base64.StdEncoding.EncodeToString(ed25519.Sign(id.PrivateKey, sum(r.Schema, r)))
-		return shadow.Session{ID: "s1", App: "a", Tenant: "default", Witness: &w, Receipt: &r}
+		state := shadow.StatePartial
+		if complete {
+			state = shadow.StatePromoted
+		}
+		return shadow.Session{ID: "s1", App: "a", Tenant: "default", CreatedBy: "agent", Steward: "s", State: state,
+			Changes: changes, Results: slices.Clone(results), Witness: &w, Receipt: &r}
 	}
 	file := filepath.Join(dir, "receipt.json")
 	check := func(v any, want int, flags ...string) {
@@ -65,6 +76,10 @@ func TestShadowCheckReceipt(t *testing.T) {
 	for _, change := range []func(*shadow.Session){
 		func(s *shadow.Session) { s.ID = "s2" }, func(s *shadow.Session) { s.App = "b" }, func(s *shadow.Session) { s.Tenant = "acme" },
 		func(s *shadow.Session) { s.Witness = nil }, func(s *shadow.Session) { s.Witness.BaseSHA = "x" }, func(s *shadow.Session) { s.Receipt = nil },
+		func(s *shadow.Session) { s.CreatedBy = "steward" }, func(s *shadow.Session) { s.Steward = "other" }, func(s *shadow.Session) { s.State = shadow.StatePartial },
+		func(s *shadow.Session) { s.Changes = nil }, func(s *shadow.Session) { s.Changes = []shadow.Change{{Name: "1.sql", SQL: "SELECT 1"}} },
+		func(s *shadow.Session) { s.Intents = []shadow.Intent{{Seq: 1}} }, func(s *shadow.Session) { s.Results = nil },
+		func(s *shadow.Session) { s.Results[0].Outcome = shadow.OutcomeSucceeded }, func(s *shadow.Session) { s.Commit = "x" },
 		func(s *shadow.Session) { s.Receipt = partial.Receipt; s.Receipt.Complete = true },
 	} {
 		s := session(true)

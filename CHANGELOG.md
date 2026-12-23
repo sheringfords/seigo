@@ -15,14 +15,16 @@
   promotions only. Steward authority comes from authentication and `stewards:`;
   promotion requests accept no fields.
 - `exclusive: true` on a shadow API target refuses direct writes through
-  `/proxy`, `/mcp` (every HTTP method) and the stdio `seigo proxy`.
+  `/proxy`, `/mcp` (every HTTP method) and the stdio `seigo proxy`. MCP
+  discovery and tools declared `read_only` stay available.
 - `verify_command` runs an agent's code as the server's user, so it needs
   `seigo serve --allow-local-shadow-verify` and an operator's token. Without
   the flag the server answers `403 local_verify_disabled`.
-- `promotion_dsn_env` runs PostgreSQL promotions with a weaker login.
+- `promotion_dsn_env` runs PostgreSQL promotions with a weaker login. A
+  shadow app's PostgreSQL URL must name exactly one host.
 - `seigo shadow check-receipt` checks that a receipt belongs to the session
   around it and fails for a partial promotion unless `--allow-partial` is given.
-- 48 mutants cover the verification, promotion and steward checks (141 overlay
+- 59 mutants cover the verification, promotion and steward checks (152 overlay
   mutants in total).
 
 ### Changed
@@ -31,7 +33,7 @@
   to merged tree) instead of base to candidate branch. A candidate that is
   behind its base is no longer blamed for the base's newer commits.
 - A Go file's scope is reported when anything outside its tracked symbols
-  changed (`init`, build tags, `iota` groups, initialization order, a new or
+  changed (`init`, build tags, the file mode, `iota` groups, initialization order, a new or
   deleted file), even if a symbol changed too. Declared scopes that name only
   symbols may now be refused. A Git object that cannot be read is an error.
 

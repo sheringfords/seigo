@@ -57,6 +57,9 @@ type Options struct {
 	// Repeating it with the same intent must not repeat the effect.
 	// It must refuse when creator no longer has the given enrollment.
 	Dispatch func(ctx context.Context, creator, tenant, enrollment string, in Intent) CallResult
+	// Started reports whether the kernel ever admitted this intent, whatever
+	// became of it.
+	Started func(ctx context.Context, creator, tenant string, in Intent) (bool, error)
 	// Enrollment returns the current device enrollment of a principal, "" when
 	// it has none, and an error when it was revoked.
 	Enrollment func(principal string) (string, error)
@@ -266,6 +269,13 @@ func (m *Manager) Create(ctx context.Context, c Caller, req CreateRequest) (*Ses
 	if err := m.event(s, "created", c.Principal, "Shadow session requested", map[string]any{"app": s.App, "code": want.Code, "database": want.Database, "api": want.API}); err != nil {
 		return nil, nil, err
 	}
+	// Where production is now: cleanup needs it even if creation crashes.
+	if s.Destinations, err = m.destinations(app, want); err != nil {
+		return nil, nil, err
+	}
+	if want.Database {
+		s.DatabaseDriver = app.Database.Driver
+	}
 	// Record before creating anything, so that a crash leaves something to discard.
 	if err := m.Store.UpdateKV(ctx, kvNamespace, s.ID, func(_ []byte, exists bool) ([]byte, error) {
 		if exists {
@@ -281,7 +291,7 @@ func (m *Manager) Create(ctx context.Context, c Caller, req CreateRequest) (*Ses
 	var opened *Session // never overwrite s: cleanup needs it when the store fails
 	if err == nil {
 		opened, err = m.update(ctx, s.ID, nonce, func(cur *Session) error {
-			cur.Destinations = s.Destinations
+			cur.Owners = s.Owners
 			cur.State, cur.Op = StateOpen, nil
 			cur.TargetRef, cur.BaseSHA, cur.Branch, cur.Lease = s.TargetRef, s.BaseSHA, s.Branch, s.Lease
 			return m.event(cur, "opened", "seigo", "Shadow copies are ready", map[string]any{"base_sha": cur.BaseSHA})
@@ -319,10 +329,6 @@ func parseScopes(raw []string) ([]gitfence.Scope, error) {
 
 func (m *Manager) build(ctx context.Context, app config.ShadowApp, s *Session) (*Access, error) {
 	access := &Access{}
-	var err error
-	if s.Destinations, err = m.destinations(app, s.Surfaces); err != nil {
-		return nil, err
-	}
 	for _, d := range []string{"agent", "server"} {
 		if err := os.MkdirAll(filepath.Join(m.dir(s.ID), d), 0o700); err != nil {
 			return nil, errors.New("shadow: cannot create the session directory")
@@ -353,6 +359,9 @@ func (m *Manager) build(ctx context.Context, app config.ShadowApp, s *Session) (
 			return nil, err
 		}
 		conn.close()
+		if s.Owners, err = productionOwners(ctx, db); err != nil { // before the snapshot: a later change is then noticed
+			return nil, err
+		}
 		if err := db.snapshot(ctx, m.snapshot(s.ID)); err != nil {
 			return nil, err
 		}
@@ -429,18 +438,33 @@ func (m *Manager) removeResources(ctx context.Context, app config.ShadowApp, s *
 	if s.Surfaces.Code && app.Repository != "" {
 		errs = append(errs, reconcile.DropCandidate(ctx, app.Repository, s.ID))
 	}
-	if s.Surfaces.Database && app.Database != nil && app.Database.Driver == "postgres" {
-		db, err := openDatabase(app.Database)
-		if err == nil {
-			err = errors.Join(db.drop(ctx, m.dbName(app, s.ID, "shadow")), db.drop(ctx, m.dbName(app, s.ID, "verify")))
-		}
-		errs = append(errs, err)
+	if s.DatabaseDriver == "postgres" { // a SQLite copy is in the session directory
+		errs = append(errs, m.dropClones(ctx, app, s))
 	}
 	if err := os.RemoveAll(m.dir(s.ID)); err != nil {
 		errs = append(errs, errors.New("shadow: cannot remove the session directory"))
 	}
 	return errors.Join(errs...)
 }
+
+// dropClones removes the PostgreSQL clones from the server that holds them. If
+// the configuration now names another server, a DROP there would find nothing
+// and look like success while the copies of production stay behind.
+func (m *Manager) dropClones(ctx context.Context, app config.ShadowApp, s *Session) error {
+	if app.Database == nil || app.Database.Driver != "postgres" {
+		return errMovedDatabase
+	}
+	db, err := openDatabase(app.Database)
+	if err != nil {
+		return err
+	}
+	if now, err := db.identity(); err != nil || now != s.Destinations["database"] {
+		return errors.Join(errMovedDatabase, err)
+	}
+	return errors.Join(db.drop(ctx, m.dbName(app, s.ID, "shadow")), db.drop(ctx, m.dbName(app, s.ID, "verify")))
+}
+
+var errMovedDatabase = errors.New("shadow: the database is configured at another address than when the session was created; the copies there are not removed")
 
 // cleanup removes the copies of a finished session. A failure is recorded in
 // the session (cleaned_up false); promoting or discarding again retries it.
@@ -459,7 +483,7 @@ func (m *Manager) cleanup(s *Session) *Session {
 	out, uerr := m.update(ctx, s.ID, "", func(cur *Session) error {
 		cur.CleanedUp = err == nil
 		if err != nil {
-			return m.event(cur, "cleanup_failed", "seigo", "Some shadow copies could not be removed", nil)
+			return m.event(cur, "cleanup_failed", "seigo", "Some shadow copies could not be removed", map[string]any{"wrong_database": errors.Is(err, errMovedDatabase)})
 		}
 		cur.Lease = nil
 		return m.event(cur, "cleaned_up", "seigo", "Shadow copies removed", nil)

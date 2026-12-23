@@ -81,7 +81,7 @@ func (m *Manager) Verify(ctx context.Context, c Caller, id string) (*Session, er
 func (m *Manager) runVerification(ctx context.Context, app config.ShadowApp, s *Session) (*Report, *Witness, []Change, error) {
 	r := &Report{At: m.timestamp(), API: s.Intents}
 	w := &Witness{Schema: witnessSchema, SessionID: s.ID, App: s.App, Tenant: s.Tenant, CreatedBy: s.CreatedBy, Surfaces: s.Surfaces,
-		PolicyRev: m.policyRev(app), CreatorEnrollment: s.CreatorEnrollment, AuthorityIncarnation: m.Identity.AuthorityIncarnation, KeyID: m.Identity.KeyID}
+		PolicyRev: m.policyRev(app), OwnersBefore: s.Owners, CreatorEnrollment: s.CreatorEnrollment, AuthorityIncarnation: m.Identity.AuthorityIncarnation, KeyID: m.Identity.KeyID}
 	var err error
 	if w.Destinations, err = m.destinations(app, s.Surfaces); err != nil {
 		return nil, nil, nil, err

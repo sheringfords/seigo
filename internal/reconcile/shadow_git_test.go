@@ -74,3 +74,44 @@ func TestVerificationEnvironmentIsClean(t *testing.T) {
 		t.Fatalf("exit %d, %v:\n%s", code, err, out.String())
 	}
 }
+
+// A change of the file mode alone has no symbol, but it is a change.
+func TestModeChangeReportsTheFile(t *testing.T) {
+	repo := t.TempDir()
+	shadowGit(t, repo, "init", "-q", "-b", "main")
+	for name, src := range map[string]string{"a.go": "package a\n\nfunc F() int { return 1 }\n", "run.sh": "true\n"} {
+		if err := os.WriteFile(filepath.Join(repo, name), []byte(src), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	shadowGit(t, repo, "add", ".")
+	shadowGit(t, repo, "commit", "-qm", "x")
+	base := shadowGit(t, repo, "rev-parse", "HEAD")
+	next := func(file string, edit bool) string {
+		shadowGit(t, repo, "reset", "-q", "--hard", base)
+		if edit {
+			if err := os.WriteFile(filepath.Join(repo, file), []byte("package a\n\nfunc F() int { return 2 }\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			shadowGit(t, repo, "add", ".")
+		}
+		shadowGit(t, repo, "update-index", "--chmod=+x", file)
+		shadowGit(t, repo, "commit", "-qm", "mode")
+		return shadowGit(t, repo, "rev-parse", "HEAD")
+	}
+	for _, c := range []struct {
+		file string
+		edit bool
+	}{{"a.go", false}, {"a.go", true}, {"run.sh", false}} {
+		sha := next(c.file, c.edit)
+		for scope, ok := range map[string]bool{"repo:app/pkg:root/file:" + c.file: true, "repo:app/pkg:root/sym:F": false, "repo:app/pkg:other": false} {
+			sc, err := gitfence.Parse(scope)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := CheckScopes(context.Background(), repo, "app", base, sha, []gitfence.Scope{sc}); (err == nil) != ok {
+				t.Errorf("%+v declared as %s: %v", c, scope, err)
+			}
+		}
+	}
+}

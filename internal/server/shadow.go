@@ -49,7 +49,11 @@ func (s *Server) newShadowManager() *shadow.Manager {
 			}
 			return denyByPolicy(s.cfg.Targets[in.Target], params)
 		},
-		Dispatch:         s.dispatchShadowIntent,
+		Dispatch: s.dispatchShadowIntent,
+		Started: func(ctx context.Context, creator, tenant string, in shadow.Intent) (bool, error) {
+			run, same, err := s.shadowRun(ctx, creator, tenant, in)
+			return run != nil && same, err
+		},
 		Enrollment:       s.currentEnrollment,
 		TargetURL:        func(t string) string { return s.cfg.Targets[t].BaseURL },
 		AllowLocalVerify: s.allowShadowVerify,
@@ -307,6 +311,33 @@ func (s *Server) refuseExclusive(w http.ResponseWriter, r *http.Request, target 
 	return true
 }
 
+// shadowRun finds the run that holds the intent's idempotency key, if any, and
+// reports whether it was admitted for this very call.
+func (s *Server) shadowRun(ctx context.Context, creator, tenant string, in shadow.Intent) (*store.RunRecord, bool, error) {
+	key, err := protocol.CanonicalKey(protocol.KeyInput{Principal: creator, Target: in.Target, ExplicitKey: strings.TrimSpace(in.Key)})
+	if err != nil {
+		return nil, false, err
+	}
+	run, err := s.store.GetRunByIdempotencyKey(ctx, scopedIdempotencyKey(tenant, key))
+	if errors.Is(err, store.ErrNotFound) {
+		return nil, false, nil
+	}
+	if err != nil || run == nil {
+		return nil, false, err
+	}
+	return run, runMatchesIntent(s.cfg.Targets[in.Target], *run, in), nil
+}
+
+// runMatchesIntent compares everything that decides what was sent and where:
+// the admitted descriptor, the full upstream URL and the content type.
+func runMatchesIntent(target config.TargetConfig, run store.RunRecord, in shadow.Intent) bool {
+	upstream, cleanPath, query, err := resolveSafeUpstreamURL(target.BaseURL, strings.TrimPrefix(in.Path, "/"), in.Query)
+	return err == nil &&
+		sameAdmittedRequest(target, run, restDescriptor(in.Target, in.Method, cleanPath, query, []byte(in.Body))) &&
+		run.Inputs["_http_url"] == upstream &&
+		run.Inputs["_content_type"] == in.ContentType
+}
+
 // dispatchShadowIntent sends one verified intent through the same admission
 // kernel as any proxied call: durable key, policy, approval, credentials from
 // the broker, probe-first recovery. The run belongs to the session's creator
@@ -324,10 +355,13 @@ func (s *Server) dispatchShadowIntent(ctx context.Context, creator, tenant, enro
 	if now, err := s.currentEnrollment(creator); err != nil || now != enrollment {
 		return pending("the author's workload enrollment changed since the session was created")
 	}
-	target := s.cfg.Targets[in.Target]
-	_, cleanPath, query, err := resolveSafeUpstreamURL(target.BaseURL, strings.TrimPrefix(in.Path, "/"), in.Query)
-	if err != nil {
-		return pending("the target cannot be resolved")
+	// The key may belong to an earlier run of another request, or of the same
+	// request to another address. That run says nothing about this call, which
+	// can never be sent under this key. Ask first: the kernel may retry a run.
+	if run, same, err := s.shadowRun(ctx, creator, tenant, in); err != nil {
+		return pending("the earlier run cannot be read")
+	} else if run != nil && !same {
+		return shadow.CallResult{Outcome: shadow.OutcomeFailed, State: "IDEMPOTENCY_CONFLICT", Detail: "the idempotency key was used for another request"}
 	}
 	u := &url.URL{Path: "/proxy/" + in.Target + in.Path, RawQuery: in.Query}
 	ctx = context.WithValue(ctx, authContextKey{}, authenticatedRequest{principal: p, ok: true})
@@ -344,6 +378,7 @@ func (s *Server) dispatchShadowIntent(ctx context.Context, creator, tenant, enro
 	s.handleRESTProxy(rec, req)
 
 	// The kernel's stored run decides, not the response.
+	target := s.cfg.Targets[in.Target]
 	runID := rec.header.Get("X-Seigo-Run-Id")
 	if runID == "" {
 		var body struct {
@@ -362,13 +397,7 @@ func (s *Server) dispatchShadowIntent(ctx context.Context, creator, tenant, enro
 	if run.PrincipalID != creator || runTenant(*run) != tenant {
 		return pending("the run belongs to someone else")
 	}
-	// The key may belong to an earlier run of another request. That run says
-	// nothing about this call, which was never sent and cannot be under this key.
-	descriptor := restDescriptor(in.Target, in.Method, cleanPath, query, []byte(in.Body))
-	if status := rec.code(); !sameAdmittedRequest(target, *run, descriptor) {
-		if status == http.StatusUnprocessableEntity {
-			return shadow.CallResult{Outcome: shadow.OutcomeFailed, State: "IDEMPOTENCY_CONFLICT", Detail: "the idempotency key was used for another request"}
-		}
+	if !runMatchesIntent(target, *run, in) {
 		return pending("the run does not match the verified call")
 	}
 	ok := rec.code()/100 == 2
