@@ -54,7 +54,7 @@ Each part is optional. An agent that only touches a database and an API, with no
 python3 examples/shadow-prod/demo.py
 ```
 
-The demo builds a small billing system and shows a migration that deletes invoices, a duplicate refund, and a clean merge that breaks the combined code. All are blocked with production untouched. It then fixes them and promotes.
+The demo builds a small billing system and shows a migration that deletes invoices, a duplicate refund, a clean merge that breaks the combined code, and a renamed field that only recorded traffic reveals. All are blocked with production untouched. It then fixes them and promotes, and shows how one steward intervention stops the next agent.
 
 **Configure it** in `seigo.yaml` ([full example](examples/shadow-prod/seigo.yaml)):
 
@@ -87,10 +87,48 @@ seigo shadow check-receipt --public-key .seigo/signing.pub receipt.json
 
 API calls go to `/v1/shadow/sessions/<session>/api/<target>/<path>`. Agents without migration files send SQL with `seigo shadow changes <session> change.sql`.
 
+### Replay real traffic
+
+Unit tests miss things. Let Seigo record what production answers, and check that the candidate still answers the same:
+
+```yaml
+      replay:                            # inside the app
+        capture: [billing-api]           # targets that lead to this app's production
+        serve_command: ["python3", "server.py"] # must listen on $SEIGO_SHADOW_ADDR and read $SEIGO_SHADOW_DATABASE
+        ignore_json_paths: ["$..generated_at"]  # may differ, but must exist
+        sensitive_fields: [email]        # never stored
+```
+
+Read-only calls that pass through `/proxy/billing-api` or `/mcp/billing-api` are recorded: at most 200 per app, without credentials. `verify` starts the candidate, sends them and compares the answers. A `200` that became a `500`, a missing field or another value blocks promotion. A field that is new fails too, unless you set `allow_new_fields: true`. `seigo shadow replay <session>` runs only this check.
+
+An agent without code can use it as well: `serve_command` then runs your own service against the agent's changed database copy.
+
+### Turn a mistake into a rule
+
+When a steward has to step in, they say so once:
+
+```bash
+seigo shadow disengage --session <session> --reason deletes_invoices     # also voids its verification
+seigo shadow rule --kind sql <disengagement>                             # forbids what it did, from now on
+seigo shadow rules --app billing
+```
+
+From then on Seigo refuses the same mistake from any agent, with nobody watching. Sessions that were already verified must verify again. The rule kinds are:
+
+| Kind | Forbids | Example for `--spec <file>` |
+| :--- | :--- | :--- |
+| `sql` | an operation on a table, or a piece of SQL | `{"table": "invoices", "operations": ["DELETE"]}` |
+| `api` | calls to a path, optionally by body fields | `{"where": ["amount > 1000"]}` |
+| `replay` | any other answer to one request | `{"method": "GET", "path": "/customers/9", "expect": {"status": 404}}` |
+
+Without `--spec`, an `sql` or `api` rule is made from the one statement or call in the record. A rule that would not have stopped the recorded mistake is refused. `disengage --run <run> --app <app>` denies a call that waits for approval and records it. `retire-rule` ends a rule that was wrong.
+
 **What it does not do:**
 
-- **It is not a sandbox.** `verify_command` runs the agent's code as the server's operating-system user. It is therefore off: the server refuses it with `403` unless started with `--allow-local-shadow-verify`, and then only an operator may start it. The command gets none of the server's environment variables, but it can still read files and processes that user can read. Use the flag only for agents you trust with that, or on a machine that holds nothing else.
+- **It is not a sandbox.** `verify_command` and `serve_command` run the agent's code as the server's operating-system user. They are therefore off: the server refuses them with `403` unless started with `--allow-local-shadow-verify`, and then only an operator may start them. The commands get none of the server's environment variables, but they can still read files and processes that user can read. Use the flag only for agents you trust with that, or on a machine that holds nothing else.
 - **The copy holds real data.** Nothing is masked.
+- **Recorded traffic is compared with the past.** If production's data has changed since, record the request again or remove the sample. Fields are recognized as sensitive by name (your list, plus names like `token`, `password` or `auth`); personal data in other fields, URL paths or free text is stored.
+- **Rules match text, not meaning.** They catch the same statement or call in other spellings, not a different statement with the same effect. Use an invariant for that.
 - **The three parts are not one transaction.** Until the branch moves (or, without code, until the database commits or the first API call is sent), any refusal leaves production unchanged. After that Seigo only goes forward: if it stops, promote again and it resumes without repeating anything. It resumes only towards the same database and API addresses, under rules that still allow the calls, and for an author who is still enrolled; otherwise it waits for you. If an API finally refuses a call, the code and database stay promoted and the receipt says `complete: false`; `check-receipt` then fails unless you pass `--allow-partial`.
 - **API replies are simulated**, so a rehearsal cannot show how the real API would answer.
 - **PostgreSQL** needs `pg_dump` and `pg_restore` on the server, a login that may create databases and roles, and `REVOKE CONNECT ON DATABASE <name> FROM PUBLIC` for *every* database in the cluster, including `postgres` and `template1`. Seigo refuses to clone otherwise. The URL must name exactly one host. Set `promotion_dsn_env` to a second login that only owns the application's tables: promotions then run with that login's rights.
@@ -227,7 +265,7 @@ seigo connect --harness <claude|codex|cursor|mcp|http> --server <url> --target <
 seigo connect --stdio --server <url> --target <name>
 seigo proxy [--scope <name>] [--state <dir>] [--trust-tool-annotations] [--passthrough-methods m1,m2] -- <downstream-mcp-cmd> [args...]
 seigo policy test [--json] [--allow-blind-spots] <policy.yaml> <fixtures.json>
-seigo shadow <create|changes|verify|promote|status|discard|check-receipt> [--server <url>] [flags] [<session>]
+seigo shadow <create|changes|verify|replay|promote|status|discard|traffic|disengage|rule|rules|retire-rule|check-receipt> [--server <url>] [flags] [<session>]
 seigo wrap <claude|codex|cursor|generic> [--scope <name>] -- <mcp-cmd> [args...]
 seigo tx <begin|step|commit-step|compensate|status|list> [args...]
 seigo quarantine <agent-or-run-id> [--tx <tx-id>] [--reason "..."] [--state <dir>]

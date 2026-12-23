@@ -17,6 +17,7 @@ import (
 	"github.com/sheringfords/seigo/internal/gitfence"
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/reconcile"
+	"github.com/sheringfords/seigo/internal/store"
 )
 
 const (
@@ -41,7 +42,9 @@ type KV interface {
 
 // Options wires a Manager into the server.
 type Options struct {
-	Store    KV
+	Store KV
+	// Guards holds recorded traffic, disengagements and rules.
+	Guards   store.ShadowStore
 	Identity *proof.Identity
 	Fence    *gitfence.Controller
 	Dir      string // holds the shadow copies
@@ -190,8 +193,8 @@ func (m *Manager) claim(ctx context.Context, id, name, state string, limit time.
 		if !slices.Contains(from, s.State) {
 			return fmt.Errorf("%w (it is %s)", ErrState, s.State)
 		}
+		s.Op = &operation{Name: name, From: s.State, Nonce: nonce, Expires: m.Now().Add(limit + claimMargin)}
 		s.State = state
-		s.Op = &operation{Name: name, Nonce: nonce, Expires: m.Now().Add(limit + claimMargin)}
 		return nil
 	})
 	return s, nonce, err
@@ -519,7 +522,7 @@ func (m *Manager) List(ctx context.Context, c Caller) ([]*Session, error) {
 		if err != nil {
 			return nil, err
 		}
-		s.Events, s.Changes, s.Report = nil, nil, nil
+		s.Events, s.Changes, s.Report, s.Replay = nil, nil, nil, nil
 		out = append(out, s.view())
 	}
 	slices.SortFunc(out, func(a, b *Session) int { return strings.Compare(b.CreatedAt, a.CreatedAt) })

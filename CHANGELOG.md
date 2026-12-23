@@ -24,8 +24,22 @@
   shadow app's PostgreSQL URL must name exactly one host.
 - `seigo shadow check-receipt` checks that a receipt belongs to the session
   around it and fails for a partial promotion unless `--allow-partial` is given.
-- 64 mutants cover the verification, promotion and steward checks (157 overlay
-  mutants in total).
+- **Replay of recorded traffic.** `replay:` on a shadow app records scrubbed
+  read-only HTTP and MCP calls that pass through Seigo, and replays them to the
+  candidate during verification. A changed status, a missing field or another
+  value blocks promotion. The witness carries `replay_digest`. New:
+  `/v1/shadow/traffic`, `/v1/shadow/sessions/{id}/replay`, `seigo shadow
+  replay|traffic`.
+- **Disengagements and rules.** A steward records why they stepped in and turns
+  the record into a rule: an SQL guard, an API guard or a replay fixture. Every
+  verification checks all active rules, and the witness carries `rules_digest`,
+  so a new rule also stops sessions that were already verified. New:
+  `/v1/shadow/disengagements`, `/v1/shadow/rules`, `seigo shadow
+  disengage|rule|rules|retire-rule`.
+- Migration v10 adds `shadow_traffic`, `shadow_disengagements` and
+  `shadow_rules` on SQLite and PostgreSQL.
+- 93 mutants cover the verification, promotion, steward, replay and rule checks
+  (186 overlay mutants in total).
 
 ### Changed
 

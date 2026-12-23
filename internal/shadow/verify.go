@@ -17,6 +17,17 @@ import (
 // it, runs the verification command on the combined code tree, and signs a
 // witness. On failure it returns the session with its report and ErrRejected.
 func (m *Manager) Verify(ctx context.Context, c Caller, id string) (*Session, error) {
+	return m.verify(ctx, c, id, false)
+}
+
+// Replay does what Verify does up to and including the replay of recorded
+// traffic, without the verification command, and signs nothing. A verified
+// session keeps its witness when the replay passes and loses it otherwise.
+func (m *Manager) Replay(ctx context.Context, c Caller, id string) (*Session, error) {
+	return m.verify(ctx, c, id, true)
+}
+
+func (m *Manager) verify(ctx context.Context, c Caller, id string, replayOnly bool) (*Session, error) {
 	s, err := m.load(ctx, c, id)
 	if err != nil {
 		return nil, err
@@ -31,7 +42,10 @@ func (m *Manager) Verify(ctx context.Context, c Caller, id string) (*Session, er
 	if err != nil {
 		return nil, err
 	}
-	if len(app.VerifyCommand) > 0 {
+	if replayOnly && (app.Replay == nil || !replayApplies(s)) {
+		return nil, errNoReplay
+	}
+	if len(app.VerifyCommand) > 0 || app.Replay != nil && replayApplies(s) {
 		// The command can run the author's code as the server's OS user.
 		if !m.AllowLocalVerify {
 			return nil, ErrLocalVerify
@@ -45,21 +59,42 @@ func (m *Manager) Verify(ctx context.Context, c Caller, id string) (*Session, er
 		return nil, err
 	}
 	limit += createTimeout // for restoring the database copy
-	s, nonce, err := m.claim(ctx, id, "verify", StateVerifying, limit, StateOpen, StateVerified, StateVerifying)
+	if app.Replay != nil {
+		limit += replayTimeout
+	}
+	name := "verify"
+	if replayOnly {
+		name = "replay"
+	}
+	s, nonce, err := m.claim(ctx, id, name, StateVerifying, limit, StateOpen, StateVerified, StateVerifying)
 	if err != nil {
 		return nil, err
 	}
 	work, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
-	report, witness, changes, runErr := m.runVerification(work, app, s)
+	report, witness, changes, runErr := m.runVerification(work, app, s, replayOnly)
 
 	// The claim must be released even if the caller has gone away.
+	passed := report != nil && report.Passed
 	out, err := m.update(context.WithoutCancel(ctx), id, nonce, func(cur *Session) error {
+		if replayOnly && passed {
+			// The witness stays only if this was the candidate it is about.
+			if old := cur.replayReport(); cur.Op.From == StateVerified && old != nil && old.Candidate == report.Replay.Candidate {
+				cur.State = StateVerified
+			} else {
+				cur.State, cur.Witness = StateOpen, nil
+			}
+			cur.Op, cur.Lease, cur.Replay = nil, s.Lease, report.Replay
+			return m.event(cur, "replayed", "seigo", "Replay of recorded traffic passed", map[string]any{"replay_digest": report.Replay.Digest})
+		}
 		cur.State, cur.Op, cur.Witness, cur.Lease = StateOpen, nil, nil, s.Lease
 		if runErr != nil {
 			return m.event(cur, "verify_error", "seigo", "Verification could not run", nil)
 		}
 		cur.Report, cur.Changes = report, changes
+		if replayOnly {
+			cur.Replay = report.Replay
+		}
 		if witness == nil {
 			return m.event(cur, "rejected", "seigo", "Verification failed; production is unchanged", map[string]any{"failures": len(report.Failures)})
 		}
@@ -69,7 +104,7 @@ func (m *Manager) Verify(ctx context.Context, c Caller, id string) (*Session, er
 	if err = errors.Join(runErr, err); err != nil {
 		return nil, err
 	}
-	if witness == nil {
+	if !passed {
 		return out.view(), ErrRejected
 	}
 	return out.view(), nil
@@ -78,7 +113,7 @@ func (m *Manager) Verify(ctx context.Context, c Caller, id string) (*Session, er
 // runVerification collects failures the agent can fix in the report. It
 // returns an error only when verification itself could not run. The witness is
 // nil unless every check passed.
-func (m *Manager) runVerification(ctx context.Context, app config.ShadowApp, s *Session) (*Report, *Witness, []Change, error) {
+func (m *Manager) runVerification(ctx context.Context, app config.ShadowApp, s *Session, replayOnly bool) (*Report, *Witness, []Change, error) {
 	r := &Report{At: m.timestamp(), API: s.Intents}
 	w := &Witness{Schema: witnessSchema, SessionID: s.ID, App: s.App, Tenant: s.Tenant, CreatedBy: s.CreatedBy, Surfaces: s.Surfaces,
 		PolicyRev: m.policyRev(app), OwnersBefore: s.Owners, CreatorEnrollment: s.CreatorEnrollment, AuthorityIncarnation: m.Identity.AuthorityIncarnation, KeyID: m.Identity.KeyID}
@@ -90,6 +125,13 @@ func (m *Manager) runVerification(ctx context.Context, app config.ShadowApp, s *
 		r.fail("production is configured at another address than when the session was created; create a new session")
 		return r, nil, s.Changes, nil
 	}
+	// Read once, before the long steps: a rule added meanwhile makes the
+	// digest stale, and promotion then refuses.
+	rules, rulesDigest, err := m.rulesInForce(ctx, s.Tenant, s.App)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	w.RulesDigest = rulesDigest
 	changes := s.Changes
 	for _, v := range s.Violations {
 		r.fail("API rehearsal: " + v)
@@ -154,21 +196,33 @@ func (m *Manager) runVerification(ctx context.Context, app config.ShadowApp, s *
 		}
 		env, copyDB = access.env(), access
 	}
+	if err := checkRules(rules, app, changes, s.Intents, r); err != nil {
+		return nil, nil, nil, err
+	}
 	if len(r.Failures) > 0 { // do not run candidate code for a rejected change
 		return r, nil, changes, nil
 	}
-	if err := m.runCommand(ctx, app, s, env, r, w); err != nil {
-		return nil, nil, nil, err
-	}
-	if s.Surfaces.Database && len(app.VerifyCommand) > 0 {
-		if err := checkUntouched(ctx, copyDB, r, w); err != nil {
+	if !replayOnly {
+		if err := m.runCommand(ctx, app, s, env, r, w); err != nil {
 			return nil, nil, nil, err
 		}
+		if s.Surfaces.Database && len(app.VerifyCommand) > 0 {
+			if err := checkUntouched(ctx, copyDB, r, w); err != nil {
+				return nil, nil, nil, err
+			}
+		}
+	}
+	// Last, because the candidate may write to the database copy.
+	if err := m.replay(ctx, app, s, rules, changes, env, r, w); err != nil {
+		return nil, nil, nil, err
 	}
 	if len(r.Failures) > 0 {
 		return r, nil, changes, nil
 	}
 	r.Passed = true
+	if replayOnly {
+		return r, nil, changes, nil
+	}
 	w.ChangesDigest, w.IntentsDigest, w.IssuedAt = changesDigest(changes), intentsDigest(s.Intents), m.timestamp()
 	w.Signature = sign(m.Identity, w.Digest())
 	return r, w, changes, nil

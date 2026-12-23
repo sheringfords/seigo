@@ -11,6 +11,9 @@ targets:
     policy:
       deny_if: ["amount > 5000"]
 
+  billing-api: # the billing app itself; reads through it are recorded
+    base_url: "@BILLING@"
+
 shadow:
   apps:
     # Code + database + API.
@@ -20,6 +23,11 @@ shadow:
       target_ref: refs/heads/main
       migrations_dir: migrations
       verify_command: ["@PYTHON@", "-m", "unittest", "-v"]
+      replay:
+        capture: [billing-api]
+        serve_command: ["@PYTHON@", "server.py"]
+        ignore_json_paths: ["$.generated_at"]
+        sensitive_fields: [name]
       database:
         driver: sqlite
         path: "@ROOT@/prod/billing.db"

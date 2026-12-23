@@ -508,12 +508,12 @@ func (s *Server) applyWebhookCallback(w http.ResponseWriter, r *http.Request, ca
 		return
 	}
 	if callback.Decision == "deny" {
-		changed, err := s.store.TransitionRunState(r.Context(), run.ID, store.StateAwaitingApproval, store.StateFailed, "approval denied", s.nowUTC())
-		if err != nil || !changed {
+		denied, err := s.denyRun(r.Context(), run, callback.Approver, "Approval denied by authenticated bridge")
+		if !denied {
 			writeJSON(w, 409, map[string]any{"error": "approval transition conflict"})
 			return
 		}
-		if _, err = s.store.AppendEvent(r.Context(), s.identity, proof.Event{RunID: run.ID, ActionName: run.ActionName, IdempotencyKey: run.IdempotencyKey, EventType: proof.EventFailed, TimestampUTC: s.nowUTC(), Actor: callback.Approver, Summary: "Approval denied by authenticated bridge"}); err != nil {
+		if err != nil {
 			writeJSON(w, 500, map[string]any{"error": "denial persisted; audit append failed"})
 			return
 		}
@@ -521,6 +521,17 @@ func (s *Server) applyWebhookCallback(w http.ResponseWriter, r *http.Request, ca
 		return
 	}
 	s.approveRun(w, r, run.ID, approver, callback.Approver, "")
+}
+
+// denyRun refuses a run that waits for approval. denied is true once the
+// denial is stored, even if the audit event is not.
+func (s *Server) denyRun(ctx context.Context, run *store.RunRecord, actor, summary string) (denied bool, err error) {
+	changed, err := s.store.TransitionRunState(ctx, run.ID, store.StateAwaitingApproval, store.StateFailed, "approval denied", s.nowUTC())
+	if err != nil || !changed {
+		return false, errors.Join(errors.New("the run no longer waits for approval"), err)
+	}
+	_, err = s.store.AppendEvent(ctx, s.identity, proof.Event{RunID: run.ID, ActionName: run.ActionName, IdempotencyKey: run.IdempotencyKey, EventType: proof.EventFailed, TimestampUTC: s.nowUTC(), Actor: actor, Summary: summary})
+	return true, err
 }
 
 type gitFenceRequest struct {

@@ -35,6 +35,8 @@ var (
 	// ErrLocalVerify and ErrVerifyRole guard the unsandboxed verify command.
 	ErrLocalVerify = errors.New("shadow: running the verification command on this server is disabled (start it with --allow-local-shadow-verify; the command is not sandboxed)")
 	ErrVerifyRole  = errors.New("shadow: the verification command is not sandboxed, so only an authenticated operator may run it")
+	// ErrStewardRole guards what stewards alone decide besides promotion.
+	ErrStewardRole = errors.New("shadow: only an authenticated steward of the app may do this")
 	ErrIncomplete  = errors.New("shadow: promotion is not finished; promote again to resume")
 )
 
@@ -115,6 +117,8 @@ type Report struct {
 	API          []Intent      `json:"api_intents,omitempty"`
 	ExitCode     *int          `json:"verify_exit_code,omitempty"`
 	Output       string        `json:"verify_output,omitempty"` // the tail
+	Replay       *ReplayReport `json:"replay,omitempty"`
+	ServeOutput  string        `json:"serve_output,omitempty"` // the tail, after a failed replay
 	At           string        `json:"at"`
 }
 
@@ -144,6 +148,12 @@ type Witness struct {
 	OwnersBefore  string `json:"owners_before_digest,omitempty"`
 	ChangesDigest string `json:"changes_digest"`
 	IntentsDigest string `json:"api_intents_digest"`
+	// ReplayDigest names the replay of recorded traffic that this candidate
+	// passed. It is empty when replay does not apply.
+	ReplayDigest string `json:"replay_digest,omitempty"`
+	// RulesDigest covers the disengagement rules and registered fixtures that
+	// were in force.
+	RulesDigest string `json:"rules_digest,omitempty"`
 	// PolicyRev covers the app's configuration and the policy of its targets.
 	PolicyRev string `json:"policy_rev"`
 	// Destinations pins where promotion writes: a digest of the database's
@@ -213,6 +223,7 @@ const (
 // operation claims a session for one long step. A crashed step's claim expires.
 type operation struct {
 	Name    string    `json:"name"`
+	From    string    `json:"from,omitempty"` // the state before
 	Nonce   string    `json:"nonce"`
 	Expires time.Time `json:"expires"`
 }
@@ -233,8 +244,10 @@ type Session struct {
 	Intents     []Intent `json:"api_intents,omitempty"`
 	Violations  []string `json:"violations,omitempty"`
 	Report      *Report  `json:"last_verification,omitempty"`
-	Witness     *Witness `json:"witness,omitempty"`
-	Receipt     *Receipt `json:"receipt,omitempty"`
+	// Replay is the last replay that was run on its own.
+	Replay  *ReplayReport `json:"last_replay,omitempty"`
+	Witness *Witness      `json:"witness,omitempty"`
+	Receipt *Receipt      `json:"receipt,omitempty"`
 	// Steward and Results belong to a running or finished promotion.
 	Steward string `json:"steward,omitempty"`
 	// Dispatching is set before the first real API call: from then on
@@ -331,7 +344,8 @@ func (r Receipt) Verify(pub ed25519.PublicKey) error {
 
 // CheckReceipt verifies the session's receipt and witness with a trusted key,
 // that both are about this session, and that the session's own fields say the
-// same as they do. The events and last_verification are not compared.
+// same as they do. Of last_verification only the replay is compared, and the
+// events are not.
 func (s *Session) CheckReceipt(pub ed25519.PublicKey) error {
 	r, w := s.Receipt, s.Witness
 	if r == nil || w == nil {
@@ -372,7 +386,17 @@ func (s *Session) CheckReceipt(pub ed25519.PublicKey) error {
 	case s.State != state, s.Steward != r.Steward, s.Commit != commit, s.Surfaces != w.Surfaces, !same(s.Destinations, w.Destinations):
 		return errors.New("shadow: the session differs from its receipt or witness")
 	}
+	if rep := s.replayReport(); rep != nil && (rep.digest() != w.ReplayDigest || rep.Digest != w.ReplayDigest) || rep == nil && w.ReplayDigest != "" {
+		return errors.New("shadow: the session shows another replay than was verified")
+	}
 	return nil
+}
+
+func (s *Session) replayReport() *ReplayReport {
+	if s.Report == nil {
+		return nil
+	}
+	return s.Report.Replay
 }
 
 // DatabaseDiff compares the shadow before and after the changes.

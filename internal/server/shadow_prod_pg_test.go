@@ -12,8 +12,10 @@ import (
 
 	_ "github.com/jackc/pgx/v5/stdlib"
 
+	"fmt"
 	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/shadow"
+	"github.com/sheringfords/seigo/internal/store"
 )
 
 // TestShadowProductionPostgres needs a throwaway cluster that authenticates by
@@ -176,5 +178,149 @@ func TestShadowProductionPostgres(t *testing.T) {
 	}
 	if strings.Contains(w.seen.String(), "prod-password") {
 		t.Fatal("the production password reached a caller")
+	}
+}
+
+// Seigo's own state in PostgreSQL, and an agent without code whose production
+// is PostgreSQL too: replay against a real clone, and the rules, survive a
+// restart. The served app is a small script that asks the clone through psql.
+func TestShadowGuardsPostgres(t *testing.T) {
+	admin, bin := os.Getenv("SEIGO_SHADOW_PG_DSN"), os.Getenv("SEIGO_SHADOW_PG_BIN")
+	if admin == "" {
+		t.Skip("SEIGO_SHADOW_PG_DSN is not set")
+	}
+	root, err := sql.Open("pgx", admin)
+	if err != nil {
+		t.Fatal("open PostgreSQL")
+	}
+	defer root.Close()
+	exec := func(db *sql.DB, qs ...string) {
+		t.Helper()
+		for _, q := range qs {
+			if _, err := db.Exec(q); err != nil {
+				t.Fatalf("%s: %v", q, err)
+			}
+		}
+	}
+	at := func(name string) string {
+		u, err := url.Parse(admin)
+		if err != nil {
+			t.Fatal("bad DSN")
+		}
+		u.Path = "/" + name
+		return u.String()
+	}
+	drop := []string{"DROP DATABASE IF EXISTS guard_shop WITH (FORCE)", "DROP DATABASE IF EXISTS guard_state WITH (FORCE)", "DROP ROLE IF EXISTS guard_owner"}
+	exec(root, append(drop, "CREATE ROLE guard_owner LOGIN CREATEDB CREATEROLE PASSWORD 'pw'", "CREATE DATABASE guard_shop OWNER guard_owner", "CREATE DATABASE guard_state")...)
+	defer exec(root, drop...)
+	rows, err := root.Query("SELECT 'REVOKE CONNECT ON DATABASE '||quote_ident(datname)||' FROM PUBLIC' FROM pg_database WHERE datallowconn")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var revokes []string
+	for rows.Next() {
+		var q string
+		if err := rows.Scan(&q); err != nil {
+			t.Fatal(err)
+		}
+		revokes = append(revokes, q)
+	}
+	exec(root, revokes...)
+	owner, err := url.Parse(at("guard_shop"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner.User = url.UserPassword("guard_owner", "pw")
+	shop, err := sql.Open("pgx", owner.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer shop.Close()
+	exec(shop, "CREATE TABLE plans (id int PRIMARY KEY, price int NOT NULL)", "INSERT INTO plans VALUES (1, 100), (2, 200)")
+	t.Setenv("GUARD_SHOP_DSN", owner.String())
+
+	w := newShadowWorld(t)
+	state, err := store.OpenPostgres(context.Background(), at("guard_state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = state.Close() }()
+	w.opts.Store = state
+	script := filepath.Join(t.TempDir(), "serve.py")
+	write(t, script, `
+import http.server, json, os, subprocess, sys
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        p = subprocess.run([sys.argv[1], os.environ["SEIGO_SHADOW_DATABASE"], "-Atc", "SELECT price FROM plans WHERE id = " + str(int(self.path.rpartition("/")[2]))], capture_output=True, text=True)
+        body = json.dumps({"price": int(p.stdout)} if p.returncode == 0 and p.stdout.strip() else {}).encode()
+        self.send_response(200 if p.returncode == 0 else 500)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(body)
+host, port = os.environ["SEIGO_SHADOW_ADDR"].split(":")
+http.server.HTTPServer((host, int(port)), H).serve_forever()
+`)
+	w.app("support", func(a *config.ShadowApp) {
+		a.Database = &config.ShadowDatabase{Driver: "postgres", DSNEnv: "GUARD_SHOP_DSN", PGBinDir: bin, AllowDestructive: []string{"public.plans"},
+			Invariants: []config.ShadowInvariant{{Name: "ids", Query: "SELECT count(*) FROM plans WHERE id < 0", Equals: "0"}}}
+		a.Replay = &config.ShadowReplay{ServeCommand: []string{"python3", script, filepath.Join(bin, "psql")}}
+	})
+	acme := w.cfg.Shadow.Apps["notify"]
+	acme.Tenant, acme.Stewards = "acme", []string{"foreign-steward"}
+	w.cfg.Shadow.Apps["acme-notify"] = acme
+	if err := w.cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	w.cfg.RegisterBrokerEnv()
+	w.srv = New(w.opts)
+	for id, price := range map[int]int{1: 100, 2: 200} {
+		w.want(w.do("steward", "POST", "/v1/shadow/traffic", fmt.Sprintf(`{"app":"support","method":"GET","path":"/plans/%d","expect":{"status":200,"body":{"price":%d}}}`, id, price)), 201, "")
+	}
+	change := func(sql string) string {
+		id, _ := w.create("support")
+		body, _ := json.Marshal(map[string]any{"changes": []shadow.Change{{Name: "x.sql", SQL: sql}}})
+		w.want(w.do("agent", "PUT", "/v1/shadow/sessions/"+id+"/changes", string(body)), 200, "")
+		return id
+	}
+	w.rejected("operator", change("UPDATE plans SET price = 0 WHERE id = 2"), "$.price differs")
+	first, stale := change("DELETE FROM plans WHERE id = 3"), change("INSERT INTO plans VALUES (3, 300)")
+	w.want(w.act("operator", first, "verify"), 200, shadow.StateVerified)
+	w.want(w.act("operator", stale, "verify"), 200, shadow.StateVerified)
+	rule := w.rule(w.disengage(`{"session_id":"`+first+`","reason_code":"deletes_plans"}`), `{"kind":"sql"}`)
+
+	// Another server on the same state: a restart.
+	_ = state.Close()
+	if state, err = store.OpenPostgres(context.Background(), at("guard_state")); err != nil {
+		t.Fatal(err)
+	}
+	w.opts.Store = state
+	w.srv = New(w.opts)
+	if r := w.act("steward", stale, "promote"); r.code != 409 || r.Err != "witness_invalid" {
+		t.Fatalf("stale session: %d %s", r.code, r.raw)
+	}
+	w.rejected("operator", change("DELETE FROM public.plans WHERE id = 4"), rule.ID)
+	r := w.want(w.act("operator", stale, "verify"), 200, shadow.StateVerified)
+	if r.Sess.Report.Replay == nil || r.Sess.Report.Replay.Passed != 2 {
+		t.Fatalf("%s", r.raw)
+	}
+	w.want(w.act("steward", stale, "promote"), 200, shadow.StatePromoted)
+	var n int
+	if err := shop.QueryRow("SELECT count(*) FROM plans").Scan(&n); err != nil || n != 3 {
+		t.Fatalf("%d plans, %v", n, err)
+	}
+	var list struct{ Rules []shadow.Rule }
+	w.into(w.do("foreign-steward", "GET", "/v1/shadow/rules?app=acme-notify", ""), 200, &list)
+	if len(list.Rules) != 0 {
+		t.Fatalf("another tenant sees %+v", list.Rules)
+	}
+	if r := w.do("foreign-steward", "DELETE", "/v1/shadow/rules/"+rule.ID, ""); r.code != 404 {
+		t.Fatalf("another tenant's steward: %d", r.code)
+	}
+	var sessions struct{ Sessions []shadow.Session }
+	w.into(w.do("operator", "GET", "/v1/shadow/sessions", ""), 200, &sessions)
+	for _, s := range sessions.Sessions {
+		if s.State != shadow.StatePromoted {
+			w.want(w.act("operator", s.ID, "discard"), 200, shadow.StateDiscarded)
+		}
 	}
 }
