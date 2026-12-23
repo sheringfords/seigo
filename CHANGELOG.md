@@ -1,5 +1,31 @@
 # Changelog
 
+## Unreleased (v0.9)
+
+### Added
+
+- **Shadow Production.** An agent rehearses a change on copies of a Git
+  repository, a SQLite or PostgreSQL database and external APIs. Seigo verifies
+  the combined result and signs a witness; a named steward promotes exactly
+  that and gets a signed receipt. Each part is optional, so agents without a
+  repository are supported. New: `shadow:` in `seigo.yaml`, `/v1/shadow/*`,
+  `seigo shadow`, and a runnable example in `examples/shadow-prod/`. Limits are
+  listed in the README and in evidence §2.11.
+- `reconcile.Promote` is now reachable from the server, through shadow
+  promotions only. Steward authority comes from authentication and `stewards:`;
+  promotion requests accept no fields.
+- `exclusive: true` on a shadow API target refuses direct writes through
+  `/proxy` and `/mcp`.
+
+- 32 mutants cover the verification, promotion and steward checks (125 overlay
+  mutants in total).
+
+### Changed
+
+- `reconcile.Promote` compares declared scopes with the change that lands (base
+  to merged tree) instead of base to candidate branch. A candidate that is
+  behind its base is no longer blamed for the base's newer commits.
+
 ## Unreleased (v0.8)
 
 ### Behaviour changes (may require configuration)

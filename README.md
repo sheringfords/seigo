@@ -33,6 +33,70 @@ No LLM, agent harness, or VM sandbox solves the five failure modes that happen t
 
 ---
 
+## Shadow Production
+
+**Let an agent work on a copy of production, check the result, then apply exactly that to the real thing.**
+
+An agent opens a *shadow session*. It gets a private clone of your Git repository, a copy of your real database (SQLite or PostgreSQL) and a stand-in for your external APIs. It never holds a production key or password.
+
+| Step | Who | What happens |
+| :--- | :--- | :--- |
+| **create** | agent | Seigo makes the copies. |
+| **work** | agent | It commits code and migrations, and calls APIs. API calls are recorded and answered with a simulated reply; nothing is sent. |
+| **verify** | agent | Seigo merges the code with the latest `main`, applies the migrations to a fresh database copy, runs your tests on both together, and checks your rules (no lost rows, no duplicate or forbidden API calls). If everything passes, it signs the result. |
+| **promote** | a person or service you name | Seigo re-checks the signature and production, moves the branch, commits the migration, sends each recorded API call once, and signs a receipt. Then it deletes the copies. |
+
+Each part is optional. An agent that only touches a database and an API, with no code repository, uses the same steps.
+
+**Try it** (needs Go, Git and Python 3; no accounts):
+
+```bash
+python3 examples/shadow-prod/demo.py
+```
+
+The demo builds a small billing system and shows a migration that deletes invoices, a duplicate refund, and a clean merge that breaks the combined code. All are blocked with production untouched. It then fixes them and promotes.
+
+**Configure it** in `seigo.yaml` ([full example](examples/shadow-prod/seigo.yaml)):
+
+```yaml
+shadow:
+  apps:
+    billing:
+      stewards: [release-manager]        # who may promote; never the session's own author
+      repository: /srv/billing           # optional
+      target_ref: refs/heads/main
+      migrations_dir: migrations
+      verify_command: ["python3", "-m", "unittest"]
+      database:                          # optional
+        driver: postgres
+        dsn_env: BILLING_DSN             # the variable's name; only the server reads it
+        invariants:
+          - { name: no negative invoice, query: "SELECT count(*) FROM invoices WHERE amount_cents < 0", equals: "0" }
+      api:                               # optional
+        - { target: stripe, allow: ["POST /v1/refunds"], max_calls: 1, exclusive: true }
+```
+
+```bash
+export SEIGO_TOKEN=<agent token>
+seigo shadow create --app billing        # prints the clone, the database URL and the session ID
+seigo shadow verify <session>
+SEIGO_TOKEN=<steward token> seigo shadow promote <session> > receipt.json
+seigo shadow check-receipt --public-key .seigo/signing.pub receipt.json
+```
+
+API calls go to `/v1/shadow/sessions/<session>/api/<target>/<path>`. Agents without migration files send SQL with `seigo shadow changes <session> change.sql`.
+
+**What it does not do:**
+
+- **It is not a sandbox.** The verification command runs the agent's code as the server's operating-system user. Run the agent, and ideally the server's verification, where production files and keys are out of reach.
+- **The copy holds real data.** Nothing is masked.
+- **The three parts are not one transaction.** Until the branch moves (or, without code, until the database commits or the first API call is sent), any refusal leaves production unchanged. After that Seigo only goes forward: if it stops, promote again and it resumes without repeating anything. If an API finally refuses a call, the code and database stay promoted and the receipt says `complete: false`.
+- **API replies are simulated**, so a rehearsal cannot show how the real API would answer.
+- **PostgreSQL** needs `pg_dump` and `pg_restore` on the server, a login that may create databases and roles, and `REVOKE CONNECT ON DATABASE <prod> FROM PUBLIC`. Seigo refuses to clone otherwise.
+- **Only plain SQL is accepted:** `INSERT`, `UPDATE`, `DELETE`, and `CREATE`, `ALTER` or `DROP` of tables, indexes and views (on PostgreSQL also sequences and types). Functions, triggers and transaction control are refused.
+
+---
+
 ## Quickstart
 
 ### Install
@@ -162,6 +226,7 @@ seigo connect --harness <claude|codex|cursor|mcp|http> --server <url> --target <
 seigo connect --stdio --server <url> --target <name>
 seigo proxy [--scope <name>] [--state <dir>] [--trust-tool-annotations] [--passthrough-methods m1,m2] -- <downstream-mcp-cmd> [args...]
 seigo policy test [--json] [--allow-blind-spots] <policy.yaml> <fixtures.json>
+seigo shadow <create|changes|verify|promote|status|discard|check-receipt> [--server <url>] [flags] [<session>]
 seigo wrap <claude|codex|cursor|generic> [--scope <name>] -- <mcp-cmd> [args...]
 seigo tx <begin|step|commit-step|compensate|status|list> [args...]
 seigo quarantine <agent-or-run-id> [--tx <tx-id>] [--reason "..."] [--state <dir>]

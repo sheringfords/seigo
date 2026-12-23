@@ -59,6 +59,8 @@ type Config struct {
 	// approve runs of every tenant. Other operators see only their bound
 	// tenant's runs.
 	GlobalOperators []string `yaml:"global_operators,omitempty"`
+	// Shadow configures Shadow Production apps (/v1/shadow/*).
+	Shadow *ShadowConfig `yaml:"shadow,omitempty"`
 }
 
 // StringList unmarshals either a single YAML string or a YAML sequence of strings.
@@ -328,8 +330,11 @@ func (c *Config) Validate() error {
 	if c.Version != 1 {
 		return fmt.Errorf("unsupported config version %d (expected 1)", c.Version)
 	}
-	if len(c.Actions) == 0 && len(c.Targets) == 0 {
-		return errors.New("at least one action or target must be configured")
+	if len(c.Actions) == 0 && len(c.Targets) == 0 && (c.Shadow == nil || len(c.Shadow.Apps) == 0) {
+		return errors.New("at least one action, target or shadow app must be configured")
+	}
+	if err := c.validateShadow(); err != nil {
+		return err
 	}
 	for name, act := range c.Actions {
 		if !validActionName.MatchString(name) {

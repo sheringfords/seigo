@@ -34,6 +34,7 @@ import (
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/protocol"
 	"github.com/sheringfords/seigo/internal/reconcile"
+	"github.com/sheringfords/seigo/internal/shadow"
 	"github.com/sheringfords/seigo/internal/speculate"
 	"github.com/sheringfords/seigo/internal/store"
 	"github.com/sheringfords/seigo/internal/tx"
@@ -135,6 +136,8 @@ type Server struct {
 	abandon           *epoch.Coordinator
 	newRunIDFn        func() string
 	mux               *http.ServeMux
+
+	shadow *shadow.Manager
 
 	// testHookBeforeExecGuards is nil outside tests.
 	testHookBeforeExecGuards func(store.RunRecord)
@@ -343,6 +346,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /v1/concurrency/{key}", s.handleConcurrencyStatus)
 
 	// Transparent REST Effect Proxy & Streamable-HTTP MCP Proxy.
+	s.registerShadowRoutes()
 	s.mux.HandleFunc("/proxy/", s.handleRESTProxy)
 	s.mux.HandleFunc("/mcp/", s.handleHTTPMCPProxy)
 }
@@ -927,6 +931,10 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.forwardCachedPassthrough(w, r, upstreamURL, target, nil, config.EffectReadOnly)
+		return
+	}
+
+	if s.refuseExclusive(w, r, targetName) {
 		return
 	}
 
@@ -2106,6 +2114,9 @@ func (s *Server) handleHTTPMCPProxy(w http.ResponseWriter, r *http.Request) {
 	target, ok := s.cfg.Targets[targetName]
 	if !ok || strings.TrimSpace(target.BaseURL) == "" {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": fmt.Sprintf("unknown mcp target %q", targetName)})
+		return
+	}
+	if r.Method == http.MethodPost && s.refuseExclusive(w, r, targetName) {
 		return
 	}
 

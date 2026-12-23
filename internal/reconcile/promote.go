@@ -153,17 +153,9 @@ func Promote(ctx context.Context, req PromoteRequest) (*PromotionResult, error) 
 	}
 
 	// 2. Recompute merged tree headlessly to reject any witness tree substitution.
-	drv := &GitDriver{Repository: req.Repository}
-	mergedTree, mergeErr := gitRun(ctx, req.Repository, nil, "merge-tree", "--write-tree", currentBase, branchSHA)
-	if mergeErr != nil {
-		mergedTree, err = drv.fallbackMerge(ctx, currentBase, branchSHA)
-		if err != nil {
-			return nil, err
-		}
-	}
-	mergedTree = strings.Split(mergedTree, "\n")[0]
-	if !gitOID.MatchString(mergedTree) {
-		return nil, errors.New("pivot: invalid merged tree")
+	mergedTree, err := MergeTree(ctx, req.Repository, currentBase, branchSHA)
+	if err != nil {
+		return nil, err
 	}
 
 	// 3. Strictly verify witness signature, passing exit code, tree SHA, base SHA, command digest, and authority incarnation.
@@ -171,8 +163,10 @@ func Promote(ctx context.Context, req PromoteRequest) (*PromotionResult, error) 
 		return nil, err
 	}
 
-	// 4. Enforce declared write scopes against actual AST diff between base and candidate branch.
-	touched, err := diffBranchScopes(ctx, req.Repository, repoName, currentBase, branchSHA)
+	// 4. Enforce declared write scopes against the actual AST diff between the
+	// base and the merged tree: exactly what would land, without the base's own
+	// newer commits that the candidate does not have.
+	touched, err := diffBranchScopes(ctx, req.Repository, repoName, currentBase, mergedTree)
 	if err != nil {
 		return nil, err
 	}
