@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"sync"
 	"time"
 
 	"github.com/sheringfords/seigo/internal/shadow"
@@ -150,7 +151,8 @@ func (s *Server) handleShadowRuleRetire(w http.ResponseWriter, r *http.Request) 
 
 // recordForShadow lets the apps of the caller's tenant record a read-only call
 // to a target that they capture. The caller must forward with the returned
-// writer and then call record. A failure to record never affects the call.
+// writer and then call record, which only queues the answer: the caller of a
+// production read never waits for the recording, nor learns that it failed.
 func (s *Server) recordForShadow(w http.ResponseWriter, r *http.Request, p authPrincipal, target, upstream string, body []byte, mcp bool) (http.ResponseWriter, func()) {
 	tenant := s.boundTenant(p)
 	if s.shadow == nil || !s.shadow.Captures(tenant, target) {
@@ -173,12 +175,124 @@ func (s *Server) recordForShadow(w http.ResponseWriter, r *http.Request, p authP
 			x.Headers[k] = r.Header.Get(k) // the manager keeps only a few harmless ones
 		}
 		x.Expect.Status = capture.status
-		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
-		defer cancel()
-		if err := s.shadow.Capture(ctx, tenant, p.Principal, target, x, w.Header().Get("Content-Type"), capture.body.Bytes()); err != nil {
-			s.shadowCaptureFailed.Do(func() {
-				fmt.Fprintf(s.warnings, "seigo: recording shadow traffic failed (reported once): %v\n", err)
-			})
+		contentType, answer := w.Header().Get("Content-Type"), capture.body.Bytes()
+		s.shadowCaptures.add(len(body)+len(answer), func(ctx context.Context) error {
+			return s.shadow.Capture(ctx, tenant, p.Principal, target, x, contentType, answer)
+		})
+	}
+}
+
+const (
+	maxQueuedCaptures     = 256
+	maxQueuedCaptureBytes = 32 << 20
+	captureLimit          = 5 * time.Second
+)
+
+// captureQueue records traffic in the background, one item at a time and in
+// order. A full queue drops new items: a sample is worth less than a read.
+// Its goroutine lives only while there is something to record.
+type captureQueue struct {
+	warnings io.Writer
+
+	mu      sync.Mutex
+	items   []capturedItem
+	bytes   int
+	running bool
+	closed  bool
+	added   int           // how many were ever queued
+	done    int           // how many of those are finished
+	moved   chan struct{} // closed when done grows, if somebody waits
+	dropped int
+	failed  bool
+}
+
+type capturedItem struct {
+	size int
+	do   func(context.Context) error
+}
+
+// safely keeps a surprising answer from ending the server.
+func (i capturedItem) safely(ctx context.Context) (err error) {
+	defer func() {
+		if v := recover(); v != nil {
+			err = fmt.Errorf("panic: %v", v)
+		}
+	}()
+	return i.do(ctx)
+}
+
+func (q *captureQueue) add(size int, do func(context.Context) error) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.closed || len(q.items) >= maxQueuedCaptures || q.bytes+size > maxQueuedCaptureBytes {
+		if q.dropped++; q.dropped == 1 {
+			fmt.Fprintln(q.warnings, "seigo: the shadow traffic queue is full; some reads are not recorded (reported once)")
+		}
+		return
+	}
+	q.items, q.bytes, q.added = append(q.items, capturedItem{size, do}), q.bytes+size, q.added+1
+	if !q.running {
+		q.running = true
+		go q.run()
+	}
+}
+
+func (q *captureQueue) run() {
+	for {
+		q.mu.Lock()
+		if len(q.items) == 0 {
+			q.running, q.items = false, nil
+			q.mu.Unlock()
+			return
+		}
+		item := q.items[0]
+		q.items[0], q.items = capturedItem{}, q.items[1:]
+		q.mu.Unlock()
+
+		ctx, cancel := context.WithTimeout(context.Background(), captureLimit)
+		err := item.safely(ctx)
+		cancel()
+
+		q.mu.Lock()
+		q.bytes, q.done = q.bytes-item.size, q.done+1
+		if err != nil && !q.failed {
+			q.failed = true
+			fmt.Fprintf(q.warnings, "seigo: recording shadow traffic failed (reported once): %v\n", err)
+		}
+		if q.moved != nil {
+			close(q.moved)
+			q.moved = nil
+		}
+		q.mu.Unlock()
+	}
+}
+
+// settle waits until everything that is queued now is recorded, or ctx ends.
+func (q *captureQueue) settle(ctx context.Context) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for until := q.added; q.done < until; {
+		if q.moved == nil {
+			q.moved = make(chan struct{})
+		}
+		moved := q.moved
+		q.mu.Unlock()
+		select {
+		case <-moved:
+		case <-ctx.Done():
+		}
+		q.mu.Lock()
+		if ctx.Err() != nil {
+			return
 		}
 	}
+}
+
+// Drain records what is still queued and accepts nothing more. Call it after
+// the last request and before the store is closed.
+func (s *Server) Drain(ctx context.Context) {
+	s.shadowCaptures.mu.Lock()
+	s.shadowCaptures.closed = true
+	s.shadowCaptures.mu.Unlock()
+	s.shadowCaptures.settle(ctx)
 }

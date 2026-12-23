@@ -90,9 +90,10 @@ type SQLRule struct {
 	Pattern string `json:"pattern,omitempty"`
 }
 
-// APIRule forbids calls. Where lists predicates on the JSON body, such as
-// "amount > 1000", that must all hold. A predicate that cannot be decided,
-// because the field is missing for example, counts as true.
+// APIRule forbids calls. Where lists predicates, such as "amount > 1000", that
+// must all hold. Each looks at the JSON body and at the query parameters, and
+// holds if it does in either. A predicate that cannot be decided, because the
+// field is in neither for example, counts as true.
 type APIRule struct {
 	Target string   `json:"target"`
 	Method string   `json:"method"`
@@ -542,13 +543,7 @@ func (r APIRule) match(in Intent) bool {
 // decide evaluates the rule. undecided is the result of a predicate that
 // cannot be evaluated.
 func (r APIRule) decide(in Intent, undecided bool) (bool, error) {
-	plain := func(p string) string { // /a%62/ and /ab are the same call
-		if u, err := url.PathUnescape(p); err == nil {
-			p = u
-		}
-		return strings.TrimRight(p, "/")
-	}
-	path, want := plain(in.Path), plain(r.Path)
+	path, want := plainPath(in.Path), plainPath(r.Path)
 	below, wild := strings.CutSuffix(want, "/*")
 	if in.Target != r.Target || !strings.EqualFold(in.Method, r.Method) ||
 		wild && !strings.HasPrefix(path, below+"/") || !wild && path != want {
@@ -557,20 +552,78 @@ func (r APIRule) decide(in Intent, undecided bool) (bool, error) {
 	if len(r.Where) == 0 {
 		return true, nil
 	}
-	params, err := policy.ParamsFromJSONStrict([]byte(in.Body))
+	body, err := policy.ParamsFromJSONStrict([]byte(in.Body))
+	if err != nil {
+		return false, err
+	}
+	query, err := url.ParseQuery(in.Query)
 	if err != nil {
 		return false, err
 	}
 	for _, rule := range r.Where {
-		matched, unknown, err := policy.EvalRuleDetailed(rule, params)
+		pred, err := policy.ParseRule(rule)
 		if err != nil {
 			return false, err
 		}
-		if !matched && !(unknown && undecided) {
+		// Everything the call says about the field, wherever it says it.
+		given := []map[string]any{}
+		first, _, _ := strings.Cut(pred.Field, ".")
+		for name := range body { // also as Amount, which leaves it undecided
+			if strings.EqualFold(name, first) || strings.EqualFold(name, pred.Field) {
+				given = append(given, body)
+				break
+			}
+		}
+		for name, values := range query { // a[b]=1 and a[]=1 are common spellings
+			name = strings.NewReplacer("[]", "", "[", ".", "]", "").Replace(name)
+			if strings.EqualFold(name, pred.Field) {
+				for _, v := range values {
+					given = append(given, queryParam(pred.Field, v))
+				}
+			}
+		}
+		holds := len(given) == 0 && undecided
+		for _, params := range given {
+			matched, unknown, err := policy.EvalRuleDetailed(rule, params)
+			if err != nil {
+				return false, err
+			}
+			holds = holds || matched || unknown && undecided
+		}
+		if !holds {
 			return false, nil
 		}
 	}
 	return true, nil
+}
+
+// queryParam makes a value look like a body that holds it under field.
+func queryParam(field, value string) map[string]any {
+	var v any = value
+	names := strings.Split(field, ".")
+	for _, n := range slices.Backward(names) {
+		v = map[string]any{n: v}
+	}
+	return v.(map[string]any)
+}
+
+// plainPath makes paths equal that many servers treat alike: /a%62/, /ab,
+// /AB and /ab;v=1 are the same call.
+func plainPath(p string) string {
+	if u, err := url.PathUnescape(p); err == nil {
+		p = u
+	}
+	parts := strings.Split(p, "/")
+	for i, part := range parts {
+		parts[i], _, _ = strings.Cut(part, ";")
+	}
+	p = strings.Map(func(c rune) rune {
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		return c
+	}, strings.Join(parts, "/"))
+	return strings.TrimRight(p, "/")
 }
 
 // --- SQL rules ---

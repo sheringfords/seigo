@@ -172,7 +172,8 @@ keys with `identity.ForMCPTool(scope, …)`.
 
 - checks that the guard text occurs exactly once;
 - runs the oracle test unmutated, which must run and pass;
-- runs it mutated, which must fail.
+- runs it mutated, which must fail. Programs that a test builds and starts are
+  mutated as well.
 
 | Mutant | Invariant | Oracle that must fail |
 |---|---|---|
@@ -360,6 +361,36 @@ keys with `identity.ForMCPTool(scope, …)`.
 | Sensitive request recorded | SP5 | `server.TestShadowReplaySkipsWhatItMustNotStore` |
 | Credential headers recorded | SP5 | `server.TestShadowReplayCatchesWhatUnitTestsMiss` |
 | Failed production answer recorded as right | SP2 | `server.TestShadowCaptureDoesNotChangeTheAnswer` |
+| Risk classifier's allow overrides the policy | RH | `guard.TestTightenNeverLoosens` |
+| Risk classifier's allow skips the approval of a request | RH | `server.TestRiskClassifierCanOnlyTighten` |
+| Risk classifier can replace an unknown decision | RH | `guard.TestTightenNeverLoosens` |
+| Risk classifier fails open | RH | `server.TestRiskClassifierCanOnlyTighten` |
+| Risk classifier on another host | RH | `guard.TestTightenRiskFailsClosed` |
+| Engine does not ask the risk classifier | RH | `engine.TestRiskClassifierTightensActions` |
+| Stdio proxy does not ask the risk classifier | RH | `proxy.TestProxyRiskClassifierOnlyTightens` |
+| Forged worker attestation accepted | SP2 | `server.TestShadowVerifierForgeries` |
+| Stale worker incarnation accepted | SP2 | `server.TestShadowVerifierForgeries` |
+| Attestation signed by another key accepted | SP2 | `server.TestShadowVerifierForgeries` |
+| Replayed worker attestation accepted | SP2 | `server.TestShadowVerifierForgeries` |
+| Candidate judged without its replay report | SP2 | `server.TestShadowExternalVerifier` |
+| Exit code of the worker ignored | SP2 | `server.TestShadowVerifierForgeries` |
+| Worker's other failures ignored | SP2 | `server.TestShadowVerifierSandboxAndCopy` |
+| Promotion on the word of a worker enrolled again | SP1 | `server.TestShadowVerifierForgeries` |
+| Database copy sent to a revoked worker | SP5 | `server.TestShadowVerifierForgeries` |
+| Worker runs orders that nobody signed | SP5 | `server.TestShadowVerifierForgeries` |
+| Worker carries out an order twice | SP5 | `server.TestShadowExternalVerifier` |
+| Worker runs files that the server did not sign | SP5 | `server.TestShadowVerifierForgeries` |
+| Worker leaves out the sandbox | SP5 | `server.TestShadowVerifierSandboxAndCopy` |
+| Worker starts next to the server's signing key | SP5 | `seigo.TestVerifierCommands` |
+| Replay against code that has moved since | SP2 | `server.TestShadowDatabaseReplayPinsTheCode` |
+| Replay digest does not cover the code | SP2 | `server.TestShadowDatabaseReplayPinsTheCode` |
+| Candidate names a server elsewhere as its own | SP5 | `shadow.TestReportedAddr` |
+| Replay answered by somebody else | SP2 | `shadow.TestReplayAnsweredBySomebodyElse` |
+| API rule evaded by the letter case of the path | SP2 | `shadow.TestAPIRuleMatch` |
+| API rule evaded by a matrix parameter | SP2 | `shadow.TestAPIRuleMatch` |
+| API rule ignores the query | SP2 | `shadow.TestAPIRuleMatch` |
+| Traffic queue without a limit | SP5 | `server.TestShadowCaptureNeverDelaysARead` |
+| Status emitter lets a name end the sequence | OSC | `seigo.TestOSCReports` |
 | Shadow SQL may end the transaction | SP3 | `shadow.TestSplitSQLRefusesEscapes` |
 | Shadow SQL may touch the marker table | SP4 | `shadow.TestSplitSQLRefusesEscapes` |
 | Deleted rows hidden by inserted ones | SP2 | `shadow.TestDiffStatesFindsDestruction` |
@@ -584,6 +615,11 @@ an independent HTTP server that counts API requests. Exceptions are stated.
 | **Recorded traffic must be answered as before.** With `replay:` configured, Seigo serves the candidate itself from the combined tree and the changed database copy, sends the recorded reads and compares status, content type and JSON body. `200 → 500`, a missing or new field and another value fail verification, as do an empty corpus and a candidate that does not start. The witness carries `replay_digest`; the same candidate and traffic give the same digest. | `server.TestShadowReplayCatchesWhatUnitTestsMiss` (code; HTTP and MCP; the unit tests pass), `…ReplayWithoutCode` (database only), `shadow.TestReplayDifferences`, `…ReplayMCPAnswers` | The baseline is what production answered when it was recorded. If its data changed since, an unchanged candidate can fail until the request is recorded again. Bodies that are not JSON are not compared. Only one request at a time is sent, without credentials. |
 | **Recorded traffic holds no known secret.** Only four harmless request headers are stored; answers lose `sensitive_fields` and secret-looking fields; a request that holds one is not recorded. Captured samples are bounded per app, one caller cannot flush another's, and failed answers are not recorded. | `server.TestShadowReplaySkipsWhatItMustNotStore`, `…CaptureDoesNotChangeTheAnswer`, `store.TestShadowStoreSQLite`, `…Postgres` | Recognition is by field name. Personal data under other names, in a URL path or in free text is stored until you list the field. |
 | **One intervention becomes a permanent rule.** A steward's disengagement compiles into an SQL, API or replay rule. A rule that would not have stopped the recorded case is refused. Later sessions that repeat the mistake fail verification with nobody involved, and a session that was verified before the rule existed is refused at promotion because `rules_digest` changed. | `server.TestShadowDisengagementFlywheelCode` (code), `…FlywheelNoCode` (API only and database only), `…ReplayRule`, `…DisengagementDeniesARun`, `…RuleStopsUnsentCalls`, `shadow.TestSQLRuleMatch`, `…APIRuleMatch`, `…CorpusPrefersRules` | Rules compare SQL tokens and call fields, not meaning. See below. |
+| **Another machine runs the candidate.** A separate `seigo verifier serve` process, with an environment of `PATH`, `HOME` and `TMPDIR` only, runs the tests and the replay; the server has local verification off. Passing, failing tests and a replay regression give the right verdict. Refused with no witness: a changed attestation, another session's, one from another key, a repeated one, a verifier with an old incarnation, revoked or quarantined, or one that is down. A witness from a verifier that has been enrolled again since is refused at promotion. The verifier refuses orders that are changed, signed by another server, expired or repeated, and files that differ from the order. | `server.TestShadowExternalVerifier`, `…VerifierForgeries`, `…VerifierSandboxAndCopy`, `…VerifierTLS` (all start the real binary), `…ProductionPostgres` (the verifier restores the copy with a login of its own), `cmd/seigo.TestVerifierCommands`, `config.TestShadowVerifierConfig`, `shadow.TestWorkerAdmitsOnlyFreshOrders` | Both processes run on **one machine**, as one user, over HTTP on loopback. One test uses TLS with a private CA. A sandbox that really changes the user was not exercised: that test uses `env`. |
+| **Sessions without code are bound to the code they were replayed on.** The witness names the target's commit and tree, and promotion is refused once the branch has moved. | `server.TestShadowDatabaseReplayPinsTheCode` | The branch is read once more right before the database commit, not atomically with it. |
+| **Nobody else can answer for the candidate.** It binds a free port itself and reports it. | `server.TestShadowReplayFindsThePort`, `shadow.TestReplayAnsweredBySomebodyElse`, `…ReportedAddr` | The fallback for programs that do not report uses `lsof` and accepts one listening port in the candidate's process group. A candidate that names another local port on purpose is caught only if it stops running; one that forwards to production is not. |
+| **Recording never delays a read.** A store that hangs does not hold up production reads; a full queue drops; shutdown records what is waiting. | `server.TestShadowCaptureNeverDelaysARead` | A server that is killed loses what was queued. `verify` waits at most two seconds for the queue. |
+| **Remote profile.** The server reports each requirement from its own running state. | `server.TestRemoteProfile`, `cmd/seigo.TestDoctorRemote` | It checks settings. It cannot see the network, the verifier's sandbox or what else an agent holds. |
 | **Traffic and rules stay in their tenant and app.** Only operators of the tenant read them and only the app's stewards change them. | `server.TestShadowGuardsTenantIsolation`, `store.TestShadowStoreSQLite`, `…Postgres` | Apps of one tenant that capture the same target each record its traffic. |
 | **The same on PostgreSQL** (migration v10): Seigo's state, the app's database and the replayed candidate, across a restart. | `server.TestShadowGuardsPostgres`, `store.TestShadowStorePostgres` (also the upgrade from v9) | Recorded on 14.18 only. **CI skips the server test.** |
 
@@ -615,8 +651,10 @@ anywhere, in any spelling, or by a name that a rename or new view in the same
 changes gave it; a `DELETE` rule also fails when the table simply lost rows. It
 does not see through views that existed before, nor recognize another statement
 with the same effect: for that, write an invariant. An API rule compares target,
-method, path and JSON body fields; a predicate that cannot be decided counts as
-matched. A replay rule needs `replay:` and does not apply to sessions that
+method, path, and fields of the JSON body and the query. Path spellings that many
+servers treat alike (ASCII case, percent-encoding, `;matrix` parameters) count
+as equal, and a field given in several places matches if any of its values does.
+A predicate that cannot be decided counts as matched. A replay rule needs `replay:` and does not apply to sessions that
 change neither code nor database.
 
 **When rules are read.** At the start of verification and again when promotion
@@ -631,8 +669,9 @@ Not covered by any test:
   server's user. A candidate could recognize the replay and answer it specially.
 - With `--allow-local-shadow-verify` the verification command is not sandboxed.
   It runs candidate code as the server's user, which can read that user's files
-  and, depending on the system, the server's memory and environment. No external
-  verification runner exists yet.
+  and, depending on the system, the server's memory and environment. An external
+  verifier moves that risk to another machine; it does not remove it there.
+- MCP servers that need an `initialize` session cannot be replayed.
 - If the author is revoked or enrolled again, or an address or allow list
   changes, after a promotion has begun to change production, the promotion
   stops and stays `PROMOTING`. It finishes when the configuration is restored;
@@ -652,6 +691,14 @@ Not covered by any test:
   from the branch.
 - If the server stops between moving the branch and committing the database, and
   production's schema then changes, the promotion cannot finish by itself.
+
+### 2.12 Risk classifier, status emitter and computer use (v0.9)
+
+| Property | Tests | Gaps |
+|---|---|---|
+| **A classifier can only tighten.** Over every pair of decisions the result is never weaker than the policy's. With a classifier that answers "allow" to everything, calls that a rule denies or holds for approval stay denied or held, and nothing is sent. No answer, a late one, a redirect, or anything malformed means approval or denial. | `guard.TestTightenNeverLoosens`, `…RiskOverHTTP`, `…RiskFailsClosed`; through real admission: `server.TestRiskClassifierCanOnlyTighten` (REST and MCP), `engine.TestRiskClassifierTightensActions`, `proxy.TestProxyRiskClassifierOnlyTightens` | The classifier in the tests is a stub: no model was run, and nothing here says how well one would judge. Read-only calls and shadow rehearsals are not sent to it. A person's approval is final: it is not asked again when an approved run is sent. |
+| **The status emitter only reads and cannot be used to inject.** | `cmd/seigo.TestOSCStream` (real server and event stream), `…OSCReports` | Checked against the published text of the protocol (revision 0.4), not in a terminal that implements it. |
+| **Computer use.** Sensitive apps denied, other clicks held for approval, a call budget, and quarantine. | `server.TestComputerUseExample` | The MCP server is a stub that records calls. No desktop was controlled. |
 
 ## 3. Integration evidence
 

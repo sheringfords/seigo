@@ -84,6 +84,9 @@ type GitDriver struct {
 	Env []string
 	// Output receives the command's combined output (default: discarded).
 	Output io.Writer
+	// Run, when set, runs Command somewhere else, on the files in dir, and
+	// returns its exit code. An error means there is no usable result.
+	Run func(ctx context.Context, dir string) (int, error)
 }
 
 func (*GitDriver) Name() string { return "git" }
@@ -172,7 +175,11 @@ func (d *GitDriver) Check(ctx context.Context) (*BuildTestWitness, error) {
 		if err = MaterializeTree(ctx, d.Repository, tree, work, filepath.Join(dir, "index")); err != nil {
 			return nil, err
 		}
-		w.ExitCode, err = RunVerification(ctx, command, work, d.Env, d.Output)
+		if d.Run != nil {
+			w.ExitCode, err = d.Run(ctx, work)
+		} else {
+			w.ExitCode, err = RunVerification(ctx, command, work, d.Env, d.Output)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -234,14 +241,21 @@ func MergeTree(ctx context.Context, repo, base, branch string) (string, error) {
 	return tree, nil
 }
 
+// Served is a command that Serve started.
+type Served struct {
+	Group  int             // process group
+	Exited <-chan struct{} // closed when the command ends
+	Stop   func()          // kills the group
+}
+
 // Serve starts an operator-chosen argv like RunVerification does, but returns
-// while it runs. exited is closed when it ends; stop kills its process group.
-func Serve(ctx context.Context, command []string, dir string, env []string, output io.Writer) (exited <-chan struct{}, stop func(), err error) {
+// while it runs.
+func Serve(ctx context.Context, command []string, dir string, env []string, output io.Writer) (*Served, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	cmd := verificationCmd(ctx, command, dir, env, output)
 	if err := cmd.Start(); err != nil {
 		cancel()
-		return nil, nil, errors.New("pivot: the serve command did not start")
+		return nil, errors.New("pivot: the serve command did not start")
 	}
 	done := make(chan struct{})
 	go func() {
@@ -249,7 +263,7 @@ func Serve(ctx context.Context, command []string, dir string, env []string, outp
 		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) // what it left behind
 		close(done)
 	}()
-	return done, func() { cancel(); <-done }, nil
+	return &Served{Group: cmd.Process.Pid, Exited: done, Stop: func() { cancel(); <-done }}, nil
 }
 
 func verificationCmd(ctx context.Context, command []string, dir string, env []string, output io.Writer) *exec.Cmd {

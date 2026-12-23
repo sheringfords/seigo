@@ -1011,8 +1011,8 @@ var mutants = []mutant{
 	{
 		name: "verification command may change the database copy", invariant: "SP2 (verified before promoted)",
 		file: "internal/shadow/verify.go",
-		old:  "after.digest() != w.ShadowDBDigest {",
-		new:  "after.digest() != w.ShadowDBDigest && false {",
+		old:  "after.digest() != want {",
+		new:  "false && after.digest() != want {",
 		pkg:  "./internal/server", run: "^TestShadowVerifyCommandMustNotChangeTheCopy$",
 	},
 	{
@@ -1137,8 +1137,8 @@ var mutants = []mutant{
 	{
 		name: "replay regression does not fail verification", invariant: "SP2 (verified before promoted)",
 		file: "internal/shadow/replay.go",
-		old:  "if rep.Passed != rep.Total {",
-		new:  "if false && rep.Passed != rep.Total {",
+		old:  "if rep.Passed == rep.Total {",
+		new:  "if true || rep.Passed == rep.Total {",
 		pkg:  "./internal/server", run: "^TestShadowReplayCatchesWhatUnitTestsMiss$",
 	},
 	{
@@ -1179,15 +1179,15 @@ var mutants = []mutant{
 	{
 		name: "candidate that does not serve passes replay", invariant: "SP2 (verified before promoted)",
 		file: "internal/shadow/replay.go",
-		old:  "r.fail(errNotServing.Error())",
-		new:  "_ = r",
+		old:  "\t\tr.fail(err.Error())\n\t} else if err != nil {\n\t\treturn err\n\t} else {",
+		new:  "\t\t_ = r\n\t} else if err != nil {\n\t\treturn err\n\t} else {",
 		pkg:  "./internal/server", run: "^TestShadowReplayWithoutCode$",
 	},
 	{
 		name: "agent starts the serve command", invariant: "SP5 (isolation)",
 		file: "internal/shadow/verify.go",
-		old:  "if len(app.VerifyCommand) > 0 || app.Replay != nil && replayApplies(s) {",
-		new:  "if len(app.VerifyCommand) > 0 {",
+		old:  "(len(app.VerifyCommand) > 0 || app.Replay != nil && replayApplies(s)) {",
+		new:  "len(app.VerifyCommand) > 0 {",
 		pkg:  "./internal/server", run: "^TestShadowReplayWithoutCode$",
 	},
 	{
@@ -1249,8 +1249,8 @@ var mutants = []mutant{
 	{
 		name: "undecidable API predicate permits the call", invariant: "SP2 (verified before promoted)",
 		file: "internal/shadow/disengage.go",
-		old:  "if !matched && !(unknown && undecided) {",
-		new:  "if !matched && (true || unknown && undecided) {",
+		old:  "holds || matched || unknown && undecided",
+		new:  "holds || matched || false && unknown && undecided",
 		pkg:  "./internal/shadow", run: "^TestAPIRuleMatch$",
 	},
 	{
@@ -1338,6 +1338,216 @@ var mutants = []mutant{
 		pkg:  "./internal/server", run: "^TestShadowCaptureDoesNotChangeTheAnswer$",
 	},
 	{
+		name: "risk classifier's allow overrides the policy", invariant: "RH (risk hook only tightens)",
+		file: "internal/guard/risk_hook.go",
+		old:  "if strictness(opinion) <= strictness(res.Decision) {",
+		new:  "if opinion == policy.DecisionAllow {\n\t\tres.Decision = opinion\n\t\treturn res\n\t}\n\tif strictness(opinion) <= strictness(res.Decision) {",
+		pkg:  "./internal/guard", run: "^TestTightenNeverLoosens$",
+	},
+	{
+		name: "risk classifier's allow skips the approval of a request", invariant: "RH (risk hook only tightens)",
+		file: "internal/guard/risk_hook.go",
+		old:  "if strictness(opinion) <= strictness(res.Decision) {",
+		new:  "if opinion == policy.DecisionAllow {\n\t\tres.Decision = opinion\n\t\treturn res\n\t}\n\tif strictness(opinion) <= strictness(res.Decision) {",
+		pkg:  "./internal/server", run: "^TestRiskClassifierCanOnlyTighten$",
+	},
+	{
+		name: "risk classifier can replace an unknown decision", invariant: "RH (risk hook only tightens)",
+		file: "internal/guard/risk_hook.go",
+		old:  "\treturn 3\n",
+		new:  "\treturn 0\n",
+		pkg:  "./internal/guard", run: "^TestTightenNeverLoosens$",
+	},
+	{
+		name: "risk classifier fails open", invariant: "RH (risk hook only tightens)",
+		file: "internal/guard/risk_hook.go",
+		old:  "opinion, reason = policy.DecisionRequireApproval, \"the risk",
+		new:  "opinion, reason = policy.DecisionAllow, \"the risk",
+		pkg:  "./internal/server", run: "^TestRiskClassifierCanOnlyTighten$",
+	},
+	{
+		name: "risk classifier on another host", invariant: "RH (risk hook only tightens)",
+		file: "internal/guard/risk_hook.go",
+		old:  "err != nil || !config.LoopbackHost(u.Hostname())",
+		new:  "err != nil || false && u != nil",
+		pkg:  "./internal/guard", run: "^TestTightenRiskFailsClosed$",
+	},
+	{
+		name: "engine does not ask the risk classifier", invariant: "RH (risk hook only tightens)",
+		file: "internal/engine/engine.go",
+		old:  "\treturn guard.TightenRisk(ctx, e.Config,",
+		new:  "\tif true {\n\t\treturn res, nil\n\t}\n\treturn guard.TightenRisk(ctx, e.Config,",
+		pkg:  "./internal/engine", run: "^TestRiskClassifierTightensActions$",
+	},
+	{
+		name: "stdio proxy does not ask the risk classifier", invariant: "RH (risk hook only tightens)",
+		file: "internal/proxy/proxy.go",
+		old:  "\treturn guard.TightenRisk(ctx, p.cfg,",
+		new:  "\tif true {\n\t\treturn res, nil\n\t}\n\treturn guard.TightenRisk(ctx, p.cfg,",
+		pkg:  "./internal/proxy", run: "^TestProxyRiskClassifierOnlyTightens$",
+	},
+	{
+		name: "forged worker attestation accepted", invariant: "SP2 (verified before promoted)",
+		file: "internal/shadow/worker.go",
+		old:  "if !checkSignature(pub, a.digest(), a.Signature) {",
+		new:  "if false && !checkSignature(pub, a.digest(), a.Signature) {",
+		pkg:  "./internal/server", run: "^TestShadowVerifierForgeries$",
+	},
+	{
+		name: "stale worker incarnation accepted", invariant: "SP2 (verified before promoted)",
+		file: "internal/shadow/worker.go",
+		old:  "if incarnation != now {",
+		new:  "if false && incarnation != now {",
+		pkg:  "./internal/server", run: "^TestShadowVerifierForgeries$",
+	},
+	{
+		name: "attestation signed by another key accepted", invariant: "SP2 (verified before promoted)",
+		file: "internal/shadow/worker.go",
+		old:  "if thumbprint != key {",
+		new:  "if false && thumbprint != key {",
+		pkg:  "./internal/server", run: "^TestShadowVerifierForgeries$",
+	},
+	{
+		name: "replayed worker attestation accepted", invariant: "SP2 (verified before promoted)",
+		file: "internal/shadow/worker.go",
+		old:  "a.OrderDigest != o.digest() ||",
+		new:  "false ||",
+		pkg:  "./internal/server", run: "^TestShadowVerifierForgeries$",
+	},
+	{
+		name: "candidate judged without its replay report", invariant: "SP2 (verified before promoted)",
+		file: "internal/shadow/worker.go",
+		old:  "\t\tjudge(att.Replay, r, w)",
+		new:  "\t\tr.Replay, w.ReplayDigest = att.Replay, att.Replay.Digest",
+		pkg:  "./internal/server", run: "^TestShadowExternalVerifier$",
+	},
+	{
+		name: "exit code of the worker ignored", invariant: "SP2 (verified before promoted)",
+		file: "internal/shadow/worker.go",
+		old:  "if att.ExitCode != nil && *att.ExitCode != 0 {",
+		new:  "if false && *att.ExitCode != 0 {",
+		pkg:  "./internal/server", run: "^TestShadowVerifierForgeries$",
+	},
+	{
+		name: "worker's other failures ignored", invariant: "SP2 (verified before promoted)",
+		file: "internal/shadow/worker.go",
+		old:  "\tfor _, f := range att.Failures {\n",
+		new:  "\tfor _, f := range att.Failures[:0] {\n",
+		pkg:  "./internal/server", run: "^TestShadowVerifierSandboxAndCopy$",
+	},
+	{
+		name: "promotion on the word of a worker enrolled again", invariant: "SP1 (steward authority)",
+		file: "internal/shadow/promote.go",
+		old:  "if w.Worker != nil {",
+		new:  "if false && w.Worker != nil {",
+		pkg:  "./internal/server", run: "^TestShadowVerifierForgeries$",
+	},
+	{
+		name: "database copy sent to a revoked worker", invariant: "SP5 (isolation)",
+		file: "internal/shadow/worker.go",
+		old:  "if _, _, err := m.Worker(o.WorkerID); err != nil {",
+		new:  "if _, _, err := m.Worker(o.WorkerID); false && err != nil {",
+		pkg:  "./internal/server", run: "^TestShadowVerifierForgeries$",
+	},
+	{
+		name: "worker runs orders that nobody signed", invariant: "SP5 (isolation)",
+		file: "internal/shadow/worker.go",
+		old:  "if !checkSignature(k.Authority, o.digest(), o.Signature) {",
+		new:  "if false && !checkSignature(k.Authority, o.digest(), o.Signature) {",
+		pkg:  "./internal/server", run: "^TestShadowVerifierForgeries$",
+	},
+	{
+		name: "worker carries out an order twice", invariant: "SP5 (isolation)",
+		file: "internal/shadow/worker.go",
+		old:  "_, seen := k.nonces[o.Nonce]; seen {",
+		new:  "_, seen := k.nonces[o.Nonce]; false && seen {",
+		pkg:  "./internal/server", run: "^TestShadowExternalVerifier$",
+	},
+	{
+		name: "worker runs files that the server did not sign", invariant: "SP5 (isolation)",
+		file: "internal/shadow/worker.go",
+		old:  "n != want.Size || hex.EncodeToString(h.Sum(nil)) != want.SHA256",
+		new:  "n != want.Size",
+		pkg:  "./internal/server", run: "^TestShadowVerifierForgeries$",
+	},
+	{
+		name: "worker leaves out the sandbox", invariant: "SP5 (isolation)",
+		file: "internal/shadow/worker.go",
+		old:  "return append(slices.Clone(k.Sandbox), command...)",
+		new:  "return slices.Clone(command)",
+		pkg:  "./internal/server", run: "^TestShadowVerifierSandboxAndCopy$",
+	},
+	{
+		name: "worker starts next to the server's signing key", invariant: "SP5 (isolation)",
+		file: "cmd/seigo/verifier_cmd.go",
+		old:  "proof.PrivateKeyFilename)); err == nil {",
+		new:  "proof.PrivateKeyFilename)); false && err == nil {",
+		pkg:  "./cmd/seigo", run: "^TestVerifierCommands$",
+	},
+	{
+		name: "replay against code that has moved since", invariant: "SP2 (verified before promoted)",
+		file: "internal/shadow/promote.go",
+		old:  "if now != w.BaseSHA {",
+		new:  "if false && now != w.BaseSHA {",
+		pkg:  "./internal/server", run: "^TestShadowDatabaseReplayPinsTheCode$",
+	},
+	{
+		name: "replay digest does not cover the code", invariant: "SP2 (verified before promoted)",
+		file: "internal/shadow/verify.go",
+		old:  "if w.CombinedTree, err = reconcile.ResolveTree(ctx, app.Repository, w.BaseSHA); err != nil {",
+		new:  "if _, err = reconcile.ResolveTree(ctx, app.Repository, w.BaseSHA); err != nil {",
+		pkg:  "./internal/server", run: "^TestShadowDatabaseReplayPinsTheCode$",
+	},
+	{
+		name: "candidate names a server elsewhere as its own", invariant: "SP5 (isolation)",
+		file: "internal/shadow/replay.go",
+		old:  "!a.Addr().IsLoopback() ||",
+		new:  "",
+		pkg:  "./internal/shadow", run: "^TestReportedAddr$",
+	},
+	{
+		name: "replay answered by somebody else", invariant: "SP2 (verified before promoted)",
+		file: "internal/shadow/replay.go",
+		old:  "\tcase <-served.Exited: // whoever",
+		new:  "\tcase <-chan struct{}(nil): // whoever",
+		pkg:  "./internal/shadow", run: "^TestReplayAnsweredBySomebodyElse$",
+	},
+	{
+		name: "API rule evaded by the letter case of the path", invariant: "SP2 (verified before promoted)",
+		file: "internal/shadow/disengage.go",
+		old:  "c += 'a' - 'A'",
+		new:  "c += 0",
+		pkg:  "./internal/shadow", run: "^TestAPIRuleMatch$",
+	},
+	{
+		name: "API rule evaded by a matrix parameter", invariant: "SP2 (verified before promoted)",
+		file: "internal/shadow/disengage.go",
+		old:  "parts[i], _, _ = strings.Cut(part, \";\")",
+		new:  "parts[i] = part",
+		pkg:  "./internal/shadow", run: "^TestAPIRuleMatch$",
+	},
+	{
+		name: "API rule ignores the query", invariant: "SP2 (verified before promoted)",
+		file: "internal/shadow/disengage.go",
+		old:  "given = append(given, queryParam(pred.Field, v))",
+		new:  "_ = v",
+		pkg:  "./internal/shadow", run: "^TestAPIRuleMatch$",
+	},
+	{
+		name: "traffic queue without a limit", invariant: "SP5 (isolation)",
+		file: "internal/server/shadow_guards.go",
+		old:  "q.closed || len(q.items) >= maxQueuedCaptures ||",
+		new:  "q.closed ||",
+		pkg:  "./internal/server", run: "^TestShadowCaptureNeverDelaysARead$",
+	},
+	{
+		name: "status emitter lets a name end the sequence", invariant: "OSC (advisory output)",
+		file: "cmd/seigo/osc7501.go",
+		old:  "if c >= 'a' && c <= 'z' ||",
+		new:  "if true || c >= 'a' && c <= 'z' ||",
+		pkg:  "./cmd/seigo", run: "^TestOSCReports$",
+	},
+	{
 		name: "shadow SQL may end the transaction", invariant: "SP3 (production unchanged on refusal)",
 		file: "internal/shadow/sqltext.go",
 		old:  "\treturn fmt.Errorf(\"%w: only INSERT",
@@ -1369,12 +1579,14 @@ func repoRoot(t *testing.T) string {
 func goTest(t *testing.T, root, pkg, run, overlay string) (bool, string) {
 	t.Helper()
 	args := []string{"test", "-count=1", "-v", "-run", run}
-	if overlay != "" {
-		args = append(args, "-overlay", overlay)
-	}
 	args = append(args, pkg)
 	cmd := exec.Command("go", args...)
 	cmd.Dir = root
+	if overlay != "" {
+		// By environment, so that binaries which a test builds and starts are
+		// mutated too.
+		cmd.Env = append(os.Environ(), "GOFLAGS=-overlay="+overlay)
+	}
 	var out bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &out
 	err := cmd.Run()

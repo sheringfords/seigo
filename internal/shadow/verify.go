@@ -45,7 +45,9 @@ func (m *Manager) verify(ctx context.Context, c Caller, id string, replayOnly bo
 	if replayOnly && (app.Replay == nil || !replayApplies(s)) {
 		return nil, errNoReplay
 	}
-	if len(app.VerifyCommand) > 0 || app.Replay != nil && replayApplies(s) {
+	// With an external verifier nothing of the candidate runs here, whatever
+	// the server allows, so the author may ask for it too.
+	if app.VerifierURL == "" && (len(app.VerifyCommand) > 0 || app.Replay != nil && replayApplies(s)) {
 		// The command can run the author's code as the server's OS user.
 		if !m.AllowLocalVerify {
 			return nil, ErrLocalVerify
@@ -61,6 +63,9 @@ func (m *Manager) verify(ctx context.Context, c Caller, id string, replayOnly bo
 	limit += createTimeout // for restoring the database copy
 	if app.Replay != nil {
 		limit += replayTimeout
+	}
+	if app.VerifierURL != "" {
+		limit += createTimeout // for the transfer, and a worker that is busy
 	}
 	name := "verify"
 	if replayOnly {
@@ -167,6 +172,17 @@ func (m *Manager) runVerification(ctx context.Context, app config.ShadowApp, s *
 			}
 		}
 	}
+	if !s.Surfaces.Code && replayApplies(s) && app.Replay != nil && app.Repository != "" {
+		// The replay runs the changes under the target's current code, so that
+		// code is a part of the candidate.
+		if w.BaseSHA, err = reconcile.ResolveCommit(ctx, app.Repository, app.TargetRef); err != nil {
+			return nil, nil, nil, err
+		}
+		if w.CombinedTree, err = reconcile.ResolveTree(ctx, app.Repository, w.BaseSHA); err != nil {
+			return nil, nil, nil, err
+		}
+		w.Repository, w.TargetRef, r.BaseSHA = app.Repository, app.TargetRef, w.BaseSHA
+	}
 	if !s.Surfaces.Code && len(changes) == 0 && len(s.Intents) == 0 {
 		r.fail("nothing to promote: no database change and no API call was recorded")
 	}
@@ -202,19 +218,31 @@ func (m *Manager) runVerification(ctx context.Context, app config.ShadowApp, s *
 	if len(r.Failures) > 0 { // do not run candidate code for a rejected change
 		return r, nil, changes, nil
 	}
-	if !replayOnly {
-		if err := m.runCommand(ctx, app, s, env, r, w); err != nil {
+	job, err := m.replayJob(ctx, app, s, rules, changes, r, w)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if app.VerifierURL != "" {
+		if err := m.runOnWorker(ctx, app, s, job, !replayOnly, changes, copyDB, r, w); err != nil {
 			return nil, nil, nil, err
 		}
-		if s.Surfaces.Database && len(app.VerifyCommand) > 0 {
-			if err := checkUntouched(ctx, copyDB, r, w); err != nil {
+	} else {
+		if !replayOnly {
+			if err := m.runCommand(ctx, app, s, env, r, w); err != nil {
+				return nil, nil, nil, err
+			}
+			if s.Surfaces.Database && len(app.VerifyCommand) > 0 {
+				if err := checkUntouched(ctx, copyDB, r, w.ShadowDBDigest); err != nil {
+					return nil, nil, nil, err
+				}
+			}
+		}
+		// Last, because the candidate may write to the database copy.
+		if job != nil {
+			if err := job.local(ctx, app, env, r, w); err != nil {
 				return nil, nil, nil, err
 			}
 		}
-	}
-	// Last, because the candidate may write to the database copy.
-	if err := m.replay(ctx, app, s, rules, changes, env, r, w); err != nil {
-		return nil, nil, nil, err
 	}
 	if len(r.Failures) > 0 {
 		return r, nil, changes, nil
@@ -320,7 +348,7 @@ func applyToShadow(ctx context.Context, cfg *config.ShadowDatabase, access dbAcc
 
 // checkUntouched fails verification when the command changed the database copy:
 // it then tested something that the recorded changes alone do not produce.
-func checkUntouched(ctx context.Context, access dbAccess, r *Report, w *Witness) error {
+func checkUntouched(ctx context.Context, access dbAccess, r *Report, want string) error {
 	const unreadable = "the database copy cannot be read after the verification command"
 	conn, err := access.open(ctx)
 	if err != nil {
@@ -338,7 +366,7 @@ func checkUntouched(ctx context.Context, access dbAccess, r *Report, w *Witness)
 	}
 	if err != nil {
 		r.fail(unreadable)
-	} else if after.digest() != w.ShadowDBDigest {
+	} else if after.digest() != want {
 		r.fail("the verification command changed the database copy; it must only read it, or roll back")
 	}
 	return nil

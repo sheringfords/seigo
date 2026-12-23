@@ -38,11 +38,41 @@
   disengage|rule|rules|retire-rule`.
 - Migration v10 adds `shadow_traffic`, `shadow_disengagements` and
   `shadow_rules` on SQLite and PostgreSQL.
-- 93 mutants cover the verification, promotion, steward, replay and rule checks
-  (186 overlay mutants in total).
+- **External verifier.** `verifier_url` and `verifier_worker_id` on a shadow app
+  send its commands and replays to `seigo verifier serve` on another machine,
+  which holds no key or credential of the server. It returns a signed
+  attestation bound to its enrollment, the session, the candidate and the
+  command. The server signs a witness only if all of that is current, and checks
+  the enrollment again at promotion. With a verifier, the server never runs the
+  candidate itself, and the author may start `verify`. New: `seigo verifier
+  keygen|serve|enroll|revoke`.
+- **Remote profile.** `seigo doctor --remote` asks a running server
+  (`GET /v1/remote-profile`, operators only) whether it is set up for agents that
+  nobody watches. See `docs/remote-worker-profile.md`.
+- **Risk classifier hook.** `risk_classifier_url` (off by default, loopback only)
+  asks a local service about each call that the policy did not deny, in the
+  server, the stdio proxy and `seigo run`. It can only make a decision stricter.
+  No usable answer means approval, or a denial with
+  `risk_classifier_fail_mode: deny`.
+- `seigo watch --osc7501` reports the state of runs to the terminal (OSC 7501).
+- `examples/computer-use-mcp/`: a computer-use MCP server behind Seigo.
+- `BenchmarkDeterministicGate`, with results in the README.
+- 123 mutants cover the verification, promotion, steward, replay, rule,
+  verifier and classifier checks (216 overlay mutants in total).
 
 ### Changed
 
+- A session without code whose app has a replay is verified against the commit
+  that `target_ref` names. The witness records it, and promotion answers
+  `409 base_moved` if the branch has moved.
+- `serve_command` gets `SEIGO_SHADOW_ADDR=127.0.0.1:0` and should write the
+  address it got to `SEIGO_SHADOW_ADDR_FILE`. Seigo no longer picks a port that
+  another process could take first. A program that does not write the file is
+  found with `lsof`; one that cannot use port 0 no longer works.
+- Traffic is recorded in the background, through a bounded queue, and the
+  server empties it on shutdown.
+- API rules compare paths without regard to ASCII case, percent-encoding and
+  `;matrix` parameters, and read predicates from the query as well as the body.
 - HTTP-MCP `tools/call` without a tool name is refused with 400.
 - `reconcile.Promote` compares declared scopes with the change that lands (base
   to merged tree) instead of base to candidate branch. A candidate that is

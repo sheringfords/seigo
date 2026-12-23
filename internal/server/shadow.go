@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/engine"
@@ -58,6 +59,12 @@ func (s *Server) newShadowManager() *shadow.Manager {
 		Enrollment:       s.currentEnrollment,
 		TargetURL:        func(t string) string { return s.cfg.Targets[t].BaseURL },
 		AllowLocalVerify: s.allowShadowVerify,
+		Worker:           s.shadowWorker,
+		Settle: func(ctx context.Context) {
+			ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			defer cancel()
+			s.shadowCaptures.settle(ctx)
+		},
 	})
 }
 
@@ -78,6 +85,29 @@ func (s *Server) currentEnrollment(principal string) (string, error) {
 		return "", errors.New("the workload enrollment of " + principal + " is revoked")
 	}
 	return fmt.Sprintf("%d:%s", e.Incarnation, e.JKT), nil
+}
+
+// shadowWorker returns the enrollment that an external verifier has now.
+func (s *Server) shadowWorker(id string) (uint64, string, error) {
+	if err := s.shadow.Admit(id); err != nil {
+		return 0, "", err
+	}
+	s2, ok := s.store.(store.Stage2Store)
+	if !ok {
+		return 0, "", errors.New("this store holds no enrollments")
+	}
+	e, exists, err := s2.GetWorkloadEnrollment(context.Background(), id)
+	switch {
+	case err != nil:
+		return 0, "", errors.New("the enrollment of worker " + id + " cannot be checked")
+	case !exists:
+		return 0, "", errors.New("worker " + id + " is not enrolled (seigo verifier enroll)")
+	case e.Revoked:
+		return 0, "", errors.New("the enrollment of worker " + id + " is revoked")
+	case e.AuthorityIncarnation < s.identity.AuthorityIncarnation:
+		return 0, "", errors.New("worker " + id + " was enrolled by an earlier incarnation of this server; enroll it again")
+	}
+	return e.Incarnation, e.JKT, nil
 }
 
 func denyByPolicy(t config.TargetConfig, params map[string]any) error {
@@ -151,6 +181,7 @@ func (s *Server) writeShadow(w http.ResponseWriter, status int, sess *shadow.Ses
 		code   string
 	}{
 		{shadow.ErrNotFound, 404, "not_found"},
+		{shadow.ErrVerifier, 502, "verifier_failed"},
 		{shadow.ErrStewardOnly, 403, "steward_required"},
 		{shadow.ErrStewardRole, 403, "steward_required"},
 		{shadow.ErrLocalVerify, 403, "local_verify_disabled"},

@@ -1,0 +1,260 @@
+package main
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/tls"
+	"encoding/base64"
+	"errors"
+	"flag"
+	"fmt"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/sheringfords/seigo/internal/config"
+	"github.com/sheringfords/seigo/internal/lease"
+	"github.com/sheringfords/seigo/internal/proof"
+	"github.com/sheringfords/seigo/internal/shadow"
+	"github.com/sheringfords/seigo/internal/store"
+)
+
+const verifierUsage = `usage:
+On the worker, which holds no key or credential of the Seigo server:
+  seigo verifier keygen --key-file <file>
+  seigo verifier serve --worker-id <id> --incarnation <n> --key-file <file> --authority-key <signing.pub>
+                       (--sandbox "<command prefix>" | --allow-unsandboxed)
+                       [--listen 127.0.0.1:7800] [--tls-cert <pem> --tls-key <pem>] [--work-dir <dir>]
+                       [--postgres-dsn-env <name>] [--pg-bin-dir <dir>] [--max-file-mb 4096]
+
+On the Seigo server's host:
+  seigo verifier enroll --worker-id <id> --public-key <base64> [--replaces <current incarnation>] [--state <dir>] [--dsn <dsn>]
+  seigo verifier revoke --worker-id <id> [--state <dir>] [--dsn <dsn>]`
+
+func cmdVerifier(args []string) int {
+	if len(args) == 0 {
+		fmt.Fprintln(os.Stderr, verifierUsage)
+		return 2
+	}
+	fs := flag.NewFlagSet("verifier "+args[0], flag.ContinueOnError)
+	id := fs.String("worker-id", "", "the worker's ID, as in verifier_worker_id")
+	keyFile := fs.String("key-file", "", "the worker's own Ed25519 key")
+	incarnation := fs.Uint64("incarnation", 0, "the incarnation that enroll printed")
+	authority := fs.String("authority-key", "", "the Seigo server's signing.pub: the worker takes orders from nobody else")
+	listen := fs.String("listen", "127.0.0.1:7800", "listen address")
+	tlsCert := fs.String("tls-cert", "", "certificate PEM, required unless --listen is a loopback address")
+	tlsKey := fs.String("tls-key", "", "private key PEM of the certificate")
+	workDir := fs.String("work-dir", "", "directory for temporary files")
+	sandbox := fs.String("sandbox", "", "words put before every candidate command, for example: setpriv --reuid=1001 --regid=1001 --clear-groups --no-new-privs")
+	unsandboxed := fs.Bool("allow-unsandboxed", false, "run candidates as this worker's own user, who can read the worker's key")
+	dsnEnv := fs.String("postgres-dsn-env", "", "variable that holds the DSN of this worker's own throwaway PostgreSQL")
+	pgBin := fs.String("pg-bin-dir", "", "directory of pg_restore")
+	maxMB := fs.Int64("max-file-mb", 4096, "largest tree or database copy to accept")
+	pub := fs.String("public-key", "", "the key that keygen printed")
+	replaces := fs.Uint64("replaces", 0, "the incarnation that this enrollment replaces (0: none)")
+	stateFlag := fs.String("state", "", "shared state directory")
+	dsn := fs.String("dsn", "", "PostgreSQL DSN (or set SEIGO_DSN)")
+	if err := fs.Parse(args[1:]); err != nil {
+		return 2
+	}
+	fail := func(code int, err error) int {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return code
+	}
+	switch {
+	case fs.NArg() > 0:
+	case args[0] == "keygen" && *keyFile != "":
+		key, err := newWorkerKey(*keyFile)
+		if err != nil {
+			return fail(1, err)
+		}
+		fmt.Println(base64.StdEncoding.EncodeToString(key.Public().(ed25519.PublicKey)))
+		return 0
+	case (args[0] == "enroll" && *pub != "" || args[0] == "revoke") && *id != "":
+		return enrollWorker(args[0], *id, *pub, *replaces, *stateFlag, *dsn)
+	case args[0] == "serve" && *id != "" && *keyFile != "" && *authority != "" && *incarnation > 0:
+		if (*sandbox == "") == !*unsandboxed {
+			return fail(2, errors.New("say how candidates run: --sandbox \"<command prefix>\", or --allow-unsandboxed"))
+		}
+		if (*tlsCert == "") != (*tlsKey == "") {
+			return fail(2, errors.New("--tls-cert and --tls-key belong together"))
+		}
+		host, _, err := net.SplitHostPort(*listen)
+		if err != nil || *tlsCert == "" && !config.LoopbackHost(host) {
+			return fail(2, errors.New("--listen needs a loopback IP address, or --tls-cert and --tls-key: orders carry a copy of the database"))
+		}
+		if err := checkWorkerHost(*stateFlag); err != nil {
+			return fail(2, err)
+		}
+		key, err := readWorkerKey(*keyFile)
+		if err != nil {
+			return fail(1, err)
+		}
+		pem, err := os.ReadFile(*authority)
+		if err != nil {
+			return fail(1, err)
+		}
+		trusted, err := proof.ParsePublicKeyPEM(string(pem))
+		if err != nil {
+			return fail(1, errors.New("--authority-key is not an Ed25519 public key"))
+		}
+		w := &shadow.Worker{ID: *id, Incarnation: *incarnation, Key: key, Authority: trusted, Dir: *workDir,
+			Sandbox: strings.Fields(*sandbox), MaxFile: *maxMB << 20}
+		if *dsnEnv != "" {
+			w.Postgres = &config.ShadowDatabase{Driver: "postgres", DSNEnv: *dsnEnv, PGBinDir: *pgBin}
+		}
+		if *unsandboxed {
+			fmt.Fprint(os.Stderr, unsandboxedWarning)
+		}
+		return serveWorker(w, *listen, *tlsCert, *tlsKey)
+	}
+	fmt.Fprintln(os.Stderr, verifierUsage)
+	return 2
+}
+
+const unsandboxedWarning = `
+!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
+WARNING: --allow-unsandboxed is ON. Candidate code runs as this worker's own
+user. It can read the worker's key and could then sign that it passed. Use
+--sandbox with another user for code that you would not trust with that.
+!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
+`
+
+// checkWorkerHost refuses to run where a Seigo server's secrets are.
+func checkWorkerHost(stateFlag string) error {
+	for _, name := range []string{"SEIGO_DSN", "SEIGO_TOKEN", "SEIGO_AGENT_TOKEN", "SEIGO_OPERATOR_TOKEN", "SEIGO_NOTIFY_SECRET", "SEIGO_NOTIFY_INBOUND_SECRET"} {
+		if os.Getenv(name) != "" {
+			return fmt.Errorf("%s is set: a verifier must not hold credentials of the Seigo server", name)
+		}
+	}
+	dir := config.ResolveStateDir(workDir(), resolveStateFlag(stateFlag)).Dir
+	if _, err := os.Stat(filepath.Join(dir, proof.PrivateKeyFilename)); err == nil {
+		return fmt.Errorf("%s holds a Seigo signing key: a verifier must run where there is none", dir)
+	}
+	return nil
+}
+
+func newWorkerKey(file string) (ed25519.PrivateKey, error) {
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(file, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	_, err = f.WriteString(base64.StdEncoding.EncodeToString(key.Seed()) + "\n")
+	return key, errors.Join(err, f.Close())
+}
+
+func readWorkerKey(file string) (ed25519.PrivateKey, error) {
+	info, err := os.Stat(file)
+	if err != nil {
+		return nil, err
+	}
+	if info.Mode().Perm()&0o077 != 0 {
+		return nil, fmt.Errorf("%s can be read by others (mode %04o, want 0600)", file, info.Mode().Perm())
+	}
+	raw, err := os.ReadFile(file)
+	if err != nil {
+		return nil, err
+	}
+	seed, err := base64.StdEncoding.DecodeString(strings.TrimSpace(string(raw)))
+	if err != nil || len(seed) != ed25519.SeedSize {
+		return nil, fmt.Errorf("%s is not a key made by seigo verifier keygen", file)
+	}
+	return ed25519.NewKeyFromSeed(seed), nil
+}
+
+// enrollWorker writes to the server's store. Whoever may do that is the
+// server's operator.
+func enrollWorker(verb, id, pub string, replaces uint64, stateFlag, dsn string) int {
+	fail := func(code int, err error) int {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return code
+	}
+	key, err := base64.StdEncoding.DecodeString(pub)
+	if verb == "enroll" && (err != nil || len(key) != ed25519.PublicKeySize) {
+		return fail(2, errors.New("--public-key must be what seigo verifier keygen printed"))
+	}
+	res := config.ResolveStateDir(workDir(), resolveStateFlag(stateFlag))
+	server, _, err := proof.LoadOrCreateIdentity(res.Dir)
+	if err != nil {
+		return fail(1, err)
+	}
+	ctx := context.Background()
+	be, _, err := store.OpenBackend(ctx, res.Dir, resolveDSNFlag(dsn))
+	if err != nil {
+		return fail(1, err)
+	}
+	defer func() { _ = be.Close() }()
+	st, ok := be.(store.Stage2Store)
+	if !ok {
+		return fail(1, errors.New("this store holds no enrollments"))
+	}
+	now := time.Now().UTC().Format("2006-01-02T15:04:05.000000Z")
+	if verb == "revoke" {
+		if _, exists, err := st.GetWorkloadEnrollment(ctx, id); err != nil || !exists {
+			return fail(1, errors.Join(fmt.Errorf("worker %s is not enrolled", id), err))
+		}
+		if err := st.RevokeWorkload(ctx, id, now); err != nil {
+			return fail(1, err)
+		}
+		fmt.Printf("revoked %s\n", id)
+		return 0
+	}
+	row, err := st.UpsertWorkloadEnrollment(ctx, store.WorkloadEnrollmentRow{WorkloadID: id, Profile: lease.ProfileSoftwareDPoP,
+		JKT: lease.KeyThumbprint(key), AuthorityIncarnation: max(1, server.AuthorityIncarnation), UpdatedAt: now}, replaces)
+	if errors.Is(err, store.ErrIncarnationConflict) {
+		cur, _, _ := st.GetWorkloadEnrollment(ctx, id)
+		if cur != nil {
+			err = fmt.Errorf("worker %s is enrolled with incarnation %d; pass --replaces %d to end that one", id, cur.Incarnation, cur.Incarnation)
+		} else {
+			err = fmt.Errorf("worker %s is not enrolled yet; leave --replaces out", id)
+		}
+	}
+	if err != nil {
+		return fail(1, err)
+	}
+	fmt.Printf("enrolled %s: start it with --incarnation %d\n", id, row.Incarnation)
+	return 0
+}
+
+func serveWorker(w *shadow.Worker, listen, cert, key string) int {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	l, err := net.Listen("tcp", listen)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
+	// Ending ctx also ends the candidate that is running.
+	srv := &http.Server{Handler: w, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: time.Minute, MaxHeaderBytes: 64 << 10,
+		BaseContext: func(net.Listener) context.Context { return ctx }, TLSConfig: &tls.Config{MinVersion: tls.VersionTLS12}}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		<-ctx.Done()
+		shut, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shut)
+	}()
+	fmt.Fprintf(os.Stderr, "Seigo verifier %s (incarnation %d) listening on %s\n", w.ID, w.Incarnation, l.Addr())
+	if cert != "" {
+		err = srv.ServeTLS(l, cert, key)
+	} else {
+		err = srv.Serve(l)
+	}
+	if !errors.Is(err, http.ErrServerClosed) {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
+	<-done
+	return 0
+}

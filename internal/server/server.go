@@ -14,7 +14,6 @@ import (
 	"os"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/sheringfords/seigo/internal/airlock"
@@ -144,9 +143,9 @@ type Server struct {
 	newRunIDFn        func() string
 	mux               *http.ServeMux
 
-	shadow              *shadow.Manager
-	shadowCaptureFailed sync.Once
-	warnings            io.Writer
+	shadow         *shadow.Manager
+	shadowCaptures *captureQueue
+	warnings       io.Writer
 
 	// testHookBeforeExecGuards is nil outside tests.
 	testHookBeforeExecGuards func(store.RunRecord)
@@ -262,6 +261,7 @@ func New(opts Options) *Server {
 	if s.warnings = opts.Warnings; s.warnings == nil {
 		s.warnings = os.Stderr
 	}
+	s.shadowCaptures = &captureQueue{warnings: s.warnings}
 	s.allowShell = opts.AllowShellActions
 	if s.allowShell {
 		fmt.Fprint(s.warnings, ShellActionsWarning)
@@ -324,6 +324,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
 	s.mux.HandleFunc("GET /v1/health", s.handleHealth)
+	s.mux.HandleFunc("GET /v1/remote-profile", s.handleRemoteProfile)
 	s.mux.HandleFunc("GET /v1/runs", s.handleListRuns)
 	s.mux.HandleFunc("GET /v1/runs/{id}", s.handleGetRun)
 	s.mux.HandleFunc("POST /v1/runs/{id}/approve", s.handleApproveRun)
@@ -1194,7 +1195,7 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	polRes, err := s.evaluateTargetPolicy(r.Context(), policyScope, target, effect, params)
+	polRes, err := s.evaluateTargetPolicy(r.Context(), policyScope, target, effect, restOperation(r.Method, cleanPath, canonQuery), params)
 	if err != nil {
 		if fErr := s.failPolicyRun(r.Context(), run, err.Error()); fErr != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": fmt.Sprintf("persist policy failure: %v", fErr)})
@@ -1518,7 +1519,7 @@ func (s *Server) handleExistingRESTRun(
 				return
 			}
 		}
-		polRes, polErr := s.evaluateTargetPolicy(r.Context(), policyScope, target, retryEffect, retryParams)
+		polRes, polErr := s.evaluateTargetPolicy(r.Context(), policyScope, target, retryEffect, retryOperation(existing.Inputs), retryParams)
 		if polErr != nil {
 			if errors.Is(polErr, policy.ErrCircuitBreakerOpen) {
 				writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "circuit_breaker_open", "detail": polRes.Reason, "run_id": existing.ID})
@@ -2436,7 +2437,7 @@ func (s *Server) handleHTTPMCPProxy(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	polRes, err := s.evaluateTargetPolicy(r.Context(), policyScope, target, effect, argParams)
+	polRes, err := s.evaluateTargetPolicy(r.Context(), policyScope, target, effect, params.Name, argParams)
 	if err != nil {
 		if fErr := s.failPolicyRun(r.Context(), run, err.Error()); fErr != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": fmt.Sprintf("persist policy failure: %v", fErr)})

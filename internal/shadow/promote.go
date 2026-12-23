@@ -197,6 +197,9 @@ func (p *promotion) run(ctx context.Context) error {
 		}
 	}
 	if hasDB && !dbDone {
+		if err := p.checkBase(ctx); err != nil { // the statements may have taken long
+			return stop(err)
+		}
 		if err := p.record(ctx, func(cur *Session) { cur.Committing, cur.Commit = true, s.Commit }); err != nil {
 			return stop(err)
 		}
@@ -313,8 +316,30 @@ func (p *promotion) checkCurrent(ctx context.Context) error {
 			return fmt.Errorf("API call %d: %w", in.Seq, err)
 		}
 	}
+	if w.Worker != nil { // revoked or enrolled again: its word no longer counts
+		if err := p.m.checkWorker(w.Worker.ID, w.Worker.Incarnation, w.Worker.Thumbprint); err != nil {
+			return fmt.Errorf("%w: %w", ErrWitness, err)
+		}
+	}
 	if p.s.Surfaces.Code {
 		return p.m.fence(ctx, p.s)
+	}
+	return p.checkBase(ctx)
+}
+
+// checkBase refuses a session without code that was replayed against code the
+// target branch no longer holds. With code, moving the ref checks its base.
+func (p *promotion) checkBase(ctx context.Context) error {
+	w := p.s.Witness
+	if p.s.Surfaces.Code || w.BaseSHA == "" {
+		return nil
+	}
+	now, err := reconcile.ResolveCommit(ctx, p.app.Repository, w.TargetRef)
+	if err != nil {
+		return err
+	}
+	if now != w.BaseSHA {
+		return fmt.Errorf("%w: %s moved since the replay; verify again", reconcile.ErrBaseDrift, w.TargetRef)
 	}
 	return nil
 }

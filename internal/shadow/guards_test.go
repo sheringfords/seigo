@@ -2,6 +2,8 @@ package shadow
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -71,6 +73,57 @@ func TestAPIRuleMatch(t *testing.T) {
 	if !below.match(Intent{Target: "pay", Method: "POST", Path: "/v1/x/y"}) || below.match(Intent{Target: "pay", Method: "POST", Path: "/v10"}) ||
 		below.match(Intent{Target: "mail", Method: "POST", Path: "/v1/x"}) || below.match(Intent{Target: "pay", Method: "PUT", Path: "/v1/x"}) {
 		t.Error("wildcard rule")
+	}
+	// Spellings that servers treat alike.
+	for path, hit := range map[string]bool{"/V1/Refunds": true, "/v1;a=b/refunds;v=1": true, "/v1/refunds%3bx": true, "/v1/%52EFUNDS/": true, "/v1/refundsx": false, "/v1;/refunds/7": false} {
+		r := APIRule{Target: "pay", Method: "POST", Path: "/v1/refunds"}
+		if got := r.match(Intent{Target: "pay", Method: "POST", Path: path}); got != hit {
+			t.Errorf("%s: %v", path, got)
+		}
+	}
+	// The query counts like the body, and neither can hide the other.
+	where := APIRule{Target: "pay", Method: "POST", Path: "/v1/refunds", Where: []string{"amount > 100", "card.type == gift"}}
+	for _, c := range []struct {
+		query, body string
+		hit         bool
+	}{
+		{"amount=200&card.type=gift", "", true},
+		{"amount=200&card[type]=gift", "", true},
+		{"Amount=200", `{"card":{"type":"gift"}}`, true},
+		{"amount=50&card.type=gift", "", false},
+		{"amount=50&amount=200&card.type=gift", "", true},
+		{"amount=50&amount[]=200&card.type=gift", "", true},
+		{"amount=50", `{"amount":200,"card":{"type":"gift"}}`, true},
+		{"amount=200", `{"amount":50,"card":{"type":"gift"}}`, true},
+		{"amount=50", `{"amount":"many","card":{"type":"gift"}}`, true}, // undecidable in the body
+		{"amount=50", `{"Amount":200,"card":{"type":"gift"}}`, true},    // some servers read this one
+		{"amount=50", `{"amount":60,"card":{"type":"gift"}}`, false},
+		{"amount=200&card.type=debit", "", false},
+		{"amount=%zz", "", true},
+		{"", "", true}, // nothing is known
+	} {
+		if got := where.match(Intent{Target: "pay", Method: "POST", Path: "/v1/refunds", Query: c.query, Body: c.body}); got != c.hit {
+			t.Errorf("?%s %s: %v", c.query, c.body, got)
+		}
+	}
+}
+
+func TestReportedAddr(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "addr")
+	for text, want := range map[string]string{"127.0.0.1:4000\n": "127.0.0.1:4000", "[::1]:4000\nx": "[::1]:4000", "127.0.0.1:4000": "", // not finished
+		"192.0.2.1:80\n": "", "127.0.0.1:0\n": "", "example.com:80\n": "", "\n": ""} {
+		if err := os.WriteFile(file, []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got := reportedAddr(file); got != want {
+			t.Errorf("%q: %q", text, got)
+		}
+	}
+	for out, want := range map[string]string{"p1\nf3\nn127.0.0.1:4000\n": "127.0.0.1:4000", "p1\nn*:4000\np2\nn*:4000\n": "127.0.0.1:4000",
+		"n127.0.0.1:4000\nn127.0.0.1:4001\n": "", "n192.0.2.1:80\n": "", "": ""} {
+		if got := lsofPort(out); got != want {
+			t.Errorf("%q: %q", out, got)
+		}
 	}
 }
 

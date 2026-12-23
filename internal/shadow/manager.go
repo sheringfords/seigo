@@ -69,6 +69,11 @@ type Options struct {
 	Enrollment func(principal string) (string, error)
 	// TargetURL returns the base URL that an API target leads to.
 	TargetURL func(target string) string
+	// Settle waits a moment for reads that are answered but not yet recorded.
+	Settle func(context.Context)
+	// Worker returns the current enrollment of an external verifier, and an
+	// error when it has none, or it was revoked or quarantined.
+	Worker func(id string) (incarnation uint64, thumbprint string, err error)
 	// AllowLocalVerify permits the unsandboxed verification command.
 	AllowLocalVerify bool
 }

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -173,6 +174,34 @@ func TestShadowProductionPostgres(t *testing.T) {
 	}
 	id, _ = w.create("support")
 	w.want(w.act("agent", id, "discard"), 200, shadow.StateDiscarded)
+
+	// The same app with an external verifier, which restores the copy on a
+	// server of its own. Here that is a role that cannot open production.
+	exec(root, "DROP DATABASE IF EXISTS verifier_home", "DROP ROLE IF EXISTS verifier_owner",
+		"CREATE ROLE verifier_owner LOGIN CREATEDB CREATEROLE PASSWORD 'worker-password'", "CREATE DATABASE verifier_home OWNER verifier_owner", "REVOKE CONNECT ON DATABASE verifier_home FROM PUBLIC")
+	defer exec(root, "DROP DATABASE IF EXISTS verifier_home", "DROP ROLE IF EXISTS verifier_owner")
+	u.User, u.Path = url.UserPassword("verifier_owner", "worker-password"), "/verifier_home"
+	h := w.withVerifier("--allow-unsandboxed", "--postgres-dsn-env", "WORKER_PG", "--pg-bin-dir", bin)
+	h.enroll(h.pub, "0")
+	h.env = append(h.env, "WORKER_PG="+u.String())
+	h.start("1")
+	before = state()
+	id, clone = w.create("billing")
+	w.commit(clone, map[string]string{"migrations/003_note.sql": "ALTER TABLE invoices ADD COLUMN note text;\nUPDATE invoices SET refunded_cents = NULL WHERE false;"})
+	w.app("billing", func(a *config.ShadowApp) {
+		a.VerifyCommand = []string{"sh", "-c", `test "$(` + filepath.Join(bin, "psql") + ` "$SEIGO_SHADOW_DATABASE" -Atc "SELECT count(*) FROM invoices WHERE note IS NULL")" = 4`}
+	})
+	w.failures(w.act("agent", id, "verify"), "exited with status 1") // there are 3
+	w.app("billing", func(a *config.ShadowApp) { a.VerifyCommand[2] = strings.Replace(a.VerifyCommand[2], "= 4", "= 3", 1) })
+	w.want(w.act("agent", id, "verify"), 200, shadow.StateVerified)
+	if state() != before || bytes.Contains(h.last.body, []byte("prod-password")) {
+		t.Fatal("verification reached production or sent its password")
+	}
+	w.want(w.act("steward", id, "promote"), 200, shadow.StatePromoted)
+	if !strings.Contains(state(), "note") {
+		t.Fatalf("production: %s", state())
+	}
+	h.stop()
 	if l := leftovers(); l != "" {
 		t.Fatalf("left behind: %s", l)
 	}

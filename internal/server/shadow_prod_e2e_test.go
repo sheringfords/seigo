@@ -162,7 +162,7 @@ func newShadowWorld(t *testing.T) *shadowWorld {
 	if err := os.MkdirAll(stateDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	st, err := store.Open(filepath.Join(stateDir, store.DBFilename))
+	st, err := store.Open(stateDir)
 	if err != nil {
 		t.Fatal(err)
 	}

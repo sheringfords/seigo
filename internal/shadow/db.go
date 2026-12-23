@@ -57,6 +57,18 @@ func (a dbAccess) open(ctx context.Context) (*dbConn, error) {
 	return openConn(ctx, a.Driver, a.Database)
 }
 
+// export writes a consistent copy of the clone to file.
+func (a dbAccess) export(ctx context.Context, binDir, file string) error {
+	if a.Driver == "sqlite" {
+		return sqliteDB{path: a.Database}.snapshot(ctx, file)
+	}
+	dsn, u, cfg, err := parseDSN("the copy's address", a.Database)
+	if err != nil {
+		return err
+	}
+	return pgDB{dsn: dsn, url: u, cfg: cfg, binDir: binDir}.snapshot(ctx, file)
+}
+
 func openDatabase(c *config.ShadowDatabase) (database, error) {
 	if c.Driver == "sqlite" {
 		return sqliteDB{path: c.Path}, nil
@@ -85,6 +97,10 @@ func readDSN(env string) (string, *url.URL, *pgx.ConnConfig, error) {
 	if dsn == "" {
 		return "", nil, nil, fmt.Errorf("shadow: environment variable %s is not set", env)
 	}
+	return parseDSN(env, dsn)
+}
+
+func parseDSN(env, dsn string) (string, *url.URL, *pgx.ConnConfig, error) {
 	u, err := url.Parse(dsn)
 	if err != nil || (u.Scheme != "postgres" && u.Scheme != "postgresql") {
 		return "", nil, nil, fmt.Errorf("shadow: %s must hold a postgres:// URL", env) // never echo it
