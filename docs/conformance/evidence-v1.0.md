@@ -270,6 +270,42 @@ keys with `identity.ForMCPTool(scope, …)`.
 | Wildcard quarantine without a global operator | I3 | `server.TestWildcardRefusedWithoutAuthentication` |
 | Legacy run matches any request | I1 | `server.TestLegacyWholeInputHashRun` |
 | Server requests recorded from a partly unreadable response | I2 | `server.TestUnreadableResponseRecordsNoServerRequest` |
+| Shadow promotion by an operator who is not a steward | SP1 | `server.TestShadowPromotionAuthority` |
+| Shadow steward promotes their own session | SP1 | `server.TestShadowPromotionAuthority` |
+| Shadow promotion on a server without authentication | SP1 | `server.TestShadowPromotionAuthority` |
+| Shadow promotion ignores the steward decision | SP1 | `server.TestShadowPromotionAuthority` |
+| Shadow promotion request accepts body fields | SP1 | `server.TestShadowPromotionAuthority` |
+| Quarantined or revoked creator's session promoted | SP1 | `server.TestShadowPromotionAuthority` |
+| Shadow session visible to other tenants | SP5 | `server.TestShadowPromotionAuthority` |
+| Shadow session visible to other agents | SP5 | `server.TestShadowPromotionAuthority` |
+| Shadow app of another tenant can be opened | SP5 | `server.TestShadowPromotionAuthority` |
+| Direct write to a target reserved for promotions | SP5 | `server.TestShadowProductionFullStory` |
+| Shadow witness signature not checked | SP2 | `server.TestShadowWitnessBindsTheStoredSession` |
+| Shadow witness not bound to the stored changes | SP2 | `server.TestShadowWitnessBindsTheStoredSession` |
+| Shadow witness not bound to the API intents | SP2 | `server.TestShadowWitnessBindsTheStoredSession` |
+| Shadow witness survives a policy change | SP2 | `server.TestShadowPromotionRefusedWhenProductionMoved` |
+| Shadow witness survives an authority change | SP2 | `server.TestShadowPromotionRefusedWhenProductionMoved` |
+| Shadow witness survives a later change | SP2 | `server.TestShadowChangeAfterVerifyVoidsTheWitness` |
+| Failing verification command mints a shadow witness | SP2 | `server.TestShadowProductionFullStory` |
+| Rehearsal violations do not fail verification | SP2 | `server.TestShadowProductionFullStory` |
+| Destructive shadow change passes verification | SP2 | `server.TestShadowProductionFullStory` |
+| Shadow invariants not checked in verification | SP2 | `server.TestShadowAgentWithoutRepository` |
+| Shadow duplicate call under a new key accepted | SP2 | `server.TestShadowProductionFullStory` |
+| Shadow call outside the allow list accepted | SP2 | `server.TestShadowProductionFullStory` |
+| Production schema drift ignored | SP3 | `server.TestShadowPromotionRefusedWhenProductionMoved` |
+| Production invariants not rechecked | SP3 | `server.TestShadowPromotionRefusedWhenProductionMoved` |
+| Database committed before the code reference moves | SP3 | `server.TestShadowPromotionRefusedWhenProductionMoved` |
+| Promoted database change not marked | SP4 | `server.TestShadowPromotionResumesAfterCrash` |
+| Database change reapplied on resume | SP4 | `server.TestShadowPromotionResumesAfterCrash` |
+| Landed code reference not recognized on resume | SP4 | `server.TestShadowPromotionResumesAfterCrash` |
+| Live shadow operation claim ignored | SP4 | `server.TestShadowPromotionResumesAfterCrash` |
+| Shadow SQL may end the transaction | SP3 | `shadow.TestSplitSQLRefusesEscapes` |
+| Shadow SQL may touch the marker table | SP4 | `shadow.TestSplitSQLRefusesEscapes` |
+| Deleted rows hidden by inserted ones | SP2 | `shadow.TestDiffStatesFindsDestruction` |
+
+SP1 to SP5 belong to Shadow Production (§2.11): SP1 steward authority, SP2
+nothing is promoted unverified, SP3 a refusal leaves production unchanged, SP4
+exactly once across crashes, SP5 isolation between agents and tenants.
 
 The shell-action mutant now removes the refusal that runs before an approval
 token is consumed. A mutant that does not compile is reported as an error,
@@ -466,6 +502,40 @@ that passed through `/mcp/<target>`. Precisely:
    between is not detected. Concurrent lists are last-writer-wins. There is
    no maximum age: a definition stays current until another list replaces it.
 5. The stdio proxy pins no snapshot.
+
+### 2.11 Shadow Production (v0.9)
+
+Every row runs the real server handlers, admission kernel, Git and SQLite, with
+an independent HTTP server that counts API requests. Exceptions are stated.
+
+| Property | Tests | Gaps |
+|---|---|---|
+| **A failed rehearsal leaves production unchanged** (branch, schema, rows, API requests): destructive migration, duplicate, disallowed or over-limit call, clean merge with broken combined code, failed invariant. | `server.TestShadowProductionFullStory`, `…AgentWithoutRepository`; `examples/shadow-prod/demo.py` (real binary and CLI) | An `UPDATE` that overwrites values is reported as a changed table; only invariants and tests can reject it. |
+| **Only a steward promotes.** Authority comes from authentication, tenant and `stewards:`. Authors, other operators, other tenants, revoked or quarantined authors, and servers without authentication are refused; a request body is refused. | `server.TestShadowPromotionAuthority` | — |
+| **What was verified is what lands.** The witness binds base, combined tree, changes, intents, policy, authority and author. Altering the stored session, or any later change, refuses promotion. | `server.TestShadowWitnessBindsTheStoredSession`, `…ChangeAfterVerifyVoidsTheWitness`, `…RefusedWhenProductionMoved` | The verification command decides what "works"; Seigo only records its exit status. |
+| **Production drift is caught.** Moved branch, changed schema and rows that now break an invariant refuse promotion before anything is committed. | `server.TestShadowPromotionRefusedWhenProductionMoved` | Row changes that no invariant covers do not refuse it. |
+| **Exactly once across crashes.** Stops after the branch moved, after the database commit and after an API call resume without repeating a step; concurrent promotions apply once. | `server.TestShadowPromotionResumesAfterCrash`, `…ConcurrentPromotions`, `…APIOutcomes` | **Simulated crashes:** the promotion stops at a stage and a new server resumes on the same store. No process is killed. API exactly-once rests on the kernel's effect classes (§2.1). |
+| **PostgreSQL.** Clone while production is connected, agent login refused by production, deferred constraints, transaction escape, crash between branch and commit, removal of clones and roles. | `server.TestShadowProductionPostgres` | Recorded on 14.18 only, on a throwaway cluster. **CI skips it** (needs `SEIGO_SHADOW_PG_DSN`). |
+| **Change SQL cannot leave its transaction.** Statements are split and allow-listed; PostgreSQL also gets one statement per message. | `shadow.TestSplitSQLRefusesEscapes`, `…AllowsPlainChanges`, `…TestDiffStatesFindsDestruction` | Functions that behave differently in two databases are blocked by name; the list is not complete. |
+
+Not covered by any test:
+
+- The verification command is not sandboxed. It runs candidate code as the
+  server's user. An agent on the same user account could reach production files
+  directly.
+- Shadow copies hold unmasked production data until the session ends. Sessions
+  do not expire; an app has at most 32.
+- PostgreSQL is cloned with `pg_dump`, not `CREATE DATABASE … TEMPLATE`, which
+  needs production to have no connections. Databases with extensions that
+  need a superuser cannot be cloned.
+- `gitfence` leases last five minutes. A session renews its lease at verify and
+  promote, so overlapping sessions may coexist in between; the merge and the
+  compare-and-swap of the branch protect production.
+- Promotion moves the branch only. If the production repository has that branch
+  checked out, its working tree is not updated; use a bare repository or deploy
+  from the branch.
+- If the server stops between moving the branch and committing the database, and
+  production's schema then changes, the promotion cannot finish by itself.
 
 ## 3. Integration evidence
 

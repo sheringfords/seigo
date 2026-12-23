@@ -1,0 +1,338 @@
+package server
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/url"
+	"path/filepath"
+	"strings"
+
+	"github.com/sheringfords/seigo/internal/config"
+	"github.com/sheringfords/seigo/internal/engine"
+	"github.com/sheringfords/seigo/internal/guard"
+	"github.com/sheringfords/seigo/internal/policy"
+	"github.com/sheringfords/seigo/internal/proof"
+	"github.com/sheringfords/seigo/internal/protocol"
+	"github.com/sheringfords/seigo/internal/reconcile"
+	"github.com/sheringfords/seigo/internal/shadow"
+	"github.com/sheringfords/seigo/internal/store"
+)
+
+const maxShadowBody = 2 << 20
+
+// shadowDispatchKey marks requests that a promotion sends. Only this package
+// can create the context value.
+type shadowDispatchKey struct{}
+
+func (s *Server) newShadowManager() *shadow.Manager {
+	return shadow.NewManager(shadow.Options{
+		Store: s.store, Identity: s.identity, Fence: s.gitFence, Config: s.cfg.Shadow, Now: s.now,
+		Dir:            filepath.Join(s.stateDir, "shadow"),
+		PolicyRevision: func(t string) string { return policyRevision(s.cfg.Targets[t]) + " " + s.cfg.Targets[t].BaseURL },
+		Admit: func(principal string) error {
+			if s2, ok := s.store.(store.Stage2Store); ok {
+				if _, revoked, err := s2.IsPrincipalRevoked(context.Background(), principal); err != nil || revoked {
+					return errors.New("principal " + principal + " is revoked or cannot be checked")
+				}
+			}
+			return s.guards.CheckQuarantine(guard.Request{AgentID: principal})
+		},
+		CheckCall: func(in shadow.Intent) error {
+			params, err := policy.ParamsFromJSONStrict([]byte(in.Body))
+			if err != nil {
+				return err
+			}
+			return denyByPolicy(s.cfg.Targets[in.Target], params)
+		},
+		Dispatch: s.dispatchShadowIntent,
+	})
+}
+
+func denyByPolicy(t config.TargetConfig, params map[string]any) error {
+	res, err := policy.EvaluateDeny(t.Policy, params)
+	if err != nil {
+		return err
+	}
+	if res.Decision == policy.DecisionDeny {
+		return errors.New("denied by the target's policy")
+	}
+	return nil
+}
+
+func (s *Server) registerShadowRoutes() {
+	if s.store == nil || s.identity == nil {
+		return
+	}
+	s.shadow = s.newShadowManager()
+	s.mux.HandleFunc("POST /v1/shadow/sessions", s.handleShadowCreate)
+	s.mux.HandleFunc("GET /v1/shadow/sessions", s.handleShadowList)
+	s.mux.HandleFunc("GET /v1/shadow/sessions/{id}", s.shadowAction(RoleAgent, s.shadow.Get))
+	s.mux.HandleFunc("DELETE /v1/shadow/sessions/{id}", s.shadowAction(RoleAgent, s.shadow.Discard))
+	s.mux.HandleFunc("PUT /v1/shadow/sessions/{id}/changes", s.handleShadowChanges)
+	s.mux.HandleFunc("DELETE /v1/shadow/sessions/{id}/api", s.shadowAction(RoleAgent, s.shadow.ResetRehearsal))
+	s.mux.HandleFunc("/v1/shadow/sessions/{id}/api/{target}/{path...}", s.handleShadowRehearse)
+	s.mux.HandleFunc("POST /v1/shadow/sessions/{id}/verify", s.shadowAction(RoleAgent, s.shadow.Verify))
+	s.mux.HandleFunc("POST /v1/shadow/sessions/{id}/promote", s.shadowAction(RoleOperator, s.shadow.Promote))
+}
+
+// shadowCaller derives the caller from authentication only.
+func (s *Server) shadowCaller(p authPrincipal) shadow.Caller {
+	return shadow.Caller{Principal: p.Principal, Tenant: s.boundTenant(p), Operator: p.Role == RoleOperator,
+		Global: s.isGlobalOperator(p), Enforced: p.Enforced}
+}
+
+// shadowContext keeps a long step running when the client disconnects or the
+// server's read timeout ends the request context. The manager sets the limits.
+func shadowContext(r *http.Request) context.Context { return context.WithoutCancel(r.Context()) }
+
+// shadowAction serves an operation that takes nothing from the request but the
+// session ID. A body is refused, so nobody believes that a field in it counts.
+func (s *Server) shadowAction(role string, do func(context.Context, shadow.Caller, string) (*shadow.Session, error)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		p, ok := s.requireRole(w, r, role)
+		if !ok {
+			return
+		}
+		if body, err := readBodyStrict(w, r, 1024); err != nil || len(bytes.TrimSpace(body)) > 0 && !bytes.Equal(bytes.TrimSpace(body), []byte("{}")) {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "this request takes no body"})
+			return
+		}
+		sess, err := do(shadowContext(r), s.shadowCaller(p), r.PathValue("id"))
+		s.writeShadow(w, http.StatusOK, sess, err)
+	}
+}
+
+func (s *Server) writeShadow(w http.ResponseWriter, status int, sess *shadow.Session, err error) {
+	if err == nil {
+		writeJSON(w, status, sess)
+		return
+	}
+	code := "shadow_failed"
+	status = http.StatusInternalServerError
+	for _, c := range []struct {
+		err    error
+		status int
+		code   string
+	}{
+		{shadow.ErrNotFound, 404, "not_found"},
+		{shadow.ErrStewardOnly, 403, "steward_required"},
+		{shadow.ErrForbidden, 403, "forbidden"},
+		{shadow.ErrRejected, 422, "verification_failed"},
+		{shadow.ErrIncomplete, 409, "promotion_incomplete"},
+		{reconcile.ErrBaseDrift, 409, "base_moved"},
+		{shadow.ErrWitness, 409, "witness_invalid"},
+		{shadow.ErrNotApplied, 409, "promotion_refused"},
+		{shadow.ErrConflict, 409, "scope_conflict"},
+		{shadow.ErrBusy, 409, "busy"},
+		{shadow.ErrState, 409, "wrong_state"},
+		{shadow.ErrInvalid, 400, "invalid_request"},
+	} {
+		if errors.Is(err, c.err) {
+			status, code = c.status, c.code
+			break
+		}
+	}
+	body := map[string]any{"error": code, "detail": proof.RedactTextSecrets(err.Error())}
+	if sess != nil {
+		body["session"] = sess
+	}
+	writeJSON(w, status, body)
+}
+
+func (s *Server) handleShadowCreate(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.requireRole(w, r, RoleAgent)
+	if !ok {
+		return
+	}
+	var req shadow.CreateRequest
+	if !decodeWiringBody(w, r, &req) {
+		return
+	}
+	sess, access, err := s.shadow.Create(shadowContext(r), s.shadowCaller(p), req)
+	if err != nil {
+		s.writeShadow(w, 0, nil, err)
+		return
+	}
+	out := map[string]any{"session": sess, "access": access}
+	if sess.Surfaces.API {
+		out["api_base"] = "/v1/shadow/sessions/" + sess.ID + "/api"
+	}
+	w.Header().Set("Cache-Control", "no-store") // access holds a shadow password
+	writeJSON(w, http.StatusCreated, out)
+}
+
+func (s *Server) handleShadowList(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.requireRole(w, r, RoleAgent)
+	if !ok {
+		return
+	}
+	list, err := s.shadow.List(r.Context(), s.shadowCaller(p))
+	if err != nil {
+		s.writeShadow(w, 0, nil, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"sessions": list})
+}
+
+func (s *Server) handleShadowChanges(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.requireRole(w, r, RoleAgent)
+	if !ok {
+		return
+	}
+	body, err := readBodyStrict(w, r, maxShadowBody)
+	var req struct {
+		Changes []shadow.Change `json:"changes"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.DisallowUnknownFields()
+	if err != nil || dec.Decode(&req) != nil || dec.Decode(new(any)) != io.EOF {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid JSON body"})
+		return
+	}
+	sess, err := s.shadow.SetChanges(r.Context(), s.shadowCaller(p), r.PathValue("id"), req.Changes)
+	s.writeShadow(w, http.StatusOK, sess, err)
+}
+
+// handleShadowRehearse answers an API call from the configuration and records
+// it. It never contacts the target and never reads the target's credentials.
+func (s *Server) handleShadowRehearse(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.requireRole(w, r, RoleAgent)
+	if !ok {
+		return
+	}
+	bad := func(status int, detail string) {
+		writeJSON(w, status, map[string]any{"error": "invalid_request", "detail": detail})
+	}
+	switch r.Method {
+	case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
+	default:
+		bad(http.StatusMethodNotAllowed, "only writes are rehearsed; send reads to /proxy/<target>")
+		return
+	}
+	body, err := readBodyStrict(w, r, 64*1024)
+	if err != nil {
+		bad(http.StatusRequestEntityTooLarge, "the request body is too large to rehearse")
+		return
+	}
+	name := r.PathValue("target")
+	target := s.cfg.Targets[name]
+	in := shadow.Intent{Target: name, Method: r.Method, ContentType: r.Header.Get("Content-Type"), Body: string(body)}
+	in.Path, in.Query = "/"+r.PathValue("path"), r.URL.RawQuery
+	var policyErr error
+	if target.BaseURL != "" {
+		// The same checks as the proxy, so that promotion is not refused later.
+		if _, in.Path, in.Query, err = resolveSafeUpstreamURL(target.BaseURL, r.PathValue("path"), r.URL.RawQuery); err != nil {
+			bad(http.StatusBadRequest, err.Error())
+			return
+		}
+		if config.RulesFor(target.EffectForRequest(r.Method, in.Path)).Passthrough {
+			bad(http.StatusBadRequest, "this route is read-only; send it to /proxy/"+name)
+			return
+		}
+		params, err := policy.ParamsFromJSONStrict(body)
+		if err == nil && len(bytes.TrimSpace(body)) > 0 {
+			_, err = protocol.JCS(body)
+		}
+		if err != nil {
+			bad(http.StatusBadRequest, err.Error())
+			return
+		}
+		policyErr = denyByPolicy(target, params)
+	}
+	key, alt := strings.TrimSpace(r.Header.Get("Idempotency-Key")), strings.TrimSpace(r.Header.Get("X-Seigo-Key"))
+	if key != "" && alt != "" && key != alt {
+		bad(http.StatusBadRequest, "conflicting X-Seigo-Key and Idempotency-Key headers")
+		return
+	}
+	if in.Key = key; key == "" {
+		in.Key = alt
+	}
+	res, err := s.shadow.Rehearse(r.Context(), s.shadowCaller(p), r.PathValue("id"), in, policyErr)
+	if err != nil {
+		s.writeShadow(w, 0, nil, err)
+		return
+	}
+	w.Header().Set("X-Seigo-Shadow", "simulated")
+	if res.Violation != "" {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "shadow_violation", "detail": res.Violation})
+		return
+	}
+	if res.Deduplicated {
+		w.Header().Set("X-Seigo-Deduplicated", "true")
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(res.Status)
+	_, _ = io.WriteString(w, res.Body)
+}
+
+// refuseExclusive blocks direct writes to a target that is reserved for
+// promotions.
+func (s *Server) refuseExclusive(w http.ResponseWriter, r *http.Request, target string) bool {
+	if !s.cfg.Shadow.ExclusiveTarget(target) || r.Context().Value(shadowDispatchKey{}) != nil {
+		return false
+	}
+	writeJSON(w, http.StatusForbidden, map[string]any{"error": "shadow_only",
+		"detail": "this target accepts writes only through a promoted shadow session"})
+	return true
+}
+
+// dispatchShadowIntent sends one verified intent through the same admission
+// kernel as any proxied call: durable key, policy, approval, credentials from
+// the broker, probe-first recovery. The run belongs to the session's creator
+// at every attempt, so resuming finds the same run and the steward is never
+// recorded as the submitter.
+func (s *Server) dispatchShadowIntent(ctx context.Context, creator, tenant string, in shadow.Intent) shadow.CallResult {
+	pending := func(detail string) shadow.CallResult {
+		return shadow.CallResult{Outcome: shadow.OutcomePending, Detail: detail}
+	}
+	p := authPrincipal{Role: RoleAgent, Principal: creator, Enforced: true}
+	if s.boundTenant(p) != tenant {
+		return pending("the session's creator no longer belongs to its tenant")
+	}
+	u := &url.URL{Path: "/proxy/" + in.Target + in.Path, RawQuery: in.Query}
+	ctx = context.WithValue(ctx, authContextKey{}, authenticatedRequest{principal: p, ok: true})
+	ctx = context.WithValue(ctx, shadowDispatchKey{}, true)
+	req, err := http.NewRequestWithContext(ctx, in.Method, u.String(), strings.NewReader(in.Body))
+	if err != nil {
+		return pending("cannot build the request")
+	}
+	if in.ContentType != "" {
+		req.Header.Set("Content-Type", in.ContentType)
+	}
+	req.Header.Set("Idempotency-Key", in.Key)
+	rec := &captureResponseWriter{header: http.Header{}}
+	s.handleRESTProxy(rec, req)
+
+	// The kernel's stored run decides, not the response.
+	runID := rec.header.Get("X-Seigo-Run-Id")
+	if runID == "" {
+		var body struct {
+			RunID string `json:"run_id"`
+		}
+		_ = json.Unmarshal(rec.body.Bytes(), &body)
+		runID = body.RunID
+	}
+	if runID == "" {
+		return pending("not admitted")
+	}
+	run, err := s.store.GetRunByID(ctx, runID)
+	if err != nil || run == nil {
+		return pending("the run cannot be read")
+	}
+	if run.PrincipalID != creator || runTenant(*run) != tenant {
+		return pending("the run belongs to someone else")
+	}
+	res := shadow.CallResult{RunID: run.ID, State: run.State, Outcome: shadow.OutcomePending, Detail: "run " + run.ID + " is " + run.State}
+	switch {
+	case run.State == engine.StateReported, run.State == engine.StateVerified,
+		run.State == engine.StateReconciled && run.ReconciliationDisposition == engine.DispositionSucceeded:
+		res.Outcome = shadow.OutcomeSucceeded
+	case run.State == engine.StateFailed, run.State == engine.StateReconciled:
+		res.Outcome = shadow.OutcomeFailed
+	}
+	return res
+}

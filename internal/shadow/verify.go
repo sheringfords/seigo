@@ -1,0 +1,301 @@
+package shadow
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+
+	"github.com/sheringfords/seigo/internal/config"
+	"github.com/sheringfords/seigo/internal/proof"
+	"github.com/sheringfords/seigo/internal/reconcile"
+)
+
+// Verify applies the session's changes to a fresh copy of the database, checks
+// it, runs the verification command on the combined code tree, and signs a
+// witness. On failure it returns the session with its report and ErrRejected.
+func (m *Manager) Verify(ctx context.Context, c Caller, id string) (*Session, error) {
+	s, err := m.load(ctx, c, id)
+	if err != nil {
+		return nil, err
+	}
+	for _, p := range []string{c.Principal, s.CreatedBy} {
+		if err := m.Admit(p); err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrForbidden, err)
+		}
+	}
+	app, err := m.app(s.App, s.Tenant)
+	if err != nil {
+		return nil, err
+	}
+	limit, err := app.VerifyTimeoutDuration()
+	if err != nil {
+		return nil, err
+	}
+	limit += createTimeout // for restoring the database copy
+	s, nonce, err := m.claim(ctx, id, "verify", StateVerifying, limit, StateOpen, StateVerified, StateVerifying)
+	if err != nil {
+		return nil, err
+	}
+	work, cancel := context.WithTimeout(ctx, limit)
+	defer cancel()
+	report, witness, changes, runErr := m.runVerification(work, app, s)
+
+	// The claim must be released even if the caller has gone away.
+	out, err := m.update(context.WithoutCancel(ctx), id, nonce, func(cur *Session) error {
+		cur.State, cur.Op, cur.Witness, cur.Lease = StateOpen, nil, nil, s.Lease
+		if runErr != nil {
+			return m.event(cur, "verify_error", "seigo", "Verification could not run", nil)
+		}
+		cur.Report, cur.Changes = report, changes
+		if witness == nil {
+			return m.event(cur, "rejected", "seigo", "Verification failed; production is unchanged", map[string]any{"failures": len(report.Failures)})
+		}
+		cur.State, cur.Witness = StateVerified, witness
+		return m.event(cur, "verified", "seigo", "Verification passed", map[string]any{"witness_digest": witness.digest()})
+	})
+	if err = errors.Join(runErr, err); err != nil {
+		return nil, err
+	}
+	if witness == nil {
+		return out.view(), ErrRejected
+	}
+	return out.view(), nil
+}
+
+// runVerification collects failures the agent can fix in the report. It
+// returns an error only when verification itself could not run. The witness is
+// nil unless every check passed.
+func (m *Manager) runVerification(ctx context.Context, app config.ShadowApp, s *Session) (*Report, *Witness, []Change, error) {
+	r := &Report{At: m.timestamp(), API: s.Intents}
+	w := &Witness{Schema: witnessSchema, SessionID: s.ID, App: s.App, Tenant: s.Tenant, CreatedBy: s.CreatedBy, Surfaces: s.Surfaces,
+		PolicyRev: m.policyRev(app), AuthorityIncarnation: m.Identity.AuthorityIncarnation, KeyID: m.Identity.KeyID}
+	changes := s.Changes
+	for _, v := range s.Violations {
+		r.fail("API rehearsal: " + v)
+	}
+	for _, in := range s.Intents {
+		if err := m.checkIntent(app, in); err != nil {
+			r.fail(fmt.Sprintf("API call %d: %v", in.Seq, err))
+		}
+	}
+
+	if s.Surfaces.Code {
+		if err := m.fence(ctx, s); err != nil {
+			return nil, nil, nil, err
+		}
+		if err := m.combine(ctx, app, s, r, w); err != nil {
+			return nil, nil, nil, err
+		}
+		if w.CombinedTree == "" {
+			return r, nil, changes, nil // nothing to test
+		}
+		if changesFromCode(s, app) {
+			files, err := reconcile.NewMigrations(ctx, app.Repository, w.BaseSHA, w.CombinedTree, app.MigrationsDir)
+			if err != nil {
+				r.fail(err.Error())
+				return r, nil, changes, nil
+			}
+			changes = nil
+			for _, f := range files {
+				changes = append(changes, Change{Name: f.Name, SQL: f.SQL})
+			}
+			if len(changes) > 0 && !s.Surfaces.Database {
+				r.fail("the candidate adds migrations, but this session has no database surface")
+			}
+		}
+	}
+	if !s.Surfaces.Code && len(changes) == 0 && len(s.Intents) == 0 {
+		r.fail("nothing to promote: no database change and no API call was recorded")
+	}
+
+	var env []string
+	if s.Surfaces.Database {
+		db, err := openDatabase(app.Database)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		name := m.dbName(app, s.ID, "verify")
+		if err := db.drop(ctx, name); err != nil { // left by a crash
+			return nil, nil, nil, err
+		}
+		access, err := db.clone(ctx, m.snapshot(s.ID), name)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		defer func() {
+			dropCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
+			defer cancel()
+			_ = db.drop(dropCtx, name) // cleanup tries again
+		}()
+		if err := applyToShadow(ctx, app.Database, access, changes, r, w); err != nil {
+			return nil, nil, nil, err
+		}
+		env = access.env()
+	}
+	if len(r.Failures) > 0 { // do not run candidate code for a rejected change
+		return r, nil, changes, nil
+	}
+	if err := m.runCommand(ctx, app, s, env, r, w); err != nil {
+		return nil, nil, nil, err
+	}
+	if len(r.Failures) > 0 {
+		return r, nil, changes, nil
+	}
+	r.Passed = true
+	w.ChangesDigest, w.IntentsDigest, w.IssuedAt = changesDigest(changes), intentsDigest(s.Intents), m.timestamp()
+	w.Signature = sign(m.Identity, w.digest())
+	return r, w, changes, nil
+}
+
+func (m *Manager) checkIntent(app config.ShadowApp, in Intent) error {
+	for _, a := range app.API {
+		if a.Target == in.Target && a.Allows(in.Method, in.Path) {
+			return m.CheckCall(in)
+		}
+	}
+	return errors.New("the app does not allow this call")
+}
+
+// combine imports the candidate and merges it with the current target ref.
+func (m *Manager) combine(ctx context.Context, app config.ShadowApp, s *Session, r *Report, w *Witness) error {
+	repo := app.Repository
+	base, err := reconcile.ResolveCommit(ctx, repo, app.TargetRef)
+	if err != nil {
+		return err
+	}
+	r.BaseSHA = base
+	candidate, err := reconcile.ImportCandidate(ctx, repo, filepath.Join(m.dir(s.ID), "agent", "repo"), s.Branch, s.ID)
+	if err != nil {
+		r.fail(err.Error())
+		return nil
+	}
+	r.Candidate = candidate
+	if candidate == s.BaseSHA || candidate == base {
+		r.fail("the candidate branch has no new commit")
+		return nil
+	}
+	tree, err := reconcile.MergeTree(ctx, repo, base, candidate)
+	if errors.Is(err, reconcile.ErrMergeConflict) {
+		r.fail("the candidate does not merge cleanly into " + app.TargetRef)
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	r.CombinedTree = tree
+	scopes, err := parseScopes(s.WriteScopes)
+	if err != nil {
+		return err
+	}
+	if err := reconcile.CheckScopes(ctx, repo, s.App, base, tree, scopes); err != nil {
+		r.fail(err.Error())
+	}
+	w.Repository, w.TargetRef, w.BaseSHA, w.CandidateSHA, w.CombinedTree = repo, app.TargetRef, base, candidate, tree
+	return nil
+}
+
+// applyToShadow applies the changes to the verification copy and compares it
+// with the snapshot. SQL errors are the agent's; other errors are ours.
+func applyToShadow(ctx context.Context, cfg *config.ShadowDatabase, access dbAccess, changes []Change, r *Report, w *Witness) error {
+	conn, err := access.open(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.close()
+	if err := conn.begin(ctx); err != nil {
+		return err
+	}
+	defer conn.rollback() // a no-op after the commit
+	before, err := conn.state(ctx, true)
+	if err != nil {
+		return err
+	}
+	deleted, err := conn.apply(ctx, changes)
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		r.fail("database change " + err.Error())
+		return nil
+	}
+	after, err := conn.state(ctx, true)
+	if err != nil {
+		return err
+	}
+	failed, err := conn.checkInvariants(ctx, cfg.Invariants)
+	if err != nil {
+		failed = []string{err.Error()} // for example, the change dropped its table
+	}
+	for _, f := range failed {
+		r.fail(f)
+	}
+	r.Database = diffStates(before, after, deleted, cfg.AllowDestructive)
+	for _, d := range r.Database.Destructive {
+		r.fail("destructive database change: " + d)
+	}
+	w.SchemaBefore, w.SchemaAfter, w.ShadowDBDigest = before.schemaDigest(), after.schemaDigest(), after.digest()
+	return conn.commit(ctx)
+}
+
+// tail keeps the end of a command's output.
+type tail struct{ b []byte }
+
+func (t *tail) Write(p []byte) (int, error) {
+	const keep = 8 << 10
+	t.b = append(t.b, p...)
+	if len(t.b) > keep {
+		t.b = append([]byte(nil), t.b[len(t.b)-keep:]...)
+	}
+	return len(p), nil
+}
+
+// runCommand runs the operator's verification command: with code, on the
+// combined tree, and it also mints the build witness.
+func (m *Manager) runCommand(ctx context.Context, app config.ShadowApp, s *Session, env []string, r *Report, w *Witness) error {
+	if len(app.VerifyCommand) == 0 {
+		return nil
+	}
+	limit, err := app.VerifyTimeoutDuration()
+	if err != nil {
+		return err
+	}
+	out := &tail{}
+	var code int
+	if s.Surfaces.Code {
+		d := &reconcile.GitDriver{Repository: app.Repository, BaseRef: app.TargetRef, BaseSHA: w.BaseSHA, Branch: w.CandidateSHA,
+			Command: app.VerifyCommand, SigningKey: m.Identity.PrivateKey, AuthorityIncarnation: m.Identity.AuthorityIncarnation,
+			Timeout: limit, Env: env, Output: out}
+		w.Build, err = d.Check(ctx)
+		if errors.Is(err, reconcile.ErrBaseDrift) {
+			r.fail(app.TargetRef + " moved during verification; verify again")
+			return nil
+		}
+		if err == nil {
+			if w.Build.MergedTreeSHA != w.CombinedTree {
+				return errors.New("shadow: the verified tree changed")
+			}
+			code = w.Build.ExitCode
+		}
+	} else {
+		var dir string
+		if dir, err = os.MkdirTemp("", "seigo-shadow-*"); err != nil {
+			return err
+		}
+		defer os.RemoveAll(dir)
+		cmdCtx, cancel := context.WithTimeout(ctx, limit)
+		defer cancel()
+		code, err = reconcile.RunVerification(cmdCtx, app.VerifyCommand, dir, env, out)
+	}
+	r.Output = proof.RedactTextSecrets(string(out.b))
+	if err != nil { // did not start, or ran out of time
+		r.fail("the verification command did not finish")
+		return nil
+	}
+	r.ExitCode = &code
+	if code != 0 {
+		r.fail(fmt.Sprintf("the verification command exited with status %d", code))
+	}
+	return nil
+}

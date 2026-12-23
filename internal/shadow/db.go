@@ -1,0 +1,576 @@
+package shadow
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"math/big"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/stdlib"
+	_ "modernc.org/sqlite"
+
+	"github.com/sheringfords/seigo/internal/config"
+)
+
+// database is one production database and the shadows made from it.
+type database interface {
+	// snapshot writes a consistent copy of production to file. Production
+	// stays online and is not written to.
+	snapshot(ctx context.Context, file string) error
+	// clone restores a snapshot under name and returns how to connect to it.
+	clone(ctx context.Context, snapshot, name string) (dbAccess, error)
+	// drop removes a clone. A clone that does not exist is not an error.
+	drop(ctx context.Context, name string) error
+	// production connects with the credentials only the server holds.
+	production(ctx context.Context) (*dbConn, error)
+}
+
+// dbAccess is what a session needs to use its clone. It never opens production.
+type dbAccess struct {
+	Driver   string `json:"driver"`
+	Database string `json:"database"` // file path or postgres:// URL
+}
+
+func (a dbAccess) env() []string {
+	return []string{"SEIGO_SHADOW_DB_DRIVER=" + a.Driver, "SEIGO_SHADOW_DATABASE=" + a.Database}
+}
+
+func (a dbAccess) open(ctx context.Context) (*dbConn, error) {
+	return openConn(ctx, a.Driver, a.Database)
+}
+
+func openDatabase(c *config.ShadowDatabase) (database, error) {
+	if c.Driver == "sqlite" {
+		return sqliteDB{path: c.Path}, nil
+	}
+	dsn := strings.TrimSpace(os.Getenv(c.DSNEnv))
+	if dsn == "" {
+		return nil, fmt.Errorf("shadow: environment variable %s is not set", c.DSNEnv)
+	}
+	u, err := url.Parse(dsn)
+	if err != nil || (u.Scheme != "postgres" && u.Scheme != "postgresql") {
+		return nil, fmt.Errorf("shadow: %s must hold a postgres:// URL", c.DSNEnv) // never echo it
+	}
+	cfg, err := pgx.ParseConfig(dsn)
+	if err != nil {
+		return nil, fmt.Errorf("shadow: %s is not a valid PostgreSQL URL", c.DSNEnv)
+	}
+	return pgDB{dsn: dsn, url: u, cfg: cfg, binDir: c.PGBinDir}, nil
+}
+
+// dbConn is one connection, so that BEGIN and COMMIT apply to it.
+type dbConn struct {
+	dialect string
+	db      *sql.DB
+	conn    *sql.Conn
+}
+
+func openConn(ctx context.Context, dialect, dsn string) (*dbConn, error) {
+	driver := "pgx"
+	if dialect == "sqlite" {
+		driver = "sqlite"
+		// mode=rw: a missing file is an error, never a new empty database.
+		dsn = (&url.URL{Scheme: "file", Path: dsn}).String() + "?mode=rw&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)"
+	}
+	db, err := sql.Open(driver, dsn)
+	if err != nil {
+		return nil, errors.New("shadow: cannot open the database")
+	}
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		_ = db.Close()
+		return nil, errors.New("shadow: cannot connect to the database")
+	}
+	return &dbConn{dialect: dialect, db: db, conn: conn}, nil
+}
+
+func (c *dbConn) close() {
+	_ = c.conn.Close()
+	_ = c.db.Close()
+}
+
+func (c *dbConn) exec(ctx context.Context, q string, args ...any) error {
+	_, err := c.conn.ExecContext(ctx, q, args...)
+	return err
+}
+
+// execOne runs exactly one statement and returns the number of affected rows.
+// PostgreSQL's extended protocol refuses a second statement, so a splitting
+// mistake cannot smuggle in a COMMIT.
+func (c *dbConn) execOne(ctx context.Context, stmt string) (n int64, err error) {
+	if c.dialect == "sqlite" {
+		res, err := c.conn.ExecContext(ctx, stmt)
+		if err != nil {
+			return 0, err
+		}
+		return res.RowsAffected()
+	}
+	err = c.conn.Raw(func(dc any) error {
+		res := dc.(*stdlib.Conn).Conn().PgConn().ExecParams(ctx, stmt, nil, nil, nil, nil).Read()
+		n = res.CommandTag.RowsAffected()
+		return res.Err
+	})
+	return n, err
+}
+
+func (c *dbConn) begin(ctx context.Context) error {
+	if c.dialect == "sqlite" {
+		return c.exec(ctx, "BEGIN IMMEDIATE") // no other writer until the end
+	}
+	if err := c.exec(ctx, "BEGIN ISOLATION LEVEL REPEATABLE READ"); err != nil {
+		return err
+	}
+	return c.exec(ctx, "SET LOCAL lock_timeout='5s'; SET LOCAL statement_timeout='120s'; "+
+		// The same meaning of literals, and the same digests, in both databases.
+		"SET LOCAL TimeZone='UTC'; SET LOCAL DateStyle='ISO, YMD'; SET LOCAL extra_float_digits=1")
+}
+
+func (c *dbConn) commit(ctx context.Context) error { return c.exec(ctx, "COMMIT") }
+
+func (c *dbConn) rollback() {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = c.exec(ctx, "ROLLBACK")
+}
+
+func (c *dbConn) strings(ctx context.Context, q string, args ...any) ([]string, error) {
+	rows, err := c.conn.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var s string
+		if err := rows.Scan(&s); err != nil {
+			return nil, err
+		}
+		out = append(out, s)
+	}
+	return out, rows.Err()
+}
+
+// apply runs the statements of every change, in order, and returns how many
+// rows DELETE statements removed from each table they name.
+func (c *dbConn) apply(ctx context.Context, changes []Change) (map[string]int64, error) {
+	deleted := map[string]int64{}
+	for _, ch := range changes {
+		stmts, err := splitSQL(c.dialect, ch.SQL)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", ch.Name, err)
+		}
+		for i, stmt := range stmts {
+			n, err := c.execOne(ctx, stmt.text)
+			if err != nil {
+				return nil, fmt.Errorf("%s: statement %d: %w", ch.Name, i+1, err)
+			}
+			if stmt.deletes != "" && n > 0 {
+				deleted[stmt.deletes] += n
+			}
+		}
+	}
+	if c.dialect == "postgres" { // deferred constraints must fail here, not at COMMIT
+		return deleted, c.exec(ctx, "SET CONSTRAINTS ALL IMMEDIATE")
+	}
+	bad, err := c.strings(ctx, `SELECT "table" FROM pragma_foreign_key_check`)
+	if err == nil && len(bad) > 0 {
+		err = fmt.Errorf("foreign key violation in table %s", bad[0])
+	}
+	return deleted, err
+}
+
+// tableState is one table. Content is a digest of its rows, in any order.
+type tableState struct {
+	Rows    int64    `json:"rows"`
+	Columns []string `json:"columns"`
+	Content string   `json:"content,omitempty"`
+}
+
+// dbState is the schema of a database and a summary of its rows. The marker
+// table is not part of it.
+type dbState struct {
+	Schema []string              `json:"schema"`
+	Tables map[string]tableState `json:"tables"`
+}
+
+func (s dbState) schemaDigest() string { return digest("seigo.shadow-schema.v1", s.Schema) }
+func (s dbState) digest() string       { return digest("seigo.shadow-db.v1", s) }
+
+// Every query returns one text column that describes one schema object.
+var pgSchemaQueries = []string{
+	`SELECT 'column '||c.oid::regclass||'.'||quote_ident(a.attname)||' '||row_number() OVER (PARTITION BY c.oid ORDER BY a.attnum)||' '||format_type(a.atttypid,a.atttypmod)||' '||a.attnotnull||' '||a.attidentity||a.attgenerated||' '||coalesce(pg_get_expr(d.adbin,d.adrelid),'')
+	 FROM pg_attribute a JOIN pg_class c ON c.oid=a.attrelid LEFT JOIN pg_attrdef d ON d.adrelid=c.oid AND d.adnum=a.attnum
+	 WHERE a.attnum>0 AND NOT a.attisdropped AND c.relkind IN ('r','p','v','m','f') AND `,
+	`SELECT 'relation '||c.oid::regclass||' '||c.relkind||' '||c.relpersistence||' '||c.relrowsecurity||c.relforcerowsecurity||' '||coalesce(array_to_string(c.reloptions,','),'') FROM pg_class c WHERE c.relkind IN ('r','p','v','m','f','S') AND `,
+	`SELECT 'view '||c.oid::regclass||' '||pg_get_viewdef(c.oid) FROM pg_class c WHERE c.relkind IN ('v','m') AND `,
+	`SELECT 'index '||pg_get_indexdef(i.indexrelid)||' '||i.indisvalid FROM pg_index i JOIN pg_class c ON c.oid=i.indrelid WHERE `,
+	`SELECT 'constraint '||c.oid::regclass||' '||quote_ident(k.conname)||' '||pg_get_constraintdef(k.oid)||' '||k.convalidated FROM pg_constraint k JOIN pg_class c ON c.oid=k.conrelid WHERE `,
+	`SELECT 'trigger '||pg_get_triggerdef(t.oid)||' '||t.tgenabled FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid WHERE NOT t.tgisinternal AND `,
+	`SELECT 'policy '||c.oid::regclass||' '||quote_ident(p.polname)||' '||p.polcmd||p.polpermissive||' '||coalesce(pg_get_expr(p.polqual,p.polrelid),'')||' '||coalesce(pg_get_expr(p.polwithcheck,p.polrelid),'') FROM pg_policy p JOIN pg_class c ON c.oid=p.polrelid WHERE `,
+}
+
+const pgUserRelation = `c.relnamespace IN (SELECT oid FROM pg_namespace WHERE nspname NOT LIKE 'pg\_%' AND nspname<>'information_schema') AND c.relname<>'` + markerTable + `'`
+
+const pgTypes = `SELECT 'enum '||t.oid::regtype||' '||string_agg(quote_literal(e.enumlabel),',' ORDER BY e.enumsortorder) FROM pg_type t JOIN pg_enum e ON e.enumtypid=t.oid GROUP BY t.oid`
+
+// state reads the schema and row counts and, with content, a digest of every
+// row. Run it inside a transaction (see begin).
+func (c *dbConn) state(ctx context.Context, content bool) (dbState, error) {
+	st := dbState{Schema: []string{}, Tables: map[string]tableState{}}
+	if c.dialect == "sqlite" {
+		return st, c.sqliteState(ctx, content, &st)
+	}
+	// An empty search_path makes PostgreSQL print fully qualified names.
+	prev, err := c.strings(ctx, "SELECT current_setting('search_path')")
+	if err != nil {
+		return st, err
+	}
+	if _, err := c.strings(ctx, "SELECT set_config('search_path','',true)"); err != nil {
+		return st, err
+	}
+	for _, q := range pgSchemaQueries {
+		lines, err := c.strings(ctx, q+pgUserRelation)
+		if err != nil {
+			return st, fmt.Errorf("read schema: %w", err)
+		}
+		st.Schema = append(st.Schema, lines...)
+	}
+	enums, err := c.strings(ctx, pgTypes)
+	if err != nil {
+		return st, fmt.Errorf("read schema: %w", err)
+	}
+	st.Schema = append(st.Schema, enums...)
+	slices.Sort(st.Schema)
+	tables, err := c.strings(ctx, `SELECT c.oid::regclass::text FROM pg_class c WHERE c.relkind IN ('r','p') AND NOT c.relispartition AND `+pgUserRelation)
+	if err != nil {
+		return st, err
+	}
+	for _, t := range tables { // already quoted by regclass
+		cols, err := c.strings(ctx, `SELECT attname FROM pg_attribute WHERE attrelid=$1::text::regclass AND attnum>0 AND NOT attisdropped ORDER BY attnum`, t)
+		if err != nil {
+			return st, err
+		}
+		ts, err := c.table(ctx, t, `SELECT t::text FROM `+t+` t`, cols, content)
+		if err != nil {
+			return st, err
+		}
+		st.Tables[t] = ts
+	}
+	_, err = c.strings(ctx, "SELECT set_config('search_path',$1,true)", prev[0])
+	return st, err
+}
+
+func (c *dbConn) sqliteState(ctx context.Context, content bool, st *dbState) error {
+	lines, err := c.strings(ctx, `SELECT type||' '||name||' '||tbl_name||' '||coalesce(sql,'') FROM sqlite_schema
+		WHERE name NOT LIKE 'sqlite\_%' ESCAPE '\' AND tbl_name<>'`+markerTable+`'`)
+	if err != nil {
+		return err
+	}
+	slices.Sort(lines)
+	st.Schema = append(st.Schema, lines...)
+	tables, err := c.strings(ctx, `SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite\_%' ESCAPE '\' AND name<>'`+markerTable+`'`)
+	if err != nil {
+		return err
+	}
+	for _, t := range tables {
+		cols, err := c.strings(ctx, `SELECT name FROM pragma_table_info(?) ORDER BY cid`, t)
+		if err != nil {
+			return err
+		}
+		q := func(s string) string { return `"` + strings.ReplaceAll(s, `"`, `""`) + `"` }
+		exprs := make([]string, len(cols))
+		for i, col := range cols {
+			exprs[i] = "typeof(" + q(col) + ")||quote(" + q(col) + ")"
+		}
+		ts, err := c.table(ctx, q(t), "SELECT "+strings.Join(exprs, "||','||")+" FROM "+q(t), cols, content)
+		if err != nil {
+			return err
+		}
+		st.Tables[t] = ts
+	}
+	return nil
+}
+
+// table counts rows and optionally adds up their hashes: the sum does not
+// depend on row order, and unlike XOR it sees duplicated rows.
+func (c *dbConn) table(ctx context.Context, name, rowQuery string, cols []string, content bool) (tableState, error) {
+	ts := tableState{Columns: cols}
+	if !content || len(cols) == 0 {
+		return ts, c.conn.QueryRowContext(ctx, "SELECT count(*) FROM "+name).Scan(&ts.Rows)
+	}
+	rows, err := c.conn.QueryContext(ctx, rowQuery)
+	if err != nil {
+		return ts, err
+	}
+	defer rows.Close()
+	sum := new(big.Int)
+	for rows.Next() {
+		var row string
+		if err := rows.Scan(&row); err != nil {
+			return ts, err
+		}
+		h := sha256.Sum256([]byte(row))
+		sum.Add(sum, new(big.Int).SetBytes(h[:]))
+		ts.Rows++
+	}
+	sum.Mod(sum, new(big.Int).Lsh(big.NewInt(1), 256))
+	ts.Content = fmt.Sprintf("%064x", sum)
+	return ts, rows.Err()
+}
+
+// checkInvariants returns the configured invariants that do not hold.
+func (c *dbConn) checkInvariants(ctx context.Context, invs []config.ShadowInvariant) ([]string, error) {
+	var failed []string
+	for _, inv := range invs {
+		got, err := c.scalar(ctx, inv.Query)
+		if err != nil {
+			return nil, fmt.Errorf("invariant %s: %w", inv.Name, err)
+		}
+		if got != inv.Equals {
+			failed = append(failed, fmt.Sprintf("invariant %s: got %s, want %s", inv.Name, got, inv.Equals))
+		}
+	}
+	return failed, nil
+}
+
+// scalar runs a query that must return exactly one row and column.
+func (c *dbConn) scalar(ctx context.Context, q string) (string, error) {
+	rows, err := c.conn.QueryContext(ctx, q)
+	if err != nil {
+		return "", err
+	}
+	defer rows.Close()
+	var v any
+	n := 0
+	for ; rows.Next(); n++ {
+		if err := rows.Scan(&v); err != nil {
+			return "", err
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return "", err
+	}
+	if n != 1 {
+		return "", fmt.Errorf("query returned %d rows, want 1", n)
+	}
+	switch x := v.(type) {
+	case nil:
+		return "NULL", nil
+	case []byte:
+		return string(x), nil
+	default:
+		return fmt.Sprint(x), nil
+	}
+}
+
+func (c *dbConn) ensureMarker(ctx context.Context) error {
+	return c.exec(ctx, `CREATE TABLE IF NOT EXISTS `+markerTable+` (session_id TEXT PRIMARY KEY, changes_digest TEXT NOT NULL, applied_at TEXT NOT NULL)`)
+}
+
+func (c *dbConn) mark(ctx context.Context, session, changesDigest, at string) error {
+	q := `INSERT INTO ` + markerTable + ` VALUES (?,?,?)`
+	if c.dialect == "postgres" {
+		q = `INSERT INTO ` + markerTable + ` VALUES ($1,$2,$3)`
+	}
+	return c.exec(ctx, q, session, changesDigest, at)
+}
+
+// applied reports whether production already holds the session's changes.
+func (c *dbConn) applied(ctx context.Context, session, changesDigest string) (bool, error) {
+	exists, arg := `SELECT name FROM sqlite_schema WHERE type='table' AND name='`+markerTable+`'`, "?"
+	if c.dialect == "postgres" {
+		exists, arg = `SELECT 'x' WHERE to_regclass('`+markerTable+`') IS NOT NULL`, "$1"
+	}
+	if found, err := c.strings(ctx, exists); err != nil || len(found) == 0 {
+		return false, err
+	}
+	got, err := c.strings(ctx, `SELECT changes_digest FROM `+markerTable+` WHERE session_id=`+arg, session)
+	if err != nil || len(got) == 0 {
+		return false, err
+	}
+	if got[0] != changesDigest {
+		return false, errors.New("shadow: production records other changes for this session")
+	}
+	return true, nil
+}
+
+// --- SQLite ---
+
+type sqliteDB struct{ path string }
+
+func (d sqliteDB) production(ctx context.Context) (*dbConn, error) {
+	return openConn(ctx, "sqlite", d.path)
+}
+
+func (d sqliteDB) snapshot(ctx context.Context, file string) error {
+	c, err := d.production(ctx)
+	if err != nil {
+		return err
+	}
+	defer c.close()
+	if err := c.exec(ctx, "VACUUM INTO ?", file); err != nil {
+		return fmt.Errorf("shadow: snapshot: %w", err)
+	}
+	return os.Chmod(file, 0o600)
+}
+
+// A SQLite clone's name is its file path.
+func (d sqliteDB) clone(_ context.Context, snapshot, name string) (dbAccess, error) {
+	src, err := os.Open(snapshot)
+	if err != nil {
+		return dbAccess{}, errors.New("shadow: the snapshot is missing")
+	}
+	defer src.Close()
+	dst, err := os.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return dbAccess{}, errors.New("shadow: cannot create the shadow database")
+	}
+	_, err = io.Copy(dst, src)
+	return dbAccess{Driver: "sqlite", Database: name}, errors.Join(err, dst.Close())
+}
+
+func (d sqliteDB) drop(_ context.Context, name string) error {
+	for _, suffix := range []string{"", "-wal", "-shm", "-journal"} {
+		if err := os.Remove(name + suffix); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
+}
+
+// --- PostgreSQL ---
+
+// pgDB clones with pg_dump, not CREATE DATABASE ... TEMPLATE: a template must
+// have no other connections and refuses new ones while it is copied, so
+// cloning a live production database that way would take it offline.
+type pgDB struct {
+	dsn    string
+	url    *url.URL
+	cfg    *pgx.ConnConfig
+	binDir string
+}
+
+func (d pgDB) production(ctx context.Context) (*dbConn, error) {
+	return openConn(ctx, "postgres", d.dsn)
+}
+
+func (d pgDB) tool(ctx context.Context, name, user, password, dbname string, args ...string) error {
+	if d.binDir != "" {
+		name = filepath.Join(d.binDir, name)
+	}
+	cmd := exec.CommandContext(ctx, name, args...)
+	// The password travels in the environment: arguments are visible to others.
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "LC_ALL=C", "PGCONNECT_TIMEOUT=10", "PGHOST=" + d.cfg.Host, "PGPORT=" + strconv.Itoa(int(d.cfg.Port)),
+		"PGUSER=" + user, "PGPASSWORD=" + password, "PGDATABASE=" + dbname}
+	for k, env := range map[string]string{"sslmode": "PGSSLMODE", "sslrootcert": "PGSSLROOTCERT"} {
+		if v := d.url.Query().Get(k); v != "" {
+			cmd.Env = append(cmd.Env, env+"="+v)
+		}
+	}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		msg := strings.TrimSpace(string(out))
+		return fmt.Errorf("shadow: %s failed: %w: %s", filepath.Base(name), err, msg[:min(len(msg), 500)])
+	}
+	return nil
+}
+
+func (d pgDB) snapshot(ctx context.Context, file string) error {
+	f, err := os.OpenFile(file, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	_ = f.Close()
+	return d.tool(ctx, "pg_dump", d.cfg.User, d.cfg.Password, d.cfg.Database,
+		"--format=custom", "--no-owner", "--no-privileges", "--no-password", "--exclude-table=*."+markerTable, "--file="+file)
+}
+
+func ident(s string) string { return pgx.Identifier{s}.Sanitize() }
+
+// clone makes a database owned by a new role of the same name. The role can
+// reach nothing else: if it could connect to production, clone fails.
+func (d pgDB) clone(ctx context.Context, snapshot, name string) (_ dbAccess, err error) {
+	var secret [24]byte
+	if _, err := rand.Read(secret[:]); err != nil {
+		return dbAccess{}, err
+	}
+	password := hex.EncodeToString(secret[:])
+	c, err := d.production(ctx)
+	if err != nil {
+		return dbAccess{}, err
+	}
+	defer c.close()
+	defer func() {
+		if err != nil {
+			dropCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+			defer cancel()
+			err = errors.Join(err, d.drop(dropCtx, name))
+		}
+	}()
+	if err := c.exec(ctx, "CREATE ROLE "+ident(name)+" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION PASSWORD '"+password+"'"); err != nil {
+		return dbAccess{}, fmt.Errorf("shadow: create role: %w", err)
+	}
+	var reachable bool
+	if err := c.conn.QueryRowContext(ctx, "SELECT has_database_privilege($1, current_database(), 'CONNECT')", name).Scan(&reachable); err != nil {
+		return dbAccess{}, err
+	}
+	if reachable {
+		return dbAccess{}, fmt.Errorf("shadow: a new role can connect to production; run REVOKE CONNECT ON DATABASE %s FROM PUBLIC and grant CONNECT to the application's roles", ident(d.cfg.Database))
+	}
+	var enc, collate, ctype string
+	if err := c.conn.QueryRowContext(ctx, "SELECT pg_encoding_to_char(encoding), datcollate, datctype FROM pg_database WHERE datname=current_database()").Scan(&enc, &collate, &ctype); err != nil {
+		return dbAccess{}, err
+	}
+	lit := func(s string) string { return "'" + strings.ReplaceAll(s, "'", "''") + "'" }
+	for _, q := range []string{
+		"GRANT " + ident(name) + " TO CURRENT_USER",
+		"CREATE DATABASE " + ident(name) + " OWNER " + ident(name) + " TEMPLATE template0 ENCODING " + lit(enc) + " LC_COLLATE " + lit(collate) + " LC_CTYPE " + lit(ctype),
+		"REVOKE ALL ON DATABASE " + ident(name) + " FROM PUBLIC",
+	} {
+		if err := c.exec(ctx, q); err != nil {
+			return dbAccess{}, fmt.Errorf("shadow: create database: %w", err)
+		}
+	}
+	if err := d.tool(ctx, "pg_restore", name, password, name,
+		"--no-owner", "--no-privileges", "--no-comments", "--no-password", "--exit-on-error", "--single-transaction", "--dbname="+name, snapshot); err != nil {
+		return dbAccess{}, err
+	}
+	u := *d.url
+	u.User = url.UserPassword(name, password)
+	u.Path = "/" + name
+	q := u.Query()
+	for _, k := range []string{"user", "password", "dbname", "database"} {
+		q.Del(k)
+	}
+	u.RawQuery = q.Encode()
+	return dbAccess{Driver: "postgres", Database: u.String()}, nil
+}
+
+func (d pgDB) drop(ctx context.Context, name string) error {
+	c, err := d.production(ctx)
+	if err != nil {
+		return err
+	}
+	defer c.close()
+	if err := c.exec(ctx, "DROP DATABASE IF EXISTS "+ident(name)+" WITH (FORCE)"); err != nil {
+		return fmt.Errorf("shadow: drop database: %w", err)
+	}
+	if err := c.exec(ctx, "DROP ROLE IF EXISTS "+ident(name)); err != nil {
+		return fmt.Errorf("shadow: drop role: %w", err)
+	}
+	return nil
+}
