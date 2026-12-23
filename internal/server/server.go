@@ -79,6 +79,10 @@ type Options struct {
 	// as the server's OS user and can read any file that user can read,
 	// including file-provider secrets. It gives no credential isolation.
 	AllowShellActions bool
+	// AllowLocalShadowVerify lets authenticated operators run the verify
+	// command of a shadow app on this host. Off by default. The command is NOT
+	// sandboxed and usually runs code that an agent wrote.
+	AllowLocalShadowVerify bool
 	// Warnings receives startup warnings (default os.Stderr).
 	Warnings io.Writer
 	// IFCEnvelopeKeys are Ed25519 keys, besides the server identity, whose
@@ -92,26 +96,28 @@ type Options struct {
 // Server exposes the headless transparent REST effect proxy (/proxy/<target>/*),
 // Streamable-HTTP MCP proxy (/mcp/<target>), and Control Plane REST + SSE API (/v1/*).
 type Server struct {
-	publicURL     string
-	requireDPoP   bool
-	allowCNOnly   bool
-	trustedProxy  bool
-	allowShell    bool
-	dpop          *lease.DPoPVerifier
-	notifyWebhook *notify.Webhook
-	webhookURL    string
-	webhookFormat notify.Format
-	webhookChatID string
-	speculation   *speculate.Cache
-	gitFence      *gitfence.Controller
-	cfg           *config.Config
-	store         store.Backend
-	identity      *proof.Identity
-	engine        *engine.Engine
-	notifier      *alert.Notifier
-	auth          AuthConfig
-	maxBodyBytes  int64
-	ownerID       string
+	publicURL    string
+	requireDPoP  bool
+	allowCNOnly  bool
+	trustedProxy bool
+	allowShell   bool
+	// allowShadowVerify permits the unsandboxed shadow verify command.
+	allowShadowVerify bool
+	dpop              *lease.DPoPVerifier
+	notifyWebhook     *notify.Webhook
+	webhookURL        string
+	webhookFormat     notify.Format
+	webhookChatID     string
+	speculation       *speculate.Cache
+	gitFence          *gitfence.Controller
+	cfg               *config.Config
+	store             store.Backend
+	identity          *proof.Identity
+	engine            *engine.Engine
+	notifier          *alert.Notifier
+	auth              AuthConfig
+	maxBodyBytes      int64
+	ownerID           string
 	// pendingStaleAfter bounds how long a crashed creator can hold a key in PENDING.
 	pendingStaleAfter time.Duration
 	workDir           string
@@ -258,6 +264,14 @@ func New(opts Options) *Server {
 		}
 		fmt.Fprint(warn, ShellActionsWarning)
 	}
+	s.allowShadowVerify = opts.AllowLocalShadowVerify
+	if s.allowShadowVerify {
+		warn := opts.Warnings
+		if warn == nil {
+			warn = os.Stderr
+		}
+		fmt.Fprint(warn, LocalShadowVerifyWarning)
+	}
 	s.registerRoutes()
 	return s
 }
@@ -269,6 +283,18 @@ WARNING: --allow-shell-actions is ON. HTTP approve/probe routes will execute
 configured shell commands on this host. Shell actions are NOT SANDBOXED: they
 run as the server's OS user, can read any file that user can (including
 file-provider secrets), and provide NO credential isolation.
+!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
+`
+
+// LocalShadowVerifyWarning is printed at startup when shadow sessions may run
+// their verify command on this host.
+const LocalShadowVerifyWarning = `
+!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
+WARNING: --allow-local-shadow-verify is ON. When an operator verifies a shadow
+session, its verify command runs on this host, usually on CODE WRITTEN BY AN
+AGENT. It is NOT SANDBOXED: it runs as the server's OS user and can read any
+file that user can, including the signing key and production databases. Read
+the change before you verify it, or run this server where that is acceptable.
 !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
 `
 
@@ -1045,7 +1071,6 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	canonBody, _ := identity.CanonicalArgsJSON(bodyBytes)
 	inputs := map[string]string{
 		"_seigo_target":       targetName,
 		"_seigo_submitter":    principal.Principal,
@@ -1061,12 +1086,7 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 	bindIFCContext(inputs, r, principal)
 	// InputHash binds the key to the immutable canonical descriptor (target, method, path+query, body)
 	// and to the IFC context the request was admitted under.
-	descriptor := map[string]string{
-		"target": targetName,
-		"method": r.Method,
-		"path":   opPath,
-		"body":   string(canonBody),
-	}
+	descriptor := restDescriptor(targetName, r.Method, cleanPath, canonQuery, bodyBytes)
 	descriptorHash, _ := admittedInputHash(descriptor, inputs)
 	tenantID := s.tenantFromRequest(r)
 	scopedKey := scopedIdempotencyKey(tenantID, opKey)
@@ -2116,7 +2136,8 @@ func (s *Server) handleHTTPMCPProxy(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": fmt.Sprintf("unknown mcp target %q", targetName)})
 		return
 	}
-	if r.Method == http.MethodPost && s.refuseExclusive(w, r, targetName) {
+	// Whatever the HTTP method: the body decides what an MCP request does.
+	if s.refuseExclusive(w, r, targetName) {
 		return
 	}
 
@@ -2740,6 +2761,14 @@ type captureResponseWriter struct {
 	header http.Header
 	body   bytes.Buffer
 	status int
+}
+
+// code returns the response status; a body without WriteHeader means 200.
+func (c *captureResponseWriter) code() int {
+	if c.status == 0 {
+		return http.StatusOK
+	}
+	return c.status
 }
 
 func (c *captureResponseWriter) Header() http.Header         { return c.header }

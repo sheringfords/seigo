@@ -398,3 +398,36 @@ func TestProxyLargeFramesAndServerNotifications(t *testing.T) {
 		t.Fatalf("expected intact >160KB response frame, got len=%d", len(lines[1]))
 	}
 }
+
+// `exclusive: true` on a shadow target also binds the standalone stdio proxy.
+func TestProxyRefusesWritesToExclusiveShadowTarget(t *testing.T) {
+	dir := t.TempDir()
+	id, _, err := proof.LoadOrCreateIdentity(filepath.Join(dir, config.DefaultStateDir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(filepath.Join(dir, config.DefaultStateDir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+	for _, exclusive := range []bool{true, false} {
+		cfg := &config.Config{Version: 1}
+		cfg.Shadow = &config.ShadowConfig{Apps: map[string]config.ShadowApp{"app": {API: []config.ShadowAPI{{Target: "ledger-mcp", Exclusive: exclusive}}}}}
+		p, err := proxy.New(proxy.Options{Scope: "ledger-mcp", CallTimeout: 2 * time.Second, WorkDir: dir, Store: st, Identity: id, Config: cfg, TrustToolAnnotations: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		down := &fakeDownstream{}
+		lines := runProxySession(t, p, down, []string{
+			`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`,
+			`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`,
+			`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_balance","arguments":{}}}`,
+			`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"transfer_funds","arguments":{"amount":50}}}`,
+		})
+		refused := strings.Contains(strings.Join(lines, "\n"), "shadow_only")
+		if refused != exclusive || (down.writeCalls.Load() == 0) != exclusive || down.readCalls.Load() != 1 {
+			t.Fatalf("exclusive=%v: %d writes, %d reads\n%s", exclusive, down.writeCalls.Load(), down.readCalls.Load(), strings.Join(lines, "\n"))
+		}
+	}
+}

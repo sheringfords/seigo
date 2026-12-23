@@ -133,10 +133,10 @@ func splitSQL(dialect, src string) ([]statement, error) {
 			}
 			words = append(words, w)
 			i = j
-		case c == '.':
-			words = append(words, ".")
+		case c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v':
 			i++
-		default:
+		default: // punctuation, so that neighbours in words are neighbours in src
+			words = append(words, src[i:i+1])
 			i++
 		}
 	}
@@ -163,6 +163,11 @@ func checkStatement(dialect string, words []string) error {
 			return fmt.Errorf("%w: REPLACE conflict handling; use ON CONFLICT DO UPDATE", ErrForbiddenSQL)
 		}
 	}
+	if dialect == "postgres" {
+		if err := checkRoutines(words); err != nil {
+			return err
+		}
+	}
 	verb := strings.ToUpper(words[0])
 	switch verb {
 	case "INSERT", "UPDATE", "DELETE":
@@ -180,6 +185,87 @@ func checkStatement(dialect string, words []string) error {
 	}
 	return fmt.Errorf("%w: only INSERT, UPDATE, DELETE and CREATE, ALTER or DROP of %s (found %s)",
 		ErrForbiddenSQL, strings.Join(allowedDDL[dialect], ", "), strings.Join(words[:min(2, len(words))], " "))
+}
+
+func wordSet(s string) map[string]bool {
+	m := map[string]bool{}
+	for _, w := range strings.Fields(s) {
+		m[w] = true
+	}
+	return m
+}
+
+// beforeParen lists the names that may stand before "(" in PostgreSQL: words
+// of the grammar, types with a length, and built-in functions that only
+// compute a value.
+var beforeParen = wordSet(`
+	all and any array as between by case check conflict default distinct do else end enum except exclude exists filter from
+	group having ilike in include insert intersect into is join key lateral like limit not nothing nulls offset on only or
+	over overlaps partition primary range recursive references returning row rows select set similar some then to union
+	unique using values when where window with within list hash collate escape
+	bit char character decimal float interval numeric time timestamp timestamptz varbit varchar varying
+	abs age array_agg array_append array_cat array_length array_position array_remove array_to_string avg bool_and bool_or
+	btrim cardinality cast ceil ceiling char_length character_length coalesce concat concat_ws count date_part date_trunc
+	decode dense_rank div encode exp extract first_value floor format gen_random_uuid generate_series greatest initcap
+	json_agg json_build_array json_build_object jsonb_agg jsonb_build_array jsonb_build_object jsonb_set lag last_value
+	lead least left length ln lower lpad ltrim make_date max md5 min mod nextval now ntile nullif octet_length overlay
+	position power rank regexp_replace repeat replace reverse right round row_number rpad rtrim setval sha256 sign
+	split_part sqrt string_agg string_to_array strpos substr substring sum to_char to_date to_number to_timestamp
+	translate trim trunc unnest upper`)
+
+var indexMethods = wordSet("btree hash gin gist brin spgist")
+
+// checkRoutines refuses a call of any function that beforeParen does not
+// name, above all one defined in the database: with production's rights it
+// could do anything. Triggers, defaults, views, operators and casts can still
+// run such code; they are part of the schema digest instead.
+func checkRoutines(words []string) error {
+	for i := 1; i < len(words); i++ {
+		if words[i] != "(" {
+			continue
+		}
+		name, start := words[i-1], i-1
+		if !isWord(name[0]) && name[0] != '"' {
+			continue // an operator, a comma or another parenthesis
+		}
+		for start >= 2 && words[start-1] == "." { // schema.name
+			start -= 2
+		}
+		prev := func(n int) string {
+			if start-n < 0 {
+				return ""
+			}
+			return strings.ToUpper(words[start-n])
+		}
+		lower := strings.ToLower(name)
+		switch {
+		case start == i-1 && (name[0] >= '0' && name[0] <= '9' || beforeParen[lower]):
+		case prev(1) == "USING" && indexMethods[lower]:
+		// A new or named relation, followed by its columns.
+		case prev(1) == "INTO", prev(1) == "TABLE", prev(1) == "VIEW", prev(1) == "REFERENCES", prev(1) == "AS",
+			prev(1) == "WITH", prev(1) == "RECURSIVE", prev(1) == "EXISTS" && prev(2) == "NOT" && prev(3) == "IF",
+			prev(1) == "ON" && indexTable(words) == start:
+		default:
+			return fmt.Errorf("%w: call of %s(); only common built-in functions are allowed", ErrForbiddenSQL, strings.TrimPrefix(name, `"`))
+		}
+	}
+	return nil
+}
+
+// indexTable returns where CREATE INDEX names its table, or -1.
+func indexTable(words []string) int {
+	isWord := func(i int, w string) bool { return i < len(words) && strings.EqualFold(words[i], w) }
+	if !isWord(0, "CREATE") || !isWord(1, "INDEX") && !(isWord(1, "UNIQUE") && isWord(2, "INDEX")) {
+		return -1
+	}
+	at := slices.IndexFunc(words, func(w string) bool { return strings.EqualFold(w, "ON") }) + 1
+	if at == 0 {
+		return -1
+	}
+	if isWord(at, "ONLY") {
+		at++
+	}
+	return at
 }
 
 // deletedTable returns the [schema.]table that a DELETE statement names.

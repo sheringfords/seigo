@@ -18,6 +18,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/protocol"
 )
 
@@ -236,7 +237,9 @@ func RunVerification(ctx context.Context, command []string, dir string, env []st
 	}
 	cmd := exec.CommandContext(ctx, command[0], command[1:]...)
 	cmd.Dir = dir
-	cmd.Env = gitEnv(env...)
+	// Nothing of the server's own environment but PATH, and no broker secret
+	// even if a caller passes one.
+	cmd.Env = config.FilterEnv(gitEnv(env...))
 	cmd.Stdout = output
 	cmd.Stderr = output
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}

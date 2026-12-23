@@ -86,14 +86,27 @@ func TestShadowProductionPostgres(t *testing.T) {
 		return text(root, `SELECT coalesce((SELECT string_agg(datname, ',') FROM pg_database WHERE datname ~ '^seigo_(shadow|verify)_'),'')||coalesce((SELECT string_agg(rolname, ',') FROM pg_roles WHERE rolname ~ '^seigo_(shadow|verify)_'),'')`)
 	}
 
-	// Production must not be open to every role of the cluster.
-	if r := w.do("agent", "POST", "/v1/shadow/sessions", `{"app":"billing"}`); r.code != 500 || !strings.Contains(r.Det, "REVOKE CONNECT") {
-		t.Fatalf("clone from an open production database: %d %s", r.code, r.raw)
+	// No database of the cluster may be open to every role.
+	exec(root, "REVOKE CONNECT ON DATABASE shop FROM PUBLIC", "GRANT CONNECT ON DATABASE postgres TO PUBLIC") // also after an earlier run
+	if r := w.do("agent", "POST", "/v1/shadow/sessions", `{"app":"billing"}`); r.code != 500 || !strings.Contains(r.Det, "REVOKE CONNECT") || strings.Contains(r.Det, "shop") {
+		t.Fatalf("clone in a cluster with open databases: %d %s", r.code, r.raw)
 	}
 	if l := leftovers(); l != "" {
 		t.Fatalf("a failed creation left %s", l)
 	}
-	exec(root, "REVOKE CONNECT ON DATABASE shop FROM PUBLIC")
+	rows, err := root.Query("SELECT quote_ident(datname) FROM pg_database WHERE datallowconn")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var revokes []string
+	for rows.Next() {
+		var n string
+		if err := rows.Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		revokes = append(revokes, "REVOKE CONNECT ON DATABASE "+n+" FROM PUBLIC")
+	}
+	exec(root, revokes...)
 	before, beforeRef := state(), w.production().ref
 
 	r := w.want(w.do("agent", "POST", "/v1/shadow/sessions", `{"app":"billing"}`), 201, shadow.StateOpen)
@@ -112,13 +125,13 @@ func TestShadowProductionPostgres(t *testing.T) {
 	// Destructive, then trying to leave the transaction, then correct.
 	w.want(w.refund(id, "refund-2", refund2), 200, "")
 	w.commit(clone, map[string]string{"migrations/002_refunds.sql": "ALTER TABLE invoices ADD COLUMN refunded_cents int NOT NULL DEFAULT 0; DROP VIEW owed; ALTER TABLE invoices DROP COLUMN amount_cents;"})
-	w.failures(w.act("agent", id, "verify"), "drops column amount_cents")
+	w.failures(w.act("operator", id, "verify"), "drops column amount_cents")
 	w.commit(clone, map[string]string{"migrations/002_refunds.sql": "UPDATE invoices SET amount_cents = 0; COMMIT;"})
-	w.failures(w.act("agent", id, "verify"), "SQL not allowed")
+	w.failures(w.act("operator", id, "verify"), "SQL not allowed")
 	w.commit(clone, map[string]string{"migrations/002_refunds.sql": "INSERT INTO invoices (customer_id, amount_cents) VALUES (99, 5);"})
-	w.failures(w.act("agent", id, "verify"), "foreign key") // deferred, still caught
+	w.failures(w.act("operator", id, "verify"), "foreign key") // deferred, still caught
 	w.commit(clone, map[string]string{"migrations/002_refunds.sql": "ALTER TABLE invoices ADD COLUMN refunded_cents int NOT NULL DEFAULT 0;\nUPDATE invoices SET refunded_cents = 2500 WHERE id = 2;\nCREATE INDEX invoices_customer ON invoices (customer_id);"})
-	w.want(w.act("agent", id, "verify"), 200, shadow.StateVerified)
+	w.want(w.act("operator", id, "verify"), 200, shadow.StateVerified)
 	if state() != before || w.api.count() != 0 || w.production().ref != beforeRef {
 		t.Fatal("production changed before the promotion")
 	}

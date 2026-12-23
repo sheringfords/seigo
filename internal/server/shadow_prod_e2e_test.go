@@ -178,7 +178,7 @@ func newShadowWorld(t *testing.T) *shadowWorld {
 		}
 		return m
 	}
-	w.opts = Options{Config: w.cfg, Store: st, Identity: id, StateDir: stateDir, WorkDir: root, Now: w.now,
+	w.opts = Options{AllowLocalShadowVerify: true, Warnings: io.Discard, Config: w.cfg, Store: st, Identity: id, StateDir: stateDir, WorkDir: root, Now: w.now,
 		Auth: AuthConfig{AgentTokens: tok("agent", "other-agent", "foreign-agent"), OperatorTokens: tok("steward", "operator", "foreign-steward"),
 			PrincipalTenants: map[string]string{"foreign-agent": "acme", "foreign-steward": "acme"}}}
 	w.srv = New(w.opts)
@@ -301,7 +301,7 @@ func (w *shadowWorld) ready() string {
 	id, clone := w.create("billing")
 	w.commit(clone, map[string]string{"migrations/002_refunds.sql": goodMigration, "refunds.py": "def refund():\n    return True\n"})
 	w.want(w.refund(id, "refund-2", refund2), 200, "")
-	w.want(w.act("agent", id, "verify"), 200, shadow.StateVerified)
+	w.want(w.act("operator", id, "verify"), 200, shadow.StateVerified)
 	return id
 }
 
@@ -411,7 +411,7 @@ func TestShadowProductionFullStory(t *testing.T) {
 			t.Fatalf("violation: %d %s", r.code, r.raw)
 		}
 	}
-	w.failures(w.act("agent", id, "verify"), "duplicate of call 1", "already used for a different call", "denied by the target's policy", "does not allow",
+	w.failures(w.act("operator", id, "verify"), "duplicate of call 1", "already used for a different call", "denied by the target's policy", "does not allow",
 		"deletes rows from invoices", "drops column name of customers")
 	w.want(w.act("steward", id, "promote"), 409, "")
 	w.unchanged(before)
@@ -423,11 +423,11 @@ func TestShadowProductionFullStory(t *testing.T) {
 	w.commit(clone, map[string]string{"migrations/002_refunds.sql": goodMigration, "test_refunds.py": fmt.Sprintf(uses, "format_money")})
 	run(t, w.repo, "sh", "-c", "sed -i.bak s/format_money/format_cents/ billing.py test_billing.py && rm *.bak && git commit -qam rename")
 	before.ref = run(t, w.repo, "git", "rev-parse", "main")
-	w.failures(w.act("agent", id, "verify"), "verification command exited")
+	w.failures(w.act("operator", id, "verify"), "verification command exited")
 	w.unchanged(before)
 
 	w.commit(clone, map[string]string{"test_refunds.py": fmt.Sprintf(uses, "format_cents")})
-	v := w.want(w.act("agent", id, "verify"), 200, shadow.StateVerified)
+	v := w.want(w.act("operator", id, "verify"), 200, shadow.StateVerified)
 	wit := v.Sess.Witness
 	if err := wit.Verify(w.opts.Identity.PublicKey); err != nil {
 		t.Fatal(err)
@@ -723,7 +723,7 @@ func TestShadowAPIOutcomes(t *testing.T) {
 		id, _ := w.create("notify")
 		w.want(w.refund(id, "a", `{"amount":1}`), 200, "")
 		w.want(w.refund(id, "b", `{"amount":2}`), 200, "")
-		w.want(w.act("agent", id, "verify"), 200, shadow.StateVerified)
+		w.want(w.act("operator", id, "verify"), 200, shadow.StateVerified)
 		return id
 	}
 	t.Run("refused by the target", func(t *testing.T) {

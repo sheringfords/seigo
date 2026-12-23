@@ -43,7 +43,7 @@ An agent opens a *shadow session*. It gets a private clone of your Git repositor
 | :--- | :--- | :--- |
 | **create** | agent | Seigo makes the copies. |
 | **work** | agent | It commits code and migrations, and calls APIs. API calls are recorded and answered with a simulated reply; nothing is sent. |
-| **verify** | agent | Seigo merges the code with the latest `main`, applies the migrations to a fresh database copy, runs your tests on both together, and checks your rules (no lost rows, no duplicate or forbidden API calls). If everything passes, it signs the result. |
+| **verify** | an operator (the agent itself, if no command is run) | Seigo merges the code with the latest `main`, applies the migrations to a fresh database copy, runs your tests on both together, and checks your rules (no lost rows, no duplicate or forbidden API calls). If everything passes, it signs the result. |
 | **promote** | a person or service you name | Seigo re-checks the signature and production, moves the branch, commits the migration, sends each recorded API call once, and signs a receipt. Then it deletes the copies. |
 
 Each part is optional. An agent that only touches a database and an API, with no code repository, uses the same steps.
@@ -70,6 +70,7 @@ shadow:
       database:                          # optional
         driver: postgres
         dsn_env: BILLING_DSN             # the variable's name; only the server reads it
+        promotion_dsn_env: BILLING_APP_DSN # optional: a weaker login for promotions
         invariants:
           - { name: no negative invoice, query: "SELECT count(*) FROM invoices WHERE amount_cents < 0", equals: "0" }
       api:                               # optional
@@ -79,7 +80,7 @@ shadow:
 ```bash
 export SEIGO_TOKEN=<agent token>
 seigo shadow create --app billing        # prints the clone, the database URL and the session ID
-seigo shadow verify <session>
+SEIGO_TOKEN=<operator token> seigo shadow verify <session>
 SEIGO_TOKEN=<steward token> seigo shadow promote <session> > receipt.json
 seigo shadow check-receipt --public-key .seigo/signing.pub receipt.json
 ```
@@ -88,12 +89,12 @@ API calls go to `/v1/shadow/sessions/<session>/api/<target>/<path>`. Agents with
 
 **What it does not do:**
 
-- **It is not a sandbox.** The verification command runs the agent's code as the server's operating-system user. Run the agent, and ideally the server's verification, where production files and keys are out of reach.
+- **It is not a sandbox.** `verify_command` runs the agent's code as the server's operating-system user. It is therefore off: the server refuses it with `403` unless started with `--allow-local-shadow-verify`, and then only an operator may start it. The command gets none of the server's environment variables, but it can still read files and processes that user can read. Use the flag only for agents you trust with that, or on a machine that holds nothing else.
 - **The copy holds real data.** Nothing is masked.
-- **The three parts are not one transaction.** Until the branch moves (or, without code, until the database commits or the first API call is sent), any refusal leaves production unchanged. After that Seigo only goes forward: if it stops, promote again and it resumes without repeating anything. If an API finally refuses a call, the code and database stay promoted and the receipt says `complete: false`.
+- **The three parts are not one transaction.** Until the branch moves (or, without code, until the database commits or the first API call is sent), any refusal leaves production unchanged. After that Seigo only goes forward: if it stops, promote again and it resumes without repeating anything. It resumes only towards the same database and API addresses, under rules that still allow the calls, and for an author who is still enrolled; otherwise it waits for you. If an API finally refuses a call, the code and database stay promoted and the receipt says `complete: false`; `check-receipt` then fails unless you pass `--allow-partial`.
 - **API replies are simulated**, so a rehearsal cannot show how the real API would answer.
-- **PostgreSQL** needs `pg_dump` and `pg_restore` on the server, a login that may create databases and roles, and `REVOKE CONNECT ON DATABASE <prod> FROM PUBLIC`. Seigo refuses to clone otherwise.
-- **Only plain SQL is accepted:** `INSERT`, `UPDATE`, `DELETE`, and `CREATE`, `ALTER` or `DROP` of tables, indexes and views (on PostgreSQL also sequences and types). Functions, triggers and transaction control are refused.
+- **PostgreSQL** needs `pg_dump` and `pg_restore` on the server, a login that may create databases and roles, and `REVOKE CONNECT ON DATABASE <name> FROM PUBLIC` for *every* database in the cluster, including `postgres` and `template1`. Seigo refuses to clone otherwise. Set `promotion_dsn_env` to a second login that only owns the application's tables: promotions then run with that login's rights.
+- **Only plain SQL is accepted:** `INSERT`, `UPDATE`, `DELETE`, and `CREATE`, `ALTER` or `DROP` of tables, indexes and views (on PostgreSQL also sequences and types). Creating functions or triggers and transaction control are refused. On PostgreSQL, calls are limited to a list of common built-in functions.
 
 ---
 
@@ -221,7 +222,7 @@ seigo reconcile --auto <run-id>
 seigo proof <run-id> [--format terminal|markdown|json] [--state <dir>]
 seigo receipt verify <receipt.json> --trusted-key <pub.pem> [--require-terminal]
 seigo verify <proof.json>
-seigo serve [--listen 127.0.0.1:7700] [--state <dir>] [--dsn postgres://...] [--webhook <url>] [--allow-shell-actions]
+seigo serve [--listen 127.0.0.1:7700] [--state <dir>] [--dsn postgres://...] [--webhook <url>] [--allow-shell-actions] [--allow-local-shadow-verify]
 seigo connect --harness <claude|codex|cursor|mcp|http> --server <url> --target <name>
 seigo connect --stdio --server <url> --target <name>
 seigo proxy [--scope <name>] [--state <dir>] [--trust-tool-annotations] [--passthrough-methods m1,m2] -- <downstream-mcp-cmd> [args...]
