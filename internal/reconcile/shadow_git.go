@@ -28,6 +28,18 @@ func ResolveCommit(ctx context.Context, repo, ref string) (string, error) {
 	return resolveCommit(ctx, repo, ref)
 }
 
+// ResolveTree returns the tree of a full commit ID.
+func ResolveTree(ctx context.Context, repo, commit string) (string, error) {
+	if !gitOID.MatchString(commit) {
+		return "", errors.New("shadow: invalid commit ID")
+	}
+	tree, err := gitRun(ctx, repo, nil, "rev-parse", "--verify", "--end-of-options", commit+"^{tree}")
+	if err != nil || !gitOID.MatchString(tree) {
+		return "", errors.New("shadow: cannot resolve the commit's tree")
+	}
+	return tree, nil
+}
+
 // CloneShadow makes an independent clone of repo in dir with branch checked out
 // at base and no remote. The clone shares no files with repo.
 func CloneShadow(ctx context.Context, repo, dir, targetRef, branch, base string) error {

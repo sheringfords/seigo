@@ -3,6 +3,8 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net"
+	"net/url"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -48,16 +50,61 @@ type ShadowApp struct {
 	VerifyTimeout string   `yaml:"verify_timeout,omitempty"` // default 5m
 
 	Replay *ShadowReplay `yaml:"replay,omitempty"`
+
+	// VerifierURL names an external verifier (seigo verifier serve) that runs
+	// the verify and serve commands instead of this server. It receives the
+	// code tree, the database copy and the recorded traffic, so it must be
+	// https, or http on a loopback IP address. The server never falls back to
+	// running them itself.
+	VerifierURL string `yaml:"verifier_url,omitempty"`
+	// VerifierWorkerID is the enrolled worker whose attestations count.
+	VerifierWorkerID string `yaml:"verifier_worker_id,omitempty"`
+	// VerifierCAFile is a PEM file to trust instead of the system's roots.
+	VerifierCAFile string `yaml:"verifier_ca_file,omitempty"`
+}
+
+// Executes reports whether verifying the app can run its author's code.
+func (a ShadowApp) Executes() bool { return len(a.VerifyCommand) > 0 || a.Replay != nil }
+
+// LoopbackHost reports whether host is a loopback IP address. A name such as
+// localhost does not count: what it resolves to can change.
+func LoopbackHost(host string) bool {
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func (a ShadowApp) validateVerifier() error {
+	if a.VerifierURL == "" {
+		if a.VerifierWorkerID != "" || a.VerifierCAFile != "" {
+			return errors.New("verifier_worker_id and verifier_ca_file need a verifier_url")
+		}
+		return nil
+	}
+	u, err := url.Parse(a.VerifierURL)
+	if err != nil || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" ||
+		u.Scheme != "https" && !(u.Scheme == "http" && LoopbackHost(u.Hostname())) {
+		return errors.New("verifier_url must be https, or http on a loopback IP address, without user, query or fragment")
+	}
+	if id := a.VerifierWorkerID; id == "" || id != strings.TrimSpace(id) || id == "*" {
+		return errors.New("verifier_url needs verifier_worker_id, the enrolled worker's ID")
+	}
+	if !a.Executes() {
+		return errors.New("verifier_url needs a verify_command or replay: there is nothing else to run")
+	}
+	return nil
 }
 
 // ShadowReplay makes verification send recorded read-only traffic to the
 // candidate and compare its answers with the recorded ones.
 type ShadowReplay struct {
 	// ServeCommand is an operator-chosen argv that serves the app over HTTP on
-	// the address in SEIGO_SHADOW_ADDR (127.0.0.1:port), with the changed
-	// database copy in SEIGO_SHADOW_DATABASE. With a repository it runs in the
-	// combined code tree, otherwise in an empty directory. Like verify_command
-	// it is NOT sandboxed and needs --allow-local-shadow-verify and an operator.
+	// the address in SEIGO_SHADOW_ADDR, with the changed database copy in
+	// SEIGO_SHADOW_DATABASE. That address is 127.0.0.1:0: the command binds any
+	// free port and writes the address it got, and a newline, to the file named
+	// by SEIGO_SHADOW_ADDR_FILE. The port of a command that does not is looked
+	// up with lsof, where that is installed. With a repository the command runs
+	// in the combined code tree, otherwise in an empty directory. Like
+	// verify_command, it is NOT sandboxed and needs --allow-local-shadow-verify and an operator.
 	ServeCommand []string `yaml:"serve_command"`
 	// Capture lists the targets that lead to this app's production. Seigo
 	// records read-only calls that callers of the app's tenant send to them.
@@ -228,6 +275,9 @@ func (c *Config) validateShadowApp(a ShadowApp) error {
 	}
 	if len(a.VerifyCommand) > 0 && a.VerifyCommand[0] == "" {
 		return errors.New("verify_command has an empty executable")
+	}
+	if err := a.validateVerifier(); err != nil {
+		return err
 	}
 	if a.Repository != "" {
 		if !filepath.IsAbs(a.Repository) {

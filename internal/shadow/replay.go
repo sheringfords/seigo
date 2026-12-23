@@ -11,8 +11,10 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -602,6 +604,9 @@ func (m *Manager) traffic(ctx context.Context, tenant, app string) ([]TrafficIte
 	if m.Guards == nil {
 		return nil, errNoGuardStore
 	}
+	if m.Settle != nil {
+		m.Settle(ctx)
+	}
 	rows, err := m.Guards.ListShadowTraffic(ctx, tenant, app)
 	if err != nil {
 		return nil, err
@@ -698,56 +703,82 @@ func (m *Manager) DeleteTraffic(ctx context.Context, c Caller, name, id string) 
 // replayApplies reports whether the session can change what the app answers.
 func replayApplies(s *Session) bool { return s.Surfaces.Code || s.Surfaces.Database }
 
-// replay serves the candidate and replays the corpus to it. Everything but a
-// complete match is a failure in the report.
-func (m *Manager) replay(ctx context.Context, app config.ShadowApp, s *Session, rules []Rule, changes []Change, env []string, r *Report, w *Witness) error {
+// replayJob is what a replay needs besides the files and the database copy. An
+// external verifier receives it as it is.
+type replayJob struct {
+	Candidate string              `json:"candidate_digest"`
+	Items     []TrafficItem       `json:"items"`
+	Config    config.ShadowReplay `json:"config"`
+}
+
+// replayJob prepares the replay, or returns nil when there is nothing to run,
+// which can be a failure in the report.
+func (m *Manager) replayJob(ctx context.Context, app config.ShadowApp, s *Session, rules []Rule, changes []Change, r *Report, w *Witness) (*replayJob, error) {
 	if !replayApplies(s) {
-		return nil
+		return nil, nil
 	}
 	if app.Replay == nil {
 		if slices.ContainsFunc(rules, func(r Rule) bool { return r.Fixture != nil }) {
 			r.fail("the app has replay rules, but replay is no longer configured")
 		}
-		return nil
+		return nil, nil
 	}
 	recorded, err := m.traffic(ctx, s.Tenant, s.App)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	items := corpus(recorded, rules)
 	if len(items) == 0 {
 		r.fail("replay is required, but no traffic is recorded for this app; send reads through Seigo or register a fixture")
-		return nil
+		return nil, nil
 	}
-	out := &tail{}
-	base, stop, err := m.serve(ctx, app, s, env, out, w)
-	if ctx.Err() != nil {
-		err = ctx.Err()
-	}
-	if err != nil {
-		if errors.Is(err, errNotServing) {
-			r.ServeOutput = proof.RedactTextSecrets(string(out.b))
-			r.fail(errNotServing.Error())
-			return nil
-		}
-		return err
-	}
-	defer stop()
-	rep := &ReplayReport{Total: len(items), Regressions: []Regression{},
-		Candidate: digest("seigo.shadow-candidate.v1", []string{s.ID, w.CombinedTree, changesDigest(changes)})}
+	return &replayJob{Candidate: candidateDigest(s.ID, w.CombinedTree, changes), Items: items, Config: *app.Replay}, nil
+}
+
+// candidateDigest names what is under test: the session, the files (the
+// combined tree, or the target's current tree in a session without code) and
+// the database changes.
+func candidateDigest(session, tree string, changes []Change) string {
+	return digest("seigo.shadow-candidate.v1", []string{session, tree, changesDigest(changes)})
+}
+
+func (j replayJob) corpus() string {
 	type entry struct {
 		Rule string   `json:"rule"`
 		X    Exchange `json:"x"`
 	}
 	var sent []entry
+	for _, it := range j.Items {
+		sent = append(sent, entry{it.RuleID, it.Exchange})
+	}
+	return digest("seigo.shadow-corpus.v1", sent)
+}
+
+// errNotServing and errStopped are the candidate's failures, not ours.
+var (
+	errNotServing = errors.New("replay: the serve command did not start serving: it must listen on SEIGO_SHADOW_ADDR (port 0 means any free port) and write the address it got to the file SEIGO_SHADOW_ADDR_FILE")
+	errStopped    = errors.New("replay: the serve command stopped before the replay ended")
+)
+
+// run serves the candidate from the files in work and sends it the corpus.
+// scratch is an empty directory of ours.
+func (j replayJob) run(ctx context.Context, command []string, work, scratch string, env []string, out io.Writer) (*ReplayReport, error) {
+	base, served, err := serve(ctx, command, work, scratch, env, out)
+	if ctx.Err() != nil {
+		err = ctx.Err()
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer served.Stop() // and wait until the output is complete
+	rep := &ReplayReport{Total: len(j.Items), Regressions: []Regression{}, Candidate: j.Candidate, Corpus: j.corpus()}
 	client := &http.Client{Timeout: replayCallLimit, Transport: &http.Transport{}, // no proxy from the environment
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	defer client.CloseIdleConnections()
-	for _, it := range items {
-		sent = append(sent, entry{it.RuleID, it.Exchange})
-		diffs := check(ctx, client, base, it.Exchange, app.Replay)
+	for _, it := range j.Items {
+		diffs := check(ctx, client, base, it.Exchange, &j.Config)
 		if ctx.Err() != nil {
-			return ctx.Err()
+			return nil, ctx.Err()
 		}
 		if len(diffs) == 0 {
 			rep.Passed++
@@ -755,80 +786,147 @@ func (m *Manager) replay(ctx context.Context, app config.ShadowApp, s *Session, 
 			rep.Regressions = append(rep.Regressions, Regression{it.ID, it.RuleID, it.Exchange.String(), diffs})
 		}
 	}
-	rep.Corpus = digest("seigo.shadow-corpus.v1", sent)
+	select {
+	case <-served.Exited: // whoever answered last was not the candidate
+		return nil, errStopped
+	default:
+	}
 	rep.Digest = rep.digest()
-	r.Replay, w.ReplayDigest = rep, rep.Digest
-	if rep.Passed != rep.Total {
-		stop()
+	return rep, nil
+}
+
+// local runs the job on this host and judges it.
+func (j replayJob) local(ctx context.Context, app config.ShadowApp, env []string, r *Report, w *Witness) error {
+	dir, err := os.MkdirTemp("", "seigo-replay-*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(dir)
+	work, err := materialize(ctx, app, w.CombinedTree, dir)
+	if err != nil {
+		return err
+	}
+	out := &tail{}
+	rep, err := j.run(ctx, app.Replay.ServeCommand, work, dir, env, out)
+	if errors.Is(err, errNotServing) || errors.Is(err, errStopped) {
+		r.fail(err.Error())
+	} else if err != nil {
+		return err
+	} else {
+		judge(rep, r, w)
+	}
+	if len(r.Failures) > 0 {
 		r.ServeOutput = proof.RedactTextSecrets(string(out.b))
-		r.fail(fmt.Sprintf("replay: %d of %d recorded requests are answered differently", rep.Total-rep.Passed, rep.Total))
-		for _, reg := range rep.Regressions[:min(maxDiffs, len(rep.Regressions))] {
-			why := ""
-			if reg.RuleID != "" {
-				why = " (disengagement rule " + reg.RuleID + ")"
-			}
-			r.fail("replay: " + reg.Request + why + ": " + strings.Join(reg.Diffs[:min(3, len(reg.Diffs))], "; "))
-		}
 	}
 	return nil
 }
 
-var errNotServing = errors.New("replay: the serve command did not start serving on SEIGO_SHADOW_ADDR")
-
-// serve starts the candidate. In an app with a repository it runs in the
-// combined tree, or in the current target tree when the session has no code.
-func (m *Manager) serve(ctx context.Context, app config.ShadowApp, s *Session, env []string, out io.Writer, w *Witness) (base string, stop func(), err error) {
-	dir, err := os.MkdirTemp("", "seigo-replay-*")
-	if err != nil {
-		return "", nil, err
-	}
-	defer func() {
-		if err != nil {
-			_ = os.RemoveAll(dir)
-		}
-	}()
+// materialize writes the files of a tree into dir/tree, or makes it empty.
+func materialize(ctx context.Context, app config.ShadowApp, tree, dir string) (string, error) {
 	work := filepath.Join(dir, "tree")
-	if err := os.Mkdir(work, 0o700); err != nil {
-		return "", nil, err
+	if err := os.Mkdir(work, 0o700); err != nil || tree == "" {
+		return work, err
 	}
-	if app.Repository != "" {
-		tree := w.CombinedTree
-		if !s.Surfaces.Code {
-			if tree, err = reconcile.ResolveCommit(ctx, app.Repository, app.TargetRef); err != nil {
-				return "", nil, err
-			}
+	return work, reconcile.MaterializeTree(ctx, app.Repository, tree, work, filepath.Join(dir, "index"))
+}
+
+// judge puts the replay into the report and the witness. Everything but a
+// complete match is a failure.
+func judge(rep *ReplayReport, r *Report, w *Witness) {
+	r.Replay, w.ReplayDigest = rep, rep.Digest
+	if rep.Passed == rep.Total {
+		return
+	}
+	r.fail(fmt.Sprintf("replay: %d of %d recorded requests are answered differently", rep.Total-rep.Passed, rep.Total))
+	for _, reg := range rep.Regressions[:min(maxDiffs, len(rep.Regressions))] {
+		why := ""
+		if reg.RuleID != "" {
+			why = " (disengagement rule " + reg.RuleID + ")"
 		}
-		if err := reconcile.MaterializeTree(ctx, app.Repository, tree, work, filepath.Join(dir, "index")); err != nil {
-			return "", nil, err
-		}
+		r.fail("replay: " + reg.Request + why + ": " + strings.Join(reg.Diffs[:min(3, len(reg.Diffs))], "; "))
 	}
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return "", nil, err
-	}
-	addr := l.Addr().String()
-	_ = l.Close()
-	exited, kill, err := reconcile.Serve(ctx, app.Replay.ServeCommand, work, append(slices.Clone(env), "SEIGO_SHADOW_ADDR="+addr), out)
+}
+
+// serve starts the candidate. It lets the system choose the port when the
+// candidate binds it: a port that Seigo chose and released could be taken by
+// another process first, whose answers would then be judged.
+func serve(ctx context.Context, command []string, work, scratch string, env []string, out io.Writer) (base string, served *reconcile.Served, err error) {
+	file := filepath.Join(scratch, "addr")
+	served, err = reconcile.Serve(ctx, command, work, append(slices.Clone(env), "SEIGO_SHADOW_ADDR=127.0.0.1:0", "SEIGO_SHADOW_ADDR_FILE="+file), out)
 	if err != nil {
 		return "", nil, errNotServing
 	}
-	for deadline := time.Now().Add(serveStartup); ; {
-		conn, err := net.DialTimeout("tcp", addr, time.Second)
-		if err == nil {
-			_ = conn.Close()
-			return "http://" + addr, func() { kill(); _ = os.RemoveAll(dir) }, nil
+	for i, deadline := 1, time.Now().Add(serveStartup); ; i++ {
+		addr := reportedAddr(file)
+		if addr == "" && i%10 == 0 { // a program that does not report: every 0.5 s
+			addr = listeningAddr(ctx, served.Group)
+		}
+		if addr != "" {
+			if conn, err := net.DialTimeout("tcp", addr, time.Second); err == nil {
+				_ = conn.Close()
+				return "http://" + addr, served, nil
+			}
 		}
 		select {
-		case <-exited:
+		case <-served.Exited:
 		case <-ctx.Done():
 		case <-time.After(50 * time.Millisecond):
 			if time.Now().Before(deadline) {
 				continue
 			}
 		}
-		kill()
+		served.Stop()
 		return "", nil, errNotServing
 	}
+}
+
+// reportedAddr reads the address that the candidate wrote: one line, such as
+// 127.0.0.1:49152. Only this host's own addresses count.
+func reportedAddr(file string) string {
+	raw, err := os.ReadFile(file)
+	line, _, complete := strings.Cut(string(raw), "\n")
+	if err != nil || !complete {
+		return ""
+	}
+	a, err := netip.ParseAddrPort(strings.TrimSpace(line))
+	if err != nil || !a.Addr().IsLoopback() || a.Port() == 0 {
+		return ""
+	}
+	return a.String()
+}
+
+// listeningAddr asks lsof which port the process group listens on, for
+// programs that only know SEIGO_SHADOW_ADDR. Without lsof, or when there are
+// several ports, it knows nothing.
+func listeningAddr(ctx context.Context, group int) string {
+	lsof, err := exec.LookPath("lsof")
+	if err != nil {
+		lsof = "/usr/sbin/lsof"
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	out, _ := exec.CommandContext(ctx, lsof, "-nP", "-a", "-g", strconv.Itoa(group), "-iTCP", "-sTCP:LISTEN", "-Fn").Output()
+	return lsofPort(string(out))
+}
+
+func lsofPort(out string) string {
+	found := ""
+	for _, line := range strings.Split(out, "\n") {
+		name, ok := strings.CutPrefix(line, "n")
+		if !ok {
+			continue
+		}
+		host, port, err := net.SplitHostPort(name)
+		if err != nil || host != "127.0.0.1" && host != "*" && host != "0.0.0.0" {
+			continue
+		}
+		if addr := net.JoinHostPort("127.0.0.1", port); found == "" || found == addr {
+			found = addr
+		} else {
+			return ""
+		}
+	}
+	return found
 }
 
 // check sends one request and lists how the answer differs.

@@ -6,6 +6,8 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -429,5 +431,46 @@ func TestProxyRefusesWritesToExclusiveShadowTarget(t *testing.T) {
 		if refused != exclusive || (down.writeCalls.Load() == 0) != exclusive || down.readCalls.Load() != 1 {
 			t.Fatalf("exclusive=%v: %d writes, %d reads\n%s", exclusive, down.writeCalls.Load(), down.readCalls.Load(), strings.Join(lines, "\n"))
 		}
+	}
+}
+
+// The standalone stdio proxy asks the classifier as well, which can stop a
+// call and cannot let one through.
+func TestProxyRiskClassifierOnlyTightens(t *testing.T) {
+	answer := ""
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"decision":"`+answer+`"}`)
+	}))
+	defer srv.Close()
+	for _, c := range []struct {
+		answer string
+		amount string
+		writes int32
+	}{{"allow", "5", 1}, {"allow", "50", 0}, {"allow", "500", 0}, {"require_approval", "5", 0}, {"deny", "5", 0}, {"", "5", 0}} {
+		dir := t.TempDir()
+		id, _, err := proof.LoadOrCreateIdentity(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		st, err := store.Open(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		answer = c.answer
+		cfg := &config.Config{Version: 1, RiskClassifierURL: srv.URL, RiskClassifierTimeout: "2s", Targets: map[string]config.TargetConfig{
+			"bank": {Policy: &config.PolicyConfig{DenyIf: []string{"amount > 100"}, RequireApprovalIf: []string{"amount > 10"}}}}}
+		p, err := proxy.New(proxy.Options{Scope: "bank", CallTimeout: 2 * time.Second, WorkDir: dir, Store: st, Identity: id, Config: cfg})
+		if err != nil {
+			t.Fatal(err)
+		}
+		down := &fakeDownstream{}
+		lines := runProxySession(t, p, down, []string{
+			`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`,
+			`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"transfer_funds","arguments":{"amount":` + c.amount + `}}}`,
+		})
+		if got := down.writeCalls.Load(); got != c.writes {
+			t.Errorf("%+v: %d writes\n%s", c, got, strings.Join(lines, "\n"))
+		}
+		_ = st.Close()
 	}
 }

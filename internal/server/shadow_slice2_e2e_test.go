@@ -123,7 +123,12 @@ func (w *shadowWorld) edit(clone, file, old, new string) {
 	w.commit(clone, map[string]string{file: strings.Replace(string(raw), old, new, 1)})
 }
 
-func (w *shadowWorld) store() store.ShadowStore { return w.opts.Store.(store.ShadowStore) }
+// store is for tests that look at the stored traffic: reads are recorded in
+// the background.
+func (w *shadowWorld) store() store.ShadowStore {
+	w.srv.shadowCaptures.settle(context.Background())
+	return w.opts.Store.(store.ShadowStore)
+}
 
 const selectName = `"SELECT name FROM customers WHERE id = ?"`
 

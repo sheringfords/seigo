@@ -37,7 +37,9 @@ var (
 	ErrVerifyRole  = errors.New("shadow: the verification command is not sandboxed, so only an authenticated operator may run it")
 	// ErrStewardRole guards what stewards alone decide besides promotion.
 	ErrStewardRole = errors.New("shadow: only an authenticated steward of the app may do this")
-	ErrIncomplete  = errors.New("shadow: promotion is not finished; promote again to resume")
+	// ErrVerifier: an external verifier that is missing, unknown or lying.
+	ErrVerifier   = errors.New("shadow: the external verifier gave no valid attestation; nothing is verified")
+	ErrIncomplete = errors.New("shadow: promotion is not finished; promote again to resume")
 )
 
 // Session states.
@@ -119,7 +121,9 @@ type Report struct {
 	Output       string        `json:"verify_output,omitempty"` // the tail
 	Replay       *ReplayReport `json:"replay,omitempty"`
 	ServeOutput  string        `json:"serve_output,omitempty"` // the tail, after a failed replay
-	At           string        `json:"at"`
+	// Attestation is what the external verifier signed, if one ran the candidate.
+	Attestation *Attestation `json:"attestation,omitempty"`
+	At          string       `json:"at"`
 }
 
 func (r *Report) fail(msg string) { r.Failures = append(r.Failures, msg) }
@@ -127,17 +131,19 @@ func (r *Report) fail(msg string) { r.Failures = append(r.Failures, msg) }
 // Witness is the server's signed statement that verification passed for
 // exactly these inputs.
 type Witness struct {
-	Schema       string   `json:"schema"`
-	SessionID    string   `json:"session_id"`
-	App          string   `json:"app"`
-	Tenant       string   `json:"tenant"`
-	CreatedBy    string   `json:"created_by"`
-	Surfaces     Surfaces `json:"surfaces"`
-	Repository   string   `json:"repo,omitempty"`
-	TargetRef    string   `json:"target_ref,omitempty"`
-	BaseSHA      string   `json:"base_sha,omitempty"`
-	CandidateSHA string   `json:"candidate_sha,omitempty"`
-	CombinedTree string   `json:"combined_tree_sha,omitempty"`
+	Schema     string   `json:"schema"`
+	SessionID  string   `json:"session_id"`
+	App        string   `json:"app"`
+	Tenant     string   `json:"tenant"`
+	CreatedBy  string   `json:"created_by"`
+	Surfaces   Surfaces `json:"surfaces"`
+	Repository string   `json:"repo,omitempty"`
+	TargetRef  string   `json:"target_ref,omitempty"`
+	// In a session without code that was replayed, BaseSHA and CombinedTree are
+	// the target's code at that time; promotion requires that it did not move.
+	BaseSHA      string `json:"base_sha,omitempty"`
+	CandidateSHA string `json:"candidate_sha,omitempty"`
+	CombinedTree string `json:"combined_tree_sha,omitempty"`
 	// Build is the build/test witness that reconcile.Promote requires.
 	Build *reconcile.BuildTestWitness `json:"build_witness,omitempty"`
 	// ShadowDBDigest covers schema and rows of the shadow after the changes.
@@ -154,6 +160,8 @@ type Witness struct {
 	// RulesDigest covers the disengagement rules and registered fixtures that
 	// were in force.
 	RulesDigest string `json:"rules_digest,omitempty"`
+	// Worker is the external verifier whose attestation this rests on.
+	Worker *WorkerRef `json:"worker,omitempty"`
 	// PolicyRev covers the app's configuration and the policy of its targets.
 	PolicyRev string `json:"policy_rev"`
 	// Destinations pins where promotion writes: a digest of the database's
@@ -305,9 +313,11 @@ const (
 	receiptSchema = "seigo.shadow-promotion-receipt.v1"
 )
 
-func sign(id *proof.Identity, digestHex string) string {
+func sign(id *proof.Identity, digestHex string) string { return signWith(id.PrivateKey, digestHex) }
+
+func signWith(key ed25519.PrivateKey, digestHex string) string {
 	raw, _ := hex.DecodeString(digestHex)
-	return base64.StdEncoding.EncodeToString(ed25519.Sign(id.PrivateKey, raw))
+	return base64.StdEncoding.EncodeToString(ed25519.Sign(key, raw))
 }
 
 func checkSignature(pub ed25519.PublicKey, digestHex, sig string) bool {
@@ -388,6 +398,9 @@ func (s *Session) CheckReceipt(pub ed25519.PublicKey) error {
 	}
 	if rep := s.replayReport(); rep != nil && (rep.digest() != w.ReplayDigest || rep.Digest != w.ReplayDigest) || rep == nil && w.ReplayDigest != "" {
 		return errors.New("shadow: the session shows another replay than was verified")
+	}
+	if w.Worker != nil && (s.Report == nil || s.Report.Attestation == nil || s.Report.Attestation.digest() != w.Worker.Attestation) {
+		return errors.New("shadow: the session shows another worker attestation than was verified")
 	}
 	return nil
 }

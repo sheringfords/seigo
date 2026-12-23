@@ -41,6 +41,13 @@ type listFlag []string
 func (l *listFlag) String() string     { return strings.Join(*l, ",") }
 func (l *listFlag) Set(v string) error { *l = append(*l, v); return nil }
 
+func defaultServer() string {
+	if s := os.Getenv("SEIGO_SERVER"); s != "" {
+		return s
+	}
+	return "http://127.0.0.1:7700"
+}
+
 // cmdShadow is a thin client of /v1/shadow. Exit codes: 0 done, 1 refused or
 // failed, 2 usage.
 func cmdShadow(args []string) int { return runShadowCmd(args, os.Stdout, os.Stderr) }
@@ -53,11 +60,7 @@ func runShadowCmd(args []string, stdout, stderr io.Writer) int {
 	verb := args[0]
 	fs := flag.NewFlagSet("shadow "+verb, flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	def := os.Getenv("SEIGO_SERVER")
-	if def == "" {
-		def = "http://127.0.0.1:7700"
-	}
-	base := fs.String("server", def, "Seigo server URL (or set SEIGO_SERVER)")
+	base := fs.String("server", defaultServer(), "Seigo server URL (or set SEIGO_SERVER)")
 	app := fs.String("app", "", "shadow app name (create)")
 	surfaces := fs.String("surfaces", "", "comma-separated subset of code,database,api (create; default all configured)")
 	pubKey := fs.String("public-key", "", "trusted Seigo public key PEM (check-receipt)")

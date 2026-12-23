@@ -43,7 +43,7 @@ An agent opens a *shadow session*. It gets a private clone of your Git repositor
 | :--- | :--- | :--- |
 | **create** | agent | Seigo makes the copies. |
 | **work** | agent | It commits code and migrations, and calls APIs. API calls are recorded and answered with a simulated reply; nothing is sent. |
-| **verify** | an operator (the agent itself, if no command is run) | Seigo merges the code with the latest `main`, applies the migrations to a fresh database copy, runs your tests on both together, and checks your rules (no lost rows, no duplicate or forbidden API calls). If everything passes, it signs the result. |
+| **verify** | an operator (the agent itself, if this server runs no command) | Seigo merges the code with the latest `main`, applies the migrations to a fresh database copy, runs your tests on both together, and checks your rules (no lost rows, no duplicate or forbidden API calls). If everything passes, it signs the result. |
 | **promote** | a person or service you name | Seigo re-checks the signature and production, moves the branch, commits the migration, sends each recorded API call once, and signs a receipt. Then it deletes the copies. |
 
 Each part is optional. An agent that only touches a database and an API, with no code repository, uses the same steps.
@@ -94,14 +94,18 @@ Unit tests miss things. Let Seigo record what production answers, and check that
 ```yaml
       replay:                            # inside the app
         capture: [billing-api]           # targets that lead to this app's production
-        serve_command: ["python3", "server.py"] # must listen on $SEIGO_SHADOW_ADDR and read $SEIGO_SHADOW_DATABASE
+        serve_command: ["python3", "server.py"] # serves with $SEIGO_SHADOW_DATABASE; see below
         ignore_json_paths: ["$..generated_at"]  # may differ, but must exist
         sensitive_fields: [email]        # never stored
 ```
 
 Read-only calls that pass through `/proxy/billing-api` or `/mcp/billing-api` are recorded: at most 200 per app, without credentials. `verify` starts the candidate, sends them and compares the answers. A `200` that became a `500`, a missing field or another value blocks promotion. A field that is new fails too, unless you set `allow_new_fields: true`. `seigo shadow replay <session>` runs only this check.
 
-An agent without code can use it as well: `serve_command` then runs your own service against the agent's changed database copy.
+Your service must listen on `$SEIGO_SHADOW_ADDR`. That is `127.0.0.1:0`, which means any free port, so it must then write the address that it got, with a newline, to the file `$SEIGO_SHADOW_ADDR_FILE` ([example](examples/shadow-prod/app/server.py)). If it does not write the file, Seigo looks for its port with `lsof`.
+
+Recording never delays a read. It happens in the background, and when too much is waiting, some reads are not recorded.
+
+An agent without code can use it as well: `serve_command` then runs your own service, from the current `main`, against the agent's changed database copy. If `main` moves before the promotion, verify again.
 
 ### Turn a mistake into a rule
 
@@ -118,14 +122,27 @@ From then on Seigo refuses the same mistake from any agent, with nobody watching
 | Kind | Forbids | Example for `--spec <file>` |
 | :--- | :--- | :--- |
 | `sql` | an operation on a table, or a piece of SQL | `{"table": "invoices", "operations": ["DELETE"]}` |
-| `api` | calls to a path, optionally by body fields | `{"where": ["amount > 1000"]}` |
+| `api` | calls to a path, optionally by fields of the body or the query | `{"where": ["amount > 1000"]}` |
 | `replay` | any other answer to one request | `{"method": "GET", "path": "/customers/9", "expect": {"status": 404}}` |
 
 Without `--spec`, an `sql` or `api` rule is made from the one statement or call in the record. A rule that would not have stopped the recorded mistake is refused. `disengage --run <run> --app <app>` denies a call that waits for approval and records it. `retire-rule` ends a rule that was wrong.
 
+### Run agents' code on another machine
+
+Tests and replays run code that an agent wrote. Send them to a **verifier**, a separate machine that holds no Seigo key and no production credential:
+
+```yaml
+      verifier_url: https://verifier.internal:7800   # inside the app
+      verifier_worker_id: verifier-1
+```
+
+The verifier (`seigo verifier serve`) signs what it saw. Seigo checks that signature, that the verifier is still enrolled, and that the answer is about exactly this candidate, before it signs anything itself. A forged, repeated or outdated answer counts for nothing. The agent may then start `verify` on its own.
+
+[Unattended remote workers](docs/remote-worker-profile.md) explains the setup. `seigo doctor --remote` checks it.
+
 **What it does not do:**
 
-- **It is not a sandbox.** `verify_command` and `serve_command` run the agent's code as the server's operating-system user. They are therefore off: the server refuses them with `403` unless started with `--allow-local-shadow-verify`, and then only an operator may start them. The commands get none of the server's environment variables, but they can still read files and processes that user can read. Use the flag only for agents you trust with that, or on a machine that holds nothing else.
+- **It is not a sandbox.** Without a verifier, `verify_command` and `serve_command` run the agent's code as the server's operating-system user. They are therefore off: the server refuses them with `403` unless started with `--allow-local-shadow-verify`, and then only an operator may start them. The commands get none of the server's environment variables, but they can still read files and processes that user can read. Use the flag only for agents you trust with that, or on a machine that holds nothing else. A verifier needs a sandbox too, and you must provide it.
 - **The copy holds real data.** Nothing is masked.
 - **Recorded traffic is compared with the past.** If production's data has changed since, record the request again or remove the sample. Fields are recognized as sensitive by name (your list, plus names like `token`, `password` or `auth`); personal data in other fields, URL paths or free text is stored.
 - **Rules match text, not meaning.** They catch the same statement or call in other spellings, not a different statement with the same effect. Use an invariant for that.
@@ -205,6 +222,27 @@ go vet ./... && go test -race -count=1 ./...
 
 ---
 
+## More Guards
+
+- **Ask a risk classifier (optional).** Set `risk_classifier_url` in `seigo.yaml` to a service on the same machine, which may use a model. Seigo shows it each call that your rules did not deny. Its answer can only make the result stricter: turn "allow" into "ask a person" or "deny". It can never let through what a rule stops. If it does not answer in time (`risk_classifier_timeout`, 300 ms by default), the call needs an approval, or is denied with `risk_classifier_fail_mode: deny`. Calls to tools and methods that only read are not sent to it. It is off by default, and Seigo itself contains no model.
+- **Govern a computer-use agent.** [examples/computer-use-mcp](examples/computer-use-mcp/README.md) keeps an agent out of Terminal, Keychain and System Settings, asks a person before other clicks, limits the number of actions, and stops it with one command.
+- **See agents in your terminal.** `seigo watch --osc7501 --server <url>` shows each run as working, blocked, done or failed in terminals that support the [Program Status Protocol](https://www.superlogical.com/rex/docs/build/program-status) (OSC 7501). It only reads, and nothing in Seigo depends on it.
+
+## What the Gate Costs
+
+Measured with `go test ./internal/server -run xxx -bench=BenchmarkDeterministicGate -benchmem -count=5`. The numbers are medians of five runs on a **2017 dual-core laptop** (Intel Core i5-7360U at 2.30 GHz, 8 GB memory, macOS 13, Go 1.27.1, SQLite on its internal disk):
+
+| What | Time | Memory |
+| :--- | ---: | ---: |
+| The decision alone: 8 policy rules | **1.6 µs** | 0 allocations |
+| A whole request that is refused | 2.0 ms | 71 KB, 1,265 allocations |
+| A whole write that is let through, with its signed records on disk and its call to a local target | 6.4 ms | 172 KB, 2,733 allocations |
+| That call to the target without Seigo | 0.1 ms | 6.5 KB, 79 allocations |
+
+So the rules cost almost nothing, and the durable, signed records cost a few milliseconds per write. PostgreSQL, a network between the machines and a risk classifier would each add to that and were not measured.
+
+---
+
 ## Formal Spec & Protocol RFCs
 
 Seigo's kernel state machine is formally specified in TLA+ ([spec/SeigoKernel.tla](spec/SeigoKernel.tla)), with a companion multi-agent module ([spec/SeigoMultiAgent.tla](spec/SeigoMultiAgent.tla)). One TLC 2.19 run is recorded in [evidence §1](docs/conformance/evidence-v1.0.md#1-model-evidence): **2,636,340** distinct states for the kernel and **2,113,164** for the multi-agent module, no error, with spec digests, the bounded constants, negative controls that TLC rejects, and runtime traces of the real server checked against both specs. These are bounded model checks for the stated constants, not proofs. [`scripts/check_tlc.sh`](scripts/check_tlc.sh) reproduces the run; `.github/workflows/tlc.yml` runs it in CI. Every protocol pillar is documented in dependency order:
@@ -269,8 +307,11 @@ seigo shadow <create|changes|verify|replay|promote|status|discard|traffic|diseng
 seigo wrap <claude|codex|cursor|generic> [--scope <name>] -- <mcp-cmd> [args...]
 seigo tx <begin|step|commit-step|compensate|status|list> [args...]
 seigo quarantine <agent-or-run-id> [--tx <tx-id>] [--reason "..."] [--state <dir>]
+seigo verifier <keygen|serve|enroll|revoke> [flags]
 seigo watch [--interval 500ms] [--json] [--from-start] [--state <dir>]
+seigo watch --osc7501 [--server <url>]
 seigo doctor [--state <dir>]
+seigo doctor --remote [--server <url>]
 ```
 
 ---

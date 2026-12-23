@@ -1,6 +1,8 @@
 """Serves the billing app's reads over HTTP, and over MCP on /mcp.
 
 SEIGO_SHADOW_ADDR and SEIGO_SHADOW_DATABASE say where to listen and what to read.
+With port 0 the system picks a free port, and SEIGO_SHADOW_ADDR_FILE is where to
+write which one it was.
 """
 
 import json
@@ -57,4 +59,8 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     host, port = os.environ["SEIGO_SHADOW_ADDR"].split(":")
-    HTTPServer((host, int(port)), Handler).serve_forever()
+    server = HTTPServer((host, int(port)), Handler)
+    if "SEIGO_SHADOW_ADDR_FILE" in os.environ:
+        with open(os.environ["SEIGO_SHADOW_ADDR_FILE"], "w") as f:
+            f.write("%s:%d\n" % server.server_address[:2])
+    server.serve_forever()
