@@ -50,9 +50,9 @@ func (s *Server) newShadowManager() *shadow.Manager {
 			return denyByPolicy(s.cfg.Targets[in.Target], params)
 		},
 		Dispatch: s.dispatchShadowIntent,
-		Started: func(ctx context.Context, creator, tenant string, in shadow.Intent) (bool, error) {
+		Started: func(ctx context.Context, creator, tenant string, in shadow.Intent) (keyUsed, same bool, err error) {
 			run, same, err := s.shadowRun(ctx, creator, tenant, in)
-			return run != nil && same, err
+			return run != nil, same, err
 		},
 		Enrollment:       s.currentEnrollment,
 		TargetURL:        func(t string) string { return s.cfg.Targets[t].BaseURL },
@@ -334,8 +334,11 @@ func runMatchesIntent(target config.TargetConfig, run store.RunRecord, in shadow
 	upstream, cleanPath, query, err := resolveSafeUpstreamURL(target.BaseURL, strings.TrimPrefix(in.Path, "/"), in.Query)
 	return err == nil &&
 		sameAdmittedRequest(target, run, restDescriptor(in.Target, in.Method, cleanPath, query, []byte(in.Body))) &&
-		run.Inputs["_http_url"] == upstream &&
-		run.Inputs["_content_type"] == in.ContentType
+		sameUpstream(run, upstream, in.ContentType)
+}
+
+func sameUpstream(run store.RunRecord, upstreamURL, contentType string) bool {
+	return run.Inputs["_http_url"] == upstreamURL && run.Inputs["_content_type"] == contentType
 }
 
 // dispatchShadowIntent sends one verified intent through the same admission
@@ -348,6 +351,7 @@ func (s *Server) dispatchShadowIntent(ctx context.Context, creator, tenant, enro
 	pending := func(detail string) shadow.CallResult {
 		return shadow.CallResult{Outcome: shadow.OutcomePending, Detail: detail}
 	}
+	conflict := shadow.CallResult{Outcome: shadow.OutcomeFailed, State: "IDEMPOTENCY_CONFLICT", Detail: "the idempotency key was used for another request"}
 	p := authPrincipal{Role: RoleAgent, Principal: creator, Enforced: true}
 	if s.boundTenant(p) != tenant {
 		return pending("the session's creator no longer belongs to its tenant")
@@ -357,11 +361,12 @@ func (s *Server) dispatchShadowIntent(ctx context.Context, creator, tenant, enro
 	}
 	// The key may belong to an earlier run of another request, or of the same
 	// request to another address. That run says nothing about this call, which
-	// can never be sent under this key. Ask first: the kernel may retry a run.
+	// can never be sent under this key. The kernel asks again when it admits the
+	// call, in case the key is taken in between.
 	if run, same, err := s.shadowRun(ctx, creator, tenant, in); err != nil {
 		return pending("the earlier run cannot be read")
 	} else if run != nil && !same {
-		return shadow.CallResult{Outcome: shadow.OutcomeFailed, State: "IDEMPOTENCY_CONFLICT", Detail: "the idempotency key was used for another request"}
+		return conflict
 	}
 	u := &url.URL{Path: "/proxy/" + in.Target + in.Path, RawQuery: in.Query}
 	ctx = context.WithValue(ctx, authContextKey{}, authenticatedRequest{principal: p, ok: true})
@@ -398,6 +403,9 @@ func (s *Server) dispatchShadowIntent(ctx context.Context, creator, tenant, enro
 		return pending("the run belongs to someone else")
 	}
 	if !runMatchesIntent(target, *run, in) {
+		if rec.code() == http.StatusUnprocessableEntity { // refused at admission, not sent
+			return conflict
+		}
 		return pending("the run does not match the verified call")
 	}
 	ok := rec.code()/100 == 2

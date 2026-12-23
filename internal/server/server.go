@@ -1158,7 +1158,10 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 			})
 			return
 		}
-		if run.ActionName != actionName || !sameAdmittedRequest(target, run, descriptor) {
+		// A shadow call is verified for one address and content type, and the
+		// handler below may retry the run: compare before, with the admitted row.
+		if run.ActionName != actionName || !sameAdmittedRequest(target, run, descriptor) ||
+			r.Context().Value(shadowDispatchKey{}) != nil && !sameUpstream(run, upstreamURL, r.Header.Get("Content-Type")) {
 			writeProblem(w, http.StatusUnprocessableEntity, problemTypeIdempotencyMismatch, "Idempotency Key Payload Mismatch", "idempotency key already used for a different target, path, query, or body", map[string]any{
 				"error":  "idempotency_conflict",
 				"run_id": run.ID,
@@ -2237,6 +2240,12 @@ func (s *Server) handleHTTPMCPProxy(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := json.Unmarshal(rpcReq.Params, &params); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"jsonrpc": "2.0", "id": rpcReq.ID, "error": map[string]any{"code": -32602, "message": "invalid params"}})
+		return
+	}
+	// Without a name the effect of the whole target would apply, but a tool is
+	// read_only only when tool_effects names it.
+	if strings.TrimSpace(params.Name) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"jsonrpc": "2.0", "id": rpcReq.ID, "error": map[string]any{"code": -32602, "message": "invalid params: tools/call needs a tool name"}})
 		return
 	}
 

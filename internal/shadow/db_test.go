@@ -106,6 +106,12 @@ func TestPostgresDigests(t *testing.T) {
 		{"ALTER FUNCTION digest_f() OWNER TO digest_role", false, false, true},
 		{"ALTER TABLE digest_t OWNER TO digest_role", false, false, true},
 		{"DROP EVENT TRIGGER digest_ev; CREATE EVENT TRIGGER digest_ev ON ddl_command_end WHEN TAG IN ('CREATE VIEW') EXECUTE FUNCTION digest_e()", true, true, false},
+		{"ALTER SEQUENCE digest_s INCREMENT 5", true, true, false},
+		{"ALTER SEQUENCE digest_s MAXVALUE 1000", true, true, false},
+		{"ALTER SEQUENCE digest_s CYCLE", true, true, false},
+		{"ALTER SEQUENCE digest_s START 2", true, true, false}, // the position stays
+		{"ALTER SEQUENCE digest_s MINVALUE -5", true, true, false},
+		{"ALTER SEQUENCE digest_s AS integer", true, true, false},
 		{"SELECT nextval('digest_s')", false, true, false}, // 1, not called -> 1, called
 		{"SELECT nextval('digest_s')", false, true, false},
 		{"INSERT INTO digest_t DEFAULT VALUES; DELETE FROM digest_t", false, true, false}, // only the serial moved

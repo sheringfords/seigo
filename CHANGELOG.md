@@ -24,11 +24,12 @@
   shadow app's PostgreSQL URL must name exactly one host.
 - `seigo shadow check-receipt` checks that a receipt belongs to the session
   around it and fails for a partial promotion unless `--allow-partial` is given.
-- 59 mutants cover the verification, promotion and steward checks (152 overlay
+- 64 mutants cover the verification, promotion and steward checks (157 overlay
   mutants in total).
 
 ### Changed
 
+- HTTP-MCP `tools/call` without a tool name is refused with 400.
 - `reconcile.Promote` compares declared scopes with the change that lands (base
   to merged tree) instead of base to candidate branch. A candidate that is
   behind its base is no longer blamed for the base's newer commits.

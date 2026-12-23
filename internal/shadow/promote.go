@@ -114,7 +114,10 @@ func (p *promotion) run(ctx context.Context) error {
 	}
 	// Never look for, or continue, a promotion at another address.
 	if err := p.checkDestinations(); err != nil {
-		return early(err)
+		if changed, qerr := p.maybeChanged(ctx); changed || qerr != nil {
+			return p.unknown(errors.Join(err, qerr))
+		}
+		return refuse(err)
 	}
 	// What has already happened?
 	codeDone, dbDone := false, false
@@ -144,7 +147,7 @@ func (p *promotion) run(ctx context.Context) error {
 		// The flag is stored before the first call. Whether that call was ever
 		// admitted, only the kernel knows.
 		for _, in := range s.Intents {
-			ok, err := m.Started(ctx, s.CreatedBy, s.Tenant, in)
+			_, ok, err := m.Started(ctx, s.CreatedBy, s.Tenant, in)
 			if err != nil {
 				return p.unknown(err)
 			}
@@ -209,6 +212,30 @@ func (p *promotion) run(ctx context.Context) error {
 		return err
 	}
 	return p.finish(ctx, complete)
+}
+
+// maybeChanged reports whether an earlier attempt may have changed production,
+// when the configuration names other addresses now. The old database cannot be
+// asked, so an intended commit counts as done. The old address is unknown too,
+// so any run under a call's key counts as that call.
+func (p *promotion) maybeChanged(ctx context.Context) (bool, error) {
+	s := p.s
+	if s.Committing {
+		return true, nil
+	}
+	if s.PlannedCommit != "" {
+		if landed, err := p.codeLanded(ctx); landed || err != nil {
+			return true, err
+		}
+	}
+	if s.Dispatching {
+		for _, in := range s.Intents {
+			if used, _, err := p.m.Started(ctx, s.CreatedBy, s.Tenant, in); used || err != nil {
+				return true, err
+			}
+		}
+	}
+	return false, nil
 }
 
 // unknown is for errors that leave open whether production changed.

@@ -255,6 +255,7 @@ var pgSchemaQueries = []string{
 	 FROM pg_attribute a JOIN pg_class c ON c.oid=a.attrelid LEFT JOIN pg_attrdef d ON d.adrelid=c.oid AND d.adnum=a.attnum
 	 WHERE a.attnum>0 AND NOT a.attisdropped AND c.relkind IN ('r','p','v','m','f') AND `,
 	`SELECT 'relation '||c.oid::regclass||' '||c.relkind||' '||c.relpersistence||' '||c.relrowsecurity||c.relforcerowsecurity||' '||coalesce(array_to_string(c.reloptions,','),'') FROM pg_class c WHERE c.relkind IN ('r','p','v','m','f','S') AND `,
+	`SELECT 'sequence '||c.oid::regclass||' '||concat_ws(' ',s.seqtypid::regtype,s.seqstart,s.seqmin,s.seqmax,s.seqincrement,s.seqcycle,s.seqcache) FROM pg_sequence s JOIN pg_class c ON c.oid=s.seqrelid WHERE `,
 	`SELECT 'view '||c.oid::regclass||' '||pg_get_viewdef(c.oid) FROM pg_class c WHERE c.relkind IN ('v','m') AND `,
 	`SELECT 'index '||pg_get_indexdef(i.indexrelid)||' '||i.indisvalid FROM pg_index i JOIN pg_class c ON c.oid=i.indrelid WHERE `,
 	`SELECT 'constraint '||c.oid::regclass||' '||quote_ident(k.conname)||' '||pg_get_constraintdef(k.oid)||' '||k.convalidated FROM pg_constraint k JOIN pg_class c ON c.oid=k.conrelid WHERE `,

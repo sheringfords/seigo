@@ -522,6 +522,13 @@ func TestShadowExclusiveMCPTargetServesReads(t *testing.T) {
 	if calls != 3 {
 		t.Fatalf("%d calls arrived", calls)
 	}
+	// read_only for the whole target says nothing about a tool.
+	w.target(func(tg *config.TargetConfig) { tg.Effect, tg.DedupeRetention = "read_only", "" })
+	for _, params := range []string{`{"arguments":{}}`, `{"name":"","arguments":{}}`, `{"name":" ","arguments":{}}`, `{"name":null}`} {
+		if r := call("tools/call", params); r.code != 400 {
+			t.Errorf("%s: %d %s", params, r.code, r.raw)
+		}
+	}
 	for _, tool := range []string{"refund", "Get_refund"} {
 		if r := call("tools/call", `{"name":"`+tool+`","arguments":{}}`); r.code != 403 || r.Err != "shadow_only" {
 			t.Errorf("%s: %d %s", tool, r.code, r.raw)
@@ -529,5 +536,77 @@ func TestShadowExclusiveMCPTargetServesReads(t *testing.T) {
 	}
 	if calls != 3 {
 		t.Fatal("a write reached the target")
+	}
+}
+
+// Another request takes the key after the promotion looked and before the
+// kernel admits the call. The kernel must not retry that request's run for it.
+func TestShadowAdmissionRefusesARunAtAnotherAddress(t *testing.T) {
+	for _, c := range []struct {
+		name, contentType string
+		move              bool
+		code, sent        int
+	}{{"same", "application/json", false, 200, 2}, {"address", "application/json", true, 422, 1}, {"content type", "application/vnd.other+json", false, 422, 1}} {
+		t.Run(c.name, func(t *testing.T) {
+			w := newShadowWorld(t)
+			w.free()
+			w.api.status = func(n int) int {
+				if n == 1 {
+					return 503 // the run stays UNCERTAIN: a retry is allowed
+				}
+				return 0
+			}
+			w.do("agent", "POST", "/proxy/stripe/v1/refunds", `{"amount":1}`, "Idempotency-Key", "k", "Content-Type", c.contentType)
+			moved := newPaymentAPI(t)
+			if c.move {
+				w.target(func(tg *config.TargetConfig) { tg.BaseURL = moved.URL })
+			}
+			ctx := context.WithValue(context.Background(), authContextKey{}, authenticatedRequest{ok: true,
+				principal: authPrincipal{Role: RoleAgent, Principal: "agent", Enforced: true}})
+			req := httptest.NewRequest("POST", "/proxy/stripe/v1/refunds", strings.NewReader(`{"amount":1}`)).
+				WithContext(context.WithValue(ctx, shadowDispatchKey{}, true))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Idempotency-Key", "k")
+			rec := httptest.NewRecorder()
+			w.srv.handleRESTProxy(rec, req)
+			if rec.Code != c.code || w.api.count() != c.sent || moved.count() != 0 {
+				t.Fatalf("%d %s; %d and %d requests", rec.Code, rec.Body, w.api.count(), moved.count())
+			}
+		})
+	}
+}
+
+// The target moves after a crash. If no call was admitted, the session opens
+// again and can be discarded; otherwise it waits for the old address.
+func TestShadowMovedTargetReopensAnUnstartedPromotion(t *testing.T) {
+	for stage, started := range map[string]bool{"before-api": false, "after-api-1": true} {
+		t.Run(stage, func(t *testing.T) {
+			w := newShadowWorld(t)
+			id, _ := w.create("notify")
+			w.want(w.refund(id, "a", `{"amount":1}`), 200, "")
+			w.want(w.act("agent", id, "verify"), 200, shadow.StateVerified)
+			w.srv.shadow.TestCrash = func(s string) bool { return s == stage }
+			w.act("steward", id, "promote")
+			w.srv = New(w.opts)
+			w.later()
+			moved := newPaymentAPI(t)
+			w.target(func(tg *config.TargetConfig) { tg.BaseURL = moved.URL })
+			r := w.act("steward", id, "promote")
+			if started {
+				if r.code != 409 || r.Err != "promotion_incomplete" || w.session(id).State != shadow.StatePromoting {
+					t.Fatalf("got %d %s", r.code, r.raw)
+				}
+				w.target(func(tg *config.TargetConfig) { tg.BaseURL = w.api.URL })
+				w.want(w.act("steward", id, "promote"), 200, shadow.StatePromoted)
+			} else {
+				if r.code != 409 || r.Err == "promotion_incomplete" || w.session(id).State != shadow.StateOpen {
+					t.Fatalf("got %d %s", r.code, r.raw)
+				}
+				w.clean(w.want(w.act("agent", id, "discard"), 200, shadow.StateDiscarded).Sess)
+			}
+			if moved.count() != 0 || (w.api.count() == 1) != started {
+				t.Fatalf("%d and %d requests", w.api.count(), moved.count())
+			}
+		})
 	}
 }
