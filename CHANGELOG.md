@@ -44,7 +44,9 @@
   attestation bound to its enrollment, the session, the candidate and the
   command. The server signs a witness only if all of that is current, and checks
   the enrollment again at promotion. With a verifier, the server never runs the
-  candidate itself, and the author may start `verify`. New: `seigo verifier
+  candidate itself, and the author may start `verify`. A job's files are closed
+  to other users of the verifier. Workload IDs that begin with `verifier:` are
+  reserved. New: `seigo verifier
   keygen|serve|enroll|revoke`.
 - **Remote profile.** `seigo doctor --remote` asks a running server
   (`GET /v1/remote-profile`, operators only) whether it is set up for agents that
@@ -57,8 +59,8 @@
 - `seigo watch --osc7501` reports the state of runs to the terminal (OSC 7501).
 - `examples/computer-use-mcp/`: a computer-use MCP server behind Seigo.
 - `BenchmarkDeterministicGate`, with results in the README.
-- 123 mutants cover the verification, promotion, steward, replay, rule,
-  verifier and classifier checks (216 overlay mutants in total).
+- 128 mutants cover the verification, promotion, steward, replay, rule,
+  verifier and classifier checks (221 overlay mutants in total).
 
 ### Changed
 
@@ -69,6 +71,8 @@
   address it got to `SEIGO_SHADOW_ADDR_FILE`. Seigo no longer picks a port that
   another process could take first. A program that does not write the file is
   found with `lsof`; one that cannot use port 0 no longer works.
+- A verification command's process group is killed when the command ends, also
+  when it succeeds.
 - Traffic is recorded in the background, through a bounded queue, and the
   server empties it on shutdown.
 - API rules compare paths without regard to ASCII case, percent-encoding and

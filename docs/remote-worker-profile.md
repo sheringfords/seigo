@@ -50,8 +50,37 @@ seigo verifier enroll --worker-id verifier-1 --public-key <key> --state <dir>
 seigo verifier serve --worker-id verifier-1 --incarnation 1 \
   --key-file /etc/seigo-verifier/worker.key --authority-key /etc/seigo-verifier/signing.pub \
   --listen 0.0.0.0:7800 --tls-cert cert.pem --tls-key key.pem \
-  --sandbox "setpriv --reuid=1001 --regid=1001 --clear-groups --no-new-privs"
+  --sandbox "/usr/local/bin/run-candidate"
 ```
+
+**`--sandbox` should start a fresh container for every command**, or give it
+its own PID namespace and cgroup, with no network. Seigo puts these words before
+the command and starts it in the job's directory. `run-candidate` is yours to
+write. It has to:
+
+- mount only what the command needs: the current directory, and the directories
+  of the paths in `SEIGO_SHADOW_DATABASE` and `SEIGO_SHADOW_ADDR_FILE`, at the
+  same paths;
+- pass on the `SEIGO_SHADOW_*` variables and the exit code;
+- end every process of the container when the command ends or is killed;
+- for a replay, let the verifier reach the candidate on the host's loopback
+  address, for example by joining a network namespace that both share.
+
+**Why changing the user is not enough.** With `setpriv --reuid=1001`, all
+candidates are the same user, one after the other. Seigo kills a command's
+process group when it ends, but a program can leave its group (`setsid`). Such a
+process stays, and as the same user it can read the next candidate's files and
+database copy, stop its processes, or answer for it. A PID namespace or a
+container ends with everything in it.
+
+If the sandbox runs as another user who opens the files itself, add
+`--sandbox-group <gid>` with that user's group, and make the verifier a member
+of it. The job's files are then open to that group. Without it, only the
+verifier's own user can open them. Nobody else ever can.
+
+Files go to a private directory in `--work-dir`, or in the system's temporary
+directory. Others cannot list it. It is removed on shutdown, but not if the
+verifier is killed.
 
 For a PostgreSQL app, the verifier also needs a throwaway PostgreSQL server of
 its own to restore copies on: `--postgres-dsn-env <name>`, and `--pg-bin-dir` if
@@ -100,9 +129,9 @@ ends in `502 verifier_failed` with no witness.
 ## What it does not do
 
 - **Seigo brings no sandbox.** `--sandbox` is only the words put before each
-  command. You choose what they do. The candidate must run as another user than
-  the verifier: one that can read the worker's key can sign its own passing
-  result. `--allow-unsandboxed` accepts exactly that risk.
+  command. You choose what they do. Use a fresh container per command (see above). A
+  candidate that can read the worker's key can sign its own passing result, and
+  one that leaves a process behind can tamper with later jobs. `--allow-unsandboxed` accepts exactly that risk.
 - **Network access is yours to block.** A candidate that reaches the internet
   can send away the database copy. Give the verifier no route out, and none to
   production.

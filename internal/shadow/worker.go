@@ -50,6 +50,10 @@ const (
 	VerifierPath = "/v1/verify"
 )
 
+// VerifierPrefix keeps the enrollments of verifiers apart from those of
+// workloads, which share a table. No workload may have an ID that begins so.
+const VerifierPrefix = "verifier:"
+
 // blob is one file that follows the order.
 type blob struct {
 	SHA256 string `json:"sha256"`
@@ -479,6 +483,10 @@ type Worker struct {
 	// Sandbox is an argv that is put before every command, for example to
 	// change to a user that cannot read Key.
 	Sandbox []string
+	// Group may use a job's files besides the worker, when the sandbox runs as
+	// another user. 0: nobody else may.
+	Group int
+	Log   io.Writer // for problems that the server is not told; default: none
 	// Postgres is the worker's own throwaway server, to restore copies on.
 	Postgres *config.ShadowDatabase
 	MaxFile  int64 // default 4 GiB
@@ -492,6 +500,9 @@ type Worker struct {
 func (k *Worker) init() {
 	k.once.Do(func() {
 		k.nonces, k.busy = map[string]time.Time{}, make(chan struct{}, 1)
+		if k.Log == nil {
+			k.Log = io.Discard
+		}
 		if k.MaxFile == 0 {
 			k.MaxFile = 4 << 30
 		}
@@ -586,7 +597,14 @@ func (k *Worker) handle(r *http.Request) (*Attestation, int, error) {
 	if err != nil {
 		return nil, 500, errors.New("cannot create a directory")
 	}
-	defer removeAll(dir)
+	defer func() {
+		if err := removeAll(dir); err != nil {
+			fmt.Fprintf(k.Log, "seigo verifier: %s could not be removed and may hold a database copy: %v\n", dir, err)
+		}
+	}()
+	if err := k.admitGroup(dir, 0o710); err != nil {
+		return nil, 500, err
+	}
 	if err := os.Mkdir(filepath.Dir(k.file(dir, "database")), 0o700); err != nil {
 		return nil, 500, errors.New("cannot create a directory")
 	}
@@ -625,15 +643,25 @@ func (k *Worker) file(dir, name string) string {
 	return filepath.Join(dir, name)
 }
 
-// removeAll also removes directories that a candidate made read-only.
-func removeAll(dir string) {
-	_ = filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
-		if d != nil && d.IsDir() {
-			_ = os.Chmod(path, 0o700)
+// removeAll also removes directories that a candidate made read-only. It first
+// closes dir to everybody else, and os.Root keeps it inside whatever links the
+// candidate left. What it cannot remove stays closed.
+func removeAll(dir string) error {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	if err := root.Chmod(".", 0o700); err != nil {
+		return err
+	}
+	_ = fs.WalkDir(root.FS(), ".", func(path string, d fs.DirEntry, _ error) error {
+		if d != nil && d.IsDir() { // not a link to one
+			_ = root.Chmod(path, 0o700)
 		}
 		return nil
 	})
-	_ = os.RemoveAll(dir)
+	return os.RemoveAll(dir) // removes links, not what they lead to
 }
 
 func receive(r io.Reader, file string, want blob) error {
@@ -702,9 +730,9 @@ func (k *Worker) run(ctx context.Context, o *workOrder, dir string) (*Attestatio
 		if err != nil {
 			return "", errors.New("the files cannot be unpacked")
 		}
-		return work, k.open(dir, work)
+		return work, k.share(work)
 	}
-	if err := k.open(dir, filepath.Join(dir, "db")); err != nil {
+	if err := k.share(filepath.Join(dir, "db")); err != nil {
 		return nil, err
 	}
 	if len(o.Command) > 0 {
@@ -745,14 +773,14 @@ func (k *Worker) run(ctx context.Context, o *workOrder, dir string) (*Attestatio
 		if err := os.Mkdir(scratch, 0o700); err != nil {
 			return nil, err
 		}
-		if err := k.open(dir, scratch); err != nil {
+		if err := k.share(scratch); err != nil {
 			return nil, err
 		}
 		out := &tail{}
 		ctx, cancel := context.WithTimeout(ctx, replayTimeout)
 		defer cancel()
 		a.Replay, err = o.Replay.run(ctx, k.wrap(o.Replay.Config.ServeCommand), work, scratch, env, out)
-		if errors.Is(err, errNotServing) || errors.Is(err, errStopped) {
+		if candidateFailed(err) {
 			r.fail(err.Error())
 		} else if err != nil {
 			return nil, err
@@ -767,32 +795,72 @@ func (k *Worker) run(ctx context.Context, o *workOrder, dir string) (*Attestatio
 
 func (k *Worker) wrap(command []string) []string { return append(slices.Clone(k.Sandbox), command...) }
 
-// open gives the sandbox's user, whoever that is, access to one of the job's
-// directories. What is in it belongs to the candidate.
-func (k *Worker) open(job, dir string) error {
-	if len(k.Sandbox) == 0 {
-		return nil
+// share gives Group access to one of the job's directories, and nobody else.
+// What is in it belongs to the candidate. The directory itself comes last, so
+// nobody of the group is inside while its content changes hands, and os.Root
+// and Lstat keep the rest of the host out of reach of a link.
+func (k *Worker) share(dir string) error {
+	if k.Group == 0 {
+		return nil // it was created for the worker's own user alone
 	}
-	if err := os.Chmod(job, 0o711); err != nil {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
 		return err
 	}
-	return filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
-		if err != nil || d.Type() == fs.ModeSymlink {
-			return err
-		}
-		info, err := d.Info()
+	defer root.Close()
+	var paths []string
+	if err := fs.WalkDir(root.FS(), ".", func(path string, _ fs.DirEntry, err error) error {
+		paths = append(paths, path)
+		return err
+	}); err != nil {
+		return err
+	}
+	for _, path := range slices.Backward(paths) {
+		info, err := root.Lstat(path)
 		if err != nil {
 			return err
 		}
-		mode := info.Mode().Perm() | 0o666
-		if d.IsDir() || mode&0o100 != 0 {
-			mode |= 0o777
+		mode := fs.FileMode(0o660)
+		switch {
+		case info.IsDir():
+			mode = 0o770 | fs.ModeSetgid // new files belong to the group too
+		case !info.Mode().IsRegular():
+			continue
+		case info.Mode()&0o100 != 0:
+			mode = 0o770
 		}
-		if mode == info.Mode().Perm() {
-			return nil
+		if err := errors.Join(root.Lchown(path, -1, k.Group), root.Chmod(path, mode)); err != nil {
+			return errors.New("the files cannot be given to the sandbox's group")
 		}
-		return os.Chmod(path, mode)
-	})
+	}
+	return nil
+}
+
+// admitGroup lets Group pass through a directory of the worker, without
+// listing it.
+func (k *Worker) admitGroup(dir string, mode fs.FileMode) error {
+	if k.Group == 0 {
+		return nil
+	}
+	if err := errors.Join(os.Lchown(dir, -1, k.Group), os.Chmod(dir, mode)); err != nil {
+		return errors.New("the work directory cannot be given to the sandbox's group")
+	}
+	return nil
+}
+
+// Prepare makes a directory in dir (default: the system's temporary directory)
+// that only the worker can list, and puts all jobs there. The returned
+// function removes it.
+func (k *Worker) Prepare(dir string) (func() error, error) {
+	own, err := os.MkdirTemp(dir, "seigo-verifier-*") // mode 0700
+	if err != nil {
+		return nil, err
+	}
+	if err := k.admitGroup(own, 0o710); err != nil {
+		return nil, errors.Join(err, os.Remove(own))
+	}
+	k.Dir = own
+	return func() error { return removeAll(own) }, nil
 }
 
 func contentDigest(ctx context.Context, access dbAccess) (string, error) {

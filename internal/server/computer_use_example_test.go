@@ -96,10 +96,19 @@ func TestComputerUseExample(t *testing.T) {
 	}
 
 	// Harmless: at once, and only once per key. This costs 1 of the 3 calls.
-	w.want(act("search", "type", `{"app":"Safari","element":"Search field","text":"seigo"}`), 200, "")
-	w.want(act("search", "type", `{"app":"Safari","element":"Search field","text":"seigo"}`), 200, "")
+	w.want(act("search", "click", `{"app":"Safari","element":"Search field"}`), 200, "")
+	w.want(act("search", "click", `{"app":"Safari","element":"Search field"}`), 200, "")
 	if n, all := happened(); n != 1 {
-		t.Fatalf("want one keystroke run: %s", all)
+		t.Fatalf("want one click: %s", all)
+	}
+	// Typing is never approved by itself, whatever element it names.
+	for i, element := range []string{"Search field", "Back"} {
+		if r := act("type-"+string(rune('a'+i)), "type", `{"app":"Safari","element":"`+element+`","text":"seigo"}`); r.code != 202 {
+			t.Errorf("typed into %s without a person: %d %s", element, r.code, r.raw)
+		}
+	}
+	if n, all := happened(); n != 1 {
+		t.Fatalf("typed before the approval: %s", all)
 	}
 	// Destructive, or not named: a person decides. This costs 2 more.
 	pending := act("delete", "click", `{"app":"Mail","element":"Delete"}`)
@@ -112,20 +121,24 @@ func TestComputerUseExample(t *testing.T) {
 		t.Fatalf("after the approvals: %s", all)
 	}
 	// The budget is spent, for approved and for harmless actions alike.
-	if r := act("over", "type", `{"app":"Safari","element":"Search field","text":"x"}`); r.code != 403 || r.Err != "lease_denied" {
+	if r := act("over", "click", `{"app":"Safari","element":"Search field"}`); r.code != 403 || r.Err != "lease_denied" {
 		t.Errorf("over budget: %d %s", r.code, r.raw)
 	}
 	if r := approve(act("over-2", "click", `{"app":"Mail","element":"Delete"}`)); r.code/100 == 2 {
 		t.Errorf("approved over budget: %d %s", r.code, r.raw)
 	}
 	budget = ""
-	if r := act("none", "type", `{"app":"Safari","element":"Search field","text":"x"}`); r.code != 403 || r.Err != "lease_denied" {
+	if r := act("none", "click", `{"app":"Safari","element":"Search field"}`); r.code != 403 || r.Err != "lease_denied" {
 		t.Errorf("without a lease: %d %s", r.code, r.raw)
 	}
 
 	// The stop button: with budget left, and for screenshots too.
 	budget = lease("10")
 	w.want(act("look", "screenshot", `{"app":"Safari"}`), 200, "")
+	w.want(approve(act("typed", "type", `{"app":"Safari","element":"Search field","text":"seigo"}`)), 200, "")
+	if _, all := happened(); !strings.Contains(all, `"text":"seigo"`) && !strings.Contains(all, `"text": "seigo"`) {
+		t.Errorf("approved text was not typed: %s", all)
+	}
 	waiting := act("later", "click", `{"app":"Mail","element":"Send"}`)
 	w.want(w.do("operator", "POST", "/v1/quarantine", `{"target":"agent","reason":"clicking wildly"}`), 200, "")
 	before, _ := happened()

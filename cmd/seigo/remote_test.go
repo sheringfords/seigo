@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -146,6 +147,43 @@ func TestOSCStream(t *testing.T) {
 	}
 }
 
+// The token goes to the server alone. The proxy variables are read once per
+// process, so this runs in a child.
+func TestTokenAvoidsProxies(t *testing.T) {
+	if os.Getenv("SEIGO_TEST_PROXY") == "1" {
+		_ = streamOSC(context.Background(), "http://seigo.invalid", "secret", io.Discard)
+		_, _ = fetchProfile("http://seigo.invalid")
+		return
+	}
+	asked := make(chan string, 9)
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { asked <- r.Header.Get("Authorization") }))
+	defer proxy.Close()
+	cmd := exec.Command(os.Args[0], "-test.run=^TestTokenAvoidsProxies$")
+	cmd.Env = append(os.Environ(), "SEIGO_TEST_PROXY=1", "SEIGO_TOKEN=secret", "HTTP_PROXY="+proxy.URL, "http_proxy="+proxy.URL, "HTTPS_PROXY="+proxy.URL, "NO_PROXY=", "no_proxy=")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	select {
+	case got := <-asked:
+		t.Errorf("a proxy was asked, with %q", got)
+	default:
+	}
+}
+
+func TestPlaintextWarning(t *testing.T) {
+	for base, want := range map[string]bool{"http://seigo.example:7700": true, "HTTP://10.0.0.5": true, "https://seigo.example": false,
+		"http://127.0.0.1:7700": false, "http://[::1]:7700": false, "http://localhost:7700": false} {
+		var out bytes.Buffer
+		if warnPlaintext(base, &out); strings.Contains(out.String(), "not encrypted") != want {
+			t.Errorf("%s: %q", base, out.String())
+		}
+	}
+	var out bytes.Buffer
+	if warnPlaintext("http://user:hunter2@seigo.example", &out); strings.Contains(out.String(), "hunter2") {
+		t.Error("the warning shows a password")
+	}
+}
+
 // --- seigo doctor --remote ---
 
 func TestDoctorRemote(t *testing.T) {
@@ -234,7 +272,7 @@ func TestVerifierCommands(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	row, ok, err := st.GetWorkloadEnrollment(context.Background(), "w")
+	row, ok, err := st.GetWorkloadEnrollment(context.Background(), "verifier:w")
 	_ = st.Close()
 	raw, _ := base64.StdEncoding.DecodeString(pub)
 	if err != nil || !ok || !row.Revoked || row.JKT != lease.KeyThumbprint(raw) {
@@ -259,6 +297,8 @@ func TestVerifierCommands(t *testing.T) {
 	run(2, append(serve, "--sandbox", "nice", "--listen", "0.0.0.0:0")...)
 	run(2, append(serve, "--sandbox", "nice", "--listen", ":0")...)
 	run(2, append(serve, "--sandbox", "nice", "--tls-cert", "x")...)
+	run(2, append(serve, "--allow-unsandboxed", "--sandbox-group", "7")...)
+	run(2, append(serve, "--sandbox", "nice", "--sandbox-group", "-1")...)
 	run(2, append(serve, "--sandbox", "nice", "--state", state)...) // the server's signing key is here
 	for _, name := range []string{"SEIGO_DSN", "SEIGO_TOKEN", "SEIGO_AGENT_TOKEN", "SEIGO_OPERATOR_TOKEN"} {
 		t.Setenv(name, "x")

@@ -8,6 +8,11 @@ targets:
     dedupe_retention: 1h # ...for this long. Leave both out if yours has no keys.
     tool_effects:
       screenshot: read_only # no approval and no budget, but quarantine stops it
+      type: pivot # text can be a message or a command: always needs a person
+    # A pivot needs a way to check what happened to a call that broke off. No
+    # one can ask this desktop, so the check always says "unknown", Seigo never
+    # types again by itself, and a person decides.
+    reconcile: { driver: cmd, probe_cmd: "exit 1" }
     guards:
       require_lease: true # every click and keystroke is paid from a budget
     # Everything needs a person, except what auto_approve_if names.
@@ -21,7 +26,8 @@ targets:
         - "app in [Keychain Access, com.apple.keychainaccess, Passwords, com.apple.Passwords]"
         - "app in [System Settings, com.apple.systempreferences, System Preferences]"
       auto_approve_if:
-        # A click or text without a named element still needs approval.
+        # Clicks only: typing is a pivot, which nothing approves by itself. A
+        # click without a named element still needs approval.
         - "element in [Search field, Back, Forward, Next page, Previous page]"
       max_runs_per_window: 60
       window: 1m

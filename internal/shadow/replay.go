@@ -760,9 +760,13 @@ var (
 	errStopped    = errors.New("replay: the serve command stopped before the replay ended")
 )
 
+func candidateFailed(err error) bool {
+	return errors.Is(err, errNotServing) || errors.Is(err, errStopped) || errors.Is(err, reconcile.ErrLeftRunning)
+}
+
 // run serves the candidate from the files in work and sends it the corpus.
 // scratch is an empty directory of ours.
-func (j replayJob) run(ctx context.Context, command []string, work, scratch string, env []string, out io.Writer) (*ReplayReport, error) {
+func (j replayJob) run(ctx context.Context, command []string, work, scratch string, env []string, out io.Writer) (rep *ReplayReport, err error) {
 	base, served, err := serve(ctx, command, work, scratch, env, out)
 	if ctx.Err() != nil {
 		err = ctx.Err()
@@ -770,8 +774,12 @@ func (j replayJob) run(ctx context.Context, command []string, work, scratch stri
 	if err != nil {
 		return nil, err
 	}
-	defer served.Stop() // and wait until the output is complete
-	rep := &ReplayReport{Total: len(j.Items), Regressions: []Regression{}, Candidate: j.Candidate, Corpus: j.corpus()}
+	defer func() { // and wait until the output is complete
+		if left := served.Stop(); left != nil && err == nil {
+			rep, err = nil, left
+		}
+	}()
+	rep = &ReplayReport{Total: len(j.Items), Regressions: []Regression{}, Candidate: j.Candidate, Corpus: j.corpus()}
 	client := &http.Client{Timeout: replayCallLimit, Transport: &http.Transport{}, // no proxy from the environment
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	defer client.CloseIdleConnections()
@@ -808,7 +816,7 @@ func (j replayJob) local(ctx context.Context, app config.ShadowApp, env []string
 	}
 	out := &tail{}
 	rep, err := j.run(ctx, app.Replay.ServeCommand, work, dir, env, out)
-	if errors.Is(err, errNotServing) || errors.Is(err, errStopped) {
+	if candidateFailed(err) {
 		r.fail(err.Error())
 	} else if err != nil {
 		return err
@@ -875,7 +883,7 @@ func serve(ctx context.Context, command []string, work, scratch string, env []st
 				continue
 			}
 		}
-		served.Stop()
+		_ = served.Stop()
 		return "", nil, errNotServing
 	}
 }

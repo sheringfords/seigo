@@ -486,6 +486,13 @@ func TestShadowVerifierForgeries(t *testing.T) {
 	h.start("4")
 	w.want(w.act("agent", id, "verify"), 200, shadow.StateVerified)
 
+	// A workload that happens to have the verifier's name is somebody else.
+	if _, err := w.opts.Store.(store.Stage2Store).UpsertWorkloadEnrollment(context.Background(),
+		store.WorkloadEnrollmentRow{WorkloadID: "verifier-1", Profile: "software_dpop", JKT: "a workload's key"}, 0); err != nil {
+		t.Fatal(err)
+	}
+	w.want(w.act("agent", id, "verify"), 200, shadow.StateVerified)
+
 	w.want(w.do("operator", "POST", "/v1/quarantine", `{"target":"verifier-1","reason":"compromised"}`), 200, "")
 	if r := w.act("steward", id, "promote"); r.code != 409 {
 		t.Errorf("promoted with a quarantined worker: %d %s", r.code, r.raw)
@@ -596,7 +603,7 @@ func TestRemoteProfile(t *testing.T) {
 		t.Errorf("%q", got)
 	}
 	st := w.opts.Store.(store.Stage2Store)
-	if _, err := st.UpsertWorkloadEnrollment(context.Background(), store.WorkloadEnrollmentRow{WorkloadID: "verifier-1", Profile: "software_dpop", JKT: "x"}, 0); err != nil {
+	if _, err := st.UpsertWorkloadEnrollment(context.Background(), store.WorkloadEnrollmentRow{WorkloadID: shadow.VerifierPrefix + "verifier-1", Profile: "software_dpop", JKT: "x"}, 0); err != nil {
 		t.Fatal(err)
 	}
 	if got := failing(); got != "" {

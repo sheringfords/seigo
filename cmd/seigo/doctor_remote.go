@@ -51,7 +51,7 @@ func fetchProfile(base string) ([]server.ProfileCheck, error) {
 	if tok := os.Getenv("SEIGO_TOKEN"); tok != "" {
 		req.Header.Set("Authorization", "Bearer "+tok)
 	}
-	client := &http.Client{Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	client := directClient(15 * time.Second)
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, errors.New("it cannot be reached, so its flags are unknown")

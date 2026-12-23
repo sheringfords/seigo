@@ -29,7 +29,7 @@ const verifierUsage = `usage:
 On the worker, which holds no key or credential of the Seigo server:
   seigo verifier keygen --key-file <file>
   seigo verifier serve --worker-id <id> --incarnation <n> --key-file <file> --authority-key <signing.pub>
-                       (--sandbox "<command prefix>" | --allow-unsandboxed)
+                       (--sandbox "<command prefix>" [--sandbox-group <gid>] | --allow-unsandboxed)
                        [--listen 127.0.0.1:7800] [--tls-cert <pem> --tls-key <pem>] [--work-dir <dir>]
                        [--postgres-dsn-env <name>] [--pg-bin-dir <dir>] [--max-file-mb 4096]
 
@@ -50,8 +50,9 @@ func cmdVerifier(args []string) int {
 	listen := fs.String("listen", "127.0.0.1:7800", "listen address")
 	tlsCert := fs.String("tls-cert", "", "certificate PEM, required unless --listen is a loopback address")
 	tlsKey := fs.String("tls-key", "", "private key PEM of the certificate")
-	workDir := fs.String("work-dir", "", "directory for temporary files")
-	sandbox := fs.String("sandbox", "", "words put before every candidate command, for example: setpriv --reuid=1001 --regid=1001 --clear-groups --no-new-privs")
+	workDir := fs.String("work-dir", "", "where to create this worker's private directory (default: the system's temporary directory)")
+	sandbox := fs.String("sandbox", "", "words put before every candidate command, best one that starts a fresh container per command")
+	group := fs.Int("sandbox-group", 0, "numeric group of the sandbox's user: it gets access to the files of a job. Leave it out if the sandbox runs as this user")
 	unsandboxed := fs.Bool("allow-unsandboxed", false, "run candidates as this worker's own user, who can read the worker's key")
 	dsnEnv := fs.String("postgres-dsn-env", "", "variable that holds the DSN of this worker's own throwaway PostgreSQL")
 	pgBin := fs.String("pg-bin-dir", "", "directory of pg_restore")
@@ -82,6 +83,9 @@ func cmdVerifier(args []string) int {
 		if (*sandbox == "") == !*unsandboxed {
 			return fail(2, errors.New("say how candidates run: --sandbox \"<command prefix>\", or --allow-unsandboxed"))
 		}
+		if *group < 0 || *group > 0 && *sandbox == "" {
+			return fail(2, errors.New("--sandbox-group is the numeric group of a --sandbox that runs as another user"))
+		}
 		if (*tlsCert == "") != (*tlsKey == "") {
 			return fail(2, errors.New("--tls-cert and --tls-key belong together"))
 		}
@@ -104,15 +108,23 @@ func cmdVerifier(args []string) int {
 		if err != nil {
 			return fail(1, errors.New("--authority-key is not an Ed25519 public key"))
 		}
-		w := &shadow.Worker{ID: *id, Incarnation: *incarnation, Key: key, Authority: trusted, Dir: *workDir,
-			Sandbox: strings.Fields(*sandbox), MaxFile: *maxMB << 20}
+		w := &shadow.Worker{ID: *id, Incarnation: *incarnation, Key: key, Authority: trusted,
+			Sandbox: strings.Fields(*sandbox), Group: *group, Log: os.Stderr, MaxFile: *maxMB << 20}
 		if *dsnEnv != "" {
 			w.Postgres = &config.ShadowDatabase{Driver: "postgres", DSNEnv: *dsnEnv, PGBinDir: *pgBin}
 		}
 		if *unsandboxed {
 			fmt.Fprint(os.Stderr, unsandboxedWarning)
 		}
-		return serveWorker(w, *listen, *tlsCert, *tlsKey)
+		remove, err := w.Prepare(*workDir)
+		if err != nil {
+			return fail(1, err)
+		}
+		code := serveWorker(w, *listen, *tlsCert, *tlsKey)
+		if err := remove(); err != nil {
+			return fail(1, err)
+		}
+		return code
 	}
 	fmt.Fprintln(os.Stderr, verifierUsage)
 	return 2
@@ -121,8 +133,9 @@ func cmdVerifier(args []string) int {
 const unsandboxedWarning = `
 !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
 WARNING: --allow-unsandboxed is ON. Candidate code runs as this worker's own
-user. It can read the worker's key and could then sign that it passed. Use
---sandbox with another user for code that you would not trust with that.
+user. It can read the worker's key and could then sign that it passed, and it
+can leave a process behind that watches later jobs. Use --sandbox with a fresh
+container per command for code that you would not trust with that.
 !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
 `
 
@@ -200,19 +213,19 @@ func enrollWorker(verb, id, pub string, replaces uint64, stateFlag, dsn string) 
 	}
 	now := time.Now().UTC().Format("2006-01-02T15:04:05.000000Z")
 	if verb == "revoke" {
-		if _, exists, err := st.GetWorkloadEnrollment(ctx, id); err != nil || !exists {
+		if _, exists, err := st.GetWorkloadEnrollment(ctx, shadow.VerifierPrefix+id); err != nil || !exists {
 			return fail(1, errors.Join(fmt.Errorf("worker %s is not enrolled", id), err))
 		}
-		if err := st.RevokeWorkload(ctx, id, now); err != nil {
+		if err := st.RevokeWorkload(ctx, shadow.VerifierPrefix+id, now); err != nil {
 			return fail(1, err)
 		}
 		fmt.Printf("revoked %s\n", id)
 		return 0
 	}
-	row, err := st.UpsertWorkloadEnrollment(ctx, store.WorkloadEnrollmentRow{WorkloadID: id, Profile: lease.ProfileSoftwareDPoP,
+	row, err := st.UpsertWorkloadEnrollment(ctx, store.WorkloadEnrollmentRow{WorkloadID: shadow.VerifierPrefix + id, Profile: lease.ProfileSoftwareDPoP,
 		JKT: lease.KeyThumbprint(key), AuthorityIncarnation: max(1, server.AuthorityIncarnation), UpdatedAt: now}, replaces)
 	if errors.Is(err, store.ErrIncarnationConflict) {
-		cur, _, _ := st.GetWorkloadEnrollment(ctx, id)
+		cur, _, _ := st.GetWorkloadEnrollment(ctx, shadow.VerifierPrefix+id)
 		if cur != nil {
 			err = fmt.Errorf("worker %s is enrolled with incarnation %d; pass --replaces %d to end that one", id, cur.Incarnation, cur.Incarnation)
 		} else {

@@ -9,12 +9,15 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"strings"
 	"syscall"
 	"time"
 	"unicode/utf8"
+
+	"github.com/sheringfords/seigo/internal/config"
 )
 
 // The OSC 7501 emitter shows the state of Seigo's runs in terminals that
@@ -93,7 +96,23 @@ func oscRun(id, action, runState string) string {
 	return oscReport(state, kind, oscRoot+"/"+segment[:min(32, len(segment))], action+": "+what)
 }
 
+// directClient sends a token to the server it was given for and to nobody
+// else: not to a proxy from the environment, nor where a redirect leads.
+func directClient(timeout time.Duration) *http.Client {
+	return &http.Client{Timeout: timeout, Transport: &http.Transport{Proxy: nil},
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+}
+
+// warnPlaintext says so when a token would cross a network unencrypted.
+func warnPlaintext(base string, out io.Writer) {
+	u, err := url.Parse(base)
+	if err == nil && strings.EqualFold(u.Scheme, "http") && !config.LoopbackHost(u.Hostname()) && !strings.EqualFold(u.Hostname(), "localhost") {
+		fmt.Fprintf(out, "seigo: warning: http://%s is not encrypted: others on the network can read SEIGO_TOKEN and the events; use https\n", u.Host)
+	}
+}
+
 func watchOSC(base string) int {
+	warnPlaintext(base, os.Stderr)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	for {
@@ -120,7 +139,7 @@ var errOSCRefused = errors.New("the server refuses the event stream: SEIGO_TOKEN
 func streamOSC(ctx context.Context, base, token string, out io.Writer) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	client := directClient(0) // the stream has no end
 	get := func(path string) (*http.Response, error) {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(base, "/")+path, nil)
 		if err != nil {
