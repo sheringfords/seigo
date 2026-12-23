@@ -754,6 +754,11 @@ func (p *Proxy) handleMutatingToolCall(
 	rawLine []byte,
 	roundTrip func(context.Context, json.RawMessage, []byte) ([]byte, error),
 ) rpcMessage {
+	if p.cfg != nil && p.cfg.Shadow.ExclusiveTarget(p.scope) {
+		return toolErrorResponse(reqID, map[string]any{
+			"error": "shadow_only: this target accepts writes only through a promoted shadow session",
+		})
+	}
 	opKey, err := identity.ForMCPTool(p.scope, params.Name, params.Arguments)
 	if err != nil {
 		return toolErrorResponse(reqID, map[string]any{

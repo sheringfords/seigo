@@ -37,6 +37,10 @@ type database interface {
 	drop(ctx context.Context, name string) error
 	// production connects with the credentials only the server holds.
 	production(ctx context.Context) (*dbConn, error)
+	// promotion connects with the role that applies an agent's SQL.
+	promotion(ctx context.Context) (*dbConn, error)
+	// identity names the database that the current settings lead to.
+	identity() (string, error)
 }
 
 // dbAccess is what a session needs to use its clone. It never opens production.
@@ -57,19 +61,48 @@ func openDatabase(c *config.ShadowDatabase) (database, error) {
 	if c.Driver == "sqlite" {
 		return sqliteDB{path: c.Path}, nil
 	}
-	dsn := strings.TrimSpace(os.Getenv(c.DSNEnv))
+	d := pgDB{binDir: c.PGBinDir}
+	var err error
+	if d.dsn, d.url, d.cfg, err = readDSN(c.DSNEnv); err != nil {
+		return nil, err
+	}
+	d.promotionDSN = d.dsn
+	if c.PromotionDSNEnv != "" {
+		var cfg *pgx.ConnConfig
+		if d.promotionDSN, _, cfg, err = readDSN(c.PromotionDSNEnv); err != nil {
+			return nil, err
+		}
+		if pgIdentity(cfg) != pgIdentity(d.cfg) {
+			return nil, fmt.Errorf("shadow: %s and %s name different databases", c.DSNEnv, c.PromotionDSNEnv)
+		}
+		d.restricted = true
+	}
+	return d, nil
+}
+
+func readDSN(env string) (string, *url.URL, *pgx.ConnConfig, error) {
+	dsn := strings.TrimSpace(os.Getenv(env))
 	if dsn == "" {
-		return nil, fmt.Errorf("shadow: environment variable %s is not set", c.DSNEnv)
+		return "", nil, nil, fmt.Errorf("shadow: environment variable %s is not set", env)
 	}
 	u, err := url.Parse(dsn)
 	if err != nil || (u.Scheme != "postgres" && u.Scheme != "postgresql") {
-		return nil, fmt.Errorf("shadow: %s must hold a postgres:// URL", c.DSNEnv) // never echo it
+		return "", nil, nil, fmt.Errorf("shadow: %s must hold a postgres:// URL", env) // never echo it
 	}
 	cfg, err := pgx.ParseConfig(dsn)
 	if err != nil {
-		return nil, fmt.Errorf("shadow: %s is not a valid PostgreSQL URL", c.DSNEnv)
+		return "", nil, nil, fmt.Errorf("shadow: %s is not a valid PostgreSQL URL", env)
 	}
-	return pgDB{dsn: dsn, url: u, cfg: cfg, binDir: c.PGBinDir}, nil
+	return dsn, u, cfg, nil
+}
+
+// pgIdentity covers every host the DSN may lead to, and no credential.
+func pgIdentity(cfg *pgx.ConnConfig) string {
+	hosts := []string{fmt.Sprintf("%s:%d", cfg.Host, cfg.Port)}
+	for _, f := range cfg.Fallbacks {
+		hosts = append(hosts, fmt.Sprintf("%s:%d", f.Host, f.Port))
+	}
+	return digest("seigo.shadow-destination.v1", []any{"postgres", slices.Compact(hosts), cfg.Database})
 }
 
 // dbConn is one connection, so that BEGIN and COMMIT apply to it.
@@ -219,13 +252,32 @@ var pgSchemaQueries = []string{
 	`SELECT 'view '||c.oid::regclass||' '||pg_get_viewdef(c.oid) FROM pg_class c WHERE c.relkind IN ('v','m') AND `,
 	`SELECT 'index '||pg_get_indexdef(i.indexrelid)||' '||i.indisvalid FROM pg_index i JOIN pg_class c ON c.oid=i.indrelid WHERE `,
 	`SELECT 'constraint '||c.oid::regclass||' '||quote_ident(k.conname)||' '||pg_get_constraintdef(k.oid)||' '||k.convalidated FROM pg_constraint k JOIN pg_class c ON c.oid=k.conrelid WHERE `,
+	`SELECT 'rule '||pg_get_ruledef(r.oid)||' '||r.ev_enabled FROM pg_rewrite r JOIN pg_class c ON c.oid=r.ev_class WHERE r.rulename<>'_RETURN' AND `,
 	`SELECT 'trigger '||pg_get_triggerdef(t.oid)||' '||t.tgenabled FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid WHERE NOT t.tgisinternal AND `,
 	`SELECT 'policy '||c.oid::regclass||' '||quote_ident(p.polname)||' '||p.polcmd||p.polpermissive||' '||coalesce(pg_get_expr(p.polqual,p.polrelid),'')||' '||coalesce(pg_get_expr(p.polwithcheck,p.polrelid),'') FROM pg_policy p JOIN pg_class c ON c.oid=p.polrelid WHERE `,
 }
 
-const pgUserRelation = `c.relnamespace IN (SELECT oid FROM pg_namespace WHERE nspname NOT LIKE 'pg\_%' AND nspname<>'information_schema') AND c.relname<>'` + markerTable + `'`
+var pgUserRelation = pgUserSchema("c.relnamespace") + ` AND c.relname<>'` + markerTable + `'`
 
 const pgTypes = `SELECT 'enum '||t.oid::regtype||' '||string_agg(quote_literal(e.enumlabel),',' ORDER BY e.enumsortorder) FROM pg_type t JOIN pg_enum e ON e.enumtypid=t.oid GROUP BY t.oid`
+
+// Code that a statement can run indirectly, and the types it works on.
+var pgCodeQueries = []string{
+	pgTypes,
+	`SELECT 'routine '||p.oid::regprocedure||' '||p.prokind||' '||CASE WHEN p.prokind='a' THEN
+		(SELECT concat_ws(' ',a.aggtransfn::regprocedure,a.aggfinalfn::oid::regprocedure,a.aggtranstype::regtype,a.agginitval) FROM pg_aggregate a WHERE a.aggfnoid=p.oid)
+		ELSE pg_get_functiondef(p.oid) END FROM pg_proc p WHERE ` + pgUserSchema("p.pronamespace"),
+	`SELECT 'domain '||t.oid::regtype||' '||format_type(t.typbasetype,t.typtypmod)||' '||t.typnotnull||' '||coalesce(t.typdefault,'')||' '||
+		coalesce((SELECT string_agg(k.conname||' '||pg_get_constraintdef(k.oid),',' ORDER BY k.conname) FROM pg_constraint k WHERE k.contypid=t.oid),'')
+		FROM pg_type t WHERE t.typtype='d' AND ` + pgUserSchema("t.typnamespace"),
+	`SELECT 'operator '||o.oid::regoperator||' '||o.oprcode::oid::regprocedure FROM pg_operator o WHERE o.oprcode<>0 AND ` + pgUserSchema("o.oprnamespace"),
+	`SELECT 'cast '||k.castsource::regtype||' '||k.casttarget::regtype||' '||k.castcontext||k.castmethod||' '||k.castfunc::regprocedure FROM pg_cast k WHERE k.oid>=16384`,
+	`SELECT 'event trigger '||e.evtname||' '||e.evtevent||' '||e.evtenabled||' '||e.evtfoid::regprocedure FROM pg_event_trigger e`,
+}
+
+func pgUserSchema(col string) string {
+	return col + ` IN (SELECT oid FROM pg_namespace WHERE nspname NOT LIKE 'pg\_%' AND nspname<>'information_schema')`
+}
 
 // state reads the schema and row counts and, with content, a digest of every
 // row. Run it inside a transaction (see begin).
@@ -249,11 +301,13 @@ func (c *dbConn) state(ctx context.Context, content bool) (dbState, error) {
 		}
 		st.Schema = append(st.Schema, lines...)
 	}
-	enums, err := c.strings(ctx, pgTypes)
-	if err != nil {
-		return st, fmt.Errorf("read schema: %w", err)
+	for _, q := range pgCodeQueries {
+		lines, err := c.strings(ctx, q)
+		if err != nil {
+			return st, fmt.Errorf("read routines and types: %w", err)
+		}
+		st.Schema = append(st.Schema, lines...)
 	}
-	st.Schema = append(st.Schema, enums...)
 	slices.Sort(st.Schema)
 	tables, err := c.strings(ctx, `SELECT c.oid::regclass::text FROM pg_class c WHERE c.relkind IN ('r','p') AND NOT c.relispartition AND `+pgUserRelation)
 	if err != nil {
@@ -377,7 +431,21 @@ func (c *dbConn) scalar(ctx context.Context, q string) (string, error) {
 	}
 }
 
+func (c *dbConn) hasMarker(ctx context.Context) (bool, error) {
+	q := `SELECT name FROM sqlite_schema WHERE type='table' AND name='` + markerTable + `'`
+	if c.dialect == "postgres" {
+		q = `SELECT 'x' WHERE to_regclass('` + markerTable + `') IS NOT NULL`
+	}
+	found, err := c.strings(ctx, q)
+	return len(found) > 0, err
+}
+
+// ensureMarker creates the table only when it is missing: a restricted role
+// may be allowed to write to it but not to create it.
 func (c *dbConn) ensureMarker(ctx context.Context) error {
+	if ok, err := c.hasMarker(ctx); ok || err != nil {
+		return err
+	}
 	return c.exec(ctx, `CREATE TABLE IF NOT EXISTS `+markerTable+` (session_id TEXT PRIMARY KEY, changes_digest TEXT NOT NULL, applied_at TEXT NOT NULL)`)
 }
 
@@ -391,12 +459,12 @@ func (c *dbConn) mark(ctx context.Context, session, changesDigest, at string) er
 
 // applied reports whether production already holds the session's changes.
 func (c *dbConn) applied(ctx context.Context, session, changesDigest string) (bool, error) {
-	exists, arg := `SELECT name FROM sqlite_schema WHERE type='table' AND name='`+markerTable+`'`, "?"
-	if c.dialect == "postgres" {
-		exists, arg = `SELECT 'x' WHERE to_regclass('`+markerTable+`') IS NOT NULL`, "$1"
-	}
-	if found, err := c.strings(ctx, exists); err != nil || len(found) == 0 {
+	if ok, err := c.hasMarker(ctx); err != nil || !ok {
 		return false, err
+	}
+	arg := "?"
+	if c.dialect == "postgres" {
+		arg = "$1"
 	}
 	got, err := c.strings(ctx, `SELECT changes_digest FROM `+markerTable+` WHERE session_id=`+arg, session)
 	if err != nil || len(got) == 0 {
@@ -414,6 +482,16 @@ type sqliteDB struct{ path string }
 
 func (d sqliteDB) production(ctx context.Context) (*dbConn, error) {
 	return openConn(ctx, "sqlite", d.path)
+}
+
+func (d sqliteDB) promotion(ctx context.Context) (*dbConn, error) { return d.production(ctx) }
+
+func (d sqliteDB) identity() (string, error) {
+	path, err := filepath.EvalSymlinks(d.path)
+	if err != nil {
+		return "", errors.New("shadow: cannot resolve the database file")
+	}
+	return digest("seigo.shadow-destination.v1", []any{"sqlite", path}), nil
 }
 
 func (d sqliteDB) snapshot(ctx context.Context, file string) error {
@@ -462,6 +540,35 @@ type pgDB struct {
 	url    *url.URL
 	cfg    *pgx.ConnConfig
 	binDir string
+	// promotionDSN is dsn unless promotion_dsn_env names another role.
+	promotionDSN string
+	restricted   bool
+}
+
+func (d pgDB) identity() (string, error) { return pgIdentity(d.cfg), nil }
+
+// promotion refuses roles that could do more than change this database. The
+// SQL gate is then not the only thing between an agent and the server.
+func (d pgDB) promotion(ctx context.Context) (*dbConn, error) {
+	c, err := openConn(ctx, "postgres", d.promotionDSN)
+	if err != nil {
+		return nil, err
+	}
+	powers := []string{"rolsuper", "rolreplication", "rolbypassrls", "pg_has_role(oid,'pg_execute_server_program','MEMBER')",
+		"pg_has_role(oid,'pg_read_server_files','MEMBER')", "pg_has_role(oid,'pg_write_server_files','MEMBER')"}
+	if d.restricted {
+		powers = append(powers, "rolcreatedb", "rolcreaterole")
+	}
+	var tooStrong bool
+	if err := c.conn.QueryRowContext(ctx, "SELECT "+strings.Join(powers, " OR ")+" FROM pg_roles WHERE rolname=session_user").Scan(&tooStrong); err != nil {
+		c.close()
+		return nil, errors.New("shadow: cannot check the promotion role")
+	}
+	if tooStrong {
+		c.close()
+		return nil, errors.New("shadow: the promotion role is too powerful to run an agent's SQL; use promotion_dsn_env with a role that only owns the application's tables")
+	}
+	return c, nil
 }
 
 func (d pgDB) production(ctx context.Context) (*dbConn, error) {
@@ -524,12 +631,14 @@ func (d pgDB) clone(ctx context.Context, snapshot, name string) (_ dbAccess, err
 	if err := c.exec(ctx, "CREATE ROLE "+ident(name)+" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION PASSWORD '"+password+"'"); err != nil {
 		return dbAccess{}, fmt.Errorf("shadow: create role: %w", err)
 	}
-	var reachable bool
-	if err := c.conn.QueryRowContext(ctx, "SELECT has_database_privilege($1, current_database(), 'CONNECT')", name).Scan(&reachable); err != nil {
+	// Not only production: any database of the cluster that is open to every
+	// role would be open to the agent.
+	reachable, err := c.strings(ctx, "SELECT datname FROM pg_database WHERE datallowconn AND has_database_privilege($1, oid, 'CONNECT') ORDER BY datname", name)
+	if err != nil {
 		return dbAccess{}, err
 	}
-	if reachable {
-		return dbAccess{}, fmt.Errorf("shadow: a new role can connect to production; run REVOKE CONNECT ON DATABASE %s FROM PUBLIC and grant CONNECT to the application's roles", ident(d.cfg.Database))
+	if len(reachable) > 0 {
+		return dbAccess{}, fmt.Errorf("shadow: a new role can connect to %s; run REVOKE CONNECT ON DATABASE ... FROM PUBLIC for each and grant CONNECT to the roles that need it", strings.Join(reachable, ", "))
 	}
 	var enc, collate, ctype string
 	if err := c.conn.QueryRowContext(ctx, "SELECT pg_encoding_to_char(encoding), datcollate, datctype FROM pg_database WHERE datname=current_database()").Scan(&enc, &collate, &ctype); err != nil {
@@ -538,8 +647,9 @@ func (d pgDB) clone(ctx context.Context, snapshot, name string) (_ dbAccess, err
 	lit := func(s string) string { return "'" + strings.ReplaceAll(s, "'", "''") + "'" }
 	for _, q := range []string{
 		"GRANT " + ident(name) + " TO CURRENT_USER",
-		"CREATE DATABASE " + ident(name) + " OWNER " + ident(name) + " TEMPLATE template0 ENCODING " + lit(enc) + " LC_COLLATE " + lit(collate) + " LC_CTYPE " + lit(ctype),
-		"REVOKE ALL ON DATABASE " + ident(name) + " FROM PUBLIC",
+		"CREATE DATABASE " + ident(name) + " OWNER " + ident(name) + " TEMPLATE template0 ENCODING " + lit(enc) + " LC_COLLATE " + lit(collate) + " LC_CTYPE " + lit(ctype) + " ALLOW_CONNECTIONS false",
+		"REVOKE ALL ON DATABASE " + ident(name) + " FROM PUBLIC", // before anyone can connect
+		"ALTER DATABASE " + ident(name) + " ALLOW_CONNECTIONS true",
 	} {
 		if err := c.exec(ctx, q); err != nil {
 			return dbAccess{}, fmt.Errorf("shadow: create database: %w", err)

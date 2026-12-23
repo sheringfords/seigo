@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -48,8 +49,30 @@ func (s *Server) newShadowManager() *shadow.Manager {
 			}
 			return denyByPolicy(s.cfg.Targets[in.Target], params)
 		},
-		Dispatch: s.dispatchShadowIntent,
+		Dispatch:         s.dispatchShadowIntent,
+		Enrollment:       s.currentEnrollment,
+		TargetURL:        func(t string) string { return s.cfg.Targets[t].BaseURL },
+		AllowLocalVerify: s.allowShadowVerify,
 	})
+}
+
+// currentEnrollment identifies the device enrollment that principal has now.
+func (s *Server) currentEnrollment(principal string) (string, error) {
+	s2, ok := s.store.(store.Stage2Store)
+	if !ok {
+		return "", nil
+	}
+	e, exists, err := s2.GetWorkloadEnrollment(context.Background(), principal)
+	if err != nil {
+		return "", errors.New("the workload enrollment of " + principal + " cannot be checked")
+	}
+	if !exists {
+		return "", nil
+	}
+	if e.Revoked {
+		return "", errors.New("the workload enrollment of " + principal + " is revoked")
+	}
+	return fmt.Sprintf("%d:%s", e.Incarnation, e.JKT), nil
 }
 
 func denyByPolicy(t config.TargetConfig, params map[string]any) error {
@@ -81,8 +104,10 @@ func (s *Server) registerShadowRoutes() {
 
 // shadowCaller derives the caller from authentication only.
 func (s *Server) shadowCaller(p authPrincipal) shadow.Caller {
+	// An error here is a revoked enrollment; the engine asks again and refuses.
+	enrollment, _ := s.currentEnrollment(p.Principal)
 	return shadow.Caller{Principal: p.Principal, Tenant: s.boundTenant(p), Operator: p.Role == RoleOperator,
-		Global: s.isGlobalOperator(p), Enforced: p.Enforced}
+		Global: s.isGlobalOperator(p), Enforced: p.Enforced, Enrollment: enrollment}
 }
 
 // shadowContext keeps a long step running when the client disconnects or the
@@ -120,6 +145,8 @@ func (s *Server) writeShadow(w http.ResponseWriter, status int, sess *shadow.Ses
 	}{
 		{shadow.ErrNotFound, 404, "not_found"},
 		{shadow.ErrStewardOnly, 403, "steward_required"},
+		{shadow.ErrLocalVerify, 403, "local_verify_disabled"},
+		{shadow.ErrVerifyRole, 403, "operator_required"},
 		{shadow.ErrForbidden, 403, "forbidden"},
 		{shadow.ErrRejected, 422, "verification_failed"},
 		{shadow.ErrIncomplete, 409, "promotion_incomplete"},
@@ -284,14 +311,23 @@ func (s *Server) refuseExclusive(w http.ResponseWriter, r *http.Request, target 
 // kernel as any proxied call: durable key, policy, approval, credentials from
 // the broker, probe-first recovery. The run belongs to the session's creator
 // at every attempt, so resuming finds the same run and the steward is never
-// recorded as the submitter.
-func (s *Server) dispatchShadowIntent(ctx context.Context, creator, tenant string, in shadow.Intent) shadow.CallResult {
+// recorded as the submitter. The author's workload must still have the
+// enrollment it had when it created the session, as on any direct call.
+func (s *Server) dispatchShadowIntent(ctx context.Context, creator, tenant, enrollment string, in shadow.Intent) shadow.CallResult {
 	pending := func(detail string) shadow.CallResult {
 		return shadow.CallResult{Outcome: shadow.OutcomePending, Detail: detail}
 	}
 	p := authPrincipal{Role: RoleAgent, Principal: creator, Enforced: true}
 	if s.boundTenant(p) != tenant {
 		return pending("the session's creator no longer belongs to its tenant")
+	}
+	if now, err := s.currentEnrollment(creator); err != nil || now != enrollment {
+		return pending("the author's workload enrollment changed since the session was created")
+	}
+	target := s.cfg.Targets[in.Target]
+	_, cleanPath, query, err := resolveSafeUpstreamURL(target.BaseURL, strings.TrimPrefix(in.Path, "/"), in.Query)
+	if err != nil {
+		return pending("the target cannot be resolved")
 	}
 	u := &url.URL{Path: "/proxy/" + in.Target + in.Path, RawQuery: in.Query}
 	ctx = context.WithValue(ctx, authContextKey{}, authenticatedRequest{principal: p, ok: true})
@@ -326,11 +362,25 @@ func (s *Server) dispatchShadowIntent(ctx context.Context, creator, tenant strin
 	if run.PrincipalID != creator || runTenant(*run) != tenant {
 		return pending("the run belongs to someone else")
 	}
+	// The key may belong to an earlier run of another request. That run says
+	// nothing about this call, which was never sent and cannot be under this key.
+	descriptor := restDescriptor(in.Target, in.Method, cleanPath, query, []byte(in.Body))
+	if status := rec.code(); !sameAdmittedRequest(target, *run, descriptor) {
+		if status == http.StatusUnprocessableEntity {
+			return shadow.CallResult{Outcome: shadow.OutcomeFailed, State: "IDEMPOTENCY_CONFLICT", Detail: "the idempotency key was used for another request"}
+		}
+		return pending("the run does not match the verified call")
+	}
+	ok := rec.code()/100 == 2
 	res := shadow.CallResult{RunID: run.ID, State: run.State, Outcome: shadow.OutcomePending, Detail: "run " + run.ID + " is " + run.State}
 	switch {
 	case run.State == engine.StateReported, run.State == engine.StateVerified,
 		run.State == engine.StateReconciled && run.ReconciliationDisposition == engine.DispositionSucceeded:
-		res.Outcome = shadow.OutcomeSucceeded
+		if ok {
+			res.Outcome = shadow.OutcomeSucceeded
+		} else if run.ExitCode != nil && *run.ExitCode == rec.code() { // the target's own final answer
+			res.Outcome = shadow.OutcomeFailed
+		}
 	case run.State == engine.StateFailed, run.State == engine.StateReconciled:
 		res.Outcome = shadow.OutcomeFailed
 	}

@@ -55,7 +55,15 @@ type Options struct {
 	CheckCall func(Intent) error
 	// Dispatch sends an intent through the admission kernel as creator.
 	// Repeating it with the same intent must not repeat the effect.
-	Dispatch func(ctx context.Context, creator, tenant string, in Intent) CallResult
+	// It must refuse when creator no longer has the given enrollment.
+	Dispatch func(ctx context.Context, creator, tenant, enrollment string, in Intent) CallResult
+	// Enrollment returns the current device enrollment of a principal, "" when
+	// it has none, and an error when it was revoked.
+	Enrollment func(principal string) (string, error)
+	// TargetURL returns the base URL that an API target leads to.
+	TargetURL func(target string) string
+	// AllowLocalVerify permits the unsandboxed verification command.
+	AllowLocalVerify bool
 }
 
 // Manager runs shadow sessions.
@@ -253,7 +261,7 @@ func (m *Manager) Create(ctx context.Context, c Caller, req CreateRequest) (*Ses
 
 	nonce := randomHex(8)
 	s := &Session{ID: randomHex(8), App: req.App, Tenant: c.Tenant, CreatedBy: c.Principal, State: StateCreating,
-		Surfaces: want, WriteScopes: scopes, CreatedAt: m.timestamp(), UpdatedAt: m.timestamp(),
+		Surfaces: want, WriteScopes: scopes, CreatorEnrollment: c.Enrollment, CreatedAt: m.timestamp(), UpdatedAt: m.timestamp(),
 		Op: &operation{Name: "create", Nonce: nonce, Expires: m.Now().Add(createTimeout + claimMargin)}}
 	if err := m.event(s, "created", c.Principal, "Shadow session requested", map[string]any{"app": s.App, "code": want.Code, "database": want.Database, "api": want.API}); err != nil {
 		return nil, nil, err
@@ -270,8 +278,10 @@ func (m *Manager) Create(ctx context.Context, c Caller, req CreateRequest) (*Ses
 	work, cancel := context.WithTimeout(ctx, createTimeout)
 	defer cancel()
 	access, err := m.build(work, app, s)
+	var opened *Session // never overwrite s: cleanup needs it when the store fails
 	if err == nil {
-		s, err = m.update(ctx, s.ID, nonce, func(cur *Session) error {
+		opened, err = m.update(ctx, s.ID, nonce, func(cur *Session) error {
+			cur.Destinations = s.Destinations
 			cur.State, cur.Op = StateOpen, nil
 			cur.TargetRef, cur.BaseSHA, cur.Branch, cur.Lease = s.TargetRef, s.BaseSHA, s.Branch, s.Lease
 			return m.event(cur, "opened", "seigo", "Shadow copies are ready", map[string]any{"base_sha": cur.BaseSHA})
@@ -281,7 +291,7 @@ func (m *Manager) Create(ctx context.Context, c Caller, req CreateRequest) (*Ses
 		m.abandon(app, s, nonce, "creation failed")
 		return nil, nil, err
 	}
-	return s.view(), access, nil
+	return opened.view(), access, nil
 }
 
 // abandon marks a session that could not be created as discarded and cleans up.
@@ -309,6 +319,10 @@ func parseScopes(raw []string) ([]gitfence.Scope, error) {
 
 func (m *Manager) build(ctx context.Context, app config.ShadowApp, s *Session) (*Access, error) {
 	access := &Access{}
+	var err error
+	if s.Destinations, err = m.destinations(app, s.Surfaces); err != nil {
+		return nil, err
+	}
 	for _, d := range []string{"agent", "server"} {
 		if err := os.MkdirAll(filepath.Join(m.dir(s.ID), d), 0o700); err != nil {
 			return nil, errors.New("shadow: cannot create the session directory")
@@ -333,6 +347,12 @@ func (m *Manager) build(ctx context.Context, app config.ShadowApp, s *Session) (
 		if err != nil {
 			return nil, err
 		}
+		// Learn now, not at promotion, that the promotion role is unusable.
+		conn, err := db.promotion(ctx)
+		if err != nil {
+			return nil, err
+		}
+		conn.close()
 		if err := db.snapshot(ctx, m.snapshot(s.ID)); err != nil {
 			return nil, err
 		}
@@ -343,6 +363,43 @@ func (m *Manager) build(ctx context.Context, app config.ShadowApp, s *Session) (
 		access.Driver, access.Database = a.Driver, a.Database
 	}
 	return access, nil
+}
+
+// destinations describes where production is, by digest: addresses only, no
+// credentials, so rotating a password changes nothing.
+func (m *Manager) destinations(app config.ShadowApp, on Surfaces) (map[string]string, error) {
+	out := map[string]string{}
+	if on.Database {
+		db, err := openDatabase(app.Database)
+		if err == nil {
+			out["database"], err = db.identity()
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+	if on.API {
+		for _, a := range app.API {
+			out["api:"+a.Target] = digest("seigo.shadow-destination.v1", []any{"api", m.TargetURL(a.Target)})
+		}
+	}
+	return out, nil
+}
+
+// checkCreator refuses work of an author who was quarantined, revoked or
+// enrolled again since the session was created.
+func (m *Manager) checkCreator(s *Session) error {
+	if err := m.Admit(s.CreatedBy); err != nil {
+		return fmt.Errorf("%w: %v", ErrForbidden, err)
+	}
+	now, err := m.Enrollment(s.CreatedBy)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrForbidden, err)
+	}
+	if now != s.CreatorEnrollment {
+		return fmt.Errorf("%w: the author's workload was enrolled again since the session was created", ErrForbidden)
+	}
+	return nil
 }
 
 // fence takes or renews the session's write scopes. gitfence leases last five
@@ -477,8 +534,8 @@ func (m *Manager) mutate(ctx context.Context, c Caller, id string, fn func(*Sess
 	if s.CreatedBy != c.Principal {
 		return nil, fmt.Errorf("%w: only the agent that created the session may change it", ErrForbidden)
 	}
-	if err := m.Admit(c.Principal); err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrForbidden, err)
+	if err := m.checkCreator(s); err != nil {
+		return nil, err
 	}
 	app, err := m.app(s.App, s.Tenant)
 	if err != nil {

@@ -77,3 +77,29 @@ func TestDiffStatesFindsDestruction(t *testing.T) {
 		t.Errorf("diff %+v", d)
 	}
 }
+
+func TestSplitSQLRefusesRoutineCalls(t *testing.T) {
+	for _, sql := range []string{
+		"UPDATE t SET a = wipe()", "UPDATE t SET a = public.wipe (1)", `UPDATE t SET a = "wipe"/* x */(1)`, "INSERT INTO t SELECT * FROM wipe()",
+		"DELETE FROM t WHERE wipe(id)", "ALTER TABLE t ADD COLUMN b int DEFAULT wipe()", "ALTER TABLE t ALTER COLUMN a TYPE int USING wipe(a)",
+		"CREATE INDEX i ON t (wipe(a))", "CREATE INDEX i ON t (a) WHERE wipe(a)", "UPDATE t SET a = 1 FROM x JOIN y ON wipe(x.a)",
+		"CREATE TABLE t (a int CHECK (wipe(a)))", "INSERT INTO t VALUES (other.lower('x'))", "CREATE VIEW v AS SELECT wipe(a) FROM t",
+		"CREATE VIEW v AS SELECT 1 FROM x JOIN y ON wipe(x.a)", "CREATE TABLE index AS SELECT 1 FROM x JOIN y ON wipe(x.a)",
+		"CREATE INDEX i ON t (a, (b) ) WHERE a = (SELECT 1 FROM x JOIN y ON wipe(1))",
+	} {
+		if got, err := splitSQL("postgres", sql); !errors.Is(err, ErrForbiddenSQL) {
+			t.Errorf("accepted %q: %v", sql, got)
+		}
+	}
+	for _, sql := range []string{
+		"CREATE TABLE IF NOT EXISTS app.t (id bigint PRIMARY KEY, n numeric(10,2) CHECK (n >= 0), UNIQUE (n), FOREIGN KEY (id) REFERENCES u (id))",
+		"CREATE UNIQUE INDEX i ON app.t USING btree (lower(a), coalesce(b, 0)) WHERE (c IS NOT NULL)", "CREATE TYPE mood AS ENUM ('a','b')",
+		"INSERT INTO app.t (a, b) VALUES (1, now()), (2, now()) ON CONFLICT (a) DO UPDATE SET b = excluded.b", "CREATE VIEW v (a) AS SELECT count(*) FROM t",
+		"UPDATE t SET (a, b) = (SELECT max(x), min(y) FROM u WHERE u.id IN (1,2) AND NOT EXISTS (SELECT 1 FROM z))",
+		"UPDATE t SET a = x.a FROM (VALUES (1,2)) AS x(id, a) WHERE x.id = t.id", "ALTER TABLE t ADD CONSTRAINT c CHECK (a > 0)",
+	} {
+		if _, err := splitSQL("postgres", sql); err != nil {
+			t.Errorf("refused %q: %v", sql, err)
+		}
+	}
+}

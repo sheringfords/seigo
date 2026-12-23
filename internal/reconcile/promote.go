@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os/exec"
 	"path"
 	"slices"
 	"strings"
@@ -86,6 +87,10 @@ type PromoteRequest struct {
 	// If it returns an error, Promote returns (result, ErrReceiptPersistFailed) with
 	// result.Committed == true so callers can reconcile via RecoverPromotion.
 	PersistReceipt func(ctx context.Context, res PromotionResult) error
+	// BeforeUpdate, when set, receives the commit that is about to become the
+	// ref's value. If it fails, the ref does not move. A caller that stores the
+	// commit durably can recover with CommitLanded.
+	BeforeUpdate func(ctx context.Context, commit string) error
 }
 
 // PromotionResult records the outcome of a steward CAS promotion.
@@ -190,6 +195,12 @@ func Promote(ctx context.Context, req PromoteRequest) (*PromotionResult, error) 
 		return nil, fmt.Errorf("pivot: commit-tree failed: %w", err)
 	}
 
+	if req.BeforeUpdate != nil {
+		if err := req.BeforeUpdate(ctx, newCommit); err != nil {
+			return nil, fmt.Errorf("pivot: promotion not started: %w", err)
+		}
+	}
+
 	// 6. Atomic CAS ref promotion: fails closed if TargetRef moved concurrently.
 	// Never resets or mutates the candidate branch/worktree.
 	if _, err := gitRun(ctx, req.Repository, nil, "update-ref", req.TargetRef, newCommit, currentBase); err != nil {
@@ -263,30 +274,72 @@ func RecoverPromotion(ctx context.Context, repo, targetRef, expectedTreeSHA, exp
 	return out, nil
 }
 
+// CommitLanded reports whether targetRef contains exactly commit, and fails
+// unless that commit is a promotion of branch onto base with the given tree and
+// message. Unlike RecoverPromotion it never accepts a merge that looks alike.
+func CommitLanded(ctx context.Context, repo, targetRef, commit, base, branch, tree, message string) (bool, error) {
+	for _, oid := range []string{commit, base, branch, tree} {
+		if !gitOID.MatchString(oid) {
+			return false, errors.New("pivot: full object IDs required")
+		}
+	}
+	got, err := gitRun(ctx, repo, nil, "show", "-s", "--no-show-signature", "--format=%T %P%n%B", commit)
+	if err != nil {
+		return false, fmt.Errorf("pivot: cannot read the recorded commit: %w", err)
+	}
+	if got != tree+" "+base+" "+branch+"\n"+strings.TrimSpace(message) {
+		return false, errors.New("pivot: the recorded commit is not this promotion")
+	}
+	head, err := resolveCommit(ctx, repo, targetRef)
+	if err != nil {
+		return false, err
+	}
+	if _, err := gitRun(ctx, repo, nil, "merge-base", "--is-ancestor", commit, head); err != nil {
+		var exit *exec.ExitError
+		if errors.As(err, &exit) && exit.ExitCode() == 1 {
+			return false, nil
+		}
+		return false, fmt.Errorf("pivot: cannot inspect the recorded commit: %w", err)
+	}
+	return true, nil
+}
+
 func diffBranchScopes(ctx context.Context, repo, repoName, baseSHA, branchSHA string) ([]gitfence.Scope, error) {
 	// --no-renames: a rename must report both the deleted and the added path,
 	// otherwise the deleted file's symbols escape the declared-scope check.
 	// -z keeps unusual paths unquoted.
-	namesOut, err := gitRun(ctx, repo, nil, "diff", "--no-renames", "--name-only", "-z", baseSHA, branchSHA)
+	namesOut, err := gitRun(ctx, repo, nil, "diff", "--no-renames", "--name-status", "-z", baseSHA, branchSHA)
 	if err != nil {
-		return nil, fmt.Errorf("pivot: diff --name-only: %w", err)
+		return nil, fmt.Errorf("pivot: diff --name-status: %w", err)
 	}
 	if namesOut == "" {
 		return nil, nil
 	}
 	var all []gitfence.Scope
-	for _, relPath := range strings.Split(namesOut, "\x00") {
-		if relPath == "" {
-			continue
-		}
+	fields := strings.Split(strings.TrimSuffix(namesOut, "\x00"), "\x00")
+	if len(fields)%2 != 0 {
+		return nil, errors.New("pivot: unexpected diff output")
+	}
+	for i := 0; i < len(fields); i += 2 {
+		status, relPath := fields[i], fields[i+1]
 		dir := path.Dir(relPath)
 		if dir == "." {
 			dir = "root"
 		}
 		fileBase := path.Base(relPath)
 		if strings.HasSuffix(fileBase, ".go") {
-			beforeSrc, _ := gitRunRaw(ctx, repo, "show", baseSHA+":"+relPath)
-			afterSrc, _ := gitRunRaw(ctx, repo, "show", branchSHA+":"+relPath)
+			// Only a side that the diff says is absent may be empty.
+			var beforeSrc, afterSrc []byte
+			if status != "A" {
+				if beforeSrc, err = gitRunRaw(ctx, repo, "cat-file", "blob", baseSHA+":"+relPath); err != nil {
+					return nil, fmt.Errorf("pivot: read %s at the base: %w", relPath, err)
+				}
+			}
+			if status != "D" {
+				if afterSrc, err = gitRunRaw(ctx, repo, "cat-file", "blob", branchSHA+":"+relPath); err != nil {
+					return nil, fmt.Errorf("pivot: read %s in the change: %w", relPath, err)
+				}
+			}
 			sd, err := gitfence.DiffGoSymbols(repoName, dir, fileBase, beforeSrc, afterSrc)
 			if err != nil {
 				return nil, err
@@ -359,9 +412,12 @@ func ScopeStateAt(ctx context.Context, repo, repoName, commit string) func(gitfe
 			}
 		}
 		for _, f := range files {
-			src, err := gitRunRaw(ctx, repo, "show", commit+":"+f)
-			if err != nil {
+			if !objectID(f).Exists {
 				continue // file absent at commit
+			}
+			src, err := gitRunRaw(ctx, repo, "cat-file", "blob", commit+":"+f)
+			if err != nil {
+				return gitfence.IntentState{}, fmt.Errorf("pivot: read %s: %w", f, err)
 			}
 			a, err := gitfence.ExtractGoSymbols(repoName, pkg, path.Base(f), src)
 			if err != nil {

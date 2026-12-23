@@ -1007,6 +1007,7 @@ func cmdServe(args []string) int {
 	operatorTokens := fs.String("operator-tokens", "", "named operator tokens as principal:token,principal2:token2")
 	allowInsecure := fs.Bool("allow-insecure-no-auth", false, "allow binding non-loopback address without auth tokens")
 	allowShell := fs.Bool("allow-shell-actions", false, "let HTTP approve/probe routes execute configured shell actions on this host (NOT sandboxed; no credential isolation)")
+	allowShadowVerify := fs.Bool("allow-local-shadow-verify", false, "let authenticated operators run a shadow session's verify command on this host (runs agent-written code, NOT sandboxed)")
 	tlsCert := fs.String("tls-cert", "", "server certificate PEM (requires --tls-key and --mtls-client-ca)")
 	tlsKey := fs.String("tls-key", "", "server private key PEM")
 	clientCA := fs.String("mtls-client-ca", "", "trusted client CA PEM; enables required mTLS")
@@ -1205,6 +1206,8 @@ func cmdServe(args []string) int {
 		Version:       version,
 		// Shell actions are unsandboxed; server.New prints a loud warning when on.
 		AllowShellActions: *allowShell,
+
+		AllowLocalShadowVerify: *allowShadowVerify,
 	})
 
 	leader, err := store.NewLeader(be, "serve-maintenance", 30*time.Second)

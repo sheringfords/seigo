@@ -75,7 +75,7 @@ def main():
         (root / "seigo.yaml").write_text(conf)
         env = {k: os.environ[k] for k in ("PATH", "HOME") if k in os.environ}
         server = subprocess.Popen(
-            [seigo, "serve", "--listen", url[7:], "--state", root / "state", "--agent-tokens", "coding-agent:agent-tok",
+            [seigo, "serve", "--allow-local-shadow-verify", "--listen", url[7:], "--state", root / "state", "--agent-tokens", "coding-agent:agent-tok",
              "--operator-tokens", "release-manager:steward-tok"],
             cwd=root, env={**env, "DEMO_STRIPE_KEY": STRIPE_KEY}, stdout=subprocess.DEVNULL, stderr=open(root / "server.log", "w"))
         for _ in range(100):
@@ -119,6 +119,8 @@ def main():
         sid, clone = out["session"]["id"], pathlib.Path(out["access"]["repository"])
         check("a direct call to the payment API is refused", refund(None, "x", base=f"{url}/proxy/stripe/v1/refunds"), 403)
 
+        check("the agent cannot run its own code on the server", shadow("agent-tok", "verify", sid, ok=False)["error"], "operator_required")
+
         step("Mistake 1: a migration that deletes invoices, and the same refund twice")
         (clone / "migrations" / "002_refunds.sql").write_text(
             "ALTER TABLE invoices ADD COLUMN refunded_cents INTEGER NOT NULL DEFAULT 0;\n"
@@ -126,7 +128,7 @@ def main():
         git(clone, "add", "."), git(clone, "commit", "-qm", "track refunds")
         check("first refund is simulated", refund(sid, "refund-2"), 200)
         check("the same refund under a new key is refused", refund(sid, "refund-2-again"), 403)
-        for f in shadow("agent-tok", "verify", sid, ok=False)["session"]["last_verification"]["failures"]:
+        for f in shadow("steward-tok", "verify", sid, ok=False)["session"]["last_verification"]["failures"]:
             print("    blocked:", f)
         check("promotion is impossible", shadow("steward-tok", "promote", sid, ok=False)["error"], "wrong_state")
 
@@ -148,7 +150,7 @@ def main():
         reset = urllib.request.Request(f"{url}/v1/shadow/sessions/{sid}/api", method="DELETE", headers={"Authorization": "Bearer agent-tok"})
         urllib.request.urlopen(reset)
         check("the refund is rehearsed again, once", refund(sid, "refund-2"), 200)
-        for f in shadow("agent-tok", "verify", sid, ok=False)["session"]["last_verification"]["failures"]:
+        for f in shadow("steward-tok", "verify", sid, ok=False)["session"]["last_verification"]["failures"]:
             print("    blocked:", f)
         check("production is untouched (ref, rows, columns, API requests)", production(), before)
 
@@ -157,7 +159,7 @@ def main():
             p = clone / name
             p.write_text(p.read_text().replace("format_money", "format_cents"))
         git(clone, "commit", "-qam", "follow the rename")
-        check("verified", shadow("agent-tok", "verify", sid)["state"], "VERIFIED")
+        check("verified", shadow("steward-tok", "verify", sid)["state"], "VERIFIED")
         check("the agent cannot promote", shadow("agent-tok", "promote", sid, ok=False)["error"].split(":")[0], "forbidden")
         check("production is still untouched", production(), before)
 

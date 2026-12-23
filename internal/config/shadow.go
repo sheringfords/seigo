@@ -42,7 +42,8 @@ type ShadowApp struct {
 	// VerifyCommand is an operator-chosen argv, run in the combined code tree
 	// (or an empty directory) with SEIGO_SHADOW_DATABASE set. It is required
 	// with a repository. It is NOT sandboxed: it runs candidate code as the
-	// server's OS user.
+	// server's OS user. It runs only when the server was started with
+	// --allow-local-shadow-verify and an authenticated operator asks for it.
 	VerifyCommand []string `yaml:"verify_command,omitempty"`
 	VerifyTimeout string   `yaml:"verify_timeout,omitempty"` // default 5m
 }
@@ -52,6 +53,10 @@ type ShadowDatabase struct {
 	Driver string `yaml:"driver"`            // sqlite or postgres
 	Path   string `yaml:"path,omitempty"`    // sqlite: absolute file path
 	DSNEnv string `yaml:"dsn_env,omitempty"` // postgres: environment variable holding the DSN
+	// PromotionDSNEnv optionally names a second DSN of the same database whose
+	// role runs the agent's SQL at promotion. It needs only the rights that
+	// migrations need, while DSNEnv must create databases and roles.
+	PromotionDSNEnv string `yaml:"promotion_dsn_env,omitempty"`
 	// PGBinDir holds pg_dump and pg_restore (default: PATH).
 	PGBinDir string `yaml:"pg_bin_dir,omitempty"`
 	// AllowDestructive lists tables whose rows or columns a change may remove.
@@ -182,12 +187,13 @@ func (c *Config) validateShadowApp(a ShadowApp) error {
 	if db := a.Database; db != nil {
 		switch db.Driver {
 		case "sqlite":
-			if !filepath.IsAbs(db.Path) || db.DSNEnv != "" {
-				return errors.New("a sqlite database needs an absolute path (and no dsn_env)")
+			if !filepath.IsAbs(db.Path) || db.DSNEnv != "" || db.PromotionDSNEnv != "" {
+				return errors.New("a sqlite database needs an absolute path (and no dsn_env or promotion_dsn_env)")
 			}
 		case "postgres":
-			if !reconcileEnvName.MatchString(db.DSNEnv) || db.Path != "" {
-				return errors.New("a postgres database needs dsn_env, the name of an environment variable (and no path)")
+			if !reconcileEnvName.MatchString(db.DSNEnv) || db.Path != "" ||
+				db.PromotionDSNEnv != "" && !reconcileEnvName.MatchString(db.PromotionDSNEnv) {
+				return errors.New("a postgres database needs dsn_env, the name of an environment variable (and no path); promotion_dsn_env is one too")
 			}
 		default:
 			return fmt.Errorf("database driver %q must be sqlite or postgres", db.Driver)

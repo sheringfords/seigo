@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 
@@ -20,14 +21,24 @@ func (m *Manager) Verify(ctx context.Context, c Caller, id string) (*Session, er
 	if err != nil {
 		return nil, err
 	}
-	for _, p := range []string{c.Principal, s.CreatedBy} {
-		if err := m.Admit(p); err != nil {
-			return nil, fmt.Errorf("%w: %v", ErrForbidden, err)
-		}
+	if err := m.Admit(c.Principal); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrForbidden, err)
+	}
+	if err := m.checkCreator(s); err != nil {
+		return nil, err
 	}
 	app, err := m.app(s.App, s.Tenant)
 	if err != nil {
 		return nil, err
+	}
+	if len(app.VerifyCommand) > 0 {
+		// The command can run the author's code as the server's OS user.
+		if !m.AllowLocalVerify {
+			return nil, ErrLocalVerify
+		}
+		if !c.Enforced || !c.Operator {
+			return nil, ErrVerifyRole
+		}
 	}
 	limit, err := app.VerifyTimeoutDuration()
 	if err != nil {
@@ -53,7 +64,7 @@ func (m *Manager) Verify(ctx context.Context, c Caller, id string) (*Session, er
 			return m.event(cur, "rejected", "seigo", "Verification failed; production is unchanged", map[string]any{"failures": len(report.Failures)})
 		}
 		cur.State, cur.Witness = StateVerified, witness
-		return m.event(cur, "verified", "seigo", "Verification passed", map[string]any{"witness_digest": witness.digest()})
+		return m.event(cur, "verified", "seigo", "Verification passed", map[string]any{"witness_digest": witness.Digest()})
 	})
 	if err = errors.Join(runErr, err); err != nil {
 		return nil, err
@@ -70,7 +81,15 @@ func (m *Manager) Verify(ctx context.Context, c Caller, id string) (*Session, er
 func (m *Manager) runVerification(ctx context.Context, app config.ShadowApp, s *Session) (*Report, *Witness, []Change, error) {
 	r := &Report{At: m.timestamp(), API: s.Intents}
 	w := &Witness{Schema: witnessSchema, SessionID: s.ID, App: s.App, Tenant: s.Tenant, CreatedBy: s.CreatedBy, Surfaces: s.Surfaces,
-		PolicyRev: m.policyRev(app), AuthorityIncarnation: m.Identity.AuthorityIncarnation, KeyID: m.Identity.KeyID}
+		PolicyRev: m.policyRev(app), CreatorEnrollment: s.CreatorEnrollment, AuthorityIncarnation: m.Identity.AuthorityIncarnation, KeyID: m.Identity.KeyID}
+	var err error
+	if w.Destinations, err = m.destinations(app, s.Surfaces); err != nil {
+		return nil, nil, nil, err
+	}
+	if !maps.Equal(w.Destinations, s.Destinations) {
+		r.fail("production is configured at another address than when the session was created; create a new session")
+		return r, nil, s.Changes, nil
+	}
 	changes := s.Changes
 	for _, v := range s.Violations {
 		r.fail("API rehearsal: " + v)
@@ -111,6 +130,7 @@ func (m *Manager) runVerification(ctx context.Context, app config.ShadowApp, s *
 	}
 
 	var env []string
+	var copyDB dbAccess
 	if s.Surfaces.Database {
 		db, err := openDatabase(app.Database)
 		if err != nil {
@@ -132,7 +152,7 @@ func (m *Manager) runVerification(ctx context.Context, app config.ShadowApp, s *
 		if err := applyToShadow(ctx, app.Database, access, changes, r, w); err != nil {
 			return nil, nil, nil, err
 		}
-		env = access.env()
+		env, copyDB = access.env(), access
 	}
 	if len(r.Failures) > 0 { // do not run candidate code for a rejected change
 		return r, nil, changes, nil
@@ -140,12 +160,17 @@ func (m *Manager) runVerification(ctx context.Context, app config.ShadowApp, s *
 	if err := m.runCommand(ctx, app, s, env, r, w); err != nil {
 		return nil, nil, nil, err
 	}
+	if s.Surfaces.Database && len(app.VerifyCommand) > 0 {
+		if err := checkUntouched(ctx, copyDB, r, w); err != nil {
+			return nil, nil, nil, err
+		}
+	}
 	if len(r.Failures) > 0 {
 		return r, nil, changes, nil
 	}
 	r.Passed = true
 	w.ChangesDigest, w.IntentsDigest, w.IssuedAt = changesDigest(changes), intentsDigest(s.Intents), m.timestamp()
-	w.Signature = sign(m.Identity, w.digest())
+	w.Signature = sign(m.Identity, w.Digest())
 	return r, w, changes, nil
 }
 
@@ -237,6 +262,32 @@ func applyToShadow(ctx context.Context, cfg *config.ShadowDatabase, access dbAcc
 	}
 	w.SchemaBefore, w.SchemaAfter, w.ShadowDBDigest = before.schemaDigest(), after.schemaDigest(), after.digest()
 	return conn.commit(ctx)
+}
+
+// checkUntouched fails verification when the command changed the database copy:
+// it then tested something that the recorded changes alone do not produce.
+func checkUntouched(ctx context.Context, access dbAccess, r *Report, w *Witness) error {
+	const unreadable = "the database copy cannot be read after the verification command"
+	conn, err := access.open(ctx)
+	if err != nil {
+		r.fail(unreadable)
+		return nil
+	}
+	defer conn.close()
+	if err := conn.begin(ctx); err != nil {
+		return err
+	}
+	defer conn.rollback()
+	after, err := conn.state(ctx, true)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if err != nil {
+		r.fail(unreadable)
+	} else if after.digest() != w.ShadowDBDigest {
+		r.fail("the verification command changed the database copy; it must only read it, or roll back")
+	}
+	return nil
 }
 
 // tail keeps the end of a command's output.

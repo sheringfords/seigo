@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -20,11 +21,11 @@ import (
 const shadowUsage = `usage:
   seigo shadow create --app <app> [--surfaces code,database,api] [--scope repo:<app>/path ...]
   seigo shadow changes <session> <file.sql>...      (sessions without migration files)
-  seigo shadow verify <session>
+  seigo shadow verify <session>                     (operators only, when the app has a verify command)
   seigo shadow promote <session>                    (stewards only)
   seigo shadow status [<session>]
   seigo shadow discard <session>
-  seigo shadow check-receipt --public-key <signing.pub> <session-or-receipt.json>
+  seigo shadow check-receipt --public-key <signing.pub> [--allow-partial] <session-or-receipt.json>
 
 The server is --server or SEIGO_SERVER (default http://127.0.0.1:7700).
 The bearer token is read from SEIGO_TOKEN.`
@@ -54,6 +55,7 @@ func runShadowCmd(args []string, stdout, stderr io.Writer) int {
 	app := fs.String("app", "", "shadow app name (create)")
 	surfaces := fs.String("surfaces", "", "comma-separated subset of code,database,api (create; default all configured)")
 	pubKey := fs.String("public-key", "", "trusted Seigo public key PEM (check-receipt)")
+	allowPartial := fs.Bool("allow-partial", false, "accept the receipt of a promotion in which an API call failed (check-receipt)")
 	var scopes listFlag
 	fs.Var(&scopes, "scope", "write scope, repeatable (create)")
 	if err := fs.Parse(args[1:]); err != nil {
@@ -99,7 +101,7 @@ func runShadowCmd(args []string, stdout, stderr io.Writer) int {
 	case verb == "status" && len(rest) == 0:
 		return call(http.MethodGet, "", nil)
 	case verb == "check-receipt" && *pubKey != "" && len(rest) == 1:
-		return checkShadowReceipt(*pubKey, rest[0], stdout, stderr)
+		return checkShadowReceipt(*pubKey, rest[0], *allowPartial, stdout, stderr)
 	case len(rest) != 1:
 		return usage()
 	case verb == "status":
@@ -155,8 +157,9 @@ func shadowCall(u, method string, body any, stdout, stderr io.Writer) int {
 }
 
 // checkShadowReceipt verifies a receipt offline with a key the user trusts. It
-// accepts a bare receipt or the session JSON that promote prints.
-func checkShadowReceipt(keyFile, file string, stdout, stderr io.Writer) int {
+// accepts a bare receipt or the session JSON that promote prints. A session must
+// be the one the receipt is about, with the witness the receipt names.
+func checkShadowReceipt(keyFile, file string, allowPartial bool, stdout, stderr io.Writer) int {
 	fail := func(err error) int { fmt.Fprintf(stderr, "INVALID: %v\n", err); return 1 }
 	pem, err := os.ReadFile(keyFile)
 	if err != nil {
@@ -170,20 +173,32 @@ func checkShadowReceipt(keyFile, file string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return fail(err)
 	}
-	var sess struct {
-		Receipt *shadow.Receipt `json:"receipt"`
+	var kind struct {
+		Schema string `json:"schema"` // only a bare receipt has one
+	}
+	if err := json.Unmarshal(raw, &kind); err != nil {
+		return fail(err)
 	}
 	r := &shadow.Receipt{}
-	if err := json.Unmarshal(raw, &sess); err != nil {
-		return fail(err)
-	}
-	if sess.Receipt != nil {
+	if kind.Schema != "" {
+		if err := json.Unmarshal(raw, r); err != nil {
+			return fail(err)
+		}
+	} else {
+		sess := &shadow.Session{}
+		if err := json.Unmarshal(raw, sess); err != nil {
+			return fail(err)
+		}
+		if err := sess.CheckReceipt(pub); err != nil {
+			return fail(err)
+		}
 		r = sess.Receipt
-	} else if err := json.Unmarshal(raw, r); err != nil {
-		return fail(err)
 	}
 	if err := r.Verify(pub); err != nil {
 		return fail(err)
+	}
+	if !r.Complete && !allowPartial {
+		return fail(errors.New("the signature is good, but the promotion is partial: an API call failed (--allow-partial accepts this)"))
 	}
 	fmt.Fprintf(stdout, "VALID receipt for session %s (app %s), promoted by %s, complete=%v\n", r.SessionID, r.App, r.Steward, r.Complete)
 	return 0

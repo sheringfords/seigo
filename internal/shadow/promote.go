@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 
 	"github.com/sheringfords/seigo/internal/config"
@@ -46,13 +47,14 @@ func (m *Manager) Promote(ctx context.Context, c Caller, id string) (*Session, e
 	if !isSteward {
 		return nil, ErrStewardOnly
 	}
-	for _, p := range []string{c.Principal, s.CreatedBy} {
-		if err := m.Admit(p); err != nil {
-			return nil, fmt.Errorf("%w: %v", ErrForbidden, err)
-		}
+	if err := m.Admit(c.Principal); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrForbidden, err)
 	}
 	if s.State == StatePromoted || s.State == StatePartial {
 		return m.cleanup(s).view(), nil
+	}
+	if err := m.checkCreator(s); err != nil {
+		return nil, err
 	}
 	s, nonce, err := m.claim(ctx, id, "promote", StatePromoting, promoteTimeout, StateVerified, StatePromoting)
 	if err != nil {
@@ -70,13 +72,13 @@ func (m *Manager) Promote(ctx context.Context, c Caller, id string) (*Session, e
 	if runErr != nil {
 		resumable := !errors.Is(runErr, ErrNotApplied)
 		_, err := m.update(ctx, id, nonce, func(cur *Session) error {
-			cur.Op = nil
+			cur.Op, cur.Lease = nil, s.Lease
 			if resumable {
 				return m.event(cur, "promotion_paused", c.Principal, "Promotion is not finished and can be resumed", nil)
 			}
 			cur.State = StateOpen
 			cur.Witness = nil
-			cur.Lease = s.Lease
+			cur.PlannedCommit, cur.Committing = "", false
 			return m.event(cur, "promotion_refused", c.Principal, "Promotion refused; production is unchanged", nil)
 		})
 		return nil, errors.Join(runErr, err)
@@ -98,18 +100,27 @@ func refuse(err error) error { return fmt.Errorf("%w: %w", ErrNotApplied, err) }
 
 func (p *promotion) run(ctx context.Context) error {
 	m, s, w := p.m, p.s, p.s.Witness
+	// An earlier attempt may have changed production, whatever it recorded last.
+	attempted := s.PlannedCommit != "" || s.Committing || s.Dispatching
+	early := func(err error) error {
+		if attempted {
+			return p.unknown(err)
+		}
+		return refuse(err)
+	}
 	if err := p.checkWitness(); err != nil {
-		return refuse(err) // only a first attempt can get here with a bad witness
+		return early(err)
+	}
+	// Never look for, or continue, a promotion at another address.
+	if err := p.checkDestinations(); err != nil {
+		return early(err)
 	}
 	// What has already happened?
 	codeDone, dbDone := false, false
-	if s.Surfaces.Code {
-		rec, err := reconcile.RecoverPromotion(ctx, p.app.Repository, w.TargetRef, w.CombinedTree, w.CandidateSHA)
-		if err != nil {
+	if s.PlannedCommit != "" {
+		var err error
+		if codeDone, err = p.codeLanded(ctx); err != nil {
 			return p.unknown(err)
-		}
-		if codeDone = rec.AlreadyCommitted; codeDone {
-			s.Commit = rec.MatchedCommitSHA
 		}
 	}
 	var conn *dbConn
@@ -117,10 +128,10 @@ func (p *promotion) run(ctx context.Context) error {
 	if hasDB {
 		db, err := openDatabase(p.app.Database)
 		if err == nil {
-			conn, err = db.production(ctx)
+			conn, err = db.promotion(ctx)
 		}
 		if err != nil {
-			return p.unknown(err)
+			return early(err)
 		}
 		defer conn.close()
 		if dbDone, err = conn.applied(ctx, s.ID, w.ChangesDigest); err != nil {
@@ -150,15 +161,20 @@ func (p *promotion) run(ctx context.Context) error {
 	}
 	if s.Surfaces.Code && !codeDone {
 		if err := p.promoteCode(ctx); err != nil {
+			if errors.Is(err, errCrashed) {
+				return err
+			}
 			// Ask Git whether the ref moved in spite of the error.
-			rec, rerr := reconcile.RecoverPromotion(ctx, p.app.Repository, w.TargetRef, w.CombinedTree, w.CandidateSHA)
+			landed, rerr := false, error(nil)
+			if s.PlannedCommit != "" {
+				landed, rerr = p.codeLanded(ctx)
+			}
 			if rerr != nil {
 				return p.unknown(errors.Join(err, rerr))
 			}
-			if !rec.AlreadyCommitted {
+			if !landed {
 				return stop(err)
 			}
-			s.Commit = rec.MatchedCommitSHA
 		}
 		started = true
 		if m.crashAt("after-code") {
@@ -166,6 +182,9 @@ func (p *promotion) run(ctx context.Context) error {
 		}
 	}
 	if hasDB && !dbDone {
+		if err := p.record(ctx, func(cur *Session) { cur.Committing, cur.Commit = true, s.Commit }); err != nil {
+			return stop(err)
+		}
 		if err := conn.commit(ctx); err != nil {
 			return p.unknown(err) // it may have committed: the marker row tells
 		}
@@ -183,6 +202,41 @@ func (p *promotion) run(ctx context.Context) error {
 // unknown is for errors that leave open whether production changed.
 func (p *promotion) unknown(err error) error { return fmt.Errorf("%w: %w", ErrIncomplete, err) }
 
+// record saves progress that recovery depends on, before the step it is about.
+func (p *promotion) record(ctx context.Context, fn func(*Session)) error {
+	_, err := p.m.update(ctx, p.s.ID, p.nonce, func(cur *Session) error { fn(cur); return nil })
+	return err
+}
+
+func (p *promotion) commitMessage() string {
+	return "Promote shadow session " + p.s.ID + "\n\nSeigo-Witness: " + p.s.Witness.Digest()
+}
+
+// codeLanded asks Git whether the recorded commit, and no other, is on the
+// target ref.
+func (p *promotion) codeLanded(ctx context.Context) (bool, error) {
+	s, w := p.s, p.s.Witness
+	ok, err := reconcile.CommitLanded(ctx, p.app.Repository, w.TargetRef, s.PlannedCommit, w.BaseSHA, w.CandidateSHA, w.CombinedTree, p.commitMessage())
+	if ok {
+		s.Commit = s.PlannedCommit
+	}
+	return ok, err
+}
+
+// checkDestinations refuses to write anywhere but where the witness says. It
+// also applies when a promotion resumes: finishing at another address would
+// split one change over two productions.
+func (p *promotion) checkDestinations() error {
+	now, err := p.m.destinations(p.app, p.s.Surfaces)
+	if err != nil {
+		return err
+	}
+	if !maps.Equal(now, p.s.Witness.Destinations) {
+		return fmt.Errorf("%w: production is configured at another address", ErrWitness)
+	}
+	return nil
+}
+
 // checkWitness ties the stored session to the signed witness.
 func (p *promotion) checkWitness() error {
 	s, w := p.s, p.s.Witness
@@ -192,7 +246,7 @@ func (p *promotion) checkWitness() error {
 	if err := w.Verify(p.m.Identity.PublicKey); err != nil {
 		return err
 	}
-	if w.SessionID != s.ID || w.App != s.App || w.Tenant != s.Tenant || w.CreatedBy != s.CreatedBy || w.Surfaces != s.Surfaces ||
+	if w.SessionID != s.ID || w.App != s.App || w.Tenant != s.Tenant || w.CreatedBy != s.CreatedBy || w.CreatorEnrollment != s.CreatorEnrollment || w.Surfaces != s.Surfaces ||
 		w.ChangesDigest != changesDigest(s.Changes) || w.IntentsDigest != intentsDigest(s.Intents) {
 		return ErrWitness
 	}
@@ -273,7 +327,17 @@ func (p *promotion) promoteCode(ctx context.Context) error {
 		StewardID: p.steward, IsSteward: p.isSteward,
 		Witness: w.Build, TrustedKey: p.m.Identity.PublicKey, ExpectedCommand: p.app.VerifyCommand,
 		MinAuthorityIncarnation: p.m.Identity.AuthorityIncarnation, DeclaredWriteScopes: scopes,
-		CommitMessage: fmt.Sprintf("Promote shadow session %s", s.ID),
+		CommitMessage: p.commitMessage(),
+		BeforeUpdate: func(ctx context.Context, commit string) error {
+			if err := p.record(ctx, func(cur *Session) { cur.PlannedCommit, cur.Lease = commit, s.Lease }); err != nil {
+				return err
+			}
+			s.PlannedCommit = commit
+			if p.m.crashAt("before-code") {
+				return errCrashed
+			}
+			return nil
+		},
 	})
 	if err != nil {
 		return err
@@ -301,7 +365,15 @@ func (p *promotion) dispatch(ctx context.Context) (complete bool, err error) {
 		return false, p.unknown(err)
 	}
 	for i, in := range s.Intents {
-		res := m.Dispatch(ctx, s.CreatedBy, s.Tenant, in)
+		// The rules may have changed since the promotion started.
+		err := p.checkDestinations()
+		if err == nil {
+			err = m.checkIntent(p.app, in)
+		}
+		if err != nil {
+			return false, p.unknown(fmt.Errorf("API call %d: %w", in.Seq, err))
+		}
+		res := m.Dispatch(ctx, s.CreatedBy, s.Tenant, s.CreatorEnrollment, in)
 		res.Seq, res.Target, res.Key, res.Operation = in.Seq, in.Target, in.Key, in.operation()
 		if m.crashAt(fmt.Sprintf("after-api-%d", in.Seq)) {
 			return false, errCrashed
@@ -326,7 +398,7 @@ func (p *promotion) dispatch(ctx context.Context) (complete bool, err error) {
 func (p *promotion) finish(ctx context.Context, complete bool) error {
 	m, s, w := p.m, p.s, p.s.Witness
 	r := &Receipt{Schema: receiptSchema, SessionID: s.ID, App: s.App, Tenant: s.Tenant, CreatedBy: s.CreatedBy, Steward: p.steward,
-		WitnessDigest: w.digest(), Complete: complete, API: s.Results, PromotedAt: m.timestamp(),
+		WitnessDigest: w.Digest(), Complete: complete, API: s.Results, PromotedAt: m.timestamp(),
 		AuthorityIncarnation: m.Identity.AuthorityIncarnation, KeyID: m.Identity.KeyID}
 	if s.Surfaces.Code {
 		r.Code = &CodeResult{TargetRef: w.TargetRef, BaseSHA: w.BaseSHA, CombinedTree: w.CombinedTree, Commit: s.Commit}

@@ -1,0 +1,62 @@
+package shadow
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/sheringfords/seigo/internal/config"
+	"github.com/sheringfords/seigo/internal/gitfence"
+	"github.com/sheringfords/seigo/internal/proof"
+	"github.com/sheringfords/seigo/internal/store"
+)
+
+// failingKV refuses every write after the first allowed ones.
+type failingKV struct {
+	KV
+	allowed int
+}
+
+func (f *failingKV) UpdateKV(ctx context.Context, ns, key string, fn func([]byte, bool) ([]byte, error)) error {
+	if f.allowed == 0 {
+		return errors.New("disk full")
+	}
+	f.allowed--
+	return f.KV.UpdateKV(ctx, ns, key, fn)
+}
+
+// The store fails after the copies were made: no copy and no lease may stay.
+func TestCreateCleansUpWhenTheStoreFails(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "app.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec("CREATE TABLE t (a)"); err != nil {
+		t.Fatal(err)
+	}
+	_ = db.Close()
+	st, err := store.Open(filepath.Join(dir, "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	id, _, err := proof.LoadOrCreateIdentity(filepath.Join(dir, "id"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := NewManager(Options{Store: &failingKV{KV: st, allowed: 1}, Identity: id, Fence: gitfence.NewWithBackend(st), Dir: filepath.Join(dir, "shadow"), Now: time.Now,
+		Config: &config.ShadowConfig{Apps: map[string]config.ShadowApp{"a": {Stewards: []string{"s"}, Database: &config.ShadowDatabase{Driver: "sqlite", Path: path}}}},
+		Admit:  func(string) error { return nil }, Enrollment: func(string) (string, error) { return "", nil }, TargetURL: func(string) string { return "" }})
+	if _, _, err := m.Create(context.Background(), Caller{Principal: "agent", Tenant: "default"}, CreateRequest{App: "a"}); err == nil {
+		t.Fatal("creation succeeded")
+	}
+	if left, _ := os.ReadDir(m.Dir); len(left) != 0 {
+		t.Fatalf("left behind: %v", left)
+	}
+}

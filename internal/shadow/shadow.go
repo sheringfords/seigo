@@ -32,6 +32,9 @@ var (
 	ErrRejected    = errors.New("shadow: verification failed")
 	ErrWitness     = errors.New("shadow: the witness is missing, invalid or no longer matches; verify again")
 	ErrNotApplied  = errors.New("shadow: promotion refused; production is unchanged")
+	// ErrLocalVerify and ErrVerifyRole guard the unsandboxed verify command.
+	ErrLocalVerify = errors.New("shadow: running the verification command on this server is disabled (start it with --allow-local-shadow-verify; the command is not sandboxed)")
+	ErrVerifyRole  = errors.New("shadow: the verification command is not sandboxed, so only an authenticated operator may run it")
 	ErrIncomplete  = errors.New("shadow: promotion is not finished; promote again to resume")
 )
 
@@ -57,6 +60,8 @@ type Caller struct {
 	Operator  bool
 	Global    bool // operator of every tenant
 	Enforced  bool // false when the server runs without authentication
+	// Enrollment identifies the workload's current device enrollment, if any.
+	Enrollment string
 }
 
 // Surfaces says which parts of production a session shadows.
@@ -138,7 +143,12 @@ type Witness struct {
 	ChangesDigest  string `json:"changes_digest"`
 	IntentsDigest  string `json:"api_intents_digest"`
 	// PolicyRev covers the app's configuration and the policy of its targets.
-	PolicyRev            string `json:"policy_rev"`
+	PolicyRev string `json:"policy_rev"`
+	// Destinations pins where promotion writes: a digest of the database's
+	// address and of each API target's base URL.
+	Destinations map[string]string `json:"destinations"`
+	// CreatorEnrollment is the enrollment that the author's calls must still have.
+	CreatorEnrollment    string `json:"creator_enrollment,omitempty"`
 	AuthorityIncarnation uint64 `json:"authority_incarnation"`
 	IssuedAt             string `json:"issued_at"`
 	KeyID                string `json:"key_id"`
@@ -227,9 +237,16 @@ type Session struct {
 	Steward string `json:"steward,omitempty"`
 	// Dispatching is set before the first real API call: from then on
 	// production may have changed.
-	Dispatching bool         `json:"dispatching,omitempty"`
-	Results     []CallResult `json:"api_results,omitempty"`
-	Commit      string       `json:"promoted_commit,omitempty"`
+	Dispatching bool `json:"dispatching,omitempty"`
+	// PlannedCommit is the exact commit that promotion is about to put on the
+	// target ref. Recovery accepts no other.
+	PlannedCommit string `json:"planned_commit,omitempty"`
+	// Committing is set before the database commit.
+	Committing        bool              `json:"committing,omitempty"`
+	Destinations      map[string]string `json:"destinations,omitempty"` // when created
+	CreatorEnrollment string            `json:"creator_enrollment,omitempty"`
+	Results           []CallResult      `json:"api_results,omitempty"`
+	Commit            string            `json:"promoted_commit,omitempty"`
 	// CleanedUp is true once no shadow resource is left.
 	CleanedUp bool          `json:"cleaned_up"`
 	Events    []proof.Event `json:"events"`
@@ -280,14 +297,14 @@ func checkSignature(pub ed25519.PublicKey, digestHex, sig string) bool {
 	return err == nil && len(pub) == ed25519.PublicKeySize && ed25519.Verify(pub, raw, b)
 }
 
-func (w Witness) digest() string {
+func (w Witness) Digest() string {
 	w.Signature = ""
 	return digest(witnessSchema, w)
 }
 
 // Verify checks the signature with a key the caller already trusts.
 func (w Witness) Verify(pub ed25519.PublicKey) error {
-	if w.Schema != witnessSchema || !checkSignature(pub, w.digest(), w.Signature) {
+	if w.Schema != witnessSchema || !checkSignature(pub, w.Digest(), w.Signature) {
 		return ErrWitness
 	}
 	return nil
@@ -302,6 +319,23 @@ func (r Receipt) digest() string {
 func (r Receipt) Verify(pub ed25519.PublicKey) error {
 	if r.Schema != receiptSchema || !checkSignature(pub, r.digest(), r.Signature) {
 		return errors.New("shadow: invalid promotion receipt")
+	}
+	return nil
+}
+
+// CheckReceipt verifies the session's receipt and witness with a trusted key,
+// and that both are about this session.
+func (s *Session) CheckReceipt(pub ed25519.PublicKey) error {
+	r, w := s.Receipt, s.Witness
+	if r == nil || w == nil {
+		return errors.New("shadow: the session has no receipt or no witness")
+	}
+	if err := errors.Join(r.Verify(pub), w.Verify(pub)); err != nil {
+		return err
+	}
+	if r.SessionID != s.ID || r.App != s.App || r.Tenant != s.Tenant || r.WitnessDigest != w.Digest() ||
+		w.SessionID != s.ID || w.App != s.App || w.Tenant != s.Tenant {
+		return errors.New("shadow: the receipt or the witness belongs to another session")
 	}
 	return nil
 }
