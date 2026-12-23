@@ -89,14 +89,14 @@ func (s *Server) currentEnrollment(principal string) (string, error) {
 
 // shadowWorker returns the enrollment that an external verifier has now.
 func (s *Server) shadowWorker(id string) (uint64, string, error) {
-	if err := s.shadow.Admit(id); err != nil {
+	if err := errors.Join(s.shadow.Admit(id), s.shadow.Admit(shadow.VerifierPrefix+id)); err != nil {
 		return 0, "", err
 	}
 	s2, ok := s.store.(store.Stage2Store)
 	if !ok {
 		return 0, "", errors.New("this store holds no enrollments")
 	}
-	e, exists, err := s2.GetWorkloadEnrollment(context.Background(), id)
+	e, exists, err := s2.GetWorkloadEnrollment(context.Background(), shadow.VerifierPrefix+id)
 	switch {
 	case err != nil:
 		return 0, "", errors.New("the enrollment of worker " + id + " cannot be checked")

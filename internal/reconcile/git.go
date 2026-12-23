@@ -245,7 +245,26 @@ func MergeTree(ctx context.Context, repo, base, branch string) (string, error) {
 type Served struct {
 	Group  int             // process group
 	Exited <-chan struct{} // closed when the command ends
-	Stop   func()          // kills the group
+	// Stop kills the group and waits. An error means that some of it lives on.
+	Stop func() error
+}
+
+// ErrLeftRunning reports processes that survived the command that started them.
+var ErrLeftRunning = errors.New("pivot: the command left processes that could not be ended")
+
+// endGroup kills what is left of a command's process group, however the
+// command itself ended, and waits until it is gone. It cannot reach a process
+// that moved to a group or session of its own: only a container or a PID
+// namespace ends those.
+func endGroup(group int) error {
+	for deadline := time.Now().Add(2 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		if errors.Is(syscall.Kill(-group, syscall.SIGKILL), syscall.ESRCH) {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return ErrLeftRunning
+		}
+	}
 }
 
 // Serve starts an operator-chosen argv like RunVerification does, but returns
@@ -258,12 +277,13 @@ func Serve(ctx context.Context, command []string, dir string, env []string, outp
 		return nil, errors.New("pivot: the serve command did not start")
 	}
 	done := make(chan struct{})
+	var left error
 	go func() {
 		_ = cmd.Wait()
-		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) // what it left behind
+		left = endGroup(cmd.Process.Pid)
 		close(done)
 	}()
-	return &Served{Group: cmd.Process.Pid, Exited: done, Stop: func() { cancel(); <-done }}, nil
+	return &Served{Group: cmd.Process.Pid, Exited: done, Stop: func() error { cancel(); <-done; return left }}, nil
 }
 
 func verificationCmd(ctx context.Context, command []string, dir string, env []string, output io.Writer) *exec.Cmd {
@@ -290,11 +310,19 @@ func verificationCmd(ctx context.Context, command []string, dir string, env []st
 
 // RunVerification runs an operator-chosen argv in dir with a minimal
 // environment plus env, and returns its exit code. The whole process group is
-// killed when ctx ends. An error means the command gave no usable result. It
-// is not a sandbox.
-func RunVerification(ctx context.Context, command []string, dir string, env []string, output io.Writer) (int, error) {
+// killed when ctx ends and when the command does, whatever its exit code. An
+// error means the command gave no usable result. It is not a sandbox.
+func RunVerification(ctx context.Context, command []string, dir string, env []string, output io.Writer) (code int, err error) {
 	cmd := verificationCmd(ctx, command, dir, env, output)
-	err := cmd.Run()
+	defer func() {
+		if cmd.Process == nil { // it never started
+			return
+		}
+		if left := endGroup(cmd.Process.Pid); left != nil && err == nil {
+			code, err = 0, left
+		}
+	}()
+	err = cmd.Run()
 	if ctx.Err() != nil {
 		return 0, ctx.Err()
 	}

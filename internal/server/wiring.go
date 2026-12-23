@@ -24,6 +24,7 @@ import (
 	"github.com/sheringfords/seigo/internal/notify"
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/protocol"
+	"github.com/sheringfords/seigo/internal/shadow"
 	"github.com/sheringfords/seigo/internal/speculate"
 	"github.com/sheringfords/seigo/internal/store"
 )
@@ -175,6 +176,12 @@ func (s *Server) handleDeviceBind(w http.ResponseWriter, r *http.Request) {
 	}
 	if strings.TrimSpace(req.WorkloadID) == "" || len(req.WorkloadID) > 256 || len(req.BootID) > 256 {
 		writeJSON(w, 400, map[string]any{"error": "invalid device identity"})
+		return
+	}
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(req.WorkloadID)), shadow.VerifierPrefix) {
+		// Verifiers are enrolled with seigo verifier enroll. Binding a device
+		// under such an ID would replace a verifier's key.
+		writeJSON(w, 400, map[string]any{"error": "workload IDs that begin with " + shadow.VerifierPrefix + " are reserved for verifiers"})
 		return
 	}
 	profile := strings.TrimSpace(req.Profile)
