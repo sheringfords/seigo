@@ -1025,15 +1025,15 @@ var mutants = []mutant{
 	{
 		name: "shadow call credited with a run at another address", invariant: "SP4 (exactly once across crashes)",
 		file: "internal/server/shadow.go",
-		old:  "run.Inputs[\"_http_url\"] == upstream &&",
-		new:  "(true || run.Inputs[\"_http_url\"] == upstream) &&",
+		old:  "return run.Inputs[\"_http_url\"] == upstreamURL &&",
+		new:  "return (true || run.Inputs[\"_http_url\"] == upstreamURL) &&",
 		pkg:  "./internal/server", run: "^TestShadowRunAtAnotherAddressIsNotSuccess$",
 	},
 	{
 		name: "shadow call credited with a run of another content type", invariant: "SP4 (exactly once across crashes)",
 		file: "internal/server/shadow.go",
-		old:  "run.Inputs[\"_content_type\"] == in.ContentType",
-		new:  "(true || run.Inputs[\"_content_type\"] == in.ContentType)",
+		old:  "run.Inputs[\"_content_type\"] == contentType",
+		new:  "(true || run.Inputs[\"_content_type\"] == contentType)",
 		pkg:  "./internal/server", run: "^TestShadowRunAtAnotherAddressIsNotSuccess$",
 	},
 	{
@@ -1053,8 +1053,8 @@ var mutants = []mutant{
 	{
 		name: "mode change of a Go file has no scope", invariant: "I8 (declared scopes)",
 		file: "internal/reconcile/promote.go",
-		old:  "wholeFile = modeChanged || len(sd.ModifiedScopes) == 0",
-		new:  "wholeFile = false && modeChanged",
+		old:  "wholeFile = oldMode != newMode || len(sd.ModifiedScopes) == 0",
+		new:  "wholeFile = false",
 		pkg:  "./internal/reconcile", run: "^TestModeChangeReportsTheFile$",
 	},
 	{
@@ -1098,6 +1098,41 @@ var mutants = []mutant{
 		old:  "case !same(results(s.Results), results(r.API)):",
 		new:  "case false && !same(results(s.Results), results(r.API)):",
 		pkg:  "./cmd/seigo", run: "^TestShadowCheckReceipt$",
+	},
+	{
+		name: "shadow call retries a run at another address", invariant: "SP4 (exactly once across crashes)",
+		file: "internal/server/server.go",
+		old:  "r.Context().Value(shadowDispatchKey{}) != nil && !sameUpstream(",
+		new:  "false && !sameUpstream(",
+		pkg:  "./internal/server", run: "^TestShadowAdmissionRefusesARunAtAnotherAddress$",
+	},
+	{
+		name: "moved target hides a call that was sent", invariant: "SP4 (exactly once across crashes)",
+		file: "internal/shadow/promote.go",
+		old:  "used || err != nil {",
+		new:  "false && used || err != nil {",
+		pkg:  "./internal/server", run: "^TestShadowMovedTargetReopensAnUnstartedPromotion$",
+	},
+	{
+		name: "moved target strands an unstarted promotion", invariant: "SP3 (production unchanged on refusal)",
+		file: "internal/shadow/promote.go",
+		old:  "used || err != nil {",
+		new:  "true || used || err != nil {",
+		pkg:  "./internal/server", run: "^TestShadowMovedTargetReopensAnUnstartedPromotion$",
+	},
+	{
+		name: "MCP call without a tool name inherits the target's read_only", invariant: "SP5 (isolation)",
+		file: "internal/server/server.go",
+		old:  "if strings.TrimSpace(params.Name) == \"\" {",
+		new:  "if false {",
+		pkg:  "./internal/server", run: "^TestShadowExclusiveMCPTargetServesReads$",
+	},
+	{
+		name: "submodule parsed as a Go file", invariant: "I8 (declared scopes)",
+		file: "internal/reconcile/promote.go",
+		old:  " && oldMode != gitlink && newMode != gitlink {",
+		new:  " && (true || oldMode != gitlink) {",
+		pkg:  "./internal/reconcile", run: "^TestSubmoduleNamedLikeGoFile$",
 	},
 	{
 		name: "shadow SQL may end the transaction", invariant: "SP3 (production unchanged on refusal)",

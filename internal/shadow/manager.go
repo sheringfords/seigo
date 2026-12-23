@@ -57,9 +57,10 @@ type Options struct {
 	// Repeating it with the same intent must not repeat the effect.
 	// It must refuse when creator no longer has the given enrollment.
 	Dispatch func(ctx context.Context, creator, tenant, enrollment string, in Intent) CallResult
-	// Started reports whether the kernel ever admitted this intent, whatever
-	// became of it.
-	Started func(ctx context.Context, creator, tenant string, in Intent) (bool, error)
+	// Started asks the kernel whether a run holds the intent's idempotency key,
+	// whatever became of it, and whether that run is this very call at the
+	// target's current address.
+	Started func(ctx context.Context, creator, tenant string, in Intent) (keyUsed, same bool, err error)
 	// Enrollment returns the current device enrollment of a principal, "" when
 	// it has none, and an error when it was revoked.
 	Enrollment func(principal string) (string, error)

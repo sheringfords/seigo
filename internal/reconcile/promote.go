@@ -326,14 +326,15 @@ func diffBranchScopes(ctx context.Context, repo, repoName, baseSHA, branchSHA st
 		if len(meta) != 5 {
 			return nil, errors.New("pivot: unexpected diff output")
 		}
-		status, modeChanged := meta[4], strings.TrimPrefix(meta[0], ":") != meta[1]
+		oldMode, newMode, status := strings.TrimPrefix(meta[0], ":"), meta[1], meta[4]
+		const gitlink = "160000" // a submodule has a commit, not a source file
 		dir := path.Dir(relPath)
 		if dir == "." {
 			dir = "root"
 		}
 		fileBase := path.Base(relPath)
 		wholeFile := true // unless Go symbols account for the entire change
-		if strings.HasSuffix(fileBase, ".go") {
+		if strings.HasSuffix(fileBase, ".go") && oldMode != gitlink && newMode != gitlink {
 			// Only a side that the diff says is absent may be empty.
 			var beforeSrc, afterSrc []byte
 			if status != "A" {
@@ -351,7 +352,7 @@ func diffBranchScopes(ctx context.Context, repo, repoName, baseSHA, branchSHA st
 				return nil, err
 			}
 			all = append(all, sd.ModifiedScopes...)
-			wholeFile = modeChanged || len(sd.ModifiedScopes) == 0
+			wholeFile = oldMode != newMode || len(sd.ModifiedScopes) == 0
 		}
 		if wholeFile {
 			sc, err := gitfence.Parse(fmt.Sprintf("repo:%s/pkg:%s/file:%s", repoName, dir, fileBase))

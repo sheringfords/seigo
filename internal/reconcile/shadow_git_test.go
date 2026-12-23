@@ -115,3 +115,37 @@ func TestModeChangeReportsTheFile(t *testing.T) {
 		}
 	}
 }
+
+// A submodule may be called x.go. It has no source to read.
+func TestSubmoduleNamedLikeGoFile(t *testing.T) {
+	repo := t.TempDir()
+	shadowGit(t, repo, "init", "-q", "-b", "main")
+	shadowGit(t, repo, "commit", "-q", "--allow-empty", "-m", "x")
+	commit := func(args ...string) string {
+		shadowGit(t, repo, args...)
+		shadowGit(t, repo, "commit", "-qm", "x")
+		return shadowGit(t, repo, "rev-parse", "HEAD")
+	}
+	base := shadowGit(t, repo, "rev-parse", "HEAD")
+	link := func(oid string) []string {
+		return []string{"update-index", "--add", "--cacheinfo", "160000," + oid + ",x.go"}
+	}
+	blob := filepath.Join(t.TempDir(), "blob")
+	if err := os.WriteFile(blob, []byte("package a\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	added := commit(link(strings.Repeat("1", 40))...)
+	moved := commit(link(strings.Repeat("2", 40))...)
+	file := commit("update-index", "--cacheinfo", "100644,"+shadowGit(t, repo, "hash-object", "-w", blob)+",x.go")
+	for name, d := range map[string][2]string{"added": {base, added}, "moved": {added, moved}, "to a file": {moved, file}, "from a file": {file, moved}, "deleted": {moved, base}} {
+		for scope, ok := range map[string]bool{"repo:app/pkg:root/file:x.go": true, "repo:app/pkg:other": false} {
+			sc, err := gitfence.Parse(scope)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := CheckScopes(context.Background(), repo, "app", d[0], d[1], []gitfence.Scope{sc}); (err == nil) != ok {
+				t.Errorf("%s declared as %s: %v", name, scope, err)
+			}
+		}
+	}
+}
