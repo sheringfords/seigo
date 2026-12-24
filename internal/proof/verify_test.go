@@ -72,6 +72,7 @@ func TestBothVerifiersRefuseTheSameBundles(t *testing.T) {
 			resign(t, id, b)
 		}, false},
 		"key ID of the bundle":       {func(b *proof.Bundle) { b.KeyID = other.KeyID }, false},
+		"another key ID alone":       {func(b *proof.Bundle) { b.KeyID, b.PublicKeyPEM = other.KeyID, "" }, false},
 		"no key ID":                  {func(b *proof.Bundle) { b.KeyID = "" }, false},
 		"public key of the bundle":   {func(b *proof.Bundle) { b.PublicKeyPEM = other.PublicPEM }, false},
 		"signed by another key":      {func(b *proof.Bundle) { resign(t, other, b) }, false},
