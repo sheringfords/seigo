@@ -107,7 +107,7 @@ func TestNilExecutorAndMissingCompensateActionFailClosed(t *testing.T) {
 	// Missing CompensateAction MUST also fail closed.
 	_, _ = coord.Begin("tx_missing_comp")
 	_ = coord.AddStep("tx_missing_comp", tx.Step{ID: "A", Action: "write"})
-	_ = coord.CommitStep("tx_missing_comp", "A", "run_a")
+	_ = coord.CommitStep("tx_missing_comp", "A", "run_a2")
 	if _, err := coord.FailStepAndCompensate(context.Background(), "tx_missing_comp", "B", "boom", func(context.Context, tx.Step) error { return nil }); !errors.Is(err, tx.ErrMissingCompensateAction) {
 		t.Fatalf("expected ErrMissingCompensateAction, got %v", err)
 	}
