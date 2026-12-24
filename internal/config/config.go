@@ -59,6 +59,49 @@ type Config struct {
 	// approve runs of every tenant. Other operators see only their bound
 	// tenant's runs.
 	GlobalOperators []string `yaml:"global_operators,omitempty"`
+	// Shadow configures Shadow Production apps (/v1/shadow/*).
+	Shadow *ShadowConfig `yaml:"shadow,omitempty"`
+	// RiskClassifierURL is an optional HTTP classifier on a loopback IP address
+	// that is asked about every call the policy did not deny. It can only make
+	// a decision stricter (see guard.TightenRisk).
+	RiskClassifierURL     string `yaml:"risk_classifier_url,omitempty"`
+	RiskClassifierTimeout string `yaml:"risk_classifier_timeout,omitempty"` // default 300ms, at most 5s
+	// RiskClassifierFailMode is what counts when it gives no usable answer:
+	// require_approval (default) or deny.
+	RiskClassifierFailMode string `yaml:"risk_classifier_fail_mode,omitempty"`
+}
+
+// RiskFailDeny is the stricter risk_classifier_fail_mode.
+const RiskFailDeny = "deny"
+
+// RiskTimeout parses risk_classifier_timeout.
+func (c *Config) RiskTimeout() (time.Duration, error) {
+	if c.RiskClassifierTimeout == "" {
+		return 300 * time.Millisecond, nil
+	}
+	d, err := time.ParseDuration(c.RiskClassifierTimeout)
+	if err != nil || d <= 0 || d > 5*time.Second {
+		return 0, fmt.Errorf("invalid risk_classifier_timeout %q (want a duration up to 5s)", c.RiskClassifierTimeout)
+	}
+	return d, nil
+}
+
+func (c *Config) validateRisk() error {
+	if c.RiskClassifierURL == "" {
+		if c.RiskClassifierTimeout != "" || c.RiskClassifierFailMode != "" {
+			return errors.New("risk_classifier_timeout and risk_classifier_fail_mode need a risk_classifier_url")
+		}
+		return nil
+	}
+	u, err := url.Parse(c.RiskClassifierURL)
+	if err != nil || u.Scheme != "http" || u.User != nil || !LoopbackHost(u.Hostname()) {
+		return errors.New("risk_classifier_url must be http on a loopback IP address such as 127.0.0.1")
+	}
+	if m := c.RiskClassifierFailMode; m != "" && m != "require_approval" && m != RiskFailDeny {
+		return fmt.Errorf("risk_classifier_fail_mode %q must be require_approval or deny", m)
+	}
+	_, err = c.RiskTimeout()
+	return err
 }
 
 // StringList unmarshals either a single YAML string or a YAML sequence of strings.
@@ -328,8 +371,11 @@ func (c *Config) Validate() error {
 	if c.Version != 1 {
 		return fmt.Errorf("unsupported config version %d (expected 1)", c.Version)
 	}
-	if len(c.Actions) == 0 && len(c.Targets) == 0 {
-		return errors.New("at least one action or target must be configured")
+	if len(c.Actions) == 0 && len(c.Targets) == 0 && (c.Shadow == nil || len(c.Shadow.Apps) == 0) {
+		return errors.New("at least one action, target or shadow app must be configured")
+	}
+	if err := errors.Join(c.validateShadow(), c.validateRisk()); err != nil {
+		return err
 	}
 	for name, act := range c.Actions {
 		if !validActionName.MatchString(name) {

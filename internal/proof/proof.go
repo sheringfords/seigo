@@ -363,6 +363,9 @@ func HashInputs(inputs map[string]string) (string, error) {
 }
 
 // isSecretKey reports whether a field name looks like a credential or secret.
+// IsSecretKey reports whether a field name looks like it holds a secret.
+func IsSecretKey(k string) bool { return isSecretKey(k) }
+
 func isSecretKey(k string) bool {
 	lower := strings.ToLower(k)
 	return strings.Contains(lower, "secret") ||

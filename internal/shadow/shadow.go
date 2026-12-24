@@ -1,0 +1,477 @@
+// Package shadow implements Shadow Production: an agent rehearses a change to
+// code, a database and external APIs on isolated copies; the server verifies
+// the combined result and signs a witness; an authorized steward promotes
+// exactly what was verified. Each surface is optional, so an agent without a
+// Git repository uses the same sessions.
+package shadow
+
+import (
+	"crypto/ed25519"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"slices"
+	"time"
+
+	"github.com/sheringfords/seigo/internal/gitfence"
+	"github.com/sheringfords/seigo/internal/proof"
+	"github.com/sheringfords/seigo/internal/protocol"
+	"github.com/sheringfords/seigo/internal/reconcile"
+)
+
+var (
+	ErrNotFound    = errors.New("shadow: no such app or session")
+	ErrForbidden   = errors.New("shadow: not allowed")
+	ErrStewardOnly = errors.New("shadow: only an authenticated steward of the app may promote, and never their own session")
+	ErrInvalid     = errors.New("shadow: invalid request")
+	ErrState       = errors.New("shadow: the session is not in a state that allows this")
+	ErrBusy        = errors.New("shadow: another operation is running on this session")
+	ErrConflict    = errors.New("shadow: another agent holds an overlapping write scope")
+	ErrRejected    = errors.New("shadow: verification failed")
+	ErrWitness     = errors.New("shadow: the witness is missing, invalid or no longer matches; verify again")
+	ErrNotApplied  = errors.New("shadow: promotion refused; production is unchanged")
+	// ErrLocalVerify and ErrVerifyRole guard the unsandboxed verify command.
+	ErrLocalVerify = errors.New("shadow: running the verification command on this server is disabled (start it with --allow-local-shadow-verify; the command is not sandboxed)")
+	ErrVerifyRole  = errors.New("shadow: the verification command is not sandboxed, so only an authenticated operator may run it")
+	// ErrStewardRole guards what stewards alone decide besides promotion.
+	ErrStewardRole = errors.New("shadow: only an authenticated steward of the app may do this")
+	// ErrVerifier: an external verifier that is missing, unknown or lying.
+	ErrVerifier   = errors.New("shadow: the external verifier gave no valid attestation; nothing is verified")
+	ErrIncomplete = errors.New("shadow: promotion is not finished; promote again to resume")
+)
+
+// Session states.
+const (
+	StateCreating  = "CREATING"
+	StateOpen      = "OPEN"
+	StateVerifying = "VERIFYING"
+	StateVerified  = "VERIFIED"
+	StatePromoting = "PROMOTING"
+	StatePromoted  = "PROMOTED"
+	// StatePartial: code and database are promoted, but the target definitively
+	// refused an API call; it and the calls after it did not happen.
+	StatePartial   = "PROMOTED_PARTIAL"
+	StateDiscarded = "DISCARDED"
+)
+
+// Caller is the authenticated caller. The server fills it in; no field comes
+// from a request body or an unverified header.
+type Caller struct {
+	Principal string
+	Tenant    string
+	Operator  bool
+	Global    bool // operator of every tenant
+	Enforced  bool // false when the server runs without authentication
+	// Enrollment identifies the workload's current device enrollment, if any.
+	Enrollment string
+}
+
+// Surfaces says which parts of production a session shadows.
+type Surfaces struct {
+	Code     bool `json:"code"`
+	Database bool `json:"database"`
+	API      bool `json:"api"`
+}
+
+// Change is one database change: a migration file, or SQL sent by an agent
+// that has no repository.
+type Change struct {
+	Name string `json:"name"`
+	SQL  string `json:"sql"`
+}
+
+// Intent is one external API call that was rehearsed and not sent.
+type Intent struct {
+	Seq         int    `json:"seq"`
+	Target      string `json:"target"`
+	Method      string `json:"method"`
+	Path        string `json:"path"`
+	Query       string `json:"query,omitempty"`
+	ContentType string `json:"content_type,omitempty"`
+	Body        string `json:"body,omitempty"`
+	// Key is the idempotency key that the real call will use.
+	Key string `json:"idempotency_key"`
+	// Explicit is true when the agent chose Key.
+	Explicit bool `json:"explicit_key"`
+}
+
+func (i Intent) operation() string {
+	return digest("seigo.shadow-operation.v1", []string{i.Target, i.Method, i.Path, i.Query, canonicalBody(i.Body)})
+}
+
+func canonicalBody(body string) string {
+	if canon, err := protocol.JCS([]byte(body)); err == nil {
+		return string(canon)
+	}
+	return body
+}
+
+// Report is the result of one verification.
+type Report struct {
+	Passed       bool          `json:"passed"`
+	Failures     []string      `json:"failures,omitempty"`
+	BaseSHA      string        `json:"base_sha,omitempty"`
+	Candidate    string        `json:"candidate_sha,omitempty"`
+	CombinedTree string        `json:"combined_tree_sha,omitempty"`
+	Database     *DatabaseDiff `json:"database,omitempty"`
+	API          []Intent      `json:"api_intents,omitempty"`
+	ExitCode     *int          `json:"verify_exit_code,omitempty"`
+	Output       string        `json:"verify_output,omitempty"` // the tail
+	Replay       *ReplayReport `json:"replay,omitempty"`
+	ServeOutput  string        `json:"serve_output,omitempty"` // the tail, after a failed replay
+	// Attestation is what the external verifier signed, if one ran the candidate.
+	Attestation *Attestation `json:"attestation,omitempty"`
+	At          string       `json:"at"`
+}
+
+func (r *Report) fail(msg string) { r.Failures = append(r.Failures, msg) }
+
+// Witness is the server's signed statement that verification passed for
+// exactly these inputs.
+type Witness struct {
+	Schema     string   `json:"schema"`
+	SessionID  string   `json:"session_id"`
+	App        string   `json:"app"`
+	Tenant     string   `json:"tenant"`
+	CreatedBy  string   `json:"created_by"`
+	Surfaces   Surfaces `json:"surfaces"`
+	Repository string   `json:"repo,omitempty"`
+	TargetRef  string   `json:"target_ref,omitempty"`
+	// In a session without code that was replayed, BaseSHA and CombinedTree are
+	// the target's code at that time; promotion requires that it did not move.
+	BaseSHA      string `json:"base_sha,omitempty"`
+	CandidateSHA string `json:"candidate_sha,omitempty"`
+	CombinedTree string `json:"combined_tree_sha,omitempty"`
+	// Build is the build/test witness that reconcile.Promote requires.
+	Build *reconcile.BuildTestWitness `json:"build_witness,omitempty"`
+	// ShadowDBDigest covers schema and rows of the shadow after the changes.
+	ShadowDBDigest string `json:"shadow_db_digest,omitempty"`
+	SchemaBefore   string `json:"schema_before_digest,omitempty"`
+	SchemaAfter    string `json:"schema_after_digest,omitempty"`
+	// OwnersBefore covers the owners of production's routines and relations.
+	OwnersBefore  string `json:"owners_before_digest,omitempty"`
+	ChangesDigest string `json:"changes_digest"`
+	IntentsDigest string `json:"api_intents_digest"`
+	// ReplayDigest names the replay of recorded traffic that this candidate
+	// passed. It is empty when replay does not apply.
+	ReplayDigest string `json:"replay_digest,omitempty"`
+	// RulesDigest covers the disengagement rules and registered fixtures that
+	// were in force.
+	RulesDigest string `json:"rules_digest,omitempty"`
+	// Worker is the external verifier whose attestation this rests on.
+	Worker *WorkerRef `json:"worker,omitempty"`
+	// PolicyRev covers the app's configuration and the policy of its targets.
+	PolicyRev string `json:"policy_rev"`
+	// Destinations pins where promotion writes: a digest of the database's
+	// address and of each API target's base URL.
+	Destinations map[string]string `json:"destinations"`
+	// CreatorEnrollment is the enrollment that the author's calls must still have.
+	CreatorEnrollment    string `json:"creator_enrollment,omitempty"`
+	AuthorityIncarnation uint64 `json:"authority_incarnation"`
+	IssuedAt             string `json:"issued_at"`
+	KeyID                string `json:"key_id"`
+	Signature            string `json:"signature"`
+}
+
+// Receipt is the server's signed statement of what a promotion did.
+type Receipt struct {
+	Schema        string `json:"schema"`
+	SessionID     string `json:"session_id"`
+	App           string `json:"app"`
+	Tenant        string `json:"tenant"`
+	CreatedBy     string `json:"created_by"`
+	Steward       string `json:"steward"`
+	WitnessDigest string `json:"witness_digest"`
+	// Complete is false when the target definitively refused an API call.
+	Complete             bool         `json:"complete"`
+	Code                 *CodeResult  `json:"code,omitempty"`
+	Database             *DBResult    `json:"database,omitempty"`
+	API                  []CallResult `json:"api,omitempty"`
+	PromotedAt           string       `json:"promoted_at"`
+	AuthorityIncarnation uint64       `json:"authority_incarnation"`
+	KeyID                string       `json:"key_id"`
+	Signature            string       `json:"signature"`
+}
+
+type CodeResult struct {
+	TargetRef    string `json:"target_ref"`
+	BaseSHA      string `json:"base_sha"`
+	CombinedTree string `json:"combined_tree_sha"`
+	Commit       string `json:"commit"`
+}
+
+type DBResult struct {
+	ChangesDigest string   `json:"changes_digest"`
+	SchemaAfter   string   `json:"schema_after_digest"`
+	Changes       []string `json:"changes"`
+}
+
+// CallResult is what the admission kernel recorded for one intent.
+type CallResult struct {
+	Seq       int    `json:"seq"`
+	Target    string `json:"target"`
+	Operation string `json:"operation_digest"`
+	Key       string `json:"idempotency_key"`
+	RunID     string `json:"run_id,omitempty"`
+	// Outcome is succeeded, failed, pending or not_sent.
+	Outcome string `json:"outcome"`
+	State   string `json:"run_state,omitempty"`
+	Detail  string `json:"-"`
+}
+
+const (
+	OutcomeSucceeded = "succeeded"
+	OutcomeFailed    = "failed"
+	OutcomePending   = "pending"
+	OutcomeNotSent   = "not_sent"
+)
+
+// operation claims a session for one long step. A crashed step's claim expires.
+type operation struct {
+	Name    string    `json:"name"`
+	From    string    `json:"from,omitempty"` // the state before
+	Nonce   string    `json:"nonce"`
+	Expires time.Time `json:"expires"`
+}
+
+// Session is the stored record of one shadow session.
+type Session struct {
+	ID          string   `json:"id"`
+	App         string   `json:"app"`
+	Tenant      string   `json:"tenant"`
+	CreatedBy   string   `json:"created_by"`
+	State       string   `json:"state"`
+	Surfaces    Surfaces `json:"surfaces"`
+	TargetRef   string   `json:"target_ref,omitempty"`
+	BaseSHA     string   `json:"base_sha,omitempty"`
+	Branch      string   `json:"branch,omitempty"`
+	WriteScopes []string `json:"write_scopes,omitempty"`
+	Changes     []Change `json:"changes,omitempty"`
+	Intents     []Intent `json:"api_intents,omitempty"`
+	Violations  []string `json:"violations,omitempty"`
+	Report      *Report  `json:"last_verification,omitempty"`
+	// Replay is the last replay that was run on its own.
+	Replay  *ReplayReport `json:"last_replay,omitempty"`
+	Witness *Witness      `json:"witness,omitempty"`
+	Receipt *Receipt      `json:"receipt,omitempty"`
+	// Steward and Results belong to a running or finished promotion.
+	Steward string `json:"steward,omitempty"`
+	// Dispatching is set before the first real API call: from then on
+	// production may have changed.
+	Dispatching bool `json:"dispatching,omitempty"`
+	// PlannedCommit is the exact commit that promotion is about to put on the
+	// target ref. Recovery accepts no other.
+	PlannedCommit string `json:"planned_commit,omitempty"`
+	// Committing is set before the database commit.
+	Committing bool `json:"committing,omitempty"`
+	// Destinations, DatabaseDriver and Owners describe production when the
+	// session was created.
+	Destinations      map[string]string `json:"destinations,omitempty"`
+	DatabaseDriver    string            `json:"database_driver,omitempty"`
+	Owners            string            `json:"owners_digest,omitempty"`
+	CreatorEnrollment string            `json:"creator_enrollment,omitempty"`
+	Results           []CallResult      `json:"api_results,omitempty"`
+	Commit            string            `json:"promoted_commit,omitempty"`
+	// CleanedUp is true once no shadow resource is left.
+	CleanedUp bool          `json:"cleaned_up"`
+	Events    []proof.Event `json:"events"`
+	CreatedAt string        `json:"created_at"`
+	UpdatedAt string        `json:"updated_at"`
+
+	Op    *operation      `json:"op,omitempty"`
+	Lease *gitfence.Lease `json:"lease,omitempty"`
+}
+
+func (s *Session) view() *Session {
+	c := *s
+	c.Op, c.Lease = nil, nil
+	return &c
+}
+
+// Access is returned once, when the session is created. It holds only shadow
+// credentials.
+type Access struct {
+	Repository string `json:"repository,omitempty"` // an independent clone
+	Driver     string `json:"database_driver,omitempty"`
+	Database   string `json:"database,omitempty"`
+}
+
+func digest(domain string, v any) string {
+	raw, err := protocol.JCSValue(v)
+	if err != nil {
+		// Not canonicalizable (for example invalid UTF-8): still bind the bytes.
+		raw, _ = json.Marshal(v)
+	}
+	h := sha256.Sum256(append([]byte(domain+"\x00"), raw...))
+	return hex.EncodeToString(h[:])
+}
+
+const (
+	witnessSchema = "seigo.shadow-witness.v1"
+	receiptSchema = "seigo.shadow-promotion-receipt.v1"
+)
+
+func sign(id *proof.Identity, digestHex string) string { return signWith(id.PrivateKey, digestHex) }
+
+func signWith(key ed25519.PrivateKey, digestHex string) string {
+	raw, _ := hex.DecodeString(digestHex)
+	return base64.StdEncoding.EncodeToString(ed25519.Sign(key, raw))
+}
+
+func checkSignature(pub ed25519.PublicKey, digestHex, sig string) bool {
+	raw, _ := hex.DecodeString(digestHex)
+	b, err := base64.StdEncoding.Strict().DecodeString(sig)
+	return err == nil && len(pub) == ed25519.PublicKeySize && ed25519.Verify(pub, raw, b)
+}
+
+func (w Witness) Digest() string {
+	w.Signature = ""
+	return digest(witnessSchema, w)
+}
+
+// Verify checks the signature with a key the caller already trusts.
+func (w Witness) Verify(pub ed25519.PublicKey) error {
+	if w.Schema != witnessSchema || !checkSignature(pub, w.Digest(), w.Signature) {
+		return ErrWitness
+	}
+	return nil
+}
+
+func (r Receipt) digest() string {
+	r.Signature = ""
+	return digest(receiptSchema, r)
+}
+
+// Verify checks the signature with a key the caller already trusts.
+func (r Receipt) Verify(pub ed25519.PublicKey) error {
+	if r.Schema != receiptSchema || !checkSignature(pub, r.digest(), r.Signature) {
+		return errors.New("shadow: invalid promotion receipt")
+	}
+	return nil
+}
+
+// CheckReceipt verifies the session's receipt and witness with a trusted key,
+// that both are about this session, and that the session's own fields say the
+// same as they do. Of last_verification only the replay is compared, and the
+// events are not.
+func (s *Session) CheckReceipt(pub ed25519.PublicKey) error {
+	r, w := s.Receipt, s.Witness
+	if r == nil || w == nil {
+		return errors.New("shadow: the session has no receipt or no witness")
+	}
+	if err := errors.Join(r.Verify(pub), w.Verify(pub)); err != nil {
+		return err
+	}
+	if r.SessionID != s.ID || r.App != s.App || r.Tenant != s.Tenant || r.WitnessDigest != w.Digest() ||
+		w.SessionID != s.ID || w.App != s.App || w.Tenant != s.Tenant {
+		return errors.New("shadow: the receipt or the witness belongs to another session")
+	}
+	same := func(a, b any) bool { return digest("", a) == digest("", b) }
+	results := func(r []CallResult) []CallResult { return append([]CallResult{}, r...) }
+	commit, changes := "", w.ChangesDigest
+	if r.Code != nil {
+		commit = r.Code.Commit
+		if r.Code.CombinedTree != w.CombinedTree || r.Code.BaseSHA != w.BaseSHA || r.Code.TargetRef != w.TargetRef {
+			return errors.New("shadow: the receipt names other code than the witness")
+		}
+	}
+	if r.Database != nil {
+		changes = r.Database.ChangesDigest
+	}
+	state := StatePartial
+	if r.Complete {
+		state = StatePromoted
+	}
+	switch {
+	case s.CreatedBy != w.CreatedBy, s.CreatedBy != r.CreatedBy:
+		return errors.New("shadow: the session names another author than the receipt")
+	case changesDigest(s.Changes) != w.ChangesDigest, changes != w.ChangesDigest:
+		return errors.New("shadow: the session lists other database changes than were verified")
+	case intentsDigest(s.Intents) != w.IntentsDigest:
+		return errors.New("shadow: the session lists other API calls than were verified")
+	case !same(results(s.Results), results(r.API)):
+		return errors.New("shadow: the session lists other API results than the receipt")
+	case s.State != state, s.Steward != r.Steward, s.Commit != commit, s.Surfaces != w.Surfaces, !same(s.Destinations, w.Destinations):
+		return errors.New("shadow: the session differs from its receipt or witness")
+	}
+	if rep := s.replayReport(); rep != nil && (rep.digest() != w.ReplayDigest || rep.Digest != w.ReplayDigest) || rep == nil && w.ReplayDigest != "" {
+		return errors.New("shadow: the session shows another replay than was verified")
+	}
+	if w.Worker != nil && (s.Report == nil || s.Report.Attestation == nil || s.Report.Attestation.digest() != w.Worker.Attestation) {
+		return errors.New("shadow: the session shows another worker attestation than was verified")
+	}
+	return nil
+}
+
+func (s *Session) replayReport() *ReplayReport {
+	if s.Report == nil {
+		return nil
+	}
+	return s.Report.Replay
+}
+
+// DatabaseDiff compares the shadow before and after the changes.
+type DatabaseDiff struct {
+	SchemaAdded   []string             `json:"schema_added,omitempty"`
+	SchemaRemoved []string             `json:"schema_removed,omitempty"`
+	Tables        map[string]TableDiff `json:"tables,omitempty"` // changed tables only
+	Destructive   []string             `json:"destructive,omitempty"`
+}
+
+type TableDiff struct {
+	RowsBefore int64 `json:"rows_before"`
+	RowsAfter  int64 `json:"rows_after"`
+}
+
+// diffStates lists what changed. Destructive holds removed tables, columns and
+// rows that allow does not cover. An UPDATE that overwrites values shows only
+// as a changed table: invariants are the guard for that.
+func diffStates(before, after dbState, deleted map[string]int64, allow []string) *DatabaseDiff {
+	d := &DatabaseDiff{Tables: map[string]TableDiff{}}
+	for _, l := range after.Schema {
+		if !slices.Contains(before.Schema, l) {
+			d.SchemaAdded = append(d.SchemaAdded, l)
+		}
+	}
+	for _, l := range before.Schema {
+		if !slices.Contains(after.Schema, l) {
+			d.SchemaRemoved = append(d.SchemaRemoved, l)
+		}
+	}
+	destroy := func(table, what string) {
+		if !slices.ContainsFunc(allow, func(a string) bool { return sameTable(a, table) }) {
+			d.Destructive = append(d.Destructive, what+" "+table)
+		}
+	}
+	for name, b := range before.Tables {
+		a, ok := after.Tables[name]
+		if !ok {
+			destroy(name, "drops table")
+			d.Tables[name] = TableDiff{RowsBefore: b.Rows}
+			continue
+		}
+		for _, col := range b.Columns {
+			if !slices.Contains(a.Columns, col) {
+				destroy(name, "drops column "+col+" of")
+			}
+		}
+		if a.Rows < b.Rows {
+			destroy(name, "loses rows of")
+		}
+		if a.Rows != b.Rows || a.Content != b.Content {
+			d.Tables[name] = TableDiff{RowsBefore: b.Rows, RowsAfter: a.Rows}
+		}
+	}
+	for name, a := range after.Tables {
+		if _, ok := before.Tables[name]; !ok {
+			d.Tables[name] = TableDiff{RowsAfter: a.Rows}
+		}
+	}
+	for name := range deleted { // even if other statements added rows back
+		destroy(name, "deletes rows from")
+	}
+	slices.Sort(d.Destructive)
+	return d
+}

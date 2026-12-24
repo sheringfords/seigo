@@ -366,7 +366,7 @@ func (e *Engine) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 			return nil, err
 		}
 	}
-	polRes, err := policy.Evaluate(ctx, e.Store, actionName, act.Policy, params, requiresApproval(act))
+	polRes, err := e.evaluate(ctx, actionName, act, params)
 	if err != nil {
 		if _, uErr := e.Store.TransitionRunState(ctx, run.ID, StatePending, StateFailed, err.Error(), nowUTC()); uErr != nil {
 			return nil, fmt.Errorf("%w (persist failed state: %v)", err, uErr)
@@ -519,7 +519,7 @@ func (e *Engine) handleExistingRun(
 				return nil, err
 			}
 		}
-		polRes, err := policy.Evaluate(ctx, e.Store, actionName, act.Policy, params, requiresApproval(act))
+		polRes, err := e.evaluate(ctx, actionName, act, params)
 		if err != nil {
 			return nil, err
 		}
@@ -1560,4 +1560,14 @@ func truncate(s string, max int) string {
 		return s
 	}
 	return s[:max] + "...[truncated]"
+}
+
+// evaluate applies the action's policy, and then the optional risk classifier,
+// which can only make the decision stricter.
+func (e *Engine) evaluate(ctx context.Context, name string, act config.Action, params map[string]any) (policy.Result, error) {
+	res, err := policy.Evaluate(ctx, e.Store, name, act.Policy, params, requiresApproval(act))
+	if err != nil {
+		return res, err
+	}
+	return guard.TightenRisk(ctx, e.Config, guard.RiskRequest{Transport: "cli", Target: name, Operation: name, Effect: act.Effect, Arguments: params}, res)
 }

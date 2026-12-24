@@ -1,0 +1,506 @@
+package shadow
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"maps"
+	"slices"
+
+	"github.com/sheringfords/seigo/internal/config"
+	"github.com/sheringfords/seigo/internal/reconcile"
+)
+
+// A promotion changes up to three systems that share no transaction. Until the
+// first of them changes, any refusal leaves production untouched. After that it
+// only moves forward. What already happened is always read back from the systems
+// themselves (Git history, a marker row in the database, the kernel's runs),
+// never from Seigo's own notes, so a crash at any point can be resumed.
+
+// errCrashed stands for a server that died: nothing is recorded or released.
+var errCrashed = errors.New("shadow: simulated crash")
+
+func (m *Manager) crashAt(stage string) bool { return m.TestCrash != nil && m.TestCrash(stage) }
+
+// steward decides from the server's authentication and configuration alone
+// whether the caller may promote. No request field can influence it.
+func steward(c Caller, app config.ShadowApp, s *Session) bool {
+	return c.Enforced && c.Operator && c.Principal != "" &&
+		c.Tenant == s.Tenant &&
+		slices.Contains(app.Stewards, c.Principal) &&
+		c.Principal != s.CreatedBy
+}
+
+// Promote applies exactly what the session's witness covers to production and
+// returns the session with a signed receipt. Repeating it returns the same
+// receipt, or resumes an unfinished promotion.
+func (m *Manager) Promote(ctx context.Context, c Caller, id string) (*Session, error) {
+	s, err := m.load(ctx, c, id)
+	if err != nil {
+		return nil, err
+	}
+	app, err := m.app(s.App, s.Tenant)
+	if err != nil {
+		return nil, err
+	}
+	isSteward := steward(c, app, s)
+	if !isSteward {
+		return nil, ErrStewardOnly
+	}
+	if err := m.Admit(c.Principal); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrForbidden, err)
+	}
+	if s.State == StatePromoted || s.State == StatePartial {
+		return m.cleanup(s).view(), nil
+	}
+	if err := m.checkCreator(s); err != nil {
+		return nil, err
+	}
+	s, nonce, err := m.claim(ctx, id, "promote", StatePromoting, promoteTimeout, StateVerified, StatePromoting)
+	if err != nil {
+		return nil, err
+	}
+	// A client that disconnects must not stop a promotion half way.
+	ctx = context.WithoutCancel(ctx)
+	work, cancel := context.WithTimeout(ctx, promoteTimeout)
+	defer cancel()
+	p := &promotion{m: m, app: app, s: s, nonce: nonce, steward: c.Principal, isSteward: isSteward}
+	runErr := p.run(work)
+	if errors.Is(runErr, errCrashed) {
+		return nil, runErr
+	}
+	if runErr != nil {
+		resumable := !errors.Is(runErr, ErrNotApplied)
+		_, err := m.update(ctx, id, nonce, func(cur *Session) error {
+			cur.Op, cur.Lease = nil, s.Lease
+			if resumable {
+				return m.event(cur, "promotion_paused", c.Principal, "Promotion is not finished and can be resumed", nil)
+			}
+			cur.State = StateOpen
+			cur.Witness = nil
+			cur.PlannedCommit, cur.Committing, cur.Dispatching = "", false, false
+			cur.Results, cur.Steward = nil, ""
+			return m.event(cur, "promotion_refused", c.Principal, "Promotion refused; production is unchanged", nil)
+		})
+		return nil, errors.Join(runErr, err)
+	}
+	return m.cleanup(s).view(), nil
+}
+
+type promotion struct {
+	m         *Manager
+	app       config.ShadowApp
+	s         *Session
+	nonce     string
+	steward   string
+	isSteward bool
+}
+
+// refuse wraps an error raised while production is still unchanged.
+func refuse(err error) error { return fmt.Errorf("%w: %w", ErrNotApplied, err) }
+
+func (p *promotion) run(ctx context.Context) error {
+	m, s, w := p.m, p.s, p.s.Witness
+	// An earlier attempt may have changed production, whatever it recorded last.
+	attempted := s.PlannedCommit != "" || s.Committing || s.Dispatching
+	early := func(err error) error {
+		if attempted {
+			return p.unknown(err)
+		}
+		return refuse(err)
+	}
+	if err := p.checkWitness(); err != nil {
+		return early(err)
+	}
+	// Never look for, or continue, a promotion at another address.
+	if err := p.checkDestinations(); err != nil {
+		if changed, qerr := p.maybeChanged(ctx); changed || qerr != nil {
+			return p.unknown(errors.Join(err, qerr))
+		}
+		return refuse(err)
+	}
+	// What has already happened?
+	codeDone, dbDone := false, false
+	if s.PlannedCommit != "" {
+		var err error
+		if codeDone, err = p.codeLanded(ctx); err != nil {
+			return p.unknown(err)
+		}
+	}
+	var conn *dbConn
+	hasDB := s.Surfaces.Database && len(s.Changes) > 0
+	if hasDB {
+		db, err := openDatabase(p.app.Database)
+		if err == nil {
+			conn, err = db.promotion(ctx)
+		}
+		if err != nil {
+			return early(err)
+		}
+		defer conn.close()
+		if dbDone, err = conn.applied(ctx, s.ID, w.ChangesDigest); err != nil {
+			return p.unknown(err)
+		}
+	}
+	started := codeDone || dbDone
+	if !started && s.Dispatching {
+		// The flag is stored before the first call. Whether that call was ever
+		// admitted, only the kernel knows.
+		for _, in := range s.Intents {
+			_, ok, err := m.Started(ctx, s.CreatedBy, s.Tenant, in)
+			if err != nil {
+				return p.unknown(err)
+			}
+			started = started || ok
+		}
+	}
+	if !started {
+		if err := p.checkCurrent(ctx); err != nil {
+			return refuse(err)
+		}
+	}
+	stop := func(err error) error {
+		if started {
+			return fmt.Errorf("%w: %w", ErrIncomplete, err)
+		}
+		return refuse(err)
+	}
+
+	// Keep the database change open while the ref moves: whichever fails
+	// first, nothing has been committed yet.
+	if hasDB && !dbDone {
+		defer conn.rollback() // a no-op after the commit
+		if err := p.applyToProduction(ctx, conn); err != nil {
+			return stop(err)
+		}
+	}
+	if s.Surfaces.Code && !codeDone {
+		if err := p.promoteCode(ctx); err != nil {
+			if errors.Is(err, errCrashed) {
+				return err
+			}
+			// Ask Git whether the ref moved in spite of the error.
+			landed, rerr := false, error(nil)
+			if s.PlannedCommit != "" {
+				landed, rerr = p.codeLanded(ctx)
+			}
+			if rerr != nil {
+				return p.unknown(errors.Join(err, rerr))
+			}
+			if !landed {
+				return stop(err)
+			}
+		}
+		started = true
+		if m.crashAt("after-code") {
+			return errCrashed
+		}
+	}
+	if hasDB && !dbDone {
+		if err := p.checkBase(ctx); err != nil { // the statements may have taken long
+			return stop(err)
+		}
+		if err := p.record(ctx, func(cur *Session) { cur.Committing, cur.Commit = true, s.Commit }); err != nil {
+			return stop(err)
+		}
+		if err := conn.commit(ctx); err != nil {
+			return p.unknown(err) // it may have committed: the marker row tells
+		}
+		if m.crashAt("after-database") {
+			return errCrashed
+		}
+	}
+	complete, err := p.dispatch(ctx)
+	if err != nil {
+		return err
+	}
+	return p.finish(ctx, complete)
+}
+
+// maybeChanged reports whether an earlier attempt may have changed production,
+// when the configuration names other addresses now. The old database cannot be
+// asked, so an intended commit counts as done. The old address is unknown too,
+// so any run under a call's key counts as that call.
+func (p *promotion) maybeChanged(ctx context.Context) (bool, error) {
+	s := p.s
+	if s.Committing {
+		return true, nil
+	}
+	if s.PlannedCommit != "" {
+		if landed, err := p.codeLanded(ctx); landed || err != nil {
+			return true, err
+		}
+	}
+	if s.Dispatching {
+		for _, in := range s.Intents {
+			if used, _, err := p.m.Started(ctx, s.CreatedBy, s.Tenant, in); used || err != nil {
+				return true, err
+			}
+		}
+	}
+	return false, nil
+}
+
+// unknown is for errors that leave open whether production changed.
+func (p *promotion) unknown(err error) error { return fmt.Errorf("%w: %w", ErrIncomplete, err) }
+
+// record saves progress that recovery depends on, before the step it is about.
+func (p *promotion) record(ctx context.Context, fn func(*Session)) error {
+	_, err := p.m.update(ctx, p.s.ID, p.nonce, func(cur *Session) error { fn(cur); return nil })
+	return err
+}
+
+func (p *promotion) commitMessage() string {
+	return "Promote shadow session " + p.s.ID + "\n\nSeigo-Witness: " + p.s.Witness.Digest()
+}
+
+// codeLanded asks Git whether the recorded commit, and no other, is on the
+// target ref.
+func (p *promotion) codeLanded(ctx context.Context) (bool, error) {
+	s, w := p.s, p.s.Witness
+	ok, err := reconcile.CommitLanded(ctx, p.app.Repository, w.TargetRef, s.PlannedCommit, w.BaseSHA, w.CandidateSHA, w.CombinedTree, p.commitMessage())
+	if ok {
+		s.Commit = s.PlannedCommit
+	}
+	return ok, err
+}
+
+// checkDestinations refuses to write anywhere but where the witness says. It
+// also applies when a promotion resumes: finishing at another address would
+// split one change over two productions.
+func (p *promotion) checkDestinations() error {
+	now, err := p.m.destinations(p.app, p.s.Surfaces)
+	if err != nil {
+		return err
+	}
+	if !maps.Equal(now, p.s.Witness.Destinations) {
+		return fmt.Errorf("%w: production is configured at another address", ErrWitness)
+	}
+	return nil
+}
+
+// checkWitness ties the stored session to the signed witness.
+func (p *promotion) checkWitness() error {
+	s, w := p.s, p.s.Witness
+	if w == nil {
+		return ErrWitness
+	}
+	if err := w.Verify(p.m.Identity.PublicKey); err != nil {
+		return err
+	}
+	if w.SessionID != s.ID || w.App != s.App || w.Tenant != s.Tenant || w.CreatedBy != s.CreatedBy || w.CreatorEnrollment != s.CreatorEnrollment || w.Surfaces != s.Surfaces ||
+		w.ChangesDigest != changesDigest(s.Changes) || w.IntentsDigest != intentsDigest(s.Intents) {
+		return ErrWitness
+	}
+	if s.Surfaces.Code && (w.Build == nil || w.Repository != p.app.Repository || w.TargetRef != p.app.TargetRef) {
+		return ErrWitness
+	}
+	return nil
+}
+
+// checkCurrent refuses a witness that was issued under other rules. It does
+// not apply once production has changed: stopping half way would be worse.
+func (p *promotion) checkCurrent(ctx context.Context) error {
+	w := p.s.Witness
+	if w.PolicyRev != p.m.policyRev(p.app) || w.AuthorityIncarnation != p.m.Identity.AuthorityIncarnation {
+		return ErrWitness
+	}
+	// A rule or fixture added since verification was never checked here.
+	if _, now, err := p.m.rulesInForce(ctx, p.s.Tenant, p.s.App); err != nil {
+		return err
+	} else if now != w.RulesDigest {
+		return fmt.Errorf("%w: the app's disengagement rules or fixtures changed since verification", ErrWitness)
+	}
+	for _, in := range p.s.Intents {
+		if err := p.m.checkIntent(p.app, in); err != nil {
+			return fmt.Errorf("API call %d: %w", in.Seq, err)
+		}
+	}
+	if w.Worker != nil { // revoked or enrolled again: its word no longer counts
+		if err := p.m.checkWorker(w.Worker.ID, w.Worker.Incarnation, w.Worker.Thumbprint); err != nil {
+			return fmt.Errorf("%w: %w", ErrWitness, err)
+		}
+	}
+	if p.s.Surfaces.Code {
+		return p.m.fence(ctx, p.s)
+	}
+	return p.checkBase(ctx)
+}
+
+// checkBase refuses a session without code that was replayed against code the
+// target branch no longer holds. With code, moving the ref checks its base.
+func (p *promotion) checkBase(ctx context.Context) error {
+	w := p.s.Witness
+	if p.s.Surfaces.Code || w.BaseSHA == "" {
+		return nil
+	}
+	now, err := reconcile.ResolveCommit(ctx, p.app.Repository, w.TargetRef)
+	if err != nil {
+		return err
+	}
+	if now != w.BaseSHA {
+		return fmt.Errorf("%w: %s moved since the replay; verify again", reconcile.ErrBaseDrift, w.TargetRef)
+	}
+	return nil
+}
+
+// applyToProduction applies the verified changes in an open transaction and
+// repeats the checks on production's own rows, which may differ from the
+// snapshot by now.
+func (p *promotion) applyToProduction(ctx context.Context, conn *dbConn) error {
+	w, cfg := p.s.Witness, p.app.Database
+	if err := conn.begin(ctx); err != nil {
+		return err
+	}
+	if err := conn.ensureMarker(ctx); err != nil {
+		return err
+	}
+	before, err := conn.state(ctx, false)
+	if err != nil {
+		return err
+	}
+	if before.schemaDigest() != w.SchemaBefore {
+		return errors.New("the production schema changed since the snapshot; create a new session")
+	}
+	if owners, err := conn.owners(ctx); err != nil {
+		return err
+	} else if owners != w.OwnersBefore {
+		return errors.New("the owner of a production routine or table changed since the snapshot; create a new session")
+	}
+	deleted, err := conn.apply(ctx, p.s.Changes)
+	if err != nil {
+		return err
+	}
+	after, err := conn.state(ctx, false)
+	if err != nil {
+		return err
+	}
+	if after.schemaDigest() != w.SchemaAfter {
+		return errors.New("the changes produced a different schema than in the shadow")
+	}
+	if d := diffStates(before, after, deleted, cfg.AllowDestructive); len(d.Destructive) > 0 {
+		return fmt.Errorf("destructive database change: %s", d.Destructive[0])
+	}
+	failed, err := conn.checkInvariants(ctx, cfg.Invariants)
+	if err != nil {
+		return err
+	}
+	if len(failed) > 0 {
+		return errors.New(failed[0])
+	}
+	return conn.mark(ctx, p.s.ID, w.ChangesDigest, p.m.timestamp())
+}
+
+func (p *promotion) promoteCode(ctx context.Context) error {
+	s, w := p.s, p.s.Witness
+	scopes, err := parseScopes(s.WriteScopes)
+	if err != nil {
+		return err
+	}
+	res, err := reconcile.Promote(ctx, reconcile.PromoteRequest{
+		Repository: p.app.Repository, RepoName: s.App, TargetRef: w.TargetRef, Branch: w.CandidateSHA,
+		StewardID: p.steward, IsSteward: p.isSteward,
+		Witness: w.Build, TrustedKey: p.m.Identity.PublicKey, ExpectedCommand: p.app.VerifyCommand,
+		MinAuthorityIncarnation: p.m.Identity.AuthorityIncarnation, DeclaredWriteScopes: scopes,
+		CommitMessage: p.commitMessage(),
+		BeforeUpdate: func(ctx context.Context, commit string) error {
+			if err := p.record(ctx, func(cur *Session) { cur.PlannedCommit, cur.Lease = commit, s.Lease }); err != nil {
+				return err
+			}
+			s.PlannedCommit = commit
+			if p.m.crashAt("before-code") {
+				return errCrashed
+			}
+			return nil
+		},
+	})
+	if err != nil {
+		return err
+	}
+	s.Commit = res.PromotedCommit
+	return nil
+}
+
+// dispatch sends the intents in order through the admission kernel, which
+// makes a repeated send of the same intent harmless. It stops at the first
+// call that did not succeed. complete is false when that failure is final.
+func (p *promotion) dispatch(ctx context.Context) (complete bool, err error) {
+	m, s := p.m, p.s
+	var results []CallResult
+	save := func() error {
+		s.Results = results
+		_, err := m.update(ctx, s.ID, p.nonce, func(cur *Session) error {
+			cur.Results, cur.Commit, cur.Steward = results, s.Commit, p.steward
+			cur.Dispatching = len(s.Intents) > 0
+			return nil
+		})
+		return err
+	}
+	if err := save(); err != nil { // before the first call can have an effect
+		return false, p.unknown(err)
+	}
+	if m.crashAt("before-api") {
+		return false, errCrashed
+	}
+	for i, in := range s.Intents {
+		// The rules may have changed since the promotion started.
+		err := p.checkDestinations()
+		if err == nil {
+			err = m.checkIntent(p.app, in)
+		}
+		if err == nil {
+			err = m.checkIntentRules(ctx, s, in)
+		}
+		if err != nil {
+			return false, p.unknown(fmt.Errorf("API call %d: %w", in.Seq, err))
+		}
+		res := m.Dispatch(ctx, s.CreatedBy, s.Tenant, s.CreatorEnrollment, in)
+		res.Seq, res.Target, res.Key, res.Operation = in.Seq, in.Target, in.Key, in.operation()
+		if m.crashAt(fmt.Sprintf("after-api-%d", in.Seq)) {
+			return false, errCrashed
+		}
+		results = append(results, res)
+		if res.Outcome == OutcomeFailed {
+			for _, rest := range s.Intents[i+1:] {
+				results = append(results, CallResult{Seq: rest.Seq, Target: rest.Target, Key: rest.Key, Operation: rest.operation(), Outcome: OutcomeNotSent})
+			}
+			return false, save()
+		}
+		if err := save(); err != nil {
+			return false, p.unknown(err)
+		}
+		if res.Outcome != OutcomeSucceeded {
+			return false, fmt.Errorf("%w: API call %d (%s): %s", ErrIncomplete, in.Seq, in.Target, res.Detail)
+		}
+	}
+	return true, nil
+}
+
+func (p *promotion) finish(ctx context.Context, complete bool) error {
+	m, s, w := p.m, p.s, p.s.Witness
+	r := &Receipt{Schema: receiptSchema, SessionID: s.ID, App: s.App, Tenant: s.Tenant, CreatedBy: s.CreatedBy, Steward: p.steward,
+		WitnessDigest: w.Digest(), Complete: complete, API: s.Results, PromotedAt: m.timestamp(),
+		AuthorityIncarnation: m.Identity.AuthorityIncarnation, KeyID: m.Identity.KeyID}
+	if s.Surfaces.Code {
+		r.Code = &CodeResult{TargetRef: w.TargetRef, BaseSHA: w.BaseSHA, CombinedTree: w.CombinedTree, Commit: s.Commit}
+	}
+	if s.Surfaces.Database && len(s.Changes) > 0 {
+		r.Database = &DBResult{ChangesDigest: w.ChangesDigest, SchemaAfter: w.SchemaAfter}
+		for _, ch := range s.Changes {
+			r.Database.Changes = append(r.Database.Changes, ch.Name)
+		}
+	}
+	r.Signature = sign(m.Identity, r.digest())
+	_, err := m.update(ctx, s.ID, p.nonce, func(cur *Session) error {
+		cur.State, cur.Op, cur.Receipt, cur.Steward = StatePromoted, nil, r, p.steward
+		cur.Results, cur.Commit, cur.Lease = s.Results, s.Commit, s.Lease
+		if !complete {
+			cur.State = StatePartial
+		}
+		return m.event(cur, "promoted", p.steward, "Promoted to production", map[string]any{"receipt_digest": r.digest(), "complete": complete})
+	})
+	if err != nil {
+		return p.unknown(err)
+	}
+	return nil
+}

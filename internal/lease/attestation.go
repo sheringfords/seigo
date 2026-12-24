@@ -22,6 +22,12 @@ var (
 	ErrStaleAuthorityIncarnation = errors.New("capability lease authority_incarnation is stale")
 )
 
+// KeyThumbprint is the RFC 7638 thumbprint of an Ed25519 public key, as stored
+// in a workload's enrollment.
+func KeyThumbprint(pub ed25519.PublicKey) string {
+	return jwkThumbprint(dpopJWK{Kty: "OKP", Crv: "Ed25519", X: base64.RawURLEncoding.EncodeToString(pub)})
+}
+
 func enrollmentAttestationMessage(nonce, workloadID, bootID, jkt string, expectedIncarnation uint64) []byte {
 	return []byte(fmt.Sprintf("seigo.enroll.v1:%s:%s:%s:%s:%d", nonce, workloadID, bootID, jkt, expectedIncarnation))
 }

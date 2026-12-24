@@ -68,6 +68,14 @@ func TestStage2_T06_AttestedEnrollmentAndCloneResistance(t *testing.T) {
 		"attestation_signature": sigB64,
 	}, nil)
 	v07Status(t, status, 201)
+	// A device cannot take the place of an enrolled verifier.
+	for _, id := range []string{"verifier:verifier-1", " Verifier:x"} {
+		if status, _, body := v07Request(t, supervisor, ts.URL, "POST", "/v1/devices/bind", "", map[string]any{
+			"workload_id": id, "boot_id": "b", "jkt": clonedKey.Thumbprint(), "expected_epoch": 0,
+		}, nil); status != 400 || !strings.Contains(string(body), "reserved for verifiers") {
+			t.Errorf("%q: %d %s", id, status, body)
+		}
+	}
 	var inc1 struct {
 		Token   string              `json:"access_token"`
 		Binding lease.DeviceBinding `json:"binding"`

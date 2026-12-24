@@ -51,6 +51,16 @@ func admittedInputHash(descriptor, inputs map[string]string) (string, error) {
 	return proof.HashInputs(in)
 }
 
+// restDescriptor names the effect of a REST request: target, method, path with
+// canonical query, and canonical body.
+func restDescriptor(target, method, cleanPath, canonQuery string, body []byte) map[string]string {
+	if canonQuery != "" {
+		cleanPath += "?" + canonQuery
+	}
+	canonBody, _ := identity.CanonicalArgsJSON(body)
+	return map[string]string{"target": target, "method": method, "path": cleanPath, "body": string(canonBody)}
+}
+
 // legacyInputHash reports whether run carries the hash of its whole inputs map,
 // as MCP runs admitted by v0.7 and seeded rows do. That hash also covers
 // _http_body, _http_path and _http_url, so it detects the same corruption.

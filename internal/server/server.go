@@ -34,6 +34,7 @@ import (
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/protocol"
 	"github.com/sheringfords/seigo/internal/reconcile"
+	"github.com/sheringfords/seigo/internal/shadow"
 	"github.com/sheringfords/seigo/internal/speculate"
 	"github.com/sheringfords/seigo/internal/store"
 	"github.com/sheringfords/seigo/internal/tx"
@@ -78,6 +79,10 @@ type Options struct {
 	// as the server's OS user and can read any file that user can read,
 	// including file-provider secrets. It gives no credential isolation.
 	AllowShellActions bool
+	// AllowLocalShadowVerify lets authenticated operators run the verify
+	// command of a shadow app on this host. Off by default. The command is NOT
+	// sandboxed and usually runs code that an agent wrote.
+	AllowLocalShadowVerify bool
 	// Warnings receives startup warnings (default os.Stderr).
 	Warnings io.Writer
 	// IFCEnvelopeKeys are Ed25519 keys, besides the server identity, whose
@@ -91,26 +96,28 @@ type Options struct {
 // Server exposes the headless transparent REST effect proxy (/proxy/<target>/*),
 // Streamable-HTTP MCP proxy (/mcp/<target>), and Control Plane REST + SSE API (/v1/*).
 type Server struct {
-	publicURL     string
-	requireDPoP   bool
-	allowCNOnly   bool
-	trustedProxy  bool
-	allowShell    bool
-	dpop          *lease.DPoPVerifier
-	notifyWebhook *notify.Webhook
-	webhookURL    string
-	webhookFormat notify.Format
-	webhookChatID string
-	speculation   *speculate.Cache
-	gitFence      *gitfence.Controller
-	cfg           *config.Config
-	store         store.Backend
-	identity      *proof.Identity
-	engine        *engine.Engine
-	notifier      *alert.Notifier
-	auth          AuthConfig
-	maxBodyBytes  int64
-	ownerID       string
+	publicURL    string
+	requireDPoP  bool
+	allowCNOnly  bool
+	trustedProxy bool
+	allowShell   bool
+	// allowShadowVerify permits the unsandboxed shadow verify command.
+	allowShadowVerify bool
+	dpop              *lease.DPoPVerifier
+	notifyWebhook     *notify.Webhook
+	webhookURL        string
+	webhookFormat     notify.Format
+	webhookChatID     string
+	speculation       *speculate.Cache
+	gitFence          *gitfence.Controller
+	cfg               *config.Config
+	store             store.Backend
+	identity          *proof.Identity
+	engine            *engine.Engine
+	notifier          *alert.Notifier
+	auth              AuthConfig
+	maxBodyBytes      int64
+	ownerID           string
 	// pendingStaleAfter bounds how long a crashed creator can hold a key in PENDING.
 	pendingStaleAfter time.Duration
 	workDir           string
@@ -135,6 +142,10 @@ type Server struct {
 	abandon           *epoch.Coordinator
 	newRunIDFn        func() string
 	mux               *http.ServeMux
+
+	shadow         *shadow.Manager
+	shadowCaptures *captureQueue
+	warnings       io.Writer
 
 	// testHookBeforeExecGuards is nil outside tests.
 	testHookBeforeExecGuards func(store.RunRecord)
@@ -247,13 +258,17 @@ func New(opts Options) *Server {
 	if opts.Store != nil {
 		s.gitFence = gitfence.NewWithBackend(opts.Store)
 	}
+	if s.warnings = opts.Warnings; s.warnings == nil {
+		s.warnings = os.Stderr
+	}
+	s.shadowCaptures = &captureQueue{warnings: s.warnings}
 	s.allowShell = opts.AllowShellActions
 	if s.allowShell {
-		warn := opts.Warnings
-		if warn == nil {
-			warn = os.Stderr
-		}
-		fmt.Fprint(warn, ShellActionsWarning)
+		fmt.Fprint(s.warnings, ShellActionsWarning)
+	}
+	s.allowShadowVerify = opts.AllowLocalShadowVerify
+	if s.allowShadowVerify {
+		fmt.Fprint(s.warnings, LocalShadowVerifyWarning)
 	}
 	s.registerRoutes()
 	return s
@@ -266,6 +281,18 @@ WARNING: --allow-shell-actions is ON. HTTP approve/probe routes will execute
 configured shell commands on this host. Shell actions are NOT SANDBOXED: they
 run as the server's OS user, can read any file that user can (including
 file-provider secrets), and provide NO credential isolation.
+!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
+`
+
+// LocalShadowVerifyWarning is printed at startup when shadow sessions may run
+// their verify command on this host.
+const LocalShadowVerifyWarning = `
+!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
+WARNING: --allow-local-shadow-verify is ON. When an operator verifies a shadow
+session, its verify command runs on this host, usually on CODE WRITTEN BY AN
+AGENT. It is NOT SANDBOXED: it runs as the server's OS user and can read any
+file that user can, including the signing key and production databases. Read
+the change before you verify it, or run this server where that is acceptable.
 !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
 `
 
@@ -297,6 +324,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
 	s.mux.HandleFunc("GET /v1/health", s.handleHealth)
+	s.mux.HandleFunc("GET /v1/remote-profile", s.handleRemoteProfile)
 	s.mux.HandleFunc("GET /v1/runs", s.handleListRuns)
 	s.mux.HandleFunc("GET /v1/runs/{id}", s.handleGetRun)
 	s.mux.HandleFunc("POST /v1/runs/{id}/approve", s.handleApproveRun)
@@ -343,6 +371,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /v1/concurrency/{key}", s.handleConcurrencyStatus)
 
 	// Transparent REST Effect Proxy & Streamable-HTTP MCP Proxy.
+	s.registerShadowRoutes()
 	s.mux.HandleFunc("/proxy/", s.handleRESTProxy)
 	s.mux.HandleFunc("/mcp/", s.handleHTTPMCPProxy)
 }
@@ -926,7 +955,13 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 		if _, ok := s.enforceIdentityAndEpochGuards(w, r, principal, target, "http:"+targetName+":read", cleanPath, config.EffectReadOnly); !ok {
 			return
 		}
-		s.forwardCachedPassthrough(w, r, upstreamURL, target, nil, config.EffectReadOnly)
+		rec, record := s.recordForShadow(w, r, principal, targetName, upstreamURL, nil, false)
+		s.forwardCachedPassthrough(rec, r, upstreamURL, target, nil, config.EffectReadOnly)
+		record()
+		return
+	}
+
+	if s.refuseExclusive(w, r, targetName) {
 		return
 	}
 
@@ -954,7 +989,9 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 		if !s.enforceIFCSinkGuard(w, r, principal, targetName, target, cleanPath, bodyBytes) {
 			return
 		}
-		s.forwardCachedPassthrough(w, r, upstreamURL, target, bodyBytes, effect)
+		rec, record := s.recordForShadow(w, r, principal, targetName, upstreamURL, bodyBytes, false)
+		s.forwardCachedPassthrough(rec, r, upstreamURL, target, bodyBytes, effect)
+		record()
 		return
 	}
 
@@ -1037,7 +1074,6 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	canonBody, _ := identity.CanonicalArgsJSON(bodyBytes)
 	inputs := map[string]string{
 		"_seigo_target":       targetName,
 		"_seigo_submitter":    principal.Principal,
@@ -1053,12 +1089,7 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 	bindIFCContext(inputs, r, principal)
 	// InputHash binds the key to the immutable canonical descriptor (target, method, path+query, body)
 	// and to the IFC context the request was admitted under.
-	descriptor := map[string]string{
-		"target": targetName,
-		"method": r.Method,
-		"path":   opPath,
-		"body":   string(canonBody),
-	}
+	descriptor := restDescriptor(targetName, r.Method, cleanPath, canonQuery, bodyBytes)
 	descriptorHash, _ := admittedInputHash(descriptor, inputs)
 	tenantID := s.tenantFromRequest(r)
 	scopedKey := scopedIdempotencyKey(tenantID, opKey)
@@ -1130,7 +1161,10 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 			})
 			return
 		}
-		if run.ActionName != actionName || !sameAdmittedRequest(target, run, descriptor) {
+		// A shadow call is verified for one address and content type, and the
+		// handler below may retry the run: compare before, with the admitted row.
+		if run.ActionName != actionName || !sameAdmittedRequest(target, run, descriptor) ||
+			r.Context().Value(shadowDispatchKey{}) != nil && !sameUpstream(run, upstreamURL, r.Header.Get("Content-Type")) {
 			writeProblem(w, http.StatusUnprocessableEntity, problemTypeIdempotencyMismatch, "Idempotency Key Payload Mismatch", "idempotency key already used for a different target, path, query, or body", map[string]any{
 				"error":  "idempotency_conflict",
 				"run_id": run.ID,
@@ -1161,7 +1195,7 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	polRes, err := s.evaluateTargetPolicy(r.Context(), policyScope, target, effect, params)
+	polRes, err := s.evaluateTargetPolicy(r.Context(), policyScope, target, effect, restOperation(r.Method, cleanPath, canonQuery), params)
 	if err != nil {
 		if fErr := s.failPolicyRun(r.Context(), run, err.Error()); fErr != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": fmt.Sprintf("persist policy failure: %v", fErr)})
@@ -1485,7 +1519,7 @@ func (s *Server) handleExistingRESTRun(
 				return
 			}
 		}
-		polRes, polErr := s.evaluateTargetPolicy(r.Context(), policyScope, target, retryEffect, retryParams)
+		polRes, polErr := s.evaluateTargetPolicy(r.Context(), policyScope, target, retryEffect, retryOperation(existing.Inputs), retryParams)
 		if polErr != nil {
 			if errors.Is(polErr, policy.ErrCircuitBreakerOpen) {
 				writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "circuit_breaker_open", "detail": polRes.Reason, "run_id": existing.ID})
@@ -2211,6 +2245,12 @@ func (s *Server) handleHTTPMCPProxy(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"jsonrpc": "2.0", "id": rpcReq.ID, "error": map[string]any{"code": -32602, "message": "invalid params"}})
 		return
 	}
+	// Without a name the effect of the whole target would apply, but a tool is
+	// read_only only when tool_effects names it.
+	if strings.TrimSpace(params.Name) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"jsonrpc": "2.0", "id": rpcReq.ID, "error": map[string]any{"code": -32602, "message": "invalid params: tools/call needs a tool name"}})
+		return
+	}
 
 	actionName := "mcp-http:" + targetName + ":" + params.Name
 	effect := target.EffectFor(params.Name)
@@ -2227,7 +2267,15 @@ func (s *Server) handleHTTPMCPProxy(w http.ResponseWriter, r *http.Request) {
 		if !s.enforceIFCSinkGuard(w, r, principal, targetName, target, params.Name, rawBody) {
 			return
 		}
-		s.forwardCachedPassthrough(w, r, target.BaseURL, target, rawBody, effect, true)
+		rec, record := s.recordForShadow(w, r, principal, targetName, target.BaseURL, rawBody, true)
+		s.forwardCachedPassthrough(rec, r, target.BaseURL, target, rawBody, effect, true)
+		record()
+		return
+	}
+
+	// Discovery and read-only tools were served above. Whatever the HTTP method,
+	// the body decides what an MCP request does.
+	if s.refuseExclusive(w, r, targetName) {
 		return
 	}
 
@@ -2389,7 +2437,7 @@ func (s *Server) handleHTTPMCPProxy(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	polRes, err := s.evaluateTargetPolicy(r.Context(), policyScope, target, effect, argParams)
+	polRes, err := s.evaluateTargetPolicy(r.Context(), policyScope, target, effect, params.Name, argParams)
 	if err != nil {
 		if fErr := s.failPolicyRun(r.Context(), run, err.Error()); fErr != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": fmt.Sprintf("persist policy failure: %v", fErr)})
@@ -2729,6 +2777,14 @@ type captureResponseWriter struct {
 	header http.Header
 	body   bytes.Buffer
 	status int
+}
+
+// code returns the response status; a body without WriteHeader means 200.
+func (c *captureResponseWriter) code() int {
+	if c.status == 0 {
+		return http.StatusOK
+	}
+	return c.status
 }
 
 func (c *captureResponseWriter) Header() http.Header         { return c.header }
