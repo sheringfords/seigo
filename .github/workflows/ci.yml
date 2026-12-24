@@ -54,11 +54,18 @@ jobs:
       - name: PostgreSQL Shadow Production Tests
         env:
           SEIGO_SHADOW_PG_DSN: postgres://postgres:postgres@127.0.0.1:5432/postgres?sslmode=disable
-          SEIGO_SHADOW_PG_BIN: /usr/lib/postgresql/16/bin
         shell: bash # with pipefail
         run: |
-          # pg_dump and pg_restore must have the server's major version.
-          test -x "$SEIGO_SHADOW_PG_BIN/pg_dump" || { sudo apt-get update && sudo apt-get install -y postgresql-client-16; }
+          # Ensure pg_dump / pg_restore (>= server major version 16) are available.
+          if ! command -v pg_dump >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y postgresql-client
+          fi
+          PG_BIN="$(dirname "$(command -v pg_dump)")"
+          for d in /usr/lib/postgresql/*/bin; do
+            if [ -x "$d/pg_dump" ]; then PG_BIN="$d"; fi
+          done
+          export SEIGO_SHADOW_PG_BIN="$PG_BIN"
+          "$SEIGO_SHADOW_PG_BIN/pg_dump" --version
           go test -race -count=1 -v -p 1 -run '^(TestShadow.*Postgres.*|TestPostgresDigests)$' ./internal/server ./internal/shadow | tee "$RUNNER_TEMP/pg-shadow.log"
           # A test that skips itself is not a passed test here.
           ! grep -q -- '--- SKIP' "$RUNNER_TEMP/pg-shadow.log"
