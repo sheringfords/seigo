@@ -10,7 +10,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: postgres:16
+        image: postgres:18
         env:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: postgres
@@ -72,7 +72,7 @@ jobs:
       - name: Verifier sandbox profile on real Docker
         env:
           SEIGO_TEST_SANDBOX: docker
-          SEIGO_TEST_SANDBOX_IMAGE: postgres:16
+          SEIGO_TEST_SANDBOX_IMAGE: postgres:18
         run: go test -count=1 -v -run '^TestSandboxProfileLive$' ./internal/shadow
       # Ubuntu 24.04 lets AppArmor stop ordinary users from creating user
       # namespaces. The profile refuses to start there; see
