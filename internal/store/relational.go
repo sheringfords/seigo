@@ -140,6 +140,9 @@ type RelationalStore interface {
 	GetLease(ctx context.Context, leaseID string) (*LeaseRow, bool, error)
 	ListLeases(ctx context.Context) ([]LeaseRow, error)
 	ConsumeLeaseCall(ctx context.Context, leaseID string, ancestorIDs []string, nowUTC string) error
+	// RefundLeaseCall takes one call off each of leaseIDs, for a charge of
+	// ConsumeLeaseCall after which nothing was dispatched.
+	RefundLeaseCall(ctx context.Context, leaseIDs []string, nowUTC string) error
 	RevokeLease(ctx context.Context, leaseID string, nowUTC string) (uint64, error)
 	GetRevocationSeq(ctx context.Context) (uint64, error)
 	PruneExpiredLeases(ctx context.Context, nowUTC string) (int64, error)

@@ -24,6 +24,9 @@ type guardContext struct {
 	req        guard.Request
 	fencingTok *concurrency.FenceToken
 	effect     config.EffectClass
+	// refundLease returns the call that the capability lease was charged, if
+	// nothing is dispatched for it. It may be nil.
+	refundLease func() error
 }
 
 // effectForRun resolves the RFC-002 effect class of a persisted proxy run. A
@@ -241,12 +244,12 @@ func (s *Server) enforceExecutionGuards(
 	}
 	gc.req.MinLockTTL = targetTimeout(target) + 30*time.Second
 	gp := s.guardPolicyForTarget(target, gc.effect)
-	tok, err := s.guards.CheckExecutionAndAcquire(gc.req, gp, params)
+	tok, refund, err := s.guards.CheckExecutionWithRefund(gc.req, gp, params)
 	if err != nil {
 		writeGuardError(w, err)
 		return err
 	}
-	gc.fencingTok = tok
+	gc.fencingTok, gc.refundLease = tok, refund
 	return nil
 }
 

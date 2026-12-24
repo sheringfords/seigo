@@ -1313,7 +1313,7 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 	gen, claimed, err := s.store.ClaimDispatchLease(r.Context(), run.ID, engine.StatePending, s.ownerID, leaseExp, s.nowUTC(), policy.CircuitLimits(policyScope, s.cfg.CircuitBreaker, target.Policy)...)
 	if err != nil {
 		_ = s.finalizeFencing(gc, false, true)
-		if s.refuseCircuitFull(w, r.Context(), run, err) {
+		if s.refuseCircuitFull(w, r.Context(), run, gc, err) {
 			return
 		}
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": fmt.Sprintf("claim dispatch lease: %v", err)})
@@ -1334,10 +1334,15 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 
 // refuseCircuitFull answers a claim that found the circuit breaker's limit
 // taken by calls in flight. Nothing was sent and the calls ahead may settle, so
-// the same key may try again.
-func (s *Server) refuseCircuitFull(w http.ResponseWriter, ctx context.Context, run store.RunRecord, err error) bool {
+// the same key may try again, and the lease gets its call back.
+func (s *Server) refuseCircuitFull(w http.ResponseWriter, ctx context.Context, run store.RunRecord, gc *guardContext, err error) bool {
 	if !errors.Is(err, store.ErrCircuitFull) {
 		return false
+	}
+	if gc != nil && gc.refundLease != nil {
+		if rErr := gc.refundLease(); rErr != nil {
+			err = fmt.Errorf("%w; the lease stays charged for this call: %v", err, rErr)
+		}
 	}
 	if run.State == engine.StatePending {
 		if _, tErr := s.store.TransitionRunState(context.WithoutCancel(ctx), run.ID, engine.StatePending, engine.StateRetryableConflict, err.Error(), s.nowUTC()); tErr != nil {
@@ -1593,18 +1598,18 @@ func (s *Server) handleExistingRESTRun(
 			})
 			return
 		}
-		tok, gErr := s.guards.CheckExecutionAndAcquire(restoredReq, gp, retryParams)
+		tok, refund, gErr := s.guards.CheckExecutionWithRefund(restoredReq, gp, retryParams)
 		if gErr != nil {
 			writeGuardError(w, gErr)
 			return
 		}
-		retryGC := &guardContext{req: restoredReq, fencingTok: tok}
+		retryGC := &guardContext{req: restoredReq, fencingTok: tok, refundLease: refund}
 		leaseTTL := targetTimeout(target) + 30*time.Second
 		leaseExp := s.now().Add(leaseTTL).Format(time.RFC3339Nano)
 		gen, claimed, err := s.store.ClaimDispatchLease(r.Context(), existing.ID, engine.StateRetryableConflict, s.ownerID, leaseExp, s.nowUTC(), policy.CircuitLimits(policyScope, s.cfg.CircuitBreaker, target.Policy)...)
 		if err != nil {
 			_ = s.finalizeFencing(retryGC, false, true)
-			if s.refuseCircuitFull(w, r.Context(), existing, err) {
+			if s.refuseCircuitFull(w, r.Context(), existing, retryGC, err) {
 				return
 			}
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": fmt.Sprintf("claim retryable lease: %v", err)})
@@ -2564,7 +2569,7 @@ func (s *Server) handleHTTPMCPProxy(w http.ResponseWriter, r *http.Request) {
 	gen, claimed, err := s.store.ClaimDispatchLease(r.Context(), run.ID, engine.StatePending, s.ownerID, leaseExp, s.nowUTC(), policy.CircuitLimits(policyScope, s.cfg.CircuitBreaker, target.Policy)...)
 	if err != nil {
 		_ = s.finalizeFencing(gc, false, true)
-		if s.refuseCircuitFull(w, r.Context(), run, err) {
+		if s.refuseCircuitFull(w, r.Context(), run, gc, err) {
 			return
 		}
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": fmt.Sprintf("claim dispatch lease: %v", err)})

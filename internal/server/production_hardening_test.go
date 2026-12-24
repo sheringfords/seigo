@@ -19,10 +19,17 @@ import (
 	"time"
 
 	"github.com/sheringfords/seigo/internal/config"
+	"github.com/sheringfords/seigo/internal/guard"
+	"github.com/sheringfords/seigo/internal/lease"
 	"github.com/sheringfords/seigo/internal/store"
 )
 
 func hardeningCall(t *testing.T, ts *httptest.Server, method, path, token, key, body string) (int, map[string]any) {
+	t.Helper()
+	return hardeningCallLease(t, ts, method, path, token, key, body, "")
+}
+
+func hardeningCallLease(t *testing.T, ts *httptest.Server, method, path, token, key, body, rawLease string) (int, map[string]any) {
 	t.Helper()
 	req, err := http.NewRequest(method, ts.URL+path, bytes.NewBufferString(body))
 	if err != nil {
@@ -33,6 +40,9 @@ func hardeningCall(t *testing.T, ts *httptest.Server, method, path, token, key, 
 	req.Header.Set("Authorization", "Bearer "+token)
 	if key != "" {
 		req.Header.Set("X-Seigo-Key", key)
+	}
+	if rawLease != "" {
+		req.Header.Set("X-Seigo-Lease", rawLease)
 	}
 	resp, err := ts.Client().Do(req)
 	if err != nil {
@@ -333,5 +343,105 @@ func TestAgentsOfOneTenantDoNotShareKeys(t *testing.T) {
 		if got := applied.Load() - n; got != 4 {
 			t.Errorf("%s key %q: %d effects for four principals", c.path, c.key, got)
 		}
+	}
+}
+
+// leasedServer has one target, pay, that every test gives its own policy, and a
+// lease of three calls that is limited to the resource prefix.
+func leasedServer(t *testing.T, target config.TargetConfig, action, prefix string) (*Server, func(method, path, token, key, body string) (int, map[string]any)) {
+	t.Helper()
+	s := v07Server(t, Options{Config: &config.Config{Version: 1, Targets: map[string]config.TargetConfig{"pay": target}}})
+	ts := httptest.NewServer(s)
+	t.Cleanup(ts.Close)
+	l, err := s.leases.Issue(lease.Lease{AllowedActions: []string{action}, ResourcePrefix: prefix, MaxCalls: 3,
+		ExpiresAt: time.Now().Add(time.Hour).UTC().Format(time.RFC3339Nano)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(l)
+	return s, func(method, path, token, key, body string) (int, map[string]any) {
+		return hardeningCallLease(t, ts, method, path, token, key, body, string(raw))
+	}
+}
+
+// TestCircuitRefusalCostsNoLeaseCall: a call that the breaker refuses at the
+// last moment gives its lease call back, and can be sent again under its key,
+// with a lease that is limited to the resource.
+func TestCircuitRefusalCostsNoLeaseCall(t *testing.T) {
+	for name, route := range map[string]struct{ path, body, action, prefix string }{
+		"rest": {"/proxy/pay/charge", `{"amount":5}`, "http:pay:post:/charge", "/charge"},
+		"mcp":  {"/mcp/pay", mcpPay, "mcp-http:pay:pay", "pay"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var taken atomic.Int64
+			arrived, release := make(chan struct{}), make(chan struct{})
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if taken.Add(1) == 1 {
+					close(arrived)
+					<-release
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":1,"result":{"content":[]}}`)
+			}))
+			defer upstream.Close()
+			_, call := leasedServer(t, config.TargetConfig{BaseURL: upstream.URL, Policy: &config.PolicyConfig{MaxOpenUncertain: 1}}, route.action, route.prefix)
+			send := func(key string) (int, map[string]any) {
+				return call("POST", route.path, "agent-test-token", key, route.body)
+			}
+			first := make(chan int, 1)
+			go func() { st, _ := send("k1"); first <- st }()
+			select {
+			case <-arrived:
+			case st := <-first:
+				t.Fatalf("k1 did not reach the target: %d", st)
+			}
+			for i := range 5 { // k2 is new once and then a retry; k3 is new
+				key := "k2"
+				if i == 4 {
+					key = "k3"
+				}
+				if st, out := send(key); st != http.StatusServiceUnavailable || out["error"] != "circuit_breaker_open" {
+					t.Errorf("%s: %d %v", key, st, out)
+				}
+			}
+			close(release)
+			if st := <-first; st != http.StatusOK {
+				t.Fatalf("k1: %d", st)
+			}
+			for _, key := range []string{"k2", "k3"} {
+				if st, out := send(key); st != http.StatusOK {
+					t.Fatalf("%s after the breaker closed: %d %v", key, st, out)
+				}
+			}
+			// Three calls were sent, so the lease is used up now and not later.
+			if st, out := send("k4"); st != http.StatusForbidden || out["error"] != "lease_denied" || taken.Load() != 3 {
+				t.Fatalf("k4: %d %v, %d calls were sent", st, out, taken.Load())
+			}
+		})
+	}
+}
+
+// TestApprovedRunKeepsItsResource: an approved run is checked against the
+// resource it was admitted with: its lease fits, and it holds the same fence as
+// any other call of the operation.
+func TestApprovedRunKeepsItsResource(t *testing.T) {
+	var s *Server
+	var fenced atomic.Bool
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, err := s.guards.Concurrency.Acquire(guard.LockKey("default", "effect:/charge"), "other", "other", 0, time.Minute)
+		fenced.Store(err != nil)
+	}))
+	defer upstream.Close()
+	s, call := leasedServer(t, config.TargetConfig{BaseURL: upstream.URL, Effect: "pivot",
+		Reconcile: &config.ReconcileConfig{Driver: "http", URL: upstream.URL + "/status"}}, "http:pay:post:/charge", "/charge")
+	st, out := call("POST", "/proxy/pay/charge", "agent-test-token", "k1", `{"amount":5}`)
+	if st != http.StatusAccepted {
+		t.Fatalf("%d %v", st, out)
+	}
+	if st, out := call("POST", fmt.Sprintf("/v1/runs/%s/approve", out["run_id"]), "operator-test-token", "", ""); st != http.StatusOK {
+		t.Fatalf("%d %v", st, out)
+	}
+	if !fenced.Load() {
+		t.Fatal("the approved call did not hold the fence effect:/charge")
 	}
 }
