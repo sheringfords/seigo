@@ -90,7 +90,8 @@ the helper also takes away every file except these:
 So `/tmp`, `/opt`, `/dev/shm`, home directories and the rest of `/etc` are out of
 reach. If a test needs tools from elsewhere, name their directory with
 `--sandbox-read /opt/go` (repeatable). At start, the verifier tries to read its
-own key, its chain and its TLS key from inside, and does not start if it can.
+own key, its chain and its TLS key from inside, and does not start if it can. It
+does not look for sockets.
 
 Without Landlock, candidates can read whatever the worker's user can, the
 worker's key included, and `verifier serve` refuses to start. If you accept
@@ -102,9 +103,15 @@ Landlock is not a container:
   the worker's user, so it can change the mode of a file that it cannot open;
 - before kernel 6.2, a file that is out of reach can still be emptied with
   `truncate`;
-- on most kernels it does not control connecting to a Unix socket. If the user
-  can open one, for example Docker's, **that is a way out of the network
-  namespace**. Run the verifier as a user who has none.
+- **below Landlock ABI 9 it does not control connecting to a Unix socket**, and
+  most kernels are below: Ubuntu 24.04 with Linux 6.8 has ABI 4. What listens
+  there is outside the sandbox and acts for whoever connects. The user's service
+  manager (`/run/user/<uid>/bus`), Docker (`/run/docker.sock`) or an SSH agent is
+  then a way out, **also to the worker's key**. Run the verifier as a user of its
+  own, with no login session and no lingering (`loginctl disable-linger`), and in
+  no group that opens such a socket. `check-sandbox` names the ABI and calls the
+  profile `partly confined`, and `verifier serve` warns when it starts. From
+  ABI 9 on, Landlock blocks these connections.
 
 For code that you do not trust, use a container.
 

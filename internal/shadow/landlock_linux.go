@@ -57,7 +57,7 @@ func confineFiles(write, read, devices []string) error {
 	for _, r := range []struct {
 		since int
 		right uint64
-	}{{2, fsRefer}, {3, fsTruncate}, {5, fsIoctlDev}, {9, fsResolveUnix}} {
+	}{{2, fsRefer}, {3, fsTruncate}, {5, fsIoctlDev}, {landlockSocketsABI, fsResolveUnix}} {
 		if abi >= r.since {
 			all |= r.right
 		}

@@ -186,6 +186,8 @@ func cmdVerifier(args []string) int {
 			}
 			if box.FilesExposed() {
 				fmt.Fprint(os.Stderr, unshareWarning)
+			} else if box.SocketsExposed() {
+				fmt.Fprintf(os.Stderr, "WARNING: the unshare profile is %s.\nRun this worker as a user who can open no such socket, or use docker or podman.\n\n", box.Isolation())
 			}
 		}
 		code := serveWorker(w, *listen, *tlsCert, *tlsKey)
@@ -259,13 +261,7 @@ func checkSandbox(name, image, network string, readable []string, out io.Writer)
 			continue
 		}
 		code = 0
-		note := "own network without a way out, hides this machine's files"
-		if box.FilesExposed() {
-			note = "own network without a way out (" + net + "), but no Landlock: candidates can read what this user can (serve needs --allow-files-exposed)"
-		} else if n == shadow.SandboxUnshare {
-			note = "own network without a way out (" + net + "), and Landlock hides this user's files"
-		}
-		fmt.Fprintf(out, "%-8s works: %s\n", n, note)
+		fmt.Fprintf(out, "%-8s works: %s\n", n, box.Isolation())
 	}
 	return code
 }
