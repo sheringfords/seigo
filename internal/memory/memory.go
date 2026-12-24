@@ -345,9 +345,6 @@ func (m *Store) verify(ctx context.Context, e Entry) error {
 	}
 	found := false
 	for _, ev := range events {
-		if ev.SchemaVersion != proof.EventSchemaVersion || ev.RunID != run.ID || ev.ActionName != run.ActionName || ev.IdempotencyKey != run.IdempotencyKey {
-			return ErrUnverifiedMemoryWrite
-		}
 		if ev.EventHash == e.EventHash {
 			// Ground the actual claim, not merely an unrelated receipt hash.
 			if e.Content != ev.Summary || !successEvent(ev.EventType) {
@@ -356,15 +353,20 @@ func (m *Store) verify(ctx context.Context, e Entry) error {
 			found = true
 		}
 	}
-	_, err = proof.VerifyBundleWithKeys(proof.Bundle{
-		SchemaVersion: proof.SchemaVersion,
-		Run:           proof.RunSummary{RunID: run.ID},
-		RootHash:      events[len(events)-1].EventHash, Events: events,
-	}, map[string]ed25519.PublicKey{proof.KeyIDFor(m.pub): m.pub})
-	if err != nil || !found {
+	if err := verifyRunEvents(run, events, m.pub); err != nil || !found {
 		return ErrUnverifiedMemoryWrite
 	}
 	return nil
+}
+
+// verifyRunEvents verifies the signed events of run under the pinned key pub.
+func verifyRunEvents(run *store.RunRecord, events []proof.Event, pub ed25519.PublicKey) error {
+	_, err := proof.VerifyBundleWithKeys(proof.Bundle{
+		SchemaVersion: proof.SchemaVersion, KeyID: proof.KeyIDFor(pub),
+		Run:      proof.RunSummary{RunID: run.ID, ActionName: run.ActionName, IdempotencyKey: run.IdempotencyKey},
+		RootHash: events[len(events)-1].EventHash, Events: events,
+	}, map[string]ed25519.PublicKey{proof.KeyIDFor(pub): pub})
+	return err
 }
 
 func committedRun(run *store.RunRecord) bool {

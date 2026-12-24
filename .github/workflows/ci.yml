@@ -76,10 +76,12 @@ jobs:
         run: go test -count=1 -v -run '^TestSandboxProfileLive$' ./internal/shadow
       # Ubuntu 24.04 lets AppArmor stop ordinary users from creating user
       # namespaces. The profile refuses to start there; see
-      # docs/remote-worker-profile.md.
+      # docs/remote-worker-profile.md. The runner's kernel has Landlock, so the
+      # test also proves that a candidate cannot open the worker's key.
       - name: Verifier network namespace profile (deny all, then loopback only)
         env:
           SEIGO_TEST_SANDBOX: unshare
+          SEIGO_TEST_SANDBOX_LANDLOCK: "1"
         shell: bash
         run: |
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true

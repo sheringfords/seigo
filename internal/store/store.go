@@ -58,9 +58,12 @@ type RunRecord struct {
 
 // Store manages durable Runs and signed Events in embedded SQLite (WAL mode).
 type Store struct {
-	db *sql.DB
-	mu sync.Mutex
+	db  *sql.DB    // one connection, for writes
+	mu  sync.Mutex // held by the write transaction
+	rdb *sql.DB    // read-only connections
 }
+
+const maxSQLiteReaders = 8
 
 // Open opens (or creates) `.seigo/seigo.db` in WAL mode and ensures schema exists.
 func Open(stateDir string) (*Store, error) {
@@ -91,13 +94,21 @@ func Open(stateDir string) (*Store, error) {
 		}
 	}
 
-	if err := retryBusy(context.Background(), func() error {
-		return migrate(db)
-	}); err != nil {
+	// Readers. In WAL mode they see the last commit and neither wait for the
+	// writer nor hold it up. query_only makes a write through them an error.
+	rdb, err := sql.Open("sqlite", dbPath+"?_pragma=busy_timeout(15000)&_pragma=query_only(1)")
+	if err != nil {
 		_ = db.Close()
+		return nil, fmt.Errorf("open sqlite %s for reading: %w", dbPath, err)
+	}
+	rdb.SetMaxOpenConns(maxSQLiteReaders)
+	rdb.SetMaxIdleConns(maxSQLiteReaders)
+	s := &Store{db: db, rdb: rdb}
+	if err := s.migrate(context.Background(), sqliteMigrations()); err != nil {
+		_ = s.Close()
 		return nil, fmt.Errorf("init schema: %w", err)
 	}
-	return &Store{db: db}, nil
+	return s, nil
 }
 
 // Close closes the underlying SQLite database.
@@ -105,11 +116,12 @@ func (s *Store) Close() error {
 	if s == nil || s.db == nil {
 		return nil
 	}
-	return s.db.Close()
+	// The writer closes last, so that it can fold the WAL into the database.
+	return errors.Join(s.rdb.Close(), s.db.Close())
 }
 
-func migrate(db *sql.DB) error {
-	schema := `
+// sqliteBaseSchema is migration v1.
+const sqliteBaseSchema = `
 CREATE TABLE IF NOT EXISTS runs (
 	id TEXT PRIMARY KEY,
 	action_name TEXT NOT NULL,
@@ -155,88 +167,6 @@ CREATE TABLE IF NOT EXISTS events (
 
 CREATE INDEX IF NOT EXISTS idx_events_run_seq ON events(run_id, seq ASC);
 `
-	if _, err := db.Exec(schema); err != nil {
-		return err
-	}
-	// Versioned idempotent migrations for upgrading legacy SQLite databases.
-	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);`); err != nil {
-		return err
-	}
-	migrations := []struct {
-		version int
-		stmts   []string
-	}{
-		{
-			version: 2,
-			stmts:   []string{`ALTER TABLE runs ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0`},
-		},
-		{
-			version: 3,
-			stmts: []string{
-				`ALTER TABLE runs ADD COLUMN dispatch_owner TEXT NOT NULL DEFAULT ''`,
-				`ALTER TABLE runs ADD COLUMN dispatch_generation INTEGER NOT NULL DEFAULT 0`,
-				`ALTER TABLE runs ADD COLUMN lease_expires_at TEXT NOT NULL DEFAULT ''`,
-			},
-		},
-		{
-			version: 4,
-			stmts: []string{
-				`CREATE TABLE IF NOT EXISTS kv_state (
-					namespace TEXT NOT NULL,
-					key TEXT NOT NULL,
-					value_json TEXT NOT NULL,
-					updated_at TEXT NOT NULL,
-					PRIMARY KEY (namespace, key)
-				);`,
-			},
-		},
-		{
-			version: 5,
-			stmts:   RelationalMigrationsSQL(),
-		},
-		{
-			version: 6,
-			stmts:   Stage2SQLiteMigrationsSQL(),
-		},
-		{
-			version: 7,
-			stmts:   []string{`ALTER TABLE memory_entries ADD COLUMN meta_json TEXT NOT NULL DEFAULT ''`},
-		},
-		{
-			version: 8,
-			stmts:   V8SQLiteMigrationsSQL(),
-		},
-		{
-			version: 9,
-			stmts:   V9SQLiteMigrationsSQL(),
-		},
-		{
-			version: 10,
-			stmts:   V10MigrationsSQL(),
-		},
-	}
-	for _, m := range migrations {
-		var exists int
-		if err := db.QueryRow(`SELECT COUNT(*) FROM schema_migrations WHERE version = ?`, m.version).Scan(&exists); err != nil {
-			return fmt.Errorf("sqlite migration check v%d: %w", m.version, err)
-		}
-		if exists > 0 {
-			continue
-		}
-		for _, stmt := range m.stmts {
-			if _, err := db.Exec(stmt); err != nil {
-				// Ignore duplicate column error if already present on fresh CREATE TABLE.
-				if !strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
-					return fmt.Errorf("sqlite migration v%d: %w", m.version, err)
-				}
-			}
-		}
-		if _, err := db.Exec(`INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)`, m.version, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
-			return fmt.Errorf("sqlite record migration v%d: %w", m.version, err)
-		}
-	}
-	return nil
-}
 
 // withImmediateTx executes fn inside a SQLite BEGIN IMMEDIATE transaction,
 // serializing concurrent writers safely both in-process and across processes,
@@ -433,14 +363,24 @@ WHERE id = ? AND state = ?`,
 }
 
 // ClaimDispatchLease atomically claims DISPATCHED with a durable owner_id,
-// monotonic generation, and lease_expires_at timestamp.
-func (s *Store) ClaimDispatchLease(ctx context.Context, runID, fromState, ownerID, leaseExpiresAt, updatedAt string) (int64, bool, error) {
+// monotonic generation, and lease_expires_at timestamp. It fails with
+// ErrCircuitFull when a limit leaves no room for another unsettled run.
+func (s *Store) ClaimDispatchLease(ctx context.Context, runID, fromState, ownerID, leaseExpiresAt, updatedAt string, limits ...CircuitLimit) (int64, bool, error) {
 	if err := ValidateRunTransition(fromState, StateDispatched); err != nil {
 		return 0, false, err
 	}
 	var gen int64
 	var claimed bool
 	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		var state string
+		if err := conn.QueryRowContext(ctx, `SELECT state FROM runs WHERE id = ?`, runID).Scan(&state); errors.Is(err, sql.ErrNoRows) || err == nil && state != fromState {
+			return nil
+		} else if err != nil {
+			return err
+		}
+		if err := checkCircuit(limits, sqliteCircuitCount(ctx, conn)); err != nil {
+			return err
+		}
 		res, err := conn.ExecContext(ctx, `
 UPDATE runs
 SET state = 'DISPATCHED',
@@ -490,9 +430,7 @@ func (s *Store) GetKV(ctx context.Context, namespace, key string) ([]byte, bool,
 	var val string
 	var found bool
 	err := retryBusy(ctx, func() error {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		err := s.db.QueryRowContext(ctx, `SELECT value_json FROM kv_state WHERE namespace = ? AND key = ?`, namespace, key).Scan(&val)
+		err := s.rdb.QueryRowContext(ctx, `SELECT value_json FROM kv_state WHERE namespace = ? AND key = ?`, namespace, key).Scan(&val)
 		if errors.Is(err, sql.ErrNoRows) {
 			found = false
 			return nil
@@ -513,9 +451,7 @@ func (s *Store) GetKV(ctx context.Context, namespace, key string) ([]byte, bool,
 func (s *Store) ListKV(ctx context.Context, namespace string) (map[string][]byte, error) {
 	out := make(map[string][]byte)
 	err := retryBusy(ctx, func() error {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		rows, err := s.db.QueryContext(ctx, `SELECT key, value_json FROM kv_state WHERE namespace = ?`, namespace)
+		rows, err := s.rdb.QueryContext(ctx, `SELECT key, value_json FROM kv_state WHERE namespace = ?`, namespace)
 		if err != nil {
 			return err
 		}
@@ -718,9 +654,7 @@ func checkReconciled(r RunRecord) error {
 func (s *Store) GetRunByID(ctx context.Context, id string) (*RunRecord, error) {
 	var rec *RunRecord
 	err := retryBusy(ctx, func() error {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		row := s.db.QueryRowContext(ctx, selectRunSQL+` WHERE id = ?`, id)
+		row := s.rdb.QueryRowContext(ctx, selectRunSQL+` WHERE id = ?`, id)
 		var err error
 		rec, err = scanRun(row)
 		return err
@@ -732,9 +666,7 @@ func (s *Store) GetRunByID(ctx context.Context, id string) (*RunRecord, error) {
 func (s *Store) GetRunByIdempotencyKey(ctx context.Context, key string) (*RunRecord, error) {
 	var rec *RunRecord
 	err := retryBusy(ctx, func() error {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		row := s.db.QueryRowContext(ctx, selectRunSQL+` WHERE idempotency_key = ?`, key)
+		row := s.rdb.QueryRowContext(ctx, selectRunSQL+` WHERE idempotency_key = ?`, key)
 		var err error
 		rec, err = scanRun(row)
 		return err
@@ -744,14 +676,16 @@ func (s *Store) GetRunByIdempotencyKey(ctx context.Context, key string) (*RunRec
 
 // ListRuns returns recent runs newest-first.
 func (s *Store) ListRuns(ctx context.Context, limit int) ([]RunRecord, error) {
+	return s.listRuns(ctx, "", nil, limit)
+}
+
+func (s *Store) listRuns(ctx context.Context, where string, args []any, limit int) ([]RunRecord, error) {
 	if limit <= 0 {
 		limit = 50
 	}
 	var out []RunRecord
 	err := retryBusy(ctx, func() error {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		rows, err := s.db.QueryContext(ctx, selectRunSQL+` ORDER BY created_at DESC LIMIT ?`, limit)
+		rows, err := s.rdb.QueryContext(ctx, selectRunSQL+where+` ORDER BY created_at DESC LIMIT ?`, append(args, limit)...)
 		if err != nil {
 			return err
 		}
@@ -776,16 +710,14 @@ func (s *Store) ListRuns(ctx context.Context, limit int) ([]RunRecord, error) {
 func (s *Store) CountRunsSince(ctx context.Context, actionName, sinceUTC string) (int, error) {
 	var n int
 	err := retryBusy(ctx, func() error {
-		s.mu.Lock()
-		defer s.mu.Unlock()
 		if actionName == "" {
-			return s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM runs WHERE created_at >= ? AND state NOT IN ('PENDING', 'RETRYABLE_CONFLICT', 'FAILED')`, sinceUTC).Scan(&n)
+			return s.rdb.QueryRowContext(ctx, `SELECT COUNT(*) FROM runs WHERE created_at >= ? AND state NOT IN ('PENDING', 'RETRYABLE_CONFLICT', 'FAILED')`, sinceUTC).Scan(&n)
 		}
 		if strings.HasSuffix(actionName, "*") {
 			prefix := strings.TrimSuffix(actionName, "*")
-			return s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM runs WHERE substr(action_name, 1, length(?)) = ? AND created_at >= ? AND state NOT IN ('PENDING', 'RETRYABLE_CONFLICT', 'FAILED')`, prefix, prefix, sinceUTC).Scan(&n)
+			return s.rdb.QueryRowContext(ctx, `SELECT COUNT(*) FROM runs WHERE substr(action_name, 1, length(?)) = ? AND created_at >= ? AND state NOT IN ('PENDING', 'RETRYABLE_CONFLICT', 'FAILED')`, prefix, prefix, sinceUTC).Scan(&n)
 		}
-		return s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM runs WHERE action_name = ? AND created_at >= ? AND state NOT IN ('PENDING', 'RETRYABLE_CONFLICT', 'FAILED')`, actionName, sinceUTC).Scan(&n)
+		return s.rdb.QueryRowContext(ctx, `SELECT COUNT(*) FROM runs WHERE action_name = ? AND created_at >= ? AND state NOT IN ('PENDING', 'RETRYABLE_CONFLICT', 'FAILED')`, actionName, sinceUTC).Scan(&n)
 	})
 	return n, err
 }
@@ -794,16 +726,14 @@ func (s *Store) CountRunsSince(ctx context.Context, actionName, sinceUTC string)
 func (s *Store) CountOpenUncertain(ctx context.Context, actionName string) (int, error) {
 	var n int
 	err := retryBusy(ctx, func() error {
-		s.mu.Lock()
-		defer s.mu.Unlock()
 		if actionName == "" {
-			return s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM runs WHERE state = 'UNCERTAIN'`).Scan(&n)
+			return s.rdb.QueryRowContext(ctx, `SELECT COUNT(*) FROM runs WHERE state = 'UNCERTAIN'`).Scan(&n)
 		}
 		if strings.HasSuffix(actionName, "*") {
 			prefix := strings.TrimSuffix(actionName, "*")
-			return s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM runs WHERE state = 'UNCERTAIN' AND substr(action_name, 1, length(?)) = ?`, prefix, prefix).Scan(&n)
+			return s.rdb.QueryRowContext(ctx, `SELECT COUNT(*) FROM runs WHERE state = 'UNCERTAIN' AND substr(action_name, 1, length(?)) = ?`, prefix, prefix).Scan(&n)
 		}
-		return s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM runs WHERE state = 'UNCERTAIN' AND action_name = ?`, actionName).Scan(&n)
+		return s.rdb.QueryRowContext(ctx, `SELECT COUNT(*) FROM runs WHERE state = 'UNCERTAIN' AND action_name = ?`, actionName).Scan(&n)
 	})
 	return n, err
 }
@@ -982,6 +912,7 @@ INSERT INTO events (
 type StoredEvent struct {
 	ID       int64       `json:"id"`
 	RunState string      `json:"run_state"`
+	TenantID string      `json:"-"` // the run's tenant
 	Event    proof.Event `json:"event"`
 }
 
@@ -989,9 +920,7 @@ type StoredEvent struct {
 func (s *Store) LatestEventID(ctx context.Context) (int64, error) {
 	var id int64
 	err := retryBusy(ctx, func() error {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		return s.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(id), 0) FROM events`).Scan(&id)
+		return s.rdb.QueryRowContext(ctx, `SELECT COALESCE(MAX(id), 0) FROM events`).Scan(&id)
 	})
 	return id, err
 }
@@ -1003,10 +932,8 @@ func (s *Store) ListEventsSince(ctx context.Context, afterID int64, limit int) (
 	}
 	var out []StoredEvent
 	err := retryBusy(ctx, func() error {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		rows, err := s.db.QueryContext(ctx, `
-SELECT e.id, r.state, e.seq, e.schema_version, e.run_id, e.action_name, e.idempotency_key,
+		rows, err := s.rdb.QueryContext(ctx, `
+SELECT e.id, r.state, r.tenant_id, e.seq, e.schema_version, e.run_id, e.action_name, e.idempotency_key,
        e.event_type, e.timestamp_utc, e.actor, e.summary, e.details_json, e.key_id,
        e.previous_event_hash, e.event_hash, e.signature
 FROM events e
@@ -1024,7 +951,7 @@ LIMIT ?`, afterID, limit)
 			var se StoredEvent
 			var detailsJSON string
 			if err := rows.Scan(
-				&se.ID, &se.RunState,
+				&se.ID, &se.RunState, &se.TenantID,
 				&se.Event.Seq, &se.Event.SchemaVersion, &se.Event.RunID, &se.Event.ActionName, &se.Event.IdempotencyKey,
 				&se.Event.EventType, &se.Event.TimestampUTC, &se.Event.Actor, &se.Event.Summary, &detailsJSON, &se.Event.KeyID,
 				&se.Event.PreviousEventHash, &se.Event.EventHash, &se.Event.Signature,
@@ -1055,18 +982,16 @@ type HealthReport struct {
 func (s *Store) CheckHealth(ctx context.Context) (*HealthReport, error) {
 	rep := &HealthReport{}
 	err := retryBusy(ctx, func() error {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		if err := s.db.QueryRowContext(ctx, `PRAGMA journal_mode;`).Scan(&rep.JournalMode); err != nil {
+		if err := s.rdb.QueryRowContext(ctx, `PRAGMA journal_mode;`).Scan(&rep.JournalMode); err != nil {
 			return err
 		}
-		if err := s.db.QueryRowContext(ctx, `PRAGMA quick_check;`).Scan(&rep.QuickCheck); err != nil {
+		if err := s.rdb.QueryRowContext(ctx, `PRAGMA quick_check;`).Scan(&rep.QuickCheck); err != nil {
 			return err
 		}
-		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM runs;`).Scan(&rep.RunCount); err != nil {
+		if err := s.rdb.QueryRowContext(ctx, `SELECT COUNT(*) FROM runs;`).Scan(&rep.RunCount); err != nil {
 			return err
 		}
-		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM events;`).Scan(&rep.EventCount); err != nil {
+		if err := s.rdb.QueryRowContext(ctx, `SELECT COUNT(*) FROM events;`).Scan(&rep.EventCount); err != nil {
 			return err
 		}
 		return nil
@@ -1078,9 +1003,7 @@ func (s *Store) CheckHealth(ctx context.Context) (*HealthReport, error) {
 func (s *Store) ListEvents(ctx context.Context, runID string) ([]proof.Event, error) {
 	var events []proof.Event
 	err := retryBusy(ctx, func() error {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		rows, err := s.db.QueryContext(ctx, `
+		rows, err := s.rdb.QueryContext(ctx, `
 SELECT seq, schema_version, run_id, action_name, idempotency_key, event_type,
        timestamp_utc, actor, summary, details_json, key_id,
        previous_event_hash, event_hash, signature

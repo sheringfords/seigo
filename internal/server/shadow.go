@@ -105,8 +105,6 @@ func (s *Server) shadowWorker(id string) (uint64, string, error) {
 		return 0, "", errors.New("worker " + id + " is not enrolled (seigo verifier enroll)")
 	case e.Revoked:
 		return 0, "", errors.New("the enrollment of worker " + id + " is revoked")
-	case e.AuthorityIncarnation < s.identity.AuthorityIncarnation:
-		return 0, "", errors.New("worker " + id + " was enrolled by an earlier incarnation of this server; enroll it again")
 	}
 	return e.Incarnation, e.JKT, nil
 }

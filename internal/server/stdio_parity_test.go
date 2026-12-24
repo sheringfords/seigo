@@ -36,8 +36,8 @@ type afterClaim struct {
 	fn func()
 }
 
-func (a *afterClaim) ClaimDispatchLease(ctx context.Context, runID, from, owner, exp, at string) (int64, bool, error) {
-	gen, ok, err := a.Backend.ClaimDispatchLease(ctx, runID, from, owner, exp, at)
+func (a *afterClaim) ClaimDispatchLease(ctx context.Context, runID, from, owner, exp, at string, limits ...store.CircuitLimit) (int64, bool, error) {
+	gen, ok, err := a.Backend.ClaimDispatchLease(ctx, runID, from, owner, exp, at, limits...)
 	if fn := a.fn; fn != nil {
 		a.fn = nil
 		fn()

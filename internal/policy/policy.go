@@ -134,6 +134,28 @@ func decodeStamps(raw []byte) ([]int64, error) {
 	return out, nil
 }
 
+// CircuitLimits returns the circuit breaker limits of pols for a run of
+// actionName. EvaluateAt only looks whether the breaker is open. The claim
+// that dispatches the run (store.Backend.ClaimDispatchLease) enforces these
+// limits together with every other claim, so that calls that arrive together
+// cannot overshoot them.
+func CircuitLimits(actionName string, pols ...*config.PolicyConfig) []store.CircuitLimit {
+	var out []store.CircuitLimit
+	for _, pol := range pols {
+		if pol != nil && pol.MaxOpenUncertain > 0 {
+			out = append(out, store.CircuitLimit{Scope: circuitScope(actionName, pol), Max: pol.MaxOpenUncertain})
+		}
+	}
+	return out
+}
+
+func circuitScope(actionName string, pol *config.PolicyConfig) string {
+	if pol.GlobalCircuit {
+		return ""
+	}
+	return actionName
+}
+
 // EvaluateAt evaluates pol at the caller's time now.
 func EvaluateAt(
 	ctx context.Context,
@@ -153,11 +175,7 @@ func EvaluateAt(
 
 	// 1. Circuit breaker: halt if too many runs are stuck UNCERTAIN.
 	if pol.MaxOpenUncertain > 0 && be != nil {
-		scopeAction := ""
-		if !pol.GlobalCircuit {
-			scopeAction = actionName
-		}
-		openUnc, err := be.CountOpenUncertain(ctx, scopeAction)
+		openUnc, err := be.CountOpenUncertain(ctx, circuitScope(actionName, pol))
 		if err != nil {
 			// Fail closed if store cannot be queried.
 			return Result{Decision: DecisionCircuitOpen, Reason: fmt.Sprintf("circuit check failed: %v", err)},

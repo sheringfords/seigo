@@ -27,7 +27,11 @@ func keyPrincipal(p authPrincipal) string {
 // wins, so a pre-upgrade UNCERTAIN run is reconciled rather than blindly
 // replayed under a new key. A lookup error other than not-found fails
 // closed.
-func (s *Server) resolveDerivedKey(ctx context.Context, tenantID, canonical, legacy string) (string, error) {
+//
+// The canonical key contains the principal; the legacy key does not. A legacy
+// run of another principal is therefore not this caller's run: it is passed
+// over, and not allowed to block the caller's own effect.
+func (s *Server) resolveDerivedKey(ctx context.Context, tenantID string, p authPrincipal, canonical, legacy string) (string, error) {
 	scopedCanon := scopedIdempotencyKey(tenantID, canonical)
 	if _, err := s.store.GetRunByIdempotencyKey(ctx, scopedCanon); err == nil {
 		return scopedCanon, nil
@@ -36,8 +40,12 @@ func (s *Server) resolveDerivedKey(ctx context.Context, tenantID, canonical, leg
 	}
 	if legacy != "" && legacy != canonical {
 		scopedLegacy := scopedIdempotencyKey(tenantID, legacy)
-		if _, err := s.store.GetRunByIdempotencyKey(ctx, scopedLegacy); err == nil {
-			return scopedLegacy, nil
+		if run, err := s.store.GetRunByIdempotencyKey(ctx, scopedLegacy); err == nil {
+			// A run that was admitted without authentication may be this caller's:
+			// find it, so that it is not sent a second time.
+			if sub := run.Inputs["_seigo_submitter"]; !p.Enforced || sub == "" || sub == protocol.UnauthenticatedPrincipal || sub == p.Principal {
+				return scopedLegacy, nil
+			}
 		} else if !errors.Is(err, store.ErrNotFound) {
 			return "", err
 		}

@@ -72,11 +72,6 @@ CREATE TABLE IF NOT EXISTS events (
 
 CREATE INDEX IF NOT EXISTS idx_events_run_seq ON events(run_id, seq ASC);
 
-CREATE TABLE IF NOT EXISTS schema_migrations (
-	version INTEGER PRIMARY KEY,
-	applied_at TEXT NOT NULL
-);
-
 CREATE TABLE IF NOT EXISTS kv_state (
 	namespace TEXT NOT NULL,
 	key TEXT NOT NULL,
@@ -101,40 +96,9 @@ func OpenPostgres(ctx context.Context, dsn string) (*PostgresStore, error) {
 		pool.Close()
 		return nil, fmt.Errorf("ping postgres: %w", err)
 	}
-	if _, err := pool.Exec(ctx, PostgresSchemaSQL()); err != nil {
+	if err := migratePostgres(ctx, pool, postgresMigrations()); err != nil {
 		pool.Close()
 		return nil, fmt.Errorf("init postgres schema: %w", err)
-	}
-	// Idempotent migrations for upgrading legacy PostgreSQL tables missing v0.3/v0.6 columns.
-	pgMigrations := []struct {
-		version int
-		stmts   []string
-	}{
-		{version: 2, stmts: []string{`ALTER TABLE runs ADD COLUMN IF NOT EXISTS retry_count INTEGER NOT NULL DEFAULT 0`}},
-		{version: 3, stmts: []string{
-			`ALTER TABLE runs ADD COLUMN IF NOT EXISTS dispatch_owner TEXT NOT NULL DEFAULT ''`,
-			`ALTER TABLE runs ADD COLUMN IF NOT EXISTS dispatch_generation BIGINT NOT NULL DEFAULT 0`,
-			`ALTER TABLE runs ADD COLUMN IF NOT EXISTS lease_expires_at TEXT NOT NULL DEFAULT ''`,
-		}},
-		{version: 4, stmts: []string{`SELECT 1`}},
-		{version: 5, stmts: RelationalMigrationsSQL()},
-		{version: 6, stmts: Stage2PostgresMigrationsSQL()},
-		{version: 7, stmts: []string{`ALTER TABLE memory_entries ADD COLUMN IF NOT EXISTS meta_json TEXT NOT NULL DEFAULT ''`}},
-		{version: 8, stmts: V8PostgresMigrationsSQL()},
-		{version: 9, stmts: V9PostgresMigrationsSQL()},
-		{version: 10, stmts: V10MigrationsSQL()},
-	}
-	for _, m := range pgMigrations {
-		for _, stmt := range m.stmts {
-			if _, err := pool.Exec(ctx, stmt); err != nil {
-				pool.Close()
-				return nil, fmt.Errorf("postgres migration v%d: %w", m.version, err)
-			}
-		}
-		if _, err := pool.Exec(ctx, `INSERT INTO schema_migrations(version, applied_at) VALUES ($1, $2) ON CONFLICT DO NOTHING`, m.version, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
-			pool.Close()
-			return nil, fmt.Errorf("postgres record migration v%d: %w", m.version, err)
-		}
 	}
 	return &PostgresStore{pool: pool}, nil
 }
@@ -279,12 +243,21 @@ WHERE id = $5 AND state = $6`,
 	return tag.RowsAffected() == 1, nil
 }
 
-func (p *PostgresStore) ClaimDispatchLease(ctx context.Context, runID, fromState, ownerID, leaseExpiresAt, updatedAt string) (int64, bool, error) {
+func (p *PostgresStore) ClaimDispatchLease(ctx context.Context, runID, fromState, ownerID, leaseExpiresAt, updatedAt string, limits ...CircuitLimit) (int64, bool, error) {
 	if err := ValidateRunTransition(fromState, StateDispatched); err != nil {
 		return 0, false, err
 	}
+	if len(limits) > 0 {
+		return p.claimWithin(ctx, runID, fromState, ownerID, leaseExpiresAt, updatedAt, limits)
+	}
+	return pgClaimDispatch(ctx, p.pool, runID, fromState, ownerID, leaseExpiresAt, updatedAt)
+}
+
+func pgClaimDispatch(ctx context.Context, q interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}, runID, fromState, ownerID, leaseExpiresAt, updatedAt string) (int64, bool, error) {
 	var gen int64
-	err := p.pool.QueryRow(ctx, `
+	err := q.QueryRow(ctx, `
 UPDATE runs
 SET state = 'DISPATCHED',
     dispatch_owner = $1,
@@ -533,10 +506,14 @@ func (p *PostgresStore) GetRunByIdempotencyKey(ctx context.Context, key string) 
 }
 
 func (p *PostgresStore) ListRuns(ctx context.Context, limit int) ([]RunRecord, error) {
+	return p.listRuns(ctx, "", nil, limit)
+}
+
+func (p *PostgresStore) listRuns(ctx context.Context, where string, args []any, limit int) ([]RunRecord, error) {
 	if limit <= 0 {
 		limit = 50
 	}
-	rows, err := p.pool.Query(ctx, pgSelectRunSQL+` ORDER BY created_at DESC LIMIT $1`, limit)
+	rows, err := p.pool.Query(ctx, fmt.Sprintf("%s%s ORDER BY created_at DESC LIMIT $%d", pgSelectRunSQL, where, len(args)+1), append(args, limit)...)
 	if err != nil {
 		return nil, err
 	}
@@ -798,7 +775,7 @@ func (p *PostgresStore) ListEventsSince(ctx context.Context, afterID int64, limi
 		limit = 200
 	}
 	rows, err := p.pool.Query(ctx, `
-SELECT e.id, r.state, e.seq, e.schema_version, e.run_id, e.action_name, e.idempotency_key,
+SELECT e.id, r.state, r.tenant_id, e.seq, e.schema_version, e.run_id, e.action_name, e.idempotency_key,
        e.event_type, e.timestamp_utc, e.actor, e.summary, e.details_json, e.key_id,
        e.previous_event_hash, e.event_hash, e.signature
 FROM events e
@@ -816,7 +793,7 @@ LIMIT $2`, afterID, limit)
 		var se StoredEvent
 		var detailsJSON string
 		if err := rows.Scan(
-			&se.ID, &se.RunState,
+			&se.ID, &se.RunState, &se.TenantID,
 			&se.Event.Seq, &se.Event.SchemaVersion, &se.Event.RunID, &se.Event.ActionName, &se.Event.IdempotencyKey,
 			&se.Event.EventType, &se.Event.TimestampUTC, &se.Event.Actor, &se.Event.Summary, &detailsJSON, &se.Event.KeyID,
 			&se.Event.PreviousEventHash, &se.Event.EventHash, &se.Event.Signature,

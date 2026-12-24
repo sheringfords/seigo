@@ -37,18 +37,24 @@ func loopbackUp() error {
 }
 
 // becomeUnprivileged replaces this process by command. Ambient capabilities
-// are all that a user other than root would keep over execve.
-func becomeUnprivileged(command []string) error {
+// are all that a user other than root would keep over execve. files, unless
+// nil, are all that command can open.
+func becomeUnprivileged(command []string, files *sandboxFiles) error {
 	path, err := exec.LookPath(command[0])
 	if err != nil {
 		return err
 	}
-	runtime.LockOSThread() // both settings belong to the thread that calls Exec
+	runtime.LockOSThread() // these settings belong to the thread that calls Exec
 	if _, _, e := syscall.RawSyscall6(syscall.SYS_PRCTL, prCapAmbient, ambientClearAll, 0, 0, 0, 0); e != 0 {
 		return e
 	}
 	if _, _, e := syscall.RawSyscall6(syscall.SYS_PRCTL, prSetNoNewPrivs, 1, 0, 0, 0, 0); e != 0 {
 		return e
+	}
+	if files != nil {
+		if err := confineFiles(files.write, append(files.read, systemFiles...), systemDevices); err != nil {
+			return err
+		}
 	}
 	return syscall.Exec(path, command, os.Environ())
 }

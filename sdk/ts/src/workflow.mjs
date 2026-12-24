@@ -6,8 +6,9 @@ import { createHash } from "node:crypto";
 const DIRECTIVES = { done: "complete", failed: "fail", refused: "fail", awaiting_approval: "wait", uncertain: "wait" };
 const SETTLED_CONFLICTS = new Set(["stale_epoch_replay", "epoch_abandoned", "business_intent_replanned",
   "stored_request_corrupt", "semantic_snapshot_drift", "idempotency_conflict"]);
-// Seigo has another run for this step or intent. Its effect may have happened.
-const DIVERGED = new Set(["idempotency_conflict", "idempotency_key_forbidden", "business_intent_replanned", "stored_request_corrupt"]);
+// Refusals that Seigo gives after it looked for a run under the step's key. Any
+// other says nothing about earlier attempts, whose effect may have happened.
+const ABSENT = new Set(["policy_denied"]);
 
 /** The idempotency key of a step. Never put an attempt number in a part. */
 export function stepKey({ engine, namespace, workflowId, stepId }) {
@@ -39,10 +40,10 @@ export function classify(status, state, body) {
 }
 
 /** What the engine does next. An uncertain effect waits, and so does a refusal
- * because of an earlier run: neither fails the step, because an engine that
- * compensates would undo or repeat what happened. */
+ * that says nothing about earlier attempts: neither fails the step, because an
+ * engine that compensates would undo or repeat what happened. */
 export const directive = (outcome, code = "") =>
-  outcome === "refused" && DIVERGED.has(code) ? "wait" : DIRECTIVES[outcome] ?? "retry";
+  outcome === "refused" && !ABSENT.has(code) ? "wait" : DIRECTIVES[outcome] ?? "retry";
 
 /** Send one step's effect: an MCP tool ({target, tool, arguments}) or a request
  * ({target, method, path, body}). Call it again with the same step until the

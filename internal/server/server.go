@@ -434,18 +434,28 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
+// listRunsLimit is how many runs GET /v1/runs returns at most.
+const listRunsLimit = 100
+
 func (s *Server) handleListRuns(w http.ResponseWriter, r *http.Request) {
 	principal, ok := s.requireRole(w, r, RoleOperator)
 	if !ok {
 		return
 	}
-	runs, err := s.store.ListRuns(r.Context(), 100)
+	// Tenant-scoped: only runs of the operator's bound tenant, unless it is
+	// a global operator. The database applies the tenant before the limit, so
+	// another tenant's runs cannot take this one's places.
+	var runs []store.RunRecord
+	var err error
+	if !principal.Enforced || s.isGlobalOperator(principal) {
+		runs, err = s.store.ListRuns(r.Context(), listRunsLimit)
+	} else {
+		runs, err = s.store.ListTenantRuns(r.Context(), s.boundTenant(principal), listRunsLimit)
+	}
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
 	}
-	// Tenant-scoped: only runs of the operator's bound tenant, unless it is
-	// a global operator.
 	redacted := make([]store.RunRecord, 0, len(runs))
 	for _, run := range runs {
 		if s.canAccessRun(principal, run) {
@@ -535,7 +545,7 @@ func (s *Server) handleApproveRun(w http.ResponseWriter, r *http.Request) {
 // approveRun approves one AWAITING_APPROVAL run. token is an optional
 // signed approval token (see approval_token.go); without one a token is
 // minted for actor and consumed here, so every approval is bound to
-// (run, input hash, authority incarnation, approver) and used once.
+// (run, input hash, approver) and used once.
 func (s *Server) approveRun(w http.ResponseWriter, r *http.Request, id string, principal authPrincipal, actor, token string) {
 	// Visibility first: engine.GetRun recovers a stale run (a state change),
 	// which a caller of another tenant must not be able to trigger.
@@ -867,16 +877,10 @@ func (s *Server) handleEventsSSE(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Tenant-scoped stream: events of runs the operator may not access are
-	// skipped (visibility is cached per run for the life of the stream).
-	visible := map[string]bool{}
-	canSee := func(runID string) bool {
-		if v, ok := visible[runID]; ok {
-			return v
-		}
-		run, err := s.store.GetRunByID(r.Context(), runID)
-		v := err == nil && s.canAccessRun(principal, *run)
-		visible[runID] = v
-		return v
+	// skipped. Each event names its run's tenant, so a stream keeps no state
+	// about the runs it has seen.
+	canSee := func(se store.StoredEvent) bool {
+		return s.canAccessRun(principal, store.RunRecord{TenantID: se.TenantID})
 	}
 	flusher, ok := w.(http.Flusher)
 	if !ok {
@@ -894,23 +898,33 @@ func (s *Server) handleEventsSSE(w http.ResponseWriter, r *http.Request) {
 	_, _ = fmt.Fprintf(w, ": connected\n\n")
 	flusher.Flush()
 
-	ticker := time.NewTicker(300 * time.Millisecond)
+	const sseBatch, ssePoll = 100, 300 * time.Millisecond
+	ticker := time.NewTicker(ssePoll)
 	defer ticker.Stop()
+	behind := false
 	for {
 		select {
 		case <-r.Context().Done():
 			return
 		case <-ticker.C:
-			events, err := s.store.ListEventsSince(r.Context(), cursor, 100)
+			events, err := s.store.ListEventsSince(r.Context(), cursor, sseBatch)
 			if err != nil {
 				errPayload, _ := json.Marshal(map[string]any{"error": err.Error(), "cursor": cursor})
 				_, _ = fmt.Fprintf(w, "event: error\ndata: %s\n\n", errPayload)
 				flusher.Flush()
 				return
 			}
+			// A full batch may have more behind it: read on without waiting.
+			if len(events) == sseBatch {
+				ticker.Reset(time.Millisecond)
+				behind = true
+			} else if behind {
+				ticker.Reset(ssePoll)
+				behind = false
+			}
 			for _, se := range events {
 				cursor = se.ID
-				if !canSee(se.Event.RunID) {
+				if !canSee(se) {
 					continue
 				}
 				se.Event.ActionName = proof.RedactTextSecrets(se.Event.ActionName)
@@ -1111,7 +1125,7 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 	tenantID := s.tenantFromRequest(r)
 	scopedKey := scopedIdempotencyKey(tenantID, opKey)
 	if derived {
-		if scopedKey, err = s.resolveDerivedKey(r.Context(), tenantID, opKey, legacyKey); err != nil {
+		if scopedKey, err = s.resolveDerivedKey(r.Context(), tenantID, principal, opKey, legacyKey); err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "idempotency key lookup failed"})
 			return
 		}
@@ -1296,9 +1310,12 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 
 	leaseTTL := targetTimeout(target) + 30*time.Second
 	leaseExp := s.now().Add(leaseTTL).Format(time.RFC3339Nano)
-	gen, claimed, err := s.store.ClaimDispatchLease(r.Context(), run.ID, engine.StatePending, s.ownerID, leaseExp, s.nowUTC())
+	gen, claimed, err := s.store.ClaimDispatchLease(r.Context(), run.ID, engine.StatePending, s.ownerID, leaseExp, s.nowUTC(), policy.CircuitLimits(policyScope, s.cfg.CircuitBreaker, target.Policy)...)
 	if err != nil {
 		_ = s.finalizeFencing(gc, false, true)
+		if s.refuseCircuitFull(w, r.Context(), run, gc, err) {
+			return
+		}
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": fmt.Sprintf("claim dispatch lease: %v", err)})
 		return
 	}
@@ -1313,6 +1330,29 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 	run.DispatchGeneration = gen
 	run.LeaseExpiresAt = leaseExp
 	s.dispatchRESTClaimed(w, r.Context(), run, target, r.Method, upstreamURL, r.Header.Get("Content-Type"), bodyBytes, false, gc)
+}
+
+// refuseCircuitFull answers a claim that found the circuit breaker's limit
+// taken by calls in flight. Nothing was sent and the calls ahead may settle, so
+// the same key may try again, and the lease gets its call back.
+func (s *Server) refuseCircuitFull(w http.ResponseWriter, ctx context.Context, run store.RunRecord, gc *guardContext, err error) bool {
+	if !errors.Is(err, store.ErrCircuitFull) {
+		return false
+	}
+	if gc != nil && gc.refundLease != nil {
+		if rErr := gc.refundLease(); rErr != nil {
+			err = fmt.Errorf("%w; the lease stays charged for this call: %v", err, rErr)
+		}
+	}
+	if run.State == engine.StatePending {
+		if _, tErr := s.store.TransitionRunState(context.WithoutCancel(ctx), run.ID, engine.StatePending, engine.StateRetryableConflict, err.Error(), s.nowUTC()); tErr != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": fmt.Sprintf("persist circuit refusal: %v", tErr)})
+			return true
+		}
+	}
+	w.Header().Set("Retry-After", "1")
+	writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "circuit_breaker_open", "detail": err.Error(), "run_id": run.ID})
+	return true
 }
 
 func (s *Server) handleExistingRESTRun(
@@ -1558,17 +1598,20 @@ func (s *Server) handleExistingRESTRun(
 			})
 			return
 		}
-		tok, gErr := s.guards.CheckExecutionAndAcquire(restoredReq, gp, retryParams)
+		tok, refund, gErr := s.guards.CheckExecutionWithRefund(restoredReq, gp, retryParams)
 		if gErr != nil {
 			writeGuardError(w, gErr)
 			return
 		}
-		retryGC := &guardContext{req: restoredReq, fencingTok: tok}
+		retryGC := &guardContext{req: restoredReq, fencingTok: tok, refundLease: refund}
 		leaseTTL := targetTimeout(target) + 30*time.Second
 		leaseExp := s.now().Add(leaseTTL).Format(time.RFC3339Nano)
-		gen, claimed, err := s.store.ClaimDispatchLease(r.Context(), existing.ID, engine.StateRetryableConflict, s.ownerID, leaseExp, s.nowUTC())
+		gen, claimed, err := s.store.ClaimDispatchLease(r.Context(), existing.ID, engine.StateRetryableConflict, s.ownerID, leaseExp, s.nowUTC(), policy.CircuitLimits(policyScope, s.cfg.CircuitBreaker, target.Policy)...)
 		if err != nil {
 			_ = s.finalizeFencing(retryGC, false, true)
+			if s.refuseCircuitFull(w, r.Context(), existing, retryGC, err) {
+				return
+			}
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": fmt.Sprintf("claim retryable lease: %v", err)})
 			return
 		}
@@ -2390,7 +2433,7 @@ func (s *Server) handleHTTPMCPProxy(w http.ResponseWriter, r *http.Request) {
 	tenantID := s.tenantFromRequest(r)
 	scopedKey := scopedIdempotencyKey(tenantID, opKey)
 	if derived {
-		if scopedKey, err = s.resolveDerivedKey(r.Context(), tenantID, opKey, legacyKey); err != nil {
+		if scopedKey, err = s.resolveDerivedKey(r.Context(), tenantID, principal, opKey, legacyKey); err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "idempotency key lookup failed"})
 			return
 		}
@@ -2523,9 +2566,12 @@ func (s *Server) handleHTTPMCPProxy(w http.ResponseWriter, r *http.Request) {
 	}
 
 	leaseExp := s.now().Add(targetTimeout(target) + 30*time.Second).Format(time.RFC3339Nano)
-	gen, claimed, err := s.store.ClaimDispatchLease(r.Context(), run.ID, engine.StatePending, s.ownerID, leaseExp, s.nowUTC())
+	gen, claimed, err := s.store.ClaimDispatchLease(r.Context(), run.ID, engine.StatePending, s.ownerID, leaseExp, s.nowUTC(), policy.CircuitLimits(policyScope, s.cfg.CircuitBreaker, target.Policy)...)
 	if err != nil {
 		_ = s.finalizeFencing(gc, false, true)
+		if s.refuseCircuitFull(w, r.Context(), run, gc, err) {
+			return
+		}
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": fmt.Sprintf("claim dispatch lease: %v", err)})
 		return
 	}

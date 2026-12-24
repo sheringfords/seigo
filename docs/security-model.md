@@ -75,7 +75,7 @@ of them out of the store is a security bug.**
 | Bits left for child scopes | a counter runs out | `ifc.ScopeManager.Fork` charges in the write that registers the scope |
 | One saga step per run | uniqueness | `tx.Coordinator.bindRun` (`UpdateKV`) |
 | Rate limit | a counter runs out | `policy.EvaluateAt` (`UpdateKV`) |
-| Circuit breaker on `UNCERTAIN` runs | a count goes up and down | **Read only.** `policy.EvaluateAt` counts and does not reserve, so calls that arrive together can all pass just below the limit. |
+| Circuit breaker on `UNCERTAIN` runs | a count goes up and down | `ClaimDispatchLease` counts in the write that starts the call, and calls in flight count too. `policy.EvaluateAt` only counts, to refuse early. |
 | One promotion per session | uniqueness | `shadow.Manager.claim`, and again where it lands: a marker in the database, compare-and-swap of the branch, idempotency keys |
 | Verifier is the enrolled incarnation | it is replaced or revoked | `checkWorker`, at order, answer and promotion |
 | Verifier has one history | a copy of it answers | `followChain` keeps the last link; `checkFork` at order and promotion |
@@ -92,7 +92,7 @@ effect passes through Seigo, where the budget is.
   sessions say nothing about which came first, so writes of different sessions
   to one resource are not put into causal order.
 - A store restored from an old backup forgets revocations, spent budgets and used
-  tokens. Treat a restore as an incident: replace the signing key and issue
-  leases again.
+  tokens, and effects that came after it. Treat a restore as an incident:
+  [Operations](operations.md) has the steps.
 - Copies of `seigo serve` itself, each on its own copy of the store, are not
   detected. Replicas must share one PostgreSQL.

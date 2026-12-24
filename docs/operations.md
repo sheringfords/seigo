@@ -1,0 +1,124 @@
+# Operations
+
+Two runbooks: [backup and restore](#backup-and-restore), and
+[changing the signing key](#change-the-signing-key). `cmd/seigo` runs both as
+tests with the real program (`TestBackupAndRestore`, `TestKeyChange`), and
+`internal/store` restores a real `pg_dump` (`TestPostgresBackupAndRestore`).
+
+## What there is to keep
+
+| What | Where | Without it |
+| :--- | :--- | :--- |
+| Signing key | `<state>/signing.key`, secret | Nothing new can be signed under that key, and tokens, leases and grants made with it end |
+| Public key | `<state>/signing.pub` | Nobody can verify the old records. Keep a copy elsewhere, with every earlier one |
+| Runs, approvals, budgets, revocations | `<state>/seigo.db`, or PostgreSQL | **Seigo forgets which effects happened, and would send them again** |
+| Rules | `seigo.yaml` | Seigo has no targets |
+| A verifier's key and chain | `worker.key`, `worker.key.chain` on the verifier | Enroll it again. Do not restore them: see [remote workers](remote-worker-profile.md) |
+
+`<state>` is what `seigo init` printed, or `--state`.
+
+## Backup and restore
+
+### Back up
+
+With SQLite, while the server runs. Do not copy `seigo.db` alone: recent runs
+are in `seigo.db-wal`.
+
+```bash
+umask 077; mkdir -p backup
+sqlite3 .seigo/seigo.db "VACUUM INTO 'backup/seigo.db'"
+cp .seigo/signing.key .seigo/signing.pub seigo.yaml backup/
+```
+
+Without the `sqlite3` program, stop the server first, and copy the whole state
+directory. With PostgreSQL:
+
+```bash
+umask 077; mkdir -p backup
+pg_dump --format=custom --file=backup/seigo.dump "$SEIGO_DSN"
+cp .seigo/signing.key .seigo/signing.pub seigo.yaml backup/
+```
+
+The backup holds the signing key and what agents sent. Encrypt it, and keep it
+where no agent can read it.
+
+### Restore
+
+**A backup does not know what happened after it.** An effect from that time has
+no run in it, so if an agent repeats the call, Seigo sends it again. Revocations,
+spent budgets, quarantines and used tokens from that time are gone too. A backup
+is a last resort; a PostgreSQL replica loses less.
+
+1. Stop every `seigo serve`, and keep the damaged state for the investigation.
+2. Put the files back into an empty state directory, for the server's user only:
+
+   ```bash
+   mv .seigo damaged; umask 077; mkdir .seigo
+   cp backup/seigo.db backup/signing.key backup/signing.pub .seigo/
+   # or: createdb seigo && pg_restore --exit-on-error --no-owner --dbname="$NEW_DSN" backup/seigo.dump
+   ```
+
+3. Start the server with **new agent tokens**, so that no agent can repeat a call
+   yet. Check the record: `seigo list`, and `seigo proof <run> --format json >
+   p.json && seigo verify p.json --key backup/signing.pub`.
+4. Compare the targets with the last runs. For each effect that a target has and
+   Seigo does not, make sure that no agent will ask for it again.
+5. Repeat the revocations and quarantines, then hand out the agents' tokens.
+6. If the damage was an intrusion, change the signing key as well.
+
+Runs that were open in the backup are `UNCERTAIN` or wait for approval after the
+restore. Resolve them as usual, with `seigo reconcile`.
+
+## Change the signing key
+
+Do this on a schedule, when somebody leaves who could read the key, or at once
+after an intrusion. There is no overlap in which two keys sign.
+
+**What ends with the old key:** leases, approval tokens that were not used yet,
+shadow verdicts that were not promoted yet, and IFC budget grants, so principals
+fall back to the default budget with what they have spent still counted. Memory
+entries that rest on old runs are no longer accepted as verified. Runs, their keys and
+the results of past calls stay: a repeated call is still answered from the
+record.
+
+1. Let open work finish. `seigo list` should show nothing `DISPATCHED` or
+   `AWAITING_APPROVAL`, and shadow sessions should be promoted or discarded.
+2. Save what others may ask you to prove, because the server signs receipts only
+   for runs whose events have its current key:
+
+   ```bash
+   curl -sS -H "Authorization: Bearer $SEIGO_OPERATOR_TOKEN" \
+     http://127.0.0.1:7700/v1/runs/<run>/receipt > <run>.receipt.json
+   ```
+
+3. Make a [backup](#back-up). Stop every server.
+4. Move the old key away. The next start makes a new one:
+
+   ```bash
+   mv .seigo/signing.pub signing-until-$(date +%Y-%m-%d).pub
+   mv .seigo/signing.key retired-signing.key      # destroy it once the backup is checked
+   ```
+
+   Several servers on one PostgreSQL need the same key: start one, and copy its
+   `signing.key` and `signing.pub` to the others before they start.
+5. Start the server, and give the new `signing.pub` to everyone who verifies:
+   verifiers (`--authority-key`, then restart them), and scripts that use
+   `--trusted-key` or `--key`.
+6. Issue leases and budget grants again.
+
+Old records verify with the old public key, for good:
+
+```bash
+seigo receipt verify old.receipt.json --trusted-key signing-until-2026-12-24.pub
+```
+
+A bundle that the server exports now names the new key, also for an old run. Give
+both keys. This also covers a run that was open during the change:
+
+```bash
+seigo proof <run> --format json > p.json
+seigo verify p.json --key .seigo/signing.pub --key signing-until-2026-12-24.pub
+```
+
+If the old key was **stolen**, its signatures prove nothing about the time after
+the theft. Trust only records that you saved elsewhere before.

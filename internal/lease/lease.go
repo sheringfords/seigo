@@ -80,7 +80,6 @@ type Manager struct {
 	identity                *proof.Identity
 	reg                     *leaseRegistry
 	now                     func() time.Time
-	MinAuthorityIncarnation uint64
 }
 
 // NewManager creates an in-memory lease Manager backed by Seigo's Ed25519 signing identity.
@@ -490,32 +489,37 @@ func (m *Manager) AuthorizeAndConsume(l *Lease, action, resourceKey string, amou
 // amount, workload binding, and all caveats, then transactionally checks and
 // charges the ENTIRE ancestor chain up to the root lease.
 func (m *Manager) AuthorizeAndConsumeWithContext(l *Lease, actx AuthContext) error {
+	_, err := m.Charge(l, actx)
+	return err
+}
+
+// Charge does what AuthorizeAndConsumeWithContext does. refund gives the call
+// back to exactly the leases that were charged; call it at most once, and only
+// when nothing was dispatched for this charge.
+func (m *Manager) Charge(l *Lease, actx AuthContext) (refund func() error, err error) {
 	if l == nil {
-		return ErrLeaseInvalid
+		return nil, ErrLeaseInvalid
 	}
 	if err := m.VerifySignature(*l); err != nil {
-		return err
-	}
-	if m.MinAuthorityIncarnation > 0 && l.AuthorityIncarnation < m.MinAuthorityIncarnation {
-		return ErrStaleAuthorityIncarnation
+		return nil, err
 	}
 	if actx.Now.IsZero() {
 		actx.Now = m.now()
 	}
 	if err := checkLeaseClaims(*l, actx); err != nil {
-		return err
+		return nil, err
 	}
 	now := actx.Now
 
 	if m.rel != nil {
 		ctx := context.Background()
 		if err := m.ensureLegacyMigrated(ctx); err != nil {
-			return err
+			return nil, err
 		}
 		nowUTC := now.UTC().Format(time.RFC3339Nano)
 		// Ensure the leaf lease row exists (handles externally signed leases).
 		if _, exists, err := m.rel.GetLease(ctx, l.ID); err != nil {
-			return err
+			return nil, err
 		} else if !exists {
 			raw, _ := json.Marshal(*l)
 			_ = m.rel.InsertLease(ctx, store.LeaseRow{
@@ -535,15 +539,15 @@ func (m *Manager) AuthorizeAndConsumeWithContext(l *Lease, actx AuthContext) err
 		currID := l.ParentLeaseID
 		for currID != "" {
 			if seen[currID] {
-				return fmt.Errorf("%w: cycle at lease %q", ErrDelegationDepth, currID)
+				return nil, fmt.Errorf("%w: cycle at lease %q", ErrDelegationDepth, currID)
 			}
 			if len(persistedAncestors)+1 >= maxDelegationDepth {
-				return fmt.Errorf("%w: depth exceeded at %q", ErrDelegationDepth, currID)
+				return nil, fmt.Errorf("%w: depth exceeded at %q", ErrDelegationDepth, currID)
 			}
 			seen[currID] = true
 			row, exists, err := m.rel.GetLease(ctx, currID)
 			if err != nil {
-				return err
+				return nil, err
 			}
 			if !exists {
 				break
@@ -556,29 +560,35 @@ func (m *Manager) AuthorizeAndConsumeWithContext(l *Lease, actx AuthContext) err
 			if !seen[ancID] {
 				row, exists, err := m.rel.GetLease(ctx, ancID)
 				if err != nil {
-					return err
+					return nil, err
 				}
 				if exists && row.Revoked {
-					return ErrLeaseRevoked
+					return nil, ErrLeaseRevoked
 				}
 			}
 		}
 		err := m.rel.ConsumeLeaseCall(ctx, l.ID, persistedAncestors, nowUTC)
 		switch {
 		case errors.Is(err, store.ErrLeaseRevoked):
-			return ErrLeaseRevoked
+			return nil, ErrLeaseRevoked
 		case errors.Is(err, store.ErrLeaseExpired):
-			return ErrLeaseExpired
+			return nil, ErrLeaseExpired
 		case errors.Is(err, store.ErrLeaseExhausted):
-			return fmt.Errorf("%w: lease %s exhausted", ErrLeaseConsumed, l.ID)
+			return nil, fmt.Errorf("%w: lease %s exhausted", ErrLeaseConsumed, l.ID)
 		case errors.Is(err, store.ErrLeaseNotFound):
-			return ErrLeaseInvalid
-		default:
-			return err
+			return nil, ErrLeaseInvalid
+		case err != nil:
+			return nil, err
 		}
+		charged := append(persistedAncestors, l.ID)
+		return func() error {
+			return m.rel.RefundLeaseCall(ctx, charged, m.now().UTC().Format(time.RFC3339Nano))
+		}, nil
 	}
 
-	return m.withRegistry(func(reg *leaseRegistry) error {
+	var charged []string
+	err = m.withRegistry(func(reg *leaseRegistry) error {
+		charged = nil // this function can run again
 		if _, ok := reg.Records[l.ID]; !ok {
 			reg.Records[l.ID] = &leaseRecord{Lease: *l}
 		}
@@ -609,9 +619,23 @@ func (m *Manager) AuthorizeAndConsumeWithContext(l *Lease, actx AuthContext) err
 		// Atomically charge every lease in the ancestor chain up to the root!
 		for _, rec := range chain {
 			rec.Used++
+			charged = append(charged, rec.Lease.ID)
 		}
 		return nil
 	})
+	if err != nil {
+		return nil, err
+	}
+	return func() error {
+		return m.withRegistry(func(reg *leaseRegistry) error {
+			for _, id := range charged {
+				if rec := reg.Records[id]; rec != nil && rec.Used > 0 {
+					rec.Used--
+				}
+			}
+			return nil
+		})
+	}, nil
 }
 
 // Revoke durably revokes leaseID (and transitively invalidates all descendants),

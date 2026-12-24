@@ -63,10 +63,10 @@ const (
 	// RetryStep: run the step again under the engine's own backoff.
 	RetryStep Directive = "retry"
 	// WaitStep: run the step again later, without counting it as a failure. A
-	// person or a probe has to act first. If Code is one of the diverged codes,
-	// only a change of the workflow or of its record helps.
+	// person or a probe has to act first. After a refusal (Outcome is
+	// effect.Refused) waiting alone does not help: alert on Code.
 	WaitStep Directive = "wait"
-	// FailStep: do not retry. The effect did not happen, so compensating the
+	// FailStep: do not retry. No attempt of the step had its effect, so compensating the
 	// steps before it is correct.
 	FailStep Directive = "fail"
 )
@@ -79,21 +79,19 @@ type StepResult struct {
 	effect.Result
 }
 
-// diverged are the refusals which say that Seigo has a run for this step or
-// intent already, and that it is not the one that was asked for: the step now
-// has other arguments, another caller has its key, the intent was carried out
-// under another key, or the stored request no longer fits its digest. The
-// effect of that run may have happened.
-var diverged = map[string]bool{
-	"idempotency_conflict": true, "idempotency_key_forbidden": true,
-	"business_intent_replanned": true, "stored_request_corrupt": true,
-}
+// absent are the refusals after which the step has had no effect. Seigo gives
+// them once it has looked for a run under the step's key: either there was
+// none, or it was never sent. Every other refusal can come before that look (a
+// token that no longer works, a lease, a quarantine, an unknown target) or is
+// about an earlier run (other arguments, another caller's key), and then an
+// attempt whose answer was lost may have had the effect.
+var absent = map[string]bool{"policy_denied": true}
 
 // Direct maps an outcome. An uncertain effect is never FailStep, and neither is
-// a refusal because of an earlier run: an engine would compensate or start over
-// while the effect may have happened.
+// a refusal that says nothing about earlier attempts: an engine would
+// compensate or start over while the effect may have happened.
 func Direct(r effect.Result) StepResult {
-	if r.Outcome == effect.Refused && diverged[r.Code] {
+	if r.Outcome == effect.Refused && !absent[r.Code] {
 		return StepResult{WaitStep, 5 * time.Minute, r}
 	}
 	switch r.Outcome {

@@ -21,8 +21,13 @@ import (
 )
 
 const (
-	SchemaVersion      = "seigo.proof.v1"
-	EventSchemaVersion = "1"
+	SchemaVersion = "seigo.proof.v1"
+	// EventSchemaVersion is the schema of every new event. Its digest starts
+	// with a domain (eventDomain).
+	EventSchemaVersion = "2"
+	// EventSchemaVersionV1 is the schema of events signed before v1.0. Their
+	// digest has no domain. They still verify; no new ones are signed.
+	EventSchemaVersionV1 = "1"
 	PrivateKeyFilename = "signing.key"
 	PublicKeyFilename  = "signing.pub"
 )
@@ -51,8 +56,17 @@ const (
 	EventEffectRetryAuthorized = "effect_retry_authorized"
 )
 
-// Identity holds a local Ed25519 signing keypair and optional monotonic
-// authority_incarnation fencing counter for rotated control-plane authorities.
+// eventDomain keeps an event signature from being taken for the signature of
+// another Seigo artifact. Leases and revocation lists have no domain yet; their
+// signed fields are not those of an event.
+const eventDomain = "seigo.event.v1\x00"
+
+// Identity holds a local Ed25519 signing keypair.
+//
+// AuthorityIncarnation is reserved: nothing sets it, it is 0 in everything
+// Seigo signs, and it protects nothing. What ends the validity of old
+// artifacts is a new key: leases, approval tokens and witnesses are verified
+// against the key of the server that runs now.
 type Identity struct {
 	PrivateKey           ed25519.PrivateKey
 	PublicKey            ed25519.PublicKey
@@ -504,8 +518,19 @@ func unsignedEventPayload(ev Event) (map[string]any, error) {
 	return m, nil
 }
 
-// EventDigest computes the raw 32-byte SHA-256 digest of the canonical unsigned event.
+// EventDigest computes the raw 32-byte SHA-256 digest of the canonical unsigned
+// event, with eventDomain in front unless the event is of schema "1". The
+// schema version is itself part of the digest, so a signature under one schema
+// never fits the other.
 func EventDigest(ev Event) ([]byte, error) {
+	var domain string
+	switch ev.SchemaVersion {
+	case EventSchemaVersion:
+		domain = eventDomain
+	case EventSchemaVersionV1:
+	default:
+		return nil, fmt.Errorf("unsupported event schema_version %q", ev.SchemaVersion)
+	}
 	payload, err := unsignedEventPayload(ev)
 	if err != nil {
 		return nil, err
@@ -514,7 +539,7 @@ func EventDigest(ev Event) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	sum := sha256.Sum256(canon)
+	sum := sha256.Sum256(append([]byte(domain), canon...))
 	return sum[:], nil
 }
 
@@ -546,32 +571,64 @@ type VerifyResult struct {
 	ActionName     string
 }
 
-// VerifyBundle performs strict, fail-closed offline verification of a Proof Bundle.
-// Any tampered byte in any event, broken hash link, wrong key, or invalid signature fails loudly.
+// VerifyBundle verifies a Proof Bundle offline against the one public key that
+// it carries. That shows the bundle was not changed since its key signed it,
+// and nothing about whose key that is: use VerifyBundleWithKeys for that.
 func VerifyBundle(b Bundle) (*VerifyResult, error) {
+	pub, err := ParsePublicKeyPEM(b.PublicKeyPEM)
+	if err != nil {
+		return nil, fmt.Errorf("invalid public_key_pem: %w", err)
+	}
+	return VerifyBundleWithKeys(b, map[string]ed25519.PublicKey{KeyIDFor(pub): pub})
+}
+
+// VerifyBundleWithKeys verifies a Proof Bundle against the caller's trusted
+// Ed25519 public keys (key ID to key) and never trusts the key in the bundle.
+// It fails closed: every event must be of a known schema, belong to the run,
+// the action and the idempotency key of the bundle, follow the event before
+// it, and be signed by a trusted key. The bundle's own key ID must be trusted
+// too, and fit the public key next to it if there is one. More than one trusted
+// key serves a run that was open while the signing key changed.
+func VerifyBundleWithKeys(b Bundle, trustedKeys map[string]ed25519.PublicKey) (*VerifyResult, error) {
 	if b.SchemaVersion != SchemaVersion {
 		return nil, fmt.Errorf("unsupported proof schema_version %q (expected %q)", b.SchemaVersion, SchemaVersion)
 	}
 	if len(b.Events) == 0 {
 		return nil, errors.New("proof bundle contains zero events")
 	}
-	pub, err := ParsePublicKeyPEM(b.PublicKeyPEM)
-	if err != nil {
-		return nil, fmt.Errorf("invalid public_key_pem: %w", err)
+	if len(trustedKeys) == 0 {
+		return nil, errors.New("trustedKeys must be non-empty")
 	}
-	derivedKeyID := KeyIDFor(pub)
-	if b.KeyID != derivedKeyID {
-		return nil, fmt.Errorf("key_id mismatch: bundle claims %q, public key derives %q", b.KeyID, derivedKeyID)
+	for id, pub := range trustedKeys {
+		if len(pub) != ed25519.PublicKeySize || KeyIDFor(pub) != id {
+			return nil, fmt.Errorf("trusted key %q does not match its public key", id)
+		}
+	}
+	if _, ok := trustedKeys[b.KeyID]; !ok {
+		return nil, fmt.Errorf("untrusted bundle key_id %q", b.KeyID)
+	}
+	if b.PublicKeyPEM != "" {
+		pub, err := ParsePublicKeyPEM(b.PublicKeyPEM)
+		if err != nil {
+			return nil, fmt.Errorf("invalid public_key_pem: %w", err)
+		}
+		if id := KeyIDFor(pub); b.KeyID != id {
+			return nil, fmt.Errorf("key_id mismatch: bundle claims %q, public key derives %q", b.KeyID, id)
+		}
+	}
+	if strings.TrimSpace(b.Run.RunID) == "" {
+		return nil, errors.New("bundle has no run_id")
 	}
 
-	prevHash := ""
+	prevHash, prevSchema := "", ""
 	for i, ev := range b.Events {
-		expectedSeq := i + 1
-		if ev.Seq != expectedSeq {
-			return nil, fmt.Errorf("event %d: sequence mismatch (got %d, expected %d)", i, ev.Seq, expectedSeq)
+		if ev.Seq != i+1 {
+			return nil, fmt.Errorf("event %d: sequence mismatch (got %d, expected %d)", i, ev.Seq, i+1)
 		}
-		if ev.SchemaVersion != EventSchemaVersion {
-			return nil, fmt.Errorf("event #%d: unsupported event schema_version %q", ev.Seq, ev.SchemaVersion)
+		// EventDigest refuses an unknown schema. A run that was open during an
+		// upgrade has old events and then new ones, never the reverse.
+		if prevSchema == EventSchemaVersion && ev.SchemaVersion != EventSchemaVersion {
+			return nil, fmt.Errorf("event #%d: event schema_version %q after %q", ev.Seq, ev.SchemaVersion, prevSchema)
 		}
 		if ev.RunID != b.Run.RunID {
 			return nil, fmt.Errorf("event #%d: run_id %q does not match bundle run_id %q", ev.Seq, ev.RunID, b.Run.RunID)
@@ -582,8 +639,9 @@ func VerifyBundle(b Bundle) (*VerifyResult, error) {
 		if ev.IdempotencyKey != b.Run.IdempotencyKey {
 			return nil, fmt.Errorf("event #%d: idempotency_key mismatch", ev.Seq)
 		}
-		if ev.KeyID != derivedKeyID {
-			return nil, fmt.Errorf("event #%d: key_id %q does not match bundle key %q", ev.Seq, ev.KeyID, derivedKeyID)
+		pub, ok := trustedKeys[ev.KeyID]
+		if !ok {
+			return nil, fmt.Errorf("event #%d: untrusted key_id %q", ev.Seq, ev.KeyID)
 		}
 		if ev.PreviousEventHash != prevHash {
 			return nil, fmt.Errorf("event #%d: hash chain broken (got previous_event_hash %q, expected %q)", ev.Seq, ev.PreviousEventHash, prevHash)
@@ -598,102 +656,19 @@ func VerifyBundle(b Bundle) (*VerifyResult, error) {
 			return nil, fmt.Errorf("event #%d (%s): event_hash mismatch (tampered payload: recorded %s, computed %s)", ev.Seq, ev.EventType, ev.EventHash, expectedHash)
 		}
 		sigBytes, err := base64.StdEncoding.DecodeString(ev.Signature)
-		if err != nil {
-			return nil, fmt.Errorf("event #%d: invalid base64 signature: %w", ev.Seq, err)
+		if err != nil || base64.StdEncoding.EncodeToString(sigBytes) != ev.Signature {
+			return nil, fmt.Errorf("event #%d: signature is not canonical base64", ev.Seq)
 		}
 		if !ed25519.Verify(pub, digest, sigBytes) {
 			return nil, fmt.Errorf("event #%d (%s): Ed25519 signature verification failed", ev.Seq, ev.EventType)
 		}
-		prevHash = ev.EventHash
+		prevHash, prevSchema = ev.EventHash, ev.SchemaVersion
 	}
 
 	if b.RootHash != prevHash {
 		return nil, fmt.Errorf("root_hash mismatch: bundle claims %q, chain tail is %q", b.RootHash, prevHash)
 	}
 
-	return &VerifyResult{
-		Valid:          true,
-		EventsVerified: len(b.Events),
-		KeyID:          derivedKeyID,
-		RootHash:       b.RootHash,
-		RunID:          b.Run.RunID,
-		ActionName:     b.Run.ActionName,
-	}, nil
-}
-
-// KeyRing holds multiple versioned Ed25519 public keys indexed by canonical
-// kid ("ed25519:<16-hex>") plus an optional minimum authority_incarnation fence.
-// Historical receipts signed by rotated keys verify cleanly when their kid is
-// in the ring, while receipts from stale authority incarnations fail closed.
-type KeyRing struct {
-	Keys                    map[string]ed25519.PublicKey
-	MinAuthorityIncarnation uint64
-}
-
-// ErrStaleAuthorityIncarnation is returned when a receipt or event carries an
-// authority_incarnation below the verifier's minimum incarnation fence.
-var ErrStaleAuthorityIncarnation = errors.New("stale authority incarnation")
-
-// VerifyBundleWithKeyRing verifies a Proof Bundle against a multi-key KeyRing
-// and enforces MinAuthorityIncarnation when set.
-func VerifyBundleWithKeyRing(b Bundle, ring KeyRing) (*VerifyResult, error) {
-	if ring.MinAuthorityIncarnation > 0 {
-		if b.AuthorityIncarnation < ring.MinAuthorityIncarnation {
-			return nil, fmt.Errorf("%w: bundle incarnation %d < min %d", ErrStaleAuthorityIncarnation, b.AuthorityIncarnation, ring.MinAuthorityIncarnation)
-		}
-		for _, ev := range b.Events {
-			if ev.AuthorityIncarnation < ring.MinAuthorityIncarnation {
-				return nil, fmt.Errorf("%w: event #%d incarnation %d < min %d", ErrStaleAuthorityIncarnation, ev.Seq, ev.AuthorityIncarnation, ring.MinAuthorityIncarnation)
-			}
-		}
-	}
-	return VerifyBundleWithKeys(b, ring.Keys)
-}
-
-// VerifyBundleWithKeys verifies a Proof Bundle strictly against caller-supplied
-// trusted Ed25519 public keys (never self-trusting the bundle's embedded public key).
-func VerifyBundleWithKeys(b Bundle, trustedKeys map[string]ed25519.PublicKey) (*VerifyResult, error) {
-	if b.SchemaVersion != SchemaVersion {
-		return nil, fmt.Errorf("unsupported proof schema_version %q (expected %q)", b.SchemaVersion, SchemaVersion)
-	}
-	if len(b.Events) == 0 {
-		return nil, errors.New("proof bundle contains zero events")
-	}
-	if len(trustedKeys) == 0 {
-		return nil, errors.New("trustedKeys must be non-empty")
-	}
-	keys := make(map[string]ed25519.PublicKey, len(trustedKeys))
-	for k, v := range trustedKeys {
-		keys[k] = v
-	}
-	prevHash := ""
-	for i, ev := range b.Events {
-		if ev.Seq != i+1 {
-			return nil, fmt.Errorf("event %d: sequence mismatch (got %d, expected %d)", i, ev.Seq, i+1)
-		}
-		if ev.PreviousEventHash != prevHash {
-			return nil, fmt.Errorf("event #%d: hash chain broken", ev.Seq)
-		}
-		pub, ok := keys[ev.KeyID]
-		if !ok {
-			return nil, fmt.Errorf("event #%d: untrusted key_id %q", ev.Seq, ev.KeyID)
-		}
-		digest, err := EventDigest(ev)
-		if err != nil {
-			return nil, err
-		}
-		if ev.EventHash != hex.EncodeToString(digest) {
-			return nil, fmt.Errorf("event #%d: event_hash mismatch", ev.Seq)
-		}
-		sigBytes, err := base64.StdEncoding.DecodeString(ev.Signature)
-		if err != nil || !ed25519.Verify(pub, digest, sigBytes) {
-			return nil, fmt.Errorf("event #%d: signature verification failed", ev.Seq)
-		}
-		prevHash = ev.EventHash
-	}
-	if b.RootHash != prevHash {
-		return nil, fmt.Errorf("root_hash mismatch")
-	}
 	return &VerifyResult{
 		Valid:          true,
 		EventsVerified: len(b.Events),
