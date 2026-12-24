@@ -35,7 +35,9 @@ package ifc
 // The bounded value endorses integrity only: the child's untrusted labels stay
 // behind. Its other labels (confidentiality and domain) follow the value into
 // the parent (ExitLabels), unless the scope was forked under an operator's
-// grant that names them. That is the only declassification.
+// grant that names them. That is the only declassification. A refusal and an
+// expiry tell the parent something too, so they carry the same labels: a scope
+// leaves the index of active scopes only after they are on the parent (settle).
 //
 // What this does not cover: Seigo sees only the proxy boundary. It cannot
 // prove that the harness really ran the child in a separate model context, or
@@ -393,9 +395,12 @@ func scopeKVKey(id string) string { return "v1/scope/" + esc(id) }
 
 func activeKVKey(principal string) string { return "v1/active/" + esc(principal) }
 
-// ActivePrincipalLabels returns the join of the labels of every active,
-// unexpired child scope of principal. An error means the restrictions are
-// unknown; callers must fail closed.
+// ActivePrincipalLabels returns the join of the labels of every active child
+// scope of principal, and settles the scopes that have expired: from then on
+// the parent has their labels. They are also in the result. Read the labels of
+// the principal after this, not before, or a scope that another request settles
+// in between is missed in both. An error means the restrictions are unknown;
+// callers must fail closed.
 func (m *ScopeManager) ActivePrincipalLabels(ctx context.Context, principal string) (LabelSet, error) {
 	var out LabelSet
 	cur, exists, err := m.kv.GetKV(ctx, ScopeKVNamespace, activeKVKey(principal))
@@ -406,20 +411,91 @@ func (m *ScopeManager) ActivePrincipalLabels(ctx context.Context, principal stri
 	if err != nil {
 		return out, err
 	}
-	for id, exp := range rec.Active {
-		if !m.now().Before(exp) {
-			continue
-		}
-		ls, err := m.ActiveLabels(ctx, principal, id)
-		if errors.Is(err, ErrScopeNotActive) {
-			continue // retired, or a fork that crashed before writing its record
-		}
+	for id := range rec.Active {
+		ls, err := m.settle(ctx, principal, id, rec.Active[id])
 		if err != nil {
 			return LabelSet{}, err
 		}
 		out = out.Join(ls)
 	}
 	return out, nil
+}
+
+// errLabelsMoved: the scope gained labels after they were read.
+var errLabelsMoved = errors.New("ifc: the scope's labels changed")
+
+// settle ends a scope that is closed or has expired: its ExitLabels go to the
+// parent first, then it is closed, and then it leaves the index. A crash in
+// between is repeated by the next caller, and can only taint twice. It returns
+// the labels that restrict the principal because of this scope: all of them
+// while it is active, and the ones that it left to the parent afterwards.
+func (m *ScopeManager) settle(ctx context.Context, principal, id string, expires time.Time) (LabelSet, error) {
+	drop := func() error {
+		return m.updatePrincipal(ctx, principal, func(rec *principalRecord) error {
+			delete(rec.Active, id)
+			return nil
+		})
+	}
+	for {
+		c, err := m.Get(ctx, principal, id)
+		if errors.Is(err, ErrScopeNotActive) { // a fork that is not finished, or crashed
+			if m.now().Before(expires) {
+				return LabelSet{}, nil
+			}
+			return LabelSet{}, drop()
+		}
+		if err != nil {
+			return LabelSet{}, err
+		}
+		if c.State == ScopeActive && m.now().Before(c.ExpiresAt) {
+			return c.Labels, nil
+		}
+		carried := c.ExitLabels()
+		if !carried.IsEmpty() {
+			if _, err := m.tracker.RecordObservation(ctx, SessionRef{Principal: c.Principal, SessionID: c.ParentSession}, "appa_exit", carried); err != nil {
+				return LabelSet{}, err
+			}
+		}
+		if err := m.expire(ctx, id, carried); errors.Is(err, errLabelsMoved) {
+			continue
+		} else if err != nil {
+			return LabelSet{}, err
+		}
+		return carried, drop()
+	}
+}
+
+// expire closes the scope id, whose ExitLabels the parent has as carried. A
+// scope that is closed already stays as it is.
+func (m *ScopeManager) expire(ctx context.Context, id string, carried LabelSet) error {
+	return m.kv.UpdateKV(ctx, ScopeKVNamespace, scopeKVKey(id), func(cur []byte, exists bool) ([]byte, error) {
+		var c ChildScope
+		if !exists {
+			return nil, ErrScopeNotActive
+		}
+		if err := json.Unmarshal(cur, &c); err != nil {
+			return nil, fmt.Errorf("ifc: corrupt scope record: %w", err)
+		}
+		if c.State != ScopeActive {
+			return cur, nil
+		}
+		if !c.ExitLabels().FlowsTo(carried) {
+			return nil, errLabelsMoved
+		}
+		c.State, c.ClosedAt, c.CloseReason = ScopeDiscarded, m.now().UTC(), closeExpired
+		if err := m.closeEvent(&c, ErrScopeNotActive); err != nil {
+			return nil, err
+		}
+		return json.Marshal(c)
+	})
+}
+
+func (m *ScopeManager) closeEvent(c *ChildScope, why error) error {
+	details := map[string]any{"state": c.State, "reason": c.CloseReason, "labels": c.Labels.String(), "exit_labels": c.ExitLabels().String()}
+	if why != nil {
+		details["detail"] = why.Error()
+	}
+	return m.scopeEvent(c, "ifc_appa_close", "child scope closed", details)
 }
 
 // Fork creates a child scope of parent. The child starts with the parent's
@@ -446,11 +522,11 @@ func (m *ScopeManager) Fork(ctx context.Context, parent SessionRef, initial Labe
 	if ttl > MaxScopeTTL {
 		return ChildScope{}, fmt.Errorf("%w: ttl above %s", ErrInvalidScope, MaxScopeTTL)
 	}
-	parentLabels, err := m.tracker.contextLabels(ctx, parent)
+	siblings, err := m.ActivePrincipalLabels(ctx, parent.Principal)
 	if err != nil {
 		return ChildScope{}, err
 	}
-	siblings, err := m.ActivePrincipalLabels(ctx, parent.Principal)
+	parentLabels, err := m.tracker.contextLabels(ctx, parent)
 	if err != nil {
 		return ChildScope{}, err
 	}
@@ -500,11 +576,14 @@ func (m *ScopeManager) Fork(ctx context.Context, parent SessionRef, initial Labe
 	return c, err
 }
 
-// update applies fn to the active scope id owned by principal. An expired
-// scope is discarded (and persisted as such) before ErrScopeNotActive.
+// update applies fn to the active scope id owned by principal. A scope that fn
+// closes, or that has expired, is settled before update returns: the parent has
+// its ExitLabels, whatever the outcome. If that fails, so does update, and the
+// scope stays in the index for the next caller to settle.
 func (m *ScopeManager) update(ctx context.Context, principal, id string, fn func(*ChildScope) error) (ChildScope, error) {
 	var out ChildScope
 	var fnErr error
+	expired := false
 	err := m.kv.UpdateKV(ctx, ScopeKVNamespace, scopeKVKey(id), func(cur []byte, exists bool) ([]byte, error) {
 		if !exists {
 			return nil, ErrScopeNotActive
@@ -517,20 +596,15 @@ func (m *ScopeManager) update(ctx context.Context, principal, id string, fn func
 			return nil, ErrScopeNotActive
 		}
 		if !m.now().Before(c.ExpiresAt) {
-			c.State, c.ClosedAt, c.CloseReason = ScopeDiscarded, m.now().UTC(), closeExpired
-			fnErr = ErrScopeNotActive
-		} else {
-			fnErr = fn(&c)
+			out, expired = c, true
+			return cur, nil
 		}
+		fnErr = fn(&c)
 		if c.Exit.Digest() != c.ExitDigest && !errors.Is(fnErr, ErrShapeChanged) {
 			return nil, ErrShapeChanged
 		}
 		if c.State != ScopeActive {
-			details := map[string]any{"state": c.State, "reason": c.CloseReason, "labels": c.Labels.String(), "exit_labels": c.ExitLabels().String()}
-			if fnErr != nil {
-				details["detail"] = fnErr.Error()
-			}
-			if err := m.scopeEvent(&c, "ifc_appa_close", "child scope closed", details); err != nil {
+			if err := m.closeEvent(&c, fnErr); err != nil {
 				return nil, err
 			}
 		}
@@ -540,13 +614,13 @@ func (m *ScopeManager) update(ctx context.Context, principal, id string, fn func
 	if err != nil {
 		return ChildScope{}, err
 	}
-	if out.State != ScopeActive {
-		// Best effort: a stale index entry points at a retired scope, which
-		// ActivePrincipalLabels ignores, and is pruned when it expires.
-		_ = m.updatePrincipal(ctx, out.Principal, func(rec *principalRecord) error {
-			delete(rec.Active, out.ID)
-			return nil
-		})
+	if out.State != ScopeActive || expired {
+		if _, err := m.settle(ctx, out.Principal, out.ID, out.ExpiresAt); err != nil {
+			return ChildScope{}, err
+		}
+	}
+	if expired {
+		return ChildScope{}, ErrScopeNotActive
 	}
 	return out, fnErr
 }
@@ -609,9 +683,8 @@ type ExitClaim struct {
 // Exit checks raw against the shape fixed when the child was forked. Either
 // way the child is retired: exited with the canonical value, or discarded
 // with ErrExitShape (nonconforming value) or ErrShapeChanged (a claim that
-// disagrees with the fixed shape). Exit does not change the parent's labels;
-// the caller must join ExitLabels into the parent before it uses the value or
-// reports the refusal.
+// disagrees with the fixed shape). When Exit returns, the parent session has
+// the scope's ExitLabels.
 func (m *ScopeManager) Exit(ctx context.Context, principal, id string, raw []byte, claims ...ExitClaim) ([]byte, ChildScope, error) {
 	var value []byte
 	c, err := m.update(ctx, principal, id, func(c *ChildScope) error {

@@ -278,10 +278,10 @@ func (s *Server) handleIFCScopeTaint(w http.ResponseWriter, r *http.Request) {
 // retires the child. The shape is the one fixed at fork: the body may repeat
 // it (exit or exit_digest), and a difference is a refusal.
 //
-// The outcome carries ChildScope.ExitLabels, which are recorded on the parent
-// session before the answer is sent: the labels that could have influenced the
-// choice of the shape, and the child's confidentiality and domain labels
-// unless an operator's grant declassified them.
+// Every outcome, expiry included, carries ChildScope.ExitLabels, which are on
+// the parent session before the answer is sent: the labels that could have
+// influenced the choice of the shape, and the child's confidentiality and
+// domain labels unless an operator's grant declassified them.
 //
 // Every refusal retires the child and is the same answer. The reason is in the
 // server log and in the scope's signed event, not in the reply: the caller
@@ -332,10 +332,6 @@ func (s *Server) handleIFCScopeExit(w http.ResponseWriter, r *http.Request) {
 		var own ifc.LabelSet
 		own, lerr = s.ifcTracker.SessionLabels(r.Context(), parent)
 		plabels = plabels.Join(own)
-	}
-	if carried := c.ExitLabels(); lerr == nil && !carried.FlowsTo(plabels) {
-		_, lerr = s.ifcTracker.RecordObservation(r.Context(), parent, "appa_exit", carried)
-		plabels = plabels.Join(carried)
 	}
 	if lerr != nil {
 		unavailable(lerr)

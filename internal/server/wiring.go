@@ -283,14 +283,15 @@ func (s *Server) memoryAccess(r *http.Request) (memory.Access, bool) {
 			return memory.Access{}, false
 		}
 	}
-	labels, err := s.ifcTracker.PrincipalLabels(r.Context(), p.Principal)
-	if err != nil {
-		return memory.Access{}, false
-	}
 	// What the caller writes may derive from its active tainted child scopes.
 	// They raise the write label only: reading with a child's clearance would
 	// put the child's data in the untainted parent.
 	childTaint, err := s.ifcScopes.ActivePrincipalLabels(r.Context(), p.Principal)
+	if err != nil {
+		return memory.Access{}, false
+	}
+	// After the children: one that has expired by now left its labels here.
+	labels, err := s.ifcTracker.PrincipalLabels(r.Context(), p.Principal)
 	if err != nil {
 		return memory.Access{}, false
 	}

@@ -222,10 +222,6 @@ func (s *Server) ifcSinkGuard(
 	envHdr := strings.TrimSpace(r.Header.Get(HeaderIFCEnvelope))
 	scopeHdr := strings.TrimSpace(r.Header.Get(HeaderIFCScope))
 
-	// Only run IFC sink guard when the target explicitly configures ifc: OR the
-	// caller has recorded/supplied taint labels, an envelope or a child scope
-	// (preserves non-IFC v0.5 configs). A taint lookup failure runs the guard.
-	principalTaint, perr := s.ifcTracker.PrincipalLabels(r.Context(), pName)
 	// APPA: while the principal has an active tainted child scope, every
 	// egress of that principal carries the child's labels, named or not.
 	// Seigo cannot tell which context a request really came from, so omitting
@@ -235,6 +231,11 @@ func (s *Server) ifcSinkGuard(
 		ifcDeny(w, "ifc_scope_state_unavailable", cerr.Error())
 		return false
 	}
+	// After the children: one that has expired by now left its labels here.
+	principalTaint, perr := s.ifcTracker.PrincipalLabels(r.Context(), pName)
+	// Only run IFC sink guard when the target explicitly configures ifc: OR the
+	// caller has recorded/supplied taint labels, an envelope or a child scope
+	// (preserves non-IFC v0.5 configs). A taint lookup failure runs the guard.
 	if target.IFC == nil && hdrTaint == "" && perr == nil && principalTaint.IsEmpty() && childTaint.IsEmpty() && envHdr == "" && scopeHdr == "" {
 		return true
 	}

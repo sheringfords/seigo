@@ -281,9 +281,6 @@ func TestDeclassifyingGrant(t *testing.T) {
 		}
 		return c.ExitLabels()
 	}
-	if got := exit(); !got.Equal(MustLabelSet(LabelSecret, custom, domain)) {
-		t.Fatalf("without a grant: %v", got)
-	}
 	add := func(g Grant, ttl time.Duration) error { _, err := e.m.AddGrant(ctx, "boss", g, ttl); return err }
 	if err := add(Grant{ID: "d", Principal: "agent", Bits: 4, Declassify: MustLabelSet(LabelSecret), Reason: "ok"}, time.Hour); err != nil {
 		t.Fatal(err)
@@ -293,6 +290,9 @@ func TestDeclassifyingGrant(t *testing.T) {
 	}
 	if got := exit("d"); !got.Equal(MustLabelSet(custom, domain)) {
 		t.Fatalf("the grant named only %q: %v", LabelSecret, got)
+	}
+	if got := exit(); !got.Equal(MustLabelSet(LabelSecret, custom, domain)) {
+		t.Fatalf("without a grant: %v", got)
 	}
 	if b, _ := e.m.Budget(ctx, "agent"); b.Spent != 2000 || len(b.Grants) != 1 || b.Grants[0].Spent != 2000 {
 		t.Fatalf("budget = %+v", b)

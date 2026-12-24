@@ -33,9 +33,9 @@ import (
 const (
 	// DefaultBudgetBits is what a principal may spend without a grant, for
 	// good. It was chosen by measurement (TestDefaultBudgetScenarios): it holds
-	// 30 ordinary child scopes, and leaves half of a 256-bit secret unknown to
-	// a parent that spends all of it on exfiltration. It does not protect a
-	// secret of 128 bits or fewer.
+	// 20 ordinary child scopes, and leaves half of a 128-bit secret unknown to
+	// a parent that spends all of it on exfiltration. Agents that live longer
+	// need grants or a larger allowance.
 	DefaultBudgetBits = 128
 	// MaxGrantBits bounds one grant, and the configured allowance.
 	MaxGrantBits = 1 << 20
@@ -124,18 +124,14 @@ func decodePrincipalRecord(raw []byte) (*principalRecord, error) {
 	return rec, nil
 }
 
-// updatePrincipal edits the principal's record in one atomic write, dropping
-// expired scopes from the index first. The spent amounts may only grow.
+// updatePrincipal edits the principal's record in one atomic write. The spent
+// amounts may only grow. An expired scope stays in the index until settle has
+// given its labels to the parent.
 func (m *ScopeManager) updatePrincipal(ctx context.Context, principal string, fn func(*principalRecord) error) error {
 	return m.kv.UpdateKV(ctx, ScopeKVNamespace, activeKVKey(principal), func(cur []byte, _ bool) ([]byte, error) {
 		rec, err := decodePrincipalRecord(cur)
 		if err != nil {
 			return nil, err
-		}
-		for id, exp := range rec.Active {
-			if !m.now().Before(exp) {
-				delete(rec.Active, id)
-			}
 		}
 		if err := fn(rec); err != nil {
 			return nil, err
