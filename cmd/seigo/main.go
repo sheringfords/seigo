@@ -107,6 +107,12 @@ func runCLI(args []string) int {
 		return cmdPolicy(args[1:])
 	case "shadow":
 		return cmdShadow(args[1:])
+	case "evidence":
+		return cmdEvidence(args[1:])
+	case "codemode":
+		return cmdCodemode(args[1:])
+	case "inference":
+		return cmdInference(args[1:])
 	case "verifier":
 		return cmdVerifier(args[1:])
 	default:
@@ -186,6 +192,9 @@ Commands:
   seigo watch --osc7501 [--server http://127.0.0.1:7700]   (show runs as terminal status; token in SEIGO_TOKEN)
   seigo shadow <create|changes|verify|promote|status|discard|check-receipt>   (rehearse a change on copies of production, then promote it)
   seigo verifier <keygen|serve|enroll|revoke>   (run shadow verification on another host)
+  seigo evidence <keygen|sign>           (sign an external test engine's result for a shadow session)
+  seigo codemode serve                    (gate each tool call of model-written programs)
+  seigo inference serve                   (opt-in: vLLM/SGLang priorities and drafted reads)
   seigo serve [--listen 127.0.0.1:7700] [--state <dir>] [--dsn postgres://...] [--webhook <url>]
   seigo tx <begin|step|commit-step|commit|compensate|repair|resolve|status|list> [args...]
   seigo quarantine <agent-or-run-id> [--reason "..."] [--state <dir>]

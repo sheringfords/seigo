@@ -218,7 +218,7 @@ func readWorkerKey(file string) (ed25519.PrivateKey, error) {
 	}
 	seed, err := base64.StdEncoding.DecodeString(strings.TrimSpace(string(raw)))
 	if err != nil || len(seed) != ed25519.SeedSize {
-		return nil, fmt.Errorf("%s is not a key made by seigo verifier keygen", file)
+		return nil, fmt.Errorf("%s is not a key made by seigo verifier keygen or seigo evidence keygen", file)
 	}
 	return ed25519.NewKeyFromSeed(seed), nil
 }
