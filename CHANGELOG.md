@@ -1,5 +1,50 @@
 # Changelog
 
+## Unreleased (v1.0)
+
+### Added
+
+- **Minimal-region saga repair.** `POST /v1/tx/{id}/repair` and `seigo tx
+  repair` undo a failed step and its dependents and keep independent branches.
+  The plan is signed and stored first; calling it again continues it. Over HTTP
+  it needs an operator, and `--allow-shell-actions` if an inverse has to run.
+  `plan_only` (`--plan`) shows the plan.
+- **Resolving a held step.** `POST /v1/tx/{id}/steps/{step}/resolve` and `seigo
+  tx resolve` record whether an inverse with unknown outcome was applied, with a
+  reason, as a signed event. The engine run behind it is reconciled with it.
+- **`seigo proxy` has the guarantees of the HTTP-MCP route.** The same derived
+  keys, a pinned policy and tool definition that are checked before every
+  dispatch, and epochs with abandonment and resource frontiers. New flags:
+  `--principal`, `--session-id`, `--epoch`, `--branch-id`, `--resource-key`.
+- **Sandbox profiles for the verifier.** `seigo verifier serve
+  --sandbox-profile docker|podman --sandbox-image <image>` or `unshare`. They
+  have no network, so replays and PostgreSQL copies still need `--sandbox`.
+- CI runs the PostgreSQL shadow tests, and the Docker profile on real Docker.
+- 25 mutants cover the above (246 overlay mutants in total). See evidence §2.12
+  for tests and gaps.
+
+### Changed
+
+- **Capability leases, resource locks and git fences belong to a tenant**, like
+  epochs and sagas. Nothing changes for the `default` tenant. For every other
+  tenant, when upgrading:
+  - leases issued before can no longer be spent or revoked by it: issue them
+    again (a global operator or `default` can still revoke the old ones);
+  - versions of its resources start again at 0;
+  - git leases it holds during the upgrade cannot be released, and end by
+    themselves within five minutes;
+  - the target sees the key with its tenant inside `X-Seigo-Fence-Token`.
+- `X-Seigo-Resource-Key` and the stdio proxy refuse keys that begin with
+  `gitfence/` or `server/checkpoint/`: Seigo's own locks.
+- `seigo proxy` withholds a `tools/list` answer that it cannot read or record.
+- `seigo proxy` stores new runs under the v1 key. Runs under the old key are
+  still found.
+
+### Fixed
+
+- Shadow sessions failed on PostgreSQL 16 with `operator is not unique: text ||
+  "char"` as soon as the schema was read.
+
 ## Unreleased (v0.9)
 
 ### Added

@@ -430,7 +430,7 @@ func (m *Manager) fence(ctx context.Context, s *Session) error {
 		}
 		s.Lease = nil
 	}
-	l, err := m.Fence.Acquire(ctx, s.WriteScopes, s.ID, s.CreatedBy, fenceTTL)
+	l, err := m.Fence.ForTenant(s.Tenant).Acquire(ctx, s.WriteScopes, s.ID, s.CreatedBy, fenceTTL)
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrConflict, err)
 	}

@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/sheringfords/seigo/internal/admission"
 	"github.com/sheringfords/seigo/internal/airlock"
 	"github.com/sheringfords/seigo/internal/alert"
 	"github.com/sheringfords/seigo/internal/broker"
@@ -360,6 +361,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /v1/tx/{id}/commit-step", s.handleTxCommitStep)
 	s.mux.HandleFunc("POST /v1/tx/{id}/commit", s.handleTxCommit)
 	s.mux.HandleFunc("POST /v1/tx/{id}/compensate", s.handleTxCompensate)
+	s.mux.HandleFunc("POST /v1/tx/{id}/repair", s.handleTxRepair)
+	s.mux.HandleFunc("POST /v1/tx/{id}/steps/{step}/resolve", s.handleTxResolveStep)
 	s.mux.HandleFunc("POST /v1/quarantine", s.handleQuarantine)
 	s.mux.HandleFunc("GET /v1/quarantine", s.handleQuarantineStatus)
 	s.mux.HandleFunc("POST /v1/leases", s.handleLeaseIssue)
@@ -677,7 +680,7 @@ func (s *Server) handleReconcileRun(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error()})
 		return
 	}
-	s.settleIntent(r.Context(), *run)
+	s.runEpochs().Settle(r.Context(), *run)
 	writeJSON(w, http.StatusOK, map[string]any{"run": redactRunRecord(*run)})
 }
 
@@ -727,7 +730,7 @@ func (s *Server) handleProbeRun(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, status, payload)
 		return
 	}
-	s.settleIntent(r.Context(), res.Run)
+	s.runEpochs().Settle(r.Context(), res.Run)
 	writeJSON(w, http.StatusOK, map[string]any{"run": redactRunRecord(res.Run), "probe": redactProbeResult(res.Probe)})
 }
 
@@ -1430,7 +1433,7 @@ func (s *Server) handleExistingRESTRun(
 					writeJSON(w, http.StatusInternalServerError, map[string]any{"error": fmt.Sprintf("persist auto-reconcile: %v", err)})
 					return
 				}
-				s.settleIntent(r.Context(), reconciled)
+				s.runEpochs().Settle(r.Context(), reconciled)
 				w.Header().Set("X-Seigo-State", engine.StateReconciled)
 				writeJSON(w, http.StatusOK, map[string]any{
 					"auto_reconciled": true, "deduplicated": true, "run_id": existing.ID,
@@ -1989,8 +1992,8 @@ func (s *Server) completeDispatched(ctx context.Context, run store.RunRecord) er
 		if err := s.store.CompleteDispatchedRun(ctx, run.DispatchOwner, run.DispatchGeneration, run); err != nil {
 			return err
 		}
-		if intentResolved(run.State) {
-			s.settleIntent(ctx, run)
+		if admission.IntentResolved(run.State) {
+			s.runEpochs().Settle(ctx, run)
 			s.dropIFCEvidence(ctx, run)
 		}
 		return nil
@@ -2221,10 +2224,10 @@ func (s *Server) handleHTTPMCPProxy(w http.ResponseWriter, r *http.Request) {
 			// tool. The list is withheld unless the observation is durable:
 			// a client never acts on a list Seigo could not record.
 			s.forwardRawPOST(w, r, target.BaseURL, target, rawBody, "", func(contentType string, body []byte) error {
-				oerr := s.recordToolsList(r.Context(), targetName, rawBody, contentType, body)
+				oerr := admission.RecordToolsList(r.Context(), s.store, targetName, rawBody, contentType, body)
 				if oerr != nil {
 					status := http.StatusInternalServerError
-					if errors.Is(oerr, errToolsListUnobservable) {
+					if errors.Is(oerr, admission.ErrToolsListUnobservable) {
 						status = http.StatusBadGateway
 					}
 					writeJSON(w, status, map[string]any{"jsonrpc": "2.0", "id": rpcReq.ID, "error": map[string]any{"code": -32603, "message": "tools/list withheld: " + oerr.Error()}})

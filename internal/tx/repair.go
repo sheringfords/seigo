@@ -135,6 +135,9 @@ type RepairOptions struct {
 	Retry      RetryFunc
 	Compensate CompensateFunc
 	Owner      string
+	// Actor is who asked for the repair, recorded in the signed plan and
+	// resume events (default "seigo-tx").
+	Actor string
 	// IdempotentCompensate declares that Compensate applies a step's inverse
 	// at most once however often it is called for that step. Without it, a
 	// resumed repair never calls Compensate again for a step left
@@ -238,6 +241,21 @@ func PlanRepair(s *Saga, failed string) (RepairPlan, error) {
 	return plan, nil
 }
 
+// PlanFor is the plan a repair of failed would follow now: the persisted one
+// when that repair is already open, else PlanRepair. It changes nothing.
+func PlanFor(s *Saga, failed string) (RepairPlan, error) {
+	if s.State != StateOpen {
+		return RepairPlan{}, fmt.Errorf("%w: %s is %s", ErrTxClosed, s.TxID, s.State)
+	}
+	if s.Repair != nil {
+		if s.Repair.FailedStep != failed {
+			return RepairPlan{}, fmt.Errorf("%w: step %q", ErrRepairInProgress, s.Repair.FailedStep)
+		}
+		return *s.Repair, nil
+	}
+	return PlanRepair(s, failed)
+}
+
 // RepairStep repairs the failure of step failedStepID: forward retries
 // first (step policy), then minimal-region compensation. Calling it again
 // after an interruption resumes the persisted plan.
@@ -248,6 +266,10 @@ func (c *Coordinator) RepairStep(ctx context.Context, txID, failedStepID, reason
 	owner := opts.Owner
 	if owner == "" {
 		owner = fmt.Sprintf("repair-%d", time.Now().UTC().UnixNano())
+	}
+	actor := strings.TrimSpace(opts.Actor)
+	if actor == "" {
+		actor = "seigo-tx"
 	}
 	rep := &RepairReport{TxID: txID, FailedStepID: failedStepID}
 
@@ -320,7 +342,10 @@ func (c *Coordinator) RepairStep(ctx context.Context, txID, failedStepID, reason
 			s.Repair.Owner = owner
 			s.Repair.LeaseExpiresAt = now.Add(defaultCompStepTimeout + repairLeaseExtra).Format(time.RFC3339Nano)
 			plan = *s.Repair
-			return nil
+			s.UpdatedAt = nowUTC()
+			return c.appendSigned(s, "saga_repair_resumed", actor,
+				fmt.Sprintf("Resumed the repair of %s from its persisted plan", failedStepID),
+				map[string]any{"failed_step_id": failedStepID, "reason": reason, "compensate": plan.Compensate})
 		}
 		p, perr := PlanRepair(s, failedStepID)
 		if perr != nil {
@@ -346,7 +371,7 @@ func (c *Coordinator) RepairStep(ctx context.Context, txID, failedStepID, reason
 		s.Repair = &p
 		plan = p
 		s.UpdatedAt = nowUTC()
-		return c.appendSigned(s, "saga_repair_planned", "seigo-tx",
+		return c.appendSigned(s, "saga_repair_planned", actor,
 			fmt.Sprintf("Minimal-region repair of %s: region %v, compensate %v", failedStepID, p.Region, p.Compensate),
 			map[string]any{"failed_step_id": failedStepID, "reason": reason, "region": p.Region,
 				"compensate": p.Compensate, "close": p.Close, "retain": p.Retain, "untouched": p.Untouched})

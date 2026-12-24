@@ -17,10 +17,12 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/sheringfords/seigo/internal/admission"
 	"github.com/sheringfords/seigo/internal/alert"
 	"github.com/sheringfords/seigo/internal/concurrency"
 	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/engine"
+	"github.com/sheringfords/seigo/internal/epoch"
 	"github.com/sheringfords/seigo/internal/guard"
 	"github.com/sheringfords/seigo/internal/identity"
 	"github.com/sheringfords/seigo/internal/policy"
@@ -28,6 +30,7 @@ import (
 	"github.com/sheringfords/seigo/internal/protocol"
 	"github.com/sheringfords/seigo/internal/reconcile"
 	"github.com/sheringfords/seigo/internal/store"
+	"github.com/sheringfords/seigo/internal/tenancy"
 )
 
 const (
@@ -43,7 +46,7 @@ type Options struct {
 	CallTimeout   time.Duration
 	WorkDir       string
 	Config        *config.Config
-	Guard         guard.Request
+	Guard         guard.Request // identity and checkpoint epoch of every call
 	Drivers       map[string]reconcile.Driver
 	Notifier      *alert.Notifier
 	Store         store.Backend
@@ -59,6 +62,10 @@ type Options struct {
 	// mcp_passthrough_methods, when the config has a target named Scope).
 	// Any other method except tools/call is refused with -32601.
 	PassthroughMethods []string
+	// Principal is bound into derived operation keys, like the authenticated
+	// principal of the HTTP routes. Empty means the same as an HTTP server
+	// without authentication, so both derive the same key for a call.
+	Principal string
 }
 
 // Proxy is a transparent stdio JSON-RPC 2.0 MCP proxy that intercepts mutating
@@ -81,6 +88,9 @@ type Proxy struct {
 	explicitMut map[string]bool
 	trustHints  bool
 	methods     protocol.MCPMethodAllowlist
+	principal   string
+	epochs      *admission.Epochs
+	downstream  []string // command of the downstream server; set before Serve
 
 	metaMu       sync.RWMutex
 	toolReadOnly map[string]bool // populated from downstream tools/list annotations.readOnlyHint
@@ -131,6 +141,17 @@ func New(opts Options) (*Proxy, error) {
 	if strings.TrimSpace(baseGuard.AgentID) == "" {
 		baseGuard.AgentID = "mcp-proxy:" + scope
 	}
+	// Runs of this transport belong to the default tenant.
+	if strings.HasPrefix(baseGuard.SessionID, tenancy.Prefix) || strings.HasPrefix(baseGuard.ResourceKey, tenancy.Prefix) {
+		return nil, fmt.Errorf("the stdio proxy serves the default tenant only: %q and %q must not start with %q", baseGuard.SessionID, baseGuard.ResourceKey, tenancy.Prefix)
+	}
+	if guard.ReservedLockKey(baseGuard.ResourceKey) {
+		return nil, fmt.Errorf("resource key %q is reserved", baseGuard.ResourceKey)
+	}
+	principal := strings.TrimSpace(opts.Principal)
+	if principal == "" {
+		principal = protocol.UnauthenticatedPrincipal
+	}
 	return &Proxy{
 		scope:        scope,
 		store:        opts.Store,
@@ -147,6 +168,8 @@ func New(opts Options) (*Proxy, error) {
 		explicitMut:  mut,
 		trustHints:   opts.TrustToolAnnotations,
 		methods:      methods,
+		principal:    principal,
+		epochs:       &admission.Epochs{Store: opts.Store, Identity: opts.Identity, Ledger: &epoch.Coordinator{KV: opts.Store}, NowUTC: nowUTC},
 		toolReadOnly: make(map[string]bool),
 		activeRuns:   make(map[string]struct{}),
 	}, nil
@@ -232,6 +255,7 @@ type toolCallParams struct {
 // passes stderr through cleanly, proxies stdio, and guarantees clean SIGTERM/SIGKILL
 // process-group teardown with zero zombie children on EOF or signal cancellation.
 func (p *Proxy) RunCommand(ctx context.Context, clientIn io.Reader, clientOut io.Writer, stderr io.Writer, cmdName string, cmdArgs []string) error {
+	p.downstream = append([]string{cmdName}, cmdArgs...)
 	cmd := exec.Command(cmdName, cmdArgs...)
 	if p.workDir != "" {
 		cmd.Dir = p.workDir
@@ -596,6 +620,16 @@ func (p *Proxy) Serve(ctx context.Context, clientIn io.Reader, clientOut io.Writ
 				})
 				continue
 			}
+			// The client may act only on definitions that were recorded: a
+			// run is pinned to them.
+			if err := admission.RecordToolsList(ctx, p.store, admission.StdioTarget(p.scope), rawLine, "application/json", respLine); err != nil {
+				_ = writeClientJSON(rpcMessage{
+					JSONRPC: "2.0",
+					ID:      req.ID,
+					Error:   &rpcError{Code: -32603, Message: "tools/list withheld: " + err.Error()},
+				})
+				continue
+			}
 			p.inspectToolsList(respLine)
 			if err := writeClient(respLine); err != nil {
 				return err
@@ -759,11 +793,19 @@ func (p *Proxy) handleMutatingToolCall(
 			"error": "shadow_only: this target accepts writes only through a promoted shadow session",
 		})
 	}
-	opKey, err := identity.ForMCPTool(p.scope, params.Name, params.Arguments)
+	// RFC-006 derived key, the same as on the HTTP-MCP route. A run admitted
+	// under the pre-v1 key is still found.
+	resolved, err := protocol.ResolveKey(ctx, protocol.KeyInput{
+		Principal: p.principal, Target: "mcp:" + p.scope, Tool: params.Name, Arguments: params.Arguments, LegacyScope: p.scope,
+	}, p.runExists)
 	if err != nil {
 		return toolErrorResponse(reqID, map[string]any{
 			"error": fmt.Sprintf("compute canonical operation identity: %v", err),
 		})
+	}
+	opKey, keySource := resolved.Key, "canonical_mcp"
+	if resolved.Legacy {
+		keySource = "legacy_mcp"
 	}
 	canonArgs, err := identity.CanonicalArgsJSON(params.Arguments)
 	if err != nil {
@@ -796,6 +838,17 @@ func (p *Proxy) handleMutatingToolCall(
 		"arguments": string(canonArgs),
 	}
 	guard.PersistToInputs(inputs, gReq)
+	snapshot, err := p.snapshot(ctx, params.Name, actionName, gReq)
+	if err != nil {
+		return toolErrorResponse(reqID, map[string]any{"error": "semantic_snapshot_unavailable", "detail": err.Error()})
+	}
+	if err := p.epochs.Bind(ctx, inputs, gReq); err != nil {
+		code := "epoch_state_unavailable"
+		if errors.Is(err, epoch.ErrNotCurrentEpoch) {
+			code = "stale_epoch_replay"
+		}
+		return toolErrorResponse(reqID, map[string]any{"error": code, "detail": err.Error()})
+	}
 	inputHash, err := proof.HashInputs(inputs)
 	if err != nil {
 		return toolErrorResponse(reqID, map[string]any{"error": err.Error()})
@@ -813,6 +866,7 @@ func (p *Proxy) handleMutatingToolCall(
 		CreatedAt:       now,
 		UpdatedAt:       now,
 	}
+	candidate.TenantID, candidate.SemanticSnapshot = tenancy.Default, snapshot
 
 	run, created, err := p.store.CreateRunWithEventIfNotExists(ctx, p.identity, candidate, store.AdmittedEvent(candidate, "mcp-proxy:"+p.scope))
 	if err != nil {
@@ -822,7 +876,26 @@ func (p *Proxy) handleMutatingToolCall(
 	}
 
 	if !created {
+		if run.ActionName != actionName {
+			// The key is shared with the HTTP-MCP route: the same call to a
+			// target of the same name there. Its outcome is not this one's.
+			return toolErrorResponse(reqID, map[string]any{
+				"error": "idempotency_conflict", "detail": "the operation key belongs to a run of another transport (" + run.ActionName + ")", "run_id": run.ID,
+			})
+		}
 		return p.handleExistingProxyRun(ctx, reqID, run, params, rawLine, roundTrip)
+	}
+
+	if err := p.epochs.Register(ctx, run); err != nil {
+		reason := "epoch intent registration failed: " + err.Error()
+		if _, uErr := p.store.TransitionRunState(ctx, run.ID, engine.StatePending, engine.StateFailed, reason, nowUTC()); uErr != nil {
+			return toolErrorResponse(reqID, map[string]any{"error": fmt.Sprintf("persist epoch failure: %v", uErr), "run_id": run.ID})
+		}
+		code := admission.CodeEpochLedger
+		if errors.Is(err, epoch.ErrNotCurrentEpoch) || errors.Is(err, epoch.ErrEpochAbandoned) {
+			code = admission.CodeEpochAbandoned
+		}
+		return toolErrorResponse(reqID, map[string]any{"error": code, "detail": reason, "run_id": run.ID})
 	}
 
 	// Enforce global circuit breaker AND per-tool/target policy if configured (H-1/M-e/N-1).
@@ -869,7 +942,7 @@ func (p *Proxy) handleMutatingToolCall(
 			"scope":      p.scope,
 			"tool":       params.Name,
 			"input_hash": run.InputHash,
-			"key_source": "canonical_mcp",
+			"key_source": keySource,
 		},
 	}); err != nil {
 		return toolErrorResponse(reqID, map[string]any{
@@ -1168,6 +1241,7 @@ func (p *Proxy) handleUncertainProxyRunWithDriver(
 		if err != nil {
 			return toolErrorResponse(reqID, map[string]any{"error": err.Error()})
 		}
+		p.epochs.Settle(ctx, reconciled)
 		return toolTextResponse(reqID, map[string]any{
 			"deduplicated":    true,
 			"auto_reconciled": true,
@@ -1351,6 +1425,9 @@ func (p *Proxy) forwardClaimedCall(
 	roundTrip func(context.Context, json.RawMessage, []byte) ([]byte, error),
 	fenceTok *concurrency.FenceToken,
 ) rpcMessage {
+	if refusal := p.dispatchGate(ctx, run); refusal != nil {
+		return p.refuseDispatch(ctx, reqID, run, refusal, fenceTok)
+	}
 	if _, err := p.store.AppendEvent(ctx, p.identity, proof.Event{
 		RunID:          run.ID,
 		ActionName:     run.ActionName,
@@ -1465,6 +1542,7 @@ func (p *Proxy) forwardClaimedCall(
 	if err := p.completeDispatched(finCtx, run); err != nil {
 		return toolErrorResponse(reqID, map[string]any{"error": fmt.Sprintf("persist reported_success: %v", err)})
 	}
+	p.epochs.Settle(finCtx, run)
 	if _, err := p.store.AppendEvent(finCtx, p.identity, proof.Event{
 		RunID:          run.ID,
 		ActionName:     run.ActionName,
@@ -1494,6 +1572,7 @@ func (p *Proxy) transitionFailed(ctx context.Context, run *store.RunRecord, outp
 	if err := p.completeDispatched(ctx, *run); err != nil {
 		return err
 	}
+	p.epochs.Settle(ctx, *run)
 	_, err := p.store.AppendEvent(ctx, p.identity, proof.Event{
 		RunID:          run.ID,
 		ActionName:     run.ActionName,

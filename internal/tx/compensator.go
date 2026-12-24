@@ -10,6 +10,9 @@ import (
 	"github.com/sheringfords/seigo/internal/store"
 )
 
+// maxCompensationAttempts bounds the engine runs of one step's inverse.
+const maxCompensationAttempts = 64
+
 // EngineCompensator returns a CompensateFunc that executes each step's inverse
 // CompensateAction through Seigo's durable Engine with a deterministic operation key.
 // By default it requires independent verification (verify_cmd or reconcile driver)
@@ -47,17 +50,12 @@ func EngineCompensatorWithOptions(eng *engine.Engine, txID string, allowUnverifi
 		//  - If ANY existing attempt already succeeded (VERIFIED, RECONCILED succeeded, or
 		//    REPORTED_SUCCESS when allowUnverified) -> treat as already compensated.
 		//  - Only rotate to :<n+1> when all existing attempts are confirmed FAILED / non-succeeded.
-		baseKey := fmt.Sprintf("comp:%s:%s", txID, step.ID)
-		idemKey := baseKey
+		idemKey := compensationKey(txID, step.ID, 1)
 		if eng.Store != nil {
-			const maxAttempts = 64
 			chosen := false
 		scan:
-			for attempt := 1; attempt <= maxAttempts; attempt++ {
-				cand := baseKey
-				if attempt > 1 {
-					cand = fmt.Sprintf("%s:%d", baseKey, attempt)
-				}
+			for attempt := 1; attempt <= maxCompensationAttempts; attempt++ {
+				cand := compensationKey(txID, step.ID, attempt)
 				prev, gErr := eng.Store.GetRunByIdempotencyKey(ctx, cand)
 				if errors.Is(gErr, store.ErrNotFound) {
 					idemKey, chosen = cand, true
@@ -97,7 +95,7 @@ func EngineCompensatorWithOptions(eng *engine.Engine, txID string, allowUnverifi
 				}
 			}
 			if !chosen {
-				return fmt.Errorf("compensation attempt limit (%d) exceeded for step %q", maxAttempts, step.ID)
+				return fmt.Errorf("compensation attempt limit (%d) exceeded for step %q", maxCompensationAttempts, step.ID)
 			}
 		}
 
