@@ -54,11 +54,51 @@
     (`POST /v1/shadow/sessions/{id}/evidence`);
   - `seigo inference serve`, opt-in: request priorities for vLLM and SGLang, and
     drafted reads.
-- 96 mutants cover the above (317 overlay mutants in total). See evidence §2.12
-  to §2.15 for tests and gaps.
+- **`seigo example-target`**, a stand-in API and MCP server that moves nothing.
+  The `seigo.yaml` that `seigo init` writes points at it, and the README's
+  Quickstart runs as it is written.
+- **`seigo verify --key <signing.pub>`** (repeatable) checks a proof against keys
+  that you trust, also when the signing key changed during the run.
+- **Landlock in the `unshare` profile.** Candidates can open only the job's files
+  and the system's programs, and not the verifier's key. `--sandbox-read <dir>`
+  adds a directory with tools.
+- **[Operations](docs/operations.md):** backup and restore, and changing the
+  signing key. Both are run as tests.
+- 121 mutants cover the above (342 overlay mutants in total). See evidence §2.12
+  to §2.16 for tests and gaps.
 
 ### Changed
 
+- **A server with tenants refuses principals that have none.** Once
+  `principal_tenants` names anyone, every principal has to be in it, operators
+  and `global_operators` too. Others get `403 tenant_unbound`; before, they
+  were in `default`. `seigo serve` names them when it starts. A server without
+  `principal_tenants` works as before.
+- **Events have a new schema (`"2"`)**, whose digest starts with a domain, like
+  every other signature of Seigo. Old events still verify. Verifiers and SDKs of
+  earlier versions refuse the new ones, so update them together with the server.
+- **`max_open_uncertain` counts calls in flight as well**, and holds for calls
+  that arrive together. With a limit of 1, calls run one at a time. A call that
+  finds no room gets `503 circuit_breaker_open` with `Retry-After` and may be sent
+  again under its key. An approved run is not limited.
+- **A workflow step fails only when the policy denied it** or its effect failed.
+  After any other refusal, such as an expired token or a revoked lease, it waits,
+  because an earlier attempt may have had the effect. Alert on the code: waiting
+  alone does not end it.
+- **`--sandbox-profile unshare` needs Landlock.** On a kernel without it, `seigo
+  verifier serve` starts only with `--allow-files-exposed`. With it, tests no
+  longer see `/tmp`, `/opt`, `/dev/shm` or most of `/etc`.
+- **`seigo serve` refuses the placeholder tokens** of old service templates. The
+  templates hold no token now: they read a file that only you can read.
+- `VerifyBundleWithKeys` makes every check that `VerifyBundle` makes, and the
+  other way round. Both refuse a bundle without a run ID and signatures that are
+  not canonical base64.
+- **Removed: the authority incarnation fence** (`MinAuthorityIncarnation`,
+  `proof.KeyRing`, `VerifyBundleWithKeyRing`). Nothing ever set an incarnation,
+  so it protected nothing. A new signing key is what ends old leases, tokens
+  and witnesses.
+- Schema v11 adds indexes. It is applied at the first start, which can take a
+  while on a large `runs` table and blocks writes to it.
 - **`POST /v1/tx/{id}/compensate` needs `--allow-shell-actions`** when it has an
   inverse to run, like repair. Otherwise it answers `403
   shell_actions_disabled`, changes nothing and names the inverses. `seigo tx
@@ -95,6 +135,18 @@
 
 ### Fixed
 
+- **Migrations** commit together with their version, and several processes can
+  open a new or old database at the same time. A crash could leave one half
+  applied, and SQLite ignored every error with "duplicate column" in it.
+- `GET /v1/runs` looks for the tenant's own runs. A busy tenant could push those
+  of others out of the list.
+- SQLite reads no longer wait for the writer.
+- A run from before v0.8 under another principal's key no longer blocks a caller
+  that happens to send the same call.
+- `/v1/events` keeps no list of the runs it has seen, and reads on without a
+  pause while it is behind.
+- `seigo receipt verify <file> --trusted-key <pem>` works with the flags after
+  the file, as documented.
 - **`-0` in a child scope's exit** passed as a second spelling of `0` and
   bypassed the 64-bit cap. The cap is now also exact at 2^64.
 - Rate windows compared times as text, so a call near the edge of a window

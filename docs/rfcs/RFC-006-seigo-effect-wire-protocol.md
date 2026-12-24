@@ -121,7 +121,8 @@ comes from mTLS or the bearer principal (RFC-003 §4.4).
 
 Status mapping: `202` awaiting approval, `409` blocked blind replay / conflict
 / stale epoch, `403` policy, lease, IFC or quarantine denial, `502` uncertain
-outcome, `503` circuit open. Error bodies are
+outcome, `503` circuit open (with `Retry-After` if calls in flight fill it: send
+the same key again). Error bodies are
 `{"error": "<code>", "detail": "…", "run_id": "…", "state": "…"}`. The codes
 are a closed set exported as `protocol.Err*` constants.
 
@@ -175,6 +176,12 @@ A portable, offline-verifiable statement of what Seigo observed:
 2. the embedded event chain (`proof.VerifyBundleWithKeys`);
 3. that `run.state` equals the state implied by the last event;
 4. that `operation_key` equals the key recomputed from `descriptor`.
+
+**Event digest.** An event with `schema_version` `"2"` is signed over
+`SHA-256("seigo.event.v1\0" ‖ canonical(event without event_hash and signature))`.
+Events from before v1.0 have `"1"` and no prefix, and still verify. Any other
+version is refused, and so is a `"1"` that follows a `"2"` in one chain. The
+`receipt_events` cases in `protocol/vectors/v1/vectors.json` cover this.
 
 As with proofs (README "Trust and recovery limits"), a receipt shows the
 integrity and provenance of what Seigo observed. It does not prove the
