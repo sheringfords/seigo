@@ -20,8 +20,14 @@
   --sandbox-profile docker|podman --sandbox-image <image>` or `unshare`. They
   have no network, so replays and PostgreSQL copies still need `--sandbox`.
 - CI runs the PostgreSQL shadow tests, and the Docker profile on real Docker.
-- 25 mutants cover the above (246 overlay mutants in total). See evidence §2.12
-  for tests and gaps.
+- **A bit ledger for child scopes.** Every `POST /v1/ifc/scopes` is charged to
+  its principal, for good. The allowance is `appa_budget_bits` (default 1024).
+  Operators add to it, or allow named labels to be declassified, with `POST
+  /v1/ifc/budget-grants`. `GET /v1/ifc/budget` shows it. See RFC-004 §2.1.
+- A risk classifier's answer is kept as a signed `risk_classified` event.
+- `spec/APPALedger.tla`, and saga steps in `spec/SeigoKernel.tla`.
+- 43 mutants cover the above (264 overlay mutants in total). See evidence §2.12
+  and §2.13 for tests and gaps.
 
 ### Changed
 
@@ -34,6 +40,17 @@
   - git leases it holds during the upgrade cannot be released, and end by
     themselves within five minutes;
   - the target sees the key with its tenant inside `X-Seigo-Fence-Token`.
+- **A child scope no longer declassifies.** If the child saw `secret`,
+  `secret:*` or `domain:*` data, those labels follow its value into the parent,
+  whose egress may then be blocked. To avoid that, fork under a grant that
+  names the labels.
+- Every refused exit of a child scope is `403 appa_exit_refused` without
+  detail. It replaces `appa_exit_nonconforming`, `appa_exit_shape_changed` and,
+  on this route, `ifc_scope_inactive`.
+- **A lease with `max_amount` refuses calls that state no amount**, or that also
+  name it in the query string.
+- **A run can back one saga step only**, over all sagas.
+- `lease.VerifyOfflineWithRevocations` is removed.
 - `X-Seigo-Resource-Key` and the stdio proxy refuse keys that begin with
   `gitfence/` or `server/checkpoint/`: Seigo's own locks.
 - `seigo proxy` withholds a `tools/list` answer that it cannot read or record.
@@ -42,6 +59,10 @@
 
 ### Fixed
 
+- **`-0` in a child scope's exit** passed as a second spelling of `0` and
+  bypassed the 64-bit cap. The cap is now also exact at 2^64.
+- Rate windows compared times as text, so a call near the edge of a window
+  could be counted wrongly.
 - Shadow sessions failed on PostgreSQL 16 with `operator is not unique: text ||
   "char"` as soon as the schema was read.
 
