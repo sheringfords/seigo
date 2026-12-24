@@ -2307,8 +2307,8 @@ var mutants = []mutant{
 	{
 		name: "Legacy key finds the run of another principal", invariant: "I1",
 		file: "internal/server/keys.go",
-		old:  "if !p.Enforced || run.Inputs[\"_seigo_submitter\"] == p.Principal {",
-		new:  "if !p.Enforced || run.Inputs[\"_seigo_submitter\"] == p.Principal || true {",
+		old:  "!p.Enforced || sub == \"\" || sub == protocol.UnauthenticatedPrincipal || sub == p.Principal {",
+		new:  "!p.Enforced || sub == \"\" || sub == protocol.UnauthenticatedPrincipal || sub == p.Principal || true {",
 		pkg:  "./internal/server", run: "^TestDerivedKeys_LegacyRunOfAnotherPrincipal$",
 	},
 	{
@@ -2450,6 +2450,62 @@ var mutants = []mutant{
 		old:  "g.drop(e.reg.ExecutionID) // its old token stops working",
 		new:  "",
 		pkg:  "./internal/adapters/codemode", run: "^TestTokenLookup$",
+	},
+	{
+		name: "Server keeps the lease call of a refused dispatch", invariant: "I4",
+		file: "internal/server/server.go",
+		old:  "if gc != nil && gc.refundLease != nil {",
+		new:  "if gc != nil && gc.refundLease != nil && false {",
+		pkg:  "./internal/server", run: "^TestCircuitRefusalCostsNoLeaseCall$",
+	},
+	{
+		name: "Engine keeps the lease call of a refused dispatch", invariant: "I4",
+		file: "internal/engine/engine.go",
+		old:  "if rErr := refund(); rErr != nil {",
+		new:  "if rErr := func(func() error) error { return nil }(refund); rErr != nil {",
+		pkg:  "./internal/engine", run: "^TestCircuitRefusalCostsNoLeaseCall$",
+	},
+	{
+		name: "Stdio proxy keeps the lease call of a refused dispatch", invariant: "I4",
+		file: "internal/proxy/proxy.go",
+		old:  "if err := refund(); err != nil {",
+		new:  "if err := func(func() error) error { return nil }(refund); err != nil {",
+		pkg:  "./internal/proxy", run: "^TestStdioCircuitCountsCallsInFlight$",
+	},
+	{
+		name: "Refund gives the call back to the ancestors only", invariant: "I4",
+		file: "internal/lease/lease.go",
+		old:  "charged := append(persistedAncestors, l.ID)",
+		new:  "charged := persistedAncestors",
+		pkg:  "./internal/server", run: "^TestCircuitRefusalCostsNoLeaseCall$",
+	},
+	{
+		name: "Refund goes below zero", invariant: "I4",
+		file: "internal/store/relational_sqlite.go",
+		old:  "WHERE lease_id = ? AND used_calls > 0`",
+		new:  "WHERE lease_id = ?`",
+		pkg:  "./internal/store", run: "^TestRelational50GoroutineConcurrencySQLite$",
+	},
+	{
+		name: "Restored run takes its action name as resource", invariant: "I3",
+		file: "internal/guard/kernel.go",
+		old:  "res := inputs[\"_guard_default_resource\"]; res != \"\" {",
+		new:  "res := inputs[\"_guard_default_resource\"]; res != \"\" && false {",
+		pkg:  "./internal/server", run: "^TestApprovedRunKeepsItsResource$",
+	},
+	{
+		name: "Legacy run without authentication is passed over", invariant: "I1",
+		file: "internal/server/keys.go",
+		old:  " || sub == protocol.UnauthenticatedPrincipal",
+		new:  "",
+		pkg:  "./internal/server", run: "^TestDerivedKeys_LegacyRunWithoutAuthentication$",
+	},
+	{
+		name: "Profile hides that Unix sockets are open", invariant: "SP3",
+		file: "internal/shadow/sandbox.go",
+		old:  "(!p.confined || p.landlock < landlockSocketsABI)",
+		new:  "!p.confined",
+		pkg:  "./internal/shadow", run: "^TestIsolationSaysWhatTheKernelDoes$",
 	},
 }
 
