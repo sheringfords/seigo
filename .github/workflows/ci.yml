@@ -10,7 +10,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: postgres:16
+        image: postgres:18
         env:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: postgres
@@ -49,6 +49,46 @@ jobs:
         env:
           SEIGO_TEST_PG_DSN: postgres://postgres:postgres@127.0.0.1:5432/seigo_test?sslmode=disable
         run: go test -race -count=1 -v ./internal/store/...
+      # Last user of the database: these tests create roles and databases, and
+      # close every database of the cluster to PUBLIC, as Seigo asks for.
+      - name: PostgreSQL Shadow Production Tests
+        env:
+          SEIGO_SHADOW_PG_DSN: postgres://postgres:postgres@127.0.0.1:5432/postgres?sslmode=disable
+        shell: bash # with pipefail
+        run: |
+          # Ensure pg_dump / pg_restore (>= server major version 16) are available.
+          if ! command -v pg_dump >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y postgresql-client
+          fi
+          PG_BIN="$(dirname "$(command -v pg_dump)")"
+          for d in /usr/lib/postgresql/*/bin; do
+            if [ -x "$d/pg_dump" ]; then PG_BIN="$d"; fi
+          done
+          export SEIGO_SHADOW_PG_BIN="$PG_BIN"
+          "$SEIGO_SHADOW_PG_BIN/pg_dump" --version
+          go test -race -count=1 -v -p 1 -run '^(TestShadow.*Postgres.*|TestPostgresDigests)$' ./internal/server ./internal/shadow | tee "$RUNNER_TEMP/pg-shadow.log"
+          # A test that skips itself is not a passed test here.
+          ! grep -q -- '--- SKIP' "$RUNNER_TEMP/pg-shadow.log"
+      - name: Verifier sandbox profile on real Docker
+        env:
+          SEIGO_TEST_SANDBOX: docker
+          SEIGO_TEST_SANDBOX_IMAGE: postgres:18
+        run: go test -count=1 -v -run '^TestSandboxProfileLive$' ./internal/shadow
+      # Ubuntu 24.04 lets AppArmor stop ordinary users from creating user
+      # namespaces. The profile refuses to start there; see
+      # docs/remote-worker-profile.md.
+      - name: Verifier network namespace profile (deny all, then loopback only)
+        env:
+          SEIGO_TEST_SANDBOX: unshare
+        shell: bash
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          go run ./cmd/seigo verifier check-sandbox --sandbox-profile unshare
+          go run ./cmd/seigo verifier check-sandbox --sandbox-profile unshare --sandbox-network loopback
+          for network in none loopback; do
+            SEIGO_TEST_SANDBOX_NETWORK=$network go test -count=1 -v -run '^TestSandboxProfileLive$' ./internal/shadow | tee "$RUNNER_TEMP/sandbox.log"
+            if grep -q -- '--- SKIP' "$RUNNER_TEMP/sandbox.log"; then exit 1; fi # "!" would not stop the loop
+          done
       - name: Deterministic 5,000-schedule simulation
         run: make sim
       - name: Build static binary & stress tests

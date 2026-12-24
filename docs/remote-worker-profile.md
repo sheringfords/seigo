@@ -50,10 +50,57 @@ seigo verifier enroll --worker-id verifier-1 --public-key <key> --state <dir>
 seigo verifier serve --worker-id verifier-1 --incarnation 1 \
   --key-file /etc/seigo-verifier/worker.key --authority-key /etc/seigo-verifier/signing.pub \
   --listen 0.0.0.0:7800 --tls-cert cert.pem --tls-key key.pem \
-  --sandbox "/usr/local/bin/run-candidate"
+  --sandbox-profile docker --sandbox-image candidate-tests:1
 ```
 
-**`--sandbox` should start a fresh container for every command**, or give it
+**`--sandbox-profile docker` or `podman`** starts a new container for every
+command: no network, no capabilities, a read-only image, 256 processes, 512 MB
+of memory, this worker's own user, and only the job's directory and database
+copy from this machine. The image needs the tools that `verify_command` uses,
+and must be on the machine already: it is never pulled. The container is removed
+when the command ends or is out of time. The worker must not run as root, and
+tries the profile before it starts to listen.
+
+**A profile cannot run a replay or use a PostgreSQL copy**, because both need a
+network. It refuses such orders. Use `--sandbox` for them, or for other limits.
+
+**`--sandbox-profile unshare`** (Linux, no image, needs `unshare` of util-linux)
+gives each command new user, PID, mount, IPC and network namespaces, and ends
+all its processes. The network namespace has no way out:
+
+- `--sandbox-network none` (default): no interface is up.
+- `--sandbox-network loopback`: `127.0.0.1` works, but only between the
+  processes of one command, for tests that start a server of their own. The
+  verifier's own loopback is another one, so a replay is still refused.
+
+Before every command, a small helper inside the namespaces (Seigo itself) checks
+that nothing but loopback is up, gives up all capabilities and forbids new ones.
+If something is wrong, the command does not run.
+
+This profile hides **no files**: the candidate runs as the worker's user and can
+read the worker's key. For the same reason it can use a Unix socket that this
+user can open, for example Docker's, and **that is a way out of the network
+namespace**. Run the verifier as a user who has none. For code that you do not
+trust, use a container.
+
+It needs a kernel that lets ordinary users create user namespaces. Ubuntu 23.10
+and later stop that with AppArmor; allow it with an AppArmor profile for
+`unshare`, or for the whole machine with `sysctl
+kernel.apparmor_restrict_unprivileged_userns=0`.
+
+**See what a machine can do** before you choose. This tries the profiles and
+exits with 1 if none works, or if the one you name does not. On macOS, `unshare`
+is reported as unavailable, and `verifier serve` refuses to start with it.
+
+```bash
+seigo verifier check-sandbox --sandbox-image candidate-tests:1
+seigo verifier check-sandbox --sandbox-profile unshare --sandbox-network loopback
+```
+
+### Your own sandbox
+
+`--sandbox "/usr/local/bin/run-candidate"` takes the place of a profile. **It
+should start a fresh container for every command**, or give it
 its own PID namespace and cgroup, with no network. Seigo puts these words before
 the command and starts it in the job's directory. `run-candidate` is yours to
 write. It has to:
@@ -93,10 +140,30 @@ machine empty.
 **Replace a verifier** when it may be compromised, or was cloned or restored
 from a snapshot: enroll it again with `--replaces <current incarnation>` and
 start the new one with the new number. The old process is refused from then on,
-and what it verified before can no longer be promoted. If somebody may have
-read its key, make a new key too: a clone that has the same key and learns the
-new number is the same worker to Seigo. `seigo verifier revoke` ends one, and
-`seigo quarantine verifier-1` stops one at once.
+and what it verified before can no longer be promoted. If somebody may have read its
+key, make a new key too. `seigo verifier revoke` ends one, and `seigo quarantine
+verifier-1` stops one at once.
+
+### Copies of a verifier
+
+A copy has the same key and the same incarnation, so its signature is genuine.
+Its history is not. Every attestation has a number (`chain_seq`) and names the
+chain of all that its verifier signed before (`prev_attestation_digest`). Seigo
+keeps the last link. When a verifier and its copy have **both** answered, the
+second one continues from a link that Seigo does not have. Then Seigo refuses
+both, sends them no more database copies, and promotes nothing that this
+incarnation verified. Find out what happened, and enroll with `--replaces`.
+
+- The verifier keeps its end of the chain next to its key (`<key file>.chain`,
+  or `--chain-file`). It must be able to write there. If the file is lost or the
+  machine is restored from a snapshot, Seigo sees a copy: enroll it again.
+- Lost answers, answers in another order and restarts are not mistaken for a
+  copy. After more than 64 lost answers in a row, it has to be enrolled again.
+- **A copy that answers alone is not detected**, because the original never
+  contradicts it. Whoever has the key and the chain and can also redirect
+  `verifier_url` is the verifier. Protect the key.
+- Update Seigo and its verifiers together: attestations without a chain are
+  refused.
 
 ## 3. Check it
 
@@ -128,8 +195,9 @@ ends in `502 verifier_failed` with no witness.
 
 ## What it does not do
 
-- **Seigo brings no sandbox.** `--sandbox` is only the words put before each
-  command. You choose what they do. Use a fresh container per command (see above). A
+- **Seigo is not the sandbox.** A profile asks Docker, Podman or the kernel for
+  isolation and does not test that it holds. `--sandbox` is only the words put
+  before each command. A
   candidate that can read the worker's key can sign its own passing result, and
   one that leaves a process behind can tamper with later jobs. `--allow-unsandboxed` accepts exactly that risk.
 - **Network access is yours to block.** A candidate that reaches the internet

@@ -11,7 +11,7 @@ package server
 // read cache, principal revocation) against an httptest upstream. The
 // passthrough cache only stores results of reads that actually ran with full
 // admission; it is not draft execution. The Speculator (draft execution) is
-// a library and is not wired into any route, so it is disabled for every
+// a library and is not wired into any route of this server, so it is disabled for every
 // deployment by construction.
 
 import (

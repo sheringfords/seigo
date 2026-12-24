@@ -67,6 +67,7 @@ def main():
         raise AssertionError("accepted tampered receipt")
     print("PASS seigo.conformance.v1: JCS, namespaced keys, downstream keys, fences, pinned Ed25519 receipt and tamper rejection")
     profile_vectors()
+    workflow_vectors()
 
 
 def profile_vectors():
@@ -85,6 +86,26 @@ def profile_vectors():
         assert canon == case["canonical"], label + ": canonical " + canon
         assert key == case["canonical_key"], label + ": key " + key
     print("PASS seigo.profile.v1 (Python): %d cases" % len(profile["cases"]))
+
+
+
+def workflow_vectors():
+    """seigo.adapters.workflow.v1: step keys and answers agree with Go and TS."""
+    from seigo.workflow import classify, directive, step_key
+    vectors = json.loads((Path(__file__).resolve().parents[2] / "protocol/vectors/adapters/workflow.json").read_text())
+    names = ("engine", "namespace", "workflow_id", "step_id")
+    for case in vectors["keys"]:
+        assert step_key(*(case[n] for n in names)) == case["key"], case
+    for case in vectors["invalid"]:
+        try:
+            step_key(*(case[n] for n in names))
+        except ValueError:
+            continue
+        raise AssertionError("accepted an incomplete step")
+    for case in vectors["answers"]:
+        outcome, code = classify(case["status"], case["headers"], case["body"])
+        assert (outcome, directive(outcome, code)) == (case["outcome"], case["directive"]), case["name"]
+    print("PASS seigo.adapters.workflow.v1 (Python): %d keys, %d answers" % (len(vectors["keys"]), len(vectors["answers"])))
 
 
 if __name__ == "__main__":

@@ -7,13 +7,15 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/sheringfords/seigo/internal/admission"
+	"github.com/sheringfords/seigo/internal/guard"
 	"github.com/sheringfords/seigo/internal/notify"
 	"github.com/sheringfords/seigo/internal/store"
 	"github.com/sheringfords/seigo/internal/tx"
 )
 
 func (s *Server) lockCheckpoint(w http.ResponseWriter, r *http.Request, session string) (func(), bool) {
-	token, err := s.concurrency.Acquire("server/checkpoint/"+session, newRunID(), "control-plane", 0, 30*time.Second)
+	token, err := s.concurrency.Acquire(guard.CheckpointLockPrefix+session, newRunID(), "control-plane", 0, 30*time.Second)
 	if err != nil {
 		writeJSON(w, http.StatusConflict, map[string]any{"error": "checkpoint update in progress"})
 		return func() {}, false
@@ -21,28 +23,13 @@ func (s *Server) lockCheckpoint(w http.ResponseWriter, r *http.Request, session 
 	return func() { _ = s.concurrency.Abort(token) }, true
 }
 
-type checkpointState struct {
-	ActiveEpoch     uint64          `json:"active_epoch"`
-	ActiveBranch    string          `json:"active_branch"`
-	MaxEpoch        uint64          `json:"max_epoch"`
-	SupersededEpoch map[uint64]bool `json:"superseded_epoch"`
-	RolledBack      map[string]bool `json:"rolled_back_br"`
-}
+type checkpointState = admission.CheckpointState
 
 // errUnknownCheckpointSession: the session was never started.
-var errUnknownCheckpointSession = errors.New("unknown checkpoint session")
+var errUnknownCheckpointSession = admission.ErrUnknownSession
 
 func (s *Server) checkpoint(ctx context.Context, session string) (checkpointState, error) {
-	raw, exists, err := s.store.GetKV(ctx, "checkpoint_epochs", session)
-	if err != nil {
-		return checkpointState{}, err
-	}
-	if !exists {
-		return checkpointState{}, errUnknownCheckpointSession
-	}
-	var st checkpointState
-	err = json.Unmarshal(raw, &st)
-	return st, err
+	return s.runEpochs().Checkpoint(ctx, session)
 }
 
 type memoryRollback struct {

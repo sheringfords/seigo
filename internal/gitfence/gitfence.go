@@ -18,6 +18,7 @@ import (
 
 	"github.com/sheringfords/seigo/internal/concurrency"
 	"github.com/sheringfords/seigo/internal/store"
+	"github.com/sheringfords/seigo/internal/tenancy"
 )
 
 var ErrOverlap = errors.New("gitfence: overlapping edit intent")
@@ -165,18 +166,45 @@ type registry struct {
 
 var registries sync.Map // shared by wrappers of the same in-memory controller
 
+// LockPrefix starts every resource lock this package takes.
+const LockPrefix = "gitfence/"
+
+type memoryKey struct {
+	exact  *concurrency.Controller
+	tenant string
+}
+
 // Controller adds hierarchical admission to the existing exact-key controller.
 type Controller struct {
 	exact   *concurrency.Controller
 	backend store.Backend
 	memory  *registry
+	tenant  string
+}
+
+// ForTenant returns the controller of one tenant's intents. Intents of
+// different tenants never overlap, whatever their scopes; the default tenant
+// uses the names of an unscoped controller.
+func (c *Controller) ForTenant(tenant string) *Controller {
+	if tenant == tenancy.Default {
+		tenant = ""
+	}
+	if tenant == c.tenant {
+		return c
+	}
+	out := &Controller{exact: c.exact, backend: c.backend, tenant: tenant}
+	if c.backend == nil {
+		r, _ := registries.LoadOrStore(memoryKey{c.exact, tenant}, &registry{})
+		out.memory = r.(*registry)
+	}
+	return out
 }
 
 func New(c *concurrency.Controller) *Controller {
 	if c == nil {
 		c = concurrency.NewController()
 	}
-	r, _ := registries.LoadOrStore(c, &registry{})
+	r, _ := registries.LoadOrStore(memoryKey{exact: c}, &registry{})
 	return &Controller{exact: c, memory: r.(*registry)}
 }
 
@@ -189,7 +217,7 @@ func NewWithBackend(be store.Backend) *Controller {
 }
 func (c *Controller) update(ctx context.Context, fn func([]entry) ([]entry, error)) error {
 	if c.backend != nil {
-		return c.backend.UpdateKV(ctx, "gitfence.v1", "intents", func(raw []byte, exists bool) ([]byte, error) {
+		return c.backend.UpdateKV(ctx, "gitfence.v1", tenancy.Scope(c.tenant, "intents"), func(raw []byte, exists bool) ([]byte, error) {
 			var entries []entry
 			if exists {
 				if err := json.Unmarshal(raw, &entries); err != nil {
@@ -220,6 +248,8 @@ type Lease struct {
 	Scopes  []string
 	Intents []IntentSpec
 	Tokens  []concurrency.FenceToken
+	// Tenant owns the lease; empty for the default tenant.
+	Tenant string `json:",omitempty"`
 }
 
 // Acquire atomically admits all write scopes or none. Admission locks include every
@@ -295,7 +325,7 @@ func (c *Controller) AcquireIntents(ctx context.Context, specs []IntentSpec, run
 		}
 		var acquireErr error
 		for _, k := range keys {
-			tok, err := c.exact.Acquire("gitfence/admit/"+k, id, agentID, 0, concurrency.MaxLockTTL)
+			tok, err := c.exact.Acquire(tenancy.Scope(c.tenant, LockPrefix+"admit/"+k), id, agentID, 0, concurrency.MaxLockTTL)
 			if err != nil {
 				acquireErr = err
 				break
@@ -328,14 +358,14 @@ func (c *Controller) AcquireIntents(ctx context.Context, specs []IntentSpec, run
 		rawScopes = append(rawScopes, p.spec.Scope)
 	}
 	slices.Sort(rawScopes)
-	lease := &Lease{ID: id, RunID: runID, AgentID: agentID, Scopes: rawScopes, Intents: normSpecs}
+	lease := &Lease{Tenant: c.tenant, ID: id, RunID: runID, AgentID: agentID, Scopes: rawScopes, Intents: normSpecs}
 	// Acquire exact per-scope tokens for write intents (and unique read lock keys for read intents).
 	for _, p := range parsed {
-		lockKey := "gitfence/edit/" + p.spec.Scope
+		lockKey := LockPrefix + "edit/" + p.spec.Scope
 		if p.spec.Mode == ModeRead {
-			lockKey = "gitfence/read/" + p.spec.Scope + "/" + id
+			lockKey = LockPrefix + "read/" + p.spec.Scope + "/" + id
 		}
-		tok, err := c.exact.Acquire(lockKey, id, agentID, 0, ttl)
+		tok, err := c.exact.Acquire(tenancy.Scope(c.tenant, lockKey), id, agentID, 0, ttl)
 		if err != nil {
 			return nil, errors.Join(err, release(lease.Tokens))
 		}
@@ -410,7 +440,7 @@ func (c *Controller) Release(ctx context.Context, l *Lease) error {
 			return err
 		}
 	}
-	return c.update(ctx, func(entries []entry) ([]entry, error) {
+	return c.ForTenant(l.Tenant).update(ctx, func(entries []entry) ([]entry, error) {
 		return slices.DeleteFunc(entries, func(e entry) bool { return e.ID == l.ID }), nil
 	})
 }

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -16,10 +17,12 @@ import (
 	"github.com/sheringfords/seigo/internal/concurrency"
 	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/epoch"
+	"github.com/sheringfords/seigo/internal/gitfence"
 	"github.com/sheringfords/seigo/internal/lease"
 	"github.com/sheringfords/seigo/internal/policy"
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/store"
+	"github.com/sheringfords/seigo/internal/tenancy"
 )
 
 var (
@@ -52,6 +55,8 @@ type Request struct {
 	Method          string
 	Transport       string
 	WorkloadID      string
+	// Tenant owns the resource locks this request takes ("" = default).
+	Tenant string
 }
 
 // Kernel is the shared execution guard kernel invoked by CLI (engine), stdio MCP (proxy),
@@ -114,6 +119,30 @@ func ApplyEffect(gp config.GuardPolicy, class config.EffectClass) config.GuardPo
 	return gp
 }
 
+// LockKey is the key under which a tenant's resource is locked and versioned.
+// A key that already names a tenant is one the server authorized for a global
+// operator.
+func LockKey(tenant, resource string) string {
+	if strings.HasPrefix(resource, tenancy.Prefix) {
+		return resource
+	}
+	return tenancy.Scope(tenant, resource)
+}
+
+// ReservedLockKey reports whether a caller's resource key would name a lock
+// that Seigo takes for itself.
+func ReservedLockKey(resource string) bool {
+	for _, p := range []string{gitfence.LockPrefix, CheckpointLockPrefix} {
+		if strings.HasPrefix(resource, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// CheckpointLockPrefix starts the locks that serialize checkpoint updates.
+const CheckpointLockPrefix = "server/checkpoint/"
+
 // CheckQuarantine refuses a request whose agent, parent run, saga or own run
 // is quarantined.
 func (k *Kernel) CheckQuarantine(req Request) error {
@@ -175,7 +204,7 @@ func (k *Kernel) CheckExecutionAndAcquire(req Request, gp config.GuardPolicy, pa
 		if agent == "" {
 			agent = req.OwnerID
 		}
-		tok, err := k.Concurrency.Acquire(rk, holderRun, agent, req.ExpectedVersion, ttl)
+		tok, err := k.Concurrency.Acquire(LockKey(req.Tenant, rk), holderRun, agent, req.ExpectedVersion, ttl)
 		if err != nil {
 			return nil, fmt.Errorf("%w: %v", ErrResourceConflict, err)
 		}
@@ -207,6 +236,10 @@ func (k *Kernel) CheckExecutionAndAcquire(req Request, gp config.GuardPolicy, pa
 		if err != nil {
 			_ = k.AbortFence(fenceTok)
 			return nil, fmt.Errorf("%w: %v", ErrLeaseDenied, err)
+		}
+		if l.LimitsAmount() && queryNames(req.ActionName, amountField) {
+			_ = k.AbortFence(fenceTok)
+			return nil, fmt.Errorf("%w: the query string also states %q, and the lease limits it", ErrLeaseDenied, amountField)
 		}
 		if err := k.Leases.AuthorizeAndConsumeWithContext(&l, lease.AuthContext{
 			Action:      req.ActionName,
@@ -302,6 +335,7 @@ func RestoreFromRun(run store.RunRecord, defaultResource, ownerID string) Reques
 		ActionName:      run.ActionName,
 		DefaultResource: defaultResource,
 		OwnerID:         ownerID,
+		Tenant:          run.TenantID,
 	}
 	if inputs == nil {
 		return req
@@ -351,31 +385,54 @@ func ParseLease(raw string) (lease.Lease, error) {
 	return l, nil
 }
 
+// queryNames reports whether the request of an HTTP action
+// ("http:<target>:<method>:<path>?<query>") names field in its query string.
+// The target may read the amount there instead of in the body. A query that
+// cannot be parsed counts as naming it.
+func queryNames(action, field string) bool {
+	_, query, ok := strings.Cut(action, "?")
+	if !ok || !strings.HasPrefix(action, "http:") {
+		return false
+	}
+	q, err := url.ParseQuery(query)
+	if err != nil {
+		return true
+	}
+	last := field[strings.LastIndex(field, ".")+1:]
+	for name := range q {
+		if strings.EqualFold(name, field) || strings.EqualFold(name, last) {
+			return true
+		}
+	}
+	return false
+}
+
 // ExtractAmountStrict looks up amountField (supports dot-notation like "payment.amount")
 // and fails closed if a literal dotted key shadows a nested path or if the value is
-// non-numeric, NaN, Inf, or negative.
-func ExtractAmountStrict(params map[string]any, amountField string) (float64, error) {
+// non-numeric, NaN, Inf, or negative. An absent field gives nil, which a lease
+// that limits the amount refuses.
+func ExtractAmountStrict(params map[string]any, amountField string) (*float64, error) {
 	if params == nil {
-		return 0, nil
+		return nil, nil
 	}
 	if amountField == "" {
 		amountField = "amount"
 	}
 	v, ok, err := policy.LookupFieldStrict(params, amountField)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
 	if !ok {
-		return 0, nil
+		return nil, nil
 	}
 	f, valid := policy.StrictFloat(v)
 	if !valid {
-		return 0, fmt.Errorf("unparsable or non-finite amount field %q: %v", amountField, v)
+		return nil, fmt.Errorf("unparsable or non-finite amount field %q: %v", amountField, v)
 	}
 	if f < 0 {
-		return 0, fmt.Errorf("negative amount field %q: %v", amountField, f)
+		return nil, fmt.Errorf("negative amount field %q: %v", amountField, f)
 	}
-	return f, nil
+	return &f, nil
 }
 
 // StartLeaseRenewer starts a background goroutine that periodically calls

@@ -1,0 +1,317 @@
+{
+  "schema": "seigo.adapters.workflow.v1",
+  "keys": [
+    {
+      "engine": "temporal",
+      "namespace": "default",
+      "workflow_id": "order-1",
+      "step_id": "charge",
+      "key": "wf1_1c1f1af884e1a5e86fafd191b21ca02579d7943fabf9c0381b79a40f7079a17d"
+    },
+    {
+      "engine": "temporal",
+      "namespace": "default",
+      "workflow_id": "order-1c",
+      "step_id": "harge",
+      "key": "wf1_15bcbe928cb06617f6370c5e07a7cf3e8989bb736d05af3c36272b795528dad3"
+    },
+    {
+      "engine": "temporal",
+      "namespace": "defaulto",
+      "workflow_id": "rder-1",
+      "step_id": "charge",
+      "key": "wf1_ef18d9044046e64ceb107888c9b89151cdfe8bab3ba6d11206fed39132fc2fe9"
+    },
+    {
+      "engine": "restate",
+      "namespace": "default",
+      "workflow_id": "order-1",
+      "step_id": "charge",
+      "key": "wf1_c6248fb66855a04473d5b7b2ce45a45602e359cf1bf414f47023843ca8f7e4b1"
+    },
+    {
+      "engine": "temporal",
+      "namespace": "default",
+      "workflow_id": "order-1",
+      "step_id": "2",
+      "key": "wf1_135aee14a64d49b1dd38ae7dfa643afa306e38b7b900609a53e6bc6f7c80ee99"
+    },
+    {
+      "engine": "temporal",
+      "namespace": "prod",
+      "workflow_id": "commande-é-注文",
+      "step_id": "payer",
+      "key": "wf1_125dad43e57687c3a25855bfd7986717a42c988fd94af977d904f4963d542ea5"
+    }
+  ],
+  "invalid": [
+    {
+      "engine": "temporal",
+      "namespace": "default",
+      "workflow_id": "order-1",
+      "step_id": ""
+    },
+    {
+      "engine": "",
+      "namespace": "default",
+      "workflow_id": "order-1",
+      "step_id": "charge"
+    }
+  ],
+  "answers": [
+    {
+      "name": "effect reported",
+      "status": 200,
+      "headers": {
+        "X-Seigo-State": "REPORTED_SUCCESS"
+      },
+      "body": {
+        "id": 1
+      },
+      "outcome": "done",
+      "directive": "complete"
+    },
+    {
+      "name": "effect verified",
+      "status": 201,
+      "headers": {
+        "X-Seigo-State": "VERIFIED"
+      },
+      "body": {
+        "id": 1
+      },
+      "outcome": "done",
+      "directive": "complete"
+    },
+    {
+      "name": "target refused",
+      "status": 422,
+      "headers": {
+        "X-Seigo-State": "FAILED"
+      },
+      "body": {
+        "error": "operation_in_flight"
+      },
+      "outcome": "failed",
+      "directive": "fail"
+    },
+    {
+      "name": "tool reported an error",
+      "status": 200,
+      "headers": {
+        "X-Seigo-State": "FAILED"
+      },
+      "body": {
+        "result": {
+          "isError": true
+        }
+      },
+      "outcome": "failed",
+      "directive": "fail"
+    },
+    {
+      "name": "waits for approval",
+      "status": 202,
+      "headers": {
+        "X-Seigo-State": "AWAITING_APPROVAL"
+      },
+      "body": {
+        "approval_required": true
+      },
+      "outcome": "awaiting_approval",
+      "directive": "wait"
+    },
+    {
+      "name": "answer lost",
+      "status": 502,
+      "headers": {
+        "X-Seigo-State": "UNCERTAIN"
+      },
+      "body": {
+        "error": "uncertain_outcome"
+      },
+      "outcome": "uncertain",
+      "directive": "wait"
+    },
+    {
+      "name": "replay blocked",
+      "status": 409,
+      "headers": {
+        "X-Seigo-State": "UNCERTAIN"
+      },
+      "body": {
+        "error": "blocked_blind_replay"
+      },
+      "outcome": "uncertain",
+      "directive": "wait"
+    },
+    {
+      "name": "uncertain whatever the status",
+      "status": 403,
+      "headers": {
+        "X-Seigo-State": "UNCERTAIN"
+      },
+      "body": {
+        "error": "policy_denied"
+      },
+      "outcome": "uncertain",
+      "directive": "wait"
+    },
+    {
+      "name": "reconciled as done",
+      "status": 200,
+      "headers": {
+        "X-Seigo-State": "RECONCILED"
+      },
+      "body": {
+        "reconciled": true
+      },
+      "outcome": "done",
+      "directive": "complete"
+    },
+    {
+      "name": "reconciled as absent",
+      "status": 409,
+      "headers": {
+        "X-Seigo-State": "RECONCILED"
+      },
+      "body": {
+        "error": "reconciled_non_succeeded"
+      },
+      "outcome": "failed",
+      "directive": "fail"
+    },
+    {
+      "name": "in flight",
+      "status": 409,
+      "headers": {
+        "X-Seigo-State": "DISPATCHED"
+      },
+      "body": {
+        "error": "operation_in_flight"
+      },
+      "outcome": "retry",
+      "directive": "retry"
+    },
+    {
+      "name": "lock held",
+      "status": 409,
+      "headers": {},
+      "body": {
+        "error": "resource_conflict"
+      },
+      "outcome": "retry",
+      "directive": "retry"
+    },
+    {
+      "name": "dispatch lease lost",
+      "status": 409,
+      "headers": {},
+      "body": {
+        "error": "dispatch_lease_lost"
+      },
+      "outcome": "retry",
+      "directive": "retry"
+    },
+    {
+      "name": "stale epoch",
+      "status": 409,
+      "headers": {},
+      "body": {
+        "error": "stale_epoch_replay"
+      },
+      "outcome": "refused",
+      "directive": "fail"
+    },
+    {
+      "name": "other arguments",
+      "status": 422,
+      "headers": {},
+      "body": {
+        "error": "idempotency_conflict"
+      },
+      "outcome": "refused",
+      "directive": "wait"
+    },
+    {
+      "name": "key of another caller",
+      "status": 403,
+      "headers": {},
+      "body": {
+        "error": "idempotency_key_forbidden"
+      },
+      "outcome": "refused",
+      "directive": "wait"
+    },
+    {
+      "name": "intent carried out under another key",
+      "status": 409,
+      "headers": {},
+      "body": {
+        "error": "business_intent_replanned"
+      },
+      "outcome": "refused",
+      "directive": "wait"
+    },
+    {
+      "name": "stored request altered",
+      "status": 409,
+      "headers": {},
+      "body": {
+        "error": "stored_request_corrupt"
+      },
+      "outcome": "refused",
+      "directive": "wait"
+    },
+    {
+      "name": "denied",
+      "status": 403,
+      "headers": {},
+      "body": {
+        "error": "policy_denied"
+      },
+      "outcome": "refused",
+      "directive": "fail"
+    },
+    {
+      "name": "no token",
+      "status": 401,
+      "headers": {},
+      "body": {
+        "error": "unauthorized"
+      },
+      "outcome": "refused",
+      "directive": "fail"
+    },
+    {
+      "name": "seigo error",
+      "status": 500,
+      "headers": {},
+      "body": {
+        "error": "disk full"
+      },
+      "outcome": "retry",
+      "directive": "retry"
+    },
+    {
+      "name": "too many requests",
+      "status": 429,
+      "headers": {},
+      "body": {
+        "error": "rate_limited"
+      },
+      "outcome": "retry",
+      "directive": "retry"
+    },
+    {
+      "name": "a read",
+      "status": 200,
+      "headers": {},
+      "body": {
+        "items": []
+      },
+      "outcome": "done",
+      "directive": "complete"
+    }
+  ]
+}

@@ -123,3 +123,63 @@ func TestGuardKernel_WildcardTxQuarantine_DottedShadow_FenceBeforeLease_Renewer(
 	}
 	stop()
 }
+
+// B2-2: under a lease with max_amount, a call whose amount is absent, not a
+// number, or also stated in the query string is refused, and the lease keeps
+// its budget.
+func TestLeaseAmountFailsClosed(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+	id, _, err := proof.LoadOrCreateIdentity(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	k := guard.New(st, id)
+	const post = "http:bank:post:/refunds"
+	actions := []string{post, post + "?amount=9000", post + "?note=x&AMOUNT=1", post + "?a=%zz", post + "?note=x"}
+	issue := func(maxAmount float64) string {
+		l, err := k.Leases.Issue(lease.Lease{AllowedActions: actions, MaxCalls: 2, MaxAmount: maxAmount,
+			ExpiresAt: time.Now().UTC().Add(time.Minute).Format(time.RFC3339Nano)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, _ := json.Marshal(l)
+		return string(raw)
+	}
+	limited, free := issue(50), issue(0)
+	gp := config.GuardPolicy{AmountField: "payment.amount"}
+	call := func(raw, action string, params map[string]any) error {
+		_, err := k.CheckExecutionAndAcquire(guard.Request{AgentID: "w", ActionName: action, RawLease: raw}, gp, params)
+		return err
+	}
+	pay := func(v any) map[string]any { return map[string]any{"payment": map[string]any{"amount": v}} }
+	for name, c := range map[string]struct {
+		action string
+		params map[string]any
+	}{
+		"no body":      {post, nil},
+		"absent":       {post, map[string]any{"total": 9000.0}},
+		"null":         {post, pay(nil)},
+		"text":         {post, pay("a lot")},
+		"over":         {post, pay(51.0)},
+		"in the query": {actions[1], pay(1.0)},
+		"query case":   {actions[2], pay(1.0)},
+		"broken query": {actions[3], pay(1.0)},
+	} {
+		if err := call(limited, c.action, c.params); !errors.Is(err, guard.ErrLeaseDenied) {
+			t.Errorf("%s: %v, want ErrLeaseDenied", name, err)
+		}
+	}
+	for _, a := range []string{post, actions[4]} { // both calls of the budget are left
+		if err := call(limited, a, pay(50.0)); err != nil {
+			t.Errorf("control %s: %v", a, err)
+		}
+	}
+	if err := call(free, actions[1], nil); err != nil {
+		t.Errorf("a lease without a limit needs no amount: %v", err)
+	}
+}

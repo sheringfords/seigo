@@ -330,6 +330,7 @@ CHECK_DEADLOCK FALSE
 CONSTANTS
     Runs = {r1, r2}
     Workers = {w1, w2}
+    Steps = {s1, s2}
     MaxRetries = 1
     RateLimit = 2
     MaxGen = 3

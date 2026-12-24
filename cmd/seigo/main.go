@@ -17,11 +17,13 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/sheringfords/seigo/internal/adapters/effect"
 	"github.com/sheringfords/seigo/internal/airlock"
 	"github.com/sheringfords/seigo/internal/alert"
 	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/engine"
 	"github.com/sheringfords/seigo/internal/guard"
+	"github.com/sheringfords/seigo/internal/ifc"
 	"github.com/sheringfords/seigo/internal/mcp"
 	"github.com/sheringfords/seigo/internal/notify"
 	"github.com/sheringfords/seigo/internal/proof"
@@ -107,6 +109,12 @@ func runCLI(args []string) int {
 		return cmdPolicy(args[1:])
 	case "shadow":
 		return cmdShadow(args[1:])
+	case "evidence":
+		return cmdEvidence(args[1:])
+	case "codemode":
+		return cmdCodemode(args[1:])
+	case "inference":
+		return cmdInference(args[1:])
 	case "verifier":
 		return cmdVerifier(args[1:])
 	default:
@@ -172,7 +180,7 @@ Usage:
   seigo [--state <dir>] [--webhook <url>] <command> [args...]
 
 Commands:
-  seigo init [--harness claude|codex|cursor|openclaw] [--service launchd|systemd] [--state <dir>]
+  seigo init [--harness claude|codex|cursor|openclaw|t3code|rex|executor [--write]] [--service launchd|systemd] [--state <dir>]
   seigo run <action> [--key <idempotency-key>] [--input k=v ...] [--approve] [--state <dir>] [--webhook <url>]
   seigo status <run-id> [--state <dir>]
   seigo list [--limit N] [--state <dir>]
@@ -181,19 +189,25 @@ Commands:
   seigo proof <run-id> [--format terminal|markdown|json] [--state <dir>]
   seigo verify <proof.json>
   seigo mcp [--state <dir>]
-  seigo proxy [--scope <name>] [--state <dir>] [--read-only-tools t1,t2] [--mutating-tools t3,t4] [--trust-tool-annotations] [--passthrough-methods m1,m2] [--timeout 60s] [--webhook <url>] -- <downstream-mcp-cmd> [args...]
+  seigo proxy [--scope <name>] [--state <dir>] [--read-only-tools t1,t2] [--mutating-tools t3,t4] [--trust-tool-annotations] [--passthrough-methods m1,m2] [--timeout 60s] [--principal <name>] [--session-id <id> --epoch <n> [--branch-id main]] [--resource-key <key>] [--webhook <url>] -- <downstream-mcp-cmd> [args...]
   seigo watch [--interval 500ms] [--json] [--from-start] [--state <dir>]
   seigo watch --osc7501 [--server http://127.0.0.1:7700]   (show runs as terminal status; token in SEIGO_TOKEN)
   seigo shadow <create|changes|verify|promote|status|discard|check-receipt>   (rehearse a change on copies of production, then promote it)
   seigo verifier <keygen|serve|enroll|revoke>   (run shadow verification on another host)
+  seigo evidence <keygen|sign>           (sign an external test engine's result for a shadow session)
+  seigo codemode serve                    (gate each tool call of model-written programs)
+  seigo inference serve                   (opt-in: vLLM/SGLang priorities and drafted reads)
   seigo serve [--listen 127.0.0.1:7700] [--state <dir>] [--dsn postgres://...] [--webhook <url>]
-  seigo tx <begin|step|commit-step|compensate|status|list> [args...]
+  seigo tx <begin|step|commit-step|commit|compensate|repair|resolve|status|list> [args...]
   seigo quarantine <agent-or-run-id> [--reason "..."] [--state <dir>]
   seigo doctor [--state <dir>]
+  seigo doctor --verify-first-op          (send one operation the whole way: gate, approval, retry, evidence; --target and --tool use a running server)
   seigo doctor --remote [--server http://127.0.0.1:7700]   (check a running server for unattended agents; token in SEIGO_TOKEN)
   seigo wrap <claude|codex|cursor|generic> [--scope <name>] [--state <dir>] -- <mcp-cmd> [args...]
   seigo serve [--listen 127.0.0.1:7700] [--dsn postgres://...] [--agent-token <tok>] [--agent-tokens name:tok,...] [--operator-token <tok>] [--allow-insecure-no-auth]
   seigo tx <begin|step|commit-step|commit|compensate|status|list> <tx-id> [flags]
+  seigo tx repair <tx-id> --step <failed-step> --reason "..." [--plan] [--allow-unverified]
+  seigo tx resolve <tx-id> --step <held-step> --outcome <applied|not_applied> --reason "..."
   seigo quarantine <agent-or-run-id> [--reason "..."] [--state <dir>] [--dsn <dsn>]
   seigo policy test [--json] [--allow-blind-spots] <policy.yaml> <fixtures.json>
 `)
@@ -635,12 +649,26 @@ func cmdProxy(args []string) int {
 	passthroughCSV := fs.String("passthrough-methods", "", "comma-separated exact MCP method names to forward without admission in addition to the default allowlist (e.g. resources/read,prompts/get); tools/call cannot be listed")
 	timeoutStr := fs.String("timeout", "60s", "per-call timeout waiting for downstream MCP response")
 	agentIDFlag := fs.String("agent-id", "", "agent identity for Airlock quarantine & provenance tracking")
+	principalFlag := fs.String("principal", "", "principal bound into derived operation keys; use the principal an HTTP server authenticates to share its keys (default: that of a server without authentication)")
+	sessionFlag := fs.String("session-id", "", "checkpoint session every call belongs to (with --epoch)")
+	epochFlag := fs.Uint64("epoch", 0, "active epoch of --session-id; calls are refused once it is superseded or abandoned")
+	branchFlag := fs.String("branch-id", "main", "active branch of --session-id")
+	resourceFlag := fs.String("resource-key", "", "resource every call writes: calls take its lock, and its frontier with --session-id")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
+	session := strings.TrimSpace(*sessionFlag)
+	if (session == "") != (*epochFlag == 0) {
+		fmt.Fprintln(os.Stderr, "error: --session-id and --epoch go together")
+		return 2
+	}
+	branch := strings.TrimSpace(*branchFlag)
+	if session == "" {
+		branch = ""
+	}
 	cmdArgs := fs.Args()
 	if len(cmdArgs) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: seigo proxy [--scope <name>] [--agent-id <id>] [--state <dir>] [--read-only-tools t1,t2] [--mutating-tools t3,t4] [--trust-tool-annotations] [--passthrough-methods m1,m2] [--timeout 60s] [--webhook <url>] -- <downstream-mcp-cmd> [args...]")
+		fmt.Fprintln(os.Stderr, "usage: seigo proxy [--scope <name>] [--agent-id <id>] [--state <dir>] [--read-only-tools t1,t2] [--mutating-tools t3,t4] [--trust-tool-annotations] [--passthrough-methods m1,m2] [--timeout 60s] [--principal <name>] [--session-id <id> --epoch <n> [--branch-id main]] [--resource-key <key>] [--webhook <url>] -- <downstream-mcp-cmd> [args...]")
 		return 2
 	}
 	timeout, err := time.ParseDuration(strings.TrimSpace(*timeoutStr))
@@ -689,7 +717,8 @@ func cmdProxy(args []string) int {
 		CallTimeout:          timeout,
 		WorkDir:              wd,
 		Config:               cfg,
-		Guard:                guard.Request{AgentID: resolvedAgentID},
+		Guard:                guard.Request{AgentID: resolvedAgentID, SessionID: session, Epoch: *epochFlag, BranchID: branch, ResourceKey: strings.TrimSpace(*resourceFlag)},
+		Principal:            *principalFlag,
 		Notifier:             notifier,
 		Store:                st,
 		Identity:             id,
@@ -803,12 +832,41 @@ func cmdDoctor(args []string) int {
 	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
 	stateFlag := fs.String("state", "", "shared state directory")
 	remote := fs.Bool("remote", false, "check that a running server fits the unattended remote worker profile")
-	base := fs.String("server", defaultServer(), "Seigo server URL for --remote (or set SEIGO_SERVER)")
+	base := fs.String("server", defaultServer(), "Seigo server URL for --remote and --target (or set SEIGO_SERVER)")
+	first := fs.Bool("verify-first-op", false, "send one operation the whole way and check gate, retry and evidence; without --target on a server of its own with a stand-in target")
+	target := fs.String("target", "", "verify-first-op: use this target of the server at --server. The operation is REAL; SEIGO_TOKEN is the agent's token")
+	tool := fs.String("tool", "", "verify-first-op: the MCP tool to call on --target")
+	toolArgs := fs.String("arguments", "{}", "verify-first-op: JSON arguments of --tool")
+	key := fs.String("key", "", "verify-first-op: the key of an earlier attempt, to continue it")
+	authority := fs.String("authority-key", "", "verify-first-op: the server's signing.pub, to check the evidence against")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
 	if *remote {
 		return doctorRemote(*base, os.Stdout)
+	}
+	if *first {
+		serverGiven := false
+		fs.Visit(func(f *flag.Flag) { serverGiven = serverGiven || f.Name == "server" })
+		if (*target == "") != (*tool == "") || *target == "" && (serverGiven || *key != "" || *authority != "") {
+			fmt.Fprintln(os.Stderr, "error: a running server needs --target and --tool: the operation is real, so you choose it")
+			return 2
+		}
+		self, err := os.Executable()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			return 1
+		}
+		check := &firstOp{out: os.Stdout, bin: self}
+		fmt.Printf("Seigo Doctor (v%s): first operation\n", version)
+		if *target == "" {
+			return check.own(context.Background())
+		}
+		if *key == "" {
+			*key = "first-op-" + randomToken()[:16]
+		}
+		return check.running(context.Background(), *base, os.Getenv("SEIGO_TOKEN"), *key, *authority,
+			effect.Call{Target: *target, Tool: *tool, Arguments: json.RawMessage(*toolArgs)})
 	}
 
 	wd := workDir()
@@ -1021,7 +1079,8 @@ func cmdServe(args []string) int {
 	operatorToken := fs.String("operator-token", "", "Bearer token for operator role (or set SEIGO_OPERATOR_TOKEN)")
 	operatorTokens := fs.String("operator-tokens", "", "named operator tokens as principal:token,principal2:token2")
 	allowInsecure := fs.Bool("allow-insecure-no-auth", false, "allow binding non-loopback address without auth tokens")
-	allowShell := fs.Bool("allow-shell-actions", false, "let HTTP approve/probe routes execute configured shell actions on this host (NOT sandboxed; no credential isolation)")
+	allowShell := fs.Bool("allow-shell-actions", false, "let the HTTP approve, probe, repair and compensate routes execute configured shell actions on this host (NOT sandboxed; no credential isolation)")
+	appaBits := fs.Int64("appa-default-budget-bits", ifc.DefaultBudgetBits, "bits that one principal's child scopes may let through, for good, without an operator's grant (overrides appa_budget_bits; 0: none)")
 	allowShadowVerify := fs.Bool("allow-local-shadow-verify", false, "let authenticated operators run a shadow session's verify command on this host (runs agent-written code, NOT sandboxed)")
 	tlsCert := fs.String("tls-cert", "", "server certificate PEM (requires --tls-key and --mtls-client-ca)")
 	tlsKey := fs.String("tls-key", "", "server private key PEM")
@@ -1037,6 +1096,17 @@ func cmdServe(args []string) int {
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
+
+	if *appaBits < 0 || *appaBits > ifc.MaxGrantBits {
+		fmt.Fprintf(os.Stderr, "error: --appa-default-budget-bits must be 0..%d\n", ifc.MaxGrantBits)
+		return 2
+	}
+	var appaOverride *int64 // only a flag that was given overrides seigo.yaml
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "appa-default-budget-bits" {
+			appaOverride = appaBits
+		}
+	})
 
 	tlsEnabled := *tlsCert != "" || *tlsKey != "" || *clientCA != ""
 	var tlsConfig *tls.Config
@@ -1221,6 +1291,7 @@ func cmdServe(args []string) int {
 		Version:       version,
 		// Shell actions are unsandboxed; server.New prints a loud warning when on.
 		AllowShellActions: *allowShell,
+		APPABudgetBits:    appaOverride,
 
 		AllowLocalShadowVerify: *allowShadowVerify,
 	})
@@ -1299,7 +1370,7 @@ func cmdServe(args []string) int {
 
 func cmdTx(args []string) int {
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: seigo tx <begin|step|commit-step|commit|compensate|status|list> [args...]")
+		fmt.Fprintln(os.Stderr, "usage: seigo tx <begin|step|commit-step|commit|compensate|repair|resolve|status|list> [args...]")
 		return 2
 	}
 	sub := args[0]
@@ -1314,6 +1385,10 @@ func cmdTx(args []string) int {
 	runID := fs.String("run", "", "associated Seigo run ID")
 	reason := fs.String("reason", "", "failure/compensation reason")
 	allowUnverified := fs.Bool("allow-unverified", false, "allow compensation actions without verify_cmd/reconcile")
+	planOnly := fs.Bool("plan", false, "repair: print the plan and change nothing")
+	outcome := fs.String("outcome", "", "resolve: applied or not_applied, as checked on the target")
+	attemptID := fs.String("attempt", "", "resolve: refuse unless this is still the step's current attempt")
+	txActor := fs.String("actor", "local-operator", "repair/resolve: operator label recorded in the signed events")
 
 	var posID string
 	rest := args[1:]
@@ -1401,6 +1476,10 @@ func cmdTx(args []string) int {
 		}
 		fmt.Printf("Compensated saga %s (state=%s, order=%v, orphaned=%d)\n", rep.TxID, rep.FinalState, rep.CompensatedOrder, rep.OrphanedDependents)
 		return 0
+	case "repair":
+		return txRepair(coord, be, id, posID, *stepID, *reason, *txActor, *allowUnverified, *planOnly)
+	case "resolve":
+		return txResolve(coord, be, id, posID, *stepID, *outcome, *reason, *txActor, *attemptID)
 	case "status":
 		s, err := coord.Get(posID)
 		if err != nil {

@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"sync"
@@ -30,8 +31,6 @@ var (
 	ErrWorkloadMismatch    = errors.New("lease_denied: workload binding mismatch")
 	ErrCaveatDenied        = errors.New("lease_denied: caveat not satisfied")
 	ErrUnknownCaveat       = errors.New("lease_denied: unknown caveat type")
-	ErrRevocationStale     = errors.New("lease_denied: revocation list is stale")
-	ErrRevocationReplay    = errors.New("lease_denied: revocation list sequence regression")
 )
 
 const (
@@ -219,6 +218,9 @@ func (m *Manager) Issue(spec Lease) (*Lease, error) {
 	if spec.MaxCalls <= 0 {
 		return nil, errors.New("max_calls must be positive")
 	}
+	if !(spec.MaxAmount >= 0) || math.IsInf(spec.MaxAmount, 0) {
+		return nil, errors.New("max_amount must be zero (no limit) or a positive number")
+	}
 	if _, err := time.Parse(time.RFC3339Nano, spec.ExpiresAt); err != nil {
 		return nil, fmt.Errorf("invalid expires_at: %w", err)
 	}
@@ -319,7 +321,7 @@ func (m *Manager) Attenuate(parent *Lease, child Lease) (*Lease, error) {
 	if parent.ResourcePrefix != "" && !strings.HasPrefix(child.ResourcePrefix, parent.ResourcePrefix) {
 		return nil, fmt.Errorf("%w: child resource_prefix %q widens parent %q", ErrPrivilegeEscalation, child.ResourcePrefix, parent.ResourcePrefix)
 	}
-	if parent.MaxAmount > 0 && (child.MaxAmount <= 0 || child.MaxAmount > parent.MaxAmount) {
+	if parent.MaxAmount != 0 && (!(child.MaxAmount > 0) || child.MaxAmount > parent.MaxAmount) {
 		return nil, fmt.Errorf("%w: child max_amount=%v widens parent max_amount=%v", ErrPrivilegeEscalation, child.MaxAmount, parent.MaxAmount)
 	}
 	// RFC-003 §4.2 + Round 5 B1-H7: segment-aware workload narrowing.
@@ -479,7 +481,7 @@ func (m *Manager) AuthorizeAndConsume(l *Lease, action, resourceKey string, amou
 	return m.AuthorizeAndConsumeWithContext(l, AuthContext{
 		Action:      action,
 		ResourceKey: resourceKey,
-		Amount:      amount,
+		Amount:      &amount,
 		Now:         m.now(),
 	})
 }
@@ -698,6 +700,9 @@ func leaseDigest(l Lease) ([]byte, error) {
 	sum := sha256.Sum256(canon)
 	return sum[:], nil
 }
+
+// NewID returns a fresh random lease ID.
+func NewID() string { return newLeaseID() }
 
 func newLeaseID() string {
 	b := make([]byte, 16)

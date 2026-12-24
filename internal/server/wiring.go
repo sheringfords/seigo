@@ -283,14 +283,15 @@ func (s *Server) memoryAccess(r *http.Request) (memory.Access, bool) {
 			return memory.Access{}, false
 		}
 	}
-	labels, err := s.ifcTracker.PrincipalLabels(r.Context(), p.Principal)
-	if err != nil {
-		return memory.Access{}, false
-	}
 	// What the caller writes may derive from its active tainted child scopes.
 	// They raise the write label only: reading with a child's clearance would
 	// put the child's data in the untainted parent.
 	childTaint, err := s.ifcScopes.ActivePrincipalLabels(r.Context(), p.Principal)
+	if err != nil {
+		return memory.Access{}, false
+	}
+	// After the children: one that has expired by now left its labels here.
+	labels, err := s.ifcTracker.PrincipalLabels(r.Context(), p.Principal)
 	if err != nil {
 		return memory.Access{}, false
 	}
@@ -556,7 +557,7 @@ func (s *Server) handleGitFenceAcquire(w http.ResponseWriter, r *http.Request) {
 	if !decodeWiringBody(w, r, &req) {
 		return
 	}
-	l, err := s.gitFence.Acquire(r.Context(), req.Scopes, req.RunID, p.Principal, time.Duration(req.TTLSeconds)*time.Second)
+	l, err := s.gitFence.ForTenant(s.boundTenant(p)).Acquire(r.Context(), req.Scopes, req.RunID, p.Principal, time.Duration(req.TTLSeconds)*time.Second)
 	if err != nil {
 		status := 400
 		if errors.Is(err, gitfence.ErrOverlap) || errors.Is(err, concurrency.ErrResourceConflict) {
@@ -575,6 +576,13 @@ func (s *Server) handleGitFenceAcquire(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusCreated, map[string]any{"lease_id": l.ID, "scopes": l.Scopes})
 }
+
+// ownsGitLease reports whether p holds l: the same principal, still bound to
+// the tenant the lease was taken in.
+func (s *Server) ownsGitLease(p authPrincipal, l gitfence.Lease) bool {
+	return l.AgentID == p.Principal && scopeTenantID(l.Tenant, "") == scopeTenantID(s.boundTenant(p), "")
+}
+
 func (s *Server) handleGitFenceRelease(w http.ResponseWriter, r *http.Request) {
 	p, ok := s.requireRole(w, r, RoleAgent)
 	if !ok {
@@ -588,7 +596,7 @@ func (s *Server) handleGitFenceRelease(w http.ResponseWriter, r *http.Request) {
 	}
 	raw, exists, err := s.store.GetKV(r.Context(), "server_git_leases", req.LeaseID)
 	var l gitfence.Lease
-	if err != nil || !exists || json.Unmarshal(raw, &l) != nil || l.AgentID != p.Principal {
+	if err != nil || !exists || json.Unmarshal(raw, &l) != nil || !s.ownsGitLease(p, l) {
 		writeJSON(w, 403, map[string]any{"error": "git lease access denied"})
 		return
 	}
@@ -608,7 +616,7 @@ func (s *Server) enforceGitIntent(w http.ResponseWriter, r *http.Request, p auth
 		var l gitfence.Lease
 		scope, scopeErr := gitfence.Parse(intent)
 		covered := false
-		if err == nil && exists && json.Unmarshal(raw, &l) == nil && l.AgentID == p.Principal && scopeErr == nil {
+		if err == nil && exists && json.Unmarshal(raw, &l) == nil && s.ownsGitLease(p, l) && scopeErr == nil {
 			for _, held := range l.Scopes {
 				for _, ancestor := range scope.Ancestors() {
 					if held == ancestor {
@@ -623,7 +631,7 @@ func (s *Server) enforceGitIntent(w http.ResponseWriter, r *http.Request, p auth
 		}
 		return func() {}, true
 	}
-	l, err := s.gitFence.Acquire(r.Context(), []string{intent}, newRunID(), p.Principal, 24*time.Hour)
+	l, err := s.gitFence.ForTenant(s.boundTenant(p)).Acquire(r.Context(), []string{intent}, newRunID(), p.Principal, 24*time.Hour)
 	if err != nil {
 		writeJSON(w, http.StatusConflict, map[string]any{"error": "git intent conflict or invalid scope"})
 		return func() {}, false

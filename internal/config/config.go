@@ -69,6 +69,10 @@ type Config struct {
 	// RiskClassifierFailMode is what counts when it gives no usable answer:
 	// require_approval (default) or deny.
 	RiskClassifierFailMode string `yaml:"risk_classifier_fail_mode,omitempty"`
+	// APPABudgetBits is what one principal's child scopes may let through in
+	// total, for good, without an operator's grant (default 64, 0 = nothing).
+	// seigo serve --appa-default-budget-bits overrides it.
+	APPABudgetBits *int64 `yaml:"appa_budget_bits,omitempty"`
 }
 
 // RiskFailDeny is the stricter risk_classifier_fail_mode.
@@ -87,6 +91,9 @@ func (c *Config) RiskTimeout() (time.Duration, error) {
 }
 
 func (c *Config) validateRisk() error {
+	if b := c.APPABudgetBits; b != nil && (*b < 0 || *b > 1<<20) {
+		return fmt.Errorf("appa_budget_bits %d must be 0..%d", *b, 1<<20)
+	}
 	if c.RiskClassifierURL == "" {
 		if c.RiskClassifierTimeout != "" || c.RiskClassifierFailMode != "" {
 			return errors.New("risk_classifier_timeout and risk_classifier_fail_mode need a risk_classifier_url")

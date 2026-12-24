@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/sheringfords/seigo/internal/config"
@@ -15,7 +16,8 @@ import (
 func cmdInit(args []string) int {
 	fs := flag.NewFlagSet("init", flag.ContinueOnError)
 	stateFlag := fs.String("state", "", "shared state directory (defaults to git common dir or .seigo)")
-	harnessFlag := fs.String("harness", "", "generate zero-secret client snippet for harness: claude|codex|cursor|openclaw")
+	harnessFlag := fs.String("harness", "", "generate zero-secret wiring for: "+strings.Join(recipeHarnesses, "|"))
+	writeFlag := fs.Bool("write", false, "also write the --harness recipe into this directory, if it is a project file (claude, rex, executor); existing files are never changed")
 	serverFlag := fs.String("server", "http://127.0.0.1:7700", "Seigo server URL used in generated harness snippets")
 	targetFlag := fs.String("target", "default", "configured target name used in generated harness snippets")
 	serviceFlag := fs.String("service", "", "optional daemon template to print: launchd|systemd")
@@ -24,13 +26,20 @@ func cmdInit(args []string) int {
 	}
 
 	harness := strings.ToLower(strings.TrimSpace(*harnessFlag))
+	var wiring recipe
 	if harness != "" {
-		switch harness {
-		case "claude", "codex", "cursor", "openclaw":
-		default:
-			fmt.Fprintf(os.Stderr, "error: unsupported --harness %q (expected claude, codex, cursor, or openclaw)\n", harness)
+		if !slices.Contains(recipeHarnesses, harness) {
+			fmt.Fprintf(os.Stderr, "error: unsupported --harness %q (expected one of %s)\n", harness, strings.Join(recipeHarnesses, ", "))
 			return 2
 		}
+		var err error
+		if wiring, err = newRecipe(harness, strings.TrimSpace(*serverFlag), strings.TrimSpace(*targetFlag)); err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			return 2
+		}
+	} else if *writeFlag {
+		fmt.Fprintln(os.Stderr, "error: --write needs --harness")
+		return 2
 	}
 	service := strings.ToLower(strings.TrimSpace(*serviceFlag))
 	if service != "" && service != "launchd" && service != "systemd" {
@@ -73,7 +82,18 @@ func cmdInit(args []string) int {
 
 	if harness != "" {
 		fmt.Println()
-		fmt.Print(renderHarnessSnippet(harness, strings.TrimRight(strings.TrimSpace(*serverFlag), "/"), strings.TrimSpace(*targetFlag)))
+		fmt.Print(wiring.text)
+		if *writeFlag {
+			fmt.Println()
+			if err := wiring.write(wd, os.Stdout); err != nil {
+				fmt.Fprintf(os.Stderr, "error: %v\n", err)
+				return 1
+			}
+		}
+		fmt.Println("\nNext:")
+		for i, step := range wiring.next {
+			fmt.Printf("  %d. %s\n", i+1, step)
+		}
 	}
 	if service != "" {
 		fmt.Println()
@@ -141,6 +161,10 @@ env_vars = ["SEIGO_TOKEN"]
   }
 }
 `, target, serverURL, target)
+	case "t3code":
+		return t3Recipe(serverURL, target)
+	case "rex":
+		return rexRecipe(serverURL)
 	default:
 		return ""
 	}

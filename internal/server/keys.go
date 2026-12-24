@@ -9,12 +9,12 @@ import (
 )
 
 // keyPrincipal is the principal a derived key is bound to: the
-// authenticated principal, or "local-unauthenticated" when auth is off.
+// authenticated principal, or protocol.UnauthenticatedPrincipal when auth is off.
 func keyPrincipal(p authPrincipal) string {
 	if p.Enforced && p.Principal != "" {
 		return p.Principal
 	}
-	return "local-unauthenticated"
+	return protocol.UnauthenticatedPrincipal
 }
 
 // resolveDerivedKey picks the tenant-scoped idempotency key for a derived
