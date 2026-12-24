@@ -14,8 +14,9 @@ COMPLETE, RETRY, WAIT, FAIL = "complete", "retry", "wait", "fail"
 _DIRECTIVES = {"done": COMPLETE, "failed": FAIL, "refused": FAIL, "awaiting_approval": WAIT, "uncertain": WAIT}
 _SETTLED_CONFLICTS = {"stale_epoch_replay", "epoch_abandoned", "business_intent_replanned",
                       "stored_request_corrupt", "semantic_snapshot_drift", "idempotency_conflict"}
-# Seigo has another run for this step or intent. Its effect may have happened.
-_DIVERGED = {"idempotency_conflict", "idempotency_key_forbidden", "business_intent_replanned", "stored_request_corrupt"}
+# Refusals that Seigo gives after it looked for a run under the step's key. Any
+# other says nothing about earlier attempts, whose effect may have happened.
+_ABSENT = {"policy_denied"}
 
 
 def step_key(engine, namespace, workflow_id, step_id):
@@ -54,9 +55,9 @@ def classify(status, headers, body):
 
 def directive(outcome, code=""):
     """What the engine does next. An uncertain effect waits, and so does a refusal
-    because of an earlier run: neither fails the step, because an engine that
-    compensates would undo or repeat what happened."""
-    if outcome == "refused" and code in _DIVERGED:
+    that says nothing about earlier attempts: neither fails the step, because an
+    engine that compensates would undo or repeat what happened."""
+    if outcome == "refused" and code not in _ABSENT:
         return WAIT
     return _DIRECTIVES.get(outcome, RETRY)
 
