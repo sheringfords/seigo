@@ -417,9 +417,13 @@ func (m *Manager) runCommand(ctx context.Context, app config.ShadowApp, s *Sessi
 			return err
 		}
 		defer os.RemoveAll(dir)
+		work, matErr := materialize(ctx, app, w.CombinedTree, dir)
+		if matErr != nil {
+			return matErr
+		}
 		cmdCtx, cancel := context.WithTimeout(ctx, limit)
 		defer cancel()
-		code, err = reconcile.RunVerification(cmdCtx, app.VerifyCommand, dir, env, out)
+		code, err = reconcile.RunVerification(cmdCtx, app.VerifyCommand, work, env, out)
 	}
 	r.Output = proof.RedactTextSecrets(string(out.b))
 	if err != nil { // did not start, or ran out of time
