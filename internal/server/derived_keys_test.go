@@ -162,3 +162,54 @@ func TestDerivedKeys_LookupErrorFailsClosed(t *testing.T) {
 		}
 	}
 }
+
+// TestDerivedKeys_LegacyRunOfAnotherPrincipal: legacy REST keys did not name
+// the principal. Another agent's old run is not this agent's, and does not
+// block it.
+func TestDerivedKeys_LegacyRunOfAnotherPrincipal(t *testing.T) {
+	ctx := context.Background()
+	for _, c := range derivedCases() {
+		t.Run(c.name, func(t *testing.T) {
+			s := derivedServer(t, "http://127.0.0.1:1")
+			ts := httptest.NewServer(s)
+			defer ts.Close()
+			old := store.RunRecord{ID: "legacy-run", PrincipalID: "somebody", ActionName: "x", IdempotencyKey: c.legacy(t), Inputs: map[string]string{"_seigo_submitter": "somebody"},
+				InputHash: "h", State: store.StateUncertain, CreatedAt: s.nowUTC(), UpdatedAt: s.nowUTC()}
+			if _, _, err := s.store.CreateRunWithEventIfNotExists(ctx, s.identity, old, store.AdmittedEvent(old, "v0.7")); err != nil {
+				t.Fatal(err)
+			}
+			if st := postAs(t, ts, c.path, c.body); st != http.StatusAccepted {
+				t.Fatalf("blocked by another principal's run: %d", st)
+			}
+			if runs, _ := s.store.ListRuns(ctx, 10); len(runs) != 2 {
+				t.Fatalf("%d runs", len(runs))
+			}
+		})
+	}
+}
+
+// TestDerivedKeys_LegacyRunWithoutAuthentication: nobody knows whose an
+// unauthenticated run was, so it is not sent again under a new key.
+func TestDerivedKeys_LegacyRunWithoutAuthentication(t *testing.T) {
+	ctx := context.Background()
+	for _, submitter := range []string{"", protocol.UnauthenticatedPrincipal} {
+		for _, c := range derivedCases() {
+			t.Run(submitter+"/"+c.name, func(t *testing.T) {
+				s := derivedServer(t, "http://127.0.0.1:1")
+				ts := httptest.NewServer(s)
+				defer ts.Close()
+				old := store.RunRecord{ID: "legacy-run", ActionName: "x", IdempotencyKey: c.legacy(t), Inputs: map[string]string{"_seigo_submitter": submitter},
+					InputHash: "h", State: store.StateUncertain, CreatedAt: s.nowUTC(), UpdatedAt: s.nowUTC()}
+				if _, _, err := s.store.CreateRunWithEventIfNotExists(ctx, s.identity, old, store.AdmittedEvent(old, "v0.7")); err != nil {
+					t.Fatal(err)
+				}
+				if st := postAs(t, ts, c.path, c.body); st < 400 {
+					t.Fatalf("admitted beside the old run: %d", st)
+				}
+				if runs, _ := s.store.ListRuns(ctx, 10); len(runs) != 1 {
+					t.Fatalf("%d runs", len(runs))
+				}
+			})
+		}
+	}
+}

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
@@ -95,6 +96,8 @@ func runCLI(args []string) int {
 		return cmdDoctor(args[1:])
 	case "wrap":
 		return cmdWrap(args[1:])
+	case "example-target":
+		return cmdExampleTarget(args[1:])
 	case "serve":
 		return cmdServe(args[1:])
 	case "tx":
@@ -187,7 +190,7 @@ Commands:
   seigo reconcile <run-id> --disposition <succeeded|failed|rolled_back> --reason "..." [--actor "..."]
   seigo reconcile --auto <run-id>
   seigo proof <run-id> [--format terminal|markdown|json] [--state <dir>]
-  seigo verify <proof.json>
+  seigo verify <proof.json> [--key signing.pub]
   seigo mcp [--state <dir>]
   seigo proxy [--scope <name>] [--state <dir>] [--read-only-tools t1,t2] [--mutating-tools t3,t4] [--trust-tool-annotations] [--passthrough-methods m1,m2] [--timeout 60s] [--principal <name>] [--session-id <id> --epoch <n> [--branch-id main]] [--resource-key <key>] [--webhook <url>] -- <downstream-mcp-cmd> [args...]
   seigo watch [--interval 500ms] [--json] [--from-start] [--state <dir>]
@@ -198,6 +201,7 @@ Commands:
   seigo codemode serve                    (gate each tool call of model-written programs)
   seigo inference serve                   (opt-in: vLLM/SGLang priorities and drafted reads)
   seigo serve [--listen 127.0.0.1:7700] [--state <dir>] [--dsn postgres://...] [--webhook <url>]
+  seigo example-target [--listen 127.0.0.1:7701]   (the harmless target of a new seigo.yaml)
   seigo tx <begin|step|commit-step|commit|compensate|repair|resolve|status|list> [args...]
   seigo quarantine <agent-or-run-id> [--reason "..."] [--state <dir>]
   seigo doctor [--state <dir>]
@@ -571,24 +575,51 @@ func cmdProof(args []string) int {
 	return 0
 }
 
+// keyFiles is a repeatable flag of Ed25519 public key files, by key ID.
+type keyFiles map[string]ed25519.PublicKey
+
+func (k *keyFiles) String() string { return "" }
+
+func (k *keyFiles) Set(path string) error {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	pub, err := proof.ParsePublicKeyPEM(string(data))
+	if err != nil {
+		return err
+	}
+	if *k == nil {
+		*k = keyFiles{}
+	}
+	(*k)[proof.KeyIDFor(pub)] = pub
+	return nil
+}
+
 func cmdVerify(args []string) int {
-	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: seigo verify <proof.json> [--merkle attestation.json] [--merkle-head <hex>]")
+	usage := func() int {
+		fmt.Fprintln(os.Stderr, "usage: seigo verify <proof.json> [--key signing.pub]... [--merkle attestation.json] [--merkle-head <hex>]")
 		return 2
 	}
 	vfs := flag.NewFlagSet("verify", flag.ContinueOnError)
 	merklePath := vfs.String("merkle", "", "Merkle epoch-root attestation to verify against the bundle")
+	var trusted keyFiles
+	vfs.Var(&trusted, "key", "public key file of a server that you trust, e.g. its signing.pub (repeat for a run that was open while the key changed)")
 	merkleHead := vfs.String("merkle-head", "", "expected digest of the last epoch root (detects a truncated tail)")
-	if err := vfs.Parse(args[1:]); err != nil {
+	files, err := parseAround(vfs, args)
+	if err != nil {
 		return 2
+	}
+	if len(files) != 1 {
+		return usage()
 	}
 	if *merkleHead != "" && *merklePath == "" {
 		fmt.Fprintln(os.Stderr, "error: --merkle-head needs --merkle: without an attestation the head is not checked")
 		return 2
 	}
-	data, err := os.ReadFile(args[0])
+	data, err := os.ReadFile(files[0])
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "VERIFY FAILED: read %s: %v\n", args[0], err)
+		fmt.Fprintf(os.Stderr, "VERIFY FAILED: read %s: %v\n", files[0], err)
 		return 1
 	}
 	var bundle proof.Bundle
@@ -596,12 +627,17 @@ func cmdVerify(args []string) int {
 		fmt.Fprintf(os.Stderr, "VERIFY FAILED: invalid proof JSON: %v\n", err)
 		return 1
 	}
-	res, err := proof.VerifyBundle(bundle)
+	verify, by := proof.VerifyBundle, "bundled key only"
+	if len(trusted) > 0 {
+		by = "trusted keys"
+		verify = func(b proof.Bundle) (*proof.VerifyResult, error) { return proof.VerifyBundleWithKeys(b, trusted) }
+	}
+	res, err := verify(bundle)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "VERIFY FAILED: %v\n", err)
 		return 1
 	}
-	fmt.Printf("EVENT SIGNATURES VERIFIED (bundled key only, excludes summary and claims)\n")
+	fmt.Printf("EVENT SIGNATURES VERIFIED (%s, excludes summary and claims)\n", by)
 	fmt.Printf("  Run ID:          %s\n", res.RunID)
 	fmt.Printf("  Action:          %s\n", res.ActionName)
 	fmt.Printf("  Events Verified: %d\n", res.EventsVerified)
@@ -1193,11 +1229,18 @@ func cmdServe(args []string) int {
 		}
 	}
 
+	for _, tokens := range []map[string]string{authCfg.AgentTokens, authCfg.OperatorTokens} {
+		for tok, name := range tokens {
+			if strings.HasPrefix(tok, "REPLACE_WITH_") {
+				fmt.Fprintf(os.Stderr, "error: the token of %s is the placeholder of a template, which anybody can guess: make one with openssl rand -hex 24\n", name)
+				return 2
+			}
+		}
+	}
+
 	authCfg.PrincipalTenants = map[string]string{}
 	for principal, tenant := range cfg.PrincipalTenants {
-		if strings.TrimSpace(principal) != "" && strings.TrimSpace(tenant) != "" {
-			authCfg.PrincipalTenants[strings.TrimSpace(principal)] = strings.TrimSpace(tenant)
-		}
+		authCfg.PrincipalTenants[strings.TrimSpace(principal)] = strings.TrimSpace(tenant)
 	}
 	authCfg.GlobalOperators = map[string]bool{}
 	for _, principal := range cfg.GlobalOperators {
@@ -1213,6 +1256,9 @@ func cmdServe(args []string) int {
 	if err := authCfg.Validate(); err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		return 2
+	}
+	if unbound := authCfg.UnboundPrincipals(); len(unbound) > 0 {
+		fmt.Fprintf(os.Stderr, "warning: principal_tenants does not list %s; every request from them will be refused (403 tenant_unbound)\n", strings.Join(unbound, ", "))
 	}
 	if *requireDPoP && len(authCfg.MTLSOperators) == 0 {
 		fmt.Fprintln(os.Stderr, "error: DPoP enrollment requires --mtls-operators with an explicit supervisor workload ID")

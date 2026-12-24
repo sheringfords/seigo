@@ -22,7 +22,10 @@ tokens/approval callbacks and rotate integration keys during disaster recovery.
 **Tenant binding (v0.8).** A tenant is an attribute of the authenticated
 principal, never of the request. `principal_tenants` in `seigo.yaml` maps a
 token label or namespaced workload ID (the same ID mTLS and DPoP enrollment
-authenticate) to a tenant; unlisted principals are in `default`. The
+authenticate) to a tenant. If the map is empty, the server has one tenant,
+`default`. Once it names anyone, a principal that is not in it, a global operator
+included, is refused with `403`
+(`https://seigo.dev/problems/tenant-unbound`). The
 `X-Seigo-Tenant-Id` header is an assertion only: when present it MUST equal
 the bound tenant, otherwise the request is refused with `403`
 (`https://seigo.dev/problems/tenant-mismatch`) before any route runs. Repeated

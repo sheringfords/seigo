@@ -177,6 +177,15 @@ func (k *Kernel) CheckIdentityAndEpoch(req Request, gp config.GuardPolicy) error
 // charging Capability Leases (so a transient 409 conflict never burns lease call budget).
 // Note: lease max_amount is enforced as a per-call ceiling.
 func (k *Kernel) CheckExecutionAndAcquire(req Request, gp config.GuardPolicy, params map[string]any) (*concurrency.FenceToken, error) {
+	tok, _, err := k.CheckExecutionWithRefund(req, gp, params)
+	return tok, err
+}
+
+// CheckExecutionWithRefund does what CheckExecutionAndAcquire does. refund, never
+// nil without an error, returns the call that the lease was charged. It is for a
+// dispatch that did not happen after all: call it at most once.
+func (k *Kernel) CheckExecutionWithRefund(req Request, gp config.GuardPolicy, params map[string]any) (_ *concurrency.FenceToken, refund func() error, _ error) {
+	refund = func() error { return nil }
 	// 1. Resource-Keyed Concurrency Control (Fencing) FIRST.
 	var fenceTok *concurrency.FenceToken
 	rk := strings.TrimSpace(req.ResourceKey)
@@ -186,7 +195,7 @@ func (k *Kernel) CheckExecutionAndAcquire(req Request, gp config.GuardPolicy, pa
 	}
 	if rk == "" {
 		if gp.RequireFencing {
-			return nil, fmt.Errorf("%w: resource_key fencing required by policy", ErrResourceConflict)
+			return nil, nil, fmt.Errorf("%w: resource_key fencing required by policy", ErrResourceConflict)
 		}
 	} else {
 		ttl := req.LockTTL
@@ -206,7 +215,7 @@ func (k *Kernel) CheckExecutionAndAcquire(req Request, gp config.GuardPolicy, pa
 		}
 		tok, err := k.Concurrency.Acquire(LockKey(req.Tenant, rk), holderRun, agent, req.ExpectedVersion, ttl)
 		if err != nil {
-			return nil, fmt.Errorf("%w: %v", ErrResourceConflict, err)
+			return nil, nil, fmt.Errorf("%w: %v", ErrResourceConflict, err)
 		}
 		fenceTok = &tok
 	}
@@ -216,13 +225,13 @@ func (k *Kernel) CheckExecutionAndAcquire(req Request, gp config.GuardPolicy, pa
 	if rawLease == "" {
 		if gp.RequireLease {
 			_ = k.AbortFence(fenceTok)
-			return nil, fmt.Errorf("%w: capability lease required by policy", ErrLeaseDenied)
+			return nil, nil, fmt.Errorf("%w: capability lease required by policy", ErrLeaseDenied)
 		}
 	} else {
 		l, err := ParseLease(rawLease)
 		if err != nil {
 			_ = k.AbortFence(fenceTok)
-			return nil, fmt.Errorf("%w: invalid lease: %v", ErrLeaseDenied, err)
+			return nil, nil, fmt.Errorf("%w: invalid lease: %v", ErrLeaseDenied, err)
 		}
 		resForLease := req.ResourceKey
 		if resForLease == "" {
@@ -235,13 +244,13 @@ func (k *Kernel) CheckExecutionAndAcquire(req Request, gp config.GuardPolicy, pa
 		amount, err := ExtractAmountStrict(params, amountField)
 		if err != nil {
 			_ = k.AbortFence(fenceTok)
-			return nil, fmt.Errorf("%w: %v", ErrLeaseDenied, err)
+			return nil, nil, fmt.Errorf("%w: %v", ErrLeaseDenied, err)
 		}
 		if l.LimitsAmount() && queryNames(req.ActionName, amountField) {
 			_ = k.AbortFence(fenceTok)
-			return nil, fmt.Errorf("%w: the query string also states %q, and the lease limits it", ErrLeaseDenied, amountField)
+			return nil, nil, fmt.Errorf("%w: the query string also states %q, and the lease limits it", ErrLeaseDenied, amountField)
 		}
-		if err := k.Leases.AuthorizeAndConsumeWithContext(&l, lease.AuthContext{
+		if refund, err = k.Leases.Charge(&l, lease.AuthContext{
 			Action:      req.ActionName,
 			ResourceKey: resForLease,
 			Method:      req.Method,
@@ -250,11 +259,11 @@ func (k *Kernel) CheckExecutionAndAcquire(req Request, gp config.GuardPolicy, pa
 			Amount:      amount,
 		}); err != nil {
 			_ = k.AbortFence(fenceTok)
-			return nil, fmt.Errorf("%w: %v", ErrLeaseDenied, err)
+			return nil, nil, fmt.Errorf("%w: %v", ErrLeaseDenied, err)
 		}
 	}
 
-	return fenceTok, nil
+	return fenceTok, refund, nil
 }
 
 // RecordProvenance persists the provenance DAG edge in Airlock.
@@ -318,6 +327,9 @@ func PersistToInputs(inputs map[string]string, req Request) {
 	if req.RawLease != "" {
 		inputs["_guard_lease"] = req.RawLease
 	}
+	if req.DefaultResource != "" {
+		inputs["_guard_default_resource"] = req.DefaultResource
+	}
 	if req.ResourceKey != "" {
 		inputs["_guard_resource_key"] = req.ResourceKey
 		inputs["_guard_expected_version"] = strconv.FormatUint(req.ExpectedVersion, 10)
@@ -327,18 +339,24 @@ func PersistToInputs(inputs map[string]string, req Request) {
 	}
 }
 
-// RestoreFromRun reconstructs the guard.Request of a persisted run.
-func RestoreFromRun(run store.RunRecord, defaultResource, ownerID string) Request {
+// RestoreFromRun reconstructs the guard.Request of a persisted run. Leases and
+// the fence of a pivot effect are checked against the default resource, so it
+// has to be the one of the first admission. legacyResource stands in for it in
+// runs from before it was stored.
+func RestoreFromRun(run store.RunRecord, legacyResource, ownerID string) Request {
 	inputs := run.Inputs
 	req := Request{
 		RunID:           run.ID,
 		ActionName:      run.ActionName,
-		DefaultResource: defaultResource,
+		DefaultResource: legacyResource,
 		OwnerID:         ownerID,
 		Tenant:          run.TenantID,
 	}
 	if inputs == nil {
 		return req
+	}
+	if res := inputs["_guard_default_resource"]; res != "" {
+		req.DefaultResource = res
 	}
 	req.AgentID = inputs["_guard_agent_id"]
 	if req.AgentID == "" {

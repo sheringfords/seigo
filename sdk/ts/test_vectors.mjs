@@ -114,6 +114,19 @@ assert.throws(() =>
   ),
 );
 
+const events = vectors.receipt_events;
+assert.equal(events.cases.length, 7);
+for (const c of events.cases) {
+  const verify = () =>
+    verify_receipt(
+      JSON.stringify(c.bundle),
+      events.trusted_public_key_pem,
+      events.descriptor,
+    );
+  if (c.accept) assert.equal(verify(), true, c.name);
+  else assert.throws(verify, undefined, c.name);
+}
+
 assert.deepEqual(
   parse_fence_token(encode_fence_token("\ufeffresource", "7", "2")),
   ["\ufeffresource", "7", "2"],

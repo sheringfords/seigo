@@ -18,6 +18,7 @@ func TestV1ConformanceVectors(t *testing.T) {
   Fences []struct{Resource string `json:"resource_key"`;Epoch,Version,Encoded,Legacy string} `json:"fence_tokens"`
   FenceInvalid []string `json:"fence_invalid"`
   Receipt struct{PublicKey string `json:"trusted_public_key_pem"`;Descriptor json.RawMessage;Bundle json.RawMessage} `json:"receipt"`
+  Events struct{PublicKey string `json:"trusted_public_key_pem"`;Cases []struct{Name string;Accept bool;Bundle json.RawMessage}} `json:"receipt_events"`
  }
  if err=json.Unmarshal(raw,&v);err!=nil{t.Fatal(err)};if v.Schema!="seigo.conformance.v1"{t.Fatal(v.Schema)}
  for _,x:=range v.JCS {got,err:=protocol.JCS([]byte(x.Input));if err!=nil||string(got)!=x.Canonical{t.Fatalf("JCS %q: %q %v",x.Input,got,err)}}
@@ -30,4 +31,6 @@ func TestV1ConformanceVectors(t *testing.T) {
  if _,err=protocol.VerifyReceiptWithKeys(r,keys);err!=nil{t.Fatal(err)}
  original:=r.Signature;r.Signature="AAAA";if _,err=protocol.VerifyReceiptWithKeys(r,keys);err==nil{t.Fatal("tampered signature accepted")};r.Signature=original
  r.Events[0].Summary="tampered";if _,err=protocol.VerifyReceiptWithKeys(r,keys);err==nil{t.Fatal("tampered event accepted")}
+ keys,err=protocol.ParseTrustedKeys(v.Events.PublicKey);if err!=nil||len(v.Events.Cases)!=7{t.Fatal(len(v.Events.Cases),err)}
+ for _,x:=range v.Events.Cases {r,err:=protocol.ParseReceipt(x.Bundle);if err==nil{_,err=protocol.VerifyReceiptWithKeys(r,keys)};if (err==nil)!=x.Accept{t.Fatalf("event schemas, %s: %v",x.Name,err)}}
 }

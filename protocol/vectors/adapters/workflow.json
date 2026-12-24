@@ -221,7 +221,7 @@
         "error": "stale_epoch_replay"
       },
       "outcome": "refused",
-      "directive": "fail"
+      "directive": "wait"
     },
     {
       "name": "other arguments",
@@ -268,7 +268,8 @@
       "status": 403,
       "headers": {},
       "body": {
-        "error": "policy_denied"
+        "error": "policy_denied",
+        "run_id": "run-1"
       },
       "outcome": "refused",
       "directive": "fail"
@@ -281,7 +282,103 @@
         "error": "unauthorized"
       },
       "outcome": "refused",
-      "directive": "fail"
+      "directive": "wait"
+    },
+    {
+      "name": "lease refused",
+      "status": 403,
+      "headers": {},
+      "body": {
+        "error": "lease_denied"
+      },
+      "outcome": "refused",
+      "directive": "wait"
+    },
+    {
+      "name": "quarantined",
+      "status": 403,
+      "headers": {},
+      "body": {
+        "error": "quarantined"
+      },
+      "outcome": "refused",
+      "directive": "wait"
+    },
+    {
+      "name": "label may not leave",
+      "status": 403,
+      "headers": {},
+      "body": {
+        "error": "ifc_scope_inactive"
+      },
+      "outcome": "refused",
+      "directive": "wait"
+    },
+    {
+      "name": "principal without a tenant",
+      "status": 403,
+      "headers": {},
+      "body": {
+        "error": "tenant_unbound"
+      },
+      "outcome": "refused",
+      "directive": "wait"
+    },
+    {
+      "name": "principal revoked",
+      "status": 403,
+      "headers": {},
+      "body": {
+        "error": "principal_revoked"
+      },
+      "outcome": "refused",
+      "directive": "wait"
+    },
+    {
+      "name": "unknown target",
+      "status": 404,
+      "headers": {},
+      "body": {
+        "error": "unknown proxy target \"x\""
+      },
+      "outcome": "refused",
+      "directive": "wait"
+    },
+    {
+      "name": "tool not allowed",
+      "status": 403,
+      "headers": {},
+      "body": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "error": {
+          "code": -32601,
+          "message": "no"
+        }
+      },
+      "outcome": "refused",
+      "directive": "wait"
+    },
+    {
+      "name": "a refusal of a later version",
+      "status": 403,
+      "headers": {},
+      "body": {
+        "error": "something_new"
+      },
+      "outcome": "refused",
+      "directive": "wait"
+    },
+    {
+      "name": "circuit breaker open",
+      "status": 503,
+      "headers": {},
+      "body": {
+        "error": "circuit_breaker_open",
+        "run_id": "run-1"
+      },
+      "outcome": "retry",
+      "directive": "retry"
     },
     {
       "name": "seigo error",

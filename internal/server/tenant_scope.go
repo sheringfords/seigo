@@ -122,8 +122,8 @@ func memoryTenantOf(storedID string) string {
 
 // canActOnPrincipal reports whether operator p may act on another
 // principal's state: its own tenant's principals, or any for a global
-// operator. An unlisted principal belongs to the default tenant. The
-// wildcard "*" means every tenant's principals.
+// operator. A principal that a server with tenants does not bind belongs to
+// none of them, so only a global operator may act on it. The wildcard "*" means every tenant's principals.
 func (s *Server) canActOnPrincipal(p authPrincipal, target string) bool {
 	if !p.Enforced || s.isGlobalOperator(p) {
 		return true

@@ -21,7 +21,6 @@ var (
 	ErrStewardOnly          = errors.New("pivot: ref promotion requires steward authority")
 	ErrWitnessSubstitution  = errors.New("pivot: build/test witness does not match candidate tree or command")
 	ErrWitnessFailed        = errors.New("pivot: build/test witness did not pass")
-	ErrWitnessStaleAuth     = errors.New("pivot: build/test witness authority_incarnation is stale")
 	ErrReceiptPersistFailed = errors.New("pivot: ref promoted atomically, but promotion receipt persistence failed; run RecoverPromotion")
 	ErrNoDeclaredScopes     = errors.New("pivot: promotion requires declared write scopes")
 )
@@ -40,9 +39,9 @@ func CommandDigest(command []string) (string, error) {
 }
 
 // VerifyForPromotion strictly validates a BuildTestWitness against a pinned
-// signing key, expected merged tree SHA, expected base SHA, expected command
-// digest, and minimum authority incarnation.
-func (w BuildTestWitness) VerifyForPromotion(public ed25519.PublicKey, expectedTreeSHA, expectedBaseSHA, expectedCmdHash string, minAuthorityIncarnation uint64) error {
+// signing key, expected merged tree SHA, expected base SHA, and expected command
+// digest.
+func (w BuildTestWitness) VerifyForPromotion(public ed25519.PublicKey, expectedTreeSHA, expectedBaseSHA, expectedCmdHash string) error {
 	if err := w.Verify(public); err != nil {
 		return err
 	}
@@ -55,25 +54,21 @@ func (w BuildTestWitness) VerifyForPromotion(public ed25519.PublicKey, expectedT
 	if w.MergedTreeSHA != expectedTreeSHA || w.CommandHash != expectedCmdHash {
 		return ErrWitnessSubstitution
 	}
-	if minAuthorityIncarnation > 0 && w.AuthorityIncarnation < minAuthorityIncarnation {
-		return ErrWitnessStaleAuth
-	}
 	return nil
 }
 
 // PromoteRequest describes a steward-only CAS promotion of a verified candidate
 // branch onto TargetRef. Candidate branches/worktrees are NEVER reset on rejection.
 type PromoteRequest struct {
-	Repository              string
-	RepoName                string // logical repo name for AST scope checks (e.g. "app")
-	TargetRef               string // e.g. "refs/heads/main"
-	Branch                  string // candidate branch/commit SHA
-	StewardID               string
-	IsSteward               bool
-	Witness                 *BuildTestWitness
-	TrustedKey              ed25519.PublicKey
-	ExpectedCommand         []string
-	MinAuthorityIncarnation uint64
+	Repository      string
+	RepoName        string // logical repo name for AST scope checks (e.g. "app")
+	TargetRef       string // e.g. "refs/heads/main"
+	Branch          string // candidate branch/commit SHA
+	StewardID       string
+	IsSteward       bool
+	Witness         *BuildTestWitness
+	TrustedKey      ed25519.PublicKey
+	ExpectedCommand []string
 	// DeclaredWriteScopes is required: every scope the candidate touches must be
 	// covered by one of these. Declare repo:<r> explicitly for a repo-wide change.
 	DeclaredWriteScopes []gitfence.Scope
@@ -163,8 +158,8 @@ func Promote(ctx context.Context, req PromoteRequest) (*PromotionResult, error) 
 		return nil, err
 	}
 
-	// 3. Strictly verify witness signature, passing exit code, tree SHA, base SHA, command digest, and authority incarnation.
-	if err := req.Witness.VerifyForPromotion(req.TrustedKey, mergedTree, currentBase, expectedCmdHash, req.MinAuthorityIncarnation); err != nil {
+	// 3. Strictly verify witness signature, passing exit code, tree SHA, base SHA, and command digest.
+	if err := req.Witness.VerifyForPromotion(req.TrustedKey, mergedTree, currentBase, expectedCmdHash); err != nil {
 		return nil, err
 	}
 

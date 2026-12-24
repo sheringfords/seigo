@@ -105,16 +105,7 @@ func (v *StepVerifier) Satisfied(ctx context.Context, step RequiredStep, runID s
 	if err != nil || len(events) == 0 {
 		return StepEvidence{}, notSatisfied("run has no events")
 	}
-	for _, ev := range events {
-		if ev.RunID != run.ID || ev.ActionName != run.ActionName || ev.IdempotencyKey != run.IdempotencyKey {
-			return StepEvidence{}, notSatisfied("event chain does not belong to the run")
-		}
-	}
-	if _, err := proof.VerifyBundleWithKeys(proof.Bundle{
-		SchemaVersion: proof.SchemaVersion,
-		Run:           proof.RunSummary{RunID: run.ID},
-		RootHash:      events[len(events)-1].EventHash, Events: events,
-	}, map[string]ed25519.PublicKey{proof.KeyIDFor(v.PublicKey): v.PublicKey}); err != nil {
+	if err := verifyRunEvents(run, events, v.PublicKey); err != nil {
 		return StepEvidence{}, notSatisfied("signed event chain does not verify under the pinned key")
 	}
 	now := time.Now().UTC()

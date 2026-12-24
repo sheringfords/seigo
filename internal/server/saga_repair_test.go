@@ -55,7 +55,7 @@ func openSaga(t *testing.T, allowShell bool) *sagaEnv {
 		o.Auth = AuthConfig{
 			AgentTokens:      map[string]string{"agent": "worker", "globex-agent": "globex-worker"},
 			OperatorTokens:   map[string]string{"op": "supervisor", "globex-op": "globex-boss"},
-			PrincipalTenants: map[string]string{"globex-worker": "globex", "globex-boss": "globex"},
+			PrincipalTenants: map[string]string{"worker": "default", "supervisor": "default", "globex-worker": "globex", "globex-boss": "globex"},
 		}
 	})
 	return &sagaEnv{phaseCEnv: e, dir: dir}

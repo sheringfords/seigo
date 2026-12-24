@@ -113,10 +113,6 @@ func (s *Server) authenticateRequest(w http.ResponseWriter, r *http.Request) (*h
 							writeProblem(w, http.StatusUnauthorized, problemTypeStaleIncarnation, "Stale Workload Incarnation", "workload incarnation superseded (possible clone or re-enrollment)", map[string]any{"error": "stale_incarnation"})
 							return r, false
 						}
-						if s.identity != nil && s.identity.AuthorityIncarnation > 0 && issued.Binding.AuthorityIncarnation < s.identity.AuthorityIncarnation {
-							writeProblem(w, http.StatusUnauthorized, problemTypeStaleIncarnation, "Stale Authority Incarnation", "token bound to stale authority incarnation", map[string]any{"error": "stale_authority_incarnation"})
-							return r, false
-						}
 					}
 				}
 				origin := s.canonicalRequestOrigin(r)
@@ -136,6 +132,10 @@ func (s *Server) authenticateRequest(w http.ResponseWriter, r *http.Request) (*h
 		}
 	}
 	if ok {
+		if s.boundTenant(p) == unboundTenant {
+			writeProblem(w, http.StatusForbidden, problemTypeTenantUnbound, "Tenant Not Bound", "this server has tenants, and the authenticated principal is not listed in principal_tenants", map[string]any{"error": "tenant_unbound"})
+			return r, false
+		}
 		if bound, match := s.checkTenantAssertion(r, p); !match {
 			writeProblem(w, http.StatusForbidden, problemTypeTenantMismatch, "Tenant Mismatch", "request tenant does not match the tenant bound to the authenticated principal", map[string]any{"error": "tenant_mismatch", "bound_tenant": bound})
 			return r, false

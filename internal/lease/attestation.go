@@ -17,10 +17,7 @@ const (
 	ProfileAttestedIncarnation = "attested_incarnation"
 )
 
-var (
-	ErrAttestationInvalid       = errors.New("invalid workload enrollment attestation")
-	ErrStaleAuthorityIncarnation = errors.New("capability lease authority_incarnation is stale")
-)
+var ErrAttestationInvalid = errors.New("invalid workload enrollment attestation")
 
 // KeyThumbprint is the RFC 7638 thumbprint of an Ed25519 public key, as stored
 // in a workload's enrollment.

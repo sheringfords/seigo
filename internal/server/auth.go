@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"path"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 
@@ -40,7 +41,8 @@ type AuthConfig struct {
 	// PrincipalTenants binds an authenticated principal (token label or
 	// namespaced mTLS/DPoP workload ID) to its tenant. The tenant is never
 	// taken from the request: an X-Seigo-Tenant-Id header that disagrees with
-	// the bound tenant is refused. Unlisted principals are bound to "default".
+	// the bound tenant is refused. When it is empty everyone is in the tenant
+	// "default". Otherwise a principal that is not listed is refused.
 	PrincipalTenants map[string]string
 	// GlobalOperators lists operator principals allowed to see and act on
 	// runs of every tenant. Every other operator is scoped to its bound
@@ -69,7 +71,35 @@ func (s *Server) authenticate(r *http.Request) (authPrincipal, bool) {
 // not be told apart from "every principal", so it never authenticates.
 const reservedPrincipal = "*"
 
-// Validate rejects a configuration that names the reserved principal.
+// UnboundPrincipals returns the configured principals that every request will
+// be refused for, because PrincipalTenants lists others and not them.
+func (a AuthConfig) UnboundPrincipals() []string {
+	if len(a.PrincipalTenants) == 0 {
+		return nil
+	}
+	names := map[string]bool{}
+	for _, tokens := range []map[string]string{a.AgentTokens, a.OperatorTokens} {
+		for _, name := range tokens {
+			names[name] = true
+		}
+	}
+	for _, listed := range []map[string]bool{a.MTLSOperators, a.GlobalOperators} {
+		for name := range listed {
+			names[name] = true
+		}
+	}
+	var out []string
+	for name := range names {
+		if strings.TrimSpace(a.PrincipalTenants[name]) == "" {
+			out = append(out, name)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// Validate rejects a configuration that names the reserved principal, or that
+// binds a principal to a tenant without a name.
 func (a AuthConfig) Validate() error {
 	reserved := a.GlobalOperators[reservedPrincipal] || a.MTLSOperators[reservedPrincipal]
 	for _, tokens := range []map[string]string{a.AgentTokens, a.OperatorTokens} {
@@ -79,6 +109,11 @@ func (a AuthConfig) Validate() error {
 	}
 	if _, ok := a.PrincipalTenants[reservedPrincipal]; ok || reserved {
 		return fmt.Errorf("the principal name %q is reserved", reservedPrincipal)
+	}
+	for name, tenant := range a.PrincipalTenants {
+		if strings.TrimSpace(name) == "" || strings.TrimSpace(tenant) == "" {
+			return fmt.Errorf("principal_tenants: %q is bound to %q; both need a name", name, tenant)
+		}
 	}
 	return nil
 }

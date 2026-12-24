@@ -62,12 +62,25 @@ The script builds a small billing app and demonstrates four blocked failures wit
 ```bash
 mkdir seigo-demo && cd seigo-demo
 seigo init --state .seigo
-export SEIGO_AGENT_TOKEN=$(openssl rand -hex 24)
-export SEIGO_OPERATOR_TOKEN=$(openssl rand -hex 24)
-seigo serve --listen 127.0.0.1:7700 --state .seigo
+seigo example-target &
+
+export SEIGO_AGENT_TOKEN=$(openssl rand -hex 24) SEIGO_OPERATOR_TOKEN=$(openssl rand -hex 24)
+seigo serve --listen 127.0.0.1:7700 --state .seigo &
+sleep 2
+
+# Policy in seigo.yaml allows amount=50 and holds amount=500 for approval.
+pay() { curl -sS http://127.0.0.1:7700/proxy/default/pay -H "Authorization: Bearer $SEIGO_AGENT_TOKEN" \
+          -H "X-Seigo-Key: $1" -H "Content-Type: application/json" -d "{\"amount\": $2}"; echo; }
+pay order-1 50
+pay order-1 50                     # answered from the record: target sees one call
+pay order-2 500 | tee held.json    # held: "approval_required"
+
+# Approve as an operator.
+RUN=$(sed 's/.*"run_id":"\([^"]*\)".*/\1/' held.json)
+curl -sS -X POST -H "Authorization: Bearer $SEIGO_OPERATOR_TOKEN" http://127.0.0.1:7700/v1/runs/$RUN/approve; echo
 ```
 
-Add your own HTTP API or MCP server under `targets:` in `seigo.yaml`. Pass `--dsn postgres://...` (or `SEIGO_DSN`) to use PostgreSQL instead of SQLite WAL. Use `seigo-inspect` for a loopback-only, read-only dashboard over runs, sagas, receipts, and live SSE events.
+Add your own HTTP API or MCP server under `targets:` in `seigo.yaml`. Pass `--dsn postgres://...` (or `SEIGO_DSN`) to use PostgreSQL instead of SQLite WAL. Use `seigo-inspect` for a loopback-only, read-only dashboard over runs, sagas, receipts, and live SSE events. See [docs/operations.md](docs/operations.md) for backup, restore, and key rotation.
 
 ### 4. Connect an agent harness
 
@@ -204,7 +217,7 @@ Seigo's core state machine, multi-agent concurrency invariants, and APPA bit led
 | [spec/APPALedger.tla](spec/APPALedger.tla) | Cumulative APPA bit-budget conservation and monotonicity | 166,366 distinct states, 0 violations |
 | Deterministic simulation (`make sim`) | 5,000-schedule crash & swarm fault-injection (seed `20260301`) | 0 invariant violations |
 | Cross-language vectors (`protocol/vectors/`) | Go, Python (`sdk/python/`), and TypeScript (`sdk/ts/`) conformance | All suites verified in CI |
-| Mutation suite (`internal/conformance/`) | Overlay fault-injection mutants across kernel, IFC, shadow, and adapters | 317/317 killed on `main` |
+| Mutation suite (`internal/conformance/`) | Overlay fault-injection mutants across kernel, IFC, shadow, and adapters | 350/350 killed |
 
 Reproduce locally:
 
@@ -223,6 +236,8 @@ Protocol RFCs live in [docs/rfcs/](docs/rfcs/) (`RFC-001` through `RFC-011`). Se
 Seigo states its boundaries plainly:
 
 - **Control plane as trust anchor:** `seigo serve`, its store, and its Ed25519 key are the trust boundary. If an agent holds raw target credentials or shell access to the Seigo host, it can bypass Seigo.
+- **Fail-closed tenancy:** Map principals to tenants with `principal_tenants:` in `seigo.yaml`. Once `principal_tenants:` names any principal, every caller (including `global_operators:`) must appear in it or receive `403`.
+- **Landlock and Unix sockets on `unshare`:** On Linux kernels with Landlock, `unshare` blocks candidate access to `worker.key` and `.chain`. Kernels below Landlock ABI 9 do not restrict Unix domain sockets (`check-sandbox` reports `partly confined`). Without Landlock, `seigo verifier serve --sandbox-profile unshare` refuses to start unless `--allow-files-exposed` is passed.
 - **Local shadow verify and shell actions are off by default:** Both run as the server OS user and provide no credential isolation. They return `403` unless explicitly enabled (`--allow-local-shadow-verify`, `--allow-shell-actions`).
 - **Shadow promotion across Code, DB, and API is not one atomic transaction:** Refusals before the first production change leave production untouched. After that, promotion is forward-only and resumable; partial API failures produce `complete: false` receipts that `check-receipt` rejects unless `--allow-partial` is passed.
 - **Shadow DB clones hold real data:** Nothing is masked; traffic replay scrubs fields by name (`sensitive_fields` plus common auth/token/password names).

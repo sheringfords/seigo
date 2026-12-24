@@ -159,7 +159,7 @@ func (s *Store) shadowWrite(ctx context.Context, fn func(shadowTx) error) error 
 }
 
 func (s *Store) shadowRead(_ context.Context, fn func(shadowTx) error) error {
-	return fn(sqliteShadowTx{s.db})
+	return fn(sqliteShadowTx{s.rdb})
 }
 
 func (p *PostgresStore) shadowWrite(ctx context.Context, fn func(shadowTx) error) error {

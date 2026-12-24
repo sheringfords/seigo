@@ -194,16 +194,83 @@ func TestChangedStepDoesNotFailLive(t *testing.T) {
 	}
 }
 
+// An attempt has its effect and its answer is lost. When the engine tries again,
+// Seigo refuses the call before it looks for a run. The step must not fail.
+func TestRefusalBeforeTheLookupDoesNotFailLive(t *testing.T) {
+	call := effect.Call{Target: "tools", Tool: "pay", Arguments: json.RawMessage(`{"amount":5}`)}
+	step := workflow.Step{Engine: "e", Namespace: "n", WorkflowID: "w", StepID: "pay"}
+	for name, again := range map[string]func(t *testing.T, url string, a *workflow.Adapter) effect.Call{
+		"token expired": func(t *testing.T, url string, a *workflow.Adapter) effect.Call {
+			c, err := effect.NewClient(url, "expired", 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			a.Client = c
+			return call
+		},
+		"quarantined": func(t *testing.T, url string, a *workflow.Adapter) effect.Call {
+			if status, out := livetest.Post(t, url+"/v1/quarantine", livetest.OperatorToken,
+				map[string]any{"action": "quarantine", "kind": "principal", "target": "worker", "reason": "test"}); status != http.StatusOK {
+				t.Fatalf("quarantine: %d %v", status, out)
+			}
+			return call
+		},
+		"target renamed": func(*testing.T, string, *workflow.Adapter) effect.Call {
+			return effect.Call{Target: "gone", Tool: call.Tool, Arguments: call.Arguments}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			seigo, world, _ := livetest.Start(t, map[string]config.TargetConfig{"tools": {}})
+			a := &workflow.Adapter{Client: livetest.Client(t, seigo, livetest.AgentToken)}
+			if r, err := a.Run(t.Context(), step, call); err != nil || r.Directive != workflow.Complete {
+				t.Fatalf("%+v %v", r, err)
+			}
+			r, err := a.Run(t.Context(), step, again(t, seigo.URL, a))
+			if err != nil || r.Outcome != effect.Refused || r.Directive != workflow.WaitStep || r.Code == "" {
+				t.Fatalf("%+v %v", r, err)
+			}
+			if got := world.Effects(); len(got) != 1 {
+				t.Fatalf("effects: %v", got)
+			}
+		})
+	}
+}
+
+// A policy denies a call only after its key was looked up. So a step that was
+// carried out completes even if the rule came later, and a denied step had no
+// effect and may fail.
+func TestDeniedStepFailsLive(t *testing.T) {
+	seigo, world, _ := livetest.Start(t, map[string]config.TargetConfig{"tools": {Policy: &config.PolicyConfig{DenyIf: []string{"amount > 5"}}}})
+	a := &workflow.Adapter{Client: livetest.Client(t, seigo, livetest.AgentToken)}
+	for i := 0; i < 2; i++ {
+		for _, c := range []effect.Call{
+			{Target: "tools", Tool: "pay", Arguments: json.RawMessage(`{"amount":6}`)},
+			{Target: "tools", Method: "POST", Path: "/pay", Body: json.RawMessage(`{"amount":6}`)},
+		} {
+			r, err := a.Run(t.Context(), workflow.Step{Engine: "e", Namespace: "n", WorkflowID: "w", StepID: "pay" + c.Tool}, c)
+			if err != nil || r.Directive != workflow.FailStep {
+				t.Fatalf("%+v %v", r, err)
+			}
+		}
+	}
+	if got := world.Effects(); len(got) != 0 {
+		t.Fatalf("effects: %v", got)
+	}
+}
+
 // An engine compensates on fail, so only a proven absence may map to it.
 func TestOnlyAbsentEffectsFailAStep(t *testing.T) {
 	for o, want := range map[effect.Outcome]workflow.Directive{
-		effect.Done: workflow.Complete, effect.Failed: workflow.FailStep, effect.Refused: workflow.FailStep,
+		effect.Done: workflow.Complete, effect.Failed: workflow.FailStep, effect.Refused: workflow.WaitStep,
 		effect.Uncertain: workflow.WaitStep, effect.AwaitingApproval: workflow.WaitStep, effect.Retry: workflow.RetryStep,
 		"something new": workflow.RetryStep,
 	} {
 		if got := workflow.Direct(effect.Result{Outcome: o}).Directive; got != want {
 			t.Errorf("%s gives %s, want %s", o, got, want)
 		}
+	}
+	if got := workflow.Direct(effect.Result{Outcome: effect.Refused, Code: "policy_denied"}).Directive; got != workflow.FailStep {
+		t.Errorf("a denied step gives %s", got)
 	}
 }
 

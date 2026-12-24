@@ -180,7 +180,8 @@ func newShadowWorld(t *testing.T) *shadowWorld {
 	}
 	w.opts = Options{AllowLocalShadowVerify: true, Warnings: io.Discard, Config: w.cfg, Store: st, Identity: id, StateDir: stateDir, WorkDir: root, Now: w.now,
 		Auth: AuthConfig{AgentTokens: tok("agent", "other-agent", "foreign-agent"), OperatorTokens: tok("steward", "operator", "foreign-steward"),
-			PrincipalTenants: map[string]string{"foreign-agent": "acme", "foreign-steward": "acme"}}}
+			PrincipalTenants: map[string]string{"foreign-agent": "acme", "foreign-steward": "acme", "agent": "default", "other-agent": "default",
+				"steward": "default", "operator": "default", "verifier-1": "default"}}}
 	w.srv = New(w.opts)
 	return w
 }
@@ -596,6 +597,13 @@ func TestShadowPromotionRefusedWhenProductionMoved(t *testing.T) {
 			t := w.cfg.Targets["stripe"]
 			t.Policy = &config.PolicyConfig{DenyIf: []string{"amount > 6000"}}
 			w.cfg.Targets["stripe"] = t
+		}, "witness_invalid"},
+		"signing key": {func(w *shadowWorld) {
+			next, _, err := proof.LoadOrCreateIdentity(w.t.TempDir())
+			if err != nil {
+				w.t.Fatal(err)
+			}
+			*w.opts.Identity = *next
 		}, "witness_invalid"},
 		"authority": {func(w *shadowWorld) { w.opts.Identity.AuthorityIncarnation++ }, "witness_invalid"},
 	} {

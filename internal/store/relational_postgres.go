@@ -525,6 +525,17 @@ func (p *PostgresStore) ConsumeLeaseCall(ctx context.Context, leaseID string, an
 	return tx.Commit(ctx)
 }
 
+// RefundLeaseCall takes one row lock at a time, so it cannot deadlock with a
+// charge. If it stops halfway, some leases stay charged, which is the safe side.
+func (p *PostgresStore) RefundLeaseCall(ctx context.Context, leaseIDs []string, nowUTC string) error {
+	for _, id := range leaseIDs {
+		if _, err := p.pool.Exec(ctx, `UPDATE capability_leases SET used_calls = used_calls - 1, updated_at = $1 WHERE lease_id = $2 AND used_calls > 0`, nowUTC, id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (p *PostgresStore) RevokeLease(ctx context.Context, leaseID string, nowUTC string) (uint64, error) {
 	tx, err := p.pool.Begin(ctx)
 	if err != nil {

@@ -224,9 +224,9 @@ func (f *FaultyBackend) TransitionRunState(ctx context.Context, runID, fromState
 	})
 }
 
-func (f *FaultyBackend) ClaimDispatchLease(ctx context.Context, runID, fromState, ownerID, leaseExpiresAt, updatedAt string) (int64, bool, error) {
+func (f *FaultyBackend) ClaimDispatchLease(ctx context.Context, runID, fromState, ownerID, leaseExpiresAt, updatedAt string, limits ...store.CircuitLimit) (int64, bool, error) {
 	return call2(f, "ClaimDispatchLease", runID, func() (int64, bool, error) {
-		return f.inner.ClaimDispatchLease(ctx, runID, fromState, ownerID, leaseExpiresAt, updatedAt)
+		return f.inner.ClaimDispatchLease(ctx, runID, fromState, ownerID, leaseExpiresAt, updatedAt, limits...)
 	})
 }
 
@@ -254,6 +254,10 @@ func (f *FaultyBackend) GetRunByIdempotencyKey(ctx context.Context, key string) 
 
 func (f *FaultyBackend) ListRuns(ctx context.Context, limit int) ([]store.RunRecord, error) {
 	return call1(f, "ListRuns", "", func() ([]store.RunRecord, error) { return f.inner.ListRuns(ctx, limit) })
+}
+
+func (f *FaultyBackend) ListTenantRuns(ctx context.Context, tenant string, limit int) ([]store.RunRecord, error) {
+	return call1(f, "ListTenantRuns", tenant, func() ([]store.RunRecord, error) { return f.inner.ListTenantRuns(ctx, tenant, limit) })
 }
 
 func (f *FaultyBackend) CountRunsSince(ctx context.Context, actionName, sinceUTC string) (int, error) {

@@ -74,20 +74,32 @@ const HeaderTenantID = "X-Seigo-Tenant-Id"
 // bound to its authenticated principal.
 const problemTypeTenantMismatch = "https://seigo.dev/problems/tenant-mismatch"
 
+// problemTypeTenantUnbound: the server has tenants, and the authenticated
+// principal is in none of them.
+const problemTypeTenantUnbound = "https://seigo.dev/problems/tenant-unbound"
+
+// unboundTenant is what boundTenant returns for a principal without a tenant.
+// authenticateRequest refuses such a principal, so the value never names stored
+// state. It is not a tenant that any run or ID can be in.
+const unboundTenant = "\x00unbound"
+
 // boundTenant returns the tenant bound to an authenticated principal.
 //
-// When authentication is enforced the tenant comes only from the server-side
-// binding (AuthConfig.PrincipalTenants, keyed by token label or namespaced
-// workload ID). When no authentication is configured (local development) every
-// request is in the "default" tenant: an unauthenticated caller cannot select
-// a tenant, so multi-tenant isolation requires authentication.
+// The tenant comes only from the server-side binding
+// (AuthConfig.PrincipalTenants, keyed by token label or namespaced workload
+// ID). A server that binds nobody has one tenant, "default", and everyone is
+// in it. As soon as it binds one principal, one that it does not bind has no
+// tenant: a forgotten entry must not put a caller among the runs of "default".
+// Without authentication (local development) every request is in "default":
+// an unauthenticated caller cannot select a tenant.
 func (s *Server) boundTenant(p authPrincipal) string {
-	if p.Enforced && p.Principal != "" {
-		if t := strings.TrimSpace(s.auth.PrincipalTenants[p.Principal]); t != "" {
-			return t
-		}
+	if !p.Enforced || len(s.auth.PrincipalTenants) == 0 {
+		return "default"
 	}
-	return "default"
+	if t := strings.TrimSpace(s.auth.PrincipalTenants[p.Principal]); t != "" {
+		return t
+	}
+	return unboundTenant
 }
 
 // checkTenantAssertion compares an optional X-Seigo-Tenant-Id header with the
@@ -118,9 +130,11 @@ func (s *Server) tenantFromRequest(r *http.Request) string {
 	return s.boundTenant(p)
 }
 
-// scopedIdempotencyKey binds a caller's idempotency key to its tenant scope so
-// distinct tenants can safely reuse identical keys with zero collision or leak,
-// while preserving exact legacy key formatting for the default tenant.
+// scopedIdempotencyKey binds an operation key to its tenant, while preserving
+// the key's exact form in the default tenant. The principal is already in the
+// operation key: with authentication on, both the explicit and the derived key
+// are protocol.CanonicalKey hashes over it, so two principals of one tenant
+// that choose the same key never meet.
 func scopedIdempotencyKey(tenantID, opKey string) string {
 	if tenantID == "" || tenantID == "default" {
 		return opKey

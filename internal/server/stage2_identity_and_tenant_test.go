@@ -2,7 +2,6 @@ package server
 
 import (
 	"encoding/json"
-	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -13,6 +12,7 @@ import (
 
 	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/lease"
+	"github.com/sheringfords/seigo/internal/proof"
 )
 
 // T06: Clone resistance with attested workload enrollment & monotonic server
@@ -145,11 +145,9 @@ func TestStage2_T06_AttestedEnrollmentAndCloneResistance(t *testing.T) {
 	v07Status(t, status, 200)
 }
 
-// T05: Capability lease authority_incarnation enforcement — bumping
-// MinAuthorityIncarnation immediately invalidates stale-incarnation leases.
-func TestStage2_T05_LeaseAuthorityIncarnationFencing(t *testing.T) {
+// T05: a server with a new signing key refuses the leases of the old key.
+func TestStage2_T05_LeaseRefusedAfterKeyChange(t *testing.T) {
 	s := v07Server(t, Options{})
-	s.identity.AuthorityIncarnation = 1
 	l, err := s.leases.Issue(lease.Lease{
 		AllowedActions: []string{"http:pay:post:/charge"},
 		MaxCalls:       5,
@@ -158,16 +156,17 @@ func TestStage2_T05_LeaseAuthorityIncarnationFencing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if l.AuthorityIncarnation != 1 {
-		t.Fatalf("expected lease authority_incarnation=1, got %d", l.AuthorityIncarnation)
-	}
 	if err := s.leases.AuthorizeAndConsume(l, "http:pay:post:/charge", "", 0); err != nil {
-		t.Fatalf("expected incarnation 1 lease to succeed: %v", err)
+		t.Fatal(err)
 	}
-	// Advance authority incarnation fence -> stale lease fails closed!
-	s.leases.MinAuthorityIncarnation = 2
-	if err := s.leases.AuthorizeAndConsume(l, "http:pay:post:/charge", "", 0); !errors.Is(err, lease.ErrStaleAuthorityIncarnation) {
-		t.Fatalf("expected ErrStaleAuthorityIncarnation, got %v", err)
+	// The same database with another signing.key, as after a rotation.
+	next, _, err := proof.LoadOrCreateIdentity(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rotated := lease.NewManagerWithBackend(next, s.store)
+	if err := rotated.AuthorizeAndConsume(l, "http:pay:post:/charge", "", 0); err == nil {
+		t.Fatal("a lease of the old key was accepted")
 	}
 }
 
@@ -204,7 +203,7 @@ func TestStage2_T01_T07_TenantUniquenessRFC9457AndRevokedReplayDenial(t *testing
 		Auth: AuthConfig{
 			AgentTokens:      map[string]string{"agent-test-token": "worker", "tenant-b-token": "worker-b"},
 			OperatorTokens:   map[string]string{"operator-test-token": "supervisor"},
-			PrincipalTenants: map[string]string{"worker": "tenant-a", "worker-b": "tenant-b"},
+			PrincipalTenants: map[string]string{"worker": "tenant-a", "worker-b": "tenant-b", "supervisor": "default"},
 			GlobalOperators:  map[string]bool{"supervisor": true},
 		},
 	})

@@ -950,7 +950,7 @@ func (p *Proxy) handleMutatingToolCall(
 		})
 	}
 
-	fenceTok, gErr := p.guards.CheckExecutionAndAcquire(gReq, gp, argParams)
+	fenceTok, refund, gErr := p.guards.CheckExecutionWithRefund(gReq, gp, argParams)
 	if gErr != nil {
 		if errors.Is(gErr, guard.ErrResourceConflict) {
 			if _, uErr := p.store.TransitionRunState(ctx, run.ID, engine.StatePending, engine.StateRetryableConflict, gErr.Error(), nowUTC()); uErr != nil {
@@ -968,10 +968,19 @@ func (p *Proxy) handleMutatingToolCall(
 	leaseTTL := p.callTimeout + 30*time.Second
 	leaseExp := time.Now().UTC().Add(leaseTTL).Format(time.RFC3339Nano)
 	p.markActive(run.ID)
-	gen, claimed, err := p.store.ClaimDispatchLease(ctx, run.ID, engine.StatePending, p.ownerID, leaseExp, nowUTC())
+	gen, claimed, err := p.store.ClaimDispatchLease(ctx, run.ID, engine.StatePending, p.ownerID, leaseExp, nowUTC(), p.circuitLimits(policyScope, localPol)...)
 	if err != nil {
 		p.unmarkActive(run.ID)
 		_ = p.guards.AbortFence(fenceTok)
+		if errors.Is(err, store.ErrCircuitFull) {
+			err = p.refunded(refund, err)
+			// Nothing was sent and the calls in flight may settle, so the
+			// same key may try again.
+			if _, uErr := p.store.TransitionRunState(context.WithoutCancel(ctx), run.ID, engine.StatePending, engine.StateRetryableConflict, err.Error(), nowUTC()); uErr != nil {
+				return toolErrorResponse(reqID, map[string]any{"error": fmt.Sprintf("persist circuit refusal: %v", uErr), "run_id": run.ID})
+			}
+			return toolErrorResponse(reqID, map[string]any{"error": "circuit_breaker_open", "detail": err.Error(), "run_id": run.ID})
+		}
 		return toolErrorResponse(reqID, map[string]any{"error": fmt.Sprintf("claim dispatch: %v", err)})
 	}
 	if !claimed {
@@ -1124,17 +1133,21 @@ func (p *Proxy) handleExistingProxyRun(
 				})
 			}
 		}
-		fenceTok, gErr := p.guards.CheckExecutionAndAcquire(restoredReq, gp, argParams)
+		fenceTok, refund, gErr := p.guards.CheckExecutionWithRefund(restoredReq, gp, argParams)
 		if gErr != nil {
 			return toolErrorResponse(reqID, map[string]any{"error": gErr.Error(), "run_id": existing.ID})
 		}
 		pid := os.Getpid()
 		leaseExp := time.Now().UTC().Add(p.callTimeout + 30*time.Second).Format(time.RFC3339Nano)
 		p.markActive(existing.ID)
-		gen, claimed, err := p.store.ClaimDispatchLease(ctx, existing.ID, engine.StateRetryableConflict, p.ownerID, leaseExp, nowUTC())
+		gen, claimed, err := p.store.ClaimDispatchLease(ctx, existing.ID, engine.StateRetryableConflict, p.ownerID, leaseExp, nowUTC(), p.circuitLimits(policyScope, localPol)...)
 		if err != nil {
 			p.unmarkActive(existing.ID)
 			_ = p.guards.AbortFence(fenceTok)
+			if errors.Is(err, store.ErrCircuitFull) {
+				err = p.refunded(refund, err)
+				return toolErrorResponse(reqID, map[string]any{"error": "circuit_breaker_open", "detail": err.Error(), "run_id": existing.ID})
+			}
 			return toolErrorResponse(reqID, map[string]any{"error": err.Error()})
 		}
 		if !claimed {
@@ -1727,6 +1740,22 @@ func newRunID() string {
 
 func nowUTC() string {
 	return time.Now().UTC().Format("2006-01-02T15:04:05.000000Z")
+}
+
+// refunded returns to the lease the call that it was charged for a dispatch that
+// the circuit breaker refused, and adds a failure to do so to the refusal.
+func (p *Proxy) refunded(refund func() error, refusal error) error {
+	if err := refund(); err != nil {
+		return fmt.Errorf("%w; the lease stays charged for this call: %v", refusal, err)
+	}
+	return refusal
+}
+
+func (p *Proxy) circuitLimits(scope string, local *config.PolicyConfig) []store.CircuitLimit {
+	if p.cfg == nil {
+		return policy.CircuitLimits(scope, local)
+	}
+	return policy.CircuitLimits(scope, p.cfg.CircuitBreaker, local)
 }
 
 // evaluate applies the tool's policy, and then the optional risk classifier,

@@ -42,12 +42,19 @@ The file has the following sections:
   checks the pinned key, descriptor digest, event hashes and signatures,
   chain/root binding, receipt digest and signature, and tamper rejection.
 
+- `receipt_events`: seven receipts under a second test key. Accepted: events of
+  schema `"2"`, of schema `"1"`, and `"1"` then `"2"` (a run that was open
+  during the upgrade). Refused although every signature is genuine: `"1"` after
+  `"2"`, either schema with the digest of the other, and an unknown schema.
+
 Wire JCS and the existing receipt/proof signature profile are distinct. JCS
 normalizes JSON numbers and sorts UTF-16 keys. Existing proof signatures sort
 UTF-8 object keys and preserve number spellings using `proof.CanonicalJSON`.
 Receipt digests exclude `receipt_hash` and `signature`, then hash
 `seigo.receipt.v1 NUL || canonical payload`. Event digests exclude `event_hash`
-and `signature`, without a domain prefix. Ed25519 signs the raw 32-byte digest,
+and `signature`. An event of `schema_version` `"2"`, the only one signed since
+v1.0, hashes `seigo.event.v1 NUL || canonical payload`; one of `"1"` hashes the
+payload without a domain. Ed25519 signs the raw 32-byte digest,
 not its hexadecimal spelling. Receipt vectors deliberately use ASCII object
 keys and integer numbers, on which the profiles agree. The foreign-language
 runners verify this fixture profile; they are not general-purpose receipt

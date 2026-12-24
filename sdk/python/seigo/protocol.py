@@ -190,6 +190,11 @@ def proof_bytes(value):
     return _proof_json(value).encode("utf-8")
 
 
+# Domain in front of an event's digest, by event schema version. Version "1",
+# from before v1.0, has none.
+_EVENT_DOMAINS = {"1": b"", "2": b"seigo.event.v1\0"}
+
+
 def verify_receipt(receipt, pinned_pem, descriptor):
     """Return True or raise ValueError after verifying a pinned-key receipt.
 
@@ -249,17 +254,21 @@ def _verify_receipt(receipt, pinned_pem, descriptor):
             if not (result.returncode == 0):
                 raise ValueError("receipt verification failed")
 
-        previous = ""
+        previous, schema = "", ""
         for index, event in enumerate(receipt["events"], 1):
-            if not (event["seq"] == index and event["schema_version"] == "1" and event["key_id"] == key_id):
+            if not (event["seq"] == index and event["schema_version"] in _EVENT_DOMAINS and event["key_id"] == key_id):
                 raise ValueError("receipt verification failed")
+            # A run open during an upgrade has old events, then new ones only.
+            if schema == "2" and event["schema_version"] != "2":
+                raise ValueError("receipt verification failed")
+            schema = event["schema_version"]
             if not (event["previous_event_hash"] == previous):
                 raise ValueError("receipt verification failed")
             for field in ("run_id", "action_name", "idempotency_key"):
                 if not (event[field] == receipt["run"][field]):
                     raise ValueError("receipt verification failed")
             payload = {k: v for k, v in event.items() if k not in ("event_hash", "signature")}
-            event_digest = hashlib.sha256(proof_bytes(payload)).digest()
+            event_digest = hashlib.sha256(_EVENT_DOMAINS[schema] + proof_bytes(payload)).digest()
             if not (event_digest.hex() == event["event_hash"]):
                 raise ValueError("receipt verification failed")
             signature(event_digest, event["signature"])

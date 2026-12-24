@@ -16,6 +16,8 @@ import (
 
 	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/engine"
+	"github.com/sheringfords/seigo/internal/guard"
+	"github.com/sheringfords/seigo/internal/lease"
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/proxy"
 	"github.com/sheringfords/seigo/internal/store"
@@ -472,5 +474,58 @@ func TestProxyRiskClassifierOnlyTightens(t *testing.T) {
 			t.Errorf("%+v: %d writes\n%s", c, got, strings.Join(lines, "\n"))
 		}
 		_ = st.Close()
+	}
+}
+
+// TestStdioCircuitCountsCallsInFlight: another process has a call in flight
+// that may still end UNCERTAIN, and the limit is one. This process waits its
+// turn, and the refusal does not use the call up.
+func TestStdioCircuitCountsCallsInFlight(t *testing.T) {
+	dir := t.TempDir()
+	id, _, err := proof.LoadOrCreateIdentity(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+	ctx := context.Background()
+	other := store.RunRecord{ID: "other", ActionName: "mcp:bank:pay", IdempotencyKey: "other", InputHash: "h", State: store.StatePending, CreatedAt: "t", UpdatedAt: "t"}
+	if err := st.CreateRun(ctx, other); err != nil {
+		t.Fatal(err)
+	}
+	gen, ok, err := st.ClaimDispatchLease(ctx, "other", store.StatePending, "p2", "2099-01-01T00:00:00Z", "t")
+	if err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	// The lease has one call: neither refusal below may cost it.
+	l, err := lease.NewManagerWithBackend(id, st).Issue(lease.Lease{AllowedActions: []string{"mcp:bank:transfer_funds"}, ResourcePrefix: "transfer_", MaxCalls: 1,
+		ExpiresAt: time.Now().Add(time.Hour).UTC().Format(time.RFC3339Nano)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(l)
+	p, err := proxy.New(proxy.Options{Scope: "bank", CallTimeout: 2 * time.Second, WorkDir: dir, Store: st, Identity: id, Guard: guard.Request{RawLease: string(raw)},
+		Config: &config.Config{Version: 1, CircuitBreaker: &config.PolicyConfig{MaxOpenUncertain: 1}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	down := &fakeDownstream{}
+	call := func() string {
+		return strings.Join(runProxySession(t, p, down, []string{`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"transfer_funds","arguments":{"amount":1}}}`}), "\n")
+	}
+	for range 2 { // the first call, and its repeat
+		if got := call(); !strings.Contains(got, "circuit_breaker_open") || down.writeCalls.Load() != 0 {
+			t.Fatalf("%s (%d writes)", got, down.writeCalls.Load())
+		}
+	}
+	other.State = store.StateReported
+	if err := st.CompleteDispatchedRun(ctx, "p2", gen, other); err != nil {
+		t.Fatal(err)
+	}
+	if got := call(); strings.Contains(got, "circuit_breaker_open") || down.writeCalls.Load() != 1 {
+		t.Fatalf("%s (%d writes)", got, down.writeCalls.Load())
 	}
 }

@@ -105,6 +105,45 @@ func runRelational50GoroutineSuite(t *testing.T, rel RelationalStore) {
 		t.Fatalf("expected strictly 20 lease calls admitted, got %d", admitted.Load())
 	}
 
+	// 3b. Refunds beside charges: every charge that is not refunded stays, on
+	// the lease and on its ancestor, and a refund never goes below zero.
+	child := prefix + "lease-child"
+	if err := rel.InsertLease(ctx, LeaseRow{LeaseID: child, ParentID: leaseID, LeaseJSON: "{}", MaxCalls: 1000, ExpiresAt: futureUTC, UpdatedAt: nowUTC}); err != nil {
+		t.Fatal(err)
+	}
+	if err := rel.RefundLeaseCall(ctx, []string{leaseID, child, prefix + "no-such-lease"}, nowUTC); err != nil {
+		t.Fatal(err)
+	}
+	usedCalls := func(id string) int {
+		row, ok, err := rel.GetLease(ctx, id)
+		if err != nil || !ok {
+			t.Fatal(ok, err)
+		}
+		return row.UsedCalls
+	}
+	if a, c := usedCalls(leaseID), usedCalls(child); a != 19 || c != 0 {
+		t.Fatalf("after one refund: %d and %d", a, c)
+	}
+	var kept atomic.Int32
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			if rel.ConsumeLeaseCall(ctx, child, []string{leaseID}, nowUTC) != nil {
+				return
+			}
+			if i%5 == 0 {
+				kept.Add(1)
+			} else if err := rel.RefundLeaseCall(ctx, []string{leaseID, child}, nowUTC); err != nil {
+				t.Error(err)
+			}
+		}(i)
+	}
+	wg.Wait()
+	if a, c := usedCalls(leaseID), usedCalls(child); a != 19+int(kept.Load()) || c != int(kept.Load()) || a > 20 {
+		t.Fatalf("%d calls kept: ancestor %d, lease %d", kept.Load(), a, c)
+	}
+
 	// 4. 50 concurrent DPoP JTI replay claims for the SAME jti -> strictly 1 succeeds.
 	jtiHash := prefix + "same-jti"
 	var jtiWins atomic.Int32

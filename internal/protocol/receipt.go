@@ -203,17 +203,11 @@ func receiptDigest(r *ExecutionReceiptBundle) ([]byte, error) {
 	return h.Sum(nil), nil
 }
 
-func checkEvents(run proof.RunSummary, events []proof.Event, keys map[string]ed25519.PublicKey) (string, error) {
+func checkEvents(keyID string, run proof.RunSummary, events []proof.Event, keys map[string]ed25519.PublicKey) (string, error) {
 	if len(events) == 0 {
 		return "", errors.New("receipt contains zero events")
 	}
 	for _, ev := range events {
-		if ev.SchemaVersion != proof.EventSchemaVersion {
-			return "", fmt.Errorf("event #%d: unsupported event schema_version %q", ev.Seq, ev.SchemaVersion)
-		}
-		if ev.RunID != run.RunID || ev.ActionName != run.ActionName || ev.IdempotencyKey != run.IdempotencyKey {
-			return "", fmt.Errorf("event #%d: run_id/action_name/idempotency_key do not match the receipt run", ev.Seq)
-		}
 		if _, err := strictSig(ev.Signature); err != nil {
 			return "", fmt.Errorf("event #%d: %v", ev.Seq, err)
 		}
@@ -225,6 +219,7 @@ func checkEvents(run proof.RunSummary, events []proof.Event, keys map[string]ed2
 	if _, err := proof.VerifyBundleWithKeys(proof.Bundle{
 		SchemaVersion: proof.SchemaVersion,
 		Run:           run,
+		KeyID:         keyID,
 		RootHash:      root,
 		Events:        events,
 	}, keys); err != nil {
@@ -269,7 +264,7 @@ func ExportReceipt(id *proof.Identity, in ReceiptInput) (*ExecutionReceiptBundle
 	}
 	keys[id.KeyID] = id.PublicKey
 	events := slices.Clone(in.Events)
-	root, err := checkEvents(in.Run, events, keys)
+	root, err := checkEvents(id.KeyID, in.Run, events, keys)
 	if err != nil {
 		return nil, fmt.Errorf("%w: refusing to sign unverifiable event chain: %v", ErrInvalidReceipt, err)
 	}
@@ -474,7 +469,7 @@ func VerifyReceipt(r *ExecutionReceiptBundle, opts VerifyOptions) (*ReceiptVerif
 	if r.EventCount != len(r.Events) {
 		return nil, verr("event_count %d does not match %d events", r.EventCount, len(r.Events))
 	}
-	root, err := checkEvents(r.Run, r.Events, trustedKeys)
+	root, err := checkEvents(r.KeyID, r.Run, r.Events, trustedKeys)
 	if err != nil {
 		return nil, verr("event chain: %v", err)
 	}
