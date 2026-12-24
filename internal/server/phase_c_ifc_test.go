@@ -289,6 +289,60 @@ func TestPhaseCAPPAScopeLive(t *testing.T) {
 	if st != http.StatusOK || out["state"] != ifc.ScopeExited {
 		t.Fatalf("exit: %d %v", st, out)
 	}
+	// RFC-004 §2: the bounded value endorses integrity, so untrusted_web stays
+	// behind, but nobody declassified the secret: it follows the value.
+	if labels, _ := out["labels"].([]any); len(labels) != 1 || labels[0] != "secret" {
+		t.Fatalf("exit labels = %v, want the child's secret and nothing else", labels)
+	}
+	before := applied.Load()
+	st, out = e.req(t, http.MethodPost, "/proxy/hook/notify", "agent-test-token", `{"msg":"after exit"}`, parentHdr)
+	wantDeny(t, st, out, "ifc_exfiltration_blocked")
+	if applied.Load() != before {
+		t.Fatal("the parent sent data after a secret-tainted child returned to it")
+	}
+}
+
+// With an operator's grant that names the label, the same exit leaves the
+// parent clean.
+func TestPhaseCAPPAScopeWithGrantLive(t *testing.T) {
+	base, applied := phaseCUpstream(t)
+	e, _ := openPhaseC(t, t.TempDir(), base, applied, nil)
+	sid := e.session(t, "agent-test-token")
+	fork := func(exit string) (int, map[string]any) {
+		return e.req(t, http.MethodPost, "/v1/ifc/scopes", "agent-test-token",
+			`{"session_id":"`+sid+`","labels":["untrusted_web"],"exit":`+exit+`,"ttl_seconds":300}`, nil)
+	}
+	shape := `{"kind":"object","fields":{"decision":{"kind":"enum","values":["approve","reject"]},"to":{"kind":"enum","values":["acct-1","acct-2"]}}}`
+	grant := `{"grant_id":"g1","principal":"worker","bits":3,"declassify":["secret"],"reason":"reviewed: two account decisions"}`
+	if st, _ := e.req(t, http.MethodPost, "/v1/ifc/budget-grants", "agent-test-token", grant, nil); st != http.StatusForbidden {
+		t.Fatalf("an agent granted itself a budget: %d", st)
+	}
+	forkG := `{"session_id":"` + sid + `","labels":["untrusted_web"],"exit":` + shape + `,"grant_id":"g1"}`
+	st, out := e.req(t, http.MethodPost, "/v1/ifc/scopes", "agent-test-token", forkG, nil)
+	wantDeny(t, st, out, "appa_grant_invalid")
+	if st, out := e.req(t, http.MethodPost, "/v1/ifc/budget-grants", "operator-test-token", grant, nil); st != http.StatusCreated {
+		t.Fatalf("grant: %d %v", st, out)
+	}
+	st, out = e.req(t, http.MethodPost, "/v1/ifc/scopes", "agent-test-token", forkG, nil)
+	if st != http.StatusCreated {
+		t.Fatalf("fork under the grant: %d %v", st, out)
+	}
+	scope := out["scope_id"].(string)
+	// log2(4 values + refused + expired) = 2.585 bits of the grant's 3.
+	if out["charged_millibits"] != 2585.0 {
+		t.Fatalf("charge = %v", out["charged_millibits"])
+	}
+	st, out = e.req(t, http.MethodPost, "/v1/ifc/scopes", "agent-test-token", forkG, nil)
+	wantDeny(t, st, out, "appa_budget_exhausted")
+	if st, out := e.req(t, http.MethodPost, "/v1/ifc/scopes/"+scope+"/taint", "agent-test-token", `{"source":"vault","labels":["secret"]}`, nil); st != http.StatusOK {
+		t.Fatalf("scope taint: %d %v", st, out)
+	}
+	scopeHdr := map[string]string{"X-Seigo-IFC-Session": sid, HeaderIFCScope: scope}
+	parentHdr := map[string]string{"X-Seigo-IFC-Session": sid}
+	st, out = e.req(t, http.MethodPost, "/v1/ifc/scopes/"+scope+"/exit", "agent-test-token", `{"value":{"decision":"approve","to":"acct-1"}}`, nil)
+	if st != http.StatusOK || out["state"] != ifc.ScopeExited {
+		t.Fatalf("exit: %d %v", st, out)
+	}
 	if labels, _ := out["labels"].([]any); len(labels) != 0 {
 		t.Fatalf("exit labels = %v, want the parent's clean label", labels)
 	}
@@ -305,7 +359,7 @@ func TestPhaseCAPPAScopeLive(t *testing.T) {
 
 	// The child is gone: no second exit, no egress in its name.
 	st, out = e.req(t, http.MethodPost, "/v1/ifc/scopes/"+scope+"/exit", "agent-test-token", `{"value":{"decision":"reject","to":"acct-2"}}`, nil)
-	wantDeny(t, st, out, "ifc_scope_inactive")
+	wantDeny(t, st, out, "appa_exit_refused")
 	st, out = e.req(t, http.MethodPost, "/proxy/hook/notify", "agent-test-token", `{"msg":"hi"}`, scopeHdr)
 	wantDeny(t, st, out, "ifc_scope_inactive")
 
@@ -316,14 +370,15 @@ func TestPhaseCAPPAScopeLive(t *testing.T) {
 		`{"decision":"approve"}`,
 		`"approve"`,
 		`{"decision":true,"to":"acct-1"}`,
+		`{"decision":"approve","to":"acct-1"`, // not even JSON
 	} {
 		_, o := fork(shape)
 		id := o["scope_id"].(string)
 		st, out := e.req(t, http.MethodPost, "/v1/ifc/scopes/"+id+"/exit", "agent-test-token", `{"value":`+smuggle+`}`, nil)
-		wantDeny(t, st, out, "appa_exit_nonconforming")
+		wantUniformRefusal(t, st, out)
 		st, out = e.req(t, http.MethodPost, "/v1/ifc/scopes/"+id+"/exit", "agent-test-token", `{"value":{"decision":"approve","to":"acct-1"}}`, nil)
-		wantDeny(t, st, out, "ifc_scope_inactive")
-		if st, o := e.req(t, http.MethodGet, "/v1/ifc/scopes/"+id, "agent-test-token", "", nil); st != http.StatusOK || o["state"] != ifc.ScopeDiscarded {
+		wantUniformRefusal(t, st, out)
+		if st, o := e.req(t, http.MethodGet, "/v1/ifc/scopes/"+id, "agent-test-token", "", nil); st != http.StatusOK || o["state"] != ifc.ScopeDiscarded || o["close_reason"] != "refused" {
 			t.Fatalf("after smuggle: %d %v", st, o)
 		}
 	}
@@ -396,5 +451,14 @@ func TestPhaseCMemoryTaintSurvivesRestart(t *testing.T) {
 	wantDeny(t, st, out, "ifc_exfiltration_blocked")
 	if applied.Load() != before {
 		t.Fatal("blocked egress reached the upstream")
+	}
+}
+
+// wantUniformRefusal: a refused exit says that it was refused and nothing else.
+func wantUniformRefusal(t *testing.T, st int, out map[string]any) {
+	t.Helper()
+	wantDeny(t, st, out, "appa_exit_refused")
+	if len(out) != 1 {
+		t.Fatalf("the refusal carries more than its code: %v", out)
 	}
 }

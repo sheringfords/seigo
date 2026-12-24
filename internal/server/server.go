@@ -250,6 +250,11 @@ func New(opts Options) *Server {
 		mux:         http.NewServeMux(),
 	}
 	s.ifcScopes = ifc.NewScopeManager(opts.Store, s.ifcTracker, nowFn)
+	allowance := int64(ifc.DefaultBudgetBits)
+	if s.cfg != nil && s.cfg.APPABudgetBits != nil {
+		allowance = *s.cfg.APPABudgetBits
+	}
+	s.ifcScopes.UseLedger(opts.Identity, allowance)
 	s.ifcEnvelopeKeys = append([]ed25519.PublicKey(nil), opts.IFCEnvelopeKeys...)
 	if opts.Identity != nil {
 		s.ifcEnvelopeKeys = append(s.ifcEnvelopeKeys, opts.Identity.PublicKey)
@@ -262,6 +267,7 @@ func New(opts Options) *Server {
 	if s.warnings = opts.Warnings; s.warnings == nil {
 		s.warnings = os.Stderr
 	}
+	s.warnings = &lockedWriter{w: s.warnings}
 	s.shadowCaptures = &captureQueue{warnings: s.warnings}
 	s.allowShell = opts.AllowShellActions
 	if s.allowShell {
@@ -339,6 +345,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /v1/ifc/taint", s.handleIFCRecordTaint)
 	s.mux.HandleFunc("POST /v1/ifc/scopes", s.handleIFCForkScope)
 	s.mux.HandleFunc("GET /v1/ifc/scopes/{id}", s.handleIFCGetScope)
+	s.mux.HandleFunc("GET /v1/ifc/budget", s.handleIFCGetBudget)
+	s.mux.HandleFunc("POST /v1/ifc/budget-grants", s.handleIFCBudgetGrant)
 	s.mux.HandleFunc("POST /v1/ifc/scopes/{id}/taint", s.handleIFCScopeTaint)
 	s.mux.HandleFunc("POST /v1/ifc/scopes/{id}/exit", s.handleIFCScopeExit)
 	if s.memory != nil {
