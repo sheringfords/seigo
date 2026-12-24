@@ -396,9 +396,13 @@ func TestAPPAExitShapeFixedAtFork(t *testing.T) {
 	for _, claim := range []string{`"exit":{"kind":"int","min":0,"max":1}`, `"exit_digest":"` + strings.Repeat("0", 64) + `"`} {
 		id := e.fork(t, sid, `"untrusted_web"`, 300)
 		st, out := exit(id, `{"value":true,`+claim+`}`)
-		wantDeny(t, st, out, "appa_exit_shape_changed")
+		wantUniformRefusal(t, st, out)
+		c, err := e.s.ifcScopes.Get(context.Background(), "worker", id)
+		if err != nil || c.CloseReason != "exit_shape_changed" || len(c.Events) != 2 || c.Events[1].Details["reason"] != "exit_shape_changed" {
+			t.Fatalf("the reason is not in the signed event: %+v %v", c, err)
+		}
 		st, out = exit(id, `{"value":true}`)
-		wantDeny(t, st, out, "ifc_scope_inactive")
+		wantUniformRefusal(t, st, out)
 	}
 	id := e.fork(t, sid, `"untrusted_web"`, 300)
 	_, view := e.req(t, http.MethodGet, "/v1/ifc/scopes/"+id, "agent-test-token", "", nil)

@@ -29,7 +29,15 @@ package ifc
 // unknown shape kind fails closed. Every exit attempt, conforming or not,
 // retires the child: a failed attempt cannot be retried, so repeated probing
 // cannot turn the exit into a wider channel. The capacity of a shape (its
-// worst-case bits per exit) is computed at fork time and capped.
+// worst-case bits per exit) is computed at fork time and capped, and every
+// fork is charged to its principal's bit ledger (ledger.go).
+//
+// The bounded value endorses integrity only: the child's untrusted labels stay
+// behind. Its other labels (confidentiality and domain) follow the value into
+// the parent (ExitLabels), unless the scope was forked under an operator's
+// grant that names them. That is the only declassification. A refusal and an
+// expiry tell the parent something too, so they carry the same labels: a scope
+// leaves the index of active scopes only after they are on the parent (settle).
 //
 // What this does not cover: Seigo sees only the proxy boundary. It cannot
 // prove that the harness really ran the child in a separate model context, or
@@ -48,9 +56,11 @@ import (
 	"math/big"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
+	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/store"
 )
 
@@ -113,93 +123,106 @@ func (s ExitShape) Digest() string {
 	return hex.EncodeToString(sum[:])
 }
 
+// maxOutcomes is 2^MaxExitCapacityBits.
+var maxOutcomes = new(big.Int).Lsh(big.NewInt(1), MaxExitCapacityBits)
+
 // CapacityBits validates s and returns its worst-case information capacity
-// in bits per exit.
+// in bits per exit. The number is rounded and for display only: limits are
+// checked on Outcomes.
 func (s ExitShape) CapacityBits() (float64, error) {
-	bits, err := s.capacity(0)
+	n, err := s.Outcomes()
 	if err != nil {
 		return 0, err
 	}
-	if bits > MaxExitCapacityBits {
-		return 0, fmt.Errorf("%w: capacity %.1f bits exceeds %d", ErrInvalidShape, bits, MaxExitCapacityBits)
-	}
-	return bits, nil
+	f, _ := new(big.Float).SetInt(n).Float64()
+	return math.Log2(f), nil
 }
 
-func (s ExitShape) capacity(depth int) (float64, error) {
+// Outcomes validates s and returns the exact number of values that Conform
+// can return for it. More than 2^MaxExitCapacityBits is an error.
+func (s ExitShape) Outcomes() (*big.Int, error) {
+	n, err := s.outcomes(0)
+	if err != nil {
+		return nil, err
+	}
+	if n.Cmp(maxOutcomes) > 0 {
+		return nil, fmt.Errorf("%w: more than 2^%d possible values", ErrInvalidShape, MaxExitCapacityBits)
+	}
+	return n, nil
+}
+
+func (s ExitShape) outcomes(depth int) (*big.Int, error) {
 	if depth > MaxExitDepth {
-		return 0, fmt.Errorf("%w: nesting deeper than %d", ErrInvalidShape, MaxExitDepth)
+		return nil, fmt.Errorf("%w: nesting deeper than %d", ErrInvalidShape, MaxExitDepth)
 	}
 	switch s.Kind {
 	case ShapeEnum:
 		if len(s.Values) == 0 || len(s.Values) > MaxExitEnumValues || s.Min != nil || s.Max != nil || s.Fields != nil {
-			return 0, fmt.Errorf("%w: enum needs 1..%d values and nothing else", ErrInvalidShape, MaxExitEnumValues)
+			return nil, fmt.Errorf("%w: enum needs 1..%d values and nothing else", ErrInvalidShape, MaxExitEnumValues)
 		}
 		seen := map[string]bool{}
 		for _, v := range s.Values {
 			if !identRE.MatchString(v) || seen[v] {
-				return 0, fmt.Errorf("%w: enum value %q is not a unique identifier", ErrInvalidShape, v)
+				return nil, fmt.Errorf("%w: enum value %q is not a unique identifier", ErrInvalidShape, v)
 			}
 			seen[v] = true
 		}
-		return math.Log2(float64(len(s.Values))), nil
+		return big.NewInt(int64(len(s.Values))), nil
 	case ShapeBool:
 		if s.Values != nil || s.Min != nil || s.Max != nil || s.Fields != nil {
-			return 0, fmt.Errorf("%w: bool takes no parameters", ErrInvalidShape)
+			return nil, fmt.Errorf("%w: bool takes no parameters", ErrInvalidShape)
 		}
-		return 1, nil
+		return big.NewInt(2), nil
 	case ShapeInt:
 		if s.Min == nil || s.Max == nil || *s.Min > *s.Max || s.Values != nil || s.Fields != nil {
-			return 0, fmt.Errorf("%w: int needs min <= max and nothing else", ErrInvalidShape)
+			return nil, fmt.Errorf("%w: int needs min <= max and nothing else", ErrInvalidShape)
 		}
 		span := new(big.Int).Sub(big.NewInt(*s.Max), big.NewInt(*s.Min))
-		span.Add(span, big.NewInt(1))
-		f, _ := new(big.Float).SetInt(span).Float64()
-		return math.Log2(f), nil
+		return span.Add(span, big.NewInt(1)), nil
 	case ShapeObject:
 		if len(s.Fields) == 0 || len(s.Fields) > MaxExitFields || s.Values != nil || s.Min != nil || s.Max != nil {
-			return 0, fmt.Errorf("%w: object needs 1..%d fields and nothing else", ErrInvalidShape, MaxExitFields)
+			return nil, fmt.Errorf("%w: object needs 1..%d fields and nothing else", ErrInvalidShape, MaxExitFields)
 		}
-		total := 0.0
+		total := big.NewInt(1)
 		for name, f := range s.Fields {
 			if !identRE.MatchString(name) {
-				return 0, fmt.Errorf("%w: field name %q", ErrInvalidShape, name)
+				return nil, fmt.Errorf("%w: field name %q", ErrInvalidShape, name)
 			}
-			b, err := f.capacity(depth + 1)
+			n, err := f.outcomes(depth + 1)
 			if err != nil {
-				return 0, err
+				return nil, err
 			}
-			total += b
+			total.Mul(total, n)
 		}
 		return total, nil
 	default:
 		// There is deliberately no string kind.
-		return 0, fmt.Errorf("%w: unknown kind %q (allowed: enum, bool, int, object)", ErrInvalidShape, s.Kind)
+		return nil, fmt.Errorf("%w: unknown kind %q (allowed: enum, bool, int, object)", ErrInvalidShape, s.Kind)
 	}
 }
 
 // Conform strictly checks raw (one JSON value) against s and returns its
-// canonical JSON encoding.
+// canonical JSON encoding. The output is rebuilt from the typed values that
+// were checked, never from the input's own spelling, so the set of possible
+// outputs is exactly the set that Outcomes counts.
 func (s ExitShape) Conform(raw []byte) ([]byte, error) {
-	if _, err := s.CapacityBits(); err != nil {
+	if _, err := s.Outcomes(); err != nil {
 		return nil, err
 	}
 	v, err := parseStrictJSON(raw)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrExitShape, err)
 	}
-	if err := s.check(v, ""); err != nil {
-		return nil, err
-	}
-	return canonicalJSON(v)
+	return s.rebuild(nil, v, "")
 }
 
-func (s ExitShape) check(v any, at string) error {
-	fail := func(why string) error {
+// rebuild appends the canonical encoding of v to out.
+func (s ExitShape) rebuild(out []byte, v any, at string) ([]byte, error) {
+	fail := func(why string) ([]byte, error) {
 		if at == "" {
 			at = "/"
 		}
-		return fmt.Errorf("%w: %s at %s", ErrExitShape, why, at)
+		return nil, fmt.Errorf("%w: %s at %s", ErrExitShape, why, at)
 	}
 	switch s.Kind {
 	case ShapeEnum:
@@ -209,25 +232,30 @@ func (s ExitShape) check(v any, at string) error {
 		}
 		for _, allowed := range s.Values {
 			if str == allowed {
-				return nil
+				return appendIdent(out, allowed), nil
 			}
 		}
 		return fail("value is not a declared enum member")
 	case ShapeBool:
-		if _, ok := v.(bool); !ok {
+		b, ok := v.(bool)
+		if !ok {
 			return fail("want a boolean")
 		}
-		return nil
+		return strconv.AppendBool(out, b), nil
 	case ShapeInt:
 		n, ok := v.(json.Number)
-		if !ok || strings.ContainsAny(string(n), ".eE") {
+		if !ok {
 			return fail("want an integer")
 		}
-		i, err := n.Int64()
-		if err != nil || i < *s.Min || i > *s.Max {
+		// One spelling per integer: "-0", "1e1" and "1.0" are refused.
+		i, err := strconv.ParseInt(string(n), 10, 64)
+		if err != nil || strconv.FormatInt(i, 10) != string(n) {
+			return fail("want a canonical integer")
+		}
+		if i < *s.Min || i > *s.Max {
 			return fail("integer out of the declared range")
 		}
-		return nil
+		return strconv.AppendInt(out, i, 10), nil
 	case ShapeObject:
 		obj, ok := v.(map[string]any)
 		if !ok {
@@ -241,19 +269,30 @@ func (s ExitShape) check(v any, at string) error {
 			names = append(names, name)
 		}
 		sort.Strings(names)
-		for _, name := range names {
+		out = append(out, '{')
+		for i, name := range names {
 			fv, ok := obj[name]
 			if !ok {
 				return fail("missing field " + name)
 			}
-			if err := s.Fields[name].check(fv, at+"/"+name); err != nil {
-				return err
+			if i > 0 {
+				out = append(out, ',')
+			}
+			var err error
+			if out, err = s.Fields[name].rebuild(append(appendIdent(out, name), ':'), fv, at+"/"+name); err != nil {
+				return nil, err
 			}
 		}
-		return nil
+		return append(out, '}'), nil
 	default:
 		return fail("unknown shape kind")
 	}
+}
+
+// appendIdent appends v as a JSON string. Declared names match identRE, which
+// has no character that JSON escapes.
+func appendIdent(out []byte, v string) []byte {
+	return append(append(append(out, '"'), v...), '"')
 }
 
 // Child scope states.
@@ -275,14 +314,57 @@ type ChildScope struct {
 	// ForkLabels are the labels that could have influenced the choice of the
 	// exit shape: the parent's context and the principal's child scopes that
 	// were active at fork. They flow to the parent with the exit value.
-	ForkLabels   LabelSet  `json:"fork_labels"`
-	CapacityBits float64   `json:"capacity_bits"`
-	State        string    `json:"state"`
-	CreatedAt    time.Time `json:"created_at"`
-	ExpiresAt    time.Time `json:"expires_at"`
-	ClosedAt     time.Time `json:"closed_at,omitzero"`
-	CloseReason  string    `json:"close_reason,omitempty"`
-	Sources      []string  `json:"sources,omitempty"`
+	ForkLabels   LabelSet `json:"fork_labels"`
+	CapacityBits float64  `json:"capacity_bits"`
+	// ChargedMillibits is what the fork cost its principal's ledger. GrantID
+	// and Declassify are set when an operator's grant paid for it: these
+	// labels do not follow the exit value into the parent.
+	ChargedMillibits int64     `json:"charged_millibits"`
+	GrantID          string    `json:"grant_id,omitempty"`
+	Declassify       LabelSet  `json:"declassify,omitzero"`
+	State            string    `json:"state"`
+	CreatedAt        time.Time `json:"created_at"`
+	ExpiresAt        time.Time `json:"expires_at"`
+	ClosedAt         time.Time `json:"closed_at,omitzero"`
+	CloseReason      string    `json:"close_reason,omitempty"`
+	Sources          []string  `json:"sources,omitempty"`
+	// Events is the scope's signed hash chain: the charge at fork and the way
+	// the scope was closed. Only here and in the server log is the reason of a
+	// refusal told apart.
+	Events []proof.Event `json:"events,omitempty"`
+}
+
+// Close reasons of a child scope.
+const (
+	closeExit         = "exit"
+	closeExpired      = "expired"
+	closeShapeChanged = "exit_shape_changed"
+	closeNonconform   = "nonconforming_exit"
+)
+
+// Outcome is how the scope was closed, as far as a caller may know: "exit",
+// "refused" or "expired" ("" while active). The ledger charges a fork for one
+// refused and one expired outcome, so the two kinds of refusal look the same.
+func (c ChildScope) Outcome() string {
+	switch c.CloseReason {
+	case "", closeExit, closeExpired:
+		return c.CloseReason
+	}
+	return "refused"
+}
+
+// ExitLabels returns the labels that follow the outcome of an exit into the
+// parent: those that could have influenced the choice of the shape, and all of
+// the child's labels except integrity labels, which the bounded shape
+// endorses, and labels that the operator's grant declassifies.
+func (c ChildScope) ExitLabels() LabelSet {
+	var keep []Label
+	for _, l := range c.Labels.Labels() {
+		if !l.IsUntrusted() && l != LabelTrustedUser && !c.Declassify.Contains(l) {
+			keep = append(keep, l)
+		}
+	}
+	return c.ForkLabels.Join(MustLabelSet(keep...))
 }
 
 // ScopeManager forks, taints and exits child scopes. With a store.Backend,
@@ -291,6 +373,9 @@ type ScopeManager struct {
 	kv      kv
 	tracker *Tracker
 	now     func() time.Time
+
+	identity     *proof.Identity // signs scope and grant events; nil: no grants
+	allowanceMbt int64           // what a principal may spend without a grant
 }
 
 // NewScopeManager returns a ScopeManager over be (in-memory when be is nil)
@@ -303,59 +388,31 @@ func NewScopeManager(be store.Backend, tracker *Tracker, now func() time.Time) *
 	if be != nil {
 		k = be
 	}
-	return &ScopeManager{kv: k, tracker: tracker, now: now}
+	return &ScopeManager{kv: k, tracker: tracker, now: now, allowanceMbt: DefaultBudgetBits * 1000}
 }
 
 func scopeKVKey(id string) string { return "v1/scope/" + esc(id) }
 
 func activeKVKey(principal string) string { return "v1/active/" + esc(principal) }
 
-// updateActive edits the principal's index of active scopes (scope ID to
-// expiry), pruning expired ones.
-func (m *ScopeManager) updateActive(ctx context.Context, principal string, fn func(map[string]time.Time) error) error {
-	return m.kv.UpdateKV(ctx, ScopeKVNamespace, activeKVKey(principal), func(cur []byte, exists bool) ([]byte, error) {
-		idx := map[string]time.Time{}
-		if exists && len(cur) > 0 {
-			if err := json.Unmarshal(cur, &idx); err != nil {
-				return nil, fmt.Errorf("ifc: corrupt active-scope index: %w", err)
-			}
-		}
-		for id, exp := range idx {
-			if !m.now().Before(exp) {
-				delete(idx, id)
-			}
-		}
-		if err := fn(idx); err != nil {
-			return nil, err
-		}
-		if len(idx) == 0 {
-			return nil, nil
-		}
-		return json.Marshal(idx)
-	})
-}
-
-// ActivePrincipalLabels returns the join of the labels of every active,
-// unexpired child scope of principal. An error means the restrictions are
-// unknown; callers must fail closed.
+// ActivePrincipalLabels returns the join of the labels of every active child
+// scope of principal, and settles the scopes that have expired: from then on
+// the parent has their labels. They are also in the result. Read the labels of
+// the principal after this, not before, or a scope that another request settles
+// in between is missed in both. An error means the restrictions are unknown;
+// callers must fail closed.
 func (m *ScopeManager) ActivePrincipalLabels(ctx context.Context, principal string) (LabelSet, error) {
 	var out LabelSet
 	cur, exists, err := m.kv.GetKV(ctx, ScopeKVNamespace, activeKVKey(principal))
 	if err != nil || !exists || len(cur) == 0 {
 		return out, err
 	}
-	idx := map[string]time.Time{}
-	if err := json.Unmarshal(cur, &idx); err != nil {
-		return out, fmt.Errorf("ifc: corrupt active-scope index: %w", err)
+	rec, err := decodePrincipalRecord(cur)
+	if err != nil {
+		return out, err
 	}
-	for id, exp := range idx {
-		if !m.now().Before(exp) {
-			continue
-		}
-		ls, err := m.ActiveLabels(ctx, principal, id)
-		if errors.Is(err, ErrScopeNotActive) {
-			continue // retired, or a fork that crashed before writing its record
-		}
+	for id := range rec.Active {
+		ls, err := m.settle(ctx, principal, id, rec.Active[id])
 		if err != nil {
 			return LabelSet{}, err
 		}
@@ -364,32 +421,112 @@ func (m *ScopeManager) ActivePrincipalLabels(ctx context.Context, principal stri
 	return out, nil
 }
 
+// errLabelsMoved: the scope gained labels after they were read.
+var errLabelsMoved = errors.New("ifc: the scope's labels changed")
+
+// settle ends a scope that is closed or has expired: its ExitLabels go to the
+// parent first, then it is closed, and then it leaves the index. A crash in
+// between is repeated by the next caller, and can only taint twice. It returns
+// the labels that restrict the principal because of this scope: all of them
+// while it is active, and the ones that it left to the parent afterwards.
+func (m *ScopeManager) settle(ctx context.Context, principal, id string, expires time.Time) (LabelSet, error) {
+	drop := func() error {
+		return m.updatePrincipal(ctx, principal, func(rec *principalRecord) error {
+			delete(rec.Active, id)
+			return nil
+		})
+	}
+	for {
+		c, err := m.Get(ctx, principal, id)
+		if errors.Is(err, ErrScopeNotActive) { // a fork that is not finished, or crashed
+			if m.now().Before(expires) {
+				return LabelSet{}, nil
+			}
+			return LabelSet{}, drop()
+		}
+		if err != nil {
+			return LabelSet{}, err
+		}
+		if c.State == ScopeActive && m.now().Before(c.ExpiresAt) {
+			return c.Labels, nil
+		}
+		carried := c.ExitLabels()
+		if !carried.IsEmpty() {
+			if _, err := m.tracker.RecordObservation(ctx, SessionRef{Principal: c.Principal, SessionID: c.ParentSession}, "appa_exit", carried); err != nil {
+				return LabelSet{}, err
+			}
+		}
+		if err := m.expire(ctx, id, carried); errors.Is(err, errLabelsMoved) {
+			continue
+		} else if err != nil {
+			return LabelSet{}, err
+		}
+		return carried, drop()
+	}
+}
+
+// expire closes the scope id, whose ExitLabels the parent has as carried. A
+// scope that is closed already stays as it is.
+func (m *ScopeManager) expire(ctx context.Context, id string, carried LabelSet) error {
+	return m.kv.UpdateKV(ctx, ScopeKVNamespace, scopeKVKey(id), func(cur []byte, exists bool) ([]byte, error) {
+		var c ChildScope
+		if !exists {
+			return nil, ErrScopeNotActive
+		}
+		if err := json.Unmarshal(cur, &c); err != nil {
+			return nil, fmt.Errorf("ifc: corrupt scope record: %w", err)
+		}
+		if c.State != ScopeActive {
+			return cur, nil
+		}
+		if !c.ExitLabels().FlowsTo(carried) {
+			return nil, errLabelsMoved
+		}
+		c.State, c.ClosedAt, c.CloseReason = ScopeDiscarded, m.now().UTC(), closeExpired
+		if err := m.closeEvent(&c, ErrScopeNotActive); err != nil {
+			return nil, err
+		}
+		return json.Marshal(c)
+	})
+}
+
+func (m *ScopeManager) closeEvent(c *ChildScope, why error) error {
+	details := map[string]any{"state": c.State, "reason": c.CloseReason, "labels": c.Labels.String(), "exit_labels": c.ExitLabels().String()}
+	if why != nil {
+		details["detail"] = why.Error()
+	}
+	return m.scopeEvent(c, "ifc_appa_close", "child scope closed", details)
+}
+
 // Fork creates a child scope of parent. The child starts with the parent's
 // context labels joined with initial (the labels of the data the child will
-// look at). It fails when the parent session is unknown or the shape is
-// invalid.
-func (m *ScopeManager) Fork(ctx context.Context, parent SessionRef, initial LabelSet, shape ExitShape, ttl time.Duration) (ChildScope, error) {
+// look at). It fails when the parent session is unknown, the shape is invalid,
+// or the principal's ledger cannot pay for the outcomes that the scope can
+// have. grantID, when given, names the operator's grant that pays instead and
+// whose labels the exit declassifies.
+func (m *ScopeManager) Fork(ctx context.Context, parent SessionRef, initial LabelSet, shape ExitShape, ttl time.Duration, grantID ...string) (ChildScope, error) {
 	if m.tracker == nil {
 		return ChildScope{}, fmt.Errorf("%w: no taint tracker", ErrInvalidScope)
 	}
 	if err := m.tracker.CheckSession(ctx, parent); err != nil {
 		return ChildScope{}, err
 	}
-	bits, err := shape.CapacityBits()
+	outcomes, err := shape.Outcomes()
 	if err != nil {
 		return ChildScope{}, err
 	}
+	bits, _ := shape.CapacityBits()
 	if ttl <= 0 {
 		ttl = DefaultScopeTTL
 	}
 	if ttl > MaxScopeTTL {
 		return ChildScope{}, fmt.Errorf("%w: ttl above %s", ErrInvalidScope, MaxScopeTTL)
 	}
-	parentLabels, err := m.tracker.contextLabels(ctx, parent)
+	siblings, err := m.ActivePrincipalLabels(ctx, parent.Principal)
 	if err != nil {
 		return ChildScope{}, err
 	}
-	siblings, err := m.ActivePrincipalLabels(ctx, parent.Principal)
+	parentLabels, err := m.tracker.contextLabels(ctx, parent)
 	if err != nil {
 		return ChildScope{}, err
 	}
@@ -403,14 +540,30 @@ func (m *ScopeManager) Fork(ctx context.Context, parent SessionRef, initial Labe
 		Labels: parentLabels.Join(initial), Exit: shape, CapacityBits: bits, State: ScopeActive,
 		ExitDigest: shape.Digest(), ForkLabels: parentLabels.Join(siblings),
 		CreatedAt: now, ExpiresAt: now.Add(ttl), Sources: []string{"fork"},
+		ChargedMillibits: forkCharge(outcomes),
 	}
-	// Index first: a scope that exists is always found by ActivePrincipalLabels.
-	if err := m.updateActive(ctx, c.Principal, func(idx map[string]time.Time) error {
-		if len(idx) >= MaxActiveScopes {
+	if len(grantID) > 0 {
+		c.GrantID = grantID[0]
+	}
+	// Index and charge first, in one write: a scope that exists is always
+	// found by ActivePrincipalLabels and has always been paid for.
+	var spent, granted int64
+	if err := m.updatePrincipal(ctx, c.Principal, func(rec *principalRecord) error {
+		if len(rec.Active) >= MaxActiveScopes {
 			return ErrTooManyScopes
 		}
-		idx[c.ID] = c.ExpiresAt
+		if c.Declassify, err = m.charge(rec, c.Principal, c.GrantID, c.ChargedMillibits); err != nil {
+			return err
+		}
+		spent, granted = rec.SpentMbt, m.granted(rec, c.Principal)
+		rec.Active[c.ID] = c.ExpiresAt
 		return nil
+	}); err != nil {
+		return ChildScope{}, err
+	}
+	if err := m.scopeEvent(&c, "ifc_appa_charge", "fork charged to the APPA bit ledger", map[string]any{
+		"charged_millibits": c.ChargedMillibits, "spent_millibits": spent, "granted_millibits": granted, "grant_id": c.GrantID,
+		"exit_digest": c.ExitDigest, "outcomes": new(big.Int).Add(outcomes, extraOutcomes).String(), "declassify": c.Declassify.String(),
 	}); err != nil {
 		return ChildScope{}, err
 	}
@@ -423,11 +576,14 @@ func (m *ScopeManager) Fork(ctx context.Context, parent SessionRef, initial Labe
 	return c, err
 }
 
-// update applies fn to the active scope id owned by principal. An expired
-// scope is discarded (and persisted as such) before ErrScopeNotActive.
+// update applies fn to the active scope id owned by principal. A scope that fn
+// closes, or that has expired, is settled before update returns: the parent has
+// its ExitLabels, whatever the outcome. If that fails, so does update, and the
+// scope stays in the index for the next caller to settle.
 func (m *ScopeManager) update(ctx context.Context, principal, id string, fn func(*ChildScope) error) (ChildScope, error) {
 	var out ChildScope
 	var fnErr error
+	expired := false
 	err := m.kv.UpdateKV(ctx, ScopeKVNamespace, scopeKVKey(id), func(cur []byte, exists bool) ([]byte, error) {
 		if !exists {
 			return nil, ErrScopeNotActive
@@ -440,13 +596,17 @@ func (m *ScopeManager) update(ctx context.Context, principal, id string, fn func
 			return nil, ErrScopeNotActive
 		}
 		if !m.now().Before(c.ExpiresAt) {
-			c.State, c.ClosedAt, c.CloseReason = ScopeDiscarded, m.now().UTC(), "expired"
-			fnErr = ErrScopeNotActive
-		} else {
-			fnErr = fn(&c)
+			out, expired = c, true
+			return cur, nil
 		}
+		fnErr = fn(&c)
 		if c.Exit.Digest() != c.ExitDigest && !errors.Is(fnErr, ErrShapeChanged) {
 			return nil, ErrShapeChanged
+		}
+		if c.State != ScopeActive {
+			if err := m.closeEvent(&c, fnErr); err != nil {
+				return nil, err
+			}
 		}
 		out = c
 		return json.Marshal(c)
@@ -454,13 +614,13 @@ func (m *ScopeManager) update(ctx context.Context, principal, id string, fn func
 	if err != nil {
 		return ChildScope{}, err
 	}
-	if out.State != ScopeActive {
-		// Best effort: a stale index entry points at a retired scope, which
-		// ActivePrincipalLabels ignores, and is pruned when it expires.
-		_ = m.updateActive(ctx, out.Principal, func(idx map[string]time.Time) error {
-			delete(idx, out.ID)
-			return nil
-		})
+	if out.State != ScopeActive || expired {
+		if _, err := m.settle(ctx, out.Principal, out.ID, out.ExpiresAt); err != nil {
+			return ChildScope{}, err
+		}
+	}
+	if expired {
+		return ChildScope{}, ErrScopeNotActive
 	}
 	return out, fnErr
 }
@@ -523,8 +683,8 @@ type ExitClaim struct {
 // Exit checks raw against the shape fixed when the child was forked. Either
 // way the child is retired: exited with the canonical value, or discarded
 // with ErrExitShape (nonconforming value) or ErrShapeChanged (a claim that
-// disagrees with the fixed shape). Exit does not change the parent's labels;
-// the caller must join ForkLabels into the parent before using the value.
+// disagrees with the fixed shape). When Exit returns, the parent session has
+// the scope's ExitLabels.
 func (m *ScopeManager) Exit(ctx context.Context, principal, id string, raw []byte, claims ...ExitClaim) ([]byte, ChildScope, error) {
 	var value []byte
 	c, err := m.update(ctx, principal, id, func(c *ChildScope) error {
@@ -534,15 +694,15 @@ func (m *ScopeManager) Exit(ctx context.Context, principal, id string, raw []byt
 			changed = changed || (cl.Shape != nil && cl.Shape.Digest() != c.ExitDigest) || (cl.Digest != "" && cl.Digest != c.ExitDigest)
 		}
 		if changed {
-			c.State, c.CloseReason = ScopeDiscarded, "exit_shape_changed"
+			c.State, c.CloseReason = ScopeDiscarded, closeShapeChanged
 			return ErrShapeChanged
 		}
 		v, err := c.Exit.Conform(raw)
 		if err != nil {
-			c.State, c.CloseReason = ScopeDiscarded, "nonconforming_exit"
+			c.State, c.CloseReason = ScopeDiscarded, closeNonconform
 			return err
 		}
-		c.State, c.CloseReason, value = ScopeExited, "exit", v
+		c.State, c.CloseReason, value = ScopeExited, closeExit, v
 		return nil
 	})
 	if err != nil {

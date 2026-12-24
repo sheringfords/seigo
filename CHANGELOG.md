@@ -1,5 +1,107 @@
 # Changelog
 
+## Unreleased (v1.0)
+
+### Added
+
+- **Minimal-region saga repair.** `POST /v1/tx/{id}/repair` and `seigo tx
+  repair` undo a failed step and its dependents and keep independent branches.
+  The plan is signed and stored first; calling it again continues it. Over HTTP
+  it needs an operator, and `--allow-shell-actions` if an inverse has to run.
+  `plan_only` (`--plan`) shows the plan.
+- **Resolving a held step.** `POST /v1/tx/{id}/steps/{step}/resolve` and `seigo
+  tx resolve` record whether an inverse with unknown outcome was applied, with a
+  reason, as a signed event. The engine run behind it is reconciled with it.
+- **`seigo proxy` has the guarantees of the HTTP-MCP route.** The same derived
+  keys, a pinned policy and tool definition that are checked before every
+  dispatch, and epochs with abandonment and resource frontiers. New flags:
+  `--principal`, `--session-id`, `--epoch`, `--branch-id`, `--resource-key`.
+- **Sandbox profiles for the verifier.** `seigo verifier serve
+  --sandbox-profile docker|podman --sandbox-image <image>` or `unshare`. They
+  have no network, so replays and PostgreSQL copies still need `--sandbox`.
+  `unshare` (Linux) checks the network namespace from inside before every
+  command, and offers `--sandbox-network loopback`. `seigo verifier
+  check-sandbox` says what a machine can do.
+- **Copies of a verifier are noticed.** Every attestation has a number and names
+  the chain before it. Once a verifier and a copy of it have both answered, Seigo
+  refuses that incarnation and what it verified.
+- **`seigo doctor --verify-first-op`** sends a first operation the whole way
+  through a server of its own, or through yours, and checks gate, retry and
+  evidence.
+- **[Harness recipes](docs/adapters/harness-recipes.md)** for T3 Code, Rex and
+  Executor beside Claude Code and Codex: `seigo init --harness <name>
+  [--write]`.
+- [The security model](docs/security-model.md): who is trusted with what, and
+  which checks need the store.
+- CI runs the PostgreSQL shadow tests, and the Docker and `unshare` profiles for
+  real.
+- **A bit ledger for child scopes.** Every `POST /v1/ifc/scopes` is charged to
+  its principal, for good. The allowance is `appa_budget_bits` (default 64;
+  `seigo serve --appa-default-budget-bits` overrides it).
+  Operators add to it, or allow named labels to be declassified, with `POST
+  /v1/ifc/budget-grants`. `GET /v1/ifc/budget` shows it. See RFC-004 §2.1.
+- A risk classifier's answer is kept as a signed `risk_classified` event.
+- `spec/APPALedger.tla`, and saga steps in `spec/SeigoKernel.tla`.
+- **Adapters** ([docs/adapters](docs/adapters/README.md)), all outside the
+  kernel and without new dependencies:
+  - `seigo codemode serve` gates each tool call of a program that a model wrote,
+    instead of the program as a whole;
+  - workflow engines: step keys and outcome directives for Python
+    (`seigo.workflow`), TypeScript (`sdk/ts/src/workflow.mjs`) and Go, with shared
+    vectors;
+  - `seigo evidence` signs the result of an external test engine, and `evidence:`
+    in a shadow app makes promotion require it
+    (`POST /v1/shadow/sessions/{id}/evidence`);
+  - `seigo inference serve`, opt-in: request priorities for vLLM and SGLang, and
+    drafted reads.
+- 96 mutants cover the above (317 overlay mutants in total). See evidence §2.12
+  to §2.15 for tests and gaps.
+
+### Changed
+
+- **`POST /v1/tx/{id}/compensate` needs `--allow-shell-actions`** when it has an
+  inverse to run, like repair. Otherwise it answers `403
+  shell_actions_disabled`, changes nothing and names the inverses. `seigo tx
+  compensate` on the host works as before.
+- **Update Seigo and its verifiers together, and give the verifier a place to
+  write.** Attestations have a new schema (v2). A verifier keeps its chain in
+  `<key file>.chain` (`--chain-file`); one that lost it has to be enrolled again.
+- **Capability leases, resource locks and git fences belong to a tenant**, like
+  epochs and sagas. Nothing changes for the `default` tenant. For every other
+  tenant, when upgrading:
+  - leases issued before can no longer be spent or revoked by it: issue them
+    again (a global operator or `default` can still revoke the old ones);
+  - versions of its resources start again at 0;
+  - git leases it holds during the upgrade cannot be released, and end by
+    themselves within five minutes;
+  - the target sees the key with its tenant inside `X-Seigo-Fence-Token`.
+- **A child scope no longer declassifies.** If the child saw `secret`,
+  `secret:*` or `domain:*` data, those labels follow its outcome (a value, a
+  refusal, or the end of its time without an exit) into the parent,
+  whose egress may then be blocked. To avoid that, fork under a grant that
+  names the labels.
+- Every refused exit of a child scope is `403 appa_exit_refused` without
+  detail. It replaces `appa_exit_nonconforming`, `appa_exit_shape_changed` and,
+  on this route, `ifc_scope_inactive`.
+- **A lease with `max_amount` refuses calls that state no amount**, or that also
+  name it in the query string.
+- **A run can back one saga step only**, over all sagas.
+- `lease.VerifyOfflineWithRevocations` is removed.
+- `X-Seigo-Resource-Key` and the stdio proxy refuse keys that begin with
+  `gitfence/` or `server/checkpoint/`: Seigo's own locks.
+- `seigo proxy` withholds a `tools/list` answer that it cannot read or record.
+- `seigo proxy` stores new runs under the v1 key. Runs under the old key are
+  still found.
+
+### Fixed
+
+- **`-0` in a child scope's exit** passed as a second spelling of `0` and
+  bypassed the 64-bit cap. The cap is now also exact at 2^64.
+- Rate windows compared times as text, so a call near the edge of a window
+  could be counted wrongly.
+- Shadow sessions failed on PostgreSQL 16 with `operator is not unique: text ||
+  "char"` as soon as the schema was read.
+
 ## Unreleased (v0.9)
 
 ### Added

@@ -2,6 +2,7 @@ package store
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -15,6 +16,7 @@ import (
 const (
 	mRuns    = 2
 	mWorkers = 2
+	mSteps   = 2
 	noneIdx  = -1
 	noTerm   = 255
 )
@@ -79,11 +81,12 @@ var mCompLegal = map[[2]uint8]bool{
 type kstate struct {
 	st, gen, sent, inflight, outcome, applied, retries, firstTerm [mRuns]uint8
 	late, disp, gatedGen                                          [mRuns]uint8
-	comp, compApplied                                             [mRuns]uint8
+	comp, compApplied                                             [mSteps]uint8
+	stepRun                                                       [mSteps]int8
 	owner                                                         [mRuns]int8
 	held                                                          [mWorkers][mRuns]uint8
 	policyOK, needsApproval, approved, admitted                   [mRuns]bool
-	compSent, compInflight                                        [mRuns]bool
+	compSent, compInflight                                        [mSteps]bool
 	fence                                                         int8
 }
 
@@ -96,6 +99,7 @@ type kparams struct {
 	mutAbsentRetryIgnoresLate bool // ProbeAbsentRetry without quiescence/dedupe gate
 	mutReconciledIsSuccess    bool // BeginComp on any RECONCILED run
 	mutRetrySkipsPolicy       bool // ProbeAbsentRetry without re-evaluating policy
+	mutRunBacksTwoSteps       bool // BindStep without the global run binding (B3-1)
 }
 
 func (s *kstate) cas(r int, from, to uint8) bool {
@@ -162,7 +166,34 @@ func (s *kstate) apply(r int, p kparams) {
 
 // settled mirrors TLA Settled(r) (the Terminated stutter step's guard).
 func (s *kstate) settled(r int) bool {
-	return IsTerminal(mStates[s.st[r]]) && s.quiescent(r) && !s.compInflight[r] && (s.comp[r] == cNone || s.comp[r] == cCompensated)
+	return IsTerminal(mStates[s.st[r]]) && s.quiescent(r)
+}
+
+// stepSettled mirrors TLA StepSettled(s).
+func (s *kstate) stepSettled(i int) bool {
+	return !s.compInflight[i] && (s.comp[i] == cNone || s.comp[i] == cCompensated)
+}
+
+// sortSteps picks one of the states that differ only in which step is which.
+// The steps are interchangeable, so exploring one of them is enough.
+func (s *kstate) sortSteps() {
+	key := func(i int) [5]int {
+		b := func(v bool) int {
+			if v {
+				return 1
+			}
+			return 0
+		}
+		return [5]int{int(s.stepRun[i]), int(s.comp[i]), int(s.compApplied[i]), b(s.compSent[i]), b(s.compInflight[i])}
+	}
+	a, b := key(0), key(1)
+	if slices.Compare(a[:], b[:]) > 0 {
+		s.stepRun[0], s.stepRun[1] = s.stepRun[1], s.stepRun[0]
+		s.comp[0], s.comp[1] = s.comp[1], s.comp[0]
+		s.compApplied[0], s.compApplied[1] = s.compApplied[1], s.compApplied[0]
+		s.compSent[0], s.compSent[1] = s.compSent[1], s.compSent[0]
+		s.compInflight[0], s.compInflight[1] = s.compInflight[1], s.compInflight[0]
+	}
 }
 
 // successors enumerates every enabled action (mirrors SeigoKernel!Next).
@@ -171,6 +202,7 @@ func successors(s kstate, p kparams) []kstate {
 	try := func(f func(n *kstate) bool) {
 		n := s
 		if f(&n) {
+			n.sortSteps()
 			out = append(out, n)
 		}
 	}
@@ -282,56 +314,6 @@ func successors(s kstate, p kparams) []kstate {
 			n.releaseFence(r)
 			return true
 		})
-		// Compensation lifecycle.
-		try(func(n *kstate) bool { // BeginComp
-			if !n.succeeded(r, p) || !n.compStep(r, cNone, cCompensating) {
-				return false
-			}
-			n.compSent[r] = false
-			return true
-		})
-		try(func(n *kstate) bool { // CompSend
-			if n.comp[r] != cCompensating || n.compSent[r] || n.compInflight[r] {
-				return false
-			}
-			n.compSent[r], n.compInflight[r] = true, true
-			return true
-		})
-		try(func(n *kstate) bool { // CompDeliver
-			if !n.compInflight[r] {
-				return false
-			}
-			n.compApplied[r]++
-			n.compInflight[r] = false
-			return true
-		})
-		try(func(n *kstate) bool { // CompLose
-			if !n.compInflight[r] {
-				return false
-			}
-			n.compInflight[r] = false
-			return true
-		})
-		try(func(n *kstate) bool { // CompAck
-			return n.compSent[r] && !n.compInflight[r] && n.compApplied[r] > 0 && n.compStep(r, cCompensating, cCompensated)
-		})
-		try(func(n *kstate) bool { // CompTimeout
-			return n.compSent[r] && !n.compInflight[r] && n.compStep(r, cCompensating, cUncertain)
-		})
-		try(func(n *kstate) bool { // CompReconcile
-			if n.compInflight[r] {
-				return false
-			}
-			if n.compApplied[r] > 0 {
-				return n.compStep(r, cUncertain, cCompensated)
-			}
-			if !n.compStep(r, cUncertain, cCompensating) {
-				return false
-			}
-			n.compSent[r] = false
-			return true
-		})
-
 		for w := 0; w < mWorkers; w++ {
 			w := w
 			for _, from := range []uint8{sPending, sRetryable, sAwaiting} { // Claim
@@ -406,12 +388,91 @@ func successors(s kstate, p kparams) []kstate {
 			})
 		}
 	}
+	for i := 0; i < mSteps; i++ { // saga steps and compensation
+		i := i
+		for r := 0; r < mRuns; r++ {
+			r := r
+			try(func(n *kstate) bool { // BindStep
+				if n.stepRun[i] != noneIdx || !n.succeeded(r, p) {
+					return false
+				}
+				for _, other := range n.stepRun {
+					if other == int8(r) && !p.mutRunBacksTwoSteps {
+						return false
+					}
+				}
+				n.stepRun[i] = int8(r)
+				return true
+			})
+		}
+		try(func(n *kstate) bool { // BeginComp
+			if n.stepRun[i] == noneIdx || !n.compStep(i, cNone, cCompensating) {
+				return false
+			}
+			n.compSent[i] = false
+			return true
+		})
+		try(func(n *kstate) bool { // CompSend
+			if n.comp[i] != cCompensating || n.compSent[i] || n.compInflight[i] {
+				return false
+			}
+			n.compSent[i], n.compInflight[i] = true, true
+			return true
+		})
+		try(func(n *kstate) bool { // CompDeliver
+			if !n.compInflight[i] {
+				return false
+			}
+			n.compApplied[i]++
+			n.compInflight[i] = false
+			return true
+		})
+		try(func(n *kstate) bool { // CompLose
+			if !n.compInflight[i] {
+				return false
+			}
+			n.compInflight[i] = false
+			return true
+		})
+		try(func(n *kstate) bool { // CompAck
+			return n.compSent[i] && !n.compInflight[i] && n.compApplied[i] > 0 && n.compStep(i, cCompensating, cCompensated)
+		})
+		try(func(n *kstate) bool { // CompTimeout
+			return n.compSent[i] && !n.compInflight[i] && n.compStep(i, cCompensating, cUncertain)
+		})
+		try(func(n *kstate) bool { // CompReconcile
+			if n.compInflight[i] {
+				return false
+			}
+			if n.compApplied[i] > 0 {
+				return n.compStep(i, cUncertain, cCompensated)
+			}
+			if !n.compStep(i, cUncertain, cCompensating) {
+				return false
+			}
+			n.compSent[i] = false
+			return true
+		})
+	}
 	return out
 }
 
 func checkInvariants(s kstate, p kparams) error {
 	if s.admittedCount() > p.rateLimit {
 		return fmt.Errorf("RateLimitAdmission violated")
+	}
+	for i, by := range s.stepRun {
+		if s.compApplied[i] > 1 {
+			return fmt.Errorf("NoUnreconciledCompensationReplay violated for step %d", i)
+		}
+		if s.comp[i] != cNone && by == noneIdx {
+			return fmt.Errorf("NoCompensationWithoutEffect: step %d has no run", i)
+		}
+		for j := range i {
+			if by != noneIdx && by == s.stepRun[j] && !p.mutRunBacksTwoSteps {
+				return fmt.Errorf("StepRunInjective violated for steps %d and %d", j, i)
+			}
+		}
 	}
 	for r := 0; r < mRuns; r++ {
 		if s.applied[r] > 1 {
@@ -420,8 +481,17 @@ func checkInvariants(s kstate, p kparams) error {
 		if s.sent[r] > s.gatedGen[r] {
 			return fmt.Errorf("NoPolicyBypass violated for run %d (sent gen %d, gated gen %d)", r, s.sent[r], s.gatedGen[r])
 		}
-		if s.comp[r] != cNone && s.applied[r] == 0 {
+		var undone uint8
+		for i, by := range s.stepRun {
+			if by == int8(r) && s.comp[i] != cNone {
+				undone++
+			}
+		}
+		if undone > 0 && s.applied[r] == 0 {
 			return fmt.Errorf("NoCompensationWithoutEffect violated for run %d", r)
+		}
+		if undone > s.applied[r] {
+			return fmt.Errorf("CompensationsLeqEffects violated for run %d", r)
 		}
 		switch s.disp[r] {
 		case dAbsent:
@@ -435,9 +505,6 @@ func checkInvariants(s kstate, p kparams) error {
 		}
 		if (s.disp[r] != dNone) != (s.st[r] == sRecon) {
 			return fmt.Errorf("SoundDisposition: run %d disposition/state mismatch", r)
-		}
-		if s.compApplied[r] > 1 {
-			return fmt.Errorf("NoUnreconciledCompensationReplay violated for run %d", r)
 		}
 		if s.firstTerm[r] != noTerm && s.st[r] != s.firstTerm[r] {
 			return fmt.Errorf("TerminalImmutability violated for run %d", r)
@@ -497,6 +564,9 @@ func exploreKernelModelErr(p kparams) (int, map[string]bool, error) {
 	for mask := 0; mask < 1<<(2*mRuns); mask++ {
 		var s kstate
 		s.fence = noneIdx
+		for i := range s.stepRun {
+			s.stepRun[i] = noneIdx
+		}
 		for r := 0; r < mRuns; r++ {
 			s.owner[r] = noneIdx
 			s.firstTerm[r] = noTerm
@@ -529,6 +599,11 @@ func exploreKernelModelErr(p kparams) (int, map[string]bool, error) {
 			for r := 0; r < mRuns; r++ {
 				if !cur.settled(r) {
 					return len(seen), reachedStates, fmt.Errorf("deadlock: run %d stuck in %s\nstate %+v", r, mStates[cur.st[r]], cur)
+				}
+			}
+			for i := 0; i < mSteps; i++ {
+				if !cur.stepSettled(i) {
+					return len(seen), reachedStates, fmt.Errorf("deadlock: compensation of step %d is stuck\nstate %+v", i, cur)
 				}
 			}
 		}
@@ -597,6 +672,7 @@ func TestKernelModelMutationsAreCaught(t *testing.T) {
 		{"absent-retry-ignores-late-delivery", func(p *kparams) { p.mutAbsentRetryIgnoresLate = true }, "NoDoubleExecution"},
 		{"reconciled-counts-as-success", func(p *kparams) { p.mutReconciledIsSuccess = true }, "NoCompensationWithoutEffect"},
 		{"absent-retry-skips-policy", func(p *kparams) { p.mutRetrySkipsPolicy = true }, "NoPolicyBypass"},
+		{"run-backs-two-steps", func(p *kparams) { p.mutRunBacksTwoSteps = true }, "CompensationsLeqEffects"},
 	}
 	for _, tc := range cases {
 		tc := tc
@@ -625,6 +701,7 @@ func TestKernelModelDetectsUnsafeTable(t *testing.T) {
 	p := cfgParams()
 	var s kstate
 	s.fence = noneIdx
+	s.stepRun = [mSteps]int8{noneIdx, noneIdx}
 	for r := 0; r < mRuns; r++ {
 		s.owner[r] = noneIdx
 		s.firstTerm[r] = noTerm

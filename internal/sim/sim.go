@@ -27,6 +27,7 @@ import (
 	"github.com/sheringfords/seigo/internal/identity"
 	"github.com/sheringfords/seigo/internal/lease"
 	"github.com/sheringfords/seigo/internal/proof"
+	"github.com/sheringfords/seigo/internal/protocol"
 	"github.com/sheringfords/seigo/internal/proxy"
 	"github.com/sheringfords/seigo/internal/reconcile"
 	"github.com/sheringfords/seigo/internal/store"
@@ -994,7 +995,8 @@ func runMCPProxySchedule(
 	case FaultProofOneByteTamper:
 		p, _ := proxy.New(proxy.Options{Scope: "sim-mcp", Store: st, Identity: id, WorkDir: workDir, CallTimeout: 500 * time.Millisecond})
 		_ = runSession(p, []string{call1}, false, false)
-		opKey, _ := identity.ForMCPTool("sim-mcp", "apply_effect", json.RawMessage(fmt.Sprintf(`{"op_id":%q,"amount":%d}`, opID, amount)))
+		opKey, _ := protocol.CanonicalKey(protocol.KeyInput{Principal: protocol.UnauthenticatedPrincipal, Target: "mcp:sim-mcp",
+			Tool: "apply_effect", Arguments: json.RawMessage(fmt.Sprintf(`{"op_id":%q,"amount":%d}`, opID, amount))})
 		run, err := st.GetRunByIdempotencyKey(ctx, opKey)
 		if err != nil {
 			rep.Violations = append(rep.Violations, fmt.Sprintf("mcp %s lookup run for tamper test: %v", opID, err))

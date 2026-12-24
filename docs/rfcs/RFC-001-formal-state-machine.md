@@ -146,6 +146,8 @@ defines that boundary.
 | No double execution | `NoDoubleExecution` | `∀r: applied[r] ≤ 1`: the external target applies each Run's effect at most once |
 | No policy bypass | `NoPolicyBypass` | Any run ever dispatched passed policy, rate-limit admission and, if required, approval |
 | No unreconciled compensation replay | `NoUnreconciledCompensationReplay` | `∀r: compApplied[r] ≤ 1` |
+| One run, one saga step | `StepRunInjective` | Two steps, of one saga or of two, never cite the same Run |
+| No surplus compensation | `CompensationsLeqEffects` | `∀r`: the number of steps citing `r` whose compensation started is ≤ `applied[r]` |
 | Monotonic lease ownership | `MonotonicLeaseOwnership`, `LeaseMonotonic` | Generations only grow. Each generation has a unique holder. The recorded owner holds the current generation |
 | Terminal immutability | `TerminalImmutability`, `TerminalStutters` | A terminal Run never changes state again |
 | Rate-limit admission | `RateLimitAdmission` | `Cardinality(admitted) ≤ RateLimit` |
@@ -183,12 +185,15 @@ defines that boundary.
    lifecycles. `Coordinator.mutateSaga` validates every saga-state and
    step-state change and refuses illegal mutations. One example of an illegal
    mutation is overwriting `COMPENSATION_UNCERTAIN` with `FAILED`.
+   `CommitStep` first binds the Run to the step in `kv_state` namespace
+   `saga_run_binding`, insert-if-absent, and refuses a Run that is bound to
+   another step.
 5. **Drift detection.** `TestTransitionTableMatchesTLASpec` parses
    `LegalTransitions` and `CompTransitions` out of `SeigoKernel.tla`. It fails if
    the Go tables differ.
 6. **Exhaustive model check in Go.** `TestKernelModelExhaustive` explores the
    same bounded model as `SeigoKernel.cfg` with breadth-first search:
-   2 runs, 2 workers, `MaxGen = 3`, `MaxRetries = 1`, and `RateLimit` set to 1
+   2 runs, 2 workers, 2 saga steps, `MaxGen = 3`, `MaxRetries = 1`, and `RateLimit` set to 1
    and 2. It uses the *production* `ValidateRunTransition` as its CAS guard and
    asserts every invariant in §5 in every reachable state. This lets CI check
    the design without a JVM. TLC remains the reference checker for the `.tla`

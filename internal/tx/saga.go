@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sheringfords/seigo/internal/proof"
@@ -65,6 +66,9 @@ var (
 	// is no longer the current one: another owner took over the lease or
 	// started a newer attempt.
 	ErrStaleCompletion = errors.New("stale compensation completion")
+	// ErrRunAlreadyBound refuses a run that already backs another step, of this
+	// or any other saga: its one effect would be compensated twice.
+	ErrRunAlreadyBound = errors.New("run already backs another saga step")
 	// ErrUnresolvedCompensation: an earlier attempt may already have applied
 	// the inverse, and the executor is not declared idempotent, so the
 	// inverse is not invoked again. It wraps ErrCompensationUncertain.
@@ -181,6 +185,8 @@ type Coordinator struct {
 	identity  *proof.Identity
 	stateFile string
 	effectOf  func(action string) string
+
+	bindingsReady atomic.Bool
 }
 
 // SetEffectResolver installs a lookup from action name to its configured
@@ -443,10 +449,12 @@ func (c *Coordinator) AddStep(txID string, step Step) error {
 // CommitStep marks a PENDING step COMMITTED after verifying all depends_on steps
 // are COMMITTED, preventing duplicate recommits, and validating runID (required,
 // committed/successful state, and matching action) when backed by store.Backend.
+// A run backs at most one step over all sagas (ErrRunAlreadyBound).
 func (c *Coordinator) CommitStep(txID, stepID, runID string) error {
+	runID = strings.TrimSpace(runID)
 	var validatedRun *store.RunRecord
 	if c.be != nil {
-		rid := strings.TrimSpace(runID)
+		rid := runID
 		if rid == "" {
 			return errors.New("run_id is required when saga coordinator is backed by store.Backend")
 		}
@@ -466,7 +474,7 @@ func (c *Coordinator) CommitStep(txID, stepID, runID string) error {
 		}
 		validatedRun = rec
 	}
-	_, err := c.mutateSaga(txID, false, func(s *Saga) error {
+	check := func(s *Saga) error {
 		if s.State != StateOpen {
 			return fmt.Errorf("%w: %s is %s", ErrTxClosed, txID, s.State)
 		}
@@ -490,6 +498,38 @@ func (c *Coordinator) CommitStep(txID, stepID, runID string) error {
 				return fmt.Errorf("%w: step %q requires %q (state=%s)", ErrDependencyUnmet, stepID, dep, s.Steps[dep].State)
 			}
 		}
+		return nil
+	}
+	if c.be != nil {
+		// The binding is durable before the step commits. A crash in between
+		// leaves a binding that only this same step can use: nothing can be
+		// undone twice. The step is checked first, so that a call that could
+		// not commit does not use up the run.
+		s, err := c.Get(txID)
+		if err != nil {
+			return err
+		}
+		if err := check(s); err != nil {
+			return err
+		}
+		if err := c.bindRun(runID, txID, stepID); err != nil {
+			return err
+		}
+	}
+	_, err := c.mutateSaga(txID, false, func(s *Saga) error {
+		if err := check(s); err != nil {
+			return err
+		}
+		if c.be == nil && runID != "" {
+			for _, other := range c.sagas { // under c.mu
+				for _, st := range other.Steps {
+					if st.RunID == runID && (other.TxID != txID || st.ID != stepID) {
+						return fmt.Errorf("%w: run %q, step %q of saga %s", ErrRunAlreadyBound, runID, st.ID, other.TxID)
+					}
+				}
+			}
+		}
+		st := s.Steps[stepID]
 		s.CommitSeq++
 		st.State = StepCommitted
 		st.RunID = runID

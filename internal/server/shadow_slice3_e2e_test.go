@@ -28,6 +28,7 @@ import (
 	"time"
 
 	"github.com/sheringfords/seigo/internal/config"
+	"github.com/sheringfords/seigo/internal/guard"
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/shadow"
 	"github.com/sheringfords/seigo/internal/store"
@@ -533,6 +534,55 @@ func TestShadowVerifierSandboxAndCopy(t *testing.T) {
 	w.failures(w.act("agent", id, "verify"), "did not finish")
 }
 
+// --sandbox-profile on the real verifier process. The docker program is a
+// model that runs the command without isolating it, so this shows what the
+// container is asked for and given, not what Docker enforces.
+func TestShadowVerifierSandboxProfile(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("a sandbox profile refuses to run as root")
+	}
+	dir := t.TempDir()
+	log := filepath.Join(dir, "log")
+	write(t, filepath.Join(dir, "docker"), `#!/bin/sh
+echo "$@" >> `+log+`
+[ "$1" = rm ] && exit 0
+shift
+while [ "$1" != tests:1 ]; do
+  case "$1" in --entrypoint=*) entry="${1#--entrypoint=}";; esac
+  shift
+done
+shift
+exec "$entry" "$@"
+`)
+	if err := os.Chmod(filepath.Join(dir, "docker"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+	w := newShadowWorld(t)
+	w.app("support", func(a *config.ShadowApp) { a.VerifyCommand = []string{"sh", "-c", `test -s "$SEIGO_SHADOW_DATABASE"`} })
+	h := w.withVerifier("--sandbox-profile", "docker", "--sandbox-image", "tests:1")
+	h.enroll(h.pub, "0")
+	h.start("1")
+	id, _ := w.create("support")
+	w.changes(id, "UPDATE customers SET name = 'x' WHERE id = 9")
+	w.want(w.act("agent", id, "verify"), 200, shadow.StateVerified)
+	w.app("support", func(a *config.ShadowApp) { a.VerifyCommand = []string{"sh", "-c", "exit 125"} })
+	w.failures(w.act("agent", id, "verify"), "exited with status 125")
+	raw, err := os.ReadFile(log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"--network=none", "--env=SEIGO_SHADOW_DATABASE ", "/db --workdir=", "--entrypoint=sh tests:1 -c "} {
+		if !strings.Contains(string(raw), want) {
+			t.Errorf("no %q in\n%s", want, raw)
+		}
+	}
+	// A replay needs a network, so there is no verdict instead of a wrong one.
+	w.withReplay()
+	w.read("agent", "/customers/1")
+	h.refused(id, "no network")
+}
+
 // The server talks to a verifier on another host over TLS, and only to one
 // whose certificate it trusts.
 func TestShadowVerifierTLS(t *testing.T) {
@@ -683,6 +733,39 @@ func TestRiskClassifierCanOnlyTighten(t *testing.T) {
 			}
 		}
 	}
+	// The signed verdict alone gives the decision: no second call is needed.
+	verdicts := 0
+	runs, err := w.opts.Store.ListRuns(context.Background(), 100)
+	if err != nil || len(runs) != n {
+		t.Fatalf("%d runs for %d calls: %v", len(runs), n, err)
+	}
+	for _, run := range runs {
+		events, err := w.opts.Store.ListEvents(context.Background(), run.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, ev := range events {
+			if ev.EventType != guard.EventRiskClassified {
+				continue
+			}
+			verdicts++
+			rank := map[any]int{"ALLOW": 0, "REQUIRE_APPROVAL": 1, "DENY": 2}
+			want := ev.Details["policy_decision"]
+			if rank[ev.Details["opinion"]] > rank[want] {
+				want = ev.Details["opinion"]
+			}
+			refused, waits := run.State == store.StateFailed, run.State == store.StateAwaitingApproval
+			if ev.Details["decision"] != want || refused != (want == "DENY") || waits != (want == "REQUIRE_APPROVAL") || ev.Signature == "" {
+				t.Errorf("run %s is %s, verdict %v", run.ID, run.State, ev.Details)
+			}
+			if d, _ := ev.Details["classifier_url_digest"].(string); len(d) != 64 || strings.Contains(ev.Summary, classifier.URL) {
+				t.Errorf("classifier address: %v", ev)
+			}
+		}
+	}
+	if verdicts != 14 { // 11 cases per transport, 4 of them refused before the classifier
+		t.Errorf("%d recorded verdicts", verdicts)
+	}
 	classifier.Close()
 	if r := call(false, "5"); r.code != 202 {
 		t.Errorf("classifier down: %d %s", r.code, r.raw)
@@ -691,4 +774,64 @@ func TestRiskClassifierCanOnlyTighten(t *testing.T) {
 	if r := call(false, "5"); r.code != 403 || r.Err != "policy_denied" {
 		t.Errorf("classifier down, fail mode deny: %d %s", r.code, r.raw)
 	}
+}
+
+// A snapshot of the verifier's machine is started a second time: two real
+// processes with one key, one incarnation and one history.
+func TestShadowClonedVerifierIsDetected(t *testing.T) {
+	w := newShadowWorld(t)
+	w.withReplay()
+	h := w.withVerifier("--allow-unsandboxed")
+	h.enroll(h.pub, "0")
+	h.start("1")
+	w.read("agent", "/customers/1")
+	id, _ := w.create("support")
+	w.changes(id, "UPDATE customers SET name = 'x' WHERE id = 9")
+	w.want(w.act("agent", id, "verify"), 200, shadow.StateVerified)
+	// A lost answer and a restart are not a copy.
+	h.tamper = func(_, _ []byte) []byte { return []byte(`{}`) }
+	h.refused(id, "malformed")
+	h.tamper = nil
+	h.stop()
+	h.start("1")
+	w.want(w.act("agent", id, "verify"), 200, shadow.StateVerified)
+
+	original, dir := h.direct, h.dir
+	h.dir = filepath.Join(t.TempDir(), "clone")
+	if err := os.CopyFS(h.dir, os.DirFS(dir)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(filepath.Join(h.dir, "worker.key"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h.start("1")
+	if h.direct == original {
+		t.Fatal("the clone did not start")
+	}
+	// The clone alone cannot be told from the original.
+	w.want(w.act("agent", id, "verify"), 200, shadow.StateVerified)
+	other, _ := w.create("support")
+	w.changes(other, "UPDATE customers SET name = 'y' WHERE id = 9")
+	// Now the original answers.
+	clone := h.direct
+	h.direct = original
+	h.refused(other, "two verifiers share this key")
+	// What the clone had passed is void, and nobody gets another copy of the
+	// database.
+	if r := w.act("steward", id, "promote"); r.code != 409 || r.Err != "witness_invalid" {
+		t.Fatalf("promoted on the word of a clone: %d %s", r.code, r.raw)
+	}
+	for _, direct := range []string{original, clone} {
+		h.direct, h.last.body = direct, nil
+		h.refused(other, "two verifiers share this key")
+		if h.last.body != nil {
+			t.Error("the database copy was sent to a verifier that has a clone")
+		}
+	}
+	// The operator keeps one of them.
+	h.enroll(h.pub, "1")
+	h.start("2")
+	w.want(w.act("agent", id, "verify"), 200, shadow.StateVerified)
+	h.direct = original
+	h.refused(other, "speaks for incarnation 1, but 2 is enrolled")
 }

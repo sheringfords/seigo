@@ -51,7 +51,7 @@ func BenchmarkDeterministicGate(b *testing.B) {
 		params := map[string]any{"amount": 100.0, "currency": "eur", "account": "known", "country": "DE", "kind": "transfer"}
 		b.ReportAllocs()
 		for b.Loop() {
-			res, err := srv.evaluateTargetPolicy(context.Background(), "http:bank:*", target, config.EffectClass(""), "POST /pay", params)
+			res, err := srv.evaluateTargetPolicy(context.Background(), store.RunRecord{}, "http:bank:*", target, config.EffectClass(""), "POST /pay", params)
 			if err != nil || res.Decision != policy.DecisionAllow {
 				b.Fatal(res, err)
 			}

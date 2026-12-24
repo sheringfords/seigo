@@ -119,15 +119,54 @@ func (s *Speculator) reject(err error) error {
 	return err
 }
 
+// registered refuses a call to a tool that was not reviewed as observational.
+func (s *Speculator) registered(call SpeculativeCall) (ToolRegistration, error) {
+	reg, ok := s.Tools[call.Tool]
+	if !ok || !reg.Observational || reg.Effect != protocol.EffectReadOnly || reg.SingleUse || reg.ConsumesApproval {
+		return reg, s.reject(fmt.Errorf("%w: %q", ErrSpeculativeMutation, call.Tool))
+	}
+	return reg, nil
+}
+
+// charge takes one read from the session's budget.
+func (s *Speculator) charge(call SpeculativeCall) error {
+	budgetKey := call.Tenant + "\x00" + call.SessionID
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.spent == nil {
+		s.spent = map[string]int{}
+	}
+	if s.spent[budgetKey] >= s.ReadBudget {
+		s.rejected++
+		return ErrSpeculationBudget
+	}
+	s.spent[budgetKey]++
+	s.executed++
+	return nil
+}
+
+// Admit decides about a draft that another process will run and cache, as the
+// inference adapter does with a Seigo server. That process must check the
+// caller's current authority itself, both now and when the result is used.
+func (s *Speculator) Admit(call SpeculativeCall) error {
+	if s == nil || !s.Enabled {
+		return ErrSpeculationDisabled
+	}
+	if _, err := s.registered(call); err != nil {
+		return err
+	}
+	return s.charge(call)
+}
+
 // Draft runs an observational draft call through exec and caches the result.
 // exec is never invoked for a refused call.
 func (s *Speculator) Draft(ctx context.Context, call SpeculativeCall, exec func(context.Context) ([]byte, error)) error {
 	if s == nil || !s.Enabled {
 		return ErrSpeculationDisabled
 	}
-	reg, ok := s.Tools[call.Tool]
-	if !ok || !reg.Observational || reg.Effect != protocol.EffectReadOnly || reg.SingleUse || reg.ConsumesApproval {
-		return s.reject(fmt.Errorf("%w: %q", ErrSpeculativeMutation, call.Tool))
+	reg, err := s.registered(call)
+	if err != nil {
+		return err
 	}
 	if s.Cache == nil || s.Authorize == nil {
 		return s.reject(ErrSpeculationDisabled)
@@ -139,19 +178,9 @@ func (s *Speculator) Draft(ctx context.Context, call SpeculativeCall, exec func(
 	if err != nil {
 		return s.reject(err)
 	}
-	budgetKey := call.Tenant + "\x00" + call.SessionID
-	s.mu.Lock()
-	if s.spent == nil {
-		s.spent = map[string]int{}
+	if err := s.charge(call); err != nil {
+		return err
 	}
-	if s.spent[budgetKey] >= s.ReadBudget {
-		s.rejected++
-		s.mu.Unlock()
-		return ErrSpeculationBudget
-	}
-	s.spent[budgetKey]++
-	s.executed++
-	s.mu.Unlock()
 	out, err := exec(ctx)
 	if err != nil {
 		return err

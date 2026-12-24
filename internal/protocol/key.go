@@ -26,6 +26,10 @@ const (
 	KeyPrefixExplicit = "sk1x_"
 )
 
+// UnauthenticatedPrincipal is the principal of derived keys when callers are
+// not authenticated.
+const UnauthenticatedPrincipal = "local-unauthenticated"
+
 var (
 	// ErrInvalidKeyInput is returned when a key cannot be derived.
 	ErrInvalidKeyInput = errors.New("protocol: invalid idempotency key input")

@@ -7,9 +7,11 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/sheringfords/seigo/internal/config"
@@ -43,6 +45,23 @@ func decodeB64Header(v string) ([]byte, error) {
 		return b, nil
 	}
 	return base64.RawURLEncoding.Strict().DecodeString(v)
+}
+
+// lockedWriter makes one log writer safe for concurrent requests.
+type lockedWriter struct {
+	mu sync.Mutex
+	w  io.Writer
+}
+
+func (l *lockedWriter) Write(b []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.w.Write(b)
+}
+
+// warnf writes one line to the server log.
+func (s *Server) warnf(format string, args ...any) {
+	fmt.Fprintf(s.warnings, "seigo: "+format+"\n", args...)
 }
 
 func ifcDeny(w http.ResponseWriter, code, detail string) {
@@ -152,7 +171,8 @@ func parseLabelList(raw []string) (ifc.LabelSet, error) {
 func scopeView(c ifc.ChildScope) map[string]any {
 	return map[string]any{
 		"scope_id": c.ID, "parent_session": c.ParentSession, "labels": c.Labels.Labels(), "exit": c.Exit, "exit_digest": c.ExitDigest,
-		"capacity_bits": c.CapacityBits, "state": c.State, "expires_at": c.ExpiresAt, "close_reason": c.CloseReason,
+		"capacity_bits": c.CapacityBits, "state": c.State, "expires_at": c.ExpiresAt, "close_reason": c.Outcome(),
+		"charged_millibits": c.ChargedMillibits, "grant_id": c.GrantID, "declassify": c.Declassify.Labels(),
 	}
 }
 
@@ -168,6 +188,7 @@ func (s *Server) handleIFCForkScope(w http.ResponseWriter, r *http.Request) {
 		Labels     []string      `json:"labels"`
 		Exit       ifc.ExitShape `json:"exit"`
 		TTLSeconds int64         `json:"ttl_seconds"`
+		GrantID    string        `json:"grant_id"`
 	}
 	if !decodeStrictBody(w, r, &body) {
 		return
@@ -183,8 +204,14 @@ func (s *Server) handleIFCForkScope(w http.ResponseWriter, r *http.Request) {
 	}
 	pName := ifcPrincipalName(principal, r)
 	c, err := s.ifcScopes.Fork(r.Context(), ifc.SessionRef{Principal: pName, SessionID: strings.TrimSpace(body.SessionID)},
-		ls, body.Exit, time.Duration(body.TTLSeconds)*time.Second)
+		ls, body.Exit, time.Duration(body.TTLSeconds)*time.Second, body.GrantID)
 	switch {
+	case errors.Is(err, ifc.ErrBudgetExhausted):
+		ifcDeny(w, "appa_budget_exhausted", err.Error())
+		return
+	case errors.Is(err, ifc.ErrGrant):
+		ifcDeny(w, "appa_grant_invalid", err.Error())
+		return
 	case errors.Is(err, ifc.ErrInvalidShape), errors.Is(err, ifc.ErrInvalidScope):
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_exit_shape", "detail": err.Error()})
 		return
@@ -249,54 +276,70 @@ func (s *Server) handleIFCScopeTaint(w http.ResponseWriter, r *http.Request) {
 
 // handleIFCScopeExit returns a shape-conforming value to the parent and
 // retires the child. The shape is the one fixed at fork: the body may repeat
-// it (exit or exit_digest), and a difference is a 403. The value carries the
-// parent's labels joined with the labels that could have influenced the
-// choice of the shape (ChildScope.ForkLabels), which are recorded on the
-// parent session before the value is returned. A refused exit also retires
-// the child.
+// it (exit or exit_digest), and a difference is a refusal.
+//
+// Every outcome, expiry included, carries ChildScope.ExitLabels, which are on
+// the parent session before the answer is sent: the labels that could have
+// influenced the choice of the shape, and the child's confidentiality and
+// domain labels unless an operator's grant declassified them.
+//
+// Every refusal retires the child and is the same answer. The reason is in the
+// server log and in the scope's signed event, not in the reply: the caller
+// could read it as a message from the child.
 func (s *Server) handleIFCScopeExit(w http.ResponseWriter, r *http.Request) {
 	principal, ok := s.requireRole(w, r, RoleAgent)
 	if !ok {
 		return
 	}
 	w.Header().Set(protocol.HeaderProtocol, protocol.ProtocolVersion)
+	unavailable := func(err error) {
+		s.warnf("appa: exit of scope %q failed: %v", r.PathValue("id"), err)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "appa_exit_unavailable"})
+	}
 	var body struct {
 		Value      json.RawMessage `json:"value"`
 		Exit       *ifc.ExitShape  `json:"exit"`
 		ExitDigest string          `json:"exit_digest"`
 	}
-	if !decodeStrictBody(w, r, &body) {
-		return
+	// The value comes from the child, so a body that cannot be read is an exit
+	// attempt like any other.
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64*1024))
+	dec.DisallowUnknownFields()
+	bad := dec.Decode(&body)
+	if bad == nil {
+		if _, err := dec.Token(); err != io.EOF {
+			bad = errors.New("trailing data")
+		}
+	}
+	if bad != nil {
+		body.Value, body.Exit, body.ExitDigest = nil, nil, ""
 	}
 	pName := ifcPrincipalName(principal, r)
 	value, c, err := s.ifcScopes.Exit(r.Context(), pName, r.PathValue("id"), body.Value, ifc.ExitClaim{Shape: body.Exit, Digest: body.ExitDigest})
-	switch {
-	case errors.Is(err, ifc.ErrShapeChanged):
-		writeJSON(w, http.StatusForbidden, map[string]any{"error": "appa_exit_shape_changed", "detail": err.Error(), "state": c.State})
+	refused := errors.Is(err, ifc.ErrShapeChanged) || errors.Is(err, ifc.ErrExitShape) || errors.Is(err, ifc.ErrInvalidShape)
+	if errors.Is(err, ifc.ErrScopeNotActive) || refused && c.ID == "" {
+		s.warnf("appa: exit of scope %q refused: %v", r.PathValue("id"), err)
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "appa_exit_refused"})
 		return
-	case errors.Is(err, ifc.ErrExitShape), errors.Is(err, ifc.ErrInvalidShape):
-		writeJSON(w, http.StatusForbidden, map[string]any{"error": "appa_exit_nonconforming", "detail": err.Error(), "state": c.State})
-		return
-	case errors.Is(err, ifc.ErrScopeNotActive):
-		ifcDeny(w, "ifc_scope_inactive", err.Error())
-		return
-	case err != nil:
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+	}
+	if err != nil && !refused {
+		unavailable(err)
 		return
 	}
 	parent := ifc.SessionRef{Principal: pName, SessionID: c.ParentSession}
-	plabels, err := s.ifcTracker.PrincipalLabels(r.Context(), pName)
-	if err == nil {
+	plabels, lerr := s.ifcTracker.PrincipalLabels(r.Context(), pName)
+	if lerr == nil {
 		var own ifc.LabelSet
-		own, err = s.ifcTracker.SessionLabels(r.Context(), parent)
+		own, lerr = s.ifcTracker.SessionLabels(r.Context(), parent)
 		plabels = plabels.Join(own)
 	}
-	if err == nil && !c.ForkLabels.FlowsTo(plabels) {
-		_, err = s.ifcTracker.RecordObservation(r.Context(), parent, "appa_exit_shape", c.ForkLabels)
-		plabels = plabels.Join(c.ForkLabels)
+	if lerr != nil {
+		unavailable(lerr)
+		return
 	}
-	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+	if refused {
+		s.warnf("appa: exit of scope %q refused: %v (body: %v)", c.ID, err, bad)
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "appa_exit_refused"})
 		return
 	}
 	out := map[string]any{"scope_id": c.ID, "state": c.State, "value": json.RawMessage(value), "labels": plabels.Labels()}
@@ -310,9 +353,75 @@ func (s *Server) handleIFCScopeExit(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			unavailable(err)
 			return
 		}
 	}
 	writeJSON(w, http.StatusOK, out)
+}
+
+// handleIFCGetBudget shows a principal's APPA bit ledger: the caller's own, or
+// for an operator that of a principal of its tenant.
+func (s *Server) handleIFCGetBudget(w http.ResponseWriter, r *http.Request) {
+	principal, ok := s.requireRole(w, r, RoleAgent)
+	if !ok {
+		return
+	}
+	name := ifcPrincipalName(principal, r)
+	if q := strings.TrimSpace(r.URL.Query().Get("principal")); q != "" && q != name {
+		if principal.Role != RoleOperator || !s.canActOnPrincipal(principal, q) {
+			ifcDeny(w, "tenant_scope_denied", "not a principal that the caller may inspect")
+			return
+		}
+		name = q
+	}
+	b, err := s.ifcScopes.Budget(r.Context(), name)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, b)
+}
+
+// handleIFCBudgetGrant adds bits to a principal's ledger, or creates a
+// declassifying grant. This is the explicit, signed declassification by an
+// operator of RFC-004 §2.
+func (s *Server) handleIFCBudgetGrant(w http.ResponseWriter, r *http.Request) {
+	principal, ok := s.requireRole(w, r, RoleOperator)
+	if !ok {
+		return
+	}
+	var body struct {
+		GrantID    string   `json:"grant_id"`
+		Principal  string   `json:"principal"`
+		Bits       int64    `json:"bits"`
+		Declassify []string `json:"declassify"`
+		Reason     string   `json:"reason"`
+		TTLSeconds int64    `json:"ttl_seconds"`
+	}
+	if !decodeStrictBody(w, r, &body) {
+		return
+	}
+	labels, err := parseLabelList(body.Declassify)
+	if err != nil || body.TTLSeconds < 0 || body.TTLSeconds > int64(ifc.MaxGrantTTL/time.Second) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_grant", "detail": "declassify or ttl_seconds is invalid"})
+		return
+	}
+	if !s.canActOnPrincipal(principal, strings.TrimSpace(body.Principal)) {
+		ifcDeny(w, "tenant_scope_denied", "the principal is outside the operator's tenant")
+		return
+	}
+	ev, err := s.ifcScopes.AddGrant(r.Context(), principal.Principal, ifc.Grant{
+		ID: body.GrantID, Principal: body.Principal, Bits: body.Bits, Declassify: labels, Reason: body.Reason,
+	}, time.Duration(body.TTLSeconds)*time.Second)
+	switch {
+	case errors.Is(err, ifc.ErrGrant):
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_grant", "detail": err.Error()})
+	case errors.Is(err, ifc.ErrGrantExists):
+		writeJSON(w, http.StatusConflict, map[string]any{"error": "grant_exists", "detail": err.Error()})
+	case err != nil:
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+	default:
+		writeJSON(w, http.StatusCreated, map[string]any{"grant_id": body.GrantID, "event": ev})
+	}
 }

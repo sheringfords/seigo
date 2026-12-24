@@ -12,17 +12,17 @@ it exercises real code paths or a model.
 
 ## 1. Model evidence
 
-One TLC run was recorded for v0.8 Phase C on the development host
+One TLC run was recorded for v1.0 wave 2A on the development host
 (x86_64 macOS) with TLC2 2.19 (`tla2tools.jar` v1.7.4, SHA-256
 `936a2620…1e050e88`), Temurin JRE 17, run by `scripts/check_tlc.sh`. The same
-script runs in `.github/workflows/tlc.yml`; that workflow has **not yet run
-on GitHub** (the branch is not pushed).
+script runs in `.github/workflows/tlc.yml` on GitHub.
 
 | Claim | Evidence | Status |
 |---|---|---|
-| Run state machine safety (`spec/SeigoKernel.tla`, SHA-256 `b0e8b1bb…41363736`; cfg `a4c9e67f…5a17f82d`) | TLC over `spec/SeigoKernel.cfg` (2 runs, 2 workers, MaxRetries 1, RateLimit 2, MaxGen 3, DedupeRuns {r2}) | **TLC: 2,636,340 distinct states, no error** (10 invariants, 3 action properties, deadlock check on). |
+| Run state machine safety (`spec/SeigoKernel.tla`, SHA-256 `616ad3b4…a01995e7`; cfg `c43fe778…9916ddd3`) | TLC over `spec/SeigoKernel.cfg` (2 runs, 2 workers, MaxRetries 1, RateLimit 2, MaxGen 3, DedupeRuns {r2}, Steps {s1, s2}) | **TLC: 5,886,996 distinct states, no error** (12 invariants, 3 action properties, deadlock check on). The Go mirror counts the same number. |
+| APPA bit ledger (`spec/APPALedger.tla`, SHA-256 `6a4dce3d…aaf56c87`; cfg `03b1025e…5b85a35f`) | TLC over `spec/APPALedger.cfg` | **TLC: 166,366 distinct states, no error.** |
 | Multi-agent anomaly invariants (`spec/SeigoMultiAgent.tla`, SHA-256 `150edf93…c61d621b`; cfg `84e23bea…a97b6f92`) | TLC over `spec/SeigoMultiAgent.cfg` (3 runs of which 2 tool runs, MaxEpoch 3, MaxContract 1, MaxPolicy 1, StrictEpochGuard FALSE) | **TLC: 2,113,164 distinct states (10,043,773 generated, depth 20, 29 s), no error.** |
-| Negative controls | the script mutates each spec and requires TLC to reject it | Without the resource-frontier conjunct: **`NoReordering` violated**. Without Idempotency-Key dedupe in `Apply`: **`NoDoubleExecution` violated**. |
+| Negative controls | the script mutates each spec and requires TLC to reject it | Without the resource-frontier conjunct: **`NoReordering` violated**. Without Idempotency-Key dedupe in `Apply`: **`NoDoubleExecution` violated**. With a run allowed to back two saga steps: **`StepRunInjective` violated**. With an uncharged fork: **`SpentLeqGranted` violated**. With a refund on close: **`LeakedLeqSpent` violated**. |
 | Runtime traces conform to the specs | 5 kernel traces and 18 per-resource multi-agent traces from the real server's DSTs, rendered as TLA+ modules (§2.9) | **TLC: 23 of 23 accepted.** An illegal kernel transition fails the trace `ASSUME`; a dispatch of an abandoned intent deadlocks the trace spec. |
 | Go transition table equals the TLA+ relation | `store.TestTransitionTableMatchesTLASpec` | Implementation check of text agreement. |
 | Go mirror of the multi-agent model | `linearize.TestMultiAgentModelExhaustive` | Default bound 2 runs (1 tool run): 55,612 states, four negative controls. With `SEIGO_MODEL_FULL=1` it explores the cfg bound: 2,113,164 states, the same count TLC reports. |
@@ -162,8 +162,8 @@ the target executed an effectful one, with no approval and no durable run.
 HTTP-MCP keys with `protocol.CanonicalKey` (RFC-006 §2.1), and two vectors in
 the REST and MCP shapes are checked by Go, Python and Node. Legacy keys are
 looked up only to find runs admitted before the upgrade
-(`server.TestDerivedKeys_*`). **Remaining gap:** the stdio `seigo proxy` still
-keys with `identity.ForMCPTool(scope, …)`.
+(`server.TestDerivedKeys_*`). Since v1.0 the stdio `seigo proxy` derives the
+same key as the HTTP-MCP route (§2.12).
 
 ### 2.5 Mutation suite
 
@@ -214,8 +214,8 @@ keys with `identity.ForMCPTool(scope, …)`.
 | Envelope not bound to the request body | I7 | `server.TestPhaseCEnvelopeEnforcementLive` |
 | Envelope sensitive fields ignored | I7 | `server.TestPhaseCEnvelopeEnforcementLive` |
 | Exception producer chosen by the caller | I7 | `server.TestPhaseCEnvelopeEnforcementLive` |
-| APPA exit accepts a free-form string | I7 | `server.TestPhaseCAPPAScopeLive` |
-| APPA failed exit can be retried | I7 | `server.TestPhaseCAPPAScopeLive` |
+| APPA exit accepts a free-form string | I7 | `server.TestPhaseCAPPAScopeWithGrantLive` |
+| APPA failed exit can be retried | I7 | `server.TestPhaseCAPPAScopeWithGrantLive` |
 | Child-scope egress judged with the parent's labels | I7 | `server.TestPhaseCAPPAScopeLive` |
 | Memory read-up does not taint the reader | I7 | `server.TestPhaseCMemoryTaintSurvivesRestart` |
 | Merkle inclusion ignores the root | I4 | `proof.TestMerkleInclusionProofsExhaustive` |
@@ -399,10 +399,107 @@ keys with `identity.ForMCPTool(scope, …)`.
 | Shadow SQL may end the transaction | SP3 | `shadow.TestSplitSQLRefusesEscapes` |
 | Shadow SQL may touch the marker table | SP4 | `shadow.TestSplitSQLRefusesEscapes` |
 | Deleted rows hidden by inserted ones | SP2 | `shadow.TestDiffStatesFindsDestruction` |
+| HTTP repair runs an inverse without the shell opt-in | B4 | `server.TestTxRepairNeedsShellActions` |
+| Resolution denies an inverse that succeeded | B4 | `server.TestTxResolveHeldInverse` |
+| Resolution leaves the run of the inverse uncertain | B4 | `server.TestTxResolveHeldInverse` |
+| Step resolved without a reason | B4 | `server.TestTxResolveHeldInverse` |
+| Lease revoked by another tenant | I3 | `server.TestLeasesStayInsideTenant` |
+| Lease spent by another tenant | I3 | `server.TestLeasesStayInsideTenant` |
+| Lease attenuated from another tenant's | I3 | `server.TestLeasesStayInsideTenant` |
+| Resource locks share one namespace | I3 | `server.TestResourceLocksStayInsideTenant` |
+| Caller locks a key of the server's own | I3 | `server.TestResourceLocksStayInsideTenant` |
+| Approved run locks in the default tenant | I3 | `server.TestApprovedRunLocksItsTenant` |
+| Git intents share one namespace | I3 | `server.TestGitFenceStaysInsideTenant` |
+| Git lease used from another tenant | I3 | `server.TestGitFenceStaysInsideTenant` |
+| Stdio call sent after a snapshot drift | I9 | `server.TestStdioSnapshotDriftRefused` |
+| Stdio tools/list shown but not recorded | I9 | `server.TestStdioUnreadableToolsListWithheld` |
+| Stdio call sent in an abandoned epoch | I8 | `server.TestStdioEpochAbandonmentRefused` |
+| Stdio intent missing from the epoch ledger | I8 | `server.TestStdioEpochAbandonmentRefused` |
+| Refused stdio retry recorded as failed | I2 | `server.TestStdioRefusedRetryStaysUncertain` |
+| Stdio key without the principal | I1 | `server.TestStdioKeyMatchesSDKVectors` |
+| Stdio run under a legacy key sent again | I1 | `server.TestStdioFindsRunUnderLegacyKey` |
+| Stdio answers with an HTTP-MCP run | I1 | `server.TestStdioKeyIsSharedWithHTTPMCP` |
+| Sandbox profile with a network | SP5 | `shadow.TestSandboxProfileArgv` |
+| Sandbox profile as root | SP5 | `shadow.TestSandboxProfileRefusals` |
+| Container left running after a timeout | SP5 | `shadow.TestWorkerEndsTheContainer` |
+| Worker ignores its sandbox profile | SP5 | `shadow.TestWorkerRunsCommandsInTheProfile` |
+| Replay in a sandbox profile without a network | SP2 | `shadow.TestSandboxProfileRefusesReplayAndPostgres` |
+| Exit accepts a second spelling of an integer | I7 | `ifc.TestExitHasOneSpellingPerInteger` |
+| Exit cap rounded to a float | I7 | `ifc.TestExitCapIsExact` |
+| Exit value declassifies the child's secret | I7 | `server.TestPhaseCAPPAScopeLive` |
+| Grant declassifies labels it does not name | I7 | `ifc.TestDeclassifyingGrant` |
+| Refused exit says why | I7 | `server.TestPhaseCAPPAScopeWithGrantLive` |
+| Unreadable exit body leaves the child active | I7 | `server.TestPhaseCAPPAScopeWithGrantLive` |
+| Fork of a child scope not charged | I7 | `ifc.TestLedgerIsCumulativeAndNeverRefunds` |
+| Closed child scope refunded | I7 | `ifc.TestLedgerIsCumulativeAndNeverRefunds` |
+| Budget grant made in the database | I7 | `ifc.TestDeclassifyingGrant` |
+| Expired grant still pays | I7 | `ifc.TestDeclassifyingGrant` |
+| One run backs two saga steps | I6 | `tx.TestOneRunBacksOneStep` |
+| Runs of older sagas not bound | I6 | `tx.TestRunBindingBackfill` |
+| Run used up by a step that cannot commit | I6 | `tx.TestRunBindingFailuresAreSafe` |
+| Lease limit ignores a call without an amount | I4 | `lease.TestAmountLimitNeedsAnAmount` |
+| Amount in the query string ignored | I4 | `guard.TestLeaseAmountFailsClosed` |
+| Rate window compares times as text | I2 | `policy.TestRateWindowComparesTimes` |
+| Rate window ignores the caller's clock | I2 | `policy.TestRateWindowComparesTimes` |
+| Risk classifier's verdict not recorded | I2 | `engine.TestRiskClassifierTightensActions` |
+| Code-mode call outside the registered tools | AD3 | `codemode.TestSandboxCannotWidenItsExecution` |
+| Code-mode call beyond the budget | AD3 | `codemode.TestSandboxCannotWidenItsExecution` |
+| Code-mode route matched by text prefix | AD3 | `codemode.TestSandboxCannotWidenItsExecution` |
+| Expired code-mode execution runs on | AD3 | `codemode.TestSandboxCannotWidenItsExecution` |
+| Revoked code-mode execution runs on | AD3 | `codemode.TestSandboxCannotWidenItsExecution` |
+| Code-mode execution taken over by other code | AD3 | `codemode.TestSandboxCannotWidenItsExecution` |
+| Sandbox may register executions | AD3 | `codemode.TestSandboxCannotWidenItsExecution` |
+| Two calls of a program share a key | AD1 | `codemode.TestEachCallOfAProgramIsItsOwnEffect` |
+| Program goes on after an uncertain call | AD2 | `codemode.TestUncertainCallHoldsTheProgram` |
+| Code-mode program changes a call it made | AD1 | `codemode.TestProgramThatLeavesItsPathIsHalted` |
+| Code-mode program goes on after a key conflict | AD1 | `codemode.TestProgramThatLeavesItsPathIsHalted` |
+| Adapter path leaves its target | AD3 | `effect.TestCallValidation` |
+| Adapter follows a redirect with its token | AD3 | `effect.TestRedirectDoesNotCarryTheToken` |
+| Uncertain effect reported as failed | AD2 | `effect.TestOutcomesLive` |
+| Lost answer reported as failed | AD2 | `effect.TestOutcomesLive` |
+| Draft can have an effect | I9 | `inference.TestDraftsLive` |
+| Uncertain step fails its workflow | AD2 | `workflow.TestOnlyAbsentEffectsFailAStep` |
+| Workflow steps share a key across a separator | AD1 | `workflow.TestStepKeyVectors` |
+| Saga step recorded with another run | AD1 | `workflow.TestSagaRecordRefusesASecondRun` |
+| Evidence signed by anybody | SP2 | `evidence.TestBundleIsBoundToOneCandidate` |
+| Evidence about another candidate | SP2 | `evidence.TestBundleIsBoundToOneCandidate` |
+| Evidence with too few cases | SP2 | `evidence.TestBundleIsBoundToOneCandidate` |
+| Evidence never ages | SP2 | `evidence.TestBundleIsBoundToOneCandidate` |
+| Promotion without the required evidence | SP2 | `server.TestShadowPromotionNeedsExternalEvidence` |
+| Failed evidence replaced by a later pass | SP2 | `server.TestShadowPromotionNeedsExternalEvidence` |
+| Stored evidence not verified again | SP2 | `server.TestShadowEvidenceWithoutRepository` |
+| Missing evidence costs the witness | SP2 | `server.TestShadowPromotionNeedsExternalEvidence` |
+| Receipt accepts other evidence | SP2 | `server.TestShadowPromotionNeedsExternalEvidence` |
+| Failures that a JUnit suite states ignored | SP2 | `evidence.TestSummarize` |
+| Go test report cut off counts as clean | SP2 | `evidence.TestSummarize` |
+| Crashed analyzer counts as clean | SP2 | `evidence.TestSummarize` |
+| Caller sets its own inference priority | I9 | `inference.TestWaitClassBecomesPriority` |
+| Caller sets vLLM's priority header | I9 | `inference.TestWaitClassBecomesPriority` |
+| Read of an unlisted path through the draft adapter | I9 | `inference.TestDraftsLive` |
+| Compensation over HTTP runs shell inverses without the flag | I2 | `server.TestTxCompensateNeedsShellActions` |
+| Inverse of a saga that changed after the check runs without the flag | I2 | `server.TestTxCompensateNeedsShellActions` |
+| Default allowance lets a 128-bit secret out | I7 | `ifc.TestDefaultBudgetScenarios` |
+| Allowance flag ignored | I7 | `cmd/seigo.TestServeAPPABudget` |
+| Sandbox starts with a way out | SP5 | `shadow.TestInitSandboxFailsClosed` |
+| Sandbox starts with another loopback than asked | SP5 | `shadow.TestInitSandboxFailsClosed` |
+| Verifier's fork forgotten | SP2 | `shadow.TestChainSeesCopiesAndNothingElse` |
+| Attestation with a used number accepted | SP2 | `shadow.TestChainSeesCopiesAndNothingElse` |
+| Attestation that continues another chain accepted | SP2 | `shadow.TestChainRefusesOtherHistories` |
+| Database copy sent to a verifier that has a clone | SP5 | `server.TestShadowClonedVerifierIsDetected` |
+| Promotion on the word of a cloned verifier | SP2 | `server.TestShadowClonedVerifierIsDetected` |
+| Verifier signs what it could forget | SP2 | `shadow.TestChainIsStoredBeforeSigning` |
+| Doctor ignores the authority key | I4 | `cmd/seigo.TestDoctorFirstOp` |
+| Recipe replaces an existing file | AD3 | `cmd/seigo.TestRexRecipeRuns` |
+| Recipe takes shell code for an address | AD3 | `cmd/seigo.TestRecipes` |
+| Expired child scope leaves its parent clean | I7 | `server.TestAPPAExpiryTaintsTheParentLive` |
+| Expired child scope drops out of the index unnoticed | I7 | `ifc.TestExpiredScopeTaintsTheParent` |
+| Restriction lifted before the parent is tainted | I7 | `ifc.TestExpiredScopeTaintsTheParent` |
+| Step with an earlier run of other arguments fails its workflow | AD2 | `workflow.TestChangedStepDoesNotFailLive` |
 
 SP1 to SP5 belong to Shadow Production (§2.11): SP1 steward authority, SP2
 nothing is promoted unverified, SP3 a refusal leaves production unchanged, SP4
-exactly once across crashes, SP5 isolation between agents and tenants.
+exactly once across crashes, SP5 isolation between agents and tenants. B4 is
+minimal-region saga repair (§2.8, §2.12).
 
 The shell-action mutant now removes the refusal that runs before an approval
 token is consumed. A mutant that does not compile is reported as an error,
@@ -433,7 +530,8 @@ the behaviour is **not** claimed for the HTTP product at 1.0.
 
   Both filter on the caller's bound tenant.
 
-  Remaining limit: the stdio proxy registers no intents.
+  The stdio proxy registers intents too, for calls of the session it was
+  started with (§2.12).
 
   The business-intent guard on REST admission (`Seigo-Business-Intent`) is
   covered by `server.TestT12_BusinessIntentBlocksReplannedRefundOnRESTRoute`.
@@ -452,11 +550,12 @@ the behaviour is **not** claimed for the HTTP product at 1.0.
   shared GPU). A harness that sends tainted text to a model and then calls a
   sink without telling Seigo which session or child scope it acts for
   bypasses the label check; that is the trust assumption.
-- **The Speculator (T13) is not wired to any route.** It is disabled by
-  default. The route-level T13 test shows only that hints never change
+- **The Speculator (T13) is not wired to any route of `seigo serve`.** Only the
+  separate, opt-in `seigo inference serve` uses it (§2.14). The route-level T13 test shows only that hints never change
   admission and that the passthrough read cache is scoped.
 - **Shell actions are not sandboxed.** HTTP approve/probe of configured
-  shell actions is off by default (`--allow-shell-actions`). When it is
+  shell actions, and saga repair or compensation that has to run one, is off
+  by default (`--allow-shell-actions`). When it is
   enabled, commands run as the server's OS user and can read any file that
   user can read, including file-provider secrets. There is no credential
   isolation for shell actions.
@@ -468,8 +567,8 @@ the behaviour is **not** claimed for the HTTP product at 1.0.
   runs (§2.7) and for epochs, sagas, quarantine, memory rollback and
   principal revocation (§2.10); `global_operators` is the explicit
   cross-tenant role. An unlisted principal is in `default`, so an operator of
-  `default` can act on any unlisted name. Leases, concurrency keys and git
-  fencing are still global to operators.
+  `default` can act on any unlisted name. Leases, resource locks and git
+  fencing are scoped as well (§2.12).
 
 ### 2.7 Phase A guards (v0.8)
 
@@ -477,9 +576,9 @@ the behaviour is **not** claimed for the HTTP product at 1.0.
 |---|---|---|---|
 | MCP method allowlist (exact, case-sensitive; fail closed) | `proxy.TestStdioProxy_MethodAllowlist*`, `server.TestHTTPMCP_MethodAllowlist*`, `protocol.TestMCPMethodAllowlistExactAndFailClosed`, `protocol.TestCheckExactEnvelopeMembers`; v0.7.1 tests ported unchanged | implementation (real `proxy.Serve` and HTTP handler, recording downstream) | Messages the downstream server sends to the client are not filtered. Unlisted notifications (including `notifications/cancelled`) are dropped unless opted in. |
 | Run row and first signed event in one transaction | `store.TestAtomicAdmissionSQLite`, `store.TestAtomicAdmissionPostgres` (trigger makes the event insert fail inside the transaction), `store.TestAtomicAdmission_SIGKILLLeavesNoRunWithoutEvidence` (real SIGKILL), `dst.TestAtomicAdmission_*`, tightened DST oracle | implementation (SQLite, PostgreSQL 14, real process kill); the DST kill is a model at whole-operation granularity | Power loss and fsync lies are not covered. The DST model cannot split the transaction; atomicity itself is shown by the trigger and SIGKILL tests. |
-| Derived keys via `CanonicalKey`, legacy fallback | `server.TestDerivedKeys_CanonicalAndLegacyFallback`, `server.TestDerivedKeys_LookupErrorFailsClosed`; REST- and MCP-shaped vectors in Go, Python and Node | implementation + cross-language vectors | The stdio proxy still uses `ForMCPTool`. With auth off, the principal in the key is `local-unauthenticated`. |
+| Derived keys via `CanonicalKey`, legacy fallback | `server.TestDerivedKeys_CanonicalAndLegacyFallback`, `server.TestDerivedKeys_LookupErrorFailsClosed`; REST- and MCP-shaped vectors in Go, Python and Node | implementation + cross-language vectors | Stdio: §2.12. With auth off, the principal in the key is `local-unauthenticated`. |
 | Signed one-shot approval tokens | `server.TestApprovalToken_OneShotBoundToRunApproverAndIncarnation` | implementation (real Ed25519, transactional KV consume) | The token is signed by the server key: it proves the server issued it to the authenticated approver, not that the approver signed it. Consumed jtis are never garbage-collected. |
-| Tenant-scoped operator RBAC | `server.TestOperatorRBAC_TenantScopedByDefaultGlobalByOptIn`, `server.TestOperatorRBAC_EventStreamIsTenantScoped` | implementation | The list is filtered after the 100-run page, so a tenant can see fewer than 100 runs while older ones exist. Lease, concurrency and git-fence routes are not tenant-scoped; sagas, quarantine, epochs and memory rollback are (§2.10). |
+| Tenant-scoped operator RBAC | `server.TestOperatorRBAC_TenantScopedByDefaultGlobalByOptIn`, `server.TestOperatorRBAC_EventStreamIsTenantScoped` | implementation | The list is filtered after the 100-run page, so a tenant can see fewer than 100 runs while older ones exist. Sagas, quarantine, epochs and memory rollback: §2.10. Leases, resource locks and git fences: §2.12. |
 | Witness conflict escalation | `reconcile.TestWitnesses_*`, `server.TestWitnessConflict_ProbeKeepsRunUncertain` | implementation (real HTTP probes) | Witnesses run one after another with the same per-probe timeout. Live provider witnesses are not tested. |
 | `seigo policy test` | `cmd/seigo.TestPolicyTestCLI_*` | implementation | Only content rules are evaluated (no circuit breaker or rate limit). Variants come from a fixed catalogue, not a search. |
 
@@ -494,21 +593,21 @@ The four anomaly classes are named after arXiv:2606.17182. **The paper was not c
 
 | Guard | Tests | Evidence class | Gaps |
 |---|---|---|---|
-| Semantic snapshot `(policy_rev, tool_schema_hash, memory_epoch_watermark)` pinned at admission (migration v8), verified at approval and before every dispatch; drift returns `409 semantic-snapshot-drift`, records a signed event, and nothing is dispatched | `server.TestPhaseBPolicyDriftRefusesApproval` (0 upstream calls; token not consumed; positive control), `…ResumeAtDispatchGate` (real resource-lock conflict, then retry), `…ToolSchemaDriftAndPhantomTool` (redefined and removed tool), `…LegacyRunWithoutSnapshotPasses`, `store.TestV8*UpgradePreservesLegacyRowsAndFrontiers` | implementation (HTTP handlers, SQLite, PostgreSQL migration) | The tests change the in-process config. A real config change applies only on restart. The watermark is recorded but not compared: epoch drift is handled by the epoch gates. Tool definitions are learned only from `tools/list` responses seen through `/mcp/<target>`; the exact freshness contract is in §2.10. A page of a paginated list never marks a tool absent. The stdio proxy pins no snapshot. A drifted approval leaves the run awaiting approval, so it can be approved again if the configuration reverts. |
+| Semantic snapshot `(policy_rev, tool_schema_hash, memory_epoch_watermark)` pinned at admission (migration v8), verified at approval and before every dispatch; drift returns `409 semantic-snapshot-drift`, records a signed event, and nothing is dispatched | `server.TestPhaseBPolicyDriftRefusesApproval` (0 upstream calls; token not consumed; positive control), `…ResumeAtDispatchGate` (real resource-lock conflict, then retry), `…ToolSchemaDriftAndPhantomTool` (redefined and removed tool), `…LegacyRunWithoutSnapshotPasses`, `store.TestV8*UpgradePreservesLegacyRowsAndFrontiers` | implementation (HTTP handlers, SQLite, PostgreSQL migration) | The tests change the in-process config. A real config change applies only on restart. The watermark is recorded but not compared: epoch drift is handled by the epoch gates. Tool definitions are learned only from `tools/list` responses seen through `/mcp/<target>`; the exact freshness contract is in §2.10. A page of a paginated list never marks a tool absent. Stdio: §2.12. A drifted approval leaves the run awaiting approval, so it can be approved again if the configuration reverts. |
 | Epoch binding and abandonment (T12) | `server.TestPhaseBRollbackAbandonsAwaitingRun`, `server.TestPhaseBAbandonedIntentRefusedAtEgressGate` (crash between the ledger update and the tracker fork; sweep) | implementation | Only runs that carry `X-Seigo-Session-Id` are bound. The crash window is produced by calling the ledger step directly, not by killing a process. |
 | Per-(tenant, session, resource) frontier, claimed atomically before dispatch; an older epoch returns `409 stale-resource-frontier` | `server.TestPhaseBStaleResourceFrontierRefused` (a test hook runs a competing request at a fixed point inside a live one; negative control: equal epochs both apply), `store` frontier suite on SQLite and PostgreSQL (40 concurrent claims), `linearize.TestRealFrontierClaimHistoryIsLinearizable` | implementation | Epochs from different sessions are not comparable, so each session has its own frontier: writes to one resource from two sessions are **not** ordered against each other. Frontier rows are never garbage-collected. The frontier is claimed before the upstream call, so a dispatch that then fails still advances it. |
 | Memory routes filter abandoned epochs; writes are stamped with the bound tenant | `server.TestPhaseBAbandonedEpochMemoryExcluded` (the tracker-only rollback isolates the epoch filter from the memory fence; also the full handler path), `server.TestPhaseBMemoryTenantBinding` | implementation | See §2.6. |
 | No anomalies across agents: checker | `linearize.TestAnomalyChecker*` (each class detected; the per-run check misses the coupled classes) | unit (hand-built histories) | — |
 | No anomalies across agents: real store primitives | `linearize.TestRealMultiAgentGatesProduceNoAnomalies`, `…WithoutGatesShowsAnomalies` (negative control, up to 5 rounds) | implementation primitives (lease CAS, persisted fence, `epoch.Coordinator`, `ClaimResourceFrontier`) composed by the test the way the server composes them | Phantom-tool is not in this composition; it is covered by the server and DST tests. |
 | No anomalies across agents: multi-agent DST through the real server | `sim.TestMultiAgentDSTZeroAnomalies` (6 seeds × 160 steps; 4 agents; rollbacks, advances, tool redefinition and removal, policy changes, approvals, replays), `sim.TestMultiAgentDSTReproducible` | implementation (real compiled server over HTTP, SQLite); the schedule is seeded and sequential | Requests are issued one at a time, so in-request races come only from the hook test and the `-race` store histories. The DST assumes every redefinition is re-listed (MCP `list_changed`). In these seeds the epoch-abandoned and stale-frontier refusals never fired: the tracker's exact-epoch check at approval refused first. Those gates are exercised by the server tests above. |
-| Minimal-region saga repair: per-step Retry/Timeout/Compensate policy; region = failed step + transitive dependents, compensated in reverse topological order; persisted, signed, resumable plan | `tx.TestRepairCompensatesOnlyTheMinimalRegion` (negative control: whole-saga compensation undoes 5 steps), `…RetriesForwardFirst`, `…AfterRetriesExhaustedClosesRegion`, `…RetainPolicy`, `…FailsClosed`, `…PlanIsDeterministic` (40 registration orders yield one plan, equal to the signed plan), `…CrashRecovery` (interrupted inverse, held as uncertain unless the executor is declared idempotent; in-process "death" by panic with the lease held) | implementation (file-backed coordinator, Ed25519 events; inverse and retry actions are test callbacks) | Library-level only: `POST /v1/tx/{id}/compensate` and `seigo tx compensate` still use whole-saga `FailStepAndCompensate`. The store-backed coordinator is not exercised by these tests. The crash is a panic, not a process kill. |
+| Minimal-region saga repair: per-step Retry/Timeout/Compensate policy; region = failed step + transitive dependents, compensated in reverse topological order; persisted, signed, resumable plan | `tx.TestRepairCompensatesOnlyTheMinimalRegion` (negative control: whole-saga compensation undoes 5 steps), `…RetriesForwardFirst`, `…AfterRetriesExhaustedClosesRegion`, `…RetainPolicy`, `…FailsClosed`, `…PlanIsDeterministic` (40 registration orders yield one plan, equal to the signed plan), `…CrashRecovery` (interrupted inverse, held as uncertain unless the executor is declared idempotent; in-process "death" by panic with the lease held) | implementation (file-backed coordinator, Ed25519 events; inverse and retry actions are test callbacks) | These tests are library-level, and their crash is a panic. The HTTP and CLI routes, the store-backed coordinator and a killed process are covered in §2.12. `POST /v1/tx/{id}/compensate` still compensates the whole saga; that is what it is for. |
 
 ### 2.9 Phase C (v0.8)
 
 | Item | Tests | Evidence class | Gaps |
 |---|---|---|---|
 | Signed labeled envelopes at the HTTP sink guard (T10): `X-Seigo-IFC-Envelope` verified against the server key and `Options.IFCEnvelopeKeys`; the payload must equal the forwarded body; per-target `require_envelope` and `sensitive_fields`; declassification/endorsement exceptions (`X-Seigo-IFC-Exceptions`) from a separate authority with the caller as producer; strict control profile; the session-context check still runs. A taint-lookup error now runs the guard instead of skipping it. | `server.TestPhaseCEnvelopeEnforcementLive` (missing, tampered, stripped, foreign-key, non-base64 and body-mismatched envelopes; untrusted `/to`; secret leaf blocked, then admitted by a valid exception, refused for another producer or another value; a clean envelope still refused after the session read untrusted web data); upstream request counts checked | implementation (real handlers, SQLite, Ed25519) | See §2.6. Exception keys and producer keys come from `server.Options`; there is no `seigo.yaml` setting or rotation API for them yet. Under a storage fault on the taint lookup, requests to targets with no `ifc:` block are now refused (fail closed); this changes availability under storage faults. |
-| Disposable tainted child scopes (APPA-style): `POST /v1/ifc/scopes`, `GET /v1/ifc/scopes/{id}`, `POST …/taint`, `POST …/exit`; exit shapes enum / bool / bounded int / fixed-field object, no string kind, capacity ≤ 64 bits per exit; child observations never raise the principal or parent session; every exit attempt retires the child; nonconforming exit → `403 appa_exit_nonconforming`; `X-Seigo-IFC-Scope` egress carries the child's labels; a retired or expired scope fails closed (`403 ifc_scope_inactive`) | `ifc.TestExitShapeCapacityAndValidation`, `ifc.TestExitShapeConformIsStrict` (13 smuggling forms), `ifc.TestChildScopeKeepsParentCleanAndRetiresOnExit`, `server.TestPhaseCAPPAScopeLive` (child egress blocked, parent egress refused while the tainted child is active and allowed after exit, exit envelope admitted by a `require_envelope` target with `sensitive_fields`, five smuggling attempts each retire the child, string shapes refused at fork, foreign principal refused, principal still clean) | implementation | Seigo cannot verify that the harness really runs the child in a separate model context. Enum values are chosen by the parent at fork; an enum with many values is still a channel (bounded by the 64-bit cap). A principal can fork many children: the cap is per exit, not per principal or per time window. Scopes are never garbage-collected. |
+| Disposable tainted child scopes (APPA-style): `POST /v1/ifc/scopes`, `GET /v1/ifc/scopes/{id}`, `POST …/taint`, `POST …/exit`; exit shapes enum / bool / bounded int / fixed-field object, no string kind, capacity ≤ 64 bits per exit; child observations never raise the principal or parent session; every exit attempt retires the child; a refused exit → `403 appa_exit_refused` (§2.13); `X-Seigo-IFC-Scope` egress carries the child's labels; a retired or expired scope fails closed (`403 ifc_scope_inactive`) | `ifc.TestExitShapeCapacityAndValidation`, `ifc.TestExitShapeConformIsStrict` (13 smuggling forms), `ifc.TestChildScopeKeepsParentCleanAndRetiresOnExit`, `server.TestPhaseCAPPAScopeLive` (child egress blocked, parent egress refused while the tainted child is active and allowed after exit, exit envelope admitted by a `require_envelope` target with `sensitive_fields`, five smuggling attempts each retire the child, string shapes refused at fork, foreign principal refused, principal still clean) | implementation | Seigo cannot verify that the harness really runs the child in a separate model context. Enum values are chosen by the parent at fork; an enum with many values is still a channel (bounded by the 64-bit cap). A principal can fork many children: the cap is per exit, not per principal or per time window. Scopes are never garbage-collected. |
 | Cross-session memory taint: `GET /v1/memory/retrieve?taint_session=true` reads above the session label and durably records the returned entries' labels on the IFC session and principal (kv_state) before responding; writes already joined provenance and session taint | `server.TestPhaseCMemoryTaintSurvivesRestart` (write in one process; clean session cannot see it; read-up after a restart taints the session; egress blocked; after a second restart a brand-new session of the principal is still blocked) | implementation (SQLite closed and reopened between three servers) | Read-up is opt-in; without it a session only sees entries whose labels flow to its own. `/v1/memory/query` has no read-up. Taint is principal-wide by design (inherited from RFC-004), so one tainted read taints every later session of that principal. |
 | Merkle epoch roots in `internal/proof`: RFC 6962 SHA-256 tree (leaf 0x00, node 0x01), `BuildMerkleRoot`, `InclusionProof`, `VerifyInclusionProof` (RFC 9162 algorithm, O(log N)), Ed25519-signed epoch roots chained by previous-root digest, `VerifyEpochRootChain` (optional pinned head), `VerifyEpochBatches`, a `MerkleAttestation` next to the unchanged proof bundle; `GET /v1/runs/{id}/proof?merkle=<batch>[&inclusion_seq=n]`, `seigo proof <run> --merkle-batch --merkle-out`, `seigo verify <bundle> --merkle <file> [--merkle-head <hex>]` | `proof.TestMerkleRootKnownValues` (RFC 6962 empty-leaf value), `…InclusionProofsExhaustive` (every leaf of every size ≤ 70; tampered leaf, index, proof node and truncated proof rejected), `…EpochRootChainDetectsTamperOmissionTruncationAndGaps` (tampered, omitted, truncated and reordered leaves; missing middle epoch; truncated chain against a pinned head; edited, foreign-key, forked and re-rooted chains), `…MerkleAttestationOverBundle`, `server.TestPhaseCProofEndpointMerkle`, `cmd/seigo.TestMerkleAttestationFileRoundTrip` | implementation | No external anchoring (by design): dropping trailing epochs leaves a valid shorter chain unless the verifier pins a head out of band. The attestation is produced on request from the stored events, so it attests what the store holds at that moment; epoch roots are not yet produced continuously as events are appended, and there is no cross-run global log. An audit path alone does not bind the tree size; the signed epoch root does. |
 | Runtime trace validation (TraceFix-style): committed run-state changes of the real kernel under the RFC-005 DST with network and storage faults and SIGKILL (`sim.TransitionRecorder` beneath `dst.FaultyBackend`), checked against `Init`, `LegalTransitions` and `TerminalStates` parsed from `SeigoKernel.tla`; multi-agent DST schedules projected onto `SeigoMultiAgent.tla` actions and replayed per resource with the four invariants checked in every state; both rendered as TLA+ modules for TLC | `conformance.TestKernelDSTTracesConformToSpec` (5 seeds, 341 transitions, 8 of the 15 legal pairs exercised), `…KernelTraceValidatorRejectsDivergence` (incl. the real trace against a spec without one used pair), `…MultiAgentDSTTracesConformToSpec` (6 seeds × 3 resources; 354 Admit, 41 Dispatch, 40 Apply, 1 TargetFail, 108 RefuseRetain, 134 FailCancelled, 71 Advance, 53 Rollback, 68 Redefine, 52 Repolicy), `…MultiAgentTraceValidatorRejectsDivergence` (one bad trace per anomaly class and a stale-epoch admission), `…ExportNegativeTLATraces`; TLC: 23 of 23 trace modules accepted, 2 bad traces rejected (§1) | implementation trace vs. spec. The kernel check is a projection onto the `state` variable only; leases, generations, deliveries and the `applied` counter are not observed. The multi-agent projection is derived from HTTP responses and store reads in the DST driver, not from instrumentation inside the gate. | Seven LegalTransitions pairs never occurred in these traces (`AWAITING_APPROVAL→FAILED`, `DISPATCHED→VERIFIED`, `DISPATCHED→FAILED`, `PENDING→FAILED`, `RETRYABLE_CONFLICT→*`), so those are unchecked against runtime. Validation found four places where `SeigoMultiAgent.tla` did not describe the server; the spec was generalized to match (each change keeps the invariants, re-checked by TLC): (1) the semantic snapshot pins the target **policy** for every run, not only the tool contract for MCP runs; (2) a gate refusal leaves the run `AWAITING_APPROVAL` (`RefuseRetain`), and **the server never takes the spec's terminal `Refuse`**; runs end refused only through rollback (`FailCancelled`) or target failure; (3) the v0.6 guard kernel dispatches only the session's **current** epoch (`StrictEpochGuard`), which is stricter than the v0.8 gates, so a run admitted before an `advance` can never be approved and stays awaiting until its epoch is abandoned. This is a liveness gap, not a safety gap; (4) a rollback abandons several epochs (`Rollback(from)`). The model check keeps `StrictEpochGuard = FALSE`, showing the v0.8 gates sufficient without the guard kernel; traces are checked with TRUE. |
@@ -521,9 +620,9 @@ implementation is the evidence class throughout; no row is a model.
 
 | Fix | Tests | Gaps |
 |---|---|---|
-| **Tenant scope of epochs, sagas, quarantine and memory rollback.** Session and saga IDs supplied by a caller are resolved inside its authenticated tenant (`default` keeps the bare ID, tenant T is stored as `tenant/<T>/<ID>`). The full form is accepted only for the caller's own tenant or from a global operator. Memory rollback and quarantine check the named principal or run against the operator's tenant. | `server.TestCrossTenantOperatorCannotTouchAnotherTenant` (tenant A naming tenant B's session, saga, run or principal is refused; the same bare IDs in A leave B's epoch, run and memory unchanged; a global operator succeeds), `…ScopedIDForms`, `…ApproveDoesNotMutateForeignRun` | Leases, concurrency keys and git fencing stay global to operators. Session and saga records that a non-default tenant wrote before this change are not migrated and fail closed. |
+| **Tenant scope of epochs, sagas, quarantine and memory rollback.** Session and saga IDs supplied by a caller are resolved inside its authenticated tenant (`default` keeps the bare ID, tenant T is stored as `tenant/<T>/<ID>`). The full form is accepted only for the caller's own tenant or from a global operator. Memory rollback and quarantine check the named principal or run against the operator's tenant. | `server.TestCrossTenantOperatorCannotTouchAnotherTenant` (tenant A naming tenant B's session, saga, run or principal is refused; the same bare IDs in A leave B's epoch, run and memory unchanged; a global operator succeeds), `…ScopedIDForms`, `…ApproveDoesNotMutateForeignRun` | Leases, resource locks and git fencing: §2.12. Session and saga records that a non-default tenant wrote before this change are not migrated and fail closed. |
 | **IFC clearance at approval and dispatch.** The admitted context (principal, session, child scope, labels, digests of envelope and exceptions) is stored with the run. The same sink guard runs again on the stored request before the approval token is consumed, and again in the pre-dispatch gate. A run that no longer clears is refused with `403 ifc-clearance-stale` and a signed `ifc_clearance_stale` event. | `server.TestApprovalReverifiesIFCClearance` (REST and MCP; scope retired, expired or tainted, submitter tainted; 0 upstream calls each; control dispatches), `…DispatchGateReverifiesIFCClearance`, `…ApprovalReverifiesStoredEnvelope` | A refusal at approval leaves the run awaiting approval; at the dispatch gate it fails the run, or marks it `UNCERTAIN` when an earlier attempt was dispatched. The check runs just before egress and is not atomic with it: taint recorded after the check does not stop that request. |
-| **APPA exit fixed at fork.** The digest of the exit shape is stored at fork. An exit that presents another shape is refused (`403 appa_exit_shape_changed`) and retires the child. While a principal has an active tainted child scope, every egress and memory write of that principal carries the child's labels, whether or not the scope is named. | `server.TestAPPAExitShapeFixedAtFork`, `…APPAActiveChildTaintsMemoryWrites`, `…PhaseCAPPAScopeLive` | A scope that expires or is discarded stops restricting the principal, on the assumption that the harness discarded the child's context. At most 64 active scopes per principal. |
+| **APPA exit fixed at fork.** The digest of the exit shape is stored at fork. An exit that presents another shape is refused (`403 appa_exit_refused`) and retires the child. While a principal has an active tainted child scope, every egress and memory write of that principal carries the child's labels, whether or not the scope is named. | `server.TestAPPAExitShapeFixedAtFork`, `…APPAActiveChildTaintsMemoryWrites`, `…PhaseCAPPAScopeLive` | A scope that expires or is discarded stops restricting the principal, on the assumption that the harness discarded the child's context. At most 64 active scopes per principal. |
 | **Saga compensation outcomes.** An inverse whose earlier attempt has no known outcome is not started again unless the caller declares the executor idempotent. Outcomes are written by compare-and-swap on owner, attempt and state. `CommitStep` accepts only a `PENDING` step. | `tx.TestSagaCompensationNotRepeatedAfterUnknownOutcome`, `…StaleRepairCompletionRefused`, `…StaleSagaCompensationCompletionRefused`, `…CommitStepOnlyFromPending`, `…CompensationRefusedDuringRepair`, `…RepairCrashRecovery` | A held non-idempotent inverse can be continued only by declaring the executor idempotent; there is no operator "resolve" command. The engine compensator is declared idempotent because each inverse runs under a stable idempotency key. These tests use the file-backed coordinator, not the store-backed one. |
 | **Correlated MCP responses.** A client response is forwarded only if Seigo saw the server ask, for the same tenant, principal, target and `Mcp-Session-Id`; a match is consumed. Unsolicited or repeated answers get `403` on HTTP and are dropped on stdio. | `server.TestHTTPMCPResponseCorrelation`, `proxy.TestStdioProxy_MethodAllowlistFailsClosed`, `protocol.TestMCPMessages`, `…MCPIDKey` | At most 256 (HTTP, one hour) or 1024 (stdio) outstanding requests per peer. An answer is consumed before it is forwarded, so one lost to a network failure cannot be resent. |
 | **Tool-list observation fails closed**; contract below. | `server.TestToolsListObservationFailsClosed` | See the contract. |
@@ -598,7 +697,8 @@ that passed through `/mcp/<target>`. Precisely:
    The comparison is not atomic with the upstream call, so a change in
    between is not detected. Concurrent lists are last-writer-wins. There is
    no maximum age: a definition stays current until another list replaces it.
-5. The stdio proxy pins no snapshot.
+5. The stdio proxy follows the same contract for the lists that pass through
+   it. What it saw is kept apart from what the HTTP route saw (§2.12).
 
 ### 2.11 Shadow Production (v0.9)
 
@@ -620,14 +720,14 @@ an independent HTTP server that counts API requests. Exceptions are stated.
 | **Recorded traffic must be answered as before.** With `replay:` configured, Seigo serves the candidate itself from the combined tree and the changed database copy, sends the recorded reads and compares status, content type and JSON body. `200 → 500`, a missing or new field and another value fail verification, as do an empty corpus and a candidate that does not start. The witness carries `replay_digest`; the same candidate and traffic give the same digest. | `server.TestShadowReplayCatchesWhatUnitTestsMiss` (code; HTTP and MCP; the unit tests pass), `…ReplayWithoutCode` (database only), `shadow.TestReplayDifferences`, `…ReplayMCPAnswers` | The baseline is what production answered when it was recorded. If its data changed since, an unchanged candidate can fail until the request is recorded again. Bodies that are not JSON are not compared. Only one request at a time is sent, without credentials. |
 | **Recorded traffic holds no known secret.** Only four harmless request headers are stored; answers lose `sensitive_fields` and secret-looking fields; a request that holds one is not recorded. Captured samples are bounded per app, one caller cannot flush another's, and failed answers are not recorded. | `server.TestShadowReplaySkipsWhatItMustNotStore`, `…CaptureDoesNotChangeTheAnswer`, `store.TestShadowStoreSQLite`, `…Postgres` | Recognition is by field name. Personal data under other names, in a URL path or in free text is stored until you list the field. |
 | **One intervention becomes a permanent rule.** A steward's disengagement compiles into an SQL, API or replay rule. A rule that would not have stopped the recorded case is refused. Later sessions that repeat the mistake fail verification with nobody involved, and a session that was verified before the rule existed is refused at promotion because `rules_digest` changed. | `server.TestShadowDisengagementFlywheelCode` (code), `…FlywheelNoCode` (API only and database only), `…ReplayRule`, `…DisengagementDeniesARun`, `…RuleStopsUnsentCalls`, `shadow.TestSQLRuleMatch`, `…APIRuleMatch`, `…CorpusPrefersRules` | Rules compare SQL tokens and call fields, not meaning. See below. |
-| **Another machine runs the candidate.** A separate `seigo verifier serve` process, with an environment of `PATH`, `HOME` and `TMPDIR` only, runs the tests and the replay; the server has local verification off. Passing, failing tests and a replay regression give the right verdict. Refused with no witness: a changed attestation, another session's, one from another key, a repeated one, a verifier with an old incarnation, revoked or quarantined, or one that is down. A witness from a verifier that has been enrolled again since is refused at promotion. The verifier refuses orders that are changed, signed by another server, expired or repeated, and files that differ from the order. | `server.TestShadowExternalVerifier`, `…VerifierForgeries`, `…VerifierSandboxAndCopy`, `…VerifierTLS` (all start the real binary), `…ProductionPostgres` (the verifier restores the copy with a login of its own), `cmd/seigo.TestVerifierCommands`, `config.TestShadowVerifierConfig`, `shadow.TestWorkerAdmitsOnlyFreshOrders` | Both processes run on **one machine**, as one user, over HTTP on loopback. One test uses TLS with a private CA. A sandbox that really changes the user or starts a container was not exercised: that test uses `env`. |
-| **One job on a verifier does not reach the next.** Whatever a command's exit code, its process group is killed before its result counts, and a candidate fails if that is not possible. A job's directory and files are closed to all other users (`mode & 0007 == 0`), and open to a group only with `--sandbox-group`. Neither sharing nor removing them follows a link. Verifiers are enrolled under `verifier:<id>`, which no device can be bound to. | `shadow.TestWorkerEndsWhatACommandLeavesBehind`, `…WorkerFilesAreClosedToOthers`, `…WorkerFollowsNoLinks`, `server.TestShadowVerifierForgeries`, `server.TestStage2_T06_AttestedEnrollmentAndCloneResistance` | **A process that starts a session of its own (`setsid`) leaves the group and survives**, as the same user that later candidates run as. Only a container or PID namespace per command ends it; Seigo provides none and does not check for one. The group test uses the tester's own group, not another user. |
+| **Another machine runs the candidate.** A separate `seigo verifier serve` process, with an environment of `PATH`, `HOME` and `TMPDIR` only, runs the tests and the replay; the server has local verification off. Passing, failing tests and a replay regression give the right verdict. Refused with no witness: a changed attestation, another session's, one from another key, a repeated one, a verifier with an old incarnation, revoked or quarantined, or one that is down. A witness from a verifier that has been enrolled again since is refused at promotion. The verifier refuses orders that are changed, signed by another server, expired or repeated, and files that differ from the order. | `server.TestShadowExternalVerifier`, `…VerifierForgeries`, `…VerifierSandboxAndCopy`, `…VerifierTLS` (all start the real binary), `…ProductionPostgres` (the verifier restores the copy with a login of its own), `cmd/seigo.TestVerifierCommands`, `config.TestShadowVerifierConfig`, `shadow.TestWorkerAdmitsOnlyFreshOrders` | Both processes run on **one machine**, as one user, over HTTP on loopback. One test uses TLS with a private CA. A sandbox that really changes the user was not exercised: that test uses `env`. Container profiles: §2.12. |
+| **One job on a verifier does not reach the next.** Whatever a command's exit code, its process group is killed before its result counts, and a candidate fails if that is not possible. A job's directory and files are closed to all other users (`mode & 0007 == 0`), and open to a group only with `--sandbox-group`. Neither sharing nor removing them follows a link. Verifiers are enrolled under `verifier:<id>`, which no device can be bound to. | `shadow.TestWorkerEndsWhatACommandLeavesBehind`, `…WorkerFilesAreClosedToOthers`, `…WorkerFollowsNoLinks`, `server.TestShadowVerifierForgeries`, `server.TestStage2_T06_AttestedEnrollmentAndCloneResistance` | **A process that starts a session of its own (`setsid`) leaves the group and survives**, as the same user that later candidates run as. Only a container or PID namespace per command ends it: use `--sandbox-profile` (§2.12) or a `--sandbox` of your own, which Seigo does not check. The group test uses the tester's own group, not another user. |
 | **Sessions without code are bound to the code they were replayed on.** The witness names the target's commit and tree, and promotion is refused once the branch has moved. | `server.TestShadowDatabaseReplayPinsTheCode` | The branch is read once more right before the database commit, not atomically with it. |
 | **Nobody else can answer for the candidate.** It binds a free port itself and reports it. | `server.TestShadowReplayFindsThePort`, `shadow.TestReplayAnsweredBySomebodyElse`, `…ReportedAddr` | The fallback for programs that do not report uses `lsof` and accepts one listening port in the candidate's process group. A candidate that names another local port on purpose is caught only if it stops running; one that forwards to production is not. |
 | **Recording never delays a read.** A store that hangs does not hold up production reads; a full queue drops; shutdown records what is waiting. | `server.TestShadowCaptureNeverDelaysARead` | A server that is killed loses what was queued. `verify` waits at most two seconds for the queue. |
 | **Remote profile.** The server reports each requirement from its own running state. | `server.TestRemoteProfile`, `cmd/seigo.TestDoctorRemote` | It checks settings. It cannot see the network, the verifier's sandbox or what else an agent holds. |
 | **Traffic and rules stay in their tenant and app.** Only operators of the tenant read them and only the app's stewards change them. | `server.TestShadowGuardsTenantIsolation`, `store.TestShadowStoreSQLite`, `…Postgres` | Apps of one tenant that capture the same target each record its traffic. |
-| **The same on PostgreSQL** (migration v10): Seigo's state, the app's database and the replayed candidate, across a restart. | `server.TestShadowGuardsPostgres`, `store.TestShadowStorePostgres` (also the upgrade from v9) | Recorded on 14.18 only. **CI skips the server test.** |
+| **The same on PostgreSQL** (migration v10): Seigo's state, the app's database and the replayed candidate, across a restart. | `server.TestShadowGuardsPostgres`, `store.TestShadowStorePostgres` (also the upgrade from v9) | Recorded on 14.18 and 16.4, on macOS. CI runs these tests against PostgreSQL 16 since v1.0; that job has not run on GitHub yet. |
 
 **What a PostgreSQL promotion can do.** The change runs with the rights of
 `promotion_dsn_env`, or of `dsn_env` if that is not set. Seigo refuses
@@ -706,12 +806,92 @@ Not covered by any test:
 | **The status emitter only reads and cannot be used to inject.** | `cmd/seigo.TestOSCStream` (real server and event stream), `…OSCReports`, `…TokenAvoidsProxies` (the token goes past a proxy from the environment), `…PlaintextWarning` | Checked against the published text of the protocol (revision 0.4), not in a terminal that implements it. |
 | **Computer use.** Sensitive apps denied, all typing and other clicks held for approval, a call budget, and quarantine. | `server.TestComputerUseExample` | The MCP server is a stub that records calls. No desktop was controlled. |
 
+### 2.12 Kernel completeness (v1.0, wave 1)
+
+Saga repair over HTTP and CLI, parity of the stdio proxy, tenant scope of the
+last operator-global objects, and sandbox profiles for the verifier.
+
+| Property | Tests | Gaps |
+|---|---|---|
+| **Minimal-region repair is live.** `POST /v1/tx/{id}/repair` and `seigo tx repair` compensate the failed step and what depends on it, and nothing else. The plan names the operator, is signed and stored before anything runs, and is continued by a second call for the same step. Operators only, inside their tenant. Inverses are shell actions, so over HTTP a repair that has one to run needs `--allow-shell-actions`. | `server.TestTxRepairKeepsIndependentBranches` (real shell inverses; the independent branch stays committed), `…TxRepairNeedsShellActions`, `…TxRepairSurvivesSIGKILL` (a server process is killed with SIGKILL while an inverse runs; another resumes the stored plan, holds that step, and finishes once an operator has resolved it; each inverse is sent once), `cmd/seigo.TestTxRepairAndResolveCommands` | implementation, SQLite. In the SIGKILL test the stored lease of the dead process is rewritten to have expired, instead of waiting for it. The forward `retry` policy of a step is **not** carried out by HTTP or CLI: they know no way to run a forward action, so they go straight to compensation. A repair does not roll back memory that the saga wrote. |
+| **A held step is settled by a person.** `POST /v1/tx/{id}/steps/{step}/resolve` and `seigo tx resolve` accept `applied` or `not_applied` with a reason, only for a step in `COMPENSATION_UNCERTAIN`. They send nothing. The signed event names the operator, reason, attempt and engine run, and the uncertain run is reconciled the same way. `not_applied` is refused when a run of the inverse is recorded as succeeded, and both are refused while one may still be active. | `server.TestTxResolveHeldInverse` (applied; not applied, then repaired again; contradicting a reconciled or a finished run, the latter written into the database by the test) | Seigo cannot check what the operator says. The run is reconciled before the saga record: a crash in between leaves the step held, and the same call completes it. The transition `UNCERTAIN → FAILED` that an operator causes is not in the TLA+ model. |
+| **One key on every transport.** The stdio proxy derives `CanonicalKey(principal, "mcp:" + scope, tool, arguments)`, as HTTP-MCP does, and finds runs stored under the older key. | `server.TestStdioKeyMatchesSDKVectors` (the vector that the Go, Python and Node suites check), `…StdioKeyIsSharedWithHTTPMCP` (both orders; neither transport answers with, or repeats, the other's run), `…StdioFindsRunUnderLegacyKey` | The stdio proxy authenticates nobody: `--principal` is the word of whoever starts it. If a scope and an HTTP target share name and principal, the second transport gets a conflict instead of the first one's result. |
+| **Stdio refuses drift.** A run is pinned to the policy and tool definition in force when it was admitted. Before every dispatch both are compared, and a difference is refused with a signed event. A tools/list is shown to the client only once it is recorded. | `server.TestStdioSnapshotDriftRefused` (policy; redefined tool; control), `…StdioRefusedRetryStaysUncertain`, `…StdioUnreadableToolsListWithheld` | The freshness contract of §2.10 applies. The policy changes between two proxy processes, because one process reads its configuration once. The command line of the downstream server is a part of the snapshot, so changing it refuses parked runs. |
+| **Stdio respects epochs.** With `--session-id` and `--epoch`, a run is bound to the epoch and registered in the session's ledger. A rollback cancels it; one that was claimed but not yet sent is refused, and so is one behind the resource frontier. | `server.TestStdioEpochAbandonmentRefused` (rollback over HTTP between claim and send; ledger update without tracker fork; parked run; stale frontier; control) | The session is fixed when the proxy starts: after a rollback or advance it refuses every call until it is started again. Without the flags no run is bound. The competing step is placed by a wrapper around the store. |
+| **Leases, locks and git scopes stay in their tenant.** The tenant is a part of a lease's signed ID, of the lock key behind `X-Seigo-Resource-Key` and of the gitfence registry. `default` keeps its bare names. Another tenant's are refused, except to `global_operators`. Callers cannot name Seigo's own locks. | `server.TestLeasesStayInsideTenant`, `…ResourceLocksStayInsideTenant`, `…ApprovedRunLocksItsTenant`, `…GitFenceStaysInsideTenant`, `gitfence.TestGitFenceForTenantInMemory`, `tenancy` unit tests | There is no route that reads a lease or releases a lock by force, so revoking a lease and reading a lock's version are what the tests cover. A git lease is released only by the principal that took it, not by an operator, global or not. The stdio proxy and the CLI work in `default`. Upgrade effects: see the changelog. |
+| **Sandbox profiles.** `--sandbox-profile docker\|podman` runs each candidate command in a container of its own: no network, no capabilities, read-only image, 256 processes, 512 MB, the worker's own (non-root) user, only the job's directory and database copy mounted, never pulled. The container is removed by name afterwards, also when the command was killed; if that fails there is no verdict. `unshare` gives new user, PID, mount, network and IPC namespaces. The worker tries the profile before it listens. | `shadow.TestSandboxProfileArgv` (exact commands), `…SandboxProfileRefusals`, `…WorkerRunsCommandsInTheProfile`, `…WorkerEndsTheContainer`, `…SandboxProfileRefusesReplayAndPostgres`, `server.TestShadowVerifierSandboxProfile` (the real binary) | **The `docker` program in these tests is a model** that isolates nothing: they show what is asked for, not that it holds. `shadow.TestSandboxProfileLive` checks the real thing; CI runs it with Docker, but **it has not run yet**, and Podman was never run. For `unshare` see §2.15. A profile has no network, so replays and PostgreSQL copies are refused (`422`) and need a `--sandbox` of your own. `unshare` hides no files: a candidate can read the worker's key, and the worker says so when it starts. |
+| **Shadow sessions on PostgreSQL 16.** Reading the schema failed there (`operator is not unique: text \|\| "char"`), so no session could be verified. | `server.TestShadowProductionPostgres`, `…ShadowGuardsPostgres`, `…ShadowPostgresPrivileges`, `shadow.TestPostgresDigests`, on 14.18 and 16.4 | Found by running the tests for CI. Other major versions were not tried. |
+
+This work found that `POST /v1/tx/{id}/compensate` ran shell inverses without
+`--allow-shell-actions`. §2.15 closes it.
+
+A stdio call that needs approval is held in `AWAITING_APPROVAL`. The stdio
+proxy has no way to approve it, and an approval on a server does not send it.
+
+### 2.13 Hardening after the math and physics review (v1.0, wave 2A)
+
+A review of the formal claims found the defects below. Each row is one, with
+the test that fails without the fix. All tests run the production code.
+
+| Property | Tests | Gaps |
+|---|---|---|
+| **An exit cannot say more than was counted.** `-0` used to pass an integer shape and keep its spelling, so a shape of 0 bits could carry one bit per field. Integers now have one spelling, and the answer is written from the checked values, not from the input. | `ifc.TestExitHasOneSpellingPerInteger`, `…ConformOutputsNeverExceedOutcomes` (150 random shapes; at least 40 must reach exactly the counted number) | Shapes with more than 200 values are not enumerated. |
+| **The cap is exact.** Values are counted with `big.Int` and compared with 2^64. `{int[-1, MaxInt64], bool}` is refused. | `ifc.TestExitCapIsExact` | None known. |
+| **One refusal.** `403 appa_exit_refused`, without detail, for every refused exit. A body that cannot be parsed also retires the child. | `server.TestPhaseCAPPAScopeWithGrantLive`, `…APPAExitShapeFixedAtFork` | A `500` is still distinct. Response time is not equalised. |
+| **Secrets stay secret at the exit.** Confidentiality and domain labels follow the value into the parent, unless an operator's signed grant names them (RFC-004 §2.1). | `server.TestPhaseCAPPAScopeLive`, `…WithGrantLive`, `ifc.TestDeclassifyingGrant` (expired, foreign and altered grants) | Expiry: §2.15. Label names come from the harness. |
+| **Leakage adds up.** Every fork is charged to the principal, in the write that registers it, and never refunded. | `ifc.TestLedgerIsCumulativeAndNeverRefunds`, `…LedgerHoldsUnderConcurrentForks`, `…ForkChargeIsRoundedUpExactly`, `spec/APPALedger.tla` | Concurrency was tested on the in-memory store; on SQLite and PostgreSQL it rests on the `UpdateKV` contract tests. Grants are signed, the spent total is not: a writer of the database can lower it. After a change of the signing key, old grants stop counting. The ledger is per principal, so an operator who issues many principals to one agent multiplies its allowance. |
+| **One run, one saga step.** A run that backs a step cannot back another, in any saga, so one payment is not refunded twice. Runs of older sagas are bound on first use. | `tx.TestOneRunBacksOneStep`, `…RunBindingRace` (12 coordinators), `…RunBindingFailuresAreSafe`, `…RunBindingBackfill`; `StepRunInjective`, `CompensationsLeqEffects` | If older sagas already share a run, both steps stay committed. Two *different* runs for one real effect are not detected. |
+| **A lease with `max_amount` needs an amount.** Absent, `null`, not a number, or also named in the query string: refused, and the lease keeps its budget. | `guard.TestLeaseAmountFailsClosed`, `lease.TestAmountLimitNeedsAnAmount` | Seigo reads the field named by `amount_field`. A target that takes the amount from somewhere else is not covered. |
+| **No offline revocation check.** `VerifyOfflineWithRevocations` is removed: it trusted a local clock and a sequence number that the caller held. | `lease` tests; nothing else used it | None. `VerifyOffline` never covered revocation. |
+| **The rate window compares times.** It compared RFC 3339 text of varying width, and always used the wall clock. It now stores nanoseconds and takes the server's clock. | `policy.TestRateWindowComparesTimes` | `seigo run` and `seigo proxy` have no injected clock and use the wall clock. |
+| **The classifier's verdict is on record.** Each answer is a signed `risk_classified` event: policy decision, opinion, reason, result, digest of the address. The decision can be recomputed from it. | `server.TestRiskClassifierCanOnlyTighten` (HTTP and MCP), `engine.TestRiskClassifierTightensActions` | For the stdio proxy the event is written by the same function but not asserted. The classifier's `reason` is stored as text of at most 300 characters. |
+
+Other proposals of the review are **not** implemented: refusing a stale parent
+across a provenance-closed region, causal order for pivots, and detection of
+forked histories between servers.
+
+### 2.14 Adapters (v1.0, wave 2B)
+
+The adapters run outside the kernel. "Real" means the real adapter over HTTP
+against the real server and store. The target is always a stub that counts the
+effects it had, and can drop its answer after having one. In §2.5, AD1 means one
+effect per step or call, AD2 that an unknown outcome is never reported as absent,
+and AD3 that a caller cannot widen what it was given.
+
+| Property | Tests | Evidence class | Gaps |
+|---|---|---|---|
+| **Each call of a generated program is its own effect**, with its own run, approval and evidence. A program that is run again after an approval, on a new gateway, has no effect twice. | `codemode.TestEachCallOfAProgramIsItsOwnEffect`, `…ConcurrentCallsHaveOneEffectEach`, `…SandboxClients` (python3 and node) | real | Executions live in the gateway's memory. After a restart it does not know that later calls should wait for an uncertain one, and a changed call to another target is not recognized. No real sandbox product was used. |
+| **A program stops where the outcome is open or it leaves its path.** | `codemode.TestUncertainCallHoldsTheProgram`, `…ProgramThatLeavesItsPathIsHalted` | real | As above. |
+| **A sandbox cannot widen its execution**: tools, routes, count, time, key, lease, registration. | `codemode.TestSandboxCannotWidenItsExecution`, `…RegistrationIsChecked`, `effect.TestCallValidation` | real | Whether the sandbox can reach a tool past the gateway is the sandbox's property. |
+| **Outcomes are what Seigo recorded**, whatever the target writes in its answer. | `effect.TestOutcomesLive`, `…RedirectDoesNotCarryTheToken`, `workflow.TestAnswerVectors` (23 cases, also Python and Node) | real; the vectors use a stub server | A read has no run, so its error codes may be the target's. |
+| **A workflow step has one effect** through a lost worker, an approval, a lost answer and a lost history. An uncertain effect never fails a step, and neither does a refusal which says that Seigo has another run for it. | `workflow.TestDurableWorkflowLive`, `…SDKHelpersLive` (python3 and node), `…StepKeyVectors`, `…OnlyAbsentEffectsFailAStep`, `…ChangedStepDoesNotFailLive` (MCP and REST), `…SagaRecordRefusesASecondRun` | real adapter; the engine is a **model** of 40 lines | A call that is refused before Seigo looks for an earlier run (`401`, lease, quarantine, label) still gives `fail`, also if an earlier attempt had its effect and the engine lost the answer. Never run with Temporal or Restate. The two snippets in the docs were not run. |
+| **Promotion needs the required bundles** about exactly this witness, by the configured key, with enough cases and fresh. A failure is final. The receipt names them. | `server.TestShadowPromotionNeedsExternalEvidence` (code, SQLite, API), `…ShadowEvidenceWithoutRepository` (API only), `evidence.TestBundleIsBoundToOneCandidate`, `…Summarize`, `main.TestEvidenceSignCommand` | real; the engines are keys in the test, the reports short samples | No real fuzzer or analyzer was run. The database was SQLite. Seigo cannot tell whether the engine tested the tree it names. A failure that nobody submits is not seen. |
+| **Wait classes become priorities**; a caller's own is removed. | `inference.TestWaitClassBecomesPriority` | real adapter, **stub** engine; field names, bounds and directions taken from the engines' documentation | No engine was run and nothing was measured. |
+| **A draft never has an effect**, even if an operator lists one by mistake, and a cached answer is not served after quarantine. | `inference.TestDraftsLive`, `…NothingIsOnByDefault` | real | The draft budget is kept in memory, per session. |
+
+### 2.15 Closing the loop (v1.0, wave 3)
+
+| Property | Tests | Evidence class | Gaps |
+|---|---|---|---|
+| **Compensation over HTTP runs no shell command without `--allow-shell-actions`.** The refusal comes before the saga changes and names what would have run. The executor refuses on its own as well. | `server.TestTxCompensateNeedsShellActions`, `…TxCompensateRunsWithShellActions` (real shell inverses) | real | Every inverse is a configured action and therefore a shell command. **There is no HTTP inverse**, so none can be shown to work without the flag; what works without it is a saga with nothing to undo. |
+| **The default allowance keeps at least 65 bits of a 128-bit secret.** Scenarios of 10 to 30 child scopes, refused and expired ones included, and an attacker that reads a secret bit by bit, against 64, 128, 256 and 1024 bits. The table and the choice of 64 are in RFC-004 §2.1. | `ifc.TestDefaultBudgetScenarios`, `cmd/seigo.TestServeAPPABudget` (the real binary: flag over file over default) | real ledger; the workloads are **made up** | No recorded workload of real agents was used. A secret of fewer than 64 bits can leave. Two of the four workloads stop at the default, after 22 and 11 of 30 children. The allowance never comes back, so an agent that lives long needs grants. Each principal has its own. |
+| **An expired child scope taints its parent**, whether its exit comes too late or never. Every outcome puts the scope's labels on the parent before the scope stops restricting the principal; if that cannot be stored, the request is refused. | `ifc.TestExpiredScopeTaintsTheParent` (late exit, late observation, next egress, next fork, a write to the index in between), `…ExpiredScopeUnderAGrant`, `…ScopeStaysUntilTheParentIsTainted` (a failing write), `server.TestAPPAExpiryTaintsTheParentLive` (HTTP, SQLite) | real | The labels arrive with the principal's next request, not at the moment of expiry. Scopes that an older version had already closed as expired are not repaired. Two requests at once were not tested. |
+| **A verifier's network namespace is checked from inside** before every command, and the command starts only if nothing but loopback is up. | `shadow.TestUnshareLoopbackArgv`, `…InitSandboxFailsClosed`; `…SandboxProfileLive` for the real thing | the first two are unit tests of the arguments and the decision | **The namespaces were never run**: this was built on macOS, and the CI step for Linux has not run yet. `unshare` hides no files, and a Unix socket that the worker's user can open is a way out. On macOS the profile refuses to start. Replays are refused in every profile. |
+| **Two copies of a verifier are told apart** once both have answered, whoever is first. The incarnation is then refused, gets no more database copies, and what it verified is not promoted. Lost and reordered answers and restarts are not taken for a copy. | `shadow.TestChainSeesCopiesAndNothingElse` (40 random histories), `…ChainRefusesOtherHistories`, `…ChainIsStoredBeforeSigning`, `server.TestShadowClonedVerifierIsDetected` (two real processes from one copied directory) | real, SQLite | A copy that answers alone is not noticed, and what it verified can be promoted before the original answers. The clone is a copied directory, not a VM. More than 64 lost answers in a row need a new enrollment. The chain is not modelled in TLA+. |
+| **The first operation is checked end to end**: refusal, gate, approval, one effect, recorded answer, evidence under the server's key. | `cmd/seigo.TestDoctorFirstOp` (real binary, server and bridge; also against a running server, with a wrong key, a held call and an unknown target), `…DoctorFirstOpReportsABrokenServer` | real; the target is a stub | It shows that this machine and this build work, not that a harness uses them. |
+| **Recipes are well formed, hold no token and replace no file.** | `cmd/seigo.TestRecipes`, `…RexRecipeRuns` (the script, with stand-ins for `rex` and `seigo`) | **model** | No recipe was run in T3 Code, Rex, Executor, Claude Code or Codex. The Executor app was written from its documentation and not compiled. |
+
+[The security model](../security-model.md) sorts the checks by whether they need
+the store. It is a description: the tests of each check are in the sections above.
+The circuit breaker counts without reserving, so calls that arrive together can
+exceed its limit.
+
 ## 3. Integration evidence
 
 **None was produced in this stage.** That covers live provider contract
 tests, host sleep/restart/restore, real Mac-to-broker and Linux-worker
-requests, and hardware attestation challenges. No vLLM or SGLang adapter
-exists; the T13 tests use a synthetic engine.
+requests, and hardware attestation challenges. The adapters of §2.14 were not
+run against Temporal, Restate, vLLM or SGLang.
 
 ## 4. Operational evidence
 

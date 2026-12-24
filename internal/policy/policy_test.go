@@ -89,3 +89,60 @@ func TestCircuitBreakerAndSlidingWindowRateLimit(t *testing.T) {
 		t.Fatalf("expected rate limit trip, got res=%+v err=%v", res, err)
 	}
 }
+
+// B5-1/B5-2: the window follows the caller's clock and compares times, not
+// text. As RFC 3339 text without trailing zeros, "...:00Z" sorts after
+// "...:00.5Z", so a call made half a second after another could fall on the
+// wrong side of the window.
+func TestRateWindowComparesTimes(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+	ctx := context.Background()
+	pol := &config.PolicyConfig{MaxRunsPerWindow: 1, Window: "10s"}
+	base := time.Date(2030, 1, 1, 12, 0, 0, 0, time.UTC)
+	admitted := func(scope string, at time.Time) bool {
+		t.Helper()
+		_, err := policy.EvaluateAt(ctx, at, st, scope, pol, nil, false)
+		if err != nil && !errors.Is(err, policy.ErrCircuitBreakerOpen) {
+			t.Fatal(err)
+		}
+		return err == nil
+	}
+	for i, c := range []struct {
+		first, second time.Duration
+		ok            bool
+	}{
+		{0, 10*time.Second + 500*time.Millisecond, true}, // 10.5 s later: outside
+		{0, 10 * time.Second, false},                     // exactly on the edge: inside
+		{500 * time.Millisecond, 10 * time.Second, false},
+		{100 * time.Millisecond, 10*time.Second + 100*time.Millisecond + 1, true},
+		{120 * time.Millisecond, 10*time.Second + 100*time.Millisecond, false},
+	} {
+		scope := "edge" + string(rune('a'+i))
+		if !admitted(scope, base.Add(c.first)) {
+			t.Fatalf("%+v: the first call was refused", c)
+		}
+		if got := admitted(scope, base.Add(c.second)); got != c.ok {
+			t.Errorf("%+v: admitted = %v", c, got)
+		}
+	}
+
+	// Times written by an older version still count.
+	old := func(at time.Time) {
+		if err := st.UpdateKV(ctx, "rate_limits", "old", func([]byte, bool) ([]byte, error) {
+			return []byte(`["` + at.Format(time.RFC3339Nano) + `"]`), nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	old(base)
+	if admitted("old", base.Add(9*time.Second)) {
+		t.Error("an old stamp inside the window was ignored")
+	}
+	if !admitted("old", base.Add(10*time.Second+time.Millisecond)) {
+		t.Error("an old stamp outside the window still counts")
+	}
+}

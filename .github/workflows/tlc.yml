@@ -1,6 +1,7 @@
 name: tlc
 
-# TLC model checking of spec/SeigoKernel.tla and spec/SeigoMultiAgent.tla,
+# TLC model checking of spec/SeigoKernel.tla, spec/SeigoMultiAgent.tla and
+# spec/APPALedger.tla,
 # TLC validation of runtime traces exported from the real kernel's DSTs, and
 # negative controls that must fail. See scripts/check_tlc.sh.
 

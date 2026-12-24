@@ -53,9 +53,9 @@ func retentionForRun(target config.TargetConfig, inputs map[string]string) time.
 // evaluateTargetPolicy evaluates target policy and enforces the RFC-002 rule that
 // pivot effects always require approval (auto_approve_if can never waive it).
 // The optional risk classifier is asked last and can only make it stricter.
-func (s *Server) evaluateTargetPolicy(ctx context.Context, scope string, target config.TargetConfig, effect config.EffectClass, operation string, params map[string]any) (policy.Result, error) {
+func (s *Server) evaluateTargetPolicy(ctx context.Context, run store.RunRecord, scope string, target config.TargetConfig, effect config.EffectClass, operation string, params map[string]any) (policy.Result, error) {
 	force := config.RulesFor(effect).ForceApproval
-	res, err := policy.Evaluate(ctx, s.store, scope, target.Policy, params, target.RequireApproval || force)
+	res, err := policy.EvaluateAt(ctx, s.now(), s.store, scope, target.Policy, params, target.RequireApproval || force)
 	if err == nil && force && res.Decision == policy.DecisionAllow {
 		res.Decision = policy.DecisionRequireApproval
 		res.Reason = fmt.Sprintf("effect class %s always requires approval", effect)
@@ -64,7 +64,7 @@ func (s *Server) evaluateTargetPolicy(ctx context.Context, scope string, target 
 		return res, err
 	}
 	transport, name, _ := strings.Cut(strings.TrimSuffix(scope, ":*"), ":")
-	return guard.TightenRisk(ctx, s.cfg, guard.RiskRequest{Transport: strings.TrimSuffix(transport, "-http"), Target: name,
+	return guard.DecideRisk(ctx, s.cfg, s.store, s.identity, run, s.now(), guard.RiskRequest{Transport: strings.TrimSuffix(transport, "-http"), Target: name,
 		Operation: operation, Effect: string(effect), Arguments: params}, res)
 }
 
@@ -125,6 +125,18 @@ func (s *Server) buildGuardRequest(r *http.Request, principal authPrincipal, act
 			return guard.Request{}, fmt.Errorf("%w: X-Seigo-Parent-Run-Id: the run belongs to another tenant", guard.ErrInvalidGuardInput)
 		}
 	}
+	resourceKey, err := s.callerResourceKey(principal, r.Header.Get("X-Seigo-Resource-Key"))
+	if err != nil {
+		return guard.Request{}, fmt.Errorf("%w: X-Seigo-Resource-Key: %v", guard.ErrInvalidGuardInput, err)
+	}
+	// A lease is spent by its own tenant. One that cannot be read is refused
+	// where it is charged.
+	rawLease := strings.TrimSpace(r.Header.Get("X-Seigo-Lease"))
+	if rawLease != "" {
+		if l, err := guard.ParseLease(rawLease); err == nil && !s.canAccessScopedID(principal, l.ID) {
+			return guard.Request{}, fmt.Errorf("%w: the lease belongs to another tenant", guard.ErrLeaseDenied)
+		}
+	}
 	req := guard.Request{
 		AgentID:         agentID,
 		ParentRunID:     parentRunID,
@@ -132,8 +144,9 @@ func (s *Server) buildGuardRequest(r *http.Request, principal authPrincipal, act
 		SessionID:       sessionID,
 		BranchID:        strings.TrimSpace(r.Header.Get("X-Seigo-Branch-Id")),
 		ApprovalID:      strings.TrimSpace(r.Header.Get("X-Seigo-Approval-Id")),
-		RawLease:        strings.TrimSpace(r.Header.Get("X-Seigo-Lease")),
-		ResourceKey:     strings.TrimSpace(r.Header.Get("X-Seigo-Resource-Key")),
+		RawLease:        rawLease,
+		ResourceKey:     resourceKey,
+		Tenant:          s.boundTenant(principal),
 		ActionName:      actionName,
 		DefaultResource: defaultResource,
 		OwnerID:         s.ownerID,
@@ -277,8 +290,12 @@ func (s *Server) handleTxCommit(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"committed_tx": r.PathValue("id")})
 }
 
+// handleLeaseIssue issues a lease of the operator's tenant. The tenant is part
+// of the signed lease ID. A lease attenuated from another belongs to its
+// parent's tenant.
 func (s *Server) handleLeaseIssue(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.requireRole(w, r, RoleOperator); !ok {
+	principal, ok := s.requireRole(w, r, RoleOperator)
+	if !ok {
 		return
 	}
 	body, err := readBodyStrict(w, r, 64*1024)
@@ -314,6 +331,16 @@ func (s *Server) handleLeaseIssue(w http.ResponseWriter, r *http.Request) {
 		ExpiresAt:      s.now().Add(ttl).Format(time.RFC3339Nano),
 	}
 	var issued *lease.Lease
+	tenant := s.boundTenant(principal)
+	if req.ParentLease != nil {
+		parentTenant, _, ok := splitScopedID(req.ParentLease.ID)
+		if !ok || !s.canAccessScopedID(principal, req.ParentLease.ID) {
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "tenant_scope_denied", "detail": "the parent lease belongs to another tenant"})
+			return
+		}
+		tenant = parentTenant
+	}
+	spec.ID = scopeTenantID(tenant, lease.NewID())
 	if req.ParentLease != nil {
 		issued, err = s.leases.Attenuate(req.ParentLease, spec)
 	} else {
@@ -327,15 +354,19 @@ func (s *Server) handleLeaseIssue(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleLeaseRevoke(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.requireRole(w, r, RoleOperator); !ok {
+	principal, ok := s.requireRole(w, r, RoleOperator)
+	if !ok {
 		return
 	}
-	id := r.PathValue("id")
+	id, ok := s.scopedID(w, principal, r.PathValue("id"))
+	if !ok {
+		return
+	}
 	if err := s.leases.Revoke(id); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"revoked": id})
+	writeJSON(w, http.StatusOK, map[string]any{"revoked": s.unscopeForCaller(principal, id)})
 }
 
 func (s *Server) handleEpochStart(w http.ResponseWriter, r *http.Request) {
@@ -545,12 +576,17 @@ func (s *Server) handleEpochRollback(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleConcurrencyStatus(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.requireRole(w, r, RoleOperator); !ok {
+	principal, ok := s.requireRole(w, r, RoleOperator)
+	if !ok {
 		return
 	}
-	key := r.PathValue("key")
+	key, err := s.callerResourceKey(principal, r.PathValue("key"))
+	if err != nil {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "tenant_scope_denied", "detail": err.Error()})
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"resource_key": key,
-		"version":      s.concurrency.Version(key),
+		"version":      s.concurrency.Version(guard.LockKey(s.boundTenant(principal), key)),
 	})
 }

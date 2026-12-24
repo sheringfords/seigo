@@ -9,11 +9,13 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -29,9 +31,13 @@ const verifierUsage = `usage:
 On the worker, which holds no key or credential of the Seigo server:
   seigo verifier keygen --key-file <file>
   seigo verifier serve --worker-id <id> --incarnation <n> --key-file <file> --authority-key <signing.pub>
-                       (--sandbox "<command prefix>" [--sandbox-group <gid>] | --allow-unsandboxed)
-                       [--listen 127.0.0.1:7800] [--tls-cert <pem> --tls-key <pem>] [--work-dir <dir>]
+                       (--sandbox-profile docker|podman --sandbox-image <image> |
+                        --sandbox-profile unshare [--sandbox-network none|loopback] |
+                        --sandbox "<command prefix>" [--sandbox-group <gid>] | --allow-unsandboxed)
+                       [--chain-file <file>] [--listen 127.0.0.1:7800] [--tls-cert <pem> --tls-key <pem>] [--work-dir <dir>]
                        [--postgres-dsn-env <name>] [--pg-bin-dir <dir>] [--max-file-mb 4096]
+  seigo verifier check-sandbox [--sandbox-profile <profile>] [--sandbox-image <image>] [--sandbox-network none|loopback]
+                       (try the profiles on this machine; exit 1 if none of them, or not the named one, works)
 
 On the Seigo server's host:
   seigo verifier enroll --worker-id <id> --public-key <base64> [--replaces <current incarnation>] [--state <dir>] [--dsn <dsn>]
@@ -52,6 +58,10 @@ func cmdVerifier(args []string) int {
 	tlsKey := fs.String("tls-key", "", "private key PEM of the certificate")
 	workDir := fs.String("work-dir", "", "where to create this worker's private directory (default: the system's temporary directory)")
 	sandbox := fs.String("sandbox", "", "words put before every candidate command, best one that starts a fresh container per command")
+	profile := fs.String("sandbox-profile", "", "docker or podman: a new locked-down container without network per candidate command; unshare: new Linux namespaces without network, which hide no files")
+	chainFile := fs.String("chain-file", "", "where this worker keeps the chain of its attestations, by which Seigo recognizes a copy of it (default: the key file's name with .chain)")
+	image := fs.String("sandbox-image", "", "local image with the tools of the candidates, for docker and podman; it is never pulled")
+	network := fs.String("sandbox-network", shadow.NetworkNone, "for unshare, none: no network at all; loopback: programs of one command can reach each other on 127.0.0.1, and nothing else")
 	group := fs.Int("sandbox-group", 0, "numeric group of the sandbox's user: it gets access to the files of a job. Leave it out if the sandbox runs as this user")
 	unsandboxed := fs.Bool("allow-unsandboxed", false, "run candidates as this worker's own user, who can read the worker's key")
 	dsnEnv := fs.String("postgres-dsn-env", "", "variable that holds the DSN of this worker's own throwaway PostgreSQL")
@@ -69,7 +79,14 @@ func cmdVerifier(args []string) int {
 		return code
 	}
 	switch {
+	case args[0] == "sandbox-init": // the unshare profile starts it, in new namespaces
+		if err := shadow.InitSandbox(args[1:]); err != nil {
+			return fail(125, fmt.Errorf("sandbox: %w", err))
+		}
+		return 0 // not reached: the process became the command
 	case fs.NArg() > 0:
+	case args[0] == "check-sandbox":
+		return checkSandbox(*profile, *image, *network, os.Stdout)
 	case args[0] == "keygen" && *keyFile != "":
 		key, err := newWorkerKey(*keyFile)
 		if err != nil {
@@ -80,8 +97,28 @@ func cmdVerifier(args []string) int {
 	case (args[0] == "enroll" && *pub != "" || args[0] == "revoke") && *id != "":
 		return enrollWorker(args[0], *id, *pub, *replaces, *stateFlag, *dsn)
 	case args[0] == "serve" && *id != "" && *keyFile != "" && *authority != "" && *incarnation > 0:
-		if (*sandbox == "") == !*unsandboxed {
-			return fail(2, errors.New("say how candidates run: --sandbox \"<command prefix>\", or --allow-unsandboxed"))
+		ways := 0
+		for _, chosen := range []bool{*sandbox != "", *profile != "", *unsandboxed} {
+			if chosen {
+				ways++
+			}
+		}
+		if ways != 1 {
+			return fail(2, errors.New("say how candidates run, in one way: --sandbox-profile, --sandbox \"<command prefix>\", or --allow-unsandboxed"))
+		}
+		var box *shadow.SandboxProfile
+		if *profile != "" {
+			var err error
+			if box, err = sandboxProfile(*profile, *image, *network); err != nil {
+				return fail(2, err)
+			}
+			if *dsnEnv != "" {
+				return fail(2, errors.New("a sandbox profile has no network, so candidates cannot reach a PostgreSQL copy: use --sandbox for --postgres-dsn-env"))
+			}
+		} else if *image != "" {
+			return fail(2, errors.New("--sandbox-image belongs to --sandbox-profile docker or podman"))
+		} else if *network != shadow.NetworkNone {
+			return fail(2, errors.New("--sandbox-network belongs to --sandbox-profile unshare"))
 		}
 		if *group < 0 || *group > 0 && *sandbox == "" {
 			return fail(2, errors.New("--sandbox-group is the numeric group of a --sandbox that runs as another user"))
@@ -109,7 +146,13 @@ func cmdVerifier(args []string) int {
 			return fail(1, errors.New("--authority-key is not an Ed25519 public key"))
 		}
 		w := &shadow.Worker{ID: *id, Incarnation: *incarnation, Key: key, Authority: trusted,
-			Sandbox: strings.Fields(*sandbox), Group: *group, Log: os.Stderr, MaxFile: *maxMB << 20}
+			Sandbox: strings.Fields(*sandbox), Profile: box, Group: *group, Log: os.Stderr, MaxFile: *maxMB << 20}
+		if *chainFile == "" {
+			*chainFile = *keyFile + ".chain"
+		}
+		if err := w.OpenChain(*chainFile); err != nil {
+			return fail(1, fmt.Errorf("the chain of attestations: %w (see --chain-file)", err))
+		}
 		if *dsnEnv != "" {
 			w.Postgres = &config.ShadowDatabase{Driver: "postgres", DSNEnv: *dsnEnv, PGBinDir: *pgBin}
 		}
@@ -119,6 +162,14 @@ func cmdVerifier(args []string) int {
 		remove, err := w.Prepare(*workDir)
 		if err != nil {
 			return fail(1, err)
+		}
+		if box != nil {
+			if err := box.Check(context.Background(), w.Dir); err != nil {
+				return fail(1, errors.Join(err, remove()))
+			}
+			if box.FilesExposed() {
+				fmt.Fprint(os.Stderr, unshareWarning)
+			}
 		}
 		code := serveWorker(w, *listen, *tlsCert, *tlsKey)
 		if err := remove(); err != nil {
@@ -130,6 +181,64 @@ func cmdVerifier(args []string) int {
 	return 2
 }
 
+// sandboxProfile makes the profile that the flags describe, for this process.
+func sandboxProfile(name, image, network string) (*shadow.SandboxProfile, error) {
+	box, err := shadow.NewSandboxProfile(name, image, runtime.GOOS, os.Geteuid(), os.Getegid())
+	if err != nil {
+		return nil, err
+	}
+	if name != shadow.SandboxUnshare {
+		if network != shadow.NetworkNone {
+			err = box.UseNamespaceHelper(network)
+		}
+		return box, err
+	}
+	self, err := os.Executable()
+	if err != nil {
+		return nil, err
+	}
+	return box, box.UseNamespaceHelper(network, self, "verifier", "sandbox-init")
+}
+
+// checkSandbox tries the profile that is named, or all of them, and says what
+// this machine can do.
+func checkSandbox(name, image, network string, out io.Writer) int {
+	names := []string{name}
+	if name == "" {
+		names = []string{shadow.SandboxDocker, shadow.SandboxPodman, shadow.SandboxUnshare}
+	}
+	dir, err := os.MkdirTemp("", "seigo-sandbox-*")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
+	defer os.RemoveAll(dir)
+	code := 1
+	for _, n := range names {
+		img, net := image, network
+		if name == "" && n == shadow.SandboxUnshare {
+			img = ""
+		} else if name == "" {
+			net = shadow.NetworkNone
+		}
+		box, err := sandboxProfile(n, img, net)
+		if err == nil {
+			err = box.Check(context.Background(), dir)
+		}
+		if err != nil {
+			fmt.Fprintf(out, "%-8s not available: %v\n", n, err)
+			continue
+		}
+		code = 0
+		note := "own network without a way out, hides this machine's files"
+		if box.FilesExposed() {
+			note = "own network without a way out (" + net + "), but candidates can read what this user can"
+		}
+		fmt.Fprintf(out, "%-8s works: %s\n", n, note)
+	}
+	return code
+}
+
 const unsandboxedWarning = `
 !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
 WARNING: --allow-unsandboxed is ON. Candidate code runs as this worker's own
@@ -137,6 +246,14 @@ user. It can read the worker's key and could then sign that it passed, and it
 can leave a process behind that watches later jobs. Use --sandbox with a fresh
 container per command for code that you would not trust with that.
 !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
+`
+
+const unshareWarning = `
+WARNING: --sandbox-profile unshare gives candidates no network and ends their
+processes, but hides no files: they run as this worker's own user and can read
+its key, and could then sign that they passed. Use docker or podman for code
+that you would not trust with that.
+
 `
 
 // checkWorkerHost refuses to run where a Seigo server's secrets are.
@@ -180,7 +297,7 @@ func readWorkerKey(file string) (ed25519.PrivateKey, error) {
 	}
 	seed, err := base64.StdEncoding.DecodeString(strings.TrimSpace(string(raw)))
 	if err != nil || len(seed) != ed25519.SeedSize {
-		return nil, fmt.Errorf("%s is not a key made by seigo verifier keygen", file)
+		return nil, fmt.Errorf("%s is not a key made by seigo verifier keygen or seigo evidence keygen", file)
 	}
 	return ed25519.NewKeyFromSeed(seed), nil
 }

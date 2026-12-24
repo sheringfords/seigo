@@ -12,9 +12,11 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"time"
 
+	"github.com/sheringfords/seigo/internal/evidence"
 	"github.com/sheringfords/seigo/internal/gitfence"
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/protocol"
@@ -31,6 +33,7 @@ var (
 	ErrConflict    = errors.New("shadow: another agent holds an overlapping write scope")
 	ErrRejected    = errors.New("shadow: verification failed")
 	ErrWitness     = errors.New("shadow: the witness is missing, invalid or no longer matches; verify again")
+	ErrEvidence    = errors.New("shadow: an external test engine has not passed this candidate")
 	ErrNotApplied  = errors.New("shadow: promotion refused; production is unchanged")
 	// ErrLocalVerify and ErrVerifyRole guard the unsandboxed verify command.
 	ErrLocalVerify = errors.New("shadow: running the verification command on this server is disabled (start it with --allow-local-shadow-verify; the command is not sandboxed)")
@@ -185,14 +188,16 @@ type Receipt struct {
 	Steward       string `json:"steward"`
 	WitnessDigest string `json:"witness_digest"`
 	// Complete is false when the target definitively refused an API call.
-	Complete             bool         `json:"complete"`
-	Code                 *CodeResult  `json:"code,omitempty"`
-	Database             *DBResult    `json:"database,omitempty"`
-	API                  []CallResult `json:"api,omitempty"`
-	PromotedAt           string       `json:"promoted_at"`
-	AuthorityIncarnation uint64       `json:"authority_incarnation"`
-	KeyID                string       `json:"key_id"`
-	Signature            string       `json:"signature"`
+	Complete bool         `json:"complete"`
+	Code     *CodeResult  `json:"code,omitempty"`
+	Database *DBResult    `json:"database,omitempty"`
+	API      []CallResult `json:"api,omitempty"`
+	// Evidence maps each external engine to the digest of its bundle.
+	Evidence             map[string]string `json:"evidence,omitempty"`
+	PromotedAt           string            `json:"promoted_at"`
+	AuthorityIncarnation uint64            `json:"authority_incarnation"`
+	KeyID                string            `json:"key_id"`
+	Signature            string            `json:"signature"`
 }
 
 type CodeResult struct {
@@ -255,7 +260,10 @@ type Session struct {
 	// Replay is the last replay that was run on its own.
 	Replay  *ReplayReport `json:"last_replay,omitempty"`
 	Witness *Witness      `json:"witness,omitempty"`
-	Receipt *Receipt      `json:"receipt,omitempty"`
+	// Evidence holds the last bundle of each external engine. One that is
+	// about an earlier witness counts for nothing.
+	Evidence map[string]evidence.Bundle `json:"evidence,omitempty"`
+	Receipt  *Receipt                   `json:"receipt,omitempty"`
 	// Steward and Results belong to a running or finished promotion.
 	Steward string `json:"steward,omitempty"`
 	// Dispatching is set before the first real API call: from then on
@@ -395,6 +403,11 @@ func (s *Session) CheckReceipt(pub ed25519.PublicKey) error {
 		return errors.New("shadow: the session lists other API results than the receipt")
 	case s.State != state, s.Steward != r.Steward, s.Commit != commit, s.Surfaces != w.Surfaces, !same(s.Destinations, w.Destinations):
 		return errors.New("shadow: the session differs from its receipt or witness")
+	}
+	for name, want := range r.Evidence {
+		if got, err := s.Evidence[name].Digest(); err != nil || got != want {
+			return fmt.Errorf("shadow: the session holds other evidence %q than was promoted", name)
+		}
 	}
 	if rep := s.replayReport(); rep != nil && (rep.digest() != w.ReplayDigest || rep.Digest != w.ReplayDigest) || rep == nil && w.ReplayDigest != "" {
 		return errors.New("shadow: the session shows another replay than was verified")

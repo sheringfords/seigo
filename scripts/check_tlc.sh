@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
 # Model-check the TLA+ specs with TLC and validate runtime traces against them.
 #
-#   1. TLC over spec/SeigoKernel.tla and spec/SeigoMultiAgent.tla (their .cfg).
+#   1. TLC over spec/SeigoKernel.tla, spec/SeigoMultiAgent.tla and
+#      spec/APPALedger.tla (their .cfg).
 #   2. Real-kernel traces: internal/conformance exports run-state traces of the
 #      RFC-005 DST and multi-agent action traces of the multi-agent DST as TLA+
 #      modules (KernelTrace_*, MultiAgentTrace_*); TLC checks each one.
 #   3. Negative controls, each of which MUST fail: a SeigoMultiAgent mutant
 #      without the resource-frontier gate, a SeigoKernel mutant without
-#      Idempotency-Key dedupe, a kernel trace with an illegal transition and a
+#      Idempotency-Key dedupe or without the global run binding, an APPALedger
+#      mutant that forks without a check or refunds on close, a kernel trace with an illegal transition and a
 #      multi-agent trace that dispatches an abandoned intent.
 #
 # Needs Java 11+ and Go. TLA2TOOLS may point at a tla2tools.jar; otherwise the
@@ -72,6 +74,7 @@ cp "$ROOT"/spec/*.tla "$ROOT"/spec/*.cfg "$SPEC"/
 echo "== 1. Specifications"
 expect_ok SeigoKernel "$SPEC" SeigoKernel.tla SeigoKernel.cfg
 expect_ok SeigoMultiAgent "$SPEC" SeigoMultiAgent.tla SeigoMultiAgent.cfg
+expect_ok APPALedger "$SPEC" APPALedger.tla APPALedger.cfg
 
 echo "== 2. Runtime traces (real kernel, DST)"
 TRACES="$WORK/traces"
@@ -99,6 +102,15 @@ sed 's/^Apply(r) == IF r \\in DedupeRuns \/\\ applied\[r\] > 0 THEN applied\[r\]
   "$SPEC/SeigoKernel.tla" >"$MUT/SeigoKernel.tla"
 cmp -s "$SPEC/SeigoKernel.tla" "$MUT/SeigoKernel.tla" && { echo "dedupe mutant did not apply" >&2; exit 1; }
 expect_violation mutant-no-dedupe "$MUT" SeigoKernel.tla SeigoKernel.cfg "Invariant [A-Za-z]+ is violated"
+grep -v '/\\ \\A other \\in Steps : stepRun\[other\] # r' "$SPEC/SeigoKernel.tla" >"$MUT/SeigoKernel.tla"
+cmp -s "$SPEC/SeigoKernel.tla" "$MUT/SeigoKernel.tla" && { echo "binding mutant did not apply" >&2; exit 1; }
+expect_violation mutant-run-backs-two-steps "$MUT" SeigoKernel.tla SeigoKernel.cfg "Invariant StepRunInjective is violated"
+grep -v '/\\ c <= granted - spent' "$SPEC/APPALedger.tla" >"$MUT/APPALedger.tla"
+cmp -s "$SPEC/APPALedger.tla" "$MUT/APPALedger.tla" && { echo "budget mutant did not apply" >&2; exit 1; }
+expect_violation mutant-uncharged-fork "$MUT" APPALedger.tla APPALedger.cfg "Invariant [A-Za-z]+ is violated"
+sed "s/UNCHANGED spent .*no refund/spent' = spent - cost[s]/" "$SPEC/APPALedger.tla" >"$MUT/APPALedger.tla"
+cmp -s "$SPEC/APPALedger.tla" "$MUT/APPALedger.tla" && { echo "refund mutant did not apply" >&2; exit 1; }
+expect_violation mutant-refund-on-close "$MUT" APPALedger.tla APPALedger.cfg "(Invariant|Action property) .*violated"
 expect_violation trace-illegal-transition "$TRACES" NegKernelTrace.tla NegKernelTrace.cfg "Assumption .* is false|assumption .* is false|Assumption .* is violated"
 expect_violation trace-abandoned-dispatch "$TRACES" NegMultiAgentTrace.tla NegMultiAgentTrace.cfg "Deadlock reached"
 

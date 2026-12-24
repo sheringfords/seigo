@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/sheringfords/seigo/internal/admission"
 	"github.com/sheringfords/seigo/internal/airlock"
 	"github.com/sheringfords/seigo/internal/alert"
 	"github.com/sheringfords/seigo/internal/broker"
@@ -73,12 +74,14 @@ type Options struct {
 	NewRunID func() string
 	// TrustedProxy allows X-Forwarded-Proto/X-Forwarded-Host when deriving canonical DPoP origin.
 	TrustedProxy bool
-	// AllowShellActions lets HTTP control-plane routes (approve, probe) execute
-	// configured CLI shell actions and their command probes on the server
-	// host. Off by default. Shell actions are NOT sandboxed: the command runs
+	// AllowShellActions lets HTTP control-plane routes (approve, probe, saga
+	// repair and compensation) execute configured CLI shell actions and their
+	// command probes on the server host. Off by default. Shell actions are NOT sandboxed: the command runs
 	// as the server's OS user and can read any file that user can read,
 	// including file-provider secrets. It gives no credential isolation.
 	AllowShellActions bool
+	// APPABudgetBits overrides appa_budget_bits of the configuration.
+	APPABudgetBits *int64
 	// AllowLocalShadowVerify lets authenticated operators run the verify
 	// command of a shadow app on this host. Off by default. The command is NOT
 	// sandboxed and usually runs code that an agent wrote.
@@ -249,6 +252,14 @@ func New(opts Options) *Server {
 		mux:         http.NewServeMux(),
 	}
 	s.ifcScopes = ifc.NewScopeManager(opts.Store, s.ifcTracker, nowFn)
+	allowance := int64(ifc.DefaultBudgetBits)
+	if s.cfg != nil && s.cfg.APPABudgetBits != nil {
+		allowance = *s.cfg.APPABudgetBits
+	}
+	if opts.APPABudgetBits != nil {
+		allowance = *opts.APPABudgetBits
+	}
+	s.ifcScopes.UseLedger(opts.Identity, allowance)
 	s.ifcEnvelopeKeys = append([]ed25519.PublicKey(nil), opts.IFCEnvelopeKeys...)
 	if opts.Identity != nil {
 		s.ifcEnvelopeKeys = append(s.ifcEnvelopeKeys, opts.Identity.PublicKey)
@@ -261,6 +272,7 @@ func New(opts Options) *Server {
 	if s.warnings = opts.Warnings; s.warnings == nil {
 		s.warnings = os.Stderr
 	}
+	s.warnings = &lockedWriter{w: s.warnings}
 	s.shadowCaptures = &captureQueue{warnings: s.warnings}
 	s.allowShell = opts.AllowShellActions
 	if s.allowShell {
@@ -277,10 +289,11 @@ func New(opts Options) *Server {
 // ShellActionsWarning is printed at startup when shell actions are enabled.
 const ShellActionsWarning = `
 !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
-WARNING: --allow-shell-actions is ON. HTTP approve/probe routes will execute
-configured shell commands on this host. Shell actions are NOT SANDBOXED: they
-run as the server's OS user, can read any file that user can (including
-file-provider secrets), and provide NO credential isolation.
+WARNING: --allow-shell-actions is ON. HTTP approve, probe, repair and
+compensate routes will execute configured shell commands on this host. Shell
+actions are NOT SANDBOXED: they run as the server's OS user, can read any file
+that user can (including file-provider secrets), and provide
+NO credential isolation.
 !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
 `
 
@@ -338,6 +351,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /v1/ifc/taint", s.handleIFCRecordTaint)
 	s.mux.HandleFunc("POST /v1/ifc/scopes", s.handleIFCForkScope)
 	s.mux.HandleFunc("GET /v1/ifc/scopes/{id}", s.handleIFCGetScope)
+	s.mux.HandleFunc("GET /v1/ifc/budget", s.handleIFCGetBudget)
+	s.mux.HandleFunc("POST /v1/ifc/budget-grants", s.handleIFCBudgetGrant)
 	s.mux.HandleFunc("POST /v1/ifc/scopes/{id}/taint", s.handleIFCScopeTaint)
 	s.mux.HandleFunc("POST /v1/ifc/scopes/{id}/exit", s.handleIFCScopeExit)
 	if s.memory != nil {
@@ -360,6 +375,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /v1/tx/{id}/commit-step", s.handleTxCommitStep)
 	s.mux.HandleFunc("POST /v1/tx/{id}/commit", s.handleTxCommit)
 	s.mux.HandleFunc("POST /v1/tx/{id}/compensate", s.handleTxCompensate)
+	s.mux.HandleFunc("POST /v1/tx/{id}/repair", s.handleTxRepair)
+	s.mux.HandleFunc("POST /v1/tx/{id}/steps/{step}/resolve", s.handleTxResolveStep)
 	s.mux.HandleFunc("POST /v1/quarantine", s.handleQuarantine)
 	s.mux.HandleFunc("GET /v1/quarantine", s.handleQuarantineStatus)
 	s.mux.HandleFunc("POST /v1/leases", s.handleLeaseIssue)
@@ -677,7 +694,7 @@ func (s *Server) handleReconcileRun(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error()})
 		return
 	}
-	s.settleIntent(r.Context(), *run)
+	s.runEpochs().Settle(r.Context(), *run)
 	writeJSON(w, http.StatusOK, map[string]any{"run": redactRunRecord(*run)})
 }
 
@@ -727,7 +744,7 @@ func (s *Server) handleProbeRun(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, status, payload)
 		return
 	}
-	s.settleIntent(r.Context(), res.Run)
+	s.runEpochs().Settle(r.Context(), res.Run)
 	writeJSON(w, http.StatusOK, map[string]any{"run": redactRunRecord(res.Run), "probe": redactProbeResult(res.Probe)})
 }
 
@@ -1184,7 +1201,7 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 	// H-1: Key rate limits and circuit breaker by target scope (never variable path/query).
 	policyScope := "http:" + targetName + ":*"
 	if s.cfg.CircuitBreaker != nil {
-		if polRes, err := policy.Evaluate(r.Context(), s.store, policyScope, s.cfg.CircuitBreaker, params, false); err != nil {
+		if polRes, err := policy.EvaluateAt(r.Context(), s.now(), s.store, policyScope, s.cfg.CircuitBreaker, params, false); err != nil {
 			if fErr := s.failPolicyRun(r.Context(), run, err.Error()); fErr != nil {
 				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": fmt.Sprintf("persist circuit failure: %v", fErr)})
 				return
@@ -1195,7 +1212,7 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	polRes, err := s.evaluateTargetPolicy(r.Context(), policyScope, target, effect, restOperation(r.Method, cleanPath, canonQuery), params)
+	polRes, err := s.evaluateTargetPolicy(r.Context(), run, policyScope, target, effect, restOperation(r.Method, cleanPath, canonQuery), params)
 	if err != nil {
 		if fErr := s.failPolicyRun(r.Context(), run, err.Error()); fErr != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": fmt.Sprintf("persist policy failure: %v", fErr)})
@@ -1430,7 +1447,7 @@ func (s *Server) handleExistingRESTRun(
 					writeJSON(w, http.StatusInternalServerError, map[string]any{"error": fmt.Sprintf("persist auto-reconcile: %v", err)})
 					return
 				}
-				s.settleIntent(r.Context(), reconciled)
+				s.runEpochs().Settle(r.Context(), reconciled)
 				w.Header().Set("X-Seigo-State", engine.StateReconciled)
 				writeJSON(w, http.StatusOK, map[string]any{
 					"auto_reconciled": true, "deduplicated": true, "run_id": existing.ID,
@@ -1514,12 +1531,12 @@ func (s *Server) handleExistingRESTRun(
 			}
 		}
 		if s.cfg.CircuitBreaker != nil {
-			if polRes, err := policy.Evaluate(r.Context(), s.store, policyScope, s.cfg.CircuitBreaker, retryParams, false); err != nil {
+			if polRes, err := policy.EvaluateAt(r.Context(), s.now(), s.store, policyScope, s.cfg.CircuitBreaker, retryParams, false); err != nil {
 				writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "circuit_breaker_open", "detail": polRes.Reason, "run_id": existing.ID})
 				return
 			}
 		}
-		polRes, polErr := s.evaluateTargetPolicy(r.Context(), policyScope, target, retryEffect, retryOperation(existing.Inputs), retryParams)
+		polRes, polErr := s.evaluateTargetPolicy(r.Context(), existing, policyScope, target, retryEffect, retryOperation(existing.Inputs), retryParams)
 		if polErr != nil {
 			if errors.Is(polErr, policy.ErrCircuitBreakerOpen) {
 				writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "circuit_breaker_open", "detail": polRes.Reason, "run_id": existing.ID})
@@ -1989,8 +2006,8 @@ func (s *Server) completeDispatched(ctx context.Context, run store.RunRecord) er
 		if err := s.store.CompleteDispatchedRun(ctx, run.DispatchOwner, run.DispatchGeneration, run); err != nil {
 			return err
 		}
-		if intentResolved(run.State) {
-			s.settleIntent(ctx, run)
+		if admission.IntentResolved(run.State) {
+			s.runEpochs().Settle(ctx, run)
 			s.dropIFCEvidence(ctx, run)
 		}
 		return nil
@@ -2221,10 +2238,10 @@ func (s *Server) handleHTTPMCPProxy(w http.ResponseWriter, r *http.Request) {
 			// tool. The list is withheld unless the observation is durable:
 			// a client never acts on a list Seigo could not record.
 			s.forwardRawPOST(w, r, target.BaseURL, target, rawBody, "", func(contentType string, body []byte) error {
-				oerr := s.recordToolsList(r.Context(), targetName, rawBody, contentType, body)
+				oerr := admission.RecordToolsList(r.Context(), s.store, targetName, rawBody, contentType, body)
 				if oerr != nil {
 					status := http.StatusInternalServerError
-					if errors.Is(oerr, errToolsListUnobservable) {
+					if errors.Is(oerr, admission.ErrToolsListUnobservable) {
 						status = http.StatusBadGateway
 					}
 					writeJSON(w, status, map[string]any{"jsonrpc": "2.0", "id": rpcReq.ID, "error": map[string]any{"code": -32603, "message": "tools/list withheld: " + oerr.Error()}})
@@ -2426,7 +2443,7 @@ func (s *Server) handleHTTPMCPProxy(w http.ResponseWriter, r *http.Request) {
 	// H-1: Enforce global circuit breaker AND target policy keyed by target scope.
 	policyScope := "mcp-http:" + targetName + ":*"
 	if s.cfg.CircuitBreaker != nil {
-		if polRes, err := policy.Evaluate(r.Context(), s.store, policyScope, s.cfg.CircuitBreaker, argParams, false); err != nil {
+		if polRes, err := policy.EvaluateAt(r.Context(), s.now(), s.store, policyScope, s.cfg.CircuitBreaker, argParams, false); err != nil {
 			if fErr := s.failPolicyRun(r.Context(), run, err.Error()); fErr != nil {
 				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": fmt.Sprintf("persist circuit failure: %v", fErr)})
 				return
@@ -2437,7 +2454,7 @@ func (s *Server) handleHTTPMCPProxy(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	polRes, err := s.evaluateTargetPolicy(r.Context(), policyScope, target, effect, params.Name, argParams)
+	polRes, err := s.evaluateTargetPolicy(r.Context(), run, policyScope, target, effect, params.Name, argParams)
 	if err != nil {
 		if fErr := s.failPolicyRun(r.Context(), run, err.Error()); fErr != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": fmt.Sprintf("persist policy failure: %v", fErr)})
@@ -2996,7 +3013,15 @@ func (s *Server) handleTxCompensate(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{"tx_id": txID, "final_state": saga.State})
 		return
 	}
-	rep, compErr := s.txCoord.FailStepAndCompensate(r.Context(), txID, req.FailedStepID, req.Reason, tx.EngineCompensatorWithOptions(s.engine, txID, req.AllowUnverified), tx.WithIdempotentCompensate())
+	pending, err := tx.PendingInverses(saga)
+	if err != nil {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error()})
+		return
+	}
+	if s.refuseShellInverses(w, pending, "compensate", map[string]any{"tx_id": txID}) {
+		return
+	}
+	rep, compErr := s.txCoord.FailStepAndCompensate(r.Context(), txID, req.FailedStepID, req.Reason, s.inverses(txID, req.AllowUnverified), tx.WithIdempotentCompensate())
 	current, getErr := s.txCoord.Get(txID)
 	if getErr != nil {
 		writeJSON(w, 500, map[string]any{"error": "cannot read compensation state"})

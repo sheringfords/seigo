@@ -56,6 +56,13 @@ func (m *Manager) Promote(ctx context.Context, c Caller, id string) (*Session, e
 	if err := m.checkCreator(s); err != nil {
 		return nil, err
 	}
+	if s.State == StateVerified && s.Witness != nil {
+		// Asked here too, because a refusal below costs the witness, and the
+		// engines would have to start over.
+		if err := m.checkEvidence(app, s); err != nil {
+			return nil, err
+		}
+	}
 	s, nonce, err := m.claim(ctx, id, "promote", StatePromoting, promoteTimeout, StateVerified, StatePromoting)
 	if err != nil {
 		return nil, err
@@ -311,6 +318,9 @@ func (p *promotion) checkCurrent(ctx context.Context) error {
 	} else if now != w.RulesDigest {
 		return fmt.Errorf("%w: the app's disengagement rules or fixtures changed since verification", ErrWitness)
 	}
+	if err := p.m.checkEvidence(p.app, p.s); err != nil {
+		return err
+	}
 	for _, in := range p.s.Intents {
 		if err := p.m.checkIntent(p.app, in); err != nil {
 			return fmt.Errorf("API call %d: %w", in.Seq, err)
@@ -319,6 +329,9 @@ func (p *promotion) checkCurrent(ctx context.Context) error {
 	if w.Worker != nil { // revoked or enrolled again: its word no longer counts
 		if err := p.m.checkWorker(w.Worker.ID, w.Worker.Incarnation, w.Worker.Thumbprint); err != nil {
 			return fmt.Errorf("%w: %w", ErrWitness, err)
+		}
+		if err := p.m.checkFork(ctx, w.Worker.ID, w.Worker.Incarnation); err != nil {
+			return fmt.Errorf("%w: worker %s: %w", ErrWitness, w.Worker.ID, err)
 		}
 	}
 	if p.s.Surfaces.Code {
@@ -488,6 +501,15 @@ func (p *promotion) finish(ctx context.Context, complete bool) error {
 		r.Database = &DBResult{ChangesDigest: w.ChangesDigest, SchemaAfter: w.SchemaAfter}
 		for _, ch := range s.Changes {
 			r.Database.Changes = append(r.Database.Changes, ch.Name)
+		}
+	}
+	for _, e := range p.app.Evidence {
+		b, ok := s.Evidence[e.Name]
+		if d, err := b.Digest(); ok && err == nil && b.Subject == r.WitnessDigest {
+			if r.Evidence == nil {
+				r.Evidence = map[string]string{}
+			}
+			r.Evidence[e.Name] = d
 		}
 	}
 	r.Signature = sign(m.Identity, r.digest())

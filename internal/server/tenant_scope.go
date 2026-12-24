@@ -4,18 +4,22 @@ import (
 	"context"
 	"errors"
 	"net/http"
-	"net/url"
 	"strings"
 
 	"github.com/sheringfords/seigo/internal/airlock"
+	"github.com/sheringfords/seigo/internal/guard"
 	"github.com/sheringfords/seigo/internal/store"
+	"github.com/sheringfords/seigo/internal/tenancy"
 	"github.com/sheringfords/seigo/internal/tx"
 )
 
-// Tenant scoping of checkpoint sessions and sagas.
+// Tenant scoping of checkpoint sessions, sagas, capability leases, resource
+// locks and gitfence scopes.
 //
 // Checkpoint sessions (epochs), their abandonment ledgers, sagas, the airlock
-// transaction fences and the memory fences are keyed by a caller-chosen ID.
+// transaction fences, the memory fences, the resource locks behind
+// X-Seigo-Resource-Key and the gitfence registry are keyed by a caller-chosen
+// ID, and a lease is revoked by its ID.
 // With one global namespace, an operator of tenant A who names tenant B's
 // session rolls B back. Every ID a caller supplies is therefore resolved
 // against the caller's authenticated tenant before it reaches any of those
@@ -28,7 +32,7 @@ import (
 // caller's own tenant, or from a global operator, which is how a global
 // operator names another tenant's session or saga.
 
-const tenantScopePrefix = "tenant/"
+const tenantScopePrefix = tenancy.Prefix
 
 // errWildcardScope: only a global operator may quarantine every agent.
 var errWildcardScope = errors.New(`quarantining "*" (every agent) requires an authenticated operator listed in global_operators`)
@@ -37,26 +41,11 @@ var errWildcardScope = errors.New(`quarantining "*" (every agent) requires an au
 // saga outside the caller's tenant.
 var errForeignScope = errors.New("the ID belongs to another tenant or uses the reserved prefix tenant/")
 
-func scopeTenantID(tenant, id string) string {
-	if tenant == "" || tenant == "default" {
-		return id
-	}
-	return tenantScopePrefix + url.PathEscape(tenant) + "/" + id
-}
+func scopeTenantID(tenant, id string) string { return tenancy.Scope(tenant, id) }
 
 // splitScopedID returns the tenant and bare ID of a stored ID. A malformed
 // scoped ID returns ok=false.
-func splitScopedID(id string) (tenant, bare string, ok bool) {
-	if !strings.HasPrefix(id, tenantScopePrefix) {
-		return "default", id, true
-	}
-	esc, bare, found := strings.Cut(id[len(tenantScopePrefix):], "/")
-	tenant, err := url.PathUnescape(esc)
-	if !found || err != nil || bare == "" || tenant == "" || tenant == "default" || url.PathEscape(tenant) != esc {
-		return "", "", false
-	}
-	return tenant, bare, true
-}
+func splitScopedID(id string) (tenant, bare string, ok bool) { return tenancy.Split(id) }
 
 // scopeCallerID resolves a caller-supplied session or saga ID to its stored
 // form. An empty ID stays empty.
@@ -74,6 +63,24 @@ func (s *Server) scopeCallerID(p authPrincipal, id string) (string, error) {
 		return "", errForeignScope
 	}
 	return id, nil
+}
+
+// errReservedKey: the resource key names one of the server's own locks.
+var errReservedKey = errors.New("the resource key is reserved for the server's own locks")
+
+// callerResourceKey resolves a caller-supplied resource key: the bare key for
+// a resource of the caller's own tenant, the stored key for one of another
+// tenant (global operators only). The lock is always taken on
+// guard.LockKey(tenant, key).
+func (s *Server) callerResourceKey(p authPrincipal, key string) (string, error) {
+	stored, err := s.scopeCallerID(p, key)
+	if err != nil {
+		return "", err
+	}
+	if _, bare, ok := splitScopedID(stored); !ok || guard.ReservedLockKey(bare) {
+		return "", errReservedKey
+	}
+	return s.unscopeForCaller(p, stored), nil
 }
 
 // unscopeForCaller returns the form of a stored ID shown to p: the bare ID

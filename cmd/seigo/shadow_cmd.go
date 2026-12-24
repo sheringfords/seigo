@@ -22,6 +22,7 @@ const shadowUsage = `usage:
   seigo shadow create --app <app> [--surfaces code,database,api] [--scope repo:<app>/path ...]
   seigo shadow changes <session> <file.sql>...      (sessions without migration files)
   seigo shadow verify <session>                     (operators only, when the app has a verify command)
+  seigo shadow evidence <session> <bundle.json>     (from seigo evidence sign)
   seigo shadow promote <session>                    (stewards only)
   seigo shadow replay <session>                     (operators only; needs replay in the app's configuration)
   seigo shadow status [<session>]
@@ -131,6 +132,12 @@ func runShadowCmd(args []string, stdout, stderr io.Writer) int {
 			changes = append(changes, shadow.Change{Name: filepath.Base(f), SQL: string(sql)})
 		}
 		return one(http.MethodPut, "/changes", map[string]any{"changes": changes})
+	case verb == "evidence" && len(rest) == 2:
+		req := map[string]any{}
+		if !file(rest[1], "bundle", req) {
+			return 2
+		}
+		return one(http.MethodPost, "/evidence", req["bundle"])
 	case (verb == "traffic" || verb == "rules") && *app != "" && len(rest) == 0:
 		return api(http.MethodGet, "/"+verb+"?app="+url.QueryEscape(*app), nil)
 	case verb == "disengage" && *reason != "" && len(rest) == 0:

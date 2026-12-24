@@ -11,6 +11,7 @@ import {
   strict_loads,
   verify_receipt,
 } from "./seigo.mjs";
+import { classify, directive, stepKey } from "./src/workflow.mjs";
 const vectorsPath = new URL(
   "../../protocol/vectors/v1/vectors.json",
   import.meta.url,
@@ -149,3 +150,14 @@ for (const c of profile.cases) {
   assert.equal(key, c.canonical_key, `${label}: key`);
 }
 console.log(`PASS seigo.profile.v1 (Node/TS): ${profile.cases.length} cases`);
+
+const adapters = JSON.parse(fs.readFileSync(new URL("../../protocol/vectors/adapters/workflow.json", import.meta.url), "utf8"));
+const step = (c) => ({ engine: c.engine, namespace: c.namespace, workflowId: c.workflow_id, stepId: c.step_id });
+for (const c of adapters.keys) assert.equal(stepKey(step(c)), c.key);
+for (const c of adapters.invalid) assert.throws(() => stepKey(step(c)));
+for (const c of adapters.answers) {
+  const r = classify(c.status, c.headers["X-Seigo-State"] ?? "", c.body);
+  assert.equal(r.outcome, c.outcome, c.name);
+  assert.equal(directive(r.outcome, r.code), c.directive, c.name);
+}
+console.log(`PASS seigo.adapters.workflow.v1 (Node/TS): ${adapters.keys.length} keys, ${adapters.answers.length} answers`);

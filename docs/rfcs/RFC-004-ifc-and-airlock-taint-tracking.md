@@ -43,6 +43,77 @@ operator. That event is the IFC analogue of reconciliation.
 `trusted_user` is the bottom element and is never a reason to deny a flow.
 Its presence does not cancel any other label.
 
+### 2.1 Child scopes: endorsement, declassification and the bit ledger
+
+A child scope (`/v1/ifc/scopes`) lets an agent look at untrusted data and hand
+back one value of a shape fixed beforehand. Two different things happen at the
+exit, and only the first is automatic:
+
+- **Integrity is endorsed.** The parent chose every value that can come back,
+  so untrusted labels stay with the child.
+- **Confidentiality is not declassified.** A bounded value still tells the
+  parent something about the child's secret. The child's `secret`, `secret:*`
+  and `domain:*` labels follow the value into the parent. A refused exit and an
+  expired scope carry them too, because "refused" and "expired" are answers. They
+  stay behind only if the scope was forked under an operator's grant that names
+  them.
+
+**Expiry.** Nobody has to call for it. The next exit, observation, fork, egress
+or memory access of the principal finds the expired scope and puts its labels on
+the parent session. Until that is stored, the scope keeps restricting the
+principal, and if it cannot be stored, the request is refused. So let a child
+exit before its time runs out, and give `ttl_seconds` to suit: a child that saw a
+secret and expires leaves its parent tainted for good.
+
+**The ledger.** A cap on one exit does not bound many exits. Each fork is
+charged `log2(values + 2)` bits, computed exactly and rounded up to 1/1000 bit.
+The two extra outcomes are "refused" and "expired". The charge is made with the
+write that registers the scope, before the child exists, and is never given
+back. A principal has `appa_budget_bits` (default 64) for its lifetime; `seigo
+serve --appa-default-budget-bits` overrides it. An exhausted ledger refuses the
+fork (`403 appa_budget_exhausted`).
+
+**Why 64.** `ifc.TestDefaultBudgetScenarios` runs workloads through the real
+ledger, with one child in ten refused and one in ten expired:
+
+| Scenario | cost in bits | 64 | 128 | 256 | 1024 |
+|---|---|---|---|---|---|
+| 10 forks: yes/no, 4-way route | 22.9 | 10/10 | 10/10 | 10/10 | 10/10 |
+| 20 forks: yes/no, 4-way, 8-way, score 0..10 | 58.0 | 20/20 | 20/20 | 20/20 | 20/20 |
+| 30 forks: yes/no, 4-way, 8-way, score 0..10 | 85.8 | 22/30 | 30/30 | 30/30 | 30/30 |
+| 30 forks: 16-way route, score 0..100 | 162.9 | 11/30 | 23/30 | 30/30 | 30/30 |
+| bits an attacker gets of a 128-bit secret | | 63 | 127 | 128 | 128 |
+| bits an attacker gets of a 256-bit secret | | 63 | 127 | 255 | 256 |
+
+64 holds 20 ordinary children and leaves at least 65 bits of a 128-bit secret
+unknown, and 193 of a 256-bit one. **A secret of fewer than 64 bits, such as a
+password or a PIN, is not protected by it.** The price is that the longer
+workloads above stop, after 22 and 11 children. The allowance does not come back,
+so an agent that lives long needs a grant or a larger `appa_budget_bits`; with
+128, all but one bit of a 128-bit secret can leave. A single exit of the full 64
+bits costs 64.001 and needs a grant, too. An agent with several principals has
+several allowances.
+
+**Grants.** `POST /v1/ifc/budget-grants` (operator) takes `grant_id`,
+`principal`, `bits`, `reason` and optionally `declassify` (labels) and
+`ttl_seconds`. The server signs it as an `ifc_budget_grant` event and checks the
+signature whenever the grant is used. Without `declassify` it adds to the
+allowance. With `declassify` it is a budget of its own: a fork that names the
+`grant_id` draws on it, and those labels are dropped at that scope's exit. `GET
+/v1/ifc/budget` shows the ledger.
+
+**One refusal.** Every refused exit is `403 appa_exit_refused` with nothing
+else, and `GET` on the scope says `refused`. The reason is in the server log
+and in the scope's signed event.
+
+`spec/APPALedger.tla` checks that charges compose: `spent <= granted`, what was
+learned is within `spent`, and `spent` never falls.
+
+Not counted: the time at which a scope closes, and the label names that the
+harness reports for a child. The harness must label data by its source and not
+copy text from it. With authentication off, the principal is whatever the
+caller says, so the ledger bounds only honest callers.
+
 ## 3. Propagation
 
 1. **Response labelling.** When `seigo serve` or `seigo proxy` returns a tool
