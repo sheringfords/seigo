@@ -24,13 +24,15 @@ var SagaTransitions = map[string][]string{
 // StepTransitions is the legal step-level lifecycle ("" = not yet registered).
 // The compensation sub-lifecycle (COMMITTED ~ NONE, COMPENSATING,
 // COMPENSATION_UNCERTAIN, COMPENSATED) must agree with CompTransitions in
-// spec/SeigoKernel.tla (TestCompTransitionsMatchTLASpec).
+// spec/SeigoKernel.tla (TestCompTransitionsMatchTLASpec). COMPENSATION_FAILED
+// is not in the model; COMPENSATION_UNCERTAIN reaches it only when an
+// operator resolves the step as not applied (ResolveStep).
 var StepTransitions = map[string][]string{
 	"":                        {StepPending},
 	StepPending:               {StepCommitted, StepFailed},
 	StepCommitted:             {StepCompensating},
 	StepCompensating:          {StepCompensated, StepCompensationUncertain, StepCompensationFailed},
-	StepCompensationUncertain: {StepCompensating, StepCompensated},
+	StepCompensationUncertain: {StepCompensating, StepCompensated, StepCompensationFailed},
 	StepCompensationFailed:    {StepCompensating},
 	StepFailed:                {},
 	StepCompensated:           {},

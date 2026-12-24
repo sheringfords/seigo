@@ -699,6 +699,9 @@ func leaseDigest(l Lease) ([]byte, error) {
 	return sum[:], nil
 }
 
+// NewID returns a fresh random lease ID.
+func NewID() string { return newLeaseID() }
+
 func newLeaseID() string {
 	b := make([]byte, 16)
 	_, _ = rand.Read(b)

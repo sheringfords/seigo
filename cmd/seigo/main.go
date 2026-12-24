@@ -181,19 +181,21 @@ Commands:
   seigo proof <run-id> [--format terminal|markdown|json] [--state <dir>]
   seigo verify <proof.json>
   seigo mcp [--state <dir>]
-  seigo proxy [--scope <name>] [--state <dir>] [--read-only-tools t1,t2] [--mutating-tools t3,t4] [--trust-tool-annotations] [--passthrough-methods m1,m2] [--timeout 60s] [--webhook <url>] -- <downstream-mcp-cmd> [args...]
+  seigo proxy [--scope <name>] [--state <dir>] [--read-only-tools t1,t2] [--mutating-tools t3,t4] [--trust-tool-annotations] [--passthrough-methods m1,m2] [--timeout 60s] [--principal <name>] [--session-id <id> --epoch <n> [--branch-id main]] [--resource-key <key>] [--webhook <url>] -- <downstream-mcp-cmd> [args...]
   seigo watch [--interval 500ms] [--json] [--from-start] [--state <dir>]
   seigo watch --osc7501 [--server http://127.0.0.1:7700]   (show runs as terminal status; token in SEIGO_TOKEN)
   seigo shadow <create|changes|verify|promote|status|discard|check-receipt>   (rehearse a change on copies of production, then promote it)
   seigo verifier <keygen|serve|enroll|revoke>   (run shadow verification on another host)
   seigo serve [--listen 127.0.0.1:7700] [--state <dir>] [--dsn postgres://...] [--webhook <url>]
-  seigo tx <begin|step|commit-step|compensate|status|list> [args...]
+  seigo tx <begin|step|commit-step|commit|compensate|repair|resolve|status|list> [args...]
   seigo quarantine <agent-or-run-id> [--reason "..."] [--state <dir>]
   seigo doctor [--state <dir>]
   seigo doctor --remote [--server http://127.0.0.1:7700]   (check a running server for unattended agents; token in SEIGO_TOKEN)
   seigo wrap <claude|codex|cursor|generic> [--scope <name>] [--state <dir>] -- <mcp-cmd> [args...]
   seigo serve [--listen 127.0.0.1:7700] [--dsn postgres://...] [--agent-token <tok>] [--agent-tokens name:tok,...] [--operator-token <tok>] [--allow-insecure-no-auth]
   seigo tx <begin|step|commit-step|commit|compensate|status|list> <tx-id> [flags]
+  seigo tx repair <tx-id> --step <failed-step> --reason "..." [--plan] [--allow-unverified]
+  seigo tx resolve <tx-id> --step <held-step> --outcome <applied|not_applied> --reason "..."
   seigo quarantine <agent-or-run-id> [--reason "..."] [--state <dir>] [--dsn <dsn>]
   seigo policy test [--json] [--allow-blind-spots] <policy.yaml> <fixtures.json>
 `)
@@ -635,12 +637,26 @@ func cmdProxy(args []string) int {
 	passthroughCSV := fs.String("passthrough-methods", "", "comma-separated exact MCP method names to forward without admission in addition to the default allowlist (e.g. resources/read,prompts/get); tools/call cannot be listed")
 	timeoutStr := fs.String("timeout", "60s", "per-call timeout waiting for downstream MCP response")
 	agentIDFlag := fs.String("agent-id", "", "agent identity for Airlock quarantine & provenance tracking")
+	principalFlag := fs.String("principal", "", "principal bound into derived operation keys; use the principal an HTTP server authenticates to share its keys (default: that of a server without authentication)")
+	sessionFlag := fs.String("session-id", "", "checkpoint session every call belongs to (with --epoch)")
+	epochFlag := fs.Uint64("epoch", 0, "active epoch of --session-id; calls are refused once it is superseded or abandoned")
+	branchFlag := fs.String("branch-id", "main", "active branch of --session-id")
+	resourceFlag := fs.String("resource-key", "", "resource every call writes: calls take its lock, and its frontier with --session-id")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
+	session := strings.TrimSpace(*sessionFlag)
+	if (session == "") != (*epochFlag == 0) {
+		fmt.Fprintln(os.Stderr, "error: --session-id and --epoch go together")
+		return 2
+	}
+	branch := strings.TrimSpace(*branchFlag)
+	if session == "" {
+		branch = ""
+	}
 	cmdArgs := fs.Args()
 	if len(cmdArgs) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: seigo proxy [--scope <name>] [--agent-id <id>] [--state <dir>] [--read-only-tools t1,t2] [--mutating-tools t3,t4] [--trust-tool-annotations] [--passthrough-methods m1,m2] [--timeout 60s] [--webhook <url>] -- <downstream-mcp-cmd> [args...]")
+		fmt.Fprintln(os.Stderr, "usage: seigo proxy [--scope <name>] [--agent-id <id>] [--state <dir>] [--read-only-tools t1,t2] [--mutating-tools t3,t4] [--trust-tool-annotations] [--passthrough-methods m1,m2] [--timeout 60s] [--principal <name>] [--session-id <id> --epoch <n> [--branch-id main]] [--resource-key <key>] [--webhook <url>] -- <downstream-mcp-cmd> [args...]")
 		return 2
 	}
 	timeout, err := time.ParseDuration(strings.TrimSpace(*timeoutStr))
@@ -689,7 +705,8 @@ func cmdProxy(args []string) int {
 		CallTimeout:          timeout,
 		WorkDir:              wd,
 		Config:               cfg,
-		Guard:                guard.Request{AgentID: resolvedAgentID},
+		Guard:                guard.Request{AgentID: resolvedAgentID, SessionID: session, Epoch: *epochFlag, BranchID: branch, ResourceKey: strings.TrimSpace(*resourceFlag)},
+		Principal:            *principalFlag,
 		Notifier:             notifier,
 		Store:                st,
 		Identity:             id,
@@ -1299,7 +1316,7 @@ func cmdServe(args []string) int {
 
 func cmdTx(args []string) int {
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: seigo tx <begin|step|commit-step|commit|compensate|status|list> [args...]")
+		fmt.Fprintln(os.Stderr, "usage: seigo tx <begin|step|commit-step|commit|compensate|repair|resolve|status|list> [args...]")
 		return 2
 	}
 	sub := args[0]
@@ -1314,6 +1331,10 @@ func cmdTx(args []string) int {
 	runID := fs.String("run", "", "associated Seigo run ID")
 	reason := fs.String("reason", "", "failure/compensation reason")
 	allowUnverified := fs.Bool("allow-unverified", false, "allow compensation actions without verify_cmd/reconcile")
+	planOnly := fs.Bool("plan", false, "repair: print the plan and change nothing")
+	outcome := fs.String("outcome", "", "resolve: applied or not_applied, as checked on the target")
+	attemptID := fs.String("attempt", "", "resolve: refuse unless this is still the step's current attempt")
+	txActor := fs.String("actor", "local-operator", "repair/resolve: operator label recorded in the signed events")
 
 	var posID string
 	rest := args[1:]
@@ -1401,6 +1422,10 @@ func cmdTx(args []string) int {
 		}
 		fmt.Printf("Compensated saga %s (state=%s, order=%v, orphaned=%d)\n", rep.TxID, rep.FinalState, rep.CompensatedOrder, rep.OrphanedDependents)
 		return 0
+	case "repair":
+		return txRepair(coord, be, id, posID, *stepID, *reason, *txActor, *allowUnverified, *planOnly)
+	case "resolve":
+		return txResolve(coord, be, id, posID, *stepID, *outcome, *reason, *txActor, *attemptID)
 	case "status":
 		s, err := coord.Get(posID)
 		if err != nil {

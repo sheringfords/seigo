@@ -16,10 +16,12 @@ import (
 	"github.com/sheringfords/seigo/internal/concurrency"
 	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/epoch"
+	"github.com/sheringfords/seigo/internal/gitfence"
 	"github.com/sheringfords/seigo/internal/lease"
 	"github.com/sheringfords/seigo/internal/policy"
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/store"
+	"github.com/sheringfords/seigo/internal/tenancy"
 )
 
 var (
@@ -52,6 +54,8 @@ type Request struct {
 	Method          string
 	Transport       string
 	WorkloadID      string
+	// Tenant owns the resource locks this request takes ("" = default).
+	Tenant string
 }
 
 // Kernel is the shared execution guard kernel invoked by CLI (engine), stdio MCP (proxy),
@@ -114,6 +118,30 @@ func ApplyEffect(gp config.GuardPolicy, class config.EffectClass) config.GuardPo
 	return gp
 }
 
+// LockKey is the key under which a tenant's resource is locked and versioned.
+// A key that already names a tenant is one the server authorized for a global
+// operator.
+func LockKey(tenant, resource string) string {
+	if strings.HasPrefix(resource, tenancy.Prefix) {
+		return resource
+	}
+	return tenancy.Scope(tenant, resource)
+}
+
+// ReservedLockKey reports whether a caller's resource key would name a lock
+// that Seigo takes for itself.
+func ReservedLockKey(resource string) bool {
+	for _, p := range []string{gitfence.LockPrefix, CheckpointLockPrefix} {
+		if strings.HasPrefix(resource, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// CheckpointLockPrefix starts the locks that serialize checkpoint updates.
+const CheckpointLockPrefix = "server/checkpoint/"
+
 // CheckQuarantine refuses a request whose agent, parent run, saga or own run
 // is quarantined.
 func (k *Kernel) CheckQuarantine(req Request) error {
@@ -175,7 +203,7 @@ func (k *Kernel) CheckExecutionAndAcquire(req Request, gp config.GuardPolicy, pa
 		if agent == "" {
 			agent = req.OwnerID
 		}
-		tok, err := k.Concurrency.Acquire(rk, holderRun, agent, req.ExpectedVersion, ttl)
+		tok, err := k.Concurrency.Acquire(LockKey(req.Tenant, rk), holderRun, agent, req.ExpectedVersion, ttl)
 		if err != nil {
 			return nil, fmt.Errorf("%w: %v", ErrResourceConflict, err)
 		}
@@ -302,6 +330,7 @@ func RestoreFromRun(run store.RunRecord, defaultResource, ownerID string) Reques
 		ActionName:      run.ActionName,
 		DefaultResource: defaultResource,
 		OwnerID:         ownerID,
+		Tenant:          run.TenantID,
 	}
 	if inputs == nil {
 		return req

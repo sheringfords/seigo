@@ -66,7 +66,7 @@ func (d *recordingDownstream) serve(in io.Reader, out io.WriteCloser) {
 			_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": "srv-1", "method": "roots/list"})
 		}
 		if m.Method != "" && len(m.ID) > 0 {
-			_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": m.ID, "result": map[string]any{"ok": m.Method}})
+			_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": m.ID, "result": map[string]any{"ok": m.Method, "tools": []any{}}})
 		}
 	}
 }
