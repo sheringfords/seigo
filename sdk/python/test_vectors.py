@@ -103,8 +103,8 @@ def workflow_vectors():
             continue
         raise AssertionError("accepted an incomplete step")
     for case in vectors["answers"]:
-        outcome, _ = classify(case["status"], case["headers"], case["body"])
-        assert (outcome, directive(outcome)) == (case["outcome"], case["directive"]), case["name"]
+        outcome, code = classify(case["status"], case["headers"], case["body"])
+        assert (outcome, directive(outcome, code)) == (case["outcome"], case["directive"]), case["name"]
     print("PASS seigo.adapters.workflow.v1 (Python): %d keys, %d answers" % (len(vectors["keys"]), len(vectors["answers"])))
 
 

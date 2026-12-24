@@ -158,6 +158,6 @@ for (const c of adapters.invalid) assert.throws(() => stepKey(step(c)));
 for (const c of adapters.answers) {
   const r = classify(c.status, c.headers["X-Seigo-State"] ?? "", c.body);
   assert.equal(r.outcome, c.outcome, c.name);
-  assert.equal(directive(r.outcome), c.directive, c.name);
+  assert.equal(directive(r.outcome, r.code), c.directive, c.name);
 }
 console.log(`PASS seigo.adapters.workflow.v1 (Node/TS): ${adapters.keys.length} keys, ${adapters.answers.length} answers`);

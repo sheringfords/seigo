@@ -14,6 +14,8 @@ COMPLETE, RETRY, WAIT, FAIL = "complete", "retry", "wait", "fail"
 _DIRECTIVES = {"done": COMPLETE, "failed": FAIL, "refused": FAIL, "awaiting_approval": WAIT, "uncertain": WAIT}
 _SETTLED_CONFLICTS = {"stale_epoch_replay", "epoch_abandoned", "business_intent_replanned",
                       "stored_request_corrupt", "semantic_snapshot_drift", "idempotency_conflict"}
+# Seigo has another run for this step or intent. Its effect may have happened.
+_DIVERGED = {"idempotency_conflict", "idempotency_key_forbidden", "business_intent_replanned", "stored_request_corrupt"}
 
 
 def step_key(engine, namespace, workflow_id, step_id):
@@ -50,9 +52,12 @@ def classify(status, headers, body):
     return "refused", code
 
 
-def directive(outcome):
-    """What the engine does next. An uncertain effect waits: it never fails the
-    step, because an engine that compensates would undo or repeat what happened."""
+def directive(outcome, code=""):
+    """What the engine does next. An uncertain effect waits, and so does a refusal
+    because of an earlier run: neither fails the step, because an engine that
+    compensates would undo or repeat what happened."""
+    if outcome == "refused" and code in _DIVERGED:
+        return WAIT
     return _DIRECTIVES.get(outcome, RETRY)
 
 
@@ -88,7 +93,7 @@ def _send(url, token, key, method, path, body, headers, timeout):
     except ValueError:
         value = raw
     outcome, code = classify(status, got, value)
-    return {"outcome": outcome, "directive": directive(outcome), "code": code, "run_id": got.get("X-Seigo-Run-Id"), "value": value}
+    return {"outcome": outcome, "directive": directive(outcome, code), "code": code, "run_id": got.get("X-Seigo-Run-Id"), "value": value}
 
 
 async def run_step(url, token, *, engine, namespace, workflow_id, step_id, target, tool=None, arguments=None,

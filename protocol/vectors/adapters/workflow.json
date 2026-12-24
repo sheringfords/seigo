@@ -231,7 +231,37 @@
         "error": "idempotency_conflict"
       },
       "outcome": "refused",
-      "directive": "fail"
+      "directive": "wait"
+    },
+    {
+      "name": "key of another caller",
+      "status": 403,
+      "headers": {},
+      "body": {
+        "error": "idempotency_key_forbidden"
+      },
+      "outcome": "refused",
+      "directive": "wait"
+    },
+    {
+      "name": "intent carried out under another key",
+      "status": 409,
+      "headers": {},
+      "body": {
+        "error": "business_intent_replanned"
+      },
+      "outcome": "refused",
+      "directive": "wait"
+    },
+    {
+      "name": "stored request altered",
+      "status": 409,
+      "headers": {},
+      "body": {
+        "error": "stored_request_corrupt"
+      },
+      "outcome": "refused",
+      "directive": "wait"
     },
     {
       "name": "denied",
