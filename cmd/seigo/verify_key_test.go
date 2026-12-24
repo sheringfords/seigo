@@ -39,12 +39,16 @@ func TestVerifyWithATrustedKey(t *testing.T) {
 	}{
 		{[]string{bundle}, 0},
 		{[]string{bundle, "--key", own}, 0},
+		{[]string{"--key", own, bundle}, 0},
+		{[]string{"--key", other, bundle}, 1},
+		{[]string{"--key", own}, 2},
+		{[]string{bundle, bundle}, 2},
 		{[]string{bundle, "--key", other}, 1}, // it only fits its own key
 		{[]string{bundle, "--key", other, "--key", own}, 0},
 		{[]string{bundle, "--key", bundle}, 2},
 	} {
 		if got := cmdVerify(c.args); got != c.want {
-			t.Errorf("%v: exit %d, want %d", c.args[1:], got, c.want)
+			t.Errorf("%v: exit %d, want %d", c.args, got, c.want)
 		}
 	}
 }

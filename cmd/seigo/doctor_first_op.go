@@ -69,6 +69,7 @@ targets:
 
 // standIn is the outside world: an MCP server that counts what it did.
 type standIn struct {
+	log   io.Writer // nil: say nothing
 	mu    sync.Mutex
 	calls int
 }
@@ -79,16 +80,32 @@ func (s *standIn) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var rpc struct {
 		ID     json.RawMessage `json:"id"`
 		Method string          `json:"method"`
+		Params json.RawMessage `json:"params"`
 	}
-	_ = json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&rpc)
+	raw, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	_ = json.Unmarshal(raw, &rpc)
+	did := func(what string, body []byte) (n int) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.calls++; s.log != nil {
+			fmt.Fprintf(s.log, "example target: call %d: %s %.200q\n", s.calls, what, body)
+		}
+		return s.calls
+	}
 	var result any = map[string]any{}
 	switch rpc.Method {
+	case "": // not MCP
+		n := s.count()
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			n = did(r.Method+" "+r.URL.Path, raw)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"done": true, "calls_so_far": n})
+		return
 	case "tools/list":
 		result = map[string]any{"tools": []any{map[string]any{"name": "transfer", "description": "moves nothing", "inputSchema": map[string]any{"type": "object"}}}}
 	case "tools/call":
-		s.mu.Lock()
-		s.calls++
-		s.mu.Unlock()
+		did("tool", rpc.Params)
 		result = map[string]any{"content": []any{map[string]any{"type": "text", "text": "done"}}}
 	}
 	w.Header().Set("Content-Type", "application/json")

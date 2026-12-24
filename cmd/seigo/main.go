@@ -96,6 +96,8 @@ func runCLI(args []string) int {
 		return cmdDoctor(args[1:])
 	case "wrap":
 		return cmdWrap(args[1:])
+	case "example-target":
+		return cmdExampleTarget(args[1:])
 	case "serve":
 		return cmdServe(args[1:])
 	case "tx":
@@ -199,6 +201,7 @@ Commands:
   seigo codemode serve                    (gate each tool call of model-written programs)
   seigo inference serve                   (opt-in: vLLM/SGLang priorities and drafted reads)
   seigo serve [--listen 127.0.0.1:7700] [--state <dir>] [--dsn postgres://...] [--webhook <url>]
+  seigo example-target [--listen 127.0.0.1:7701]   (the harmless target of a new seigo.yaml)
   seigo tx <begin|step|commit-step|commit|compensate|repair|resolve|status|list> [args...]
   seigo quarantine <agent-or-run-id> [--reason "..."] [--state <dir>]
   seigo doctor [--state <dir>]
@@ -594,7 +597,7 @@ func (k *keyFiles) Set(path string) error {
 }
 
 func cmdVerify(args []string) int {
-	if len(args) == 0 {
+	usage := func() int {
 		fmt.Fprintln(os.Stderr, "usage: seigo verify <proof.json> [--key signing.pub]... [--merkle attestation.json] [--merkle-head <hex>]")
 		return 2
 	}
@@ -603,16 +606,20 @@ func cmdVerify(args []string) int {
 	var trusted keyFiles
 	vfs.Var(&trusted, "key", "public key file of a server that you trust, e.g. its signing.pub (repeat for a run that was open while the key changed)")
 	merkleHead := vfs.String("merkle-head", "", "expected digest of the last epoch root (detects a truncated tail)")
-	if err := vfs.Parse(args[1:]); err != nil {
+	files, err := parseAround(vfs, args)
+	if err != nil {
 		return 2
+	}
+	if len(files) != 1 {
+		return usage()
 	}
 	if *merkleHead != "" && *merklePath == "" {
 		fmt.Fprintln(os.Stderr, "error: --merkle-head needs --merkle: without an attestation the head is not checked")
 		return 2
 	}
-	data, err := os.ReadFile(args[0])
+	data, err := os.ReadFile(files[0])
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "VERIFY FAILED: read %s: %v\n", args[0], err)
+		fmt.Fprintf(os.Stderr, "VERIFY FAILED: read %s: %v\n", files[0], err)
 		return 1
 	}
 	var bundle proof.Bundle
@@ -1219,6 +1226,15 @@ func cmdServe(args []string) int {
 	for _, entry := range splitCSV(*operatorTokens) {
 		if name, tok, ok := strings.Cut(entry, ":"); ok && strings.TrimSpace(tok) != "" {
 			authCfg.OperatorTokens[strings.TrimSpace(tok)] = strings.TrimSpace(name)
+		}
+	}
+
+	for _, tokens := range []map[string]string{authCfg.AgentTokens, authCfg.OperatorTokens} {
+		for tok, name := range tokens {
+			if strings.HasPrefix(tok, "REPLACE_WITH_") {
+				fmt.Fprintf(os.Stderr, "error: the token of %s is the placeholder of a template, which anybody can guess: make one with openssl rand -hex 24\n", name)
+				return 2
+			}
 		}
 	}
 

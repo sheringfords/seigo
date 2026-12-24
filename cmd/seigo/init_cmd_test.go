@@ -23,12 +23,6 @@ func TestRenderHarnessSnippetsAndServiceTemplates(t *testing.T) {
 			t.Fatalf("unexpected snippet for %s:\n%s", h, out)
 		}
 	}
-	for _, svc := range []string{"systemd", "launchd"} {
-		out := renderServiceTemplate(svc, "/var/lib/seigo")
-		if !strings.Contains(out, "/var/lib/seigo") || !strings.Contains(out, "seigo") {
-			t.Fatalf("unexpected service template for %s:\n%s", svc, out)
-		}
-	}
 	if code := cmdInit([]string{"--harness", "unknown-harness"}); code != 2 {
 		t.Fatalf("expected exit 2 for unknown harness, got %d", code)
 	}

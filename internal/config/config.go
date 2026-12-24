@@ -342,11 +342,29 @@ func (a Action) VerifyTimeoutDuration() (time.Duration, error) {
 	return d, nil
 }
 
-// StarterYAML returns the default seigo.yaml written by `seigo init`.
+// StarterTargetAddr is where the starter's target is: seigo example-target.
+const StarterTargetAddr = "127.0.0.1:7701"
+
+// StarterYAML returns the default seigo.yaml written by `seigo init`. All that
+// it reaches is on this machine and harmless.
 func StarterYAML() string {
 	return `version: 1
 
-# Local example only. Replace with an operator-reviewed command and check.
+# What agents may reach through seigo serve: /proxy/default/... for HTTP and
+# /mcp/default for MCP. This one is a stand-in that moves nothing; start it with
+# "seigo example-target". Then put your own API or MCP server here.
+targets:
+  default:
+    base_url: http://` + StarterTargetAddr + `
+    policy:
+      require_approval_if: ["amount > 100"]   # an operator decides
+      deny_if: ["amount > 1000"]              # never sent
+    # Seigo adds the credential from its own environment. Agents never see it.
+    # secret_refs:
+    #   - { name: api, provider: env, ref: MY_API_TOKEN, header: Authorization, format: "Bearer {{secret}}" }
+
+# For "seigo run", without a server. Local example only. Replace with an
+# operator-reviewed command and check.
 actions:
   example.record:
     description: "Append a local receipt and check the recorded run ID"
