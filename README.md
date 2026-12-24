@@ -222,6 +222,17 @@ go vet ./... && go test -race -count=1 ./...
 
 ---
 
+## Adapters
+
+Keep your harness, workflow engine or model server, and let Seigo gate the effects ([docs/adapters](docs/adapters/README.md)):
+
+- **Code mode.** `seigo codemode serve` checks each tool call that a generated program makes, not just the program. [Guide](docs/adapters/code-mode.md).
+- **Workflow engines.** Small Python, TypeScript and Go helpers give each step of a Temporal, Restate or similar workflow one key and one effect. [Guide](docs/adapters/workflow-engines.md).
+- **Test engines.** A fuzzer or analyzer signs its result, and a shadow app can require it before promotion. [Guide](docs/adapters/test-evidence.md).
+- **vLLM and SGLang (opt-in).** `seigo inference serve` turns Seigo's wait classes into request priorities. [Guide](docs/adapters/inference.md).
+
+These were tested against models and stubs of those engines, not the engines themselves.
+
 ## More Guards
 
 - **Ask a risk classifier (optional).** Set `risk_classifier_url` in `seigo.yaml` to a service on the same machine, which may use a model. Seigo shows it each call that your rules did not deny. Its answer can only make the result stricter: turn "allow" into "ask a person" or "deny". It can never let through what a rule stops. If it does not answer in time (`risk_classifier_timeout`, 300 ms by default), the call needs an approval, or is denied with `risk_classifier_fail_mode: deny`. Calls to tools and methods that only read are not sent to it. It is off by default, and Seigo itself contains no model.
@@ -304,7 +315,10 @@ seigo connect --harness <claude|codex|cursor|mcp|http> --server <url> --target <
 seigo connect --stdio --server <url> --target <name>
 seigo proxy [--scope <name>] [--state <dir>] [--principal <name>] [--session-id <id> --epoch <n>] [--trust-tool-annotations] [--passthrough-methods m1,m2] -- <downstream-mcp-cmd> [args...]
 seigo policy test [--json] [--allow-blind-spots] <policy.yaml> <fixtures.json>
-seigo shadow <create|changes|verify|replay|promote|status|discard|traffic|disengage|rule|rules|retire-rule|check-receipt> [--server <url>] [flags] [<session>]
+seigo shadow <create|changes|verify|evidence|replay|promote|status|discard|traffic|disengage|rule|rules|retire-rule|check-receipt> [--server <url>] [flags] [<session>]
+seigo evidence <keygen|sign> [flags]
+seigo codemode serve --server <url> [--listen <addr>]
+seigo inference serve [--engine <vllm|sglang|sglang-low-first> --upstream <url>] [--server <url> --observational <target:tool>]...
 seigo wrap <claude|codex|cursor|generic> [--scope <name>] -- <mcp-cmd> [args...]
 seigo tx <begin|step|commit-step|commit|compensate|status|list> [args...]
 seigo tx repair <tx-id> --step <failed-step> --reason "..." [--plan]
