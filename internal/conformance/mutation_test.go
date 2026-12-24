@@ -1606,8 +1606,8 @@ var mutants = []mutant{
 	{
 		name: "HTTP repair runs an inverse without the shell opt-in", invariant: "B4 (saga repair)",
 		file: "internal/server/saga_repair.go",
-		old:  "if !s.allowShell {",
-		new:  "if false {",
+		old:  "if s.refuseShellInverses(w, pending, \"repair\",",
+		new:  "if false && s.refuseShellInverses(w, pending, \"repair\",",
 		pkg:  "./internal/server", run: "^TestTxRepairNeedsShellActions$",
 	},
 	{
