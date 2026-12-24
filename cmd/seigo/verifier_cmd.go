@@ -34,7 +34,7 @@ On the worker, which holds no key or credential of the Seigo server:
                        (--sandbox-profile docker|podman --sandbox-image <image> |
                         --sandbox-profile unshare [--sandbox-network none|loopback] |
                         --sandbox "<command prefix>" [--sandbox-group <gid>] | --allow-unsandboxed)
-                       [--listen 127.0.0.1:7800] [--tls-cert <pem> --tls-key <pem>] [--work-dir <dir>]
+                       [--chain-file <file>] [--listen 127.0.0.1:7800] [--tls-cert <pem> --tls-key <pem>] [--work-dir <dir>]
                        [--postgres-dsn-env <name>] [--pg-bin-dir <dir>] [--max-file-mb 4096]
   seigo verifier check-sandbox [--sandbox-profile <profile>] [--sandbox-image <image>] [--sandbox-network none|loopback]
                        (try the profiles on this machine; exit 1 if none of them, or not the named one, works)
@@ -59,6 +59,7 @@ func cmdVerifier(args []string) int {
 	workDir := fs.String("work-dir", "", "where to create this worker's private directory (default: the system's temporary directory)")
 	sandbox := fs.String("sandbox", "", "words put before every candidate command, best one that starts a fresh container per command")
 	profile := fs.String("sandbox-profile", "", "docker or podman: a new locked-down container without network per candidate command; unshare: new Linux namespaces without network, which hide no files")
+	chainFile := fs.String("chain-file", "", "where this worker keeps the chain of its attestations, by which Seigo recognizes a copy of it (default: the key file's name with .chain)")
 	image := fs.String("sandbox-image", "", "local image with the tools of the candidates, for docker and podman; it is never pulled")
 	network := fs.String("sandbox-network", shadow.NetworkNone, "for unshare, none: no network at all; loopback: programs of one command can reach each other on 127.0.0.1, and nothing else")
 	group := fs.Int("sandbox-group", 0, "numeric group of the sandbox's user: it gets access to the files of a job. Leave it out if the sandbox runs as this user")
@@ -146,6 +147,12 @@ func cmdVerifier(args []string) int {
 		}
 		w := &shadow.Worker{ID: *id, Incarnation: *incarnation, Key: key, Authority: trusted,
 			Sandbox: strings.Fields(*sandbox), Profile: box, Group: *group, Log: os.Stderr, MaxFile: *maxMB << 20}
+		if *chainFile == "" {
+			*chainFile = *keyFile + ".chain"
+		}
+		if err := w.OpenChain(*chainFile); err != nil {
+			return fail(1, fmt.Errorf("the chain of attestations: %w (see --chain-file)", err))
+		}
 		if *dsnEnv != "" {
 			w.Postgres = &config.ShadowDatabase{Driver: "postgres", DSNEnv: *dsnEnv, PGBinDir: *pgBin}
 		}

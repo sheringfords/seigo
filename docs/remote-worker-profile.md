@@ -140,10 +140,30 @@ machine empty.
 **Replace a verifier** when it may be compromised, or was cloned or restored
 from a snapshot: enroll it again with `--replaces <current incarnation>` and
 start the new one with the new number. The old process is refused from then on,
-and what it verified before can no longer be promoted. If somebody may have
-read its key, make a new key too: a clone that has the same key and learns the
-new number is the same worker to Seigo. `seigo verifier revoke` ends one, and
-`seigo quarantine verifier-1` stops one at once.
+and what it verified before can no longer be promoted. If somebody may have read its
+key, make a new key too. `seigo verifier revoke` ends one, and `seigo quarantine
+verifier-1` stops one at once.
+
+### Copies of a verifier
+
+A copy has the same key and the same incarnation, so its signature is genuine.
+Its history is not. Every attestation has a number (`chain_seq`) and names the
+chain of all that its verifier signed before (`prev_attestation_digest`). Seigo
+keeps the last link. When a verifier and its copy have **both** answered, the
+second one continues from a link that Seigo does not have. Then Seigo refuses
+both, sends them no more database copies, and promotes nothing that this
+incarnation verified. Find out what happened, and enroll with `--replaces`.
+
+- The verifier keeps its end of the chain next to its key (`<key file>.chain`,
+  or `--chain-file`). It must be able to write there. If the file is lost or the
+  machine is restored from a snapshot, Seigo sees a copy: enroll it again.
+- Lost answers, answers in another order and restarts are not mistaken for a
+  copy. After more than 64 lost answers in a row, it has to be enrolled again.
+- **A copy that answers alone is not detected**, because the original never
+  contradicts it. Whoever has the key and the chain and can also redirect
+  `verifier_url` is the verifier. Protect the key.
+- Update Seigo and its verifiers together: attestations without a chain are
+  refused.
 
 ## 3. Check it
 

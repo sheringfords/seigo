@@ -330,6 +330,9 @@ func (p *promotion) checkCurrent(ctx context.Context) error {
 		if err := p.m.checkWorker(w.Worker.ID, w.Worker.Incarnation, w.Worker.Thumbprint); err != nil {
 			return fmt.Errorf("%w: %w", ErrWitness, err)
 		}
+		if err := p.m.checkFork(ctx, w.Worker.ID, w.Worker.Incarnation); err != nil {
+			return fmt.Errorf("%w: worker %s: %w", ErrWitness, w.Worker.ID, err)
+		}
 	}
 	if p.s.Surfaces.Code {
 		return p.m.fence(ctx, p.s)
