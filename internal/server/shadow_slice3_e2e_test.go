@@ -533,6 +533,55 @@ func TestShadowVerifierSandboxAndCopy(t *testing.T) {
 	w.failures(w.act("agent", id, "verify"), "did not finish")
 }
 
+// --sandbox-profile on the real verifier process. The docker program is a
+// model that runs the command without isolating it, so this shows what the
+// container is asked for and given, not what Docker enforces.
+func TestShadowVerifierSandboxProfile(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("a sandbox profile refuses to run as root")
+	}
+	dir := t.TempDir()
+	log := filepath.Join(dir, "log")
+	write(t, filepath.Join(dir, "docker"), `#!/bin/sh
+echo "$@" >> `+log+`
+[ "$1" = rm ] && exit 0
+shift
+while [ "$1" != tests:1 ]; do
+  case "$1" in --entrypoint=*) entry="${1#--entrypoint=}";; esac
+  shift
+done
+shift
+exec "$entry" "$@"
+`)
+	if err := os.Chmod(filepath.Join(dir, "docker"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+	w := newShadowWorld(t)
+	w.app("support", func(a *config.ShadowApp) { a.VerifyCommand = []string{"sh", "-c", `test -s "$SEIGO_SHADOW_DATABASE"`} })
+	h := w.withVerifier("--sandbox-profile", "docker", "--sandbox-image", "tests:1")
+	h.enroll(h.pub, "0")
+	h.start("1")
+	id, _ := w.create("support")
+	w.changes(id, "UPDATE customers SET name = 'x' WHERE id = 9")
+	w.want(w.act("agent", id, "verify"), 200, shadow.StateVerified)
+	w.app("support", func(a *config.ShadowApp) { a.VerifyCommand = []string{"sh", "-c", "exit 125"} })
+	w.failures(w.act("agent", id, "verify"), "exited with status 125")
+	raw, err := os.ReadFile(log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"--network=none", "--env=SEIGO_SHADOW_DATABASE ", "/db --workdir=", "--entrypoint=sh tests:1 -c "} {
+		if !strings.Contains(string(raw), want) {
+			t.Errorf("no %q in\n%s", want, raw)
+		}
+	}
+	// A replay needs a network, so there is no verdict instead of a wrong one.
+	w.withReplay()
+	w.read("agent", "/customers/1")
+	h.refused(id, "no network")
+}
+
 // The server talks to a verifier on another host over TLS, and only to one
 // whose certificate it trusts.
 func TestShadowVerifierTLS(t *testing.T) {

@@ -1,0 +1,160 @@
+package shadow
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/sheringfords/seigo/internal/reconcile"
+)
+
+// The runtimes a SandboxProfile knows.
+const (
+	SandboxDocker  = "docker"
+	SandboxPodman  = "podman"
+	SandboxUnshare = "unshare"
+)
+
+// SandboxProfile runs each of a job's commands in isolation of its own: a new
+// container, or new Linux namespaces. It has no network, not even to the
+// worker, so it can run no replay and reach no PostgreSQL copy.
+type SandboxProfile struct {
+	runtime  string
+	image    string
+	uid, gid int
+}
+
+// NewSandboxProfile checks the profile for a worker that runs as uid and gid
+// on the system goos.
+func NewSandboxProfile(runtime, image, goos string, uid, gid int) (*SandboxProfile, error) {
+	switch runtime {
+	case SandboxDocker, SandboxPodman:
+		if image == "" || strings.HasPrefix(image, "-") || strings.ContainsFunc(image, func(r rune) bool { return r <= ' ' || r == 0x7f }) {
+			return nil, fmt.Errorf("the %s profile needs the name of an image that has the tools of the candidates", runtime)
+		}
+	case SandboxUnshare:
+		if image != "" {
+			return nil, errors.New("the unshare profile uses this machine's files, not an image")
+		}
+		if goos != "linux" {
+			return nil, errors.New("the unshare profile needs Linux")
+		}
+	default:
+		return nil, fmt.Errorf("unknown sandbox profile %q: use docker, podman or unshare", runtime)
+	}
+	if uid <= 0 || gid <= 0 {
+		// Candidates run with this ID, and the files they get belong to it.
+		return nil, errors.New("a sandbox profile needs a worker that does not run as root")
+	}
+	return &SandboxProfile{runtime, image, uid, gid}, nil
+}
+
+// FilesExposed reports that candidates can read what the worker's user can.
+func (p *SandboxProfile) FilesExposed() bool { return p.runtime == SandboxUnshare }
+
+// argv is the command that runs command in the directory work. A container is
+// called name and sees work, the directories in mounts and the variables whose
+// names are in env, and nothing else of this machine.
+func (p *SandboxProfile) argv(name, work string, mounts, env, command []string) []string {
+	if p.runtime == SandboxUnshare {
+		// --kill-child ends everything in the PID namespace with unshare.
+		return append([]string{SandboxUnshare, "--user", "--map-current-user", "--pid", "--fork", "--kill-child", "--mount-proc", "--net", "--ipc", "--"}, command...)
+	}
+	a := []string{p.runtime, "run", "--rm", "--name=" + name, "--pull=never", "--network=none", "--cap-drop=ALL",
+		"--security-opt=no-new-privileges", "--read-only", "--tmpfs=/tmp:rw,nosuid,nodev,size=64m",
+		"--pids-limit=256", "--memory=512m", "--memory-swap=512m", "--log-driver=none"}
+	if p.runtime == SandboxPodman { // rootless: this user's ID stays what it is
+		a = append(a, "--userns=keep-id")
+	}
+	a = append(a, fmt.Sprintf("--user=%d:%d", p.uid, p.gid))
+	for _, dir := range append([]string{work}, mounts...) {
+		a = append(a, "--mount=type=bind,source="+dir+",target="+dir)
+	}
+	a = append(a, "--workdir="+work, "--env=HOME=/tmp")
+	for _, n := range env { // the value stays out of the process list
+		a = append(a, "--env="+n)
+	}
+	// The image's own entry point must not get to interpret the command.
+	return append(append(a, "--entrypoint="+command[0], p.image), command[1:]...)
+}
+
+// runtimeEnv is what the container runtime needs to find its images and its
+// service. The candidate does not get it.
+func (p *SandboxProfile) runtimeEnv() []string {
+	if p.runtime == SandboxUnshare {
+		return nil
+	}
+	var env []string
+	for _, n := range []string{"HOME", "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG", "CONTAINER_HOST"} {
+		if v, ok := os.LookupEnv(n); ok {
+			env = append(env, n+"="+v)
+		}
+	}
+	return env
+}
+
+// run does what reconcile.RunVerification does, inside the sandbox.
+func (p *SandboxProfile) run(ctx context.Context, command []string, work string, env []string, out *tail) (int, error) {
+	name := "seigo-verifier-" + randomHex(8)
+	var mounts, names []string
+	for _, kv := range env {
+		n, v, _ := strings.Cut(kv, "=")
+		if strings.HasPrefix(n, "SEIGO_SHADOW_") {
+			names = append(names, n)
+		}
+		if n == "SEIGO_SHADOW_DATABASE" {
+			mounts = append(mounts, filepath.Dir(v))
+		}
+	}
+	code, err := reconcile.RunVerification(ctx, p.argv(name, work, mounts, names, command), work, append(slices.Clone(env), p.runtimeEnv()...), out)
+	return code, errors.Join(err, p.remove(ctx, name))
+}
+
+// remove ends the container. Killing the program that started it does not.
+func (p *SandboxProfile) remove(ctx context.Context, name string) error {
+	if p.runtime == SandboxUnshare {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, p.runtime, "rm", "--force", "--volumes", name)
+	cmd.Env = append([]string{"PATH=" + os.Getenv("PATH")}, p.runtimeEnv()...)
+	raw, err := cmd.CombinedOutput()
+	said := strings.ToLower(string(raw))
+	if err == nil || strings.Contains(said, "no such container") || strings.Contains(said, "no container with") || strings.Contains(said, "already in progress") {
+		return nil
+	}
+	return fmt.Errorf("%w: %s may still run: %s", errSandbox, name, bytes.TrimSpace(raw))
+}
+
+// errSandbox is a problem of the worker, not of the candidate.
+var errSandbox = errors.New("the sandbox failed")
+
+// Check runs a command that does nothing, so that a missing runtime, image or
+// kernel permission shows before the first job.
+func (p *SandboxProfile) Check(ctx context.Context, dir string) error {
+	if strings.ContainsAny(dir, ",\"\n") {
+		return errors.New("a sandbox profile needs a --work-dir without commas and quotes in its name")
+	}
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	out := &tail{}
+	code, err := p.run(ctx, []string{"true"}, dir, nil, out)
+	// 126 and 127: the container started, but the image has no "true".
+	if err == nil && (code == 0 || p.runtime != SandboxUnshare && (code == 126 || code == 127)) {
+		return nil
+	}
+	why := strings.TrimSpace(string(out.b))
+	if why == "" {
+		why = "exit status " + strconv.Itoa(code)
+	}
+	return errors.Join(fmt.Errorf("%s cannot start a sandbox: %s", p.runtime, why), err)
+}

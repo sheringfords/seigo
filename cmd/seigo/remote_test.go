@@ -294,6 +294,13 @@ func TestVerifierCommands(t *testing.T) {
 	serve := []string{"serve", "--worker-id", "w", "--incarnation", "1", "--key-file", "worker.key", "--authority-key", authority, "--listen", taken.Addr().String()}
 	run(2, serve...)
 	run(2, append(serve, "--sandbox", "nice", "--allow-unsandboxed")...)
+	run(2, append(serve, "--sandbox-profile", "docker", "--sandbox-image", "i", "--allow-unsandboxed")...)
+	run(2, append(serve, "--sandbox-profile", "docker", "--sandbox-image", "i", "--sandbox", "nice")...)
+	run(2, append(serve, "--sandbox-profile", "docker", "--sandbox-image", "i", "--sandbox-group", "7")...)
+	run(2, append(serve, "--sandbox-profile", "docker", "--sandbox-image", "i", "--postgres-dsn-env", "X")...)
+	run(2, append(serve, "--sandbox-profile", "docker")...)
+	run(2, append(serve, "--sandbox-profile", "chroot")...)
+	run(2, append(serve, "--sandbox", "nice", "--sandbox-image", "i")...)
 	run(2, append(serve, "--sandbox", "nice", "--listen", "0.0.0.0:0")...)
 	run(2, append(serve, "--sandbox", "nice", "--listen", ":0")...)
 	run(2, append(serve, "--sandbox", "nice", "--tls-cert", "x")...)

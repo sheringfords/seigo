@@ -50,10 +50,29 @@ seigo verifier enroll --worker-id verifier-1 --public-key <key> --state <dir>
 seigo verifier serve --worker-id verifier-1 --incarnation 1 \
   --key-file /etc/seigo-verifier/worker.key --authority-key /etc/seigo-verifier/signing.pub \
   --listen 0.0.0.0:7800 --tls-cert cert.pem --tls-key key.pem \
-  --sandbox "/usr/local/bin/run-candidate"
+  --sandbox-profile docker --sandbox-image candidate-tests:1
 ```
 
-**`--sandbox` should start a fresh container for every command**, or give it
+**`--sandbox-profile docker` or `podman`** starts a new container for every
+command: no network, no capabilities, a read-only image, 256 processes, 512 MB
+of memory, this worker's own user, and only the job's directory and database
+copy from this machine. The image needs the tools that `verify_command` uses,
+and must be on the machine already: it is never pulled. The container is removed
+when the command ends or is out of time. The worker must not run as root, and
+tries the profile before it starts to listen.
+
+**A profile cannot run a replay or use a PostgreSQL copy**, because both need a
+network. It refuses such orders. Use `--sandbox` for them, or for other limits.
+
+**`--sandbox-profile unshare`** (Linux, no image) gives each command namespaces
+of its own, without network, and ends all its processes. It hides **no files**:
+the candidate runs as the worker's user and can read the worker's key. It needs
+a kernel that lets ordinary users create user namespaces.
+
+### Your own sandbox
+
+`--sandbox "/usr/local/bin/run-candidate"` takes the place of a profile. **It
+should start a fresh container for every command**, or give it
 its own PID namespace and cgroup, with no network. Seigo puts these words before
 the command and starts it in the job's directory. `run-candidate` is yours to
 write. It has to:
@@ -128,8 +147,9 @@ ends in `502 verifier_failed` with no witness.
 
 ## What it does not do
 
-- **Seigo brings no sandbox.** `--sandbox` is only the words put before each
-  command. You choose what they do. Use a fresh container per command (see above). A
+- **Seigo is not the sandbox.** A profile asks Docker, Podman or the kernel for
+  isolation and does not test that it holds. `--sandbox` is only the words put
+  before each command. A
   candidate that can read the worker's key can sign its own passing result, and
   one that leaves a process behind can tamper with later jobs. `--allow-unsandboxed` accepts exactly that risk.
 - **Network access is yours to block.** A candidate that reaches the internet

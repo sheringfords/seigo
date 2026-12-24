@@ -483,6 +483,9 @@ type Worker struct {
 	// Sandbox is an argv that is put before every command, for example to
 	// change to a user that cannot read Key.
 	Sandbox []string
+	// Profile runs every command in a sandbox that Seigo sets up, in place of
+	// Sandbox.
+	Profile *SandboxProfile
 	// Group may use a job's files besides the worker, when the sandbox runs as
 	// another user. 0: nobody else may.
 	Group int
@@ -585,6 +588,9 @@ func (k *Worker) handle(r *http.Request) (*Attestation, int, error) {
 	}
 	if o.Driver == "postgres" && k.Postgres == nil {
 		return nil, 422, errors.New("this worker has no PostgreSQL server for copies")
+	}
+	if k.Profile != nil && (o.Driver == "postgres" || o.Replay != nil) {
+		return nil, 422, errors.New("this worker's sandbox profile has no network, which a replay and a PostgreSQL copy need: start it with a --sandbox command that gives them one")
 	}
 	// One at a time: candidates share a user and could disturb each other.
 	select {
@@ -748,8 +754,17 @@ func (k *Worker) run(ctx context.Context, o *workOrder, dir string) (*Attestatio
 		}
 		out := &tail{}
 		cmdCtx, cancel := context.WithTimeout(ctx, time.Duration(o.TimeoutMS)*time.Millisecond)
-		code, err := reconcile.RunVerification(cmdCtx, k.wrap(o.Command), work, env, out)
+		var code int
+		if k.Profile != nil {
+			code, err = k.Profile.run(cmdCtx, o.Command, work, env, out)
+		} else {
+			code, err = reconcile.RunVerification(cmdCtx, k.wrap(o.Command), work, env, out)
+		}
 		cancel()
+		if errors.Is(err, errSandbox) {
+			fmt.Fprintf(k.Log, "seigo verifier: %v\n", err)
+			return nil, errSandbox
+		}
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
