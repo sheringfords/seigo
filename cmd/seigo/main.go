@@ -22,6 +22,7 @@ import (
 	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/engine"
 	"github.com/sheringfords/seigo/internal/guard"
+	"github.com/sheringfords/seigo/internal/ifc"
 	"github.com/sheringfords/seigo/internal/mcp"
 	"github.com/sheringfords/seigo/internal/notify"
 	"github.com/sheringfords/seigo/internal/proof"
@@ -1047,7 +1048,8 @@ func cmdServe(args []string) int {
 	operatorToken := fs.String("operator-token", "", "Bearer token for operator role (or set SEIGO_OPERATOR_TOKEN)")
 	operatorTokens := fs.String("operator-tokens", "", "named operator tokens as principal:token,principal2:token2")
 	allowInsecure := fs.Bool("allow-insecure-no-auth", false, "allow binding non-loopback address without auth tokens")
-	allowShell := fs.Bool("allow-shell-actions", false, "let HTTP approve/probe routes execute configured shell actions on this host (NOT sandboxed; no credential isolation)")
+	allowShell := fs.Bool("allow-shell-actions", false, "let the HTTP approve, probe, repair and compensate routes execute configured shell actions on this host (NOT sandboxed; no credential isolation)")
+	appaBits := fs.Int64("appa-default-budget-bits", ifc.DefaultBudgetBits, "bits that one principal's child scopes may let through, for good, without an operator's grant (overrides appa_budget_bits; 0: none)")
 	allowShadowVerify := fs.Bool("allow-local-shadow-verify", false, "let authenticated operators run a shadow session's verify command on this host (runs agent-written code, NOT sandboxed)")
 	tlsCert := fs.String("tls-cert", "", "server certificate PEM (requires --tls-key and --mtls-client-ca)")
 	tlsKey := fs.String("tls-key", "", "server private key PEM")
@@ -1063,6 +1065,17 @@ func cmdServe(args []string) int {
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
+
+	if *appaBits < 0 || *appaBits > ifc.MaxGrantBits {
+		fmt.Fprintf(os.Stderr, "error: --appa-default-budget-bits must be 0..%d\n", ifc.MaxGrantBits)
+		return 2
+	}
+	var appaOverride *int64 // only a flag that was given overrides seigo.yaml
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "appa-default-budget-bits" {
+			appaOverride = appaBits
+		}
+	})
 
 	tlsEnabled := *tlsCert != "" || *tlsKey != "" || *clientCA != ""
 	var tlsConfig *tls.Config
@@ -1247,6 +1260,7 @@ func cmdServe(args []string) int {
 		Version:       version,
 		// Shell actions are unsandboxed; server.New prints a loud warning when on.
 		AllowShellActions: *allowShell,
+		APPABudgetBits:    appaOverride,
 
 		AllowLocalShadowVerify: *allowShadowVerify,
 	})

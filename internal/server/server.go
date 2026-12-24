@@ -80,6 +80,8 @@ type Options struct {
 	// as the server's OS user and can read any file that user can read,
 	// including file-provider secrets. It gives no credential isolation.
 	AllowShellActions bool
+	// APPABudgetBits overrides appa_budget_bits of the configuration.
+	APPABudgetBits *int64
 	// AllowLocalShadowVerify lets authenticated operators run the verify
 	// command of a shadow app on this host. Off by default. The command is NOT
 	// sandboxed and usually runs code that an agent wrote.
@@ -253,6 +255,9 @@ func New(opts Options) *Server {
 	allowance := int64(ifc.DefaultBudgetBits)
 	if s.cfg != nil && s.cfg.APPABudgetBits != nil {
 		allowance = *s.cfg.APPABudgetBits
+	}
+	if opts.APPABudgetBits != nil {
+		allowance = *opts.APPABudgetBits
 	}
 	s.ifcScopes.UseLedger(opts.Identity, allowance)
 	s.ifcEnvelopeKeys = append([]ed25519.PublicKey(nil), opts.IFCEnvelopeKeys...)

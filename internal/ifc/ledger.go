@@ -31,8 +31,12 @@ import (
 )
 
 const (
-	// DefaultBudgetBits is what a principal may spend without a grant.
-	DefaultBudgetBits = 1024
+	// DefaultBudgetBits is what a principal may spend without a grant, for
+	// good. It was chosen by measurement (TestDefaultBudgetScenarios): it holds
+	// 30 ordinary child scopes, and leaves half of a 256-bit secret unknown to
+	// a parent that spends all of it on exfiltration. It does not protect a
+	// secret of 128 bits or fewer.
+	DefaultBudgetBits = 128
 	// MaxGrantBits bounds one grant, and the configured allowance.
 	MaxGrantBits = 1 << 20
 	// DefaultGrantTTL and MaxGrantTTL bound the life of a declassifying grant.
