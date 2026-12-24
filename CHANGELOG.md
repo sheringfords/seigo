@@ -36,7 +36,7 @@
 - CI runs the PostgreSQL shadow tests, and the Docker and `unshare` profiles for
   real.
 - **A bit ledger for child scopes.** Every `POST /v1/ifc/scopes` is charged to
-  its principal, for good. The allowance is `appa_budget_bits` (default 128;
+  its principal, for good. The allowance is `appa_budget_bits` (default 64;
   `seigo serve --appa-default-budget-bits` overrides it).
   Operators add to it, or allow named labels to be declassified, with `POST
   /v1/ifc/budget-grants`. `GET /v1/ifc/budget` shows it. See RFC-004 §2.1.
@@ -54,7 +54,7 @@
     (`POST /v1/shadow/sessions/{id}/evidence`);
   - `seigo inference serve`, opt-in: request priorities for vLLM and SGLang, and
     drafted reads.
-- 92 mutants cover the above (313 overlay mutants in total). See evidence §2.12
+- 96 mutants cover the above (317 overlay mutants in total). See evidence §2.12
   to §2.15 for tests and gaps.
 
 ### Changed
@@ -76,7 +76,8 @@
     themselves within five minutes;
   - the target sees the key with its tenant inside `X-Seigo-Fence-Token`.
 - **A child scope no longer declassifies.** If the child saw `secret`,
-  `secret:*` or `domain:*` data, those labels follow its value into the parent,
+  `secret:*` or `domain:*` data, those labels follow its outcome (a value, a
+  refusal, or the end of its time without an exit) into the parent,
   whose egress may then be blocked. To avoid that, fork under a grant that
   names the labels.
 - Every refused exit of a child scope is `403 appa_exit_refused` without

@@ -1830,8 +1830,8 @@ var mutants = []mutant{
 	{
 		name: "closed child scope refunded", invariant: "I7",
 		file: "internal/ifc/scope.go",
-		old:  "\t\t\tdelete(rec.Active, out.ID)\n",
-		new:  "\t\t\tdelete(rec.Active, out.ID)\n\t\t\trec.SpentMbt -= out.ChargedMillibits\n",
+		old:  "\t\t\tdelete(rec.Active, id)\n",
+		new:  "\t\t\tdelete(rec.Active, id)\n\t\t\trec.SpentMbt = 0\n",
 		pkg:  "./internal/ifc", run: "^TestLedgerIsCumulativeAndNeverRefunds$",
 	},
 	{
@@ -2157,10 +2157,10 @@ var mutants = []mutant{
 		pkg:  "./internal/server", run: "^TestTxCompensateNeedsShellActions$",
 	},
 	{
-		name: "default allowance lets a 256-bit secret out", invariant: "I7",
+		name: "default allowance lets a 128-bit secret out", invariant: "I7",
 		file: "internal/ifc/ledger.go",
-		old:  "DefaultBudgetBits = 128",
-		new:  "DefaultBudgetBits = 1024",
+		old:  "DefaultBudgetBits = 64",
+		new:  "DefaultBudgetBits = 128",
 		pkg:  "./internal/ifc", run: "^TestDefaultBudgetScenarios$",
 	},
 	{
@@ -2247,6 +2247,34 @@ var mutants = []mutant{
 		old:  "if err != nil || strings.ContainsAny(",
 		new:  "if err != nil || false && strings.ContainsAny(",
 		pkg:  "./cmd/seigo", run: "^TestRecipes$",
+	},
+	{
+		name: "expired child scope leaves its parent clean", invariant: "I7",
+		file: "internal/ifc/scope.go",
+		old:  "\t\tif !carried.IsEmpty() {\n",
+		new:  "\t\tif !carried.IsEmpty() && c.State != ScopeActive {\n",
+		pkg:  "./internal/server", run: "^TestAPPAExpiryTaintsTheParentLive$",
+	},
+	{
+		name: "expired child scope drops out of the index unnoticed", invariant: "I7",
+		file: "internal/ifc/ledger.go",
+		old:  "\t\tif err := fn(rec); err != nil {\n",
+		new:  "\t\tfor id, exp := range rec.Active {\n\t\t\tif !m.now().Before(exp) {\n\t\t\t\tdelete(rec.Active, id)\n\t\t\t}\n\t\t}\n\t\tif err := fn(rec); err != nil {\n",
+		pkg:  "./internal/ifc", run: "^TestExpiredScopeTaintsTheParent$",
+	},
+	{
+		name: "restriction lifted before the parent is tainted", invariant: "I7",
+		file: "internal/ifc/scope.go",
+		old:  "\t\treturn carried, drop()\n",
+		new:  "\t\treturn LabelSet{}, drop()\n",
+		pkg:  "./internal/ifc", run: "^TestExpiredScopeTaintsTheParent$",
+	},
+	{
+		name: "step with an earlier run of other arguments fails its workflow", invariant: "AD2",
+		file: "internal/adapters/workflow/workflow.go",
+		old:  "if r.Outcome == effect.Refused && diverged[r.Code] {",
+		new:  "if false && diverged[r.Code] {",
+		pkg:  "./internal/adapters/workflow", run: "^TestChangedStepDoesNotFailLive$",
 	},
 }
 
