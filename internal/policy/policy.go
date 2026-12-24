@@ -38,6 +38,20 @@ type Result struct {
 	MatchedRule   string   `json:"matched_rule,omitempty"`
 	OpenUncertain int      `json:"open_uncertain,omitempty"`
 	RunsInWindow  int      `json:"runs_in_window,omitempty"`
+	// Classifier is set when the optional risk classifier was asked.
+	Classifier *ClassifierVerdict `json:"classifier,omitempty"`
+}
+
+// ClassifierVerdict is what the risk classifier said about a call. It is not
+// reproducible, so it is recorded: together with PolicyDecision, which is, it
+// determines the decision.
+type ClassifierVerdict struct {
+	URLDigest      string   `json:"classifier_url_digest"` // hex SHA-256 of the configured URL
+	PolicyDecision Decision `json:"policy_decision"`
+	// Opinion is the classifier's, or the fail mode's when Usable is false.
+	Opinion Decision `json:"opinion"`
+	Usable  bool     `json:"usable"`
+	Reason  string   `json:"reason,omitempty"`
 }
 
 // CircuitStatus reports live circuit breaker state for Control Plane / UI display.
@@ -86,8 +100,44 @@ func EvaluateDeny(pol *config.PolicyConfig, params map[string]any) (Result, erro
 	return Result{Decision: DecisionAllow}, nil
 }
 
+// Evaluate is EvaluateAt with the wall clock.
 func Evaluate(
 	ctx context.Context,
+	be store.Backend,
+	actionName string,
+	pol *config.PolicyConfig,
+	params map[string]any,
+	defaultRequireApproval bool,
+) (Result, error) {
+	return EvaluateAt(ctx, time.Now(), be, actionName, pol, params, defaultRequireApproval)
+}
+
+// decodeStamps reads the admission times of a rate window as Unix nanoseconds.
+// Older versions wrote RFC 3339 strings of varying width, which do not sort as
+// text ("...05Z" is after "...05.5Z").
+func decodeStamps(raw []byte) ([]int64, error) {
+	var items []json.RawMessage
+	if err := json.Unmarshal(raw, &items); err != nil {
+		return nil, err
+	}
+	out := make([]int64, len(items))
+	for i, item := range items {
+		if json.Unmarshal(item, &out[i]) == nil {
+			continue
+		}
+		var ts time.Time
+		if err := json.Unmarshal(item, &ts); err != nil {
+			return nil, err
+		}
+		out[i] = ts.UnixNano()
+	}
+	return out, nil
+}
+
+// EvaluateAt evaluates pol at the caller's time now.
+func EvaluateAt(
+	ctx context.Context,
+	now time.Time,
 	be store.Backend,
 	actionName string,
 	pol *config.PolicyConfig,
@@ -137,9 +187,8 @@ func Evaluate(
 			return Result{Decision: DecisionCircuitOpen, Reason: "invalid policy window"},
 				fmt.Errorf("%w: invalid policy window %q", ErrCircuitBreakerOpen, pol.Window)
 		}
-		now := time.Now().UTC()
-		nowStr := now.Format(time.RFC3339Nano)
-		sinceStr := now.Add(-win).Format(time.RFC3339Nano)
+		now = now.UTC()
+		since := now.Add(-win).UnixNano()
 		sinceDB := now.Add(-win).Format("2006-01-02T15:04:05.000000Z")
 		dbCount, dbErr := be.CountRunsSince(ctx, actionName, sinceDB)
 		if dbErr != nil {
@@ -149,15 +198,16 @@ func Evaluate(
 		var countInWin int
 		errRateExceeded := errors.New("rate_limit_exceeded")
 		rlErr := be.UpdateKV(ctx, "rate_limits", actionName, func(cur []byte, exists bool) ([]byte, error) {
-			var stamps []string
+			var stamps []int64
 			if exists && len(cur) > 0 {
-				if err := json.Unmarshal(cur, &stamps); err != nil {
+				var err error
+				if stamps, err = decodeStamps(cur); err != nil {
 					return nil, err
 				}
 			}
-			active := make([]string, 0, len(stamps)+1)
+			active := make([]int64, 0, len(stamps)+1)
 			for _, ts := range stamps {
-				if ts >= sinceStr {
+				if ts >= since {
 					active = append(active, ts)
 				}
 			}
@@ -168,7 +218,7 @@ func Evaluate(
 			if countInWin >= pol.MaxRunsPerWindow {
 				return nil, errRateExceeded
 			}
-			active = append(active, nowStr)
+			active = append(active, now.UnixNano())
 			return json.Marshal(active)
 		})
 		if errors.Is(rlErr, errRateExceeded) {

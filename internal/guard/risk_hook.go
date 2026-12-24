@@ -3,6 +3,8 @@ package guard
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +16,8 @@ import (
 
 	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/policy"
+	"github.com/sheringfords/seigo/internal/proof"
+	"github.com/sheringfords/seigo/internal/store"
 )
 
 // The risk hook asks a classifier on this machine, which may be a model, for
@@ -52,6 +56,8 @@ func TightenRisk(ctx context.Context, cfg *config.Config, req RiskRequest, res p
 		return res, nil
 	}
 	req.Decision = strings.ToLower(string(res.Decision))
+	url := sha256.Sum256([]byte(cfg.RiskClassifierURL))
+	verdict := &policy.ClassifierVerdict{URLDigest: hex.EncodeToString(url[:]), PolicyDecision: res.Decision}
 	opinion, reason, err := askRisk(ctx, cfg, req)
 	if err != nil {
 		opinion, reason = policy.DecisionRequireApproval, "the risk classifier gave no usable answer: "+err.Error()
@@ -59,11 +65,40 @@ func TightenRisk(ctx context.Context, cfg *config.Config, req RiskRequest, res p
 			opinion = policy.DecisionDeny
 		}
 	}
+	verdict.Opinion, verdict.Usable, verdict.Reason = opinion, err == nil, reason
 	out := tighten(res, opinion, reason)
+	out.Classifier = verdict
 	if out.Decision == policy.DecisionDeny {
 		return out, fmt.Errorf("%w: %s", policy.ErrPolicyDenied, out.Reason)
 	}
 	return out, nil
+}
+
+// EventRiskClassified records what the classifier said about a run. An auditor
+// can recompute the decision from it without asking the classifier again: it
+// is the stricter of policy_decision and opinion.
+const EventRiskClassified = "risk_classified"
+
+// DecideRisk is TightenRisk for a stored run: it also appends the verdict to
+// the run's signed events, for a refusal too. A verdict that cannot be recorded
+// is a refusal.
+func DecideRisk(ctx context.Context, cfg *config.Config, be store.Backend, id *proof.Identity, run store.RunRecord, at time.Time, req RiskRequest, res policy.Result) (policy.Result, error) {
+	out, err := TightenRisk(ctx, cfg, req, res)
+	v := out.Classifier
+	if v == nil {
+		return out, err
+	}
+	if _, aErr := be.AppendEvent(ctx, id, proof.Event{
+		RunID: run.ID, ActionName: run.ActionName, IdempotencyKey: run.IdempotencyKey, EventType: EventRiskClassified,
+		TimestampUTC: at.UTC().Format("2006-01-02T15:04:05.000000Z"), Actor: RiskRule,
+		Summary: fmt.Sprintf("Risk classifier: %s, policy: %s, decision: %s", v.Opinion, v.PolicyDecision, out.Decision),
+		Details: map[string]any{"classifier_url_digest": v.URLDigest, "policy_decision": string(v.PolicyDecision), "opinion": string(v.Opinion),
+			"usable": v.Usable, "reason": v.Reason, "decision": string(out.Decision)},
+	}); aErr != nil {
+		out.Decision, out.MatchedRule, out.Reason = policy.DecisionDeny, RiskRule, "the risk classifier's verdict cannot be recorded"
+		return out, fmt.Errorf("%w: %s: %v", policy.ErrPolicyDenied, out.Reason, aErr)
+	}
+	return out, err
 }
 
 // tighten is the invariant: the stricter of the two decisions counts, and on a
