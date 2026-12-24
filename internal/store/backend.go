@@ -27,13 +27,17 @@ type Backend interface {
 	GetResourceFrontier(ctx context.Context, tenant, resource string) (ResourceFrontier, bool, error)
 	ClaimTransition(ctx context.Context, runID, fromState, toState string, dispatchPID int, errorSummary, updatedAt string) (bool, error)
 	TransitionRunState(ctx context.Context, runID, fromState, toState, errorSummary, updatedAt string) (bool, error)
-	ClaimDispatchLease(ctx context.Context, runID, fromState, ownerID, leaseExpiresAt, updatedAt string) (int64, bool, error)
+	// ClaimDispatchLease moves a run to DISPATCHED. With limits it fails with
+	// ErrCircuitFull instead when the runs that are UNCERTAIN or DISPATCHED
+	// already fill one; the count and the claim are one atomic step.
+	ClaimDispatchLease(ctx context.Context, runID, fromState, ownerID, leaseExpiresAt, updatedAt string, limits ...CircuitLimit) (int64, bool, error)
 	RenewDispatchLease(ctx context.Context, runID, ownerID string, generation int64, leaseExpiresAt, updatedAt string) (bool, error)
 	CompleteDispatchedRun(ctx context.Context, ownerID string, generation int64, r RunRecord) error
 	UpdateRun(ctx context.Context, r RunRecord) error
 	GetRunByID(ctx context.Context, id string) (*RunRecord, error)
 	GetRunByIdempotencyKey(ctx context.Context, key string) (*RunRecord, error)
 	ListRuns(ctx context.Context, limit int) ([]RunRecord, error)
+	ListTenantRuns(ctx context.Context, tenant string, limit int) ([]RunRecord, error)
 	CountRunsSince(ctx context.Context, actionName, sinceUTC string) (int, error)
 	CountOpenUncertain(ctx context.Context, actionName string) (int, error)
 	AppendEvent(ctx context.Context, id *proof.Identity, ev proof.Event) (proof.Event, error)

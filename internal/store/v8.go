@@ -117,7 +117,7 @@ func (s *Store) GetResourceFrontier(ctx context.Context, tenant, resource string
 	}
 	var out ResourceFrontier
 	var ep int64
-	err := s.db.QueryRowContext(ctx, `SELECT epoch, run_id, updated_at FROM resource_frontiers WHERE tenant_id = ? AND resource_key = ?`, tenant, resource).Scan(&ep, &out.RunID, &out.UpdatedAt)
+	err := s.rdb.QueryRowContext(ctx, `SELECT epoch, run_id, updated_at FROM resource_frontiers WHERE tenant_id = ? AND resource_key = ?`, tenant, resource).Scan(&ep, &out.RunID, &out.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ResourceFrontier{}, false, nil
 	}

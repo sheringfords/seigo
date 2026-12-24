@@ -216,11 +216,9 @@ func (s *Store) GetWorkloadEnrollment(ctx context.Context, workloadID string) (*
 	var out *WorkloadEnrollmentRow
 	var exists bool
 	err := retryBusy(ctx, func() error {
-		s.mu.Lock()
-		defer s.mu.Unlock()
 		var r WorkloadEnrollmentRow
 		var rev int
-		err := s.db.QueryRowContext(ctx, `
+		err := s.rdb.QueryRowContext(ctx, `
 			SELECT workload_id, profile, boot_id, jkt, incarnation, authority_incarnation, revoked, updated_at
 			FROM workload_enrollments WHERE workload_id = ?`, workloadID).Scan(
 			&r.WorkloadID, &r.Profile, &r.BootID, &r.JKT, &r.Incarnation, &r.AuthorityIncarnation, &rev, &r.UpdatedAt,
@@ -270,9 +268,7 @@ func (s *Store) IsPrincipalRevoked(ctx context.Context, principal string) (strin
 	var reason string
 	var revoked bool
 	err := retryBusy(ctx, func() error {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		err := s.db.QueryRowContext(ctx, `SELECT reason FROM revoked_principals WHERE principal = ?`, principal).Scan(&reason)
+		err := s.rdb.QueryRowContext(ctx, `SELECT reason FROM revoked_principals WHERE principal = ?`, principal).Scan(&reason)
 		if errors.Is(err, sql.ErrNoRows) {
 			revoked = false
 			return nil

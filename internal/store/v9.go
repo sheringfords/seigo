@@ -37,8 +37,8 @@ func V9SQLiteMigrationsSQL() []string {
 }
 
 // V9PostgresMigrationsSQL returns the PostgreSQL statements of migration v9.
-// They run on every open, so the backfill touches only rows that name a
-// tenant and do not carry it yet. PostgreSQL cannot process JSON that holds
+// Versions before v11 ran them on every open, so the backfill touches only rows
+// that name a tenant and do not carry it yet. PostgreSQL cannot process JSON that holds
 // an escaped NUL; such a row is marked unreadable.
 func V9PostgresMigrationsSQL() []string {
 	return []string{

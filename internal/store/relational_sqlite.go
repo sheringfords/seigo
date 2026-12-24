@@ -152,8 +152,6 @@ func (s *Store) InsertMemoryEntry(ctx context.Context, row MemoryEntryRow, perPr
 func (s *Store) QueryMemoryEntries(ctx context.Context, principal string, includeQuarantined bool) ([]MemoryEntryRow, error) {
 	var out []MemoryEntryRow
 	err := retryBusy(ctx, func() error {
-		s.mu.Lock()
-		defer s.mu.Unlock()
 		query := `
 			SELECT id, principal, session_id, branch_id, epoch, tx_id,
 			       entry_kind, provenance, content, taint_labels_json,
@@ -165,7 +163,7 @@ func (s *Store) QueryMemoryEntries(ctx context.Context, principal string, includ
 			query += ` AND quarantined = 0`
 		}
 		query += ` ORDER BY sequence DESC`
-		rows, err := s.db.QueryContext(ctx, query, principal)
+		rows, err := s.rdb.QueryContext(ctx, query, principal)
 		if err != nil {
 			return err
 		}
@@ -342,9 +340,7 @@ func (s *Store) UpsertProvenanceNode(ctx context.Context, row ProvenanceRow) err
 func (s *Store) ListProvenanceNodes(ctx context.Context) ([]ProvenanceRow, error) {
 	var out []ProvenanceRow
 	err := retryBusy(ctx, func() error {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		rows, err := s.db.QueryContext(ctx, `SELECT id, agent_id, run_id, tx_id, parent_agent_id, parent_run_id, target, recorded_at FROM airlock_provenance`)
+		rows, err := s.rdb.QueryContext(ctx, `SELECT id, agent_id, run_id, tx_id, parent_agent_id, parent_run_id, target, recorded_at FROM airlock_provenance`)
 		if err != nil {
 			return err
 		}
@@ -389,9 +385,7 @@ func (s *Store) UpsertQuarantines(ctx context.Context, rows []QuarantineRow) err
 func (s *Store) ListActiveQuarantines(ctx context.Context) ([]QuarantineRow, error) {
 	var out []QuarantineRow
 	err := retryBusy(ctx, func() error {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		rows, err := s.db.QueryContext(ctx, `SELECT target_id, kind, reason, actor, quarantined_at, active FROM airlock_quarantines WHERE active = 1`)
+		rows, err := s.rdb.QueryContext(ctx, `SELECT target_id, kind, reason, actor, quarantined_at, active FROM airlock_quarantines WHERE active = 1`)
 		if err != nil {
 			return err
 		}
@@ -424,8 +418,6 @@ func (s *Store) IsAnyQuarantined(ctx context.Context, targetIDs []string) (strin
 	var hitID, hitReason string
 	var found bool
 	err := retryBusy(ctx, func() error {
-		s.mu.Lock()
-		defer s.mu.Unlock()
 		placeholders := make([]string, len(clean))
 		args := make([]any, len(clean))
 		for i, id := range clean {
@@ -433,7 +425,7 @@ func (s *Store) IsAnyQuarantined(ctx context.Context, targetIDs []string) (strin
 			args[i] = id
 		}
 		q := fmt.Sprintf(`SELECT target_id, reason FROM airlock_quarantines WHERE active = 1 AND target_id IN (%s) LIMIT 1`, strings.Join(placeholders, ","))
-		err := s.db.QueryRowContext(ctx, q, args...).Scan(&hitID, &hitReason)
+		err := s.rdb.QueryRowContext(ctx, q, args...).Scan(&hitID, &hitReason)
 		if errors.Is(err, sql.ErrNoRows) {
 			found = false
 			return nil
@@ -482,11 +474,9 @@ func (s *Store) GetLease(ctx context.Context, leaseID string) (*LeaseRow, bool, 
 	var out *LeaseRow
 	var exists bool
 	err := retryBusy(ctx, func() error {
-		s.mu.Lock()
-		defer s.mu.Unlock()
 		var r LeaseRow
 		var rev int
-		err := s.db.QueryRowContext(ctx, `
+		err := s.rdb.QueryRowContext(ctx, `
 			SELECT lease_id, parent_id, lease_json, used_calls, max_calls, revoked, expires_at, updated_at
 			FROM capability_leases WHERE lease_id = ?`, leaseID).Scan(
 			&r.LeaseID, &r.ParentID, &r.LeaseJSON, &r.UsedCalls, &r.MaxCalls, &rev, &r.ExpiresAt, &r.UpdatedAt,
@@ -510,9 +500,7 @@ func (s *Store) GetLease(ctx context.Context, leaseID string) (*LeaseRow, bool, 
 func (s *Store) ListLeases(ctx context.Context) ([]LeaseRow, error) {
 	var out []LeaseRow
 	err := retryBusy(ctx, func() error {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		rows, err := s.db.QueryContext(ctx, `
+		rows, err := s.rdb.QueryContext(ctx, `
 			SELECT lease_id, parent_id, lease_json, used_calls, max_calls, revoked, expires_at, updated_at
 			FROM capability_leases`)
 		if err != nil {
@@ -600,9 +588,7 @@ func (s *Store) RevokeLease(ctx context.Context, leaseID string, nowUTC string) 
 func (s *Store) GetRevocationSeq(ctx context.Context) (uint64, error) {
 	var seq uint64
 	err := retryBusy(ctx, func() error {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		err := s.db.QueryRowContext(ctx, `SELECT revocation_seq FROM capability_revocation_meta WHERE id = 1`).Scan(&seq)
+		err := s.rdb.QueryRowContext(ctx, `SELECT revocation_seq FROM capability_revocation_meta WHERE id = 1`).Scan(&seq)
 		if errors.Is(err, sql.ErrNoRows) {
 			seq = 0
 			return nil
@@ -663,9 +649,7 @@ func (s *Store) PruneDPoPJTI(ctx context.Context, nowUTC string) (int64, error) 
 func (s *Store) CountDPoPJTI(ctx context.Context) (int64, error) {
 	var count int64
 	err := retryBusy(ctx, func() error {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		return s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM dpop_jti_replay`).Scan(&count)
+		return s.rdb.QueryRowContext(ctx, `SELECT COUNT(*) FROM dpop_jti_replay`).Scan(&count)
 	})
 	return count, err
 }
@@ -772,10 +756,8 @@ func (s *Store) GetLeaderLease(ctx context.Context, name string) (Leadership, bo
 	var out Leadership
 	var exists bool
 	err := retryBusy(ctx, func() error {
-		s.mu.Lock()
-		defer s.mu.Unlock()
 		var expStr string
-		err := s.db.QueryRowContext(ctx, `SELECT owner, epoch, expires_at, authority_incarnation FROM leader_leases WHERE name = ?`, name).Scan(
+		err := s.rdb.QueryRowContext(ctx, `SELECT owner, epoch, expires_at, authority_incarnation FROM leader_leases WHERE name = ?`, name).Scan(
 			&out.Owner, &out.Epoch, &expStr, &out.AuthorityIncarnation,
 		)
 		if errors.Is(err, sql.ErrNoRows) {
@@ -837,9 +819,7 @@ func (s *Store) ListDueWebhookOutbox(ctx context.Context, nowUTC string, limit i
 	}
 	var out []OutboxRow
 	err := retryBusy(ctx, func() error {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		rows, err := s.db.QueryContext(ctx, `
+		rows, err := s.rdb.QueryContext(ctx, `
 			SELECT id, event_id, kind, url, format, chat_id, event_json,
 			       status, attempts, max_attempts, next_attempt_at, expires_at,
 			       last_error, created_at, updated_at
