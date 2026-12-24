@@ -1445,8 +1445,8 @@ var mutants = []mutant{
 	{
 		name: "database copy sent to a revoked worker", invariant: "SP5 (isolation)",
 		file: "internal/shadow/worker.go",
-		old:  "if _, _, err := m.Worker(o.WorkerID); err != nil {",
-		new:  "if _, _, err := m.Worker(o.WorkerID); false && err != nil {",
+		old:  "incarnation, _, err := m.Worker(o.WorkerID)\n\tif err != nil {",
+		new:  "incarnation, _, err := m.Worker(o.WorkerID)\n\tif false {",
 		pkg:  "./internal/server", run: "^TestShadowVerifierForgeries$",
 	},
 	{

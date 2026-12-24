@@ -775,3 +775,63 @@ func TestRiskClassifierCanOnlyTighten(t *testing.T) {
 		t.Errorf("classifier down, fail mode deny: %d %s", r.code, r.raw)
 	}
 }
+
+// A snapshot of the verifier's machine is started a second time: two real
+// processes with one key, one incarnation and one history.
+func TestShadowClonedVerifierIsDetected(t *testing.T) {
+	w := newShadowWorld(t)
+	w.withReplay()
+	h := w.withVerifier("--allow-unsandboxed")
+	h.enroll(h.pub, "0")
+	h.start("1")
+	w.read("agent", "/customers/1")
+	id, _ := w.create("support")
+	w.changes(id, "UPDATE customers SET name = 'x' WHERE id = 9")
+	w.want(w.act("agent", id, "verify"), 200, shadow.StateVerified)
+	// A lost answer and a restart are not a copy.
+	h.tamper = func(_, _ []byte) []byte { return []byte(`{}`) }
+	h.refused(id, "malformed")
+	h.tamper = nil
+	h.stop()
+	h.start("1")
+	w.want(w.act("agent", id, "verify"), 200, shadow.StateVerified)
+
+	original, dir := h.direct, h.dir
+	h.dir = filepath.Join(t.TempDir(), "clone")
+	if err := os.CopyFS(h.dir, os.DirFS(dir)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(filepath.Join(h.dir, "worker.key"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h.start("1")
+	if h.direct == original {
+		t.Fatal("the clone did not start")
+	}
+	// The clone alone cannot be told from the original.
+	w.want(w.act("agent", id, "verify"), 200, shadow.StateVerified)
+	other, _ := w.create("support")
+	w.changes(other, "UPDATE customers SET name = 'y' WHERE id = 9")
+	// Now the original answers.
+	clone := h.direct
+	h.direct = original
+	h.refused(other, "two verifiers share this key")
+	// What the clone had passed is void, and nobody gets another copy of the
+	// database.
+	if r := w.act("steward", id, "promote"); r.code != 409 || r.Err != "witness_invalid" {
+		t.Fatalf("promoted on the word of a clone: %d %s", r.code, r.raw)
+	}
+	for _, direct := range []string{original, clone} {
+		h.direct, h.last.body = direct, nil
+		h.refused(other, "two verifiers share this key")
+		if h.last.body != nil {
+			t.Error("the database copy was sent to a verifier that has a clone")
+		}
+	}
+	// The operator keeps one of them.
+	h.enroll(h.pub, "1")
+	h.start("2")
+	w.want(w.act("agent", id, "verify"), 200, shadow.StateVerified)
+	h.direct = original
+	h.refused(other, "speaks for incarnation 1, but 2 is enrolled")
+}

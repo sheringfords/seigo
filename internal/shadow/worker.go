@@ -42,7 +42,7 @@ import (
 
 const (
 	orderSchema       = "seigo.shadow-work-order.v1"
-	attestationSchema = "seigo.shadow-worker-attestation.v1"
+	attestationSchema = "seigo.shadow-worker-attestation.v2"
 	maxOrder          = 64 << 20
 	maxAttestation    = 2 << 20
 	orderValidity     = 5 * time.Minute // to arrive, not to run
@@ -114,7 +114,13 @@ type Attestation struct {
 	Output      string   `json:"output,omitempty"`
 	ServeOutput string   `json:"serve_output,omitempty"`
 	IssuedAt    string   `json:"issued_at"`
-	Signature   string   `json:"signature"`
+	// ChainSeq counts what this incarnation signed, from 1. PrevAttestation is
+	// the chain up to the one before, "" for the first, and Recent has the
+	// digests of the last ones before this one, oldest first (chain.go).
+	ChainSeq        uint64   `json:"chain_seq"`
+	PrevAttestation string   `json:"prev_attestation_digest"`
+	Recent          []string `json:"recent_attestations,omitempty"`
+	Signature       string   `json:"signature"`
 }
 
 func (a Attestation) digest() string {
@@ -149,7 +155,7 @@ func (m *Manager) checkWorker(id string, incarnation uint64, thumbprint string) 
 }
 
 // accept checks an attestation against the order it must answer.
-func (m *Manager) accept(o workOrder, a *Attestation) (*WorkerRef, error) {
+func (m *Manager) accept(ctx context.Context, o workOrder, a *Attestation) (*WorkerRef, error) {
 	pub, err := base64.StdEncoding.Strict().DecodeString(a.PublicKey)
 	if err != nil || len(pub) != ed25519.PublicKeySize || a.Schema != attestationSchema {
 		return nil, errors.New("it is malformed")
@@ -178,6 +184,10 @@ func (m *Manager) accept(o workOrder, a *Attestation) (*WorkerRef, error) {
 		rep.Total != len(o.Replay.Items) || rep.Passed < 0 || rep.Passed > rep.Total ||
 		len(rep.Regressions) != min(maxRegressions, rep.Total-rep.Passed)) {
 		return nil, errors.New("its replay report is inconsistent")
+	}
+	// Last, so that only a genuine answer moves the chain or breaks it.
+	if err := m.followChain(ctx, a); err != nil {
+		return nil, err
 	}
 	return ref, nil
 }
@@ -263,11 +273,14 @@ func (m *Manager) order(ctx context.Context, app config.ShadowApp, o workOrder, 
 		return nil, nil, fmt.Errorf("%w: %w", ErrVerifier, err)
 	}
 	// Before the copy of production leaves this host.
-	if _, _, err := m.Worker(o.WorkerID); err != nil {
+	incarnation, _, err := m.Worker(o.WorkerID)
+	if err != nil {
+		return bad(err)
+	}
+	if err := m.checkFork(ctx, o.WorkerID, incarnation); err != nil {
 		return bad(err)
 	}
 	files := map[string]string{}
-	var err error
 	if o.Tree, err = packTree(work, filepath.Join(dir, "tree.tar")); err != nil {
 		return nil, nil, err
 	}
@@ -328,7 +341,7 @@ func (m *Manager) order(ctx context.Context, app config.ShadowApp, o workOrder, 
 	if err := dec.Decode(a); err != nil {
 		return bad(errors.New("it is malformed"))
 	}
-	ref, err := m.accept(o, a)
+	ref, err := m.accept(ctx, o, a)
 	if err != nil {
 		return bad(err)
 	}
@@ -494,7 +507,10 @@ type Worker struct {
 	Postgres *config.ShadowDatabase
 	MaxFile  int64 // default 4 GiB
 
+	chainFile string // "": the chain lasts as long as the process
+
 	mu     sync.Mutex
+	chain  chainState
 	nonces map[string]time.Time
 	busy   chan struct{}
 	once   sync.Once
@@ -636,7 +652,9 @@ func (k *Worker) handle(r *http.Request) (*Attestation, int, error) {
 	if err != nil {
 		return nil, 500, err
 	}
-	a.Signature = signWith(k.Key, a.digest())
+	if err := k.sign(a); err != nil {
+		return nil, 500, err
+	}
 	return a, 200, nil
 }
 
