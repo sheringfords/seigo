@@ -462,3 +462,44 @@ func wantUniformRefusal(t *testing.T, st int, out map[string]any) {
 		t.Fatalf("the refusal carries more than its code: %v", out)
 	}
 }
+
+// A child that saw a secret and then lets its time run out does not leave a
+// clean parent behind, whether its exit comes too late or never.
+func TestAPPAExpiryTaintsTheParentLive(t *testing.T) {
+	for name, late := range map[string]bool{"late exit": true, "no exit": false} {
+		t.Run(name, func(t *testing.T) {
+			base, applied := phaseCUpstream(t)
+			var ahead atomic.Int64
+			e, _ := openPhaseC(t, t.TempDir(), base, applied, func(o *Options) {
+				o.Now = func() time.Time { return time.Now().Add(time.Duration(ahead.Load())) }
+			})
+			sid := e.session(t, "agent-test-token")
+			hdr := map[string]string{"X-Seigo-IFC-Session": sid}
+			if st, out := e.req(t, http.MethodPost, "/proxy/hook/notify", "agent-test-token", `{"msg":"before"}`, hdr); st != http.StatusOK {
+				t.Fatalf("control: %d %v", st, out)
+			}
+			st, out := e.req(t, http.MethodPost, "/v1/ifc/scopes", "agent-test-token",
+				`{"session_id":"`+sid+`","labels":["secret","domain:hr"],"exit":{"kind":"bool"},"ttl_seconds":60}`, nil)
+			if st != http.StatusCreated {
+				t.Fatalf("fork: %d %v", st, out)
+			}
+			ahead.Store(int64(2 * time.Minute))
+			if late {
+				st, out := e.req(t, http.MethodPost, "/v1/ifc/scopes/"+out["scope_id"].(string)+"/exit", "agent-test-token", `{"value":true}`, nil)
+				wantUniformRefusal(t, st, out)
+			}
+			before := applied.Load()
+			for range 2 { // the first settles the scope, the second finds the parent tainted
+				st, out = e.req(t, http.MethodPost, "/proxy/hook/notify", "agent-test-token", `{"msg":"after"}`, hdr)
+				wantDeny(t, st, out, "ifc_exfiltration_blocked")
+			}
+			if applied.Load() != before {
+				t.Fatal("the parent sent data after a secret-tainted child had expired")
+			}
+			pl, err := e.s.ifcTracker.PrincipalLabels(context.Background(), "worker")
+			if err != nil || !pl.Contains(ifc.LabelSecret) || !pl.Contains("domain:hr") || len(pl.Labels()) != 2 {
+				t.Fatalf("parent labels = %v %v", pl, err)
+			}
+		})
+	}
+}
