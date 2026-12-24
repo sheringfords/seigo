@@ -41,7 +41,9 @@ func (s *Server) resolveDerivedKey(ctx context.Context, tenantID string, p authP
 	if legacy != "" && legacy != canonical {
 		scopedLegacy := scopedIdempotencyKey(tenantID, legacy)
 		if run, err := s.store.GetRunByIdempotencyKey(ctx, scopedLegacy); err == nil {
-			if !p.Enforced || run.Inputs["_seigo_submitter"] == p.Principal {
+			// A run that was admitted without authentication may be this caller's:
+			// find it, so that it is not sent a second time.
+			if sub := run.Inputs["_seigo_submitter"]; !p.Enforced || sub == "" || sub == protocol.UnauthenticatedPrincipal || sub == p.Principal {
 				return scopedLegacy, nil
 			}
 		} else if !errors.Is(err, store.ErrNotFound) {
