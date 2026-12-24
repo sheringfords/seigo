@@ -367,8 +367,13 @@ func TestSandboxProfileLive(t *testing.T) {
 	j.k.Profile = p
 	want := func(what, script string, code int) {
 		t.Helper()
-		if a := j.run(script); a.ExitCode == nil || *a.ExitCode != code {
-			t.Errorf("%s: %+v", what, a)
+		a := j.run(script)
+		got := -1
+		if a.ExitCode != nil {
+			got = *a.ExitCode
+		}
+		if a.ExitCode == nil || got != code {
+			t.Errorf("%s: exit=%d want=%d output=%q err=%v", what, got, code, a.Output, a.Failures)
 		}
 	}
 	want("the exit code", "exit 4", 4)
@@ -421,11 +426,11 @@ func TestSandboxProfileLive(t *testing.T) {
 	}
 	if name == SandboxUnshare && !p.FilesExposed() {
 		key := p.Secrets[0]
-		want("not the worker's key", "cat "+key+" 2>/dev/null", 1)
-		want("not its chain either", "cat "+p.Secrets[1]+" 2>/dev/null", 1)
-		want("not by a link", "ln -s "+key+" k && cat k 2>/dev/null", 1)
-		want("not by another name", "ln "+key+" k 2>/dev/null; cat k 2>/dev/null", 1)
-		want("not by the worker's process", "cat /proc/*/root"+key+" 2>/dev/null", 1)
+		want("not the worker's key", "cat "+key+" 2>/dev/null || exit 7", 7)
+		want("not its chain either", "cat "+p.Secrets[1]+" 2>/dev/null || exit 7", 7)
+		want("not by a link", "ln -s "+key+" k && cat k 2>/dev/null || exit 7", 7)
+		want("not by another name", "ln "+key+" k 2>/dev/null; cat k 2>/dev/null || exit 7", 7)
+		want("not by the worker's process", "cat /proc/*/root"+key+" 2>/dev/null || exit 7", 7)
 		want("no list of its directory", "ls "+secrets+" >/dev/null 2>&1 || exit 7", 7)
 		want("not to write", "sh -c 'echo x >> "+key+"' 2>/dev/null || exit 7", 7)
 		want("not to replace", "mv -f tool.sh "+key+" 2>/dev/null || exit 7", 7)
