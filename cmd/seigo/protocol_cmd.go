@@ -138,6 +138,21 @@ func writeBridgeResponse(w io.Writer, contentType string, body []byte) {
 	flush()
 }
 
+// parseAround parses flags before and after the other arguments, which it
+// returns. The flag package alone stops at the first of those.
+func parseAround(fs *flag.FlagSet, args []string) ([]string, error) {
+	var rest []string
+	for {
+		if err := fs.Parse(args); err != nil {
+			return nil, err
+		}
+		if fs.NArg() == 0 {
+			return rest, nil
+		}
+		rest, args = append(rest, fs.Arg(0)), fs.Args()[1:]
+	}
+}
+
 func cmdReceipt(args []string) int {
 	if len(args) == 0 || args[0] != "verify" {
 		fmt.Fprintln(os.Stderr, "usage: seigo receipt verify <receipt.json> --trusted-key <pub.pem> [--require-terminal]")
@@ -147,10 +162,11 @@ func cmdReceipt(args []string) int {
 	var keyPaths inputList
 	fs.Var(&keyPaths, "trusted-key", "path to pinned Ed25519 public key PEM (repeatable, required)")
 	requireTerminal := fs.Bool("require-terminal", false, "reject non-terminal execution receipts")
-	if err := fs.Parse(args[1:]); err != nil {
+	files, err := parseAround(fs, args[1:])
+	if err != nil {
 		return 2
 	}
-	if fs.NArg() != 1 {
+	if len(files) != 1 {
 		fmt.Fprintln(os.Stderr, "error: receipt file path is required")
 		return 2
 	}
@@ -172,7 +188,7 @@ func cmdReceipt(args []string) int {
 		fmt.Fprintf(os.Stderr, "error parsing trusted keys: %v\n", err)
 		return 1
 	}
-	raw, err := os.ReadFile(fs.Arg(0))
+	raw, err := os.ReadFile(files[0])
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error reading receipt: %v\n", err)
 		return 1

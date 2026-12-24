@@ -165,12 +165,40 @@ curl -fsSL https://raw.githubusercontent.com/sheringfords/seigo/main/scripts/ins
 go install github.com/sheringfords/seigo/cmd/seigo@v0.7.0
 ```
 
-### 1. Run the Headless Proxy & Control Plane (`seigo serve`)
+### 1. See the whole path (one command, nothing to set up)
 
 ```bash
-SEIGO_AGENT_TOKEN=agent-secret SEIGO_OPERATOR_TOKEN=op-secret \
-  seigo serve --listen 127.0.0.1:7700 --state .seigo
+seigo doctor --verify-first-op
 ```
+
+It starts a server and a stand-in target of its own and sends operations through them: a forbidden one is refused, one that needs approval is held, approved and sent once, a repeat is answered from the record, and the signed evidence verifies. It leaves nothing behind.
+
+### 2. Do it yourself (`seigo init`, `seigo serve`)
+
+```bash
+mkdir seigo-demo && cd seigo-demo
+seigo init --state .seigo          # writes seigo.yaml with a target "default", a signing key and a store
+seigo example-target &             # what "default" points to: it moves nothing and prints what reaches it
+
+export SEIGO_AGENT_TOKEN=$(openssl rand -hex 24) SEIGO_OPERATOR_TOKEN=$(openssl rand -hex 24)
+seigo serve --listen 127.0.0.1:7700 --state .seigo &
+sleep 2
+
+# As an agent. The policy in seigo.yaml lets 50 through, and wants a person for 500.
+pay() { curl -sS http://127.0.0.1:7700/proxy/default/pay -H "Authorization: Bearer $SEIGO_AGENT_TOKEN" \
+          -H "X-Seigo-Key: $1" -H "Content-Type: application/json" -d "{\"amount\": $2}"; echo; }
+pay order-1 50                     # sent
+pay order-1 50                     # answered from the record: the target sees one call
+pay order-2 500 | tee held.json    # held: "approval_required"
+
+# As an operator.
+RUN=$(sed 's/.*"run_id":"\([^"]*\)".*/\1/' held.json)
+curl -sS -X POST -H "Authorization: Bearer $SEIGO_OPERATOR_TOKEN" http://127.0.0.1:7700/v1/runs/$RUN/approve; echo
+```
+
+Then put your own API or MCP server under `targets:` in `seigo.yaml` and start `seigo serve` again. `seigo init --service launchd` (or `systemd`) prints a service that keeps it running. [Backup, restore and key rotation](docs/operations.md).
+
+What `seigo serve` offers:
 
 - **REST Effect Proxy:** `/proxy/<target>/*` (enforces policy, IFC, fencing, leases, semantic Git intent, zero-secret injection, and CAS durability).
 - **Streamable-HTTP MCP Proxy:** `/mcp/<target>` (preserves `Mcp-Session-Id`, `MCP-Protocol-Version`, `Last-Event-ID`, with epoch-scoped `read_only` speculative caching and `X-Seigo-Wait-Class` scheduling hints).
@@ -178,19 +206,14 @@ SEIGO_AGENT_TOKEN=agent-secret SEIGO_OPERATOR_TOKEN=op-secret \
 - **Read-Only Inspector:** `seigo-inspect` serves a loopback-only, token-authenticated dashboard for runs, sagas, receipts, and live SSE events without exposing credentials to the browser.
 - **Distributed Backend:** Pass `--dsn postgres://...` (or `SEIGO_DSN`) to use PostgreSQL (`pgx/v5`) instead of local SQLite WAL.
 
-### 2. Connect Any Remote Harness with Zero Local Secrets (`seigo connect`)
+### 3. Connect a harness, with no secret in its settings
 
 ```bash
-# Print token-free config snippet (references ${SEIGO_TOKEN}, never prints secrets):
-seigo connect --harness claude --server https://seigo.internal:7700 --target billing
-seigo connect --harness codex  --server https://seigo.internal:7700 --target billing
-seigo connect --harness http   --server https://seigo.internal:7700 --target billing
-
-# Or run the live stdio JSON-RPC <-> Streamable-HTTP bridge (handles JSON + SSE):
-SEIGO_TOKEN=agent-secret seigo connect --stdio --server https://seigo.internal:7700 --target billing
+seigo init --state .seigo --harness claude --write   # .mcp.json; it names the variable SEIGO_TOKEN, not its value
+export SEIGO_TOKEN=$SEIGO_AGENT_TOKEN                # where the harness starts
 ```
 
-`seigo init --harness <claude|codex|t3code|rex|executor>` prints a full [recipe](docs/adapters/harness-recipes.md), and `--write` creates its project files. `seigo doctor --verify-first-op` sends a first operation the whole way and checks the gate, the retry and the evidence.
+There are [recipes](docs/adapters/harness-recipes.md) for Claude Code, Codex, Cursor, OpenClaw, T3 Code, Rex and Executor. For a server elsewhere, add `--server https://seigo.internal:7700 --target <name>`. What they all start is a bridge from stdio to Seigo's HTTP: `seigo connect --stdio --server <url> --target <name>`.
 
 For local stdio MCP servers without `seigo serve`, wrap in one line:
 
@@ -200,16 +223,14 @@ seigo wrap claude -- npx -y @modelcontextprotocol/server-postgres
 seigo proxy --scope postgres -- npx -y @modelcontextprotocol/server-postgres
 ```
 
-### 3. Verify Signed Execution Receipts Offline (`seigo receipt verify`)
+### 4. Verify a signed receipt offline
 
 ```bash
-curl -sS -H "Authorization: Bearer $SEIGO_OPERATOR_TOKEN" \
-  http://127.0.0.1:7700/v1/runs/<run-id>/receipt > receipt.json
-
+curl -sS -H "Authorization: Bearer $SEIGO_OPERATOR_TOKEN" http://127.0.0.1:7700/v1/runs/$RUN/receipt > receipt.json
 seigo receipt verify receipt.json --trusted-key .seigo/signing.pub --require-terminal
 ```
 
-### 4. Reproduce Formal Verification & Deterministic Simulation
+### 5. Reproduce Formal Verification & Deterministic Simulation
 
 ```bash
 # 5,000-schedule crash & swarm fault-injection simulation (seed 20260301, 0 violations):
@@ -303,7 +324,7 @@ Seigo is honest about what a gateway kernel can and cannot prove. [The security 
 ## CLI Reference
 
 ```bash
-seigo init [--state <dir>] [--harness <claude|codex|cursor|openclaw|t3code|rex|executor> [--server <url>] [--target <name>] [--write]]
+seigo init [--state <dir>] [--harness <claude|codex|cursor|openclaw|t3code|rex|executor> [--server <url>] [--target <name>] [--write]] [--service <launchd|systemd>]
 seigo run <action> [--key <key>] [--input k=v ...] [--approve] [--state <dir>] [--webhook <url>]
 seigo status <run-id> [--state <dir>]
 seigo list [--limit N] [--state <dir>]
@@ -313,6 +334,7 @@ seigo proof <run-id> [--format terminal|markdown|json] [--state <dir>]
 seigo receipt verify <receipt.json> --trusted-key <pub.pem> [--require-terminal]
 seigo verify <proof.json> [--key signing.pub]
 seigo serve [--listen 127.0.0.1:7700] [--state <dir>] [--dsn postgres://...] [--webhook <url>] [--allow-shell-actions] [--allow-local-shadow-verify] [--appa-default-budget-bits 64]
+seigo example-target [--listen 127.0.0.1:7701]
 seigo connect --harness <claude|codex|cursor|mcp|http> --server <url> --target <name>
 seigo connect --stdio --server <url> --target <name>
 seigo proxy [--scope <name>] [--state <dir>] [--principal <name>] [--session-id <id> --epoch <n>] [--trust-tool-annotations] [--passthrough-methods m1,m2] -- <downstream-mcp-cmd> [args...]
