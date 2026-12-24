@@ -150,6 +150,22 @@ type Gateway struct {
 
 	mu    sync.Mutex
 	execs map[string]*execution
+	// byToken holds the same executions by the SHA-256 of their token. A
+	// caller cannot steer that digest, so how long a lookup takes tells nothing
+	// about a token.
+	byToken map[[32]byte]*execution
+}
+
+func (g *Gateway) put(e *execution) {
+	g.drop(e.reg.ExecutionID) // its old token stops working
+	g.execs[e.reg.ExecutionID], g.byToken[e.token] = e, e
+}
+
+func (g *Gateway) drop(id string) {
+	if e := g.execs[id]; e != nil {
+		delete(g.byToken, e.token)
+		delete(g.execs, id)
+	}
 }
 
 // New returns a gateway. controlToken is the harness's and must not reach a
@@ -161,7 +177,8 @@ func New(client *effect.Client, controlToken string, now func() time.Time) (*Gat
 	if now == nil {
 		now = time.Now
 	}
-	return &Gateway{client: client, control: sha256.Sum256([]byte(controlToken)), now: now, execs: map[string]*execution{}}, nil
+	return &Gateway{client: client, control: sha256.Sum256([]byte(controlToken)), now: now,
+		execs: map[string]*execution{}, byToken: map[[32]byte]*execution{}}, nil
 }
 
 // Handler serves /v1/executions to the harness and /v1/call to sandboxes.
@@ -220,7 +237,7 @@ func (g *Gateway) handleRegister(w http.ResponseWriter, r *http.Request) {
 	if g.execs[reg.ExecutionID] == nil && len(g.execs) >= maxExecutions {
 		for id, e := range g.execs {
 			if !now.Before(e.expires) {
-				delete(g.execs, id)
+				g.drop(id)
 			}
 		}
 		if len(g.execs) >= maxExecutions {
@@ -231,7 +248,7 @@ func (g *Gateway) handleRegister(w http.ResponseWriter, r *http.Request) {
 	// Registering again starts the program over. The old token stops working
 	// and the calls are checked against Seigo's record, not this process's.
 	e := &execution{reg: reg, token: sha256.Sum256([]byte(token)), expires: now.Add(ttl), calls: map[int]*callRecord{}}
-	g.execs[reg.ExecutionID] = e
+	g.put(e)
 	w.Header().Set("Cache-Control", "no-store")
 	reply(w, http.StatusCreated, map[string]any{"execution_id": reg.ExecutionID, "token": token, "tx_id": reg.TxID(),
 		"expires_at": e.expires.UTC().Format(time.RFC3339)})
@@ -332,12 +349,7 @@ func divergedDetail(seq int) string {
 func (g *Gateway) admit(token [32]byte, req callRequest, digest string) (e *execution, status int, code, detail string) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	for _, x := range g.execs {
-		if subtle.ConstantTimeCompare(token[:], x.token[:]) == 1 {
-			e = x
-		}
-	}
-	if e == nil {
+	if e = g.byToken[token]; e == nil {
 		return nil, http.StatusUnauthorized, "unauthorized", "unknown execution token"
 	}
 	if e.revoked || !g.now().Before(e.expires) {
