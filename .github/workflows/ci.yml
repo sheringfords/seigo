@@ -49,6 +49,24 @@ jobs:
         env:
           SEIGO_TEST_PG_DSN: postgres://postgres:postgres@127.0.0.1:5432/seigo_test?sslmode=disable
         run: go test -race -count=1 -v ./internal/store/...
+      # Last user of the database: these tests create roles and databases, and
+      # close every database of the cluster to PUBLIC, as Seigo asks for.
+      - name: PostgreSQL Shadow Production Tests
+        env:
+          SEIGO_SHADOW_PG_DSN: postgres://postgres:postgres@127.0.0.1:5432/postgres?sslmode=disable
+          SEIGO_SHADOW_PG_BIN: /usr/lib/postgresql/16/bin
+        shell: bash # with pipefail
+        run: |
+          # pg_dump and pg_restore must have the server's major version.
+          test -x "$SEIGO_SHADOW_PG_BIN/pg_dump" || { sudo apt-get update && sudo apt-get install -y postgresql-client-16; }
+          go test -race -count=1 -v -p 1 -run '^(TestShadow.*Postgres.*|TestPostgresDigests)$' ./internal/server ./internal/shadow | tee "$RUNNER_TEMP/pg-shadow.log"
+          # A test that skips itself is not a passed test here.
+          ! grep -q -- '--- SKIP' "$RUNNER_TEMP/pg-shadow.log"
+      - name: Verifier sandbox profile on real Docker
+        env:
+          SEIGO_TEST_SANDBOX: docker
+          SEIGO_TEST_SANDBOX_IMAGE: postgres:16
+        run: go test -count=1 -v -run '^TestSandboxProfileLive$' ./internal/shadow
       - name: Deterministic 5,000-schedule simulation
         run: make sim
       - name: Build static binary & stress tests
