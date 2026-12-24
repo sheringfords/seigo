@@ -68,7 +68,7 @@ func TestTenantBinding_ForgedTenantCannotReplanRefund(t *testing.T) {
 	ts := tenantBoundServer(t, upstream.URL, AuthConfig{
 		AgentTokens:      map[string]string{"acme-token": "acme-agent", "evil-token": "evil-agent"},
 		OperatorTokens:   map[string]string{"operator-test-token": "supervisor"},
-		PrincipalTenants: map[string]string{"acme-agent": "acme", "evil-agent": "evil"},
+		PrincipalTenants: map[string]string{"acme-agent": "acme", "evil-agent": "evil", "supervisor": "default"},
 	})
 
 	// The header may be absent (the bound tenant is used) or equal to it.

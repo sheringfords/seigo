@@ -868,10 +868,20 @@ func (e *Engine) claimAndDispatch(
 	// Mark active BEFORE claiming DISPATCHED so a concurrent in-process caller
 	// seeing DISPATCHED immediately knows this run is live, not crashed.
 	e.markActive(run.ID)
-	gen, claimed, err := e.Store.ClaimDispatchLease(ctx, run.ID, expectedFromState, e.ownerID, leaseExp, now)
+	gen, claimed, err := e.Store.ClaimDispatchLease(ctx, run.ID, expectedFromState, e.ownerID, leaseExp, now, e.circuitLimits(run.ActionName, expectedFromState, act)...)
 	if err != nil {
 		e.unmarkActive(run.ID)
 		e.guardKernel().AbortFence(fenceTok)
+		if errors.Is(err, store.ErrCircuitFull) {
+			// Nothing was run and the runs in flight may settle, so the same
+			// key may try again.
+			if expectedFromState == StatePending {
+				if _, tErr := e.Store.TransitionRunState(ctx, run.ID, StatePending, StateRetryableConflict, err.Error(), nowUTC()); tErr != nil {
+					return nil, fmt.Errorf("persist circuit refusal: %w", tErr)
+				}
+			}
+			return nil, fmt.Errorf("%w: %v", policy.ErrCircuitBreakerOpen, err)
+		}
 		return nil, fmt.Errorf("claim dispatch lease: %w", err)
 	}
 	if !claimed {
@@ -1560,6 +1570,18 @@ func truncate(s string, max int) string {
 		return s
 	}
 	return s[:max] + "...[truncated]"
+}
+
+// circuitLimits are the limits for claiming a run. An approved run has none:
+// its operator decided about this one run.
+func (e *Engine) circuitLimits(actionName, fromState string, act config.Action) []store.CircuitLimit {
+	if fromState == StateAwaitingApproval {
+		return nil
+	}
+	if e.Config == nil {
+		return policy.CircuitLimits(actionName, act.Policy)
+	}
+	return policy.CircuitLimits(actionName, e.Config.CircuitBreaker, act.Policy)
 }
 
 // evaluate applies the action's policy, and then the optional risk classifier,

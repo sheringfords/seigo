@@ -3,15 +3,20 @@ package engine_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/engine"
+	"github.com/sheringfords/seigo/internal/policy"
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/store"
 )
@@ -124,5 +129,50 @@ func TestCrashedPendingCreatorDoesNotBrickKey(t *testing.T) {
 	res, err := eng.Run(context.Background(), engine.RunRequest{ActionName: "a.b", IdempotencyKey: "pk-1", Inputs: inputs})
 	if err != nil || res.Run.ID != "run_crashed" || res.Run.State != engine.StateReported {
 		t.Fatalf("stale PENDING key must be reclaimed and dispatched once: err=%v run=%+v", err, res)
+	}
+}
+
+// TestCircuitLimitHoldsForSimultaneousRuns starts many runs at once under a
+// breaker limit of one. A run in flight takes the place, so the actions never
+// overlap, and a refused key works later.
+func TestCircuitLimitHoldsForSimultaneousRuns(t *testing.T) {
+	log := filepath.Join(t.TempDir(), "log")
+	eng, _ := newTestEngine(t, map[string]config.Action{"slow.write": {
+		Command: "echo start >> " + log + " && sleep 0.3 && echo end >> " + log, Timeout: "10s",
+		Policy: &config.PolicyConfig{MaxOpenUncertain: 1},
+	}})
+	run := func(i int) error {
+		_, err := eng.Run(context.Background(), engine.RunRequest{ActionName: "slow.write", IdempotencyKey: fmt.Sprint("k", i)})
+		return err
+	}
+	const n = 8
+	errs := make([]error, n)
+	var wg sync.WaitGroup
+	for i := range n {
+		wg.Go(func() { errs[i] = run(i) })
+	}
+	wg.Wait()
+	refused := -1
+	for i, err := range errs {
+		if errors.Is(err, policy.ErrCircuitBreakerOpen) {
+			refused = i
+		} else if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if refused < 0 {
+		t.Fatal("no run was refused")
+	}
+	if err := run(refused); err != nil {
+		t.Fatalf("the refusal used the key up: %v", err)
+	}
+	raw, err := os.ReadFile(log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, line := range strings.Fields(string(raw)) {
+		if want := []string{"start", "end"}[i%2]; line != want {
+			t.Fatalf("two runs overlapped:\n%s", raw)
+		}
 	}
 }

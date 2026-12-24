@@ -136,6 +136,10 @@ func (s *Server) authenticateRequest(w http.ResponseWriter, r *http.Request) (*h
 		}
 	}
 	if ok {
+		if s.boundTenant(p) == unboundTenant {
+			writeProblem(w, http.StatusForbidden, problemTypeTenantUnbound, "Tenant Not Bound", "this server has tenants, and the authenticated principal is not listed in principal_tenants", map[string]any{"error": "tenant_unbound"})
+			return r, false
+		}
 		if bound, match := s.checkTenantAssertion(r, p); !match {
 			writeProblem(w, http.StatusForbidden, problemTypeTenantMismatch, "Tenant Mismatch", "request tenant does not match the tenant bound to the authenticated principal", map[string]any{"error": "tenant_mismatch", "bound_tenant": bound})
 			return r, false
