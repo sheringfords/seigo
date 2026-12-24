@@ -1,6 +1,8 @@
 package config
 
 import (
+	"crypto/ed25519"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"net"
@@ -10,6 +12,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/sheringfords/seigo/internal/evidence"
 )
 
 // ShadowConfig configures Shadow Production: isolated rehearsals of code,
@@ -61,6 +65,38 @@ type ShadowApp struct {
 	VerifierWorkerID string `yaml:"verifier_worker_id,omitempty"`
 	// VerifierCAFile is a PEM file to trust instead of the system's roots.
 	VerifierCAFile string `yaml:"verifier_ca_file,omitempty"`
+
+	// Evidence lists external test engines. Promotion requires a signed bundle
+	// of each, about exactly the candidate that was verified.
+	Evidence []ShadowEvidence `yaml:"evidence,omitempty" json:",omitempty"`
+}
+
+// ShadowEvidence is one external test engine whose word counts.
+type ShadowEvidence struct {
+	Name string `yaml:"name"`
+	// PublicKey is the engine's key, as seigo evidence keygen prints it. The
+	// authors of candidates must not hold the private key.
+	PublicKey string `yaml:"public_key"`
+	MinCases  int64  `yaml:"min_cases,omitempty"`
+	MaxAge    string `yaml:"max_age,omitempty"` // default: no limit
+}
+
+// Requirement returns the parsed form.
+func (e ShadowEvidence) Requirement() (evidence.Requirement, error) {
+	key, err := base64.StdEncoding.Strict().DecodeString(e.PublicKey)
+	if err != nil || len(key) != ed25519.PublicKeySize {
+		return evidence.Requirement{}, errors.New("public_key must be what seigo evidence keygen printed")
+	}
+	r := evidence.Requirement{Name: e.Name, Key: key, MinCases: e.MinCases}
+	if !evidence.ValidName(e.Name) || e.MinCases < 0 {
+		return r, errors.New("name must be lower case, and min_cases not negative")
+	}
+	if e.MaxAge != "" {
+		if r.MaxAge, err = time.ParseDuration(e.MaxAge); err != nil || r.MaxAge <= 0 {
+			return r, fmt.Errorf("invalid max_age %q", e.MaxAge)
+		}
+	}
+	return r, nil
 }
 
 // Executes reports whether verifying the app can run its author's code.
@@ -278,6 +314,16 @@ func (c *Config) validateShadowApp(a ShadowApp) error {
 	}
 	if err := a.validateVerifier(); err != nil {
 		return err
+	}
+	engines := map[string]bool{}
+	for _, e := range a.Evidence {
+		if _, err := e.Requirement(); err != nil {
+			return fmt.Errorf("evidence %q: %w", e.Name, err)
+		}
+		if engines[e.Name] {
+			return fmt.Errorf("evidence %q is listed twice", e.Name)
+		}
+		engines[e.Name] = true
 	}
 	if a.Repository != "" {
 		if !filepath.IsAbs(a.Repository) {

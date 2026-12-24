@@ -15,6 +15,7 @@ import (
 
 	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/engine"
+	"github.com/sheringfords/seigo/internal/evidence"
 	"github.com/sheringfords/seigo/internal/guard"
 	"github.com/sheringfords/seigo/internal/policy"
 	"github.com/sheringfords/seigo/internal/proof"
@@ -136,7 +137,22 @@ func (s *Server) registerShadowRoutes() {
 	s.mux.HandleFunc("POST /v1/shadow/sessions/{id}/verify", s.shadowAction(RoleAgent, s.shadow.Verify))
 	s.mux.HandleFunc("POST /v1/shadow/sessions/{id}/promote", s.shadowAction(RoleOperator, s.shadow.Promote))
 	s.mux.HandleFunc("POST /v1/shadow/sessions/{id}/replay", s.shadowAction(RoleAgent, s.shadow.Replay))
+	s.mux.HandleFunc("POST /v1/shadow/sessions/{id}/evidence", s.handleShadowEvidence)
 	s.registerShadowGuardRoutes()
+}
+
+// handleShadowEvidence takes the signed bundle of an external test engine.
+func (s *Server) handleShadowEvidence(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.requireRole(w, r, RoleAgent)
+	if !ok {
+		return
+	}
+	var b evidence.Bundle
+	if !decodeWiringBody(w, r, &b) {
+		return
+	}
+	sess, err := s.shadow.SubmitEvidence(r.Context(), s.shadowCaller(p), r.PathValue("id"), b)
+	s.writeShadow(w, http.StatusOK, sess, err)
 }
 
 // shadowCaller derives the caller from authentication only.
@@ -188,6 +204,7 @@ func (s *Server) writeShadow(w http.ResponseWriter, status int, sess *shadow.Ses
 		{shadow.ErrVerifyRole, 403, "operator_required"},
 		{shadow.ErrForbidden, 403, "forbidden"},
 		{shadow.ErrRejected, 422, "verification_failed"},
+		{shadow.ErrEvidence, 409, "evidence_required"},
 		{shadow.ErrIncomplete, 409, "promotion_incomplete"},
 		{reconcile.ErrBaseDrift, 409, "base_moved"},
 		{shadow.ErrWitness, 409, "witness_invalid"},
