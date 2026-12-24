@@ -1,441 +1,255 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1440 860" width="1440" height="860" role="img" aria-label="Seigo Execution Substrate Topology">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 540" width="1200" height="540" role="img" aria-label="Seigo deterministic execution and Shadow Production architecture flow">
   <defs>
     <style>
-      .sans { font-family: -apple-system, BlinkMacSystemFont, "Inter", "SF Pro Display", "Segoe UI", sans-serif; }
-      .mono { font-family: "SF Mono", "JetBrains Mono", "Fira Code", ui-monospace, monospace; }
-      .label-xs { font-size: 11px; fill: #6b7280; letter-spacing: 0.04em; }
-      .label-sm { font-size: 12px; fill: #9ca3af; }
-      .title-md { font-size: 14px; fill: #f3f4f6; font-weight: 600; }
-      .val-lg { font-size: 20px; font-weight: 600; }
-      .node-title { font-size: 13px; fill: #f3f4f6; font-weight: 600; }
-      .node-sub { font-size: 10.5px; fill: #9ca3af; }
-      .kv-k { font-size: 11.5px; fill: #6b7280; }
-      .kv-v { font-size: 11.5px; fill: #e5e7eb; font-weight: 500; }
+      .bg { fill: #141414; }
+      .grid-line { stroke: #242424; stroke-width: 1; }
+      .rule-line { stroke: #2E2E2E; stroke-width: 1; }
+      .header-sub { fill: #6E6E6E; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 9px; letter-spacing: 1.4px; }
+      .header-main { fill: #E5E5E5; font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 13px; font-weight: 600; letter-spacing: 1.8px; }
+      .label-bright { fill: #E5E5E5; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 10.5px; }
+      .label-dim { fill: #8C8C8C; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 9.5px; }
+      .label-green { fill: #10B981; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 10px; font-weight: 600; }
+      .label-red { fill: #F43F5E; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 9.5px; }
+      .label-cyan { fill: #38BDF8; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 9.5px; }
+      .wire { fill: none; stroke: #737373; stroke-width: 1.25; stroke-linecap: square; stroke-linejoin: miter; }
+      .wire-bright { fill: none; stroke: #E5E5E5; stroke-width: 1.6; stroke-linecap: square; stroke-linejoin: miter; }
+      .wire-green { fill: none; stroke: #10B981; stroke-width: 1.8; stroke-linecap: square; stroke-linejoin: miter; }
+      .wire-red { fill: none; stroke: #F43F5E; stroke-width: 1.25; stroke-dasharray: 4 3; }
+      .wire-cyan { fill: none; stroke: #38BDF8; stroke-width: 1.25; }
+      .wire-dash { fill: none; stroke: #525252; stroke-width: 1.1; stroke-dasharray: 3 3; }
+      .node-ring { fill: #141414; stroke: #A3A3A3; stroke-width: 1.25; }
+      .node-ring-bright { fill: #141414; stroke: #E5E5E5; stroke-width: 1.6; }
+      .node-ring-green { fill: #141414; stroke: #10B981; stroke-width: 1.8; }
+      .node-ring-red { fill: #141414; stroke: #F43F5E; stroke-width: 1.4; }
+      .node-dot { fill: #E5E5E5; }
+      .node-dot-green { fill: #10B981; }
+      .node-dot-red { fill: #F43F5E; }
+      .node-dot-cyan { fill: #38BDF8; }
+      .gate-rail { stroke: #E5E5E5; stroke-width: 2; }
+      .gate-box { fill: #1B1B1B; stroke: #333333; stroke-width: 1; }
     </style>
-
-    <!-- Subtle background dot pattern -->
-    <pattern id="dotGrid" width="24" height="24" patternUnits="userSpaceOnUse">
-      <circle cx="2" cy="2" r="0.9" fill="#1e2433" />
-    </pattern>
-
-    <!-- Glow filters -->
-    <filter id="glowCyan" x="-20%" y="-20%" width="140%" height="140%">
-      <feGaussianBlur stdDeviation="3" result="blur" />
-      <feMerge><feMergeNode in="blur"/><feMergeNode in="SourceGraphic"/></feMerge>
-    </filter>
-    <filter id="glowPurple" x="-20%" y="-20%" width="140%" height="140%">
-      <feGaussianBlur stdDeviation="3.5" result="blur" />
-      <feMerge><feMergeNode in="blur"/><feMergeNode in="SourceGraphic"/></feMerge>
-    </filter>
-
-    <linearGradient id="sparkFill" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#22d3ee" stop-opacity="0.32" />
-      <stop offset="100%" stop-color="#22d3ee" stop-opacity="0.02" />
-    </linearGradient>
-
-    <linearGradient id="busGrad" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#191f2e" />
-      <stop offset="50%" stop-color="#131824" />
-      <stop offset="100%" stop-color="#191f2e" />
-    </linearGradient>
   </defs>
 
-  <!-- Outer Canvas -->
-  <rect width="1440" height="860" rx="14" fill="#0b0d13" />
-  <rect x="0" y="106" width="1100" height="624" fill="url(#dotGrid)" />
-
-  <!-- ================= TOP BAR ================= -->
-  <rect x="0" y="0" width="1440" height="44" rx="14" fill="#0f121a" />
-  <rect x="0" y="28" width="1440" height="16" fill="#0f121a" />
-  <line x1="0" y1="44" x2="1440" y2="44" stroke="#1e2433" stroke-width="1" />
-
-  <text x="20" y="27" class="sans" font-size="13.5" font-weight="700" fill="#f9fafb" letter-spacing="0.08em">SEIGO</text>
-  <text x="76" y="27" class="sans" font-size="13" fill="#4b5563">/</text>
-  <text x="90" y="27" class="sans" font-size="13" fill="#d1d5db">Execution substrate</text>
-
-  <!-- Tabs -->
-  <text x="242" y="27" class="sans" font-size="12" fill="#6b7280">Kernel</text>
-  <text x="296" y="27" class="sans" font-size="12" fill="#6b7280">Ledger</text>
-  <rect x="348" y="10" width="60" height="24" rx="6" fill="#1f2536" stroke="#31394d" stroke-width="1" />
-  <text x="378" y="26" text-anchor="middle" class="sans" font-size="12" font-weight="600" fill="#f9fafb">Swarm</text>
-
-  <!-- Right Top Status Pills -->
-  <rect x="1152" y="10" width="132" height="24" rx="12" fill="#0d261f" stroke="#164e3e" stroke-width="1" />
-  <circle cx="1167" cy="22" r="3.5" fill="#34d399" />
-  <text x="1178" y="26" class="mono" font-size="11" fill="#34d399">0 double-exec</text>
-
-  <rect x="1296" y="10" width="124" height="24" rx="12" fill="#122136" stroke="#1e3a5f" stroke-width="1" />
-  <circle cx="1311" cy="22" r="3.5" fill="#38bdf8" />
-  <text x="1322" y="26" class="mono" font-size="11" fill="#7dd3fc">TLC 2.6M ok</text>
-
-  <!-- ================= KPI STRIP ================= -->
-  <rect x="0" y="45" width="1440" height="60" fill="#0d1017" />
-  <line x1="0" y1="105" x2="1440" y2="105" stroke="#1e2433" stroke-width="1" />
-
-  <!-- KPI 1 -->
-  <text x="20" y="66" class="sans label-xs">Dispatched</text>
-  <text x="20" y="92" class="mono val-lg" fill="#38bdf8">142</text>
-  <text x="64" y="92" class="mono" font-size="12" fill="#6b7280">runs/hr</text>
-
-  <!-- KPI 2 -->
-  <text x="205" y="66" class="sans label-xs">Reconciled</text>
-  <text x="205" y="92" class="mono val-lg" fill="#c084fc">18</text>
-  <text x="236" y="92" class="mono" font-size="12" fill="#6b7280">probes</text>
-
-  <!-- KPI 3 -->
-  <text x="385" y="66" class="sans label-xs">Confirmed</text>
-  <text x="385" y="92" class="mono val-lg" fill="#34d399">99.3%</text>
-
-  <!-- KPI 4 -->
-  <text x="565" y="66" class="sans label-xs">Deduped replays</text>
-  <text x="565" y="92" class="mono val-lg" fill="#f3f4f6">84%</text>
-
-  <!-- KPI 5 -->
-  <text x="745" y="66" class="sans label-xs">Secrets on VMs</text>
-  <text x="745" y="92" class="mono val-lg" fill="#34d399">0</text>
-  <text x="765" y="92" class="mono" font-size="12" fill="#6b7280">brokered</text>
-
-  <!-- KPI 6 -->
-  <text x="925" y="66" class="sans label-xs">Active leases</text>
-  <text x="925" y="92" class="mono val-lg" fill="#f3f4f6">6</text>
-
-  <!-- KPI 7 -->
-  <text x="1105" y="66" class="sans label-xs">IFC blocked</text>
-  <text x="1105" y="92" class="mono val-lg" fill="#fb7185">2</text>
-
-  <!-- KPI 8 -->
-  <text x="1265" y="66" class="sans label-xs">Budget headroom</text>
-  <text x="1265" y="92" class="mono val-lg" fill="#f3f4f6">$412.50</text>
-
-  <!-- ================= MAIN TOPOLOGY HEADER ================= -->
-  <text x="20" y="132" class="sans title-md">Topology</text>
-  <text x="92" y="132" class="mono label-sm">4 agent hosts · 1 kernel · 4 external targets</text>
-
-  <!-- Legend -->
-  <line x1="628" y1="128" x2="642" y2="128" stroke="#38bdf8" stroke-width="2" />
-  <text x="648" y="132" class="sans label-xs" fill="#9ca3af">Fenced</text>
-
-  <line x1="704" y1="128" x2="718" y2="128" stroke="#c084fc" stroke-width="2" />
-  <text x="724" y="132" class="sans label-xs" fill="#9ca3af">Reconcile</text>
-
-  <line x1="794" y1="128" x2="808" y2="128" stroke="#34d399" stroke-width="2" />
-  <text x="814" y="132" class="sans label-xs" fill="#9ca3af">Confirmed</text>
-
-  <line x1="888" y1="128" x2="902" y2="128" stroke="#f59e0b" stroke-width="2" />
-  <text x="908" y="132" class="sans label-xs" fill="#9ca3af">Approval</text>
-
-  <line x1="974" y1="128" x2="988" y2="128" stroke="#fb7185" stroke-width="2" stroke-dasharray="3 3" />
-  <text x="994" y="132" class="sans label-xs" fill="#9ca3af">IFC Blocked</text>
-
-  <!-- ================= CIRCUIT TRACES (LEFT -> KERNEL BUS) ================= -->
-  <!-- Host 1 (MacBook) -> Bus (Cyan + Emerald) -->
-  <path d="M 244 206 L 348 206 Q 360 206 360 218 L 360 334 Q 360 346 372 346 L 456 346" fill="none" stroke="#38bdf8" stroke-width="2" opacity="0.9" />
-  <path d="M 244 214 L 340 214 Q 352 214 352 226 L 352 344 Q 352 356 364 356 L 456 356" fill="none" stroke="#34d399" stroke-width="1.6" opacity="0.75" />
-
-  <!-- Host 2 (Mac Mini) -> Bus (Purple + Cyan) -->
-  <path d="M 244 334 L 456 334" fill="none" stroke="#c084fc" stroke-width="2.2" opacity="0.9" />
-  <path d="M 244 342 L 456 342" fill="none" stroke="#38bdf8" stroke-width="1.8" opacity="0.85" />
-  <path d="M 244 350 L 456 350" fill="none" stroke="#34d399" stroke-width="1.6" opacity="0.75" />
-
-  <!-- Host 3 (boat.dev VM / 01) -> Bus (Amber + Cyan) -->
-  <path d="M 244 468 L 348 468 Q 360 468 360 456 L 360 404 Q 360 392 372 392 L 456 392" fill="none" stroke="#f59e0b" stroke-width="2" opacity="0.9" />
-  <path d="M 244 476 L 356 476 Q 368 476 368 464 L 368 412 Q 368 400 380 400 L 456 400" fill="none" stroke="#38bdf8" stroke-width="1.6" opacity="0.7" />
-
-  <!-- Host 4 (boat.dev VM / 02 tainted) -> Stopped at Airlock (Rose dashed) -->
-  <path d="M 244 600 L 380 600 Q 392 600 392 588 L 392 496 Q 392 484 404 484 L 452 484" fill="none" stroke="#fb7185" stroke-width="2" stroke-dasharray="5 4" opacity="0.95" />
-
-  <!-- Mid-wire telemetry pill on left bundle -->
-  <rect x="296" y="302" width="128" height="22" rx="11" fill="#131824" stroke="#263044" stroke-width="1" />
-  <text x="360" y="317" text-anchor="middle" class="mono" font-size="10.5" fill="#7dd3fc">0 raw secrets · leased</text>
-
-  <!-- 403 Blocked pill right before Airlock -->
-  <rect x="348" y="520" width="90" height="22" rx="11" fill="#2c121b" stroke="#881337" stroke-width="1" />
-  <text x="393" y="535" text-anchor="middle" class="mono" font-size="10.5" fill="#fda4af">403 TAINT</text>
-
-  <!-- ================= CIRCUIT TRACES (KERNEL BUS -> EXTERNAL TARGETS) ================= -->
-  <!-- Bus -> Target 1 (Stripe API - Selected Purple/Cyan) -->
-  <path d="M 656 334 L 748 334 Q 760 334 760 322 L 760 210 Q 760 198 772 198 L 836 198" fill="none" stroke="#38bdf8" stroke-width="2.2" filter="url(#glowCyan)" />
-  <path d="M 656 344 L 756 344 Q 768 344 768 332 L 768 218 Q 768 206 780 206 L 836 206" fill="none" stroke="#34d399" stroke-width="1.8" opacity="0.9" />
-  <!-- Reconciliation Return Loop (Purple right side of Stripe) -->
-  <path d="M 1036 202 L 1064 202 Q 1074 202 1074 212 L 1074 264 Q 1074 274 1064 274 L 796 274 Q 784 274 784 286 L 784 350 Q 784 362 772 362 L 656 362" fill="none" stroke="#c084fc" stroke-width="2" filter="url(#glowPurple)" />
-
-  <!-- Reconcile pill -->
-  <rect x="932" y="263" width="126" height="22" rx="11" fill="#1f1535" stroke="#5b21b6" stroke-width="1" />
-  <text x="995" y="278" text-anchor="middle" class="mono" font-size="10.5" fill="#d8b4fe">Probe · CONFIRMED</text>
-
-  <!-- Bus -> Target 2 (Postgres Prod - Cyan + Emerald) -->
-  <path d="M 656 382 L 836 382" fill="none" stroke="#38bdf8" stroke-width="2" />
-  <path d="M 656 390 L 836 390" fill="none" stroke="#34d399" stroke-width="1.8" />
-
-  <!-- Bus -> Target 3 (GitHub / Deploy - Amber Awaiting Approval) -->
-  <path d="M 656 426 L 748 426 Q 760 426 760 438 L 760 494 Q 760 506 772 506 L 836 506" fill="none" stroke="#f59e0b" stroke-width="2" />
-  <rect x="694" y="458" width="124" height="22" rx="11" fill="#2a1d0d" stroke="#78350f" stroke-width="1" />
-  <text x="756" y="473" text-anchor="middle" class="mono" font-size="10.5" fill="#fcd34d">202 APPROVAL</text>
-
-  <!-- Bus -> Target 4 (External Webhook - Blocked X) -->
-  <path d="M 656 492 L 732 492 Q 744 492 744 504 L 744 614 Q 744 626 756 626 L 836 626" fill="none" stroke="#374151" stroke-width="1.5" stroke-dasharray="4 4" />
-  <!-- Block X marker -->
-  <circle cx="712" cy="492" r="9" fill="#2c121b" stroke="#fb7185" stroke-width="1.5" />
-  <line x1="708" y1="488" x2="716" y2="496" stroke="#fb7185" stroke-width="1.6" />
-  <line x1="716" y1="488" x2="708" y2="496" stroke="#fb7185" stroke-width="1.6" />
-
-  <!-- ================= LEFT NODES (AGENT HOSTS) ================= -->
-  <!-- Node 1: MacBook Pro -->
-  <rect x="34" y="172" width="210" height="72" rx="9" fill="#131824" stroke="#263044" stroke-width="1.2" />
-  <rect x="42" y="186" width="3.5" height="44" rx="2" fill="#38bdf8" />
-  <text x="56" y="198" class="sans node-title">MacBook Pro</text>
-  <text x="56" y="215" class="mono node-sub">T3 CODE · Claude · local</text>
-  <text x="56" y="232" class="mono" font-size="10" fill="#38bdf8">lease:l_8f2a · ep_4</text>
-  <circle cx="228" cy="208" r="3.5" fill="#34d399" />
-
-  <!-- Node 2: Mac Mini (Home) -->
-  <rect x="34" y="300" width="210" height="76" rx="9" fill="#131824" stroke="#2d3952" stroke-width="1.2" />
-  <rect x="42" y="314" width="3.5" height="48" rx="2" fill="#c084fc" />
-  <text x="56" y="326" class="sans node-title">Mac Mini (Home)</text>
-  <text x="56" y="343" class="mono node-sub">CODEX · Tailscale · 24/7</text>
-  <text x="56" y="361" class="mono" font-size="10" fill="#c084fc">lease:l_3c91 · active</text>
-  <circle cx="228" cy="338" r="3.5" fill="#34d399" />
-
-  <!-- Node 3: boat.dev VM / 01 -->
-  <rect x="34" y="434" width="210" height="72" rx="9" fill="#131824" stroke="#263044" stroke-width="1.2" />
-  <rect x="42" y="448" width="3.5" height="44" rx="2" fill="#f59e0b" />
-  <text x="56" y="460" class="sans node-title">boat.dev VM / 01</text>
-  <text x="56" y="477" class="mono node-sub">OPENCLAW · fork:ep_4</text>
-  <text x="56" y="494" class="mono" font-size="10" fill="#fcd34d">lease:l_9d04 · awaiting</text>
-  <circle cx="228" cy="470" r="3.5" fill="#f59e0b" />
-
-  <!-- Node 4: boat.dev VM / 02 (Quarantined) -->
-  <rect x="34" y="564" width="210" height="72" rx="9" fill="#19121a" stroke="#5c2135" stroke-width="1.2" />
-  <rect x="42" y="578" width="3.5" height="44" rx="2" fill="#fb7185" />
-  <text x="56" y="590" class="sans node-title">boat.dev VM / 02</text>
-  <text x="56" y="607" class="mono node-sub" fill="#fda4af">AGENT · tainted:web</text>
-  <text x="56" y="624" class="mono" font-size="10" fill="#fb7185">AIRLOCK QUARANTINED</text>
-  <circle cx="228" cy="600" r="3.5" fill="#fb7185" />
-
-  <!-- ================= CENTER CHOKE-POINT: SEIGO KERNEL ================= -->
-  <rect x="456" y="214" width="200" height="394" rx="12" fill="url(#busGrad)" stroke="#334155" stroke-width="1.5" />
-  <rect x="456" y="214" width="200" height="36" rx="12" fill="#182032" />
-  <rect x="456" y="236" width="200" height="14" fill="#182032" />
-  <line x1="456" y1="250" x2="656" y2="250" stroke="#2a354b" stroke-width="1" />
-  <circle cx="474" cy="232" r="4" fill="#38bdf8" />
-  <text x="486" y="236" class="mono" font-size="12" font-weight="700" fill="#f8fafc" letter-spacing="0.06em">SEIGO KERNEL</text>
-
-  <!-- Stage 1 -->
-  <rect x="470" y="264" width="172" height="52" rx="7" fill="#0f1420" stroke="#243045" stroke-width="1" />
-  <text x="482" y="284" class="sans" font-size="12" font-weight="600" fill="#e2e8f0">1. Policy &amp; Rate Gate</text>
-  <text x="482" y="302" class="mono" font-size="10" fill="#94a3b8">strict JSON · RBAC · CAS</text>
-
-  <!-- Stage 2 -->
-  <rect x="470" y="328" width="172" height="52" rx="7" fill="#0f1420" stroke="#243045" stroke-width="1" />
-  <text x="482" y="348" class="sans" font-size="12" font-weight="600" fill="#e2e8f0">2. Fence &amp; Epoch</text>
-  <text x="482" y="366" class="mono" font-size="10" fill="#38bdf8">ft1.gen · quiescence</text>
-
-  <!-- Stage 3 -->
-  <rect x="470" y="392" width="172" height="52" rx="7" fill="#0f1420" stroke="#243045" stroke-width="1" />
-  <text x="482" y="412" class="sans" font-size="12" font-weight="600" fill="#e2e8f0">3. Zero-Secret Broker</text>
-  <text x="482" y="430" class="mono" font-size="10" fill="#34d399">inject @ origin · scrub</text>
-
-  <!-- Stage 4 -->
-  <rect x="470" y="456" width="172" height="52" rx="7" fill="#18121d" stroke="#5c2135" stroke-width="1" />
-  <text x="482" y="476" class="sans" font-size="12" font-weight="600" fill="#fecdd3">4. IFC Taint &amp; Airlock</text>
-  <text x="482" y="494" class="mono" font-size="10" fill="#fb7185">sink guard · kill-switch</text>
-
-  <!-- Stage 5 -->
-  <rect x="470" y="520" width="172" height="72" rx="7" fill="#0f1420" stroke="#312e81" stroke-width="1" />
-  <text x="482" y="540" class="sans" font-size="12" font-weight="600" fill="#e2e8f0">5. Durable Ledger</text>
-  <text x="482" y="558" class="mono" font-size="10" fill="#c084fc">SQLite WAL / Postgres</text>
-  <text x="482" y="576" class="mono" font-size="10" fill="#94a3b8">Ed25519 receipts · Saga</text>
-
-  <!-- ================= RIGHT NODES (EXTERNAL TARGETS) ================= -->
-  <!-- Target 1: Stripe API (Highlighted Selected) -->
-  <rect x="836" y="168" width="200" height="72" rx="9" fill="#17162a" stroke="#8b5cf6" stroke-width="1.8" filter="url(#glowPurple)" />
-  <rect x="844" y="182" width="3.5" height="44" rx="2" fill="#c084fc" />
-  <text x="858" y="194" class="sans node-title">Stripe API</text>
-  <text x="858" y="211" class="mono node-sub">COMPENSATABLE · probed</text>
-  <text x="858" y="228" class="mono" font-size="10" fill="#34d399">secret:stripe_live · OK</text>
-  <circle cx="1020" cy="204" r="4" fill="#c084fc" />
-
-  <!-- Target 2: Postgres Prod -->
-  <rect x="836" y="348" width="200" height="72" rx="9" fill="#131824" stroke="#263044" stroke-width="1.2" />
-  <rect x="844" y="362" width="3.5" height="44" rx="2" fill="#34d399" />
-  <text x="858" y="374" class="sans node-title">Postgres Prod</text>
-  <text x="858" y="391" class="mono node-sub">IDEMPOTENT · fenced</text>
-  <text x="858" y="408" class="mono" font-size="10" fill="#38bdf8">ft1.acct_42.g7 · 1 write</text>
-  <circle cx="1020" cy="384" r="3.5" fill="#34d399" />
-
-  <!-- Target 3: GitHub / Deploy -->
-  <rect x="836" y="472" width="200" height="72" rx="9" fill="#131824" stroke="#4a371a" stroke-width="1.2" />
-  <rect x="844" y="486" width="3.5" height="44" rx="2" fill="#f59e0b" />
-  <text x="858" y="498" class="sans node-title">GitHub / Deploy</text>
-  <text x="858" y="515" class="mono node-sub">PIVOT · irreversible</text>
-  <text x="858" y="532" class="mono" font-size="10" fill="#fcd34d">AWAITING_APPROVAL</text>
-  <circle cx="1020" cy="508" r="3.5" fill="#f59e0b" />
-
-  <!-- Target 4: External Webhook (Blocked) -->
-  <rect x="836" y="592" width="200" height="68" rx="9" fill="#12141c" stroke="#262c3a" stroke-width="1.2" opacity="0.8" />
-  <rect x="844" y="606" width="3.5" height="40" rx="2" fill="#6b7280" />
-  <text x="858" y="618" class="sans node-title" fill="#9ca3af">External Webhook</text>
-  <text x="858" y="635" class="mono node-sub">SINK · 0 calls reached</text>
-  <text x="858" y="650" class="mono" font-size="10" fill="#fb7185">blocked by IFC taint</text>
-
-  <!-- ================= RIGHT INSPECTOR PANEL ================= -->
-  <rect x="1100" y="106" width="340" height="624" fill="#0e1118" />
-  <line x1="1100" y1="106" x2="1100" y2="730" stroke="#1e2433" stroke-width="1" />
-
-  <text x="1122" y="132" class="mono label-xs">RUN INSPECTOR</text>
-  <circle cx="1128" cy="158" r="4.5" fill="#c084fc" />
-  <text x="1142" y="163" class="sans" font-size="15" font-weight="600" fill="#f9fafb">Stripe API / refund</text>
-  <text x="1418" y="163" text-anchor="end" class="mono" font-size="11" fill="#6b7280">run_9a4f</text>
-  <text x="1122" y="183" class="mono" font-size="11" fill="#9ca3af">COMPENSATABLE · CONFIRMED</text>
-
-  <!-- Key-value metrics -->
-  <text x="1122" y="214" class="sans kv-k">Principal</text>
-  <text x="1418" y="214" text-anchor="end" class="mono kv-v">mac-mini/codex</text>
-
-  <text x="1122" y="236" class="sans kv-k">Dispatch latency</text>
-  <text x="1418" y="236" text-anchor="end" class="mono kv-v">24.1 ms</text>
-
-  <!-- Mini sparkline -->
-  <text x="1122" y="262" class="mono" font-size="10.5" fill="#38bdf8">RECONCILE OK</text>
-  <text x="1418" y="262" text-anchor="end" class="mono" font-size="10.5" fill="#34d399">1 EFFECT</text>
-  <rect x="1122" y="270" width="296" height="44" rx="5" fill="#0a0d13" stroke="#1e2433" stroke-width="1" />
-  <path d="M 1124 304 L 1152 292 L 1184 294 L 1218 282 L 1254 284 L 1290 278 L 1326 286 L 1362 282 L 1416 280 L 1416 312 L 1124 312 Z" fill="url(#sparkFill)" />
-  <path d="M 1124 304 L 1152 292 L 1184 294 L 1218 282 L 1254 284 L 1290 278 L 1326 286 L 1362 282 L 1416 280" fill="none" stroke="#22d3ee" stroke-width="1.6" />
-
-  <!-- Lease & Security Details -->
-  <text x="1122" y="342" class="sans kv-k">Capability lease</text>
-  <text x="1418" y="342" text-anchor="end" class="mono kv-v" fill="#c084fc">l_3c91 (4/10 calls)</text>
-
-  <text x="1122" y="364" class="sans kv-k">Fence token</text>
-  <text x="1418" y="364" text-anchor="end" class="mono kv-v" fill="#38bdf8">ft1.acct_42.g7</text>
-
-  <!-- Progress bar for lease budget -->
-  <rect x="1122" y="376" width="296" height="5" rx="2.5" fill="#1e2433" />
-  <rect x="1122" y="376" width="118" height="5" rx="2.5" fill="#8b5cf6" />
-
-  <text x="1122" y="406" class="sans kv-k">Checkpoint epoch</text>
-  <text x="1418" y="406" text-anchor="end" class="mono kv-v">ep_4 (match)</text>
-
-  <text x="1122" y="428" class="sans kv-k">IFC taint label</text>
-  <text x="1418" y="428" text-anchor="end" class="mono kv-v" fill="#34d399">trusted_user</text>
-
-  <text x="1122" y="450" class="sans kv-k">Secret broker</text>
-  <text x="1418" y="450" text-anchor="end" class="mono kv-v">injected @ origin</text>
-
-  <text x="1122" y="472" class="sans kv-k">Quiescence gate</text>
-  <text x="1418" y="472" text-anchor="end" class="mono kv-v">satisfied</text>
-
-  <text x="1122" y="494" class="sans kv-k">Ed25519 receipt</text>
-  <text x="1418" y="494" text-anchor="end" class="mono kv-v" fill="#7dd3fc">aa04ffc7…f518</text>
-
-  <line x1="1122" y1="516" x2="1418" y2="516" stroke="#1e2433" stroke-width="1" />
-
-  <!-- Event Chain -->
-  <text x="1122" y="540" class="mono label-xs">SIGNED EVENT CHAIN</text>
-
-  <text x="1122" y="566" class="mono" font-size="11" fill="#d1d5db">01  policy_admitted</text>
-  <text x="1418" y="566" text-anchor="end" class="mono" font-size="10.5" fill="#38bdf8">CAS ok</text>
-
-  <text x="1122" y="590" class="mono" font-size="11" fill="#d1d5db">02  fence_acquired</text>
-  <text x="1418" y="590" text-anchor="end" class="mono" font-size="10.5" fill="#38bdf8">gen=7</text>
-
-  <text x="1122" y="614" class="mono" font-size="11" fill="#d1d5db">03  secret_injected</text>
-  <text x="1418" y="614" text-anchor="end" class="mono" font-size="10.5" fill="#34d399">scrubbed</text>
-
-  <text x="1122" y="638" class="mono" font-size="11" fill="#d1d5db">04  reconcile_probe</text>
-  <text x="1418" y="638" text-anchor="end" class="mono" font-size="10.5" fill="#c084fc">PRESENT</text>
-
-  <text x="1122" y="662" class="mono" font-size="11" fill="#d1d5db">05  receipt_signed</text>
-  <text x="1418" y="662" text-anchor="end" class="mono" font-size="10.5" fill="#34d399">verified</text>
-
-  <text x="1122" y="686" class="mono" font-size="11" fill="#9ca3af">06  inverse_ready</text>
-  <text x="1418" y="686" text-anchor="end" class="mono" font-size="10.5" fill="#9ca3af">saga_dcc</text>
-
-  <!-- ================= BOTTOM LEDGER / SAGA STRIP ================= -->
-  <rect x="0" y="730" width="1440" height="130" rx="0" fill="#0d1017" />
-  <line x1="0" y1="730" x2="1440" y2="730" stroke="#1e2433" stroke-width="1" />
-
-  <text x="20" y="754" class="sans title-md">Swarm execution ledger</text>
-  <text x="190" y="754" class="mono label-sm">2 active sagas</text>
-
-  <!-- Bottom Legend -->
-  <rect x="1080" y="746" width="10" height="4" rx="2" fill="#34d399" />
-  <text x="1096" y="752" class="sans label-xs">Confirmed</text>
-  <rect x="1166" y="746" width="10" height="4" rx="2" fill="#c084fc" />
-  <text x="1182" y="752" class="sans label-xs">Reconciled</text>
-  <rect x="1256" y="746" width="10" height="4" rx="2" fill="#f59e0b" />
-  <text x="1272" y="752" class="sans label-xs">Approval</text>
-  <rect x="1338" y="746" width="10" height="4" rx="2" fill="#fb7185" />
-  <text x="1354" y="752" class="sans label-xs">Blocked</text>
-
-  <!-- Row 1: SAGA-17 -->
-  <text x="20" y="788" class="mono" font-size="12" font-weight="600" fill="#f3f4f6">SAGA-17</text>
-  <text x="20" y="804" class="mono" font-size="10.5" fill="#34d399">Confirmed</text>
-  <text x="112" y="788" class="mono" font-size="11.5" fill="#d1d5db">24 / 24</text>
-  <text x="174" y="788" class="mono" font-size="11.5" fill="#6b7280">100%</text>
-  <rect x="112" y="798" width="100" height="4" rx="2" fill="#34d399" />
-
-  <!-- Segmented ledger blocks Row 1 -->
-  <g transform="translate(244, 774)">
-    <rect x="0" y="0" width="28" height="22" rx="3" fill="#34d399" />
-    <rect x="33" y="0" width="28" height="22" rx="3" fill="#34d399" />
-    <rect x="66" y="0" width="28" height="22" rx="3" fill="#38bdf8" />
-    <rect x="99" y="0" width="28" height="22" rx="3" fill="#34d399" />
-    <rect x="132" y="0" width="28" height="22" rx="3" fill="#c084fc" />
-    <rect x="165" y="0" width="28" height="22" rx="3" fill="#34d399" />
-    <rect x="198" y="0" width="28" height="22" rx="3" fill="#38bdf8" />
-    <rect x="231" y="0" width="28" height="22" rx="3" fill="#34d399" />
-    <rect x="264" y="0" width="28" height="22" rx="3" fill="#34d399" />
-    <rect x="297" y="0" width="28" height="22" rx="3" fill="#c084fc" />
-    <rect x="330" y="0" width="28" height="22" rx="3" fill="#34d399" />
-    <rect x="363" y="0" width="28" height="22" rx="3" fill="#38bdf8" />
-    <rect x="396" y="0" width="28" height="22" rx="3" fill="#34d399" />
-    <rect x="429" y="0" width="28" height="22" rx="3" fill="#34d399" />
-    <rect x="462" y="0" width="28" height="22" rx="3" fill="#34d399" />
-    <rect x="495" y="0" width="28" height="22" rx="3" fill="#c084fc" />
-    <rect x="528" y="0" width="28" height="22" rx="3" fill="#34d399" />
-    <rect x="561" y="0" width="28" height="22" rx="3" fill="#38bdf8" />
-    <rect x="594" y="0" width="28" height="22" rx="3" fill="#34d399" />
-    <rect x="627" y="0" width="28" height="22" rx="3" fill="#34d399" />
-    <rect x="660" y="0" width="28" height="22" rx="3" fill="#38bdf8" />
-    <rect x="693" y="0" width="28" height="22" rx="3" fill="#34d399" />
-    <rect x="726" y="0" width="28" height="22" rx="3" fill="#c084fc" />
-    <rect x="759" y="0" width="28" height="22" rx="3" fill="#34d399" />
+  <!-- Matte Charcoal Canvas -->
+  <rect class="bg" x="0" y="0" width="1200" height="540" />
+
+  <!-- Top Title Bar -->
+  <text class="label-bright" x="28" y="26" letter-spacing="1.5">SEIGO CONTROL PLANE</text>
+  <text class="label-dim" x="28" y="42">DETERMINISTIC EXECUTION GATE / SHADOW PRODUCTION / ZERO-SECRET BROKER</text>
+  <text class="label-dim" x="1172" y="26" text-anchor="end">GO 1.26 / 3 DIRECT DEPS / ZERO LLMS IN TCB</text>
+  <text class="label-green" x="1172" y="42" text-anchor="end">POLICY GATE: 1.6 us (0 ALLOCS)</text>
+  <line class="rule-line" x1="0" y1="54" x2="1200" y2="54" />
+
+  <!-- Column Dividers -->
+  <line class="grid-line" x1="255" y1="54" x2="255" y2="486" />
+  <line class="grid-line" x1="565" y1="54" x2="565" y2="486" />
+  <line class="grid-line" x1="835" y1="54" x2="835" y2="486" />
+  <line class="grid-line" x1="1015" y1="54" x2="1015" y2="486" />
+
+  <!-- Stage Headers -->
+  <text class="header-sub" x="128" y="76" text-anchor="middle">01 / ZERO CREDENTIALS</text>
+  <text class="header-main" x="128" y="96" text-anchor="middle">AGENTS</text>
+
+  <text class="header-sub" x="410" y="76" text-anchor="middle">02 / DETERMINISTIC CHOKE-POINT</text>
+  <text class="header-main" x="410" y="96" text-anchor="middle">GATE &amp; LEDGER</text>
+
+  <text class="header-sub" x="700" y="76" text-anchor="middle">03 / ISOLATED REHEARSAL</text>
+  <text class="header-main" x="700" y="96" text-anchor="middle">SHADOW PRODUCTION</text>
+
+  <text class="header-sub" x="925" y="76" text-anchor="middle">04 / SIGNED PROOF</text>
+  <text class="header-main" x="925" y="96" text-anchor="middle">WITNESS</text>
+
+  <text class="header-sub" x="1108" y="76" text-anchor="middle">05 / REAL TARGETS</text>
+  <text class="header-main" x="1108" y="96" text-anchor="middle">PRODUCTION</text>
+
+  <line class="rule-line" x1="0" y1="112" x2="1200" y2="112" />
+
+  <!-- ========================================================= -->
+  <!-- STAGE 01: UNTRUSTED AGENTS (Left)                         -->
+  <!-- ========================================================= -->
+  <!-- Orthogonal input branches converging into Stage 02 -->
+  <path class="wire" d="M 48 168 L 155 168 L 195 208 L 255 208" />
+  <path class="wire" d="M 48 214 L 175 214 L 195 232 L 255 232" />
+  <path class="wire-cyan" d="M 48 260 L 255 260" />
+  <path class="wire" d="M 48 306 L 175 306 L 195 288 L 255 288" />
+  <path class="wire-red" d="M 48 358 L 165 358 L 205 316 L 255 316" />
+
+  <!-- Agent nodes -->
+  <circle class="node-ring" cx="48" cy="168" r="5" />
+  <circle class="node-dot" cx="48" cy="168" r="2" />
+  <text class="label-bright" x="62" y="164">CLAUDE / CODEX / T3</text>
+  <text class="label-dim" x="62" y="177">MCP stdio &amp; HTTP proxy</text>
+
+  <circle class="node-ring" cx="48" cy="214" r="5" />
+  <circle class="node-dot" cx="48" cy="214" r="2" />
+  <text class="label-bright" x="62" y="210">CODE-MODE SANDBOX</text>
+  <text class="label-dim" x="62" y="223">per-effect tool gating</text>
+
+  <circle class="node-ring" cx="48" cy="260" r="5" />
+  <circle class="node-dot-cyan" cx="48" cy="260" r="2" />
+  <text class="label-bright" x="62" y="256">WORKFLOW ENGINES</text>
+  <text class="label-cyan" x="62" y="269">Temporal / Restate / REST</text>
+
+  <circle class="node-ring" cx="48" cy="306" r="5" />
+  <circle class="node-dot" cx="48" cy="306" r="2" />
+  <text class="label-bright" x="62" y="302">MULTI-AGENT SWARM</text>
+  <text class="label-dim" x="62" y="315">concurrent workers &amp; forks</text>
+
+  <circle class="node-ring-red" cx="48" cy="358" r="5" />
+  <circle class="node-dot-red" cx="48" cy="358" r="2" />
+  <text class="label-red" x="62" y="354">UNTRUSTED / TAINTED</text>
+  <text class="label-dim" x="62" y="367">prompt injection &amp; retries</text>
+
+  <!-- Convergence ring entering gate -->
+  <circle class="node-ring-bright" cx="255" cy="260" r="14" />
+  <circle class="node-dot" cx="255" cy="260" r="3" />
+
+  <!-- ========================================================= -->
+  <!-- STAGE 02: DETERMINISTIC GATE CORRIDOR (Center-Left)       -->
+  <!-- ========================================================= -->
+  <!-- Iconic double-rail choke-point inspired by Image 1 -->
+  <path class="wire-bright" d="M 269 260 L 296 206 L 524 206 L 551 260" />
+  <path class="wire-bright" d="M 269 260 L 296 314 L 524 314 L 551 260" />
+
+  <!-- Subtle internal horizontal rails -->
+  <line class="grid-line" x1="296" y1="228" x2="524" y2="228" />
+  <line class="grid-line" x1="296" y1="250" x2="524" y2="250" />
+  <line class="grid-line" x1="296" y1="272" x2="524" y2="272" />
+  <line class="grid-line" x1="296" y1="294" x2="524" y2="294" />
+
+  <!-- Vertical inspection taps dropping from top & bottom -->
+  <path class="wire-cyan" d="M 326 146 L 326 206" />
+  <path class="wire-cyan" d="M 382 146 L 382 206" />
+  <path class="wire-cyan" d="M 438 146 L 438 206" />
+  <path class="wire-cyan" d="M 494 146 L 494 206" />
+
+  <circle class="node-dot-cyan" cx="326" cy="206" r="2.5" />
+  <circle class="node-dot-cyan" cx="382" cy="206" r="2.5" />
+  <circle class="node-dot-cyan" cx="438" cy="206" r="2.5" />
+  <circle class="node-dot-cyan" cx="494" cy="206" r="2.5" />
+
+  <text class="label-bright" x="326" y="138" text-anchor="middle">POLICY</text>
+  <text class="label-bright" x="382" y="138" text-anchor="middle">LEASES</text>
+  <text class="label-bright" x="438" y="138" text-anchor="middle">IFC/APPA</text>
+  <text class="label-bright" x="494" y="138" text-anchor="middle">EPOCHS</text>
+
+  <!-- Gate interior rows -->
+  <text class="label-dim" x="306" y="221">1. CanonicalKey + atomic run &amp; event</text>
+  <text class="label-dim" x="306" y="243">2. Fail-closed max_amount &amp; breaker</text>
+  <text class="label-dim" x="306" y="265">3. 64-bit APPA ledger + taint check</text>
+  <text class="label-dim" x="306" y="287">4. Semantic snapshots + 1:1 saga step</text>
+  <text class="label-dim" x="306" y="308">5. SQLite WAL / PostgreSQL CAS ledger</text>
+
+  <!-- Refused / Held branch dropping down in crimson -->
+  <path class="wire-red" d="M 365 314 L 365 382 L 395 412 L 535 412" />
+  <path class="wire-red" d="M 455 314 L 455 370 L 475 390 L 535 390" />
+  <circle class="node-dot-red" cx="365" cy="314" r="3" />
+  <circle class="node-dot-red" cx="455" cy="314" r="3" />
+  <circle class="node-ring-red" cx="535" cy="390" r="4" />
+  <circle class="node-ring-red" cx="535" cy="412" r="4" />
+  <text class="label-red" x="306" y="405">DENIED / QUARANTINED</text>
+  <text class="label-dim" x="306" y="419">or held for signed one-shot approval</text>
+
+  <!-- Gate exit node -->
+  <circle class="node-ring-bright" cx="565" cy="260" r="8" />
+  <circle class="node-dot" cx="565" cy="260" r="3" />
+
+  <!-- ========================================================= -->
+  <!-- STAGE 03: SHADOW PRODUCTION SCENARIOS (Center-Right)      -->
+  <!-- ========================================================= -->
+  <path class="wire-dash" d="M 573 260 L 620 166 L 785 166 L 835 260" />
+  <path class="wire-dash" d="M 573 260 L 620 226 L 785 226 L 835 260" />
+  <path class="wire-dash" d="M 573 260 L 620 294 L 785 294 L 835 260" />
+  <path class="wire-dash" d="M 573 260 L 620 354 L 785 354 L 835 260" />
+
+  <!-- Scenario 1: Code -->
+  <circle class="node-ring-bright" cx="765" cy="166" r="5" />
+  <text class="label-bright" x="628" y="158">SCENARIO 1: CODE</text>
+  <text class="label-dim" x="628" y="179">private Git clone + merge check</text>
+
+  <!-- Scenario 2: Database -->
+  <circle class="node-ring-bright" cx="765" cy="226" r="5" />
+  <text class="label-bright" x="628" y="218">SCENARIO 2: DATABASE</text>
+  <text class="label-dim" x="628" y="239">SQLite / Postgres clone + invariants</text>
+
+  <!-- Scenario 3: API & Traffic Replay -->
+  <circle class="node-ring-bright" cx="765" cy="294" r="5" />
+  <text class="label-bright" x="628" y="286">SCENARIO 3: API &amp; REPLAY</text>
+  <text class="label-dim" x="628" y="307">scrubbed traffic diff + disengage rules</text>
+
+  <!-- Scenario 4: Remote Verifier -->
+  <circle class="node-ring-bright" cx="765" cy="354" r="5" />
+  <text class="label-bright" x="628" y="346">SCENARIO 4: VERIFIER</text>
+  <text class="label-dim" x="628" y="367">Docker / netns + Landlock, zero keys</text>
+
+  <!-- Fail branch from Shadow -->
+  <path class="wire-red" d="M 700 354 L 700 412 L 775 412" />
+  <circle class="node-dot-red" cx="775" cy="412" r="3" />
+  <text class="label-red" x="628" y="428">REHEARSAL FAILED: PROD UNTOUCHED</text>
+
+  <!-- ========================================================= -->
+  <!-- STAGE 04: SIGNED WITNESS & FENCE                          -->
+  <!-- ========================================================= -->
+  <circle class="node-ring-bright" cx="835" cy="260" r="8" />
+  <circle class="node-dot" cx="835" cy="260" r="3" />
+
+  <path class="wire-green" d="M 843 260 L 925 260 L 1015 260" />
+
+  <circle class="node-ring-green" cx="925" cy="260" r="18" />
+  <circle class="node-dot-green" cx="925" cy="260" r="4" />
+
+  <text class="label-green" x="925" y="226" text-anchor="middle">SIGNED WITNESS</text>
+  <text class="label-dim" x="925" y="294" text-anchor="middle">Ed25519 + hash chain</text>
+  <text class="label-dim" x="925" y="308" text-anchor="middle">steward promotion</text>
+  <text class="label-dim" x="925" y="322" text-anchor="middle">gitfence CAS</text>
+
+  <!-- Offline Merkle audit tap -->
+  <path class="wire-cyan" d="M 925 278 L 925 412 L 995 412" />
+  <circle class="node-dot-cyan" cx="995" cy="412" r="3" />
+  <text class="label-cyan" x="852" y="406">MERKLE EPOCH ROOTS</text>
+  <text class="label-dim" x="852" y="420">offline receipt verify</text>
+
+  <!-- ========================================================= -->
+  <!-- STAGE 05: PRODUCTION (Right)                              -->
+  <!-- ========================================================= -->
+  <path class="wire-green" d="M 1015 260 L 1045 204 L 1164 204" />
+  <path class="wire-green" d="M 1015 260 L 1164 260" />
+  <path class="wire-green" d="M 1015 260 L 1045 316 L 1164 316" />
+
+  <circle class="node-dot-green" cx="1164" cy="204" r="3.5" />
+  <text class="label-bright" x="1054" y="197">GIT MAIN</text>
+  <text class="label-dim" x="1054" y="218">atomic ref move</text>
+
+  <circle class="node-dot-green" cx="1164" cy="260" r="3.5" />
+  <text class="label-bright" x="1054" y="253">LIVE DATABASE</text>
+  <text class="label-dim" x="1054" y="274">verified migration</text>
+
+  <circle class="node-dot-green" cx="1164" cy="316" r="3.5" />
+  <text class="label-bright" x="1054" y="309">EXTERNAL APIS</text>
+  <text class="label-dim" x="1054" y="330">secrets injected here</text>
+
+  <!-- ========================================================= -->
+  <!-- BOTTOM EPOCH RULER (Inspired by Image 3)                  -->
+  <!-- ========================================================= -->
+  <line class="rule-line" x1="0" y1="486" x2="1200" y2="486" />
+  <!-- Tick marks -->
+  <g stroke="#3F3F3F" stroke-width="1">
+    <line x1="40" y1="486" x2="40" y2="496" />
+    <line x1="120" y1="486" x2="120" y2="492" />
+    <line x1="200" y1="486" x2="200" y2="492" />
+    <line x1="280" y1="486" x2="280" y2="496" />
+    <line x1="360" y1="486" x2="360" y2="492" />
+    <line x1="440" y1="486" x2="440" y2="492" />
+    <line x1="520" y1="486" x2="520" y2="496" />
+    <line x1="600" y1="486" x2="600" y2="492" />
+    <line x1="680" y1="486" x2="680" y2="492" />
+    <line x1="760" y1="486" x2="760" y2="496" />
+    <line x1="840" y1="486" x2="840" y2="492" />
+    <line x1="920" y1="486" x2="920" y2="492" />
+    <line x1="1000" y1="486" x2="1000" y2="496" />
+    <line x1="1080" y1="486" x2="1080" y2="492" />
+    <line x1="1160" y1="486" x2="1160" y2="496" />
   </g>
-  <text x="1418" y="788" text-anchor="end" class="mono" font-size="11.5" fill="#e5e7eb">Verified</text>
-  <text x="1418" y="804" text-anchor="end" class="mono" font-size="10.5" fill="#6b7280">0 rollbacks</text>
-
-  <!-- Row 2: SAGA-18 -->
-  <text x="20" y="832" class="mono" font-size="12" font-weight="600" fill="#f3f4f6">SAGA-18</text>
-  <text x="20" y="848" class="mono" font-size="10.5" fill="#f59e0b">Approval</text>
-  <text x="112" y="832" class="mono" font-size="11.5" fill="#d1d5db">14 / 20</text>
-  <text x="174" y="832" class="mono" font-size="11.5" fill="#6b7280">70%</text>
-  <rect x="112" y="842" width="100" height="4" rx="2" fill="#1e2433" />
-  <rect x="112" y="842" width="70" height="4" rx="2" fill="#f59e0b" />
-
-  <!-- Segmented ledger blocks Row 2 -->
-  <g transform="translate(244, 818)">
-    <rect x="0" y="0" width="28" height="22" rx="3" fill="#34d399" />
-    <rect x="33" y="0" width="28" height="22" rx="3" fill="#38bdf8" />
-    <rect x="66" y="0" width="28" height="22" rx="3" fill="#34d399" />
-    <rect x="99" y="0" width="28" height="22" rx="3" fill="#fb7185" />
-    <rect x="132" y="0" width="28" height="22" rx="3" fill="#34d399" />
-    <rect x="165" y="0" width="28" height="22" rx="3" fill="#34d399" />
-    <rect x="198" y="0" width="28" height="22" rx="3" fill="#c084fc" />
-    <rect x="231" y="0" width="28" height="22" rx="3" fill="#34d399" />
-    <rect x="264" y="0" width="28" height="22" rx="3" fill="#38bdf8" />
-    <rect x="297" y="0" width="28" height="22" rx="3" fill="#34d399" />
-    <rect x="330" y="0" width="28" height="22" rx="3" fill="#34d399" />
-    <rect x="363" y="0" width="28" height="22" rx="3" fill="#fb7185" />
-    <rect x="396" y="0" width="28" height="22" rx="3" fill="#34d399" />
-    <rect x="429" y="0" width="28" height="22" rx="3" fill="#f59e0b" />
-    <rect x="462" y="0" width="28" height="22" rx="3" fill="#1e2433" />
-    <rect x="495" y="0" width="28" height="22" rx="3" fill="#1e2433" />
-    <rect x="528" y="0" width="28" height="22" rx="3" fill="#1e2433" />
-    <rect x="561" y="0" width="28" height="22" rx="3" fill="#1e2433" />
-    <rect x="594" y="0" width="28" height="22" rx="3" fill="#1e2433" />
-    <rect x="627" y="0" width="28" height="22" rx="3" fill="#1e2433" />
-  </g>
-  <text x="1418" y="832" text-anchor="end" class="mono" font-size="11.5" fill="#fcd34d">Pivot gated</text>
-  <text x="1418" y="848" text-anchor="end" class="mono" font-size="10.5" fill="#6b7280">2 IFC blocked</text>
+  <text class="label-dim" x="28" y="518">TLA+ VERIFIED (5.88M KERNEL + 2.11M MULTI-AGENT + 166K APPA STATES)</text>
+  <text class="label-dim" x="1172" y="518" text-anchor="end">OFFLINE-VERIFIABLE ED25519 RECEIPTS / MONOTONIC EPOCHS</text>
 </svg>
