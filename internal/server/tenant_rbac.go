@@ -11,8 +11,7 @@ import (
 // Tenant-scoped operator RBAC (Phase A item 4).
 //
 // With authentication on, an operator (or agent) sees and acts on runs of
-// its bound tenant only (AuthConfig.PrincipalTenants; unlisted principals
-// are bound to "default"). A principal listed in AuthConfig.GlobalOperators
+// its bound tenant only (AuthConfig.PrincipalTenants; see boundTenant). A principal listed in AuthConfig.GlobalOperators
 // is an explicit cross-tenant administrator. A run in another tenant is
 // reported as not found, so its existence is not disclosed. Without
 // authentication every request is in the "default" tenant and sees all

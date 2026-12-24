@@ -44,7 +44,7 @@ func TestT13_HintsNeverChangeAdmissionAndCacheIsScoped(t *testing.T) {
 	}}, Auth: AuthConfig{
 		AgentTokens:      map[string]string{"agent-test-token": "worker", "globex-token": "globex-worker"},
 		OperatorTokens:   map[string]string{"operator-test-token": "supervisor", "other-test-token": "other"},
-		PrincipalTenants: map[string]string{"worker": "acme", "globex-worker": "globex"},
+		PrincipalTenants: map[string]string{"worker": "acme", "globex-worker": "globex", "supervisor": "default", "other": "default"},
 		GlobalOperators:  map[string]bool{"supervisor": true},
 	}})
 	ts := httptest.NewServer(s)

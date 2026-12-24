@@ -1195,9 +1195,7 @@ func cmdServe(args []string) int {
 
 	authCfg.PrincipalTenants = map[string]string{}
 	for principal, tenant := range cfg.PrincipalTenants {
-		if strings.TrimSpace(principal) != "" && strings.TrimSpace(tenant) != "" {
-			authCfg.PrincipalTenants[strings.TrimSpace(principal)] = strings.TrimSpace(tenant)
-		}
+		authCfg.PrincipalTenants[strings.TrimSpace(principal)] = strings.TrimSpace(tenant)
 	}
 	authCfg.GlobalOperators = map[string]bool{}
 	for _, principal := range cfg.GlobalOperators {
@@ -1213,6 +1211,9 @@ func cmdServe(args []string) int {
 	if err := authCfg.Validate(); err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		return 2
+	}
+	if unbound := authCfg.UnboundPrincipals(); len(unbound) > 0 {
+		fmt.Fprintf(os.Stderr, "warning: principal_tenants does not list %s; every request from them will be refused (403 tenant_unbound)\n", strings.Join(unbound, ", "))
 	}
 	if *requireDPoP && len(authCfg.MTLSOperators) == 0 {
 		fmt.Fprintln(os.Stderr, "error: DPoP enrollment requires --mtls-operators with an explicit supervisor workload ID")

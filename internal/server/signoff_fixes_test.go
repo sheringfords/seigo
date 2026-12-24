@@ -41,6 +41,7 @@ func openTenants(t *testing.T) *phaseCEnv {
 			OperatorTokens: map[string]string{"acme-op": "acme-boss", "globex-op": "globex-boss", "root-op": "root"},
 			PrincipalTenants: map[string]string{
 				"acme-worker": "acme", "acme-boss": "acme", "globex-worker": "globex", "globex-boss": "globex",
+				"root": "default", "dflt-boss": "default", "dflt-worker": "default",
 			},
 			GlobalOperators: map[string]bool{"root": true},
 		}
@@ -177,7 +178,7 @@ func TestCrossTenantOperatorCannotTouchAnotherTenant(t *testing.T) {
 func TestScopedIDForms(t *testing.T) {
 	s := &Server{auth: AuthConfig{
 		AgentTokens:      map[string]string{"x": "y"},
-		PrincipalTenants: map[string]string{"a": "acme", "odd": "a/b%2F"},
+		PrincipalTenants: map[string]string{"a": "acme", "odd": "a/b%2F", "d": "default", "root": "default"},
 		GlobalOperators:  map[string]bool{"root": true},
 	}}
 	p := func(name, role string) authPrincipal {

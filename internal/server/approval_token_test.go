@@ -43,7 +43,7 @@ func newRBACEnv(t *testing.T) *rbacEnv {
 		Auth: AuthConfig{
 			AgentTokens:      map[string]string{"t-acme-agent": "acme-agent", "t-globex-agent": "globex-agent"},
 			OperatorTokens:   map[string]string{"t-acme-op": "acme-op", "t-acme-op2": "acme-op2", "t-globex-op": "globex-op", "t-root": "root"},
-			PrincipalTenants: map[string]string{"acme-agent": "acme", "acme-op": "acme", "acme-op2": "acme", "globex-agent": "globex", "globex-op": "globex"},
+			PrincipalTenants: map[string]string{"acme-agent": "acme", "acme-op": "acme", "acme-op2": "acme", "globex-agent": "globex", "globex-op": "globex", "root": "default"},
 			GlobalOperators:  map[string]bool{"root": true},
 		},
 	})
