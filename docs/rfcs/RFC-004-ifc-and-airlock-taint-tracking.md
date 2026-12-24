@@ -61,8 +61,27 @@ exit, and only the first is automatic:
 charged `log2(values + 2)` bits, computed exactly and rounded up to 1/1000 bit.
 The two extra outcomes are "refused" and "expired". The charge is made with the
 write that registers the scope, before the child exists, and is never given
-back. A principal has `appa_budget_bits` (default 1024) for its lifetime. An
-exhausted ledger refuses the fork (`403 appa_budget_exhausted`).
+back. A principal has `appa_budget_bits` (default 128) for its lifetime; `seigo
+serve --appa-default-budget-bits` overrides it. An exhausted ledger refuses the
+fork (`403 appa_budget_exhausted`).
+
+**Why 128.** `ifc.TestDefaultBudgetScenarios` runs workloads through the real
+ledger, with one child in ten refused and one in ten expired:
+
+| Scenario | cost in bits | 64 | 128 | 256 | 1024 |
+|---|---|---|---|---|---|
+| 10 forks: yes/no, 4-way route | 22.9 | 10/10 | 10/10 | 10/10 | 10/10 |
+| 20 forks: yes/no, 4-way, 8-way, score 0..10 | 58.0 | 20/20 | 20/20 | 20/20 | 20/20 |
+| 30 forks: yes/no, 4-way, 8-way, score 0..10 | 85.8 | 22/30 | 30/30 | 30/30 | 30/30 |
+| 30 forks: 16-way route, score 0..100 | 162.9 | 11/30 | 23/30 | 30/30 | 30/30 |
+| bits an attacker gets of a 128-bit secret | | 63 | 127 | 128 | 128 |
+| bits an attacker gets of a 256-bit secret | | 63 | 127 | 255 | 256 |
+
+128 is the smallest of these that holds 30 ordinary children, and it leaves 129
+bits of a 256-bit secret unknown. **It does not protect a 128-bit secret**: one
+bit remains. Use 64 or less where agents can see such keys. The allowance does
+not come back, so a long-lived agent will need grants. An agent with several
+principals has several allowances.
 
 **Grants.** `POST /v1/ifc/budget-grants` (operator) takes `grant_id`,
 `principal`, `bits`, `reason` and optionally `declassify` (labels) and
