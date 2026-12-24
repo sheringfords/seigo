@@ -178,16 +178,7 @@ func TestStage3_T14_SemanticConflictStewardCASAndCrashRecovery(t *testing.T) {
 		t.Fatalf("expected ErrWitnessSubstitution on command mismatch, got %v", err)
 	}
 
-	// 4. Stale AuthorityIncarnation MUST be rejected with ErrWitnessStaleAuth.
-	if _, err := Promote(ctx, PromoteRequest{
-		Repository: repo, TargetRef: "refs/heads/main", Branch: branchASHA,
-		StewardID: "steward-1", IsSteward: true, Witness: witnessA, TrustedKey: pub, ExpectedCommand: testCmd, MinAuthorityIncarnation: 3,
-		RepoName: "t14", DeclaredWriteScopes: decl,
-	}); !errors.Is(err, ErrWitnessStaleAuth) {
-		t.Fatalf("expected ErrWitnessStaleAuth, got %v", err)
-	}
-
-	// 5. Undeclared dependency write on Branch C MUST be rejected with ErrUndeclaredWrite
+	// 4. Undeclared dependency write on Branch C MUST be rejected with ErrUndeclaredWrite
 	// while leaving branch-c untouched.
 	drvC := &GitDriver{
 		Repository: repo, BaseRef: "refs/heads/main", BaseSHA: baseSHA, Branch: branchCSHA,
@@ -243,7 +234,7 @@ func TestStage3_T14_SemanticConflictStewardCASAndCrashRecovery(t *testing.T) {
 	resA, err := Promote(ctx, PromoteRequest{
 		Repository: repo, TargetRef: "refs/heads/main", Branch: branchASHA,
 		StewardID: "steward-1", IsSteward: true, Witness: witnessA, TrustedKey: pub, ExpectedCommand: testCmd,
-		MinAuthorityIncarnation: 2, RepoName: "t14", DeclaredWriteScopes: decl,
+		RepoName: "t14", DeclaredWriteScopes: decl,
 		// Fresh read dependency (Allowed is unchanged on main) does not block.
 		ReadIntents: []gitfence.IntentSpec{{Scope: "repo:t14/pkg:calc/sym:Allowed", Mode: gitfence.ModeRead, ContentHash: allowedAtBase.ContentHash}},
 		PersistReceipt: func(context.Context, PromotionResult) error {

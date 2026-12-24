@@ -229,5 +229,528 @@
     },
     "trusted_public_key_pem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAHu546I5B2XGYtQ6yUO11MohjNgo/vhdlWyurIV9i1fI=\n-----END PUBLIC KEY-----\n"
   },
-  "schema": "seigo.conformance.v1"
+  "schema": "seigo.conformance.v1",
+  "receipt_events": {
+    "trusted_public_key_pem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA1grhSwR8c25DXxAm9iad4otsLd2OskLnCSyKSYEAgzE=\n-----END PUBLIC KEY-----\n",
+    "descriptor": {
+      "arguments": {
+        "n": 1
+      },
+      "target": "service-a",
+      "tool": "write"
+    },
+    "cases": [
+      {
+        "name": "schema 2",
+        "accept": true,
+        "bundle": {
+          "schema_version": "seigo.receipt.v1",
+          "protocol": "seigo.wire.v1",
+          "generated_at": "2026-01-01T00:00:00.000000Z",
+          "run": {
+            "run_id": "run-vector-1",
+            "action_name": "write",
+            "idempotency_key": "sk1_77849ad29e7e63fde23fc42c5ae66762785821173db22ee6038d7cc6f8d0fe3c",
+            "state": "VERIFIED",
+            "input_hash": "f16d05ec6b29248d2c61adb1e9263f78e4f7bace1b955014a2d17872cfe4064d",
+            "created_at": "2026-01-01T00:00:00.000000Z",
+            "updated_at": "2026-01-01T00:00:00.000000Z"
+          },
+          "finality": "terminal",
+          "context": {},
+          "descriptor_hash": "6902b87bf63cdf150440a20a4fc6a8fd389d615314b4211c266575eecce98b84",
+          "effect_class": "idempotent",
+          "taint_labels": [],
+          "event_count": 3,
+          "events": [
+            {
+              "schema_version": "2",
+              "seq": 1,
+              "run_id": "run-vector-1",
+              "action_name": "write",
+              "idempotency_key": "sk1_77849ad29e7e63fde23fc42c5ae66762785821173db22ee6038d7cc6f8d0fe3c",
+              "event_type": "authorized",
+              "timestamp_utc": "2026-01-01T00:00:00.000000Z",
+              "summary": "authorized",
+              "key_id": "ed25519:cc8f55876ace139c",
+              "previous_event_hash": "",
+              "event_hash": "b36217d85e655babe92327baf2cc25285a24d617961a19de1bb6d125dfa1debb",
+              "signature": "jp58WJv1eCQSyRMq2AAkoq/DmOImd39yo7v1KFmAA149/gfKVl61O/G6Xy3yZHHrl79uq3bGvtL5NZ67II/cBA=="
+            },
+            {
+              "schema_version": "2",
+              "seq": 2,
+              "run_id": "run-vector-1",
+              "action_name": "write",
+              "idempotency_key": "sk1_77849ad29e7e63fde23fc42c5ae66762785821173db22ee6038d7cc6f8d0fe3c",
+              "event_type": "dispatched",
+              "timestamp_utc": "2026-01-01T00:00:00.000000Z",
+              "summary": "dispatched",
+              "key_id": "ed25519:cc8f55876ace139c",
+              "previous_event_hash": "b36217d85e655babe92327baf2cc25285a24d617961a19de1bb6d125dfa1debb",
+              "event_hash": "208ecd6c886b009b359689af3e65f7748a0c43ced4ce37fe682c6a3e3bd13ee3",
+              "signature": "le0mIYE/yU7Vdm6yA3burzVLd3qtHG3CCqkvwv2Jx60rhfxuoGaIqh6NcudMeTylgPN7MdsIDwpCBay0NugADQ=="
+            },
+            {
+              "schema_version": "2",
+              "seq": 3,
+              "run_id": "run-vector-1",
+              "action_name": "write",
+              "idempotency_key": "sk1_77849ad29e7e63fde23fc42c5ae66762785821173db22ee6038d7cc6f8d0fe3c",
+              "event_type": "independently_verified",
+              "timestamp_utc": "2026-01-01T00:00:00.000000Z",
+              "summary": "independently_verified",
+              "key_id": "ed25519:cc8f55876ace139c",
+              "previous_event_hash": "208ecd6c886b009b359689af3e65f7748a0c43ced4ce37fe682c6a3e3bd13ee3",
+              "event_hash": "0128258f7b498cf5d2758398aae4136d0a54c873a33433e831b3df114bb5ab23",
+              "signature": "PZvnbXlIx79b1HmxMl7oNXncFFMD8Uy31oYJkVkANsFRcd1wN8hUJd9piuA2XTk+PR+jNqtCHyxXg+VveRIiAw=="
+            }
+          ],
+          "root_hash": "0128258f7b498cf5d2758398aae4136d0a54c873a33433e831b3df114bb5ab23",
+          "key_id": "ed25519:cc8f55876ace139c",
+          "public_key_pem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA1grhSwR8c25DXxAm9iad4otsLd2OskLnCSyKSYEAgzE=\n-----END PUBLIC KEY-----\n",
+          "receipt_hash": "05fadaac0cf0d5601a80718a764d92474251fdbd8e7b17f31c8cee44e0047193",
+          "signature": "G5DqVfu20mc5S0mfaq9fckB2y2uKPvX6UlAkKt9/kkUiP2kDbcZ9HQW5Ac0KMFDUCKuwAH/DtF2od2OrBw9HAQ=="
+        }
+      },
+      {
+        "name": "schema 1",
+        "accept": true,
+        "bundle": {
+          "schema_version": "seigo.receipt.v1",
+          "protocol": "seigo.wire.v1",
+          "generated_at": "2026-01-01T00:00:00.000000Z",
+          "run": {
+            "run_id": "run-vector-1",
+            "action_name": "write",
+            "idempotency_key": "sk1_77849ad29e7e63fde23fc42c5ae66762785821173db22ee6038d7cc6f8d0fe3c",
+            "state": "VERIFIED",
+            "input_hash": "f16d05ec6b29248d2c61adb1e9263f78e4f7bace1b955014a2d17872cfe4064d",
+            "created_at": "2026-01-01T00:00:00.000000Z",
+            "updated_at": "2026-01-01T00:00:00.000000Z"
+          },
+          "finality": "terminal",
+          "context": {},
+          "descriptor_hash": "6902b87bf63cdf150440a20a4fc6a8fd389d615314b4211c266575eecce98b84",
+          "effect_class": "idempotent",
+          "taint_labels": [],
+          "event_count": 3,
+          "events": [
+            {
+              "schema_version": "1",
+              "seq": 1,
+              "run_id": "run-vector-1",
+              "action_name": "write",
+              "idempotency_key": "sk1_77849ad29e7e63fde23fc42c5ae66762785821173db22ee6038d7cc6f8d0fe3c",
+              "event_type": "authorized",
+              "timestamp_utc": "2026-01-01T00:00:00.000000Z",
+              "summary": "authorized",
+              "key_id": "ed25519:cc8f55876ace139c",
+              "previous_event_hash": "",
+              "event_hash": "45eac7ae31a6d459cb27e1dab0dd2b7510e73242e316e119e9bd0562d0526f0f",
+              "signature": "3SREo9qPb5FZRt4UdoFCcPYIYyU9nqcFULzOOUs+nrvQRBEwJmT123NwIme5cX+bCZdR10vjtsIGKvUMl9f4BQ=="
+            },
+            {
+              "schema_version": "1",
+              "seq": 2,
+              "run_id": "run-vector-1",
+              "action_name": "write",
+              "idempotency_key": "sk1_77849ad29e7e63fde23fc42c5ae66762785821173db22ee6038d7cc6f8d0fe3c",
+              "event_type": "dispatched",
+              "timestamp_utc": "2026-01-01T00:00:00.000000Z",
+              "summary": "dispatched",
+              "key_id": "ed25519:cc8f55876ace139c",
+              "previous_event_hash": "45eac7ae31a6d459cb27e1dab0dd2b7510e73242e316e119e9bd0562d0526f0f",
+              "event_hash": "25497b363642aa7302f49bb505fbcb68026c24ad3e0c5b88f0986aeff61f0c56",
+              "signature": "DneU3utMMI2Q1FIIQHr0hl/awRa0WJUm0ozBp8zMri8lfSQzAKix2GmETde6IjYZXq8MZ6jtfQmcTbUQeZ8aAw=="
+            },
+            {
+              "schema_version": "1",
+              "seq": 3,
+              "run_id": "run-vector-1",
+              "action_name": "write",
+              "idempotency_key": "sk1_77849ad29e7e63fde23fc42c5ae66762785821173db22ee6038d7cc6f8d0fe3c",
+              "event_type": "independently_verified",
+              "timestamp_utc": "2026-01-01T00:00:00.000000Z",
+              "summary": "independently_verified",
+              "key_id": "ed25519:cc8f55876ace139c",
+              "previous_event_hash": "25497b363642aa7302f49bb505fbcb68026c24ad3e0c5b88f0986aeff61f0c56",
+              "event_hash": "e8c1a759d90561868428a424be7aa15b7a898f52039d18de1d05a599ca591d00",
+              "signature": "9T/h4EpD0cVQs6WO1+1DA09dCageyqaO4iyx43zw9g6eG8Y0VsKFm2757Bf9K4RE2H9RxMZVfMXnWM+k9M9rBg=="
+            }
+          ],
+          "root_hash": "e8c1a759d90561868428a424be7aa15b7a898f52039d18de1d05a599ca591d00",
+          "key_id": "ed25519:cc8f55876ace139c",
+          "public_key_pem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA1grhSwR8c25DXxAm9iad4otsLd2OskLnCSyKSYEAgzE=\n-----END PUBLIC KEY-----\n",
+          "receipt_hash": "6be2b11302dd89f95b7b9ae134b6b7b329842f239ddbb2d774fdd6c8bc66681f",
+          "signature": "T/CMWq7X7k3DH2qKiLIMTHuZFFW7+5x9SFgd9i/XL5fqXVZwF4KOftIICJ/X0z7egX1yHZ7hI2dLQD20cB3aCw=="
+        }
+      },
+      {
+        "name": "run open during the upgrade",
+        "accept": true,
+        "bundle": {
+          "schema_version": "seigo.receipt.v1",
+          "protocol": "seigo.wire.v1",
+          "generated_at": "2026-01-01T00:00:00.000000Z",
+          "run": {
+            "run_id": "run-vector-1",
+            "action_name": "write",
+            "idempotency_key": "sk1_77849ad29e7e63fde23fc42c5ae66762785821173db22ee6038d7cc6f8d0fe3c",
+            "state": "VERIFIED",
+            "input_hash": "f16d05ec6b29248d2c61adb1e9263f78e4f7bace1b955014a2d17872cfe4064d",
+            "created_at": "2026-01-01T00:00:00.000000Z",
+            "updated_at": "2026-01-01T00:00:00.000000Z"
+          },
+          "finality": "terminal",
+          "context": {},
+          "descriptor_hash": "6902b87bf63cdf150440a20a4fc6a8fd389d615314b4211c266575eecce98b84",
+          "effect_class": "idempotent",
+          "taint_labels": [],
+          "event_count": 3,
+          "events": [
+            {
+              "schema_version": "1",
+              "seq": 1,
+              "run_id": "run-vector-1",
+              "action_name": "write",
+              "idempotency_key": "sk1_77849ad29e7e63fde23fc42c5ae66762785821173db22ee6038d7cc6f8d0fe3c",
+              "event_type": "authorized",
+              "timestamp_utc": "2026-01-01T00:00:00.000000Z",
+              "summary": "authorized",
+              "key_id": "ed25519:cc8f55876ace139c",
+              "previous_event_hash": "",
+              "event_hash": "45eac7ae31a6d459cb27e1dab0dd2b7510e73242e316e119e9bd0562d0526f0f",
+              "signature": "3SREo9qPb5FZRt4UdoFCcPYIYyU9nqcFULzOOUs+nrvQRBEwJmT123NwIme5cX+bCZdR10vjtsIGKvUMl9f4BQ=="
+            },
+            {
+              "schema_version": "2",
+              "seq": 2,
+              "run_id": "run-vector-1",
+              "action_name": "write",
+              "idempotency_key": "sk1_77849ad29e7e63fde23fc42c5ae66762785821173db22ee6038d7cc6f8d0fe3c",
+              "event_type": "dispatched",
+              "timestamp_utc": "2026-01-01T00:00:00.000000Z",
+              "summary": "dispatched",
+              "key_id": "ed25519:cc8f55876ace139c",
+              "previous_event_hash": "45eac7ae31a6d459cb27e1dab0dd2b7510e73242e316e119e9bd0562d0526f0f",
+              "event_hash": "c1dff6a2c5f91a2fb20c3712f65532de6feb71b72935a29585e4e3b908c79a94",
+              "signature": "gYNwn5+G4uFnRTGpnN5AU3wvL2CqfNGXQPa+M2oxs5AQXXboFrfOW1Mv15bkYz96AkumkX2hFPW9zE7gPKl/Dw=="
+            },
+            {
+              "schema_version": "2",
+              "seq": 3,
+              "run_id": "run-vector-1",
+              "action_name": "write",
+              "idempotency_key": "sk1_77849ad29e7e63fde23fc42c5ae66762785821173db22ee6038d7cc6f8d0fe3c",
+              "event_type": "independently_verified",
+              "timestamp_utc": "2026-01-01T00:00:00.000000Z",
+              "summary": "independently_verified",
+              "key_id": "ed25519:cc8f55876ace139c",
+              "previous_event_hash": "c1dff6a2c5f91a2fb20c3712f65532de6feb71b72935a29585e4e3b908c79a94",
+              "event_hash": "51a8f6ac982a137f9309c07a5d72f0c16bc189b62f2177c843d905fa0e38399e",
+              "signature": "ZS9AEtas69/+ZIn0Z0cx/3zUMbByvtGmxPzal08NxQGmAb+BOV5esFry3va79/8NH+6Ok2j9flDMz77ICnr1BQ=="
+            }
+          ],
+          "root_hash": "51a8f6ac982a137f9309c07a5d72f0c16bc189b62f2177c843d905fa0e38399e",
+          "key_id": "ed25519:cc8f55876ace139c",
+          "public_key_pem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA1grhSwR8c25DXxAm9iad4otsLd2OskLnCSyKSYEAgzE=\n-----END PUBLIC KEY-----\n",
+          "receipt_hash": "c1004d48e45273300406c78f70cbd062010940dcd351f0e7b11465afa3740def",
+          "signature": "8NxDd4vPPuNjx0FiL7MVhOO5pkb2oYNwNBLFnCFqHALlEnSzcz9F4wFiVffjCtZoCjL/g1oBIF5+3NYOyRWQDA=="
+        }
+      },
+      {
+        "name": "schema 1 after 2",
+        "accept": false,
+        "bundle": {
+          "schema_version": "seigo.receipt.v1",
+          "protocol": "seigo.wire.v1",
+          "generated_at": "2026-01-01T00:00:00.000000Z",
+          "run": {
+            "run_id": "run-vector-1",
+            "action_name": "write",
+            "idempotency_key": "sk1_77849ad29e7e63fde23fc42c5ae66762785821173db22ee6038d7cc6f8d0fe3c",
+            "state": "VERIFIED",
+            "input_hash": "f16d05ec6b29248d2c61adb1e9263f78e4f7bace1b955014a2d17872cfe4064d",
+            "created_at": "2026-01-01T00:00:00.000000Z",
+            "updated_at": "2026-01-01T00:00:00.000000Z"
+          },
+          "finality": "terminal",
+          "context": {},
+          "descriptor_hash": "6902b87bf63cdf150440a20a4fc6a8fd389d615314b4211c266575eecce98b84",
+          "effect_class": "idempotent",
+          "taint_labels": [],
+          "event_count": 3,
+          "events": [
+            {
+              "schema_version": "2",
+              "seq": 1,
+              "run_id": "run-vector-1",
+              "action_name": "write",
+              "idempotency_key": "sk1_77849ad29e7e63fde23fc42c5ae66762785821173db22ee6038d7cc6f8d0fe3c",
+              "event_type": "authorized",
+              "timestamp_utc": "2026-01-01T00:00:00.000000Z",
+              "summary": "authorized",
+              "key_id": "ed25519:cc8f55876ace139c",
+              "previous_event_hash": "",
+              "event_hash": "b36217d85e655babe92327baf2cc25285a24d617961a19de1bb6d125dfa1debb",
+              "signature": "jp58WJv1eCQSyRMq2AAkoq/DmOImd39yo7v1KFmAA149/gfKVl61O/G6Xy3yZHHrl79uq3bGvtL5NZ67II/cBA=="
+            },
+            {
+              "schema_version": "2",
+              "seq": 2,
+              "run_id": "run-vector-1",
+              "action_name": "write",
+              "idempotency_key": "sk1_77849ad29e7e63fde23fc42c5ae66762785821173db22ee6038d7cc6f8d0fe3c",
+              "event_type": "dispatched",
+              "timestamp_utc": "2026-01-01T00:00:00.000000Z",
+              "summary": "dispatched",
+              "key_id": "ed25519:cc8f55876ace139c",
+              "previous_event_hash": "b36217d85e655babe92327baf2cc25285a24d617961a19de1bb6d125dfa1debb",
+              "event_hash": "208ecd6c886b009b359689af3e65f7748a0c43ced4ce37fe682c6a3e3bd13ee3",
+              "signature": "le0mIYE/yU7Vdm6yA3burzVLd3qtHG3CCqkvwv2Jx60rhfxuoGaIqh6NcudMeTylgPN7MdsIDwpCBay0NugADQ=="
+            },
+            {
+              "schema_version": "1",
+              "seq": 3,
+              "run_id": "run-vector-1",
+              "action_name": "write",
+              "idempotency_key": "sk1_77849ad29e7e63fde23fc42c5ae66762785821173db22ee6038d7cc6f8d0fe3c",
+              "event_type": "independently_verified",
+              "timestamp_utc": "2026-01-01T00:00:00.000000Z",
+              "summary": "independently_verified",
+              "key_id": "ed25519:cc8f55876ace139c",
+              "previous_event_hash": "208ecd6c886b009b359689af3e65f7748a0c43ced4ce37fe682c6a3e3bd13ee3",
+              "event_hash": "df6702ba9f443b8ef962977e078f5e983cca8b5f9e53ce865780ecfae860e101",
+              "signature": "ipb6Wi5h9R2QPv3Lp2WA5pA/JwA9FW5a4/JsCT5H/TzAEdlD5vb6D4/wh519gsYlr4Ldln9bOtxVrgL6k+eYCQ=="
+            }
+          ],
+          "root_hash": "df6702ba9f443b8ef962977e078f5e983cca8b5f9e53ce865780ecfae860e101",
+          "key_id": "ed25519:cc8f55876ace139c",
+          "public_key_pem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA1grhSwR8c25DXxAm9iad4otsLd2OskLnCSyKSYEAgzE=\n-----END PUBLIC KEY-----\n",
+          "receipt_hash": "f63fe29c1b19bb9f7df3a8f259514e123687d0b21da46d0164f131c0cb6d8518",
+          "signature": "DajcjbkERa+ThhDvi2GbuB4nkUAK0ArzphtwEb6Ld6UXt68dTYIl9EmLUEsWVD77vdCFIri6kVCLOwWlpNIqCQ=="
+        }
+      },
+      {
+        "name": "schema 2 without the domain",
+        "accept": false,
+        "bundle": {
+          "schema_version": "seigo.receipt.v1",
+          "protocol": "seigo.wire.v1",
+          "generated_at": "2026-01-01T00:00:00.000000Z",
+          "run": {
+            "run_id": "run-vector-1",
+            "action_name": "write",
+            "idempotency_key": "sk1_77849ad29e7e63fde23fc42c5ae66762785821173db22ee6038d7cc6f8d0fe3c",
+            "state": "VERIFIED",
+            "input_hash": "f16d05ec6b29248d2c61adb1e9263f78e4f7bace1b955014a2d17872cfe4064d",
+            "created_at": "2026-01-01T00:00:00.000000Z",
+            "updated_at": "2026-01-01T00:00:00.000000Z"
+          },
+          "finality": "terminal",
+          "context": {},
+          "descriptor_hash": "6902b87bf63cdf150440a20a4fc6a8fd389d615314b4211c266575eecce98b84",
+          "effect_class": "idempotent",
+          "taint_labels": [],
+          "event_count": 3,
+          "events": [
+            {
+              "schema_version": "2",
+              "seq": 1,
+              "run_id": "run-vector-1",
+              "action_name": "write",
+              "idempotency_key": "sk1_77849ad29e7e63fde23fc42c5ae66762785821173db22ee6038d7cc6f8d0fe3c",
+              "event_type": "authorized",
+              "timestamp_utc": "2026-01-01T00:00:00.000000Z",
+              "summary": "authorized",
+              "key_id": "ed25519:cc8f55876ace139c",
+              "previous_event_hash": "",
+              "event_hash": "6b78d208034fd6cdbcc245706d7059c9623238b23e344180d2dcd231c97bc985",
+              "signature": "joo1OM37dF0jG6/Hh3GJeqiqNvVDVhMaoktPBeg+/JzDkz8ImhLEfh2PazY2ug8wgWY+okkmzFU8kRW16NqqDw=="
+            },
+            {
+              "schema_version": "2",
+              "seq": 2,
+              "run_id": "run-vector-1",
+              "action_name": "write",
+              "idempotency_key": "sk1_77849ad29e7e63fde23fc42c5ae66762785821173db22ee6038d7cc6f8d0fe3c",
+              "event_type": "dispatched",
+              "timestamp_utc": "2026-01-01T00:00:00.000000Z",
+              "summary": "dispatched",
+              "key_id": "ed25519:cc8f55876ace139c",
+              "previous_event_hash": "6b78d208034fd6cdbcc245706d7059c9623238b23e344180d2dcd231c97bc985",
+              "event_hash": "ae65e7ad794cd7a1c4812d48c27359373f9eb0eaa78542638b2dc65c18fd79c1",
+              "signature": "+dGb6m8rxlObGEzbnYNnXluJAb7+/RDIBDsIW1zJd2Ew81XtzfPR4PNIi108u1U+PMYO/BW11DO6qwLaDKPzDQ=="
+            },
+            {
+              "schema_version": "2",
+              "seq": 3,
+              "run_id": "run-vector-1",
+              "action_name": "write",
+              "idempotency_key": "sk1_77849ad29e7e63fde23fc42c5ae66762785821173db22ee6038d7cc6f8d0fe3c",
+              "event_type": "independently_verified",
+              "timestamp_utc": "2026-01-01T00:00:00.000000Z",
+              "summary": "independently_verified",
+              "key_id": "ed25519:cc8f55876ace139c",
+              "previous_event_hash": "ae65e7ad794cd7a1c4812d48c27359373f9eb0eaa78542638b2dc65c18fd79c1",
+              "event_hash": "f301d3f8d742303dc53dcb8cdc15df7e71474202011435bb3ffc3f7af74e551a",
+              "signature": "rcVeBHSNqaa0n6J2I67EhPWh8Y9XmrDRBPKhqz3UgWdlgJ1M3PjtH0RPGvPdfQe8o7whLhegCFgCQni98uoPAw=="
+            }
+          ],
+          "root_hash": "f301d3f8d742303dc53dcb8cdc15df7e71474202011435bb3ffc3f7af74e551a",
+          "key_id": "ed25519:cc8f55876ace139c",
+          "public_key_pem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA1grhSwR8c25DXxAm9iad4otsLd2OskLnCSyKSYEAgzE=\n-----END PUBLIC KEY-----\n",
+          "receipt_hash": "55673802e04a484e15d8c4c4ea4feeeebb8c171a1776f6ea0cebd669e0ac63dd",
+          "signature": "4/CqimktTWD7cEUWha3S/k3Y8OAVvtw+OAVvPbVFqItxeNQ40q2ukXSJkgpgRSCGstqGpVXEQfF4WeEb0x0yCQ=="
+        }
+      },
+      {
+        "name": "schema 1 with the domain",
+        "accept": false,
+        "bundle": {
+          "schema_version": "seigo.receipt.v1",
+          "protocol": "seigo.wire.v1",
+          "generated_at": "2026-01-01T00:00:00.000000Z",
+          "run": {
+            "run_id": "run-vector-1",
+            "action_name": "write",
+            "idempotency_key": "sk1_77849ad29e7e63fde23fc42c5ae66762785821173db22ee6038d7cc6f8d0fe3c",
+            "state": "VERIFIED",
+            "input_hash": "f16d05ec6b29248d2c61adb1e9263f78e4f7bace1b955014a2d17872cfe4064d",
+            "created_at": "2026-01-01T00:00:00.000000Z",
+            "updated_at": "2026-01-01T00:00:00.000000Z"
+          },
+          "finality": "terminal",
+          "context": {},
+          "descriptor_hash": "6902b87bf63cdf150440a20a4fc6a8fd389d615314b4211c266575eecce98b84",
+          "effect_class": "idempotent",
+          "taint_labels": [],
+          "event_count": 3,
+          "events": [
+            {
+              "schema_version": "1",
+              "seq": 1,
+              "run_id": "run-vector-1",
+              "action_name": "write",
+              "idempotency_key": "sk1_77849ad29e7e63fde23fc42c5ae66762785821173db22ee6038d7cc6f8d0fe3c",
+              "event_type": "authorized",
+              "timestamp_utc": "2026-01-01T00:00:00.000000Z",
+              "summary": "authorized",
+              "key_id": "ed25519:cc8f55876ace139c",
+              "previous_event_hash": "",
+              "event_hash": "5e4683144e24725d0b4dc262abc33b4d64060a281a98cb7c4f4594a5c1271b45",
+              "signature": "yqx5Iy2H06yl88l9C8n61WQVArQMG9cjkgePfucXpp5g4t9pBZS5DvzRUVTaLQT9GIlhjExvtBzO+nA2KP1tDw=="
+            },
+            {
+              "schema_version": "1",
+              "seq": 2,
+              "run_id": "run-vector-1",
+              "action_name": "write",
+              "idempotency_key": "sk1_77849ad29e7e63fde23fc42c5ae66762785821173db22ee6038d7cc6f8d0fe3c",
+              "event_type": "dispatched",
+              "timestamp_utc": "2026-01-01T00:00:00.000000Z",
+              "summary": "dispatched",
+              "key_id": "ed25519:cc8f55876ace139c",
+              "previous_event_hash": "5e4683144e24725d0b4dc262abc33b4d64060a281a98cb7c4f4594a5c1271b45",
+              "event_hash": "1b3523df9233a2d6ad9fb95dcc9c14024d5e1c22c47fb99741229ad34d953484",
+              "signature": "JafTozS4FsfJyWAgJ37+gNL0wu3paUr29TNebsMy/ABhVOclSflp9JdANlT+u+6eJ4++Z5czEqjxVKg+PG0oBw=="
+            },
+            {
+              "schema_version": "1",
+              "seq": 3,
+              "run_id": "run-vector-1",
+              "action_name": "write",
+              "idempotency_key": "sk1_77849ad29e7e63fde23fc42c5ae66762785821173db22ee6038d7cc6f8d0fe3c",
+              "event_type": "independently_verified",
+              "timestamp_utc": "2026-01-01T00:00:00.000000Z",
+              "summary": "independently_verified",
+              "key_id": "ed25519:cc8f55876ace139c",
+              "previous_event_hash": "1b3523df9233a2d6ad9fb95dcc9c14024d5e1c22c47fb99741229ad34d953484",
+              "event_hash": "566ddf4fb8f79aacce72b7a251467a95d272fe8cba303f70549e83c3012bf836",
+              "signature": "OfHxRfqbo9JzDCk2ct2pBvfwq85CxW1uW9DPSIuljgm77Tg+ZKHebbJtFl9bnAMAx7HDMRQ+1xWBWAXsXmvqDA=="
+            }
+          ],
+          "root_hash": "566ddf4fb8f79aacce72b7a251467a95d272fe8cba303f70549e83c3012bf836",
+          "key_id": "ed25519:cc8f55876ace139c",
+          "public_key_pem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA1grhSwR8c25DXxAm9iad4otsLd2OskLnCSyKSYEAgzE=\n-----END PUBLIC KEY-----\n",
+          "receipt_hash": "0fa722094d123ae6bab6b9858ebd518cedaeea28fd15dfee4ae6e4e790b99e96",
+          "signature": "hXBIQexxnMoVQ5hTO5T1sbXsuD4TnJYBqL4Q23/muhVLI9S9UQHYdCksDhcsmCHyyIMc/wXuX2P3aSa8vjIUAQ=="
+        }
+      },
+      {
+        "name": "unknown schema",
+        "accept": false,
+        "bundle": {
+          "schema_version": "seigo.receipt.v1",
+          "protocol": "seigo.wire.v1",
+          "generated_at": "2026-01-01T00:00:00.000000Z",
+          "run": {
+            "run_id": "run-vector-1",
+            "action_name": "write",
+            "idempotency_key": "sk1_77849ad29e7e63fde23fc42c5ae66762785821173db22ee6038d7cc6f8d0fe3c",
+            "state": "VERIFIED",
+            "input_hash": "f16d05ec6b29248d2c61adb1e9263f78e4f7bace1b955014a2d17872cfe4064d",
+            "created_at": "2026-01-01T00:00:00.000000Z",
+            "updated_at": "2026-01-01T00:00:00.000000Z"
+          },
+          "finality": "terminal",
+          "context": {},
+          "descriptor_hash": "6902b87bf63cdf150440a20a4fc6a8fd389d615314b4211c266575eecce98b84",
+          "effect_class": "idempotent",
+          "taint_labels": [],
+          "event_count": 3,
+          "events": [
+            {
+              "schema_version": "3",
+              "seq": 1,
+              "run_id": "run-vector-1",
+              "action_name": "write",
+              "idempotency_key": "sk1_77849ad29e7e63fde23fc42c5ae66762785821173db22ee6038d7cc6f8d0fe3c",
+              "event_type": "authorized",
+              "timestamp_utc": "2026-01-01T00:00:00.000000Z",
+              "summary": "authorized",
+              "key_id": "ed25519:cc8f55876ace139c",
+              "previous_event_hash": "",
+              "event_hash": "5124692351cea6aaee95e17ce77f992667b48b549656daf545ff54ede178283a",
+              "signature": "W7+crSUM+EQwXj8Zws64dr0VkQv0RYdfPs9B1X4GSoYcdgOTa+iiEzEbXFBr9US84JMtIAfHTXj73yQtS7+iBA=="
+            },
+            {
+              "schema_version": "3",
+              "seq": 2,
+              "run_id": "run-vector-1",
+              "action_name": "write",
+              "idempotency_key": "sk1_77849ad29e7e63fde23fc42c5ae66762785821173db22ee6038d7cc6f8d0fe3c",
+              "event_type": "dispatched",
+              "timestamp_utc": "2026-01-01T00:00:00.000000Z",
+              "summary": "dispatched",
+              "key_id": "ed25519:cc8f55876ace139c",
+              "previous_event_hash": "5124692351cea6aaee95e17ce77f992667b48b549656daf545ff54ede178283a",
+              "event_hash": "0abc394469dc623579e7612dc0c8302c07c461ca4dce3533195e50152b1fb428",
+              "signature": "mlao2IlVNVDdfWZpa/EFJ6l8zAkAj2LhMb7oK3MYgPUczT2bQd2pFx7I2c69yk1zYLPn4r+kfwdtNBnJv9AuDw=="
+            },
+            {
+              "schema_version": "3",
+              "seq": 3,
+              "run_id": "run-vector-1",
+              "action_name": "write",
+              "idempotency_key": "sk1_77849ad29e7e63fde23fc42c5ae66762785821173db22ee6038d7cc6f8d0fe3c",
+              "event_type": "independently_verified",
+              "timestamp_utc": "2026-01-01T00:00:00.000000Z",
+              "summary": "independently_verified",
+              "key_id": "ed25519:cc8f55876ace139c",
+              "previous_event_hash": "0abc394469dc623579e7612dc0c8302c07c461ca4dce3533195e50152b1fb428",
+              "event_hash": "4ca96bfa2e3457228041fcd363f514e6c12c0875732d199ad0d5f61f8a35842a",
+              "signature": "omVYG/cN6ucTRdITrAM6AY3K3xGnYheJH6Est3rQ71/Ymp60C6hbi2ppu6gmpXNY8Vwbo0Mv9XA9g/FssBI6AQ=="
+            }
+          ],
+          "root_hash": "4ca96bfa2e3457228041fcd363f514e6c12c0875732d199ad0d5f61f8a35842a",
+          "key_id": "ed25519:cc8f55876ace139c",
+          "public_key_pem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA1grhSwR8c25DXxAm9iad4otsLd2OskLnCSyKSYEAgzE=\n-----END PUBLIC KEY-----\n",
+          "receipt_hash": "fbbc18781818314e7287d5a3b26c6c4462716077aa38ce145e977cc640c8f3dd",
+          "signature": "LITkFreWvH08sw0bYrNji2SltjZAuCblsaEEjgRRnrEXnUW4sB2h6iOqFXlA7WqEpU/FMDqomiMWFyHhfGaUAg=="
+        }
+      }
+    ]
+  }
 }

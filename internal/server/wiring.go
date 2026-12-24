@@ -113,10 +113,6 @@ func (s *Server) authenticateRequest(w http.ResponseWriter, r *http.Request) (*h
 							writeProblem(w, http.StatusUnauthorized, problemTypeStaleIncarnation, "Stale Workload Incarnation", "workload incarnation superseded (possible clone or re-enrollment)", map[string]any{"error": "stale_incarnation"})
 							return r, false
 						}
-						if s.identity != nil && s.identity.AuthorityIncarnation > 0 && issued.Binding.AuthorityIncarnation < s.identity.AuthorityIncarnation {
-							writeProblem(w, http.StatusUnauthorized, problemTypeStaleIncarnation, "Stale Authority Incarnation", "token bound to stale authority incarnation", map[string]any{"error": "stale_authority_incarnation"})
-							return r, false
-						}
 					}
 				}
 				origin := s.canonicalRequestOrigin(r)

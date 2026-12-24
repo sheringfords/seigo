@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/sheringfords/seigo/internal/config"
+	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/store"
 )
 
@@ -219,6 +220,17 @@ func TestApprovalToken_OneShotBoundToRunApproverAndIncarnation(t *testing.T) {
 	if st, _ := e.do(t, http.MethodPost, "/v1/runs/"+b+"/approve", "t-acme-op", map[string]any{"approval_token": tokB2}); st != http.StatusForbidden {
 		t.Fatalf("token from an older authority incarnation: %d", st)
 	}
+	// So does another signing key, which is what an operator can rotate.
+	tokB2, old := e.mint(t, b, "t-acme-op"), e.s.identity
+	next, _, err := proof.LoadOrCreateIdentity(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.s.identity = next
+	if st, _ := e.do(t, http.MethodPost, "/v1/runs/"+b+"/approve", "t-acme-op", map[string]any{"approval_token": tokB2}); st != http.StatusForbidden {
+		t.Fatalf("token of the old signing key: %d", st)
+	}
+	e.s.identity = old
 	tokB3 := e.mint(t, b, "t-acme-op")
 	e.s.nowFn = func() time.Time { return time.Now().Add(time.Hour) }
 	if st, _ := e.do(t, http.MethodPost, "/v1/runs/"+b+"/approve", "t-acme-op", map[string]any{"approval_token": tokB3}); st != http.StatusForbidden {

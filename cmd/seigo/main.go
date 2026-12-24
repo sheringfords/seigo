@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
@@ -187,7 +188,7 @@ Commands:
   seigo reconcile <run-id> --disposition <succeeded|failed|rolled_back> --reason "..." [--actor "..."]
   seigo reconcile --auto <run-id>
   seigo proof <run-id> [--format terminal|markdown|json] [--state <dir>]
-  seigo verify <proof.json>
+  seigo verify <proof.json> [--key signing.pub]
   seigo mcp [--state <dir>]
   seigo proxy [--scope <name>] [--state <dir>] [--read-only-tools t1,t2] [--mutating-tools t3,t4] [--trust-tool-annotations] [--passthrough-methods m1,m2] [--timeout 60s] [--principal <name>] [--session-id <id> --epoch <n> [--branch-id main]] [--resource-key <key>] [--webhook <url>] -- <downstream-mcp-cmd> [args...]
   seigo watch [--interval 500ms] [--json] [--from-start] [--state <dir>]
@@ -571,13 +572,36 @@ func cmdProof(args []string) int {
 	return 0
 }
 
+// keyFiles is a repeatable flag of Ed25519 public key files, by key ID.
+type keyFiles map[string]ed25519.PublicKey
+
+func (k *keyFiles) String() string { return "" }
+
+func (k *keyFiles) Set(path string) error {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	pub, err := proof.ParsePublicKeyPEM(string(data))
+	if err != nil {
+		return err
+	}
+	if *k == nil {
+		*k = keyFiles{}
+	}
+	(*k)[proof.KeyIDFor(pub)] = pub
+	return nil
+}
+
 func cmdVerify(args []string) int {
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: seigo verify <proof.json> [--merkle attestation.json] [--merkle-head <hex>]")
+		fmt.Fprintln(os.Stderr, "usage: seigo verify <proof.json> [--key signing.pub]... [--merkle attestation.json] [--merkle-head <hex>]")
 		return 2
 	}
 	vfs := flag.NewFlagSet("verify", flag.ContinueOnError)
 	merklePath := vfs.String("merkle", "", "Merkle epoch-root attestation to verify against the bundle")
+	var trusted keyFiles
+	vfs.Var(&trusted, "key", "public key file of a server that you trust, e.g. its signing.pub (repeat for a run that was open while the key changed)")
 	merkleHead := vfs.String("merkle-head", "", "expected digest of the last epoch root (detects a truncated tail)")
 	if err := vfs.Parse(args[1:]); err != nil {
 		return 2
@@ -596,12 +620,17 @@ func cmdVerify(args []string) int {
 		fmt.Fprintf(os.Stderr, "VERIFY FAILED: invalid proof JSON: %v\n", err)
 		return 1
 	}
-	res, err := proof.VerifyBundle(bundle)
+	verify, by := proof.VerifyBundle, "bundled key only"
+	if len(trusted) > 0 {
+		by = "trusted keys"
+		verify = func(b proof.Bundle) (*proof.VerifyResult, error) { return proof.VerifyBundleWithKeys(b, trusted) }
+	}
+	res, err := verify(bundle)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "VERIFY FAILED: %v\n", err)
 		return 1
 	}
-	fmt.Printf("EVENT SIGNATURES VERIFIED (bundled key only, excludes summary and claims)\n")
+	fmt.Printf("EVENT SIGNATURES VERIFIED (%s, excludes summary and claims)\n", by)
 	fmt.Printf("  Run ID:          %s\n", res.RunID)
 	fmt.Printf("  Action:          %s\n", res.ActionName)
 	fmt.Printf("  Events Verified: %d\n", res.EventsVerified)

@@ -414,8 +414,8 @@ func (p *promotion) promoteCode(ctx context.Context) error {
 		Repository: p.app.Repository, RepoName: s.App, TargetRef: w.TargetRef, Branch: w.CandidateSHA,
 		StewardID: p.steward, IsSteward: p.isSteward,
 		Witness: w.Build, TrustedKey: p.m.Identity.PublicKey, ExpectedCommand: p.app.VerifyCommand,
-		MinAuthorityIncarnation: p.m.Identity.AuthorityIncarnation, DeclaredWriteScopes: scopes,
-		CommitMessage: p.commitMessage(),
+		DeclaredWriteScopes: scopes,
+		CommitMessage:       p.commitMessage(),
 		BeforeUpdate: func(ctx context.Context, commit string) error {
 			if err := p.record(ctx, func(cur *Session) { cur.PlannedCommit, cur.Lease = commit, s.Lease }); err != nil {
 				return err

@@ -144,6 +144,13 @@ export function parse_fence_token(raw) {
   return [resource, parseUint64(epoch), parseUint64(version)];
 }
 
+// Domain in front of an event's digest, by event schema version. Version "1",
+// from before v1.0, has none.
+const EVENT_DOMAINS = new Map([
+  ["1", ""],
+  ["2", "seigo.event.v1\0"],
+]);
+
 /** Accept original JSON text/bytes to preserve signed receipt number spellings. */
 export function verify_receipt(bundle, trustedPEM, descriptor) {
   if (typeof bundle === "string" || bundle instanceof Uint8Array)
@@ -187,10 +194,14 @@ export function verify_receipt(bundle, trustedPEM, descriptor) {
   equal(Number(bundle.event_count), bundle.events.length);
 
   let prev = "";
+  let schema = "";
   for (let i = 0; i < bundle.events.length; i++) {
     const ev = bundle.events[i];
     equal(Number(ev.seq), i + 1);
-    equal(ev.schema_version, "1");
+    requireValid(EVENT_DOMAINS.has(ev.schema_version));
+    // A run open during an upgrade has old events, then new ones only.
+    requireValid(schema !== "2" || ev.schema_version === "2");
+    schema = ev.schema_version;
     equal(ev.key_id, keyID);
     for (const field of ["run_id", "action_name", "idempotency_key"])
       equal(ev[field], bundle.run[field]);
@@ -200,7 +211,7 @@ export function verify_receipt(bundle, trustedPEM, descriptor) {
     delete payload.signature;
     const evDigest = crypto
       .createHash("sha256")
-      .update(proofJSON(payload))
+      .update(EVENT_DOMAINS.get(schema) + proofJSON(payload))
       .digest();
     equal(evDigest.toString("hex"), ev.event_hash);
     const ok = crypto.verify(
