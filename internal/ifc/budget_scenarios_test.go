@@ -149,7 +149,7 @@ func TestDefaultBudgetScenarios(t *testing.T) {
 				t.Errorf("%s with %d bits: %d forks, cost %d", w.name, b, done, cost)
 			}
 			// What the default promises to benign work.
-			if b == DefaultBudgetBits && len(w.forks) <= 30 && cost <= 100_000 && done != len(w.forks) {
+			if b == DefaultBudgetBits && len(w.forks) <= 20 && done != len(w.forks) {
 				t.Errorf("the default stops %q after %d forks", w.name, done)
 			}
 		}
@@ -160,8 +160,8 @@ func TestDefaultBudgetScenarios(t *testing.T) {
 		for _, b := range budgets {
 			got := exfiltrate(t, b, secretBits)
 			fmt.Fprintf(&table, " %d |", got)
-			if b == DefaultBudgetBits && got >= secretBits {
-				t.Errorf("the default lets a whole %d-bit secret out", secretBits)
+			if b == DefaultBudgetBits && secretBits-got < 64 {
+				t.Errorf("the default leaves only %d bits of a %d-bit secret unknown", secretBits-got, secretBits)
 			}
 		}
 		table.WriteString("\n")

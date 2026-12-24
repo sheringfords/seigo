@@ -36,7 +36,7 @@ const (
 	// 20 ordinary child scopes, and leaves half of a 128-bit secret unknown to
 	// a parent that spends all of it on exfiltration. Agents that live longer
 	// need grants or a larger allowance.
-	DefaultBudgetBits = 128
+	DefaultBudgetBits = 64
 	// MaxGrantBits bounds one grant, and the configured allowance.
 	MaxGrantBits = 1 << 20
 	// DefaultGrantTTL and MaxGrantTTL bound the life of a declassifying grant.

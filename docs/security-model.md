@@ -71,7 +71,7 @@ of them out of the store is a security bug.**
 | Approval token used once | uniqueness | `consumeApprovalToken` (`UpdateKV`) |
 | Epoch not abandoned | an abandonment arrives | `epoch.Coordinator.AdmitEgress`, in the write that an abandonment also needs |
 | Resource not behind its frontier | the frontier moves | conditional write, `ClaimResourceFrontier` |
-| No child scope restricts the principal | scopes end | `ifc.ScopeManager.ActivePrincipalLabels` reads the live record |
+| No child scope restricts the principal | scopes end | `ifc.ScopeManager.ActivePrincipalLabels` reads the live record. A scope leaves it only after its labels are on the parent |
 | Bits left for child scopes | a counter runs out | `ifc.ScopeManager.Fork` charges in the write that registers the scope |
 | One saga step per run | uniqueness | `tx.Coordinator.bindRun` (`UpdateKV`) |
 | Rate limit | a counter runs out | `policy.EvaluateAt` (`UpdateKV`) |

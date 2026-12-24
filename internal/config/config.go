@@ -70,7 +70,7 @@ type Config struct {
 	// require_approval (default) or deny.
 	RiskClassifierFailMode string `yaml:"risk_classifier_fail_mode,omitempty"`
 	// APPABudgetBits is what one principal's child scopes may let through in
-	// total, for good, without an operator's grant (default 128, 0 = nothing).
+	// total, for good, without an operator's grant (default 64, 0 = nothing).
 	// seigo serve --appa-default-budget-bits overrides it.
 	APPABudgetBits *int64 `yaml:"appa_budget_bits,omitempty"`
 }

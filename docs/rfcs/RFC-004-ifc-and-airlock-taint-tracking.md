@@ -53,19 +53,27 @@ exit, and only the first is automatic:
   so untrusted labels stay with the child.
 - **Confidentiality is not declassified.** A bounded value still tells the
   parent something about the child's secret. The child's `secret`, `secret:*`
-  and `domain:*` labels follow the value into the parent, and a refused exit
-  carries them too. They stay behind only if the scope was forked under an
-  operator's grant that names them.
+  and `domain:*` labels follow the value into the parent. A refused exit and an
+  expired scope carry them too, because "refused" and "expired" are answers. They
+  stay behind only if the scope was forked under an operator's grant that names
+  them.
+
+**Expiry.** Nobody has to call for it. The next exit, observation, fork, egress
+or memory access of the principal finds the expired scope and puts its labels on
+the parent session. Until that is stored, the scope keeps restricting the
+principal, and if it cannot be stored, the request is refused. So let a child
+exit before its time runs out, and give `ttl_seconds` to suit: a child that saw a
+secret and expires leaves its parent tainted for good.
 
 **The ledger.** A cap on one exit does not bound many exits. Each fork is
 charged `log2(values + 2)` bits, computed exactly and rounded up to 1/1000 bit.
 The two extra outcomes are "refused" and "expired". The charge is made with the
 write that registers the scope, before the child exists, and is never given
-back. A principal has `appa_budget_bits` (default 128) for its lifetime; `seigo
+back. A principal has `appa_budget_bits` (default 64) for its lifetime; `seigo
 serve --appa-default-budget-bits` overrides it. An exhausted ledger refuses the
 fork (`403 appa_budget_exhausted`).
 
-**Why 128.** `ifc.TestDefaultBudgetScenarios` runs workloads through the real
+**Why 64.** `ifc.TestDefaultBudgetScenarios` runs workloads through the real
 ledger, with one child in ten refused and one in ten expired:
 
 | Scenario | cost in bits | 64 | 128 | 256 | 1024 |
@@ -77,11 +85,14 @@ ledger, with one child in ten refused and one in ten expired:
 | bits an attacker gets of a 128-bit secret | | 63 | 127 | 128 | 128 |
 | bits an attacker gets of a 256-bit secret | | 63 | 127 | 255 | 256 |
 
-128 is the smallest of these that holds 30 ordinary children, and it leaves 129
-bits of a 256-bit secret unknown. **It does not protect a 128-bit secret**: one
-bit remains. Use 64 or less where agents can see such keys. The allowance does
-not come back, so a long-lived agent will need grants. An agent with several
-principals has several allowances.
+64 holds 20 ordinary children and leaves at least 65 bits of a 128-bit secret
+unknown, and 193 of a 256-bit one. **A secret of fewer than 64 bits, such as a
+password or a PIN, is not protected by it.** The price is that the longer
+workloads above stop, after 22 and 11 children. The allowance does not come back,
+so an agent that lives long needs a grant or a larger `appa_budget_bits`; with
+128, all but one bit of a 128-bit secret can leave. A single exit of the full 64
+bits costs 64.001 and needs a grant, too. An agent with several principals has
+several allowances.
 
 **Grants.** `POST /v1/ifc/budget-grants` (operator) takes `grant_id`,
 `principal`, `bits`, `reason` and optionally `declassify` (labels) and
