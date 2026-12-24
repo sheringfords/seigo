@@ -28,6 +28,7 @@ import (
 	"time"
 
 	"github.com/sheringfords/seigo/internal/config"
+	"github.com/sheringfords/seigo/internal/guard"
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/shadow"
 	"github.com/sheringfords/seigo/internal/store"
@@ -731,6 +732,39 @@ func TestRiskClassifierCanOnlyTighten(t *testing.T) {
 				t.Errorf("amount %s: asked %d times", c.amount, asked)
 			}
 		}
+	}
+	// The signed verdict alone gives the decision: no second call is needed.
+	verdicts := 0
+	runs, err := w.opts.Store.ListRuns(context.Background(), 100)
+	if err != nil || len(runs) != n {
+		t.Fatalf("%d runs for %d calls: %v", len(runs), n, err)
+	}
+	for _, run := range runs {
+		events, err := w.opts.Store.ListEvents(context.Background(), run.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, ev := range events {
+			if ev.EventType != guard.EventRiskClassified {
+				continue
+			}
+			verdicts++
+			rank := map[any]int{"ALLOW": 0, "REQUIRE_APPROVAL": 1, "DENY": 2}
+			want := ev.Details["policy_decision"]
+			if rank[ev.Details["opinion"]] > rank[want] {
+				want = ev.Details["opinion"]
+			}
+			refused, waits := run.State == store.StateFailed, run.State == store.StateAwaitingApproval
+			if ev.Details["decision"] != want || refused != (want == "DENY") || waits != (want == "REQUIRE_APPROVAL") || ev.Signature == "" {
+				t.Errorf("run %s is %s, verdict %v", run.ID, run.State, ev.Details)
+			}
+			if d, _ := ev.Details["classifier_url_digest"].(string); len(d) != 64 || strings.Contains(ev.Summary, classifier.URL) {
+				t.Errorf("classifier address: %v", ev)
+			}
+		}
+	}
+	if verdicts != 14 { // 11 cases per transport, 4 of them refused before the classifier
+		t.Errorf("%d recorded verdicts", verdicts)
 	}
 	classifier.Close()
 	if r := call(false, "5"); r.code != 202 {

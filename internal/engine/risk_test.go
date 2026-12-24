@@ -12,6 +12,7 @@ import (
 
 	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/engine"
+	"github.com/sheringfords/seigo/internal/guard"
 	"github.com/sheringfords/seigo/internal/policy"
 )
 
@@ -48,9 +49,38 @@ func TestRiskClassifierTightensActions(t *testing.T) {
 		default:
 			got = res.Run.State
 		}
+		if c.action != "closed" { // the policy refused before the classifier was asked
+			ev := riskEvent(t, eng, "risk-"+string(rune('a'+i)))
+			if ev["decision"] == "" || ev["usable"] != (c.answer != "yes") || ev["reason"] == nil {
+				t.Errorf("%+v: recorded verdict %v", c, ev)
+			}
+		}
 		_, ran := os.Stat(filepath.Join(dir, "ran"))
 		if got != c.want || (ran == nil) != (c.want == engine.StateReported) {
 			t.Errorf("%+v: %s, ran: %v", c, got, ran == nil)
 		}
 	}
+}
+
+// riskEvent returns the details of the run's only risk_classified event.
+func riskEvent(t *testing.T, eng *engine.Engine, key string) map[string]any {
+	t.Helper()
+	run, err := eng.Store.GetRunByIdempotencyKey(context.Background(), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	events, err := eng.Store.ListEvents(context.Background(), run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var found []map[string]any
+	for _, ev := range events {
+		if ev.EventType == guard.EventRiskClassified {
+			found = append(found, ev.Details)
+		}
+	}
+	if len(found) != 1 {
+		t.Fatalf("%s: %d risk_classified events", key, len(found))
+	}
+	return found[0]
 }

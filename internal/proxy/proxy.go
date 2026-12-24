@@ -909,7 +909,7 @@ func (p *Proxy) handleMutatingToolCall(
 		}
 	}
 	if localPol != nil || requireApproval || p.cfg != nil && p.cfg.RiskClassifierURL != "" {
-		polRes, err := p.evaluate(ctx, policyScope, params.Name, localPol, argParams, requireApproval)
+		polRes, err := p.evaluate(ctx, run, policyScope, params.Name, localPol, argParams, requireApproval)
 		if err != nil {
 			if _, uErr := p.store.TransitionRunState(ctx, run.ID, engine.StatePending, engine.StateFailed, err.Error(), nowUTC()); uErr != nil {
 				return toolErrorResponse(reqID, map[string]any{"error": fmt.Sprintf("persist policy failure: %v", uErr), "run_id": run.ID})
@@ -1110,7 +1110,7 @@ func (p *Proxy) handleExistingProxyRun(
 			}
 		}
 		if localPol != nil || requireApproval || p.cfg != nil && p.cfg.RiskClassifierURL != "" {
-			polRes, err := p.evaluate(ctx, policyScope, params.Name, localPol, argParams, requireApproval)
+			polRes, err := p.evaluate(ctx, existing, policyScope, params.Name, localPol, argParams, requireApproval)
 			if err != nil {
 				return toolErrorResponse(reqID, map[string]any{"error": "policy_denied", "detail": polRes.Reason, "run_id": existing.ID})
 			}
@@ -1731,10 +1731,10 @@ func nowUTC() string {
 
 // evaluate applies the tool's policy, and then the optional risk classifier,
 // which can only make the decision stricter.
-func (p *Proxy) evaluate(ctx context.Context, scope, tool string, pol *config.PolicyConfig, args map[string]any, requireApproval bool) (policy.Result, error) {
+func (p *Proxy) evaluate(ctx context.Context, run store.RunRecord, scope, tool string, pol *config.PolicyConfig, args map[string]any, requireApproval bool) (policy.Result, error) {
 	res, err := policy.Evaluate(ctx, p.store, scope, pol, args, requireApproval)
 	if err != nil {
 		return res, err
 	}
-	return guard.TightenRisk(ctx, p.cfg, guard.RiskRequest{Transport: "mcp", Target: p.scope, Operation: tool, Arguments: args}, res)
+	return guard.DecideRisk(ctx, p.cfg, p.store, p.identity, run, time.Now(), guard.RiskRequest{Transport: "mcp", Target: p.scope, Operation: tool, Arguments: args}, res)
 }

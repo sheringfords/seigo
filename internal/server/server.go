@@ -1187,7 +1187,7 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 	// H-1: Key rate limits and circuit breaker by target scope (never variable path/query).
 	policyScope := "http:" + targetName + ":*"
 	if s.cfg.CircuitBreaker != nil {
-		if polRes, err := policy.Evaluate(r.Context(), s.store, policyScope, s.cfg.CircuitBreaker, params, false); err != nil {
+		if polRes, err := policy.EvaluateAt(r.Context(), s.now(), s.store, policyScope, s.cfg.CircuitBreaker, params, false); err != nil {
 			if fErr := s.failPolicyRun(r.Context(), run, err.Error()); fErr != nil {
 				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": fmt.Sprintf("persist circuit failure: %v", fErr)})
 				return
@@ -1198,7 +1198,7 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	polRes, err := s.evaluateTargetPolicy(r.Context(), policyScope, target, effect, restOperation(r.Method, cleanPath, canonQuery), params)
+	polRes, err := s.evaluateTargetPolicy(r.Context(), run, policyScope, target, effect, restOperation(r.Method, cleanPath, canonQuery), params)
 	if err != nil {
 		if fErr := s.failPolicyRun(r.Context(), run, err.Error()); fErr != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": fmt.Sprintf("persist policy failure: %v", fErr)})
@@ -1517,12 +1517,12 @@ func (s *Server) handleExistingRESTRun(
 			}
 		}
 		if s.cfg.CircuitBreaker != nil {
-			if polRes, err := policy.Evaluate(r.Context(), s.store, policyScope, s.cfg.CircuitBreaker, retryParams, false); err != nil {
+			if polRes, err := policy.EvaluateAt(r.Context(), s.now(), s.store, policyScope, s.cfg.CircuitBreaker, retryParams, false); err != nil {
 				writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "circuit_breaker_open", "detail": polRes.Reason, "run_id": existing.ID})
 				return
 			}
 		}
-		polRes, polErr := s.evaluateTargetPolicy(r.Context(), policyScope, target, retryEffect, retryOperation(existing.Inputs), retryParams)
+		polRes, polErr := s.evaluateTargetPolicy(r.Context(), existing, policyScope, target, retryEffect, retryOperation(existing.Inputs), retryParams)
 		if polErr != nil {
 			if errors.Is(polErr, policy.ErrCircuitBreakerOpen) {
 				writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "circuit_breaker_open", "detail": polRes.Reason, "run_id": existing.ID})
@@ -2429,7 +2429,7 @@ func (s *Server) handleHTTPMCPProxy(w http.ResponseWriter, r *http.Request) {
 	// H-1: Enforce global circuit breaker AND target policy keyed by target scope.
 	policyScope := "mcp-http:" + targetName + ":*"
 	if s.cfg.CircuitBreaker != nil {
-		if polRes, err := policy.Evaluate(r.Context(), s.store, policyScope, s.cfg.CircuitBreaker, argParams, false); err != nil {
+		if polRes, err := policy.EvaluateAt(r.Context(), s.now(), s.store, policyScope, s.cfg.CircuitBreaker, argParams, false); err != nil {
 			if fErr := s.failPolicyRun(r.Context(), run, err.Error()); fErr != nil {
 				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": fmt.Sprintf("persist circuit failure: %v", fErr)})
 				return
@@ -2440,7 +2440,7 @@ func (s *Server) handleHTTPMCPProxy(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	polRes, err := s.evaluateTargetPolicy(r.Context(), policyScope, target, effect, params.Name, argParams)
+	polRes, err := s.evaluateTargetPolicy(r.Context(), run, policyScope, target, effect, params.Name, argParams)
 	if err != nil {
 		if fErr := s.failPolicyRun(r.Context(), run, err.Error()); fErr != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": fmt.Sprintf("persist policy failure: %v", fErr)})
