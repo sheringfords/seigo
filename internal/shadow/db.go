@@ -267,17 +267,17 @@ func (s dbState) digest() string       { return digest("seigo.shadow-db.v1", s) 
 
 // Every query returns one text column that describes one schema object.
 var pgSchemaQueries = []string{
-	`SELECT 'column '||c.oid::regclass||'.'||quote_ident(a.attname)||' '||row_number() OVER (PARTITION BY c.oid ORDER BY a.attnum)||' '||format_type(a.atttypid,a.atttypmod)||' '||a.attnotnull||' '||a.attidentity||a.attgenerated||' '||coalesce(pg_get_expr(d.adbin,d.adrelid),'')
+	`SELECT 'column '||c.oid::regclass||'.'||quote_ident(a.attname)||' '||row_number() OVER (PARTITION BY c.oid ORDER BY a.attnum)||' '||format_type(a.atttypid,a.atttypmod)||' '||a.attnotnull||' '||a.attidentity::text||a.attgenerated::text||' '||coalesce(pg_get_expr(d.adbin,d.adrelid),'')
 	 FROM pg_attribute a JOIN pg_class c ON c.oid=a.attrelid LEFT JOIN pg_attrdef d ON d.adrelid=c.oid AND d.adnum=a.attnum
 	 WHERE a.attnum>0 AND NOT a.attisdropped AND c.relkind IN ('r','p','v','m','f') AND `,
-	`SELECT 'relation '||c.oid::regclass||' '||c.relkind||' '||c.relpersistence||' '||c.relrowsecurity||c.relforcerowsecurity||' '||coalesce(array_to_string(c.reloptions,','),'') FROM pg_class c WHERE c.relkind IN ('r','p','v','m','f','S') AND `,
+	`SELECT 'relation '||c.oid::regclass||' '||c.relkind::text||' '||c.relpersistence::text||' '||c.relrowsecurity||c.relforcerowsecurity||' '||coalesce(array_to_string(c.reloptions,','),'') FROM pg_class c WHERE c.relkind IN ('r','p','v','m','f','S') AND `,
 	`SELECT 'sequence '||c.oid::regclass||' '||concat_ws(' ',s.seqtypid::regtype,s.seqstart,s.seqmin,s.seqmax,s.seqincrement,s.seqcycle,s.seqcache) FROM pg_sequence s JOIN pg_class c ON c.oid=s.seqrelid WHERE `,
 	`SELECT 'view '||c.oid::regclass||' '||pg_get_viewdef(c.oid) FROM pg_class c WHERE c.relkind IN ('v','m') AND `,
 	`SELECT 'index '||pg_get_indexdef(i.indexrelid)||' '||i.indisvalid FROM pg_index i JOIN pg_class c ON c.oid=i.indrelid WHERE `,
 	`SELECT 'constraint '||c.oid::regclass||' '||quote_ident(k.conname)||' '||pg_get_constraintdef(k.oid)||' '||k.convalidated FROM pg_constraint k JOIN pg_class c ON c.oid=k.conrelid WHERE `,
-	`SELECT 'rule '||pg_get_ruledef(r.oid)||' '||r.ev_enabled FROM pg_rewrite r JOIN pg_class c ON c.oid=r.ev_class WHERE r.rulename<>'_RETURN' AND `,
-	`SELECT 'trigger '||pg_get_triggerdef(t.oid)||' '||t.tgenabled FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid WHERE NOT t.tgisinternal AND `,
-	`SELECT 'policy '||c.oid::regclass||' '||quote_ident(p.polname)||' '||p.polcmd||p.polpermissive||' '||(SELECT string_agg(CASE r WHEN 0 THEN 'public' ELSE r::regrole::text END,',' ORDER BY r) FROM unnest(p.polroles) r)||' '||coalesce(pg_get_expr(p.polqual,p.polrelid),'')||' '||coalesce(pg_get_expr(p.polwithcheck,p.polrelid),'') FROM pg_policy p JOIN pg_class c ON c.oid=p.polrelid WHERE `,
+	`SELECT 'rule '||pg_get_ruledef(r.oid)||' '||r.ev_enabled::text FROM pg_rewrite r JOIN pg_class c ON c.oid=r.ev_class WHERE r.rulename<>'_RETURN' AND `,
+	`SELECT 'trigger '||pg_get_triggerdef(t.oid)||' '||t.tgenabled::text FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid WHERE NOT t.tgisinternal AND `,
+	`SELECT 'policy '||c.oid::regclass||' '||quote_ident(p.polname)||' '||p.polcmd::text||p.polpermissive||' '||(SELECT string_agg(CASE r WHEN 0 THEN 'public' ELSE r::regrole::text END,',' ORDER BY r) FROM unnest(p.polroles) r)||' '||coalesce(pg_get_expr(p.polqual,p.polrelid),'')||' '||coalesce(pg_get_expr(p.polwithcheck,p.polrelid),'') FROM pg_policy p JOIN pg_class c ON c.oid=p.polrelid WHERE `,
 }
 
 var pgUserRelation = pgUserSchema("c.relnamespace") + ` AND c.relname<>'` + markerTable + `'`
@@ -287,15 +287,15 @@ const pgTypes = `SELECT 'enum '||t.oid::regtype||' '||string_agg(quote_literal(e
 // Code that a statement can run indirectly, and the types it works on.
 var pgCodeQueries = []string{
 	pgTypes,
-	`SELECT 'routine '||p.oid::regprocedure||' '||p.prokind||' '||p.prosecdef||' '||CASE WHEN p.prokind='a' THEN
+	`SELECT 'routine '||p.oid::regprocedure||' '||p.prokind::text||' '||p.prosecdef||' '||CASE WHEN p.prokind='a' THEN
 		(SELECT concat_ws(' ',a.aggtransfn::regprocedure,a.aggfinalfn::oid::regprocedure,a.aggtranstype::regtype,a.agginitval) FROM pg_aggregate a WHERE a.aggfnoid=p.oid)
 		ELSE pg_get_functiondef(p.oid) END FROM pg_proc p WHERE ` + pgUserSchema("p.pronamespace"),
 	`SELECT 'domain '||t.oid::regtype||' '||format_type(t.typbasetype,t.typtypmod)||' '||t.typnotnull||' '||coalesce(t.typdefault,'')||' '||
 		coalesce((SELECT string_agg(k.conname||' '||pg_get_constraintdef(k.oid),',' ORDER BY k.conname) FROM pg_constraint k WHERE k.contypid=t.oid),'')
 		FROM pg_type t WHERE t.typtype='d' AND ` + pgUserSchema("t.typnamespace"),
 	`SELECT 'operator '||o.oid::regoperator||' '||o.oprcode::oid::regprocedure FROM pg_operator o WHERE o.oprcode<>0 AND ` + pgUserSchema("o.oprnamespace"),
-	`SELECT 'cast '||k.castsource::regtype||' '||k.casttarget::regtype||' '||k.castcontext||k.castmethod||' '||k.castfunc::regprocedure FROM pg_cast k WHERE k.oid>=16384`,
-	`SELECT 'event trigger '||e.evtname||' '||e.evtevent||' '||e.evtenabled||' '||coalesce(array_to_string(e.evttags,','),'')||' '||e.evtfoid::regprocedure FROM pg_event_trigger e`,
+	`SELECT 'cast '||k.castsource::regtype||' '||k.casttarget::regtype||' '||k.castcontext::text||k.castmethod::text||' '||k.castfunc::regprocedure FROM pg_cast k WHERE k.oid>=16384`,
+	`SELECT 'event trigger '||e.evtname||' '||e.evtevent||' '||e.evtenabled::text||' '||coalesce(array_to_string(e.evttags,','),'')||' '||e.evtfoid::regprocedure FROM pg_event_trigger e`,
 }
 
 func pgUserSchema(col string) string {
