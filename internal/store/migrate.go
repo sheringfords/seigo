@@ -189,7 +189,7 @@ func pgMigrateOne(ctx context.Context, pool *pgxpool.Pool, m migration) error {
 			return err
 		}
 	}
-	if _, err := tx.Exec(ctx, `INSERT INTO schema_migrations(version, applied_at) VALUES ($1, $2)`, m.version, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
+	if _, err := tx.Exec(ctx, `INSERT INTO schema_migrations(version, applied_at) VALUES ($1, $2) ON CONFLICT (version) DO NOTHING`, m.version, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
