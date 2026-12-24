@@ -39,8 +39,15 @@ type SandboxProfile struct {
 	uid, gid int
 	// loopback, for unshare: programs in the sandbox can reach each other.
 	loopback bool
+	// confined, for unshare: Landlock hides this machine's files, except those
+	// of the system and in readable.
+	confined bool
+	readable []string
 	// helper is the program and arguments that end in InitSandbox.
 	helper []string
+
+	// Secrets are files of the worker that Check wants to be out of reach.
+	Secrets []string
 }
 
 // UseNamespaceHelper sets how the unshare profile starts InitSandbox, which
@@ -55,7 +62,7 @@ func (p *SandboxProfile) UseNamespaceHelper(network string, helper ...string) er
 	case len(helper) == 0:
 		return errors.New("the unshare profile needs its helper program")
 	}
-	p.loopback, p.helper = network == NetworkLoopback, helper
+	p.loopback, p.helper, p.confined = network == NetworkLoopback, helper, landlockABI() > 0
 	return nil
 }
 
@@ -84,8 +91,24 @@ func NewSandboxProfile(runtime, image, goos string, uid, gid int) (*SandboxProfi
 	return &SandboxProfile{runtime: runtime, image: image, uid: uid, gid: gid}, nil
 }
 
-// FilesExposed reports that candidates can read what the worker's user can.
-func (p *SandboxProfile) FilesExposed() bool { return p.runtime == SandboxUnshare }
+// AllowRead lets the commands of the unshare profile read and execute what is
+// in dirs, for tools that are not where the system keeps its own.
+func (p *SandboxProfile) AllowRead(dirs ...string) error {
+	for _, dir := range dirs {
+		if p.runtime != SandboxUnshare {
+			return fmt.Errorf("the %s profile takes its tools from the image", p.runtime)
+		}
+		if info, err := os.Stat(dir); err != nil || !filepath.IsAbs(dir) || !info.IsDir() {
+			return errors.Join(fmt.Errorf("%q is not the absolute path of a directory", dir), err)
+		}
+		p.readable = append(p.readable, dir)
+	}
+	return nil
+}
+
+// FilesExposed reports that candidates can read what the worker's user can,
+// its key included. The unshare profile prevents that only with Landlock.
+func (p *SandboxProfile) FilesExposed() bool { return p.runtime == SandboxUnshare && !p.confined }
 
 // argv is the command that runs command in the directory work. A container is
 // called name and sees work, the directories in mounts and the variables whose
@@ -101,7 +124,17 @@ func (p *SandboxProfile) argv(name, work string, mounts, env, command []string) 
 			network, a = NetworkLoopback, append(a, "--keep-caps")
 		}
 		a = append(append(a, "--"), p.helper...)
-		return append(append(a, network, "--"), command...)
+		if a = append(a, network); !p.confined {
+			return append(append(a, filesExposed, "--"), command...)
+		}
+		a = append(a, filesConfined)
+		for _, dir := range append([]string{work}, mounts...) {
+			a = append(a, "rw="+dir)
+		}
+		for _, dir := range p.readable {
+			a = append(a, "ro="+dir)
+		}
+		return append(append(a, "--"), command...)
 	}
 	a := []string{p.runtime, "run", "--rm", "--name=" + name, "--pull=never", "--network=none", "--cap-drop=ALL",
 		"--security-opt=no-new-privileges", "--read-only", "--tmpfs=/tmp:rw,nosuid,nodev,size=64m",
@@ -149,6 +182,14 @@ func (p *SandboxProfile) run(ctx context.Context, command []string, work string,
 			mounts = append(mounts, filepath.Dir(v))
 		}
 	}
+	if p.confined { // the usual HOME and TMPDIR are out of reach
+		tmp, err := os.MkdirTemp(filepath.Dir(work), "seigo-tmp-*")
+		if err != nil {
+			return 0, fmt.Errorf("%w: %w", errSandbox, err)
+		}
+		defer func() { _ = removeAll(tmp) }()
+		mounts, env = append(mounts, tmp), append(slices.Clone(env), "HOME="+tmp, "TMPDIR="+tmp)
+	}
 	code, err := reconcile.RunVerification(ctx, p.argv(name, work, mounts, names, command), work, append(slices.Clone(env), p.runtimeEnv()...), out)
 	return code, errors.Join(err, p.remove(ctx, name))
 }
@@ -184,6 +225,18 @@ func (p *SandboxProfile) Check(ctx context.Context, dir string) error {
 	}
 	ctx, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
+	if err := p.start(ctx, dir); err != nil || !p.confined {
+		return err
+	}
+	for _, file := range p.Secrets {
+		if code, err := p.run(ctx, []string{"cat", file}, dir, nil, &tail{}); err != nil || code == 0 {
+			return errors.Join(fmt.Errorf("candidates could read %s: keep it out of the directories that they need", file), err)
+		}
+	}
+	return nil
+}
+
+func (p *SandboxProfile) start(ctx context.Context, dir string) error {
 	out := &tail{}
 	code, err := p.run(ctx, []string{"true"}, dir, nil, out)
 	// 126 and 127: the container started, but the image has no "true".

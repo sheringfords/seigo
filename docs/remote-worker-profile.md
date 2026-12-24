@@ -77,11 +77,36 @@ Before every command, a small helper inside the namespaces (Seigo itself) checks
 that nothing but loopback is up, gives up all capabilities and forbids new ones.
 If something is wrong, the command does not run.
 
-This profile hides **no files**: the candidate runs as the worker's user and can
-read the worker's key. For the same reason it can use a Unix socket that this
-user can open, for example Docker's, and **that is a way out of the network
-namespace**. Run the verifier as a user who has none. For code that you do not
-trust, use a container.
+**Files.** On a kernel with Landlock (5.13 and later, unless it is switched off)
+the helper also takes away every file except these:
+
+- to read and write: the job's directory, its database copy, and an empty
+  directory of its own, which is `HOME` and `TMPDIR`;
+- to read and execute: `/usr`, `/bin`, `/sbin`, `/lib*`, `/nix/store`, and the
+  parts of `/etc` that programs need to start, such as `/etc/passwd` and the
+  public certificates;
+- `/dev/null`, `/dev/zero`, `/dev/full`, `/dev/random` and `/dev/urandom`.
+
+So `/tmp`, `/opt`, `/dev/shm`, home directories and the rest of `/etc` are out of
+reach. If a test needs tools from elsewhere, name their directory with
+`--sandbox-read /opt/go` (repeatable). At start, the verifier tries to read its
+own key, its chain and its TLS key from inside, and does not start if it can.
+
+Without Landlock, candidates can read whatever the worker's user can, the
+worker's key included, and `verifier serve` refuses to start. If you accept
+that, add `--allow-files-exposed`.
+
+Landlock is not a container:
+
+- it does not control `chmod`, `chown`, `touch` or `stat`. The candidate runs as
+  the worker's user, so it can change the mode of a file that it cannot open;
+- before kernel 6.2, a file that is out of reach can still be emptied with
+  `truncate`;
+- on most kernels it does not control connecting to a Unix socket. If the user
+  can open one, for example Docker's, **that is a way out of the network
+  namespace**. Run the verifier as a user who has none.
+
+For code that you do not trust, use a container.
 
 It needs a kernel that lets ordinary users create user namespaces. Ubuntu 23.10
 and later stop that with AppArmor; allow it with an AppArmor profile for
@@ -196,8 +221,9 @@ ends in `502 verifier_failed` with no witness.
 ## What it does not do
 
 - **Seigo is not the sandbox.** A profile asks Docker, Podman or the kernel for
-  isolation and does not test that it holds. `--sandbox` is only the words put
-  before each command. A
+  isolation. Apart from the look at the interfaces and at the worker's own keys
+  in the `unshare` profile, it does not test that it holds. `--sandbox` is only
+  the words put before each command. A
   candidate that can read the worker's key can sign its own passing result, and
   one that leaves a process behind can tamper with later jobs. `--allow-unsandboxed` accepts exactly that risk.
 - **Network access is yours to block.** A candidate that reaches the internet
