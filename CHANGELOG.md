@@ -26,8 +26,20 @@
   /v1/ifc/budget-grants`. `GET /v1/ifc/budget` shows it. See RFC-004 §2.1.
 - A risk classifier's answer is kept as a signed `risk_classified` event.
 - `spec/APPALedger.tla`, and saga steps in `spec/SeigoKernel.tla`.
-- 43 mutants cover the above (264 overlay mutants in total). See evidence §2.12
-  and §2.13 for tests and gaps.
+- **Adapters** ([docs/adapters](docs/adapters/README.md)), all outside the
+  kernel and without new dependencies:
+  - `seigo codemode serve` gates each tool call of a program that a model wrote,
+    instead of the program as a whole;
+  - workflow engines: step keys and outcome directives for Python
+    (`seigo.workflow`), TypeScript (`sdk/ts/src/workflow.mjs`) and Go, with shared
+    vectors;
+  - `seigo evidence` signs the result of an external test engine, and `evidence:`
+    in a shadow app makes promotion require it
+    (`POST /v1/shadow/sessions/{id}/evidence`);
+  - `seigo inference serve`, opt-in: request priorities for vLLM and SGLang, and
+    drafted reads.
+- 77 mutants cover the above (298 overlay mutants in total). See evidence §2.12
+  to §2.14 for tests and gaps.
 
 ### Changed
 

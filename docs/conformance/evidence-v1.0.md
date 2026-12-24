@@ -442,6 +442,40 @@ same key as the HTTP-MCP route (§2.12).
 | Rate window compares times as text | I2 | `policy.TestRateWindowComparesTimes` |
 | Rate window ignores the caller's clock | I2 | `policy.TestRateWindowComparesTimes` |
 | Risk classifier's verdict not recorded | I2 | `engine.TestRiskClassifierTightensActions` |
+| Code-mode call outside the registered tools | AD3 | `codemode.TestSandboxCannotWidenItsExecution` |
+| Code-mode call beyond the budget | AD3 | `codemode.TestSandboxCannotWidenItsExecution` |
+| Code-mode route matched by text prefix | AD3 | `codemode.TestSandboxCannotWidenItsExecution` |
+| Expired code-mode execution runs on | AD3 | `codemode.TestSandboxCannotWidenItsExecution` |
+| Revoked code-mode execution runs on | AD3 | `codemode.TestSandboxCannotWidenItsExecution` |
+| Code-mode execution taken over by other code | AD3 | `codemode.TestSandboxCannotWidenItsExecution` |
+| Sandbox may register executions | AD3 | `codemode.TestSandboxCannotWidenItsExecution` |
+| Two calls of a program share a key | AD1 | `codemode.TestEachCallOfAProgramIsItsOwnEffect` |
+| Program goes on after an uncertain call | AD2 | `codemode.TestUncertainCallHoldsTheProgram` |
+| Code-mode program changes a call it made | AD1 | `codemode.TestProgramThatLeavesItsPathIsHalted` |
+| Code-mode program goes on after a key conflict | AD1 | `codemode.TestProgramThatLeavesItsPathIsHalted` |
+| Adapter path leaves its target | AD3 | `effect.TestCallValidation` |
+| Adapter follows a redirect with its token | AD3 | `effect.TestRedirectDoesNotCarryTheToken` |
+| Uncertain effect reported as failed | AD2 | `effect.TestOutcomesLive` |
+| Lost answer reported as failed | AD2 | `effect.TestOutcomesLive` |
+| Draft can have an effect | I9 | `inference.TestDraftsLive` |
+| Uncertain step fails its workflow | AD2 | `workflow.TestOnlyAbsentEffectsFailAStep` |
+| Workflow steps share a key across a separator | AD1 | `workflow.TestStepKeyVectors` |
+| Saga step recorded with another run | AD1 | `workflow.TestSagaRecordRefusesASecondRun` |
+| Evidence signed by anybody | SP2 | `evidence.TestBundleIsBoundToOneCandidate` |
+| Evidence about another candidate | SP2 | `evidence.TestBundleIsBoundToOneCandidate` |
+| Evidence with too few cases | SP2 | `evidence.TestBundleIsBoundToOneCandidate` |
+| Evidence never ages | SP2 | `evidence.TestBundleIsBoundToOneCandidate` |
+| Promotion without the required evidence | SP2 | `server.TestShadowPromotionNeedsExternalEvidence` |
+| Failed evidence replaced by a later pass | SP2 | `server.TestShadowPromotionNeedsExternalEvidence` |
+| Stored evidence not verified again | SP2 | `server.TestShadowEvidenceWithoutRepository` |
+| Missing evidence costs the witness | SP2 | `server.TestShadowPromotionNeedsExternalEvidence` |
+| Receipt accepts other evidence | SP2 | `server.TestShadowPromotionNeedsExternalEvidence` |
+| Failures that a JUnit suite states ignored | SP2 | `evidence.TestSummarize` |
+| Go test report cut off counts as clean | SP2 | `evidence.TestSummarize` |
+| Crashed analyzer counts as clean | SP2 | `evidence.TestSummarize` |
+| Caller sets its own inference priority | I9 | `inference.TestWaitClassBecomesPriority` |
+| Caller sets vLLM's priority header | I9 | `inference.TestWaitClassBecomesPriority` |
+| Read of an unlisted path through the draft adapter | I9 | `inference.TestDraftsLive` |
 
 SP1 to SP5 belong to Shadow Production (§2.11): SP1 steward authority, SP2
 nothing is promoted unverified, SP3 a refusal leaves production unchanged, SP4
@@ -497,8 +531,8 @@ the behaviour is **not** claimed for the HTTP product at 1.0.
   shared GPU). A harness that sends tainted text to a model and then calls a
   sink without telling Seigo which session or child scope it acts for
   bypasses the label check; that is the trust assumption.
-- **The Speculator (T13) is not wired to any route.** It is disabled by
-  default. The route-level T13 test shows only that hints never change
+- **The Speculator (T13) is not wired to any route of `seigo serve`.** Only the
+  separate, opt-in `seigo inference serve` uses it (§2.14). The route-level T13 test shows only that hints never change
   admission and that the passthrough read cache is scoped.
 - **Shell actions are not sandboxed.** HTTP approve/probe of configured
   shell actions is off by default (`--allow-shell-actions`). When it is
@@ -798,12 +832,31 @@ Other proposals of the review are **not** implemented: refusing a stale parent
 across a provenance-closed region, causal order for pivots, and detection of
 forked histories between servers.
 
+### 2.14 Adapters (v1.0, wave 2B)
+
+The adapters run outside the kernel. "Real" means the real adapter over HTTP
+against the real server and store. The target is always a stub that counts the
+effects it had, and can drop its answer after having one. In §2.5, AD1 means one
+effect per step or call, AD2 that an unknown outcome is never reported as absent,
+and AD3 that a caller cannot widen what it was given.
+
+| Property | Tests | Evidence class | Gaps |
+|---|---|---|---|
+| **Each call of a generated program is its own effect**, with its own run, approval and evidence. A program that is run again after an approval, on a new gateway, has no effect twice. | `codemode.TestEachCallOfAProgramIsItsOwnEffect`, `…ConcurrentCallsHaveOneEffectEach`, `…SandboxClients` (python3 and node) | real | Executions live in the gateway's memory. After a restart it does not know that later calls should wait for an uncertain one, and a changed call to another target is not recognized. No real sandbox product was used. |
+| **A program stops where the outcome is open or it leaves its path.** | `codemode.TestUncertainCallHoldsTheProgram`, `…ProgramThatLeavesItsPathIsHalted` | real | As above. |
+| **A sandbox cannot widen its execution**: tools, routes, count, time, key, lease, registration. | `codemode.TestSandboxCannotWidenItsExecution`, `…RegistrationIsChecked`, `effect.TestCallValidation` | real | Whether the sandbox can reach a tool past the gateway is the sandbox's property. |
+| **Outcomes are what Seigo recorded**, whatever the target writes in its answer. | `effect.TestOutcomesLive`, `…RedirectDoesNotCarryTheToken`, `workflow.TestAnswerVectors` (20 cases, also Python and Node) | real; the vectors use a stub server | A read has no run, so its error codes may be the target's. |
+| **A workflow step has one effect** through a lost worker, an approval, a lost answer and a lost history. An uncertain effect never fails a step. | `workflow.TestDurableWorkflowLive`, `…SDKHelpersLive` (python3 and node), `…StepKeyVectors`, `…OnlyAbsentEffectsFailAStep`, `…SagaRecordRefusesASecondRun` | real adapter; the engine is a **model** of 40 lines | Never run with Temporal or Restate. The two snippets in the docs were not run. |
+| **Promotion needs the required bundles** about exactly this witness, by the configured key, with enough cases and fresh. A failure is final. The receipt names them. | `server.TestShadowPromotionNeedsExternalEvidence` (code, SQLite, API), `…ShadowEvidenceWithoutRepository` (API only), `evidence.TestBundleIsBoundToOneCandidate`, `…Summarize`, `main.TestEvidenceSignCommand` | real; the engines are keys in the test, the reports short samples | No real fuzzer or analyzer was run. The database was SQLite. Seigo cannot tell whether the engine tested the tree it names. A failure that nobody submits is not seen. |
+| **Wait classes become priorities**; a caller's own is removed. | `inference.TestWaitClassBecomesPriority` | real adapter, **stub** engine; field names, bounds and directions taken from the engines' documentation | No engine was run and nothing was measured. |
+| **A draft never has an effect**, even if an operator lists one by mistake, and a cached answer is not served after quarantine. | `inference.TestDraftsLive`, `…NothingIsOnByDefault` | real | The draft budget is kept in memory, per session. |
+
 ## 3. Integration evidence
 
 **None was produced in this stage.** That covers live provider contract
 tests, host sleep/restart/restore, real Mac-to-broker and Linux-worker
-requests, and hardware attestation challenges. No vLLM or SGLang adapter
-exists; the T13 tests use a synthetic engine.
+requests, and hardware attestation challenges. The adapters of §2.14 were not
+run against Temporal, Restate, vLLM or SGLang.
 
 ## 4. Operational evidence
 
