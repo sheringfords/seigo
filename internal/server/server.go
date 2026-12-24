@@ -74,9 +74,9 @@ type Options struct {
 	NewRunID func() string
 	// TrustedProxy allows X-Forwarded-Proto/X-Forwarded-Host when deriving canonical DPoP origin.
 	TrustedProxy bool
-	// AllowShellActions lets HTTP control-plane routes (approve, probe) execute
-	// configured CLI shell actions and their command probes on the server
-	// host. Off by default. Shell actions are NOT sandboxed: the command runs
+	// AllowShellActions lets HTTP control-plane routes (approve, probe, saga
+	// repair and compensation) execute configured CLI shell actions and their
+	// command probes on the server host. Off by default. Shell actions are NOT sandboxed: the command runs
 	// as the server's OS user and can read any file that user can read,
 	// including file-provider secrets. It gives no credential isolation.
 	AllowShellActions bool

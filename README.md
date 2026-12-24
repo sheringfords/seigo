@@ -206,7 +206,7 @@ seigo proxy --scope postgres -- npx -y @modelcontextprotocol/server-postgres
 curl -sS -H "Authorization: Bearer $SEIGO_OPERATOR_TOKEN" \
   http://127.0.0.1:7700/v1/runs/<run-id>/receipt > receipt.json
 
-seigo receipt verify receipt.json --trusted-key .seigo/seigo.pub.pem --require-terminal
+seigo receipt verify receipt.json --trusted-key .seigo/signing.pub --require-terminal
 ```
 
 ### 4. Reproduce Formal Verification & Deterministic Simulation
