@@ -40,6 +40,9 @@ and every guarantee disappears. RFC-003 closes this bypass with two mechanisms:
 Out of scope: a compromised `seigo serve` host. That host is the trust anchor.
 Run it as a hardened, isolated service.
 
+[The security model](../security-model.md) says who is trusted with what, and
+which checks can be made offline and which need the store.
+
 ## 3. Zero-secret broker
 
 ### 3.1 Configuration

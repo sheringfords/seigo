@@ -535,7 +535,8 @@ the behaviour is **not** claimed for the HTTP product at 1.0.
   separate, opt-in `seigo inference serve` uses it (§2.14). The route-level T13 test shows only that hints never change
   admission and that the passthrough read cache is scoped.
 - **Shell actions are not sandboxed.** HTTP approve/probe of configured
-  shell actions is off by default (`--allow-shell-actions`). When it is
+  shell actions, and saga repair or compensation that has to run one, is off
+  by default (`--allow-shell-actions`). When it is
   enabled, commands run as the server's OS user and can read any file that
   user can read, including file-provider secrets. There is no credential
   isolation for shell actions.
