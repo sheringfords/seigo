@@ -9,6 +9,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -30,10 +31,13 @@ const verifierUsage = `usage:
 On the worker, which holds no key or credential of the Seigo server:
   seigo verifier keygen --key-file <file>
   seigo verifier serve --worker-id <id> --incarnation <n> --key-file <file> --authority-key <signing.pub>
-                       (--sandbox-profile docker|podman --sandbox-image <image> | --sandbox-profile unshare |
+                       (--sandbox-profile docker|podman --sandbox-image <image> |
+                        --sandbox-profile unshare [--sandbox-network none|loopback] |
                         --sandbox "<command prefix>" [--sandbox-group <gid>] | --allow-unsandboxed)
                        [--listen 127.0.0.1:7800] [--tls-cert <pem> --tls-key <pem>] [--work-dir <dir>]
                        [--postgres-dsn-env <name>] [--pg-bin-dir <dir>] [--max-file-mb 4096]
+  seigo verifier check-sandbox [--sandbox-profile <profile>] [--sandbox-image <image>] [--sandbox-network none|loopback]
+                       (try the profiles on this machine; exit 1 if none of them, or not the named one, works)
 
 On the Seigo server's host:
   seigo verifier enroll --worker-id <id> --public-key <base64> [--replaces <current incarnation>] [--state <dir>] [--dsn <dsn>]
@@ -56,6 +60,7 @@ func cmdVerifier(args []string) int {
 	sandbox := fs.String("sandbox", "", "words put before every candidate command, best one that starts a fresh container per command")
 	profile := fs.String("sandbox-profile", "", "docker or podman: a new locked-down container without network per candidate command; unshare: new Linux namespaces without network, which hide no files")
 	image := fs.String("sandbox-image", "", "local image with the tools of the candidates, for docker and podman; it is never pulled")
+	network := fs.String("sandbox-network", shadow.NetworkNone, "for unshare, none: no network at all; loopback: programs of one command can reach each other on 127.0.0.1, and nothing else")
 	group := fs.Int("sandbox-group", 0, "numeric group of the sandbox's user: it gets access to the files of a job. Leave it out if the sandbox runs as this user")
 	unsandboxed := fs.Bool("allow-unsandboxed", false, "run candidates as this worker's own user, who can read the worker's key")
 	dsnEnv := fs.String("postgres-dsn-env", "", "variable that holds the DSN of this worker's own throwaway PostgreSQL")
@@ -73,7 +78,14 @@ func cmdVerifier(args []string) int {
 		return code
 	}
 	switch {
+	case args[0] == "sandbox-init": // the unshare profile starts it, in new namespaces
+		if err := shadow.InitSandbox(args[1:]); err != nil {
+			return fail(125, fmt.Errorf("sandbox: %w", err))
+		}
+		return 0 // not reached: the process became the command
 	case fs.NArg() > 0:
+	case args[0] == "check-sandbox":
+		return checkSandbox(*profile, *image, *network, os.Stdout)
 	case args[0] == "keygen" && *keyFile != "":
 		key, err := newWorkerKey(*keyFile)
 		if err != nil {
@@ -96,7 +108,7 @@ func cmdVerifier(args []string) int {
 		var box *shadow.SandboxProfile
 		if *profile != "" {
 			var err error
-			if box, err = shadow.NewSandboxProfile(*profile, *image, runtime.GOOS, os.Geteuid(), os.Getegid()); err != nil {
+			if box, err = sandboxProfile(*profile, *image, *network); err != nil {
 				return fail(2, err)
 			}
 			if *dsnEnv != "" {
@@ -104,6 +116,8 @@ func cmdVerifier(args []string) int {
 			}
 		} else if *image != "" {
 			return fail(2, errors.New("--sandbox-image belongs to --sandbox-profile docker or podman"))
+		} else if *network != shadow.NetworkNone {
+			return fail(2, errors.New("--sandbox-network belongs to --sandbox-profile unshare"))
 		}
 		if *group < 0 || *group > 0 && *sandbox == "" {
 			return fail(2, errors.New("--sandbox-group is the numeric group of a --sandbox that runs as another user"))
@@ -158,6 +172,64 @@ func cmdVerifier(args []string) int {
 	}
 	fmt.Fprintln(os.Stderr, verifierUsage)
 	return 2
+}
+
+// sandboxProfile makes the profile that the flags describe, for this process.
+func sandboxProfile(name, image, network string) (*shadow.SandboxProfile, error) {
+	box, err := shadow.NewSandboxProfile(name, image, runtime.GOOS, os.Geteuid(), os.Getegid())
+	if err != nil {
+		return nil, err
+	}
+	if name != shadow.SandboxUnshare {
+		if network != shadow.NetworkNone {
+			err = box.UseNamespaceHelper(network)
+		}
+		return box, err
+	}
+	self, err := os.Executable()
+	if err != nil {
+		return nil, err
+	}
+	return box, box.UseNamespaceHelper(network, self, "verifier", "sandbox-init")
+}
+
+// checkSandbox tries the profile that is named, or all of them, and says what
+// this machine can do.
+func checkSandbox(name, image, network string, out io.Writer) int {
+	names := []string{name}
+	if name == "" {
+		names = []string{shadow.SandboxDocker, shadow.SandboxPodman, shadow.SandboxUnshare}
+	}
+	dir, err := os.MkdirTemp("", "seigo-sandbox-*")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
+	defer os.RemoveAll(dir)
+	code := 1
+	for _, n := range names {
+		img, net := image, network
+		if name == "" && n == shadow.SandboxUnshare {
+			img = ""
+		} else if name == "" {
+			net = shadow.NetworkNone
+		}
+		box, err := sandboxProfile(n, img, net)
+		if err == nil {
+			err = box.Check(context.Background(), dir)
+		}
+		if err != nil {
+			fmt.Fprintf(out, "%-8s not available: %v\n", n, err)
+			continue
+		}
+		code = 0
+		note := "own network without a way out, hides this machine's files"
+		if box.FilesExposed() {
+			note = "own network without a way out (" + net + "), but candidates can read what this user can"
+		}
+		fmt.Fprintf(out, "%-8s works: %s\n", n, note)
+	}
+	return code
 }
 
 const unsandboxedWarning = `

@@ -67,6 +67,21 @@ jobs:
           SEIGO_TEST_SANDBOX: docker
           SEIGO_TEST_SANDBOX_IMAGE: postgres:16
         run: go test -count=1 -v -run '^TestSandboxProfileLive$' ./internal/shadow
+      # Ubuntu 24.04 lets AppArmor stop ordinary users from creating user
+      # namespaces. The profile refuses to start there; see
+      # docs/remote-worker-profile.md.
+      - name: Verifier network namespace profile (deny all, then loopback only)
+        env:
+          SEIGO_TEST_SANDBOX: unshare
+        shell: bash
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          go run ./cmd/seigo verifier check-sandbox --sandbox-profile unshare
+          go run ./cmd/seigo verifier check-sandbox --sandbox-profile unshare --sandbox-network loopback
+          for network in none loopback; do
+            SEIGO_TEST_SANDBOX_NETWORK=$network go test -count=1 -v -run '^TestSandboxProfileLive$' ./internal/shadow | tee "$RUNNER_TEMP/sandbox.log"
+            if grep -q -- '--- SKIP' "$RUNNER_TEMP/sandbox.log"; then exit 1; fi # "!" would not stop the loop
+          done
       - name: Deterministic 5,000-schedule simulation
         run: make sim
       - name: Build static binary & stress tests

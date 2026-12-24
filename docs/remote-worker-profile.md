@@ -64,10 +64,38 @@ tries the profile before it starts to listen.
 **A profile cannot run a replay or use a PostgreSQL copy**, because both need a
 network. It refuses such orders. Use `--sandbox` for them, or for other limits.
 
-**`--sandbox-profile unshare`** (Linux, no image) gives each command namespaces
-of its own, without network, and ends all its processes. It hides **no files**:
-the candidate runs as the worker's user and can read the worker's key. It needs
-a kernel that lets ordinary users create user namespaces.
+**`--sandbox-profile unshare`** (Linux, no image, needs `unshare` of util-linux)
+gives each command new user, PID, mount, IPC and network namespaces, and ends
+all its processes. The network namespace has no way out:
+
+- `--sandbox-network none` (default): no interface is up.
+- `--sandbox-network loopback`: `127.0.0.1` works, but only between the
+  processes of one command, for tests that start a server of their own. The
+  verifier's own loopback is another one, so a replay is still refused.
+
+Before every command, a small helper inside the namespaces (Seigo itself) checks
+that nothing but loopback is up, gives up all capabilities and forbids new ones.
+If something is wrong, the command does not run.
+
+This profile hides **no files**: the candidate runs as the worker's user and can
+read the worker's key. For the same reason it can use a Unix socket that this
+user can open, for example Docker's, and **that is a way out of the network
+namespace**. Run the verifier as a user who has none. For code that you do not
+trust, use a container.
+
+It needs a kernel that lets ordinary users create user namespaces. Ubuntu 23.10
+and later stop that with AppArmor; allow it with an AppArmor profile for
+`unshare`, or for the whole machine with `sysctl
+kernel.apparmor_restrict_unprivileged_userns=0`.
+
+**See what a machine can do** before you choose. This tries the profiles and
+exits with 1 if none works, or if the one you name does not. On macOS, `unshare`
+is reported as unavailable, and `verifier serve` refuses to start with it.
+
+```bash
+seigo verifier check-sandbox --sandbox-image candidate-tests:1
+seigo verifier check-sandbox --sandbox-profile unshare --sandbox-network loopback
+```
 
 ### Your own sandbox
 

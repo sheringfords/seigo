@@ -23,6 +23,13 @@ const (
 	SandboxUnshare = "unshare"
 )
 
+// The networks that the unshare profile knows. Both are a new network
+// namespace without a way out of it.
+const (
+	NetworkNone     = "none"     // no interface is up
+	NetworkLoopback = "loopback" // only 127.0.0.1 and ::1 of the namespace itself
+)
+
 // SandboxProfile runs each of a job's commands in isolation of its own: a new
 // container, or new Linux namespaces. It has no network, not even to the
 // worker, so it can run no replay and reach no PostgreSQL copy.
@@ -30,6 +37,26 @@ type SandboxProfile struct {
 	runtime  string
 	image    string
 	uid, gid int
+	// loopback, for unshare: programs in the sandbox can reach each other.
+	loopback bool
+	// helper is the program and arguments that end in InitSandbox.
+	helper []string
+}
+
+// UseNamespaceHelper sets how the unshare profile starts InitSandbox, which
+// checks the network of every sandbox from the inside, and which network it
+// gives.
+func (p *SandboxProfile) UseNamespaceHelper(network string, helper ...string) error {
+	switch {
+	case p.runtime != SandboxUnshare:
+		return fmt.Errorf("the %s profile always has a network of its own, with nothing but loopback", p.runtime)
+	case network != NetworkNone && network != NetworkLoopback:
+		return fmt.Errorf("unknown sandbox network %q: use none or loopback", network)
+	case len(helper) == 0:
+		return errors.New("the unshare profile needs its helper program")
+	}
+	p.loopback, p.helper = network == NetworkLoopback, helper
+	return nil
 }
 
 // NewSandboxProfile checks the profile for a worker that runs as uid and gid
@@ -54,7 +81,7 @@ func NewSandboxProfile(runtime, image, goos string, uid, gid int) (*SandboxProfi
 		// Candidates run with this ID, and the files they get belong to it.
 		return nil, errors.New("a sandbox profile needs a worker that does not run as root")
 	}
-	return &SandboxProfile{runtime, image, uid, gid}, nil
+	return &SandboxProfile{runtime: runtime, image: image, uid: uid, gid: gid}, nil
 }
 
 // FilesExposed reports that candidates can read what the worker's user can.
@@ -66,7 +93,15 @@ func (p *SandboxProfile) FilesExposed() bool { return p.runtime == SandboxUnshar
 func (p *SandboxProfile) argv(name, work string, mounts, env, command []string) []string {
 	if p.runtime == SandboxUnshare {
 		// --kill-child ends everything in the PID namespace with unshare.
-		return append([]string{SandboxUnshare, "--user", "--map-current-user", "--pid", "--fork", "--kill-child", "--mount-proc", "--net", "--ipc", "--"}, command...)
+		a := []string{SandboxUnshare, "--user", "--map-current-user", "--pid", "--fork", "--kill-child", "--mount-proc", "--net", "--ipc"}
+		network := NetworkNone
+		if p.loopback {
+			// The helper needs its namespace's CAP_NET_ADMIN to bring loopback
+			// up. It gives everything up before it starts the command.
+			network, a = NetworkLoopback, append(a, "--keep-caps")
+		}
+		a = append(append(a, "--"), p.helper...)
+		return append(append(a, network, "--"), command...)
 	}
 	a := []string{p.runtime, "run", "--rm", "--name=" + name, "--pull=never", "--network=none", "--cap-drop=ALL",
 		"--security-opt=no-new-privileges", "--read-only", "--tmpfs=/tmp:rw,nosuid,nodev,size=64m",
@@ -141,6 +176,9 @@ var errSandbox = errors.New("the sandbox failed")
 // Check runs a command that does nothing, so that a missing runtime, image or
 // kernel permission shows before the first job.
 func (p *SandboxProfile) Check(ctx context.Context, dir string) error {
+	if p.runtime == SandboxUnshare && len(p.helper) == 0 {
+		return errors.New("the unshare profile has no helper program") // UseNamespaceHelper was not called
+	}
 	if strings.ContainsAny(dir, ",\"\n") {
 		return errors.New("a sandbox profile needs a --work-dir without commas and quotes in its name")
 	}

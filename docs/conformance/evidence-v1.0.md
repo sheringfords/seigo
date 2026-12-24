@@ -802,10 +802,8 @@ last operator-global objects, and sandbox profiles for the verifier.
 | **Sandbox profiles.** `--sandbox-profile docker\|podman` runs each candidate command in a container of its own: no network, no capabilities, read-only image, 256 processes, 512 MB, the worker's own (non-root) user, only the job's directory and database copy mounted, never pulled. The container is removed by name afterwards, also when the command was killed; if that fails there is no verdict. `unshare` gives new user, PID, mount, network and IPC namespaces. The worker tries the profile before it listens. | `shadow.TestSandboxProfileArgv` (exact commands), `…SandboxProfileRefusals`, `…WorkerRunsCommandsInTheProfile`, `…WorkerEndsTheContainer`, `…SandboxProfileRefusesReplayAndPostgres`, `server.TestShadowVerifierSandboxProfile` (the real binary) | **The `docker` program in these tests is a model** that isolates nothing: they show what is asked for, not that it holds. `shadow.TestSandboxProfileLive` checks the real thing; CI runs it with Docker, but **it has not run yet**, and Podman and `unshare` were never run. A profile has no network, so replays and PostgreSQL copies are refused (`422`) and need a `--sandbox` of your own. `unshare` hides no files: a candidate can read the worker's key, and the worker says so when it starts. |
 | **Shadow sessions on PostgreSQL 16.** Reading the schema failed there (`operator is not unique: text \|\| "char"`), so no session could be verified. | `server.TestShadowProductionPostgres`, `…ShadowGuardsPostgres`, `…ShadowPostgresPrivileges`, `shadow.TestPostgresDigests`, on 14.18 and 16.4 | Found by running the tests for CI. Other major versions were not tried. |
 
-**A gap this work found and did not close:** `POST /v1/tx/{id}/compensate` runs
-the configured shell inverses of a saga for an operator without
-`--allow-shell-actions`. Only the repair route asks for the flag. Closing it
-would refuse calls that work today, so it is left as a decision.
+This work found that `POST /v1/tx/{id}/compensate` ran shell inverses without
+`--allow-shell-actions`. §2.15 closes it.
 
 A stdio call that needs approval is held in `AWAITING_APPROVAL`. The stdio
 proxy has no way to approve it, and an approval on a server does not send it.
