@@ -292,8 +292,8 @@ const ShellActionsWarning = `
 WARNING: --allow-shell-actions is ON. HTTP approve, probe, repair and
 compensate routes will execute configured shell commands on this host. Shell
 actions are NOT SANDBOXED: they run as the server's OS user, can read any file
-that user can (including file-provider secrets), and provide NO credential
-isolation.
+that user can (including file-provider secrets), and provide
+NO credential isolation.
 !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
 `
 
