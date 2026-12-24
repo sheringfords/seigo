@@ -2272,8 +2272,8 @@ var mutants = []mutant{
 	{
 		name: "step with an earlier run of other arguments fails its workflow", invariant: "AD2",
 		file: "internal/adapters/workflow/workflow.go",
-		old:  "if r.Outcome == effect.Refused && diverged[r.Code] {",
-		new:  "if false && diverged[r.Code] {",
+		old:  "if r.Outcome == effect.Refused && !absent[r.Code] {",
+		new:  "if r.Outcome == effect.Refused && !absent[r.Code] && r.Code != \"idempotency_conflict\" {",
 		pkg:  "./internal/adapters/workflow", run: "^TestChangedStepDoesNotFailLive$",
 	},
 }
