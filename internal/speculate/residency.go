@@ -15,8 +15,9 @@ package speculate
 // default, so a forged "resume soon" hint on an indefinite approval cannot
 // pin memory and starve other tenants.
 //
-// The engine in Seigo's tests is synthetic. No vLLM or SGLang adapter exists;
-// real engine negotiation and measurement are out of scope.
+// The inference adapter (internal/adapters/inference) turns the wait class into
+// a request priority of vLLM or SGLang. Neither engine offers a way to keep or
+// drop the state of one request, so nothing connects ResidencyManager to them.
 
 import (
 	"errors"
