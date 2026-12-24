@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"sort"
 	"strconv"
@@ -31,8 +32,10 @@ type AuthContext struct {
 	Method      string
 	Transport   string // "http", "mcp", "cli"
 	WorkloadID  string // derived by Seigo (mTLS SPIFFE SAN, principal:<name>, or loopback dev header)
-	Amount      float64
-	Now         time.Time
+	// Amount is the call's amount, or nil when the call states none. A lease
+	// that limits the amount refuses a call whose amount is unknown.
+	Amount *float64
+	Now    time.Time
 }
 
 // RevocationList is a signed, sequence-numbered snapshot of revoked lease IDs
@@ -83,7 +86,7 @@ func validateCaveats(caveats []Caveat) error {
 			}
 		case "max_amount":
 			v, err := strconv.ParseFloat(strings.TrimSpace(c.Value), 64)
-			if err != nil || v < 0 {
+			if err != nil || !(v >= 0) || math.IsInf(v, 0) {
 				return fmt.Errorf("%w: invalid max_amount %q", ErrCaveatDenied, c.Value)
 			}
 		default:
@@ -102,6 +105,23 @@ func caveatsSuperset(child, parent []Caveat) bool {
 	return true
 }
 
+// LimitsAmount reports whether l bounds the amount of a call.
+func (l Lease) LimitsAmount() bool {
+	return l.MaxAmount != 0 || slices.ContainsFunc(l.Caveats, func(c Caveat) bool { return c.Type == "max_amount" })
+}
+
+// withinAmount is false for an unknown amount and for NaN on either side.
+func withinAmount(amount *float64, limit float64) bool {
+	return amount != nil && *amount >= 0 && *amount <= limit
+}
+
+func amountText(amount *float64) string {
+	if amount == nil {
+		return "(not stated in the call)"
+	}
+	return strconv.FormatFloat(*amount, 'g', -1, 64)
+}
+
 func checkLeaseClaims(l Lease, actx AuthContext) error {
 	now := actx.Now
 	if now.IsZero() {
@@ -117,8 +137,8 @@ func checkLeaseClaims(l Lease, actx AuthContext) error {
 	if l.ResourcePrefix != "" && !strings.HasPrefix(actx.ResourceKey, l.ResourcePrefix) {
 		return fmt.Errorf("%w: resource %q outside prefix %q", ErrLeaseScopeDenied, actx.ResourceKey, l.ResourcePrefix)
 	}
-	if l.MaxAmount > 0 && actx.Amount > l.MaxAmount {
-		return fmt.Errorf("%w: amount %v exceeds lease max_amount %v", ErrLeaseScopeDenied, actx.Amount, l.MaxAmount)
+	if l.MaxAmount != 0 && !withinAmount(actx.Amount, l.MaxAmount) {
+		return fmt.Errorf("%w: amount %s exceeds lease max_amount %v", ErrLeaseScopeDenied, amountText(actx.Amount), l.MaxAmount)
 	}
 	if l.BoundWorkload != "" {
 		if !MatchWorkloadPrefix(actx.WorkloadID, l.BoundWorkload) {
@@ -161,8 +181,8 @@ func evalCaveat(c Caveat, actx AuthContext, now time.Time) error {
 		}
 	case "max_amount":
 		lim, err := strconv.ParseFloat(strings.TrimSpace(c.Value), 64)
-		if err != nil || actx.Amount > lim {
-			return fmt.Errorf("%w: amount %v exceeds caveat max_amount %v", ErrCaveatDenied, actx.Amount, c.Value)
+		if err != nil || !withinAmount(actx.Amount, lim) {
+			return fmt.Errorf("%w: amount %s exceeds caveat max_amount %v", ErrCaveatDenied, amountText(actx.Amount), c.Value)
 		}
 	default:
 		return fmt.Errorf("%w: %q", ErrUnknownCaveat, c.Type)
@@ -171,7 +191,10 @@ func evalCaveat(c Caveat, actx AuthContext, now time.Time) error {
 }
 
 // VerifyOffline verifies a Lease's Ed25519 signature, expiry, scope, workload
-// binding, and caveats without contacting the store (RFC-003 §4.5).
+// binding, and caveats without contacting the store (RFC-003 §4.5). It says
+// nothing about revocation or the remaining budget: only the authority's
+// AuthorizeAndConsume does. A caller-held revocation list cannot replace it,
+// because an offline verifier cannot know that its list is the latest one.
 func VerifyOffline(l Lease, pub ed25519.PublicKey, keyID string, actx AuthContext) error {
 	if len(pub) != ed25519.PublicKeySize || (keyID != "" && l.KeyID != keyID) {
 		return ErrLeaseInvalid
@@ -267,62 +290,4 @@ func (m *Manager) SignedRevocations() (*RevocationList, error) {
 	}
 	rl.Signature = base64.StdEncoding.EncodeToString(ed25519.Sign(m.identity.PrivateKey, digest))
 	return &rl, nil
-}
-
-// VerifyOfflineWithRevocations performs offline lease verification plus
-// partition-tolerant revocation checks:
-//  1. Verifies the RevocationList Ed25519 signature and IssuerKeyID.
-//  2. Rejects revocation list sequence regression (rl.Seq < minSeq, B1-H8).
-//  3. Fails closed if now - rl.IssuedAt > maxStaleness (CAP safety).
-//  4. Rejects if l.ID, l.ParentLeaseID, or any signed ancestor in l.Ancestors is revoked.
-func VerifyOfflineWithRevocations(
-	l Lease,
-	pub ed25519.PublicKey,
-	keyID string,
-	rl *RevocationList,
-	maxStaleness time.Duration,
-	minSeq uint64,
-	actx AuthContext,
-) error {
-	if rl == nil {
-		return ErrRevocationStale
-	}
-	if len(pub) != ed25519.PublicKeySize || (keyID != "" && rl.IssuerKeyID != keyID) {
-		return ErrLeaseInvalid
-	}
-	rlDigest, err := revocationDigest(*rl)
-	if err != nil {
-		return ErrLeaseInvalid
-	}
-	rlSig, err := base64.StdEncoding.DecodeString(rl.Signature)
-	if err != nil || !ed25519.Verify(pub, rlDigest, rlSig) {
-		return ErrLeaseInvalid
-	}
-	if rl.Seq < minSeq {
-		return fmt.Errorf("%w: revocation seq %d < last seen %d", ErrRevocationReplay, rl.Seq, minSeq)
-	}
-	now := actx.Now
-	if now.IsZero() {
-		now = time.Now().UTC()
-	}
-	issuedAt, err := time.Parse(time.RFC3339Nano, rl.IssuedAt)
-	if err != nil {
-		return ErrRevocationStale
-	}
-	if maxStaleness <= 0 || now.Sub(issuedAt) > maxStaleness {
-		return fmt.Errorf("%w: revocation list age %v exceeds max_staleness %v", ErrRevocationStale, now.Sub(issuedAt), maxStaleness)
-	}
-	revSet := make(map[string]bool, len(rl.Revoked))
-	for _, id := range rl.Revoked {
-		revSet[id] = true
-	}
-	if revSet[l.ID] || (l.ParentLeaseID != "" && revSet[l.ParentLeaseID]) {
-		return ErrLeaseRevoked
-	}
-	for _, anc := range l.Ancestors {
-		if revSet[anc] {
-			return ErrLeaseRevoked
-		}
-	}
-	return VerifyOffline(l, pub, keyID, actx)
 }
