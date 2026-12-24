@@ -2,8 +2,9 @@
 (***************************************************************************)
 (* Formal model of the Seigo effect kernel (RFC-001).                      *)
 (*                                                                         *)
-(* The model covers one durable Run per idempotency key and the            *)
-(* compensation lifecycle of each successful Run.  It abstracts the        *)
+(* The model covers one durable Run per idempotency key, the binding of    *)
+(* saga steps to successful Runs, and the compensation lifecycle of each   *)
+(* bound step.  Steps stands for the steps of all sagas.  It abstracts the *)
 (* transport (CLI shell command, HTTP proxy, Streamable-HTTP MCP, stdio    *)
 (* MCP) into a single gateway that:                                        *)
 (*                                                                         *)
@@ -18,8 +19,8 @@
 (*      or a human reconciliation.                                         *)
 (*                                                                         *)
 (* The external target is modelled by `applied[r]`, the number of times    *)
-(* the target actually applied Run r's effect, and `compApplied[r]` for    *)
-(* the inverse (compensating) effect.                                      *)
+(* the target actually applied Run r's effect, and `compApplied[s]` for    *)
+(* the inverse (compensating) effect of the Run that backs step s.         *)
 (*                                                                         *)
 (* Delivery is DELAYED, not instantly lost (Round 5): when the gateway     *)
 (* gives up on a request (timeout, transport error), the bytes may still   *)
@@ -46,6 +47,7 @@ CONSTANTS
     MaxRetries,  \* bound on probe-confirmed-absent controlled retries
     RateLimit,   \* max runs admitted in the (single, modelled) rate window
     MaxGen,      \* bound on lease generations (keeps the state space finite)
+    Steps,       \* saga steps, of all sagas together
     DedupeRuns,  \* runs whose target dedupes on Idempotency-Key (RFC-002)
     None         \* model value: "no worker" / "no resource holder"
 
@@ -120,15 +122,16 @@ VARIABLES
     everDispatched, \* history: r was ever claimed for dispatch
     gatedGen,       \* history: highest generation whose claim evaluated ALL gates at claim time
     firstTerminal,  \* history: first terminal state reached by r ("NONE" if none)
-    comp,           \* comp[r] \in CompStates
+    stepRun,        \* stepRun[s]: the Run that a committed step s cites, or None
+    comp,           \* comp[s] \in CompStates
     compSent,       \* the current compensation attempt has been sent
     compInflight,   \* a compensation request is in flight
-    compApplied     \* times the target applied r's compensating effect
+    compApplied     \* times the target applied s's compensating effect
 
 runVars  == <<state, gen, owner, held, sent, inflight, outcome, late, applied, disposition, retries>>
 gateVars == <<policyOK, needsApproval, approved, admitted, fence>>
 histVars == <<everDispatched, gatedGen, firstTerminal>>
-compVars == <<comp, compSent, compInflight, compApplied>>
+compVars == <<stepRun, comp, compSent, compInflight, compApplied>>
 vars     == <<runVars, gateVars, histVars, compVars>>
 
 -----------------------------------------------------------------------------
@@ -183,10 +186,11 @@ TypeOK ==
     /\ everDispatched \in [Runs -> BOOLEAN]
     /\ gatedGen \in [Runs -> 0..MaxGen]
     /\ firstTerminal \in [Runs -> TerminalStates \cup {"NONE"}]
-    /\ comp \in [Runs -> CompStates]
-    /\ compSent \in [Runs -> BOOLEAN]
-    /\ compInflight \in [Runs -> BOOLEAN]
-    /\ compApplied \in [Runs -> Nat]
+    /\ stepRun \in [Steps -> Runs \cup {None}]
+    /\ comp \in [Steps -> CompStates]
+    /\ compSent \in [Steps -> BOOLEAN]
+    /\ compInflight \in [Steps -> BOOLEAN]
+    /\ compApplied \in [Steps -> Nat]
 
 Init ==
     /\ state = [r \in Runs |-> "PENDING"]
@@ -208,10 +212,11 @@ Init ==
     /\ everDispatched = [r \in Runs |-> FALSE]
     /\ gatedGen = [r \in Runs |-> 0]
     /\ firstTerminal = [r \in Runs |-> "NONE"]
-    /\ comp = [r \in Runs |-> "NONE"]
-    /\ compSent = [r \in Runs |-> FALSE]
-    /\ compInflight = [r \in Runs |-> FALSE]
-    /\ compApplied = [r \in Runs |-> 0]
+    /\ stepRun = [s \in Steps |-> None]
+    /\ comp = [s \in Steps |-> "NONE"]
+    /\ compSent = [s \in Steps |-> FALSE]
+    /\ compInflight = [s \in Steps |-> FALSE]
+    /\ compApplied = [s \in Steps |-> 0]
 
 -----------------------------------------------------------------------------
 (* Admission: policy, rate limit, approval, resource fence *)
@@ -456,62 +461,72 @@ HumanReconcile(r) ==
                    policyOK, needsApproval, approved, admitted, everDispatched, gatedGen, compVars>>
 
 -----------------------------------------------------------------------------
-(* Compensation (Dependency-Closed Compensation, internal/tx) *)
+(* Saga steps and compensation (Dependency-Closed Compensation, internal/tx) *)
 
-CompStep(r, from, to) ==
-    /\ comp[r] = from
-    /\ <<from, to>> \in CompTransitions
-    /\ comp' = [comp EXCEPT ![r] = to]
-
-BeginComp(r) ==
+\* CommitStep: a step commits by citing the Run that performed its effect.
+\* One effect backs at most one step, over all sagas (the durable binding
+\* saga_run_binding).  A Run that backed two steps would be undone twice.
+BindStep(s, r) ==
+    /\ stepRun[s] = None
     /\ Succeeded(r)
-    /\ CompStep(r, "NONE", "COMPENSATING")
-    /\ compSent' = [compSent EXCEPT ![r] = FALSE]
-    /\ UNCHANGED <<runVars, gateVars, histVars, compInflight, compApplied>>
+    /\ \A other \in Steps : stepRun[other] # r
+    /\ stepRun' = [stepRun EXCEPT ![s] = r]
+    /\ UNCHANGED <<runVars, gateVars, histVars, comp, compSent, compInflight, compApplied>>
 
-CompSend(r) ==
-    /\ comp[r] = "COMPENSATING"
-    /\ ~compSent[r]
-    /\ ~compInflight[r]
-    /\ compSent' = [compSent EXCEPT ![r] = TRUE]
-    /\ compInflight' = [compInflight EXCEPT ![r] = TRUE]
-    /\ UNCHANGED <<runVars, gateVars, histVars, comp, compApplied>>
+CompStep(s, from, to) ==
+    /\ comp[s] = from
+    /\ <<from, to>> \in CompTransitions
+    /\ comp' = [comp EXCEPT ![s] = to]
 
-CompDeliver(r) ==
-    /\ compInflight[r]
-    /\ compApplied' = [compApplied EXCEPT ![r] = compApplied[r] + 1]
-    /\ compInflight' = [compInflight EXCEPT ![r] = FALSE]
-    /\ UNCHANGED <<runVars, gateVars, histVars, comp, compSent>>
+BeginComp(s) ==
+    /\ stepRun[s] # None
+    /\ CompStep(s, "NONE", "COMPENSATING")
+    /\ compSent' = [compSent EXCEPT ![s] = FALSE]
+    /\ UNCHANGED <<runVars, gateVars, histVars, stepRun, compInflight, compApplied>>
 
-CompLose(r) ==
-    /\ compInflight[r]
-    /\ compInflight' = [compInflight EXCEPT ![r] = FALSE]
-    /\ UNCHANGED <<runVars, gateVars, histVars, comp, compSent, compApplied>>
+CompSend(s) ==
+    /\ comp[s] = "COMPENSATING"
+    /\ ~compSent[s]
+    /\ ~compInflight[s]
+    /\ compSent' = [compSent EXCEPT ![s] = TRUE]
+    /\ compInflight' = [compInflight EXCEPT ![s] = TRUE]
+    /\ UNCHANGED <<runVars, gateVars, histVars, stepRun, comp, compApplied>>
 
-CompAck(r) ==
-    /\ compSent[r]
-    /\ ~compInflight[r]
-    /\ compApplied[r] > 0
-    /\ CompStep(r, "COMPENSATING", "COMPENSATED")
-    /\ UNCHANGED <<runVars, gateVars, histVars, compSent, compInflight, compApplied>>
+CompDeliver(s) ==
+    /\ compInflight[s]
+    /\ compApplied' = [compApplied EXCEPT ![s] = compApplied[s] + 1]
+    /\ compInflight' = [compInflight EXCEPT ![s] = FALSE]
+    /\ UNCHANGED <<runVars, gateVars, histVars, stepRun, comp, compSent>>
 
-CompTimeout(r) ==
-    /\ compSent[r]
-    /\ ~compInflight[r]
-    /\ CompStep(r, "COMPENSATING", "COMPENSATION_UNCERTAIN")
-    /\ UNCHANGED <<runVars, gateVars, histVars, compSent, compInflight, compApplied>>
+CompLose(s) ==
+    /\ compInflight[s]
+    /\ compInflight' = [compInflight EXCEPT ![s] = FALSE]
+    /\ UNCHANGED <<runVars, gateVars, histVars, stepRun, comp, compSent, compApplied>>
+
+CompAck(s) ==
+    /\ compSent[s]
+    /\ ~compInflight[s]
+    /\ compApplied[s] > 0
+    /\ CompStep(s, "COMPENSATING", "COMPENSATED")
+    /\ UNCHANGED <<runVars, gateVars, histVars, stepRun, compSent, compInflight, compApplied>>
+
+CompTimeout(s) ==
+    /\ compSent[s]
+    /\ ~compInflight[s]
+    /\ CompStep(s, "COMPENSATING", "COMPENSATION_UNCERTAIN")
+    /\ UNCHANGED <<runVars, gateVars, histVars, stepRun, compSent, compInflight, compApplied>>
 
 \* Only an authoritative reconciliation of the prior attempt may re-arm a send
 \* (EngineCompensator refuses to rotate keys while an attempt is UNCERTAIN).
-CompReconcile(r) ==
-    /\ ~compInflight[r]
-    /\ \/ /\ compApplied[r] > 0
-          /\ CompStep(r, "COMPENSATION_UNCERTAIN", "COMPENSATED")
+CompReconcile(s) ==
+    /\ ~compInflight[s]
+    /\ \/ /\ compApplied[s] > 0
+          /\ CompStep(s, "COMPENSATION_UNCERTAIN", "COMPENSATED")
           /\ UNCHANGED compSent
-       \/ /\ compApplied[r] = 0
-          /\ CompStep(r, "COMPENSATION_UNCERTAIN", "COMPENSATING")
-          /\ compSent' = [compSent EXCEPT ![r] = FALSE]
-    /\ UNCHANGED <<runVars, gateVars, histVars, compInflight, compApplied>>
+       \/ /\ compApplied[s] = 0
+          /\ CompStep(s, "COMPENSATION_UNCERTAIN", "COMPENSATING")
+          /\ compSent' = [compSent EXCEPT ![s] = FALSE]
+    /\ UNCHANGED <<runVars, gateVars, histVars, stepRun, compInflight, compApplied>>
 
 -----------------------------------------------------------------------------
 \* Explicit terminal stutter (Round 5 B1-C3): once every run is terminal,
@@ -521,11 +536,14 @@ CompReconcile(r) ==
 Settled(r) ==
     /\ state[r] \in TerminalStates
     /\ Quiescent(r)
-    /\ ~compInflight[r]
-    /\ comp[r] \in {"NONE", "COMPENSATED"}
+
+StepSettled(s) ==
+    /\ ~compInflight[s]
+    /\ comp[s] \in {"NONE", "COMPENSATED"}
 
 Terminated ==
     /\ \A r \in Runs : Settled(r)
+    /\ \A s \in Steps : StepSettled(s)
     /\ UNCHANGED vars
 
 Next ==
@@ -537,8 +555,10 @@ Next ==
           \/ Deliver(r) \/ Reject(r) \/ Timeout(r) \/ LeaseExpire(r)
           \/ LateDeliver(r) \/ LateDrop(r)
           \/ ProbeCommitted(r) \/ ProbeAbsentDispose(r) \/ HumanReconcile(r)
-          \/ BeginComp(r) \/ CompSend(r) \/ CompDeliver(r) \/ CompLose(r)
-          \/ CompAck(r) \/ CompTimeout(r) \/ CompReconcile(r)
+    \/ \E s \in Steps :
+          \/ BeginComp(s) \/ CompSend(s) \/ CompDeliver(s) \/ CompLose(s)
+          \/ CompAck(s) \/ CompTimeout(s) \/ CompReconcile(s)
+          \/ \E r \in Runs : BindStep(s, r)
     \/ \E w \in Workers, r \in Runs :
           \/ Claim(w, r) \/ Send(w, r)
           \/ ReportSuccess(w, r) \/ ReportFailure(w, r) \/ ReportUncertain(w, r)
@@ -562,7 +582,16 @@ NoPolicyBypass ==
 
 \* Compensation only ever undoes an effect that actually happened (B1-H1).
 NoCompensationWithoutEffect ==
-    \A r \in Runs : comp[r] # "NONE" => applied[r] > 0
+    \A s \in Steps : comp[s] # "NONE" => stepRun[s] # None /\ applied[stepRun[s]] > 0
+
+\* One Run backs at most one saga step (B3-1).
+StepRunInjective ==
+    \A a, b \in Steps : (a # b /\ stepRun[a] # None) => stepRun[a] # stepRun[b]
+
+\* An effect is never undone more often than it happened, whichever steps and
+\* sagas cite it.
+CompensationsLeqEffects ==
+    \A r \in Runs : Cardinality({s \in Steps : stepRun[s] = r /\ comp[s] # "NONE"}) <= applied[r]
 
 \* A reconciliation disposition is sound: CONFIRMED_ABSENT is only recorded
 \* when nothing was (or can still be) applied.
@@ -574,7 +603,7 @@ SoundDisposition ==
 
 \* A compensating (inverse) effect is never replayed while a prior attempt is
 \* unreconciled: the target applies each compensation at most once.
-NoUnreconciledCompensationReplay == \A r \in Runs : compApplied[r] <= 1
+NoUnreconciledCompensationReplay == \A s \in Steps : compApplied[s] <= 1
 
 \* Lease generations identify a unique holder; a worker never believes it holds
 \* a generation newer than the store's; the recorded owner holds the current one.
@@ -600,6 +629,8 @@ SafetyInvariant ==
     /\ NoDoubleExecution
     /\ NoPolicyBypass
     /\ NoCompensationWithoutEffect
+    /\ StepRunInjective
+    /\ CompensationsLeqEffects
     /\ SoundDisposition
     /\ NoUnreconciledCompensationReplay
     /\ MonotonicLeaseOwnership
