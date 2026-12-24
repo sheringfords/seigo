@@ -190,6 +190,8 @@ seigo connect --harness http   --server https://seigo.internal:7700 --target bil
 SEIGO_TOKEN=agent-secret seigo connect --stdio --server https://seigo.internal:7700 --target billing
 ```
 
+`seigo init --harness <claude|codex|t3code|rex|executor>` prints a full [recipe](docs/adapters/harness-recipes.md), and `--write` creates its project files. `seigo doctor --verify-first-op` sends a first operation the whole way and checks the gate, the retry and the evidence.
+
 For local stdio MCP servers without `seigo serve`, wrap in one line:
 
 ```bash
@@ -281,11 +283,11 @@ Native zero-dependency SDKs and `seigo.conformance.v1` cross-language vector sui
 
 ## Trust & Recovery Limits
 
-Seigo is honest about what a gateway kernel can and cannot prove:
+Seigo is honest about what a gateway kernel can and cannot prove. [The security model](docs/security-model.md) says who is trusted with what, and which checks hold offline.
 
 - **Trust boundary:** `seigo serve` (and its SQLite/PostgreSQL store + Ed25519 signing key) is the trust anchor. If an agent holds direct target credentials or shell access to the Seigo host, it can bypass the boundary. Keep raw target secrets exclusively in `seigo serve`'s `secret_refs`.
 - **Tenancy comes from authentication, never from a header:** map principals (token labels or namespaced workload IDs) to tenants with `principal_tenants:` in `seigo.yaml`. `X-Seigo-Tenant-Id` is only checked: a value that differs from the bound tenant is refused with `403` (`tenant-mismatch`). Without authentication configured, every request is in the `default` tenant. Operators see and act on runs, epochs, sagas, leases, resource locks, git fences, quarantines and memory rollbacks of their own tenant only; list cross-tenant administrators under `global_operators:`.
-- **Shell actions are not sandboxed:** executing configured shell actions from HTTP (`/v1/runs/{id}/approve`, `/v1/runs/{id}/probe`, `/v1/tx/{id}/repair`) is disabled unless `seigo serve --allow-shell-actions` is passed, and the server prints a loud warning when it is. A shell action runs as the server's OS user and can read anything that user can, including file-provider secrets: it provides **no credential isolation**.
+- **Shell actions are not sandboxed:** executing configured shell actions from HTTP (`/v1/runs/{id}/approve`, `/v1/runs/{id}/probe`, `/v1/tx/{id}/repair`, `/v1/tx/{id}/compensate`) is disabled unless `seigo serve --allow-shell-actions` is passed, and the server prints a loud warning when it is. A shell action runs as the server's OS user and can read anything that user can, including file-provider secrets: it provides **no credential isolation**.
 - **Downstream MCP servers are untrusted:** `seigo proxy` treats every tool the operator has not classified as effectful. A downstream `readOnlyHint` annotation is honoured only with `--trust-tool-annotations`.
 - **Only known MCP methods pass:** besides admitted `tools/call`, the proxies forward only `initialize`, `notifications/initialized`, `ping`, `tools/list`, `resources/list`, `resources/templates/list`, `prompts/list` and `logging/setLevel` (exact, case-sensitive). `resources/read`, `prompts/get` and anything else must be opted in with `mcp_passthrough_methods:` on the target or `seigo proxy --passthrough-methods`. A client's answer to a server-initiated request is forwarded only if Seigo saw the request, and only once.
 - **Approvals are one-shot:** every approval consumes an Ed25519-signed token bound to the run, its input hash, the authority incarnation and the approver (`POST /v1/runs/{id}/approval-token`, then `approve` with `approval_token`; or `approve` alone, which mints and consumes one).
@@ -301,7 +303,7 @@ Seigo is honest about what a gateway kernel can and cannot prove:
 ## CLI Reference
 
 ```bash
-seigo init [--state <dir>]
+seigo init [--state <dir>] [--harness <claude|codex|cursor|openclaw|t3code|rex|executor> [--server <url>] [--target <name>] [--write]]
 seigo run <action> [--key <key>] [--input k=v ...] [--approve] [--state <dir>] [--webhook <url>]
 seigo status <run-id> [--state <dir>]
 seigo list [--limit N] [--state <dir>]
@@ -310,7 +312,7 @@ seigo reconcile --auto <run-id>
 seigo proof <run-id> [--format terminal|markdown|json] [--state <dir>]
 seigo receipt verify <receipt.json> --trusted-key <pub.pem> [--require-terminal]
 seigo verify <proof.json>
-seigo serve [--listen 127.0.0.1:7700] [--state <dir>] [--dsn postgres://...] [--webhook <url>] [--allow-shell-actions] [--allow-local-shadow-verify]
+seigo serve [--listen 127.0.0.1:7700] [--state <dir>] [--dsn postgres://...] [--webhook <url>] [--allow-shell-actions] [--allow-local-shadow-verify] [--appa-default-budget-bits 128]
 seigo connect --harness <claude|codex|cursor|mcp|http> --server <url> --target <name>
 seigo connect --stdio --server <url> --target <name>
 seigo proxy [--scope <name>] [--state <dir>] [--principal <name>] [--session-id <id> --epoch <n>] [--trust-tool-annotations] [--passthrough-methods m1,m2] -- <downstream-mcp-cmd> [args...]
@@ -324,11 +326,12 @@ seigo tx <begin|step|commit-step|commit|compensate|status|list> [args...]
 seigo tx repair <tx-id> --step <failed-step> --reason "..." [--plan]
 seigo tx resolve <tx-id> --step <held-step> --outcome <applied|not_applied> --reason "..."
 seigo quarantine <agent-or-run-id> [--tx <tx-id>] [--reason "..."] [--state <dir>]
-seigo verifier <keygen|serve|enroll|revoke> [flags]
+seigo verifier <keygen|serve|enroll|revoke|check-sandbox> [flags]
 seigo watch [--interval 500ms] [--json] [--from-start] [--state <dir>]
 seigo watch --osc7501 [--server <url>]
 seigo doctor [--state <dir>]
 seigo doctor --remote [--server <url>]
+seigo doctor --verify-first-op [--server <url> --target <name> --tool <tool> --arguments <json> [--key <key>] [--authority-key <signing.pub>]]
 ```
 
 ---

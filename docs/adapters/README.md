@@ -7,6 +7,7 @@ in `seigo serve`.
 
 | You have | Use |
 |---|---|
+| Claude Code, Codex, T3 Code, Rex or Executor | [Harness recipes](harness-recipes.md): `seigo init --harness` |
 | A model that writes programs which call tools (code mode, programmatic tool calling) | [Code mode](code-mode.md): `seigo codemode serve` |
 | Temporal, Restate or another durable workflow engine | [Workflow engines](workflow-engines.md): Python, TypeScript and Go helpers |
 | A fuzzer, property tests, a static analyzer, an agent that tests | [Test evidence](test-evidence.md): `seigo evidence`, `evidence:` in a shadow app |
