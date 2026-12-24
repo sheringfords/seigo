@@ -16,6 +16,10 @@ const (
 	filesExposed  = "exposed"  // the command can open what the worker's user can
 )
 
+// landlockSocketsABI is the first version of Landlock that also controls
+// connecting to a Unix socket by its path.
+const landlockSocketsABI = 9
+
 // sandboxFiles is what a confined command can open besides systemFiles and
 // systemDevices: write with everything beneath it, and read only to read and
 // execute.

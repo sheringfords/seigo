@@ -86,6 +86,28 @@ func TestUnshareLoopbackArgv(t *testing.T) {
 }
 
 // The helper runs nothing unless it is where it should be.
+// The profile must not claim more than this kernel's Landlock does.
+func TestIsolationSaysWhatTheKernelDoes(t *testing.T) {
+	for _, c := range []struct {
+		abi            int
+		files, sockets bool // exposed
+		says           string
+	}{{0, true, true, "no Landlock"}, {1, false, true, "partly confined"}, {8, false, true, "Landlock ABI 8 hides this user's files, but not Unix sockets"},
+		{9, false, false, "without a way out"}, {10, false, false, "without a way out"}} {
+		p := &SandboxProfile{runtime: SandboxUnshare, landlock: c.abi, confined: c.abi > 0}
+		if p.FilesExposed() != c.files || p.SocketsExposed() != c.sockets {
+			t.Errorf("ABI %d: files exposed %v, sockets exposed %v", c.abi, p.FilesExposed(), p.SocketsExposed())
+		}
+		said := p.Isolation()
+		if !strings.Contains(said, c.says) || strings.Contains(said, "way out (") == c.sockets || c.sockets != strings.Contains(said, "can connect to Unix sockets") {
+			t.Errorf("ABI %d: %s", c.abi, said)
+		}
+	}
+	if p := (&SandboxProfile{runtime: SandboxDocker}); p.FilesExposed() || p.SocketsExposed() {
+		t.Error("a container sees neither")
+	}
+}
+
 func TestInitSandboxFailsClosed(t *testing.T) {
 	marker := filepath.Join(t.TempDir(), "ran")
 	for _, args := range [][]string{nil, {"none"}, {"none", "--"}, {"host", "--", "touch", marker}, {"none", "touch", marker}, {"none", "--", "touch", marker},
@@ -415,6 +437,16 @@ func TestSandboxProfileLive(t *testing.T) {
 		if raw, err := os.ReadFile(key); err != nil || string(raw) != "secret" {
 			t.Errorf("the key is now %q: %v", raw, err)
 		}
+		// What the profile says about Unix sockets is what this kernel does.
+		sock := filepath.Join(secrets, "s")
+		l, err := net.Listen("unix", sock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer l.Close()
+		reached := map[bool]int{true: 0, false: 7}[p.SocketsExposed()]
+		want("a Unix socket, as reported", "python3 -c 'import socket; socket.socket(socket.AF_UNIX).connect(\""+sock+"\")' 2>/dev/null || exit 7", reached)
+		t.Log(p.Isolation())
 		// Where the operator's choice of directories exposes the key, serve
 		// must not start.
 		open := *p

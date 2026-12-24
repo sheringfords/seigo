@@ -43,6 +43,8 @@ type SandboxProfile struct {
 	// of the system and in readable.
 	confined bool
 	readable []string
+	// landlock is the version of Landlock (ABI) that this kernel has, or 0.
+	landlock int
 	// helper is the program and arguments that end in InitSandbox.
 	helper []string
 
@@ -62,7 +64,8 @@ func (p *SandboxProfile) UseNamespaceHelper(network string, helper ...string) er
 	case len(helper) == 0:
 		return errors.New("the unshare profile needs its helper program")
 	}
-	p.loopback, p.helper, p.confined = network == NetworkLoopback, helper, landlockABI() > 0
+	p.loopback, p.helper, p.landlock = network == NetworkLoopback, helper, landlockABI()
+	p.confined = p.landlock > 0
 	return nil
 }
 
@@ -109,6 +112,34 @@ func (p *SandboxProfile) AllowRead(dirs ...string) error {
 // FilesExposed reports that candidates can read what the worker's user can,
 // its key included. The unshare profile prevents that only with Landlock.
 func (p *SandboxProfile) FilesExposed() bool { return p.runtime == SandboxUnshare && !p.confined }
+
+// SocketsExposed reports that candidates can connect to the Unix sockets that
+// the worker's user can open. A socket has a path and is outside the network
+// namespace, so what listens there (the user's service manager, Docker, an SSH
+// agent) can act for the candidate outside the sandbox.
+func (p *SandboxProfile) SocketsExposed() bool {
+	return p.runtime == SandboxUnshare && (!p.confined || p.landlock < landlockSocketsABI)
+}
+
+// Isolation says in one line what the profile keeps from candidates on this
+// machine, and what it does not.
+func (p *SandboxProfile) Isolation() string {
+	if p.runtime != SandboxUnshare {
+		return "own network without a way out, hides this machine's files"
+	}
+	network := NetworkNone
+	if p.loopback {
+		network = NetworkLoopback
+	}
+	const sockets = "candidates can connect to Unix sockets that this user can open, which can be a way out"
+	switch {
+	case p.FilesExposed():
+		return "own network (" + network + "), but no Landlock: candidates can read what this user can (serve needs --allow-files-exposed), and " + sockets
+	case p.SocketsExposed():
+		return fmt.Sprintf("partly confined: own network (%s), and Landlock ABI %d hides this user's files, but not Unix sockets (that needs ABI %d): %s", network, p.landlock, landlockSocketsABI, sockets)
+	}
+	return fmt.Sprintf("own network without a way out (%s), and Landlock ABI %d hides this user's files and Unix sockets", network, p.landlock)
+}
 
 // argv is the command that runs command in the directory work. A container is
 // called name and sees work, the directories in mounts and the variables whose
