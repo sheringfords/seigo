@@ -61,10 +61,12 @@
   that you trust, also when the signing key changed during the run.
 - **Landlock in the `unshare` profile.** Candidates can open only the job's files
   and the system's programs, and not the verifier's key. `--sandbox-read <dir>`
-  adds a directory with tools.
+  adds a directory with tools. **Below Landlock ABI 9, which is most kernels, Unix
+  sockets stay open**, and one that the worker's user can open can be a way out;
+  `seigo verifier check-sandbox` says which ABI there is.
 - **[Operations](docs/operations.md):** backup and restore, and changing the
   signing key. Both are run as tests.
-- 121 mutants cover the above (342 overlay mutants in total). See evidence §2.12
+- 129 mutants cover the above (350 overlay mutants in total). See evidence §2.12
   to §2.16 for tests and gaps.
 
 ### Changed
@@ -74,13 +76,13 @@
   and `global_operators` too. Others get `403 tenant_unbound`; before, they
   were in `default`. `seigo serve` names them when it starts. A server without
   `principal_tenants` works as before.
-- **Events have a new schema (`"2"`)**, whose digest starts with a domain, like
-  every other signature of Seigo. Old events still verify. Verifiers and SDKs of
+- **Events have a new schema (`"2"`)**, whose digest starts with a domain, so
+  that its signature fits nothing else. Old events still verify. Verifiers and SDKs of
   earlier versions refuse the new ones, so update them together with the server.
 - **`max_open_uncertain` counts calls in flight as well**, and holds for calls
   that arrive together. With a limit of 1, calls run one at a time. A call that
-  finds no room gets `503 circuit_breaker_open` with `Retry-After` and may be sent
-  again under its key. An approved run is not limited.
+  finds no room gets `503 circuit_breaker_open` with `Retry-After`, costs its lease
+  no call, and may be sent again under its key. An approved run is not limited.
 - **A workflow step fails only when the policy denied it** or its effect failed.
   After any other refusal, such as an expired token or a revoked lease, it waits,
   because an earlier attempt may have had the effect. Alert on the code: waiting
@@ -142,7 +144,11 @@
   of others out of the list.
 - SQLite reads no longer wait for the writer.
 - A run from before v0.8 under another principal's key no longer blocks a caller
-  that happens to send the same call.
+  that happens to send the same call. One from a server without authentication
+  still does, because it may be the caller's.
+- Retries and approved runs are checked against the resource that the call was
+  admitted with. They used the action name, so a lease with a `resource_prefix`
+  refused them, and a `pivot` effect took another fence.
 - `/v1/events` keeps no list of the runs it has seen, and reads on without a
   pause while it is behind.
 - `seigo receipt verify <file> --trusted-key <pem>` works with the flags after
