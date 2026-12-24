@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -27,13 +28,13 @@ type site struct {
 	world  *standIn
 	url    string
 	server *exec.Cmd
-	lose   bool // the target's next answer is lost
+	lose   atomic.Bool // the target's next answer is lost
 }
 
 func newSite(t *testing.T) *site {
 	s := &site{t: t, bin: buildSeigo(t), dir: t.TempDir(), world: &standIn{}}
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if s.lose {
+		if s.lose.Load() {
 			s.world.ServeHTTP(httptest.NewRecorder(), r)
 			panic(http.ErrAbortHandler)
 		}
@@ -144,9 +145,9 @@ func TestBackupAndRestore(t *testing.T) {
 	s.start()
 	done, _ := s.pay("k-done", 1)
 	held, _ := s.pay("k-held", 500)
-	s.lose = true
+	s.lose.Store(true)
 	lost, state := s.pay("k-lost", 2)
-	s.lose = false
+	s.lose.Store(false)
 	if state != "UNCERTAIN" || s.world.count() != 2 {
 		t.Fatalf("%s, %d calls", state, s.world.count())
 	}
