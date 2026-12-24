@@ -150,8 +150,8 @@ func (b *recordingBackend) TransitionRunState(ctx context.Context, runID, from, 
 	return ok, err
 }
 
-func (b *recordingBackend) ClaimDispatchLease(ctx context.Context, runID, from, owner, exp, at string) (int64, bool, error) {
-	g, ok, err := b.Backend.ClaimDispatchLease(ctx, runID, from, owner, exp, at)
+func (b *recordingBackend) ClaimDispatchLease(ctx context.Context, runID, from, owner, exp, at string, limits ...store.CircuitLimit) (int64, bool, error) {
+	g, ok, err := b.Backend.ClaimDispatchLease(ctx, runID, from, owner, exp, at, limits...)
 	b.observe(ctx, runID, "ClaimDispatchLease", err)
 	return g, ok, err
 }
