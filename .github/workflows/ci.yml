@@ -57,4 +57,5 @@ jobs:
           python3 examples/stress.py
           python3 examples/swarm_mcp_test.py
           python3 examples/sdk_e2e_test.py
+          python3 examples/shadow-prod/demo.py
           sh -n scripts/install.sh

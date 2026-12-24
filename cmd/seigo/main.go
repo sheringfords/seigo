@@ -105,6 +105,10 @@ func runCLI(args []string) int {
 		return cmdReceipt(args[1:])
 	case "policy":
 		return cmdPolicy(args[1:])
+	case "shadow":
+		return cmdShadow(args[1:])
+	case "verifier":
+		return cmdVerifier(args[1:])
 	default:
 		fmt.Fprintf(os.Stderr, "unknown command: %s\n\n", args[0])
 		printUsage()
@@ -179,10 +183,14 @@ Commands:
   seigo mcp [--state <dir>]
   seigo proxy [--scope <name>] [--state <dir>] [--read-only-tools t1,t2] [--mutating-tools t3,t4] [--trust-tool-annotations] [--passthrough-methods m1,m2] [--timeout 60s] [--webhook <url>] -- <downstream-mcp-cmd> [args...]
   seigo watch [--interval 500ms] [--json] [--from-start] [--state <dir>]
+  seigo watch --osc7501 [--server http://127.0.0.1:7700]   (show runs as terminal status; token in SEIGO_TOKEN)
+  seigo shadow <create|changes|verify|promote|status|discard|check-receipt>   (rehearse a change on copies of production, then promote it)
+  seigo verifier <keygen|serve|enroll|revoke>   (run shadow verification on another host)
   seigo serve [--listen 127.0.0.1:7700] [--state <dir>] [--dsn postgres://...] [--webhook <url>]
   seigo tx <begin|step|commit-step|compensate|status|list> [args...]
   seigo quarantine <agent-or-run-id> [--reason "..."] [--state <dir>]
   seigo doctor [--state <dir>]
+  seigo doctor --remote [--server http://127.0.0.1:7700]   (check a running server for unattended agents; token in SEIGO_TOKEN)
   seigo wrap <claude|codex|cursor|generic> [--scope <name>] [--state <dir>] -- <mcp-cmd> [args...]
   seigo serve [--listen 127.0.0.1:7700] [--dsn postgres://...] [--agent-token <tok>] [--agent-tokens name:tok,...] [--operator-token <tok>] [--allow-insecure-no-auth]
   seigo tx <begin|step|commit-step|commit|compensate|status|list> <tx-id> [flags]
@@ -705,10 +713,15 @@ func cmdWatch(args []string) int {
 	intervalStr := fs.String("interval", "500ms", "polling interval for new events")
 	asJSON := fs.Bool("json", false, "emit newline-delimited JSON events")
 	fromStart := fs.Bool("from-start", false, "replay existing events from the beginning before tailing")
+	osc := fs.Bool("osc7501", false, "read a server's event stream and write OSC 7501 terminal status sequences (advisory, read-only)")
+	base := fs.String("server", defaultServer(), "Seigo server URL for --osc7501 (or set SEIGO_SERVER)")
 	stateFlag := fs.String("state", "", "shared state directory")
 	dsnFlag := fs.String("dsn", "", "PostgreSQL DSN (or set SEIGO_DSN)")
 	if err := fs.Parse(args); err != nil {
 		return 2
+	}
+	if *osc {
+		return watchOSC(*base)
 	}
 	interval, err := time.ParseDuration(strings.TrimSpace(*intervalStr))
 	if err != nil || interval <= 0 {
@@ -789,8 +802,13 @@ func cmdWatch(args []string) int {
 func cmdDoctor(args []string) int {
 	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
 	stateFlag := fs.String("state", "", "shared state directory")
+	remote := fs.Bool("remote", false, "check that a running server fits the unattended remote worker profile")
+	base := fs.String("server", defaultServer(), "Seigo server URL for --remote (or set SEIGO_SERVER)")
 	if err := fs.Parse(args); err != nil {
 		return 2
+	}
+	if *remote {
+		return doctorRemote(*base, os.Stdout)
 	}
 
 	wd := workDir()
@@ -1004,6 +1022,7 @@ func cmdServe(args []string) int {
 	operatorTokens := fs.String("operator-tokens", "", "named operator tokens as principal:token,principal2:token2")
 	allowInsecure := fs.Bool("allow-insecure-no-auth", false, "allow binding non-loopback address without auth tokens")
 	allowShell := fs.Bool("allow-shell-actions", false, "let HTTP approve/probe routes execute configured shell actions on this host (NOT sandboxed; no credential isolation)")
+	allowShadowVerify := fs.Bool("allow-local-shadow-verify", false, "let authenticated operators run a shadow session's verify command on this host (runs agent-written code, NOT sandboxed)")
 	tlsCert := fs.String("tls-cert", "", "server certificate PEM (requires --tls-key and --mtls-client-ca)")
 	tlsKey := fs.String("tls-key", "", "server private key PEM")
 	clientCA := fs.String("mtls-client-ca", "", "trusted client CA PEM; enables required mTLS")
@@ -1202,6 +1221,8 @@ func cmdServe(args []string) int {
 		Version:       version,
 		// Shell actions are unsandboxed; server.New prints a loud warning when on.
 		AllowShellActions: *allowShell,
+
+		AllowLocalShadowVerify: *allowShadowVerify,
 	})
 
 	leader, err := store.NewLeader(be, "serve-maintenance", 30*time.Second)
@@ -1241,11 +1262,21 @@ func cmdServe(args []string) int {
 		MaxHeaderBytes:    1 << 20,
 	}
 
+	stopped := make(chan struct{})
 	go func() {
+		defer close(stopped)
 		<-ctx.Done()
 		shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
 		_ = httpSrv.Shutdown(shutCtx)
+	}()
+	// Before the store closes: the last answers may still wait to be recorded.
+	defer func() {
+		stop()
+		<-stopped
+		drainCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		srv.Drain(drainCtx)
 	}()
 
 	scheme := "http"

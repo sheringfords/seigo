@@ -76,6 +76,9 @@ type ASTAnalysis struct {
 	Symbols             map[string]SymbolInfo // symbol name -> info
 	Imports             []string
 	DynamicDependencies []string // conservative warnings (reflect, unsafe, init, linkname, blank imports)
+
+	residual string   // file-level content outside every symbol
+	varOrder []string // names of package variables in source order
 }
 
 // SymbolDiff describes the hierarchical scopes touched between beforeSrc and afterSrc.
@@ -98,6 +101,9 @@ func ExtractGoSymbols(repo, pkgPath, fileName string, src []byte) (*ASTAnalysis,
 		Package: file.Name.Name,
 		Symbols: make(map[string]SymbolInfo),
 	}
+	var residual []string      // everything no symbol accounts for
+	var covered [][2]token.Pos // source ranges that a symbol's hash covers
+	leave := func(kind, text string) { residual = append(residual, kind+"\x00"+text) }
 
 	// Flag //go:linkname directives conservatively.
 	for _, cg := range file.Comments {
@@ -111,6 +117,11 @@ func ExtractGoSymbols(repo, pkgPath, fileName string, src []byte) (*ASTAnalysis,
 	for _, imp := range file.Imports {
 		impPath := strings.Trim(imp.Path.Value, `"`)
 		analysis.Imports = append(analysis.Imports, impPath)
+		if imp.Name != nil {
+			leave("import", imp.Name.Name+" "+impPath)
+		} else {
+			leave("import", impPath)
+		}
 		if imp.Name != nil && imp.Name.Name == "_" {
 			analysis.DynamicDependencies = append(analysis.DynamicDependencies, "blank_import:"+impPath)
 		}
@@ -121,11 +132,40 @@ func ExtractGoSymbols(repo, pkgPath, fileName string, src []byte) (*ASTAnalysis,
 	sort.Strings(analysis.Imports)
 
 	prefix := fmt.Sprintf("repo:%s/pkg:%s/file:%s/sym:", repo, pkgPath, fileName)
-	hashNode := func(n ast.Node) string {
+	text := func(n ast.Node) string {
 		var buf bytes.Buffer
 		_ = printer.Fprint(&buf, fset, n)
-		sum := sha256.Sum256(buf.Bytes())
-		return hex.EncodeToString(sum[:])
+		return buf.String()
+	}
+	// hashNode covers a declaration and every comment from start to end. The
+	// printer drops comments inside a node.
+	hashNode := func(n ast.Node, extra string, start, end token.Pos) string {
+		covered = append(covered, [2]token.Pos{start, end})
+		h := sha256.New()
+		fmt.Fprintf(h, "%s\x00%s", extra, text(n))
+		for _, cg := range file.Comments {
+			if cg.Pos() >= start && cg.End() <= end {
+				for _, c := range cg.List {
+					fmt.Fprintf(h, "\x00%s", c.Text)
+				}
+			}
+		}
+		return hex.EncodeToString(h.Sum(nil))
+	}
+	span := func(n ast.Node, doc, comment *ast.CommentGroup) (token.Pos, token.Pos) {
+		start, end := n.Pos(), n.End()
+		if doc != nil {
+			start = min(start, doc.Pos())
+		}
+		if comment != nil {
+			end = max(end, comment.End())
+		}
+		for _, cg := range file.Comments { // a comment after it on the same line
+			if cg.Pos() >= end && fset.PositionFor(cg.Pos(), false).Line == fset.PositionFor(end, false).Line {
+				end = cg.End()
+			}
+		}
+		return start, end
 	}
 
 	for _, decl := range file.Decls {
@@ -138,20 +178,45 @@ func ExtractGoSymbols(repo, pkgPath, fileName string, src []byte) (*ASTAnalysis,
 					symName = recv + "." + symName
 				}
 			}
-			if symName == "init" {
-				analysis.DynamicDependencies = append(analysis.DynamicDependencies, "package_init:"+fileName)
+			if symName == "init" || symName == "_" {
+				if symName == "init" {
+					analysis.DynamicDependencies = append(analysis.DynamicDependencies, "package_init:"+fileName)
+				}
+				leave("func", text(d))
 				continue
 			}
 			sc, err := Parse(prefix + symName)
 			if err != nil {
 				return nil, err
 			}
+			start, end := span(d, d.Doc, nil)
 			analysis.Symbols[symName] = SymbolInfo{
 				Name:        symName,
 				Scope:       sc,
-				ContentHash: hashNode(d),
+				ContentHash: hashNode(d, "", start, end),
 			}
 		case *ast.GenDecl:
+			// The keyword and a comment on the whole declaration (such as
+			// go:embed) belong to each of its symbols.
+			context := d.Tok.String()
+			if d.Doc != nil {
+				for _, c := range d.Doc.List {
+					context += "\x00" + c.Text
+				}
+				covered = append(covered, [2]token.Pos{d.Doc.Pos(), d.Doc.End()})
+			}
+			if d.Tok == token.CONST && d.Lparen.IsValid() {
+				// Values can depend on the position in the group (iota, repeated
+				// expressions), so a group with either is one unit.
+				group := text(d)
+				implicit := strings.Contains(group, "iota")
+				for _, spec := range d.Specs {
+					implicit = implicit || len(spec.(*ast.ValueSpec).Values) == 0
+				}
+				if implicit {
+					leave("const", group)
+				}
+			}
 			for _, spec := range d.Specs {
 				switch sp := spec.(type) {
 				case *ast.TypeSpec:
@@ -160,16 +225,22 @@ func ExtractGoSymbols(repo, pkgPath, fileName string, src []byte) (*ASTAnalysis,
 					if err != nil {
 						return nil, err
 					}
+					start, end := span(sp, sp.Doc, sp.Comment)
 					analysis.Symbols[symName] = SymbolInfo{
 						Name:        symName,
 						Scope:       sc,
-						ContentHash: hashNode(sp),
+						ContentHash: hashNode(sp, context, start, end),
 					}
 				case *ast.ValueSpec:
-					h := hashNode(sp)
+					start, end := span(sp, sp.Doc, sp.Comment)
+					h := hashNode(sp, context, start, end)
 					for _, ident := range sp.Names {
-						if ident.Name == "_" {
+						if ident.Name == "_" { // for example var _ = register()
+							leave(d.Tok.String(), text(sp))
 							continue
+						}
+						if d.Tok == token.VAR {
+							analysis.varOrder = append(analysis.varOrder, ident.Name)
 						}
 						sc, err := Parse(prefix + ident.Name)
 						if err != nil {
@@ -185,6 +256,14 @@ func ExtractGoSymbols(repo, pkgPath, fileName string, src []byte) (*ASTAnalysis,
 			}
 		}
 	}
+	for _, cg := range file.Comments { // build tags, directives, cgo preambles
+		if !slices.ContainsFunc(covered, func(r [2]token.Pos) bool { return cg.Pos() >= r[0] && cg.End() <= r[1] }) {
+			for _, c := range cg.List {
+				leave("comment", c.Text)
+			}
+		}
+	}
+	analysis.residual = strings.Join(residual, "\x00\x00")
 	sort.Strings(analysis.DynamicDependencies)
 	analysis.DynamicDependencies = slices.Compact(analysis.DynamicDependencies)
 	return analysis, nil
@@ -206,9 +285,12 @@ func receiverTypeName(expr ast.Expr) string {
 }
 
 // DiffGoSymbols compares beforeSrc and afterSrc using AST symbol hashes and
-// returns the exact modified hierarchical scopes. Any package-level change
-// (package rename, import change, init() change, or parse failure) widens
-// conservatively to repo:<repo>/pkg:<pkgPath>.
+// returns the exact modified hierarchical scopes. A package rename, a change of
+// imported packages or a parse failure widens to repo:<repo>/pkg:<pkgPath>. Any
+// other change that no tracked symbol accounts for adds the file's scope, also
+// when tracked symbols changed too: init, blank declarations, import names,
+// build tags and other free comments, const groups with implicit values, the
+// order of variables, and creating or deleting the file.
 func DiffGoSymbols(repo, pkgPath, fileName string, beforeSrc, afterSrc []byte) (*SymbolDiff, error) {
 	pkgScope, err := Parse(fmt.Sprintf("repo:%s/pkg:%s", repo, pkgPath))
 	if err != nil {
@@ -280,9 +362,7 @@ func DiffGoSymbols(repo, pkgPath, fileName string, beforeSrc, afterSrc []byte) (
 		}
 	}
 
-	// If file bytes changed outside tracked top-level symbols (e.g., init() body),
-	// conservatively widen to file scope.
-	if len(seen) == 0 {
+	if len(seen) == 0 || before == nil || after == nil || before.residual != after.residual || !sameVarOrder(before, after) {
 		fileScope, fErr := Parse(fmt.Sprintf("repo:%s/pkg:%s/file:%s", repo, pkgPath, fileName))
 		if fErr == nil {
 			seen[fileScope.String()] = fileScope
@@ -300,6 +380,20 @@ func DiffGoSymbols(repo, pkgPath, fileName string, beforeSrc, afterSrc []byte) (
 		diff.ModifiedScopes = append(diff.ModifiedScopes, seen[k])
 	}
 	return diff, nil
+}
+
+// sameVarOrder reports whether the variables in both versions keep their
+// relative order, which decides the order of their initialization.
+func sameVarOrder(a, b *ASTAnalysis) bool {
+	common := func(x, y *ASTAnalysis) (out []string) {
+		for _, n := range x.varOrder {
+			if slices.Contains(y.varOrder, n) {
+				out = append(out, n)
+			}
+		}
+		return out
+	}
+	return slices.Equal(common(a, b), common(b, a))
 }
 
 // CheckDeclaredScopes verifies that every touched scope is covered by (equal to

@@ -80,6 +80,17 @@ func (c *Config) BrokerSecretEnvNames() []string {
 	for _, a := range c.Actions {
 		addRC(a.Reconcile)
 	}
+	if c.Shadow != nil {
+		for _, app := range c.Shadow.Apps {
+			if db := app.Database; db != nil {
+				for _, name := range []string{db.DSNEnv, db.PromotionDSNEnv} {
+					if name != "" {
+						out = append(out, name)
+					}
+				}
+			}
+		}
+	}
 	slices.Sort(out)
 	return slices.Compact(out)
 }

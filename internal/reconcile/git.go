@@ -18,6 +18,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/protocol"
 )
 
@@ -79,6 +80,13 @@ type GitDriver struct {
 	SigningKey           ed25519.PrivateKey
 	AuthorityIncarnation uint64
 	Timeout              time.Duration
+	// Env adds KEY=VALUE pairs to the command's otherwise minimal environment.
+	Env []string
+	// Output receives the command's combined output (default: discarded).
+	Output io.Writer
+	// Run, when set, runs Command somewhere else, on the files in dir, and
+	// returns its exit code. An error means there is no usable result.
+	Run func(ctx context.Context, dir string) (int, error)
 }
 
 func (*GitDriver) Name() string { return "git" }
@@ -129,25 +137,9 @@ func (d *GitDriver) Check(ctx context.Context) (*BuildTestWitness, error) {
 	if err != nil {
 		return nil, err
 	}
-	tree, mergeErr := gitRun(ctx, d.Repository, nil, "merge-tree", "--write-tree", base, branch)
-	if mergeErr != nil {
-		var exit *exec.ExitError
-		if errors.As(mergeErr, &exit) && exit.ExitCode() == 1 {
-			return nil, ErrMergeConflict
-		}
-		// Older Git lacks --write-tree. Use an isolated clone and a real merge;
-		// read-tree alone is not a correct content-merge fallback.
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		tree, err = d.fallbackMerge(ctx, base, branch)
-		if err != nil {
-			return nil, err
-		}
-	}
-	tree = strings.Split(tree, "\n")[0]
-	if !gitOID.MatchString(tree) {
-		return nil, errors.New("pivot: invalid merged tree")
+	tree, err := MergeTree(ctx, d.Repository, base, branch)
+	if err != nil {
+		return nil, err
 	}
 	command := d.Command
 	if command == nil {
@@ -180,38 +172,16 @@ func (d *GitDriver) Check(ctx context.Context) (*BuildTestWitness, error) {
 		if err = os.Mkdir(work, 0o700); err != nil {
 			return nil, err
 		}
-		index := filepath.Join(dir, "index")
-		env := []string{"GIT_INDEX_FILE=" + index, "GIT_WORK_TREE=" + work}
-		if _, err = gitRun(ctx, d.Repository, env, "read-tree", tree); err != nil {
-			return nil, errors.New("pivot: cannot read merged tree")
+		if err = MaterializeTree(ctx, d.Repository, tree, work, filepath.Join(dir, "index")); err != nil {
+			return nil, err
 		}
-		// checkout-index materializes the tree via a private index and worktree.
-		if _, err = gitRun(ctx, d.Repository, env, "checkout-index", "--all", "--force"); err != nil {
-			return nil, errors.New("pivot: cannot materialize merged tree")
-		}
-		cmd := exec.CommandContext(ctx, command[0], command[1:]...)
-		cmd.Dir = work
-		cmd.Env = gitEnv()
-		cmd.Stdout = io.Discard
-		cmd.Stderr = io.Discard
-		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-		cmd.Cancel = func() error {
-			if cmd.Process == nil {
-				return nil
-			}
-			return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-		}
-		cmd.WaitDelay = time.Second
-		err = cmd.Run()
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
+		if d.Run != nil {
+			w.ExitCode, err = d.Run(ctx, work)
+		} else {
+			w.ExitCode, err = RunVerification(ctx, command, work, d.Env, d.Output)
 		}
 		if err != nil {
-			var exit *exec.ExitError
-			if !errors.As(err, &exit) || exit.ExitCode() < 0 {
-				return nil, errors.New("pivot: verification could not complete")
-			}
-			w.ExitCode = exit.ExitCode()
+			return nil, err
 		}
 		w.VerificationRan = true
 	}
@@ -231,6 +201,141 @@ func (d *GitDriver) Check(ctx context.Context) (*BuildTestWitness, error) {
 	w.Signature = base64.StdEncoding.EncodeToString(ed25519.Sign(d.SigningKey, digest))
 	return w, nil
 }
+
+// MaterializeTree writes the files of a tree into the empty directory work,
+// using a private index file.
+func MaterializeTree(ctx context.Context, repo, tree, work, index string) error {
+	env := []string{"GIT_INDEX_FILE=" + index, "GIT_WORK_TREE=" + work}
+	if _, err := gitRun(ctx, repo, env, "read-tree", tree); err != nil {
+		return errors.New("pivot: cannot read merged tree")
+	}
+	if _, err := gitRun(ctx, repo, env, "checkout-index", "--all", "--force"); err != nil {
+		return errors.New("pivot: cannot materialize merged tree")
+	}
+	return nil
+}
+
+// MergeTree merges branch into base without touching any checkout or ref and
+// returns the merged tree's object ID. Both must be full commit IDs.
+func MergeTree(ctx context.Context, repo, base, branch string) (string, error) {
+	tree, mergeErr := gitRun(ctx, repo, nil, "merge-tree", "--write-tree", base, branch)
+	if mergeErr != nil {
+		var exit *exec.ExitError
+		if errors.As(mergeErr, &exit) && exit.ExitCode() == 1 {
+			return "", ErrMergeConflict
+		}
+		// Older Git lacks --write-tree. Use an isolated clone and a real merge;
+		// read-tree alone is not a correct content-merge fallback.
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		var err error
+		if tree, err = (&GitDriver{Repository: repo}).fallbackMerge(ctx, base, branch); err != nil {
+			return "", err
+		}
+	}
+	tree = strings.Split(tree, "\n")[0]
+	if !gitOID.MatchString(tree) {
+		return "", errors.New("pivot: invalid merged tree")
+	}
+	return tree, nil
+}
+
+// Served is a command that Serve started.
+type Served struct {
+	Group  int             // process group
+	Exited <-chan struct{} // closed when the command ends
+	// Stop kills the group and waits. An error means that some of it lives on.
+	Stop func() error
+}
+
+// ErrLeftRunning reports processes that survived the command that started them.
+var ErrLeftRunning = errors.New("pivot: the command left processes that could not be ended")
+
+// endGroup kills what is left of a command's process group, however the
+// command itself ended, and waits until it is gone. It cannot reach a process
+// that moved to a group or session of its own: only a container or a PID
+// namespace ends those.
+func endGroup(group int) error {
+	for deadline := time.Now().Add(2 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		if errors.Is(syscall.Kill(-group, syscall.SIGKILL), syscall.ESRCH) {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return ErrLeftRunning
+		}
+	}
+}
+
+// Serve starts an operator-chosen argv like RunVerification does, but returns
+// while it runs.
+func Serve(ctx context.Context, command []string, dir string, env []string, output io.Writer) (*Served, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	cmd := verificationCmd(ctx, command, dir, env, output)
+	if err := cmd.Start(); err != nil {
+		cancel()
+		return nil, errors.New("pivot: the serve command did not start")
+	}
+	done := make(chan struct{})
+	var left error
+	go func() {
+		_ = cmd.Wait()
+		left = endGroup(cmd.Process.Pid)
+		close(done)
+	}()
+	return &Served{Group: cmd.Process.Pid, Exited: done, Stop: func() error { cancel(); <-done; return left }}, nil
+}
+
+func verificationCmd(ctx context.Context, command []string, dir string, env []string, output io.Writer) *exec.Cmd {
+	if output == nil {
+		output = io.Discard
+	}
+	cmd := exec.CommandContext(ctx, command[0], command[1:]...)
+	cmd.Dir = dir
+	// Nothing of the server's own environment but PATH, and no broker secret
+	// even if a caller passes one.
+	cmd.Env = config.FilterEnv(gitEnv(env...))
+	cmd.Stdout = output
+	cmd.Stderr = output
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
+	cmd.WaitDelay = time.Second
+	return cmd
+}
+
+// RunVerification runs an operator-chosen argv in dir with a minimal
+// environment plus env, and returns its exit code. The whole process group is
+// killed when ctx ends and when the command does, whatever its exit code. An
+// error means the command gave no usable result. It is not a sandbox.
+func RunVerification(ctx context.Context, command []string, dir string, env []string, output io.Writer) (code int, err error) {
+	cmd := verificationCmd(ctx, command, dir, env, output)
+	defer func() {
+		if cmd.Process == nil { // it never started
+			return
+		}
+		if left := endGroup(cmd.Process.Pid); left != nil && err == nil {
+			code, err = 0, left
+		}
+	}()
+	err = cmd.Run()
+	if ctx.Err() != nil {
+		return 0, ctx.Err()
+	}
+	if err != nil {
+		var exit *exec.ExitError
+		if !errors.As(err, &exit) || exit.ExitCode() < 0 {
+			return 0, errors.New("pivot: verification could not complete")
+		}
+		return exit.ExitCode(), nil
+	}
+	return 0, nil
+}
+
 func (d *GitDriver) fallbackMerge(ctx context.Context, base, branch string) (string, error) {
 	dir, err := os.MkdirTemp("", "seigo-merge-*")
 	if err != nil {

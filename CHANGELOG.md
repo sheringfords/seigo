@@ -1,5 +1,91 @@
 # Changelog
 
+## Unreleased (v0.9)
+
+### Added
+
+- **Shadow Production.** An agent rehearses a change on copies of a Git
+  repository, a SQLite or PostgreSQL database and external APIs. Seigo verifies
+  the combined result and signs a witness; a named steward promotes exactly
+  that and gets a signed receipt. Each part is optional, so agents without a
+  repository are supported. New: `shadow:` in `seigo.yaml`, `/v1/shadow/*`,
+  `seigo shadow`, and a runnable example in `examples/shadow-prod/`. Limits are
+  listed in the README and in evidence §2.11.
+- `reconcile.Promote` is now reachable from the server, through shadow
+  promotions only. Steward authority comes from authentication and `stewards:`;
+  promotion requests accept no fields.
+- `exclusive: true` on a shadow API target refuses direct writes through
+  `/proxy`, `/mcp` (every HTTP method) and the stdio `seigo proxy`. MCP
+  discovery and tools declared `read_only` stay available.
+- `verify_command` runs an agent's code as the server's user, so it needs
+  `seigo serve --allow-local-shadow-verify` and an operator's token. Without
+  the flag the server answers `403 local_verify_disabled`.
+- `promotion_dsn_env` runs PostgreSQL promotions with a weaker login. A
+  shadow app's PostgreSQL URL must name exactly one host.
+- `seigo shadow check-receipt` checks that a receipt belongs to the session
+  around it and fails for a partial promotion unless `--allow-partial` is given.
+- **Replay of recorded traffic.** `replay:` on a shadow app records scrubbed
+  read-only HTTP and MCP calls that pass through Seigo, and replays them to the
+  candidate during verification. A changed status, a missing field or another
+  value blocks promotion. The witness carries `replay_digest`. New:
+  `/v1/shadow/traffic`, `/v1/shadow/sessions/{id}/replay`, `seigo shadow
+  replay|traffic`.
+- **Disengagements and rules.** A steward records why they stepped in and turns
+  the record into a rule: an SQL guard, an API guard or a replay fixture. Every
+  verification checks all active rules, and the witness carries `rules_digest`,
+  so a new rule also stops sessions that were already verified. New:
+  `/v1/shadow/disengagements`, `/v1/shadow/rules`, `seigo shadow
+  disengage|rule|rules|retire-rule`.
+- Migration v10 adds `shadow_traffic`, `shadow_disengagements` and
+  `shadow_rules` on SQLite and PostgreSQL.
+- **External verifier.** `verifier_url` and `verifier_worker_id` on a shadow app
+  send its commands and replays to `seigo verifier serve` on another machine,
+  which holds no key or credential of the server. It returns a signed
+  attestation bound to its enrollment, the session, the candidate and the
+  command. The server signs a witness only if all of that is current, and checks
+  the enrollment again at promotion. With a verifier, the server never runs the
+  candidate itself, and the author may start `verify`. A job's files are closed
+  to other users of the verifier. Workload IDs that begin with `verifier:` are
+  reserved. New: `seigo verifier
+  keygen|serve|enroll|revoke`.
+- **Remote profile.** `seigo doctor --remote` asks a running server
+  (`GET /v1/remote-profile`, operators only) whether it is set up for agents that
+  nobody watches. See `docs/remote-worker-profile.md`.
+- **Risk classifier hook.** `risk_classifier_url` (off by default, loopback only)
+  asks a local service about each call that the policy did not deny, in the
+  server, the stdio proxy and `seigo run`. It can only make a decision stricter.
+  No usable answer means approval, or a denial with
+  `risk_classifier_fail_mode: deny`.
+- `seigo watch --osc7501` reports the state of runs to the terminal (OSC 7501).
+- `examples/computer-use-mcp/`: a computer-use MCP server behind Seigo.
+- `BenchmarkDeterministicGate`, with results in the README.
+- 128 mutants cover the verification, promotion, steward, replay, rule,
+  verifier and classifier checks (221 overlay mutants in total).
+
+### Changed
+
+- A session without code whose app has a replay is verified against the commit
+  that `target_ref` names. The witness records it, and promotion answers
+  `409 base_moved` if the branch has moved.
+- `serve_command` gets `SEIGO_SHADOW_ADDR=127.0.0.1:0` and should write the
+  address it got to `SEIGO_SHADOW_ADDR_FILE`. Seigo no longer picks a port that
+  another process could take first. A program that does not write the file is
+  found with `lsof`; one that cannot use port 0 no longer works.
+- A verification command's process group is killed when the command ends, also
+  when it succeeds.
+- Traffic is recorded in the background, through a bounded queue, and the
+  server empties it on shutdown.
+- API rules compare paths without regard to ASCII case, percent-encoding and
+  `;matrix` parameters, and read predicates from the query as well as the body.
+- HTTP-MCP `tools/call` without a tool name is refused with 400.
+- `reconcile.Promote` compares declared scopes with the change that lands (base
+  to merged tree) instead of base to candidate branch. A candidate that is
+  behind its base is no longer blamed for the base's newer commits.
+- A Go file's scope is reported when anything outside its tracked symbols
+  changed (`init`, build tags, the file mode, `iota` groups, initialization order, a new or
+  deleted file), even if a symbol changed too. Declared scopes that name only
+  symbols may now be refused. A Git object that cannot be read is an error.
+
 ## Unreleased (v0.8)
 
 ### Behaviour changes (may require configuration)

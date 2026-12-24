@@ -754,6 +754,11 @@ func (p *Proxy) handleMutatingToolCall(
 	rawLine []byte,
 	roundTrip func(context.Context, json.RawMessage, []byte) ([]byte, error),
 ) rpcMessage {
+	if p.cfg != nil && p.cfg.Shadow.ExclusiveTarget(p.scope) {
+		return toolErrorResponse(reqID, map[string]any{
+			"error": "shadow_only: this target accepts writes only through a promoted shadow session",
+		})
+	}
 	opKey, err := identity.ForMCPTool(p.scope, params.Name, params.Arguments)
 	if err != nil {
 		return toolErrorResponse(reqID, map[string]any{
@@ -830,8 +835,8 @@ func (p *Proxy) handleMutatingToolCall(
 			return toolErrorResponse(reqID, map[string]any{"error": "circuit_breaker_open", "detail": polRes.Reason, "run_id": run.ID})
 		}
 	}
-	if localPol != nil || requireApproval {
-		polRes, err := policy.Evaluate(ctx, p.store, policyScope, localPol, argParams, requireApproval)
+	if localPol != nil || requireApproval || p.cfg != nil && p.cfg.RiskClassifierURL != "" {
+		polRes, err := p.evaluate(ctx, policyScope, params.Name, localPol, argParams, requireApproval)
 		if err != nil {
 			if _, uErr := p.store.TransitionRunState(ctx, run.ID, engine.StatePending, engine.StateFailed, err.Error(), nowUTC()); uErr != nil {
 				return toolErrorResponse(reqID, map[string]any{"error": fmt.Sprintf("persist policy failure: %v", uErr), "run_id": run.ID})
@@ -1031,8 +1036,8 @@ func (p *Proxy) handleExistingProxyRun(
 				return toolErrorResponse(reqID, map[string]any{"error": "circuit_breaker_open", "detail": polRes.Reason, "run_id": existing.ID})
 			}
 		}
-		if localPol != nil || requireApproval {
-			polRes, err := policy.Evaluate(ctx, p.store, policyScope, localPol, argParams, requireApproval)
+		if localPol != nil || requireApproval || p.cfg != nil && p.cfg.RiskClassifierURL != "" {
+			polRes, err := p.evaluate(ctx, policyScope, params.Name, localPol, argParams, requireApproval)
 			if err != nil {
 				return toolErrorResponse(reqID, map[string]any{"error": "policy_denied", "detail": polRes.Reason, "run_id": existing.ID})
 			}
@@ -1643,4 +1648,14 @@ func newRunID() string {
 
 func nowUTC() string {
 	return time.Now().UTC().Format("2006-01-02T15:04:05.000000Z")
+}
+
+// evaluate applies the tool's policy, and then the optional risk classifier,
+// which can only make the decision stricter.
+func (p *Proxy) evaluate(ctx context.Context, scope, tool string, pol *config.PolicyConfig, args map[string]any, requireApproval bool) (policy.Result, error) {
+	res, err := policy.Evaluate(ctx, p.store, scope, pol, args, requireApproval)
+	if err != nil {
+		return res, err
+	}
+	return guard.TightenRisk(ctx, p.cfg, guard.RiskRequest{Transport: "mcp", Target: p.scope, Operation: tool, Arguments: args}, res)
 }

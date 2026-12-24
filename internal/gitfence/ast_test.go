@@ -178,3 +178,55 @@ func TestCheckIntentFreshness(t *testing.T) {
 		t.Fatal("invalid scope must be rejected")
 	}
 }
+
+// Every pair changes the tracked function F and, beside it, something that no
+// symbol accounts for. The file's scope must be reported too.
+func TestMixedChangesWidenToTheFile(t *testing.T) {
+	const f1, f2 = "\nfunc F() int { return 1 }\n", "\nfunc F() int { return 2 }\n"
+	for name, c := range map[string][2]string{
+		"init":           {"func init() { a() }", "func init() { b() }"},
+		"blank var":      {"var _ = 1", "var _ = register()"},
+		"import name":    {`import x "fmt"`, `import y "fmt"`},
+		"build tag":      {"//go:build a\n", "//go:build b\n"},
+		"iota":           {"const (\n A = iota\n B\n)", "const (\n B = iota\n A\n)"},
+		"implicit const": {"const (\n A = 1\n B\n)", "const (\n A = 2\n B\n)"},
+		"var order":      {"var a = f()\nvar b = g()", "var b = g()\nvar a = f()"},
+		"free comment":   {"//go:linkname a b\n\nvar z = 1", "//go:linkname a c\n\nvar z = 1"},
+	} {
+		src := func(top, f string) []byte {
+			if name == "build tag" {
+				return []byte(top + "\npackage p\n" + f)
+			}
+			return []byte("package p\n\n" + top + "\n" + f)
+		}
+		d, err := DiffGoSymbols("app", "p", "p.go", src(c[0], f1), src(c[1], f2))
+		if err != nil {
+			t.Fatal(err)
+		}
+		wide := false
+		for _, s := range d.ModifiedScopes {
+			wide = wide || s.String() == "repo:app/pkg:p/file:p.go" || s.String() == "repo:app/pkg:p"
+		}
+		if !wide {
+			t.Errorf("%s: only %v", name, d.ModifiedScopes)
+		}
+	}
+	// A directive on a variable, and a comment inside another function, belong
+	// to those symbols.
+	d, err := DiffGoSymbols("app", "p", "p.go", []byte("package p\n\n//go:embed a\nvar e string\n\nfunc G() {\n\t// one\n}\n"+f1),
+		[]byte("package p\n\n//go:embed b\nvar e string\n\nfunc G() {\n\t// two\n}\n"+f2))
+	if err != nil || len(d.ModifiedScopes) != 3 {
+		t.Errorf("got %v, %v", d.ModifiedScopes, err)
+	}
+	// Two symbols and nothing else stay symbols.
+	d, _ = DiffGoSymbols("app", "p", "p.go", []byte("package p\n"+f1), []byte("package p\n"+f2+"\n// H is new.\nfunc H() {}\n"))
+	if len(d.ModifiedScopes) != 2 {
+		t.Errorf("got %v", d.ModifiedScopes)
+	}
+	// Creating or deleting a file is a change of the file.
+	for _, p := range [][2][]byte{{nil, []byte("package p\n" + f1)}, {[]byte("package p\n" + f1), nil}} {
+		if d, _ = DiffGoSymbols("app", "p", "p.go", p[0], p[1]); d.ModifiedScopes[0].String() != "repo:app/pkg:p/file:p.go" {
+			t.Errorf("got %v", d.ModifiedScopes)
+		}
+	}
+}

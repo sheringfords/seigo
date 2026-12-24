@@ -1,0 +1,52 @@
+# demo.py replaces @ROOT@, @STRIPE@ and @PYTHON@ and runs `seigo serve` with this file.
+version: 1
+
+targets:
+  stripe:
+    base_url: "@STRIPE@"
+    effect: idempotent # it returns the first answer when a key repeats...
+    dedupe_retention: 24h # ...for this long
+    secret_refs: # only the server can read the key
+      - { name: key, provider: env, ref: DEMO_STRIPE_KEY, header: Authorization, format: "Bearer {{secret}}" }
+    policy:
+      deny_if: ["amount > 5000"]
+
+  billing-api: # the billing app itself; reads through it are recorded
+    base_url: "@BILLING@"
+
+shadow:
+  apps:
+    # Code + database + API.
+    billing:
+      stewards: [release-manager]
+      repository: "@ROOT@/prod/repo"
+      target_ref: refs/heads/main
+      migrations_dir: migrations
+      verify_command: ["@PYTHON@", "-m", "unittest", "-v"]
+      replay:
+        capture: [billing-api]
+        serve_command: ["@PYTHON@", "server.py"]
+        ignore_json_paths: ["$.generated_at"]
+        sensitive_fields: [name]
+      database:
+        driver: sqlite
+        path: "@ROOT@/prod/billing.db"
+        invariants:
+          - name: no invoice without a customer
+            query: SELECT COUNT(*) FROM invoices WHERE customer_id NOT IN (SELECT id FROM customers)
+            equals: "0"
+      api:
+        - { target: stripe, allow: ["POST /v1/refunds"], max_calls: 1, exclusive: true }
+
+    # The same database and API for an agent that has no code repository.
+    support-credits:
+      stewards: [release-manager]
+      database:
+        driver: sqlite
+        path: "@ROOT@/prod/billing.db"
+        invariants:
+          - name: no negative invoice
+            query: SELECT COUNT(*) FROM invoices WHERE amount_cents < 0
+            equals: "0"
+      api:
+        - { target: stripe, allow: ["POST /v1/refunds"], max_calls: 1, exclusive: true }

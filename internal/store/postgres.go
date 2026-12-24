@@ -122,6 +122,7 @@ func OpenPostgres(ctx context.Context, dsn string) (*PostgresStore, error) {
 		{version: 7, stmts: []string{`ALTER TABLE memory_entries ADD COLUMN IF NOT EXISTS meta_json TEXT NOT NULL DEFAULT ''`}},
 		{version: 8, stmts: V8PostgresMigrationsSQL()},
 		{version: 9, stmts: V9PostgresMigrationsSQL()},
+		{version: 10, stmts: V10MigrationsSQL()},
 	}
 	for _, m := range pgMigrations {
 		for _, stmt := range m.stmts {

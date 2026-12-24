@@ -24,6 +24,7 @@ import (
 	"github.com/sheringfords/seigo/internal/notify"
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/protocol"
+	"github.com/sheringfords/seigo/internal/shadow"
 	"github.com/sheringfords/seigo/internal/speculate"
 	"github.com/sheringfords/seigo/internal/store"
 )
@@ -175,6 +176,12 @@ func (s *Server) handleDeviceBind(w http.ResponseWriter, r *http.Request) {
 	}
 	if strings.TrimSpace(req.WorkloadID) == "" || len(req.WorkloadID) > 256 || len(req.BootID) > 256 {
 		writeJSON(w, 400, map[string]any{"error": "invalid device identity"})
+		return
+	}
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(req.WorkloadID)), shadow.VerifierPrefix) {
+		// Verifiers are enrolled with seigo verifier enroll. Binding a device
+		// under such an ID would replace a verifier's key.
+		writeJSON(w, 400, map[string]any{"error": "workload IDs that begin with " + shadow.VerifierPrefix + " are reserved for verifiers"})
 		return
 	}
 	profile := strings.TrimSpace(req.Profile)
@@ -508,12 +515,12 @@ func (s *Server) applyWebhookCallback(w http.ResponseWriter, r *http.Request, ca
 		return
 	}
 	if callback.Decision == "deny" {
-		changed, err := s.store.TransitionRunState(r.Context(), run.ID, store.StateAwaitingApproval, store.StateFailed, "approval denied", s.nowUTC())
-		if err != nil || !changed {
+		denied, err := s.denyRun(r.Context(), run, callback.Approver, "Approval denied by authenticated bridge")
+		if !denied {
 			writeJSON(w, 409, map[string]any{"error": "approval transition conflict"})
 			return
 		}
-		if _, err = s.store.AppendEvent(r.Context(), s.identity, proof.Event{RunID: run.ID, ActionName: run.ActionName, IdempotencyKey: run.IdempotencyKey, EventType: proof.EventFailed, TimestampUTC: s.nowUTC(), Actor: callback.Approver, Summary: "Approval denied by authenticated bridge"}); err != nil {
+		if err != nil {
 			writeJSON(w, 500, map[string]any{"error": "denial persisted; audit append failed"})
 			return
 		}
@@ -521,6 +528,17 @@ func (s *Server) applyWebhookCallback(w http.ResponseWriter, r *http.Request, ca
 		return
 	}
 	s.approveRun(w, r, run.ID, approver, callback.Approver, "")
+}
+
+// denyRun refuses a run that waits for approval. denied is true once the
+// denial is stored, even if the audit event is not.
+func (s *Server) denyRun(ctx context.Context, run *store.RunRecord, actor, summary string) (denied bool, err error) {
+	changed, err := s.store.TransitionRunState(ctx, run.ID, store.StateAwaitingApproval, store.StateFailed, "approval denied", s.nowUTC())
+	if err != nil || !changed {
+		return false, errors.Join(errors.New("the run no longer waits for approval"), err)
+	}
+	_, err = s.store.AppendEvent(ctx, s.identity, proof.Event{RunID: run.ID, ActionName: run.ActionName, IdempotencyKey: run.IdempotencyKey, EventType: proof.EventFailed, TimestampUTC: s.nowUTC(), Actor: actor, Summary: summary})
+	return true, err
 }
 
 type gitFenceRequest struct {
