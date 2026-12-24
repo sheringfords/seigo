@@ -8,5 +8,5 @@ export type Call =
 export interface StepResult { outcome: Outcome; directive: Directive; code: string; runId: string | null; value: unknown }
 export declare function stepKey(step: Step): string;
 export declare function classify(status: number, state: string, body: unknown): { outcome: Outcome; code: string };
-export declare function directive(outcome: string): Directive;
+export declare function directive(outcome: string, code?: string): Directive;
 export declare function runStep(connection: Connection, step: Step, call: Call): Promise<StepResult>;

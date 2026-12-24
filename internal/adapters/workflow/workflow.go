@@ -63,7 +63,8 @@ const (
 	// RetryStep: run the step again under the engine's own backoff.
 	RetryStep Directive = "retry"
 	// WaitStep: run the step again later, without counting it as a failure. A
-	// person or a probe has to act first.
+	// person or a probe has to act first. If Code is one of the diverged codes,
+	// only a change of the workflow or of its record helps.
 	WaitStep Directive = "wait"
 	// FailStep: do not retry. The effect did not happen, so compensating the
 	// steps before it is correct.
@@ -78,9 +79,23 @@ type StepResult struct {
 	effect.Result
 }
 
-// Direct maps an outcome. An uncertain effect is never FailStep: an engine
-// would compensate or start over while the effect may have happened.
+// diverged are the refusals which say that Seigo has a run for this step or
+// intent already, and that it is not the one that was asked for: the step now
+// has other arguments, another caller has its key, the intent was carried out
+// under another key, or the stored request no longer fits its digest. The
+// effect of that run may have happened.
+var diverged = map[string]bool{
+	"idempotency_conflict": true, "idempotency_key_forbidden": true,
+	"business_intent_replanned": true, "stored_request_corrupt": true,
+}
+
+// Direct maps an outcome. An uncertain effect is never FailStep, and neither is
+// a refusal because of an earlier run: an engine would compensate or start over
+// while the effect may have happened.
 func Direct(r effect.Result) StepResult {
+	if r.Outcome == effect.Refused && diverged[r.Code] {
+		return StepResult{WaitStep, 5 * time.Minute, r}
+	}
 	switch r.Outcome {
 	case effect.Done:
 		return StepResult{Complete, 0, r}

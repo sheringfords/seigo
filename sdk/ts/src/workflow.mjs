@@ -6,6 +6,8 @@ import { createHash } from "node:crypto";
 const DIRECTIVES = { done: "complete", failed: "fail", refused: "fail", awaiting_approval: "wait", uncertain: "wait" };
 const SETTLED_CONFLICTS = new Set(["stale_epoch_replay", "epoch_abandoned", "business_intent_replanned",
   "stored_request_corrupt", "semantic_snapshot_drift", "idempotency_conflict"]);
+// Seigo has another run for this step or intent. Its effect may have happened.
+const DIVERGED = new Set(["idempotency_conflict", "idempotency_key_forbidden", "business_intent_replanned", "stored_request_corrupt"]);
 
 /** The idempotency key of a step. Never put an attempt number in a part. */
 export function stepKey({ engine, namespace, workflowId, stepId }) {
@@ -36,9 +38,11 @@ export function classify(status, state, body) {
   return { outcome: retry ? "retry" : "refused", code };
 }
 
-/** What the engine does next. An uncertain effect waits: it never fails the
- * step, because an engine that compensates would undo or repeat what happened. */
-export const directive = (outcome) => DIRECTIVES[outcome] ?? "retry";
+/** What the engine does next. An uncertain effect waits, and so does a refusal
+ * because of an earlier run: neither fails the step, because an engine that
+ * compensates would undo or repeat what happened. */
+export const directive = (outcome, code = "") =>
+  outcome === "refused" && DIVERGED.has(code) ? "wait" : DIRECTIVES[outcome] ?? "retry";
 
 /** Send one step's effect: an MCP tool ({target, tool, arguments}) or a request
  * ({target, method, path, body}). Call it again with the same step until the
@@ -67,5 +71,5 @@ export async function runStep({ url, token, headers = {}, timeoutMs = 300000 }, 
   let value = text;
   try { value = text.trim() ? JSON.parse(text) : null; } catch { /* not JSON */ }
   const r = classify(resp.status, resp.headers.get("X-Seigo-State") ?? "", value);
-  return { ...r, directive: directive(r.outcome), runId: resp.headers.get("X-Seigo-Run-Id"), value };
+  return { ...r, directive: directive(r.outcome, r.code), runId: resp.headers.get("X-Seigo-Run-Id"), value };
 }

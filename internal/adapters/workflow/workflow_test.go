@@ -167,6 +167,33 @@ func TestSagaRecordRefusesASecondRun(t *testing.T) {
 	}
 }
 
+// A redeployed workflow sends a finished step with other arguments. The effect
+// of the first ones happened, so the step must not fail: the engine would
+// compensate the steps before it and leave this effect behind.
+func TestChangedStepDoesNotFailLive(t *testing.T) {
+	seigo, world, _ := livetest.Start(t, map[string]config.TargetConfig{"tools": {}})
+	a := &workflow.Adapter{Client: livetest.Client(t, seigo, livetest.AgentToken)}
+	step := workflow.Step{Engine: "e", Namespace: "n", WorkflowID: "w", StepID: "pay"}
+	for _, c := range []struct{ first, changed effect.Call }{
+		{effect.Call{Target: "tools", Tool: "pay", Arguments: json.RawMessage(`{"amount":5}`)}, effect.Call{Target: "tools", Tool: "pay", Arguments: json.RawMessage(`{"amount":6}`)}},
+		{effect.Call{Target: "tools", Method: "POST", Path: "/pay", Body: json.RawMessage(`{"amount":5}`)}, effect.Call{Target: "tools", Method: "POST", Path: "/pay", Body: json.RawMessage(`{"amount":6}`)}},
+	} {
+		first, err := a.Run(t.Context(), step, c.first)
+		if err != nil || first.Directive != workflow.Complete {
+			t.Fatalf("%+v %v", first, err)
+		}
+		before := len(world.Effects())
+		r, err := a.Run(t.Context(), step, c.changed)
+		if err != nil || r.Directive != workflow.WaitStep || r.Outcome != effect.Refused || r.Code != "idempotency_conflict" || r.RunID != first.RunID {
+			t.Fatalf("%+v %v", r, err)
+		}
+		if len(world.Effects()) != before {
+			t.Fatal("the changed step was sent")
+		}
+		step.StepID += "-rest"
+	}
+}
+
 // An engine compensates on fail, so only a proven absence may map to it.
 func TestOnlyAbsentEffectsFailAStep(t *testing.T) {
 	for o, want := range map[effect.Outcome]workflow.Directive{
