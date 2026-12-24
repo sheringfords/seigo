@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -29,7 +30,8 @@ const verifierUsage = `usage:
 On the worker, which holds no key or credential of the Seigo server:
   seigo verifier keygen --key-file <file>
   seigo verifier serve --worker-id <id> --incarnation <n> --key-file <file> --authority-key <signing.pub>
-                       (--sandbox "<command prefix>" [--sandbox-group <gid>] | --allow-unsandboxed)
+                       (--sandbox-profile docker|podman --sandbox-image <image> | --sandbox-profile unshare |
+                        --sandbox "<command prefix>" [--sandbox-group <gid>] | --allow-unsandboxed)
                        [--listen 127.0.0.1:7800] [--tls-cert <pem> --tls-key <pem>] [--work-dir <dir>]
                        [--postgres-dsn-env <name>] [--pg-bin-dir <dir>] [--max-file-mb 4096]
 
@@ -52,6 +54,8 @@ func cmdVerifier(args []string) int {
 	tlsKey := fs.String("tls-key", "", "private key PEM of the certificate")
 	workDir := fs.String("work-dir", "", "where to create this worker's private directory (default: the system's temporary directory)")
 	sandbox := fs.String("sandbox", "", "words put before every candidate command, best one that starts a fresh container per command")
+	profile := fs.String("sandbox-profile", "", "docker or podman: a new locked-down container without network per candidate command; unshare: new Linux namespaces without network, which hide no files")
+	image := fs.String("sandbox-image", "", "local image with the tools of the candidates, for docker and podman; it is never pulled")
 	group := fs.Int("sandbox-group", 0, "numeric group of the sandbox's user: it gets access to the files of a job. Leave it out if the sandbox runs as this user")
 	unsandboxed := fs.Bool("allow-unsandboxed", false, "run candidates as this worker's own user, who can read the worker's key")
 	dsnEnv := fs.String("postgres-dsn-env", "", "variable that holds the DSN of this worker's own throwaway PostgreSQL")
@@ -80,8 +84,26 @@ func cmdVerifier(args []string) int {
 	case (args[0] == "enroll" && *pub != "" || args[0] == "revoke") && *id != "":
 		return enrollWorker(args[0], *id, *pub, *replaces, *stateFlag, *dsn)
 	case args[0] == "serve" && *id != "" && *keyFile != "" && *authority != "" && *incarnation > 0:
-		if (*sandbox == "") == !*unsandboxed {
-			return fail(2, errors.New("say how candidates run: --sandbox \"<command prefix>\", or --allow-unsandboxed"))
+		ways := 0
+		for _, chosen := range []bool{*sandbox != "", *profile != "", *unsandboxed} {
+			if chosen {
+				ways++
+			}
+		}
+		if ways != 1 {
+			return fail(2, errors.New("say how candidates run, in one way: --sandbox-profile, --sandbox \"<command prefix>\", or --allow-unsandboxed"))
+		}
+		var box *shadow.SandboxProfile
+		if *profile != "" {
+			var err error
+			if box, err = shadow.NewSandboxProfile(*profile, *image, runtime.GOOS, os.Geteuid(), os.Getegid()); err != nil {
+				return fail(2, err)
+			}
+			if *dsnEnv != "" {
+				return fail(2, errors.New("a sandbox profile has no network, so candidates cannot reach a PostgreSQL copy: use --sandbox for --postgres-dsn-env"))
+			}
+		} else if *image != "" {
+			return fail(2, errors.New("--sandbox-image belongs to --sandbox-profile docker or podman"))
 		}
 		if *group < 0 || *group > 0 && *sandbox == "" {
 			return fail(2, errors.New("--sandbox-group is the numeric group of a --sandbox that runs as another user"))
@@ -109,7 +131,7 @@ func cmdVerifier(args []string) int {
 			return fail(1, errors.New("--authority-key is not an Ed25519 public key"))
 		}
 		w := &shadow.Worker{ID: *id, Incarnation: *incarnation, Key: key, Authority: trusted,
-			Sandbox: strings.Fields(*sandbox), Group: *group, Log: os.Stderr, MaxFile: *maxMB << 20}
+			Sandbox: strings.Fields(*sandbox), Profile: box, Group: *group, Log: os.Stderr, MaxFile: *maxMB << 20}
 		if *dsnEnv != "" {
 			w.Postgres = &config.ShadowDatabase{Driver: "postgres", DSNEnv: *dsnEnv, PGBinDir: *pgBin}
 		}
@@ -119,6 +141,14 @@ func cmdVerifier(args []string) int {
 		remove, err := w.Prepare(*workDir)
 		if err != nil {
 			return fail(1, err)
+		}
+		if box != nil {
+			if err := box.Check(context.Background(), w.Dir); err != nil {
+				return fail(1, errors.Join(err, remove()))
+			}
+			if box.FilesExposed() {
+				fmt.Fprint(os.Stderr, unshareWarning)
+			}
 		}
 		code := serveWorker(w, *listen, *tlsCert, *tlsKey)
 		if err := remove(); err != nil {
@@ -137,6 +167,14 @@ user. It can read the worker's key and could then sign that it passed, and it
 can leave a process behind that watches later jobs. Use --sandbox with a fresh
 container per command for code that you would not trust with that.
 !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
+`
+
+const unshareWarning = `
+WARNING: --sandbox-profile unshare gives candidates no network and ends their
+processes, but hides no files: they run as this worker's own user and can read
+its key, and could then sign that they passed. Use docker or podman for code
+that you would not trust with that.
+
 `
 
 // checkWorkerHost refuses to run where a Seigo server's secrets are.
