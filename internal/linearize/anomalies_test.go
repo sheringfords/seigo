@@ -227,17 +227,25 @@ func runMultiAgent(t *testing.T, b store.Backend, gated bool) []ev {
 	var wg sync.WaitGroup
 	stop := make(chan struct{})
 
-	// Operator: abandons or advances the current epoch.
+	// Operator: abandons or advances the current epoch, once the agents have
+	// admitted a few runs into it. By time alone, epochs on a loaded machine
+	// end before anything is admitted.
+	var admitted atomic.Int64
 	opDone := make(chan struct{})
 	go func() {
 		defer close(opDone)
 		rng := rand.New(rand.NewSource(99))
+		seen := int64(0)
 		for {
 			select {
 			case <-stop:
 				return
 			case <-time.After(time.Duration(8+rng.Intn(8)) * time.Millisecond):
 			}
+			if admitted.Load() < seen+3 {
+				continue
+			}
+			seen = admitted.Load()
 			l, err := coord.Ledger(ctx, session)
 			if err != nil {
 				continue
@@ -293,6 +301,7 @@ func runMultiAgent(t *testing.T, b store.Backend, gated bool) []ev {
 						continue
 					}
 					log.add(admit(run.ID, session, ep, res, "", ""))
+					admitted.Add(1)
 				}
 				// Planning latency between admission and dispatch: the window
 				// in which other agents and the operator move on.
