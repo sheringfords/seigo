@@ -32,11 +32,11 @@ On the worker, which holds no key or credential of the Seigo server:
   seigo verifier keygen --key-file <file>
   seigo verifier serve --worker-id <id> --incarnation <n> --key-file <file> --authority-key <signing.pub>
                        (--sandbox-profile docker|podman --sandbox-image <image> |
-                        --sandbox-profile unshare [--sandbox-network none|loopback] |
+                        --sandbox-profile unshare [--sandbox-network none|loopback] [--sandbox-read <dir>]... [--allow-files-exposed] |
                         --sandbox "<command prefix>" [--sandbox-group <gid>] | --allow-unsandboxed)
                        [--chain-file <file>] [--listen 127.0.0.1:7800] [--tls-cert <pem> --tls-key <pem>] [--work-dir <dir>]
                        [--postgres-dsn-env <name>] [--pg-bin-dir <dir>] [--max-file-mb 4096]
-  seigo verifier check-sandbox [--sandbox-profile <profile>] [--sandbox-image <image>] [--sandbox-network none|loopback]
+  seigo verifier check-sandbox [--sandbox-profile <profile>] [--sandbox-image <image>] [--sandbox-network none|loopback] [--sandbox-read <dir>]...
                        (try the profiles on this machine; exit 1 if none of them, or not the named one, works)
 
 On the Seigo server's host:
@@ -58,10 +58,13 @@ func cmdVerifier(args []string) int {
 	tlsKey := fs.String("tls-key", "", "private key PEM of the certificate")
 	workDir := fs.String("work-dir", "", "where to create this worker's private directory (default: the system's temporary directory)")
 	sandbox := fs.String("sandbox", "", "words put before every candidate command, best one that starts a fresh container per command")
-	profile := fs.String("sandbox-profile", "", "docker or podman: a new locked-down container without network per candidate command; unshare: new Linux namespaces without network, which hide no files")
+	profile := fs.String("sandbox-profile", "", "docker or podman: a new locked-down container without network per candidate command; unshare: new Linux namespaces without network, where Landlock hides this machine's files")
 	chainFile := fs.String("chain-file", "", "where this worker keeps the chain of its attestations, by which Seigo recognizes a copy of it (default: the key file's name with .chain)")
 	image := fs.String("sandbox-image", "", "local image with the tools of the candidates, for docker and podman; it is never pulled")
 	network := fs.String("sandbox-network", shadow.NetworkNone, "for unshare, none: no network at all; loopback: programs of one command can reach each other on 127.0.0.1, and nothing else")
+	filesExposed := fs.Bool("allow-files-exposed", false, "let --sandbox-profile unshare run on a kernel without Landlock, where candidates can read the worker's key")
+	var readable inputList
+	fs.Var(&readable, "sandbox-read", "for unshare: a directory with tools that candidates need, besides /usr and the like (repeatable)")
 	group := fs.Int("sandbox-group", 0, "numeric group of the sandbox's user: it gets access to the files of a job. Leave it out if the sandbox runs as this user")
 	unsandboxed := fs.Bool("allow-unsandboxed", false, "run candidates as this worker's own user, who can read the worker's key")
 	dsnEnv := fs.String("postgres-dsn-env", "", "variable that holds the DSN of this worker's own throwaway PostgreSQL")
@@ -86,7 +89,7 @@ func cmdVerifier(args []string) int {
 		return 0 // not reached: the process became the command
 	case fs.NArg() > 0:
 	case args[0] == "check-sandbox":
-		return checkSandbox(*profile, *image, *network, os.Stdout)
+		return checkSandbox(*profile, *image, *network, readable, os.Stdout)
 	case args[0] == "keygen" && *keyFile != "":
 		key, err := newWorkerKey(*keyFile)
 		if err != nil {
@@ -109,7 +112,10 @@ func cmdVerifier(args []string) int {
 		var box *shadow.SandboxProfile
 		if *profile != "" {
 			var err error
-			if box, err = sandboxProfile(*profile, *image, *network); err != nil {
+			if box, err = sandboxProfile(*profile, *image, *network, readable); err != nil {
+				return fail(2, err)
+			}
+			if err := checkFilesExposed(box, *filesExposed); err != nil {
 				return fail(2, err)
 			}
 			if *dsnEnv != "" {
@@ -119,6 +125,8 @@ func cmdVerifier(args []string) int {
 			return fail(2, errors.New("--sandbox-image belongs to --sandbox-profile docker or podman"))
 		} else if *network != shadow.NetworkNone {
 			return fail(2, errors.New("--sandbox-network belongs to --sandbox-profile unshare"))
+		} else if len(readable) > 0 || *filesExposed {
+			return fail(2, errors.New("--sandbox-read and --allow-files-exposed belong to --sandbox-profile unshare"))
 		}
 		if *group < 0 || *group > 0 && *sandbox == "" {
 			return fail(2, errors.New("--sandbox-group is the numeric group of a --sandbox that runs as another user"))
@@ -164,6 +172,15 @@ func cmdVerifier(args []string) int {
 			return fail(1, err)
 		}
 		if box != nil {
+			for _, file := range []string{*keyFile, *chainFile, *tlsKey} {
+				if file == "" {
+					continue
+				}
+				if file, err = filepath.Abs(file); err != nil {
+					return fail(1, errors.Join(err, remove()))
+				}
+				box.Secrets = append(box.Secrets, file)
+			}
 			if err := box.Check(context.Background(), w.Dir); err != nil {
 				return fail(1, errors.Join(err, remove()))
 			}
@@ -182,8 +199,11 @@ func cmdVerifier(args []string) int {
 }
 
 // sandboxProfile makes the profile that the flags describe, for this process.
-func sandboxProfile(name, image, network string) (*shadow.SandboxProfile, error) {
+func sandboxProfile(name, image, network string, readable []string) (*shadow.SandboxProfile, error) {
 	box, err := shadow.NewSandboxProfile(name, image, runtime.GOOS, os.Geteuid(), os.Getegid())
+	if err == nil {
+		err = box.AllowRead(readable...)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -200,9 +220,18 @@ func sandboxProfile(name, image, network string) (*shadow.SandboxProfile, error)
 	return box, box.UseNamespaceHelper(network, self, "verifier", "sandbox-init")
 }
 
+// checkFilesExposed refuses a profile whose candidates could read the worker's
+// key, and then sign that they passed, unless the operator accepts that.
+func checkFilesExposed(box *shadow.SandboxProfile, allowed bool) error {
+	if box.FilesExposed() && !allowed {
+		return errors.New("this kernel has no Landlock, so --sandbox-profile unshare would let candidates read the worker's key: use docker or podman, or accept it with --allow-files-exposed")
+	}
+	return nil
+}
+
 // checkSandbox tries the profile that is named, or all of them, and says what
 // this machine can do.
-func checkSandbox(name, image, network string, out io.Writer) int {
+func checkSandbox(name, image, network string, readable []string, out io.Writer) int {
 	names := []string{name}
 	if name == "" {
 		names = []string{shadow.SandboxDocker, shadow.SandboxPodman, shadow.SandboxUnshare}
@@ -215,13 +244,13 @@ func checkSandbox(name, image, network string, out io.Writer) int {
 	defer os.RemoveAll(dir)
 	code := 1
 	for _, n := range names {
-		img, net := image, network
+		img, net, read := image, network, readable
 		if name == "" && n == shadow.SandboxUnshare {
 			img = ""
 		} else if name == "" {
-			net = shadow.NetworkNone
+			net, read = shadow.NetworkNone, nil
 		}
-		box, err := sandboxProfile(n, img, net)
+		box, err := sandboxProfile(n, img, net, read)
 		if err == nil {
 			err = box.Check(context.Background(), dir)
 		}
@@ -232,7 +261,9 @@ func checkSandbox(name, image, network string, out io.Writer) int {
 		code = 0
 		note := "own network without a way out, hides this machine's files"
 		if box.FilesExposed() {
-			note = "own network without a way out (" + net + "), but candidates can read what this user can"
+			note = "own network without a way out (" + net + "), but no Landlock: candidates can read what this user can (serve needs --allow-files-exposed)"
+		} else if n == shadow.SandboxUnshare {
+			note = "own network without a way out (" + net + "), and Landlock hides this user's files"
 		}
 		fmt.Fprintf(out, "%-8s works: %s\n", n, note)
 	}
@@ -249,10 +280,9 @@ container per command for code that you would not trust with that.
 `
 
 const unshareWarning = `
-WARNING: --sandbox-profile unshare gives candidates no network and ends their
-processes, but hides no files: they run as this worker's own user and can read
-its key, and could then sign that they passed. Use docker or podman for code
-that you would not trust with that.
+WARNING: --allow-files-exposed is ON and this kernel has no Landlock. Candidates
+run as this worker's own user and can read its key, and could then sign that
+they passed. Use docker or podman for code that you would not trust with that.
 
 `
 
