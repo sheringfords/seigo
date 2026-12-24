@@ -566,6 +566,17 @@ func (s *Store) ConsumeLeaseCall(ctx context.Context, leaseID string, ancestorID
 	})
 }
 
+func (s *Store) RefundLeaseCall(ctx context.Context, leaseIDs []string, nowUTC string) error {
+	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		for _, id := range leaseIDs {
+			if _, err := conn.ExecContext(ctx, `UPDATE capability_leases SET used_calls = used_calls - 1, updated_at = ? WHERE lease_id = ? AND used_calls > 0`, nowUTC, id); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
 func (s *Store) RevokeLease(ctx context.Context, leaseID string, nowUTC string) (uint64, error) {
 	var seq uint64
 	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {

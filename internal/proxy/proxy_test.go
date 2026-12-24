@@ -16,6 +16,8 @@ import (
 
 	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/engine"
+	"github.com/sheringfords/seigo/internal/guard"
+	"github.com/sheringfords/seigo/internal/lease"
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/proxy"
 	"github.com/sheringfords/seigo/internal/store"
@@ -498,7 +500,14 @@ func TestStdioCircuitCountsCallsInFlight(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatal(ok, err)
 	}
-	p, err := proxy.New(proxy.Options{Scope: "bank", CallTimeout: 2 * time.Second, WorkDir: dir, Store: st, Identity: id,
+	// The lease has one call: neither refusal below may cost it.
+	l, err := lease.NewManagerWithBackend(id, st).Issue(lease.Lease{AllowedActions: []string{"mcp:bank:transfer_funds"}, ResourcePrefix: "transfer_", MaxCalls: 1,
+		ExpiresAt: time.Now().Add(time.Hour).UTC().Format(time.RFC3339Nano)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(l)
+	p, err := proxy.New(proxy.Options{Scope: "bank", CallTimeout: 2 * time.Second, WorkDir: dir, Store: st, Identity: id, Guard: guard.Request{RawLease: string(raw)},
 		Config: &config.Config{Version: 1, CircuitBreaker: &config.PolicyConfig{MaxOpenUncertain: 1}}})
 	if err != nil {
 		t.Fatal(err)

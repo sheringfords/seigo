@@ -852,7 +852,7 @@ func (e *Engine) claimAndDispatch(
 	}
 	leaseTTL := timeout + 30*time.Second
 	gReq.MinLockTTL = leaseTTL
-	fenceTok, gErr := e.guardKernel().CheckExecutionAndAcquire(gReq, gp, policy.ParamsFromStrings(run.Inputs))
+	fenceTok, refund, gErr := e.guardKernel().CheckExecutionWithRefund(gReq, gp, policy.ParamsFromStrings(run.Inputs))
 	if gErr != nil {
 		if expectedFromState == StatePending {
 			if errors.Is(gErr, guard.ErrResourceConflict) {
@@ -873,10 +873,13 @@ func (e *Engine) claimAndDispatch(
 		e.unmarkActive(run.ID)
 		e.guardKernel().AbortFence(fenceTok)
 		if errors.Is(err, store.ErrCircuitFull) {
+			if rErr := refund(); rErr != nil {
+				err = fmt.Errorf("%w; the lease stays charged for this call: %v", err, rErr)
+			}
 			// Nothing was run and the runs in flight may settle, so the same
 			// key may try again.
 			if expectedFromState == StatePending {
-				if _, tErr := e.Store.TransitionRunState(ctx, run.ID, StatePending, StateRetryableConflict, err.Error(), nowUTC()); tErr != nil {
+				if _, tErr := e.Store.TransitionRunState(context.WithoutCancel(ctx), run.ID, StatePending, StateRetryableConflict, err.Error(), nowUTC()); tErr != nil {
 					return nil, fmt.Errorf("persist circuit refusal: %w", tErr)
 				}
 			}

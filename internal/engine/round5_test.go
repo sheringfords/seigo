@@ -2,6 +2,7 @@ package engine_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -16,6 +17,8 @@ import (
 
 	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/engine"
+	"github.com/sheringfords/seigo/internal/guard"
+	"github.com/sheringfords/seigo/internal/lease"
 	"github.com/sheringfords/seigo/internal/policy"
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/store"
@@ -174,5 +177,49 @@ func TestCircuitLimitHoldsForSimultaneousRuns(t *testing.T) {
 		if want := []string{"start", "end"}[i%2]; line != want {
 			t.Fatalf("two runs overlapped:\n%s", raw)
 		}
+	}
+}
+
+// TestCircuitRefusalCostsNoLeaseCall: one run is in flight and the breaker
+// refuses another one again and again. The lease has calls for both.
+func TestCircuitRefusalCostsNoLeaseCall(t *testing.T) {
+	eng, dir := newTestEngine(t, map[string]config.Action{"wait": {
+		Command: "touch started; while [ ! -e go ]; do sleep 0.02; done", Timeout: "20s", Policy: &config.PolicyConfig{MaxOpenUncertain: 1},
+	}})
+	l, err := lease.NewManagerWithBackend(eng.Identity, eng.Store).Issue(lease.Lease{AllowedActions: []string{"wait"}, MaxCalls: 2,
+		ExpiresAt: time.Now().Add(time.Hour).UTC().Format(time.RFC3339Nano)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(l)
+	run := func(key string) error {
+		_, err := eng.Run(context.Background(), engine.RunRequest{ActionName: "wait", IdempotencyKey: key, Guard: guard.Request{RawLease: string(raw)}})
+		return err
+	}
+	first := make(chan error, 1)
+	go func() { first <- run("k1") }()
+	for end := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		if _, err := os.Stat(filepath.Join(dir, "started")); err == nil {
+			break
+		} else if time.Now().After(end) {
+			t.Fatal("the first run did not start")
+		}
+	}
+	for range 4 {
+		if err := run("k2"); !errors.Is(err, policy.ErrCircuitBreakerOpen) {
+			t.Errorf("k2 beside k1: %v", err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, "go"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-first; err != nil {
+		t.Fatal(err)
+	}
+	if err := run("k2"); err != nil {
+		t.Fatalf("k2 after k1: %v", err)
+	}
+	if err := run("k3"); !errors.Is(err, guard.ErrLeaseDenied) {
+		t.Fatalf("k3, a third call: %v", err)
 	}
 }
