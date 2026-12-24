@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -236,6 +237,10 @@ func (k *Kernel) CheckExecutionAndAcquire(req Request, gp config.GuardPolicy, pa
 			_ = k.AbortFence(fenceTok)
 			return nil, fmt.Errorf("%w: %v", ErrLeaseDenied, err)
 		}
+		if l.LimitsAmount() && queryNames(req.ActionName, amountField) {
+			_ = k.AbortFence(fenceTok)
+			return nil, fmt.Errorf("%w: the query string also states %q, and the lease limits it", ErrLeaseDenied, amountField)
+		}
 		if err := k.Leases.AuthorizeAndConsumeWithContext(&l, lease.AuthContext{
 			Action:      req.ActionName,
 			ResourceKey: resForLease,
@@ -380,31 +385,54 @@ func ParseLease(raw string) (lease.Lease, error) {
 	return l, nil
 }
 
+// queryNames reports whether the request of an HTTP action
+// ("http:<target>:<method>:<path>?<query>") names field in its query string.
+// The target may read the amount there instead of in the body. A query that
+// cannot be parsed counts as naming it.
+func queryNames(action, field string) bool {
+	_, query, ok := strings.Cut(action, "?")
+	if !ok || !strings.HasPrefix(action, "http:") {
+		return false
+	}
+	q, err := url.ParseQuery(query)
+	if err != nil {
+		return true
+	}
+	last := field[strings.LastIndex(field, ".")+1:]
+	for name := range q {
+		if strings.EqualFold(name, field) || strings.EqualFold(name, last) {
+			return true
+		}
+	}
+	return false
+}
+
 // ExtractAmountStrict looks up amountField (supports dot-notation like "payment.amount")
 // and fails closed if a literal dotted key shadows a nested path or if the value is
-// non-numeric, NaN, Inf, or negative.
-func ExtractAmountStrict(params map[string]any, amountField string) (float64, error) {
+// non-numeric, NaN, Inf, or negative. An absent field gives nil, which a lease
+// that limits the amount refuses.
+func ExtractAmountStrict(params map[string]any, amountField string) (*float64, error) {
 	if params == nil {
-		return 0, nil
+		return nil, nil
 	}
 	if amountField == "" {
 		amountField = "amount"
 	}
 	v, ok, err := policy.LookupFieldStrict(params, amountField)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
 	if !ok {
-		return 0, nil
+		return nil, nil
 	}
 	f, valid := policy.StrictFloat(v)
 	if !valid {
-		return 0, fmt.Errorf("unparsable or non-finite amount field %q: %v", amountField, v)
+		return nil, fmt.Errorf("unparsable or non-finite amount field %q: %v", amountField, v)
 	}
 	if f < 0 {
-		return 0, fmt.Errorf("negative amount field %q: %v", amountField, f)
+		return nil, fmt.Errorf("negative amount field %q: %v", amountField, f)
 	}
-	return f, nil
+	return &f, nil
 }
 
 // StartLeaseRenewer starts a background goroutine that periodically calls

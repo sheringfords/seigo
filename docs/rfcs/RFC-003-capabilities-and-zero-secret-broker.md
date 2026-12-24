@@ -152,7 +152,7 @@ Biscuit's Datalog is deliberately not adopted.
 | `workload_prefix` | Caller workload identity has the prefix |
 | `resource_prefix` | Resource key has the prefix (an additional narrowing beyond the field) |
 | `not_before` | `now ≥ value` (RFC 3339) |
-| `max_amount` | Amount ≤ value |
+| `max_amount` | Amount ≤ value. A call that states no amount, or that also names it in the query string, is refused |
 
 An unknown caveat type fails verification, as the Macaroons rule requires.
 
@@ -176,15 +176,11 @@ principal. A lease exfiltrated to another host fails with
 - `Manager.SignedRevocations()` returns a signed `RevocationList`:
   `{version, issuer_key_id, seq, issued_at, revoked: [ids…], signature}`.
   `seq` is persisted durably in `store.Backend` and grows monotonically by one on every revocation.
-- `lease.VerifyOfflineWithRevocations(l, pub, keyID, rl, maxStaleness, minSeq, ctx)` performs
-  these checks:
-  - It rejects a revocation list whose `seq < minSeq` (`ErrRevocationReplay`), preventing replay of older signed revocation snapshots.
-  - It rejects a lease if `l.ID`, `l.ParentLeaseID`, **or any cryptographically signed ancestor ID in `l.Ancestors`** is revoked.
-  - It **fails closed** if `now − rl.issued_at > maxStaleness`. A partitioned
-    verifier stops honouring leases instead of trusting a revocation list it
-    can no longer refresh. This is the availability/safety trade-off made
-    explicit (CAP): revocation stays safe during partitions, and availability
-    degrades by at most `maxStaleness`.
+  It is a feed for operators and caches, not a basis for accepting a lease.
+- There is no offline check that includes revocation. An offline verifier
+  cannot tell whether the list it holds is the latest one: it has only its own
+  clock and the last `seq` it happens to remember. An earlier function that
+  accepted a lease on that basis was removed.
 - Online verification (`AuthorizeAndConsume`) stays authoritative. It checks
   durable revocation and budget for the whole ancestor chain inside one store
   transaction.

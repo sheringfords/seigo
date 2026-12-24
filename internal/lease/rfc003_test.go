@@ -2,6 +2,8 @@ package lease
 
 import (
 	"errors"
+	"math"
+	"slices"
 	"testing"
 	"time"
 
@@ -160,12 +162,6 @@ func TestRFC003OfflineVerificationAndMonotonicRevocationReplay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	actx := AuthContext{Action: "deploy", Now: time.Now().UTC()}
-
-	if err := VerifyOfflineWithRevocations(*grandchild, id.PublicKey, id.KeyID, rl0, time.Minute, 0, actx); err != nil {
-		t.Fatalf("expected offline verify pass before revocation, got %v", err)
-	}
-
 	// Revoke root -> seq advances to 1; grandchild must fail via signed Ancestors chain!
 	if err := mgr.Revoke(root.ID); err != nil {
 		t.Fatal(err)
@@ -177,18 +173,41 @@ func TestRFC003OfflineVerificationAndMonotonicRevocationReplay(t *testing.T) {
 	if rl1.Seq != rl0.Seq+1 {
 		t.Fatalf("expected monotonic seq %d, got %d", rl0.Seq+1, rl1.Seq)
 	}
-	if err := VerifyOfflineWithRevocations(*grandchild, id.PublicKey, id.KeyID, rl1, time.Minute, rl1.Seq, actx); !errors.Is(err, ErrLeaseRevoked) {
-		t.Fatalf("expected grandchild ErrLeaseRevoked via signed Ancestors, got %v", err)
+	if !slices.Contains(rl1.Revoked, root.ID) || !slices.Contains(grandchild.Ancestors, root.ID) {
+		t.Fatalf("the signed list %v and the signed ancestors %v do not meet", rl1.Revoked, grandchild.Ancestors)
 	}
-
-	// Replaying stale rl0 when minSeq == rl1.Seq must fail (Round 5 B1-H8).
-	if err := VerifyOfflineWithRevocations(*grandchild, id.PublicKey, id.KeyID, rl0, time.Minute, rl1.Seq, actx); !errors.Is(err, ErrRevocationReplay) {
-		t.Fatalf("expected ErrRevocationReplay for old rl0, got %v", err)
+	if err := mgr.AuthorizeAndConsumeWithContext(grandchild, AuthContext{Action: "deploy"}); !errors.Is(err, ErrLeaseRevoked) {
+		t.Fatalf("the authority accepted a lease with a revoked ancestor: %v", err)
 	}
+}
 
-	// Stale revocation list fails closed.
-	staleCtx := AuthContext{Action: "deploy", Now: time.Now().UTC().Add(5 * time.Minute)}
-	if err := VerifyOfflineWithRevocations(*grandchild, id.PublicKey, id.KeyID, rl1, time.Minute, 0, staleCtx); !errors.Is(err, ErrRevocationStale) {
-		t.Fatalf("expected ErrRevocationStale, got %v", err)
+// B2-2: a lease that limits the amount refuses a call that states none.
+func TestAmountLimitNeedsAnAmount(t *testing.T) {
+	now := time.Now().UTC()
+	f := func(v float64) *float64 { return &v }
+	limits := map[string]Lease{
+		"field":    {MaxAmount: 50},
+		"caveat":   {Caveats: []Caveat{{Type: "max_amount", Value: "50"}}},
+		"negative": {MaxAmount: -1},
+		"nan":      {Caveats: []Caveat{{Type: "max_amount", Value: "NaN"}}},
+	}
+	for name, l := range limits {
+		l.AllowedActions, l.ExpiresAt = []string{"pay"}, now.Add(time.Minute).Format(time.RFC3339Nano)
+		for _, c := range []struct {
+			amount *float64
+			ok     bool
+		}{{nil, false}, {f(math.NaN()), false}, {f(-1), false}, {f(51), false}, {f(50), true}, {f(0), true}} {
+			want := c.ok && (name == "field" || name == "caveat")
+			if err := checkLeaseClaims(l, AuthContext{Action: "pay", Amount: c.amount, Now: now}); (err == nil) != want {
+				t.Errorf("%s, amount %s: %v", name, amountText(c.amount), err)
+			}
+		}
+	}
+	free := Lease{AllowedActions: []string{"pay"}, ExpiresAt: now.Add(time.Minute).Format(time.RFC3339Nano)}
+	if err := checkLeaseClaims(free, AuthContext{Action: "pay", Now: now}); err != nil {
+		t.Errorf("a lease without a limit needs no amount: %v", err)
+	}
+	if validateCaveats([]Caveat{{Type: "max_amount", Value: "NaN"}}) == nil || validateCaveats([]Caveat{{Type: "max_amount", Value: "Inf"}}) == nil {
+		t.Error("a max_amount caveat that is not a number was accepted")
 	}
 }
