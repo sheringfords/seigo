@@ -284,10 +284,11 @@ func New(opts Options) *Server {
 // ShellActionsWarning is printed at startup when shell actions are enabled.
 const ShellActionsWarning = `
 !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
-WARNING: --allow-shell-actions is ON. HTTP approve/probe routes will execute
-configured shell commands on this host. Shell actions are NOT SANDBOXED: they
-run as the server's OS user, can read any file that user can (including
-file-provider secrets), and provide NO credential isolation.
+WARNING: --allow-shell-actions is ON. HTTP approve, probe, repair and
+compensate routes will execute configured shell commands on this host. Shell
+actions are NOT SANDBOXED: they run as the server's OS user, can read any file
+that user can (including file-provider secrets), and provide NO credential
+isolation.
 !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
 `
 
@@ -3007,7 +3008,15 @@ func (s *Server) handleTxCompensate(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{"tx_id": txID, "final_state": saga.State})
 		return
 	}
-	rep, compErr := s.txCoord.FailStepAndCompensate(r.Context(), txID, req.FailedStepID, req.Reason, tx.EngineCompensatorWithOptions(s.engine, txID, req.AllowUnverified), tx.WithIdempotentCompensate())
+	pending, err := tx.PendingInverses(saga)
+	if err != nil {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error()})
+		return
+	}
+	if s.refuseShellInverses(w, pending, "compensate", map[string]any{"tx_id": txID}) {
+		return
+	}
+	rep, compErr := s.txCoord.FailStepAndCompensate(r.Context(), txID, req.FailedStepID, req.Reason, s.inverses(txID, req.AllowUnverified), tx.WithIdempotentCompensate())
 	current, getErr := s.txCoord.Get(txID)
 	if getErr != nil {
 		writeJSON(w, 500, map[string]any{"error": "cannot read compensation state"})

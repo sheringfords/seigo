@@ -19,6 +19,29 @@ func operatorActor(p authPrincipal) string {
 
 var errShellActionsDisabled = errors.New("shell actions over HTTP are disabled")
 
+// refuseShellInverses answers 403 when inverses of a saga have to run and the
+// server was started without --allow-shell-actions. Every inverse is a
+// configured action, and every action is a shell command. It is called before
+// anything of the saga changes.
+func (s *Server) refuseShellInverses(w http.ResponseWriter, pending []string, verb string, about map[string]any) bool {
+	if s.allowShell || len(pending) == 0 {
+		return false
+	}
+	about["error"], about["pending_inverses"] = "shell_actions_disabled", pending
+	writeProblem(w, http.StatusForbidden, problemTypeShellActionsDisabled, "Shell Actions Disabled",
+		"this runs configured shell actions; executing them over HTTP is disabled (start the server with --allow-shell-actions, or run seigo tx "+verb+" on the host)", about)
+	return true
+}
+
+// inverses runs a step's inverse. Without --allow-shell-actions it runs
+// nothing, also when the saga changed after refuseShellInverses looked at it.
+func (s *Server) inverses(txID string, allowUnverified bool) tx.CompensateFunc {
+	if !s.allowShell {
+		return func(context.Context, tx.Step) error { return errShellActionsDisabled }
+	}
+	return tx.EngineCompensatorWithOptions(s.engine, txID, allowUnverified)
+}
+
 func writeTxError(w http.ResponseWriter, err error, report any) {
 	status := http.StatusConflict
 	switch {
@@ -76,23 +99,19 @@ func (s *Server) handleTxRepair(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "a reason is required"})
 		return
 	}
-	compensate := tx.EngineCompensatorWithOptions(s.engine, saga.TxID, req.AllowUnverified)
-	if !s.allowShell {
-		for _, id := range plan.Compensate {
-			if saga.Steps[id].State != tx.StepCompensated {
-				writeProblem(w, http.StatusForbidden, problemTypeShellActionsDisabled, "Shell Actions Disabled",
-					"this repair runs configured shell actions; executing them over HTTP is disabled (start the server with --allow-shell-actions, or run seigo tx repair on the host)",
-					map[string]any{"error": "shell_actions_disabled", "tx_id": saga.TxID, "plan": plan})
-				return
-			}
+	var pending []string
+	for _, id := range plan.Compensate {
+		if saga.Steps[id].State != tx.StepCompensated {
+			pending = append(pending, id)
 		}
-		// The saga changed since the check: still nothing runs.
-		compensate = func(context.Context, tx.Step) error { return errShellActionsDisabled }
+	}
+	if s.refuseShellInverses(w, pending, "repair", map[string]any{"tx_id": saga.TxID, "plan": plan}) {
+		return
 	}
 	// A client that hangs up does not turn an inverse in flight into an
 	// unknown outcome; every inverse has its own timeout.
 	rep, err := s.txCoord.RepairStep(context.WithoutCancel(r.Context()), saga.TxID, req.FailedStepID, req.Reason, tx.RepairOptions{
-		Compensate:           compensate,
+		Compensate:           s.inverses(saga.TxID, req.AllowUnverified),
 		IdempotentCompensate: true, // it looks up the durable runs of earlier attempts first
 		Actor:                operatorActor(principal),
 	})

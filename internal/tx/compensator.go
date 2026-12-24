@@ -13,6 +13,10 @@ import (
 // maxCompensationAttempts bounds the engine runs of one step's inverse.
 const maxCompensationAttempts = 64
 
+// PendingInverses lists the steps of s whose inverse FailStepAndCompensate
+// would still run, in its order.
+func PendingInverses(s *Saga) ([]string, error) { return reverseTopoCommitted(s) }
+
 // EngineCompensator returns a CompensateFunc that executes each step's inverse
 // CompensateAction through Seigo's durable Engine with a deterministic operation key.
 // By default it requires independent verification (verify_cmd or reconcile driver)

@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"maps"
 	"net/http"
 	"os"
 	"os/exec"
@@ -380,4 +381,51 @@ func TestTxRepairSurvivesSIGKILL(t *testing.T) {
 		t.Fatalf("finish: %v", rep)
 	}
 	wantSent(t, dir, "comp:t1:d", "comp:t1:b")
+}
+
+// Compensating a whole saga over HTTP runs shell inverses too, so it needs the
+// same opt-in as repairing a part of it. A refusal changes nothing, and what
+// has no inverse to run still works.
+func TestTxCompensateNeedsShellActions(t *testing.T) {
+	e := openSaga(t, false)
+	e.begin(t, "t1")
+	before := e.states(t, "t1")
+	out := e.must(t, 403, "POST", "/v1/tx/t1/compensate", "op", `{"failed_step_id":"b","reason":"bad"}`)
+	if out["error"] != "shell_actions_disabled" || len(out["pending_inverses"].([]any)) != 5 {
+		t.Fatalf("%v", out)
+	}
+	wantSent(t, e.dir)
+	saga, err := e.s.txCoord.Get("t1")
+	if after := e.states(t, "t1"); err != nil || saga.State != tx.StateOpen || !maps.Equal(before, after) {
+		t.Fatalf("the refusal changed the saga: %v %v -> %v", err, before, after)
+	}
+	// The saga gained a step after the check: the executor itself refuses.
+	if err := e.s.inverses("t1", true)(t.Context(), *saga.Steps["a"]); !errors.Is(err, errShellActionsDisabled) {
+		t.Fatalf("%v", err)
+	}
+	wantSent(t, e.dir)
+
+	// Nothing to run: a saga whose only step never happened is closed.
+	e.must(t, 201, "POST", "/v1/tx", "op", `{"tx_id":"t2"}`)
+	e.must(t, 201, "POST", "/v1/tx/t2/step", "op", `{"id":"a","action":"proxy:plain","compensate_action":"undo-a"}`)
+	if out := e.must(t, 200, "POST", "/v1/tx/t2/compensate", "op", `{"failed_step_id":"a","reason":"never sent"}`); out["final_state"] != tx.StateCompensated {
+		t.Fatalf("%v", out)
+	}
+	wantSent(t, e.dir)
+}
+
+func TestTxCompensateRunsWithShellActions(t *testing.T) {
+	e := openSaga(t, true)
+	e.begin(t, "t1")
+	if out := e.must(t, 200, "POST", "/v1/tx/t1/compensate", "op", `{"failed_step_id":"b","reason":"bad"}`); out["final_state"] != tx.StateCompensated {
+		t.Fatalf("%v", out)
+	}
+	if got := sent(t, e.dir); len(got) != 5 || got[4] != "comp:t1:a" {
+		t.Fatalf("inverses sent: %v", got)
+	}
+	// Repeated, it answers from the record.
+	e.must(t, 200, "POST", "/v1/tx/t1/compensate", "op", `{"failed_step_id":"b","reason":"bad"}`)
+	if got := sent(t, e.dir); len(got) != 5 {
+		t.Fatalf("an inverse ran twice: %v", got)
+	}
 }
