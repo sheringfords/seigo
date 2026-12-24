@@ -5,11 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"mime/multipart"
+	"net"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -27,11 +30,18 @@ func TestSandboxProfileArgv(t *testing.T) {
 			"--tmpfs=/tmp:rw,nosuid,nodev,size=64m --pids-limit=256 --memory=512m --memory-swap=512m --log-driver=none --userns=keep-id --user=1001:1002 " +
 			"--mount=type=bind,source=/j/command,target=/j/command --mount=type=bind,source=/j/db,target=/j/db --workdir=/j/command " +
 			"--env=HOME=/tmp --env=SEIGO_SHADOW_DATABASE --env=SEIGO_SHADOW_DB_DRIVER --entrypoint=python3 tests:1 -m unittest"},
-		SandboxUnshare: {"", "unshare --user --map-current-user --pid --fork --kill-child --mount-proc --net --ipc -- python3 -m unittest"},
+		SandboxUnshare: {"", "unshare --user --map-current-user --pid --fork --kill-child --mount-proc --net --ipc -- /bin/seigo verifier sandbox-init none -- python3 -m unittest"},
 	} {
 		p, err := NewSandboxProfile(name, c.image, "linux", 1001, 1002)
 		if err != nil {
 			t.Fatal(err)
+		}
+		if name == SandboxUnshare {
+			if err := p.UseNamespaceHelper(NetworkNone, "/bin/seigo", "verifier", "sandbox-init"); err != nil {
+				t.Fatal(err)
+			}
+		} else if p.UseNamespaceHelper(NetworkLoopback, "x") == nil {
+			t.Errorf("%s took a network setting that it ignores", name)
 		}
 		got := strings.Join(p.argv("n", "/j/command", []string{"/j/db"}, env, []string{"python3", "-m", "unittest"}), " ")
 		if got != c.want {
@@ -39,6 +49,54 @@ func TestSandboxProfileArgv(t *testing.T) {
 		}
 		if p.FilesExposed() != (name == SandboxUnshare) {
 			t.Errorf("%s: files exposed: %v", name, p.FilesExposed())
+		}
+	}
+}
+
+func TestUnshareLoopbackArgv(t *testing.T) {
+	p, err := NewSandboxProfile(SandboxUnshare, "", "linux", 1, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Check(t.Context(), t.TempDir()); err == nil || !strings.Contains(err.Error(), "helper") {
+		t.Errorf("a profile that cannot check its network started: %v", err)
+	}
+	if p.UseNamespaceHelper("host", "h") == nil || p.UseNamespaceHelper(NetworkNone) == nil {
+		t.Error("an unknown network or a missing helper was accepted")
+	}
+	if err := p.UseNamespaceHelper(NetworkLoopback, "h"); err != nil {
+		t.Fatal(err)
+	}
+	want := "unshare --user --map-current-user --pid --fork --kill-child --mount-proc --net --ipc --keep-caps -- h loopback -- true"
+	if got := strings.Join(p.argv("n", "/j", nil, nil, []string{"true"}), " "); got != want {
+		t.Errorf("got %s", got)
+	}
+}
+
+// The helper runs nothing unless it is where it should be.
+func TestInitSandboxFailsClosed(t *testing.T) {
+	marker := filepath.Join(t.TempDir(), "ran")
+	for _, args := range [][]string{nil, {"none"}, {"none", "--"}, {"host", "--", "touch", marker}, {"none", "touch", marker}, {"none", "--", "touch", marker}, {"loopback", "--", "touch", marker}} {
+		if err := InitSandbox(args); err == nil {
+			t.Errorf("%q was accepted outside a sandbox", args)
+		}
+	}
+	if _, err := os.Stat(marker); err == nil {
+		t.Error("the command ran")
+	}
+	lo, tun, eth := net.Interface{Name: "lo", Flags: net.FlagUp | net.FlagLoopback}, net.Interface{Name: "tunl0"}, net.Interface{Name: "eth0", Flags: net.FlagUp}
+	loDown := net.Interface{Name: "lo", Flags: net.FlagLoopback}
+	for _, c := range []struct {
+		all      []net.Interface
+		loopback bool
+		ok       bool
+	}{
+		{[]net.Interface{loDown, tun}, false, true}, {[]net.Interface{lo, tun}, true, true}, {nil, false, true},
+		{[]net.Interface{lo}, false, false}, {[]net.Interface{loDown}, true, false}, {nil, true, false},
+		{[]net.Interface{lo, eth}, true, false}, {[]net.Interface{loDown, eth}, false, false},
+	} {
+		if err := checkInterfaces(c.all, c.loopback); (err == nil) != c.ok {
+			t.Errorf("%+v: %v", c, err)
 		}
 	}
 }
@@ -220,6 +278,19 @@ func TestSandboxProfileLive(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	loopback := os.Getenv("SEIGO_TEST_SANDBOX_NETWORK") == NetworkLoopback
+	if name == SandboxUnshare {
+		seigo, network := filepath.Join(t.TempDir(), "seigo"), NetworkNone
+		if out, err := exec.Command("go", "build", "-o", seigo, "../../cmd/seigo").CombinedOutput(); err != nil {
+			t.Fatalf("%v\n%s", err, out)
+		}
+		if loopback {
+			network = NetworkLoopback
+		}
+		if err := p.UseNamespaceHelper(network, seigo, "verifier", "sandbox-init"); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if err := p.Check(t.Context(), j.k.Dir); err != nil {
 		t.Fatal(err)
 	}
@@ -234,6 +305,50 @@ func TestSandboxProfileLive(t *testing.T) {
 	want("the files", "test -x tool.sh && echo x > new && cat new", 0)
 	want("no route out", "test $(cat /proc/net/route | wc -l) -le 1", 0) // the header
 	want("no process of the host", "test $(ls -d /proc/[0-9]* | wc -l) -lt 10", 0)
+	if name == SandboxUnshare {
+		// A server on this host's loopback is the nearest thing to reach. The
+		// worker itself can.
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer l.Close()
+		var reached atomic.Int32
+		go func() {
+			for {
+				c, err := l.Accept()
+				if err != nil {
+					return
+				}
+				reached.Add(1)
+				_ = c.Close()
+			}
+		}()
+		_, port, _ := net.SplitHostPort(l.Addr().String())
+		c, err := net.Dial("tcp", l.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = c.Close()
+		connect := func(host, port string) string {
+			return "python3 -c 'import socket; socket.create_connection((\"" + host + "\", " + port + "), 3)' 2>/dev/null"
+		}
+		want("the host's loopback", connect("127.0.0.1", port), 1)
+		want("an address outside", connect("192.0.2.1", "80"), 1)
+		want("no DNS", "python3 -c 'import socket; socket.getaddrinfo(\"example.com\", 80)' 2>/dev/null", 1)
+		self := "python3 -c 'import socket; s = socket.create_server((\"127.0.0.1\", 0)); socket.create_connection(s.getsockname(), 3)' 2>/dev/null"
+		if loopback {
+			want("its own loopback", self, 0)
+		} else {
+			want("no loopback", self, 1)
+		}
+		want("no capability", "grep -q 'CapEff:.*0000000000000000' /proc/self/status && grep -q 'CapPrm:.*0000000000000000' /proc/self/status && grep -q 'CapAmb:.*0000000000000000' /proc/self/status", 0)
+		want("no new privileges", "grep -q 'NoNewPrivs:.*1' /proc/self/status", 0)
+		want("no way to change the network", "ip link add x type dummy 2>/dev/null || exit 7", 7)
+		if n := reached.Load(); n > 1 {
+			t.Errorf("the host was reached %d times", n-1)
+		}
+	}
 	if !p.FilesExposed() {
 		want("no file of the host", "test ! -e "+t.TempDir(), 0)
 		want("a read-only system", "touch /usr/x 2>/dev/null; test ! -e /usr/x", 0)
