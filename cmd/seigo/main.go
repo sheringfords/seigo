@@ -17,6 +17,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/sheringfords/seigo/internal/adapters/effect"
 	"github.com/sheringfords/seigo/internal/airlock"
 	"github.com/sheringfords/seigo/internal/alert"
 	"github.com/sheringfords/seigo/internal/config"
@@ -179,7 +180,7 @@ Usage:
   seigo [--state <dir>] [--webhook <url>] <command> [args...]
 
 Commands:
-  seigo init [--harness claude|codex|cursor|openclaw] [--service launchd|systemd] [--state <dir>]
+  seigo init [--harness claude|codex|cursor|openclaw|t3code|rex|executor [--write]] [--service launchd|systemd] [--state <dir>]
   seigo run <action> [--key <idempotency-key>] [--input k=v ...] [--approve] [--state <dir>] [--webhook <url>]
   seigo status <run-id> [--state <dir>]
   seigo list [--limit N] [--state <dir>]
@@ -200,6 +201,7 @@ Commands:
   seigo tx <begin|step|commit-step|commit|compensate|repair|resolve|status|list> [args...]
   seigo quarantine <agent-or-run-id> [--reason "..."] [--state <dir>]
   seigo doctor [--state <dir>]
+  seigo doctor --verify-first-op          (send one operation the whole way: gate, approval, retry, evidence; --target and --tool use a running server)
   seigo doctor --remote [--server http://127.0.0.1:7700]   (check a running server for unattended agents; token in SEIGO_TOKEN)
   seigo wrap <claude|codex|cursor|generic> [--scope <name>] [--state <dir>] -- <mcp-cmd> [args...]
   seigo serve [--listen 127.0.0.1:7700] [--dsn postgres://...] [--agent-token <tok>] [--agent-tokens name:tok,...] [--operator-token <tok>] [--allow-insecure-no-auth]
@@ -830,12 +832,41 @@ func cmdDoctor(args []string) int {
 	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
 	stateFlag := fs.String("state", "", "shared state directory")
 	remote := fs.Bool("remote", false, "check that a running server fits the unattended remote worker profile")
-	base := fs.String("server", defaultServer(), "Seigo server URL for --remote (or set SEIGO_SERVER)")
+	base := fs.String("server", defaultServer(), "Seigo server URL for --remote and --target (or set SEIGO_SERVER)")
+	first := fs.Bool("verify-first-op", false, "send one operation the whole way and check gate, retry and evidence; without --target on a server of its own with a stand-in target")
+	target := fs.String("target", "", "verify-first-op: use this target of the server at --server. The operation is REAL; SEIGO_TOKEN is the agent's token")
+	tool := fs.String("tool", "", "verify-first-op: the MCP tool to call on --target")
+	toolArgs := fs.String("arguments", "{}", "verify-first-op: JSON arguments of --tool")
+	key := fs.String("key", "", "verify-first-op: the key of an earlier attempt, to continue it")
+	authority := fs.String("authority-key", "", "verify-first-op: the server's signing.pub, to check the evidence against")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
 	if *remote {
 		return doctorRemote(*base, os.Stdout)
+	}
+	if *first {
+		serverGiven := false
+		fs.Visit(func(f *flag.Flag) { serverGiven = serverGiven || f.Name == "server" })
+		if (*target == "") != (*tool == "") || *target == "" && (serverGiven || *key != "" || *authority != "") {
+			fmt.Fprintln(os.Stderr, "error: a running server needs --target and --tool: the operation is real, so you choose it")
+			return 2
+		}
+		self, err := os.Executable()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			return 1
+		}
+		check := &firstOp{out: os.Stdout, bin: self}
+		fmt.Printf("Seigo Doctor (v%s): first operation\n", version)
+		if *target == "" {
+			return check.own(context.Background())
+		}
+		if *key == "" {
+			*key = "first-op-" + randomToken()[:16]
+		}
+		return check.running(context.Background(), *base, os.Getenv("SEIGO_TOKEN"), *key, *authority,
+			effect.Call{Target: *target, Tool: *tool, Arguments: json.RawMessage(*toolArgs)})
 	}
 
 	wd := workDir()
