@@ -24,8 +24,8 @@ import (
 // A token is base64url(JCS(payload)) + "." + base64url(Ed25519 signature
 // over "seigo.approval.v1\x00" + JCS(payload)), signed by the server's
 // identity. It binds one approver to one run's admitted descriptor
-// (run_id, input_hash) under the current authority incarnation, and its
-// jti can be consumed once: the consumption is a transactional KV insert.
+// (run_id, input_hash) under the server's current key, and its jti
+// can be consumed once: the consumption is a transactional KV insert.
 // Every approval goes through a token; an approval without one mints and
 // consumes a token internally, so the same checks and the same signed
 // record apply to every path (REST approve, webhook callback).

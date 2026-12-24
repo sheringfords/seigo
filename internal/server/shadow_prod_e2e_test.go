@@ -598,6 +598,13 @@ func TestShadowPromotionRefusedWhenProductionMoved(t *testing.T) {
 			t.Policy = &config.PolicyConfig{DenyIf: []string{"amount > 6000"}}
 			w.cfg.Targets["stripe"] = t
 		}, "witness_invalid"},
+		"signing key": {func(w *shadowWorld) {
+			next, _, err := proof.LoadOrCreateIdentity(w.t.TempDir())
+			if err != nil {
+				w.t.Fatal(err)
+			}
+			*w.opts.Identity = *next
+		}, "witness_invalid"},
 		"authority": {func(w *shadowWorld) { w.opts.Identity.AuthorityIncarnation++ }, "witness_invalid"},
 	} {
 		t.Run(name, func(t *testing.T) {

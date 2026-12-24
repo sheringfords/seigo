@@ -65,6 +65,14 @@ def main():
         except ValueError:
             continue
         raise AssertionError("accepted tampered receipt")
+    events = vectors["receipt_events"]
+    for case in events["cases"]:
+        try:
+            accepted = verify_receipt(json.dumps(case["bundle"]), events["trusted_public_key_pem"], events["descriptor"])
+        except ValueError:
+            accepted = False
+        assert accepted is case["accept"], "event schemas: " + case["name"]
+    assert len(events["cases"]) == 7
     print("PASS seigo.conformance.v1: JCS, namespaced keys, downstream keys, fences, pinned Ed25519 receipt and tamper rejection")
     profile_vectors()
     workflow_vectors()

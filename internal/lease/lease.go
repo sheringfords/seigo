@@ -80,7 +80,6 @@ type Manager struct {
 	identity                *proof.Identity
 	reg                     *leaseRegistry
 	now                     func() time.Time
-	MinAuthorityIncarnation uint64
 }
 
 // NewManager creates an in-memory lease Manager backed by Seigo's Ed25519 signing identity.
@@ -495,9 +494,6 @@ func (m *Manager) AuthorizeAndConsumeWithContext(l *Lease, actx AuthContext) err
 	}
 	if err := m.VerifySignature(*l); err != nil {
 		return err
-	}
-	if m.MinAuthorityIncarnation > 0 && l.AuthorityIncarnation < m.MinAuthorityIncarnation {
-		return ErrStaleAuthorityIncarnation
 	}
 	if actx.Now.IsZero() {
 		actx.Now = m.now()

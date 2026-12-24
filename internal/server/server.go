@@ -545,7 +545,7 @@ func (s *Server) handleApproveRun(w http.ResponseWriter, r *http.Request) {
 // approveRun approves one AWAITING_APPROVAL run. token is an optional
 // signed approval token (see approval_token.go); without one a token is
 // minted for actor and consumed here, so every approval is bound to
-// (run, input hash, authority incarnation, approver) and used once.
+// (run, input hash, approver) and used once.
 func (s *Server) approveRun(w http.ResponseWriter, r *http.Request, id string, principal authPrincipal, actor, token string) {
 	// Visibility first: engine.GetRun recovers a stale run (a state change),
 	// which a caller of another tenant must not be able to trigger.
