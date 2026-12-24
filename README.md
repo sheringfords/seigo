@@ -63,9 +63,21 @@ The script builds a small billing app and demonstrates four blocked failures wit
 mkdir seigo-demo && cd seigo-demo
 seigo init --state .seigo
 seigo example-target &
-export SEIGO_AGENT_TOKEN=$(openssl rand -hex 24)
-export SEIGO_OPERATOR_TOKEN=$(openssl rand -hex 24)
-seigo serve --listen 127.0.0.1:7700 --state .seigo
+
+export SEIGO_AGENT_TOKEN=$(openssl rand -hex 24) SEIGO_OPERATOR_TOKEN=$(openssl rand -hex 24)
+seigo serve --listen 127.0.0.1:7700 --state .seigo &
+sleep 2
+
+# Policy in seigo.yaml allows amount=50 and holds amount=500 for approval.
+pay() { curl -sS http://127.0.0.1:7700/proxy/default/pay -H "Authorization: Bearer $SEIGO_AGENT_TOKEN" \
+          -H "X-Seigo-Key: $1" -H "Content-Type: application/json" -d "{\"amount\": $2}"; echo; }
+pay order-1 50
+pay order-1 50                     # answered from the record: target sees one call
+pay order-2 500 | tee held.json    # held: "approval_required"
+
+# Approve as an operator.
+RUN=$(sed 's/.*"run_id":"\([^"]*\)".*/\1/' held.json)
+curl -sS -X POST -H "Authorization: Bearer $SEIGO_OPERATOR_TOKEN" http://127.0.0.1:7700/v1/runs/$RUN/approve; echo
 ```
 
 Add your own HTTP API or MCP server under `targets:` in `seigo.yaml`. Pass `--dsn postgres://...` (or `SEIGO_DSN`) to use PostgreSQL instead of SQLite WAL. Use `seigo-inspect` for a loopback-only, read-only dashboard over runs, sagas, receipts, and live SSE events. See [docs/operations.md](docs/operations.md) for backup, restore, and key rotation.

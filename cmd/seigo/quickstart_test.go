@@ -51,7 +51,7 @@ func TestREADMEQuickstart(t *testing.T) {
 	}
 	var script strings.Builder
 	server, target := freeAddr(t), freeAddr(t)
-	for _, title := range []string{"### 2. Do it yourself", "### 3. Connect a harness", "### 4. Verify a signed receipt"} {
+	for _, title := range []string{"### 3. Start a local control plane", "### 4. Connect an agent harness", "### 5. Verify a signed receipt"} {
 		_, section, ok := strings.Cut(string(raw), title)
 		if !ok {
 			t.Fatalf("the README has no %q", title)
