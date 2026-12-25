@@ -1,12 +1,16 @@
 package reconcile
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -19,7 +23,7 @@ type StripeDriver struct {
 	APIKey      string
 	APIKeyEnv   string // defaults to STRIPE_API_KEY
 	Resource    string // refunds | charges | payment_intents
-	MetadataKey string // defaults to seigo_key
+	MetadataKey string // defaults to seigo_key; see StampStripe
 	Timeout     time.Duration
 	Client      *http.Client
 }
@@ -47,8 +51,7 @@ func (d *StripeDriver) baseURL() string {
 
 // NewDispatchRequest builds a Stripe API request with Authorization and Idempotency-Key headers.
 func (d *StripeDriver) NewDispatchRequest(ctx context.Context, method, path string, body io.Reader, idempotencyKey string) (*http.Request, error) {
-	url := d.baseURL() + "/" + strings.TrimLeft(path, "/")
-	req, err := http.NewRequestWithContext(ctx, method, url, body)
+	req, err := http.NewRequestWithContext(ctx, method, d.baseURL()+"/"+strings.TrimLeft(path, "/"), body)
 	if err != nil {
 		return nil, err
 	}
@@ -79,107 +82,153 @@ func (d *StripeDriver) Probe(ctx context.Context, req ProbeRequest) ProbeResult 
 		}
 	}
 
-	probeURL := fmt.Sprintf("%s/v1/%s?limit=100", d.baseURL(), resource)
-	httpReq, err := http.NewRequestWithContext(probeCtx, http.MethodGet, probeURL, nil)
+	metaKey := StripeMetadataKey(d.MetadataKey)
+	client := probeClient(d.Client, timeout)
+	evidence := map[string]any{"resource": resource}
+	result := func(v Verdict, reason string) ProbeResult {
+		return ProbeResult{Verdict: v, Driver: d.Name(), Reason: reason, Evidence: evidence, DurationMS: time.Since(start).Milliseconds()}
+	}
+
+	query := url.Values{"limit": {"100"}}
+	if since, ok := req.notBefore(); ok {
+		query.Set("created[gte]", strconv.FormatInt(since.Unix(), 10))
+	}
+	checked := 0
+	for range maxStripePages {
+		page, err := d.list(probeCtx, client, resource, query, req)
+		if err != nil {
+			return result(VerdictInconclusive, err.Error())
+		}
+		for _, item := range page.Data {
+			if (req.IdempotencyKey != "" && (item.IdempotencyKey == req.IdempotencyKey || item.Metadata[metaKey] == req.IdempotencyKey)) ||
+				(req.RunID != "" && item.Metadata[stripeRunIDKey] == req.RunID) {
+				evidence["object_id"], evidence["status"] = item.ID, item.Status
+				return result(VerdictConfirmedCommitted, fmt.Sprintf("Stripe %s object %s (status=%s) matched key %s", resource, item.ID, item.Status, req.IdempotencyKey))
+			}
+		}
+		checked += len(page.Data)
+		evidence["checked"] = checked
+		if page.HasMore == nil {
+			return result(VerdictInconclusive, fmt.Sprintf("Stripe %s list does not say whether it is complete", resource))
+		}
+		if !*page.HasMore {
+			// Without a stamp of its own the object could be in the list and not
+			// be recognised: that nothing matches proves nothing.
+			if req.MetadataStamp == "" || req.MetadataStamp != metaKey || req.IdempotencyKey == "" {
+				return result(VerdictInconclusive, fmt.Sprintf("no Stripe %s object matches, but the call was not sent with metadata[%s], so its object could not be recognised", resource, metaKey))
+			}
+			return result(VerdictConfirmedAbsent, fmt.Sprintf("Stripe %s list (%d items, complete) contains no object with metadata[%s]=%s", resource, checked, metaKey, req.IdempotencyKey))
+		}
+		last := ""
+		if n := len(page.Data); n > 0 {
+			last = page.Data[n-1].ID
+		}
+		if last == "" || last == query.Get("starting_after") {
+			break
+		}
+		query.Set("starting_after", last)
+	}
+	evidence["has_more"] = true
+	return result(VerdictInconclusive, fmt.Sprintf("Stripe %s list truncated (has_more=true); cannot conclusively prove absence", resource))
+}
+
+const (
+	maxStripePages = 20
+	maxStripePage  = 8 << 20
+	stripeRunIDKey = "seigo_run_id"
+)
+
+type stripeList struct {
+	HasMore *bool `json:"has_more"`
+	Data    []struct {
+		ID             string            `json:"id"`
+		Status         string            `json:"status"`
+		IdempotencyKey string            `json:"idempotency_key"`
+		Metadata       map[string]string `json:"metadata"`
+	} `json:"data"`
+}
+
+func (d *StripeDriver) list(ctx context.Context, client *http.Client, resource string, query url.Values, req ProbeRequest) (*stripeList, error) {
+	probeURL := fmt.Sprintf("%s/v1/%s?%s", d.baseURL(), resource, query.Encode())
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, probeURL, nil)
 	if err != nil {
-		return ProbeResult{Verdict: VerdictInconclusive, Driver: d.Name(), Reason: err.Error(), DurationMS: time.Since(start).Milliseconds()}
+		return nil, err
 	}
 	if key := d.apiKey(); key != "" {
 		httpReq.Header.Set("Authorization", "Bearer "+key)
 	}
-	if req.IdempotencyKey != "" {
-		httpReq.Header.Set("Idempotency-Key", req.IdempotencyKey)
+	if req.StripeAccount != "" {
+		httpReq.Header.Set("Stripe-Account", req.StripeAccount)
 	}
-
-	client := probeClient(d.Client, timeout)
 	resp, err := client.Do(httpReq)
-	durMS := time.Since(start).Milliseconds()
 	if err != nil {
-		return ProbeResult{
-			Verdict:    VerdictInconclusive,
-			Driver:     d.Name(),
-			Reason:     fmt.Sprintf("Stripe GET %s failed: %v", probeURL, err),
-			DurationMS: durMS,
-		}
+		return nil, fmt.Errorf("Stripe GET %s failed: %v", probeURL, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxStripePage+1))
+	if err != nil || len(body) > maxStripePage || resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("Stripe GET %s returned HTTP %d or an unreadable body", probeURL, resp.StatusCode)
+	}
+	var page stripeList
+	if err := json.Unmarshal(body, &page); err != nil {
+		return nil, fmt.Errorf("decode Stripe %s list: %v", resource, err)
+	}
+	return &page, nil
+}
 
-	body, readErr := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
-	if readErr != nil || resp.StatusCode != http.StatusOK {
-		return ProbeResult{
-			Verdict: VerdictInconclusive,
-			Driver:  d.Name(),
-			Reason:  fmt.Sprintf("Stripe GET %s returned HTTP %d", probeURL, resp.StatusCode),
-			Evidence: map[string]any{
-				"resource":    resource,
-				"http_status": resp.StatusCode,
-			},
-			DurationMS: durMS,
+// StripeMetadataKey is the metadata key that holds the operation key.
+func StripeMetadataKey(configured string) string {
+	if k := strings.TrimSpace(configured); k != "" {
+		return k
+	}
+	return "seigo_key"
+}
+
+// StripeStampKeys are the metadata keys that StampStripe writes.
+func StripeStampKeys(metadataKey string) []string { return []string{metadataKey, stripeRunIDKey} }
+
+// StampsStripeCall reports whether a request creates an object of the resource
+// that a probe lists. Another call must not be stamped: the probe would look for
+// it in the wrong list.
+func StampsStripeCall(method, path, resource string) bool {
+	return method == http.MethodPost && path == "/v1/"+strings.Trim(strings.TrimSpace(resource), "/")
+}
+
+// StampStripe adds the operation key and the run ID to the metadata of a create
+// call, so that a probe can recognise the object. The result depends only on
+// the arguments: a retry sends the same bytes, as Stripe requires for one
+// idempotency key.
+func StampStripe(body []byte, form bool, metadataKey, operationKey, runID string) ([]byte, error) {
+	if form {
+		stamp := url.Values{}
+		stamp.Set("metadata["+metadataKey+"]", operationKey)
+		stamp.Set("metadata["+stripeRunIDKey+"]", runID)
+		if len(bytes.TrimSpace(body)) == 0 {
+			return []byte(stamp.Encode()), nil
+		}
+		return append(append(bytes.Clone(body), '&'), stamp.Encode()...), nil
+	}
+	var doc map[string]json.RawMessage
+	if err := json.Unmarshal(body, &doc); err != nil || doc == nil {
+		return nil, errors.New("the body is not a JSON object")
+	}
+	meta := map[string]json.RawMessage{}
+	if raw, ok := doc["metadata"]; ok {
+		if err := json.Unmarshal(raw, &meta); err != nil || meta == nil {
+			return nil, errors.New("metadata is not an object")
 		}
 	}
-
-	var listResp struct {
-		HasMore bool `json:"has_more"`
-		Data    []struct {
-			ID             string            `json:"id"`
-			Status         string            `json:"status"`
-			IdempotencyKey string            `json:"idempotency_key"`
-			Metadata       map[string]string `json:"metadata"`
-		} `json:"data"`
-	}
-	if err := json.Unmarshal(body, &listResp); err != nil {
-		return ProbeResult{
-			Verdict:    VerdictInconclusive,
-			Driver:     d.Name(),
-			Reason:     fmt.Sprintf("decode Stripe %s list: %v", resource, err),
-			DurationMS: durMS,
+	for k, v := range map[string]string{metadataKey: operationKey, stripeRunIDKey: runID} {
+		raw, err := json.Marshal(v)
+		if err != nil {
+			return nil, err
 		}
+		meta[k] = raw
 	}
-
-	metaKey := strings.TrimSpace(d.MetadataKey)
-	if metaKey == "" {
-		metaKey = "seigo_key"
+	raw, err := json.Marshal(meta)
+	if err != nil {
+		return nil, err
 	}
-
-	for _, item := range listResp.Data {
-		if (req.IdempotencyKey != "" && (item.IdempotencyKey == req.IdempotencyKey || item.Metadata[metaKey] == req.IdempotencyKey)) ||
-			(req.RunID != "" && item.Metadata["seigo_run_id"] == req.RunID) {
-			return ProbeResult{
-				Verdict: VerdictConfirmedCommitted,
-				Driver:  d.Name(),
-				Reason:  fmt.Sprintf("Stripe %s object %s (status=%s) matched key %s", resource, item.ID, item.Status, req.IdempotencyKey),
-				Evidence: map[string]any{
-					"resource":  resource,
-					"object_id": item.ID,
-					"status":    item.Status,
-				},
-				DurationMS: durMS,
-			}
-		}
-	}
-
-	if listResp.HasMore {
-		return ProbeResult{
-			Verdict: VerdictInconclusive,
-			Driver:  d.Name(),
-			Reason:  fmt.Sprintf("Stripe %s list truncated (has_more=true); cannot conclusively prove absence", resource),
-			Evidence: map[string]any{
-				"resource": resource,
-				"checked":  len(listResp.Data),
-				"has_more": true,
-			},
-			DurationMS: durMS,
-		}
-	}
-
-	return ProbeResult{
-		Verdict: VerdictConfirmedAbsent,
-		Driver:  d.Name(),
-		Reason:  fmt.Sprintf("Stripe %s list (%d items, has_more=false) contains no object matching %s", resource, len(listResp.Data), req.IdempotencyKey),
-		Evidence: map[string]any{
-			"resource": resource,
-			"checked":  len(listResp.Data),
-		},
-		DurationMS: durMS,
-	}
+	doc["metadata"] = raw
+	return json.Marshal(doc)
 }

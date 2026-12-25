@@ -678,7 +678,8 @@ func (s *Server) forwardCachedPassthrough(w http.ResponseWriter, r *http.Request
 		Body                     []byte
 		Headers                  map[string]string
 		MCPHeaders               http.Header
-	}{r.Method, upstream, r.Header.Get("Content-Type"), body, target.Headers, mcpHeaders})
+		StripeAccount            []string
+	}{r.Method, upstream, r.Header.Get("Content-Type"), body, target.Headers, mcpHeaders, r.Header.Values(headerStripeAccount)})
 	hash := sha256.Sum256(descriptor)
 	// T13: the key covers tenant, reader scope, tool/schema version (the
 	// target's registered configuration), canonical request, the requested

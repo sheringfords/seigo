@@ -3,7 +3,11 @@ package server
 import (
 	"context"
 	"errors"
+	"net/http"
 
+	"github.com/sheringfords/seigo/internal/admission"
+	"github.com/sheringfords/seigo/internal/engine"
+	"github.com/sheringfords/seigo/internal/feedback"
 	"github.com/sheringfords/seigo/internal/protocol"
 	"github.com/sheringfords/seigo/internal/store"
 )
@@ -53,9 +57,14 @@ func (s *Server) resolveDerivedKey(ctx context.Context, tenantID string, p authP
 	return scopedCanon, nil
 }
 
-// restDerivedKeyInput is the RFC-006 derived key input of a REST effect.
-func restDerivedKeyInput(p authPrincipal, targetName, method, opPath string, body []byte) (protocol.KeyInput, error) {
-	args, err := protocol.RESTKeyArguments(body)
+// restDerivedKeyInput is the RFC-006 derived key input of a REST effect. form
+// is the canonical form body, if the body is one.
+func restDerivedKeyInput(p authPrincipal, targetName, method, opPath string, body []byte, form, stripeAccount string) (protocol.KeyInput, error) {
+	var headers map[string]string
+	if stripeAccount != "" {
+		headers = map[string]string{"stripe-account": stripeAccount}
+	}
+	args, err := protocol.RESTRequestKeyArguments(body, form, headers)
 	if err != nil {
 		return protocol.KeyInput{}, err
 	}
@@ -63,6 +72,53 @@ func restDerivedKeyInput(p authPrincipal, targetName, method, opPath string, bod
 }
 
 // mcpDerivedKeyInput is the RFC-006 derived key input of an HTTP-MCP tool call.
-func mcpDerivedKeyInput(p authPrincipal, targetName, tool string, args []byte) protocol.KeyInput {
-	return protocol.KeyInput{Principal: keyPrincipal(p), Target: "mcp:" + targetName, Tool: tool, Arguments: args}
+func mcpDerivedKeyInput(p authPrincipal, targetName, tool string, args []byte, occurrence int) protocol.KeyInput {
+	return protocol.KeyInput{Principal: keyPrincipal(p), Target: "mcp:" + targetName, Tool: tool, Arguments: args, Occurrence: occurrence}
+}
+
+// gateNewMCPCall refuses a call that would be a new run under scopedKey but must
+// not become one: a tool that the target does not have, or a repeated intent
+// whose previous occurrence (previousKey, if any) is not settled. It returns
+// false when it has written the answer.
+func (s *Server) gateNewMCPCall(w http.ResponseWriter, ctx context.Context, targetName, tool, scopedKey, previousKey string) bool {
+	fail := func(err error) bool {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "idempotency key lookup failed", "detail": err.Error()})
+		return false
+	}
+	if _, err := s.store.GetRunByIdempotencyKey(ctx, scopedKey); err == nil {
+		return true
+	} else if !errors.Is(err, store.ErrNotFound) {
+		return fail(err)
+	}
+	gone, err := admission.ToolVanished(ctx, s.store, targetName, tool)
+	if err != nil {
+		return fail(err)
+	}
+	if gone {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": feedback.CodeUnknownTool})
+		return false
+	}
+	if previousKey == "" {
+		return true
+	}
+	previous, err := s.store.GetRunByIdempotencyKey(ctx, previousKey)
+	if errors.Is(err, store.ErrNotFound) {
+		previous = nil
+	} else if err != nil {
+		return fail(err)
+	}
+	refusal := feedback.OpenOccurrence(previous)
+	if refusal == nil {
+		return true
+	}
+	status := http.StatusConflict
+	if previous != nil {
+		w.Header().Set(protocol.HeaderRunID, previous.ID)
+		w.Header().Set(protocol.HeaderState, previous.State)
+		if previous.State == engine.StateAwaitingApproval {
+			status = http.StatusAccepted
+		}
+	}
+	writeJSON(w, status, refusal)
+	return false
 }

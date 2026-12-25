@@ -32,6 +32,12 @@ func (d *SQLDriver) Probe(ctx context.Context, req ProbeRequest) ProbeResult {
 	probeCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
+	// PostgreSQL needs the checks of its own driver before "absent" means it.
+	switch strings.TrimSpace(d.DriverName) {
+	case "pgx", "pgx/v5", "postgres":
+		return (&PostgresDriver{DSN: d.DSN, Query: d.Query, Args: d.Args, Timeout: d.Timeout}).Probe(ctx, req)
+	}
+
 	query := strings.TrimSpace(d.Query)
 	if !isReadOnlySQL(query) {
 		return ProbeResult{

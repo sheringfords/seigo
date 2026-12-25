@@ -21,6 +21,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/sheringfords/seigo/internal/feedback"
 	"github.com/sheringfords/seigo/internal/protocol"
 )
 
@@ -301,11 +302,14 @@ func classify(resp *http.Response, raw []byte, mcp bool) Result {
 	r := Result{RunID: h.Get("X-Seigo-Run-Id"), State: h.Get("X-Seigo-State"), Status: resp.StatusCode,
 		Deduplicated: h.Get("X-Seigo-Deduplicated") == "true", Cached: h.Get("X-Seigo-Speculation-Cache") == "hit"}
 	r.Durable = r.State != ""
-	ok := resp.StatusCode >= 200 && resp.StatusCode < 300
+	status, raw := feedback.Unframe(h, resp.StatusCode, raw)
+	r.Status = status
+	ok := status >= 200 && status < 300
 	own := func() {
 		var b struct {
 			Error  json.RawMessage `json:"error"`
 			Detail string          `json:"detail"`
+			Say    string          `json:"message"`
 			Reason string          `json:"reason"`
 			RunID  string          `json:"run_id"`
 			State  string          `json:"state"`
@@ -321,6 +325,8 @@ func classify(resp *http.Response, raw []byte, mcp bool) Result {
 			r.Detail = b.Detail
 		} else if b.Reason != "" {
 			r.Detail = b.Reason
+		} else if b.Say != "" {
+			r.Detail = b.Say
 		}
 		if r.RunID == "" {
 			r.RunID = b.RunID
@@ -355,7 +361,7 @@ func classify(resp *http.Response, raw []byte, mcp bool) Result {
 		}
 	}
 	own()
-	switch s := resp.StatusCode; {
+	switch s := status; {
 	case s == http.StatusConflict && !settledConflicts[r.Code], s == http.StatusRequestTimeout, s == http.StatusTooManyRequests, s >= 500:
 		r.Outcome = Retry
 	default:

@@ -177,8 +177,9 @@ func TestPhase2AuthRoleSeparationSelfApprovalRedactionAndHTTPBoundaries(t *testi
 	}
 	resp = doReq(http.MethodPost, "/proxy/pay/redirect", "tok-agent-1", `{"amount":10}`, "")
 	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusFound {
-		t.Fatalf("M4: expected 302 returned without following redirect, got %d", resp.StatusCode)
+	// A redirect after a write often means that it worked, so it is not final.
+	if resp.StatusCode != http.StatusBadGateway || resp.Header.Get("X-Seigo-State") != "UNCERTAIN" {
+		t.Fatalf("M4: expected an uncertain outcome without following the redirect, got %d", resp.StatusCode)
 	}
 
 	// M6: Recursive redaction hides nested password and api_key in GET /v1/runs/{id}!

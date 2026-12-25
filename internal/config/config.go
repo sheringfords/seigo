@@ -21,11 +21,17 @@ const (
 	DefaultConfigFile = "seigo.yaml"
 	DefaultStateDir   = ".seigo"
 	DefaultTimeout    = 60 * time.Second
+	// MaxTargetTimeout bounds one call to a target. A caller that hangs up does
+	// not end a write, so this is what does.
+	MaxTargetTimeout = 10 * time.Minute
 )
 
 var validActionName = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{1,63}$`)
 
 var validProbeInput = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_]{0,63}$`)
+
+// stripeMetadataKey is what Stripe accepts as a metadata key and a form can name.
+var stripeMetadataKey = regexp.MustCompile(`^[A-Za-z0-9_-]{1,40}$`)
 var reconcileGitOID = regexp.MustCompile(`^(?:[0-9a-f]{40}|[0-9a-f]{64})$`)
 var reconcileEnvName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 var reconcileStateField = regexp.MustCompile(`\{\{\s*\.([A-Za-z_][A-Za-z0-9_]*)\s*\}\}`)
@@ -207,6 +213,29 @@ type TargetConfig struct {
 	// logging/setLevel). Any other method other than tools/call is refused.
 	// tools/call cannot be listed.
 	MCPPassthroughMethods []string `yaml:"mcp_passthrough_methods,omitempty"`
+	// AgentFeedback decides how much a refusal tells the agent.
+	AgentFeedback *AgentFeedbackConfig `yaml:"agent_feedback,omitempty"`
+}
+
+// Disclosure levels of agent_feedback, from the least to the most.
+const (
+	DiscloseNone     = "none"      // only that the call was refused
+	DiscloseClass    = "class"     // and which argument it was judged by (the default)
+	DiscloseRuleID   = "rule_id"   // and a stable name of the rule
+	DiscloseRuleText = "rule_text" // and the rule itself, with its threshold
+)
+
+// AgentFeedbackConfig is the agent_feedback block of a target.
+type AgentFeedbackConfig struct {
+	Disclosure string `yaml:"disclosure,omitempty"`
+}
+
+// Disclosure is the level in force for the target.
+func (t TargetConfig) Disclosure() string {
+	if t.AgentFeedback == nil || t.AgentFeedback.Disclosure == "" {
+		return DiscloseClass
+	}
+	return t.AgentFeedback.Disclosure
 }
 
 // Action defines a named, operator-configured consequential operation.
@@ -258,6 +287,10 @@ type ReconcileConfig struct {
 	APIKeyEnv   string `yaml:"api_key_env,omitempty"`
 	Resource    string `yaml:"resource,omitempty"` // "refunds", "charges", "payment_intents"
 	MetadataKey string `yaml:"metadata_key,omitempty"`
+	// StampMetadata lets /proxy add metadata[<metadata_key>] and
+	// metadata[seigo_run_id] to a call that creates a Resource. Only then can
+	// the stripe driver prove that a call had no effect.
+	StampMetadata bool `yaml:"stamp_metadata,omitempty"`
 	// GitHub driver fields
 	Repo     string `yaml:"repo,omitempty"` // "owner/repo"
 	Token    string `yaml:"token,omitempty"`
@@ -455,11 +488,19 @@ func (c *Config) Validate() error {
 			if err != nil || d <= 0 {
 				return fmt.Errorf("target %q: invalid timeout %q", name, tgt.Timeout)
 			}
+			if d > MaxTargetTimeout {
+				return fmt.Errorf("target %q: timeout %q is over the limit of %s", name, tgt.Timeout, MaxTargetTimeout)
+			}
 		}
 		if tgt.Policy != nil {
 			if err := validatePolicyConfig("target "+name, tgt.Policy); err != nil {
 				return err
 			}
+		}
+		switch tgt.Disclosure() {
+		case DiscloseNone, DiscloseClass, DiscloseRuleID, DiscloseRuleText:
+		default:
+			return fmt.Errorf("target %q: agent_feedback.disclosure must be none, class, rule_id or rule_text", name)
 		}
 		if tgt.Reconcile != nil {
 			if err := validateReconcileConfig("target "+name, tgt.Reconcile); err != nil {
@@ -600,6 +641,9 @@ func validateReconcileConfig(actionName string, rc *ReconcileConfig) error {
 	case "stripe":
 		if strings.TrimSpace(rc.Resource) == "" {
 			return fmt.Errorf("action %q reconcile.resource is required for stripe driver", actionName)
+		}
+		if rc.MetadataKey != "" && !stripeMetadataKey.MatchString(rc.MetadataKey) {
+			return fmt.Errorf("action %q reconcile.metadata_key must be 1 to 40 letters, digits, _ or -", actionName)
 		}
 	case "github":
 		if strings.TrimSpace(rc.Repo) == "" {

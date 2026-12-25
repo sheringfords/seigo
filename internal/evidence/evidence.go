@@ -19,7 +19,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/sheringfords/seigo/internal/protocol"
+	"github.com/sheringfords/seigo/internal/canonjson"
 )
 
 const (
@@ -61,7 +61,7 @@ type Bundle struct {
 // Digest covers everything but the signature.
 func (b Bundle) Digest() (string, error) {
 	b.Signature = ""
-	raw, err := protocol.JCSValue(b)
+	raw, err := canonjson.JCSValue(b)
 	if err != nil {
 		return "", fmt.Errorf("evidence: %w", err)
 	}

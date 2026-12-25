@@ -86,16 +86,16 @@ export class SeigoClient {
     const runId = typeof data.run_id === "string" ? data.run_id : undefined;
 
     if (status === 202 || data.approval_required === true) {
-      throw new ApprovalRequiredError(String(data.reason ?? "approval required"), status, runId, data);
+      throw new ApprovalRequiredError(String(data.reason ?? data.message ?? "approval required"), status, runId, data);
     }
     if (status === 403 || data.error === "policy_denied") {
-      throw new PolicyDeniedError(String(data.detail ?? data.error ?? "policy denied"), status, runId, data);
+      throw new PolicyDeniedError(String(data.detail ?? data.message ?? data.error ?? "policy denied"), status, runId, data);
     }
     if (status === 503 || data.error === "circuit_breaker_open") {
-      throw new CircuitBreakerOpenError(String(data.detail ?? data.error ?? "circuit breaker open"), status, runId, data);
+      throw new CircuitBreakerOpenError(String(data.detail ?? data.message ?? data.error ?? "circuit breaker open"), status, runId, data);
     }
     if (status === 409 || status === 502 || data.state === "UNCERTAIN" || data.blocked_blind_replay === true) {
-      throw new UncertainError(String(data.detail ?? data.error ?? "uncertain outcome"), status, runId, data);
+      throw new UncertainError(String(data.detail ?? data.message ?? data.error ?? "uncertain outcome"), status, runId, data);
     }
     if (status >= 400) {
       throw new SeigoError(`seigo proxy HTTP ${status}`, status, runId, data);

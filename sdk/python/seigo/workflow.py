@@ -16,7 +16,7 @@ _SETTLED_CONFLICTS = {"stale_epoch_replay", "epoch_abandoned", "business_intent_
                       "stored_request_corrupt", "semantic_snapshot_drift", "idempotency_conflict"}
 # Refusals that Seigo gives after it looked for a run under the step's key. Any
 # other says nothing about earlier attempts, whose effect may have happened.
-_ABSENT = {"policy_denied"}
+_ABSENT = {"policy_denied", "missing_operand", "unknown_tool"}
 
 
 def step_key(engine, namespace, workflow_id, step_id):
@@ -30,8 +30,25 @@ def step_key(engine, namespace, workflow_id, step_id):
     return "wf1_" + h.hexdigest()
 
 
+def _unframe(status, headers, body):
+    """An answer of Seigo's own on /mcp/ is a JSON-RPC response, often with status
+    200. X-Seigo-Status, which a target cannot set, has the status it stands for."""
+    try:
+        status = int(headers.get("X-Seigo-Status") or "")
+    except ValueError:
+        return status, body
+    try:
+        part = body["result"]["structuredContent"] if "result" in body else body["error"]["data"]
+        envelope = part["seigo"]
+        settled = envelope["outcome"] in ("done", "awaiting_approval")
+        return status, dict(envelope, error="" if settled else envelope["code"])
+    except (KeyError, TypeError):
+        return status, body
+
+
 def classify(status, headers, body):
     """Return (outcome, code). The state header is Seigo's own; the body may be the target's."""
+    status, body = _unframe(status, headers, body)
     state = headers.get("X-Seigo-State") or ""
     ok = 200 <= status < 300
     if state in ("REPORTED_SUCCESS", "VERIFIED"):

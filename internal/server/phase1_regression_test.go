@@ -139,15 +139,15 @@ func TestPhase1RegressionsHTTP4xxMCPErrorReplayIDAndRateLimitOffByOne(t *testing
 		t.Fatalf("H3 MCP replay failed to rewrite JSON-RPC id to 202, got %d", rpcOut.ID)
 	}
 
-	// C3: HTTP MCP with RequireApproval MUST return 202 and make ZERO upstream calls before approval!
+	// C3: HTTP MCP with RequireApproval MUST hold the call and make ZERO upstream calls before approval!
 	beforeCalls := mcpUpstreamCalls.Load()
 	mg, err := http.Post(ts.URL+"/mcp/mcp_gated", "application/json", strings.NewReader(`{"jsonrpc":"2.0","id":301,"method":"tools/call","params":{"name":"ok_tool","arguments":{"k":"v"}}}`))
 	if err != nil {
 		t.Fatal(err)
 	}
 	_ = mg.Body.Close()
-	if mg.StatusCode != http.StatusAccepted {
-		t.Fatalf("C3 failed: expected 202 AWAITING_APPROVAL on gated HTTP MCP, got %d", mg.StatusCode)
+	if mg.StatusCode != http.StatusOK || mg.Header.Get("X-Seigo-Status") != "202" || mg.Header.Get("X-Seigo-State") != "AWAITING_APPROVAL" {
+		t.Fatalf("C3 failed: expected a held call on gated HTTP MCP, got %d %v", mg.StatusCode, mg.Header)
 	}
 	if mcpUpstreamCalls.Load() != beforeCalls {
 		t.Fatalf("C3 failed: gated HTTP MCP dispatched upstream before approval!")

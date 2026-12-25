@@ -53,8 +53,11 @@ const (
 	HeaderFenceToken = "X-Seigo-Fence-Token" // structured "ft1.<b64url resource>.<epoch>.<version>"
 
 	// Response (Seigo -> harness).
-	HeaderRunID        = "X-Seigo-Run-Id"
-	HeaderState        = "X-Seigo-State"
+	HeaderRunID = "X-Seigo-Run-Id"
+	HeaderState = "X-Seigo-State"
+	// HeaderAnswerStatus is the HTTP status that a JSON-RPC answer of Seigo's
+	// own on /mcp/ stands for. It is absent when the target answered.
+	HeaderAnswerStatus = "X-Seigo-Status"
 	HeaderFenceWarning = "X-Seigo-Fence-Warning"
 	HeaderDeduplicated = "X-Seigo-Deduplicated"
 	HeaderReconciled   = "X-Seigo-Reconciled"

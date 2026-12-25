@@ -22,6 +22,7 @@ import (
 	"testing"
 
 	"github.com/sheringfords/seigo/internal/config"
+	"github.com/sheringfords/seigo/internal/feedback"
 )
 
 func tenantBoundServer(t *testing.T, upstreamURL string, auth AuthConfig) *httptest.Server {
@@ -145,7 +146,8 @@ func TestTenantBinding_MCPRouteRefusesForgedTenant(t *testing.T) {
 			t.Fatal(err)
 		}
 		_ = resp.Body.Close()
-		return resp.StatusCode
+		st, _ := feedback.Unframe(resp.Header, resp.StatusCode, nil)
+		return st
 	}
 	if st := call(""); st != 200 {
 		t.Fatalf("bound tenant MCP call: %d", st)

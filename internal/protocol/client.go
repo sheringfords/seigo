@@ -9,7 +9,10 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
+
+	"github.com/sheringfords/seigo/internal/canonjson"
 )
 
 var (
@@ -151,13 +154,13 @@ func isSeigoMetaKey(k string) bool {
 	return ok && (prefix == "seigo" || strings.HasSuffix(prefix, ".seigo"))
 }
 
-func stripMetaObject(m map[string]any, path string, removed *[]string) {
+func stripMetaObject(m map[string]any, path string, removed *[]string, keep ...string) {
 	meta, ok := m["_meta"].(map[string]any)
 	if !ok {
 		return
 	}
 	for k := range meta {
-		if isSeigoMetaKey(k) {
+		if isSeigoMetaKey(k) && !slices.Contains(keep, k) {
 			delete(meta, k)
 			*removed = append(*removed, path+"._meta."+k)
 		}
@@ -166,10 +169,10 @@ func stripMetaObject(m map[string]any, path string, removed *[]string) {
 
 // StripSeigoMeta removes agent-supplied Seigo identity keys from MCP
 // JSON-RPC `_meta` objects (params._meta and params.arguments._meta) in a
-// message or batch. Input is parsed strictly (duplicate keys rejected). If
+// message or batch. MetaOccurrence in params._meta stays: it identifies nobody. Input is parsed strictly (duplicate keys rejected). If
 // nothing is removed the original bytes are returned unchanged.
 func StripSeigoMeta(body []byte) ([]byte, []string, error) {
-	v, err := parseStrict(bytes.TrimSpace(body))
+	v, err := canonjson.ParseStrict(bytes.TrimSpace(body))
 	if err != nil {
 		return nil, nil, err
 	}
@@ -183,7 +186,7 @@ func StripSeigoMeta(body []byte) ([]byte, []string, error) {
 		if !ok {
 			return
 		}
-		stripMetaObject(params, path+"params", &removed)
+		stripMetaObject(params, path+"params", &removed, MetaOccurrence)
 		if args, ok := params["arguments"].(map[string]any); ok {
 			stripMetaObject(args, path+"params.arguments", &removed)
 		}

@@ -17,10 +17,10 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/sheringfords/seigo/internal/canonjson"
 	"github.com/sheringfords/seigo/internal/evidence"
 	"github.com/sheringfords/seigo/internal/gitfence"
 	"github.com/sheringfords/seigo/internal/proof"
-	"github.com/sheringfords/seigo/internal/protocol"
 	"github.com/sheringfords/seigo/internal/reconcile"
 )
 
@@ -107,7 +107,7 @@ func (i Intent) operation() (string, error) {
 }
 
 func canonicalBody(body string) string {
-	if canon, err := protocol.JCS([]byte(body)); err == nil {
+	if canon, err := canonjson.JCS([]byte(body)); err == nil {
 		return string(canon)
 	}
 	return body
@@ -322,7 +322,7 @@ func digest(domain string, v any) (string, error) {
 	if !validText(reflect.ValueOf(v)) { // encoding/json would replace the bytes
 		return "", fmt.Errorf("%w: invalid UTF-8", errNoDigest)
 	}
-	raw, err := protocol.JCSValue(v)
+	raw, err := canonjson.JCSValue(v)
 	if err != nil {
 		return "", fmt.Errorf("%w: %w", errNoDigest, err)
 	}

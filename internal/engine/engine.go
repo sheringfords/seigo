@@ -605,6 +605,7 @@ func (e *Engine) handleUncertainWithDriver(
 		ActionName:     existing.ActionName,
 		IdempotencyKey: existing.IdempotencyKey,
 		Inputs:         existing.Inputs,
+		CreatedAt:      existing.CreatedAt,
 		WorkDir:        e.WorkDir,
 	}))
 	autoActor := "seigo-auto:" + probeRes.Driver
@@ -1237,6 +1238,7 @@ func (e *Engine) AutoReconcileWithDriver(ctx context.Context, runID string, over
 		ActionName:     run.ActionName,
 		IdempotencyKey: run.IdempotencyKey,
 		Inputs:         run.Inputs,
+		CreatedAt:      run.CreatedAt,
 		WorkDir:        e.WorkDir,
 	}))
 	autoActor := "seigo-auto:" + probeRes.Driver
