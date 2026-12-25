@@ -2,8 +2,12 @@ package notify
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sheringfords/seigo/internal/store"
@@ -14,6 +18,16 @@ const (
 	DefaultOutboxConcurrency = 4
 	outboxBaseBackoff        = 2 * time.Second
 	outboxMaxBackoff         = 5 * time.Minute
+
+	// outboxClaimBatch bounds the rows of one drain. A claim holds as many
+	// rows as are sent at once, so no row waits for a turn while its claim
+	// runs out.
+	outboxClaimBatch = 64
+	// outboxClaimFor outlasts one delivery (outboxSendFor) with room for the
+	// record of its outcome.
+	outboxClaimFor  = 45 * time.Second
+	outboxSendFor   = 15 * time.Second
+	outboxRecordFor = 10 * time.Second
 )
 
 // EnqueueOutbox persists an outbound webhook notification into the durable
@@ -61,6 +75,11 @@ func EnqueueOutbox(ctx context.Context, backend store.Backend, id, targetURL str
 // DrainOutbox delivers due pending rows from webhook_outbox concurrently with
 // bounded concurrency, exponential backoff on failure, max-retry dead-lettering,
 // and TTL pruning. Designed to run inside the HA LeaderLoop sweep.
+//
+// Overlapping drains are safe: each row belongs to one drain from its claim to
+// its recorded outcome. Delivery is at least once, not exactly once. A drain
+// that stops between the send and the record leaves the row to the next one,
+// and the receiver tells the repeat by the event ID.
 func DrainOutbox(ctx context.Context, backend store.Backend, webhook *Webhook, maxConcurrency int, now time.Time) (int, error) {
 	if backend == nil || webhook == nil {
 		return 0, nil
@@ -75,54 +94,85 @@ func DrainOutbox(ctx context.Context, backend store.Backend, webhook *Webhook, m
 	nowUTC := now.UTC().Format(time.RFC3339Nano)
 	_, _ = rel.PruneWebhookOutbox(ctx, nowUTC)
 
-	due, err := rel.ListDueWebhookOutbox(ctx, nowUTC, 64)
-	if err != nil {
+	claimToken := make([]byte, 16)
+	if _, err := rand.Read(claimToken); err != nil {
 		return 0, err
 	}
-	if len(due) == 0 {
-		return 0, nil
-	}
+	token := hex.EncodeToString(claimToken)
 
-	sem := make(chan struct{}, maxConcurrency)
-	var wg sync.WaitGroup
-	var mu sync.Mutex
 	delivered := 0
-
-	for _, row := range due {
-		if ctx.Err() != nil {
+	for claimed := 0; claimed < outboxClaimBatch && ctx.Err() == nil; {
+		claimedAt := time.Now()
+		rows, err := rel.ClaimDueWebhookOutbox(ctx, nowUTC, token, outboxClaimFor, min(maxConcurrency, outboxClaimBatch-claimed))
+		if err != nil {
+			return delivered, err
+		}
+		if len(rows) == 0 {
 			break
 		}
-		sem <- struct{}{}
-		wg.Add(1)
-		go func(r store.OutboxRow) {
-			defer wg.Done()
-			defer func() { <-sem }()
-			var ev Event
-			if err := json.Unmarshal([]byte(r.EventJSON), &ev); err != nil {
-				_ = rel.RecordWebhookOutboxFailure(ctx, r.ID, nowUTC, "invalid event payload", nowUTC, true)
-				return
-			}
-			format := Format(r.Format)
-			if format == "" {
-				format = Generic
-			}
-			if err := webhook.Deliver(ctx, r.URL, format, r.ChatID, ev); err != nil {
-				nextAttempt := r.Attempts + 1
-				dead := nextAttempt >= r.MaxAttempts && r.MaxAttempts > 0
-				backoff := outboxBackoff(nextAttempt)
-				nextAt := now.UTC().Add(backoff).Format(time.RFC3339Nano)
-				_ = rel.RecordWebhookOutboxFailure(ctx, r.ID, nextAt, err.Error(), nowUTC, dead)
-				return
-			}
-			if err := rel.MarkWebhookOutboxDelivered(ctx, r.ID, nowUTC); err == nil {
-				mu.Lock()
-				delivered++
-				mu.Unlock()
-			}
-		}(row)
+		claimed += len(rows)
+		// A claim that took long to arrive leaves less time to send.
+		sendCtx, cancel := context.WithDeadline(ctx, claimedAt.Add(outboxSendFor))
+		var ok atomic.Int64
+		var wg sync.WaitGroup
+		for _, row := range rows {
+			wg.Go(func() {
+				if deliverOutboxRow(sendCtx, rel, webhook, row, token, now) {
+					ok.Add(1)
+				}
+			})
+		}
+		wg.Wait()
+		cancel()
+		delivered += int(ok.Load())
 	}
-	wg.Wait()
 	return delivered, nil
+}
+
+// deliverOutboxRow sends one claimed row and records the outcome. A sweep that
+// is stopped meanwhile still records it: a delivery that is not written down
+// would be repeated.
+func deliverOutboxRow(ctx context.Context, rel store.RelationalStore, webhook *Webhook, r store.OutboxRow, token string, now time.Time) bool {
+	nowUTC := now.UTC().Format(time.RFC3339Nano)
+	record := func(write func(context.Context) error) error {
+		recordCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), outboxRecordFor)
+		defer cancel()
+		var err error
+		for try := range 3 {
+			if err = write(recordCtx); err == nil || errors.Is(err, store.ErrOutboxClaimLost) {
+				return err
+			}
+			select {
+			case <-recordCtx.Done():
+				return err
+			case <-time.After(time.Duration(try+1) * 50 * time.Millisecond):
+			}
+		}
+		return err
+	}
+	fail := func(nextAt, reason string, dead bool) {
+		_ = record(func(ctx context.Context) error {
+			return rel.RecordWebhookOutboxFailure(ctx, r.ID, token, nextAt, reason, nowUTC, dead)
+		})
+	}
+	var ev Event
+	if err := json.Unmarshal([]byte(r.EventJSON), &ev); err != nil {
+		fail(nowUTC, "invalid event payload", true)
+		return false
+	}
+	format := Format(r.Format)
+	if format == "" {
+		format = Generic
+	}
+	if err := webhook.Deliver(ctx, r.URL, format, r.ChatID, ev); err != nil {
+		attempt := r.Attempts + 1
+		dead := attempt >= r.MaxAttempts && r.MaxAttempts > 0
+		fail(now.UTC().Add(outboxBackoff(attempt)).Format(time.RFC3339Nano), err.Error(), dead)
+		return false
+	}
+	return record(func(ctx context.Context) error {
+		return rel.MarkWebhookOutboxDelivered(ctx, r.ID, token, nowUTC)
+	}) == nil
 }
 
 func outboxBackoff(attempt int) time.Duration {

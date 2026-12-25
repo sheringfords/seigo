@@ -12,6 +12,11 @@ import (
 // ---------- Memory (memory_entries, memory_fences) ----------
 
 func (p *PostgresStore) InsertMemoryEntry(ctx context.Context, row MemoryEntryRow, perPrincipalCap, perPartitionCap, maxPartitions int) (uint64, error) {
+	expiresAt, err := fixedTimeOrEmpty(row.ExpiresAt)
+	if err != nil {
+		return 0, err
+	}
+	row.ExpiresAt = expiresAt
 	tx, err := p.pool.Begin(ctx)
 	if err != nil {
 		return 0, err
@@ -270,6 +275,9 @@ func (p *PostgresStore) QuarantineMemoryEntries(ctx context.Context, principal s
 }
 
 func (p *PostgresStore) PruneExpiredMemory(ctx context.Context, nowUTC string) (int64, error) {
+	if err := fixedTimes(&nowUTC); err != nil {
+		return 0, err
+	}
 	tag, err := p.pool.Exec(ctx, `DELETE FROM memory_entries WHERE expires_at <> '' AND expires_at <= $1`, nowUTC)
 	if err != nil {
 		return 0, err
@@ -294,6 +302,9 @@ func (p *PostgresStore) ImportLegacyMemory(ctx context.Context, entries []Memory
 		}
 	}
 	for _, r := range entries {
+		if v, err := fixedTimeOrEmpty(r.ExpiresAt); err == nil {
+			r.ExpiresAt = v // an unreadable one is kept as it was
+		}
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO memory_entries (
 				id, principal, session_id, branch_id, epoch, tx_id,
@@ -424,6 +435,9 @@ func (p *PostgresStore) ClearQuarantine(ctx context.Context, targetID string) er
 // ---------- Capability Leases & DPoP Replay ----------
 
 func (p *PostgresStore) InsertLease(ctx context.Context, row LeaseRow) error {
+	if err := fixedTimes(&row.ExpiresAt); err != nil {
+		return err
+	}
 	tag, err := p.pool.Exec(ctx, `
 		INSERT INTO capability_leases (lease_id, parent_id, lease_json, used_calls, max_calls, revoked, expires_at, updated_at)
 		VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
@@ -571,6 +585,9 @@ func (p *PostgresStore) GetRevocationSeq(ctx context.Context) (uint64, error) {
 }
 
 func (p *PostgresStore) PruneExpiredLeases(ctx context.Context, nowUTC string) (int64, error) {
+	if err := fixedTimes(&nowUTC); err != nil {
+		return 0, err
+	}
 	tag, err := p.pool.Exec(ctx, `DELETE FROM capability_leases WHERE expires_at <= $1 AND revoked = 0`, nowUTC)
 	if err != nil {
 		return 0, err
@@ -579,12 +596,17 @@ func (p *PostgresStore) PruneExpiredLeases(ctx context.Context, nowUTC string) (
 }
 
 func (p *PostgresStore) ClaimDPoPJTI(ctx context.Context, jtiHash, expiresAtUTC, nowUTC string) (bool, error) {
+	if err := fixedTimes(&expiresAtUTC, &nowUTC); err != nil {
+		return false, err
+	}
 	tx, err := p.pool.Begin(ctx)
 	if err != nil {
 		return false, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	_, _ = tx.Exec(ctx, `DELETE FROM dpop_jti_replay WHERE jti_hash = $1 AND expires_at <= $2`, jtiHash, nowUTC)
+	if _, err := tx.Exec(ctx, `DELETE FROM dpop_jti_replay WHERE jti_hash = $1 AND expires_at <= $2`, jtiHash, nowUTC); err != nil {
+		return false, err
+	}
 	tag, err := tx.Exec(ctx, `
 		INSERT INTO dpop_jti_replay (jti_hash, expires_at, created_at)
 		VALUES ($1, $2, $3)
@@ -599,6 +621,9 @@ func (p *PostgresStore) ClaimDPoPJTI(ctx context.Context, jtiHash, expiresAtUTC,
 }
 
 func (p *PostgresStore) PruneDPoPJTI(ctx context.Context, nowUTC string) (int64, error) {
+	if err := fixedTimes(&nowUTC); err != nil {
+		return 0, err
+	}
 	tag, err := p.pool.Exec(ctx, `DELETE FROM dpop_jti_replay WHERE expires_at <= $1`, nowUTC)
 	if err != nil {
 		return 0, err
@@ -761,6 +786,9 @@ func (p *PostgresStore) BumpLeaderAuthorityIncarnation(ctx context.Context, name
 // ---------- Async Webhook Outbox (webhook_outbox) ----------
 
 func (p *PostgresStore) EnqueueWebhookOutbox(ctx context.Context, row OutboxRow) error {
+	if err := fixedTimes(&row.NextAttemptAt, &row.ExpiresAt); err != nil {
+		return err
+	}
 	_, err := p.pool.Exec(ctx, `
 		INSERT INTO webhook_outbox (
 			id, event_id, kind, url, format, chat_id, event_json,
@@ -775,57 +803,10 @@ func (p *PostgresStore) EnqueueWebhookOutbox(ctx context.Context, row OutboxRow)
 	return err
 }
 
-func (p *PostgresStore) ListDueWebhookOutbox(ctx context.Context, nowUTC string, limit int) ([]OutboxRow, error) {
-	if limit <= 0 {
-		limit = 32
-	}
-	rows, err := p.pool.Query(ctx, `
-		SELECT id, event_id, kind, url, format, chat_id, event_json,
-		       status, attempts, max_attempts, next_attempt_at, expires_at,
-		       last_error, created_at, updated_at
-		FROM webhook_outbox
-		WHERE status = 'pending' AND next_attempt_at <= $1 AND expires_at > $1
-		ORDER BY next_attempt_at ASC
-		LIMIT $2`, nowUTC, limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []OutboxRow
-	for rows.Next() {
-		var r OutboxRow
-		if err := rows.Scan(
-			&r.ID, &r.EventID, &r.Kind, &r.URL, &r.Format, &r.ChatID, &r.EventJSON,
-			&r.Status, &r.Attempts, &r.MaxAttempts, &r.NextAttemptAt, &r.ExpiresAt,
-			&r.LastError, &r.CreatedAt, &r.UpdatedAt,
-		); err != nil {
-			return nil, err
-		}
-		out = append(out, r)
-	}
-	return out, rows.Err()
-}
-
-func (p *PostgresStore) MarkWebhookOutboxDelivered(ctx context.Context, id, nowUTC string) error {
-	_, err := p.pool.Exec(ctx, `
-		UPDATE webhook_outbox SET status = 'delivered', last_error = '', updated_at = $1
-		WHERE id = $2`, nowUTC, id)
-	return err
-}
-
-func (p *PostgresStore) RecordWebhookOutboxFailure(ctx context.Context, id, nextAttemptAtUTC, lastError, nowUTC string, dead bool) error {
-	status := "pending"
-	if dead {
-		status = "dead"
-	}
-	_, err := p.pool.Exec(ctx, `
-		UPDATE webhook_outbox
-		SET status = $1, attempts = attempts + 1, next_attempt_at = $2, last_error = $3, updated_at = $4
-		WHERE id = $5`, status, nextAttemptAtUTC, lastError, nowUTC, id)
-	return err
-}
-
 func (p *PostgresStore) PruneWebhookOutbox(ctx context.Context, nowUTC string) (int64, error) {
+	if err := fixedTimes(&nowUTC); err != nil {
+		return 0, err
+	}
 	tag, err := p.pool.Exec(ctx, `DELETE FROM webhook_outbox WHERE expires_at <= $1`, nowUTC)
 	if err != nil {
 		return 0, err

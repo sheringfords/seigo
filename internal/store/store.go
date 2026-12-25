@@ -978,6 +978,12 @@ type HealthReport struct {
 	EventCount  int
 }
 
+// Ping reads at most one row.
+func (s *Store) Ping(ctx context.Context) error {
+	var any bool
+	return s.rdb.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM runs)`).Scan(&any)
+}
+
 // CheckHealth verifies SQLite WAL mode, integrity quick_check, and row counts.
 func (s *Store) CheckHealth(ctx context.Context) (*HealthReport, error) {
 	rep := &HealthReport{}
