@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path"
 	"path/filepath"
 	"strings"
 
@@ -15,13 +14,6 @@ import (
 // Git helpers of Shadow Production. The candidate repository is written by an
 // agent, so production only ever fetches objects from it; it never shares a
 // .git directory with it (a linked worktree could move production refs).
-
-// ErrMigrationHistory means the candidate changed or removed a migration that
-// the base already has, or added one that sorts before it.
-var ErrMigrationHistory = errors.New("shadow: existing migrations are immutable and new ones must sort after them")
-
-// MigrationFile is one SQL file of a migrations directory.
-type MigrationFile struct{ Name, SQL string }
 
 // ResolveCommit resolves ref to a full commit ID.
 func ResolveCommit(ctx context.Context, repo, ref string) (string, error) {
@@ -41,9 +33,11 @@ func ResolveTree(ctx context.Context, repo, commit string) (string, error) {
 }
 
 // CloneShadow makes an independent clone of repo in dir with branch checked out
-// at base and no remote. The clone shares no files with repo.
+// at base and no remote. The clone shares no files with repo, and holds only
+// what targetRef reaches: with a local path, Git copies the object store as it
+// is, and the candidates of other sessions and unreachable commits with it.
 func CloneShadow(ctx context.Context, repo, dir, targetRef, branch, base string) error {
-	if _, err := gitRun(ctx, repo, nil, "clone", "--no-hardlinks", "--no-tags", "--single-branch",
+	if _, err := gitRun(ctx, repo, nil, "clone", "--no-local", "--no-tags", "--single-branch",
 		"--branch", strings.TrimPrefix(targetRef, "refs/heads/"), "--no-checkout", "--", repo, dir); err != nil {
 		return errors.New("shadow: cannot clone the repository")
 	}
@@ -80,61 +74,6 @@ func DropCandidate(ctx context.Context, repo, id string) error {
 		return errors.New("shadow: cannot delete the candidate ref")
 	}
 	return nil
-}
-
-// NewMigrations returns the *.sql files of dir that tree has and base lacks,
-// in name order. A changed or removed file of base is ErrMigrationHistory.
-func NewMigrations(ctx context.Context, repo, base, tree, dir string) ([]MigrationFile, error) {
-	list := func(treeish string) (names []string, oids map[string]string, err error) {
-		out, err := gitRun(ctx, repo, nil, "ls-tree", "-z", treeish, "--", dir+"/")
-		if err != nil {
-			return nil, nil, fmt.Errorf("shadow: list migrations: %w", err)
-		}
-		oids = map[string]string{}
-		for _, line := range strings.Split(out, "\x00") {
-			meta, file, ok := strings.Cut(line, "\t")
-			name := path.Base(file)
-			if !ok || !strings.HasSuffix(name, ".sql") {
-				continue
-			}
-			f := strings.Fields(meta) // mode, type, object
-			if len(f) != 3 || (f[0] != "100644" && f[0] != "100755") {
-				return nil, nil, fmt.Errorf("shadow: migration %s is not a regular file", name)
-			}
-			names, oids[name] = append(names, name), f[2]
-		}
-		return names, oids, nil
-	}
-	oldNames, old, err := list(base)
-	if err != nil {
-		return nil, err
-	}
-	names, cur, err := list(tree)
-	if err != nil {
-		return nil, err
-	}
-	last := ""
-	for _, n := range oldNames {
-		if cur[n] != old[n] {
-			return nil, fmt.Errorf("%w: %s", ErrMigrationHistory, n)
-		}
-		last = max(last, n)
-	}
-	var out []MigrationFile
-	for _, n := range names { // ls-tree sorts by name
-		if _, exists := old[n]; exists {
-			continue
-		}
-		if n <= last {
-			return nil, fmt.Errorf("%w: %s", ErrMigrationHistory, n)
-		}
-		body, err := gitRunRaw(ctx, repo, "cat-file", "blob", cur[n])
-		if err != nil {
-			return nil, fmt.Errorf("shadow: read migration %s", n)
-		}
-		out = append(out, MigrationFile{Name: n, SQL: string(body)})
-	}
-	return out, nil
 }
 
 // CheckScopes fails when the change from base to tree touches anything outside
