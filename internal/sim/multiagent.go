@@ -40,6 +40,7 @@ import (
 	"sync"
 
 	"github.com/sheringfords/seigo/internal/config"
+	"github.com/sheringfords/seigo/internal/feedback"
 	"github.com/sheringfords/seigo/internal/linearize"
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/server"
@@ -213,11 +214,12 @@ func RunMultiAgentDST(ctx context.Context, opts MultiAgentOptions) (*MultiAgentR
 		}
 		defer resp.Body.Close()
 		raw, _ := io.ReadAll(resp.Body)
+		status, raw := feedback.Unframe(resp.Header, resp.StatusCode, raw)
 		var m map[string]any
 		_ = json.Unmarshal(raw, &m)
-		fmt.Fprintf(trace, "%s %s %d\n", method, label, resp.StatusCode)
-		traceLines = append(traceLines, fmt.Sprintf("%s %s %d", method, label, resp.StatusCode))
-		return resp.StatusCode, m
+		fmt.Fprintf(trace, "%s %s %d\n", method, label, status)
+		traceLines = append(traceLines, fmt.Sprintf("%s %s %d", method, label, status))
+		return status, m
 	}
 	refusal := func(status int, m map[string]any) {
 		if status < 400 || m == nil {
