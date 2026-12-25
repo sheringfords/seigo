@@ -813,31 +813,38 @@ func candidateFailed(err error) bool {
 	return errors.Is(err, errNotServing) || errors.Is(err, errStopped) || errors.Is(err, reconcile.ErrLeftRunning)
 }
 
-// run serves the candidate from the files in work and sends it the corpus.
-// scratch is an empty directory of ours.
-func (j replayJob) run(ctx context.Context, command []string, work, scratch string, env []string, out io.Writer) (rep *ReplayReport, err error) {
+// candidateServer is a candidate that serves, and the way to it.
+type candidateServer struct {
+	base   string
+	dial   func(ctx context.Context, network, addr string) (net.Conn, error)
+	exited <-chan struct{}
+	stop   func() error // ends all of it, and waits
+}
+
+// run starts the candidate and sends it the corpus.
+func (j replayJob) run(ctx context.Context, start func(context.Context) (*candidateServer, error)) (rep *ReplayReport, err error) {
 	sent, err := j.corpus()
 	if err != nil {
 		return nil, err
 	}
-	base, served, err := serve(ctx, command, work, scratch, env, out)
-	if ctx.Err() != nil {
+	served, err := start(ctx)
+	if ctx.Err() != nil && err != nil {
 		err = ctx.Err()
 	}
 	if err != nil {
 		return nil, err
 	}
 	defer func() { // and wait until the output is complete
-		if left := served.Stop(); left != nil && err == nil {
+		if left := served.stop(); left != nil && (err == nil || errors.Is(left, errSandbox)) {
 			rep, err = nil, left
 		}
 	}()
 	rep = &ReplayReport{Total: len(j.Items), Regressions: []Regression{}, Candidate: j.Candidate, Corpus: sent}
-	client := &http.Client{Timeout: replayCallLimit, Transport: &http.Transport{}, // no proxy from the environment
+	client := &http.Client{Timeout: replayCallLimit, Transport: &http.Transport{DialContext: served.dial}, // no proxy from the environment
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	defer client.CloseIdleConnections()
 	for _, it := range j.Items {
-		diffs := check(ctx, client, base, it.Exchange, &j.Config)
+		diffs := check(ctx, client, served.base, it.Exchange, &j.Config)
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
@@ -851,7 +858,7 @@ func (j replayJob) run(ctx context.Context, command []string, work, scratch stri
 		}
 	}
 	select {
-	case <-served.Exited: // whoever answered last was not the candidate
+	case <-served.exited: // whoever answered last was not the candidate
 		return nil, errStopped
 	default:
 	}
@@ -873,7 +880,9 @@ func (j replayJob) local(ctx context.Context, app config.ShadowApp, env []string
 		return err
 	}
 	out := &tail{}
-	rep, err := j.run(ctx, app.Replay.ServeCommand, work, dir, env, out)
+	rep, err := j.run(ctx, func(ctx context.Context) (*candidateServer, error) {
+		return serve(ctx, app.Replay.ServeCommand, work, dir, env, out)
+	})
 	if candidateFailed(err) {
 		r.fail(err.Error())
 	} else if err != nil {
@@ -913,14 +922,15 @@ func judge(rep *ReplayReport, r *Report, w *Witness) {
 	}
 }
 
-// serve starts the candidate. It lets the system choose the port when the
+// serve starts the candidate from the files in work. scratch is an empty
+// directory of ours. It lets the system choose the port when the
 // candidate binds it: a port that Seigo chose and released could be taken by
 // another process first, whose answers would then be judged.
-func serve(ctx context.Context, command []string, work, scratch string, env []string, out io.Writer) (base string, served *reconcile.Served, err error) {
+func serve(ctx context.Context, command []string, work, scratch string, env []string, out io.Writer) (*candidateServer, error) {
 	file := filepath.Join(scratch, "addr")
-	served, err = reconcile.Serve(ctx, command, work, append(slices.Clone(env), "SEIGO_SHADOW_ADDR=127.0.0.1:0", "SEIGO_SHADOW_ADDR_FILE="+file), out)
+	served, err := reconcile.Serve(ctx, command, work, append(slices.Clone(env), "SEIGO_SHADOW_ADDR=127.0.0.1:0", "SEIGO_SHADOW_ADDR_FILE="+file), out)
 	if err != nil {
-		return "", nil, errNotServing
+		return nil, errNotServing
 	}
 	for i, deadline := 1, time.Now().Add(serveStartup); ; i++ {
 		addr := reportedAddr(file)
@@ -930,7 +940,7 @@ func serve(ctx context.Context, command []string, work, scratch string, env []st
 		if addr != "" {
 			if conn, err := net.DialTimeout("tcp", addr, time.Second); err == nil {
 				_ = conn.Close()
-				return "http://" + addr, served, nil
+				return &candidateServer{base: "http://" + addr, exited: served.Exited, stop: served.Stop}, nil
 			}
 		}
 		select {
@@ -942,7 +952,7 @@ func serve(ctx context.Context, command []string, work, scratch string, env []st
 			}
 		}
 		_ = served.Stop()
-		return "", nil, errNotServing
+		return nil, errNotServing
 	}
 }
 
