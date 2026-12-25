@@ -687,6 +687,9 @@ func (m *Manager) Rehearse(ctx context.Context, c Caller, id string, call Intent
 		if policyErr != nil {
 			return violate("denied by the target's policy")
 		}
+		if err := checkPlaceholders(app.API, in); err != nil {
+			return violate(err.Error())
+		}
 		rule, calls := app.API[i], 0
 		op, err := in.operation()
 		if err != nil {
@@ -741,8 +744,9 @@ func simulate(rule config.ShadowAPI, session string, in Intent) Rehearsal {
 		r.Status = 200
 	}
 	if r.Body == "" {
-		r.Body = fmt.Sprintf(`{"id":"shadow_%s_%d","shadow":true}`, session, in.Seq)
+		r.Body = `{"id":"` + shadowIDToken + `","shadow":true}`
 	}
+	r.Body = strings.ReplaceAll(r.Body, shadowIDToken, shadowID(session, in.Seq))
 	return r
 }
 

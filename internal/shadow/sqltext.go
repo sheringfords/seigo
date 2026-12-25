@@ -166,6 +166,9 @@ func checkStatement(dialect string, words []string) error {
 		if strings.Contains(strings.ToLower(name), "seigo_shadow") || environmentWords.MatchString(name) {
 			return fmt.Errorf("%w: %q", ErrForbiddenSQL, name)
 		}
+		if shadowIDPattern.MatchString(w) {
+			return fmt.Errorf("%w: %w", ErrForbiddenSQL, errPlaceholder)
+		}
 		// REPLACE deletes rows without a DELETE that could be counted.
 		if dialect == "sqlite" && i > 0 && strings.EqualFold(w, "REPLACE") &&
 			(strings.EqualFold(words[i-1], "OR") || strings.EqualFold(words[i-1], "CONFLICT")) {
