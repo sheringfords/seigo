@@ -295,10 +295,10 @@ same key as the HTTP-MCP route (§2.12).
 | Shadow call outside the allow list accepted | SP2 | `server.TestShadowProductionFullStory` |
 | Production schema drift ignored | SP3 | `server.TestShadowPromotionRefusedWhenProductionMoved` |
 | Production invariants not rechecked | SP3 | `server.TestShadowPromotionRefusedWhenProductionMoved` |
-| Database committed before the code reference moves | SP3 | `server.TestShadowPromotionRefusedWhenProductionMoved` |
+| Database committed in spite of a failed check | SP3 | `server.TestShadowPromotionRefusedWhenProductionMoved` |
 | Promoted database change not marked | SP4 | `server.TestShadowPromotionResumesAfterCrash` |
 | Database change reapplied on resume | SP4 | `server.TestShadowPromotionResumesAfterCrash` |
-| Landed code reference not recognized on resume | SP4 | `server.TestShadowPromotionResumesAfterCrash` |
+| Landed code reference not recognized on resume | SP4 | `server.TestShadowOldOrderStillResumes` |
 | Live shadow operation claim ignored | SP4 | `server.TestShadowPromotionResumesAfterCrash` |
 | Local shadow verification without the server flag | SP5 | `server.TestShadowLocalVerifyIsGated` |
 | Local shadow verification requested by an agent | SP5 | `server.TestShadowLocalVerifyIsGated` |

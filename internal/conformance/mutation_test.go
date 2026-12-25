@@ -875,10 +875,10 @@ var mutants = []mutant{
 		pkg:  "./internal/server", run: "^TestShadowPromotionRefusedWhenProductionMoved$",
 	},
 	{
-		name: "database committed before the code reference moves", invariant: "SP3 (production unchanged on refusal)",
+		name: "database committed in spite of a failed check", invariant: "SP3 (production unchanged on refusal)",
 		file: "internal/shadow/promote.go",
-		old:  "\tif s.Surfaces.Code && !codeDone {",
-		new:  "\tif hasDB && !dbDone {\n\t\t_ = conn.commit(ctx)\n\t}\n\tif s.Surfaces.Code && !codeDone {",
+		old:  "\tif applyErr == nil {",
+		new:  "\tif applyErr == nil || true {",
 		pkg:  "./internal/server", run: "^TestShadowPromotionRefusedWhenProductionMoved$",
 	},
 	{
@@ -900,7 +900,7 @@ var mutants = []mutant{
 		file: "internal/shadow/promote.go",
 		old:  "if codeDone, err = p.codeLanded(ctx); err != nil {",
 		new:  "if _, err = p.codeLanded(ctx); err != nil {",
-		pkg:  "./internal/server", run: "^TestShadowPromotionResumesAfterCrash$",
+		pkg:  "./internal/server", run: "^TestShadowOldOrderStillResumes$",
 	},
 	{
 		name: "live shadow operation claim ignored", invariant: "SP4 (exactly once across crashes)",
