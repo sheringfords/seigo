@@ -79,6 +79,7 @@ jobs:
         env:
           SEIGO_TEST_SANDBOX: docker
           SEIGO_TEST_SANDBOX_IMAGE: postgres:18
+          SEIGO_SHADOW_PG_DSN: postgres://postgres:postgres@127.0.0.1:5432/postgres?sslmode=disable
         run: go test -count=1 -v -run '^TestSandboxProfileLive$' ./internal/shadow
       # Ubuntu 24.04 lets AppArmor stop ordinary users from creating user
       # namespaces. The profile refuses to start there; see
@@ -88,6 +89,7 @@ jobs:
         env:
           SEIGO_TEST_SANDBOX: unshare
           SEIGO_TEST_SANDBOX_LANDLOCK: "1"
+          SEIGO_SHADOW_PG_DSN: postgres://postgres:postgres@127.0.0.1:5432/postgres?sslmode=disable
         shell: bash
         run: |
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true

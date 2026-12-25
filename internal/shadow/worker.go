@@ -642,7 +642,9 @@ func (k *Worker) handle(r *http.Request) (*Attestation, int, error) {
 		return nil, 422, errors.New("this worker has no PostgreSQL server for copies")
 	}
 	if k.Profile != nil && (o.Driver == "postgres" || o.Replay != nil) {
-		return nil, 422, errors.New("this worker's sandbox profile has no network, which a replay and a PostgreSQL copy need: start it with a --sandbox command that gives them one")
+		if err := k.Profile.Linked(); err != nil {
+			return nil, 422, fmt.Errorf("this worker's sandbox profile has no network, and no relay for a replay or a PostgreSQL copy: %w", err)
+		}
 	}
 	// One at a time: candidates share a user and could disturb each other.
 	select {
@@ -778,6 +780,14 @@ func (k *Worker) run(ctx context.Context, o *workOrder, dir string) (*Attestatio
 	if access.Driver != "" {
 		env = access.env()
 	}
+	var link *databaseLink
+	if k.Profile != nil && access.Driver == "postgres" {
+		var err error
+		if link, err = newDatabaseLink(access.Database); err != nil {
+			return nil, err
+		}
+		env = nil // the profile adds the address inside the sandbox
+	}
 	// The command and the replay each get fresh files, as on the server.
 	fresh := func(name string, files bool) (string, error) {
 		work, tree := filepath.Join(dir, name), k.file(dir, "tree")
@@ -815,7 +825,7 @@ func (k *Worker) run(ctx context.Context, o *workOrder, dir string) (*Attestatio
 		cmdCtx, cancel := context.WithTimeout(ctx, time.Duration(o.TimeoutMS)*time.Millisecond)
 		var code int
 		if k.Profile != nil {
-			code, err = k.Profile.run(cmdCtx, o.Command, work, env, out)
+			code, err = k.Profile.run(cmdCtx, o.Command, work, env, link, out)
 		} else {
 			code, err = reconcile.RunVerification(cmdCtx, k.wrap(o.Command), work, env, out)
 		}
@@ -853,8 +863,16 @@ func (k *Worker) run(ctx context.Context, o *workOrder, dir string) (*Attestatio
 		out := &tail{}
 		ctx, cancel := context.WithTimeout(ctx, replayTimeout)
 		defer cancel()
-		a.Replay, err = o.Replay.run(ctx, k.wrap(o.Replay.Config.ServeCommand), work, scratch, env, out)
-		if candidateFailed(err) {
+		a.Replay, err = o.Replay.run(ctx, func(ctx context.Context) (*candidateServer, error) {
+			if k.Profile != nil {
+				return k.Profile.serve(ctx, o.Replay.Config.ServeCommand, work, env, link, out)
+			}
+			return serve(ctx, k.wrap(o.Replay.Config.ServeCommand), work, scratch, env, out)
+		})
+		if errors.Is(err, errSandbox) {
+			fmt.Fprintf(k.Log, "seigo verifier: %v\n", err)
+			return nil, errSandbox
+		} else if candidateFailed(err) {
 			r.fail(err.Error())
 		} else if err != nil {
 			return nil, err

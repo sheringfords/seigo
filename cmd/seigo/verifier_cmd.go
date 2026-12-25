@@ -32,7 +32,7 @@ On the worker, which holds no key or credential of the Seigo server:
   seigo verifier keygen --key-file <file>
   seigo verifier serve --worker-id <id> --incarnation <n> --key-file <file> --authority-key <signing.pub>
                        (--sandbox-profile docker|podman --sandbox-image <image> |
-                        --sandbox-profile unshare [--sandbox-network none|loopback] [--sandbox-read <dir>]... [--allow-files-exposed] |
+                        --sandbox-profile unshare [--sandbox-network none|loopback] [--sandbox-read <dir>]... [--allow-files-exposed] [--allow-sockets-exposed] |
                         --sandbox "<command prefix>" [--sandbox-group <gid>] | --allow-unsandboxed)
                        [--chain-file <file>] [--listen 127.0.0.1:7800] [--tls-cert <pem> --tls-key <pem>] [--work-dir <dir>]
                        [--postgres-dsn-env <name>] [--pg-bin-dir <dir>] [--max-file-mb 4096]
@@ -63,6 +63,7 @@ func cmdVerifier(args []string) int {
 	image := fs.String("sandbox-image", "", "local image with the tools of the candidates, for docker and podman; it is never pulled")
 	network := fs.String("sandbox-network", shadow.NetworkNone, "for unshare, none: no network at all; loopback: programs of one command can reach each other on 127.0.0.1, and nothing else")
 	filesExposed := fs.Bool("allow-files-exposed", false, "let --sandbox-profile unshare run on a kernel without Landlock, where candidates can read the worker's key")
+	socketsExposed := fs.Bool("allow-sockets-exposed", false, "let --sandbox-profile unshare run on a kernel below Landlock ABI 9, where candidates can connect to the Unix sockets that this user can open")
 	var readable inputList
 	fs.Var(&readable, "sandbox-read", "for unshare: a directory with tools that candidates need, besides /usr and the like (repeatable)")
 	group := fs.Int("sandbox-group", 0, "numeric group of the sandbox's user: it gets access to the files of a job. Leave it out if the sandbox runs as this user")
@@ -87,6 +88,12 @@ func cmdVerifier(args []string) int {
 			return fail(125, fmt.Errorf("sandbox: %w", err))
 		}
 		return 0 // not reached: the process became the command
+	case args[0] == "sandbox-link": // a sandbox profile starts it, beside the command
+		code, err := shadow.LinkSandbox(args[1:])
+		if err != nil {
+			return fail(125, fmt.Errorf("sandbox: %w", err))
+		}
+		return code
 	case fs.NArg() > 0:
 	case args[0] == "check-sandbox":
 		return checkSandbox(*profile, *image, *network, readable, os.Stdout)
@@ -115,18 +122,18 @@ func cmdVerifier(args []string) int {
 			if box, err = sandboxProfile(*profile, *image, *network, readable); err != nil {
 				return fail(2, err)
 			}
-			if err := checkFilesExposed(box, *filesExposed); err != nil {
+			if err := checkExposed(box, *filesExposed, *socketsExposed); err != nil {
 				return fail(2, err)
 			}
-			if *dsnEnv != "" {
-				return fail(2, errors.New("a sandbox profile has no network, so candidates cannot reach a PostgreSQL copy: use --sandbox for --postgres-dsn-env"))
+			if err := box.Linked(); err != nil && *dsnEnv != "" {
+				return fail(2, fmt.Errorf("--postgres-dsn-env: candidates in this sandbox profile could not reach a PostgreSQL copy: %w", err))
 			}
 		} else if *image != "" {
 			return fail(2, errors.New("--sandbox-image belongs to --sandbox-profile docker or podman"))
 		} else if *network != shadow.NetworkNone {
 			return fail(2, errors.New("--sandbox-network belongs to --sandbox-profile unshare"))
-		} else if len(readable) > 0 || *filesExposed {
-			return fail(2, errors.New("--sandbox-read and --allow-files-exposed belong to --sandbox-profile unshare"))
+		} else if len(readable) > 0 || *filesExposed || *socketsExposed {
+			return fail(2, errors.New("--sandbox-read, --allow-files-exposed and --allow-sockets-exposed belong to --sandbox-profile unshare"))
 		}
 		if *group < 0 || *group > 0 && *sandbox == "" {
 			return fail(2, errors.New("--sandbox-group is the numeric group of a --sandbox that runs as another user"))
@@ -184,6 +191,12 @@ func cmdVerifier(args []string) int {
 			if err := box.Check(context.Background(), w.Dir); err != nil {
 				return fail(1, errors.Join(err, remove()))
 			}
+			if err := box.Linked(); err != nil {
+				if *dsnEnv != "" {
+					return fail(1, errors.Join(fmt.Errorf("--postgres-dsn-env: candidates could not reach a PostgreSQL copy: %w", err), remove()))
+				}
+				fmt.Fprintf(os.Stderr, "Seigo verifier: this sandbox profile cannot run a replay, and refuses orders for one: %v\n", err)
+			}
 			if box.FilesExposed() {
 				fmt.Fprint(os.Stderr, unshareWarning)
 			} else if box.SocketsExposed() {
@@ -209,24 +222,29 @@ func sandboxProfile(name, image, network string, readable []string) (*shadow.San
 	if err != nil {
 		return nil, err
 	}
-	if name != shadow.SandboxUnshare {
-		if network != shadow.NetworkNone {
-			err = box.UseNamespaceHelper(network)
-		}
-		return box, err
+	if name != shadow.SandboxUnshare && network != shadow.NetworkNone {
+		return box, box.UseNamespaceHelper(network)
 	}
 	self, err := os.Executable()
 	if err != nil {
 		return nil, err
 	}
+	_ = box.UseLinkHelper(self) // Linked says why not
+	if name != shadow.SandboxUnshare {
+		return box, nil
+	}
 	return box, box.UseNamespaceHelper(network, self, "verifier", "sandbox-init")
 }
 
-// checkFilesExposed refuses a profile whose candidates could read the worker's
-// key, and then sign that they passed, unless the operator accepts that.
-func checkFilesExposed(box *shadow.SandboxProfile, allowed bool) error {
-	if box.FilesExposed() && !allowed {
+// checkExposed refuses a profile whose candidates could read the worker's key,
+// and then sign that they passed, or get out through a Unix socket of its user,
+// unless the operator accepts that.
+func checkExposed(box *shadow.SandboxProfile, files, sockets bool) error {
+	if box.FilesExposed() && !files {
 		return errors.New("this kernel has no Landlock, so --sandbox-profile unshare would let candidates read the worker's key: use docker or podman, or accept it with --allow-files-exposed")
+	}
+	if box.SocketsExposed() && !sockets {
+		return errors.New("this kernel's Landlock does not control Unix sockets (that needs ABI 9), so --sandbox-profile unshare would let candidates connect to those that this user can open, such as Docker's or the service manager's, and leave the sandbox: use docker or podman, or run the verifier as a user who can open no such socket and accept it with --allow-sockets-exposed")
 	}
 	return nil
 }
@@ -262,6 +280,11 @@ func checkSandbox(name, image, network string, readable []string, out io.Writer)
 		}
 		code = 0
 		fmt.Fprintf(out, "%-8s works: %s\n", n, box.Isolation())
+		if err := box.Linked(); err != nil {
+			fmt.Fprintf(out, "%-8s no replay and no PostgreSQL copy: %v\n", "", err)
+		} else {
+			fmt.Fprintf(out, "%-8s can run a replay and use a PostgreSQL copy\n", "")
+		}
 	}
 	return code
 }

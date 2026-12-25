@@ -45,7 +45,7 @@ func TestSandboxProfileArgv(t *testing.T) {
 		} else if p.UseNamespaceHelper(NetworkLoopback, "x") == nil {
 			t.Errorf("%s took a network setting that it ignores", name)
 		}
-		got := strings.Join(p.argv("n", "/j/command", []string{"/j/db"}, env, []string{"python3", "-m", "unittest"}), " ")
+		got := strings.Join(p.argv("n", "/j/command", []string{"/j/db"}, env, nil, []string{"python3", "-m", "unittest"}), " ")
 		if got != c.want {
 			t.Errorf("%s:\n got %s\nwant %s", name, got, c.want)
 		}
@@ -76,7 +76,7 @@ func TestUnshareLoopbackArgv(t *testing.T) {
 	for confined, files := range map[bool]string{false: "exposed", true: "confined rw=/j/w rw=/j/db ro=" + tools} {
 		p.confined = confined
 		want := "unshare --user --map-current-user --pid --fork --kill-child --mount-proc --net --ipc --keep-caps -- h loopback " + files + " -- true"
-		if got := strings.Join(p.argv("n", "/j/w", []string{"/j/db"}, nil, []string{"true"}), " "); got != want {
+		if got := strings.Join(p.argv("n", "/j/w", []string{"/j/db"}, nil, nil, []string{"true"}), " "); got != want {
 			t.Errorf("got %s", got)
 		}
 		if p.FilesExposed() == confined {
@@ -186,10 +186,14 @@ echo "$@" >> ` + log + `
 if [ "$1" = rm ]; then ` + rm + `; fi
 shift
 while [ "$1" != tests:1 ]; do
-  case "$1" in --entrypoint=*) entry="${1#--entrypoint=}";; esac
+  case "$1" in
+    --entrypoint=*) entry="${1#--entrypoint=}";;
+    --mount=*,target=/seigo-link,readonly) link="${1#--mount=type=bind,source=}"; link="${link%%,*}";;
+  esac
   shift
 done
 shift
+[ "$entry" = /seigo-link ] && entry=$link
 exec "$entry" "$@"
 `
 	if err := os.WriteFile(filepath.Join(dir, "docker"), []byte(script), 0o755); err != nil {
@@ -252,7 +256,7 @@ func TestWorkerEndsTheContainer(t *testing.T) {
 			t.Fatal(err)
 		}
 		ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
-		_, err = p.run(ctx, []string{"sleep", "30"}, t.TempDir(), nil, &tail{})
+		_, err = p.run(ctx, []string{"sleep", "30"}, t.TempDir(), nil, nil, &tail{})
 		cancel()
 		if !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, errSandbox) != (wants != nil) {
 			t.Errorf("rm %q: %v", rm, err)
@@ -282,7 +286,7 @@ func TestSandboxProfileCheckFails(t *testing.T) {
 	}
 }
 
-// What needs a network is refused before anything runs.
+// Without a relay, what needs one is refused before anything runs.
 func TestSandboxProfileRefusesReplayAndPostgres(t *testing.T) {
 	log := fakeDocker(t, "exit 0")
 	j := profileJobs(t)
@@ -329,11 +333,12 @@ func TestSandboxProfileLive(t *testing.T) {
 		t.Fatal(err)
 	}
 	loopback := os.Getenv("SEIGO_TEST_SANDBOX_NETWORK") == NetworkLoopback
+	seigo := buildSeigo(t)
+	if err := p.UseLinkHelper(seigo); err != nil {
+		t.Fatal(err)
+	}
 	if name == SandboxUnshare {
-		seigo, network := filepath.Join(t.TempDir(), "seigo"), NetworkNone
-		if out, err := exec.Command("go", "build", "-o", seigo, "../../cmd/seigo").CombinedOutput(); err != nil {
-			t.Fatalf("%v\n%s", err, out)
-		}
+		network := NetworkNone
 		if loopback {
 			network = NetworkLoopback
 		}
@@ -376,6 +381,10 @@ func TestSandboxProfileLive(t *testing.T) {
 			t.Errorf("%s: exit=%d want=%d output=%q err=%v", what, got, code, a.Output, a.Failures)
 		}
 	}
+	if err := p.Linked(); err != nil {
+		t.Fatal(err)
+	}
+	linkedJobs(t, p, j.k.Dir)
 	want("the exit code", "exit 4", 4)
 	want("the files", "test -x tool.sh && echo x > new && cat new", 0)
 	want("no route out", "test $(cat /proc/net/route | wc -l) -le 1", 0) // the header
@@ -471,7 +480,7 @@ func TestSandboxProfileLive(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
-	if _, err := p.run(ctx, []string{"sh", "-c", "sleep 6; echo x > late"}, marker, nil, &tail{}); !errors.Is(err, context.DeadlineExceeded) {
+	if _, err := p.run(ctx, []string{"sh", "-c", "sleep 6; echo x > late"}, marker, nil, nil, &tail{}); !errors.Is(err, context.DeadlineExceeded) {
 		t.Errorf("%v", err)
 	}
 	time.Sleep(5 * time.Second)

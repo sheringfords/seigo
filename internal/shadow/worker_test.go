@@ -80,7 +80,9 @@ func TestReplayAnsweredBySomebodyElse(t *testing.T) {
 	item := TrafficItem{ID: "1", Exchange: Exchange{Kind: "http", Method: "GET", Path: "/", Expect: Expect{Status: 200, ContentType: "application/json", Body: []byte(`{"a":1}`)}}}
 	job := replayJob{Candidate: "c", Items: []TrafficItem{item}, Config: config.ShadowReplay{}}
 	command := []string{"sh", "-c", `echo ` + strings.TrimPrefix(other.URL, "http://") + ` > "$SEIGO_SHADOW_ADDR_FILE"; while [ ! -e stop ]; do sleep 0.05; done`}
-	rep, err := job.run(context.Background(), command, work, scratch, []string{"PATH=" + os.Getenv("PATH")}, io.Discard)
+	rep, err := job.run(context.Background(), func(ctx context.Context) (*candidateServer, error) {
+		return serve(ctx, command, work, scratch, []string{"PATH=" + os.Getenv("PATH")}, io.Discard)
+	})
 	if !errors.Is(err, errStopped) || rep != nil {
 		t.Errorf("%+v, %v", rep, err)
 	}
@@ -94,6 +96,16 @@ type jobs struct {
 	url string
 }
 
+func shortDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("/tmp", "s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return dir
+}
+
 func newJobs(t *testing.T, group int) jobs {
 	t.Helper()
 	pub, key, err := ed25519.GenerateKey(rand.Reader)
@@ -104,7 +116,7 @@ func newJobs(t *testing.T, group int) jobs {
 	if group != 0 {
 		k.Sandbox = []string{"env"}
 	}
-	remove, err := k.Prepare(t.TempDir())
+	remove, err := k.Prepare(shortDir(t)) // sockets have short paths
 	if err != nil {
 		t.Fatal(err)
 	}
