@@ -96,15 +96,25 @@ var shadowTokens = map[string]string{"agent": "tok-agent", "other-agent": "tok-a
 
 func run(t *testing.T, dir, name string, args ...string) string {
 	t.Helper()
-	cmd := exec.Command(name, args...)
-	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@example.invalid",
-		"GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@example.invalid", "PYTHONDONTWRITEBYTECODE=1")
-	out, err := cmd.CombinedOutput()
+	out, err := testCommand(dir, name, args...).CombinedOutput()
 	if err != nil {
 		t.Fatalf("%s %v: %v\n%s", name, args, err, out)
 	}
 	return strings.TrimSpace(string(out))
+}
+
+func testCommand(dir, name string, args ...string) *exec.Cmd {
+	cmd := exec.Command(name, args...)
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@example.invalid",
+		"GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@example.invalid", "PYTHONDONTWRITEBYTECODE=1")
+	return cmd
+}
+
+// gitIn is run for goroutines.
+func gitIn(dir string, args ...string) (string, error) {
+	out, err := testCommand(dir, "git", args...).CombinedOutput()
+	return strings.TrimSpace(string(out)), err
 }
 
 func write(t *testing.T, path, content string) {
@@ -239,7 +249,11 @@ func (w *shadowWorld) do(who, method, path, body string, headers ...string) shad
 	rec := httptest.NewRecorder()
 	w.srv.ServeHTTP(rec, r)
 	w.seen.WriteString(rec.Body.String())
-	out := shadowReply{code: rec.Code, raw: rec.Body.Bytes()}
+	return parseShadowReply(rec.Code, rec.Body.Bytes())
+}
+
+func parseShadowReply(code int, raw []byte) shadowReply {
+	out := shadowReply{code: code, raw: raw}
 	var env struct {
 		Error   string          `json:"error"`
 		Detail  string          `json:"detail"`
