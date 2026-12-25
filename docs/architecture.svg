@@ -1,255 +1,144 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 540" width="1200" height="540" role="img" aria-label="Seigo deterministic execution and Shadow Production architecture flow">
-  <defs>
-    <style>
-      .bg { fill: #141414; }
-      .grid-line { stroke: #242424; stroke-width: 1; }
-      .rule-line { stroke: #2E2E2E; stroke-width: 1; }
-      .header-sub { fill: #6E6E6E; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 9px; letter-spacing: 1.4px; }
-      .header-main { fill: #E5E5E5; font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 13px; font-weight: 600; letter-spacing: 1.8px; }
-      .label-bright { fill: #E5E5E5; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 10.5px; }
-      .label-dim { fill: #8C8C8C; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 9.5px; }
-      .label-green { fill: #10B981; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 10px; font-weight: 600; }
-      .label-red { fill: #F43F5E; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 9.5px; }
-      .label-cyan { fill: #38BDF8; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 9.5px; }
-      .wire { fill: none; stroke: #737373; stroke-width: 1.25; stroke-linecap: square; stroke-linejoin: miter; }
-      .wire-bright { fill: none; stroke: #E5E5E5; stroke-width: 1.6; stroke-linecap: square; stroke-linejoin: miter; }
-      .wire-green { fill: none; stroke: #10B981; stroke-width: 1.8; stroke-linecap: square; stroke-linejoin: miter; }
-      .wire-red { fill: none; stroke: #F43F5E; stroke-width: 1.25; stroke-dasharray: 4 3; }
-      .wire-cyan { fill: none; stroke: #38BDF8; stroke-width: 1.25; }
-      .wire-dash { fill: none; stroke: #525252; stroke-width: 1.1; stroke-dasharray: 3 3; }
-      .node-ring { fill: #141414; stroke: #A3A3A3; stroke-width: 1.25; }
-      .node-ring-bright { fill: #141414; stroke: #E5E5E5; stroke-width: 1.6; }
-      .node-ring-green { fill: #141414; stroke: #10B981; stroke-width: 1.8; }
-      .node-ring-red { fill: #141414; stroke: #F43F5E; stroke-width: 1.4; }
-      .node-dot { fill: #E5E5E5; }
-      .node-dot-green { fill: #10B981; }
-      .node-dot-red { fill: #F43F5E; }
-      .node-dot-cyan { fill: #38BDF8; }
-      .gate-rail { stroke: #E5E5E5; stroke-width: 2; }
-      .gate-box { fill: #1B1B1B; stroke: #333333; stroke-width: 1; }
-    </style>
-  </defs>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 560" width="1200" height="560" role="img" aria-labelledby="title desc">
+  <title id="title">Seigo architecture</title>
+  <desc id="desc">Agents without credentials send every write to one gate. The gate refuses it, holds it for approval, sends it once to production, or rehearses it in Shadow Production, where a signed witness and a steward come before promotion. Runs and promotions go into a signed event log.</desc>
+  <style>
+    text { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace; }
+    .t { fill: #ededed; font-size: 15px; }
+    .d { fill: #9a9a9a; font-size: 13px; }
+    .h { fill: #ededed; font-size: 15px; font-weight: 600; letter-spacing: 1.6px; }
+    .n { fill: #858585; font-size: 13px; letter-spacing: 1.6px; }
+    .g { fill: #34d399; font-size: 14px; font-weight: 600; }
+    .r { fill: #fb7185; font-size: 14px; }
+    .c { fill: #7dd3fc; font-size: 14px; }
+    .line { fill: none; stroke-width: 1.5; stroke-linejoin: round; stroke-linecap: round; }
+    .rule { stroke: #2b2b2b; stroke-width: 1; }
+  </style>
+  <rect width="1200" height="560" rx="12" fill="#141414"/>
 
-  <!-- Matte Charcoal Canvas -->
-  <rect class="bg" x="0" y="0" width="1200" height="540" />
+  <!-- Stage headers -->
+  <text class="n" x="40" y="44">01</text>
+  <text class="h" x="70" y="44">AGENTS</text>
+  <text class="n" x="362" y="44">02</text>
+  <text class="h" x="392" y="44">GATE</text>
+  <text class="n" x="690" y="44">03</text>
+  <text class="h" x="720" y="44">SEND OR REHEARSE</text>
+  <text class="n" x="1022" y="44">04</text>
+  <text class="h" x="1052" y="44">PRODUCTION</text>
+  <line class="rule" x1="40" y1="66" x2="1160" y2="66"/>
 
-  <!-- Top Title Bar -->
-  <text class="label-bright" x="28" y="26" letter-spacing="1.5">SEIGO CONTROL PLANE</text>
-  <text class="label-dim" x="28" y="42">DETERMINISTIC EXECUTION GATE / SHADOW PRODUCTION / ZERO-SECRET BROKER</text>
-  <text class="label-dim" x="1172" y="26" text-anchor="end">GO 1.26 / 3 DIRECT DEPS / ZERO LLMS IN TCB</text>
-  <text class="label-green" x="1172" y="42" text-anchor="end">POLICY GATE: 1.6 us (0 ALLOCS)</text>
-  <line class="rule-line" x1="0" y1="54" x2="1200" y2="54" />
+  <!-- Agents: no production credentials -->
+  <text class="t" x="40" y="147">Coding agents</text>
+  <text class="d" x="40" y="166">Claude Code, Codex, Cursor</text>
+  <path class="line" d="M 268 150 H 284 L 330 255" stroke="#8a8a8a"/>
+  <circle cx="262" cy="150" r="6" fill="#141414" stroke="#8a8a8a" stroke-width="1.5"/><circle cx="262" cy="150" r="2" fill="#8a8a8a"/>
+  <text class="t" x="40" y="217">Workflow engines</text>
+  <text class="d" x="40" y="236">Temporal, Restate</text>
+  <path class="line" d="M 268 220 H 284 L 330 255" stroke="#8a8a8a"/>
+  <circle cx="262" cy="220" r="6" fill="#141414" stroke="#8a8a8a" stroke-width="1.5"/><circle cx="262" cy="220" r="2" fill="#8a8a8a"/>
+  <text class="t" x="40" y="287">Generated programs</text>
+  <text class="d" x="40" y="306">each tool call gated</text>
+  <path class="line" d="M 268 290 H 284 L 330 255" stroke="#8a8a8a"/>
+  <circle cx="262" cy="290" r="6" fill="#141414" stroke="#8a8a8a" stroke-width="1.5"/><circle cx="262" cy="290" r="2" fill="#8a8a8a"/>
+  <text class="t" x="40" y="357">API and data agents</text>
+  <text class="d" x="40" y="376">HTTP or MCP, no repo</text>
+  <path class="line" d="M 268 360 H 284 L 330 255" stroke="#8a8a8a"/>
+  <circle cx="262" cy="360" r="6" fill="#141414" stroke="#8a8a8a" stroke-width="1.5"/><circle cx="262" cy="360" r="2" fill="#8a8a8a"/>
 
-  <!-- Column Dividers -->
-  <line class="grid-line" x1="255" y1="54" x2="255" y2="486" />
-  <line class="grid-line" x1="565" y1="54" x2="565" y2="486" />
-  <line class="grid-line" x1="835" y1="54" x2="835" y2="486" />
-  <line class="grid-line" x1="1015" y1="54" x2="1015" y2="486" />
+  <!-- Gate -->
+  <path class="line" d="M 330 255 L 362 135 H 588 L 620 255 L 588 375 H 362 Z" stroke="#ededed" style="fill:#1a1a1a"/>
+  <text class="t" x="475" y="164" text-anchor="middle">identity, tenant, lease</text>
+  <text class="t" x="475" y="212" text-anchor="middle">policy, limits, budget</text>
+  <line class="rule" x1="372" y1="183" x2="578" y2="183"/>
+  <text class="t" x="475" y="260" text-anchor="middle">taint and data flow</text>
+  <line class="rule" x1="372" y1="231" x2="578" y2="231"/>
+  <text class="t" x="475" y="308" text-anchor="middle">epoch and fence</text>
+  <line class="rule" x1="372" y1="279" x2="578" y2="279"/>
+  <text class="t" x="475" y="356" text-anchor="middle">durable record first</text>
+  <line class="rule" x1="372" y1="327" x2="578" y2="327"/>
+  <circle cx="330" cy="255" r="8" fill="#141414" stroke="#ededed" stroke-width="1.5"/><circle cx="330" cy="255" r="2.66667" fill="#ededed"/>
 
-  <!-- Stage Headers -->
-  <text class="header-sub" x="128" y="76" text-anchor="middle">01 / ZERO CREDENTIALS</text>
-  <text class="header-main" x="128" y="96" text-anchor="middle">AGENTS</text>
+  <!-- Refused and held -->
+  <path class="line" d="M 410 375 V 430" stroke="#fb7185" stroke-dasharray="5 5"/>
+  <circle cx="410" cy="430" r="6" fill="#141414" stroke="#fb7185" stroke-width="1.5"/><circle cx="410" cy="430" r="2" fill="#fb7185"/>
+  <text class="r" x="410" y="458" text-anchor="middle">refused</text>
+  <path class="line" d="M 540 375 V 430" stroke="#8a8a8a" stroke-dasharray="5 5"/>
+  <circle cx="540" cy="430" r="6" fill="#141414" stroke="#8a8a8a" stroke-width="1.5"/><circle cx="540" cy="430" r="2" fill="#8a8a8a"/>
+  <text class="d" x="540" y="458" text-anchor="middle">held for approval</text>
 
-  <text class="header-sub" x="410" y="76" text-anchor="middle">02 / DETERMINISTIC CHOKE-POINT</text>
-  <text class="header-main" x="410" y="96" text-anchor="middle">GATE &amp; LEDGER</text>
+  <!-- Path A: direct write -->
+  <path class="line" d="M 620 255 L 660 150 H 985 L 1022 255" stroke="#ededed"/>
+  <text class="t" x="690" y="138">Direct write</text>
+  <text class="d" x="690" y="172">sent once, credential added here</text>
 
-  <text class="header-sub" x="700" y="76" text-anchor="middle">03 / ISOLATED REHEARSAL</text>
-  <text class="header-main" x="700" y="96" text-anchor="middle">SHADOW PRODUCTION</text>
+  <!-- Path B: Shadow Production -->
+  <path class="line" d="M 620 255 L 660 330 H 690" stroke="#7dd3fc"/>
+  <path class="line" d="M 890 330 H 932" stroke="#7dd3fc"/>
+  <path class="line" d="M 700 245 H 880 Q 890 245 890 255 V 405 Q 890 415 880 415 H 700 Q 690 415 690 405 V 255 Q 690 245 700 245 Z" stroke="#7dd3fc" style="fill:#1a1a1a"/>
+  <text class="c" x="690" y="230">Shadow Production</text>
+  <text class="t" x="706" y="273">Code</text>
+  <text class="d" x="706" y="292">merged with main</text>
+  <text class="t" x="706" y="328">Database</text>
+  <text class="d" x="706" y="347">cloned and migrated</text>
+  <line class="rule" x1="700" y1="306" x2="880" y2="306"/>
+  <text class="t" x="706" y="383">Traffic</text>
+  <text class="d" x="706" y="402">replayed, compared</text>
+  <line class="rule" x1="700" y1="361" x2="880" y2="361"/>
+  <path class="line" d="M 790 415 V 430" stroke="#fb7185" stroke-dasharray="5 5"/>
+  <circle cx="790" cy="430" r="6" fill="#141414" stroke="#fb7185" stroke-width="1.5"/><circle cx="790" cy="430" r="2" fill="#fb7185"/>
+  <text class="r" x="790" y="458" text-anchor="middle">check failed: production unchanged</text>
 
-  <text class="header-sub" x="925" y="76" text-anchor="middle">04 / SIGNED PROOF</text>
-  <text class="header-main" x="925" y="96" text-anchor="middle">WITNESS</text>
+  <!-- Witness and promotion -->
+  <path class="line" d="M 966 330 H 985 L 1022 255" stroke="#34d399"/>
+  <circle cx="950" cy="330" r="16" fill="#141414" stroke="#34d399" stroke-width="1.5"/><circle cx="950" cy="330" r="5.33333" fill="#34d399"/>
+  <text class="g" x="950" y="370" text-anchor="middle">signed</text>
+  <text class="g" x="950" y="387" text-anchor="middle">witness</text>
+  <text class="d" x="950" y="408" text-anchor="middle">steward</text>
+  <text class="d" x="950" y="424" text-anchor="middle">promotes</text>
 
-  <text class="header-sub" x="1108" y="76" text-anchor="middle">05 / REAL TARGETS</text>
-  <text class="header-main" x="1108" y="96" text-anchor="middle">PRODUCTION</text>
+  <!-- Production -->
+  <path class="line" d="M 1022 255 L 1050 185 H 1064" stroke="#34d399"/>
+  <circle cx="1070" cy="185" r="6" fill="#141414" stroke="#34d399" stroke-width="1.5"/><circle cx="1070" cy="185" r="2" fill="#34d399"/>
+  <text class="t" x="1088" y="190">Git</text>
+  <path class="line" d="M 1022 255 L 1050 255 H 1064" stroke="#34d399"/>
+  <circle cx="1070" cy="255" r="6" fill="#141414" stroke="#34d399" stroke-width="1.5"/><circle cx="1070" cy="255" r="2" fill="#34d399"/>
+  <text class="t" x="1088" y="260">Databases</text>
+  <path class="line" d="M 1022 255 L 1050 325 H 1064" stroke="#34d399"/>
+  <circle cx="1070" cy="325" r="6" fill="#141414" stroke="#34d399" stroke-width="1.5"/><circle cx="1070" cy="325" r="2" fill="#34d399"/>
+  <text class="t" x="1088" y="330">APIs, MCP</text>
+  <circle cx="1022" cy="255" r="8" fill="#141414" stroke="#34d399" stroke-width="1.5"/><circle cx="1022" cy="255" r="2.66667" fill="#34d399"/>
+  <circle cx="620" cy="255" r="8" fill="#141414" stroke="#ededed" stroke-width="1.5"/><circle cx="620" cy="255" r="2.66667" fill="#ededed"/>
 
-  <line class="rule-line" x1="0" y1="112" x2="1200" y2="112" />
-
-  <!-- ========================================================= -->
-  <!-- STAGE 01: UNTRUSTED AGENTS (Left)                         -->
-  <!-- ========================================================= -->
-  <!-- Orthogonal input branches converging into Stage 02 -->
-  <path class="wire" d="M 48 168 L 155 168 L 195 208 L 255 208" />
-  <path class="wire" d="M 48 214 L 175 214 L 195 232 L 255 232" />
-  <path class="wire-cyan" d="M 48 260 L 255 260" />
-  <path class="wire" d="M 48 306 L 175 306 L 195 288 L 255 288" />
-  <path class="wire-red" d="M 48 358 L 165 358 L 205 316 L 255 316" />
-
-  <!-- Agent nodes -->
-  <circle class="node-ring" cx="48" cy="168" r="5" />
-  <circle class="node-dot" cx="48" cy="168" r="2" />
-  <text class="label-bright" x="62" y="164">CLAUDE / CODEX / T3</text>
-  <text class="label-dim" x="62" y="177">MCP stdio &amp; HTTP proxy</text>
-
-  <circle class="node-ring" cx="48" cy="214" r="5" />
-  <circle class="node-dot" cx="48" cy="214" r="2" />
-  <text class="label-bright" x="62" y="210">CODE-MODE SANDBOX</text>
-  <text class="label-dim" x="62" y="223">per-effect tool gating</text>
-
-  <circle class="node-ring" cx="48" cy="260" r="5" />
-  <circle class="node-dot-cyan" cx="48" cy="260" r="2" />
-  <text class="label-bright" x="62" y="256">WORKFLOW ENGINES</text>
-  <text class="label-cyan" x="62" y="269">Temporal / Restate / REST</text>
-
-  <circle class="node-ring" cx="48" cy="306" r="5" />
-  <circle class="node-dot" cx="48" cy="306" r="2" />
-  <text class="label-bright" x="62" y="302">MULTI-AGENT SWARM</text>
-  <text class="label-dim" x="62" y="315">concurrent workers &amp; forks</text>
-
-  <circle class="node-ring-red" cx="48" cy="358" r="5" />
-  <circle class="node-dot-red" cx="48" cy="358" r="2" />
-  <text class="label-red" x="62" y="354">UNTRUSTED / TAINTED</text>
-  <text class="label-dim" x="62" y="367">prompt injection &amp; retries</text>
-
-  <!-- Convergence ring entering gate -->
-  <circle class="node-ring-bright" cx="255" cy="260" r="14" />
-  <circle class="node-dot" cx="255" cy="260" r="3" />
-
-  <!-- ========================================================= -->
-  <!-- STAGE 02: DETERMINISTIC GATE CORRIDOR (Center-Left)       -->
-  <!-- ========================================================= -->
-  <!-- Iconic double-rail choke-point inspired by Image 1 -->
-  <path class="wire-bright" d="M 269 260 L 296 206 L 524 206 L 551 260" />
-  <path class="wire-bright" d="M 269 260 L 296 314 L 524 314 L 551 260" />
-
-  <!-- Subtle internal horizontal rails -->
-  <line class="grid-line" x1="296" y1="228" x2="524" y2="228" />
-  <line class="grid-line" x1="296" y1="250" x2="524" y2="250" />
-  <line class="grid-line" x1="296" y1="272" x2="524" y2="272" />
-  <line class="grid-line" x1="296" y1="294" x2="524" y2="294" />
-
-  <!-- Vertical inspection taps dropping from top & bottom -->
-  <path class="wire-cyan" d="M 326 146 L 326 206" />
-  <path class="wire-cyan" d="M 382 146 L 382 206" />
-  <path class="wire-cyan" d="M 438 146 L 438 206" />
-  <path class="wire-cyan" d="M 494 146 L 494 206" />
-
-  <circle class="node-dot-cyan" cx="326" cy="206" r="2.5" />
-  <circle class="node-dot-cyan" cx="382" cy="206" r="2.5" />
-  <circle class="node-dot-cyan" cx="438" cy="206" r="2.5" />
-  <circle class="node-dot-cyan" cx="494" cy="206" r="2.5" />
-
-  <text class="label-bright" x="326" y="138" text-anchor="middle">POLICY</text>
-  <text class="label-bright" x="382" y="138" text-anchor="middle">LEASES</text>
-  <text class="label-bright" x="438" y="138" text-anchor="middle">IFC/APPA</text>
-  <text class="label-bright" x="494" y="138" text-anchor="middle">EPOCHS</text>
-
-  <!-- Gate interior rows -->
-  <text class="label-dim" x="306" y="221">1. CanonicalKey + atomic run &amp; event</text>
-  <text class="label-dim" x="306" y="243">2. Fail-closed max_amount &amp; breaker</text>
-  <text class="label-dim" x="306" y="265">3. 64-bit APPA ledger + taint check</text>
-  <text class="label-dim" x="306" y="287">4. Semantic snapshots + 1:1 saga step</text>
-  <text class="label-dim" x="306" y="308">5. SQLite WAL / PostgreSQL CAS ledger</text>
-
-  <!-- Refused / Held branch dropping down in crimson -->
-  <path class="wire-red" d="M 365 314 L 365 382 L 395 412 L 535 412" />
-  <path class="wire-red" d="M 455 314 L 455 370 L 475 390 L 535 390" />
-  <circle class="node-dot-red" cx="365" cy="314" r="3" />
-  <circle class="node-dot-red" cx="455" cy="314" r="3" />
-  <circle class="node-ring-red" cx="535" cy="390" r="4" />
-  <circle class="node-ring-red" cx="535" cy="412" r="4" />
-  <text class="label-red" x="306" y="405">DENIED / QUARANTINED</text>
-  <text class="label-dim" x="306" y="419">or held for signed one-shot approval</text>
-
-  <!-- Gate exit node -->
-  <circle class="node-ring-bright" cx="565" cy="260" r="8" />
-  <circle class="node-dot" cx="565" cy="260" r="3" />
-
-  <!-- ========================================================= -->
-  <!-- STAGE 03: SHADOW PRODUCTION SCENARIOS (Center-Right)      -->
-  <!-- ========================================================= -->
-  <path class="wire-dash" d="M 573 260 L 620 166 L 785 166 L 835 260" />
-  <path class="wire-dash" d="M 573 260 L 620 226 L 785 226 L 835 260" />
-  <path class="wire-dash" d="M 573 260 L 620 294 L 785 294 L 835 260" />
-  <path class="wire-dash" d="M 573 260 L 620 354 L 785 354 L 835 260" />
-
-  <!-- Scenario 1: Code -->
-  <circle class="node-ring-bright" cx="765" cy="166" r="5" />
-  <text class="label-bright" x="628" y="158">SCENARIO 1: CODE</text>
-  <text class="label-dim" x="628" y="179">private Git clone + merge check</text>
-
-  <!-- Scenario 2: Database -->
-  <circle class="node-ring-bright" cx="765" cy="226" r="5" />
-  <text class="label-bright" x="628" y="218">SCENARIO 2: DATABASE</text>
-  <text class="label-dim" x="628" y="239">SQLite / Postgres clone + invariants</text>
-
-  <!-- Scenario 3: API & Traffic Replay -->
-  <circle class="node-ring-bright" cx="765" cy="294" r="5" />
-  <text class="label-bright" x="628" y="286">SCENARIO 3: API &amp; REPLAY</text>
-  <text class="label-dim" x="628" y="307">scrubbed traffic diff + disengage rules</text>
-
-  <!-- Scenario 4: Remote Verifier -->
-  <circle class="node-ring-bright" cx="765" cy="354" r="5" />
-  <text class="label-bright" x="628" y="346">SCENARIO 4: VERIFIER</text>
-  <text class="label-dim" x="628" y="367">Docker / netns + Landlock, zero keys</text>
-
-  <!-- Fail branch from Shadow -->
-  <path class="wire-red" d="M 700 354 L 700 412 L 775 412" />
-  <circle class="node-dot-red" cx="775" cy="412" r="3" />
-  <text class="label-red" x="628" y="428">REHEARSAL FAILED: PROD UNTOUCHED</text>
-
-  <!-- ========================================================= -->
-  <!-- STAGE 04: SIGNED WITNESS & FENCE                          -->
-  <!-- ========================================================= -->
-  <circle class="node-ring-bright" cx="835" cy="260" r="8" />
-  <circle class="node-dot" cx="835" cy="260" r="3" />
-
-  <path class="wire-green" d="M 843 260 L 925 260 L 1015 260" />
-
-  <circle class="node-ring-green" cx="925" cy="260" r="18" />
-  <circle class="node-dot-green" cx="925" cy="260" r="4" />
-
-  <text class="label-green" x="925" y="226" text-anchor="middle">SIGNED WITNESS</text>
-  <text class="label-dim" x="925" y="294" text-anchor="middle">Ed25519 + hash chain</text>
-  <text class="label-dim" x="925" y="308" text-anchor="middle">steward promotion</text>
-  <text class="label-dim" x="925" y="322" text-anchor="middle">gitfence CAS</text>
-
-  <!-- Offline Merkle audit tap -->
-  <path class="wire-cyan" d="M 925 278 L 925 412 L 995 412" />
-  <circle class="node-dot-cyan" cx="995" cy="412" r="3" />
-  <text class="label-cyan" x="852" y="406">MERKLE EPOCH ROOTS</text>
-  <text class="label-dim" x="852" y="420">offline receipt verify</text>
-
-  <!-- ========================================================= -->
-  <!-- STAGE 05: PRODUCTION (Right)                              -->
-  <!-- ========================================================= -->
-  <path class="wire-green" d="M 1015 260 L 1045 204 L 1164 204" />
-  <path class="wire-green" d="M 1015 260 L 1164 260" />
-  <path class="wire-green" d="M 1015 260 L 1045 316 L 1164 316" />
-
-  <circle class="node-dot-green" cx="1164" cy="204" r="3.5" />
-  <text class="label-bright" x="1054" y="197">GIT MAIN</text>
-  <text class="label-dim" x="1054" y="218">atomic ref move</text>
-
-  <circle class="node-dot-green" cx="1164" cy="260" r="3.5" />
-  <text class="label-bright" x="1054" y="253">LIVE DATABASE</text>
-  <text class="label-dim" x="1054" y="274">verified migration</text>
-
-  <circle class="node-dot-green" cx="1164" cy="316" r="3.5" />
-  <text class="label-bright" x="1054" y="309">EXTERNAL APIS</text>
-  <text class="label-dim" x="1054" y="330">secrets injected here</text>
-
-  <!-- ========================================================= -->
-  <!-- BOTTOM EPOCH RULER (Inspired by Image 3)                  -->
-  <!-- ========================================================= -->
-  <line class="rule-line" x1="0" y1="486" x2="1200" y2="486" />
-  <!-- Tick marks -->
-  <g stroke="#3F3F3F" stroke-width="1">
-    <line x1="40" y1="486" x2="40" y2="496" />
-    <line x1="120" y1="486" x2="120" y2="492" />
-    <line x1="200" y1="486" x2="200" y2="492" />
-    <line x1="280" y1="486" x2="280" y2="496" />
-    <line x1="360" y1="486" x2="360" y2="492" />
-    <line x1="440" y1="486" x2="440" y2="492" />
-    <line x1="520" y1="486" x2="520" y2="496" />
-    <line x1="600" y1="486" x2="600" y2="492" />
-    <line x1="680" y1="486" x2="680" y2="492" />
-    <line x1="760" y1="486" x2="760" y2="496" />
-    <line x1="840" y1="486" x2="840" y2="492" />
-    <line x1="920" y1="486" x2="920" y2="492" />
-    <line x1="1000" y1="486" x2="1000" y2="496" />
-    <line x1="1080" y1="486" x2="1080" y2="492" />
-    <line x1="1160" y1="486" x2="1160" y2="496" />
-  </g>
-  <text class="label-dim" x="28" y="518">TLA+ VERIFIED (5.88M KERNEL + 2.11M MULTI-AGENT + 166K APPA STATES)</text>
-  <text class="label-dim" x="1172" y="518" text-anchor="end">OFFLINE-VERIFIABLE ED25519 RECEIPTS / MONOTONIC EPOCHS</text>
+  <!-- Evidence rail -->
+  <line class="rule" x1="40" y1="496" x2="1160" y2="496"/>
+  <line class="rule" x1="40" y1="496" x2="40" y2="506"/>
+  <line class="rule" x1="80" y1="496" x2="80" y2="501"/>
+  <line class="rule" x1="120" y1="496" x2="120" y2="501"/>
+  <line class="rule" x1="160" y1="496" x2="160" y2="501"/>
+  <line class="rule" x1="200" y1="496" x2="200" y2="506"/>
+  <line class="rule" x1="240" y1="496" x2="240" y2="501"/>
+  <line class="rule" x1="280" y1="496" x2="280" y2="501"/>
+  <line class="rule" x1="320" y1="496" x2="320" y2="501"/>
+  <line class="rule" x1="360" y1="496" x2="360" y2="506"/>
+  <line class="rule" x1="400" y1="496" x2="400" y2="501"/>
+  <line class="rule" x1="440" y1="496" x2="440" y2="501"/>
+  <line class="rule" x1="480" y1="496" x2="480" y2="501"/>
+  <line class="rule" x1="520" y1="496" x2="520" y2="506"/>
+  <line class="rule" x1="560" y1="496" x2="560" y2="501"/>
+  <line class="rule" x1="600" y1="496" x2="600" y2="501"/>
+  <line class="rule" x1="640" y1="496" x2="640" y2="501"/>
+  <line class="rule" x1="680" y1="496" x2="680" y2="506"/>
+  <line class="rule" x1="720" y1="496" x2="720" y2="501"/>
+  <line class="rule" x1="760" y1="496" x2="760" y2="501"/>
+  <line class="rule" x1="800" y1="496" x2="800" y2="501"/>
+  <line class="rule" x1="840" y1="496" x2="840" y2="506"/>
+  <line class="rule" x1="880" y1="496" x2="880" y2="501"/>
+  <line class="rule" x1="920" y1="496" x2="920" y2="501"/>
+  <line class="rule" x1="960" y1="496" x2="960" y2="501"/>
+  <line class="rule" x1="1000" y1="496" x2="1000" y2="506"/>
+  <line class="rule" x1="1040" y1="496" x2="1040" y2="501"/>
+  <line class="rule" x1="1080" y1="496" x2="1080" y2="501"/>
+  <line class="rule" x1="1120" y1="496" x2="1120" y2="501"/>
+  <line class="rule" x1="1160" y1="496" x2="1160" y2="506"/>
+  <text class="c" x="40" y="533">SIGNED EVENT LOG</text>
+  <text class="d" x="1160" y="533" text-anchor="end">runs and promotions are hash-chained and can be checked offline</text>
 </svg>
