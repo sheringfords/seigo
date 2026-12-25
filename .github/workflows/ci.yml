@@ -39,6 +39,10 @@ jobs:
         run: python3 sdk/python/test_vectors.py
       - name: Protocol v1 Node SDK conformance
         run: node sdk/ts/test_vectors.mjs
+      - name: Execution witness v1, Go and Node verifiers on the same vectors
+        run: |
+          go test -count=1 -run '^TestVectors$' ./internal/witness
+          node tools/execution-witness-verify_test.mjs
       - name: Inspector UI tests
         run: node cmd/seigo-inspect/app_test.mjs
       - name: Vet

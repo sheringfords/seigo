@@ -765,3 +765,20 @@ func (m *Manager) policyRev(app config.ShadowApp) (string, error) {
 	}
 	return digest("seigo.shadow-policy.v1", map[string]any{"app": app, "targets": revs})
 }
+
+// Stored reads a session without a manager, for offline export. The caller
+// checks what it relies on: see Session.CheckReceipt.
+func Stored(ctx context.Context, st store.Backend, id string) (*Session, error) {
+	raw, ok, err := st.GetKV(ctx, kvNamespace, id)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, ErrNotFound
+	}
+	s := &Session{}
+	if err := json.Unmarshal(raw, s); err != nil {
+		return nil, fmt.Errorf("shadow: session %s is unreadable", id)
+	}
+	return s, nil
+}

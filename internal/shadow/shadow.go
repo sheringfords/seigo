@@ -407,14 +407,15 @@ func (w Witness) Verify(pub ed25519.PublicKey) error {
 	return nil
 }
 
-func (r Receipt) digest() (string, error) {
+// Digest names the receipt.
+func (r Receipt) Digest() (string, error) {
 	r.Signature = ""
 	return digest(receiptSchema, r)
 }
 
 // Verify checks the signature with a key the caller already trusts.
 func (r Receipt) Verify(pub ed25519.PublicKey) error {
-	d, err := r.digest()
+	d, err := r.Digest()
 	if err != nil || r.Schema != receiptSchema || !checkSignature(pub, d, r.Signature) {
 		return errors.New("shadow: invalid promotion receipt")
 	}

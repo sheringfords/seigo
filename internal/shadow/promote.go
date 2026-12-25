@@ -541,7 +541,7 @@ func (p *promotion) finish(ctx context.Context, complete bool) error {
 			r.Evidence[e.Name] = d
 		}
 	}
-	d, err := r.digest()
+	d, err := r.Digest()
 	if err == nil {
 		r.Signature, err = signWith(m.Identity.PrivateKey, d, nil)
 	}
