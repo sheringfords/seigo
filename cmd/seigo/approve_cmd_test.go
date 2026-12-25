@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"io"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -66,6 +67,22 @@ func TestApproveLocal(t *testing.T) {
 	if cmdApprove([]string{"run_nope"}) == 0 {
 		t.Error("approved a run that does not exist")
 	}
+	// Without a terminal, or without the right answer, nothing is approved.
+	if cmdApprove([]string{runID}) == 0 {
+		t.Fatal("approved without a terminal")
+	}
+	ask := approveTerminal
+	defer func() { approveTerminal = ask }()
+	for _, typed := range []string{"", "yes\n", "y\n", runID[:len(runID)-1] + "\n"} {
+		approveTerminal = func() io.Reader { return strings.NewReader(typed) }
+		if cmdApprove([]string{runID}) == 0 {
+			t.Fatalf("approved by %q", typed)
+		}
+	}
+	if a := readAnswers(t, session())[0]; !a.Result.IsError || sent != 0 {
+		t.Fatalf("a refused approval released the call: %+v, %d sent", a.Result, sent)
+	}
+	approveTerminal = func() io.Reader { return strings.NewReader(runID + "\n") }
 	if code := cmdApprove([]string{runID, "--actor", "ops"}); code != 0 || sent != 0 {
 		t.Fatalf("approve: exit %d, %d sent", code, sent)
 	}
@@ -74,5 +91,23 @@ func TestApproveLocal(t *testing.T) {
 	}
 	if cmdApprove([]string{runID}) == 0 {
 		t.Error("approved a call that was already sent")
+	}
+}
+
+// TestNullDeviceIsNoTerminal: /dev/null is a character device too.
+func TestNullDeviceIsNoTerminal(t *testing.T) {
+	null, err := os.Open(os.DevNull)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer null.Close()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	defer w.Close()
+	if isTerminal(null) || isTerminal(r) {
+		t.Error("taken for a terminal")
 	}
 }
