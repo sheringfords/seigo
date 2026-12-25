@@ -564,6 +564,41 @@ same key as the HTTP-MCP route (§2.12).
 | Refused push keeps its objects | SP3 | `server.TestGitRemoteRefusedPushesLeaveNoObjects` |
 | Small push is unpacked | SP3 | `server.TestGitRemoteRefusedPushesLeaveNoObjects` |
 | Quarantine without a size limit | SP3 | `server.TestGitRemoteQuarantineIsBounded` |
+| Query string is not judged | I7 | `server.TestRESTQueryParametersReachPolicy` |
+| Repeated parameter is judged by its text | I7 | `policy.TestRepeatedParameterIsIndeterminate` |
+| Form is not read as a form | I7 | `server.TestRESTFormBodyIsJudgedKeyedAndForwarded` |
+| 429 is a final failure | I2 | `server.TestStatusThatLeavesTheOutcomeOpenIsUncertain` |
+| 409 is a final failure | I2 | `server.TestStatusThatLeavesTheOutcomeOpenIsUncertain` |
+| Redirect is a final failure | I2 | `server.TestStatusThatLeavesTheOutcomeOpenIsUncertain` |
+| Caller that leaves cancels the write | I2 | `server.TestCallerDisconnectDoesNotCancelTheWrite` |
+| Connected account is not part of the key | I1 | `server.TestStripeAccountIsPartOfTheOperation` |
+| Stripe absence without a stamp | I2 | `reconcile.TestStripeProbeReadsEveryPageOfTheRightAccount` |
+| Stripe absence from the first page | I2 | `reconcile.TestStripeProbeReadsEveryPageOfTheRightAccount` |
+| Stripe probe asks the wrong account | I2 | `reconcile.TestStripeProbeReadsEveryPageOfTheRightAccount` |
+| GitHub marker inside a longer name | I2 | `reconcile.TestGitHubMarkerMustBeExact` |
+| GitHub 404 of a hidden repository is absence | I2 | `reconcile.TestGitHubMarkerMustBeExact` |
+| Refusal without the request's id | AF1 | `server.TestMCPAnswersAreFramed` |
+| Held call answered with 202 | AF1 | `server.TestMCPAnswersAreFramed` |
+| 401 is turned into 200 | AF1 | `server.TestMCPAnswersAreFramed` |
+| Replay keeps the old id | AF1 | `server.TestMCPReplayAnswersTheNewID` |
+| Error page reaches an MCP client as it is | AF1 | `server.TestMCPTargetErrorPage` |
+| Bridge is silent when the server is gone | AF1 | `cmd/seigo.TestBridgeAnswersEveryRequest` |
+| Bridge drops requests without an answer | AF1 | `cmd/seigo.TestBridgeAnswersEveryRequest` |
+| Agent is told the rule | AF2 | `feedback.TestDeniedDisclosure` |
+| Agent is told the cause for the log | AF2 | `feedback.TestRead` |
+| Open outcome is told as retryable | AF2 | `feedback.TestRead` |
+| Operator's command is told to the model | AF2 | `feedback.TestOperatorHintIsNoInstruction` |
+| Repeated refusal is a failure | AF2 | `server.TestMCPAnswersAreFramed` |
+| Repeated stdio refusal is a failure | AF2 | `proxy.TestStdioRefusalIsStable` |
+| Held stdio call is sent without approval | I5 | `proxy.TestStdioHeldCallCanBeApproved` |
+| Approval of other input counts | I5 | `proxy.TestStdioHeldCallCanBeApproved` |
+| Approval overrides a deny rule | I5 | `proxy.TestStdioHeldCallCanBeApproved` |
+| Forged approval event counts | I5 | `proxy.TestStdioForgedApprovalIsRefused` |
+| Next occurrence while one is open | I2 | `feedback.TestOpenOccurrence` |
+| Stdio occurrences are not gated | I2 | `proxy.TestStdioOccurrences` |
+| HTTP occurrences are not gated | I2 | `server.TestMCPOccurrenceChain` |
+| Occurrences share a key | I1 | `protocol.TestOccurrenceKeys` |
+| Pause uses the operation up | I2 | `proxy.TestStdioPauseEnds` |
 
 SP1 to SP5 belong to Shadow Production (§2.11): SP1 steward authority, SP2
 nothing is promoted unverified, SP3 a refusal leaves production unchanged, SP4
@@ -984,6 +1019,21 @@ and AD3 that a caller cannot widen what it was given.
 
 [The security model](../security-model.md) sorts the checks by whether they need
 the store. It is a description: the tests of each check are in the sections above.
+
+### 2.18 Harness answers, REST parameters and probes
+
+In §2.5, AF1 means that every request gets a JSON-RPC response of its own, and AF2
+that the agent is told what to do and nothing that belongs to the operator.
+
+| Property | Tests | Evidence class | Gaps |
+|---|---|---|---|
+| **Every request of an MCP client is answered in JSON-RPC under its own `id`**: denied, held, bad token, unknown target or tool, a target or server that is gone, an error page, a replay of an event stream. | `server.TestMCPAnswersAreFramed`, `…MCPReplayAnswersTheNewID`, `…MCPTargetErrorPage`, `cmd/seigo.TestBridgeAnswersEveryRequest`, `…ConnectStdioAgainstServer`, `proxy.TestStdioFaultsAreFramed` | real server, bridge and proxy; the MCP client is the test | No real harness was run. A client without `text/event-stream` in `Accept` still gets error statuses. |
+| **The agent gets one directive and no rule, threshold, classifier text or operator command as an instruction.** | `feedback.TestEveryCodeInstructs`, `…Read`, `…OperatorHintIsNoInstruction`, `…DeniedDisclosure`, `server.TestRiskReasonStaysWithTheOperator`, `…RESTRefusalEnvelope`, `proxy.TestStdioRefusalIsStable` | real | Whether a model follows a directive was not tested. An agent can still find a threshold by trying amounts; nothing detects that. |
+| **A call held by the stdio proxy is sent once after an approval** that this installation signed for this input, and not against a deny rule of that moment. | `proxy.TestStdioHeldCallCanBeApproved`, `…ForgedApprovalIsRefused`, `cmd/seigo.TestApproveLocal` | real | The approval has no expiry and cannot be taken back. A crash between approval and dispatch was not injected. |
+| **A repeated identical call is a new operation only if it is numbered and the one before is settled.** | `proxy.TestStdioOccurrences`, `server.TestMCPOccurrenceChain`, `feedback.TestOpenOccurrence`, `protocol.TestOccurrenceKeys` | real | Only tested with calls after each other. Two at once share a key, which is what stops them. |
+| **Policy sees forms and query strings**, and refuses a parameter with two values. | `policy.TestRepeatedParameterIsIndeterminate`, `server.TestRESTFormBodyIsJudgedKeyedAndForwarded`, `…RESTQueryParametersReachPolicy`, `…ApprovalRereadsTheStoredQuery` | real, over HTTP | Multipart bodies are not read. |
+| **A status that leaves the outcome open is not a failure**, and a caller that hangs up does not cancel the write. | `server.TestStatusThatLeavesTheOutcomeOpenIsUncertain`, `…CallerDisconnectDoesNotCancelTheWrite`, `…DetachedWriteIsBoundedByTheTargetTimeout` | real | – |
+| **A probe says "absent" only from evidence that can show it.** | `reconcile.TestStripeProbeReadsEveryPageOfTheRightAccount`, `…GitHubMarkerMustBeExact`, `server.TestStripeStampMakesAbsenceProvable`, `reconcile.TestPostgresProbeWaitsForOpenTransactions`, `…PostgresProbePreparedTransaction`, `…PostgresProbeOnAStandbyNeverSaysAbsent` | PostgreSQL is real (14.18, a primary and a streaming standby); Stripe and GitHub are **stubs** | The PostgreSQL tests are skipped without a server, so no mutant covers them. Each of the three guards was removed by hand, and a test failed. |
 
 ## 3. Integration evidence
 

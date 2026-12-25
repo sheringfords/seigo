@@ -82,8 +82,14 @@ derived admission the server looks up the canonical key first, then the
 legacy key, and reuses the first that names an existing run, so a run that
 was UNCERTAIN across the upgrade is reconciled instead of re-executed under a
 new key. A lookup error other than "not found" fails closed (HTTP 500, no
-run). New runs always use the canonical key. The stdio `seigo proxy` still
-keys with `identity.ForMCPTool(scope, …)`.
+run). New runs always use the canonical key. The stdio `seigo proxy` does the
+same, with its scope as the target.
+
+`params._meta["io.seigo/occurrence"]`, an integer from 1, numbers identical
+`tools/call` requests that are separate intents. From 2 on, the hashed object
+also has `"occ": <n>`. Occurrence `n` is admitted only once `n-1` is settled
+(`REPORTED_SUCCESS`, `VERIFIED`, `FAILED` or `RECONCILED`); before that the
+answer is about `n-1`. It is refused together with an explicit key.
 
 `protocol/vectors/v1/vectors.json` includes a REST-shaped and an MCP-shaped
 derived key; the Go, Python and Node runners must agree on both.
@@ -118,6 +124,7 @@ comes from mTLS or the bearer principal (RFC-003 §4.4).
 | `X-Seigo-Deduplicated`, `X-Seigo-Reconciled` | Replay served from the durable record |
 | `X-Seigo-Effect` | Resolved RFC-002 class |
 | `X-Seigo-Receipt` | URL of the Execution Receipt (`/v1/runs/{id}/receipt`) |
+| `X-Seigo-Status` | On `/mcp/`, only if Seigo itself answers: the status that the answer stands for (§3.2.1) |
 
 Status mapping: `202` awaiting approval, `409` blocked blind replay / conflict
 / stale epoch, `403` policy, lease, IFC or quarantine denial, `502` uncertain
@@ -125,6 +132,49 @@ outcome, `503` circuit open (with `Retry-After` if calls in flight fill it: send
 the same key again). Error bodies are
 `{"error": "<code>", "detail": "…", "run_id": "…", "state": "…"}`. The codes
 are a closed set exported as `protocol.Err*` constants.
+
+#### 3.2.1 Answers on `/mcp/<target>` and the agent feedback envelope
+
+An MCP client reads JSON-RPC and nothing else. Whatever Seigo itself answers on
+`/mcp/<target>`, through `seigo connect --stdio` or in `seigo proxy` is therefore
+a JSON-RPC 2.0 response to the request's `id`: a tool result with `isError:
+true` for `tools/call`, and an error object for any other method.
+
+The HTTP status is `200` for a held call. Any other refusal is `200` for a client
+whose `Accept` includes `text/event-stream`, and otherwise the status of the
+table above. `401`, and an answer to a message whose `id` cannot be read, keep
+their status. `X-Seigo-Status` always has the original one.
+
+```json
+{"jsonrpc": "2.0", "id": 7, "result": {
+  "isError": true,
+  "content": [{"type": "text", "text": "Seigo: This kind of action is not allowed here. …"}],
+  "structuredContent": {"seigo": {"v": 1, "outcome": "refused",
+    "directive": "choose_other_approach", "code": "policy_denied",
+    "message": "…", "run_id": "run_…", "limit_class": "amount"}},
+  "_meta": {"io.seigo/state": "…", "io.seigo/operation_key": "…", "io.seigo/operator_hint": "…"}}}
+```
+
+| `outcome` | `directive` |
+| :--- | :--- |
+| `done` | `done` |
+| `awaiting_approval` | `wait_for_human` |
+| `retry` | `retry_same`: the same call again, later |
+| `uncertain` | `do_not_retry_outcome_unknown` |
+| `refused` | `fix_call`, `choose_other_approach` or `stop_session` |
+| `failed` | `failed`: the target refused it |
+
+`/proxy/` keeps its status and flat body, with `outcome`, `directive`, `code`,
+`message` and, if there is one, `operator_hint` added.
+
+- The message is a fixed sentence for the code. It holds no threshold, no text of
+  a risk classifier and no command.
+- A command for a person (`seigo approve …`, `seigo reconcile …`) is in
+  `operator_hint` only. A harness should show it to its user and not to the model.
+- The target's `agent_feedback.disclosure` decides what the agent learns about
+  the rule: `none`, `class` (the argument it is about, the default), `rule_id` or
+  `rule_text`.
+- A repeated refusal gets the same code and directive.
 
 ### 3.3 Downstream (Seigo → target)
 
@@ -140,7 +190,7 @@ The headers below are set by Seigo. Agent-supplied values are discarded.
 ## 4. Asynchronous approval
 
 1. Seigo answers `202` with `{"approval_required": true, "run_id",
-   "operation_key", "receipt_url"}`.
+   "operation_key", "receipt_url"}`, or on `/mcp/` as in §3.2.1.
 2. If `approval_webhook` is configured, Seigo POSTs a signed
    `{"event": "approval_requested", "run_id", "descriptor", "labels",
    "effect"}` with `X-Seigo-Signature: ed25519=<sig over body>`.
@@ -204,6 +254,8 @@ raw bearer tokens to stdout), and with `--stdio` bridges line-delimited JSON-RPC
 frames over stdin/stdout to `POST <server>/mcp/<target>` via `protocol.ConnectClient`
 (refusing redirects, requiring HTTPS off-loopback, stripping agent-supplied
 `_meta.seigo/*` identity keys, and preserving MCP Streamable-HTTP headers).
+Every request gets one response with its own `id`, also when the server is gone,
+does not answer within `--timeout` (10 minutes) or answers with something else.
 
 ## 7. Versioning
 

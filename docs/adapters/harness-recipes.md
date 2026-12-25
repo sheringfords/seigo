@@ -25,10 +25,43 @@ changes a file that exists, and never your own settings.
   from a file (`~/.config/seigo/env`, or `SEIGO_ENV_FILE`) inside the window:
   Rex stores what it is given with `--env`. Do not give that file to the agent.
 - **Executor** keeps the agent's token as a connected account. Its programs call
-  many tools, and Seigo decides on each. Two calls of a tool with the same
-  arguments are one operation to Seigo: the second gets the recorded answer.
+  many tools, and Seigo decides on each.
 - An agent that also has the harness's own shell, or another tool with
   credentials, can go around Seigo. A recipe connects; it does not confine.
+
+## The same call twice
+
+Two calls of a tool with the same arguments are one operation to Seigo, and the
+second gets the recorded answer. That is what stops a retry from paying twice.
+
+A harness that knows better, because its user asked for the same thing again, says
+so by numbering the calls:
+
+```json
+{"method": "tools/call", "params": {"name": "add_credit", "arguments": {"amount": 5},
+  "_meta": {"io.seigo/occurrence": 2}}}
+```
+
+Occurrence 2 is sent once occurrence 1 is settled. While that one is running, held
+or uncertain, the answer is about it and nothing is sent. The number belongs to
+the harness: a model that may choose it can repeat any call that has ended. On
+`/proxy/`, use an operation key of your own instead.
+
+## A held call
+
+The agent is told to stop and to send the same call again once a person has
+approved it. Where the approval is given depends on who holds the call:
+
+```bash
+seigo approve <run-id>                                     # seigo proxy, seigo wrap
+SEIGO_TOKEN=<operator token> seigo approve <run-id> --server <url>   # a server
+```
+
+The first records a signed approval in the state directory and sends nothing: the
+agent's next identical call does, after every other check, a deny rule of that
+moment included. Whoever can write that directory can approve, so it separates no
+duties. It has no expiry. The second needs another principal than the one that
+asked, and sends the call at once.
 
 ## Check the way there
 
