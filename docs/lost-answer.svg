@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 330" width="1200" height="330" role="img" aria-labelledby="title desc">
+  <title id="title">What happens when an answer is lost</title>
+  <desc id="desc">Without Seigo, a payment is made, its answer is lost, and a blind retry pays again. With Seigo, the write is recorded first, marked uncertain when the answer is lost, checked with a read-only probe, and the retry is answered from the record.</desc>
+  <style>
+    text { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace; }
+    .t { fill: #ededed; font-size: 15px; }
+    .d { fill: #9a9a9a; font-size: 13px; }
+    .h { fill: #ededed; font-size: 15px; font-weight: 600; letter-spacing: 1.6px; }
+    .n { fill: #858585; font-size: 13px; letter-spacing: 1.6px; }
+    .g { fill: #34d399; font-size: 14px; font-weight: 600; }
+    .r { fill: #fb7185; font-size: 14px; }
+    .c { fill: #7dd3fc; font-size: 14px; }
+    .line { fill: none; stroke-width: 1.5; stroke-linejoin: round; stroke-linecap: round; }
+    .rule { stroke: #2b2b2b; stroke-width: 1; }
+  </style>
+  <rect width="1200" height="330" rx="12" fill="#141414"/>
+  <text class="h" x="40" y="92">WITHOUT SEIGO</text>
+  <text class="d" x="40" y="112">a blind retry</text>
+  <path class="line" d="M 330 95 H 1094" stroke="#8a8a8a"/>
+  <circle cx="330" cy="95" r="7" fill="#141414" stroke="#8a8a8a" stroke-width="1.5"/><circle cx="330" cy="95" r="2.33333" fill="#8a8a8a"/>
+  <text class="t" x="330" y="73" text-anchor="middle">send</text>
+  <text class="d" x="330" y="127" text-anchor="middle">pay 50</text>
+  <circle cx="530" cy="95" r="7" fill="#141414" stroke="#8a8a8a" stroke-width="1.5"/><circle cx="530" cy="95" r="2.33333" fill="#8a8a8a"/>
+  <text class="t" x="530" y="73" text-anchor="middle">paid</text>
+  <text class="d" x="530" y="127" text-anchor="middle">target commits</text>
+  <circle cx="730" cy="95" r="7" fill="#141414" stroke="#fb7185" stroke-width="1.5"/><circle cx="730" cy="95" r="2.33333" fill="#fb7185"/>
+  <text class="t" x="730" y="73" text-anchor="middle">answer lost</text>
+  <text class="d" x="730" y="127" text-anchor="middle">connection drops</text>
+  <circle cx="930" cy="95" r="7" fill="#141414" stroke="#fb7185" stroke-width="1.5"/><circle cx="930" cy="95" r="2.33333" fill="#fb7185"/>
+  <text class="t" x="930" y="73" text-anchor="middle">send again</text>
+  <text class="d" x="930" y="127" text-anchor="middle">pay 50</text>
+  <circle cx="1100" cy="95" r="16" fill="#141414" stroke="#fb7185" stroke-width="1.5"/><circle cx="1100" cy="95" r="5.33333" fill="#fb7185"/>
+  <text class="r" x="1100" y="65" text-anchor="middle">paid twice</text>
+  <line class="rule" x1="40" y1="164" x2="1160" y2="164"/>
+  <text class="h" x="40" y="242">WITH SEIGO</text>
+  <text class="d" x="40" y="262">the same retry</text>
+  <path class="line" d="M 330 245 H 1094" stroke="#34d399"/>
+  <circle cx="330" cy="245" r="7" fill="#141414" stroke="#8a8a8a" stroke-width="1.5"/><circle cx="330" cy="245" r="2.33333" fill="#8a8a8a"/>
+  <text class="t" x="330" y="223" text-anchor="middle">record, send</text>
+  <text class="d" x="330" y="277" text-anchor="middle">pay 50, key order-1</text>
+  <circle cx="530" cy="245" r="7" fill="#141414" stroke="#fb7185" stroke-width="1.5"/><circle cx="530" cy="245" r="2.33333" fill="#fb7185"/>
+  <text class="t" x="530" y="223" text-anchor="middle">answer lost</text>
+  <text class="d" x="530" y="277" text-anchor="middle">held as UNCERTAIN</text>
+  <circle cx="730" cy="245" r="7" fill="#141414" stroke="#7dd3fc" stroke-width="1.5"/><circle cx="730" cy="245" r="2.33333" fill="#7dd3fc"/>
+  <text class="t" x="730" y="223" text-anchor="middle">probe</text>
+  <text class="d" x="730" y="277" text-anchor="middle">read-only look</text>
+  <circle cx="930" cy="245" r="7" fill="#141414" stroke="#8a8a8a" stroke-width="1.5"/><circle cx="930" cy="245" r="2.33333" fill="#8a8a8a"/>
+  <text class="t" x="930" y="223" text-anchor="middle">retry</text>
+  <text class="d" x="930" y="277" text-anchor="middle">answered from record</text>
+  <circle cx="1100" cy="245" r="16" fill="#141414" stroke="#34d399" stroke-width="1.5"/><circle cx="1100" cy="245" r="5.33333" fill="#34d399"/>
+  <text class="g" x="1100" y="215" text-anchor="middle">paid once</text>
+</svg>

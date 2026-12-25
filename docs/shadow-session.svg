@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 300" width="1200" height="300" role="img" aria-labelledby="title desc">
+  <title id="title">A shadow session</title>
+  <desc id="desc">An agent creates a session and works on copies. An operator verifies it, which signs a witness or sends the work back. A steward who is not the author promotes it to production.</desc>
+  <style>
+    text { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace; }
+    .t { fill: #ededed; font-size: 15px; }
+    .d { fill: #9a9a9a; font-size: 13px; }
+    .h { fill: #ededed; font-size: 15px; font-weight: 600; letter-spacing: 1.6px; }
+    .n { fill: #858585; font-size: 13px; letter-spacing: 1.6px; }
+    .g { fill: #34d399; font-size: 14px; font-weight: 600; }
+    .r { fill: #fb7185; font-size: 14px; }
+    .c { fill: #7dd3fc; font-size: 14px; }
+    .line { fill: none; stroke-width: 1.5; stroke-linejoin: round; stroke-linecap: round; }
+    .rule { stroke: #2b2b2b; stroke-width: 1; }
+  </style>
+  <rect width="1200" height="300" rx="12" fill="#141414"/>
+  <path class="line" d="M 140 140 H 680" stroke="#7dd3fc"/>
+  <path class="line" d="M 680 140 H 1090" stroke="#34d399"/>
+  <path class="line" d="M 680 129 V 72 Q 680 62 670 62 H 420 Q 410 62 410 72 V 124" stroke="#fb7185" stroke-dasharray="5 5"/>
+  <path class="line" d="M 404 116 L 410 126 L 416 116" stroke="#fb7185"/>
+  <text class="r" x="545" y="50" text-anchor="middle">a check failed: fix and verify again</text>
+  <circle cx="140" cy="140" r="10" fill="#141414" stroke="#7dd3fc" stroke-width="1.5"/><circle cx="140" cy="140" r="3.33333" fill="#7dd3fc"/>
+  <text class="h" x="140" y="182" text-anchor="middle">CREATE</text>
+  <text class="c" x="140" y="204" text-anchor="middle">agent</text>
+  <text class="d" x="140" y="236" text-anchor="middle">copies of code, database</text>
+  <text class="d" x="140" y="255" text-anchor="middle">and APIs, no credentials</text>
+  <circle cx="410" cy="140" r="10" fill="#141414" stroke="#7dd3fc" stroke-width="1.5"/><circle cx="410" cy="140" r="3.33333" fill="#7dd3fc"/>
+  <text class="h" x="410" y="182" text-anchor="middle">WORK</text>
+  <text class="c" x="410" y="204" text-anchor="middle">agent</text>
+  <text class="d" x="410" y="236" text-anchor="middle">commits and migrations;</text>
+  <text class="d" x="410" y="255" text-anchor="middle">API writes are recorded</text>
+  <circle cx="680" cy="140" r="10" fill="#141414" stroke="#34d399" stroke-width="1.5"/><circle cx="680" cy="140" r="3.33333" fill="#34d399"/>
+  <text class="h" x="680" y="182" text-anchor="middle">VERIFY</text>
+  <text class="g" x="680" y="204" text-anchor="middle">operator</text>
+  <text class="d" x="680" y="236" text-anchor="middle">merge, migrate, test,</text>
+  <text class="d" x="680" y="255" text-anchor="middle">replay real traffic</text>
+  <circle cx="950" cy="140" r="10" fill="#141414" stroke="#34d399" stroke-width="1.5"/><circle cx="950" cy="140" r="3.33333" fill="#34d399"/>
+  <text class="h" x="950" y="182" text-anchor="middle">PROMOTE</text>
+  <text class="g" x="950" y="204" text-anchor="middle">steward, not the author</text>
+  <text class="d" x="950" y="236" text-anchor="middle">re-check, move the branch,</text>
+  <text class="d" x="950" y="255" text-anchor="middle">migrate, send each call once</text>
+  <text class="g" x="815" y="124" text-anchor="middle">signed witness</text>
+  <circle cx="1100" cy="140" r="16" fill="#141414" stroke="#34d399" stroke-width="1.5"/><circle cx="1100" cy="140" r="5.33333" fill="#34d399"/>
+  <text class="g" x="1100" y="108" text-anchor="middle">production</text>
+</svg>
