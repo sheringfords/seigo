@@ -262,11 +262,29 @@ func HTTPDescriptor(method, rawURL, contentType string, body []byte) (map[string
 // Wrapping keeps a top-level "_meta" member of a REST body in the key, since
 // only MCP arguments carry transport metadata there.
 func RESTKeyArguments(body []byte) (json.RawMessage, error) {
+	return RESTRequestKeyArguments(body, "", nil)
+}
+
+// RESTRequestKeyArguments is RESTKeyArguments for a request with more to it.
+// form is the canonical (sorted) encoding of a form body, which takes the place
+// of the body: {"form": <form>}. headers are the forwarded headers that decide
+// whom the effect is for; without any, the arguments do not mention them.
+func RESTRequestKeyArguments(body []byte, form string, headers map[string]string) (json.RawMessage, error) {
+	args := map[string]any{}
+	if len(headers) > 0 {
+		args["headers"] = headers
+	}
+	if form != "" {
+		args["form"] = form
+		return JCSValue(args)
+	}
 	if trimmed := bytes.TrimSpace(body); len(trimmed) > 0 {
 		if v, err := canonjson.ParseStrict(trimmed); err == nil {
-			return JCSValue(map[string]any{"body": v})
+			args["body"] = v
+			return JCSValue(args)
 		}
 	}
 	sum := sha256.Sum256(body)
-	return JCSValue(map[string]any{"body_sha256": hex.EncodeToString(sum[:])})
+	args["body_sha256"] = hex.EncodeToString(sum[:])
+	return JCSValue(args)
 }

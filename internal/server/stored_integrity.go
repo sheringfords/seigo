@@ -28,6 +28,7 @@ import (
 
 	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/identity"
+	"github.com/sheringfords/seigo/internal/policy"
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/protocol"
 	"github.com/sheringfords/seigo/internal/store"
@@ -52,13 +53,23 @@ func admittedInputHash(descriptor, inputs map[string]string) (string, error) {
 }
 
 // restDescriptor names the effect of a REST request: target, method, path with
-// canonical query, and canonical body.
-func restDescriptor(target, method, cleanPath, canonQuery string, body []byte) map[string]string {
+// canonical query, canonical body and, if the caller chose one, the connected
+// account.
+func restDescriptor(target, method, cleanPath, canonQuery, contentType, stripeAccount string, body []byte) map[string]string {
 	if canonQuery != "" {
 		cleanPath += "?" + canonQuery
 	}
-	canonBody, _ := identity.CanonicalArgsJSON(body)
-	return map[string]string{"target": target, "method": method, "path": cleanPath, "body": string(canonBody)}
+	d := map[string]string{"target": target, "method": method, "path": cleanPath}
+	if req, err := policy.ReadRequest(contentType, "", body); err == nil && req.Form != "" {
+		d["form"] = req.Form
+	} else {
+		canonBody, _ := identity.CanonicalArgsJSON(body)
+		d["body"] = string(canonBody)
+	}
+	if stripeAccount != "" {
+		d["stripe_account"] = stripeAccount
+	}
+	return d
 }
 
 // legacyInputHash reports whether run carries the hash of its whole inputs map,
@@ -133,12 +144,7 @@ func storedDescriptor(target config.TargetConfig, run store.RunRecord) (d map[st
 	if err != nil {
 		return nil, true, err
 	}
-	opPath := cleanPath
-	if canonQuery != "" {
-		opPath += "?" + canonQuery
-	}
-	canonBody, _ := identity.CanonicalArgsJSON([]byte(in["_http_body"]))
-	return map[string]string{"target": targetName, "method": in["_http_method"], "path": opPath, "body": string(canonBody)}, true, nil
+	return restDescriptor(targetName, in["_http_method"], cleanPath, canonQuery, in["_content_type"], in[inputStripeAccount], []byte(in["_http_body"])), true, nil
 }
 
 // verifyStoredRequest fails closed when a proxy run's stored request no
