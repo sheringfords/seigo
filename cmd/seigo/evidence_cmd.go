@@ -84,7 +84,10 @@ func runEvidenceCmd(args []string, stdout, stderr io.Writer) int {
 	if s.State != shadow.StateVerified || s.Witness == nil || s.Witness.SessionID != s.ID {
 		return fail(errors.New("the session is not verified: evidence is about its witness"))
 	}
-	b.App, b.SessionID, b.Subject = s.App, s.ID, s.Witness.Digest()
+	b.App, b.SessionID = s.App, s.ID
+	if b.Subject, err = s.Witness.Digest(); err != nil {
+		return fail(err)
+	}
 	info, err := os.Stat(*report)
 	if err != nil {
 		return fail(err)

@@ -26,7 +26,11 @@ func newTestEngine(name string, minCases int64) testEngine {
 func (e testEngine) bundle(w *shadowWorld, s *shadow.Session, change func(*evidence.Bundle)) string {
 	w.t.Helper()
 	at := w.now().UTC().Format(time.RFC3339)
-	b := evidence.Bundle{Name: e.conf.Name, App: s.App, SessionID: s.ID, Subject: s.Witness.Digest(), Kind: "property", Engine: "stub", Verdict: evidence.Pass, Cases: 100,
+	subject, err := s.Witness.Digest()
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	b := evidence.Bundle{Name: e.conf.Name, App: s.App, SessionID: s.ID, Subject: subject, Kind: "property", Engine: "stub", Verdict: evidence.Pass, Cases: 100,
 		ReportSHA256: strings.Repeat("0", 64), StartedAt: at, FinishedAt: at}
 	if change != nil {
 		change(&b)

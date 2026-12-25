@@ -23,6 +23,15 @@ import (
 	"time"
 )
 
+func signed(key ed25519.PrivateKey, o workOrder) string {
+	d, err := o.digest()
+	sig, err := signWith(key, d, err)
+	if err != nil {
+		panic(err)
+	}
+	return sig
+}
+
 func TestWorkerAdmitsOnlyFreshOrders(t *testing.T) {
 	pub, key, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -33,7 +42,7 @@ func TestWorkerAdmitsOnlyFreshOrders(t *testing.T) {
 	admit := func(change func(*workOrder)) string {
 		o := workOrder{Schema: orderSchema, WorkerID: "w", Nonce: randomHex(16), Expires: time.Now().UTC().Add(orderValidity)}
 		change(&o)
-		o.Signature = signWith(key, o.digest())
+		o.Signature = signed(key, o)
 		raw, err := json.Marshal(o)
 		if err != nil {
 			t.Fatal(err)
@@ -127,7 +136,7 @@ func (j jobs) run(script string) *Attestation {
 	}
 	o := workOrder{Schema: orderSchema, WorkerID: "w", SessionID: "s", Candidate: "c", Command: []string{"sh", "-c", script}, TimeoutMS: 20000,
 		InTree: true, Tree: tree, Nonce: randomHex(16), Expires: time.Now().UTC().Add(orderValidity)}
-	o.Signature = signWith(j.key, o.digest())
+	o.Signature = signed(j.key, o)
 	raw, err := json.Marshal(o)
 	if err != nil {
 		j.t.Fatal(err)

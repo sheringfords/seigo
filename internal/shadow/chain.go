@@ -38,7 +38,7 @@ var (
 )
 
 // link adds an attestation to the chain that ends in prev.
-func link(prev, attestation string) string {
+func link(prev, attestation string) (string, error) {
 	return digest(chainSchema, []string{prev, attestation})
 }
 
@@ -67,7 +67,10 @@ func (c *workerChain) follow(a *Attestation) error {
 	case a.ChainSeq == 0:
 		return errors.New("it has no place in a chain")
 	}
-	this := a.digest()
+	this, err := a.digest()
+	if err != nil {
+		return err
+	}
 	if a.ChainSeq <= c.Seq {
 		if c.Missing[a.ChainSeq] != this {
 			return errFork
@@ -81,10 +84,17 @@ func (c *workerChain) follow(a *Attestation) error {
 	}
 	head, found := c.Head, map[uint64]string{}
 	for i, d := range a.Recent[uint64(len(a.Recent))-missing:] {
-		head, found[c.Seq+1+uint64(i)] = link(head, d), d
+		found[c.Seq+1+uint64(i)] = d
+		if head, err = link(head, d); err != nil {
+			return err
+		}
 	}
 	if head != a.PrevAttestation {
 		return errFork
+	}
+	next, err := link(a.PrevAttestation, this)
+	if err != nil {
+		return err
 	}
 	if c.Missing == nil {
 		c.Missing = map[uint64]string{}
@@ -97,7 +107,7 @@ func (c *workerChain) follow(a *Attestation) error {
 			delete(c.Missing, seq)
 		}
 	}
-	c.Seq, c.Head = a.ChainSeq, link(a.PrevAttestation, this)
+	c.Seq, c.Head = a.ChainSeq, next
 	return nil
 }
 
@@ -120,7 +130,11 @@ func (m *Manager) followChain(ctx context.Context, a *Attestation) error {
 			c = &workerChain{Incarnation: a.Incarnation} // enrolled again: a new chain
 		}
 		if refusal = c.follow(a); errors.Is(refusal, errFork) && c.Fork == nil {
-			c.Fork = &chainFork{Seq: a.ChainSeq, Attestation: a.digest(), At: m.timestamp()}
+			d, err := a.digest()
+			if err != nil {
+				return nil, err
+			}
+			c.Fork = &chainFork{Seq: a.ChainSeq, Attestation: d, At: m.timestamp()}
 		}
 		return json.Marshal(c)
 	})
@@ -210,14 +224,21 @@ func (k *Worker) sign(a *Attestation) error {
 	defer k.mu.Unlock()
 	c := k.chain
 	a.ChainSeq, a.PrevAttestation, a.Recent = c.Seq+1, c.Head, c.Recent
-	d := a.digest()
+	d, err := a.digest()
+	if err != nil {
+		return err
+	}
+	head, err := link(c.Head, d)
+	if err != nil {
+		return err
+	}
 	c.Recent = append(slices.Clone(c.Recent[max(0, len(c.Recent)-maxRecent+1):]), d)
-	c.WorkerID, c.Incarnation, c.Seq, c.Head = k.ID, k.Incarnation, a.ChainSeq, link(c.Head, d)
+	c.WorkerID, c.Incarnation, c.Seq, c.Head = k.ID, k.Incarnation, a.ChainSeq, head
 	if err := k.saveChain(c); err != nil {
 		fmt.Fprintf(k.Log, "seigo verifier: the chain cannot be stored: %v\n", err)
 		return errors.New("the worker cannot store its chain of attestations")
 	}
 	k.chain = c
-	a.Signature = signWith(k.Key, d)
-	return nil
+	a.Signature, err = signWith(k.Key, d, nil)
+	return err
 }
