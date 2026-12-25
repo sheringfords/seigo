@@ -120,6 +120,8 @@ An agent opens a shadow session and gets an isolated copy of your Git repository
 | **verify** | operator (or agent when using a remote verifier) | Seigo merges the candidate with current `main`, applies migrations to a fresh DB copy, runs `verify_command`, checks SQL invariants, replays scrubbed production traffic, and signs a witness if every check passes. |
 | **promote** | steward (never the session author) | Seigo re-checks the witness and live state, moves the Git ref, commits the migration, dispatches each recorded API call once, signs a promotion receipt, and removes the copies. |
 
+With `git_remote: true`, agents on any machine can instead clone, commit, and `git push` to `/git/<app>.git` with their Seigo token. A push starts a shadow session and never moves a production branch: see [the Git remote](docs/git-remote.md). `seigo witness export` turns a finished run or promotion into a signed file that anyone can check offline: see [Execution Witness v1](docs/witness-v1.md).
+
 Example `seigo.yaml` snippet ([full example](examples/shadow-prod/seigo.yaml)):
 
 ```yaml
@@ -217,7 +219,7 @@ Seigo's core state machine, multi-agent concurrency invariants, and APPA bit led
 | [spec/APPALedger.tla](spec/APPALedger.tla) | Cumulative APPA bit-budget conservation and monotonicity | 166,366 distinct states, 0 violations |
 | Deterministic simulation (`make sim`) | 5,000-schedule crash & swarm fault-injection (seed `20260301`) | 0 invariant violations |
 | Cross-language vectors (`protocol/vectors/`) | Go, Python (`sdk/python/`), and TypeScript (`sdk/ts/`) conformance | All suites verified in CI |
-| Mutation suite (`internal/conformance/`) | Overlay fault-injection mutants across kernel, IFC, shadow, and adapters | 350/350 killed |
+| Mutation suite (`internal/conformance/`) | Overlay fault-injection mutants across kernel, IFC, shadow, and adapters | 378/378 killed |
 
 Reproduce locally:
 
@@ -263,6 +265,7 @@ seigo run <action> [--key <key>] [--input k=v ...] [--approve]
 seigo status <run-id> | seigo list [--limit N] | seigo watch [--osc7501 --server <url>]
 seigo reconcile <run-id> [--auto | --disposition <succeeded|failed|rolled_back> --reason "..."]
 seigo proof <run-id> | seigo verify <proof.json> [--key signing.pub] | seigo receipt verify <receipt.json> --trusted-key <pub.pem>
+seigo witness export --run <run-id> [--session <id>] [--format standalone|in-toto] [--out <file>] | seigo witness verify <file> --key <key_id>=<base64>
 seigo quarantine <agent-or-run-id> [--tx <tx-id>] [--reason "..."]
 seigo codemode serve --server <url> [--listen <addr>]
 seigo inference serve --engine <vllm|sglang|sglang-low-first> --upstream <url>

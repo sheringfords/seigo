@@ -528,6 +528,34 @@ same key as the HTTP-MCP route (§2.12).
 | Restored run takes its action name as resource | I3 | `server.TestApprovedRunKeepsItsResource` |
 | Legacy run without authentication is passed over | I1 | `server.TestDerivedKeys_LegacyRunWithoutAuthentication` |
 | Profile hides that Unix sockets are open | SP3 | `shadow.TestIsolationSaysWhatTheKernelDoes` |
+| Digest replaces bytes that are not UTF-8 | SP1 | `shadow.TestDigestHasNoFallback` |
+| Digest falls back when a value has no canonical form | SP1 | `shadow.TestDigestHasNoFallback` |
+| One agent may take every session | I3 | `server.TestShadowSessionQuotas` |
+| One tenant may take every session | I3 | `server.TestShadowSessionQuotas` |
+| Sessions without a limit | I3 | `server.TestShadowSessionQuotas` |
+| Push to another branch of production | SP3 | `server.TestGitRemoteRefusals` |
+| Git remote without opt-in | SP3 | `server.TestGitRemoteIsOptIn` |
+| Git remote without authentication | I3 | `server.TestGitRemoteIsOptIn` |
+| Push into the session of another agent | I3 | `server.TestGitRemoteCandidatesAreNotRewritten` |
+| Witness outlives a push | SP2 | `server.TestGitRemoteFullStory` |
+| Broken push leaves a session | SP3 | `server.TestGitRemoteBrokenPack` |
+| Candidate that was never recorded is verified | SP2 | `server.TestGitRemoteCrashBeforeRecord` |
+| Force push rewrites a candidate | SP2 | `server.TestGitRemoteCandidatesAreNotRewritten` |
+| Hidden branches can be fetched | SP3 | `server.TestGitRemoteHidesOtherRefs` |
+| Witness trusts the key inside it | SP1 | `witness.TestVectors` |
+| Witness key ID is not checked | SP1 | `witness.TestVectors` |
+| Witness signature is not checked | SP1 | `witness.TestVectors` |
+| Unsigned text in the witness signature | SP1 | `witness.TestVectors` |
+| Witness Merkle root is not checked | I4 | `witness.TestVectors` |
+| Witness claims more than its events | I4 | `witness.TestVectors` |
+| Witness without a claim boundary | I4 | `witness.TestVectors` |
+| Envelope signature is not checked | SP1 | `witness.TestVectors` |
+| Witness with duplicate keys | SP1 | `witness.TestVectors` |
+| Witness number in another spelling | SP1 | `witness.TestVectors` |
+| Export signs events that do not verify | I4 | `server.TestWitnessOfAPromotion` |
+| Export puts a run into any session | I4 | `server.TestWitnessOfAPromotion` |
+| Export guesses the effect class | I2 | `server.TestWitnessOfAPromotion` |
+| Export of other inputs than were admitted | I4 | `cmd/seigo.TestWitnessExportRefusals` |
 
 SP1 to SP5 belong to Shadow Production (§2.11): SP1 steward authority, SP2
 nothing is promoted unverified, SP3 a refusal leaves production unchanged, SP4
@@ -818,13 +846,13 @@ Not covered by any test:
 - Databases that are added to the PostgreSQL cluster after a session was created
   are not checked; PostgreSQL lets every login connect to them by default.
 - Shadow copies hold unmasked production data until the session ends. Sessions
-  do not expire; an app has at most 32.
+  do not expire; `shadow.limits` bounds their number (§2.17).
 - PostgreSQL is cloned with `pg_dump`, not `CREATE DATABASE … TEMPLATE`, which
   needs production to have no connections. Databases with extensions that
   need a superuser cannot be cloned.
-- `gitfence` leases last five minutes. A session renews its lease at verify and
-  promote, so overlapping sessions may coexist in between; the merge and the
-  compare-and-swap of the branch protect production.
+- Only promotion takes a `gitfence` lease (§2.17). Overlapping sessions exist and
+  verify side by side; the lease, the merge and the compare-and-swap of the branch
+  protect production.
 - Promotion moves the branch only. If the production repository has that branch
   checked out, its working tree is not updated; use a bare repository or deploy
   from the branch.
@@ -932,6 +960,19 @@ and AD3 that a caller cannot widen what it was given.
 | **The `unshare` profile hides the verifier's key**, or does not start. | `cmd/seigo.TestUnshareNeedsLandlockOrAFlag`, `shadow.TestInitSandboxFailsClosed`, `…UnshareLoopbackArgv`, `…IsolationSaysWhatTheKernelDoes`; `…SandboxProfileLive` for the real thing | the first four are unit tests of arguments and decisions; the live test is real: it ran on Linux 6.8 (Ubuntu 24.04 in a virtual machine, Landlock ABI 4) with both networks, and CI runs it. By hand on that kernel: the key can be read without the list of files and not with it, and with Landlock off at boot `verifier serve` starts only with the flag | See [the profile's limits](../remote-worker-profile.md): `chmod`, `truncate` before kernel 6.2, and **Unix sockets below Landlock ABI 9**, through which another program of the same user could read the key. The profile then calls itself partly confined; the live test connects to a socket and compares. ABI 9 itself was not run. Mutants cannot remove the Landlock calls, because the suite runs on any system. |
 | **The Quickstart works as written.** The test takes the commands out of the README and runs them. | `cmd/seigo.TestREADMEQuickstart`, `…StarterConfig`, `…InitWarnsAboutAMissingTarget`, `…ServiceTemplates` | real program; the target is `seigo example-target` | The time was not measured with a person. The launchd script and the systemd text are checked, but neither was loaded into launchd or systemd. |
 | **A backup can be restored, and the signing key changed.** | `cmd/seigo.TestBackupAndRestore`, `…KeyChange`, `store.TestPostgresBackupAndRestore` | real program, `pg_dump` and `pg_restore` | Small databases. A restore forgets every effect after the backup, and no test can show that an operator reconciles them. |
+
+### 2.17 Parallel sessions, Git remote and execution witness
+
+| Property | Tests | Evidence class | Gaps |
+|---|---|---|---|
+| **Shadow sessions do not wait for each other** to be created, edited or verified. Only promotion takes the scope lease, and one that loses changes nothing and keeps its witness. | `server.TestShadowFleetVerifiesInParallel` (24 sessions of 6 principals on one repository; every verify command waits until all 24 run, so any lock around them would end in a timeout; 8 are then promoted at once), `…ShadowConflictingWorkLandsOnce` | real server, SQLite and Git, in one process; the verify command is a shell script | Not measured: throughput, and more than 24 at once. An external verifier takes one job at a time, so verification through it still queues. Sessions without code never took a lease. Each session still copies the whole database. |
+| **Live sessions are limited** for the server (128), a principal (32) and, if set, a tenant. Requests that arrive together cannot pass a limit. | `server.TestShadowSessionQuotas` | real, SQLite | Counts sessions, not bytes or CPU time. |
+| **A push lands in quarantine and moves no ref of production.** The target, other branches, tags, other refs, deletions, several refs and rewritten history are refused; a broken push leaves nothing behind. Verify and a steward's promotion move the branch. | `server.TestGitRemoteFullStory`, `…Refusals`, `…CandidatesAreNotRewritten`, `…BrokenPack`, `…Migration`, `…ForACreatedSession` (shallow clone), `…LargePush`, `…Fleet` (20 clones at once), `…RaceForOneBranch`; `…TestReadPush` | real `git` client over HTTP, one Git version | The client and server Git are the same version, on one machine and without TLS. The limits of 512 MiB and 15 minutes were not reached in a test. |
+| **Only the target branch can be fetched**, and only by an authenticated principal of the app's tenant that is not quarantined, if the app has turned the remote on. | `server.TestGitRemoteHidesOtherRefs` (also by object ID and without looking at the list), `…Refusals`, `…QuarantinedAgent`, `…IsOptIn` | real | An agent that knows the ID of a hidden object can refer to it in a commit, and a verify command could print it. Leases and DPoP tokens are not Git credentials. |
+| **A crash between a push and its record leaves the recorded candidate.** | `server.TestGitRemoteCrashBeforeRecord` | the state after the crash is **made by the test**; no process is killed | |
+| **Nothing without a canonical form is digested or signed.** The old code fell back to another encoding. | `shadow.TestDigestHasNoFallback`, `witness.TestIssueFailsClosed` | unit | Digests of ordinary values did not change; that of a database state did. |
+| **Two verifiers agree on every vector**: 33 of JSON, 66 of witnesses and envelopes, with a code for every refusal. | `witness.TestVectors`, `tools/execution-witness-verify_test.mjs`, `witness.TestParserAgainstEncodingJSON` (220,000 inputs against `encoding/json` and the other JCS code) | real; both verifiers were **written by the same author**, and the vectors come from the Go code | No third party has implemented it. The in-toto form was not read by another in-toto or DSSE tool. |
+| **An export says no more than the signed events.** A changed row, event, receipt or input digest is refused, and unknown facts are listed as not claimed. | `cmd/seigo.TestWitnessOfRealRuns` (both verifiers on the same files), `…WitnessExportRefusals`, `server.TestWitnessOfAPromotion`, `…OfAPartialPromotion`, `…OfAProxiedCall` | real runs and promotions, SQLite; the forged rows are written by the test | What a run did not record (its effect class, the policy of a CLI action, labels of its session) is missing or restrictive. A run that was denied has no signed event about it. Exports of stdio proxy runs have no test. |
 
 [The security model](../security-model.md) sorts the checks by whether they need
 the store. It is a description: the tests of each check are in the sections above.

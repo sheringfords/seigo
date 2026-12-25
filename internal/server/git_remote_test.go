@@ -121,6 +121,9 @@ func TestGitRemoteFullStory(t *testing.T) {
 	if again := g.push(dir, "seven"); again != id {
 		t.Fatalf("the second push made session %s, the first %s", again, id)
 	}
+	if s := g.call("agent-0", "GET", "/v1/shadow/sessions/"+id, "").Sess; s.State != shadow.StateOpen || s.Witness != nil {
+		t.Errorf("the witness outlived a push: %s", s.State)
+	}
 	if err := expect(g.call("steward", "POST", "/v1/shadow/sessions/"+id+"/promote", ""), 409, ""); err != nil {
 		t.Fatal(err)
 	}
@@ -333,6 +336,32 @@ func TestGitRemoteIsOptIn(t *testing.T) {
 	g.url = open.URL
 	if code, body := get(g); code != 403 || strings.Contains(body, "refs/heads") {
 		t.Errorf("%d %s", code, body)
+	}
+}
+
+// A push whose objects do not arrive, or are not valid, leaves nothing.
+func TestGitRemoteBrokenPack(t *testing.T) {
+	g := newGitWorld(t)
+	command := pkt(strings.Repeat("0", 40)+" "+strings.Repeat("a", 40)+" refs/heads/work\x00report-status side-band-64k") + "0000"
+	for name, pack := range map[string]string{"none": "", "cut off": "PACK\x00\x00\x00\x02\x00\x00\x00\x01", "garbage": strings.Repeat("x", 1000)} {
+		req, _ := http.NewRequest("POST", g.url+"/git/mono.git/git-receive-pack", strings.NewReader(command+pack))
+		req.Header.Set("Authorization", "Bearer tok-agent-0")
+		req.Header.Set("Content-Type", "application/x-git-receive-pack-request")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if !bytes.Contains(body, []byte("ng refs/heads/work")) || bytes.Contains(body, []byte("ok refs/heads/work")) {
+			t.Errorf("%s: %q", name, body)
+		}
+		if r := g.call("agent-0", "GET", "/v1/shadow/sessions", ""); strings.Contains(string(r.raw), `"state":"OPEN"`) {
+			t.Errorf("%s: %s", name, r.raw)
+		}
+	}
+	if left, _ := os.ReadDir(filepath.Join(g.opts.StateDir, "shadow")); len(left) != 0 {
+		t.Errorf("left behind: %v", left)
 	}
 }
 
