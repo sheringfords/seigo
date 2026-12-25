@@ -210,10 +210,19 @@ type CreateRequest struct {
 	App         string    `json:"app"`
 	Surfaces    *Surfaces `json:"surfaces,omitempty"`
 	WriteScopes []string  `json:"write_scopes,omitempty"`
+	// GitRemote makes a session whose code arrives by git push instead of in a
+	// clone on this host.
+	GitRemote bool `json:"git_remote,omitempty"`
 }
 
 // Create prepares the shadow copies and returns how the agent reaches them.
 func (m *Manager) Create(ctx context.Context, c Caller, req CreateRequest) (*Session, *Access, error) {
+	return m.create(ctx, c, req, "")
+}
+
+// create is Create. branch names the branch that a push brings; by default
+// Seigo names it.
+func (m *Manager) create(ctx context.Context, c Caller, req CreateRequest, branch string) (*Session, *Access, error) {
 	app, err := m.app(req.App, c.Tenant)
 	if err != nil {
 		return nil, nil, err
@@ -228,6 +237,9 @@ func (m *Manager) Create(ctx context.Context, c Caller, req CreateRequest) (*Ses
 	}
 	if want == (Surfaces{}) || want.Code && !have.Code || want.Database && !have.Database || want.API && !have.API {
 		return nil, nil, fmt.Errorf("%w: choose at least one surface that the app configures", ErrInvalid)
+	}
+	if req.GitRemote && (!app.GitRemote || !want.Code) {
+		return nil, nil, fmt.Errorf("%w: git_remote needs the code surface, and git_remote in the app's configuration", ErrInvalid)
 	}
 	scopes := req.WriteScopes
 	if want.Code {
@@ -254,8 +266,13 @@ func (m *Manager) Create(ctx context.Context, c Caller, req CreateRequest) (*Ses
 	}
 	nonce := randomHex(8)
 	s := &Session{ID: randomHex(8), App: req.App, Tenant: c.Tenant, CreatedBy: c.Principal, State: StateCreating,
-		Surfaces: want, WriteScopes: scopes, CreatorEnrollment: c.Enrollment, CreatedAt: m.timestamp(), UpdatedAt: m.timestamp(),
+		Surfaces: want, WriteScopes: scopes, GitRemote: req.GitRemote, CreatorEnrollment: c.Enrollment, CreatedAt: m.timestamp(), UpdatedAt: m.timestamp(),
 		Op: &operation{Name: "create", Nonce: nonce, Expires: m.Now().Add(createTimeout + claimMargin)}}
+	if want.Code {
+		if s.Branch = branch; branch == "" {
+			s.Branch = sessionBranch + s.ID
+		}
+	}
 	if err := m.event(s, "created", c.Principal, "Shadow session requested", map[string]any{"app": s.App, "code": want.Code, "database": want.Database, "api": want.API}); err != nil {
 		return nil, nil, err
 	}
@@ -286,7 +303,7 @@ func (m *Manager) Create(ctx context.Context, c Caller, req CreateRequest) (*Ses
 		opened, err = m.update(ctx, s.ID, nonce, func(cur *Session) error {
 			cur.Owners = s.Owners
 			cur.State, cur.Op = StateOpen, nil
-			cur.TargetRef, cur.BaseSHA, cur.Branch = s.TargetRef, s.BaseSHA, s.Branch
+			cur.TargetRef, cur.BaseSHA = s.TargetRef, s.BaseSHA
 			return m.event(cur, "opened", "seigo", "Shadow copies are ready", map[string]any{"base_sha": cur.BaseSHA})
 		})
 	}
@@ -332,10 +349,16 @@ func (m *Manager) build(ctx context.Context, app config.ShadowApp, s *Session) (
 		if err != nil {
 			return nil, err
 		}
-		s.TargetRef, s.BaseSHA, s.Branch = app.TargetRef, base, "seigo/shadow/"+s.ID
-		access.Repository = filepath.Join(m.dir(s.ID), "agent", "repo")
-		if err := reconcile.CloneShadow(ctx, app.Repository, access.Repository, app.TargetRef, s.Branch, base); err != nil {
-			return nil, err
+		s.TargetRef, s.BaseSHA = app.TargetRef, base
+		if s.GitRemote {
+			if err := reconcile.InitQuarantine(ctx, app.Repository, m.quarantine(s.ID)); err != nil {
+				return nil, err
+			}
+		} else {
+			access.Repository = filepath.Join(m.dir(s.ID), "agent", "repo")
+			if err := reconcile.CloneShadow(ctx, app.Repository, access.Repository, app.TargetRef, s.Branch, base); err != nil {
+				return nil, err
+			}
 		}
 	}
 	if s.Surfaces.Database {
@@ -528,7 +551,7 @@ func (m *Manager) Discard(ctx context.Context, c Caller, id string) (*Session, e
 	if err != nil {
 		return nil, err
 	}
-	if !slices.Contains([]string{StatePromoted, StatePartial, StateDiscarded}, s.State) {
+	if !s.finished() {
 		if _, err := m.update(ctx, id, "", func(cur *Session) error {
 			if m.busy(cur) {
 				return ErrBusy

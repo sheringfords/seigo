@@ -19,7 +19,7 @@ import (
 )
 
 const shadowUsage = `usage:
-  seigo shadow create --app <app> [--surfaces code,database,api] [--scope repo:<app>/path ...]
+  seigo shadow create --app <app> [--surfaces code,database,api] [--scope repo:<app>/path ...] [--git-remote]
   seigo shadow changes <session> <file.sql>...      (sessions without migration files)
   seigo shadow verify <session>                     (operators only, when the app has a verify command)
   seigo shadow evidence <session> <bundle.json>     (from seigo evidence sign)
@@ -73,6 +73,7 @@ func runShadowCmd(args []string, stdout, stderr io.Writer) int {
 	repro := fs.String("repro", "", "JSON file with repro_payload (disengage; default: what the session or run did)")
 	kind := fs.String("kind", "", "sql, api or replay (rule)")
 	spec := fs.String("spec", "", "JSON file that says what the rule forbids (rule; default: taken from the disengagement)")
+	gitRemote := fs.Bool("git-remote", false, "take the code by git push instead of a local clone (create)")
 	var scopes listFlag
 	fs.Var(&scopes, "scope", "write scope, repeatable (create)")
 	if err := fs.Parse(args[1:]); err != nil {
@@ -104,7 +105,7 @@ func runShadowCmd(args []string, stdout, stderr io.Writer) int {
 	}
 	switch {
 	case verb == "create" && *app != "" && len(rest) == 0:
-		req := shadow.CreateRequest{App: *app, WriteScopes: scopes}
+		req := shadow.CreateRequest{App: *app, WriteScopes: scopes, GitRemote: *gitRemote}
 		if *surfaces != "" {
 			req.Surfaces = &shadow.Surfaces{}
 			for _, s := range strings.Split(*surfaces, ",") {

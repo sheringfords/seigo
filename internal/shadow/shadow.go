@@ -245,15 +245,19 @@ type operation struct {
 
 // Session is the stored record of one shadow session.
 type Session struct {
-	ID          string   `json:"id"`
-	App         string   `json:"app"`
-	Tenant      string   `json:"tenant"`
-	CreatedBy   string   `json:"created_by"`
-	State       string   `json:"state"`
-	Surfaces    Surfaces `json:"surfaces"`
-	TargetRef   string   `json:"target_ref,omitempty"`
-	BaseSHA     string   `json:"base_sha,omitempty"`
-	Branch      string   `json:"branch,omitempty"`
+	ID        string   `json:"id"`
+	App       string   `json:"app"`
+	Tenant    string   `json:"tenant"`
+	CreatedBy string   `json:"created_by"`
+	State     string   `json:"state"`
+	Surfaces  Surfaces `json:"surfaces"`
+	TargetRef string   `json:"target_ref,omitempty"`
+	BaseSHA   string   `json:"base_sha,omitempty"`
+	Branch    string   `json:"branch,omitempty"`
+	// GitRemote says that Branch arrives by git push. Candidate is the commit
+	// that was pushed last.
+	GitRemote   bool     `json:"git_remote,omitempty"`
+	Candidate   string   `json:"candidate_sha,omitempty"`
 	WriteScopes []string `json:"write_scopes,omitempty"`
 	Changes     []Change `json:"changes,omitempty"`
 	Intents     []Intent `json:"api_intents,omitempty"`

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"time"
 
 	"github.com/sheringfords/seigo/internal/config"
@@ -18,9 +19,20 @@ const quotaNamespace = "shadow_quota"
 
 // slot is the place of one session that is live or about to be recorded.
 type slot struct {
-	Tenant    string    `json:"tenant"`
-	Principal string    `json:"principal"`
-	At        time.Time `json:"at"`
+	Tenant    string `json:"tenant"`
+	Principal string `json:"principal"`
+	// App and Branch belong to an unfinished session that takes pushes.
+	App    string    `json:"app,omitempty"`
+	Branch string    `json:"branch,omitempty"`
+	At     time.Time `json:"at"`
+}
+
+func (s *Session) slot(at time.Time) slot {
+	sl := slot{Tenant: s.Tenant, Principal: s.CreatedBy, At: at}
+	if s.GitRemote && !s.finished() {
+		sl.App, sl.Branch = s.App, s.Branch
+	}
+	return sl
 }
 
 // reserve takes a slot for a session that is not recorded yet. Slots of
@@ -37,7 +49,7 @@ func (m *Manager) reserve(ctx context.Context, s *Session) error {
 			return fmt.Errorf("shadow: session %s is unreadable", id)
 		}
 		if !old.CleanedUp {
-			live[id] = slot{Tenant: old.Tenant, Principal: old.CreatedBy}
+			live[id] = old.slot(now)
 		}
 	}
 	var limits config.ShadowLimits
@@ -57,13 +69,13 @@ func (m *Manager) reserve(ctx context.Context, s *Session) error {
 				delete(slots, id)
 			}
 		}
-		for id, sl := range live {
-			if _, ok := slots[id]; !ok {
-				slots[id] = sl
-			}
-		}
+		maps.Copy(slots, live)
+		mine := s.slot(now)
 		tenant, principal := 0, 0
 		for _, sl := range slots {
+			if sl.At = mine.At; mine.Branch != "" && sl == mine { // two pushes of one new branch
+				return nil, fmt.Errorf("%w: another session of yours has this branch", ErrBusy)
+			}
 			if sl.Tenant == s.Tenant {
 				tenant++
 				if sl.Principal == s.CreatedBy {
@@ -79,7 +91,7 @@ func (m *Manager) reserve(ctx context.Context, s *Session) error {
 		case len(slots) >= limits.Total():
 			return nil, fmt.Errorf("%w: the server has no place for another session", ErrQuota)
 		}
-		slots[s.ID] = slot{Tenant: s.Tenant, Principal: s.CreatedBy, At: now}
+		slots[s.ID] = mine
 		return json.Marshal(slots)
 	})
 }
