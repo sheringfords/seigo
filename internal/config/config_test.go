@@ -70,3 +70,12 @@ func TestSingleQuotedTemplateRejected(t *testing.T) {
 		t.Fatal("expected Config.Validate to reject single-quoted placeholder")
 	}
 }
+
+func TestTargetTimeoutHasALimit(t *testing.T) {
+	for timeout, ok := range map[string]bool{"30s": true, "10m": true, "10m1s": false, "24h": false} {
+		c := &config.Config{Version: 1, Targets: map[string]config.TargetConfig{"bank": {BaseURL: "http://127.0.0.1:1", Timeout: timeout}}}
+		if err := c.Validate(); (err == nil) != ok {
+			t.Errorf("%s: %v", timeout, err)
+		}
+	}
+}

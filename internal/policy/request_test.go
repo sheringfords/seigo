@@ -92,3 +92,47 @@ func TestRepeatedParameterIsIndeterminate(t *testing.T) {
 		}
 	}
 }
+
+// TestRulesDoNotDecideOnAListOrObject: a target may read x[0]=eur or
+// {"x":["eur"]} as eur. No operator decides on such a value, so it is refused,
+// held, and never approved by itself.
+func TestRulesDoNotDecideOnAListOrObject(t *testing.T) {
+	const form = "application/x-www-form-urlencoded"
+	calls := []struct{ name, contentType, query, body string }{
+		{"form index", form, "", "currency[0]=eur"},
+		{"form name", form, "", "currency[x]=eur"},
+		{"form list", form, "", "currency[]=eur"},
+		{"form repeated", form, "", "currency=usd&currency=eur"},
+		{"query index", "application/json", "currency[0]=eur", `{"amount":1}`},
+		{"JSON list", "application/json", "", `{"currency":["eur"]}`},
+		{"JSON object", "application/json", "", `{"currency":{"0":"eur"}}`},
+		{"JSON null", "application/json", "", `{"currency":null}`},
+	}
+	for _, c := range calls {
+		req, err := ReadRequest(c.contentType, c.query, []byte(c.body))
+		if err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		for _, rule := range []string{"currency == eur", "currency != usd", "currency in [eur, gbp]", "currency != 5", "currency == 5", "currency > 5"} {
+			if matched, indeterminate, err := EvalRuleDetailed(rule, req.Params); matched || !indeterminate || err != nil {
+				t.Errorf("%s, %s: matched=%v indeterminate=%v %v", c.name, rule, matched, indeterminate, err)
+			}
+			if res, err := EvaluateDeny(&config.PolicyConfig{DenyIf: config.StringList{rule}}, req.Params); err == nil {
+				t.Errorf("%s, deny_if %s: %+v", c.name, rule, res)
+			}
+			held, err := Evaluate(t.Context(), nil, "s", &config.PolicyConfig{RequireApprovalIf: config.StringList{rule}}, req.Params, false)
+			if err != nil || held.Decision != DecisionRequireApproval {
+				t.Errorf("%s, require_approval_if %s: %+v %v", c.name, rule, held, err)
+			}
+			auto, err := Evaluate(t.Context(), nil, "s", &config.PolicyConfig{AutoApproveIf: config.StringList{rule}}, req.Params, true)
+			if err != nil || auto.Decision != DecisionRequireApproval {
+				t.Errorf("%s, auto_approve_if %s: %+v %v", c.name, rule, auto, err)
+			}
+		}
+	}
+	for rule, want := range map[string]bool{"currency == eur": true, "currency != usd": true, "currency in [eur, gbp]": true, "currency == usd": false} {
+		if matched, indeterminate, _ := EvalRuleDetailed(rule, map[string]any{"currency": "eur"}); matched != want || indeterminate {
+			t.Errorf("a plain value, %s: %v %v", rule, matched, indeterminate)
+		}
+	}
+}

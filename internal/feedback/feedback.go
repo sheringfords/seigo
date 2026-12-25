@@ -271,6 +271,18 @@ func operatorHint(e Envelope) string {
 	return ""
 }
 
+// namesRule finds the texts in which policy and guard name a rule or repeat the
+// reason of the risk classifier.
+var namesRule = regexp.MustCompile(`(deny_if|require_approval_if|auto_approve_if) rule|risk classifier`)
+
+// OnServer is e for a run that a server holds: a person approves it there.
+func (e Envelope) OnServer() Envelope {
+	if e.Directive == WaitForHuman && e.OperatorHint != "" {
+		e.OperatorHint = "seigo approve " + e.RunID + " --server <url>"
+	}
+	return e
+}
+
 func oneLine(s string) string {
 	s = strings.Join(strings.FieldsFunc(s, func(r rune) bool { return r <= ' ' || r == 0x7f }), " ")
 	if len(s) > maxDetail {
@@ -369,10 +381,15 @@ func marshal(v any) json.RawMessage {
 }
 
 // Extend adds the envelope to the JSON body of a REST answer. An existing
-// "error", "state" or "run_id" stays: clients read them.
+// "error", "state" or "run_id" stays: clients read them. The operator's command
+// is not added, because the caller is the agent, and a "detail" that names a rule
+// or repeats a classifier is removed.
 func (e Envelope) Extend(body map[string]any) {
+	if detail, _ := body["detail"].(string); namesRule.MatchString(detail) {
+		delete(body, "detail")
+	}
 	body["outcome"], body["directive"], body["code"], body["message"] = e.Outcome, e.Directive, e.Code, e.Message
-	for k, v := range map[string]string{"limit_class": e.LimitClass, "rule": e.Rule, "rule_text": e.RuleText, "operator_hint": e.OperatorHint} {
+	for k, v := range map[string]string{"limit_class": e.LimitClass, "rule": e.Rule, "rule_text": e.RuleText} {
 		if v != "" {
 			body[k] = v
 		}

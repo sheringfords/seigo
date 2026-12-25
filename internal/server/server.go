@@ -1131,6 +1131,10 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 	if stripeAccount != "" {
 		inputs[inputStripeAccount] = stripeAccount
 	}
+	if err := reconcile.CheckReservedMetadata(target.Reconcile, params); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
 	if err := planStripeStamp(inputs, target, r.Header, request); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
@@ -1475,7 +1479,7 @@ func (s *Server) handleExistingRESTRun(
 				Summary: fmt.Sprintf("Effect class %s permits a bounded same-key re-dispatch of an UNCERTAIN run without a probe (RFC-002)", uncEffect),
 				Details: map[string]any{"effect": string(uncEffect)},
 			}
-			if s.controlledRESTRetry(w, r, existing, target, uncEffect, upstreamURL, bodyBytes, isMCP, ev) {
+			if s.controlledRESTRetry(w, r, existing, targetName, target, uncEffect, upstreamURL, bodyBytes, isMCP, ev) {
 				return
 			}
 			blockedDetail = "controlled retry budget exhausted; escalate to human reconciliation"
@@ -1537,7 +1541,7 @@ func (s *Server) handleExistingRESTRun(
 					probeEv.Summary = fmt.Sprintf("probe confirmed absent, but automatic retry refused (%s): %s", qReason, probeRes.Reason)
 					_, _ = s.store.AppendEvent(r.Context(), s.identity, probeEv)
 					blockedDetail = fmt.Sprintf("quiescence_pending: %s", qReason)
-				} else if s.controlledRESTRetry(w, r, existing, target, uncEffect, upstreamURL, bodyBytes, isMCP, probeEv) {
+				} else if s.controlledRESTRetry(w, r, existing, targetName, target, uncEffect, upstreamURL, bodyBytes, isMCP, probeEv) {
 					return
 				}
 			}
@@ -1668,6 +1672,7 @@ func (s *Server) controlledRESTRetry(
 	w http.ResponseWriter,
 	r *http.Request,
 	existing store.RunRecord,
+	targetName string,
 	target config.TargetConfig,
 	effect config.EffectClass,
 	upstreamURL string,
@@ -1694,10 +1699,8 @@ func (s *Server) controlledRESTRetry(
 	// dispatch, so the stored bytes must satisfy the policy in force NOW.
 	retryParams, polErr := storedPolicyDeny(target, existing.Inputs, storedBody)
 	if polErr != nil {
-		writeJSON(w, http.StatusForbidden, map[string]any{
-			"error": "policy_denied", "detail": "retry refused: " + polErr.Error(),
-			"run_id": existing.ID, "state": existing.State,
-		})
+		// The run stays UNCERTAIN: the first attempt may have had its effect.
+		writePolicyDenied(w, targetName, target, existing.ID, polErr.Error(), retryParams)
 		return true
 	}
 	retryTok, gErr := s.guards.CheckExecutionAndAcquire(restoredReq, gp, retryParams)
@@ -1752,6 +1755,9 @@ func (s *Server) dispatchRESTClaimed(
 	// the target already. From here on only the target's timeout, or the loss of
 	// the dispatch lease, ends the call.
 	ctx = context.WithoutCancel(ctx)
+	// The steps before and after the call are bounded as well.
+	ctx, cancel := context.WithTimeout(ctx, targetTimeout(target)+30*time.Second)
+	defer cancel()
 	// Round 5 B1-C1: the outbound URL is pinned to the target's origin and base
 	// path. A run whose stored descriptor points anywhere else is FAILED before a
 	// single byte (or credential header) leaves the gateway.
@@ -1955,9 +1961,6 @@ func (s *Server) dispatchRESTClaimed(
 		}
 		w.Header().Set("X-Seigo-Run-Id", run.ID)
 		w.Header().Set("X-Seigo-State", engine.StateUncertain)
-		if after := resp.Header.Get("Retry-After"); retryAfterValue.MatchString(after) {
-			w.Header().Set("Retry-After", after)
-		}
 		writeJSON(w, http.StatusBadGateway, map[string]any{
 			"error": "uncertain_outcome", "state": engine.StateUncertain, "upstream_status": resp.StatusCode,
 			"run_id": run.ID, "operation_key": run.IdempotencyKey, "detail": reason,
@@ -2402,6 +2405,12 @@ func (s *Server) handleHTTPMCPProxy(w http.ResponseWriter, r *http.Request) {
 	// B2 (HIGH): honor explicit X-Seigo-Key / Idempotency-Key (rejecting mismatches
 	// with 400) and namespace both explicit and implicit MCP keys by authenticated
 	// principal so two principals never collide with 403.
+	if args, err := policy.ParamsFromJSONStrict(params.Arguments); err == nil { // an unreadable one is refused below
+		if err := reconcile.CheckReservedMetadata(target.Reconcile, args); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+	}
 	explicitKey := strings.TrimSpace(r.Header.Get("X-Seigo-Key"))
 	idemHdr := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
 	if explicitKey != "" && idemHdr != "" && explicitKey != idemHdr {

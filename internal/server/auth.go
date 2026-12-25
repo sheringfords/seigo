@@ -288,7 +288,7 @@ var secretPlaceholderRe = regexp.MustCompile(`\{\{secret\.[A-Za-z0-9_.-]+\}\}`)
 func targetTimeout(t config.TargetConfig) time.Duration {
 	if s := strings.TrimSpace(t.Timeout); s != "" {
 		if d, err := time.ParseDuration(s); err == nil && d > 0 {
-			return d
+			return min(d, config.MaxTargetTimeout)
 		}
 	}
 	return 30 * time.Second

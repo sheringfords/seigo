@@ -219,7 +219,10 @@ func TestConnectStdioAgainstServer(t *testing.T) {
 	}
 	// A person approves on the server, which sends the call at once; the agent's
 	// next identical call gets its answer.
-	held := strings.TrimPrefix(answers[2].Result.Meta["io.seigo/operator_hint"], "seigo approve ")
+	held, onServer := strings.CutSuffix(strings.TrimPrefix(answers[2].Result.Meta["io.seigo/operator_hint"], "seigo approve "), " --server <url>")
+	if !onServer {
+		t.Fatalf("the hint for a call that a server holds: %v", answers[2].Result.Meta)
+	}
 	t.Setenv("SEIGO_TOKEN", "agent-token")
 	if cmdApprove([]string{held, "--server", ts.URL}) == 0 || calls != 1 {
 		t.Fatalf("an agent token approved the call, %d calls", calls)

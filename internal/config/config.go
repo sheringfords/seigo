@@ -21,6 +21,9 @@ const (
 	DefaultConfigFile = "seigo.yaml"
 	DefaultStateDir   = ".seigo"
 	DefaultTimeout    = 60 * time.Second
+	// MaxTargetTimeout bounds one call to a target. A caller that hangs up does
+	// not end a write, so this is what does.
+	MaxTargetTimeout = 10 * time.Minute
 )
 
 var validActionName = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{1,63}$`)
@@ -484,6 +487,9 @@ func (c *Config) Validate() error {
 			d, err := time.ParseDuration(strings.TrimSpace(tgt.Timeout))
 			if err != nil || d <= 0 {
 				return fmt.Errorf("target %q: invalid timeout %q", name, tgt.Timeout)
+			}
+			if d > MaxTargetTimeout {
+				return fmt.Errorf("target %q: timeout %q is over the limit of %s", name, tgt.Timeout, MaxTargetTimeout)
 			}
 		}
 		if tgt.Policy != nil {

@@ -271,6 +271,57 @@ func TestMCPOccurrenceChain(t *testing.T) {
 	}
 }
 
+// TestRefusedRetryTellsNoRule: the policy got stricter while a call was
+// uncertain. Its repeat is refused without the rule, and is not called safe:
+// the first attempt may have had its effect.
+func TestRefusedRetryTellsNoRule(t *testing.T) {
+	for _, path := range []string{"/proxy/svc/pay", "/mcp/svc"} {
+		e := newFramedEnv(t, config.TargetConfig{Effect: "idempotent", DedupeRetention: "24h"})
+		e.answer = func(w http.ResponseWriter, _ string) { w.WriteHeader(503) }
+		body := `{"amount":5000}`
+		if path == "/mcp/svc" {
+			body = toolCall("1", "pay", body, "")
+		}
+		e.do("POST", path, streamable, "agent-test-token", body)
+		target := e.s.cfg.Targets["svc"]
+		target.Policy = &config.PolicyConfig{DenyIf: config.StringList{"amount > 1000"}}
+		e.s.cfg.Targets["svc"] = target
+		f := e.do("POST", path, streamable, "agent-test-token", body)
+		if e.calls.Load() != 1 || !strings.Contains(f.raw, "do_not_retry_outcome_unknown") || strings.Contains(f.raw, "1000") || strings.Contains(f.raw, "deny_if") || strings.Contains(f.raw, "matched_rule") {
+			t.Errorf("%s: %d sent, %d %s", path, e.calls.Load(), f.status, f.raw)
+		}
+		if path != "/mcp/svc" && (f.status != 403 || !strings.Contains(f.raw, `"error":"policy_denied"`)) {
+			t.Errorf("%s: %d %s", path, f.status, f.raw)
+		}
+	}
+}
+
+// TestUnauthenticatedBodyIsBarelyRead: before the token is accepted, only the
+// start of the body is read, to find the id to answer.
+func TestUnauthenticatedBodyIsBarelyRead(t *testing.T) {
+	e := newFramedEnv(t, config.TargetConfig{})
+	r := httptest.NewRequest("POST", "/mcp/svc", nil)
+	body := &countingReader{r: strings.NewReader(toolCall("1", "pay", `{"n":"`+strings.Repeat("x", 1<<20)+`"}`, ""))}
+	r.Body = io.NopCloser(body)
+	r.Header.Set("Authorization", "Bearer nobody")
+	w := httptest.NewRecorder()
+	e.s.ServeHTTP(w, r)
+	if w.Code != 401 || body.n > 64<<10 || !strings.Contains(w.Body.String(), `"id":null`) {
+		t.Errorf("%d after %d bytes: %s", w.Code, body.n, w.Body.String())
+	}
+}
+
+type countingReader struct {
+	r io.Reader
+	n int
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += n
+	return n, err
+}
+
 // TestRESTRefusalEnvelope: /proxy answers keep their status and flat body, with
 // the directive added, and a repeated refusal is the same refusal.
 func TestRESTRefusalEnvelope(t *testing.T) {
@@ -293,7 +344,7 @@ func TestRESTRefusalEnvelope(t *testing.T) {
 	var body map[string]any
 	_ = json.Unmarshal([]byte(f.raw), &body)
 	runID, _ := body["run_id"].(string)
-	if f.status != 202 || body["state"] != store.StateAwaitingApproval || body["directive"] != "wait_for_human" || body["operator_hint"] != "seigo approve "+runID {
+	if f.status != 202 || body["state"] != store.StateAwaitingApproval || body["directive"] != "wait_for_human" || runID == "" || strings.Contains(f.raw, "operator_hint") || strings.Contains(f.raw, "seigo approve") {
 		t.Fatalf("hold: %d %s", f.status, f.raw)
 	}
 }

@@ -46,9 +46,6 @@ func callerStripeAccount(h http.Header, target config.TargetConfig) (string, err
 	return values[0], nil
 }
 
-// retryAfterValue is a Retry-After in seconds, the only form Seigo passes on.
-var retryAfterValue = regexp.MustCompile(`^[0-9]{1,6}$`)
-
 // readRESTParams reads what policy decides on: the body, the query string and
 // the connected account.
 func readRESTParams(contentType, rawQuery, stripeAccount string, body []byte) (policy.Request, error) {
@@ -80,11 +77,6 @@ func planStripeStamp(inputs map[string]string, target config.TargetConfig, h htt
 		return nil
 	}
 	key := reconcile.StripeMetadataKey(rc.MetadataKey)
-	for _, name := range reconcile.StripeStampKeys(key) {
-		if _, taken, err := policy.LookupFieldStrict(req.Params, "metadata."+name); taken || err != nil {
-			return fmt.Errorf("metadata[%s] is written by Seigo and cannot be set by the caller", name)
-		}
-	}
 	if len(req.Params) == 0 || !stampable(inputs, req) {
 		return nil // nothing to add it to: a probe will not claim absence
 	}

@@ -1,6 +1,10 @@
 package protocol
 
-import "github.com/sheringfords/seigo/internal/canonjson"
+import (
+	"slices"
+
+	"github.com/sheringfords/seigo/internal/canonjson"
+)
 
 // The canonical JSON form and the reading of JSON-RPC messages are part of
 // this protocol but live in canonjson, which has no other dependencies. These
@@ -20,8 +24,8 @@ var (
 	ErrNonCanonicalJSON  = canonjson.ErrNonCanonicalJSON
 	ErrAmbiguousEnvelope = canonjson.ErrAmbiguousEnvelope
 
-	// DefaultMCPPassthroughMethods is a copy of the slice header: read it.
-	DefaultMCPPassthroughMethods = canonjson.DefaultMCPPassthroughMethods
+	// DefaultMCPPassthroughMethods is a copy; changing it changes no proxy.
+	DefaultMCPPassthroughMethods = slices.Clone(canonjson.DefaultMCPPassthroughMethods)
 )
 
 func JCS(data []byte) ([]byte, error) { return canonjson.JCS(data) }
