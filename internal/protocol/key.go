@@ -53,6 +53,9 @@ type KeyInput struct {
 	Arguments   json.RawMessage
 	ExplicitKey string
 	ResourceKey string // ignored by design
+	// Occurrence numbers identical derived calls that are separate intents
+	// (see MetaOccurrence). 0 and 1 are the first, whose key does not mention it.
+	Occurrence int
 	// LegacyScope is the pre-v1 MCP server scope used by
 	// identity.ForMCPTool (defaults to Target).
 	LegacyScope string
@@ -114,7 +117,11 @@ func CanonicalKey(in KeyInput) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("%w: arguments: %v", ErrInvalidKeyInput, err)
 	}
-	h, err := keyHash(map[string]any{"v": 1, "kind": "derived", "principal": p, "target": t, "tool": tool, "arguments": args})
+	v := map[string]any{"v": 1, "kind": "derived", "principal": p, "target": t, "tool": tool, "arguments": args}
+	if in.Occurrence > 1 {
+		v["occ"] = in.Occurrence
+	}
+	h, err := keyHash(v)
 	if err != nil {
 		return "", err
 	}
@@ -125,6 +132,9 @@ func CanonicalKey(in KeyInput) (string, error) {
 // under, most specific first: the raw explicit key (v0 stored X-Seigo-Key
 // verbatim), then identity.ForAction / identity.ForMCPTool.
 func LegacyKeys(in KeyInput) ([]string, error) {
+	if in.Occurrence > 1 {
+		return nil, nil // those versions had none
+	}
 	var out []string
 	if k := strings.TrimSpace(in.ExplicitKey); k != "" {
 		out = append(out, k)

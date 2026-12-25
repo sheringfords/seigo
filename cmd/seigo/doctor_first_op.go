@@ -169,7 +169,7 @@ func (f *firstOp) own(ctx context.Context) int {
 		return nil
 	}
 	said, err := call(5000)
-	if err = errors.Join(err, sent(0)); err == nil && !strings.Contains(said, `"error"`) {
+	if err = errors.Join(err, sent(0)); err == nil && !strings.Contains(said, `"code":"policy_denied"`) {
 		err = fmt.Errorf("a forbidden call was answered with %.200s", said)
 	}
 	f.step("policy", err, "a forbidden call was refused and not sent", "")

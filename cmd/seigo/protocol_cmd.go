@@ -1,14 +1,9 @@
 package main
 
 import (
-	"bufio"
-	"bytes"
-	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
-	"io"
-	"net/http"
 	"os"
 	"strings"
 
@@ -25,7 +20,12 @@ func cmdConnect(args []string) int {
 	agentID := fs.String("agent-id", "", "optional X-Seigo-Agent-Id header value")
 	allowHTTP := fs.Bool("allow-insecure-http", false, "allow plain http:// for non-loopback servers")
 	stdioMode := fs.Bool("stdio", false, "run live stdio JSON-RPC bridge to <server>/mcp/<target> using token from --token-env")
+	timeout := fs.Duration("timeout", defaultBridgeTimeout, "with --stdio: how long to wait for the server's answer to one message")
 	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if *timeout <= 0 {
+		fmt.Fprintln(os.Stderr, "error: --timeout must be positive")
 		return 2
 	}
 	if strings.TrimSpace(*target) == "" {
@@ -52,26 +52,7 @@ func cmdConnect(args []string) int {
 			fmt.Fprintf(os.Stderr, "error: %v\n", err)
 			return 1
 		}
-		scanner := bufio.NewScanner(os.Stdin)
-		scanner.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
-		sessionHdrs := make(http.Header)
-		for scanner.Scan() {
-			line := strings.TrimSpace(scanner.Text())
-			if line == "" {
-				continue
-			}
-			resp, err := client.Send(context.Background(), []byte(line), sessionHdrs)
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "bridge error: %v\n", err)
-				continue
-			}
-			protocol.CopyMCPHeaders(sessionHdrs, resp.Header)
-			body, _ := io.ReadAll(io.LimitReader(resp.Body, 8*1024*1024))
-			ct := resp.Header.Get("Content-Type")
-			_ = resp.Body.Close()
-			writeBridgeResponse(os.Stdout, ct, body)
-		}
-		if err := scanner.Err(); err != nil {
+		if err := newBridge(client, os.Stdout, os.Stderr, *timeout).run(os.Stdin); err != nil {
 			fmt.Fprintf(os.Stderr, "stdin error: %v\n", err)
 			return 1
 		}
@@ -84,58 +65,6 @@ func cmdConnect(args []string) int {
 	}
 	fmt.Println(rendered)
 	return 0
-}
-
-// writeBridgeResponse writes an HTTP MCP response to a stdio JSON-RPC stream.
-// When the upstream returns text/event-stream (SSE), it parses SSE event blocks
-// (stripping event:/id:/retry:/comment lines and joining multi-line data: blocks)
-// and emits one compact JSON-RPC message per line.
-func writeBridgeResponse(w io.Writer, contentType string, body []byte) {
-	if len(bytes.TrimSpace(body)) == 0 {
-		return
-	}
-	if !strings.HasPrefix(strings.ToLower(strings.TrimSpace(contentType)), "text/event-stream") {
-		_, _ = fmt.Fprintln(w, strings.TrimSpace(string(body)))
-		return
-	}
-	var dataLines []string
-	flush := func() {
-		if len(dataLines) == 0 {
-			return
-		}
-		joined := strings.TrimSpace(strings.Join(dataLines, "\n"))
-		dataLines = dataLines[:0]
-		if joined == "" {
-			return
-		}
-		// Compact multi-line JSON onto a single line for NDJSON stdio framing.
-		var compact bytes.Buffer
-		if json.Compact(&compact, []byte(joined)) == nil {
-			_, _ = fmt.Fprintln(w, compact.String())
-			return
-		}
-		_, _ = fmt.Fprintln(w, strings.ReplaceAll(joined, "\n", " "))
-	}
-	sc := bufio.NewScanner(bytes.NewReader(body))
-	sc.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
-	for sc.Scan() {
-		line := strings.TrimRight(sc.Text(), "\r")
-		if line == "" {
-			flush()
-			continue
-		}
-		if strings.HasPrefix(line, ":") {
-			continue
-		}
-		if strings.HasPrefix(line, "data:") {
-			val := strings.TrimPrefix(line, "data:")
-			if strings.HasPrefix(val, " ") {
-				val = val[1:]
-			}
-			dataLines = append(dataLines, val)
-		}
-	}
-	flush()
 }
 
 // parseAround parses flags before and after the other arguments, which it

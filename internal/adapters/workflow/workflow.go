@@ -85,7 +85,7 @@ type StepResult struct {
 // token that no longer works, a lease, a quarantine, an unknown target) or is
 // about an earlier run (other arguments, another caller's key), and then an
 // attempt whose answer was lost may have had the effect.
-var absent = map[string]bool{"policy_denied": true}
+var absent = map[string]bool{"policy_denied": true, "missing_operand": true, "unknown_tool": true}
 
 // Direct maps an outcome. An uncertain effect is never FailStep, and neither is
 // a refusal that says nothing about earlier attempts: an engine would

@@ -82,6 +82,8 @@ func runCLI(args []string) int {
 		return cmdList(args[1:])
 	case "reconcile":
 		return cmdReconcile(args[1:])
+	case "approve":
+		return cmdApprove(args[1:])
 	case "proof":
 		return cmdProof(args[1:])
 	case "verify":
@@ -191,6 +193,8 @@ Commands:
   seigo list [--limit N] [--state <dir>]
   seigo reconcile <run-id> --disposition <succeeded|failed|rolled_back> --reason "..." [--actor "..."]
   seigo reconcile --auto <run-id>
+  seigo approve <run-id> [--actor "..."] [--state <dir>]   (let the next identical call of a held run through seigo proxy or seigo wrap)
+  seigo approve <run-id> --server <url>   (approve on a server; operator token in SEIGO_TOKEN)
   seigo proof <run-id> [--format terminal|markdown|json] [--state <dir>]
   seigo verify <proof.json> [--key signing.pub]
   seigo witness export --run <id> [--session <id>] [--format standalone|in-toto] [--out <file>]

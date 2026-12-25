@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/sheringfords/seigo/internal/config"
+	"github.com/sheringfords/seigo/internal/feedback"
 	"github.com/sheringfords/seigo/internal/memory"
 	"github.com/sheringfords/seigo/internal/store"
 )
@@ -78,12 +79,13 @@ func (e *phaseBEnv) req(t *testing.T, method, path, token string, body string, h
 	}
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(resp.Body)
+	st, raw := feedback.Unframe(resp.Header, resp.StatusCode, raw)
 	var m map[string]any
 	_ = json.Unmarshal(raw, &m)
 	if m == nil {
 		m = map[string]any{"_raw": string(raw)}
 	}
-	return resp.StatusCode, m
+	return st, m
 }
 
 func (e *phaseBEnv) setTarget(name string, fn func(*config.TargetConfig)) {

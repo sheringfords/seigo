@@ -71,7 +71,7 @@ func TestShadowExclusiveCoversEveryMCPMethod(t *testing.T) {
 	w := newShadowWorld(t)
 	for _, method := range []string{"POST", "GET", "PUT", "DELETE", "PATCH"} {
 		r := w.do("agent", method, "/mcp/stripe", `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"refund","arguments":{}}}`)
-		if r.code != 403 || r.Err != "shadow_only" {
+		if method == "POST" && (r.code != 403 || r.Err != "shadow_only") || method != "POST" && r.code != 405 {
 			t.Errorf("%s: %d %s", method, r.code, r.raw)
 		}
 	}
