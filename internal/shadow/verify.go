@@ -271,6 +271,9 @@ func (m *Manager) runVerification(ctx context.Context, app config.ShadowApp, s *
 }
 
 func (m *Manager) checkIntent(app config.ShadowApp, in Intent) error {
+	if err := checkPlaceholders(app.API, in); err != nil {
+		return err
+	}
 	for _, a := range app.API {
 		if a.Target == in.Target && a.Allows(in.Method, in.Path) {
 			return m.CheckCall(in)
