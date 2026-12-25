@@ -19,8 +19,13 @@ func boolInt(b bool) int {
 // ---------- Memory (memory_entries, memory_fences) ----------
 
 func (s *Store) InsertMemoryEntry(ctx context.Context, row MemoryEntryRow, perPrincipalCap, perPartitionCap, maxPartitions int) (uint64, error) {
+	expiresAt, err := fixedTimeOrEmpty(row.ExpiresAt)
+	if err != nil {
+		return 0, err
+	}
+	row.ExpiresAt = expiresAt
 	var seq uint64
-	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+	err = s.withImmediateTx(ctx, func(conn *sql.Conn) error {
 		// 1. Check rollback fences for non-grounded entries.
 		if !row.Grounded {
 			var fenced int
@@ -271,6 +276,9 @@ func (s *Store) QuarantineMemoryEntries(ctx context.Context, principal string, i
 }
 
 func (s *Store) PruneExpiredMemory(ctx context.Context, nowUTC string) (int64, error) {
+	if err := fixedTimes(&nowUTC); err != nil {
+		return 0, err
+	}
 	var deleted int64
 	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
 		res, err := conn.ExecContext(ctx, `DELETE FROM memory_entries WHERE expires_at <> '' AND expires_at <= ?`, nowUTC)
@@ -296,6 +304,9 @@ func (s *Store) ImportLegacyMemory(ctx context.Context, entries []MemoryEntryRow
 			}
 		}
 		for _, r := range entries {
+			if v, err := fixedTimeOrEmpty(r.ExpiresAt); err == nil {
+				r.ExpiresAt = v // an unreadable one is kept as it was
+			}
 			if _, err := conn.ExecContext(ctx, `
 				INSERT INTO memory_entries (
 					id, principal, session_id, branch_id, epoch, tx_id,
@@ -449,6 +460,9 @@ func (s *Store) ClearQuarantine(ctx context.Context, targetID string) error {
 // ---------- Capability Leases & DPoP Replay ----------
 
 func (s *Store) InsertLease(ctx context.Context, row LeaseRow) error {
+	if err := fixedTimes(&row.ExpiresAt); err != nil {
+		return err
+	}
 	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
 		res, err := conn.ExecContext(ctx, `
 			INSERT INTO capability_leases (lease_id, parent_id, lease_json, used_calls, max_calls, revoked, expires_at, updated_at)
@@ -610,6 +624,9 @@ func (s *Store) GetRevocationSeq(ctx context.Context) (uint64, error) {
 }
 
 func (s *Store) PruneExpiredLeases(ctx context.Context, nowUTC string) (int64, error) {
+	if err := fixedTimes(&nowUTC); err != nil {
+		return 0, err
+	}
 	var deleted int64
 	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
 		res, err := conn.ExecContext(ctx, `DELETE FROM capability_leases WHERE expires_at <= ? AND revoked = 0`, nowUTC)
@@ -623,10 +640,15 @@ func (s *Store) PruneExpiredLeases(ctx context.Context, nowUTC string) (int64, e
 }
 
 func (s *Store) ClaimDPoPJTI(ctx context.Context, jtiHash, expiresAtUTC, nowUTC string) (bool, error) {
+	if err := fixedTimes(&expiresAtUTC, &nowUTC); err != nil {
+		return false, err
+	}
 	var claimed bool
 	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
 		// Reclaim if previously expired, otherwise insert atomically.
-		_, _ = conn.ExecContext(ctx, `DELETE FROM dpop_jti_replay WHERE jti_hash = ? AND expires_at <= ?`, jtiHash, nowUTC)
+		if _, err := conn.ExecContext(ctx, `DELETE FROM dpop_jti_replay WHERE jti_hash = ? AND expires_at <= ?`, jtiHash, nowUTC); err != nil {
+			return err
+		}
 		res, err := conn.ExecContext(ctx, `
 			INSERT INTO dpop_jti_replay (jti_hash, expires_at, created_at)
 			VALUES (?, ?, ?)
@@ -645,6 +667,9 @@ func (s *Store) ClaimDPoPJTI(ctx context.Context, jtiHash, expiresAtUTC, nowUTC 
 }
 
 func (s *Store) PruneDPoPJTI(ctx context.Context, nowUTC string) (int64, error) {
+	if err := fixedTimes(&nowUTC); err != nil {
+		return 0, err
+	}
 	var deleted int64
 	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
 		res, err := conn.ExecContext(ctx, `DELETE FROM dpop_jti_replay WHERE expires_at <= ?`, nowUTC)
@@ -808,6 +833,9 @@ func (s *Store) BumpLeaderAuthorityIncarnation(ctx context.Context, name string,
 // ---------- Async Webhook Outbox (webhook_outbox) ----------
 
 func (s *Store) EnqueueWebhookOutbox(ctx context.Context, row OutboxRow) error {
+	if err := fixedTimes(&row.NextAttemptAt, &row.ExpiresAt); err != nil {
+		return err
+	}
 	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
 		_, err := conn.ExecContext(ctx, `
 			INSERT INTO webhook_outbox (
@@ -824,65 +852,10 @@ func (s *Store) EnqueueWebhookOutbox(ctx context.Context, row OutboxRow) error {
 	})
 }
 
-func (s *Store) ListDueWebhookOutbox(ctx context.Context, nowUTC string, limit int) ([]OutboxRow, error) {
-	if limit <= 0 {
-		limit = 32
-	}
-	var out []OutboxRow
-	err := retryBusy(ctx, func() error {
-		rows, err := s.rdb.QueryContext(ctx, `
-			SELECT id, event_id, kind, url, format, chat_id, event_json,
-			       status, attempts, max_attempts, next_attempt_at, expires_at,
-			       last_error, created_at, updated_at
-			FROM webhook_outbox
-			WHERE status = 'pending' AND next_attempt_at <= ? AND expires_at > ?
-			ORDER BY next_attempt_at ASC
-			LIMIT ?`, nowUTC, nowUTC, limit)
-		if err != nil {
-			return err
-		}
-		defer rows.Close()
-		out = nil
-		for rows.Next() {
-			var r OutboxRow
-			if err := rows.Scan(
-				&r.ID, &r.EventID, &r.Kind, &r.URL, &r.Format, &r.ChatID, &r.EventJSON,
-				&r.Status, &r.Attempts, &r.MaxAttempts, &r.NextAttemptAt, &r.ExpiresAt,
-				&r.LastError, &r.CreatedAt, &r.UpdatedAt,
-			); err != nil {
-				return err
-			}
-			out = append(out, r)
-		}
-		return rows.Err()
-	})
-	return out, err
-}
-
-func (s *Store) MarkWebhookOutboxDelivered(ctx context.Context, id, nowUTC string) error {
-	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
-		_, err := conn.ExecContext(ctx, `
-			UPDATE webhook_outbox SET status = 'delivered', last_error = '', updated_at = ?
-			WHERE id = ?`, nowUTC, id)
-		return err
-	})
-}
-
-func (s *Store) RecordWebhookOutboxFailure(ctx context.Context, id, nextAttemptAtUTC, lastError, nowUTC string, dead bool) error {
-	status := "pending"
-	if dead {
-		status = "dead"
-	}
-	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
-		_, err := conn.ExecContext(ctx, `
-			UPDATE webhook_outbox
-			SET status = ?, attempts = attempts + 1, next_attempt_at = ?, last_error = ?, updated_at = ?
-			WHERE id = ?`, status, nextAttemptAtUTC, lastError, nowUTC, id)
-		return err
-	})
-}
-
 func (s *Store) PruneWebhookOutbox(ctx context.Context, nowUTC string) (int64, error) {
+	if err := fixedTimes(&nowUTC); err != nil {
+		return 0, err
+	}
 	var deleted int64
 	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
 		res, err := conn.ExecContext(ctx, `

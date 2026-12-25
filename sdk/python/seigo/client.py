@@ -127,8 +127,11 @@ class AsyncSeigoClient:
             return wrapper
         return decorator
 
-    async def health(self) -> Dict[str, Any]:
-        status, data = await self._request("GET", "/v1/health")
+    async def health(self, deep: bool = False) -> Dict[str, Any]:
+        """Report whether the server answers. ``deep`` adds counts, the circuit
+        breaker and secret references, and needs an operator token when
+        authentication is on."""
+        status, data = await self._request("GET", "/v1/health?deep=1" if deep else "/v1/health")
         if status != 200:
             raise SeigoError(f"health HTTP {status}: {data}", status=status, payload=data)
         return data

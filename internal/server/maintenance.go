@@ -152,27 +152,8 @@ func (s *Server) Sweep(ctx context.Context, leadership store.Leadership) error {
 	if err := s.recoverEpochAbandonments(sweepCtx); err != nil {
 		return err
 	}
-	runs, err := s.store.ListRuns(sweepCtx, int(^uint(0)>>1))
-	if err != nil {
+	if err := s.recoverOpenRuns(sweepCtx); err != nil {
 		return err
-	}
-	for i := range runs {
-		if err = sweepCtx.Err(); err != nil {
-			return err
-		}
-		run := &runs[i]
-		if run.State == store.StatePending {
-			if _, err = store.RecoverStalePending(sweepCtx, s.store, run, s.pendingStaleAfter, s.now()); err != nil {
-				return err
-			}
-		} else if run.State == store.StateDispatched && run.DispatchOwner != "" && run.DispatchGeneration > 0 {
-			expiry, parseErr := time.Parse(time.RFC3339Nano, run.LeaseExpiresAt)
-			if parseErr == nil && !expiry.After(s.now()) {
-				if err = s.markProxyUncertain(sweepCtx, run, "dispatch lease expired; reconciliation required"); err != nil && !errors.Is(err, store.ErrLeaseLost) {
-					return err
-				}
-			}
-		}
 	}
 	if s.notifyWebhook != nil {
 		callbacks, err := s.notifyWebhook.AcceptedCallbacks(sweepCtx)
@@ -197,25 +178,84 @@ func (s *Server) Sweep(ctx context.Context, leadership store.Leadership) error {
 			// Recovery goes through exactly the same authorization and transition path.
 			s.applyWebhookCallback(discardResponse{header: make(http.Header)}, req, callback)
 		}
+		if err := s.moveLegacyOutbox(sweepCtx); err != nil {
+			return err
+		}
 		// Drain the durable relational webhook_outbox asynchronously with bounded
 		// concurrency, exponential backoff, max retries, and TTL pruning.
 		_, _ = notify.DrainOutbox(sweepCtx, s.store, s.notifyWebhook, notify.DefaultOutboxConcurrency, s.now())
-		// Drain any legacy KV outbox entries created before v0.8.
-		outbox, err := s.store.ListKV(sweepCtx, "server_notify_outbox")
+	}
+	return nil
+}
+
+// moveLegacyOutbox moves the notifications that versions before v0.8 kept in
+// the KV store into webhook_outbox, where a sweeper claims a row before it
+// sends it. The row keeps the key, so a second move of an entry adds nothing.
+func (s *Server) moveLegacyOutbox(ctx context.Context) error {
+	entries, err := s.store.ListKV(ctx, "server_notify_outbox")
+	if err != nil {
+		return err
+	}
+	_, relational := s.store.(store.RelationalStore)
+	for key, raw := range entries {
+		var delivery notificationDelivery
+		if err = json.Unmarshal(raw, &delivery); err != nil {
+			return err
+		}
+		if !relational {
+			// Delivery failures stay in the outbox; other recovery work still runs.
+			_ = s.deliverNotification(ctx, key, delivery)
+			continue
+		}
+		if delivery.Delivered || !delivery.Event.ExpiresAt.After(s.now()) {
+			continue
+		}
+		if err = notify.EnqueueOutbox(ctx, s.store, key, s.webhookURL, s.webhookFormat, s.webhookChatID, delivery.Event, s.now()); err != nil {
+			return err
+		}
+		delivery.Delivered = true // handed over
+		if err = s.store.UpdateKV(ctx, "server_notify_outbox", key, func([]byte, bool) ([]byte, error) { return json.Marshal(delivery) }); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// openRunPage is how many open runs a sweep reads at a time.
+const openRunPage = 500
+
+// recoverOpenRuns settles the runs that a stopped process left PENDING or
+// DISPATCHED. It reads those runs only, a page at a time by ID, so its cost
+// does not grow with the runs that are finished.
+func (s *Server) recoverOpenRuns(ctx context.Context) error {
+	for after := ""; ; {
+		runs, err := s.store.ListOpenRuns(ctx, after, openRunPage)
 		if err != nil {
 			return err
 		}
-		for key, raw := range outbox {
-			var delivery notificationDelivery
-			if err = json.Unmarshal(raw, &delivery); err != nil {
+		for i := range runs {
+			if err = ctx.Err(); err != nil {
 				return err
 			}
-			// Delivery failures remain in the outbox; other recovery work still runs.
-			_ = s.deliverNotification(sweepCtx, key, delivery)
+			run := &runs[i]
+			after = run.ID
+			if run.State == store.StatePending {
+				if _, err = store.RecoverStalePending(ctx, s.store, run, s.pendingStaleAfter, s.now()); err != nil {
+					return err
+				}
+			} else if run.State == store.StateDispatched && run.DispatchOwner != "" && run.DispatchGeneration > 0 {
+				expiry, parseErr := time.Parse(time.RFC3339Nano, run.LeaseExpiresAt)
+				if parseErr == nil && !expiry.After(s.now()) {
+					if err = s.markProxyUncertain(ctx, run, "dispatch lease expired; reconciliation required"); err != nil && !errors.Is(err, store.ErrLeaseLost) {
+						return err
+					}
+				}
+			}
 		}
-
+		if len(runs) < openRunPage {
+			return nil
+		}
 	}
-	return nil
 }
 
 type discardResponse struct{ header http.Header }
