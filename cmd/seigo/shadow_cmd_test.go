@@ -40,8 +40,12 @@ func TestShadowCheckReceipt(t *testing.T) {
 		w := shadow.Witness{Schema: "seigo.shadow-witness.v1", SessionID: "s1", App: "a", Tenant: "default", CreatedBy: "agent",
 			ChangesDigest: hex.EncodeToString(sum("seigo.shadow-changes.v1", changes)), IntentsDigest: hex.EncodeToString(sum("seigo.shadow-intents.v1", []shadow.Intent{}))}
 		w.Signature = base64.StdEncoding.EncodeToString(ed25519.Sign(id.PrivateKey, sum(w.Schema, w)))
+		witness, err := w.Digest()
+		if err != nil {
+			t.Fatal(err)
+		}
 		r := shadow.Receipt{Schema: "seigo.shadow-promotion-receipt.v1", SessionID: "s1", App: "a", Tenant: "default", CreatedBy: "agent", Steward: "s",
-			WitnessDigest: w.Digest(), Complete: complete, API: results}
+			WitnessDigest: witness, Complete: complete, API: results}
 		r.Signature = base64.StdEncoding.EncodeToString(ed25519.Sign(id.PrivateKey, sum(r.Schema, r)))
 		state := shadow.StatePartial
 		if complete {

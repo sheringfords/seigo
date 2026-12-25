@@ -147,10 +147,10 @@ func TestChainRefusesOtherHistories(t *testing.T) {
 	for name, make := range map[string]func() *Attestation{
 		"starts over": func() *Attestation { return attest(t, &Worker{ID: "w", Incarnation: 1, Key: k.Key}) },
 		"guesses the number": func() *Attestation {
-			return attest(t, &Worker{ID: "w", Incarnation: 1, Key: k.Key, chain: chainState{Seq: 3, Head: digest("x", "x")}})
+			return attest(t, &Worker{ID: "w", Incarnation: 1, Key: k.Key, chain: chainState{Seq: 3, Head: must(digest("x", "x"))}})
 		},
 		"explains it with answers that never were": func() *Attestation {
-			return attest(t, &Worker{ID: "w", Incarnation: 1, Key: k.Key, chain: chainState{Seq: 5, Head: digest("x", "x"), Recent: []string{"a", "b", "c"}}})
+			return attest(t, &Worker{ID: "w", Incarnation: 1, Key: k.Key, chain: chainState{Seq: 5, Head: must(digest("x", "x")), Recent: []string{"a", "b", "c"}}})
 		},
 	} {
 		raw, _, err := m.Store.GetKV(t.Context(), chainNamespace, "w")

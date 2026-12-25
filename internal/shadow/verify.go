@@ -7,6 +7,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/proof"
@@ -103,8 +104,12 @@ func (m *Manager) verify(ctx context.Context, c Caller, id string, replayOnly bo
 		if witness == nil {
 			return m.event(cur, "rejected", "seigo", "Verification failed; production is unchanged", map[string]any{"failures": len(report.Failures)})
 		}
+		d, err := witness.Digest()
+		if err != nil {
+			return err
+		}
 		cur.State, cur.Witness = StateVerified, witness
-		return m.event(cur, "verified", "seigo", "Verification passed", map[string]any{"witness_digest": witness.Digest()})
+		return m.event(cur, "verified", "seigo", "Verification passed", map[string]any{"witness_digest": d})
 	})
 	if err = errors.Join(runErr, err); err != nil {
 		return nil, err
@@ -121,8 +126,11 @@ func (m *Manager) verify(ctx context.Context, c Caller, id string, replayOnly bo
 func (m *Manager) runVerification(ctx context.Context, app config.ShadowApp, s *Session, replayOnly bool) (*Report, *Witness, []Change, error) {
 	r := &Report{At: m.timestamp(), API: s.Intents}
 	w := &Witness{Schema: witnessSchema, SessionID: s.ID, App: s.App, Tenant: s.Tenant, CreatedBy: s.CreatedBy, Surfaces: s.Surfaces,
-		PolicyRev: m.policyRev(app), OwnersBefore: s.Owners, CreatorEnrollment: s.CreatorEnrollment, AuthorityIncarnation: m.Identity.AuthorityIncarnation, KeyID: m.Identity.KeyID}
+		OwnersBefore: s.Owners, CreatorEnrollment: s.CreatorEnrollment, AuthorityIncarnation: m.Identity.AuthorityIncarnation, KeyID: m.Identity.KeyID}
 	var err error
+	if w.PolicyRev, err = m.policyRev(app); err != nil {
+		return nil, nil, nil, err
+	}
 	if w.Destinations, err = m.destinations(app, s.Surfaces); err != nil {
 		return nil, nil, nil, err
 	}
@@ -187,6 +195,10 @@ func (m *Manager) runVerification(ctx context.Context, app config.ShadowApp, s *
 		r.fail("nothing to promote: no database change and no API call was recorded")
 	}
 
+	if w.ChangesDigest, err = changesDigest(changes); err != nil {
+		r.fail("the database changes cannot be signed: a file is not valid UTF-8")
+		return r, nil, nil, nil
+	}
 	var env []string
 	var copyDB dbAccess
 	if s.Surfaces.Database {
@@ -251,8 +263,14 @@ func (m *Manager) runVerification(ctx context.Context, app config.ShadowApp, s *
 	if replayOnly {
 		return r, nil, changes, nil
 	}
-	w.ChangesDigest, w.IntentsDigest, w.IssuedAt = changesDigest(changes), intentsDigest(s.Intents), m.timestamp()
-	w.Signature = sign(m.Identity, w.Digest())
+	w.IssuedAt = m.timestamp()
+	if w.IntentsDigest, err = intentsDigest(s.Intents); err == nil {
+		d, derr := w.Digest()
+		w.Signature, err = signWith(m.Identity.PrivateKey, d, derr)
+	}
+	if err != nil {
+		return nil, nil, nil, err
+	}
 	return r, w, changes, nil
 }
 
@@ -342,7 +360,13 @@ func applyToShadow(ctx context.Context, cfg *config.ShadowDatabase, access dbAcc
 	for _, d := range r.Database.Destructive {
 		r.fail("destructive database change: " + d)
 	}
-	w.SchemaBefore, w.SchemaAfter, w.ShadowDBDigest = before.schemaDigest(), after.schemaDigest(), after.digest()
+	var err1, err2, err3 error
+	w.SchemaBefore, err1 = before.schemaDigest()
+	w.SchemaAfter, err2 = after.schemaDigest()
+	w.ShadowDBDigest, err3 = after.digest()
+	if err := errors.Join(err1, err2, err3); err != nil {
+		return err
+	}
 	return conn.commit(ctx)
 }
 
@@ -366,7 +390,7 @@ func checkUntouched(ctx context.Context, access dbAccess, r *Report, want string
 	}
 	if err != nil {
 		r.fail(unreadable)
-	} else if after.digest() != want {
+	} else if got, err := after.digest(); err != nil || got != want {
 		r.fail("the verification command changed the database copy; it must only read it, or roll back")
 	}
 	return nil
@@ -374,6 +398,12 @@ func checkUntouched(ctx context.Context, access dbAccess, r *Report, want string
 
 // tail keeps the end of a command's output.
 type tail struct{ b []byte }
+
+// text is the output as it is shown and signed. The cut, or the command, may
+// have left bytes that are no text.
+func (t *tail) text() string {
+	return proof.RedactTextSecrets(strings.ToValidUTF8(string(t.b), "\ufffd"))
+}
 
 func (t *tail) Write(p []byte) (int, error) {
 	const keep = 8 << 10
@@ -425,7 +455,7 @@ func (m *Manager) runCommand(ctx context.Context, app config.ShadowApp, s *Sessi
 		defer cancel()
 		code, err = reconcile.RunVerification(cmdCtx, app.VerifyCommand, work, env, out)
 	}
-	r.Output = proof.RedactTextSecrets(string(out.b))
+	r.Output = out.text()
 	if err != nil { // did not start, or ran out of time
 		r.fail("the verification command did not finish")
 		return nil

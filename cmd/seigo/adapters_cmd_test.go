@@ -72,8 +72,12 @@ func TestEvidenceSignCommand(t *testing.T) {
 		return code, b
 	}
 	clean := file("ok.xml", `<testsuite><testcase name="a"/><testcase name="b"/></testsuite>`)
+	subject, err := w.Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
 	code, b := sign(session, clean, "--format", "junit")
-	if code != 0 || b.Verdict != evidence.Pass || b.Cases != 2 || b.Subject != w.Digest() {
+	if code != 0 || b.Verdict != evidence.Pass || b.Cases != 2 || b.Subject != subject {
 		t.Fatalf("exit %d, %+v\n%s", code, b, stderr.String())
 	}
 	if code, b = sign(session, file("bad.xml", `<testsuite><testcase name="a"><failure/></testcase></testsuite>`), "--format", "junit"); code != 1 || b.Verdict != evidence.Fail || b.Signature == "" {

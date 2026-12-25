@@ -10,11 +10,12 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 	"time"
+	"unicode/utf8"
 
 	"github.com/sheringfords/seigo/internal/evidence"
 	"github.com/sheringfords/seigo/internal/gitfence"
@@ -100,7 +101,7 @@ type Intent struct {
 	Explicit bool `json:"explicit_key"`
 }
 
-func (i Intent) operation() string {
+func (i Intent) operation() (string, error) {
 	return digest("seigo.shadow-operation.v1", []string{i.Target, i.Method, i.Path, i.Query, canonicalBody(i.Body)})
 }
 
@@ -306,14 +307,61 @@ type Access struct {
 	Database   string `json:"database,omitempty"`
 }
 
-func digest(domain string, v any) string {
+// errNoDigest is for a value without a canonical form. There is no fallback:
+// other bytes could not be reproduced elsewhere, or two values would share them.
+var errNoDigest = fmt.Errorf("%w: a value has no canonical JSON form, so it cannot be signed", ErrInvalid)
+
+// digest hashes the RFC 8785 form of v. It fails for invalid UTF-8, for
+// integers that a double cannot hold and for keys that differ only in case.
+func digest(domain string, v any) (string, error) {
+	if !validText(reflect.ValueOf(v)) { // encoding/json would replace the bytes
+		return "", fmt.Errorf("%w: invalid UTF-8", errNoDigest)
+	}
 	raw, err := protocol.JCSValue(v)
 	if err != nil {
-		// Not canonicalizable (for example invalid UTF-8): still bind the bytes.
-		raw, _ = json.Marshal(v)
+		return "", fmt.Errorf("%w: %w", errNoDigest, err)
 	}
 	h := sha256.Sum256(append([]byte(domain+"\x00"), raw...))
-	return hex.EncodeToString(h[:])
+	return hex.EncodeToString(h[:]), nil
+}
+
+// validText reports whether every string in v is valid UTF-8.
+func validText(v reflect.Value) bool {
+	switch v.Kind() {
+	case reflect.String:
+		return utf8.ValidString(v.String())
+	case reflect.Pointer, reflect.Interface:
+		return v.IsNil() || validText(v.Elem())
+	case reflect.Struct:
+		for i := range v.NumField() {
+			if v.Type().Field(i).IsExported() && !validText(v.Field(i)) {
+				return false
+			}
+		}
+	case reflect.Map:
+		for it := v.MapRange(); it.Next(); {
+			if !validText(it.Key()) || !validText(it.Value()) {
+				return false
+			}
+		}
+	case reflect.Slice, reflect.Array:
+		if v.Kind() == reflect.Slice && v.Type().Elem().Kind() == reflect.Uint8 {
+			return utf8.Valid(v.Bytes()) // raw JSON
+		}
+		for i := range v.Len() {
+			if !validText(v.Index(i)) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// matches reports whether v has the digest want. A value without a digest
+// matches nothing.
+func matches(want, domain string, v any) bool {
+	got, err := digest(domain, v)
+	return err == nil && got == want
 }
 
 const (
@@ -321,40 +369,48 @@ const (
 	receiptSchema = "seigo.shadow-promotion-receipt.v1"
 )
 
-func sign(id *proof.Identity, digestHex string) string { return signWith(id.PrivateKey, digestHex) }
-
-func signWith(key ed25519.PrivateKey, digestHex string) string {
-	raw, _ := hex.DecodeString(digestHex)
-	return base64.StdEncoding.EncodeToString(ed25519.Sign(key, raw))
+// signWith signs a digest. It takes digest's results, and passes its error on.
+func signWith(key ed25519.PrivateKey, digestHex string, err error) (string, error) {
+	if err != nil {
+		return "", err
+	}
+	raw, err := hex.DecodeString(digestHex)
+	if err != nil || len(raw) != sha256.Size {
+		return "", errNoDigest
+	}
+	return base64.StdEncoding.EncodeToString(ed25519.Sign(key, raw)), nil
 }
 
 func checkSignature(pub ed25519.PublicKey, digestHex, sig string) bool {
-	raw, _ := hex.DecodeString(digestHex)
-	b, err := base64.StdEncoding.Strict().DecodeString(sig)
-	return err == nil && len(pub) == ed25519.PublicKeySize && ed25519.Verify(pub, raw, b)
+	raw, err1 := hex.DecodeString(digestHex)
+	b, err2 := base64.StdEncoding.Strict().DecodeString(sig)
+	return err1 == nil && err2 == nil && len(raw) == sha256.Size && len(pub) == ed25519.PublicKeySize && ed25519.Verify(pub, raw, b)
 }
 
-func (w Witness) Digest() string {
+// Digest names the witness. It fails when a field has no canonical form.
+func (w Witness) Digest() (string, error) {
 	w.Signature = ""
 	return digest(witnessSchema, w)
 }
 
 // Verify checks the signature with a key the caller already trusts.
 func (w Witness) Verify(pub ed25519.PublicKey) error {
-	if w.Schema != witnessSchema || !checkSignature(pub, w.Digest(), w.Signature) {
+	d, err := w.Digest()
+	if err != nil || w.Schema != witnessSchema || !checkSignature(pub, d, w.Signature) {
 		return ErrWitness
 	}
 	return nil
 }
 
-func (r Receipt) digest() string {
+func (r Receipt) digest() (string, error) {
 	r.Signature = ""
 	return digest(receiptSchema, r)
 }
 
 // Verify checks the signature with a key the caller already trusts.
 func (r Receipt) Verify(pub ed25519.PublicKey) error {
-	if r.Schema != receiptSchema || !checkSignature(pub, r.digest(), r.Signature) {
+	d, err := r.digest()
+	if err != nil || r.Schema != receiptSchema || !checkSignature(pub, d, r.Signature) {
 		return errors.New("shadow: invalid promotion receipt")
 	}
 	return nil
@@ -372,11 +428,18 @@ func (s *Session) CheckReceipt(pub ed25519.PublicKey) error {
 	if err := errors.Join(r.Verify(pub), w.Verify(pub)); err != nil {
 		return err
 	}
-	if r.SessionID != s.ID || r.App != s.App || r.Tenant != s.Tenant || r.WitnessDigest != w.Digest() ||
+	witness, err := w.Digest()
+	if err != nil {
+		return err
+	}
+	if r.SessionID != s.ID || r.App != s.App || r.Tenant != s.Tenant || r.WitnessDigest != witness ||
 		w.SessionID != s.ID || w.App != s.App || w.Tenant != s.Tenant {
 		return errors.New("shadow: the receipt or the witness belongs to another session")
 	}
-	same := func(a, b any) bool { return digest("", a) == digest("", b) }
+	same := func(a, b any) bool {
+		want, err := digest("", b)
+		return err == nil && matches(want, "", a)
+	}
 	results := func(r []CallResult) []CallResult { return append([]CallResult{}, r...) }
 	commit, changes := "", w.ChangesDigest
 	if r.Code != nil {
@@ -395,9 +458,9 @@ func (s *Session) CheckReceipt(pub ed25519.PublicKey) error {
 	switch {
 	case s.CreatedBy != w.CreatedBy, s.CreatedBy != r.CreatedBy:
 		return errors.New("shadow: the session names another author than the receipt")
-	case changesDigest(s.Changes) != w.ChangesDigest, changes != w.ChangesDigest:
+	case !isChanges(w.ChangesDigest, s.Changes), changes != w.ChangesDigest:
 		return errors.New("shadow: the session lists other database changes than were verified")
-	case intentsDigest(s.Intents) != w.IntentsDigest:
+	case !isIntents(w.IntentsDigest, s.Intents):
 		return errors.New("shadow: the session lists other API calls than were verified")
 	case !same(results(s.Results), results(r.API)):
 		return errors.New("shadow: the session lists other API results than the receipt")
@@ -409,10 +472,10 @@ func (s *Session) CheckReceipt(pub ed25519.PublicKey) error {
 			return fmt.Errorf("shadow: the session holds other evidence %q than was promoted", name)
 		}
 	}
-	if rep := s.replayReport(); rep != nil && (rep.digest() != w.ReplayDigest || rep.Digest != w.ReplayDigest) || rep == nil && w.ReplayDigest != "" {
+	if rep := s.replayReport(); rep != nil && (!rep.is(w.ReplayDigest) || rep.Digest != w.ReplayDigest) || rep == nil && w.ReplayDigest != "" {
 		return errors.New("shadow: the session shows another replay than was verified")
 	}
-	if w.Worker != nil && (s.Report == nil || s.Report.Attestation == nil || s.Report.Attestation.digest() != w.Worker.Attestation) {
+	if w.Worker != nil && (s.Report == nil || s.Report.Attestation == nil || !s.Report.Attestation.is(w.Worker.Attestation)) {
 		return errors.New("shadow: the session shows another worker attestation than was verified")
 	}
 	return nil

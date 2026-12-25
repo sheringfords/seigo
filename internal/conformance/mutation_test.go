@@ -785,22 +785,22 @@ var mutants = []mutant{
 	{
 		name: "shadow witness not bound to the stored changes", invariant: "SP2 (verified before promoted)",
 		file: "internal/shadow/promote.go",
-		old:  "w.ChangesDigest != changesDigest(s.Changes) ||",
+		old:  "!isChanges(w.ChangesDigest, s.Changes) ||",
 		new:  "false ||",
 		pkg:  "./internal/server", run: "^TestShadowWitnessBindsTheStoredSession$",
 	},
 	{
 		name: "shadow witness not bound to the API intents", invariant: "SP2 (verified before promoted)",
 		file: "internal/shadow/promote.go",
-		old:  "|| w.IntentsDigest != intentsDigest(s.Intents) {",
+		old:  "|| !isIntents(w.IntentsDigest, s.Intents) {",
 		new:  "{",
 		pkg:  "./internal/server", run: "^TestShadowWitnessBindsTheStoredSession$",
 	},
 	{
 		name: "shadow witness survives a policy change", invariant: "SP2 (verified before promoted)",
 		file: "internal/shadow/promote.go",
-		old:  "w.PolicyRev != p.m.policyRev(p.app) ||",
-		new:  "false ||",
+		old:  "w.PolicyRev != rev ||",
+		new:  "false && w.PolicyRev != rev ||",
 		pkg:  "./internal/server", run: "^TestShadowPromotionRefusedWhenProductionMoved$",
 	},
 	{
@@ -862,9 +862,9 @@ var mutants = []mutant{
 	{
 		name: "production schema drift ignored", invariant: "SP3 (production unchanged on refusal)",
 		file: "internal/shadow/promote.go",
-		old:  "before.schemaDigest() != w.SchemaBefore",
-		new:  "false",
-		more: [][2]string{{"after.schemaDigest() != w.SchemaAfter", "false"}},
+		old:  "d != w.SchemaBefore",
+		new:  "false && d != w.SchemaBefore",
+		more: [][2]string{{"d != w.SchemaAfter", "false && d != w.SchemaAfter"}},
 		pkg:  "./internal/server", run: "^TestShadowPromotionRefusedWhenProductionMoved$",
 	},
 	{
@@ -1011,8 +1011,8 @@ var mutants = []mutant{
 	{
 		name: "verification command may change the database copy", invariant: "SP2 (verified before promoted)",
 		file: "internal/shadow/verify.go",
-		old:  "after.digest() != want {",
-		new:  "false && after.digest() != want {",
+		old:  "err != nil || got != want {",
+		new:  "false && got != want {",
 		pkg:  "./internal/server", run: "^TestShadowVerifyCommandMustNotChangeTheCopy$",
 	},
 	{
@@ -1088,7 +1088,7 @@ var mutants = []mutant{
 	{
 		name: "receipt accepted beside other changes", invariant: "SP2 (verified before promoted)",
 		file: "internal/shadow/shadow.go",
-		old:  "case changesDigest(s.Changes) != w.ChangesDigest, changes",
+		old:  "case !isChanges(w.ChangesDigest, s.Changes), changes",
 		new:  "case changes",
 		pkg:  "./cmd/seigo", run: "^TestShadowCheckReceipt$",
 	},
@@ -1200,8 +1200,8 @@ var mutants = []mutant{
 	{
 		name: "receipt accepted beside another replay", invariant: "SP2 (verified before promoted)",
 		file: "internal/shadow/shadow.go",
-		old:  "rep.digest() != w.ReplayDigest ||",
-		new:  "false && rep.digest() != w.ReplayDigest ||",
+		old:  "(!rep.is(w.ReplayDigest) ||",
+		new:  "(false && !rep.is(w.ReplayDigest) ||",
 		pkg:  "./internal/server", run: "^TestShadowReplayCatchesWhatUnitTestsMiss$",
 	},
 	{
@@ -1389,8 +1389,8 @@ var mutants = []mutant{
 	{
 		name: "forged worker attestation accepted", invariant: "SP2 (verified before promoted)",
 		file: "internal/shadow/worker.go",
-		old:  "if !checkSignature(pub, a.digest(), a.Signature) {",
-		new:  "if false && !checkSignature(pub, a.digest(), a.Signature) {",
+		old:  "if !checkSignature(pub, d, a.Signature) {",
+		new:  "if false && !checkSignature(pub, d, a.Signature) {",
 		pkg:  "./internal/server", run: "^TestShadowVerifierForgeries$",
 	},
 	{
@@ -1410,7 +1410,7 @@ var mutants = []mutant{
 	{
 		name: "replayed worker attestation accepted", invariant: "SP2 (verified before promoted)",
 		file: "internal/shadow/worker.go",
-		old:  "a.OrderDigest != o.digest() ||",
+		old:  "a.OrderDigest != order ||",
 		new:  "false ||",
 		pkg:  "./internal/server", run: "^TestShadowVerifierForgeries$",
 	},
@@ -1452,8 +1452,8 @@ var mutants = []mutant{
 	{
 		name: "worker runs orders that nobody signed", invariant: "SP5 (isolation)",
 		file: "internal/shadow/worker.go",
-		old:  "if !checkSignature(k.Authority, o.digest(), o.Signature) {",
-		new:  "if false && !checkSignature(k.Authority, o.digest(), o.Signature) {",
+		old:  "!checkSignature(k.Authority, d, o.Signature) {",
+		new:  "false {",
 		pkg:  "./internal/server", run: "^TestShadowVerifierForgeries$",
 	},
 	{
@@ -2082,7 +2082,7 @@ var mutants = []mutant{
 	{
 		name: "stored evidence not verified again", invariant: "SP2",
 		file: "internal/shadow/evidence.go",
-		old:  "if err = req.Verify(b, subject(s), m.Now()); err == nil {",
+		old:  "if err = req.Verify(b, about, m.Now()); err == nil {",
 		new:  "if err == nil {",
 		pkg:  "./internal/server", run: "^TestShadowEvidenceWithoutRepository$",
 	},

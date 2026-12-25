@@ -398,7 +398,10 @@ func (m *Manager) destinations(app config.ShadowApp, on Surfaces) (map[string]st
 	}
 	if on.API {
 		for _, a := range app.API {
-			out["api:"+a.Target] = digest("seigo.shadow-destination.v1", []any{"api", m.TargetURL(a.Target)})
+			var err error
+			if out["api:"+a.Target], err = digest("seigo.shadow-destination.v1", []any{"api", m.TargetURL(a.Target)}); err != nil {
+				return nil, err
+			}
 		}
 	}
 	return out, nil
@@ -613,8 +616,12 @@ func (m *Manager) SetChanges(ctx context.Context, c Caller, id string, changes [
 				return fmt.Errorf("%w: %s: %w", ErrInvalid, ch.Name, err)
 			}
 		}
+		d, err := changesDigest(changes)
+		if err != nil {
+			return err
+		}
 		s.Changes = changes
-		return m.event(s, "changes_set", c.Principal, "Database changes replaced", map[string]any{"count": len(changes), "changes_digest": changesDigest(changes)})
+		return m.event(s, "changes_set", c.Principal, "Database changes replaced", map[string]any{"count": len(changes), "changes_digest": d})
 	})
 	if err != nil {
 		return nil, err
@@ -622,11 +629,20 @@ func (m *Manager) SetChanges(ctx context.Context, c Caller, id string, changes [
 	return s.view(), nil
 }
 
-func changesDigest(c []Change) string {
+func changesDigest(c []Change) (string, error) {
 	return digest("seigo.shadow-changes.v1", append([]Change{}, c...))
 }
-func intentsDigest(i []Intent) string {
+func intentsDigest(i []Intent) (string, error) {
 	return digest("seigo.shadow-intents.v1", append([]Intent{}, i...))
+}
+
+func isChanges(want string, c []Change) bool {
+	got, err := changesDigest(c)
+	return err == nil && got == want
+}
+func isIntents(want string, i []Intent) bool {
+	got, err := intentsDigest(i)
+	return err == nil && got == want
 }
 
 // Rehearsal is the simulated answer to an API call.
@@ -662,14 +678,24 @@ func (m *Manager) Rehearse(ctx context.Context, c Caller, id string, call Intent
 			return violate("denied by the target's policy")
 		}
 		rule, calls := app.API[i], 0
-		op := in.operation()
+		op, err := in.operation()
+		if err != nil {
+			return err
+		}
+		if _, err := intentsDigest([]Intent{in}); err != nil { // or no witness could cover it
+			return err
+		}
 		in.Explicit = in.Key != ""
 		for _, old := range s.Intents {
 			if old.Target != in.Target {
 				continue
 			}
 			calls++
-			sameOp, sameKey := old.operation() == op, in.Explicit && old.Explicit && old.Key == in.Key
+			oldOp, err := old.operation()
+			if err != nil {
+				return err
+			}
+			sameOp, sameKey := oldOp == op, in.Explicit && old.Explicit && old.Key == in.Key
 			switch {
 			case sameOp && (sameKey || !in.Explicit && !old.Explicit): // a retry
 				*r = simulate(rule, s.ID, old)
@@ -725,7 +751,7 @@ func (m *Manager) ResetRehearsal(ctx context.Context, c Caller, id string) (*Ses
 }
 
 // policyRev changes when the app's rules or a target's policy change.
-func (m *Manager) policyRev(app config.ShadowApp) string {
+func (m *Manager) policyRev(app config.ShadowApp) (string, error) {
 	revs := map[string]string{}
 	for _, a := range app.API {
 		revs[a.Target] = m.PolicyRevision(a.Target)
