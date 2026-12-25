@@ -342,6 +342,9 @@ func EvalRuleDetailed(expr string, params map[string]any) (matched bool, indeter
 	if lErr != nil || !ok {
 		return false, true, nil
 	}
+	if _, repeated := raw.(Repeated); repeated {
+		return false, true, nil
+	}
 
 	switch r.Op {
 	case ">", ">=", "<", "<=":

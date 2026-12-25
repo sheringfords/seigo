@@ -53,9 +53,14 @@ func (s *Server) resolveDerivedKey(ctx context.Context, tenantID string, p authP
 	return scopedCanon, nil
 }
 
-// restDerivedKeyInput is the RFC-006 derived key input of a REST effect.
-func restDerivedKeyInput(p authPrincipal, targetName, method, opPath string, body []byte) (protocol.KeyInput, error) {
-	args, err := protocol.RESTKeyArguments(body)
+// restDerivedKeyInput is the RFC-006 derived key input of a REST effect. form
+// is the canonical form body, if the body is one.
+func restDerivedKeyInput(p authPrincipal, targetName, method, opPath string, body []byte, form, stripeAccount string) (protocol.KeyInput, error) {
+	var headers map[string]string
+	if stripeAccount != "" {
+		headers = map[string]string{"stripe-account": stripeAccount}
+	}
+	args, err := protocol.RESTRequestKeyArguments(body, form, headers)
 	if err != nil {
 		return protocol.KeyInput{}, err
 	}

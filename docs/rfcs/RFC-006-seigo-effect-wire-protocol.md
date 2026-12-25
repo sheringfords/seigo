@@ -67,7 +67,7 @@ tool, arguments}))):
 
 | Route | `principal` | `target` | `tool` | `arguments` |
 | :--- | :--- | :--- | :--- | :--- |
-| REST `/proxy/<t>/…` | authenticated principal (`local-unauthenticated` when auth is off) | `<t>` | `METHOD /path?canonical-query` | `{"body": <body>}` if the body is profile JSON, else `{"body_sha256": "<hex>"}` |
+| REST `/proxy/<t>/…` | authenticated principal (`local-unauthenticated` when auth is off) | `<t>` | `METHOD /path?canonical-query` | `{"body": <body>}` if the body is profile JSON, `{"form": "<name-sorted encoding>"}` for a form, else `{"body_sha256": "<hex>"}`; plus `"headers": {"stripe-account": "acct_..."}` when the caller names a connected account |
 | HTTP-MCP `/mcp/<t>` | as above | `mcp:<t>` | `params.name` | `params.arguments` without top-level `_meta` |
 
 An explicit `X-Seigo-Key` / `Idempotency-Key` from an authenticated principal

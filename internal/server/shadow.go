@@ -46,11 +46,11 @@ func (s *Server) newShadowManager() *shadow.Manager {
 			return s.guards.CheckQuarantine(guard.Request{AgentID: principal})
 		},
 		CheckCall: func(in shadow.Intent) error {
-			params, err := policy.ParamsFromJSONStrict([]byte(in.Body))
+			req, err := policy.ReadRequest(in.ContentType, in.Query, []byte(in.Body))
 			if err != nil {
 				return err
 			}
-			return denyByPolicy(s.cfg.Targets[in.Target], params)
+			return denyByPolicy(s.cfg.Targets[in.Target], req.Params)
 		},
 		Dispatch: s.dispatchShadowIntent,
 		Started: func(ctx context.Context, creator, tenant string, in shadow.Intent) (keyUsed, same bool, err error) {
@@ -319,15 +319,19 @@ func (s *Server) handleShadowRehearse(w http.ResponseWriter, r *http.Request) {
 			bad(http.StatusBadRequest, "this route is read-only; send it to /proxy/"+name)
 			return
 		}
-		params, err := policy.ParamsFromJSONStrict(body)
-		if err == nil && len(bytes.TrimSpace(body)) > 0 {
+		if len(r.Header.Values(headerStripeAccount)) > 0 {
+			bad(http.StatusBadRequest, "a rehearsed call cannot name a Stripe-Account; configure it in the target's headers")
+			return
+		}
+		call, err := policy.ReadRequest(in.ContentType, in.Query, body)
+		if err == nil && call.Form == "" && len(bytes.TrimSpace(body)) > 0 {
 			_, err = protocol.JCS(body)
 		}
 		if err != nil {
 			bad(http.StatusBadRequest, err.Error())
 			return
 		}
-		policyErr = denyByPolicy(target, params)
+		policyErr = denyByPolicy(target, call.Params)
 	}
 	key, alt := strings.TrimSpace(r.Header.Get("Idempotency-Key")), strings.TrimSpace(r.Header.Get("X-Seigo-Key"))
 	if key != "" && alt != "" && key != alt {
@@ -388,7 +392,7 @@ func (s *Server) shadowRun(ctx context.Context, creator, tenant string, in shado
 func runMatchesIntent(target config.TargetConfig, run store.RunRecord, in shadow.Intent) bool {
 	upstream, cleanPath, query, err := resolveSafeUpstreamURL(target.BaseURL, strings.TrimPrefix(in.Path, "/"), in.Query)
 	return err == nil &&
-		sameAdmittedRequest(target, run, restDescriptor(in.Target, in.Method, cleanPath, query, []byte(in.Body))) &&
+		sameAdmittedRequest(target, run, restDescriptor(in.Target, in.Method, cleanPath, query, in.ContentType, "", []byte(in.Body))) &&
 		sameUpstream(run, upstream, in.ContentType)
 }
 
