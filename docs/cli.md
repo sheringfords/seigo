@@ -7,7 +7,7 @@ seigo doctor [--state <dir>] [--remote --server <url>] [--verify-first-op]
 seigo connect --stdio --server <url> --target <name>
 seigo proxy [--scope <name>] [--state <dir>] [--principal <name>] [--session-id <id> --epoch <n>] -- <mcp-cmd> [args...]
 seigo wrap <claude|codex|cursor|generic> [--scope <name>] -- <mcp-cmd> [args...]
-seigo shadow <create|changes|verify|evidence|replay|promote|status|discard|traffic|disengage|rule|rules|retire-rule|check-receipt> [flags] [<session>]
+seigo shadow <create|changes|verify|evidence|replay|promote|settle|status|discard|traffic|disengage|rule|rules|retire-rule|check-receipt> [flags] [<session>]
 seigo verifier <keygen|serve|enroll|revoke|check-sandbox> [flags]
 seigo tx <begin|step|commit-step|commit|compensate|repair|resolve|status|list> [args...]
 seigo run <action> [--key <key>] [--input k=v ...] [--approve]
@@ -22,3 +22,11 @@ seigo inference serve --engine <vllm|sglang|sglang-low-first> --upstream <url>
 seigo evidence <keygen|sign> [flags]
 seigo policy test [--json] <policy.yaml> <fixtures.json>
 ```
+
+- `seigo doctor` names the targets that every agent token can write to without a
+  capability lease. This is a warning and does not change the exit status.
+- `seigo shadow settle` ends a promotion that cannot finish. See [database
+  changes](shadow-databases.md#when-a-promotion-cannot-finish).
+- `seigo verifier serve --sandbox-profile unshare` needs `--allow-sockets-exposed`
+  below Landlock ABI 9, and `--allow-files-exposed` as well without Landlock. See
+  [remote workers](remote-worker-profile.md).

@@ -225,6 +225,7 @@ func TestDatabaseLinkAllowsOneLogin(t *testing.T) {
 		{"another login", startupPacket(v3, "user\x00postgres\x00database\x00copy\x00\x00"), false},
 		{"another database", startupPacket(v3, "user\x00copy\x00database\x00postgres\x00\x00"), false},
 		{"no login", startupPacket(v3, "database\x00copy\x00\x00"), false},
+		{"two logins, the right one last", startupPacket(v3, "user\x00postgres\x00database\x00copy\x00user\x00copy\x00\x00"), false},
 		{"two logins", startupPacket(v3, "user\x00copy\x00database\x00copy\x00user\x00postgres\x00\x00"), false},
 		{"replication", startupPacket(v3, "user\x00copy\x00database\x00copy\x00replication\x00database\x00\x00"), false},
 		{"something after the end", startupPacket(v3, good+"user\x00postgres\x00\x00"), false},
