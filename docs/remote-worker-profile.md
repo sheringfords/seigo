@@ -69,6 +69,9 @@ connects them to the sandbox's own loopback:
 - `SEIGO_SHADOW_DATABASE` is an address on `127.0.0.1:25432`. It leads to the
   server in `--postgres-dsn-env`, and only with the login and to the database of
   this copy. The verifier does the TLS to that server, if the address asks for it.
+  A client can state the usual session settings when it connects, but not `options`.
+  Requests to cancel a query are refused; set `statement_timeout` instead. After the
+  first 16 connections, 20 more can open per second; others wait.
 - `SEIGO_SHADOW_ADDR` is `127.0.0.1:28080`. The app can listen there, or on another
   loopback port that it writes to `SEIGO_SHADOW_ADDR_FILE`.
 
