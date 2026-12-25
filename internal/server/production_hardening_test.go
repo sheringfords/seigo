@@ -52,6 +52,9 @@ func hardeningCallLease(t *testing.T, ts *httptest.Server, method, path, token, 
 	}
 	defer func() { _ = resp.Body.Close() }()
 	out := map[string]any{}
+	if strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {
+		return resp.StatusCode, out // it does not end
+	}
 	raw, _ := io.ReadAll(resp.Body)
 	st, raw := feedback.Unframe(resp.Header, resp.StatusCode, raw)
 	_ = json.Unmarshal(raw, &out)
