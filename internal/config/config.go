@@ -370,7 +370,7 @@ type ReconcileConfig struct {
 	ContentLength *int64            `yaml:"content_length,omitempty"`
 	Metadata      map[string]string `yaml:"metadata,omitempty"`
 	// Witnesses are independent probes consulted with this one. Conflicting
-	// definitive verdicts escalate to INCONCLUSIVE (CONFLICTING_EVIDENCE);
+	// definitive verdicts end in CONFLICTING_EVIDENCE, which nothing overrides;
 	// CONFIRMED_ABSENT requires every probe to confirm absence. A witness
 	// cannot itself have witnesses.
 	Witnesses []ReconcileConfig `yaml:"witnesses,omitempty"`

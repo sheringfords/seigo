@@ -12,7 +12,7 @@ it exercises real code paths or a model.
 
 ## 1. Model evidence
 
-One TLC run was recorded for v1.0 wave 2A on the development host
+One TLC run was recorded for v1.0 on the development host
 (x86_64 macOS) with TLC2 2.19 (`tla2tools.jar` v1.7.4, SHA-256
 `936a2620…1e050e88`), Temurin JRE 17, run by `scripts/check_tlc.sh`. The same
 script runs in `.github/workflows/tlc.yml` on GitHub.
@@ -613,6 +613,45 @@ same key as the HTTP-MCP route (§2.12).
 | Null device is taken for a terminal | I5 | `cmd/seigo.TestNullDeviceIsNoTerminal` |
 | Unauthenticated body is read in full | AF1 | `server.TestUnauthenticatedBodyIsBarelyRead` |
 | Target timeout without a limit | I6 | `config.TestTargetTimeoutHasALimit` |
+| Resource prefix matches inside a name | I7 | `lease.TestResourcePrefixEndsAtASegment` |
+| Child lease leaves the segment of its parent | I7 | `lease.TestAttenuationStaysInTheSegment` |
+| Caller names the resource of its own lease | I7 | `server.TestLeaseScopeIsWhatTheCallTouches` |
+| Lease_resource template is ignored | I7 | `server.TestLeaseScopeIsWhatTheCallTouches` |
+| Query string names another resource than the body | I7 | `guard.TestDeriveResource` |
+| Separator inside a resource value | I7 | `guard.TestDeriveResource` |
+| Parameters that touch in lease_resource | I7 | `config.TestLeaselessTargetsAndLeaseResource` |
+| Nested witnesses forget who confirmed absence | I4 | `reconcile.TestWitnessesNest` |
+| Outbox row claimed twice | I2 | `store.TestOutboxRowHasOneHolder` |
+| Outbox outcome recorded without the claim | I2 | `store.TestOutboxRowHasOneHolder`, `…OutcomeIsRecordedOnce` |
+| Stopped sweep forgets a delivery | I2 | `notify.TestDeliveryIsRecordedWhenTheSweepStops` |
+| Times compared as text of varying width | I3 | `store.TestFixedTimeSortsLikeTime` |
+| Old times are not rewritten | I3 | `store.TestV12RewritesStoredTimes` |
+| Sweep stops after the first page of open runs | I2 | `server.TestSweepReadsOpenRunsOnlyAndAllOfThem` |
+| Deep health open to everybody | I3 | `server.TestPlainHealthIsCheapAndDeepHealthIsForOperators` |
+| Unknown file in the migrations directory is skipped | SP2 | `reconcile.TestMigrationLayouts` |
+| Down migration is run | SP2 | `reconcile.TestMigrationLayouts` |
+| Down section of a migration is run | SP2 | `reconcile.TestUpSection` |
+| Missing migrations directory means no migrations | SP2 | `reconcile.TestMigrationLayouts` |
+| Clone holds the objects of other sessions | SP5 | `reconcile.TestCloneHoldsOnlyTheBranch` |
+| Password of a clone in plain text | SP5 | `shadow.TestScramVerifierHidesThePassword` |
+| Column dropped and added again passes | SP2 | `shadow.TestReplacedDataIsDestructiveSQLite` |
+| Values lost in a rebuilt table | SP2 | `shadow.TestReplacedDataIsDestructiveSQLite` |
+| Transaction after an index build | SP2 | `shadow.TestPlanChangesSplitsThePhases` |
+| Half-built index counts as built | SP3 | `shadow.TestOnlinePending` |
+| Index of another definition counts as built | SP3 | `shadow.TestOnlinePending` |
+| Made-up ID in a later call | SP4 | `server.TestShadowPlaceholderInALaterCall` |
+| Escaped made-up ID | SP4 | `shadow.TestPlaceholdersNeverReachAnAPI` |
+| Code lands before the database | SP3 | `server.TestShadowSettleAfterTheBranchMoved` |
+| Anybody settles a promotion | SP1 | `server.TestShadowSettleAfterTheBranchMoved` |
+| Settled promotion hides what is missing | SP2 | `server.TestShadowSettleAfterTheBranchMoved` |
+| Promotion settled at another database | SP3 | `server.TestShadowSettleNeedsTheSameDatabase` |
+| Unshare profile starts with the sockets exposed | SP5 | `cmd/seigo.TestUnshareNeedsLandlockOrAFlag` |
+| Relay into PostgreSQL with any login | SP5 | `shadow.TestDatabaseLinkAllowsOneLogin` |
+| Login stated twice to the relay | SP5 | `shadow.TestDatabaseLinkAllowsOneLogin` |
+| Relay goes on without TLS | SP5 | `shadow.TestDatabaseLinkUsesTLS` |
+| Command runs without its relay | SP2 | `shadow.TestProfileWithoutRelay` |
+| Relay that does not start is trusted | SP2 | `shadow.TestProfileWithoutRelay` |
+| Replayed candidate at an address outside | SP5 | `shadow.TestReplayInTheProfile` |
 
 SP1 to SP5 belong to Shadow Production (§2.11): SP1 steward authority, SP2
 nothing is promoted unverified, SP3 a refusal leaves production unchanged, SP4
@@ -899,7 +938,7 @@ Not covered by any test:
 - If the author is revoked or enrolled again, or an address or allow list
   changes, after a promotion has begun to change production, the promotion
   stops and stays `PROMOTING`. It finishes when the configuration is restored;
-  for a changed author there is no way to finish it.
+  for a changed author there is no way to finish it, but a steward can settle it.
 - Databases that are added to the PostgreSQL cluster after a session was created
   are not checked; PostgreSQL lets every login connect to them by default.
 - Shadow copies hold unmasked production data until the session ends. Sessions
@@ -913,8 +952,9 @@ Not covered by any test:
 - Promotion moves the branch only. If the production repository has that branch
   checked out, its working tree is not updated; use a bare repository or deploy
   from the branch.
-- If the server stops between moving the branch and committing the database, and
-  production's schema then changes, the promotion cannot finish by itself.
+- If the branch moves after the database committed, or production's schema changes
+  after a server of an earlier version moved the branch, the promotion cannot finish
+  by itself. A steward can settle it (§2.19).
 
 ### 2.12 Risk classifier, status emitter and computer use (v0.9)
 
@@ -924,7 +964,7 @@ Not covered by any test:
 | **The status emitter only reads and cannot be used to inject.** | `cmd/seigo.TestOSCStream` (real server and event stream), `…OSCReports`, `…TokenAvoidsProxies` (the token goes past a proxy from the environment), `…PlaintextWarning` | Checked against the published text of the protocol (revision 0.4), not in a terminal that implements it. |
 | **Computer use.** Sensitive apps denied, all typing and other clicks held for approval, a call budget, and quarantine. | `server.TestComputerUseExample` | The MCP server is a stub that records calls. No desktop was controlled. |
 
-### 2.12 Kernel completeness (v1.0, wave 1)
+### 2.12 Kernel completeness (v1.0)
 
 Saga repair over HTTP and CLI, parity of the stdio proxy, tenant scope of the
 last operator-global objects, and sandbox profiles for the verifier.
@@ -937,7 +977,7 @@ last operator-global objects, and sandbox profiles for the verifier.
 | **Stdio refuses drift.** A run is pinned to the policy and tool definition in force when it was admitted. Before every dispatch both are compared, and a difference is refused with a signed event. A tools/list is shown to the client only once it is recorded. | `server.TestStdioSnapshotDriftRefused` (policy; redefined tool; control), `…StdioRefusedRetryStaysUncertain`, `…StdioUnreadableToolsListWithheld` | The freshness contract of §2.10 applies. The policy changes between two proxy processes, because one process reads its configuration once. The command line of the downstream server is a part of the snapshot, so changing it refuses parked runs. |
 | **Stdio respects epochs.** With `--session-id` and `--epoch`, a run is bound to the epoch and registered in the session's ledger. A rollback cancels it; one that was claimed but not yet sent is refused, and so is one behind the resource frontier. | `server.TestStdioEpochAbandonmentRefused` (rollback over HTTP between claim and send; ledger update without tracker fork; parked run; stale frontier; control) | The session is fixed when the proxy starts: after a rollback or advance it refuses every call until it is started again. Without the flags no run is bound. The competing step is placed by a wrapper around the store. |
 | **Leases, locks and git scopes stay in their tenant.** The tenant is a part of a lease's signed ID, of the lock key behind `X-Seigo-Resource-Key` and of the gitfence registry. `default` keeps its bare names. Another tenant's are refused, except to `global_operators`. Callers cannot name Seigo's own locks. | `server.TestLeasesStayInsideTenant`, `…ResourceLocksStayInsideTenant`, `…ApprovedRunLocksItsTenant`, `…GitFenceStaysInsideTenant`, `gitfence.TestGitFenceForTenantInMemory`, `tenancy` unit tests | There is no route that reads a lease or releases a lock by force, so revoking a lease and reading a lock's version are what the tests cover. A git lease is released only by the principal that took it, not by an operator, global or not. The stdio proxy and the CLI work in `default`. Upgrade effects: see the changelog. |
-| **Sandbox profiles.** `--sandbox-profile docker\|podman` runs each candidate command in a container of its own: no network, no capabilities, read-only image, 256 processes, 512 MB, the worker's own (non-root) user, only the job's directory and database copy mounted, never pulled. The container is removed by name afterwards, also when the command was killed; if that fails there is no verdict. `unshare` gives new user, PID, mount, network and IPC namespaces. The worker tries the profile before it listens. | `shadow.TestSandboxProfileArgv` (exact commands), `…SandboxProfileRefusals`, `…WorkerRunsCommandsInTheProfile`, `…WorkerEndsTheContainer`, `…SandboxProfileRefusesReplayAndPostgres`, `server.TestShadowVerifierSandboxProfile` (the real binary) | **The `docker` program in these tests is a model** that isolates nothing: they show what is asked for, not that it holds. `shadow.TestSandboxProfileLive` checks the real thing; CI runs it with Docker. Podman was never run. For `unshare` see §2.15 and §2.16. A profile has no network, so replays and PostgreSQL copies are refused (`422`) and need a `--sandbox` of your own. |
+| **Sandbox profiles.** `--sandbox-profile docker\|podman` runs each candidate command in a container of its own: no network, no capabilities, read-only image, 256 processes, 512 MB, the worker's own (non-root) user, only the job's directory and database copy mounted, never pulled. The container is removed by name afterwards, also when the command was killed; if that fails there is no verdict. `unshare` gives new user, PID, mount, network and IPC namespaces. The worker tries the profile before it listens. | `shadow.TestSandboxProfileArgv` (exact commands), `…SandboxProfileRefusals`, `…WorkerRunsCommandsInTheProfile`, `…WorkerEndsTheContainer`, `…SandboxProfileRefusesReplayAndPostgres`, `server.TestShadowVerifierSandboxProfile` (the real binary) | **The `docker` program in these tests is a model** that isolates nothing: they show what is asked for, not that it holds. `shadow.TestSandboxProfileLive` checks the real thing; CI runs it with Docker. Podman was never run. For `unshare` see §2.15 and §2.16. A profile has no network. Replays and PostgreSQL copies go through a relay (§2.19), and are refused (`422`) where there is none. |
 | **Shadow sessions on PostgreSQL 16.** Reading the schema failed there (`operator is not unique: text \|\| "char"`), so no session could be verified. | `server.TestShadowProductionPostgres`, `…ShadowGuardsPostgres`, `…ShadowPostgresPrivileges`, `shadow.TestPostgresDigests`, on 14.18 and 16.4 | Found by running the tests for CI. Other major versions were not tried. |
 
 This work found that `POST /v1/tx/{id}/compensate` ran shell inverses without
@@ -946,7 +986,7 @@ This work found that `POST /v1/tx/{id}/compensate` ran shell inverses without
 A stdio call that needs approval is held in `AWAITING_APPROVAL`. The stdio
 proxy has no way to approve it, and an approval on a server does not send it.
 
-### 2.13 Hardening after the math and physics review (v1.0, wave 2A)
+### 2.13 Hardening after the math and physics review (v1.0)
 
 A review of the formal claims found the defects below. Each row is one, with
 the test that fails without the fix. All tests run the production code.
@@ -968,7 +1008,7 @@ Other proposals of the review are **not** implemented: refusing a stale parent
 across a provenance-closed region, causal order for pivots, and detection of
 forked histories between servers.
 
-### 2.14 Adapters (v1.0, wave 2B)
+### 2.14 Adapters (v1.0)
 
 The adapters run outside the kernel. "Real" means the real adapter over HTTP
 against the real server and store. The target is always a stub that counts the
@@ -987,14 +1027,14 @@ and AD3 that a caller cannot widen what it was given.
 | **Wait classes become priorities**; a caller's own is removed. | `inference.TestWaitClassBecomesPriority` | real adapter, **stub** engine; field names, bounds and directions taken from the engines' documentation | No engine was run and nothing was measured. |
 | **A draft never has an effect**, even if an operator lists one by mistake, and a cached answer is not served after quarantine. | `inference.TestDraftsLive`, `…NothingIsOnByDefault` | real | The draft budget is kept in memory, per session. |
 
-### 2.15 Closing the loop (v1.0, wave 3)
+### 2.15 Closing the loop (v1.0)
 
 | Property | Tests | Evidence class | Gaps |
 |---|---|---|---|
 | **Compensation over HTTP runs no shell command without `--allow-shell-actions`.** The refusal comes before the saga changes and names what would have run. The executor refuses on its own as well. | `server.TestTxCompensateNeedsShellActions`, `…TxCompensateRunsWithShellActions` (real shell inverses) | real | Every inverse is a configured action and therefore a shell command. **There is no HTTP inverse**, so none can be shown to work without the flag; what works without it is a saga with nothing to undo. |
 | **The default allowance keeps at least 65 bits of a 128-bit secret.** Scenarios of 10 to 30 child scopes, refused and expired ones included, and an attacker that reads a secret bit by bit, against 64, 128, 256 and 1024 bits. The table and the choice of 64 are in RFC-004 §2.1. | `ifc.TestDefaultBudgetScenarios`, `cmd/seigo.TestServeAPPABudget` (the real binary: flag over file over default) | real ledger; the workloads are **made up** | No recorded workload of real agents was used. A secret of fewer than 64 bits can leave. Two of the four workloads stop at the default, after 22 and 11 of 30 children. The allowance never comes back, so an agent that lives long needs grants. Each principal has its own. |
 | **An expired child scope taints its parent**, whether its exit comes too late or never. Every outcome puts the scope's labels on the parent before the scope stops restricting the principal; if that cannot be stored, the request is refused. | `ifc.TestExpiredScopeTaintsTheParent` (late exit, late observation, next egress, next fork, a write to the index in between), `…ExpiredScopeUnderAGrant`, `…ScopeStaysUntilTheParentIsTainted` (a failing write), `server.TestAPPAExpiryTaintsTheParentLive` (HTTP, SQLite) | real | The labels arrive with the principal's next request, not at the moment of expiry. Scopes that an older version had already closed as expired are not repaired. Two requests at once were not tested. |
-| **A verifier's network namespace is checked from inside** before every command, and the command starts only if nothing but loopback is up. | `shadow.TestUnshareLoopbackArgv`, `…InitSandboxFailsClosed`; `…SandboxProfileLive` for the real thing | the first two are unit tests of the arguments and the decision | The live test ran on Linux 6.8 and runs in CI. For files, see §2.16. A Unix socket that the worker's user can open is a way out. On macOS the profile refuses to start. Replays are refused in every profile. |
+| **A verifier's network namespace is checked from inside** before every command, and the command starts only if nothing but loopback is up. | `shadow.TestUnshareLoopbackArgv`, `…InitSandboxFailsClosed`; `…SandboxProfileLive` for the real thing | the first two are unit tests of the arguments and the decision | The live test ran on Linux 6.8 and runs in CI. For files, see §2.16. A Unix socket that the worker's user can open is a way out. On macOS the profile refuses to start. For replays, see §2.19. |
 | **Two copies of a verifier are told apart** once both have answered, whoever is first. The incarnation is then refused, gets no more database copies, and what it verified is not promoted. Lost and reordered answers and restarts are not taken for a copy. | `shadow.TestChainSeesCopiesAndNothingElse` (40 random histories), `…ChainRefusesOtherHistories`, `…ChainIsStoredBeforeSigning`, `server.TestShadowClonedVerifierIsDetected` (two real processes from one copied directory) | real, SQLite | A copy that answers alone is not noticed, and what it verified can be promoted before the original answers. The clone is a copied directory, not a VM. More than 64 lost answers in a row need a new enrollment. The chain is not modelled in TLA+. |
 | **The first operation is checked end to end**: refusal, gate, approval, one effect, recorded answer, evidence under the server's key. | `cmd/seigo.TestDoctorFirstOp` (real binary, server and bridge; also against a running server, with a wrong key, a held call and an unknown target), `…DoctorFirstOpReportsABrokenServer` | real; the target is a stub | It shows that this machine and this build work, not that a harness uses them. |
 | **Recipes are well formed, hold no token and replace no file.** | `cmd/seigo.TestRecipes`, `…RexRecipeRuns` (the script, with stand-ins for `rex` and `seigo`) | **model** | No recipe was run in T3 Code, Rex, Executor, Claude Code or Codex. The Executor app was written from its documentation and not compiled. |
@@ -1014,7 +1054,7 @@ and AD3 that a caller cannot widen what it was given.
 | **A code-mode token is found without a scan**, and stops working when its execution is registered again or dropped. | `codemode.TestTokenLookup` | real map; no timing was measured | |
 | **An event signature fits nothing else, and both bundle verifiers refuse the same bundles.** | `proof.TestEventDigestHasADomain`, `…BothVerifiersRefuseTheSameBundles`, `…VerifyAcrossAKeyChange`, `cmd/seigo.TestVerifyWithATrustedKey`; `receipt_events` vectors in Go, Python and Node | real; the vectors were made by a separate Python program | Events of schema `"1"` are still accepted, so whoever held the key before can still make one. |
 | **A new signing key ends old leases, approval tokens and witnesses.** The incarnation fence that claimed this was never set and is gone. | `server.TestStage2_T05_LeaseRefusedAfterKeyChange`, `…ApprovalToken_OneShotBoundToRunApproverAndIncarnation`, `cmd/seigo.TestKeyChange` | real | There is no overlap of two keys, and no list of revoked keys: whoever trusts the old public key goes on trusting it. |
-| **The `unshare` profile hides the verifier's key**, or does not start. | `cmd/seigo.TestUnshareNeedsLandlockOrAFlag`, `shadow.TestInitSandboxFailsClosed`, `…UnshareLoopbackArgv`, `…IsolationSaysWhatTheKernelDoes`; `…SandboxProfileLive` for the real thing | the first four are unit tests of arguments and decisions; the live test is real: it ran on Linux 6.8 (Ubuntu 24.04 in a virtual machine, Landlock ABI 4) with both networks, and CI runs it. By hand on that kernel: the key can be read without the list of files and not with it, and with Landlock off at boot `verifier serve` starts only with the flag | See [the profile's limits](../remote-worker-profile.md): `chmod`, `truncate` before kernel 6.2, and **Unix sockets below Landlock ABI 9**, through which another program of the same user could read the key. The profile then calls itself partly confined; the live test connects to a socket and compares. ABI 9 itself was not run. Mutants cannot remove the Landlock calls, because the suite runs on any system. |
+| **The `unshare` profile hides the verifier's key**, or does not start. | `cmd/seigo.TestUnshareNeedsLandlockOrAFlag`, `shadow.TestInitSandboxFailsClosed`, `…UnshareLoopbackArgv`, `…IsolationSaysWhatTheKernelDoes`; `…SandboxProfileLive` for the real thing | the first four are unit tests of arguments and decisions; the live test is real: it ran on Linux 6.8 (Ubuntu 24.04 in a virtual machine, Landlock ABI 4) with both networks, and CI runs it. By hand on that kernel: the key can be read without the list of files and not with it, and with Landlock off at boot `verifier serve` starts only with the flag. Below ABI 9 it now needs `--allow-sockets-exposed` too | See [the profile's limits](../remote-worker-profile.md): `chmod`, `truncate` before kernel 6.2, and **Unix sockets below Landlock ABI 9**, through which another program of the same user could read the key. The profile then calls itself partly confined; the live test connects to a socket and compares. ABI 9 itself was not run. Mutants cannot remove the Landlock calls, because the suite runs on any system. |
 | **The Quickstart works as written.** The test takes the commands out of the README and runs them. | `cmd/seigo.TestREADMEQuickstart`, `…StarterConfig`, `…InitWarnsAboutAMissingTarget`, `…ServiceTemplates` | real program; the target is `seigo example-target` | The time was not measured with a person. The launchd script and the systemd text are checked, but neither was loaded into launchd or systemd. |
 | **A backup can be restored, and the signing key changed.** | `cmd/seigo.TestBackupAndRestore`, `…KeyChange`, `store.TestPostgresBackupAndRestore` | real program, `pg_dump` and `pg_restore` | Small databases. A restore forgets every effect after the backup, and no test can show that an operator reconciles them. |
 
@@ -1048,6 +1088,27 @@ that the agent is told what to do and nothing that belongs to the operator.
 | **Policy sees forms and query strings**, refuses a parameter with two values, and decides nothing on a list or an object. | `policy.TestRepeatedParameterIsIndeterminate`, `…RulesDoNotDecideOnAListOrObject`, `server.TestRESTFormBodyIsJudgedKeyedAndForwarded`, `…RESTQueryParametersReachPolicy`, `…ApprovalRereadsTheStoredQuery` | real, over HTTP | Multipart bodies are not read. `==` does not trim: `" eur"` is not `eur`, though a target may read it so. |
 | **A status that leaves the outcome open is not a failure**, and a caller that hangs up does not cancel the write. | `server.TestStatusThatLeavesTheOutcomeOpenIsUncertain`, `…CallerDisconnectDoesNotCancelTheWrite`, `…DetachedWriteIsBoundedByTheTargetTimeout` | real | None known. |
 | **A probe says "absent" only from evidence that can show it.** | `reconcile.TestStripeProbeReadsEveryPageOfTheRightAccount`, `…GitHubMarkerMustBeExact`, `server.TestStripeStampMakesAbsenceProvable`, `…StripeStampCannotBeErasedOrForged`, `reconcile.TestPostgresProbeWaitsForOpenTransactions`, `…PostgresProbePreparedTransaction`, `…PostgresProbeOnAStandbyNeverSaysAbsent` | PostgreSQL is real (14.18, a primary and a streaming standby); Stripe and GitHub are **stubs** | The PostgreSQL tests are skipped without a server, so no mutant covers them. Each of the three guards was removed by hand, and a test failed. |
+
+### 2.19 Lease scope, database changes and the verifier's relay
+
+Database tests ran on PostgreSQL 14.18 (a throwaway cluster on macOS) and SQLite.
+
+| Property | Tests | Evidence class | Gaps |
+|---|---|---|---|
+| **A lease is judged by what the call touches**, never by a name that the caller sends, and a prefix ends at a boundary. | `server.TestLeaseScopeIsWhatTheCallTouches`, `guard.TestDeriveResource`, `lease.TestResourcePrefixEndsAtASegment`, `…AttenuationStaysInTheSegment`, `config.TestLeaselessTargetsAndLeaseResource` | real server, over REST and MCP | Seigo compares names. That the target reads the parameter in the same way is up to the operator's template. |
+| **Witnesses combine in any order and nesting** without losing a conflict. | `reconcile.TestWitnessesNest` (every combination of three verdicts, flat and nested) | unit | None known. |
+| **One sweeper sends a webhook row at a time**, and its outcome is recorded once. | `store.TestOutboxRowHasOneHolder`, `…OutcomeIsRecordedOnce`, `notify.TestOverlappingDrainsSendEachRowOnce`, `…DeliveryIsRecordedWhenTheSweepStops`, `server.TestLegacyOutboxMovesOnce` | real, SQLite and PostgreSQL, sweepers in one process | Delivery is at least once: a process killed between the send and the record sends again. No process was killed. |
+| **Times that SQL compares have one width.** | `store.TestFixedTimeSortsLikeTime`, `…ExpiryIsExactWithinOneSecond`, `…V12RewritesStoredTimes` | real, both databases | The start of a rate-limit window is still compared in the older form, which can be off within one second. A server of an earlier version on the same store writes the old form. |
+| **A sweep reads open runs only.** | `store.TestListOpenRunsPages`, `server.TestSweepReadsOpenRunsOnlyAndAllOfThem`; the query plan is checked in `store` | real | Sagas, epochs and other records in the key-value table are still listed whole. No time was measured on a large store. |
+| **The plain health check costs one small query**, and the deep one is for operators. | `server.TestPlainHealthIsCheapAndDeepHealthIsForOperators` | real | |
+| **Every migration of the merged code runs, or none.** | `reconcile.TestMigrationLayouts`, `…UpSection` | real Git; the files are written by the test in the form of each tool | No migration tool was run. |
+| **A dropped or replaced column, a rebuilt table, a detached partition and rows that a trigger removes are destructive**, in the shadow and again in production. | `shadow.TestReplacedDataIsDestructiveSQLite`, `…Postgres`, `shadow.TestDiffStatesFindsDestruction`, `server.TestShadowReplacedColumnIsRefusedSQLite`, `…PhasesPostgres` | real, both databases | An `UPDATE` that overwrites values is not found. In production, PostgreSQL's own row statistics are used, so a row that is deleted while another is added cancels out unless the statement says `DELETE` or a table shrinks. |
+| **Locks are short.** Between `BEGIN` and `COMMIT` nothing is written to Git or to Seigo's store, no table is counted in PostgreSQL, and a lock is waited for at most 2 seconds. | `server.TestShadowPhasesPostgres` (another connection holds a lock; the promotion ends with `database_busy` and works afterwards without another verification) | real | An invariant or a statement that is slow holds the locks as long as it runs, up to 120 seconds. SQLite counts rows while it holds the write lock. |
+| **`CREATE INDEX CONCURRENTLY` runs after the commit** and can be repeated. | `server.TestShadowPhasesPostgres`, `shadow.TestPlanChangesSplitsThePhases`, `…OnlinePending` | real; **the crash is simulated** and the invalid index comes from a build that failed | No server was killed during a build. The time limit of 15 minutes was not reached. |
+| **A promotion that cannot finish can be ended**, with a signed receipt of what landed, also after the branch moved or the schema drifted. | `server.TestShadowSettleAfterTheBranchMoved`, `…AfterTheSchemaDrifted`, `…OpensAnUnstartedPromotion`, `…OfAFinishedPromotionIsComplete`, `…NeedsTheSameDatabase`, `server.TestShadowOldOrderStillResumes` | real, simulated crashes | It cannot be settled while the configured address of the database or the repository is another one. |
+| **A made-up ID of a rehearsal reaches no real API** from a session. | `shadow.TestPlaceholdersNeverReachAnAPI`, `server.TestShadowPlaceholderInALaterCall` | real | A number, or a fixed ID of fewer than 6 characters, is not recognized. Calls outside of a shadow session are not checked. |
+| **A session's copy is limited**: its clone holds one branch, and its database login 16 connections and no plain password in the log. | `reconcile.TestCloneHoldsOnlyTheBranch`, `shadow.TestCloneRoleIsLimited`, `…ScramVerifierHidesThePassword` | real | The timeouts are defaults that the login can change. |
+| **A replay and one PostgreSQL copy work in a sandbox without a network.** The relay to PostgreSQL takes the login and the database of the copy only, and uses TLS where the worker's address asks for it. The worker never connects to a path that a candidate can write. | `shadow.TestReplayInTheProfile`, `…ShadowSandboxPostgres`, `…DatabaseLinkAllowsOneLogin`, `…DatabaseLinkUsesTLS`, `…LinkedArgv`, `…ProfileWithoutRelay`, `cmd/seigo.TestUnshareNeedsLandlockOrAFlag` | the helper, the relays and PostgreSQL are real; **the `docker` program is a model that isolates nothing**, and all of it ran on macOS | **It has not run in a real container or namespace yet.** `shadow.TestSandboxProfileLive` does that with Docker and with `unshare` in CI. Podman was never run. The TLS server is a stub. |
 
 ## 3. Integration evidence
 

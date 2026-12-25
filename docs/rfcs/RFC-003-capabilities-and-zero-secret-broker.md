@@ -104,7 +104,7 @@ the following fields:
 
 The agent sees `401` or `403` from Seigo when gates fail, and the scrubbed
 upstream response when they pass. It never sees a credential. In
-`/v1/health`, operators see only the names of configured refs and whether each
+`/v1/health?deep=1`, operators see only the names of configured refs and whether each
 one resolved, never a value.
 
 ## 4. Attenuated capabilities
@@ -131,9 +131,30 @@ one resolved, never a value.
 
 `version`, `ancestors`, `bound_workload`, `caveats`, and `allow_fine_grained_ifc` are included in the Ed25519 signed digest only when non-empty/non-zero. Leases issued by v0.5 still verify byte-for-byte. Workload prefix matching is strictly segment-aware (`fork-7` matches `fork-7` and `fork-7/...`, never `fork-70`). `allow_fine_grained_ifc` is a top-level field that attenuation may only clear, never enable.
 
+**What `resource_prefix` is compared with.** Seigo names the resource from the
+call itself. By default the name is the path of a REST call, the tool of an MCP
+call, or the action. With `lease_resource` in `guards:`, the name comes from the
+parameters:
+
+```yaml
+targets:
+  payments:
+    guards: { require_lease: true, lease_resource: "customer:{customer}/" }
+```
+
+A call with `"customer": 42` then touches `customer:42/`. A call that does not
+state the parameter, states it twice or with another spelling, or gives it a value
+with a separator is refused. **`X-Seigo-Resource-Key` never counts here**: the
+caller chooses it, so it can name a lock and not what the call touches.
+
+A prefix ends at a boundary. `acct/12` holds `acct/12` and `acct/12/refunds`,
+never `acct/123`. A prefix whose last character is not a letter or a digit
+(`acct/`, `customer:42/`, `transfer_`) sets its own boundary.
+
 ### 4.2 Attenuation rules (child versus parent)
 
-All v0.5 rules continue to apply: actions ⊆, `resource_prefix` narrower,
+All v0.5 rules continue to apply: actions ⊆, `resource_prefix` equal or beneath the
+parent's at a boundary (§4.1),
 `max_amount` ≤, `max_calls` ≤ remaining, `expires_at` ≤, depth ≤ 16, no
 cycles. In addition:
 
@@ -153,7 +174,7 @@ Biscuit's Datalog is deliberately not adopted.
 | `method` | Request method equals the value (case-insensitive) |
 | `transport` | Request transport ∈ {`http`, `mcp`, `cli`} equals the value |
 | `workload_prefix` | Caller workload identity has the prefix |
-| `resource_prefix` | Resource key has the prefix (an additional narrowing beyond the field) |
+| `resource_prefix` | The resource of the call (§4.1) is the prefix or beneath it (an additional narrowing beyond the field) |
 | `not_before` | `now ≥ value` (RFC 3339) |
 | `max_amount` | Amount ≤ value. A call that states no amount, or that also names it in the query string, is refused |
 

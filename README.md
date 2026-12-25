@@ -121,7 +121,7 @@ An agent works on copies of your code, your database and your APIs. Production c
 
 - **Work.** The agent commits code and migrations, and calls APIs that answer with simulated replies. Nothing reaches a real target.
 - **Verify.** Seigo merges the work with the current `main`, runs the migrations on a fresh copy, runs your tests and SQL invariants, and replays recorded traffic. If all of it passes, Seigo signs a witness.
-- **Promote.** Seigo checks the witness and the live state again, moves the branch, runs the migration, and sends each recorded API call once.
+- **Promote.** Seigo checks the witness and the live state again, runs the migration in one transaction, moves the branch, and sends each recorded API call once.
 
 A session for a billing app ([full example](examples/shadow-prod/seigo.yaml)):
 
@@ -159,6 +159,7 @@ seigo shadow check-receipt --public-key .seigo/signing.pub receipt.json
 
 More that you can do with it:
 
+- **Change a large table.** `CREATE INDEX CONCURRENTLY` runs after the commit, a lock that does not come within 2 seconds ends the attempt, and a dropped column does not pass because one of the same name comes back. See [database changes](docs/shadow-databases.md).
 - **Push with plain Git.** With `git_remote: true`, agents on any machine clone from Seigo and push back to it. A push starts a session and never moves a production branch. See [the Git remote](docs/git-remote.md).
 - **Keep what a steward learned.** `seigo shadow disengage` records why a session was stopped, and `seigo shadow rule` turns that into a check for every later session.
 - **Verify on another machine.** `seigo verifier serve` runs untrusted code in Docker, Podman or a Linux namespace, on a host without Seigo keys or production credentials. See [remote verifiers](docs/remote-worker-profile.md).
@@ -193,7 +194,7 @@ The state machine, the multi-agent rules and the data-flow budget are model-chec
 | [spec/APPALedger.tla](spec/APPALedger.tla) | Cumulative APPA bit-budget conservation and monotonicity | 166,366 distinct states, 0 violations |
 | Deterministic simulation (`make sim`) | 5,000-schedule crash & swarm fault-injection (seed `20260301`) | 0 invariant violations |
 | Cross-language vectors (`protocol/vectors/`) | Go, Python (`sdk/python/`), and TypeScript (`sdk/ts/`) conformance | All suites verified in CI |
-| Mutation suite (`internal/conformance/`) | Overlay fault-injection mutants across kernel, IFC, shadow, and adapters | 435/435 killed |
+| Mutation suite (`internal/conformance/`) | Overlay fault-injection mutants across kernel, IFC, shadow, and adapters | 474/474 killed |
 
 Reproduce locally:
 
@@ -220,9 +221,9 @@ Read these before you rely on Seigo. [The security model](docs/security-model.md
 
 - **Control plane as trust anchor:** `seigo serve`, its store, and its Ed25519 key are the trust boundary. If an agent holds raw target credentials or shell access to the Seigo host, it can bypass Seigo.
 - **Fail-closed tenancy:** Map principals to tenants with `principal_tenants:` in `seigo.yaml`. Once `principal_tenants:` names any principal, every caller (including `global_operators:`) must appear in it or receive `403`.
-- **Landlock and Unix sockets on `unshare`:** On Linux kernels with Landlock, `unshare` blocks candidate access to `worker.key` and `.chain`. Kernels below Landlock ABI 9 do not restrict Unix domain sockets (`check-sandbox` reports `partly confined`). Without Landlock, `seigo verifier serve --sandbox-profile unshare` refuses to start unless `--allow-files-exposed` is passed.
+- **Landlock and Unix sockets on `unshare`:** On Linux kernels with Landlock, `unshare` blocks candidate access to `worker.key` and `.chain`. Kernels below Landlock ABI 9 do not restrict Unix domain sockets, so `seigo verifier serve --sandbox-profile unshare` refuses to start there unless `--allow-sockets-exposed` is passed. Without Landlock it also needs `--allow-files-exposed`.
 - **Local shadow verify and shell actions are off by default:** Both run as the server OS user and provide no credential isolation. They return `403` unless explicitly enabled (`--allow-local-shadow-verify`, `--allow-shell-actions`).
-- **Shadow promotion across Code, DB, and API is not one atomic transaction:** Refusals before the first production change leave production untouched. After that, promotion is forward-only and resumable; partial API failures produce `complete: false` receipts that `check-receipt` rejects unless `--allow-partial` is passed.
+- **Shadow promotion across Code, DB, and API is not one atomic transaction:** Refusals before the first production change leave production untouched. After that, promotion is forward-only and resumable; partial API failures produce `complete: false` receipts that `check-receipt` rejects unless `--allow-partial` is passed. A steward can end a promotion that cannot finish with `seigo shadow settle`.
 - **Shadow DB clones hold real data:** Nothing is masked; traffic replay scrubs fields by name (`sensitive_fields` plus common auth/token/password names).
 - **IFC covers the proxy boundary only:** Labels follow data through Seigo (requests, responses, memory, child scopes). Model-internal state and ungoverned egress paths are outside what Seigo can observe. Default APPA lifetime allowance is 64 bits per principal (`--appa-default-budget-bits`).
 - **Offline Merkle roots are unanchored:** They detect tampering and gaps; detecting a truncated tail requires pinning a head out of band (`seigo verify --merkle-head`).
@@ -234,6 +235,7 @@ Read these before you rely on Seigo. [The security model](docs/security-model.md
 | :--- | :--- |
 | [CLI reference](docs/cli.md) | Every command and its main flags |
 | [Operations](docs/operations.md) | Backup, restore, key rotation |
+| [Database changes](docs/shadow-databases.md) | Migrations, index builds and stuck promotions in a shadow session |
 | [Security model](docs/security-model.md) | Trust boundaries, and which checks need the store |
 | [Provider contracts](docs/provider-contracts.md) | What Seigo expects of a target |
 | [RFCs](docs/rfcs/) | The protocol, RFC-001 to RFC-011 |
