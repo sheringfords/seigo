@@ -686,7 +686,7 @@ func TestShadowChangeAfterVerifyVoidsTheWitness(t *testing.T) {
 
 // The server "dies" at each stage; a new server on the same store resumes.
 func TestShadowPromotionResumesAfterCrash(t *testing.T) {
-	for _, stage := range []string{"after-code", "after-database", "after-api-1"} {
+	for _, stage := range []string{"after-transaction", "after-database", "after-code", "after-api-1"} {
 		t.Run(stage, func(t *testing.T) {
 			w := newShadowWorld(t)
 			id := w.ready()

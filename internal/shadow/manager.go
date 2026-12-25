@@ -66,6 +66,8 @@ type Options struct {
 	// whatever became of it, and whether that run is this very call at the
 	// target's current address.
 	Started func(ctx context.Context, creator, tenant string, in Intent) (keyUsed, same bool, err error)
+	// Outcome reads from the kernel what became of an intent. It sends nothing.
+	Outcome func(ctx context.Context, creator, tenant string, in Intent) (CallResult, error)
 	// Enrollment returns the current device enrollment of a principal, "" when
 	// it has none, and an error when it was revoked.
 	Enrollment func(principal string) (string, error)
@@ -622,9 +624,9 @@ func (m *Manager) SetChanges(ctx context.Context, c Caller, id string, changes [
 			if strings.TrimSpace(ch.Name) == "" {
 				return fmt.Errorf("%w: every change needs a name", ErrInvalid)
 			}
-			if _, err := splitSQL(app.Database.Driver, ch.SQL); err != nil {
-				return fmt.Errorf("%w: %s: %w", ErrInvalid, ch.Name, err)
-			}
+		}
+		if _, err := planChanges(app.Database.Driver, changes); err != nil {
+			return fmt.Errorf("%w: %w", ErrInvalid, err)
 		}
 		d, err := changesDigest(changes)
 		if err != nil {
