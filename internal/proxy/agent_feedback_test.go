@@ -361,3 +361,13 @@ func TestStdioFaultsAreFramed(t *testing.T) {
 		t.Fatalf("%+v", a)
 	}
 }
+
+// TestStdioStripeStampIsReserved: see reconcile.CheckReservedMetadata.
+func TestStdioStripeStampIsReserved(t *testing.T) {
+	w := newStdioWorld(t)
+	target := config.TargetConfig{Reconcile: &config.ReconcileConfig{Driver: "stripe", Resource: "refunds"}}
+	a := w.session(target, pay(`{"metadata":{"seigo_key":""}}`), pay(`{"metadata":{"order":"7"}}`))
+	if !a[0].says("fix_call", "invalid_request") || a[1].Result.IsError || len(w.sent) != 1 {
+		t.Fatalf("sent %v: %s", w.sent, a[0].raw)
+	}
+}

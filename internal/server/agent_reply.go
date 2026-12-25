@@ -31,7 +31,7 @@ type agentReply struct {
 
 // maxUnreadRequest bounds the request that is read only to find its id, for an
 // answer given before authentication.
-const maxUnreadRequest = 1 << 20
+const maxUnreadRequest = 64 << 10
 
 func newAgentReply(w http.ResponseWriter, r *http.Request) http.ResponseWriter {
 	mcp := strings.HasPrefix(r.URL.Path, "/mcp/")
@@ -93,6 +93,10 @@ func (a *agentReply) answer(status int, contentType string, body map[string]any,
 	e := feedback.Read(status, h.Get("X-Seigo-State"), body)
 	if e.RunID == "" {
 		e.RunID = h.Get("X-Seigo-Run-Id")
+	}
+	e = e.OnServer()
+	if e.Directive != feedback.RetrySame {
+		h.Del("Retry-After") // it would say the opposite
 	}
 	if n, err := strconv.ParseInt(h.Get("Retry-After"), 10, 32); err == nil && n > 0 {
 		e.RetryAfterMS = n * 1000

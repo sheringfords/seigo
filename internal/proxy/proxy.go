@@ -807,6 +807,11 @@ func (p *Proxy) handleMutatingToolCall(
 	if argErr != nil {
 		return toolErrorResponse(reqID, map[string]any{"error": feedback.CodeInvalidRequest, "detail": argErr.Error()})
 	}
+	if p.cfg != nil {
+		if err := reconcile.CheckReservedMetadata(p.cfg.Targets[p.scope].Reconcile, argParams); err != nil {
+			return toolErrorResponse(reqID, map[string]any{"error": feedback.CodeInvalidRequest, "detail": err.Error()})
+		}
+	}
 
 	if !resolved.Existing {
 		if refusal := p.gateNewCall(ctx, reqID, keyInput); refusal != nil {

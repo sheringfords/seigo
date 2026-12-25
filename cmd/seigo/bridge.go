@@ -12,6 +12,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/feedback"
 	"github.com/sheringfords/seigo/internal/protocol"
 )
@@ -21,7 +22,7 @@ const (
 	maxBridgeAnswer = 32 << 20
 	// defaultBridgeTimeout is longer than any sensible target timeout: Seigo's
 	// own answer about a slow target should come first.
-	defaultBridgeTimeout = 10 * time.Minute
+	defaultBridgeTimeout = config.MaxTargetTimeout + time.Minute
 )
 
 // bridge carries the messages of one stdio MCP client to /mcp/<target>. Every
@@ -163,7 +164,7 @@ func (b *bridge) handle(line []byte) {
 
 // own answers the requests in Seigo's name.
 func (b *bridge) own(asked []bridgeRequest, status int, state string, body map[string]any) {
-	e := feedback.Read(status, state, body)
+	e := feedback.Read(status, state, body).OnServer()
 	for _, r := range asked {
 		b.message(e.Respond(r.id, r.tool, ""))
 	}

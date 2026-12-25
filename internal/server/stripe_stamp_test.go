@@ -116,3 +116,43 @@ func TestStripeStampMakesAbsenceProvable(t *testing.T) {
 		}
 	}
 }
+
+// TestStripeStampCannotBeErasedOrForged: no write to a target with the Stripe
+// probe can touch the fields by which the probe recognises a run. Otherwise an
+// update of the refund would make it look absent, and it would be sent again.
+func TestStripeStampCannotBeErasedOrForged(t *testing.T) {
+	stripe := &fakeStripe{}
+	up := httptest.NewServer(stripe)
+	defer up.Close()
+	target := func(stamp bool, key string) config.TargetConfig {
+		return config.TargetConfig{BaseURL: up.URL, Reconcile: &config.ReconcileConfig{Driver: "stripe", BaseURL: up.URL, Resource: "refunds", StampMetadata: stamp, MetadataKey: key}}
+	}
+	ts, _ := newEffectServer(t, map[string]config.TargetConfig{"on": target(true, ""), "off": target(false, ""), "named": target(true, "op_key"), "other": {BaseURL: up.URL}}, nil)
+	for _, c := range []struct{ target, path, contentType, body string }{
+		{"on", "/v1/refunds/re_1", formType, "metadata[seigo_key]="},
+		{"on", "/v1/refunds/re_1", formType, "metadata[seigo_key]=sk1_other"},
+		{"on", "/v1/refunds/re_1", formType, "metadata[seigo_run_id]=run_other"},
+		{"on", "/v1/refunds/re_1", formType, "metadata="}, // erases every field
+		{"on", "/v1/refunds/re_1", formType, "metadata[seigo_key][x]=1"},
+		{"on", "/v1/refunds/re_1?metadata[seigo_key]=", formType, "reason=x"},
+		{"on", "/v1/refunds/re_1", "application/json", `{"metadata":{"seigo_key":null}}`},
+		{"on", "/v1/refunds/re_1", "application/json", `{"metadata":null}`},
+		{"on", "/v1/charges", formType, "refund_data[metadata][seigo_key]=x"},
+		{"on", "/v1/charges", "application/json", `{"items":[{"metadata":{"seigo_run_id":"x"}}]}`},
+		{"off", "/v1/refunds/re_1", formType, "metadata[seigo_key]=x"},
+		{"named", "/v1/refunds/re_1", formType, "metadata[op_key]="},
+	} {
+		if code, _, out := send(t, ts.URL+"/proxy/"+c.target+c.path, c.contentType, c.body); code != http.StatusBadRequest || len(stripe.bodies) != 0 {
+			t.Errorf("%s %s %s: %d %v", c.target, c.path, c.body, code, out)
+		}
+		rpc, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": map[string]any{"name": "update", "arguments": map[string]any{"metadata": map[string]any{"seigo_run_id": "x"}}}})
+		if code, _, out := send(t, ts.URL+"/mcp/"+c.target, "application/json", string(rpc)); code != http.StatusBadRequest || len(stripe.bodies) != 0 {
+			t.Errorf("over MCP: %d %v", code, out)
+		}
+	}
+	for i, c := range [][2]string{{"on", "metadata[order]=7"}, {"named", "metadata[seigo_key]=mine"}, {"other", "metadata[seigo_key]=mine"}} {
+		if code, _, out := send(t, ts.URL+"/proxy/"+c[0]+"/v1/refunds/re_1", formType, c[1]); code != http.StatusOK || len(stripe.bodies) != i+1 {
+			t.Errorf("%v: %d %v", c, code, out)
+		}
+	}
+}

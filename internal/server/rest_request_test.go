@@ -248,7 +248,7 @@ func TestStatusThatLeavesTheOutcomeOpenIsUncertain(t *testing.T) {
 					}
 					continue
 				}
-				if code != http.StatusBadGateway || out["upstream_status"] != float64(status) || h.Get("Retry-After") != "7" {
+				if code != http.StatusBadGateway || out["upstream_status"] != float64(status) || h.Get("Retry-After") != "" { // it would invite the repeat that the answer forbids
 					t.Errorf("%s: %d %v Retry-After=%q", target, code, out, h.Get("Retry-After"))
 				}
 				// Only a target that deduplicates gets the same call again.
