@@ -38,7 +38,7 @@ const (
 	gitWait           = time.Minute
 	maxPktPayload     = 65516
 	receivePackCaps   = "report-status side-band-64k ofs-delta quiet"
-	uploadPackCaps    = "multi_ack multi_ack_detailed no-done thin-pack side-band side-band-64k ofs-delta shallow deepen-since deepen-not deepen-relative no-progress"
+	uploadPackCaps    = "multi_ack multi_ack_detailed no-done thin-pack side-band side-band-64k ofs-delta shallow deepen-since deepen-relative no-progress"
 	gitAgentCap       = " agent=seigo"
 	gitObjectFormatID = " object-format="
 )
@@ -187,6 +187,20 @@ func (s *Server) handleGit(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), shadow.PushTimeout)
 	defer cancel()
+	fetch, err := readFetch(bytes.NewReader(request), remote.Format)
+	if err != nil {
+		fail(http.StatusBadRequest, gitMessage(err))
+		return
+	}
+	visible, err := reconcile.ReachableCommits(ctx, remote.Repository, remote.Head, fetch.ids())
+	if err != nil {
+		fail(http.StatusInternalServerError, "the repository cannot be read")
+		return
+	}
+	if request, err = fetch.only(visible); err != nil {
+		fail(http.StatusForbidden, gitMessage(err))
+		return
+	}
 	if err := reconcile.UploadPack(ctx, remote.Repository, remote.TargetRef, bytes.NewReader(request), w); err != nil {
 		fmt.Fprintf(s.warnings, "seigo: a Git fetch of %s ended early: %v\n", app, err)
 	}
@@ -253,6 +267,105 @@ func readPkt(r io.Reader) (line string, flush bool, err error) {
 	body := make([]byte, n-4)
 	_, err = io.ReadFull(r, body)
 	return strings.TrimSuffix(string(body), "\n"), false, err
+}
+
+// fetchRequest is what a client asks of upload-pack, line by line. id is the
+// object that a line names, if any. An empty text is a flush.
+type fetchRequest []fetchLine
+
+type fetchLine struct{ verb, id, text string }
+
+var decimal = regexp.MustCompile(`^[0-9]{1,18}$`)
+
+// readFetch reads a fetch request and refuses every line that this remote does
+// not know. deepen-not would tell whether a hidden ref exists.
+func readFetch(r io.Reader, format string) (fetchRequest, error) {
+	var out fetchRequest
+	malformed := errors.New("the fetch is malformed")
+	size := map[string]int{"sha1": 40, "sha256": 64}[format]
+	for wants, listed := 0, false; ; {
+		line, flush, err := readPkt(r)
+		switch {
+		case err == io.EOF && (listed || len(out) == 0):
+			return out, nil
+		case err != nil:
+			return nil, malformed
+		case flush:
+			out, listed = append(out, fetchLine{}), true
+			continue
+		}
+		verb, arg, _ := strings.Cut(line, " ")
+		switch {
+		case verb == "done" && arg == "" && listed:
+			return append(out, fetchLine{verb: verb, text: "done"}), nil // Git reads no further
+		case verb == "want" && !listed, verb == "shallow" && !listed, verb == "have" && listed:
+			id, caps, hasCaps := strings.Cut(arg, " ")
+			if len(id) != size || !gitObjectID.MatchString(id) || hasCaps && (verb != "want" || wants > 0) {
+				return nil, malformed
+			}
+			text := verb + " " + id
+			if verb == "want" {
+				if caps, err = fetchCaps(caps, format); err != nil {
+					return nil, err
+				}
+				text, wants = text+caps, wants+1
+			}
+			out = append(out, fetchLine{verb, id, text})
+		case (verb == "deepen" || verb == "deepen-since") && !listed:
+			if !decimal.MatchString(arg) {
+				return nil, malformed
+			}
+			out = append(out, fetchLine{verb: verb, text: verb + " " + arg})
+		default:
+			return nil, fmt.Errorf("the fetch asks for %.40q, which this remote does not offer", verb)
+		}
+	}
+}
+
+// fetchCaps returns the capabilities of the first want for Git. It refuses a
+// client that wants something else than was offered.
+func fetchCaps(caps, format string) (string, error) {
+	out := ""
+	for _, c := range strings.Fields(caps) {
+		name, value, _ := strings.Cut(c, "=")
+		switch {
+		case name == "agent":
+			continue
+		case c == "object-format="+format, value == "" && c == name && strings.Contains(" "+uploadPackCaps+" ", " "+c+" "):
+			out += " " + c
+		default:
+			return "", fmt.Errorf("the fetch asks for %.40q, which this remote does not offer", name)
+		}
+	}
+	return out, nil
+}
+
+func (f fetchRequest) ids() []string {
+	var out []string
+	for _, l := range f {
+		if l.id != "" {
+			out = append(out, l.id)
+		}
+	}
+	return out
+}
+
+// only writes the request for Git. Every want has to be visible. A have or a
+// shallow line that is not visible is left out, as if the object did not exist,
+// because Git would acknowledge it.
+func (f fetchRequest) only(visible map[string]bool) ([]byte, error) {
+	var b bytes.Buffer
+	for _, l := range f {
+		switch {
+		case l.text == "":
+			b.WriteString("0000")
+		case l.id == "" || visible[l.id]:
+			b.WriteString(pkt(l.text + "\n"))
+		case l.verb == "want":
+			return nil, errors.New("the fetch wants an object that is not a commit of the target branch")
+		}
+	}
+	return b.Bytes(), nil
 }
 
 // pushRequest is the part of a push before the pack.
@@ -349,8 +462,8 @@ func (s *Server) gitPush(w http.ResponseWriter, r *http.Request, c shadow.Caller
 	}
 	cmd := req.commands[0]
 	ref := cmd.Ref
-	sess, err := s.shadow.Push(shadowContext(r), c, app, cmd, func(ctx context.Context, dir string) error {
-		return receiveInto(ctx, dir, remote.Format, req, in)
+	sess, err := s.shadow.Push(shadowContext(r), c, app, cmd, func(ctx context.Context, dir string, room int64) error {
+		return receiveInto(ctx, dir, remote.Format, min(room, maxPushBytes), req, in)
 	})
 	if err != nil {
 		reply(req, nil, gitMessage(err))
@@ -364,7 +477,7 @@ func (s *Server) gitPush(w http.ResponseWriter, r *http.Request, c shadow.Caller
 }
 
 // receiveInto passes the push on to Git and reads its report.
-func receiveInto(ctx context.Context, dir, format string, req *pushRequest, pack io.Reader) error {
+func receiveInto(ctx context.Context, dir, format string, maxBytes int64, req *pushRequest, pack io.Reader) error {
 	cmd := req.commands[0]
 	old := cmd.Old
 	if old == "" {
@@ -377,7 +490,7 @@ func receiveInto(ctx context.Context, dir, format string, req *pushRequest, pack
 	head.WriteString(pkt(old + " " + cmd.New + " " + cmd.Ref + "\x00report-status" + gitObjectFormatID + format + gitAgentCap))
 	head.WriteString("0000")
 	var out bytes.Buffer
-	runErr := reconcile.ReceivePack(ctx, dir, maxPushBytes, io.MultiReader(strings.NewReader(head.String()), pack), &out)
+	runErr := reconcile.ReceivePack(ctx, dir, maxBytes, io.MultiReader(strings.NewReader(head.String()), pack), &out)
 	unpacked, updated := false, false
 	for {
 		line, flush, err := readPkt(&out)

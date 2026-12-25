@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"crypto/rand"
 	"encoding/base64"
 	"fmt"
 	"io"
@@ -271,18 +272,146 @@ func TestGitRemoteHidesOtherRefs(t *testing.T) {
 		}
 	}
 	// A client that asks without looking at the advertisement.
-	want := pkt("want "+secret+" side-band-64k\n") + "0000" + pkt("done\n")
-	req, _ := http.NewRequest("POST", g.url+"/git/mono.git/git-upload-pack", strings.NewReader(want))
-	req.Header.Set("Authorization", "Bearer tok-agent-0")
-	req.Header.Set("Content-Type", "application/x-git-upload-pack-request")
-	req.Header.Set("Git-Protocol", "version=2")
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatal(err)
+	ask := func(request string) (int, string) {
+		t.Helper()
+		req, _ := http.NewRequest("POST", g.url+"/git/mono.git/git-upload-pack", strings.NewReader(request))
+		req.Header.Set("Authorization", "Bearer tok-agent-0")
+		req.Header.Set("Content-Type", "application/x-git-upload-pack-request")
+		req.Header.Set("Git-Protocol", "version=2")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(body)
 	}
-	defer resp.Body.Close()
-	if body, _ := io.ReadAll(resp.Body); bytes.Contains(body, []byte("PACK")) {
-		t.Error("the server packed a hidden commit")
+	id := func(rev string) string { return run(t, g.repo, "git", "rev-parse", rev) }
+	run(t, g.repo, "git", "tag", "-a", "-m", "hidden", "hidden-tag", "secret")
+	main, end := id("main"), "0000"+pkt("done\n")
+	want := func(id string) string { return pkt("want " + id + " side-band-64k ofs-delta\n") }
+	_, unknown := ask(want(strings.Repeat("a", 40)) + end)
+	for name, hidden := range map[string]string{
+		"commit": secret, "tree": id("secret^{tree}"), "blob": id("secret:secret.txt"), "tag": id("hidden-tag"),
+		"tree of main": id("main^{tree}"), // it is not hidden, but no client asks for it
+	} {
+		for kind, request := range map[string]string{
+			"alone": want(hidden) + end, "after main": want(main) + pkt("want "+hidden+"\n") + end,
+			"shallow": want(hidden) + pkt("deepen 1\n") + end,
+		} {
+			if code, body := ask(request); code != 403 || body != unknown || strings.Contains(body, "PACK") {
+				t.Errorf("%s %s: %d %.200q; an unknown object gives %q", name, kind, code, body, unknown)
+			}
+		}
+	}
+	// deepen-not would answer differently for a hidden branch and for none.
+	for name, request := range map[string]string{
+		"deepen-not hidden": want(main) + pkt("deepen-not refs/heads/secret\n") + end,
+		"deepen-not absent": want(main) + pkt("deepen-not refs/heads/absent\n") + end,
+		"filter":            want(main) + pkt("filter blob:none\n") + end,
+		"filter capability": pkt("want "+main+" side-band-64k filter\n") + end,
+		"want-ref":          pkt("want-ref refs/heads/secret\n") + end,
+	} {
+		if code, body := ask(request); code != 400 || strings.Contains(body, "PACK") {
+			t.Errorf("%s: %d %.200q", name, code, body)
+		}
+	}
+	// Nor does the server say that it has a hidden object.
+	for name, rev := range map[string]string{"commit": "secret", "blob": "secret:secret.txt"} {
+		if code, body := ask(want(main) + "0000" + pkt("have "+id(rev)+"\n") + pkt("done\n")); code != 200 || strings.Contains(body, "ACK "+id(rev)) || !strings.Contains(body, "PACK") {
+			t.Errorf("have %s: %d %.200q", name, code, body)
+		}
+	}
+	if code, body := ask(want(main) + "0000" + pkt("have "+main+"\n") + pkt("done\n")); code != 200 || !strings.Contains(body, "ACK "+main) {
+		t.Errorf("have main: %d %.200q", code, body)
+	}
+}
+
+// Every way to fetch that the remote offers works with the real client.
+func TestGitRemoteFetches(t *testing.T) {
+	g := newGitWorld(t)
+	run(t, g.repo, "git", "checkout", "-q", "main")
+	for i := range 5 {
+		write(t, filepath.Join(g.repo, "log.txt"), fmt.Sprint(i))
+		run(t, g.repo, "git", "add", ".")
+		run(t, g.repo, "git", "commit", "-qm", fmt.Sprint("commit ", i))
+	}
+	total := run(t, g.repo, "git", "rev-list", "--count", "main")
+	dir := g.clone("agent-0")
+	shallow := filepath.Join(t.TempDir(), "shallow")
+	run(t, t.TempDir(), "git", "clone", "-q", "--depth", "1", g.remote("agent-0"), shallow)
+	count := func(dir, want string) {
+		t.Helper()
+		if got := run(t, dir, "git", "rev-list", "--count", "origin/main"); got != want {
+			t.Errorf("%s commits, want %s", got, want)
+		}
+		run(t, dir, "git", "fsck", "--connectivity-only")
+	}
+	count(dir, total)
+	count(shallow, "1")
+	run(t, shallow, "git", "fetch", "-q", "--deepen", "2")
+	count(shallow, "3")
+	g.change(shallow, "mine.txt", "mine", "work") // the server does not have this one
+	write(t, filepath.Join(g.repo, "log.txt"), "more")
+	run(t, g.repo, "git", "commit", "-qam", "more")
+	run(t, shallow, "git", "fetch", "-q")
+	count(shallow, "4")
+	run(t, shallow, "git", "fetch", "-q", "--shallow-since=2001-01-01")
+	run(t, shallow, "git", "fetch", "-q", "origin", run(t, g.repo, "git", "rev-parse", "main~2")) // an older commit by its ID
+	if out, err := gitIn(shallow, "fetch", "--shallow-exclude=refs/heads/main", "origin"); err == nil {
+		t.Errorf("deepen-not: %s", out)
+	}
+	if run(t, shallow, "git", "rev-parse", "--is-shallow-repository") == "true" {
+		run(t, shallow, "git", "fetch", "-q", "--unshallow")
+	}
+	more := run(t, g.repo, "git", "rev-list", "--count", "main")
+	count(shallow, more)
+	run(t, dir, "git", "fetch", "-q")
+	count(dir, more)
+}
+
+func TestReadFetch(t *testing.T) {
+	a, b := strings.Repeat("a", 40), strings.Repeat("b", 40)
+	want := pkt("want " + a + " multi_ack_detailed side-band-64k object-format=sha1 agent=git/2\n")
+	for name, c := range map[string]struct {
+		in, out string // out is empty for an error
+	}{
+		"clone":           {want + "0000" + pkt("done\n"), pkt("want "+a+" multi_ack_detailed side-band-64k object-format=sha1\n") + "0000" + pkt("done\n")},
+		"round":           {pkt("want "+a) + pkt("shallow "+b) + pkt("deepen 3") + "0000" + pkt("have "+a) + "0000", pkt("want "+a+"\n") + pkt("deepen 3\n") + "0000" + pkt("have "+a+"\n") + "0000"},
+		"hidden have":     {pkt("want "+a) + "0000" + pkt("have "+b) + pkt("done"), pkt("want "+a+"\n") + "0000" + pkt("done\n")},
+		"since":           {pkt("want "+a) + pkt("deepen-since 1700000000") + "0000", pkt("want "+a+"\n") + pkt("deepen-since 1700000000\n") + "0000"},
+		"probe":           {"0000", "0000"},
+		"after done":      {pkt("want "+a) + "0000" + pkt("done") + pkt("want "+b), pkt("want "+a+"\n") + "0000" + pkt("done\n")},
+		"hidden want":     {pkt("want "+a) + pkt("want "+b) + "0000", ""},
+		"late want":       {pkt("want "+a) + "0000" + pkt("want "+a) + pkt("done"), ""},
+		"early have":      {pkt("want "+a) + pkt("have "+a) + "0000", ""},
+		"early done":      {pkt("want "+a) + pkt("done"), ""},
+		"cut":             {want, ""},
+		"cut in a line":   {want + "0000" + "00", ""},
+		"caps again":      {want + pkt("want "+a+" ofs-delta") + "0000", ""},
+		"unknown cap":     {pkt("want "+a+" allow-tip-sha1-in-want") + "0000", ""},
+		"other hash":      {pkt("want "+a+" object-format=sha256") + "0000", ""},
+		"long ID":         {pkt("want "+strings.Repeat("a", 64)) + "0000", ""},
+		"upper-case ID":   {pkt("want "+strings.ToUpper(a)) + "0000", ""},
+		"ref name":        {pkt("want refs/heads/main") + "0000", ""},
+		"two spaces":      {pkt("want  "+a) + "0000", ""},
+		"NUL":             {pkt("want "+a+"\x00ofs-delta") + "0000", ""},
+		"two lines":       {pkt("want "+a+"\nwant "+b+"\n") + "0000", ""},
+		"negative depth":  {pkt("want "+a) + pkt("deepen -1") + "0000", ""},
+		"deepen-not":      {pkt("want "+a) + pkt("deepen-not refs/heads/x") + "0000", ""},
+		"filter":          {pkt("want "+a) + pkt("filter blob:none") + "0000", ""},
+		"delimiter":       {pkt("want "+a) + "0001" + "0000", ""},
+		"empty line":      {pkt("want "+a) + "0004" + "0000", ""},
+		"version 2 fetch": {pkt("command=fetch") + "0001" + pkt("want "+a) + "0000", ""},
+	} {
+		var out []byte
+		f, err := readFetch(strings.NewReader(c.in), "sha1")
+		if err == nil {
+			out, err = f.only(map[string]bool{a: true})
+		}
+		if (err != nil) != (c.out == "") || err == nil && string(out) != c.out {
+			t.Errorf("%s: %q, %v", name, out, err)
+		}
 	}
 }
 
@@ -363,6 +492,129 @@ func TestGitRemoteBrokenPack(t *testing.T) {
 	if left, _ := os.ReadDir(filepath.Join(g.opts.StateDir, "shadow")); len(left) != 0 {
 		t.Errorf("left behind: %v", left)
 	}
+}
+
+// quarantined returns the object files of a session's quarantine and their size.
+func (g gitWorld) quarantined(id string) (files string, size int64) {
+	g.t.Helper()
+	objects := filepath.Join(g.opts.StateDir, "shadow", id, "server", "quarantine.git", "objects")
+	err := filepath.Walk(objects, func(path string, info os.FileInfo, err error) error {
+		if err == nil && !info.IsDir() {
+			files += path + "\n"
+			size += info.Size()
+		}
+		return err
+	})
+	if err != nil {
+		g.t.Fatal(err)
+	}
+	return files, size
+}
+
+// amend replaces the last commit by one with n random bytes.
+func (g gitWorld) amend(dir string, n int) {
+	g.t.Helper()
+	noise := make([]byte, n)
+	_, _ = rand.Read(noise)
+	write(g.t, filepath.Join(dir, "noise.bin"), string(noise))
+	run(g.t, dir, "git", "add", ".")
+	run(g.t, dir, "git", "commit", "-q", "--amend", "-m", "rewritten")
+}
+
+// Git stores a pack before it refuses the ref. Refused pushes leave the
+// quarantine as it was, down to the file, and the candidate intact.
+func TestGitRemoteRefusedPushesLeaveNoObjects(t *testing.T) {
+	g := newGitWorld(t)
+	dir := g.clone("agent-0")
+	g.change(dir, "pkg00/a.go", "package a // one\n", "work")
+	id := g.push(dir, "work")
+	candidate := run(t, dir, "git", "rev-parse", "HEAD")
+	before, size := g.quarantined(id)
+	if !strings.Contains(before, ".pack\n") {
+		t.Errorf("the push was unpacked:\n%s", before)
+	}
+	for range 4 {
+		g.amend(dir, 2<<20)
+		g.refused(dir, "non-fast-forward", "--force", "origin", "work")
+		if after, now := g.quarantined(id); after != before {
+			t.Fatalf("the quarantine grew from %d to %d bytes:\n%s", size, now, after)
+		}
+	}
+	// What a killed transfer left goes with the next push.
+	objects := filepath.Join(g.opts.StateDir, "shadow", id, "server", "quarantine.git", "objects")
+	for _, name := range []string{"tmp_objdir-incoming-x/pack", "incoming-y"} {
+		if err := os.MkdirAll(filepath.Join(objects, name), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		write(t, filepath.Join(objects, name, "tmp_pack_z"), "partial")
+	}
+	run(t, dir, "git", "reset", "-q", "--hard", candidate)
+	g.change(dir, "pkg01/a.go", "package a // two\n", "work")
+	if again := g.push(dir, "work"); again != id {
+		t.Errorf("session %s, want %s", again, id)
+	}
+	if after, _ := g.quarantined(id); strings.Contains(after, "tmp_") || strings.Contains(after, "incoming-") {
+		t.Errorf("left behind:\n%s", after)
+	}
+	if err := expect(g.call("operator", "POST", "/v1/shadow/sessions/"+id+"/verify", ""), 200, shadow.StateVerified); err != nil {
+		t.Fatal(err)
+	}
+	if err := expect(g.call("steward", "POST", "/v1/shadow/sessions/"+id+"/promote", ""), 200, shadow.StatePromoted); err != nil {
+		t.Fatal(err)
+	}
+	run(t, g.repo, "git", "fsck", "--connectivity-only")
+}
+
+// The pushes of a session share one limit on disk.
+func TestGitRemoteQuarantineIsBounded(t *testing.T) {
+	g := newGitWorld(t)
+	const limit = 3 << 20
+	g.srv.shadow.QuarantineBytes = limit
+	dir := g.clone("agent-0")
+	round := 0
+	push := func(n int) (string, error) {
+		round++
+		g.change(dir, "pkg00/a.go", fmt.Sprintf("package a // %d\n", round), "work")
+		g.amend(dir, n)
+		return gitIn(dir, "push", "origin", "work")
+	}
+	out, err := push(2 << 20)
+	if err != nil {
+		t.Fatalf("%v %s", err, out)
+	}
+	id := sessionLine.FindStringSubmatch(out)[1]
+	accepted := run(t, dir, "git", "rev-parse", "HEAD")
+	if out, err := push(2 << 20); err == nil {
+		t.Errorf("over the limit: %s", out)
+	}
+	run(t, dir, "git", "reset", "-q", "--hard", accepted)
+	if out, err := push(1 << 10); err != nil { // there is still room for this one
+		t.Errorf("%v %s", err, out)
+	}
+	if _, size := g.quarantined(id); size > limit {
+		t.Errorf("%d bytes, limit %d", size, limit)
+	}
+	// A small thin pack is completed here with what it is based on.
+	base := make([]byte, 4<<20)
+	_, _ = rand.Read(base)
+	write(t, filepath.Join(g.repo, "base.bin"), string(base))
+	run(t, g.repo, "git", "add", ".")
+	run(t, g.repo, "git", "commit", "-qm", "base")
+	other := g.clone("agent-1") // another session has room of its own
+	g.change(other, "pkg00/a.go", "package a // theirs\n", "small")
+	g.push(other, "small")
+	run(t, other, "git", "checkout", "-q", "main")
+	g.change(other, "base.bin", string(base)+"more", "thin")
+	g.refused(other, "quarantine is full", "origin", "thin")
+	left, _ := os.ReadDir(filepath.Join(g.opts.StateDir, "shadow"))
+	if len(left) != 2 {
+		t.Errorf("%d session directories, want 2", len(left))
+	}
+	// A session that is full takes nothing more.
+	_, size := g.quarantined(id)
+	g.srv.shadow.QuarantineBytes = size
+	g.change(dir, "pkg01/a.go", "package a // full\n", "work")
+	g.refused(dir, "quarantine is full", "origin", "work")
 }
 
 // Large packs arrive in pieces, after a request that only asks for permission.

@@ -219,7 +219,7 @@ Seigo's core state machine, multi-agent concurrency invariants, and APPA bit led
 | [spec/APPALedger.tla](spec/APPALedger.tla) | Cumulative APPA bit-budget conservation and monotonicity | 166,366 distinct states, 0 violations |
 | Deterministic simulation (`make sim`) | 5,000-schedule crash & swarm fault-injection (seed `20260301`) | 0 invariant violations |
 | Cross-language vectors (`protocol/vectors/`) | Go, Python (`sdk/python/`), and TypeScript (`sdk/ts/`) conformance | All suites verified in CI |
-| Mutation suite (`internal/conformance/`) | Overlay fault-injection mutants across kernel, IFC, shadow, and adapters | 378/378 killed |
+| Mutation suite (`internal/conformance/`) | Overlay fault-injection mutants across kernel, IFC, shadow, and adapters | 386/386 killed |
 
 Reproduce locally:
 

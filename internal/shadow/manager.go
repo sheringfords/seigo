@@ -49,6 +49,9 @@ type Options struct {
 	Dir      string // holds the shadow copies
 	Config   *config.ShadowConfig
 	Now      func() time.Time
+	// QuarantineBytes bounds what the pushes of one session take on disk; 0 is
+	// the default of 1 GiB.
+	QuarantineBytes int64
 	// PolicyRevision describes the current policy of an API target.
 	PolicyRevision func(target string) string
 	// Admit refuses quarantined principals.

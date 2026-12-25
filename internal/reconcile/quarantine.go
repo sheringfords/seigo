@@ -1,14 +1,17 @@
 package reconcile
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -94,19 +97,137 @@ func serveGit(ctx context.Context, options []string, args []string, in io.Reader
 	cmd := exec.CommandContext(ctx, "git", append(argv, args...)...)
 	cmd.Env = gitEnv() // no GIT_PROTOCOL: version 2 serves any object by its ID
 	cmd.Stdin, cmd.Stdout = in, out
+	// Git's helpers end with it: one that lived on could still write objects.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
 	cmd.WaitDelay = 5 * time.Second
-	return cmd.Run()
+	err := cmd.Run()
+	if cmd.Process != nil {
+		err = errors.Join(err, endGroup(cmd.Process.Pid))
+	}
+	return err
+}
+
+// QuarantineFiles is what the object store of a quarantine repository holds.
+type QuarantineFiles struct {
+	Bytes int64
+	paths map[string]bool
+}
+
+// ListQuarantine lists the object files of the quarantine repository dir. It
+// first removes what a transfer that was cut off left there. No other process
+// may use the repository meanwhile.
+func ListQuarantine(dir string) (*QuarantineFiles, error) {
+	return walkQuarantine(dir, func(rel string, d fs.DirEntry) bool {
+		return strings.HasPrefix(d.Name(), "tmp_") || strings.HasPrefix(d.Name(), "incoming-")
+	})
+}
+
+// RestoreQuarantine removes every object file that is not in keep. Git stores
+// the objects of a push before it decides on the ref, so a refused push leaves
+// them behind. Files that were there before are not touched, and neither are
+// the production repository's objects.
+func RestoreQuarantine(dir string, keep *QuarantineFiles) error {
+	_, err := walkQuarantine(dir, func(rel string, d fs.DirEntry) bool { return !d.IsDir() && !keep.paths[rel] })
+	return err
+}
+
+// walkQuarantine removes the entries that drop selects and lists the others.
+func walkQuarantine(dir string, drop func(rel string, d fs.DirEntry) bool) (*QuarantineFiles, error) {
+	out, objects := &QuarantineFiles{paths: map[string]bool{}}, filepath.Join(dir, "objects")
+	err := filepath.WalkDir(objects, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || path == objects {
+			return err
+		}
+		rel, err := filepath.Rel(objects, path)
+		if err != nil {
+			return err
+		}
+		if drop(rel, d) {
+			if err := os.RemoveAll(path); err != nil {
+				return err
+			}
+			if d.IsDir() {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		if d.IsDir() {
+			return nil
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		out.paths[rel] = true
+		out.Bytes += info.Size()
+		return nil
+	})
+	if err != nil {
+		return nil, errors.New("shadow: cannot tidy the quarantine repository")
+	}
+	return out, nil
 }
 
 // ReceivePack takes the commands and the pack of one push into the quarantine
-// repository dir. Its report goes to out.
+// repository dir. Its report goes to out. The pack stays a pack: unpacked, a
+// small one full of deltas could fill the disk.
 func ReceivePack(ctx context.Context, dir string, maxBytes int64, in io.Reader, out io.Writer) error {
 	return serveGit(ctx, []string{"receive.fsckObjects=true", "receive.denyNonFastForwards=true", "receive.denyDeletes=true",
-		"receive.autogc=false", "receive.maxInputSize=" + strconv.FormatInt(maxBytes, 10)}, []string{"receive-pack", "--stateless-rpc", dir}, in, out)
+		"receive.autogc=false", "receive.unpackLimit=1", "receive.maxInputSize=" + strconv.FormatInt(maxBytes, 10)}, []string{"receive-pack", "--stateless-rpc", dir}, in, out)
 }
 
-// UploadPack answers a fetch from repo. Only what targetRef reaches can be
-// fetched: every other ref, and HEAD, is hidden.
+// ReachableCommits returns those of ids that are commits in the history of
+// head. Unknown objects, other types and commits of other branches are left out
+// alike. All are full object IDs.
+func ReachableCommits(ctx context.Context, repo, head string, ids []string) (map[string]bool, error) {
+	git := func(in []string, args ...string) ([]string, error) {
+		cmd := exec.CommandContext(ctx, "git", append([]string{"-C", repo}, args...)...)
+		cmd.Env = gitEnv("GIT_NO_REPLACE_OBJECTS=1")
+		cmd.Stdin = strings.NewReader(strings.Join(in, "\n") + "\n")
+		out, err := cmd.Output()
+		if err != nil {
+			return nil, errors.New("shadow: cannot read the repository's history")
+		}
+		return strings.Split(string(bytes.TrimSpace(out)), "\n"), nil
+	}
+	for _, id := range append([]string{head}, ids...) {
+		if !gitOID.MatchString(id) {
+			return nil, errors.New("shadow: invalid object ID")
+		}
+	}
+	out := map[string]bool{}
+	if len(ids) == 0 {
+		return out, nil
+	}
+	types, err := git(ids, "cat-file", "--batch-check=%(objecttype)")
+	if err != nil || len(types) != len(ids) {
+		return nil, errors.New("shadow: cannot read the repository's objects")
+	}
+	walk := []string{"^" + head}
+	for i, id := range ids {
+		if types[i] == "commit" && !out[id] {
+			out[id] = true
+			walk = append(walk, id)
+		}
+	}
+	if len(walk) == 1 {
+		return out, nil
+	}
+	hidden, err := git(walk, "rev-list", "--stdin") // what head does not reach
+	if err != nil {
+		return nil, err
+	}
+	for _, id := range hidden {
+		delete(out, id)
+	}
+	return out, nil
+}
+
+// UploadPack answers a fetch from repo. Every ref but targetRef, and HEAD, is
+// hidden. That alone does not hide objects: Git checks that a commit is
+// reachable, but serves a tree or a blob to anyone who names it. So in must
+// name only commits that ReachableCommits returned.
 func UploadPack(ctx context.Context, repo, targetRef string, in io.Reader, out io.Writer) error {
 	return serveGit(ctx, []string{"transfer.hideRefs=refs", "transfer.hideRefs=HEAD", "transfer.hideRefs=!" + targetRef,
 		"uploadpack.allowAnySHA1InWant=false", "uploadpack.allowReachableSHA1InWant=false", "uploadpack.allowTipSHA1InWant=false",
