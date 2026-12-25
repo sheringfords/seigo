@@ -13,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/sheringfords/seigo/internal/proof"
 )
@@ -71,6 +73,26 @@ func MatchWorkloadPrefix(workload, prefix string) bool {
 	return strings.HasPrefix(w, p+"/")
 }
 
+// MatchResourcePrefix reports whether resource is prefix or lies beneath it.
+// Beneath starts at a boundary: "acct/12" holds acct/12 and acct/12/refunds,
+// never acct/123. A prefix that ends in something other than a letter or digit
+// ("acct/", "billing:", "transfer_") states its boundary itself.
+func MatchResourcePrefix(resource, prefix string) bool {
+	if prefix == "" || !strings.HasPrefix(resource, prefix) {
+		return false
+	}
+	rest := resource[len(prefix):]
+	if rest == "" {
+		return true
+	}
+	last, _ := utf8.DecodeLastRuneInString(prefix)
+	if last != utf8.RuneError && !unicode.IsLetter(last) && !unicode.IsDigit(last) && !unicode.IsMark(last) {
+		return true
+	}
+	// A query belongs to the path before it.
+	return strings.ContainsRune("/:?", rune(rest[0]))
+}
+
 func validateCaveats(caveats []Caveat) error {
 	for _, c := range caveats {
 		switch c.Type {
@@ -110,6 +132,11 @@ func (l Lease) LimitsAmount() bool {
 	return l.MaxAmount != 0 || slices.ContainsFunc(l.Caveats, func(c Caveat) bool { return c.Type == "max_amount" })
 }
 
+// LimitsResource reports whether l bounds what a call may touch.
+func (l Lease) LimitsResource() bool {
+	return l.ResourcePrefix != "" || slices.ContainsFunc(l.Caveats, func(c Caveat) bool { return c.Type == "resource_prefix" })
+}
+
 // withinAmount is false for an unknown amount and for NaN on either side.
 func withinAmount(amount *float64, limit float64) bool {
 	return amount != nil && *amount >= 0 && *amount <= limit
@@ -134,7 +161,7 @@ func checkLeaseClaims(l Lease, actx AuthContext) error {
 	if !slices.Contains(l.AllowedActions, actx.Action) {
 		return fmt.Errorf("%w: action %q not in lease allowlist", ErrLeaseScopeDenied, actx.Action)
 	}
-	if l.ResourcePrefix != "" && !strings.HasPrefix(actx.ResourceKey, l.ResourcePrefix) {
+	if l.ResourcePrefix != "" && !MatchResourcePrefix(actx.ResourceKey, l.ResourcePrefix) {
 		return fmt.Errorf("%w: resource %q outside prefix %q", ErrLeaseScopeDenied, actx.ResourceKey, l.ResourcePrefix)
 	}
 	if l.MaxAmount != 0 && !withinAmount(actx.Amount, l.MaxAmount) {
@@ -168,7 +195,7 @@ func evalCaveat(c Caveat, actx AuthContext, now time.Time) error {
 			return fmt.Errorf("%w: workload %q outside prefix %q", ErrWorkloadMismatch, actx.WorkloadID, c.Value)
 		}
 	case "resource_prefix":
-		if !strings.HasPrefix(actx.ResourceKey, c.Value) {
+		if !MatchResourcePrefix(actx.ResourceKey, c.Value) {
 			return fmt.Errorf("%w: resource %q outside caveat prefix %q", ErrCaveatDenied, actx.ResourceKey, c.Value)
 		}
 	case "not_before":

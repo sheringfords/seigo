@@ -317,7 +317,7 @@ func (m *Manager) Attenuate(parent *Lease, child Lease) (*Lease, error) {
 			return nil, fmt.Errorf("%w: action %q not allowed by parent lease", ErrPrivilegeEscalation, act)
 		}
 	}
-	if parent.ResourcePrefix != "" && !strings.HasPrefix(child.ResourcePrefix, parent.ResourcePrefix) {
+	if parent.ResourcePrefix != "" && !MatchResourcePrefix(child.ResourcePrefix, parent.ResourcePrefix) {
 		return nil, fmt.Errorf("%w: child resource_prefix %q widens parent %q", ErrPrivilegeEscalation, child.ResourcePrefix, parent.ResourcePrefix)
 	}
 	if parent.MaxAmount != 0 && (!(child.MaxAmount > 0) || child.MaxAmount > parent.MaxAmount) {

@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -43,6 +44,12 @@ type GuardPolicy struct {
 	RequireEpoch   bool   `yaml:"require_epoch,omitempty"`
 	RequireFencing bool   `yaml:"require_fencing,omitempty"`
 	AmountField    string `yaml:"amount_field,omitempty"`
+	// LeaseResource says how to name what a call touches, from the call's own
+	// parameters: "customer:{customer}/". A lease with a resource prefix is
+	// checked against that name. Without it, the name is the path of a REST
+	// call, the tool of an MCP call or the action. X-Seigo-Resource-Key never
+	// counts: the caller chooses it.
+	LeaseResource string `yaml:"lease_resource,omitempty"`
 	// DefaultResourceFence (derived from the RFC-002 pivot effect class, never
 	// configured directly) fences on the operation itself when no explicit
 	// resource key is supplied.
@@ -115,6 +122,53 @@ func (c *Config) validateRisk() error {
 	}
 	_, err = c.RiskTimeout()
 	return err
+}
+
+// leaseResource wants each {parameter} to be a whole segment. Two that touch
+// would let "1"+"23" and "12"+"3" make the same name.
+var leaseResource = regexp.MustCompile(`^(?:[^{}\s:/]*[:/])*\{[A-Za-z_][A-Za-z0-9_.-]*\}(?:[:/](?:[^{}\s:/]*|\{[A-Za-z_][A-Za-z0-9_.-]*\}))*$`)
+
+// CheckLeaseResource checks a lease_resource template.
+func CheckLeaseResource(t string) error {
+	if !leaseResource.MatchString(t) {
+		return fmt.Errorf("lease_resource %q must name a parameter between separators, such as customer:{customer}/", t)
+	}
+	return nil
+}
+
+func (c *Config) validateLeaseResources() error {
+	check := func(where string, g *GuardPolicy) error {
+		if g == nil || g.LeaseResource == "" {
+			return nil
+		}
+		if err := CheckLeaseResource(g.LeaseResource); err != nil {
+			return fmt.Errorf("%s: %w", where, err)
+		}
+		return nil
+	}
+	errs := []error{check("guards", c.Guards)}
+	for name, t := range c.Targets {
+		errs = append(errs, check("target "+name, t.Guards))
+	}
+	for name, a := range c.Actions {
+		errs = append(errs, check("action "+name, a.Guards))
+	}
+	return errors.Join(errs...)
+}
+
+// LeaselessTargets names the targets that every agent token can write to
+// without a capability lease. An exclusive target of a shadow app is not one of
+// them: only a promotion writes there.
+func (c *Config) LeaselessTargets() []string {
+	var out []string
+	for name, t := range c.Targets {
+		required := c.Guards != nil && c.Guards.RequireLease || t.Guards != nil && t.Guards.RequireLease
+		if !required && !c.Shadow.ExclusiveTarget(name) {
+			out = append(out, name)
+		}
+	}
+	slices.Sort(out)
+	return out
 }
 
 // StringList unmarshals either a single YAML string or a YAML sequence of strings.
@@ -432,7 +486,7 @@ func (c *Config) Validate() error {
 	if len(c.Actions) == 0 && len(c.Targets) == 0 && (c.Shadow == nil || len(c.Shadow.Apps) == 0) {
 		return errors.New("at least one action, target or shadow app must be configured")
 	}
-	if err := errors.Join(c.validateShadow(), c.validateRisk()); err != nil {
+	if err := errors.Join(c.validateShadow(), c.validateRisk(), c.validateLeaseResources()); err != nil {
 		return err
 	}
 	for name, act := range c.Actions {
