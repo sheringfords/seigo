@@ -57,11 +57,17 @@ seigo approve <run-id>                                     # seigo proxy, seigo 
 SEIGO_TOKEN=<operator token> seigo approve <run-id> --server <url>   # a server
 ```
 
-The first records a signed approval in the state directory and sends nothing: the
-agent's next identical call does, after every other check, a deny rule of that
-moment included. Whoever can write that directory can approve, so it separates no
-duties. It has no expiry. The second needs another principal than the one that
-asked, and sends the call at once.
+The first shows the call, asks you to type its run ID at a terminal, records a
+signed approval in the state directory and sends nothing: the agent's next
+identical call does, after every other check, a deny rule of that moment included.
+It has no expiry.
+
+**The terminal is a safeguard and no boundary.** The agent runs as your user. A
+plain `seigo approve` from its shell is refused, but a program can open a terminal
+of its own, or write the state directory and use its key. If the agent has a shell
+and must not approve its own calls, use the second form with `seigo serve` under
+another user. It needs another principal than the one that asked, and sends the
+call at once.
 
 ## Check the way there
 

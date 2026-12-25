@@ -565,7 +565,6 @@ same key as the HTTP-MCP route (§2.12).
 | Small push is unpacked | SP3 | `server.TestGitRemoteRefusedPushesLeaveNoObjects` |
 | Quarantine without a size limit | SP3 | `server.TestGitRemoteQuarantineIsBounded` |
 | Query string is not judged | I7 | `server.TestRESTQueryParametersReachPolicy` |
-| Repeated parameter is judged by its text | I7 | `policy.TestRepeatedParameterIsIndeterminate` |
 | Form is not read as a form | I7 | `server.TestRESTFormBodyIsJudgedKeyedAndForwarded` |
 | 429 is a final failure | I2 | `server.TestStatusThatLeavesTheOutcomeOpenIsUncertain` |
 | 409 is a final failure | I2 | `server.TestStatusThatLeavesTheOutcomeOpenIsUncertain` |
@@ -599,6 +598,21 @@ same key as the HTTP-MCP route (§2.12).
 | HTTP occurrences are not gated | I2 | `server.TestMCPOccurrenceChain` |
 | Occurrences share a key | I1 | `protocol.TestOccurrenceKeys` |
 | Pause uses the operation up | I2 | `proxy.TestStdioPauseEnds` |
+| List or object is compared with == | I7 | `policy.TestRulesDoNotDecideOnAListOrObject` |
+| List or object is compared with != | I7 | `policy.TestRulesDoNotDecideOnAListOrObject` |
+| List or object is looked up with in | I7 | `policy.TestRulesDoNotDecideOnAListOrObject` |
+| Only repeated parameters are undecided | I7 | `policy.TestRulesDoNotDecideOnAListOrObject` |
+| Refused retry tells the rule | AF2 | `server.TestRefusedRetryTellsNoRule` |
+| Detail tells the rule | AF2 | `feedback.TestExtendTellsNoOperatorCommandOrRule` |
+| REST body has the operator's command | AF2 | `feedback.TestExtendTellsNoOperatorCommandOrRule` |
+| Caller changes the Stripe stamp | I2 | `server.TestStripeStampCannotBeErasedOrForged` |
+| Caller changes the Stripe stamp over MCP | I2 | `server.TestStripeStampCannotBeErasedOrForged` |
+| Caller clears all Stripe metadata | I2 | `server.TestStripeStampCannotBeErasedOrForged` |
+| Stripe stamp in a nested object | I2 | `server.TestStripeStampCannotBeErasedOrForged` |
+| Local approval without the run ID typed | I5 | `cmd/seigo.TestApproveLocal` |
+| Null device is taken for a terminal | I5 | `cmd/seigo.TestNullDeviceIsNoTerminal` |
+| Unauthenticated body is read in full | AF1 | `server.TestUnauthenticatedBodyIsBarelyRead` |
+| Target timeout without a limit | I6 | `config.TestTargetTimeoutHasALimit` |
 
 SP1 to SP5 belong to Shadow Production (§2.11): SP1 steward authority, SP2
 nothing is promoted unverified, SP3 a refusal leaves production unchanged, SP4
@@ -1028,12 +1042,12 @@ that the agent is told what to do and nothing that belongs to the operator.
 | Property | Tests | Evidence class | Gaps |
 |---|---|---|---|
 | **Every request of an MCP client is answered in JSON-RPC under its own `id`**: denied, held, bad token, unknown target or tool, a target or server that is gone, an error page, a replay of an event stream. | `server.TestMCPAnswersAreFramed`, `…MCPReplayAnswersTheNewID`, `…MCPTargetErrorPage`, `cmd/seigo.TestBridgeAnswersEveryRequest`, `…ConnectStdioAgainstServer`, `proxy.TestStdioFaultsAreFramed` | real server, bridge and proxy; the MCP client is the test | No real harness was run. A client without `text/event-stream` in `Accept` still gets error statuses. |
-| **The agent gets one directive and no rule, threshold, classifier text or operator command as an instruction.** | `feedback.TestEveryCodeInstructs`, `…Read`, `…OperatorHintIsNoInstruction`, `…DeniedDisclosure`, `server.TestRiskReasonStaysWithTheOperator`, `…RESTRefusalEnvelope`, `proxy.TestStdioRefusalIsStable` | real | Whether a model follows a directive was not tested. An agent can still find a threshold by trying amounts; nothing detects that. |
-| **A call held by the stdio proxy is sent once after an approval** that this installation signed for this input, and not against a deny rule of that moment. | `proxy.TestStdioHeldCallCanBeApproved`, `…ForgedApprovalIsRefused`, `cmd/seigo.TestApproveLocal` | real | The approval has no expiry and cannot be taken back. A crash between approval and dispatch was not injected. |
+| **The agent gets one directive and no rule, threshold, classifier text or operator command as an instruction.** | `feedback.TestEveryCodeInstructs`, `…Read`, `…OperatorHintIsNoInstruction`, `…DeniedDisclosure`, `server.TestRiskReasonStaysWithTheOperator`, `…RESTRefusalEnvelope`, `…RefusedRetryTellsNoRule`, `feedback.TestExtendTellsNoOperatorCommandOrRule`, `proxy.TestStdioRefusalIsStable` | real | Whether a model follows a directive was not tested. An agent can still find a threshold by trying amounts; nothing detects that. |
+| **A call held by the stdio proxy is sent once after an approval** that this installation signed for this input, not against a deny rule of that moment, and only if a person typed the run ID. | `proxy.TestStdioHeldCallCanBeApproved`, `…ForgedApprovalIsRefused`, `cmd/seigo.TestApproveLocal` | real; the prompt was also run by hand in a pseudo-terminal | An agent that opens a terminal of its own, or uses the key in the state directory, can approve itself. The approval has no expiry and cannot be taken back. A crash between approval and dispatch was not injected. |
 | **A repeated identical call is a new operation only if it is numbered and the one before is settled.** | `proxy.TestStdioOccurrences`, `server.TestMCPOccurrenceChain`, `feedback.TestOpenOccurrence`, `protocol.TestOccurrenceKeys` | real | Only tested with calls after each other. Two at once share a key, which is what stops them. |
-| **Policy sees forms and query strings**, and refuses a parameter with two values. | `policy.TestRepeatedParameterIsIndeterminate`, `server.TestRESTFormBodyIsJudgedKeyedAndForwarded`, `…RESTQueryParametersReachPolicy`, `…ApprovalRereadsTheStoredQuery` | real, over HTTP | Multipart bodies are not read. |
-| **A status that leaves the outcome open is not a failure**, and a caller that hangs up does not cancel the write. | `server.TestStatusThatLeavesTheOutcomeOpenIsUncertain`, `…CallerDisconnectDoesNotCancelTheWrite`, `…DetachedWriteIsBoundedByTheTargetTimeout` | real | – |
-| **A probe says "absent" only from evidence that can show it.** | `reconcile.TestStripeProbeReadsEveryPageOfTheRightAccount`, `…GitHubMarkerMustBeExact`, `server.TestStripeStampMakesAbsenceProvable`, `reconcile.TestPostgresProbeWaitsForOpenTransactions`, `…PostgresProbePreparedTransaction`, `…PostgresProbeOnAStandbyNeverSaysAbsent` | PostgreSQL is real (14.18, a primary and a streaming standby); Stripe and GitHub are **stubs** | The PostgreSQL tests are skipped without a server, so no mutant covers them. Each of the three guards was removed by hand, and a test failed. |
+| **Policy sees forms and query strings**, refuses a parameter with two values, and decides nothing on a list or an object. | `policy.TestRepeatedParameterIsIndeterminate`, `…RulesDoNotDecideOnAListOrObject`, `server.TestRESTFormBodyIsJudgedKeyedAndForwarded`, `…RESTQueryParametersReachPolicy`, `…ApprovalRereadsTheStoredQuery` | real, over HTTP | Multipart bodies are not read. `==` does not trim: `" eur"` is not `eur`, though a target may read it so. |
+| **A status that leaves the outcome open is not a failure**, and a caller that hangs up does not cancel the write. | `server.TestStatusThatLeavesTheOutcomeOpenIsUncertain`, `…CallerDisconnectDoesNotCancelTheWrite`, `…DetachedWriteIsBoundedByTheTargetTimeout` | real | None known. |
+| **A probe says "absent" only from evidence that can show it.** | `reconcile.TestStripeProbeReadsEveryPageOfTheRightAccount`, `…GitHubMarkerMustBeExact`, `server.TestStripeStampMakesAbsenceProvable`, `…StripeStampCannotBeErasedOrForged`, `reconcile.TestPostgresProbeWaitsForOpenTransactions`, `…PostgresProbePreparedTransaction`, `…PostgresProbeOnAStandbyNeverSaysAbsent` | PostgreSQL is real (14.18, a primary and a streaming standby); Stripe and GitHub are **stubs** | The PostgreSQL tests are skipped without a server, so no mutant covers them. Each of the three guards was removed by hand, and a test failed. |
 
 ## 3. Integration evidence
 

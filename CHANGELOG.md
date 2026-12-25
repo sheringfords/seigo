@@ -78,11 +78,13 @@
   and `max_live_sessions_per_tenant`. A session over a limit gets 429 `session_quota`.
 - **`seigo approve <run-id>`** approves a call that `seigo proxy` or `seigo wrap`
   holds; the agent's next identical call sends it, once. With `--server <url>` it
-  approves on a server. Held stdio calls could not be approved at all.
+  approves on a server. Held stdio calls could not be approved at all. The local
+  form asks a person to type the run ID at a terminal, and no flag skips that.
 - **Agent feedback.** Every refusal tells the agent one `directive` in a fixed
   sentence. `targets.<name>.agent_feedback.disclosure` (`none`, `class`,
   `rule_id`, `rule_text`) decides what it learns about the rule. Commands for a
-  person are in `operator_hint`. See RFC-006 §3.2.1.
+  person are in `_meta["io.seigo/operator_hint"]` of an MCP answer and in no REST
+  body. See RFC-006 §3.2.1.
 - **Occurrences.** `_meta["io.seigo/occurrence"]` in a `tools/call` marks an
   identical call as a new intent, once the one before it is settled.
 - **`/proxy` reads forms and query strings.** `application/x-www-form-urlencoded`
@@ -91,7 +93,8 @@
   `Stripe-Account` is forwarded and is part of the key.
 - **`reconcile.stamp_metadata`** writes the operation key into the metadata of
   the Stripe objects that `/proxy` creates, so that a probe can recognise them.
-- 200 mutants cover the above (421 overlay mutants in total). See evidence §2.12
+  No write to a target with the Stripe probe may set or clear these fields.
+- 214 mutants cover the above (435 overlay mutants in total). See evidence §2.12
   to §2.18 for tests and gaps.
 
 ### Changed
@@ -104,6 +107,11 @@
 - **A policy refusal no longer tells the rule** (`matched_rule`, `detail`), unless
   the target's disclosure is `rule_text`. The run's record has it.
 - **3xx, 408, 409, 425 and 429 from a target are `UNCERTAIN`**, not `FAILED`.
+- **`==`, `!=` and `in` do not decide on a list, an object or null.** Such a value
+  is refused by a deny rule, held by an approval rule and never approved by itself.
+  `{"app": ["Terminal"]}` passed `deny_if: app in [Terminal]`.
+- **A target's `timeout` is at most 10 minutes.** `seigo serve` refuses a longer
+  one: a caller that hangs up no longer ends the write.
 - **A circuit or rate refusal does not end the operation.** The same call can be
   sent again under its key; it was `FAILED` before.
 - **Probes say "absent" less often.** Stripe needs the stamp and a complete list,

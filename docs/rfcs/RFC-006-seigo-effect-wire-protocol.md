@@ -165,12 +165,16 @@ their status. `X-Seigo-Status` always has the original one.
 | `failed` | `failed`: the target refused it |
 
 `/proxy/` keeps its status and flat body, with `outcome`, `directive`, `code`,
-`message` and, if there is one, `operator_hint` added.
+`message` added. It has no command for a person: its reader is the agent.
 
 - The message is a fixed sentence for the code. It holds no threshold, no text of
   a risk classifier and no command.
 - A command for a person (`seigo approve …`, `seigo reconcile …`) is in
-  `operator_hint` only. A harness should show it to its user and not to the model.
+  `_meta["io.seigo/operator_hint"]` only. A harness should show it to its user and
+  not to the model. For a call that a server holds it has `--server <url>`.
+- `Retry-After` comes only with `retry_same`.
+- For a request without valid credentials, at most 64 KiB are read to find the
+  `id`. If it is not in there whole, the `id` of the answer is `null`.
 - The target's `agent_feedback.disclosure` decides what the agent learns about
   the rule: `none`, `class` (the argument it is about, the default), `rule_id` or
   `rule_text`.

@@ -101,7 +101,7 @@ For a local stdio MCP server without `seigo serve`:
 seigo wrap claude -- npx -y @modelcontextprotocol/server-postgres
 # or directly:
 seigo proxy --scope postgres -- npx -y @modelcontextprotocol/server-postgres
-# release a call that a policy holds; the agent's next identical call sends it
+# release a call that a policy holds: asks you at a terminal, and the agent's next identical call sends it
 seigo approve <run-id>
 ```
 
@@ -193,7 +193,7 @@ The state machine, the multi-agent rules and the data-flow budget are model-chec
 | [spec/APPALedger.tla](spec/APPALedger.tla) | Cumulative APPA bit-budget conservation and monotonicity | 166,366 distinct states, 0 violations |
 | Deterministic simulation (`make sim`) | 5,000-schedule crash & swarm fault-injection (seed `20260301`) | 0 invariant violations |
 | Cross-language vectors (`protocol/vectors/`) | Go, Python (`sdk/python/`), and TypeScript (`sdk/ts/`) conformance | All suites verified in CI |
-| Mutation suite (`internal/conformance/`) | Overlay fault-injection mutants across kernel, IFC, shadow, and adapters | 421/421 killed |
+| Mutation suite (`internal/conformance/`) | Overlay fault-injection mutants across kernel, IFC, shadow, and adapters | 435/435 killed |
 
 Reproduce locally:
 

@@ -11,6 +11,7 @@ seigo shadow <create|changes|verify|evidence|replay|promote|status|discard|traff
 seigo verifier <keygen|serve|enroll|revoke|check-sandbox> [flags]
 seigo tx <begin|step|commit-step|commit|compensate|repair|resolve|status|list> [args...]
 seigo run <action> [--key <key>] [--input k=v ...] [--approve]
+seigo approve <run-id> [--actor <name>] [--state <dir>] | seigo approve <run-id> --server <url>
 seigo status <run-id> | seigo list [--limit N] | seigo watch [--osc7501 --server <url>]
 seigo reconcile <run-id> [--auto | --disposition <succeeded|failed|rolled_back> --reason "..."]
 seigo proof <run-id> | seigo verify <proof.json> [--key signing.pub] | seigo receipt verify <receipt.json> --trusted-key <pub.pem>
