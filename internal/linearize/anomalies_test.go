@@ -296,11 +296,18 @@ func runMultiAgent(t *testing.T, b store.Backend, gated bool) []ev {
 					continue
 				}
 				if created {
-					if err := coord.RegisterIntent(ctx, session, run.ID, ep, ""); err != nil {
+					// Under the lock: another agent may already see the run and
+					// send it, and its events must not come before this one.
+					log.mu.Lock()
+					err := coord.RegisterIntent(ctx, session, run.ID, ep, "")
+					if err == nil {
+						log.h = append(log.h, admit(run.ID, session, ep, res, "", ""))
+					}
+					log.mu.Unlock()
+					if err != nil {
 						_, _ = b.TransitionRunState(ctx, run.ID, store.StatePending, store.StateFailed, "stale epoch at admission", now)
 						continue
 					}
-					log.add(admit(run.ID, session, ep, res, "", ""))
 					admitted.Add(1)
 				}
 				// Planning latency between admission and dispatch: the window
