@@ -108,6 +108,8 @@ func runCLI(args []string) int {
 		return cmdConnect(args[1:])
 	case "receipt":
 		return cmdReceipt(args[1:])
+	case "witness":
+		return cmdWitness(args[1:])
 	case "policy":
 		return cmdPolicy(args[1:])
 	case "shadow":
@@ -191,6 +193,8 @@ Commands:
   seigo reconcile --auto <run-id>
   seigo proof <run-id> [--format terminal|markdown|json] [--state <dir>]
   seigo verify <proof.json> [--key signing.pub]
+  seigo witness export --run <id> [--session <id>] [--format standalone|in-toto] [--out <file>]
+  seigo witness verify <file> --key <key_id>=<base64>
   seigo mcp [--state <dir>]
   seigo proxy [--scope <name>] [--state <dir>] [--read-only-tools t1,t2] [--mutating-tools t3,t4] [--trust-tool-annotations] [--passthrough-methods m1,m2] [--timeout 60s] [--principal <name>] [--session-id <id> --epoch <n> [--branch-id main]] [--resource-key <key>] [--webhook <url>] -- <downstream-mcp-cmd> [args...]
   seigo watch [--interval 500ms] [--json] [--from-start] [--state <dir>]
