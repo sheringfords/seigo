@@ -66,11 +66,28 @@
   `seigo verifier check-sandbox` says which ABI there is.
 - **[Operations](docs/operations.md):** backup and restore, and changing the
   signing key. Both are run as tests.
-- 129 mutants cover the above (350 overlay mutants in total). See evidence §2.12
-  to §2.16 for tests and gaps.
+- **[A Git remote for agents](docs/git-remote.md).** With `git_remote: true` in a
+  shadow app, `seigo serve` offers `/git/<app>.git`. Agents clone, fetch and push with
+  their Seigo token and ordinary `git`. A push becomes the candidate of a shadow
+  session and moves no branch of production. `seigo shadow create --git-remote` starts
+  such a session first.
+- **[Execution Witness v1](docs/witness-v1.md)**, a portable signed file about one run
+  or promotion. `seigo witness export`, `verify` and `key`; standalone or as an in-toto
+  attestation. `tools/execution-witness-verify.mjs` verifies it with nothing but Node.
+- **`shadow.limits`**: `max_live_sessions` (128), `max_live_sessions_per_principal` (32)
+  and `max_live_sessions_per_tenant`. A session over a limit gets 429 `session_quota`.
+- 165 mutants cover the above (386 overlay mutants in total). See evidence §2.12
+  to §2.17 for tests and gaps.
 
 ### Changed
 
+- **Shadow sessions are created and verified in parallel.** They held a lease on their
+  scopes from creation on, so sessions of one app waited for each other. Now only
+  promotion takes it. An app was limited to 32 sessions; `shadow.limits` replaces that.
+- **Digests of shadow records have no fallback.** A value without a canonical JSON form
+  is refused; it used to be digested in another encoding. The digest of a database state
+  has a new version, so database sessions that were verified before the upgrade
+  have to be verified again. Upgrade the server and external verifiers together.
 - **A server with tenants refuses principals that have none.** Once
   `principal_tenants` names anyone, every principal has to be in it, operators
   and `global_operators` too. Others get `403 tenant_unbound`; before, they

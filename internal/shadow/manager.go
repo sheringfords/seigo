@@ -21,14 +21,13 @@ import (
 )
 
 const (
-	kvNamespace     = "shadow_sessions"
-	maxLiveSessions = 32  // per app: every session holds a full copy
-	maxEvents       = 500 // for the agent; promotion and discard still append
-	maxChanges      = 100
-	fenceTTL        = 5 * time.Minute // the most gitfence allows
-	createTimeout   = 15 * time.Minute
-	promoteTimeout  = 15 * time.Minute
-	cleanupTimeout  = 2 * time.Minute
+	kvNamespace    = "shadow_sessions"
+	maxEvents      = 500 // for the agent; promotion and discard still append
+	maxChanges     = 100
+	fenceTTL       = 5 * time.Minute // the most gitfence allows
+	createTimeout  = 15 * time.Minute
+	promoteTimeout = 15 * time.Minute
+	cleanupTimeout = 2 * time.Minute
 	// claimMargin keeps a claim alive after its work was cancelled.
 	claimMargin = time.Minute
 )
@@ -50,6 +49,9 @@ type Options struct {
 	Dir      string // holds the shadow copies
 	Config   *config.ShadowConfig
 	Now      func() time.Time
+	// QuarantineBytes bounds what the pushes of one session take on disk; 0 is
+	// the default of 1 GiB.
+	QuarantineBytes int64
 	// PolicyRevision describes the current policy of an API target.
 	PolicyRevision func(target string) string
 	// Admit refuses quarantined principals.
@@ -211,10 +213,19 @@ type CreateRequest struct {
 	App         string    `json:"app"`
 	Surfaces    *Surfaces `json:"surfaces,omitempty"`
 	WriteScopes []string  `json:"write_scopes,omitempty"`
+	// GitRemote makes a session whose code arrives by git push instead of in a
+	// clone on this host.
+	GitRemote bool `json:"git_remote,omitempty"`
 }
 
 // Create prepares the shadow copies and returns how the agent reaches them.
 func (m *Manager) Create(ctx context.Context, c Caller, req CreateRequest) (*Session, *Access, error) {
+	return m.create(ctx, c, req, "")
+}
+
+// create is Create. branch names the branch that a push brings; by default
+// Seigo names it.
+func (m *Manager) create(ctx context.Context, c Caller, req CreateRequest, branch string) (*Session, *Access, error) {
 	app, err := m.app(req.App, c.Tenant)
 	if err != nil {
 		return nil, nil, err
@@ -229,6 +240,9 @@ func (m *Manager) Create(ctx context.Context, c Caller, req CreateRequest) (*Ses
 	}
 	if want == (Surfaces{}) || want.Code && !have.Code || want.Database && !have.Database || want.API && !have.API {
 		return nil, nil, fmt.Errorf("%w: choose at least one surface that the app configures", ErrInvalid)
+	}
+	if req.GitRemote && (!app.GitRemote || !want.Code) {
+		return nil, nil, fmt.Errorf("%w: git_remote needs the code surface, and git_remote in the app's configuration", ErrInvalid)
 	}
 	scopes := req.WriteScopes
 	if want.Code {
@@ -253,28 +267,15 @@ func (m *Manager) Create(ctx context.Context, c Caller, req CreateRequest) (*Ses
 	} else if len(scopes) > 0 {
 		return nil, nil, fmt.Errorf("%w: write_scopes needs the code surface", ErrInvalid)
 	}
-	all, err := m.Store.ListKV(ctx, kvNamespace)
-	if err != nil {
-		return nil, nil, err
-	}
-	live := 0
-	for _, raw := range all {
-		var s struct {
-			App       string `json:"app"`
-			CleanedUp bool   `json:"cleaned_up"`
-		}
-		if json.Unmarshal(raw, &s) == nil && s.App == req.App && !s.CleanedUp {
-			live++
-		}
-	}
-	if live >= maxLiveSessions {
-		return nil, nil, fmt.Errorf("%w: the app already has %d live sessions; discard some", ErrState, live)
-	}
-
 	nonce := randomHex(8)
 	s := &Session{ID: randomHex(8), App: req.App, Tenant: c.Tenant, CreatedBy: c.Principal, State: StateCreating,
-		Surfaces: want, WriteScopes: scopes, CreatorEnrollment: c.Enrollment, CreatedAt: m.timestamp(), UpdatedAt: m.timestamp(),
+		Surfaces: want, WriteScopes: scopes, GitRemote: req.GitRemote, CreatorEnrollment: c.Enrollment, CreatedAt: m.timestamp(), UpdatedAt: m.timestamp(),
 		Op: &operation{Name: "create", Nonce: nonce, Expires: m.Now().Add(createTimeout + claimMargin)}}
+	if want.Code {
+		if s.Branch = branch; branch == "" {
+			s.Branch = sessionBranch + s.ID
+		}
+	}
 	if err := m.event(s, "created", c.Principal, "Shadow session requested", map[string]any{"app": s.App, "code": want.Code, "database": want.Database, "api": want.API}); err != nil {
 		return nil, nil, err
 	}
@@ -284,6 +285,9 @@ func (m *Manager) Create(ctx context.Context, c Caller, req CreateRequest) (*Ses
 	}
 	if want.Database {
 		s.DatabaseDriver = app.Database.Driver
+	}
+	if err := m.reserve(ctx, s); err != nil {
+		return nil, nil, err
 	}
 	// Record before creating anything, so that a crash leaves something to discard.
 	if err := m.Store.UpdateKV(ctx, kvNamespace, s.ID, func(_ []byte, exists bool) ([]byte, error) {
@@ -302,7 +306,7 @@ func (m *Manager) Create(ctx context.Context, c Caller, req CreateRequest) (*Ses
 		opened, err = m.update(ctx, s.ID, nonce, func(cur *Session) error {
 			cur.Owners = s.Owners
 			cur.State, cur.Op = StateOpen, nil
-			cur.TargetRef, cur.BaseSHA, cur.Branch, cur.Lease = s.TargetRef, s.BaseSHA, s.Branch, s.Lease
+			cur.TargetRef, cur.BaseSHA = s.TargetRef, s.BaseSHA
 			return m.event(cur, "opened", "seigo", "Shadow copies are ready", map[string]any{"base_sha": cur.BaseSHA})
 		})
 	}
@@ -344,17 +348,20 @@ func (m *Manager) build(ctx context.Context, app config.ShadowApp, s *Session) (
 		}
 	}
 	if s.Surfaces.Code {
-		if err := m.fence(ctx, s); err != nil {
-			return nil, err
-		}
 		base, err := reconcile.ResolveCommit(ctx, app.Repository, app.TargetRef)
 		if err != nil {
 			return nil, err
 		}
-		s.TargetRef, s.BaseSHA, s.Branch = app.TargetRef, base, "seigo/shadow/"+s.ID
-		access.Repository = filepath.Join(m.dir(s.ID), "agent", "repo")
-		if err := reconcile.CloneShadow(ctx, app.Repository, access.Repository, app.TargetRef, s.Branch, base); err != nil {
-			return nil, err
+		s.TargetRef, s.BaseSHA = app.TargetRef, base
+		if s.GitRemote {
+			if err := reconcile.InitQuarantine(ctx, app.Repository, m.quarantine(s.ID)); err != nil {
+				return nil, err
+			}
+		} else {
+			access.Repository = filepath.Join(m.dir(s.ID), "agent", "repo")
+			if err := reconcile.CloneShadow(ctx, app.Repository, access.Repository, app.TargetRef, s.Branch, base); err != nil {
+				return nil, err
+			}
 		}
 	}
 	if s.Surfaces.Database {
@@ -398,7 +405,10 @@ func (m *Manager) destinations(app config.ShadowApp, on Surfaces) (map[string]st
 	}
 	if on.API {
 		for _, a := range app.API {
-			out["api:"+a.Target] = digest("seigo.shadow-destination.v1", []any{"api", m.TargetURL(a.Target)})
+			var err error
+			if out["api:"+a.Target], err = digest("seigo.shadow-destination.v1", []any{"api", m.TargetURL(a.Target)}); err != nil {
+				return nil, err
+			}
 		}
 	}
 	return out, nil
@@ -420,9 +430,12 @@ func (m *Manager) checkCreator(s *Session) error {
 	return nil
 }
 
-// fence takes or renews the session's write scopes. gitfence leases last five
-// minutes, so this warns two agents about overlapping work early; the merge
-// and the compare-and-swap of the ref are what protect production.
+// fence takes the session's write scopes for a promotion. Sessions do not hold
+// them before: agents may rehearse and verify overlapping work at the same
+// time, and the scope check, the merge and the compare-and-swap of the ref
+// decide what may land. The lease keeps two promotions from doing that work
+// for nothing. Agents that want an earlier warning take a lease of their own
+// (POST /v1/gitfence/acquire).
 func (m *Manager) fence(ctx context.Context, s *Session) error {
 	if s.Lease != nil {
 		if err := m.Fence.Release(ctx, s.Lease); err != nil {
@@ -541,7 +554,7 @@ func (m *Manager) Discard(ctx context.Context, c Caller, id string) (*Session, e
 	if err != nil {
 		return nil, err
 	}
-	if !slices.Contains([]string{StatePromoted, StatePartial, StateDiscarded}, s.State) {
+	if !s.finished() {
 		if _, err := m.update(ctx, id, "", func(cur *Session) error {
 			if m.busy(cur) {
 				return ErrBusy
@@ -613,8 +626,12 @@ func (m *Manager) SetChanges(ctx context.Context, c Caller, id string, changes [
 				return fmt.Errorf("%w: %s: %w", ErrInvalid, ch.Name, err)
 			}
 		}
+		d, err := changesDigest(changes)
+		if err != nil {
+			return err
+		}
 		s.Changes = changes
-		return m.event(s, "changes_set", c.Principal, "Database changes replaced", map[string]any{"count": len(changes), "changes_digest": changesDigest(changes)})
+		return m.event(s, "changes_set", c.Principal, "Database changes replaced", map[string]any{"count": len(changes), "changes_digest": d})
 	})
 	if err != nil {
 		return nil, err
@@ -622,11 +639,20 @@ func (m *Manager) SetChanges(ctx context.Context, c Caller, id string, changes [
 	return s.view(), nil
 }
 
-func changesDigest(c []Change) string {
+func changesDigest(c []Change) (string, error) {
 	return digest("seigo.shadow-changes.v1", append([]Change{}, c...))
 }
-func intentsDigest(i []Intent) string {
+func intentsDigest(i []Intent) (string, error) {
 	return digest("seigo.shadow-intents.v1", append([]Intent{}, i...))
+}
+
+func isChanges(want string, c []Change) bool {
+	got, err := changesDigest(c)
+	return err == nil && got == want
+}
+func isIntents(want string, i []Intent) bool {
+	got, err := intentsDigest(i)
+	return err == nil && got == want
 }
 
 // Rehearsal is the simulated answer to an API call.
@@ -662,14 +688,24 @@ func (m *Manager) Rehearse(ctx context.Context, c Caller, id string, call Intent
 			return violate("denied by the target's policy")
 		}
 		rule, calls := app.API[i], 0
-		op := in.operation()
+		op, err := in.operation()
+		if err != nil {
+			return err
+		}
+		if _, err := intentsDigest([]Intent{in}); err != nil { // or no witness could cover it
+			return err
+		}
 		in.Explicit = in.Key != ""
 		for _, old := range s.Intents {
 			if old.Target != in.Target {
 				continue
 			}
 			calls++
-			sameOp, sameKey := old.operation() == op, in.Explicit && old.Explicit && old.Key == in.Key
+			oldOp, err := old.operation()
+			if err != nil {
+				return err
+			}
+			sameOp, sameKey := oldOp == op, in.Explicit && old.Explicit && old.Key == in.Key
 			switch {
 			case sameOp && (sameKey || !in.Explicit && !old.Explicit): // a retry
 				*r = simulate(rule, s.ID, old)
@@ -725,10 +761,27 @@ func (m *Manager) ResetRehearsal(ctx context.Context, c Caller, id string) (*Ses
 }
 
 // policyRev changes when the app's rules or a target's policy change.
-func (m *Manager) policyRev(app config.ShadowApp) string {
+func (m *Manager) policyRev(app config.ShadowApp) (string, error) {
 	revs := map[string]string{}
 	for _, a := range app.API {
 		revs[a.Target] = m.PolicyRevision(a.Target)
 	}
 	return digest("seigo.shadow-policy.v1", map[string]any{"app": app, "targets": revs})
+}
+
+// Stored reads a session without a manager, for offline export. The caller
+// checks what it relies on: see Session.CheckReceipt.
+func Stored(ctx context.Context, st store.Backend, id string) (*Session, error) {
+	raw, ok, err := st.GetKV(ctx, kvNamespace, id)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, ErrNotFound
+	}
+	s := &Session{}
+	if err := json.Unmarshal(raw, s); err != nil {
+		return nil, fmt.Errorf("shadow: session %s is unreadable", id)
+	}
+	return s, nil
 }

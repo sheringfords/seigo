@@ -191,14 +191,14 @@ func TestCorpusPrefersRules(t *testing.T) {
 	x := Exchange{Kind: kindHTTP, Method: "GET", Path: "/a", Expect: Expect{Status: 200}}
 	other := x
 	other.Path = "/b"
-	items := []TrafficItem{{ID: x.requestID(), Exchange: x}, {ID: other.requestID(), Exchange: other}}
+	items := []TrafficItem{{ID: must(x.requestID()), Exchange: x}, {ID: must(other.requestID()), Exchange: other}}
 	for _, c := range []struct {
 		expect Expect
 		total  int
 	}{{Expect{Status: 404}, 2}, {Expect{Status: 200, Body: json.RawMessage(`{}`)}, 2}, {Expect{Status: 200, Required: []string{"$.a"}}, 3}} {
 		f := x
 		f.Expect = c.expect
-		if got := corpus(items, []Rule{{ID: "r", Fixture: &f}}); len(got) != c.total || got[0].RuleID != "r" {
+		if got, err := corpus(items, []Rule{{ID: "r", Fixture: &f}}); err != nil || len(got) != c.total || got[0].RuleID != "r" {
 			t.Errorf("%+v: %+v", c.expect, got)
 		}
 	}

@@ -57,6 +57,7 @@ of them out of the store is a security bug.**
 |---|---|---|
 | Signature of a lease, with its scope, caveats and ancestors | `lease.VerifyOffline` | Whether it is revoked or has calls left. Expiry is judged by the reader's clock. |
 | Signed run evidence and receipts | `proof.VerifyBundleWithKeys`, `protocol.VerifyReceiptWithKeys` | Whether more happened afterwards |
+| [Execution witness](witness-v1.md) | `witness.Verify`, `tools/execution-witness-verify.mjs` | Whether you should trust the key: that is your pin. Whether another witness was withheld |
 | Merkle epoch roots | `proof.VerifyEpochRootChain` | Whether the tail is cut, unless you hold a later head |
 | Shadow witness, receipt and evidence bundle | `shadow.Witness.Verify`, `shadow.Receipt.Verify`, `evidence.Requirement.Verify` | Whether production still is what was tested. A bundle's age is judged by the reader's clock. |
 | Joining labels: data only gains them | `ifc.LabelSet.Join` | Whether you know all labels: a stale set is too small. Enforcement reads the store. |

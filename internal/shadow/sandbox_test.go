@@ -294,7 +294,7 @@ func TestSandboxProfileRefusesReplayAndPostgres(t *testing.T) {
 	} {
 		o := workOrder{Schema: orderSchema, WorkerID: "w", Command: []string{"true"}, TimeoutMS: 1000, Nonce: randomHex(16), Expires: time.Now().UTC().Add(orderValidity)}
 		change(&o)
-		o.Signature = signWith(j.key, o.digest())
+		o.Signature = signed(j.key, o)
 		raw, err := json.Marshal(o)
 		if err != nil {
 			t.Fatal(err)

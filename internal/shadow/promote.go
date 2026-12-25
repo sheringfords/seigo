@@ -78,13 +78,22 @@ func (m *Manager) Promote(ctx context.Context, c Caller, id string) (*Session, e
 	}
 	if runErr != nil {
 		resumable := !errors.Is(runErr, ErrNotApplied)
+		if !resumable && s.Lease != nil { // others need not wait until it expires
+			if err := m.Fence.Release(ctx, s.Lease); err == nil {
+				s.Lease = nil
+			}
+		}
 		_, err := m.update(ctx, id, nonce, func(cur *Session) error {
 			cur.Op, cur.Lease = nil, s.Lease
 			if resumable {
 				return m.event(cur, "promotion_paused", c.Principal, "Promotion is not finished and can be resumed", nil)
 			}
 			cur.State = StateOpen
-			cur.Witness = nil
+			if errors.Is(runErr, ErrConflict) { // it only had to wait: the candidate was not judged
+				cur.State = StateVerified
+			} else {
+				cur.Witness = nil
+			}
 			cur.PlannedCommit, cur.Committing, cur.Dispatching = "", false, false
 			cur.Results, cur.Steward = nil, ""
 			return m.event(cur, "promotion_refused", c.Principal, "Promotion refused; production is unchanged", nil)
@@ -101,6 +110,8 @@ type promotion struct {
 	nonce     string
 	steward   string
 	isSteward bool
+	// witness is the digest of the session's witness, once that is checked.
+	witness string
 }
 
 // refuse wraps an error raised while production is still unchanged.
@@ -258,7 +269,7 @@ func (p *promotion) record(ctx context.Context, fn func(*Session)) error {
 }
 
 func (p *promotion) commitMessage() string {
-	return "Promote shadow session " + p.s.ID + "\n\nSeigo-Witness: " + p.s.Witness.Digest()
+	return "Promote shadow session " + p.s.ID + "\n\nSeigo-Witness: " + p.witness
 }
 
 // codeLanded asks Git whether the recorded commit, and no other, is on the
@@ -295,8 +306,12 @@ func (p *promotion) checkWitness() error {
 	if err := w.Verify(p.m.Identity.PublicKey); err != nil {
 		return err
 	}
+	var err error
+	if p.witness, err = w.Digest(); err != nil {
+		return err
+	}
 	if w.SessionID != s.ID || w.App != s.App || w.Tenant != s.Tenant || w.CreatedBy != s.CreatedBy || w.CreatorEnrollment != s.CreatorEnrollment || w.Surfaces != s.Surfaces ||
-		w.ChangesDigest != changesDigest(s.Changes) || w.IntentsDigest != intentsDigest(s.Intents) {
+		!isChanges(w.ChangesDigest, s.Changes) || !isIntents(w.IntentsDigest, s.Intents) {
 		return ErrWitness
 	}
 	if s.Surfaces.Code && (w.Build == nil || w.Repository != p.app.Repository || w.TargetRef != p.app.TargetRef) {
@@ -309,7 +324,11 @@ func (p *promotion) checkWitness() error {
 // not apply once production has changed: stopping half way would be worse.
 func (p *promotion) checkCurrent(ctx context.Context) error {
 	w := p.s.Witness
-	if w.PolicyRev != p.m.policyRev(p.app) || w.AuthorityIncarnation != p.m.Identity.AuthorityIncarnation {
+	rev, err := p.m.policyRev(p.app)
+	if err != nil {
+		return err
+	}
+	if w.PolicyRev != rev || w.AuthorityIncarnation != p.m.Identity.AuthorityIncarnation {
 		return ErrWitness
 	}
 	// A rule or fixture added since verification was never checked here.
@@ -372,7 +391,9 @@ func (p *promotion) applyToProduction(ctx context.Context, conn *dbConn) error {
 	if err != nil {
 		return err
 	}
-	if before.schemaDigest() != w.SchemaBefore {
+	if d, err := before.schemaDigest(); err != nil {
+		return err
+	} else if d != w.SchemaBefore {
 		return errors.New("the production schema changed since the snapshot; create a new session")
 	}
 	if owners, err := conn.owners(ctx); err != nil {
@@ -388,7 +409,9 @@ func (p *promotion) applyToProduction(ctx context.Context, conn *dbConn) error {
 	if err != nil {
 		return err
 	}
-	if after.schemaDigest() != w.SchemaAfter {
+	if d, err := after.schemaDigest(); err != nil {
+		return err
+	} else if d != w.SchemaAfter {
 		return errors.New("the changes produced a different schema than in the shadow")
 	}
 	if d := diffStates(before, after, deleted, cfg.AllowDestructive); len(d.Destructive) > 0 {
@@ -455,6 +478,12 @@ func (p *promotion) dispatch(ctx context.Context) (complete bool, err error) {
 	if m.crashAt("before-api") {
 		return false, errCrashed
 	}
+	ops := make([]string, len(s.Intents))
+	for i, in := range s.Intents {
+		if ops[i], err = in.operation(); err != nil {
+			return false, p.unknown(err)
+		}
+	}
 	for i, in := range s.Intents {
 		// The rules may have changed since the promotion started.
 		err := p.checkDestinations()
@@ -468,14 +497,14 @@ func (p *promotion) dispatch(ctx context.Context) (complete bool, err error) {
 			return false, p.unknown(fmt.Errorf("API call %d: %w", in.Seq, err))
 		}
 		res := m.Dispatch(ctx, s.CreatedBy, s.Tenant, s.CreatorEnrollment, in)
-		res.Seq, res.Target, res.Key, res.Operation = in.Seq, in.Target, in.Key, in.operation()
+		res.Seq, res.Target, res.Key, res.Operation = in.Seq, in.Target, in.Key, ops[i]
 		if m.crashAt(fmt.Sprintf("after-api-%d", in.Seq)) {
 			return false, errCrashed
 		}
 		results = append(results, res)
 		if res.Outcome == OutcomeFailed {
-			for _, rest := range s.Intents[i+1:] {
-				results = append(results, CallResult{Seq: rest.Seq, Target: rest.Target, Key: rest.Key, Operation: rest.operation(), Outcome: OutcomeNotSent})
+			for j, rest := range s.Intents[i+1:] {
+				results = append(results, CallResult{Seq: rest.Seq, Target: rest.Target, Key: rest.Key, Operation: ops[i+1+j], Outcome: OutcomeNotSent})
 			}
 			return false, save()
 		}
@@ -492,7 +521,7 @@ func (p *promotion) dispatch(ctx context.Context) (complete bool, err error) {
 func (p *promotion) finish(ctx context.Context, complete bool) error {
 	m, s, w := p.m, p.s, p.s.Witness
 	r := &Receipt{Schema: receiptSchema, SessionID: s.ID, App: s.App, Tenant: s.Tenant, CreatedBy: s.CreatedBy, Steward: p.steward,
-		WitnessDigest: w.Digest(), Complete: complete, API: s.Results, PromotedAt: m.timestamp(),
+		WitnessDigest: p.witness, Complete: complete, API: s.Results, PromotedAt: m.timestamp(),
 		AuthorityIncarnation: m.Identity.AuthorityIncarnation, KeyID: m.Identity.KeyID}
 	if s.Surfaces.Code {
 		r.Code = &CodeResult{TargetRef: w.TargetRef, BaseSHA: w.BaseSHA, CombinedTree: w.CombinedTree, Commit: s.Commit}
@@ -512,14 +541,20 @@ func (p *promotion) finish(ctx context.Context, complete bool) error {
 			r.Evidence[e.Name] = d
 		}
 	}
-	r.Signature = sign(m.Identity, r.digest())
-	_, err := m.update(ctx, s.ID, p.nonce, func(cur *Session) error {
+	d, err := r.Digest()
+	if err == nil {
+		r.Signature, err = signWith(m.Identity.PrivateKey, d, nil)
+	}
+	if err != nil {
+		return p.unknown(err)
+	}
+	_, err = m.update(ctx, s.ID, p.nonce, func(cur *Session) error {
 		cur.State, cur.Op, cur.Receipt, cur.Steward = StatePromoted, nil, r, p.steward
 		cur.Results, cur.Commit, cur.Lease = s.Results, s.Commit, s.Lease
 		if !complete {
 			cur.State = StatePartial
 		}
-		return m.event(cur, "promoted", p.steward, "Promoted to production", map[string]any{"receipt_digest": r.digest(), "complete": complete})
+		return m.event(cur, "promoted", p.steward, "Promoted to production", map[string]any{"receipt_digest": d, "complete": complete})
 	})
 	if err != nil {
 		return p.unknown(err)

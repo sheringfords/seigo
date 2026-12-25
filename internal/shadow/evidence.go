@@ -9,8 +9,9 @@ import (
 	"github.com/sheringfords/seigo/internal/evidence"
 )
 
-func subject(s *Session) evidence.Subject {
-	return evidence.Subject{App: s.App, SessionID: s.ID, WitnessDigest: s.Witness.Digest()}
+func subject(s *Session) (evidence.Subject, error) {
+	d, err := s.Witness.Digest()
+	return evidence.Subject{App: s.App, SessionID: s.ID, WitnessDigest: d}, err
 }
 
 // SubmitEvidence stores the bundle of an external test engine for a verified
@@ -43,7 +44,11 @@ func (m *Manager) SubmitEvidence(ctx context.Context, c Caller, id string, b evi
 		if cur.State != StateVerified || cur.Witness == nil {
 			return fmt.Errorf("%w (it is %s; verify first, evidence is about the witness)", ErrState, cur.State)
 		}
-		if err := req.Verify(b, subject(cur), m.Now()); err != nil {
+		about, err := subject(cur)
+		if err != nil {
+			return err
+		}
+		if err := req.Verify(b, about, m.Now()); err != nil {
 			return fmt.Errorf("%w: %w", ErrInvalid, err)
 		}
 		if old, ok := cur.Evidence[b.Name]; ok && old.Subject == b.Subject {
@@ -86,6 +91,13 @@ func requirement(app config.ShadowApp, name string) (evidence.Requirement, error
 // session's witness. The signatures are checked again: the store is not
 // trusted with them.
 func (m *Manager) checkEvidence(app config.ShadowApp, s *Session) error {
+	if len(app.Evidence) == 0 {
+		return nil
+	}
+	about, err := subject(s)
+	if err != nil {
+		return err
+	}
 	var errs []error
 	for _, e := range app.Evidence {
 		req, err := e.Requirement()
@@ -93,11 +105,11 @@ func (m *Manager) checkEvidence(app config.ShadowApp, s *Session) error {
 			return err
 		}
 		b, ok := s.Evidence[e.Name]
-		if !ok || b.Subject != s.Witness.Digest() {
+		if !ok || b.Subject != about.WitnessDigest {
 			errs = append(errs, fmt.Errorf("evidence %q is missing for this candidate", e.Name))
 			continue
 		}
-		if err = req.Verify(b, subject(s), m.Now()); err == nil {
+		if err = req.Verify(b, about, m.Now()); err == nil {
 			err = req.Satisfied(b, m.Now())
 		}
 		if err != nil {
