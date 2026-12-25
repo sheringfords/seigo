@@ -137,6 +137,7 @@ func (s *Server) registerShadowRoutes() {
 	s.mux.HandleFunc("POST /v1/shadow/sessions/{id}/replay", s.shadowAction(RoleAgent, s.shadow.Replay))
 	s.mux.HandleFunc("POST /v1/shadow/sessions/{id}/evidence", s.handleShadowEvidence)
 	s.registerShadowGuardRoutes()
+	s.mux.HandleFunc(gitPrefix, s.handleGit)
 }
 
 // handleShadowEvidence takes the signed bundle of an external test engine.
@@ -206,8 +207,9 @@ func (s *Server) writeShadow(w http.ResponseWriter, status int, sess *shadow.Ses
 		{shadow.ErrIncomplete, 409, "promotion_incomplete"},
 		{reconcile.ErrBaseDrift, 409, "base_moved"},
 		{shadow.ErrWitness, 409, "witness_invalid"},
-		{shadow.ErrNotApplied, 409, "promotion_refused"},
 		{shadow.ErrConflict, 409, "scope_conflict"},
+		{shadow.ErrNotApplied, 409, "promotion_refused"},
+		{shadow.ErrQuota, 429, "session_quota"},
 		{shadow.ErrBusy, 409, "busy"},
 		{shadow.ErrState, 409, "wrong_state"},
 		{shadow.ErrInvalid, 400, "invalid_request"},
@@ -241,6 +243,9 @@ func (s *Server) handleShadowCreate(w http.ResponseWriter, r *http.Request) {
 	out := map[string]any{"session": sess, "access": access}
 	if sess.Surfaces.API {
 		out["api_base"] = "/v1/shadow/sessions/" + sess.ID + "/api"
+	}
+	if sess.GitRemote {
+		out["git_remote"], out["git_branch"] = gitPrefix+sess.App+".git", sess.Branch
 	}
 	w.Header().Set("Cache-Control", "no-store") // access holds a shadow password
 	writeJSON(w, http.StatusCreated, out)

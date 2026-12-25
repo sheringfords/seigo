@@ -19,7 +19,37 @@ import (
 // ShadowConfig configures Shadow Production: isolated rehearsals of code,
 // database and external API changes that an operator can promote.
 type ShadowConfig struct {
-	Apps map[string]ShadowApp `yaml:"apps"`
+	Apps   map[string]ShadowApp `yaml:"apps"`
+	Limits ShadowLimits         `yaml:"limits,omitempty"`
+}
+
+// ShadowLimits bounds the live sessions: those whose copies still exist. Each
+// holds a full copy of the repository and the database.
+type ShadowLimits struct {
+	// MaxLiveSessions is for the whole server (default 128).
+	MaxLiveSessions int `yaml:"max_live_sessions,omitempty"`
+	// MaxLiveSessionsPerPrincipal keeps one agent from taking every place
+	// (default 32).
+	MaxLiveSessionsPerPrincipal int `yaml:"max_live_sessions_per_principal,omitempty"`
+	// MaxLiveSessionsPerTenant does the same for a tenant with many agents
+	// (default: only the other limits).
+	MaxLiveSessionsPerTenant int `yaml:"max_live_sessions_per_tenant,omitempty"`
+}
+
+// Total returns max_live_sessions or its default.
+func (l ShadowLimits) Total() int {
+	if l.MaxLiveSessions == 0 {
+		return 128
+	}
+	return l.MaxLiveSessions
+}
+
+// PerPrincipal returns max_live_sessions_per_principal or its default.
+func (l ShadowLimits) PerPrincipal() int {
+	if l.MaxLiveSessionsPerPrincipal == 0 {
+		return 32
+	}
+	return l.MaxLiveSessionsPerPrincipal
 }
 
 // ShadowApp is one application (or one non-coding agent's workspace). Each
@@ -35,6 +65,11 @@ type ShadowApp struct {
 	// TargetRef the branch that promotion advances (refs/heads/...).
 	Repository string `yaml:"repository,omitempty"`
 	TargetRef  string `yaml:"target_ref,omitempty"`
+	// GitRemote serves the app at /git/<app>.git: agents of the tenant clone
+	// the target branch from there and push candidates to it, which become
+	// shadow sessions. Off by default, because it sends the target branch with
+	// its history to every agent of the tenant.
+	GitRemote bool `yaml:"git_remote,omitempty" json:",omitempty"`
 	// WriteScopes are the gitfence scopes a session may change
 	// (default: repo:<app>, the whole repository).
 	WriteScopes []string `yaml:"write_scopes,omitempty"`
@@ -288,6 +323,9 @@ func (c *Config) validateShadow() error {
 	if c.Shadow == nil {
 		return nil
 	}
+	if l := c.Shadow.Limits; min(l.MaxLiveSessions, l.MaxLiveSessionsPerPrincipal, l.MaxLiveSessionsPerTenant) < 0 {
+		return errors.New("shadow limits must not be negative")
+	}
 	for name, app := range c.Shadow.Apps {
 		if !validActionName.MatchString(name) {
 			return fmt.Errorf("invalid shadow app name %q", name)
@@ -338,8 +376,8 @@ func (c *Config) validateShadowApp(a ShadowApp) error {
 		if a.MigrationsDir != "" && (!filepath.IsLocal(a.MigrationsDir) || filepath.Clean(a.MigrationsDir) != a.MigrationsDir) {
 			return fmt.Errorf("migrations_dir %q must be a clean relative path", a.MigrationsDir)
 		}
-	} else if a.TargetRef != "" || a.MigrationsDir != "" || len(a.WriteScopes) > 0 {
-		return errors.New("target_ref, migrations_dir and write_scopes need a repository")
+	} else if a.TargetRef != "" || a.MigrationsDir != "" || len(a.WriteScopes) > 0 || a.GitRemote {
+		return errors.New("target_ref, migrations_dir, write_scopes and git_remote need a repository")
 	}
 	if db := a.Database; db != nil {
 		switch db.Driver {

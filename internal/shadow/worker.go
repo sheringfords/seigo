@@ -82,13 +82,21 @@ type workOrder struct {
 	Signature string `json:"signature"`
 }
 
-func (o workOrder) digest() string {
+func (o workOrder) digest() (string, error) {
 	o.Signature = ""
+	if o.Replay != nil {
+		job := *o.Replay
+		job.Items = slices.Clone(job.Items)
+		for i := range job.Items {
+			job.Items[i].Exchange = job.Items[i].Exchange.bound()
+		}
+		o.Replay = &job
+	}
 	return digest(orderSchema, o)
 }
 
 // commandDigest names what an order runs.
-func commandDigest(command []string, replay *replayJob) string {
+func commandDigest(command []string, replay *replayJob) (string, error) {
 	var serve []string
 	if replay != nil {
 		serve = replay.Config.ServeCommand
@@ -123,9 +131,14 @@ type Attestation struct {
 	Signature       string   `json:"signature"`
 }
 
-func (a Attestation) digest() string {
+func (a Attestation) digest() (string, error) {
 	a.Signature = ""
 	return digest(attestationSchema, a)
+}
+
+func (a Attestation) is(want string) bool {
+	got, err := a.digest()
+	return err == nil && got == want
 }
 
 // WorkerRef names the worker behind a witness and its signed statement.
@@ -160,17 +173,25 @@ func (m *Manager) accept(ctx context.Context, o workOrder, a *Attestation) (*Wor
 	if err != nil || len(pub) != ed25519.PublicKeySize || a.Schema != attestationSchema {
 		return nil, errors.New("it is malformed")
 	}
-	ref := &WorkerRef{ID: o.WorkerID, Incarnation: a.Incarnation, Thumbprint: lease.KeyThumbprint(pub), Attestation: a.digest()}
+	d, err := a.digest()
+	if err != nil {
+		return nil, errors.New("it is malformed")
+	}
+	order, err := o.digest()
+	if err != nil {
+		return nil, err
+	}
+	ref := &WorkerRef{ID: o.WorkerID, Incarnation: a.Incarnation, Thumbprint: lease.KeyThumbprint(pub), Attestation: d}
 	if a.WorkerID != o.WorkerID {
 		return nil, errors.New("it comes from another worker")
 	}
 	if err := m.checkWorker(o.WorkerID, a.Incarnation, ref.Thumbprint); err != nil {
 		return nil, err
 	}
-	if !checkSignature(pub, a.digest(), a.Signature) {
+	if !checkSignature(pub, d, a.Signature) {
 		return nil, errors.New("its signature is invalid")
 	}
-	if a.OrderDigest != o.digest() || a.SessionID != o.SessionID || a.Candidate != o.Candidate || a.CommandDigest != o.CommandDigest {
+	if a.OrderDigest != order || a.SessionID != o.SessionID || a.Candidate != o.Candidate || a.CommandDigest != o.CommandDigest {
 		return nil, errors.New("it answers another order")
 	}
 	// The worker must say what became of everything that it was asked to run.
@@ -180,7 +201,13 @@ func (m *Manager) accept(ctx context.Context, o workOrder, a *Attestation) (*Wor
 	if (a.Replay != nil) != (o.Replay != nil) && (a.Replay != nil || len(a.Failures) == 0) {
 		return nil, errors.New("it does not say how the replay ended")
 	}
-	if rep := a.Replay; rep != nil && (rep.Digest != rep.digest() || rep.Candidate != o.Candidate || rep.Corpus != o.Replay.corpus() ||
+	sent := ""
+	if o.Replay != nil {
+		if sent, err = o.Replay.corpus(); err != nil {
+			return nil, err
+		}
+	}
+	if rep := a.Replay; rep != nil && (!rep.is(rep.Digest) || rep.Candidate != o.Candidate || rep.Corpus != sent ||
 		rep.Total != len(o.Replay.Items) || rep.Passed < 0 || rep.Passed > rep.Total ||
 		len(rep.Regressions) != min(maxRegressions, rep.Total-rep.Passed)) {
 		return nil, errors.New("its replay report is inconsistent")
@@ -195,7 +222,11 @@ func (m *Manager) accept(ctx context.Context, o workOrder, a *Attestation) (*Wor
 // runOnWorker has the app's worker run the verification command and the
 // replay, and puts what it attests into the report and the witness.
 func (m *Manager) runOnWorker(ctx context.Context, app config.ShadowApp, s *Session, job *replayJob, command bool, changes []Change, copyDB dbAccess, r *Report, w *Witness) error {
-	o := workOrder{Schema: orderSchema, WorkerID: app.VerifierWorkerID, SessionID: s.ID, Candidate: candidateDigest(s.ID, w.CombinedTree, changes),
+	candidate, err := candidateDigest(s.ID, w.CombinedTree, changes)
+	if err != nil {
+		return err
+	}
+	o := workOrder{Schema: orderSchema, WorkerID: app.VerifierWorkerID, SessionID: s.ID, Candidate: candidate,
 		Replay: job, Driver: copyDB.Driver, InTree: s.Surfaces.Code}
 	limit, err := app.VerifyTimeoutDuration()
 	if err != nil {
@@ -207,7 +238,9 @@ func (m *Manager) runOnWorker(ctx context.Context, app config.ShadowApp, s *Sess
 	if len(o.Command) == 0 && job == nil {
 		return nil
 	}
-	o.CommandDigest = commandDigest(o.Command, job)
+	if o.CommandDigest, err = commandDigest(o.Command, job); err != nil {
+		return err
+	}
 	dir, err := os.MkdirTemp("", "seigo-order-*")
 	if err != nil {
 		return err
@@ -295,7 +328,10 @@ func (m *Manager) order(ctx context.Context, app config.ShadowApp, o workOrder, 
 		}
 	}
 	o.Nonce, o.Expires = randomHex(16), time.Now().UTC().Add(orderValidity) // the hosts' clocks, not a test's
-	o.Signature = sign(m.Identity, o.digest())
+	d, err := o.digest()
+	if o.Signature, err = signWith(m.Identity.PrivateKey, d, err); err != nil {
+		return nil, nil, err
+	}
 	raw, err := json.Marshal(o)
 	if err != nil {
 		return nil, nil, err
@@ -561,7 +597,7 @@ func (k *Worker) admit(raw []byte) (*workOrder, error) {
 	if err := dec.Decode(o); err != nil || o.Schema != orderSchema {
 		return nil, errors.New("the order is malformed")
 	}
-	if !checkSignature(k.Authority, o.digest(), o.Signature) {
+	if d, err := o.digest(); err != nil || !checkSignature(k.Authority, d, o.Signature) {
 		return nil, errors.New("the order is not signed by the server this worker serves")
 	}
 	now := time.Now()
@@ -707,9 +743,14 @@ func receive(r io.Reader, file string, want blob) error {
 // run carries out an admitted order. An error is the worker's problem; what
 // the candidate did wrong is in the attestation.
 func (k *Worker) run(ctx context.Context, o *workOrder, dir string) (*Attestation, error) {
+	command, err1 := commandDigest(o.Command, o.Replay)
+	order, err2 := o.digest()
+	if err := errors.Join(err1, err2); err != nil {
+		return nil, err
+	}
 	a := &Attestation{Schema: attestationSchema, WorkerID: k.ID, Incarnation: k.Incarnation,
 		PublicKey: base64.StdEncoding.EncodeToString(k.Key.Public().(ed25519.PublicKey)),
-		SessionID: o.SessionID, Candidate: o.Candidate, CommandDigest: commandDigest(o.Command, o.Replay), OrderDigest: o.digest()}
+		SessionID: o.SessionID, Candidate: o.Candidate, CommandDigest: command, OrderDigest: order}
 	r := &Report{}
 	var env []string
 	var access dbAccess
@@ -786,7 +827,7 @@ func (k *Worker) run(ctx context.Context, o *workOrder, dir string) (*Attestatio
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		if a.Output = proof.RedactTextSecrets(string(out.b)); err != nil {
+		if a.Output = out.text(); err != nil {
 			r.fail("the verification command did not finish")
 		} else {
 			a.ExitCode = &code
@@ -819,7 +860,7 @@ func (k *Worker) run(ctx context.Context, o *workOrder, dir string) (*Attestatio
 			return nil, err
 		}
 		if a.Replay == nil || a.Replay.Passed != a.Replay.Total {
-			a.ServeOutput = proof.RedactTextSecrets(string(out.b))
+			a.ServeOutput = out.text()
 		}
 	}
 	a.Failures, a.IssuedAt = r.Failures, time.Now().UTC().Format(time.RFC3339Nano)
@@ -907,7 +948,10 @@ func contentDigest(ctx context.Context, access dbAccess) (string, error) {
 	}
 	defer conn.rollback()
 	st, err := conn.state(ctx, true)
-	return st.digest(), err
+	if err != nil {
+		return "", err
+	}
+	return st.digest()
 }
 
 func verifierTLS(app config.ShadowApp) (*tls.Config, error) {

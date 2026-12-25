@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math/big"
 	"net/url"
 	"os"
@@ -84,7 +85,12 @@ func openDatabase(c *config.ShadowDatabase) (database, error) {
 		if d.promotionDSN, _, cfg, err = readDSN(c.PromotionDSNEnv); err != nil {
 			return nil, err
 		}
-		if pgIdentity(cfg) != pgIdentity(d.cfg) {
+		here, err1 := pgIdentity(d.cfg)
+		there, err2 := pgIdentity(cfg)
+		if err := errors.Join(err1, err2); err != nil {
+			return nil, err
+		}
+		if here != there {
 			return nil, fmt.Errorf("shadow: %s and %s name different databases", c.DSNEnv, c.PromotionDSNEnv)
 		}
 		d.restricted = true
@@ -120,7 +126,7 @@ func parseDSN(env, dsn string) (string, *url.URL, *pgx.ConnConfig, error) {
 }
 
 // pgIdentity covers the one host and database of the DSN, and no credential.
-func pgIdentity(cfg *pgx.ConnConfig) string {
+func pgIdentity(cfg *pgx.ConnConfig) (string, error) {
 	return digest("seigo.shadow-destination.v1", []any{"postgres", fmt.Sprintf("%s:%d", cfg.Host, cfg.Port), cfg.Database})
 }
 
@@ -262,8 +268,19 @@ type dbState struct {
 	Sequences map[string]string `json:"sequences,omitempty"`
 }
 
-func (s dbState) schemaDigest() string { return digest("seigo.shadow-schema.v1", s.Schema) }
-func (s dbState) digest() string       { return digest("seigo.shadow-db.v1", s) }
+func (s dbState) schemaDigest() (string, error) { return digest("seigo.shadow-schema.v1", s.Schema) }
+
+// digest covers lists, not maps: two tables may differ only in case.
+func (s dbState) digest() (string, error) {
+	tables, sequences := [][]any{}, [][]string{}
+	for _, name := range slices.Sorted(maps.Keys(s.Tables)) {
+		tables = append(tables, []any{name, s.Tables[name]})
+	}
+	for _, name := range slices.Sorted(maps.Keys(s.Sequences)) {
+		sequences = append(sequences, []string{name, s.Sequences[name]})
+	}
+	return digest("seigo.shadow-db.v2", []any{s.Schema, tables, sequences})
+}
 
 // Every query returns one text column that describes one schema object.
 var pgSchemaQueries = []string{
@@ -389,7 +406,8 @@ func (c *dbConn) owners(ctx context.Context) (string, error) {
 		return "", err
 	}
 	slices.Sort(lines)
-	return digest("seigo.shadow-owners.v1", append([]string{}, lines...)), restorePath()
+	d, err := digest("seigo.shadow-owners.v1", append([]string{}, lines...))
+	return d, errors.Join(err, restorePath())
 }
 
 // productionOwners reads the owners in a transaction of its own.
@@ -572,7 +590,7 @@ func (d sqliteDB) identity() (string, error) {
 	if err != nil {
 		return "", errors.New("shadow: cannot resolve the database file")
 	}
-	return digest("seigo.shadow-destination.v1", []any{"sqlite", path}), nil
+	return digest("seigo.shadow-destination.v1", []any{"sqlite", path})
 }
 
 func (d sqliteDB) snapshot(ctx context.Context, file string) error {
@@ -626,7 +644,7 @@ type pgDB struct {
 	restricted   bool
 }
 
-func (d pgDB) identity() (string, error) { return pgIdentity(d.cfg), nil }
+func (d pgDB) identity() (string, error) { return pgIdentity(d.cfg) }
 
 // promotion refuses roles that could do more than change this database. The
 // SQL gate is then not the only thing between an agent and the server.

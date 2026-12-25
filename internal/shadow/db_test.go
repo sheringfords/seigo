@@ -88,7 +88,7 @@ func TestPostgresDigests(t *testing.T) {
 		if owners, err = c.owners(ctx); err != nil {
 			t.Fatal(err)
 		}
-		return st.schemaDigest(), st.digest(), owners
+		return must(st.schemaDigest()), must(st.digest()), owners
 	}
 	for _, q := range []string{"CREATE ROLE digest_role", "CREATE TABLE digest_t (id serial)", "CREATE SEQUENCE digest_s",
 		"CREATE POLICY p ON digest_t USING (true)", "CREATE FUNCTION digest_f() RETURNS int LANGUAGE sql AS 'SELECT 1'",

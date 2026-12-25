@@ -200,7 +200,9 @@ func (m *Manager) Disengage(ctx context.Context, c Caller, req DisengageRequest,
 			d.Repro.Intents = s.Intents
 		}
 		if s.Witness != nil {
-			d.WitnessDigest = s.Witness.Digest()
+			if d.WitnessDigest, err = s.Witness.Digest(); err != nil {
+				return nil, err
+			}
 		}
 	}
 	secret := sensitive(app.Replay)
@@ -322,7 +324,16 @@ func (m *Manager) AddRule(ctx context.Context, c Caller, id string, req RuleRequ
 	if err != nil {
 		return nil, err
 	}
-	r.ID = digest("seigo.shadow-rule.v1", []any{r.Tenant, r.App, r.DisengagementID, r.Kind, r.SQL, r.API, r.Fixture})[:16]
+	var fixture *Exchange
+	if r.Fixture != nil {
+		x := r.Fixture.bound()
+		fixture = &x
+	}
+	ruleID, err := digest("seigo.shadow-rule.v1", []any{r.Tenant, r.App, r.DisengagementID, r.Kind, r.SQL, r.API, fixture})
+	if err != nil {
+		return nil, err
+	}
+	r.ID = ruleID[:16]
 	active, err := m.rules(ctx, r.Tenant, r.App)
 	if err != nil {
 		return nil, err
@@ -403,10 +414,18 @@ func (m *Manager) rulesInForce(ctx context.Context, tenant, app string) ([]Rule,
 	pinned := map[string]Exchange{}
 	for _, it := range items {
 		if it.Pinned {
-			pinned[it.ID] = it.Exchange
+			pinned[it.ID] = it.Exchange.bound()
 		}
 	}
-	return rules, digest("seigo.shadow-rules.v1", map[string]any{"rules": rules, "fixtures": pinned}), nil
+	bound := slices.Clone(rules)
+	for i, r := range bound {
+		if r.Fixture != nil {
+			x := r.Fixture.bound()
+			bound[i].Fixture = &x
+		}
+	}
+	d, err := digest("seigo.shadow-rules.v1", map[string]any{"rules": bound, "fixtures": pinned})
+	return rules, d, err
 }
 
 // Rules lists the active and retired rules of an app.

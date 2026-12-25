@@ -58,10 +58,13 @@ func CloneShadow(ctx context.Context, repo, dir, targetRef, branch, base string)
 
 func shadowRef(id string) string { return "refs/seigo/shadow/" + id }
 
-// ImportCandidate copies the candidate branch from the agent's clone into repo
+// ImportCandidate copies the candidate branch from clone, the agent's clone or
+// the session's quarantine, into repo
 // as refs/seigo/shadow/<id> and returns its commit ID. No branch moves.
 func ImportCandidate(ctx context.Context, repo, clone, branch, id string) (string, error) {
-	if _, err := os.Stat(filepath.Join(clone, ".git")); err != nil {
+	_, err1 := os.Stat(filepath.Join(clone, ".git"))
+	_, err2 := os.Stat(filepath.Join(clone, "HEAD")) // a bare repository
+	if err1 != nil && err2 != nil {
 		return "", errors.New("shadow: the candidate repository is missing")
 	}
 	if _, err := gitRun(ctx, repo, nil, "-c", "fetch.fsckObjects=true", "fetch", "--no-tags", "--no-write-fetch-head", "--no-auto-gc",

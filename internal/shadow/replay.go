@@ -44,6 +44,7 @@ const (
 	redacted         = "[REDACTED]"
 	ignored          = "[IGNORED]"
 	embedded         = "$json" // holds JSON that was encoded in a string
+	bodyText         = "$text" // holds a body that has no canonical form
 	kindHTTP         = "http"
 	kindMCP          = "mcp"
 	mediaJSON        = "application/json"
@@ -74,7 +75,27 @@ type Expect struct {
 	Required []string `json:"required,omitempty"`
 }
 
-func (x Exchange) requestID() string {
+// bound returns x as digests cover it. JSON may hold what RFC 8785 has no form
+// for, such as an integer beyond 2^53; an answer with such a body is covered as
+// the text of the body.
+func (x Exchange) bound() Exchange {
+	body := x.Expect.Body
+	if len(body) == 0 {
+		return x
+	}
+	if _, err := protocol.JCS(body); err != nil || bytes.Contains(body, []byte(bodyText)) {
+		text, err := json.Marshal(body) // as it is after any transport
+		if err == nil {
+			text, err = json.Marshal(map[string]string{bodyText: string(text)})
+		}
+		if err == nil {
+			x.Expect.Body = text
+		}
+	}
+	return x
+}
+
+func (x Exchange) requestID() (string, error) {
 	headers := x.Headers
 	if len(headers) == 0 {
 		headers = nil // stored without the field
@@ -122,9 +143,14 @@ type Regression struct {
 	Diffs   []string `json:"diffs"`
 }
 
-func (r ReplayReport) digest() string {
+func (r ReplayReport) digest() (string, error) {
 	r.Digest = ""
 	return digest("seigo.shadow-replay.v1", r)
+}
+
+func (r ReplayReport) is(want string) bool {
+	got, err := r.digest()
+	return err == nil && got == want
 }
 
 // --- Scrubbing and normalization ---
@@ -592,7 +618,11 @@ func (m *Manager) putTraffic(ctx context.Context, tenant, app, by string, x Exch
 	if err != nil {
 		return err
 	}
-	err = m.Guards.PutShadowTraffic(ctx, store.ShadowTraffic{Tenant: tenant, App: app, ID: x.requestID(), Pinned: pinned,
+	id, err := x.requestID()
+	if err != nil {
+		return err
+	}
+	err = m.Guards.PutShadowTraffic(ctx, store.ShadowTraffic{Tenant: tenant, App: app, ID: id, Pinned: pinned,
 		RecordedBy: by, RecordedAt: m.Now().UTC().Format(fixedWidthMicros), JSON: string(raw)}, cfg.Samples(), maxPinned)
 	if errors.Is(err, store.ErrShadowPinnedFull) {
 		return fmt.Errorf("%w: the app already has %d registered fixtures", ErrInvalid, maxPinned)
@@ -625,12 +655,16 @@ func (m *Manager) traffic(ctx context.Context, tenant, app string) ([]TrafficIte
 // corpus is the recorded traffic plus the fixtures of the active rules. A
 // fixture that says what the answer must be replaces a captured sample of the
 // same request: production may have been wrong when it was captured.
-func corpus(items []TrafficItem, rules []Rule) []TrafficItem {
+func corpus(items []TrafficItem, rules []Rule) ([]TrafficItem, error) {
 	var out []TrafficItem
 	decided := map[string]bool{}
 	for _, r := range rules {
 		if r.Fixture != nil {
-			it := TrafficItem{ID: r.Fixture.requestID(), Exchange: *r.Fixture, Pinned: true, RecordedBy: r.Steward, RecordedAt: r.CreatedAt, RuleID: r.ID}
+			id, err := r.Fixture.requestID()
+			if err != nil {
+				return nil, err
+			}
+			it := TrafficItem{ID: id, Exchange: *r.Fixture, Pinned: true, RecordedBy: r.Steward, RecordedAt: r.CreatedAt, RuleID: r.ID}
 			out = append(out, it)
 			decided[it.ID] = decided[it.ID] || len(it.Expect.Body) > 0
 			for _, x := range items {
@@ -645,7 +679,7 @@ func corpus(items []TrafficItem, rules []Rule) []TrafficItem {
 			out = append(out, it)
 		}
 	}
-	return out
+	return out, nil
 }
 
 // Traffic lists what a replay of the app sends.
@@ -661,7 +695,7 @@ func (m *Manager) Traffic(ctx context.Context, c Caller, app string) ([]TrafficI
 	if err != nil {
 		return nil, err
 	}
-	return corpus(items, rules), nil
+	return corpus(items, rules)
 }
 
 // RegisterTraffic pins a fixture that a steward wrote.
@@ -679,7 +713,11 @@ func (m *Manager) RegisterTraffic(ctx context.Context, c Caller, name string, x 
 	if err := m.putTraffic(ctx, c.Tenant, name, c.Principal, x, true, app.Replay); err != nil {
 		return nil, err
 	}
-	return &TrafficItem{ID: x.requestID(), Exchange: x, Pinned: true, RecordedBy: c.Principal, RecordedAt: m.timestamp()}, nil
+	id, err := x.requestID()
+	if err != nil {
+		return nil, err
+	}
+	return &TrafficItem{ID: id, Exchange: x, Pinned: true, RecordedBy: c.Principal, RecordedAt: m.timestamp()}, nil
 }
 
 // DeleteTraffic removes a sample or a registered fixture, for example one that
@@ -727,29 +765,40 @@ func (m *Manager) replayJob(ctx context.Context, app config.ShadowApp, s *Sessio
 	if err != nil {
 		return nil, err
 	}
-	items := corpus(recorded, rules)
+	items, err := corpus(recorded, rules)
+	if err != nil {
+		return nil, err
+	}
 	if len(items) == 0 {
 		r.fail("replay is required, but no traffic is recorded for this app; send reads through Seigo or register a fixture")
 		return nil, nil
 	}
-	return &replayJob{Candidate: candidateDigest(s.ID, w.CombinedTree, changes), Items: items, Config: *app.Replay}, nil
+	candidate, err := candidateDigest(s.ID, w.CombinedTree, changes)
+	if err != nil {
+		return nil, err
+	}
+	return &replayJob{Candidate: candidate, Items: items, Config: *app.Replay}, nil
 }
 
 // candidateDigest names what is under test: the session, the files (the
 // combined tree, or the target's current tree in a session without code) and
 // the database changes.
-func candidateDigest(session, tree string, changes []Change) string {
-	return digest("seigo.shadow-candidate.v1", []string{session, tree, changesDigest(changes)})
+func candidateDigest(session, tree string, changes []Change) (string, error) {
+	d, err := changesDigest(changes)
+	if err != nil {
+		return "", err
+	}
+	return digest("seigo.shadow-candidate.v1", []string{session, tree, d})
 }
 
-func (j replayJob) corpus() string {
+func (j replayJob) corpus() (string, error) {
 	type entry struct {
 		Rule string   `json:"rule"`
 		X    Exchange `json:"x"`
 	}
 	var sent []entry
 	for _, it := range j.Items {
-		sent = append(sent, entry{it.RuleID, it.Exchange})
+		sent = append(sent, entry{it.RuleID, it.Exchange.bound()})
 	}
 	return digest("seigo.shadow-corpus.v1", sent)
 }
@@ -767,6 +816,10 @@ func candidateFailed(err error) bool {
 // run serves the candidate from the files in work and sends it the corpus.
 // scratch is an empty directory of ours.
 func (j replayJob) run(ctx context.Context, command []string, work, scratch string, env []string, out io.Writer) (rep *ReplayReport, err error) {
+	sent, err := j.corpus()
+	if err != nil {
+		return nil, err
+	}
 	base, served, err := serve(ctx, command, work, scratch, env, out)
 	if ctx.Err() != nil {
 		err = ctx.Err()
@@ -779,7 +832,7 @@ func (j replayJob) run(ctx context.Context, command []string, work, scratch stri
 			rep, err = nil, left
 		}
 	}()
-	rep = &ReplayReport{Total: len(j.Items), Regressions: []Regression{}, Candidate: j.Candidate, Corpus: j.corpus()}
+	rep = &ReplayReport{Total: len(j.Items), Regressions: []Regression{}, Candidate: j.Candidate, Corpus: sent}
 	client := &http.Client{Timeout: replayCallLimit, Transport: &http.Transport{}, // no proxy from the environment
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	defer client.CloseIdleConnections()
@@ -791,6 +844,9 @@ func (j replayJob) run(ctx context.Context, command []string, work, scratch stri
 		if len(diffs) == 0 {
 			rep.Passed++
 		} else if len(rep.Regressions) < maxRegressions {
+			for i, d := range diffs { // they name fields of the candidate's answer
+				diffs[i] = strings.ToValidUTF8(d, "\ufffd")
+			}
 			rep.Regressions = append(rep.Regressions, Regression{it.ID, it.RuleID, it.Exchange.String(), diffs})
 		}
 	}
@@ -799,7 +855,9 @@ func (j replayJob) run(ctx context.Context, command []string, work, scratch stri
 		return nil, errStopped
 	default:
 	}
-	rep.Digest = rep.digest()
+	if rep.Digest, err = rep.digest(); err != nil {
+		return nil, err
+	}
 	return rep, nil
 }
 
@@ -824,7 +882,7 @@ func (j replayJob) local(ctx context.Context, app config.ShadowApp, env []string
 		judge(rep, r, w)
 	}
 	if len(r.Failures) > 0 {
-		r.ServeOutput = proof.RedactTextSecrets(string(out.b))
+		r.ServeOutput = out.text()
 	}
 	return nil
 }
