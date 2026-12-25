@@ -113,6 +113,7 @@ type Server struct {
 	webhookChatID     string
 	speculation       *speculate.Cache
 	gitFence          *gitfence.Controller
+	gitSlots          *gitSlots
 	cfg               *config.Config
 	store             store.Backend
 	identity          *proof.Identity
@@ -265,6 +266,7 @@ func New(opts Options) *Server {
 		s.ifcEnvelopeKeys = append(s.ifcEnvelopeKeys, opts.Identity.PublicKey)
 	}
 	s.ifcExceptions = opts.IFCExceptions
+	s.gitSlots = newGitSlots()
 	s.gitFence = gitfence.New(s.concurrency)
 	if opts.Store != nil {
 		s.gitFence = gitfence.NewWithBackend(opts.Store)
@@ -327,7 +329,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	r, ok := s.authenticateRequest(w, r)
+	r, ok := s.authenticateRequest(w, gitCredentials(r))
 	if !ok {
 		return
 	}

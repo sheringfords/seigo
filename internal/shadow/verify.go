@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"maps"
 	"os"
-	"path/filepath"
 	"strings"
 
 	"github.com/sheringfords/seigo/internal/config"
@@ -288,10 +287,18 @@ func (m *Manager) combine(ctx context.Context, app config.ShadowApp, s *Session,
 		return err
 	}
 	r.BaseSHA = base
-	candidate, err := reconcile.ImportCandidate(ctx, repo, filepath.Join(m.dir(s.ID), "agent", "repo"), s.Branch, s.ID)
+	source, err := m.candidateRepo(ctx, s)
 	if err != nil {
 		r.fail(err.Error())
 		return nil
+	}
+	candidate, err := reconcile.ImportCandidate(ctx, repo, source, s.Branch, s.ID)
+	if err != nil {
+		r.fail(err.Error())
+		return nil
+	}
+	if s.GitRemote && candidate != s.Candidate {
+		return errors.New("shadow: the quarantine holds another commit than was pushed")
 	}
 	r.Candidate = candidate
 	if candidate == s.BaseSHA || candidate == base {
