@@ -1,4 +1,4 @@
-package protocol
+package canonjson
 
 import (
 	"bytes"
@@ -25,7 +25,7 @@ func (m MCPMessage) IsServerRequest() bool { return m.Method != "" && MCPIDKey(m
 // invalid UTF-8, a repeated key or keys that differ only in case anywhere in
 // it, or a JSON-RPC member not spelled exactly.
 func (m MCPMessage) CheckUnambiguous() error {
-	if _, err := parseStrict(m.Raw); err != nil {
+	if _, err := ParseStrict(m.Raw); err != nil {
 		return err
 	}
 	return CheckExactEnvelopeMembers(m.Raw)
