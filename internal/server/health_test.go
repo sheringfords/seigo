@@ -61,7 +61,7 @@ func TestPlainHealthIsCheapAndDeepHealthIsForOperators(t *testing.T) {
 	}
 	for _, token := range []string{"", "agent", "oper"} {
 		code, body, raw := get("/v1/health", token)
-		if code != 200 || body["status"] != "ok" || len(body) != 3 {
+		if code != 200 || body["status"] != "ok" || body["backend"] == nil || len(body) != 2 {
 			t.Errorf("token %q: %d %s", token, code, raw)
 		}
 	}
@@ -74,7 +74,7 @@ func TestPlainHealthIsCheapAndDeepHealthIsForOperators(t *testing.T) {
 		t.Fatalf("%d expensive reads without an operator", st.deep)
 	}
 	code, body, raw := get("/v1/health?deep=1", "oper")
-	if code != 200 || body["runs"] == nil || body["state_dir"] == nil || body["circuit_breaker"] == nil || st.deep == 0 {
+	if code != 200 || body["runs"] == nil || body["version"] == nil || body["state_dir"] == nil || body["circuit_breaker"] == nil || st.deep == 0 {
 		t.Fatalf("deep: %d %s", code, raw)
 	}
 	if code, _, _ := get("/v1/health?deep=maybe", "oper"); code != 400 {

@@ -8,10 +8,10 @@ tests with the real program (`TestBackupAndRestore`, `TestKeyChange`), and
 ## Health
 
 `GET /v1/health` is for load balancers. It needs no token, asks the store one
-small question, and answers `status`, `version` and `backend`, or `503`.
+small question, and answers `status` and `backend`, or `503`.
 
 `GET /v1/health?deep=1` is for people. With authentication on it needs an operator
-token. It counts runs and events, checks the integrity of SQLite, and says whether
+token. It says which version runs, counts runs and events, checks the integrity of SQLite, and says whether
 each configured secret can be read. It reads the whole database, so do not poll it.
 
 ## What there is to keep
