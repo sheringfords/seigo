@@ -99,7 +99,8 @@
   ends a promotion that can neither finish nor be discarded. It changes nothing in
   production, and the signed receipt names what is missing.
 - **`CREATE INDEX CONCURRENTLY` and `DROP INDEX CONCURRENTLY`** in shadow changes.
-  They run after the transaction, and an interrupted build is repeated.
+  They run after the transaction without a time limit, and an interrupted build is
+  repeated.
 - **Prisma, goose, dbmate and sql-migrate files** in `migrations_dir`. See
   [database changes](docs/shadow-databases.md).
 - **`lease_resource`** in `guards:` names what a call touches from its own
@@ -107,7 +108,7 @@
 - `{{shadow_id}}` in a `simulate_body` becomes a new ID for each call.
 - `seigo doctor` names the targets that every agent token can write to without a
   lease.
-- 253 mutants cover the above (474 overlay mutants in total). See evidence §2.12
+- 265 mutants cover the above (486 overlay mutants in total). See evidence §2.12
   to §2.19 for tests and gaps.
 
 ### Changed
@@ -125,8 +126,8 @@
   over what it did not know. So does a directory that does not exist; add
   `.gitkeep` to an empty one.
 - **IDs of simulated calls are refused** in later calls and in SQL.
-- **`GET /v1/health` answers `status`, `version` and `backend` only.** The counts, the
-  integrity check and the secret references are at `?deep=1`, for operators.
+- **`GET /v1/health` answers `status` and `backend` only.** The version, the counts,
+  the integrity check and the secret references are at `?deep=1`, for operators.
   In the SDKs: `health(deep=True)`, `health({ deep: true })`.
 - **`--sandbox-profile unshare` refuses to start below Landlock ABI 9**, which is
   most kernels, because candidates can then connect to Unix sockets. Accept it with
