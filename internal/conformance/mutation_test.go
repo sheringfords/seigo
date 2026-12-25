@@ -935,6 +935,7 @@ var mutants = []mutant{
 		file: "internal/server/server.go",
 		old:  "\t// the body decides what an MCP request does.\n\tif s.refuse",
 		new:  "\tif r.Method == http.MethodPost && s.refuse",
+		more: [][2]string{{"if r.Method != http.MethodPost {\n\t\tw.Header().Set(\"Allow\", http.MethodPost)\n\t\twriteJSON", "if false {\n\t\tw.Header().Set(\"Allow\", http.MethodPost)\n\t\twriteJSON"}},
 		pkg:  "./internal/server", run: "^TestShadowExclusiveCoversEveryMCPMethod$",
 	},
 	{
