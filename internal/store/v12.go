@@ -72,10 +72,13 @@ func v12Statements(addColumn, offsetTimes string) []string {
 	)
 }
 
-// V12SQLiteMigrationsSQL returns the SQLite statements of migration v12.
+// V12SQLiteMigrationsSQL returns the SQLite statements of migration v12. SQLite
+// reads a time only to the millisecond, so the fraction is copied as text.
 func V12SQLiteMigrationsSQL() []string {
-	return v12Statements("", `UPDATE %[1]s SET %[2]s = strftime('%%Y-%%m-%%dT%%H:%%M:%%S', %[2]s) || '.000000000Z'
-		WHERE %[2]s LIKE '____-__-__T__:__:__%%' AND %[2]s NOT LIKE '%%Z' AND strftime('%%s', %[2]s) IS NOT NULL`)
+	return v12Statements("", `UPDATE %[1]s SET %[2]s = strftime('%%Y-%%m-%%dT%%H:%%M:%%S', substr(%[2]s, 1, 19) || substr(%[2]s, -6)) || '.' ||
+			CASE WHEN %[2]s LIKE '%%.%%' THEN substr(substr(%[2]s, 21, length(%[2]s) - 26) || '000000000', 1, 9) ELSE '000000000' END || 'Z'
+		WHERE %[2]s LIKE '____-__-__T__:__:__%%' AND %[2]s GLOB '*[+-][0-9][0-9]:[0-9][0-9]'
+			AND strftime('%%s', substr(%[2]s, 1, 19) || substr(%[2]s, -6)) IS NOT NULL`)
 }
 
 // V12PostgresMigrationsSQL returns the PostgreSQL statements of migration v12.

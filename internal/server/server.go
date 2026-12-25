@@ -414,8 +414,8 @@ func (s *Server) circuitStatus(ctx context.Context) policy.CircuitStatus {
 const healthPingTimeout = 3 * time.Second
 
 // handleHealth answers GET /v1/health. Anyone may ask, so the plain answer
-// costs one trivial query, however much the store holds, and says nothing
-// about it. ?deep=1 counts the runs and events, checks the integrity of the
+// costs one trivial query, however much the store holds, and tells neither
+// what is in it nor which version runs. ?deep=1 counts the runs and events, checks the integrity of the
 // database and resolves the configured secret references; with authentication
 // on, that is for operators.
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
@@ -435,7 +435,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"status": "unhealthy", "error": "the store does not answer"})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "version": s.version, "backend": s.backendKind})
+	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "backend": s.backendKind})
 }
 
 func (s *Server) handleDeepHealth(w http.ResponseWriter, r *http.Request) {
