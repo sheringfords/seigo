@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/sheringfords/seigo/internal/canonjson"
 	"github.com/sheringfords/seigo/internal/identity"
 )
 
@@ -76,7 +77,7 @@ func stripMeta(args json.RawMessage) (any, error) {
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 		return map[string]any{}, nil
 	}
-	v, err := parseStrict(trimmed)
+	v, err := canonjson.ParseStrict(trimmed)
 	if err != nil {
 		return nil, err
 	}
@@ -262,7 +263,7 @@ func HTTPDescriptor(method, rawURL, contentType string, body []byte) (map[string
 // only MCP arguments carry transport metadata there.
 func RESTKeyArguments(body []byte) (json.RawMessage, error) {
 	if trimmed := bytes.TrimSpace(body); len(trimmed) > 0 {
-		if v, err := parseStrict(trimmed); err == nil {
+		if v, err := canonjson.ParseStrict(trimmed); err == nil {
 			return JCSValue(map[string]any{"body": v})
 		}
 	}

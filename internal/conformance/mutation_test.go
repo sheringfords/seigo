@@ -85,7 +85,7 @@ var mutants = []mutant{
 	},
 	{
 		name: "drop the profile case-fold rule", invariant: "I6",
-		file: "internal/protocol/jcs.go",
+		file: "internal/canonjson/jcs.go",
 		old:  "if prev, dup := folded[FoldKey(k)]; dup {",
 		new:  "if prev, dup := folded[FoldKey(k)]; dup && false {",
 		pkg:  "./internal/server", run: "^TestT15_MCPEnvelopeCaseVariantCannotSmuggleATool$",
@@ -614,7 +614,7 @@ var mutants = []mutant{
 	},
 	{
 		name: "message with result and error accepted", invariant: "I2 (MCP outcome)",
-		file: "internal/protocol/methods.go",
+		file: "internal/canonjson/methods.go",
 		old:  "hasResult && hasError {",
 		new:  "false && hasResult && hasError {",
 		pkg:  "./internal/server", run: "^TestAmbiguousMCPOutcomeIsUncertain$",
@@ -663,7 +663,7 @@ var mutants = []mutant{
 	},
 	{
 		name: "message with method and result accepted", invariant: "I2 (MCP response correlation)",
-		file: "internal/protocol/methods.go",
+		file: "internal/canonjson/methods.go",
 		old:  "if _, both := top[k]; both {",
 		new:  "if _, both := top[k]; false && both {",
 		pkg:  "./internal/server", run: "^TestUnreadableResponseRecordsNoServerRequest$",

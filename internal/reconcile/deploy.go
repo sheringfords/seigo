@@ -12,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/sheringfords/seigo/internal/protocol"
+	"github.com/sheringfords/seigo/internal/canonjson"
 )
 
 // DeployDriver checks a specific deployment/revision at an operator-trusted
@@ -200,7 +200,7 @@ func (d *DeployDriver) Probe(ctx context.Context, req ProbeRequest) (res ProbeRe
 		return
 	}
 	// Reuse the strict wire parser to reject duplicate members and ambiguous JSON.
-	canon, err := protocol.JCS(raw)
+	canon, err := canonjson.JCS(raw)
 	if err != nil {
 		return
 	}
@@ -234,8 +234,8 @@ func (d *DeployDriver) Probe(ctx context.Context, req ProbeRequest) (res ProbeRe
 		}
 	} else {
 		v, ok := stateField(root, readyField)
-		actual, actualErr := protocol.JCSValue(v)
-		expected, expectedErr := protocol.JCSValue(readyValue)
+		actual, actualErr := canonjson.JCSValue(v)
+		expected, expectedErr := canonjson.JCSValue(readyValue)
 		if !ok || actualErr != nil || expectedErr != nil || string(actual) != string(expected) {
 			return
 		}

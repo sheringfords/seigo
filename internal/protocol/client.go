@@ -10,6 +10,8 @@ import (
 	"net/url"
 	"os"
 	"strings"
+
+	"github.com/sheringfords/seigo/internal/canonjson"
 )
 
 var (
@@ -169,7 +171,7 @@ func stripMetaObject(m map[string]any, path string, removed *[]string) {
 // message or batch. Input is parsed strictly (duplicate keys rejected). If
 // nothing is removed the original bytes are returned unchanged.
 func StripSeigoMeta(body []byte) ([]byte, []string, error) {
-	v, err := parseStrict(bytes.TrimSpace(body))
+	v, err := canonjson.ParseStrict(bytes.TrimSpace(body))
 	if err != nil {
 		return nil, nil, err
 	}
