@@ -944,7 +944,7 @@ func runMCPProxySchedule(
 			Drivers: map[string]reconcile.Driver{"apply_effect": httpDrv},
 		})
 		lines2 := runSession(p2, []string{call2Reordered}, false, false)
-		if len(lines2) != 1 || !strings.Contains(lines2[0], `auto_reconciled`) || !strings.Contains(lines2[0], `RECONCILED`) {
+		if len(lines2) != 1 || !strings.Contains(lines2[0], `"code":"done"`) || !strings.Contains(lines2[0], `"io.seigo/state":"RECONCILED"`) {
 			rep.Violations = append(rep.Violations, fmt.Sprintf("mcp %s %s auto-reconcile failed: %v", opID, fault, lines2))
 			return
 		}
