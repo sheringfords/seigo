@@ -55,9 +55,8 @@ func LocallyApproved(ctx context.Context, be store.Backend, id *proof.Identity, 
 	return ev != nil, err
 }
 
-// ApproveLocal records the approval of a call that the stdio proxy holds. It
-// sends nothing. Approving twice changes nothing.
-func ApproveLocal(ctx context.Context, be store.Backend, id *proof.Identity, runID, actor string) (store.RunRecord, error) {
+// HeldLocally returns the run if it is a call that the stdio proxy holds.
+func HeldLocally(ctx context.Context, be store.Backend, runID string) (store.RunRecord, error) {
 	run, err := be.GetRunByID(ctx, runID)
 	if err != nil {
 		return store.RunRecord{}, err
@@ -68,8 +67,18 @@ func ApproveLocal(ctx context.Context, be store.Backend, id *proof.Identity, run
 	if run.State != store.StateAwaitingApproval {
 		return *run, fmt.Errorf("run %s is in state %s, not %s", run.ID, run.State, store.StateAwaitingApproval)
 	}
-	if ev, err := approvedEvent(ctx, be, id, *run); err != nil || ev != nil {
-		return *run, err
+	return *run, nil
+}
+
+// ApproveLocal records the approval of a call that the stdio proxy holds. It
+// sends nothing. Approving twice changes nothing.
+func ApproveLocal(ctx context.Context, be store.Backend, id *proof.Identity, runID, actor string) (store.RunRecord, error) {
+	run, err := HeldLocally(ctx, be, runID)
+	if err != nil {
+		return run, err
+	}
+	if ev, err := approvedEvent(ctx, be, id, run); err != nil || ev != nil {
+		return run, err
 	}
 	if actor = strings.TrimSpace(actor); actor == "" {
 		actor = "local-operator"
@@ -80,5 +89,5 @@ func ApproveLocal(ctx context.Context, be store.Backend, id *proof.Identity, run
 		Summary: "Approved by " + actor + "; the next identical call is sent",
 		Details: map[string]any{"input_hash": run.InputHash},
 	})
-	return *run, err
+	return run, err
 }

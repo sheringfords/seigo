@@ -1,10 +1,12 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -14,10 +16,38 @@ import (
 	"github.com/sheringfords/seigo/internal/adapters/effect"
 	"github.com/sheringfords/seigo/internal/admission"
 	"github.com/sheringfords/seigo/internal/proof"
+	"github.com/sheringfords/seigo/internal/store"
 )
 
-const approveUsage = `usage: seigo approve <run-id> [--actor "..."] [--state <dir>]   (a call that seigo proxy or seigo wrap holds)
+const approveUsage = `usage: seigo approve <run-id> [--actor "..."] [--state <dir>]   (a call that seigo proxy or seigo wrap holds; asks at a terminal)
    or: seigo approve <run-id> --server <url>                  (a call that a server holds; operator token in SEIGO_TOKEN)`
+
+// approveTerminal is where a person confirms a local approval, or nil if there
+// is none. Tests replace it.
+var approveTerminal = func() io.Reader {
+	if !isTerminal(os.Stdin) || !isTerminal(os.Stdout) {
+		return nil
+	}
+	return os.Stdin
+}
+
+// confirmApproval shows the held call and asks a person to type its run ID. The
+// agent that asked for the call usually runs as the same user and may have a
+// shell, so there is no flag that skips this.
+func confirmApproval(run store.RunRecord) error {
+	in := approveTerminal()
+	if in == nil {
+		return errors.New("a person has to confirm this approval at a terminal; there is no flag to skip it. An approval by a program needs a server (--server) and an operator token")
+	}
+	// The arguments come from the agent: quoted, they cannot write to the screen.
+	fmt.Printf("Run:         %s\nTool:        %+q (%+q)\nArguments:   %+q\n", run.ID, run.Inputs["tool"], run.Inputs["scope"], fmt.Sprint(proof.RedactInputs(run.Inputs)["arguments"]))
+	fmt.Print("Type the run ID to approve this call: ")
+	line, err := bufio.NewReader(in).ReadString('\n')
+	if err != nil && line == "" || strings.TrimSpace(line) != run.ID {
+		return errors.New("not approved")
+	}
+	return nil
+}
 
 // cmdApprove approves one held call. A call that the stdio proxy holds is only
 // marked: the agent's next identical call sends it. A server sends it at once.
@@ -44,18 +74,24 @@ func cmdApprove(args []string) int {
 		return 1
 	}
 	defer cleanup()
-	run, err := admission.ApproveLocal(context.Background(), eng.Store, eng.Identity, runID, *actor)
-	if errors.Is(err, admission.ErrNotLocallyApprovable) {
+	held, err := admission.HeldLocally(context.Background(), eng.Store, runID)
+	if err == nil {
+		err = confirmApproval(held)
+	}
+	if err != nil && !errors.Is(err, admission.ErrNotLocallyApprovable) {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
+	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v. For a call that a server holds use --server <url>, and for an action `seigo run <action> --approve`.\n", err)
 		return 1
 	}
+	run, err := admission.ApproveLocal(context.Background(), eng.Store, eng.Identity, runID, *actor)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		return 1
 	}
 	fmt.Printf("Approved Run %s\n", run.ID)
-	fmt.Printf("Tool:        %s (%s)\n", run.Inputs["tool"], run.Inputs["scope"])
-	fmt.Printf("Arguments:   %v\n", proof.RedactInputs(run.Inputs)["arguments"])
 	fmt.Println("Nothing was sent yet. The agent's next identical call sends it, once.")
 	return 0
 }
