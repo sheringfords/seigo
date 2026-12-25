@@ -60,7 +60,7 @@ func TestDiffStatesFindsDestruction(t *testing.T) {
 		"public.t": {Rows: 3, Columns: []string{"id", "x"}}, "gone": {Rows: 1}, "same": {Rows: 2}}}
 	after := dbState{Schema: []string{"b", "c"}, Tables: map[string]tableState{
 		"public.t": {Rows: 2, Columns: []string{"id", "y"}}, "same": {Rows: 2}, "new": {}}}
-	d := diffStates(before, after, map[string]int64{"same": 1}, nil)
+	d := diffStates(before, after, effects{deleted: map[string]int64{"same": 1}}, nil)
 	want := []string{"deletes rows from same", "drops column x of public.t", "drops table gone", "loses rows of public.t"}
 	if len(d.Destructive) != len(want) {
 		t.Fatalf("got %q", d.Destructive)
@@ -70,7 +70,7 @@ func TestDiffStatesFindsDestruction(t *testing.T) {
 			t.Errorf("got %q, want %q", d.Destructive[i], want[i])
 		}
 	}
-	if d = diffStates(before, after, map[string]int64{"SAME": 1}, []string{"t", "gone", "same"}); len(d.Destructive) != 0 {
+	if d = diffStates(before, after, effects{deleted: map[string]int64{"SAME": 1}}, []string{"t", "gone", "same"}); len(d.Destructive) != 0 {
 		t.Errorf("allowed tables are reported: %q", d.Destructive)
 	}
 	if len(d.SchemaAdded) != 1 || len(d.SchemaRemoved) != 1 || len(d.Tables) != 3 {

@@ -24,6 +24,7 @@ const shadowUsage = `usage:
   seigo shadow verify <session>                     (operators only, when the app has a verify command)
   seigo shadow evidence <session> <bundle.json>     (from seigo evidence sign)
   seigo shadow promote <session>                    (stewards only)
+  seigo shadow settle <session>                     (stewards only; ends a promotion that cannot finish, as it stands)
   seigo shadow replay <session>                     (operators only; needs replay in the app's configuration)
   seigo shadow status [<session>]
   seigo shadow discard <session>
@@ -168,7 +169,7 @@ func runShadowCmd(args []string, stdout, stderr io.Writer) int {
 		return usage()
 	case verb == "status":
 		return one(http.MethodGet, "", nil)
-	case verb == "verify" || verb == "promote" || verb == "replay":
+	case verb == "verify" || verb == "promote" || verb == "settle" || verb == "replay":
 		return one(http.MethodPost, "/"+verb, nil)
 	case verb == "discard":
 		return one(http.MethodDelete, "", nil)

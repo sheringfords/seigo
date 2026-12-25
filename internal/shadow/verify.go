@@ -336,6 +336,17 @@ func applyToShadow(ctx context.Context, cfg *config.ShadowDatabase, access dbAcc
 		return err
 	}
 	defer conn.close()
+	sqlFailed := func(err error) error {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		r.fail("database change " + err.Error())
+		return nil
+	}
+	plan, err := planChanges(conn.dialect, changes)
+	if err != nil {
+		return sqlFailed(err)
+	}
 	if err := conn.begin(ctx); err != nil {
 		return err
 	}
@@ -344,13 +355,27 @@ func applyToShadow(ctx context.Context, cfg *config.ShadowDatabase, access dbAcc
 	if err != nil {
 		return err
 	}
-	deleted, err := conn.apply(ctx, changes)
+	did, err := conn.apply(ctx, plan.tx)
 	if err != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
+		return sqlFailed(err)
+	}
+	if len(plan.online) > 0 { // the same two phases as in production
+		mid, err := conn.state(ctx, false)
+		if err != nil {
+			return err
 		}
-		r.fail("database change " + err.Error())
-		return nil
+		if w.SchemaTx, err = mid.schemaDigest(); err != nil {
+			return err
+		}
+		if err := conn.commit(ctx); err != nil {
+			return err
+		}
+		if w.Online, err = conn.rehearseOnline(ctx, plan.online); err != nil {
+			return sqlFailed(err)
+		}
+		if err := conn.begin(ctx); err != nil {
+			return err
+		}
 	}
 	after, err := conn.state(ctx, true)
 	if err != nil {
@@ -363,7 +388,7 @@ func applyToShadow(ctx context.Context, cfg *config.ShadowDatabase, access dbAcc
 	for _, f := range failed {
 		r.fail(f)
 	}
-	r.Database = diffStates(before, after, deleted, cfg.AllowDestructive)
+	r.Database = diffStates(before, after, did, cfg.AllowDestructive)
 	for _, d := range r.Database.Destructive {
 		r.fail("destructive database change: " + d)
 	}
