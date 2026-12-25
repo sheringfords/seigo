@@ -23,6 +23,9 @@ import (
 // PushTimeout bounds the transfer of one push.
 const PushTimeout = 15 * time.Minute
 
+// maxQuarantine bounds what the pushes of one session take on disk.
+const maxQuarantine = 1 << 30
+
 const branchPrefix = "refs/heads/"
 
 // sessionBranch starts the branches that Seigo names itself.
@@ -30,6 +33,7 @@ const sessionBranch = "seigo/shadow/"
 
 var (
 	errProtectedRef = fmt.Errorf("%w: this branch moves only by promotion; push another branch name", ErrForbidden)
+	errQuarantine   = fmt.Errorf("%w: the session's quarantine is full; push less, or discard the session", ErrState)
 	errStalePush    = fmt.Errorf("%w: the branch changed since you fetched it; try again", ErrState)
 )
 
@@ -109,9 +113,10 @@ type PushCommand struct{ Ref, Old, New string }
 
 // Push takes a candidate commit into quarantine. A branch that is new to the
 // remote starts a session; pushing it again adds to the same session and voids
-// its witness. receive transfers the objects into the bare repository that it
-// is given and updates cmd.Ref there. No ref of production changes here.
-func (m *Manager) Push(ctx context.Context, c Caller, name string, cmd PushCommand, receive func(ctx context.Context, dir string) error) (*Session, error) {
+// its witness. receive transfers the objects, at most room bytes of them, into
+// the bare repository that it is given and updates cmd.Ref there. If it fails,
+// what it stored is removed. No ref of production changes here.
+func (m *Manager) Push(ctx context.Context, c Caller, name string, cmd PushCommand, receive func(ctx context.Context, dir string, room int64) error) (*Session, error) {
 	app, err := m.remoteApp(name, c.Tenant)
 	if err != nil {
 		return nil, err
@@ -162,7 +167,7 @@ func (m *Manager) Push(ctx context.Context, c Caller, name string, cmd PushComma
 	return out.view(), nil
 }
 
-func (m *Manager) receive(ctx context.Context, c Caller, app config.ShadowApp, id string, cmd PushCommand, receive func(context.Context, string) error) (*Session, error) {
+func (m *Manager) receive(ctx context.Context, c Caller, app config.ShadowApp, id string, cmd PushCommand, receive func(context.Context, string, int64) error) (*Session, error) {
 	s, err := m.load(ctx, c, id)
 	if err != nil {
 		return nil, err
@@ -179,7 +184,7 @@ func (m *Manager) receive(ctx context.Context, c Caller, app config.ShadowApp, i
 	}
 	work, cancel := context.WithTimeout(ctx, PushTimeout)
 	defer cancel()
-	err = func() error {
+	err = func() (err error) {
 		if len(s.Events) >= maxEvents {
 			return fmt.Errorf("%w: too many operations; discard it and start again", ErrState)
 		}
@@ -194,8 +199,36 @@ func (m *Manager) receive(ctx context.Context, c Caller, app config.ShadowApp, i
 		if err := reconcile.AlignQuarantine(work, dir, s.Branch, s.Candidate, head); err != nil {
 			return err
 		}
-		if err := receive(work, dir); err != nil {
+		before, err := reconcile.ListQuarantine(dir)
+		if err != nil {
 			return err
+		}
+		limit := m.QuarantineBytes
+		if limit == 0 {
+			limit = maxQuarantine
+		}
+		if before.Bytes >= limit {
+			return errQuarantine
+		}
+		defer func() {
+			if err != nil { // the claim still holds, so nobody else writes here
+				tidy, cancel := context.WithTimeout(context.WithoutCancel(ctx), claimMargin/2)
+				defer cancel()
+				left := reconcile.AlignQuarantine(tidy, dir, s.Branch, s.Candidate, "")
+				if left == nil { // no ref needs the new objects any more
+					left = reconcile.RestoreQuarantine(dir, before)
+				}
+				err = errors.Join(err, left)
+			}
+		}()
+		if err := receive(work, dir, limit-before.Bytes); err != nil {
+			return err
+		}
+		// Git adds the bases that a thin pack lacks, so it can be larger here.
+		if after, err := reconcile.ListQuarantine(dir); err != nil {
+			return err
+		} else if after.Bytes > limit {
+			return errQuarantine
 		}
 		got, err := reconcile.ResolveCommit(work, dir, cmd.Ref)
 		if err != nil || got != cmd.New {

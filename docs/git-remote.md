@@ -46,7 +46,10 @@ credential helper may save a password that worked; use a short-lived token or
 - **Branches belong to the agent that pushed them.** Two agents can use the same name
   and get two sessions.
 - **Fetching shows the target branch and nothing else**, whatever else the repository
-  holds. An app of another tenant, one without `git_remote` and one that does not exist
+  holds. Seigo checks each request before Git sees it: a client can only ask for commits
+  in the history of the target branch, and an object that is hidden gives the same answer
+  as one that does not exist. Shallow clones work; `--shallow-exclude` and partial
+  clones (`--filter`) do not. An app of another tenant, one without `git_remote` and one that does not exist
   give the same answer, 404.
 - A quarantined agent can neither push nor fetch. A server without authentication does
   not serve the remote.
@@ -54,7 +57,8 @@ credential helper may save a password that worked; use a short-lived token or
   billing --git-remote` and push to the branch that the answer names.
 
 A push is limited to 512 MiB and 15 minutes, an agent to 8 transfers at once and the
-server to 64. The server checks every object (`receive.fsckObjects`) and runs no hook.
+server to 64. All pushes of one session together may take 1 GiB; a session that is full
+has to be discarded. A push that is refused leaves no objects behind. The server checks every object (`receive.fsckObjects`) and runs no hook.
 The session limits (`shadow.limits`) count pushed sessions like any other.
 
 ## Limits
@@ -67,6 +71,10 @@ The session limits (`shadow.limits`) count pushed sessions like any other.
 - The quarantine borrows production's objects. An agent that already knows the ID of an
   object on a hidden branch can refer to it in a commit. It cannot fetch it, but a verify
   command can print it.
+- Each session has a repository of its own. A branch built on another branch of yours
+  that is not promoted yet is refused with "missing necessary objects", because Git
+  leaves out what it believes the remote has. Put both into one branch, or wait for the
+  promotion.
 - Seigo does not mirror a Git host. The operator keeps `repository` up to date and
   publishes what was promoted.
 - Git LFS, shallow production repositories, signed pushes and push options are not

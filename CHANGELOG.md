@@ -76,7 +76,7 @@
   attestation. `tools/execution-witness-verify.mjs` verifies it with nothing but Node.
 - **`shadow.limits`**: `max_live_sessions` (128), `max_live_sessions_per_principal` (32)
   and `max_live_sessions_per_tenant`. A session over a limit gets 429 `session_quota`.
-- 157 mutants cover the above (378 overlay mutants in total). See evidence §2.12
+- 165 mutants cover the above (386 overlay mutants in total). See evidence §2.12
   to §2.17 for tests and gaps.
 
 ### Changed
