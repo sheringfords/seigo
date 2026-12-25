@@ -209,6 +209,9 @@ func readBodyStrict(w http.ResponseWriter, r *http.Request, maxBytes int64) ([]b
 		}
 		return nil, err
 	}
+	if a := agentReplyOf(w); a != nil {
+		a.body, a.read = b, true
+	}
 	return b, nil
 }
 

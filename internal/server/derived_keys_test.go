@@ -17,6 +17,7 @@ import (
 	"testing"
 
 	"github.com/sheringfords/seigo/internal/config"
+	"github.com/sheringfords/seigo/internal/feedback"
 	"github.com/sheringfords/seigo/internal/identity"
 	"github.com/sheringfords/seigo/internal/protocol"
 	"github.com/sheringfords/seigo/internal/store"
@@ -81,7 +82,8 @@ func postAs(t *testing.T, ts *httptest.Server, path, body string) int {
 		t.Fatal(err)
 	}
 	_ = resp.Body.Close()
-	return resp.StatusCode
+	st, _ := feedback.Unframe(resp.Header, resp.StatusCode, nil)
+	return st
 }
 
 func TestDerivedKeys_CanonicalAndLegacyFallback(t *testing.T) {

@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/sheringfords/seigo/internal/config"
+	"github.com/sheringfords/seigo/internal/feedback"
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/shadow"
 	"github.com/sheringfords/seigo/internal/store"
@@ -249,7 +250,7 @@ func (w *shadowWorld) do(who, method, path, body string, headers ...string) shad
 	rec := httptest.NewRecorder()
 	w.srv.ServeHTTP(rec, r)
 	w.seen.WriteString(rec.Body.String())
-	return parseShadowReply(rec.Code, rec.Body.Bytes())
+	return parseShadowReply(feedback.Unframe(rec.Header(), rec.Code, rec.Body.Bytes()))
 }
 
 func parseShadowReply(code int, raw []byte) shadowReply {

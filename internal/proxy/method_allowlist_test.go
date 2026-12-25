@@ -274,9 +274,10 @@ func TestStdioAmbiguousReplyIsNotRetried(t *testing.T) {
 	}{
 		{"dedupe", ambiguous, config.TargetConfig{Effect: "idempotent", DedupeRetention: "24h"}, nil, 1, protocol.AmbiguousReplyReason},
 		{"dedupe, control", empty, config.TargetConfig{Effect: "idempotent", DedupeRetention: "24h"}, nil, 2, ""},
-		// The probe's own refusal is told apart from the quiescence window by its detail.
-		{"probe absent", ambiguous, config.TargetConfig{Effect: "compensatable"}, map[string]reconcile.Driver{"pay": fixedProbe(reconcile.VerdictConfirmedAbsent)}, 1, protocol.AmbiguousReplyReason},
-		{"probe absent, control", empty, config.TargetConfig{Effect: "compensatable"}, map[string]reconcile.Driver{"pay": fixedProbe(reconcile.VerdictConfirmedAbsent)}, 1, "quiescence_pending"},
+		// The probe's own refusal is told apart from the quiescence window by what
+		// is recorded; the agent gets the same directive for both.
+		{"probe absent", ambiguous, config.TargetConfig{Effect: "compensatable"}, map[string]reconcile.Driver{"pay": fixedProbe(reconcile.VerdictConfirmedAbsent)}, 1, "downstream reply was ambiguous"},
+		{"probe absent, control", empty, config.TargetConfig{Effect: "compensatable"}, map[string]reconcile.Driver{"pay": fixedProbe(reconcile.VerdictConfirmedAbsent)}, 1, "automatic retry refused"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			calls := 0
@@ -296,7 +297,7 @@ func TestStdioAmbiguousReplyIsNotRetried(t *testing.T) {
 			}
 			_, resp := allowlistSessionWith(t, down, opts, []string{call("one"), call("two")})
 			second, _ := json.Marshal(resp[`"two"`])
-			if calls != c.calls || !strings.Contains(string(second), c.detail) {
+			if blocked := strings.Contains(string(second), "do_not_retry_outcome_unknown"); calls != c.calls || blocked != (c.calls == 1) {
 				t.Fatalf("sent %d times, second reply %s", calls, second)
 			}
 			runs, err := down.store.ListRuns(t.Context(), 10)
@@ -308,9 +309,14 @@ func TestStdioAmbiguousReplyIsNotRetried(t *testing.T) {
 				t.Fatal(err)
 			}
 			var reported, uncertain bool
+			recorded := runs[0].ErrorSummary
 			for _, ev := range events {
+				recorded += "\n" + ev.Summary
 				reported = reported || ev.EventType == proof.EventTargetReported
 				uncertain = uncertain || ev.EventType == proof.EventUncertain
+			}
+			if !strings.Contains(recorded, c.detail) {
+				t.Fatalf("recorded %s", recorded)
 			}
 			if !uncertain || reported != (c.reply == empty) {
 				t.Fatalf("uncertain event %v, target_reported event %v", uncertain, reported)

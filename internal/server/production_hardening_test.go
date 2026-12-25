@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/sheringfords/seigo/internal/config"
+	"github.com/sheringfords/seigo/internal/feedback"
 	"github.com/sheringfords/seigo/internal/guard"
 	"github.com/sheringfords/seigo/internal/lease"
 	"github.com/sheringfords/seigo/internal/store"
@@ -51,8 +52,10 @@ func hardeningCallLease(t *testing.T, ts *httptest.Server, method, path, token, 
 	}
 	defer func() { _ = resp.Body.Close() }()
 	out := map[string]any{}
-	_ = json.NewDecoder(resp.Body).Decode(&out)
-	return resp.StatusCode, out
+	raw, _ := io.ReadAll(resp.Body)
+	st, raw := feedback.Unframe(resp.Header, resp.StatusCode, raw)
+	_ = json.Unmarshal(raw, &out)
+	return st, out
 }
 
 const mcpPay = `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"pay","arguments":{"amount":5}}}`

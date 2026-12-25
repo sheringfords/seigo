@@ -239,10 +239,10 @@ func TestStdioSnapshotDriftRefused(t *testing.T) {
 	refused := func(t *testing.T, e *phaseBEnv, run store.RunRecord, reply, field string) {
 		t.Helper()
 		e.wantStdio(t, reply, "semantic_snapshot_drift", 0)
-		if !strings.Contains(reply, field) {
-			t.Fatalf("reply does not name %s: %s", field, reply)
+		if strings.Contains(reply, field) {
+			t.Fatalf("the agent is told %s: %s", field, reply)
 		}
-		if got := e.run(t, run.ID); got.State != store.StateFailed || !e.hasEvent(t, run.ID, admission.EventSemanticSnapshotDrift) {
+		if got := e.run(t, run.ID); got.State != store.StateFailed || !strings.Contains(got.ErrorSummary, field) || !e.hasEvent(t, run.ID, admission.EventSemanticSnapshotDrift) {
 			t.Fatalf("state %s, drift event %v", got.State, e.hasEvent(t, run.ID, admission.EventSemanticSnapshotDrift))
 		}
 		// The refused run gave its lock back.
@@ -288,9 +288,9 @@ func TestStdioRefusedRetryStaysUncertain(t *testing.T) {
 	if run.State != store.StateUncertain || e.applied.Load() != 1 {
 		t.Fatalf("precondition: %s", run.State)
 	}
-	e.wantStdio(t, e.stdio(t, proxy.Options{Config: cfg("amount > 99")}, crash)[0], "semantic_snapshot_drift", 1)
-	if got := e.run(t, run.ID).State; got != store.StateUncertain {
-		t.Fatalf("state %s", got)
+	e.wantStdio(t, e.stdio(t, proxy.Options{Config: cfg("amount > 99")}, crash)[0], "do_not_retry_outcome_unknown", 1)
+	if got := e.run(t, run.ID); got.State != store.StateUncertain || !strings.HasPrefix(got.ErrorSummary, "semantic_snapshot_drift") {
+		t.Fatalf("state %s: %s", got.State, got.ErrorSummary)
 	}
 	// Control: under the admitted policy the idempotent call is retried.
 	e = newPhaseBEnv(t, map[string]config.TargetConfig{"svc": {}})

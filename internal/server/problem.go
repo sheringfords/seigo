@@ -38,6 +38,10 @@ func writeProblem(w http.ResponseWriter, status int, problemType, title, detail 
 	for k, v := range extras {
 		body[k] = v
 	}
+	if a := agentReplyOf(w); a != nil {
+		a.answer(status, "application/problem+json", body, "")
+		return
+	}
 	w.Header().Set("Content-Type", "application/problem+json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(body)

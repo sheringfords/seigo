@@ -210,6 +210,29 @@ type TargetConfig struct {
 	// logging/setLevel). Any other method other than tools/call is refused.
 	// tools/call cannot be listed.
 	MCPPassthroughMethods []string `yaml:"mcp_passthrough_methods,omitempty"`
+	// AgentFeedback decides how much a refusal tells the agent.
+	AgentFeedback *AgentFeedbackConfig `yaml:"agent_feedback,omitempty"`
+}
+
+// Disclosure levels of agent_feedback, from the least to the most.
+const (
+	DiscloseNone     = "none"      // only that the call was refused
+	DiscloseClass    = "class"     // and which argument it was judged by (the default)
+	DiscloseRuleID   = "rule_id"   // and a stable name of the rule
+	DiscloseRuleText = "rule_text" // and the rule itself, with its threshold
+)
+
+// AgentFeedbackConfig is the agent_feedback block of a target.
+type AgentFeedbackConfig struct {
+	Disclosure string `yaml:"disclosure,omitempty"`
+}
+
+// Disclosure is the level in force for the target.
+func (t TargetConfig) Disclosure() string {
+	if t.AgentFeedback == nil || t.AgentFeedback.Disclosure == "" {
+		return DiscloseClass
+	}
+	return t.AgentFeedback.Disclosure
 }
 
 // Action defines a named, operator-configured consequential operation.
@@ -467,6 +490,11 @@ func (c *Config) Validate() error {
 			if err := validatePolicyConfig("target "+name, tgt.Policy); err != nil {
 				return err
 			}
+		}
+		switch tgt.Disclosure() {
+		case DiscloseNone, DiscloseClass, DiscloseRuleID, DiscloseRuleText:
+		default:
+			return fmt.Errorf("target %q: agent_feedback.disclosure must be none, class, rule_id or rule_text", name)
 		}
 		if tgt.Reconcile != nil {
 			if err := validateReconcileConfig("target "+name, tgt.Reconcile); err != nil {

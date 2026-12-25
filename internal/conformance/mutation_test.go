@@ -1732,8 +1732,8 @@ var mutants = []mutant{
 	{
 		name: "stdio run under a legacy key sent again", invariant: "I1 (operation identity)",
 		file: "internal/proxy/proxy.go",
-		old:  "LegacyScope: p.scope,\n\t}, p.runExists)",
-		new:  "LegacyScope: p.scope,\n\t}, func(context.Context, string) (bool, error) { return false, nil })",
+		old:  "protocol.ResolveKey(ctx, keyInput, p.runExists)",
+		new:  "protocol.ResolveKey(ctx, keyInput, func(context.Context, string) (bool, error) { return false, nil })",
 		pkg:  "./internal/server", run: "^TestStdioFindsRunUnderLegacyKey$",
 	},
 	{
