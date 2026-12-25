@@ -21,15 +21,15 @@ func (f fixedDriver) Probe(context.Context, ProbeRequest) ProbeResult {
 }
 
 func TestWitnesses_ConflictEscalatesAndAbsenceNeedsUnanimity(t *testing.T) {
-	C, A, I := VerdictConfirmedCommitted, VerdictConfirmedAbsent, VerdictInconclusive
+	C, A, I, X := VerdictConfirmedCommitted, VerdictConfirmedAbsent, VerdictInconclusive, VerdictConflicting
 	for _, c := range []struct {
 		in       []Verdict
 		want     Verdict
 		conflict bool
 	}{
-		{[]Verdict{C, A}, I, true},
-		{[]Verdict{A, C}, I, true},
-		{[]Verdict{C, I, A}, I, true},
+		{[]Verdict{C, A}, X, true},
+		{[]Verdict{A, C}, X, true},
+		{[]Verdict{C, I, A}, X, true},
 		{[]Verdict{A, A}, A, false},
 		{[]Verdict{A, A, A}, A, false},
 		{[]Verdict{A, I}, I, false}, // an unreachable witness cannot be outvoted on absence
@@ -72,7 +72,7 @@ func TestWitnesses_FromConfigRealHTTPProbes(t *testing.T) {
 		}
 		return d.Probe(context.Background(), ProbeRequest{RunID: "run1", ActionName: "a", IdempotencyKey: "k"})
 	}
-	if r := probe(found.URL, missing.URL); r.Verdict != VerdictInconclusive || !strings.HasPrefix(r.Reason, ReasonConflictingEvidence) {
+	if r := probe(found.URL, missing.URL); r.Verdict != VerdictConflicting || !strings.HasPrefix(r.Reason, ReasonConflictingEvidence) {
 		t.Fatalf("committed vs absent: %s %s", r.Verdict, r.Reason)
 	}
 	if r := probe(missing.URL, missing.URL); r.Verdict != VerdictConfirmedAbsent {
@@ -85,5 +85,52 @@ func TestWitnesses_FromConfigRealHTTPProbes(t *testing.T) {
 		Witnesses: []config.ReconcileConfig{{Driver: "http", URL: found.URL}}}}}
 	if _, err := FromConfig(nested); err == nil {
 		t.Fatal("nested witnesses accepted")
+	}
+}
+
+// TestWitnessesNest checks every way to nest every list of up to five verdicts:
+// the result is always that of the flat list. A driver that is not one of ours
+// may answer CONFLICTING_EVIDENCE by itself.
+func TestWitnessesNest(t *testing.T) {
+	all := []Verdict{VerdictConfirmedCommitted, VerdictConfirmedAbsent, VerdictInconclusive, VerdictConflicting}
+	probe := func(d Driver) Verdict { return d.Probe(t.Context(), ProbeRequest{}).Verdict }
+	// trees returns every bracketing of ds into groups of two.
+	var trees func(ds []Driver) []Driver
+	trees = func(ds []Driver) (out []Driver) {
+		if len(ds) == 1 {
+			return ds
+		}
+		for cut := 1; cut < len(ds); cut++ {
+			for _, l := range trees(ds[:cut]) {
+				for _, r := range trees(ds[cut:]) {
+					out = append(out, Witnesses(l, r))
+				}
+			}
+		}
+		return out
+	}
+	checked := 0
+	for n := 2; n <= 5; n++ {
+		for code := range 1 << (2 * n) {
+			ds, conflict := make([]Driver, n), map[Verdict]bool{}
+			for i := range ds {
+				v := all[code>>(2*i)&3]
+				ds[i], conflict[v] = fixedDriver{name: "d", v: v}, true
+			}
+			want := probe(Witnesses(ds...))
+			if (want == VerdictConflicting) != (conflict[VerdictConflicting] || conflict[VerdictConfirmedCommitted] && conflict[VerdictConfirmedAbsent]) {
+				t.Fatalf("%v: %s", ds, want)
+			}
+			for _, tree := range trees(ds) {
+				checked++
+				if got := probe(tree); got != want {
+					t.Fatalf("%s of %v: %s, flat %s", tree.Name(), ds, got, want)
+				}
+			}
+		}
+	}
+	t.Logf("%d trees", checked)
+	if v := probe(Witnesses()); v != VerdictInconclusive {
+		t.Errorf("no witness at all: %s", v)
 	}
 }

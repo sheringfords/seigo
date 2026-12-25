@@ -9,7 +9,7 @@ import (
 	"time"
 )
 
-// Verdict is the honest three-valued outcome of an authoritative target probe.
+// Verdict is the honest outcome of an authoritative target probe.
 type Verdict string
 
 const (
@@ -19,6 +19,10 @@ const (
 	VerdictConfirmedAbsent Verdict = "CONFIRMED_ABSENT"
 	// VerdictInconclusive means the target was unreachable, ambiguous, or lacked authoritative proof.
 	VerdictInconclusive Verdict = "INCONCLUSIVE"
+	// VerdictConflicting means that one authority confirmed the write and
+	// another its absence. Only Witnesses returns it. It authorizes nothing, and
+	// no further evidence turns it into another verdict.
+	VerdictConflicting Verdict = "CONFLICTING_EVIDENCE"
 )
 
 // DefaultProbeTimeout is used when a driver or request does not specify one.
@@ -65,6 +69,10 @@ type ProbeResult struct {
 	Reason     string         `json:"reason"`
 	Evidence   map[string]any `json:"evidence,omitempty"`
 	DurationMS int64          `json:"duration_ms"`
+
+	// said is what the drivers behind a combined result said. It is nil for the
+	// result of a single driver, whose Verdict says it all.
+	said *testimony
 }
 
 // Driver performs a read-only authoritative target probe for an uncertain Run.
