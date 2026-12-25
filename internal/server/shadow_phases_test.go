@@ -4,10 +4,12 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"net/url"
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/shadow"
@@ -363,6 +365,96 @@ func TestShadowPhasesPostgres(t *testing.T) {
 	}
 	_ = earlier.Rollback()
 	w.want(w.act("steward", id, "promote"), 200, shadow.StatePromoted)
+
+	// The same after its transaction: a session lock, held while it builds.
+	id = ready("CREATE INDEX CONCURRENTLY by_late ON invoices (late)")
+	w.crash(id, "after-transaction")
+	zombie, err := prod.Conn(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := zombie.ExecContext(context.Background(), "SELECT pg_advisory_lock($1)", shadow.SessionLock(id)); err != nil {
+		t.Fatal(err)
+	}
+	refused := func(why string) {
+		t.Helper()
+		for _, verb := range []string{"promote", "settle"} {
+			if r := w.act("steward", id, verb); r.code != 409 || r.Err != "promotion_incomplete" || !strings.Contains(r.Det, why) {
+				t.Fatalf("%s: got %d %s", verb, r.code, r.raw)
+			}
+		}
+	}
+	refused("earlier attempt")
+	if _, err := zombie.ExecContext(context.Background(), "SELECT pg_advisory_unlock($1)", shadow.SessionLock(id)); err != nil {
+		t.Fatal(err)
+	}
+	_ = zombie.Close()
+
+	// An older transaction keeps a build waiting, first one by hand.
+	older := func() *sql.Tx {
+		t.Helper()
+		tx, err := prod.Begin()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.Exec("UPDATE invoices SET ref = ref WHERE id = 1"); err != nil {
+			t.Fatal(err)
+		}
+		return tx
+	}
+	building := func(index string) {
+		t.Helper()
+		for range 200 {
+			if text(root, "SELECT count(*) FROM pg_stat_progress_create_index p JOIN pg_stat_activity a USING (pid) WHERE a.datname = 'phases' AND a.query LIKE '%"+index+"%'") == "1" {
+				return
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		t.Fatalf("%s is not being built", index)
+	}
+	tx, built := older(), make(chan error, 1)
+	go func() {
+		_, err := prod.Exec("CREATE INDEX CONCURRENTLY by_late ON invoices (late)")
+		built <- err
+	}()
+	building("by_late")
+	refused("being built right now")
+	_ = tx.Rollback()
+	if err := <-built; err != nil {
+		t.Fatalf("the build by hand was disturbed: %v", err)
+	}
+	w.want(w.act("steward", id, "promote"), 200, shadow.StatePromoted)
+
+	// A build takes longer than everything else in a promotion may.
+	id = ready("CREATE INDEX CONCURRENTLY by_later ON invoices (later)")
+	const limit = 3 * time.Second
+	w.srv.shadow.TestLimit, w.srv.shadow.TestBeat = limit, 200*time.Millisecond
+	tx = older()
+	slow := make(chan shadowReply, 1)
+	go func() { slow <- w.act("steward", id, "promote") }()
+	building("by_later")
+	first := w.stored(id).Op.Expires
+	time.Sleep(2 * limit)
+	select {
+	case r := <-slow:
+		t.Fatalf("the promotion did not wait for its index: %d %s", r.code, r.raw)
+	default:
+	}
+	if now := w.stored(id).Op.Expires; now.Sub(first) < limit {
+		t.Errorf("the claim was not renewed: %v, then %v", first, now)
+	}
+	if free := text(prod, fmt.Sprintf("SELECT pg_try_advisory_xact_lock(%d)", shadow.SessionLock(id))); free != "false" {
+		t.Error("nothing in the database says that the build goes on")
+	}
+	_ = tx.Rollback()
+	w.want(<-slow, 200, shadow.StatePromoted)
+	if got := indexes(); !strings.Contains(got, "by_later:true") {
+		t.Fatalf("indexes: %s", got)
+	}
+	if free := text(prod, fmt.Sprintf("SELECT pg_try_advisory_xact_lock(%d)", shadow.SessionLock(id))); free != "true" {
+		t.Error("the lock outlived the promotion")
+	}
+	w.srv.shadow.TestLimit, w.srv.shadow.TestBeat = 0, 0
 
 	// A column with its values replaced by an empty one, and rows that go.
 	for sqlText, want := range map[string]string{

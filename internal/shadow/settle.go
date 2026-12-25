@@ -157,6 +157,9 @@ func (p *promotion) settleDatabase(ctx context.Context, lacks func(string)) (boo
 	}
 	for _, o := range w.Online {
 		pending, err := onlinePending(have, []OnlineIndex{o})
+		if errors.Is(err, ErrIncomplete) {
+			return false, err // it may become valid after the receipt says otherwise
+		}
 		if err == nil && len(pending) == 0 {
 			continue
 		}

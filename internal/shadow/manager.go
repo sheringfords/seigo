@@ -30,6 +30,8 @@ const (
 	cleanupTimeout = 2 * time.Minute
 	// claimMargin keeps a claim alive after its work was cancelled.
 	claimMargin = time.Minute
+	// claimBeat is how often an index build renews the claim of its promotion.
+	claimBeat = time.Minute
 )
 
 // KV is the part of the store that sessions need.
@@ -85,6 +87,8 @@ type Options struct {
 // Manager runs shadow sessions.
 type Manager struct {
 	Options
+	// TestLimit and TestBeat replace promoteTimeout and claimBeat in tests.
+	TestLimit, TestBeat time.Duration
 	// TestCrash is nil outside tests. When it returns true, the promotion stops
 	// at that stage as if the server had died.
 	TestCrash func(stage string) bool

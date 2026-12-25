@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
 
@@ -71,15 +72,22 @@ func (m *Manager) Promote(ctx context.Context, c Caller, id string) (*Session, e
 			return nil, err
 		}
 	}
-	s, nonce, err := m.claim(ctx, id, "promote", StatePromoting, promoteTimeout, StateVerified, StatePromoting)
+	limit := promoteTimeout
+	if m.TestLimit > 0 {
+		limit = m.TestLimit
+	}
+	s, nonce, err := m.claim(ctx, id, "promote", StatePromoting, limit, StateVerified, StatePromoting)
 	if err != nil {
 		return nil, err
 	}
 	// A client that disconnects must not stop a promotion half way.
 	ctx = context.WithoutCancel(ctx)
-	work, cancel := context.WithTimeout(ctx, promoteTimeout)
-	defer cancel()
-	p := &promotion{m: m, app: app, s: s, nonce: nonce, steward: c.Principal, isSteward: isSteward}
+	work, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	p := &promotion{m: m, app: app, s: s, nonce: nonce, steward: c.Principal, isSteward: isSteward, limit: limit}
+	// Not a deadline, because index builds stop this clock.
+	p.clock = time.AfterFunc(limit, func() { cancel(context.DeadlineExceeded) })
+	defer p.clock.Stop()
 	runErr := p.run(work)
 	if errors.Is(runErr, errCrashed) {
 		return nil, runErr
@@ -126,6 +134,10 @@ type promotion struct {
 	witness string
 	// started is true once production has changed.
 	started bool
+	// limit is the time for everything but index builds, and clock ends the work
+	// when it is over.
+	limit time.Duration
+	clock *time.Timer
 }
 
 // refuse wraps an error raised while production is still unchanged.
@@ -170,6 +182,16 @@ func (p *promotion) run(ctx context.Context) error {
 			return early(err)
 		}
 		defer conn.close()
+		// An earlier attempt that still works there could commit after the next
+		// question, so keep it out from here until the promotion is over.
+		unlock, err := conn.lockSession(ctx, s.ID)
+		if err != nil {
+			if errors.Is(err, ErrIncomplete) {
+				return err
+			}
+			return early(err)
+		}
+		defer unlock()
 		if dbDone, err = conn.applied(ctx, s.ID, w.ChangesDigest); err != nil {
 			return p.unknown(err)
 		}
@@ -384,7 +406,7 @@ func (p *promotion) checkBase(ctx context.Context) error {
 // promoteDatabase runs both phases of the change. done says that the first one
 // is committed already.
 func (p *promotion) promoteDatabase(ctx context.Context, conn *dbConn, done bool) error {
-	m, s, w := p.m, p.s, p.s.Witness
+	m, s := p.m, p.s
 	plan, err := planChanges(conn.dialect, s.Changes)
 	if err != nil {
 		return err
@@ -408,13 +430,86 @@ func (p *promotion) promoteDatabase(ctx context.Context, conn *dbConn, done bool
 			return errCrashed
 		}
 	}
-	if err := conn.promoteOnline(ctx, plan.online, w.Online); err != nil {
+	builds := func(ctx context.Context) error { return conn.promoteOnline(ctx, plan.online, s.Witness.Online) }
+	if len(plan.online) == 0 {
+		err = builds(ctx)
+	} else {
+		err = p.unlimited(ctx, builds)
+	}
+	if err != nil {
 		return err
 	}
 	if m.crashAt("after-database") {
 		return errCrashed
 	}
 	return nil
+}
+
+// unlimited runs the index builds. One on a large table takes hours, and if it
+// is stopped it has to start over, so the time of the promotion does not apply.
+// It ends when this server can no longer renew its claim on the session.
+func (p *promotion) unlimited(ctx context.Context, builds func(context.Context) error) error {
+	// Whoever took the claim over may have settled the session meanwhile.
+	if err := p.renew(ctx); err != nil {
+		return p.unknown(err)
+	}
+	if !p.clock.Stop() {
+		return p.unknown(context.DeadlineExceeded)
+	}
+	build, cancel := context.WithCancelCause(context.WithoutCancel(ctx))
+	stop, stopped := make(chan struct{}), make(chan struct{})
+	beat := claimBeat
+	if p.m.TestBeat > 0 {
+		beat = p.m.TestBeat
+	}
+	go func() {
+		defer close(stopped)
+		tick := time.NewTicker(beat)
+		defer tick.Stop()
+		for last := time.Now(); ; {
+			select {
+			case <-stop:
+				return
+			case <-tick.C:
+			}
+			// A store that is away for a moment does not cost the build.
+			if err := p.renew(build); err == nil {
+				last = time.Now()
+			} else if errors.Is(err, ErrBusy) || time.Since(last) >= p.limit/2 {
+				cancel(err)
+				return
+			}
+		}
+	}()
+	err := builds(build)
+	close(stop)
+	<-stopped
+	if lost := context.Cause(build); lost != nil {
+		err = errors.Join(err, fmt.Errorf("the session's claim could not be renewed: %w", lost))
+	}
+	cancel(nil)
+	if err == nil {
+		err = p.renew(ctx) // what follows has the full time again
+	}
+	p.clock.Reset(p.limit)
+	if err != nil {
+		return p.unknown(err)
+	}
+	return nil
+}
+
+// renew extends the claim, and the lease on the session's part of the code.
+func (p *promotion) renew(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	if p.s.Surfaces.Code {
+		// Without it, another session may move the branch first. The update of the
+		// branch notices that.
+		_ = p.m.fence(ctx, p.s)
+	}
+	return p.record(ctx, func(cur *Session) {
+		cur.Op.Expires, cur.Lease = p.m.Now().Add(p.limit+claimMargin), p.s.Lease
+	})
 }
 
 // transact commits the first phase together with its marker row, or nothing.
@@ -462,9 +557,6 @@ func (p *promotion) applyToProduction(ctx context.Context, conn *dbConn, steps [
 		if err := conn.exec(ctx, "SET LOCAL lock_timeout='2s'"); err != nil {
 			return err
 		}
-	}
-	if err := conn.holdSession(ctx, p.s.ID); err != nil {
-		return err
 	}
 	if err := conn.ensureMarker(ctx); err != nil {
 		return err
