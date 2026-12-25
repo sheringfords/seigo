@@ -78,13 +78,22 @@ func (m *Manager) Promote(ctx context.Context, c Caller, id string) (*Session, e
 	}
 	if runErr != nil {
 		resumable := !errors.Is(runErr, ErrNotApplied)
+		if !resumable && s.Lease != nil { // others need not wait until it expires
+			if err := m.Fence.Release(ctx, s.Lease); err == nil {
+				s.Lease = nil
+			}
+		}
 		_, err := m.update(ctx, id, nonce, func(cur *Session) error {
 			cur.Op, cur.Lease = nil, s.Lease
 			if resumable {
 				return m.event(cur, "promotion_paused", c.Principal, "Promotion is not finished and can be resumed", nil)
 			}
 			cur.State = StateOpen
-			cur.Witness = nil
+			if errors.Is(runErr, ErrConflict) { // it only had to wait: the candidate was not judged
+				cur.State = StateVerified
+			} else {
+				cur.Witness = nil
+			}
 			cur.PlannedCommit, cur.Committing, cur.Dispatching = "", false, false
 			cur.Results, cur.Steward = nil, ""
 			return m.event(cur, "promotion_refused", c.Principal, "Promotion refused; production is unchanged", nil)

@@ -90,10 +90,10 @@ func (m *Manager) verify(ctx context.Context, c Caller, id string, replayOnly bo
 			} else {
 				cur.State, cur.Witness = StateOpen, nil
 			}
-			cur.Op, cur.Lease, cur.Replay = nil, s.Lease, report.Replay
+			cur.Op, cur.Replay = nil, report.Replay
 			return m.event(cur, "replayed", "seigo", "Replay of recorded traffic passed", map[string]any{"replay_digest": report.Replay.Digest})
 		}
-		cur.State, cur.Op, cur.Witness, cur.Lease = StateOpen, nil, nil, s.Lease
+		cur.State, cur.Op, cur.Witness = StateOpen, nil, nil
 		if runErr != nil {
 			return m.event(cur, "verify_error", "seigo", "Verification could not run", nil)
 		}
@@ -156,9 +156,6 @@ func (m *Manager) runVerification(ctx context.Context, app config.ShadowApp, s *
 	}
 
 	if s.Surfaces.Code {
-		if err := m.fence(ctx, s); err != nil {
-			return nil, nil, nil, err
-		}
 		if err := m.combine(ctx, app, s, r, w); err != nil {
 			return nil, nil, nil, err
 		}

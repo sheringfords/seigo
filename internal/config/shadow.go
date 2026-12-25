@@ -19,7 +19,37 @@ import (
 // ShadowConfig configures Shadow Production: isolated rehearsals of code,
 // database and external API changes that an operator can promote.
 type ShadowConfig struct {
-	Apps map[string]ShadowApp `yaml:"apps"`
+	Apps   map[string]ShadowApp `yaml:"apps"`
+	Limits ShadowLimits         `yaml:"limits,omitempty"`
+}
+
+// ShadowLimits bounds the live sessions: those whose copies still exist. Each
+// holds a full copy of the repository and the database.
+type ShadowLimits struct {
+	// MaxLiveSessions is for the whole server (default 128).
+	MaxLiveSessions int `yaml:"max_live_sessions,omitempty"`
+	// MaxLiveSessionsPerPrincipal keeps one agent from taking every place
+	// (default 32).
+	MaxLiveSessionsPerPrincipal int `yaml:"max_live_sessions_per_principal,omitempty"`
+	// MaxLiveSessionsPerTenant does the same for a tenant with many agents
+	// (default: only the other limits).
+	MaxLiveSessionsPerTenant int `yaml:"max_live_sessions_per_tenant,omitempty"`
+}
+
+// Total returns max_live_sessions or its default.
+func (l ShadowLimits) Total() int {
+	if l.MaxLiveSessions == 0 {
+		return 128
+	}
+	return l.MaxLiveSessions
+}
+
+// PerPrincipal returns max_live_sessions_per_principal or its default.
+func (l ShadowLimits) PerPrincipal() int {
+	if l.MaxLiveSessionsPerPrincipal == 0 {
+		return 32
+	}
+	return l.MaxLiveSessionsPerPrincipal
 }
 
 // ShadowApp is one application (or one non-coding agent's workspace). Each
@@ -287,6 +317,9 @@ var shadowAPIRule = regexp.MustCompile(`^(POST|PUT|PATCH|DELETE) /\S*$`)
 func (c *Config) validateShadow() error {
 	if c.Shadow == nil {
 		return nil
+	}
+	if l := c.Shadow.Limits; min(l.MaxLiveSessions, l.MaxLiveSessionsPerPrincipal, l.MaxLiveSessionsPerTenant) < 0 {
+		return errors.New("shadow limits must not be negative")
 	}
 	for name, app := range c.Shadow.Apps {
 		if !validActionName.MatchString(name) {

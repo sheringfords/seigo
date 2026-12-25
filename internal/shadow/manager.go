@@ -21,14 +21,13 @@ import (
 )
 
 const (
-	kvNamespace     = "shadow_sessions"
-	maxLiveSessions = 32  // per app: every session holds a full copy
-	maxEvents       = 500 // for the agent; promotion and discard still append
-	maxChanges      = 100
-	fenceTTL        = 5 * time.Minute // the most gitfence allows
-	createTimeout   = 15 * time.Minute
-	promoteTimeout  = 15 * time.Minute
-	cleanupTimeout  = 2 * time.Minute
+	kvNamespace    = "shadow_sessions"
+	maxEvents      = 500 // for the agent; promotion and discard still append
+	maxChanges     = 100
+	fenceTTL       = 5 * time.Minute // the most gitfence allows
+	createTimeout  = 15 * time.Minute
+	promoteTimeout = 15 * time.Minute
+	cleanupTimeout = 2 * time.Minute
 	// claimMargin keeps a claim alive after its work was cancelled.
 	claimMargin = time.Minute
 )
@@ -253,24 +252,6 @@ func (m *Manager) Create(ctx context.Context, c Caller, req CreateRequest) (*Ses
 	} else if len(scopes) > 0 {
 		return nil, nil, fmt.Errorf("%w: write_scopes needs the code surface", ErrInvalid)
 	}
-	all, err := m.Store.ListKV(ctx, kvNamespace)
-	if err != nil {
-		return nil, nil, err
-	}
-	live := 0
-	for _, raw := range all {
-		var s struct {
-			App       string `json:"app"`
-			CleanedUp bool   `json:"cleaned_up"`
-		}
-		if json.Unmarshal(raw, &s) == nil && s.App == req.App && !s.CleanedUp {
-			live++
-		}
-	}
-	if live >= maxLiveSessions {
-		return nil, nil, fmt.Errorf("%w: the app already has %d live sessions; discard some", ErrState, live)
-	}
-
 	nonce := randomHex(8)
 	s := &Session{ID: randomHex(8), App: req.App, Tenant: c.Tenant, CreatedBy: c.Principal, State: StateCreating,
 		Surfaces: want, WriteScopes: scopes, CreatorEnrollment: c.Enrollment, CreatedAt: m.timestamp(), UpdatedAt: m.timestamp(),
@@ -284,6 +265,9 @@ func (m *Manager) Create(ctx context.Context, c Caller, req CreateRequest) (*Ses
 	}
 	if want.Database {
 		s.DatabaseDriver = app.Database.Driver
+	}
+	if err := m.reserve(ctx, s); err != nil {
+		return nil, nil, err
 	}
 	// Record before creating anything, so that a crash leaves something to discard.
 	if err := m.Store.UpdateKV(ctx, kvNamespace, s.ID, func(_ []byte, exists bool) ([]byte, error) {
@@ -302,7 +286,7 @@ func (m *Manager) Create(ctx context.Context, c Caller, req CreateRequest) (*Ses
 		opened, err = m.update(ctx, s.ID, nonce, func(cur *Session) error {
 			cur.Owners = s.Owners
 			cur.State, cur.Op = StateOpen, nil
-			cur.TargetRef, cur.BaseSHA, cur.Branch, cur.Lease = s.TargetRef, s.BaseSHA, s.Branch, s.Lease
+			cur.TargetRef, cur.BaseSHA, cur.Branch = s.TargetRef, s.BaseSHA, s.Branch
 			return m.event(cur, "opened", "seigo", "Shadow copies are ready", map[string]any{"base_sha": cur.BaseSHA})
 		})
 	}
@@ -344,9 +328,6 @@ func (m *Manager) build(ctx context.Context, app config.ShadowApp, s *Session) (
 		}
 	}
 	if s.Surfaces.Code {
-		if err := m.fence(ctx, s); err != nil {
-			return nil, err
-		}
 		base, err := reconcile.ResolveCommit(ctx, app.Repository, app.TargetRef)
 		if err != nil {
 			return nil, err
@@ -423,9 +404,12 @@ func (m *Manager) checkCreator(s *Session) error {
 	return nil
 }
 
-// fence takes or renews the session's write scopes. gitfence leases last five
-// minutes, so this warns two agents about overlapping work early; the merge
-// and the compare-and-swap of the ref are what protect production.
+// fence takes the session's write scopes for a promotion. Sessions do not hold
+// them before: agents may rehearse and verify overlapping work at the same
+// time, and the scope check, the merge and the compare-and-swap of the ref
+// decide what may land. The lease keeps two promotions from doing that work
+// for nothing. Agents that want an earlier warning take a lease of their own
+// (POST /v1/gitfence/acquire).
 func (m *Manager) fence(ctx context.Context, s *Session) error {
 	if s.Lease != nil {
 		if err := m.Fence.Release(ctx, s.Lease); err != nil {
