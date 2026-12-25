@@ -2,9 +2,12 @@ package shadow
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/pbkdf2"
 	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -707,6 +710,68 @@ func (d pgDB) snapshot(ctx context.Context, file string) error {
 
 func ident(s string) string { return pgx.Identifier{s}.Sanitize() }
 
+// cloneConnections is how many connections one clone may hold. The server
+// refuses more, so an agent cannot take production's connections away.
+const cloneConnections = 16
+
+// cloneSettings are the defaults of a clone's sessions, with the first version
+// of PostgreSQL that has them. They stop a forgotten query or transaction. An
+// agent can raise them for its own session, so they are no limit on one that
+// means harm; the connection limit is.
+var cloneSettings = []struct {
+	since       int
+	name, value string
+}{
+	{0, "statement_timeout", "120s"},
+	{0, "lock_timeout", "10s"},
+	{0, "idle_in_transaction_session_timeout", "60s"},
+	{140000, "idle_session_timeout", "30min"},
+	{170000, "transaction_timeout", "10min"},
+}
+
+func (c *dbConn) limitClone(ctx context.Context, name string) error {
+	version, err := c.scalar(ctx, "SELECT current_setting('server_version_num')::int")
+	if err != nil {
+		return err
+	}
+	v, err := strconv.Atoi(version)
+	if err != nil {
+		return err
+	}
+	for _, s := range cloneSettings {
+		if v < s.since {
+			continue
+		}
+		if err := c.exec(ctx, "ALTER ROLE "+ident(name)+" SET "+s.name+" = '"+s.value+"'"); err != nil {
+			return fmt.Errorf("shadow: limit the clone: %w", err)
+		}
+	}
+	return nil
+}
+
+// scramVerifier is what PostgreSQL stores for a password (RFC 5803). A
+// password in CREATE ROLE would reach the server's log and
+// pg_stat_statements; the verifier cannot be used to log in.
+func scramVerifier(password string) (string, error) {
+	var salt [16]byte
+	if _, err := rand.Read(salt[:]); err != nil {
+		return "", err
+	}
+	const rounds = 4096
+	salted, err := pbkdf2.Key(sha256.New, password, salt[:], rounds, sha256.Size)
+	if err != nil {
+		return "", err
+	}
+	mac := func(msg string) []byte {
+		h := hmac.New(sha256.New, salted)
+		h.Write([]byte(msg))
+		return h.Sum(nil)
+	}
+	stored := sha256.Sum256(mac("Client Key"))
+	b64 := base64.StdEncoding.EncodeToString
+	return fmt.Sprintf("SCRAM-SHA-256$%d:%s$%s:%s", rounds, b64(salt[:]), b64(stored[:]), b64(mac("Server Key"))), nil
+}
+
 // clone makes a database owned by a new role of the same name. The role can
 // reach nothing else: if it could connect to production, clone fails.
 func (d pgDB) clone(ctx context.Context, snapshot, name string) (_ dbAccess, err error) {
@@ -715,6 +780,10 @@ func (d pgDB) clone(ctx context.Context, snapshot, name string) (_ dbAccess, err
 		return dbAccess{}, err
 	}
 	password := hex.EncodeToString(secret[:])
+	verifier, err := scramVerifier(password)
+	if err != nil {
+		return dbAccess{}, err
+	}
 	c, err := d.production(ctx)
 	if err != nil {
 		return dbAccess{}, err
@@ -727,7 +796,8 @@ func (d pgDB) clone(ctx context.Context, snapshot, name string) (_ dbAccess, err
 			err = errors.Join(err, d.drop(dropCtx, name))
 		}
 	}()
-	if err := c.exec(ctx, "CREATE ROLE "+ident(name)+" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION PASSWORD '"+password+"'"); err != nil {
+	if err := c.exec(ctx, fmt.Sprintf("CREATE ROLE %s LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS CONNECTION LIMIT %d PASSWORD '%s'",
+		ident(name), cloneConnections, verifier)); err != nil {
 		return dbAccess{}, fmt.Errorf("shadow: create role: %w", err)
 	}
 	// Not only production: any database of the cluster that is open to every
@@ -746,7 +816,8 @@ func (d pgDB) clone(ctx context.Context, snapshot, name string) (_ dbAccess, err
 	lit := func(s string) string { return "'" + strings.ReplaceAll(s, "'", "''") + "'" }
 	for _, q := range []string{
 		"GRANT " + ident(name) + " TO CURRENT_USER",
-		"CREATE DATABASE " + ident(name) + " OWNER " + ident(name) + " TEMPLATE template0 ENCODING " + lit(enc) + " LC_COLLATE " + lit(collate) + " LC_CTYPE " + lit(ctype) + " ALLOW_CONNECTIONS false",
+		"CREATE DATABASE " + ident(name) + " OWNER " + ident(name) + " TEMPLATE template0 ENCODING " + lit(enc) + " LC_COLLATE " + lit(collate) + " LC_CTYPE " + lit(ctype) +
+			" ALLOW_CONNECTIONS false CONNECTION LIMIT " + strconv.Itoa(cloneConnections),
 		"REVOKE ALL ON DATABASE " + ident(name) + " FROM PUBLIC", // before anyone can connect
 		"ALTER DATABASE " + ident(name) + " ALLOW_CONNECTIONS true",
 	} {
@@ -756,6 +827,10 @@ func (d pgDB) clone(ctx context.Context, snapshot, name string) (_ dbAccess, err
 	}
 	if err := d.tool(ctx, "pg_restore", name, password, name,
 		"--no-owner", "--no-privileges", "--no-comments", "--no-password", "--exit-on-error", "--single-transaction", "--dbname="+name, snapshot); err != nil {
+		return dbAccess{}, err
+	}
+	// After the restore, which may take longer than any of these.
+	if err := c.limitClone(ctx, name); err != nil {
 		return dbAccess{}, err
 	}
 	u := *d.url
