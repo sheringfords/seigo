@@ -1129,6 +1129,10 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 	if stripeAccount != "" {
 		inputs[inputStripeAccount] = stripeAccount
 	}
+	if err := planStripeStamp(inputs, target, r.Header, request); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
 	guard.PersistToInputs(inputs, gc.req)
 	bindIFCContext(inputs, r, principal)
 	// InputHash binds the key to the immutable canonical descriptor (target, method, path+query, body)
@@ -1473,7 +1477,7 @@ func (s *Server) handleExistingRESTRun(
 			// H-6: Redact probe reason and evidence URL secrets BEFORE persisting or returning!
 			probeRes := redactProbeResult(drv.Probe(r.Context(), reconcile.ProbeRequest{
 				RunID: existing.ID, ActionName: existing.ActionName,
-				IdempotencyKey: existing.IdempotencyKey, Inputs: existing.Inputs, WorkDir: s.workDir,
+				IdempotencyKey: existing.IdempotencyKey, Inputs: existing.Inputs, CreatedAt: existing.CreatedAt, WorkDir: s.workDir,
 			}))
 			autoActor := "seigo-auto:" + probeRes.Driver
 			switch probeRes.Verdict {
@@ -1787,11 +1791,20 @@ func (s *Server) dispatchRESTClaimed(
 		g.write(w, run.ID)
 		return
 	}
+	bodyBytes, stampNote, err := applyStripeStamp(run, bodyBytes)
+	if err != nil {
+		finCtx, finCancel := context.WithTimeout(ctx, 5*time.Second)
+		defer finCancel()
+		_ = s.markProxyUncertain(finCtx, &run, "metadata stamp failed (not dispatched): "+err.Error())
+		_ = s.finalizeFencing(gc, false, false)
+		writeJSON(w, http.StatusBadGateway, map[string]any{"error": "uncertain_outcome", "state": engine.StateUncertain, "run_id": run.ID, "detail": run.ErrorSummary})
+		return
+	}
 	// Never dispatch externally if recording the dispatched event fails.
 	if _, err := s.store.AppendEvent(ctx, s.identity, proof.Event{
 		RunID: run.ID, ActionName: run.ActionName, IdempotencyKey: run.IdempotencyKey,
 		EventType: proof.EventDispatched, TimestampUTC: s.nowUTC(), Actor: "http-proxy",
-		Summary: fmt.Sprintf("Dispatched %s %s with Idempotency-Key", method, proof.RedactTextSecrets(upstreamURL)),
+		Summary: fmt.Sprintf("Dispatched %s %s with Idempotency-Key%s", method, proof.RedactTextSecrets(upstreamURL), stampNote),
 	}); err != nil {
 		_ = s.finalizeFencing(gc, false, true)
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": fmt.Sprintf("persist dispatched event: %v", err), "run_id": run.ID})

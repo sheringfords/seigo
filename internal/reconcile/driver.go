@@ -32,6 +32,30 @@ type ProbeRequest struct {
 	Inputs         map[string]string
 	WorkDir        string
 	Timeout        time.Duration
+	// CreatedAt is when the run was created (RFC 3339). Its effect cannot be
+	// older.
+	CreatedAt string
+
+	// Set from the server-owned inputs of the run (see dispatchFacts).
+	MetadataStamp string // the metadata key that the dispatch wrote, if any
+	StripeAccount string // the connected account that the dispatch named
+}
+
+// The inputs in which the REST proxy records what else it sent to Stripe.
+const (
+	InputStripeStamp   = "_http_stripe_stamp"
+	InputStripeProbeOn = "_http_stripe_probe_account"
+)
+
+// dispatchFacts copies them into the request. Probe templates never see them.
+func (r *ProbeRequest) dispatchFacts() {
+	r.MetadataStamp, r.StripeAccount = r.Inputs[InputStripeStamp], r.Inputs[InputStripeProbeOn]
+}
+
+// notBefore is the creation time less an allowance for clock differences.
+func (r ProbeRequest) notBefore() (time.Time, bool) {
+	t, err := time.Parse(time.RFC3339Nano, r.CreatedAt)
+	return t.Add(-time.Hour), err == nil
 }
 
 // ProbeResult is the structured, auditable result of a Driver.Probe call.
