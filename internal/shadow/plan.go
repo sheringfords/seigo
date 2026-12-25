@@ -206,6 +206,7 @@ type OnlineIndex struct {
 type indexState struct {
 	definition string
 	valid      bool
+	building   bool // some connection builds it at this moment
 }
 
 // indexes reads every index of the user's schemas, by full name.
@@ -218,7 +219,7 @@ func (c *dbConn) indexes(ctx context.Context) (out map[string]indexState, err er
 	if err != nil {
 		return nil, err
 	}
-	rows, err := c.conn.QueryContext(ctx, `SELECT i.indexrelid::regclass::text, pg_get_indexdef(i.indexrelid), i.indisvalid AND i.indisready FROM pg_index i JOIN pg_class c ON c.oid=i.indrelid WHERE `+pgUserRelation)
+	rows, err := c.conn.QueryContext(ctx, `SELECT i.indexrelid::regclass::text, pg_get_indexdef(i.indexrelid), i.indisvalid AND i.indisready, EXISTS (SELECT 1 FROM pg_stat_progress_create_index p WHERE p.index_relid=i.indexrelid) FROM pg_index i JOIN pg_class c ON c.oid=i.indrelid WHERE `+pgUserRelation)
 	if err != nil {
 		return nil, err
 	}
@@ -227,7 +228,7 @@ func (c *dbConn) indexes(ctx context.Context) (out map[string]indexState, err er
 	for rows.Next() {
 		var name string
 		var s indexState
-		if err := rows.Scan(&name, &s.definition, &s.valid); err != nil {
+		if err := rows.Scan(&name, &s.definition, &s.valid, &s.building); err != nil {
 			return nil, err
 		}
 		out[name] = s
@@ -288,6 +289,8 @@ func onlinePending(have map[string]indexState, want []OnlineIndex) (pending []in
 		switch {
 		case ok && now.definition != w.Definition:
 			return nil, fmt.Errorf("production has another index %s than the shadow", w.Index)
+		case ok && now.building: // by hand, or by an attempt that lost its server
+			return nil, fmt.Errorf("%w: index %s is being built right now; promote again when it is done", ErrIncomplete, w.Index)
 		case ok == w.Drop || ok && !now.valid:
 			pending = append(pending, i)
 		}

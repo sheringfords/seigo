@@ -671,6 +671,28 @@ func (c *dbConn) holdSession(ctx context.Context, session string) error {
 	return nil
 }
 
+// lockSession is holdSession for longer than one transaction: until unlock, or
+// until the server's process for this connection ends. A process that still
+// builds an index for a client that is gone keeps the lock, so nobody else
+// starts, or says what landed, while it works.
+func (c *dbConn) lockSession(ctx context.Context, session string) (unlock func(), err error) {
+	if c.dialect == "sqlite" {
+		return func() {}, nil
+	}
+	var free bool
+	if err := c.conn.QueryRowContext(ctx, "SELECT pg_try_advisory_lock($1)", SessionLock(session)).Scan(&free); err != nil {
+		return nil, err
+	}
+	if !free {
+		return nil, fmt.Errorf("%w: an earlier attempt is still at work in the database", ErrIncomplete)
+	}
+	return func() {
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		_ = c.exec(ctx, "SELECT pg_advisory_unlock($1)", SessionLock(session))
+	}, nil
+}
+
 // applied reports whether production already holds the session's changes.
 func (c *dbConn) applied(ctx context.Context, session, changesDigest string) (bool, error) {
 	if ok, err := c.hasMarker(ctx); err != nil || !ok {

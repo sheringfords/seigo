@@ -176,17 +176,18 @@ func TestReplacedDataIsDestructivePostgres(t *testing.T) {
 }
 
 func TestOnlinePending(t *testing.T) {
-	have := map[string]indexState{"a": {"A", true}, "half": {"H", false}, "other": {"X", true}, "old": {"O", true}}
+	have := map[string]indexState{"a": {"A", true, false}, "half": {"H", false, false}, "other": {"X", true, false}, "old": {"O", true, false}, "busy": {"B", false, true}}
 	for want, o := range map[string]OnlineIndex{
 		"done":    {Index: "a", Definition: "A"},
 		"pending": {Index: "half", Definition: "H"},
 		"missing": {Index: "new", Definition: "N"},
 		"drop":    {Index: "old", Definition: "O", Drop: true},
 		"dropped": {Index: "gone", Definition: "G", Drop: true},
+		"busy":    {Index: "busy", Definition: "B"},
 		"foreign": {Index: "other", Definition: "A"},
 	} {
 		p, err := onlinePending(have, []OnlineIndex{o})
-		if (err != nil) != (want == "foreign") || (len(p) == 1) != (want == "pending" || want == "missing" || want == "drop") {
+		if (err != nil) != (want == "foreign" || want == "busy") || (len(p) == 1) != (want == "pending" || want == "missing" || want == "drop") {
 			t.Errorf("%s: %v %v", want, p, err)
 		}
 	}

@@ -68,9 +68,16 @@ and your invariants make. Keep invariants fast.
 **Large tables.** `CREATE INDEX` stops all writes to its table until it is done.
 Write `CREATE INDEX CONCURRENTLY name ON ...` and Seigo runs it after the commit.
 Such statements come last in a change set, and each index needs a name. If a build
-is interrupted, promoting again removes the invalid index and repeats it. A
-promotion has 15 minutes. For an index that needs longer, build one with the same
-name and definition by hand, and promote again.
+is interrupted, promoting again removes the invalid index and repeats it. An
+index build has no time limit; everything else in a promotion has 15 minutes. To
+stop a build, use `pg_cancel_backend` in PostgreSQL.
+
+While a promotion works, it holds an advisory lock in your database. Until
+it ends, another promotion of the session, and `settle`, get `409
+promotion_incomplete`, also when the server that started it is gone. The same
+answer comes while somebody builds one of its indexes by hand. For this, `dsn_env`
+must lead to PostgreSQL directly, not through a proxy that shares connections
+between transactions.
 
 With SQLite, the whole change runs in one write transaction, which also counts
 the rows.
@@ -94,7 +101,8 @@ This changes nothing in production. It reads what is there:
   you pass `--allow-partial`.
 
 If the database or the repository cannot be read, or its address in `seigo.yaml`
-is another one now, nothing is settled.
+is another one now, nothing is settled. Nor while an earlier attempt still builds an
+index.
 
 ## IDs of simulated calls
 
