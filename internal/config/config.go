@@ -26,6 +26,9 @@ const (
 var validActionName = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{1,63}$`)
 
 var validProbeInput = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_]{0,63}$`)
+
+// stripeMetadataKey is what Stripe accepts as a metadata key and a form can name.
+var stripeMetadataKey = regexp.MustCompile(`^[A-Za-z0-9_-]{1,40}$`)
 var reconcileGitOID = regexp.MustCompile(`^(?:[0-9a-f]{40}|[0-9a-f]{64})$`)
 var reconcileEnvName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 var reconcileStateField = regexp.MustCompile(`\{\{\s*\.([A-Za-z_][A-Za-z0-9_]*)\s*\}\}`)
@@ -258,6 +261,10 @@ type ReconcileConfig struct {
 	APIKeyEnv   string `yaml:"api_key_env,omitempty"`
 	Resource    string `yaml:"resource,omitempty"` // "refunds", "charges", "payment_intents"
 	MetadataKey string `yaml:"metadata_key,omitempty"`
+	// StampMetadata lets /proxy add metadata[<metadata_key>] and
+	// metadata[seigo_run_id] to a call that creates a Resource. Only then can
+	// the stripe driver prove that a call had no effect.
+	StampMetadata bool `yaml:"stamp_metadata,omitempty"`
 	// GitHub driver fields
 	Repo     string `yaml:"repo,omitempty"` // "owner/repo"
 	Token    string `yaml:"token,omitempty"`
@@ -600,6 +607,9 @@ func validateReconcileConfig(actionName string, rc *ReconcileConfig) error {
 	case "stripe":
 		if strings.TrimSpace(rc.Resource) == "" {
 			return fmt.Errorf("action %q reconcile.resource is required for stripe driver", actionName)
+		}
+		if rc.MetadataKey != "" && !stripeMetadataKey.MatchString(rc.MetadataKey) {
+			return fmt.Errorf("action %q reconcile.metadata_key must be 1 to 40 letters, digits, _ or -", actionName)
 		}
 	case "github":
 		if strings.TrimSpace(rc.Repo) == "" {

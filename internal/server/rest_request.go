@@ -7,9 +7,12 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"strings"
 
 	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/policy"
+	"github.com/sheringfords/seigo/internal/reconcile"
+	"github.com/sheringfords/seigo/internal/store"
 )
 
 const (
@@ -58,6 +61,69 @@ func readRESTParams(contentType, rawQuery, stripeAccount string, body []byte) (p
 	}
 	req.Params[paramStripeAccount] = stripeAccount
 	return req, nil
+}
+
+// planStripeStamp decides at admission whether the dispatch will write the
+// operation key into the object's metadata, and records it with the run: the
+// retries of one run must send the same bytes, and the probe may only conclude
+// from what was really sent.
+func planStripeStamp(inputs map[string]string, target config.TargetConfig, h http.Header, req policy.Request) error {
+	rc := target.Reconcile
+	if rc == nil || !strings.EqualFold(strings.TrimSpace(rc.Driver), "stripe") {
+		return nil
+	}
+	if account := effectiveStripeAccount(h, target); account != "" {
+		inputs[reconcile.InputStripeProbeOn] = account
+	}
+	u, err := url.Parse(inputs["_http_url"])
+	if !rc.StampMetadata || err != nil || !reconcile.StampsStripeCall(inputs["_http_method"], u.Path, rc.Resource) {
+		return nil
+	}
+	key := reconcile.StripeMetadataKey(rc.MetadataKey)
+	for _, name := range reconcile.StripeStampKeys(key) {
+		if _, taken, err := policy.LookupFieldStrict(req.Params, "metadata."+name); taken || err != nil {
+			return fmt.Errorf("metadata[%s] is written by Seigo and cannot be set by the caller", name)
+		}
+	}
+	if len(req.Params) == 0 || !stampable(inputs, req) {
+		return nil // nothing to add it to: a probe will not claim absence
+	}
+	inputs[reconcile.InputStripeStamp] = key
+	return nil
+}
+
+func stampable(inputs map[string]string, req policy.Request) bool {
+	if req.Form != "" {
+		meta, given := req.Params["metadata"]
+		_, nested := meta.(map[string]any)
+		return !given || nested
+	}
+	_, err := reconcile.StampStripe([]byte(inputs["_http_body"]), false, "k", "", "")
+	return err == nil
+}
+
+func effectiveStripeAccount(h http.Header, target config.TargetConfig) string {
+	for k, v := range target.Headers {
+		if http.CanonicalHeaderKey(k) == headerStripeAccount {
+			return v
+		}
+	}
+	return h.Get(headerStripeAccount) // validated by callerStripeAccount
+}
+
+// applyStripeStamp returns the bytes to send for a run, and a note for its
+// signed event if they are not the caller's own.
+func applyStripeStamp(run store.RunRecord, body []byte) ([]byte, string, error) {
+	key := run.Inputs[reconcile.InputStripeStamp]
+	if key == "" || run.Inputs["_seigo_is_mcp"] == "true" {
+		return body, "", nil
+	}
+	req, err := policy.ReadRequest(run.Inputs["_content_type"], "", body)
+	if err != nil {
+		return nil, "", err
+	}
+	out, err := reconcile.StampStripe(body, req.Form != "", key, run.IdempotencyKey, run.ID)
+	return out, " and metadata[" + key + "]", err
 }
 
 // storedPolicyParams reads the policy parameters of a stored proxy request

@@ -1204,6 +1204,7 @@ func (p *Proxy) handleUncertainProxyRunWithDriver(
 		ActionName:     existing.ActionName,
 		IdempotencyKey: existing.IdempotencyKey,
 		Inputs:         existing.Inputs,
+		CreatedAt:      existing.CreatedAt,
 		WorkDir:        p.workDir,
 	}))
 	autoActor := "seigo-auto:" + probeRes.Driver
