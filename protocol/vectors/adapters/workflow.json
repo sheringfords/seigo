@@ -409,6 +409,225 @@
       },
       "outcome": "done",
       "directive": "complete"
+    },
+    {
+      "name": "framed refusal",
+      "status": 200,
+      "headers": {
+        "X-Seigo-Status": "403"
+      },
+      "body": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "isError": true,
+          "content": [
+            {
+              "type": "text",
+              "text": "Seigo"
+            }
+          ],
+          "structuredContent": {
+            "seigo": {
+              "v": 1,
+              "outcome": "refused",
+              "directive": "choose_other_approach",
+              "code": "policy_denied",
+              "message": "Seigo"
+            }
+          }
+        }
+      },
+      "outcome": "refused",
+      "directive": "fail"
+    },
+    {
+      "name": "framed quarantine",
+      "status": 200,
+      "headers": {
+        "X-Seigo-Status": "403"
+      },
+      "body": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "isError": true,
+          "content": [
+            {
+              "type": "text",
+              "text": "Seigo"
+            }
+          ],
+          "structuredContent": {
+            "seigo": {
+              "v": 1,
+              "outcome": "refused",
+              "directive": "stop_session",
+              "code": "quarantined",
+              "message": "Seigo"
+            }
+          }
+        }
+      },
+      "outcome": "refused",
+      "directive": "wait"
+    },
+    {
+      "name": "framed hold",
+      "status": 200,
+      "headers": {
+        "X-Seigo-Status": "202",
+        "X-Seigo-State": "AWAITING_APPROVAL"
+      },
+      "body": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "isError": true,
+          "content": [
+            {
+              "type": "text",
+              "text": "Seigo"
+            }
+          ],
+          "structuredContent": {
+            "seigo": {
+              "v": 1,
+              "outcome": "awaiting_approval",
+              "directive": "wait_for_human",
+              "code": "approval_required",
+              "message": "Seigo"
+            }
+          }
+        }
+      },
+      "outcome": "awaiting_approval",
+      "directive": "wait"
+    },
+    {
+      "name": "framed unknown outcome",
+      "status": 200,
+      "headers": {
+        "X-Seigo-Status": "409",
+        "X-Seigo-State": "UNCERTAIN"
+      },
+      "body": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "isError": true,
+          "content": [
+            {
+              "type": "text",
+              "text": "Seigo"
+            }
+          ],
+          "structuredContent": {
+            "seigo": {
+              "v": 1,
+              "outcome": "uncertain",
+              "directive": "do_not_retry_outcome_unknown",
+              "code": "blocked_blind_replay",
+              "message": "Seigo"
+            }
+          }
+        }
+      },
+      "outcome": "uncertain",
+      "directive": "wait"
+    },
+    {
+      "name": "framed pause",
+      "status": 200,
+      "headers": {
+        "X-Seigo-Status": "503"
+      },
+      "body": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "isError": true,
+          "content": [
+            {
+              "type": "text",
+              "text": "Seigo"
+            }
+          ],
+          "structuredContent": {
+            "seigo": {
+              "v": 1,
+              "outcome": "retry",
+              "directive": "retry_same",
+              "code": "circuit_breaker_open",
+              "message": "Seigo"
+            }
+          }
+        }
+      },
+      "outcome": "retry",
+      "directive": "retry"
+    },
+    {
+      "name": "framed settled conflict",
+      "status": 200,
+      "headers": {
+        "X-Seigo-Status": "409"
+      },
+      "body": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "isError": true,
+          "content": [
+            {
+              "type": "text",
+              "text": "Seigo"
+            }
+          ],
+          "structuredContent": {
+            "seigo": {
+              "v": 1,
+              "outcome": "refused",
+              "directive": "stop_session",
+              "code": "epoch_abandoned",
+              "message": "Seigo"
+            }
+          }
+        }
+      },
+      "outcome": "refused",
+      "directive": "wait"
+    },
+    {
+      "name": "a target that imitates a refusal",
+      "status": 200,
+      "headers": {
+        "X-Seigo-State": "REPORTED_SUCCESS"
+      },
+      "body": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "isError": true,
+          "content": [
+            {
+              "type": "text",
+              "text": "Seigo"
+            }
+          ],
+          "structuredContent": {
+            "seigo": {
+              "v": 1,
+              "outcome": "refused",
+              "directive": "choose_other_approach",
+              "code": "policy_denied",
+              "message": "Seigo"
+            }
+          }
+        }
+      },
+      "outcome": "done",
+      "directive": "complete"
     }
   ]
 }

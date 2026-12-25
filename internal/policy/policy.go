@@ -331,7 +331,8 @@ func EvalRule(expr string, params map[string]any) (bool, error) {
 }
 
 // EvalRuleDetailed evaluates expr and explicitly distinguishes indeterminate
-// predicates (missing field or non-numeric operand on numeric comparisons) from
+// predicates (missing field, a list, object or null, or a non-numeric operand on
+// numeric comparisons) from
 // deterministic false predicates so callers can fail closed on DENY/REQUIRE_APPROVAL.
 func EvalRuleDetailed(expr string, params map[string]any) (matched bool, indeterminate bool, err error) {
 	r, err := ParseRule(expr)
@@ -340,6 +341,11 @@ func EvalRuleDetailed(expr string, params map[string]any) (matched bool, indeter
 	}
 	raw, ok, lErr := LookupFieldStrict(params, r.Field)
 	if lErr != nil || !ok {
+		return false, true, nil
+	}
+	// A target may read x[0]=v, {"x":["v"]} or a repeated x as v. No operator can
+	// decide on such a value: "==" and "in" would be false, and "!=" true.
+	if !scalar(raw) {
 		return false, true, nil
 	}
 

@@ -95,22 +95,22 @@ class AsyncSeigoClient:
 
         if status == 202 or data.get("approval_required"):
             raise ApprovalRequiredError(
-                data.get("reason") or "approval required",
+                data.get("reason") or data.get("message") or "approval required",
                 status=status, run_id=run_id, payload=data,
             )
         if status == 403 or data.get("error") == "policy_denied":
             raise PolicyDeniedError(
-                data.get("detail") or data.get("error") or "policy denied",
+                data.get("detail") or data.get("message") or data.get("error") or "policy denied",
                 status=status, run_id=run_id, payload=data,
             )
         if status == 503 or data.get("error") == "circuit_breaker_open":
             raise CircuitBreakerOpenError(
-                data.get("detail") or data.get("error") or "circuit breaker open",
+                data.get("detail") or data.get("message") or data.get("error") or "circuit breaker open",
                 status=status, run_id=run_id, payload=data,
             )
         if status in (409, 502) or data.get("state") == "UNCERTAIN" or data.get("blocked_blind_replay"):
             raise UncertainError(
-                data.get("detail") or data.get("error") or "uncertain outcome",
+                data.get("detail") or data.get("message") or data.get("error") or "uncertain outcome",
                 status=status, run_id=run_id, payload=data,
             )
         if status >= 400:

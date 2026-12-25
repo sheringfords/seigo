@@ -174,6 +174,13 @@ func ObservedToolDefinition(ctx context.Context, be store.Backend, targetName, t
 	return toolAbsent, nil
 }
 
+// ToolVanished reports that the last complete tools/list of the target did not
+// have the tool. It is false when no list has been seen.
+func ToolVanished(ctx context.Context, be store.Backend, targetName, tool string) (bool, error) {
+	d, err := ObservedToolDefinition(ctx, be, targetName, tool)
+	return d == toolAbsent, err
+}
+
 // ErrToolsListUnobservable: a successful tools/list response from which the
 // tool definitions cannot be read without ambiguity.
 var ErrToolsListUnobservable = errors.New("the target's tools/list response cannot be observed")

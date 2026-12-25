@@ -492,6 +492,8 @@ func RedactInputs(inputs map[string]string) map[string]string {
 	for k, v := range inputs {
 		if isSecretKey(k) {
 			out[k] = "[REDACTED]"
+		} else if k == "_http_body" && strings.Contains(strings.ToLower(inputs["_content_type"]), "x-www-form-urlencoded") && !strings.HasPrefix(strings.TrimSpace(v), "{") {
+			out[k] = redactForm(v)
 		} else if s, ok := RedactAny(v).(string); ok {
 			out[k] = s
 		} else {
@@ -499,6 +501,24 @@ func RedactInputs(inputs map[string]string) map[string]string {
 		}
 	}
 	return out
+}
+
+// redactForm masks the secret-like fields of a form body.
+func redactForm(body string) string {
+	values, err := url.ParseQuery(body)
+	if err != nil {
+		return "[REDACTED]"
+	}
+	for k, vs := range values {
+		for i, v := range vs {
+			if isSecretKey(k) {
+				vs[i] = "[REDACTED]"
+			} else {
+				vs[i] = RedactTextSecrets(v)
+			}
+		}
+	}
+	return values.Encode()
 }
 
 // unsignedEventPayload returns the map of all event fields except event_hash and signature.

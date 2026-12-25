@@ -1,4 +1,8 @@
-package protocol
+// Package canonjson holds the strict JSON reading and the RFC 8785 canonical
+// form that Seigo hashes, and the reading of JSON-RPC (MCP) messages. It
+// imports nothing else of Seigo, so that a package which only needs a canonical
+// digest does not also link the wire protocol, IFC and Airlock.
+package canonjson
 
 import (
 	"bytes"
@@ -28,7 +32,7 @@ const maxJCSDepth = 128
 // minimal string escaping, no insignificant whitespace. Input is parsed
 // strictly (see ErrNonCanonicalJSON).
 func JCS(data []byte) ([]byte, error) {
-	v, err := parseStrict(data)
+	v, err := ParseStrict(data)
 	if err != nil {
 		return nil, err
 	}
@@ -48,7 +52,9 @@ func JCSValue(v any) ([]byte, error) {
 	return JCS(raw)
 }
 
-func parseStrict(data []byte) (any, error) {
+// ParseStrict decodes one JSON value and refuses whatever two parsers could
+// read differently (see ErrNonCanonicalJSON). Numbers are json.Number.
+func ParseStrict(data []byte) (any, error) {
 	if !utf8.Valid(data) {
 		return nil, fmt.Errorf("%w: invalid UTF-8", ErrNonCanonicalJSON)
 	}

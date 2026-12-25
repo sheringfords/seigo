@@ -169,7 +169,7 @@ const step = (c) => ({ engine: c.engine, namespace: c.namespace, workflowId: c.w
 for (const c of adapters.keys) assert.equal(stepKey(step(c)), c.key);
 for (const c of adapters.invalid) assert.throws(() => stepKey(step(c)));
 for (const c of adapters.answers) {
-  const r = classify(c.status, c.headers["X-Seigo-State"] ?? "", c.body);
+  const r = classify(c.status, c.headers["X-Seigo-State"] ?? "", c.body, c.headers["X-Seigo-Status"] ?? "");
   assert.equal(r.outcome, c.outcome, c.name);
   assert.equal(directive(r.outcome, r.code), c.directive, c.name);
 }

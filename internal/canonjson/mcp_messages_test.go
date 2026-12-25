@@ -1,4 +1,4 @@
-package protocol
+package canonjson
 
 import (
 	"encoding/json"

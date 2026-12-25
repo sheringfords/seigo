@@ -8,7 +8,7 @@ const SETTLED_CONFLICTS = new Set(["stale_epoch_replay", "epoch_abandoned", "bus
   "stored_request_corrupt", "semantic_snapshot_drift", "idempotency_conflict"]);
 // Refusals that Seigo gives after it looked for a run under the step's key. Any
 // other says nothing about earlier attempts, whose effect may have happened.
-const ABSENT = new Set(["policy_denied"]);
+const ABSENT = new Set(["policy_denied", "missing_operand", "unknown_tool"]);
 
 /** The idempotency key of a step. Never put an attempt number in a part. */
 export function stepKey({ engine, namespace, workflowId, stepId }) {
@@ -24,8 +24,20 @@ export function stepKey({ engine, namespace, workflowId, stepId }) {
   return "wf1_" + h.digest("hex");
 }
 
-/** The state header is Seigo's own; the body may be the target's. */
-export function classify(status, state, body) {
+// An answer of Seigo's own on /mcp/ is a JSON-RPC response, often with status
+// 200. X-Seigo-Status, which a target cannot set, has the status it stands for.
+function unframe(status, body, answerStatus) {
+  if (!/^[0-9]{3}$/.test(answerStatus ?? "")) return { status, body };
+  const envelope = (body?.result?.structuredContent ?? body?.error?.data)?.seigo;
+  if (typeof envelope?.code !== "string") return { status: Number(answerStatus), body };
+  const settled = envelope.outcome === "done" || envelope.outcome === "awaiting_approval";
+  return { status: Number(answerStatus), body: { ...envelope, error: settled ? "" : envelope.code } };
+}
+
+/** The state header is Seigo's own; the body may be the target's. answerStatus
+ * is the X-Seigo-Status header, if there is one. */
+export function classify(status, state, body, answerStatus = "") {
+  ({ status, body } = unframe(status, body, answerStatus));
   const ok = status >= 200 && status < 300;
   if (state === "REPORTED_SUCCESS" || state === "VERIFIED") return { outcome: "done", code: "" };
   if (state === "FAILED") return { outcome: "failed", code: "" };
@@ -71,6 +83,6 @@ export async function runStep({ url, token, headers = {}, timeoutMs = 300000 }, 
   }
   let value = text;
   try { value = text.trim() ? JSON.parse(text) : null; } catch { /* not JSON */ }
-  const r = classify(resp.status, resp.headers.get("X-Seigo-State") ?? "", value);
+  const r = classify(resp.status, resp.headers.get("X-Seigo-State") ?? "", value, resp.headers.get("X-Seigo-Status") ?? "");
   return { ...r, directive: directive(r.outcome, r.code), runId: resp.headers.get("X-Seigo-Run-Id"), value };
 }

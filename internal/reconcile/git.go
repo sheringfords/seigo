@@ -18,8 +18,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/sheringfords/seigo/internal/canonjson"
 	"github.com/sheringfords/seigo/internal/config"
-	"github.com/sheringfords/seigo/internal/protocol"
 )
 
 // BuildTestWitness attests only to a local merge and optional command execution.
@@ -39,7 +39,7 @@ type BuildTestWitness struct {
 
 func (w BuildTestWitness) digest() ([]byte, error) {
 	w.Signature = ""
-	b, err := protocol.JCSValue(w)
+	b, err := canonjson.JCSValue(w)
 	if err != nil {
 		return nil, err
 	}

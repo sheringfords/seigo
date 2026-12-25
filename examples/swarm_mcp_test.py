@@ -271,7 +271,7 @@ def main():
                 ],
             )
             crash_resp = [f for f in crash_frames if f.get("id") == 2][0]
-            check(crash_resp["result"]["isError"] and "UNCERTAIN" in crash_resp["result"]["content"][0]["text"], crash_resp)
+            check(crash_resp["result"]["isError"] and crash_resp["result"]["_meta"]["io.seigo/state"] == "UNCERTAIN", crash_resp)
 
             # Launch worker 2 that writes then hangs; send SIGTERM to seigo proxy mid-call.
             p_hang = subprocess.Popen(
@@ -317,8 +317,8 @@ def main():
                     "arguments": {"crash_after_write": True, "tx_id": "crash-tx-1"},
                 }}],
             )
-            r1_text = [f for f in retry1 if f.get("id") == 9][0]["result"]["content"][0]["text"]
-            check("blocked_blind_replay" in r1_text, f"expected blocked_blind_replay for crash-tx-1, got {r1_text}")
+            r1_code = [f for f in retry1 if f.get("id") == 9][0]["result"]["structuredContent"]["seigo"]["code"]
+            check(r1_code == "blocked_blind_replay", f"expected blocked_blind_replay for crash-tx-1, got {r1_code}")
 
             retry2, _ = run_proxy_worker(
                 worker_dirs[4], state_dir, server_py, ledger_db, pid_log, webhook_url,
@@ -327,8 +327,8 @@ def main():
                     "arguments": {"hang_after_write": True, "tx_id": "kill-tx-2"},
                 }}],
             )
-            r2_text = [f for f in retry2 if f.get("id") == 10][0]["result"]["content"][0]["text"]
-            check("blocked_blind_replay" in r2_text, f"expected blocked_blind_replay for kill-tx-2, got {r2_text}")
+            r2_code = [f for f in retry2 if f.get("id") == 10][0]["result"]["structuredContent"]["seigo"]["code"]
+            check(r2_code == "blocked_blind_replay", f"expected blocked_blind_replay for kill-tx-2, got {r2_code}")
 
             for tx in ("crash-tx-1", "kill-tx-2"):
                 row = conn.execute("SELECT write_count FROM transfers WHERE tx_id = ?", (tx,)).fetchone()
@@ -344,7 +344,7 @@ def main():
             print(f"4. Webhook alerts verified ({len(webhook_events)} alerts delivered: {sorted(ev_types)})")
 
             # 5. Reconcile crash-tx-1 and verify offline proof + `seigo watch --json --from-start`.
-            run_id = json.loads(r1_text)["run_id"]
+            run_id = [f for f in retry1 if f.get("id") == 9][0]["result"]["structuredContent"]["seigo"]["run_id"]
             rec = subprocess.run(
                 [str(BIN), "reconcile", run_id, "--state", str(state_dir),
                  "--disposition", "succeeded", "--reason", "verified in ledger.db"],

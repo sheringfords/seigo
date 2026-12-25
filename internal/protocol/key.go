@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/sheringfords/seigo/internal/canonjson"
 	"github.com/sheringfords/seigo/internal/identity"
 )
 
@@ -52,6 +53,9 @@ type KeyInput struct {
 	Arguments   json.RawMessage
 	ExplicitKey string
 	ResourceKey string // ignored by design
+	// Occurrence numbers identical derived calls that are separate intents
+	// (see MetaOccurrence). 0 and 1 are the first, whose key does not mention it.
+	Occurrence int
 	// LegacyScope is the pre-v1 MCP server scope used by
 	// identity.ForMCPTool (defaults to Target).
 	LegacyScope string
@@ -76,7 +80,7 @@ func stripMeta(args json.RawMessage) (any, error) {
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 		return map[string]any{}, nil
 	}
-	v, err := parseStrict(trimmed)
+	v, err := canonjson.ParseStrict(trimmed)
 	if err != nil {
 		return nil, err
 	}
@@ -113,7 +117,11 @@ func CanonicalKey(in KeyInput) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("%w: arguments: %v", ErrInvalidKeyInput, err)
 	}
-	h, err := keyHash(map[string]any{"v": 1, "kind": "derived", "principal": p, "target": t, "tool": tool, "arguments": args})
+	v := map[string]any{"v": 1, "kind": "derived", "principal": p, "target": t, "tool": tool, "arguments": args}
+	if in.Occurrence > 1 {
+		v["occ"] = in.Occurrence
+	}
+	h, err := keyHash(v)
 	if err != nil {
 		return "", err
 	}
@@ -124,6 +132,9 @@ func CanonicalKey(in KeyInput) (string, error) {
 // under, most specific first: the raw explicit key (v0 stored X-Seigo-Key
 // verbatim), then identity.ForAction / identity.ForMCPTool.
 func LegacyKeys(in KeyInput) ([]string, error) {
+	if in.Occurrence > 1 {
+		return nil, nil // those versions had none
+	}
 	var out []string
 	if k := strings.TrimSpace(in.ExplicitKey); k != "" {
 		out = append(out, k)
@@ -261,11 +272,29 @@ func HTTPDescriptor(method, rawURL, contentType string, body []byte) (map[string
 // Wrapping keeps a top-level "_meta" member of a REST body in the key, since
 // only MCP arguments carry transport metadata there.
 func RESTKeyArguments(body []byte) (json.RawMessage, error) {
+	return RESTRequestKeyArguments(body, "", nil)
+}
+
+// RESTRequestKeyArguments is RESTKeyArguments for a request with more to it.
+// form is the canonical (sorted) encoding of a form body, which takes the place
+// of the body: {"form": <form>}. headers are the forwarded headers that decide
+// whom the effect is for; without any, the arguments do not mention them.
+func RESTRequestKeyArguments(body []byte, form string, headers map[string]string) (json.RawMessage, error) {
+	args := map[string]any{}
+	if len(headers) > 0 {
+		args["headers"] = headers
+	}
+	if form != "" {
+		args["form"] = form
+		return JCSValue(args)
+	}
 	if trimmed := bytes.TrimSpace(body); len(trimmed) > 0 {
-		if v, err := parseStrict(trimmed); err == nil {
-			return JCSValue(map[string]any{"body": v})
+		if v, err := canonjson.ParseStrict(trimmed); err == nil {
+			args["body"] = v
+			return JCSValue(args)
 		}
 	}
 	sum := sha256.Sum256(body)
-	return JCSValue(map[string]any{"body_sha256": hex.EncodeToString(sum[:])})
+	args["body_sha256"] = hex.EncodeToString(sum[:])
+	return JCSValue(args)
 }

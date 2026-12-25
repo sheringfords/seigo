@@ -46,7 +46,13 @@ func TestStripeDriverProbesCommittedAbsentAndTruncated(t *testing.T) {
 		t.Fatalf("expected CONFIRMED_COMMITTED, got %+v", res)
 	}
 	mode = "absent"
-	if res := drv.Probe(ctx, reconcile.ProbeRequest{IdempotencyKey: "op:abc"}); res.Verdict != reconcile.VerdictConfirmedAbsent {
+	if res := drv.Probe(ctx, reconcile.ProbeRequest{IdempotencyKey: "op:abc"}); res.Verdict != reconcile.VerdictInconclusive {
+		t.Fatalf("expected INCONCLUSIVE for a call that was not stamped, got %+v", res)
+	}
+	if res := drv.Probe(ctx, reconcile.ProbeRequest{IdempotencyKey: "op:abc", MetadataStamp: "other_key"}); res.Verdict != reconcile.VerdictInconclusive {
+		t.Fatalf("expected INCONCLUSIVE for a stamp under another key, got %+v", res)
+	}
+	if res := drv.Probe(ctx, reconcile.ProbeRequest{IdempotencyKey: "op:abc", MetadataStamp: "seigo_key"}); res.Verdict != reconcile.VerdictConfirmedAbsent {
 		t.Fatalf("expected CONFIRMED_ABSENT, got %+v", res)
 	}
 	mode = "truncated"
@@ -63,6 +69,8 @@ func TestGitHubDriverProbesReleaseAndPR(t *testing.T) {
 			_, _ = w.Write([]byte(`{"id":1,"tag_name":"v1.0.0"}`))
 		case "/repos/acme/app/releases/tags/v2.0.0":
 			w.WriteHeader(http.StatusNotFound)
+		case "/repos/acme/app":
+			_, _ = w.Write([]byte(`{"full_name":"acme/app"}`))
 		case "/repos/acme/app/pulls":
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte(`[{"number":42,"title":"Release v1.0.0","head":{"ref":"feat/v1"}}]`))

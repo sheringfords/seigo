@@ -76,11 +76,47 @@
   attestation. `tools/execution-witness-verify.mjs` verifies it with nothing but Node.
 - **`shadow.limits`**: `max_live_sessions` (128), `max_live_sessions_per_principal` (32)
   and `max_live_sessions_per_tenant`. A session over a limit gets 429 `session_quota`.
-- 165 mutants cover the above (386 overlay mutants in total). See evidence §2.12
-  to §2.17 for tests and gaps.
+- **`seigo approve <run-id>`** approves a call that `seigo proxy` or `seigo wrap`
+  holds; the agent's next identical call sends it, once. With `--server <url>` it
+  approves on a server. Held stdio calls could not be approved at all. The local
+  form asks a person to type the run ID at a terminal, and no flag skips that.
+- **Agent feedback.** Every refusal tells the agent one `directive` in a fixed
+  sentence. `targets.<name>.agent_feedback.disclosure` (`none`, `class`,
+  `rule_id`, `rule_text`) decides what it learns about the rule. Commands for a
+  person are in `_meta["io.seigo/operator_hint"]` of an MCP answer and in no REST
+  body. See RFC-006 §3.2.1.
+- **Occurrences.** `_meta["io.seigo/occurrence"]` in a `tools/call` marks an
+  identical call as a new intent, once the one before it is settled.
+- **`/proxy` reads forms and query strings.** `application/x-www-form-urlencoded`
+  bodies (Stripe v1) are judged by policy and are part of the derived key. A
+  parameter with different values in the body and the query string is refused.
+  `Stripe-Account` is forwarded and is part of the key.
+- **`reconcile.stamp_metadata`** writes the operation key into the metadata of
+  the Stripe objects that `/proxy` creates, so that a probe can recognise them.
+  No write to a target with the Stripe probe may set or clear these fields.
+- 214 mutants cover the above (435 overlay mutants in total). See evidence §2.12
+  to §2.18 for tests and gaps.
 
 ### Changed
 
+- **Seigo's own answers on `/mcp/<target>` are JSON-RPC.** They were flat JSON,
+  which MCP clients dropped. A held call gets `200`, other refusals `200` if the
+  client accepts `text/event-stream`; `X-Seigo-Status` has the former status. A
+  client that read the flat body has to read `structuredContent.seigo`. `GET` and
+  `DELETE` get `405`.
+- **A policy refusal no longer tells the rule** (`matched_rule`, `detail`), unless
+  the target's disclosure is `rule_text`. The run's record has it.
+- **3xx, 408, 409, 425 and 429 from a target are `UNCERTAIN`**, not `FAILED`.
+- **`==`, `!=` and `in` do not decide on a list, an object or null.** Such a value
+  is refused by a deny rule, held by an approval rule and never approved by itself.
+  `{"app": ["Terminal"]}` passed `deny_if: app in [Terminal]`.
+- **A target's `timeout` is at most 10 minutes.** `seigo serve` refuses a longer
+  one: a caller that hangs up no longer ends the write.
+- **A circuit or rate refusal does not end the operation.** The same call can be
+  sent again under its key; it was `FAILED` before.
+- **Probes say "absent" less often.** Stripe needs the stamp and a complete list,
+  GitHub an exact marker in a visible repository, PostgreSQL a primary without an
+  older open write. See [provider contracts](docs/provider-contracts.md).
 - **Shadow sessions are created and verified in parallel.** They held a lease on their
   scopes from creation on, so sessions of one app waited for each other. Now only
   promotion takes it. An app was limited to 32 sessions; `shadow.limits` replaces that.
@@ -154,6 +190,12 @@
 
 ### Fixed
 
+- `seigo connect --stdio` answers every request with its `id`, also for a refusal, a
+  bad token, an unknown target or a server that is gone.
+- A recorded event stream was replayed on `/mcp/` with the `id` of the first call.
+- A repeated refused call was called "failed", and a repeated held stdio call "in
+  flight". Both get the first answer again.
+- A caller that disconnects no longer cancels a write that was already sent.
 - **Migrations** commit together with their version, and several processes can
   open a new or old database at the same time. A crash could leave one half
   applied, and SQLite ignored every error with "duplicate column" in it.

@@ -21,9 +21,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/sheringfords/seigo/internal/canonjson"
 	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/proof"
-	"github.com/sheringfords/seigo/internal/protocol"
 	"github.com/sheringfords/seigo/internal/reconcile"
 	"github.com/sheringfords/seigo/internal/store"
 )
@@ -83,7 +83,7 @@ func (x Exchange) bound() Exchange {
 	if len(body) == 0 {
 		return x
 	}
-	if _, err := protocol.JCS(body); err != nil || bytes.Contains(body, []byte(bodyText)) {
+	if _, err := canonjson.JCS(body); err != nil || bytes.Contains(body, []byte(bodyText)) {
 		text, err := json.Marshal(body) // as it is after any transport
 		if err == nil {
 			text, err = json.Marshal(map[string]string{bodyText: string(text)})
@@ -414,7 +414,7 @@ func describe(kind string, status int, contentType string, raw []byte, secret fu
 		return x, nil
 	}
 	if kind == kindMCP {
-		msgs, ok := protocol.MCPMessages(contentType, raw)
+		msgs, ok := canonjson.MCPMessages(contentType, raw)
 		if !ok || len(msgs) == 0 {
 			return x, errors.New("the answer is not valid JSON-RPC")
 		}
