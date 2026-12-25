@@ -1012,7 +1012,7 @@ var mutants = []mutant{
 		name: "verification command may change the database copy", invariant: "SP2 (verified before promoted)",
 		file: "internal/shadow/verify.go",
 		old:  "err != nil || got != want {",
-		new:  "false && got != want {",
+		new:  "false && (err != nil || got != want) {",
 		pkg:  "./internal/server", run: "^TestShadowVerifyCommandMustNotChangeTheCopy$",
 	},
 	{
@@ -1411,7 +1411,7 @@ var mutants = []mutant{
 		name: "replayed worker attestation accepted", invariant: "SP2 (verified before promoted)",
 		file: "internal/shadow/worker.go",
 		old:  "a.OrderDigest != order ||",
-		new:  "false ||",
+		new:  "false && a.OrderDigest != order ||",
 		pkg:  "./internal/server", run: "^TestShadowVerifierForgeries$",
 	},
 	{
@@ -1453,7 +1453,7 @@ var mutants = []mutant{
 		name: "worker runs orders that nobody signed", invariant: "SP5 (isolation)",
 		file: "internal/shadow/worker.go",
 		old:  "!checkSignature(k.Authority, d, o.Signature) {",
-		new:  "false {",
+		new:  "false && !checkSignature(k.Authority, d, o.Signature) {",
 		pkg:  "./internal/server", run: "^TestShadowVerifierForgeries$",
 	},
 	{
