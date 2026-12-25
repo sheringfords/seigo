@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -39,6 +40,10 @@ const (
 	maxLinkConns   = 64
 	maxStartup     = 10000 // as in PostgreSQL
 	startupTimeout = 10 * time.Second
+	// The relay opens at most maxLinkConns connections at once to the server,
+	// and one per dialInterval after that. Each one costs the server a process
+	// before the login limits it.
+	dialInterval = 50 * time.Millisecond
 	// maxSocketPath is what fits into a sockaddr_un on every system.
 	maxSocketPath = 103
 )
@@ -116,7 +121,42 @@ func pipe(a, b net.Conn) {
 type databaseLink struct {
 	cfg *pgx.ConnConfig
 	dsn string // what the candidate gets
+
+	mu   sync.Mutex
+	next time.Time // when the burst of connections would be used up
 }
+
+// maxDialBurst is how many connections may open without a pause: as many as
+// the login of a copy may have.
+const maxDialBurst = cloneConnections
+
+// turn waits until one more connection to the server may open.
+func (d *databaseLink) turn(ctx context.Context) error {
+	d.mu.Lock()
+	now := time.Now()
+	if first := now.Add(-maxDialBurst * dialInterval); d.next.Before(first) {
+		d.next = first
+	}
+	d.next = d.next.Add(dialInterval)
+	wait := d.next.Sub(now)
+	d.mu.Unlock()
+	if wait <= 0 {
+		return ctx.Err()
+	}
+	select {
+	case <-time.After(wait):
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// clientParams are the settings that a client may state when it connects. All
+// others are refused, "options" too: some act before or right after the login,
+// where no limit of the copy applies yet. post_auth_delay keeps a process of the
+// server asleep.
+var clientParams = []string{"user", "database", "application_name", "client_encoding", "datestyle", "intervalstyle", "timezone", "extra_float_digits",
+	"search_path", "statement_timeout", "lock_timeout", "idle_in_transaction_session_timeout"}
 
 func newDatabaseLink(copyDSN string) (*databaseLink, error) {
 	_, u, cfg, err := parseDSN("the copy's address", copyDSN)
@@ -125,9 +165,7 @@ func newDatabaseLink(copyDSN string) (*databaseLink, error) {
 	}
 	inside, q := *u, u.Query()
 	for k := range q { // how the worker reaches its server is not for the candidate
-		switch {
-		case strings.HasPrefix(k, "ssl"), strings.HasPrefix(k, "host"), strings.HasPrefix(k, "gss"), strings.HasPrefix(k, "krb"), strings.HasPrefix(k, "service"),
-			k == "port", k == "passfile", k == "channel_binding", k == "target_session_attrs", k == "require_auth":
+		if k != "connect_timeout" && !slices.Contains(clientParams, strings.ToLower(k)) {
 			q.Del(k)
 		}
 	}
@@ -152,6 +190,9 @@ func (d *databaseLink) serve(ctx context.Context, c net.Conn) {
 		if !errors.Is(err, io.EOF) {
 			_, _ = c.Write(pgRefusal(err.Error()))
 		}
+		return
+	}
+	if d.turn(ctx) != nil {
 		return
 	}
 	up, err := d.dial(ctx)
@@ -190,7 +231,10 @@ func (d *databaseLink) startup(c net.Conn) ([]byte, error) {
 				return nil, io.EOF
 			}
 			continue
-		case code == pgCancel: // it holds the secret of the connection to cancel
+		case code == pgCancel:
+			// It names any process of the whole server, and the server checks no
+			// login. statement_timeout ends a query that runs too long.
+			return nil, errors.New("a query cannot be canceled through this connection")
 		case code>>16 == 3:
 			if err := d.allowed(body); err != nil {
 				return nil, err
@@ -212,8 +256,11 @@ func (d *databaseLink) allowed(params []byte) error {
 			return refused
 		}
 		k := string(parts[0])
-		if _, twice := seen[k]; twice || k == "replication" {
+		if _, twice := seen[k]; twice {
 			return refused
+		}
+		if !slices.Contains(clientParams, strings.ToLower(k)) && !strings.HasPrefix(k, "_pq_.") {
+			return fmt.Errorf("the connection parameter %q is not allowed", k)
 		}
 		seen[k], params = string(parts[1]), parts[2]
 	}

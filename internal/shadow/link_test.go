@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -205,7 +206,7 @@ func startupPacket(code uint32, params string) []byte {
 // The worker's PostgreSQL server may trust whoever connects from its host. The
 // relay lets a candidate be nobody but the login of its own copy.
 func TestDatabaseLinkAllowsOneLogin(t *testing.T) {
-	d, err := newDatabaseLink("postgres://copy:pw@db.internal:6000/copy?sslmode=verify-full&sslrootcert=system&application_name=x")
+	d, err := newDatabaseLink("postgres://copy:pw@db.internal:6000/copy?sslmode=verify-full&sslrootcert=system&application_name=x&options=-W%2030&post_auth_delay=9")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -221,7 +222,11 @@ func TestDatabaseLinkAllowsOneLogin(t *testing.T) {
 	}{
 		{"its login", startupPacket(v3, good), true},
 		{"after asking for SSL and GSS", append(append(startupPacket(pgSSL, ""), startupPacket(pgGSS, "")...), startupPacket(v3, good)...), true},
-		{"to cancel", startupPacket(pgCancel, "12345678"), true},
+		{"settings", startupPacket(v3, "user\x00copy\x00database\x00copy\x00TimeZone\x00UTC\x00_pq_.x\x001\x00\x00"), true},
+		{"to cancel", startupPacket(pgCancel, "12345678"), false},
+		{"to cancel after asking for SSL", append(startupPacket(pgSSL, ""), startupPacket(pgCancel, "12345678")...), false},
+		{"options", startupPacket(v3, "user\x00copy\x00database\x00copy\x00options\x00-W 2000\x00\x00"), false},
+		{"a delay after the login", startupPacket(v3, "user\x00copy\x00database\x00copy\x00post_auth_delay\x002000\x00\x00"), false},
 		{"another login", startupPacket(v3, "user\x00postgres\x00database\x00copy\x00\x00"), false},
 		{"another database", startupPacket(v3, "user\x00copy\x00database\x00postgres\x00\x00"), false},
 		{"no login", startupPacket(v3, "database\x00copy\x00\x00"), false},
@@ -240,6 +245,56 @@ func TestDatabaseLinkAllowsOneLogin(t *testing.T) {
 			t.Errorf("%s: %q, %v", c.name, first, err)
 		}
 		_, _ = a.Close(), b.Close()
+	}
+}
+
+// Connections that open and close one after the other do not flood the server,
+// and what is refused does not reach it.
+func TestDatabaseLinkPacesConnections(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	var reached atomic.Int32
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			reached.Add(1)
+			_ = c.Close()
+		}
+	}()
+	d, err := newDatabaseLink("postgres://copy:pw@" + l.Addr().String() + "/copy?sslmode=disable")
+	if err != nil {
+		t.Fatal(err)
+	}
+	connect := func(ctx context.Context, packet []byte) {
+		t.Helper()
+		a, b := net.Pipe()
+		go func() { d.serve(ctx, b); _ = b.Close() }()
+		if _, err := a.Write(packet); err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.ReadAll(a)
+	}
+	login := startupPacket(3<<16, "user\x00copy\x00database\x00copy\x00\x00")
+	connect(t.Context(), startupPacket(pgCancel, "12345678"))
+	connect(t.Context(), startupPacket(3<<16, "user\x00copy\x00database\x00copy\x00options\x00-W 9\x00\x00"))
+	start := time.Now()
+	for range maxDialBurst + 10 {
+		connect(t.Context(), login)
+	}
+	if all := time.Since(start); all < 9*dialInterval {
+		t.Errorf("%d connections in %v", maxDialBurst+10, all)
+	}
+	ended, cancel := context.WithCancel(t.Context())
+	cancel()
+	connect(ended, login)
+	if n := reached.Load(); n != maxDialBurst+10 {
+		t.Errorf("%d connections reached the server, want %d", n, maxDialBurst+10)
 	}
 }
 
