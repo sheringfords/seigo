@@ -34,6 +34,10 @@ shadow:
           - { name: no negative invoice, query: "SELECT count(*) FROM invoices WHERE amount_cents < 0", equals: "0" }
 ```
 
+`shadow` has the same fields as in version 1. `database.branch` selects how the copies of a PostgreSQL
+database are made (`dump`, `pg_template` or `neon`), see
+[database changes](shadow-databases.md#how-the-copies-are-made).
+
 ## Agents and operators
 
 | Key | Meaning | Default |

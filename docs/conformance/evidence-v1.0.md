@@ -1255,6 +1255,25 @@ browser.
 
 18 mutants were added for these properties.
 
+### 2.22 Database branches and migration telemetry
+
+Tests ran on macOS with SQLite and with PostgreSQL 18 (a throwaway cluster). The API of Neon is a server
+of the test on the same machine. **Nothing was run against Neon itself.**
+
+| Property | Tests | Evidence class | Gaps |
+|---|---|---|---|
+| **A verification without a copy has no database change**, and only the operator can allow it. Any sign of database work makes a copy. The record says what happened. | `server.TestShadowSkipsTheCopy`, `…ShadowNeverSkipsDatabaseWork`, `shadow.TestDatabaseFile`, `…ReplayNeedsTheCopy`, `…SkippedWitnessHasNoChanges`, `cmd/seigo.TestShadowCheckReceipt` | real, SQLite | Signs are SQL files and words in paths. A file without either that changes the database at run time is not seen. A test that skips itself without a database passes. |
+| **Every copy is made of the golden template**, and its login opens nothing else. A template that takes connections, has a foreign server or holds something of a superuser is refused, and nothing stays. | `shadow.TestShadowTemplatePostgres`, `server.TestShadowTemplateStoryPostgres` | real PostgreSQL, roles without superuser rights | Cloned files on APFS only, not on XFS or Btrfs. The load of many copies at once was not measured. |
+| **A refresh replaces only a template that Seigo made**, in one step, or changes nothing. | `shadow.TestShadowTemplatePostgres` | real | No process was killed in the middle. |
+| **A copy older than production's schema is refused.** | `server.TestShadowTemplateStoryPostgres` | real | Older rows are not noticed. |
+| **The API key goes to the configured address only**, and no error, answer or child process shows it, a password or the API's text. | `shadow.TestNeonFollowsNoRedirect`, `…NeonFailures`, `…NeonWaits`, `…NeonKeyAndTransport`, `config.TestShadowBranchSecrets` | real HTTP on loopback | A stand-in for the API. |
+| **A branch that failed is removed**, also when the answer was lost, and only copies are ever deleted. | `shadow.TestNeonFailures`, `…NeonRemovesOnlyCopies`, `…NeonBranchLife` | real HTTP on loopback | If the API cannot be reached for longer than a minute, the branch stays until the session is cleaned up. |
+| **The agent never gets the parent's login**, and its own opens only the copy. | `shadow.TestShadowNeonLoginPostgres`, `server.TestNeonStory` (each branch is a PostgreSQL cluster of its own; needs `initdb`, so it does not run in CI) | real PostgreSQL | Neon's own roles and limits may differ. The system databases of the branch's compute stay reachable. |
+| **Copies are used and removed only where the session says that they are.** | `shadow.TestCleanupRefusesAnotherDatabase`, `server.TestShadowTemplateStoryPostgres` | real | |
+| **Telemetry shows locks, rewrites and rows, and changes no verdict.** | `shadow.TestShadowTelemetryPostgres`, `…TelemetryIsBounded`, `app_test.mjs` | real PostgreSQL | One transaction on a quiet copy: waiting in production is not predicted. |
+
+27 mutants were added for these properties.
+
 ## 3. Integration evidence
 
 **None was produced in this stage.** That covers live provider contract
