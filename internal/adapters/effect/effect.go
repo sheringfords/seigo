@@ -290,6 +290,7 @@ func (c *Client) send(ctx context.Context, method, path string, h http.Header, b
 // settledConflicts are 409 answers that sending the same call again will not
 // change. Any other 409 passes: a lock, a lost lease, a run in flight.
 var settledConflicts = map[string]bool{
+	"manifest_drift":     true,
 	"stale_epoch_replay": true, "epoch_abandoned": true, "business_intent_replanned": true,
 	"stored_request_corrupt": true, "semantic_snapshot_drift": true, "idempotency_conflict": true,
 }

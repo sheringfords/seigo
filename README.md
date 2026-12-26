@@ -237,6 +237,7 @@ Read these before you rely on Seigo. [The security model](docs/security-model.md
 | [Operations](docs/operations.md) | Backup, restore, key rotation |
 | [Database changes](docs/shadow-databases.md) | Migrations, index builds and stuck promotions in a shadow session |
 | [Security model](docs/security-model.md) | Trust boundaries, and which checks need the store |
+| [Pinned manifests and memory lineage](docs/pinned-manifests-memory-lineage.md) | Approve MCP definitions, revoke memory sources, and inspect affected sessions |
 | [Provider contracts](docs/provider-contracts.md) | What Seigo expects of a target |
 | [RFCs](docs/rfcs/) | The protocol, RFC-001 to RFC-011 |
 

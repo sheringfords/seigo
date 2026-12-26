@@ -57,6 +57,7 @@ func sqliteMigrations() []migration {
 		{10, V10MigrationsSQL()},
 		{11, V11MigrationsSQL()},
 		{12, V12SQLiteMigrationsSQL()},
+		{13, v13Migrations(false)},
 	}
 }
 
@@ -78,6 +79,7 @@ func postgresMigrations() []migration {
 		{10, V10MigrationsSQL()},
 		{11, V11MigrationsSQL()},
 		{12, V12PostgresMigrationsSQL()},
+		{13, v13Migrations(true)},
 	}
 }
 

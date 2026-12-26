@@ -164,9 +164,10 @@ func (m *Store) prepareMeta(ctx context.Context, e *Entry) error {
 		for _, x := range all {
 			byID[x.ID] = x
 		}
+		live := lineageLive(all, func(src Entry) bool { return src.Tenant == e.Tenant })
 		for _, id := range e.DerivedFrom {
 			src, ok := byID[id]
-			if !ok || src.Tenant != e.Tenant || src.Quarantined {
+			if !ok || src.Tenant != e.Tenant || !live(id) {
 				return ErrInvalidEntry
 			}
 			// A summary is at least as tainted as its sources.
@@ -246,23 +247,7 @@ func (m *Store) Retrieve(ctx context.Context, q RetrievalQuery, allowed func(Ent
 			all = append(all, e)
 		}
 	}
-	byID := make(map[string]Entry, len(all))
-	for _, e := range all {
-		byID[e.ID] = e
-	}
-	var live func(id string, depth int) bool
-	live = func(id string, depth int) bool {
-		src, ok := byID[id]
-		if !ok || src.Quarantined || depth > 8 {
-			return false
-		}
-		for _, p := range src.DerivedFrom {
-			if !live(p, depth+1) {
-				return false
-			}
-		}
-		return true
-	}
+	live := lineageLive(all, allowed)
 	var eligible []Entry
 	for _, e := range all {
 		reason := ""
@@ -275,7 +260,7 @@ func (m *Store) Retrieve(ctx context.Context, q RetrievalQuery, allowed func(Ent
 			reason = "session"
 		case e.Epoch > q.Epoch:
 			reason = "future_epoch"
-		case !live(e.ID, 0):
+		case !live(e.ID):
 			reason = "derived_from_quarantined"
 		case allowed != nil && !allowed(e):
 			reason = "taint"
@@ -328,6 +313,9 @@ func (m *Store) Retrieve(ctx context.Context, q RetrievalQuery, allowed func(Ent
 		out = append(out, e)
 	}
 	dec.Returned = len(out)
+	if err := m.recordRead(ctx, q.Tenant, q.Reader, q.SessionID, out); err != nil {
+		return nil, dec, err
+	}
 	return out, dec, nil
 }
 

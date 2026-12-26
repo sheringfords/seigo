@@ -115,7 +115,7 @@ func TestOccupancyAndTaintPartitions(t *testing.T) {
 		}
 	}
 	all := ifc.MustLabelSet(ifc.LabelTrustedUser, ifc.LabelUntrustedWeb)
-	got, err := m.Query(ctx, QueryOptions{"principal-a", all, 10, true, ""})
+	got, err := m.Query(ctx, QueryOptions{Principal: "principal-a", AllowedTaint: all, MaxResults: 10, ExcludeQuarantined: true, Tenant: ""})
 	if err != nil || len(got) != 3 || got[0].ID != "trusted" || got[1].ID != "newest" || got[2].ID != "new" {
 		t.Fatalf("eviction/order: %+v %v", got, err)
 	}
@@ -124,11 +124,11 @@ func TestOccupancyAndTaintPartitions(t *testing.T) {
 			t.Fatal("taint was dropped")
 		}
 	}
-	got, err = m.Query(ctx, QueryOptions{"principal-a", ifc.MustLabelSet(ifc.LabelTrustedUser), 10, true, ""})
+	got, err = m.Query(ctx, QueryOptions{Principal: "principal-a", AllowedTaint: ifc.MustLabelSet(ifc.LabelTrustedUser), MaxResults: 10, ExcludeQuarantined: true, Tenant: ""})
 	if err != nil || len(got) != 1 || got[0].ID != "trusted" {
 		t.Fatal(got, err)
 	}
-	got, err = m.Query(ctx, QueryOptions{"principal-b", all, 10, true, ""})
+	got, err = m.Query(ctx, QueryOptions{Principal: "principal-b", AllowedTaint: all, MaxResults: 10, ExcludeQuarantined: true, Tenant: ""})
 	if err != nil || len(got) != 0 {
 		t.Fatal("principal leak", got, err)
 	}
@@ -147,7 +147,7 @@ func TestOccupancyAndTaintPartitions(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	got, err = m.Query(ctx, QueryOptions{"principal-a", ifc.MustLabelSet(ifc.LabelUntrustedWeb, ifc.LabelUntrustedToolOutput), 2, true, ""})
+	got, err = m.Query(ctx, QueryOptions{Principal: "principal-a", AllowedTaint: ifc.MustLabelSet(ifc.LabelUntrustedWeb, ifc.LabelUntrustedToolOutput), MaxResults: 2, ExcludeQuarantined: true, Tenant: ""})
 	if err != nil || len(got) != 2 || got[0].Provenance == got[1].Provenance {
 		t.Fatal(got, err)
 	}
@@ -163,7 +163,7 @@ func TestUntrustedCannotEvictReceipts(t *testing.T) {
 	if _, err := m.Write(ctx, entry("flood")); !errors.Is(err, ErrCapacity) {
 		t.Fatal(err)
 	}
-	got, err := m.Query(ctx, QueryOptions{"principal-a", ifc.LabelSet{}, 1, true, ""})
+	got, err := m.Query(ctx, QueryOptions{Principal: "principal-a", AllowedTaint: ifc.LabelSet{}, MaxResults: 1, ExcludeQuarantined: true, Tenant: ""})
 	if err != nil || len(got) != 1 || got[0].ID != e.ID {
 		t.Fatal(got, err)
 	}
@@ -196,7 +196,7 @@ func TestDurableRollbackAndLateWriters(t *testing.T) {
 	}
 	defer be.Close()
 	m = New(be, nil, Options{})
-	got, err := m.Query(ctx, QueryOptions{"principal-a", ifc.MustLabelSet(ifc.LabelUntrustedWeb), 10, true, ""})
+	got, err := m.Query(ctx, QueryOptions{Principal: "principal-a", AllowedTaint: ifc.MustLabelSet(ifc.LabelUntrustedWeb), MaxResults: 10, ExcludeQuarantined: true, Tenant: ""})
 	if err != nil || len(got) != 1 || got[0].ID != "safe" {
 		t.Fatal(got, err)
 	}
@@ -206,11 +206,11 @@ func TestDurableRollbackAndLateWriters(t *testing.T) {
 	if err = m.RollbackTx(ctx, "", "other"); err != nil {
 		t.Fatal(err)
 	}
-	got, err = m.Query(ctx, QueryOptions{"principal-a", ifc.MustLabelSet(ifc.LabelUntrustedWeb), 10, true, ""})
+	got, err = m.Query(ctx, QueryOptions{Principal: "principal-a", AllowedTaint: ifc.MustLabelSet(ifc.LabelUntrustedWeb), MaxResults: 10, ExcludeQuarantined: true, Tenant: ""})
 	if err != nil || len(got) != 0 {
 		t.Fatal(got, err)
 	}
-	got, err = m.Query(ctx, QueryOptions{"principal-a", ifc.MustLabelSet(ifc.LabelUntrustedWeb), 10, false, ""})
+	got, err = m.Query(ctx, QueryOptions{Principal: "principal-a", AllowedTaint: ifc.MustLabelSet(ifc.LabelUntrustedWeb), MaxResults: 10, ExcludeQuarantined: false, Tenant: ""})
 	if err != nil || len(got) != 2 || !got[0].Quarantined || !got[1].Quarantined {
 		t.Fatal(got, err)
 	}
@@ -244,7 +244,7 @@ func TestConcurrentBackendInstancesAndRollback(t *testing.T) {
 		t.Fatal(err)
 	}
 	wg.Wait()
-	got, err := a.Query(ctx, QueryOptions{"principal-a", ifc.MustLabelSet(ifc.LabelUntrustedWeb), 100, true, ""})
+	got, err := a.Query(ctx, QueryOptions{Principal: "principal-a", AllowedTaint: ifc.MustLabelSet(ifc.LabelUntrustedWeb), MaxResults: 100, ExcludeQuarantined: true, Tenant: ""})
 	if err != nil || len(got) != 0 {
 		t.Fatal(got, err)
 	}
@@ -303,7 +303,7 @@ func TestHTTPAuthorizationAndRollback(t *testing.T) {
 	if w := call(h, "GET", "/v1/memory/query", nil); w.Code != 200 || strings.TrimSpace(w.Body.String()) != "[]" {
 		t.Fatal(w.Code, w.Body.String())
 	}
-	got, err := m.Query(ctx, QueryOptions{"principal-b", access.AllowedTaint, 10, true, ""})
+	got, err := m.Query(ctx, QueryOptions{Principal: "principal-b", AllowedTaint: access.AllowedTaint, MaxResults: 10, ExcludeQuarantined: true, Tenant: ""})
 	if err != nil || len(got) != 1 {
 		t.Fatal(got, err)
 	}
@@ -335,7 +335,7 @@ func TestCanceledContextAndPartitionLimit(t *testing.T) {
 	if _, err := m.Write(c, entry("cancelled")); !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
 	}
-	if _, err := m.Query(c, QueryOptions{"principal-a", ifc.LabelSet{}, 1, true, ""}); !errors.Is(err, context.Canceled) {
+	if _, err := m.Query(c, QueryOptions{Principal: "principal-a", AllowedTaint: ifc.LabelSet{}, MaxResults: 1, ExcludeQuarantined: true, Tenant: ""}); !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
 	}
 }
@@ -362,11 +362,11 @@ func TestRollbackPreservesReceiptsPreventsAmnesia(t *testing.T) {
 			}
 			// A fresh instance must still remember the committed effect after rollback.
 			m = New(be, id, Options{})
-			got, err := m.Query(ctx, QueryOptions{"principal-a", ifc.MustLabelSet(ifc.LabelUntrustedWeb), 10, true, ""})
+			got, err := m.Query(ctx, QueryOptions{Principal: "principal-a", AllowedTaint: ifc.MustLabelSet(ifc.LabelUntrustedWeb), MaxResults: 10, ExcludeQuarantined: true, Tenant: ""})
 			if err != nil || len(got) != 1 || got[0].EventHash != receipt.EventHash || got[0].Quarantined {
 				t.Fatalf("committed effect forgotten: %+v, %v", got, err)
 			}
-			audit, err := m.Query(ctx, QueryOptions{"principal-a", ifc.MustLabelSet(ifc.LabelUntrustedWeb), 10, false, ""})
+			audit, err := m.Query(ctx, QueryOptions{Principal: "principal-a", AllowedTaint: ifc.MustLabelSet(ifc.LabelUntrustedWeb), MaxResults: 10, ExcludeQuarantined: false, Tenant: ""})
 			if err != nil || len(audit) != 2 || !audit[1].Quarantined {
 				t.Fatalf("ungrounded belief survived rollback: %+v, %v", audit, err)
 			}
@@ -523,7 +523,7 @@ func TestHTTPOperatorRollbackPrincipalAndWildcard(t *testing.T) {
 				}
 			}
 			for _, principal := range []string{"principal-a", "principal-b"} {
-				got, err := m.Query(ctx, QueryOptions{principal, ifc.MustLabelSet(ifc.LabelUntrustedWeb), 10, true, ""})
+				got, err := m.Query(ctx, QueryOptions{Principal: principal, AllowedTaint: ifc.MustLabelSet(ifc.LabelUntrustedWeb), MaxResults: 10, ExcludeQuarantined: true, Tenant: ""})
 				want := 1
 				if target == "" || target == principal {
 					want = 0
@@ -549,7 +549,7 @@ func TestRollbackAdmitsLateCommittedReceipts(t *testing.T) {
 	if _, err := m.Write(ctx, e); err != nil {
 		t.Fatal("rollback discarded a late report of a committed effect", err)
 	}
-	got, err := m.Query(ctx, QueryOptions{e.Principal, ifc.LabelSet{}, 1, true, ""})
+	got, err := m.Query(ctx, QueryOptions{Principal: e.Principal, AllowedTaint: ifc.LabelSet{}, MaxResults: 1, ExcludeQuarantined: true, Tenant: ""})
 	if err != nil || len(got) != 1 || got[0].EventHash != e.EventHash {
 		t.Fatal(got, err)
 	}
