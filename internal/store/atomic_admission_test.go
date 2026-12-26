@@ -143,8 +143,8 @@ func runAtomicTransitionSuite(t *testing.T, ctx context.Context, b Backend, id *
 	}
 	healEvents()
 	want(r, StatePending)
-	other := event(r, proof.EventFailed)
-	other.RunID = prefix + "-another"
+	another := admit(12)
+	other := event(another, proof.EventFailed)
 	if ok, err := fail(other); ok || err == nil {
 		t.Fatalf("the event of another run: %v %v", ok, err)
 	}
@@ -156,6 +156,7 @@ func runAtomicTransitionSuite(t *testing.T, ctx context.Context, b Backend, id *
 		t.Fatalf("second transition: %v %v", ok, err)
 	}
 	want(r, StateFailed, proof.EventFailed)
+	want(another, StatePending)
 
 	r = admit(11)
 	gen, ok, err := b.ClaimDispatchLease(ctx, r.ID, StatePending, "w", "2099-01-01T00:00:00Z", r.UpdatedAt)
@@ -205,8 +206,8 @@ func TestAtomicAdmissionSQLite(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
-	if n := assertEveryRunHasAdmittedFirst(t, ctx, st, id); n != 4 {
-		t.Fatalf("want 4 runs, got %d", n)
+	if n := assertEveryRunHasAdmittedFirst(t, ctx, st, id); n != 5 {
+		t.Fatalf("want 5 runs, got %d", n)
 	}
 }
 
