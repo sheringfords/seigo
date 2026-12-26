@@ -24,6 +24,7 @@ type stdioWorld struct {
 	st   *store.Store
 	id   *proof.Identity
 	sent []string // arguments of each tools/call that arrived
+	now  func() time.Time
 	// answer returns the members after the id of the answer to a tools/call.
 	answer func(tool string) string
 }
@@ -66,7 +67,7 @@ func (a told) says(directive, code string) bool {
 func (w *stdioWorld) session(target config.TargetConfig, lines ...string) []told {
 	w.t.Helper()
 	target.BaseURL = "http://127.0.0.1:1"
-	p, err := proxy.New(proxy.Options{Scope: "svc", Store: w.st, Identity: w.id, WorkDir: w.dir, CallTimeout: 2 * time.Second,
+	p, err := proxy.New(proxy.Options{Scope: "svc", Store: w.st, Identity: w.id, WorkDir: w.dir, CallTimeout: 2 * time.Second, Now: w.now,
 		Config: &config.Config{Version: 1, Targets: map[string]config.TargetConfig{"svc": target}}})
 	if err != nil {
 		w.t.Fatal(err)
@@ -369,5 +370,30 @@ func TestStdioStripeStampIsReserved(t *testing.T) {
 	a := w.session(target, pay(`{"metadata":{"seigo_key":""}}`), pay(`{"metadata":{"order":"7"}}`))
 	if !a[0].says("fix_call", "invalid_request") || a[1].Result.IsError || len(w.sent) != 1 {
 		t.Fatalf("sent %v: %s", w.sent, a[0].raw)
+	}
+}
+
+// Every time that the proxy records comes from its one clock.
+func TestStdioProxyHasOneClock(t *testing.T) {
+	w := newStdioWorld(t)
+	at := time.Date(2031, 5, 6, 7, 8, 9, 0, time.UTC)
+	w.now = func() time.Time { return at }
+	w.session(config.TargetConfig{}, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"pay","arguments":{"amount":1}}}`)
+	runs, err := w.st.ListRuns(t.Context(), 1)
+	if err != nil || len(runs) != 1 {
+		t.Fatalf("%+v %v", runs, err)
+	}
+	evs, err := w.st.ListEvents(t.Context(), runs[0].ID)
+	if err != nil || len(evs) < 3 {
+		t.Fatalf("%+v %v", evs, err)
+	}
+	times := []string{runs[0].CreatedAt, runs[0].UpdatedAt}
+	for _, e := range evs {
+		times = append(times, e.TimestampUTC)
+	}
+	for _, s := range times {
+		if got, err := time.Parse(time.RFC3339Nano, s); err != nil || !got.Equal(at) {
+			t.Errorf("recorded %q, want %s", s, at)
+		}
 	}
 }

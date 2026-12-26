@@ -20,8 +20,8 @@ import (
 
 	"github.com/sheringfords/seigo/internal/admission"
 	"github.com/sheringfords/seigo/internal/airlock"
-	"github.com/sheringfords/seigo/internal/authority"
 	"github.com/sheringfords/seigo/internal/alert"
+	"github.com/sheringfords/seigo/internal/authority"
 	"github.com/sheringfords/seigo/internal/broker"
 	"github.com/sheringfords/seigo/internal/concurrency"
 	"github.com/sheringfords/seigo/internal/config"
@@ -2520,7 +2520,7 @@ func (s *Server) handleHTTPMCPProxy(w http.ResponseWriter, r *http.Request) {
 	var opKey, legacyKey string
 	derived := explicitKey == ""
 	if explicitKey != "" {
-		if opKey, err = boundExplicitKey(principal, "mcp:" + targetName, explicitKey); err != nil {
+		if opKey, err = boundExplicitKey(principal, "mcp:"+targetName, explicitKey); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": fmt.Sprintf("invalid explicit key: %v", err)})
 			return
 		}
