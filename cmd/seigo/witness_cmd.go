@@ -86,7 +86,7 @@ func runWitnessCmd(args []string, stdout, stderr io.Writer) int {
 		}
 		defer done()
 		pub := eng.Identity.PublicKey
-		fmt.Fprintf(stdout, "%s=%s\n", witness.KeyID(pub), base64.StdEncoding.EncodeToString(pub))
+		fmt.Fprintln(stdout, pinOf(pub))
 		return 0
 	}
 	return usage()
