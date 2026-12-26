@@ -72,7 +72,12 @@ it is refused before it is sent.
 is the child's: its labels, its keys and its runs are kept apart from the parent's, it is
 judged by its own ceiling and not by that of its siblings, and a blocked flow retires the
 child instead of quarantining the parent. It can call `/proxy/` and `/mcp/` targets, and
-report taint for and exit its own scope. All else is `403 child_scope_forbidden`. It ends with the
+report taint for and exit its own scope. All else is `403 child_scope_forbidden`. So is a
+call that names something the child would share with its parent: a resource key, version or
+lock time, an epoch session or branch, a saga, a parent run, a lease, an approval, a Git
+intent or lease, or a business intent. Each could carry a message past the ledger, or spend
+what is the parent's. A target that requires a lease, an epoch or a resource key is
+therefore not for a child; the parent calls it. The credential ends with the
 scope, or when the principal loses its access. The parent cannot read the child's
 runs; an operator can. No token is issued to a caller with a DPoP-bound token or under
 `--require-dpop`, because a bearer token must not stand in for a bound one. A child that
@@ -149,9 +154,10 @@ caller says, so the ledger bounds only honest callers.
    record, and when an agent reads the run or its proof. If the labels cannot be
    stored, the call stays settled and the answer is withheld (`500
    ifc_taint_persist_failed`); repeat the request to read it.
-2. **Context taint.** The labels are joined to the *context* of the reader: the IFC
-   session that it names (`X-Seigo-IFC-Session`), or else the principal itself, for
-   all its sessions. A read with a child's credential stays on the child. This is
+2. **Context taint.** The labels are joined to the *context* of the reader: the
+   principal, and the IFC session that it names (`X-Seigo-IFC-Session`). The principal
+   always gets them, so that a new session is not a way to lose them. A read with a
+   child's credential stays on the child. This is
    coarse-grained, conservative tracking: an LLM's context window mixes everything
    it reads, so any later output may depend on any earlier input.
 3. **Call labelling.** An outgoing call carries the labels of its context, those
@@ -216,11 +222,10 @@ It cannot start from a label.
 
 - Coarse context tainting over-approximates. After an agent has read
   untrusted web content, every write to an external sink that does not
-  allow the label is blocked for as long as the session exists. A new IFC session starts with the labels of its principal only.
-  Labels on the principal itself last: they come from reads without an IFC
-  session, and no route removes them. An operator can let single flows pass
+  allow the label is blocked. The labels are on the principal, so a new IFC session
+  starts with them, and no route removes them. An operator can let single flows pass
   (`X-Seigo-IFC-Exceptions`). This is deliberate: it is safe by default, and
-  precision comes from sessions, child scopes and fine-grained harnesses.
+  precision comes from child scopes and fine-grained harnesses.
 - Seigo cannot see flows that never cross it, for example an agent that writes
   a secret into a file and later uploads the file through a non-Seigo channel.
   RFC-003 (no raw credentials on the host) shrinks that channel.

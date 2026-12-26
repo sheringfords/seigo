@@ -717,7 +717,7 @@ same key as the HTTP-MCP route (§2.12).
 | Restored database revives a spent lease | I4 | `server.TestRestoredDatabaseDoesNotReviveAuthority` |
 | Lease of another incarnation is attenuated | I4 | `server.TestRestoredDatabaseDoesNotReviveAuthority` |
 | Sweep does not report its leadership | I4 | `server.TestSweepRenewsAuthorityAfterFailover` |
-| Regained leadership keeps its incarnation | I4 | `authority.TestLeadershipAndIncarnation` |
+| Leadership after a gap keeps its incarnation | I4 | `authority.TestLeadershipAndIncarnation` |
 | Takeover keeps the incarnation of the other server | I4 | `authority.TestLeadershipAndIncarnation` |
 | Database behind its checkpoint is served | I4 | `authority.TestCheckpointFindsARestoredDatabase` |
 | Checkpoint does not see a backup of the same incarnation | I4 | `authority.TestCheckpointFindsARestoredDatabase` |
@@ -728,6 +728,14 @@ same key as the HTTP-MCP route (§2.12).
 | Start does not raise the incarnation | I4 | `authority.TestEveryStartIsANewIncarnation` |
 | Incarnations count from one again after a restore | I4 | `authority.TestEveryStartIsANewIncarnation` |
 | Misspelled blocked label blocks nothing | I7 | `server.TestCheckLabels` |
+| Failed sweep ends the incarnation | I4 | `authority.TestFailedSweepKeepsTheIncarnation` |
+| Sweep that fails early looks like a gap | I4 | `authority.TestFailedSweepKeepsTheIncarnation` |
+| Authority goes on without its checkpoint | I4 | `server.TestUnwritableCheckpointStopsAuthority` |
+| Restore is accepted where nothing was restored | I4 | `authority.TestAcceptWithoutAnyCheckpoint` |
+| Child names what its parent uses | I7 | `server.TestChildHasNoSharedNames` |
+| Stale write is told the version | I7 | `server.TestChildHasNoSharedNames` |
+| Look at a run leaves its session clean | I7 | `server.TestRunReadTaintsItsSession` |
+| Look at a proof leaves its session clean | I7 | `server.TestRunReadTaintsItsSession` |
 
 SP1 to SP5 belong to Shadow Production (§2.11): SP1 steward authority, SP2
 nothing is promoted unverified, SP3 a refusal leaves production unchanged, SP4
@@ -1201,11 +1209,15 @@ on macOS). "Real" means that the test uses the shipped code with a real store.
 | **A resolution survives a crash** between the run and the saga, and an outcome on record is contradicted in neither direction. | `tx.TestResolutionSurvivesCrashBetweenRunAndSaga`, `…SettleIsSymmetric` | real; **the crash is simulated** by an error | |
 | **One unreadable row does not stop recovery.** | `server.TestSweepSkipsMalformedRows` (runs, sagas, rollbacks and abandonments damaged with SQL) | real, SQLite | On PostgreSQL the columns are typed, so only text columns can be damaged; that was not tested. |
 | **The credential of a child opens nothing of its parent**, and ends with its scope and its principal. | `server.TestChildCredentialIsConfined` (with and without authentication), `…ChildCredentialEnds`, `…ChildRunsAreNotTheParents`, `…ChildCannotQuarantineItsParent` | real server | DPoP-bound callers get none. That a harness gives the child only its own credential is up to the harness. |
-| **The parent learns the ceiling and not what the child saw**: two children, one that saw everything and one that saw nothing, give the same status, refusal and exit. | `server.TestLabelCeiling`, `…LabelsMustBeRegistered` | real server | Response times, limits, locks and the target itself remain. They were not measured. |
+| **The parent learns the ceiling and not what the child saw**: two children, one that saw everything and one that saw nothing, give the same status, refusal and exit. | `server.TestLabelCeiling`, `…LabelsMustBeRegistered` | real server | Response times, limits, the lock of a `pivot` and the target itself remain. They were not measured. |
+| **A child leaves nothing under a name that its parent uses**, and the refusal of a stale write does not say how often a resource was written. | `server.TestChildHasNoSharedNames` (each header, REST and MCP) | real server | A caller that guesses the version learns that the guess was right. |
 | **The answer of a recorded call carries the target's labels**: first, repeated, in the run and in the proof. | `server.TestDurableAnswersCarryOutputLabels` (REST and MCP, with a failing write), `…ApprovedRunCarriesOutputLabels` | real server | A target without `output_labels` adds none. The stdio proxy tracks no labels. |
+| **A look at a run is a read of the session that asks.** | `server.TestRunReadTaintsItsSession` (run and proof) | real server | The principal gets the labels as well, on purpose. |
 | **A reader is not told how many memories are hidden from it.** | `memory.TestT12_HiddenTaintIsNotCounted` | real | |
 | **A restored database does not revive a spent lease or approval token.** | `server.TestRestoredDatabaseDoesNotReviveAuthority` (a real SQLite backup made while the server runs; the control without an incarnation shows that both work again), `…SweepRenewsAuthorityAfterFailover`, `authority.TestLeadershipAndIncarnation` | real, SQLite; the leadership epochs are given by the test | No PostgreSQL backup was restored and no standby was promoted. Offline verification of a lease does not see the incarnation. |
 | **A server notices that its database was restored** and does not start until an operator accepts it, once. | `authority.TestCheckpointFindsARestoredDatabase`, `…ClockBehindTheCheckpoint`, `cmd/seigo.TestServeRefusesARestoredDatabase` (the real program) | real; in `authority` the numbers are set back with SQL | A backup from within the last minute is not noticed. Whoever can write both the file and the database can hide a restore. |
+| **A failed sweep ends no lease.** The leader gives up and takes the leadership again, and the incarnation stays, also if the authority itself could not read the store. After another leader it does not. | `authority.TestFailedSweepKeepsTheIncarnation` | the real leader loop on SQLite; the work of the sweep is a function that fails | Not run on PostgreSQL. A database that goes back within a leadership is seen only by the checkpoint. |
+| **Without a checkpoint that can be written, nothing is issued or spent**, and all of it works again afterwards. | `authority.TestUnwritableCheckpointHasNoIncarnation`, `server.TestUnwritableCheckpointStopsAuthority` | real; the directory of the file is moved away | No disk was filled. |
 | **Two integers that are one floating-point number have two cache keys.** | `speculate.TestT13_ArgumentsKeepEveryDigit` | real | |
 
 ## 3. Integration evidence
