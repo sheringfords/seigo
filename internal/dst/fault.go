@@ -507,10 +507,13 @@ func Shrink(faults []uint64, reproduces func(allowed []uint64) bool) []uint64 {
 	if !reproduces(kept) {
 		return kept
 	}
-	for i := 0; i < len(kept); {
+	// A fault that was needed can stop being needed when a later one is gone,
+	// so it is done only after a whole pass that removed nothing.
+	for tried, i := 0, 0; tried < len(kept); tried++ {
+		i %= len(kept)
 		trial := slices.Delete(slices.Clone(kept), i, i+1)
 		if reproduces(trial) {
-			kept = trial
+			kept, tried = trial, -1
 			continue
 		}
 		i++
