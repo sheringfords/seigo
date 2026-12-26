@@ -365,6 +365,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /v1/manifests/{target}", s.handleManifest)
 	s.mux.HandleFunc("POST /v1/manifests/{target}/approve", s.handleManifest)
 	s.mux.HandleFunc("GET /v1/remote-profile", s.handleRemoteProfile)
+	s.mux.HandleFunc("GET /v1/changes", s.handleListChanges)
+	s.mux.HandleFunc("GET /v1/changes/{id}", s.handleGetChange)
 	s.mux.HandleFunc("GET /v1/runs", s.handleListRuns)
 	s.mux.HandleFunc("GET /v1/runs/{id}", s.handleGetRun)
 	s.mux.HandleFunc("POST /v1/runs/{id}/approve", s.handleApproveRun)

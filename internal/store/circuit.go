@@ -106,3 +106,20 @@ func runTenantID(tenant string) string {
 	}
 	return tenant
 }
+
+// ListRunsInState returns the most recent runs in state, newest first. With an
+// empty tenant it returns those of every tenant.
+func (s *Store) ListRunsInState(ctx context.Context, tenant, state string, limit int) ([]RunRecord, error) {
+	if tenant == "" {
+		return s.listRuns(ctx, ` WHERE state = ?`, []any{state}, limit)
+	}
+	return s.listRuns(ctx, ` WHERE state = ? AND tenant_id = ?`, []any{state, tenant}, limit)
+}
+
+// ListRunsInState implements Backend on PostgreSQL.
+func (p *PostgresStore) ListRunsInState(ctx context.Context, tenant, state string, limit int) ([]RunRecord, error) {
+	if tenant == "" {
+		return p.listRuns(ctx, ` WHERE state = $1`, []any{state}, limit)
+	}
+	return p.listRuns(ctx, ` WHERE state = $1 AND tenant_id = $2`, []any{state, tenant}, limit)
+}
