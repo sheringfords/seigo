@@ -814,3 +814,22 @@ func Stored(ctx context.Context, st store.Backend, id string) (*Session, error) 
 	}
 	return s, nil
 }
+
+// StoredAll reads every session, without its history, for the owner of the
+// store. Unreadable ones are an error.
+func StoredAll(ctx context.Context, st store.Backend) ([]*Session, error) {
+	all, err := st.ListKV(ctx, kvNamespace)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]*Session, 0, len(all))
+	for id, raw := range all {
+		s := &Session{}
+		if err := json.Unmarshal(raw, s); err != nil {
+			return nil, fmt.Errorf("shadow: session %s is unreadable", id)
+		}
+		s.Events = nil
+		out = append(out, s)
+	}
+	return out, nil
+}

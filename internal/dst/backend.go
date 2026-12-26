@@ -274,6 +274,12 @@ func (f *FaultyBackend) ListTenantRuns(ctx context.Context, tenant string, limit
 	return call1(f, "ListTenantRuns", tenant, func() ([]store.RunRecord, error) { return f.inner.ListTenantRuns(ctx, tenant, limit) })
 }
 
+func (f *FaultyBackend) ListRunsInState(ctx context.Context, tenant, state string, limit int) ([]store.RunRecord, error) {
+	return call1(f, "ListRunsInState", tenant+"/"+state, func() ([]store.RunRecord, error) {
+		return f.inner.ListRunsInState(ctx, tenant, state, limit)
+	})
+}
+
 func (f *FaultyBackend) CountRunsSince(ctx context.Context, actionName, sinceUTC string) (int, error) {
 	return call1(f, "CountRunsSince", actionName, func() (int, error) { return f.inner.CountRunsSince(ctx, actionName, sinceUTC) })
 }
