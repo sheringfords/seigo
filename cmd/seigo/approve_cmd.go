@@ -15,12 +15,14 @@ import (
 
 	"github.com/sheringfords/seigo/internal/adapters/effect"
 	"github.com/sheringfords/seigo/internal/admission"
+	"github.com/sheringfords/seigo/internal/change"
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/store"
 )
 
 const approveUsage = `usage: seigo approve <run-id> [--actor "..."] [--state <dir>]   (a call that seigo proxy or seigo wrap holds; asks at a terminal)
-   or: seigo approve <run-id> --server <url>                  (a call that a server holds; operator token in SEIGO_TOKEN)`
+   or: seigo approve <run-id> --server <url>                  (a call that a server holds; operator token in SEIGO_TOKEN)
+   or: seigo approve <session> [--server <url>]               (promote a verified shadow session; its stewards only)`
 
 // approveTerminal is where a person confirms a local approval, or nil if there
 // is none. Tests replace it.
@@ -65,6 +67,12 @@ func cmdApprove(args []string) int {
 		return 2
 	}
 	runID := strings.TrimSpace(rest[0])
+	if change.IsSessionID(runID) {
+		if *server == "" {
+			*server = defaultServer()
+		}
+		return promoteSession(*server, runID)
+	}
 	if *server != "" {
 		return approveOnServer(*server, runID, *actor)
 	}
@@ -75,6 +83,9 @@ func cmdApprove(args []string) int {
 	}
 	defer cleanup()
 	held, err := admission.HeldLocally(context.Background(), eng.Store, runID)
+	if srv := (place{state: *stateFlag}).remote(); srv != "" && (errors.Is(err, admission.ErrNotLocallyApprovable) || errors.Is(err, store.ErrNotFound)) {
+		return approveOnServer(srv, runID, *actor)
+	}
 	if err == nil {
 		err = confirmApproval(held)
 	}
