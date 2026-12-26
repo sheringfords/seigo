@@ -123,7 +123,7 @@ Each session gets a copy for the agent, and each verification makes a fresh one.
 | `provider` | How | Needs |
 | :--- | :--- | :--- |
 | `dump` (default) | `pg_dump` once per session, `pg_restore` for each copy | `pg_dump` and `pg_restore` |
-| `pg_template` | `CREATE DATABASE ... TEMPLATE ... STRATEGY FILE_COPY` from a golden template | PostgreSQL 15; 18 to clone files |
+| `pg_template` | `CREATE DATABASE ... TEMPLATE ... STRATEGY FILE_COPY` from a golden template | PostgreSQL 18; 15 to 17 with `file_copy_method: copy` |
 | `neon` | A branch of a Neon project, or of a service with the same API | An API key |
 
 SQLite databases are always copied as a file. Every copy is made of the template or of the parent
@@ -131,12 +131,16 @@ branch and never of another copy, so no session sees what an agent wrote in anot
 provider cannot do its work, the session or the verification fails. Seigo does not try another
 provider, and none of them writes to production.
 
-If the copies would start from another schema than production has, the session is refused. Rows may
-be older than production's: the promotion checks your invariants on production's own rows again.
+With `pg_template` and `neon`, Seigo compares the schema of every new copy with production's. If they
+differ, the session or the verification is refused. Rows may be older than production's: the promotion checks your invariants on production's own rows again.
 
 Seigo removes the copies when a session ends. If `seigo.yaml` names another provider or address by
 then, it does not touch them and the session stays `cleaned_up: false`. Put the old
 settings back and end the session again.
+
+It also stays `cleaned_up: false` while it is not known whether a copy was made, for example because
+the answer of Neon's API was lost. `unsure_copies` names it. Discard the session again to have Seigo look
+for the copy and remove it. If none turns up for 15 minutes after the attempt, the doubt ends.
 
 ### A golden template
 
@@ -148,7 +152,7 @@ database:
     provider: pg_template
     dsn_env: COPIES_DSN            # a role that may create databases and roles
     template: billing_golden
-    file_copy_method: clone        # PostgreSQL 18; leave it out for the server's setting
+    # file_copy_method: copy       # full copies instead of clones
 ```
 
 ```bash
@@ -165,8 +169,10 @@ itself. Run it again after each promotion that changes the schema, and from cron
 - The template takes no connections: PostgreSQL cannot copy a database that somebody uses. Seigo
   refuses a template without `IS_TEMPLATE true` and `ALLOW_CONNECTIONS false`. So production itself can
   never be one.
-- `clone` shares the blocks of the files until one side changes them. That needs a file system
-  that can do it, such as XFS with reflinks, Btrfs or APFS. `copy` works everywhere.
+- By default Seigo sets `file_copy_method` to `clone`, which needs PostgreSQL 18, and refuses an older
+  server. `clone` shares the blocks of the files until one side changes them. That needs a file system
+  that can do it, such as XFS with reflinks, Btrfs or APFS. `file_copy_method: copy` makes full
+  copies, also with PostgreSQL 15 to 17.
 - As with `dump`, no database of that server may be open to `PUBLIC`.
 - You can also make the template yourself. Its tables must belong to an ordinary role that owns no
   database, and it must have no foreign server.
@@ -190,9 +196,13 @@ database:
   redirect and uses no proxy from the environment. An error of the API is shown by its status and code, without
   its text.
 - **A branch has the roles of its parent, with the same passwords.** So Seigo does not hand that login out.
-  It uses it once, over verified TLS, to make a login that exists on the branch only, and gives it the
-  database. This login's password is sent to the branch as it is, because Neon takes no verifier.
-- All copies of a session start at the same point of the parent.
+  The API makes a login that exists on the branch only, and Seigo uses the inherited one once, over
+  verified TLS, to give it the database. No SQL statement contains a password. Seigo asks for a login
+  outside of `neon_superuser` and refuses one that has more rights than a copy needs.
+- **The address for the agent has `sslmode=verify-full` and `sslrootcert=system`.** `psql` and other
+  programs with libpq need version 16 for that. An older one does not connect.
+- All copies of a session start at the same point of the parent. Seigo refuses a branch without one, or
+  with another one. After a schema change in production, start a new session.
 - Seigo deletes a branch only if it has the name and the parent of a copy, and is neither the default branch nor
   protected. A creation that fails is undone.
 - A branch has a compute of its own. What a compute does without being asked, for example jobs of `pg_cron`,

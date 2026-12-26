@@ -6,14 +6,14 @@
 
 - **Copy-on-write copies of PostgreSQL in shadow sessions.** `database.branch.provider` selects `dump`
   (the default, as before), `pg_template` or `neon`. `pg_template` copies a golden template with
-  `STRATEGY FILE_COPY`, which PostgreSQL 18 can do by cloning files. `neon` makes a branch with Neon's
+  `STRATEGY FILE_COPY` by cloning files, which needs PostgreSQL 18 (or `file_copy_method: copy`). `neon` makes a branch with Neon's
   API for each copy. See [how the copies are made](docs/shadow-databases.md#how-the-copies-are-made).
 - `seigo shadow refresh-template --app <app>` makes the golden template from production.
 - `database.skip_unchanged: true` makes no copy for a candidate without any sign of database work.
   Report, witness and event say so.
 - **What a migration did.** Verifications on PostgreSQL record locks, table rewrites and row counts. `seigo show`
   and Studio show them. They decide nothing.
-- 27 more mutants (619 in total). See evidence §2.22 for tests and gaps.
+- 39 more mutants (631 in total). See evidence §2.22 for tests and gaps.
 
 ### Changed
 
