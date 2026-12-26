@@ -2997,8 +2997,8 @@ var mutants = []mutant{
 	{
 		name: "local approval without the run ID typed", invariant: "I5 (approval)",
 		file: "cmd/seigo/approve_cmd.go",
-		old:  "if err != nil && line == \"\" || strings.TrimSpace(line) != run.ID {",
-		new:  "if false && (err != nil && line == \"\" || strings.TrimSpace(line) != run.ID) {",
+		old:  "if err != nil && line == \"\" || strings.TrimSpace(line) != id {",
+		new:  "if false && (err != nil && line == \"\" || strings.TrimSpace(line) != id) {",
 		pkg:  "./cmd/seigo", run: "^TestApproveLocal$",
 	},
 	{
@@ -3945,9 +3945,37 @@ var mutants = []mutant{
 	{
 		name: "promotion ignores what the steward looked at", invariant: "I4",
 		file: "internal/shadow/promote.go",
-		old:  `if c.SeenWitness != "" && s.Op.From`,
-		new:  "if false && s.Op.From",
+		old:  `case seen != "" && (s.Witness == nil`,
+		new:  `case false && (s.Witness == nil`,
 		pkg:  "./internal/server", run: "^TestPromoteOnlyWhatWasSeen$",
+	},
+	{
+		name: "a promotion starts without a word about what was looked at", invariant: "I4",
+		file: "internal/shadow/promote.go",
+		old:  `case seen == "" && s.State == StateVerified && s.Witness != nil:`,
+		new:  `case false:`,
+		pkg:  "./internal/server", run: "^TestPromoteOnlyWhatWasSeen$",
+	},
+	{
+		name: "explain shows the query of a URL", invariant: "I4",
+		file: "internal/config/explain.go",
+		old:  `parts[i] = name + "=" + redacted`,
+		new:  `parts[i] = p + name[:0]`,
+		pkg:  "./internal/config", run: "^TestExplainRedactsURLs$",
+	},
+	{
+		name: "a grant without a value counts as no grant", invariant: "I4",
+		file: "internal/config/grants.go",
+		old:  "ok && target(v).ShortTag()",
+		new:  "ok && false && target(v).ShortTag()",
+		pkg:  "./internal/config", run: "^TestV1NullGrants$",
+	},
+	{
+		name: "signing out of Studio keeps the session", invariant: "I4",
+		file: "internal/studio/studio.go",
+		old:  "s.session = next",
+		new:  "_ = next",
+		pkg:  "./internal/studio", run: "^TestSignOutEndsTheSession$",
 	},
 	{
 		name: "Studio answers a rebound name", invariant: "I4",
@@ -3966,7 +3994,7 @@ var mutants = []mutant{
 	{
 		name: "Studio takes a decision without a session", invariant: "I4",
 		file: "internal/studio/studio.go",
-		old:  "if same(r.Header.Get(sessionHeader), s.session) {",
+		old:  "if same(r.Header.Get(sessionHeader), s.current()) {",
 		new:  "if true {",
 		pkg:  "./internal/studio", run: "^TestOnlyThePageItselfDecides$",
 	},
