@@ -104,7 +104,7 @@ func (p *Proxy) dispatchGate(ctx context.Context, run store.RunRecord) *admissio
 		if !ok {
 			return &admission.Refusal{Code: "semantic_snapshot_unavailable", Detail: err.Error()}
 		}
-		admission.RecordDrift(ctx, p.store, p.identity, nowUTC(), run, "mcp-proxy", d)
+		admission.RecordDrift(ctx, p.store, p.identity, p.nowUTC(), run, "mcp-proxy", d)
 		return &admission.Refusal{Code: admission.EventSemanticSnapshotDrift, Detail: d.Error(), Extras: map[string]any{"fields": d.Fields}}
 	}
 	return p.epochs.Gate(ctx, run)
@@ -123,13 +123,11 @@ func (p *Proxy) refuseDispatch(ctx context.Context, reqID json.RawMessage, run s
 	} else {
 		run.State = engine.StateFailed
 		run.ErrorSummary = ref.Code + " (not dispatched): " + ref.Detail
-		run.UpdatedAt = nowUTC()
-		if err = p.completeDispatched(finCtx, run); err == nil {
-			_, err = p.store.AppendEvent(finCtx, p.identity, proof.Event{
-				RunID: run.ID, ActionName: run.ActionName, IdempotencyKey: run.IdempotencyKey,
-				EventType: proof.EventFailed, TimestampUTC: nowUTC(), Actor: "mcp-proxy", Summary: run.ErrorSummary,
-			})
-		}
+		run.UpdatedAt = p.nowUTC()
+		err = p.completeDispatched(finCtx, run, proof.Event{
+			RunID: run.ID, ActionName: run.ActionName, IdempotencyKey: run.IdempotencyKey,
+			EventType: proof.EventFailed, TimestampUTC: p.nowUTC(), Actor: "mcp-proxy", Summary: run.ErrorSummary,
+		})
 		_ = p.guards.AbortFence(fenceTok)
 	}
 	out := map[string]any{"error": ref.Code, "detail": ref.Detail, "run_id": run.ID, "operation_key": run.IdempotencyKey, "state": run.State}

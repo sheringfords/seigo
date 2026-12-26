@@ -224,6 +224,16 @@ func (f *FaultyBackend) TransitionRunState(ctx context.Context, runID, fromState
 	})
 }
 
+func (f *FaultyBackend) TransitionWithEvent(ctx context.Context, id *proof.Identity, runID, fromState, toState, errorSummary, updatedAt string, evs ...proof.Event) (bool, error) {
+	return call1(f, "TransitionWithEvent", runID, func() (bool, error) {
+		return f.inner.TransitionWithEvent(ctx, id, runID, fromState, toState, errorSummary, updatedAt, evs...)
+	})
+}
+
+func (f *FaultyBackend) CompleteWithEvents(ctx context.Context, id *proof.Identity, ownerID string, generation int64, r store.RunRecord, evs ...proof.Event) error {
+	return call0(f, "CompleteWithEvents", r.ID, func() error { return f.inner.CompleteWithEvents(ctx, id, ownerID, generation, r, evs...) })
+}
+
 func (f *FaultyBackend) ClaimDispatchLease(ctx context.Context, runID, fromState, ownerID, leaseExpiresAt, updatedAt string, limits ...store.CircuitLimit) (int64, bool, error) {
 	return call2(f, "ClaimDispatchLease", runID, func() (int64, bool, error) {
 		return f.inner.ClaimDispatchLease(ctx, runID, fromState, ownerID, leaseExpiresAt, updatedAt, limits...)

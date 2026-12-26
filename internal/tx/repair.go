@@ -9,7 +9,9 @@ package tx
 // state. Committed region steps are compensated in reverse topological
 // order (dependents before what they depend on); region steps that never
 // ran are closed as FAILED; a step whose policy says "retain" keeps its
-// effect and is reported.
+// effect, which needs RepairOptions.AcceptOrphans when a step it depends on is
+// undone. A step whose run may still act, or that a pivot was built on, stops
+// the repair before anything changes (runs.go).
 //
 // The repair is deterministic: PlanRepair is a pure function of the saga's
 // recorded state, the plan is persisted (and signed) before any inverse
@@ -52,6 +54,9 @@ var (
 	ErrRepairInProgress = errors.New("saga repair is in progress")
 	// ErrInvalidPolicy: a step policy is out of range.
 	ErrInvalidPolicy = errors.New("invalid step policy")
+	// ErrRetainedDependent: the plan would undo a step that a retained step
+	// depends on, and nobody accepted that.
+	ErrRetainedDependent = errors.New("a retained step depends on a step that would be compensated")
 )
 
 // StepPolicy is the per-step repair policy.
@@ -114,6 +119,11 @@ type RepairPlan struct {
 	Retain []string `json:"retain,omitempty"`
 	// Untouched lists every step outside the region, sorted.
 	Untouched []string `json:"untouched,omitempty"`
+	// Orphans lists retained steps that depend on a step in Compensate. Such a
+	// plan runs only with RepairOptions.AcceptOrphans.
+	Orphans []string `json:"orphans,omitempty"`
+	// Unlinked lists region steps that never committed and have no known run.
+	Unlinked []string `json:"unlinked_steps,omitempty"`
 
 	Owner          string `json:"owner,omitempty"`
 	LeaseExpiresAt string `json:"lease_expires_at,omitempty"`
@@ -144,6 +154,9 @@ type RepairOptions struct {
 	// COMPENSATING or COMPENSATION_UNCERTAIN: the step stays
 	// COMPENSATION_UNCERTAIN and the repair halts.
 	IdempotentCompensate bool
+	// AcceptOrphans allows a plan that undoes a step while a step that depends
+	// on it is retained.
+	AcceptOrphans bool
 }
 
 // RepairReport summarizes a RepairStep call.
@@ -198,8 +211,8 @@ func compensable(st *Step) bool {
 }
 
 // PlanRepair computes the minimal-region repair plan for failed. It is a
-// pure function of the saga's state.
-func PlanRepair(s *Saga, failed string) (RepairPlan, error) {
+// pure function of the saga's state and of what is known about its runs.
+func PlanRepair(s *Saga, failed string, facts RunFacts) (RepairPlan, error) {
 	if _, ok := s.Steps[failed]; !ok {
 		return RepairPlan{}, fmt.Errorf("%w: %s", ErrStepNotFound, failed)
 	}
@@ -208,18 +221,21 @@ func PlanRepair(s *Saga, failed string) (RepairPlan, error) {
 	for _, id := range region {
 		in[id] = true
 	}
-	plan := RepairPlan{FailedStep: failed, Region: region}
+	if err := facts.pivotKnown(s, failed); err != nil {
+		return RepairPlan{}, err
+	}
+	plan := RepairPlan{FailedStep: failed, Region: region, Unlinked: facts.unlinked(s, region)}
 	for _, id := range region {
 		st := s.Steps[id]
+		if err := blocked(s, id, facts); err != nil {
+			return RepairPlan{}, err
+		}
 		switch {
 		case st.State == StepCompensated:
 			// already undone (a resumed or earlier repair)
 		case compensable(st) && st.Policy.retain():
 			plan.Retain = append(plan.Retain, id)
 		case compensable(st):
-			if st.Effect == effectPivot {
-				return RepairPlan{}, fmt.Errorf("%w: pivot step %q is in the region of %q", ErrPivotCommitted, id, failed)
-			}
 			if strings.TrimSpace(st.CompensateAction) == "" {
 				return RepairPlan{}, fmt.Errorf("%w: step %q in the region of %q", ErrMissingCompensateAction, id, failed)
 			}
@@ -232,6 +248,17 @@ func PlanRepair(s *Saga, failed string) (RepairPlan, error) {
 		return RepairPlan{}, err
 	}
 	plan.Compensate = order
+	undone := map[string]bool{}
+	for _, id := range order {
+		for _, d := range Region(s, id) {
+			undone[d] = true
+		}
+	}
+	for _, id := range plan.Retain {
+		if undone[id] {
+			plan.Orphans = append(plan.Orphans, id)
+		}
+	}
 	for _, id := range s.StepOrder {
 		if !in[id] {
 			plan.Untouched = append(plan.Untouched, id)
@@ -243,7 +270,7 @@ func PlanRepair(s *Saga, failed string) (RepairPlan, error) {
 
 // PlanFor is the plan a repair of failed would follow now: the persisted one
 // when that repair is already open, else PlanRepair. It changes nothing.
-func PlanFor(s *Saga, failed string) (RepairPlan, error) {
+func (c *Coordinator) PlanFor(ctx context.Context, s *Saga, failed string) (RepairPlan, error) {
 	if s.State != StateOpen {
 		return RepairPlan{}, fmt.Errorf("%w: %s is %s", ErrTxClosed, s.TxID, s.State)
 	}
@@ -253,7 +280,11 @@ func PlanFor(s *Saga, failed string) (RepairPlan, error) {
 		}
 		return *s.Repair, nil
 	}
-	return PlanRepair(s, failed)
+	facts, err := c.factsOf(ctx, s)
+	if err != nil {
+		return RepairPlan{}, err
+	}
+	return PlanRepair(s, failed, facts)
 }
 
 // RepairStep repairs the failure of step failedStepID: forward retries
@@ -326,7 +357,11 @@ func (c *Coordinator) RepairStep(ctx context.Context, txID, failedStepID, reason
 
 	// 2. Plan (or resume the persisted plan) under the repair lease.
 	var plan RepairPlan
-	_, err := c.mutateSaga(txID, false, func(s *Saga) error {
+	facts, err := c.runFacts(ctx, txID)
+	if err != nil {
+		return rep, err
+	}
+	_, err = c.mutateSaga(txID, false, func(s *Saga) error {
 		if s.State != StateOpen {
 			return fmt.Errorf("%w: %s is %s", ErrTxClosed, txID, s.State)
 		}
@@ -338,6 +373,9 @@ func (c *Coordinator) RepairStep(ctx context.Context, txID, failedStepID, reason
 			if s.Repair.Owner != owner && s.Repair.leaseHeld(now) {
 				return fmt.Errorf("%w: held by %s", ErrRepairInProgress, s.Repair.Owner)
 			}
+			if err := s.beingResolved(s.Repair.Compensate); err != nil {
+				return err
+			}
 			rep.Resumed = true
 			s.Repair.Owner = owner
 			s.Repair.LeaseExpiresAt = now.Add(defaultCompStepTimeout + repairLeaseExtra).Format(time.RFC3339Nano)
@@ -347,9 +385,12 @@ func (c *Coordinator) RepairStep(ctx context.Context, txID, failedStepID, reason
 				fmt.Sprintf("Resumed the repair of %s from its persisted plan", failedStepID),
 				map[string]any{"failed_step_id": failedStepID, "reason": reason, "compensate": plan.Compensate})
 		}
-		p, perr := PlanRepair(s, failedStepID)
+		p, perr := PlanRepair(s, failedStepID, facts)
 		if perr != nil {
 			return perr
+		}
+		if len(p.Orphans) > 0 && !opts.AcceptOrphans {
+			return fmt.Errorf("%w: %v; accept the orphans, or compensate them", ErrRetainedDependent, p.Orphans)
 		}
 		p.Reason = reason
 		p.Owner = owner
@@ -374,7 +415,8 @@ func (c *Coordinator) RepairStep(ctx context.Context, txID, failedStepID, reason
 		return c.appendSigned(s, "saga_repair_planned", actor,
 			fmt.Sprintf("Minimal-region repair of %s: region %v, compensate %v", failedStepID, p.Region, p.Compensate),
 			map[string]any{"failed_step_id": failedStepID, "reason": reason, "region": p.Region,
-				"compensate": p.Compensate, "close": p.Close, "retain": p.Retain, "untouched": p.Untouched})
+				"compensate": p.Compensate, "close": p.Close, "retain": p.Retain, "untouched": p.Untouched,
+				"orphans": p.Orphans, "unlinked_steps": p.Unlinked})
 	})
 	if err != nil {
 		return rep, err
@@ -393,6 +435,9 @@ func (c *Coordinator) RepairStep(ctx context.Context, txID, failedStepID, reason
 			if st.State == StepCompensated {
 				skip = true
 				return nil
+			}
+			if st.Resolving != nil {
+				return st.Resolving.pending(st.ID)
 			}
 			if held = !opts.IdempotentCompensate && unresolved(st); held {
 				s.Repair.Owner, s.Repair.LeaseExpiresAt = "", ""
@@ -421,7 +466,7 @@ func (c *Coordinator) RepairStep(ctx context.Context, txID, failedStepID, reason
 		compErr := opts.Compensate(stepCtx, snap)
 		cancel()
 		if compErr != nil {
-			isUncertain := errors.Is(compErr, ErrCompensationUncertain) || errors.Is(compErr, context.DeadlineExceeded) || errors.Is(compErr, context.Canceled)
+			isUncertain := !notApplied(compErr)
 			if _, perr := c.mutateSaga(txID, false, func(s *Saga) error {
 				st := s.Steps[stepID]
 				if err := checkCurrentAttempt(st, s.repairOwner(), owner, snap.CompAttemptID); err != nil {

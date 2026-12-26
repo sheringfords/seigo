@@ -63,6 +63,9 @@ type Options struct {
 	// mcp_passthrough_methods, when the config has a target named Scope).
 	// Any other method except tools/call is refused with -32601.
 	PassthroughMethods []string
+	// Now overrides the clock of recorded times, of the epoch ledger and of
+	// the waiting times. Dispatch leases keep the clock of the machine.
+	Now func() time.Time
 	// Principal is bound into derived operation keys, like the authenticated
 	// principal of the HTTP routes. Empty means the same as an HTTP server
 	// without authentication, so both derive the same key for a call.
@@ -81,6 +84,7 @@ type Proxy struct {
 	cfg         *config.Config
 	baseGuard   guard.Request
 	guards      *guard.Kernel
+	now         func() time.Time
 	ownerID     string
 	callTimeout time.Duration
 	drivers     map[string]reconcile.Driver
@@ -153,7 +157,14 @@ func New(opts Options) (*Proxy, error) {
 	if principal == "" {
 		principal = protocol.UnauthenticatedPrincipal
 	}
-	return &Proxy{
+	now := func() time.Time {
+		if opts.Now != nil {
+			return opts.Now().UTC()
+		}
+		return time.Now().UTC()
+	}
+	p := &Proxy{
+		now:          now,
 		scope:        scope,
 		store:        opts.Store,
 		identity:     opts.Identity,
@@ -170,10 +181,12 @@ func New(opts Options) (*Proxy, error) {
 		trustHints:   opts.TrustToolAnnotations,
 		methods:      methods,
 		principal:    principal,
-		epochs:       &admission.Epochs{Store: opts.Store, Identity: opts.Identity, Ledger: &epoch.Coordinator{KV: opts.Store}, NowUTC: nowUTC},
+		epochs:       &admission.Epochs{Store: opts.Store, Identity: opts.Identity, Ledger: &epoch.Coordinator{KV: opts.Store, Now: now}},
 		toolReadOnly: make(map[string]bool),
 		activeRuns:   make(map[string]struct{}),
-	}, nil
+	}
+	p.epochs.NowUTC = p.nowUTC
+	return p, nil
 }
 
 // IsReadOnly reports whether toolName is classified as read-only.
@@ -858,7 +871,7 @@ func (p *Proxy) handleMutatingToolCall(
 		return toolErrorResponse(reqID, map[string]any{"error": err.Error()})
 	}
 
-	now := nowUTC()
+	now := p.nowUTC()
 	candidate := store.RunRecord{
 		ID:              newRunID(),
 		ActionName:      actionName,
@@ -892,7 +905,7 @@ func (p *Proxy) handleMutatingToolCall(
 
 	if err := p.epochs.Register(ctx, run); err != nil {
 		reason := "epoch intent registration failed: " + err.Error()
-		if _, uErr := p.store.TransitionRunState(ctx, run.ID, engine.StatePending, engine.StateFailed, reason, nowUTC()); uErr != nil {
+		if uErr := p.refuseRun(ctx, run, engine.StatePending, reason); uErr != nil {
 			return toolErrorResponse(reqID, map[string]any{"error": fmt.Sprintf("persist epoch failure: %v", uErr), "run_id": run.ID})
 		}
 		code := admission.CodeEpochLedger
@@ -915,7 +928,7 @@ func (p *Proxy) handleMutatingToolCall(
 			return p.pauseRun(ctx, reqID, run, err)
 		}
 		if err != nil {
-			if _, uErr := p.store.TransitionRunState(ctx, run.ID, engine.StatePending, engine.StateFailed, err.Error(), nowUTC()); uErr != nil {
+			if uErr := p.refuseRun(ctx, run, engine.StatePending, err.Error()); uErr != nil {
 				return toolErrorResponse(reqID, map[string]any{"error": fmt.Sprintf("persist policy failure: %v", uErr), "run_id": run.ID})
 			}
 			return p.denied(reqID, run.ID, err.Error(), localPol, argParams)
@@ -934,7 +947,7 @@ func (p *Proxy) handleMutatingToolCall(
 		ActionName:     run.ActionName,
 		IdempotencyKey: run.IdempotencyKey,
 		EventType:      proof.EventAuthorized,
-		TimestampUTC:   nowUTC(),
+		TimestampUTC:   p.nowUTC(),
 		Actor:          "mcp-proxy",
 		Summary:        fmt.Sprintf("Authorized proxied MCP tool %s (scope=%s, key=%s)", params.Name, p.scope, opKey),
 		Details: map[string]any{
@@ -952,11 +965,11 @@ func (p *Proxy) handleMutatingToolCall(
 	fenceTok, refund, gErr := p.guards.CheckExecutionWithRefund(gReq, gp, argParams)
 	if gErr != nil {
 		if errors.Is(gErr, guard.ErrResourceConflict) {
-			if _, uErr := p.store.TransitionRunState(ctx, run.ID, engine.StatePending, engine.StateRetryableConflict, gErr.Error(), nowUTC()); uErr != nil {
+			if _, uErr := p.store.TransitionRunState(ctx, run.ID, engine.StatePending, engine.StateRetryableConflict, gErr.Error(), p.nowUTC()); uErr != nil {
 				return toolErrorResponse(reqID, map[string]any{"error": fmt.Sprintf("persist retryable_conflict: %v", uErr), "run_id": run.ID})
 			}
 		} else {
-			if _, uErr := p.store.TransitionRunState(ctx, run.ID, engine.StatePending, engine.StateFailed, gErr.Error(), nowUTC()); uErr != nil {
+			if uErr := p.refuseRun(ctx, run, engine.StatePending, gErr.Error()); uErr != nil {
 				return toolErrorResponse(reqID, map[string]any{"error": fmt.Sprintf("persist guard failure: %v", uErr), "run_id": run.ID})
 			}
 		}
@@ -967,7 +980,7 @@ func (p *Proxy) handleMutatingToolCall(
 	leaseTTL := p.callTimeout + 30*time.Second
 	leaseExp := time.Now().UTC().Add(leaseTTL).Format(time.RFC3339Nano)
 	p.markActive(run.ID)
-	gen, claimed, err := p.store.ClaimDispatchLease(ctx, run.ID, engine.StatePending, p.ownerID, leaseExp, nowUTC(), p.circuitLimits(policyScope, localPol)...)
+	gen, claimed, err := p.store.ClaimDispatchLease(ctx, run.ID, engine.StatePending, p.ownerID, leaseExp, p.nowUTC(), p.circuitLimits(policyScope, localPol)...)
 	if err != nil {
 		p.unmarkActive(run.ID)
 		_ = p.guards.AbortFence(fenceTok)
@@ -975,7 +988,7 @@ func (p *Proxy) handleMutatingToolCall(
 			err = p.refunded(refund, err)
 			// Nothing was sent and the calls in flight may settle, so the
 			// same key may try again.
-			if _, uErr := p.store.TransitionRunState(context.WithoutCancel(ctx), run.ID, engine.StatePending, engine.StateRetryableConflict, err.Error(), nowUTC()); uErr != nil {
+			if _, uErr := p.store.TransitionRunState(context.WithoutCancel(ctx), run.ID, engine.StatePending, engine.StateRetryableConflict, err.Error(), p.nowUTC()); uErr != nil {
 				return toolErrorResponse(reqID, map[string]any{"error": fmt.Sprintf("persist circuit refusal: %v", uErr), "run_id": run.ID})
 			}
 			return toolErrorResponse(reqID, map[string]any{"error": feedback.CodeCircuitOpen, "detail": err.Error(), "run_id": run.ID})
@@ -1006,7 +1019,7 @@ func (p *Proxy) handleMutatingToolCall(
 // limit is reached. Neither says anything about the call itself, so the same
 // call can be tried again, with every check anew.
 func (p *Proxy) pauseRun(ctx context.Context, reqID json.RawMessage, run store.RunRecord, cause error) rpcMessage {
-	if _, err := p.store.TransitionRunState(ctx, run.ID, engine.StatePending, engine.StateRetryableConflict, cause.Error(), nowUTC()); err != nil {
+	if _, err := p.store.TransitionRunState(ctx, run.ID, engine.StatePending, engine.StateRetryableConflict, cause.Error(), p.nowUTC()); err != nil {
 		return toolErrorResponse(reqID, map[string]any{"error": fmt.Sprintf("persist circuit refusal: %v", err), "run_id": run.ID})
 	}
 	return toolErrorResponse(reqID, map[string]any{"error": feedback.CodeCircuitOpen, "run_id": run.ID})
@@ -1024,7 +1037,7 @@ func (p *Proxy) handleExistingProxyRun(
 		return toolErrorResponse(reqID, map[string]any{"error": err.Error()})
 	}
 	// Round 5 B1-M1: a PENDING run whose creator crashed must not brick its key.
-	if _, err := store.RecoverStalePending(ctx, p.store, &existing, store.DefaultPendingStaleAfter, time.Now().UTC()); err != nil {
+	if _, err := store.RecoverStalePending(ctx, p.store, &existing, store.DefaultPendingStaleAfter, p.now()); err != nil {
 		return toolErrorResponse(reqID, map[string]any{"error": err.Error()})
 	}
 
@@ -1058,14 +1071,14 @@ func (p *Proxy) handleExistingProxyRun(
 		return p.resumeHeld(ctx, reqID, existing, params, rawLine, roundTrip)
 
 	case engine.StateUncertain:
-		if class, rules, retention, _ := p.effectRules(params.Name, existing.ActionName); !protocol.IsAmbiguousReply(existing.ErrorSummary) && config.ProbeFreeRetryAllowed(class, rules, retention, existing.CreatedAt, time.Now().UTC()) {
+		if class, rules, retention, _ := p.effectRules(params.Name, existing.ActionName); !protocol.IsAmbiguousReply(existing.ErrorSummary) && config.ProbeFreeRetryAllowed(class, rules, retention, existing.CreatedAt, p.now()) {
 			// RFC-002: idempotent / read_only tools permit one bounded same-key re-dispatch without a probe.
 			ev := proof.Event{
 				RunID:          existing.ID,
 				ActionName:     existing.ActionName,
 				IdempotencyKey: existing.IdempotencyKey,
 				EventType:      proof.EventEffectRetryAuthorized,
-				TimestampUTC:   nowUTC(),
+				TimestampUTC:   p.nowUTC(),
 				Actor:          "mcp-proxy",
 				Summary:        fmt.Sprintf("Effect class %s permits a bounded same-key re-dispatch of an UNCERTAIN run without a probe (RFC-002)", class),
 				Details:        map[string]any{"effect": string(class), "tool": params.Name},
@@ -1137,7 +1150,7 @@ func (p *Proxy) handleExistingProxyRun(
 		pid := os.Getpid()
 		leaseExp := time.Now().UTC().Add(p.callTimeout + 30*time.Second).Format(time.RFC3339Nano)
 		p.markActive(existing.ID)
-		gen, claimed, err := p.store.ClaimDispatchLease(ctx, existing.ID, engine.StateRetryableConflict, p.ownerID, leaseExp, nowUTC(), p.circuitLimits(policyScope, localPol)...)
+		gen, claimed, err := p.store.ClaimDispatchLease(ctx, existing.ID, engine.StateRetryableConflict, p.ownerID, leaseExp, p.nowUTC(), p.circuitLimits(policyScope, localPol)...)
 		if err != nil {
 			p.unmarkActive(existing.ID)
 			_ = p.guards.AbortFence(fenceTok)
@@ -1208,7 +1221,7 @@ func (p *Proxy) handleUncertainProxyRunWithDriver(
 
 	switch probeRes.Verdict {
 	case reconcile.VerdictConfirmedCommitted:
-		now := nowUTC()
+		now := p.nowUTC()
 		reconciled := existing
 		reconciled.State = engine.StateReconciled
 		reconciled.ReconciliationDisposition = engine.DispositionSucceeded
@@ -1261,7 +1274,7 @@ func (p *Proxy) handleUncertainProxyRunWithDriver(
 			ActionName:     existing.ActionName,
 			IdempotencyKey: existing.IdempotencyKey,
 			EventType:      proof.EventProbeConfirmedAbsent,
-			TimestampUTC:   nowUTC(),
+			TimestampUTC:   p.nowUTC(),
 			Actor:          autoActor,
 			Summary:        fmt.Sprintf("Authoritative %s probe confirmed write absent; permitting single controlled retry: %s", probeRes.Driver, probeRes.Reason),
 			Details: map[string]any{
@@ -1298,7 +1311,7 @@ func (p *Proxy) handleUncertainProxyRunWithDriver(
 				"detail":               fmt.Sprintf("effect class %s: CONFIRMED_ABSENT requires human reconciliation, never automatic retry", class),
 			})
 		}
-		if ok, qReason := config.AbsentRetryQuiescenceCheck(class, existing.CreatedAt, existing.UpdatedAt, time.Now().UTC(), p.callTimeout, config.DefaultQuiescenceGrace, retention); !ok {
+		if ok, qReason := config.AbsentRetryQuiescenceCheck(class, existing.CreatedAt, existing.UpdatedAt, p.now(), p.callTimeout, config.DefaultQuiescenceGrace, retention); !ok {
 			probeEv.Summary = fmt.Sprintf("Authoritative %s probe confirmed write absent, but automatic retry refused (%s): %s", probeRes.Driver, qReason, probeRes.Reason)
 			_, _ = p.store.AppendEvent(ctx, p.identity, probeEv)
 			return toolErrorResponse(reqID, map[string]any{
@@ -1319,7 +1332,7 @@ func (p *Proxy) handleUncertainProxyRunWithDriver(
 			ActionName:     existing.ActionName,
 			IdempotencyKey: existing.IdempotencyKey,
 			EventType:      proof.EventProbeInconclusive,
-			TimestampUTC:   nowUTC(),
+			TimestampUTC:   p.nowUTC(),
 			Actor:          autoActor,
 			Summary:        fmt.Sprintf("Authoritative %s probe inconclusive: %s", probeRes.Driver, probeRes.Reason),
 			Details: map[string]any{
@@ -1376,7 +1389,7 @@ func (p *Proxy) controlledProxyRetry(
 	}
 
 	pid := os.Getpid()
-	now := nowUTC()
+	now := p.nowUTC()
 	authEv.TimestampUTC = now
 	leaseExp := time.Now().UTC().Add(p.callTimeout + 30*time.Second).Format(time.RFC3339Nano)
 	p.markActive(existing.ID)
@@ -1408,9 +1421,20 @@ func (p *Proxy) controlledProxyRetry(
 	return p.forwardClaimedCall(ctx, reqID, existing, params, rawLine, roundTrip, fenceTok)
 }
 
-func (p *Proxy) completeDispatched(ctx context.Context, run store.RunRecord) error {
+// refuseRun ends a run that was refused before anything was sent.
+func (p *Proxy) refuseRun(ctx context.Context, run store.RunRecord, from, why string) error {
+	now := p.nowUTC()
+	_, err := p.store.TransitionWithEvent(ctx, p.identity, run.ID, from, engine.StateFailed, why, now, proof.Event{
+		RunID: run.ID, ActionName: run.ActionName, IdempotencyKey: run.IdempotencyKey, EventType: proof.EventFailed,
+		TimestampUTC: now, Actor: "mcp-proxy", Summary: "Refused before dispatch: " + why,
+	})
+	return err
+}
+
+// completeDispatched stores the outcome of a claimed run and its evidence.
+func (p *Proxy) completeDispatched(ctx context.Context, run store.RunRecord, evs ...proof.Event) error {
 	if run.DispatchOwner != "" && run.DispatchGeneration > 0 {
-		return p.store.CompleteDispatchedRun(ctx, run.DispatchOwner, run.DispatchGeneration, run)
+		return p.store.CompleteWithEvents(ctx, p.identity, run.DispatchOwner, run.DispatchGeneration, run, evs...)
 	}
 	// Round 5 B1-C4: an outcome write is ALWAYS fenced by (owner, generation).
 	// A run without a dispatch lease never had the right to dispatch, so there
@@ -1435,7 +1459,7 @@ func (p *Proxy) forwardClaimedCall(
 		ActionName:     run.ActionName,
 		IdempotencyKey: run.IdempotencyKey,
 		EventType:      proof.EventDispatched,
-		TimestampUTC:   nowUTC(),
+		TimestampUTC:   p.nowUTC(),
 		Actor:          "mcp-proxy",
 		Summary:        fmt.Sprintf("Forwarded MCP tools/call %s to downstream server", params.Name),
 		Details: map[string]any{
@@ -1540,25 +1564,22 @@ func (p *Proxy) forwardClaimedCall(
 	// Clean success reported by downstream MCP server.
 	run.State = engine.StateReported
 	run.TargetOutput = string(downResp.Result)
-	run.UpdatedAt = nowUTC()
-	if err := p.completeDispatched(finCtx, run); err != nil {
-		return toolErrorResponse(reqID, map[string]any{"error": fmt.Sprintf("persist reported_success: %v", err)})
-	}
-	p.epochs.Settle(finCtx, run)
-	if _, err := p.store.AppendEvent(finCtx, p.identity, proof.Event{
+	run.UpdatedAt = p.nowUTC()
+	if err := p.completeDispatched(finCtx, run, proof.Event{
 		RunID:          run.ID,
 		ActionName:     run.ActionName,
 		IdempotencyKey: run.IdempotencyKey,
 		EventType:      proof.EventTargetReported,
-		TimestampUTC:   nowUTC(),
+		TimestampUTC:   p.nowUTC(),
 		Actor:          "downstream-mcp",
 		Summary:        fmt.Sprintf("Downstream MCP tool %s reported success", params.Name),
 		Details: map[string]any{
 			"tool": params.Name,
 		},
 	}); err != nil {
-		return toolErrorResponse(reqID, map[string]any{"error": fmt.Sprintf("persist target_reported event: %v", err)})
+		return toolErrorResponse(reqID, map[string]any{"error": fmt.Sprintf("persist reported_success: %v", err)})
 	}
+	p.epochs.Settle(finCtx, run)
 	if fErr := p.guards.CommitFence(fenceTok); fErr != nil {
 		return toolErrorResponse(reqID, map[string]any{"error": fmt.Sprintf("commit fencing token: %v", fErr)})
 	}
@@ -1566,16 +1587,12 @@ func (p *Proxy) forwardClaimedCall(
 }
 
 func (p *Proxy) transitionFailed(ctx context.Context, run *store.RunRecord, output, reason string) error {
-	now := nowUTC()
+	now := p.nowUTC()
 	run.State = engine.StateFailed
 	run.TargetOutput = output
 	run.ErrorSummary = reason
 	run.UpdatedAt = now
-	if err := p.completeDispatched(ctx, *run); err != nil {
-		return err
-	}
-	p.epochs.Settle(ctx, *run)
-	_, err := p.store.AppendEvent(ctx, p.identity, proof.Event{
+	if err := p.completeDispatched(ctx, *run, proof.Event{
 		RunID:          run.ID,
 		ActionName:     run.ActionName,
 		IdempotencyKey: run.IdempotencyKey,
@@ -1583,8 +1600,11 @@ func (p *Proxy) transitionFailed(ctx context.Context, run *store.RunRecord, outp
 		TimestampUTC:   now,
 		Actor:          "downstream-mcp",
 		Summary:        reason,
-	})
-	return err
+	}); err != nil {
+		return err
+	}
+	p.epochs.Settle(ctx, *run)
+	return nil
 }
 
 // transitionUncertain records what the downstream reported, then marks the run
@@ -1595,38 +1615,30 @@ func (p *Proxy) transitionUncertain(ctx context.Context, run *store.RunRecord, r
 		ActionName:     run.ActionName,
 		IdempotencyKey: run.IdempotencyKey,
 		EventType:      proof.EventTargetReported,
-		TimestampUTC:   nowUTC(),
+		TimestampUTC:   p.nowUTC(),
 		Actor:          "downstream-mcp",
 		Summary:        reason,
 	})
 }
 
-// markUncertain persists the run as UNCERTAIN, then appends before and the
-// uncertain event.
+// markUncertain persists the run as UNCERTAIN, with before and the uncertain
+// event.
 func (p *Proxy) markUncertain(ctx context.Context, run *store.RunRecord, reason string, before ...proof.Event) error {
 	run.State = engine.StateUncertain
 	run.ErrorSummary = reason
-	run.UpdatedAt = nowUTC()
-	if err := p.completeDispatched(ctx, *run); err != nil {
-		return err
-	}
-	for _, ev := range before {
-		if _, err := p.store.AppendEvent(ctx, p.identity, ev); err != nil {
-			return err
-		}
-	}
-	if _, err := p.store.AppendEvent(ctx, p.identity, proof.Event{
+	run.UpdatedAt = p.nowUTC()
+	if err := p.completeDispatched(ctx, *run, append(before, proof.Event{
 		RunID:          run.ID,
 		ActionName:     run.ActionName,
 		IdempotencyKey: run.IdempotencyKey,
 		EventType:      proof.EventUncertain,
-		TimestampUTC:   nowUTC(),
+		TimestampUTC:   p.nowUTC(),
 		Actor:          "mcp-proxy",
 		Summary:        "External effect is uncertain; blind replay is blocked until reconciled",
 		Details: map[string]any{
 			"reason": reason,
 		},
-	}); err != nil {
+	})...); err != nil {
 		return err
 	}
 	if p.notifier != nil {
@@ -1653,25 +1665,24 @@ func (p *Proxy) recoverIfStaleDispatched(ctx context.Context, run *store.RunReco
 		return nil
 	}
 	reason := fmt.Sprintf("Dispatching proxy process (pid=%d) terminated before recording outcome; external effect is unknown", run.DispatchPID)
-	now := nowUTC()
-	claimed, err := p.store.ClaimTransition(ctx, run.ID, engine.StateDispatched, engine.StateUncertain, 0, reason, now)
+	now := p.nowUTC()
+	claimed, err := p.store.TransitionWithEvent(ctx, p.identity, run.ID, engine.StateDispatched, engine.StateUncertain, reason, now, proof.Event{
+		RunID:          run.ID,
+		ActionName:     run.ActionName,
+		IdempotencyKey: run.IdempotencyKey,
+		EventType:      proof.EventUncertain,
+		TimestampUTC:   now,
+		Actor:          "mcp-proxy",
+		Summary:        reason + "; blind replay is blocked until reconciled",
+		Details: map[string]any{
+			"stale_dispatch_pid": run.DispatchPID,
+			"recovery_reason":    "proxy_crashed_while_dispatched",
+		},
+	})
 	if err != nil {
 		return err
 	}
 	if claimed {
-		_, _ = p.store.AppendEvent(ctx, p.identity, proof.Event{
-			RunID:          run.ID,
-			ActionName:     run.ActionName,
-			IdempotencyKey: run.IdempotencyKey,
-			EventType:      proof.EventUncertain,
-			TimestampUTC:   now,
-			Actor:          "mcp-proxy",
-			Summary:        reason + "; blind replay is blocked until reconciled",
-			Details: map[string]any{
-				"stale_dispatch_pid": run.DispatchPID,
-				"recovery_reason":    "proxy_crashed_while_dispatched",
-			},
-		})
 		run.State = engine.StateUncertain
 		run.DispatchPID = 0
 		run.ErrorSummary = reason
@@ -1708,9 +1719,7 @@ func newRunID() string {
 	return "run_" + hex.EncodeToString(b)
 }
 
-func nowUTC() string {
-	return time.Now().UTC().Format("2006-01-02T15:04:05.000000Z")
-}
+func (p *Proxy) nowUTC() string { return p.now().Format("2006-01-02T15:04:05.000000Z") }
 
 // refunded returns to the lease the call that it was charged for a dispatch that
 // the circuit breaker refused, and adds a failure to do so to the refusal.
@@ -1735,5 +1744,5 @@ func (p *Proxy) evaluate(ctx context.Context, run store.RunRecord, scope, tool s
 	if err != nil {
 		return res, err
 	}
-	return guard.DecideRisk(ctx, p.cfg, p.store, p.identity, run, time.Now(), guard.RiskRequest{Transport: "mcp", Target: p.scope, Operation: tool, Arguments: args}, res)
+	return guard.DecideRisk(ctx, p.cfg, p.store, p.identity, run, p.now(), guard.RiskRequest{Transport: "mcp", Target: p.scope, Operation: tool, Arguments: args}, res)
 }

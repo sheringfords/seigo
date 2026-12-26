@@ -26,6 +26,8 @@ var (
 
 // RunRecord represents a persisted durable Run in SQLite.
 type RunRecord struct {
+	// Malformed is set by ListOpenRuns when some column could not be read.
+	Malformed error `json:"-"`
 	ID                        string
 	TenantID                  string
 	PrincipalID               string
@@ -504,6 +506,13 @@ ON CONFLICT(namespace, key) DO UPDATE SET value_json = excluded.value_json, upda
 // (`WHERE id = ? AND state = ?`) so a creator can never overwrite a run
 // that has already moved out of fromState (e.g. PENDING).
 func (s *Store) TransitionRunState(ctx context.Context, runID, fromState, toState, errorSummary, updatedAt string) (bool, error) {
+	return s.TransitionWithEvent(ctx, nil, runID, fromState, toState, errorSummary, updatedAt)
+}
+
+func (s *Store) TransitionWithEvent(ctx context.Context, id *proof.Identity, runID, fromState, toState, errorSummary, updatedAt string, evs ...proof.Event) (bool, error) {
+	if err := checkTransitionEvents(runID, evs); err != nil {
+		return false, err
+	}
 	if err := ValidateRunTransition(fromState, toState); err != nil {
 		return false, err
 	}
@@ -511,7 +520,7 @@ func (s *Store) TransitionRunState(ctx context.Context, runID, fromState, toStat
 	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
 		res, err := conn.ExecContext(ctx, `
 UPDATE runs
-SET state = ?, error_summary = ?, updated_at = ?
+SET state = ?, dispatch_pid = 0, error_summary = ?, updated_at = ?
 WHERE id = ? AND state = ?`,
 			toState, errorSummary, updatedAt, runID, fromState,
 		)
@@ -522,16 +531,31 @@ WHERE id = ? AND state = ?`,
 		if err != nil {
 			return err
 		}
-		ok = n == 1
+		if n != 1 {
+			return nil
+		}
+		for _, ev := range evs {
+			if _, err := appendEvent(ctx, conn, id, ev); err != nil {
+				return err
+			}
+		}
+		ok = true
 		return nil
 	})
-	return ok, err
+	return ok && err == nil, err
 }
 
 // CompleteDispatchedRun conditionally updates a DISPATCHED run ONLY if it is still
 // owned by (ownerID, generation) in state DISPATCHED. Returns ErrLeaseLost if the
 // lease expired and another worker/recovery already transitioned the run (e.g. to UNCERTAIN).
 func (s *Store) CompleteDispatchedRun(ctx context.Context, ownerID string, generation int64, r RunRecord) error {
+	return s.CompleteWithEvents(ctx, nil, ownerID, generation, r)
+}
+
+func (s *Store) CompleteWithEvents(ctx context.Context, id *proof.Identity, ownerID string, generation int64, r RunRecord, evs ...proof.Event) error {
+	if err := checkTransitionEvents(r.ID, evs); err != nil {
+		return err
+	}
 	if err := ValidateRunTransition(StateDispatched, r.State); err != nil {
 		return err
 	}
@@ -570,8 +594,23 @@ WHERE id = ? AND state = 'DISPATCHED' AND dispatch_owner = ? AND dispatch_genera
 		if n == 0 {
 			return ErrLeaseLost
 		}
+		for _, ev := range evs {
+			if _, err := appendEvent(ctx, conn, id, ev); err != nil {
+				return err
+			}
+		}
 		return nil
 	})
+}
+
+// checkTransitionEvents keeps the evidence of one run out of another's log.
+func checkTransitionEvents(runID string, evs []proof.Event) error {
+	for _, ev := range evs {
+		if ev.RunID != runID || ev.EventType == "" {
+			return fmt.Errorf("event %q of run %q does not belong to the change of run %q", ev.EventType, ev.RunID, runID)
+		}
+	}
+	return nil
 }
 
 // UpdateRun updates mutable fields of an existing Run row. It fails closed with
@@ -1057,6 +1096,15 @@ type rowScanner interface {
 }
 
 func scanRun(row rowScanner) (*RunRecord, error) {
+	r, err := scanRunRow(row)
+	if err != nil {
+		return nil, err
+	}
+	return r, nil
+}
+
+// scanRunRow returns what it could read of a malformed row with the error.
+func scanRunRow(row rowScanner) (*RunRecord, error) {
 	var r RunRecord
 	var inputJSON string
 	var exitCode sql.NullInt64
@@ -1071,7 +1119,7 @@ func scanRun(row rowScanner) (*RunRecord, error) {
 		return nil, ErrNotFound
 	}
 	if err != nil {
-		return nil, err
+		return &r, fmt.Errorf("%w: %w", ErrMalformedRun, err)
 	}
 	if exitCode.Valid {
 		v := int(exitCode.Int64)
@@ -1079,7 +1127,7 @@ func scanRun(row rowScanner) (*RunRecord, error) {
 	}
 	inputs, err := decodeRunInputs(inputJSON)
 	if err != nil {
-		return nil, err
+		return &r, err
 	}
 	r.Inputs = inputs
 	return &r, nil

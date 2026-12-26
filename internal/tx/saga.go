@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -75,17 +76,37 @@ var (
 	ErrUnresolvedCompensation = fmt.Errorf("%w: an earlier attempt may have been applied and the executor is not declared idempotent", ErrCompensationUncertain)
 )
 
+// ErrCompensationRejected is how a CompensateFunc says that the inverse was
+// certainly not applied, so that it may be tried again. Every other error
+// leaves the step COMPENSATION_UNCERTAIN.
+var ErrCompensationRejected = errors.New("compensation was not applied")
+
+// notApplied reports whether a CompensateFunc's error is a definite refusal.
+// An error that says nothing, like "502 bad gateway", is not: the request may
+// have arrived.
+func notApplied(err error) bool {
+	return errors.Is(err, ErrCompensationRejected) && !errors.Is(err, ErrCompensationUncertain) &&
+		!errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled)
+}
+
 // Effect classes a step may declare (mirrors config.EffectClass, RFC-002).
 const (
+	effectReadOnly      = "read_only"
 	effectPivot         = "pivot"
 	effectCompensatable = "compensatable"
 )
 
 // Step represents one action node in a multi-step saga DAG.
 type Step struct {
-	ID               string            `json:"id"`
-	RunID            string            `json:"run_id,omitempty"`
-	Action           string            `json:"action"`
+	ID string `json:"id"`
+	// RunID is the run that committed the step, or, while the step is PENDING,
+	// the run attached to it (AttachRun).
+	RunID string `json:"run_id,omitempty"`
+	// OperationKey is the key that the step's run has or will have. With it,
+	// compensation sees that run before anybody reports it.
+	OperationKey string `json:"operation_key,omitempty"`
+	Action       string `json:"action"`
+	// DependsOn also holds the edges that AddStep derives from the pivot.
 	DependsOn        []string          `json:"depends_on,omitempty"`
 	CompensateAction string            `json:"compensate_action,omitempty"`
 	CompensateInputs map[string]string `json:"compensate_inputs,omitempty"`
@@ -105,6 +126,8 @@ type Step struct {
 	// Repaired marks a step resolved by minimal-region repair (compensated,
 	// never run, or retained by policy); CommitTx accepts it.
 	Repaired bool `json:"repaired,omitempty"`
+	// Resolving is an operator's resolution that is not finished (ResolveStep).
+	Resolving *Resolution `json:"resolving,omitempty"`
 }
 
 // Saga is a durable multi-step transaction group with an Ed25519 hash-chained event log.
@@ -130,6 +153,9 @@ type CompensationReport struct {
 	CompensatedOrder   []string `json:"compensated_order"`
 	FinalState         string   `json:"final_state"`
 	OrphanedDependents int      `json:"orphaned_dependents"`
+	// Unlinked lists steps that never committed and have no known run. Whether
+	// their actions had an effect was not checked.
+	Unlinked []string `json:"unlinked_steps,omitempty"`
 }
 
 // CompensateFunc executes the inverse action for a committed step during DCC.
@@ -383,7 +409,7 @@ func (c *Coordinator) AddStep(txID string, step Step) error {
 	step = Step{
 		ID: step.ID, Action: step.Action, DependsOn: step.DependsOn,
 		CompensateAction: step.CompensateAction, CompensateInputs: step.CompensateInputs,
-		Effect: step.Effect, Policy: step.Policy,
+		Effect: step.Effect, Policy: step.Policy, OperationKey: strings.TrimSpace(step.OperationKey),
 	}
 	callerEffect := strings.ToLower(strings.TrimSpace(step.Effect))
 	if resolver != nil {
@@ -431,6 +457,16 @@ func (c *Coordinator) AddStep(txID string, step Step) error {
 				return fmt.Errorf("%w: dependency %q not registered before %q", ErrStepNotFound, dep, step.ID)
 			}
 		}
+		if step.OperationKey != "" {
+			for id, other := range s.Steps {
+				if other.OperationKey == step.OperationKey {
+					return fmt.Errorf("%w: step %q has operation key %q too", ErrRunAlreadyBound, id, step.OperationKey)
+				}
+			}
+		}
+		if err := orderAroundPivot(s, &step); err != nil {
+			return err
+		}
 		step.State = StepPending
 		cp := step
 		s.Steps[step.ID] = &cp
@@ -444,6 +480,34 @@ func (c *Coordinator) AddStep(txID string, step Step) error {
 		return nil
 	})
 	return err
+}
+
+// orderAroundPivot turns the order of registration into edges, so that the
+// steps also run in it: every step with an effect comes before the pivot or
+// after it. Before it, each must have an inverse; otherwise a pivot that fails
+// leaves a saga that can go neither back nor forward.
+func orderAroundPivot(s *Saga, step *Step) error {
+	if step.Effect == effectReadOnly {
+		return nil
+	}
+	deps := slices.Clone(step.DependsOn)
+	for _, id := range s.StepOrder {
+		prev := s.Steps[id]
+		switch {
+		case prev == nil || prev.Effect == effectReadOnly:
+			continue
+		case prev.Effect == effectPivot:
+		case step.Effect != effectPivot:
+			continue
+		case strings.TrimSpace(prev.CompensateAction) == "":
+			return fmt.Errorf("%w: step %q comes before pivot step %q and has no compensate_action; add one, register it after the pivot, or declare it read_only", ErrPivotOrdering, id, step.ID)
+		}
+		if !slices.Contains(deps, id) {
+			deps = append(deps, id)
+		}
+	}
+	step.DependsOn = deps
+	return nil
 }
 
 // CommitStep marks a PENDING step COMMITTED after verifying all depends_on steps
@@ -520,6 +584,9 @@ func (c *Coordinator) CommitStep(txID, stepID, runID string) error {
 		if err := check(s); err != nil {
 			return err
 		}
+		if err := s.Steps[stepID].admits(runID, validatedRun); err != nil {
+			return err
+		}
 		if c.be == nil && runID != "" {
 			for _, other := range c.sagas { // under c.mu
 				for _, st := range other.Steps {
@@ -590,8 +657,12 @@ func (c *Coordinator) FailStepAndCompensate(ctx context.Context, txID, failedSte
 	}
 
 	compOwner := fmt.Sprintf("comp-%d-%d", os.Getpid(), time.Now().UTC().UnixNano())
-	var order []string
-	_, err := c.mutateSaga(txID, false, func(s *Saga) error {
+	facts, err := c.runFacts(ctx, txID)
+	if err != nil {
+		return nil, err
+	}
+	var order, unlinked []string
+	_, err = c.mutateSaga(txID, false, func(s *Saga) error {
 		switch s.State {
 		case StateOpen, StateCompensationUncertain, StateAborted:
 			// Allowed to start or resume compensation.
@@ -608,10 +679,17 @@ func (c *Coordinator) FailStepAndCompensate(ctx context.Context, txID, failedSte
 			return fmt.Errorf("%w: held by %s", ErrRepairInProgress, s.Repair.Owner)
 		}
 		for _, id := range s.StepOrder {
-			if st := s.Steps[id]; st != nil && st.Effect == effectPivot && st.State == StepCommitted {
-				return fmt.Errorf("%w: pivot step %q committed in saga %s", ErrPivotCommitted, id, txID)
+			if err := blocked(s, id, facts); err != nil {
+				return err
 			}
 		}
+		if err := s.beingResolved(s.StepOrder); err != nil {
+			return err
+		}
+		if err := facts.pivotKnown(s, failedStepID); err != nil {
+			return err
+		}
+		unlinked = facts.unlinked(s, s.StepOrder)
 		var oErr error
 		order, oErr = reverseTopoCommitted(s)
 		if oErr != nil {
@@ -640,7 +718,7 @@ func (c *Coordinator) FailStepAndCompensate(ctx context.Context, txID, failedSte
 		s.UpdatedAt = nowUTC()
 		return c.appendSigned(s, "saga_compensation_started", "seigo-tx",
 			fmt.Sprintf("Starting Dependency-Closed Compensation for %s (failed=%s: %s)", txID, failedStepID, reason),
-			map[string]any{"failed_step_id": failedStepID, "reason": reason},
+			map[string]any{"failed_step_id": failedStepID, "reason": reason, "unlinked_steps": unlinked},
 		)
 	})
 	if err != nil {
@@ -650,6 +728,7 @@ func (c *Coordinator) FailStepAndCompensate(ctx context.Context, txID, failedSte
 	report := &CompensationReport{
 		TxID:         txID,
 		FailedStepID: failedStepID,
+		Unlinked:     unlinked,
 	}
 
 	allOK := true
@@ -667,6 +746,9 @@ func (c *Coordinator) FailStepAndCompensate(ctx context.Context, txID, failedSte
 				return fmt.Errorf("%w: ownership lost on %s", ErrCompensationInProgress, txID)
 			}
 			st := s.Steps[stepID]
+			if st.Resolving != nil {
+				return st.Resolving.pending(st.ID)
+			}
 			held = !cfg.idempotent && unresolved(st)
 			if held {
 				return c.holdUnresolved(s, st)
@@ -710,7 +792,7 @@ func (c *Coordinator) FailStepAndCompensate(ctx context.Context, txID, failedSte
 		// 3. Durably persist post-execution outcome.
 		if compErr != nil {
 			allOK = false
-			isUncertain := errors.Is(compErr, ErrCompensationUncertain) || errors.Is(compErr, context.DeadlineExceeded) || errors.Is(compErr, context.Canceled)
+			isUncertain := !notApplied(compErr)
 			if isUncertain {
 				uncertain = true
 			}

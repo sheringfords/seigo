@@ -414,6 +414,14 @@ func (a Action) TimeoutDuration() (time.Duration, error) {
 	return d, nil
 }
 
+// TimeoutDuration is the time limit of one call to the target.
+func (t TargetConfig) TimeoutDuration() time.Duration {
+	if d, err := time.ParseDuration(strings.TrimSpace(t.Timeout)); err == nil && d > 0 {
+		return min(d, MaxTargetTimeout)
+	}
+	return 30 * time.Second
+}
+
 // VerifyTimeoutDuration parses the action's verify_cmd timeout, defaulting to 30s.
 func (a Action) VerifyTimeoutDuration() (time.Duration, error) {
 	if strings.TrimSpace(a.VerifyTimeout) == "" {

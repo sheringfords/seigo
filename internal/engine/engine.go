@@ -9,7 +9,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -54,8 +54,11 @@ var (
 	ErrIdempotencyConflict = errors.New("idempotency key already used for a different action or input")
 	ErrBlindReplayBlocked  = errors.New("blind replay blocked: run is in UNCERTAIN state and requires explicit human reconciliation")
 	ErrNotReconcilable     = errors.New("run is not in UNCERTAIN state and cannot be reconciled")
-	ErrNoReconcileDriver   = errors.New("no authoritative reconciliation driver configured for this action")
-	ErrProbeInconclusive   = errors.New("authoritative probe was inconclusive; run remains UNCERTAIN and requires human reconciliation")
+	// ErrNotQuiescent: the request of the run may still arrive at the target,
+	// so nobody can say yet that it had no effect.
+	ErrNotQuiescent      = errors.New("the effect may still be in flight")
+	ErrNoReconcileDriver = errors.New("no authoritative reconciliation driver configured for this action")
+	ErrProbeInconclusive = errors.New("authoritative probe was inconclusive; run remains UNCERTAIN and requires human reconciliation")
 )
 
 const (
@@ -230,27 +233,24 @@ func (e *Engine) recoverIfStaleDispatched(ctx context.Context, run *store.RunRec
 	}
 
 	reason := fmt.Sprintf("Dispatching seigo process (pid=%d) terminated before recording outcome; external effect is unknown", run.DispatchPID)
-	now := nowUTC()
-	claimed, err := e.Store.ClaimTransition(ctx, run.ID, StateDispatched, StateUncertain, 0, reason, now)
+	now := e.nowUTC()
+	claimed, err := e.Store.TransitionWithEvent(ctx, e.Identity, run.ID, StateDispatched, StateUncertain, reason, now, proof.Event{
+		RunID:          run.ID,
+		ActionName:     run.ActionName,
+		IdempotencyKey: run.IdempotencyKey,
+		EventType:      proof.EventUncertain,
+		TimestampUTC:   now,
+		Actor:          "seigo",
+		Summary:        reason + "; blind replay is blocked until human reconciliation",
+		Details: map[string]any{
+			"stale_dispatch_pid": run.DispatchPID,
+			"recovery_reason":    "process_crashed_while_dispatched",
+		},
+	})
 	if err != nil {
 		return fmt.Errorf("recover stale dispatched run: %w", err)
 	}
 	if claimed {
-		if _, err := e.Store.AppendEvent(ctx, e.Identity, proof.Event{
-			RunID:          run.ID,
-			ActionName:     run.ActionName,
-			IdempotencyKey: run.IdempotencyKey,
-			EventType:      proof.EventUncertain,
-			TimestampUTC:   now,
-			Actor:          "seigo",
-			Summary:        reason + "; blind replay is blocked until human reconciliation",
-			Details: map[string]any{
-				"stale_dispatch_pid": run.DispatchPID,
-				"recovery_reason":    "process_crashed_while_dispatched",
-			},
-		}); err != nil {
-			return fmt.Errorf("record stale-dispatch uncertain event: %w", err)
-		}
 		run.State = StateUncertain
 		run.DispatchPID = 0
 		run.ErrorSummary = reason
@@ -330,7 +330,7 @@ func (e *Engine) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 	}
 
 	// Atomically create a new PENDING Run or fetch the existing Run for this key.
-	now := nowUTC()
+	now := e.nowUTC()
 	storedInputs := make(map[string]string, len(inputs)+8)
 	for k, v := range inputs {
 		storedInputs[k] = v
@@ -360,7 +360,7 @@ func (e *Engine) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 	params := policy.ParamsFromStrings(inputs)
 	if e.Config != nil && e.Config.CircuitBreaker != nil {
 		if _, err := policy.Evaluate(ctx, e.Store, actionName, e.Config.CircuitBreaker, params, false); err != nil {
-			if _, uErr := e.Store.TransitionRunState(ctx, run.ID, StatePending, StateFailed, err.Error(), nowUTC()); uErr != nil {
+			if uErr := e.refuseRun(ctx, run, err); uErr != nil {
 				return nil, fmt.Errorf("%w (persist failed state: %v)", err, uErr)
 			}
 			return nil, err
@@ -368,7 +368,7 @@ func (e *Engine) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 	}
 	polRes, err := e.evaluate(ctx, run, actionName, act, params)
 	if err != nil {
-		if _, uErr := e.Store.TransitionRunState(ctx, run.ID, StatePending, StateFailed, err.Error(), nowUTC()); uErr != nil {
+		if uErr := e.refuseRun(ctx, run, err); uErr != nil {
 			return nil, fmt.Errorf("%w (persist failed state: %v)", err, uErr)
 		}
 		return nil, err
@@ -385,7 +385,7 @@ func (e *Engine) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 		ActionName:     run.ActionName,
 		IdempotencyKey: run.IdempotencyKey,
 		EventType:      proof.EventAuthorized,
-		TimestampUTC:   nowUTC(),
+		TimestampUTC:   e.nowUTC(),
 		Actor:          actor,
 		Summary:        fmt.Sprintf("Authorized action %s (key=%s)", run.ActionName, run.IdempotencyKey),
 		Details: map[string]any{
@@ -400,8 +400,16 @@ func (e *Engine) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 
 	// Approval gate (CAS PENDING -> AWAITING_APPROVAL so concurrent callers can never race).
 	if effectiveRequireApproval && !req.Approve {
-		nowApp := nowUTC()
-		ok, err := e.Store.TransitionRunState(ctx, run.ID, StatePending, StateAwaitingApproval, "", nowApp)
+		nowApp := e.nowUTC()
+		ok, err := e.Store.TransitionWithEvent(ctx, e.Identity, run.ID, StatePending, StateAwaitingApproval, "", nowApp, proof.Event{
+			RunID:          run.ID,
+			ActionName:     run.ActionName,
+			IdempotencyKey: run.IdempotencyKey,
+			EventType:      proof.EventApprovalRequested,
+			TimestampUTC:   nowApp,
+			Actor:          actor,
+			Summary:        fmt.Sprintf("Action %s requires explicit approval before dispatch", run.ActionName),
+		})
 		if err != nil {
 			return nil, fmt.Errorf("update awaiting approval: %w", err)
 		}
@@ -414,17 +422,6 @@ func (e *Engine) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 		}
 		run.State = StateAwaitingApproval
 		run.UpdatedAt = nowApp
-		if _, err := e.Store.AppendEvent(ctx, e.Identity, proof.Event{
-			RunID:          run.ID,
-			ActionName:     run.ActionName,
-			IdempotencyKey: run.IdempotencyKey,
-			EventType:      proof.EventApprovalRequested,
-			TimestampUTC:   nowUTC(),
-			Actor:          actor,
-			Summary:        fmt.Sprintf("Action %s requires explicit approval before dispatch", run.ActionName),
-		}); err != nil {
-			return nil, fmt.Errorf("record approval_requested event: %w", err)
-		}
 		return &RunResult{
 			Run:              run,
 			AwaitingApproval: true,
@@ -441,7 +438,7 @@ func (e *Engine) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 			ActionName:     run.ActionName,
 			IdempotencyKey: run.IdempotencyKey,
 			EventType:      proof.EventApproved,
-			TimestampUTC:   nowUTC(),
+			TimestampUTC:   e.nowUTC(),
 			Actor:          actor,
 			Summary:        fmt.Sprintf("Run approved inline by %s (%s)", actor, polRes.Reason),
 			Details:        map[string]any{"matched_rule": polRes.MatchedRule},
@@ -471,19 +468,19 @@ func (e *Engine) handleExistingRun(
 		return nil, err
 	}
 	// Round 5 B1-M1: a PENDING run whose creator crashed must not brick its key.
-	if _, err := store.RecoverStalePending(ctx, e.Store, &existing, e.pendingStaleAfter(), time.Now().UTC()); err != nil {
+	if _, err := store.RecoverStalePending(ctx, e.Store, &existing, e.pendingStaleAfter(), e.now()); err != nil {
 		return nil, err
 	}
 
 	if existing.State == StateUncertain {
-		if config.ProbeFreeRetryAllowed(act.EffectClass(), act.EffectRules(), act.DedupeRetentionDuration(), existing.CreatedAt, time.Now().UTC()) {
+		if config.ProbeFreeRetryAllowed(act.EffectClass(), act.EffectRules(), act.DedupeRetentionDuration(), existing.CreatedAt, e.now()) {
 			class := act.EffectClass()
 			ev := proof.Event{
 				RunID:          existing.ID,
 				ActionName:     existing.ActionName,
 				IdempotencyKey: existing.IdempotencyKey,
 				EventType:      proof.EventEffectRetryAuthorized,
-				TimestampUTC:   nowUTC(),
+				TimestampUTC:   e.nowUTC(),
 				Actor:          "seigo",
 				Summary:        fmt.Sprintf("Effect class %s permits a bounded same-key re-dispatch of an UNCERTAIN run without a probe (RFC-002)", class),
 				Details:        map[string]any{"effect": string(class), "idempotency_key": existing.IdempotencyKey},
@@ -525,7 +522,7 @@ func (e *Engine) handleExistingRun(
 		}
 		needApproval := polRes.Decision == policy.DecisionRequireApproval || act.EffectRules().ForceApproval
 		if needApproval && !approve {
-			_, _ = e.Store.TransitionRunState(ctx, existing.ID, StateRetryableConflict, StateAwaitingApproval, "", nowUTC())
+			_, _ = e.Store.TransitionRunState(ctx, existing.ID, StateRetryableConflict, StateAwaitingApproval, "", e.nowUTC())
 			existing.State = StateAwaitingApproval
 			return &RunResult{Run: existing, Deduplicated: true, AwaitingApproval: true}, nil
 		}
@@ -558,12 +555,14 @@ func (e *Engine) driverForAction(actionName string, act config.Action) (reconcil
 	return reconcile.FromConfig(act.Reconcile)
 }
 
-func (e *Engine) nowUTC() string {
+func (e *Engine) now() time.Time {
 	if e != nil && e.Now != nil {
-		return e.Now().UTC().Format("2006-01-02T15:04:05.000000Z")
+		return e.Now().UTC()
 	}
-	return nowUTC()
+	return time.Now().UTC()
 }
+
+func (e *Engine) nowUTC() string { return e.now().Format("2006-01-02T15:04:05.000000Z") }
 
 func (e *Engine) probeEventDetails(res reconcile.ProbeResult) map[string]any {
 	durMS := res.DurationMS
@@ -676,7 +675,7 @@ func (e *Engine) handleUncertainWithDriver(
 			ActionName:     existing.ActionName,
 			IdempotencyKey: existing.IdempotencyKey,
 			EventType:      proof.EventProbeConfirmedAbsent,
-			TimestampUTC:   nowUTC(),
+			TimestampUTC:   e.nowUTC(),
 			Actor:          autoActor,
 			Summary:        fmt.Sprintf("Authoritative %s probe confirmed write absent; permitting single controlled retry: %s", probeRes.Driver, probeRes.Reason),
 			Details:        e.probeEventDetails(probeRes),
@@ -697,7 +696,7 @@ func (e *Engine) handleUncertainWithDriver(
 		// RFC-001/SeigoKernel.tla quiescence gate: refuse absence-based retry while
 		// the original effect could still be queued in flight unless idempotent within retention.
 		actTimeout, _ := act.TimeoutDuration()
-		if ok, qReason := config.AbsentRetryQuiescenceCheck(act.EffectClass(), existing.CreatedAt, existing.UpdatedAt, time.Now().UTC(), actTimeout, config.DefaultQuiescenceGrace, act.DedupeRetentionDuration()); !ok {
+		if ok, qReason := config.AbsentRetryQuiescenceCheck(act.EffectClass(), existing.CreatedAt, existing.UpdatedAt, e.now(), actTimeout, config.DefaultQuiescenceGrace, act.DedupeRetentionDuration()); !ok {
 			probeEv.Summary = fmt.Sprintf("Authoritative %s probe confirmed write absent, but automatic retry refused (%s): %s", probeRes.Driver, qReason, probeRes.Reason)
 			if _, err := e.Store.AppendEvent(ctx, e.Identity, probeEv); err != nil {
 				return nil, fmt.Errorf("record probe_confirmed_absent event: %w", err)
@@ -774,7 +773,7 @@ func (e *Engine) controlledRetry(
 		return nil, gErr
 	}
 	pid := os.Getpid()
-	now := nowUTC()
+	now := e.nowUTC()
 	leaseExp := time.Now().UTC().Add(timeout + 30*time.Second).Format(time.RFC3339Nano)
 	authEv.TimestampUTC = now
 
@@ -835,7 +834,7 @@ func (e *Engine) claimAndDispatch(
 	actor string,
 ) (*RunResult, error) {
 	pid := os.Getpid()
-	now := nowUTC()
+	now := e.nowUTC()
 
 	// C2/D1: Re-enforce persisted Airlock, Epoch, Lease, and Fencing guards before dispatch
 	// (covers direct dispatch, approval dispatch, and absent-retry dispatch uniformly).
@@ -857,9 +856,9 @@ func (e *Engine) claimAndDispatch(
 	if gErr != nil {
 		if expectedFromState == StatePending {
 			if errors.Is(gErr, guard.ErrResourceConflict) {
-				_, _ = e.Store.TransitionRunState(ctx, run.ID, StatePending, StateRetryableConflict, gErr.Error(), nowUTC())
+				_, _ = e.Store.TransitionRunState(ctx, run.ID, StatePending, StateRetryableConflict, gErr.Error(), e.nowUTC())
 			} else {
-				_, _ = e.Store.TransitionRunState(ctx, run.ID, StatePending, StateFailed, gErr.Error(), nowUTC())
+				_ = e.refuseRun(ctx, run, gErr)
 			}
 		}
 		return nil, gErr
@@ -880,7 +879,7 @@ func (e *Engine) claimAndDispatch(
 			// Nothing was run and the runs in flight may settle, so the same
 			// key may try again.
 			if expectedFromState == StatePending {
-				if _, tErr := e.Store.TransitionRunState(context.WithoutCancel(ctx), run.ID, StatePending, StateRetryableConflict, err.Error(), nowUTC()); tErr != nil {
+				if _, tErr := e.Store.TransitionRunState(context.WithoutCancel(ctx), run.ID, StatePending, StateRetryableConflict, err.Error(), e.nowUTC()); tErr != nil {
 					return nil, fmt.Errorf("persist circuit refusal: %w", tErr)
 				}
 			}
@@ -924,7 +923,7 @@ func (e *Engine) claimAndDispatch(
 			ActionName:     run.ActionName,
 			IdempotencyKey: run.IdempotencyKey,
 			EventType:      proof.EventApproved,
-			TimestampUTC:   nowUTC(),
+			TimestampUTC:   e.nowUTC(),
 			Actor:          actor,
 			Summary:        fmt.Sprintf("Run approved by %s", actor),
 		}); err != nil {
@@ -936,9 +935,20 @@ func (e *Engine) claimAndDispatch(
 	return e.dispatchClaimed(ctx, run, act, renderedCmd, renderedVerify, actor, fenceTok)
 }
 
-func (e *Engine) completeDispatched(ctx context.Context, run store.RunRecord) error {
+// refuseRun ends a PENDING run that was refused before anything was sent.
+func (e *Engine) refuseRun(ctx context.Context, run store.RunRecord, why error) error {
+	now := e.nowUTC()
+	_, err := e.Store.TransitionWithEvent(ctx, e.Identity, run.ID, StatePending, StateFailed, why.Error(), now, proof.Event{
+		RunID: run.ID, ActionName: run.ActionName, IdempotencyKey: run.IdempotencyKey, EventType: proof.EventFailed,
+		TimestampUTC: now, Actor: "seigo", Summary: "Refused before dispatch: " + why.Error(),
+	})
+	return err
+}
+
+// completeDispatched stores the outcome of a claimed run and its evidence.
+func (e *Engine) completeDispatched(ctx context.Context, run store.RunRecord, evs ...proof.Event) error {
 	if run.DispatchOwner != "" && run.DispatchGeneration > 0 {
-		return e.Store.CompleteDispatchedRun(ctx, run.DispatchOwner, run.DispatchGeneration, run)
+		return e.Store.CompleteWithEvents(ctx, e.Identity, run.DispatchOwner, run.DispatchGeneration, run, evs...)
 	}
 	// Round 5 B1-C4: an outcome write is ALWAYS fenced by (owner, generation).
 	// A run without a dispatch lease never had the right to dispatch, so there
@@ -965,7 +975,7 @@ func (e *Engine) dispatchClaimed(
 		ActionName:     run.ActionName,
 		IdempotencyKey: run.IdempotencyKey,
 		EventType:      proof.EventDispatched,
-		TimestampUTC:   nowUTC(),
+		TimestampUTC:   e.nowUTC(),
 		Actor:          actor,
 		Summary:        fmt.Sprintf("Dispatched command with timeout %s", timeout),
 		Details: map[string]any{
@@ -1010,12 +1020,12 @@ func (e *Engine) dispatchClaimed(
 	} else if execRes.Signaled {
 		targetSummary = fmt.Sprintf("Command terminated by signal (%s)", execRes.ErrText)
 	}
-	if _, err := e.Store.AppendEvent(finCtx, e.Identity, proof.Event{
+	reported := proof.Event{
 		RunID:          run.ID,
 		ActionName:     run.ActionName,
 		IdempotencyKey: run.IdempotencyKey,
 		EventType:      proof.EventTargetReported,
-		TimestampUTC:   nowUTC(),
+		TimestampUTC:   e.nowUTC(),
 		Actor:          "target",
 		Summary:        targetSummary,
 		Details: map[string]any{
@@ -1025,24 +1035,19 @@ func (e *Engine) dispatchClaimed(
 			"duration_ms": execRes.DurationMS,
 			"output":      truncate(execRes.Output, 1024),
 		},
-	}); err != nil {
-		return nil, fmt.Errorf("record target_reported event: %w", err)
 	}
 
 	// A command may fail after committing a write. An exit code alone cannot rule that out.
 	if !execRes.successful() {
 		run.State = StateUncertain
 		run.ErrorSummary = targetSummary
-		run.UpdatedAt = nowUTC()
-		if err := e.completeDispatched(finCtx, run); err != nil {
-			return nil, fmt.Errorf("update uncertain state: %w", err)
-		}
-		if _, err := e.Store.AppendEvent(finCtx, e.Identity, proof.Event{
+		run.UpdatedAt = e.nowUTC()
+		if err := e.completeDispatched(finCtx, run, reported, proof.Event{
 			RunID:          run.ID,
 			ActionName:     run.ActionName,
 			IdempotencyKey: run.IdempotencyKey,
 			EventType:      proof.EventUncertain,
-			TimestampUTC:   nowUTC(),
+			TimestampUTC:   e.nowUTC(),
 			Actor:          "seigo",
 			Summary:        "External effect is uncertain; blind replay is blocked until human reconciliation",
 			Details: map[string]any{
@@ -1051,7 +1056,7 @@ func (e *Engine) dispatchClaimed(
 				"timed_out": execRes.TimedOut,
 			},
 		}); err != nil {
-			return nil, fmt.Errorf("record uncertain event: %w", err)
+			return nil, fmt.Errorf("update uncertain state: %w", err)
 		}
 		if e.Notifier != nil {
 			e.Notifier.Emit(alert.Payload{
@@ -1068,6 +1073,10 @@ func (e *Engine) dispatchClaimed(
 
 	// Target reported exit 0. Run independent verify_cmd if configured.
 	if strings.TrimSpace(act.VerifyCmd) != "" {
+		// The check takes time, so what the target said is on record before it.
+		if _, err := e.Store.AppendEvent(finCtx, e.Identity, reported); err != nil {
+			return nil, fmt.Errorf("record target_reported event: %w", err)
+		}
 		vTimeout, err := act.VerifyTimeoutDuration()
 		if err != nil {
 			return nil, err
@@ -1077,16 +1086,13 @@ func (e *Engine) dispatchClaimed(
 
 		if vRes.successful() {
 			run.State = StateVerified
-			run.UpdatedAt = nowUTC()
-			if err := e.completeDispatched(finCtx, run); err != nil {
-				return nil, fmt.Errorf("update verified state: %w", err)
-			}
-			if _, err := e.Store.AppendEvent(finCtx, e.Identity, proof.Event{
+			run.UpdatedAt = e.nowUTC()
+			if err := e.completeDispatched(finCtx, run, proof.Event{
 				RunID:          run.ID,
 				ActionName:     run.ActionName,
 				IdempotencyKey: run.IdempotencyKey,
 				EventType:      proof.EventIndependentlyVerified,
-				TimestampUTC:   nowUTC(),
+				TimestampUTC:   e.nowUTC(),
 				Actor:          "seigo",
 				Summary:        fmt.Sprintf("Independent verify_cmd succeeded in %dms", vRes.DurationMS),
 				Details: map[string]any{
@@ -1095,7 +1101,7 @@ func (e *Engine) dispatchClaimed(
 					"output":      truncate(vRes.Output, 1024),
 				},
 			}); err != nil {
-				return nil, fmt.Errorf("record independently_verified event: %w", err)
+				return nil, fmt.Errorf("update verified state: %w", err)
 			}
 			if err := e.guardKernel().CommitFence(fenceTok); err != nil {
 				return nil, fmt.Errorf("commit fencing token: %w", err)
@@ -1106,16 +1112,13 @@ func (e *Engine) dispatchClaimed(
 		vReason := fmt.Sprintf("target exited 0 but verify_cmd failed (exit=%d, timed_out=%v)", vRes.ExitCode, vRes.TimedOut)
 		run.State = StateUncertain
 		run.ErrorSummary = vReason
-		run.UpdatedAt = nowUTC()
-		if err := e.completeDispatched(finCtx, run); err != nil {
-			return nil, fmt.Errorf("update uncertain after verify failure: %w", err)
-		}
-		if _, err := e.Store.AppendEvent(finCtx, e.Identity, proof.Event{
+		run.UpdatedAt = e.nowUTC()
+		if err := e.completeDispatched(finCtx, run, proof.Event{
 			RunID:          run.ID,
 			ActionName:     run.ActionName,
 			IdempotencyKey: run.IdempotencyKey,
 			EventType:      proof.EventVerificationFailed,
-			TimestampUTC:   nowUTC(),
+			TimestampUTC:   e.nowUTC(),
 			Actor:          "seigo",
 			Summary:        vReason,
 			Details: map[string]any{
@@ -1123,32 +1126,96 @@ func (e *Engine) dispatchClaimed(
 				"timed_out": vRes.TimedOut,
 				"output":    truncate(vRes.Output, 1024),
 			},
-		}); err != nil {
-			return nil, fmt.Errorf("record verification_failed event: %w", err)
-		}
-		if _, err := e.Store.AppendEvent(finCtx, e.Identity, proof.Event{
+		}, proof.Event{
 			RunID:          run.ID,
 			ActionName:     run.ActionName,
 			IdempotencyKey: run.IdempotencyKey,
 			EventType:      proof.EventUncertain,
-			TimestampUTC:   nowUTC(),
+			TimestampUTC:   e.nowUTC(),
 			Actor:          "seigo",
 			Summary:        "Target reported success, but independent verification failed; human reconciliation required",
 		}); err != nil {
-			return nil, fmt.Errorf("record uncertain event: %w", err)
+			return nil, fmt.Errorf("update uncertain after verify failure: %w", err)
 		}
 		return &RunResult{Run: run}, nil
 	}
 
 	run.State = StateReported
-	run.UpdatedAt = nowUTC()
-	if err := e.completeDispatched(finCtx, run); err != nil {
+	run.UpdatedAt = e.nowUTC()
+	if err := e.completeDispatched(finCtx, run, reported); err != nil {
 		return nil, fmt.Errorf("update reported state: %w", err)
 	}
 	if err := e.guardKernel().CommitFence(fenceTok); err != nil {
 		return nil, fmt.Errorf("commit fencing token: %w", err)
 	}
 	return &RunResult{Run: run}, nil
+}
+
+// Quiescent reports whether the request of run can no longer arrive at its
+// target (HumanReconcile in spec/SeigoKernel.tla). Until then neither an
+// operator nor a probe can say that it had no effect, and the same effect must
+// not be sent under another key. The time counts from the last thing known
+// about the run before somebody reconciled it. It is an assumption about the
+// network: a request that is delivered later than this is not covered.
+func (e *Engine) Quiescent(ctx context.Context, run *store.RunRecord) error {
+	events, err := e.Store.ListEvents(ctx, run.ID)
+	if err != nil {
+		return err
+	}
+	last, timeout := run.UpdatedAt, e.dispatchTimeout(run)
+	settled := run.State == StateReconciled
+	for _, ev := range slices.Backward(events) {
+		switch ev.EventType {
+		case proof.EventReconciled, proof.EventProbeConfirmedAbsent, proof.EventProbeConfirmedCommitted, proof.EventProbeInconclusive:
+			continue
+		case proof.EventDispatched:
+			// What the dispatcher used, whatever the configuration says now.
+			text, _ := ev.Details["timeout"].(string)
+			if d, err := time.ParseDuration(text); err == nil && d > 0 {
+				timeout = max(timeout, d)
+			}
+		}
+		if settled {
+			last, settled = ev.TimestampUTC, false
+		}
+	}
+	at, err := time.Parse(time.RFC3339Nano, last)
+	if err != nil {
+		return fmt.Errorf("%w: run %s has no valid time: %w", ErrNotQuiescent, run.ID, err)
+	}
+	window := timeout + config.DefaultQuiescenceGrace
+	if wait := window - max(e.now().Sub(at), 0); wait > 0 {
+		return &NotQuiescentError{RunID: run.ID, Wait: wait, Window: window}
+	}
+	return nil
+}
+
+// NotQuiescentError is ErrNotQuiescent with the time that is left to wait.
+type NotQuiescentError struct {
+	RunID        string
+	Wait, Window time.Duration
+}
+
+func (e *NotQuiescentError) Error() string {
+	return fmt.Sprintf("%v: run %s can be settled as not applied in %s (%s after its last activity)", ErrNotQuiescent, e.RunID, e.Wait.Round(time.Millisecond), e.Window)
+}
+
+func (e *NotQuiescentError) Unwrap() error { return ErrNotQuiescent }
+
+// dispatchTimeout is the longest time that a request of run may take.
+func (e *Engine) dispatchTimeout(run *store.RunRecord) time.Duration {
+	if e.Config == nil {
+		return config.DefaultTimeout
+	}
+	if act, ok := e.Config.Actions[run.ActionName]; ok {
+		if d, err := act.TimeoutDuration(); err == nil {
+			return d
+		}
+	}
+	if t, ok := e.Config.Targets[run.Inputs["_seigo_target"]]; ok {
+		return t.TimeoutDuration()
+	}
+	return config.DefaultTimeout
 }
 
 // Reconcile records an explicit human disposition for an UNCERTAIN Run
@@ -1174,7 +1241,13 @@ func (e *Engine) Reconcile(ctx context.Context, req ReconcileRequest) (*store.Ru
 		return nil, fmt.Errorf("%w: run %s is in state %s", ErrNotReconcilable, run.ID, run.State)
 	}
 
-	now := nowUTC()
+	if disp != DispositionSucceeded {
+		if err := e.Quiescent(ctx, run); err != nil {
+			return nil, err
+		}
+	}
+
+	now := e.nowUTC()
 	run.State = StateReconciled
 	run.ReconciliationDisposition = disp
 	run.ReconciliationReason = reason
@@ -1294,6 +1367,17 @@ func (e *Engine) AutoReconcileWithDriver(ctx context.Context, runID string, over
 
 	case reconcile.VerdictConfirmedAbsent:
 		now := e.nowUTC()
+		if err := e.Quiescent(ctx, run); err != nil {
+			if _, aErr := e.Store.AppendEvent(ctx, e.Identity, proof.Event{
+				RunID: run.ID, ActionName: run.ActionName, IdempotencyKey: run.IdempotencyKey,
+				EventType: proof.EventProbeConfirmedAbsent, TimestampUTC: now, Actor: autoActor,
+				Summary: fmt.Sprintf("Authoritative %s probe found no write yet, but %v: %s", probeRes.Driver, err, probeRes.Reason),
+				Details: e.probeEventDetails(probeRes),
+			}); aErr != nil {
+				return nil, fmt.Errorf("record probe_confirmed_absent event: %w", aErr)
+			}
+			return &AutoReconcileResult{Run: *run, Probe: probeRes}, err
+		}
 		run.State = StateReconciled
 		run.ReconciliationDisposition = DispositionFailed
 		run.ReconciliationReason = probeRes.Reason
@@ -1558,10 +1642,6 @@ func newRunID() string {
 	return "run_" + hex.EncodeToString(b)
 }
 
-func nowUTC() string {
-	return time.Now().UTC().Format("2006-01-02T15:04:05.000000Z")
-}
-
 func resolveActor(actor string) string {
 	if s := strings.TrimSpace(actor); s != "" {
 		return s
@@ -1598,5 +1678,5 @@ func (e *Engine) evaluate(ctx context.Context, run store.RunRecord, name string,
 	if err != nil {
 		return res, err
 	}
-	return guard.DecideRisk(ctx, e.Config, e.Store, e.Identity, run, time.Now(), guard.RiskRequest{Transport: "cli", Target: name, Operation: name, Effect: act.Effect, Arguments: params}, res)
+	return guard.DecideRisk(ctx, e.Config, e.Store, e.Identity, run, e.now(), guard.RiskRequest{Transport: "cli", Target: name, Operation: name, Effect: act.Effect, Arguments: params}, res)
 }

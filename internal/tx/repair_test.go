@@ -237,7 +237,11 @@ func TestRepairRetainPolicy(t *testing.T) {
 	}
 	var log execLog
 	rep, err := c.RepairStep(context.Background(), "tx", "f", "bad", tx.RepairOptions{Compensate: log.comp(nil)})
-	if err != nil || !reflect.DeepEqual(log.steps, []string{"x", "f"}) || !reflect.DeepEqual(rep.Plan.Retain, []string{"r"}) {
+	if s, _ := c.Get("tx"); !errors.Is(err, tx.ErrRetainedDependent) || len(log.steps) != 0 || s.Repair != nil {
+		t.Fatalf("r would lose f: %v, ran %v", err, log.steps)
+	}
+	rep, err = c.RepairStep(context.Background(), "tx", "f", "bad", tx.RepairOptions{Compensate: log.comp(nil), AcceptOrphans: true})
+	if err != nil || !reflect.DeepEqual(rep.Plan.Orphans, []string{"r"}) || !reflect.DeepEqual(log.steps, []string{"x", "f"}) || !reflect.DeepEqual(rep.Plan.Retain, []string{"r"}) {
 		t.Fatalf("rep %+v err %v comp %v", rep, err, log.steps)
 	}
 	if got := states(t, c, "tx")["r"]; got != tx.StepCommitted {
@@ -345,7 +349,7 @@ func TestRepairPlanIsDeterministic(t *testing.T) {
 			}
 		}
 		snap, _ := c.Get(txID)
-		want, err := tx.PlanRepair(snap, "c")
+		want, err := tx.PlanRepair(snap, "c", nil)
 		if err != nil {
 			t.Fatal(err)
 		}
