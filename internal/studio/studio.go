@@ -23,6 +23,7 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/sheringfords/seigo/internal/change"
@@ -51,10 +52,12 @@ type Options struct {
 
 // Studio is an http.Handler.
 type Studio struct {
-	opts    Options
-	code    string // what a person types once
-	session string // what the page then sends
-	client  *http.Client
+	opts   Options
+	code   string // what a person types once
+	client *http.Client
+
+	mu      sync.Mutex
+	session string // what the page then sends; signing out replaces it
 }
 
 // New checks the options. It refuses to listen on, or to send the token over,
@@ -74,12 +77,11 @@ func New(o Options) (*Studio, error) {
 		return nil, errors.New("studio needs the operator's token: whoever opens it acts as that operator")
 	}
 	s := &Studio{opts: o}
-	for _, v := range []*string{&s.code, &s.session} {
-		raw := make([]byte, 24)
-		if _, err := rand.Read(raw); err != nil {
-			return nil, err
-		}
-		*v = base64.RawURLEncoding.EncodeToString(raw)
+	if s.code, err = secret(); err == nil {
+		s.session, err = secret()
+	}
+	if err != nil {
+		return nil, err
 	}
 	t := http.DefaultTransport.(*http.Transport).Clone()
 	if u.Scheme == "http" {
@@ -87,6 +89,12 @@ func New(o Options) (*Studio, error) {
 	}
 	s.client = &http.Client{Transport: t, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	return s, nil
+}
+
+func secret() (string, error) {
+	raw := make([]byte, 24)
+	_, err := rand.Read(raw)
+	return base64.RawURLEncoding.EncodeToString(raw), err
 }
 
 func loopback(host string) bool {
@@ -137,8 +145,31 @@ func refuse(w http.ResponseWriter, status int, why string) {
 
 func same(a, b string) bool { return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1 }
 
+func (s *Studio) current() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.session
+}
+
+// signOut ends the session that the request brought, in every tab and for
+// whoever else has a copy. The access code opens another one.
+func (s *Studio) signOut(w http.ResponseWriter, r *http.Request) {
+	next, err := secret()
+	if err != nil {
+		refuse(w, http.StatusInternalServerError, "the session could not be ended")
+		return
+	}
+	s.mu.Lock()
+	if same(r.Header.Get(sessionHeader), s.session) { // or another tab was first
+		s.session = next
+	}
+	s.mu.Unlock()
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = io.WriteString(w, `{"signed_out":true}`)
+}
+
 func (s *Studio) signedIn(w http.ResponseWriter, r *http.Request) bool {
-	if same(r.Header.Get(sessionHeader), s.session) {
+	if same(r.Header.Get(sessionHeader), s.current()) {
 		return true
 	}
 	refuse(w, http.StatusUnauthorized, "enter the access code")
@@ -208,10 +239,14 @@ func (s *Studio) post(w http.ResponseWriter, r *http.Request, origin string) {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{"session": s.session, "read_only": s.opts.ReadOnly})
+		_ = json.NewEncoder(w).Encode(map[string]any{"session": s.current(), "read_only": s.opts.ReadOnly})
 		return
 	}
 	if !s.signedIn(w, r) {
+		return
+	}
+	if r.URL.Path == "/api/logout" {
+		s.signOut(w, r)
 		return
 	}
 	rest, ok := strings.CutPrefix(r.URL.Path, "/api/changes/")
