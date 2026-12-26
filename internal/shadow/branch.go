@@ -416,6 +416,17 @@ func (c *dbConn) takeOver(ctx context.Context, role string, others bool) error {
 		if len(more) > 0 && !others {
 			return fmt.Errorf("shadow: the role %s owns tables of the template and the database %s; give the tables to a role that owns no database", owner, more[0])
 		}
+		// Move schemas before REASSIGN OWNED so the new owner already has
+		// CREATE on every schema regardless of pg_shdepend scan order.
+		schemas, err := c.strings(ctx, `SELECT nspname::text FROM pg_namespace WHERE nspowner=(SELECT oid FROM pg_roles WHERE rolname=$1) AND `+pgUserSchema("oid")+` ORDER BY 1`, owner)
+		if err != nil {
+			return err
+		}
+		for _, s := range schemas {
+			if err := c.exec(ctx, "ALTER SCHEMA "+ident(s)+" OWNER TO "+ident(role)); err != nil {
+				return fmt.Errorf("shadow: give the copy to its login: %w", err)
+			}
+		}
 		if err := c.exec(ctx, "REASSIGN OWNED BY "+ident(owner)+" TO "+ident(role)); err != nil {
 			return fmt.Errorf("shadow: give the copy to its login: %w", err)
 		}
