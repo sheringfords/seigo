@@ -36,6 +36,9 @@ type command struct {
 // commands is a function, because help and the commands refer to each other.
 func commands() []command {
 	return []command{
+		{"up", core, "start Seigo here, or see it work with --demo", []string{
+			"seigo up --demo [--keep] [--port <n>]   (the whole way on this machine: no account, no Docker, nothing left behind)",
+			"seigo up [--env-file <file>] [serve flags]   (check seigo.yaml, read the tokens and serve)"}, cmdUp},
 		{"connect", core, "print the configuration that connects an agent harness", []string{
 			"seigo connect [--target <name>] [--harness claude|codex|cursor|mcp|http] [--server <url>] [--stdio]"}, cmdConnect},
 		{"changes", core, "list what waits for you, and what happened lately", []string{
@@ -53,6 +56,8 @@ func commands() []command {
 			"seigo verify <witness.json> --key <signing.pub | key_id=base64>",
 			"seigo verify <run-id>   (the signed record of a run in the local state directory)",
 			"seigo verify <session>   (run a shadow session's checks on its server; operators only, if the app has a verify command)"}, cmdVerify},
+		{"studio", core, "decide in the browser instead", []string{
+			"seigo studio [--server <url>] [--listen 127.0.0.1:7702] [--read-only]   (operator token in SEIGO_TOKEN)"}, cmdStudio},
 		{"doctor", core, "check this installation", []string{
 			"seigo doctor [--state <dir>]",
 			"seigo doctor --verify-first-op   (send one operation the whole way: gate, approval, retry, evidence; --target and --tool use a running server)",
@@ -128,6 +133,8 @@ func dispatch(args []string) int {
 	case "--version", "version":
 		fmt.Printf("seigo %s\n", version)
 		return 0
+	case demoAppCommand: // the demo's billing app, see demo_app.go
+		return cmdDemoApp(rest)
 	case admin.String(), extra.String():
 		t := admin
 		if name == extra.String() {
@@ -213,6 +220,7 @@ Usage: seigo [--state <dir>] [--webhook <url>] [--dsn <dsn>] <command> [args...]
 `)
 	printSummaries(w, core)
 	fmt.Fprint(w, `
+Start with:  seigo up --demo
 More:        seigo help <command>, seigo help admin, seigo help x, seigo help --all
 `)
 }

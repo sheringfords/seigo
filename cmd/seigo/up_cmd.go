@@ -1,0 +1,127 @@
+package main
+
+import (
+	"errors"
+	"flag"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+
+	"github.com/sheringfords/seigo/internal/config"
+	"github.com/sheringfords/seigo/internal/envfile"
+)
+
+const upUsage = `usage: seigo up --demo [--keep] [--port <n>]
+   or: seigo up [--env-file <file>] [--init-tokens] [seigo serve flags]
+
+  --demo         see it work: a server, an agent, a policy, a rehearsal and signed
+                 evidence, all on this machine and removed again at the end
+  --keep         with --demo: stay up with changes that wait for you, until Ctrl-C
+  --port <n>     with --demo: the loopback port of the server (default: a free one)
+  --env-file     tokens and credentials as NAME=value, mode 0600
+                 (default ~/.config/seigo/env, if it exists)
+  --init-tokens  add a random token to that file for each agent and operator of
+                 seigo.yaml that has none; no token is printed`
+
+// cmdUp checks seigo.yaml, reads the tokens and serves. With --demo it shows
+// the whole way instead.
+func cmdUp(args []string) int {
+	if slices.ContainsFunc(args, func(a string) bool { return strings.TrimLeft(a, "-") == "demo" && a != "demo" }) {
+		fs := flag.NewFlagSet("up --demo", flag.ContinueOnError)
+		fs.Usage = func() { fmt.Fprintln(os.Stderr, upUsage) }
+		fs.Bool("demo", true, "")
+		keep := fs.Bool("keep", false, "")
+		port := fs.Int("port", 0, "")
+		if err := fs.Parse(args); err != nil {
+			return 2
+		}
+		if fs.NArg() != 0 || *port < 0 || *port > 65535 {
+			fs.Usage()
+			return 2
+		}
+		return cmdDemo(*keep, *port)
+	}
+	envPath, initTokens, serve, err := upFlags(args)
+	if err != nil {
+		if !errors.Is(err, flag.ErrHelp) {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		}
+		fmt.Fprintln(os.Stderr, upUsage)
+		return 2
+	}
+	given := envPath != ""
+	if !given {
+		if envPath, err = envfile.Default(); err != nil {
+			return fail(err)
+		}
+	}
+	path := filepath.Join(workDir(), config.DefaultConfigFile)
+	cfg, err := config.Load(path)
+	if errors.Is(err, os.ErrNotExist) {
+		fmt.Fprintf(os.Stderr, "error: there is no %s here.\n  See Seigo work first:   seigo up --demo\n  Let your agent write it: PLAYBOOK.md\n  Start from an example:  seigo admin init\n", config.DefaultConfigFile)
+		return 1
+	}
+	if err != nil {
+		return fail(err)
+	}
+	if initTokens {
+		var names []string
+		for _, m := range []map[string]string{cfg.AgentTokenEnv, cfg.OperatorTokenEnv} {
+			for _, env := range m {
+				if os.Getenv(env) == "" {
+					names = append(names, env)
+				}
+			}
+		}
+		slices.Sort(names)
+		added, err := envfile.AddTokens(envPath, names)
+		if err != nil {
+			return fail(err)
+		}
+		for _, n := range added {
+			fmt.Fprintf(os.Stderr, "Added %s to %s\n", n, envPath)
+		}
+	}
+	if err := loadEnv(envPath, given); err != nil {
+		return fail(err)
+	}
+	if _, _, err := cfg.Resolve(os.Getenv); err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\nPut each in %s (chmod 600), or let Seigo make them: seigo up --init-tokens\n", err, envPath)
+		return 1
+	}
+	fmt.Fprintf(os.Stderr, "%s is valid. What it allows: seigo config explain\nWhat waits for you: seigo studio, or seigo changes --server <url>\n", path)
+	return cmdServe(serve)
+}
+
+// upFlags takes the flags of up itself and leaves the others to serve.
+func upFlags(args []string) (envPath string, initTokens bool, rest []string, err error) {
+	for i := 0; i < len(args); i++ {
+		name, value, has := strings.Cut(args[i], "=")
+		switch strings.TrimLeft(name, "-") {
+		case "h", "help":
+			return "", false, nil, flag.ErrHelp
+		case "init-tokens":
+			if has {
+				return "", false, nil, errors.New("--init-tokens takes no value")
+			}
+			initTokens = true
+		case "env-file":
+			if !has {
+				if i++; i == len(args) {
+					return "", false, nil, errors.New("--env-file needs a file")
+				}
+				value = args[i]
+			}
+			if envPath = value; envPath == "" {
+				return "", false, nil, errors.New("--env-file needs a file")
+			}
+		case "keep", "port":
+			return "", false, nil, fmt.Errorf("%s goes with --demo", name)
+		default:
+			rest = append(rest, args[i])
+		}
+	}
+	return envPath, initTokens, rest, nil
+}

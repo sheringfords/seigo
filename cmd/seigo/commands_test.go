@@ -77,7 +77,7 @@ func TestHelpTiers(t *testing.T) {
 		return out
 	}
 	top := help("--help")
-	for _, name := range strings.Fields("connect changes show approve deny verify doctor policy config") {
+	for _, name := range strings.Fields("up connect changes show approve deny verify studio doctor policy config") {
 		if !strings.Contains(top, "\n  "+name+" ") {
 			t.Errorf("help does not list %s", name)
 		}
@@ -100,7 +100,10 @@ func TestHelpTiers(t *testing.T) {
 	if out := help("help", "serve"); !strings.Contains(out, "seigo admin serve") {
 		t.Errorf("%s", out)
 	}
-	for _, args := range [][]string{{}, {"nonsense"}, {"admin"}, {"x"}, {"admin", "shadow"}, {"x", "serve"}, {"help", "nonsense"}} {
+	if strings.Contains(all+top, demoAppCommand) {
+		t.Error("help shows the demo's inner command")
+	}
+	for _, args := range [][]string{{}, {"nonsense"}, {"admin"}, {"x"}, {"admin", "shadow"}, {"x", "serve"}, {"admin", "up"}, {"help", "nonsense"}} {
 		if code, _, _ := captured(t, func() int { return runCLI(args) }); code != 2 {
 			t.Errorf("%v: exit %d, want 2", args, code)
 		}
