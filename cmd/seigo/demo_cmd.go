@@ -124,7 +124,7 @@ shows the rules, not a boundary: an agent with a shell here could go around
 them. For real use run Seigo as another user or on another host.
 `)
 	if !keep {
-		fmt.Fprint(out, "\nEverything was removed. Next:\n  seigo up --demo --keep   decide yourself, in Studio\n  PLAYBOOK.md              let your coding agent write a seigo.yaml for your project\n")
+		fmt.Fprintf(out, "\nEverything was removed. Next:\n  seigo up --demo --keep   decide yourself, in Studio\n  %s\n                           lets your coding agent set up your project\n", playbookURL)
 		return 0
 	}
 	if err := d.wait(ctx, ready); err != nil {

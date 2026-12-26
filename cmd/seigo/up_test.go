@@ -182,11 +182,23 @@ func TestUpNeedsTokens(t *testing.T) {
 	if code != 1 || !strings.Contains(msg, "SEIGO_AGENT_TOKEN_CODER") || !strings.Contains(msg, "SEIGO_OPERATOR_TOKEN_OPS") || !strings.Contains(msg, "--init-tokens") {
 		t.Errorf("without tokens: %d %s", code, msg)
 	}
-	// An invalid serve flag ends it right after the tokens are there.
-	code, _, msg = captured(t, func() int { return cmdUp([]string{"--init-tokens", "--tls-key", "x"}) })
+	if code, _, _ = captured(t, func() int { return cmdUp([]string{"--init-tokens", "--listen", "x"}) }); code != 2 {
+		t.Errorf("--init-tokens with a serve flag: %d", code)
+	}
+	code, _, msg = captured(t, func() int { return cmdUp([]string{"--init-tokens"}) })
 	raw, err := os.ReadFile(filepath.Join(home, ".config", "seigo", "env"))
-	if code != 2 || err != nil || strings.Count(string(raw), "=") != 2 {
+	if code != 0 || err != nil || strings.Count(string(raw), "=") != 2 {
 		t.Fatalf("%d %s %v", code, msg, err)
+	}
+	code, _, missing := captured(t, func() int { return cmdUp(nil) })
+	if msg += missing; code != 1 || !strings.Contains(missing, "CLI_TEST_KEY (target pay") || strings.Contains(missing, "SEIGO_AGENT_TOKEN_CODER") {
+		t.Errorf("without a credential: %d %s", code, missing)
+	}
+	// With everything set it gets as far as an invalid serve flag.
+	t.Setenv("CLI_TEST_KEY", "sk_live_XHUSHX")
+	code, _, rest := captured(t, func() int { return cmdUp([]string{"--tls-key", "x"}) })
+	if msg += rest; code != 2 || !strings.Contains(rest, "is valid") || !strings.Contains(rest, "--tls-cert") || strings.Contains(rest, "XHUSHX") {
+		t.Errorf("complete: %d %s", code, rest)
 	}
 	for _, name := range []string{"SEIGO_AGENT_TOKEN_CODER", "SEIGO_OPERATOR_TOKEN_OPS"} {
 		if tok := os.Getenv(name); len(tok) != 48 || strings.Contains(msg, tok) {

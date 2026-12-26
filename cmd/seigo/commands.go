@@ -38,11 +38,12 @@ func commands() []command {
 	return []command{
 		{"up", core, "start Seigo here, or see it work with --demo", []string{
 			"seigo up --demo [--keep] [--port <n>]   (the whole way on this machine: no account, no Docker, nothing left behind)",
+			"seigo up --init-tokens [--env-file <file>]   (make the tokens that seigo.yaml names, and end)",
 			"seigo up [--env-file <file>] [serve flags]   (check seigo.yaml, read the tokens and serve)"}, cmdUp},
 		{"connect", core, "print the configuration that connects an agent harness", []string{
 			"seigo connect [--target <name>] [--harness claude|codex|cursor|mcp|http] [--server <url>] [--stdio]"}, cmdConnect},
 		{"changes", core, "list what waits for you, and what happened lately", []string{
-			"seigo changes [--all] [--json] [--limit 20] [--server <url> | --state <dir>]"}, cmdChanges},
+			"seigo changes [--all] [--json] [--limit 10] [--server <url> | --state <dir>]"}, cmdChanges},
 		{"show", core, "show one change: what it does, why it waits, what is known", []string{
 			"seigo show <id> [--json] [--server <url> | --state <dir>]"}, cmdShow},
 		{"approve", core, "let a held call through, or promote a shadow session", []string{

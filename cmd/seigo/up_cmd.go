@@ -14,7 +14,8 @@ import (
 )
 
 const upUsage = `usage: seigo up --demo [--keep] [--port <n>]
-   or: seigo up [--env-file <file>] [--init-tokens] [seigo serve flags]
+   or: seigo up [--env-file <file>] [seigo serve flags]
+   or: seigo up --init-tokens [--env-file <file>]
 
   --demo         see it work: a server, an agent, a policy, a rehearsal and signed
                  evidence, all on this machine and removed again at the end
@@ -23,7 +24,10 @@ const upUsage = `usage: seigo up --demo [--keep] [--port <n>]
   --env-file     tokens and credentials as NAME=value, mode 0600
                  (default ~/.config/seigo/env, if it exists)
   --init-tokens  add a random token to that file for each agent and operator of
-                 seigo.yaml that has none; no token is printed`
+                 seigo.yaml that has none, and end; no token is printed`
+
+// playbookURL is for people who have the program and not the repository.
+const playbookURL = "https://github.com/sheringfords/seigo/blob/main/PLAYBOOK.md"
 
 // cmdUp checks seigo.yaml, reads the tokens and serves. With --demo it shows
 // the whole way instead.
@@ -60,13 +64,21 @@ func cmdUp(args []string) int {
 	path := filepath.Join(workDir(), config.DefaultConfigFile)
 	cfg, err := config.Load(path)
 	if errors.Is(err, os.ErrNotExist) {
-		fmt.Fprintf(os.Stderr, "error: there is no %s here.\n  See Seigo work first:   seigo up --demo\n  Let your agent write it: PLAYBOOK.md\n  Start from an example:  seigo admin init\n", config.DefaultConfigFile)
+		fmt.Fprintf(os.Stderr, "error: there is no %s here.\n  See Seigo work first:   seigo up --demo\n  Let your agent write it: %s\n  Start from an example:  seigo admin init\n", config.DefaultConfigFile, playbookURL)
 		return 1
 	}
 	if err != nil {
 		return fail(err)
 	}
 	if initTokens {
+		if len(serve) > 0 {
+			fmt.Fprintf(os.Stderr, "error: --init-tokens starts no server, so %s has no meaning\n", serve[0])
+			return 2
+		}
+		if len(cfg.AgentTokenEnv)+len(cfg.OperatorTokenEnv) == 0 {
+			fmt.Fprintln(os.Stderr, "error: seigo.yaml names no agent or operator whose token is in the environment")
+			return 1
+		}
 		var names []string
 		for _, m := range []map[string]string{cfg.AgentTokenEnv, cfg.OperatorTokenEnv} {
 			for _, env := range m {
@@ -83,12 +95,28 @@ func cmdUp(args []string) int {
 		for _, n := range added {
 			fmt.Fprintf(os.Stderr, "Added %s to %s\n", n, envPath)
 		}
+		fmt.Fprintln(os.Stderr, "Every agent and operator has a token. Start Seigo: seigo up")
+		return 0
 	}
 	if err := loadEnv(envPath, given); err != nil {
 		return fail(err)
 	}
 	if _, _, err := cfg.Resolve(os.Getenv); err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\nPut each in %s (chmod 600), or let Seigo make them: seigo up --init-tokens\n", err, envPath)
+		return 1
+	}
+	e, err := config.Explain(path)
+	if err != nil {
+		return fail(err)
+	}
+	var missing []string
+	for _, s := range e.Secrets {
+		if s.Status == "missing" {
+			missing = append(missing, fmt.Sprintf("%s (%s)", strings.TrimPrefix(s.Source, "env:"), s.For))
+		}
+	}
+	if len(missing) > 0 {
+		fmt.Fprintf(os.Stderr, "error: not set: %s\nPut each in %s (chmod 600)\n", strings.Join(missing, ", "), envPath)
 		return 1
 	}
 	fmt.Fprintf(os.Stderr, "%s is valid. What it allows: seigo config explain\nWhat waits for you: seigo studio, or seigo changes --server <url>\n", path)
