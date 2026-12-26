@@ -576,6 +576,7 @@ var mutants = []mutant{
 		file: "internal/memory/memory.go",
 		old:  "if e.Tenant != opts.Tenant || e.Principal",
 		new:  "if e.Principal",
+		more: [][2]string{{"return e.Tenant == opts.Tenant && (opts.Eligible == nil", "return (opts.Eligible == nil"}}, // the lineage check asks as well
 		pkg:  "./internal/server", run: "^TestMemoryTenantBoundary$",
 	},
 	{
