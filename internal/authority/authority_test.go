@@ -113,11 +113,12 @@ func TestLeadershipAndIncarnation(t *testing.T) {
 			t.Fatal("a regained leadership kept its incarnation")
 		}
 		b, nb := e.start("", 0)
-		if got := lead(a, 4); got <= nb {
+		na := lead(a, 4)
+		if na <= nb {
 			t.Fatal("taking over from another server kept that server's incarnation")
 		}
-		if got := lead(b, 5); got <= nb {
-			t.Fatal("taking over kept the incarnation")
+		if got := lead(b, 5); got <= na {
+			t.Fatal("a first leadership after another server's kept that server's incarnation")
 		}
 	})
 }
