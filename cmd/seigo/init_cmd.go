@@ -153,7 +153,7 @@ func renderHarnessSnippet(harness, serverURL, target string) string {
 	}
 	switch harness {
 	case "claude":
-		return fmt.Sprintf(`# Claude Code (~/.claude.json or .mcp.json) — zero local target secrets:
+		return fmt.Sprintf(`# Claude Code (~/.claude.json or .mcp.json): zero local target secrets:
 {
   "mcpServers": {
     "seigo-%s": {
@@ -167,14 +167,14 @@ func renderHarnessSnippet(harness, serverURL, target string) string {
 }
 `, target, serverURL, target)
 	case "codex":
-		return fmt.Sprintf(`# Codex CLI (~/.codex/config.toml) — zero local target secrets:
+		return fmt.Sprintf(`# Codex CLI (~/.codex/config.toml): zero local target secrets:
 [mcp_servers.seigo_%s]
 command = "seigo"
 args = ["connect", "--stdio", "--server", "%s", "--target", "%s"]
 env_vars = ["SEIGO_TOKEN"]
 `, target, serverURL, target)
 	case "cursor":
-		return fmt.Sprintf(`# Cursor (.cursor/mcp.json) — zero local target secrets:
+		return fmt.Sprintf(`# Cursor (.cursor/mcp.json): zero local target secrets:
 {
   "mcpServers": {
     "seigo-%s": {
@@ -188,7 +188,7 @@ env_vars = ["SEIGO_TOKEN"]
 }
 `, target, serverURL, target)
 	case "openclaw":
-		return fmt.Sprintf(`# OpenClaw (openclaw.json) — zero local target secrets:
+		return fmt.Sprintf(`# OpenClaw (openclaw.json): zero local target secrets:
 {
   "tools": {
     "mcp": {

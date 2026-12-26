@@ -29,7 +29,7 @@ A lost answer is one of six problems that Seigo handles:
 | **An answer is lost** or a worker crashes mid-write | Records the write before sending it. An unclear result stays `UNCERTAIN` until a read-only probe or an operator settles it. |
 | **Agents race**, or an old copy of one wakes up | Fences resources, numbers checkpoints with epochs, and refuses stale writers. A failed saga step is repaired without undoing unrelated steps. |
 | **Keys sit on agent machines** | Keeps them on the server and adds them to a call only after every check has passed. |
-| **A prompt injection leaks data** through an allowed tool | Follows labels on data through requests, responses and memory, and blocks tainted data from leaving. |
+| **A prompt injection leaks data** through an allowed tool | Labels the answers of the targets that you name, keeps the labels on the agent that read them, and blocks its writes to places that must not get such data. |
 | **A change passes its tests and breaks production** | Rehearses it on copies, with recorded traffic, before a steward promotes it. |
 | **Nobody can prove what happened** | Signs a hash-chained log. Receipts can be checked offline, without access to the server. |
 
@@ -161,7 +161,7 @@ More that you can do with it:
 
 - **Change a large table.** `CREATE INDEX CONCURRENTLY` runs after the commit, a lock that does not come within 2 seconds ends the attempt, and a dropped column does not pass because one of the same name comes back. See [database changes](docs/shadow-databases.md).
 - **Push with plain Git.** With `git_remote: true`, agents on any machine clone from Seigo and push back to it. A push starts a session and never moves a production branch. See [the Git remote](docs/git-remote.md).
-- **Keep what a steward learned.** `seigo shadow disengage` records why a session was stopped, and `seigo shadow rule` turns that into a check for every later session.
+- **Keep what a steward learned.** `seigo shadow disengage` records why a session was stopped, and `seigo shadow rule` turns that into a check for every later session of that app. A steward writes the rule: Seigo does not infer any, and these rules hold in shadow sessions only, not for live calls.
 - **Verify on another machine.** `seigo verifier serve` runs untrusted code in Docker, Podman or a Linux namespace, on a host without Seigo keys or production credentials. See [remote verifiers](docs/remote-worker-profile.md).
 - **Hand over the proof.** `seigo witness export` writes a signed file about a run or a promotion that anyone can check offline. See [Execution Witness v1](docs/witness-v1.md).
 
@@ -185,16 +185,16 @@ The adapter tests use local stubs. They have not been run against live Temporal,
 
 ## Evidence
 
-The state machine, the multi-agent rules and the data-flow budget are model-checked in TLA+, and the code is tested by breaking it on purpose. [The evidence file](docs/conformance/evidence-v1.0.md) lists every test, whether it ran against real code or a model, and what is not covered.
+The state machine, the multi-agent rules and the data-flow budget are model-checked in TLA+, each for a small bounded model: 2 or 3 runs, 2 workers, a few epochs or scopes. That finds design errors within these bounds. It proves neither larger systems nor the Go code, which is tested on its own, also by breaking it on purpose. [The evidence file](docs/conformance/evidence-v1.0.md) lists every test, whether it ran against real code or a model, and what is not covered.
 
 | Spec / Suite | Scope | Verified Result |
 | :--- | :--- | :--- |
-| [spec/SeigoKernel.tla](spec/SeigoKernel.tla) | Core run transitions, approvals, `StepRunInjective`, `CompensationsLeqEffects` | 5,886,996 distinct states, 0 violations |
-| [spec/SeigoMultiAgent.tla](spec/SeigoMultiAgent.tla) | Multi-agent fencing, epochs, semantic snapshots, anomaly invariants | 2,113,164 distinct states, 0 violations |
-| [spec/APPALedger.tla](spec/APPALedger.tla) | Cumulative APPA bit-budget conservation and monotonicity | 166,366 distinct states, 0 violations |
+| [spec/SeigoKernel.tla](spec/SeigoKernel.tla) | Bounded model (2 runs, 2 workers, 2 saga steps): run transitions, approvals, `StepRunInjective`, `CompensationsLeqEffects` | 5,886,996 distinct states, 0 violations |
+| [spec/SeigoMultiAgent.tla](spec/SeigoMultiAgent.tla) | Bounded model (3 runs, 3 epochs): fencing, semantic snapshots, anomaly invariants | 2,113,164 distinct states, 0 violations |
+| [spec/APPALedger.tla](spec/APPALedger.tla) | Bounded model (4 scopes): the bit budget adds up and never falls | 166,366 distinct states, 0 violations |
 | Deterministic simulation (`make sim`) | 5,000-schedule crash & swarm fault-injection (seed `20260301`) | 0 invariant violations |
 | Cross-language vectors (`protocol/vectors/`) | Go, Python (`sdk/python/`), and TypeScript (`sdk/ts/`) conformance | All suites verified in CI |
-| Mutation suite (`internal/conformance/`) | Overlay fault-injection mutants across kernel, IFC, shadow, and adapters | 486/486 killed |
+| Mutation suite (`internal/conformance/`) | Overlay fault-injection mutants across kernel, IFC, shadow, and adapters | 549/549 killed |
 
 Reproduce locally:
 
@@ -225,7 +225,9 @@ Read these before you rely on Seigo. [The security model](docs/security-model.md
 - **Local shadow verify and shell actions are off by default:** Both run as the server OS user and provide no credential isolation. They return `403` unless explicitly enabled (`--allow-local-shadow-verify`, `--allow-shell-actions`).
 - **Shadow promotion across Code, DB, and API is not one atomic transaction:** Refusals before the first production change leave production untouched. After that, promotion is forward-only and resumable; partial API failures produce `complete: false` receipts that `check-receipt` rejects unless `--allow-partial` is passed. A steward can end a promotion that cannot finish with `seigo shadow settle`.
 - **Shadow DB clones hold real data:** Nothing is masked; traffic replay scrubs fields by name (`sensitive_fields` plus common auth/token/password names).
-- **IFC covers the proxy boundary only:** Labels follow data through Seigo (requests, responses, memory, child scopes). Model-internal state and ungoverned egress paths are outside what Seigo can observe. Default APPA lifetime allowance is 64 bits per principal (`--appa-default-budget-bits`).
+- **IFC covers the proxy boundary only:** Labels follow data through Seigo (requests, responses, memory, child scopes). Model-internal state and ungoverned egress paths are outside what Seigo can observe. The stdio `seigo proxy` does not track them.
+- **The APPA budget bounds one channel, the outcome of a child scope:** 64 bits per principal for life by default (`--appa-default-budget-bits`), so a secret shorter than that is not protected. Response times, limits, locks and what the child sends to targets are not counted. Seigo cannot check that a harness really keeps the context of the child apart.
+- **A restart ends leases and approval tokens:** Every start of `seigo serve`, and every takeover by another server, begins a new authority incarnation, so that a restored database cannot revive spent ones. Issue leases again after it. Other records of a restored database are as old as the backup; `--authority-checkpoint` makes the server notice that ([operations](docs/operations.md#restore)).
 - **Offline Merkle roots are unanchored:** They detect tampering and gaps; detecting a truncated tail requires pinning a head out of band (`seigo verify --merkle-head`).
 - **PostgreSQL shadow cloning requirements:** Requires `pg_dump`/`pg_restore`, a cloning role, and `REVOKE CONNECT ON DATABASE <name> FROM PUBLIC` on every database in the cluster.
 

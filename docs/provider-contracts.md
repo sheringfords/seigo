@@ -17,7 +17,7 @@ Seigo never claims to manufacture distributed ACID transactions across third-par
 
 1. **Dedupe Retention Cutoff:** If `now - run.CreatedAt >= dedupe_retention`, Seigo **refuses** probe-free same-key retry (`config.ProbeFreeRetryAllowed == false`) and requires either an authoritative read-only probe or human reconciliation.
 2. **Fencing Token Boundary:** Seigo propagates monotonic fencing tokens (`X-Seigo-Fence-Token`, `X-Seigo-Fence-Version`). Downstream services that check `incoming_token > last_applied_token` achieve linearizable rejection of delayed-delivery writes from paused or partitioned owners. Targets that ignore fencing tokens rely on Seigo's gateway choke-point + delivery quiescence + external reconciliation.
-3. **Fail-Closed Probing:** Any HTTP redirect, 4xx/5xx error, timeout, missing run-bound template variable, or static-only expectation resolves to `INCONCLUSIVE` — never `CONFIRMED_ABSENT` and never `CONFIRMED_COMMITTED`.
+3. **Fail-Closed Probing:** Any HTTP redirect, 4xx/5xx error, timeout, missing run-bound template variable, or static-only expectation resolves to `INCONCLUSIVE`, never `CONFIRMED_ABSENT` and never `CONFIRMED_COMMITTED`.
 
 ## What "absent" needs
 
