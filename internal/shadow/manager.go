@@ -58,6 +58,9 @@ type Options struct {
 	PolicyRevision func(target string) string
 	// Admit refuses quarantined principals.
 	Admit func(principal string) error
+	// Granted refuses a principal that the configuration grants neither the app
+	// nor every target of intents. Nil grants everything.
+	Granted func(principal, app string, intents []Intent) error
 	// CheckCall re-checks an intent against the target's content policy.
 	CheckCall func(Intent) error
 	// Dispatch sends an intent through the admission kernel as creator.
@@ -238,6 +241,9 @@ func (m *Manager) create(ctx context.Context, c Caller, req CreateRequest, branc
 	}
 	if err := m.Admit(c.Principal); err != nil {
 		return nil, nil, fmt.Errorf("%w: %v", ErrForbidden, err)
+	}
+	if err := m.granted(c.Principal, req.App, nil); err != nil {
+		return nil, nil, err
 	}
 	have := Surfaces{Code: app.Repository != "", Database: app.Database != nil, API: len(app.API) > 0}
 	want := have
@@ -420,9 +426,22 @@ func (m *Manager) destinations(app config.ShadowApp, on Surfaces) (map[string]st
 	return out, nil
 }
 
+func (m *Manager) granted(principal, app string, intents []Intent) error {
+	if m.Granted == nil {
+		return nil
+	}
+	if err := m.Granted(principal, app, intents); err != nil {
+		return fmt.Errorf("%w: %v", ErrForbidden, err)
+	}
+	return nil
+}
+
 // checkCreator refuses work of an author who was quarantined, revoked or
 // enrolled again since the session was created.
 func (m *Manager) checkCreator(s *Session) error {
+	if err := m.granted(s.CreatedBy, s.App, s.Intents); err != nil {
+		return err
+	}
 	if err := m.Admit(s.CreatedBy); err != nil {
 		return fmt.Errorf("%w: %v", ErrForbidden, err)
 	}

@@ -397,3 +397,19 @@ func TestStdioProxyHasOneClock(t *testing.T) {
 		}
 	}
 }
+
+// allow_tools also covers tools that count as read-only.
+func TestStdioAllowTools(t *testing.T) {
+	w := newStdioWorld(t)
+	target := config.TargetConfig{AllowTools: config.AllowList{"other"}}
+	for name, effects := range map[string]map[string]string{"write": nil, "read": {"pay": "read_only"}} {
+		target.ToolEffects = effects
+		if a := w.session(target, pay(`{"amount":1}`))[0]; !a.says("choose_other_approach", "tool_not_allowed") || len(w.sent) != 0 {
+			t.Errorf("%s: %s, sent %v", name, a.raw, w.sent)
+		}
+	}
+	target.AllowTools = config.AllowList{"pay"}
+	if a := w.session(target, pay(`{"amount":1}`))[0]; a.Result.IsError || len(w.sent) != 1 {
+		t.Errorf("%s, sent %v", a.raw, w.sent)
+	}
+}

@@ -146,7 +146,7 @@ func Digest(prefix string, v any) string {
 
 // PolicyRevision digests the decision-relevant configuration of a target.
 func PolicyRevision(target config.TargetConfig) string {
-	return Digest("pr1:", map[string]any{
+	rev := map[string]any{
 		"policy":           target.Policy,
 		"require_approval": target.RequireApproval,
 		"effect":           target.Effect,
@@ -154,7 +154,16 @@ func PolicyRevision(target config.TargetConfig) string {
 		"read_only_routes": target.ReadOnlyRoutes,
 		"guards":           target.Guards,
 		"ifc":              target.IFC,
-	})
+	}
+	// Only where they are in force, so that no revision of a version 1 target
+	// changes with an upgrade.
+	if target.AllowRoutes != nil {
+		rev["allow_routes"] = target.AllowRoutes
+	}
+	if target.AllowTools != nil {
+		rev["allow_tools"] = target.AllowTools
+	}
+	return Digest("pr1:", rev)
 }
 
 // ObservedToolDefinition returns the digest of tool's definition in the

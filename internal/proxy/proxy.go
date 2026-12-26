@@ -645,6 +645,10 @@ func (p *Proxy) Serve(ctx context.Context, clientIn io.Reader, clientOut io.Writ
 				}
 			}
 
+			if p.cfg != nil && !p.cfg.Targets[p.scope].AllowsTool(params.Name) {
+				_ = writeClientJSON(toolErrorResponse(req.ID, map[string]any{"error": feedback.CodeToolNotAllowed}))
+				continue
+			}
 			if p.IsReadOnly(params.Name) {
 				respLine, err := roundTripDownstream(ctx, req.ID, rawLine)
 				if err != nil {
