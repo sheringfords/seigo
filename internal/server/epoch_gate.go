@@ -170,17 +170,13 @@ func (s *Server) failCancelledIntents(ctx context.Context, session string) error
 			if run.State != from {
 				continue
 			}
-			ok, err := s.store.TransitionRunState(ctx, run.ID, from, store.StateFailed, "epoch abandoned before dispatch", s.nowUTC())
-			if err != nil {
+			if _, err := s.store.TransitionWithEvent(ctx, s.identity, run.ID, from, store.StateFailed, "epoch abandoned before dispatch", s.nowUTC(), proof.Event{
+				RunID: run.ID, ActionName: run.ActionName, IdempotencyKey: run.IdempotencyKey,
+				EventType: EventEpochAbandoned, TimestampUTC: s.nowUTC(), Actor: "epoch-abandonment",
+				Summary: fmt.Sprintf("epoch %d of session %s abandoned; intent cancelled before dispatch", in.Epoch, session),
+				Details: map[string]any{"session": session, "epoch": in.Epoch},
+			}); err != nil {
 				return err
-			}
-			if ok {
-				_, _ = s.store.AppendEvent(ctx, s.identity, proof.Event{
-					RunID: run.ID, ActionName: run.ActionName, IdempotencyKey: run.IdempotencyKey,
-					EventType: EventEpochAbandoned, TimestampUTC: s.nowUTC(), Actor: "epoch-abandonment",
-					Summary: fmt.Sprintf("epoch %d of session %s abandoned; intent cancelled before dispatch", in.Epoch, session),
-					Details: map[string]any{"session": session, "epoch": in.Epoch},
-				})
 			}
 		}
 	}
@@ -226,12 +222,11 @@ func (s *Server) recoverEpochAbandonments(ctx context.Context) error {
 		sessions = append(sessions, k)
 	}
 	slices.Sort(sessions)
+	var errs []error
 	for _, session := range sessions {
-		if err := s.failCancelledIntents(ctx, session); err != nil {
-			return err
-		}
+		errs = append(errs, s.sweepRow(ctx, epoch.AbandonNamespace, session, func() error { return s.failCancelledIntents(ctx, session) }))
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 // admitSemantics computes the run's semantic snapshot and binds its epoch

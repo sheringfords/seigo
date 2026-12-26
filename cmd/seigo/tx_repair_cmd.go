@@ -42,9 +42,9 @@ func txPrint(v any) {
 }
 
 // txRepair exits 0 only when the repair is complete.
-func txRepair(coord *tx.Coordinator, be store.Backend, id *proof.Identity, txID, step, reason, actor string, allowUnverified, planOnly bool) int {
+func txRepair(coord *tx.Coordinator, be store.Backend, id *proof.Identity, txID, step, reason, actor string, allowUnverified, acceptOrphans, planOnly bool) int {
 	if txID == "" || step == "" || (!planOnly && strings.TrimSpace(reason) == "") {
-		fmt.Fprintln(os.Stderr, "usage: seigo tx repair <tx-id> --step <failed-step> --reason \"...\" [--allow-unverified] [--actor <label>]\n       seigo tx repair <tx-id> --step <failed-step> --plan")
+		fmt.Fprintln(os.Stderr, "usage: seigo tx repair <tx-id> --step <failed-step> --reason \"...\" [--allow-unverified] [--accept-orphans] [--actor <label>]\n       seigo tx repair <tx-id> --step <failed-step> --plan")
 		return 2
 	}
 	if planOnly {
@@ -52,7 +52,7 @@ func txRepair(coord *tx.Coordinator, be store.Backend, id *proof.Identity, txID,
 		if err != nil {
 			return txFail(err)
 		}
-		plan, err := tx.PlanFor(s, step)
+		plan, err := coord.PlanFor(context.Background(), s, step)
 		if err != nil {
 			return txFail(err)
 		}
@@ -64,7 +64,7 @@ func txRepair(coord *tx.Coordinator, be store.Backend, id *proof.Identity, txID,
 		return txFail(err)
 	}
 	rep, err := coord.RepairStep(context.Background(), txID, step, reason, tx.RepairOptions{
-		Compensate: tx.EngineCompensatorWithOptions(eng, txID, allowUnverified), IdempotentCompensate: true, Actor: actor,
+		Compensate: tx.EngineCompensatorWithOptions(eng, txID, allowUnverified), IdempotentCompensate: true, AcceptOrphans: acceptOrphans, Actor: actor,
 	})
 	if err != nil {
 		return txFail(err)

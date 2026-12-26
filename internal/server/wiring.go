@@ -22,7 +22,6 @@ import (
 	"github.com/sheringfords/seigo/internal/lease"
 	"github.com/sheringfords/seigo/internal/memory"
 	"github.com/sheringfords/seigo/internal/notify"
-	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/protocol"
 	"github.com/sheringfords/seigo/internal/shadow"
 	"github.com/sheringfords/seigo/internal/speculate"
@@ -530,12 +529,12 @@ func (s *Server) applyWebhookCallback(w http.ResponseWriter, r *http.Request, ca
 	}
 	if callback.Decision == "deny" {
 		denied, err := s.denyRun(r.Context(), run, callback.Approver, "Approval denied by authenticated bridge")
-		if !denied {
-			writeJSON(w, 409, map[string]any{"error": "approval transition conflict"})
+		if err != nil {
+			writeJSON(w, 500, map[string]any{"error": "the denial could not be recorded"})
 			return
 		}
-		if err != nil {
-			writeJSON(w, 500, map[string]any{"error": "denial persisted; audit append failed"})
+		if !denied {
+			writeJSON(w, 409, map[string]any{"error": "approval transition conflict"})
 			return
 		}
 		writeJSON(w, 200, map[string]any{"denied": true, "run_id": run.ID})
@@ -544,15 +543,9 @@ func (s *Server) applyWebhookCallback(w http.ResponseWriter, r *http.Request, ca
 	s.approveRun(w, r, run.ID, approver, callback.Approver, "")
 }
 
-// denyRun refuses a run that waits for approval. denied is true once the
-// denial is stored, even if the audit event is not.
-func (s *Server) denyRun(ctx context.Context, run *store.RunRecord, actor, summary string) (denied bool, err error) {
-	changed, err := s.store.TransitionRunState(ctx, run.ID, store.StateAwaitingApproval, store.StateFailed, "approval denied", s.nowUTC())
-	if err != nil || !changed {
-		return false, errors.Join(errors.New("the run no longer waits for approval"), err)
-	}
-	_, err = s.store.AppendEvent(ctx, s.identity, proof.Event{RunID: run.ID, ActionName: run.ActionName, IdempotencyKey: run.IdempotencyKey, EventType: proof.EventFailed, TimestampUTC: s.nowUTC(), Actor: actor, Summary: summary})
-	return true, err
+// denyRun refuses a run that waits for approval.
+func (s *Server) denyRun(ctx context.Context, run *store.RunRecord, actor, summary string) (bool, error) {
+	return s.store.TransitionWithEvent(ctx, s.identity, run.ID, store.StateAwaitingApproval, store.StateFailed, "approval denied", s.nowUTC(), s.failedEvent(*run, actor, summary))
 }
 
 type gitFenceRequest struct {

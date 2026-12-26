@@ -112,10 +112,11 @@ func (s *Store) ListOpenRuns(ctx context.Context, afterID string, limit int) ([]
 		defer rows.Close()
 		out = out[:0]
 		for rows.Next() {
-			r, err := scanRun(rows)
-			if err != nil {
+			r, err := scanRunRow(rows)
+			if err != nil && (r == nil || r.ID == "") {
 				return err
 			}
+			r.Malformed = err
 			out = append(out, *r)
 		}
 		return rows.Err()
@@ -134,10 +135,11 @@ func (p *PostgresStore) ListOpenRuns(ctx context.Context, afterID string, limit 
 	defer rows.Close()
 	var out []RunRecord
 	for rows.Next() {
-		r, err := scanPGRun(rows)
-		if err != nil {
+		r, err := scanPGRunRow(rows)
+		if err != nil && !errors.Is(err, ErrMalformedRun) {
 			return nil, err
 		}
+		r.Malformed = err
 		out = append(out, *r)
 	}
 	return out, rows.Err()

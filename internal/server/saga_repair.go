@@ -3,8 +3,11 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
+	"strings"
 
+	"github.com/sheringfords/seigo/internal/protocol"
 	"github.com/sheringfords/seigo/internal/tx"
 )
 
@@ -37,12 +40,15 @@ func (s *Server) refuseShellInverses(w http.ResponseWriter, pending []string, ve
 // nothing, also when the saga changed after refuseShellInverses looked at it.
 func (s *Server) inverses(txID string, allowUnverified bool) tx.CompensateFunc {
 	if !s.allowShell {
-		return func(context.Context, tx.Step) error { return errShellActionsDisabled }
+		return func(context.Context, tx.Step) error {
+			return fmt.Errorf("%w: %w", tx.ErrCompensationRejected, errShellActionsDisabled)
+		}
 	}
 	return tx.EngineCompensatorWithOptions(s.engine, txID, allowUnverified)
 }
 
 func writeTxError(w http.ResponseWriter, err error, report any) {
+	retryWhenQuiescent(w, err)
 	status := http.StatusConflict
 	switch {
 	case errors.Is(err, tx.ErrStepNotFound), errors.Is(err, tx.ErrTxNotFound):
@@ -77,6 +83,7 @@ func (s *Server) handleTxRepair(w http.ResponseWriter, r *http.Request) {
 		FailedStepID    string `json:"failed_step_id"`
 		Reason          string `json:"reason"`
 		AllowUnverified bool   `json:"allow_unverified"`
+		AcceptOrphans   bool   `json:"accept_orphans"`
 		PlanOnly        bool   `json:"plan_only"`
 	}
 	if !decodeWiringBody(w, r, &req) {
@@ -86,7 +93,7 @@ func (s *Server) handleTxRepair(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	plan, err := tx.PlanFor(saga, req.FailedStepID)
+	plan, err := s.txCoord.PlanFor(r.Context(), saga, req.FailedStepID)
 	if err != nil {
 		writeTxError(w, err, nil)
 		return
@@ -113,6 +120,7 @@ func (s *Server) handleTxRepair(w http.ResponseWriter, r *http.Request) {
 	rep, err := s.txCoord.RepairStep(context.WithoutCancel(r.Context()), saga.TxID, req.FailedStepID, req.Reason, tx.RepairOptions{
 		Compensate:           s.inverses(saga.TxID, req.AllowUnverified),
 		IdempotentCompensate: true, // it looks up the durable runs of earlier attempts first
+		AcceptOrphans:        req.AcceptOrphans,
 		Actor:                operatorActor(principal),
 	})
 	if err != nil {
@@ -120,6 +128,59 @@ func (s *Server) handleTxRepair(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, rep)
+}
+
+// stepRunKey is the key under which the store has the run of a saga step whose
+// caller sends st.OperationKey as its explicit key. With authentication that
+// key is bound to the principal that sends it, so the step has to name it.
+func stepRunKey(enforced bool, tenant string, st tx.Step, principal string) (string, error) {
+	key := strings.TrimSpace(st.OperationKey)
+	if key == "" {
+		return "", nil
+	}
+	transport, rest, _ := strings.Cut(st.Action, ":")
+	target, _, _ := strings.Cut(rest, ":")
+	if enforced && (transport == "http" || transport == "mcp-http") && target != "" {
+		if principal = strings.TrimSpace(principal); principal == "" {
+			return "", errors.New("operation_key needs operation_principal, the principal that sends the step's call")
+		}
+		if transport == "mcp-http" {
+			target = "mcp:" + target
+		}
+		var err error
+		if key, err = protocol.CanonicalKey(protocol.KeyInput{Principal: principal, Target: target, ExplicitKey: key}); err != nil {
+			return "", err
+		}
+	}
+	return scopedIdempotencyKey(tenant, key), nil
+}
+
+// handleTxAttachRun names the run of a step that is not committed, whatever its
+// state, so that compensation takes the run into account.
+func (s *Server) handleTxAttachRun(w http.ResponseWriter, r *http.Request) {
+	principal, ok := s.requireRole(w, r, RoleOperator)
+	if !ok {
+		return
+	}
+	var req struct {
+		RunID string `json:"run_id"`
+	}
+	if !decodeWiringBody(w, r, &req) {
+		return
+	}
+	saga, ok := s.sagaForCaller(w, r, principal)
+	if !ok {
+		return
+	}
+	run, ok := s.loadVisibleRun(w, r, principal, strings.TrimSpace(req.RunID))
+	if !ok {
+		return
+	}
+	if err := s.txCoord.AttachRun(r.Context(), saga.TxID, r.PathValue("step"), run.ID); err != nil {
+		writeTxError(w, err, nil)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"attached": run.ID, "step_id": r.PathValue("step"), "run_state": run.State})
 }
 
 // handleTxResolveStep settles a step held in COMPENSATION_UNCERTAIN: an

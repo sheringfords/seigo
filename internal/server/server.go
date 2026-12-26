@@ -10,10 +10,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/sheringfords/seigo/internal/admission"
@@ -151,6 +153,7 @@ type Server struct {
 	shadow         *shadow.Manager
 	shadowCaptures *captureQueue
 	warnings       io.Writer
+	skippedRows    sync.Map // rows that recovery could not read and has logged
 
 	// testHookBeforeExecGuards is nil outside tests.
 	testHookBeforeExecGuards func(store.RunRecord)
@@ -179,7 +182,9 @@ func New(opts Options) *Server {
 		cfg := opts.Config
 		txCoord.SetEffectResolver(func(action string) string { return cfg.Actions[action].Effect })
 	}
+	// One kernel for the process: with two, a limit kept in memory counts twice.
 	gk := guard.New(opts.Store, opts.Identity)
+	eng.Guards = gk
 	maxBody := opts.MaxBodyBytes
 	if maxBody <= 0 {
 		maxBody = DefaultMaxBodyBytes
@@ -385,6 +390,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /v1/tx/{id}/compensate", s.handleTxCompensate)
 	s.mux.HandleFunc("POST /v1/tx/{id}/repair", s.handleTxRepair)
 	s.mux.HandleFunc("POST /v1/tx/{id}/steps/{step}/resolve", s.handleTxResolveStep)
+	s.mux.HandleFunc("POST /v1/tx/{id}/steps/{step}/run", s.handleTxAttachRun)
 	s.mux.HandleFunc("POST /v1/quarantine", s.handleQuarantine)
 	s.mux.HandleFunc("GET /v1/quarantine", s.handleQuarantineStatus)
 	s.mux.HandleFunc("POST /v1/leases", s.handleLeaseIssue)
@@ -747,11 +753,20 @@ func (s *Server) handleReconcileRun(w http.ResponseWriter, r *http.Request) {
 		Actor:       actor,
 	})
 	if err != nil {
+		retryWhenQuiescent(w, err)
 		writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error()})
 		return
 	}
 	s.runEpochs().Settle(r.Context(), *run)
 	writeJSON(w, http.StatusOK, map[string]any{"run": redactRunRecord(*run)})
+}
+
+// retryWhenQuiescent says when a run that may still act can be settled.
+func retryWhenQuiescent(w http.ResponseWriter, err error) {
+	var nq *engine.NotQuiescentError
+	if errors.As(err, &nq) {
+		w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(nq.Wait.Seconds()))))
+	}
 }
 
 func (s *Server) handleProbeRun(w http.ResponseWriter, r *http.Request) {
@@ -788,6 +803,7 @@ func (s *Server) handleProbeRun(w http.ResponseWriter, r *http.Request) {
 
 	res, err := s.engine.AutoReconcileWithDriver(r.Context(), id, drv)
 	if err != nil {
+		retryWhenQuiescent(w, err)
 		status := http.StatusConflict
 		if errors.Is(err, engine.ErrProbeInconclusive) {
 			status = http.StatusBadGateway
@@ -1313,16 +1329,7 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if polRes.Decision == policy.DecisionRequireApproval {
-		ok, err := s.store.TransitionRunState(r.Context(), run.ID, engine.StatePending, engine.StateAwaitingApproval, "", s.nowUTC())
-		if err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": fmt.Sprintf("persist awaiting_approval: %v", err)})
-			return
-		}
-		if !ok {
-			writeJSON(w, http.StatusConflict, map[string]any{"error": "concurrent state transition", "run_id": run.ID})
-			return
-		}
-		if _, err := s.store.AppendEvent(r.Context(), s.identity, proof.Event{
+		ok, err := s.store.TransitionWithEvent(r.Context(), s.identity, run.ID, engine.StatePending, engine.StateAwaitingApproval, "", s.nowUTC(), proof.Event{
 			RunID:          run.ID,
 			ActionName:     run.ActionName,
 			IdempotencyKey: run.IdempotencyKey,
@@ -1330,8 +1337,13 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 			TimestampUTC:   s.nowUTC(),
 			Actor:          "http-proxy",
 			Summary:        fmt.Sprintf("Approval required (%s)", polRes.Reason),
-		}); err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": fmt.Sprintf("persist approval_requested: %v", err)})
+		})
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": fmt.Sprintf("persist awaiting_approval: %v", err)})
+			return
+		}
+		if !ok {
+			writeJSON(w, http.StatusConflict, map[string]any{"error": "concurrent state transition", "run_id": run.ID})
 			return
 		}
 		w.Header().Set("X-Seigo-Run-Id", run.ID)
@@ -1810,12 +1822,7 @@ func (s *Server) dispatchRESTClaimed(
 		run.UpdatedAt = s.nowUTC()
 		finCtx, finCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer finCancel()
-		_ = s.completeDispatched(finCtx, run)
-		_, _ = s.store.AppendEvent(finCtx, s.identity, proof.Event{
-			RunID: run.ID, ActionName: run.ActionName, IdempotencyKey: run.IdempotencyKey,
-			EventType: proof.EventFailed, TimestampUTC: s.nowUTC(), Actor: "http-proxy",
-			Summary: run.ErrorSummary,
-		})
+		_ = s.completeDispatched(finCtx, run, s.failedEvent(run, "http-proxy", run.ErrorSummary))
 		_ = s.finalizeFencing(gc, false, true)
 		writeJSON(w, http.StatusConflict, map[string]any{"error": "origin_pin_violation", "detail": pinErr.Error(), "run_id": run.ID})
 		return
@@ -1838,7 +1845,7 @@ func (s *Server) dispatchRESTClaimed(
 		run.DispatchPID = 0
 		run.ErrorSummary = g.code + " (not dispatched): " + g.detail
 		run.UpdatedAt = s.nowUTC()
-		_ = s.completeDispatched(finCtx, run)
+		_ = s.completeDispatched(finCtx, run, s.failedEvent(run, "http-proxy", run.ErrorSummary))
 		_ = s.finalizeFencing(gc, false, true)
 		g.write(w, run.ID)
 		return
@@ -1857,6 +1864,7 @@ func (s *Server) dispatchRESTClaimed(
 		RunID: run.ID, ActionName: run.ActionName, IdempotencyKey: run.IdempotencyKey,
 		EventType: proof.EventDispatched, TimestampUTC: s.nowUTC(), Actor: "http-proxy",
 		Summary: fmt.Sprintf("Dispatched %s %s with Idempotency-Key%s", method, proof.RedactTextSecrets(upstreamURL), stampNote),
+		Details: map[string]any{"timeout": targetTimeout(target).String()},
 	}); err != nil {
 		_ = s.finalizeFencing(gc, false, true)
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": fmt.Sprintf("persist dispatched event: %v", err), "run_id": run.ID})
@@ -2055,22 +2063,17 @@ func (s *Server) dispatchRESTClaimed(
 		} else {
 			run.ErrorSummary = fmt.Sprintf("upstream returned non-2xx HTTP %d", statusCode)
 		}
-		if err := s.completeDispatched(finCtx, run); err != nil {
+		if err := s.completeDispatched(finCtx, run, proof.Event{
+			RunID: run.ID, ActionName: run.ActionName, IdempotencyKey: run.IdempotencyKey,
+			EventType: proof.EventFailed, TimestampUTC: s.nowUTC(), Actor: "upstream-http",
+			Summary: run.ErrorSummary,
+		}); err != nil {
 			_ = s.finalizeFencing(gc, false, true)
 			if errors.Is(err, store.ErrLeaseLost) {
 				writeJSON(w, http.StatusConflict, map[string]any{"error": "dispatch_lease_lost", "run_id": run.ID})
 				return
 			}
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": fmt.Sprintf("persist failed run: %v", err), "run_id": run.ID})
-			return
-		}
-		if _, err := s.store.AppendEvent(finCtx, s.identity, proof.Event{
-			RunID: run.ID, ActionName: run.ActionName, IdempotencyKey: run.IdempotencyKey,
-			EventType: proof.EventFailed, TimestampUTC: s.nowUTC(), Actor: "upstream-http",
-			Summary: run.ErrorSummary,
-		}); err != nil {
-			_ = s.finalizeFencing(gc, false, true)
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": fmt.Sprintf("persist failed event: %v", err), "run_id": run.ID})
 			return
 		}
 		_ = s.finalizeFencing(gc, false, true)
@@ -2085,20 +2088,16 @@ func (s *Server) dispatchRESTClaimed(
 	}
 
 	run.State = engine.StateReported
-	if err := s.completeDispatched(finCtx, run); err != nil {
+	if err := s.completeDispatched(finCtx, run, proof.Event{
+		RunID: run.ID, ActionName: run.ActionName, IdempotencyKey: run.IdempotencyKey,
+		EventType: proof.EventTargetReported, TimestampUTC: s.nowUTC(), Actor: "upstream-http",
+		Summary: fmt.Sprintf("Upstream returned HTTP %d", statusCode),
+	}); err != nil {
 		if errors.Is(err, store.ErrLeaseLost) {
 			writeJSON(w, http.StatusConflict, map[string]any{"error": "dispatch_lease_lost", "run_id": run.ID})
 			return
 		}
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": fmt.Sprintf("persist reported run: %v", err), "run_id": run.ID})
-		return
-	}
-	if _, err := s.store.AppendEvent(finCtx, s.identity, proof.Event{
-		RunID: run.ID, ActionName: run.ActionName, IdempotencyKey: run.IdempotencyKey,
-		EventType: proof.EventTargetReported, TimestampUTC: s.nowUTC(), Actor: "upstream-http",
-		Summary: fmt.Sprintf("Upstream returned HTTP %d", statusCode),
-	}); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": fmt.Sprintf("persist target_reported event: %v", err), "run_id": run.ID})
 		return
 	}
 	if fErr := s.finalizeFencing(gc, true, false); fErr != nil {
@@ -2124,9 +2123,16 @@ func (s *Server) dispatchRESTClaimed(
 	_, _ = w.Write(respBody)
 }
 
-func (s *Server) completeDispatched(ctx context.Context, run store.RunRecord) error {
+// failedEvent is the evidence that a run failed, for the transaction that says so.
+func (s *Server) failedEvent(run store.RunRecord, actor, summary string) proof.Event {
+	return proof.Event{RunID: run.ID, ActionName: run.ActionName, IdempotencyKey: run.IdempotencyKey,
+		EventType: proof.EventFailed, TimestampUTC: s.nowUTC(), Actor: actor, Summary: summary}
+}
+
+// completeDispatched stores the outcome of a claimed run and its evidence.
+func (s *Server) completeDispatched(ctx context.Context, run store.RunRecord, evs ...proof.Event) error {
 	if run.DispatchOwner != "" && run.DispatchGeneration > 0 {
-		if err := s.store.CompleteDispatchedRun(ctx, run.DispatchOwner, run.DispatchGeneration, run); err != nil {
+		if err := s.store.CompleteWithEvents(ctx, s.identity, run.DispatchOwner, run.DispatchGeneration, run, evs...); err != nil {
 			return err
 		}
 		if admission.IntentResolved(run.State) {
@@ -2144,12 +2150,7 @@ func (s *Server) completeDispatched(ctx context.Context, run store.RunRecord) er
 // failCorruptRun fails a run awaiting approval whose stored request does not
 // match its admitted input hash.
 func (s *Server) failCorruptRun(ctx context.Context, run store.RunRecord, actor string, cause error) {
-	if ok, _ := s.store.TransitionRunState(ctx, run.ID, engine.StateAwaitingApproval, engine.StateFailed, cause.Error(), s.nowUTC()); ok {
-		_, _ = s.store.AppendEvent(ctx, s.identity, proof.Event{
-			RunID: run.ID, ActionName: run.ActionName, IdempotencyKey: run.IdempotencyKey,
-			EventType: proof.EventFailed, TimestampUTC: s.nowUTC(), Actor: actor, Summary: cause.Error(),
-		})
-	}
+	_, _ = s.store.TransitionWithEvent(ctx, s.identity, run.ID, engine.StateAwaitingApproval, engine.StateFailed, cause.Error(), s.nowUTC(), s.failedEvent(run, actor, cause.Error()))
 }
 
 func (s *Server) dispatchApprovedProxyRun(ctx context.Context, run store.RunRecord, targetName, actor string) (*store.RunRecord, int, error) {
@@ -2193,12 +2194,7 @@ func (s *Server) dispatchApprovedProxyRun(ctx context.Context, run store.RunReco
 	bodyParams, polErr := storedPolicyDeny(target, run.Inputs, storedBody)
 	if polErr != nil {
 		reason := "policy denied at approval time: " + polErr.Error()
-		if ok, _ := s.store.TransitionRunState(ctx, run.ID, engine.StateAwaitingApproval, engine.StateFailed, reason, s.nowUTC()); ok {
-			_, _ = s.store.AppendEvent(ctx, s.identity, proof.Event{
-				RunID: run.ID, ActionName: run.ActionName, IdempotencyKey: run.IdempotencyKey,
-				EventType: proof.EventFailed, TimestampUTC: s.nowUTC(), Actor: actor, Summary: reason,
-			})
-		}
+		_, _ = s.store.TransitionWithEvent(ctx, s.identity, run.ID, engine.StateAwaitingApproval, engine.StateFailed, reason, s.nowUTC(), s.failedEvent(run, actor, reason))
 		updated, _ := s.store.GetRunByID(ctx, run.ID)
 		return updated, http.StatusForbidden, errors.New(reason)
 	}
@@ -2658,21 +2654,17 @@ func (s *Server) handleHTTPMCPProxy(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if polRes.Decision == policy.DecisionRequireApproval {
-		ok, err := s.store.TransitionRunState(r.Context(), run.ID, engine.StatePending, engine.StateAwaitingApproval, "", s.nowUTC())
+		ok, err := s.store.TransitionWithEvent(r.Context(), s.identity, run.ID, engine.StatePending, engine.StateAwaitingApproval, "", s.nowUTC(), proof.Event{
+			RunID: run.ID, ActionName: run.ActionName, IdempotencyKey: run.IdempotencyKey,
+			EventType: proof.EventApprovalRequested, TimestampUTC: s.nowUTC(), Actor: "mcp-http-proxy",
+			Summary: fmt.Sprintf("Approval required (%s)", polRes.Reason),
+		})
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": fmt.Sprintf("persist awaiting_approval: %v", err)})
 			return
 		}
 		if !ok {
 			writeJSON(w, http.StatusConflict, map[string]any{"error": "concurrent state transition", "run_id": run.ID})
-			return
-		}
-		if _, err := s.store.AppendEvent(r.Context(), s.identity, proof.Event{
-			RunID: run.ID, ActionName: run.ActionName, IdempotencyKey: run.IdempotencyKey,
-			EventType: proof.EventApprovalRequested, TimestampUTC: s.nowUTC(), Actor: "mcp-http-proxy",
-			Summary: fmt.Sprintf("Approval required (%s)", polRes.Reason),
-		}); err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": fmt.Sprintf("persist approval_requested: %v", err)})
 			return
 		}
 		w.Header().Set("X-Seigo-Run-Id", run.ID)
@@ -2941,7 +2933,7 @@ func (s *Server) forwardRawPOST(w http.ResponseWriter, r *http.Request, upstream
 }
 
 func (s *Server) failPolicyRun(ctx context.Context, run store.RunRecord, reason string) error {
-	_, err := s.store.TransitionRunState(ctx, run.ID, engine.StatePending, engine.StateFailed, reason, s.nowUTC())
+	_, err := s.store.TransitionWithEvent(ctx, s.identity, run.ID, engine.StatePending, engine.StateFailed, reason, s.nowUTC(), s.failedEvent(run, "seigo", "Refused before dispatch: "+reason))
 	return err
 }
 
@@ -2951,10 +2943,7 @@ func (s *Server) markProxyUncertain(ctx context.Context, run *store.RunRecord, r
 	run.DispatchPID = 0
 	run.ErrorSummary = reason
 	run.UpdatedAt = now
-	if err := s.completeDispatched(ctx, *run); err != nil {
-		return err
-	}
-	if _, err := s.store.AppendEvent(ctx, s.identity, proof.Event{
+	if err := s.completeDispatched(ctx, *run, proof.Event{
 		RunID: run.ID, ActionName: run.ActionName, IdempotencyKey: run.IdempotencyKey,
 		EventType: proof.EventUncertain, TimestampUTC: now, Actor: "http-proxy",
 		Summary: reason,
@@ -3104,13 +3093,21 @@ func (s *Server) handleTxAddStep(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	}
-	var st tx.Step
-	if err := json.Unmarshal(body, &st); err != nil {
+	var req struct {
+		tx.Step
+		OperationPrincipal string `json:"operation_principal"`
+	}
+	if err := json.Unmarshal(body, &req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid JSON"})
 		return
 	}
 	saga, ok := s.sagaForCaller(w, r, principal)
 	if !ok {
+		return
+	}
+	st := req.Step
+	if st.OperationKey, err = stepRunKey(principal.Enforced, memoryTenantOf(saga.TxID), st, req.OperationPrincipal); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	}
 	if err := s.txCoord.AddStep(saga.TxID, st); err != nil {

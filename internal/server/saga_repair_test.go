@@ -252,6 +252,12 @@ func TestTxResolveHeldInverse(t *testing.T) {
 	})
 	t.Run("not applied", func(t *testing.T) {
 		e, _, _ := hold(t)
+		// The request can still arrive: absent now is not absent for good.
+		e.must(t, 409, "POST", "/v1/tx/t1/steps/d/resolve", "op", `{"outcome":"not_applied","reason":"absent"}`)
+		if s, _ := e.s.txCoord.Get("t1"); s.Steps["d"].Resolving != nil || s.Steps["d"].State != tx.StepCompensationUncertain {
+			t.Fatalf("the refused resolution stayed: %+v", s.Steps["d"])
+		}
+		e.s.engine.Now = func() time.Time { return time.Now().Add(time.Hour) }
 		out := e.must(t, 200, "POST", "/v1/tx/t1/steps/d/resolve", "op", `{"outcome":"not_applied","reason":"absent"}`)
 		if out["step_state"] != tx.StepCompensationFailed {
 			t.Fatalf("%v", out)
