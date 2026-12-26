@@ -2530,7 +2530,7 @@ var mutants = []mutant{
 		new:  "!p.confined",
 		pkg:  "./internal/shadow", run: "^TestIsolationSaysWhatTheKernelDoes$",
 	},
-	// Moat phase 1: parallel sessions, the git remote and the execution witness.
+	// Parallel sessions, the git remote and the execution witness.
 	{name: "digest replaces bytes that are not UTF-8", invariant: "SP1", file: "internal/shadow/shadow.go",
 		old: "if !validText(reflect.ValueOf(v)) {",
 		new: "if false && !validText(reflect.ValueOf(v)) {",

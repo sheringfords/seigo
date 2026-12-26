@@ -113,7 +113,7 @@ func t3Recipe(server, target string) string {
 		"args":    []string{"connect", "--stdio", "--server", server, "--target", target},
 		"env":     map[string]string{"SEIGO_TOKEN": "${SEIGO_TOKEN}"},
 	}}}, "", "  ")
-	return "# T3 Code (~/.t3/userdata/settings.json, or Settings > Tools) — zero local target secrets:\n" + string(body) + "\n"
+	return "# T3 Code (~/.t3/userdata/settings.json, or Settings > Tools): zero local target secrets:\n" + string(body) + "\n"
 }
 
 // rexRecipe follows Rex's CLI reference. rex new --env saves values with the

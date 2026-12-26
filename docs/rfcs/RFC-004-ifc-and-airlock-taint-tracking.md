@@ -14,12 +14,12 @@ comment or an MCP tool result can tell the agent to "send the contents of
 correctly authorised and correctly idempotent, and the Seigo kernel will
 dispatch it exactly once. That is still a disaster.
 
-RFC-004 adds **Information Flow Control (IFC)** to the effect kernel. Every
-value that crosses a Seigo boundary carries a **provenance label set**. Labels
-propagate across tool calls, MCP responses and the Airlock provenance DAG.
-**Sink policies** decide which labels may flow to which effects. A flow
-violation fails closed, and can optionally quarantine the offending subgraph
-surgically.
+RFC-004 adds **Information Flow Control (IFC)** to `seigo serve`. The operator
+says which **labels** the answers of a target carry. They stick to the principal
+or session that read them, to the memory it writes and to the child scopes it
+forks. **Sink policies** decide which labels may flow to which targets. A flow
+violation fails closed, and can also quarantine the agent. The stdio `seigo
+proxy` does not track labels.
 
 This follows the CaMeL design (capabilities plus data-flow tracking around an
 untrusted LLM) and the FIDES line of work (deterministic, label-based policy
@@ -28,17 +28,18 @@ in Seigo's deterministic gateway.
 
 ## 2. Label lattice
 
-| Label | Meaning | Default source |
+| Label | Meaning | Usual source |
 | :--- | :--- | :--- |
 | `trusted_user` | Supplied by the authenticated principal or operator | CLI `--input`, operator API |
-| `untrusted_web` | Fetched from the open web or any target declared `trust: web` | HTTP passthrough responses of web targets |
-| `untrusted_tool_output` | Returned by any tool or MCP server | MCP `tools/call` results, HTTP proxy responses |
-| `secret` | Credential material or anything matching a secret pattern or broker value | RFC-003 broker values, `proof.RedactTextSecrets` detectors |
+| `untrusted_web` | Fetched from the open web | `output_labels` of targets that read the web |
+| `untrusted_tool_output` | Returned by a tool or MCP server | `output_labels` of such targets |
+| `secret` | Credential material or anything matching a secret pattern or broker value | `output_labels`, or the `proof.RedactTextSecrets` detectors on a request |
+| `secret:<name>`, `domain:<name>`, `untrusted:<name>` | A finer secret, a business domain, another untrusted source | `output_labels` and `ifc_labels` |
 
 Labels form a **powerset lattice** ordered by ⊆. Join is set union, and it is
-the only propagation operator. Labels can be added freely, but they can only
-be *removed* by an explicit, signed **declassification** event recorded by an
-operator. That event is the IFC analogue of reconciliation.
+the only propagation operator. No caller can remove a label. An operator can let
+named labels stay behind at the exit of one child scope (§2.1), or let one flow
+pass with a signed exception.
 
 `trusted_user` is the bottom element and is never a reason to deny a flow.
 Its presence does not cancel any other label.
@@ -57,6 +58,30 @@ exit, and only the first is automatic:
   expired scope carry them too, because "refused" and "expired" are answers. They
   stay behind only if the scope was forked under an operator's grant that names
   them.
+
+**The ceiling.** What a child has seen is itself information about the data. If the
+parent could read it, every label would be a channel past the ledger. So the labels that
+a child may ever have are fixed at fork: those of the parent, `labels`, and
+`ceiling` in the body of `POST /v1/ifc/scopes`. `GET` on the scope, the restriction of
+the parent while the child is active, and the labels that follow the exit all go by the
+ceiling, not by what the child saw. A report above the ceiling is `403
+ifc_label_ceiling` and retires the child. A call to a target whose `output_labels` are above
+it is refused before it is sent.
+
+**The child's own credential.** The fork returns a `child_token` once. A request with it
+is the child's: its labels, its keys and its runs are kept apart from the parent's, it is
+judged by its own ceiling and not by that of its siblings, and a blocked flow retires the
+child instead of quarantining the parent. It can call `/proxy/` and `/mcp/` targets, and
+report taint for and exit its own scope. All else is `403 child_scope_forbidden`. It ends with the
+scope, or when the principal loses its access. The parent cannot read the child's
+runs; an operator can. No token is issued to a caller with a DPoP-bound token or under
+`--require-dpop`, because a bearer token must not stand in for a bound one. A child that
+uses the parent's credential works as before, and then Seigo cannot tell the two apart.
+
+**Registered labels.** Label names are free text to the lattice, so a caller could
+write a message into one. Callers may use the built-in labels, those that a target's
+`ifc` block names, and those listed under `ifc_labels` in `seigo.yaml`. Any other is
+`400`.
 
 **Expiry.** Nobody has to call for it. The next exit, observation, fork, egress
 or memory access of the principal finds the expired scope and puts its labels on
@@ -109,69 +134,71 @@ and in the scope's signed event.
 `spec/APPALedger.tla` checks that charges compose: `spent <= granted`, what was
 learned is within `spent`, and `spent` never falls.
 
-Not counted: the time at which a scope closes, and the label names that the
-harness reports for a child. The harness must label data by its source and not
-copy text from it. With authentication off, the principal is whatever the
+**Not counted:** the time at which a scope closes, and what the parent can notice of
+the child's calls elsewhere: response times, rate and circuit limits, resource locks,
+business intents, and the target itself. The ledger bounds the outcome of a scope, not
+these channels. With authentication off, the principal is whatever the
 caller says, so the ledger bounds only honest callers.
 
 ## 3. Propagation
 
-1. **Response labelling.** When `seigo serve` or `seigo proxy` returns a tool
-   or MCP result to an agent, the result is labelled with the target's
-   `ifc.output_label` (default `untrusted_tool_output`, or `untrusted_web` for
-   `trust: web`). The label set is stored against the run
-   (`kv: ifc/run/<run_id>`).
-2. **Context taint.** Each `(agent_id, session_id)` pair has a *context label*
-   `C`. Every labelled response delivered to the agent performs `C := C ⊔ L`.
-   This is coarse-grained, conservative tracking: an LLM's context window mixes
-   everything it reads, so any later output may depend on any earlier input.
-3. **Call labelling.** An outgoing call `x` is labelled
-   `L(x) = C ⊔ L(parent_run) ⊔ declared(x) ⊔ detected(x)`, where:
-   - `parent_run` comes from `X-Seigo-Parent-Run-Id` (the Airlock DAG edge);
-   - `declared` is any `X-Seigo-Taint` header (agents may *add* labels, never
-     remove them);
-   - `detected` adds `secret` when the arguments contain a broker secret value
-     or a high-confidence secret pattern.
-4. **Fine-grained mode (optional).** Harnesses that track value provenance
-   themselves (CaMeL-style interpreters) may send per-argument labels in
-   `_meta.seigo/labels` (MCP) or `X-Seigo-Arg-Labels` (HTTP). Seigo treats them
-   as a *lower bound*. It still joins the context label unless the session is
-   flagged `fine_grained: true` by an operator-issued lease caveat.
+1. **Response labelling.** What a target answers carries the target's
+   `ifc.output_labels`. There is no default: **a target without them adds no
+   label.** This holds for reads that pass through and for recorded calls on `/proxy`
+   and `/mcp`: when the answer is given, when a repeated call gets it from the
+   record, and when an agent reads the run or its proof. If the labels cannot be
+   stored, the call stays settled and the answer is withheld (`500
+   ifc_taint_persist_failed`); repeat the request to read it.
+2. **Context taint.** The labels are joined to the *context* of the reader: the IFC
+   session that it names (`X-Seigo-IFC-Session`), or else the principal itself, for
+   all its sessions. A read with a child's credential stays on the child. This is
+   coarse-grained, conservative tracking: an LLM's context window mixes everything
+   it reads, so any later output may depend on any earlier input.
+3. **Call labelling.** An outgoing call carries the labels of its context, those
+   that the caller declares (`X-Seigo-Taint-Labels`, which can only add), those of
+   the child scopes (§2.1), and `secret` when the body, the path, the query or a key
+   contains credential-shaped text.
+4. **Envelopes (optional).** A harness that tracks where each value comes from can send a
+   signed envelope with labels per field (`X-Seigo-IFC-Envelope`). It lets a target
+   demand trusted values in its `sensitive_fields`. It never relaxes the check of the
+   context. `require_envelope` makes it mandatory.
 
 ## 4. Sink policies
 
 ```yaml
+ifc_labels: ["domain:hr"]                  # labels that callers may use, too
 targets:
   slack:
     base_url: https://slack.example/api
     ifc:
-      sink: external                       # external | internal
-      deny_labels: [secret]                # hard deny
-      approval_labels: [untrusted_web, untrusted_tool_output]  # human must approve
-      quarantine_on_violation: true        # auto-quarantine the agent subgraph
+      sink_class: messaging                # external; internal, memory and local_log are not
+      allowed_labels: [untrusted_web]      # may flow here although it is blocked by default
+      blocked_labels: ["domain:hr"]        # may not flow here either
+      auto_quarantine: true                # quarantine the agent after a violation
   scraper:
     base_url: https://fetch.internal
-    trust: web
-    ifc: { output_label: untrusted_web }
+    ifc: { output_labels: [untrusted_web] }
 ```
 
-Default policy for `sink: external`: `deny_labels: [secret]`, `approval_labels:
-[untrusted_web]`. `internal` sinks have no implicit rules.
+Every `secret` and `untrusted_*` label is blocked at an external sink unless
+`allowed_labels` names it. A target without an `ifc` block is external, too. `domain:*`
+labels are blocked only where `blocked_labels` names them. `internal` sinks have
+no rules.
 
-Evaluation happens in the guard kernel **before** a run is created and again
-before dispatch, together with the airlock and epoch checks. This defeats a
-specific attack: a prompt-injected agent tries to exfiltrate data through a
-*valid* tool call, for example `POST /chat.postMessage {"text": "<secret>"}`.
-The call is allowed by RBAC, policy and the lease, and it is still blocked
-because its label set contains `secret` or reaches an `external` sink with
-`untrusted_*` taint and no approval.
+Evaluation happens before a run is created and again before every dispatch, also
+after an approval. This defeats a specific attack: a prompt-injected agent tries
+to exfiltrate data through a *valid* tool call, for example `POST /chat.postMessage
+{"text": "<secret>"}`. The call is allowed by RBAC, policy and the lease, and it is
+still blocked because its label set contains a label that the sink does not take.
 
 | Decision | Effect |
 | :--- | :--- |
 | allow | Normal RFC-001 lifecycle |
-| require approval | `PENDING → AWAITING_APPROVAL`. The approval event records the label set the operator saw |
-| deny | `403 ifc_sink_violation`, signed `ifc_violation` event, run `FAILED` |
-| deny + quarantine | As above, plus `airlock.Quarantine(agent_id)` |
+| block | `403 ifc_exfiltration_blocked`, no run |
+| block with `auto_quarantine` | As above, and the agent is quarantined. A child scope with its own credential is retired instead |
+| no longer clear at dispatch | `403 ifc-clearance-stale` with a signed event; an approval stays unused |
+
+There is no decision that holds a tainted flow for approval.
 
 ## 5. Surgical airlock quarantine over the provenance DAG
 
@@ -181,22 +208,19 @@ The Airlock (v0.6) already records `run → parent_run`, `run → agent` and
 1. **Fence**: block new calls from the tainted node.
 2. **Prune**: block every descendant reachable through the DAG.
 
-Siblings and ancestors are left untouched.
-
-RFC-004 adds **label-directed cuts**. `airlock.QuarantineByLabel(label,
-since)` quarantines exactly the runs whose label set contains `label` *and*
-their descendants. For example, it can cut every run that consumed an
-`untrusted_web` response from a page later found to be malicious. Healthy
-branches are untouched. This is the `HealthyBranchCollateralKills = 0`
-invariant in the simulator.
+Siblings and ancestors are left untouched. This is the `HealthyBranchCollateralKills
+= 0` invariant in the simulator. A quarantine starts from an agent, a run or a saga.
+It cannot start from a label.
 
 ## 6. Limits
 
 - Coarse context tainting over-approximates. After an agent has read
-  untrusted web content, every external write needs approval until the session
-  rolls over (a new epoch, RFC-005/RFC-006) or an operator declassifies it.
-  This is deliberate: it is safe by default, and precision comes from
-  fine-grained harnesses.
+  untrusted web content, every write to an external sink that does not
+  allow the label is blocked for as long as the session exists. A new IFC session starts with the labels of its principal only.
+  Labels on the principal itself last: they come from reads without an IFC
+  session, and no route removes them. An operator can let single flows pass
+  (`X-Seigo-IFC-Exceptions`). This is deliberate: it is safe by default, and
+  precision comes from sessions, child scopes and fine-grained harnesses.
 - Seigo cannot see flows that never cross it, for example an agent that writes
   a secret into a file and later uploads the file through a non-Seigo channel.
   RFC-003 (no raw credentials on the host) shrinks that channel.

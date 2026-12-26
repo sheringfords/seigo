@@ -37,7 +37,7 @@ import (
 )
 
 // version is overridable at build time via -ldflags "-X main.version=..."
-var version = "0.8.0-dev"
+var version = "1.2.0-dev"
 
 var (
 	globalStateDir   string
@@ -187,7 +187,7 @@ func resolveWebhookFlag(subFlag string) string {
 }
 
 func printUsage() {
-	fmt.Print(`Seigo — Crash-safe execution, MCP effect proxy, and reconciliation kernel
+	fmt.Print(`Seigo: Crash-safe execution, MCP effect proxy, and reconciliation kernel
 
 Usage:
   seigo [--state <dir>] [--webhook <url>] <command> [args...]
@@ -221,7 +221,7 @@ Commands:
   seigo doctor --verify-first-op          (send one operation the whole way: gate, approval, retry, evidence; --target and --tool use a running server)
   seigo doctor --remote [--server http://127.0.0.1:7700]   (check a running server for unattended agents; token in SEIGO_TOKEN)
   seigo wrap <claude|codex|cursor|generic> [--scope <name>] [--state <dir>] -- <mcp-cmd> [args...]
-  seigo serve [--listen 127.0.0.1:7700] [--state <dir>] [--dsn postgres://...] [--webhook <url>] [--agent-token <tok>] [--agent-tokens name:tok,...] [--operator-token <tok>] [--allow-insecure-no-auth]
+  seigo serve [--listen 127.0.0.1:7700] [--state <dir>] [--dsn postgres://...] [--webhook <url>] [--agent-token <tok>] [--agent-tokens name:tok,...] [--operator-token <tok>] [--authority-checkpoint <file>] [--allow-insecure-no-auth]
   seigo tx <begin|step|attach|commit-step|commit|compensate|status|list> <tx-id> [flags]
   seigo tx repair <tx-id> --step <failed-step> --reason "..." [--plan] [--allow-unverified] [--accept-orphans]
   seigo tx resolve <tx-id> --step <held-step> --outcome <applied|not_applied> --reason "..."
@@ -931,7 +931,7 @@ func cmdDoctor(args []string) int {
 	privPath := filepath.Join(res.Dir, proof.PrivateKeyFilename)
 	if info, err := os.Stat(privPath); err != nil {
 		if os.IsNotExist(err) {
-			fmt.Printf("Signing Key:     NOT INITIALIZED (%s — will be created on first run/proxy)\n", privPath)
+			fmt.Printf("Signing Key:     NOT INITIALIZED (%s; will be created on first run/proxy)\n", privPath)
 		} else {
 			fmt.Printf("Signing Key:     ERROR (%v)\n", err)
 			okAll = false
@@ -955,7 +955,7 @@ func cmdDoctor(args []string) int {
 	// Check SQLite WAL health.
 	dbPath := filepath.Join(res.Dir, store.DBFilename)
 	if _, err := os.Stat(dbPath); os.IsNotExist(err) {
-		fmt.Printf("SQLite Store:    NOT INITIALIZED (%s — run `seigo init` or `seigo proxy`)\n", dbPath)
+		fmt.Printf("SQLite Store:    NOT INITIALIZED (%s; run `seigo init` or `seigo proxy`)\n", dbPath)
 	} else {
 		st, err := store.Open(res.Dir)
 		if err != nil {

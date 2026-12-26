@@ -55,8 +55,34 @@ where no agent can read it.
 
 **A backup does not know what happened after it.** An effect from that time has
 no run in it, so if an agent repeats the call, Seigo sends it again. Revocations,
-spent budgets, quarantines and used tokens from that time are gone too. A backup
+quarantines and spent APPA budgets from that time are gone too. A backup
 is a last resort; a PostgreSQL replica loses less.
+
+Capability leases and approval tokens do not come back to life. Each belongs to an
+**authority incarnation**, and `seigo serve` begins a new one at every start, and when it
+takes over or regains the leadership of a shared store. What an earlier incarnation issued
+is then refused (`another authority incarnation`): issue leases again, and ask for a new
+approval token.
+
+**Let the server notice a restore.** Start it with `--authority-checkpoint <file>`, on
+another disk or volume than the database, and leave the file out of the backups:
+
+```bash
+seigo serve --state .seigo --authority-checkpoint /var/lib/seigo-anchor/checkpoint.json
+```
+
+The file holds the last incarnation and a mark that the leader raises about once a
+minute. If the database is behind it, `seigo serve` does not start and says so. Servers
+that share a PostgreSQL each have a file of their own. Only the leader renews its file, so
+that of another server finds only a restore to before its own start. A server that is
+added later has no file yet; the first start then asks for the accept flag, too.
+What it cannot do:
+
+- A backup that is less than about a minute old can pass as current. Its leases and
+  approval tokens end all the same.
+- Whoever can change the file and the database can hide a restore.
+- Without the file, only the clock keeps a new incarnation above the forgotten ones, so
+  it must not go back.
 
 1. Stop every `seigo serve`, and keep the damaged state for the investigation.
 2. Put the files back into an empty state directory, for the server's user only:
@@ -70,9 +96,14 @@ is a last resort; a PostgreSQL replica loses less.
 3. Start the server with **new agent tokens**, so that no agent can repeat a call
    yet. Check the record: `seigo list`, and `seigo proof <run> --format json >
    p.json && seigo verify p.json --key backup/signing.pub`.
+   With a checkpoint, the server refuses to start and names an incarnation. Do steps 4
+   and 5 first if agents could reach it, then start it once with
+   `--accept-restored-database <incarnation>`. Remove the flag afterwards: a later
+   restore needs a new answer.
 4. Compare the targets with the last runs. For each effect that a target has and
    Seigo does not, make sure that no agent will ask for it again.
-5. Repeat the revocations and quarantines, then hand out the agents' tokens.
+5. Repeat the revocations and quarantines, issue new leases, then hand out the agents'
+   tokens.
 6. If the damage was an intrusion, change the signing key as well.
 
 Runs that were open in the backup are `UNCERTAIN` or wait for approval after the

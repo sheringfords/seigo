@@ -1,6 +1,83 @@
 # Changelog
 
-## Unreleased (v1.0)
+## 1.2.0
+
+### Added
+
+- **Child scopes have a credential of their own.** `POST /v1/ifc/scopes` returns a
+  `child_token`, once. With it a child can call targets, and taint and exit its own scope,
+  and nothing else. Its keys, runs and labels are kept apart from its parent's. See
+  RFC-004 §2.1.
+- **A label ceiling.** `ceiling` in the fork says which labels the child may still
+  collect. The parent sees the ceiling and not what the child saw.
+- **`ifc_labels`** in `seigo.yaml` registers labels that callers may use.
+- **Authority incarnation.** Leases and approval tokens belong to the incarnation that
+  issued them, and `seigo serve` begins a new one when it starts and when it takes over
+  or regains the leadership. A database that is restored from a backup no longer
+  revives spent ones.
+- **`seigo serve --authority-checkpoint <file>`** keeps a file outside the database that
+  shows when the database was restored. The server then refuses to start without
+  `--accept-restored-database`. See [operations](docs/operations.md#restore).
+- **Sagas see the runs of steps that nobody reported.** A step names its run by
+  `operation_key` (`seigo tx step --key`), or by `POST /v1/tx/{id}/steps/{step}/run`
+  (`seigo tx attach`). Compensation and repair report `unlinked_steps`, about which Seigo
+  knows nothing.
+- `accept_orphans` (`--accept-orphans`) allows a repair that undoes what a retained step
+  was built on.
+- The [security model](docs/security-model.md#the-extension-law) says how extensions
+  may act on a decision: they only tighten, a name that a caller chooses never grants
+  anything, and `auto_approve_if` is the one rule that loosens.
+- 63 more mutants (549 in total). See evidence §2.20 for tests and gaps.
+
+### Changed
+
+- **A restart ends all leases and unused approval tokens.** Issue leases again after each
+  start of `seigo serve` and after a failover. Leases from before the upgrade are
+  refused.
+- **A child scope keeps to its ceiling**, which is its parent's labels and its own
+  `labels` unless the fork names more. A harness that reports other labels later has to
+  declare them as `ceiling`; without that the report is `403 ifc_label_ceiling` and the
+  child is retired. The exit leaves the labels of the ceiling on the parent, also those
+  that the child did not meet.
+- **Unregistered labels are refused** with `400`. Add your own to `ifc_labels`.
+- **Recorded calls carry the target's `output_labels`**, like reads that pass through,
+  also when a repeated call or a look at the run shows the answer again. Without an IFC
+  session the labels stay on the principal for good, and later writes may be blocked.
+- **`failed` and `rolled_back` have to wait.** A run is settled as not applied, by an
+  operator or a probe, only when its request can no longer arrive: 5 seconds after its
+  timeout. Before that the answer is a refusal with `Retry-After`. The same time passes
+  before an inverse gets a new key.
+- **The order around a `pivot` is enforced.** Steps with an effect before it need a
+  `compensate_action`, or `POST /v1/tx/{id}/step` refuses the pivot. The dependencies
+  that follow from the order are added to the DAG.
+- **A pivot whose run may have had an effect counts as committed**, for compensation and
+  for repair, and an open run of any step that would be undone holds both.
+- **An unknown error of an inverse leaves the step `COMPENSATION_UNCERTAIN`.** Only an
+  error that says that nothing was applied allows another attempt.
+- `seigo witness export` refuses a run whose signed events do not show its state. Rows of
+  earlier versions can lack the event.
+- `GET /v1/memory/retrieve` no longer says how many entries were left out because of
+  their labels.
+
+### Fixed
+
+- A state change and its signed event were two writes, so a crash could leave one
+  without the other. They are one transaction now.
+- One row that could not be read stopped the recovery of everything after it. It is
+  skipped and logged once.
+- A resolution of a held step that was interrupted left the run settled and the saga
+  not. The same request now finishes it, and no other can come between.
+- `seigo serve` had two guard kernels, so limits that are kept in memory counted apart.
+- The speculation cache took two large integers for one if they are the same as a
+  floating-point number.
+- `seigo proxy` read the clock of the machine in some places where a test had set
+  another one.
+- The shrinker of the simulator stopped before a schedule was minimal.
+
+## 1.1.0
+
+The first release after 0.7.1. It has all that is listed here and under 0.9 and 0.8,
+which had no release of their own.
 
 ### Added
 
@@ -189,7 +266,7 @@
 - **Removed: the authority incarnation fence** (`MinAuthorityIncarnation`,
   `proof.KeyRing`, `VerifyBundleWithKeyRing`). Nothing ever set an incarnation,
   so it protected nothing. A new signing key is what ends old leases, tokens
-  and witnesses.
+  and witnesses. (1.2.0 has an incarnation that the server does set.)
 - Schema v11 adds indexes. It is applied at the first start, which can take a
   while on a large `runs` table and blocks writes to it.
 - **`POST /v1/tx/{id}/compensate` needs `--allow-shell-actions`** when it has an
@@ -265,7 +342,7 @@
 - Shadow sessions failed on PostgreSQL 16 with `operator is not unique: text ||
   "char"` as soon as the schema was read.
 
-## Unreleased (v0.9)
+## 0.9 (released in 1.1.0)
 
 ### Added
 
@@ -351,7 +428,7 @@
   deleted file), even if a symbol changed too. Declared scopes that name only
   symbols may now be refused. A Git object that cannot be read is an error.
 
-## Unreleased (v0.8)
+## 0.8 (released in 1.1.0)
 
 ### Behaviour changes (may require configuration)
 
