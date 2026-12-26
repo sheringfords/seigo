@@ -6,18 +6,20 @@
 
 - **Child scopes have a credential of their own.** `POST /v1/ifc/scopes` returns a
   `child_token`, once. With it a child can call targets, and taint and exit its own scope,
-  and nothing else. Its keys, runs and labels are kept apart from its parent's. See
+  and nothing else. Its keys, runs and labels are kept apart from its parent's, and it may
+  not name a resource, session, saga, lease or intent that the two would share. See
   RFC-004 §2.1.
 - **A label ceiling.** `ceiling` in the fork says which labels the child may still
   collect. The parent sees the ceiling and not what the child saw.
 - **`ifc_labels`** in `seigo.yaml` registers labels that callers may use.
 - **Authority incarnation.** Leases and approval tokens belong to the incarnation that
   issued them, and `seigo serve` begins a new one when it starts and when it takes over
-  or regains the leadership. A database that is restored from a backup no longer
+  the leadership from another server. A database that is restored from a backup no longer
   revives spent ones.
 - **`seigo serve --authority-checkpoint <file>`** keeps a file outside the database that
   shows when the database was restored. The server then refuses to start without
-  `--accept-restored-database`. See [operations](docs/operations.md#restore).
+  `--accept-restored-database`. While the file cannot be written, leases and approval
+  tokens are refused. See [operations](docs/operations.md#restore).
 - **Sagas see the runs of steps that nobody reported.** A step names its run by
   `operation_key` (`seigo tx step --key`), or by `POST /v1/tx/{id}/steps/{step}/run`
   (`seigo tx attach`). Compensation and repair report `unlinked_steps`, about which Seigo
@@ -41,8 +43,9 @@
   that the child did not meet.
 - **Unregistered labels are refused** with `400`. Add your own to `ifc_labels`.
 - **Recorded calls carry the target's `output_labels`**, like reads that pass through,
-  also when a repeated call or a look at the run shows the answer again. Without an IFC
-  session the labels stay on the principal for good, and later writes may be blocked.
+  also when a repeated call or a look at the run shows the answer again. The
+  labels stay on the principal for good, and later writes may be blocked. Read what is
+  labelled in a child scope if that is a problem.
 - **`failed` and `rolled_back` have to wait.** A run is settled as not applied, by an
   operator or a probe, only when its request can no longer arrive: 5 seconds after its
   timeout. Before that the answer is a refusal with `Retry-After`. The same time passes
@@ -56,6 +59,8 @@
   error that says that nothing was applied allows another attempt.
 - `seigo witness export` refuses a run whose signed events do not show its state. Rows of
   earlier versions can lack the event.
+- The error of a resource conflict no longer names the holder, its epoch or the current
+  version.
 - `GET /v1/memory/retrieve` no longer says how many entries were left out because of
   their labels.
 

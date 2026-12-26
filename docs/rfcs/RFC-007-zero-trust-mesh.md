@@ -19,7 +19,7 @@ PostgreSQL across machines, rather than SQLite WAL on a network filesystem.
 Database rollback can restore consumed nonces and old epochs: invalidate affected
 tokens/approval callbacks and rotate integration keys during disaster recovery.
 Capability leases and approval tokens carry an authority incarnation. The server that
-starts, or that takes over or regains the leadership, begins a new one, which ends all
+starts, or that takes over the leadership from another one, begins a new one, which ends all
 that were issued before. `seigo serve --authority-checkpoint` detects the rollback
 itself (see [operations](../operations.md#restore)).
 

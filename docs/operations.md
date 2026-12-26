@@ -60,8 +60,8 @@ is a last resort; a PostgreSQL replica loses less.
 
 Capability leases and approval tokens do not come back to life. Each belongs to an
 **authority incarnation**, and `seigo serve` begins a new one at every start, and when it
-takes over or regains the leadership of a shared store. What an earlier incarnation issued
-is then refused (`another authority incarnation`): issue leases again, and ask for a new
+leads a shared store after another server did. A failed maintenance sweep does not begin
+one. What an earlier incarnation issued is then refused (`another authority incarnation`): issue leases again, and ask for a new
 approval token.
 
 **Let the server notice a restore.** Start it with `--authority-checkpoint <file>`, on
@@ -76,10 +76,19 @@ minute. If the database is behind it, `seigo serve` does not start and says so. 
 that share a PostgreSQL each have a file of their own. Only the leader renews its file, so
 that of another server finds only a restore to before its own start. A server that is
 added later has no file yet; the first start then asks for the accept flag, too.
-What it cannot do:
+
+If the leader cannot write its file (a full or read-only disk), it says so in its log and
+refuses leases and approval tokens, because a restore would not show what was spent
+since. They work again as soon as the file can be written; none is lost.
+
+What a checkpoint cannot do:
 
 - A backup that is less than about a minute old can pass as current. Its leases and
   approval tokens end all the same.
+- If the database goes back under a running server, as when a standby without the last
+  transactions is promoted, only the checkpoint shows it, at the next mark. Without one,
+  or if the standby lacks less than that, spent leases and approval tokens can work again.
+  Restart every `seigo serve` after a failover of the database.
 - Whoever can change the file and the database can hide a restore.
 - Without the file, only the clock keeps a new incarnation above the forgotten ones, so
   it must not go back.

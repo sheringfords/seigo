@@ -150,13 +150,16 @@ effect passes through Seigo, where the budget is.
   budgets, and effects that came after it. Leases and approval tokens from before the
   restore are refused, because every start of `seigo serve` begins a new authority
   incarnation. The rest is not protected. With `--authority-checkpoint`, `seigo serve`
-  notices the restore and does not start until an operator accepts it. Treat a restore
+  notices the restore and does not start until an operator accepts it. A database that
+  loses transactions under a running server, as in a failover, is noticed only by the
+  checkpoint: restart the servers after one. Treat a restore
   as an incident: [Operations](operations.md#restore) has the steps.
 - That a request "can no longer arrive" is an assumption about the network: the
   timeout of the call plus 5 seconds. A proxy that holds a request for longer breaks it.
 - A run that starts under the key of a saga step after the compensation has begun is
   not seen by it. Stop the workflow before you compensate its saga.
 - A child scope with its own credential still shares things with its parent: response
-  times, limits, resource locks and business intents. These are not equalised.
+  times, limits and the lock that Seigo puts around each `pivot`. These are not
+  equalised. It cannot name a resource, session, saga, lease or intent of its own choice.
 - Copies of `seigo serve` itself, each on its own copy of the store, are not
   detected. Replicas must share one PostgreSQL.
