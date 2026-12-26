@@ -37,6 +37,7 @@ var (
 	ErrRejected    = errors.New("shadow: verification failed")
 	ErrWitness     = errors.New("shadow: the witness is missing, invalid or no longer matches; verify again")
 	ErrEvidence    = errors.New("shadow: an external test engine has not passed this candidate")
+	ErrChanged     = errors.New("shadow: the session was verified again since you looked at it; look at it again")
 	ErrNotApplied  = errors.New("shadow: promotion refused; production is unchanged")
 	// ErrLocalVerify and ErrVerifyRole guard the unsandboxed verify command.
 	ErrLocalVerify = errors.New("shadow: running the verification command on this server is disabled (start it with --allow-local-shadow-verify; the command is not sandboxed)")
@@ -75,6 +76,9 @@ type Caller struct {
 	Enforced  bool // false when the server runs without authentication
 	// Enrollment identifies the workload's current device enrollment, if any.
 	Enrollment string
+	// SeenWitness is the signature of the witness that a steward decided about,
+	// if they said so. Promote refuses a candidate that was verified since.
+	SeenWitness string
 }
 
 // Surfaces says which parts of production a session shadows.
@@ -385,7 +389,8 @@ func matches(want, domain string, v any) bool {
 
 const (
 	witnessSchema = "seigo.shadow-witness.v1"
-	receiptSchema = "seigo.shadow-promotion-receipt.v1"
+	// ReceiptSchema marks the receipt of a promotion.
+	ReceiptSchema = "seigo.shadow-promotion-receipt.v1"
 )
 
 // signWith signs a digest. It takes digest's results, and passes its error on.
@@ -424,13 +429,13 @@ func (w Witness) Verify(pub ed25519.PublicKey) error {
 // Digest names the receipt.
 func (r Receipt) Digest() (string, error) {
 	r.Signature = ""
-	return digest(receiptSchema, r)
+	return digest(ReceiptSchema, r)
 }
 
 // Verify checks the signature with a key the caller already trusts.
 func (r Receipt) Verify(pub ed25519.PublicKey) error {
 	d, err := r.Digest()
-	if err != nil || r.Schema != receiptSchema || !checkSignature(pub, d, r.Signature) {
+	if err != nil || r.Schema != ReceiptSchema || !checkSignature(pub, d, r.Signature) {
 		return errors.New("shadow: invalid promotion receipt")
 	}
 	return nil

@@ -194,7 +194,9 @@ func (s *Server) shadowAction(role string, do func(context.Context, shadow.Calle
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "this request takes no body"})
 			return
 		}
-		sess, err := do(shadowContext(r), s.shadowCaller(p), r.PathValue("id"))
+		caller := s.shadowCaller(p)
+		caller.SeenWitness = r.Header.Get("X-Seigo-Seen-Witness")
+		sess, err := do(shadowContext(r), caller, r.PathValue("id"))
 		s.writeShadow(w, http.StatusOK, sess, err)
 	}
 }
@@ -219,6 +221,7 @@ func (s *Server) writeShadow(w http.ResponseWriter, status int, sess *shadow.Ses
 		{shadow.ErrVerifyRole, 403, "operator_required"},
 		{shadow.ErrForbidden, 403, "forbidden"},
 		{shadow.ErrRejected, 422, "verification_failed"},
+		{shadow.ErrChanged, 409, "session_changed"},
 		{shadow.ErrEvidence, 409, "evidence_required"},
 		{shadow.ErrIncomplete, 409, "promotion_incomplete"},
 		{reconcile.ErrBaseDrift, 409, "base_moved"},
