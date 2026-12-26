@@ -453,8 +453,7 @@ func (n neonBranches) sealBranch(ctx context.Context, uri, name, password string
 		return dbAccess{}, errors.New("shadow: the branch API made a login with more rights than a copy may have")
 	}
 	owner := name + "_owner"
-	db := "DATABASE " + ident(n.database)
-	for _, q := range []string{"CREATE ROLE " + ident(owner) + " NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS", "GRANT " + ident(owner) + " TO CURRENT_USER", "ALTER " + db + " OWNER TO " + ident(owner)} {
+	for _, q := range []string{"CREATE ROLE " + ident(owner) + " NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS", "GRANT " + ident(owner) + " TO CURRENT_USER"} {
 		if err := c.exec(ctx, q); err != nil {
 			return dbAccess{}, fmt.Errorf("shadow: create role: %w", err)
 		}
@@ -462,7 +461,8 @@ func (n neonBranches) sealBranch(ctx context.Context, uri, name, password string
 	if err := c.takeOver(ctx, owner, true); err != nil {
 		return dbAccess{}, err
 	}
-	for _, q := range []string{"ALTER " + db + " CONNECTION LIMIT " + strconv.Itoa(cloneConnections), "GRANT " + ident(owner) + " TO " + ident(name)} {
+	db := "DATABASE " + ident(n.database)
+	for _, q := range []string{"ALTER " + db + " OWNER TO " + ident(owner), "ALTER " + db + " CONNECTION LIMIT " + strconv.Itoa(cloneConnections), "GRANT " + ident(owner) + " TO " + ident(name)} {
 		if err := c.exec(ctx, q); err != nil {
 			return dbAccess{}, fmt.Errorf("shadow: give the copy to its login: %w", err)
 		}
