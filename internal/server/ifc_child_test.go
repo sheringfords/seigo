@@ -134,6 +134,95 @@ func TestChildCredentialIsConfined(t *testing.T) {
 	}
 }
 
+// A child leaves nothing in a place that its parent reads. Without the refusal,
+// the number of the child's calls under one resource key came back in the error
+// of a call of the parent, with no label and no charge.
+func TestChildHasNoSharedNames(t *testing.T) {
+	base, applied := phaseCUpstream(t)
+	e, _ := openPhaseC(t, t.TempDir(), base, applied, labelledMod(base))
+	sid := e.session(t, childParent)
+	_, child := e.forkChild(t, childParent, sid, `"untrusted_web"`)
+	if st, out := e.req(t, "GET", "/proxy/web/page", child, "", nil); st != http.StatusOK {
+		t.Fatalf("child read: %d %v", st, out)
+	}
+	before := applied.Load()
+	for _, h := range childForbiddenHeaders {
+		for path, body := range map[string]string{"/proxy/crm/x": `{"n":1}`, "/mcp/crm": `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"pay","arguments":{"n":1}}}`} {
+			st, out := e.req(t, "POST", path, child, body, map[string]string{h: "7"})
+			wantDeny(t, st, out, "child_scope_forbidden")
+		}
+	}
+	if applied.Load() != before {
+		t.Fatal("a refused call was sent")
+	}
+	if st, out := e.req(t, "POST", "/proxy/crm/x", child, `{"n":1}`, nil); st != http.StatusOK {
+		t.Fatalf("control: the call itself: %d %v", st, out)
+	}
+
+	// Whoever writes a resource, a caller is told that its version is wrong and
+	// not which one is right.
+	write := func(n int) {
+		if st, out := e.req(t, "POST", "/proxy/crm/y", childParent, fmt.Sprintf(`{"n":%d}`, n), map[string]string{"X-Seigo-Resource-Key": "chan", "X-Seigo-IFC-Session": sid}); st != http.StatusOK {
+			t.Fatalf("write %d: %d %v", n, st, out)
+		}
+	}
+	probe := func() string {
+		st, out := e.req(t, "POST", "/proxy/crm/y", childParent, `{"probe":true}`, map[string]string{"X-Seigo-Resource-Key": "chan", "X-Seigo-Expected-Version": "999999", "X-Seigo-IFC-Session": sid})
+		if st != http.StatusConflict || out["error"] != "resource_conflict" {
+			t.Fatalf("probe: %d %v", st, out)
+		}
+		return fmt.Sprint(out["detail"])
+	}
+	write(1)
+	one := probe()
+	write(2)
+	write(3)
+	if three := probe(); three != one {
+		t.Fatalf("the refusal tells how often the resource was written: %q, then %q", one, three)
+	}
+}
+
+// Looking at a run is a read of the session that the caller names, as the first
+// answer was. The principal has the labels in either case: a new session must not
+// be a way to lose them.
+func TestRunReadTaintsItsSession(t *testing.T) {
+	for _, view := range []string{"", "/proof"} {
+		t.Run("run"+view, func(t *testing.T) {
+			base, applied := phaseCUpstream(t)
+			e, _ := openPhaseC(t, t.TempDir(), base, applied, labelledMod(base))
+			// Both are issued before anything is tainted, so neither inherits.
+			first, second := e.session(t, childParent), e.session(t, childParent)
+			labels := func(sid string) ifc.LabelSet {
+				t.Helper()
+				ls, err := e.s.ifcTracker.SessionLabels(context.Background(), ifc.SessionRef{Principal: "worker", SessionID: sid})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return ls
+			}
+			if st, out := e.req(t, "POST", "/proxy/crm/note", childParent, `{"n":1}`, map[string]string{"X-Seigo-IFC-Session": first}); st != http.StatusOK {
+				t.Fatalf("call: %d %v", st, out)
+			}
+			if !labels(first).Contains(ifc.LabelUntrustedWeb) || !labels(second).IsEmpty() {
+				t.Fatalf("control: sessions have %v and %v", labels(first), labels(second))
+			}
+			runs, err := e.st.ListRuns(context.Background(), 10)
+			if err != nil || len(runs) != 1 {
+				t.Fatalf("runs %v %v", runs, err)
+			}
+			if st, out := e.req(t, "GET", "/v1/runs/"+runs[0].ID+view, childParent, "", map[string]string{"X-Seigo-IFC-Session": second}); st != http.StatusOK {
+				t.Fatalf("read: %d %v", st, out)
+			}
+			if !labels(second).Contains(ifc.LabelUntrustedWeb) {
+				t.Fatalf("the session that read the run has %v", labels(second))
+			}
+			if !e.taintOf(t, "worker").Contains(ifc.LabelUntrustedWeb) {
+				t.Fatal("the principal lost the labels")
+			}
+		})
+	}
+}
+
 // A wrong secret, an expired scope and a principal that lost its access are not
 // authenticated.
 func TestChildCredentialEnds(t *testing.T) {
