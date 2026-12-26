@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/sheringfords/seigo/internal/adapters/effect"
+	"github.com/sheringfords/seigo/internal/admission"
 	"github.com/sheringfords/seigo/internal/airlock"
 	"github.com/sheringfords/seigo/internal/alert"
 	"github.com/sheringfords/seigo/internal/config"
@@ -94,6 +95,10 @@ func runCLI(args []string) int {
 		return cmdProxy(args[1:])
 	case "watch":
 		return cmdWatch(args[1:])
+	case "manifest":
+		return cmdManifest(args[1:])
+	case "memory":
+		return cmdMemory(args[1:])
 	case "doctor":
 		return cmdDoctor(args[1:])
 	case "wrap":
@@ -212,6 +217,8 @@ Commands:
   seigo example-target [--listen 127.0.0.1:7701]   (the harmless target of a new seigo.yaml)
   seigo tx <begin|step|commit-step|commit|compensate|repair|resolve|status|list> [args...]
   seigo quarantine <agent-or-run-id> [--reason "..."] [--state <dir>]
+  seigo manifest <show|diff|approve> <target> [--digest <tm1:digest>] [--server <url> | --state <dir>]
+  seigo memory <revoke|influence> <origin> [--server <url>]
   seigo doctor [--state <dir>]
   seigo doctor --verify-first-op          (send one operation the whole way: gate, approval, retry, evidence; --target and --tool use a running server)
   seigo doctor --remote [--server http://127.0.0.1:7700]   (check a running server for unattended agents; token in SEIGO_TOKEN)
@@ -979,6 +986,20 @@ func cmdDoctor(args []string) int {
 	cfgPath := filepath.Join(wd, config.DefaultConfigFile)
 	if cfg, err := config.Load(cfgPath); err == nil {
 		fmt.Printf("Config File:     OK (%s, %d actions)\n", cfgPath, len(cfg.Actions))
+		for target := range cfg.Targets {
+			pinned := false
+			if _, err := os.Stat(dbPath); err == nil {
+				if be, _, err := store.OpenBackend(context.Background(), res.Dir, ""); err == nil {
+					st, err := admission.ReadManifest(context.Background(), be, target)
+					pinned = err == nil && st.Approved != nil
+					_ = be.Close()
+				}
+			}
+			if !pinned {
+				fmt.Printf("Tool Manifest:   WARN target %s has no pinned MCP manifest; review with seigo manifest show %s\n", target, target)
+			}
+		}
+
 		// Not a fault of the installation, so it does not change the exit code.
 		if open := cfg.LeaselessTargets(); len(open) > 0 {
 			fmt.Printf("Agent Authority: WARN every agent token can write to: %s (set guards.require_lease: true to ask for a lease)\n", strings.Join(open, ", "))

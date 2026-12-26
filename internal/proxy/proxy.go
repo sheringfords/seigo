@@ -537,7 +537,7 @@ func (p *Proxy) Serve(ctx context.Context, clientIn io.Reader, clientOut io.Writ
 		}
 		var req rpcMessage
 		if err := json.Unmarshal(rawLine, &req); err != nil {
-			_ = writeClientJSON(rpcFault(req.ID, -32700, "parse error: " + err.Error()))
+			_ = writeClientJSON(rpcFault(req.ID, -32700, "parse error: "+err.Error()))
 			continue
 		}
 		// T15: refuse messages whose meaning depends on the parser
@@ -545,12 +545,12 @@ func (p *Proxy) Serve(ctx context.Context, clientIn io.Reader, clientOut io.Writ
 		// surrogates): Seigo and the downstream server must agree on the
 		// method, tool and arguments.
 		if _, perr := protocol.JCS(rawLine); perr != nil {
-			_ = writeClientJSON(rpcFault(req.ID, -32700, "parse error: ambiguous or non-profile JSON: " + perr.Error()))
+			_ = writeClientJSON(rpcFault(req.ID, -32700, "parse error: ambiguous or non-profile JSON: "+perr.Error()))
 			continue
 		}
 
 		if perr := protocol.CheckExactEnvelopeMembers(rawLine); perr != nil {
-			_ = writeClientJSON(rpcFault(req.ID, -32700, "parse error: " + perr.Error()))
+			_ = writeClientJSON(rpcFault(req.ID, -32700, "parse error: "+perr.Error()))
 			continue
 		}
 
@@ -603,8 +603,8 @@ func (p *Proxy) Serve(ctx context.Context, clientIn io.Reader, clientOut io.Writ
 			}
 			// The client may act only on definitions that were recorded: a
 			// run is pinned to them.
-			if err := admission.RecordToolsList(ctx, p.store, admission.StdioTarget(p.scope), rawLine, "application/json", respLine); err != nil {
-				_ = writeClientJSON(rpcFault(req.ID, -32603, "tools/list withheld: " + err.Error()))
+			if err := admission.RecordToolsList(ctx, p.store, admission.StdioTarget(p.scope), rawLine, "application/json", respLine, p.identity); err != nil {
+				_ = writeClientJSON(rpcFault(req.ID, -32603, "tools/list withheld: "+err.Error()))
 				continue
 			}
 			p.inspectToolsList(respLine)
@@ -615,9 +615,23 @@ func (p *Proxy) Serve(ctx context.Context, clientIn io.Reader, clientOut io.Writ
 		case "tools/call":
 			var params toolCallParams
 			if err := json.Unmarshal(req.Params, &params); err != nil {
-				_ = writeClientJSON(rpcFault(req.ID, -32602, "invalid tools/call params: " + err.Error()))
+				_ = writeClientJSON(rpcFault(req.ID, -32602, "invalid tools/call params: "+err.Error()))
 				continue
 			}
+			if _, err := admission.CheckManifest(ctx, p.store, admission.StdioTarget(p.scope), params.Name, ""); err != nil {
+				_ = writeClientJSON(rpcFault(req.ID, -32000, "manifest_drift"))
+				continue
+			}
+			if p.cfg != nil {
+				if tgt, ok := p.cfg.Targets[p.scope]; ok && tgt.IFC != nil && len(tgt.IFC.SensitiveFields) > 0 {
+					st, err := admission.ReadManifest(ctx, p.store, admission.StdioTarget(p.scope))
+					if err != nil || st.Approved != nil {
+						_ = writeClientJSON(rpcFault(req.ID, -32000, "sensitive arguments require HTTP signed envelopes"))
+						continue
+					}
+				}
+			}
+
 			if p.IsReadOnly(params.Name) {
 				respLine, err := roundTripDownstream(ctx, req.ID, rawLine)
 				if err != nil {
@@ -1137,7 +1151,7 @@ func (p *Proxy) handleExistingProxyRun(
 			p.unmarkActive(existing.ID)
 			_ = p.guards.AbortFence(fenceTok)
 			return toolErrorResponse(reqID, map[string]any{
-				"error": feedback.CodeInFlight,
+				"error":  feedback.CodeInFlight,
 				"run_id": existing.ID, "operation_key": existing.IdempotencyKey, "state": existing.State,
 			})
 		}

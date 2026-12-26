@@ -114,6 +114,7 @@ var codes = map[string]entry{
 	"shadow_only":          {ChooseOtherApproach, "This target accepts writes only through a reviewed shadow session. " + sayOther},
 	"ifc_exfiltration_blocked": {ChooseOtherApproach, "This session has read data that this target must not receive. Nothing was sent. " +
 		"Finish with internal tools or ask the user."},
+	"manifest_drift":            {ChooseOtherApproach, "The MCP tool definitions differ from the approved manifest. Nothing was sent. Ask an operator to review and approve the observed digest."},
 	"semantic_snapshot_drift":   {ChooseOtherApproach, "The target or its rules changed after this call was admitted. Nothing was sent. Tell the user."},
 	"stored_request_corrupt":    {ChooseOtherApproach, "The stored call can no longer be trusted. Nothing was sent. Tell the user."},
 	"business_intent_replanned": {ChooseOtherApproach, "This business action was already admitted under another key. Nothing was sent. Do not plan it again. Tell the user."},

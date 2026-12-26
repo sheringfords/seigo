@@ -27,6 +27,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"regexp"
 	"sort"
@@ -75,11 +76,12 @@ type Registration struct {
 	// calls answer from Seigo's record and not happen twice.
 	ExecutionID string `json:"execution_id"`
 	// CodeSHA256 is the digest of the code. Other code needs another ID.
-	CodeSHA256 string           `json:"code_sha256"`
-	Allow      []Allow          `json:"allow"`
-	MaxCalls   int              `json:"max_calls"`
-	TTLSeconds int              `json:"ttl_seconds,omitempty"`
-	Authority  effect.Authority `json:"authority,omitempty"`
+	CodeSHA256          string            `json:"code_sha256"`
+	ToolManifestDigests map[string]string `json:"tool_manifest_digests,omitempty"`
+	Allow               []Allow           `json:"allow"`
+	MaxCalls            int               `json:"max_calls"`
+	TTLSeconds          int               `json:"ttl_seconds,omitempty"`
+	Authority           effect.Authority  `json:"authority,omitempty"`
 }
 
 var (
@@ -99,6 +101,11 @@ func (r Registration) validate() error {
 		return fmt.Errorf("ttl_seconds must be at most %d", int(maxTTL/time.Second))
 	case len(r.Allow) == 0:
 		return errors.New("allow must name at least one tool or route")
+	}
+	for target, digest := range r.ToolManifestDigests {
+		if target == "" || !strings.HasPrefix(digest, "tm1:") || !sha256Hex.MatchString(strings.TrimPrefix(digest, "tm1:")) {
+			return errors.New("invalid tool_manifest_digests")
+		}
 	}
 	for i, a := range r.Allow {
 		c := effect.Call{Target: a.Target, Tool: a.Tool, Method: a.Method, Path: a.PathPrefix}
@@ -230,7 +237,7 @@ func (g *Gateway) handleRegister(w http.ResponseWriter, r *http.Request) {
 
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if old := g.execs[reg.ExecutionID]; old != nil && old.reg.CodeSHA256 != reg.CodeSHA256 {
+	if old := g.execs[reg.ExecutionID]; old != nil && (old.reg.CodeSHA256 != reg.CodeSHA256 || !maps.Equal(old.reg.ToolManifestDigests, reg.ToolManifestDigests)) {
 		refuse(w, http.StatusConflict, "execution_code_changed", "this execution_id belongs to other code; use a new one")
 		return
 	}
@@ -267,7 +274,7 @@ func (g *Gateway) handleGet(w http.ResponseWriter, r *http.Request) {
 		calls = append(calls, *c)
 	}
 	sort.Slice(calls, func(i, j int) bool { return calls[i].Seq < calls[j].Seq })
-	reply(w, http.StatusOK, map[string]any{"execution_id": e.reg.ExecutionID, "code_sha256": e.reg.CodeSHA256, "tx_id": e.reg.TxID(),
+	reply(w, http.StatusOK, map[string]any{"execution_id": e.reg.ExecutionID, "code_sha256": e.reg.CodeSHA256, "tool_manifest_digests": e.reg.ToolManifestDigests, "tx_id": e.reg.TxID(),
 		"expires_at": e.expires.UTC().Format(time.RFC3339), "revoked": e.revoked, "halted": e.halted, "waiting_for": e.waiting(), "calls": calls})
 }
 
@@ -326,7 +333,13 @@ func (g *Gateway) handleCall(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// The sandbox may hang up. The outcome is still recorded.
-	res, err := g.client.Do(context.WithoutCancel(r.Context()), Key(e.reg.ExecutionID, req.Seq), req.Call, e.reg.Authority, "X-Seigo-Tx-Id", e.reg.TxID())
+	extra := []string{"X-Seigo-Tx-Id", e.reg.TxID(), "X-Seigo-Code-Mode", "true"}
+	if req.Tool != "" {
+		if digest := e.reg.ToolManifestDigests[req.Target]; digest != "" {
+			extra = append(extra, "X-Seigo-Tool-Manifest", digest)
+		}
+	}
+	res, err := g.client.Do(context.WithoutCancel(r.Context()), Key(e.reg.ExecutionID, req.Seq), req.Call, e.reg.Authority, extra...)
 	if err != nil {
 		refuse(w, http.StatusBadRequest, "invalid_call", err.Error())
 		return
