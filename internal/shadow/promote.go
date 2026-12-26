@@ -354,6 +354,9 @@ func (p *promotion) checkWitness() error {
 		!isChanges(w.ChangesDigest, s.Changes) || !isIntents(w.IntentsDigest, s.Intents) {
 		return ErrWitness
 	}
+	if w.DatabaseSkipped != "" && len(s.Changes) > 0 { // changes that no copy has seen
+		return ErrWitness
+	}
 	if s.Surfaces.Code && (w.Build == nil || w.Repository != p.app.Repository || w.TargetRef != p.app.TargetRef) {
 		return ErrWitness
 	}

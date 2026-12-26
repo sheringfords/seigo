@@ -115,6 +115,135 @@ for a fixed text of 6 or more characters under `id` in your `simulate_body`. Wri
 If a second call needs the real ID of the first, promote the first one, and make
 the second in a session of its own.
 
+## How the copies are made
+
+Each session gets a copy for the agent, and each verification makes a fresh one. `branch` under
+`database` says how. Without it, everything works as before.
+
+| `provider` | How | Needs |
+| :--- | :--- | :--- |
+| `dump` (default) | `pg_dump` once per session, `pg_restore` for each copy | `pg_dump` and `pg_restore` |
+| `pg_template` | `CREATE DATABASE ... TEMPLATE ... STRATEGY FILE_COPY` from a golden template | PostgreSQL 18; 15 to 17 with `file_copy_method: copy` |
+| `neon` | A branch of a Neon project, or of a service with the same API | An API key |
+
+SQLite databases are always copied as a file. Every copy is made of the template or of the parent
+branch and never of another copy, so no session sees what an agent wrote in another one. When a
+provider cannot do its work, the session or the verification fails. Seigo does not try another
+provider, and none of them writes to production.
+
+With `pg_template` and `neon`, Seigo compares the schema of every new copy with production's. If they
+differ, the session or the verification is refused. Rows may be older than production's: the promotion checks your invariants on production's own rows again.
+
+Seigo removes the copies when a session ends. If `seigo.yaml` names another provider or address by
+then, it does not touch them and the session stays `cleaned_up: false`. Put the old
+settings back and end the session again.
+
+It also stays `cleaned_up: false` while it is not known whether a copy was made, for example because
+the answer of Neon's API was lost. `unsure_copies` names it. Discard the session again to have Seigo look
+for the copy and remove it. If none turns up for 15 minutes after the attempt, the doubt ends.
+
+### A golden template
+
+```yaml
+database:
+  driver: postgres
+  dsn_env: BILLING_DSN
+  branch:
+    provider: pg_template
+    dsn_env: COPIES_DSN            # a role that may create databases and roles
+    template: billing_golden
+    # file_copy_method: copy       # full copies instead of clones
+```
+
+```bash
+seigo shadow refresh-template --app billing      # once at first, and after each schema change
+```
+
+This command dumps production, restores it on the server of `COPIES_DSN` and puts the result in the
+place of the old template in one step. It runs where you start it, and no caller of
+`seigo serve` can start it. If it fails, the old template stays. It replaces only databases that it made
+itself. Run it again after each promotion that changes the schema, and from cron if the rows should be fresh.
+
+- **Use a server of its own for the copies**, not production's. `STRATEGY FILE_COPY` makes PostgreSQL
+  write checkpoints, and the agent's queries take memory and disk.
+- The template takes no connections: PostgreSQL cannot copy a database that somebody uses. Seigo
+  refuses a template without `IS_TEMPLATE true` and `ALLOW_CONNECTIONS false`. So production itself can
+  never be one.
+- By default Seigo sets `file_copy_method` to `clone`, which needs PostgreSQL 18, and refuses an older
+  server. `clone` shares the blocks of the files until one side changes them. That needs a file system
+  that can do it, such as XFS with reflinks, Btrfs or APFS. `file_copy_method: copy` makes full
+  copies, also with PostgreSQL 15 to 17.
+- As with `dump`, no database of that server may be open to `PUBLIC`.
+- You can also make the template yourself. Its tables must belong to an ordinary role that owns no
+  database, and it must have no foreign server.
+
+### Neon
+
+```yaml
+database:
+  driver: postgres
+  dsn_env: BILLING_DSN             # production, for the schema and the promotion
+  branch:
+    provider: neon
+    api_key_env: NEON_API_KEY
+    project_id: calm-sea-123456
+    parent_branch_id: br-main-123456
+    # api_url: https://console.neon.tech/api/v2
+    # ready_timeout: 2m
+```
+
+- The key is read from the environment only. It is sent to `api_url` and nowhere else: Seigo follows no
+  redirect and uses no proxy from the environment. An error of the API is shown by its status and code, without
+  its text.
+- **A branch has the roles of its parent, with the same passwords.** So Seigo does not hand that login out.
+  The API makes a login that exists on the branch only, and Seigo uses the inherited one once, over
+  verified TLS, to give it the database. No SQL statement contains a password. Seigo asks for a login
+  outside of `neon_superuser` and refuses one that has more rights than a copy needs.
+- **The address for the agent has `sslmode=verify-full` and `sslrootcert=system`.** `psql` and other
+  programs with libpq need version 16 for that. An older one does not connect.
+- All copies of a session start at the same point of the parent. Seigo refuses a branch without one, or
+  with another one. After a schema change in production, start a new session.
+- Seigo deletes a branch only if it has the name and the parent of a copy, and is neither the default branch nor
+  protected. A creation that fails is undone.
+- A branch has a compute of its own. What a compute does without being asked, for example jobs of `pg_cron`,
+  may run there too. Choose a parent without such jobs. A database with a subscription is refused.
+- `verify_command` and an agent on another machine need to reach the branch over the network.
+
+The adapter is tested against a server on the same machine that answers like Neon's API, not against Neon.
+
+### Without a copy
+
+```yaml
+database:
+  skip_unchanged: true
+```
+
+A verification then makes no copy when nothing points to a database change. It makes one if the
+session has any SQL or migration, if the app has `replay`, if no `migrations_dir` is set, or if a changed file
+could be about the database: `*.sql`, `*.prisma`, or a path with a word such as `migration`, `schema`,
+`models` or `db`. The report, the witness and the signed event say that the copy was left out, and why.
+
+This is off by default because only you know what `verify_command` reads. Without a copy
+`SEIGO_SHADOW_DATABASE` is not set, and the invariants are not checked. Tests that need the
+database must fail without it, and not skip themselves.
+
+A session that was started with `git push` gets its first copy when it is verified, because nobody receives a login for one before.
+
+## What a migration did
+
+With PostgreSQL, a verification also records what the change did in its transaction on the copy:
+
+- **locks**: the strongest lock on each table, index and view. `ACCESS EXCLUSIVE` also stops
+  reads until the commit;
+- **rewrites**: tables and indexes that PostgreSQL wrote anew. That takes time with the size of the table, and
+  the lock is held all the while;
+- **rows** inserted, updated and deleted in each table, also by triggers and cascades.
+
+It stands under `migration_telemetry` in the report, in `seigo show` and in Studio, and a signed event
+holds its digest. **It informs you and decides nothing**: no check reads it, and the rules for destructive
+changes are the same with or without it. It does not cover statements with `CONCURRENTLY`, and the time on the
+copy is not the time in production.
+
 ## What an agent's copy is
 
 - The Git clone has the target branch only, not the objects of other sessions.

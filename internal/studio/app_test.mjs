@@ -86,7 +86,17 @@ const held = { id: "run_1", kind: "call", title: hostile, status: "needs approva
 const verified = { id: "00112233445566aa", kind: "session", title: "shadow of billing", status: "ready to promote", state: "VERIFIED", waits: true, promise: "it ran on copies", actions: ["promote", "discard"], created_at: "2026-01-01T00:00:00Z", updated_at: "1" };
 const unknown = { ...held, id: "run_2", status: "outcome unknown", state: "UNCERTAIN", actions: ["probe", "reconcile"] };
 const done = { ...held, id: "run_3", title: "old", status: "done", state: "REPORTED", waits: false, actions: [] };
+const telemetry = {
+  strongest_lock: "ACCESS EXCLUSIVE",
+  locks: [{ relation: "public.invoices", kind: "table", mode: "ACCESS EXCLUSIVE" }, { relation: "public.brand_new", kind: "table", mode: "SHARE", new: true }],
+  rewrites: [{ relation: "public." + hostile, kind: "table" }],
+  rows: [{ relation: "public.invoices", inserted: 0, updated: 7, deleted: 1 }],
+  duration_ms: 12,
+  omitted: 4,
+};
+const skipped = { ...verified, id: "00112233445566bb", status: "open", state: "OPEN", waits: false, actions: [] };
 const details = {
+  "00112233445566bb": { change: skipped, session: { last_verification: { passed: true, at: "2026-01-01T00:00:00Z", database_copy: { made: false, skipped: "no new " + hostile } } } },
   run_1: { change: held, run: { Inputs: { _http_body: hostile }, SemanticSnapshot: '{"policy_rev":"pr1","tool_schema_hash":""}' }, events: [{ timestamp_utc: "x", event_type: "approval_requested", summary: hostile, details: { taint_labels: "pii,secret" } }] },
   run_2: { change: unknown, run: { Inputs: {}, SemanticSnapshot: "" }, events: [] },
   run_3: { change: done, run: { Inputs: {} } },
@@ -95,7 +105,7 @@ const details = {
     session: {
       changes: [{ name: "1.sql", sql: hostile }],
       witness: { signature: "c2ln", issued_at: "2026-01-01T00:00:00Z", key_id: "k" },
-      last_verification: { passed: true, at: "2026-01-01T00:00:00Z", database: { schema_added: ["column " + hostile], tables: { invoices: { rows_before: 3, rows_after: 2 } } }, replay: { total: 2, passed: 1, regressions: [{ request: "GET /x", diffs: ["$.owes differs"] }] } },
+      last_verification: { passed: true, at: "2026-01-01T00:00:00Z", database: { schema_added: ["column " + hostile], tables: { invoices: { rows_before: 3, rows_after: 2 } } }, database_copy: { made: true, base: { provider: "pg_template", source: "shop_golden" } }, migration_telemetry: telemetry, replay: { total: 2, passed: 1, regressions: [{ request: "GET /x", diffs: ["$.owes differs"] }] } },
     },
   },
 };
@@ -152,9 +162,16 @@ const marked = p.byId("waiting").children.map((li) => li.children[0].attributes[
 assert.deepEqual(marked, ["false", "true", "false"]);
 text = p.byId("detail").text;
 for (const want of [hostile, "1 of 2 requests get the same answer.", "GET /x: $.owes differs", "invoices"]) assert.ok(text.includes(want), want);
+for (const want of ["Made with pg_template from shop_golden.", "ACCESS EXCLUSIVE on table public.invoices", "table public." + hostile, "0 inserted, 7 updated, 1 deleted", "4 more entries"]) assert.ok(text.includes(want), want);
+assert.ok(!text.split("Whole record")[0].includes("brand_new"), "nobody waits for a new table");
 await p.click("Promote");
 await p.click("Promote");
 assert.deepEqual([posts().at(-1).path, posts().at(-1).body], ["/api/changes/00112233445566aa/promote", { seen: "c2ln" }]);
+
+await p.run('open("00112233445566bb")');
+text = p.byId("detail").text.split("Whole record")[0];
+assert.ok(text.includes("Skipped: no new " + hostile + "."));
+assert.ok(!text.includes("Locks and rewrites"));
 
 await p.run('open("run_2")');
 await p.click("Settle by hand");

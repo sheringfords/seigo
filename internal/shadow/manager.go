@@ -305,6 +305,14 @@ func (m *Manager) create(ctx context.Context, c Caller, req CreateRequest, branc
 	}
 	if want.Database {
 		s.DatabaseDriver = app.Database.Driver
+		p, err := openBranches(app.Database, m.snapshot(s.ID))
+		if err != nil {
+			return nil, nil, err
+		}
+		s.Copies = &BranchBase{Provider: p.Kind()}
+		if s.Copies.Place, err = p.Place(); err != nil {
+			return nil, nil, err
+		}
 	}
 	if err := m.reserve(ctx, s); err != nil {
 		return nil, nil, err
@@ -320,11 +328,13 @@ func (m *Manager) create(ctx context.Context, c Caller, req CreateRequest, branc
 	}
 	work, cancel := context.WithTimeout(ctx, createTimeout)
 	defer cancel()
-	access, err := m.build(work, app, s)
+	// Nobody gets the login of a pushed session's copy, so none is made here. A
+	// verification makes its own, if the candidate needs one.
+	access, err := m.build(work, app, s, branch == "")
 	var opened *Session // never overwrite s: cleanup needs it when the store fails
 	if err == nil {
 		opened, err = m.update(ctx, s.ID, nonce, func(cur *Session) error {
-			cur.Owners = s.Owners
+			cur.Owners, cur.Copies, cur.Unsure = s.Owners, s.Copies, s.Unsure
 			cur.State, cur.Op = StateOpen, nil
 			cur.TargetRef, cur.BaseSHA = s.TargetRef, s.BaseSHA
 			return m.event(cur, "opened", "seigo", "Shadow copies are ready", map[string]any{"base_sha": cur.BaseSHA})
@@ -343,7 +353,7 @@ func (m *Manager) abandon(app config.ShadowApp, s *Session, nonce, why string) {
 	defer cancel()
 	cleanErr := m.removeResources(ctx, app, s)
 	_, _ = m.update(ctx, s.ID, nonce, func(cur *Session) error {
-		cur.State, cur.Op, cur.CleanedUp = StateDiscarded, nil, cleanErr == nil
+		cur.State, cur.Op, cur.CleanedUp, cur.Unsure = StateDiscarded, nil, cleanErr == nil, s.Unsure
 		return m.event(cur, "discarded", "seigo", why, nil)
 	})
 }
@@ -360,7 +370,7 @@ func parseScopes(raw []string) ([]gitfence.Scope, error) {
 	return out, nil
 }
 
-func (m *Manager) build(ctx context.Context, app config.ShadowApp, s *Session) (*Access, error) {
+func (m *Manager) build(ctx context.Context, app config.ShadowApp, s *Session, copyDB bool) (*Access, error) {
 	access := &Access{}
 	for _, d := range []string{"agent", "server"} {
 		if err := os.MkdirAll(filepath.Join(m.dir(s.ID), d), 0o700); err != nil {
@@ -395,17 +405,13 @@ func (m *Manager) build(ctx context.Context, app config.ShadowApp, s *Session) (
 			return nil, err
 		}
 		conn.close()
-		if s.Owners, err = productionOwners(ctx, db); err != nil { // before the snapshot: a later change is then noticed
-			return nil, err
+		if copyDB {
+			b, err := m.copyDatabase(ctx, app, s, "shadow")
+			if err != nil {
+				return nil, err
+			}
+			access.Driver, access.Database = b.Access.Driver, b.Access.Database
 		}
-		if err := db.snapshot(ctx, m.snapshot(s.ID)); err != nil {
-			return nil, err
-		}
-		a, err := db.clone(ctx, m.snapshot(s.ID), m.dbName(app, s.ID, "shadow"))
-		if err != nil {
-			return nil, err
-		}
-		access.Driver, access.Database = a.Driver, a.Database
 	}
 	return access, nil
 }
@@ -502,24 +508,16 @@ func (m *Manager) removeResources(ctx context.Context, app config.ShadowApp, s *
 	return errors.Join(errs...)
 }
 
-// dropClones removes the PostgreSQL clones from the server that holds them. If
-// the configuration now names another server, a DROP there would find nothing
-// and look like success while the copies of production stay behind.
+// dropClones removes the PostgreSQL clones from the place that holds them.
 func (m *Manager) dropClones(ctx context.Context, app config.ShadowApp, s *Session) error {
-	if app.Database == nil || app.Database.Driver != "postgres" {
-		return errMovedDatabase
-	}
-	db, err := openDatabase(app.Database)
+	p, err := m.branches(app, s)
 	if err != nil {
 		return err
 	}
-	if now, err := db.identity(); err != nil || now != s.Destinations["database"] {
-		return errors.Join(errMovedDatabase, err)
-	}
-	return errors.Join(db.drop(ctx, m.dbName(app, s.ID, "shadow")), db.drop(ctx, m.dbName(app, s.ID, "verify")))
+	return errors.Join(m.dropCopy(ctx, p, s, m.dbName(app, s.ID, "shadow")), m.dropCopy(ctx, p, s, m.dbName(app, s.ID, "verify")))
 }
 
-var errMovedDatabase = errors.New("shadow: the database is configured at another address than when the session was created; the copies there are not removed")
+var errMovedDatabase = errors.New("shadow: the database, or the provider of its copies, is configured at another address than when the session was created; the copies there are neither used nor removed")
 
 // cleanup removes the copies of a finished session. A failure is recorded in
 // the session (cleaned_up false); promoting or discarding again retries it.
@@ -536,9 +534,9 @@ func (m *Manager) cleanup(s *Session) *Session {
 		err = m.removeResources(ctx, app, s)
 	}
 	out, uerr := m.update(ctx, s.ID, "", func(cur *Session) error {
-		cur.CleanedUp = err == nil
+		cur.CleanedUp, cur.Unsure = err == nil, s.Unsure
 		if err != nil {
-			return m.event(cur, "cleanup_failed", "seigo", "Some shadow copies could not be removed", map[string]any{"wrong_database": errors.Is(err, errMovedDatabase)})
+			return m.event(cur, "cleanup_failed", "seigo", "Some shadow copies could not be removed", map[string]any{"wrong_database": errors.Is(err, errMovedDatabase), "unsure_copies": len(cur.Unsure)})
 		}
 		cur.Lease = nil
 		return m.event(cur, "cleaned_up", "seigo", "Shadow copies removed", nil)
