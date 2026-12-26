@@ -29,7 +29,7 @@
 - The [security model](docs/security-model.md#the-extension-law) says how extensions
   may act on a decision: they only tighten, a name that a caller chooses never grants
   anything, and `auto_approve_if` is the one rule that loosens.
-- 64 more mutants (550 in total). See evidence §2.20 for tests and gaps.
+- 88 more mutants (574 in total). See evidence §2.20 for tests and gaps.
 
 ### Changed
 
