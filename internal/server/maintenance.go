@@ -186,8 +186,9 @@ func (s *Server) Sweep(ctx context.Context, leadership store.Leadership) error {
 	sweepCtx, cancel := context.WithTimeout(ctx, leadership.ExpiresAt.Sub(s.now()))
 	defer cancel()
 	if err := s.authority.Lead(sweepCtx, leadership.Epoch); err != nil {
-		// Recovery works on what the database has, so it goes on. Leases and
-		// approval tokens are refused until this is resolved.
+		// Recovery works on what the database has, so it goes on. If the database
+		// went back or the checkpoint cannot be written, Current fails, and with
+		// it every lease and approval token.
 		s.warnf("authority: %v", err)
 	}
 	errs := []error{
