@@ -159,6 +159,7 @@ seigo shadow check-receipt --public-key .seigo/signing.pub receipt.json
 More that you can do with it:
 
 - **Change a large table.** `CREATE INDEX CONCURRENTLY` runs after the commit, a lock that does not come within 2 seconds ends the attempt, and a dropped column does not pass because one of the same name comes back. See [database changes](docs/shadow-databases.md).
+- **Copy a large database fast.** Copies come from `pg_dump`, from a golden template that PostgreSQL 18 can clone, or from a Neon branch. The report shows the locks, rewrites and rows of the migration. See [how the copies are made](docs/shadow-databases.md#how-the-copies-are-made).
 - **Push with plain Git.** With `git_remote: true`, agents on any machine clone from Seigo and push back to it. A push starts a session and never moves a production branch. See [the Git remote](docs/git-remote.md).
 - **Keep what a steward learned.** `seigo shadow disengage` records why a session was stopped, and `seigo shadow rule` turns that into a check for every later session of that app. A steward writes the rule: Seigo does not infer any, and these rules hold in shadow sessions only, not for live calls.
 - **Verify on another machine.** `seigo verifier serve` runs untrusted code in Docker, Podman or a Linux namespace, on a host without Seigo keys or production credentials. See [remote verifiers](docs/remote-worker-profile.md).
@@ -230,7 +231,7 @@ Read these before you rely on Seigo. [The security model](docs/security-model.md
 - **The APPA budget bounds one channel, the outcome of a child scope:** 64 bits per principal for life by default (`--appa-default-budget-bits`), so a secret shorter than that is not protected. Response times, limits, locks and what the child sends to targets are not counted. Seigo cannot check that a harness really keeps the context of the child apart.
 - **A restart ends leases and approval tokens:** Every start of `seigo serve`, and every takeover by another server, begins a new authority incarnation, so that a restored database cannot revive spent ones. Issue leases again after it. Other records of a restored database are as old as the backup; `--authority-checkpoint` makes the server notice that ([operations](docs/operations.md#restore)).
 - **Offline Merkle roots are unanchored:** They detect tampering and gaps; detecting a truncated tail requires pinning a head out of band (`seigo verify --merkle-head`).
-- **PostgreSQL shadow cloning requirements:** Requires `pg_dump`/`pg_restore`, a cloning role, and `REVOKE CONNECT ON DATABASE <name> FROM PUBLIC` on every database in the cluster.
+- **PostgreSQL shadow cloning requirements:** By default it needs `pg_dump`/`pg_restore`, a cloning role, and `REVOKE CONNECT ON DATABASE <name> FROM PUBLIC` on every database in the cluster. The `pg_template` provider needs the same on the server of the copies, and PostgreSQL 15 there. The `neon` provider was tested against a local stand-in for the API, not against Neon.
 
 ## Documentation
 
