@@ -76,6 +76,16 @@ func DropCandidate(ctx context.Context, repo, id string) error {
 	return nil
 }
 
+// ChangedPaths lists the files that differ between base and tree. A file that
+// was renamed is there under both names.
+func ChangedPaths(ctx context.Context, repo, base, tree string) ([]string, error) {
+	out, err := gitRunRaw(ctx, repo, "diff", "--no-renames", "--name-only", "--ignore-submodules=none", "-z", base, tree)
+	if err != nil {
+		return nil, errors.New("shadow: cannot compare the candidate with its base")
+	}
+	return strings.FieldsFunc(string(out), func(r rune) bool { return r == 0 }), nil
+}
+
 // CheckScopes fails when the change from base to tree touches anything outside
 // declared. Promote repeats the check.
 func CheckScopes(ctx context.Context, repo, repoName, base, tree string, declared []gitfence.Scope) error {

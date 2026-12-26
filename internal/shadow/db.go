@@ -78,24 +78,28 @@ func openDatabase(c *config.ShadowDatabase) (database, error) {
 	if c.Driver == "sqlite" {
 		return sqliteDB{path: c.Path}, nil
 	}
+	return openPostgres(c)
+}
+
+func openPostgres(c *config.ShadowDatabase) (pgDB, error) {
 	d := pgDB{binDir: c.PGBinDir}
 	var err error
 	if d.dsn, d.url, d.cfg, err = readDSN(c.DSNEnv); err != nil {
-		return nil, err
+		return pgDB{}, err
 	}
 	d.promotionDSN = d.dsn
 	if c.PromotionDSNEnv != "" {
 		var cfg *pgx.ConnConfig
 		if d.promotionDSN, _, cfg, err = readDSN(c.PromotionDSNEnv); err != nil {
-			return nil, err
+			return pgDB{}, err
 		}
 		here, err1 := pgIdentity(d.cfg)
 		there, err2 := pgIdentity(cfg)
 		if err := errors.Join(err1, err2); err != nil {
-			return nil, err
+			return pgDB{}, err
 		}
 		if here != there {
-			return nil, fmt.Errorf("shadow: %s and %s name different databases", c.DSNEnv, c.PromotionDSNEnv)
+			return pgDB{}, fmt.Errorf("shadow: %s and %s name different databases", c.DSNEnv, c.PromotionDSNEnv)
 		}
 		d.restricted = true
 	}
@@ -768,9 +772,10 @@ func (d sqliteDB) drop(_ context.Context, name string) error {
 
 // --- PostgreSQL ---
 
-// pgDB clones with pg_dump, not CREATE DATABASE ... TEMPLATE: a template must
-// have no other connections and refuses new ones while it is copied, so
-// cloning a live production database that way would take it offline.
+// pgDB clones production with pg_dump, not CREATE DATABASE ... TEMPLATE: a
+// template must have no other connections and refuses new ones while it is
+// copied, so cloning a live production database that way would take it offline.
+// branch_template.go copies a golden database instead.
 type pgDB struct {
 	dsn    string
 	url    *url.URL
@@ -909,55 +914,40 @@ func scramVerifier(password string) (string, error) {
 // clone makes a database owned by a new role of the same name. The role can
 // reach nothing else: if it could connect to production, clone fails.
 func (d pgDB) clone(ctx context.Context, snapshot, name string) (_ dbAccess, err error) {
-	var secret [24]byte
-	if _, err := rand.Read(secret[:]); err != nil {
-		return dbAccess{}, err
-	}
-	password := hex.EncodeToString(secret[:])
-	verifier, err := scramVerifier(password)
-	if err != nil {
-		return dbAccess{}, err
-	}
 	c, err := d.production(ctx)
 	if err != nil {
 		return dbAccess{}, err
 	}
 	defer c.close()
-	defer func() {
-		if err != nil {
-			dropCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
-			defer cancel()
-			err = errors.Join(err, d.drop(dropCtx, name))
-		}
-	}()
-	if err := c.exec(ctx, fmt.Sprintf("CREATE ROLE %s LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS CONNECTION LIMIT %d PASSWORD '%s'",
-		ident(name), cloneConnections, verifier)); err != nil {
-		return dbAccess{}, fmt.Errorf("shadow: create role: %w", err)
-	}
-	// Not only production: any database of the cluster that is open to every
-	// role would be open to the agent.
-	reachable, err := c.strings(ctx, "SELECT datname FROM pg_database WHERE datallowconn AND has_database_privilege($1, oid, 'CONNECT') ORDER BY datname", name)
+	like, err := c.locale(ctx)
 	if err != nil {
 		return dbAccess{}, err
 	}
-	if len(reachable) > 0 {
-		return dbAccess{}, fmt.Errorf("shadow: a new role can connect to %s; run REVOKE CONNECT ON DATABASE ... FROM PUBLIC for each and grant CONNECT to the roles that need it", strings.Join(reachable, ", "))
-	}
-	var enc, collate, ctype string
-	if err := c.conn.QueryRowContext(ctx, "SELECT pg_encoding_to_char(encoding), datcollate, datctype FROM pg_database WHERE datname=current_database()").Scan(&enc, &collate, &ctype); err != nil {
+	return d.restore(ctx, c, snapshot, name, like)
+}
+
+// locale is what a database is created with.
+type locale struct{ encoding, collate, ctype string }
+
+func (c *dbConn) locale(ctx context.Context) (l locale, err error) {
+	err = c.conn.QueryRowContext(ctx, "SELECT pg_encoding_to_char(encoding), datcollate, datctype FROM pg_database WHERE datname=current_database()").Scan(&l.encoding, &l.collate, &l.ctype)
+	return l, err
+}
+
+// restore is clone into a database with a given locale. c is a connection of d.
+func (d pgDB) restore(ctx context.Context, c *dbConn, snapshot, name string, like locale) (_ dbAccess, err error) {
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, d.undo(ctx, name))
+		}
+	}()
+	password, err := c.newLogin(ctx, name)
+	if err != nil {
 		return dbAccess{}, err
 	}
 	lit := func(s string) string { return "'" + strings.ReplaceAll(s, "'", "''") + "'" }
-	for _, q := range []string{
-		"GRANT " + ident(name) + " TO CURRENT_USER",
-		"CREATE DATABASE " + ident(name) + " OWNER " + ident(name) + " TEMPLATE template0 ENCODING " + lit(enc) + " LC_COLLATE " + lit(collate) + " LC_CTYPE " + lit(ctype) +
-			" ALLOW_CONNECTIONS false CONNECTION LIMIT " + strconv.Itoa(cloneConnections),
-		"REVOKE ALL ON DATABASE " + ident(name) + " FROM PUBLIC", // before anyone can connect
-		"ALTER DATABASE " + ident(name) + " ALLOW_CONNECTIONS true",
-	} {
-		if err := c.exec(ctx, q); err != nil {
-			return dbAccess{}, fmt.Errorf("shadow: create database: %w", err)
-		}
+	if err := c.newDatabase(ctx, name, "TEMPLATE template0 ENCODING "+lit(like.encoding)+" LC_COLLATE "+lit(like.collate)+" LC_CTYPE "+lit(like.ctype)); err != nil {
+		return dbAccess{}, err
 	}
 	if err := d.tool(ctx, "pg_restore", name, password, name,
 		"--no-owner", "--no-privileges", "--no-comments", "--no-password", "--exit-on-error", "--single-transaction", "--dbname="+name, snapshot); err != nil {
@@ -967,15 +957,85 @@ func (d pgDB) clone(ctx context.Context, snapshot, name string) (_ dbAccess, err
 	if err := c.limitClone(ctx, name); err != nil {
 		return dbAccess{}, err
 	}
+	return dbAccess{Driver: "postgres", Database: d.address(name, password, name)}, nil
+}
+
+// undo drops what a failed creation left, also when ctx is over.
+func (d pgDB) undo(ctx context.Context, name string) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	return d.drop(ctx, name)
+}
+
+// newLogin creates the role that will own a copy, and returns its password.
+func (c *dbConn) newLogin(ctx context.Context, name string) (string, error) {
+	var secret [24]byte
+	if _, err := rand.Read(secret[:]); err != nil {
+		return "", err
+	}
+	password := hex.EncodeToString(secret[:])
+	verifier, err := scramVerifier(password)
+	if err != nil {
+		return "", err
+	}
+	if err := c.createRole(ctx, name, verifier); err != nil {
+		return "", err
+	}
+	// Not only production: any database of the cluster that is open to every
+	// role would be open to the agent.
+	reachable, err := c.reachable(ctx, name)
+	if err != nil {
+		return "", err
+	}
+	if len(reachable) > 0 {
+		return "", fmt.Errorf("shadow: a new role can connect to %s; run REVOKE CONNECT ON DATABASE ... FROM PUBLIC for each and grant CONNECT to the roles that need it", strings.Join(reachable, ", "))
+	}
+	return password, nil
+}
+
+// createRole creates a login without powers. password has no quote in it.
+func (c *dbConn) createRole(ctx context.Context, name, password string) error {
+	if err := c.exec(ctx, fmt.Sprintf("CREATE ROLE %s LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS CONNECTION LIMIT %d PASSWORD '%s'",
+		ident(name), cloneConnections, password)); err != nil {
+		return fmt.Errorf("shadow: create role: %w", err)
+	}
+	if err := c.exec(ctx, "GRANT "+ident(name)+" TO CURRENT_USER"); err != nil {
+		return fmt.Errorf("shadow: create role: %w", err)
+	}
+	return nil
+}
+
+// reachable lists the databases that a role may connect to.
+func (c *dbConn) reachable(ctx context.Context, role string) ([]string, error) {
+	return c.strings(ctx, "SELECT datname FROM pg_database WHERE datallowconn AND has_database_privilege($1, oid, 'CONNECT') ORDER BY datname", role)
+}
+
+// newDatabase creates a database that only the role of the same name, its
+// owner, can open. from says what it is made of.
+func (c *dbConn) newDatabase(ctx context.Context, name, from string) error {
+	for _, q := range []string{
+		"CREATE DATABASE " + ident(name) + " OWNER " + ident(name) + " " + from + " ALLOW_CONNECTIONS false IS_TEMPLATE false CONNECTION LIMIT " + strconv.Itoa(cloneConnections),
+		"REVOKE ALL ON DATABASE " + ident(name) + " FROM PUBLIC", // before anyone can connect
+		"ALTER DATABASE " + ident(name) + " ALLOW_CONNECTIONS true",
+	} {
+		if err := c.exec(ctx, q); err != nil {
+			return fmt.Errorf("shadow: create database: %w", err)
+		}
+	}
+	return nil
+}
+
+// address is d's URL with another login and database.
+func (d pgDB) address(user, password, database string) string {
 	u := *d.url
-	u.User = url.UserPassword(name, password)
-	u.Path = "/" + name
+	u.User = url.UserPassword(user, password)
+	u.Path = "/" + database
 	q := u.Query()
 	for _, k := range []string{"user", "password", "dbname", "database"} {
 		q.Del(k)
 	}
 	u.RawQuery = q.Encode()
-	return dbAccess{Driver: "postgres", Database: u.String()}, nil
+	return u.String()
 }
 
 func (d pgDB) drop(ctx context.Context, name string) error {

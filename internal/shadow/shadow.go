@@ -131,11 +131,16 @@ type Report struct {
 	Candidate    string        `json:"candidate_sha,omitempty"`
 	CombinedTree string        `json:"combined_tree_sha,omitempty"`
 	Database     *DatabaseDiff `json:"database,omitempty"`
-	API          []Intent      `json:"api_intents,omitempty"`
-	ExitCode     *int          `json:"verify_exit_code,omitempty"`
-	Output       string        `json:"verify_output,omitempty"` // the tail
-	Replay       *ReplayReport `json:"replay,omitempty"`
-	ServeOutput  string        `json:"serve_output,omitempty"` // the tail, after a failed replay
+	// DatabaseCopy says which copy of the database was used, or why none was.
+	DatabaseCopy *DatabaseCopy `json:"database_copy,omitempty"`
+	// Migration is what PostgreSQL did for the changes on the copy. It informs
+	// people: no check reads it, and it is not in the witness.
+	Migration   *MigrationTelemetry `json:"migration_telemetry,omitempty"`
+	API         []Intent            `json:"api_intents,omitempty"`
+	ExitCode    *int                `json:"verify_exit_code,omitempty"`
+	Output      string              `json:"verify_output,omitempty"` // the tail
+	Replay      *ReplayReport       `json:"replay,omitempty"`
+	ServeOutput string              `json:"serve_output,omitempty"` // the tail, after a failed replay
 	// Attestation is what the external verifier signed, if one ran the candidate.
 	Attestation *Attestation `json:"attestation,omitempty"`
 	At          string       `json:"at"`
@@ -169,6 +174,9 @@ type Witness struct {
 	// that run after it, which Online lists. Both are empty without any.
 	SchemaTx string        `json:"schema_after_transaction_digest,omitempty"`
 	Online   []OnlineIndex `json:"online_indexes,omitempty"`
+	// DatabaseSkipped says why no copy of the database was made. The digests
+	// above are empty then, and the session has no database change.
+	DatabaseSkipped string `json:"database_skipped,omitempty"`
 	// OwnersBefore covers the owners of production's routines and relations.
 	OwnersBefore  string `json:"owners_before_digest,omitempty"`
 	ChangesDigest string `json:"changes_digest"`
@@ -302,12 +310,15 @@ type Session struct {
 	Committing bool `json:"committing,omitempty"`
 	// Destinations, DatabaseDriver and Owners describe production when the
 	// session was created.
-	Destinations      map[string]string `json:"destinations,omitempty"`
-	DatabaseDriver    string            `json:"database_driver,omitempty"`
-	Owners            string            `json:"owners_digest,omitempty"`
-	CreatorEnrollment string            `json:"creator_enrollment,omitempty"`
-	Results           []CallResult      `json:"api_results,omitempty"`
-	Commit            string            `json:"promoted_commit,omitempty"`
+	Destinations   map[string]string `json:"destinations,omitempty"`
+	DatabaseDriver string            `json:"database_driver,omitempty"`
+	Owners         string            `json:"owners_digest,omitempty"`
+	// Copies says what the database copies are made of and where they are. A
+	// session of an earlier version has none: its copies were made with pg_dump.
+	Copies            *BranchBase  `json:"database_copies,omitempty"`
+	CreatorEnrollment string       `json:"creator_enrollment,omitempty"`
+	Results           []CallResult `json:"api_results,omitempty"`
+	Commit            string       `json:"promoted_commit,omitempty"`
 	// CleanedUp is true once no shadow resource is left.
 	CleanedUp bool          `json:"cleaned_up"`
 	Events    []proof.Event `json:"events"`
@@ -488,7 +499,7 @@ func (s *Session) CheckReceipt(pub ed25519.PublicKey) error {
 	switch {
 	case s.CreatedBy != w.CreatedBy, s.CreatedBy != r.CreatedBy:
 		return errors.New("shadow: the session names another author than the receipt")
-	case !isChanges(w.ChangesDigest, s.Changes), changes != w.ChangesDigest:
+	case !isChanges(w.ChangesDigest, s.Changes), changes != w.ChangesDigest, w.DatabaseSkipped != "" && len(s.Changes) > 0:
 		return errors.New("shadow: the session lists other database changes than were verified")
 	case !isIntents(w.IntentsDigest, s.Intents):
 		return errors.New("shadow: the session lists other API calls than were verified")
