@@ -408,6 +408,17 @@ func (c *dbConn) takeOver(ctx context.Context, role string, others bool) error {
 		return err
 	}
 	defer c.rollback() // a no-op after the commit
+	if others {
+		// Transfer the current database first so role becomes pg_database_owner
+		// (owning schema public) before REASSIGN OWNED checks schema CREATE rights.
+		curDB, err := c.scalar(ctx, "SELECT current_database()")
+		if err != nil {
+			return err
+		}
+		if err := c.exec(ctx, "ALTER DATABASE "+ident(curDB)+" OWNER TO "+ident(role)); err != nil {
+			return fmt.Errorf("shadow: give the copy to its login: %w", err)
+		}
+	}
 	for _, owner := range owners {
 		more, err := c.strings(ctx, `SELECT datname::text FROM pg_database WHERE datdba=(SELECT oid FROM pg_roles WHERE rolname=$1) AND datname<>current_database() ORDER BY 1`, owner)
 		if err != nil {
