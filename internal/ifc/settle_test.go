@@ -67,7 +67,7 @@ func TestExpiredScopeTaintsTheParent(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			e := newLedgerEnv(t, 100)
-			c, err := e.m.Fork(ctx, e.parent, MustLabelSet(LabelUntrustedWeb, domain), ExitShape{Kind: ShapeBool}, time.Minute)
+			c, err := e.m.ForkScope(ctx, e.parent, ForkRequest{Initial: MustLabelSet(LabelUntrustedWeb, domain), Ceiling: MustLabelSet(LabelSecret), Exit: ExitShape{Kind: ShapeBool}, TTL: time.Minute})
 			if err != nil {
 				t.Fatal(err)
 			}

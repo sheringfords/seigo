@@ -156,21 +156,11 @@ func decodeStrictBody(w http.ResponseWriter, r *http.Request, v any) bool {
 	return true
 }
 
-func parseLabelList(raw []string) (ifc.LabelSet, error) {
-	var labels []ifc.Label
-	for _, v := range raw {
-		ls, err := ifc.ParseLabelSet(v)
-		if err != nil {
-			return ifc.LabelSet{}, err
-		}
-		labels = append(labels, ls.Labels()...)
-	}
-	return ifc.NewLabelSet(labels...)
-}
-
+// scopeView is what the principal may know about a scope. Its labels are the
+// ceiling fixed at fork, not the ones that the child has collected.
 func scopeView(c ifc.ChildScope) map[string]any {
 	return map[string]any{
-		"scope_id": c.ID, "parent_session": c.ParentSession, "labels": c.Labels.Labels(), "exit": c.Exit, "exit_digest": c.ExitDigest,
+		"scope_id": c.ID, "parent_session": c.ParentSession, "labels": c.CeilingLabels().Labels(), "exit": c.Exit, "exit_digest": c.ExitDigest,
 		"capacity_bits": c.CapacityBits, "state": c.State, "expires_at": c.ExpiresAt, "close_reason": c.Outcome(),
 		"charged_millibits": c.ChargedMillibits, "grant_id": c.GrantID, "declassify": c.Declassify.Labels(),
 	}
@@ -186,6 +176,7 @@ func (s *Server) handleIFCForkScope(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		SessionID  string        `json:"session_id"`
 		Labels     []string      `json:"labels"`
+		Ceiling    []string      `json:"ceiling"`
 		Exit       ifc.ExitShape `json:"exit"`
 		TTLSeconds int64         `json:"ttl_seconds"`
 		GrantID    string        `json:"grant_id"`
@@ -193,7 +184,12 @@ func (s *Server) handleIFCForkScope(w http.ResponseWriter, r *http.Request) {
 	if !decodeStrictBody(w, r, &body) {
 		return
 	}
-	ls, err := parseLabelList(body.Labels)
+	ls, err := s.parseLabels(body.Labels...)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	ceiling, err := s.parseLabels(body.Ceiling...)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
@@ -203,8 +199,12 @@ func (s *Server) handleIFCForkScope(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	pName := ifcPrincipalName(principal, r)
-	c, err := s.ifcScopes.Fork(r.Context(), ifc.SessionRef{Principal: pName, SessionID: strings.TrimSpace(body.SessionID)},
-		ls, body.Exit, time.Duration(body.TTLSeconds)*time.Second, body.GrantID)
+	// A bearer credential must not stand in for one that is bound to a key.
+	_, bound := s.issuedDeviceToken(r.Context(), bearerToken(r))
+	c, err := s.ifcScopes.ForkScope(r.Context(), ifc.SessionRef{Principal: pName, SessionID: strings.TrimSpace(body.SessionID)}, ifc.ForkRequest{
+		Initial: ls, Ceiling: ceiling, Exit: body.Exit, TTL: time.Duration(body.TTLSeconds) * time.Second, GrantID: body.GrantID,
+		MintToken: !bound && !s.requireDPoP, Attested: principal.Enforced,
+	})
 	switch {
 	case errors.Is(err, ifc.ErrBudgetExhausted):
 		ifcDeny(w, "appa_budget_exhausted", err.Error())
@@ -225,7 +225,11 @@ func (s *Server) handleIFCForkScope(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusCreated, scopeView(c))
+	view := scopeView(c)
+	if c.Token != "" {
+		view["child_token"] = c.Token // shown once
+	}
+	writeJSON(w, http.StatusCreated, view)
 }
 
 func (s *Server) handleIFCGetScope(w http.ResponseWriter, r *http.Request) {
@@ -254,7 +258,7 @@ func (s *Server) handleIFCScopeTaint(w http.ResponseWriter, r *http.Request) {
 	if !decodeStrictBody(w, r, &body) {
 		return
 	}
-	ls, err := parseLabelList(body.Labels)
+	ls, err := s.parseLabels(body.Labels...)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
@@ -263,6 +267,10 @@ func (s *Server) handleIFCScopeTaint(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case errors.Is(err, ifc.ErrScopeNotActive):
 		ifcDeny(w, "ifc_scope_inactive", err.Error())
+		return
+	case errors.Is(err, ifc.ErrCeiling):
+		s.warnf("appa: scope %q retired: %v", c.ID, err)
+		ifcDeny(w, "ifc_label_ceiling", "the labels are above the ceiling fixed when the scope was forked; the scope is retired")
 		return
 	case errors.Is(err, ifc.ErrInvalidScope):
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
@@ -402,7 +410,7 @@ func (s *Server) handleIFCBudgetGrant(w http.ResponseWriter, r *http.Request) {
 	if !decodeStrictBody(w, r, &body) {
 		return
 	}
-	labels, err := parseLabelList(body.Declassify)
+	labels, err := s.parseLabels(body.Declassify...)
 	if err != nil || body.TTLSeconds < 0 || body.TTLSeconds > int64(ifc.MaxGrantTTL/time.Second) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_grant", "detail": "declassify or ttl_seconds is invalid"})
 		return

@@ -255,7 +255,7 @@ func TestPhaseCAPPAScopeLive(t *testing.T) {
 	sid := e.session(t, "agent-test-token")
 	fork := func(exit string) (int, map[string]any) {
 		return e.req(t, http.MethodPost, "/v1/ifc/scopes", "agent-test-token",
-			`{"session_id":"`+sid+`","labels":["untrusted_web"],"exit":`+exit+`,"ttl_seconds":300}`, nil)
+			`{"session_id":"`+sid+`","labels":["untrusted_web"],"ceiling":["secret"],"exit":`+exit+`,"ttl_seconds":300}`, nil)
 	}
 	shape := `{"kind":"object","fields":{"decision":{"kind":"enum","values":["approve","reject"]},"to":{"kind":"enum","values":["acct-1","acct-2"]}}}`
 	st, out := fork(shape)
@@ -317,7 +317,7 @@ func TestPhaseCAPPAScopeWithGrantLive(t *testing.T) {
 	if st, _ := e.req(t, http.MethodPost, "/v1/ifc/budget-grants", "agent-test-token", grant, nil); st != http.StatusForbidden {
 		t.Fatalf("an agent granted itself a budget: %d", st)
 	}
-	forkG := `{"session_id":"` + sid + `","labels":["untrusted_web"],"exit":` + shape + `,"grant_id":"g1"}`
+	forkG := `{"session_id":"` + sid + `","labels":["untrusted_web"],"ceiling":["secret"],"exit":` + shape + `,"grant_id":"g1"}`
 	st, out := e.req(t, http.MethodPost, "/v1/ifc/scopes", "agent-test-token", forkG, nil)
 	wantDeny(t, st, out, "appa_grant_invalid")
 	if st, out := e.req(t, http.MethodPost, "/v1/ifc/budget-grants", "operator-test-token", grant, nil); st != http.StatusCreated {
@@ -472,6 +472,7 @@ func TestAPPAExpiryTaintsTheParentLive(t *testing.T) {
 			var ahead atomic.Int64
 			e, _ := openPhaseC(t, t.TempDir(), base, applied, func(o *Options) {
 				o.Now = func() time.Time { return time.Now().Add(time.Duration(ahead.Load())) }
+				o.Config.IFCLabels = []string{"domain:hr"}
 			})
 			sid := e.session(t, "agent-test-token")
 			hdr := map[string]string{"X-Seigo-IFC-Session": sid}

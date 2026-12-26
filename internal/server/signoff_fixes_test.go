@@ -247,8 +247,8 @@ func TestApprovalReverifiesIFCClearance(t *testing.T) {
 			}
 		}},
 		"scope expired": {1, func(*testing.T, *phaseCEnv, string, string) { time.Sleep(1100 * time.Millisecond) }},
-		"scope tainted": {300, func(t *testing.T, e *phaseCEnv, _, scope string) {
-			if st, out := e.req(t, http.MethodPost, "/v1/ifc/scopes/"+scope+"/taint", "agent-test-token", `{"source":"web","labels":["secret"]}`, nil); st != http.StatusOK {
+		"scope tainted above its ceiling": {300, func(t *testing.T, e *phaseCEnv, _, scope string) {
+			if st, out := e.req(t, http.MethodPost, "/v1/ifc/scopes/"+scope+"/taint", "agent-test-token", `{"source":"web","labels":["secret"]}`, nil); st != http.StatusForbidden || out["error"] != "ifc_label_ceiling" {
 				t.Fatalf("scope taint: %d %v", st, out)
 			}
 		}},

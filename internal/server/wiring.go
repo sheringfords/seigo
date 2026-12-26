@@ -140,6 +140,9 @@ func (s *Server) authenticateRequest(w http.ResponseWriter, r *http.Request) (*h
 			return r, false
 		}
 	}
+	if ok && p.Child != "" && !confineChild(w, r, p) {
+		return r, false
+	}
 	return r.WithContext(context.WithValue(r.Context(), authContextKey{}, authenticatedRequest{p, ok})), true
 }
 
@@ -691,8 +694,8 @@ func (s *Server) forwardCachedPassthrough(w http.ResponseWriter, r *http.Request
 	// target's registered configuration), canonical request, the requested
 	// observation version and the epoch.
 	key := speculate.CacheKey{
-		Principal: p.Principal, DescriptorHash: hex.EncodeToString(hash[:]), SessionID: session, Epoch: epoch,
-		Tenant: s.tenantFromRequest(r), ReaderScope: p.Principal, ToolVersion: targetToolVersion(target),
+		Principal: p.actor(), DescriptorHash: hex.EncodeToString(hash[:]), SessionID: session, Epoch: epoch,
+		Tenant: s.tenantFromRequest(r), ReaderScope: p.actor(), ToolVersion: targetToolVersion(target),
 		ObservationVersion: strings.TrimSpace(r.Header.Get(speculate.HeaderObservationVersion)),
 	}
 	if raw, hit := s.speculation.Get(key); hit {
