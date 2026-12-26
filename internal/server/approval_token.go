@@ -77,7 +77,7 @@ func approvalSigningInput(canon []byte) []byte {
 	return append([]byte(approvalTokenType+"\x00"), canon...)
 }
 
-func (s *Server) mintApprovalToken(run store.RunRecord, approver string, ttl time.Duration) (string, approvalTokenPayload, error) {
+func (s *Server) mintApprovalToken(ctx context.Context, run store.RunRecord, approver string, ttl time.Duration) (string, approvalTokenPayload, error) {
 	if s.identity == nil {
 		return "", approvalTokenPayload{}, errors.New("no signing identity")
 	}
@@ -87,6 +87,10 @@ func (s *Server) mintApprovalToken(run store.RunRecord, approver string, ttl tim
 	if ttl > approvalTokenMaxTTL {
 		ttl = approvalTokenMaxTTL
 	}
+	incarnation, err := s.authority.Current(ctx)
+	if err != nil {
+		return "", approvalTokenPayload{}, err
+	}
 	jti, err := s.newApprovalJTI()
 	if err != nil {
 		return "", approvalTokenPayload{}, err
@@ -94,7 +98,7 @@ func (s *Server) mintApprovalToken(run store.RunRecord, approver string, ttl tim
 	now := s.now().UTC()
 	p := approvalTokenPayload{
 		V: 1, Typ: approvalTokenType, RunID: run.ID, InputHash: run.InputHash,
-		AuthorityIncarnation: strconv.FormatUint(s.identity.AuthorityIncarnation, 10),
+		AuthorityIncarnation: strconv.FormatUint(incarnation, 10),
 		Approver:             approver, JTI: jti,
 		IssuedAt: now.Format(time.RFC3339Nano), ExpiresAt: now.Add(ttl).Format(time.RFC3339Nano),
 		KeyID: s.identity.KeyID,
@@ -114,7 +118,7 @@ func (s *Server) mintApprovalToken(run store.RunRecord, approver string, ttl tim
 
 // verifyApprovalToken checks a presented token against the run being
 // approved and the approving actor. It does not consume it.
-func (s *Server) verifyApprovalToken(token string, run store.RunRecord, actor string) (approvalTokenPayload, error) {
+func (s *Server) verifyApprovalToken(ctx context.Context, token string, run store.RunRecord, actor string) (approvalTokenPayload, error) {
 	var p approvalTokenPayload
 	parts := strings.Split(strings.TrimSpace(token), ".")
 	if len(parts) != 2 {
@@ -139,6 +143,11 @@ func (s *Server) verifyApprovalToken(token string, run store.RunRecord, actor st
 	if err := dec.Decode(&p); err != nil {
 		return p, fmt.Errorf("%w: payload: %v", errApprovalToken, err)
 	}
+	// Whether a token was spent is known only to the incarnation that issued it.
+	incarnation, err := s.authority.Current(ctx)
+	if err != nil {
+		return p, err
+	}
 	switch {
 	case p.V != 1 || p.Typ != approvalTokenType:
 		return p, fmt.Errorf("%w: unsupported token type", errApprovalToken)
@@ -148,7 +157,7 @@ func (s *Server) verifyApprovalToken(token string, run store.RunRecord, actor st
 		return p, fmt.Errorf("%w: token was issued for another run", errApprovalToken)
 	case p.InputHash != run.InputHash:
 		return p, fmt.Errorf("%w: run inputs changed since the token was issued", errApprovalToken)
-	case p.AuthorityIncarnation != strconv.FormatUint(s.identity.AuthorityIncarnation, 10):
+	case p.AuthorityIncarnation != strconv.FormatUint(incarnation, 10):
 		return p, fmt.Errorf("%w: issued under another authority incarnation", errApprovalToken)
 	case p.Approver != actor:
 		return p, fmt.Errorf("%w: token was issued to another approver", errApprovalToken)
@@ -239,7 +248,7 @@ func (s *Server) handleApprovalToken(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "self_approval_forbidden: submitter cannot approve own run"})
 		return
 	}
-	tok, p, err := s.mintApprovalToken(*run, actor, time.Duration(req.TTLSeconds)*time.Second)
+	tok, p, err := s.mintApprovalToken(r.Context(), *run, actor, time.Duration(req.TTLSeconds)*time.Second)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
@@ -254,14 +263,14 @@ func (s *Server) handleApprovalToken(w http.ResponseWriter, r *http.Request) {
 func (s *Server) redeemApprovalToken(w http.ResponseWriter, r *http.Request, run store.RunRecord, actor, token string) bool {
 	minted := false
 	if strings.TrimSpace(token) == "" {
-		t, _, err := s.mintApprovalToken(run, actor, 0)
+		t, _, err := s.mintApprovalToken(r.Context(), run, actor, 0)
 		if err != nil {
 			writeApprovalTokenError(w, err)
 			return false
 		}
 		token, minted = t, true
 	}
-	p, err := s.verifyApprovalToken(token, run, actor)
+	p, err := s.verifyApprovalToken(r.Context(), token, run, actor)
 	if err == nil {
 		err = s.consumeApprovalToken(r.Context(), p)
 	}

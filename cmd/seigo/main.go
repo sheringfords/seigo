@@ -22,6 +22,7 @@ import (
 	"github.com/sheringfords/seigo/internal/admission"
 	"github.com/sheringfords/seigo/internal/airlock"
 	"github.com/sheringfords/seigo/internal/alert"
+	"github.com/sheringfords/seigo/internal/authority"
 	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/engine"
 	"github.com/sheringfords/seigo/internal/guard"
@@ -1145,6 +1146,8 @@ func cmdServe(args []string) int {
 	operatorToken := fs.String("operator-token", "", "Bearer token for operator role (or set SEIGO_OPERATOR_TOKEN)")
 	operatorTokens := fs.String("operator-tokens", "", "named operator tokens as principal:token,principal2:token2")
 	allowInsecure := fs.Bool("allow-insecure-no-auth", false, "allow binding non-loopback address without auth tokens")
+	checkpointPath := fs.String("authority-checkpoint", "", "file outside the database, and outside its backups, that shows when the database was restored from a backup")
+	acceptRestored := fs.Uint64("accept-restored-database", 0, "start once with a database that is behind its --authority-checkpoint; the value is in the error message")
 	allowShell := fs.Bool("allow-shell-actions", false, "let the HTTP approve, probe, repair and compensate routes execute configured shell actions on this host (NOT sandboxed; no credential isolation)")
 	appaBits := fs.Int64("appa-default-budget-bits", ifc.DefaultBudgetBits, "bits that one principal's child scopes may let through, for good, without an operator's grant (overrides appa_budget_bits; 0: none)")
 	allowShadowVerify := fs.Bool("allow-local-shadow-verify", false, "let authenticated operators run a shadow session's verify command on this host (runs agent-written code, NOT sandboxed)")
@@ -1317,6 +1320,13 @@ func cmdServe(args []string) int {
 	}
 	defer func() { _ = be.Close() }()
 
+	if *checkpointPath != "" {
+		if err := outsideOf(res.Dir, *checkpointPath); err != nil {
+			fmt.Fprintf(os.Stderr, "error: --authority-checkpoint: %v\n", err)
+			return 2
+		}
+	}
+
 	notifier := alert.New(resolveWebhookFlag(*webhookFlag))
 	defer func() {
 		if notifier != nil {
@@ -1349,7 +1359,14 @@ func cmdServe(args []string) int {
 			return 2
 		}
 	}
+	// Leases and approval tokens from before this start end here.
+	auth := authority.New(be, *checkpointPath, nil)
+	if err := auth.Start(ctx, *acceptRestored); err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
 	srv := server.New(server.Options{
+		Authority:     auth,
 		RequireDPoP:   *requireDPoP,
 		PublicURL:     *publicURL,
 		NotifyWebhook: signedWebhook,
@@ -1657,4 +1674,28 @@ func splitCSV(s string) []string {
 		}
 	}
 	return out
+}
+
+// outsideOf refuses a path inside dir: a backup of the state directory would
+// restore the checkpoint together with the database it is there to check.
+func outsideOf(dir, path string) error {
+	real := func(p string) (string, error) {
+		p, err := filepath.Abs(p)
+		if err != nil {
+			return "", err
+		}
+		return filepath.EvalSymlinks(p)
+	}
+	in, err := real(dir)
+	if err != nil {
+		return err
+	}
+	at, err := real(filepath.Dir(path))
+	if err != nil {
+		return err
+	}
+	if rel, err := filepath.Rel(in, at); err == nil && filepath.IsLocal(rel) {
+		return fmt.Errorf("%s is inside the state directory %s, whose backups it must not be part of", path, dir)
+	}
+	return nil
 }

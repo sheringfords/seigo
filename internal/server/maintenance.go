@@ -185,6 +185,11 @@ func (s *Server) Sweep(ctx context.Context, leadership store.Leadership) error {
 	// recovery immediately (found by the T15 heal phase).
 	sweepCtx, cancel := context.WithTimeout(ctx, leadership.ExpiresAt.Sub(s.now()))
 	defer cancel()
+	if err := s.authority.Lead(sweepCtx, leadership.Epoch); err != nil {
+		// Recovery works on what the database has, so it goes on. Leases and
+		// approval tokens are refused until this is resolved.
+		s.warnf("authority: %v", err)
+	}
 	errs := []error{
 		s.recoverOpenRuns(sweepCtx), // first: it is what callers wait for
 		s.recoverMemoryRollbacks(sweepCtx),
