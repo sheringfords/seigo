@@ -43,23 +43,21 @@ curl -fsSL https://raw.githubusercontent.com/sheringfords/seigo/main/scripts/ins
 
 Or build it with Go 1.26 or later: `go install github.com/sheringfords/seigo/cmd/seigo@latest`
 
-### 1. Run the zero-config smoke test
+### 1. See it work
 
 ```bash
-seigo doctor --verify-first-op
+seigo up --demo
 ```
 
-It starts a temporary server and target, then shows one refused call, one call that is held, approved and sent once, and a repeat answered from the record. It checks the signed evidence offline and cleans up.
+This needs no account, no Docker and no other program, and takes a few seconds. An agent refunds $25 and retries. A refund of $50,000 is denied, and one of $800 waits for an operator. Then the agent changes a billing database on a copy, where Seigo catches a deleted invoice and an answer that differs from recorded traffic. A steward promotes the third try, and the signed evidence is checked offline. At the end everything is removed.
 
-### 2. Run the Shadow Production demo
+`seigo up --demo --keep` leaves two changes for you to decide in [Studio](docs/cli.md#studio), in the browser.
 
-Needs Go, Git, and Python 3 (no external accounts):
+### 2. Let your coding agent set it up
 
-```bash
-python3 examples/shadow-prod/demo.py
-```
+Tell it: *Follow [PLAYBOOK.md](PLAYBOOK.md) of Seigo for this project.* It writes a small [`seigo.yaml`](docs/config-v2.md) in which an agent reaches only what is listed, and asks you before anything real happens. Secrets go into a file that only you can read, never into the chat or Git.
 
-A small billing app meets four failures, and production stays unchanged each time: a migration that deletes invoices, a duplicate refund, a clean merge that breaks the combined code, and a renamed response field that only recorded traffic reveals. The script then fixes them and promotes the result with a signed receipt.
+Or do it by hand:
 
 ### 3. Start a local control plane (`seigo init`, `seigo serve`)
 
@@ -84,7 +82,7 @@ RUN=$(sed 's/.*"run_id":"\([^"]*\)".*/\1/' held.json)
 curl -sS -X POST -H "Authorization: Bearer $SEIGO_OPERATOR_TOKEN" http://127.0.0.1:7700/v1/runs/$RUN/approve; echo
 ```
 
-Next steps: add your own HTTP API or MCP server under `targets:` in `seigo.yaml`, pass `--dsn postgres://...` to use PostgreSQL instead of SQLite, or open `seigo-inspect`, a read-only local dashboard. [Operations](docs/operations.md) covers backup, restore and key rotation.
+Next steps: add your own HTTP API or MCP server under `targets:` in `seigo.yaml`, pass `--dsn postgres://...` to use PostgreSQL instead of SQLite, or decide about held calls in the browser with `seigo studio`. [Operations](docs/operations.md) covers backup, restore and key rotation.
 
 ### 4. Connect an agent harness
 
@@ -123,7 +121,7 @@ An agent works on copies of your code, your database and your APIs. Production c
 - **Verify.** Seigo merges the work with the current `main`, runs the migrations on a fresh copy, runs your tests and SQL invariants, and replays recorded traffic. If all of it passes, Seigo signs a witness.
 - **Promote.** Seigo checks the witness and the live state again, runs the migration in one transaction, moves the branch, and sends each recorded API call once.
 
-A session for a billing app ([full example](examples/shadow-prod/seigo.yaml)):
+`python3 examples/shadow-prod/demo.py` shows all three surfaces with a real Git repository (it needs Go, Git and Python 3). A session for a billing app ([full example](examples/shadow-prod/seigo.yaml)):
 
 ```yaml
 shadow:
@@ -194,7 +192,7 @@ The state machine, the multi-agent rules and the data-flow budget are model-chec
 | [spec/APPALedger.tla](spec/APPALedger.tla) | Bounded model (4 scopes): the bit budget adds up and never falls | 166,366 distinct states, 0 violations |
 | Deterministic simulation (`make sim`) | 5,000-schedule crash & swarm fault-injection (seed `20260301`) | 0 invariant violations |
 | Cross-language vectors (`protocol/vectors/`) | Go, Python (`sdk/python/`), and TypeScript (`sdk/ts/`) conformance | All suites verified in CI |
-| Mutation suite (`internal/conformance/`) | Overlay fault-injection mutants across kernel, IFC, shadow, and adapters | 574/574 killed |
+| Mutation suite (`internal/conformance/`) | Overlay fault-injection mutants across kernel, IFC, shadow, and adapters | 574/574 killed at 1.2.0 |
 
 Reproduce locally:
 
@@ -220,6 +218,8 @@ Medians of 5 runs on a 2017 dual-core Intel Core i5-7360U with 8 GB of RAM and S
 Read these before you rely on Seigo. [The security model](docs/security-model.md) has the details.
 
 - **Control plane as trust anchor:** `seigo serve`, its store, and its Ed25519 key are the trust boundary. If an agent holds raw target credentials or shell access to the Seigo host, it can bypass Seigo.
+- **Grants are for `seigo serve`:** With a version 2 file, or `agent_targets:` in version 1, an agent reaches only what is granted. Without them every agent token reaches every target. `seigo proxy` and `seigo wrap` know no agents.
+- **Studio and the demo run as you:** Whoever has Studio's access code decides as its operator. `seigo up --demo` shows the rules on one machine under one user, which is not a boundary against an agent with a shell there.
 - **Fail-closed tenancy:** Map principals to tenants with `principal_tenants:` in `seigo.yaml`. Once `principal_tenants:` names any principal, every caller (including `global_operators:`) must appear in it or receive `403`.
 - **Landlock and Unix sockets on `unshare`:** On Linux kernels with Landlock, `unshare` blocks candidate access to `worker.key` and `.chain`. Kernels below Landlock ABI 9 do not restrict Unix domain sockets, so `seigo verifier serve --sandbox-profile unshare` refuses to start there unless `--allow-sockets-exposed` is passed. Without Landlock it also needs `--allow-files-exposed`.
 - **Local shadow verify and shell actions are off by default:** Both run as the server OS user and provide no credential isolation. They return `403` unless explicitly enabled (`--allow-local-shadow-verify`, `--allow-shell-actions`).
@@ -235,6 +235,8 @@ Read these before you rely on Seigo. [The security model](docs/security-model.md
 
 | | |
 | :--- | :--- |
+| [Playbook](PLAYBOOK.md) | Steps for a coding agent that sets up Seigo |
+| [seigo.yaml version 2](docs/config-v2.md) | Agents, targets, probes and secrets |
 | [CLI reference](docs/cli.md) | Every command and its main flags |
 | [Operations](docs/operations.md) | Backup, restore, key rotation |
 | [Database changes](docs/shadow-databases.md) | Migrations, index builds and stuck promotions in a shadow session |
