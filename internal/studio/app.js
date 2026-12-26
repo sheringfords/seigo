@@ -277,6 +277,8 @@ function shadow(s) {
   if (report) {
     parts.push(...section("Verification", el("p", { text: (report.passed ? "Passed" : "Failed") + " at " + when(report.at) }), bullets(report.failures, true)));
     if (report.database) parts.push(...section("Difference in the database", ...database(report.database)));
+    if (report.database_copy) parts.push(...section("Copy of the database", el("p", { text: copied(report.database_copy) })));
+    if (report.migration_telemetry) parts.push(...section("Locks and rewrites", ...telemetry(report.migration_telemetry)));
     if (report.replay)
       parts.push(
         ...section(
@@ -314,6 +316,28 @@ function database(diff) {
         )
       : null,
   ];
+}
+
+// telemetry shows what PostgreSQL did for the migration. It decides nothing.
+function telemetry(seen) {
+  const lists = [
+    ["Strongest lock on something that exists", seen.strongest_lock ? [seen.strongest_lock] : []],
+    ["Locks", (seen.locks || []).filter((l) => !l.new).map((l) => l.mode + " on " + l.kind + " " + l.relation)],
+    ["Written anew", (seen.rewrites || []).map((r) => r.kind + " " + r.relation)],
+    ["Rows", (seen.rows || []).map((r) => r.relation + ": " + r.inserted + " inserted, " + r.updated + " updated, " + r.deleted + " deleted")],
+    ["Not observed", seen.not_observed || []],
+  ].filter(([, lines]) => lines.length);
+  return [
+    el("p", { text: "Seen on the copy, in " + (seen.duration_ms || 0) + " ms. It informs you and decides nothing." }),
+    ...lists.flatMap(([title, lines]) => [el("p", { text: title + ":" }), bullets(lines)]),
+    seen.omitted ? el("p", { text: seen.omitted + " more entries are not listed." }) : null,
+  ];
+}
+
+function copied(copy) {
+  if (!copy.made) return "Skipped: " + copy.skipped + ".";
+  const base = copy.base || {};
+  return "Made with " + base.provider + (base.source ? " from " + base.source : "") + ".";
 }
 
 function transaction(saga) {

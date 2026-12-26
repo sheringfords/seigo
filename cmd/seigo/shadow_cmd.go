@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -10,10 +11,13 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
+	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/shadow"
 )
@@ -35,6 +39,9 @@ const shadowUsage = `usage:
   seigo shadow rule --kind sql|api|replay [--spec <file.json>] <disengagement>
   seigo shadow rules --app <app>
   seigo shadow retire-rule <rule>                   (disengage, rule and retire-rule: stewards only)
+  seigo shadow refresh-template --app <app> [--config <seigo.yaml>]
+                                                    (for branch provider pg_template: makes the golden template from
+                                                    production; runs here and not on the server, with the DSNs of the file)
   seigo shadow check-receipt --public-key <signing.pub> [--allow-partial] <session-or-receipt.json>
 
 The server is --server or SEIGO_SERVER (default http://127.0.0.1:7700).
@@ -78,6 +85,7 @@ func runShadowCmd(args []string, stdout, stderr io.Writer) int {
 	spec := fs.String("spec", "", "JSON file that says what the rule forbids (rule; default: taken from the disengagement)")
 	gitRemote := fs.Bool("git-remote", false, "take the code by git push instead of a local clone (create)")
 	witness := fs.String("witness", "", "signature of the witness that you looked at (promote)")
+	configFile := fs.String("config", filepath.Join(workDir(), config.DefaultConfigFile), "seigo.yaml (refresh-template)")
 	var scopes listFlag
 	fs.Var(&scopes, "scope", "write scope, repeatable (create)")
 	if err := fs.Parse(args[1:]); err != nil {
@@ -168,6 +176,8 @@ func runShadowCmd(args []string, stdout, stderr io.Writer) int {
 		return api(http.MethodPost, "/disengagements/"+url.PathEscape(rest[0])+"/rule", req)
 	case verb == "retire-rule" && len(rest) == 1:
 		return api(http.MethodDelete, "/rules/"+url.PathEscape(rest[0]), nil)
+	case verb == "refresh-template" && *app != "" && len(rest) == 0:
+		return refreshTemplate(*configFile, *app, stdout, stderr)
 	case verb == "status" && len(rest) == 0:
 		return call(http.MethodGet, "", nil)
 	case verb == "check-receipt" && *pubKey != "" && len(rest) == 1:
@@ -182,6 +192,34 @@ func runShadowCmd(args []string, stdout, stderr io.Writer) int {
 		return one(http.MethodDelete, "", nil)
 	}
 	return usage()
+}
+
+// refreshTemplate runs where the operator is: no caller of the server can start
+// a dump of production.
+func refreshTemplate(path, name string, stdout, stderr io.Writer) int {
+	fail := func(err error) int { fmt.Fprintf(stderr, "error: %v\n", err); return 1 }
+	if err := loadDefaultEnv(); err != nil {
+		return fail(err)
+	}
+	cfg, err := config.Load(path)
+	if err != nil {
+		return fail(err)
+	}
+	app, ok := config.ShadowApp{}, false
+	if cfg.Shadow != nil {
+		app, ok = cfg.Shadow.Apps[name]
+	}
+	if !ok {
+		return fail(fmt.Errorf("%s has no shadow app %s", path, name))
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	generation, err := shadow.RefreshTemplate(ctx, app.Database)
+	if err != nil {
+		return fail(err)
+	}
+	fmt.Fprintf(stdout, "Template %s is ready (generation %s). New copies are made of it.\n", app.Database.Branch.Template, generation)
+	return 0
 }
 
 func shadowCall(u, method string, body any, stdout, stderr io.Writer, headers ...string) int {

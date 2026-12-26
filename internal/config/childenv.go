@@ -94,11 +94,7 @@ func (c *Config) BrokerSecretEnvNames() []string {
 	if c.Shadow != nil {
 		for _, app := range c.Shadow.Apps {
 			if db := app.Database; db != nil {
-				for _, name := range []string{db.DSNEnv, db.PromotionDSNEnv} {
-					if name != "" {
-						out = append(out, name)
-					}
-				}
+				out = append(out, db.SecretEnv()...)
 			}
 		}
 	}

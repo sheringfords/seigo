@@ -61,6 +61,9 @@ func (m *Manager) verify(ctx context.Context, c Caller, id string, replayOnly bo
 		return nil, err
 	}
 	limit += createTimeout // for restoring the database copy
+	if s.Copies != nil && !s.Copies.Ready {
+		limit += createTimeout // for the snapshot
+	}
 	if app.Replay != nil {
 		limit += replayTimeout
 	}
@@ -82,6 +85,7 @@ func (m *Manager) verify(ctx context.Context, c Caller, id string, replayOnly bo
 	// The claim must be released even if the caller has gone away.
 	passed := report != nil && report.Passed
 	out, err := m.update(context.WithoutCancel(ctx), id, nonce, func(cur *Session) error {
+		cur.Owners, cur.Copies, cur.Unsure = s.Owners, s.Copies, s.Unsure // the first copy may have fixed them
 		if replayOnly && passed {
 			// The witness stays only if this was the candidate it is about.
 			if old := cur.replayReport(); cur.Op.From == StateVerified && old != nil && old.Candidate == report.Replay.Candidate {
@@ -101,14 +105,14 @@ func (m *Manager) verify(ctx context.Context, c Caller, id string, replayOnly bo
 			cur.Replay = report.Replay
 		}
 		if witness == nil {
-			return m.event(cur, "rejected", "seigo", "Verification failed; production is unchanged", map[string]any{"failures": len(report.Failures)})
+			return m.event(cur, "rejected", "seigo", "Verification failed; production is unchanged", report.observed(map[string]any{"failures": len(report.Failures)}))
 		}
 		d, err := witness.Digest()
 		if err != nil {
 			return err
 		}
 		cur.State, cur.Witness = StateVerified, witness
-		return m.event(cur, "verified", "seigo", "Verification passed", map[string]any{"witness_digest": d})
+		return m.event(cur, "verified", "seigo", "Verification passed", report.observed(map[string]any{"witness_digest": d}))
 	})
 	if err = errors.Join(runErr, err); err != nil {
 		return nil, err
@@ -125,7 +129,7 @@ func (m *Manager) verify(ctx context.Context, c Caller, id string, replayOnly bo
 func (m *Manager) runVerification(ctx context.Context, app config.ShadowApp, s *Session, replayOnly bool) (*Report, *Witness, []Change, error) {
 	r := &Report{At: m.timestamp(), API: s.Intents}
 	w := &Witness{Schema: witnessSchema, SessionID: s.ID, App: s.App, Tenant: s.Tenant, CreatedBy: s.CreatedBy, Surfaces: s.Surfaces,
-		OwnersBefore: s.Owners, CreatorEnrollment: s.CreatorEnrollment, AuthorityIncarnation: m.Identity.AuthorityIncarnation, KeyID: m.Identity.KeyID}
+		CreatorEnrollment: s.CreatorEnrollment, AuthorityIncarnation: m.Identity.AuthorityIncarnation, KeyID: m.Identity.KeyID}
 	var err error
 	if w.PolicyRev, err = m.policyRev(app); err != nil {
 		return nil, nil, nil, err
@@ -198,28 +202,33 @@ func (m *Manager) runVerification(ctx context.Context, app config.ShadowApp, s *
 	var env []string
 	var copyDB dbAccess
 	if s.Surfaces.Database {
-		db, err := openDatabase(app.Database)
-		if err != nil {
+		if w.DatabaseSkipped, err = m.noDatabaseWork(ctx, app, s, changes, w); err != nil {
 			return nil, nil, nil, err
 		}
-		name := m.dbName(app, s.ID, "verify")
-		if err := db.drop(ctx, name); err != nil { // left by a crash
-			return nil, nil, nil, err
-		}
-		access, err := db.clone(ctx, m.snapshot(s.ID), name)
-		if err != nil {
-			return nil, nil, nil, err
-		}
-		defer func() {
-			dropCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
-			defer cancel()
-			_ = db.drop(dropCtx, name) // cleanup tries again
-		}()
-		if err := applyToShadow(ctx, app.Database, access, changes, r, w); err != nil {
-			return nil, nil, nil, err
-		}
-		env, copyDB = access.env(), access
+		r.DatabaseCopy = &DatabaseCopy{Skipped: w.DatabaseSkipped}
+	} else if app.Database != nil && len(changes) == 0 {
+		r.DatabaseCopy = &DatabaseCopy{Skipped: "the session does not cover the database"}
 	}
+	if s.Surfaces.Database && w.DatabaseSkipped == "" {
+		p, err := m.branches(app, s)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		if err := m.dropCopy(ctx, p, s, m.dbName(app, s.ID, "verify")); err != nil { // left by a crash
+			return nil, nil, nil, err
+		}
+		b, err := m.copyDatabase(ctx, app, s, "verify")
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		defer func() { _ = dropBranch(context.WithoutCancel(ctx), p, b.Name) }() // cleanup tries again
+		r.DatabaseCopy = &DatabaseCopy{Made: true, Base: &b.Base}
+		if err := applyToShadow(ctx, app.Database, b.Access, changes, r, w); err != nil {
+			return nil, nil, nil, err
+		}
+		env, copyDB = b.Access.env(), b.Access
+	}
+	w.OwnersBefore = s.Owners
 	if err := checkRules(rules, app, changes, s.Intents, r); err != nil {
 		return nil, nil, nil, err
 	}
@@ -239,7 +248,7 @@ func (m *Manager) runVerification(ctx context.Context, app config.ShadowApp, s *
 			if err := m.runCommand(ctx, app, s, env, r, w); err != nil {
 				return nil, nil, nil, err
 			}
-			if s.Surfaces.Database && len(app.VerifyCommand) > 0 {
+			if copyDB.Driver != "" && len(app.VerifyCommand) > 0 {
 				if err := checkUntouched(ctx, copyDB, r, w.ShadowDBDigest); err != nil {
 					return nil, nil, nil, err
 				}
@@ -355,10 +364,12 @@ func applyToShadow(ctx context.Context, cfg *config.ShadowDatabase, access dbAcc
 	if err != nil {
 		return err
 	}
+	watch := conn.watch(ctx, changes)
 	did, err := conn.apply(ctx, plan.tx)
 	if err != nil {
 		return sqlFailed(err)
 	}
+	r.Migration = watch.done(ctx, len(plan.online))
 	if len(plan.online) > 0 { // the same two phases as in production
 		mid, err := conn.state(ctx, false)
 		if err != nil {
