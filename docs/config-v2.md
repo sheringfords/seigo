@@ -6,7 +6,8 @@ files work as before, and the two can be used side by side in different director
 
 `seigo config explain` shows the result: who reaches what, every default that was filled
 in, and where secrets are expected. `--json` is for programs, `--yaml` prints the compiled
-version 1 file. None of them prints a secret.
+version 1 file. None of them prints the value of a secret field, or the user, password, query values
+and fragment of a URL. A secret in free text, such as a URL path or a command, is not recognized.
 
 ```yaml
 version: 2

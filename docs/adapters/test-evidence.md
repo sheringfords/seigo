@@ -43,7 +43,7 @@ seigo evidence sign --key-file fuzz.key --session session.json --name fuzz --kin
   --engine hypothesis --format junit --report report.xml > bundle.json
 
 seigo shadow evidence <session> bundle.json
-seigo shadow promote <session>
+seigo approve <session>   # as a steward; shows what was verified, and asks
 ```
 
 `--format` reads `junit`, `sarif` and `go-test-json`. For anything else give
