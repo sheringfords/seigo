@@ -86,3 +86,7 @@ for (const [runResponse, txResponse] of [
 console.log(
   "PASS inspector dashboard: wrapped runs/sagas, transactions, bare arrays, literal hostile data",
 );
+
+// Studio is the page that decides. Its own tests run here too, so that this one
+// command covers both.
+await import("../../internal/studio/app_test.mjs");
