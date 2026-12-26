@@ -1,0 +1,317 @@
+package config
+
+import (
+	"fmt"
+	"net/url"
+	"os"
+	"slices"
+	"strings"
+
+	"gopkg.in/yaml.v3"
+
+	"github.com/sheringfords/seigo/internal/proof"
+)
+
+// Explanation is what seigo config explain shows: what a file means after it
+// was compiled. It names every place where a secret is expected and holds no
+// secret, whatever the file holds.
+type Explanation struct {
+	File    string `json:"file"`
+	Version int    `json:"version"`
+	Project string `json:"project,omitempty"`
+	// DefaultDeny is true when an agent reaches only what is granted to it.
+	DefaultDeny bool              `json:"default_deny"`
+	Agents      []PrincipalAccess `json:"agents"`
+	Operators   []PrincipalAccess `json:"operators"`
+	Targets     []TargetSummary   `json:"targets"`
+	Secrets     []SecretPlace     `json:"secrets"`
+	Defaults    []Note            `json:"defaults"`
+	Warnings    []string          `json:"warnings"`
+	// Effective is the result as a version 1 file, without secrets.
+	Effective string `json:"effective_yaml"`
+}
+
+// PrincipalAccess is one principal and what it may reach.
+type PrincipalAccess struct {
+	Name    string   `json:"name"`
+	Token   string   `json:"token"` // where the token comes from
+	Tenant  string   `json:"tenant,omitempty"`
+	Targets []string `json:"targets,omitempty"`
+	Apps    []string `json:"apps,omitempty"`
+}
+
+// TargetSummary is one target as the gates see it.
+type TargetSummary struct {
+	Name     string `json:"name"`
+	Template string `json:"template,omitempty"`
+	BaseURL  string `json:"base_url"`
+	// Writes and Tools are nil when no allowlist is in force.
+	Writes          []string `json:"writes"`
+	Tools           []string `json:"tools"`
+	Approval        string   `json:"approval"`
+	DenyIf          []string `json:"deny_if,omitempty"`
+	Effect          string   `json:"effect,omitempty"`
+	Probe           string   `json:"probe"`
+	CredentialReads bool     `json:"credential_on_reads"`
+	ShadowOnly      bool     `json:"shadow_only,omitempty"`
+	Agents          []string `json:"agents"`
+}
+
+// SecretPlace is one place where a secret is expected. The value never appears.
+type SecretPlace struct {
+	For    string `json:"for"`
+	Source string `json:"source"` // env:NAME, file:/path, vault:path#field or seigo.yaml
+	Status string `json:"status"` // set, missing, not checked or in the file
+}
+
+// Everyone stands for all agents in an Explanation without grants.
+const Everyone = "(every agent)"
+
+// Explain compiles the file and describes the result.
+func Explain(path string) (*Explanation, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read config %s: %w", path, err)
+	}
+	c, comp, err := parse(path, data)
+	if err != nil {
+		return nil, err
+	}
+	e := &Explanation{File: path, Version: 1, DefaultDeny: c.AgentTargets != nil,
+		Agents: []PrincipalAccess{}, Operators: []PrincipalAccess{}, Targets: []TargetSummary{}, Secrets: []SecretPlace{}, Defaults: []Note{}, Warnings: []string{}}
+	if comp != nil {
+		e.Version, e.Project, e.Defaults = 2, comp.Project, comp.Notes
+	}
+	warn := func(format string, args ...any) { e.Warnings = append(e.Warnings, fmt.Sprintf(format, args...)) }
+
+	principals := func(role string, literal, env map[string]string, more []string) []PrincipalAccess {
+		out := []PrincipalAccess{}
+		names := slices.Concat(sortedKeys(literal), sortedKeys(env), more)
+		slices.Sort(names)
+		for _, name := range slices.Compact(names) {
+			p := PrincipalAccess{Name: name, Tenant: c.PrincipalTenants[name], Token: "client certificate or a serve flag"}
+			if v := env[name]; v != "" {
+				p.Token = "env:" + v
+				e.secret(role+" "+name, "env", v)
+			} else if _, ok := literal[name]; ok {
+				p.Token = "in seigo.yaml"
+				e.Secrets = append(e.Secrets, SecretPlace{For: role + " " + name, Source: "seigo.yaml", Status: "in the file"})
+				warn("the token of %s %s stands in the file: whoever reads the file has it", role, name)
+			}
+			if role == "agent" {
+				p.Targets, p.Apps = c.AgentTargets[name], c.AgentApps[name]
+				if c.AgentTargets == nil {
+					p.Targets = sortedKeys(c.Targets)
+				}
+			}
+			out = append(out, p)
+		}
+		return out
+	}
+	e.Agents = principals("agent", c.AgentTokens, c.AgentTokenEnv, sortedKeys(c.AgentTargets))
+	operators := slices.Clone(c.GlobalOperators)
+	if c.Shadow != nil {
+		for _, app := range c.Shadow.Apps {
+			operators = append(operators, app.Stewards...)
+		}
+	}
+	e.Operators = principals("operator", c.OperatorTokens, c.OperatorTokenEnv, operators)
+	if c.AgentTargets == nil && len(c.Targets) > 0 {
+		warn("every agent reaches every target; version: 2 grants targets to agents one by one")
+	}
+
+	probeSecrets := func(where string, rc *ReconcileConfig) {
+		for _, r := range probes(rc) {
+			for _, ref := range r.SecretRefs {
+				e.secret(where, ref.Provider, ref.Ref)
+			}
+			for _, name := range []string{r.APIKeyEnv, r.TokenEnv, r.DSNEnv, r.SigningKeyEnv} {
+				if name != "" {
+					e.secret(where, "env", name)
+				}
+			}
+			switch {
+			case r.Driver == "stripe" && r.APIKeyEnv == "" && r.APIKey == "":
+				e.secret(where, "env", "STRIPE_API_KEY")
+			case r.Driver == "github" && r.TokenEnv == "" && r.Token == "":
+				e.secret(where, "env", "GITHUB_TOKEN")
+			case r.APIKey != "" || r.Token != "" || strings.Contains(r.DSN, "@"):
+				e.Secrets = append(e.Secrets, SecretPlace{For: where, Source: "seigo.yaml", Status: "in the file"})
+				warn("the secret of the %s stands in the file: whoever reads the file has it", where)
+			}
+		}
+	}
+	for _, name := range sortedKeys(c.Targets) {
+		t := c.Targets[name]
+		s := TargetSummary{Name: name, BaseURL: redactURL(t.BaseURL), Writes: t.AllowRoutes, Tools: t.AllowTools, Effect: t.Effect, Probe: "none", ShadowOnly: c.Shadow.ExclusiveTarget(name), Agents: []string{}}
+		if comp != nil {
+			s.Template = comp.Templates[name]
+		}
+		s.Approval = approval(t)
+		if t.Policy != nil {
+			s.DenyIf = t.Policy.DenyIf
+			if len(t.Policy.AutoApproveIf) > 0 {
+				warn("target %s: auto_approve_if lets writes through without an operator", name)
+			}
+		}
+		if t.Reconcile != nil {
+			s.Probe = t.Reconcile.Driver
+			probeSecrets("probe of target "+name, t.Reconcile)
+		}
+		for _, r := range t.SecretRefs {
+			e.secret("target "+name, r.Provider, r.Ref)
+			s.CredentialReads = s.CredentialReads || r.InjectOnRead
+		}
+		for k := range t.Headers {
+			if sensitiveHeader(k) {
+				e.Secrets = append(e.Secrets, SecretPlace{For: "target " + name, Source: "seigo.yaml", Status: "in the file"})
+				warn("target %s: the header %s stands in the file: whoever reads the file has it", name, k)
+			}
+		}
+		for _, agent := range sortedKeys(c.AgentTargets) {
+			if c.AgentMayReach(agent, name) {
+				s.Agents = append(s.Agents, agent)
+			}
+		}
+		if c.AgentTargets == nil {
+			s.Agents = []string{Everyone}
+		} else if len(s.Agents) == 0 {
+			warn("target %s: no agent may reach it", name)
+		}
+		e.Targets = append(e.Targets, s)
+	}
+	for _, name := range sortedKeys(c.Actions) {
+		if rc := c.Actions[name].Reconcile; rc != nil {
+			probeSecrets("probe of action "+name, rc)
+		}
+	}
+	if c.Shadow != nil {
+		for _, name := range sortedKeys(c.Shadow.Apps) {
+			if db := c.Shadow.Apps[name].Database; db != nil {
+				for _, v := range []string{db.DSNEnv, db.PromotionDSNEnv} {
+					if v != "" {
+						e.secret("database of shadow app "+name, "env", v)
+					}
+				}
+			}
+		}
+	}
+	e.Effective, err = effectiveYAML(c)
+	return e, err
+}
+
+// approval says in words when an operator decides about a write.
+func approval(t TargetConfig) string {
+	if normalizeEffect(t.Effect) == EffectPivot {
+		return "always"
+	}
+	var parts []string
+	if p := t.Policy; p != nil {
+		if len(p.RequireApprovalIf) > 0 {
+			parts = append(parts, "if "+strings.Join(p.RequireApprovalIf, " or "))
+		}
+		if t.RequireApproval && len(p.AutoApproveIf) > 0 {
+			return strings.Join(append(parts, "otherwise unless "+strings.Join(p.AutoApproveIf, " or ")), ", ")
+		}
+	}
+	switch {
+	case t.RequireApproval:
+		return "always"
+	case len(parts) > 0:
+		return parts[0]
+	}
+	return "never"
+}
+
+func probes(rc *ReconcileConfig) []ReconcileConfig {
+	return append([]ReconcileConfig{*rc}, rc.Witnesses...)
+}
+
+func (e *Explanation) secret(what, provider, ref string) {
+	provider = strings.ToLower(strings.TrimSpace(provider))
+	s := SecretPlace{For: what, Source: provider + ":" + ref, Status: "not checked"}
+	switch provider {
+	case "env":
+		s.Status = "missing"
+		if strings.TrimSpace(os.Getenv(ref)) != "" {
+			s.Status = "set"
+		}
+	case "file":
+		s.Status = "missing"
+		if st, err := os.Stat(ref); err == nil {
+			s.Status = "set"
+			if st.Mode().Perm()&0o077 != 0 {
+				e.Warnings = append(e.Warnings, fmt.Sprintf("%s: other users can read %s; run chmod 600", what, ref))
+			}
+		}
+	}
+	if !slices.Contains(e.Secrets, s) {
+		e.Secrets = append(e.Secrets, s)
+	}
+}
+
+// publicHeaders are the headers whose values are shown.
+var publicHeaders = []string{"accept", "content-type", "user-agent", "x-github-api-version", "stripe-version"}
+
+func redactURL(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return redacted
+	}
+	if u.User != nil {
+		u.User = nil
+		u.Host = redacted + "@" + u.Host
+		s, err := url.PathUnescape(u.String())
+		if err != nil {
+			return redacted
+		}
+		return proof.RedactTextSecrets(s)
+	}
+	return proof.RedactTextSecrets(raw)
+}
+
+const redacted = "[redacted]"
+
+// effectiveYAML writes c as a version 1 file in which every value that can be
+// a secret is replaced.
+func effectiveYAML(c *Config) (string, error) {
+	var root yaml.Node
+	if err := root.Encode(c); err != nil {
+		return "", err
+	}
+	redactNode(&root, "")
+	raw, err := yaml.Marshal(&root)
+	return string(raw), err
+}
+
+func redactNode(n *yaml.Node, parent string) {
+	if n.Kind != yaml.MappingNode {
+		for _, child := range n.Content {
+			redactNode(child, parent)
+		}
+		if n.Kind == yaml.ScalarNode && n.Tag == "!!str" {
+			n.Value = proof.RedactTextSecrets(n.Value)
+		}
+		return
+	}
+	for i := 0; i+1 < len(n.Content); i += 2 {
+		k, v := n.Content[i].Value, n.Content[i+1]
+		hide := false
+		switch parent {
+		case "agent_tokens", "operator_tokens":
+			hide = true
+		case "headers":
+			hide = !slices.Contains(publicHeaders, strings.ToLower(k))
+		default:
+			hide = k == "api_key" || k == "token" || k == "dsn"
+		}
+		switch {
+		case hide && v.Kind == yaml.ScalarNode:
+			v.SetString(redacted)
+		case v.Kind == yaml.ScalarNode && (strings.HasSuffix(k, "url")):
+			v.Value = redactURL(v.Value)
+		default:
+			redactNode(v, k)
+		}
+	}
+}

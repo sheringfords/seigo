@@ -90,6 +90,15 @@ type Config struct {
 	// ones and those that a target's ifc block names. Callers may use only
 	// registered labels.
 	IFCLabels []string `yaml:"ifc_labels,omitempty"`
+	// AgentTokenEnv and OperatorTokenEnv name the environment variables that
+	// hold bearer tokens (principal -> variable). seigo serve does not start
+	// when one of them is not set.
+	AgentTokenEnv    map[string]string `yaml:"agent_token_env,omitempty"`
+	OperatorTokenEnv map[string]string `yaml:"operator_token_env,omitempty"`
+	// AgentTargets and AgentApps are what each agent may reach: targets, reads
+	// included, and shadow apps. Without them every agent reaches all of them.
+	AgentTargets Grants `yaml:"agent_targets,omitempty"`
+	AgentApps    Grants `yaml:"agent_apps,omitempty"`
 }
 
 // RiskFailDeny is the stricter risk_classifier_fail_mode.
@@ -273,6 +282,11 @@ type TargetConfig struct {
 	MCPPassthroughMethods []string `yaml:"mcp_passthrough_methods,omitempty"`
 	// AgentFeedback decides how much a refusal tells the agent.
 	AgentFeedback *AgentFeedbackConfig `yaml:"agent_feedback,omitempty"`
+	// AllowRoutes lists the writes that may be sent, as "METHOD /path". A *
+	// stands for one path segment, and at the end for everything below.
+	// AllowTools lists the MCP tools that may be called. Without them all may.
+	AllowRoutes AllowList `yaml:"allow_routes,omitempty"`
+	AllowTools  AllowList `yaml:"allow_tools,omitempty"`
 }
 
 // Disclosure levels of agent_feedback, from the least to the most.
@@ -335,6 +349,7 @@ type ReconcileConfig struct {
 	JSONAbsentEquals string            `yaml:"json_absent_equals,omitempty"`
 	SQLDriver        string            `yaml:"sql_driver,omitempty"`
 	DSN              string            `yaml:"dsn,omitempty"`
+	DSNEnv           string            `yaml:"dsn_env,omitempty"` // names the variable that holds the DSN, instead of dsn
 	Query            string            `yaml:"query,omitempty"`
 	Args             []string          `yaml:"args,omitempty"`
 	ProbeCmd         string            `yaml:"probe_cmd,omitempty"`
@@ -479,26 +494,50 @@ func Load(path string) (*Config, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read config %s: %w", path, err)
 	}
-	var cfg Config
-	if err := yaml.Unmarshal(data, &cfg); err != nil {
-		return nil, fmt.Errorf("parse config %s: %w", path, err)
-	}
-	if err := cfg.Validate(); err != nil {
-		return nil, fmt.Errorf("invalid config %s: %w", path, err)
+	cfg, _, err := parse(path, data)
+	if err != nil {
+		return nil, err
 	}
 	cfg.RegisterBrokerEnv()
-	return &cfg, nil
+	return cfg, nil
+}
+
+// parse reads a file of either version. notes are the defaults that the
+// version 2 compiler filled in.
+func parse(path string, data []byte) (*Config, *compilation, error) {
+	var root yaml.Node
+	if err := yaml.Unmarshal(data, &root); err != nil {
+		return nil, nil, fmt.Errorf("parse config %s: %w", path, err)
+	}
+	var head struct {
+		Version int `yaml:"version"`
+	}
+	if err := root.Decode(&head); err == nil && head.Version == 2 {
+		cfg, comp, err := compileV2(data)
+		if err != nil {
+			return nil, nil, fmt.Errorf("invalid config %s: %w", path, err)
+		}
+		return cfg, comp, nil
+	}
+	var cfg Config
+	if err := yaml.Unmarshal(data, &cfg); err != nil {
+		return nil, nil, fmt.Errorf("parse config %s: %w", path, err)
+	}
+	if err := errors.Join(rejectNullGrants(&root), cfg.Validate()); err != nil {
+		return nil, nil, fmt.Errorf("invalid config %s: %w", path, err)
+	}
+	return &cfg, nil, nil
 }
 
 // Validate checks structural and semantic invariants of seigo.yaml.
 func (c *Config) Validate() error {
 	if c.Version != 1 {
-		return fmt.Errorf("unsupported config version %d (expected 1)", c.Version)
+		return fmt.Errorf("unsupported config version %d (expected 1 or 2)", c.Version)
 	}
 	if len(c.Actions) == 0 && len(c.Targets) == 0 && (c.Shadow == nil || len(c.Shadow.Apps) == 0) {
 		return errors.New("at least one action, target or shadow app must be configured")
 	}
-	if err := errors.Join(c.validateShadow(), c.validateRisk(), c.validateLeaseResources()); err != nil {
+	if err := errors.Join(c.validateShadow(), c.validateRisk(), c.validateLeaseResources(), c.validateGrants()); err != nil {
 		return err
 	}
 	for name, act := range c.Actions {
@@ -698,8 +737,11 @@ func validateReconcileConfig(actionName string, rc *ReconcileConfig) error {
 			return fmt.Errorf("action %q reconcile.url is required for http driver", actionName)
 		}
 	case "sql", "postgres":
-		if strings.TrimSpace(rc.DSN) == "" {
+		if strings.TrimSpace(rc.DSN) == "" && rc.DSNEnv == "" {
 			return fmt.Errorf("action %q reconcile.dsn is required for %s driver", actionName, rc.Driver)
+		}
+		if rc.DSNEnv != "" && (rc.DSN != "" || !reconcileEnvName.MatchString(rc.DSNEnv)) {
+			return fmt.Errorf("action %q reconcile.dsn_env must be the name of an environment variable, and dsn is not set with it", actionName)
 		}
 		if strings.TrimSpace(rc.Query) == "" {
 			return fmt.Errorf("action %q reconcile.query is required for %s driver", actionName, rc.Driver)

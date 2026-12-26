@@ -44,6 +44,12 @@ func fromConfig(rc *config.ReconcileConfig) (Driver, error) {
 	if err != nil {
 		return nil, err
 	}
+	dsn := rc.DSN
+	if rc.DSNEnv != "" {
+		if dsn = strings.TrimSpace(os.Getenv(rc.DSNEnv)); dsn == "" {
+			return nil, fmt.Errorf("%s is not set: it holds the DSN of the %s probe", rc.DSNEnv, rc.Driver)
+		}
+	}
 	switch strings.ToLower(strings.TrimSpace(rc.Driver)) {
 	case "http":
 		return &HTTPDriver{
@@ -60,14 +66,14 @@ func fromConfig(rc *config.ReconcileConfig) (Driver, error) {
 	case "sql":
 		return &SQLDriver{
 			DriverName: rc.SQLDriver,
-			DSN:        rc.DSN,
+			DSN:        dsn,
 			Query:      rc.Query,
 			Args:       rc.Args,
 			Timeout:    timeout,
 		}, nil
 	case "postgres":
 		return &PostgresDriver{
-			DSN:     rc.DSN,
+			DSN:     dsn,
 			Query:   rc.Query,
 			Args:    rc.Args,
 			Timeout: timeout,
