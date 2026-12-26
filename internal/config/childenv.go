@@ -64,13 +64,24 @@ func (c *Config) BrokerSecretEnvNames() []string {
 			}
 		}
 	}
-	addRC := func(rc *ReconcileConfig) {
+	var addRC func(rc *ReconcileConfig)
+	addRC = func(rc *ReconcileConfig) {
 		if rc == nil {
 			return
 		}
+		for i := range rc.Witnesses {
+			addRC(&rc.Witnesses[i])
+		}
 		addRefs(rc.SecretRefs)
-		if rc.SigningKeyEnv != "" {
-			out = append(out, rc.SigningKeyEnv)
+		for _, name := range []string{rc.SigningKeyEnv, rc.DSNEnv} {
+			if name != "" {
+				out = append(out, name)
+			}
+		}
+	}
+	for _, tokens := range []map[string]string{c.AgentTokenEnv, c.OperatorTokenEnv} {
+		for _, name := range tokens {
+			out = append(out, name)
 		}
 	}
 	for _, t := range c.Targets {
