@@ -205,6 +205,48 @@ func TestV1IsUnchanged(t *testing.T) {
 	}
 }
 
+// Only the real places are asked for a value, however YAML spells them.
+func TestV1NullGrants(t *testing.T) {
+	const base = "version: 1\n"
+	aa := func(s string) string { return base + "targets:\n  aa:\n    base_url: http://x\n" + s }
+	for name, text := range map[string]string{
+		"top-level extension":  aa("") + "ignored_extension: { allow_routes: null, agent_targets: null }\n",
+		"in a target":          aa("    x_notes: { allow_tools: }\n"),
+		"beside the targets":   aa("") + "allow_routes:\n",
+		"in an extension list": aa("") + "later: [ { agent_apps: ~ } ]\n",
+		"unused anchor":        aa("") + "x: &x { allow_routes: }\n",
+		"overridden merge":     base + "x: &x { allow_routes: }\ntargets: { aa: { <<: *x, base_url: http://x, allow_routes: [] } }\n",
+	} {
+		c, err := loadText(t, text)
+		if err != nil {
+			t.Errorf("%s: %v", name, err)
+		} else if name == "overridden merge" && c.Targets["aa"].AllowsRoute("POST", "/x") {
+			t.Errorf("%s: an empty list allows a route", name)
+		}
+	}
+	for name, text := range map[string]string{
+		"allow_routes":          aa("    allow_routes:\n"),
+		"allow_tools":           aa("    allow_tools: ~\n"),
+		"tagged null":           aa("    allow_tools: !!null ''\n"),
+		"quoted key":            aa("    \"allow_routes\": null\n"),
+		"agent_targets":         aa("") + "agent_targets: null\n",
+		"agent_apps":            aa("") + "agent_apps:\n",
+		"alias of null":         base + "x: &x null\ntargets: { aa: { base_url: http://x, allow_routes: *x } }\n",
+		"alias of a key":        base + "x: &x allow_routes\ntargets: { aa: { base_url: http://x, *x : null } }\n",
+		"alias of a target":     base + "x: &x { base_url: http://x, allow_routes: }\ntargets: { aa: *x }\n",
+		"alias of all targets":  base + "x: &x { aa: { base_url: http://x, allow_tools: } }\ntargets: *x\n",
+		"merged target":         base + "x: &x { allow_routes: }\ntargets: { aa: { <<: *x, base_url: http://x } }\n",
+		"merged list":           base + "x: &x { allow_routes: }\ny: &y { timeout: 5s }\ntargets: { aa: { <<: [*y, *x], base_url: http://x } }\n",
+		"merged twice":          base + "x: &x { allow_routes: }\ny: &y { <<: *x }\ntargets: { aa: { <<: *y, base_url: http://x } }\n",
+		"merged into the root":  base + "x: &x { agent_targets: }\n<<: *x\ntargets: { aa: { base_url: http://x } }\n",
+		"merged into the group": base + "x: &x { aa: { base_url: http://x, allow_tools: } }\ntargets: { <<: *x }\n",
+	} {
+		if _, err := loadText(t, text); err == nil || !strings.Contains(err.Error(), "has no value") {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
 func TestResolveTokens(t *testing.T) {
 	c := &Config{AgentTokens: map[string]string{"old": "literal"}, AgentTokenEnv: map[string]string{"a": "A"}, OperatorTokenEnv: map[string]string{"o": "O"}}
 	env := map[string]string{"A": "ta", "O": " to\n"}
@@ -276,5 +318,50 @@ targets:
 	}
 	if e.DefaultDeny || !strings.Contains(string(raw), "every agent reaches every target") || !strings.Contains(string(raw), "the token of agent a stands in the file") {
 		t.Errorf("%s", raw)
+	}
+}
+
+// A credential in a URL can have any name.
+func TestExplainRedactsURLs(t *testing.T) {
+	for in, want := range map[string]string{
+		"https://example.test/?code=CANARY":                      "https://example.test/?code=[redacted]",
+		"https://example.test/a?x=CANARY&y=CANARY&CANARY#CANARY": "https://example.test/a?x=[redacted]&y=[redacted]&[redacted]#[redacted]",
+		"https://u:CANARY@example.test:8443/a":                   "https://[redacted]@example.test:8443/a",
+		"https://CANARY@example.test":                            "https://[redacted]@example.test",
+		"https://example.test/?a=CANARY CANARY":                  "https://example.test/?a=[redacted]",
+		"https://example.test/?a=1;b=CANARY":                     "https://example.test/?a=[redacted]",
+		"https://example.test/?code=%43ANARY":                    "https://example.test/?code=[redacted]",
+		"https://u:CANARY/x@example.test/":                       "[redacted]",
+		"http://127.0.0.1:1/plain":                               "http://127.0.0.1:1/plain",
+	} {
+		if got := redactURL(in); got != want {
+			t.Errorf("%s: %s, want %s", in, got, want)
+		}
+	}
+	const text = `version: 1
+actions:
+  a.b:
+    command: curl "https://u:CANARY@h/x?code=CANARY" && fetch "$HOST/x?code=CANARY"
+targets:
+  xx:
+    base_url: https://example.test/?code=CANARY
+    policy: { deny_if: ["body == https://h/?q=CANARY"] }
+    reconcile: { driver: http, url: "https://h/y?session=CANARY&n={{.idempotency_key}}" }
+risk_classifier_url: http://127.0.0.1:9/z?c=CANARY
+`
+	path := filepath.Join(t.TempDir(), DefaultConfigFile)
+	if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	e, err := Explain(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(e)
+	if strings.Contains(string(raw), "CANARY") || e.Targets[0].BaseURL != "https://example.test/?code=[redacted]" || e.Targets[0].Writes != nil {
+		t.Errorf("%s", raw)
+	}
+	if _, err := loadText(t, "version: 1\ntargets: { xx: { base_url: \"ftp://u:CANARY@h/?code=CANARY\" } }\n"); err == nil || strings.Contains(err.Error(), "CANARY") {
+		t.Errorf("%v", err)
 	}
 }

@@ -586,7 +586,7 @@ func (c *Config) Validate() error {
 		}
 		u, err := url.Parse(strings.TrimSpace(tgt.BaseURL))
 		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-			return fmt.Errorf("target %q: invalid base_url %q (must be http:// or https:// with host)", name, tgt.BaseURL)
+			return fmt.Errorf("target %q: invalid base_url %q (must be http:// or https:// with host)", name, redactURL(tgt.BaseURL))
 		}
 		if strings.TrimSpace(tgt.Timeout) != "" {
 			d, err := time.ParseDuration(strings.TrimSpace(tgt.Timeout))

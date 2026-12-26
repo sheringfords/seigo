@@ -159,22 +159,59 @@ func (c *Config) Resolve(getenv func(string) string) (agents, operators map[stri
 }
 
 // rejectNullGrants refuses "allow_routes:" without a value. YAML reads that as
-// a key that is not there, which would mean the opposite.
-func rejectNullGrants(n *yaml.Node) error {
-	if n.Kind == yaml.MappingNode {
-		for i := 0; i+1 < len(n.Content); i += 2 {
-			switch k := n.Content[i].Value; k {
-			case "allow_routes", "allow_tools", "agent_targets", "agent_apps":
-				if n.Content[i+1].ShortTag() == "!!null" {
-					return fmt.Errorf("line %d: %s has no value; write [] or {} to allow nothing", n.Content[i].Line, k)
+// a key that is not there, which would mean the opposite. It looks only where
+// version 1 has these keys: elsewhere unknown keys are ignored.
+func rejectNullGrants(root *yaml.Node) error {
+	if root.Kind == yaml.DocumentNode && len(root.Content) == 1 {
+		root = root.Content[0]
+	}
+	null := func(m *yaml.Node, keys ...string) error {
+		fields := effective(m)
+		for _, k := range keys {
+			if v, ok := fields[k]; ok && target(v).ShortTag() == "!!null" {
+				return fmt.Errorf("line %d: %s has no value; write [] or {} to allow nothing", v.Line, k)
+			}
+		}
+		return nil
+	}
+	err := null(root, "agent_targets", "agent_apps")
+	if targets, ok := effective(root)["targets"]; ok {
+		fields := effective(targets)
+		for _, name := range sortedKeys(fields) {
+			err = errors.Join(err, null(fields[name], "allow_routes", "allow_tools"))
+		}
+	}
+	return err
+}
+
+// effective returns the fields of a mapping as YAML decodes them: aliases are
+// followed, and a key of its own wins over a merged one (<<). It is only called
+// on files that were decoded, so no anchor contains itself.
+func effective(n *yaml.Node) map[string]*yaml.Node {
+	out := map[string]*yaml.Node{}
+	if n = target(n); n.Kind != yaml.MappingNode {
+		return out
+	}
+	for i := 0; i+1 < len(n.Content); i += 2 {
+		if k := target(n.Content[i]); k.ShortTag() != "!!merge" {
+			out[k.Value] = n.Content[i+1]
+		}
+	}
+	for i := 0; i+1 < len(n.Content); i += 2 {
+		if n.Content[i].ShortTag() != "!!merge" {
+			continue
+		}
+		from := []*yaml.Node{n.Content[i+1]}
+		if v := target(n.Content[i+1]); v.Kind == yaml.SequenceNode {
+			from = v.Content
+		}
+		for _, m := range from {
+			for k, v := range effective(m) {
+				if _, ok := out[k]; !ok { // the first one wins
+					out[k] = v
 				}
 			}
 		}
 	}
-	for _, child := range n.Content {
-		if err := rejectNullGrants(child); err != nil {
-			return err
-		}
-	}
-	return nil
+	return out
 }

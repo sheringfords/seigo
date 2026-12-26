@@ -1,9 +1,11 @@
 package config
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/url"
 	"os"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -13,8 +15,9 @@ import (
 )
 
 // Explanation is what seigo config explain shows: what a file means after it
-// was compiled. It names every place where a secret is expected and holds no
-// secret, whatever the file holds.
+// was compiled. It names every place where a secret is expected and never its
+// value. Of a URL it holds no user, password, query value or fragment. A secret
+// in free text, such as a URL path or a command, cannot be recognized.
 type Explanation struct {
 	File    string `json:"file"`
 	Version int    `json:"version"`
@@ -196,6 +199,9 @@ func Explain(path string) (*Explanation, error) {
 			}
 		}
 	}
+	if err := e.redactAll(); err != nil {
+		return nil, err
+	}
 	e.Effective, err = effectiveYAML(c)
 	return e, err
 }
@@ -253,21 +259,84 @@ func (e *Explanation) secret(what, provider, ref string) {
 // publicHeaders are the headers whose values are shown.
 var publicHeaders = []string{"accept", "content-type", "user-agent", "x-github-api-version", "stripe-version"}
 
+var (
+	anyURL     = regexp.MustCompile(`[A-Za-z][A-Za-z0-9+.-]*://\S+`)
+	queryValue = regexp.MustCompile(`([?&][^=&\s]+=)[^&\s]*`)
+)
+
+// redactURL removes the user and password, every query value and the fragment
+// of a URL, whatever their names are. It cannot know a secret in the path.
 func redactURL(raw string) string {
-	u, err := url.Parse(raw)
-	if err != nil {
+	raw = strings.TrimSpace(raw)
+	if _, err := url.Parse(raw); err != nil {
 		return redacted
 	}
-	if u.User != nil {
-		u.User = nil
-		u.Host = redacted + "@" + u.Host
-		s, err := url.PathUnescape(u.String())
-		if err != nil {
-			return redacted
+	raw, fragment, _ := strings.Cut(raw, "#")
+	raw, query, _ := strings.Cut(raw, "?")
+	if scheme, rest, ok := strings.Cut(raw, "://"); ok {
+		host, path, slash := strings.Cut(rest, "/")
+		if i := strings.LastIndex(host, "@"); i >= 0 {
+			host = redacted + host[i:]
 		}
-		return proof.RedactTextSecrets(s)
+		if raw = scheme + "://" + host; slash {
+			raw += "/" + path
+		}
 	}
-	return proof.RedactTextSecrets(raw)
+	if query != "" {
+		parts := strings.Split(query, "&")
+		for i, p := range parts {
+			if name, _, ok := strings.Cut(p, "="); ok {
+				parts[i] = name + "=" + redacted
+			} else if p != "" {
+				parts[i] = redacted
+			}
+		}
+		raw += "?" + strings.Join(parts, "&")
+	}
+	if fragment != "" {
+		raw += "#" + redacted
+	}
+	return raw
+}
+
+// RedactText removes the same from every URL in a text, and bearer tokens. It
+// reads up to the next space, so it may take a closing quote along.
+func RedactText(s string) string {
+	s = anyURL.ReplaceAllStringFunc(proof.RedactTextSecrets(s), redactURL)
+	return queryValue.ReplaceAllString(s, "${1}"+redacted)
+}
+
+// redactAll does this to every text of an Explanation.
+func (e *Explanation) redactAll() error {
+	raw, err := json.Marshal(e)
+	if err != nil {
+		return err
+	}
+	var v any
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return err
+	}
+	var walk func(any) any
+	walk = func(v any) any {
+		switch v := v.(type) {
+		case string:
+			return RedactText(v)
+		case []any:
+			for i := range v {
+				v[i] = walk(v[i])
+			}
+		case map[string]any:
+			for k := range v {
+				v[k] = walk(v[k])
+			}
+		}
+		return v
+	}
+	if raw, err = json.Marshal(walk(v)); err != nil {
+		return err
+	}
+	*e = Explanation{}
+	return json.Unmarshal(raw, e)
 }
 
 const redacted = "[redacted]"
@@ -290,7 +359,7 @@ func redactNode(n *yaml.Node, parent string) {
 			redactNode(child, parent)
 		}
 		if n.Kind == yaml.ScalarNode && n.Tag == "!!str" {
-			n.Value = proof.RedactTextSecrets(n.Value)
+			n.Value = RedactText(n.Value)
 		}
 		return
 	}
