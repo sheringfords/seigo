@@ -2,9 +2,13 @@ package shadow
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/pbkdf2"
 	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -222,33 +226,27 @@ func (c *dbConn) strings(ctx context.Context, q string, args ...any) ([]string, 
 	return out, rows.Err()
 }
 
-// apply runs the statements of every change, in order, and returns how many
-// rows DELETE statements removed from each table they name.
-func (c *dbConn) apply(ctx context.Context, changes []Change) (map[string]int64, error) {
-	deleted := map[string]int64{}
-	for _, ch := range changes {
-		stmts, err := splitSQL(c.dialect, ch.SQL)
+// apply runs the statements of the first phase, in order.
+func (c *dbConn) apply(ctx context.Context, steps []step) (effects, error) {
+	e := effects{deleted: map[string]int64{}}
+	for _, s := range steps {
+		n, err := c.execOne(ctx, s.text)
 		if err != nil {
-			return nil, fmt.Errorf("%s: %w", ch.Name, err)
+			return e, s.wrap(err)
 		}
-		for i, stmt := range stmts {
-			n, err := c.execOne(ctx, stmt.text)
-			if err != nil {
-				return nil, fmt.Errorf("%s: statement %d: %w", ch.Name, i+1, err)
-			}
-			if stmt.deletes != "" && n > 0 {
-				deleted[stmt.deletes] += n
-			}
+		if s.deletes != "" && n > 0 {
+			e.deleted[s.deletes] += n
 		}
 	}
 	if c.dialect == "postgres" { // deferred constraints must fail here, not at COMMIT
-		return deleted, c.exec(ctx, "SET CONSTRAINTS ALL IMMEDIATE")
+		return e, c.exec(ctx, "SET CONSTRAINTS ALL IMMEDIATE")
 	}
+	e.sqliteEffects(steps)
 	bad, err := c.strings(ctx, `SELECT "table" FROM pragma_foreign_key_check`)
 	if err == nil && len(bad) > 0 {
 		err = fmt.Errorf("foreign key violation in table %s", bad[0])
 	}
-	return deleted, err
+	return e, err
 }
 
 // tableState is one table. Content is a digest of its rows, in any order.
@@ -256,6 +254,15 @@ type tableState struct {
 	Rows    int64    `json:"rows"`
 	Columns []string `json:"columns"`
 	Content string   `json:"content,omitempty"`
+
+	// The rest stays out of the digest: it differs between production and its
+	// copies, and says whether a table or column is still the same one.
+
+	id      string            // pg_class.oid
+	attnums map[string]int    // pg_attribute.attnum; a new column gets a new one
+	types   map[string]string // PostgreSQL only
+	parts   []string          // the partitions below a partitioned table
+	values  map[string]int64  // rows in which the column is not NULL, if counted
 }
 
 // dbState is the schema of a database and a summary of its rows. The marker
@@ -319,8 +326,11 @@ func pgUserSchema(col string) string {
 	return col + ` IN (SELECT oid FROM pg_namespace WHERE nspname NOT LIKE 'pg\_%' AND nspname<>'information_schema')`
 }
 
-// state reads the schema and row counts and, with content, a digest of every
-// row. Run it inside a transaction (see begin).
+// state reads the schema and, with content, counts and digests every row. Run
+// it inside a transaction (see begin). Without content it reads no row of a
+// PostgreSQL table: in production this runs while the changes hold their locks,
+// and netRows tells what they did to the rows. SQLite has no such record, so
+// there the rows are counted.
 func (c *dbConn) state(ctx context.Context, content bool) (dbState, error) {
 	st := dbState{Schema: []string{}, Tables: map[string]tableState{}}
 	if c.dialect == "sqlite" {
@@ -345,22 +355,16 @@ func (c *dbConn) state(ctx context.Context, content bool) (dbState, error) {
 		st.Schema = append(st.Schema, lines...)
 	}
 	slices.Sort(st.Schema)
-	tables, err := c.strings(ctx, `SELECT c.oid::regclass::text FROM pg_class c WHERE c.relkind IN ('r','p') AND NOT c.relispartition AND `+pgUserRelation)
-	if err != nil {
-		return st, err
-	}
-	for _, t := range tables { // already quoted by regclass
-		cols, err := c.strings(ctx, `SELECT attname FROM pg_attribute WHERE attrelid=$1::text::regclass AND attnum>0 AND NOT attisdropped ORDER BY attnum`, t)
-		if err != nil {
-			return st, err
-		}
-		ts, err := c.table(ctx, t, `SELECT t::text FROM `+t+` t`, cols, content)
-		if err != nil {
-			return st, err
-		}
-		st.Tables[t] = ts
+	if st.Tables, err = c.pgTables(ctx); err != nil {
+		return st, fmt.Errorf("read tables: %w", err)
 	}
 	if content {
+		for t, ts := range st.Tables { // already quoted by regclass
+			if err := c.table(ctx, t, `SELECT t::text FROM `+t+` t`, &ts, true); err != nil {
+				return st, err
+			}
+			st.Tables[t] = ts
+		}
 		seqs, err := c.strings(ctx, `SELECT c.oid::regclass::text FROM pg_class c WHERE c.relkind='S' AND `+pgUserRelation)
 		if err != nil {
 			return st, err
@@ -373,6 +377,83 @@ func (c *dbConn) state(ctx context.Context, content bool) (dbState, error) {
 		}
 	}
 	return st, restorePath()
+}
+
+// pgTables reads the tables and their columns from the catalog alone.
+func (c *dbConn) pgTables(ctx context.Context) (map[string]tableState, error) {
+	out := map[string]tableState{}
+	rows, err := c.conn.QueryContext(ctx, `SELECT c.oid::regclass::text, c.oid::text, coalesce(a.attname,''), coalesce(a.attnum,0)::int, coalesce(format_type(a.atttypid,a.atttypmod),'')
+		FROM pg_class c LEFT JOIN pg_attribute a ON a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped
+		WHERE c.relkind IN ('r','p') AND NOT c.relispartition AND `+pgUserRelation+` ORDER BY c.oid, a.attnum`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var table, id, col, typ string
+		var num int
+		if err := rows.Scan(&table, &id, &col, &num, &typ); err != nil {
+			return nil, err
+		}
+		ts, ok := out[table]
+		if !ok {
+			ts = tableState{id: id, attnums: map[string]int{}, types: map[string]string{}}
+		}
+		if num > 0 {
+			ts.Columns = append(ts.Columns, col)
+			ts.attnums[col], ts.types[col] = num, typ
+		}
+		out[table] = ts
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return nil, err
+	}
+	parts, err := c.strings(ctx, `SELECT pg_partition_root(c.oid)::regclass||' '||c.oid||' '||c.oid::regclass FROM pg_class c WHERE c.relispartition AND c.relkind IN ('r','p','f') AND `+pgUserRelation+` ORDER BY 1`)
+	if err != nil {
+		return nil, err
+	}
+	for _, p := range parts {
+		for table, ts := range out {
+			if rest, ok := strings.CutPrefix(p, table+" "); ok {
+				ts.parts = append(ts.parts, rest)
+				out[table] = ts
+			}
+		}
+	}
+	return out, nil
+}
+
+// netRows returns how many rows this connection added to each table, less those
+// it removed, also by a cascade or a trigger. PostgreSQL keeps this count
+// itself, so no table is read. The count can hold rows of a transaction before
+// this one that is not reported yet, so only a difference of two calls counts.
+func (c *dbConn) netRows(ctx context.Context) (map[string]int64, error) {
+	on, err := c.scalar(ctx, "SELECT current_setting('track_counts')")
+	if err != nil {
+		return nil, err
+	}
+	if on != "on" {
+		return nil, errors.New("track_counts is off in production, so Seigo cannot see whether a change removes rows")
+	}
+	restorePath, err := c.qualifiedNames(ctx)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := c.conn.QueryContext(ctx, `SELECT coalesce(pg_partition_root(relid), relid)::regclass::text, (sum(n_tup_ins)-sum(n_tup_del))::bigint FROM pg_stat_xact_user_tables GROUP BY 1`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]int64{}
+	for rows.Next() {
+		var table string
+		var n int64
+		if err := rows.Scan(&table, &n); err != nil {
+			return nil, err
+		}
+		out[table] = n
+	}
+	return out, errors.Join(rows.Err(), rows.Close(), restorePath())
 }
 
 // qualifiedNames empties the search_path of the open transaction, which makes
@@ -449,8 +530,8 @@ func (c *dbConn) sqliteState(ctx context.Context, content bool, st *dbState) err
 		for i, col := range cols {
 			exprs[i] = "typeof(" + q(col) + ")||quote(" + q(col) + ")"
 		}
-		ts, err := c.table(ctx, q(t), "SELECT "+strings.Join(exprs, "||','||")+" FROM "+q(t), cols, content)
-		if err != nil {
+		ts := tableState{Columns: cols}
+		if err := c.table(ctx, q(t), "SELECT "+strings.Join(exprs, "||','||")+" FROM "+q(t), &ts, content); err != nil {
 			return err
 		}
 		st.Tables[t] = ts
@@ -458,31 +539,43 @@ func (c *dbConn) sqliteState(ctx context.Context, content bool, st *dbState) err
 	return nil
 }
 
-// table counts rows and optionally adds up their hashes: the sum does not
-// depend on row order, and unlike XOR it sees duplicated rows.
-func (c *dbConn) table(ctx context.Context, name, rowQuery string, cols []string, content bool) (tableState, error) {
-	ts := tableState{Columns: cols}
-	if !content || len(cols) == 0 {
-		return ts, c.conn.QueryRowContext(ctx, "SELECT count(*) FROM "+name).Scan(&ts.Rows)
+// table counts the rows of one table, and its values by column, and optionally
+// adds up the hashes of the rows: the sum does not depend on their order, and
+// unlike XOR it sees duplicated rows.
+func (c *dbConn) table(ctx context.Context, name, rowQuery string, ts *tableState, content bool) error {
+	quote := func(s string) string { return `"` + strings.ReplaceAll(s, `"`, `""`) + `"` }
+	counts, dest := []string{"count(*)"}, []any{&ts.Rows}
+	values := make([]int64, len(ts.Columns))
+	for i, col := range ts.Columns {
+		counts, dest = append(counts, "count("+quote(col)+")"), append(dest, &values[i])
+	}
+	if err := c.conn.QueryRowContext(ctx, "SELECT "+strings.Join(counts, ", ")+" FROM "+name).Scan(dest...); err != nil {
+		return err
+	}
+	ts.values = map[string]int64{}
+	for i, col := range ts.Columns {
+		ts.values[col] = values[i]
+	}
+	if !content || len(ts.Columns) == 0 {
+		return nil
 	}
 	rows, err := c.conn.QueryContext(ctx, rowQuery)
 	if err != nil {
-		return ts, err
+		return err
 	}
 	defer rows.Close()
 	sum := new(big.Int)
 	for rows.Next() {
 		var row string
 		if err := rows.Scan(&row); err != nil {
-			return ts, err
+			return err
 		}
 		h := sha256.Sum256([]byte(row))
 		sum.Add(sum, new(big.Int).SetBytes(h[:]))
-		ts.Rows++
 	}
 	sum.Mod(sum, new(big.Int).Lsh(big.NewInt(1), 256))
 	ts.Content = fmt.Sprintf("%064x", sum)
-	return ts, rows.Err()
+	return rows.Err()
 }
 
 // checkInvariants returns the configured invariants that do not hold.
@@ -554,6 +647,50 @@ func (c *dbConn) mark(ctx context.Context, session, changesDigest, at string) er
 		q = `INSERT INTO ` + markerTable + ` VALUES ($1,$2,$3)`
 	}
 	return c.exec(ctx, q, session, changesDigest, at)
+}
+
+// SessionLock is the advisory lock that a promotion holds in PostgreSQL.
+func SessionLock(session string) int64 {
+	h := sha256.Sum256([]byte("seigo.shadow-promotion:" + session))
+	return int64(binary.BigEndian.Uint64(h[:8]))
+}
+
+// holdSession refuses to run while an earlier attempt of the same session may
+// still commit: its server died, but its last command is on the way.
+func (c *dbConn) holdSession(ctx context.Context, session string) error {
+	if c.dialect == "sqlite" {
+		return nil // BEGIN IMMEDIATE excludes every other writer
+	}
+	var free bool
+	if err := c.conn.QueryRowContext(ctx, "SELECT pg_try_advisory_xact_lock($1)", SessionLock(session)).Scan(&free); err != nil {
+		return err
+	}
+	if !free {
+		return fmt.Errorf("%w: an earlier attempt is still at work in the database", ErrIncomplete)
+	}
+	return nil
+}
+
+// lockSession is holdSession for longer than one transaction: until unlock, or
+// until the server's process for this connection ends. A process that still
+// builds an index for a client that is gone keeps the lock, so nobody else
+// starts, or says what landed, while it works.
+func (c *dbConn) lockSession(ctx context.Context, session string) (unlock func(), err error) {
+	if c.dialect == "sqlite" {
+		return func() {}, nil
+	}
+	var free bool
+	if err := c.conn.QueryRowContext(ctx, "SELECT pg_try_advisory_lock($1)", SessionLock(session)).Scan(&free); err != nil {
+		return nil, err
+	}
+	if !free {
+		return nil, fmt.Errorf("%w: an earlier attempt is still at work in the database", ErrIncomplete)
+	}
+	return func() {
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		_ = c.exec(ctx, "SELECT pg_advisory_unlock($1)", SessionLock(session))
+	}, nil
 }
 
 // applied reports whether production already holds the session's changes.
@@ -707,6 +844,68 @@ func (d pgDB) snapshot(ctx context.Context, file string) error {
 
 func ident(s string) string { return pgx.Identifier{s}.Sanitize() }
 
+// cloneConnections is how many connections one clone may hold. The server
+// refuses more, so an agent cannot take production's connections away.
+const cloneConnections = 16
+
+// cloneSettings are the defaults of a clone's sessions, with the first version
+// of PostgreSQL that has them. They stop a forgotten query or transaction. An
+// agent can raise them for its own session, so they are no limit on one that
+// means harm; the connection limit is.
+var cloneSettings = []struct {
+	since       int
+	name, value string
+}{
+	{0, "statement_timeout", "120s"},
+	{0, "lock_timeout", "10s"},
+	{0, "idle_in_transaction_session_timeout", "60s"},
+	{140000, "idle_session_timeout", "30min"},
+	{170000, "transaction_timeout", "10min"},
+}
+
+func (c *dbConn) limitClone(ctx context.Context, name string) error {
+	version, err := c.scalar(ctx, "SELECT current_setting('server_version_num')::int")
+	if err != nil {
+		return err
+	}
+	v, err := strconv.Atoi(version)
+	if err != nil {
+		return err
+	}
+	for _, s := range cloneSettings {
+		if v < s.since {
+			continue
+		}
+		if err := c.exec(ctx, "ALTER ROLE "+ident(name)+" SET "+s.name+" = '"+s.value+"'"); err != nil {
+			return fmt.Errorf("shadow: limit the clone: %w", err)
+		}
+	}
+	return nil
+}
+
+// scramVerifier is what PostgreSQL stores for a password (RFC 5803). A
+// password in CREATE ROLE would reach the server's log and
+// pg_stat_statements; the verifier cannot be used to log in.
+func scramVerifier(password string) (string, error) {
+	var salt [16]byte
+	if _, err := rand.Read(salt[:]); err != nil {
+		return "", err
+	}
+	const rounds = 4096
+	salted, err := pbkdf2.Key(sha256.New, password, salt[:], rounds, sha256.Size)
+	if err != nil {
+		return "", err
+	}
+	mac := func(msg string) []byte {
+		h := hmac.New(sha256.New, salted)
+		h.Write([]byte(msg))
+		return h.Sum(nil)
+	}
+	stored := sha256.Sum256(mac("Client Key"))
+	b64 := base64.StdEncoding.EncodeToString
+	return fmt.Sprintf("SCRAM-SHA-256$%d:%s$%s:%s", rounds, b64(salt[:]), b64(stored[:]), b64(mac("Server Key"))), nil
+}
+
 // clone makes a database owned by a new role of the same name. The role can
 // reach nothing else: if it could connect to production, clone fails.
 func (d pgDB) clone(ctx context.Context, snapshot, name string) (_ dbAccess, err error) {
@@ -715,6 +914,10 @@ func (d pgDB) clone(ctx context.Context, snapshot, name string) (_ dbAccess, err
 		return dbAccess{}, err
 	}
 	password := hex.EncodeToString(secret[:])
+	verifier, err := scramVerifier(password)
+	if err != nil {
+		return dbAccess{}, err
+	}
 	c, err := d.production(ctx)
 	if err != nil {
 		return dbAccess{}, err
@@ -727,7 +930,8 @@ func (d pgDB) clone(ctx context.Context, snapshot, name string) (_ dbAccess, err
 			err = errors.Join(err, d.drop(dropCtx, name))
 		}
 	}()
-	if err := c.exec(ctx, "CREATE ROLE "+ident(name)+" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION PASSWORD '"+password+"'"); err != nil {
+	if err := c.exec(ctx, fmt.Sprintf("CREATE ROLE %s LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS CONNECTION LIMIT %d PASSWORD '%s'",
+		ident(name), cloneConnections, verifier)); err != nil {
 		return dbAccess{}, fmt.Errorf("shadow: create role: %w", err)
 	}
 	// Not only production: any database of the cluster that is open to every
@@ -746,7 +950,8 @@ func (d pgDB) clone(ctx context.Context, snapshot, name string) (_ dbAccess, err
 	lit := func(s string) string { return "'" + strings.ReplaceAll(s, "'", "''") + "'" }
 	for _, q := range []string{
 		"GRANT " + ident(name) + " TO CURRENT_USER",
-		"CREATE DATABASE " + ident(name) + " OWNER " + ident(name) + " TEMPLATE template0 ENCODING " + lit(enc) + " LC_COLLATE " + lit(collate) + " LC_CTYPE " + lit(ctype) + " ALLOW_CONNECTIONS false",
+		"CREATE DATABASE " + ident(name) + " OWNER " + ident(name) + " TEMPLATE template0 ENCODING " + lit(enc) + " LC_COLLATE " + lit(collate) + " LC_CTYPE " + lit(ctype) +
+			" ALLOW_CONNECTIONS false CONNECTION LIMIT " + strconv.Itoa(cloneConnections),
 		"REVOKE ALL ON DATABASE " + ident(name) + " FROM PUBLIC", // before anyone can connect
 		"ALTER DATABASE " + ident(name) + " ALLOW_CONNECTIONS true",
 	} {
@@ -756,6 +961,10 @@ func (d pgDB) clone(ctx context.Context, snapshot, name string) (_ dbAccess, err
 	}
 	if err := d.tool(ctx, "pg_restore", name, password, name,
 		"--no-owner", "--no-privileges", "--no-comments", "--no-password", "--exit-on-error", "--single-transaction", "--dbname="+name, snapshot); err != nil {
+		return dbAccess{}, err
+	}
+	// After the restore, which may take longer than any of these.
+	if err := c.limitClone(ctx, name); err != nil {
 		return dbAccess{}, err
 	}
 	u := *d.url

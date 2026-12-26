@@ -93,8 +93,8 @@ func TestRFC003ZeroSecretBrokerEndToEndAndScrubbing(t *testing.T) {
 		t.Fatalf("secret leaked in persisted TargetOutput: %s", runRec.TargetOutput)
 	}
 
-	// 3. /v1/health exposes secret_refs names + resolved:true, never values.
-	hResp, err := http.Get(ts.URL + "/v1/health")
+	// 3. /v1/health?deep=1 exposes secret_refs names + resolved:true, never values.
+	hResp, err := http.Get(ts.URL + "/v1/health?deep=1")
 	if err != nil {
 		t.Fatal(err)
 	}

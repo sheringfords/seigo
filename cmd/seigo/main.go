@@ -979,6 +979,10 @@ func cmdDoctor(args []string) int {
 	cfgPath := filepath.Join(wd, config.DefaultConfigFile)
 	if cfg, err := config.Load(cfgPath); err == nil {
 		fmt.Printf("Config File:     OK (%s, %d actions)\n", cfgPath, len(cfg.Actions))
+		// Not a fault of the installation, so it does not change the exit code.
+		if open := cfg.LeaselessTargets(); len(open) > 0 {
+			fmt.Printf("Agent Authority: WARN every agent token can write to: %s (set guards.require_lease: true to ask for a lease)\n", strings.Join(open, ", "))
+		}
 	} else if errors.Is(err, os.ErrNotExist) {
 		fmt.Printf("Config File:     none (%s not required for `seigo proxy`)\n", config.DefaultConfigFile)
 	} else {

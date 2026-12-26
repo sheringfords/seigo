@@ -5,12 +5,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/sheringfords/seigo/internal/reconcile"
@@ -31,8 +34,8 @@ const (
 )
 
 // SandboxProfile runs each of a job's commands in isolation of its own: a new
-// container, or new Linux namespaces. It has no network, not even to the
-// worker, so it can run no replay and reach no PostgreSQL copy.
+// container, or new Linux namespaces. It has no network. A replay, and one
+// copy on the worker's PostgreSQL server, go through a relay; see link.go.
 type SandboxProfile struct {
 	runtime  string
 	image    string
@@ -47,6 +50,10 @@ type SandboxProfile struct {
 	landlock int
 	// helper is the program and arguments that end in InitSandbox.
 	helper []string
+	// linker is the seigo program that ends in LinkSandbox, or "": then noLink
+	// says why there is no relay.
+	linker string
+	noLink error
 
 	// Secrets are files of the worker that Check wants to be out of reach.
 	Secrets []string
@@ -67,6 +74,33 @@ func (p *SandboxProfile) UseNamespaceHelper(network string, helper ...string) er
 	p.loopback, p.helper, p.landlock = network == NetworkLoopback, helper, landlockABI()
 	p.confined = p.landlock > 0
 	return nil
+}
+
+// UseLinkHelper lets commands use a relay. program is a build of seigo that
+// runs inside the sandbox.
+func (p *SandboxProfile) UseLinkHelper(program string) error {
+	p.linker, p.noLink = "", nil
+	if p.runtime != SandboxUnshare {
+		p.noLink = CheckLinkHelper(program)
+	}
+	if p.noLink == nil && !filepath.IsAbs(program) {
+		p.noLink = fmt.Errorf("%q is not an absolute path", program)
+	}
+	if p.noLink == nil {
+		p.linker = program
+	}
+	return p.noLink
+}
+
+// Linked is nil if the profile can run a replay and reach a PostgreSQL copy.
+func (p *SandboxProfile) Linked() error {
+	switch {
+	case p.linker != "":
+		return nil
+	case p.noLink != nil:
+		return p.noLink
+	}
+	return errors.New("it has no helper program")
 }
 
 // NewSandboxProfile checks the profile for a worker that runs as uid and gid
@@ -134,22 +168,30 @@ func (p *SandboxProfile) Isolation() string {
 	const sockets = "candidates can connect to Unix sockets that this user can open, which can be a way out"
 	switch {
 	case p.FilesExposed():
-		return "own network (" + network + "), but no Landlock: candidates can read what this user can (serve needs --allow-files-exposed), and " + sockets
+		return "own network (" + network + "), but no Landlock: candidates can read what this user can (serve needs --allow-files-exposed and --allow-sockets-exposed), and " + sockets
 	case p.SocketsExposed():
-		return fmt.Sprintf("partly confined: own network (%s), and Landlock ABI %d hides this user's files, but not Unix sockets (that needs ABI %d): %s", network, p.landlock, landlockSocketsABI, sockets)
+		return fmt.Sprintf("partly confined: own network (%s), and Landlock ABI %d hides this user's files, but not Unix sockets (that needs ABI %d; serve needs --allow-sockets-exposed): %s", network, p.landlock, landlockSocketsABI, sockets)
 	}
 	return fmt.Sprintf("own network without a way out (%s), and Landlock ABI %d hides this user's files and Unix sockets", network, p.landlock)
 }
 
 // argv is the command that runs command in the directory work. A container is
 // called name and sees work, the directories in mounts and the variables whose
-// names are in env, and nothing else of this machine.
-func (p *SandboxProfile) argv(name, work string, mounts, env, command []string) []string {
+// names are in env, and nothing else of this machine. links, if there are any,
+// are the arguments of LinkSandbox.
+func (p *SandboxProfile) argv(name, work string, mounts, env, links, command []string) []string {
+	if len(links) > 0 {
+		program := p.linker
+		if p.runtime != SandboxUnshare {
+			program = linkerInside
+		}
+		command = slices.Concat([]string{program, "verifier", "sandbox-link"}, links, []string{"--"}, command)
+	}
 	if p.runtime == SandboxUnshare {
 		// --kill-child ends everything in the PID namespace with unshare.
 		a := []string{SandboxUnshare, "--user", "--map-current-user", "--pid", "--fork", "--kill-child", "--mount-proc", "--net", "--ipc"}
 		network := NetworkNone
-		if p.loopback {
+		if p.loopback || len(links) > 0 {
 			// The helper needs its namespace's CAP_NET_ADMIN to bring loopback
 			// up. It gives everything up before it starts the command.
 			network, a = NetworkLoopback, append(a, "--keep-caps")
@@ -165,6 +207,9 @@ func (p *SandboxProfile) argv(name, work string, mounts, env, command []string) 
 		for _, dir := range p.readable {
 			a = append(a, "ro="+dir)
 		}
+		if len(links) > 0 {
+			a = append(a, "ro="+p.linker)
+		}
 		return append(append(a, "--"), command...)
 	}
 	a := []string{p.runtime, "run", "--rm", "--name=" + name, "--pull=never", "--network=none", "--cap-drop=ALL",
@@ -177,6 +222,9 @@ func (p *SandboxProfile) argv(name, work string, mounts, env, command []string) 
 	for _, dir := range append([]string{work}, mounts...) {
 		a = append(a, "--mount=type=bind,source="+dir+",target="+dir)
 	}
+	if len(links) > 0 {
+		a = append(a, "--mount=type=bind,source="+p.linker+",target="+linkerInside+",readonly")
+	}
 	a = append(a, "--workdir="+work, "--env=HOME=/tmp")
 	for _, n := range env { // the value stays out of the process list
 		a = append(a, "--env="+n)
@@ -184,6 +232,9 @@ func (p *SandboxProfile) argv(name, work string, mounts, env, command []string) 
 	// The image's own entry point must not get to interpret the command.
 	return append(append(a, "--entrypoint="+command[0], p.image), command[1:]...)
 }
+
+// linkerInside is where a container finds the program with LinkSandbox.
+const linkerInside = "/seigo-link"
 
 // runtimeEnv is what the container runtime needs to find its images and its
 // service. The candidate does not get it.
@@ -200,29 +251,170 @@ func (p *SandboxProfile) runtimeEnv() []string {
 	return env
 }
 
-// run does what reconcile.RunVerification does, inside the sandbox.
-func (p *SandboxProfile) run(ctx context.Context, command []string, work string, env []string, out *tail) (int, error) {
-	name := "seigo-verifier-" + randomHex(8)
-	var mounts, names []string
-	for _, kv := range env {
+// sandboxed is one command, ready to start.
+type sandboxed struct {
+	argv, env []string
+	addrFile  string        // for a replay: where the candidate may write its address
+	requests  chan net.Conn // for a replay: connections that lead to the candidate
+	end       []func() error
+}
+
+// close ends the container, then the relays, and removes the files.
+func (s *sandboxed) close() error {
+	var err error
+	for _, f := range slices.Backward(s.end) {
+		err = errors.Join(err, f())
+	}
+	return err
+}
+
+// prepare sets up what command needs. db, unless nil, is the PostgreSQL copy
+// that it may use, and serve says that it will be sent requests.
+func (p *SandboxProfile) prepare(ctx context.Context, command []string, work string, env []string, db *databaseLink, serve bool) (s *sandboxed, err error) {
+	s = &sandboxed{env: slices.Clone(env)}
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, s.close())
+		}
+	}()
+	var mounts, links []string
+	dir := func(pattern string) (string, error) {
+		d, err := os.MkdirTemp(filepath.Dir(work), pattern)
+		if err != nil {
+			return "", fmt.Errorf("%w: %w", errSandbox, err)
+		}
+		s.end = append(s.end, func() error { _ = removeAll(d); return nil })
+		mounts = append(mounts, d)
+		return d, nil
+	}
+	if db != nil || serve {
+		if err := p.Linked(); err != nil {
+			return s, fmt.Errorf("%w: no relay: %w", errSandbox, err)
+		}
+		d, err := dir("l*")
+		if err != nil {
+			return s, err
+		}
+		if db != nil {
+			socket := filepath.Join(d, linkDatabase)
+			r, err := newRelay(ctx, socket, db.serve)
+			if err != nil {
+				return s, err
+			}
+			s.end = append(s.end, func() error { r.close(); return nil })
+			s.env, links = append(s.env, dbAccess{Driver: "postgres", Database: db.dsn}.env()...), append(links, linkDatabase+"="+socket)
+		}
+		if serve {
+			socket := filepath.Join(d, linkServe)
+			s.requests = make(chan net.Conn)
+			r, err := newRelay(ctx, socket, handOver(s.requests))
+			if err != nil {
+				return s, err
+			}
+			s.end = append(s.end, func() error { r.close(); return nil })
+			s.addrFile = filepath.Join(d, "addr")
+			s.env = append(s.env, "SEIGO_SHADOW_ADDR="+linkServeAddr, "SEIGO_SHADOW_ADDR_FILE="+s.addrFile)
+			links = append(links, linkServe+"="+socket)
+		}
+	}
+	if p.confined { // the usual HOME and TMPDIR are out of reach
+		tmp, err := dir("seigo-tmp-*")
+		if err != nil {
+			return s, err
+		}
+		s.env = append(s.env, "HOME="+tmp, "TMPDIR="+tmp)
+	}
+	var names []string
+	for _, kv := range s.env {
 		n, v, _ := strings.Cut(kv, "=")
 		if strings.HasPrefix(n, "SEIGO_SHADOW_") {
 			names = append(names, n)
 		}
-		if n == "SEIGO_SHADOW_DATABASE" {
+		if n == "SEIGO_SHADOW_DATABASE" && filepath.IsAbs(v) { // a file, and what SQLite puts next to it
 			mounts = append(mounts, filepath.Dir(v))
 		}
 	}
-	if p.confined { // the usual HOME and TMPDIR are out of reach
-		tmp, err := os.MkdirTemp(filepath.Dir(work), "seigo-tmp-*")
-		if err != nil {
-			return 0, fmt.Errorf("%w: %w", errSandbox, err)
+	name := "seigo-verifier-" + randomHex(8)
+	s.argv, s.env = p.argv(name, work, mounts, names, links, command), append(s.env, p.runtimeEnv()...)
+	s.end = append(s.end, func() error { return p.remove(ctx, name) })
+	return s, nil
+}
+
+// handOver gives a connection to whoever asks for one next, and keeps it until
+// that one closes it.
+func handOver(to chan<- net.Conn) func(context.Context, net.Conn) {
+	return func(ctx context.Context, c net.Conn) {
+		done := make(chan struct{})
+		select {
+		case to <- &handedOver{Conn: c, done: sync.OnceFunc(func() { close(done) })}:
+			select {
+			case <-done:
+			case <-ctx.Done():
+			}
+		case <-ctx.Done():
 		}
-		defer func() { _ = removeAll(tmp) }()
-		mounts, env = append(mounts, tmp), append(slices.Clone(env), "HOME="+tmp, "TMPDIR="+tmp)
 	}
-	code, err := reconcile.RunVerification(ctx, p.argv(name, work, mounts, names, command), work, append(slices.Clone(env), p.runtimeEnv()...), out)
-	return code, errors.Join(err, p.remove(ctx, name))
+}
+
+type handedOver struct {
+	net.Conn
+	done func()
+}
+
+func (h *handedOver) Close() error {
+	defer h.done()
+	return h.Conn.Close()
+}
+
+// run does what reconcile.RunVerification does, inside the sandbox.
+func (p *SandboxProfile) run(ctx context.Context, command []string, work string, env []string, db *databaseLink, out *tail) (int, error) {
+	s, err := p.prepare(ctx, command, work, env, db, false)
+	if err != nil {
+		return 0, err
+	}
+	code, err := reconcile.RunVerification(ctx, s.argv, work, s.env, out)
+	return code, errors.Join(err, s.close())
+}
+
+// serve starts the candidate inside the sandbox for a replay.
+func (p *SandboxProfile) serve(ctx context.Context, command []string, work string, env []string, db *databaseLink, out io.Writer) (*candidateServer, error) {
+	s, err := p.prepare(ctx, command, work, env, db, true)
+	if err != nil {
+		return nil, err
+	}
+	served, err := reconcile.Serve(ctx, s.argv, work, s.env, out)
+	if err != nil {
+		return nil, errors.Join(errNotServing, s.close())
+	}
+	stop := func() error { return errors.Join(served.Stop(), s.close()) }
+	dial := func(ctx context.Context, _, _ string) (net.Conn, error) {
+		select {
+		case c := <-s.requests:
+			return c, nil
+		case <-served.Exited:
+			return nil, errStopped
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	// The first connection comes when the candidate listens.
+	ready, cancel := context.WithTimeout(ctx, serveStartup)
+	defer cancel()
+	first, err := dial(ready, "", "")
+	if err != nil {
+		return nil, errors.Join(errNotServing, stop())
+	}
+	firsts := make(chan net.Conn, 1)
+	firsts <- first
+	return &candidateServer{base: "http://" + linkServeAddr, exited: served.Exited, stop: stop,
+		dial: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			select {
+			case c := <-firsts:
+				return c, nil
+			default:
+				return dial(ctx, network, addr)
+			}
+		}}, nil
 }
 
 // remove ends the container. Killing the program that started it does not.
@@ -256,20 +448,52 @@ func (p *SandboxProfile) Check(ctx context.Context, dir string) error {
 	}
 	ctx, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
-	if err := p.start(ctx, dir); err != nil || !p.confined {
+	if err := p.start(ctx, dir); err != nil {
 		return err
 	}
+	if err := p.tryLink(ctx, dir); err != nil {
+		p.linker, p.noLink = "", err
+	}
+	if !p.confined {
+		return nil
+	}
 	for _, file := range p.Secrets {
-		if code, err := p.run(ctx, []string{"cat", file}, dir, nil, &tail{}); err != nil || code == 0 {
+		if code, err := p.run(ctx, []string{"cat", file}, dir, nil, nil, &tail{}); err != nil || code == 0 {
 			return errors.Join(fmt.Errorf("candidates could read %s: keep it out of the directories that they need", file), err)
 		}
 	}
 	return nil
 }
 
+// tryLink starts the helper without a command, so that it only tries to reach
+// this worker. Without it, the profile still runs what needs no relay.
+func (p *SandboxProfile) tryLink(ctx context.Context, dir string) error {
+	if err := p.Linked(); err != nil {
+		return err
+	}
+	job, err := os.MkdirTemp(dir, "seigo-worker-*") // as deep as a real one
+	if err != nil {
+		return err
+	}
+	defer func() { _ = removeAll(job) }()
+	work := filepath.Join(job, "command")
+	if err := os.Mkdir(work, 0o700); err != nil {
+		return err
+	}
+	link, err := newDatabaseLink("postgres://nobody@127.0.0.1/nothing")
+	if err != nil {
+		return err
+	}
+	out := &tail{}
+	if code, err := p.run(ctx, nil, work, nil, link, out); err != nil || code != 0 {
+		return errors.Join(fmt.Errorf("the relay does not start in the sandbox (exit status %d): %s", code, strings.TrimSpace(string(out.b))), err)
+	}
+	return nil
+}
+
 func (p *SandboxProfile) start(ctx context.Context, dir string) error {
 	out := &tail{}
-	code, err := p.run(ctx, []string{"true"}, dir, nil, out)
+	code, err := p.run(ctx, []string{"true"}, dir, nil, nil, out)
 	// 126 and 127: the container started, but the image has no "true".
 	if err == nil && (code == 0 || p.runtime != SandboxUnshare && (code == 126 || code == 127)) {
 		return nil

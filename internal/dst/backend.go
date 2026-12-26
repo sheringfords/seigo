@@ -256,6 +256,10 @@ func (f *FaultyBackend) ListRuns(ctx context.Context, limit int) ([]store.RunRec
 	return call1(f, "ListRuns", "", func() ([]store.RunRecord, error) { return f.inner.ListRuns(ctx, limit) })
 }
 
+func (f *FaultyBackend) ListOpenRuns(ctx context.Context, afterID string, limit int) ([]store.RunRecord, error) {
+	return call1(f, "ListOpenRuns", afterID, func() ([]store.RunRecord, error) { return f.inner.ListOpenRuns(ctx, afterID, limit) })
+}
+
 func (f *FaultyBackend) ListTenantRuns(ctx context.Context, tenant string, limit int) ([]store.RunRecord, error) {
 	return call1(f, "ListTenantRuns", tenant, func() ([]store.RunRecord, error) { return f.inner.ListTenantRuns(ctx, tenant, limit) })
 }
@@ -302,6 +306,10 @@ func (f *FaultyBackend) LatestEventID(ctx context.Context) (int64, error) {
 
 func (f *FaultyBackend) ListEventsSince(ctx context.Context, afterID int64, limit int) ([]store.StoredEvent, error) {
 	return call1(f, "ListEventsSince", "", func() ([]store.StoredEvent, error) { return f.inner.ListEventsSince(ctx, afterID, limit) })
+}
+
+func (f *FaultyBackend) Ping(ctx context.Context) error {
+	return call0(f, "Ping", "", func() error { return f.inner.Ping(ctx) })
 }
 
 func (f *FaultyBackend) CheckHealth(ctx context.Context) (*store.HealthReport, error) {

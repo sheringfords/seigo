@@ -30,6 +30,8 @@ const (
 	cleanupTimeout = 2 * time.Minute
 	// claimMargin keeps a claim alive after its work was cancelled.
 	claimMargin = time.Minute
+	// claimBeat is how often an index build renews the claim of its promotion.
+	claimBeat = time.Minute
 )
 
 // KV is the part of the store that sessions need.
@@ -66,6 +68,8 @@ type Options struct {
 	// whatever became of it, and whether that run is this very call at the
 	// target's current address.
 	Started func(ctx context.Context, creator, tenant string, in Intent) (keyUsed, same bool, err error)
+	// Outcome reads from the kernel what became of an intent. It sends nothing.
+	Outcome func(ctx context.Context, creator, tenant string, in Intent) (CallResult, error)
 	// Enrollment returns the current device enrollment of a principal, "" when
 	// it has none, and an error when it was revoked.
 	Enrollment func(principal string) (string, error)
@@ -83,6 +87,8 @@ type Options struct {
 // Manager runs shadow sessions.
 type Manager struct {
 	Options
+	// TestLimit and TestBeat replace promoteTimeout and claimBeat in tests.
+	TestLimit, TestBeat time.Duration
 	// TestCrash is nil outside tests. When it returns true, the promotion stops
 	// at that stage as if the server had died.
 	TestCrash func(stage string) bool
@@ -622,9 +628,9 @@ func (m *Manager) SetChanges(ctx context.Context, c Caller, id string, changes [
 			if strings.TrimSpace(ch.Name) == "" {
 				return fmt.Errorf("%w: every change needs a name", ErrInvalid)
 			}
-			if _, err := splitSQL(app.Database.Driver, ch.SQL); err != nil {
-				return fmt.Errorf("%w: %s: %w", ErrInvalid, ch.Name, err)
-			}
+		}
+		if _, err := planChanges(app.Database.Driver, changes); err != nil {
+			return fmt.Errorf("%w: %w", ErrInvalid, err)
 		}
 		d, err := changesDigest(changes)
 		if err != nil {
@@ -687,6 +693,9 @@ func (m *Manager) Rehearse(ctx context.Context, c Caller, id string, call Intent
 		if policyErr != nil {
 			return violate("denied by the target's policy")
 		}
+		if err := checkPlaceholders(app.API, in); err != nil {
+			return violate(err.Error())
+		}
 		rule, calls := app.API[i], 0
 		op, err := in.operation()
 		if err != nil {
@@ -741,8 +750,9 @@ func simulate(rule config.ShadowAPI, session string, in Intent) Rehearsal {
 		r.Status = 200
 	}
 	if r.Body == "" {
-		r.Body = fmt.Sprintf(`{"id":"shadow_%s_%d","shadow":true}`, session, in.Seq)
+		r.Body = `{"id":"` + shadowIDToken + `","shadow":true}`
 	}
+	r.Body = strings.ReplaceAll(r.Body, shadowIDToken, shadowID(session, in.Seq))
 	return r
 }
 

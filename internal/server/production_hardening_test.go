@@ -451,3 +451,78 @@ func TestApprovedRunKeepsItsResource(t *testing.T) {
 		t.Fatal("the approved call did not hold the fence effect:/charge")
 	}
 }
+
+// TestLeaseScopeIsWhatTheCallTouches: a lease for one customer does not pay
+// another, whatever resource key the caller names. The key still names a lock.
+func TestLeaseScopeIsWhatTheCallTouches(t *testing.T) {
+	for name, route := range map[string]struct{ path, body, action string }{
+		"rest": {"/proxy/pay/refund", `{"customer":"%s","n":%d}`, "http:pay:post:/refund"},
+		"mcp":  {"/mcp/pay", `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"refund","arguments":{"customer":"%s","n":%d}}}`, "mcp-http:pay:refund"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var hits atomic.Int64
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				hits.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":1,"result":{"content":[]}}`)
+			}))
+			defer upstream.Close()
+			target := config.TargetConfig{BaseURL: upstream.URL}
+			n := 0
+			call := func(guards *config.GuardPolicy, l lease.Lease, customer, resourceKey string) (int64, string) {
+				t.Helper()
+				n++
+				target.Guards = guards
+				s := v07Server(t, Options{Config: &config.Config{Version: 1, Targets: map[string]config.TargetConfig{"pay": target}}})
+				ts := httptest.NewServer(s)
+				defer ts.Close()
+				l.AllowedActions, l.MaxCalls, l.ExpiresAt = []string{route.action}, 3, time.Now().Add(time.Hour).UTC().Format(time.RFC3339Nano)
+				issued, err := s.leases.Issue(l)
+				if err != nil {
+					t.Fatal(err)
+				}
+				raw, _ := json.Marshal(issued)
+				req, _ := http.NewRequest("POST", ts.URL+route.path, strings.NewReader(fmt.Sprintf(route.body, customer, n)))
+				req.Header.Set("Content-Type", "application/json")
+				req.Header.Set("Accept", "application/json, text/event-stream")
+				req.Header.Set("Authorization", "Bearer agent-test-token")
+				req.Header.Set("X-Seigo-Lease", string(raw))
+				if resourceKey != "" {
+					req.Header.Set("X-Seigo-Resource-Key", resourceKey)
+				}
+				before := hits.Load()
+				resp, err := ts.Client().Do(req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer resp.Body.Close()
+				body, _ := io.ReadAll(resp.Body)
+				return hits.Load() - before, string(body)
+			}
+			field := lease.Lease{ResourcePrefix: "customer:42/"}
+			caveat := lease.Lease{Caveats: []lease.Caveat{{Type: "resource_prefix", Value: "customer:42/"}}}
+			byCustomer := &config.GuardPolicy{LeaseResource: "customer:{customer}/"}
+			for _, c := range []struct {
+				what          string
+				guards        *config.GuardPolicy
+				lease         lease.Lease
+				customer, key string
+				sent          int64
+			}{
+				{"a key that names the lease's customer", nil, field, "99", "customer:42/x", 0},
+				{"the same with a caveat", nil, caveat, "99", "customer:42/x", 0},
+				{"another customer", byCustomer, field, "99", "customer:42/x", 0},
+				{"another customer, a caveat", byCustomer, caveat, "99", "customer:42/x", 0},
+				{"a customer beneath by its name only", byCustomer, field, "42/x", "", 0},
+				{"the lease's customer", byCustomer, field, "42", "", 1},
+				{"the lease's customer, another lock", byCustomer, caveat, "42", "ledger", 1},
+				{"a lease for everybody", byCustomer, lease.Lease{}, "99", "", 1},
+			} {
+				sent, body := call(c.guards, c.lease, c.customer, c.key)
+				if sent != c.sent || c.sent == 0 && !strings.Contains(body, "lease_denied") {
+					t.Errorf("%s: sent %d times: %s", c.what, sent, body)
+				}
+			}
+		})
+	}
+}

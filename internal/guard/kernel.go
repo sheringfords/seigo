@@ -98,6 +98,9 @@ func MergePolicy(global, local *config.GuardPolicy) config.GuardPolicy {
 		out.RequireLease = out.RequireLease || local.RequireLease
 		out.RequireEpoch = out.RequireEpoch || local.RequireEpoch
 		out.RequireFencing = out.RequireFencing || local.RequireFencing
+		if local.LeaseResource != "" {
+			out.LeaseResource = local.LeaseResource
+		}
 		if strings.TrimSpace(local.AmountField) != "" {
 			out.AmountField = strings.TrimSpace(local.AmountField)
 		}
@@ -233,9 +236,14 @@ func (k *Kernel) CheckExecutionWithRefund(req Request, gp config.GuardPolicy, pa
 			_ = k.AbortFence(fenceTok)
 			return nil, nil, fmt.Errorf("%w: invalid lease: %v", ErrLeaseDenied, err)
 		}
-		resForLease := req.ResourceKey
-		if resForLease == "" {
-			resForLease = req.DefaultResource
+		// Never req.ResourceKey: the caller chooses it, so it may name a lock but
+		// not what the call touches.
+		resForLease := strings.TrimSpace(req.DefaultResource)
+		if gp.LeaseResource != "" && l.LimitsResource() {
+			if resForLease, err = DeriveResource(gp.LeaseResource, req.ActionName, params); err != nil {
+				_ = k.AbortFence(fenceTok)
+				return nil, nil, fmt.Errorf("%w: %v", ErrLeaseDenied, err)
+			}
 		}
 		amountField := gp.AmountField
 		if amountField == "" {

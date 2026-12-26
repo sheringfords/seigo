@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"reflect"
 	"slices"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -44,7 +45,9 @@ var (
 	ErrStewardRole = errors.New("shadow: only an authenticated steward of the app may do this")
 	// ErrVerifier: an external verifier that is missing, unknown or lying.
 	ErrVerifier   = errors.New("shadow: the external verifier gave no valid attestation; nothing is verified")
-	ErrIncomplete = errors.New("shadow: promotion is not finished; promote again to resume")
+	ErrIncomplete = errors.New("shadow: promotion is not finished; promote again to resume, or settle it as it stands")
+	// ErrDatabaseBusy: other transactions held the locks that the change needs.
+	ErrDatabaseBusy = errors.New("shadow: production's database was busy, and the change gave way; promote again")
 )
 
 // Session states.
@@ -56,7 +59,8 @@ const (
 	StatePromoting = "PROMOTING"
 	StatePromoted  = "PROMOTED"
 	// StatePartial: code and database are promoted, but the target definitively
-	// refused an API call; it and the calls after it did not happen.
+	// refused an API call; it and the calls after it did not happen. Or a steward
+	// settled the promotion, and the receipt says what is missing.
 	StatePartial   = "PROMOTED_PARTIAL"
 	StateDiscarded = "DISCARDED"
 )
@@ -155,6 +159,10 @@ type Witness struct {
 	ShadowDBDigest string `json:"shadow_db_digest,omitempty"`
 	SchemaBefore   string `json:"schema_before_digest,omitempty"`
 	SchemaAfter    string `json:"schema_after_digest,omitempty"`
+	// SchemaTx is the schema between the transaction and the index statements
+	// that run after it, which Online lists. Both are empty without any.
+	SchemaTx string        `json:"schema_after_transaction_digest,omitempty"`
+	Online   []OnlineIndex `json:"online_indexes,omitempty"`
 	// OwnersBefore covers the owners of production's routines and relations.
 	OwnersBefore  string `json:"owners_before_digest,omitempty"`
 	ChangesDigest string `json:"changes_digest"`
@@ -189,8 +197,14 @@ type Receipt struct {
 	CreatedBy     string `json:"created_by"`
 	Steward       string `json:"steward"`
 	WitnessDigest string `json:"witness_digest"`
-	// Complete is false when the target definitively refused an API call.
-	Complete bool         `json:"complete"`
+	// Complete is false when the target definitively refused an API call, or a
+	// steward settled a promotion that could not finish.
+	Complete bool `json:"complete"`
+	// Settled says that a steward ended the promotion as it stood. NotApplied
+	// then names what production lacks; API lists the calls.
+	Settled    bool     `json:"settled,omitempty"`
+	NotApplied []string `json:"not_applied,omitempty"`
+
 	Code     *CodeResult  `json:"code,omitempty"`
 	Database *DBResult    `json:"database,omitempty"`
 	API      []CallResult `json:"api,omitempty"`
@@ -457,6 +471,9 @@ func (s *Session) CheckReceipt(pub ed25519.PublicKey) error {
 	if r.Database != nil {
 		changes = r.Database.ChangesDigest
 	}
+	if err := r.checkSettled(s); err != nil {
+		return err
+	}
 	state := StatePartial
 	if r.Complete {
 		state = StatePromoted
@@ -508,9 +525,11 @@ type TableDiff struct {
 }
 
 // diffStates lists what changed. Destructive holds removed tables, columns and
-// rows that allow does not cover. An UPDATE that overwrites values shows only
-// as a changed table: invariants are the guard for that.
-func diffStates(before, after dbState, deleted map[string]int64, allow []string) *DatabaseDiff {
+// rows that allow does not cover, and those that were replaced by others of the
+// same name: the name stays, and what production held in them is gone. An
+// UPDATE that overwrites values shows only as a changed table: invariants are
+// the guard for that.
+func diffStates(before, after dbState, e effects, allow []string) *DatabaseDiff {
 	d := &DatabaseDiff{Tables: map[string]TableDiff{}}
 	for _, l := range after.Schema {
 		if !slices.Contains(before.Schema, l) {
@@ -534,9 +553,25 @@ func diffStates(before, after dbState, deleted map[string]int64, allow []string)
 			d.Tables[name] = TableDiff{RowsBefore: b.Rows}
 			continue
 		}
+		replaced := a.id != b.id
+		if replaced {
+			destroy(name, "replaces table")
+		}
+		rebuilt := slices.ContainsFunc(e.rebuilt, func(t string) bool { return sameTable(t, name) })
 		for _, col := range b.Columns {
-			if !slices.Contains(a.Columns, col) {
+			switch lost := b.values[col] - a.values[col]; {
+			case !slices.Contains(a.Columns, col):
 				destroy(name, "drops column "+col+" of")
+			case !replaced && a.attnums[col] != b.attnums[col]:
+				destroy(name, "drops column "+col+" and adds a new one of that name to")
+			case lost > 0 && (rebuilt || a.types[col] != b.types[col]):
+				destroy(name, fmt.Sprintf("loses %d values of column %s of", lost, col))
+			}
+		}
+		for _, part := range b.parts {
+			if !slices.Contains(a.parts, part) {
+				_, child, _ := strings.Cut(part, " ")
+				destroy(name, "drops or detaches partition "+child+" of")
 			}
 		}
 		if a.Rows < b.Rows {
@@ -551,9 +586,13 @@ func diffStates(before, after dbState, deleted map[string]int64, allow []string)
 			d.Tables[name] = TableDiff{RowsAfter: a.Rows}
 		}
 	}
-	for name := range deleted { // even if other statements added rows back
+	for name := range e.deleted { // even if other statements added rows back
 		destroy(name, "deletes rows from")
 	}
+	for _, c := range e.dropped { // the column may be there again, and empty
+		destroy(c[0], "drops column "+c[1]+" of")
+	}
 	slices.Sort(d.Destructive)
+	d.Destructive = slices.Compact(d.Destructive)
 	return d
 }

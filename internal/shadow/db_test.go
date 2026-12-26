@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -122,5 +123,82 @@ func TestPostgresDigests(t *testing.T) {
 		if (s0 != s1) != x.schema || (c0 != c1) != x.content || (o0 != o1) != x.owner {
 			t.Errorf("%s: schema %v, content %v, owners %v", x.q, s0 != s1, c0 != c1, o0 != o1)
 		}
+	}
+}
+
+// TestCloneRoleIsLimited clones a throwaway production and looks at what its
+// login may do. See server.TestShadowProductionPostgres for the setup.
+func TestCloneRoleIsLimited(t *testing.T) {
+	admin := os.Getenv("SEIGO_SHADOW_PG_DSN")
+	if admin == "" {
+		t.Skip("SEIGO_SHADOW_PG_DSN is not set")
+	}
+	ctx := t.Context()
+	root, err := openConn(ctx, "postgres", admin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.close()
+	exec := func(qs ...string) {
+		t.Helper()
+		for _, q := range qs {
+			if err := root.exec(ctx, q); err != nil {
+				t.Fatalf("%s: %v", q, err)
+			}
+		}
+	}
+	exec("DROP DATABASE IF EXISTS limits", "CREATE DATABASE limits")
+	t.Cleanup(func() { _ = root.exec(context.Background(), "DROP DATABASE IF EXISTS limits WITH (FORCE)") })
+	open, err := root.strings(ctx, "SELECT quote_ident(datname) FROM pg_database WHERE datallowconn")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range open {
+		exec("REVOKE CONNECT ON DATABASE " + name + " FROM PUBLIC")
+	}
+	dsn, u, cfg, err := parseDSN("test", strings.Replace(admin, "/postgres?", "/limits?", 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := pgDB{dsn: dsn, url: u, cfg: cfg, binDir: os.Getenv("SEIGO_SHADOW_PG_BIN")}
+	file, name := filepath.Join(t.TempDir(), "snapshot"), "seigo_shadow_limits"
+	if err := db.snapshot(ctx, file); err != nil {
+		t.Fatal(err)
+	}
+	access, err := db.clone(ctx, file, name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.drop(context.Background(), name) })
+	attrs, err := root.scalar(ctx, `SELECT concat_ws(' ', rolconnlimit, rolbypassrls, rolsuper, (SELECT datconnlimit FROM pg_database WHERE datname = rolname),
+		(SELECT rolpassword LIKE 'SCRAM-SHA-256$4096:%' FROM pg_authid a WHERE a.oid = r.oid)) FROM pg_roles r WHERE rolname = '`+name+`'`)
+	if err != nil || attrs != "16 f f 16 t" {
+		t.Fatalf("role: %q, %v", attrs, err)
+	}
+	// The password that the agent gets opens the clone, up to the limit.
+	var last error
+	for i := range cloneConnections + 1 {
+		c, err := access.open(ctx)
+		if last = err; err != nil {
+			if i != cloneConnections {
+				t.Fatalf("connection %d: %v", i+1, err)
+			}
+			break
+		}
+		defer c.close()
+		if got, err := c.scalar(ctx, "SELECT concat_ws(' ', current_setting('statement_timeout'), current_setting('lock_timeout'), current_setting('idle_in_transaction_session_timeout'))"); err != nil || got != "2min 10s 1min" {
+			t.Fatalf("settings: %q, %v", got, err)
+		}
+	}
+	if last == nil {
+		t.Fatal("the clone took more connections than its limit")
+	}
+}
+
+func TestScramVerifierHidesThePassword(t *testing.T) {
+	a, err1 := scramVerifier("secret-password")
+	b, err2 := scramVerifier("secret-password")
+	if err1 != nil || err2 != nil || a == b || strings.Contains(a, "secret-password") || !strings.HasPrefix(a, "SCRAM-SHA-256$4096:") {
+		t.Fatal(a, b, err1, err2)
 	}
 }

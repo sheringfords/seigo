@@ -57,6 +57,7 @@ func (s *Server) newShadowManager() *shadow.Manager {
 			run, same, err := s.shadowRun(ctx, creator, tenant, in)
 			return run != nil, same, err
 		},
+		Outcome:          s.shadowOutcome,
 		Enrollment:       s.currentEnrollment,
 		TargetURL:        func(t string) string { return s.cfg.Targets[t].BaseURL },
 		AllowLocalVerify: s.allowShadowVerify,
@@ -134,6 +135,7 @@ func (s *Server) registerShadowRoutes() {
 	s.mux.HandleFunc("/v1/shadow/sessions/{id}/api/{target}/{path...}", s.handleShadowRehearse)
 	s.mux.HandleFunc("POST /v1/shadow/sessions/{id}/verify", s.shadowAction(RoleAgent, s.shadow.Verify))
 	s.mux.HandleFunc("POST /v1/shadow/sessions/{id}/promote", s.shadowAction(RoleOperator, s.shadow.Promote))
+	s.mux.HandleFunc("POST /v1/shadow/sessions/{id}/settle", s.shadowAction(RoleOperator, s.shadow.SettlePromotion))
 	s.mux.HandleFunc("POST /v1/shadow/sessions/{id}/replay", s.shadowAction(RoleAgent, s.shadow.Replay))
 	s.mux.HandleFunc("POST /v1/shadow/sessions/{id}/evidence", s.handleShadowEvidence)
 	s.registerShadowGuardRoutes()
@@ -208,6 +210,7 @@ func (s *Server) writeShadow(w http.ResponseWriter, status int, sess *shadow.Ses
 		{reconcile.ErrBaseDrift, 409, "base_moved"},
 		{shadow.ErrWitness, 409, "witness_invalid"},
 		{shadow.ErrConflict, 409, "scope_conflict"},
+		{shadow.ErrDatabaseBusy, 409, "database_busy"},
 		{shadow.ErrNotApplied, 409, "promotion_refused"},
 		{shadow.ErrQuota, 429, "session_quota"},
 		{shadow.ErrBusy, 409, "busy"},
@@ -385,6 +388,35 @@ func (s *Server) shadowRun(ctx context.Context, creator, tenant string, in shado
 		return nil, false, err
 	}
 	return run, runMatchesIntent(s.cfg.Targets[in.Target], *run, in), nil
+}
+
+// shadowOutcome reads what became of an intent, for a promotion that is
+// settled. It decides by the stored run alone and sends nothing.
+func (s *Server) shadowOutcome(ctx context.Context, creator, tenant string, in shadow.Intent) (shadow.CallResult, error) {
+	run, same, err := s.shadowRun(ctx, creator, tenant, in)
+	if err != nil {
+		return shadow.CallResult{}, err
+	}
+	if run == nil {
+		return shadow.CallResult{Outcome: shadow.OutcomeNotSent}, nil
+	}
+	if !same { // the key belongs to another request, so this call was never sent
+		return shadow.CallResult{Outcome: shadow.OutcomeFailed, State: "IDEMPOTENCY_CONFLICT"}, nil
+	}
+	res := shadow.CallResult{RunID: run.ID, State: run.State, Outcome: shadow.OutcomePending}
+	switch run.State {
+	case engine.StateReported, engine.StateVerified:
+		if res.Outcome = shadow.OutcomeSucceeded; run.ExitCode != nil && *run.ExitCode/100 != 2 {
+			res.Outcome = shadow.OutcomeFailed
+		}
+	case engine.StateReconciled:
+		if res.Outcome = shadow.OutcomeFailed; run.ReconciliationDisposition == engine.DispositionSucceeded {
+			res.Outcome = shadow.OutcomeSucceeded
+		}
+	case engine.StateFailed:
+		res.Outcome = shadow.OutcomeFailed
+	}
+	return res, nil
 }
 
 // runMatchesIntent compares everything that decides what was sent and where:

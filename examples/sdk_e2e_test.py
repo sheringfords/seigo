@@ -103,7 +103,7 @@ async def run_python_sdk_suite(seigo_url: str, stripe_writes_ref):
 
     # Reconcile broken run -> circuit closes!
     await client.reconcile(broken_run_id, "failed", "confirmed broken target did not commit", actor="oncall-py")
-    h2 = await client.health()
+    h2 = await client.health(deep=True)
     check(h2["circuit_breaker"]["open"] is False, h2)
 
 

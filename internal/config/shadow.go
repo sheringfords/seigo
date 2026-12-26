@@ -259,7 +259,8 @@ type ShadowAPI struct {
 	// MaxCalls is the most distinct calls one session may promote. Required.
 	MaxCalls int `yaml:"max_calls"`
 	// SimulateStatus and SimulateBody are the rehearsal's answer (default 200
-	// and a generated JSON object). Nothing is sent to the target.
+	// and a generated JSON object). Nothing is sent to the target. In the body,
+	// {{shadow_id}} becomes a made-up ID; a later call that uses it is refused.
 	SimulateStatus int    `yaml:"simulate_status,omitempty"`
 	SimulateBody   string `yaml:"simulate_body,omitempty"`
 	// Exclusive refuses writes sent straight to /proxy/<target> or

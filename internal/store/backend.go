@@ -38,6 +38,9 @@ type Backend interface {
 	GetRunByIdempotencyKey(ctx context.Context, key string) (*RunRecord, error)
 	ListRuns(ctx context.Context, limit int) ([]RunRecord, error)
 	ListTenantRuns(ctx context.Context, tenant string, limit int) ([]RunRecord, error)
+	// ListOpenRuns returns the runs that recovery may have to act on (PENDING
+	// and DISPATCHED), by ID, beginning after afterID ("" for the first page).
+	ListOpenRuns(ctx context.Context, afterID string, limit int) ([]RunRecord, error)
 	CountRunsSince(ctx context.Context, actionName, sinceUTC string) (int, error)
 	CountOpenUncertain(ctx context.Context, actionName string) (int, error)
 	AppendEvent(ctx context.Context, id *proof.Identity, ev proof.Event) (proof.Event, error)
@@ -48,6 +51,9 @@ type Backend interface {
 	ListEvents(ctx context.Context, runID string) ([]proof.Event, error)
 	LatestEventID(ctx context.Context) (int64, error)
 	ListEventsSince(ctx context.Context, afterID int64, limit int) ([]StoredEvent, error)
+	// Ping asks the database for nothing but an answer. CheckHealth reads all
+	// of it: it counts the rows and checks their integrity.
+	Ping(ctx context.Context) error
 	CheckHealth(ctx context.Context) (*HealthReport, error)
 	// Transactional KV persistence for durable v0.6 primitives (sagas, airlock, leases, locks, epochs).
 	GetKV(ctx context.Context, namespace, key string) ([]byte, bool, error)

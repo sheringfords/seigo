@@ -2,9 +2,14 @@ package notify
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -66,3 +71,121 @@ func TestAsyncWebhookOutboxDeliveryRetryAndDeadLetter(t *testing.T) {
 		t.Fatalf("expected 0 delivered once complete, got delivered=%d calls=%d err=%v", delivered, calls.Load(), err)
 	}
 }
+
+// TestOverlappingDrainsSendEachRowOnce: sweepers whose leadership overlaps
+// drain one outbox at the same time, some of them stopped half way.
+func TestOverlappingDrainsSendEachRowOnce(t *testing.T) {
+	for _, db := range []string{"sqlite", "postgres"} {
+		t.Run(db, func(t *testing.T) {
+			var st interface {
+				store.Backend
+				store.RelationalStore
+			}
+			var err error
+			if db == "sqlite" {
+				st, err = store.Open(t.TempDir())
+			} else {
+				dsn := os.Getenv("SEIGO_TEST_PG_DSN")
+				if dsn == "" {
+					t.Skip("SEIGO_TEST_PG_DSN not set")
+				}
+				st, err = store.OpenPostgres(t.Context(), dsn)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = st.(io.Closer).Close() }()
+			wh, err := NewWebhook(st, []byte(strings.Repeat("o", 32)), []byte(strings.Repeat("i", 32)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var mu sync.Mutex
+			sent := map[string]int{}
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var ev Event
+				_ = json.NewDecoder(r.Body).Decode(&ev)
+				time.Sleep(20 * time.Millisecond)
+				mu.Lock()
+				sent[ev.ID]++
+				mu.Unlock()
+			}))
+			defer srv.Close()
+			wh.client = srv.Client()
+
+			const rows = 30
+			now, run := time.Now().UTC(), fmt.Sprint(time.Now().UnixNano())
+			for i := range rows {
+				ev, err := wh.Prepare(t.Context(), fmt.Sprintf("%s-%d", run, i), ApprovalPending, "x", time.Hour)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := EnqueueOutbox(t.Context(), st, ev.ID, srv.URL, Generic, "", ev, now); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var wg sync.WaitGroup
+			var delivered atomic.Int64
+			for range 6 {
+				wg.Go(func() {
+					n, err := DrainOutbox(t.Context(), st, wh, 4, now)
+					if err != nil {
+						t.Error(err)
+					}
+					delivered.Add(int64(n))
+				})
+			}
+			wg.Wait()
+			if _, err := DrainOutbox(t.Context(), st, wh, 4, now.Add(time.Minute)); err != nil {
+				t.Fatal(err)
+			}
+			for i := range rows {
+				if n := sent[fmt.Sprintf("%s-%d", run, i)]; n != 1 {
+					t.Errorf("row %d was sent %d times", i, n)
+				}
+			}
+			if delivered.Load() != rows {
+				t.Errorf("%d rows recorded as delivered, want %d", delivered.Load(), rows)
+			}
+		})
+	}
+}
+
+// TestDeliveryIsRecordedWhenTheSweepStops: the sweep loses its leadership while
+// the endpoint answers. The delivery is written down, so it is not repeated.
+func TestDeliveryIsRecordedWhenTheSweepStops(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+	wh, err := NewWebhook(st, []byte(strings.Repeat("o", 32)), []byte(strings.Repeat("i", 32)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, stop := context.WithCancel(t.Context())
+	defer stop()
+	var calls atomic.Int32
+	wh.client = &http.Client{Transport: roundTrip(func(*http.Request) (*http.Response, error) {
+		calls.Add(1)
+		stop()
+		return &http.Response{StatusCode: 200, Body: http.NoBody}, nil
+	})}
+	now := time.Now().UTC()
+	ev, err := wh.Prepare(t.Context(), "e", ApprovalPending, "x", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := EnqueueOutbox(t.Context(), st, "e", "https://example.test/", Generic, "", ev, now); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := DrainOutbox(ctx, st, wh, 4, now); n != 1 {
+		t.Fatalf("%d recorded, %v", n, err)
+	}
+	if n, err := DrainOutbox(t.Context(), st, wh, 4, now.Add(time.Minute)); n != 0 || err != nil || calls.Load() != 1 {
+		t.Fatalf("sent again: %d, %v, %d calls", n, err, calls.Load())
+	}
+}
+
+type roundTrip func(*http.Request) (*http.Response, error)
+
+func (f roundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }

@@ -18,7 +18,7 @@ export declare class SeigoClient {
     payload: Record<string, unknown>,
     opts?: { key?: string },
   ): Promise<Record<string, unknown>>;
-  health(): Promise<Record<string, unknown>>;
+  health(options?: { deep?: boolean }): Promise<Record<string, unknown>>;
   approve(runId: string, actor?: string): Promise<Record<string, unknown>>;
   reconcile(
     runId: string,

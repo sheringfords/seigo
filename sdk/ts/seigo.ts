@@ -103,8 +103,10 @@ export class SeigoClient {
     return data;
   }
 
-  async health(): Promise<Record<string, unknown>> {
-    const { status, data } = await this.request("GET", "/v1/health");
+  // deep adds counts, the circuit breaker and secret references, and needs an
+  // operator token when authentication is on.
+  async health({ deep = false }: { deep?: boolean } = {}): Promise<Record<string, unknown>> {
+    const { status, data } = await this.request("GET", deep ? "/v1/health?deep=1" : "/v1/health");
     if (status !== 200) throw new SeigoError(`health HTTP ${status}`, status, undefined, data);
     return data;
   }
