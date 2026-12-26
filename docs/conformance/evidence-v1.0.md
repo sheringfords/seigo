@@ -736,6 +736,22 @@ same key as the HTTP-MCP route (§2.12).
 | Stale write is told the version | I7 | `server.TestChildHasNoSharedNames` |
 | Look at a run leaves its session clean | I7 | `server.TestRunReadTaintsItsSession` |
 | Look at a proof leaves its session clean | I7 | `server.TestRunReadTaintsItsSession` |
+| Rollback stops at the source session | I12 | `memory.TestCrossSessionLineageRollback` |
+| Pinned sensitive argument loses envelope requirement | I11 | `server.TestPinnedSensitiveArgumentsRequireIntegrity` |
+| Manifest rug pull replaces the pin | I11 | `admission.TestPinnedManifestRugPull` |
+| Caller forges memory origin | I12 | `memory.TestHTTPOriginCapFlooding` |
+| Query skips transitive lineage | I12 | `memory.TestCrossSessionLineageRollback` |
+| Source revocation permits future writes | I12 | `memory.TestOriginRevocationAndInfluencedRuns` |
+| Tools list taints the principal | I11 | `server.TestIFCToolsListThenCall` |
+| Lineage propagation rewrites quarantined rows | I12 | `store.TestV13PropagationDoesNotRewriteQuarantinedRows` |
+| Memory writes take the global lock | I12 | `store.TestPostgresMemoryLockScopes` |
+| Revocation does not wait for the tenant's writers | I12 | `store.TestPostgresMemoryLockScopes` |
+| Stdio snapshot always names the manifest | I9 | `proxy.TestStdioSnapshotSurvivesUpgrade` |
+| Alternating lists grow the drift history | I11 | `admission.TestManifestDriftHistoryIsBounded` |
+| Drift history is not capped | I11 | `admission.TestManifestDriftHistoryIsBounded` |
+| Local manifest approval skips the terminal | I11 | `seigo.TestManifestLocalCLI` |
+| Influence attributes another principal's runs | I12 | `server.TestMemoryRevocationAndInfluenceAreTenantScoped` |
+| Memory influence read is not recorded | I12 | `memory.TestOriginRevocationAndInfluencedRuns` |
 
 SP1 to SP5 belong to Shadow Production (§2.11): SP1 steward authority, SP2
 nothing is promoted unverified, SP3 a refusal leaves production unchanged, SP4

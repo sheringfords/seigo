@@ -511,8 +511,8 @@ var mutants = []mutant{
 	{
 		name: "unrecorded tools/list delivered", invariant: "I9 (snapshot observation)",
 		file: "internal/server/server.go",
-		old:  "oerr := admission.RecordToolsList(r.Context(), s.store, targetName, rawBody, contentType, body)",
-		new:  "oerr := admission.RecordToolsList(r.Context(), s.store, targetName, rawBody, contentType, body); oerr = nil",
+		old:  "oerr := admission.RecordToolsList(r.Context(), s.store, targetName, rawBody, contentType, body, s.identity)",
+		new:  "oerr := admission.RecordToolsList(r.Context(), s.store, targetName, rawBody, contentType, body, s.identity); oerr = nil",
 		pkg:  "./internal/server", run: "^TestToolsListObservationFailsClosed$",
 	},
 	{
@@ -1720,8 +1720,8 @@ var mutants = []mutant{
 	{
 		name: "stdio tools/list shown but not recorded", invariant: "I9 (semantic snapshot)",
 		file: "internal/proxy/proxy.go",
-		old:  "rawLine, \"application/json\", respLine); err != nil {",
-		new:  "rawLine, \"application/json\", respLine); false && err != nil {",
+		old:  "rawLine, \"application/json\", respLine, p.identity); err != nil {",
+		new:  "rawLine, \"application/json\", respLine, p.identity); false && err != nil {",
 		pkg:  "./internal/server", run: "^TestStdioUnreadableToolsListWithheld$",
 	},
 	{
@@ -1965,8 +1965,8 @@ var mutants = []mutant{
 	{
 		name: "code-mode execution taken over by other code", invariant: "AD3",
 		file: "internal/adapters/codemode/codemode.go",
-		old:  "old != nil && old.reg.CodeSHA256 != reg.CodeSHA256",
-		new:  "old != nil && false",
+		old:  "old != nil && (old.reg.CodeSHA256 != reg.CodeSHA256 ||",
+		new:  "old != nil && (false ||",
 		pkg:  "./internal/adapters/codemode", run: "^TestSandboxCannotWidenItsExecution$",
 	},
 	{
