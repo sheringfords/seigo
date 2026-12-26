@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
@@ -41,8 +42,9 @@ func steward(c Caller, app config.ShadowApp, s *Session) bool {
 }
 
 // Promote applies exactly what the session's witness covers to production and
-// returns the session with a signed receipt. Repeating it returns the same
-// receipt, or resumes an unfinished promotion.
+// returns the session with a signed receipt. The caller names the witness that
+// they looked at. Repeating it returns the same receipt, or resumes an
+// unfinished promotion.
 func (m *Manager) Promote(ctx context.Context, c Caller, id string) (*Session, error) {
 	s, err := m.load(ctx, c, id)
 	if err != nil {
@@ -76,7 +78,18 @@ func (m *Manager) Promote(ctx context.Context, c Caller, id string) (*Session, e
 	if m.TestLimit > 0 {
 		limit = m.TestLimit
 	}
-	s, nonce, err := m.claim(ctx, id, "promote", StatePromoting, limit, StateVerified, StatePromoting)
+	// Checked in the claim itself, so that a crash cannot leave a promotion that
+	// looks started and that nobody checked. One that is started keeps its
+	// witness, so continuing it needs no second look.
+	s, nonce, err := m.claimIf(ctx, id, "promote", StatePromoting, limit, func(s *Session) error {
+		switch seen := strings.TrimSpace(c.SeenWitness); {
+		case seen == "" && s.State == StateVerified && s.Witness != nil:
+			return ErrUnseen
+		case seen != "" && (s.Witness == nil || s.Witness.Signature != seen):
+			return ErrChanged
+		}
+		return nil
+	}, StateVerified, StatePromoting)
 	if err != nil {
 		return nil, err
 	}
@@ -88,12 +101,7 @@ func (m *Manager) Promote(ctx context.Context, c Caller, id string) (*Session, e
 	// Not a deadline, because index builds stop this clock.
 	p.clock = time.AfterFunc(limit, func() { cancel(context.DeadlineExceeded) })
 	defer p.clock.Stop()
-	var runErr error
-	if c.SeenWitness != "" && s.Op.From == StateVerified && (s.Witness == nil || s.Witness.Signature != c.SeenWitness) {
-		runErr = fmt.Errorf("%w: %w", ErrNotApplied, ErrChanged)
-	} else {
-		runErr = p.run(work)
-	}
+	runErr := p.run(work)
 	if errors.Is(runErr, errCrashed) {
 		return nil, runErr
 	}
@@ -111,7 +119,7 @@ func (m *Manager) Promote(ctx context.Context, c Caller, id string) (*Session, e
 			}
 			witness := cur.Witness
 			cur.reopen()
-			if errors.Is(runErr, ErrConflict) || errors.Is(runErr, ErrDatabaseBusy) || errors.Is(runErr, ErrChanged) { // it only had to wait: the candidate was not judged
+			if errors.Is(runErr, ErrConflict) || errors.Is(runErr, ErrDatabaseBusy) { // it only had to wait: the candidate was not judged
 				cur.State, cur.Witness = StateVerified, witness
 			}
 			return m.event(cur, "promotion_refused", c.Principal, "Promotion refused; production is unchanged", nil)

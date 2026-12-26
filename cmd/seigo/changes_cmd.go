@@ -51,16 +51,16 @@ const (
 	decideTimeout = 90 * time.Minute
 )
 
-func (p place) ask(server, path string, timeout time.Duration, method string, in, out any) error {
-	return askAs(os.Getenv("SEIGO_TOKEN"), server, path, timeout, method, in, out)
+func (p place) ask(server, path string, timeout time.Duration, method string, in, out any, headers ...string) error {
+	return askAs(os.Getenv("SEIGO_TOKEN"), server, path, timeout, method, in, out, headers...)
 }
 
-func askAs(token, server, path string, timeout time.Duration, method string, in, out any) error {
+func askAs(token, server, path string, timeout time.Duration, method string, in, out any, headers ...string) error {
 	c, err := effect.NewClient(server, token, timeout)
 	if err != nil {
 		return err
 	}
-	_, err = c.JSON(context.Background(), method, path, in, out)
+	_, err = c.JSON(context.Background(), method, path, in, out, headers...)
 	return err
 }
 
@@ -258,7 +258,7 @@ func printSession(w io.Writer, s *shadow.Session, line func(string, string)) {
 		}
 	}
 	if s.Witness != nil {
-		line("Witness", "signed at "+s.Witness.IssuedAt)
+		line("Witness", s.Witness.Signature+" (signed at "+s.Witness.IssuedAt+")")
 	}
 }
 
@@ -350,10 +350,31 @@ func cmdDeny(args []string) int {
 	return 0
 }
 
-// promoteSession is seigo approve for a shadow session.
-func promoteSession(server, id string) int {
+// promoteSession is seigo approve for a shadow session. seen is the signature
+// of the witness that the steward looked at. Without it this shows the session
+// and asks, and sends the witness that it showed.
+func promoteSession(server, id, seen string) int {
+	path := "/v1/shadow/sessions/" + id
 	var s shadow.Session
-	if err := (place{}).ask(server, "/v1/shadow/sessions/"+id+"/promote", decideTimeout, http.MethodPost, nil, &s); err != nil {
+	if seen == "" {
+		if err := (place{}).ask(server, path, readTimeout, http.MethodGet, nil, &s); err != nil {
+			return fail(err)
+		}
+		// Any other state needs no decision: the server continues what was
+		// started, repeats its answer or refuses.
+		if s.State == shadow.StateVerified && s.Witness != nil {
+			if err := confirmPromotion(&s); err != nil {
+				return fail(err)
+			}
+			seen = s.Witness.Signature
+		}
+	}
+	var headers []string
+	if seen != "" {
+		headers = []string{seenWitness, seen}
+	}
+	s = shadow.Session{}
+	if err := (place{}).ask(server, path+"/promote", decideTimeout, http.MethodPost, nil, &s, headers...); err != nil {
 		return fail(err)
 	}
 	fmt.Printf("Promoted session %s\nState:       %s\nSteward:     %s\n", id, s.State, s.Steward)
@@ -365,6 +386,21 @@ func promoteSession(server, id string) int {
 		return 1
 	}
 	return 0
+}
+
+// seenWitness names the verification that a promotion is about.
+const seenWitness = "X-Seigo-Seen-Witness"
+
+// confirmPromotion shows what was verified and asks a person to type the
+// session's ID.
+func confirmPromotion(s *shadow.Session) error {
+	in := approveTerminal()
+	if in == nil {
+		return fmt.Errorf("a person has to confirm this promotion at a terminal. Without one, look at it with seigo show %s and name the witness that you saw: --witness <signature>", s.ID)
+	}
+	printDetail(os.Stdout, &change.Detail{Change: change.FromSession(s), Session: s})
+	fmt.Print("Type the session ID to promote exactly this to production: ")
+	return typed(in, s.ID)
 }
 
 // verifySession runs a session's checks on its server.

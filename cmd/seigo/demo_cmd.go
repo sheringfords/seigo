@@ -386,9 +386,9 @@ func (d *demo) tell(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	d.say("The agent tried first: refused.")
+	d.say("The agent tried first: refused. The steward names the verification that they looked at.")
 	for range 2 { // the second changes nothing
-		if a, err = d.json(ctx, "release-manager", http.MethodPost, path, nil); err == nil {
+		if a, err = d.call(ctx, "release-manager", http.MethodPost, path, "", "", seenWitness, s.Witness.Signature); err == nil {
 			err = want("promotion", a.status == 200, a)
 		}
 		if err != nil {

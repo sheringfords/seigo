@@ -222,6 +222,7 @@ func (s *Server) writeShadow(w http.ResponseWriter, status int, sess *shadow.Ses
 		{shadow.ErrForbidden, 403, "forbidden"},
 		{shadow.ErrRejected, 422, "verification_failed"},
 		{shadow.ErrChanged, 409, "session_changed"},
+		{shadow.ErrUnseen, http.StatusPreconditionRequired, "witness_required"},
 		{shadow.ErrEvidence, 409, "evidence_required"},
 		{shadow.ErrIncomplete, 409, "promotion_incomplete"},
 		{reconcile.ErrBaseDrift, 409, "base_moved"},

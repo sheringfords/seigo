@@ -22,7 +22,9 @@ import (
 
 const approveUsage = `usage: seigo approve <run-id> [--actor "..."] [--state <dir>]   (a call that seigo proxy or seigo wrap holds; asks at a terminal)
    or: seigo approve <run-id> --server <url>                  (a call that a server holds; operator token in SEIGO_TOKEN)
-   or: seigo approve <session> [--server <url>]               (promote a verified shadow session; its stewards only)`
+   or: seigo approve <session> [--witness <signature>] [--server <url>]
+       (promote a verified shadow session; its stewards only. Shows what was verified and asks at a
+       terminal. --witness names the verification that you looked at, and does not ask)`
 
 // approveTerminal is where a person confirms a local approval, or nil if there
 // is none. Tests replace it.
@@ -44,8 +46,13 @@ func confirmApproval(run store.RunRecord) error {
 	// The arguments come from the agent: quoted, they cannot write to the screen.
 	fmt.Printf("Run:         %s\nTool:        %+q (%+q)\nArguments:   %+q\n", run.ID, run.Inputs["tool"], run.Inputs["scope"], fmt.Sprint(proof.RedactInputs(run.Inputs)["arguments"]))
 	fmt.Print("Type the run ID to approve this call: ")
+	return typed(in, run.ID)
+}
+
+// typed reads one line, which must be the ID.
+func typed(in io.Reader, id string) error {
 	line, err := bufio.NewReader(in).ReadString('\n')
-	if err != nil && line == "" || strings.TrimSpace(line) != run.ID {
+	if err != nil && line == "" || strings.TrimSpace(line) != id {
 		return errors.New("not approved")
 	}
 	return nil
@@ -58,11 +65,13 @@ func cmdApprove(args []string) int {
 	actor := fs.String("actor", "", "operator label for the record (defaults to local-operator; a server uses the token's name)")
 	stateFlag := fs.String("state", "", "shared state directory of the proxy")
 	server := fs.String("server", "", "approve on this Seigo server instead of in the local state directory")
+	witness := fs.String("witness", "", "for a shadow session: signature of the witness that you looked at (seigo show prints it)")
 	rest, err := parseAround(fs, args)
 	if err != nil {
 		return 2
 	}
-	if len(rest) != 1 {
+	*witness = strings.TrimSpace(*witness)
+	if len(rest) != 1 || *witness != "" && !change.IsSessionID(strings.TrimSpace(rest[0])) {
 		fmt.Fprintln(os.Stderr, approveUsage)
 		return 2
 	}
@@ -71,7 +80,7 @@ func cmdApprove(args []string) int {
 		if *server == "" {
 			*server = defaultServer()
 		}
-		return promoteSession(*server, runID)
+		return promoteSession(*server, runID, *witness)
 	}
 	if *server != "" {
 		return approveOnServer(*server, runID, *actor)

@@ -291,7 +291,23 @@ func (w *shadowWorld) act(who, id, verb string) shadowReply {
 	if verb == "discard" {
 		return w.do(who, "DELETE", "/v1/shadow/sessions/"+id, "")
 	}
-	return w.do(who, "POST", "/v1/shadow/sessions/"+id+"/"+verb, "")
+	path := "/v1/shadow/sessions/" + id
+	if verb == "promote" {
+		return w.do(who, "POST", path+"/promote", "", "X-Seigo-Seen-Witness", w.witness("Bearer "+shadowTokens[who], path))
+	}
+	return w.do(who, "POST", path+"/"+verb, "")
+}
+
+// witness is what a steward who looks at the session now would name.
+func (w *shadowWorld) witness(auth, path string) string {
+	r := httptest.NewRequest("GET", path, nil)
+	r.Header.Set("Authorization", auth)
+	rec := httptest.NewRecorder()
+	w.srv.ServeHTTP(rec, r)
+	if s := parseShadowReply(rec.Code, rec.Body.Bytes()).Sess; s != nil && s.Witness != nil {
+		return s.Witness.Signature
+	}
+	return ""
 }
 
 func (w *shadowWorld) refund(id, key, body string) shadowReply {
@@ -716,6 +732,7 @@ func TestShadowConcurrentPromotions(t *testing.T) {
 	w := newShadowWorld(t)
 	id := w.ready()
 	before := w.production()
+	seen := w.session(id).Witness.Signature
 	codes := make([]int, 6)
 	var wg sync.WaitGroup
 	for i := range codes {
@@ -724,6 +741,7 @@ func TestShadowConcurrentPromotions(t *testing.T) {
 			defer wg.Done()
 			r := httptest.NewRequest("POST", "/v1/shadow/sessions/"+id+"/promote", nil)
 			r.Header.Set("Authorization", "Bearer "+shadowTokens["steward"])
+			r.Header.Set("X-Seigo-Seen-Witness", seen)
 			rec := httptest.NewRecorder()
 			w.srv.ServeHTTP(rec, r)
 			codes[i] = rec.Code

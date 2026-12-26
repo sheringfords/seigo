@@ -49,7 +49,7 @@ func commands() []command {
 		{"approve", core, "let a held call through, or promote a shadow session", []string{
 			`seigo approve <run-id> [--actor "..."] [--state <dir>]   (a call that seigo proxy or seigo wrap holds; asks at a terminal)`,
 			"seigo approve <run-id> --server <url>   (a call that a server holds; operator token in SEIGO_TOKEN)",
-			"seigo approve <session> [--server <url>]   (promote a verified shadow session; its stewards only)"}, cmdApprove},
+			"seigo approve <session> [--witness <signature>] [--server <url>]   (promote a verified shadow session; its stewards only; asks at a terminal, or names the witness that you looked at)"}, cmdApprove},
 		{"deny", core, "refuse a held call, or discard a shadow session", []string{
 			`seigo deny <id> [--reason "..."] [--server <url> | --state <dir>]`}, cmdDeny},
 		{"verify", core, "check evidence offline, or verify a shadow session", []string{
