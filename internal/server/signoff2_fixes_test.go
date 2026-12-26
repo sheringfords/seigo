@@ -249,7 +249,7 @@ func TestTxStepIgnoresServerOwnedFields(t *testing.T) {
 // behind, and a list two parsers could read differently is withheld.
 func TestWithheldToolsListLeavesNothing(t *testing.T) {
 	const serverReq = `{"jsonrpc":"2.0","id":9,"method":"roots/list"}`
-	const good = `{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"pay","inputSchema":{"properties":{"n":{"maximum":9223372036854775807}}}}]}}`
+	const good = `{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"pay","inputSchema":{"properties":{"n":{"maximum":9007199254740991}}}}]}}`
 	var list string
 	e, m := openMCP(t, func(b string) (string, string) {
 		if strings.Contains(b, "tools/list") {

@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"strconv"
 
+	"github.com/sheringfords/seigo/internal/canonjson"
 	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/protocol"
@@ -160,6 +161,16 @@ func PolicyRevision(target config.TargetConfig) string {
 // last tools/list seen for targetName, toolAbsent when that list lacked the
 // tool, or "" when no tools/list has been observed.
 func ObservedToolDefinition(ctx context.Context, be store.Backend, targetName, tool string) (string, error) {
+	st, err := ReadManifest(ctx, be, targetName)
+	if err != nil {
+		return "", err
+	}
+	if st.Approved != nil {
+		if _, err := checkManifestState(st, tool, ""); err != nil {
+			return "", err
+		}
+		return canonicalDigest("td1:", st.Approved.Tools[tool])
+	}
 	raw, ok, err := be.GetKV(ctx, ToolSchemaNamespace, targetName)
 	if err != nil || !ok {
 		return "", err
@@ -195,7 +206,7 @@ var ErrToolsListUnobservable = errors.New("the target's tools/list response cann
 // Only a complete, unpaginated list (no request cursor, no nextCursor)
 // replaces the stored set and so can mark a tool absent; a page of a
 // paginated list only adds or updates definitions.
-func RecordToolsList(ctx context.Context, be store.Backend, targetName string, request []byte, contentType string, body []byte) error {
+func RecordToolsList(ctx context.Context, be store.Backend, targetName string, request []byte, contentType string, body []byte, identities ...*proof.Identity) error {
 	bad := func(why string) error { return fmt.Errorf("%w: %s", ErrToolsListUnobservable, why) }
 	var req struct {
 		ID     json.RawMessage `json:"id"`
@@ -242,6 +253,7 @@ func RecordToolsList(ctx context.Context, be store.Backend, targetName string, r
 	}
 	complete := req.Params.Cursor == nil && (result.NextCursor == nil || *result.NextCursor == "")
 	defs := map[string]string{}
+	tools := map[string]json.RawMessage{}
 	for _, raw := range result.Tools {
 		var t struct {
 			Name string `json:"name"`
@@ -256,7 +268,20 @@ func RecordToolsList(ctx context.Context, be store.Backend, targetName string, r
 		if err := protocol.CheckExactKeys(raw, "name"); err != nil {
 			return bad(err.Error())
 		}
+		canonical, err := canonjson.JCS(raw)
+		if err != nil {
+			return bad("invalid tool definition")
+		}
+		tools[t.Name] = canonical
 		defs[t.Name] = Digest("td1:", v)
+	}
+	var id *proof.Identity
+	if len(identities) > 0 {
+		id = identities[0]
+	}
+	manifestErr := recordManifest(ctx, be, id, targetName, tools, complete)
+	if manifestErr != nil {
+		return manifestErr
 	}
 	return be.UpdateKV(ctx, ToolSchemaNamespace, targetName, func(cur []byte, exists bool) ([]byte, error) {
 		merged := defs

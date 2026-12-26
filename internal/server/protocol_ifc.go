@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/sheringfords/seigo/internal/admission"
 	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/ifc"
 	"github.com/sheringfords/seigo/internal/protocol"
@@ -287,7 +288,16 @@ func (s *Server) ifcSinkGuard(
 	// v0.8 C1 (T10): a signed labeled envelope gives per-field labels,
 	// sensitive-field integrity and signed exceptions. It never relaxes the
 	// session-context check below.
-	if envHdr != "" || (target.IFC != nil && target.IFC.RequireEnvelope) {
+	pinnedSensitive := false
+	if target.IFC != nil && len(target.IFC.SensitiveFields) > 0 {
+		st, err := admission.ReadManifest(r.Context(), s.store, targetName)
+		if err != nil {
+			ifcDeny(w, "manifest_unavailable", "manifest lookup failed")
+			return false
+		}
+		pinnedSensitive = st.Approved != nil
+	}
+	if envHdr != "" || pinnedSensitive || (target.IFC != nil && target.IFC.RequireEnvelope) {
 		dataLabels, ok := s.checkIFCEnvelope(w, r, pName, sessID, targetName, sinkClass, target, pol, explicitLabels, envHdr, bodyBytes)
 		if !ok {
 			return false

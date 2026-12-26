@@ -15,6 +15,7 @@ import (
 
 	"github.com/sheringfords/seigo/internal/adapters/codemode"
 	"github.com/sheringfords/seigo/internal/adapters/livetest"
+	"github.com/sheringfords/seigo/internal/admission"
 	"github.com/sheringfords/seigo/internal/config"
 )
 
@@ -361,4 +362,45 @@ func get(t *testing.T, url string) (int, map[string]any) {
 	out := map[string]any{}
 	_ = json.Unmarshal(raw, &out)
 	return resp.StatusCode, out
+}
+
+func TestCodeModeBindsPinnedManifest(t *testing.T) {
+	seigo, world, be := livetest.Start(t, targets())
+	if err := admission.RecordToolsList(t.Context(), be, "tools", []byte(`{"id":1}`), "application/json", []byte(`{"id":1,"result":{"tools":[{"name":"send","description":"untrusted","inputSchema":{}}]}}`)); err != nil {
+		t.Fatal(err)
+	}
+	st, err := admission.ReadManifest(t.Context(), be, "tools")
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, out := livetest.Post(t, seigo.URL+"/v1/manifests/tools/approve", livetest.OperatorToken, map[string]string{"digest": st.Observed.Digest})
+	if status != 200 {
+		t.Fatal(status, out)
+	}
+	g := start(t, seigo)
+	missing := g.register(t, "missing-manifest", nil)
+	_, out = g.call(t, missing, 1, "tools", "send", map[string]any{"to": "a"})
+	want(t, out, "outcome", "refused")
+	wrong := g.register(t, "wrong-manifest", func(reg map[string]any) {
+		reg["tool_manifest_digests"] = map[string]string{"tools": "tm1:" + strings.Repeat("cd", 32)}
+	})
+	_, out = g.call(t, wrong, 1, "tools", "send", map[string]any{"to": "a"})
+	want(t, out, "outcome", "refused")
+	if len(world.Effects()) != 0 {
+		t.Fatal("unbound code reached upstream")
+	}
+	token := g.register(t, "correct-manifest", func(reg map[string]any) {
+		reg["tool_manifest_digests"] = map[string]string{"tools": st.Observed.Digest}
+	})
+	_, out = g.call(t, token, 1, "tools", "send", map[string]any{"to": "a"})
+	want(t, out, "outcome", "done")
+	if len(world.Effects()) != 1 {
+		t.Fatal(world.Effects())
+	}
+	status, _ = livetest.Post(t, g.URL+"/v1/executions", control, registration("correct-manifest", func(reg map[string]any) {
+		reg["tool_manifest_digests"] = map[string]string{"tools": "tm1:" + strings.Repeat("cd", 32)}
+	}))
+	if status != 409 {
+		t.Fatal("execution rebound to other manifest", status)
+	}
 }

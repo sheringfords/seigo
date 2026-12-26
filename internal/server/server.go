@@ -341,6 +341,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
 	s.mux.HandleFunc("GET /v1/health", s.handleHealth)
+	s.mux.HandleFunc("GET /v1/manifests/{target}", s.handleManifest)
+	s.mux.HandleFunc("POST /v1/manifests/{target}/approve", s.handleManifest)
 	s.mux.HandleFunc("GET /v1/remote-profile", s.handleRemoteProfile)
 	s.mux.HandleFunc("GET /v1/runs", s.handleListRuns)
 	s.mux.HandleFunc("GET /v1/runs/{id}", s.handleGetRun)
@@ -363,6 +365,8 @@ func (s *Server) registerRoutes() {
 		memHandler := s.memory.Handler(s.memoryAccess)
 		s.mux.Handle("/v1/memory", memHandler)
 		s.mux.Handle("/v1/memory/", memHandler)
+		s.mux.HandleFunc("POST /v1/memory/revoke", s.handleMemorySource)
+		s.mux.HandleFunc("GET /v1/memory/influence", s.handleMemorySource)
 	}
 
 	// Multi-Step Sagas (DCC) & Surgical Quarantine Airlock APIs.
@@ -2364,9 +2368,20 @@ func (s *Server) handleHTTPMCPProxy(w http.ResponseWriter, r *http.Request) {
 			// tool. The list is withheld unless the observation is durable:
 			// a client never acts on a list Seigo could not record.
 			s.forwardRawPOST(w, r, target.BaseURL, target, rawBody, "", func(contentType string, body []byte) error {
-				oerr := admission.RecordToolsList(r.Context(), s.store, targetName, rawBody, contentType, body)
+				oerr := admission.RecordToolsList(r.Context(), s.store, targetName, rawBody, contentType, body, s.identity)
+				// Descriptions are marked untrusted but do not taint the
+				// principal: every MCP client lists before it calls, so a
+				// durable taint would refuse every later call on an IFC
+				// target. Destination and authority arguments of a pinned
+				// target are protected by the signed-envelope requirement.
+				if oerr == nil {
+					w.Header().Set("X-Seigo-Tool-Descriptions", "untrusted_tool_output")
+				}
 				if oerr != nil {
 					status := http.StatusInternalServerError
+					if errors.Is(oerr, admission.ErrManifestDrift) {
+						status = http.StatusConflict
+					}
 					if errors.Is(oerr, admission.ErrToolsListUnobservable) {
 						status = http.StatusBadGateway
 					}
@@ -2392,6 +2407,12 @@ func (s *Server) handleHTTPMCPProxy(w http.ResponseWriter, r *http.Request) {
 	// read_only only when tool_effects names it.
 	if strings.TrimSpace(params.Name) == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"jsonrpc": "2.0", "id": rpcReq.ID, "error": map[string]any{"code": -32602, "message": "invalid params: tools/call needs a tool name"}})
+		return
+	}
+
+	manifestDigest, manifestErr := admission.CheckManifest(r.Context(), s.store, targetName, params.Name, r.Header.Get(admission.ManifestHeader))
+	if manifestErr != nil || (manifestDigest != "" && r.Header.Get("X-Seigo-Code-Mode") == "true" && r.Header.Get(admission.ManifestHeader) == "") {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": "manifest_drift"})
 		return
 	}
 
