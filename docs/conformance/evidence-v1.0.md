@@ -694,7 +694,7 @@ same key as the HTTP-MCP route (§2.12).
 | Stdio proxy records the clock of the machine | I3 | `proxy.TestStdioProxyHasOneClock` |
 | Credential of a child opens the API of its parent | I7 | `server.TestChildCredentialIsConfined` |
 | Child names another scope | I7 | `server.TestChildCredentialIsConfined` |
-| Child calls without its own scope | I7 | `server.TestChildCredentialIsConfined` |
+| Child calls without its own scope | I7 | `server.TestLabelCeiling` |
 | Read of a child taints its parent | I7 | `server.TestChildCredentialIsConfined` |
 | Store keeps the credential of a child | I7 | `server.TestChildCredentialIsConfined` |
 | Any secret opens a child scope | I7 | `server.TestChildCredentialEnds` |

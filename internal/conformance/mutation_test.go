@@ -3460,6 +3460,7 @@ var mutants = []mutant{
 		file: "internal/tx/runs.go",
 		old:  "if st.RunID != \"\" && st.RunID != runID {",
 		new:  "if false {",
+		more: [][2]string{{"if run != nil && st.OperationKey != \"\" && run.IdempotencyKey != st.OperationKey {", "if false {"}},
 		pkg:  "./internal/tx", run: "^TestAttachRun$",
 	},
 	{
@@ -3556,8 +3557,8 @@ var mutants = []mutant{
 	{
 		name: "operation key is not bound to its sender", invariant: "I11",
 		file: "internal/server/saga_repair.go",
-		old:  "if principal = strings.TrimSpace(principal); principal == \"\" {",
-		new:  "if principal = strings.TrimSpace(principal); false {",
+		old:  "if enforced && (transport == \"http\"",
+		new:  "if false && (transport == \"http\"",
 		pkg:  "./internal/server", run: "^TestTxSeesRunsOfOpenSteps$",
 	},
 	{
@@ -3593,7 +3594,7 @@ var mutants = []mutant{
 		file: "internal/server/ifc_child.go",
 		old:  "\tr.Header.Set(HeaderIFCScope, p.Child)\n",
 		new:  "",
-		pkg:  "./internal/server", run: "^TestChildCredentialIsConfined$",
+		pkg:  "./internal/server", run: "^TestLabelCeiling$",
 	},
 	{
 		name: "read of a child taints its parent", invariant: "I7",
@@ -3725,14 +3726,14 @@ var mutants = []mutant{
 		name: "restored database revives a spent approval token", invariant: "I5",
 		file: "internal/server/approval_token.go",
 		old:  "case p.AuthorityIncarnation != strconv.FormatUint(incarnation, 10):",
-		new:  "case false:",
+		new:  "case false && incarnation > 0:",
 		pkg:  "./internal/server", run: "^TestRestoredDatabaseDoesNotReviveAuthority$",
 	},
 	{
 		name: "restored database revives a spent lease", invariant: "I4",
 		file: "internal/lease/lease.go",
 		old:  "if l.AuthorityIncarnation != n {",
-		new:  "if false {",
+		new:  "if false && n > 0 {",
 		pkg:  "./internal/server", run: "^TestRestoredDatabaseDoesNotReviveAuthority$",
 	},
 	{
@@ -3760,7 +3761,7 @@ var mutants = []mutant{
 		name: "takeover keeps the incarnation of the other server", invariant: "I4",
 		file: "internal/authority/authority.go",
 		old:  "if a.epoch != 0 || n != a.own {",
-		new:  "if a.epoch != 0 {",
+		new:  "if a.epoch != 0 && n > 0 {",
 		pkg:  "./internal/authority", run: "^TestLeadershipAndIncarnation$",
 	},
 	{
