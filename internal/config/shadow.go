@@ -241,6 +241,137 @@ type ShadowDatabase struct {
 	// AllowDestructive lists tables whose rows or columns a change may remove.
 	AllowDestructive []string          `yaml:"allow_destructive,omitempty"`
 	Invariants       []ShadowInvariant `yaml:"invariants,omitempty"`
+	// Branch says how the isolated copies of a PostgreSQL database are made
+	// (default: with pg_dump and pg_restore on the server of DSNEnv).
+	Branch *ShadowBranch `yaml:"branch,omitempty" json:",omitempty"`
+	// SkipUnchanged lets a verification make no copy when the candidate has no
+	// database change. Off by default: only the operator knows that
+	// verify_command does not read the copy.
+	SkipUnchanged bool `yaml:"skip_unchanged,omitempty" json:",omitempty"`
+}
+
+// Providers of database branches.
+const (
+	BranchDump     = "dump"
+	BranchTemplate = "pg_template"
+	BranchNeon     = "neon"
+)
+
+// ShadowBranch selects the provider of database copies. It holds names of
+// environment variables and never a secret.
+type ShadowBranch struct {
+	Provider string `yaml:"provider"` // dump, pg_template or neon
+
+	// DSNEnv (pg_template) names the variable with the DSN of the cluster that
+	// holds the template and the copies. Its role creates databases and roles.
+	// Best is a cluster of its own, not production's.
+	DSNEnv string `yaml:"dsn_env,omitempty" json:",omitempty"`
+	// Template (pg_template) is the golden database that every copy is made of.
+	Template string `yaml:"template,omitempty" json:",omitempty"`
+	// FileCopyMethod (pg_template) is PostgreSQL 18's file_copy_method: copy or
+	// clone. Empty leaves it to the server.
+	FileCopyMethod string `yaml:"file_copy_method,omitempty" json:",omitempty"`
+
+	// APIKeyEnv (neon) names the variable with the API key.
+	APIKeyEnv string `yaml:"api_key_env,omitempty" json:",omitempty"`
+	// APIURL (neon) is the base URL of the API (default NeonAPIURL).
+	APIURL string `yaml:"api_url,omitempty" json:",omitempty"`
+	// ProjectID and ParentBranchID (neon) name what every copy branches from.
+	ProjectID      string `yaml:"project_id,omitempty" json:",omitempty"`
+	ParentBranchID string `yaml:"parent_branch_id,omitempty" json:",omitempty"`
+	// ReadyTimeout (neon) bounds the wait for a branch (default 2m).
+	ReadyTimeout string `yaml:"ready_timeout,omitempty" json:",omitempty"`
+}
+
+// NeonAPIURL is the default of ShadowBranch.APIURL.
+const NeonAPIURL = "https://console.neon.tech/api/v2"
+
+// BranchProvider returns the provider's name.
+func (d *ShadowDatabase) BranchProvider() string {
+	if d.Branch == nil {
+		return BranchDump
+	}
+	return d.Branch.Provider
+}
+
+// ReadyTimeoutDuration parses ready_timeout.
+func (b *ShadowBranch) ReadyTimeoutDuration() (time.Duration, error) {
+	if b.ReadyTimeout == "" {
+		return 2 * time.Minute, nil
+	}
+	d, err := time.ParseDuration(b.ReadyTimeout)
+	if err != nil || d <= 0 || d > 10*time.Minute {
+		return 0, fmt.Errorf("invalid ready_timeout %q (want a duration up to 10m)", b.ReadyTimeout)
+	}
+	return d, nil
+}
+
+// SecretEnv lists the variables that hold the database's credentials.
+func (d *ShadowDatabase) SecretEnv() []string {
+	names := []string{d.DSNEnv, d.PromotionDSNEnv}
+	if d.Branch != nil {
+		names = append(names, d.Branch.DSNEnv, d.Branch.APIKeyEnv)
+	}
+	return slices.DeleteFunc(names, func(n string) bool { return n == "" })
+}
+
+var (
+	// 40 characters leave room for what Seigo appends (PostgreSQL allows 63).
+	branchTemplate = regexp.MustCompile(`^[a-z_][a-z0-9_]{0,39}$`)
+	neonID         = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
+)
+
+func (d *ShadowDatabase) validateBranch() error {
+	b := d.Branch
+	if b == nil {
+		return nil
+	}
+	if d.Driver != "postgres" {
+		return errors.New("branch needs a postgres database")
+	}
+	template := b.DSNEnv != "" || b.Template != "" || b.FileCopyMethod != ""
+	neon := b.APIKeyEnv != "" || b.APIURL != "" || b.ProjectID != "" || b.ParentBranchID != "" || b.ReadyTimeout != ""
+	switch b.Provider {
+	case BranchDump:
+		if template || neon {
+			return errors.New("branch provider dump takes no other field")
+		}
+	case BranchTemplate:
+		switch {
+		case neon:
+			return errors.New("branch provider pg_template takes dsn_env, template and file_copy_method only")
+		case !reconcileEnvName.MatchString(b.DSNEnv):
+			return errors.New("branch provider pg_template needs dsn_env, the name of an environment variable")
+		case !branchTemplate.MatchString(b.Template) || strings.HasPrefix(b.Template, "seigo_") || strings.HasPrefix(b.Template, "template") || b.Template == "postgres":
+			// A copy of a copy would hold what another agent wrote.
+			return errors.New("branch provider pg_template needs template, a lower-case database name of up to 40 characters that does not start with seigo_ or template")
+		case b.FileCopyMethod != "" && b.FileCopyMethod != "copy" && b.FileCopyMethod != "clone":
+			return errors.New("branch file_copy_method must be copy or clone")
+		}
+	case BranchNeon:
+		switch {
+		case template:
+			return errors.New("branch provider neon takes api_key_env, api_url, project_id, parent_branch_id and ready_timeout only")
+		case !reconcileEnvName.MatchString(b.APIKeyEnv) || strings.HasPrefix(b.APIKeyEnv, "napi_"):
+			// Do not repeat the value: it may be the key itself.
+			return errors.New("branch provider neon needs api_key_env, the name of an environment variable and not the key")
+		case !neonID.MatchString(b.ProjectID) || !strings.HasPrefix(b.ParentBranchID, "br-") || !neonID.MatchString(b.ParentBranchID):
+			return errors.New("branch provider neon needs project_id and parent_branch_id (br-...)")
+		}
+		if b.APIURL != "" {
+			u, err := url.Parse(b.APIURL)
+			if err != nil || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" ||
+				u.Scheme != "https" && !(u.Scheme == "http" && LoopbackHost(u.Hostname())) {
+				return errors.New("branch api_url must be https, or http on a loopback IP address, without user, query or fragment")
+			}
+		}
+		if _, err := b.ReadyTimeoutDuration(); err != nil {
+			return err
+		}
+	default:
+		return errors.New("branch provider must be dump, pg_template or neon")
+	}
+	return nil
 }
 
 // ShadowInvariant is a query with one result value that must equal Equals. It
@@ -393,6 +524,9 @@ func (c *Config) validateShadowApp(a ShadowApp) error {
 			}
 		default:
 			return fmt.Errorf("database driver %q must be sqlite or postgres", db.Driver)
+		}
+		if err := db.validateBranch(); err != nil {
+			return err
 		}
 		for _, inv := range db.Invariants {
 			if inv.Name == "" || strings.TrimSpace(inv.Query) == "" {
