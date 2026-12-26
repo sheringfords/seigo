@@ -191,10 +191,8 @@ func Explain(path string) (*Explanation, error) {
 	if c.Shadow != nil {
 		for _, name := range sortedKeys(c.Shadow.Apps) {
 			if db := c.Shadow.Apps[name].Database; db != nil {
-				for _, v := range []string{db.DSNEnv, db.PromotionDSNEnv} {
-					if v != "" {
-						e.secret("database of shadow app "+name, "env", v)
-					}
+				for _, v := range db.SecretEnv() {
+					e.secret("database of shadow app "+name, "env", v)
 				}
 			}
 		}
