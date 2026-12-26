@@ -50,7 +50,21 @@ func (s *Server) newShadowManager() *shadow.Manager {
 			if err != nil {
 				return err
 			}
+			if !s.cfg.Targets[in.Target].AllowsRoute(in.Method, in.Path) {
+				return errors.New("the target's allow_routes does not list this call")
+			}
 			return denyByPolicy(s.cfg.Targets[in.Target], req.Params)
+		},
+		Granted: func(principal, app string, intents []shadow.Intent) error {
+			if !s.cfg.AgentMayUseApp(principal, app) {
+				return fmt.Errorf("no app grant: %q may not use the shadow app %q", principal, app)
+			}
+			for _, in := range intents {
+				if !s.cfg.AgentMayReach(principal, in.Target) {
+					return fmt.Errorf("no target grant: %q may not reach the target %q", principal, in.Target)
+				}
+			}
+			return nil
 		},
 		Dispatch: s.dispatchShadowIntent,
 		Started: func(ctx context.Context, creator, tenant string, in shadow.Intent) (keyUsed, same bool, err error) {
@@ -308,6 +322,9 @@ func (s *Server) handleShadowRehearse(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	name := r.PathValue("target")
+	if s.refuseUngranted(w, p, name) {
+		return
+	}
 	target := s.cfg.Targets[name]
 	in := shadow.Intent{Target: name, Method: r.Method, ContentType: r.Header.Get("Content-Type"), Body: string(body)}
 	in.Path, in.Query = "/"+r.PathValue("path"), r.URL.RawQuery
@@ -334,7 +351,9 @@ func (s *Server) handleShadowRehearse(w http.ResponseWriter, r *http.Request) {
 			bad(http.StatusBadRequest, err.Error())
 			return
 		}
-		policyErr = denyByPolicy(target, call.Params)
+		if policyErr = denyByPolicy(target, call.Params); !target.AllowsRoute(r.Method, in.Path) {
+			policyErr = errors.New("the target's allow_routes does not list this call")
+		}
 	}
 	key, alt := strings.TrimSpace(r.Header.Get("Idempotency-Key")), strings.TrimSpace(r.Header.Get("X-Seigo-Key"))
 	if key != "" && alt != "" && key != alt {
