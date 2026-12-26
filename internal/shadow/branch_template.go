@@ -81,16 +81,33 @@ func (c *dbConn) fileCopy(ctx context.Context, method string) error {
 	if err != nil {
 		return err
 	}
-	if v, err := strconv.Atoi(version); err != nil || v < 150000 {
-		return errors.New("shadow: branch provider pg_template needs PostgreSQL 15 or later (STRATEGY FILE_COPY), and 18 to clone files")
+	v, err := strconv.Atoi(version)
+	if err != nil {
+		return err
 	}
-	if method == "" {
-		return nil
+	if method, err = copyMethod(v, method); err != nil || method == "" {
+		return err
 	}
-	if err := c.exec(ctx, "SELECT set_config('file_copy_method', $1, false) WHERE current_setting('file_copy_method') IS NOT NULL", method); err != nil {
-		return fmt.Errorf("shadow: this server has no file_copy_method %s: it needs PostgreSQL 18 on a system that can do it: %w", method, err)
+	if err := c.exec(ctx, "SELECT set_config('file_copy_method', $1, false)", method); err != nil {
+		return fmt.Errorf("shadow: this server cannot do file_copy_method %s; file_copy_method: copy in seigo.yaml makes full copies: %w", method, err)
 	}
 	return nil
+}
+
+// copyMethod is what to set file_copy_method to on a server of this version,
+// or "" where it does not exist and the operator asked for full copies.
+func copyMethod(version int, configured string) (string, error) {
+	switch {
+	case version >= 180000 && configured == "":
+		return "clone", nil
+	case version >= 180000:
+		return configured, nil
+	case configured != "copy":
+		return "", errors.New("shadow: branch provider pg_template needs PostgreSQL 18 to clone files; file_copy_method: copy allows full copies with PostgreSQL 15 to 17")
+	case version < 150000:
+		return "", errors.New("shadow: branch provider pg_template needs PostgreSQL 15 or later (STRATEGY FILE_COPY)")
+	}
+	return "", nil
 }
 
 func (t templateBranches) Prepare(ctx context.Context) (BranchBase, error) {
@@ -271,9 +288,14 @@ func RefreshTemplate(ctx context.Context, cfg *config.ShadowDatabase) (generatio
 	if err := t.swapGolden(ctx, c, name); err != nil {
 		return "", err
 	}
-	if generation, err = c.scalar(ctx, "SELECT oid::text FROM pg_database WHERE datname='"+t.template+"'"); err != nil {
+	now, err := c.strings(ctx, "SELECT oid::text FROM pg_database WHERE datname=$1", t.template)
+	if err != nil {
 		return "", err
 	}
+	if len(now) != 1 {
+		return "", errors.New("shadow: the template is gone")
+	}
+	generation = now[0]
 	// The new template is in place, so a failure here is not one of the refresh.
 	// The next one tries again.
 	_ = t.sweepGolden(ctx, c)

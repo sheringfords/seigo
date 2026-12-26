@@ -268,8 +268,8 @@ type ShadowBranch struct {
 	DSNEnv string `yaml:"dsn_env,omitempty" json:",omitempty"`
 	// Template (pg_template) is the golden database that every copy is made of.
 	Template string `yaml:"template,omitempty" json:",omitempty"`
-	// FileCopyMethod (pg_template) is PostgreSQL 18's file_copy_method: copy or
-	// clone. Empty leaves it to the server.
+	// FileCopyMethod (pg_template) is PostgreSQL 18's file_copy_method: clone
+	// (default) or copy. copy makes full copies, also with PostgreSQL 15 to 17.
 	FileCopyMethod string `yaml:"file_copy_method,omitempty" json:",omitempty"`
 
 	// APIKeyEnv (neon) names the variable with the API key.

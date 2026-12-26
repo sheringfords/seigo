@@ -315,10 +315,14 @@ type Session struct {
 	Owners         string            `json:"owners_digest,omitempty"`
 	// Copies says what the database copies are made of and where they are. A
 	// session of an earlier version has none: its copies were made with pg_dump.
-	Copies            *BranchBase  `json:"database_copies,omitempty"`
-	CreatorEnrollment string       `json:"creator_enrollment,omitempty"`
-	Results           []CallResult `json:"api_results,omitempty"`
-	Commit            string       `json:"promoted_commit,omitempty"`
+	Copies *BranchBase `json:"database_copies,omitempty"`
+	// Unsure has the copies whose creation may have worked although it failed,
+	// with the time of the attempt. Until they are removed, or long enough not
+	// there, the session is not cleaned up.
+	Unsure            map[string]string `json:"unsure_copies,omitempty"`
+	CreatorEnrollment string            `json:"creator_enrollment,omitempty"`
+	Results           []CallResult      `json:"api_results,omitempty"`
+	Commit            string            `json:"promoted_commit,omitempty"`
 	// CleanedUp is true once no shadow resource is left.
 	CleanedUp bool          `json:"cleaned_up"`
 	Events    []proof.Event `json:"events"`

@@ -869,6 +869,11 @@ var cloneSettings = []struct {
 }
 
 func (c *dbConn) limitClone(ctx context.Context, name string) error {
+	return c.limit(ctx, "ROLE "+ident(name))
+}
+
+// limit sets cloneSettings on a role or a database.
+func (c *dbConn) limit(ctx context.Context, target string) error {
 	version, err := c.scalar(ctx, "SELECT current_setting('server_version_num')::int")
 	if err != nil {
 		return err
@@ -881,7 +886,7 @@ func (c *dbConn) limitClone(ctx context.Context, name string) error {
 		if v < s.since {
 			continue
 		}
-		if err := c.exec(ctx, "ALTER ROLE "+ident(name)+" SET "+s.name+" = '"+s.value+"'"); err != nil {
+		if err := c.exec(ctx, "ALTER "+target+" SET "+s.name+" = '"+s.value+"'"); err != nil {
 			return fmt.Errorf("shadow: limit the clone: %w", err)
 		}
 	}
@@ -993,10 +998,14 @@ func (c *dbConn) newLogin(ctx context.Context, name string) (string, error) {
 	return password, nil
 }
 
-// createRole creates a login without powers. password has no quote in it.
-func (c *dbConn) createRole(ctx context.Context, name, password string) error {
+// createRole creates a login without powers. It takes no password, because one
+// in a statement reaches the server's log and pg_stat_statements.
+func (c *dbConn) createRole(ctx context.Context, name, verifier string) error {
+	if !strings.HasPrefix(verifier, "SCRAM-SHA-256$") || strings.Contains(verifier, "'") {
+		return errors.New("shadow: a role needs a verifier, not a password")
+	}
 	if err := c.exec(ctx, fmt.Sprintf("CREATE ROLE %s LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS CONNECTION LIMIT %d PASSWORD '%s'",
-		ident(name), cloneConnections, password)); err != nil {
+		ident(name), cloneConnections, verifier)); err != nil {
 		return fmt.Errorf("shadow: create role: %w", err)
 	}
 	if err := c.exec(ctx, "GRANT "+ident(name)+" TO CURRENT_USER"); err != nil {
