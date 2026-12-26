@@ -97,6 +97,21 @@ func (c cluster) inTemplate(name string, qs ...string) {
 	c.run("ALTER DATABASE " + name + " ALLOW_CONNECTIONS false")
 }
 
+// Without a word of the operator, only cloned files will do.
+func TestCopyMethod(t *testing.T) {
+	for _, c := range []struct {
+		version    int
+		configured string
+		want       string
+		ok         bool
+	}{{180000, "", "clone", true}, {180003, "clone", "clone", true}, {180000, "copy", "copy", true}, {170005, "", "", false}, {150000, "", "", false}, {170005, "clone", "", false},
+		{170005, "copy", "", true}, {150000, "copy", "", true}, {140018, "copy", "", false}, {140018, "", "", false}} {
+		if got, err := copyMethod(c.version, c.configured); got != c.want || (err == nil) != c.ok {
+			t.Errorf("%+v: %q %v", c, got, err)
+		}
+	}
+}
+
 func TestShadowTemplatePostgres(t *testing.T) {
 	root := openCluster(t)
 	ctx := t.Context()
@@ -141,9 +156,9 @@ func TestShadowTemplatePostgres(t *testing.T) {
 		"CREATE FUNCTION total() RETURNS bigint LANGUAGE sql AS 'SELECT sum(cents) FROM invoices'")
 	t.Setenv("GOLD_SHOP", root.address("gold_owner", "CANARYprod", "gold_shop"))
 	t.Setenv("GOLD_ADMIN", root.address("gold_admin", "CANARYadmin", "gold_home"))
-	method := ""
+	method := "copy"
 	if v, _ := strconv.Atoi(root.text("current_setting('server_version_num')")); v >= 180000 {
-		method = "clone"
+		method = "" // clone
 	}
 	cfg := &config.ShadowDatabase{Driver: "postgres", DSNEnv: "GOLD_SHOP", PGBinDir: os.Getenv("SEIGO_SHADOW_PG_BIN"),
 		Branch: &config.ShadowBranch{Provider: "pg_template", DSNEnv: "GOLD_ADMIN", Template: "gold_tpl", FileCopyMethod: method}}

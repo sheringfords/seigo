@@ -334,7 +334,7 @@ func (m *Manager) create(ctx context.Context, c Caller, req CreateRequest, branc
 	var opened *Session // never overwrite s: cleanup needs it when the store fails
 	if err == nil {
 		opened, err = m.update(ctx, s.ID, nonce, func(cur *Session) error {
-			cur.Owners, cur.Copies = s.Owners, s.Copies
+			cur.Owners, cur.Copies, cur.Unsure = s.Owners, s.Copies, s.Unsure
 			cur.State, cur.Op = StateOpen, nil
 			cur.TargetRef, cur.BaseSHA = s.TargetRef, s.BaseSHA
 			return m.event(cur, "opened", "seigo", "Shadow copies are ready", map[string]any{"base_sha": cur.BaseSHA})
@@ -353,7 +353,7 @@ func (m *Manager) abandon(app config.ShadowApp, s *Session, nonce, why string) {
 	defer cancel()
 	cleanErr := m.removeResources(ctx, app, s)
 	_, _ = m.update(ctx, s.ID, nonce, func(cur *Session) error {
-		cur.State, cur.Op, cur.CleanedUp = StateDiscarded, nil, cleanErr == nil
+		cur.State, cur.Op, cur.CleanedUp, cur.Unsure = StateDiscarded, nil, cleanErr == nil, s.Unsure
 		return m.event(cur, "discarded", "seigo", why, nil)
 	})
 }
@@ -514,7 +514,7 @@ func (m *Manager) dropClones(ctx context.Context, app config.ShadowApp, s *Sessi
 	if err != nil {
 		return err
 	}
-	return errors.Join(dropBranch(ctx, p, m.dbName(app, s.ID, "shadow")), dropBranch(ctx, p, m.dbName(app, s.ID, "verify")))
+	return errors.Join(m.dropCopy(ctx, p, s, m.dbName(app, s.ID, "shadow")), m.dropCopy(ctx, p, s, m.dbName(app, s.ID, "verify")))
 }
 
 var errMovedDatabase = errors.New("shadow: the database, or the provider of its copies, is configured at another address than when the session was created; the copies there are neither used nor removed")
@@ -534,9 +534,9 @@ func (m *Manager) cleanup(s *Session) *Session {
 		err = m.removeResources(ctx, app, s)
 	}
 	out, uerr := m.update(ctx, s.ID, "", func(cur *Session) error {
-		cur.CleanedUp = err == nil
+		cur.CleanedUp, cur.Unsure = err == nil, s.Unsure
 		if err != nil {
-			return m.event(cur, "cleanup_failed", "seigo", "Some shadow copies could not be removed", map[string]any{"wrong_database": errors.Is(err, errMovedDatabase)})
+			return m.event(cur, "cleanup_failed", "seigo", "Some shadow copies could not be removed", map[string]any{"wrong_database": errors.Is(err, errMovedDatabase), "unsure_copies": len(cur.Unsure)})
 		}
 		cur.Lease = nil
 		return m.event(cur, "cleaned_up", "seigo", "Shadow copies removed", nil)

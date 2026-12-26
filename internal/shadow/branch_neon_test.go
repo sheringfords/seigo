@@ -1,10 +1,13 @@
 package shadow
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -31,6 +34,7 @@ type neonAPI struct {
 	branches map[string]neonBranch
 	asked    []string // method and path
 	created  []map[string]any
+	roles    []map[string]any
 	bad      string // the first request that did not look as it should
 	polls    int
 	uri      string
@@ -71,6 +75,13 @@ func (a *neonAPI) normal(w http.ResponseWriter, r *http.Request, path string) {
 	id := strings.TrimPrefix(path, "/branches/")
 	b, known := a.branches[id]
 	switch {
+	case r.Method == "POST" && path == "/branches/"+neonMade+"/roles":
+		var in struct {
+			Role map[string]any `json:"role"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&in)
+		a.roles = append(a.roles, in.Role)
+		reply(201, map[string]any{"role": map[string]any{"name": in.Role["name"], "password": "own"}, "operations": []neonOperation{{ID: "op-2", Status: "finished"}}})
 	case r.Method == "POST" && path == "/branches":
 		var in struct {
 			Branch    map[string]any   `json:"branch"`
@@ -151,10 +162,176 @@ func (a *neonAPI) open(t *testing.T, change ...func(*config.ShadowDatabase)) neo
 		t.Fatal(err)
 	}
 	n.pause = time.Millisecond
-	n.seal = func(_ context.Context, uri, name string) (dbAccess, error) {
-		return dbAccess{Driver: "postgres", Database: strings.Replace(uri, "shop_owner:CANARYparent", name+":own", 1)}, nil
+	n.seal = func(_ context.Context, uri, name, password string) (dbAccess, error) {
+		return n.access(uri, name, password)
 	}
 	return n
+}
+
+// madeAnswer is a good answer to POST /branches.
+const madeAnswer = `{"branch":{"id":"br-copy-1","name":"seigo_shadow_0011","parent_id":"br-main-1","parent_lsn":"0/1A2B3C","x":0},"endpoints":[{"id":"ep-copy","host":"ep-copy.neon.test","branch_id":"br-copy-1"}]}`
+
+// Every copy of a session is made of the point of the first one.
+func TestNeonPinsThePoint(t *testing.T) {
+	a := newNeonAPI(t)
+	n := a.open(t)
+	if b, err := n.Create(t.Context(), "seigo_shadow_0011", BranchBase{Point: "0/001A2B3C"}); err != nil || b.Base.Point != "0/1A2B3C" { // written in another way
+		t.Errorf("%+v %v", b, err)
+	}
+	if err := n.Drop(t.Context(), "seigo_shadow_0011"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := n.Create(t.Context(), "seigo_shadow_0011", BranchBase{Point: "0/1A2B3D"}); err == nil || !strings.Contains(err.Error(), "another point") || a.copies() != 0 {
+		t.Errorf("%v, %d left", err, a.copies())
+	}
+	for in, ok := range map[string]bool{"0/1": true, "FFFFFFFF/0": true, "0/0": false, "": false, "1": false, "0/": false, "0/1/2": false, "1FFFFFFFF/0": false, "0/x": false} {
+		if _, err := parseLSN(in); (err == nil) != ok {
+			t.Errorf("%q: %v", in, err)
+		}
+	}
+}
+
+// The address that leaves Seigo keeps the check of the server's certificate.
+func TestNeonAddressChecksTheServer(t *testing.T) {
+	n := newNeonAPI(t).open(t)
+	b, err := n.Create(t.Context(), "seigo_shadow_0011", BranchBase{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, u, cfg, err := parseDSN("x", b.Access.Database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u.Query().Get("sslmode") != "verify-full" || u.Query().Get("sslrootcert") != "system" || cfg.TLSConfig == nil || cfg.TLSConfig.InsecureSkipVerify || cfg.TLSConfig.ServerName != "ep-copy.neon.test" || len(cfg.Fallbacks) != 0 {
+		t.Errorf("sslmode %s, %d other ways", u.Query().Get("sslmode"), len(cfg.Fallbacks))
+	}
+}
+
+// The creation works, its answer cannot be read, and the branch is not listed
+// for a while.
+func TestNeonDoubtfulCreation(t *testing.T) {
+	const name = "seigo_shadow_0011"
+	for what, spoil := range map[string]func(w http.ResponseWriter){
+		"unreadable": func(w http.ResponseWriter) { w.WriteHeader(201); _, _ = w.Write([]byte("{")) },
+		"too long": func(w http.ResponseWriter) {
+			w.WriteHeader(201)
+			_, _ = w.Write([]byte(`{"x":"` + strings.Repeat("a", maxNeonAnswer) + `"}`))
+		},
+		"error": func(w http.ResponseWriter) { w.WriteHeader(504) },
+		"lost": func(w http.ResponseWriter) {
+			if c, _, err := w.(http.Hijacker).Hijack(); err == nil {
+				_ = c.Close()
+			}
+		},
+	} {
+		t.Run(what, func(t *testing.T) {
+			a := newNeonAPI(t)
+			hidden := true
+			a.answer = func(a *neonAPI, w http.ResponseWriter, r *http.Request) bool {
+				switch list := strings.HasSuffix(r.URL.Path, "/branches"); {
+				case list && r.Method == "POST":
+					a.normal(httptest.NewRecorder(), r, "/branches")
+					spoil(w)
+					return true
+				case list && hidden:
+					_, _ = w.Write([]byte(`{"branches":[]}`))
+					return true
+				}
+				return false
+			}
+			p := a.open(t)
+			if _, err := p.Create(t.Context(), name, BranchBase{}); !errors.Is(err, errUnsureCopy) || a.copies() != 1 {
+				t.Fatalf("%v, %d branches", err, a.copies())
+			}
+			now := time.Now()
+			m := &Manager{Options: Options{Now: func() time.Time { return now }}}
+			s := &Session{Unsure: map[string]string{name: m.timestamp()}}
+			if err := m.dropCopy(t.Context(), p, s, name); !errors.Is(err, errUnsureCopy) || !errors.Is(err, ErrState) || len(s.Unsure) != 1 {
+				t.Errorf("not listed counts as removed: %v", err)
+			}
+			a.mu.Lock()
+			hidden = false
+			a.mu.Unlock()
+			if err := m.dropCopy(t.Context(), p, s, name); err != nil || len(s.Unsure) != 0 || a.copies() != 0 {
+				t.Errorf("%v, %v, %d branches", err, s.Unsure, a.copies())
+			}
+			// One that never turns up ends the doubt after a while.
+			s.Unsure = map[string]string{name: m.timestamp()}
+			now = now.Add(unsureQuiet)
+			if err := m.dropCopy(t.Context(), p, s, name); err != nil || len(s.Unsure) != 0 {
+				t.Errorf("%v", err)
+			}
+		})
+	}
+	// A refusal leaves no doubt, and a named branch needs no list.
+	a := newNeonAPI(t)
+	a.answer = func(a *neonAPI, w http.ResponseWriter, r *http.Request) bool {
+		if r.Method == "POST" {
+			w.WriteHeader(422)
+		}
+		return r.Method == "POST"
+	}
+	if _, err := a.open(t).Create(t.Context(), name, BranchBase{}); err == nil || errors.Is(err, errUnsureCopy) {
+		t.Errorf("%v", err)
+	}
+	a = newNeonAPI(t)
+	a.answer = func(a *neonAPI, w http.ResponseWriter, r *http.Request) bool {
+		if strings.HasSuffix(r.URL.Path, "/branches") && r.Method == "GET" {
+			_, _ = w.Write([]byte(`{"branches":[]}`))
+			return true
+		}
+		return false
+	}
+	n := a.open(t)
+	n.seal = func(context.Context, string, string, string) (dbAccess, error) { return dbAccess{}, errors.New("no") }
+	if _, err := n.Create(t.Context(), name, BranchBase{}); err == nil || errors.Is(err, errUnsureCopy) || a.copies() != 0 {
+		t.Errorf("%v, %d left", err, a.copies())
+	}
+}
+
+// wire passes connections on to PostgreSQL and keeps what the client says.
+type wire struct {
+	mu   sync.Mutex
+	said bytes.Buffer
+}
+
+func (w *wire) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.said.Write(p)
+}
+
+func (w *wire) listen(t *testing.T, to string) string {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = l.Close() })
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer c.Close()
+				up, err := net.Dial("tcp", to)
+				if err != nil {
+					return
+				}
+				defer up.Close()
+				go func() { _, _ = io.Copy(c, up); _ = c.Close() }()
+				_, _ = io.Copy(up, io.TeeReader(c, w))
+			}()
+		}
+	}()
+	return l.Addr().String()
+}
+
+func TestRolesTakeNoPassword(t *testing.T) {
+	if err := (&dbConn{}).createRole(t.Context(), "x", "a password"); err == nil {
+		t.Error("a password went into a statement")
+	}
 }
 
 func TestNeonBranchLife(t *testing.T) {
@@ -170,8 +347,12 @@ func TestNeonBranchLife(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if b.Base.Point != "0/1A2B3C" || !strings.Contains(b.Access.Database, "sslmode=verify-full") || strings.Contains(b.Access.Database, "CANARY") {
+	if b.Base.Point != "0/1A2B3C" || strings.Contains(b.Access.Database, "CANARY") || !strings.Contains(b.Access.Database, name+":own@") {
 		t.Errorf("%+v", b)
+	}
+	// The login is in no group. The API's default is one with many rights.
+	if groups, ok := a.roles[0]["membership_roles"].([]any); !ok || len(groups) != 0 || a.roles[0]["name"] != name {
+		t.Errorf("asked for the role %v", a.roles[0])
 	}
 	if info, err := n.Inspect(ctx, name); err != nil || info == nil || info.ID != neonMade {
 		t.Errorf("%+v %v", info, err)
@@ -258,6 +439,11 @@ func TestNeonFailures(t *testing.T) {
 		"other operation":  {at("GET /operations/op-1", say(200, `{"operation":{"id":"op-9","status":"finished"}}`)), "another operation"},
 		"never ready":      {at("GET /operations/op-1", say(200, `{"operation":{"id":"op-1","status":"running"}}`)), "not ready in time"},
 		"always locked":    {at("GET /operations/op-1", say(423, `{}`)), "status 423"},
+		"no point":         {at("POST /branches", after(say(201, strings.Replace(madeAnswer, `"parent_lsn":"0/1A2B3C",`, "", 1)))), "no log position"},
+		"a strange point":  {at("POST /branches", after(say(201, strings.Replace(madeAnswer, "0/1A2B3C", "CANARY", 1)))), "no log position"},
+		"no login":         {at("POST /branches/"+neonMade+"/roles", say(422, `{"message":"CANARY"}`)), "status 422"},
+		"no password":      {at("POST /branches/"+neonMade+"/roles", say(201, `{"role":{"name":"seigo_shadow_0011"}}`)), "made no login"},
+		"another login":    {at("POST /branches/"+neonMade+"/roles", say(201, `{"role":{"name":"x","password":"CANARY"}}`)), "made no login"},
 		"no address":       {at("GET /connection_uri", say(500, `CANARY`)), "status 500"},
 		"production":       {uri("postgres://shop_owner:CANARY@ep-main.neon.test/shop"), "another database"},
 		"another database": {uri("postgres://shop_owner:CANARY@ep-copy.neon.test/other"), "another database"},
@@ -279,7 +465,7 @@ func TestNeonFailures(t *testing.T) {
 			n := a.open(t)
 			n.ready = 300 * time.Millisecond
 			sealed := false
-			n.seal = func(context.Context, string, string) (dbAccess, error) { sealed = true; return dbAccess{}, nil }
+			n.seal = func(context.Context, string, string, string) (dbAccess, error) { sealed = true; return dbAccess{}, nil }
 			_, err := n.Create(t.Context(), "seigo_shadow_0011", BranchBase{})
 			if err == nil || !strings.Contains(err.Error(), c.want) || strings.Contains(err.Error(), "CANARY") || strings.Contains(err.Error(), a.URL) {
 				t.Errorf("%v, want %q", err, c.want)
@@ -292,7 +478,9 @@ func TestNeonFailures(t *testing.T) {
 	t.Run("the login fails", func(t *testing.T) {
 		a := newNeonAPI(t)
 		n := a.open(t)
-		n.seal = func(context.Context, string, string) (dbAccess, error) { return dbAccess{}, errors.New("no login") }
+		n.seal = func(context.Context, string, string, string) (dbAccess, error) {
+			return dbAccess{}, errors.New("no login")
+		}
 		if _, err := n.Create(t.Context(), "seigo_shadow_0011", BranchBase{}); err == nil || a.copies() != 0 {
 			t.Errorf("%v, %d left", err, a.copies())
 		}
@@ -301,7 +489,10 @@ func TestNeonFailures(t *testing.T) {
 		a := newNeonAPI(t)
 		n := a.open(t)
 		ctx, cancel := context.WithCancel(t.Context())
-		n.seal = func(context.Context, string, string) (dbAccess, error) { cancel(); return dbAccess{}, ctx.Err() }
+		n.seal = func(context.Context, string, string, string) (dbAccess, error) {
+			cancel()
+			return dbAccess{}, ctx.Err()
+		}
 		if _, err := n.Create(ctx, "seigo_shadow_0011", BranchBase{}); !errors.Is(err, context.Canceled) || a.copies() != 0 {
 			t.Errorf("%v, %d left", err, a.copies())
 		}
@@ -448,10 +639,19 @@ func TestShadowNeonLoginPostgres(t *testing.T) {
 	root := openCluster(t)
 	ctx := t.Context()
 	root.drops("DROP DATABASE IF EXISTS neon_shop WITH (FORCE)", "DROP DATABASE IF EXISTS neon_other WITH (FORCE)",
-		"DROP ROLE IF EXISTS seigo_shadow_neon", "DROP ROLE IF EXISTS neon_app", "DROP ROLE IF EXISTS neon_owner")
+		"DROP ROLE IF EXISTS seigo_shadow_neon", "DROP ROLE IF EXISTS seigo_shadow_neon_owner", "DROP ROLE IF EXISTS neon_app", "DROP ROLE IF EXISTS neon_owner")
 	root.run("CREATE ROLE neon_owner LOGIN CREATEDB CREATEROLE BYPASSRLS PASSWORD 'CANARYparent'", "CREATE DATABASE neon_shop OWNER neon_owner", "CREATE DATABASE neon_other OWNER neon_owner",
 		"REVOKE CONNECT ON DATABASE neon_other FROM PUBLIC")
-	uri := root.address("neon_owner", "CANARYparent", "neon_shop")
+	// As with Neon, the API and not the owner makes the login.
+	const login = "CREATE ROLE seigo_shadow_neon LOGIN PASSWORD 'CANARYcopy'"
+	root.run(login)
+	w := &wire{}
+	u, err := url.Parse(root.address("neon_owner", "CANARYparent", "neon_shop"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	u.Host = w.listen(t, u.Host)
+	uri := u.String()
 	owner := root.connect(uri)
 	owner.run("CREATE ROLE neon_app", "GRANT neon_app TO neon_owner", "CREATE TABLE invoices (id serial PRIMARY KEY, cents int)", "INSERT INTO invoices (cents) VALUES (5)",
 		"CREATE FUNCTION f() RETURNS int LANGUAGE sql SECURITY DEFINER AS 'SELECT 1'", "ALTER FUNCTION f() OWNER TO neon_owner")
@@ -462,17 +662,22 @@ func TestShadowNeonLoginPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	n.pause = time.Millisecond
-	access, err := n.sealBranch(ctx, uri, "seigo_shadow_neon")
+	access, err := n.sealBranch(ctx, uri, "seigo_shadow_neon", "CANARYcopy")
 	if err != nil {
 		t.Fatal(err)
 	}
-	u, err := url.Parse(access.Database)
-	if err != nil || u.User.Username() != "seigo_shadow_neon" || strings.Contains(access.Database, "CANARY") {
+	w.mu.Lock()
+	if said := w.said.String(); !strings.Contains(said, "CREATE ROLE") || strings.Contains(said, "CANARY") || strings.Contains(strings.ToUpper(said), "PASSWORD '") {
+		t.Error("a password is in the statements, or nothing was recorded")
+	}
+	w.mu.Unlock()
+	u, err = url.Parse(access.Database)
+	if err != nil || u.User.Username() != "seigo_shadow_neon" || strings.Contains(access.Database, "CANARYparent") {
 		t.Fatalf("the agent gets the login %s", u.User.Username())
 	}
 	agent := root.connect(access.Database)
 	agent.run("ALTER TABLE invoices ADD COLUMN x int", "UPDATE invoices SET cents = 6", "CREATE TABLE more (id int)", "DROP FUNCTION f()")
-	if got := agent.text("SELECT concat_ws(' ', rolsuper, rolcreaterole, rolcreatedb, rolbypassrls, rolconnlimit, pg_has_role(current_user, 'neon_owner', 'MEMBER')) FROM pg_roles WHERE rolname=current_user"); got != "f f f f 16 f" {
+	if got := agent.text("SELECT concat_ws(' ', rolsuper, rolcreaterole, rolcreatedb, rolbypassrls, (SELECT datconnlimit FROM pg_database WHERE datname=current_database()), pg_has_role(current_user, 'neon_owner', 'MEMBER'), current_setting('statement_timeout')) FROM pg_roles WHERE rolname=current_user"); got != "f f f f 16 f 2min" {
 		t.Errorf("the login of the copy is %s", got)
 	}
 	u.Path = "/neon_other"
@@ -490,17 +695,27 @@ func TestShadowNeonLoginPostgres(t *testing.T) {
 	// A database that stays open to everybody refuses the branch.
 	agent.close()
 	owner.close()
-	root.run("DROP DATABASE neon_shop WITH (FORCE)", "DROP ROLE seigo_shadow_neon", "CREATE DATABASE neon_shop OWNER neon_owner", "DROP DATABASE neon_other WITH (FORCE)", "CREATE DATABASE neon_other")
-	if _, err := n.sealBranch(ctx, uri, "seigo_shadow_neon"); err == nil || !strings.Contains(err.Error(), "neon_other") {
+	const again = "DROP ROLE IF EXISTS seigo_shadow_neon_owner"
+	root.run("DROP DATABASE neon_shop WITH (FORCE)", again, "CREATE DATABASE neon_shop OWNER neon_owner", "DROP DATABASE neon_other WITH (FORCE)", "CREATE DATABASE neon_other")
+	if _, err := n.sealBranch(ctx, uri, "seigo_shadow_neon", "CANARYcopy"); err == nil || !strings.Contains(err.Error(), "neon_other") {
 		t.Errorf("%v", err)
 	}
 	// Nor one that would take part in replication.
-	root.run("DROP DATABASE neon_other WITH (FORCE)", "DROP DATABASE neon_shop WITH (FORCE)", "DROP ROLE seigo_shadow_neon", "CREATE DATABASE neon_shop OWNER neon_owner")
+	root.run("DROP DATABASE neon_other WITH (FORCE)", "DROP DATABASE neon_shop WITH (FORCE)", again, "CREATE DATABASE neon_shop OWNER neon_owner")
 	inside := root.connect(root.address("", "", "neon_shop"))
 	inside.run("CREATE SUBSCRIPTION branch_test CONNECTION 'host=127.0.0.1 port=1' PUBLICATION p WITH (connect = false)")
-	_, err = n.sealBranch(ctx, uri, "seigo_shadow_neon")
+	_, err = n.sealBranch(ctx, uri, "seigo_shadow_neon", "CANARYcopy")
 	inside.run("ALTER SUBSCRIPTION branch_test SET (slot_name = NONE)", "DROP SUBSCRIPTION branch_test")
 	if err == nil || !strings.Contains(err.Error(), "subscription") {
 		t.Errorf("%v", err)
+	}
+	// Nor a login that got more than it should.
+	for give, take := range map[string]string{"ALTER ROLE seigo_shadow_neon CREATEDB": "ALTER ROLE seigo_shadow_neon NOCREATEDB", "ALTER ROLE seigo_shadow_neon BYPASSRLS": "ALTER ROLE seigo_shadow_neon NOBYPASSRLS",
+		"GRANT pg_read_all_data TO seigo_shadow_neon": "REVOKE pg_read_all_data FROM seigo_shadow_neon"} {
+		root.run(again, give)
+		if _, err := n.sealBranch(ctx, uri, "seigo_shadow_neon", "CANARYcopy"); err == nil || !strings.Contains(err.Error(), "more rights") {
+			t.Errorf("%s: %v", give, err)
+		}
+		root.run(take)
 	}
 }

@@ -305,6 +305,9 @@ func TestShadowTemplateStoryPostgres(t *testing.T) {
 	p := newPGWorld(t, "tplshop")
 	t.Setenv("BRANCH_TEST_ADMIN", os.Getenv("SEIGO_SHADOW_PG_DSN"))
 	branch := &config.ShadowBranch{Provider: "pg_template", DSNEnv: "BRANCH_TEST_ADMIN", Template: "tplshop_golden"}
+	if v := p.text(p.root, "SHOW server_version_num"); v < "180000" {
+		branch.FileCopyMethod = "copy"
+	}
 	p.use(branch)
 	t.Cleanup(func() {
 		db := p.connect(os.Getenv("SEIGO_SHADOW_PG_DSN"))
@@ -345,10 +348,27 @@ func TestShadowTemplateStoryPostgres(t *testing.T) {
 	refused("another schema than production") // the promotion changed it
 	refresh()
 
+	// A template with another schema comes between the agent's copy and the
+	// verification.
+	r := p.want(p.do("agent", "POST", "/v1/shadow/sessions", `{"app":"billing"}`), 201, shadow.StateOpen)
+	p.commit(r.Acc.Repository, map[string]string{"note.txt": "code only\n"})
+	p.run(p.prod, "ALTER TABLE invoices ADD COLUMN passing int")
+	refresh()
+	p.run(p.prod, "ALTER TABLE invoices DROP COLUMN passing")
+	if v := p.act("operator", r.Sess.ID, "verify"); v.code < 400 || !strings.Contains(string(v.raw), "another schema than production") {
+		t.Errorf("another template passed: %d %s", v.code, v.raw)
+	}
+	if l := p.leftovers(); strings.Contains(l, "seigo_verify") {
+		t.Errorf("left behind: %s", l)
+	}
+	refresh()
+	p.want(p.act("operator", r.Sess.ID, "verify"), 200, shadow.StateVerified)
+	p.want(p.act("agent", r.Sess.ID, "discard"), 200, shadow.StateDiscarded)
+
 	// The copies are where the session says, whatever the file says later.
 	id, _ := p.create("billing")
 	p.use(nil)
-	r := p.act("agent", id, "discard")
+	r = p.act("agent", id, "discard")
 	if r.Sess == nil || r.Sess.CleanedUp || p.leftovers() == "" {
 		t.Errorf("copies of another provider count as removed: %s", r.raw)
 	}
@@ -369,6 +389,7 @@ type branchAPI struct {
 	bin    string
 	mu     sync.Mutex
 	made   map[string]map[string]any
+	hide   bool // new branches come with an unreadable answer and are not listed
 	number int
 }
 
@@ -459,11 +480,31 @@ func (a *branchAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			reply(500, map[string]string{})
 			return
 		}
+		if a.hide {
+			_, _ = w.Write([]byte("{"))
+			return
+		}
 		reply(201, map[string]any{"branch": in.Branch, "endpoints": []map[string]string{{"id": "ep-" + id, "host": "::1", "branch_id": id}}})
+	case r.Method == "POST" && strings.HasSuffix(path, "/roles"):
+		var in struct {
+			Role struct {
+				Name   string    `json:"name"`
+				Groups *[]string `json:"membership_roles"`
+			} `json:"role"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&in)
+		if in.Role.Groups == nil || len(*in.Role.Groups) > 0 {
+			a.t.Error("the login would be a neon_superuser")
+		}
+		db := a.p.connect("postgres://postgres:branch@[::1]:" + a.port(strings.TrimSuffix(id, "/roles")) + "/postgres?sslmode=disable")
+		a.p.run(db, "CREATE ROLE "+in.Role.Name+" LOGIN PASSWORD 'own'")
+		reply(201, map[string]any{"role": map[string]string{"name": in.Role.Name, "password": "own"}})
 	case r.Method == "GET" && path == "/branches":
 		list := []any{}
 		for _, b := range a.made {
-			list = append(list, b)
+			if !a.hide {
+				list = append(list, b)
+			}
 		}
 		reply(200, map[string]any{"branches": list})
 	case r.Method == "GET" && path == "/connection_uri":
@@ -503,6 +544,51 @@ func TestNeonStory(t *testing.T) {
 	}
 	if l := p.leftovers(); l != "" {
 		t.Errorf("copies on production's server: %s", l)
+	}
+
+	// The same doubt in a verification: it is not repeated beside a copy that
+	// may still turn up.
+	id, clone := p.create("billing")
+	p.commit(clone, map[string]string{"note.txt": "code only\n"})
+	api.hide = true
+	if r := p.act("operator", id, "verify"); r.code < 400 {
+		t.Errorf("%d %s", r.code, r.raw)
+	}
+	if r := p.act("operator", id, "verify"); r.code != 409 || r.Err != "wrong_state" || len(api.made) != 3 {
+		t.Errorf("%d %s, branches %v", r.code, r.raw, api.made)
+	}
+	api.hide = false
+	p.want(p.act("operator", id, "verify"), 200, shadow.StateVerified)
+	if r := p.want(p.act("agent", id, "discard"), 200, shadow.StateDiscarded); !r.Sess.CleanedUp || len(api.made) != 1 {
+		t.Errorf("%s, branches %v", r.raw, api.made)
+	}
+
+	// Nobody knows whether the copy was made, so the session is not clean.
+	api.hide = true
+	if r := p.do("agent", "POST", "/v1/shadow/sessions", `{"app":"billing"}`); r.code < 400 {
+		t.Fatalf("%d %s", r.code, r.raw)
+	}
+	var list struct {
+		Sessions []*shadow.Session `json:"sessions"`
+	}
+	if err := json.Unmarshal(p.do("agent", "GET", "/v1/shadow/sessions", "").raw, &list); err != nil {
+		t.Fatal(err)
+	}
+	var s *shadow.Session
+	for _, x := range list.Sessions { // newest first
+		if s == nil && x.State == shadow.StateDiscarded {
+			s = x
+		}
+	}
+	if s == nil || s.CleanedUp || len(s.Unsure) != 1 || len(api.made) != 2 {
+		t.Fatalf("%+v, branches %v", s, api.made)
+	}
+	if r := p.act("agent", s.ID, "discard"); r.Sess == nil || r.Sess.CleanedUp {
+		t.Errorf("not listed counts as removed: %s", r.raw)
+	}
+	api.hide = false
+	if r := p.act("agent", s.ID, "discard"); r.Sess == nil || !r.Sess.CleanedUp || len(r.Sess.Unsure) != 0 || len(api.made) != 1 {
+		t.Errorf("%s, branches %v", r.raw, api.made)
 	}
 	if strings.Contains(p.seen.String(), "CANARY") {
 		t.Error("the key or a password reached a caller")

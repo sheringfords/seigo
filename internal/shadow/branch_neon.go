@@ -3,9 +3,7 @@ package shadow
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
 	"crypto/tls"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,6 +14,7 @@ import (
 	"os"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -30,7 +29,7 @@ import (
 //
 // A branch has the roles of its parent, with the same passwords. So the login
 // that comes with it opens production too. It never leaves this file: Seigo
-// uses it once, to make a login that exists on the new branch only.
+// uses it once, to give the copy to a login that exists on the new branch only.
 type neonBranches struct {
 	api     string
 	key     string
@@ -43,9 +42,9 @@ type neonBranches struct {
 
 	client *http.Client
 	pause  time.Duration // between two questions
-	// seal turns the inherited login into one of the branch's own. Tests without
-	// a PostgreSQL server replace it.
-	seal func(ctx context.Context, uri, name string) (dbAccess, error)
+	// seal gives the branch to its own login, which has the password. uri has
+	// the inherited one. Tests without a PostgreSQL server replace it.
+	seal func(ctx context.Context, uri, name, password string) (dbAccess, error)
 }
 
 const (
@@ -59,7 +58,6 @@ var (
 	neonBranchID = regexp.MustCompile(`^br-[a-z0-9-]{1,60}$`)
 	neonSafeID   = regexp.MustCompile(`^[A-Za-z0-9-]{1,64}$`)
 	neonCode     = regexp.MustCompile(`^[A-Z][A-Z0-9_]{0,63}$`)
-	neonLSN      = regexp.MustCompile(`^[0-9A-F]{1,8}/[0-9A-F]{1,8}$`)
 )
 
 func openNeon(c *config.ShadowDatabase) (neonBranches, error) {
@@ -135,13 +133,24 @@ func (e *neonError) Error() string {
 	return s
 }
 
+// parseLSN reads a log position such as 0/1A2B3C.
+func parseLSN(s string) (uint64, error) {
+	hi, lo, ok := strings.Cut(s, "/")
+	a, err1 := strconv.ParseUint(hi, 16, 32)
+	b, err2 := strconv.ParseUint(lo, 16, 32)
+	if !ok || err1 != nil || err2 != nil || a == 0 && b == 0 {
+		return 0, errors.New("shadow: the branch API gave no log position of the parent, so the next copy could be another one")
+	}
+	return a<<32 | b, nil
+}
+
 // errNeonLost: the request may or may not have had an effect.
 var errNeonLost = errors.New("shadow: the branch API cannot be reached, or broke off")
 
-// maybeNeon: the request may have been carried out all the same.
-func maybeNeon(err error) bool {
+// refusedNeon: the API said that it did not do it.
+func refusedNeon(err error) bool {
 	var e *neonError
-	return errors.Is(err, errNeonLost) || errors.As(err, &e) && e.status >= 500
+	return errors.As(err, &e) && e.status < 500
 }
 
 func isNeonStatus(err error, status int) bool {
@@ -270,18 +279,32 @@ func (n neonBranches) Create(ctx context.Context, name string, base BranchBase) 
 		Endpoints  []neonEndpoint  `json:"endpoints"`
 		Operations []neonOperation `json:"operations"`
 	}
+	id, unsure := "", true
 	defer func() {
 		if err != nil {
-			err = errors.Join(err, n.undo(ctx, name, maybeNeon(err)))
+			err = errors.Join(err, n.undo(ctx, name, id, unsure))
 		}
 	}()
 	if err := n.call(ctx, http.MethodPost, "/branches", nil, map[string]any{"branch": want, "endpoints": []any{map[string]any{"type": "read_write"}}}, &made); err != nil {
+		unsure = !refusedNeon(err)
 		return nil, err
 	}
 	b := made.Branch
-	if !neonBranchID.MatchString(b.ID) || b.ID == n.parent || b.ParentID != n.parent || b.Name != name ||
+	if neonBranchID.MatchString(b.ID) && b.ID != n.parent && b.ParentID == n.parent && b.Name == name {
+		id = b.ID
+	}
+	if id == "" ||
 		len(made.Endpoints) != 1 || made.Endpoints[0].BranchID != b.ID || !neonSafeID.MatchString(made.Endpoints[0].ID) {
 		return nil, errors.New("shadow: the branch API made another branch than was asked for")
+	}
+	at, err := parseLSN(b.ParentLSN)
+	if err != nil {
+		return nil, err
+	}
+	if base.Point != "" {
+		if want, err := parseLSN(base.Point); err != nil || at != want {
+			return nil, errors.New("shadow: the branch API made a branch of another point than the session's first copy")
+		}
 	}
 	endpoint := made.Endpoints[0]
 	for _, op := range made.Operations {
@@ -300,15 +323,43 @@ func (n neonBranches) Create(ctx context.Context, name string, base BranchBase) 
 	if err != nil {
 		return nil, err
 	}
-	access, err := n.seal(ctx, uri, name)
+	password, err := n.login(ctx, b.ID, name)
 	if err != nil {
 		return nil, err
 	}
-	base.Source = n.parent
-	if neonLSN.MatchString(b.ParentLSN) {
-		base.Point = b.ParentLSN
+	access, err := n.seal(ctx, uri, name, password)
+	if err != nil {
+		return nil, err
 	}
+	base.Source, base.Point = n.parent, b.ParentLSN
 	return &DBBranch{Name: name, Access: access, Base: base}, nil
+}
+
+// login makes the login of a copy with the API, which invents the password. In
+// SQL, Neon takes no verifier, and a password there would reach the server's
+// log. Without membership_roles the API would put it into neon_superuser, which
+// makes databases and roles and ignores row security.
+func (n neonBranches) login(ctx context.Context, id, name string) (string, error) {
+	var made struct {
+		Role struct {
+			Name     string `json:"name"`
+			Password string `json:"password"`
+		} `json:"role"`
+		Operations []neonOperation `json:"operations"`
+	}
+	if err := n.call(ctx, http.MethodPost, "/branches/"+url.PathEscape(id)+"/roles", nil,
+		map[string]any{"role": map[string]any{"name": name, "membership_roles": []string{}}}, &made); err != nil {
+		return "", err
+	}
+	if made.Role.Name != name || made.Role.Password == "" {
+		return "", errors.New("shadow: the branch API made no login for the copy")
+	}
+	for _, op := range made.Operations {
+		if err := n.finished(ctx, op); err != nil {
+			return "", err
+		}
+	}
+	return made.Role.Password, nil
 }
 
 // finished waits for one operation of the API.
@@ -359,8 +410,10 @@ func (n neonBranches) checkURI(uri, host string) (string, error) {
 		return uri, nil
 	}
 	q := u.Query()
+	// For the agent too. libpq needs version 16 for the system's roots, and an
+	// older one does not connect.
 	q.Set("sslmode", "verify-full")
-	q.Del("sslrootcert") // the system's roots
+	q.Set("sslrootcert", "system")
 	u.RawQuery = q.Encode()
 	return u.String(), nil
 }
@@ -375,9 +428,11 @@ func directHost(host string) string {
 // them. They exist only on the branch's own compute here.
 var neonPlatform = []string{"postgres", "template1"}
 
-// sealBranch makes the login of a copy on the branch at uri, gives it the
-// database and closes the other databases of the branch to it.
-func (n neonBranches) sealBranch(ctx context.Context, uri, name string) (dbAccess, error) {
+// sealBranch gives the database on the branch at uri to the login of the copy,
+// and closes the other databases of the branch to it. The API made the login, so
+// the inherited role may not change it. That is why a second role, which nobody
+// can log in to, owns the copy, and the login is a member of it.
+func (n neonBranches) sealBranch(ctx context.Context, uri, name, password string) (dbAccess, error) {
 	var c *dbConn
 	var err error
 	for { // the compute starts with the first connection
@@ -389,20 +444,28 @@ func (n neonBranches) sealBranch(ctx context.Context, uri, name string) (dbAcces
 		}
 	}
 	defer c.close()
-	// Neon takes no verifier, only the password itself. It goes over TLS to the
-	// new branch, not to production, and is good for that branch alone.
-	password, err := strongPassword()
-	if err != nil {
+	const powers = `SELECT 'power' FROM pg_roles WHERE rolname=$1 AND (rolsuper OR rolcreaterole OR rolcreatedb OR rolbypassrls OR rolreplication)
+		UNION ALL SELECT 'member of '||roleid::regrole FROM pg_auth_members WHERE member=(SELECT oid FROM pg_roles WHERE rolname=$1)
+		UNION ALL SELECT 'missing' WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname=$1 AND rolcanlogin AND rolinherit)`
+	if has, err := c.strings(ctx, powers, name); err != nil {
+		return dbAccess{}, err
+	} else if len(has) > 0 {
+		return dbAccess{}, errors.New("shadow: the branch API made a login with more rights than a copy may have")
+	}
+	owner := name + "_owner"
+	for _, q := range []string{"CREATE ROLE " + ident(owner) + " NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS", "GRANT " + ident(owner) + " TO CURRENT_USER"} {
+		if err := c.exec(ctx, q); err != nil {
+			return dbAccess{}, fmt.Errorf("shadow: create role: %w", err)
+		}
+	}
+	if err := c.takeOver(ctx, owner, true); err != nil {
 		return dbAccess{}, err
 	}
-	if err := c.createRole(ctx, name, password); err != nil {
-		return dbAccess{}, err
-	}
-	if err := c.takeOver(ctx, name, true); err != nil {
-		return dbAccess{}, err
-	}
-	if err := c.exec(ctx, "ALTER DATABASE "+ident(n.database)+" OWNER TO "+ident(name)); err != nil {
-		return dbAccess{}, fmt.Errorf("shadow: give the copy to its login: %w", err)
+	db := "DATABASE " + ident(n.database)
+	for _, q := range []string{"ALTER " + db + " OWNER TO " + ident(owner), "ALTER " + db + " CONNECTION LIMIT " + strconv.Itoa(cloneConnections), "GRANT " + ident(owner) + " TO " + ident(name)} {
+		if err := c.exec(ctx, q); err != nil {
+			return dbAccess{}, fmt.Errorf("shadow: give the copy to its login: %w", err)
+		}
 	}
 	open, err := c.strings(ctx, "SELECT datname::text FROM pg_database WHERE datallowconn")
 	if err != nil {
@@ -420,30 +483,20 @@ func (n neonBranches) sealBranch(ctx context.Context, uri, name string) (dbAcces
 			return dbAccess{}, fmt.Errorf("shadow: the login of the copy could also open the database %s of the branch", db)
 		}
 	}
-	if err := c.limitClone(ctx, name); err != nil {
+	if err := c.limit(ctx, db); err != nil {
 		return dbAccess{}, err
 	}
+	return n.access(uri, name, password)
+}
+
+// access is uri with the login of the copy. How the connection is protected
+// stays as checkURI says.
+func (n neonBranches) access(uri, name, password string) (dbAccess, error) {
 	_, u, cfg, err := parseDSN("the branch's address", uri)
 	if err != nil {
 		return dbAccess{}, err
 	}
-	d := pgDB{url: u, cfg: cfg}
-	if q := u.Query(); q.Get("sslmode") == "verify-full" {
-		// Older clients do not know the system's roots. Theirs is a copy's password.
-		q.Set("sslmode", "require")
-		u.RawQuery = q.Encode()
-	}
-	return dbAccess{Driver: "postgres", Database: d.address(name, password, n.database)}, nil
-}
-
-// strongPassword has every kind of character that Neon may ask for, and none
-// that means something in a URL or in SQL.
-func strongPassword() (string, error) {
-	var secret [24]byte
-	if _, err := rand.Read(secret[:]); err != nil {
-		return "", err
-	}
-	return "Sg7-" + base64.RawURLEncoding.EncodeToString(secret[:]) + "_x4", nil
+	return dbAccess{Driver: "postgres", Database: pgDB{url: u, cfg: cfg}.address(name, password, n.database)}, nil
 }
 
 // find returns the branch that Seigo made under this name.
@@ -498,11 +551,20 @@ func (n neonBranches) Drop(ctx context.Context, name string) error {
 	if b == nil || err != nil {
 		return err
 	}
-	if err := n.call(ctx, http.MethodDelete, "/branches/"+url.PathEscape(b.ID), nil, nil, nil); err != nil && !isNeonStatus(err, http.StatusNotFound) {
+	if err := n.remove(ctx, b.ID); !isNeonStatus(err, http.StatusNotFound) {
+		return err
+	}
+	return nil
+}
+
+// remove deletes a branch and waits until it is gone. A branch that the API
+// does not know is an error.
+func (n neonBranches) remove(ctx context.Context, id string) error {
+	if err := n.call(ctx, http.MethodDelete, "/branches/"+url.PathEscape(id), nil, nil, nil); err != nil {
 		return fmt.Errorf("shadow: remove the database branch: %w", err)
 	}
 	for { // the API only starts the removal
-		if _, err := n.branch(ctx, b.ID); isNeonStatus(err, http.StatusNotFound) {
+		if _, err := n.branch(ctx, id); isNeonStatus(err, http.StatusNotFound) {
 			return nil
 		} else if err != nil {
 			return err
@@ -513,18 +575,34 @@ func (n neonBranches) Drop(ctx context.Context, name string) error {
 	}
 }
 
-// undo drops what a failed creation left, also when ctx is over. If the answer
-// was lost, the branch may turn up a little later.
-func (n neonBranches) undo(ctx context.Context, name string, lost bool) error {
+// undo removes what a failed creation left, also when ctx is over. id is the
+// branch if the API named it. If unsure, there may be one that is not listed yet,
+// and only a removal ends the doubt.
+func (n neonBranches) undo(ctx context.Context, name, id string, unsure bool) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
 	defer cancel()
-	for range 3 {
-		if b, err := n.find(ctx, name); err != nil || b != nil || !lost {
-			break
+	if !unsure {
+		return n.Drop(ctx, name)
+	}
+	if id != "" {
+		if err := n.remove(ctx, id); err != nil {
+			return errors.Join(errUnsureCopy, err)
 		}
-		if n.sleep(ctx, 2*n.pause) != nil {
+		return nil
+	}
+	for i := range 3 {
+		b, err := n.find(ctx, name)
+		if err == nil && b != nil {
+			if err = n.remove(ctx, b.ID); err == nil {
+				return nil
+			}
+		}
+		if err != nil {
+			return errors.Join(errUnsureCopy, err)
+		}
+		if i < 2 && n.sleep(ctx, 2*n.pause) != nil {
 			break
 		}
 	}
-	return n.Drop(ctx, name)
+	return errUnsureCopy
 }

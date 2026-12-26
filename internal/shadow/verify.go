@@ -85,7 +85,7 @@ func (m *Manager) verify(ctx context.Context, c Caller, id string, replayOnly bo
 	// The claim must be released even if the caller has gone away.
 	passed := report != nil && report.Passed
 	out, err := m.update(context.WithoutCancel(ctx), id, nonce, func(cur *Session) error {
-		cur.Owners, cur.Copies = s.Owners, s.Copies // the first copy may have fixed them
+		cur.Owners, cur.Copies, cur.Unsure = s.Owners, s.Copies, s.Unsure // the first copy may have fixed them
 		if replayOnly && passed {
 			// The witness stays only if this was the candidate it is about.
 			if old := cur.replayReport(); cur.Op.From == StateVerified && old != nil && old.Candidate == report.Replay.Candidate {
@@ -214,7 +214,7 @@ func (m *Manager) runVerification(ctx context.Context, app config.ShadowApp, s *
 		if err != nil {
 			return nil, nil, nil, err
 		}
-		if err := p.Drop(ctx, m.dbName(app, s.ID, "verify")); err != nil { // left by a crash
+		if err := m.dropCopy(ctx, p, s, m.dbName(app, s.ID, "verify")); err != nil { // left by a crash
 			return nil, nil, nil, err
 		}
 		b, err := m.copyDatabase(ctx, app, s, "verify")

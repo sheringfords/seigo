@@ -8,6 +8,7 @@ import (
 	"path"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/reconcile"
@@ -29,7 +30,8 @@ type DBBranchProvider interface {
 	// session start from.
 	Prepare(ctx context.Context) (BranchBase, error)
 	// Create makes a branch and a login that opens this branch and nothing
-	// else. When it fails, it removes what it made.
+	// else. When it fails, it removes what it made. If it cannot tell whether
+	// something is left, the error is errUnsureCopy.
 	Create(ctx context.Context, name string, base BranchBase) (*DBBranch, error)
 	// Inspect looks a branch up, and returns nil when there is none.
 	Inspect(ctx context.Context, name string) (*BranchInfo, error)
@@ -145,8 +147,7 @@ func (m *Manager) copyDatabase(ctx context.Context, app config.ShadowApp, s *Ses
 	if err != nil {
 		return nil, err
 	}
-	first := !s.base().Ready
-	if first {
+	if !s.base().Ready {
 		db, err := openDatabase(app.Database)
 		if err != nil {
 			return nil, err
@@ -161,14 +162,22 @@ func (m *Manager) copyDatabase(ctx context.Context, app config.ShadowApp, s *Ses
 		base.Provider, base.Place = s.Copies.Provider, s.Copies.Place
 		*s.Copies = base
 	}
-	b, err := p.Create(ctx, m.dbName(app, s.ID, use), s.base())
+	name := m.dbName(app, s.ID, use)
+	b, err := p.Create(ctx, name, s.base())
 	if err != nil {
+		if errors.Is(err, errUnsureCopy) {
+			if s.Unsure == nil {
+				s.Unsure = map[string]string{}
+			}
+			s.Unsure[name] = m.timestamp()
+		}
 		return nil, err
 	}
 	if s.Copies != nil {
 		*s.Copies = b.Base
 	}
-	if first && p.Kind() != config.BranchDump {
+	// Each time: the source or production may have changed since the last copy.
+	if p.Kind() != config.BranchDump {
 		if err := sameSchema(ctx, app.Database, b.Access); err != nil {
 			return nil, errors.Join(err, dropBranch(context.WithoutCancel(ctx), p, b.Name))
 		}
@@ -178,6 +187,34 @@ func (m *Manager) copyDatabase(ctx context.Context, app config.ShadowApp, s *Ses
 	}
 	b.Base.Ready = true
 	return b, nil
+}
+
+var errUnsureCopy = errors.New("shadow: it is not known whether a database copy was made; it is looked for again when the session is discarded")
+
+// unsureQuiet is how long after a doubtful creation a copy may still turn up.
+const unsureQuiet = 15 * time.Minute
+
+// dropCopy is dropBranch for a session. If the creation of the copy was
+// doubtful, that it is not there proves nothing until unsureQuiet is over.
+func (m *Manager) dropCopy(ctx context.Context, p DBBranchProvider, s *Session, name string) error {
+	at, unsure := s.Unsure[name]
+	found := false
+	if unsure {
+		b, err := p.Inspect(ctx, name)
+		if err != nil {
+			return err
+		}
+		found = b != nil
+	}
+	if err := dropBranch(ctx, p, name); err != nil || !unsure {
+		return err
+	}
+	since, err := time.Parse(time.RFC3339Nano, at)
+	if !found && (err != nil || m.Now().Sub(since) < unsureQuiet) {
+		return fmt.Errorf("%w: %w; try again %s after the attempt at %s", ErrState, errUnsureCopy, unsureQuiet, at)
+	}
+	delete(s.Unsure, name)
+	return nil
 }
 
 // dropBranch removes a branch and makes sure that it is gone.
@@ -194,8 +231,8 @@ func dropBranch(ctx context.Context, p DBBranchProvider, name string) error {
 	return err
 }
 
-// sameSchema refuses a source that is older than production. A promotion would
-// refuse the result anyway, after the agent's work is done.
+// sameSchema refuses a copy whose schema differs from production. Promotion would refuse
+// it too, but only after the agent has done its work.
 func sameSchema(ctx context.Context, c *config.ShadowDatabase, copied dbAccess) error {
 	db, err := openDatabase(c)
 	if err != nil {
@@ -222,7 +259,7 @@ func sameSchema(ctx context.Context, c *config.ShadowDatabase, copied dbAccess) 
 		return err
 	}
 	if got != want {
-		return errors.New("shadow: the source of the database copies has another schema than production; refresh the template (seigo shadow refresh-template), or choose a newer parent branch")
+		return errors.New("shadow: the source of the database copies has another schema than production; refresh the template (seigo shadow refresh-template), or start a new session if the copies are branches")
 	}
 	return nil
 }
