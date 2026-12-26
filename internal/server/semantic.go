@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"sort"
 
@@ -38,6 +39,16 @@ func (s *Server) toolSchemaHash(ctx context.Context, targetName string, target c
 		"dedupe":      target.DedupeRetention,
 	}
 	if isMCP {
+		digest, err := admission.CheckManifest(ctx, s.store, targetName, tool, "")
+		if err != nil {
+			if errors.Is(err, admission.ErrManifestDrift) {
+				return "", &admission.DriftError{Fields: []string{"tool_manifest_digest"}}
+			}
+			return "", err
+		}
+		if digest != "" {
+			contract["tool_manifest_digest"] = digest
+		}
 		contract["transport"] = "mcp"
 		contract["tool"] = tool
 		contract["tool_dedupe"] = target.ToolDedupeRetention[tool]

@@ -24,7 +24,8 @@ type Access struct {
 	EpochValidator func(ctx context.Context, principal, sessionID, branchID string, epoch uint64) error
 	// Tenant is the caller's server-bound tenant ("" for the default
 	// tenant). Writes are stamped with it; retrieval is confined to it.
-	Tenant string
+	Tenant        string
+	ReadSessionID string
 	// Current returns the authoritative current epoch and branch of a
 	// session for /v1/memory/retrieve. Nil disables retrieval.
 	Current func(sessionID string) (epoch uint64, branchID string, err error)
@@ -154,6 +155,8 @@ func (m *Store) Handler(authFn AuthFunc) http.Handler {
 			}
 			e.Principal = access.Principal
 			e.Tenant = access.Tenant
+			e.Origin = AuthenticatedOrigin(access.Tenant, access.Principal)
+			e.Origins = nil
 			if !access.scope(w, &e.SessionID, &e.TxID) {
 				return
 			}
@@ -208,7 +211,7 @@ func (m *Store) Handler(authFn AuthFunc) http.Handler {
 				memoryError(w, ErrInvalidEntry)
 				return
 			}
-			out, err := m.Query(r.Context(), QueryOptions{Tenant: access.Tenant, Principal: access.Principal, AllowedTaint: allowed, MaxResults: maxResults, ExcludeQuarantined: true})
+			out, err := m.Query(r.Context(), QueryOptions{Tenant: access.Tenant, Principal: access.Principal, AllowedTaint: allowed, MaxResults: maxResults, ExcludeQuarantined: true, Eligible: access.EpochEligible, SessionID: access.ReadSessionID})
 			if err != nil {
 				memoryError(w, err)
 				return

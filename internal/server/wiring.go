@@ -317,12 +317,24 @@ func (s *Server) memoryAccess(r *http.Request) (memory.Access, bool) {
 		tenant = "" // legacy entries carry no tenant
 	}
 	access := memory.Access{Principal: p.Principal, CanWriteTrusted: p.Role == RoleOperator, CanRollback: p.Role == RoleOperator,
-		AllowedTaint: labels.Join(ifc.MustLabelSet(ifc.LabelTrustedUser)), WriteTaint: labels.Join(childTaint), EpochValidator: epochValidator, Tenant: tenant,
+		ReadSessionID: session, AllowedTaint: labels.Join(ifc.MustLabelSet(ifc.LabelTrustedUser)), WriteTaint: labels.Join(childTaint), EpochValidator: epochValidator, Tenant: tenant,
 		ScopeID:           func(id string) (string, error) { return s.scopeCallerID(p, id) },
 		UnscopeID:         func(id string) string { return s.unscopeForCaller(p, id) },
 		TenantOfID:        memoryTenantOf,
 		AuthorizeRollback: func(target string) bool { return s.canActOnPrincipal(p, target) }}
+	if access.ReadSessionID == "" {
+		scoped, err := s.scopeCallerID(p, r.Header.Get("X-Seigo-Session-Id"))
+		if err != nil {
+			return memory.Access{}, false
+		}
+		access.ReadSessionID = scoped
+	}
 	if session != "" {
+		if scoped, err := s.scopeCallerID(p, session); err == nil {
+			access.ReadSessionID = scoped
+		} else {
+			return memory.Access{}, false
+		}
 		// v0.8 C1: cross-session memory taint. A taint_session read records
 		// the entries' labels on this session and principal in kv_state
 		// (durable), so the taint survives restarts and reaches later sessions.
@@ -435,6 +447,7 @@ func (s *Server) callbackOperator(name string) bool {
 	}
 	return false
 }
+
 var errCallbackRejected = errors.New("callback rejected")
 
 func (s *Server) handleWebhookCallback(w http.ResponseWriter, r *http.Request) {

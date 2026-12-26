@@ -38,6 +38,16 @@ type mutant struct {
 }
 
 var mutants = []mutant{
+	{name: "rollback stops at the source session", invariant: "I12 (transitive quarantine)", file: "internal/store/v13.go", old: "return db.exec(propagateMemorySQL)", new: "_ = db; return nil", pkg: "./internal/memory", run: "^TestCrossSessionLineageRollback$"},
+
+	{name: "pinned sensitive argument loses envelope requirement", invariant: "I11 (argument integrity)", file: "internal/server/protocol_ifc.go", old: "envHdr != \"\" || pinnedSensitive || (target.IFC != nil && target.IFC.RequireEnvelope)", new: "envHdr != \"\" || (pinnedSensitive && false) || (target.IFC != nil && target.IFC.RequireEnvelope)", pkg: "./internal/server", run: "^TestPinnedSensitiveArgumentsRequireIntegrity$"},
+
+	{name: "manifest rug pull replaces the pin", invariant: "I11 (approved manifest)", file: "internal/admission/manifest.go", old: "drift = st.Approved != nil && len(st.Changes) > 0", new: "drift = false; if st.Approved!=nil {st.Approved=st.Observed}", pkg: "./internal/admission", run: "^TestPinnedManifestRugPull$"},
+	{name: "caller forges memory origin", invariant: "I12 (server origin)", file: "internal/memory/http.go", old: "e.Origin = AuthenticatedOrigin(access.Tenant, access.Principal)", new: "e.Origin = e.Principal + e.Origin", pkg: "./internal/memory", run: "^TestHTTPOriginCapFlooding$"},
+	{name: "query skips transitive lineage", invariant: "I12 (lineage eligibility)", file: "internal/memory/memory.go", old: "(opts.ExcludeQuarantined && !live(e.ID))", new: "(opts.ExcludeQuarantined && !live(e.ID) && false)", pkg: "./internal/memory", run: "^TestCrossSessionLineageRollback$"},
+	{name: "source revocation permits future writes", invariant: "I12 (durable revocation)", file: "internal/store/v13.go", old: "if n > 0 {\n\t\t\t\treturn ErrMemoryRolledBack", new: "if n > 0 && false {\n\t\t\t\treturn ErrMemoryRolledBack", pkg: "./internal/memory", run: "^TestOriginRevocationAndInfluencedRuns$"},
+	{name: "memory influence read is not recorded", invariant: "I12 (read audit)", file: "internal/memory/lineage.go", old: "return audit.RecordMemoryRead(ctx, tenant, principal, session, ids, now)", new: "_ = audit; return nil", pkg: "./internal/memory", run: "^TestOriginRevocationAndInfluencedRuns$"},
+
 	{
 		name: "remove dispatch fence (owner+generation CAS on completion)", invariant: "I3",
 		file: "internal/store/store.go",

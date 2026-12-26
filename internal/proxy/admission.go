@@ -31,6 +31,13 @@ func (p *Proxy) runExists(ctx context.Context, key string) (bool, error) {
 // currentSnapshot digests what decides a call of the tool now: the operator's
 // policy for it, and the downstream server and tool definition behind it.
 func (p *Proxy) currentSnapshot(ctx context.Context, tool, actionName string) (admission.Snapshot, error) {
+	digest, err := admission.CheckManifest(ctx, p.store, admission.StdioTarget(p.scope), tool, "")
+	if err != nil {
+		if errors.Is(err, admission.ErrManifestDrift) {
+			return admission.Snapshot{}, &admission.DriftError{Fields: []string{"tool_manifest_digest"}}
+		}
+		return admission.Snapshot{}, err
+	}
 	pol := map[string]any{"read_only_tool": p.explicitRO[tool], "mutating_tool": p.explicitMut[tool]}
 	if p.cfg != nil {
 		if t, ok := p.cfg.Targets[p.scope]; ok {
@@ -49,7 +56,7 @@ func (p *Proxy) currentSnapshot(ctx context.Context, tool, actionName string) (a
 	}
 	_, _, retention, _ := p.effectRules(tool, actionName)
 	return admission.Snapshot{V: 1, Transport: "stdio", PolicyRev: admission.Digest("pr1:", pol), ToolSchemaHash: admission.Digest("ts1:", map[string]any{
-		"transport": "stdio", "scope": p.scope, "tool": tool, "command": p.downstream, "dedupe": retention.String(), "downstream_definition": observed,
+		"transport": "stdio", "scope": p.scope, "tool": tool, "command": p.downstream, "dedupe": retention.String(), "downstream_definition": observed, "tool_manifest_digest": digest,
 	})}, nil
 }
 

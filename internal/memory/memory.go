@@ -74,6 +74,9 @@ type Options struct {
 }
 
 type QueryOptions struct {
+	SessionID    string
+	PerOriginCap int
+	Eligible     func(Entry) bool
 	Principal    string
 	AllowedTaint ifc.LabelSet
 	MaxResults   int
@@ -99,10 +102,11 @@ type txFence struct {
 }
 
 type state struct {
-	Entries     []Entry      `json:"entries"`
-	Sequence    uint64       `json:"sequence"`
-	EpochFences []epochFence `json:"epoch_fences"`
-	TxFences    []txFence    `json:"tx_fences"`
+	Entries     []Entry                 `json:"entries"`
+	Sequence    uint64                  `json:"sequence"`
+	EpochFences []epochFence            `json:"epoch_fences"`
+	TxFences    []txFence               `json:"tx_fences"`
+	Reads       []store.MemoryInfluence `json:"reads,omitempty"`
 }
 
 type Store struct {
@@ -453,6 +457,11 @@ func (m *Store) Write(ctx context.Context, e Entry) (Entry, error) {
 		if !grounded(e) && blocked(s, e) {
 			return ErrRolledBack
 		}
+		for _, parent := range e.DerivedFrom {
+			if !lineageLive(s.Entries, nil)(parent) {
+				return ErrRolledBack
+			}
+		}
 		for _, old := range s.Entries {
 			if old.Principal == e.Principal && (old.ID == e.ID || (grounded(e) && old.EventHash == e.EventHash)) {
 				return ErrEntryExists
@@ -502,6 +511,7 @@ func (m *Store) Write(ctx context.Context, e Entry) (Entry, error) {
 		s.Sequence++
 		e.Sequence = s.Sequence
 		s.Entries = append(s.Entries, e)
+		quarantineDescendants(s)
 		return nil
 	})
 	if err != nil {
@@ -516,33 +526,15 @@ func (m *Store) Query(ctx context.Context, opts QueryOptions) ([]Entry, error) {
 	if opts.Principal == "" || opts.MaxResults < 1 || opts.MaxResults > 256 {
 		return nil, ErrInvalidEntry
 	}
-	var all []Entry
-	if m.rel != nil {
-		if err := m.ensureLegacyMigrated(ctx); err != nil {
-			return nil, err
-		}
-		rows, err := m.rel.QueryMemoryEntries(ctx, opts.Principal, !opts.ExcludeQuarantined)
-		if err != nil {
-			return nil, err
-		}
-		all = make([]Entry, 0, len(rows))
-		for _, r := range rows {
-			e, err := rowToEntry(r)
-			if err != nil {
-				return nil, err
-			}
-			all = append(all, e)
-		}
-	} else {
-		s, err := m.snapshot(ctx)
-		if err != nil {
-			return nil, err
-		}
-		all = s.Entries
+	all, err := m.allEntries(ctx, opts.Principal)
+	if err != nil {
+		return nil, err
 	}
+	live := lineageLive(all, func(e Entry) bool { return e.Tenant == opts.Tenant && (opts.Eligible == nil || opts.Eligible(e)) })
+
 	parts := map[string][]Entry{}
 	for _, e := range all {
-		if e.Tenant != opts.Tenant || e.Principal != opts.Principal || (e.Quarantined && opts.ExcludeQuarantined) || !e.TaintLabels.FlowsTo(opts.AllowedTaint) {
+		if e.Tenant != opts.Tenant || e.Principal != opts.Principal || (opts.ExcludeQuarantined && !live(e.ID)) || !readable(e, opts.Principal) || !e.TaintLabels.FlowsTo(opts.AllowedTaint) {
 			continue
 		}
 		parts[partition(e)] = append(parts[partition(e)], e)
@@ -554,6 +546,11 @@ func (m *Store) Query(ctx context.Context, opts QueryOptions) ([]Entry, error) {
 	}
 	sort.Strings(keys) // receipt, trusted, untrusted; stable within trust tiers.
 	out := []Entry{}
+	used := map[string]int{}
+	cap := opts.PerOriginCap
+	if cap <= 0 {
+		cap = opts.MaxResults
+	}
 	for _, untrusted := range []bool{false, true} {
 		for round := 0; len(out) < opts.MaxResults; round++ {
 			added := false
@@ -561,7 +558,22 @@ func (m *Store) Query(ctx context.Context, opts QueryOptions) ([]Entry, error) {
 				if strings.HasPrefix(k, "untrusted:") != untrusted || round >= len(parts[k]) {
 					continue
 				}
-				out = append(out, parts[k][round])
+				candidate := parts[k][round]
+				capped := false
+				for _, o := range sourceOrigins(candidate) {
+					if used[o] >= cap {
+						capped = true
+						break
+					}
+				}
+				added = true
+				if capped {
+					continue
+				}
+				for _, o := range sourceOrigins(candidate) {
+					used[o]++
+				}
+				out = append(out, candidate)
 				added = true
 				if len(out) == opts.MaxResults {
 					break
@@ -570,6 +582,11 @@ func (m *Store) Query(ctx context.Context, opts QueryOptions) ([]Entry, error) {
 			if !added {
 				break
 			}
+		}
+	}
+	if opts.ExcludeQuarantined {
+		if err := m.recordRead(ctx, opts.Tenant, opts.Principal, opts.SessionID, out); err != nil {
+			return nil, err
 		}
 	}
 	return out, nil
@@ -602,6 +619,7 @@ func (m *Store) rollbackEpoch(ctx context.Context, tenant, principal, sessionID,
 				s.Entries[i].Quarantined = true
 			}
 		}
+		quarantineDescendants(s)
 		return nil
 	})
 }
@@ -639,6 +657,7 @@ func (m *Store) rollbackTx(ctx context.Context, tenant, principal, txID string) 
 				s.Entries[i].Quarantined = true
 			}
 		}
+		quarantineDescendants(s)
 		return nil
 	})
 }
