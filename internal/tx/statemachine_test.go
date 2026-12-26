@@ -17,6 +17,10 @@ var tlaPair = regexp.MustCompile(`<<"([A-Z_]+)",\s*"([A-Z_]+)">>`)
 
 // TestCompTransitionsMatchTLASpec checks the step compensation sub-lifecycle
 // against CompTransitions in spec/SeigoKernel.tla (step COMMITTED ~ TLA "NONE").
+// The model has no COMPENSATION_FAILED: it is the uncertain state with the
+// knowledge that the attempt was not applied, so it maps there, and learning
+// that is a step in which the model does not move. Only the steps that are not
+// about compensation are outside of the model.
 func TestCompTransitionsMatchTLASpec(t *testing.T) {
 	data, err := os.ReadFile(filepath.Join("..", "..", "spec", "SeigoKernel.tla"))
 	if err != nil {
@@ -44,15 +48,27 @@ func TestCompTransitionsMatchTLASpec(t *testing.T) {
 			t.Errorf("TLA+ CompTransitions %s->%s not legal in Go: %v", m[1], m[2], err)
 		}
 	}
-	inModel := map[string]bool{}
+	abstract := map[string]string{StepCompensationFailed: StepCompensationUncertain}
 	for _, s := range toStep {
-		inModel[s] = true
+		abstract[s] = s
 	}
+	outside := map[[2]string]bool{{"", StepPending}: true, {StepPending, StepCommitted}: true, {StepPending, StepFailed}: true}
+	reached := map[[2]string]bool{}
 	for from, tos := range StepTransitions {
 		for _, to := range tos {
-			if inModel[from] && inModel[to] && !spec[[2]string{from, to}] {
+			if outside[[2]string{from, to}] {
+				continue
+			}
+			edge := [2]string{abstract[from], abstract[to]}
+			if edge[0] == "" || edge[1] == "" || edge[0] != edge[1] && !spec[edge] {
 				t.Errorf("Go step transition %s->%s is not in TLA+ CompTransitions", from, to)
 			}
+			reached[edge] = true
+		}
+	}
+	for edge := range spec {
+		if !reached[edge] {
+			t.Errorf("TLA+ CompTransitions %v has no Go step transition", edge)
 		}
 	}
 }

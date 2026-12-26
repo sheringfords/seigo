@@ -7,7 +7,7 @@ COPY go.mod go.sum ./
 RUN go mod download
 
 COPY . .
-ARG VERSION=0.8.0-dev
+ARG VERSION=1.2.0-dev
 RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o /out/seigo ./cmd/seigo \
  && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/seigo-inspect ./cmd/seigo-inspect
 

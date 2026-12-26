@@ -7,6 +7,7 @@ package tx
 import (
 	"context"
 	"errors"
+	"fmt"
 	"reflect"
 	"testing"
 	"time"
@@ -52,7 +53,7 @@ func TestStaleRepairCompletionRefused(t *testing.T) {
 			ctx := context.Background()
 			slow := func(context.Context, Step) error {
 				rep, err := c.RepairStep(ctx, "tx", "a", "bad", RepairOptions{Owner: "o", IdempotentCompensate: true,
-					Compensate: func(context.Context, Step) error { return errors.New("newer attempt: definite failure") }})
+					Compensate: func(context.Context, Step) error { return fmt.Errorf("%w: newer attempt", ErrCompensationRejected) }})
 				if err != nil || len(rep.Failed) != 1 {
 					t.Fatalf("takeover: %v %+v", err, rep)
 				}
@@ -84,7 +85,7 @@ func TestStaleSagaCompensationCompletionRefused(t *testing.T) {
 					t.Fatal(err)
 				}
 				rep, err := c.FailStepAndCompensate(ctx, "tx", "b", "x", func(context.Context, Step) error {
-					return errors.New("newer attempt: definite failure")
+					return fmt.Errorf("%w: newer attempt", ErrCompensationRejected)
 				}, WithIdempotentCompensate())
 				if err != nil || rep.FinalState != StateAborted {
 					t.Fatalf("takeover: %v %+v", err, rep)

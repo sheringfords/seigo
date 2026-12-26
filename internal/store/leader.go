@@ -19,6 +19,8 @@ var ErrLeadershipLost = errors.New("sweeper leadership lost")
 
 const leaderNamespace = "mesh_leaders"
 
+func incarnationFloor(now time.Time) int64 { return max(2, now.UnixMilli()) }
+
 // Leadership is a fencing token. Downstream writes must reject older Epochs;
 // cancellation alone cannot stop an in-flight external effect after a partition.
 type Leadership struct {

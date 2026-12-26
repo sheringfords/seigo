@@ -126,6 +126,17 @@ attempt has been reconciled as absent. `EngineCompensator` refuses to rotate
 attempt keys while any prior attempt is `UNCERTAIN`, `DISPATCHED`,
 `AWAITING_APPROVAL` or `PENDING`.
 
+An operator or a probe that calls a run absent, and a new attempt key for an
+inverse, both wait until the request can no longer arrive: the longer of the
+configured and the dispatched timeout, plus 5 seconds, after the last thing known
+about the run (`engine.Quiescent`, `ErrNotQuiescent`; over HTTP with
+`Retry-After`). Calling it `succeeded` does not wait. In the model this is the
+condition `inflight = 0`.
+
+An error of the inverse counts as "not applied" only if the executor says so
+(`ErrCompensationRejected`). Every other error leaves the step
+`COMPENSATION_UNCERTAIN`.
+
 ### 4.5 Assumption A1: bounded delay
 
 A dispatch lease never expires while a request it authorised is still in flight.
@@ -181,6 +192,10 @@ defines that boundary.
    - `retry_count ≤ MaxAbsentRetries`.
 
    Completion paths call it before they write.
+
+   A state and the signed event that reports it are written in one transaction
+   (`TransitionWithEvent`, `CompleteWithEvents`), so neither exists without the
+   other.
 4. **Saga table.** `internal/tx/statemachine.go` encodes the saga and step
    lifecycles. `Coordinator.mutateSaga` validates every saga-state and
    step-state change and refuses illegal mutations. One example of an illegal

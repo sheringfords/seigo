@@ -86,6 +86,10 @@ type Config struct {
 	// total, for good, without an operator's grant (default 64, 0 = nothing).
 	// seigo serve --appa-default-budget-bits overrides it.
 	APPABudgetBits *int64 `yaml:"appa_budget_bits,omitempty"`
+	// IFCLabels registers taint labels, such as domain:hr, besides the built-in
+	// ones and those that a target's ifc block names. Callers may use only
+	// registered labels.
+	IFCLabels []string `yaml:"ifc_labels,omitempty"`
 }
 
 // RiskFailDeny is the stricter risk_classifier_fail_mode.
@@ -412,6 +416,14 @@ func (a Action) TimeoutDuration() (time.Duration, error) {
 		return 0, fmt.Errorf("timeout must be positive, got %q", a.Timeout)
 	}
 	return d, nil
+}
+
+// TimeoutDuration is the time limit of one call to the target.
+func (t TargetConfig) TimeoutDuration() time.Duration {
+	if d, err := time.ParseDuration(strings.TrimSpace(t.Timeout)); err == nil && d > 0 {
+		return min(d, MaxTargetTimeout)
+	}
+	return 30 * time.Second
 }
 
 // VerifyTimeoutDuration parses the action's verify_cmd timeout, defaulting to 30s.

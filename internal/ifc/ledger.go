@@ -10,9 +10,9 @@ package ifc
 // operator adds to it.
 //
 // The bound counts outcomes. It does not cover the time at which a scope is
-// closed, nor the label names that the harness reports for a child: the
-// harness is trusted to label observations by their source, not to copy text
-// from them.
+// closed. Label names are not a way around it: what a child may be labelled
+// with is fixed at fork (ChildScope.Ceiling), and nothing shows the parent what
+// the child was labelled with in fact.
 
 import (
 	"context"

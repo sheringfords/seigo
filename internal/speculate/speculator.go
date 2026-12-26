@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"sync"
 
+	"github.com/sheringfords/seigo/internal/canonjson"
 	"github.com/sheringfords/seigo/internal/protocol"
 )
 
@@ -85,10 +86,14 @@ func (s *Speculator) Stats() (executed, rejected int) {
 }
 
 func (s *Speculator) key(call SpeculativeCall, reg ToolRegistration) (CacheKey, error) {
+	args, err := canonicalArgs(call.Arguments)
+	if err != nil {
+		return CacheKey{}, fmt.Errorf("arguments of %q: %w", call.Tool, err)
+	}
 	desc, err := json.Marshal(struct {
 		Tool string          `json:"tool"`
 		Args json.RawMessage `json:"args"`
-	}{call.Tool, canonicalArgs(call.Arguments)})
+	}{call.Tool, args})
 	if err != nil {
 		return CacheKey{}, err
 	}
@@ -100,16 +105,18 @@ func (s *Speculator) key(call SpeculativeCall, reg ToolRegistration) (CacheKey, 
 	}, nil
 }
 
-func canonicalArgs(raw json.RawMessage) json.RawMessage {
-	var v any
-	if json.Unmarshal(raw, &v) != nil {
-		return raw
+// canonicalArgs sorts the members and keeps every number as it is written: two
+// integers that are the same float64 are still different arguments. What two
+// parsers could read differently has no key.
+func canonicalArgs(raw json.RawMessage) (json.RawMessage, error) {
+	if len(raw) == 0 {
+		return nil, nil
 	}
-	b, err := json.Marshal(v) // sorted keys
+	v, err := canonjson.ParseStrict(raw)
 	if err != nil {
-		return raw
+		return nil, err
 	}
-	return b
+	return json.Marshal(v)
 }
 
 func (s *Speculator) reject(err error) error {

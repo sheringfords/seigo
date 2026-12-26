@@ -47,16 +47,14 @@ func guardRefusal(reqID json.RawMessage, err error, runID string) rpcMessage {
 
 // hold parks a run until a person approves it.
 func (p *Proxy) hold(ctx context.Context, reqID json.RawMessage, run store.RunRecord, pol *config.PolicyConfig, res policy.Result) rpcMessage {
-	ok, err := p.store.TransitionRunState(ctx, run.ID, run.State, engine.StateAwaitingApproval, "", nowUTC())
+	now := p.nowUTC()
+	ok, err := p.store.TransitionWithEvent(ctx, p.identity, run.ID, run.State, engine.StateAwaitingApproval, "", now, proof.Event{
+		RunID: run.ID, ActionName: run.ActionName, IdempotencyKey: run.IdempotencyKey,
+		EventType: proof.EventApprovalRequested, TimestampUTC: now, Actor: "mcp-proxy",
+		Summary: fmt.Sprintf("Approval required (%s)", res.Reason),
+	})
 	if err == nil && !ok {
 		return toolErrorResponse(reqID, map[string]any{"error": "operation_conflict", "run_id": run.ID})
-	}
-	if err == nil {
-		_, err = p.store.AppendEvent(ctx, p.identity, proof.Event{
-			RunID: run.ID, ActionName: run.ActionName, IdempotencyKey: run.IdempotencyKey,
-			EventType: proof.EventApprovalRequested, TimestampUTC: nowUTC(), Actor: "mcp-proxy",
-			Summary: fmt.Sprintf("Approval required (%s)", res.Reason),
-		})
 	}
 	if err != nil {
 		return toolErrorResponse(reqID, map[string]any{"error": fmt.Sprintf("persist awaiting_approval: %v", err), "run_id": run.ID})
@@ -109,7 +107,7 @@ func (p *Proxy) resumeHeld(
 	// holds now.
 	if _, err := policy.EvaluateDeny(localPol, args); err != nil {
 		reason := "policy denied at approval time: " + err.Error()
-		if _, tErr := p.store.TransitionRunState(ctx, run.ID, engine.StateAwaitingApproval, engine.StateFailed, reason, nowUTC()); tErr != nil {
+		if tErr := p.refuseRun(ctx, run, engine.StateAwaitingApproval, reason); tErr != nil {
 			return toolErrorResponse(reqID, map[string]any{"error": tErr.Error(), "run_id": run.ID})
 		}
 		return p.denied(reqID, run.ID, reason, localPol, args)
@@ -122,7 +120,7 @@ func (p *Proxy) resumeHeld(
 	p.markActive(run.ID)
 	defer p.unmarkActive(run.ID)
 	// No circuit limit: the person decided about this one call.
-	gen, claimed, err := p.store.ClaimDispatchLease(ctx, run.ID, engine.StateAwaitingApproval, p.ownerID, leaseExp, nowUTC())
+	gen, claimed, err := p.store.ClaimDispatchLease(ctx, run.ID, engine.StateAwaitingApproval, p.ownerID, leaseExp, p.nowUTC())
 	if err != nil || !claimed {
 		p.guards.AbortFence(fenceTok)
 		if rErr := refund(); rErr != nil && err == nil {

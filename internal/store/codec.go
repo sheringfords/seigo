@@ -2,8 +2,12 @@ package store
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 )
+
+// ErrMalformedRun: a column of a stored run cannot be read.
+var ErrMalformedRun = errors.New("malformed run")
 
 // decodeRunInputs decodes a persisted input_json column strictly, propagating
 // corruption errors rather than silently discarding them.
@@ -13,7 +17,7 @@ func decodeRunInputs(inputJSON string) (map[string]string, error) {
 	}
 	var m map[string]string
 	if err := json.Unmarshal([]byte(inputJSON), &m); err != nil {
-		return nil, fmt.Errorf("corrupt input_json: %w", err)
+		return nil, fmt.Errorf("%w: corrupt input_json: %w", ErrMalformedRun, err)
 	}
 	if m == nil {
 		m = map[string]string{}

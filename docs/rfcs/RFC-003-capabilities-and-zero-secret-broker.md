@@ -209,6 +209,22 @@ principal. A lease exfiltrated to another host fails with
   durable revocation and budget for the whole ancestor chain inside one store
   transaction.
 
+### 4.6 Authority incarnation
+
+A lease is signed, so it outlives the database, while what was spent of it is only
+in the database. After a restore from a backup, a spent lease would work again. Each lease therefore carries the
+`authority_incarnation` that issued it, and `Charge` and `Attenuate` refuse any
+other than the one in force (`ErrLeaseSuperseded`). Approval tokens do the same.
+
+`seigo serve` begins a new incarnation at every start, and when it leads after
+another server did. A server that gives the leadership up after a failed sweep and takes
+it again keeps its incarnation. A database that goes back while the servers run, as in a
+failover that loses transactions, shows only in the checkpoint: restart the servers after
+one ([operations](../operations.md#restore)). An incarnation's number is above the one before and not below the
+current time in milliseconds. **So a restart ends all outstanding leases.** An
+offline verifier cannot check the incarnation, and a server without a checkpoint
+file relies on a clock that does not go back.
+
 ## 5. Interaction with other RFCs
 
 - RFC-001: the broker gates on the CAS claim, so a zombie (stale generation)

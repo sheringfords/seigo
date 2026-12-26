@@ -183,6 +183,17 @@ func runRelational50GoroutineSuite(t *testing.T, rel RelationalStore) {
 	if err != nil || inc < 2 {
 		t.Fatalf("expected authority_incarnation >= 2, got %d err=%v", inc, err)
 	}
+	// It never goes back or stands still, and is not below the clock.
+	for _, at := range []time.Time{time.Now().Add(time.Hour), time.Now(), time.Unix(0, 0)} {
+		next, err := rel.BumpLeaderAuthorityIncarnation(ctx, leaderName, at)
+		if err != nil || next <= inc || next < uint64(at.UnixMilli()) {
+			t.Fatalf("incarnation %d after %d at %v: %v", next, inc, at, err)
+		}
+		inc = next
+	}
+	if row, ok, err := rel.GetLeaderLease(ctx, leaderName); err != nil || !ok || row.AuthorityIncarnation != inc {
+		t.Fatalf("stored incarnation %+v %v %v, want %d", row, ok, err, inc)
+	}
 
 	// 6. Stage 2 migration v6 tables: workload_enrollments, enrollment_challenges, revoked_principals.
 	if s2, ok := rel.(Stage2Store); ok {

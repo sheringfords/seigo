@@ -339,22 +339,23 @@ func (w *Webhook) prune(ctx context.Context) error {
 // AcceptedCallbacks is a durable recovery source. Consumers must apply decisions
 // idempotently by nonce and verify application permissions before changing state.
 // Recovery records expire with the prepared event and must be drained before then.
-func (w *Webhook) AcceptedCallbacks(ctx context.Context) ([]Callback, error) {
+func (w *Webhook) AcceptedCallbacks(ctx context.Context) (callbacks []Callback, unreadable []string, err error) {
 	rows, err := w.backend.ListKV(ctx, w.namespace)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	callbacks := []Callback{}
-	for _, raw := range rows {
+	callbacks = []Callback{}
+	for key, raw := range rows {
 		var record callbackRecord
 		if json.Unmarshal(raw, &record) != nil {
-			return nil, ErrCallback
+			unreadable = append(unreadable, key)
+			continue
 		}
 		if record.Consumed && record.Callback != nil {
 			callbacks = append(callbacks, *record.Callback)
 		}
 	}
-	return callbacks, nil
+	return callbacks, unreadable, nil
 }
 
 // Callback objects are flat and must not contain duplicate JSON member names.

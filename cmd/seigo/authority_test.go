@@ -1,0 +1,100 @@
+package main
+
+import (
+	"bytes"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/sheringfords/seigo/internal/store"
+)
+
+// The real command refuses a database that is behind its checkpoint, and starts
+// once with the operator's word for it.
+func TestServeRefusesARestoredDatabase(t *testing.T) {
+	bin := filepath.Join(t.TempDir(), "seigo")
+	if out, err := exec.Command("go", "build", "-o", bin, ".").CombinedOutput(); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	dir := t.TempDir()
+	state, file := filepath.Join(dir, "state"), filepath.Join(dir, "authority.json")
+	if err := os.WriteFile(filepath.Join(dir, "seigo.yaml"), []byte("version: 1\ntargets: {crm: {base_url: \"http://127.0.0.1:1\"}}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// serve reports whether the server came up; it is stopped again.
+	serve := func(args ...string) (bool, string) {
+		t.Helper()
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		addr := l.Addr().String()
+		_ = l.Close()
+		var stderr bytes.Buffer
+		cmd := exec.Command(bin, append([]string{"serve", "--listen", addr, "--state", state}, args...)...)
+		cmd.Dir, cmd.Stderr = dir, &stderr
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan struct{})
+		go func() { _ = cmd.Wait(); close(done) }()
+		up := false
+		for end := time.Now().Add(60 * time.Second); !up && time.Now().Before(end); {
+			select {
+			case <-done:
+				return false, stderr.String()
+			case <-time.After(50 * time.Millisecond):
+			}
+			if resp, err := http.Get("http://" + addr + "/healthz"); err == nil {
+				_ = resp.Body.Close()
+				up = resp.StatusCode == http.StatusOK
+			}
+		}
+		_ = cmd.Process.Signal(syscall.SIGTERM)
+		<-done
+		return up, stderr.String()
+	}
+	if up, out := serve("--authority-checkpoint", filepath.Join(state, "authority.json")); up || !strings.Contains(out, "inside the state directory") {
+		t.Fatalf("a checkpoint next to the database: up=%v %s", up, out)
+	}
+	if up, out := serve("--authority-checkpoint", file); !up {
+		t.Fatal(out)
+	}
+	db := filepath.Join(state, store.DBFilename)
+	for _, side := range []string{"-wal", "-shm"} {
+		if _, err := os.Stat(db + side); err == nil {
+			t.Fatalf("%s%s is left after a clean stop; the copy below would not be a backup", db, side)
+		}
+	}
+	backup, err := os.ReadFile(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if up, out := serve("--authority-checkpoint", file); !up {
+		t.Fatal(out)
+	}
+	if err := os.WriteFile(db, backup, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	up, out := serve("--authority-checkpoint", file)
+	accept := regexp.MustCompile(`--accept-restored-database (\d+)`).FindStringSubmatch(out)
+	if up || accept == nil {
+		t.Fatalf("a restored database: up=%v %s", up, out)
+	}
+	if up, out := serve("--authority-checkpoint", file, "--accept-restored-database", accept[1]); !up {
+		t.Fatal(out)
+	}
+	if up, _ := serve("--authority-checkpoint", file, "--accept-restored-database", accept[1]); up {
+		t.Fatal("the operator's word for one restore was good for a second start")
+	}
+	if up, out := serve("--authority-checkpoint", file); !up {
+		t.Fatal(out)
+	}
+}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"time"
 
@@ -59,14 +60,63 @@ func (s *Server) clearMemoryRollback(ctx context.Context, key string) error {
 	}
 	return s.store.UpdateKV(ctx, "server_memory_rollbacks", key, func(_ []byte, _ bool) ([]byte, error) { return nil, nil })
 }
-func (s *Server) recoverMemoryRollbacks(ctx context.Context) error {
-	rows, err := s.store.ListKV(ctx, "server_memory_rollbacks")
+
+// errMalformedRow: a stored row cannot be read, so recovery cannot act on it.
+var errMalformedRow = errors.New("malformed row")
+
+func decodeRow(raw []byte, v any) error {
+	if err := json.Unmarshal(raw, v); err != nil {
+		return fmt.Errorf("%w: %w", errMalformedRow, err)
+	}
+	return nil
+}
+
+// sweepRow runs the recovery of one stored row. A row that cannot be read is
+// left as it is and written to the log once; it is not an error of the sweep,
+// because all other rows still need it. Other failures are returned, and the
+// caller goes on with the next row.
+func (s *Server) sweepRow(ctx context.Context, kind, key string, recoverRow func() error) error {
+	err := func() (err error) {
+		defer func() {
+			if p := recover(); p != nil {
+				err = fmt.Errorf("%w: %v", errMalformedRow, p)
+			}
+		}()
+		return recoverRow()
+	}()
+	var syntax *json.SyntaxError
+	var typed *json.UnmarshalTypeError
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, errMalformedRow), errors.Is(err, errUnknownCheckpointSession), errors.Is(err, store.ErrMalformedRun), errors.As(err, &syntax), errors.As(err, &typed):
+		if _, seen := s.skippedRows.LoadOrStore(kind+"\x00"+key, true); !seen {
+			fmt.Fprintf(s.warnings, "warning: recovery skips %s %q: %v\n", kind, key, err)
+		}
+		return nil
+	}
+	return fmt.Errorf("recover %s %q: %w", kind, key, err)
+}
+
+func (s *Server) sweepKV(ctx context.Context, namespace string, recoverRow func(key string, raw []byte) error) error {
+	rows, err := s.store.ListKV(ctx, namespace)
 	if err != nil {
 		return err
 	}
+	var errs []error
 	for key, raw := range rows {
+		if ctx.Err() != nil {
+			return errors.Join(append(errs, ctx.Err())...)
+		}
+		errs = append(errs, s.sweepRow(ctx, namespace, key, func() error { return recoverRow(key, raw) }))
+	}
+	return errors.Join(errs...)
+}
+
+func (s *Server) recoverMemoryRollbacks(ctx context.Context) error {
+	return s.sweepKV(ctx, "server_memory_rollbacks", func(key string, raw []byte) error {
 		var pending memoryRollback
-		if err = json.Unmarshal(raw, &pending); err != nil {
+		if err := decodeRow(raw, &pending); err != nil {
 			return err
 		}
 		st, err := s.checkpoint(ctx, pending.SessionID)
@@ -74,66 +124,58 @@ func (s *Server) recoverMemoryRollbacks(ctx context.Context) error {
 			return err
 		}
 		if !st.RolledBack[pending.BranchID] {
-			continue
+			return nil
 		}
 		// Verify that pending.FromEpoch was actually superseded by the rollback.
 		// If a crash occurred between prepareMemoryRollback and a failed
 		// RollbackAndFork, and a later rollback rewound to a higher target_epoch,
 		// pending.FromEpoch will NOT be in SupersededEpoch; clear the stale record
 		// rather than over-fencing valid epochs.
-		if pending.TargetEpoch > 0 && st.SupersededEpoch != nil && !st.SupersededEpoch[pending.FromEpoch] {
-			if err = s.store.UpdateKV(ctx, "server_memory_rollbacks", key, func(_ []byte, _ bool) ([]byte, error) { return nil, nil }); err != nil {
+		stale := pending.TargetEpoch > 0 && st.SupersededEpoch != nil && !st.SupersededEpoch[pending.FromEpoch]
+		if !stale {
+			if err := s.memory.RollbackEpoch(ctx, memoryTenantOf(pending.SessionID), pending.SessionID, pending.BranchID, pending.FromEpoch); err != nil {
 				return err
 			}
-			continue
 		}
-		if err = s.memory.RollbackEpoch(ctx, memoryTenantOf(pending.SessionID), pending.SessionID, pending.BranchID, pending.FromEpoch); err != nil {
-			return err
-		}
-		if err = s.store.UpdateKV(ctx, "server_memory_rollbacks", key, func(_ []byte, _ bool) ([]byte, error) { return nil, nil }); err != nil {
-			return err
-		}
-	}
-	return nil
+		return s.clearMemoryRollback(ctx, key)
+	})
 }
 
 func (s *Server) recoverSagaMemory(ctx context.Context) error {
-	// Read the durable saga source directly so backend failures are not swallowed
-	// by Coordinator.List's convenience API.
-	sagas, err := s.store.ListKV(ctx, "sagas")
-	if err != nil {
-		return err
-	}
 	applied, err := s.store.ListKV(ctx, "server_saga_memory_rollbacks")
 	if err != nil {
 		return err
 	}
-	for _, raw := range sagas {
+	// Read the durable saga source directly so backend failures are not swallowed
+	// by Coordinator.List's convenience API.
+	return s.sweepKV(ctx, "sagas", func(key string, raw []byte) error {
 		var saga tx.Saga
-		if err = json.Unmarshal(raw, &saga); err != nil {
+		if err := decodeRow(raw, &saga); err != nil {
 			return err
 		}
+		if saga.TxID != key {
+			return fmt.Errorf("%w: it names saga %q", errMalformedRow, saga.TxID)
+		}
 		if _, done := applied[saga.TxID]; done {
-			continue
+			return nil
 		}
 		switch saga.State {
 		case tx.StateCompensating, tx.StateCompensated, tx.StateCompensationUncertain, tx.StateAborted:
-			if err = s.memory.RollbackTx(ctx, memoryTenantOf(saga.TxID), saga.TxID); err != nil {
+			if err := s.memory.RollbackTx(ctx, memoryTenantOf(saga.TxID), saga.TxID); err != nil {
 				return err
 			}
-			if err = s.store.UpdateKV(ctx, "server_saga_memory_rollbacks", saga.TxID, func(_ []byte, _ bool) ([]byte, error) {
+			return s.store.UpdateKV(ctx, "server_saga_memory_rollbacks", saga.TxID, func(_ []byte, _ bool) ([]byte, error) {
 				return []byte(`{"applied":true}`), nil
-			}); err != nil {
-				return err
-			}
+			})
 		}
-	}
-	return nil
+		return nil
+	})
 }
 
 // Sweep performs recovery only, never retries an ambiguous external effect.
 // Each mutation uses state CAS or the dispatch owner's generation. Leadership
 // reduces duplicate scans; correctness survives overlapping sweeper epochs.
+// The parts do not depend on each other: one that fails does not stop the rest.
 func (s *Server) Sweep(ctx context.Context, leadership store.Leadership) error {
 	if leadership.Owner == "" || leadership.Epoch == 0 || !leadership.ExpiresAt.After(s.now()) {
 		return store.ErrLeadershipLost
@@ -143,82 +185,81 @@ func (s *Server) Sweep(ctx context.Context, leadership store.Leadership) error {
 	// recovery immediately (found by the T15 heal phase).
 	sweepCtx, cancel := context.WithTimeout(ctx, leadership.ExpiresAt.Sub(s.now()))
 	defer cancel()
-	if err := s.recoverMemoryRollbacks(sweepCtx); err != nil {
-		return err
+	if err := s.authority.Lead(sweepCtx, leadership.Epoch); err != nil {
+		// Recovery works on what the database has, so it goes on. If the database
+		// went back or the checkpoint cannot be written, Current fails, and with
+		// it every lease and approval token.
+		s.warnf("authority: %v", err)
 	}
-	if err := s.recoverSagaMemory(sweepCtx); err != nil {
-		return err
-	}
-	if err := s.recoverEpochAbandonments(sweepCtx); err != nil {
-		return err
-	}
-	if err := s.recoverOpenRuns(sweepCtx); err != nil {
-		return err
+	errs := []error{
+		s.recoverOpenRuns(sweepCtx), // first: it is what callers wait for
+		s.recoverMemoryRollbacks(sweepCtx),
+		s.recoverSagaMemory(sweepCtx),
+		s.recoverEpochAbandonments(sweepCtx),
 	}
 	if s.notifyWebhook != nil {
-		callbacks, err := s.notifyWebhook.AcceptedCallbacks(sweepCtx)
-		if err != nil {
-			return err
-		}
-		for _, callback := range callbacks {
-			if callback.Kind != notify.ApprovalPending || !s.callbackOperator(callback.Approver) {
-				continue
-			}
-			run, err := s.store.GetRunByID(sweepCtx, callback.EventID)
-			if errors.Is(err, store.ErrNotFound) {
-				continue
-			}
-			if err != nil {
-				return err
-			}
-			if run.State != store.StateAwaitingApproval {
-				continue
-			}
-			req, _ := http.NewRequestWithContext(sweepCtx, http.MethodPost, "http://localhost/v1/webhooks/callback", nil)
-			// Recovery goes through exactly the same authorization and transition path.
-			s.applyWebhookCallback(discardResponse{header: make(http.Header)}, req, callback)
-		}
-		if err := s.moveLegacyOutbox(sweepCtx); err != nil {
-			return err
-		}
+		errs = append(errs, s.recoverCallbacks(sweepCtx), s.moveLegacyOutbox(sweepCtx))
 		// Drain the durable relational webhook_outbox asynchronously with bounded
 		// concurrency, exponential backoff, max retries, and TTL pruning.
 		_, _ = notify.DrainOutbox(sweepCtx, s.store, s.notifyWebhook, notify.DefaultOutboxConcurrency, s.now())
 	}
-	return nil
+	return errors.Join(errs...)
+}
+
+func (s *Server) recoverCallbacks(ctx context.Context) error {
+	callbacks, unreadable, err := s.notifyWebhook.AcceptedCallbacks(ctx)
+	if err != nil {
+		return err
+	}
+	for _, key := range unreadable {
+		_ = s.sweepRow(ctx, "webhook callback", key, func() error { return errMalformedRow })
+	}
+	var errs []error
+	for _, callback := range callbacks {
+		if callback.Kind != notify.ApprovalPending || !s.callbackOperator(callback.Approver) {
+			continue
+		}
+		errs = append(errs, s.sweepRow(ctx, "webhook callback of run", callback.EventID, func() error {
+			run, err := s.store.GetRunByID(ctx, callback.EventID)
+			if errors.Is(err, store.ErrNotFound) {
+				return nil
+			}
+			if err != nil || run.State != store.StateAwaitingApproval {
+				return err
+			}
+			req, _ := http.NewRequestWithContext(ctx, http.MethodPost, "http://localhost/v1/webhooks/callback", nil)
+			// Recovery goes through exactly the same authorization and transition path.
+			s.applyWebhookCallback(discardResponse{header: make(http.Header)}, req, callback)
+			return nil
+		}))
+	}
+	return errors.Join(errs...)
 }
 
 // moveLegacyOutbox moves the notifications that versions before v0.8 kept in
 // the KV store into webhook_outbox, where a sweeper claims a row before it
 // sends it. The row keeps the key, so a second move of an entry adds nothing.
 func (s *Server) moveLegacyOutbox(ctx context.Context) error {
-	entries, err := s.store.ListKV(ctx, "server_notify_outbox")
-	if err != nil {
-		return err
-	}
 	_, relational := s.store.(store.RelationalStore)
-	for key, raw := range entries {
+	return s.sweepKV(ctx, "server_notify_outbox", func(key string, raw []byte) error {
 		var delivery notificationDelivery
-		if err = json.Unmarshal(raw, &delivery); err != nil {
+		if err := decodeRow(raw, &delivery); err != nil {
 			return err
 		}
 		if !relational {
 			// Delivery failures stay in the outbox; other recovery work still runs.
 			_ = s.deliverNotification(ctx, key, delivery)
-			continue
+			return nil
 		}
 		if delivery.Delivered || !delivery.Event.ExpiresAt.After(s.now()) {
-			continue
+			return nil
 		}
-		if err = notify.EnqueueOutbox(ctx, s.store, key, s.webhookURL, s.webhookFormat, s.webhookChatID, delivery.Event, s.now()); err != nil {
+		if err := notify.EnqueueOutbox(ctx, s.store, key, s.webhookURL, s.webhookFormat, s.webhookChatID, delivery.Event, s.now()); err != nil {
 			return err
 		}
 		delivery.Delivered = true // handed over
-		if err = s.store.UpdateKV(ctx, "server_notify_outbox", key, func([]byte, bool) ([]byte, error) { return json.Marshal(delivery) }); err != nil {
-			return err
-		}
-	}
-	return nil
+		return s.store.UpdateKV(ctx, "server_notify_outbox", key, func([]byte, bool) ([]byte, error) { return json.Marshal(delivery) })
+	})
 }
 
 // openRunPage is how many open runs a sweep reads at a time.
@@ -228,34 +269,51 @@ const openRunPage = 500
 // DISPATCHED. It reads those runs only, a page at a time by ID, so its cost
 // does not grow with the runs that are finished.
 func (s *Server) recoverOpenRuns(ctx context.Context) error {
+	var errs []error
 	for after := ""; ; {
 		runs, err := s.store.ListOpenRuns(ctx, after, openRunPage)
 		if err != nil {
-			return err
+			return errors.Join(append(errs, err)...)
 		}
 		for i := range runs {
 			if err = ctx.Err(); err != nil {
-				return err
+				return errors.Join(append(errs, err)...)
 			}
 			run := &runs[i]
 			after = run.ID
-			if run.State == store.StatePending {
-				if _, err = store.RecoverStalePending(ctx, s.store, run, s.pendingStaleAfter, s.now()); err != nil {
-					return err
-				}
-			} else if run.State == store.StateDispatched && run.DispatchOwner != "" && run.DispatchGeneration > 0 {
-				expiry, parseErr := time.Parse(time.RFC3339Nano, run.LeaseExpiresAt)
-				if parseErr == nil && !expiry.After(s.now()) {
-					if err = s.markProxyUncertain(ctx, run, "dispatch lease expired; reconciliation required"); err != nil && !errors.Is(err, store.ErrLeaseLost) {
-						return err
-					}
-				}
-			}
+			errs = append(errs, s.sweepRow(ctx, "run", run.ID, func() error { return s.recoverOpenRun(ctx, run) }))
 		}
 		if len(runs) < openRunPage {
-			return nil
+			return errors.Join(errs...)
 		}
 	}
+}
+
+func (s *Server) recoverOpenRun(ctx context.Context, run *store.RunRecord) error {
+	if run.Malformed != nil {
+		return run.Malformed
+	}
+	if run.State == store.StatePending {
+		if _, err := time.Parse(time.RFC3339Nano, run.UpdatedAt); err != nil {
+			return fmt.Errorf("%w: updated_at: %w", errMalformedRow, err)
+		}
+		_, err := store.RecoverStalePending(ctx, s.store, run, s.pendingStaleAfter, s.now())
+		return err
+	}
+	if run.State != store.StateDispatched || run.DispatchOwner == "" || run.DispatchGeneration <= 0 {
+		return nil
+	}
+	expiry, err := time.Parse(time.RFC3339Nano, run.LeaseExpiresAt)
+	if err != nil {
+		return fmt.Errorf("%w: lease_expires_at: %w", errMalformedRow, err)
+	}
+	if expiry.After(s.now()) {
+		return nil
+	}
+	if err := s.markProxyUncertain(ctx, run, "dispatch lease expired; reconciliation required"); !errors.Is(err, store.ErrLeaseLost) {
+		return err
+	}
+	return nil
 }
 
 type discardResponse struct{ header http.Header }

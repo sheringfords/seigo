@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 
@@ -110,16 +111,7 @@ func (s *Server) handleIFCRecordTaint(w http.ResponseWriter, r *http.Request) {
 	if pName == "" {
 		pName = "default-agent"
 	}
-	parsed := make([]ifc.Label, 0, len(body.Labels))
-	for _, raw := range body.Labels {
-		ls, err := ifc.ParseLabelSet(raw)
-		if err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
-			return
-		}
-		parsed = append(parsed, ls.Labels()...)
-	}
-	ls, err := ifc.NewLabelSet(parsed...)
+	ls, err := s.parseLabels(body.Labels...)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
@@ -140,42 +132,18 @@ func (s *Server) handleIFCRecordTaint(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) recordPassthroughIFCTaint(r *http.Request, target config.TargetConfig) error {
-	if s.ifcTracker == nil || target.IFC == nil || len(target.IFC.OutputLabels) == 0 {
-		return nil
+	ls, err := outputLabels(target)
+	if err != nil || ls.IsEmpty() || s.ifcTracker == nil {
+		return err
 	}
 	p, _ := s.authenticate(r)
-	pName := strings.TrimSpace(p.Principal)
-	if pName == "" {
-		pName = strings.TrimSpace(r.Header.Get("X-Seigo-Agent-Id"))
-	}
-	if pName == "" {
-		pName = "default-agent"
-	}
-	var labels []ifc.Label
-	for _, raw := range target.IFC.OutputLabels {
-		ls, err := ifc.ParseLabelSet(raw)
-		if err != nil {
-			return err
-		}
-		labels = append(labels, ls.Labels()...)
-	}
-	ls, err := ifc.NewLabelSet(labels...)
-	if err != nil {
+	p.Principal = ifcPrincipalName(p, r)
+	source := "passthrough:" + r.URL.Path
+	if sessID := ifcSessionFrom(r, p); sessID != "" {
+		_, err = s.ifcTracker.RecordObservation(r.Context(), ifc.SessionRef{Principal: p.Principal, SessionID: sessID}, source, ls)
 		return err
 	}
-	sessID := strings.TrimSpace(r.Header.Get("X-Seigo-IFC-Session"))
-	if sessID == "" {
-		sessID = strings.TrimSpace(r.Header.Get("X-Seigo-Session-Id"))
-	}
-	if sessID == "" {
-		_, err = s.ifcTracker.TaintPrincipal(r.Context(), pName, "passthrough:"+r.URL.Path, ls)
-		return err
-	}
-	_, err = s.ifcTracker.RecordObservation(r.Context(), ifc.SessionRef{
-		Principal: pName,
-		SessionID: sessID,
-	}, "passthrough:"+r.URL.Path, ls)
-	return err
+	return s.recordOutput(r.Context(), p, "", source, ls)
 }
 
 func (s *Server) enforceIFCSinkGuard(
@@ -215,18 +183,16 @@ func (s *Server) ifcSinkGuard(
 	if pName == "" {
 		pName = "default-agent"
 	}
-	sessID := strings.TrimSpace(r.Header.Get("X-Seigo-IFC-Session"))
-	if sessID == "" {
-		sessID = strings.TrimSpace(r.Header.Get("X-Seigo-Session-Id"))
-	}
+	sessID := ifcSessionFrom(r, principal)
 
 	envHdr := strings.TrimSpace(r.Header.Get(HeaderIFCEnvelope))
 	scopeHdr := strings.TrimSpace(r.Header.Get(HeaderIFCScope))
 
 	// APPA: while the principal has an active tainted child scope, every
-	// egress of that principal carries the child's labels, named or not.
-	// Seigo cannot tell which context a request really came from, so omitting
-	// HeaderIFCScope must not be a way out.
+	// egress of that principal carries the child's ceiling, named or not.
+	// Only a child's own credential says which context a request came from. With
+	// the principal's credential Seigo cannot tell, so omitting HeaderIFCScope
+	// must not be a way out.
 	childTaint, cerr := s.ifcScopes.ActivePrincipalLabels(r.Context(), pName)
 	if cerr != nil {
 		ifcDeny(w, "ifc_scope_state_unavailable", cerr.Error())
@@ -243,7 +209,10 @@ func (s *Server) ifcSinkGuard(
 
 	var explicitLabels ifc.LabelSet
 	if hdrTaint != "" {
-		ls, err := ifc.ParseLabelSet(hdrTaint)
+		ls, err := s.parseLabels(hdrTaint)
+		if errors.Is(err, ifc.ErrUnregisteredLabel) && storedRunID != "" {
+			err = nil // registered when the run was admitted
+		}
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_taint_labels", "detail": err.Error()})
 			return false
@@ -251,15 +220,26 @@ func (s *Server) ifcSinkGuard(
 		explicitLabels = ls
 	}
 	// v0.8 C1 (APPA): egress on behalf of a child scope carries the child's
-	// labels. An unknown, foreign, exited, discarded or expired scope fails
+	// ceiling. An unknown, foreign, exited, discarded or expired scope fails
 	// closed.
 	if scopeHdr != "" {
-		ls, err := s.ifcScopes.ActiveLabels(r.Context(), pName, scopeHdr)
+		scope, err := s.ifcScopes.Active(r.Context(), pName, scopeHdr)
 		if err != nil {
 			writeJSON(w, http.StatusForbidden, map[string]any{"error": "ifc_scope_inactive", "detail": err.Error()})
 			return false
 		}
-		explicitLabels = explicitLabels.Join(ls)
+		explicitLabels = explicitLabels.Join(scope.CeilingLabels())
+		if principal.Child != "" {
+			// The request is the child's own. Its siblings matter as far as they
+			// could have influenced the fork, and so does the parent's session.
+			childTaint, sessID = scope.ForkLabels, scope.ParentSession
+			// Refused before the target acts: afterwards the answer could only be
+			// withheld.
+			if out, err := outputLabels(target); err != nil || !out.FlowsTo(scope.CeilingLabels()) {
+				ifcDeny(w, "ifc_label_ceiling", "the target's output labels are above the ceiling fixed when the scope was forked")
+				return false
+			}
+		}
 	}
 	explicitLabels = explicitLabels.Join(childTaint)
 
@@ -282,6 +262,9 @@ func (s *Server) ifcSinkGuard(
 		}
 		if target.IFC.AutoQuarantine && storedRunID == "" {
 			quarantiner = tenantQuarantiner{s, r.Context(), principal}
+			if principal.Child != "" {
+				quarantiner = scopeQuarantiner{s, r.Context(), principal}
+			}
 		}
 	}
 

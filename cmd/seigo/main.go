@@ -22,6 +22,7 @@ import (
 	"github.com/sheringfords/seigo/internal/admission"
 	"github.com/sheringfords/seigo/internal/airlock"
 	"github.com/sheringfords/seigo/internal/alert"
+	"github.com/sheringfords/seigo/internal/authority"
 	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/engine"
 	"github.com/sheringfords/seigo/internal/guard"
@@ -36,7 +37,7 @@ import (
 )
 
 // version is overridable at build time via -ldflags "-X main.version=..."
-var version = "0.8.0-dev"
+var version = "1.2.0-dev"
 
 var (
 	globalStateDir   string
@@ -186,7 +187,7 @@ func resolveWebhookFlag(subFlag string) string {
 }
 
 func printUsage() {
-	fmt.Print(`Seigo — Crash-safe execution, MCP effect proxy, and reconciliation kernel
+	fmt.Print(`Seigo: Crash-safe execution, MCP effect proxy, and reconciliation kernel
 
 Usage:
   seigo [--state <dir>] [--webhook <url>] <command> [args...]
@@ -213,19 +214,16 @@ Commands:
   seigo evidence <keygen|sign>           (sign an external test engine's result for a shadow session)
   seigo codemode serve                    (gate each tool call of model-written programs)
   seigo inference serve                   (opt-in: vLLM/SGLang priorities and drafted reads)
-  seigo serve [--listen 127.0.0.1:7700] [--state <dir>] [--dsn postgres://...] [--webhook <url>]
   seigo example-target [--listen 127.0.0.1:7701]   (the harmless target of a new seigo.yaml)
-  seigo tx <begin|step|commit-step|commit|compensate|repair|resolve|status|list> [args...]
-  seigo quarantine <agent-or-run-id> [--reason "..."] [--state <dir>]
   seigo manifest <show|diff|approve> <target> [--digest <tm1:digest>] [--server <url> | --state <dir>]
   seigo memory <revoke|influence> <origin> [--server <url>]
   seigo doctor [--state <dir>]
   seigo doctor --verify-first-op          (send one operation the whole way: gate, approval, retry, evidence; --target and --tool use a running server)
   seigo doctor --remote [--server http://127.0.0.1:7700]   (check a running server for unattended agents; token in SEIGO_TOKEN)
   seigo wrap <claude|codex|cursor|generic> [--scope <name>] [--state <dir>] -- <mcp-cmd> [args...]
-  seigo serve [--listen 127.0.0.1:7700] [--dsn postgres://...] [--agent-token <tok>] [--agent-tokens name:tok,...] [--operator-token <tok>] [--allow-insecure-no-auth]
-  seigo tx <begin|step|commit-step|commit|compensate|status|list> <tx-id> [flags]
-  seigo tx repair <tx-id> --step <failed-step> --reason "..." [--plan] [--allow-unverified]
+  seigo serve [--listen 127.0.0.1:7700] [--state <dir>] [--dsn postgres://...] [--webhook <url>] [--agent-token <tok>] [--agent-tokens name:tok,...] [--operator-token <tok>] [--authority-checkpoint <file>] [--allow-insecure-no-auth]
+  seigo tx <begin|step|attach|commit-step|commit|compensate|status|list> <tx-id> [flags]
+  seigo tx repair <tx-id> --step <failed-step> --reason "..." [--plan] [--allow-unverified] [--accept-orphans]
   seigo tx resolve <tx-id> --step <held-step> --outcome <applied|not_applied> --reason "..."
   seigo quarantine <agent-or-run-id> [--reason "..."] [--state <dir>] [--dsn <dsn>]
   seigo policy test [--json] [--allow-blind-spots] <policy.yaml> <fixtures.json>
@@ -933,7 +931,7 @@ func cmdDoctor(args []string) int {
 	privPath := filepath.Join(res.Dir, proof.PrivateKeyFilename)
 	if info, err := os.Stat(privPath); err != nil {
 		if os.IsNotExist(err) {
-			fmt.Printf("Signing Key:     NOT INITIALIZED (%s — will be created on first run/proxy)\n", privPath)
+			fmt.Printf("Signing Key:     NOT INITIALIZED (%s; will be created on first run/proxy)\n", privPath)
 		} else {
 			fmt.Printf("Signing Key:     ERROR (%v)\n", err)
 			okAll = false
@@ -957,7 +955,7 @@ func cmdDoctor(args []string) int {
 	// Check SQLite WAL health.
 	dbPath := filepath.Join(res.Dir, store.DBFilename)
 	if _, err := os.Stat(dbPath); os.IsNotExist(err) {
-		fmt.Printf("SQLite Store:    NOT INITIALIZED (%s — run `seigo init` or `seigo proxy`)\n", dbPath)
+		fmt.Printf("SQLite Store:    NOT INITIALIZED (%s; run `seigo init` or `seigo proxy`)\n", dbPath)
 	} else {
 		st, err := store.Open(res.Dir)
 		if err != nil {
@@ -1148,6 +1146,8 @@ func cmdServe(args []string) int {
 	operatorToken := fs.String("operator-token", "", "Bearer token for operator role (or set SEIGO_OPERATOR_TOKEN)")
 	operatorTokens := fs.String("operator-tokens", "", "named operator tokens as principal:token,principal2:token2")
 	allowInsecure := fs.Bool("allow-insecure-no-auth", false, "allow binding non-loopback address without auth tokens")
+	checkpointPath := fs.String("authority-checkpoint", "", "file outside the database, and outside its backups, that shows when the database was restored from a backup")
+	acceptRestored := fs.Uint64("accept-restored-database", 0, "start once with a database that is behind its --authority-checkpoint; the value is in the error message")
 	allowShell := fs.Bool("allow-shell-actions", false, "let the HTTP approve, probe, repair and compensate routes execute configured shell actions on this host (NOT sandboxed; no credential isolation)")
 	appaBits := fs.Int64("appa-default-budget-bits", ifc.DefaultBudgetBits, "bits that one principal's child scopes may let through, for good, without an operator's grant (overrides appa_budget_bits; 0: none)")
 	allowShadowVerify := fs.Bool("allow-local-shadow-verify", false, "let authenticated operators run a shadow session's verify command on this host (runs agent-written code, NOT sandboxed)")
@@ -1290,6 +1290,10 @@ func cmdServe(args []string) int {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		return 2
 	}
+	if err := server.CheckLabels(cfg); err != nil {
+		fmt.Fprintf(os.Stderr, "error: %s: %v\n", cfgPath, err)
+		return 2
+	}
 	if unbound := authCfg.UnboundPrincipals(); len(unbound) > 0 {
 		fmt.Fprintf(os.Stderr, "warning: principal_tenants does not list %s; every request from them will be refused (403 tenant_unbound)\n", strings.Join(unbound, ", "))
 	}
@@ -1319,6 +1323,13 @@ func cmdServe(args []string) int {
 		return 1
 	}
 	defer func() { _ = be.Close() }()
+
+	if *checkpointPath != "" {
+		if err := outsideOf(res.Dir, *checkpointPath); err != nil {
+			fmt.Fprintf(os.Stderr, "error: --authority-checkpoint: %v\n", err)
+			return 2
+		}
+	}
 
 	notifier := alert.New(resolveWebhookFlag(*webhookFlag))
 	defer func() {
@@ -1352,7 +1363,14 @@ func cmdServe(args []string) int {
 			return 2
 		}
 	}
+	// Leases and approval tokens from before this start end here.
+	auth := authority.New(be, *checkpointPath, nil)
+	if err := auth.Start(ctx, *acceptRestored); err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
 	srv := server.New(server.Options{
+		Authority:     auth,
 		RequireDPoP:   *requireDPoP,
 		PublicURL:     *publicURL,
 		NotifyWebhook: signedWebhook,
@@ -1449,7 +1467,7 @@ func cmdServe(args []string) int {
 
 func cmdTx(args []string) int {
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: seigo tx <begin|step|commit-step|commit|compensate|repair|resolve|status|list> [args...]")
+		fmt.Fprintln(os.Stderr, "usage: seigo tx <begin|step|attach|commit-step|commit|compensate|repair|resolve|status|list> [args...]")
 		return 2
 	}
 	sub := args[0]
@@ -1464,6 +1482,8 @@ func cmdTx(args []string) int {
 	runID := fs.String("run", "", "associated Seigo run ID")
 	reason := fs.String("reason", "", "failure/compensation reason")
 	allowUnverified := fs.Bool("allow-unverified", false, "allow compensation actions without verify_cmd/reconcile")
+	acceptOrphans := fs.Bool("accept-orphans", false, "repair: undo a step although a retained step depends on it")
+	opKey := fs.String("key", "", "step: operation key that the step's run has or will have")
 	planOnly := fs.Bool("plan", false, "repair: print the plan and change nothing")
 	outcome := fs.String("outcome", "", "resolve: applied or not_applied, as checked on the target")
 	attemptID := fs.String("attempt", "", "resolve: refuse unless this is still the step's current attempt")
@@ -1519,12 +1539,20 @@ func cmdTx(args []string) int {
 			DependsOn:        splitCSV(*depends),
 			CompensateAction: *compensate,
 			Effect:           *effect,
+			OperationKey:     *opKey,
 		})
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "error: %v\n", err)
 			return 1
 		}
 		fmt.Printf("Added step %s to saga %s\n", *stepID, posID)
+		return 0
+	case "attach":
+		if err := coord.AttachRun(context.Background(), posID, *stepID, *runID); err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			return 1
+		}
+		fmt.Printf("Attached run %s to step %s of saga %s\n", *runID, *stepID, posID)
 		return 0
 	case "commit-step":
 		if err := coord.CommitStep(posID, *stepID, *runID); err != nil {
@@ -1554,9 +1582,12 @@ func cmdTx(args []string) int {
 			return 1
 		}
 		fmt.Printf("Compensated saga %s (state=%s, order=%v, orphaned=%d)\n", rep.TxID, rep.FinalState, rep.CompensatedOrder, rep.OrphanedDependents)
+		if len(rep.Unlinked) > 0 {
+			fmt.Fprintf(os.Stderr, "note: no run is known for %s; whether these steps had an effect was not checked\n", strings.Join(rep.Unlinked, ", "))
+		}
 		return 0
 	case "repair":
-		return txRepair(coord, be, id, posID, *stepID, *reason, *txActor, *allowUnverified, *planOnly)
+		return txRepair(coord, be, id, posID, *stepID, *reason, *txActor, *allowUnverified, *acceptOrphans, *planOnly)
 	case "resolve":
 		return txResolve(coord, be, id, posID, *stepID, *outcome, *reason, *txActor, *attemptID)
 	case "status":
@@ -1647,4 +1678,28 @@ func splitCSV(s string) []string {
 		}
 	}
 	return out
+}
+
+// outsideOf refuses a path inside dir: a backup of the state directory would
+// restore the checkpoint together with the database it is there to check.
+func outsideOf(dir, path string) error {
+	real := func(p string) (string, error) {
+		p, err := filepath.Abs(p)
+		if err != nil {
+			return "", err
+		}
+		return filepath.EvalSymlinks(p)
+	}
+	in, err := real(dir)
+	if err != nil {
+		return err
+	}
+	at, err := real(filepath.Dir(path))
+	if err != nil {
+		return err
+	}
+	if rel, err := filepath.Rel(in, at); err == nil && filepath.IsLocal(rel) {
+		return fmt.Errorf("%s is inside the state directory %s, whose backups it must not be part of", path, dir)
+	}
+	return nil
 }

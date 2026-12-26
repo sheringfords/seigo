@@ -345,3 +345,31 @@ func TestT13_BoundedResidencyAgainstForgedHints(t *testing.T) {
 		t.Fatal("release did not free bytes")
 	}
 }
+
+// Two integers that are the same float64 are different arguments, and a value
+// that parsers read differently has no key at all.
+func TestT13_ArgumentsKeepEveryDigit(t *testing.T) {
+	eng := &syntheticEngine{calls: map[string]int{}, value: map[string]string{"lookup_order": "order A"}}
+	sp := t13Speculator(func(context.Context, SpeculativeCall) error { return nil })
+	sp.ReadBudget = 10
+	ctx := context.Background()
+	if err := sp.Draft(ctx, call("lookup_order", `{"id":9007199254740992,"b":1}`), eng.exec("lookup_order")); err != nil {
+		t.Fatal(err)
+	}
+	for args, hit := range map[string]bool{
+		`{"b":1, "id":9007199254740992}`: true, `{"id":9007199254740993,"b":1}`: false, `{"id":9007199254740993.0,"b":1}`: false,
+		`{"id":1,"id":9007199254740992,"b":1}`: false,
+	} {
+		if v, ok, err := sp.Consume(ctx, call("lookup_order", args)); ok != hit || err != nil {
+			t.Errorf("%s: %q %v %v, want hit=%v", args, v, ok, err, hit)
+		}
+	}
+	for _, args := range []string{`{"id":1,"id":2}`, `{"id":1} {}`, `{`} {
+		if err := sp.Draft(ctx, call("lookup_order", args), eng.exec("lookup_order")); err == nil {
+			t.Errorf("%s was drafted", args)
+		}
+	}
+	if n := eng.count("lookup_order"); n != 1 {
+		t.Errorf("%d reads", n)
+	}
+}
