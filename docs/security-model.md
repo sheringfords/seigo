@@ -104,7 +104,8 @@ promotion. What Studio has to prevent is that something else uses that token.
 | Another site, or a page on another local port, sends a decision | The page sends its session in a header that only its own origin holds. There is no cookie. `Origin` and `Host` must match exactly, and `Sec-Fetch-Site` must be `same-origin` |
 | A name that is rebound to 127.0.0.1 | `Host` must be the literal loopback address and port |
 | Text that an agent wrote runs in the page | Everything is inserted as text, and the content security policy allows only Studio's own script |
-| The candidate changes between the look and the click | The page names the witness that it showed, and the server refuses to promote another one |
+| The candidate changes between the look and the click | The page names the witness that it showed, and the server refuses to promote another one. It starts no promotion that names none, whoever asks |
+| A session token is copied from the browser | Signing out ends it. The access code stays valid until Studio ends, so restart Studio if the code was seen |
 | A route that Studio does not know | It forwards seven decisions and four reads, and builds each request itself |
 
 A program that runs as the same user can read the terminal, the browser's storage or the token

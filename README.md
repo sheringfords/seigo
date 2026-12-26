@@ -151,7 +151,8 @@ shadow:
 export SEIGO_TOKEN=<agent token>
 seigo shadow create --app billing
 SEIGO_TOKEN=<operator token> seigo shadow verify <session>
-SEIGO_TOKEN=<steward token> seigo shadow promote <session> > receipt.json
+SEIGO_TOKEN=<steward token> seigo show <session>          # what was verified, and its witness
+SEIGO_TOKEN=<steward token> seigo shadow promote --witness <signature> <session> > receipt.json
 seigo shadow check-receipt --public-key .seigo/signing.pub receipt.json
 ```
 

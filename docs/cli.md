@@ -36,12 +36,23 @@ token in `SEIGO_TOKEN`. Without a server, or with `--state`, they use the local 
 
 | | A held call | A shadow session |
 | :--- | :--- | :--- |
-| `seigo approve <id>` | Sends it, once. For `seigo proxy` it asks you at a terminal, and the agent's next identical call sends it | Promotes it, if it is verified and you are a steward |
+| `seigo approve <id>` | Sends it, once. For `seigo proxy` it asks you at a terminal, and the agent's next identical call sends it | Shows what was verified, asks you at a terminal and promotes exactly that, if you are a steward |
 | `seigo deny <id>` | Ends it. The same call stays refused | Discards it |
 | `seigo verify <id>` | Checks the signed record in the local state directory | Runs the session's checks on the server |
 
 `seigo approve` looks in the local state directory first, and asks `SEIGO_SERVER` about a call that
 is not held there. Transactions are listed and shown, and `seigo tx` decides about them.
+
+A promotion names the verification that you looked at, by the signature of its witness. If the
+session was verified again in the meantime, the server refuses (409 `session_changed`), and without
+a name it starts nothing (428 `witness_required`). `seigo approve` sends the witness that it showed.
+In a script, read `seigo show <session>` and pass the signature: `seigo approve <session> --witness
+<signature>` or `seigo shadow promote --witness <signature> <session>`. A promotion that a crash
+interrupted continues without it.
+
+`seigo connect` writes the address in `--server`, or in `SEIGO_SERVER`, or else
+`http://127.0.0.1:7700`, where `seigo serve` listens. **Up to version 1.2 the default was port 8787.** If
+your server listens there, pass `--server http://127.0.0.1:8787`.
 
 `seigo verify <file>` tells a proof bundle, an [Execution Witness](witness-v1.md) and a shadow
 receipt apart. Without `--key` a proof bundle is only checked against the key that it brings along.
@@ -53,7 +64,8 @@ For a witness the exit code is 3 if no given key signed it.
 buttons to decide. It prints an access code, which you enter once in each browser tab. Whoever has the code
 decides as the operator whose token Studio holds. The page never gets that token. Studio refuses
 requests of other origins, loads nothing from elsewhere, and promotes only the verification that
-was on the page. `--read-only` refuses every decision. `seigo-inspect` is a separate read-only
+was on the page. "Sign out" ends the session in every tab, also for a copy of it. The access code
+stays valid until Studio ends. `--read-only` refuses every decision. `seigo-inspect` is a separate read-only
 view of runs, transactions and live events.
 
 ## All other commands

@@ -22,15 +22,24 @@
 - Version 1 files may set `agent_targets`, `agent_apps`, `agent_token_env`, `operator_token_env`,
   and `allow_routes` and `allow_tools` on targets. Without them nothing changes.
 - `GET /v1/changes`, `GET /v1/changes/{id}` and `POST /v1/runs/{id}/deny`, for operators.
-- `X-Seigo-Seen-Witness` on a promotion makes the server refuse a session that was verified again
-  since the steward looked.
+- `seigo approve <session>` shows what was verified and asks at a terminal. `--witness <signature>`
+  names the verification instead, here and in `seigo shadow promote`.
 - `dsn_env` for the `sql` probe.
-- 14 more mutants (588 in total). See evidence §2.21 for tests and gaps.
+- 18 more mutants (592 in total). See evidence §2.21 for tests and gaps.
 
 ### Changed
 
-- `seigo connect` uses `SEIGO_SERVER` or `http://127.0.0.1:7700`, where `seigo serve` listens. The
-  default was port 8787. Without `--target` it takes the only target of `./seigo.yaml`.
+- **Breaking: a promotion must name the verification that the steward looked at.** Send the signature of
+  the session's witness in `X-Seigo-Seen-Witness`. Without it the server answers 428
+  `witness_required`, and 409 `session_changed` if the session was verified again since. Before,
+  a steward could promote a candidate that they had not seen. Scripts that run `seigo shadow
+  promote <session>` have to add `--witness`. Continuing a promotion that has started, or asking
+  again after it ended, needs no header.
+- **Breaking: the default server of `seigo connect` is `http://127.0.0.1:7700`**, where `seigo serve`
+  listens. It was `http://127.0.0.1:8787`. If your server listens on 8787, pass `--server
+  http://127.0.0.1:8787` or set `SEIGO_SERVER`. `seigo connect` did not read that variable before.
+  Configurations that it wrote earlier keep their address.
+- `seigo connect` without `--target` takes the only target of `./seigo.yaml`.
 - `seigo --help` lists the everyday commands. `seigo help --all` has the others.
 - `seigo approve <run-id>` asks the server in `SEIGO_SERVER` about a call that is not held locally.
 
