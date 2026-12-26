@@ -70,6 +70,17 @@ func (a AuthConfig) hasToken(principal string) bool {
 	return false
 }
 
+// childForbiddenHeaders name things that a child would share with its parent or
+// its siblings: resources, sessions, sagas, leases, approvals and intents. Each
+// is a place where the child could leave a message that no label and no budget
+// covers, or spend what is not its own.
+var childForbiddenHeaders = []string{
+	"X-Seigo-Resource-Key", "X-Seigo-Expected-Version", "X-Seigo-Lock-TTL-Ms",
+	"X-Seigo-Session-Id", "X-Seigo-Epoch", "X-Seigo-Branch-Id",
+	"X-Seigo-Tx-Id", "X-Seigo-Parent-Run-Id", "X-Seigo-Lease", "X-Seigo-Approval-Id",
+	"X-Seigo-Git-Intent", "X-Seigo-Git-Lease-Id", HeaderBusinessIntent,
+}
+
 // confineChild lets the credential of a child scope do what a child does: call
 // targets under its own labels, report what it saw, and exit. Everything else
 // belongs to the parent, and most of it would be a way to change what the
@@ -87,6 +98,12 @@ func confineChild(w http.ResponseWriter, r *http.Request, p authPrincipal) bool 
 	if named := strings.TrimSpace(r.Header.Get(HeaderIFCScope)); named != "" && named != p.Child {
 		ifcDeny(w, "child_scope_forbidden", "the credential belongs to another scope")
 		return false
+	}
+	for _, h := range childForbiddenHeaders {
+		if len(r.Header.Values(h)) > 0 {
+			ifcDeny(w, "child_scope_forbidden", "a child scope may not send "+h+": it is shared with the parent")
+			return false
+		}
 	}
 	r.Header.Set(HeaderIFCScope, p.Child)
 	return true

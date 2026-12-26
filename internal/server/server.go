@@ -568,7 +568,7 @@ func (s *Server) handleGetRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if principal.Role == RoleAgent {
-		if err := s.recordRunRead(r.Context(), principal, "", *run); err != nil {
+		if err := s.recordRunRead(r.Context(), principal, ifcSessionFrom(r, principal), *run); err != nil {
 			s.withholdOutput(w, *run, err)
 			return
 		}
@@ -858,7 +858,7 @@ func (s *Server) handleProofRun(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if principal.Role == RoleAgent {
-			if err := s.recordRunRead(r.Context(), principal, "", *run); err != nil {
+			if err := s.recordRunRead(r.Context(), principal, ifcSessionFrom(r, principal), *run); err != nil {
 				s.withholdOutput(w, *run, err)
 				return
 			}
