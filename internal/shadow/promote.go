@@ -88,7 +88,12 @@ func (m *Manager) Promote(ctx context.Context, c Caller, id string) (*Session, e
 	// Not a deadline, because index builds stop this clock.
 	p.clock = time.AfterFunc(limit, func() { cancel(context.DeadlineExceeded) })
 	defer p.clock.Stop()
-	runErr := p.run(work)
+	var runErr error
+	if c.SeenWitness != "" && s.Op.From == StateVerified && (s.Witness == nil || s.Witness.Signature != c.SeenWitness) {
+		runErr = fmt.Errorf("%w: %w", ErrNotApplied, ErrChanged)
+	} else {
+		runErr = p.run(work)
+	}
 	if errors.Is(runErr, errCrashed) {
 		return nil, runErr
 	}
@@ -106,7 +111,7 @@ func (m *Manager) Promote(ctx context.Context, c Caller, id string) (*Session, e
 			}
 			witness := cur.Witness
 			cur.reopen()
-			if errors.Is(runErr, ErrConflict) || errors.Is(runErr, ErrDatabaseBusy) { // it only had to wait: the candidate was not judged
+			if errors.Is(runErr, ErrConflict) || errors.Is(runErr, ErrDatabaseBusy) || errors.Is(runErr, ErrChanged) { // it only had to wait: the candidate was not judged
 				cur.State, cur.Witness = StateVerified, witness
 			}
 			return m.event(cur, "promotion_refused", c.Principal, "Promotion refused; production is unchanged", nil)
@@ -729,7 +734,7 @@ type landed struct {
 // conclude signs the receipt and ends the session.
 func (p *promotion) conclude(ctx context.Context, l landed, complete bool) error {
 	m, s, w := p.m, p.s, p.s.Witness
-	r := &Receipt{Schema: receiptSchema, SessionID: s.ID, App: s.App, Tenant: s.Tenant, CreatedBy: s.CreatedBy, Steward: p.steward,
+	r := &Receipt{Schema: ReceiptSchema, SessionID: s.ID, App: s.App, Tenant: s.Tenant, CreatedBy: s.CreatedBy, Steward: p.steward,
 		WitnessDigest: p.witness, Complete: complete, Settled: l.settled, NotApplied: l.missing, API: s.Results, PromotedAt: m.timestamp(),
 		AuthorityIncarnation: m.Identity.AuthorityIncarnation, KeyID: m.Identity.KeyID}
 	if s.Surfaces.Code && l.code {
