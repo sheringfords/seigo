@@ -38,7 +38,8 @@ function reasonOf(body) {
 }
 
 async function ask(path, body) {
-  const options = { cache: "no-store", credentials: "omit", headers: { "X-Seigo-Studio-Session": session } };
+  const used = session;
+  const options = { cache: "no-store", credentials: "omit", headers: { "X-Seigo-Studio-Session": used } };
   if (body) {
     options.method = "POST";
     options.headers["Content-Type"] = "application/json";
@@ -51,20 +52,38 @@ async function ask(path, body) {
   } catch {
     // reported below
   }
-  if (response.status === 401 && path !== "/api/login") signOut();
+  if (response.status === 401 && path !== "/api/login" && used === session) forget();
   if (!response.ok || !answer) throw new Refused(response.status, answer);
   return answer;
 }
 
-function signOut() {
-  session = "";
+// forget ends the session on this page only.
+function forget() {
+  session = selected = shown = "";
+  latest = null;
   sessionStorage.removeItem(KEY);
+  byId("summary").textContent = "";
+  for (const id of ["waiting", "recent", "detail"]) byId(id).replaceChildren();
   show();
+}
+
+// signOut ends it in Studio too, so that a copy of it opens nothing.
+async function signOut() {
+  byId("login-error").textContent = "";
+  const ended = ask("/api/logout", {}); // takes the session along before it is forgotten
+  forget();
+  try {
+    await ended;
+  } catch (error) {
+    if (error.status !== 401)
+      byId("login-error").textContent = "This page is signed out, but Studio did not confirm it. Stop Studio in its terminal to end the session.";
+  }
 }
 
 function show() {
   byId("login").hidden = session !== "";
   byId("inbox").hidden = session === "";
+  byId("leave").hidden = session === "";
   byId("mode").hidden = !readOnly || session === "";
 }
 
@@ -119,6 +138,7 @@ async function refresh() {
   if (!session || busy) return;
   try {
     const list = await ask("/api/changes");
+    if (!session) return; // signed out meanwhile
     renderList(list);
     const current = list.changes.find((c) => c.id === selected);
     if (!selected && list.changes.length) await open(list.changes[0].id);
@@ -373,6 +393,7 @@ function decisions(detail) {
 }
 
 byId("enter").addEventListener("click", signIn);
+byId("leave").addEventListener("click", signOut);
 byId("code").addEventListener("keydown", (event) => {
   if (event.key === "Enter") signIn();
 });

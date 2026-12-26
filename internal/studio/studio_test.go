@@ -192,6 +192,44 @@ func TestLogin(t *testing.T) {
 	}
 }
 
+// A session that was copied before the sign-out opens nothing after it.
+func TestSignOutEndsTheSession(t *testing.T) {
+	for _, readOnly := range []bool{false, true} {
+		w := newWorld(t, readOnly)
+		copied := w.s.session
+		for _, h := range [][]string{
+			{"Origin", "https://evil.example"}, {"Origin", ""}, {"Host", "evil.example"}, {"Sec-Fetch-Site", "cross-site"},
+			{"Content-Type", "text/plain"}, {sessionHeader, ""}, {sessionHeader, "guess"}, {sessionHeader, w.s.code},
+		} {
+			if r := w.do("POST", "/api/logout", `{}`, h...); r.Code < 400 {
+				t.Errorf("sign-out with %v: %d", h, r.Code)
+			}
+		}
+		if r := w.do("GET", "/api/logout", ""); r.Code < 400 {
+			t.Errorf("sign-out by GET: %d", r.Code)
+		}
+		if r := w.do("GET", "/api/changes", "", sessionHeader, copied); r.Code != 200 {
+			t.Fatalf("a refused sign-out ended the session: %d", r.Code)
+		}
+		if r := w.do("POST", "/api/logout", `{}`); r.Code != 200 || strings.Contains(r.Body.String(), w.s.session) {
+			t.Fatalf("sign-out: %d %s", r.Code, r.Body)
+		}
+		w.got = nil
+		for _, c := range [][3]string{{"GET", "/api/changes", ""}, {"POST", "/api/changes/" + runID + "/approve", `{}`}, {"POST", "/api/logout", `{}`}} {
+			if r := w.do(c[0], c[1], c[2], sessionHeader, copied); r.Code != 401 {
+				t.Errorf("%s with the old session: %d", c[1], r.Code)
+			}
+		}
+		if len(w.got) != 0 {
+			t.Errorf("they arrived: %q", w.got)
+		}
+		r := w.do("POST", "/api/login", `{"code":"`+w.s.code+`"}`, sessionHeader, "")
+		if r.Code != 200 || strings.Contains(r.Body.String(), copied) || w.do("GET", "/api/changes", "").Code != 200 {
+			t.Errorf("signing in again: %d %s", r.Code, r.Body)
+		}
+	}
+}
+
 func TestPageLoadsNothingFromElsewhere(t *testing.T) {
 	w := newWorld(t, false)
 	for _, path := range []string{"/", "/app.js", "/style.css"} {

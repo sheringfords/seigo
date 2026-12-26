@@ -104,6 +104,7 @@ const server = (path, call) => {
   if (path === "/api/login") return call.body.code === "right" ? [200, { session: "s1", read_only: false }] : [401, { error: "this is not the access code" }];
   if (call.headers["X-Seigo-Studio-Session"] !== "s1") return [401, { error: "enter the access code" }];
   if (path === "/api/changes") return [200, list];
+  if (path === "/api/logout") return [200, { signed_out: true }];
   const [, id, action] = path.match(/^\/api\/changes\/([^/]+)(?:\/(.+))?$/);
   return action ? [200, { ok: true }] : details[id] && [200, details[id]];
 };
@@ -175,10 +176,30 @@ await p.settle();
 assert.ok(!p.byId("detail").find((node) => node.tag === "button" && node.textContent === "Approve"));
 assert.equal(p.byId("mode").hidden, false);
 
+// Signing out ends the session in Studio, and leaves nothing on the page.
+p = page(server, { "seigo-studio-session": "s1" });
+await p.settle();
+assert.equal(p.byId("leave").hidden, false);
+await p.byId("leave").listeners.click();
+await p.settle();
+assert.deepEqual([p.calls.at(-1).method, p.calls.at(-1).path, p.calls.at(-1).headers["X-Seigo-Studio-Session"]], ["POST", "/api/logout", "s1"]);
+assert.equal(p.storage.has("seigo-studio-session"), false);
+assert.deepEqual([p.byId("inbox").hidden, p.byId("login").hidden, p.byId("leave").hidden], [true, false, true]);
+for (const id of ["summary", "waiting", "recent", "detail"]) assert.equal(p.byId(id).text.trim(), "", id);
+assert.equal(p.byId("login-error").textContent, "");
+
+// If Studio does not confirm it, the page says so.
+p = page((path, call) => (path === "/api/logout" ? [500, { error: "no" }] : server(path, call)), { "seigo-studio-session": "s1" });
+await p.settle();
+await p.byId("leave").listeners.click();
+await p.settle();
+assert.equal(p.byId("inbox").hidden, true);
+assert.ok(p.byId("login-error").textContent.includes("did not confirm"));
+
 // An ended session goes back to the code.
 p = page(server, { "seigo-studio-session": "old" });
 await p.settle();
 assert.equal(p.byId("inbox").hidden, true);
 assert.equal(p.storage.has("seigo-studio-session"), false);
 
-console.log("PASS studio page: login, inbox, two-step decisions, literal hostile data, read-only");
+console.log("PASS studio page: login, inbox, two-step decisions, sign-out, literal hostile data, read-only");
