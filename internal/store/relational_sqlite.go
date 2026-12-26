@@ -26,7 +26,7 @@ func (s *Store) InsertMemoryEntry(ctx context.Context, row MemoryEntryRow, perPr
 	row.ExpiresAt = expiresAt
 	var seq uint64
 	err = s.withImmediateTx(ctx, func(conn *sql.Conn) error {
-		if err := propagateMemory(sqliteMemorySQL(ctx, conn)); err != nil {
+		if err := propagateMemory(sqliteMemorySQL(ctx, conn), principalMemory(row.Principal)); err != nil {
 			return err
 		}
 		if err := indexMemory(sqliteMemorySQL(ctx, conn), row); err != nil {
@@ -158,7 +158,7 @@ func (s *Store) InsertMemoryEntry(ctx context.Context, row MemoryEntryRow, perPr
 		if err != nil {
 			return err
 		}
-		return propagateMemory(sqliteMemorySQL(ctx, conn))
+		return propagateMemory(sqliteMemorySQL(ctx, conn), principalMemory(row.Principal))
 	})
 	return seq, err
 }
@@ -174,7 +174,7 @@ func (s *Store) QueryMemoryEntries(ctx context.Context, principal string, includ
 			FROM memory_entries
 			WHERE principal = ?`
 		if !includeQuarantined {
-			query += ` AND quarantined = 0 AND id NOT IN (` + strings.TrimSuffix(propagateMemorySQL, ` UPDATE memory_entries SET quarantined=1 WHERE grounded=0 AND id IN (SELECT id FROM invalid)`) + ` SELECT id FROM invalid)`
+			query += ` AND quarantined = 0 AND id NOT IN (` + invalidMemoryCTE(` AND c.principal = ?1`) + `SELECT id FROM invalid)`
 		}
 		query += ` ORDER BY sequence DESC`
 		rows, err := s.rdb.QueryContext(ctx, query, principal)
@@ -242,7 +242,7 @@ func (s *Store) AddMemoryEpochFence(ctx context.Context, tenant, principal, sess
 		if err != nil {
 			return err
 		}
-		return propagateMemory(sqliteMemorySQL(ctx, conn))
+		return propagateMemory(sqliteMemorySQL(ctx, conn), tenantMemory(tenant))
 	})
 }
 
@@ -258,15 +258,16 @@ func (s *Store) AddMemoryTxFence(ctx context.Context, tenant, principal, txID st
 		); err != nil {
 			return err
 		}
+		var err error
 		if principal != "" {
-			_, err := conn.ExecContext(ctx, `UPDATE memory_entries SET quarantined = 1 WHERE grounded = 0 AND tenant_id = ? AND principal = ? AND tx_id = ?`, tenant, principal, txID)
-			return err
+			_, err = conn.ExecContext(ctx, `UPDATE memory_entries SET quarantined = 1 WHERE grounded = 0 AND tenant_id = ? AND principal = ? AND tx_id = ?`, tenant, principal, txID)
+		} else {
+			_, err = conn.ExecContext(ctx, `UPDATE memory_entries SET quarantined = 1 WHERE grounded = 0 AND tenant_id = ? AND tx_id = ?`, tenant, txID)
 		}
-		_, err := conn.ExecContext(ctx, `UPDATE memory_entries SET quarantined = 1 WHERE grounded = 0 AND tenant_id = ? AND tx_id = ?`, tenant, txID)
 		if err != nil {
 			return err
 		}
-		return propagateMemory(sqliteMemorySQL(ctx, conn))
+		return propagateMemory(sqliteMemorySQL(ctx, conn), tenantMemory(tenant))
 	})
 }
 
@@ -286,7 +287,11 @@ func (s *Store) QuarantineMemoryEntries(ctx context.Context, principal string, i
 				}
 			}
 		}
-		return propagateMemory(sqliteMemorySQL(ctx, conn))
+		scope := allMemory
+		if principal != "" {
+			scope = principalMemory(principal)
+		}
+		return propagateMemory(sqliteMemorySQL(ctx, conn), scope)
 	})
 }
 
@@ -304,7 +309,7 @@ func (s *Store) PruneExpiredMemory(ctx context.Context, nowUTC string) (int64, e
 		if err != nil {
 			return err
 		}
-		return propagateMemory(sqliteMemorySQL(ctx, conn))
+		return propagateMemory(sqliteMemorySQL(ctx, conn), allMemory)
 	})
 	return deleted, err
 }

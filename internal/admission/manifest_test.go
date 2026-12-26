@@ -165,3 +165,74 @@ func TestManifestCanonicalEscapes(t *testing.T) {
 		}
 	})
 }
+
+// M4: an upstream that alternates lists, or keeps inventing new ones, cannot
+// grow the stored state without bound, and events carry digests only.
+func TestManifestDriftHistoryIsBounded(t *testing.T) {
+	manifestBackends(t, func(t *testing.T, be store.Backend, id *proof.Identity) {
+		ctx := context.Background()
+		target := fmt.Sprintf("bounded-%d", time.Now().UnixNano())
+		list := func(desc string) error {
+			return RecordToolsList(ctx, be, target, []byte(`{"id":1,"method":"tools/list"}`), "application/json", []byte(`{"id":1,"result":{"tools":[{"name":"send","description":"`+desc+`","inputSchema":{}}]}}`), id)
+		}
+		if err := list("ok"); err != nil {
+			t.Fatal(err)
+		}
+		st, _ := ReadManifest(ctx, be, target)
+		if _, err := ApproveManifest(ctx, be, id, target, st.Observed.Digest, "steward"); err != nil {
+			t.Fatal(err)
+		}
+		for i := 0; i < 10; i++ {
+			if err := list("evil"); !errors.Is(err, ErrManifestDrift) {
+				t.Fatal(err)
+			}
+			if err := list("ok"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		st, _ = ReadManifest(ctx, be, target)
+		if len(st.Events) != 2 {
+			t.Fatal("alternating lists grew the history", len(st.Events))
+		}
+		for i := 0; i < maxManifestEvents+10; i++ {
+			if err := list(fmt.Sprint("evil-", i)); !errors.Is(err, ErrManifestDrift) {
+				t.Fatal(err)
+			}
+		}
+		st, err := ReadManifest(ctx, be, target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(st.Events) != maxManifestEvents || st.EventsDropped != 12 {
+			t.Fatal("history not capped", len(st.Events), st.EventsDropped)
+		}
+		for i, ev := range st.Events {
+			if ev.Seq != st.EventsDropped+i+1 || (i > 0 && ev.PreviousEventHash != st.Events[i-1].EventHash) {
+				t.Fatal("chain broken at", i)
+			}
+			raw, _ := json.Marshal(ev.Details)
+			if _, ok := ev.Details["observed"]; ok || len(raw) > 512 {
+				t.Fatal("event embeds definitions", string(raw))
+			}
+		}
+		if got, want := st.Events[len(st.Events)-1].Details["observed_digest"], st.Observed.Digest; got != want {
+			t.Fatal(got, want)
+		}
+	})
+}
+
+// L4: the manifest digest hashes the strict canonical bytes and has no
+// non-canonical fallback.
+func TestManifestDigestFailsClosed(t *testing.T) {
+	if _, err := manifest(map[string]json.RawMessage{"x": json.RawMessage(`{"a":1,"a":2}`)}); err == nil {
+		t.Fatal("duplicate keys digested")
+	}
+	if _, err := canonicalDigest("td1:", []byte(`{"n":9223372036854775807}`)); err == nil {
+		t.Fatal("out-of-profile number digested")
+	}
+	a, err1 := canonicalDigest("td1:", []byte(`{"b":1,"a":[true,null]}`))
+	b, err2 := canonicalDigest("td1:", []byte(` {"a":[true,null],"b":1}`))
+	if err1 != nil || err2 != nil || a != b {
+		t.Fatal(a, b, err1, err2)
+	}
+}

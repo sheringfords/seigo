@@ -55,9 +55,15 @@ func (p *Proxy) currentSnapshot(ctx context.Context, tool, actionName string) (a
 		return admission.Snapshot{}, err
 	}
 	_, _, retention, _ := p.effectRules(tool, actionName)
-	return admission.Snapshot{V: 1, Transport: "stdio", PolicyRev: admission.Digest("pr1:", pol), ToolSchemaHash: admission.Digest("ts1:", map[string]any{
-		"transport": "stdio", "scope": p.scope, "tool": tool, "command": p.downstream, "dedupe": retention.String(), "downstream_definition": observed, "tool_manifest_digest": digest,
-	})}, nil
+	contract := map[string]any{
+		"transport": "stdio", "scope": p.scope, "tool": tool, "command": p.downstream, "dedupe": retention.String(), "downstream_definition": observed,
+	}
+	// Only a pinned scope adds the key, as on HTTP, so a run admitted before
+	// manifests existed keeps its snapshot hash across an upgrade.
+	if digest != "" {
+		contract["tool_manifest_digest"] = digest
+	}
+	return admission.Snapshot{V: 1, Transport: "stdio", PolicyRev: admission.Digest("pr1:", pol), ToolSchemaHash: admission.Digest("ts1:", contract)}, nil
 }
 
 // snapshot is the stored form of the snapshot a new run is pinned to.

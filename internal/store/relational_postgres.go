@@ -23,20 +23,18 @@ func (p *PostgresStore) InsertMemoryEntry(ctx context.Context, row MemoryEntryRo
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	if _, err := tx.Exec(ctx, memoryMutationLock); err != nil {
+	// Transaction-scoped advisory locks (PgBouncer transaction-pooling safe:
+	// released on COMMIT or ROLLBACK) serialize writes of this principal.
+	// Writes of other principals run in parallel; a revocation or rollback
+	// fence in this tenant, or a global prune or import, waits for this
+	// write. See memoryLock.
+	if err := lockMemoryPrincipal(memoryTenant(row.MetaJSON), row.Principal).acquire(ctx, tx); err != nil {
 		return 0, err
 	}
-	if err := propagateMemory(pgMemorySQL(ctx, tx)); err != nil {
+	if err := propagateMemory(pgMemorySQL(ctx, tx), principalMemory(row.Principal)); err != nil {
 		return 0, err
 	}
 	if err := indexMemory(pgMemorySQL(ctx, tx), row); err != nil {
-		return 0, err
-	}
-
-	// Serialize per-principal writes via transaction-scoped advisory lock
-	// (PgBouncer transaction-pooling safe: released automatically on COMMIT/ROLLBACK).
-	// Different principals proceed completely in parallel with zero lock contention.
-	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('memory:' || $1))`, row.Principal); err != nil {
 		return 0, err
 	}
 
@@ -162,7 +160,7 @@ func (p *PostgresStore) InsertMemoryEntry(ctx context.Context, row MemoryEntryRo
 	); err != nil {
 		return 0, err
 	}
-	if err := propagateMemory(pgMemorySQL(ctx, tx)); err != nil {
+	if err := propagateMemory(pgMemorySQL(ctx, tx), principalMemory(row.Principal)); err != nil {
 		return 0, err
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -180,7 +178,7 @@ func (p *PostgresStore) QueryMemoryEntries(ctx context.Context, principal string
 		FROM memory_entries
 		WHERE principal = $1`
 	if !includeQuarantined {
-		query += ` AND quarantined = 0 AND id NOT IN (` + strings.TrimSuffix(propagateMemorySQL, ` UPDATE memory_entries SET quarantined=1 WHERE grounded=0 AND id IN (SELECT id FROM invalid)`) + ` SELECT id FROM invalid)`
+		query += ` AND quarantined = 0 AND id NOT IN (` + invalidMemoryCTE(` AND c.principal = $1`) + `SELECT id FROM invalid)`
 	}
 	query += ` ORDER BY sequence DESC`
 	rows, err := p.pool.Query(ctx, query, principal)
@@ -216,7 +214,7 @@ func (p *PostgresStore) AddMemoryEpochFence(ctx context.Context, tenant, princip
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	if _, err := tx.Exec(ctx, memoryMutationLock); err != nil {
+	if err := lockMemoryTenant(tenant).acquire(ctx, tx); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(ctx, `
@@ -237,7 +235,7 @@ func (p *PostgresStore) AddMemoryEpochFence(ctx context.Context, tenant, princip
 	if err != nil {
 		return err
 	}
-	if err := propagateMemory(pgMemorySQL(ctx, tx)); err != nil {
+	if err := propagateMemory(pgMemorySQL(ctx, tx), tenantMemory(tenant)); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
@@ -251,7 +249,7 @@ func (p *PostgresStore) AddMemoryTxFence(ctx context.Context, tenant, principal,
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	if _, err := tx.Exec(ctx, memoryMutationLock); err != nil {
+	if err := lockMemoryTenant(tenant).acquire(ctx, tx); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(ctx, `
@@ -270,7 +268,7 @@ func (p *PostgresStore) AddMemoryTxFence(ctx context.Context, tenant, principal,
 	if err != nil {
 		return err
 	}
-	if err := propagateMemory(pgMemorySQL(ctx, tx)); err != nil {
+	if err := propagateMemory(pgMemorySQL(ctx, tx), tenantMemory(tenant)); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
@@ -285,7 +283,11 @@ func (p *PostgresStore) QuarantineMemoryEntries(ctx context.Context, principal s
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	if _, err := tx.Exec(ctx, memoryMutationLock); err != nil {
+	lock, scope := lockAllMemory(), allMemory
+	if principal != "" {
+		lock, scope = memoryLock{principal: &principal}, principalMemory(principal)
+	}
+	if err := lock.acquire(ctx, tx); err != nil {
 		return err
 	}
 	for _, id := range ids {
@@ -299,7 +301,7 @@ func (p *PostgresStore) QuarantineMemoryEntries(ctx context.Context, principal s
 			}
 		}
 	}
-	if err := propagateMemory(pgMemorySQL(ctx, tx)); err != nil {
+	if err := propagateMemory(pgMemorySQL(ctx, tx), scope); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
@@ -310,13 +312,13 @@ func (p *PostgresStore) PruneExpiredMemory(ctx context.Context, nowUTC string) (
 		return 0, err
 	}
 	var deleted int64
-	err := p.memoryTransaction(ctx, func(db memorySQL) error {
+	err := p.memoryTransaction(ctx, lockAllMemory(), func(db memorySQL) error {
 		rows, err := db.strings(`DELETE FROM memory_entries WHERE expires_at <> '' AND expires_at <= ? RETURNING id`, nowUTC)
 		if err != nil {
 			return err
 		}
 		deleted = int64(len(rows))
-		return propagateMemory(db)
+		return propagateMemory(db, allMemory)
 	})
 	return deleted, err
 }
@@ -327,7 +329,7 @@ func (p *PostgresStore) ImportLegacyMemory(ctx context.Context, entries []Memory
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	if _, err := tx.Exec(ctx, memoryMutationLock); err != nil {
+	if err := lockAllMemory().acquire(ctx, tx); err != nil {
 		return err
 	}
 	for _, f := range fences {

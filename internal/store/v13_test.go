@@ -3,6 +3,8 @@ package store
 import (
 	"context"
 	"errors"
+	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -58,5 +60,127 @@ func TestV13LineageMigrationAndRevocation(t *testing.T) {
 				t.Fatal("revoked source inserted", err)
 			}
 		})
+	}
+}
+
+// M1: propagation materializes transitive quarantine once and never rewrites
+// rows that are already quarantined.
+func TestV13PropagationDoesNotRewriteQuarantinedRows(t *testing.T) {
+	eachMigrationDB(t, func(t *testing.T, db migrationDB) {
+		ctx := context.Background()
+		rel := db.b.(RelationalStore)
+		principal := "prop-" + time.Now().Format("150405.000000000")
+		insert := func(id, meta string) {
+			t.Helper()
+			row := MemoryEntryRow{ID: principal + id, Principal: principal, SessionID: id, BranchID: "main", Epoch: 1, EntryKind: "fact", Provenance: "untrusted_web", Content: id, CreatedAt: time.Now().UTC().Format(time.RFC3339Nano), MetaJSON: meta, Evictable: true}
+			if _, err := rel.InsertMemoryEntry(ctx, row, 256, 64, 16); err != nil {
+				t.Fatal(id, err)
+			}
+		}
+		insert("a", `{"origin":"src"}`)
+		insert("b", `{"origin":"src","derived_from":["`+principal+`a"]}`)
+		insert("c", `{"origin":"src","derived_from":["`+principal+`b"]}`)
+		for i := 0; i < 20; i++ {
+			insert(fmt.Sprint("q", i), `{"origin":"src"}`)
+		}
+		ids := []string{principal + "a"}
+		for i := 0; i < 20; i++ {
+			ids = append(ids, fmt.Sprint(principal, "q", i))
+		}
+		if err := rel.QuarantineMemoryEntries(ctx, principal, ids); err != nil {
+			t.Fatal(err)
+		}
+		if n := db.count(`SELECT COUNT(*) FROM memory_entries WHERE quarantined=1 AND principal='` + principal + `'`); n != 23 {
+			t.Fatal("transitive quarantine not materialized", n)
+		}
+		affected := func(sc memoryScope) int64 {
+			t.Helper()
+			q, args := propagateMemorySQL(sc)
+			switch b := db.b.(type) {
+			case *Store:
+				res, err := b.db.ExecContext(ctx, q, args...)
+				if err != nil {
+					t.Fatal(err)
+				}
+				n, _ := res.RowsAffected()
+				return n
+			case *PostgresStore:
+				tag, err := b.pool.Exec(ctx, pgPlaceholders(q), args...)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return tag.RowsAffected()
+			}
+			t.Fatalf("unexpected backend %T", db.b)
+			return 0
+		}
+		for _, sc := range []memoryScope{allMemory, principalMemory(principal), tenantMemory("")} {
+			if n := affected(sc); n != 0 {
+				t.Fatalf("repeat propagation rewrote %d rows in scope %+v", n, sc)
+			}
+		}
+	})
+}
+
+// M2: PostgreSQL memory locks are per principal. Another principal's write
+// and read-set records proceed while one principal writes; a revocation in
+// the tenant waits for that writer, and a read waits for a revocation.
+func TestPostgresMemoryLockScopes(t *testing.T) {
+	db := postgresMigrationDB(t)
+	pg := db.b.(*PostgresStore)
+	ctx := context.Background()
+	tenant := fmt.Sprint("locks-", time.Now().UnixNano())
+	id, _, err := proof.LoadOrCreateIdentity(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := func() string { return time.Now().UTC().Format(time.RFC3339Nano) }
+	within := func(d time.Duration, fn func(context.Context) error) error {
+		c, cancel := context.WithTimeout(ctx, d)
+		defer cancel()
+		return fn(c)
+	}
+	// The holder is released on every exit: an open transaction would keep
+	// its connection, and closing the pool waits for it.
+	hold := func(l memoryLock) func() {
+		tx, err := pg.pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		release := sync.OnceFunc(func() { _ = tx.Rollback(ctx) })
+		t.Cleanup(release)
+		if err := l.acquire(ctx, tx); err != nil {
+			t.Fatal(err)
+		}
+		return release
+	}
+	row := MemoryEntryRow{ID: tenant + "-p2", Principal: "p2", SessionID: "S", BranchID: "main", Epoch: 1, EntryKind: "fact", Provenance: "untrusted_web", Content: "x", CreatedAt: now(), MetaJSON: `{"tenant":"` + tenant + `","origin":"src"}`}
+
+	release := hold(lockMemoryPrincipal(tenant, "p1"))
+	if err := within(5*time.Second, func(c context.Context) error { _, err := pg.InsertMemoryEntry(c, row, 256, 64, 16); return err }); err != nil {
+		t.Fatal("another principal's write waited:", err)
+	}
+	if err := within(5*time.Second, func(c context.Context) error {
+		return pg.RecordMemoryRead(c, tenant, "p2", "S", []string{row.ID}, now())
+	}); err != nil {
+		t.Fatal("read-set record waited for a writer:", err)
+	}
+	if err := within(300*time.Millisecond, func(c context.Context) error {
+		_, err := pg.RevokeMemoryOrigin(c, tenant, "src", id, "steward", now())
+		return err
+	}); err == nil {
+		t.Fatal("revocation did not wait for the tenant's writer")
+	}
+	release()
+
+	release = hold(lockMemoryTenant(tenant))
+	if err := within(300*time.Millisecond, func(c context.Context) error {
+		return pg.RecordMemoryRead(c, tenant, "p2", "S", []string{row.ID}, now())
+	}); err == nil {
+		t.Fatal("read-set record did not wait for a revocation")
+	}
+	release()
+	if _, err := pg.RevokeMemoryOrigin(ctx, tenant, "src", id, "steward", now()); err != nil {
+		t.Fatal(err)
 	}
 }

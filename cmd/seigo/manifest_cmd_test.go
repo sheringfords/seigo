@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -33,14 +34,38 @@ func TestManifestLocalCLI(t *testing.T) {
 	if err := json.Unmarshal([]byte(out), &st); err != nil || code != 0 || st.Observed == nil {
 		t.Fatal(out, code, err)
 	}
-	if _, code := output(t, func() int {
-		return cmdManifest([]string{"approve", "stdio:test", "--state", dir, "--digest", st.Observed.Digest})
-	}); code != 0 {
+	approve := func(typed string) int {
+		t.Helper()
+		ask := approveTerminal
+		defer func() { approveTerminal = ask }()
+		if typed != "-" {
+			approveTerminal = func() io.Reader { return strings.NewReader(typed) }
+		}
+		_, code := output(t, func() int {
+			return cmdManifest([]string{"approve", "stdio:test", "--state", dir, "--digest", st.Observed.Digest})
+		})
+		return code
+	}
+	// No terminal (a pipe or /dev/null under go test), a wrong prefix and an
+	// empty line all leave the target unpinned.
+	prefix := strings.TrimPrefix(st.Observed.Digest, "tm1:")[:manifestConfirmLen]
+	for _, typed := range []string{"-", "", "\n", "000000000000\n", st.Observed.Digest + "\n"} {
+		if approve(typed) == 0 {
+			t.Fatalf("approved without terminal confirmation: %q", typed)
+		}
+		if got, _ := admission.ReadManifest(context.Background(), be, "stdio:test"); got.Approved != nil {
+			t.Fatal("pinned without confirmation")
+		}
+	}
+	if code := approve(prefix + "\n"); code != 0 {
 		t.Fatal(code)
 	}
 	if _, err := admission.CheckManifest(context.Background(), be, "stdio:test", "read", st.Observed.Digest); err != nil {
 		t.Fatal(err)
 	}
+	ask := approveTerminal
+	defer func() { approveTerminal = ask }()
+	approveTerminal = func() io.Reader { return strings.NewReader(prefix + "\n") }
 	if _, code := output(t, func() int {
 		return cmdManifest([]string{"approve", "stdio:test", "--state", dir, "--digest", "tm1:stale"})
 	}); code == 0 {

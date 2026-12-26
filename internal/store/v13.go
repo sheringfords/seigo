@@ -37,7 +37,10 @@ func v13Migrations(postgres bool) []string {
 	} else {
 		stmts = append(stmts, `INSERT OR IGNORE INTO memory_origins(entry_id,tenant_id,origin) SELECT id,tenant_id,COALESCE(NULLIF(json_extract(COALESCE(NULLIF(meta_json,''),'{}'),'$.origin'),''),provenance) FROM memory_entries`)
 	}
-	return stmts
+	// Materialize legacy lineage once, across all tenants and principals.
+	// Later mutations keep it current within the scope they change.
+	q, _ := propagateMemorySQL(allMemory)
+	return append(stmts, q)
 }
 
 type memoryMeta struct {
@@ -47,6 +50,7 @@ type memoryMeta struct {
 	DerivedFrom []string `json:"derived_from"`
 }
 type memorySQL struct {
+	pg      bool
 	exec    func(string, ...any) error
 	count   func(string, ...any) (int, error)
 	strings func(string, ...any) ([][]string, error)
@@ -97,6 +101,7 @@ func pgPlaceholders(q string) string {
 }
 func pgMemorySQL(ctx context.Context, tx pgx.Tx) memorySQL {
 	return memorySQL{
+		pg:   true,
 		exec: func(q string, a ...any) error { _, err := tx.Exec(ctx, pgPlaceholders(q), a...); return err },
 		count: func(q string, a ...any) (n int, err error) {
 			err = tx.QueryRow(ctx, pgPlaceholders(q), a...).Scan(&n)
@@ -125,7 +130,63 @@ func pgMemorySQL(ctx context.Context, tx pgx.Tx) memorySQL {
 	}
 }
 
-const memoryMutationLock = `SELECT pg_advisory_xact_lock(7365696713)`
+// PostgreSQL memory locks form a hierarchy taken in a fixed order (global,
+// tenant, principal), so they cannot deadlock. Derivation edges never cross a
+// tenant or principal, and per-principal eviction stays inside one principal,
+// so writers for different principals run in parallel. Source revocation and
+// rollback fences lock one tenant. Pruning, import and unscoped quarantine
+// lock everything. Read-set recording holds only shared locks: it waits for a
+// revocation or fence in its tenant but never for another reader or writer.
+const (
+	memoryLockGlobal      = 7365696713
+	memoryLockTenantClass = 736569671
+)
+
+type memoryLock struct {
+	global          bool // exclusive over all memory
+	tenant          *string
+	tenantExclusive bool
+	principal       *string
+}
+
+func lockAllMemory() memoryLock { return memoryLock{global: true} }
+func lockMemoryTenant(t string) memoryLock {
+	t = normalizeMemoryTenant(t)
+	return memoryLock{tenant: &t, tenantExclusive: true}
+}
+func lockMemoryPrincipal(t, p string) memoryLock {
+	t = normalizeMemoryTenant(t)
+	return memoryLock{tenant: &t, principal: &p}
+}
+func lockMemoryReads(t string) memoryLock {
+	t = normalizeMemoryTenant(t)
+	return memoryLock{tenant: &t}
+}
+
+func (l memoryLock) acquire(ctx context.Context, tx pgx.Tx) error {
+	if l.global {
+		_, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, int64(memoryLockGlobal))
+		return err
+	}
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock_shared($1)`, int64(memoryLockGlobal)); err != nil {
+		return err
+	}
+	if l.tenant != nil {
+		fn := "pg_advisory_xact_lock_shared"
+		if l.tenantExclusive {
+			fn = "pg_advisory_xact_lock"
+		}
+		if _, err := tx.Exec(ctx, `SELECT `+fn+`($1::int4, hashtext($2))`, int32(memoryLockTenantClass), *l.tenant); err != nil {
+			return err
+		}
+	}
+	if l.principal != nil {
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('memory:' || $1))`, *l.principal); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
 func indexMemory(db memorySQL, r MemoryEntryRow) error {
 	n, err := db.count(`SELECT COUNT(*) FROM memory_origins WHERE entry_id=?`, r.ID)
@@ -180,14 +241,42 @@ func indexMemory(db memorySQL, r MemoryEntryRow) error {
 	return nil
 }
 
-// UNION, rather than UNION ALL, terminates even on corrupt cyclic legacy data.
-const propagateMemorySQL = `WITH RECURSIVE invalid(id) AS (
- SELECT id FROM memory_entries WHERE quarantined=1
- UNION SELECT d.child FROM memory_derivations d LEFT JOIN memory_entries p ON p.id=d.parent WHERE p.id IS NULL
- UNION SELECT d.child FROM memory_derivations d JOIN invalid i ON i.id=d.parent
- ) UPDATE memory_entries SET quarantined=1 WHERE grounded=0 AND id IN (SELECT id FROM invalid)`
+// memoryScope limits lineage propagation to the rows a mutation can change.
+type memoryScope struct{ column, value string }
 
-func propagateMemory(db memorySQL) error { return db.exec(propagateMemorySQL) }
+var allMemory = memoryScope{}
+
+func principalMemory(p string) memoryScope { return memoryScope{"principal", p} }
+func tenantMemory(t string) memoryScope    { return memoryScope{"tenant_id", t} }
+
+// invalidMemoryCTE lists live entries whose lineage reaches a quarantined or
+// missing ancestor. It starts from live children of such ancestors and walks
+// only live descendants, so its cost follows the live frontier and not the
+// quarantined history. A live descendant of a quarantined entry deeper in the
+// chain is itself a live child of a quarantined or missing parent, so nothing
+// is lost. filter is an SQL fragment over the seed child c. UNION, rather than
+// UNION ALL, terminates even on corrupt cyclic legacy data.
+func invalidMemoryCTE(filter string) string {
+	return `WITH RECURSIVE invalid(id) AS (
+ SELECT d.child FROM memory_derivations d JOIN memory_entries c ON c.id=d.child AND c.quarantined=0` + filter + `
+  LEFT JOIN memory_entries p ON p.id=d.parent WHERE p.id IS NULL OR p.quarantined=1
+ UNION SELECT d.child FROM memory_derivations d JOIN invalid i ON i.id=d.parent JOIN memory_entries c ON c.id=d.child AND c.quarantined=0
+ ) `
+}
+
+// propagateMemorySQL quarantines invalid entries in scope. It never rewrites a
+// row that is already quarantined.
+func propagateMemorySQL(sc memoryScope) (string, []any) {
+	if sc.column == "" {
+		return invalidMemoryCTE("") + `UPDATE memory_entries SET quarantined=1 WHERE grounded=0 AND quarantined=0 AND id IN (SELECT id FROM invalid)`, nil
+	}
+	return invalidMemoryCTE(" AND c."+sc.column+"=?") + `UPDATE memory_entries SET quarantined=1 WHERE grounded=0 AND quarantined=0 AND ` + sc.column + `=? AND id IN (SELECT id FROM invalid)`, []any{sc.value, sc.value}
+}
+
+func propagateMemory(db memorySQL, sc memoryScope) error {
+	q, args := propagateMemorySQL(sc)
+	return db.exec(q, args...)
+}
 
 // MemoryInfluence is evidence of a read, not proof that a later effect used it.
 type MemoryInfluence struct {
@@ -219,7 +308,7 @@ func revokeMemory(db memorySQL, tenant, origin string, id *proof.Identity, actor
 	if err := db.exec(sourceDescendants+`UPDATE memory_entries SET quarantined=1 WHERE grounded=0 AND tenant_id=? AND id IN(SELECT id FROM affected)`, tenant, origin, tenant); err != nil {
 		return proof.Event{}, err
 	}
-	if err := propagateMemory(db); err != nil {
+	if err := propagateMemory(db, tenantMemory(tenant)); err != nil {
 		return proof.Event{}, err
 	}
 	ids, err := db.strings(sourceDescendants+`SELECT id FROM memory_entries WHERE tenant_id=? AND quarantined=1 AND id IN(SELECT id FROM affected) ORDER BY id`, tenant, origin, tenant)
@@ -241,10 +330,10 @@ func revokeMemory(db memorySQL, tenant, origin string, id *proof.Identity, actor
 	err = db.exec(`INSERT INTO memory_revocations(tenant_id,origin,event_json) VALUES(?,?,?)`, tenant, origin, string(raw))
 	return ev, err
 }
+
+// recordMemoryRead does not propagate: every mutation materializes lineage in
+// its own transaction, so quarantined=0 is current for each id read.
 func recordMemoryRead(db memorySQL, tenant, principal, session string, ids []string, now string) error {
-	if err := propagateMemory(db); err != nil {
-		return err
-	}
 	var err error
 	now, err = fixedTime(now)
 	if err != nil {
@@ -270,24 +359,44 @@ const sourceDescendants = `WITH RECURSIVE affected(id) AS (
  UNION SELECT d.child FROM memory_derivations d JOIN affected a ON a.id=d.parent
  ) `
 
+// influenceSessionBatch bounds the bind parameters of one runs query.
+const influenceSessionBatch = 200
+
+// memoryInfluence loads only the runs of sessions that read an affected entry,
+// and decodes each of them once.
 func memoryInfluence(db memorySQL, tenant, origin string) ([]MemoryInfluence, error) {
 	rows, err := db.strings(sourceDescendants+`SELECT r.principal,r.session_id,r.memory_id,r.first_read_at FROM memory_reads r WHERE r.tenant_id=? AND r.memory_id IN(SELECT id FROM affected) ORDER BY r.session_id,r.memory_id`, tenant, origin, tenant)
 	if err != nil {
 		return nil, err
 	}
-	runs, err := db.strings(`SELECT id,principal_id,input_json,created_at FROM runs WHERE tenant_id=? ORDER BY created_at,id`, func() string {
-		if tenant == "" {
-			return "default"
-		}
-		return tenant
-	}())
-	if err != nil {
-		return nil, err
+	runTenant := tenant
+	if runTenant == "" {
+		runTenant = "default"
 	}
-	out := []MemoryInfluence{}
+	sessionExpr := `json_extract(input_json,'$._guard_session_id')`
+	if db.pg {
+		sessionExpr = `(input_json::jsonb->>'_guard_session_id')`
+	}
+	type runInfo struct {
+		id, principal string
+		at            time.Time
+	}
+	bySession := map[string][]runInfo{}
+	var sessions []string
 	for _, r := range rows {
-		read := MemoryInfluence{Principal: r[0], SessionID: r[1], MemoryID: r[2], FirstReadAt: r[3], RunIDs: []string{}}
-		readTime, err := time.Parse(time.RFC3339Nano, r[3])
+		if _, ok := bySession[r[1]]; !ok {
+			bySession[r[1]] = nil
+			sessions = append(sessions, r[1])
+		}
+	}
+	for len(sessions) > 0 {
+		batch := sessions[:min(len(sessions), influenceSessionBatch)]
+		sessions = sessions[len(batch):]
+		args := []any{runTenant}
+		for _, sess := range batch {
+			args = append(args, sess)
+		}
+		runs, err := db.strings(`SELECT id,principal_id,input_json,created_at FROM runs WHERE tenant_id=? AND `+sessionExpr+` IN (?`+strings.Repeat(",?", len(batch)-1)+`) ORDER BY created_at,id`, args...)
 		if err != nil {
 			return nil, err
 		}
@@ -300,15 +409,24 @@ func memoryInfluence(db memorySQL, tenant, origin string) ([]MemoryInfluence, er
 			if principal == "" {
 				principal = inputs["_seigo_submitter"]
 			}
-			if principal != read.Principal || inputs["_guard_session_id"] != read.SessionID {
-				continue
-			}
 			at, err := time.Parse(time.RFC3339Nano, run[3])
 			if err != nil {
 				return nil, err
 			}
-			if !at.Before(readTime) {
-				read.RunIDs = append(read.RunIDs, run[0])
+			sess := inputs["_guard_session_id"]
+			bySession[sess] = append(bySession[sess], runInfo{run[0], principal, at})
+		}
+	}
+	out := []MemoryInfluence{}
+	for _, r := range rows {
+		read := MemoryInfluence{Principal: r[0], SessionID: r[1], MemoryID: r[2], FirstReadAt: r[3], RunIDs: []string{}}
+		readTime, err := time.Parse(time.RFC3339Nano, r[3])
+		if err != nil {
+			return nil, err
+		}
+		for _, run := range bySession[read.SessionID] {
+			if run.principal == read.Principal && !run.at.Before(readTime) {
+				read.RunIDs = append(read.RunIDs, run.id)
 			}
 		}
 		out = append(out, read)
@@ -325,7 +443,7 @@ func (s *Store) RevokeMemoryOrigin(ctx context.Context, tenant, origin string, i
 	return
 }
 func (p *PostgresStore) RevokeMemoryOrigin(ctx context.Context, tenant, origin string, id *proof.Identity, actor, now string) (ev proof.Event, err error) {
-	err = p.memoryTransaction(ctx, func(db memorySQL) error {
+	err = p.memoryTransaction(ctx, lockMemoryTenant(tenant), func(db memorySQL) error {
 		var e error
 		ev, e = revokeMemory(db, tenant, origin, id, actor, now)
 		return e
@@ -338,27 +456,40 @@ func (s *Store) RecordMemoryRead(ctx context.Context, tenant, principal, session
 	})
 }
 func (p *PostgresStore) RecordMemoryRead(ctx context.Context, tenant, principal, session string, ids []string, now string) error {
-	return p.memoryTransaction(ctx, func(db memorySQL) error { return recordMemoryRead(db, tenant, principal, session, ids, now) })
-}
-func (s *Store) MemoryInfluence(ctx context.Context, tenant, origin string) (out []MemoryInfluence, err error) {
-	err = s.withImmediateTx(ctx, func(c *sql.Conn) error {
-		var e error
-		out, e = memoryInfluence(sqliteMemorySQL(ctx, c), tenant, origin)
-		return e
+	return p.memoryTransaction(ctx, lockMemoryReads(tenant), func(db memorySQL) error {
+		return recordMemoryRead(db, tenant, principal, session, ids, now)
 	})
-	return
 }
-func (p *PostgresStore) MemoryInfluence(ctx context.Context, tenant, origin string) (out []MemoryInfluence, err error) {
-	err = p.memoryTransaction(ctx, func(db memorySQL) error { var e error; out, e = memoryInfluence(db, tenant, origin); return e })
-	return
+
+// MemoryInfluence is a read-only report. It takes no write lock and uses one
+// read snapshot, so it never stalls memory traffic.
+func (s *Store) MemoryInfluence(ctx context.Context, tenant, origin string) ([]MemoryInfluence, error) {
+	c, err := s.rdb.Conn(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = c.Close() }()
+	if _, err := c.ExecContext(ctx, "BEGIN"); err != nil {
+		return nil, err
+	}
+	defer func() { _, _ = c.ExecContext(context.Background(), "ROLLBACK") }()
+	return memoryInfluence(sqliteMemorySQL(ctx, c), tenant, origin)
 }
-func (p *PostgresStore) memoryTransaction(ctx context.Context, fn func(memorySQL) error) error {
+func (p *PostgresStore) MemoryInfluence(ctx context.Context, tenant, origin string) ([]MemoryInfluence, error) {
+	tx, err := p.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	return memoryInfluence(pgMemorySQL(ctx, tx), tenant, origin)
+}
+func (p *PostgresStore) memoryTransaction(ctx context.Context, lock memoryLock, fn func(memorySQL) error) error {
 	tx, err := p.pool.Begin(ctx)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	if _, err := tx.Exec(ctx, memoryMutationLock); err != nil {
+	if err := lock.acquire(ctx, tx); err != nil {
 		return err
 	}
 	if err := fn(pgMemorySQL(ctx, tx)); err != nil {
@@ -401,5 +532,5 @@ func indexImportedMemory(db memorySQL) error {
 	if err := db.exec(`UPDATE memory_entries SET quarantined=1 WHERE grounded=0 AND id IN(SELECT o.entry_id FROM memory_origins o JOIN memory_revocations r ON r.tenant_id=o.tenant_id AND r.origin=o.origin)`); err != nil {
 		return err
 	}
-	return propagateMemory(db)
+	return propagateMemory(db, allMemory)
 }
