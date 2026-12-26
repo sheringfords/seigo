@@ -90,4 +90,20 @@ func TestSignoffItem2_EngineAbsentProbeRefusedBeforeQuiescence(t *testing.T) {
 	if err != nil || got.State != StateUncertain {
 		t.Fatalf("run must stay UNCERTAIN before quiescence, got state=%v err=%v", got.State, err)
 	}
+
+	// Asked for a verdict, the probe gives none until the request can no longer
+	// arrive.
+	if _, err := eng.AutoReconcile(context.Background(), "run-q1"); !errors.Is(err, ErrNotQuiescent) {
+		t.Fatalf("auto-reconciled as absent before quiescence: %v", err)
+	}
+	if got, err := st.GetRunByID(context.Background(), "run-q1"); err != nil || got.State != StateUncertain {
+		t.Fatalf("state=%v err=%v", got.State, err)
+	}
+	eng.Now = func() time.Time { return time.Now().Add(30*time.Second + config.DefaultQuiescenceGrace) }
+	if _, err := eng.AutoReconcile(context.Background(), "run-q1"); err != nil {
+		t.Fatalf("after quiescence: %v", err)
+	}
+	if got, err := st.GetRunByID(context.Background(), "run-q1"); err != nil || got.State == StateUncertain {
+		t.Fatalf("state=%v err=%v", got.State, err)
+	}
 }

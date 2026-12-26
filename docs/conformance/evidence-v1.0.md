@@ -664,6 +664,69 @@ same key as the HTTP-MCP route (§2.12).
 | Index that is being built is replaced | SP3 | `shadow.TestOnlinePending` |
 | Migration drops the fraction of a time | I3 | `store.TestV12RewritesStoredTimes` |
 | Plain health check names the version | I3 | `server.TestPlainHealthIsCheapAndDeepHealthIsForOperators` |
+| Unknown compensation error counts as not applied | B4 | `tx.TestUnknownCompensationErrorIsUncertain` |
+| Timeout of an inverse counts as a refusal | B4 | `tx.TestUnknownCompensationErrorIsUncertain` |
+| Order around the pivot is not in the DAG | B4 | `tx.TestPivotOrderIsEnforcedOnExecution` |
+| Step without an inverse before a pivot | B4 | `tx.TestPivotOrderIsEnforcedOnExecution` |
+| Compensation does not look at the pivot or at open runs | B4 | `tx.TestPivotBlocksBothRecoveries` |
+| Repair does not look at the pivot or at open runs | B4 | `tx.TestPivotBlocksBothRecoveries` |
+| Pivot with an unknown outcome counts as not run | B4 | `tx.TestPivotBlocksBothRecoveries` |
+| Caller's word that a pivot failed is enough | B4 | `tx.TestPivotBlocksBothRecoveries` |
+| Run found by its operation key is ignored | B4 | `tx.TestStepInFlightHoldsCompensation` |
+| Two steps with one operation key | I11 | `tx.TestAttachRun` |
+| Attached run is replaced while it may act | B4 | `tx.TestAttachRun` |
+| Another run commits the step of an attached one | I11 | `tx.TestAttachRun` |
+| Retained step loses what it was built on | B4 | `tx.TestRetainedDependentHoldsRepair` |
+| New compensation key while the old request may arrive | B4 | `tx.TestNoNewKeyInsideTheSettlingWindow` |
+| Opposite resolution after a crash | B4 | `tx.TestResolutionSurvivesCrashBetweenRunAndSaga` |
+| Resolution is not recorded before the run is settled | B4 | `tx.TestResolutionSurvivesCrashBetweenRunAndSaga` |
+| Resolution calls an inverse applied that failed | B4 | `tx.TestSettleIsSymmetric` |
+| Earlier attempt without an outcome is settled over | B4 | `tx.TestSettleIsSymmetric` |
+| Operator settles a request that may still arrive | I2 | `engine.TestCrashWhileDispatchedTransitionsToUncertainAndBlocksReplay` |
+| Probe settles a request that may still arrive | I2 | `engine.TestSignoffItem2_EngineAbsentProbeRefusedBeforeQuiescence` |
+| State changes and its event is lost | I3 | `store.TestAtomicAdmissionSQLite` |
+| Event of another run beside a state change | I3 | `store.TestAtomicAdmissionSQLite` |
+| Witness of a state that no signed event shows | EW | `cmd/seigo.TestWitnessExportRefusals` |
+| Malformed row ends the sweep | I3 | `server.TestSweepSkipsMalformedRows` |
+| Two guard kernels in one process | I4 | `server.TestServerSharesGuardKernel` |
+| Operation key is not bound to its sender | I11 | `server.TestTxSeesRunsOfOpenSteps` |
+| Cache key rounds large integers | I7 | `speculate.TestT13_ArgumentsKeepEveryDigit` |
+| Stdio proxy records the clock of the machine | I3 | `proxy.TestStdioProxyHasOneClock` |
+| Credential of a child opens the API of its parent | I7 | `server.TestChildCredentialIsConfined` |
+| Child names another scope | I7 | `server.TestChildCredentialIsConfined` |
+| Child calls without its own scope | I7 | `server.TestChildCredentialIsConfined` |
+| Read of a child taints its parent | I7 | `server.TestChildCredentialIsConfined` |
+| Store keeps the credential of a child | I7 | `server.TestChildCredentialIsConfined` |
+| Any secret opens a child scope | I7 | `server.TestChildCredentialEnds` |
+| Credential of a child outlives its scope | I7 | `server.TestChildCredentialEnds` |
+| Credential of a child outlives its principal | I7 | `server.TestChildCredentialEnds` |
+| Child and parent share their keys | I11 | `server.TestChildRunsAreNotTheParents` |
+| Parent reads the runs of its child | I7 | `server.TestChildRunsAreNotTheParents` |
+| Parent sees what its child observed | I7 | `server.TestLabelCeiling` |
+| Exit tells what the child observed | I7 | `server.TestLabelCeiling` |
+| Restriction of the parent tells what its child observed | I7 | `server.TestLabelCeiling` |
+| Child observes labels above its ceiling | I7 | `server.TestLabelCeiling` |
+| Child calls a target whose answer it must not have | I7 | `server.TestLabelCeiling` |
+| Caller invents a label name | I7 | `server.TestLabelsMustBeRegistered` |
+| Child quarantines its parent | I7 | `server.TestChildCannotQuarantineItsParent` |
+| Answer of a write carries no labels | I7 | `server.TestDurableAnswersCarryOutputLabels` |
+| Answer goes out although its labels were not stored | I7 | `server.TestDurableAnswersCarryOutputLabels` |
+| Answer read again carries no labels | I7 | `server.TestDurableAnswersCarryOutputLabels` |
+| Reader learns how many hidden memories there are | I8 | `memory.TestT12_HiddenTaintIsNotCounted` |
+| Restored database revives a spent approval token | I5 | `server.TestRestoredDatabaseDoesNotReviveAuthority` |
+| Restored database revives a spent lease | I4 | `server.TestRestoredDatabaseDoesNotReviveAuthority` |
+| Lease of another incarnation is attenuated | I4 | `server.TestRestoredDatabaseDoesNotReviveAuthority` |
+| Sweep does not report its leadership | I4 | `server.TestSweepRenewsAuthorityAfterFailover` |
+| Regained leadership keeps its incarnation | I4 | `authority.TestLeadershipAndIncarnation` |
+| Takeover keeps the incarnation of the other server | I4 | `authority.TestLeadershipAndIncarnation` |
+| Database behind its checkpoint is served | I4 | `authority.TestCheckpointFindsARestoredDatabase` |
+| Checkpoint does not see a backup of the same incarnation | I4 | `authority.TestCheckpointFindsARestoredDatabase` |
+| Lost checkpoint goes unnoticed | I4 | `authority.TestCheckpointFindsARestoredDatabase` |
+| Any answer accepts a restored database | I4 | `authority.TestCheckpointFindsARestoredDatabase` |
+| Running leader works on with a restored database | I4 | `authority.TestCheckpointFindsARestoredDatabase` |
+| Slow clock numbers an incarnation again | I4 | `authority.TestClockBehindTheCheckpoint` |
+| Start does not raise the incarnation | I4 | `authority.TestEveryStartIsANewIncarnation` |
+| Incarnations count from one again after a restore | I4 | `authority.TestEveryStartIsANewIncarnation` |
 
 SP1 to SP5 belong to Shadow Production (§2.11): SP1 steward authority, SP2
 nothing is promoted unverified, SP3 a refusal leaves production unchanged, SP4

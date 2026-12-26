@@ -318,9 +318,9 @@ const (
 
 // ChildScope is one disposable child scope.
 type ChildScope struct {
-	ID            string    `json:"id"`
-	Principal     string    `json:"principal"`
-	ParentSession string    `json:"parent_session"`
+	ID            string `json:"id"`
+	Principal     string `json:"principal"`
+	ParentSession string `json:"parent_session"`
 	// Labels is what the child has observed. Only the scope's events may show
 	// it; everything else goes by Ceiling.
 	Labels LabelSet `json:"labels"`
