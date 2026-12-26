@@ -201,6 +201,11 @@ func (m *Manager) busy(s *Session) bool { return s.Op != nil && m.Now().Before(s
 // claim starts a long operation. A session left in a transient state by a
 // crash can be claimed again when the old claim has expired.
 func (m *Manager) claim(ctx context.Context, id, name, state string, limit time.Duration, from ...string) (*Session, string, error) {
+	return m.claimIf(ctx, id, name, state, limit, func(*Session) error { return nil }, from...)
+}
+
+// claimIf is claim with one more condition, asked in the same transaction.
+func (m *Manager) claimIf(ctx context.Context, id, name, state string, limit time.Duration, may func(*Session) error, from ...string) (*Session, string, error) {
 	nonce := randomHex(8)
 	s, err := m.update(ctx, id, "", func(s *Session) error {
 		if m.busy(s) {
@@ -208,6 +213,9 @@ func (m *Manager) claim(ctx context.Context, id, name, state string, limit time.
 		}
 		if !slices.Contains(from, s.State) {
 			return fmt.Errorf("%w (it is %s)", ErrState, s.State)
+		}
+		if err := may(s); err != nil {
+			return err
 		}
 		s.Op = &operation{Name: name, From: s.State, Nonce: nonce, Expires: m.Now().Add(limit + claimMargin)}
 		s.State = state

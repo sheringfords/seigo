@@ -66,6 +66,9 @@ func newFleet(t *testing.T, command ...string) *shadowWorld {
 func (w *shadowWorld) call(who, method, path, body string) shadowReply {
 	r := httptest.NewRequest(method, path, strings.NewReader(body))
 	r.Header.Set("Authorization", "Bearer tok-"+who)
+	if session, ok := strings.CutSuffix(path, "/promote"); ok {
+		r.Header.Set("X-Seigo-Seen-Witness", w.witness("Bearer tok-"+who, session))
+	}
 	rec := httptest.NewRecorder()
 	w.srv.ServeHTTP(rec, r)
 	return parseShadowReply(rec.Code, rec.Body.Bytes())

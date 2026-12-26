@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,10 +14,15 @@ import (
 	"github.com/sheringfords/seigo/internal/change"
 	"github.com/sheringfords/seigo/internal/engine"
 	"github.com/sheringfords/seigo/internal/proof"
+	"github.com/sheringfords/seigo/internal/shadow"
 	"github.com/sheringfords/seigo/internal/store"
 )
 
 // One set of commands decides about calls and shadow sessions of a server.
+type readerFunc func([]byte) (int, error)
+
+func (f readerFunc) Read(p []byte) (int, error) { return f(p) }
+
 func TestChangeCommandsOnAServer(t *testing.T) {
 	t.Setenv("TMPDIR", t.TempDir())
 	t.Chdir(t.TempDir())
@@ -64,6 +70,45 @@ func TestChangeCommandsOnAServer(t *testing.T) {
 		if text := do(0, "verify", session); !strings.Contains(text, "ready to promote") {
 			t.Errorf("%s", text)
 		}
+		// A promotion names what the steward looked at.
+		terminal := approveTerminal
+		defer func() { approveTerminal = terminal }()
+		approveTerminal = func() io.Reader { return nil }
+		if text := do(1, "approve", session); !strings.Contains(text, "--witness") {
+			t.Errorf("%s", text)
+		}
+		if text := do(1, "shadow", "promote", session); !strings.Contains(text, "witness_required") {
+			t.Errorf("%s", text)
+		}
+		do(1, "approve", session, "--witness", "c2ln")
+		do(1, "shadow", "promote", "--witness", "c2ln", session)
+		do(2, "approve", held, "--witness", "c2ln")
+		do(2, "shadow", "verify", "--witness", "c2ln", session)
+		var shown change.Detail
+		if err := json.Unmarshal([]byte(do(0, "show", session, "--json")), &shown); err != nil || shown.Session.State != shadow.StateVerified {
+			t.Errorf("%+v %v", shown.Session, err)
+			return
+		}
+		seen := shown.Session.Witness.Signature
+		approveTerminal = func() io.Reader { return strings.NewReader("no\n") }
+		if text := do(1, "approve", session); !strings.Contains(text, "ADD COLUMN note") || !strings.Contains(text, seen) {
+			t.Errorf("%s", text)
+		}
+		// It is verified again while the steward reads: what they typed is about
+		// the witness that they saw.
+		approveTerminal = func() io.Reader {
+			return readerFunc(func(p []byte) (int, error) {
+				var s shadow.Session
+				if err := askAs(d.tokens["release-manager"], d.base, "/v1/shadow/sessions/"+session+"/verify", decideTimeout, http.MethodPost, nil, &s); err != nil || s.Witness.Signature == seen {
+					t.Errorf("not verified again: %v", err)
+				}
+				return copy(p, session+"\n"), nil
+			})
+		}
+		if text := do(1, "approve", session); !strings.Contains(text, "session_changed") {
+			t.Errorf("%s", text)
+		}
+		approveTerminal = func() io.Reader { return strings.NewReader(session + "\n") }
 		if text := do(0, "approve", session); !strings.Contains(text, "PROMOTED") {
 			t.Errorf("%s", text)
 		}

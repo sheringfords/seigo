@@ -101,6 +101,11 @@ def main():
                 sys.exit(f"seigo shadow {args}: exit {p.returncode}\n{p.stdout}\n{p.stderr}")
             return json.loads(p.stdout)
 
+        def promote(sid, ok=True):
+            """The steward looks at the session and names the witness that they saw."""
+            seen = (shadow("steward-tok", "status", sid).get("witness") or {}).get("signature", "")
+            return shadow("steward-tok", "promote", "--witness", seen, sid, ok=ok)
+
         def refund(sid, key, amount=2500, path="v1/refunds", base=None):
             req = urllib.request.Request(base or f"{url}/v1/shadow/sessions/{sid}/api/stripe/{path}", method="POST",
                                          data=json.dumps({"invoice": 2, "amount": amount}).encode(),
@@ -140,7 +145,7 @@ def main():
         check("the same refund under a new key is refused", refund(sid, "refund-2-again"), 403)
         for f in shadow("steward-tok", "verify", sid, ok=False)["session"]["last_verification"]["failures"]:
             print("    blocked:", f)
-        check("promotion is impossible", shadow("steward-tok", "promote", sid, ok=False)["error"], "wrong_state")
+        check("promotion is impossible", promote(sid, ok=False)["error"], "wrong_state")
 
         step("Mistake 2: main moves, and the merge is clean but the combined code is broken")
         (clone / "migrations" / "002_refunds.sql").write_text(
@@ -183,7 +188,8 @@ def main():
         check("production is still untouched", production(), before)
 
         step("The steward promotes")
-        done = shadow("steward-tok", "promote", sid)
+        check("nothing is promoted without naming what was looked at", shadow("steward-tok", "promote", sid, ok=False)["error"], "witness_required")
+        done = promote(sid)
         check("promoted", done["state"], "PROMOTED")
         shadow("steward-tok", "promote", sid)  # repeating it changes nothing
         ref, rows, cols, requests = production()
@@ -200,7 +206,7 @@ def main():
         shadow("agent-tok", "changes", sid, root / "credit.sql")
         check("the refund is simulated", refund(sid, "credit-3", amount=1000), 200)
         check("verified", shadow("agent-tok", "verify", sid)["state"], "VERIFIED")
-        check("promoted", shadow("steward-tok", "promote", sid)["state"], "PROMOTED")
+        check("promoted", promote(sid)["state"], "PROMOTED")
         check("the credit is applied and the API was called once more", (production()[1], stripe["requests"]), ((3, 18500), 2))
 
         step("A steward steps in once; Seigo refuses the same mistake from then on")
@@ -213,7 +219,7 @@ def main():
         record = shadow("steward-tok", "disengage", "--session", first, "--reason", "refund_too_large")
         (root / "rule.json").write_text('{"where": ["amount > 3000"]}')
         shadow("steward-tok", "rule", "--kind", "api", "--spec", root / "rule.json", record["id"])
-        check("the other verified session is refused", shadow("steward-tok", "promote", in_flight, ok=False)["error"], "witness_invalid")
+        check("the other verified session is refused", promote(in_flight, ok=False)["error"], "witness_invalid")
         for f in shadow("agent-tok", "verify", credit(3500), ok=False)["session"]["last_verification"]["failures"]:
             print("    blocked:", f)
         check("a smaller refund still passes", shadow("agent-tok", "verify", credit(100))["state"], "VERIFIED")

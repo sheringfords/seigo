@@ -234,8 +234,9 @@ func (c *Client) Observe(ctx context.Context, call Call, auth Authority, extra .
 	return r, err
 }
 
-// JSON sends a request to one of Seigo's own routes.
-func (c *Client) JSON(ctx context.Context, method, path string, in any, out any) (int, error) {
+// JSON sends a request to one of Seigo's own routes. extra are more headers, as
+// names and values.
+func (c *Client) JSON(ctx context.Context, method, path string, in any, out any, extra ...string) (int, error) {
 	var body []byte
 	if in != nil {
 		var err error
@@ -243,7 +244,11 @@ func (c *Client) JSON(ctx context.Context, method, path string, in any, out any)
 			return 0, err
 		}
 	}
-	resp, raw, err := c.send(ctx, method, path, http.Header{}, body)
+	h := http.Header{}
+	for i := 0; i+1 < len(extra); i += 2 {
+		h.Set(extra[i], extra[i+1])
+	}
+	resp, raw, err := c.send(ctx, method, path, h, body)
 	if err != nil {
 		return 0, err
 	}

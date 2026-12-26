@@ -38,6 +38,7 @@ var (
 	ErrWitness     = errors.New("shadow: the witness is missing, invalid or no longer matches; verify again")
 	ErrEvidence    = errors.New("shadow: an external test engine has not passed this candidate")
 	ErrChanged     = errors.New("shadow: the session was verified again since you looked at it; look at it again")
+	ErrUnseen      = errors.New("shadow: say which verification you looked at: send the signature of its witness in X-Seigo-Seen-Witness (seigo approve shows it and asks, --witness names it)")
 	ErrNotApplied  = errors.New("shadow: promotion refused; production is unchanged")
 	// ErrLocalVerify and ErrVerifyRole guard the unsandboxed verify command.
 	ErrLocalVerify = errors.New("shadow: running the verification command on this server is disabled (start it with --allow-local-shadow-verify; the command is not sandboxed)")
@@ -76,8 +77,9 @@ type Caller struct {
 	Enforced  bool // false when the server runs without authentication
 	// Enrollment identifies the workload's current device enrollment, if any.
 	Enrollment string
-	// SeenWitness is the signature of the witness that a steward decided about,
-	// if they said so. Promote refuses a candidate that was verified since.
+	// SeenWitness is the signature of the witness that a steward decided about.
+	// Promote starts nothing without it, and refuses a candidate that was
+	// verified since.
 	SeenWitness string
 }
 
