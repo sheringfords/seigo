@@ -114,7 +114,67 @@ func TestRestoredDatabaseDoesNotReviveAuthority(t *testing.T) {
 	}
 }
 
-// The leader's sweep begins an incarnation when it regains the leadership.
+// Without a checkpoint that can be written, no lease is issued or spent and no
+// approval token is made or taken, and the sweep goes on.
+func TestUnwritableCheckpointStopsAuthority(t *testing.T) {
+	ctx := context.Background()
+	base, applied := phaseCUpstream(t)
+	dir := filepath.Join(t.TempDir(), "anchor")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	e, _ := openPhaseC(t, t.TempDir(), base, applied, func(o *Options) {
+		gatedMod(base)(o)
+		o.Authority = authority.New(o.Store, filepath.Join(dir, "checkpoint.json"), func() time.Time { return now })
+		if err := o.Authority.Start(ctx, 0); err != nil {
+			t.Fatal(err)
+		}
+	})
+	_, out := e.req(t, "POST", "/proxy/gated/pay", childParent, `{"n":1}`, nil)
+	id, _ := out["run_id"].(string)
+	_, out = e.req(t, "POST", "/v1/runs/"+id+"/approval-token", "operator-test-token", "", nil)
+	token, _ := out["approval_token"].(string)
+	want := lease.Lease{AllowedActions: []string{"pay"}, MaxCalls: 1, ExpiresAt: time.Now().Add(time.Hour).UTC().Format(time.RFC3339Nano)}
+	l, err := e.s.leases.Issue(want)
+	if err != nil || token == "" {
+		t.Fatalf("control: %v %v", err, out)
+	}
+	if err := os.Rename(dir, dir+".away"); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(time.Hour)
+	if err := e.s.Sweep(ctx, store.Leadership{Owner: "me", Epoch: 1, ExpiresAt: time.Now().Add(time.Minute)}); err != nil {
+		t.Fatalf("the sweep stopped: %v", err)
+	}
+	approve := func() int {
+		st, _ := e.req(t, "POST", "/v1/runs/"+id+"/approve", "operator-test-token", `{"approval_token":"`+token+`"}`, nil)
+		return st
+	}
+	if err := e.s.leases.AuthorizeAndConsume(l, "pay", "", 0); err == nil {
+		t.Error("a lease was spent")
+	}
+	if _, err := e.s.leases.Issue(want); err == nil {
+		t.Error("a lease was issued")
+	}
+	if st := approve(); st == http.StatusOK || applied.Load() != 0 {
+		t.Errorf("an approval token was taken: %d", st)
+	}
+	if st, _ := e.req(t, "POST", "/v1/runs/"+id+"/approval-token", "operator-test-token", "", nil); st == http.StatusOK {
+		t.Error("an approval token was made")
+	}
+	if err := os.Rename(dir+".away", dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.s.leases.AuthorizeAndConsume(l, "pay", "", 0); err != nil {
+		t.Errorf("the lease with the checkpoint back: %v", err)
+	}
+	if st := approve(); st != http.StatusOK {
+		t.Errorf("the approval token with the checkpoint back: %d", st)
+	}
+}
+
+// The leader's sweep begins an incarnation when another server may have led.
 func TestSweepRenewsAuthorityAfterFailover(t *testing.T) {
 	ctx := context.Background()
 	base, applied := phaseCUpstream(t)
@@ -139,7 +199,10 @@ func TestSweepRenewsAuthorityAfterFailover(t *testing.T) {
 	if again := sweep(1); again != first {
 		t.Fatalf("incarnation %d became %d under one leadership", first, again)
 	}
-	if after := sweep(3); after <= first {
-		t.Fatalf("incarnation %d after the leadership was lost and regained, %d before", after, first)
+	if again := sweep(2); again != first {
+		t.Fatalf("incarnation %d became %d though nobody else led", first, again)
+	}
+	if after := sweep(4); after <= first {
+		t.Fatalf("incarnation %d after another server led, %d before", after, first)
 	}
 }

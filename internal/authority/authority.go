@@ -1,12 +1,11 @@
 // Package authority numbers the lives of one Seigo store. Leases and approval
 // tokens are signed, so they stay valid outside the database, while what was
-// spent of them is only inside it. A database that is restored from a backup, or
-// a standby that is promoted without the last transactions, forgets what was
-// spent, and a spent token would work again.
+// spent of them is only inside it. A database that is restored from a backup
+// forgets what was spent, and a spent token would work again.
 //
 // Every lease and approval token therefore names the incarnation that issued
 // it, and is good for that incarnation only. seigo serve begins a new one when
-// it starts and when it takes over or regains the leadership of the store. An
+// it starts, and when it leads the store after another server did. An
 // incarnation is larger than the one before and not below the current time in
 // milliseconds, so that a restored database does not number again what it has
 // forgotten.
@@ -14,7 +13,9 @@
 // The number is in the same database, so by itself it cannot show that the
 // database went back. For that the operator keeps a checkpoint outside of it: a
 // file with the last incarnation and a mark that the leader raises about once a
-// minute. A database that is behind its checkpoint is refused.
+// minute. A database that is behind its checkpoint is refused. The checkpoint is
+// also the only thing that shows when a database went back under a running
+// server, as when a standby is promoted without the last transactions.
 package authority
 
 import (
@@ -64,7 +65,10 @@ type Authority struct {
 	mark     uint64 // the last one that this process wrote
 	markedAt time.Time
 	epoch    uint64 // the leadership that was reported to Lead last
+	entered  bool   // that leadership has not been compared with the store yet
+	gap      bool   // somebody else may have led before it
 	rewound  bool
+	unsaved  bool // the checkpoint file is behind mark
 }
 
 // New returns the Authority of be. path is the checkpoint file, or "".
@@ -77,11 +81,19 @@ func New(be store.Backend, path string, now func() time.Time) *Authority {
 
 // Current returns the incarnation in force. It is 0 for a store that no server
 // has started on. A store that is behind what this process has seen is
-// ErrRewound, for good.
+// ErrRewound, for good. While the checkpoint cannot be written there is no
+// incarnation to go by: what is spent now would be missing from it.
 func (a *Authority) Current(ctx context.Context) (uint64, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return a.current(ctx)
+	n, err := a.current(ctx)
+	if err == nil && a.unsaved {
+		err = a.write() // not left to the leader, which may be another server
+	}
+	if err != nil {
+		return 0, err
+	}
+	return n, nil
 }
 
 func (a *Authority) current(ctx context.Context) (uint64, error) {
@@ -188,7 +200,9 @@ func (a *Authority) Start(ctx context.Context, accept uint64) error {
 	case a.path == "":
 	case known == nil && a.mark > 0 && accept != n:
 		return fmt.Errorf("the database was used with an authority checkpoint, but there is none at %s. Put it back. If it is lost, make sure that the database was not restored from a backup, and then start once with --accept-restored-database %d", a.path, n)
-	case known == nil && (a.mark > 0 || accept == 0):
+	case known == nil && a.mark == 0 && accept != 0:
+		return fmt.Errorf("--accept-restored-database was given, but there is no authority checkpoint at %s and the database was never used with one; remove the flag", a.path)
+	case known == nil:
 	case n < known.Incarnation || a.mark < known.Mark:
 		if accept != known.Incarnation {
 			return fmt.Errorf("%w (%s): it has incarnation %d and mark %d, the checkpoint has %d and %d. It was restored from a backup, or it is another database. "+
@@ -211,29 +225,35 @@ func (a *Authority) Start(ctx context.Context, accept uint64) error {
 }
 
 // Lead is called by the leader of the store before it works, with the epoch of
-// its leadership. A leadership that begins while another server's incarnation is
-// in force, or after this process lost it, begins a new one: in between, the
-// database may have been replaced.
+// its leadership. A new incarnation begins if another server's is in force, or if
+// another server may have led since this one did. An epoch follows directly on the
+// last one of this process if nobody else led in between. That happens after every
+// sweep that fails, and must not end the leases of all servers.
 func (a *Authority) Lead(ctx context.Context, epoch uint64) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.own == 0 {
 		return nil // not started: nothing here issues under an incarnation
 	}
+	// Noted before anything can fail, or the next epoch would look like a gap.
+	if epoch != a.epoch {
+		a.gap = a.gap || a.epoch != 0 && epoch != a.epoch+1
+		a.epoch, a.entered = epoch, true
+	}
 	n, err := a.current(ctx)
 	if err != nil {
 		return err
 	}
-	if epoch != a.epoch {
-		if a.epoch != 0 || n != a.own {
+	if a.entered {
+		if a.gap || n != a.own {
 			if err := a.begin(ctx); err != nil {
 				return err
 			}
-			a.markedAt = time.Time{}
 		}
-		a.epoch = epoch
+		a.entered, a.gap = false, false
+		a.markedAt = time.Time{} // compare the mark now
 	}
-	if a.path == "" || a.now().Sub(a.markedAt) < markInterval {
+	if a.path == "" || !a.unsaved && a.now().Sub(a.markedAt) < markInterval {
 		return nil
 	}
 	mark, err := a.readKV(ctx, markKey)
@@ -243,6 +263,9 @@ func (a *Authority) Lead(ctx context.Context, epoch uint64) error {
 	if mark < a.mark {
 		a.rewound = true
 		return fmt.Errorf("%w: mark %d after %d", ErrRewound, mark, a.mark)
+	}
+	if a.unsaved {
+		return a.write()
 	}
 	return a.save(ctx)
 }
@@ -257,15 +280,21 @@ func (a *Authority) save(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	a.mark, a.unsaved = mark, true
+	return a.write()
+}
+
+// write puts what is known into the checkpoint.
+func (a *Authority) write() error {
 	now := a.now()
-	raw, err := json.Marshal(Checkpoint{Schema: fileSchema, Incarnation: a.seen, Mark: mark, UpdatedAt: now.UTC().Format(time.RFC3339)})
+	raw, err := json.Marshal(Checkpoint{Schema: fileSchema, Incarnation: a.seen, Mark: a.mark, UpdatedAt: now.UTC().Format(time.RFC3339)})
 	if err != nil {
 		return err
 	}
 	if err := writeFile(a.path, append(raw, '\n')); err != nil {
 		return fmt.Errorf("write the authority checkpoint: %w", err)
 	}
-	a.mark, a.markedAt = mark, now
+	a.unsaved, a.markedAt = false, now
 	return nil
 }
 

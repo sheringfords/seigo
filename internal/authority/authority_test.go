@@ -108,18 +108,133 @@ func TestLeadershipAndIncarnation(t *testing.T) {
 		if got := lead(a, 2); got != n {
 			t.Fatal("a sweep of the same leadership began an incarnation")
 		}
-		regained := lead(a, 3)
-		if regained <= n {
-			t.Fatal("a regained leadership kept its incarnation")
+		if got := lead(a, 3); got != n {
+			t.Fatal("a leadership that nobody else had in between began an incarnation")
+		}
+		if got := lead(a, 5); got <= n {
+			t.Fatal("an incarnation survived the leadership of another server")
+		}
+		n = current(a)
+		if got := lead(a, 4); got <= n {
+			t.Fatal("an incarnation survived a leadership with an older epoch")
 		}
 		b, nb := e.start("", 0)
-		na := lead(a, 4)
+		na := lead(a, 5)
 		if na <= nb {
 			t.Fatal("taking over from another server kept that server's incarnation")
 		}
-		if got := lead(b, 5); got <= na {
+		if got := lead(b, 6); got <= na {
 			t.Fatal("a first leadership after another server's kept that server's incarnation")
 		}
+	})
+}
+
+// A sweep that fails gives the leadership up, and the same server takes it again
+// a moment later. Nobody else led, so what it issued stays good. This runs the
+// real leader loop.
+func TestFailedSweepKeepsTheIncarnation(t *testing.T) {
+	both(t, func(t *testing.T, e *env) {
+		ctx := context.Background()
+		a, n := e.start(e.file, 0)
+		gone, cancel := context.WithCancel(ctx)
+		cancel()
+		leader, err := store.NewLeader(e.be, "sweep", time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		errSweep := errors.New("database is locked")
+		var epochs []uint64
+		run := func(by *store.Leader, lead func(epoch uint64) error) {
+			t.Helper()
+			err := store.LeaderLoop(ctx, by, time.Millisecond, func(_ context.Context, l store.Leadership) error {
+				epochs = append(epochs, l.Epoch)
+				if err := lead(l.Epoch); err != nil {
+					t.Error(err)
+				}
+				return errSweep
+			})
+			if !errors.Is(err, errSweep) {
+				t.Fatalf("leader loop: %v", err)
+			}
+		}
+		works := func(epoch uint64) error { return a.Lead(ctx, epoch) }
+		run(leader, works)
+		run(leader, works)
+		// The store may fail for the authority as well.
+		run(leader, func(epoch uint64) error {
+			if a.Lead(gone, epoch) == nil {
+				return errors.New("control: Lead worked without a database")
+			}
+			return nil
+		})
+		run(leader, works)
+		if len(epochs) != 4 || epochs[3] != epochs[0]+3 {
+			t.Fatalf("control: the leadership was not taken again each time: epochs %v", epochs)
+		}
+		if got, err := a.Current(ctx); err != nil || got != n {
+			t.Fatalf("incarnation %d became %d %v through failed sweeps", n, got, err)
+		}
+		// Another server leads in between, and the first one does not see it.
+		other, err := store.NewLeader(e.be, "sweep", time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		run(other, func(uint64) error { return nil })
+		run(leader, works)
+		if got, err := a.Current(ctx); err != nil || got <= n {
+			t.Fatalf("incarnation %d is %d %v after another server led", n, got, err)
+		}
+	})
+}
+
+// A checkpoint that cannot be written would not show a restore, so nothing is
+// issued or spent until it can be. No incarnation is lost over it.
+func TestUnwritableCheckpointHasNoIncarnation(t *testing.T) {
+	both(t, func(t *testing.T, e *env) {
+		ctx := context.Background()
+		a, n := e.start(e.file, 0)
+		dir := filepath.Dir(e.file)
+		if err := os.Rename(dir, dir+".away"); err != nil {
+			t.Fatal(err)
+		}
+		e.now = e.now.Add(markInterval)
+		var mark uint64
+		for i := range 3 {
+			if err := a.Lead(ctx, 1); err == nil {
+				t.Fatal("Lead did not report the checkpoint")
+			}
+			if _, err := a.Current(ctx); err == nil || errors.Is(err, ErrRewound) {
+				t.Fatalf("an incarnation without a checkpoint: %v", err)
+			}
+			got, err := a.readKV(ctx, markKey)
+			if err != nil || i > 0 && got != mark {
+				t.Fatalf("mark %d after %d, though no checkpoint has it: %v", got, mark, err)
+			}
+			mark = got
+		}
+		if err := os.Rename(dir+".away", dir); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := a.Current(ctx); err != nil || got != n {
+			t.Fatalf("with the checkpoint back: %d %v, want %d", got, err, n)
+		}
+		if c, err := a.load(); err != nil || c.Mark != mark || c.Incarnation != n {
+			t.Fatalf("checkpoint %+v %v, want mark %d", c, err, mark)
+		}
+	})
+}
+
+// The flag is for a database that had a checkpoint. On any other it is refused,
+// also if there is no file to compare it with.
+func TestAcceptWithoutAnyCheckpoint(t *testing.T) {
+	both(t, func(t *testing.T, e *env) {
+		if err := e.authority(e.file).Start(context.Background(), 12345); err == nil || !strings.Contains(err.Error(), "remove the flag") {
+			t.Fatalf("start: %v", err)
+		}
+		if n, _ := e.authority("").Current(context.Background()); n != 0 {
+			t.Fatalf("a refused start began incarnation %d", n)
+		}
+		e.start(e.file, 0)
 	})
 }
 
