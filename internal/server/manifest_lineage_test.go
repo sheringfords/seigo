@@ -186,3 +186,106 @@ func TestPinnedSensitiveArgumentsRequireIntegrity(t *testing.T) {
 		t.Fatal("trusted arguments refused", status, out)
 	}
 }
+
+// H1: a routine tools/list on an IFC target must not taint the principal, or
+// every later tools/call (in this or any fresh session) would be refused.
+func TestIFCToolsListThenCall(t *testing.T) {
+	e := newPhaseBEnv(t, map[string]config.TargetConfig{"svc": {IFC: &config.IFCConfig{AllowedLabels: []string{"untrusted_web"}}}})
+	pc := &phaseCEnv{s: e.s, ts: e.ts}
+	n := 0
+	call := func() string {
+		n++
+		return fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"tools/call","params":{"name":"refund","arguments":{"order":"o-%d"}}}`, n+1, n)
+	}
+	for round := 0; round < 2; round++ {
+		sid := pc.session(t, "agent-test-token")
+		hdr := map[string]string{"X-Seigo-IFC-Session": sid}
+		st, out := e.req(t, "POST", "/mcp/svc", "agent-test-token", `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`, hdr)
+		if st != 200 {
+			t.Fatal("list", round, st, out)
+		}
+		if st, out := e.req(t, "POST", "/mcp/svc", "agent-test-token", call(), hdr); st != 200 {
+			t.Fatal("call after list", round, st, out)
+		}
+		if round == 0 {
+			state, err := admission.ReadManifest(t.Context(), e.s.store, "svc")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := admission.ApproveManifest(t.Context(), e.s.store, e.s.identity, "svc", state.Observed.Digest, "steward"); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	fresh := map[string]string{"X-Seigo-IFC-Session": pc.session(t, "agent-test-token")}
+	if st, out := e.req(t, "POST", "/mcp/svc", "agent-test-token", call(), fresh); st != 200 {
+		t.Fatal("fresh session refused after list", st, out)
+	}
+	labels, err := e.s.ifcTracker.PrincipalLabels(t.Context(), "worker")
+	if err != nil || labels.Contains(ifc.LabelUntrustedToolOutput) {
+		t.Fatal("tools/list tainted the principal", labels, err)
+	}
+	if e.applied.Load() != 3 {
+		t.Fatal("calls not dispatched", e.applied.Load())
+	}
+}
+
+// L11: revocation and influence over HTTP are confined to the operator's
+// bound tenant, even when another tenant uses the same origin string.
+func TestMemoryRevocationAndInfluenceAreTenantScoped(t *testing.T) {
+	s := v07Server(t, Options{Config: &config.Config{Version: 1, Targets: map[string]config.TargetConfig{"crm": {BaseURL: "http://127.0.0.1:1"}}}, Auth: hardeningTenants()})
+	ts := httptest.NewServer(s)
+	defer ts.Close()
+	allowed := ifc.MustLabelSet(ifc.LabelTrustedUser)
+	for _, tc := range []struct{ tenant, principal string }{{"acme", "a"}, {"globex", "b"}} {
+		e := memory.Entry{ID: "shared-" + tc.tenant, Tenant: tc.tenant, Content: "observation", Principal: tc.principal, SessionID: "S", BranchID: "main", Epoch: 1, EntryKind: memory.Fact, Provenance: memory.TrustedUser, Origin: "shared-source"}
+		if _, err := s.memory.Write(t.Context(), e); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := s.memory.Query(t.Context(), memory.QueryOptions{Tenant: tc.tenant, Principal: tc.principal, AllowedTaint: allowed, MaxResults: 10, ExcludeQuarantined: true, SessionID: "S"}); err != nil || len(got) != 1 {
+			t.Fatal(got, err)
+		}
+		at := time.Now().UTC().Add(time.Second).Format(time.RFC3339Nano)
+		r := store.RunRecord{ID: "run-" + tc.tenant, TenantID: tc.tenant, PrincipalID: tc.principal, ActionName: "x", IdempotencyKey: "run-" + tc.tenant, InputHash: "h", State: store.StatePending, CreatedAt: at, UpdatedAt: at, Inputs: map[string]string{"_guard_session_id": "S"}}
+		if _, _, err := s.store.CreateRunWithEventIfNotExists(t.Context(), s.identity, r, store.AdmittedEvent(r, "test")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Same tenant and session, another principal: not a run of the reader.
+	at := time.Now().UTC().Add(time.Second).Format(time.RFC3339Nano)
+	other := store.RunRecord{ID: "run-acme-a2", TenantID: "acme", PrincipalID: "a2", ActionName: "x", IdempotencyKey: "run-acme-a2", InputHash: "h", State: store.StatePending, CreatedAt: at, UpdatedAt: at, Inputs: map[string]string{"_guard_session_id": "S"}}
+	if _, _, err := s.store.CreateRunWithEventIfNotExists(t.Context(), s.identity, other, store.AdmittedEvent(other, "test")); err != nil {
+		t.Fatal(err)
+	}
+	influence := func(token string) []any {
+		t.Helper()
+		st, out := hardeningCall(t, ts, "GET", "/v1/memory/influence?origin=shared-source", token, "", "")
+		if st != 200 {
+			t.Fatal(st, out)
+		}
+		reads, _ := out["reads"].([]any)
+		return reads
+	}
+	for token, tenant := range map[string]string{"a-op-token": "acme", "b-op-token": "globex"} {
+		reads := influence(token)
+		if len(reads) != 1 {
+			t.Fatal(tenant, "influence crossed tenants", reads)
+		}
+		read := reads[0].(map[string]any)
+		if read["memory_id"] != "shared-"+tenant || fmt.Sprint(read["run_ids"]) != "[run-"+tenant+"]" {
+			t.Fatal(tenant, read)
+		}
+	}
+	if st, out := hardeningCall(t, ts, "POST", "/v1/memory/revoke", "b-op-token", "", `{"origin":"shared-source"}`); st != 200 {
+		t.Fatal(st, out)
+	}
+	if got, err := s.memory.Query(t.Context(), memory.QueryOptions{Tenant: "globex", Principal: "b", AllowedTaint: allowed, MaxResults: 10, ExcludeQuarantined: true}); err != nil || len(got) != 0 {
+		t.Fatal("revocation missed its own tenant", got, err)
+	}
+	if got, err := s.memory.Query(t.Context(), memory.QueryOptions{Tenant: "acme", Principal: "a", AllowedTaint: allowed, MaxResults: 10, ExcludeQuarantined: true}); err != nil || len(got) != 1 {
+		t.Fatal("revocation crossed tenants", got, err)
+	}
+	if st, _ := hardeningCall(t, ts, "POST", "/v1/memory/revoke", "a-token", "", `{"origin":"shared-source"}`); st != 403 {
+		t.Fatal("agent revoked", st)
+	}
+}

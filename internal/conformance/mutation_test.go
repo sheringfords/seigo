@@ -35,10 +35,13 @@ type mutant struct {
 	more [][2]string
 	pkg  string // ./internal/...
 	run  string // -run regex of the oracle test
+	// env names a variable the oracle needs (for example a PostgreSQL DSN);
+	// without it the mutant is skipped rather than reported as surviving.
+	env string
 }
 
 var mutants = []mutant{
-	{name: "rollback stops at the source session", invariant: "I12 (transitive quarantine)", file: "internal/store/v13.go", old: "return db.exec(propagateMemorySQL)", new: "_ = db; return nil", pkg: "./internal/memory", run: "^TestCrossSessionLineageRollback$"},
+	{name: "rollback stops at the source session", invariant: "I12 (transitive quarantine)", file: "internal/store/v13.go", old: "return db.exec(q, args...)", new: "_, _ = q, args; return nil", pkg: "./internal/memory", run: "^TestCrossSessionLineageRollback$"},
 
 	{name: "pinned sensitive argument loses envelope requirement", invariant: "I11 (argument integrity)", file: "internal/server/protocol_ifc.go", old: "envHdr != \"\" || pinnedSensitive || (target.IFC != nil && target.IFC.RequireEnvelope)", new: "envHdr != \"\" || (pinnedSensitive && false) || (target.IFC != nil && target.IFC.RequireEnvelope)", pkg: "./internal/server", run: "^TestPinnedSensitiveArgumentsRequireIntegrity$"},
 
@@ -46,6 +49,15 @@ var mutants = []mutant{
 	{name: "caller forges memory origin", invariant: "I12 (server origin)", file: "internal/memory/http.go", old: "e.Origin = AuthenticatedOrigin(access.Tenant, access.Principal)", new: "e.Origin = e.Principal + e.Origin", pkg: "./internal/memory", run: "^TestHTTPOriginCapFlooding$"},
 	{name: "query skips transitive lineage", invariant: "I12 (lineage eligibility)", file: "internal/memory/memory.go", old: "(opts.ExcludeQuarantined && !live(e.ID))", new: "(opts.ExcludeQuarantined && !live(e.ID) && false)", pkg: "./internal/memory", run: "^TestCrossSessionLineageRollback$"},
 	{name: "source revocation permits future writes", invariant: "I12 (durable revocation)", file: "internal/store/v13.go", old: "if n > 0 {\n\t\t\t\treturn ErrMemoryRolledBack", new: "if n > 0 && false {\n\t\t\t\treturn ErrMemoryRolledBack", pkg: "./internal/memory", run: "^TestOriginRevocationAndInfluencedRuns$"},
+	{name: "tools list taints the principal", invariant: "I11 (list then call)", file: "internal/server/server.go", old: `w.Header().Set("X-Seigo-Tool-Descriptions", "untrusted_tool_output")`, new: `w.Header().Set("X-Seigo-Tool-Descriptions", "untrusted_tool_output"); if s.ifcTracker != nil && target.IFC != nil { _, oerr = s.ifcTracker.TaintPrincipal(r.Context(), ifcPrincipalName(principal, r), "tool_descriptions", ifc.MustLabelSet(ifc.LabelUntrustedToolOutput)) }`, pkg: "./internal/server", run: "^TestIFCToolsListThenCall$"},
+	{name: "lineage propagation rewrites quarantined rows", invariant: "I12 (bounded propagation)", file: "internal/store/v13.go", old: " UNION SELECT d.child FROM memory_derivations d JOIN invalid i ON i.id=d.parent JOIN memory_entries c ON c.id=d.child AND c.quarantined=0", new: " UNION SELECT id FROM memory_entries WHERE quarantined=1\n UNION SELECT d.child FROM memory_derivations d JOIN invalid i ON i.id=d.parent", more: [][2]string{{"WHERE grounded=0 AND quarantined=0 AND id IN", "WHERE grounded=0 AND id IN"}}, pkg: "./internal/store", run: "^TestV13PropagationDoesNotRewriteQuarantinedRows$"},
+	{name: "memory writes take the global lock", invariant: "I12 (per-principal locking)", file: "internal/store/relational_postgres.go", old: "lockMemoryPrincipal(memoryTenant(row.MetaJSON), row.Principal).acquire(ctx, tx)", new: "lockAllMemory().acquire(ctx, tx)", pkg: "./internal/store", run: "^TestPostgresMemoryLockScopes$", env: "SEIGO_TEST_PG_DSN"},
+	{name: "revocation does not wait for the tenant's writers", invariant: "I12 (revoke versus derive)", file: "internal/store/v13.go", old: "return memoryLock{tenant: &t, tenantExclusive: true}", new: "return memoryLock{tenant: &t}", pkg: "./internal/store", run: "^TestPostgresMemoryLockScopes$", env: "SEIGO_TEST_PG_DSN"},
+	{name: "stdio snapshot always names the manifest", invariant: "I9 (snapshot upgrade)", file: "internal/proxy/admission.go", old: "if digest != \"\" {\n\t\tcontract[\"tool_manifest_digest\"] = digest\n\t}", new: "contract[\"tool_manifest_digest\"] = digest", pkg: "./internal/proxy", run: "^TestStdioSnapshotSurvivesUpgrade$"},
+	{name: "alternating lists grow the drift history", invariant: "I11 (bounded manifest state)", file: "internal/admission/manifest.go", old: "if drift && changed && !driftRecorded(st, observed.Digest) {", new: "if drift && changed {", pkg: "./internal/admission", run: "^TestManifestDriftHistoryIsBounded$"},
+	{name: "drift history is not capped", invariant: "I11 (bounded manifest state)", file: "internal/admission/manifest.go", old: "if over := len(st.Events) - maxManifestEvents; over > 0 {", new: "if over := 0; over > 0 {", pkg: "./internal/admission", run: "^TestManifestDriftHistoryIsBounded$"},
+	{name: "local manifest approval skips the terminal", invariant: "I11 (separation of duties)", file: "cmd/seigo/manifest_cmd.go", old: "func confirmManifestApproval(target, digest string, st admission.ManifestState) error {", new: "func confirmManifestApproval(target, digest string, st admission.ManifestState) error {\n\tif true {\n\t\treturn nil\n\t}", pkg: "./cmd/seigo", run: "^TestManifestLocalCLI$"},
+	{name: "influence attributes another principal's runs", invariant: "I12 (read audit)", file: "internal/store/v13.go", old: "if run.principal == read.Principal && !run.at.Before(readTime) {", new: "if !run.at.Before(readTime) {", pkg: "./internal/server", run: "^TestMemoryRevocationAndInfluenceAreTenantScoped$"},
 	{name: "memory influence read is not recorded", invariant: "I12 (read audit)", file: "internal/memory/lineage.go", old: "return audit.RecordMemoryRead(ctx, tenant, principal, session, ids, now)", new: "_ = audit; return nil", pkg: "./internal/memory", run: "^TestOriginRevocationAndInfluencedRuns$"},
 
 	{
@@ -3399,6 +3411,9 @@ func TestMutantsAreKilled(t *testing.T) {
 	for _, m := range mutants {
 		m := m
 		t.Run(m.name, func(t *testing.T) {
+			if m.env != "" && os.Getenv(m.env) == "" {
+				t.Skipf("%s not set", m.env)
+			}
 			path := filepath.Join(root, m.file)
 			src, err := os.ReadFile(path)
 			if err != nil {

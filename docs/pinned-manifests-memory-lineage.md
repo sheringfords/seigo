@@ -25,9 +25,15 @@ global operator when tenant bindings are configured. The digest is a preconditio
 a changed observation or incomplete page cannot be approved using an older digest.
 
 Local stdio proxies use `stdio:<scope>` as the target and `--state <dir>`
-instead of `--server`. Ownership of the state directory is local operator authority,
-as with local run approval. Agents with write access to that directory or its signing
-key can change local approvals.
+instead of `--server`. A local approval shows the changed definitions and asks a
+person at a terminal to type the first 12 characters after `tm1:` of the observed
+digest. It refuses when stdin or stdout is not a terminal, such as a pipe or
+`/dev/null`, and no flag skips the prompt. An approval by a program needs `--server`
+and an operator token. The prompt stops an agent's shell command from approving a
+manifest silently. It is not a security boundary against code that runs as the
+same user and can drive a terminal, or that can write the state directory or its
+signing key directly. Those agents can still change local approvals; use a server
+with operator tokens where that matters.
 
 Definitions use strict canonical JSON from `internal/canonjson`. Duplicate keys,
 case-colliding keys, and numbers outside the supported canonical profile are refused.
@@ -40,16 +46,23 @@ unpaginated observation can establish removals or become approvable.
 
 `show` and `diff` expose exact before and after definitions and signed per-target
 events. Approval and drift events are chained and stored atomically with the manifest
-state. They are separate from execution event chains. Their signatures attest to
-what this Seigo installation observed and approved, not to the upstream server's
-identity or behavior. Detection begins when Seigo observes a changed list.
+state. They are separate from execution event chains. Events name the approved and
+observed manifests by digest and list the changed tool names; the definitions
+themselves are stored once, in the state. A drift to a list already signed since the
+last approval adds no new event, so a server that alternates between lists does not
+grow the history. The state keeps the latest 64 events; `events_dropped` counts
+older ones, and the first kept event links to the hash of the last dropped one.
+Their signatures attest to what this Seigo installation observed and approved, not
+to the upstream server's identity or behavior. Detection begins when Seigo observes
+a changed list.
 
 ## Descriptions and argument integrity
 
 Tool descriptions remain untrusted data after approval. Successful list responses
-carry `X-Seigo-Tool-Descriptions: untrusted_tool_output`. Configured IFC targets
-also durably taint the reading principal before the definitions are returned.
-Legacy targets without IFC retain their existing execution behavior.
+carry `X-Seigo-Tool-Descriptions: untrusted_tool_output`. A list does not taint the
+reading principal or session: every MCP client lists tools before it calls them, so
+a durable taint would refuse every later call on an IFC target. Destination and
+authority arguments are protected instead by the signed-envelope requirement below.
 
 `ifc.sensitive_fields` identifies destination or authority arguments. For MCP,
 these are pointers into the JSON-RPC body, such as `/params/arguments/to`. A pinned
@@ -87,9 +100,19 @@ Migration 13 adds derivation, origin, revocation and read-set indexes on SQLite 
 PostgreSQL and backfills existing metadata. Existing origin strings are retained;
 their historical attribution cannot be upgraded to authenticated provenance.
 Revocations remain durable after eviction and block future writes from the same
-origin. Missing-source references and origin records outlive eviction. PostgreSQL
-serializes memory mutations with a transaction-scoped advisory lock so a summary
-cannot race a rollback or source revocation. This adds serialization to writes.
+origin. Missing-source references and origin records outlive eviction. Every
+mutation materializes quarantine in its own transaction, for the scope it changes,
+and never rewrites an entry that is already quarantined. Reads do not propagate.
+
+PostgreSQL uses transaction-scoped advisory locks in a fixed order: global, tenant,
+principal. Derivation edges never cross a tenant or principal, so writes of
+different principals run in parallel; writes of one principal are serialized. Source
+revocation and rollback fences lock one tenant exclusively, so a summary cannot race
+them. Pruning, legacy import, and a quarantine that names no principal take the
+global lock.
+Recording a read set holds only shared locks: it waits for a revocation or fence in
+its tenant, and for global operations, but not for other reads or writes. SQLite has
+a single writer, so every memory mutation and read-set record takes its write lock.
 
 ## Source revocation and influence commands
 
@@ -111,7 +134,9 @@ epoch session; HTTP query uses the validated IFC session or the scoped
 principal context, since no session was supplied. Influence results list memory IDs,
 reader principals, sessions, first read times and subsequent runs whose stored
 principal and session match. This is a review list, not proof that a read caused an
-effect. It cannot attribute an unscoped legacy query to an unnamed session.
+effect. It cannot attribute an unscoped legacy query to an unnamed session. The
+report reads one snapshot without memory locks, and loads only runs of the sessions
+that read an affected entry.
 
 Revocation, quarantine, and signatures do not undo external effects. The existing
 run and transaction repair procedures support review and compensation of affected

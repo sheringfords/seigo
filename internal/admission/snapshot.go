@@ -166,14 +166,10 @@ func ObservedToolDefinition(ctx context.Context, be store.Backend, targetName, t
 		return "", err
 	}
 	if st.Approved != nil {
-		if _, err := CheckManifest(ctx, be, targetName, tool, ""); err != nil {
+		if _, err := checkManifestState(st, tool, ""); err != nil {
 			return "", err
 		}
-		var v any
-		if err := json.Unmarshal(st.Approved.Tools[tool], &v); err != nil {
-			return "", err
-		}
-		return Digest("td1:", v), nil
+		return canonicalDigest("td1:", st.Approved.Tools[tool])
 	}
 	raw, ok, err := be.GetKV(ctx, ToolSchemaNamespace, targetName)
 	if err != nil || !ok {

@@ -2369,13 +2369,14 @@ func (s *Server) handleHTTPMCPProxy(w http.ResponseWriter, r *http.Request) {
 			// a client never acts on a list Seigo could not record.
 			s.forwardRawPOST(w, r, target.BaseURL, target, rawBody, "", func(contentType string, body []byte) error {
 				oerr := admission.RecordToolsList(r.Context(), s.store, targetName, rawBody, contentType, body, s.identity)
+				// Descriptions are marked untrusted but do not taint the
+				// principal: every MCP client lists before it calls, so a
+				// durable taint would refuse every later call on an IFC
+				// target. Destination and authority arguments of a pinned
+				// target are protected by the signed-envelope requirement.
 				if oerr == nil {
 					w.Header().Set("X-Seigo-Tool-Descriptions", "untrusted_tool_output")
 				}
-				if oerr == nil && s.ifcTracker != nil && target.IFC != nil {
-					_, oerr = s.ifcTracker.TaintPrincipal(r.Context(), ifcPrincipalName(principal, r), "tool_descriptions", ifc.MustLabelSet(ifc.LabelUntrustedToolOutput))
-				}
-
 				if oerr != nil {
 					status := http.StatusInternalServerError
 					if errors.Is(oerr, admission.ErrManifestDrift) {

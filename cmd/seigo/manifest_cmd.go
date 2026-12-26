@@ -1,15 +1,19 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -87,6 +91,9 @@ func cmdManifest(args []string) int {
 	defer be.Close()
 	st, err := admission.ReadManifest(context.Background(), be, target)
 	if err == nil && sub == "approve" {
+		err = confirmManifestApproval(target, *digest, st)
+	}
+	if err == nil && sub == "approve" {
 		id, _, e := proof.LoadOrCreateIdentity(dir)
 		if e != nil {
 			return txFail(e)
@@ -103,6 +110,50 @@ func cmdManifest(args []string) int {
 	}
 	return 0
 }
+
+// manifestConfirmLen is how many hex digits of the digest a person types.
+const manifestConfirmLen = 12
+
+// confirmManifestApproval shows the reviewed change and asks a person at a
+// terminal to type the start of the digest. Owning the state directory is not
+// enough: an agent that runs as the same user could otherwise pin a manifest
+// it was shown. There is no flag that skips this; an approval by a program
+// needs a server (--server) and an operator token.
+func confirmManifestApproval(target, digest string, st admission.ManifestState) error {
+	in := approveTerminal()
+	if in == nil {
+		return errors.New("a person has to confirm this manifest approval at a terminal; there is no flag to skip it. An approval by a program needs a server (--server) and an operator token")
+	}
+	if st.Observed == nil || st.Observed.Digest != digest || !st.Complete {
+		return admission.ErrManifestDrift
+	}
+	hexDigits := strings.TrimPrefix(digest, "tm1:")
+	if len(hexDigits) < manifestConfirmLen {
+		return admission.ErrManifestDrift
+	}
+	approved := "none"
+	if st.Approved != nil {
+		approved = st.Approved.Digest
+	}
+	// Definitions come from the downstream server: quoted, they cannot write
+	// to the screen.
+	fmt.Printf("Target:      %+q\nApproved:    %s\nObserved:    %s\nChanges:     %d\n", target, approved, digest, len(st.Changes))
+	for _, c := range st.Changes {
+		fmt.Printf("  tool %+q\n    before: %+q\n    after:  %+q\n", c.Name, string(c.Before), string(c.After))
+	}
+	if st.Approved == nil {
+		for _, name := range slices.Sorted(maps.Keys(st.Observed.Tools)) {
+			fmt.Printf("  tool %+q: %+q\n", name, string(st.Observed.Tools[name]))
+		}
+	}
+	fmt.Printf("Type the first %d characters after tm1: of the observed digest to approve: ", manifestConfirmLen)
+	line, err := bufio.NewReader(in).ReadString('\n')
+	if err != nil && line == "" || strings.TrimSpace(line) != hexDigits[:manifestConfirmLen] {
+		return errors.New("not approved")
+	}
+	return nil
+}
+
 func cmdMemory(args []string) int {
 	if len(args) < 2 {
 		fmt.Fprintln(os.Stderr, "usage: seigo memory <revoke|influence> <origin> [--server <url>]")
