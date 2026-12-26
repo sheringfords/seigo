@@ -18,6 +18,7 @@ import (
 
 	"github.com/sheringfords/seigo/internal/broker"
 	"github.com/sheringfords/seigo/internal/config"
+	"github.com/sheringfords/seigo/internal/ifc"
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/reconcile"
 	"github.com/sheringfords/seigo/internal/store"
@@ -56,6 +57,9 @@ type authPrincipal struct {
 	Role      string
 	Principal string
 	Enforced  bool
+	// Child is the child scope whose own credential was used, if any. The
+	// principal is then the scope's.
+	Child string
 }
 
 func (s *Server) authenticate(r *http.Request) (authPrincipal, bool) {
@@ -132,6 +136,9 @@ func (s *Server) identify(r *http.Request) (authPrincipal, bool) {
 			return authPrincipal{}, false
 		}
 		mesh = &id
+	}
+	if tok := bearerToken(r); strings.HasPrefix(tok, ifc.ChildTokenPrefix) {
+		return s.identifyChild(r.Context(), tok, mesh)
 	}
 	if strings.TrimSpace(r.Header.Get("Authorization")) == "" && mesh != nil {
 		role := RoleAgent

@@ -21,8 +21,18 @@ package ifc
 // labels at fork time (ForkLabels) are joined into the parent when the value
 // returns.
 //
-// While a child is active, its labels restrict every egress of its principal
-// (ActivePrincipalLabels), whether or not the caller names the scope.
+// What the child may ever be tainted with, its label ceiling, is fixed at fork
+// too. Everything that the parent can observe about the child's labels is
+// computed from the ceiling: the restriction of its own egress, the labels of
+// the exit, the view of the scope and the text of a refusal. The labels that
+// the child really collected are in the signed events of the scope only. If they
+// were shown, their names would be a channel that no bit ledger counts. An
+// observation above the ceiling retires the child as refused.
+//
+// While a child is active, its ceiling restricts every egress of its principal
+// (ActivePrincipalLabels), whether or not the caller names the scope. The child
+// can be given a credential of its own (ForkRequest.MintToken), which says which
+// context a request comes from and which can do nothing to the parent.
 //
 // There is no string kind. A free-form string, an extra or missing field, a
 // float, a number outside the range, a value of the wrong JSON type or an
@@ -48,6 +58,7 @@ import (
 	"context"
 	crand "crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -94,6 +105,9 @@ var (
 	// ErrTooManyScopes is returned when a principal already has
 	// MaxActiveScopes active child scopes.
 	ErrTooManyScopes = errors.New("ifc: too many active child scopes")
+	// ErrCeiling is returned for an observation whose labels are above the
+	// ceiling fixed at fork time. It retires the scope.
+	ErrCeiling = errors.New("ifc: labels above the ceiling fixed at fork")
 )
 
 var identRE = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,64}$`)
@@ -307,8 +321,19 @@ type ChildScope struct {
 	ID            string    `json:"id"`
 	Principal     string    `json:"principal"`
 	ParentSession string    `json:"parent_session"`
-	Labels        LabelSet  `json:"labels"`
-	Exit          ExitShape `json:"exit"`
+	// Labels is what the child has observed. Only the scope's events may show
+	// it; everything else goes by Ceiling.
+	Labels LabelSet `json:"labels"`
+	// Ceiling bounds Labels. It is fixed at fork time. Scopes from before there
+	// were ceilings have none: theirs is what they had observed (see ceiling).
+	Ceiling LabelSet  `json:"ceiling,omitzero"`
+	Exit    ExitShape `json:"exit"`
+	// TokenSHA256 is the digest of the child's own credential, if it has one,
+	// and Attested whether its principal was authenticated at fork. Token is
+	// the credential itself: Fork returns it once, and it is not stored.
+	TokenSHA256 string `json:"token_sha256,omitempty"`
+	Attested    bool   `json:"attested,omitempty"`
+	Token       string `json:"-"`
 	// ExitDigest is Exit.Digest() at fork time.
 	ExitDigest string `json:"exit_digest"`
 	// ForkLabels are the labels that could have influenced the choice of the
@@ -340,6 +365,8 @@ const (
 	closeExpired      = "expired"
 	closeShapeChanged = "exit_shape_changed"
 	closeNonconform   = "nonconforming_exit"
+	closeCeiling      = "label_above_ceiling"
+	closeBlocked      = "blocked_flow"
 )
 
 // Outcome is how the scope was closed, as far as a caller may know: "exit",
@@ -353,13 +380,18 @@ func (c ChildScope) Outcome() string {
 	return "refused"
 }
 
+// CeilingLabels are the labels that the child may have, and that everybody
+// but the operator must assume it has.
+func (c ChildScope) CeilingLabels() LabelSet { return c.Ceiling.Join(c.Labels) }
+
 // ExitLabels returns the labels that follow the outcome of an exit into the
 // parent: those that could have influenced the choice of the shape, and all of
-// the child's labels except integrity labels, which the bounded shape
-// endorses, and labels that the operator's grant declassifies.
+// the child's ceiling except integrity labels, which the bounded shape
+// endorses, and labels that the operator's grant declassifies. They are known
+// at fork, so they tell the parent nothing about the child.
 func (c ChildScope) ExitLabels() LabelSet {
 	var keep []Label
-	for _, l := range c.Labels.Labels() {
+	for _, l := range c.CeilingLabels().Labels() {
 		if !l.IsUntrusted() && l != LabelTrustedUser && !c.Declassify.Contains(l) {
 			keep = append(keep, l)
 		}
@@ -395,7 +427,7 @@ func scopeKVKey(id string) string { return "v1/scope/" + esc(id) }
 
 func activeKVKey(principal string) string { return "v1/active/" + esc(principal) }
 
-// ActivePrincipalLabels returns the join of the labels of every active child
+// ActivePrincipalLabels returns the join of the ceilings of every active child
 // scope of principal, and settles the scopes that have expired: from then on
 // the parent has their labels. They are also in the result. Read the labels of
 // the principal after this, not before, or a scope that another request settles
@@ -421,13 +453,10 @@ func (m *ScopeManager) ActivePrincipalLabels(ctx context.Context, principal stri
 	return out, nil
 }
 
-// errLabelsMoved: the scope gained labels after they were read.
-var errLabelsMoved = errors.New("ifc: the scope's labels changed")
-
 // settle ends a scope that is closed or has expired: its ExitLabels go to the
 // parent first, then it is closed, and then it leaves the index. A crash in
 // between is repeated by the next caller, and can only taint twice. It returns
-// the labels that restrict the principal because of this scope: all of them
+// the labels that restrict the principal because of this scope: its ceiling
 // while it is active, and the ones that it left to the parent afterwards.
 func (m *ScopeManager) settle(ctx context.Context, principal, id string, expires time.Time) (LabelSet, error) {
 	drop := func() error {
@@ -436,38 +465,34 @@ func (m *ScopeManager) settle(ctx context.Context, principal, id string, expires
 			return nil
 		})
 	}
-	for {
-		c, err := m.Get(ctx, principal, id)
-		if errors.Is(err, ErrScopeNotActive) { // a fork that is not finished, or crashed
-			if m.now().Before(expires) {
-				return LabelSet{}, nil
-			}
-			return LabelSet{}, drop()
+	c, err := m.Get(ctx, principal, id)
+	if errors.Is(err, ErrScopeNotActive) { // a fork that is not finished, or crashed
+		if m.now().Before(expires) {
+			return LabelSet{}, nil
 		}
-		if err != nil {
-			return LabelSet{}, err
-		}
-		if c.State == ScopeActive && m.now().Before(c.ExpiresAt) {
-			return c.Labels, nil
-		}
-		carried := c.ExitLabels()
-		if !carried.IsEmpty() {
-			if _, err := m.tracker.RecordObservation(ctx, SessionRef{Principal: c.Principal, SessionID: c.ParentSession}, "appa_exit", carried); err != nil {
-				return LabelSet{}, err
-			}
-		}
-		if err := m.expire(ctx, id, carried); errors.Is(err, errLabelsMoved) {
-			continue
-		} else if err != nil {
-			return LabelSet{}, err
-		}
-		return carried, drop()
+		return LabelSet{}, drop()
 	}
+	if err != nil {
+		return LabelSet{}, err
+	}
+	if c.State == ScopeActive && m.now().Before(c.ExpiresAt) {
+		return c.CeilingLabels(), nil
+	}
+	carried := c.ExitLabels()
+	if !carried.IsEmpty() {
+		if _, err := m.tracker.RecordObservation(ctx, SessionRef{Principal: c.Principal, SessionID: c.ParentSession}, "appa_exit", carried); err != nil {
+			return LabelSet{}, err
+		}
+	}
+	if err := m.expire(ctx, id); err != nil {
+		return LabelSet{}, err
+	}
+	return carried, drop()
 }
 
-// expire closes the scope id, whose ExitLabels the parent has as carried. A
-// scope that is closed already stays as it is.
-func (m *ScopeManager) expire(ctx context.Context, id string, carried LabelSet) error {
+// expire closes the scope id, whose ExitLabels the parent has. A scope that is
+// closed already stays as it is.
+func (m *ScopeManager) expire(ctx context.Context, id string) error {
 	return m.kv.UpdateKV(ctx, ScopeKVNamespace, scopeKVKey(id), func(cur []byte, exists bool) ([]byte, error) {
 		var c ChildScope
 		if !exists {
@@ -479,9 +504,6 @@ func (m *ScopeManager) expire(ctx context.Context, id string, carried LabelSet) 
 		if c.State != ScopeActive {
 			return cur, nil
 		}
-		if !c.ExitLabels().FlowsTo(carried) {
-			return nil, errLabelsMoved
-		}
 		c.State, c.ClosedAt, c.CloseReason = ScopeDiscarded, m.now().UTC(), closeExpired
 		if err := m.closeEvent(&c, ErrScopeNotActive); err != nil {
 			return nil, err
@@ -491,20 +513,44 @@ func (m *ScopeManager) expire(ctx context.Context, id string, carried LabelSet) 
 }
 
 func (m *ScopeManager) closeEvent(c *ChildScope, why error) error {
-	details := map[string]any{"state": c.State, "reason": c.CloseReason, "labels": c.Labels.String(), "exit_labels": c.ExitLabels().String()}
+	details := map[string]any{"state": c.State, "reason": c.CloseReason, "labels": c.Labels.String(), "ceiling": c.CeilingLabels().String(), "exit_labels": c.ExitLabels().String()}
 	if why != nil {
 		details["detail"] = why.Error()
 	}
 	return m.scopeEvent(c, "ifc_appa_close", "child scope closed", details)
 }
 
-// Fork creates a child scope of parent. The child starts with the parent's
-// context labels joined with initial (the labels of the data the child will
-// look at). It fails when the parent session is unknown, the shape is invalid,
-// or the principal's ledger cannot pay for the outcomes that the scope can
-// have. grantID, when given, names the operator's grant that pays instead and
-// whose labels the exit declassifies.
+// ForkRequest describes a new child scope.
+type ForkRequest struct {
+	// Initial are the labels of the data the child will look at. It starts with
+	// these and the parent's context labels.
+	Initial LabelSet
+	// Ceiling adds the labels that the child may still observe later.
+	Ceiling LabelSet
+	Exit    ExitShape
+	TTL     time.Duration // 0: DefaultScopeTTL
+	// GrantID names the operator's grant that pays for the fork, and whose
+	// labels the exit declassifies.
+	GrantID string
+	// MintToken gives the child a credential of its own (ChildScope.Token).
+	// Attested says that the principal was authenticated.
+	MintToken, Attested bool
+}
+
+// Fork is ForkScope for a child without a ceiling above its initial labels.
 func (m *ScopeManager) Fork(ctx context.Context, parent SessionRef, initial LabelSet, shape ExitShape, ttl time.Duration, grantID ...string) (ChildScope, error) {
+	req := ForkRequest{Initial: initial, Exit: shape, TTL: ttl}
+	if len(grantID) > 0 {
+		req.GrantID = grantID[0]
+	}
+	return m.ForkScope(ctx, parent, req)
+}
+
+// ForkScope creates a child scope of parent. It fails when the parent session
+// is unknown, the shape is invalid, or the principal's ledger cannot pay for
+// the outcomes that the scope can have.
+func (m *ScopeManager) ForkScope(ctx context.Context, parent SessionRef, req ForkRequest) (ChildScope, error) {
+	shape, ttl := req.Exit, req.TTL
 	if m.tracker == nil {
 		return ChildScope{}, fmt.Errorf("%w: no taint tracker", ErrInvalidScope)
 	}
@@ -530,20 +576,21 @@ func (m *ScopeManager) Fork(ctx context.Context, parent SessionRef, initial Labe
 	if err != nil {
 		return ChildScope{}, err
 	}
-	var raw [16]byte
+	var raw [48]byte // the public ID, and the secret of the token
 	if _, err := crand.Read(raw[:]); err != nil {
 		return ChildScope{}, err
 	}
 	now := m.now().UTC()
 	c := ChildScope{
-		ID: "scp_" + hex.EncodeToString(raw[:]), Principal: strings.TrimSpace(parent.Principal), ParentSession: parent.SessionID,
-		Labels: parentLabels.Join(initial), Exit: shape, CapacityBits: bits, State: ScopeActive,
+		ID: scopeIDPrefix + hex.EncodeToString(raw[:scopeIDBytes]), Principal: strings.TrimSpace(parent.Principal), ParentSession: parent.SessionID,
+		Labels: parentLabels.Join(req.Initial), Ceiling: parentLabels.Join(req.Initial, req.Ceiling), Exit: shape, CapacityBits: bits, State: ScopeActive,
 		ExitDigest: shape.Digest(), ForkLabels: parentLabels.Join(siblings),
 		CreatedAt: now, ExpiresAt: now.Add(ttl), Sources: []string{"fork"},
-		ChargedMillibits: forkCharge(outcomes),
+		ChargedMillibits: forkCharge(outcomes), GrantID: req.GrantID, Attested: req.Attested,
 	}
-	if len(grantID) > 0 {
-		c.GrantID = grantID[0]
+	if req.MintToken {
+		c.Token = ChildTokenPrefix + hex.EncodeToString(raw[:])
+		c.TokenSHA256 = tokenDigest(c.Token)
 	}
 	// Index and charge first, in one write: a scope that exists is always
 	// found by ActivePrincipalLabels and has always been paid for.
@@ -563,7 +610,7 @@ func (m *ScopeManager) Fork(ctx context.Context, parent SessionRef, initial Labe
 	}
 	if err := m.scopeEvent(&c, "ifc_appa_charge", "fork charged to the APPA bit ledger", map[string]any{
 		"charged_millibits": c.ChargedMillibits, "spent_millibits": spent, "granted_millibits": granted, "grant_id": c.GrantID,
-		"exit_digest": c.ExitDigest, "outcomes": new(big.Int).Add(outcomes, extraOutcomes).String(), "declassify": c.Declassify.String(),
+		"exit_digest": c.ExitDigest, "outcomes": new(big.Int).Add(outcomes, extraOutcomes).String(), "declassify": c.Declassify.String(), "ceiling": c.Ceiling.String(), "own_credential": c.TokenSHA256 != "",
 	}); err != nil {
 		return ChildScope{}, err
 	}
@@ -574,6 +621,38 @@ func (m *ScopeManager) Fork(ctx context.Context, parent SessionRef, initial Labe
 		return json.Marshal(c)
 	})
 	return c, err
+}
+
+const (
+	scopeIDPrefix = "scp_"
+	scopeIDBytes  = 16
+	// ChildTokenPrefix starts the credential of a child scope.
+	ChildTokenPrefix = "sct_"
+)
+
+func tokenDigest(token string) string {
+	sum := sha256.Sum256([]byte(token))
+	return hex.EncodeToString(sum[:])
+}
+
+// ByToken returns the active, unexpired scope whose credential token is.
+func (m *ScopeManager) ByToken(ctx context.Context, token string) (ChildScope, error) {
+	raw, ok := strings.CutPrefix(token, ChildTokenPrefix)
+	if !ok || len(raw) <= 2*scopeIDBytes {
+		return ChildScope{}, ErrScopeNotActive
+	}
+	c, err := m.load(ctx, scopeIDPrefix+raw[:2*scopeIDBytes])
+	if err != nil {
+		return ChildScope{}, err
+	}
+	if c.TokenSHA256 == "" || subtle.ConstantTimeCompare([]byte(tokenDigest(token)), []byte(c.TokenSHA256)) != 1 || !m.active(c) {
+		return ChildScope{}, ErrScopeNotActive
+	}
+	return c, nil
+}
+
+func (m *ScopeManager) active(c ChildScope) bool {
+	return c.State == ScopeActive && m.now().Before(c.ExpiresAt)
 }
 
 // update applies fn to the active scope id owned by principal. A scope that fn
@@ -627,6 +706,17 @@ func (m *ScopeManager) update(ctx context.Context, principal, id string, fn func
 
 // Get returns the scope id if principal owns it, whatever its state.
 func (m *ScopeManager) Get(ctx context.Context, principal, id string) (ChildScope, error) {
+	c, err := m.load(ctx, id)
+	if err != nil {
+		return ChildScope{}, err
+	}
+	if c.Principal != strings.TrimSpace(principal) {
+		return ChildScope{}, ErrScopeNotActive
+	}
+	return c, nil
+}
+
+func (m *ScopeManager) load(ctx context.Context, id string) (ChildScope, error) {
 	cur, exists, err := m.kv.GetKV(ctx, ScopeKVNamespace, scopeKVKey(id))
 	if err != nil {
 		return ChildScope{}, err
@@ -638,33 +728,45 @@ func (m *ScopeManager) Get(ctx context.Context, principal, id string) (ChildScop
 	if err := json.Unmarshal(cur, &c); err != nil {
 		return ChildScope{}, fmt.Errorf("ifc: corrupt scope record: %w", err)
 	}
-	if c.Principal != strings.TrimSpace(principal) {
-		return ChildScope{}, ErrScopeNotActive
+	return c, nil
+}
+
+// Active returns an active, unexpired scope of principal. Any other state is an
+// error, so callers fail closed.
+func (m *ScopeManager) Active(ctx context.Context, principal, id string) (ChildScope, error) {
+	c, err := m.Get(ctx, principal, id)
+	if err == nil && !m.active(c) {
+		err = ErrScopeNotActive
+	}
+	if err != nil {
+		return ChildScope{}, err
 	}
 	return c, nil
 }
 
-// ActiveLabels returns the labels of an active, unexpired scope. Any other
-// state is an error, so callers fail closed.
-func (m *ScopeManager) ActiveLabels(ctx context.Context, principal, id string) (LabelSet, error) {
-	c, err := m.Get(ctx, principal, id)
-	if err != nil {
-		return LabelSet{}, err
-	}
-	if c.State != ScopeActive || !m.now().Before(c.ExpiresAt) {
-		return LabelSet{}, ErrScopeNotActive
-	}
-	return c.Labels, nil
+// Refuse retires an active scope whose child tried something it must not do.
+// The parent sees the same as after a refused exit.
+func (m *ScopeManager) Refuse(ctx context.Context, principal, id string) error {
+	_, err := m.update(ctx, principal, id, func(c *ChildScope) error {
+		c.State, c.CloseReason, c.ClosedAt = ScopeDiscarded, closeBlocked, m.now().UTC()
+		return nil
+	})
+	return err
 }
 
 // Observe joins labels into the child only. The principal and the parent
-// session are not raised.
+// session are not raised. Labels above the ceiling retire the child with
+// ErrCeiling.
 func (m *ScopeManager) Observe(ctx context.Context, principal, id, source string, labels LabelSet) (ChildScope, error) {
 	src, err := validSource(source)
 	if err != nil {
 		return ChildScope{}, err
 	}
 	return m.update(ctx, principal, id, func(c *ChildScope) error {
+		if !labels.FlowsTo(c.CeilingLabels()) {
+			c.State, c.CloseReason, c.ClosedAt = ScopeDiscarded, closeCeiling, m.now().UTC()
+			return fmt.Errorf("%w: %s", ErrCeiling, labels)
+		}
 		c.Labels = c.Labels.Join(labels)
 		if len(c.Sources) < maxSources {
 			c.Sources = append(c.Sources, src)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"strings"
 
 	"github.com/sheringfords/seigo/internal/admission"
 	"github.com/sheringfords/seigo/internal/engine"
@@ -14,11 +15,22 @@ import (
 
 // keyPrincipal is the principal a derived key is bound to: the
 // authenticated principal, or protocol.UnauthenticatedPrincipal when auth is off.
+// A child scope is a principal of its own here, or it would be answered with a
+// call of its parent, and the parent with one of the child.
 func keyPrincipal(p authPrincipal) string {
-	if p.Enforced && p.Principal != "" {
-		return p.Principal
+	if !p.Enforced || p.Principal == "" {
+		p.Principal = protocol.UnauthenticatedPrincipal
 	}
-	return protocol.UnauthenticatedPrincipal
+	return p.actor()
+}
+
+// boundExplicitKey binds a key that the caller chose to the caller and the target.
+// Without authentication there is nobody to bind it to, except a child scope.
+func boundExplicitKey(p authPrincipal, target, key string) (string, error) {
+	if (!p.Enforced || strings.TrimSpace(p.Principal) == "") && p.Child == "" {
+		return key, nil
+	}
+	return protocol.CanonicalKey(protocol.KeyInput{Principal: keyPrincipal(p), Target: target, ExplicitKey: key})
 }
 
 // resolveDerivedKey picks the tenant-scoped idempotency key for a derived
@@ -42,7 +54,7 @@ func (s *Server) resolveDerivedKey(ctx context.Context, tenantID string, p authP
 	} else if !errors.Is(err, store.ErrNotFound) {
 		return "", err
 	}
-	if legacy != "" && legacy != canonical {
+	if legacy != "" && legacy != canonical && p.Child == "" {
 		scopedLegacy := scopedIdempotencyKey(tenantID, legacy)
 		if run, err := s.store.GetRunByIdempotencyKey(ctx, scopedLegacy); err == nil {
 			// A run that was admitted without authentication may be this caller's:

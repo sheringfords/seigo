@@ -141,6 +141,7 @@ type Server struct {
 	broker            *broker.Broker
 	ifcTracker        *ifc.Tracker
 	ifcScopes         *ifc.ScopeManager
+	ifcLabels         ifc.Vocabulary
 	ifcEnvelopeKeys   []ed25519.PublicKey
 	ifcExceptions     *ifc.ExceptionAuthority
 	memory            *memory.Store
@@ -267,6 +268,12 @@ func New(opts Options) *Server {
 		allowance = *opts.APPABudgetBits
 	}
 	s.ifcScopes.UseLedger(opts.Identity, allowance)
+	var err error
+	if s.ifcLabels, err = labelVocabulary(s.cfg); err != nil {
+		// Config.Validate refuses such a file. Without it only the built-in
+		// labels are registered.
+		s.ifcLabels, _ = ifc.NewVocabulary()
+	}
 	s.ifcEnvelopeKeys = append([]ed25519.PublicKey(nil), opts.IFCEnvelopeKeys...)
 	if opts.Identity != nil {
 		s.ifcEnvelopeKeys = append(s.ifcEnvelopeKeys, opts.Identity.PublicKey)
@@ -551,6 +558,12 @@ func (s *Server) handleGetRun(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
 	}
+	if principal.Role == RoleAgent {
+		if err := s.recordRunRead(r.Context(), principal, "", *run); err != nil {
+			s.withholdOutput(w, *run, err)
+			return
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"run":    redactRunRecord(*run),
 		"events": redactEvents(events),
@@ -834,6 +847,12 @@ func (s *Server) handleProofRun(w http.ResponseWriter, r *http.Request) {
 		if principal.Role == RoleAgent && run.Inputs["_seigo_submitter"] != principal.Principal {
 			writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden: agents may only view proofs for their own runs"})
 			return
+		}
+		if principal.Role == RoleAgent {
+			if err := s.recordRunRead(r.Context(), principal, "", *run); err != nil {
+				s.withholdOutput(w, *run, err)
+				return
+			}
 		}
 	}
 	bundle, err := s.engine.BuildProof(r.Context(), id)
@@ -1144,18 +1163,9 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 	var opKey, legacyKey string
 	derived := explicitKey == ""
 	if explicitKey != "" {
-		if principal.Enforced && strings.TrimSpace(principal.Principal) != "" {
-			opKey, err = protocol.CanonicalKey(protocol.KeyInput{
-				Principal:   principal.Principal,
-				Target:      targetName,
-				ExplicitKey: explicitKey,
-			})
-			if err != nil {
-				writeJSON(w, http.StatusBadRequest, map[string]any{"error": fmt.Sprintf("invalid explicit key: %v", err)})
-				return
-			}
-		} else {
-			opKey = explicitKey
+		if opKey, err = boundExplicitKey(principal, targetName, explicitKey); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": fmt.Sprintf("invalid explicit key: %v", err)})
+			return
 		}
 	} else {
 		// RFC-006 derived key: sk1_ CanonicalKey over (principal, target,
@@ -1449,6 +1459,13 @@ func (s *Server) handleExistingRESTRun(
 	}
 	w.Header().Set("X-Seigo-Run-Id", existing.ID)
 	w.Header().Set("X-Seigo-State", existing.State)
+	// The answer is new to this caller, whoever it was for at first.
+	reader, _ := s.authenticate(r)
+	reader.Principal = ifcPrincipalName(reader, r)
+	if err := s.recordRunRead(r.Context(), reader, ifcSessionFrom(r, reader), existing); err != nil {
+		s.withholdOutput(w, existing, err)
+		return
+	}
 
 	switch existing.State {
 	case engine.StateReported, engine.StateVerified:
@@ -1992,6 +2009,9 @@ func (s *Server) dispatchRESTClaimed(
 	}
 	respBody, readErr := io.ReadAll(io.LimitReader(resp.Body, maxResp+1))
 	respBody = injected.Scrub(respBody)
+	// Settling the run comes first, whether or not the labels are recorded: the
+	// call was made. Only the answer is withheld.
+	labelErr := s.recordRunOutput(finCtx, run, target)
 	if int64(len(respBody)) > maxResp {
 		reason := fmt.Sprintf("upstream response exceeded max size (%d bytes)", maxResp)
 		_ = s.markProxyUncertain(finCtx, &run, reason)
@@ -2079,6 +2099,10 @@ func (s *Server) dispatchRESTClaimed(
 		_ = s.finalizeFencing(gc, false, true)
 		w.Header().Set("X-Seigo-Run-Id", run.ID)
 		w.Header().Set("X-Seigo-State", run.State)
+		if labelErr != nil {
+			s.withholdOutput(w, run, labelErr)
+			return
+		}
 		copyUpstreamHeaders(w.Header(), resp.Header, isMCP, injected)
 		if isMCP && errors.Is(checkMCPResponse(resp.Header.Get("Content-Type"), respBody), protocol.ErrAmbiguousEnvelope) {
 			w.Header().Set(headerMCPWarning, warnAmbiguousResponse)
@@ -2113,10 +2137,14 @@ func (s *Server) dispatchRESTClaimed(
 
 	w.Header().Set("X-Seigo-Run-Id", run.ID)
 	w.Header().Set("X-Seigo-State", run.State)
+	if labelErr != nil {
+		s.withholdOutput(w, run, labelErr)
+		return
+	}
 	speculate.ApplyWaitHeaders(w.Header(), speculate.ClassifyWait(run.State, protocol.EffectClass(effectForRun(target, run.Inputs)), 0))
 	copyUpstreamHeaders(w.Header(), resp.Header, isMCP, injected)
 	if isMCP {
-		s.observeServerRequests(finCtx, w, mcpPeer{runTenant(run), run.PrincipalID, run.Inputs["_seigo_target"],
+		s.observeServerRequests(finCtx, w, mcpPeer{runTenant(run), runActor(run), run.Inputs["_seigo_target"],
 			mcpSession(resp.Header, run.Inputs["_mcp_hdr_"+strings.ToLower(protocol.HeaderMCPSessionID)])}, resp.Header.Get("Content-Type"), respBody)
 	}
 	w.WriteHeader(statusCode)
@@ -2348,7 +2376,7 @@ func (s *Server) handleHTTPMCPProxy(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if isResponse {
-			peer := mcpPeer{s.tenantFromRequest(r), principal.Principal, targetName, strings.TrimSpace(r.Header.Get(protocol.HeaderMCPSessionID))}
+			peer := mcpPeer{s.tenantFromRequest(r), principal.actor(), targetName, strings.TrimSpace(r.Header.Get(protocol.HeaderMCPSessionID))}
 			if cerr := s.consumeServerRequest(r.Context(), peer, rpcReq.ID); cerr != nil {
 				status, code := http.StatusForbidden, -32600
 				if !errors.Is(cerr, errUnsolicitedMCPResponse) {
@@ -2483,18 +2511,9 @@ func (s *Server) handleHTTPMCPProxy(w http.ResponseWriter, r *http.Request) {
 	var opKey, legacyKey string
 	derived := explicitKey == ""
 	if explicitKey != "" {
-		if principal.Enforced && strings.TrimSpace(principal.Principal) != "" {
-			opKey, err = protocol.CanonicalKey(protocol.KeyInput{
-				Principal:   principal.Principal,
-				Target:      "mcp:" + targetName,
-				ExplicitKey: explicitKey,
-			})
-			if err != nil {
-				writeJSON(w, http.StatusBadRequest, map[string]any{"error": fmt.Sprintf("invalid explicit key: %v", err)})
-				return
-			}
-		} else {
-			opKey = explicitKey
+		if opKey, err = boundExplicitKey(principal, "mcp:" + targetName, explicitKey); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": fmt.Sprintf("invalid explicit key: %v", err)})
+			return
 		}
 	} else {
 		mcpScope := "http-mcp:" + targetName
@@ -2926,7 +2945,7 @@ func (s *Server) forwardRawPOST(w http.ResponseWriter, r *http.Request, upstream
 		// the client never saw must not become answerable.
 		p, _ := s.authenticate(r)
 		targetName := strings.Trim(strings.TrimPrefix(r.URL.Path, "/mcp/"), "/")
-		s.observeServerRequests(r.Context(), w, mcpPeer{s.boundTenant(p), p.Principal, targetName, mcpSession(resp.Header, r.Header.Get(protocol.HeaderMCPSessionID))},
+		s.observeServerRequests(r.Context(), w, mcpPeer{s.boundTenant(p), p.actor(), targetName, mcpSession(resp.Header, r.Header.Get(protocol.HeaderMCPSessionID))},
 			resp.Header.Get("Content-Type"), respBody)
 	}
 	writeTargetAnswer(w, resp.StatusCode, resp.Header.Get("Content-Type"), respBody, true)

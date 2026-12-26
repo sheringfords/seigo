@@ -101,7 +101,7 @@ func TestChildScopeKeepsParentCleanAndRetiresOnExit(t *testing.T) {
 	}
 	parent := SessionRef{Principal: "agent", SessionID: sid}
 	shape := ExitShape{Kind: ShapeEnum, Values: []string{"safe", "unsafe"}}
-	c, err := m.Fork(ctx, parent, MustLabelSet(LabelUntrustedWeb), shape, time.Minute)
+	c, err := m.ForkScope(ctx, parent, ForkRequest{Initial: MustLabelSet(LabelUntrustedWeb), Ceiling: MustLabelSet(LabelSecret), Exit: shape, TTL: time.Minute})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -126,7 +126,7 @@ func TestChildScopeKeepsParentCleanAndRetiresOnExit(t *testing.T) {
 	if _, _, err := m.Exit(ctx, "agent", c.ID, []byte(`"safe"`)); !errors.Is(err, ErrScopeNotActive) {
 		t.Fatalf("second exit must fail: %v", err)
 	}
-	if _, err := m.ActiveLabels(ctx, "agent", c.ID); !errors.Is(err, ErrScopeNotActive) {
+	if _, err := m.Active(ctx, "agent", c.ID); !errors.Is(err, ErrScopeNotActive) {
 		t.Fatalf("exited scope must not be usable: %v", err)
 	}
 

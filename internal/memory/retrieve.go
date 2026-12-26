@@ -239,17 +239,23 @@ func (m *Store) Retrieve(ctx context.Context, q RetrievalQuery, allowed func(Ent
 	if err != nil {
 		return nil, dec, err
 	}
-	// Another tenant's entries are dropped before anything is counted: even
-	// an exclusion count would tell the caller that they exist.
+	// Another tenant's entries, and those that the caller is not cleared for,
+	// are dropped before anything is counted: even an exclusion count would
+	// tell the caller that they exist.
 	all := make([]Entry, 0, len(partition))
+	hidden := map[string]bool{}
 	for _, e := range partition {
 		if e.Tenant == q.Tenant {
 			all = append(all, e)
+			hidden[e.ID] = allowed != nil && !allowed(e)
 		}
 	}
 	live := lineageLive(all, allowed)
 	var eligible []Entry
 	for _, e := range all {
+		if hidden[e.ID] {
+			continue
+		}
 		reason := ""
 		switch {
 		case !readable(e, q.Reader):
@@ -262,8 +268,6 @@ func (m *Store) Retrieve(ctx context.Context, q RetrievalQuery, allowed func(Ent
 			reason = "future_epoch"
 		case !live(e.ID):
 			reason = "derived_from_quarantined"
-		case allowed != nil && !allowed(e):
-			reason = "taint"
 		}
 		if reason != "" {
 			dec.Excluded[reason]++
