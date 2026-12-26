@@ -63,10 +63,11 @@ const eventDomain = "seigo.event.v1\x00"
 
 // Identity holds a local Ed25519 signing keypair.
 //
-// AuthorityIncarnation is reserved: nothing sets it, it is 0 in everything
-// Seigo signs, and it protects nothing. What ends the validity of old
-// artifacts is a new key: leases, approval tokens and witnesses are verified
-// against the key of the server that runs now.
+// AuthorityIncarnation is not set by seigo, so events and witnesses do not name
+// one. Leases and approval tokens do: they get it from the store (package
+// authority), which is what ends their validity. A new key does so too, for
+// witnesses as well: all are verified against the key of the server that runs
+// now.
 type Identity struct {
 	PrivateKey           ed25519.PrivateKey
 	PublicKey            ed25519.PublicKey

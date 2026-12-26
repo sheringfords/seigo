@@ -20,6 +20,7 @@ import (
 
 	"github.com/sheringfords/seigo/internal/admission"
 	"github.com/sheringfords/seigo/internal/airlock"
+	"github.com/sheringfords/seigo/internal/authority"
 	"github.com/sheringfords/seigo/internal/alert"
 	"github.com/sheringfords/seigo/internal/broker"
 	"github.com/sheringfords/seigo/internal/concurrency"
@@ -83,6 +84,9 @@ type Options struct {
 	// as the server's OS user and can read any file that user can read,
 	// including file-provider secrets. It gives no credential isolation.
 	AllowShellActions bool
+	// Authority is the incarnation that leases and approval tokens are issued
+	// under. Nil: that of the store, which this server then does not advance.
+	Authority *authority.Authority
 	// APPABudgetBits overrides appa_budget_bits of the configuration.
 	APPABudgetBits *int64
 	// AllowLocalShadowVerify lets authenticated operators run the verify
@@ -142,6 +146,7 @@ type Server struct {
 	ifcTracker        *ifc.Tracker
 	ifcScopes         *ifc.ScopeManager
 	ifcLabels         ifc.Vocabulary
+	authority         *authority.Authority
 	ifcEnvelopeKeys   []ed25519.PublicKey
 	ifcExceptions     *ifc.ExceptionAuthority
 	memory            *memory.Store
@@ -259,6 +264,10 @@ func New(opts Options) *Server {
 		newRunIDFn:  newRunIDFn,
 		mux:         http.NewServeMux(),
 	}
+	if s.authority = opts.Authority; s.authority == nil {
+		s.authority = authority.New(opts.Store, "", nowFn)
+	}
+	s.leases.UseAuthority(s.authority)
 	s.ifcScopes = ifc.NewScopeManager(opts.Store, s.ifcTracker, nowFn)
 	allowance := int64(ifc.DefaultBudgetBits)
 	if s.cfg != nil && s.cfg.APPABudgetBits != nil {
