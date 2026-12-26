@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Seigo Studio</title>
+<link rel="stylesheet" href="/style.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<header>
+  <h1>Seigo <span>Studio</span></h1>
+  <p id="summary" role="status"></p>
+  <span id="mode" class="chip" hidden>read-only</span>
+  <button id="leave" hidden>Sign out</button>
+</header>
+
+<main id="login" hidden>
+  <h2>Enter the access code</h2>
+  <p>It is in the terminal where Studio was started. Whoever has it decides as that operator.</p>
+  <div class="row">
+    <input id="code" type="password" autocomplete="off" spellcheck="false" aria-label="Access code">
+    <button id="enter" class="primary">Open</button>
+  </div>
+  <p id="login-error" class="error" role="alert"></p>
+</main>
+
+<main id="inbox" hidden>
+  <nav aria-label="Changes">
+    <h2>Waits for you</h2>
+    <ul id="waiting"></ul>
+    <h2>Recent</h2>
+    <ul id="recent"></ul>
+  </nav>
+  <article id="detail" aria-live="polite"></article>
+</main>
+</body>
+</html>

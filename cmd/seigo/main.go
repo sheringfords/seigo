@@ -23,6 +23,7 @@ import (
 	"github.com/sheringfords/seigo/internal/airlock"
 	"github.com/sheringfords/seigo/internal/alert"
 	"github.com/sheringfords/seigo/internal/authority"
+	"github.com/sheringfords/seigo/internal/change"
 	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/engine"
 	"github.com/sheringfords/seigo/internal/guard"
@@ -37,7 +38,7 @@ import (
 )
 
 // version is overridable at build time via -ldflags "-X main.version=..."
-var version = "1.2.0-dev"
+var version = "1.3.0-dev"
 
 var (
 	globalStateDir   string
@@ -63,78 +64,10 @@ func runCLI(args []string) int {
 	globalDSN = ""
 	args = parseLeadingGlobalFlags(args)
 	if len(args) == 0 {
-		printUsage()
+		printHelp(os.Stdout)
 		return 2
 	}
-
-	switch args[0] {
-	case "-h", "--help", "help":
-		printUsage()
-		return 0
-	case "--version", "version":
-		fmt.Printf("seigo %s\n", version)
-		return 0
-	case "init":
-		return cmdInit(args[1:])
-	case "run":
-		return cmdRun(args[1:])
-	case "status":
-		return cmdStatus(args[1:])
-	case "list":
-		return cmdList(args[1:])
-	case "reconcile":
-		return cmdReconcile(args[1:])
-	case "approve":
-		return cmdApprove(args[1:])
-	case "proof":
-		return cmdProof(args[1:])
-	case "verify":
-		return cmdVerify(args[1:])
-	case "mcp":
-		return cmdMCP(args[1:])
-	case "proxy":
-		return cmdProxy(args[1:])
-	case "watch":
-		return cmdWatch(args[1:])
-	case "manifest":
-		return cmdManifest(args[1:])
-	case "memory":
-		return cmdMemory(args[1:])
-	case "doctor":
-		return cmdDoctor(args[1:])
-	case "wrap":
-		return cmdWrap(args[1:])
-	case "example-target":
-		return cmdExampleTarget(args[1:])
-	case "serve":
-		return cmdServe(args[1:])
-	case "tx":
-		return cmdTx(args[1:])
-	case "quarantine":
-		return cmdQuarantine(args[1:])
-	case "connect":
-		return cmdConnect(args[1:])
-	case "receipt":
-		return cmdReceipt(args[1:])
-	case "witness":
-		return cmdWitness(args[1:])
-	case "policy":
-		return cmdPolicy(args[1:])
-	case "shadow":
-		return cmdShadow(args[1:])
-	case "evidence":
-		return cmdEvidence(args[1:])
-	case "codemode":
-		return cmdCodemode(args[1:])
-	case "inference":
-		return cmdInference(args[1:])
-	case "verifier":
-		return cmdVerifier(args[1:])
-	default:
-		fmt.Fprintf(os.Stderr, "unknown command: %s\n\n", args[0])
-		printUsage()
-		return 2
-	}
+	return dispatch(args)
 }
 
 func parseLeadingGlobalFlags(args []string) []string {
@@ -184,50 +117,6 @@ func resolveWebhookFlag(subFlag string) string {
 		return subFlag
 	}
 	return globalWebhookURL
-}
-
-func printUsage() {
-	fmt.Print(`Seigo: Crash-safe execution, MCP effect proxy, and reconciliation kernel
-
-Usage:
-  seigo [--state <dir>] [--webhook <url>] <command> [args...]
-
-Commands:
-  seigo init [--harness claude|codex|cursor|openclaw|t3code|rex|executor [--write]] [--service launchd|systemd] [--state <dir>]
-  seigo run <action> [--key <idempotency-key>] [--input k=v ...] [--approve] [--state <dir>] [--webhook <url>]
-  seigo status <run-id> [--state <dir>]
-  seigo list [--limit N] [--state <dir>]
-  seigo reconcile <run-id> --disposition <succeeded|failed|rolled_back> --reason "..." [--actor "..."]
-  seigo reconcile --auto <run-id>
-  seigo approve <run-id> [--actor "..."] [--state <dir>]   (let the next identical call of a held run through seigo proxy or seigo wrap)
-  seigo approve <run-id> --server <url>   (approve on a server; operator token in SEIGO_TOKEN)
-  seigo proof <run-id> [--format terminal|markdown|json] [--state <dir>]
-  seigo verify <proof.json> [--key signing.pub]
-  seigo witness export --run <id> [--session <id>] [--format standalone|in-toto] [--out <file>]
-  seigo witness verify <file> --key <key_id>=<base64>
-  seigo mcp [--state <dir>]
-  seigo proxy [--scope <name>] [--state <dir>] [--read-only-tools t1,t2] [--mutating-tools t3,t4] [--trust-tool-annotations] [--passthrough-methods m1,m2] [--timeout 60s] [--principal <name>] [--session-id <id> --epoch <n> [--branch-id main]] [--resource-key <key>] [--webhook <url>] -- <downstream-mcp-cmd> [args...]
-  seigo watch [--interval 500ms] [--json] [--from-start] [--state <dir>]
-  seigo watch --osc7501 [--server http://127.0.0.1:7700]   (show runs as terminal status; token in SEIGO_TOKEN)
-  seigo shadow <create|changes|verify|promote|status|discard|check-receipt>   (rehearse a change on copies of production, then promote it)
-  seigo verifier <keygen|serve|enroll|revoke>   (run shadow verification on another host)
-  seigo evidence <keygen|sign>           (sign an external test engine's result for a shadow session)
-  seigo codemode serve                    (gate each tool call of model-written programs)
-  seigo inference serve                   (opt-in: vLLM/SGLang priorities and drafted reads)
-  seigo example-target [--listen 127.0.0.1:7701]   (the harmless target of a new seigo.yaml)
-  seigo manifest <show|diff|approve> <target> [--digest <tm1:digest>] [--server <url> | --state <dir>]
-  seigo memory <revoke|influence> <origin> [--server <url>]
-  seigo doctor [--state <dir>]
-  seigo doctor --verify-first-op          (send one operation the whole way: gate, approval, retry, evidence; --target and --tool use a running server)
-  seigo doctor --remote [--server http://127.0.0.1:7700]   (check a running server for unattended agents; token in SEIGO_TOKEN)
-  seigo wrap <claude|codex|cursor|generic> [--scope <name>] [--state <dir>] -- <mcp-cmd> [args...]
-  seigo serve [--listen 127.0.0.1:7700] [--state <dir>] [--dsn postgres://...] [--webhook <url>] [--agent-token <tok>] [--agent-tokens name:tok,...] [--operator-token <tok>] [--authority-checkpoint <file>] [--allow-insecure-no-auth]
-  seigo tx <begin|step|attach|commit-step|commit|compensate|status|list> <tx-id> [flags]
-  seigo tx repair <tx-id> --step <failed-step> --reason "..." [--plan] [--allow-unverified] [--accept-orphans]
-  seigo tx resolve <tx-id> --step <held-step> --outcome <applied|not_applied> --reason "..."
-  seigo quarantine <agent-or-run-id> [--reason "..."] [--state <dir>] [--dsn <dsn>]
-  seigo policy test [--json] [--allow-blind-spots] <policy.yaml> <fixtures.json>
-`)
 }
 
 func workDir() string {
@@ -609,15 +498,20 @@ func (k *keyFiles) Set(path string) error {
 	return nil
 }
 
+// cmdVerify checks a proof bundle, an Execution Witness or a shadow receipt
+// offline. A run's ID stands for its record in the local state directory, and a
+// session's ID runs the session's checks on its server.
 func cmdVerify(args []string) int {
 	usage := func() int {
-		fmt.Fprintln(os.Stderr, "usage: seigo verify <proof.json> [--key signing.pub]... [--merkle attestation.json] [--merkle-head <hex>]")
+		fmt.Fprintln(os.Stderr, "usage: seigo verify <proof.json | witness.json | receipt.json | run-id | session> [--key <signing.pub | key_id=base64>]... [--merkle attestation.json] [--merkle-head <hex>]")
 		return 2
 	}
 	vfs := flag.NewFlagSet("verify", flag.ContinueOnError)
 	merklePath := vfs.String("merkle", "", "Merkle epoch-root attestation to verify against the bundle")
-	var trusted keyFiles
-	vfs.Var(&trusted, "key", "public key file of a server that you trust, e.g. its signing.pub (repeat for a run that was open while the key changed)")
+	var trusted verifyKeys
+	vfs.Var(&trusted, "key", "public key of a server that you trust: its signing.pub, or <key_id>=<base64> as seigo witness key prints it (repeat for a run that was open while the key changed)")
+	serverFlag := vfs.String("server", "", "server of a shadow session (or set SEIGO_SERVER)")
+	stateFlag := vfs.String("state", "", "local state directory of a run")
 	merkleHead := vfs.String("merkle-head", "", "expected digest of the last epoch root (detects a truncated tail)")
 	files, err := parseAround(vfs, args)
 	if err != nil {
@@ -631,9 +525,30 @@ func cmdVerify(args []string) int {
 		return 2
 	}
 	data, err := os.ReadFile(files[0])
+	if errors.Is(err, os.ErrNotExist) && !strings.ContainsAny(files[0], `./\`) {
+		// No file has this name, so it is an ID. The checks below need the file.
+		if *merklePath != "" || len(trusted.files)+len(trusted.pins) > 0 {
+			fmt.Fprintf(os.Stderr, "error: there is no file %s; --key and --merkle need one (seigo proof %s --format json)\n", files[0], files[0])
+			return 2
+		}
+		if change.IsSessionID(files[0]) {
+			if *serverFlag == "" {
+				*serverFlag = defaultServer()
+			}
+			return verifySession(*serverFlag, files[0])
+		}
+		return verifyRun(*stateFlag, files[0])
+	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "VERIFY FAILED: read %s: %v\n", files[0], err)
 		return 1
+	}
+	if kind := evidenceKind(data); kind != "proof" {
+		if *merklePath != "" {
+			fmt.Fprintln(os.Stderr, "error: --merkle is for a proof bundle")
+			return 2
+		}
+		return trusted.verify(kind, files[0])
 	}
 	var bundle proof.Bundle
 	if err := json.Unmarshal(data, &bundle); err != nil {
@@ -641,9 +556,9 @@ func cmdVerify(args []string) int {
 		return 1
 	}
 	verify, by := proof.VerifyBundle, "bundled key only"
-	if len(trusted) > 0 {
+	if keys := trusted.events(); len(keys) > 0 {
 		by = "trusted keys"
-		verify = func(b proof.Bundle) (*proof.VerifyResult, error) { return proof.VerifyBundleWithKeys(b, trusted) }
+		verify = func(b proof.Bundle) (*proof.VerifyResult, error) { return proof.VerifyBundleWithKeys(b, keys) }
 	}
 	res, err := verify(bundle)
 	if err != nil {
@@ -984,6 +899,17 @@ func cmdDoctor(args []string) int {
 	cfgPath := filepath.Join(wd, config.DefaultConfigFile)
 	if cfg, err := config.Load(cfgPath); err == nil {
 		fmt.Printf("Config File:     OK (%s, %d actions)\n", cfgPath, len(cfg.Actions))
+		if cfg.AgentTargets != nil {
+			fmt.Printf("Agent Grants:    OK default deny, %d agents listed (who reaches what: seigo config explain)\n", len(cfg.AgentTargets))
+		}
+		if err := loadDefaultEnv(); err != nil {
+			fmt.Printf("Secrets File:    ERROR (%v)\n", err)
+			okAll = false
+		}
+		// Not a fault: another user or host may run the server.
+		if _, _, err := cfg.Resolve(os.Getenv); err != nil {
+			fmt.Printf("Tokens:          WARN %s (seigo up --init-tokens makes them)\n", strings.ReplaceAll(err.Error(), "\n", "; "))
+		}
 		for target := range cfg.Targets {
 			pinned := false
 			if _, err := os.Stat(dbPath); err == nil {
@@ -1004,6 +930,7 @@ func cmdDoctor(args []string) int {
 		}
 	} else if errors.Is(err, os.ErrNotExist) {
 		fmt.Printf("Config File:     none (%s not required for `seigo proxy`)\n", config.DefaultConfigFile)
+		fmt.Printf("Next:            seigo up --demo shows it work; your coding agent can write %s by %s\n", config.DefaultConfigFile, playbookURL)
 	} else {
 		fmt.Printf("Config File:     ERROR (%v)\n", err)
 		okAll = false
@@ -1135,6 +1062,45 @@ func shellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'"
 }
 
+// serveTokens collects who may call the server: from seigo.yaml, the flags and
+// the environment. A principal of seigo.yaml whose token is missing is an error.
+func serveTokens(cfg *config.Config, agent, agents, operator, operators string) (server.AuthConfig, error) {
+	auth := server.AuthConfig{AgentTokens: map[string]string{}, OperatorTokens: map[string]string{}}
+	fromFileA, fromFileO, err := cfg.Resolve(os.Getenv)
+	if err != nil {
+		return auth, err
+	}
+	var clash error
+	add := func(tokens map[string]string, name, tok string) {
+		name, tok = strings.TrimSpace(name), strings.TrimSpace(tok)
+		if tok == "" {
+			return
+		}
+		// With grants, a token that changes its name would lose or gain access.
+		if old, ok := tokens[tok]; ok && old != name && cfg.AgentTargets != nil {
+			clash = errors.Join(clash, fmt.Errorf("%s and %s have the same token: nobody could tell them apart", old, name))
+		}
+		tokens[tok] = name
+	}
+	role := func(tokens, file map[string]string, name, one, env, many string) {
+		for n, tok := range file {
+			add(tokens, n, tok)
+		}
+		if strings.TrimSpace(one) == "" {
+			one = os.Getenv(env)
+		}
+		add(tokens, name, one)
+		for _, entry := range splitCSV(many) {
+			if n, tok, ok := strings.Cut(entry, ":"); ok {
+				add(tokens, n, tok)
+			}
+		}
+	}
+	role(auth.AgentTokens, fromFileA, "agent", agent, "SEIGO_AGENT_TOKEN", agents)
+	role(auth.OperatorTokens, fromFileO, "operator", operator, "SEIGO_OPERATOR_TOKEN", operators)
+	return auth, clash
+}
+
 func cmdServe(args []string) int {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	listen := fs.String("listen", "127.0.0.1:7700", "HTTP listen address")
@@ -1227,39 +1193,10 @@ func cmdServe(args []string) int {
 		cfg = &config.Config{Version: 1, Actions: map[string]config.Action{}, Targets: map[string]config.TargetConfig{}}
 	}
 
-	authCfg := server.AuthConfig{
-		AgentTokens:    map[string]string{},
-		OperatorTokens: map[string]string{},
-	}
-	for name, tok := range cfg.AgentTokens {
-		if strings.TrimSpace(tok) != "" {
-			authCfg.AgentTokens[strings.TrimSpace(tok)] = strings.TrimSpace(name)
-		}
-	}
-	for name, tok := range cfg.OperatorTokens {
-		if strings.TrimSpace(tok) != "" {
-			authCfg.OperatorTokens[strings.TrimSpace(tok)] = strings.TrimSpace(name)
-		}
-	}
-	if tok := strings.TrimSpace(*agentToken); tok != "" {
-		authCfg.AgentTokens[tok] = "agent"
-	} else if envTok := strings.TrimSpace(os.Getenv("SEIGO_AGENT_TOKEN")); envTok != "" {
-		authCfg.AgentTokens[envTok] = "agent"
-	}
-	for _, entry := range splitCSV(*agentTokens) {
-		if name, tok, ok := strings.Cut(entry, ":"); ok && strings.TrimSpace(tok) != "" {
-			authCfg.AgentTokens[strings.TrimSpace(tok)] = strings.TrimSpace(name)
-		}
-	}
-	if tok := strings.TrimSpace(*operatorToken); tok != "" {
-		authCfg.OperatorTokens[tok] = "operator"
-	} else if envTok := strings.TrimSpace(os.Getenv("SEIGO_OPERATOR_TOKEN")); envTok != "" {
-		authCfg.OperatorTokens[envTok] = "operator"
-	}
-	for _, entry := range splitCSV(*operatorTokens) {
-		if name, tok, ok := strings.Cut(entry, ":"); ok && strings.TrimSpace(tok) != "" {
-			authCfg.OperatorTokens[strings.TrimSpace(tok)] = strings.TrimSpace(name)
-		}
+	authCfg, err := serveTokens(cfg, *agentToken, *agentTokens, *operatorToken, *operatorTokens)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 2
 	}
 
 	for _, tokens := range []map[string]string{authCfg.AgentTokens, authCfg.OperatorTokens} {

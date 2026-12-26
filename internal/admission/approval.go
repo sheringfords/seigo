@@ -70,6 +70,31 @@ func HeldLocally(ctx context.Context, be store.Backend, runID string) (store.Run
 	return *run, nil
 }
 
+// DenyLocal ends a call that the stdio proxy holds. It is final: the same call
+// is refused from then on.
+func DenyLocal(ctx context.Context, be store.Backend, id *proof.Identity, runID, actor, reason string) (store.RunRecord, error) {
+	run, err := HeldLocally(ctx, be, runID)
+	if err != nil {
+		return run, err
+	}
+	if actor = strings.TrimSpace(actor); actor == "" {
+		actor = "local-operator"
+	}
+	summary := "Denied by " + actor
+	if reason = strings.TrimSpace(reason); reason != "" {
+		summary += ": " + proof.RedactTextSecrets(reason)
+	}
+	now := time.Now().UTC().Format("2006-01-02T15:04:05.000000Z")
+	ok, err := be.TransitionWithEvent(ctx, id, run.ID, store.StateAwaitingApproval, store.StateFailed, "approval denied", now, proof.Event{
+		RunID: run.ID, ActionName: run.ActionName, IdempotencyKey: run.IdempotencyKey,
+		EventType: proof.EventFailed, TimestampUTC: now, Actor: actor, Summary: summary,
+	})
+	if err == nil && !ok {
+		err = fmt.Errorf("run %s no longer waits for approval", run.ID)
+	}
+	return run, err
+}
+
 // ApproveLocal records the approval of a call that the stdio proxy holds. It
 // sends nothing. Approving twice changes nothing.
 func ApproveLocal(ctx context.Context, be store.Backend, id *proof.Identity, runID, actor string) (store.RunRecord, error) {

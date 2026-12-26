@@ -23,7 +23,9 @@ const shadowUsage = `usage:
   seigo shadow changes <session> <file.sql>...      (sessions without migration files)
   seigo shadow verify <session>                     (operators only, when the app has a verify command)
   seigo shadow evidence <session> <bundle.json>     (from seigo evidence sign)
-  seigo shadow promote <session>                    (stewards only)
+  seigo shadow promote --witness <signature> <session>
+                                                    (stewards only; the witness that you looked at, from seigo shadow
+                                                    status. Continuing a started promotion needs none)
   seigo shadow settle <session>                     (stewards only; ends a promotion that cannot finish, as it stands)
   seigo shadow replay <session>                     (operators only; needs replay in the app's configuration)
   seigo shadow status [<session>]
@@ -75,14 +77,19 @@ func runShadowCmd(args []string, stdout, stderr io.Writer) int {
 	kind := fs.String("kind", "", "sql, api or replay (rule)")
 	spec := fs.String("spec", "", "JSON file that says what the rule forbids (rule; default: taken from the disengagement)")
 	gitRemote := fs.Bool("git-remote", false, "take the code by git push instead of a local clone (create)")
+	witness := fs.String("witness", "", "signature of the witness that you looked at (promote)")
 	var scopes listFlag
 	fs.Var(&scopes, "scope", "write scope, repeatable (create)")
 	if err := fs.Parse(args[1:]); err != nil {
 		return 2
 	}
 	rest := fs.Args()
+	var headers []string
+	if *witness != "" {
+		headers = []string{seenWitness, *witness}
+	}
 	api := func(method, path string, body any) int {
-		return shadowCall(strings.TrimRight(*base, "/")+"/v1/shadow"+path, method, body, stdout, stderr)
+		return shadowCall(strings.TrimRight(*base, "/")+"/v1/shadow"+path, method, body, stdout, stderr, headers...)
 	}
 	call := func(method, path string, body any) int { return api(method, "/sessions"+path, body) }
 	// file reads the optional JSON file of a flag into req[key].
@@ -165,7 +172,7 @@ func runShadowCmd(args []string, stdout, stderr io.Writer) int {
 		return call(http.MethodGet, "", nil)
 	case verb == "check-receipt" && *pubKey != "" && len(rest) == 1:
 		return checkShadowReceipt(*pubKey, rest[0], *allowPartial, stdout, stderr)
-	case len(rest) != 1:
+	case len(rest) != 1 || *witness != "" && verb != "promote":
 		return usage()
 	case verb == "status":
 		return one(http.MethodGet, "", nil)
@@ -177,7 +184,7 @@ func runShadowCmd(args []string, stdout, stderr io.Writer) int {
 	return usage()
 }
 
-func shadowCall(u, method string, body any, stdout, stderr io.Writer) int {
+func shadowCall(u, method string, body any, stdout, stderr io.Writer, headers ...string) int {
 	var rd io.Reader
 	if body != nil {
 		raw, err := json.Marshal(body)
@@ -194,6 +201,9 @@ func shadowCall(u, method string, body any, stdout, stderr io.Writer) int {
 	}
 	if tok := os.Getenv("SEIGO_TOKEN"); tok != "" {
 		req.Header.Set("Authorization", "Bearer "+tok)
+	}
+	for i := 0; i+1 < len(headers); i += 2 {
+		req.Header.Set(headers[i], headers[i+1])
 	}
 	client := &http.Client{Timeout: 90 * time.Minute, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	resp, err := client.Do(req)

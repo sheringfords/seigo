@@ -43,7 +43,7 @@ jobs:
         run: |
           go test -count=1 -run '^TestVectors$' ./internal/witness
           node tools/execution-witness-verify_test.mjs
-      - name: Inspector UI tests
+      - name: Inspector and Studio UI tests
         run: node cmd/seigo-inspect/app_test.mjs
       - name: Vet
         run: go vet ./...
@@ -104,6 +104,7 @@ jobs:
       - name: Build static binary & stress tests
         run: |
           make build
+          bin/seigo up --demo
           python3 examples/stress.py
           python3 examples/swarm_mcp_test.py
           python3 examples/sdk_e2e_test.py

@@ -81,12 +81,35 @@ a rule only on values that limit the effect itself, such as `amount <= 50`, and 
 with a rate limit or a lease budget. **Never let an agent write or change it**, and review
 a change to it like a change of permissions.
 
+**Grants and allowlists only narrow.** `agent_targets`, `agent_apps`, `allow_routes` and
+`allow_tools`, which [version 2](config-v2.md) of `seigo.yaml` always sets, are read before the
+policy and again before each dispatch. What is not listed is refused, and nothing in them lifts
+another check.
+
 Other settings, such as `effect: idempotent`, tools declared read-only and the `--allow-*`
 flags, state a fact about a target or switch on a feature. They too belong to the
 operator, and a false one is as dangerous.
 
 A change to Seigo that adds a second rule that loosens, or that lets an extension or a
 caller's name turn a refusal into a permission, is a security bug.
+
+## Studio
+
+`seigo studio` is a process between an operator's browser and the server. It adds no authority: the
+server checks the operator's token and role for every decision, and an app's stewards for a
+promotion. What Studio has to prevent is that something else uses that token.
+
+| Threat | What stops it |
+|---|---|
+| Another site, or a page on another local port, sends a decision | The page sends its session in a header that only its own origin holds. There is no cookie. `Origin` and `Host` must match exactly, and `Sec-Fetch-Site` must be `same-origin` |
+| A name that is rebound to 127.0.0.1 | `Host` must be the literal loopback address and port |
+| Text that an agent wrote runs in the page | Everything is inserted as text, and the content security policy allows only Studio's own script |
+| The candidate changes between the look and the click | The page names the witness that it showed, and the server refuses to promote another one. It starts no promotion that names none, whoever asks |
+| A session token is copied from the browser | Signing out ends it. The access code stays valid until Studio ends, so restart Studio if the code was seen |
+| A route that Studio does not know | It forwards seven decisions and four reads, and builds each request itself |
+
+A program that runs as the same user can read the terminal, the browser's storage or the token
+itself. Studio does not protect against that. Run it on a machine where no agent has a shell.
 
 ## Which checks need the store (CALM)
 

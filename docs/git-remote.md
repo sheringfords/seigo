@@ -26,7 +26,7 @@ git push origin fix-rounding
 # remote: seigo: candidate commit cfc34bbc595811034ac7bf18bbafea7c0561e7ea
 
 SEIGO_TOKEN=<operator token> seigo shadow verify 4a8bded46bcaf2cc
-SEIGO_TOKEN=<steward token> seigo shadow promote 4a8bded46bcaf2cc
+SEIGO_TOKEN=<steward token> seigo approve 4a8bded46bcaf2cc   # shows what was verified, and asks
 git fetch                                               # origin/main has moved
 ```
 

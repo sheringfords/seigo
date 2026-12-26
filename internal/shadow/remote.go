@@ -64,6 +64,9 @@ func (m *Manager) GitRemote(ctx context.Context, c Caller, name string) (*Remote
 	if err := m.Admit(c.Principal); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrForbidden, err)
 	}
+	if err := m.granted(c.Principal, name, nil); err != nil {
+		return nil, err
+	}
 	r := &Remote{Repository: app.Repository, TargetRef: app.TargetRef, Branches: map[string]string{}}
 	if r.Format, err = reconcile.ObjectFormat(ctx, app.Repository); err != nil {
 		return nil, err

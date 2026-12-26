@@ -125,6 +125,9 @@ func (s *Server) preDispatchGate(ctx context.Context, run store.RunRecord) *gate
 		return &gateError{status: http.StatusForbidden, problemType: problemTypeQuarantined, title: "Quarantined",
 			code: "quarantined", detail: err.Error()}
 	}
+	if g := s.grantGate(run); g != nil {
+		return g
+	}
 	if err := s.checkSnapshot(ctx, run); err != nil {
 		if d, ok := asDrift(err); ok {
 			s.recordSnapshotDrift(ctx, run, "dispatch-gate", d)
