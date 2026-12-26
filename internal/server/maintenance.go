@@ -60,6 +60,7 @@ func (s *Server) clearMemoryRollback(ctx context.Context, key string) error {
 	}
 	return s.store.UpdateKV(ctx, "server_memory_rollbacks", key, func(_ []byte, _ bool) ([]byte, error) { return nil, nil })
 }
+
 // errMalformedRow: a stored row cannot be read, so recovery cannot act on it.
 var errMalformedRow = errors.New("malformed row")
 

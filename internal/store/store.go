@@ -27,7 +27,7 @@ var (
 // RunRecord represents a persisted durable Run in SQLite.
 type RunRecord struct {
 	// Malformed is set by ListOpenRuns when some column could not be read.
-	Malformed error `json:"-"`
+	Malformed                 error `json:"-"`
 	ID                        string
 	TenantID                  string
 	PrincipalID               string
