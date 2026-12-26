@@ -15,7 +15,6 @@ import (
 	"text/template"
 	"time"
 
-	"github.com/sheringfords/seigo/internal/ifc"
 	"gopkg.in/yaml.v3"
 )
 
@@ -137,23 +136,6 @@ var leaseResource = regexp.MustCompile(`^(?:[^{}\s:/]*[:/])*\{[A-Za-z_][A-Za-z0-
 func CheckLeaseResource(t string) error {
 	if !leaseResource.MatchString(t) {
 		return fmt.Errorf("lease_resource %q must name a parameter between separators, such as customer:{customer}/", t)
-	}
-	return nil
-}
-
-func (c *Config) validateLabels() error {
-	lists := map[string][]string{"ifc_labels": c.IFCLabels}
-	for name, t := range c.Targets {
-		if t.IFC != nil {
-			lists["target "+strconv.Quote(name)+" ifc labels"] = slices.Concat(t.IFC.AllowedLabels, t.IFC.BlockedLabels, t.IFC.OutputLabels)
-		}
-	}
-	for where, labels := range lists {
-		for _, l := range labels {
-			if err := ifc.Label(strings.TrimSpace(l)).Validate(); err != nil {
-				return fmt.Errorf("%s: %w", where, err)
-			}
-		}
 	}
 	return nil
 }
@@ -516,7 +498,7 @@ func (c *Config) Validate() error {
 	if len(c.Actions) == 0 && len(c.Targets) == 0 && (c.Shadow == nil || len(c.Shadow.Apps) == 0) {
 		return errors.New("at least one action, target or shadow app must be configured")
 	}
-	if err := errors.Join(c.validateShadow(), c.validateRisk(), c.validateLabels(), c.validateLeaseResources()); err != nil {
+	if err := errors.Join(c.validateShadow(), c.validateRisk(), c.validateLeaseResources()); err != nil {
 		return err
 	}
 	for name, act := range c.Actions {

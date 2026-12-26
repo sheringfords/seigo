@@ -3820,6 +3820,13 @@ var mutants = []mutant{
 		new:  "return 2",
 		pkg:  "./internal/authority", run: "^TestEveryStartIsANewIncarnation$",
 	},
+	{
+		name: "misspelled blocked label blocks nothing", invariant: "I7",
+		file: "internal/server/ifc_child.go",
+		old:  "if err := ifc.Label(strings.TrimSpace(l)).Validate(); err != nil {",
+		new:  "if err := ifc.Label(strings.TrimSpace(l)).Validate(); false {",
+		pkg:  "./internal/server", run: "^TestCheckLabels$",
+	},
 }
 
 func repoRoot(t *testing.T) string {

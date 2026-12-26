@@ -1290,6 +1290,10 @@ func cmdServe(args []string) int {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		return 2
 	}
+	if err := server.CheckLabels(cfg); err != nil {
+		fmt.Fprintf(os.Stderr, "error: %s: %v\n", cfgPath, err)
+		return 2
+	}
 	if unbound := authCfg.UnboundPrincipals(); len(unbound) > 0 {
 		fmt.Fprintf(os.Stderr, "warning: principal_tenants does not list %s; every request from them will be refused (403 tenant_unbound)\n", strings.Join(unbound, ", "))
 	}
