@@ -238,6 +238,42 @@ func TestT12_RetrievalIsolationAndOriginOccupancy(t *testing.T) {
 	}
 }
 
+// [I8] A reader learns nothing about entries that it is not cleared for, not
+// even that there are some, whatever else would have excluded them.
+func TestT12_HiddenTaintIsNotCounted(t *testing.T) {
+	be, id := openBackend(t)
+	mem := New(be, id, Options{})
+	q := RetrievalQuery{Principal: "principal-a", Reader: "principal-a", SessionID: "session", Epoch: 2, MaxResults: 10}
+	clean := func(e Entry) bool { return !e.TaintLabels.Contains(ifc.LabelSecret) }
+	read := func() string {
+		t.Helper()
+		out, dec, err := mem.Retrieve(ctx, q, clean)
+		if err != nil || len(out) != 1 {
+			t.Fatalf("%d entries, %v", len(out), err)
+		}
+		return fmt.Sprintf("%+v", dec)
+	}
+	write := func(id, session string, labels ...ifc.Label) {
+		t.Helper()
+		e := entry(id)
+		e.SessionID, e.TaintLabels = session, ifc.MustLabelSet(labels...)
+		if _, err := mem.Write(ctx, e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("open", "session")
+	before := read()
+	write("hidden", "session", ifc.LabelSecret)
+	write("hidden-elsewhere", "another", ifc.LabelSecret)
+	if after := read(); after != before {
+		t.Fatalf("[I8] the reader sees hidden entries: %s, then %s", before, after)
+	}
+	write("elsewhere", "another")
+	if after := read(); after == before {
+		t.Fatal("control: an entry that the reader may know of is not counted")
+	}
+}
+
 // [I8] Rollback quarantines hypotheses and summaries but preserves receipts.
 func TestT12_RollbackPreservesReceiptsQuarantinesHypotheses(t *testing.T) {
 	be, id := openBackend(t)

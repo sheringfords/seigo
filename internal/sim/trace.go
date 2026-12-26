@@ -150,6 +150,18 @@ func (b *recordingBackend) TransitionRunState(ctx context.Context, runID, from, 
 	return ok, err
 }
 
+func (b *recordingBackend) TransitionWithEvent(ctx context.Context, id *proof.Identity, runID, from, to, summary, at string, evs ...proof.Event) (bool, error) {
+	ok, err := b.Backend.TransitionWithEvent(ctx, id, runID, from, to, summary, at, evs...)
+	b.observe(ctx, runID, "TransitionWithEvent", err)
+	return ok, err
+}
+
+func (b *recordingBackend) CompleteWithEvents(ctx context.Context, id *proof.Identity, owner string, gen int64, r store.RunRecord, evs ...proof.Event) error {
+	err := b.Backend.CompleteWithEvents(ctx, id, owner, gen, r, evs...)
+	b.observe(ctx, r.ID, "CompleteWithEvents", err)
+	return err
+}
+
 func (b *recordingBackend) ClaimDispatchLease(ctx context.Context, runID, from, owner, exp, at string, limits ...store.CircuitLimit) (int64, bool, error) {
 	g, ok, err := b.Backend.ClaimDispatchLease(ctx, runID, from, owner, exp, at, limits...)
 	b.observe(ctx, runID, "ClaimDispatchLease", err)

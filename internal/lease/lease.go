@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/sheringfords/seigo/internal/authority"
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/store"
 )
@@ -28,6 +29,7 @@ var (
 	ErrLeaseRevoked        = errors.New("capability lease has been revoked")
 	ErrLeaseScopeDenied    = errors.New("operation outside capability lease scope")
 	ErrDelegationDepth     = errors.New("capability lease delegation depth or cycle limit exceeded")
+	ErrLeaseSuperseded     = errors.New("capability lease was issued before the server restarted or took over the store (another authority incarnation); request a new one")
 	ErrWorkloadMismatch    = errors.New("lease_denied: workload binding mismatch")
 	ErrCaveatDenied        = errors.New("lease_denied: caveat not satisfied")
 	ErrUnknownCaveat       = errors.New("lease_denied: unknown caveat type")
@@ -80,6 +82,9 @@ type Manager struct {
 	identity                *proof.Identity
 	reg                     *leaseRegistry
 	now                     func() time.Time
+	// incarnation returns the authority incarnation in force (package
+	// authority). A lease is good only under the one that issued it.
+	incarnation func(context.Context) (uint64, error)
 }
 
 // NewManager creates an in-memory lease Manager backed by Seigo's Ed25519 signing identity.
@@ -102,7 +107,31 @@ func NewManagerWithBackend(id *proof.Identity, be store.Backend) *Manager {
 	if rel, ok := be.(store.RelationalStore); ok {
 		m.rel = rel
 	}
+	m.incarnation = authority.New(be, "", nil).Current
 	return m
+}
+
+// UseAuthority makes a the source of the incarnation.
+func (m *Manager) UseAuthority(a *authority.Authority) { m.incarnation = a.Current }
+
+func (m *Manager) currentIncarnation() (uint64, error) {
+	if m.incarnation == nil {
+		return 0, nil // in memory: the leases do not outlive the process
+	}
+	return m.incarnation(context.Background())
+}
+
+// checkIncarnation refuses a lease of another incarnation. What was spent of it
+// may be forgotten.
+func (m *Manager) checkIncarnation(l Lease) error {
+	n, err := m.currentIncarnation()
+	if err != nil {
+		return err
+	}
+	if l.AuthorityIncarnation != n {
+		return ErrLeaseSuperseded
+	}
+	return nil
 }
 
 func (m *Manager) ensureLegacyMigrated(ctx context.Context) error {
@@ -181,9 +210,11 @@ func (m *Manager) sign(l *Lease) error {
 		return errors.New("lease manager requires Ed25519 identity")
 	}
 	l.KeyID = m.identity.KeyID
-	if m.identity.AuthorityIncarnation > 0 && l.AuthorityIncarnation == 0 {
-		l.AuthorityIncarnation = m.identity.AuthorityIncarnation
+	n, err := m.currentIncarnation()
+	if err != nil {
+		return err
 	}
+	l.AuthorityIncarnation = n
 	digest, err := leaseDigest(*l)
 	if err != nil {
 		return err
@@ -296,6 +327,9 @@ func (m *Manager) Attenuate(parent *Lease, child Lease) (*Lease, error) {
 		return nil, ErrLeaseInvalid
 	}
 	if err := m.VerifySignature(*parent); err != nil {
+		return nil, err
+	}
+	if err := m.checkIncarnation(*parent); err != nil {
 		return nil, err
 	}
 	parentExp, err := time.Parse(time.RFC3339Nano, parent.ExpiresAt)
@@ -501,6 +535,9 @@ func (m *Manager) Charge(l *Lease, actx AuthContext) (refund func() error, err e
 		return nil, ErrLeaseInvalid
 	}
 	if err := m.VerifySignature(*l); err != nil {
+		return nil, err
+	}
+	if err := m.checkIncarnation(*l); err != nil {
 		return nil, err
 	}
 	if actx.Now.IsZero() {

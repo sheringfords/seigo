@@ -363,29 +363,62 @@ ON CONFLICT (namespace, key) DO UPDATE SET value_json = EXCLUDED.value_json, upd
 }
 
 func (p *PostgresStore) TransitionRunState(ctx context.Context, runID, fromState, toState, errorSummary, updatedAt string) (bool, error) {
+	return p.TransitionWithEvent(ctx, nil, runID, fromState, toState, errorSummary, updatedAt)
+}
+
+func (p *PostgresStore) TransitionWithEvent(ctx context.Context, id *proof.Identity, runID, fromState, toState, errorSummary, updatedAt string, evs ...proof.Event) (bool, error) {
+	if err := checkTransitionEvents(runID, evs); err != nil {
+		return false, err
+	}
 	if err := ValidateRunTransition(fromState, toState); err != nil {
 		return false, err
 	}
-	tag, err := p.pool.Exec(ctx, `
-UPDATE runs
-SET state = $1, error_summary = $2, updated_at = $3
-WHERE id = $4 AND state = $5`,
-		toState, errorSummary, updatedAt, runID, fromState,
-	)
+	tx, err := p.pool.Begin(ctx)
 	if err != nil {
 		return false, err
 	}
-	return tag.RowsAffected() == 1, nil
+	defer func() { _ = tx.Rollback(ctx) }()
+	// The update locks the row, which also serializes the event chain.
+	tag, err := tx.Exec(ctx, `
+UPDATE runs
+SET state = $1, dispatch_pid = 0, error_summary = $2, updated_at = $3
+WHERE id = $4 AND state = $5`,
+		toState, errorSummary, updatedAt, runID, fromState,
+	)
+	if err != nil || tag.RowsAffected() != 1 {
+		return false, err
+	}
+	for _, ev := range evs {
+		if _, err := pgAppendEvent(ctx, tx, id, ev); err != nil {
+			return false, err
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func (p *PostgresStore) CompleteDispatchedRun(ctx context.Context, ownerID string, generation int64, r RunRecord) error {
+	return p.CompleteWithEvents(ctx, nil, ownerID, generation, r)
+}
+
+func (p *PostgresStore) CompleteWithEvents(ctx context.Context, id *proof.Identity, ownerID string, generation int64, r RunRecord, evs ...proof.Event) error {
+	if err := checkTransitionEvents(r.ID, evs); err != nil {
+		return err
+	}
 	if err := ValidateRunTransition(StateDispatched, r.State); err != nil {
 		return err
 	}
 	if err := CheckRunInvariants(r); err != nil {
 		return err
 	}
-	tag, err := p.pool.Exec(ctx, `
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	tag, err := tx.Exec(ctx, `
 UPDATE runs SET
 	state = $1,
 	dispatch_pid = $2,
@@ -412,7 +445,12 @@ WHERE id = $13 AND state = 'DISPATCHED' AND dispatch_owner = $14 AND dispatch_ge
 	if tag.RowsAffected() == 0 {
 		return ErrLeaseLost
 	}
-	return nil
+	for _, ev := range evs {
+		if _, err := pgAppendEvent(ctx, tx, id, ev); err != nil {
+			return err
+		}
+	}
+	return tx.Commit(ctx)
 }
 
 // UpdateRun updates mutable fields of an existing Run row, failing closed with
@@ -469,6 +507,15 @@ SELECT id, action_name, idempotency_key, input_json, input_hash, state, dispatch
 FROM runs`
 
 func scanPGRun(row pgx.Row) (*RunRecord, error) {
+	r, err := scanPGRunRow(row)
+	if err != nil {
+		return nil, err
+	}
+	return r, nil
+}
+
+// scanPGRunRow returns what it could read of a malformed row with the error.
+func scanPGRunRow(row pgx.Row) (*RunRecord, error) {
 	var r RunRecord
 	var inputJSON string
 	var exitCode sql.NullInt64
@@ -491,7 +538,7 @@ func scanPGRun(row pgx.Row) (*RunRecord, error) {
 	}
 	inputs, err := decodeRunInputs(inputJSON)
 	if err != nil {
-		return nil, err
+		return &r, err
 	}
 	r.Inputs = inputs
 	return &r, nil

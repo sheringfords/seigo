@@ -101,7 +101,8 @@ async def run_python_sdk_suite(seigo_url: str, stripe_writes_ref):
         check(e.status == 503, f"expected 503, got {e.status}")
     print("4. Python SDK circuit breaker tripped at max_open_uncertain=1 (CircuitBreakerOpenError): OK")
 
-    # Reconcile broken run -> circuit closes!
+    # Reconcile broken run after its quiescence window (1s timeout + 5s grace) -> circuit closes!
+    await asyncio.sleep(6.2)
     await client.reconcile(broken_run_id, "failed", "confirmed broken target did not commit", actor="oncall-py")
     h2 = await client.health(deep=True)
     check(h2["circuit_breaker"]["open"] is False, h2)
@@ -216,6 +217,7 @@ targets:
       resource: refunds
   broken:
     base_url: "{mock_url}"
+    timeout: "1s"
 """, encoding="utf-8")
 
             proc = subprocess.Popen(

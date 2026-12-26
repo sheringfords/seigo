@@ -16,6 +16,7 @@ import (
 	"math/rand"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -95,6 +96,91 @@ func runAtomicAdmissionSuite(t *testing.T, ctx context.Context, b Backend, id *p
 	if _, _, err := b.CreateRunWithEventIfNotExists(ctx, nil, atomicRun(2, prefix), proof.Event{}); err == nil {
 		t.Fatal("nil identity accepted")
 	}
+	runAtomicTransitionSuite(t, ctx, b, id, prefix, breakEvents, healEvents)
+}
+
+// A state and its evidence are written together or not at all, both for a
+// plain transition and for the outcome of a dispatch.
+func runAtomicTransitionSuite(t *testing.T, ctx context.Context, b Backend, id *proof.Identity, prefix string, breakEvents, healEvents func()) {
+	t.Helper()
+	event := func(r RunRecord, typ string) proof.Event {
+		return proof.Event{RunID: r.ID, ActionName: r.ActionName, IdempotencyKey: r.IdempotencyKey, EventType: typ, TimestampUTC: r.CreatedAt, Actor: "test"}
+	}
+	want := func(r RunRecord, state string, types ...string) {
+		t.Helper()
+		got, err := b.GetRunByID(ctx, r.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		evs, err := b.ListEvents(ctx, r.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var have []string
+		for _, e := range evs {
+			have = append(have, e.EventType)
+		}
+		if got.State != state || !slices.Equal(have, append([]string{proof.EventAdmitted}, types...)) {
+			t.Fatalf("%s with %v, want %s with %v", got.State, have, state, types)
+		}
+	}
+	admit := func(i int) RunRecord {
+		t.Helper()
+		r := atomicRun(i, prefix)
+		if _, _, err := b.CreateRunWithEventIfNotExists(ctx, id, r, AdmittedEvent(r, "test")); err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+
+	r := admit(10)
+	fail := func(evs ...proof.Event) (bool, error) {
+		return b.TransitionWithEvent(ctx, id, r.ID, StatePending, StateFailed, "no", r.UpdatedAt, evs...)
+	}
+	breakEvents()
+	if ok, err := fail(event(r, proof.EventFailed)); ok || err == nil {
+		t.Fatalf("transition without its event: %v %v", ok, err)
+	}
+	healEvents()
+	want(r, StatePending)
+	another := admit(12)
+	other := event(another, proof.EventFailed)
+	if ok, err := fail(other); ok || err == nil {
+		t.Fatalf("the event of another run: %v %v", ok, err)
+	}
+	if ok, err := fail(event(r, proof.EventFailed)); !ok || err != nil {
+		t.Fatalf("transition: %v %v", ok, err)
+	}
+	// Whoever comes second changes nothing and signs nothing.
+	if ok, err := fail(event(r, proof.EventFailed)); ok || err != nil {
+		t.Fatalf("second transition: %v %v", ok, err)
+	}
+	want(r, StateFailed, proof.EventFailed)
+	want(another, StatePending)
+
+	r = admit(11)
+	gen, ok, err := b.ClaimDispatchLease(ctx, r.ID, StatePending, "w", "2099-01-01T00:00:00Z", r.UpdatedAt)
+	if err != nil || !ok {
+		t.Fatalf("claim: %v %v", ok, err)
+	}
+	r.State = StateReported
+	complete := func(gen int64) error {
+		return b.CompleteWithEvents(ctx, id, "w", gen, r, event(r, proof.EventTargetReported))
+	}
+	breakEvents()
+	if err := complete(gen); err == nil {
+		t.Fatal("an outcome was stored without its event")
+	}
+	healEvents()
+	want(r, StateDispatched)
+	if err := complete(gen + 1); !errors.Is(err, ErrLeaseLost) {
+		t.Fatalf("another generation: %v", err)
+	}
+	want(r, StateDispatched)
+	if err := complete(gen); err != nil {
+		t.Fatal(err)
+	}
+	want(r, StateReported, proof.EventTargetReported)
 }
 
 func TestAtomicAdmissionSQLite(t *testing.T) {
@@ -120,8 +206,8 @@ func TestAtomicAdmissionSQLite(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
-	if n := assertEveryRunHasAdmittedFirst(t, ctx, st, id); n != 2 {
-		t.Fatalf("want 2 runs, got %d", n)
+	if n := assertEveryRunHasAdmittedFirst(t, ctx, st, id); n != 5 {
+		t.Fatalf("want 5 runs, got %d", n)
 	}
 }
 

@@ -150,10 +150,10 @@ func TestWitnessExportRefusals(t *testing.T) {
 		return run.ID
 	}
 	cmdRun([]string{"lied", "--key", "l"})
-	refused("finality", "--run", forge("lied", store.StateVerified, ""))
+	refused("do not show", "--run", forge("lied", store.StateVerified, ""))
 	refused("do not show", "--run", forge("lied", store.StateReconciled, store.DispositionSucceeded))
 	cmdRun([]string{"plain", "--key", "p"})
-	refused("finality", "--run", forge("plain", store.StateFailed, ""))
+	refused("do not show", "--run", forge("plain", store.StateFailed, ""))
 
 	cmdRun([]string{"checked", "--key", "c"})
 	db, err := sql.Open("sqlite", filepath.Join(dir, ".seigo", store.DBFilename))
@@ -168,6 +168,12 @@ func TestWitnessExportRefusals(t *testing.T) {
 
 	// A person decided about the uncertain run, and the witness says so.
 	id := forge("lied", store.StateUncertain, "")
+	if code := cmdReconcile([]string{id, "--disposition", "failed", "--reason", "too early"}); code != 1 {
+		t.Fatalf("a request that may still arrive was called absent: %d", code)
+	}
+	if _, err := db.Exec("UPDATE runs SET updated_at = '2020-01-01T00:00:00Z' WHERE id = ?", id); err != nil {
+		t.Fatal(err)
+	}
 	if code := cmdReconcile([]string{id, "--disposition", "failed", "--reason", "looked"}); code != 0 {
 		t.Fatalf("reconcile: %d", code)
 	}

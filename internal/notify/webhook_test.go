@@ -108,7 +108,7 @@ func TestWebhookCallbackExactlyOnceAndDurableDecision(t *testing.T) {
 	if _, err := restarted.VerifyCallback(ctx, signature, body); !errors.Is(err, ErrCallback) {
 		t.Fatalf("replayed across restart: %v", err)
 	}
-	callbacks, err := restarted.AcceptedCallbacks(ctx)
+	callbacks, _, err := restarted.AcceptedCallbacks(ctx)
 	if err != nil || len(callbacks) != 1 || callbacks[0].Nonce != event.Nonce || callbacks[0].Decision != "approve" {
 		t.Fatalf("accepted decision not recoverable: %v, count=%d", err, len(callbacks))
 	}

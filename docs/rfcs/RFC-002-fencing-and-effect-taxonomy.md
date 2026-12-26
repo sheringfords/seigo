@@ -90,9 +90,24 @@ Seigo enforces the pivot ordering rule of the saga literature inside
 - a `pivot` step can never declare a `compensate_action`;
 - every step registered after a pivot must be retriable: no
   `compensate_action`, and neither `compensatable` nor a second `pivot`;
-- once a pivot step has **committed**, `FailStepAndCompensate` refuses to
-  compensate any pre-pivot step. The saga stays `OPEN` and can only be
-  completed by forward recovery (retrying the remaining retriable steps).
+- every step with an effect that is registered before a pivot needs a
+  `compensate_action`, because a pivot that fails would otherwise leave a saga
+  that can go neither back nor forward. `read_only` steps are exempt;
+- the order around the pivot is part of the DAG: the pivot depends on every step
+  with an effect before it, and every such step after it depends on the pivot;
+- once a pivot step has **committed**, or its run **may have taken effect**,
+  neither compensation nor repair undoes a step that was registered before it.
+  The saga stays `OPEN` and can only be completed by forward recovery (retrying
+  the remaining retriable steps).
+
+Compensation and repair apply one more rule in common. A step that nobody reported as
+committed can still have a run that acts. A step names that run by its operation
+key when it is added, or by `POST /v1/tx/{id}/steps/{step}/run`. An open run holds the
+recovery (`ErrStepInFlight`), and so does one that succeeded without being committed
+(`ErrStepUnreported`). Steps without a known run are listed as `unlinked_steps`: Seigo
+did not check whether they had an effect. A pivot without a known run cannot be
+reported as failed. Repair refuses a plan that undoes what a `retain` step was
+built on, unless the request sets `accept_orphans`.
 
 A step's effect is taken from the step itself or, when empty, from the
 action's `effect` in `seigo.yaml` (`Coordinator.SetEffectResolver`).
@@ -255,7 +270,7 @@ validate unchanged. Unknown effect names fail config loading (fail-closed).
 ## 6. References
 
 - M. Herlihy, J. Wing, "Linearizability: A Correctness Condition for Concurrent Objects", TOPLAS 1990.
-- K. Kingsbury, Jepsen analyses, jepsen.io (2013–).
+- K. Kingsbury, Jepsen analyses, jepsen.io (2013-).
 - M. Kleppmann, *Designing Data-Intensive Applications*, ch. 8 ("Fencing tokens").
 - H. Garcia-Molina, K. Salem, "Sagas", SIGMOD 1987.
 - C. Richardson, *Microservices Patterns*, ch. 4 (compensatable / pivot / retriable transactions).

@@ -26,13 +26,22 @@ type Backend interface {
 	ClaimResourceFrontier(ctx context.Context, tenant, resource string, epoch uint64, runID, now string) (ResourceFrontier, error)
 	GetResourceFrontier(ctx context.Context, tenant, resource string) (ResourceFrontier, bool, error)
 	ClaimTransition(ctx context.Context, runID, fromState, toState string, dispatchPID int, errorSummary, updatedAt string) (bool, error)
+	// TransitionRunState changes the state and signs nothing. It is for changes
+	// that say nothing about the effect; all others need TransitionWithEvent.
 	TransitionRunState(ctx context.Context, runID, fromState, toState, errorSummary, updatedAt string) (bool, error)
+	// TransitionWithEvent is TransitionRunState that appends the signed evidence
+	// for the new state in the same transaction. It reports false, and appends
+	// nothing, when the run is no longer in fromState.
+	TransitionWithEvent(ctx context.Context, id *proof.Identity, runID, fromState, toState, errorSummary, updatedAt string, evs ...proof.Event) (bool, error)
 	// ClaimDispatchLease moves a run to DISPATCHED. With limits it fails with
 	// ErrCircuitFull instead when the runs that are UNCERTAIN or DISPATCHED
 	// already fill one; the count and the claim are one atomic step.
 	ClaimDispatchLease(ctx context.Context, runID, fromState, ownerID, leaseExpiresAt, updatedAt string, limits ...CircuitLimit) (int64, bool, error)
 	RenewDispatchLease(ctx context.Context, runID, ownerID string, generation int64, leaseExpiresAt, updatedAt string) (bool, error)
 	CompleteDispatchedRun(ctx context.Context, ownerID string, generation int64, r RunRecord) error
+	// CompleteWithEvents is CompleteDispatchedRun that appends the signed
+	// evidence for the outcome in the same transaction.
+	CompleteWithEvents(ctx context.Context, id *proof.Identity, ownerID string, generation int64, r RunRecord, evs ...proof.Event) error
 	UpdateRun(ctx context.Context, r RunRecord) error
 	GetRunByID(ctx context.Context, id string) (*RunRecord, error)
 	GetRunByIdempotencyKey(ctx context.Context, key string) (*RunRecord, error)

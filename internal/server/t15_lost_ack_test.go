@@ -52,8 +52,8 @@ func (l *lostAckStore) CreateRunWithEventIfNotExists(ctx context.Context, id *pr
 	return got, created, err
 }
 
-func (l *lostAckStore) CompleteDispatchedRun(ctx context.Context, owner string, gen int64, r store.RunRecord) error {
-	err := l.Store.CompleteDispatchedRun(ctx, owner, gen, r)
+func (l *lostAckStore) CompleteWithEvents(ctx context.Context, id *proof.Identity, owner string, gen int64, r store.RunRecord, evs ...proof.Event) error {
+	err := l.Store.CompleteWithEvents(ctx, id, owner, gen, r, evs...)
 	if err == nil && l.dropComplete.Add(-1) >= 0 {
 		return errAckLost
 	}

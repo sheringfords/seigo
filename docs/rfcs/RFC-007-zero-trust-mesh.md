@@ -18,6 +18,10 @@ form a mesh. SQLite supports contenders sharing one local WAL database; use
 PostgreSQL across machines, rather than SQLite WAL on a network filesystem.
 Database rollback can restore consumed nonces and old epochs: invalidate affected
 tokens/approval callbacks and rotate integration keys during disaster recovery.
+Capability leases and approval tokens carry an authority incarnation. The server that
+starts, or that takes over the leadership from another one, begins a new one, which ends all
+that were issued before. `seigo serve --authority-checkpoint` detects the rollback
+itself (see [operations](../operations.md#restore)).
 
 **Tenant binding (v0.8).** A tenant is an attribute of the authenticated
 principal, never of the request. `principal_tenants` in `seigo.yaml` maps a

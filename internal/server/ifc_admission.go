@@ -46,6 +46,7 @@ type ifcAdmission struct {
 	Enforced         bool   `json:"enforced"`
 	Session          string `json:"session,omitempty"`
 	ScopeID          string `json:"scope_id,omitempty"`
+	Child            bool   `json:"child,omitempty"` // admitted with the scope's own credential
 	TaintLabels      string `json:"taint_labels,omitempty"`
 	Key              string `json:"key,omitempty"`
 	ResourceKey      string `json:"resource_key,omitempty"`
@@ -74,7 +75,10 @@ func ifcEvidenceFrom(r *http.Request) ifcEvidence {
 	}
 }
 
-func ifcSessionFrom(r *http.Request) string {
+func ifcSessionFrom(r *http.Request, p authPrincipal) string {
+	if p.Child != "" {
+		return "" // a child scope is not in its parent's session
+	}
 	if v := strings.TrimSpace(r.Header.Get("X-Seigo-IFC-Session")); v != "" {
 		return v
 	}
@@ -86,7 +90,7 @@ func bindIFCContext(inputs map[string]string, r *http.Request, principal authPri
 	ev := ifcEvidenceFrom(r)
 	raw, _ := json.Marshal(ifcAdmission{
 		V: 1, Principal: ifcPrincipalName(principal, r), Enforced: principal.Enforced,
-		Session: ifcSessionFrom(r), ScopeID: strings.TrimSpace(r.Header.Get(HeaderIFCScope)),
+		Session: ifcSessionFrom(r, principal), ScopeID: strings.TrimSpace(r.Header.Get(HeaderIFCScope)), Child: principal.Child != "",
 		TaintLabels: strings.TrimSpace(r.Header.Get(protocol.HeaderTaintLabels)),
 		Key:         strings.TrimSpace(r.Header.Get("X-Seigo-Key")),
 		ResourceKey: strings.TrimSpace(r.Header.Get("X-Seigo-Resource-Key")),
@@ -174,7 +178,11 @@ func (s *Server) checkIFCClearance(ctx context.Context, run store.RunRecord, tar
 		}
 	}
 	rec := &captureResponseWriter{header: http.Header{}}
-	if s.ifcSinkGuard(rec, req, authPrincipal{Principal: adm.Principal, Role: RoleAgent, Enforced: adm.Enforced},
+	p := authPrincipal{Principal: adm.Principal, Role: RoleAgent, Enforced: adm.Enforced}
+	if adm.Child {
+		p.Child = adm.ScopeID
+	}
+	if s.ifcSinkGuard(rec, req, p,
 		in["_seigo_target"], target, opPath, []byte(in["_http_body"]), run.ID) {
 		return nil
 	}

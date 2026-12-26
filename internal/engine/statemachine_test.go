@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/engine"
@@ -30,6 +31,7 @@ func TestEngineRunsSatisfyKernelInvariants(t *testing.T) {
 	if err != nil || badRes.Run.State != engine.StateUncertain {
 		t.Fatalf("bad.act: %+v err=%v", badRes, err)
 	}
+	eng.Now = func() time.Time { return time.Now().Add(time.Minute) }
 	if _, err := eng.Reconcile(ctx, engine.ReconcileRequest{RunID: badRes.Run.ID, Disposition: "failed", Reason: "checked target"}); err != nil {
 		t.Fatal(err)
 	}

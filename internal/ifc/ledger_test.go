@@ -268,7 +268,11 @@ func TestDeclassifyingGrant(t *testing.T) {
 	child := MustLabelSet(LabelUntrustedWeb, LabelSecret, custom, domain)
 	exit := func(grant ...string) LabelSet {
 		t.Helper()
-		c, err := e.fork(grant...)
+		req := ForkRequest{Ceiling: child, Exit: ExitShape{Kind: ShapeBool}, TTL: time.Minute}
+		if len(grant) > 0 {
+			req.GrantID = grant[0]
+		}
+		c, err := e.m.ForkScope(ctx, e.parent, req)
 		if err != nil {
 			t.Fatal(err)
 		}

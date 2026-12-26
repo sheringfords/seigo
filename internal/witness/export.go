@@ -207,17 +207,37 @@ func tenantOf(t string) string {
 
 // outcome maps the state of a run to its finality. checkOutcome then holds it
 // against the events, whatever the row says.
+//
+// Since v1.2 a state and its event are written in one transaction, so a row
+// without them was changed by something else, or is older than that.
 func outcome(run store.RunRecord, events []proof.Event) (string, error) {
+	want, finality := []string(nil), ""
 	switch run.State {
-	case store.StateReported, store.StateVerified:
-		return Confirmed, nil
+	case store.StateReported:
+		want, finality = []string{proof.EventTargetReported}, Confirmed
+	case store.StateVerified:
+		want, finality = []string{proof.EventIndependentlyVerified}, Confirmed
 	case store.StateFailed:
-		return Failed, nil
+		want, finality = []string{proof.EventFailed, admission.EventEpochAbandoned}, Failed
 	case store.StateUncertain:
-		return Uncertain, nil
+		want, finality = []string{proof.EventUncertain}, Uncertain
 	case store.StateReconciled:
 	default:
 		return "", fmt.Errorf("run %s is %s: there is no outcome to export yet", run.ID, run.State)
+	}
+	if finality != "" {
+		last := ""
+		for _, e := range events {
+			switch e.EventType {
+			case proof.EventDispatched, proof.EventTargetReported, proof.EventIndependentlyVerified, proof.EventVerificationFailed,
+				proof.EventFailed, proof.EventUncertain, proof.EventReconciled, admission.EventEpochAbandoned:
+				last = e.EventType
+			}
+		}
+		if !slices.Contains(want, last) {
+			return "", fmt.Errorf("the signed events do not show that run %s is %s: the last word is %q", run.ID, run.State, last)
+		}
+		return finality, nil
 	}
 	// The signed events say what it was reconciled as.
 	signed := ""

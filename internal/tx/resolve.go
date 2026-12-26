@@ -17,7 +17,11 @@ import (
 // been applied and must not be sent again. Nothing automatic leaves that
 // state: an operator who has checked the target says which of the two it is,
 // and why. The answer is a signed saga event, and the engine run behind the
-// attempt is reconciled the same way, so the two records cannot disagree.
+// attempt is reconciled the same way.
+//
+// Those are two transactions. So the saga first records what is being resolved
+// (Resolution). Until that is finished, the step accepts no other outcome and
+// starts no new attempt; after a crash, the same request finishes it.
 
 // Outcomes of ResolveStep.
 const (
@@ -37,7 +41,32 @@ var (
 	// ErrResolutionConflict: the resolution contradicts what is recorded, or
 	// the step changed since the operator looked at it.
 	ErrResolutionConflict = errors.New("resolution conflicts with the recorded compensation")
+	// ErrSettleRefused: the records behind the attempt were left as they are.
+	ErrSettleRefused = errors.New("not settled")
 )
+
+// Resolution is what an operator said about a held attempt.
+type Resolution struct {
+	AttemptID string `json:"attempt_id"`
+	Outcome   string `json:"outcome"`
+	Reason    string `json:"reason"`
+	Actor     string `json:"actor"`
+}
+
+func (r *Resolution) pending(step string) error {
+	return fmt.Errorf("%w: step %q is being resolved as %s by %s; repeat that request to finish it", ErrResolutionConflict, step, r.Outcome, r.Actor)
+}
+
+// beingResolved is an error when the resolution of one of the steps is not
+// finished. It is asked before anybody takes the lease of the saga.
+func (s *Saga) beingResolved(ids []string) error {
+	for _, id := range ids {
+		if st := s.Steps[id]; st != nil && st.Resolving != nil {
+			return st.Resolving.pending(id)
+		}
+	}
+	return nil
+}
 
 // RunEvidence is an engine run behind a compensation step.
 type RunEvidence struct {
@@ -47,7 +76,8 @@ type RunEvidence struct {
 }
 
 // SettleFunc brings the records behind step's inverse in line with an
-// operator's resolution, or refuses it. It must be safe to repeat.
+// operator's resolution, or refuses it. It must be safe to repeat. An error
+// wraps ErrSettleRefused only when nothing changed.
 type SettleFunc func(ctx context.Context, step Step, applied bool, reason, actor string) ([]RunEvidence, error)
 
 // ResolveRequest is an operator's resolution of a held step.
@@ -105,20 +135,46 @@ func (c *Coordinator) ResolveStep(ctx context.Context, txID, stepID string, req 
 		if attempt != "" && attempt != st.CompAttemptID {
 			return nil, fmt.Errorf("%w: attempt %q is not the current one (%q)", ErrResolutionConflict, attempt, st.CompAttemptID)
 		}
+		if st.Resolving != nil && st.Resolving.Outcome != req.Outcome {
+			return nil, st.Resolving.pending(stepID)
+		}
 		return st, nil
 	}
-	s, err := c.Get(txID)
-	if err != nil {
-		return nil, err
-	}
-	st, err := check(s, strings.TrimSpace(req.AttemptID))
+	var st Step
+	_, err := c.mutateSaga(txID, false, func(s *Saga) error {
+		cur, err := check(s, strings.TrimSpace(req.AttemptID))
+		if err != nil {
+			return err
+		}
+		if cur.Resolving == nil {
+			cur.Resolving = &Resolution{AttemptID: cur.CompAttemptID, Outcome: req.Outcome, Reason: reason, Actor: actor}
+			s.UpdatedAt = nowUTC()
+			if err := c.appendSigned(s, "saga_step_resolving", actor,
+				fmt.Sprintf("%s says that the inverse of step %s was %s: %s", actor, stepID, strings.ReplaceAll(req.Outcome, "_", " "), reason),
+				map[string]any{"step_id": stepID, "attempt_id": cur.CompAttemptID, "outcome": req.Outcome, "reason": reason, "actor": actor}); err != nil {
+				return err
+			}
+		}
+		st = *cur
+		return nil
+	})
 	if err != nil {
 		return nil, err
 	}
 	attempt := st.CompAttemptID
 	var runs []RunEvidence
 	if req.Settle != nil {
-		if runs, err = req.Settle(ctx, *st, applied, reason, actor); err != nil {
+		if runs, err = req.Settle(ctx, st, applied, reason, actor); err != nil {
+			if errors.Is(err, ErrSettleRefused) {
+				_, cerr := c.mutateSaga(txID, false, func(s *Saga) error {
+					if cur, err := check(s, attempt); err == nil {
+						cur.Resolving = nil
+						s.UpdatedAt = nowUTC()
+					}
+					return nil
+				})
+				err = errors.Join(err, cerr)
+			}
 			return nil, err
 		}
 	}
@@ -133,6 +189,7 @@ func (c *Coordinator) ResolveStep(ctx context.Context, txID, stepID string, req 
 		} else {
 			st.State, st.ErrorSummary = StepCompensationFailed, "resolved as not applied: "+reason
 		}
+		st.Resolving = nil
 		s.UpdatedAt = nowUTC()
 		rep.StepState, rep.SagaState = st.State, s.State
 		if s.Repair != nil {
@@ -173,14 +230,17 @@ func compensationKey(txID, stepID string, n int) string {
 
 // EngineSettler reconciles the engine run behind an EngineCompensator
 // attempt with an operator's resolution. It refuses a resolution while the
-// run may still act, and one that denies a success on record.
+// run may still act, and one that contradicts an outcome on record. Only the
+// last run can be open, because a new one is never started before that.
 func EngineSettler(eng *engine.Engine, txID string) SettleFunc {
 	return func(ctx context.Context, step Step, applied bool, reason, actor string) ([]RunEvidence, error) {
 		if eng == nil || eng.Store == nil {
 			return nil, errors.New("compensation engine is nil")
 		}
-		var uncertain []*store.RunRecord
-		var out []RunEvidence
+		refuse := func(why error, format string, a ...any) error {
+			return fmt.Errorf("%w: %w: %s", ErrSettleRefused, why, fmt.Sprintf(format, a...))
+		}
+		var runs []*store.RunRecord
 		for n := 1; n <= maxCompensationAttempts; n++ {
 			run, err := eng.Store.GetRunByIdempotencyKey(ctx, compensationKey(txID, step.ID, n))
 			if errors.Is(err, store.ErrNotFound) {
@@ -196,34 +256,36 @@ func EngineSettler(eng *engine.Engine, txID string) SettleFunc {
 			if _, err := store.RecoverStalePending(ctx, eng.Store, run, store.DefaultPendingStaleAfter, time.Now().UTC()); err != nil {
 				return nil, err
 			}
-			switch run.State {
-			case engine.StateUncertain:
-				uncertain = append(uncertain, run)
-				continue
-			case engine.StateDispatched, engine.StatePending:
-				return nil, fmt.Errorf("%w: run %s of the inverse is %s", ErrCompensationInProgress, run.ID, run.State)
-			case engine.StateAwaitingApproval:
-				return nil, fmt.Errorf("%w: run %s of the inverse awaits approval and was not sent; approve or deny it", ErrResolutionConflict, run.ID)
-			case engine.StateVerified, engine.StateReported:
-				if !applied {
-					return nil, fmt.Errorf("%w: run %s of the inverse is %s", ErrResolutionConflict, run.ID, run.State)
-				}
-			case engine.StateReconciled:
-				if !applied && run.ReconciliationDisposition == engine.DispositionSucceeded {
-					return nil, fmt.Errorf("%w: run %s of the inverse was reconciled as succeeded", ErrResolutionConflict, run.ID)
-				}
-			}
-			out = append(out, RunEvidence{RunID: run.ID, State: run.State, Disposition: run.ReconciliationDisposition})
+			runs = append(runs, run)
 		}
-		disposition := engine.DispositionFailed
-		if applied {
-			disposition = engine.DispositionSucceeded
-		}
-		for _, u := range uncertain {
-			run, err := eng.Reconcile(ctx, engine.ReconcileRequest{RunID: u.ID, Disposition: disposition, Actor: actor,
-				Reason: fmt.Sprintf("saga %s step %s resolved: %s", txID, step.ID, reason)})
-			if err != nil {
-				return nil, err
+		var out []RunEvidence
+		for i, run := range runs {
+			current := i == len(runs)-1
+			switch {
+			case run.State == engine.StateDispatched || run.State == engine.StatePending:
+				return nil, refuse(ErrCompensationInProgress, "run %s of the inverse is %s", run.ID, run.State)
+			case run.State == engine.StateAwaitingApproval:
+				return nil, refuse(ErrResolutionConflict, "run %s of the inverse awaits approval and was not sent; approve or deny it", run.ID)
+			case run.State == engine.StateUncertain && !current:
+				return nil, refuse(ErrResolutionConflict, "run %s of an earlier attempt has no known outcome; reconcile it first", run.ID)
+			case run.State == engine.StateUncertain:
+				disposition := engine.DispositionFailed
+				if applied {
+					disposition = engine.DispositionSucceeded
+				}
+				settled, err := eng.Reconcile(ctx, engine.ReconcileRequest{RunID: run.ID, Disposition: disposition, Actor: actor,
+					Reason: fmt.Sprintf("saga %s step %s resolved: %s", txID, step.ID, reason)})
+				if errors.Is(err, engine.ErrNotQuiescent) {
+					return nil, refuse(err, "run %s of the inverse", run.ID)
+				}
+				if err != nil {
+					return nil, err
+				}
+				run = settled
+			case !applied && !neverApplied(run):
+				return nil, refuse(ErrResolutionConflict, "run %s of the inverse is %s %s", run.ID, run.State, run.ReconciliationDisposition)
+			case applied && current && neverApplied(run):
+				return nil, refuse(ErrResolutionConflict, "run %s of the inverse is %s %s", run.ID, run.State, run.ReconciliationDisposition)
 			}
 			out = append(out, RunEvidence{RunID: run.ID, State: run.State, Disposition: run.ReconciliationDisposition})
 		}

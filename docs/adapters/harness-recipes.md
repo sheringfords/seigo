@@ -14,11 +14,11 @@ changes a file that exists, and never your own settings.
 | Harness | What it gives | `--write` |
 |---|---|---|
 | `claude` | MCP server that runs `seigo connect --stdio` | `.mcp.json` |
-| `codex` | The same, for `~/.codex/config.toml` | – |
-| `t3code` | The same, for T3 Code's settings: all of its agents get it | – |
+| `codex` | The same, for `~/.codex/config.toml` | None |
+| `t3code` | The same, for T3 Code's settings: all of its agents get it | None |
 | `executor` | A small Executor app that imports the target's tools through `/mcp/<target>` | `seigo-executor/` |
 | `rex` | A script that opens a Rex window with `seigo watch --osc7501`: its status shows what waits for approval | `seigo-rex.sh` |
-| `cursor`, `openclaw` | MCP configuration | – |
+| `cursor`, `openclaw` | MCP configuration | None |
 
 - **Rex** runs terminals and connects no tools, so the agent inside is wired with
   its own recipe. The window needs an operator token, which the script reads

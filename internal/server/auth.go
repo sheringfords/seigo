@@ -18,6 +18,7 @@ import (
 
 	"github.com/sheringfords/seigo/internal/broker"
 	"github.com/sheringfords/seigo/internal/config"
+	"github.com/sheringfords/seigo/internal/ifc"
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/reconcile"
 	"github.com/sheringfords/seigo/internal/store"
@@ -56,6 +57,9 @@ type authPrincipal struct {
 	Role      string
 	Principal string
 	Enforced  bool
+	// Child is the child scope whose own credential was used, if any. The
+	// principal is then the scope's.
+	Child string
 }
 
 func (s *Server) authenticate(r *http.Request) (authPrincipal, bool) {
@@ -132,6 +136,9 @@ func (s *Server) identify(r *http.Request) (authPrincipal, bool) {
 			return authPrincipal{}, false
 		}
 		mesh = &id
+	}
+	if tok := bearerToken(r); strings.HasPrefix(tok, ifc.ChildTokenPrefix) {
+		return s.identifyChild(r.Context(), tok, mesh)
 	}
 	if strings.TrimSpace(r.Header.Get("Authorization")) == "" && mesh != nil {
 		role := RoleAgent
@@ -285,14 +292,7 @@ func resolveSafeUpstreamURL(baseRaw, remainderPath, rawQuery string) (fullURL st
 
 var secretPlaceholderRe = regexp.MustCompile(`\{\{secret\.[A-Za-z0-9_.-]+\}\}`)
 
-func targetTimeout(t config.TargetConfig) time.Duration {
-	if s := strings.TrimSpace(t.Timeout); s != "" {
-		if d, err := time.ParseDuration(s); err == nil && d > 0 {
-			return min(d, config.MaxTargetTimeout)
-		}
-	}
-	return 30 * time.Second
-}
+func targetTimeout(t config.TargetConfig) time.Duration { return t.TimeoutDuration() }
 
 // redactRunRecord returns a copy of r with inputs, URLs, commands, and outputs
 // recursively redacted for safe exposure on Control Plane REST APIs and SSE streams.

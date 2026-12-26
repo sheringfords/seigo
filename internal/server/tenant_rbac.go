@@ -1,6 +1,7 @@
 package server
 
 import (
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strings"
@@ -33,7 +34,14 @@ func (s *Server) canAccessRun(p authPrincipal, run store.RunRecord) bool {
 	if !p.Enforced || s.isGlobalOperator(p) {
 		return true
 	}
-	return runTenant(run) == s.boundTenant(p)
+	return runTenant(run) == s.boundTenant(p) && (p.Role == RoleOperator || !childRun(run))
+}
+
+// childRun reports whether a child scope made run with its own credential. What
+// the child sent and received is for operators, not for the child's parent.
+func childRun(run store.RunRecord) bool {
+	var adm ifcAdmission
+	return json.Unmarshal([]byte(run.Inputs[inputIFCContext]), &adm) == nil && adm.Child
 }
 
 // loadVisibleRun fetches a run and writes 404 when it does not exist or
@@ -53,4 +61,14 @@ func (s *Server) loadVisibleRun(w http.ResponseWriter, r *http.Request, p authPr
 		return nil, false
 	}
 	return run, true
+}
+
+// runActor is authPrincipal.actor of the caller that run was admitted for.
+func runActor(run store.RunRecord) string {
+	p := authPrincipal{Principal: run.PrincipalID}
+	var adm ifcAdmission
+	if json.Unmarshal([]byte(run.Inputs[inputIFCContext]), &adm) == nil && adm.Child {
+		p.Child = adm.ScopeID
+	}
+	return p.actor()
 }

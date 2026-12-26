@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/engine"
@@ -319,6 +320,15 @@ func TestCrashWhileDispatchedTransitionsToUncertainAndBlocksReplay(t *testing.T)
 	if _, statErr := os.Stat(execMarker); statErr == nil {
 		t.Fatal("command was replayed after crash-while-dispatched!")
 	}
+
+	// The request of the dead process may still arrive, so its absence is not
+	// a fact yet.
+	early := engine.ReconcileRequest{RunID: crashedRun.ID, Disposition: engine.DispositionRolledBack, Reason: "too early"}
+	var wait *engine.NotQuiescentError
+	if _, err := eng.Reconcile(ctx, early); !errors.Is(err, engine.ErrNotQuiescent) || !errors.As(err, &wait) || wait.Wait <= 0 {
+		t.Fatalf("reconciled as rolled back at once: %v", err)
+	}
+	eng.Now = func() time.Time { return time.Now().Add(wait.Wait) }
 
 	// Human can now reconcile the recovered UNCERTAIN run and verify Proof offline.
 	rec, err := eng.Reconcile(ctx, engine.ReconcileRequest{

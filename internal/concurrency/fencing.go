@@ -70,6 +70,8 @@ func NewControllerWithBackend(be store.Backend) *Controller {
 }
 
 // Acquire claims exclusive serializable access to resourceKey for holderRunID.
+// Its errors reach the caller, so they do not say who holds the resource or how
+// often it was written.
 func (c *Controller) Acquire(resourceKey, holderRunID, agentID string, expectedVersion uint64, ttl time.Duration) (FenceToken, error) {
 	rk := strings.TrimSpace(resourceKey)
 	if rk == "" {
@@ -85,10 +87,10 @@ func (c *Controller) Acquire(resourceKey, holderRunID, agentID string, expectedV
 	var tok FenceToken
 	apply := func(slot *resourceSlot) error {
 		if slot.HolderRun != "" && slot.HolderRun != holderRunID && now.Before(slot.ExpiresAt) {
-			return fmt.Errorf("%w: resource=%s held_by=%s (epoch=%d)", ErrResourceConflict, rk, slot.HolderRun, slot.FenceEpoch)
+			return fmt.Errorf("%w: resource=%s", ErrResourceConflict, rk)
 		}
 		if expectedVersion > 0 && slot.Version != expectedVersion {
-			return fmt.Errorf("%w: resource=%s expected_v=%d actual_v=%d", ErrStaleVersion, rk, expectedVersion, slot.Version)
+			return fmt.Errorf("%w: resource=%s expected_v=%d", ErrStaleVersion, rk, expectedVersion)
 		}
 		slot.FenceEpoch++
 		slot.HolderRun = holderRunID
@@ -142,7 +144,7 @@ func (c *Controller) Commit(tok FenceToken) (uint64, error) {
 
 	apply := func(slot *resourceSlot, exists bool) error {
 		if !exists || slot.HolderRun != tok.HolderRunID || slot.FenceEpoch != tok.FenceEpoch || now.After(slot.ExpiresAt) {
-			return fmt.Errorf("%w: resource=%s epoch=%d", ErrInvalidFence, tok.ResourceKey, tok.FenceEpoch)
+			return fmt.Errorf("%w: resource=%s", ErrInvalidFence, tok.ResourceKey)
 		}
 		slot.Version++
 		slot.HolderRun = ""
@@ -187,10 +189,10 @@ func (c *Controller) Renew(tok FenceToken, ttl time.Duration) error {
 	now := c.now()
 	apply := func(slot *resourceSlot) error {
 		if slot.HolderRun != tok.HolderRunID || slot.FenceEpoch != tok.FenceEpoch {
-			return fmt.Errorf("%w: resource=%s epoch=%d", ErrInvalidFence, tok.ResourceKey, tok.FenceEpoch)
+			return fmt.Errorf("%w: resource=%s", ErrInvalidFence, tok.ResourceKey)
 		}
 		if now.After(slot.ExpiresAt) {
-			return fmt.Errorf("%w: resource=%s epoch=%d expired", ErrInvalidFence, tok.ResourceKey, tok.FenceEpoch)
+			return fmt.Errorf("%w: resource=%s expired", ErrInvalidFence, tok.ResourceKey)
 		}
 		slot.ExpiresAt = now.Add(ttl)
 		return nil
@@ -259,14 +261,14 @@ func (c *Controller) ValidateFence(tok FenceToken) error {
 			return err
 		}
 		if !exists {
-			return fmt.Errorf("%w: resource=%s epoch=%d", ErrInvalidFence, tok.ResourceKey, tok.FenceEpoch)
+			return fmt.Errorf("%w: resource=%s", ErrInvalidFence, tok.ResourceKey)
 		}
 		var slot resourceSlot
 		if err := json.Unmarshal(cur, &slot); err != nil {
 			return err
 		}
 		if slot.HolderRun != tok.HolderRunID || slot.FenceEpoch != tok.FenceEpoch || now.After(slot.ExpiresAt) {
-			return fmt.Errorf("%w: resource=%s epoch=%d", ErrInvalidFence, tok.ResourceKey, tok.FenceEpoch)
+			return fmt.Errorf("%w: resource=%s", ErrInvalidFence, tok.ResourceKey)
 		}
 		return nil
 	}
@@ -275,7 +277,7 @@ func (c *Controller) ValidateFence(tok FenceToken) error {
 	defer c.mu.Unlock()
 	slot, ok := c.slots[tok.ResourceKey]
 	if !ok || slot.HolderRun != tok.HolderRunID || slot.FenceEpoch != tok.FenceEpoch || now.After(slot.ExpiresAt) {
-		return fmt.Errorf("%w: resource=%s epoch=%d", ErrInvalidFence, tok.ResourceKey, tok.FenceEpoch)
+		return fmt.Errorf("%w: resource=%s", ErrInvalidFence, tok.ResourceKey)
 	}
 	return nil
 }

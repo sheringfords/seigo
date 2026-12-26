@@ -200,7 +200,7 @@ func TestApprovalToken_OneShotBoundToRunApproverAndIncarnation(t *testing.T) {
 	// Reuse: a token whose jti was consumed is refused even while its run
 	// is still awaiting approval.
 	tokB := e.mint(t, b, "t-acme-op")
-	p, err := e.s.verifyApprovalToken(tokB, mustRun(t, e, b), "acme-op")
+	p, err := e.s.verifyApprovalToken(context.Background(), tokB, mustRun(t, e, b), "acme-op")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -216,7 +216,9 @@ func TestApprovalToken_OneShotBoundToRunApproverAndIncarnation(t *testing.T) {
 
 	// Rotated authority incarnation and expiry invalidate a token.
 	tokB2 := e.mint(t, b, "t-acme-op")
-	e.s.identity.AuthorityIncarnation++
+	if err := e.s.authority.Start(context.Background(), 0); err != nil {
+		t.Fatal(err)
+	}
 	if st, _ := e.do(t, http.MethodPost, "/v1/runs/"+b+"/approve", "t-acme-op", map[string]any{"approval_token": tokB2}); st != http.StatusForbidden {
 		t.Fatalf("token from an older authority incarnation: %d", st)
 	}
@@ -241,7 +243,7 @@ func TestApprovalToken_OneShotBoundToRunApproverAndIncarnation(t *testing.T) {
 	tokB4 := e.mint(t, b, "t-acme-op")
 	other := mustRun(t, e, b)
 	other.InputHash = "sha256:different"
-	if _, err := e.s.verifyApprovalToken(tokB4, other, "acme-op"); err == nil {
+	if _, err := e.s.verifyApprovalToken(context.Background(), tokB4, other, "acme-op"); err == nil {
 		t.Fatal("token accepted for a run whose input hash changed")
 	}
 	// Without a token, approval mints and consumes one internally.

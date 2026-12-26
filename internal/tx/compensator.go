@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/sheringfords/seigo/internal/engine"
 	"github.com/sheringfords/seigo/internal/store"
@@ -30,21 +31,21 @@ func EngineCompensator(eng *engine.Engine, txID string) CompensateFunc {
 func EngineCompensatorWithOptions(eng *engine.Engine, txID string, allowUnverified bool) CompensateFunc {
 	return func(ctx context.Context, step Step) error {
 		if eng == nil {
-			return errors.New("compensation engine is nil")
+			return fmt.Errorf("%w: compensation engine is nil", ErrCompensationRejected)
 		}
 		actionName := strings.TrimSpace(step.CompensateAction)
 		if actionName == "" {
-			return fmt.Errorf("%w: step %q", ErrMissingCompensateAction, step.ID)
+			return fmt.Errorf("%w: %w: step %q", ErrCompensationRejected, ErrMissingCompensateAction, step.ID)
 		}
 		if eng.Config == nil {
-			return fmt.Errorf("compensation action %q not configured (no seigo.yaml loaded)", actionName)
+			return fmt.Errorf("%w: compensation action %q not configured (no seigo.yaml loaded)", ErrCompensationRejected, actionName)
 		}
 		act, exists := eng.Config.Actions[actionName]
 		if !exists {
-			return fmt.Errorf("compensation action %q is not configured in seigo.yaml", actionName)
+			return fmt.Errorf("%w: compensation action %q is not configured in seigo.yaml", ErrCompensationRejected, actionName)
 		}
 		if !allowUnverified && strings.TrimSpace(act.VerifyCmd) == "" && act.Reconcile == nil {
-			return fmt.Errorf("%w: action %q has neither verify_cmd nor reconcile driver (pass allow_unverified to override)", ErrUnverifiedCompensation, actionName)
+			return fmt.Errorf("%w: %w: action %q has neither verify_cmd nor reconcile driver (pass allow_unverified to override)", ErrCompensationRejected, ErrUnverifiedCompensation, actionName)
 		}
 
 		// N-2: Walk ALL existing compensation attempt keys (comp:<tx>:<step>, :2, :3, ...)
@@ -78,7 +79,11 @@ func EngineCompensatorWithOptions(eng *engine.Engine, txID string, allowUnverifi
 					case engine.DispositionSucceeded:
 						return nil
 					case engine.DispositionFailed, engine.DispositionRolledBack:
-						// Reconciled as not applied -> safe to check next attempt slot.
+						// Reconciled as not applied. The next key is safe only when
+						// the old request can no longer arrive.
+						if err := eng.Quiescent(ctx, prev); err != nil {
+							return fmt.Errorf("%w: prior compensation attempt %q: %w", ErrCompensationUncertain, cand, err)
+						}
 					default:
 						// Fail closed: an empty/unknown disposition proves nothing.
 						return fmt.Errorf("%w: prior compensation attempt %q reconciled without a valid disposition (%q)", ErrCompensationUncertain, cand, prev.ReconciliationDisposition)
@@ -99,7 +104,7 @@ func EngineCompensatorWithOptions(eng *engine.Engine, txID string, allowUnverifi
 				}
 			}
 			if !chosen {
-				return fmt.Errorf("compensation attempt limit (%d) exceeded for step %q", maxCompensationAttempts, step.ID)
+				return fmt.Errorf("%w: compensation attempt limit (%d) exceeded for step %q", ErrCompensationRejected, maxCompensationAttempts, step.ID)
 			}
 		}
 
@@ -110,10 +115,17 @@ func EngineCompensatorWithOptions(eng *engine.Engine, txID string, allowUnverifi
 			Actor:          "seigo-tx-compensator",
 		})
 		if err != nil {
-			if errors.Is(err, engine.ErrBlindReplayBlocked) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
-				return fmt.Errorf("%w: execute compensation %q for step %q: %v", ErrCompensationUncertain, actionName, step.ID, err)
+			// Only the run can say that nothing was sent.
+			outcome := ErrCompensationUncertain
+			if eng.Store != nil && !errors.Is(err, engine.ErrBlindReplayBlocked) {
+				readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+				run, gErr := eng.Store.GetRunByIdempotencyKey(readCtx, idemKey)
+				cancel()
+				if errors.Is(gErr, store.ErrNotFound) || gErr == nil && neverApplied(run) {
+					outcome = ErrCompensationRejected
+				}
 			}
-			return fmt.Errorf("execute compensation %q for step %q: %w", actionName, step.ID, err)
+			return fmt.Errorf("%w: execute compensation %q for step %q: %w", outcome, actionName, step.ID, err)
 		}
 		if res == nil {
 			return fmt.Errorf("%w: compensation %q for step %q returned nil result", ErrCompensationUncertain, actionName, step.ID)
@@ -128,7 +140,7 @@ func EngineCompensatorWithOptions(eng *engine.Engine, txID string, allowUnverifi
 			case engine.DispositionSucceeded:
 				return nil
 			case engine.DispositionFailed, engine.DispositionRolledBack:
-				return fmt.Errorf("compensation %q for step %q reconciled as %s", actionName, step.ID, res.Run.ReconciliationDisposition)
+				return fmt.Errorf("%w: compensation %q for step %q reconciled as %s", ErrCompensationRejected, actionName, step.ID, res.Run.ReconciliationDisposition)
 			default:
 				return fmt.Errorf("%w: compensation %q for step %q reconciled without a valid disposition (%q)", ErrCompensationUncertain, actionName, step.ID, res.Run.ReconciliationDisposition)
 			}
@@ -137,8 +149,10 @@ func EngineCompensatorWithOptions(eng *engine.Engine, txID string, allowUnverifi
 				return nil
 			}
 			return fmt.Errorf("%w: compensation %q for step %q only reached REPORTED_SUCCESS (not VERIFIED/RECONCILED)", ErrUnverifiedCompensation, actionName, step.ID)
+		case engine.StateFailed, engine.StateRetryableConflict:
+			return fmt.Errorf("%w: compensation %q for step %q did not succeed (state=%s)", ErrCompensationRejected, actionName, step.ID, res.Run.State)
 		default:
-			return fmt.Errorf("compensation %q for step %q did not succeed (state=%s)", actionName, step.ID, res.Run.State)
+			return fmt.Errorf("%w: compensation %q for step %q did not succeed (state=%s)", ErrCompensationUncertain, actionName, step.ID, res.Run.State)
 		}
 	}
 }

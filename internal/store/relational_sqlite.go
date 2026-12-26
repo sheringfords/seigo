@@ -838,14 +838,14 @@ func (s *Store) GetLeaderLease(ctx context.Context, name string) (Leadership, bo
 }
 
 func (s *Store) BumpLeaderAuthorityIncarnation(ctx context.Context, name string, now time.Time) (uint64, error) {
-	nowStr := now.UTC().Format(time.RFC3339Nano)
+	nowStr, floor := now.UTC().Format(time.RFC3339Nano), incarnationFloor(now)
 	var inc uint64
 	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
 		if _, err := conn.ExecContext(ctx, `
 			INSERT INTO leader_leases (name, owner, epoch, expires_at, authority_incarnation, updated_at)
-			VALUES (?, '', 0, '', 2, ?)
-			ON CONFLICT(name) DO UPDATE SET authority_incarnation = authority_incarnation + 1, updated_at = excluded.updated_at`,
-			name, nowStr); err != nil {
+			VALUES (?, '', 0, '', ?, ?)
+			ON CONFLICT(name) DO UPDATE SET authority_incarnation = MAX(authority_incarnation + 1, excluded.authority_incarnation), updated_at = excluded.updated_at`,
+			name, floor, nowStr); err != nil {
 			return err
 		}
 		return conn.QueryRowContext(ctx, `SELECT authority_incarnation FROM leader_leases WHERE name = ?`, name).Scan(&inc)

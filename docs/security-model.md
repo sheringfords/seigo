@@ -33,14 +33,60 @@ What follows from it:
   untrusted side. `guard.tighten` takes the stricter of two decisions, and an
   unreadable one counts as the strictest. A classifier that lies can stop work
   and cannot let anything through.
-- **A caller's own names can only narrow.** `X-Seigo-Resource-Key` picks a lock, and
-  a tenant or workload header is an assertion that must match. What a lease allows
-  is judged by the resource that Seigo reads from the call.
 - **An unclassified effect is the operator's responsibility.** Without `effect:`
   on a target or tool, Seigo does not know that a call is irreversible.
 
 This is a way to describe the design and not a proof. The proof obligations are
 the invariants in [`spec/`](../spec) and the tests.
+
+## The Extension Law
+
+Anything that is added to Seigo from outside, by a user, an agent or another
+program, may only tighten. A rule, a classifier, a probe, an adapter, a label or a
+piece of evidence is joined with what the kernel already decided, and the stricter of
+the two counts. The worst that a bad extension can do is to stop work.
+
+| Extension | How it is joined |
+|---|---|
+| Risk classifier | `guard.tighten`: the stricter decision. No usable answer counts as approval required, or as a denial |
+| `deny_if`, `require_approval_if`, rate and circuit limits | One match is enough to refuse or to hold |
+| Labels that a caller or harness reports | Joined to the ones on record. None is removed, and an unregistered one is refused |
+| Probe | "Absent" allows one controlled retry of the same run, under the same key, only after the time in which the first request can still arrive, and after every gate again. Without a clear answer the run stays `UNCERTAIN`. A `pivot` is never retried |
+| External test evidence, shadow rules, a second witness | Each can stop a promotion. None replaces a check of Seigo |
+| Agent hints, such as MCP tool annotations and speculation | Not a reason to allow. `--trust-tool-annotations` of `seigo proxy` is the operator's exception, off by default |
+
+**Caller-chosen names may only narrow, never grant.** A name that arrives with a
+request is a claim. `X-Seigo-Resource-Key` picks a lock, a tenant or workload header must
+equal what authentication says, and `X-Seigo-IFC-Scope` adds the labels of that scope.
+What a lease allows is judged by the resource and the amount that Seigo reads from the
+call itself. A child scope's ceiling can only add to the labels that its parent has to
+expect.
+
+**Authority comes from an operator only**: from the configuration, the flags of `seigo
+serve`, a lease, a budget grant or an approval. A lease that is derived from another one
+is never wider (RFC-003). Agents cannot write any of these.
+
+**`auto_approve_if` is the only rule that loosens a decision.** It lifts the approval
+that a target or action needs by default, for calls that match. It is part of the
+operator's configuration, and it is bounded:
+
+- it is read after `deny_if`, the limits and `require_approval_if`, and overrides none
+  of them;
+- it cannot lift the approval of a `pivot`;
+- a missing or unreadable value does not match, so the approval stays;
+- a risk classifier can still ask for approval afterwards.
+
+Its parameters come from the call, so an agent can choose values that match. Write such
+a rule only on values that limit the effect itself, such as `amount <= 50`, and combine it
+with a rate limit or a lease budget. **Never let an agent write or change it**, and review
+a change to it like a change of permissions.
+
+Other settings, such as `effect: idempotent`, tools declared read-only and the `--allow-*`
+flags, state a fact about a target or switch on a feature. They too belong to the
+operator, and a false one is as dangerous.
+
+A change to Seigo that adds a second rule that loosens, or that lets an extension or a
+caller's name turn a refusal into a permission, is a security bug.
 
 ## Which checks need the store (CALM)
 
@@ -73,6 +119,10 @@ of them out of the store is a security bug.**
 | One dispatch at a time | uniqueness | compare-and-swap of state and generation, `ClaimDispatchLease` |
 | Lease not revoked, not expired, calls left | a revocation arrives; a counter runs out | `ConsumeLeaseCall` charges the lease and all its ancestors in one transaction |
 | Approval token used once | uniqueness | `consumeApprovalToken` (`UpdateKV`) |
+| Lease or approval token is of the incarnation in force | the server restarts or another one takes over | `authority.Authority.Current` reads the store. `Start` and `Lead` begin a new incarnation |
+| Request of a run can no longer arrive | time passes | `engine.Quiescent`, before a run is settled as not applied and before a new compensation key |
+| No open run behind a saga that is undone | a run starts or ends | `tx.Coordinator` reads the runs of all open steps first. Not in one transaction: see below |
+| Credential of a child scope | the scope ends | `ifc.ScopeManager.ByToken` |
 | Epoch not abandoned | an abandonment arrives | `epoch.Coordinator.AdmitEgress`, in the write that an abandonment also needs |
 | Resource not behind its frontier | the frontier moves | conditional write, `ClaimResourceFrontier` |
 | No child scope restricts the principal | scopes end | `ifc.ScopeManager.ActivePrincipalLabels` reads the live record. A scope leaves it only after its labels are on the parent |
@@ -96,8 +146,20 @@ effect passes through Seigo, where the budget is.
 - Resource frontiers order the epochs of **one session**. Epoch numbers of two
   sessions say nothing about which came first, so writes of different sessions
   to one resource are not put into causal order.
-- A store restored from an old backup forgets revocations, spent budgets and used
-  tokens, and effects that came after it. Treat a restore as an incident:
-  [Operations](operations.md) has the steps.
+- A store restored from an old backup forgets revocations, quarantines, spent APPA
+  budgets, and effects that came after it. Leases and approval tokens from before the
+  restore are refused, because every start of `seigo serve` begins a new authority
+  incarnation. The rest is not protected. With `--authority-checkpoint`, `seigo serve`
+  notices the restore and does not start until an operator accepts it. A database that
+  loses transactions under a running server, as in a failover, is noticed only by the
+  checkpoint: restart the servers after one. Treat a restore
+  as an incident: [Operations](operations.md#restore) has the steps.
+- That a request "can no longer arrive" is an assumption about the network: the
+  timeout of the call plus 5 seconds. A proxy that holds a request for longer breaks it.
+- A run that starts under the key of a saga step after the compensation has begun is
+  not seen by it. Stop the workflow before you compensate its saga.
+- A child scope with its own credential still shares things with its parent: response
+  times, limits and the lock that Seigo puts around each `pivot`. These are not
+  equalised. It cannot name a resource, session, saga, lease or intent of its own choice.
 - Copies of `seigo serve` itself, each on its own copy of the store, are not
   detected. Replicas must share one PostgreSQL.
