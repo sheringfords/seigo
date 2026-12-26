@@ -173,3 +173,26 @@ func TestConfigExplain(t *testing.T) {
 		do(2, args...)
 	}
 }
+
+// No output of explain and check shows what stands in the query of a URL.
+func TestConfigExplainHidesURLCredentials(t *testing.T) {
+	t.Chdir(t.TempDir())
+	write := func(scheme string) {
+		t.Helper()
+		if err := os.WriteFile("seigo.yaml", []byte("version: 1\ntargets: { aa: { base_url: \""+scheme+"://example.test/?code=FAKE_REVIEW_SECRET\" } }\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for scheme, want := range map[string]int{"https": 0, "ftp": 1} {
+		write(scheme)
+		for _, args := range [][]string{{"explain"}, {"explain", "--json"}, {"explain", "--yaml"}, {"check"}} {
+			var out, errs bytes.Buffer
+			if code := runConfigCmd(args, &out, &errs); code != want {
+				t.Errorf("%s %v: exit %d, want %d: %s", scheme, args, code, want, &errs)
+			}
+			if s := out.String() + errs.String(); strings.Contains(s, "FAKE_REVIEW_SECRET") || args[0] == "explain" && !strings.Contains(s, "example.test/?code=[redacted]") {
+				t.Errorf("%s %v:\n%s", scheme, args, s)
+			}
+		}
+	}
+}

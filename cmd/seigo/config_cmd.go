@@ -18,8 +18,10 @@ const configUsage = `usage: seigo config explain [--json] [--yaml] [<file>]
    or: seigo config check [<file>]
 
 explain compiles seigo.yaml and shows who reaches what, which defaults apply and
-where secrets are expected. It never shows a secret. Exit codes: 0 the file is
-valid, 1 it is not, 2 usage.`
+where secrets are expected. It never shows the value of a secret field, or the
+user, password, query values and fragment of a URL. It cannot recognize a secret
+in free text, such as a URL path or a command. Exit codes: 0 the file is valid, 1
+it is not, 2 usage.`
 
 func cmdConfig(args []string) int {
 	// seigo up reads this file too, so what it sets counts as set.
@@ -58,10 +60,11 @@ func runConfigCmd(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 	if err != nil {
+		why := config.RedactText(err.Error())
 		if *asJSON {
-			_ = json.NewEncoder(stdout).Encode(map[string]any{"ok": false, "error": err.Error()})
+			_ = json.NewEncoder(stdout).Encode(map[string]any{"ok": false, "error": why})
 		}
-		fmt.Fprintf(stderr, "error: %v\n", err)
+		fmt.Fprintf(stderr, "error: %s\n", why)
 		return 1
 	}
 	switch {
