@@ -183,7 +183,31 @@ func runBackendContractSuite(t *testing.T, be store.Backend, id *proof.Identity)
 		t.Fatalf("concurrent UpdateKV lost updates: got %d, want %d", finalC.N, incWorkers)
 	}
 
-	// 7. Health check.
+	// 7. Runs in one state, newest first, of one tenant or of all.
+	state := "STATE_" + newContractNonce(t)
+	for i, tenant := range []string{"acme", "", "acme", "acme"} {
+		at := time.Unix(int64(1000+i), 0).UTC().Format("2006-01-02T15:04:05.000000Z")
+		if _, _, err := be.CreateRunIfNotExists(ctx, store.RunRecord{ID: state + string(rune('a'+i)), TenantID: tenant, ActionName: "contract.state",
+			IdempotencyKey: state + string(rune('a'+i)), InputHash: "h", State: state, CreatedAt: at, UpdatedAt: at}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, c := range []struct {
+		tenant string
+		limit  int
+		want   string
+	}{{"", 10, "dcba"}, {"acme", 10, "dca"}, {"acme", 2, "dc"}, {"other", 10, ""}} {
+		runs, err := be.ListRunsInState(ctx, c.tenant, state, c.limit)
+		got := ""
+		for _, r := range runs {
+			got += r.ID[len(r.ID)-1:]
+		}
+		if err != nil || got != c.want {
+			t.Fatalf("ListRunsInState(%q, %d) = %q, %v; want %q", c.tenant, c.limit, got, err, c.want)
+		}
+	}
+
+	// 8. Health check.
 	health, err := be.CheckHealth(ctx)
 	if err != nil || health.QuickCheck != "ok" {
 		t.Fatalf("CheckHealth: %+v err=%v", health, err)

@@ -1,26 +1,92 @@
 # CLI reference
 
+Commands come in three tiers. The first follows a change from the agent's request to its
+evidence. `seigo admin` runs Seigo and `seigo x` builds on it. `seigo help`, `seigo help
+admin`, `seigo help x` and `seigo help <command>` show them.
+
+Every command also works without its tier: `seigo serve` and `seigo admin serve` are the
+same. Scripts for version 1 need no change.
+
+## Everyday commands
+
+```bash
+seigo up --demo [--keep] [--port <n>]
+seigo up [--env-file <file>] [serve flags] | seigo up --init-tokens
+seigo connect [--target <name>] [--harness claude|codex|cursor|mcp|http] [--server <url>] [--stdio]
+seigo changes [--all] [--json] [--limit 10]
+seigo show <id> [--json]
+seigo approve <id> [--actor <name>]
+seigo deny <id> [--reason "..."]
+seigo verify <file | run-id | session> [--key <signing.pub | key_id=base64>]
+seigo studio [--listen 127.0.0.1:7702] [--token-env SEIGO_TOKEN] [--env-file <file>] [--read-only]
+seigo doctor [--state <dir>] [--remote --server <url>] [--verify-first-op]
+seigo policy test [--json] <policy.yaml> <fixtures.json>
+seigo config explain [--json | --yaml] [<file>] | seigo config check [<file>]
+```
+
+### Changes
+
+A change is a call that an agent sent, a shadow session, or a transaction. The three keep
+their own records and IDs, and what Seigo can promise about each differs, so `show` says what is
+known instead of calling a change safe.
+
+`changes`, `show` and `deny` ask the server in `--server` or `SEIGO_SERVER`, with an operator's
+token in `SEIGO_TOKEN`. Without a server, or with `--state`, they use the local state directory of
+`seigo proxy`.
+
+| | A held call | A shadow session |
+| :--- | :--- | :--- |
+| `seigo approve <id>` | Sends it, once. For `seigo proxy` it asks you at a terminal, and the agent's next identical call sends it | Shows what was verified, asks you at a terminal and promotes exactly that, if you are a steward |
+| `seigo deny <id>` | Ends it. The same call stays refused | Discards it |
+| `seigo verify <id>` | Checks the signed record in the local state directory | Runs the session's checks on the server |
+
+`seigo approve` looks in the local state directory first, and asks `SEIGO_SERVER` about a call that
+is not held there. Transactions are listed and shown, and `seigo tx` decides about them.
+
+A promotion names the verification that you looked at, by the signature of its witness. If the
+session was verified again in the meantime, the server refuses (409 `session_changed`), and without
+a name it starts nothing (428 `witness_required`). `seigo approve` sends the witness that it showed.
+In a script, read `seigo show <session>` and pass the signature: `seigo approve <session> --witness
+<signature>` or `seigo shadow promote --witness <signature> <session>`. A promotion that a crash
+interrupted continues without it.
+
+`seigo connect` writes the address in `--server`, or in `SEIGO_SERVER`, or else
+`http://127.0.0.1:7700`, where `seigo serve` listens. **Up to version 1.2 the default was port 8787.** If
+your server listens there, pass `--server http://127.0.0.1:8787`.
+
+`seigo verify <file>` tells a proof bundle, an [Execution Witness](witness-v1.md) and a shadow
+receipt apart. Without `--key` a proof bundle is only checked against the key that it brings along.
+For a witness the exit code is 3 if no given key signed it.
+
+### Studio
+
+`seigo studio` serves a page on a loopback address with the changes that wait, what they do, and
+buttons to decide. It prints an access code, which you enter once in each browser tab. Whoever has the code
+decides as the operator whose token Studio holds. The page never gets that token. Studio refuses
+requests of other origins, loads nothing from elsewhere, and promotes only the verification that
+was on the page. "Sign out" ends the session in every tab, also for a copy of it. The access code
+stays valid until Studio ends. `--read-only` refuses every decision. `seigo-inspect` is a separate read-only
+view of runs, transactions and live events.
+
+## All other commands
+
 ```bash
 seigo init [--state <dir>] [--harness <claude|codex|cursor|openclaw|t3code|rex|executor> [--server <url>] [--target <name>] [--write]] [--service <launchd|systemd>]
 seigo serve [--listen 127.0.0.1:7700] [--state <dir>] [--dsn postgres://...] [--webhook <url>] [--allow-shell-actions] [--allow-local-shadow-verify] [--appa-default-budget-bits 64] [--authority-checkpoint <file>]
-seigo doctor [--state <dir>] [--remote --server <url>] [--verify-first-op]
-seigo connect --stdio --server <url> --target <name>
 seigo proxy [--scope <name>] [--state <dir>] [--principal <name>] [--session-id <id> --epoch <n>] -- <mcp-cmd> [args...]
 seigo wrap <claude|codex|cursor|generic> [--scope <name>] -- <mcp-cmd> [args...]
 seigo shadow <create|changes|verify|evidence|replay|promote|settle|status|discard|traffic|disengage|rule|rules|retire-rule|check-receipt> [flags] [<session>]
 seigo verifier <keygen|serve|enroll|revoke|check-sandbox> [flags]
 seigo tx <begin|step|attach|commit-step|commit|compensate|repair|resolve|status|list> [args...]
 seigo run <action> [--key <key>] [--input k=v ...] [--approve]
-seigo approve <run-id> [--actor <name>] [--state <dir>] | seigo approve <run-id> --server <url>
 seigo status <run-id> | seigo list [--limit N] | seigo watch [--osc7501 --server <url>]
 seigo reconcile <run-id> [--auto | --disposition <succeeded|failed|rolled_back> --reason "..."]
-seigo proof <run-id> | seigo verify <proof.json> [--key signing.pub] | seigo receipt verify <receipt.json> --trusted-key <pub.pem>
+seigo proof <run-id> | seigo receipt verify <receipt.json> --trusted-key <pub.pem>
 seigo witness export --run <run-id> [--session <id>] [--format standalone|in-toto] [--out <file>] | seigo witness verify <file> --key <key_id>=<base64>
 seigo quarantine <agent-or-run-id> [--tx <tx-id>] [--reason "..."]
 seigo codemode serve --server <url> [--listen <addr>]
 seigo inference serve --engine <vllm|sglang|sglang-low-first> --upstream <url>
 seigo evidence <keygen|sign> [flags]
-seigo policy test [--json] <policy.yaml> <fixtures.json>
 ```
 
 - `seigo doctor` names the targets that every agent token can write to without a

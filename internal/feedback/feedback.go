@@ -67,6 +67,9 @@ const (
 	CodeOccurrenceGap     = "occurrence_gap"
 	CodeOccurrenceOpen    = "previous_occurrence_open"
 	CodeRefused           = "refused"
+	CodeNotGranted        = "target_not_granted"
+	CodeRouteNotAllowed   = "route_not_allowed"
+	CodeToolNotAllowed    = "tool_not_allowed"
 )
 
 type entry struct {
@@ -111,6 +114,9 @@ var codes = map[string]entry{
 	CodePolicyDenied:       {ChooseOtherApproach, "This kind of action is not allowed here. " + sayOther},
 	CodeRefused:            {ChooseOtherApproach, "This call was refused. " + sayOther},
 	CodeUnknownTarget:      {ChooseOtherApproach, "This target is not configured. Nothing was sent. Tell the user."},
+	CodeNotGranted:         {ChooseOtherApproach, "This target is not granted to you. " + sayOther},
+	CodeRouteNotAllowed:    {ChooseOtherApproach, "This target does not accept this method and path. " + sayOther},
+	CodeToolNotAllowed:     {ChooseOtherApproach, "This target does not accept calls of this tool. " + sayOther},
 	"shadow_only":          {ChooseOtherApproach, "This target accepts writes only through a reviewed shadow session. " + sayOther},
 	"ifc_exfiltration_blocked": {ChooseOtherApproach, "This session has read data that this target must not receive. Nothing was sent. " +
 		"Finish with internal tools or ask the user."},

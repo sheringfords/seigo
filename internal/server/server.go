@@ -365,9 +365,12 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /v1/manifests/{target}", s.handleManifest)
 	s.mux.HandleFunc("POST /v1/manifests/{target}/approve", s.handleManifest)
 	s.mux.HandleFunc("GET /v1/remote-profile", s.handleRemoteProfile)
+	s.mux.HandleFunc("GET /v1/changes", s.handleListChanges)
+	s.mux.HandleFunc("GET /v1/changes/{id}", s.handleGetChange)
 	s.mux.HandleFunc("GET /v1/runs", s.handleListRuns)
 	s.mux.HandleFunc("GET /v1/runs/{id}", s.handleGetRun)
 	s.mux.HandleFunc("POST /v1/runs/{id}/approve", s.handleApproveRun)
+	s.mux.HandleFunc("POST /v1/runs/{id}/deny", s.handleDenyRun)
 	s.mux.HandleFunc("POST /v1/runs/{id}/approval-token", s.handleApprovalToken)
 	s.mux.HandleFunc("POST /v1/runs/{id}/reconcile", s.handleReconcileRun)
 	s.mux.HandleFunc("POST /v1/runs/{id}/probe", s.handleProbeRun)
@@ -657,6 +660,12 @@ func (s *Server) approveRun(w http.ResponseWriter, r *http.Request, id string, p
 	if err := s.guards.CheckQuarantine(guard.RestoreFromRun(*run, run.ActionName, s.ownerID)); err != nil {
 		writeGuardError(w, err)
 		return
+	}
+	if isProxy {
+		if g := s.grantGate(*run); g != nil {
+			g.write(w, run.ID)
+			return
+		}
 	}
 	// v0.8 B1: refuse an approval whose pinned semantic snapshot drifted,
 	// before the one-shot token is consumed. The run stays awaiting
@@ -1055,6 +1064,10 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if s.refuseUngranted(w, principal, targetName) {
+		return
+	}
+
 	upstreamURL, cleanPath, canonQuery, urlErr := resolveSafeUpstreamURL(target.BaseURL, rest, r.URL.RawQuery)
 	if urlErr != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": urlErr.Error()})
@@ -1083,6 +1096,10 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if s.refuseExclusive(w, r, targetName) {
+		return
+	}
+	if !target.AllowsRoute(r.Method, cleanPath) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": feedback.CodeRouteNotAllowed})
 		return
 	}
 
@@ -2322,6 +2339,13 @@ func (s *Server) handleHTTPMCPProxy(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": feedback.CodeUnknownTarget, "detail": fmt.Sprintf("unknown mcp target %q", targetName)})
 		return
 	}
+	if s.refuseUngranted(w, principal, targetName) {
+		return
+	}
+	if !target.ServesMCP() {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": feedback.CodeToolNotAllowed})
+		return
+	}
 
 	rawBody, err := readBodyStrict(w, r, s.maxBodyBytes)
 	if err != nil {
@@ -2440,6 +2464,11 @@ func (s *Server) handleHTTPMCPProxy(w http.ResponseWriter, r *http.Request) {
 	// read_only only when tool_effects names it.
 	if strings.TrimSpace(params.Name) == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"jsonrpc": "2.0", "id": rpcReq.ID, "error": map[string]any{"code": -32602, "message": "invalid params: tools/call needs a tool name"}})
+		return
+	}
+
+	if !target.AllowsTool(params.Name) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": feedback.CodeToolNotAllowed})
 		return
 	}
 

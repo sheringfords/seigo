@@ -1,5 +1,48 @@
 # Changelog
 
+## 1.3.0
+
+### Added
+
+- **`seigo up --demo`** shows the whole way in a few seconds, without an account, Docker or
+  another program: a retry that is not sent twice, a denial, an approval, a rehearsal that
+  catches two bad database changes, a promotion and evidence checked offline. `--keep` leaves
+  two changes to decide.
+- **One set of commands for changes.** `seigo changes`, `show`, `approve`, `deny` and `verify` work
+  on held calls and on shadow sessions. Help has three tiers: the commands that most people
+  need, `seigo admin` and `seigo x`. Every earlier command works as before without a tier.
+- **`seigo.yaml` version 2** with default-deny grants for agents, templates for Stripe, GitHub,
+  databases behind MCP and HTTP APIs, and probes with exactly one driver. It holds no secret. It
+  is compiled to version 1, and `seigo config explain` shows the result and every default. See
+  [docs/config-v2.md](docs/config-v2.md).
+- **`seigo studio`**, a local page to look at changes and decide about them.
+- **[PLAYBOOK.md](PLAYBOOK.md)**, steps for a coding agent that sets up Seigo for a project.
+- `seigo up` reads tokens and credentials from `~/.config/seigo/env`, which only its owner may read.
+  `--init-tokens` makes the tokens.
+- Version 1 files may set `agent_targets`, `agent_apps`, `agent_token_env`, `operator_token_env`,
+  and `allow_routes` and `allow_tools` on targets. Without them nothing changes.
+- `GET /v1/changes`, `GET /v1/changes/{id}` and `POST /v1/runs/{id}/deny`, for operators.
+- `seigo approve <session>` shows what was verified and asks at a terminal. `--witness <signature>`
+  names the verification instead, here and in `seigo shadow promote`.
+- `dsn_env` for the `sql` probe.
+- 18 more mutants (592 in total). See evidence §2.21 for tests and gaps.
+
+### Changed
+
+- **Breaking: a promotion must name the verification that the steward looked at.** Send the signature of
+  the session's witness in `X-Seigo-Seen-Witness`. Without it the server answers 428
+  `witness_required`, and 409 `session_changed` if the session was verified again since. Before,
+  a steward could promote a candidate that they had not seen. Scripts that run `seigo shadow
+  promote <session>` have to add `--witness`. Continuing a promotion that has started, or asking
+  again after it ended, needs no header.
+- **Breaking: the default server of `seigo connect` is `http://127.0.0.1:7700`**, where `seigo serve`
+  listens. It was `http://127.0.0.1:8787`. If your server listens on 8787, pass `--server
+  http://127.0.0.1:8787` or set `SEIGO_SERVER`. `seigo connect` did not read that variable before.
+  Configurations that it wrote earlier keep their address.
+- `seigo connect` without `--target` takes the only target of `./seigo.yaml`.
+- `seigo --help` lists the everyday commands. `seigo help --all` has the others.
+- `seigo approve <run-id>` asks the server in `SEIGO_SERVER` about a call that is not held locally.
+
 ## 1.2.0
 
 ### Added

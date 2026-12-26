@@ -47,6 +47,7 @@ type Backend interface {
 	GetRunByIdempotencyKey(ctx context.Context, key string) (*RunRecord, error)
 	ListRuns(ctx context.Context, limit int) ([]RunRecord, error)
 	ListTenantRuns(ctx context.Context, tenant string, limit int) ([]RunRecord, error)
+	ListRunsInState(ctx context.Context, tenant, state string, limit int) ([]RunRecord, error)
 	// ListOpenRuns returns the runs that recovery may have to act on (PENDING
 	// and DISPATCHED), by ID, beginning after afterID ("" for the first page).
 	ListOpenRuns(ctx context.Context, afterID string, limit int) ([]RunRecord, error)

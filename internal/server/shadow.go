@@ -50,7 +50,21 @@ func (s *Server) newShadowManager() *shadow.Manager {
 			if err != nil {
 				return err
 			}
+			if !s.cfg.Targets[in.Target].AllowsRoute(in.Method, in.Path) {
+				return errors.New("the target's allow_routes does not list this call")
+			}
 			return denyByPolicy(s.cfg.Targets[in.Target], req.Params)
+		},
+		Granted: func(principal, app string, intents []shadow.Intent) error {
+			if !s.cfg.AgentMayUseApp(principal, app) {
+				return fmt.Errorf("no app grant: %q may not use the shadow app %q", principal, app)
+			}
+			for _, in := range intents {
+				if !s.cfg.AgentMayReach(principal, in.Target) {
+					return fmt.Errorf("no target grant: %q may not reach the target %q", principal, in.Target)
+				}
+			}
+			return nil
 		},
 		Dispatch: s.dispatchShadowIntent,
 		Started: func(ctx context.Context, creator, tenant string, in shadow.Intent) (keyUsed, same bool, err error) {
@@ -180,7 +194,9 @@ func (s *Server) shadowAction(role string, do func(context.Context, shadow.Calle
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "this request takes no body"})
 			return
 		}
-		sess, err := do(shadowContext(r), s.shadowCaller(p), r.PathValue("id"))
+		caller := s.shadowCaller(p)
+		caller.SeenWitness = r.Header.Get("X-Seigo-Seen-Witness")
+		sess, err := do(shadowContext(r), caller, r.PathValue("id"))
 		s.writeShadow(w, http.StatusOK, sess, err)
 	}
 }
@@ -205,6 +221,8 @@ func (s *Server) writeShadow(w http.ResponseWriter, status int, sess *shadow.Ses
 		{shadow.ErrVerifyRole, 403, "operator_required"},
 		{shadow.ErrForbidden, 403, "forbidden"},
 		{shadow.ErrRejected, 422, "verification_failed"},
+		{shadow.ErrChanged, 409, "session_changed"},
+		{shadow.ErrUnseen, http.StatusPreconditionRequired, "witness_required"},
 		{shadow.ErrEvidence, 409, "evidence_required"},
 		{shadow.ErrIncomplete, 409, "promotion_incomplete"},
 		{reconcile.ErrBaseDrift, 409, "base_moved"},
@@ -308,6 +326,9 @@ func (s *Server) handleShadowRehearse(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	name := r.PathValue("target")
+	if s.refuseUngranted(w, p, name) {
+		return
+	}
 	target := s.cfg.Targets[name]
 	in := shadow.Intent{Target: name, Method: r.Method, ContentType: r.Header.Get("Content-Type"), Body: string(body)}
 	in.Path, in.Query = "/"+r.PathValue("path"), r.URL.RawQuery
@@ -334,7 +355,9 @@ func (s *Server) handleShadowRehearse(w http.ResponseWriter, r *http.Request) {
 			bad(http.StatusBadRequest, err.Error())
 			return
 		}
-		policyErr = denyByPolicy(target, call.Params)
+		if policyErr = denyByPolicy(target, call.Params); !target.AllowsRoute(r.Method, in.Path) {
+			policyErr = errors.New("the target's allow_routes does not list this call")
+		}
 	}
 	key, alt := strings.TrimSpace(r.Header.Get("Idempotency-Key")), strings.TrimSpace(r.Header.Get("X-Seigo-Key"))
 	if key != "" && alt != "" && key != alt {

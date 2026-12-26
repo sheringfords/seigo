@@ -2,19 +2,24 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
+	"maps"
 	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 
+	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/protocol"
 )
 
 func cmdConnect(args []string) int {
 	fs := flag.NewFlagSet("connect", flag.ContinueOnError)
 	harness := fs.String("harness", protocol.HarnessClaude, "target harness: claude, codex, cursor, mcp, http")
-	serverURL := fs.String("server", "http://127.0.0.1:8787", "Seigo server base URL")
-	target := fs.String("target", "", "configured target name on the Seigo server (required)")
+	serverURL := fs.String("server", defaultServer(), "Seigo server base URL (or set SEIGO_SERVER)")
+	target := fs.String("target", "", "configured target name on the Seigo server (default: the only one in ./seigo.yaml)")
 	tokenEnv := fs.String("token-env", protocol.DefaultTokenEnvVar, "environment variable holding bearer token (token is never printed)")
 	serverName := fs.String("server-name", "", "MCP server name in harness config (defaults to seigo-<target>)")
 	agentID := fs.String("agent-id", "", "optional X-Seigo-Agent-Id header value")
@@ -29,8 +34,12 @@ func cmdConnect(args []string) int {
 		return 2
 	}
 	if strings.TrimSpace(*target) == "" {
-		fmt.Fprintln(os.Stderr, "error: --target is required")
-		return 2
+		only, err := onlyTarget()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error: --target is required: %v\n", err)
+			return 2
+		}
+		*target = only
 	}
 	cfg := protocol.ConnectConfig{
 		Harness:           strings.TrimSpace(*harness),
@@ -65,6 +74,22 @@ func cmdConnect(args []string) int {
 	}
 	fmt.Println(rendered)
 	return 0
+}
+
+// onlyTarget returns the target of ./seigo.yaml, if there is just one.
+func onlyTarget() (string, error) {
+	cfg, err := config.Load(filepath.Join(workDir(), config.DefaultConfigFile))
+	if errors.Is(err, os.ErrNotExist) {
+		return "", errors.New("there is no seigo.yaml here to take it from")
+	}
+	if err != nil {
+		return "", err
+	}
+	names := slices.Sorted(maps.Keys(cfg.Targets))
+	if len(names) != 1 {
+		return "", fmt.Errorf("seigo.yaml has %d targets (%s)", len(names), strings.Join(names, ", "))
+	}
+	return names[0], nil
 }
 
 // parseAround parses flags before and after the other arguments, which it
