@@ -1236,6 +1236,24 @@ on macOS). "Real" means that the test uses the shipped code with a real store.
 | **Without a checkpoint that can be written, nothing is issued or spent**, and all of it works again afterwards. | `authority.TestUnwritableCheckpointHasNoIncarnation`, `server.TestUnwritableCheckpointStopsAuthority` | real; the directory of the file is moved away | No disk was filled. |
 | **Two integers that are one floating-point number have two cache keys.** | `speculate.TestT13_ArgumentsKeepEveryDigit` | real | |
 
+### 2.21 Grants, version 2 files, changes, Studio and the demo
+
+Tests ran on SQLite on macOS. The page's code runs in Node against a small stand-in for the
+browser.
+
+| Property | Tests | Evidence class | Gaps |
+|---|---|---|---|
+| **An agent reaches only what is granted**, reads included, by HTTP and by MCP, also when a held call is approved or sent again after the grant is gone, and in shadow sessions. | `server.TestAgentGrantsAreEnforced`, `…GrantsNeedAuthentication`, `…ApprovalAsksForTheGrantAgain`, `…DispatchGateAsksForTheGrant`, `…ShadowFollowsTheGrants` | real server | `seigo proxy` knows no agents, so it applies `allow_tools` (`proxy.TestStdioAllowTools`) and no grants. |
+| **A version 2 file means what its compiled version 1 file means**, and what is ambiguous, unknown or a literal secret is refused without repeating it. | `config.TestV2Compiles`, `…V2EffectiveFileMeansTheSame`, `…V2Refuses`, `…V1IsUnchanged` | real | A secret in a field that takes free text, such as a URL path, is not recognized. |
+| **`seigo config explain` prints no secret.** | `config.TestExplain`, `…ExplainRedactsV1`, `cmd/seigo.TestConfigExplain` | real | As above. |
+| **What waits for a person is never hidden by newer calls**, and a list that is not complete says so. | `change.TestWaitingIsNeverHidden`, `server.TestChangesList` (roles and tenants) | real | More than 200 waiting calls of one state are cut, with `truncated`. |
+| **A steward promotes the verification that they saw.** | `server.TestPromoteOnlyWhatWasSeen` | real server | Only for a caller that sends `X-Seigo-Seen-Witness`. Studio does, the commands do not. |
+| **Only Studio's own page decides**: not another origin, a rebound name, a request without the session, or an unlisted route. | `studio.TestOnlyThePageItselfDecides`, `…DecisionsReachOnlyTheirRoute`, `…Login`, `…PageLoadsNothingFromElsewhere`, `app_test.mjs` | real handler; requests are made by the test and not by a browser | A program of the same user is not kept out. |
+| **Earlier commands work without a tier.** | `cmd/seigo.TestEveryOldCommandStillWorks` | real | It compares how both forms parse, not every effect. |
+| **The demo leaves nothing behind**, also when it is interrupted. | `cmd/seigo.TestDemo`, `…DemoKeep`, `…DemoInterrupted` | real, in one process | A `kill -9` leaves a temporary directory. |
+
+14 mutants were added for these properties.
+
 ## 3. Integration evidence
 
 **None was produced in this stage.** That covers live provider contract

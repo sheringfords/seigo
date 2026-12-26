@@ -1,5 +1,39 @@
 # Changelog
 
+## 1.3.0
+
+### Added
+
+- **`seigo up --demo`** shows the whole way in a few seconds, without an account, Docker or
+  another program: a retry that is not sent twice, a denial, an approval, a rehearsal that
+  catches two bad database changes, a promotion and evidence checked offline. `--keep` leaves
+  two changes to decide.
+- **One set of commands for changes.** `seigo changes`, `show`, `approve`, `deny` and `verify` work
+  on held calls and on shadow sessions. Help has three tiers: the commands that most people
+  need, `seigo admin` and `seigo x`. Every earlier command works as before without a tier.
+- **`seigo.yaml` version 2** with default-deny grants for agents, templates for Stripe, GitHub,
+  databases behind MCP and HTTP APIs, and probes with exactly one driver. It holds no secret. It
+  is compiled to version 1, and `seigo config explain` shows the result and every default. See
+  [docs/config-v2.md](docs/config-v2.md).
+- **`seigo studio`**, a local page to look at changes and decide about them.
+- **[PLAYBOOK.md](PLAYBOOK.md)**, steps for a coding agent that sets up Seigo for a project.
+- `seigo up` reads tokens and credentials from `~/.config/seigo/env`, which only its owner may read.
+  `--init-tokens` makes the tokens.
+- Version 1 files may set `agent_targets`, `agent_apps`, `agent_token_env`, `operator_token_env`,
+  and `allow_routes` and `allow_tools` on targets. Without them nothing changes.
+- `GET /v1/changes`, `GET /v1/changes/{id}` and `POST /v1/runs/{id}/deny`, for operators.
+- `X-Seigo-Seen-Witness` on a promotion makes the server refuse a session that was verified again
+  since the steward looked.
+- `dsn_env` for the `sql` probe.
+- 14 more mutants (588 in total). See evidence §2.21 for tests and gaps.
+
+### Changed
+
+- `seigo connect` uses `SEIGO_SERVER` or `http://127.0.0.1:7700`, where `seigo serve` listens. The
+  default was port 8787. Without `--target` it takes the only target of `./seigo.yaml`.
+- `seigo --help` lists the everyday commands. `seigo help --all` has the others.
+- `seigo approve <run-id>` asks the server in `SEIGO_SERVER` about a call that is not held locally.
+
 ## 1.2.0
 
 ### Added
