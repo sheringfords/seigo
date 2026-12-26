@@ -420,3 +420,26 @@ func TestApprovedRunCarriesOutputLabels(t *testing.T) {
 		t.Fatalf("submitter after the approved call: %v", ls)
 	}
 }
+
+// A label that is misspelled in the configuration must not be ignored: a
+// blocked one would then block nothing.
+func TestCheckLabels(t *testing.T) {
+	with := func(i config.IFCConfig, labels ...string) *config.Config {
+		return &config.Config{IFCLabels: labels, Targets: map[string]config.TargetConfig{"t": {IFC: &i}}}
+	}
+	for name, c := range map[string]struct {
+		cfg *config.Config
+		ok  bool
+	}{
+		"none":    {nil, true},
+		"good":    {with(config.IFCConfig{BlockedLabels: []string{"domain:pii"}, OutputLabels: []string{"untrusted_web"}}, "domain:hr"), true},
+		"ifc":     {with(config.IFCConfig{}, "domain:hr,secret"), false},
+		"allowed": {with(config.IFCConfig{AllowedLabels: []string{"untrusted web"}}), false},
+		"blocked": {with(config.IFCConfig{BlockedLabels: []string{"domain:a,domain:b"}}), false},
+		"output":  {with(config.IFCConfig{OutputLabels: []string{""}}), false},
+	} {
+		if err := CheckLabels(c.cfg); (err == nil) != c.ok {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}

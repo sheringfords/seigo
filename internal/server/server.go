@@ -279,7 +279,7 @@ func New(opts Options) *Server {
 	s.ifcScopes.UseLedger(opts.Identity, allowance)
 	var err error
 	if s.ifcLabels, err = labelVocabulary(s.cfg); err != nil {
-		// Config.Validate refuses such a file. Without it only the built-in
+		// seigo serve refuses such a file (CheckLabels). Without it only the built-in
 		// labels are registered.
 		s.ifcLabels, _ = ifc.NewVocabulary()
 	}

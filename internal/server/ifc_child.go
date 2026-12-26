@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"net/http"
 	"path"
+	"slices"
 	"strings"
 
 	"github.com/sheringfords/seigo/internal/airlock"
@@ -108,15 +109,36 @@ func (q scopeQuarantiner) Quarantine(string, string) (*airlock.QuarantineReport,
 // and every label that a target's ifc block names.
 func labelVocabulary(cfg *config.Config) (ifc.Vocabulary, error) {
 	var names []string
+	add := func(where string, labels []string) error {
+		for _, l := range labels {
+			if err := ifc.Label(strings.TrimSpace(l)).Validate(); err != nil {
+				return fmt.Errorf("%s: %w", where, err)
+			}
+		}
+		names = append(names, labels...)
+		return nil
+	}
 	if cfg != nil {
-		names = append(names, cfg.IFCLabels...)
-		for _, t := range cfg.Targets {
-			if t.IFC != nil {
-				names = append(append(append(names, t.IFC.AllowedLabels...), t.IFC.BlockedLabels...), t.IFC.OutputLabels...)
+		if err := add("ifc_labels", cfg.IFCLabels); err != nil {
+			return ifc.Vocabulary{}, err
+		}
+		for name, t := range cfg.Targets {
+			if t.IFC == nil {
+				continue
+			}
+			if err := add(fmt.Sprintf("ifc labels of target %q", name), slices.Concat(t.IFC.AllowedLabels, t.IFC.BlockedLabels, t.IFC.OutputLabels)); err != nil {
+				return ifc.Vocabulary{}, err
 			}
 		}
 	}
 	return ifc.NewVocabulary(names...)
+}
+
+// CheckLabels refuses a configuration with a label that is not one. Package
+// config does not know labels, so whoever starts a server asks here.
+func CheckLabels(cfg *config.Config) error {
+	_, err := labelVocabulary(cfg)
+	return err
 }
 
 // parseLabels reads the labels a caller sent. They must be registered.

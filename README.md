@@ -194,7 +194,7 @@ The state machine, the multi-agent rules and the data-flow budget are model-chec
 | [spec/APPALedger.tla](spec/APPALedger.tla) | Bounded model (4 scopes): the bit budget adds up and never falls | 166,366 distinct states, 0 violations |
 | Deterministic simulation (`make sim`) | 5,000-schedule crash & swarm fault-injection (seed `20260301`) | 0 invariant violations |
 | Cross-language vectors (`protocol/vectors/`) | Go, Python (`sdk/python/`), and TypeScript (`sdk/ts/`) conformance | All suites verified in CI |
-| Mutation suite (`internal/conformance/`) | Overlay fault-injection mutants across kernel, IFC, shadow, and adapters | 549/549 killed |
+| Mutation suite (`internal/conformance/`) | Overlay fault-injection mutants across kernel, IFC, shadow, and adapters | 550/550 killed |
 
 Reproduce locally:
 

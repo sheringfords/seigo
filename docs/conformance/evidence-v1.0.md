@@ -727,6 +727,7 @@ same key as the HTTP-MCP route (§2.12).
 | Slow clock numbers an incarnation again | I4 | `authority.TestClockBehindTheCheckpoint` |
 | Start does not raise the incarnation | I4 | `authority.TestEveryStartIsANewIncarnation` |
 | Incarnations count from one again after a restore | I4 | `authority.TestEveryStartIsANewIncarnation` |
+| Misspelled blocked label blocks nothing | I7 | `server.TestCheckLabels` |
 
 SP1 to SP5 belong to Shadow Production (§2.11): SP1 steward authority, SP2
 nothing is promoted unverified, SP3 a refusal leaves production unchanged, SP4
