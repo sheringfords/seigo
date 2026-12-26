@@ -108,7 +108,7 @@ func cmdChanges(args []string) int {
 	fs := flag.NewFlagSet("changes", flag.ContinueOnError)
 	where := placeFlags(fs)
 	asJSON := fs.Bool("json", false, "print JSON")
-	all := fs.Bool("all", false, "also list settled changes in full, not only the latest")
+	all := fs.Bool("all", false, "list every settled change that the store or server hands out (up to 1000 locally, 50 from a server)")
 	limit := fs.Int("limit", 10, "how many settled changes to list after those that wait")
 	if err := fs.Parse(args); err != nil {
 		return 2

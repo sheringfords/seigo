@@ -930,7 +930,7 @@ func cmdDoctor(args []string) int {
 		}
 	} else if errors.Is(err, os.ErrNotExist) {
 		fmt.Printf("Config File:     none (%s not required for `seigo proxy`)\n", config.DefaultConfigFile)
-		fmt.Printf("Next:            seigo up --demo shows it work; PLAYBOOK.md lets a coding agent write %s\n", config.DefaultConfigFile)
+		fmt.Printf("Next:            seigo up --demo shows it work; your coding agent can write %s by %s\n", config.DefaultConfigFile, playbookURL)
 	} else {
 		fmt.Printf("Config File:     ERROR (%v)\n", err)
 		okAll = false
