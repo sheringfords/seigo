@@ -139,11 +139,11 @@ func TestShadowProductionPostgres(t *testing.T) {
 		t.Fatal("production changed before the promotion")
 	}
 
-	// The server dies after the ref moved and before the database commit.
-	w.srv.shadow.TestCrash = func(s string) bool { return s == "after-code" }
+	// The server dies after the database commit and before the ref moved.
+	w.srv.shadow.TestCrash = func(s string) bool { return s == "after-database" }
 	w.act("steward", id, "promote")
-	if state() != before {
-		t.Fatal("the database committed too early")
+	if state() == before || w.production().ref != beforeRef {
+		t.Fatal("the database must change first, and the code after it")
 	}
 	w.srv = New(w.opts)
 	w.later()

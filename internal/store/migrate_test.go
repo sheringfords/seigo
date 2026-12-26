@@ -225,8 +225,8 @@ func TestPostgresOpenRunsNoDDLWhenCurrent(t *testing.T) {
 
 func TestRunIndexesExistOnBothDatabases(t *testing.T) {
 	for name, list := range map[string][]migration{"sqlite": sqliteMigrations(), "postgres": postgresMigrations()} {
-		if last := list[len(list)-1]; last.version != 11 || len(last.stmts) != 3 {
-			t.Errorf("%s: %+v", name, last)
+		if v11 := list[10]; v11.version != 11 || len(v11.stmts) != 3 {
+			t.Errorf("%s: %+v", name, v11)
 		}
 	}
 	db := sqliteMigrationDB(t)
@@ -235,6 +235,7 @@ func TestRunIndexesExistOnBothDatabases(t *testing.T) {
 		`SELECT COUNT(*) FROM runs WHERE action_name = 'a' AND created_at >= 't'`:      "idx_runs_action_created",
 		`SELECT COUNT(*) FROM runs WHERE state = 'UNCERTAIN' AND action_name = 'a'`:    "idx_runs_state_action",
 		`SELECT id FROM runs WHERE tenant_id = 'a' ORDER BY created_at DESC LIMIT 100`: "idx_runs_tenant_created",
+		selectRunSQL + openRunsIndexed + openRunStates + `'x' ORDER BY id LIMIT 500`:   "idx_runs_open",
 	} {
 		var id, parent, unused int
 		var detail string

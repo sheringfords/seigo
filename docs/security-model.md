@@ -33,6 +33,9 @@ What follows from it:
   untrusted side. `guard.tighten` takes the stricter of two decisions, and an
   unreadable one counts as the strictest. A classifier that lies can stop work
   and cannot let anything through.
+- **A caller's own names can only narrow.** `X-Seigo-Resource-Key` picks a lock, and
+  a tenant or workload header is an assertion that must match. What a lease allows
+  is judged by the resource that Seigo reads from the call.
 - **An unclassified effect is the operator's responsibility.** Without `effect:`
   on a target or tool, Seigo does not know that a call is irreversible.
 
@@ -77,7 +80,8 @@ of them out of the store is a security bug.**
 | One saga step per run | uniqueness | `tx.Coordinator.bindRun` (`UpdateKV`) |
 | Rate limit | a counter runs out | `policy.EvaluateAt` (`UpdateKV`) |
 | Circuit breaker on `UNCERTAIN` runs | a count goes up and down | `ClaimDispatchLease` counts in the write that starts the call, and calls in flight count too. `policy.EvaluateAt` only counts, to refuse early. |
-| One promotion per session | uniqueness | `shadow.Manager.claim`, and again where it lands: a marker in the database, compare-and-swap of the branch, idempotency keys |
+| One promotion per session | uniqueness | `shadow.Manager.claim`, and again where it lands: a lock and a marker in the database, compare-and-swap of the branch, idempotency keys |
+| One sender per webhook | uniqueness | `ClaimDueWebhookOutbox` gives a row to one sweeper for 45 seconds. Delivery is at least once: a receiver tells a repeat by the event ID |
 | Verifier is the enrolled incarnation | it is replaced or revoked | `checkWorker`, at order, answer and promotion |
 | Verifier has one history | a copy of it answers | `followChain` keeps the last link; `checkFork` at order and promotion |
 | Required external evidence is there, and none has failed | a failure arrives | `checkEvidence`, again at promotion |

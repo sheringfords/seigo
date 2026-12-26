@@ -18,7 +18,8 @@
   `--principal`, `--session-id`, `--epoch`, `--branch-id`, `--resource-key`.
 - **Sandbox profiles for the verifier.** `seigo verifier serve
   --sandbox-profile docker|podman --sandbox-image <image>` or `unshare`. They
-  have no network, so replays and PostgreSQL copies still need `--sandbox`.
+  have no network. A replay, and one PostgreSQL copy, go through a relay of
+  the verifier.
   `unshare` (Linux) checks the network namespace from inside before every
   command, and offers `--sandbox-network loopback`. `seigo verifier
   check-sandbox` says what a machine can do.
@@ -94,11 +95,48 @@
 - **`reconcile.stamp_metadata`** writes the operation key into the metadata of
   the Stripe objects that `/proxy` creates, so that a probe can recognise them.
   No write to a target with the Stripe probe may set or clear these fields.
-- 214 mutants cover the above (435 overlay mutants in total). See evidence §2.12
-  to §2.18 for tests and gaps.
+- **`seigo shadow settle`** (`POST /v1/shadow/sessions/{id}/settle`), for stewards,
+  ends a promotion that can neither finish nor be discarded. It changes nothing in
+  production, and the signed receipt names what is missing.
+- **`CREATE INDEX CONCURRENTLY` and `DROP INDEX CONCURRENTLY`** in shadow changes.
+  They run after the transaction without a time limit, and an interrupted build is
+  repeated.
+- **Prisma, goose, dbmate and sql-migrate files** in `migrations_dir`. See
+  [database changes](docs/shadow-databases.md).
+- **`lease_resource`** in `guards:` names what a call touches from its own
+  parameters, for leases with a `resource_prefix`. See RFC-003 §4.1.
+- `{{shadow_id}}` in a `simulate_body` becomes a new ID for each call.
+- `seigo doctor` names the targets that every agent token can write to without a
+  lease.
+- 265 mutants cover the above (486 overlay mutants in total). See evidence §2.12
+  to §2.19 for tests and gaps.
 
 ### Changed
 
+- **A lease's `resource_prefix` is checked against what the call touches**, not
+  against `X-Seigo-Resource-Key`, which the caller chooses. It ends at a boundary:
+  `acct/12` no longer holds `acct/123`. A lease whose prefix is a customer or an
+  account needs `lease_resource`, or its calls are refused.
+- **A promotion changes the database first, then the code**, so new code never runs
+  before its columns exist. A lock that does not come within 2 seconds is `409
+  database_busy`, and the verdict stays valid.
+- **A column or table that is dropped and made again under its name is
+  destructive**, and so is a detached partition. Both passed before.
+- **An unknown layout of `migrations_dir` fails the verification**: Seigo passed
+  over what it did not know. So does a directory that does not exist; add
+  `.gitkeep` to an empty one.
+- **IDs of simulated calls are refused** in later calls and in SQL.
+- **`GET /v1/health` answers `status` and `backend` only.** The version, the counts,
+  the integrity check and the secret references are at `?deep=1`, for operators.
+  In the SDKs: `health(deep=True)`, `health({ deep: true })`.
+- **`--sandbox-profile unshare` refuses to start below Landlock ABI 9**, which is
+  most kernels, because candidates can then connect to Unix sockets. Accept it with
+  `--allow-sockets-exposed`. It only warned before.
+- **Two conflicting witnesses give `CONFLICTING_EVIDENCE`**, a verdict of its own that
+  nothing overrides. It was `INCONCLUSIVE` with that reason.
+- Schema v12 stores times in one width and adds claims to the webhook outbox. Stop
+  every server of an earlier version before the upgrade: it would write the old
+  form.
 - **Seigo's own answers on `/mcp/<target>` are JSON-RPC.** They were flat JSON,
   which MCP clients dropped. A held call gets `200`, other refusals `200` if the
   client accepts `text/event-stream`; `X-Seigo-Status` has the former status. A
@@ -190,6 +228,14 @@
 
 ### Fixed
 
+- Two servers on one PostgreSQL could send a webhook twice. Each row now belongs to
+  one sweeper. Delivery is still at least once.
+- An expiry within the same second could be compared the wrong way round, because
+  times were compared as text of different lengths.
+- The maintenance sweep read every run ever made. It reads the open ones, a page
+  at a time.
+- The clone of a session held the objects of other sessions.
+- The password of a database copy was in the log of PostgreSQL.
 - `seigo connect --stdio` answers every request with its `id`, also for a refusal, a
   bad token, an unknown target or a server that is gone.
 - A recorded event stream was replayed on `/mcp/` with the `id` of the first call.

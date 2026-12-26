@@ -52,7 +52,9 @@ func TestGuardKernel_WildcardTxQuarantine_DottedShadow_FenceBeforeLease_Renewer(
 		AgentID:     "worker-1",
 		ActionName:  "pay",
 		ResourceKey: "acct:1",
-		RawLease:    string(lJSON),
+		// What the call touches is the server's word, never the resource key.
+		DefaultResource: "acct:1",
+		RawLease:        string(lJSON),
 	}
 	gp := config.GuardPolicy{AmountField: "payment.amount"}
 

@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -297,10 +298,13 @@ func TestVerifierCommands(t *testing.T) {
 	run(2, append(serve, "--sandbox-profile", "docker", "--sandbox-image", "i", "--allow-unsandboxed")...)
 	run(2, append(serve, "--sandbox-profile", "docker", "--sandbox-image", "i", "--sandbox", "nice")...)
 	run(2, append(serve, "--sandbox-profile", "docker", "--sandbox-image", "i", "--sandbox-group", "7")...)
-	run(2, append(serve, "--sandbox-profile", "docker", "--sandbox-image", "i", "--postgres-dsn-env", "X")...)
+	if runtime.GOOS != "linux" { // no relay into a container
+		run(2, append(serve, "--sandbox-profile", "docker", "--sandbox-image", "i", "--postgres-dsn-env", "X")...)
+	}
 	run(2, append(serve, "--sandbox-profile", "docker")...)
 	run(2, append(serve, "--sandbox-profile", "chroot")...)
 	run(2, append(serve, "--sandbox", "nice", "--allow-files-exposed")...)
+	run(2, append(serve, "--sandbox", "nice", "--allow-sockets-exposed")...)
 	run(2, append(serve, "--sandbox", "nice", "--sandbox-read", "/usr")...)
 	run(2, append(serve, "--sandbox-profile", "docker", "--sandbox-image", "i", "--sandbox-read", "/usr")...)
 	run(2, append(serve, "--sandbox", "nice", "--sandbox-image", "i")...)

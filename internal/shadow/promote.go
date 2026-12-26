@@ -6,16 +6,25 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/reconcile"
 )
 
-// A promotion changes up to three systems that share no transaction. Until the
-// first of them changes, any refusal leaves production untouched. After that it
-// only moves forward. What already happened is always read back from the systems
-// themselves (Git history, a marker row in the database, the kernel's runs),
-// never from Seigo's own notes, so a crash at any point can be resumed.
+// A promotion changes up to three systems that share no transaction, in this
+// order: the database, the code, the API calls. Until the first of them changes,
+// any refusal leaves production untouched. After that it only moves forward,
+// unless a steward settles it as it stands. What already happened is always read
+// back from the systems themselves (Git history, a marker row and the indexes in
+// the database, the kernel's runs), never from Seigo's own notes, so a crash at
+// any point can be resumed.
+//
+// The changes hold locks that stop production's queries. So nothing else
+// happens between BEGIN and COMMIT: no step in Git, no write to Seigo's own
+// store, no scan of a table to count its rows.
 
 // errCrashed stands for a server that died: nothing is recorded or released.
 var errCrashed = errors.New("shadow: simulated crash")
@@ -63,15 +72,22 @@ func (m *Manager) Promote(ctx context.Context, c Caller, id string) (*Session, e
 			return nil, err
 		}
 	}
-	s, nonce, err := m.claim(ctx, id, "promote", StatePromoting, promoteTimeout, StateVerified, StatePromoting)
+	limit := promoteTimeout
+	if m.TestLimit > 0 {
+		limit = m.TestLimit
+	}
+	s, nonce, err := m.claim(ctx, id, "promote", StatePromoting, limit, StateVerified, StatePromoting)
 	if err != nil {
 		return nil, err
 	}
 	// A client that disconnects must not stop a promotion half way.
 	ctx = context.WithoutCancel(ctx)
-	work, cancel := context.WithTimeout(ctx, promoteTimeout)
-	defer cancel()
-	p := &promotion{m: m, app: app, s: s, nonce: nonce, steward: c.Principal, isSteward: isSteward}
+	work, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	p := &promotion{m: m, app: app, s: s, nonce: nonce, steward: c.Principal, isSteward: isSteward, limit: limit}
+	// Not a deadline, because index builds stop this clock.
+	p.clock = time.AfterFunc(limit, func() { cancel(context.DeadlineExceeded) })
+	defer p.clock.Stop()
 	runErr := p.run(work)
 	if errors.Is(runErr, errCrashed) {
 		return nil, runErr
@@ -88,19 +104,23 @@ func (m *Manager) Promote(ctx context.Context, c Caller, id string) (*Session, e
 			if resumable {
 				return m.event(cur, "promotion_paused", c.Principal, "Promotion is not finished and can be resumed", nil)
 			}
-			cur.State = StateOpen
-			if errors.Is(runErr, ErrConflict) { // it only had to wait: the candidate was not judged
-				cur.State = StateVerified
-			} else {
-				cur.Witness = nil
+			witness := cur.Witness
+			cur.reopen()
+			if errors.Is(runErr, ErrConflict) || errors.Is(runErr, ErrDatabaseBusy) { // it only had to wait: the candidate was not judged
+				cur.State, cur.Witness = StateVerified, witness
 			}
-			cur.PlannedCommit, cur.Committing, cur.Dispatching = "", false, false
-			cur.Results, cur.Steward = nil, ""
 			return m.event(cur, "promotion_refused", c.Principal, "Promotion refused; production is unchanged", nil)
 		})
 		return nil, errors.Join(runErr, err)
 	}
 	return m.cleanup(s).view(), nil
+}
+
+// reopen forgets a promotion that changed nothing.
+func (s *Session) reopen() {
+	s.State, s.Witness = StateOpen, nil
+	s.PlannedCommit, s.Committing, s.Dispatching = "", false, false
+	s.Results, s.Steward = nil, ""
 }
 
 type promotion struct {
@@ -112,6 +132,12 @@ type promotion struct {
 	isSteward bool
 	// witness is the digest of the session's witness, once that is checked.
 	witness string
+	// started is true once production has changed.
+	started bool
+	// limit is the time for everything but index builds, and clock ends the work
+	// when it is over.
+	limit time.Duration
+	clock *time.Timer
 }
 
 // refuse wraps an error raised while production is still unchanged.
@@ -156,12 +182,22 @@ func (p *promotion) run(ctx context.Context) error {
 			return early(err)
 		}
 		defer conn.close()
+		// An earlier attempt that still works there could commit after the next
+		// question, so keep it out from here until the promotion is over.
+		unlock, err := conn.lockSession(ctx, s.ID)
+		if err != nil {
+			if errors.Is(err, ErrIncomplete) {
+				return err
+			}
+			return early(err)
+		}
+		defer unlock()
 		if dbDone, err = conn.applied(ctx, s.ID, w.ChangesDigest); err != nil {
 			return p.unknown(err)
 		}
 	}
-	started := codeDone || dbDone
-	if !started && s.Dispatching {
+	p.started = codeDone || dbDone
+	if !p.started && s.Dispatching {
 		// The flag is stored before the first call. Whether that call was ever
 		// admitted, only the kernel knows.
 		for _, in := range s.Intents {
@@ -169,31 +205,34 @@ func (p *promotion) run(ctx context.Context) error {
 			if err != nil {
 				return p.unknown(err)
 			}
-			started = started || ok
+			p.started = p.started || ok
 		}
 	}
-	if !started {
+	if !p.started {
 		if err := p.checkCurrent(ctx); err != nil {
 			return refuse(err)
 		}
 	}
 	stop := func(err error) error {
-		if started {
-			return fmt.Errorf("%w: %w", ErrIncomplete, err)
+		if errors.Is(err, errCrashed) || errors.Is(err, ErrIncomplete) {
+			return err
+		}
+		if p.started {
+			return p.unknown(err)
 		}
 		return refuse(err)
 	}
-
-	// Keep the database change open while the ref moves: whichever fails
-	// first, nothing has been committed yet.
-	if hasDB && !dbDone {
-		defer conn.rollback() // a no-op after the commit
-		if err := p.applyToProduction(ctx, conn); err != nil {
-			return stop(err)
+	database := func(ctx context.Context) error {
+		if !hasDB {
+			return nil
 		}
+		return p.promoteDatabase(ctx, conn, dbDone)
 	}
 	if s.Surfaces.Code && !codeDone {
-		if err := p.promoteCode(ctx); err != nil {
+		// The database goes first, so that code never runs before the columns that
+		// it reads. It goes when all that Git can check is done and only the move
+		// of the ref is left.
+		if err := p.promoteCode(ctx, database); err != nil {
 			if errors.Is(err, errCrashed) {
 				return err
 			}
@@ -209,24 +248,12 @@ func (p *promotion) run(ctx context.Context) error {
 				return stop(err)
 			}
 		}
-		started = true
+		p.started = true
 		if m.crashAt("after-code") {
 			return errCrashed
 		}
-	}
-	if hasDB && !dbDone {
-		if err := p.checkBase(ctx); err != nil { // the statements may have taken long
-			return stop(err)
-		}
-		if err := p.record(ctx, func(cur *Session) { cur.Committing, cur.Commit = true, s.Commit }); err != nil {
-			return stop(err)
-		}
-		if err := conn.commit(ctx); err != nil {
-			return p.unknown(err) // it may have committed: the marker row tells
-		}
-		if m.crashAt("after-database") {
-			return errCrashed
-		}
+	} else if err := database(ctx); err != nil {
+		return stop(err)
 	}
 	complete, err := p.dispatch(ctx)
 	if err != nil {
@@ -359,11 +386,11 @@ func (p *promotion) checkCurrent(ctx context.Context) error {
 	return p.checkBase(ctx)
 }
 
-// checkBase refuses a session without code that was replayed against code the
-// target branch no longer holds. With code, moving the ref checks its base.
+// checkBase refuses to start when the target branch no longer holds the code
+// that was verified. Moving the ref checks that again.
 func (p *promotion) checkBase(ctx context.Context) error {
 	w := p.s.Witness
-	if p.s.Surfaces.Code || w.BaseSHA == "" {
+	if w.BaseSHA == "" {
 		return nil
 	}
 	now, err := reconcile.ResolveCommit(ctx, p.app.Repository, w.TargetRef)
@@ -371,18 +398,165 @@ func (p *promotion) checkBase(ctx context.Context) error {
 		return err
 	}
 	if now != w.BaseSHA {
-		return fmt.Errorf("%w: %s moved since the replay; verify again", reconcile.ErrBaseDrift, w.TargetRef)
+		return fmt.Errorf("%w: %s moved since the verification; verify again", reconcile.ErrBaseDrift, w.TargetRef)
 	}
 	return nil
+}
+
+// promoteDatabase runs both phases of the change. done says that the first one
+// is committed already.
+func (p *promotion) promoteDatabase(ctx context.Context, conn *dbConn, done bool) error {
+	m, s := p.m, p.s
+	plan, err := planChanges(conn.dialect, s.Changes)
+	if err != nil {
+		return err
+	}
+	if !done {
+		if !p.started { // otherwise the branch moved because the code landed
+			if err := p.checkBase(ctx); err != nil {
+				return err
+			}
+		}
+		// Before the transaction, not in it. A crash from here on leaves the
+		// question open, and the marker row answers it.
+		if err := p.record(ctx, func(cur *Session) { cur.Committing = true }); err != nil {
+			return err
+		}
+		if err := p.transact(ctx, conn, plan.tx); err != nil {
+			return err
+		}
+		p.started = true
+		if m.crashAt("after-transaction") {
+			return errCrashed
+		}
+	}
+	builds := func(ctx context.Context) error { return conn.promoteOnline(ctx, plan.online, s.Witness.Online) }
+	if len(plan.online) == 0 {
+		err = builds(ctx)
+	} else {
+		err = p.unlimited(ctx, builds)
+	}
+	if err != nil {
+		return err
+	}
+	if m.crashAt("after-database") {
+		return errCrashed
+	}
+	return nil
+}
+
+// unlimited runs the index builds. One on a large table takes hours, and if it
+// is stopped it has to start over, so the time of the promotion does not apply.
+// It ends when this server can no longer renew its claim on the session.
+func (p *promotion) unlimited(ctx context.Context, builds func(context.Context) error) error {
+	// Whoever took the claim over may have settled the session meanwhile.
+	if err := p.renew(ctx); err != nil {
+		return p.unknown(err)
+	}
+	if !p.clock.Stop() {
+		return p.unknown(context.DeadlineExceeded)
+	}
+	build, cancel := context.WithCancelCause(context.WithoutCancel(ctx))
+	stop, stopped := make(chan struct{}), make(chan struct{})
+	beat := claimBeat
+	if p.m.TestBeat > 0 {
+		beat = p.m.TestBeat
+	}
+	go func() {
+		defer close(stopped)
+		tick := time.NewTicker(beat)
+		defer tick.Stop()
+		for last := time.Now(); ; {
+			select {
+			case <-stop:
+				return
+			case <-tick.C:
+			}
+			// A store that is away for a moment does not cost the build.
+			if err := p.renew(build); err == nil {
+				last = time.Now()
+			} else if errors.Is(err, ErrBusy) || time.Since(last) >= p.limit/2 {
+				cancel(err)
+				return
+			}
+		}
+	}()
+	err := builds(build)
+	close(stop)
+	<-stopped
+	if lost := context.Cause(build); lost != nil {
+		err = errors.Join(err, fmt.Errorf("the session's claim could not be renewed: %w", lost))
+	}
+	cancel(nil)
+	if err == nil {
+		err = p.renew(ctx) // what follows has the full time again
+	}
+	p.clock.Reset(p.limit)
+	if err != nil {
+		return p.unknown(err)
+	}
+	return nil
+}
+
+// renew extends the claim, and the lease on the session's part of the code.
+func (p *promotion) renew(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	if p.s.Surfaces.Code {
+		// Without it, another session may move the branch first. The update of the
+		// branch notices that.
+		_ = p.m.fence(ctx, p.s)
+	}
+	return p.record(ctx, func(cur *Session) {
+		cur.Op.Expires, cur.Lease = p.m.Now().Add(p.limit+claimMargin), p.s.Lease
+	})
+}
+
+// transact commits the first phase together with its marker row, or nothing.
+func (p *promotion) transact(ctx context.Context, conn *dbConn, steps []step) error {
+	applyErr := p.applyToProduction(ctx, conn, steps)
+	if applyErr == nil {
+		if err := conn.commit(ctx); err != nil {
+			return p.unknown(err) // it may have committed: the marker row tells
+		}
+		return nil
+	}
+	conn.rollback()
+	// The error can come from an earlier attempt that committed only now.
+	done, err := conn.applied(ctx, p.s.ID, p.s.Witness.ChangesDigest)
+	switch {
+	case err != nil:
+		return p.unknown(errors.Join(applyErr, err))
+	case done:
+		return nil
+	}
+	return databaseBusy(applyErr)
+}
+
+// databaseBusy marks an error that waiting can cure: a lock that did not come
+// in time, a deadlock, or a concurrent change of the same rows.
+func databaseBusy(err error) error {
+	var pg *pgconn.PgError
+	if errors.As(err, &pg) && slices.Contains([]string{"55P03", "40P01", "40001"}, pg.Code) {
+		return fmt.Errorf("%w: %w", ErrDatabaseBusy, err)
+	}
+	return err
 }
 
 // applyToProduction applies the verified changes in an open transaction and
 // repeats the checks on production's own rows, which may differ from the
 // snapshot by now.
-func (p *promotion) applyToProduction(ctx context.Context, conn *dbConn) error {
+func (p *promotion) applyToProduction(ctx context.Context, conn *dbConn, steps []step) error {
 	w, cfg := p.s.Witness, p.app.Database
 	if err := conn.begin(ctx); err != nil {
 		return err
+	}
+	if conn.dialect == "postgres" {
+		// While a statement waits for its lock, all later queries on that table
+		// wait behind it. Give way soon instead.
+		if err := conn.exec(ctx, "SET LOCAL lock_timeout='2s'"); err != nil {
+			return err
+		}
 	}
 	if err := conn.ensureMarker(ctx); err != nil {
 		return err
@@ -401,7 +575,13 @@ func (p *promotion) applyToProduction(ctx context.Context, conn *dbConn) error {
 	} else if owners != w.OwnersBefore {
 		return errors.New("the owner of a production routine or table changed since the snapshot; create a new session")
 	}
-	deleted, err := conn.apply(ctx, p.s.Changes)
+	var base map[string]int64
+	if conn.dialect == "postgres" {
+		if base, err = conn.netRows(ctx); err != nil {
+			return err
+		}
+	}
+	did, err := conn.apply(ctx, steps)
 	if err != nil {
 		return err
 	}
@@ -409,12 +589,26 @@ func (p *promotion) applyToProduction(ctx context.Context, conn *dbConn) error {
 	if err != nil {
 		return err
 	}
+	want := w.SchemaAfter
+	if len(w.Online) > 0 {
+		want = w.SchemaTx
+	}
 	if d, err := after.schemaDigest(); err != nil {
 		return err
-	} else if d != w.SchemaAfter {
+	} else if d != want {
 		return errors.New("the changes produced a different schema than in the shadow")
 	}
-	if d := diffStates(before, after, deleted, cfg.AllowDestructive); len(d.Destructive) > 0 {
+	if conn.dialect == "postgres" { // the rows before count as 0
+		net, err := conn.netRows(ctx)
+		if err != nil {
+			return err
+		}
+		for name, ts := range after.Tables {
+			ts.Rows = net[name] - base[name]
+			after.Tables[name] = ts
+		}
+	}
+	if d := diffStates(before, after, did, cfg.AllowDestructive); len(d.Destructive) > 0 {
 		return fmt.Errorf("destructive database change: %s", d.Destructive[0])
 	}
 	failed, err := conn.checkInvariants(ctx, cfg.Invariants)
@@ -427,7 +621,9 @@ func (p *promotion) applyToProduction(ctx context.Context, conn *dbConn) error {
 	return conn.mark(ctx, p.s.ID, w.ChangesDigest, p.m.timestamp())
 }
 
-func (p *promotion) promoteCode(ctx context.Context) error {
+// promoteCode puts the verified tree on the target ref. first runs when that is
+// the only step left.
+func (p *promotion) promoteCode(ctx context.Context, first func(context.Context) error) error {
 	s, w := p.s, p.s.Witness
 	scopes, err := parseScopes(s.WriteScopes)
 	if err != nil {
@@ -447,7 +643,7 @@ func (p *promotion) promoteCode(ctx context.Context) error {
 			if p.m.crashAt("before-code") {
 				return errCrashed
 			}
-			return nil
+			return first(ctx)
 		},
 	})
 	if err != nil {
@@ -519,15 +715,31 @@ func (p *promotion) dispatch(ctx context.Context) (complete bool, err error) {
 }
 
 func (p *promotion) finish(ctx context.Context, complete bool) error {
+	return p.conclude(ctx, landed{code: true, database: true}, complete)
+}
+
+// landed is what production holds of a promotion.
+type landed struct {
+	code, database bool     // of the surfaces that the session changes
+	missing        []string // for a settled promotion
+	settled        bool
+	schemaTx       bool // some of the index statements did not land
+}
+
+// conclude signs the receipt and ends the session.
+func (p *promotion) conclude(ctx context.Context, l landed, complete bool) error {
 	m, s, w := p.m, p.s, p.s.Witness
 	r := &Receipt{Schema: receiptSchema, SessionID: s.ID, App: s.App, Tenant: s.Tenant, CreatedBy: s.CreatedBy, Steward: p.steward,
-		WitnessDigest: p.witness, Complete: complete, API: s.Results, PromotedAt: m.timestamp(),
+		WitnessDigest: p.witness, Complete: complete, Settled: l.settled, NotApplied: l.missing, API: s.Results, PromotedAt: m.timestamp(),
 		AuthorityIncarnation: m.Identity.AuthorityIncarnation, KeyID: m.Identity.KeyID}
-	if s.Surfaces.Code {
+	if s.Surfaces.Code && l.code {
 		r.Code = &CodeResult{TargetRef: w.TargetRef, BaseSHA: w.BaseSHA, CombinedTree: w.CombinedTree, Commit: s.Commit}
 	}
-	if s.Surfaces.Database && len(s.Changes) > 0 {
+	if s.Surfaces.Database && len(s.Changes) > 0 && l.database {
 		r.Database = &DBResult{ChangesDigest: w.ChangesDigest, SchemaAfter: w.SchemaAfter}
+		if l.schemaTx {
+			r.Database.SchemaAfter = w.SchemaTx
+		}
 		for _, ch := range s.Changes {
 			r.Database.Changes = append(r.Database.Changes, ch.Name)
 		}
@@ -554,7 +766,11 @@ func (p *promotion) finish(ctx context.Context, complete bool) error {
 		if !complete {
 			cur.State = StatePartial
 		}
-		return m.event(cur, "promoted", p.steward, "Promoted to production", map[string]any{"receipt_digest": d, "complete": complete})
+		kind, text, details := "promoted", "Promoted to production", map[string]any{"receipt_digest": d, "complete": complete}
+		if l.settled {
+			kind, text, details["not_applied"] = "promotion_settled", "Promotion ended as it stands", l.missing
+		}
+		return m.event(cur, kind, p.steward, text, details)
 	})
 	if err != nil {
 		return p.unknown(err)

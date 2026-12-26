@@ -812,6 +812,12 @@ LIMIT $2`, afterID, limit)
 	return out, rows.Err()
 }
 
+// Ping reads at most one row.
+func (p *PostgresStore) Ping(ctx context.Context) error {
+	var any bool
+	return p.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM runs)`).Scan(&any)
+}
+
 func (p *PostgresStore) CheckHealth(ctx context.Context) (*HealthReport, error) {
 	rep := &HealthReport{JournalMode: "postgres-mvcc", QuickCheck: "ok"}
 	if err := p.pool.Ping(ctx); err != nil {

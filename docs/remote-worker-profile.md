@@ -61,8 +61,25 @@ and must be on the machine already: it is never pulled. The container is removed
 when the command ends or is out of time. The worker must not run as root, and
 tries the profile before it starts to listen.
 
-**A profile cannot run a replay or use a PostgreSQL copy**, because both need a
-network. It refuses such orders. Use `--sandbox` for them, or for other limits.
+**Replays and PostgreSQL copies work without a network.** For a command that needs
+one, the verifier makes a directory with Unix sockets that only this command sees.
+A second helper (Seigo again) runs beside the command, as the same user, and
+connects them to the sandbox's own loopback:
+
+- `SEIGO_SHADOW_DATABASE` is an address on `127.0.0.1:25432`. It leads to the
+  server in `--postgres-dsn-env`, and only with the login and to the database of
+  this copy. The verifier does the TLS to that server, if the address asks for it.
+  A client can state the usual session settings when it connects, but not `options`.
+  Requests to cancel a query are refused; set `statement_timeout` instead. After the
+  first 16 connections, 20 more can open per second; others wait.
+- `SEIGO_SHADOW_ADDR` is `127.0.0.1:28080`. The app can listen there, or on another
+  loopback port that it writes to `SEIGO_SHADOW_ADDR_FILE`.
+
+A container gets the helper as a read-only file, so the verifier must run on Linux
+and `seigo` must be a static build, like those of `make build`. Otherwise the
+profile refuses replays and PostgreSQL copies, `check-sandbox` says why, and
+`serve` does not start with `--postgres-dsn-env`. A socket's path is limited to 103
+characters, so keep `--work-dir` short.
 
 **`--sandbox-profile unshare`** (Linux, no image, needs `unshare` of util-linux)
 gives each command new user, PID, mount, IPC and network namespaces, and ends
@@ -71,7 +88,10 @@ all its processes. The network namespace has no way out:
 - `--sandbox-network none` (default): no interface is up.
 - `--sandbox-network loopback`: `127.0.0.1` works, but only between the
   processes of one command, for tests that start a server of their own. The
-  verifier's own loopback is another one, so a replay is still refused.
+  verifier's own loopback is another one.
+
+A replay and a PostgreSQL copy turn loopback on for their commands, with either
+setting.
 
 Before every command, a small helper inside the namespaces (Seigo itself) checks
 that nothing but loopback is up, gives up all capabilities and forbids new ones.
@@ -95,7 +115,7 @@ does not look for sockets.
 
 Without Landlock, candidates can read whatever the worker's user can, the
 worker's key included, and `verifier serve` refuses to start. If you accept
-that, add `--allow-files-exposed`.
+that, add `--allow-files-exposed` and `--allow-sockets-exposed`.
 
 Landlock is not a container:
 
@@ -107,11 +127,12 @@ Landlock is not a container:
   most kernels are below: Ubuntu 24.04 with Linux 6.8 has ABI 4. What listens
   there is outside the sandbox and acts for whoever connects. The user's service
   manager (`/run/user/<uid>/bus`), Docker (`/run/docker.sock`) or an SSH agent is
-  then a way out, **also to the worker's key**. Run the verifier as a user of its
-  own, with no login session and no lingering (`loginctl disable-linger`), and in
-  no group that opens such a socket. `check-sandbox` names the ABI and calls the
-  profile `partly confined`, and `verifier serve` warns when it starts. From
-  ABI 9 on, Landlock blocks these connections.
+  then a way out, **also to the worker's key**. So `verifier serve` refuses to
+  start there. If you want it, run the verifier as a user of its own, with no login
+  session and no lingering (`loginctl disable-linger`), and in no group that opens
+  such a socket, and add `--allow-sockets-exposed`. `check-sandbox` names the ABI
+  and calls the profile `partly confined`. From ABI 9 on, Landlock blocks these
+  connections.
 
 For code that you do not trust, use a container.
 

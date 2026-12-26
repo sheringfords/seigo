@@ -159,9 +159,12 @@ type RelationalStore interface {
 
 	// Async transactional webhook outbox table (webhook_outbox)
 	EnqueueWebhookOutbox(ctx context.Context, row OutboxRow) error
-	ListDueWebhookOutbox(ctx context.Context, nowUTC string, limit int) ([]OutboxRow, error)
-	MarkWebhookOutboxDelivered(ctx context.Context, id, nowUTC string) error
-	RecordWebhookOutboxFailure(ctx context.Context, id, nextAttemptAtUTC, lastError, nowUTC string, dead bool) error
+	// ClaimDueWebhookOutbox gives up to limit due rows to claimToken alone for
+	// claimFor. The outcome of a row is recorded with the same token, once: a
+	// later or a second outcome fails with ErrOutboxClaimLost.
+	ClaimDueWebhookOutbox(ctx context.Context, nowUTC, claimToken string, claimFor time.Duration, limit int) ([]OutboxRow, error)
+	MarkWebhookOutboxDelivered(ctx context.Context, id, claimToken, nowUTC string) error
+	RecordWebhookOutboxFailure(ctx context.Context, id, claimToken, nextAttemptAtUTC, lastError, nowUTC string, dead bool) error
 	PruneWebhookOutbox(ctx context.Context, nowUTC string) (int64, error)
 }
 

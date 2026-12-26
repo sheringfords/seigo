@@ -1,9 +1,18 @@
 # Operations
 
-Two runbooks: [backup and restore](#backup-and-restore), and
+Two runbooks and one check: [backup and restore](#backup-and-restore), and
 [changing the signing key](#change-the-signing-key). `cmd/seigo` runs both as
 tests with the real program (`TestBackupAndRestore`, `TestKeyChange`), and
 `internal/store` restores a real `pg_dump` (`TestPostgresBackupAndRestore`).
+
+## Health
+
+`GET /v1/health` is for load balancers. It needs no token, asks the store one
+small question, and answers `status` and `backend`, or `503`.
+
+`GET /v1/health?deep=1` is for people. With authentication on it needs an operator
+token. It says which version runs, counts runs and events, checks the integrity of SQLite, and says whether
+each configured secret can be read. It reads the whole database, so do not poll it.
 
 ## What there is to keep
 

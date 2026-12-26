@@ -410,7 +410,40 @@ func (s *Server) circuitStatus(ctx context.Context) policy.CircuitStatus {
 	return cs
 }
 
+// healthPingTimeout bounds the one query of the plain health check.
+const healthPingTimeout = 3 * time.Second
+
+// handleHealth answers GET /v1/health. Anyone may ask, so the plain answer
+// costs one trivial query, however much the store holds, and tells neither
+// what is in it nor which version runs. ?deep=1 counts the runs and events, checks the integrity of the
+// database and resolves the configured secret references; with authentication
+// on, that is for operators.
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	switch deep := r.URL.Query().Get("deep"); deep {
+	case "", "0", "false":
+	case "1", "true":
+		s.handleDeepHealth(w, r)
+		return
+	default:
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "deep must be 1 or 0"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), healthPingTimeout)
+	defer cancel()
+	if err := s.store.Ping(ctx); err != nil {
+		// The error of a driver can name hosts and paths.
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"status": "unhealthy", "error": "the store does not answer"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "backend": s.backendKind})
+}
+
+func (s *Server) handleDeepHealth(w http.ResponseWriter, r *http.Request) {
+	if s.auth.Enabled() {
+		if _, ok := s.requireRole(w, r, RoleOperator); !ok {
+			return
+		}
+	}
 	health, err := s.store.CheckHealth(r.Context())
 	if err != nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"status": "unhealthy", "error": err.Error()})
@@ -425,14 +458,19 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		"events":          health.EventCount,
 		"open_uncertain":  cs.OpenUncertain,
 		"circuit_breaker": cs,
+		"state_dir":       s.stateDir,
 	}
-	// Strip host filesystem path from unauthenticated /v1/health when auth is enabled.
-	if p, ok := s.authenticate(r); !s.auth.Enabled() || (ok && p.Role == RoleOperator) {
-		resp["state_dir"] = s.stateDir
-		if s.broker != nil && s.cfg != nil {
-			if summary := s.broker.HealthSummary(r.Context(), s.cfg.Targets); len(summary) > 0 {
-				resp["secret_refs"] = summary
-			}
+	if health.QuickCheck != "" {
+		resp["quick_check"] = health.QuickCheck
+		if health.QuickCheck != "ok" {
+			resp["status"] = "unhealthy"
+			writeJSON(w, http.StatusServiceUnavailable, resp)
+			return
+		}
+	}
+	if s.broker != nil && s.cfg != nil {
+		if summary := s.broker.HealthSummary(r.Context(), s.cfg.Targets); len(summary) > 0 {
+			resp["secret_refs"] = summary
 		}
 	}
 	writeJSON(w, http.StatusOK, resp)
