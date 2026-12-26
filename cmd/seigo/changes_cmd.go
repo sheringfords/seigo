@@ -248,6 +248,28 @@ func printSession(w io.Writer, s *shadow.Session, line func(string, string)) {
 		raw, _ := json.Marshal(r.Database)
 		line("Database", clip(string(raw), 2000))
 	}
+	if r.DatabaseCopy != nil {
+		line("Database copy", r.DatabaseCopy.String())
+	}
+	if t := r.Migration; t != nil { // observed on the copy, and decides nothing
+		for _, l := range t.Locks {
+			if !l.New {
+				line("Lock", l.Mode+" on "+l.Kind+" "+l.Relation)
+			}
+		}
+		for _, x := range t.Rewrites {
+			line("Rewrites", x.Kind+" "+x.Relation)
+		}
+		for _, x := range t.Rows {
+			line("Rows", fmt.Sprintf("%s: %d inserted, %d updated, %d deleted", x.Relation, x.Inserted, x.Updated, x.Deleted))
+		}
+		if t.Omitted > 0 {
+			line("Omitted", fmt.Sprintf("%d more entries", t.Omitted))
+		}
+		for _, x := range t.NotObserved {
+			line("Not observed", x)
+		}
+	}
 	for _, f := range r.Failures {
 		line("Failed", f)
 	}

@@ -73,6 +73,17 @@ func TestShadowCheckReceipt(t *testing.T) {
 	}
 	good, partial := session(true), session(false)
 	check(good, 0)
+
+	// Changes that no copy of the database has seen.
+	skipped := session(true)
+	skipped.Witness.DatabaseSkipped, skipped.Witness.Signature = "no change", ""
+	skipped.Witness.Signature = base64.StdEncoding.EncodeToString(ed25519.Sign(id.PrivateKey, sum(skipped.Witness.Schema, skipped.Witness)))
+	if skipped.Receipt.WitnessDigest, err = skipped.Witness.Digest(); err != nil {
+		t.Fatal(err)
+	}
+	skipped.Receipt.Signature = ""
+	skipped.Receipt.Signature = base64.StdEncoding.EncodeToString(ed25519.Sign(id.PrivateKey, sum(skipped.Receipt.Schema, skipped.Receipt)))
+	check(skipped, 1)
 	check(good.Receipt, 0) // a bare receipt
 	check(partial, 1)
 	check(partial.Receipt, 1)
