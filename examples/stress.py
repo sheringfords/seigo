@@ -8,6 +8,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import threading
+import time
 
 BIN = Path(__file__).resolve().parents[1] / "bin/seigo"
 writes = Counter()
@@ -52,6 +53,7 @@ def stress(directory, url):
 actions:
   write:
     command: '{post}/"$SEIGO_IDEMPOTENCY_KEY"'
+    timeout: 1s
   gated:
     command: '{post}/approved'
     require_approval: true
@@ -87,6 +89,12 @@ actions:
     print("20 dropped responses, all retries blocked")
 
     run_id = outcome.split("Run ID:")[1].split()[0]
+
+    # Settling as failed before timeout + quiescence grace must be refused.
+    early = cli("reconcile", run_id, "--disposition", "failed", "--reason",
+                "too early", codes=(1,))
+    check("may still be in flight" in early, early)
+    time.sleep(6.2)
 
     def resolve(i):
         return cli("reconcile", run_id, "--disposition", "failed", "--reason",
