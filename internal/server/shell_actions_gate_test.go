@@ -29,7 +29,7 @@ import (
 func shellGateServer(t *testing.T, allow bool) (*Server, *httptest.Server, string, *bytes.Buffer) {
 	t.Helper()
 	dir := t.TempDir()
-	st, err := store.Open(dir)
+	st, err := store.OpenTestCopy(dir)
 	if err != nil {
 		t.Fatal(err)
 	}

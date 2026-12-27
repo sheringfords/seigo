@@ -32,7 +32,7 @@ func (l *listCountingStore) ListOpenRuns(ctx context.Context, after string, limi
 // and stale runs beyond the first page recover too, although each recovery
 // takes its run out of the list that is being paged.
 func TestSweepReadsOpenRunsOnlyAndAllOfThem(t *testing.T) {
-	inner, err := store.Open(t.TempDir())
+	inner, err := store.OpenTestCopy(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
