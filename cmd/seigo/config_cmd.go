@@ -163,6 +163,9 @@ func explain(w io.Writer, e *config.Explanation) {
 		if len(a.Command) > 0 {
 			p("    verified by:         %s\n", strings.Join(a.Command, " "))
 			p("    verifier_test_paths: %s\n", list(a.TestPaths, "none"))
+			if len(a.AbsentTestPaths) > 0 {
+				p("    verifier_absent_test_paths: %s\n", list(a.AbsentTestPaths, "none"))
+			}
 		}
 	}
 	p("\nSecrets (where they are expected; values are never shown)\n")

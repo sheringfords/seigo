@@ -13,9 +13,10 @@ import (
 
 // verifier_test_paths: a candidate cannot win by changing what judges it.
 
-func (w *shadowWorld) protect(paths ...string) {
+// protect takes the paths that the repository has. absent are those that it has not.
+func (w *shadowWorld) protect(paths []string, absent ...string) {
 	w.t.Helper()
-	w.app("billing", func(a *config.ShadowApp) { a.VerifierTestPaths = paths })
+	w.app("billing", func(a *config.ShadowApp) { a.VerifierTestPaths, a.VerifierAbsentTestPaths = paths, absent })
 	if err := w.cfg.Validate(); err != nil {
 		w.t.Fatal(err)
 	}
@@ -37,7 +38,7 @@ func (w *shadowWorld) baseFiles(files map[string]string) {
 func TestCandidateCannotChangeProtectedTests(t *testing.T) {
 	w := newShadowWorld(t)
 	w.baseFiles(map[string]string{"tests/check.py": "x = 1\n", "tools/ci/run.sh": "true\n"})
-	w.protect("test_billing.py", "tests/", "conftest.py", "unittest.py", "tools/ci/run.sh")
+	w.protect([]string{"test_billing.py", "tests/", "tools/ci/run.sh"}, "conftest.py", "unittest.py")
 	ran := filepath.Join(t.TempDir(), "ran")
 	w.app("billing", func(a *config.ShadowApp) { a.VerifyCommand = []string{"sh", "-c", "touch " + ran} })
 	const why = "verifier_test_paths"
@@ -105,10 +106,32 @@ func TestCandidateCannotChangeProtectedTests(t *testing.T) {
 	}
 }
 
+// A path with a typing error protects nothing, so nothing passes with it.
+func TestProtectedPathMustExist(t *testing.T) {
+	w := newShadowWorld(t)
+	ran := filepath.Join(t.TempDir(), "ran")
+	w.app("billing", func(a *config.ShadowApp) { a.VerifyCommand = []string{"sh", "-c", "touch " + ran} })
+	id, clone := w.create("billing")
+	w.commit(clone, map[string]string{"refunds.py": "x = 1\n"})
+	w.protect([]string{"test_billing.py", "conftets.py"})
+	w.rejected("operator", id, "does not have: conftets.py.")
+	// The candidate cannot supply the file either.
+	other, clone := w.create("billing")
+	w.commit(clone, map[string]string{"conftets.py": "x = 1\n"})
+	w.rejected("operator", other, "does not have: conftets.py.")
+	if _, err := os.Stat(ran); err == nil {
+		t.Fatal("the verification command ran")
+	}
+	// An operator who means it says so. The path is then still protected.
+	w.protect([]string{"test_billing.py"}, "conftets.py")
+	w.want(w.act("operator", id, "verify"), 200, shadow.StateVerified)
+	w.rejected("operator", other, "conftets.py was added")
+}
+
 // .gitattributes decides which bytes Git writes for an unchanged file.
 func TestAttributesCannotRewriteProtectedTests(t *testing.T) {
 	w := newShadowWorld(t)
-	w.protect("test_billing.py")
+	w.protect([]string{"test_billing.py"})
 	id, clone := w.create("billing")
 	w.commit(clone, map[string]string{".gitattributes": "test_billing.py text eol=crlf\n"})
 	w.rejected("operator", id, "written to disk")
@@ -117,7 +140,7 @@ func TestAttributesCannotRewriteProtectedTests(t *testing.T) {
 // The candidate's code runs beside the tests. What it does to them shows.
 func TestRunningCodeCannotTouchProtectedTests(t *testing.T) {
 	w := newShadowWorld(t)
-	w.protect("test_billing.py", "conftest.py")
+	w.protect([]string{"test_billing.py"}, "conftest.py")
 	steps := map[string]string{
 		"chmod 600 test_billing.py; echo > test_billing.py":                 "test_billing.py was touched",
 		"cp test_billing.py x; rm -f test_billing.py; mv x test_billing.py": "test_billing.py was touched",
@@ -140,7 +163,7 @@ func TestRunningCodeCannotTouchProtectedTests(t *testing.T) {
 
 func TestVerifierProtectsTests(t *testing.T) {
 	w := newShadowWorld(t)
-	w.protect("test_billing.py", "conftest.py")
+	w.protect([]string{"test_billing.py"}, "conftest.py")
 	h := w.withVerifier("--allow-unsandboxed")
 	h.enroll(h.pub, "0")
 	h.start("1")

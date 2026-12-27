@@ -58,7 +58,7 @@ shadow:
       verifier_test_paths: [tests/]
       api: [{ target: api, allow: ["POST /x"], max_calls: 1 }]
 `
-	if _, err := loadText(t, noRepo); err == nil || !strings.Contains(err.Error(), "needs a repository") {
+	if _, err := loadText(t, noRepo); err == nil || !strings.Contains(err.Error(), "need a repository") {
 		t.Errorf("without a repository: %v", err)
 	}
 }
@@ -91,7 +91,33 @@ func TestExplainShowsTestPaths(t *testing.T) {
 // Sessions verified before the upgrade keep their policy revision.
 func TestShadowAppJSONIsUnchanged(t *testing.T) {
 	raw, err := json.Marshal(ShadowApp{})
-	if err != nil || strings.Contains(string(raw), "VerifierTestPaths") {
+	if err != nil || strings.Contains(string(raw), "TestPaths") {
 		t.Errorf("%s %v", raw, err)
+	}
+}
+
+// Paths that need not exist are checked and shown like the others.
+func TestVerifierAbsentTestPathsConfig(t *testing.T) {
+	for _, version := range []string{"1", "2"} {
+		for paths, ok := range map[string]bool{`[unittest.py]`: true, `["../other"]`: false, `[db/]`: false} {
+			text := testPathsFile(version, "[tests/]", "      verifier_absent_test_paths: "+paths+"\n")
+			c, err := loadText(t, text)
+			if (err == nil) != ok {
+				t.Errorf("version %s, %s: %v", version, paths, err)
+			}
+			if err == nil {
+				if got := c.Shadow.Apps["billing"].ProtectedPaths(); !slices.Equal(got, []string{"tests/", "unittest.py"}) {
+					t.Errorf("version %s: %q", version, got)
+				}
+			}
+		}
+		path := filepath.Join(t.TempDir(), DefaultConfigFile)
+		if err := os.WriteFile(path, []byte(testPathsFile(version, "[tests/]", "      verifier_absent_test_paths: [unittest.py]\n")), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		e, err := Explain(path)
+		if err != nil || !slices.Equal(e.ShadowApps[0].AbsentTestPaths, []string{"unittest.py"}) || !slices.Equal(e.ShadowApps[0].TestPaths, []string{"tests/"}) {
+			t.Errorf("version %s: %+v %v", version, e, err)
+		}
 	}
 }

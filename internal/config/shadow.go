@@ -92,7 +92,11 @@ type ShadowApp struct {
 	// such as tests/ and conftest.py. A candidate that adds, changes, removes
 	// or replaces one is rejected, and they are read-only while verify_command
 	// runs. A name without a slash inside is protected in every directory.
+	// Each entry must name something in target_ref, or verification fails.
 	VerifierTestPaths []string `yaml:"verifier_test_paths,omitempty" json:",omitempty"`
+	// VerifierAbsentTestPaths are protected in the same way, but the repository
+	// need not have them. unittest.py is one: it would replace Python's own.
+	VerifierAbsentTestPaths []string `yaml:"verifier_absent_test_paths,omitempty" json:",omitempty"`
 
 	Replay *ShadowReplay `yaml:"replay,omitempty"`
 
@@ -425,16 +429,9 @@ func (a ShadowApp) VerifyTimeoutDuration() (time.Duration, error) {
 	return d, nil
 }
 
-// HasTenant reports whether the tenant owns an app.
-func (c *ShadowConfig) HasTenant(tenant string) bool {
-	if c != nil {
-		for _, app := range c.Apps {
-			if app.TenantID() == tenant {
-				return true
-			}
-		}
-	}
-	return false
+// ProtectedPaths are the test paths that no candidate may change or add.
+func (a ShadowApp) ProtectedPaths() []string {
+	return slices.Concat(a.VerifierTestPaths, a.VerifierAbsentTestPaths)
 }
 
 // ExclusiveTarget reports whether some app reserves the target for promotions.
@@ -526,15 +523,20 @@ func (c *Config) validateShadowApp(a ShadowApp) error {
 		if a.MigrationsDir != "" && (!filepath.IsLocal(a.MigrationsDir) || filepath.Clean(a.MigrationsDir) != a.MigrationsDir) {
 			return fmt.Errorf("migrations_dir %q must be a clean relative path", a.MigrationsDir)
 		}
-		protected, err := testpaths.Parse(a.VerifierTestPaths)
+		for key, list := range map[string][]string{"verifier_test_paths": a.VerifierTestPaths, "verifier_absent_test_paths": a.VerifierAbsentTestPaths} {
+			if _, err := testpaths.Parse(list); err != nil {
+				return fmt.Errorf("%s: %w", key, err)
+			}
+		}
+		protected, err := testpaths.Parse(a.ProtectedPaths())
 		if err != nil {
-			return fmt.Errorf("verifier_test_paths: %w", err)
+			return err
 		}
 		if a.MigrationsDir != "" && protected.Match(filepath.ToSlash(a.MigrationsDir)) {
-			return fmt.Errorf("migrations_dir %q is in verifier_test_paths, so no candidate could add a migration", a.MigrationsDir)
+			return fmt.Errorf("migrations_dir %q is a protected test path, so no candidate could add a migration", a.MigrationsDir)
 		}
-	} else if len(a.VerifierTestPaths) > 0 {
-		return errors.New("verifier_test_paths needs a repository")
+	} else if len(a.ProtectedPaths()) > 0 {
+		return errors.New("verifier_test_paths and verifier_absent_test_paths need a repository")
 	} else if a.TargetRef != "" || a.MigrationsDir != "" || len(a.WriteScopes) > 0 || a.GitRemote {
 		return errors.New("target_ref, migrations_dir, write_scopes and git_remote need a repository")
 	}

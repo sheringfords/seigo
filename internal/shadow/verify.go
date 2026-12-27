@@ -479,12 +479,12 @@ func (m *Manager) runCommand(ctx context.Context, app config.ShadowApp, s *Sessi
 		d := &reconcile.GitDriver{Repository: app.Repository, BaseRef: app.TargetRef, BaseSHA: w.BaseSHA, Branch: w.CandidateSHA,
 			Command: app.VerifyCommand, SigningKey: m.Identity.PrivateKey, AuthorityIncarnation: m.Identity.AuthorityIncarnation,
 			Timeout: limit, Env: env, Output: out}
-		if len(app.VerifierTestPaths) > 0 {
+		if len(app.ProtectedPaths()) > 0 {
 			d.Run = func(ctx context.Context, work string) (int, error) {
 				if err := sameTests(ctx, app, w.BaseSHA, work, r); err != nil {
 					return 0, err
 				}
-				return withFrozenTests(app.VerifierTestPaths, work, env, r, func(env []string) (int, error) {
+				return withFrozenTests(app.ProtectedPaths(), work, env, r, func(env []string) (int, error) {
 					return reconcile.RunVerification(ctx, app.VerifyCommand, work, env, out)
 				})
 			}
