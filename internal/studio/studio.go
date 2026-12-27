@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/sheringfords/seigo/internal/change"
+	"github.com/sheringfords/seigo/internal/tenancy"
 )
 
 const (
@@ -193,20 +194,88 @@ func (s *Studio) get(w http.ResponseWriter, r *http.Request) {
 		s.forward(w, r, readLimit, http.MethodGet, "/v1/changes", nil, "")
 		return
 	}
-	id, what, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, "/api/changes/"), "/")
-	switch {
-	case !strings.HasPrefix(r.URL.Path, "/api/changes/") || !changeID.MatchString(id):
-		refuse(w, http.StatusNotFound, "not found")
-	case what == "":
-		s.forward(w, r, readLimit, http.MethodGet, "/v1/changes/"+id, nil, "")
-	case (what == "proof" || what == "receipt") && !change.IsSessionID(id):
-		s.forward(w, r, readLimit, http.MethodGet, "/v1/runs/"+id+"/"+what, nil, "")
-	default:
-		refuse(w, http.StatusNotFound, "not found")
+	escaped := r.URL.EscapedPath()
+	if rest, ok := strings.CutPrefix(escaped, "/api/changes/"); ok {
+		rawID, what, hasSlash := strings.Cut(rest, "/")
+		id, err := url.PathUnescape(rawID)
+		switch {
+		case err != nil || rawID == "":
+			refuse(w, http.StatusNotFound, "not found")
+		case !hasSlash && validChangeReadID(id):
+			s.forward(w, r, readLimit, http.MethodGet, "/v1/changes/"+url.PathEscape(id), nil, "")
+		case hasSlash && (what == "proof" || what == "receipt") && changeID.MatchString(id) && !change.IsSessionID(id):
+			s.forward(w, r, readLimit, http.MethodGet, "/v1/runs/"+id+"/"+what, nil, "")
+		default:
+			refuse(w, http.StatusNotFound, "not found")
+		}
+		return
 	}
+	if rest, ok := strings.CutPrefix(escaped, "/api/rules/"); ok {
+		s.getRules(w, r, rest)
+		return
+	}
+	refuse(w, http.StatusNotFound, "not found")
 }
 
-var changeID = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
+func (s *Studio) getRules(w http.ResponseWriter, r *http.Request, rest string) {
+	if appsRest, ok := strings.CutPrefix(rest, "apps/"); ok {
+		rawApp, tail, hasSlash := strings.Cut(appsRest, "/")
+		app, err := url.PathUnescape(rawApp)
+		if err != nil || !validRuleApp(app) {
+			refuse(w, http.StatusNotFound, "not found")
+			return
+		}
+		switch {
+		case !hasSlash:
+			s.forward(w, r, readLimit, http.MethodGet, "/v1/shadow/rules?app="+url.QueryEscape(app), nil, "")
+		case tail == "summary":
+			s.forward(w, r, readLimit, http.MethodGet, "/v1/shadow/rules/summary?app="+url.QueryEscape(app), nil, "")
+		default:
+			refuse(w, http.StatusNotFound, "not found")
+		}
+		return
+	}
+	rawID, what, hasSlash := strings.Cut(rest, "/")
+	id, err := url.PathUnescape(rawID)
+	if !hasSlash || err != nil || !changeID.MatchString(id) || what != "catches" {
+		refuse(w, http.StatusNotFound, "not found")
+		return
+	}
+	s.forward(w, r, readLimit, http.MethodGet, "/v1/shadow/rules/"+id+"/catches", nil, "")
+}
+
+var (
+	changeID  = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
+	ruleAppID = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,128}$`)
+)
+
+func validRuleApp(app string) bool {
+	return app != "." && app != ".." && ruleAppID.MatchString(app)
+}
+
+func hasControlOrBackslash(s string) bool {
+	return strings.ContainsFunc(s, func(r rune) bool {
+		return r < 0x20 || r == 0x7f || r == '\\'
+	})
+}
+
+func validSagaBareID(id string) bool {
+	return id != "" && len(id) <= 128 && id != "." && id != ".." && !strings.ContainsAny(id, "/\\") && !hasControlOrBackslash(id)
+}
+
+func validChangeReadID(id string) bool {
+	if id == "" || len(id) > 512 || hasControlOrBackslash(id) {
+		return false
+	}
+	if changeID.MatchString(id) {
+		return true
+	}
+	if strings.HasPrefix(id, tenancy.Prefix) {
+		tenant, bare, ok := tenancy.Split(id)
+		return ok && tenant != "." && tenant != ".." && !hasControlOrBackslash(tenant) && validSagaBareID(bare)
+	}
+	return validSagaBareID(id)
+}
 
 // decision is the body of a POST. Unknown fields are refused.
 type decision struct {
@@ -214,6 +283,8 @@ type decision struct {
 	Reason      string `json:"reason"`
 	Disposition string `json:"disposition"`
 	Seen        string `json:"seen"`
+	Mode        string `json:"mode"`
+	CatchID     string `json:"catch_id"`
 }
 
 func (s *Studio) post(w http.ResponseWriter, r *http.Request, origin string) {
@@ -249,9 +320,24 @@ func (s *Studio) post(w http.ResponseWriter, r *http.Request, origin string) {
 		s.signOut(w, r)
 		return
 	}
-	rest, ok := strings.CutPrefix(r.URL.Path, "/api/changes/")
-	id, action, _ := strings.Cut(rest, "/")
-	if !ok || !changeID.MatchString(id) {
+	if rest, ok := strings.CutPrefix(r.URL.EscapedPath(), "/api/rules/"); ok {
+		rawID, action, hasSlash := strings.Cut(rest, "/")
+		id, err := url.PathUnescape(rawID)
+		if !hasSlash || err != nil || !changeID.MatchString(id) {
+			refuse(w, http.StatusNotFound, "not found")
+			return
+		}
+		if s.opts.ReadOnly {
+			refuse(w, http.StatusForbidden, "this Studio is read-only")
+			return
+		}
+		s.decideRule(w, r, id, action, in)
+		return
+	}
+	rest, ok := strings.CutPrefix(r.URL.EscapedPath(), "/api/changes/")
+	rawID, action, hasSlash := strings.Cut(rest, "/")
+	id, err := url.PathUnescape(rawID)
+	if !ok || !hasSlash || err != nil || !changeID.MatchString(id) {
 		refuse(w, http.StatusNotFound, "not found")
 		return
 	}
@@ -260,6 +346,26 @@ func (s *Studio) post(w http.ResponseWriter, r *http.Request, origin string) {
 		return
 	}
 	s.decide(w, r, id, action, in)
+}
+
+func (s *Studio) decideRule(w http.ResponseWriter, r *http.Request, id, action string, in decision) {
+	switch action {
+	case "mode":
+		if in.Mode != "observe" && in.Mode != "enforce" {
+			refuse(w, http.StatusBadRequest, "mode must be observe or enforce")
+			return
+		}
+		s.forward(w, r, readLimit, http.MethodPost, "/v1/shadow/rules/"+id+"/mode", map[string]string{"mode": in.Mode}, "")
+	case "false-rejects":
+		catchID := strings.TrimSpace(in.CatchID)
+		if catchID == "" || len(catchID) > 256 || hasControlOrBackslash(catchID) {
+			refuse(w, http.StatusBadRequest, "catch_id is required")
+			return
+		}
+		s.forward(w, r, readLimit, http.MethodPost, "/v1/shadow/rules/"+id+"/false-rejects", map[string]string{"catch_id": catchID}, "")
+	default:
+		refuse(w, http.StatusNotFound, "not found")
+	}
 }
 
 // decide knows every route that changes something. Nothing else is reachable.
