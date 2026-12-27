@@ -221,7 +221,7 @@ func renderServiceTemplate(kind, program, wd, stateDir string) (text string, nex
 	}
 	switch kind {
 	case "systemd":
-		return fmt.Sprintf(`# /etc/systemd/system/seigo.service
+		unit := fmt.Sprintf(`# /etc/systemd/system/seigo.service
 [Unit]
 Description=Seigo Execution Substrate Control Plane
 After=network-online.target
@@ -241,7 +241,8 @@ ReadWritePaths="%s"
 
 [Install]
 WantedBy=multi-user.target
-`, strings.ReplaceAll(wd, "%", "%%"), systemdArg(program), systemdArg(stateDir), systemdEscape(stateDir)), []string{
+`, strings.ReplaceAll(wd, "%", "%%"), systemdArg(program), systemdArg(stateDir), systemdEscape(stateDir))
+		return unit, []string{
 			tokens("/etc/seigo/seigo.env", "sudo "),
 			"Save the unit above, add User= with an account that owns the state directory, and run: sudo systemctl enable --now seigo",
 		}
@@ -251,7 +252,7 @@ WantedBy=multi-user.target
 			_ = xml.EscapeText(&b, []byte(s))
 			return b.String()
 		}
-		return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
+		plist := fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
 <!-- ~/Library/LaunchAgents/dev.seigo.serve.plist -->
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -277,7 +278,8 @@ WantedBy=multi-user.target
   <integer>30</integer>
 </dict>
 </plist>
-`, x(launchdScript), x(program), x(stateDir), x(wd)), []string{
+`, x(launchdScript), x(program), x(stateDir), x(wd))
+		return plist, []string{
 			tokens("~/.config/seigo/server.env", ""),
 			"Save the plist above and run: launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.seigo.serve.plist",
 		}
