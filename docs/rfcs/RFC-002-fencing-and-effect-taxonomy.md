@@ -123,7 +123,7 @@ action's `effect` in `seigo.yaml` (`Coordinator.SetEffectResolver`).
 | `read_only` | none | **Free** on proxies, and only for allowlisted routes / explicitly named tools: no durable run is created, but the airlock (quarantine, epoch) is still enforced. On CLI actions it is **probe-gated** like an unset class | Never forced | Not required | Proxies: forbidden on a plain `read_only` target. CLI actions: **required** (Seigo cannot observe that a command is side-effect free) | Forbidden |
 | `idempotent` | retriable | **Same key, once, inside the dedupe window**: the target dedupes on `Idempotency-Key` / `SEIGO_IDEMPOTENCY_KEY`, so a controlled re-dispatch is safe without a probe while `now - created_at < dedupe_retention / 2`. Past that window the run falls back to the probe path | Policy-driven | Optional | Optional | Not needed |
 | `compensatable` | compensatable | **Only after a probe**: `CONFIRMED_ABSENT` allows one controlled retry; otherwise blocked | Policy-driven | Optional | **Required** (`reconcile` driver or `verify_cmd`) | **Required** for actions (`compensate_action`) |
-| `pivot` | pivot | **Never automatic**: even `CONFIRMED_ABSENT` escalates to a human | **Always** | **Always** (defaults to the action/target name when no resource key is supplied) | **Required** | Not possible |
+| `pivot` | pivot | **Never automatic**: even `CONFIRMED_ABSENT` escalates to a human | **Always** | **Always** (one per operation: action, path without query, or tool. A resource key of the caller is a second lock below it, never a replacement) | **Required** | Not possible |
 | *(unset)* | legacy | v0.5 behaviour: probe-gated retry | Policy-driven | Policy-driven | Optional | Optional |
 
 ### 3.1 Enforcement points

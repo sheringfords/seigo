@@ -31,6 +31,9 @@ type FenceToken struct {
 	Version     uint64    `json:"version"`
 	FenceEpoch  uint64    `json:"fence_epoch"`
 	ExpiresAt   time.Time `json:"expires_at"`
+	// Narrower is a lock taken together with this one, on a key that the caller
+	// chose. The two are committed, aborted and renewed together.
+	Narrower *FenceToken `json:"-"`
 }
 
 type resourceSlot struct {

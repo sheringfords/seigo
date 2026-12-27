@@ -57,7 +57,10 @@ the two counts. The worst that a bad extension can do is to stop work.
 | Agent hints, such as MCP tool annotations and speculation | Not a reason to allow. `--trust-tool-annotations` of `seigo proxy` is the operator's exception, off by default |
 
 **Caller-chosen names may only narrow, never grant.** A name that arrives with a
-request is a claim. `X-Seigo-Resource-Key` picks a lock, a tenant or workload header must
+request is a claim. `X-Seigo-Resource-Key` adds a lock. A `pivot` is always locked per
+operation (`effect:<path or tool>`, without the query string), and the key is a second lock
+below that one, so two callers with two keys cannot send the same pivot at once. Keys that
+start with `effect:` are refused. A tenant or workload header must
 equal what authentication says, and `X-Seigo-IFC-Scope` adds the labels of that scope.
 What a lease allows is judged by the resource and the amount that Seigo reads from the
 call itself. A child scope's ceiling can only add to the labels that its parent has to
