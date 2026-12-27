@@ -44,19 +44,15 @@ type Verdict struct {
 	Matched []Rule
 }
 
-// Judge evaluates the active rules of tenant for a call. With app, only the
-// rules of that app count: a promotion was verified against those. Rules of
-// another tenant are never read.
-func (e *Engine) Judge(ctx context.Context, tenant, app string, c Call) (Verdict, error) {
+// Judge evaluates the active rules of tenant for a call, whichever app they were
+// made for and whoever sends it. Rules of another tenant are never read.
+func (e *Engine) Judge(ctx context.Context, tenant string, c Call) (Verdict, error) {
 	var v Verdict
 	rows, err := e.Store.ListActiveShadowRules(ctx, tenant)
 	if err != nil {
 		return v, fmt.Errorf("%w: %v", ErrUnavailable, err)
 	}
 	for _, row := range rows {
-		if app != "" && row.App != app {
-			continue
-		}
 		r, err := e.read(row)
 		if err != nil {
 			return v, err
@@ -129,12 +125,16 @@ const (
 	SurfaceShadow = "shadow"
 )
 
-// KeepCatches is how many catches of a rule stay to be looked at. The counters
-// count all of them.
+// KeepCatches is how many catches of a rule stay. The counters also count those
+// that are gone. A subject counts once, and can be marked as a false reject
+// once, only while its catch is among them: a retry that comes after so many
+// others counts again. That bounds the table, and never changes what a rule
+// refuses.
 const KeepCatches = 1000
 
 // Catches describes what matched, for the counters. One subject (a run, a
-// session or a read) counts once for each rule, however often it is judged.
+// session or a read) counts once for each rule, however often it is judged,
+// while its catch is kept. See KeepCatches.
 func Catches(matched []Rule, subject, surface, principal, at string) []store.RuleCatch {
 	var out []store.RuleCatch
 	for _, r := range matched {

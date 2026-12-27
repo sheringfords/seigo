@@ -22,6 +22,7 @@ import (
 	"github.com/sheringfords/seigo/internal/airlock"
 	"github.com/sheringfords/seigo/internal/alert"
 	"github.com/sheringfords/seigo/internal/authority"
+	"github.com/sheringfords/seigo/internal/backlog"
 	"github.com/sheringfords/seigo/internal/broker"
 	"github.com/sheringfords/seigo/internal/concurrency"
 	"github.com/sheringfords/seigo/internal/config"
@@ -158,9 +159,9 @@ type Server struct {
 	mux               *http.ServeMux
 
 	shadow         *shadow.Manager
-	shadowCaptures *captureQueue
+	shadowCaptures *backlog.Queue
 	rules          *rules.Engine
-	ruleCatches    *captureQueue // counts for rules, apart from captures so that neither can starve the other
+	ruleCatches    *backlog.Queue // counts for rules, apart from captures so that neither can starve the other
 	warnings       io.Writer
 	skippedRows    sync.Map // rows that recovery could not read and has logged
 
@@ -300,8 +301,8 @@ func New(opts Options) *Server {
 		s.warnings = os.Stderr
 	}
 	s.warnings = &lockedWriter{w: s.warnings}
-	s.shadowCaptures = &captureQueue{warnings: s.warnings, what: "shadow traffic"}
-	s.ruleCatches = &captureQueue{warnings: s.warnings, what: "rule catch"}
+	s.shadowCaptures = &backlog.Queue{Warnings: s.warnings, What: "shadow traffic"}
+	s.ruleCatches = &backlog.Queue{Warnings: s.warnings, What: "rule catch"}
 	s.rules = newRuleEngine(opts.Store)
 	s.allowShell = opts.AllowShellActions
 	if s.allowShell {

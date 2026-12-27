@@ -143,7 +143,7 @@ func (m *Manager) runVerification(ctx context.Context, app config.ShadowApp, s *
 	}
 	// Read once, before the long steps: a rule added meanwhile makes the
 	// digest stale, and promotion then refuses.
-	rules, rulesDigest, err := m.rulesInForce(ctx, s.Tenant, s.App)
+	rules, rulesDigest, err := m.rulesInForce(ctx, app, s.Tenant, s.App)
 	if err != nil {
 		return nil, nil, nil, err
 	}

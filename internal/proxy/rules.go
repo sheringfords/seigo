@@ -3,6 +3,7 @@ package proxy
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"time"
 
@@ -13,11 +14,11 @@ import (
 	"github.com/sheringfords/seigo/internal/tenancy"
 )
 
-// newRuleEngine returns nil if this transport's tenant has no shadow app, and
-// so no rules.
+// newRuleEngine returns nil for a store that cannot hold rules. Rules hold until
+// a steward retires them, whatever the configuration of this process says.
 func newRuleEngine(opts Options) *rules.Engine {
 	rs, ok := opts.Store.(store.ShadowStore)
-	if !ok || opts.Config == nil || !opts.Config.Shadow.HasTenant(tenancy.Default) {
+	if !ok {
 		return nil
 	}
 	return &rules.Engine{Store: rs}
@@ -37,19 +38,39 @@ func (p *Proxy) ruleGate(ctx context.Context, subject, principal, tool string, a
 	if err != nil {
 		return unavailable
 	}
-	v, err := p.rules.Judge(ctx, tenancy.Default, "", rules.Call{Target: p.scope, Method: http.MethodPost, Path: "/", ContentType: "application/json", Body: string(body)})
+	v, err := p.rules.Judge(ctx, tenancy.Default, rules.Call{Target: p.scope, Method: http.MethodPost, Path: "/", ContentType: "application/json", Body: string(body)})
 	if err != nil {
 		return unavailable
 	}
 	for _, c := range rules.Catches(v.Matched, subject, rules.SurfaceStdio, principal, p.now().Format("2006-01-02T15:04:05.000000Z")) {
-		// This process may end right after the call, so nothing is queued. A
-		// counter that fails changes nothing.
-		countCtx, cancel := context.WithTimeout(ctx, time.Second)
-		_ = p.rules.Store.RecordRuleCatch(countCtx, c, rules.KeepCatches)
-		cancel()
+		p.catches.Add(0, func(ctx context.Context) error { return p.rules.Store.RecordRuleCatch(ctx, c, rules.KeepCatches) })
 	}
 	if v.Denied == nil {
 		return nil
 	}
 	return &admission.Refusal{Code: feedback.CodeRuleDenied, Detail: "a steward's rule forbids this call"}
+}
+
+// catchDrain bounds how long the end of a session waits for the counters.
+const catchDrain = 2 * time.Second
+
+// flushCatches counts what is still queued before the store can be closed, and
+// says how much was lost.
+func (p *Proxy) flushCatches() {
+	ctx, cancel := context.WithTimeout(context.Background(), catchDrain)
+	defer cancel()
+	p.catches.Flush(ctx)
+	n := p.catches.Lost()
+	if n == 0 || p.warnings == nil {
+		return
+	}
+	said := make(chan struct{})
+	go func() {
+		defer close(said)
+		fmt.Fprintf(p.warnings, "seigo: %d matches of rules were not counted\n", n)
+	}()
+	select {
+	case <-said:
+	case <-time.After(catchDrain / 10): // a terminal that does not read
+	}
 }

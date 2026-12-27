@@ -112,9 +112,14 @@ func (m *Manager) caught(s *Session, matched []Rule) {
 func SessionSubject(id string) string { return "session:" + id }
 
 // Origin says for which session a promotion sends a call.
-type Origin struct{ App, Session string }
+type Origin struct{ Session string }
 
 type originKey struct{}
+
+// WithOrigin marks the calls that a promotion sends.
+func WithOrigin(ctx context.Context, o Origin) context.Context {
+	return context.WithValue(ctx, originKey{}, o)
+}
 
 // OriginOf returns the origin of a call that Options.Dispatch was given.
 func OriginOf(ctx context.Context) (Origin, bool) {

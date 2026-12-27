@@ -19,6 +19,7 @@ import (
 
 	"github.com/sheringfords/seigo/internal/admission"
 	"github.com/sheringfords/seigo/internal/alert"
+	"github.com/sheringfords/seigo/internal/backlog"
 	"github.com/sheringfords/seigo/internal/concurrency"
 	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/engine"
@@ -71,6 +72,8 @@ type Options struct {
 	// principal of the HTTP routes. Empty means the same as an HTTP server
 	// without authentication, so both derive the same key for a call.
 	Principal string
+	// Warnings receives what went wrong beside the calls. It may be nil.
+	Warnings io.Writer
 }
 
 // Proxy is a transparent stdio JSON-RPC 2.0 MCP proxy that intercepts mutating
@@ -96,8 +99,10 @@ type Proxy struct {
 	methods     protocol.MCPMethodAllowlist
 	principal   string
 	epochs      *admission.Epochs
-	rules       *rules.Engine // nil: no rules apply here
-	downstream  []string      // command of the downstream server; set before Serve
+	rules       *rules.Engine // nil: the store holds no rules
+	catches     *backlog.Queue
+	warnings    io.Writer
+	downstream  []string // command of the downstream server; set before Serve
 
 	metaMu       sync.RWMutex
 	toolReadOnly map[string]bool // populated from downstream tools/list annotations.readOnlyHint
@@ -185,6 +190,8 @@ func New(opts Options) (*Proxy, error) {
 		principal:    principal,
 		epochs:       &admission.Epochs{Store: opts.Store, Identity: opts.Identity, Ledger: &epoch.Coordinator{KV: opts.Store, Now: now}},
 		rules:        newRuleEngine(opts),
+		catches:      &backlog.Queue{Warnings: opts.Warnings, What: "rule catch"},
+		warnings:     opts.Warnings,
 		toolReadOnly: make(map[string]bool),
 		activeRuns:   make(map[string]struct{}),
 	}
@@ -369,6 +376,7 @@ type downEvent struct {
 // Serve proxies newline-delimited JSON-RPC 2.0 MCP traffic between an upstream
 // agent (clientIn/clientOut) and a downstream MCP server (downOut/downIn).
 func (p *Proxy) Serve(ctx context.Context, clientIn io.Reader, clientOut io.Writer, downOut io.Reader, downIn io.Writer) error {
+	defer p.flushCatches()
 	var clientWriteMu sync.Mutex
 	writeClient := func(raw []byte) error {
 		clientWriteMu.Lock()

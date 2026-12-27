@@ -151,41 +151,42 @@ func TestEngine(t *testing.T) {
 	ctx := context.Background()
 	transfer := Rule{Kind: KindMCPTool, MCP: &MCPRule{Target: "bank", Tool: "transfer"}}
 	call := Call{Target: "bank", Method: "POST", Path: "/", Body: toolCall("transfer", `{}`)}
-	judge := func(tenant, app string, rows ...store.ShadowRecord) Verdict {
+	judge := func(tenant string, rows ...store.ShadowRecord) Verdict {
 		t.Helper()
-		v, err := (&Engine{Store: &fakeStore{rows: rows}}).Judge(ctx, tenant, app, call)
+		v, err := (&Engine{Store: &fakeStore{rows: rows}}).Judge(ctx, tenant, call)
 		if err != nil {
 			t.Fatal(err)
 		}
 		return v
 	}
-	if v := judge("a", "", row(t, "a", "x", "1", ModeEnforce, transfer)); v.Denied == nil || v.Denied.ID != "1" || len(v.Matched) != 1 {
+	if v := judge("a", row(t, "a", "x", "1", ModeEnforce, transfer)); v.Denied == nil || v.Denied.ID != "1" || len(v.Matched) != 1 {
 		t.Errorf("enforce: %+v", v)
 	}
-	if v := judge("a", "", row(t, "a", "x", "1", ModeObserve, transfer)); v.Denied != nil || len(v.Matched) != 1 {
+	if v := judge("a", row(t, "a", "x", "1", ModeObserve, transfer)); v.Denied != nil || len(v.Matched) != 1 {
 		t.Errorf("observe: %+v", v)
 	}
 	// An observed rule never hides an enforced one, in either order.
 	for _, modes := range [][2]string{{ModeObserve, ModeEnforce}, {ModeEnforce, ModeObserve}} {
-		if v := judge("a", "", row(t, "a", "x", "1", modes[0], transfer), row(t, "a", "x", "2", modes[1], transfer)); v.Denied == nil || len(v.Matched) != 2 {
+		if v := judge("a", row(t, "a", "x", "1", modes[0], transfer), row(t, "a", "x", "2", modes[1], transfer)); v.Denied == nil || len(v.Matched) != 2 {
 			t.Errorf("%v: %+v", modes, v)
 		}
 	}
 	// Only the exact word observe takes the refusal away.
 	for _, mode := range []string{"", "Observe", "off"} {
-		if v := judge("a", "", row(t, "a", "x", "1", mode, transfer)); v.Denied == nil {
+		if v := judge("a", row(t, "a", "x", "1", mode, transfer)); v.Denied == nil {
 			t.Errorf("mode %q does not refuse", mode)
 		}
 	}
 	// Even a store that mixed tenants up would not make a rule match.
-	if v := judge("b", "", row(t, "a", "x", "1", ModeEnforce, transfer)); v.Denied != nil || len(v.Matched) != 0 {
+	if v := judge("b", row(t, "a", "x", "1", ModeEnforce, transfer)); v.Denied != nil || len(v.Matched) != 0 {
 		t.Errorf("another tenant's rule: %+v", v)
 	}
-	if v := judge("a", "y", row(t, "a", "x", "1", ModeEnforce, transfer)); v.Denied != nil {
-		t.Errorf("another app's rule: %+v", v)
+	// Every app of the tenant counts.
+	if v := judge("a", row(t, "a", "x", "1", ModeObserve, transfer), row(t, "a", "y", "2", ModeEnforce, transfer)); v.Denied == nil || v.Denied.App != "y" || len(v.Matched) != 2 {
+		t.Errorf("rules of two apps: %+v", v)
 	}
 	// SQL and replay rules are not about calls.
-	if v := judge("a", "", row(t, "a", "x", "1", ModeEnforce, Rule{Kind: KindSQL})); v.Denied != nil {
+	if v := judge("a", row(t, "a", "x", "1", ModeEnforce, Rule{Kind: KindSQL})); v.Denied != nil {
 		t.Errorf("an SQL rule matched a call: %+v", v)
 	}
 
@@ -195,7 +196,7 @@ func TestEngine(t *testing.T) {
 	broken.JSON = "{"
 	for name, st := range map[string]*fakeStore{"store fails": {err: errors.New("down")}, "unknown kind": {rows: []store.ShadowRecord{bad}},
 		"no content": {rows: []store.ShadowRecord{empty}}, "unreadable": {rows: []store.ShadowRecord{broken}}} {
-		if _, err := (&Engine{Store: st}).Judge(ctx, "a", "", call); !errors.Is(err, ErrUnavailable) {
+		if _, err := (&Engine{Store: st}).Judge(ctx, "a", call); !errors.Is(err, ErrUnavailable) {
 			t.Errorf("%s: %v", name, err)
 		}
 	}
@@ -205,7 +206,7 @@ func TestEngine(t *testing.T) {
 	e := &Engine{Store: st}
 	for i, mode := range []string{ModeObserve, ModeEnforce, ModeObserve} {
 		st.rows[0].Mode = mode
-		if v, err := e.Judge(ctx, "a", "", call); err != nil || (v.Denied != nil) != (mode == ModeEnforce) {
+		if v, err := e.Judge(ctx, "a", call); err != nil || (v.Denied != nil) != (mode == ModeEnforce) {
 			t.Errorf("step %d: %+v %v", i, v, err)
 		}
 	}
@@ -219,7 +220,7 @@ func BenchmarkJudge(b *testing.B) {
 	}
 	e, call := &Engine{Store: st}, Call{Target: "bank", Body: toolCall("transfer", `{"amount":5}`)}
 	for b.Loop() {
-		if v, err := e.Judge(context.Background(), "a", "", call); err != nil || v.Denied != nil {
+		if v, err := e.Judge(context.Background(), "a", call); err != nil || v.Denied != nil {
 			b.Fatal(v, err)
 		}
 	}

@@ -684,6 +684,7 @@ func cmdProxy(args []string) int {
 		Guard:                guard.Request{AgentID: resolvedAgentID, SessionID: session, Epoch: *epochFlag, BranchID: branch, ResourceKey: strings.TrimSpace(*resourceFlag)},
 		Principal:            *principalFlag,
 		Notifier:             notifier,
+		Warnings:             os.Stderr,
 		Store:                st,
 		Identity:             id,
 	})

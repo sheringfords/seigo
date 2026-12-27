@@ -26,12 +26,9 @@ const (
 	problemTypeRulesUnavailable = "https://seigo.dev/problems/rules-unavailable"
 )
 
-// Inputs of a run that a promotion sent. Only dispatchShadowIntent leads here;
-// a caller cannot set them.
-const (
-	inputShadowApp     = "_seigo_shadow_app"
-	inputShadowSession = "_seigo_shadow_session"
-)
+// Input of a run that a promotion sent. Only dispatchShadowIntent leads here;
+// a caller cannot set it.
+const inputShadowSession = "_seigo_shadow_session"
 
 // bindShadowOrigin notes for which session a promotion sends the call.
 func bindShadowOrigin(ctx context.Context, inputs map[string]string) {
@@ -39,23 +36,18 @@ func bindShadowOrigin(ctx context.Context, inputs map[string]string) {
 		return
 	}
 	if o, ok := shadow.OriginOf(ctx); ok {
-		inputs[inputShadowApp], inputs[inputShadowSession] = o.App, o.Session
+		inputs[inputShadowSession] = o.Session
 	}
 }
 
-// ruleTenant reports whether the tenant can have rules in force: those of its
-// apps. Nobody else pays for the question.
-func (s *Server) ruleTenant(tenant string) bool {
-	return s.rules != nil && s.cfg.Shadow.HasTenant(tenant)
-}
-
-// judge asks the rules of tenant about a call and counts what matched. app, if
-// it is set, is the only app whose rules count.
-func (s *Server) judge(ctx context.Context, tenant, app, subject, surface, principal string, c rules.Call) *gateError {
-	if !s.ruleTenant(tenant) {
+// judge asks the rules of tenant about a call and counts what matched. The store
+// says which rules there are, not the configuration: a rule holds until a
+// steward retires it, also when its app is no longer configured.
+func (s *Server) judge(ctx context.Context, tenant, subject, surface, principal string, c rules.Call) *gateError {
+	if s.rules == nil {
 		return nil
 	}
-	v, err := s.rules.Judge(ctx, tenant, app, c)
+	v, err := s.rules.Judge(ctx, tenant, c)
 	if err != nil {
 		fmt.Fprintf(s.warnings, "seigo: a call is refused because the rules cannot be read: %v\n", err)
 		return &gateError{status: http.StatusServiceUnavailable, problemType: problemTypeRulesUnavailable, title: "Rules Unavailable",
@@ -77,7 +69,8 @@ func (s *Server) judge(ctx context.Context, tenant, app, subject, surface, princ
 // ruleTime sorts as text.
 const ruleTime = "2006-01-02T15:04:05.000000Z"
 
-// ruleGate judges a stored proxy run by the rules in force now.
+// ruleGate judges a stored proxy run by the rules in force now. A run that a
+// promotion sent obeys the same rules as any other call of the tenant.
 func (s *Server) ruleGate(ctx context.Context, run store.RunRecord) *gateError {
 	in := run.Inputs
 	surface, subject := rules.SurfaceProxy, run.ID
@@ -87,7 +80,7 @@ func (s *Server) ruleGate(ctx context.Context, run store.RunRecord) *gateError {
 	if id := in[inputShadowSession]; id != "" {
 		surface, subject = rules.SurfaceShadow, shadow.SessionSubject(id)
 	}
-	return s.judge(ctx, runTenant(run), in[inputShadowApp], subject, surface, run.PrincipalID, runCall(run))
+	return s.judge(ctx, runTenant(run), subject, surface, run.PrincipalID, runCall(run))
 }
 
 // runCall is the stored request as rules see it. An MCP call goes to the
@@ -136,11 +129,7 @@ func (s *Server) admitByRules(w http.ResponseWriter, r *http.Request, run store.
 // refusedByRules asks the rules about a call that is forwarded without a run.
 // It writes the answer and returns true if the call must not go on.
 func (s *Server) refusedByRules(w http.ResponseWriter, r *http.Request, p authPrincipal, surface string, c rules.Call) bool {
-	tenant := s.boundTenant(p)
-	if !s.ruleTenant(tenant) {
-		return false
-	}
-	g := s.judge(r.Context(), tenant, "", "read:"+s.newRunID(), surface, p.Principal, c)
+	g := s.judge(r.Context(), s.boundTenant(p), "read:"+s.newRunID(), surface, p.Principal, c)
 	if g == nil {
 		return false
 	}
@@ -166,7 +155,7 @@ func (s *Server) writeRuleRefusal(w http.ResponseWriter, g *gateError, runID str
 // and no counter that fails changes the answer to a call.
 func (s *Server) countCatches(catches []store.RuleCatch) {
 	for _, c := range catches {
-		s.ruleCatches.add(0, func(ctx context.Context) error { return s.rules.Store.RecordRuleCatch(ctx, c, rules.KeepCatches) })
+		s.ruleCatches.Add(0, func(ctx context.Context) error { return s.rules.Store.RecordRuleCatch(ctx, c, rules.KeepCatches) })
 	}
 }
 
@@ -193,7 +182,9 @@ func (s *Server) handleRuleEfficacy(w http.ResponseWriter, r *http.Request) {
 		*shadow.Efficacy
 		// Lost counts catches that this server could not count since it started.
 		Lost int `json:"catches_not_counted"`
-	}{sum, s.ruleCatches.lost()})
+		// Kept bounds the catches of a rule within which one thing counts once.
+		Kept int `json:"catches_kept_per_rule"`
+	}{sum, s.ruleCatches.Lost(), rules.KeepCatches})
 }
 
 func (s *Server) handleRuleCatches(w http.ResponseWriter, r *http.Request) {
@@ -202,7 +193,7 @@ func (s *Server) handleRuleCatches(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	out, err := s.shadow.RuleCatches(r.Context(), s.shadowCaller(p), r.PathValue("id"))
-	s.writeShadowValue(w, http.StatusOK, map[string]any{"catches": out}, err)
+	s.writeShadowValue(w, http.StatusOK, map[string]any{"catches": out, "catches_kept_per_rule": rules.KeepCatches}, err)
 }
 
 func (s *Server) handleRuleMode(w http.ResponseWriter, r *http.Request) {

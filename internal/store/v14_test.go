@@ -130,6 +130,12 @@ func runRuleStoreSuite(t *testing.T, st ShadowStore) {
 		t.Fatalf("%d catches are kept, %v", len(all), err)
 	}
 	expect(stats("v14-a"), "r1:2/20=22 f1 ")
+	// A catch that is gone cannot be marked, and counts again if it comes back.
+	if _, err := st.MarkRuleFalseReject(ctx, "v14-a", "r1", "run1", "steward", "t9"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("a catch that is gone: %v", err)
+	}
+	catch("v14-a", "r1", "run1", "observe", 5)
+	expect(stats("v14-a"), "r1:2/21=23 f1 ")
 	if st.RecordRuleCatch(ctx, RuleCatch{App: "app", RuleID: "r1", ID: "x"}, 5) == nil {
 		t.Fatal("a catch without a tenant was stored")
 	}
