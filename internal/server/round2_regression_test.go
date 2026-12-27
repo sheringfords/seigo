@@ -392,7 +392,7 @@ func TestRound2_C5_C1_M5_CLI_Proxy_Quarantine_LeaseLost_TxCLI(t *testing.T) {
 	cfg := &config.Config{
 		Version: 1,
 		Actions: map[string]config.Action{
-			"charge": {Command: "echo charged", VerifyCmd: "true", Timeout: "5s"},
+			"charge":    {Command: "echo charged", VerifyCmd: "true", Timeout: "5s"},
 			"slow_undo": {Command: "sleep 0.25", VerifyCmd: "true", Timeout: "40ms"},
 		},
 	}

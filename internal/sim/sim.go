@@ -118,16 +118,16 @@ type Report struct {
 	ByFault     map[string]int
 
 	// Hard zero-violation invariants (all 10 must be 0).
-	DuplicateWrites               int
-	SilentFalseSuccess            int
-	UnreconciledBlindReplay       int
-	TamperEscapes                 int
-	OrphanedSagaStates            int
-	ResourceConflictsLeaked       int
-	TaintedSubgraphEscapes        int
-	HealthyBranchCollateralKills  int
-	LeasePrivilegeEscalations     int
-	StaleEpochReplays             int
+	DuplicateWrites              int
+	SilentFalseSuccess           int
+	UnreconciledBlindReplay      int
+	TamperEscapes                int
+	OrphanedSagaStates           int
+	ResourceConflictsLeaked      int
+	TaintedSubgraphEscapes       int
+	HealthyBranchCollateralKills int
+	LeasePrivilegeEscalations    int
+	StaleEpochReplays            int
 
 	// Honest reconciliation and verification telemetry.
 	AutoReconciledCommitted   int

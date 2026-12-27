@@ -56,10 +56,10 @@ type ClassifierVerdict struct {
 
 // CircuitStatus reports live circuit breaker state for Control Plane / UI display.
 type CircuitStatus struct {
-	Open            bool   `json:"open"`
-	OpenUncertain   int    `json:"open_uncertain"`
-	MaxUncertain    int    `json:"max_open_uncertain"`
-	Reason          string `json:"reason,omitempty"`
+	Open          bool   `json:"open"`
+	OpenUncertain int    `json:"open_uncertain"`
+	MaxUncertain  int    `json:"max_open_uncertain"`
+	Reason        string `json:"reason,omitempty"`
 }
 
 // Evaluate checks circuit breakers, sliding-window rate limits, and parameter-aware
@@ -70,6 +70,7 @@ type CircuitStatus struct {
 //  4. require_approval_if rules
 //  5. auto_approve_if rules
 //  6. defaultRequireApproval fallback
+//
 // EvaluateDeny re-evaluates only the side-effect-free content rules (deny_if)
 // of pol against params. It is used at every dispatch that is not the first
 // one — approval-time dispatch and probe-authorised retries — so the bytes
@@ -294,7 +295,9 @@ func EvaluateAt(
 }
 
 // ParseRule parses a simple deterministic threshold expression:
-//   `<field> <op> <value>`
+//
+//	`<field> <op> <value>`
+//
 // where <op> is one of: >, >=, <, <=, ==, !=, in
 type Rule struct {
 	Field string

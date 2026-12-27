@@ -13,12 +13,12 @@ import (
 )
 
 const (
-	problemTypeInFlight             = "https://seigo.dev/problems/idempotency-in-flight"
-	problemTypeIdempotencyMismatch  = "https://seigo.dev/problems/idempotency-mismatch"
-	problemTypeStaleIncarnation     = "https://seigo.dev/problems/stale-incarnation"
-	problemTypePrincipalRevoked     = "https://seigo.dev/problems/principal-revoked"
-	problemTypeAttestationInvalid   = "https://seigo.dev/problems/attestation-invalid"
-	problemTypeDPoPRequired         = "https://seigo.dev/problems/dpop-required"
+	problemTypeInFlight            = "https://seigo.dev/problems/idempotency-in-flight"
+	problemTypeIdempotencyMismatch = "https://seigo.dev/problems/idempotency-mismatch"
+	problemTypeStaleIncarnation    = "https://seigo.dev/problems/stale-incarnation"
+	problemTypePrincipalRevoked    = "https://seigo.dev/problems/principal-revoked"
+	problemTypeAttestationInvalid  = "https://seigo.dev/problems/attestation-invalid"
+	problemTypeDPoPRequired        = "https://seigo.dev/problems/dpop-required"
 )
 
 // problemTypeBusinessIntentReplanned (T12): business intent already admitted
