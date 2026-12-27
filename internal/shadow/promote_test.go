@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/sheringfords/seigo/internal/store"
@@ -12,14 +13,20 @@ import (
 
 // An index build has no time limit. It keeps the claim on its session, and
 // ends when another server has that claim.
+// The bubble's clock moves only while everything in it waits, so a slow disk or a
+// busy host cannot use up a limit.
 func TestIndexBuildKeepsItsClaim(t *testing.T) {
+	synctest.Test(t, testIndexBuildKeepsItsClaim)
+}
+
+func testIndexBuildKeepsItsClaim(t *testing.T) {
 	st, err := store.Open(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
-	m := &Manager{Options: Options{Store: st, Now: time.Now}, TestBeat: 20 * time.Millisecond}
-	const limit = 300 * time.Millisecond
+	m := &Manager{Options: Options{Store: st, Now: time.Now}, TestBeat: time.Minute}
+	const limit = 15 * time.Minute
 	start := func(id string) (*promotion, context.Context) {
 		t.Helper()
 		err := st.UpdateKV(t.Context(), kvNamespace, id, func([]byte, bool) ([]byte, error) {
@@ -75,7 +82,7 @@ func TestIndexBuildKeepsItsClaim(t *testing.T) {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-time.After(10 * time.Second):
+		case <-time.After(limit):
 			t.Error("the build went on without the claim")
 			return nil
 		}

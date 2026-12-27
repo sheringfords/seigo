@@ -28,7 +28,8 @@ type site struct {
 	world  *standIn
 	url    string
 	server *exec.Cmd
-	lose   atomic.Bool // the target's next answer is lost
+	ended  chan struct{} // closed when server has ended
+	lose   atomic.Bool   // the target's next answer is lost
 }
 
 func newSite(t *testing.T) *site {
@@ -48,29 +49,54 @@ func newSite(t *testing.T) *site {
 	return s
 }
 
+// start waits until the server answers, or until the program ends. A busy host
+// may take long; only a program that ended has failed. Somebody else can take the
+// port between freeAddr and here, which is no failure either.
 func (s *site) start() {
 	s.t.Helper()
-	addr := freeAddr(s.t)
-	s.server, s.url = exec.Command(s.bin, "serve", "--listen", addr, "--state", ".seigo"), "http://"+addr
-	var said bytes.Buffer
-	s.server.Dir, s.server.Env, s.server.Stderr = s.dir, cleanEnv("SEIGO_AGENT_TOKEN=a-token", "SEIGO_OPERATOR_TOKEN=o-token"), &said
-	if err := s.server.Start(); err != nil {
-		s.t.Fatal(err)
-	}
-	for end := time.Now().Add(20 * time.Second); time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
-		if resp, err := http.Get(s.url + "/v1/health"); err == nil {
-			_ = resp.Body.Close()
+	for {
+		addr := freeAddr(s.t)
+		cmd, said := exec.Command(s.bin, "serve", "--listen", addr, "--state", ".seigo"), &bytes.Buffer{}
+		cmd.Dir, cmd.Env, cmd.Stderr = s.dir, cleanEnv("SEIGO_AGENT_TOKEN=a-token", "SEIGO_OPERATOR_TOKEN=o-token"), said
+		if err := cmd.Start(); err != nil {
+			s.t.Fatal(err)
+		}
+		ended := make(chan struct{})
+		go func() {
+			_ = cmd.Wait()
+			close(ended)
+		}()
+		s.server, s.ended, s.url = cmd, ended, "http://"+addr
+		if s.answers() {
 			return
 		}
+		if !strings.Contains(said.String(), "address already in use") {
+			s.t.Fatalf("the server did not start: %s", said.String())
+		}
 	}
-	s.stop()
-	s.t.Fatalf("the server did not start: %s", said.String())
+}
+
+// answers waits for the server's first answer. It returns false if the program
+// ended before.
+func (s *site) answers() bool {
+	client := http.Client{Timeout: 10 * time.Second}
+	for {
+		select {
+		case <-s.ended:
+			return false
+		case <-time.After(20 * time.Millisecond):
+		}
+		if resp, err := client.Get(s.url + "/v1/health"); err == nil {
+			_ = resp.Body.Close()
+			return true
+		}
+	}
 }
 
 func (s *site) stop() {
 	if s.server != nil {
 		_ = s.server.Process.Signal(syscall.SIGTERM)
-		_ = s.server.Wait()
+		<-s.ended
 		s.server = nil
 	}
 }
@@ -154,7 +180,7 @@ func TestBackupAndRestore(t *testing.T) {
 
 	// The server runs. This is what the sqlite3 program does.
 	s.sh("umask 077; mkdir backup; cp .seigo/signing.key .seigo/signing.pub seigo.yaml backup/")
-	db, err := sql.Open("sqlite", filepath.Join(s.dir, ".seigo", "seigo.db"))
+	db, err := sql.Open("sqlite", filepath.Join(s.dir, ".seigo", "seigo.db")+"?_pragma=busy_timeout(60000)")
 	if err != nil {
 		t.Fatal(err)
 	}
