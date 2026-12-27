@@ -19,8 +19,8 @@ type Output struct {
 	cut bool // more than white space followed after max bytes
 }
 
-// New returns an Output that keeps max bytes.
-func New(max int) *Output { return &Output{max: max} }
+// New returns an Output that keeps limit bytes, and none if limit is negative.
+func New(limit int) *Output { return &Output{max: max(limit, 0)} }
 
 func (o *Output) Write(p []byte) (int, error) {
 	n := len(p)

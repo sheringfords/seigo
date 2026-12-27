@@ -32,6 +32,8 @@
   and counted as `audit_gaps` in `/v1/health?deep=1`.
 - A crash could leave a key, checkpoint or state file half written.
 - All the output of a shell action or a command probe was kept in memory.
+- A probe on demand answered 409 with the text of an internal error. That is a 500 now, without the text.
+- A lease that was refused for a missing ancestor left a row in the store.
 
 ### Added
 

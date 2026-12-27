@@ -103,6 +103,54 @@ func TestMissingAncestorIsRefused(t *testing.T) {
 	})
 }
 
+// A lease that another holder of the key signed has no row yet. Refusing it for a
+// missing ancestor leaves none behind.
+func TestRefusedExternalLeaseLeavesNoRow(t *testing.T) {
+	id, _, err := proof.LoadOrCreateIdentity(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	durable, memory := NewManagerWithBackend(id, st), NewManager(id)
+	for name, c := range map[string]struct {
+		m      *Manager
+		stored func(string) bool
+	}{
+		"in the store": {durable, func(id string) bool {
+			_, ok, err := st.GetLease(context.Background(), id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return ok
+		}},
+		"in memory": {memory, func(id string) bool { return memory.reg.Records[id] != nil }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ext := Lease{ID: "lease_ext", AllowedActions: []string{"deploy"}, MaxCalls: 1, ExpiresAt: time.Now().UTC().Add(time.Hour).Format(time.RFC3339Nano)}
+			orphan := ext
+			orphan.ID, orphan.ParentLeaseID, orphan.Ancestors = "lease_orphan", "lease_gone", []string{"lease_gone"}
+			for _, l := range []*Lease{&ext, &orphan} {
+				if err := c.m.sign(l); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := c.m.AuthorizeAndConsume(&orphan, "deploy", "", 0); !errors.Is(err, ErrAncestorMissing) {
+				t.Fatalf("%v, want ErrAncestorMissing", err)
+			}
+			if c.stored(orphan.ID) {
+				t.Fatal("the refused lease has a row")
+			}
+			if err := c.m.AuthorizeAndConsume(&ext, "deploy", "", 0); err != nil || !c.stored(ext.ID) {
+				t.Fatalf("an external root lease: %v", err)
+			}
+		})
+	}
+}
+
 // Signed by Seigo 1.5 with the key below.
 const (
 	leaseV0      = `{"id":"lease_v0","allowed_actions":["deploy"],"max_calls":3,"resource_prefix":"r/","max_amount":50,"expires_at":"2026-12-20T18:00:00Z","key_id":"ed25519:legacy","signature":"ztCopcCDCpKvVe7rSIYc3AYdqG3A2+HpaTqU0JSSBJLDC/vGrNQl+035rQB8DzrS3xYAU+nku/g1kQeifXq9Cg=="}`

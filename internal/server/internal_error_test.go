@@ -180,3 +180,63 @@ func TestProtocolHeaderIsChecked(t *testing.T) {
 		}
 	}
 }
+
+// noReconcile is a store that cannot settle a run.
+type noReconcile struct{ store.Backend }
+
+func (noReconcile) AutoReconcile(context.Context, *proof.Identity, store.RunRecord, proof.Event, proof.Event) (bool, error) {
+	return false, errors.New(hiddenText)
+}
+
+// TestAutoReconcileHidesInternalErrors: a probe that cannot be recorded is a 500
+// without the reason. What the run or its configuration does not allow stays a
+// 409 that says why.
+func TestAutoReconcileHidesInternalErrors(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost { // applied, but the answer is lost
+			panic(http.ErrAbortHandler)
+		}
+	}))
+	defer up.Close()
+	allow := &config.PolicyConfig{Default: config.DefaultAllow}
+	var log bytes.Buffer
+	s := v07Server(t, Options{Warnings: &log, Config: &config.Config{Version: 1, Targets: map[string]config.TargetConfig{
+		"pay":  {BaseURL: up.URL, Policy: allow, Reconcile: &config.ReconcileConfig{Driver: "http", URL: up.URL + "/{{.run_id}}"}},
+		"bare": {BaseURL: up.URL, Policy: allow},
+	}}})
+	ts := httptest.NewServer(s)
+	defer ts.Close()
+	send := func(target string) (id string) { // the run stays UNCERTAIN
+		t.Helper()
+		_, h, raw := v07Request(t, ts.Client(), ts.URL, "POST", "/proxy/"+target+"/v1/pay", "agent-test-token", map[string]any{"to": target}, nil)
+		if id = h.Get("X-Seigo-Run-Id"); id == "" {
+			var body struct {
+				RunID string `json:"run_id"`
+			}
+			_ = json.Unmarshal(raw, &body)
+			id = body.RunID
+		}
+		return id
+	}
+	probe := func(id string) (int, string) {
+		t.Helper()
+		st, _, out := v07Request(t, ts.Client(), ts.URL, "POST", "/v1/runs/"+id+"/probe", "operator-test-token", map[string]any{}, nil)
+		return st, string(out)
+	}
+	if st, body := probe(send("bare")); st != 409 || !strings.Contains(body, "no authoritative reconciliation driver") {
+		t.Fatalf("no driver: %d %s", st, body)
+	}
+	id, real := send("pay"), s.engine.Store
+	s.engine.Store = noReconcile{real}
+	st, body := probe(id)
+	if st != 500 || !strings.Contains(body, "seigo_internal_error") || strings.Contains(body, "private") || !strings.Contains(log.String(), hiddenText) {
+		t.Fatalf("a store that fails: %d %s\n%s", st, body, log.String())
+	}
+	s.engine.Store = real
+	if st, body = probe(id); st != 200 {
+		t.Fatalf("%d %s", st, body)
+	}
+	if st, body = probe(id); st != 409 || !strings.Contains(body, "not in UNCERTAIN state") {
+		t.Fatalf("settled already: %d %s", st, body)
+	}
+}

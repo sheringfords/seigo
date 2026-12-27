@@ -868,9 +868,15 @@ func (s *Server) handleProbeRun(w http.ResponseWriter, r *http.Request) {
 	res, err := s.engine.AutoReconcileWithDriver(r.Context(), id, drv)
 	if err != nil {
 		retryWhenQuiescent(w, err)
-		status := http.StatusConflict
-		if errors.Is(err, engine.ErrProbeInconclusive) {
+		var status int
+		switch {
+		case errors.Is(err, engine.ErrProbeInconclusive):
 			status = http.StatusBadGateway
+		case errors.Is(err, engine.ErrNotReconcilable), errors.Is(err, engine.ErrNoReconcileDriver), errors.Is(err, engine.ErrNotQuiescent):
+			status = http.StatusConflict
+		default:
+			s.internalError(w, "probe the run", err, map[string]any{"run_id": run.ID})
+			return
 		}
 		payload := map[string]any{"error": err.Error()}
 		if res != nil {
