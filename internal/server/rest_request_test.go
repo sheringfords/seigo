@@ -82,7 +82,7 @@ func TestRESTFormBodyIsJudgedKeyedAndForwarded(t *testing.T) {
 	up := &recorder{}
 	upSrv := httptest.NewServer(up)
 	defer upSrv.Close()
-	ts, st := newEffectServer(t, map[string]config.TargetConfig{"pay": {BaseURL: upSrv.URL, Policy: &config.PolicyConfig{
+	ts, st := newEffectServer(t, map[string]config.TargetConfig{"pay": {BaseURL: upSrv.URL, Policy: &config.PolicyConfig{Default: config.DefaultAllow,
 		DenyIf: config.StringList{"amount > 1000"}, RequireApprovalIf: config.StringList{"metadata.kind == manual"}}}}, nil)
 	url := ts.URL + "/proxy/pay/v1/refunds"
 
@@ -142,7 +142,7 @@ func TestRESTQueryParametersReachPolicy(t *testing.T) {
 	up := &recorder{}
 	upSrv := httptest.NewServer(up)
 	defer upSrv.Close()
-	ts, _ := newEffectServer(t, map[string]config.TargetConfig{"pay": {BaseURL: upSrv.URL, Policy: &config.PolicyConfig{
+	ts, _ := newEffectServer(t, map[string]config.TargetConfig{"pay": {BaseURL: upSrv.URL, Policy: &config.PolicyConfig{Default: config.DefaultAllow,
 		DenyIf: config.StringList{"amount > 1000"}}}}, nil)
 	for _, c := range []struct {
 		query, contentType, body string
@@ -170,7 +170,7 @@ func TestApprovalRereadsTheStoredQuery(t *testing.T) {
 	up := &recorder{}
 	upSrv := httptest.NewServer(up)
 	defer upSrv.Close()
-	pol := &config.PolicyConfig{DenyIf: config.StringList{"amount > 1000"}}
+	pol := &config.PolicyConfig{Default: config.DefaultAllow, DenyIf: config.StringList{"amount > 1000"}}
 	ts, _ := newEffectServer(t, map[string]config.TargetConfig{"pay": {BaseURL: upSrv.URL, RequireApproval: true, Policy: pol}}, nil)
 	code, _, out := send(t, ts.URL+"/proxy/pay/pay?amount=10", "application/json", `{}`)
 	if code != http.StatusAccepted {
@@ -186,8 +186,8 @@ func TestStripeAccountIsPartOfTheOperation(t *testing.T) {
 	upSrv := httptest.NewServer(up)
 	defer upSrv.Close()
 	ts, _ := newEffectServer(t, map[string]config.TargetConfig{
-		"pay":   {BaseURL: upSrv.URL, Policy: &config.PolicyConfig{DenyIf: config.StringList{"stripe_account == acct_blocked"}}},
-		"fixed": {BaseURL: upSrv.URL, Headers: map[string]string{"stripe-account": "acct_own"}},
+		"pay":   {BaseURL: upSrv.URL, Policy: &config.PolicyConfig{Default: config.DefaultAllow, DenyIf: config.StringList{"stripe_account == acct_blocked"}}},
+		"fixed": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: upSrv.URL, Headers: map[string]string{"stripe-account": "acct_own"}},
 	}, nil)
 	const acct = "Stripe-Account"
 	for _, a := range []string{"acct_one", "acct_two", "acct_one"} {
@@ -234,7 +234,7 @@ func TestStatusThatLeavesTheOutcomeOpenIsUncertain(t *testing.T) {
 			up := &recorder{status: status, header: http.Header{"Retry-After": {"7"}, "Location": {"/elsewhere"}}}
 			upSrv := httptest.NewServer(up)
 			defer upSrv.Close()
-			ts, st := newEffectServer(t, map[string]config.TargetConfig{"none": {BaseURL: upSrv.URL}, "idem": {BaseURL: upSrv.URL, Effect: "idempotent", DedupeRetention: "24h"}}, nil)
+			ts, st := newEffectServer(t, map[string]config.TargetConfig{"none": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: upSrv.URL}, "idem": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: upSrv.URL, Effect: "idempotent", DedupeRetention: "24h"}}, nil)
 			for _, target := range []string{"none", "idem"} {
 				n := up.count()
 				code, h, out := send(t, ts.URL+"/proxy/"+target+"/x", "application/json", `{"a":1}`)
@@ -287,7 +287,7 @@ func TestCallerDisconnectDoesNotCancelTheWrite(t *testing.T) {
 		}
 	}))
 	defer upSrv.Close()
-	ts, st := newEffectServer(t, map[string]config.TargetConfig{"pay": {BaseURL: upSrv.URL, Timeout: "20s"}}, nil)
+	ts, st := newEffectServer(t, map[string]config.TargetConfig{"pay": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: upSrv.URL, Timeout: "20s"}}, nil)
 	conn, err := net.Dial("tcp", strings.TrimPrefix(ts.URL, "http://"))
 	if err != nil {
 		t.Fatal(err)
@@ -312,7 +312,7 @@ func TestDetachedWriteIsBoundedByTheTargetTimeout(t *testing.T) {
 	}))
 	defer upSrv.Close()
 	defer close(stop)
-	ts, st := newEffectServer(t, map[string]config.TargetConfig{"pay": {BaseURL: upSrv.URL, Timeout: "300ms"}}, nil)
+	ts, st := newEffectServer(t, map[string]config.TargetConfig{"pay": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: upSrv.URL, Timeout: "300ms"}}, nil)
 	if code, _, out := send(t, ts.URL+"/proxy/pay/x", "application/json", `{"a":1}`); code != http.StatusBadGateway {
 		t.Fatalf("%d %v", code, out)
 	}

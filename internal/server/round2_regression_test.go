@@ -53,14 +53,14 @@ func TestRound2_M1_ConcurrentRateLimit20Goroutines(t *testing.T) {
 		Targets: map[string]config.TargetConfig{
 			"limited": {
 				BaseURL: upstream.URL,
-				Policy: &config.PolicyConfig{
+				Policy: &config.PolicyConfig{Default: config.DefaultAllow,
 					MaxRunsPerWindow: 1,
 					Window:           "1m",
 				},
 			},
 		},
 	}
-	srv := New(Options{Config: cfg, Store: st, Identity: id, WorkDir: dir, StateDir: dir})
+	srv := New(Options{InsecureLocalDev: true, Config: cfg, Store: st, Identity: id, WorkDir: dir, StateDir: dir})
 	ts := httptest.NewServer(srv)
 	defer ts.Close()
 
@@ -121,9 +121,9 @@ func TestRound2_C2_QuarantineSpoofing_ApprovalFencing_MandatoryGuards(t *testing
 	cfg := &config.Config{
 		Version: 1,
 		Targets: map[string]config.TargetConfig{
-			"api":   {BaseURL: upstream.URL},
+			"api":   {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: upstream.URL},
 			"gated": {BaseURL: upstream.URL, RequireApproval: true},
-			"strict": {
+			"strict": {Policy: &config.PolicyConfig{Default: config.DefaultAllow},
 				BaseURL: upstream.URL,
 				Guards:  &config.GuardPolicy{RequireLease: true, RequireEpoch: true, RequireFencing: true},
 			},
@@ -259,14 +259,14 @@ func TestRound2_H6_H7_H3_M6_PolicyNaN_TrailingJSON_MCPSSE_QueryRedaction(t *test
 		Targets: map[string]config.TargetConfig{
 			"api": {
 				BaseURL: upstream.URL,
-				Policy:  &config.PolicyConfig{DenyIf: config.StringList{"amount > 1000"}},
+				Policy:  &config.PolicyConfig{Default: config.DefaultAllow, DenyIf: config.StringList{"amount > 1000"}},
 			},
-			"open":        {BaseURL: upstream.URL},
-			"mcp_sse":     {BaseURL: upstream.URL + "/mcp-sse"},
-			"mcp_garbage": {BaseURL: upstream.URL + "/mcp-garbage"},
+			"open":        {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: upstream.URL},
+			"mcp_sse":     {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: upstream.URL + "/mcp-sse"},
+			"mcp_garbage": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: upstream.URL + "/mcp-garbage"},
 		},
 	}
-	srv := New(Options{Config: cfg, Store: st, Identity: id, WorkDir: dir, StateDir: dir})
+	srv := New(Options{InsecureLocalDev: true, Config: cfg, Store: st, Identity: id, WorkDir: dir, StateDir: dir})
 	ts := httptest.NewServer(srv)
 	defer ts.Close()
 
@@ -392,8 +392,8 @@ func TestRound2_C5_C1_M5_CLI_Proxy_Quarantine_LeaseLost_TxCLI(t *testing.T) {
 	cfg := &config.Config{
 		Version: 1,
 		Actions: map[string]config.Action{
-			"charge":    {Command: "echo charged", VerifyCmd: "true", Timeout: "5s"},
-			"slow_undo": {Command: "sleep 0.25", VerifyCmd: "true", Timeout: "40ms"},
+			"charge":    {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, Command: "echo charged", VerifyCmd: "true", Timeout: "5s"},
+			"slow_undo": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, Command: "sleep 0.25", VerifyCmd: "true", Timeout: "40ms"},
 		},
 	}
 	eng := engine.New(cfg, st, id, dir)
@@ -407,7 +407,7 @@ func TestRound2_C5_C1_M5_CLI_Proxy_Quarantine_LeaseLost_TxCLI(t *testing.T) {
 	}
 
 	// 3. C2 + H3: Stdio MCP proxy enforces Airlock quarantine AND records isError=true as FAILED!
-	p, err := proxy.New(proxy.Options{
+	p, err := proxy.New(proxy.Options{PolicyDefault: config.DefaultAllow,
 		Scope:    "testmcp",
 		Store:    st,
 		Identity: id,
@@ -483,7 +483,7 @@ func TestRound2_C5_C1_M5_CLI_Proxy_Quarantine_LeaseLost_TxCLI(t *testing.T) {
 		t.Fatalf("build seigo binary: %v\n%s", err, out)
 	}
 	cliDir := t.TempDir()
-	yamlCfg := "version: 1\nactions:\n  do_a:\n    command: \"echo done\"\n  undo_a:\n    command: \"echo undone\"\n    verify_cmd: \"true\"\n"
+	yamlCfg := "version: 1\nactions:\n  do_a:\n    policy: { default: allow }\n    command: \"echo done\"\n  undo_a:\n    policy: { default: allow }\n    command: \"echo undone\"\n    verify_cmd: \"true\"\n"
 	if err := os.WriteFile(filepath.Join(cliDir, config.DefaultConfigFile), []byte(yamlCfg), 0o644); err != nil {
 		t.Fatal(err)
 	}

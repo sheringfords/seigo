@@ -25,7 +25,7 @@ func TestServeRefusesARestoredDatabase(t *testing.T) {
 	}
 	dir := t.TempDir()
 	state, file := filepath.Join(dir, "state"), filepath.Join(dir, "authority.json")
-	if err := os.WriteFile(filepath.Join(dir, "seigo.yaml"), []byte("version: 1\ntargets: {crm: {base_url: \"http://127.0.0.1:1\"}}\n"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "seigo.yaml"), []byte("version: 1\ntargets: {crm: {base_url: \"http://127.0.0.1:1\", policy: {default: deny}}}\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	// serve reports whether the server came up; it is stopped again.
@@ -39,7 +39,7 @@ func TestServeRefusesARestoredDatabase(t *testing.T) {
 		_ = l.Close()
 		var stderr bytes.Buffer
 		cmd := exec.Command(bin, append([]string{"serve", "--listen", addr, "--state", state}, args...)...)
-		cmd.Dir, cmd.Stderr = dir, &stderr
+		cmd.Dir, cmd.Stderr, cmd.Env = dir, &stderr, cleanEnv("SEIGO_AGENT_TOKEN=a-token", "SEIGO_OPERATOR_TOKEN=o-token")
 		if err := cmd.Start(); err != nil {
 			t.Fatal(err)
 		}

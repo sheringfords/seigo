@@ -46,11 +46,11 @@ func TestRound3_H1_RateLimitAndCircuitBreakerKeyedByTargetNotQuery(t *testing.T)
 		Targets: map[string]config.TargetConfig{
 			"limited": {
 				BaseURL: upstream.URL,
-				Policy:  &config.PolicyConfig{MaxRunsPerWindow: 1, Window: "1m"},
+				Policy:  &config.PolicyConfig{Default: config.DefaultAllow, MaxRunsPerWindow: 1, Window: "1m"},
 			},
 		},
 	}
-	srv := New(Options{Config: cfg, Store: st, Identity: id, WorkDir: dir, StateDir: dir})
+	srv := New(Options{InsecureLocalDev: true, Config: cfg, Store: st, Identity: id, WorkDir: dir, StateDir: dir})
 	ts := httptest.NewServer(srv)
 	defer ts.Close()
 
@@ -130,16 +130,16 @@ func TestRound3_H2_H3_H5_H6_Ma_FenceRenewal_DottedShadow_CLIApprove_ProbeRedact_
 			},
 		},
 		Targets: map[string]config.TargetConfig{
-			"slowapi": {
+			"slowapi": {Policy: &config.PolicyConfig{Default: config.DefaultAllow},
 				BaseURL: upstream.URL,
 				Timeout: "2s",
 			},
 			"dotted": {
 				BaseURL: upstream.URL,
-				Policy:  &config.PolicyConfig{DenyIf: config.StringList{"payment.amount > 1000"}},
+				Policy:  &config.PolicyConfig{Default: config.DefaultAllow, DenyIf: config.StringList{"payment.amount > 1000"}},
 				Guards:  &config.GuardPolicy{AmountField: "payment.amount"},
 			},
-			"secretprobe": {
+			"secretprobe": {Policy: &config.PolicyConfig{Default: config.DefaultAllow},
 				BaseURL: upstream.URL,
 				Reconcile: &config.ReconcileConfig{
 					Driver:     "http",
@@ -150,7 +150,7 @@ func TestRound3_H2_H3_H5_H6_Ma_FenceRenewal_DottedShadow_CLIApprove_ProbeRedact_
 			},
 		},
 	}
-	srv := New(Options{
+	srv := New(Options{InsecureLocalDev: true,
 		Config: cfg, Store: st, Identity: id, WorkDir: dir, StateDir: dir,
 		// H-5 approves a CLI shell action over HTTP: an explicit opt-in.
 		AllowShellActions: true, Warnings: io.Discard,
@@ -296,11 +296,11 @@ func TestRound3_Mb_Mc_Md_Me_StrictFloat(t *testing.T) {
 	cfg := &config.Config{
 		Version: 1,
 		Actions: map[string]config.Action{
-			"slow_undo": {Command: "sleep 0.25", VerifyCmd: "true", Timeout: "40ms"},
+			"slow_undo": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, Command: "sleep 0.25", VerifyCmd: "true", Timeout: "40ms"},
 		},
 		Targets: map[string]config.TargetConfig{
 			"mcp_scope": {
-				Policy: &config.PolicyConfig{DenyIf: config.StringList{"amount > 100"}},
+				Policy: &config.PolicyConfig{Default: config.DefaultAllow, DenyIf: config.StringList{"amount > 100"}},
 			},
 		},
 	}

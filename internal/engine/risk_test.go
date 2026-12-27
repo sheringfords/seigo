@@ -25,9 +25,9 @@ func TestRiskClassifierTightensActions(t *testing.T) {
 	}))
 	defer srv.Close()
 	eng, dir := newTestEngine(t, map[string]config.Action{
-		"open":   {Command: "echo x >> ran"},
+		"open":   {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, Command: "echo x >> ran"},
 		"guard":  {Command: "echo x >> ran", RequireApproval: true},
-		"closed": {Command: "echo x >> ran", Policy: &config.PolicyConfig{DenyIf: []string{"n > 1"}}},
+		"closed": {Command: "echo x >> ran", Policy: &config.PolicyConfig{Default: config.DefaultAllow, DenyIf: []string{"n > 1"}}},
 	})
 	eng.Config.RiskClassifierURL, eng.Config.RiskClassifierTimeout = srv.URL, "2s"
 	for i, c := range []struct {

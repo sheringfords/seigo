@@ -68,12 +68,12 @@ func TestPhase1RegressionsHTTP4xxMCPErrorReplayIDAndRateLimitOffByOne(t *testing
 	cfg := &config.Config{
 		Version: 1,
 		Targets: map[string]config.TargetConfig{
-			"api": {
+			"api": {Policy: &config.PolicyConfig{Default: config.DefaultAllow},
 				BaseURL: upstream.URL,
 			},
 			"limited": {
 				BaseURL: upstream.URL,
-				Policy: &config.PolicyConfig{
+				Policy: &config.PolicyConfig{Default: config.DefaultAllow,
 					MaxRunsPerWindow: 1,
 					Window:           "1m",
 				},
@@ -82,13 +82,13 @@ func TestPhase1RegressionsHTTP4xxMCPErrorReplayIDAndRateLimitOffByOne(t *testing
 				BaseURL:         upstream.URL + "/mcp",
 				RequireApproval: true,
 			},
-			"mcp_open": {
+			"mcp_open": {Policy: &config.PolicyConfig{Default: config.DefaultAllow},
 				BaseURL: upstream.URL + "/mcp",
 			},
 		},
 	}
 
-	srv := server.New(server.Options{
+	srv := server.New(server.Options{InsecureLocalDev: true,
 		Config: cfg, Store: st, Identity: id, WorkDir: dir, StateDir: dir, BackendKind: "sqlite",
 	})
 	ts := httptest.NewServer(srv)

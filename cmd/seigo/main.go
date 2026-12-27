@@ -611,6 +611,7 @@ func cmdProxy(args []string) int {
 	trustHints := fs.Bool("trust-tool-annotations", false, "let the downstream server's readOnlyHint classify unconfigured tools as read-only (off: unconfigured tools are effectful)")
 	mutatingCSV := fs.String("mutating-tools", "", "comma-separated tool names forced to be treated as mutating")
 	passthroughCSV := fs.String("passthrough-methods", "", "comma-separated exact MCP method names to forward without admission in addition to the default allowlist (e.g. resources/read,prompts/get); tools/call cannot be listed")
+	policyDefault := fs.String("policy-default", "", "what happens to a mutating call for which seigo.yaml says nothing: deny (the default), require_approval or allow")
 	timeoutStr := fs.String("timeout", "60s", "per-call timeout waiting for downstream MCP response")
 	agentIDFlag := fs.String("agent-id", "", "agent identity for Airlock quarantine & provenance tracking")
 	principalFlag := fs.String("principal", "", "principal bound into derived operation keys; use the principal an HTTP server authenticates to share its keys (default: that of a server without authentication)")
@@ -632,7 +633,7 @@ func cmdProxy(args []string) int {
 	}
 	cmdArgs := fs.Args()
 	if len(cmdArgs) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: seigo proxy [--scope <name>] [--agent-id <id>] [--state <dir>] [--read-only-tools t1,t2] [--mutating-tools t3,t4] [--trust-tool-annotations] [--passthrough-methods m1,m2] [--timeout 60s] [--principal <name>] [--session-id <id> --epoch <n> [--branch-id main]] [--resource-key <key>] [--webhook <url>] -- <downstream-mcp-cmd> [args...]")
+		fmt.Fprintln(os.Stderr, "usage: seigo proxy [--scope <name>] [--agent-id <id>] [--state <dir>] [--read-only-tools t1,t2] [--mutating-tools t3,t4] [--trust-tool-annotations] [--policy-default deny|require_approval|allow] [--passthrough-methods m1,m2] [--timeout 60s] [--principal <name>] [--session-id <id> --epoch <n> [--branch-id main]] [--resource-key <key>] [--webhook <url>] -- <downstream-mcp-cmd> [args...]")
 		return 2
 	}
 	timeout, err := time.ParseDuration(strings.TrimSpace(*timeoutStr))
@@ -670,6 +671,13 @@ func cmdProxy(args []string) int {
 		resolvedAgentID = "mcp-proxy:" + resolvedScope
 	}
 
+	if *policyDefault == "" {
+		if cfg == nil {
+			fmt.Fprintln(os.Stderr, "warning: there is no seigo.yaml and no --policy-default, so every mutating call is refused (--policy-default require_approval holds each one for seigo approve)")
+		} else {
+			warnUndecided(cfg)
+		}
+	}
 	notifier := alert.New(resolveWebhookFlag(*webhookFlag))
 	p, err := proxy.New(proxy.Options{
 		Scope:         resolvedScope,
@@ -678,6 +686,7 @@ func cmdProxy(args []string) int {
 		// The downstream server is untrusted unless the operator opts in.
 		TrustToolAnnotations: *trustHints,
 		PassthroughMethods:   splitCSV(*passthroughCSV),
+		PolicyDefault:        *policyDefault,
 		CallTimeout:          timeout,
 		WorkDir:              wd,
 		Config:               cfg,
@@ -955,7 +964,7 @@ func cmdDoctor(args []string) int {
 
 func cmdWrap(args []string) int {
 	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
-		fmt.Fprintln(os.Stderr, "usage: seigo wrap <claude|codex|cursor|generic> [--scope <name>] [--state <dir>] [--read-only-tools t1,t2] -- <mcp-cmd> [args...]")
+		fmt.Fprintln(os.Stderr, "usage: seigo wrap <claude|codex|cursor|generic> [--scope <name>] [--state <dir>] [--read-only-tools t1,t2] [--policy-default deny|require_approval|allow] -- <mcp-cmd> [args...]")
 		return 2
 	}
 	target := strings.ToLower(strings.TrimSpace(args[0]))
@@ -963,6 +972,7 @@ func cmdWrap(args []string) int {
 	scope := fs.String("scope", "", "logical server scope (defaults to derived server name)")
 	stateFlag := fs.String("state", "", "explicit shared state directory")
 	readOnly := fs.String("read-only-tools", "", "comma-separated read-only tool names")
+	policyDefault := fs.String("policy-default", "", "passed to seigo proxy: deny, require_approval or allow")
 	if err := fs.Parse(args[1:]); err != nil {
 		return 2
 	}
@@ -983,6 +993,15 @@ func cmdWrap(args []string) int {
 	}
 	if ro := strings.TrimSpace(*readOnly); ro != "" {
 		proxyArgs = append(proxyArgs, "--read-only-tools", ro)
+	}
+	switch *policyDefault {
+	case "":
+		fmt.Fprintln(os.Stderr, "note: a mutating call for which seigo.yaml says nothing will be refused; --policy-default require_approval holds it for seigo approve instead")
+	case config.DefaultDeny, config.DefaultRequireApproval, config.DefaultAllow:
+		proxyArgs = append(proxyArgs, "--policy-default", *policyDefault)
+	default:
+		fmt.Fprintf(os.Stderr, "error: --policy-default %q must be deny, require_approval or allow\n", *policyDefault)
+		return 2
 	}
 	proxyArgs = append(proxyArgs, "--")
 	proxyArgs = append(proxyArgs, cmdArgs...)
@@ -1044,15 +1063,6 @@ func deriveMCPServerName(cmdArgs []string) string {
 	return filepath.Base(cmdArgs[0])
 }
 
-func isLoopbackListen(addr string) bool {
-	host := addr
-	if idx := strings.LastIndex(addr, ":"); idx >= 0 {
-		host = addr[:idx]
-	}
-	host = strings.Trim(host, "[]")
-	return host == "127.0.0.1" || host == "localhost" || host == "::1"
-}
-
 func shellQuote(s string) string {
 	if s == "" {
 		return "''"
@@ -1061,45 +1071,6 @@ func shellQuote(s string) string {
 		return s
 	}
 	return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'"
-}
-
-// serveTokens collects who may call the server: from seigo.yaml, the flags and
-// the environment. A principal of seigo.yaml whose token is missing is an error.
-func serveTokens(cfg *config.Config, agent, agents, operator, operators string) (server.AuthConfig, error) {
-	auth := server.AuthConfig{AgentTokens: map[string]string{}, OperatorTokens: map[string]string{}}
-	fromFileA, fromFileO, err := cfg.Resolve(os.Getenv)
-	if err != nil {
-		return auth, err
-	}
-	var clash error
-	add := func(tokens map[string]string, name, tok string) {
-		name, tok = strings.TrimSpace(name), strings.TrimSpace(tok)
-		if tok == "" {
-			return
-		}
-		// With grants, a token that changes its name would lose or gain access.
-		if old, ok := tokens[tok]; ok && old != name && cfg.AgentTargets != nil {
-			clash = errors.Join(clash, fmt.Errorf("%s and %s have the same token: nobody could tell them apart", old, name))
-		}
-		tokens[tok] = name
-	}
-	role := func(tokens, file map[string]string, name, one, env, many string) {
-		for n, tok := range file {
-			add(tokens, n, tok)
-		}
-		if strings.TrimSpace(one) == "" {
-			one = os.Getenv(env)
-		}
-		add(tokens, name, one)
-		for _, entry := range splitCSV(many) {
-			if n, tok, ok := strings.Cut(entry, ":"); ok {
-				add(tokens, n, tok)
-			}
-		}
-	}
-	role(auth.AgentTokens, fromFileA, "agent", agent, "SEIGO_AGENT_TOKEN", agents)
-	role(auth.OperatorTokens, fromFileO, "operator", operator, "SEIGO_OPERATOR_TOKEN", operators)
-	return auth, clash
 }
 
 func cmdServe(args []string) int {
@@ -1112,15 +1083,18 @@ func cmdServe(args []string) int {
 	agentTokens := fs.String("agent-tokens", "", "named agent tokens as principal:token,principal2:token2")
 	operatorToken := fs.String("operator-token", "", "Bearer token for operator role (or set SEIGO_OPERATOR_TOKEN)")
 	operatorTokens := fs.String("operator-tokens", "", "named operator tokens as principal:token,principal2:token2")
-	allowInsecure := fs.Bool("allow-insecure-no-auth", false, "allow binding non-loopback address without auth tokens")
+	insecureLocalDev := fs.Bool("insecure-local-dev", false, "run without tokens: everybody who reaches the port is an operator (loopback IP address only)")
+	fs.Bool("allow-insecure-no-auth", false, "removed: see --insecure-local-dev and --trust-upstream-tls")
+	trustUpstreamTLS := fs.Bool("trust-upstream-tls", false, "allow plain HTTP on an address that is not loopback: you vouch that a proxy in front ends TLS and that nothing else reaches the address")
+	agentUser := fs.String("agent-uid", "", "OS user (uid or name) that agents run as, to warn when this server shares it")
 	checkpointPath := fs.String("authority-checkpoint", "", "file outside the database, and outside its backups, that shows when the database was restored from a backup")
 	acceptRestored := fs.Uint64("accept-restored-database", 0, "start once with a database that is behind its --authority-checkpoint; the value is in the error message")
 	allowShell := fs.Bool("allow-shell-actions", false, "let the HTTP approve, probe, repair and compensate routes execute configured shell actions on this host (NOT sandboxed; no credential isolation)")
 	appaBits := fs.Int64("appa-default-budget-bits", ifc.DefaultBudgetBits, "bits that one principal's child scopes may let through, for good, without an operator's grant (overrides appa_budget_bits; 0: none)")
 	allowShadowVerify := fs.Bool("allow-local-shadow-verify", false, "let authenticated operators run a shadow session's verify command on this host (runs agent-written code, NOT sandboxed)")
-	tlsCert := fs.String("tls-cert", "", "server certificate PEM (requires --tls-key and --mtls-client-ca)")
+	tlsCert := fs.String("tls-cert", "", "server certificate PEM; serves HTTPS (requires --tls-key)")
 	tlsKey := fs.String("tls-key", "", "server private key PEM")
-	clientCA := fs.String("mtls-client-ca", "", "trusted client CA PEM; enables required mTLS")
+	clientCA := fs.String("mtls-client-ca", "", "trusted client CA PEM; every client must then have a certificate (requires --tls-cert and --tls-key)")
 	mtlsOperators := fs.String("mtls-operators", "", "comma-separated namespaced workload IDs granted operator role")
 	publicURL := fs.String("public-url", "", "trusted external HTTPS origin for DPoP verification")
 	requireDPoP := fs.Bool("require-dpop", false, "require enrolled device-bound tokens and DPoP proofs (requires mTLS)")
@@ -1144,11 +1118,28 @@ func cmdServe(args []string) int {
 		}
 	})
 
-	tlsEnabled := *tlsCert != "" || *tlsKey != "" || *clientCA != ""
+	retired := false
+	fs.Visit(func(f *flag.Flag) { retired = retired || f.Name == "allow-insecure-no-auth" })
+	if retired {
+		fmt.Fprintln(os.Stderr, "error: --allow-insecure-no-auth was removed. Set SEIGO_AGENT_TOKEN and SEIGO_OPERATOR_TOKEN; behind a proxy that ends TLS add --trust-upstream-tls. To try Seigo out on this machine without tokens: --insecure-local-dev with a loopback --listen")
+		return 2
+	}
+
+	tlsEnabled := *tlsCert != "" || *tlsKey != ""
+	mtlsEnabled := *clientCA != ""
+	if mtlsEnabled && !tlsEnabled {
+		fmt.Fprintln(os.Stderr, "error: --mtls-client-ca requires --tls-cert and --tls-key")
+		return 2
+	}
+	reach := exposure{listen: *listen, tls: tlsEnabled, mtls: mtlsEnabled, trustUpstreamTLS: *trustUpstreamTLS, insecureLocalDev: *insecureLocalDev}
+	if err := reach.check(); err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 2
+	}
 	var tlsConfig *tls.Config
 	if tlsEnabled {
-		if *tlsCert == "" || *tlsKey == "" || *clientCA == "" {
-			fmt.Fprintln(os.Stderr, "error: --tls-cert, --tls-key and --mtls-client-ca must be supplied together")
+		if *tlsCert == "" || *tlsKey == "" {
+			fmt.Fprintln(os.Stderr, "error: --tls-cert and --tls-key must be supplied together")
 			return 2
 		}
 		cert, err := tls.LoadX509KeyPair(*tlsCert, *tlsKey)
@@ -1156,19 +1147,22 @@ func cmdServe(args []string) int {
 			fmt.Fprintln(os.Stderr, "error: cannot load TLS certificate/key")
 			return 2
 		}
-		caPEM, err := os.ReadFile(*clientCA)
-		pool := x509.NewCertPool()
-		if err != nil || !pool.AppendCertsFromPEM(caPEM) {
-			fmt.Fprintln(os.Stderr, "error: cannot load client CA pool")
-			return 2
-		}
-		tlsConfig, err = server.TLSConfig(cert, pool)
-		if err != nil {
-			fmt.Fprintln(os.Stderr, "error: invalid mTLS configuration")
-			return 2
+		tlsConfig = server.ServerTLSConfig(cert)
+		if mtlsEnabled {
+			caPEM, err := os.ReadFile(*clientCA)
+			pool := x509.NewCertPool()
+			if err != nil || !pool.AppendCertsFromPEM(caPEM) {
+				fmt.Fprintln(os.Stderr, "error: cannot load client CA pool")
+				return 2
+			}
+			tlsConfig, err = server.TLSConfig(cert, pool)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, "error: invalid mTLS configuration")
+				return 2
+			}
 		}
 	}
-	if *requireDPoP && !tlsEnabled {
+	if *requireDPoP && !mtlsEnabled {
 		fmt.Fprintln(os.Stderr, "error: --require-dpop requires mTLS for trusted device enrollment")
 		return 2
 	}
@@ -1179,7 +1173,7 @@ func cmdServe(args []string) int {
 			return 2
 		}
 	}
-	if *mtlsOperators != "" && !tlsEnabled {
+	if *mtlsOperators != "" && !mtlsEnabled {
 		fmt.Fprintln(os.Stderr, "error: --mtls-operators requires mTLS")
 		return 2
 	}
@@ -1200,15 +1194,6 @@ func cmdServe(args []string) int {
 		return 2
 	}
 
-	for _, tokens := range []map[string]string{authCfg.AgentTokens, authCfg.OperatorTokens} {
-		for tok, name := range tokens {
-			if strings.HasPrefix(tok, "REPLACE_WITH_") {
-				fmt.Fprintf(os.Stderr, "error: the token of %s is the placeholder of a template, which anybody can guess: make one with openssl rand -hex 24\n", name)
-				return 2
-			}
-		}
-	}
-
 	authCfg.PrincipalTenants = map[string]string{}
 	for principal, tenant := range cfg.PrincipalTenants {
 		authCfg.PrincipalTenants[strings.TrimSpace(principal)] = strings.TrimSpace(tenant)
@@ -1219,7 +1204,7 @@ func cmdServe(args []string) int {
 			authCfg.GlobalOperators[p] = true
 		}
 	}
-	authCfg.MTLS = tlsEnabled
+	authCfg.MTLS = mtlsEnabled
 	authCfg.MTLSOperators = map[string]bool{}
 	for _, workload := range splitCSV(*mtlsOperators) {
 		authCfg.MTLSOperators[workload] = true
@@ -1239,11 +1224,19 @@ func cmdServe(args []string) int {
 		fmt.Fprintln(os.Stderr, "error: DPoP enrollment requires --mtls-operators with an explicit supervisor workload ID")
 		return 2
 	}
-	// Refuse non-loopback bind without auth tokens unless --allow-insecure-no-auth is explicitly set.
-	if !isLoopbackListen(*listen) && !authCfg.Enabled() && !*allowInsecure {
-		fmt.Fprintf(os.Stderr, "error: refusing to bind non-loopback address %q without --agent-token/--operator-token (pass --allow-insecure-no-auth to override)\n", *listen)
+	if err := requireRoles(authCfg, *insecureLocalDev); err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		return 2
 	}
+	if !*insecureLocalDev {
+		if err := warnSharedUser(*agentUser, os.Getuid(), os.Stderr); err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			return 2
+		}
+	}
+	reach.warn(os.Stderr)
+	warnSecretFlags(fs, *dsnFlag, os.Stderr)
+	warnUndecided(cfg)
 
 	res := config.ResolveStateDir(wd, resolveStateFlag(*stateFlag))
 	id, _, err := proof.LoadOrCreateIdentity(res.Dir)
@@ -1320,10 +1313,12 @@ func cmdServe(args []string) int {
 		Identity:      id,
 		Notifier:      notifier,
 		Auth:          authCfg,
-		WorkDir:       wd,
-		StateDir:      res.Dir,
-		BackendKind:   backendKind,
-		Version:       version,
+		// Only with a loopback IP address, and never together with tokens.
+		InsecureLocalDev: *insecureLocalDev,
+		WorkDir:          wd,
+		StateDir:         res.Dir,
+		BackendKind:      backendKind,
+		Version:          version,
 		// Shell actions are unsandboxed; server.New prints a loud warning when on.
 		AllowShellActions: *allowShell,
 		APPABudgetBits:    appaOverride,
@@ -1602,6 +1597,14 @@ func cmdQuarantine(args []string) int {
 	fmt.Printf("Runs fenced:        %v\n", rep.QuarantinedRuns)
 	fmt.Printf("Reason:             %s\n", rep.Reason)
 	return 0
+}
+
+// warnUndecided tells an operator whose file is from before policy.default what
+// it now means.
+func warnUndecided(cfg *config.Config) {
+	if open := cfg.UndecidedDefaults(); len(open) > 0 {
+		fmt.Fprintf(os.Stderr, "warning: no policy.default for %s: a write there that no rule allows is refused. Set policy.default to deny to confirm that, to require_approval, or to allow\n", strings.Join(open, ", "))
+	}
 }
 
 func splitCSV(s string) []string {

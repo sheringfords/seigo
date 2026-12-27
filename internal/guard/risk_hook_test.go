@@ -150,7 +150,7 @@ func TestTightenRiskFailsClosed(t *testing.T) {
 func TestRiskClassifierConfig(t *testing.T) {
 	for url, ok := range map[string]bool{"http://127.0.0.1:9/x": true, "http://[::1]:9": true, "http://localhost:9": false, "https://example.com": false,
 		"http://10.0.0.1": false, "http://u:p@127.0.0.1": false, "file:///x": false} {
-		c := &config.Config{Version: 1, Actions: map[string]config.Action{"act": {Command: "true"}}, RiskClassifierURL: url}
+		c := &config.Config{Version: 1, Actions: map[string]config.Action{"act": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, Command: "true"}}, RiskClassifierURL: url}
 		if err := c.Validate(); (err == nil) != ok {
 			t.Errorf("%s: %v", url, err)
 		}

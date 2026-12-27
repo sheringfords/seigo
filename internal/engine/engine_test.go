@@ -41,7 +41,7 @@ func TestIdempotentDedupeAndConflict(t *testing.T) {
 	dir := t.TempDir()
 	counterFile := filepath.Join(dir, "count.txt")
 	eng, _ := newTestEngine(t, map[string]config.Action{
-		"deploy.staging": {
+		"deploy.staging": {Policy: &config.PolicyConfig{Default: config.DefaultAllow},
 			Command:   "echo x >> " + counterFile + " && echo deployed {{.service}}",
 			VerifyCmd: "test -f " + counterFile,
 			Timeout:   "5s",
@@ -144,7 +144,7 @@ func TestApprovalGate(t *testing.T) {
 
 func TestTimeoutEntersUncertainBlocksBlindReplayAndReconciles(t *testing.T) {
 	eng, _ := newTestEngine(t, map[string]config.Action{
-		"migrate.database": {
+		"migrate.database": {Policy: &config.PolicyConfig{Default: config.DefaultAllow},
 			Command: "echo 'applying DDL...' && sleep 5",
 			Timeout: "150ms",
 		},
@@ -209,7 +209,7 @@ func TestTimeoutEntersUncertainBlocksBlindReplayAndReconciles(t *testing.T) {
 
 func TestVerifyCmdFailureMovesRunToUncertain(t *testing.T) {
 	eng, _ := newTestEngine(t, map[string]config.Action{
-		"deploy.staging": {
+		"deploy.staging": {Policy: &config.PolicyConfig{Default: config.DefaultAllow},
 			Command:   "echo 'target says ok'",
 			VerifyCmd: "echo 'health check 503' && exit 1",
 			Timeout:   "5s",
@@ -229,7 +229,7 @@ func TestVerifyCmdFailureMovesRunToUncertain(t *testing.T) {
 
 func TestNonZeroExitNeedsReconciliation(t *testing.T) {
 	eng, _ := newTestEngine(t, map[string]config.Action{
-		"publish.package": {
+		"publish.package": {Policy: &config.PolicyConfig{Default: config.DefaultAllow},
 			Command: "echo 'invalid token' && exit 2",
 			Timeout: "5s",
 		},
@@ -250,7 +250,7 @@ func TestCrashWhileDispatchedTransitionsToUncertainAndBlocksReplay(t *testing.T)
 	dir := t.TempDir()
 	execMarker := filepath.Join(dir, "should-not-run")
 	eng, _ := newTestEngine(t, map[string]config.Action{
-		"migrate.database": {
+		"migrate.database": {Policy: &config.PolicyConfig{Default: config.DefaultAllow},
 			Command: "touch " + execMarker + " && echo should-never-replay",
 			Timeout: "5s",
 		},
@@ -354,7 +354,7 @@ func TestConcurrentDuplicateSubmissionDispatchesExactlyOnce(t *testing.T) {
 	dir := t.TempDir()
 	counterFile := filepath.Join(dir, "concurrent_count.txt")
 	eng, _ := newTestEngine(t, map[string]config.Action{
-		"deploy.staging": {
+		"deploy.staging": {Policy: &config.PolicyConfig{Default: config.DefaultAllow},
 			Command: "sleep 0.05 && echo 1 >> " + counterFile + " && echo ok",
 			Timeout: "5s",
 		},
@@ -416,7 +416,7 @@ func TestShellInjectionBlockedEndToEnd(t *testing.T) {
 	dir := t.TempDir()
 	canary := filepath.Join(dir, "injected")
 	eng, _ := newTestEngine(t, map[string]config.Action{
-		"deploy.staging": {
+		"deploy.staging": {Policy: &config.PolicyConfig{Default: config.DefaultAllow},
 			Command: `echo "Deploying {{.service}}"`,
 			Timeout: "5s",
 		},

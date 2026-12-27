@@ -76,14 +76,14 @@ func TestCircuitBreakerAndSlidingWindowRateLimit(t *testing.T) {
 	}
 
 	// Circuit breaker trips at max_open_uncertain=2.
-	pol := &config.PolicyConfig{MaxOpenUncertain: 2}
+	pol := &config.PolicyConfig{Default: config.DefaultAllow, MaxOpenUncertain: 2}
 	res, err := policy.Evaluate(ctx, st, "billing.refund", pol, map[string]any{}, false)
 	if !errors.Is(err, policy.ErrCircuitBreakerOpen) || res.Decision != policy.DecisionCircuitOpen {
 		t.Fatalf("expected circuit breaker open, got res=%+v err=%v", res, err)
 	}
 
 	// Sliding-window rate limit trips at max_runs_per_window=2 in 1m.
-	ratePol := &config.PolicyConfig{MaxRunsPerWindow: 2, Window: "1m"}
+	ratePol := &config.PolicyConfig{Default: config.DefaultAllow, MaxRunsPerWindow: 2, Window: "1m"}
 	res, err = policy.Evaluate(ctx, st, "billing.refund", ratePol, map[string]any{}, false)
 	if !errors.Is(err, policy.ErrCircuitBreakerOpen) || res.Decision != policy.DecisionCircuitOpen {
 		t.Fatalf("expected rate limit trip, got res=%+v err=%v", res, err)
@@ -101,7 +101,7 @@ func TestRateWindowComparesTimes(t *testing.T) {
 	}
 	defer func() { _ = st.Close() }()
 	ctx := context.Background()
-	pol := &config.PolicyConfig{MaxRunsPerWindow: 1, Window: "10s"}
+	pol := &config.PolicyConfig{Default: config.DefaultAllow, MaxRunsPerWindow: 1, Window: "10s"}
 	base := time.Date(2030, 1, 1, 12, 0, 0, 0, time.UTC)
 	admitted := func(scope string, at time.Time) bool {
 		t.Helper()

@@ -29,9 +29,9 @@ import (
 // sagaConfig: undo-<step> appends its operation key to undo.log and is
 // verified unless the file block-<step> exists.
 func sagaConfig(base string) *config.Config {
-	cfg := &config.Config{Version: 1, Actions: map[string]config.Action{}, Targets: map[string]config.TargetConfig{"plain": {BaseURL: base}}}
+	cfg := &config.Config{Version: 1, Actions: map[string]config.Action{}, Targets: map[string]config.TargetConfig{"plain": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: base}}}
 	for _, id := range []string{"a", "b", "c", "d", "f"} {
-		cfg.Actions["undo-"+id] = config.Action{
+		cfg.Actions["undo-"+id] = config.Action{Policy: &config.PolicyConfig{Default: config.DefaultAllow},
 			Command:   `echo "$SEIGO_IDEMPOTENCY_KEY" >> undo.log; if [ -e slow-` + id + ` ]; then sleep 4; fi`,
 			VerifyCmd: "test ! -e block-" + id, Timeout: "20s",
 		}

@@ -39,7 +39,7 @@ func TestSignoffItem2_EngineAbsentProbeRefusedBeforeQuiescence(t *testing.T) {
 	cfg := &config.Config{
 		Version: 1,
 		Actions: map[string]config.Action{
-			"charge": {
+			"charge": {Policy: &config.PolicyConfig{Default: config.DefaultAllow},
 				Command:          "echo ran >> " + marker,
 				Timeout:          "30s",
 				Effect:           "compensatable",
@@ -49,7 +49,7 @@ func TestSignoffItem2_EngineAbsentProbeRefusedBeforeQuiescence(t *testing.T) {
 					URL:    "http://127.0.0.1:1/unused",
 				},
 			},
-			"refund": {
+			"refund": {Policy: &config.PolicyConfig{Default: config.DefaultAllow},
 				Command: "echo refunded",
 			},
 		},

@@ -16,9 +16,9 @@ import (
 // Real server and store; the target is a stub.
 func TestOutcomesLive(t *testing.T) {
 	srv, world, _ := livetest.Start(t, map[string]config.TargetConfig{
-		"tools":  {},
+		"tools":  {Policy: &config.PolicyConfig{Default: config.DefaultAllow}},
 		"bank":   {RequireApproval: true},
-		"denied": {Policy: &config.PolicyConfig{DenyIf: []string{"amount > 10"}}},
+		"denied": {Policy: &config.PolicyConfig{Default: config.DefaultAllow, DenyIf: []string{"amount > 10"}}},
 	})
 	c := livetest.Client(t, srv, livetest.AgentToken)
 	do := func(key string, call effect.Call) effect.Result {

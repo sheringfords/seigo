@@ -70,7 +70,8 @@ func commands() []command {
 			"seigo config check [<file>]"}, cmdConfig},
 
 		{"serve", admin, "run the control plane and proxy", []string{
-			"seigo serve [--listen 127.0.0.1:7700] [--state <dir>] [--dsn postgres://...] [--webhook <url>] [--agent-token <tok>] [--agent-tokens name:tok,...] [--operator-token <tok>] [--authority-checkpoint <file>] [--allow-insecure-no-auth]"}, cmdServe},
+			"seigo serve [--listen 127.0.0.1:7700] [--state <dir>] [--dsn postgres://...] [--webhook <url>] [--tls-cert <pem> --tls-key <pem> [--mtls-client-ca <pem>]] [--trust-upstream-tls] [--agent-uid <uid|name>] [--authority-checkpoint <file>]   (tokens in SEIGO_AGENT_TOKEN and SEIGO_OPERATOR_TOKEN, or as seigo.yaml names them)",
+			"seigo serve --insecure-local-dev   (no tokens: everybody on this machine is an operator; loopback IP address only)"}, cmdServe},
 		{"init", admin, "write a starter seigo.yaml, a harness recipe or a service", []string{
 			"seigo init [--harness claude|codex|cursor|openclaw|t3code|rex|executor [--write]] [--service launchd|systemd] [--state <dir>]"}, cmdInit},
 		{"run", admin, "run an action of seigo.yaml", []string{
@@ -103,9 +104,9 @@ func commands() []command {
 			"seigo memory <revoke|influence> <origin> [--server <url>]"}, cmdMemory},
 
 		{"proxy", extra, "gate a stdio MCP server", []string{
-			"seigo proxy [--scope <name>] [--state <dir>] [--read-only-tools t1,t2] [--mutating-tools t3,t4] [--trust-tool-annotations] [--passthrough-methods m1,m2] [--timeout 60s] [--principal <name>] [--session-id <id> --epoch <n> [--branch-id main]] [--resource-key <key>] [--webhook <url>] -- <downstream-mcp-cmd> [args...]"}, cmdProxy},
+			"seigo proxy [--scope <name>] [--state <dir>] [--read-only-tools t1,t2] [--mutating-tools t3,t4] [--trust-tool-annotations] [--passthrough-methods m1,m2] [--policy-default deny|require_approval|allow] [--timeout 60s] [--principal <name>] [--session-id <id> --epoch <n> [--branch-id main]] [--resource-key <key>] [--webhook <url>] -- <downstream-mcp-cmd> [args...]"}, cmdProxy},
 		{"wrap", extra, "the harness entry for seigo proxy", []string{
-			"seigo wrap <claude|codex|cursor|generic> [--scope <name>] [--state <dir>] -- <mcp-cmd> [args...]"}, cmdWrap},
+			"seigo wrap <claude|codex|cursor|generic> [--scope <name>] [--state <dir>] [--policy-default deny|require_approval|allow] -- <mcp-cmd> [args...]"}, cmdWrap},
 		{"mcp", extra, "offer the actions of seigo.yaml as MCP tools", []string{"seigo mcp [--state <dir>]"}, cmdMCP},
 		{"shadow", extra, "rehearse a change on copies of production", []string{
 			"seigo shadow <create|changes|verify|promote|status|discard|check-receipt|...>"}, cmdShadow},

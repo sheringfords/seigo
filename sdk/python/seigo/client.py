@@ -4,8 +4,10 @@ from __future__ import annotations
 import asyncio
 from functools import wraps
 import json
+import ipaddress
 from typing import Any, Awaitable, Callable, Dict, Optional
 import urllib.error
+import urllib.parse
 import urllib.request
 
 
@@ -33,12 +35,29 @@ class CircuitBreakerOpenError(SeigoError):
     """Raised when circuit breaker or sliding-window rate limit is open."""
 
 
-class AsyncSeigoClient:
-    """Async HTTP client talking directly to `seigo serve` with zero external deps."""
+def _loopback(host: Optional[str]) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host or "").is_loopback
+    except ValueError:
+        return False
 
-    def __init__(self, base_url: str = "http://127.0.0.1:7700", timeout: float = 30.0):
+
+class AsyncSeigoClient:
+    """Async HTTP client talking directly to `seigo serve` with zero external deps.
+
+    ``token`` is the agent's token. Give a client an operator's token only in a
+    program that no agent controls: it can approve calls. A token is not sent in
+    clear text to another machine, and not to the target of a redirect."""
+
+    def __init__(self, base_url: str = "http://127.0.0.1:7700", timeout: float = 30.0, token: Optional[str] = None):
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
+        url = urllib.parse.urlsplit(self.base_url)
+        if token and url.scheme != "https" and not _loopback(url.hostname):
+            raise ValueError("a token needs https:// or a loopback address")
+        self._token = token
 
     def _request_sync(
         self,
@@ -56,6 +75,8 @@ class AsyncSeigoClient:
             req_headers.update(headers)
 
         req = urllib.request.Request(url, data=raw, headers=req_headers, method=method)
+        if self._token:
+            req.add_unredirected_header("Authorization", f"Bearer {self._token}")
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
                 status = resp.status
@@ -129,8 +150,7 @@ class AsyncSeigoClient:
 
     async def health(self, deep: bool = False) -> Dict[str, Any]:
         """Report whether the server answers. ``deep`` adds counts, the circuit
-        breaker and secret references, and needs an operator token when
-        authentication is on."""
+        breaker and secret references, and needs an operator token."""
         status, data = await self._request("GET", "/v1/health?deep=1" if deep else "/v1/health")
         if status != 200:
             raise SeigoError(f"health HTTP {status}: {data}", status=status, payload=data)

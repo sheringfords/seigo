@@ -40,10 +40,10 @@ func TestC5ActiveHTTPRunObservationNeverMarksUncertain(t *testing.T) {
 	cfg := &config.Config{
 		Version: 1,
 		Targets: map[string]config.TargetConfig{
-			"slow": {BaseURL: upstream.URL, Timeout: "5s"},
+			"slow": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: upstream.URL, Timeout: "5s"},
 		},
 	}
-	srv := server.New(server.Options{
+	srv := server.New(server.Options{InsecureLocalDev: true,
 		Config: cfg, Store: st, Identity: id, WorkDir: dir, StateDir: dir, BackendKind: "sqlite",
 	})
 	ts := httptest.NewServer(srv)

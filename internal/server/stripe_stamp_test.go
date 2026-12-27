@@ -60,7 +60,7 @@ func TestStripeStampMakesAbsenceProvable(t *testing.T) {
 	up := httptest.NewServer(stripe)
 	defer up.Close()
 	target := func(stamp bool, effect string) config.TargetConfig {
-		return config.TargetConfig{BaseURL: up.URL, Effect: effect, DedupeRetention: map[string]string{"idempotent": "24h"}[effect],
+		return config.TargetConfig{Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: up.URL, Effect: effect, DedupeRetention: map[string]string{"idempotent": "24h"}[effect],
 			Reconcile: &config.ReconcileConfig{Driver: "stripe", BaseURL: up.URL, Resource: "refunds", StampMetadata: stamp}}
 	}
 	ts, _ := newEffectServer(t, map[string]config.TargetConfig{"on": target(true, ""), "off": target(false, ""), "idem": target(true, "idempotent")}, nil)
@@ -125,9 +125,9 @@ func TestStripeStampCannotBeErasedOrForged(t *testing.T) {
 	up := httptest.NewServer(stripe)
 	defer up.Close()
 	target := func(stamp bool, key string) config.TargetConfig {
-		return config.TargetConfig{BaseURL: up.URL, Reconcile: &config.ReconcileConfig{Driver: "stripe", BaseURL: up.URL, Resource: "refunds", StampMetadata: stamp, MetadataKey: key}}
+		return config.TargetConfig{Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: up.URL, Reconcile: &config.ReconcileConfig{Driver: "stripe", BaseURL: up.URL, Resource: "refunds", StampMetadata: stamp, MetadataKey: key}}
 	}
-	ts, _ := newEffectServer(t, map[string]config.TargetConfig{"on": target(true, ""), "off": target(false, ""), "named": target(true, "op_key"), "other": {BaseURL: up.URL}}, nil)
+	ts, _ := newEffectServer(t, map[string]config.TargetConfig{"on": target(true, ""), "off": target(false, ""), "named": target(true, "op_key"), "other": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: up.URL}}, nil)
 	for _, c := range []struct{ target, path, contentType, body string }{
 		{"on", "/v1/refunds/re_1", formType, "metadata[seigo_key]="},
 		{"on", "/v1/refunds/re_1", formType, "metadata[seigo_key]=sk1_other"},

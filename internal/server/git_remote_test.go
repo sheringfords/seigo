@@ -459,7 +459,7 @@ func TestGitRemoteIsOptIn(t *testing.T) {
 		t.Errorf("%d %s", code, body)
 	}
 	g := newGitWorld(t)
-	g.opts.Auth = AuthConfig{}
+	g.opts.Auth, g.opts.InsecureLocalDev = AuthConfig{}, true
 	open := httptest.NewServer(New(g.opts))
 	defer open.Close()
 	g.url = open.URL

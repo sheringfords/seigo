@@ -43,9 +43,9 @@ func newGrantWorld(t *testing.T) *grantWorld {
 	}))
 	t.Cleanup(up.Close)
 	w.cfg = &config.Config{Version: 1, Targets: map[string]config.TargetConfig{
-		"pay":  {BaseURL: up.URL, AllowRoutes: config.AllowList{"POST /v1/refunds", "POST /v1/held/*"}, AllowTools: config.AllowList{}, Policy: &config.PolicyConfig{RequireApprovalIf: config.StringList{"amount > 10"}}},
-		"mcp":  {BaseURL: up.URL, AllowRoutes: config.AllowList{}, AllowTools: config.AllowList{"ok", "look"}, ToolEffects: map[string]string{"look": "read_only"}},
-		"free": {BaseURL: up.URL},
+		"pay":  {BaseURL: up.URL, AllowRoutes: config.AllowList{"POST /v1/refunds", "POST /v1/held/*"}, AllowTools: config.AllowList{}, Policy: &config.PolicyConfig{Default: config.DefaultAllow, RequireApprovalIf: config.StringList{"amount > 10"}}},
+		"mcp":  {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: up.URL, AllowRoutes: config.AllowList{}, AllowTools: config.AllowList{"ok", "look"}, ToolEffects: map[string]string{"look": "read_only"}},
+		"free": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: up.URL},
 	}, AgentTargets: config.Grants{"alice": {"pay", "mcp"}, "bob": {}}}
 	w.srv = v07Server(t, Options{Config: w.cfg, Auth: AuthConfig{
 		AgentTokens:    map[string]string{"tok-alice": "alice", "tok-bob": "bob", "tok-carol": "carol"},
@@ -129,7 +129,7 @@ func TestAgentGrantsAreEnforced(t *testing.T) {
 // even if the file names the local caller.
 func TestGrantsNeedAuthentication(t *testing.T) {
 	w := newGrantWorld(t)
-	w.srv.auth = AuthConfig{}
+	w.srv.auth, w.srv.insecure = AuthConfig{}, true
 	w.cfg.AgentTargets[config.LocalPrincipal] = []string{"pay"}
 	if code, _ := w.do("", "GET", "/proxy/pay/v1/x", ""); code != http.StatusForbidden || w.arrived() != 0 {
 		t.Errorf("%d, %d arrived", code, w.arrived())

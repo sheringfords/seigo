@@ -59,7 +59,7 @@ func (e *engine) step(ctx context.Context, name string, call effect.Call) (workf
 // Real adapter, server and store; the engine is the model above.
 func TestDurableWorkflowLive(t *testing.T) {
 	ctx := context.Background()
-	seigo, world, _ := livetest.Start(t, map[string]config.TargetConfig{"tools": {}, "bank": {RequireApproval: true}})
+	seigo, world, _ := livetest.Start(t, map[string]config.TargetConfig{"tools": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}}, "bank": {RequireApproval: true}})
 	e := &engine{adapter: &workflow.Adapter{Client: livetest.Client(t, seigo, livetest.AgentToken)}, id: "order-1",
 		history: map[string]workflow.StepResult{}, crash: map[string]bool{"reserve": true}}
 	saga := &workflow.Saga{Client: livetest.Client(t, seigo, livetest.OperatorToken), TxID: "order-1"}
@@ -136,7 +136,7 @@ func TestDurableWorkflowLive(t *testing.T) {
 
 func TestSagaRecordRefusesASecondRun(t *testing.T) {
 	ctx := context.Background()
-	seigo, _, _ := livetest.Start(t, map[string]config.TargetConfig{"tools": {}})
+	seigo, _, _ := livetest.Start(t, map[string]config.TargetConfig{"tools": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}}})
 	a := &workflow.Adapter{Client: livetest.Client(t, seigo, livetest.AgentToken)}
 	saga := &workflow.Saga{Client: livetest.Client(t, seigo, livetest.OperatorToken), TxID: "tx"}
 	if err := saga.Begin(ctx); err != nil {
@@ -171,7 +171,7 @@ func TestSagaRecordRefusesASecondRun(t *testing.T) {
 // of the first ones happened, so the step must not fail: the engine would
 // compensate the steps before it and leave this effect behind.
 func TestChangedStepDoesNotFailLive(t *testing.T) {
-	seigo, world, _ := livetest.Start(t, map[string]config.TargetConfig{"tools": {}})
+	seigo, world, _ := livetest.Start(t, map[string]config.TargetConfig{"tools": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}}})
 	a := &workflow.Adapter{Client: livetest.Client(t, seigo, livetest.AgentToken)}
 	step := workflow.Step{Engine: "e", Namespace: "n", WorkflowID: "w", StepID: "pay"}
 	for _, c := range []struct{ first, changed effect.Call }{
@@ -220,7 +220,7 @@ func TestRefusalBeforeTheLookupDoesNotFailLive(t *testing.T) {
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			seigo, world, _ := livetest.Start(t, map[string]config.TargetConfig{"tools": {}})
+			seigo, world, _ := livetest.Start(t, map[string]config.TargetConfig{"tools": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}}})
 			a := &workflow.Adapter{Client: livetest.Client(t, seigo, livetest.AgentToken)}
 			if r, err := a.Run(t.Context(), step, call); err != nil || r.Directive != workflow.Complete {
 				t.Fatalf("%+v %v", r, err)
@@ -240,7 +240,7 @@ func TestRefusalBeforeTheLookupDoesNotFailLive(t *testing.T) {
 // carried out completes even if the rule came later, and a denied step had no
 // effect and may fail.
 func TestDeniedStepFailsLive(t *testing.T) {
-	seigo, world, _ := livetest.Start(t, map[string]config.TargetConfig{"tools": {Policy: &config.PolicyConfig{DenyIf: []string{"amount > 5"}}}})
+	seigo, world, _ := livetest.Start(t, map[string]config.TargetConfig{"tools": {Policy: &config.PolicyConfig{Default: config.DefaultAllow, DenyIf: []string{"amount > 5"}}}})
 	a := &workflow.Adapter{Client: livetest.Client(t, seigo, livetest.AgentToken)}
 	for i := 0; i < 2; i++ {
 		for _, c := range []effect.Call{

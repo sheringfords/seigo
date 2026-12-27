@@ -11,7 +11,7 @@ export declare class PolicyDeniedError extends SeigoError {}
 export declare class CircuitBreakerOpenError extends SeigoError {}
 
 export declare class SeigoClient {
-  constructor(baseUrl?: string);
+  constructor(baseUrl?: string, options?: { token?: string });
   proxyPost(
     target: string,
     path: string,

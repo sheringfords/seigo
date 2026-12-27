@@ -58,7 +58,7 @@ func TestPivotActionAlwaysRequiresApprovalAndFence(t *testing.T) {
 			VerifyCmd: "test -f " + log,
 			Timeout:   "5s",
 			Effect:    "pivot",
-			Policy:    &config.PolicyConfig{AutoApproveIf: config.StringList{"amount < 1000000"}},
+			Policy:    &config.PolicyConfig{Default: config.DefaultAllow, AutoApproveIf: config.StringList{"amount < 1000000"}},
 		},
 	})
 	ctx := context.Background()
@@ -89,16 +89,16 @@ func TestIdempotentActionRetriesWithoutProbeOnce(t *testing.T) {
 	keys := filepath.Join(dir, "keys.log")
 	eng, _ := newTestEngine(t, map[string]config.Action{
 		// First attempt "times out" (exit 1 => UNCERTAIN); second succeeds.
-		"refund.issue": {
+		"refund.issue": {Policy: &config.PolicyConfig{Default: config.DefaultAllow},
 			Command: `echo "$SEIGO_IDEMPOTENCY_KEY" >> ` + keys + ` && echo x >> ` + attempts + ` && test "$(wc -l < ` + attempts + `)" -ge 2`,
 			Timeout: "5s",
 			Effect:  "idempotent",
 			// Long retention: the retry lands inside IdempotentRetryWindow.
 			DedupeRetention: "24h",
 		},
-		"flaky.idem": {Command: "exit 1", Timeout: "5s", Effect: "idempotent", DedupeRetention: "24h"},
+		"flaky.idem": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, Command: "exit 1", Timeout: "5s", Effect: "idempotent", DedupeRetention: "24h"},
 		// Retention so short the probe-free window has always elapsed.
-		"stale.idem": {Command: "echo x >> " + filepath.Join(dir, "stale.log") + " && exit 1", Timeout: "5s", Effect: "idempotent", DedupeRetention: "1ns"},
+		"stale.idem": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, Command: "echo x >> " + filepath.Join(dir, "stale.log") + " && exit 1", Timeout: "5s", Effect: "idempotent", DedupeRetention: "1ns"},
 	})
 	ctx := context.Background()
 	res, err := eng.Run(ctx, engine.RunRequest{ActionName: "refund.issue", IdempotencyKey: "rf-1"})
@@ -147,20 +147,20 @@ func TestPivotNeverAutoRetriesOnConfirmedAbsent(t *testing.T) {
 	dir := t.TempDir()
 	log := filepath.Join(dir, "pivot.log")
 	eng, _ := newTestEngine(t, map[string]config.Action{
-		"wire.send": {
+		"wire.send": {Policy: &config.PolicyConfig{Default: config.DefaultAllow},
 			Command:   "echo x >> " + log + " && exit 9",
 			VerifyCmd: "true",
 			Timeout:   "5s",
 			Effect:    "pivot",
 		},
-		"user.create": {
+		"user.create": {Policy: &config.PolicyConfig{Default: config.DefaultAllow},
 			Command:          "echo y >> " + log + ".comp && exit 9",
 			VerifyCmd:        "true",
 			Timeout:          "5s",
 			Effect:           "compensatable",
 			CompensateAction: "user.delete",
 		},
-		"user.delete": {Command: "true", Timeout: "5s"},
+		"user.delete": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, Command: "true", Timeout: "5s"},
 	})
 	eng.Drivers = map[string]reconcile.Driver{
 		"wire.send":   fixedDriver{reconcile.VerdictConfirmedAbsent},
@@ -202,7 +202,7 @@ func TestAbsentRetryReevaluatesPolicy(t *testing.T) {
 	dir := t.TempDir()
 	log := filepath.Join(dir, "sent.log")
 	eng, _ := newTestEngine(t, map[string]config.Action{
-		"payout.send": {Command: "echo x >> " + log + " && exit 1", Timeout: "5s", VerifyCmd: "true"},
+		"payout.send": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, Command: "echo x >> " + log + " && exit 1", Timeout: "5s", VerifyCmd: "true"},
 	})
 	eng.Drivers = map[string]reconcile.Driver{"payout.send": fixedDriver{reconcile.VerdictConfirmedAbsent}}
 	ctx := context.Background()
@@ -212,7 +212,7 @@ func TestAbsentRetryReevaluatesPolicy(t *testing.T) {
 	}
 	// The operator tightens policy while the run is UNCERTAIN.
 	act := eng.Config.Actions["payout.send"]
-	act.Policy = &config.PolicyConfig{DenyIf: config.StringList{"amount > 1000"}}
+	act.Policy = &config.PolicyConfig{Default: config.DefaultAllow, DenyIf: config.StringList{"amount > 1000"}}
 	eng.Config.Actions["payout.send"] = act
 	r2, err := eng.Run(ctx, engine.RunRequest{ActionName: "payout.send", IdempotencyKey: "po-1", Inputs: in})
 	if !errors.Is(err, engine.ErrBlindReplayBlocked) || r2.Run.State != engine.StateUncertain || countLines(t, log) != 1 {

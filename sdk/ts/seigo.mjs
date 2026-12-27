@@ -41,13 +41,24 @@ export class CircuitBreakerOpenError extends SeigoError {
   }
 }
 
+// token is the agent's token. Give a client an operator's token only in a program
+// that no agent controls: it can approve calls. A token is not sent in clear text
+// to another machine, and fetch drops it when a redirect leaves the origin.
 export class SeigoClient {
-  constructor(baseUrl = "http://127.0.0.1:7700") {
+  #token;
+
+  constructor(baseUrl = "http://127.0.0.1:7700", { token } = {}) {
     this.baseUrl = baseUrl.replace(/\/+$/, "");
+    const { protocol, hostname } = new URL(baseUrl);
+    if (token && protocol !== "https:" && !/^(localhost|127(\.\d+){3}|\[::1\])$/.test(hostname)) {
+      throw new Error("a token needs https:// or a loopback address");
+    }
+    this.#token = token;
   }
 
   async _request(method, path, body, extraHeaders = {}) {
     const headers = { Accept: "application/json", ...extraHeaders };
+    if (this.#token) headers.Authorization = `Bearer ${this.#token}`;
     if (body !== undefined) headers["Content-Type"] = "application/json";
 
     const res = await fetch(`${this.baseUrl}/${path.replace(/^\/+/, "")}`, {
@@ -90,7 +101,7 @@ export class SeigoClient {
   }
 
   // deep adds counts, the circuit breaker and secret references, and needs an
-  // operator token when authentication is on.
+  // operator token.
   async health({ deep = false } = {}) {
     const { status, data } = await this._request("GET", deep ? "/v1/health?deep=1" : "/v1/health");
     if (status !== 200) throw new SeigoError(`health HTTP ${status}`, status, undefined, data);

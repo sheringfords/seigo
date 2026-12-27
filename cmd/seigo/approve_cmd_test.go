@@ -34,7 +34,7 @@ func TestApproveLocal(t *testing.T) {
 		}
 		defer st.Close()
 		p, err := proxy.New(proxy.Options{Scope: "bank", Store: st, Identity: id, WorkDir: wd, Config: &config.Config{Version: 1, Targets: map[string]config.TargetConfig{
-			"bank": {BaseURL: "http://127.0.0.1:1", Policy: &config.PolicyConfig{RequireApprovalIf: config.StringList{"amount > 100"}}}}}})
+			"bank": {BaseURL: "http://127.0.0.1:1", Policy: &config.PolicyConfig{Default: config.DefaultAllow, RequireApprovalIf: config.StringList{"amount > 100"}}}}}})
 		if err != nil {
 			t.Fatal(err)
 		}

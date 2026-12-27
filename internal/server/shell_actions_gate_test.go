@@ -43,7 +43,7 @@ func shellGateServer(t *testing.T, allow bool) (*Server, *httptest.Server, strin
 		"gated_shell": {Command: "touch " + marker, RequireApproval: true},
 	}}
 	var warnings bytes.Buffer
-	srv := New(Options{Config: cfg, Store: st, Identity: id, WorkDir: dir, StateDir: dir, AllowShellActions: allow, Warnings: &warnings})
+	srv := New(Options{InsecureLocalDev: true, Config: cfg, Store: st, Identity: id, WorkDir: dir, StateDir: dir, AllowShellActions: allow, Warnings: &warnings})
 	ts := httptest.NewServer(srv)
 	t.Cleanup(ts.Close)
 	return srv, ts, marker, &warnings

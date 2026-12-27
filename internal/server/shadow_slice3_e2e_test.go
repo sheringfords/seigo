@@ -674,7 +674,7 @@ func TestRemoteProfile(t *testing.T) {
 	if got := failing(); got != "app billing: target stripe is exclusive; app notify: stewards; app notify: target stripe is exclusive; app support: target stripe is exclusive; app notify: a steward can sign in" {
 		t.Errorf("%q", got)
 	}
-	w.opts.Auth = AuthConfig{}
+	w.opts.Auth, w.opts.InsecureLocalDev = AuthConfig{}, true
 	w.srv = New(w.opts)
 	if got := failing(); !strings.HasPrefix(got, "authentication; ") {
 		t.Errorf("%q", got)
@@ -698,7 +698,7 @@ func TestRiskClassifierCanOnlyTighten(t *testing.T) {
 		_, _ = io.WriteString(rw, `{"jsonrpc":"2.0","id":1,"result":{"content":[]}}`)
 	}))
 	defer up.Close()
-	target := config.TargetConfig{BaseURL: up.URL, Policy: &config.PolicyConfig{DenyIf: []string{"amount > 100"}, RequireApprovalIf: []string{"amount > 10"}}}
+	target := config.TargetConfig{BaseURL: up.URL, Policy: &config.PolicyConfig{Default: config.DefaultAllow, DenyIf: []string{"amount > 100"}, RequireApprovalIf: []string{"amount > 10"}}}
 	w.cfg.Targets["bank"] = target
 	w.cfg.RiskClassifierURL, w.cfg.RiskClassifierTimeout = classifier.URL, "2s"
 	w.srv = New(w.opts)

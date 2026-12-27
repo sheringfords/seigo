@@ -22,8 +22,8 @@ func TestTxRepairAndResolveCommands(t *testing.T) {
 	t.Setenv("SEIGO_DSN", "")
 	yaml := "version: 1\nactions:\n"
 	for _, id := range []string{"aa", "bb", "cc"} {
-		yaml += "  do-" + id + ":\n    command: \"true\"\n    verify_cmd: \"true\"\n" +
-			"  undo-" + id + ":\n    command: \"echo " + id + " >> undo.log\"\n    verify_cmd: \"test ! -e block-" + id + "\"\n"
+		yaml += "  do-" + id + ":\n    policy: { default: allow }\n    command: \"true\"\n    verify_cmd: \"true\"\n" +
+			"  undo-" + id + ":\n    policy: { default: allow }\n    command: \"echo " + id + " >> undo.log\"\n    verify_cmd: \"test ! -e block-" + id + "\"\n"
 	}
 	if err := os.WriteFile(filepath.Join(dir, "seigo.yaml"), []byte(yaml), 0o600); err != nil {
 		t.Fatal(err)

@@ -35,7 +35,7 @@ func BenchmarkDeterministicGate(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	target := config.TargetConfig{BaseURL: up.URL, Policy: &config.PolicyConfig{
+	target := config.TargetConfig{BaseURL: up.URL, Policy: &config.PolicyConfig{Default: config.DefaultAllow,
 		DenyIf:            []string{"amount > 5000", "currency != eur", "account == closed", "country == XX"},
 		RequireApprovalIf: []string{"amount > 1000", "account == new", "kind == refund", "amount < 0"},
 	}}

@@ -2,6 +2,7 @@ package proxy_test
 
 import (
 	"errors"
+	"github.com/sheringfords/seigo/internal/config"
 	"strings"
 	"testing"
 
@@ -23,7 +24,7 @@ func TestStdioPinnedManifestBlocksReadOnlyRugPull(t *testing.T) {
 	}
 	defer be.Close()
 	newProxy := func() *proxy.Proxy {
-		p, err := proxy.New(proxy.Options{Scope: "pinned", Store: be, Identity: id, ReadOnlyTools: []string{"get_balance"}})
+		p, err := proxy.New(proxy.Options{PolicyDefault: config.DefaultAllow, Scope: "pinned", Store: be, Identity: id, ReadOnlyTools: []string{"get_balance"}})
 		if err != nil {
 			t.Fatal(err)
 		}
