@@ -37,7 +37,7 @@ func chainPair(t *testing.T) (*Manager, *Worker) {
 
 func attest(t *testing.T, k *Worker) *Attestation {
 	t.Helper()
-	a := &Attestation{Schema: attestationSchema, WorkerID: k.ID, Incarnation: k.Incarnation, OrderDigest: randomHex(8)}
+	a := &Attestation{Schema: attestationSchema, WorkerID: k.ID, Incarnation: k.Incarnation, OrderDigest: testHex(8)}
 	if err := k.sign(a); err != nil {
 		t.Fatal(err)
 	}
