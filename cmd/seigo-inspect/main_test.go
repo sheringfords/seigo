@@ -239,6 +239,27 @@ func TestInspectorConfiguration(t *testing.T) {
 	}
 }
 
+// In a container the program listens on the container's own interface. The
+// browser still uses a loopback address of the host, and only that Host works.
+func TestInspectorPublishedAddress(t *testing.T) {
+	for _, c := range []struct {
+		listen, published, want string
+	}{
+		{"127.0.0.1:7701", "", "127.0.0.1:7701"},
+		{"0.0.0.0:7701", "", ""},
+		{"0.0.0.0:7701", "127.0.0.1:7701", "127.0.0.1:7701"},
+		{"0.0.0.0:7701", "127.0.0.1:8801", "127.0.0.1:8801"},
+		{"0.0.0.0:7701", "0.0.0.0:7701", ""},
+		{"0.0.0.0:7701", "localhost:7701", ""},
+		{"0.0.0.0:7701", "10.0.0.4:7701", ""},
+		{"0.0.0.0", "127.0.0.1:7701", ""},
+	} {
+		if got, err := browserHost(c.listen, c.published); (err == nil) != (c.want != "") || err == nil && got != c.want {
+			t.Errorf("%+v: %q %v", c, got, err)
+		}
+	}
+}
+
 func TestInspectorLocalAccessToken(t *testing.T) {
 	var calls atomic.Int32
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

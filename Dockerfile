@@ -25,7 +25,10 @@ WORKDIR /var/lib/seigo
 EXPOSE 7700 7701
 
 HEALTHCHECK --interval=15s --timeout=3s --start-period=5s --retries=3 \
-  CMD wget -qO- http://127.0.0.1:7700/healthz >/dev/null || exit 1
+  CMD wget -qO- http://127.0.0.1:7700/healthz >/dev/null 2>&1 || wget -qO- --no-check-certificate https://127.0.0.1:7700/healthz >/dev/null || exit 1
 
 ENTRYPOINT ["/usr/local/bin/seigo"]
+# This refuses to start as it is: a container is reached from outside, so say how
+# the tokens are protected on the way. Append --tls-cert and --tls-key, or
+# --trust-upstream-tls (see docker-compose.yml).
 CMD ["serve", "--listen", "0.0.0.0:7700", "--state", "/var/lib/seigo"]
