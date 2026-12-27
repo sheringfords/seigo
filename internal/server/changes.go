@@ -7,6 +7,7 @@ import (
 	"github.com/sheringfords/seigo/internal/change"
 	"github.com/sheringfords/seigo/internal/shadow"
 	"github.com/sheringfords/seigo/internal/store"
+	"github.com/sheringfords/seigo/internal/tx"
 )
 
 // recentChanges is how many settled changes a list shows after everything that
@@ -33,10 +34,15 @@ func (s *Server) handleListChanges(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "the changes cannot be read"})
 		return
 	}
+	sagas, err := s.txCoord.List()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "the changes cannot be read"})
+		return
+	}
 	for _, x := range sessions {
 		cs = append(cs, change.FromSession(x))
 	}
-	for _, x := range s.txCoord.List() {
+	for _, x := range sagas {
 		if s.canAccessScopedID(p, x.TxID) {
 			cs = append(cs, change.FromSaga(x))
 		}
@@ -83,8 +89,13 @@ func (s *Server) handleGetChange(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if scoped, err := s.scopeCallerID(p, id); err == nil {
-		if saga, err := s.txCoord.Get(scoped); err == nil {
+		saga, err := s.txCoord.Get(scoped)
+		if err == nil {
 			writeJSON(w, http.StatusOK, change.Detail{Change: change.FromSaga(saga), Transaction: saga})
+			return
+		}
+		if !errors.Is(err, tx.ErrTxNotFound) {
+			fail()
 			return
 		}
 	}

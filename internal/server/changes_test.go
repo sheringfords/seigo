@@ -4,10 +4,13 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"testing"
 
 	"github.com/sheringfords/seigo/internal/change"
 	"github.com/sheringfords/seigo/internal/config"
+	"github.com/sheringfords/seigo/internal/tenancy"
+	"github.com/sheringfords/seigo/internal/tx"
 )
 
 // One list shows held calls and shadow sessions, to operators of the tenant
@@ -66,4 +69,127 @@ func TestChangesList(t *testing.T) {
 	if r := w.do("operator", "GET", "/v1/changes/run_none", ""); r.code != 404 {
 		t.Errorf("unknown: %d", r.code)
 	}
+}
+
+func TestChangesNonDefaultTenantSaga(t *testing.T) {
+	w := newShadowWorld(t)
+	// Add a global operator and an operator in a tenant name requiring escaping.
+	w.opts.Auth.OperatorTokens["tok-global-op"] = "global-op"
+	w.opts.Auth.PrincipalTenants["global-op"] = "default"
+	w.opts.Auth.GlobalOperators = map[string]bool{"global-op": true}
+	w.opts.Auth.OperatorTokens["tok-corp-op"] = "corp-op"
+	w.opts.Auth.PrincipalTenants["corp-op"] = "acme corp"
+	w.srv = New(w.opts)
+
+	makeUncertain := func(tenant, bare string) string {
+		t.Helper()
+		scopedID := tenancy.Scope(tenant, bare)
+		if _, err := w.srv.txCoord.Begin(scopedID); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.srv.txCoord.AddStep(scopedID, tx.Step{ID: "s1", Action: "refund", CompensateAction: "undo_refund"}); err != nil {
+			t.Fatal(err)
+		}
+		raw, exists, err := w.srv.store.GetKV(t.Context(), "sagas", scopedID)
+		if err != nil || !exists {
+			t.Fatalf("get saga kv: exists=%v err=%v", exists, err)
+		}
+		var saga tx.Saga
+		if err := json.Unmarshal(raw, &saga); err != nil {
+			t.Fatal(err)
+		}
+		saga.State = tx.StateCompensationUncertain
+		saga.Steps["s1"].State = tx.StepCompensationUncertain
+		updated, err := json.Marshal(&saga)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := w.srv.store.UpdateKV(t.Context(), "sagas", scopedID, func([]byte, bool) ([]byte, error) { return updated, nil }); err != nil {
+			t.Fatal(err)
+		}
+		return scopedID
+	}
+
+	acmeID := makeUncertain("acme", "tx-uncertain-1")
+	corpID := makeUncertain("acme corp", "tx-uncertain-2")
+
+	// Tenant operator ("foreign-steward" in tenant "acme") sees and opens acme's saga.
+	r := w.do("foreign-steward", "GET", "/v1/changes", "")
+	if r.code != 200 {
+		t.Fatalf("list acme: %d %s", r.code, r.raw)
+	}
+	var l change.List
+	if err := json.Unmarshal(r.raw, &l); err != nil {
+		t.Fatal(err)
+	}
+	if len(l.Changes) != 1 || l.Changes[0].ID != acmeID || l.Changes[0].Tenant != "acme" || !l.Changes[0].Waits {
+		t.Fatalf("unexpected acme list: %+v", l)
+	}
+
+	escapedAcme := "/v1/changes/" + url.PathEscape(acmeID)
+	r = w.do("foreign-steward", "GET", escapedAcme, "")
+	if r.code != 200 {
+		t.Fatalf("open escaped %s: %d %s", escapedAcme, r.code, r.raw)
+	}
+	var d change.Detail
+	if err := json.Unmarshal(r.raw, &d); err != nil {
+		t.Fatal(err)
+	}
+	if d.Change.ID != acmeID || d.Transaction == nil || d.Transaction.State != tx.StateCompensationUncertain {
+		t.Fatalf("unexpected detail: %+v", d)
+	}
+
+	// Tenant with spaces requiring escaping.
+	escapedCorp := "/v1/changes/" + url.PathEscape(corpID)
+	r = w.do("", "GET", escapedCorp, "", "Authorization", "Bearer tok-corp-op")
+	if r.code != 200 {
+		t.Fatalf("open escaped corp %s: %d %s", escapedCorp, r.code, r.raw)
+	}
+	// Global operator can open both.
+	for _, path := range []string{escapedAcme, escapedCorp} {
+		if r := w.do("", "GET", path, "", "Authorization", "Bearer tok-global-op"); r.code != 200 {
+			t.Fatalf("global-op open %s: %d %s", path, r.code, r.raw)
+		}
+	}
+
+	// Default-tenant operator cannot open acme's saga.
+	if r := w.do("operator", "GET", escapedAcme, ""); r.code != 404 {
+		t.Fatalf("default-tenant operator opened acme saga: %d %s", r.code, r.raw)
+	}
+	// Unescaped slashes must not match /v1/changes/{id}.
+	if r := w.do("foreign-steward", "GET", "/v1/changes/"+acmeID, ""); r.code != 404 {
+		t.Fatalf("unescaped path matched: %d %s", r.code, r.raw)
+	}
+}
+
+func TestChangesSagaReadAndDecodeErrors(t *testing.T) {
+	t.Run("corrupt saga JSON fails inbox and detail", func(t *testing.T) {
+		w := newShadowWorld(t)
+		if err := w.srv.store.UpdateKV(t.Context(), "sagas", "tx-corrupt", func([]byte, bool) ([]byte, error) {
+			return []byte("{not-json"), nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if r := w.do("operator", "GET", "/v1/changes", ""); r.code != http.StatusInternalServerError {
+			t.Fatalf("GET /v1/changes with corrupt saga: got %d %s, want 500", r.code, r.raw)
+		}
+		if r := w.do("operator", "GET", "/v1/changes/tx-corrupt", ""); r.code != http.StatusInternalServerError {
+			t.Fatalf("GET /v1/changes/tx-corrupt: got %d %s, want 500", r.code, r.raw)
+		}
+		if r := w.do("operator", "GET", "/v1/tx", ""); r.code != http.StatusInternalServerError {
+			t.Fatalf("GET /v1/tx with corrupt saga: got %d %s, want 500", r.code, r.raw)
+		}
+	})
+
+	t.Run("failing saga backend fails inbox", func(t *testing.T) {
+		w := newShadowWorld(t)
+		// Close the underlying store so ListKV fails on the saga coordinator while
+		// confirming GET /v1/changes never returns a clean HTTP 200 empty inbox.
+		if err := w.srv.store.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if r := w.do("operator", "GET", "/v1/changes", ""); r.code != http.StatusInternalServerError {
+			t.Fatalf("GET /v1/changes with failing store: got %d %s, want 500", r.code, r.raw)
+		}
+	})
 }

@@ -61,6 +61,113 @@ func TestStatusesSayOnlyWhatIsKnown(t *testing.T) {
 	}
 }
 
+func TestFromSagaStatesAndStepEvidence(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		saga   *tx.Saga
+		status string
+		waits  bool
+		want   []string
+		forbid []string
+	}{
+		{
+			name: "open with committed irreversible pivot",
+			saga: &tx.Saga{
+				TxID:  "tenant/acme/tx-pivot",
+				State: tx.StateOpen,
+				Steps: map[string]*tx.Step{
+					"s1": {ID: "s1", Effect: "pivot", State: tx.StepCommitted},
+				},
+			},
+			status: StatusOpen,
+			want:   []string{"irreversible pivot", "forward recovery"},
+			forbid: []string{"committed steps are undone"},
+		},
+		{
+			name: "committed with pivot",
+			saga: &tx.Saga{
+				TxID:  "tx-committed-pivot",
+				State: tx.StateCommitted,
+				Steps: map[string]*tx.Step{
+					"s1": {ID: "s1", Effect: "pivot", State: tx.StepCommitted},
+				},
+			},
+			status: StatusDone,
+			want:   []string{"irreversible pivot", "effects persist"},
+			forbid: []string{"undone by their inverse"},
+		},
+		{
+			name: "completed compensation",
+			saga: &tx.Saga{
+				TxID:  "tx-comp",
+				State: tx.StateCompensated,
+				Steps: map[string]*tx.Step{
+					"s1": {ID: "s1", State: tx.StepCompensated, CompensateAction: "undo_1"},
+					"s2": {ID: "s2", State: tx.StepCompensated, CompensateAction: "undo_2"},
+				},
+			},
+			status: StatusFailed,
+			want:   []string{"compensation completed", "2 committed step(s)"},
+		},
+		{
+			name: "compensation uncertain",
+			saga: &tx.Saga{
+				TxID:  "tx-uncertain",
+				State: tx.StateCompensationUncertain,
+				Steps: map[string]*tx.Step{
+					"s1": {ID: "s1", State: tx.StepCompensated},
+					"s2": {ID: "s2", State: tx.StepCompensationUncertain},
+				},
+			},
+			status: StatusUnknown,
+			waits:  true,
+			want:   []string{"compensation outcome is uncertain", "1 step(s) compensated", "may persist"},
+			forbid: []string{"committed steps are undone"},
+		},
+		{
+			name: "compensation aborted",
+			saga: &tx.Saga{
+				TxID:  "tx-aborted",
+				State: tx.StateAborted,
+				Steps: map[string]*tx.Step{
+					"s1": {ID: "s1", State: tx.StepCommitted},
+					"s2": {ID: "s2", State: tx.StepCompensationFailed},
+				},
+			},
+			status: StatusFailed,
+			want:   []string{"compensation aborted", "1 failed compensation", "1 still committed", "uncompensated effects persist"},
+			forbid: []string{"committed steps are undone"},
+		},
+		{
+			name: "COMPENSATION_ABORTED alias",
+			saga: &tx.Saga{
+				TxID:  "tx-comp-aborted",
+				State: "COMPENSATION_ABORTED",
+				Steps: map[string]*tx.Step{
+					"s1": {ID: "s1", State: tx.StepCompensationFailed},
+				},
+			},
+			status: StatusFailed,
+			want:   []string{"compensation aborted", "uncompensated effects persist"},
+		},
+	} {
+		got := FromSaga(c.saga)
+		if got.Status != c.status || got.Waits != c.waits {
+			t.Errorf("%s: status=%q waits=%v, want status=%q waits=%v", c.name, got.Status, got.Waits, c.status, c.waits)
+		}
+		for _, w := range c.want {
+			if !strings.Contains(got.Promise, w) {
+				t.Errorf("%s: promise %q missing %q", c.name, got.Promise, w)
+			}
+		}
+		for _, f := range c.forbid {
+			if strings.Contains(got.Promise, f) {
+				t.Errorf("%s: promise %q must not contain %q", c.name, got.Promise, f)
+			}
+		}
+	}
+}
+
 func TestSecretsAndControlCharactersStayOut(t *testing.T) {
 	c := FromRun(store.RunRecord{State: store.StateFailed, ErrorSummary: "Authorization: Bearer sk_live_abcdefghijklmnop"}, nil)
 	if strings.Contains(c.Reason, "sk_live") {
@@ -127,5 +234,40 @@ func TestWaitingIsNeverHidden(t *testing.T) {
 	}
 	if _, err = Find(ctx, st, "nothing"); !errors.Is(err, ErrNotFound) {
 		t.Fatal(err)
+	}
+}
+
+type failingSagaListStore struct {
+	store.Backend
+	err error
+}
+
+func (f failingSagaListStore) ListKV(ctx context.Context, namespace string) (map[string][]byte, error) {
+	if namespace == "sagas" {
+		return nil, f.err
+	}
+	return f.Backend.ListKV(ctx, namespace)
+}
+
+func TestLocalPropagatesSagaErrors(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	sentinel := errors.New("saga store down")
+	if l, err := Local(ctx, failingSagaListStore{Backend: st, err: sentinel}, 10); !errors.Is(err, sentinel) || l != nil {
+		t.Fatalf("Local with failing saga store: got list=%v err=%v, want %v", l, err, sentinel)
+	}
+
+	if err := st.UpdateKV(ctx, "sagas", "tx-corrupt", func([]byte, bool) ([]byte, error) {
+		return []byte("{not-json"), nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if l, err := Local(ctx, st, 10); err == nil || !strings.Contains(err.Error(), "tx-corrupt") || l != nil {
+		t.Fatalf("Local with corrupt saga JSON: got list=%v err=%v", l, err)
 	}
 }
