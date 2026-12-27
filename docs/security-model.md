@@ -23,7 +23,7 @@ What follows from it:
 
 - **The switch comes before the point of no return.** An effect that cannot be
   undone (`pivot`) always needs an operator (`config.RulesFor`), whatever the
-  policy or a classifier says. A `compensatable` action must name its inverse
+  policy or a classifier allows. What the policy refuses is refused, and nobody is asked. A `compensatable` action must name its inverse
   and a way to look at the outcome.
 - **When the state is unknown, the safe action is to stop.** A run without a known
   outcome is `UNCERTAIN`: it is probed or handed to a person. Only effects that
@@ -67,14 +67,19 @@ expect.
 serve`, a lease, a budget grant or an approval. A lease that is derived from another one
 is never wider (RFC-003). Agents cannot write any of these.
 
-**`auto_approve_if` is the only rule that loosens a decision.** It lifts the approval
-that a target or action needs by default, for calls that match. It is part of the
+**Nothing is allowed by silence.** A write that no rule matches is refused. The operator's
+`policy.default` can say `require_approval` or `allow` instead, and `require_approval: true` stands for
+the former ([the table](config-v2.md#writes-that-no-rule-matches)). Reads by `GET` and the discovery of MCP tools are
+outside of it: they need a token and a grant.
+
+**`auto_approve_if` is the only rule that loosens a decision.** It lifts the approval or the refusal
+that a target or action has by default, for calls that match. It is part of the
 operator's configuration, and it is bounded:
 
 - it is read after `deny_if`, the limits and `require_approval_if`, and overrides none
   of them;
 - it cannot lift the approval of a `pivot`;
-- a missing or unreadable value does not match, so the approval stays;
+- a missing or unreadable value does not match, so the default stays;
 - a risk classifier can still ask for approval afterwards.
 
 Its parameters come from the call, so an agent can choose values that match. Write such
@@ -167,6 +172,10 @@ effect passes through Seigo, where the budget is.
 
 ### What is not promised
 
+- Crash safety is about processes that die (`SIGKILL`). Power loss, and a disk that
+  reports a write before it is safe, are tested nowhere and can lose acknowledged records.
+- Every surface but `/proxy` and `/mcp` of `seigo serve` is experimental. The
+  [README](../README.md#what-is-hardened-and-what-is-experimental) lists them.
 - Resource frontiers order the epochs of **one session**. Epoch numbers of two
   sessions say nothing about which came first, so writes of different sessions
   to one resource are not put into causal order.

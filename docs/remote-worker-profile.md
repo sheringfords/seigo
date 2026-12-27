@@ -18,7 +18,7 @@ worth stealing.
 ```yaml
 # seigo.yaml
 targets:
-  stripe: { base_url: https://api.stripe.com, effect: idempotent, dedupe_retention: 24h }
+  stripe: { base_url: https://api.stripe.com, effect: idempotent, dedupe_retention: 24h, policy: { default: allow } }
 shadow:
   apps:
     billing:

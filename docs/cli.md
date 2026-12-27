@@ -72,9 +72,9 @@ view of runs, transactions and live events.
 
 ```bash
 seigo init [--state <dir>] [--harness <claude|codex|cursor|openclaw|t3code|rex|executor> [--server <url>] [--target <name>] [--write]] [--service <launchd|systemd>]
-seigo serve [--listen 127.0.0.1:7700] [--state <dir>] [--dsn postgres://...] [--webhook <url>] [--allow-shell-actions] [--allow-local-shadow-verify] [--appa-default-budget-bits 64] [--authority-checkpoint <file>]
-seigo proxy [--scope <name>] [--state <dir>] [--principal <name>] [--session-id <id> --epoch <n>] -- <mcp-cmd> [args...]
-seigo wrap <claude|codex|cursor|generic> [--scope <name>] -- <mcp-cmd> [args...]
+seigo serve [--listen 127.0.0.1:7700] [--state <dir>] [--dsn postgres://...] [--tls-cert <pem> --tls-key <pem> [--mtls-client-ca <pem>]] [--trust-upstream-tls] [--insecure-local-dev] [--agent-uid <uid|name>] [--webhook <url>] [--allow-shell-actions] [--allow-local-shadow-verify] [--appa-default-budget-bits 64] [--authority-checkpoint <file>]
+seigo proxy [--scope <name>] [--state <dir>] [--policy-default deny|require_approval|allow] [--principal <name>] [--session-id <id> --epoch <n>] -- <mcp-cmd> [args...]
+seigo wrap <claude|codex|cursor|generic> [--scope <name>] [--policy-default deny|require_approval|allow] -- <mcp-cmd> [args...]
 seigo shadow <create|changes|verify|evidence|replay|promote|settle|status|discard|traffic|disengage|rule|rules|rule-mode|rule-summary|catches|false-reject|retire-rule|check-receipt|refresh-template> [flags] [<session>]
 seigo verifier <keygen|serve|enroll|revoke|check-sandbox> [flags]
 seigo tx <begin|step|attach|commit-step|commit|compensate|repair|resolve|status|list> [args...]
@@ -91,6 +91,15 @@ seigo evidence <keygen|sign> [flags]
 
 - `seigo doctor` names the targets that every agent token can write to without a
   capability lease. This is a warning and does not change the exit status.
+- `seigo serve` starts only with a token for an agent and another one for an operator:
+  `SEIGO_AGENT_TOKEN` and `SEIGO_OPERATOR_TOKEN`, or the variables that `seigo.yaml` names. It
+  refuses blank tokens, a token or a name that two of them share, and template placeholders. A client
+  certificate does not replace the tokens. See [operations](operations.md#start-the-server).
+- `seigo serve --insecure-local-dev` runs without tokens on a loopback IP address. Everybody who
+  reaches it is an operator. The policy still decides about each call.
+- `--allow-insecure-no-auth` was removed in version 1.5.
+- `seigo proxy --policy-default` says what happens to a write for which `seigo.yaml` says nothing.
+  Without it such a write is refused.
 - `seigo serve --authority-checkpoint <file>` keeps a small file outside the database
   that shows when the database was restored from a backup. The server then refuses to
   start until it is given `--accept-restored-database <incarnation>`, once. See
