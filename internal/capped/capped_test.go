@@ -43,3 +43,13 @@ func TestOutputKeepsNoMoreThanItsLimit(t *testing.T) {
 		t.Fatalf("4 MiB of output hold %d bytes of memory", o.buf.Cap())
 	}
 }
+
+func TestNegativeLimitKeepsNothing(t *testing.T) {
+	o := New(-1)
+	if n, err := io.WriteString(o, "abc"); n != 3 || err != nil {
+		t.Fatalf("Write = %d, %v", n, err)
+	}
+	if got := o.Text("~"); got != "~" {
+		t.Fatalf("%q", got)
+	}
+}

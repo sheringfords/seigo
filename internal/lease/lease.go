@@ -545,22 +545,6 @@ func (m *Manager) Charge(l *Lease, actx AuthContext) (refund func() error, err e
 			return nil, err
 		}
 		nowUTC := now.UTC().Format(time.RFC3339Nano)
-		// Ensure the leaf lease row exists (handles externally signed leases).
-		if _, exists, err := m.rel.GetLease(ctx, l.ID); err != nil {
-			return nil, err
-		} else if !exists {
-			raw, _ := json.Marshal(*l)
-			_ = m.rel.InsertLease(ctx, store.LeaseRow{
-				LeaseID:   l.ID,
-				ParentID:  l.ParentLeaseID,
-				LeaseJSON: string(raw),
-				UsedCalls: 0,
-				MaxCalls:  l.MaxCalls,
-				Revoked:   false,
-				ExpiresAt: l.ExpiresAt,
-				UpdatedAt: nowUTC,
-			})
-		}
 		// Every ancestor must be there, or its budget and revocation would
 		// silently not count.
 		chain, err := m.storedChain(ctx, l.ParentLeaseID, maxDelegationDepth-1)
@@ -569,6 +553,26 @@ func (m *Manager) Charge(l *Lease, actx AuthContext) (refund func() error, err e
 		}
 		if err := checkSignedAncestors(l.Ancestors, chain); err != nil {
 			return nil, err
+		}
+		// An externally signed lease gets its row here, once its ancestors are
+		// known to be there.
+		if _, exists, err := m.rel.GetLease(ctx, l.ID); err != nil {
+			return nil, err
+		} else if !exists {
+			raw, err := json.Marshal(*l)
+			if err != nil {
+				return nil, err
+			}
+			if err := m.rel.InsertLease(ctx, store.LeaseRow{
+				LeaseID:   l.ID,
+				ParentID:  l.ParentLeaseID,
+				LeaseJSON: string(raw),
+				MaxCalls:  l.MaxCalls,
+				ExpiresAt: l.ExpiresAt,
+				UpdatedAt: nowUTC,
+			}); err != nil && !errors.Is(err, store.ErrLeaseDuplicate) { // another call was first
+				return nil, err
+			}
 		}
 		persistedAncestors := make([]string, 0, len(chain)+1)
 		for _, row := range chain {
@@ -594,10 +598,15 @@ func (m *Manager) Charge(l *Lease, actx AuthContext) (refund func() error, err e
 	}
 
 	var charged []string
-	err = m.withRegistry(func(reg *leaseRegistry) error {
+	err = m.withRegistry(func(reg *leaseRegistry) (err error) {
 		charged = nil // this function can run again
 		if _, ok := reg.Records[l.ID]; !ok {
 			reg.Records[l.ID] = &leaseRecord{Lease: *l}
+			defer func() {
+				if err != nil {
+					delete(reg.Records, l.ID) // a refused lease leaves no record
+				}
+			}()
 		}
 		chain, err := collectAncestors(reg, l.ID)
 		if err != nil {

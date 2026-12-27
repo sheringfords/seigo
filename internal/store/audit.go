@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"reflect"
 	"sync"
 	"time"
 
@@ -27,21 +28,47 @@ type AuditGaps struct {
 	At        string `json:"last_at,omitempty"`
 }
 
+// plus adds the gaps of o. The last event is the later one of the two; o is
+// taken as later if their times do not say.
 func (g AuditGaps) plus(o AuditGaps) AuditGaps {
 	if o.Count == 0 {
 		return g
 	}
-	o.Count += g.Count
-	return o
+	last := o
+	if g.Count > 0 {
+		a, aErr := time.Parse(time.RFC3339Nano, g.At)
+		b, bErr := time.Parse(time.RFC3339Nano, o.At)
+		if aErr == nil && bErr == nil && a.After(b) {
+			last = g
+		}
+	}
+	last.Count = g.Count + o.Count
+	return last
+}
+
+// memoryGaps are the gaps of one backend that are not known to be in its store.
+type memoryGaps struct {
+	waiting  AuditGaps
+	inFlight AuditGaps // being written now, by one flush at a time
 }
 
 // auditState holds the gaps that are not in the store yet, by backend: a store
 // that refuses an event often refuses the count as well.
 var auditState = struct {
 	sync.Mutex
-	pending  map[Backend]AuditGaps
+	gaps     map[any]memoryGaps
+	flushes  int64 // successful ones, of all backends
 	warnings io.Writer
-}{pending: map[Backend]AuditGaps{}, warnings: os.Stderr}
+}{gaps: map[any]memoryGaps{}, warnings: os.Stderr}
+
+// auditKey is the key of be in auditState. A backend that cannot be a map key
+// shares the entry of its type.
+func auditKey(be Backend) any {
+	if reflect.ValueOf(be).Comparable() {
+		return be
+	}
+	return reflect.TypeOf(be)
+}
 
 // RecordAudit appends an event that no state change depends on, such as the
 // reason of a refusal. The refusal stands when the event cannot be written, but
@@ -59,13 +86,41 @@ func RecordAudit(ctx context.Context, be Backend, id *proof.Identity, ev proof.E
 		keepAuditGaps(be, AuditGaps{Count: 1, RunID: ev.RunID, EventType: ev.EventType, At: ev.TimestampUTC})
 		auditWarnf("event %s of run %s was not written: %v", ev.EventType, ev.RunID, err)
 	}
-	auditState.Lock()
-	gaps, ok := auditState.pending[be]
-	delete(auditState.pending, be)
-	auditState.Unlock()
-	if !ok {
-		return
+	for flushAuditGaps(ctx, be) {
 	}
+}
+
+// flushAuditGaps writes the waiting gaps of be into its store, and reports
+// whether it did. While another flush of be runs it leaves them to that one,
+// which looks again when it is done.
+func flushAuditGaps(ctx context.Context, be Backend) (written bool) {
+	key := auditKey(be)
+	auditState.Lock()
+	g := auditState.gaps[key]
+	if g.inFlight.Count > 0 || g.waiting.Count == 0 {
+		auditState.Unlock()
+		return false
+	}
+	gaps := g.waiting
+	auditState.gaps[key] = memoryGaps{inFlight: gaps}
+	auditState.Unlock()
+
+	defer func() { // also if the store panics
+		auditState.Lock()
+		defer auditState.Unlock()
+		g := auditState.gaps[key]
+		g.inFlight = AuditGaps{}
+		if written {
+			auditState.flushes++
+		} else {
+			g.waiting = gaps.plus(g.waiting)
+		}
+		if g.waiting.Count == 0 {
+			delete(auditState.gaps, key)
+		} else {
+			auditState.gaps[key] = g
+		}
+	}()
 	if err := be.UpdateKV(ctx, auditNamespace, auditGapsKey, func(cur []byte, exists bool) ([]byte, error) {
 		var stored AuditGaps
 		if exists {
@@ -75,15 +130,19 @@ func RecordAudit(ctx context.Context, be Backend, id *proof.Identity, ev proof.E
 		}
 		return json.Marshal(stored.plus(gaps))
 	}); err != nil {
-		keepAuditGaps(be, gaps)
 		auditWarnf("the count of missing events (%d) is only in memory so far: %v", gaps.Count, err)
+		return false
 	}
+	return true
 }
 
 func keepAuditGaps(be Backend, gaps AuditGaps) {
 	auditState.Lock()
 	defer auditState.Unlock()
-	auditState.pending[be] = auditState.pending[be].plus(gaps)
+	key := auditKey(be)
+	g := auditState.gaps[key]
+	g.waiting = g.waiting.plus(gaps)
+	auditState.gaps[key] = g
 }
 
 func auditWarnf(format string, args ...any) {
@@ -93,20 +152,30 @@ func auditWarnf(format string, args ...any) {
 }
 
 // ReadAuditGaps returns the gaps on record and those that are only known to this
-// process so far.
+// process so far. It leaves none out. Gaps that are being written this moment
+// can count twice.
 func ReadAuditGaps(ctx context.Context, be Backend) (AuditGaps, error) {
-	auditState.Lock()
-	pending := auditState.pending[be]
-	auditState.Unlock()
-	raw, exists, err := be.GetKV(ctx, auditNamespace, auditGapsKey)
-	if err != nil {
-		return pending, err
-	}
-	var stored AuditGaps
-	if exists {
-		if err := json.Unmarshal(raw, &stored); err != nil {
-			return pending, err
+	for try := 0; ; try++ {
+		auditState.Lock()
+		g, before := auditState.gaps[auditKey(be)], auditState.flushes
+		auditState.Unlock()
+		memory := g.inFlight.plus(g.waiting)
+		raw, exists, err := be.GetKV(ctx, auditNamespace, auditGapsKey)
+		if err != nil {
+			return memory, err
+		}
+		var stored AuditGaps
+		if exists {
+			if err := json.Unmarshal(raw, &stored); err != nil {
+				return memory, err
+			}
+		}
+		auditState.Lock()
+		same := auditState.flushes == before
+		auditState.Unlock()
+		// After a flush in between, what was in memory can be in stored as well.
+		if same || memory.Count == 0 || try == 3 {
+			return stored.plus(memory), nil
 		}
 	}
-	return stored.plus(pending), nil
 }
