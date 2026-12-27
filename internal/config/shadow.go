@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/sheringfords/seigo/internal/evidence"
+	"github.com/sheringfords/seigo/internal/testpaths"
 )
 
 // ShadowConfig configures Shadow Production: isolated rehearsals of code,
@@ -87,6 +88,11 @@ type ShadowApp struct {
 	// --allow-local-shadow-verify and an authenticated operator asks for it.
 	VerifyCommand []string `yaml:"verify_command,omitempty"`
 	VerifyTimeout string   `yaml:"verify_timeout,omitempty"` // default 5m
+	// VerifierTestPaths are the files that decide whether a candidate passes,
+	// such as tests/ and conftest.py. A candidate that adds, changes, removes
+	// or replaces one is rejected, and they are read-only while verify_command
+	// runs. A name without a slash inside is protected in every directory.
+	VerifierTestPaths []string `yaml:"verifier_test_paths,omitempty" json:",omitempty"`
 
 	Replay *ShadowReplay `yaml:"replay,omitempty"`
 
@@ -419,6 +425,18 @@ func (a ShadowApp) VerifyTimeoutDuration() (time.Duration, error) {
 	return d, nil
 }
 
+// HasTenant reports whether the tenant owns an app.
+func (c *ShadowConfig) HasTenant(tenant string) bool {
+	if c != nil {
+		for _, app := range c.Apps {
+			if app.TenantID() == tenant {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // ExclusiveTarget reports whether some app reserves the target for promotions.
 func (c *ShadowConfig) ExclusiveTarget(target string) bool {
 	if c == nil {
@@ -508,6 +526,15 @@ func (c *Config) validateShadowApp(a ShadowApp) error {
 		if a.MigrationsDir != "" && (!filepath.IsLocal(a.MigrationsDir) || filepath.Clean(a.MigrationsDir) != a.MigrationsDir) {
 			return fmt.Errorf("migrations_dir %q must be a clean relative path", a.MigrationsDir)
 		}
+		protected, err := testpaths.Parse(a.VerifierTestPaths)
+		if err != nil {
+			return fmt.Errorf("verifier_test_paths: %w", err)
+		}
+		if a.MigrationsDir != "" && protected.Match(filepath.ToSlash(a.MigrationsDir)) {
+			return fmt.Errorf("migrations_dir %q is in verifier_test_paths, so no candidate could add a migration", a.MigrationsDir)
+		}
+	} else if len(a.VerifierTestPaths) > 0 {
+		return errors.New("verifier_test_paths needs a repository")
 	} else if a.TargetRef != "" || a.MigrationsDir != "" || len(a.WriteScopes) > 0 || a.GitRemote {
 		return errors.New("target_ref, migrations_dir, write_scopes and git_remote need a repository")
 	}
