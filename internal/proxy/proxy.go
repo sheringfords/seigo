@@ -1345,7 +1345,7 @@ func (p *Proxy) handleUncertainProxyRunWithDriver(
 		}
 		if protocol.IsAmbiguousReply(existing.ErrorSummary) {
 			probeEv.Summary = fmt.Sprintf("Authoritative %s probe confirmed write absent, but the downstream reply was ambiguous; escalating to human reconciliation: %s", probeRes.Driver, probeRes.Reason)
-			_, _ = p.store.AppendEvent(ctx, p.identity, probeEv)
+			store.RecordAudit(ctx, p.store, p.identity, probeEv)
 			return toolErrorResponse(reqID, map[string]any{
 				"error":                feedback.CodeBlockedReplay,
 				"blocked_blind_replay": true,
@@ -1357,7 +1357,7 @@ func (p *Proxy) handleUncertainProxyRunWithDriver(
 		}
 		if ok, why := config.AbsentRetryAllowed(class, p.timedAbsentRetry(params.Name, existing.ActionName)); !ok {
 			probeEv.Summary = fmt.Sprintf("Authoritative %s probe confirmed write absent; escalating to human reconciliation (%s): %s", probeRes.Driver, why, probeRes.Reason)
-			_, _ = p.store.AppendEvent(ctx, p.identity, probeEv)
+			store.RecordAudit(ctx, p.store, p.identity, probeEv)
 			return toolErrorResponse(reqID, map[string]any{
 				"error":                feedback.CodeBlockedReplay,
 				"blocked_blind_replay": true,
@@ -1370,7 +1370,7 @@ func (p *Proxy) handleUncertainProxyRunWithDriver(
 		}
 		if ok, qReason := absentCounts(); !ok {
 			probeEv.Summary = fmt.Sprintf("Authoritative %s probe confirmed write absent, but automatic retry refused (%s): %s", probeRes.Driver, qReason, probeRes.Reason)
-			_, _ = p.store.AppendEvent(ctx, p.identity, probeEv)
+			store.RecordAudit(ctx, p.store, p.identity, probeEv)
 			return toolErrorResponse(reqID, map[string]any{
 				"error":                feedback.CodeBlockedReplay,
 				"blocked_blind_replay": true,
@@ -1384,7 +1384,7 @@ func (p *Proxy) handleUncertainProxyRunWithDriver(
 		return p.controlledProxyRetry(ctx, reqID, existing, params, rawLine, roundTrip, probeEv)
 
 	default:
-		_, _ = p.store.AppendEvent(ctx, p.identity, proof.Event{
+		store.RecordAudit(ctx, p.store, p.identity, proof.Event{
 			RunID:          existing.ID,
 			ActionName:     existing.ActionName,
 			IdempotencyKey: existing.IdempotencyKey,
