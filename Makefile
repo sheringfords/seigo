@@ -1,6 +1,11 @@
-.PHONY: build test race sim demo clean
+.PHONY: build test race race-server race-full mutants mutants-changed sim demo clean
 
 BIN := bin/seigo
+
+# The race detector without the C code of SQLite, translated to Go, which takes
+# most of the time. Never exclude more: see internal/conformance/race_flags_test.go.
+RACE_FLAGS := -race -gcflags=modernc.org/sqlite/lib=-race=false
+SHARDS := 4
 
 build:
 	@mkdir -p bin
@@ -10,9 +15,28 @@ test:
 	go vet ./...
 	go test -count=1 ./...
 
-race:
+# Both report the slowest tests.
+race: race-server
 	go vet ./...
-	go test -race -count=1 ./...
+	go run ./tools/testrun -- $(RACE_FLAGS) $$(go list ./... | grep -v '/internal/server$$')
+
+# internal/server, in shards that take about the same time. SHARD=2 runs one.
+race-server:
+	go run ./tools/testrun -shards $(SHARDS) $(if $(SHARD),-shard $(SHARD)) -- $(RACE_FLAGS) ./internal/server
+
+# With SQLite. The release workflow runs this.
+race-full:
+	go vet ./...
+	go test -race -count=1 -timeout 40m ./...
+
+# Every mutant. Only this is the proof.
+mutants:
+	SEIGO_MUTATION=1 go test -count=1 -timeout 0 -v -run '^TestMutantsAreKilled$$' ./internal/conformance
+
+# The mutants that the changes since SINCE can concern.
+SINCE := origin/main
+mutants-changed:
+	SEIGO_MUTATION=1 SEIGO_MUTATION_SINCE=$(SINCE) go test -count=1 -timeout 0 -v -run '^TestMutantsAreKilled$$' ./internal/conformance
 
 sim:
 	go run ./cmd/seigo-sim --seed 20260301 --schedules 5000
