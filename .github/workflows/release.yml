@@ -22,8 +22,7 @@ jobs:
           go-version-file: go.mod
       - name: Verify before release
         run: |
-          go vet ./...
-          go test -race -count=1 ./...
+          make race-full
           make sim
 
   # Only this job can sign and publish, and it runs no tests.
