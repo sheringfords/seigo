@@ -753,6 +753,28 @@ func (p *Proxy) effectRules(toolName, actionName string) (config.EffectClass, co
 	return config.EffectUnspecified, config.RulesFor(config.EffectUnspecified), 0, false
 }
 
+// timedAbsentRetry is the operator's allow_timed_absent_retry for a tool: that of
+// the entry which declares its effect, else that of any entry for it.
+func (p *Proxy) timedAbsentRetry(toolName, actionName string) bool {
+	if p.cfg == nil {
+		return false
+	}
+	t := p.cfg.Targets[p.scope]
+	if t.DeclaresEffect(toolName) {
+		return t.AllowTimedAbsentRetry
+	}
+	optIn := t.AllowTimedAbsentRetry
+	for _, name := range []string{actionName, toolName} {
+		if act, ok := p.cfg.Actions[name]; ok {
+			if strings.TrimSpace(act.Effect) != "" {
+				return act.AllowTimedAbsentRetry
+			}
+			optIn = optIn || act.AllowTimedAbsentRetry
+		}
+	}
+	return optIn
+}
+
 func (p *Proxy) toolEffect(toolName, actionName string) config.EffectClass {
 	class, _, _, _ := p.effectRules(toolName, actionName)
 	return class
@@ -1244,6 +1266,8 @@ func (p *Proxy) handleUncertainProxyRunWithDriver(
 	rawLine []byte,
 	roundTrip func(context.Context, json.RawMessage, []byte) ([]byte, error),
 ) rpcMessage {
+	class, _, retention, _ := p.effectRules(params.Name, existing.ActionName)
+	absentCounts := engine.QuietBeforeProbe(ctx, p.store, existing, class, p.callTimeout, retention, p.now)
 	probeRes := sanitizeProxyProbe(drv.Probe(ctx, reconcile.ProbeRequest{
 		RunID:          existing.ID,
 		ActionName:     existing.ActionName,
@@ -1319,7 +1343,6 @@ func (p *Proxy) handleUncertainProxyRunWithDriver(
 				"evidence": probeRes.Evidence,
 			},
 		}
-		class, rules, retention, _ := p.effectRules(params.Name, existing.ActionName)
 		if protocol.IsAmbiguousReply(existing.ErrorSummary) {
 			probeEv.Summary = fmt.Sprintf("Authoritative %s probe confirmed write absent, but the downstream reply was ambiguous; escalating to human reconciliation: %s", probeRes.Driver, probeRes.Reason)
 			_, _ = p.store.AppendEvent(ctx, p.identity, probeEv)
@@ -1332,9 +1355,8 @@ func (p *Proxy) handleUncertainProxyRunWithDriver(
 				"detail":               existing.ErrorSummary,
 			})
 		}
-		if !rules.AllowAbsentRetry {
-			// RFC-002: a pivot (irreversible) effect is never retried automatically.
-			probeEv.Summary = fmt.Sprintf("Authoritative %s probe confirmed write absent, but effect class %s forbids automatic retry; escalating to human reconciliation: %s", probeRes.Driver, class, probeRes.Reason)
+		if ok, why := config.AbsentRetryAllowed(class, p.timedAbsentRetry(params.Name, existing.ActionName)); !ok {
+			probeEv.Summary = fmt.Sprintf("Authoritative %s probe confirmed write absent; escalating to human reconciliation (%s): %s", probeRes.Driver, why, probeRes.Reason)
 			_, _ = p.store.AppendEvent(ctx, p.identity, probeEv)
 			return toolErrorResponse(reqID, map[string]any{
 				"error":                feedback.CodeBlockedReplay,
@@ -1343,10 +1365,10 @@ func (p *Proxy) handleUncertainProxyRunWithDriver(
 				"operation_key":        existing.IdempotencyKey,
 				"state":                engine.StateUncertain,
 				"effect":               string(class),
-				"detail":               fmt.Sprintf("effect class %s: CONFIRMED_ABSENT requires human reconciliation, never automatic retry", class),
+				"detail":               why,
 			})
 		}
-		if ok, qReason := config.AbsentRetryQuiescenceCheck(class, existing.CreatedAt, existing.UpdatedAt, p.now(), p.callTimeout, config.DefaultQuiescenceGrace, retention); !ok {
+		if ok, qReason := absentCounts(); !ok {
 			probeEv.Summary = fmt.Sprintf("Authoritative %s probe confirmed write absent, but automatic retry refused (%s): %s", probeRes.Driver, qReason, probeRes.Reason)
 			_, _ = p.store.AppendEvent(ctx, p.identity, probeEv)
 			return toolErrorResponse(reqID, map[string]any{

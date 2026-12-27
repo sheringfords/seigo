@@ -1612,6 +1612,7 @@ func (s *Server) handleExistingRESTRun(
 			}
 			blockedDetail = "controlled retry budget exhausted; escalate to human reconciliation"
 		} else if drv, _ := s.driverForTarget(targetName); drv != nil {
+			absentCounts := engine.QuietBeforeProbe(r.Context(), s.store, existing, uncEffect, targetTimeout(target), retentionForRun(target, existing.Inputs), s.now)
 			// H-6: Redact probe reason and evidence URL secrets BEFORE persisting or returning!
 			probeRes := redactProbeResult(drv.Probe(r.Context(), reconcile.ProbeRequest{
 				RunID: existing.ID, ActionName: existing.ActionName,
@@ -1659,12 +1660,11 @@ func (s *Server) handleExistingRESTRun(
 				if ambiguous {
 					probeEv.Summary = "probe confirmed absent, but the target's reply was ambiguous; human reconciliation required: " + probeRes.Reason
 					_, _ = s.store.AppendEvent(r.Context(), s.identity, probeEv)
-				} else if !uncRules.AllowAbsentRetry {
-					// RFC-002: a pivot (irreversible) effect is never retried automatically.
-					probeEv.Summary = fmt.Sprintf("probe confirmed absent, but effect class %s forbids automatic retry; human reconciliation required: %s", uncEffect, probeRes.Reason)
+				} else if ok, why := config.AbsentRetryAllowed(uncEffect, target.AllowTimedAbsentRetry); !ok {
+					probeEv.Summary = fmt.Sprintf("probe confirmed absent; human reconciliation required (%s): %s", why, probeRes.Reason)
 					_, _ = s.store.AppendEvent(r.Context(), s.identity, probeEv)
-					blockedDetail = fmt.Sprintf("effect class %s: CONFIRMED_ABSENT requires human reconciliation, never automatic retry", uncEffect)
-				} else if ok, qReason := config.AbsentRetryQuiescenceCheck(uncEffect, existing.CreatedAt, existing.UpdatedAt, s.now(), targetTimeout(target), config.DefaultQuiescenceGrace, retentionForRun(target, existing.Inputs)); !ok {
+					blockedDetail = why
+				} else if ok, qReason := absentCounts(); !ok {
 					// RFC-001/SeigoKernel.tla quiescence gate: refuse absence-based retry before quiescence.
 					probeEv.Summary = fmt.Sprintf("probe confirmed absent, but automatic retry refused (%s): %s", qReason, probeRes.Reason)
 					_, _ = s.store.AppendEvent(r.Context(), s.identity, probeEv)

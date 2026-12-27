@@ -604,6 +604,8 @@ func (e *Engine) handleUncertainWithDriver(
 	renderedCmd, renderedVerify config.RenderedCommand,
 	actor string,
 ) (*RunResult, error) {
+	actTimeout, _ := act.TimeoutDuration()
+	absentCounts := QuietBeforeProbe(ctx, e.Store, existing, act.EffectClass(), actTimeout, act.DedupeRetentionDuration(), e.now)
 	probeRes := sanitizeProbe(drv.Probe(ctx, reconcile.ProbeRequest{
 		RunID:          existing.ID,
 		ActionName:     existing.ActionName,
@@ -685,9 +687,8 @@ func (e *Engine) handleUncertainWithDriver(
 			Summary:        fmt.Sprintf("Authoritative %s probe confirmed write absent; permitting single controlled retry: %s", probeRes.Driver, probeRes.Reason),
 			Details:        e.probeEventDetails(probeRes),
 		}
-		if class := act.EffectClass(); !act.EffectRules().AllowAbsentRetry {
-			// RFC-002: a pivot (irreversible) effect is never retried automatically.
-			probeEv.Summary = fmt.Sprintf("Authoritative %s probe confirmed write absent, but effect class %s forbids automatic retry; escalating to human reconciliation: %s", probeRes.Driver, class, probeRes.Reason)
+		if ok, why := config.AbsentRetryAllowed(act.EffectClass(), act.AllowTimedAbsentRetry); !ok {
+			probeEv.Summary = fmt.Sprintf("Authoritative %s probe confirmed write absent; escalating to human reconciliation (%s): %s", probeRes.Driver, why, probeRes.Reason)
 			if _, err := e.Store.AppendEvent(ctx, e.Identity, probeEv); err != nil {
 				return nil, fmt.Errorf("record probe_confirmed_absent event: %w", err)
 			}
@@ -696,12 +697,11 @@ func (e *Engine) handleUncertainWithDriver(
 				Deduplicated:       true,
 				BlockedBlindReplay: true,
 				ProbeResult:        &probeRes,
-			}, fmt.Errorf("%w: run %s (effect class %s: CONFIRMED_ABSENT requires human reconciliation, never automatic retry)", ErrBlindReplayBlocked, existing.ID, class)
+			}, fmt.Errorf("%w: run %s (%s)", ErrBlindReplayBlocked, existing.ID, why)
 		}
 		// RFC-001/SeigoKernel.tla quiescence gate: refuse absence-based retry while
 		// the original effect could still be queued in flight unless idempotent within retention.
-		actTimeout, _ := act.TimeoutDuration()
-		if ok, qReason := config.AbsentRetryQuiescenceCheck(act.EffectClass(), existing.CreatedAt, existing.UpdatedAt, e.now(), actTimeout, config.DefaultQuiescenceGrace, act.DedupeRetentionDuration()); !ok {
+		if ok, qReason := absentCounts(); !ok {
 			probeEv.Summary = fmt.Sprintf("Authoritative %s probe confirmed write absent, but automatic retry refused (%s): %s", probeRes.Driver, qReason, probeRes.Reason)
 			if _, err := e.Store.AppendEvent(ctx, e.Identity, probeEv); err != nil {
 				return nil, fmt.Errorf("record probe_confirmed_absent event: %w", err)
@@ -1175,10 +1175,7 @@ func (e *Engine) Quiescent(ctx context.Context, run *store.RunRecord) error {
 			continue
 		case proof.EventDispatched:
 			// What the dispatcher used, whatever the configuration says now.
-			text, _ := ev.Details["timeout"].(string)
-			if d, err := time.ParseDuration(text); err == nil && d > 0 {
-				timeout = max(timeout, d)
-			}
+			timeout = max(timeout, dispatchedTimeout(ev))
 		}
 		if settled {
 			last, settled = ev.TimestampUTC, false
@@ -1311,6 +1308,9 @@ func (e *Engine) AutoReconcileWithDriver(ctx context.Context, runID string, over
 		return nil, fmt.Errorf("%w: action %q", ErrNoReconcileDriver, run.ActionName)
 	}
 
+	// Before the probe: what it reads while the request can still arrive does
+	// not show that the write will stay absent.
+	notQuiet := e.Quiescent(ctx, run)
 	probeRes := sanitizeProbe(drv.Probe(ctx, reconcile.ProbeRequest{
 		RunID:          run.ID,
 		ActionName:     run.ActionName,
@@ -1372,7 +1372,7 @@ func (e *Engine) AutoReconcileWithDriver(ctx context.Context, runID string, over
 
 	case reconcile.VerdictConfirmedAbsent:
 		now := e.nowUTC()
-		if err := e.Quiescent(ctx, run); err != nil {
+		if err := notQuiet; err != nil {
 			if _, aErr := e.Store.AppendEvent(ctx, e.Identity, proof.Event{
 				RunID: run.ID, ActionName: run.ActionName, IdempotencyKey: run.IdempotencyKey,
 				EventType: proof.EventProbeConfirmedAbsent, TimestampUTC: now, Actor: autoActor,

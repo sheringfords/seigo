@@ -85,7 +85,7 @@ amount is refused.
 
 A credential is `env:NAME`, `file:/path` or `vault:path#field`. A literal one is an error, and
 so are unknown keys. `policy`, `timeout`, `headers`, `ifc`, `guards`, `effect`, `tool_effects`,
-`read_only_routes`, `dedupe_retention`, `mcp_passthrough_methods` and `agent_feedback` mean
+`read_only_routes`, `dedupe_retention`, `allow_timed_absent_retry`, `mcp_passthrough_methods` and `agent_feedback` mean
 what they do in version 1.
 
 ## Writes that no rule matches

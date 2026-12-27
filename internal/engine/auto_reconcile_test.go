@@ -180,6 +180,8 @@ exit 0
 
 	eng, _ := newTestEngine(t, map[string]config.Action{
 		"migrate.apply": {Policy: &config.PolicyConfig{Default: config.DefaultAllow},
+			AllowTimedAbsentRetry: true,
+
 			Command: scriptPath,
 			Timeout: "10s",
 			Reconcile: &config.ReconcileConfig{
