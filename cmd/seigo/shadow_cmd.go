@@ -36,9 +36,14 @@ const shadowUsage = `usage:
   seigo shadow discard <session>
   seigo shadow traffic --app <app>                  (operators only)
   seigo shadow disengage (--session <id> | --run <id> --app <app> | --app <app>) --reason <code> [--note <text>] [--repro <file.json>]
-  seigo shadow rule --kind sql|api|replay [--spec <file.json>] <disengagement>
+  seigo shadow rule --kind sql|api|mcp_tool|replay [--spec <file.json>] [--mode observe|enforce] <disengagement>
   seigo shadow rules --app <app>
-  seigo shadow retire-rule <rule>                   (disengage, rule and retire-rule: stewards only)
+  seigo shadow rule-summary --app <app>             (what the rules caught, and interventions per 100 promotions)
+  seigo shadow rule-mode --mode observe|enforce <rule>
+                                                    (observe: count what the rule matches, refuse nothing)
+  seigo shadow catches <rule>                       (operators only; what the rule matched, newest first)
+  seigo shadow false-reject --catch <id> <rule>     (record that the rule should not have matched; sends nothing)
+  seigo shadow retire-rule <rule>                   (disengage, rule, rule-mode, false-reject and retire-rule: stewards only)
   seigo shadow refresh-template --app <app> [--config <seigo.yaml>]
                                                     (for branch provider pg_template: makes the golden template from
                                                     production; runs here and not on the server, with the DSNs of the file)
@@ -81,7 +86,9 @@ func runShadowCmd(args []string, stdout, stderr io.Writer) int {
 	reason := fs.String("reason", "", "reason code, lower_case (disengage)")
 	note := fs.String("note", "", "explanation for people (disengage)")
 	repro := fs.String("repro", "", "JSON file with repro_payload (disengage; default: what the session or run did)")
-	kind := fs.String("kind", "", "sql, api or replay (rule)")
+	kind := fs.String("kind", "", "sql, api, mcp_tool or replay (rule)")
+	mode := fs.String("mode", "", "observe or enforce (rule, default enforce; rule-mode)")
+	catch := fs.String("catch", "", "ID of what the rule matched, from seigo shadow catches (false-reject)")
 	spec := fs.String("spec", "", "JSON file that says what the rule forbids (rule; default: taken from the disengagement)")
 	gitRemote := fs.Bool("git-remote", false, "take the code by git push instead of a local clone (create)")
 	witness := fs.String("witness", "", "signature of the witness that you looked at (promote)")
@@ -170,10 +177,21 @@ func runShadowCmd(args []string, stdout, stderr io.Writer) int {
 		return api(http.MethodPost, "/disengagements", req)
 	case verb == "rule" && *kind != "" && len(rest) == 1:
 		req := map[string]any{"kind": *kind}
+		if *mode != "" {
+			req["mode"] = *mode
+		}
 		if !file(*spec, *kind, req) {
 			return 2
 		}
 		return api(http.MethodPost, "/disengagements/"+url.PathEscape(rest[0])+"/rule", req)
+	case verb == "rule-summary" && *app != "" && len(rest) == 0:
+		return api(http.MethodGet, "/rules/summary?app="+url.QueryEscape(*app), nil)
+	case verb == "rule-mode" && *mode != "" && len(rest) == 1:
+		return api(http.MethodPost, "/rules/"+url.PathEscape(rest[0])+"/mode", map[string]any{"mode": *mode})
+	case verb == "catches" && len(rest) == 1:
+		return api(http.MethodGet, "/rules/"+url.PathEscape(rest[0])+"/catches", nil)
+	case verb == "false-reject" && *catch != "" && len(rest) == 1:
+		return api(http.MethodPost, "/rules/"+url.PathEscape(rest[0])+"/false-rejects", map[string]any{"catch_id": *catch})
 	case verb == "retire-rule" && len(rest) == 1:
 		return api(http.MethodDelete, "/rules/"+url.PathEscape(rest[0]), nil)
 	case verb == "refresh-template" && *app != "" && len(rest) == 0:

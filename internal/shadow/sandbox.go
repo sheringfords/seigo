@@ -327,7 +327,7 @@ func (p *SandboxProfile) prepare(ctx context.Context, command []string, work str
 	var names []string
 	for _, kv := range s.env {
 		n, v, _ := strings.Cut(kv, "=")
-		if strings.HasPrefix(n, "SEIGO_SHADOW_") {
+		if strings.HasPrefix(n, "SEIGO_SHADOW_") || kv == noBytecode {
 			names = append(names, n)
 		}
 		if n == "SEIGO_SHADOW_DATABASE" && filepath.IsAbs(v) { // a file, and what SQLite puts next to it

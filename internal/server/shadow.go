@@ -67,6 +67,7 @@ func (s *Server) newShadowManager() *shadow.Manager {
 			return nil
 		},
 		Dispatch: s.dispatchShadowIntent,
+		Caught:   s.countCatches,
 		Started: func(ctx context.Context, creator, tenant string, in shadow.Intent) (keyUsed, same bool, err error) {
 			run, same, err := s.shadowRun(ctx, creator, tenant, in)
 			return run != nil, same, err

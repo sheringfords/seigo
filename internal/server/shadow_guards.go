@@ -27,6 +27,7 @@ func (s *Server) registerShadowGuardRoutes() {
 	s.mux.HandleFunc("POST /v1/shadow/disengagements", s.handleShadowDisengage)
 	s.mux.HandleFunc("POST /v1/shadow/disengagements/{id}/rule", s.handleShadowRule)
 	s.mux.HandleFunc("DELETE /v1/shadow/rules/{id}", s.handleShadowRuleRetire)
+	s.registerRuleRoutes()
 }
 
 // shadowList serves GET ?app=<app>.
@@ -113,11 +114,8 @@ func (s *Server) handleShadowDisengage(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) shadowRunRef(run *store.RunRecord, steward string) *shadow.RunRef {
-	in := shadow.Intent{Target: run.Inputs["_seigo_target"], Method: run.Inputs["_http_method"], Path: run.Inputs["_http_path"],
-		ContentType: run.Inputs["_content_type"], Body: run.Inputs["_http_body"], Key: run.IdempotencyKey}
-	if u, err := url.Parse(run.Inputs["_http_url"]); err == nil {
-		in.Query = u.RawQuery
-	}
+	c := runCall(*run) // a rule compiled from the run is asked about the same call
+	in := shadow.Intent{Target: c.Target, Method: c.Method, Path: c.Path, Query: c.Query, ContentType: c.ContentType, Body: c.Body, Key: run.IdempotencyKey}
 	return &shadow.RunRef{Author: run.PrincipalID, Intent: in, Deny: func(ctx context.Context) error {
 		if run.State != store.StateAwaitingApproval {
 			return nil // too late to refuse, but still worth a record
@@ -193,6 +191,7 @@ const (
 // Its goroutine lives only while there is something to record.
 type captureQueue struct {
 	warnings io.Writer
+	what     string // for warnings
 
 	mu      sync.Mutex
 	items   []capturedItem
@@ -204,6 +203,15 @@ type captureQueue struct {
 	moved   chan struct{} // closed when done grows, if somebody waits
 	dropped int
 	failed  bool
+
+	lostItems int // failed to record
+}
+
+// lost counts what was not recorded.
+func (q *captureQueue) lost() int {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.dropped + q.lostItems
 }
 
 type capturedItem struct {
@@ -226,7 +234,7 @@ func (q *captureQueue) add(size int, do func(context.Context) error) {
 	defer q.mu.Unlock()
 	if q.closed || len(q.items) >= maxQueuedCaptures || q.bytes+size > maxQueuedCaptureBytes {
 		if q.dropped++; q.dropped == 1 {
-			fmt.Fprintln(q.warnings, "seigo: the shadow traffic queue is full; some reads are not recorded (reported once)")
+			fmt.Fprintf(q.warnings, "seigo: the %s queue is full; some are not recorded (reported once)\n", q.what)
 		}
 		return
 	}
@@ -255,9 +263,12 @@ func (q *captureQueue) run() {
 
 		q.mu.Lock()
 		q.bytes, q.done = q.bytes-item.size, q.done+1
+		if err != nil {
+			q.lostItems++
+		}
 		if err != nil && !q.failed {
 			q.failed = true
-			fmt.Fprintf(q.warnings, "seigo: recording shadow traffic failed (reported once): %v\n", err)
+			fmt.Fprintf(q.warnings, "seigo: recording %s failed (reported once): %v\n", q.what, err)
 		}
 		if q.moved != nil {
 			close(q.moved)
@@ -291,8 +302,11 @@ func (q *captureQueue) settle(ctx context.Context) {
 // Drain records what is still queued and accepts nothing more. Call it after
 // the last request and before the store is closed.
 func (s *Server) Drain(ctx context.Context) {
-	s.shadowCaptures.mu.Lock()
-	s.shadowCaptures.closed = true
-	s.shadowCaptures.mu.Unlock()
+	for _, q := range []*captureQueue{s.shadowCaptures, s.ruleCatches} {
+		q.mu.Lock()
+		q.closed = true
+		q.mu.Unlock()
+	}
 	s.shadowCaptures.settle(ctx)
+	s.ruleCatches.settle(ctx)
 }

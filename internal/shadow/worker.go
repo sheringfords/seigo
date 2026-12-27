@@ -28,6 +28,7 @@ import (
 	"github.com/sheringfords/seigo/internal/lease"
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/reconcile"
+	"github.com/sheringfords/seigo/internal/testpaths"
 )
 
 // An external verifier (seigo verifier serve) runs a candidate's code away from
@@ -71,13 +72,16 @@ type workOrder struct {
 	Command   []string `json:"command,omitempty"`
 	TimeoutMS int64    `json:"command_timeout_ms,omitempty"`
 	// InTree runs Command in the files rather than in an empty directory.
-	InTree   bool       `json:"command_in_tree,omitempty"`
-	Replay   *replayJob `json:"replay,omitempty"`
-	Tree     *blob      `json:"tree,omitempty"`     // a tar file
-	Database *blob      `json:"database,omitempty"` // a SQLite file or a pg_dump archive
-	Driver   string     `json:"database_driver,omitempty"`
-	Nonce    string     `json:"nonce"`
-	Expires  time.Time  `json:"expires"`
+	InTree bool `json:"command_in_tree,omitempty"`
+	// Protected are the verifier_test_paths. A worker that does not know the
+	// field refuses the order.
+	Protected []string   `json:"protected_paths,omitempty"`
+	Replay    *replayJob `json:"replay,omitempty"`
+	Tree      *blob      `json:"tree,omitempty"`     // a tar file
+	Database  *blob      `json:"database,omitempty"` // a SQLite file or a pg_dump archive
+	Driver    string     `json:"database_driver,omitempty"`
+	Nonce     string     `json:"nonce"`
+	Expires   time.Time  `json:"expires"`
 	// Signature is the server's: a worker runs nothing for anybody else.
 	Signature string `json:"signature"`
 }
@@ -234,6 +238,9 @@ func (m *Manager) runOnWorker(ctx context.Context, app config.ShadowApp, s *Sess
 	}
 	if command && len(app.VerifyCommand) > 0 {
 		o.Command, o.TimeoutMS = app.VerifyCommand, limit.Milliseconds()
+		if o.InTree {
+			o.Protected = app.VerifierTestPaths
+		}
 	}
 	if len(o.Command) == 0 && job == nil {
 		return nil
@@ -258,6 +265,9 @@ func (m *Manager) runOnWorker(ctx context.Context, app config.ShadowApp, s *Sess
 		d := &reconcile.GitDriver{Repository: app.Repository, BaseRef: app.TargetRef, BaseSHA: w.BaseSHA, Branch: w.CandidateSHA,
 			Command: app.VerifyCommand, SigningKey: m.Identity.PrivateKey, AuthorityIncarnation: m.Identity.AuthorityIncarnation, Timeout: time.Until(wait),
 			Run: func(ctx context.Context, work string) (int, error) {
+				if err := sameTests(ctx, app, w.BaseSHA, work, r); err != nil {
+					return 0, err
+				}
 				if err := send(ctx, work); err != nil {
 					return 0, err
 				}
@@ -270,6 +280,9 @@ func (m *Manager) runOnWorker(ctx context.Context, app config.ShadowApp, s *Sess
 		if errors.Is(err, reconcile.ErrBaseDrift) {
 			r.fail(app.TargetRef + " moved during verification; verify again")
 			return nil
+		}
+		if errors.Is(err, errTestFiles) {
+			return nil // the report says why
 		}
 		if err != nil && (att == nil || w.Worker == nil || att.ExitCode != nil) {
 			return err
@@ -717,12 +730,7 @@ func removeAll(dir string) error {
 	if err := root.Chmod(".", 0o700); err != nil {
 		return err
 	}
-	_ = fs.WalkDir(root.FS(), ".", func(path string, d fs.DirEntry, _ error) error {
-		if d != nil && d.IsDir() { // not a link to one
-			_ = root.Chmod(path, 0o700)
-		}
-		return nil
-	})
+	testpaths.Unlock(root)
 	return os.RemoveAll(dir) // removes links, not what they lead to
 }
 
@@ -823,12 +831,12 @@ func (k *Worker) run(ctx context.Context, o *workOrder, dir string) (*Attestatio
 		}
 		out := &tail{}
 		cmdCtx, cancel := context.WithTimeout(ctx, time.Duration(o.TimeoutMS)*time.Millisecond)
-		var code int
-		if k.Profile != nil {
-			code, err = k.Profile.run(cmdCtx, o.Command, work, env, link, out)
-		} else {
-			code, err = reconcile.RunVerification(cmdCtx, k.wrap(o.Command), work, env, out)
-		}
+		code, err := withFrozenTests(o.Protected, work, env, r, func(env []string) (int, error) {
+			if k.Profile != nil {
+				return k.Profile.run(cmdCtx, o.Command, work, env, link, out)
+			}
+			return reconcile.RunVerification(cmdCtx, k.wrap(o.Command), work, env, out)
+		})
 		cancel()
 		if errors.Is(err, errSandbox) {
 			fmt.Fprintf(k.Log, "seigo verifier: %v\n", err)

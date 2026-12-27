@@ -708,7 +708,7 @@ func (p *promotion) dispatch(ctx context.Context) (complete bool, err error) {
 		if err != nil {
 			return false, p.unknown(fmt.Errorf("API call %d: %w", in.Seq, err))
 		}
-		res := m.Dispatch(ctx, s.CreatedBy, s.Tenant, s.CreatorEnrollment, in)
+		res := m.Dispatch(context.WithValue(ctx, originKey{}, Origin{s.App, s.ID}), s.CreatedBy, s.Tenant, s.CreatorEnrollment, in)
 		res.Seq, res.Target, res.Key, res.Operation = in.Seq, in.Target, in.Key, ops[i]
 		if m.crashAt(fmt.Sprintf("after-api-%d", in.Seq)) {
 			return false, errCrashed
