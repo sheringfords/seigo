@@ -4001,8 +4001,8 @@ var mutants = []mutant{
 	{
 		name: "a read-only Studio decides", invariant: "I4",
 		file: "internal/studio/studio.go",
-		old:  "if s.opts.ReadOnly {",
-		new:  "if false {",
+		old:  "if s.opts.ReadOnly {\n\t\trefuse(w, http.StatusForbidden, \"this Studio is read-only\")\n\t\treturn\n\t}\n\ts.decide(w, r, id, action, in)",
+		new:  "if false {\n\t\trefuse(w, http.StatusForbidden, \"this Studio is read-only\")\n\t\treturn\n\t}\n\ts.decide(w, r, id, action, in)",
 		pkg:  "./internal/studio", run: "^TestLogin$",
 	},
 	{
