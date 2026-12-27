@@ -1932,6 +1932,10 @@ func (s *Server) dispatchRESTClaimed(
 		g.write(w, run.ID)
 		return
 	}
+	// The session's cached reads are older than this write from here on. Again
+	// after it: the session may have entered another epoch in between.
+	s.forgetSessionReads(ctx, run)
+	defer s.forgetSessionReads(ctx, run)
 	bodyBytes, stampNote, err := applyStripeStamp(run, bodyBytes)
 	if err != nil {
 		finCtx, finCancel := context.WithTimeout(ctx, 5*time.Second)
