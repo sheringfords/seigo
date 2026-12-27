@@ -1287,12 +1287,14 @@ Tests ran on macOS with SQLite, and the store also with PostgreSQL (a throwaway 
 | **Rules only tighten.** A policy's denial and approval stay, an observed rule changes no answer, and an unknown mode refuses. | `server.TestLiveRulesOnlyTighten`, `rules.TestEngine`, `store.TestUpgradeKeepsRulesEnforced` | real | |
 | **A tenant's rules, counters and catches are its own**, and only stewards of the app change them. | `server.TestLiveRulesStayInTheirTenant`, `…OnlyStewardsChangeRules`, `rules.TestEngine`, `store.TestShadowStoreSQLite`, `…ShadowStorePostgres` | real | |
 | **What cannot be decided is refused**: arguments that are missing, malformed, repeated or hidden in a batch, and rules that cannot be read. | `rules.TestMCPRuleMatch`, `…Engine`, `server.TestLiveRulesUnreadable`, `…LiveRulesLostAtDispatch` | real | A tool that takes one value under two argument names needs a rule for each. |
-| **The same rule holds in a session.** A promotion obeys the rules of its own app. | `server.TestMCPRuleInShadow`, `…PromotionObeysItsOwnApp` | real | |
-| **Counters lose nothing under concurrent writers, and no call waits for them.** | `store.TestShadowStoreSQLite`, `…ShadowStorePostgres`, `server.TestRuleCountersNeverDelayACall` | real | What is queued when the process is killed is lost. |
+| **The same rule holds in a session.** A promotion obeys the call rules of every app of its tenant: at verification, before it starts, and before each call. | `server.TestMCPRuleInShadow`, `…PromotionObeysTheRulesOfEveryApp`, `…DispatchOfAPromotionObeysEveryRule` | real | |
+| **A rule outlives its app.** Taking the app out of the configuration ends no rule. | `server.TestLiveRulesOutliveTheirApp`, `proxy.TestStdioRules` | real | Nobody can retire it until the app is back. |
+| **Counters lose nothing under concurrent writers, and no call waits for them** or for a terminal that does not read. | `store.TestShadowStoreSQLite`, `…ShadowStorePostgres`, `server.TestRuleCountersNeverDelayACall`, `proxy.TestStdioCountersNeverDelayACall`, `backlog.TestStuckWarningsHoldUpNobody`, `…FlushGivesUp` | real | What is queued when the process is killed is lost. A call that is tried again after 1000 others counts twice. |
 | **A candidate cannot change a protected test** by editing, deleting, renaming, a link, a link above it, a submodule, a package of the same name, other letters or `.gitattributes`. None of its code runs then. | `server.TestCandidateCannotChangeProtectedTests`, `…AttributesCannotRewriteProtectedTests`, `testpaths.TestMatch`, `…Compare`, `…ParseRefuses` | real Git | |
+| **A protected path that names nothing fails the verification**, unless the operator listed it as missing. | `server.TestProtectedPathMustExist`, `testpaths.TestUnmatched`, `config.TestVerifierAbsentTestPathsConfig` | real Git | A typing error in `verifier_absent_test_paths` is not seen. |
 | **Code that runs beside a protected test cannot change it unseen**, here or on an external verifier. | `server.TestRunningCodeCannotTouchProtectedTests`, `…VerifierProtectsTests`, `testpaths.TestFreeze` | real files on APFS | Not run on Linux, in a container or with a sandbox user of its own. Tampering in the memory of the test program is not seen. Nor is a file that is added and removed again. |
 
-32 mutants were added for these properties.
+39 mutants were added for these properties.
 
 ## 3. Integration evidence
 

@@ -132,7 +132,8 @@ shadow:
       target_ref: refs/heads/main
       migrations_dir: migrations
       verify_command: ["python3", "-m", "unittest"]
-      verifier_test_paths: [tests/, unittest.py]
+      verifier_test_paths: [tests/]
+      verifier_absent_test_paths: [unittest.py]
       database:
         driver: postgres
         dsn_env: BILLING_DSN
