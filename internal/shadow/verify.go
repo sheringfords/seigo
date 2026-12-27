@@ -143,7 +143,7 @@ func (m *Manager) runVerification(ctx context.Context, app config.ShadowApp, s *
 	}
 	// Read once, before the long steps: a rule added meanwhile makes the
 	// digest stale, and promotion then refuses.
-	rules, rulesDigest, err := m.rulesInForce(ctx, s.Tenant, s.App)
+	rules, rulesDigest, err := m.rulesInForce(ctx, app, s.Tenant, s.App)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -164,6 +164,9 @@ func (m *Manager) runVerification(ctx context.Context, app config.ShadowApp, s *
 		}
 		if w.CombinedTree == "" {
 			return r, nil, changes, nil // nothing to test
+		}
+		if err := protectTests(ctx, app, r, w); err != nil {
+			return nil, nil, nil, err
 		}
 		if changesFromCode(s, app) {
 			files, err := reconcile.NewMigrations(ctx, app.Repository, w.BaseSHA, w.CombinedTree, app.MigrationsDir)
@@ -229,9 +232,11 @@ func (m *Manager) runVerification(ctx context.Context, app config.ShadowApp, s *
 		env, copyDB = b.Access.env(), b.Access
 	}
 	w.OwnersBefore = s.Owners
-	if err := checkRules(rules, app, changes, s.Intents, r); err != nil {
+	matched, err := checkRules(rules, app, changes, s.Intents, r)
+	if err != nil {
 		return nil, nil, nil, err
 	}
+	m.caught(s, matched)
 	if len(r.Failures) > 0 { // do not run candidate code for a rejected change
 		return r, nil, changes, nil
 	}
@@ -261,6 +266,7 @@ func (m *Manager) runVerification(ctx context.Context, app config.ShadowApp, s *
 			}
 		}
 	}
+	m.caught(s, caughtByReplay(rules, r))
 	if len(r.Failures) > 0 {
 		return r, nil, changes, nil
 	}
@@ -473,6 +479,16 @@ func (m *Manager) runCommand(ctx context.Context, app config.ShadowApp, s *Sessi
 		d := &reconcile.GitDriver{Repository: app.Repository, BaseRef: app.TargetRef, BaseSHA: w.BaseSHA, Branch: w.CandidateSHA,
 			Command: app.VerifyCommand, SigningKey: m.Identity.PrivateKey, AuthorityIncarnation: m.Identity.AuthorityIncarnation,
 			Timeout: limit, Env: env, Output: out}
+		if len(app.ProtectedPaths()) > 0 {
+			d.Run = func(ctx context.Context, work string) (int, error) {
+				if err := sameTests(ctx, app, w.BaseSHA, work, r); err != nil {
+					return 0, err
+				}
+				return withFrozenTests(app.ProtectedPaths(), work, env, r, func(env []string) (int, error) {
+					return reconcile.RunVerification(ctx, app.VerifyCommand, work, env, out)
+				})
+			}
+		}
 		w.Build, err = d.Check(ctx)
 		if errors.Is(err, reconcile.ErrBaseDrift) {
 			r.fail(app.TargetRef + " moved during verification; verify again")
@@ -499,6 +515,9 @@ func (m *Manager) runCommand(ctx context.Context, app config.ShadowApp, s *Sessi
 		code, err = reconcile.RunVerification(cmdCtx, app.VerifyCommand, work, env, out)
 	}
 	r.Output = out.text()
+	if errors.Is(err, errTestFiles) {
+		return nil // the report says why
+	}
 	if err != nil { // did not start, or ran out of time
 		r.fail("the verification command did not finish")
 		return nil

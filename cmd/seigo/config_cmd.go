@@ -154,6 +154,20 @@ func explain(w io.Writer, e *config.Explanation) {
 	if len(e.Targets) == 0 {
 		p("  none\n")
 	}
+	if len(e.ShadowApps) > 0 {
+		p("\nShadow apps\n")
+	}
+	for _, a := range e.ShadowApps {
+		p("  %s (tenant %s)\n", a.Name, a.Tenant)
+		p("    stewards:            %s\n", list(a.Stewards, "none"))
+		if len(a.Command) > 0 {
+			p("    verified by:         %s\n", strings.Join(a.Command, " "))
+			p("    verifier_test_paths: %s\n", list(a.TestPaths, "none"))
+			if len(a.AbsentTestPaths) > 0 {
+				p("    verifier_absent_test_paths: %s\n", list(a.AbsentTestPaths, "none"))
+			}
+		}
+	}
 	p("\nSecrets (where they are expected; values are never shown)\n")
 	for _, s := range e.Secrets {
 		p("  %-34s %-12s %s\n", s.Source, s.Status, s.For)

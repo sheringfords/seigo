@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/sheringfords/seigo/internal/evidence"
+	"github.com/sheringfords/seigo/internal/testpaths"
 )
 
 // ShadowConfig configures Shadow Production: isolated rehearsals of code,
@@ -87,6 +88,15 @@ type ShadowApp struct {
 	// --allow-local-shadow-verify and an authenticated operator asks for it.
 	VerifyCommand []string `yaml:"verify_command,omitempty"`
 	VerifyTimeout string   `yaml:"verify_timeout,omitempty"` // default 5m
+	// VerifierTestPaths are the files that decide whether a candidate passes,
+	// such as tests/ and conftest.py. A candidate that adds, changes, removes
+	// or replaces one is rejected, and they are read-only while verify_command
+	// runs. A name without a slash inside is protected in every directory.
+	// Each entry must name something in target_ref, or verification fails.
+	VerifierTestPaths []string `yaml:"verifier_test_paths,omitempty" json:",omitempty"`
+	// VerifierAbsentTestPaths are protected in the same way, but the repository
+	// need not have them. unittest.py is one: it would replace Python's own.
+	VerifierAbsentTestPaths []string `yaml:"verifier_absent_test_paths,omitempty" json:",omitempty"`
 
 	Replay *ShadowReplay `yaml:"replay,omitempty"`
 
@@ -419,6 +429,11 @@ func (a ShadowApp) VerifyTimeoutDuration() (time.Duration, error) {
 	return d, nil
 }
 
+// ProtectedPaths are the test paths that no candidate may change or add.
+func (a ShadowApp) ProtectedPaths() []string {
+	return slices.Concat(a.VerifierTestPaths, a.VerifierAbsentTestPaths)
+}
+
 // ExclusiveTarget reports whether some app reserves the target for promotions.
 func (c *ShadowConfig) ExclusiveTarget(target string) bool {
 	if c == nil {
@@ -508,6 +523,20 @@ func (c *Config) validateShadowApp(a ShadowApp) error {
 		if a.MigrationsDir != "" && (!filepath.IsLocal(a.MigrationsDir) || filepath.Clean(a.MigrationsDir) != a.MigrationsDir) {
 			return fmt.Errorf("migrations_dir %q must be a clean relative path", a.MigrationsDir)
 		}
+		for key, list := range map[string][]string{"verifier_test_paths": a.VerifierTestPaths, "verifier_absent_test_paths": a.VerifierAbsentTestPaths} {
+			if _, err := testpaths.Parse(list); err != nil {
+				return fmt.Errorf("%s: %w", key, err)
+			}
+		}
+		protected, err := testpaths.Parse(a.ProtectedPaths())
+		if err != nil {
+			return err
+		}
+		if a.MigrationsDir != "" && protected.Match(filepath.ToSlash(a.MigrationsDir)) {
+			return fmt.Errorf("migrations_dir %q is a protected test path, so no candidate could add a migration", a.MigrationsDir)
+		}
+	} else if len(a.ProtectedPaths()) > 0 {
+		return errors.New("verifier_test_paths and verifier_absent_test_paths need a repository")
 	} else if a.TargetRef != "" || a.MigrationsDir != "" || len(a.WriteScopes) > 0 || a.GitRemote {
 		return errors.New("target_ref, migrations_dir, write_scopes and git_remote need a repository")
 	}

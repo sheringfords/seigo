@@ -25,6 +25,9 @@ type stdioWorld struct {
 	id   *proof.Identity
 	sent []string // arguments of each tools/call that arrived
 	now  func() time.Time
+	apps *config.ShadowConfig
+	be   store.Backend // instead of st, if it is set
+	warn io.Writer
 	// answer returns the members after the id of the answer to a tools/call.
 	answer func(tool string) string
 }
@@ -67,8 +70,12 @@ func (a told) says(directive, code string) bool {
 func (w *stdioWorld) session(target config.TargetConfig, lines ...string) []told {
 	w.t.Helper()
 	target.BaseURL = "http://127.0.0.1:1"
-	p, err := proxy.New(proxy.Options{Scope: "svc", Store: w.st, Identity: w.id, WorkDir: w.dir, CallTimeout: 2 * time.Second, Now: w.now,
-		Config: &config.Config{Version: 1, Targets: map[string]config.TargetConfig{"svc": target}}})
+	var be store.Backend = w.st
+	if w.be != nil {
+		be = w.be
+	}
+	p, err := proxy.New(proxy.Options{Scope: "svc", Store: be, Warnings: w.warn, Identity: w.id, WorkDir: w.dir, CallTimeout: 2 * time.Second, Now: w.now,
+		Config: &config.Config{Version: 1, Shadow: w.apps, Targets: map[string]config.TargetConfig{"svc": target}}})
 	if err != nil {
 		w.t.Fatal(err)
 	}

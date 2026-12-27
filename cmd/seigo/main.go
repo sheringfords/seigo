@@ -38,7 +38,7 @@ import (
 )
 
 // version is overridable at build time via -ldflags "-X main.version=..."
-var version = "1.4.0-dev"
+var version = "1.5.0-dev"
 
 var (
 	globalStateDir   string
@@ -684,6 +684,7 @@ func cmdProxy(args []string) int {
 		Guard:                guard.Request{AgentID: resolvedAgentID, SessionID: session, Epoch: *epochFlag, BranchID: branch, ResourceKey: strings.TrimSpace(*resourceFlag)},
 		Principal:            *principalFlag,
 		Notifier:             notifier,
+		Warnings:             os.Stderr,
 		Store:                st,
 		Identity:             id,
 	})

@@ -27,6 +27,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sheringfords/seigo/internal/backlog"
 	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/guard"
 	"github.com/sheringfords/seigo/internal/proof"
@@ -116,9 +117,9 @@ func TestShadowCaptureNeverDelaysARead(t *testing.T) {
 	w.withReplay(func(r *config.ShadowReplay) { r.MaxSamples = 1000 })
 	q := w.srv.shadowCaptures
 	var warned bytes.Buffer
-	q.warnings = &warned
+	q.Warnings = &warned
 	release := make(chan struct{})
-	q.add(0, func(context.Context) error { <-release; return errors.New("disk full") }) // a store that hangs
+	q.Add(0, func(context.Context) error { <-release; return errors.New("disk full") }) // a store that hangs
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -140,29 +141,27 @@ func TestShadowCaptureNeverDelaysARead(t *testing.T) {
 	// A full queue drops, by number and by size, and still does not wait.
 	var ran atomic.Int64
 	count := func(context.Context) error { ran.Add(1); return nil }
-	q.add(maxQueuedCaptureBytes+1, count)
-	for range 2 * maxQueuedCaptures {
-		q.add(1, count)
+	q.Add(backlog.MaxBytes+1, count)
+	for range 2 * backlog.MaxItems {
+		q.Add(1, count)
 	}
-	q.mu.Lock()
-	waiting, dropped := len(q.items), q.dropped
-	q.mu.Unlock()
-	if waiting != maxQueuedCaptures || dropped != 1+maxQueuedCaptures+5+0 {
+	waiting, dropped := q.Waiting(), q.Lost()
+	if waiting != backlog.MaxItems || dropped != 1+backlog.MaxItems+5+0 {
 		t.Errorf("%d wait, %d dropped", waiting, dropped)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
-	q.settle(ctx) // gives up
+	q.Settle(ctx) // gives up
 	cancel()
 	close(release)
 	w.srv.Drain(context.Background())
-	if n := ran.Load(); n != maxQueuedCaptures-5 {
+	if n := ran.Load(); n != backlog.MaxItems-5 {
 		t.Errorf("drained %d items", n)
 	}
 	if items, err := w.store().ListShadowTraffic(context.Background(), "default", "billing"); err != nil || len(items) != 5 {
 		t.Errorf("%d samples, %v", len(items), err)
 	}
-	q.add(1, count)
-	if q.settle(context.Background()); ran.Load() != maxQueuedCaptures-5 {
+	q.Add(1, count)
+	if q.Settle(context.Background()); ran.Load() != backlog.MaxItems-5 {
 		t.Error("the queue took an item after the drain")
 	}
 	if s := warned.String(); strings.Count(s, "disk full") != 1 || strings.Count(s, "queue is full") != 1 {

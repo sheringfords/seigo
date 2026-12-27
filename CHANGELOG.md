@@ -1,5 +1,38 @@
 # Changelog
 
+## 1.5.0
+
+**Before you upgrade:** rules of the kind `api` that stewards made so far held in shadow sessions only. They now also
+refuse live calls of the tenant through `/proxy` and `/mcp`. List them with `seigo shadow rules --app <app>`. To
+try one on live traffic first, set `seigo shadow rule-mode --mode observe <rule>` right after the upgrade, or
+retire it before. In the mode `observe` a rule does not stop shadow sessions either.
+
+### Added
+
+- **Rules hold on live traffic.** What a steward learned from an intervention is asked for each call to `/proxy`
+  and `/mcp` and in the stdio proxy: on arrival, at approval and right before dispatch. A rule can only
+  refuse, and holds until a steward retires it, also when its app leaves `seigo.yaml`. A promotion obeys the call rules of
+  every app of the tenant. See [docs/shadow-rules.md](docs/shadow-rules.md).
+- **`observe` and `enforce`.** A rule can first count what it would refuse. Only stewards change the mode.
+- **Rules for MCP tools.** The kind `mcp_tool` looks at target, tool and arguments. Arguments that are missing or cannot be
+  read count as forbidden.
+- **How well rules do.** Each rule has its origin and counts what it blocked, what it observed and what a steward
+  called wrong. `seigo shadow rule-summary` adds the interventions per 100 promotions.
+- **`verifier_test_paths`.** A candidate that changes, deletes or links the tests that judge it is rejected, and the
+  files are read-only while the verification command runs, also on an external verifier. An external
+  verifier needs this version, or it refuses the order. A path that names nothing in the target branch fails the
+  verification. List files that are meant to be missing, such as `unittest.py`, under `verifier_absent_test_paths`.
+- `seigo config explain` shows the shadow apps and their protected tests.
+- Error codes `rule_denied`, `rules_unavailable` and `rules_unavailable_at_dispatch`.
+- 39 more mutants (670 in total). See evidence §2.23 for tests and gaps.
+
+### Changed
+
+- Every call through `/proxy`, `/mcp` and the stdio proxy reads the rules of its tenant from the store. If that fails, the
+  call is refused with `rules_unavailable`, reads included.
+- Migration v14 adds the mode and the counters of rules. Existing rules keep refusing. Upgrade all servers
+  that share a database together: an older one does not ask the rules on live calls, and enforces observed ones.
+
 ## 1.4.0
 
 ### Added

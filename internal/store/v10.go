@@ -61,6 +61,9 @@ type ShadowTraffic struct {
 type ShadowRecord struct {
 	Tenant, App, ID, CreatedAt, JSON string
 	RetiredBy, RetiredAt             string
+	// Mode is enforce or observe, for rules only. It counts as enforce when it
+	// is anything else than observe.
+	Mode, ModeBy, ModeAt string
 }
 
 // ErrShadowPinnedFull means that an app holds the most pinned traffic allowed.
@@ -68,6 +71,8 @@ var ErrShadowPinnedFull = errors.New("store: too many pinned traffic fixtures")
 
 // ShadowStore is implemented by both backends.
 type ShadowStore interface {
+	RuleStore
+
 	// PutShadowTraffic stores t. A captured sample never replaces a pinned one,
 	// and at most keep captured samples stay per app: when there are more, the
 	// oldest of the principals that recorded the most go first, so that one
@@ -249,13 +254,20 @@ func shadowExec(ctx context.Context, write shadowRunner, q string, args ...any) 
 }
 
 const (
-	selectDisengagements = `SELECT app, id, created_at, record_json, '', '' FROM shadow_disengagements WHERE tenant_id = $1 `
-	selectShadowRules    = `SELECT app, id, created_at, rule_json, retired_by, retired_at FROM shadow_rules WHERE tenant_id = $1 `
+	selectDisengagements = `SELECT app, id, created_at, record_json, '', '', '', '', '' FROM shadow_disengagements WHERE tenant_id = $1 `
+	selectShadowRules    = `SELECT app, id, created_at, rule_json, retired_by, retired_at, mode, mode_by, mode_at FROM shadow_rules WHERE tenant_id = $1 `
 	insertDisengagement  = `INSERT INTO shadow_disengagements (tenant_id, app, id, created_at, record_json) VALUES ($1, $2, $3, $4, $5)`
-	insertShadowRule     = `INSERT INTO shadow_rules (tenant_id, app, id, created_at, rule_json) VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING`
+	insertShadowRule     = `INSERT INTO shadow_rules (tenant_id, app, id, created_at, rule_json, mode) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING`
 	deleteShadowTraffic  = `DELETE FROM shadow_traffic WHERE tenant_id = $1 AND app = $2 AND id = $3`
 	retireShadowRule     = `UPDATE shadow_rules SET retired_by = $3, retired_at = $4 WHERE tenant_id = $1 AND id = $2 AND retired_at = ''`
 )
+
+func ruleMode(mode string) string {
+	if mode == "" {
+		return "enforce"
+	}
+	return mode
+}
 
 func shadowRecords(ctx context.Context, read shadowRunner, q, tenant, arg string) ([]ShadowRecord, error) {
 	var out []ShadowRecord
@@ -263,7 +275,7 @@ func shadowRecords(ctx context.Context, read shadowRunner, q, tenant, arg string
 		out = nil
 		return tx.query(ctx, q, func(scan func(...any) error) error {
 			r := ShadowRecord{Tenant: tenant}
-			if err := scan(&r.App, &r.ID, &r.CreatedAt, &r.JSON, &r.RetiredBy, &r.RetiredAt); err != nil {
+			if err := scan(&r.App, &r.ID, &r.CreatedAt, &r.JSON, &r.RetiredBy, &r.RetiredAt, &r.Mode, &r.ModeBy, &r.ModeAt); err != nil {
 				return err
 			}
 			out = append(out, r)
@@ -303,7 +315,7 @@ func (s *Store) ListShadowDisengagements(ctx context.Context, tenant, app string
 	return shadowRecords(ctx, s.shadowRead, selectDisengagements+`AND app = $2 ORDER BY created_at DESC, id`, tenant, app)
 }
 func (s *Store) AddShadowRule(ctx context.Context, r ShadowRecord) (bool, error) {
-	return shadowExec(ctx, s.shadowWrite, insertShadowRule, r.Tenant, r.App, r.ID, r.CreatedAt, r.JSON)
+	return shadowExec(ctx, s.shadowWrite, insertShadowRule, r.Tenant, r.App, r.ID, r.CreatedAt, r.JSON, ruleMode(r.Mode))
 }
 func (s *Store) GetShadowRule(ctx context.Context, tenant, id string) (ShadowRecord, error) {
 	return oneShadowRecord(shadowRecords(ctx, s.shadowRead, selectShadowRules+`AND id = $2`, tenant, id))
@@ -335,7 +347,7 @@ func (p *PostgresStore) ListShadowDisengagements(ctx context.Context, tenant, ap
 	return shadowRecords(ctx, p.shadowRead, selectDisengagements+`AND app = $2 ORDER BY created_at DESC, id`, tenant, app)
 }
 func (p *PostgresStore) AddShadowRule(ctx context.Context, r ShadowRecord) (bool, error) {
-	return shadowExec(ctx, p.shadowWrite, insertShadowRule, r.Tenant, r.App, r.ID, r.CreatedAt, r.JSON)
+	return shadowExec(ctx, p.shadowWrite, insertShadowRule, r.Tenant, r.App, r.ID, r.CreatedAt, r.JSON, ruleMode(r.Mode))
 }
 func (p *PostgresStore) GetShadowRule(ctx context.Context, tenant, id string) (ShadowRecord, error) {
 	return oneShadowRecord(shadowRecords(ctx, p.shadowRead, selectShadowRules+`AND id = $2`, tenant, id))

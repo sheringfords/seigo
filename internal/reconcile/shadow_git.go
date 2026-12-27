@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/sheringfords/seigo/internal/gitfence"
+	"github.com/sheringfords/seigo/internal/testpaths"
 )
 
 // Git helpers of Shadow Production. The candidate repository is written by an
@@ -84,6 +85,27 @@ func ChangedPaths(ctx context.Context, repo, base, tree string) ([]string, error
 		return nil, errors.New("shadow: cannot compare the candidate with its base")
 	}
 	return strings.FieldsFunc(string(out), func(r rune) bool { return r == 0 }), nil
+}
+
+// TreeFiles lists every file, link and submodule of a tree by its path.
+func TreeFiles(ctx context.Context, repo, tree string) (map[string]testpaths.Entry, error) {
+	out, err := gitRunRaw(ctx, repo, "ls-tree", "-r", "-z", "--full-tree", tree)
+	if err != nil {
+		return nil, errors.New("shadow: cannot list the files of a tree")
+	}
+	files := map[string]testpaths.Entry{}
+	for _, line := range strings.Split(strings.TrimRight(string(out), "\x00"), "\x00") {
+		if line == "" {
+			continue // an empty tree
+		}
+		meta, name, ok := strings.Cut(line, "\t")
+		f := strings.Fields(meta) // mode type oid
+		if !ok || len(f) != 3 {
+			return nil, errors.New("shadow: cannot read the files of a tree")
+		}
+		files[name] = testpaths.Entry{Mode: f[0], OID: f[2]}
+	}
+	return files, nil
 }
 
 // CheckScopes fails when the change from base to tree touches anything outside

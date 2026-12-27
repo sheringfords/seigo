@@ -27,6 +27,7 @@ type Explanation struct {
 	Agents      []PrincipalAccess `json:"agents"`
 	Operators   []PrincipalAccess `json:"operators"`
 	Targets     []TargetSummary   `json:"targets"`
+	ShadowApps  []ShadowSummary   `json:"shadow_apps,omitempty"`
 	Secrets     []SecretPlace     `json:"secrets"`
 	Defaults    []Note            `json:"defaults"`
 	Warnings    []string          `json:"warnings"`
@@ -58,6 +59,18 @@ type TargetSummary struct {
 	CredentialReads bool     `json:"credential_on_reads"`
 	ShadowOnly      bool     `json:"shadow_only,omitempty"`
 	Agents          []string `json:"agents"`
+}
+
+// ShadowSummary is one shadow app: who promotes, and what judges a candidate.
+type ShadowSummary struct {
+	Name     string   `json:"name"`
+	Tenant   string   `json:"tenant"`
+	Stewards []string `json:"stewards"`
+	Command  []string `json:"verify_command,omitempty"`
+	// TestPaths are the verifier_test_paths, which no candidate may change.
+	TestPaths []string `json:"verifier_test_paths,omitempty"`
+	// AbsentTestPaths are those that the repository need not have.
+	AbsentTestPaths []string `json:"verifier_absent_test_paths,omitempty"`
 }
 
 // SecretPlace is one place where a secret is expected. The value never appears.
@@ -190,7 +203,12 @@ func Explain(path string) (*Explanation, error) {
 	}
 	if c.Shadow != nil {
 		for _, name := range sortedKeys(c.Shadow.Apps) {
-			if db := c.Shadow.Apps[name].Database; db != nil {
+			app := c.Shadow.Apps[name]
+			e.ShadowApps = append(e.ShadowApps, ShadowSummary{Name: name, Tenant: app.TenantID(), Stewards: app.Stewards, Command: app.VerifyCommand, TestPaths: app.VerifierTestPaths, AbsentTestPaths: app.VerifierAbsentTestPaths})
+			if app.Repository != "" && len(app.VerifierTestPaths) == 0 {
+				warn("shadow app %s: no verifier_test_paths, so a candidate may change the tests that judge it", name)
+			}
+			if db := app.Database; db != nil {
 				for _, v := range db.SecretEnv() {
 					e.secret("database of shadow app "+name, "env", v)
 				}
