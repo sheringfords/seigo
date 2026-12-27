@@ -191,6 +191,66 @@
    "canonical_key": "sk1_adbce6d79f3f739513d9fb4711e9acf02b078a607e0194c6937d6d369b7aff8d"
   },
   {
+   "class": "number",
+   "name": "2^53+1 with a fraction",
+   "arguments": "{\"n\":9007199254740993.0}",
+   "accept": false
+  },
+  {
+   "class": "number",
+   "name": "2^53+1 with an exponent",
+   "arguments": "{\"n\":9007199254740993e0}",
+   "accept": false
+  },
+  {
+   "class": "number",
+   "name": "2^53+1 scaled down",
+   "arguments": "{\"n\":90071992547409930e-1}",
+   "accept": false
+  },
+  {
+   "class": "number",
+   "name": "negative 2^53+1 with a fraction",
+   "arguments": "{\"n\":-9007199254740993.0}",
+   "accept": false
+  },
+  {
+   "class": "number",
+   "name": "2^53 and a half",
+   "arguments": "{\"n\":9007199254740992.5}",
+   "accept": false
+  },
+  {
+   "class": "number",
+   "name": "2^53 with a fraction of zeros",
+   "arguments": "{\"n\":9007199254740992.0}",
+   "accept": true,
+   "canonical": "{\"n\":9007199254740992}",
+   "canonical_key": "sk1_f6bda8a0a9f5b0bee3a2823e2cdd4b804af97ebda327254eaccf871a7b1220fb"
+  },
+  {
+   "class": "number",
+   "name": "1e23 is the shortest form of its double",
+   "arguments": "{\"n\":1e23}",
+   "accept": true,
+   "canonical": "{\"n\":1e+23}",
+   "canonical_key": "sk1_c3850df243fb9bdd80e84597d2557752c53bde3a221aa145333446640c43cc04"
+  },
+  {
+   "class": "number",
+   "name": "1e23 without an exponent",
+   "arguments": "{\"n\":100000000000000000000000}",
+   "accept": true,
+   "canonical": "{\"n\":1e+23}",
+   "canonical_key": "sk1_c3850df243fb9bdd80e84597d2557752c53bde3a221aa145333446640c43cc04"
+  },
+  {
+   "class": "number",
+   "name": "2^64 is not the shortest form of its double",
+   "arguments": "{\"n\":18446744073709551616}",
+   "accept": false
+  },
+  {
    "class": "unicode",
    "name": "escaped and literal e-acute agree",
    "arguments": "{\"s\":\"\\u00e9\"}",
