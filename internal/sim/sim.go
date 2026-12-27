@@ -903,7 +903,8 @@ func runMCPProxySchedule(
 
 	switch fault {
 	case FaultCrashBeforeWrite:
-		p1, _ := proxy.New(proxy.Options{PolicyDefault: config.DefaultAllow, Scope: "sim-mcp", Store: st, Identity: id, WorkDir: workDir, CallTimeout: 500 * time.Millisecond})
+		cfg := &config.Config{Version: 1, Targets: map[string]config.TargetConfig{"sim-mcp": {AllowTimedAbsentRetry: true}}}
+		p1, _ := proxy.New(proxy.Options{PolicyDefault: config.DefaultAllow, Scope: "sim-mcp", Store: st, Identity: id, WorkDir: workDir, CallTimeout: 500 * time.Millisecond, Config: cfg})
 		lines1 := runSession(p1, []string{call1}, true, false)
 		if len(lines1) != 1 || !strings.Contains(lines1[0], "UNCERTAIN") {
 			rep.SilentFalseSuccess++
@@ -923,6 +924,7 @@ func runMCPProxySchedule(
 		p2, _ := proxy.New(proxy.Options{PolicyDefault: config.DefaultAllow,
 			Scope: "sim-mcp", Store: st, Identity: id, WorkDir: workDir, CallTimeout: 500 * time.Millisecond,
 			Drivers: map[string]reconcile.Driver{"apply_effect": httpDrv},
+			Config:  cfg,
 		})
 		lines2 := runSession(p2, []string{call2Reordered}, false, false)
 		if len(lines2) != 1 || !strings.Contains(lines2[0], `"ok"`) {

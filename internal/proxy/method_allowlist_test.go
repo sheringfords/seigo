@@ -277,7 +277,8 @@ func TestStdioAmbiguousReplyIsNotRetried(t *testing.T) {
 		// The probe's own refusal is told apart from the quiescence window by what
 		// is recorded; the agent gets the same directive for both.
 		{"probe absent", ambiguous, config.TargetConfig{Policy: &config.PolicyConfig{Default: config.DefaultAllow}, Effect: "compensatable"}, map[string]reconcile.Driver{"pay": fixedProbe(reconcile.VerdictConfirmedAbsent)}, 1, "downstream reply was ambiguous"},
-		{"probe absent, control", empty, config.TargetConfig{Policy: &config.PolicyConfig{Default: config.DefaultAllow}, Effect: "compensatable"}, map[string]reconcile.Driver{"pay": fixedProbe(reconcile.VerdictConfirmedAbsent)}, 1, "automatic retry refused"},
+		{"probe absent, control", empty, config.TargetConfig{Policy: &config.PolicyConfig{Default: config.DefaultAllow}, Effect: "compensatable", AllowTimedAbsentRetry: true}, map[string]reconcile.Driver{"pay": fixedProbe(reconcile.VerdictConfirmedAbsent)}, 1, "automatic retry refused"},
+		{"probe absent, no opt-in", empty, config.TargetConfig{Policy: &config.PolicyConfig{Default: config.DefaultAllow}, Effect: "compensatable"}, map[string]reconcile.Driver{"pay": fixedProbe(reconcile.VerdictConfirmedAbsent)}, 1, "allow_timed_absent_retry"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			calls := 0

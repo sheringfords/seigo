@@ -8,7 +8,7 @@ Seigo never claims to manufacture distributed ACID transactions across third-par
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Stripe (`stripe`)** | `idempotent` / `compensatable` | `Idempotency-Key` HTTP header (`sk_...` via `secret_refs`) | **24 hours** (Stripe API contract) | Gateway-enforced (Stripe does not validate monotonic fence tokens) | `GET /v1/<resource>`, every page since the run began, matched on `metadata[seigo_key]` or `metadata[seigo_run_id]`. Absence is only concluded for a call that `/proxy` stamped (`stamp_metadata: true`) | Only within `dedupe_retention` (`<= 24h`) using identical key; escalates to probe/human after expiry |
 | **GitHub (`github`)** | `compensatable` / `pivot` | Client-supplied marker / branch ref | None (non-idempotent on POST unless marker checked) | Optimistic ref CAS (`force: false`) | `GET` release, tag, PR or comment by exact name or exact marker | **Never** without probe confirmation |
-| **SQL / PostgreSQL (`sql`, `postgres`)** | `idempotent` / `compensatable` | Unique constraint on `idempotency_key` / `run_id` | Durable (table retention) | **Yes**, with downstream `WHERE fence_token < $token` | Read-only `SELECT` checking committed row, on the primary, after every open write has ended | Only if probe confirms absent (non-pivot) or target enforces unique key |
+| **SQL / PostgreSQL (`sql`, `postgres`)** | `idempotent` / `compensatable` | Unique constraint on `idempotency_key` / `run_id` | Durable (table retention) | **Yes**, with downstream `WHERE fence_token < $token` | Read-only `SELECT` checking committed row, on the primary, after every open write has ended | Only if the target enforces the unique key (`idempotent`), or after a probe that confirms absence and with `allow_timed_absent_retry` (non-pivot) |
 | **Git (`git`)** | `compensatable` | Commit OID / semantic intent lease (`internal/gitfence`) | Durable (repo history) | Hierarchical semantic intent leases + ref CAS | Read-only `git rev-parse` / ancestor check | **Never** without ref/OID verification |
 | **Deploy (`deploy`: `k8s`, `vercel`, `fly`, `http`)** | `compensatable` / `pivot` | Run-bound `deployment_id` or `revision_id` template (`{{.field}}`) | Provider rollout history | K8s `metadata.generation` / `observedGeneration` | Read-only `GET` requiring run-bound identity + ready state | **Never** without probe; missing/pending is always `INCONCLUSIVE` |
 | **Object Storage (`object`)** | `idempotent` / `compensatable` | Run-bound `expected_etag` or `x-amz-meta-*` template (`{{.field}}`) | Object lifecycle | Conditional `If-Match` / generation match | Read-only `HEAD` requiring run-bound ETag or metadata (never `content_length`-only) | **Never** without run-bound probe |
@@ -18,6 +18,36 @@ Seigo never claims to manufacture distributed ACID transactions across third-par
 1. **Dedupe Retention Cutoff:** If `now - run.CreatedAt >= dedupe_retention`, Seigo **refuses** probe-free same-key retry (`config.ProbeFreeRetryAllowed == false`) and requires either an authoritative read-only probe or human reconciliation.
 2. **Fencing Token Boundary:** Seigo propagates monotonic fencing tokens (`X-Seigo-Fence-Token`, `X-Seigo-Fence-Version`). Downstream services that check `incoming_token > last_applied_token` achieve linearizable rejection of delayed-delivery writes from paused or partitioned owners. Targets that ignore fencing tokens rely on Seigo's gateway choke-point + delivery quiescence + external reconciliation.
 3. **Fail-Closed Probing:** Any HTTP redirect, 4xx/5xx error, timeout, missing run-bound template variable, or static-only expectation resolves to `INCONCLUSIVE`, never `CONFIRMED_ABSENT` and never `CONFIRMED_COMMITTED`.
+
+4. **Absence and time:** A probe that finds no write does not show that the first request cannot arrive later. Two things make a second attempt safe: the target recognises the key (`idempotent`), or it refuses an older fence token. Without either, Seigo relies on time only, so the automatic retry is off until an operator sets `allow_timed_absent_retry: true`. See below.
+
+## The timing assumption of a retry after "absent"
+
+With `allow_timed_absent_retry: true` on an action or a target, one automatic retry may follow a
+`CONFIRMED_ABSENT` probe of an effect that is neither `idempotent` nor `pivot`. Seigo
+first waits until the timeout of the dispatch plus 5 seconds have passed since the run was
+last changed, and only then begins the probe. An absent answer of a probe that began
+earlier does not count, whenever it ended.
+
+This is a bet on partial synchrony, not a proof. It assumes that:
+
+- no request reaches the target, or takes effect there, later than its timeout plus 5 seconds. A
+  proxy, a load balancer or a queue in front of the target can hold one for longer;
+- the clock of the Seigo host does not jump ahead by more than the window;
+- the probe reads what the target has committed, not a replica that lags behind.
+
+If one of them fails, the effect can happen twice. Set the option only if the
+target checks `X-Seigo-Fence-Token`, if you know the longest delay on the way to it, or
+if a second effect is acceptable. Seigo cannot check any of this, and it does not know
+whether a target reads fence tokens. Without the option the run stays `UNCERTAIN` and a person
+settles it with `seigo reconcile`. Settling a run as failed after such a probe
+(`seigo reconcile --auto`) rests on the same assumption, but sends nothing.
+
+| Effect class | Retry after `CONFIRMED_ABSENT` |
+| :--- | :--- |
+| `idempotent` | Inside the dedupe window, without a probe. After it, never |
+| unspecified, `compensatable` | Only with `allow_timed_absent_retry: true`, once |
+| `pivot` | Never. The option on a pivot is a configuration error |
 
 ## What "absent" needs
 

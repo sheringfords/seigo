@@ -3516,8 +3516,8 @@ var mutants = []mutant{
 	{
 		name: "probe settles a request that may still arrive", invariant: "I2",
 		file: "internal/engine/engine.go",
-		old:  "if err := e.Quiescent(ctx, run); err != nil {\n\t\t\tif _, aErr",
-		new:  "if err := e.Quiescent(ctx, run); false {\n\t\t\tif _, aErr",
+		old:  "if err := notQuiet; err != nil {\n\t\t\tif _, aErr",
+		new:  "if err := notQuiet; false {\n\t\t\tif _, aErr",
 		pkg:  "./internal/engine", run: "^TestSignoffItem2_EngineAbsentProbeRefusedBeforeQuiescence$",
 	},
 	{

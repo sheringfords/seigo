@@ -122,9 +122,9 @@ action's `effect` in `seigo.yaml` (`Coordinator.SetEffectResolver`).
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | `read_only` | none | **Free** on proxies, and only for allowlisted routes / explicitly named tools: no durable run is created, but the airlock (quarantine, epoch) is still enforced. On CLI actions it is **probe-gated** like an unset class | Never forced | Not required | Proxies: forbidden on a plain `read_only` target. CLI actions: **required** (Seigo cannot observe that a command is side-effect free) | Forbidden |
 | `idempotent` | retriable | **Same key, once, inside the dedupe window**: the target dedupes on `Idempotency-Key` / `SEIGO_IDEMPOTENCY_KEY`, so a controlled re-dispatch is safe without a probe while `now - created_at < dedupe_retention / 2`. Past that window the run falls back to the probe path | Policy-driven | Optional | Optional | Not needed |
-| `compensatable` | compensatable | **Only after a probe**: `CONFIRMED_ABSENT` allows one controlled retry; otherwise blocked | Policy-driven | Optional | **Required** (`reconcile` driver or `verify_cmd`) | **Required** for actions (`compensate_action`) |
+| `compensatable` | compensatable | **Only after a probe, and with the operator's `allow_timed_absent_retry`**: `CONFIRMED_ABSENT` then allows one controlled retry; otherwise blocked | Policy-driven | Optional | **Required** (`reconcile` driver or `verify_cmd`) | **Required** for actions (`compensate_action`) |
 | `pivot` | pivot | **Never automatic**: even `CONFIRMED_ABSENT` escalates to a human | **Always** | **Always** (one per operation: action, path without query, or tool. A resource key of the caller is a second lock below it, never a replacement) | **Required** | Not possible |
-| *(unset)* | legacy | v0.5 behaviour: probe-gated retry | Policy-driven | Policy-driven | Optional | Optional |
+| *(unset)* | legacy | As `compensatable`: probe-gated retry with `allow_timed_absent_retry` | Policy-driven | Policy-driven | Optional | Optional |
 
 ### 3.1 Enforcement points
 
@@ -248,7 +248,9 @@ UNCERTAIN ──► class = read_only (proxy) ? ──yes──► re-dispatch (
      │no
      ├──► probe driver configured ? (inputs allowlisted, URL values validated, no redirects: §4.2.1)
      │        ├─ CONFIRMED_COMMITTED ─► RECONCILED(succeeded)
-     │        ├─ CONFIRMED_ABSENT ────► class = pivot ? escalate : one controlled retry (gen+1)
+     │        ├─ CONFIRMED_ABSENT ────► class = pivot, or no allow_timed_absent_retry, or
+     │        │                         the probe began before quiescence ? stay UNCERTAIN, escalate
+     │        │                         : one controlled retry (gen+1)
      │        └─ INCONCLUSIVE ────────► stay UNCERTAIN, escalate
      └──► no driver ─► stay UNCERTAIN, blocked_blind_replay, escalate to human
 ```
@@ -268,8 +270,9 @@ the one it usually achieves. A probe-free retry is recorded as a signed
 
 ## 5. Compatibility
 
-An unset `effect` keeps v0.5 semantics exactly. Existing `seigo.yaml` files
-validate unchanged. Unknown effect names fail config loading (fail-closed).
+An unset `effect` keeps v0.5 semantics, except that a `CONFIRMED_ABSENT` probe leads to
+a retry only with `allow_timed_absent_retry: true` since Seigo 1.6. Existing `seigo.yaml`
+files validate unchanged. Unknown effect names fail config loading (fail-closed).
 
 ## 6. References
 

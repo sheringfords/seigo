@@ -69,6 +69,7 @@ type v2Target struct {
 	ReadOnlyRoutes        []string             `yaml:"read_only_routes"`
 	DedupeRetention       string               `yaml:"dedupe_retention"`
 	ToolDedupeRetention   map[string]string    `yaml:"tool_dedupe_retention"`
+	AllowTimedAbsentRetry bool                 `yaml:"allow_timed_absent_retry"`
 	MCPPassthroughMethods []string             `yaml:"mcp_passthrough_methods"`
 	AgentFeedback         *AgentFeedbackConfig `yaml:"agent_feedback"`
 }
@@ -321,6 +322,7 @@ func (t v2Target) compile(where, name string, comp *compilation) (TargetConfig, 
 		Timeout: t.Timeout, Headers: map[string]string{}, IFC: t.IFC, Guards: t.Guards,
 		RequireApproval: true, Policy: &PolicyConfig{MaxOpenUncertain: maxOpenUncertain},
 		ReadOnlyRoutes: t.ReadOnlyRoutes, ToolDedupeRetention: t.ToolDedupeRetention, ToolEffects: map[string]string{},
+		AllowTimedAbsentRetry: t.AllowTimedAbsentRetry,
 		MCPPassthroughMethods: t.MCPPassthroughMethods, AgentFeedback: t.AgentFeedback,
 		AllowRoutes: AllowList{}, AllowTools: AllowList{},
 	}
