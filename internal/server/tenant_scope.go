@@ -254,6 +254,6 @@ func (s *Server) sagaForCaller(w http.ResponseWriter, r *http.Request, p authPri
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "saga not found"})
 		return nil, false
 	}
-	writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+	s.internalError(w, "read the saga", err, nil)
 	return nil, false
 }

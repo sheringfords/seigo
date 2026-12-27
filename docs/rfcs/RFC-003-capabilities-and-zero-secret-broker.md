@@ -115,7 +115,7 @@ one resolved, never a value.
 ```json
 {
   "id": "lease_…", "parent_lease_id": "lease_…",
-  "version": 2, "ancestors": ["lease_parent", "lease_root"],
+  "version": 3, "ancestors": ["lease_parent", "lease_root"],
   "allowed_actions": ["http:payments:post:/v1/refunds"],
   "max_calls": 3, "resource_prefix": "customer:42/", "max_amount": 50,
   "expires_at": "2026-12-20T18:00:00Z",
@@ -130,7 +130,14 @@ one resolved, never a value.
 }
 ```
 
-`version`, `ancestors`, `bound_workload`, `caveats`, and `allow_fine_grained_ifc` are included in the Ed25519 signed digest only when non-empty/non-zero. Leases issued by v0.5 still verify byte-for-byte. Workload prefix matching is strictly segment-aware (`fork-7` matches `fork-7` and `fork-7/...`, never `fork-70`). `allow_fine_grained_ifc` is a top-level field that attenuation may only clear, never enable.
+`version`, `ancestors`, `bound_workload`, `caveats`, and `allow_fine_grained_ifc` are included in the Ed25519 signed digest only when non-empty/non-zero. Workload prefix matching is strictly segment-aware (`fork-7` matches `fork-7` and `fork-7/...`, never `fork-70`). `allow_fine_grained_ifc` is a top-level field that attenuation may only clear, never enable.
+
+**The signature.** A lease signed now has version 3. What is signed is
+`SHA-256("seigo.lease.v3" || 0x00 || JCS(fields))`. The prefix keeps the signature from
+being taken for that of another artifact of the same key. Versions 0 to 2, issued up to
+Seigo 1.5, were signed without the prefix. They still verify byte for byte, but are not
+issued any more. The version is one of the signed fields from version 1 on, and version 0 has
+none, so a lease cannot change its version. An unknown version is refused.
 
 **What `resource_prefix` is compared with.** Seigo names the resource from the
 call itself. By default the name is the path of a REST call, the tool of an MCP
@@ -200,6 +207,8 @@ principal. A lease exfiltrated to another host fails with
   with only the issuer's public key. Remote verifiers do not need the store.
 - `Manager.SignedRevocations()` returns a signed `RevocationList`:
   `{version, issuer_key_id, seq, issued_at, revoked: [ids…], signature}`.
+  The signature is under `"seigo.revocations.v2" || 0x00` from version 2 on; version 1
+  had no prefix and still verifies. `lease.VerifyRevocations` checks either.
   `seq` is persisted durably in `store.Backend` and grows monotonically by one on every revocation.
   It is a feed for operators and caches, not a basis for accepting a lease.
 - There is no offline check that includes revocation. An offline verifier
@@ -208,7 +217,9 @@ principal. A lease exfiltrated to another host fails with
   accepted a lease on that basis was removed.
 - Online verification (`AuthorizeAndConsume`) stays authoritative. It checks
   durable revocation and budget for the whole ancestor chain inside one store
-  transaction.
+  transaction. If one of the signed `ancestors`, or a parent named in the store, has no row,
+  the lease is refused (`ErrAncestorMissing`): what is not there cannot be charged or
+  seen to be revoked. `Attenuate` refuses such a parent too.
 
 ### 4.6 Authority incarnation
 

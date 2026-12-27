@@ -193,6 +193,8 @@ func TestSignoffItem2_RESTAbsentProbeRefusedBeforeQuiescence(t *testing.T) {
 				BaseURL: upstream.URL,
 				Timeout: "10s",
 				Effect:  "compensatable",
+
+				AllowTimedAbsentRetry: true,
 				Reconcile: &config.ReconcileConfig{
 					Driver:          "http",
 					URL:             upstream.URL + "/status/{{.idempotency_key}}",

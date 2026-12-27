@@ -159,6 +159,8 @@ func TestPivotNeverAutoRetriesOnConfirmedAbsent(t *testing.T) {
 			Timeout:          "5s",
 			Effect:           "compensatable",
 			CompensateAction: "user.delete",
+
+			AllowTimedAbsentRetry: true,
 		},
 		"user.delete": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, Command: "true", Timeout: "5s"},
 	})
@@ -202,7 +204,7 @@ func TestAbsentRetryReevaluatesPolicy(t *testing.T) {
 	dir := t.TempDir()
 	log := filepath.Join(dir, "sent.log")
 	eng, _ := newTestEngine(t, map[string]config.Action{
-		"payout.send": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, Command: "echo x >> " + log + " && exit 1", Timeout: "5s", VerifyCmd: "true"},
+		"payout.send": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, Command: "echo x >> " + log + " && exit 1", Timeout: "5s", VerifyCmd: "true", AllowTimedAbsentRetry: true},
 	})
 	eng.Drivers = map[string]reconcile.Driver{"payout.send": fixedDriver{reconcile.VerdictConfirmedAbsent}}
 	ctx := context.Background()
@@ -214,8 +216,9 @@ func TestAbsentRetryReevaluatesPolicy(t *testing.T) {
 	act := eng.Config.Actions["payout.send"]
 	act.Policy = &config.PolicyConfig{Default: config.DefaultAllow, DenyIf: config.StringList{"amount > 1000"}}
 	eng.Config.Actions["payout.send"] = act
+	eng.Now = func() time.Time { return time.Now().Add(time.Minute) } // past the quiescence window
 	r2, err := eng.Run(ctx, engine.RunRequest{ActionName: "payout.send", IdempotencyKey: "po-1", Inputs: in})
-	if !errors.Is(err, engine.ErrBlindReplayBlocked) || r2.Run.State != engine.StateUncertain || countLines(t, log) != 1 {
+	if !errors.Is(err, engine.ErrBlindReplayBlocked) || !strings.Contains(err.Error(), "current policy") || r2.Run.State != engine.StateUncertain || countLines(t, log) != 1 {
 		t.Fatalf("retry under a now-denying policy must be refused: err=%v state=%v sends=%d", err, r2.Run.State, countLines(t, log))
 	}
 }

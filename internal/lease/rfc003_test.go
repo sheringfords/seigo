@@ -45,8 +45,8 @@ func TestRFC003CaveatsAttenuationAndWorkloadBinding(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Issue: %v", err)
 	}
-	if root.Version != 2 {
-		t.Fatalf("expected Version=2 for v0.6 lease, got %d", root.Version)
+	if root.Version != 3 {
+		t.Fatalf("expected Version=3 for a new lease, got %d", root.Version)
 	}
 
 	// Dropping parent caveat fails.

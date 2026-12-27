@@ -60,6 +60,12 @@ keys and integer numbers, on which the profiles agree. The foreign-language
 runners verify this fixture profile; they are not general-purpose receipt
 parsers and must not normalize arbitrary signed receipts through JCS.
 
+`profile.json` pins which JSON two parsers can read in one way only. From 2^53 on
+a number is refused unless it is the shortest form of the double that holds it.
+Before Seigo 1.6 this looked at integers without a fraction or an exponent only,
+so `9007199254740993.0` got the key of `9007199254740992`. Such a literal now has
+no key. The canonical form of every number that is still accepted is unchanged.
+
 Expected results are static reviewable fixtures, not recomputed by the tests
 under test. Changes to a vector require explaining the contract change and
 running all three runners. A new incompatible contract belongs in a new vector

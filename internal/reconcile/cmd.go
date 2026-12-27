@@ -1,7 +1,6 @@
 package reconcile
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -10,6 +9,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/sheringfords/seigo/internal/capped"
 	"github.com/sheringfords/seigo/internal/config"
 )
 
@@ -64,9 +64,9 @@ func (d *CmdDriver) Probe(ctx context.Context, req ProbeRequest) ProbeResult {
 	cmd.Env = config.ChildEnviron(append(rendered.Env, metaEnv...)...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
-	var outBuf bytes.Buffer
-	cmd.Stdout = &outBuf
-	cmd.Stderr = &outBuf
+	out := capped.New(1024)
+	cmd.Stdout = out
+	cmd.Stderr = out
 
 	if err := cmd.Start(); err != nil {
 		return ProbeResult{
@@ -93,10 +93,7 @@ func (d *CmdDriver) Probe(ctx context.Context, req ProbeRequest) ProbeResult {
 	}
 
 	durMS := time.Since(start).Milliseconds()
-	output := strings.TrimSpace(outBuf.String())
-	if len(output) > 1024 {
-		output = output[:1024] + "\n...[truncated]"
-	}
+	output := out.Text("\n...[truncated]")
 
 	if timedOut {
 		return ProbeResult{

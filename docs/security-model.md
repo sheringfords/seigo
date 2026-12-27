@@ -51,13 +51,16 @@ the two counts. The worst that a bad extension can do is to stop work.
 | Risk classifier | `guard.tighten`: the stricter decision. No usable answer counts as approval required, or as a denial |
 | `deny_if`, `require_approval_if`, rate and circuit limits | One match is enough to refuse or to hold |
 | Labels that a caller or harness reports | Joined to the ones on record. None is removed, and an unregistered one is refused |
-| Probe | "Absent" allows one controlled retry of the same run, under the same key, only after the time in which the first request can still arrive, and after every gate again. Without a clear answer the run stays `UNCERTAIN`. A `pivot` is never retried |
+| Probe | "Absent" is no permission to send again. It allows one controlled retry of the same run, under the same key, only where the operator set `allow_timed_absent_retry`, only if the probe began after the time in which the first request can still arrive, and after every gate again. That time is an [assumption](provider-contracts.md#the-timing-assumption-of-a-retry-after-absent), not a proof. Without a clear answer the run stays `UNCERTAIN`. A `pivot` is never retried |
 | External test evidence, a second witness | Each can stop a promotion. None replaces a check of Seigo |
 | [Rules from interventions](shadow-rules.md) | Asked before the policy, on live calls and in shadow sessions. A match refuses, or in the mode `observe` is only counted. No answer of a rule lifts another check, and rules that cannot be read refuse |
 | Agent hints, such as MCP tool annotations and speculation | Not a reason to allow. `--trust-tool-annotations` of `seigo proxy` is the operator's exception, off by default |
 
 **Caller-chosen names may only narrow, never grant.** A name that arrives with a
-request is a claim. `X-Seigo-Resource-Key` picks a lock, a tenant or workload header must
+request is a claim. `X-Seigo-Resource-Key` adds a lock. A `pivot` is always locked per
+operation (`effect:<path or tool>`, without the query string), and the key is a second lock
+below that one, so two callers with two keys cannot send the same pivot at once. Keys that
+start with `effect:` are refused. A tenant or workload header must
 equal what authentication says, and `X-Seigo-IFC-Scope` adds the labels of that scope.
 What a lease allows is judged by the resource and the amount that Seigo reads from the
 call itself. A child scope's ceiling can only add to the labels that its parent has to

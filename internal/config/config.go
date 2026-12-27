@@ -305,6 +305,11 @@ type TargetConfig struct {
 	// (required for effect idempotent); ToolDedupeRetention overrides it per tool.
 	DedupeRetention     string            `yaml:"dedupe_retention,omitempty"`
 	ToolDedupeRetention map[string]string `yaml:"tool_dedupe_retention,omitempty"`
+	// AllowTimedAbsentRetry lets one automatic retry follow a CONFIRMED_ABSENT
+	// probe of an effect that the target does not dedupe. It is safe only if
+	// a request cannot arrive later than its timeout and a grace of 5 seconds,
+	// or if the target refuses an older fence token.
+	AllowTimedAbsentRetry bool `yaml:"allow_timed_absent_retry,omitempty"`
 	// MCPPassthroughMethods adds exact, case-sensitive MCP method names that
 	// /mcp/<target> forwards without admission, on top of the default set
 	// (initialize, notifications/initialized, ping, tools/list,
@@ -361,6 +366,11 @@ type Action struct {
 	// DedupeRetention is how long the action's target remembers its
 	// idempotency key (required for effect idempotent).
 	DedupeRetention string `yaml:"dedupe_retention,omitempty"`
+	// AllowTimedAbsentRetry lets one automatic retry follow a CONFIRMED_ABSENT
+	// probe of an effect that the target does not dedupe. It is safe only if
+	// a request cannot arrive later than its timeout and a grace of 5 seconds,
+	// or if the target refuses an older fence token.
+	AllowTimedAbsentRetry bool `yaml:"allow_timed_absent_retry,omitempty"`
 }
 
 // ReconcileConfig configures an authoritative read-only target reconciliation driver.

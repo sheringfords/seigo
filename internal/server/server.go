@@ -357,6 +357,14 @@ func (s *Server) refuseShellAction(w http.ResponseWriter, run *store.RunRecord) 
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w = newAgentReply(w, r)
+	// Before anything reads the other headers: another version may give them
+	// another meaning.
+	if err := protocol.CheckProtocol(r.Header); err != nil {
+		w.Header().Set(protocol.HeaderProtocol, protocol.ProtocolVersion)
+		writeProblem(w, http.StatusBadRequest, problemTypeUnsupportedProtocol, "Unsupported Protocol", err.Error(),
+			map[string]any{"error": "unsupported_protocol", "supported": []string{protocol.ProtocolVersion}})
+		return
+	}
 	// Every route: the header names the agent when authentication is off.
 	for _, v := range r.Header.Values(protocol.HeaderAgentID) {
 		if strings.TrimSpace(v) == reservedPrincipal {
@@ -505,6 +513,11 @@ func (s *Server) handleDeepHealth(w http.ResponseWriter, r *http.Request) {
 		"circuit_breaker": cs,
 		"state_dir":       s.stateDir,
 	}
+	if gaps, err := store.ReadAuditGaps(r.Context(), s.store); err != nil {
+		resp["audit_gaps"] = "unknown: " + err.Error()
+	} else {
+		resp["audit_gaps"] = gaps
+	}
 	if health.QuickCheck != "" {
 		resp["quick_check"] = health.QuickCheck
 		if health.QuickCheck != "ok" {
@@ -540,7 +553,7 @@ func (s *Server) handleListRuns(w http.ResponseWriter, r *http.Request) {
 		runs, err = s.store.ListTenantRuns(r.Context(), s.boundTenant(principal), listRunsLimit)
 	}
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		s.internalError(w, "list the runs", err, nil)
 		return
 	}
 	redacted := make([]store.RunRecord, 0, len(runs))
@@ -570,7 +583,7 @@ func (s *Server) handleGetRun(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusNotFound, map[string]any{"error": "run not found"})
 			return
 		}
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		s.internalError(w, "read the run", err, nil)
 		return
 	}
 	if !s.canAccessRun(principal, *run) {
@@ -583,7 +596,7 @@ func (s *Server) handleGetRun(w http.ResponseWriter, r *http.Request) {
 	}
 	events, err := s.store.ListEvents(r.Context(), run.ID)
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		s.internalError(w, "read the run", err, nil)
 		return
 	}
 	if principal.Role == RoleAgent {
@@ -647,7 +660,7 @@ func (s *Server) approveRun(w http.ResponseWriter, r *http.Request, id string, p
 	}
 	run, err := s.engine.GetRun(r.Context(), id)
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		s.internalError(w, "approve the run", err, nil)
 		return
 	}
 	if run.State != engine.StateAwaitingApproval {
@@ -760,7 +773,7 @@ func (s *Server) approveRun(w http.ResponseWriter, r *http.Request, id string, p
 		Actor:          actor,
 	})
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		s.internalError(w, "approve the run", err, nil)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"approved": true, "approved_by": actor, "run": redactRunRecord(res.Run)})
@@ -835,7 +848,7 @@ func (s *Server) handleProbeRun(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusNotFound, map[string]any{"error": "run not found"})
 			return
 		}
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		s.internalError(w, "read the run", err, nil)
 		return
 	}
 	var drv reconcile.Driver
@@ -855,9 +868,15 @@ func (s *Server) handleProbeRun(w http.ResponseWriter, r *http.Request) {
 	res, err := s.engine.AutoReconcileWithDriver(r.Context(), id, drv)
 	if err != nil {
 		retryWhenQuiescent(w, err)
-		status := http.StatusConflict
-		if errors.Is(err, engine.ErrProbeInconclusive) {
+		var status int
+		switch {
+		case errors.Is(err, engine.ErrProbeInconclusive):
 			status = http.StatusBadGateway
+		case errors.Is(err, engine.ErrNotReconcilable), errors.Is(err, engine.ErrNoReconcileDriver), errors.Is(err, engine.ErrNotQuiescent):
+			status = http.StatusConflict
+		default:
+			s.internalError(w, "probe the run", err, map[string]any{"run_id": run.ID})
+			return
 		}
 		payload := map[string]any{"error": err.Error()}
 		if res != nil {
@@ -899,7 +918,7 @@ func (s *Server) handleProofRun(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusNotFound, map[string]any{"error": "run not found"})
 			return
 		}
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		s.internalError(w, "build the proof", err, nil)
 		return
 	}
 
@@ -915,7 +934,7 @@ func (s *Server) handleProofRun(w http.ResponseWriter, r *http.Request) {
 		}
 		att, merr := proof.BuildMerkleAttestation(s.identity, *bundle, batch)
 		if merr != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": merr.Error()})
+			s.internalError(w, "build the proof", merr, nil)
 			return
 		}
 		out := map[string]any{"bundle": bundle, "merkle": att}
@@ -984,7 +1003,7 @@ func verifyMerkleExport(b proof.Bundle, att proof.MerkleAttestation, inclusion a
 	}
 	for _, er := range att.Roots {
 		if er.Epoch == inc.Epoch {
-			return vr, chain, proof.VerifyEventInclusion(er, inc, pub)
+			return vr, chain, proof.VerifyEventInclusion(b.Run.RunID, er, inc, pub)
 		}
 	}
 	return nil, proof.EpochChain{}, fmt.Errorf("event #%d is in no attested epoch", inc.Seq)
@@ -1028,7 +1047,7 @@ func (s *Server) handleEventsSSE(w http.ResponseWriter, r *http.Request) {
 		case <-ticker.C:
 			events, err := s.store.ListEventsSince(r.Context(), cursor, sseBatch)
 			if err != nil {
-				errPayload, _ := json.Marshal(map[string]any{"error": err.Error(), "cursor": cursor})
+				errPayload, _ := json.Marshal(map[string]any{"error": s.hideError("read the events", err), "cursor": cursor})
 				_, _ = fmt.Fprintf(w, "event: error\ndata: %s\n\n", errPayload)
 				flusher.Flush()
 				return
@@ -1325,7 +1344,7 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 	// together, so a crash after admission never leaves an unaudited run.
 	run, created, err := s.store.CreateRunWithEventIfNotExists(r.Context(), s.identity, candidate, store.AdmittedEvent(candidate, "http-proxy"))
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		s.internalError(w, "record the run", err, nil)
 		return
 	}
 
@@ -1375,7 +1394,7 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if fErr := s.failPolicyRun(r.Context(), run, err.Error()); fErr != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": fmt.Sprintf("persist policy failure: %v", fErr)})
+			s.internalError(w, "persist policy failure", fErr, nil)
 			return
 		}
 		writePolicyDenied(w, targetName, target, run.ID, err.Error(), params)
@@ -1391,7 +1410,7 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 		Actor:          "http-proxy",
 		Summary:        fmt.Sprintf("Authorized %s %s (key=%s)", r.Method, proof.RedactTextSecrets(upstreamURL), opKey),
 	}); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": fmt.Sprintf("persist authorized event: %v", err)})
+		s.internalError(w, "persist authorized event", err, nil)
 		return
 	}
 
@@ -1406,7 +1425,7 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 			Summary:        fmt.Sprintf("Approval required (%s)", polRes.Reason),
 		})
 		if err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": fmt.Sprintf("persist awaiting_approval: %v", err)})
+			s.internalError(w, "persist awaiting_approval", err, nil)
 			return
 		}
 		if !ok {
@@ -1444,7 +1463,7 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 		if s.refuseCircuitFull(w, r.Context(), run, gc, err) {
 			return
 		}
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": fmt.Sprintf("claim dispatch lease: %v", err)})
+		s.internalError(w, "claim dispatch lease", err, nil)
 		return
 	}
 	if !claimed {
@@ -1474,7 +1493,7 @@ func (s *Server) refuseCircuitFull(w http.ResponseWriter, ctx context.Context, r
 	}
 	if run.State == engine.StatePending {
 		if _, tErr := s.store.TransitionRunState(context.WithoutCancel(ctx), run.ID, engine.StatePending, engine.StateRetryableConflict, err.Error(), s.nowUTC()); tErr != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": fmt.Sprintf("persist circuit refusal: %v", tErr)})
+			s.internalError(w, "persist circuit refusal", tErr, nil)
 			return true
 		}
 	}
@@ -1488,7 +1507,7 @@ func (s *Server) refuseCircuitFull(w http.ResponseWriter, ctx context.Context, r
 // be tried again under its key, with every check anew.
 func (s *Server) pauseRun(w http.ResponseWriter, ctx context.Context, run store.RunRecord, cause error) {
 	if _, err := s.store.TransitionRunState(ctx, run.ID, engine.StatePending, engine.StateRetryableConflict, cause.Error(), s.nowUTC()); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": fmt.Sprintf("persist circuit refusal: %v", err)})
+		s.internalError(w, "persist circuit refusal", err, nil)
 		return
 	}
 	writeCircuitOpen(w, run.ID)
@@ -1511,7 +1530,7 @@ func (s *Server) handleExistingRESTRun(
 	}
 	// Round 5 B1-M1: a PENDING run whose creator crashed must not brick its key.
 	if _, err := store.RecoverStalePending(r.Context(), s.store, &existing, s.pendingStaleAfter, s.now()); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": fmt.Sprintf("recover stale pending: %v", err)})
+		s.internalError(w, "recover stale pending", err, nil)
 		return
 	}
 	w.Header().Set("X-Seigo-Run-Id", existing.ID)
@@ -1612,6 +1631,7 @@ func (s *Server) handleExistingRESTRun(
 			}
 			blockedDetail = "controlled retry budget exhausted; escalate to human reconciliation"
 		} else if drv, _ := s.driverForTarget(targetName); drv != nil {
+			absentCounts := engine.QuietBeforeProbe(r.Context(), s.store, existing, uncEffect, targetTimeout(target), retentionForRun(target, existing.Inputs), s.now)
 			// H-6: Redact probe reason and evidence URL secrets BEFORE persisting or returning!
 			probeRes := redactProbeResult(drv.Probe(r.Context(), reconcile.ProbeRequest{
 				RunID: existing.ID, ActionName: existing.ActionName,
@@ -1639,7 +1659,7 @@ func (s *Server) handleExistingRESTRun(
 					Summary: "Auto-reconciled as succeeded by " + autoActor,
 				}
 				if _, err := s.store.AutoReconcile(r.Context(), s.identity, reconciled, probeEv, recEv); err != nil {
-					writeJSON(w, http.StatusInternalServerError, map[string]any{"error": fmt.Sprintf("persist auto-reconcile: %v", err)})
+					s.internalError(w, "persist auto-reconcile", err, nil)
 					return
 				}
 				s.runEpochs().Settle(r.Context(), reconciled)
@@ -1658,16 +1678,15 @@ func (s *Server) handleExistingRESTRun(
 				}
 				if ambiguous {
 					probeEv.Summary = "probe confirmed absent, but the target's reply was ambiguous; human reconciliation required: " + probeRes.Reason
-					_, _ = s.store.AppendEvent(r.Context(), s.identity, probeEv)
-				} else if !uncRules.AllowAbsentRetry {
-					// RFC-002: a pivot (irreversible) effect is never retried automatically.
-					probeEv.Summary = fmt.Sprintf("probe confirmed absent, but effect class %s forbids automatic retry; human reconciliation required: %s", uncEffect, probeRes.Reason)
-					_, _ = s.store.AppendEvent(r.Context(), s.identity, probeEv)
-					blockedDetail = fmt.Sprintf("effect class %s: CONFIRMED_ABSENT requires human reconciliation, never automatic retry", uncEffect)
-				} else if ok, qReason := config.AbsentRetryQuiescenceCheck(uncEffect, existing.CreatedAt, existing.UpdatedAt, s.now(), targetTimeout(target), config.DefaultQuiescenceGrace, retentionForRun(target, existing.Inputs)); !ok {
+					store.RecordAudit(r.Context(), s.store, s.identity, probeEv)
+				} else if ok, why := config.AbsentRetryAllowed(uncEffect, target.AllowTimedAbsentRetry); !ok {
+					probeEv.Summary = fmt.Sprintf("probe confirmed absent; human reconciliation required (%s): %s", why, probeRes.Reason)
+					store.RecordAudit(r.Context(), s.store, s.identity, probeEv)
+					blockedDetail = why
+				} else if ok, qReason := absentCounts(); !ok {
 					// RFC-001/SeigoKernel.tla quiescence gate: refuse absence-based retry before quiescence.
 					probeEv.Summary = fmt.Sprintf("probe confirmed absent, but automatic retry refused (%s): %s", qReason, probeRes.Reason)
-					_, _ = s.store.AppendEvent(r.Context(), s.identity, probeEv)
+					store.RecordAudit(r.Context(), s.store, s.identity, probeEv)
 					blockedDetail = fmt.Sprintf("quiescence_pending: %s", qReason)
 				} else if s.controlledRESTRetry(w, r, existing, targetName, target, uncEffect, upstreamURL, bodyBytes, isMCP, probeEv) {
 					return
@@ -1765,7 +1784,7 @@ func (s *Server) handleExistingRESTRun(
 			if s.refuseCircuitFull(w, r.Context(), existing, retryGC, err) {
 				return
 			}
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": fmt.Sprintf("claim retryable lease: %v", err)})
+			s.internalError(w, "claim retryable lease", err, nil)
 			return
 		}
 		if !claimed {
@@ -1853,7 +1872,7 @@ func (s *Server) controlledRESTRetry(
 	gen, claimed, err := s.store.ClaimAbsentRetryLease(r.Context(), s.identity, existing.ID, s.ownerID, leaseExp, now, store.MaxAbsentRetries, authEv)
 	if err != nil {
 		_ = s.finalizeFencing(retryGC, false, true)
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": fmt.Sprintf("claim controlled retry: %v", err)})
+		s.internalError(w, "claim controlled retry", err, nil)
 		return true
 	}
 	if !claimed {
@@ -1932,6 +1951,10 @@ func (s *Server) dispatchRESTClaimed(
 		g.write(w, run.ID)
 		return
 	}
+	// The session's cached reads are older than this write from here on. Again
+	// after it: the session may have entered another epoch in between.
+	s.forgetSessionReads(ctx, run)
+	defer s.forgetSessionReads(ctx, run)
 	bodyBytes, stampNote, err := applyStripeStamp(run, bodyBytes)
 	if err != nil {
 		finCtx, finCancel := context.WithTimeout(ctx, 5*time.Second)
@@ -1949,7 +1972,7 @@ func (s *Server) dispatchRESTClaimed(
 		Details: map[string]any{"timeout": targetTimeout(target).String()},
 	}); err != nil {
 		_ = s.finalizeFencing(gc, false, true)
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": fmt.Sprintf("persist dispatched event: %v", err), "run_id": run.ID})
+		s.internalError(w, "persist dispatched event", err, map[string]any{"run_id": run.ID})
 		return
 	}
 
@@ -2158,7 +2181,7 @@ func (s *Server) dispatchRESTClaimed(
 				writeJSON(w, http.StatusConflict, map[string]any{"error": "dispatch_lease_lost", "run_id": run.ID})
 				return
 			}
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": fmt.Sprintf("persist failed run: %v", err), "run_id": run.ID})
+			s.internalError(w, "persist failed run", err, map[string]any{"run_id": run.ID})
 			return
 		}
 		_ = s.finalizeFencing(gc, false, true)
@@ -2186,14 +2209,14 @@ func (s *Server) dispatchRESTClaimed(
 			writeJSON(w, http.StatusConflict, map[string]any{"error": "dispatch_lease_lost", "run_id": run.ID})
 			return
 		}
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": fmt.Sprintf("persist reported run: %v", err), "run_id": run.ID})
+		s.internalError(w, "persist reported run", err, map[string]any{"run_id": run.ID})
 		return
 	}
 	if fErr := s.finalizeFencing(gc, true, false); fErr != nil {
 		// H-2: Never return a non-2xx HTTP status after upstream REPORTED_SUCCESS;
 		// record warning header and event instead.
-		w.Header().Set("X-Seigo-Fence-Warning", fErr.Error())
-		_, _ = s.store.AppendEvent(finCtx, s.identity, proof.Event{
+		w.Header().Set("X-Seigo-Fence-Warning", s.hideError("commit the fence", fErr))
+		store.RecordAudit(finCtx, s.store, s.identity, proof.Event{
 			RunID: run.ID, ActionName: run.ActionName, IdempotencyKey: run.IdempotencyKey,
 			EventType: "fencing_warning", TimestampUTC: s.nowUTC(), Actor: "http-proxy",
 			Summary: fmt.Sprintf("Fence commit warning after REPORTED_SUCCESS: %v", fErr),
@@ -2305,7 +2328,7 @@ func (s *Server) dispatchApprovedProxyRun(ctx context.Context, run store.RunReco
 	gen, claimed, err := s.store.ClaimDispatchLease(ctx, run.ID, engine.StateAwaitingApproval, s.ownerID, leaseExp, s.nowUTC())
 	if err != nil {
 		_ = s.finalizeFencing(gc, false, true)
-		return nil, http.StatusInternalServerError, fmt.Errorf("claim approval lease: %w", err)
+		return nil, http.StatusInternalServerError, errors.New(s.hideError("claim approval lease", err))
 	}
 	if !claimed {
 		_ = s.finalizeFencing(gc, false, true)
@@ -2322,14 +2345,14 @@ func (s *Server) dispatchApprovedProxyRun(ctx context.Context, run store.RunReco
 		Summary: fmt.Sprintf("Run approved by %s", actor),
 	}); err != nil {
 		_ = s.finalizeFencing(gc, false, true)
-		return nil, http.StatusInternalServerError, fmt.Errorf("persist approved event: %w", err)
+		return nil, http.StatusInternalServerError, errors.New(s.hideError("persist approved event", err))
 	}
 
 	recW := &captureResponseWriter{header: http.Header{}}
 	s.dispatchRESTClaimed(recW, ctx, run, target, run.Inputs["_http_method"], s.upstreamForRun(target, run, ""), run.Inputs["_content_type"], storedBody, isMCPRun, gc)
 	updated, err := s.store.GetRunByID(ctx, run.ID)
 	if err != nil {
-		return nil, http.StatusInternalServerError, err
+		return nil, http.StatusInternalServerError, errors.New(s.hideError("read the run", err))
 	}
 	if recW.header.Get("Content-Type") == "application/problem+json" {
 		// A gateway refusal before egress (for example the v0.8 pre-dispatch
@@ -2432,7 +2455,7 @@ func (s *Server) handleHTTPMCPProxy(w http.ResponseWriter, r *http.Request) {
 		if !isResponse {
 			allow, aerr := protocol.NewMCPMethodAllowlist(target.MCPPassthroughMethods)
 			if aerr != nil {
-				writeJSON(w, http.StatusInternalServerError, map[string]any{"jsonrpc": "2.0", "id": rpcReq.ID, "error": map[string]any{"code": -32603, "message": aerr.Error()}})
+				writeJSON(w, http.StatusInternalServerError, map[string]any{"jsonrpc": "2.0", "id": rpcReq.ID, "error": map[string]any{"code": -32603, "message": s.hideError("read the MCP passthrough allowlist", aerr)}})
 				return
 			}
 			if !allow.Allows(rpcReq.Method) {
@@ -2453,11 +2476,11 @@ func (s *Server) handleHTTPMCPProxy(w http.ResponseWriter, r *http.Request) {
 		if isResponse {
 			peer := mcpPeer{s.tenantFromRequest(r), principal.actor(), targetName, strings.TrimSpace(r.Header.Get(protocol.HeaderMCPSessionID))}
 			if cerr := s.consumeServerRequest(r.Context(), peer, rpcReq.ID); cerr != nil {
-				status, code := http.StatusForbidden, -32600
+				status, code, message := http.StatusForbidden, -32600, cerr.Error()
 				if !errors.Is(cerr, errUnsolicitedMCPResponse) {
-					status, code = http.StatusInternalServerError, -32603
+					status, code, message = http.StatusInternalServerError, -32603, s.hideError("match the MCP response", cerr)
 				}
-				writeJSON(w, status, map[string]any{"jsonrpc": "2.0", "id": rpcReq.ID, "error": map[string]any{"code": code, "message": cerr.Error()}})
+				writeJSON(w, status, map[string]any{"jsonrpc": "2.0", "id": rpcReq.ID, "error": map[string]any{"code": code, "message": message}})
 				return
 			}
 		}
@@ -2484,7 +2507,11 @@ func (s *Server) handleHTTPMCPProxy(w http.ResponseWriter, r *http.Request) {
 					if errors.Is(oerr, admission.ErrToolsListUnobservable) {
 						status = http.StatusBadGateway
 					}
-					writeJSON(w, status, map[string]any{"jsonrpc": "2.0", "id": rpcReq.ID, "error": map[string]any{"code": -32603, "message": "tools/list withheld: " + oerr.Error()}})
+					reason := oerr.Error()
+					if status == http.StatusInternalServerError {
+						reason = s.hideError("record the tool list", oerr)
+					}
+					writeJSON(w, status, map[string]any{"jsonrpc": "2.0", "id": rpcReq.ID, "error": map[string]any{"code": -32603, "message": "tools/list withheld: " + reason}})
 				}
 				return oerr
 			})
@@ -2691,7 +2718,7 @@ func (s *Server) handleHTTPMCPProxy(w http.ResponseWriter, r *http.Request) {
 	}
 	run, created, err := s.store.CreateRunWithEventIfNotExists(r.Context(), s.identity, mcpCandidate, store.AdmittedEvent(mcpCandidate, "mcp-http-proxy"))
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		s.internalError(w, "record the run", err, nil)
 		return
 	}
 	if !created {
@@ -2742,7 +2769,7 @@ func (s *Server) handleHTTPMCPProxy(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if fErr := s.failPolicyRun(r.Context(), run, err.Error()); fErr != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": fmt.Sprintf("persist policy failure: %v", fErr)})
+			s.internalError(w, "persist policy failure", fErr, nil)
 			return
 		}
 		writePolicyDenied(w, targetName, target, run.ID, err.Error(), argParams)
@@ -2754,7 +2781,7 @@ func (s *Server) handleHTTPMCPProxy(w http.ResponseWriter, r *http.Request) {
 		EventType: proof.EventAuthorized, TimestampUTC: s.nowUTC(), Actor: "mcp-http-proxy",
 		Summary: fmt.Sprintf("Authorized HTTP MCP tool %s", params.Name),
 	}); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": fmt.Sprintf("persist authorized event: %v", err)})
+		s.internalError(w, "persist authorized event", err, nil)
 		return
 	}
 
@@ -2765,7 +2792,7 @@ func (s *Server) handleHTTPMCPProxy(w http.ResponseWriter, r *http.Request) {
 			Summary: fmt.Sprintf("Approval required (%s)", polRes.Reason),
 		})
 		if err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": fmt.Sprintf("persist awaiting_approval: %v", err)})
+			s.internalError(w, "persist awaiting_approval", err, nil)
 			return
 		}
 		if !ok {
@@ -2796,7 +2823,7 @@ func (s *Server) handleHTTPMCPProxy(w http.ResponseWriter, r *http.Request) {
 		if s.refuseCircuitFull(w, r.Context(), run, gc, err) {
 			return
 		}
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": fmt.Sprintf("claim dispatch lease: %v", err)})
+		s.internalError(w, "claim dispatch lease", err, nil)
 		return
 	}
 	if !claimed {
@@ -2945,7 +2972,7 @@ func (s *Server) forwardPassthrough(w http.ResponseWriter, r *http.Request, upst
 	respBody = injected.Scrub(respBody)
 	// RFC-004 + Round 5 B2-C2/B2-H2: persist read-only response taint BEFORE writing response bytes.
 	if err := s.recordPassthroughIFCTaint(r, target); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "ifc_taint_persist_failed", "detail": err.Error()})
+		s.internalError(w, "record the taint of the answer", err, map[string]any{"error": "ifc_taint_persist_failed"})
 		return
 	}
 	w.Header().Set(protocol.HeaderProtocol, protocol.ProtocolVersion)
@@ -3017,7 +3044,7 @@ func (s *Server) forwardRawPOST(w http.ResponseWriter, r *http.Request, upstream
 	respBody = injected.Scrub(respBody)
 	// RFC-004: persist read-only MCP response taint BEFORE returning bytes.
 	if err := s.recordPassthroughIFCTaint(r, target); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "ifc_taint_persist_failed", "detail": err.Error()})
+		s.internalError(w, "record the taint of the answer", err, map[string]any{"error": "ifc_taint_persist_failed"})
 		return
 	}
 	success := resp.StatusCode >= 200 && resp.StatusCode < 300
@@ -3361,7 +3388,7 @@ func (s *Server) handleQuarantine(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		s.internalError(w, "look up the quarantine target", err, nil)
 		return
 	}
 	rep, err := s.airlock.QuarantineWithin(kind, target, req.Reason, s.quarantineLimits(r.Context(), principal))

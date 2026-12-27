@@ -29,6 +29,7 @@ var (
 	ErrLeaseRevoked        = errors.New("capability lease has been revoked")
 	ErrLeaseScopeDenied    = errors.New("operation outside capability lease scope")
 	ErrDelegationDepth     = errors.New("capability lease delegation depth or cycle limit exceeded")
+	ErrAncestorMissing     = errors.New("an ancestor of the capability lease is not in the store, so its budget and revocation cannot be checked")
 	ErrLeaseSuperseded     = errors.New("capability lease was issued before the server restarted or took over the store (another authority incarnation); request a new one")
 	ErrWorkloadMismatch    = errors.New("lease_denied: workload binding mismatch")
 	ErrCaveatDenied        = errors.New("lease_denied: caveat not satisfied")
@@ -40,6 +41,25 @@ const (
 	kvStateKey         = "registry"
 	maxDelegationDepth = 16
 )
+
+const (
+	// leaseVersion is the version of every lease signed now. From this one on the
+	// signature is under leaseDomain. Leases of version 0 to 2 were signed
+	// without a domain and still verify, but are not issued any more.
+	leaseVersion = 3
+	leaseDomain  = "seigo.lease.v3\x00"
+
+	// The same for the revocation list.
+	revocationVersion = 2
+	revocationDomain  = "seigo.revocations.v2\x00"
+)
+
+// domainDigest is the SHA-256 of canon under domain, or of canon alone when
+// domain is empty.
+func domainDigest(domain string, canon []byte) []byte {
+	sum := sha256.Sum256(append([]byte(domain), canon...))
+	return sum[:]
+}
 
 // Lease is an Ed25519-signed, short-lived, call-bounded capability token.
 type Lease struct {
@@ -210,6 +230,7 @@ func (m *Manager) sign(l *Lease) error {
 		return errors.New("lease manager requires Ed25519 identity")
 	}
 	l.KeyID = m.identity.KeyID
+	l.Version = leaseVersion
 	n, err := m.currentIncarnation()
 	if err != nil {
 		return err
@@ -256,9 +277,6 @@ func (m *Manager) Issue(spec Lease) (*Lease, error) {
 	}
 	if err := validateCaveats(spec.Caveats); err != nil {
 		return nil, err
-	}
-	if spec.hasV2Fields() && spec.Version < 2 {
-		spec.Version = 2
 	}
 	if m.rel != nil {
 		ctx := context.Background()
@@ -380,35 +398,14 @@ func (m *Manager) Attenuate(parent *Lease, child Lease) (*Lease, error) {
 		if err := m.ensureLegacyMigrated(ctx); err != nil {
 			return nil, err
 		}
-		// Walk parent ancestor chain via O(1) indexed PK lookups.
-		seen := map[string]bool{}
-		currID := parent.ID
-		depth := 0
-		parentUsed := 0
-		for currID != "" {
-			if seen[currID] {
-				return nil, fmt.Errorf("%w: cycle at lease %q", ErrDelegationDepth, currID)
-			}
-			if depth >= maxDelegationDepth {
-				return nil, fmt.Errorf("%w: depth %d >= max %d", ErrDelegationDepth, depth, maxDelegationDepth)
-			}
-			seen[currID] = true
-			row, exists, err := m.rel.GetLease(ctx, currID)
-			if err != nil {
-				return nil, err
-			}
-			if !exists {
-				break
-			}
-			if row.Revoked {
-				return nil, ErrLeaseRevoked
-			}
-			if currID == parent.ID {
-				parentUsed = row.UsedCalls
-			}
-			depth++
-			currID = row.ParentID
+		chain, err := m.storedChain(ctx, parent.ID, maxDelegationDepth-1)
+		if err != nil {
+			return nil, err
 		}
+		if err := checkSignedAncestors(parent.Ancestors, chain); err != nil {
+			return nil, err
+		}
+		parentUsed := chain[0].UsedCalls
 		remaining := parent.MaxCalls - parentUsed
 		if child.MaxCalls <= 0 || child.MaxCalls > remaining {
 			return nil, fmt.Errorf("%w: child max_calls=%d exceeds parent remaining=%d", ErrPrivilegeEscalation, child.MaxCalls, remaining)
@@ -421,9 +418,6 @@ func (m *Manager) Attenuate(parent *Lease, child Lease) (*Lease, error) {
 		ancestors = append(ancestors, parent.ID)
 		ancestors = append(ancestors, parent.Ancestors...)
 		child.Ancestors = ancestors
-		if child.hasV2Fields() && child.Version < 2 {
-			child.Version = 2
-		}
 		if err := m.sign(&child); err != nil {
 			return nil, err
 		}
@@ -466,10 +460,10 @@ func (m *Manager) Attenuate(parent *Lease, child Lease) (*Lease, error) {
 				return ErrLeaseRevoked
 			}
 		}
-		parentUsed := 0
-		if pr, ok := reg.Records[parent.ID]; ok {
-			parentUsed = pr.Used
+		if err := checkSignedAncestors(parent.Ancestors, recordRows(chain)); err != nil {
+			return err
 		}
+		parentUsed := chain[0].Used
 		remaining := parent.MaxCalls - parentUsed
 		if child.MaxCalls <= 0 || child.MaxCalls > remaining {
 			return fmt.Errorf("%w: child max_calls=%d exceeds parent remaining=%d", ErrPrivilegeEscalation, child.MaxCalls, remaining)
@@ -492,9 +486,6 @@ func (m *Manager) Attenuate(parent *Lease, child Lease) (*Lease, error) {
 		ancestors = append(ancestors, parent.ID)
 		ancestors = append(ancestors, parent.Ancestors...)
 		child.Ancestors = ancestors
-		if child.hasV2Fields() && child.Version < 2 {
-			child.Version = 2
-		}
 		if err := m.sign(&child); err != nil {
 			return err
 		}
@@ -554,57 +545,40 @@ func (m *Manager) Charge(l *Lease, actx AuthContext) (refund func() error, err e
 			return nil, err
 		}
 		nowUTC := now.UTC().Format(time.RFC3339Nano)
-		// Ensure the leaf lease row exists (handles externally signed leases).
+		// Every ancestor must be there, or its budget and revocation would
+		// silently not count.
+		chain, err := m.storedChain(ctx, l.ParentLeaseID, maxDelegationDepth-1)
+		if err != nil {
+			return nil, err
+		}
+		if err := checkSignedAncestors(l.Ancestors, chain); err != nil {
+			return nil, err
+		}
+		// An externally signed lease gets its row here, once its ancestors are
+		// known to be there.
 		if _, exists, err := m.rel.GetLease(ctx, l.ID); err != nil {
 			return nil, err
 		} else if !exists {
-			raw, _ := json.Marshal(*l)
-			_ = m.rel.InsertLease(ctx, store.LeaseRow{
-				LeaseID:   l.ID,
-				ParentID:  l.ParentLeaseID,
-				LeaseJSON: string(raw),
-				UsedCalls: 0,
-				MaxCalls:  l.MaxCalls,
-				Revoked:   false,
-				ExpiresAt: l.ExpiresAt,
-				UpdatedAt: nowUTC,
-			})
-		}
-		// Walk persisted ancestors + signed Ancestors for revocation & budget charging.
-		var persistedAncestors []string
-		seen := map[string]bool{l.ID: true}
-		currID := l.ParentLeaseID
-		for currID != "" {
-			if seen[currID] {
-				return nil, fmt.Errorf("%w: cycle at lease %q", ErrDelegationDepth, currID)
-			}
-			if len(persistedAncestors)+1 >= maxDelegationDepth {
-				return nil, fmt.Errorf("%w: depth exceeded at %q", ErrDelegationDepth, currID)
-			}
-			seen[currID] = true
-			row, exists, err := m.rel.GetLease(ctx, currID)
+			raw, err := json.Marshal(*l)
 			if err != nil {
 				return nil, err
 			}
-			if !exists {
-				break
-			}
-			persistedAncestors = append(persistedAncestors, currID)
-			currID = row.ParentID
-		}
-		// Check signed Ancestors list for revocations even if intermediate ancestor wasn't persisted.
-		for _, ancID := range l.Ancestors {
-			if !seen[ancID] {
-				row, exists, err := m.rel.GetLease(ctx, ancID)
-				if err != nil {
-					return nil, err
-				}
-				if exists && row.Revoked {
-					return nil, ErrLeaseRevoked
-				}
+			if err := m.rel.InsertLease(ctx, store.LeaseRow{
+				LeaseID:   l.ID,
+				ParentID:  l.ParentLeaseID,
+				LeaseJSON: string(raw),
+				MaxCalls:  l.MaxCalls,
+				ExpiresAt: l.ExpiresAt,
+				UpdatedAt: nowUTC,
+			}); err != nil && !errors.Is(err, store.ErrLeaseDuplicate) { // another call was first
+				return nil, err
 			}
 		}
-		err := m.rel.ConsumeLeaseCall(ctx, l.ID, persistedAncestors, nowUTC)
+		persistedAncestors := make([]string, 0, len(chain)+1)
+		for _, row := range chain {
+			persistedAncestors = append(persistedAncestors, row.LeaseID)
+		}
+		err = m.rel.ConsumeLeaseCall(ctx, l.ID, persistedAncestors, nowUTC)
 		switch {
 		case errors.Is(err, store.ErrLeaseRevoked):
 			return nil, ErrLeaseRevoked
@@ -624,10 +598,15 @@ func (m *Manager) Charge(l *Lease, actx AuthContext) (refund func() error, err e
 	}
 
 	var charged []string
-	err = m.withRegistry(func(reg *leaseRegistry) error {
+	err = m.withRegistry(func(reg *leaseRegistry) (err error) {
 		charged = nil // this function can run again
 		if _, ok := reg.Records[l.ID]; !ok {
 			reg.Records[l.ID] = &leaseRecord{Lease: *l}
+			defer func() {
+				if err != nil {
+					delete(reg.Records, l.ID) // a refused lease leaves no record
+				}
+			}()
 		}
 		chain, err := collectAncestors(reg, l.ID)
 		if err != nil {
@@ -646,12 +625,8 @@ func (m *Manager) Charge(l *Lease, actx AuthContext) (refund func() error, err e
 				return fmt.Errorf("%w: lease %s exhausted (%d/%d)", ErrLeaseConsumed, rec.Lease.ID, rec.Used, rec.Lease.MaxCalls)
 			}
 		}
-		// Also check signed Ancestors list for revocations even if an intermediate
-		// ancestor record was not persisted locally (B1-H8).
-		for _, ancID := range l.Ancestors {
-			if rec, ok := reg.Records[ancID]; ok && rec.Revoked {
-				return ErrLeaseRevoked
-			}
+		if err := checkSignedAncestors(l.Ancestors, recordRows(chain)); err != nil {
+			return err
 		}
 		// Atomically charge every lease in the ancestor chain up to the root!
 		for _, rec := range chain {
@@ -702,6 +677,57 @@ func (m *Manager) Revoke(leaseID string) error {
 	})
 }
 
+// storedChain returns the stored lease startID and its ancestors up to the root.
+// A lease that is not in the store, a revoked one, a cycle and a chain of more
+// than limit leases are refused.
+func (m *Manager) storedChain(ctx context.Context, startID string, limit int) ([]store.LeaseRow, error) {
+	seen := map[string]bool{}
+	var chain []store.LeaseRow
+	for id := startID; id != ""; {
+		if seen[id] {
+			return nil, fmt.Errorf("%w: cycle at lease %q", ErrDelegationDepth, id)
+		}
+		if len(chain) >= limit {
+			return nil, fmt.Errorf("%w: depth exceeded at %q", ErrDelegationDepth, id)
+		}
+		seen[id] = true
+		row, exists, err := m.rel.GetLease(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		if !exists {
+			return nil, fmt.Errorf("%w: lease %q", ErrAncestorMissing, id)
+		}
+		if row.Revoked {
+			return nil, ErrLeaseRevoked
+		}
+		row.LeaseID = id
+		chain = append(chain, *row)
+		id = row.ParentID
+	}
+	return chain, nil
+}
+
+// checkSignedAncestors refuses a chain that lacks an ancestor the lease was
+// signed with. The parent links in the store are not signed, so one that was cut
+// shows only here.
+func checkSignedAncestors(signed []string, chain []store.LeaseRow) error {
+	for _, id := range signed {
+		if !slices.ContainsFunc(chain, func(row store.LeaseRow) bool { return row.LeaseID == id }) {
+			return fmt.Errorf("%w: lease %q", ErrAncestorMissing, id)
+		}
+	}
+	return nil
+}
+
+func recordRows(chain []*leaseRecord) []store.LeaseRow {
+	rows := make([]store.LeaseRow, len(chain))
+	for i, rec := range chain {
+		rows[i].LeaseID = rec.Lease.ID
+	}
+	return rows
+}
+
 func collectAncestors(reg *leaseRegistry, startID string) ([]*leaseRecord, error) {
 	seen := make(map[string]bool)
 	var chain []*leaseRecord
@@ -716,7 +742,7 @@ func collectAncestors(reg *leaseRegistry, startID string) ([]*leaseRecord, error
 		seen[curr] = true
 		rec, ok := reg.Records[curr]
 		if !ok {
-			break
+			return nil, fmt.Errorf("%w: lease %q", ErrAncestorMissing, curr)
 		}
 		chain = append(chain, rec)
 		curr = rec.Lease.ParentLeaseID
@@ -725,6 +751,13 @@ func collectAncestors(reg *leaseRegistry, startID string) ([]*leaseRecord, error
 }
 
 func leaseDigest(l Lease) ([]byte, error) {
+	if l.Version < 0 || l.Version > leaseVersion {
+		return nil, fmt.Errorf("unsupported lease version %d", l.Version)
+	}
+	domain := ""
+	if l.Version == leaseVersion {
+		domain = leaseDomain
+	}
 	payload := map[string]any{
 		"id":              l.ID,
 		"parent_lease_id": l.ParentLeaseID,
@@ -758,8 +791,7 @@ func leaseDigest(l Lease) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	sum := sha256.Sum256(canon)
-	return sum[:], nil
+	return domainDigest(domain, canon), nil
 }
 
 // NewID returns a fresh random lease ID.

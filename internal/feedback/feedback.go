@@ -136,6 +136,7 @@ var codes = map[string]entry{
 	CodeMisconfigured:           {StopSession, "Seigo's address is not usable from here. Nothing was sent. " + sayStop},
 	CodeAnswerTooLarge:          {OutcomeUnknown, "The answer is too large to pass on. The call may have taken effect. Do not repeat it in any form. Tell the user."},
 	CodeUnauthorized:            {StopSession, "Seigo does not accept these credentials. Nothing was sent. " + sayStop},
+	"unsupported_protocol":      {StopSession, "This client speaks another version of the Seigo protocol. Nothing was sent. " + sayStop},
 	"quarantined":               {StopSession, "This session is quarantined. Nothing was sent. " + sayStop},
 	"principal_revoked":         {StopSession, "This identity was revoked. Nothing was sent. " + sayStop},
 	"workload_revoked":          {StopSession, "This identity was revoked. Nothing was sent. " + sayStop},

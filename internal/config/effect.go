@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 	"path"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -47,13 +48,30 @@ type EffectRules struct {
 	// RetryWithoutProbe: an UNCERTAIN run may be re-dispatched (bounded, same
 	// idempotency key, fresh lease generation) without an authoritative probe.
 	RetryWithoutProbe bool
-	// AllowAbsentRetry: a CONFIRMED_ABSENT probe verdict permits one controlled retry.
+	// AllowAbsentRetry: a CONFIRMED_ABSENT probe verdict can permit one
+	// controlled retry (see AbsentRetryAllowed).
 	AllowAbsentRetry bool
 }
 
 // AllEffectClasses lists the declarable effect classes in deterministic order.
 func AllEffectClasses() []EffectClass {
 	return []EffectClass{EffectReadOnly, EffectIdempotent, EffectCompensatable, EffectPivot}
+}
+
+// AbsentRetryAllowed reports whether a CONFIRMED_ABSENT probe may lead to one
+// automatic retry of an effect of class c, and why not. A target that dedupes
+// makes a late first request harmless (idempotent), and there is nothing to
+// repeat for read_only. For the other classes only time says that the first
+// request cannot arrive any more, so an operator has to opt in
+// (allow_timed_absent_retry). A pivot is never retried.
+func AbsentRetryAllowed(c EffectClass, optIn bool) (bool, string) {
+	switch {
+	case !RulesFor(c).AllowAbsentRetry:
+		return false, fmt.Sprintf("effect class %s: CONFIRMED_ABSENT requires human reconciliation, never automatic retry", c)
+	case optIn || c == EffectIdempotent || c == EffectReadOnly:
+		return true, ""
+	}
+	return false, "CONFIRMED_ABSENT leads to no automatic retry here, since only time says that the first request cannot still arrive: reconcile the run, or let an operator set allow_timed_absent_retry"
 }
 
 // ParseEffect parses a configured effect class name ("" = unspecified).
@@ -323,6 +341,9 @@ func validateActionEffect(name string, act Action, all map[string]Action) error 
 	if err := validateRetention(fmt.Sprintf("action %q", name), c, act.DedupeRetention); err != nil {
 		return err
 	}
+	if act.AllowTimedAbsentRetry && c == EffectPivot {
+		return fmt.Errorf("action %q: allow_timed_absent_retry has no use here: a pivot is never retried", name)
+	}
 	return nil
 }
 
@@ -372,6 +393,9 @@ func validateTargetEffect(name string, tgt TargetConfig) error {
 		if RulesFor(cl).RequireReconcile && tgt.Reconcile == nil {
 			return fmt.Errorf("target %q: effect %s requires a reconcile driver", name, cl)
 		}
+	}
+	if tgt.AllowTimedAbsentRetry && c == EffectPivot && !slices.ContainsFunc(classes, func(cl EffectClass) bool { return cl != EffectPivot }) {
+		return fmt.Errorf("target %q: allow_timed_absent_retry has no use here: a pivot is never retried", name)
 	}
 	if c == EffectReadOnly && len(tgt.ReadOnlyRoutes) == 0 {
 		return fmt.Errorf("target %q: effect read_only requires an explicit read_only_routes allowlist (\"METHOD /path\")", name)

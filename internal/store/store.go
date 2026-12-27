@@ -96,6 +96,15 @@ func Open(stateDir string) (*Store, error) {
 		}
 	}
 
+	version, err := sqliteSchemaVersion(context.Background(), db)
+	if err == nil {
+		err = checkSchemaVersion(version, sqliteMigrations())
+	}
+	if err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("open %s: %w", dbPath, err)
+	}
+
 	// Readers. In WAL mode they see the last commit and neither wait for the
 	// writer nor hold it up. query_only makes a write through them an error.
 	rdb, err := sql.Open("sqlite", dbPath+"?_pragma=busy_timeout(15000)&_pragma=query_only(1)")
@@ -816,7 +825,8 @@ func (s *Store) Reconcile(ctx context.Context, id *proof.Identity, r RunRecord, 
 // AutoReconcile atomically transitions an UNCERTAIN run to RECONCILED with signed
 // probe evidence and a reconciled event in a single SQLite transaction.
 // Returns (true, nil) if this caller won the transition, or (false, nil) if
-// another caller already moved the run out of UNCERTAIN.
+// another caller already moved the run out of UNCERTAIN, or sent it again since r
+// was read: the probe says nothing about that later request.
 func (s *Store) AutoReconcile(ctx context.Context, id *proof.Identity, r RunRecord, probeEv, reconcileEv proof.Event) (bool, error) {
 	if err := checkReconciled(r); err != nil {
 		return false, err
@@ -825,8 +835,8 @@ func (s *Store) AutoReconcile(ctx context.Context, id *proof.Identity, r RunReco
 	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
 		result, err := conn.ExecContext(ctx, `UPDATE runs SET state = 'RECONCILED',
             reconciliation_disposition = ?, reconciliation_reason = ?, reconciliation_actor = ?,
-            reconciled_at = ?, updated_at = ? WHERE id = ? AND state = 'UNCERTAIN'`,
-			r.ReconciliationDisposition, r.ReconciliationReason, r.ReconciliationActor, r.ReconciledAt, r.UpdatedAt, r.ID)
+            reconciled_at = ?, updated_at = ? WHERE id = ? AND state = 'UNCERTAIN' AND dispatch_generation = ?`,
+			r.ReconciliationDisposition, r.ReconciliationReason, r.ReconciliationActor, r.ReconciledAt, r.UpdatedAt, r.ID, r.DispatchGeneration)
 		if err != nil {
 			return err
 		}

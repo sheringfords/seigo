@@ -189,3 +189,42 @@ func TestAbsentRetryQuiescenceIdempotentUsesCreatedAt(t *testing.T) {
 		t.Fatal("expected true when CreatedAt is within dedupe_retention")
 	}
 }
+
+// A CONFIRMED_ABSENT probe leads to a retry only where the target dedupes or an
+// operator accepts that only time rules out a late first request.
+func TestAbsentRetryNeedsOptIn(t *testing.T) {
+	for c, want := range map[EffectClass][2]bool{ // without and with the opt-in
+		EffectReadOnly: {true, true}, EffectIdempotent: {true, true},
+		EffectUnspecified: {false, true}, EffectCompensatable: {false, true},
+		EffectPivot: {false, false},
+	} {
+		for i, optIn := range []bool{false, true} {
+			if ok, why := AbsentRetryAllowed(c, optIn); ok != want[i] || (why == "") != ok {
+				t.Errorf("%q, opt-in %v: %v %q", c, optIn, ok, why)
+			}
+		}
+	}
+	probe := &ReconcileConfig{Driver: "http", URL: "http://127.0.0.1/x"}
+	for name, cfg := range map[string]Config{
+		"action": {Version: 1, Actions: map[string]Action{"act": {Command: "true", VerifyCmd: "true", Effect: "pivot", AllowTimedAbsentRetry: true}}},
+		"target": {Version: 1, Targets: map[string]TargetConfig{"tgt": {BaseURL: "http://127.0.0.1", Effect: "pivot", Reconcile: probe, AllowTimedAbsentRetry: true}}},
+	} {
+		if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "allow_timed_absent_retry") {
+			t.Errorf("%s: a pivot with the opt-in: %v", name, err)
+		}
+	}
+	mixed := Config{Version: 1, Targets: map[string]TargetConfig{"tgt": {BaseURL: "http://127.0.0.1", Effect: "pivot", Reconcile: probe,
+		ToolEffects: map[string]string{"note": "compensatable"}, AllowTimedAbsentRetry: true}}}
+	if err := mixed.Validate(); err != nil {
+		t.Errorf("a pivot target with another tool: %v", err)
+	}
+	for _, line := range []string{"", "    allow_timed_absent_retry: true\n"} {
+		cfg, err := loadText(t, "version: 2\nproject: p\nagents: { a: { targets: [crm] } }\noperators: { o: {} }\ntargets:\n  crm:\n    designate: { http: { url: \"https://crm.example.com\" } }\n    allow: [\"POST /x\"]\n    probe: { http: { url: \"https://crm.example.com/x\" } }\n"+line)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := cfg.Targets["crm"].AllowTimedAbsentRetry; got != (line != "") {
+			t.Errorf("version 2 with %q: %v", line, got)
+		}
+	}
+}

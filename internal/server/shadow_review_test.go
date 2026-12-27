@@ -353,8 +353,11 @@ func TestShadowPostgresPrivileges(t *testing.T) {
 	}
 	for env, want := range map[string]string{"PRIV_ROOT_DSN": "too powerful", "PRIV_ADMIN_DSN": "too powerful", "PRIV_OTHER_DSN": "different databases"} {
 		configure(env)
-		if r := w.do("agent", "POST", "/v1/shadow/sessions", `{"app":"support"}`); r.code != 500 || !strings.Contains(r.Det, want) {
-			t.Fatalf("%s: %d %s", env, r.code, r.raw)
+		w.takeLog()
+		r := w.do("agent", "POST", "/v1/shadow/sessions", `{"app":"support"}`)
+		logged := w.takeLog()
+		if r.code != 500 || !strings.Contains(r.Det, "The server log has the reason under reference ") || !strings.Contains(logged, want) {
+			t.Fatalf("%s: %d %s (log: %s)", env, r.code, r.raw, logged)
 		}
 	}
 	configure("PRIV_APP_DSN")

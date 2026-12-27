@@ -96,6 +96,10 @@ func OpenPostgres(ctx context.Context, dsn string) (*PostgresStore, error) {
 		pool.Close()
 		return nil, fmt.Errorf("ping postgres: %w", err)
 	}
+	if err := checkPostgresSchema(ctx, pool, postgresMigrations()); err != nil {
+		pool.Close()
+		return nil, fmt.Errorf("open postgres: %w", err)
+	}
 	if err := migratePostgres(ctx, pool, postgresMigrations()); err != nil {
 		pool.Close()
 		return nil, fmt.Errorf("init postgres schema: %w", err)
@@ -670,8 +674,8 @@ func (p *PostgresStore) AutoReconcile(ctx context.Context, id *proof.Identity, r
 UPDATE runs SET state = 'RECONCILED',
     reconciliation_disposition = $1, reconciliation_reason = $2, reconciliation_actor = $3,
     reconciled_at = $4, updated_at = $5
-WHERE id = $6 AND state = 'UNCERTAIN'`,
-		r.ReconciliationDisposition, r.ReconciliationReason, r.ReconciliationActor, r.ReconciledAt, r.UpdatedAt, r.ID,
+WHERE id = $6 AND state = 'UNCERTAIN' AND dispatch_generation = $7`,
+		r.ReconciliationDisposition, r.ReconciliationReason, r.ReconciliationActor, r.ReconciledAt, r.UpdatedAt, r.ID, r.DispatchGeneration,
 	)
 	if err != nil {
 		return false, err

@@ -75,6 +75,12 @@ instance. Both cuts span principals because the operator owns session invalidati
 session IDs should be globally unique server-issued coordinates. A fresh fork
 uses a fresh session ID or the next monotonic epoch as directed by the host.
 
+A write that the server dispatches in a session invalidates that session's epoch,
+before it is sent and again after it. The session then reads from the target until its
+next epoch, so it never gets a value from before its own write. A write without the
+session's headers cannot be told to belong to it, and a write of another session or
+from outside Seigo is seen when the entry expires.
+
 Invalidation metadata persists for the cache object's lifetime. The entry bound
 does not bound historical session fences. Only trusted lifecycle code should
 invoke invalidation; rotate a cache instance only after old fills have drained

@@ -18,6 +18,9 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"syscall"
+
+	"github.com/sheringfords/seigo/internal/atomicfile"
 )
 
 const (
@@ -57,8 +60,7 @@ const (
 )
 
 // eventDomain keeps an event signature from being taken for the signature of
-// another Seigo artifact. Leases and revocation lists have no domain yet; their
-// signed fields are not those of an event.
+// another Seigo artifact. Leases and revocation lists have their own (package lease).
 const eventDomain = "seigo.event.v1\x00"
 
 // Identity holds a local Ed25519 signing keypair.
@@ -136,13 +138,18 @@ type Bundle struct {
 	Events               []Event       `json:"events"`
 }
 
+// ErrPublicKeyMismatch: the public key file is not that of the signing key.
+var ErrPublicKeyMismatch = errors.New("the public key file does not belong to the signing key")
+
 // KeyIDFor derives the canonical key ID: "ed25519:<first-16-hex-of-sha256(raw-pubkey)>".
 func KeyIDFor(pub ed25519.PublicKey) string {
 	sum := sha256.Sum256(pub)
 	return "ed25519:" + hex.EncodeToString(sum[:])[:16]
 }
 
-// LoadOrCreateIdentity loads `.seigo/signing.key` or creates a new Ed25519 keypair.
+// LoadOrCreateIdentity loads `.seigo/signing.key` or creates a new Ed25519
+// keypair. It refuses to go on beside a signing.pub of another key
+// (ErrPublicKeyMismatch).
 func LoadOrCreateIdentity(stateDir string) (*Identity, bool, error) {
 	if err := os.MkdirAll(stateDir, 0o700); err != nil {
 		return nil, false, fmt.Errorf("create state dir %s: %w", stateDir, err)
@@ -150,20 +157,23 @@ func LoadOrCreateIdentity(stateDir string) (*Identity, bool, error) {
 	privPath := filepath.Join(stateDir, PrivateKeyFilename)
 	pubPath := filepath.Join(stateDir, PublicKeyFilename)
 
-	if data, err := os.ReadFile(privPath); err == nil {
-		id, err := parsePrivateKeyPEM(data)
-		if err != nil {
-			return nil, false, fmt.Errorf("load %s: %w", privPath, err)
+	if id, err := loadIdentity(privPath, pubPath); err == nil || !errors.Is(err, os.ErrNotExist) {
+		return id, false, err
+	}
+	// A public key without its private key is not ours to replace: whoever
+	// verifies with it would stop trusting what this server signs.
+	if _, err := os.Stat(pubPath); err == nil {
+		// Another process that starts now writes the private key first.
+		id, err := loadIdentity(privPath, pubPath)
+		if errors.Is(err, os.ErrNotExist) {
+			err = fmt.Errorf("%w: %s exists and %s does not; restore the private key, or move the public key away to start with a new one", ErrPublicKeyMismatch, pubPath, privPath)
 		}
-		if _, statErr := os.Stat(pubPath); os.IsNotExist(statErr) {
-			_ = os.WriteFile(pubPath, []byte(id.PublicPEM), 0o644)
-		}
-		return id, false, nil
-	} else if !os.IsNotExist(err) {
-		return nil, false, fmt.Errorf("read %s: %w", privPath, err)
+		return id, false, err
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, false, fmt.Errorf("read %s: %w", pubPath, err)
 	}
 
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		return nil, false, fmt.Errorf("generate ed25519 key: %w", err)
 	}
@@ -173,64 +183,60 @@ func LoadOrCreateIdentity(stateDir string) (*Identity, bool, error) {
 	}
 	privPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: privDER})
 
-	pubDER, err := x509.MarshalPKIXPublicKey(pub)
-	if err != nil {
-		return nil, false, fmt.Errorf("marshal public key: %w", err)
+	err = atomicfile.Create(privPath, privPEM, 0o600)
+	if err != nil && !errors.Is(err, os.ErrExist) {
+		return nil, false, fmt.Errorf("create %s: %w", privPath, err)
 	}
-	pubPEM := pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: pubDER})
+	// If another process was faster, its key file is complete and counts.
+	id, loadErr := loadIdentity(privPath, pubPath)
+	return id, err == nil && loadErr == nil, loadErr
+}
 
-	tmp, err := os.CreateTemp(stateDir, ".signing-key-*.tmp")
+// loadIdentity reads the signing key and checks the public key beside it. The
+// error is os.ErrNotExist only if there is no signing key.
+func loadIdentity(privPath, pubPath string) (*Identity, error) {
+	data, err := os.ReadFile(privPath)
 	if err != nil {
-		return nil, false, fmt.Errorf("create temp signing key: %w", err)
+		return nil, fmt.Errorf("read %s: %w", privPath, err)
 	}
-	tmpPath := tmp.Name()
-	cleanupTmp := func() { _ = os.Remove(tmpPath) }
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		cleanupTmp()
-		return nil, false, fmt.Errorf("chmod temp key: %w", err)
+	id, err := parsePrivateKeyPEM(data)
+	if err != nil {
+		return nil, fmt.Errorf("load %s: %w", privPath, err)
 	}
-	if _, err := tmp.Write(privPEM); err != nil {
-		_ = tmp.Close()
-		cleanupTmp()
-		return nil, false, fmt.Errorf("write temp key: %w", err)
+	if err := ensurePublicKey(pubPath, id); err != nil {
+		return nil, err
 	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		cleanupTmp()
-		return nil, false, fmt.Errorf("sync temp key: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		cleanupTmp()
-		return nil, false, fmt.Errorf("close temp key: %w", err)
-	}
-	if err := os.Link(tmpPath, privPath); err != nil {
-		cleanupTmp()
-		if errors.Is(err, os.ErrExist) {
-			// Another process won the atomic link race; its key file is already complete.
-			data, rErr := os.ReadFile(privPath)
-			if rErr != nil {
-				return nil, false, fmt.Errorf("read winning %s: %w", privPath, rErr)
-			}
-			id, pErr := parsePrivateKeyPEM(data)
-			if pErr != nil {
-				return nil, false, fmt.Errorf("load winning %s: %w", privPath, pErr)
-			}
-			return id, false, nil
+	return id, nil
+}
+
+// ensurePublicKey writes the public key of id to path if nothing is there. A
+// file that holds another key is an error and stays as it is: others verify with
+// it, so either it or the signing key is the wrong one.
+func ensurePublicKey(path string, id *Identity) error {
+	data, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		if err = atomicfile.Create(path, []byte(id.PublicPEM), 0o644); err == nil {
+			return nil
 		}
-		return nil, false, fmt.Errorf("link %s: %w", privPath, err)
+		if errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.EROFS) {
+			return nil // the key is mounted read-only; the file is only a copy for others
+		}
+		if !errors.Is(err, os.ErrExist) {
+			return fmt.Errorf("create %s: %w", path, err)
+		}
+		data, err = os.ReadFile(path) // written by a process that started at the same time
 	}
-	cleanupTmp()
-	if err := os.WriteFile(pubPath, pubPEM, 0o644); err != nil {
-		return nil, false, fmt.Errorf("write %s: %w", pubPath, err)
+	if err != nil {
+		return fmt.Errorf("read %s: %w", path, err)
 	}
-
-	return &Identity{
-		PrivateKey: priv,
-		PublicKey:  pub,
-		KeyID:      KeyIDFor(pub),
-		PublicPEM:  string(pubPEM),
-	}, true, nil
+	pub, err := ParsePublicKeyPEM(string(data))
+	if err != nil {
+		return fmt.Errorf("%w: %s cannot be read (%w); move it away to write it again", ErrPublicKeyMismatch, path, err)
+	}
+	if !pub.Equal(id.PublicKey) {
+		return fmt.Errorf("%w: %s holds %s, and the signing key is %s; restore the key that belongs to it, or move it away", ErrPublicKeyMismatch, path, KeyIDFor(pub), id.KeyID)
+	}
+	return nil
 }
 
 func parsePrivateKeyPEM(data []byte) (*Identity, error) {

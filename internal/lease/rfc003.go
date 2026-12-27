@@ -3,7 +3,6 @@ package lease
 import (
 	"context"
 	"crypto/ed25519"
-	"crypto/sha256"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -49,10 +48,6 @@ type RevocationList struct {
 	IssuedAt    string   `json:"issued_at"`
 	Revoked     []string `json:"revoked"`
 	Signature   string   `json:"signature"`
-}
-
-func (l Lease) hasV2Fields() bool {
-	return len(l.Ancestors) > 0 || l.BoundWorkload != "" || len(l.Caveats) > 0 || l.AllowFineGrainedIFC
 }
 
 // MatchWorkloadPrefix checks segment-aware prefix matching so
@@ -237,7 +232,32 @@ func VerifyOffline(l Lease, pub ed25519.PublicKey, keyID string, actx AuthContex
 	return checkLeaseClaims(l, actx)
 }
 
+// VerifyRevocations checks the signature of a RevocationList with the issuer's
+// public key. It cannot tell whether the list is the latest one.
+func VerifyRevocations(rl RevocationList, pub ed25519.PublicKey, keyID string) error {
+	if len(pub) != ed25519.PublicKeySize || (keyID != "" && rl.IssuerKeyID != keyID) {
+		return ErrLeaseInvalid
+	}
+	digest, err := revocationDigest(rl)
+	if err != nil {
+		return ErrLeaseInvalid
+	}
+	sig, err := base64.StdEncoding.DecodeString(rl.Signature)
+	if err != nil || !ed25519.Verify(pub, digest, sig) {
+		return ErrLeaseInvalid
+	}
+	return nil
+}
+
 func revocationDigest(rl RevocationList) ([]byte, error) {
+	domain := ""
+	switch rl.Version {
+	case 1: // signed without a domain
+	case revocationVersion:
+		domain = revocationDomain
+	default:
+		return nil, fmt.Errorf("unsupported revocation list version %d", rl.Version)
+	}
 	rev := append([]string(nil), rl.Revoked...)
 	sort.Strings(rev)
 	payload := map[string]any{
@@ -251,8 +271,7 @@ func revocationDigest(rl RevocationList) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	sum := sha256.Sum256(canon)
-	return sum[:], nil
+	return domainDigest(domain, canon), nil
 }
 
 // SignedRevocations builds and signs the current monotonic RevocationList from
@@ -283,7 +302,7 @@ func (m *Manager) SignedRevocations() (*RevocationList, error) {
 		}
 		sort.Strings(revoked)
 		rl = RevocationList{
-			Version:     1,
+			Version:     revocationVersion,
 			IssuerKeyID: m.identity.KeyID,
 			Seq:         seq,
 			IssuedAt:    m.now().UTC().Format(time.RFC3339Nano),
@@ -299,7 +318,7 @@ func (m *Manager) SignedRevocations() (*RevocationList, error) {
 			}
 			sort.Strings(revoked)
 			rl = RevocationList{
-				Version:     1,
+				Version:     revocationVersion,
 				IssuerKeyID: m.identity.KeyID,
 				Seq:         reg.RevocationSeq,
 				IssuedAt:    m.now().UTC().Format(time.RFC3339Nano),

@@ -106,3 +106,79 @@ func TestRefundWithoutAStore(t *testing.T) {
 		}
 	}
 }
+
+// A pivot has one fence per operation. A caller that named a key of its own took
+// that lock instead, so two callers with two keys could send one pivot at the same
+// time, each with epoch 1.
+func TestCallerKeyNeverReplacesThePivotFence(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+	k := guard.New(st, nil)
+	gp := guard.ApplyEffect(guard.MergePolicy(nil, nil), config.EffectPivot)
+	req := func(resource, key string) guard.Request {
+		return guard.Request{AgentID: "a", ActionName: "http:bank:post:" + resource, DefaultResource: resource, ResourceKey: key}
+	}
+
+	first, err := k.CheckExecutionAndAcquire(req("/wire", "invoice-1"), gp, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.ResourceKey != "effect:/wire" || first.FenceEpoch != 1 {
+		t.Fatalf("fence %q epoch %d, want the fence of the operation", first.ResourceKey, first.FenceEpoch)
+	}
+	for _, r := range []guard.Request{req("/wire", "invoice-2"), req("/wire", ""), req("/wire?x=1", "invoice-3"), req("/wire?x=2", "")} {
+		if tok, err := k.CheckExecutionAndAcquire(r, gp, nil); !errors.Is(err, guard.ErrResourceConflict) {
+			t.Fatalf("resource %q, key %q: got %+v %v while another pivot is in flight", r.DefaultResource, r.ResourceKey, tok, err)
+		}
+	}
+	// The caller's key is locked too, for effects of other classes.
+	fenced := config.GuardPolicy{RequireFencing: true}
+	if _, err := k.CheckExecutionAndAcquire(req("/note", "invoice-1"), fenced, nil); !errors.Is(err, guard.ErrResourceConflict) {
+		t.Fatalf("the caller's own key is not locked: %v", err)
+	}
+	if err := k.RenewFence(first, time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if err := k.CommitFence(first); err != nil {
+		t.Fatal(err)
+	}
+	if v := k.Concurrency.Version("effect:/wire"); v != 1 {
+		t.Fatalf("version of the operation %d, want 1", v)
+	}
+	if v := k.Concurrency.Version("invoice-1"); v != 1 {
+		t.Fatalf("version of the caller's key %d, want 1", v)
+	}
+
+	// The epochs of one operation go up, whatever keys are named.
+	second, err := k.CheckExecutionAndAcquire(req("/wire", "invoice-2"), gp, nil)
+	if err != nil || second.FenceEpoch != 2 {
+		t.Fatalf("second pivot: %+v %v, want epoch 2", second, err)
+	}
+	if err := k.AbortFence(second); err != nil {
+		t.Fatal(err)
+	}
+	// A key that is refused gives the fence of the operation back.
+	stale := req("/wire", "invoice-1")
+	stale.ExpectedVersion = 7
+	if _, err := k.CheckExecutionAndAcquire(stale, gp, nil); !errors.Is(err, guard.ErrResourceConflict) {
+		t.Fatalf("stale version of the caller's key: %v", err)
+	}
+	third, err := k.CheckExecutionAndAcquire(req("/wire", "invoice-1"), gp, nil)
+	if err != nil {
+		t.Fatalf("the fence was kept after a refusal: %v", err)
+	}
+	_ = k.AbortFence(third)
+
+	// Nor may a caller take the fence of an operation as its own key.
+	for _, key := range []string{"effect:/other", "tenant/acme/effect:/other"} {
+		if _, err := k.CheckExecutionAndAcquire(req("/note", key), fenced, nil); !errors.Is(err, guard.ErrInvalidGuardInput) {
+			t.Fatalf("key %q: %v", key, err)
+		}
+	}
+	if _, err := k.CheckExecutionAndAcquire(req("", "invoice-1"), gp, nil); !errors.Is(err, guard.ErrResourceConflict) {
+		t.Fatalf("a pivot without a resource was fenced by the caller's key only: %v", err)
+	}
+}

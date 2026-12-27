@@ -6,8 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"slices"
+
+	"github.com/sheringfords/seigo/internal/atomicfile"
 )
 
 // The chain of a verifier's attestations (fork consistency, after SUNDR). A
@@ -198,23 +199,7 @@ func (k *Worker) saveChain(c chainState) error {
 	if err != nil {
 		return err
 	}
-	dir := filepath.Dir(k.chainFile)
-	f, err := os.CreateTemp(dir, ".chain-*") // mode 0600
-	if err != nil {
-		return err
-	}
-	_, err = f.Write(raw)
-	if err = errors.Join(err, f.Sync(), f.Close()); err == nil {
-		err = os.Rename(f.Name(), k.chainFile)
-	}
-	if err != nil {
-		return errors.Join(err, os.Remove(f.Name()))
-	}
-	d, err := os.Open(dir)
-	if err != nil {
-		return err
-	}
-	return errors.Join(d.Sync(), d.Close())
+	return atomicfile.Write(k.chainFile, raw, 0o600)
 }
 
 // sign puts a at the end of the worker's chain and signs it. The chain is
