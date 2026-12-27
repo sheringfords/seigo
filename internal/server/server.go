@@ -984,7 +984,7 @@ func verifyMerkleExport(b proof.Bundle, att proof.MerkleAttestation, inclusion a
 	}
 	for _, er := range att.Roots {
 		if er.Epoch == inc.Epoch {
-			return vr, chain, proof.VerifyEventInclusion(er, inc, pub)
+			return vr, chain, proof.VerifyEventInclusion(b.Run.RunID, er, inc, pub)
 		}
 	}
 	return nil, proof.EpochChain{}, fmt.Errorf("event #%d is in no attested epoch", inc.Seq)

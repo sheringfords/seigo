@@ -389,11 +389,15 @@ func ProveEvent(b Bundle, a MerkleAttestation, seq int) (EventInclusion, error) 
 	return EventInclusion{}, merkleErr("event #%d is in no epoch", seq)
 }
 
-// VerifyEventInclusion checks inc against one signed epoch root, offline and
-// in O(log batch).
-func VerifyEventInclusion(er EpochRoot, inc EventInclusion, pub ed25519.PublicKey) error {
+// VerifyEventInclusion checks inc against one signed epoch root of the run
+// runID, offline and in O(log batch). The same key signs the roots of every run,
+// so without the run a root of another one would do.
+func VerifyEventInclusion(runID string, er EpochRoot, inc EventInclusion, pub ed25519.PublicKey) error {
 	if err := VerifyEpochRoot(er, pub); err != nil {
 		return err
+	}
+	if runID == "" || er.Scope != runID {
+		return merkleErr("epoch root is for %q, not for run %q", er.Scope, runID)
 	}
 	if inc.Epoch != er.Epoch || inc.Seq-1 != er.StartIndex+inc.Index {
 		return merkleErr("inclusion for epoch %d/seq %d does not match epoch %d", inc.Epoch, inc.Seq, er.Epoch)
