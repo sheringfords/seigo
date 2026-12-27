@@ -31,7 +31,7 @@ retire it before. In the mode `observe` a rule does not stop shadow sessions eit
   HTTP behind a proxy, and missing defaults.
 - **Build attestations** for the binaries and `SHA256SUMS`, checked by `scripts/install.sh`, and [SECURITY.md](SECURITY.md).
 - The Python and TypeScript clients take a `token`.
-- Fuzz targets for canonical JSON, policy decisions and the witness verifier.
+- Fuzz targets for canonical JSON, policy decisions and the witness verifier, and 25 more mutants. See evidence §2.24.
 - **Rules hold on live traffic.** What a steward learned from an intervention is asked for each call to `/proxy`
   and `/mcp` and in the stdio proxy: on arrival, at approval and right before dispatch. A rule can only
   refuse, and holds until a steward retires it, also when its app leaves `seigo.yaml`. A promotion obeys the call rules of
@@ -47,7 +47,7 @@ retire it before. In the mode `observe` a rule does not stop shadow sessions eit
   verification. List files that are meant to be missing, such as `unittest.py`, under `verifier_absent_test_paths`.
 - `seigo config explain` shows the shadow apps and their protected tests.
 - Error codes `rule_denied`, `rules_unavailable` and `rules_unavailable_at_dispatch`.
-- 39 more mutants (670 in total). See evidence §2.23 for tests and gaps.
+- 39 more mutants (670 at that point). See evidence §2.23 for tests and gaps.
 
 ### Fixed
 
