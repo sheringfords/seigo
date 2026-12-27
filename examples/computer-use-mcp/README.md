@@ -20,7 +20,7 @@ Nothing here touches your desktop: `desktop_stub.py` only remembers the calls.
 go build -o /tmp/seigo ./cmd/seigo
 cd examples/computer-use-mcp
 python3 desktop_stub.py &
-/tmp/seigo serve --state /tmp/desktop-demo --agent-tokens agent:a-token --operator-tokens admin:o-token &
+SEIGO_AGENT_TOKEN=a-token SEIGO_OPERATOR_TOKEN=o-token /tmp/seigo serve --state /tmp/desktop-demo &
 
 # The operator gives the agent ten actions.
 LEASE=$(curl -s -H 'Authorization: Bearer o-token' 127.0.0.1:7700/v1/leases \

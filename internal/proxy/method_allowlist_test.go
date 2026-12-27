@@ -161,7 +161,7 @@ func TestStdioProxy_MethodAllowlistFailsClosed(t *testing.T) {
 		`{"jsonrpc":"2.0","id":"srv-2","result":{"roots":[]}}`,
 		`{"jsonrpc":"2.0","id":1,"error":{"code":-1,"message":"x"}}`,
 	}
-	seen, resp := allowlistSession(t, proxy.Options{}, lines)
+	seen, resp := allowlistSession(t, proxy.Options{PolicyDefault: config.DefaultAllow}, lines)
 	want := []string{"initialize", "notifications/initialized", "ping", "tools/list", "resources/list",
 		"resources/templates/list", "prompts/list", "logging/setLevel", "tools/call", `response:"srv-1"`}
 	if strings.Join(seen, ",") != strings.Join(want, ",") {
@@ -190,7 +190,7 @@ func TestStdioProxy_MethodAllowlistExplicitOptIn(t *testing.T) {
 		`{"jsonrpc":"2.0","id":2,"method":"prompts/get","params":{"name":"p"}}`,
 		`{"jsonrpc":"2.0","id":3,"method":"Resources/read","params":{"uri":"x"}}`,
 	}
-	cfg := &config.Config{Version: 1, Targets: map[string]config.TargetConfig{"svc": {MCPPassthroughMethods: []string{"prompts/get"}}}}
+	cfg := &config.Config{Version: 1, Targets: map[string]config.TargetConfig{"svc": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, MCPPassthroughMethods: []string{"prompts/get"}}}}
 	seen, resp := allowlistSession(t, proxy.Options{PassthroughMethods: []string{"resources/read"}, Config: cfg}, lines)
 	if strings.Join(seen, ",") != "resources/read,prompts/get" {
 		t.Fatalf("downstream saw %v", seen)
@@ -241,7 +241,7 @@ func TestStdioAmbiguousDownstreamMessages(t *testing.T) {
 	for _, name := range names {
 		lines = append(lines, `{"jsonrpc":"2.0","id":"call-`+name+`","method":"tools/call","params":{"name":"`+name+`","arguments":{}}}`)
 	}
-	seen, resp := allowlistSessionWith(t, down, proxy.Options{}, lines)
+	seen, resp := allowlistSessionWith(t, down, proxy.Options{PolicyDefault: config.DefaultAllow}, lines)
 	if got := strings.Join(seen, ","); got != `initialize,response:"good",tools/call,tools/call,tools/call,tools/call` {
 		t.Fatalf("downstream saw %s", got)
 	}
@@ -272,12 +272,12 @@ func TestStdioAmbiguousReplyIsNotRetried(t *testing.T) {
 		calls       int
 		detail      string
 	}{
-		{"dedupe", ambiguous, config.TargetConfig{Effect: "idempotent", DedupeRetention: "24h"}, nil, 1, protocol.AmbiguousReplyReason},
-		{"dedupe, control", empty, config.TargetConfig{Effect: "idempotent", DedupeRetention: "24h"}, nil, 2, ""},
+		{"dedupe", ambiguous, config.TargetConfig{Policy: &config.PolicyConfig{Default: config.DefaultAllow}, Effect: "idempotent", DedupeRetention: "24h"}, nil, 1, protocol.AmbiguousReplyReason},
+		{"dedupe, control", empty, config.TargetConfig{Policy: &config.PolicyConfig{Default: config.DefaultAllow}, Effect: "idempotent", DedupeRetention: "24h"}, nil, 2, ""},
 		// The probe's own refusal is told apart from the quiescence window by what
 		// is recorded; the agent gets the same directive for both.
-		{"probe absent", ambiguous, config.TargetConfig{Effect: "compensatable"}, map[string]reconcile.Driver{"pay": fixedProbe(reconcile.VerdictConfirmedAbsent)}, 1, "downstream reply was ambiguous"},
-		{"probe absent, control", empty, config.TargetConfig{Effect: "compensatable"}, map[string]reconcile.Driver{"pay": fixedProbe(reconcile.VerdictConfirmedAbsent)}, 1, "automatic retry refused"},
+		{"probe absent", ambiguous, config.TargetConfig{Policy: &config.PolicyConfig{Default: config.DefaultAllow}, Effect: "compensatable"}, map[string]reconcile.Driver{"pay": fixedProbe(reconcile.VerdictConfirmedAbsent)}, 1, "downstream reply was ambiguous"},
+		{"probe absent, control", empty, config.TargetConfig{Policy: &config.PolicyConfig{Default: config.DefaultAllow}, Effect: "compensatable"}, map[string]reconcile.Driver{"pay": fixedProbe(reconcile.VerdictConfirmedAbsent)}, 1, "automatic retry refused"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			calls := 0

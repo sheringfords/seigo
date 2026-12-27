@@ -228,9 +228,14 @@ func TestServeTokens(t *testing.T) {
 	if _, err = serveTokens(cfg, "tok-c", "", "", ""); err == nil {
 		t.Error("one token has two names")
 	}
-	// As before with version 1: the flag wins.
 	old := &config.Config{Version: 1, AgentTokens: map[string]string{"alice": "tok"}}
-	if auth, err = serveTokens(old, "tok", "", "", ""); err != nil || auth.AgentTokens["tok"] != "agent" {
+	if _, err = serveTokens(old, "tok", "", "", ""); err == nil || !strings.Contains(err.Error(), "agent alice and agent agent have the same token") {
+		t.Errorf("one token has two names in version 1: %v", err)
+	}
+	// The file says whose token SEIGO_AGENT_TOKEN is.
+	t.Setenv("SEIGO_AGENT_TOKEN", "tok-s")
+	named := &config.Config{Version: 1, AgentTokenEnv: map[string]string{"coder": "SEIGO_AGENT_TOKEN"}}
+	if auth, err = serveTokens(named, "", "", "", ""); err != nil || len(auth.AgentTokens) != 1 || auth.AgentTokens["tok-s"] != "coder" {
 		t.Errorf("%+v %v", auth, err)
 	}
 }

@@ -148,7 +148,7 @@ func TestBrokerFileProviderHardening(t *testing.T) {
 
 func TestBrokerVaultProviderAndNoRedirect(t *testing.T) {
 	calls := 0
-	vaultSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	vaultSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls++
 		if r.Header.Get("X-Vault-Token") != "vtok_123" {
 			http.Error(w, "forbidden", http.StatusForbidden)
@@ -167,6 +167,7 @@ func TestBrokerVaultProviderAndNoRedirect(t *testing.T) {
 	t.Setenv("VAULT_ADDR", vaultSrv.URL)
 	t.Setenv("VAULT_TOKEN", "vtok_123")
 	b := New()
+	b.httpClient.Transport = vaultSrv.Client().Transport // it trusts the test's certificate
 
 	// Redirect refused.
 	if _, err := b.Resolve(context.Background(), config.SecretRef{
@@ -187,6 +188,66 @@ func TestBrokerVaultProviderAndNoRedirect(t *testing.T) {
 	}
 	if calls != 2 { // 1 redirect + 1 cached KV v2
 		t.Fatalf("expected cache hit (2 total vault HTTP calls), got %d", calls)
+	}
+}
+
+// The Vault token goes to the origin in VAULT_ADDR over TLS, and nowhere else.
+func TestVaultAddress(t *testing.T) {
+	for _, c := range []struct {
+		addr     string
+		loopback bool // SEIGO_VAULT_LOOPBACK_HTTP=1
+		want     string
+		problem  string
+	}{
+		{addr: "https://vault.internal:8200/", want: "https://vault.internal:8200"},
+		{addr: "HTTPS://vault.internal/prefix/", want: "https://vault.internal/prefix"},
+		{addr: "http://vault.internal:8200", problem: "https"},
+		{addr: "http://vault.internal:8200", loopback: true, problem: "https"},
+		{addr: "http://127.0.0.1:8200", problem: "https"},
+		{addr: "http://127.0.0.1:8200", loopback: true, want: "http://127.0.0.1:8200"},
+		{addr: "http://[::1]:8200", loopback: true, want: "http://[::1]:8200"},
+		{addr: "http://localhost:8200", loopback: true, problem: "https"},
+		{addr: "http://127.0.0.1.evil.example:8200", loopback: true, problem: "https"},
+		{addr: "http://10.0.0.1:8200", loopback: true, problem: "https"},
+		{addr: "vault.internal:8200", problem: "https"},
+		{addr: "https://", problem: "VAULT_ADDR"},
+		{addr: "ftp://127.0.0.1", loopback: true, problem: "https"},
+		{addr: "https://user:hunter2@vault.internal", problem: "VAULT_ADDR"},
+		{addr: "https://vault.internal?token=hunter2", problem: "VAULT_ADDR"},
+		{addr: "https://vault.internal/?", problem: "VAULT_ADDR"},
+		{addr: "https://vault.internal#hunter2", problem: "VAULT_ADDR"},
+		{addr: "https://hunter2\x7f", problem: "VAULT_ADDR"},
+	} {
+		got, err := vaultBase(c.addr, c.loopback)
+		if c.problem == "" {
+			if err != nil || got != c.want {
+				t.Errorf("%s (%v): %q %v", c.addr, c.loopback, got, err)
+			}
+			continue
+		}
+		if err == nil || !strings.Contains(err.Error(), c.problem) || strings.Contains(err.Error(), "hunter2") {
+			t.Errorf("%s (%v): %q %v", c.addr, c.loopback, got, err)
+		}
+	}
+}
+
+// Nothing is sent to an address that is refused, the token above all.
+func TestVaultTokenIsNotSentInClearText(t *testing.T) {
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls++
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"k": "v"}})
+	}))
+	defer srv.Close()
+	t.Setenv("VAULT_ADDR", srv.URL)
+	t.Setenv("VAULT_TOKEN", "vtok_123")
+	ref := config.SecretRef{Name: "k", Provider: "vault", Ref: "secret/k#k", Header: "X-Key"}
+	if _, err := New().Resolve(t.Context(), ref); err == nil || calls != 0 {
+		t.Fatalf("%v, %d calls", err, calls)
+	}
+	t.Setenv(VaultLoopbackHTTPEnv, "1")
+	if got, err := New().Resolve(t.Context(), ref); err != nil || got.raw != "v" || calls != 1 {
+		t.Fatalf("the test mode: %v, %d calls", err, calls)
 	}
 }
 

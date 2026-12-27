@@ -55,7 +55,7 @@ func TestPlaceholdersNeverReachAnAPI(t *testing.T) {
 			t.Errorf("%q: %v", r.Body, err)
 		}
 	}
-	if len(randomHex(8)) != 16 {
+	if id, err := randomHex(8); err != nil || len(id) != 16 {
 		t.Error("the pattern expects 16 hexadecimal digits in a session ID")
 	}
 }

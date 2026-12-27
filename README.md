@@ -26,16 +26,39 @@ A lost answer is one of six problems that Seigo handles:
 
 | Problem | What Seigo does |
 | :--- | :--- |
-| **An answer is lost** or a worker crashes mid-write | Records the write before sending it. An unclear result stays `UNCERTAIN` until a read-only probe or an operator settles it. |
+| **An answer is lost** or a worker crashes mid-write | Records the write before sending it. An unclear result stays `UNCERTAIN` until a read-only probe or an operator settles it. Tested for killed processes, not for power loss ([what that means](#what-crash-safe-means-here)). |
 | **Agents race**, or an old copy of one wakes up | Fences resources, numbers checkpoints with epochs, and refuses stale writers. A failed saga step is repaired without undoing unrelated steps. |
 | **Keys sit on agent machines** | Keeps them on the server and adds them to a call only after every check has passed. |
 | **A prompt injection leaks data** through an allowed tool | Labels the answers of the targets that you name, keeps the labels on the agent that read them, and blocks its writes to places that must not get such data. |
 | **A change passes its tests and breaks production** | Rehearses it on copies, with recorded traffic, before a steward promotes it. |
 | **Nobody can prove what happened** | Signs a hash-chained log. Receipts can be checked offline, without access to the server. |
 
+### What is hardened, and what is experimental
+
+| Surface | State |
+| :--- | :--- |
+| REST at `/proxy/<target>/...` and MCP over HTTP at `/mcp/<target>` of `seigo serve` | **Primary.** The tests that crash the server, corrupt its store or drop answers concentrate on these. Put production writes here. |
+| The stdio proxy (`seigo proxy`, `seigo wrap`), shell actions (`seigo run`), sagas (`seigo tx`) | **Experimental.** They share the kernel. Single crashes are tested, not every point between two commits. |
+| Shadow Production, the Git remote, remote verifiers, rules on live traffic | **Experimental.** Promotions are tested against real Git, SQLite and PostgreSQL, and one crash in the middle of one. |
+| Information-flow labels, child scopes, memory lineage, quarantine, code mode, Studio | **Experimental** |
+| Adapters for Temporal, Restate, vLLM and SGLang, and the Neon provider | **Experimental, tested with stubs only.** Never run against the real systems. |
+
+A surface stays experimental until it has a test suite of its own that kills it between each two commits.
+
+### What crash-safe means here
+
+Seigo's claims about crashes are about a **process that dies**: tests end the real program with `SIGKILL`, also in the
+middle of a commit, and start it again. They are not about **power loss** or a disk that says it has written what it
+has not. No test covers those, and an acknowledged record could be lost, so that a repeated call would be
+sent again. SQLite runs with `synchronous=FULL`, which asks the system for every commit to reach the disk. With PostgreSQL it depends on
+your server: keep `fsync` and `synchronous_commit` on.
+
 ## Quickstart
 
-Install the binary for macOS or Linux (amd64 and arm64; the script checks its SHA-256):
+Install the binary for macOS or Linux (amd64 and arm64). The script checks its SHA-256, and with the
+[GitHub CLI](https://cli.github.com) (`gh`, signed in) that this repository's release workflow built it. It installs nothing
+if it cannot check that. Releases up to v1.4.0 have no such attestation and need `sh -s -- --allow-unverified`. See
+[how to check a release](SECURITY.md#check-a-release).
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/sheringfords/seigo/main/scripts/install.sh | sh
@@ -55,7 +78,7 @@ This needs no account, no Docker and no other program, and takes a few seconds. 
 
 ### 2. Let your coding agent set it up
 
-Tell it: *Follow [PLAYBOOK.md](PLAYBOOK.md) of Seigo for this project.* It writes a small [`seigo.yaml`](docs/config-v2.md) in which an agent reaches only what is listed, and asks you before anything real happens. Secrets go into a file that only you can read, never into the chat or Git.
+Tell it: *Follow [PLAYBOOK.md](PLAYBOOK.md) of Seigo for this project.* It proposes a small [`seigo.yaml`](docs/config-v2.md) in which an agent reaches only what is listed. You run the server under another OS user, make the tokens there, and give the agent only its own. Secrets never go into the chat or Git.
 
 Or do it by hand:
 
@@ -70,7 +93,9 @@ export SEIGO_AGENT_TOKEN=$(openssl rand -hex 24) SEIGO_OPERATOR_TOKEN=$(openssl 
 seigo serve --listen 127.0.0.1:7700 --state .seigo &
 sleep 2
 
+# seigo serve needs both tokens, and warns that here agent and operator are one OS user.
 # Policy in seigo.yaml allows amount=50 and holds amount=500 for approval.
+# Without its "default: allow", a write that no rule matches is refused.
 pay() { curl -sS http://127.0.0.1:7700/proxy/default/pay -H "Authorization: Bearer $SEIGO_AGENT_TOKEN" \
           -H "X-Seigo-Key: $1" -H "Content-Type: application/json" -d "{\"amount\": $2}"; echo; }
 pay order-1 50
@@ -82,7 +107,7 @@ RUN=$(sed 's/.*"run_id":"\([^"]*\)".*/\1/' held.json)
 curl -sS -X POST -H "Authorization: Bearer $SEIGO_OPERATOR_TOKEN" http://127.0.0.1:7700/v1/runs/$RUN/approve; echo
 ```
 
-Next steps: add your own HTTP API or MCP server under `targets:` in `seigo.yaml`, pass `--dsn postgres://...` to use PostgreSQL instead of SQLite, or decide about held calls in the browser with `seigo studio`. [Operations](docs/operations.md) covers backup, restore and key rotation.
+Next steps: add your own HTTP API or MCP server under `targets:` in `seigo.yaml`, pass `--dsn postgres://...` to use PostgreSQL instead of SQLite, or decide about held calls in the browser with `seigo studio`. To listen on another address than loopback, `seigo serve` needs `--tls-cert` and `--tls-key`; client certificates (`--mtls-client-ca`) are optional. [Operations](docs/operations.md) covers backup, restore and key rotation.
 
 ### 4. Connect an agent harness
 
@@ -93,12 +118,12 @@ export SEIGO_TOKEN=$SEIGO_AGENT_TOKEN
 
 There are [recipes](docs/adapters/harness-recipes.md) for Claude Code, Codex, Cursor, OpenClaw, T3 Code, Rex and Executor. Config files hold no raw token.
 
-For a local stdio MCP server without `seigo serve`:
+For a local stdio MCP server without `seigo serve`. A tool that may write is refused unless `seigo.yaml` or `--policy-default` says otherwise:
 
 ```bash
-seigo wrap claude -- npx -y @modelcontextprotocol/server-postgres
+seigo wrap claude --policy-default require_approval -- npx -y @modelcontextprotocol/server-postgres
 # or directly:
-seigo proxy --scope postgres -- npx -y @modelcontextprotocol/server-postgres
+seigo proxy --scope postgres --policy-default require_approval -- npx -y @modelcontextprotocol/server-postgres
 # release a call that a policy holds: asks you at a terminal, and the agent's next identical call sends it
 seigo approve <run-id>
 ```
@@ -113,7 +138,7 @@ seigo receipt verify receipt.json --trusted-key .seigo/signing.pub --require-ter
 
 ## Shadow Production
 
-An agent works on copies of your code, your database and your APIs. Production changes only after the checks pass and a steward promotes the result. Each of the three surfaces is optional, so an app without a Git repository works too.
+*Experimental, see [above](#what-is-hardened-and-what-is-experimental).* An agent works on copies of your code, your database and your APIs. Production changes only after the checks pass and a steward promotes the result. Each of the three surfaces is optional, so an app without a Git repository works too.
 
 ![A session goes from create to work, verify and promote. A failed check sends it back to work.](docs/shadow-session.svg)
 
@@ -184,7 +209,7 @@ Keep the tools that you have ([overview](docs/adapters/README.md)):
 
 A risk classifier of your own can also be attached. It can make a decision stricter, never looser.
 
-The adapter tests use local stubs. They have not been run against live Temporal, Restate, vLLM or SGLang clusters.
+The adapters are **experimental and stub-tested**: their tests use local stubs, and they have not been run against live Temporal, Restate, vLLM or SGLang clusters.
 
 ## Evidence
 
@@ -195,7 +220,7 @@ The state machine, the multi-agent rules and the data-flow budget are model-chec
 | [spec/SeigoKernel.tla](spec/SeigoKernel.tla) | Bounded model (2 runs, 2 workers, 2 saga steps): run transitions, approvals, `StepRunInjective`, `CompensationsLeqEffects` | 5,886,996 distinct states, 0 violations |
 | [spec/SeigoMultiAgent.tla](spec/SeigoMultiAgent.tla) | Bounded model (3 runs, 3 epochs): fencing, semantic snapshots, anomaly invariants | 2,113,164 distinct states, 0 violations |
 | [spec/APPALedger.tla](spec/APPALedger.tla) | Bounded model (4 scopes): the bit budget adds up and never falls | 166,366 distinct states, 0 violations |
-| Deterministic simulation (`make sim`) | 5,000-schedule crash & swarm fault-injection (seed `20260301`) | 0 invariant violations |
+| Deterministic simulation (`make sim`) | 5,000-schedule fault-injection of process crashes (not power loss) and swarms (seed `20260301`) | 0 invariant violations |
 | Cross-language vectors (`protocol/vectors/`) | Go, Python (`sdk/python/`), and TypeScript (`sdk/ts/`) conformance | All suites verified in CI |
 | Mutation suite (`internal/conformance/`) | Overlay fault-injection mutants across kernel, IFC, shadow, and adapters | 574/574 killed at 1.2.0 |
 
@@ -223,6 +248,8 @@ Medians of 5 runs on a 2017 dual-core Intel Core i5-7360U with 8 GB of RAM and S
 Read these before you rely on Seigo. [The security model](docs/security-model.md) has the details.
 
 - **Control plane as trust anchor:** `seigo serve`, its store, and its Ed25519 key are the trust boundary. If an agent holds raw target credentials or shell access to the Seigo host, it can bypass Seigo.
+- **Writes are refused by default, reads are not:** `policy.default` is about writes. A `GET` through `/proxy` and the discovery of MCP tools need a token and a grant, and no policy.
+- **Seigo cannot see the OS user of an agent:** It warns at startup unless you name another user with `--agent-uid`. An agent that shares the server's user can read its tokens and its key.
 - **Grants are for `seigo serve`:** With a version 2 file, or `agent_targets:` in version 1, an agent reaches only what is granted. Without them every agent token reaches every target. `seigo proxy` and `seigo wrap` know no agents.
 - **Studio and the demo run as you:** Whoever has Studio's access code decides as its operator. `seigo up --demo` shows the rules on one machine under one user, which is not a boundary against an agent with a shell there.
 - **Fail-closed tenancy:** Map principals to tenants with `principal_tenants:` in `seigo.yaml`. Once `principal_tenants:` names any principal, every caller (including `global_operators:`) must appear in it or receive `403`.
@@ -234,13 +261,14 @@ Read these before you rely on Seigo. [The security model](docs/security-model.md
 - **The APPA budget bounds one channel, the outcome of a child scope:** 64 bits per principal for life by default (`--appa-default-budget-bits`), so a secret shorter than that is not protected. Response times, limits, locks and what the child sends to targets are not counted. Seigo cannot check that a harness really keeps the context of the child apart.
 - **A restart ends leases and approval tokens:** Every start of `seigo serve`, and every takeover by another server, begins a new authority incarnation, so that a restored database cannot revive spent ones. Issue leases again after it. Other records of a restored database are as old as the backup; `--authority-checkpoint` makes the server notice that ([operations](docs/operations.md#restore)).
 - **Offline Merkle roots are unanchored:** They detect tampering and gaps; detecting a truncated tail requires pinning a head out of band (`seigo verify --merkle-head`).
-- **PostgreSQL shadow cloning requirements:** By default it needs `pg_dump`/`pg_restore`, a cloning role, and `REVOKE CONNECT ON DATABASE <name> FROM PUBLIC` on every database in the cluster. The `pg_template` provider needs the same on the server of the copies, and PostgreSQL 18 there, or 15 with full copies. The `neon` provider was tested against a local stand-in for the API, not against Neon.
+- **PostgreSQL shadow cloning requirements:** By default it needs `pg_dump`/`pg_restore`, a cloning role, and `REVOKE CONNECT ON DATABASE <name> FROM PUBLIC` on every database in the cluster. The `pg_template` provider needs the same on the server of the copies, and PostgreSQL 18 there, or 15 with full copies. The `neon` provider is experimental: it was tested against a local stand-in for the API, not against Neon.
 
 ## Documentation
 
 | | |
 | :--- | :--- |
-| [Playbook](PLAYBOOK.md) | Steps for a coding agent that sets up Seigo |
+| [Playbook](PLAYBOOK.md) | Steps for a coding agent and its operator to set up Seigo |
+| [Security policy](SECURITY.md) | How to report a vulnerability and check a release |
 | [seigo.yaml version 2](docs/config-v2.md) | Agents, targets, probes and secrets |
 | [CLI reference](docs/cli.md) | Every command and its main flags |
 | [Operations](docs/operations.md) | Backup, restore, key rotation |

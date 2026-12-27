@@ -80,7 +80,7 @@ func TestT15_LostCommitAckNeverCausesASecondSend(t *testing.T) {
 	ls := &lostAckStore{Store: raw}
 	ls.dropCreate.Store(0)
 	ls.dropComplete.Store(0)
-	s := New(Options{Config: &config.Config{Version: 1, Targets: map[string]config.TargetConfig{"pay": {BaseURL: counting.URL, Timeout: "2s"}}},
+	s := New(Options{Config: &config.Config{Version: 1, Targets: map[string]config.TargetConfig{"pay": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: counting.URL, Timeout: "2s"}}},
 		Store: ls, Identity: id, StateDir: dir, WorkDir: dir,
 		Auth: AuthConfig{AgentTokens: map[string]string{"agent-test-token": "worker"}, OperatorTokens: map[string]string{"operator-test-token": "supervisor"}}})
 	ts := httptest.NewServer(s)

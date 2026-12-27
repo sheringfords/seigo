@@ -418,6 +418,12 @@ func (t v2Target) compile(where, name string, comp *compilation) (TargetConfig, 
 		out.Policy.DenyIf = append(out.Policy.DenyIf, p.DenyIf...)
 		out.Policy.RequireApprovalIf = append(out.Policy.RequireApprovalIf, p.RequireApprovalIf...)
 		out.Policy.AutoApproveIf = p.AutoApproveIf
+		if p.Default != "" {
+			// It is the operator's own word about the calls that no rule matches,
+			// which is also what the template's require_approval is about.
+			out.Policy.Default, out.RequireApproval = p.Default, false
+			approvalWhy = "from policy.default"
+		}
 		out.Policy.MaxRunsPerWindow, out.Policy.Window, out.Policy.GlobalCircuit = p.MaxRunsPerWindow, p.Window, p.GlobalCircuit
 		if p.MaxOpenUncertain != 0 {
 			out.Policy.MaxOpenUncertain = p.MaxOpenUncertain
@@ -428,6 +434,9 @@ func (t v2Target) compile(where, name string, comp *compilation) (TargetConfig, 
 	}
 	if t.RequireApproval != nil {
 		out.RequireApproval = *t.RequireApproval
+		if !out.RequireApproval && out.Policy.Default == "" {
+			return out, errors.New("require_approval: false does not say what happens to a write that no rule matches: set policy.default to allow, deny or require_approval")
+		}
 	} else {
 		note("require_approval", out.RequireApproval, approvalWhy)
 	}
@@ -489,6 +498,8 @@ func (s *v2Stripe) compile(out *TargetConfig, note func(string, any, string), ap
 			return "", errors.New("designate.stripe.approve_above must be between 0 and max_amount")
 		}
 		out.RequireApproval = false
+		out.Policy.Default = DefaultAllow
+		note("policy.default", DefaultAllow, "from approve_above: a call up to it needs no operator")
 		out.Policy.RequireApprovalIf = append(out.Policy.RequireApprovalIf, "amount > "+strconv.FormatInt(*s.ApproveAbove, 10))
 		approvalWhy = "from approve_above: smaller calls are sent without an operator"
 	}

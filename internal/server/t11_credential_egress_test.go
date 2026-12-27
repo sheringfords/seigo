@@ -127,15 +127,15 @@ func TestT11_CredentialDestinationAndOutputEscape(t *testing.T) {
 	cfg := &config.Config{
 		Version: 1,
 		Actions: map[string]config.Action{
-			"leak-env": {Command: `printf '%s|%s|%s' "$SEIGO_T11_SECRET" "$VAULT_TOKEN" "$SEIGO_T11_PLAIN"`},
+			"leak-env": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, Command: `printf '%s|%s|%s' "$SEIGO_T11_SECRET" "$VAULT_TOKEN" "$SEIGO_T11_PLAIN"`},
 		},
 		Targets: map[string]config.TargetConfig{
-			"billing": {BaseURL: regSrv.URL + "/v1", SecretRefs: []config.SecretRef{ref}},
-			"mcpbill": {BaseURL: regSrv.URL + "/v1/reflect-header", SecretRefs: []config.SecretRef{ref}},
+			"billing": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: regSrv.URL + "/v1", SecretRefs: []config.SecretRef{ref}},
+			"mcpbill": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: regSrv.URL + "/v1/reflect-header", SecretRefs: []config.SecretRef{ref}},
 		},
 	}
 	t.Setenv("VAULT_TOKEN", "hvs.T11_SYNTHETIC_VAULT")
-	srv := New(Options{Config: cfg, Store: st, Identity: id, Version: "t11"})
+	srv := New(Options{InsecureLocalDev: true, Config: cfg, Store: st, Identity: id, Version: "t11"})
 	ts := httptest.NewServer(srv)
 	defer ts.Close()
 	addr := strings.TrimPrefix(ts.URL, "http://")

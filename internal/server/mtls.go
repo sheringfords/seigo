@@ -24,6 +24,11 @@ func TLSConfig(cert tls.Certificate, clientCAs *x509.CertPool) (*tls.Config, err
 	}, nil
 }
 
+// ServerTLSConfig is TLS without client certificates: callers show a token.
+func ServerTLSConfig(cert tls.Certificate) *tls.Config {
+	return &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{cert}}
+}
+
 // MeshIdentity contains authenticated attributes, never caller-supplied headers.
 // Role assignment must use an operator-configured allowlist after authentication.
 type MeshIdentity struct {

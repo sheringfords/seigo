@@ -71,7 +71,7 @@ func TestQuarantinedRunCannotBeApproved(t *testing.T) {
 func TestDispatchGateChecksQuarantine(t *testing.T) {
 	base, applied := phaseCUpstream(t)
 	e, _ := openPhaseC(t, t.TempDir(), base, applied, func(o *Options) {
-		o.Config.Targets["plain"] = config.TargetConfig{BaseURL: base}
+		o.Config.Targets["plain"] = config.TargetConfig{Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: base}
 	})
 	e.s.testHookBeforeExecGuards = func(run store.RunRecord) {
 		if st, out := e.req(t, http.MethodPost, "/v1/quarantine", "operator-test-token", `{"target":"`+run.ID+`"}`, nil); st != http.StatusOK {
@@ -151,8 +151,8 @@ func TestWildcardQuarantineNeedsGlobalOperator(t *testing.T) {
 func TestWildcardRefusedWithoutAuthentication(t *testing.T) {
 	base, applied := phaseCUpstream(t)
 	e, _ := openPhaseC(t, t.TempDir(), base, applied, func(o *Options) {
-		o.Config.Targets["plain"] = config.TargetConfig{BaseURL: base}
-		o.Auth = AuthConfig{}
+		o.Config.Targets["plain"] = config.TargetConfig{Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: base}
+		o.Auth, o.InsecureLocalDev = AuthConfig{}, true
 	})
 	st, out := e.req(t, http.MethodPost, "/v1/quarantine", "", `{"target":"*"}`, nil)
 	wantDeny(t, st, out, "global_operator_required")
@@ -343,7 +343,7 @@ func TestUnreadableResponseRecordsNoServerRequest(t *testing.T) {
 // Medium 2: a run refused for its epoch approval leaves the frontier as it
 // was: same epoch, same owner.
 func TestRefusedApprovalLeavesFrontierUnchanged(t *testing.T) {
-	e := newPhaseBEnv(t, map[string]config.TargetConfig{"inventory": {}})
+	e := newPhaseBEnv(t, map[string]config.TargetConfig{"inventory": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}}})
 	ctx := context.Background()
 	e.req(t, http.MethodPost, "/v1/epochs/start", "operator-test-token", `{"session_id":"a"}`, nil)
 	submit := func(resource, approval, body string) (int, map[string]any) {
@@ -554,7 +554,7 @@ func TestReservedAgentIDRefusedOnEveryRoute(t *testing.T) {
 	for _, auth := range []bool{true, false} {
 		e, m := openMCP(t, func(string) (string, string) { return "application/json", `{"jsonrpc":"2.0","id":1,"result":{}}` })
 		if !auth {
-			e.s.auth = AuthConfig{}
+			e.s.auth, e.s.insecure = AuthConfig{}, true
 		}
 		for _, c := range [][3]string{
 			{http.MethodPost, "/mcp/svc", `{"jsonrpc":"2.0","id":1,"method":"ping"}`},
@@ -652,7 +652,7 @@ func TestAmbiguousReadIsNotCached(t *testing.T) {
 	}))
 	t.Cleanup(up.Close)
 	e, _ := openPhaseC(t, t.TempDir(), up.URL, nil, func(o *Options) {
-		o.Config.Targets = map[string]config.TargetConfig{"read": {BaseURL: up.URL, ToolEffects: map[string]string{"look": "read_only"}}}
+		o.Config.Targets = map[string]config.TargetConfig{"read": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: up.URL, ToolEffects: map[string]string{"look": "read_only"}}}
 	})
 	if st, out := e.req(t, http.MethodPost, "/v1/epochs/start", "operator-test-token", `{"session_id":"c"}`, nil); st != http.StatusCreated {
 		t.Fatalf("%d %v", st, out)
@@ -727,11 +727,11 @@ func TestAmbiguousOutcomeIsNotRetried(t *testing.T) {
 		status    int
 		sent      int64
 	}{
-		{"dedupe", config.TargetConfig{Effect: "idempotent", DedupeRetention: "24h"}, "", true, http.StatusConflict, 1},
-		{"dedupe, control", config.TargetConfig{Effect: "idempotent", DedupeRetention: "24h"}, "", false, http.StatusOK, 2},
-		{"probe absent", config.TargetConfig{Effect: "compensatable"}, reconcile.VerdictConfirmedAbsent, true, http.StatusConflict, 1},
-		{"probe absent, control", config.TargetConfig{Effect: "compensatable"}, reconcile.VerdictConfirmedAbsent, false, http.StatusOK, 2},
-		{"probe committed", config.TargetConfig{Effect: "compensatable"}, reconcile.VerdictConfirmedCommitted, true, http.StatusOK, 1},
+		{"dedupe", config.TargetConfig{Policy: &config.PolicyConfig{Default: config.DefaultAllow}, Effect: "idempotent", DedupeRetention: "24h"}, "", true, http.StatusConflict, 1},
+		{"dedupe, control", config.TargetConfig{Policy: &config.PolicyConfig{Default: config.DefaultAllow}, Effect: "idempotent", DedupeRetention: "24h"}, "", false, http.StatusOK, 2},
+		{"probe absent", config.TargetConfig{Policy: &config.PolicyConfig{Default: config.DefaultAllow}, Effect: "compensatable"}, reconcile.VerdictConfirmedAbsent, true, http.StatusConflict, 1},
+		{"probe absent, control", config.TargetConfig{Policy: &config.PolicyConfig{Default: config.DefaultAllow}, Effect: "compensatable"}, reconcile.VerdictConfirmedAbsent, false, http.StatusOK, 2},
+		{"probe committed", config.TargetConfig{Policy: &config.PolicyConfig{Default: config.DefaultAllow}, Effect: "compensatable"}, reconcile.VerdictConfirmedCommitted, true, http.StatusOK, 1},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			var sent atomic.Int64
@@ -799,7 +799,7 @@ func TestAmbiguousFailureReplayKeepsWarning(t *testing.T) {
 		}))
 		t.Cleanup(up.Close)
 		e, _ := openPhaseC(t, t.TempDir(), up.URL, nil, func(o *Options) {
-			o.Config.Targets = map[string]config.TargetConfig{"svc": {BaseURL: up.URL}}
+			o.Config.Targets = map[string]config.TargetConfig{"svc": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: up.URL}}
 		})
 		for range 2 {
 			st, h, out := e.rawMCP(t, "/mcp/svc", `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"pay","arguments":{}}}`, nil)

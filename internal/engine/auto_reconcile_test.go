@@ -24,7 +24,7 @@ func TestAutoDerivedOperationIdentityDeduplicatesWithoutExplicitKey(t *testing.T
 	dir := t.TempDir()
 	counterFile := filepath.Join(dir, "auto_count.txt")
 	eng, _ := newTestEngine(t, map[string]config.Action{
-		"deploy.staging": {
+		"deploy.staging": {Policy: &config.PolicyConfig{Default: config.DefaultAllow},
 			Command: "echo 1 >> " + counterFile + " && echo ok {{.service}} {{.tag}}",
 			Timeout: "5s",
 		},
@@ -90,7 +90,7 @@ func TestAutoReconcileCommittedOnRetryHTTPDriver(t *testing.T) {
 	defer srv.Close()
 
 	eng, _ := newTestEngine(t, map[string]config.Action{
-		"charge.create": {
+		"charge.create": {Policy: &config.PolicyConfig{Default: config.DefaultAllow},
 			Command: `curl -fsS -X POST ` + srv.URL + `/charges/{{.id}}`,
 			Timeout: "5s",
 			Reconcile: &config.ReconcileConfig{
@@ -179,7 +179,7 @@ exit 0
 	}
 
 	eng, _ := newTestEngine(t, map[string]config.Action{
-		"migrate.apply": {
+		"migrate.apply": {Policy: &config.PolicyConfig{Default: config.DefaultAllow},
 			Command: scriptPath,
 			Timeout: "10s",
 			Reconcile: &config.ReconcileConfig{
@@ -247,7 +247,7 @@ exit 0
 func TestAutoReconcileInconclusiveFailsClosed(t *testing.T) {
 	absentCode := 44
 	eng, _ := newTestEngine(t, map[string]config.Action{
-		"deploy.edge": {
+		"deploy.edge": {Policy: &config.PolicyConfig{Default: config.DefaultAllow},
 			Command: "exit 1",
 			Timeout: "5s",
 			Reconcile: &config.ReconcileConfig{

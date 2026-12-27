@@ -155,7 +155,7 @@ func TestProxyPassthroughReadOnlyAndCanonicalDeduplication(t *testing.T) {
 	}
 	defer func() { _ = st.Close() }()
 
-	p, err := proxy.New(proxy.Options{
+	p, err := proxy.New(proxy.Options{PolicyDefault: config.DefaultAllow,
 		Scope:       "ledger-mcp",
 		CallTimeout: 2 * time.Second,
 		WorkDir:     dir,
@@ -211,7 +211,7 @@ func TestProxyCrashMidCallEntersUncertainAndBlocksBlindReplayAcrossRestart(t *te
 	defer func() { _ = st.Close() }()
 
 	// Session 1: downstream crashes mid-call AFTER applying write.
-	p1, err := proxy.New(proxy.Options{
+	p1, err := proxy.New(proxy.Options{PolicyDefault: config.DefaultAllow,
 		Scope:       "billing-mcp",
 		CallTimeout: 2 * time.Second,
 		WorkDir:     dir,
@@ -237,7 +237,7 @@ func TestProxyCrashMidCallEntersUncertainAndBlocksBlindReplayAcrossRestart(t *te
 
 	// Session 2 (fresh Proxy instance simulating agent/proxy restart with reordered JSON args):
 	// MUST block blind replay and NOT forward to downstream!
-	p2, err := proxy.New(proxy.Options{
+	p2, err := proxy.New(proxy.Options{PolicyDefault: config.DefaultAllow,
 		Scope:       "billing-mcp",
 		CallTimeout: 2 * time.Second,
 		WorkDir:     dir,
@@ -293,7 +293,7 @@ func TestProxyTimeoutEntersUncertainAndBlocksReplay(t *testing.T) {
 	}
 	defer func() { _ = st.Close() }()
 
-	p, err := proxy.New(proxy.Options{
+	p, err := proxy.New(proxy.Options{PolicyDefault: config.DefaultAllow,
 		Scope:       "slow-mcp",
 		CallTimeout: 60 * time.Millisecond,
 		WorkDir:     dir,
@@ -336,7 +336,7 @@ func TestProxyLargeFramesAndServerNotifications(t *testing.T) {
 	}
 	defer func() { _ = st.Close() }()
 
-	p, err := proxy.New(proxy.Options{
+	p, err := proxy.New(proxy.Options{PolicyDefault: config.DefaultAllow,
 		Scope:         "large-mcp",
 		ReadOnlyTools: []string{"fetch_blob"},
 		CallTimeout:   2 * time.Second,
@@ -418,7 +418,7 @@ func TestProxyRefusesWritesToExclusiveShadowTarget(t *testing.T) {
 	for _, exclusive := range []bool{true, false} {
 		cfg := &config.Config{Version: 1}
 		cfg.Shadow = &config.ShadowConfig{Apps: map[string]config.ShadowApp{"app": {API: []config.ShadowAPI{{Target: "ledger-mcp", Exclusive: exclusive}}}}}
-		p, err := proxy.New(proxy.Options{Scope: "ledger-mcp", CallTimeout: 2 * time.Second, WorkDir: dir, Store: st, Identity: id, Config: cfg, TrustToolAnnotations: true})
+		p, err := proxy.New(proxy.Options{Scope: "ledger-mcp", CallTimeout: 2 * time.Second, WorkDir: dir, Store: st, Identity: id, Config: cfg, PolicyDefault: config.DefaultAllow, TrustToolAnnotations: true})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -460,7 +460,7 @@ func TestProxyRiskClassifierOnlyTightens(t *testing.T) {
 		}
 		answer = c.answer
 		cfg := &config.Config{Version: 1, RiskClassifierURL: srv.URL, RiskClassifierTimeout: "2s", Targets: map[string]config.TargetConfig{
-			"bank": {Policy: &config.PolicyConfig{DenyIf: []string{"amount > 100"}, RequireApprovalIf: []string{"amount > 10"}}}}}
+			"bank": {Policy: &config.PolicyConfig{Default: config.DefaultAllow, DenyIf: []string{"amount > 100"}, RequireApprovalIf: []string{"amount > 10"}}}}}
 		p, err := proxy.New(proxy.Options{Scope: "bank", CallTimeout: 2 * time.Second, WorkDir: dir, Store: st, Identity: id, Config: cfg})
 		if err != nil {
 			t.Fatal(err)
@@ -511,7 +511,8 @@ func TestStdioCircuitCountsCallsInFlight(t *testing.T) {
 	}
 	raw, _ := json.Marshal(l)
 	p, err := proxy.New(proxy.Options{Scope: "bank", CallTimeout: 2 * time.Second, WorkDir: dir, Store: st, Identity: id, Guard: guard.Request{RawLease: string(raw)},
-		Config: &config.Config{Version: 1, CircuitBreaker: &config.PolicyConfig{MaxOpenUncertain: 1}}})
+		PolicyDefault: config.DefaultAllow,
+		Config:        &config.Config{Version: 1, CircuitBreaker: &config.PolicyConfig{MaxOpenUncertain: 1}}})
 	if err != nil {
 		t.Fatal(err)
 	}

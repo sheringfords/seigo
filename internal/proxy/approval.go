@@ -90,7 +90,7 @@ func (p *Proxy) resumeHeld(
 	if !approved {
 		return heldResponse(reqID, run, map[string]any{})
 	}
-	gp, localPol, _ := p.resolveToolPolicy(run.ActionName, params.Name)
+	gp, localPol, requireApproval := p.resolveToolPolicy(run.ActionName, params.Name)
 	req := guard.RestoreFromRun(run, params.Name, p.ownerID)
 	if req.AgentID == "" {
 		req.AgentID = p.baseGuard.AgentID
@@ -103,9 +103,9 @@ func (p *Proxy) resumeHeld(
 	if err != nil {
 		return toolErrorResponse(reqID, map[string]any{"error": feedback.CodeInvalidRequest, "detail": err.Error()})
 	}
-	// An approval satisfies the need for one. It never overrides a deny rule that
+	// An approval satisfies the need for one. It never overrides a refusal that
 	// holds now.
-	if _, err := policy.EvaluateDeny(localPol, args); err != nil {
+	if _, err := policy.Decide(localPol, args, requireApproval); err != nil {
 		reason := "policy denied at approval time: " + err.Error()
 		if tErr := p.refuseRun(ctx, run, engine.StateAwaitingApproval, reason); tErr != nil {
 			return toolErrorResponse(reqID, map[string]any{"error": tErr.Error(), "run_id": run.ID})

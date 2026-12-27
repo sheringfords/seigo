@@ -100,7 +100,7 @@ func hostileSession(t *testing.T, trust bool) (int64, string) {
 }
 
 func TestStdioProxy_HostileReadOnlyHintStillNeedsApproval(t *testing.T) {
-	if p, _ := proxy.New(proxy.Options{Store: mustStore(t), Identity: mustID(t)}); p.IsReadOnly("refund") {
+	if p, _ := proxy.New(proxy.Options{PolicyDefault: config.DefaultAllow, Store: mustStore(t), Identity: mustID(t)}); p.IsReadOnly("refund") {
 		t.Fatal("unconfigured tool classified read-only with no annotations")
 	}
 	refunds, out := hostileSession(t, false)

@@ -7,8 +7,31 @@ refuse live calls of the tenant through `/proxy` and `/mcp`. List them with `sei
 try one on live traffic first, set `seigo shadow rule-mode --mode observe <rule>` right after the upgrade, or
 retire it before. In the mode `observe` a rule does not stop shadow sessions either.
 
+**Seigo now refuses where it used to assume.** Check these before you upgrade:
+
+1. **A write that no policy rule matches is refused.** Before, it was sent. Set `policy.default` to `deny`,
+   `require_approval` or `allow` for each target and action. `require_approval: true` stays as it is and needs no default.
+   `seigo serve` names what does not say. In a version 2 file, `require_approval: false` now needs `policy.default` beside it. This
+   also holds for calls of shadow promotions, for actions of `seigo run`, and for `seigo proxy` and
+   `seigo wrap`, which take `--policy-default` for what `seigo.yaml` does not say.
+2. **`seigo serve` needs an agent token and an operator token**, also with client certificates, and refuses two that are the
+   same, a name with both roles, and blank ones. `--allow-insecure-no-auth` was removed: use tokens, or
+   `--insecure-local-dev` on a loopback IP address.
+3. **An address that is not a loopback IP address needs TLS**, or `--trust-upstream-tls` behind a proxy that ends it.
+   `localhost` does not count: write `127.0.0.1`.
+4. **`VAULT_ADDR` must be `https://`.** For a dev server on a loopback IP address set `SEIGO_VAULT_LOOPBACK_HTTP=1`.
+5. **`scripts/install.sh` needs the GitHub CLI**, or `--allow-unverified`. Older releases have no attestation.
+
 ### Added
 
+- **`policy.default`** in version 1 and 2 files. An approval no longer sends what the policy refuses by then, and a refused call uses
+  no rate limit. See [the table](docs/config-v2.md#writes-that-no-rule-matches).
+- **TLS without client certificates**: `--tls-cert` and `--tls-key` alone.
+- Startup warnings: secrets in flags (by name), agents that may share the server's OS user (`--agent-uid`), plain
+  HTTP behind a proxy, and missing defaults.
+- **Build attestations** for the binaries and `SHA256SUMS`, checked by `scripts/install.sh`, and [SECURITY.md](SECURITY.md).
+- The Python and TypeScript clients take a `token`.
+- Fuzz targets for canonical JSON, policy decisions and the witness verifier, and 25 more mutants. See evidence §2.24.
 - **Rules hold on live traffic.** What a steward learned from an intervention is asked for each call to `/proxy`
   and `/mcp` and in the stdio proxy: on arrival, at approval and right before dispatch. A rule can only
   refuse, and holds until a steward retires it, also when its app leaves `seigo.yaml`. A promotion obeys the call rules of
@@ -24,10 +47,19 @@ retire it before. In the mode `observe` a rule does not stop shadow sessions eit
   verification. List files that are meant to be missing, such as `unittest.py`, under `verifier_absent_test_paths`.
 - `seigo config explain` shows the shadow apps and their protected tests.
 - Error codes `rule_denied`, `rules_unavailable` and `rules_unavailable_at_dispatch`.
-- 39 more mutants (670 in total). See evidence §2.23 for tests and gaps.
+- 39 more mutants (670 at that point). See evidence §2.23 for tests and gaps.
+
+### Fixed
+
+- A retry could rewrite from which run and agent a run came, and so escape a later quarantine. The first record stays.
+- An airlock state file that cannot be read is an error. It was ignored, and its quarantines with it.
+- A failing random source in shadow sessions is an error, not a panic.
+- `seigo-inspect` in `docker compose` could not be reached. It is now, on `127.0.0.1` of the host only.
 
 ### Changed
 
+- [PLAYBOOK.md](PLAYBOOK.md) keeps the operator's token away from the agent. The operator runs the server under another OS user.
+- The README says which surfaces are hardened and which are experimental, and that crash safety is not about power loss.
 - Every call through `/proxy`, `/mcp` and the stdio proxy reads the rules of its tenant from the store. If that fails, the
   call is refused with `rules_unavailable`, reads included.
 - Migration v14 adds the mode and the counters of rules. Existing rules keep refusing. Upgrade all servers

@@ -296,7 +296,7 @@ func TestSandboxProfileRefusesReplayAndPostgres(t *testing.T) {
 		"replay":   func(o *workOrder) { o.Replay = &replayJob{} },
 		"postgres": func(o *workOrder) { o.Driver = "postgres" },
 	} {
-		o := workOrder{Schema: orderSchema, WorkerID: "w", Command: []string{"true"}, TimeoutMS: 1000, Nonce: randomHex(16), Expires: time.Now().UTC().Add(orderValidity)}
+		o := workOrder{Schema: orderSchema, WorkerID: "w", Command: []string{"true"}, TimeoutMS: 1000, Nonce: testHex(16), Expires: time.Now().UTC().Add(orderValidity)}
 		change(&o)
 		o.Signature = signed(j.key, o)
 		raw, err := json.Marshal(o)

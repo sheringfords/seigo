@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -121,12 +122,14 @@ func (m *Manager) dbName(app config.ShadowApp, id, use string) string {
 	return filepath.Join(m.dir(id), map[string]string{"shadow": "agent", "verify": "server"}[use], use+".db")
 }
 
-func randomHex(n int) string {
+// randomHex reads rand.Reader itself: rand.Read ends the whole process when the
+// source fails, and with it every other operation of the server.
+func randomHex(n int) (string, error) {
 	b := make([]byte, n)
-	if _, err := rand.Read(b); err != nil {
-		panic(err)
+	if _, err := io.ReadFull(rand.Reader, b); err != nil {
+		return "", fmt.Errorf("shadow: no random numbers: %w", err)
 	}
-	return hex.EncodeToString(b)
+	return hex.EncodeToString(b), nil
 }
 
 func (m *Manager) read(ctx context.Context, id string) (*Session, error) {
@@ -208,7 +211,10 @@ func (m *Manager) claim(ctx context.Context, id, name, state string, limit time.
 
 // claimIf is claim with one more condition, asked in the same transaction.
 func (m *Manager) claimIf(ctx context.Context, id, name, state string, limit time.Duration, may func(*Session) error, from ...string) (*Session, string, error) {
-	nonce := randomHex(8)
+	nonce, err := randomHex(8)
+	if err != nil {
+		return nil, "", err
+	}
 	s, err := m.update(ctx, id, "", func(s *Session) error {
 		if m.busy(s) {
 			return ErrBusy
@@ -289,8 +295,15 @@ func (m *Manager) create(ctx context.Context, c Caller, req CreateRequest, branc
 	} else if len(scopes) > 0 {
 		return nil, nil, fmt.Errorf("%w: write_scopes needs the code surface", ErrInvalid)
 	}
-	nonce := randomHex(8)
-	s := &Session{ID: randomHex(8), App: req.App, Tenant: c.Tenant, CreatedBy: c.Principal, State: StateCreating,
+	nonce, err := randomHex(8)
+	if err != nil {
+		return nil, nil, err
+	}
+	sessionID, err := randomHex(8)
+	if err != nil {
+		return nil, nil, err
+	}
+	s := &Session{ID: sessionID, App: req.App, Tenant: c.Tenant, CreatedBy: c.Principal, State: StateCreating,
 		Surfaces: want, WriteScopes: scopes, GitRemote: req.GitRemote, CreatorEnrollment: c.Enrollment, CreatedAt: m.timestamp(), UpdatedAt: m.timestamp(),
 		Op: &operation{Name: "create", Nonce: nonce, Expires: m.Now().Add(createTimeout + claimMargin)}}
 	if want.Code {

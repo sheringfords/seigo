@@ -177,7 +177,7 @@ func TestConnectStdioAgainstServer(t *testing.T) {
 	s := server.New(server.Options{Store: st, Identity: id, WorkDir: dir,
 		Auth: server.AuthConfig{AgentTokens: map[string]string{"agent-token": "agent"}, OperatorTokens: map[string]string{"op-token": "op"}},
 		Config: &config.Config{Version: 1, Targets: map[string]config.TargetConfig{"bank": {BaseURL: target.URL,
-			Policy: &config.PolicyConfig{DenyIf: config.StringList{"amount > 1000"}, RequireApprovalIf: config.StringList{"amount > 100"}}}}}})
+			Policy: &config.PolicyConfig{Default: config.DefaultAllow, DenyIf: config.StringList{"amount > 1000"}, RequireApprovalIf: config.StringList{"amount > 100"}}}}}})
 	ts := httptest.NewServer(s)
 	defer ts.Close()
 

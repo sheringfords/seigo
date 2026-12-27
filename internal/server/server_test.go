@@ -79,7 +79,7 @@ func TestControlPlaneProxyPolicyApproveStripeReconcile(t *testing.T) {
 		Targets: map[string]config.TargetConfig{
 			"stripe": {
 				BaseURL: upstream.URL,
-				Policy: &config.PolicyConfig{
+				Policy: &config.PolicyConfig{Default: config.DefaultAllow,
 					DenyIf:            config.StringList{"amount > 100000"},
 					RequireApprovalIf: config.StringList{"amount >= 5000"},
 					AutoApproveIf:     config.StringList{"amount < 5000"},
@@ -93,7 +93,7 @@ func TestControlPlaneProxyPolicyApproveStripeReconcile(t *testing.T) {
 		},
 	}
 
-	srv := server.New(server.Options{
+	srv := server.New(server.Options{InsecureLocalDev: true,
 		Config:      cfg,
 		Store:       st,
 		Identity:    id,

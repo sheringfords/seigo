@@ -243,7 +243,11 @@ func RefreshTemplate(ctx context.Context, cfg *config.ShadowDatabase) (generatio
 	if err := source.snapshot(ctx, file); err != nil {
 		return "", err
 	}
-	name := "seigo_golden_" + randomHex(8)
+	suffix, err := randomHex(8)
+	if err != nil {
+		return "", err
+	}
+	name := "seigo_golden_" + suffix
 	access, err := t.admin.restore(ctx, c, file, name, like)
 	if err != nil {
 		return "", err

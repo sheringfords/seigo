@@ -40,7 +40,7 @@ func TestWorkerAdmitsOnlyFreshOrders(t *testing.T) {
 	k := &Worker{ID: "w", Authority: pub}
 	k.init()
 	admit := func(change func(*workOrder)) string {
-		o := workOrder{Schema: orderSchema, WorkerID: "w", Nonce: randomHex(16), Expires: time.Now().UTC().Add(orderValidity)}
+		o := workOrder{Schema: orderSchema, WorkerID: "w", Nonce: testHex(16), Expires: time.Now().UTC().Add(orderValidity)}
 		change(&o)
 		o.Signature = signed(key, o)
 		raw, err := json.Marshal(o)
@@ -147,7 +147,7 @@ func (j jobs) run(script string) *Attestation {
 		j.t.Fatal(err)
 	}
 	o := workOrder{Schema: orderSchema, WorkerID: "w", SessionID: "s", Candidate: "c", Command: []string{"sh", "-c", script}, TimeoutMS: 20000,
-		InTree: true, Tree: tree, Nonce: randomHex(16), Expires: time.Now().UTC().Add(orderValidity)}
+		InTree: true, Tree: tree, Nonce: testHex(16), Expires: time.Now().UTC().Add(orderValidity)}
 	o.Signature = signed(j.key, o)
 	raw, err := json.Marshal(o)
 	if err != nil {

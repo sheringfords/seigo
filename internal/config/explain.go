@@ -224,25 +224,39 @@ func Explain(path string) (*Explanation, error) {
 
 // approval says in words when an operator decides about a write.
 func approval(t TargetConfig) string {
+	var p PolicyConfig
+	if t.Policy != nil {
+		p = *t.Policy
+	}
 	if normalizeEffect(t.Effect) == EffectPivot {
-		return "always"
+		// It holds whatever the policy would let through. It allows nothing.
+		p.RequireApprovalIf = append(slices.Clone(p.RequireApprovalIf), p.AutoApproveIf...)
+		p.AutoApproveIf = nil
+		if p.Default == DefaultAllow {
+			p.Default = DefaultRequireApproval
+		}
 	}
 	var parts []string
-	if p := t.Policy; p != nil {
-		if len(p.RequireApprovalIf) > 0 {
-			parts = append(parts, "if "+strings.Join(p.RequireApprovalIf, " or "))
-		}
-		if t.RequireApproval && len(p.AutoApproveIf) > 0 {
-			return strings.Join(append(parts, "otherwise unless "+strings.Join(p.AutoApproveIf, " or ")), ", ")
-		}
+	if len(p.RequireApprovalIf) > 0 {
+		parts = append(parts, "if "+strings.Join(p.RequireApprovalIf, " or "))
 	}
+	auto := strings.Join(p.AutoApproveIf, " or ")
 	switch {
-	case t.RequireApproval:
-		return "always"
-	case len(parts) > 0:
-		return parts[0]
+	case p.Default == DefaultRequireApproval, t.RequireApproval && p.Default != DefaultDeny:
+		if auto == "" {
+			return "always"
+		}
+		parts = append(parts, "otherwise unless "+auto)
+	case p.Default == DefaultAllow:
+		if len(parts) == 0 {
+			return "never"
+		}
+	case auto == "":
+		parts = append(parts, "any other write is refused")
+	default:
+		parts = append(parts, "never if "+auto, "any other write is refused")
 	}
-	return "never"
+	return strings.Join(parts, ", ")
 }
 
 func probes(rc *ReconcileConfig) []ReconcileConfig {

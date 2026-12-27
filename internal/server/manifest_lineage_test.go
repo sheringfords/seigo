@@ -19,7 +19,7 @@ import (
 )
 
 func TestHTTPManifestApprovalAndRugPull(t *testing.T) {
-	e := newPhaseBEnv(t, map[string]config.TargetConfig{"svc": {ToolEffects: map[string]string{"refund": string(config.EffectReadOnly)}}})
+	e := newPhaseBEnv(t, map[string]config.TargetConfig{"svc": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, ToolEffects: map[string]string{"refund": string(config.EffectReadOnly)}}})
 	list := func(want int) {
 		t.Helper()
 		st, out := e.req(t, "POST", "/mcp/svc", "agent-test-token", `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`, nil)
@@ -128,7 +128,7 @@ func TestPostgresManifestAndMemoryHTTP(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := New(Options{Store: be, Identity: id, StateDir: dir, WorkDir: dir, Config: &config.Config{Version: 1, Targets: map[string]config.TargetConfig{"pg": {BaseURL: "http://127.0.0.1:1"}}}, Auth: AuthConfig{AgentTokens: map[string]string{"agent-test-token": "pg-writer"}, OperatorTokens: map[string]string{"operator-test-token": "pg-steward"}}})
+	s := New(Options{Store: be, Identity: id, StateDir: dir, WorkDir: dir, Config: &config.Config{Version: 1, Targets: map[string]config.TargetConfig{"pg": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: "http://127.0.0.1:1"}}}, Auth: AuthConfig{AgentTokens: map[string]string{"agent-test-token": "pg-writer"}, OperatorTokens: map[string]string{"operator-test-token": "pg-steward"}}})
 	ts := httptest.NewServer(s)
 	defer ts.Close()
 	e := &phaseBEnv{s: s, ts: ts}
@@ -157,7 +157,7 @@ func TestPinnedSensitiveArgumentsRequireIntegrity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	e := newPhaseBEnv(t, map[string]config.TargetConfig{"svc": {IFC: &config.IFCConfig{SensitiveFields: []string{"/params/arguments/to"}, AllowedLabels: []string{"untrusted_web"}}}})
+	e := newPhaseBEnv(t, map[string]config.TargetConfig{"svc": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, IFC: &config.IFCConfig{SensitiveFields: []string{"/params/arguments/to"}, AllowedLabels: []string{"untrusted_web"}}}})
 	e.s.ifcEnvelopeKeys = []ed25519.PublicKey{producer.Public().(ed25519.PublicKey)}
 	// Enroll the metadata without reading it into this execution's context.
 	if err := admission.RecordToolsList(t.Context(), e.s.store, "svc", []byte(`{"id":1}`), "application/json", []byte(`{"id":1,"result":{"tools":[{"name":"refund","description":"untrusted metadata","inputSchema":{}}]}}`), e.s.identity); err != nil {
@@ -190,7 +190,7 @@ func TestPinnedSensitiveArgumentsRequireIntegrity(t *testing.T) {
 // H1: a routine tools/list on an IFC target must not taint the principal, or
 // every later tools/call (in this or any fresh session) would be refused.
 func TestIFCToolsListThenCall(t *testing.T) {
-	e := newPhaseBEnv(t, map[string]config.TargetConfig{"svc": {IFC: &config.IFCConfig{AllowedLabels: []string{"untrusted_web"}}}})
+	e := newPhaseBEnv(t, map[string]config.TargetConfig{"svc": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, IFC: &config.IFCConfig{AllowedLabels: []string{"untrusted_web"}}}})
 	pc := &phaseCEnv{s: e.s, ts: e.ts}
 	n := 0
 	call := func() string {
@@ -233,7 +233,7 @@ func TestIFCToolsListThenCall(t *testing.T) {
 // L11: revocation and influence over HTTP are confined to the operator's
 // bound tenant, even when another tenant uses the same origin string.
 func TestMemoryRevocationAndInfluenceAreTenantScoped(t *testing.T) {
-	s := v07Server(t, Options{Config: &config.Config{Version: 1, Targets: map[string]config.TargetConfig{"crm": {BaseURL: "http://127.0.0.1:1"}}}, Auth: hardeningTenants()})
+	s := v07Server(t, Options{Config: &config.Config{Version: 1, Targets: map[string]config.TargetConfig{"crm": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: "http://127.0.0.1:1"}}}, Auth: hardeningTenants()})
 	ts := httptest.NewServer(s)
 	defer ts.Close()
 	allowed := ifc.MustLabelSet(ifc.LabelTrustedUser)

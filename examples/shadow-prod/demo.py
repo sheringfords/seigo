@@ -81,9 +81,9 @@ def main():
         billing = subprocess.Popen([sys.executable, "server.py"], cwd=root / "prod" / "live",
                                    env={**env, "SEIGO_SHADOW_ADDR": billing_addr, "SEIGO_SHADOW_DATABASE": str(db)})
         server = subprocess.Popen(
-            [seigo, "serve", "--allow-local-shadow-verify", "--listen", url[7:], "--state", root / "state", "--agent-tokens", "coding-agent:agent-tok",
-             "--operator-tokens", "release-manager:steward-tok"],
-            cwd=root, env={**env, "DEMO_STRIPE_KEY": STRIPE_KEY}, stdout=subprocess.DEVNULL, stderr=open(root / "server.log", "w"))
+            [seigo, "serve", "--allow-local-shadow-verify", "--listen", url[7:], "--state", root / "state"],
+            # Tokens are never flags: every user of the machine can read those.
+            cwd=root, env={**env, "DEMO_STRIPE_KEY": STRIPE_KEY, "CODING_AGENT_TOKEN": "agent-tok", "RELEASE_MANAGER_TOKEN": "steward-tok"}, stdout=subprocess.DEVNULL, stderr=open(root / "server.log", "w"))
         for _ in range(100):
             try:
                 urllib.request.urlopen(url + "/healthz")

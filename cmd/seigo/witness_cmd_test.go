@@ -19,12 +19,12 @@ func witnessWorld(t *testing.T) (dir string, cli func(args ...string) (int, stri
 	dir = t.TempDir()
 	cfg := `version: 1
 actions:
-  checked: {command: "true", verify_cmd: "true", effect: compensatable, compensate_action: plain}
-  plain: {command: "echo TOP-SECRET-OUTPUT", verify_cmd: "", effect: idempotent, dedupe_retention: 24h}
-  broken: {command: "exit 3"}
-  lied: {command: "true", verify_cmd: "exit 1"}
-  gated: {command: "true", verify_cmd: "true", effect: pivot}
-  denied: {command: "true", policy: {deny_if: ["amount > 1"]}}
+  checked: {policy: {default: allow}, command: "true", verify_cmd: "true", effect: compensatable, compensate_action: plain}
+  plain: {policy: {default: allow}, command: "echo TOP-SECRET-OUTPUT", verify_cmd: "", effect: idempotent, dedupe_retention: 24h}
+  broken: {policy: {default: allow}, command: "exit 3"}
+  lied: {policy: {default: allow}, command: "true", verify_cmd: "exit 1"}
+  gated: {policy: {default: allow}, command: "true", verify_cmd: "true", effect: pivot}
+  denied: {command: "true", policy: {default: allow, deny_if: ["amount > 1"]}}
 `
 	if err := os.WriteFile(filepath.Join(dir, "seigo.yaml"), []byte(cfg), 0o600); err != nil {
 		t.Fatal(err)

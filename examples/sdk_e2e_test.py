@@ -13,6 +13,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import secrets
 import signal
 import socket
 import subprocess
@@ -23,6 +24,7 @@ import time
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 BIN = REPO_ROOT / "bin/seigo"
+AGENT_TOKEN, OPERATOR_TOKEN = secrets.token_hex(24), secrets.token_hex(24)
 sys.path.insert(0, str(REPO_ROOT / "sdk/python"))
 
 from seigo import (
@@ -30,6 +32,7 @@ from seigo import (
     AsyncSeigoClient,
     CircuitBreakerOpenError,
     PolicyDeniedError,
+    SeigoError,
     UncertainError,
 )
 
@@ -46,9 +49,18 @@ def free_port() -> int:
 
 
 async def run_python_sdk_suite(seigo_url: str, stripe_writes_ref):
-    client = AsyncSeigoClient(seigo_url)
+    client = AsyncSeigoClient(seigo_url, token=AGENT_TOKEN)
+    operator = AsyncSeigoClient(seigo_url, token=OPERATOR_TOKEN)
     h = await client.health()
     check(h["status"] == "ok" and h["backend"] == "sqlite", f"unexpected health: {h}")
+
+    # Nobody gets in without a token, and an agent approves nothing.
+    for who, status in ((AsyncSeigoClient(seigo_url), 401), (client, 403)):
+        try:
+            await who.approve("run_none")
+            raise RuntimeError(f"expected HTTP {status}")
+        except SeigoError as e:
+            check(e.status == status, f"expected {status}, got {e.status}")
 
     # 1. Policy denial (amount > 100000)
     try:
@@ -65,9 +77,9 @@ async def run_python_sdk_suite(seigo_url: str, stripe_writes_ref):
     except ApprovalRequiredError as e:
         check(e.run_id, f"missing run_id: {e}")
         approved_run_id = e.run_id
-    app = await client.approve(approved_run_id, actor="oncall-py")
+    app = await operator.approve(approved_run_id, actor="oncall-py")
     check(app["approved"] is True and app["run"]["State"] == "REPORTED_SUCCESS", app)
-    ver = await client.verify_proof(approved_run_id)
+    ver = await operator.verify_proof(approved_run_id)
     check(ver["valid"] is True, ver)
     print("2. Python SDK approval gate + Control Plane approve + Ed25519 proof verify: OK")
 
@@ -103,8 +115,8 @@ async def run_python_sdk_suite(seigo_url: str, stripe_writes_ref):
 
     # Reconcile broken run after its quiescence window (1s timeout + 5s grace) -> circuit closes!
     await asyncio.sleep(6.2)
-    await client.reconcile(broken_run_id, "failed", "confirmed broken target did not commit", actor="oncall-py")
-    h2 = await client.health(deep=True)
+    await operator.reconcile(broken_run_id, "failed", "confirmed broken target did not commit", actor="oncall-py")
+    h2 = await operator.health(deep=True)
     check(h2["circuit_breaker"]["open"] is False, h2)
 
 
@@ -112,7 +124,7 @@ def run_ts_sdk_check(seigo_url: str, work_dir: Path):
     ts_runner = f"""
 import {{ SeigoClient, PolicyDeniedError, seigoGuard }} from "{(REPO_ROOT / 'sdk/ts/seigo.mjs').as_posix()}";
 
-const client = new SeigoClient("{seigo_url}");
+const client = new SeigoClient("{seigo_url}", {{ token: process.env.SEIGO_TOKEN }});
 const health = await client.health();
 if (health.status !== "ok") throw new Error("health not ok");
 
@@ -134,7 +146,7 @@ console.log("5. TypeScript/ESM SDK live against seigo serve (health + PolicyDeni
 """
     proc = subprocess.run(
         ["node", "--input-type=module", "-e", ts_runner],
-        capture_output=True, text=True, timeout=15,
+        capture_output=True, text=True, timeout=15, env={**os.environ, "SEIGO_TOKEN": AGENT_TOKEN},
     )
     if proc.returncode != 0:
         raise RuntimeError(f"TS SDK test failed (exit {proc.returncode}):\nstdout={proc.stdout}\nstderr={proc.stderr}")
@@ -217,12 +229,14 @@ targets:
       resource: refunds
   broken:
     base_url: "{mock_url}"
+    policy: {{ default: allow }}
     timeout: "1s"
 """, encoding="utf-8")
 
             proc = subprocess.Popen(
                 [str(BIN), "serve", "--listen", f"127.0.0.1:{seigo_port}", "--state", str(state_dir)],
                 cwd=str(root),
+                env={**os.environ, "SEIGO_AGENT_TOKEN": AGENT_TOKEN, "SEIGO_OPERATOR_TOKEN": OPERATOR_TOKEN},
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,

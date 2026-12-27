@@ -86,8 +86,8 @@ func TestOSCStream(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg := &config.Config{Version: 1, Targets: map[string]config.TargetConfig{
-		"pay":  {BaseURL: up.URL, Policy: &config.PolicyConfig{RequireApprovalIf: []string{"amount > 0"}}},
-		"free": {BaseURL: up.URL}}}
+		"pay":  {BaseURL: up.URL, Policy: &config.PolicyConfig{Default: config.DefaultAllow, RequireApprovalIf: []string{"amount > 0"}}},
+		"free": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: up.URL}}}
 	srv := httptest.NewServer(server.New(server.Options{Config: cfg, Store: st, Identity: id, StateDir: dir, WorkDir: dir, Warnings: io.Discard,
 		Auth: server.AuthConfig{AgentTokens: map[string]string{"agent": "agent"}, OperatorTokens: map[string]string{"good": "operator"}}}))
 	defer srv.Close()

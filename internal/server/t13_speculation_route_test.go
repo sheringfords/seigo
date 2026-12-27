@@ -39,7 +39,7 @@ func TestT13_HintsNeverChangeAdmissionAndCacheIsScoped(t *testing.T) {
 	}))
 	defer upstream.Close()
 	s := v07Server(t, Options{Config: &config.Config{Version: 1, Targets: map[string]config.TargetConfig{
-		"read":     {BaseURL: upstream.URL, Effect: "read_only", ReadOnlyRoutes: []string{"POST /search"}},
+		"read":     {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: upstream.URL, Effect: "read_only", ReadOnlyRoutes: []string{"POST /search"}},
 		"approval": {BaseURL: upstream.URL, RequireApproval: true},
 	}}, Auth: AuthConfig{
 		AgentTokens:      map[string]string{"agent-test-token": "worker", "globex-token": "globex-worker"},

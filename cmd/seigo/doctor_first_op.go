@@ -63,6 +63,7 @@ targets:
   first-op:
     base_url: %s
     policy:
+      default: allow
       require_approval_if: ["amount > 100"]
       deny_if: ["amount > 1000"]
 `

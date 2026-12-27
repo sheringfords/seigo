@@ -28,8 +28,8 @@ const (
 	// EventSchemaVersionV1 is the schema of events signed before v1.0. Their
 	// digest has no domain. They still verify; no new ones are signed.
 	EventSchemaVersionV1 = "1"
-	PrivateKeyFilename = "signing.key"
-	PublicKeyFilename  = "signing.pub"
+	PrivateKeyFilename   = "signing.key"
+	PublicKeyFilename    = "signing.pub"
 )
 
 // Event types recorded in a Run's hash-linked, Ed25519-signed log.
@@ -78,21 +78,21 @@ type Identity struct {
 
 // Event is a single hash-linked, Ed25519-signed record in a Run's proof log.
 type Event struct {
-	SchemaVersion     string         `json:"schema_version"`
-	Seq               int            `json:"seq"`
-	RunID             string         `json:"run_id"`
-	ActionName        string         `json:"action_name"`
-	IdempotencyKey    string         `json:"idempotency_key"`
-	EventType         string         `json:"event_type"`
-	TimestampUTC      string         `json:"timestamp_utc"`
-	Actor             string         `json:"actor,omitempty"`
-	Summary           string         `json:"summary"`
-	Details           map[string]any `json:"details,omitempty"`
+	SchemaVersion        string         `json:"schema_version"`
+	Seq                  int            `json:"seq"`
+	RunID                string         `json:"run_id"`
+	ActionName           string         `json:"action_name"`
+	IdempotencyKey       string         `json:"idempotency_key"`
+	EventType            string         `json:"event_type"`
+	TimestampUTC         string         `json:"timestamp_utc"`
+	Actor                string         `json:"actor,omitempty"`
+	Summary              string         `json:"summary"`
+	Details              map[string]any `json:"details,omitempty"`
 	KeyID                string         `json:"key_id"`
 	AuthorityIncarnation uint64         `json:"authority_incarnation,omitempty"`
 	PreviousEventHash    string         `json:"previous_event_hash"`
-	EventHash         string         `json:"event_hash"`
-	Signature         string         `json:"signature"`
+	EventHash            string         `json:"event_hash"`
+	Signature            string         `json:"signature"`
 }
 
 // ClaimBoundary explicitly separates what Seigo observed, verified, and cannot prove.
@@ -125,15 +125,15 @@ type RunSummary struct {
 
 // Bundle is the self-contained, offline-verifiable Proof artifact for a Run.
 type Bundle struct {
-	SchemaVersion string        `json:"schema_version"`
-	GeneratedAt   string        `json:"generated_at"`
-	Run           RunSummary    `json:"run"`
+	SchemaVersion        string        `json:"schema_version"`
+	GeneratedAt          string        `json:"generated_at"`
+	Run                  RunSummary    `json:"run"`
 	KeyID                string        `json:"key_id"`
 	AuthorityIncarnation uint64        `json:"authority_incarnation,omitempty"`
 	PublicKeyPEM         string        `json:"public_key_pem"`
-	RootHash      string        `json:"root_hash"`
-	Claims        ClaimBoundary `json:"claims"`
-	Events        []Event       `json:"events"`
+	RootHash             string        `json:"root_hash"`
+	Claims               ClaimBoundary `json:"claims"`
+	Events               []Event       `json:"events"`
 }
 
 // KeyIDFor derives the canonical key ID: "ed25519:<first-16-hex-of-sha256(raw-pubkey)>".

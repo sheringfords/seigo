@@ -262,16 +262,36 @@ func loopbackAddress(raw string) error {
 	}
 	return nil
 }
+
+// browserHost is the address that the operator's browser uses, and the only
+// Host that requests may name. A container has to listen on its own interface
+// for a published port to reach it; --published-as then says where on the host
+// that port is, and it must be loopback too.
+func browserHost(listen, publishedAs string) (string, error) {
+	if publishedAs == "" {
+		return listen, loopbackAddress(listen)
+	}
+	if _, port, err := net.SplitHostPort(listen); err != nil || port == "" {
+		return "", fmt.Errorf("listen must be an IP address and port")
+	}
+	if err := loopbackAddress(publishedAs); err != nil {
+		return "", fmt.Errorf("--published-as: %w", err)
+	}
+	return publishedAs, nil
+}
+
 func main() {
 	listen := flag.String("listen", "127.0.0.1:7701", "literal loopback listen address")
 	upstream := flag.String("upstream", "http://127.0.0.1:7700", "seigo serve origin")
 	tokenEnv := flag.String("token-env", "SEIGO_OPERATOR_TOKEN", "environment variable containing the upstream operator bearer token")
 	accessToken := flag.String("access-token", os.Getenv("SEIGO_INSPECT_TOKEN"), "local inspector access token (random per launch by default)")
+	publishedAs := flag.String("published-as", "", "loopback address of the host that a container port is published on; only then may --listen be another address")
 	flag.Parse()
-	if err := loopbackAddress(*listen); err != nil {
+	host, err := browserHost(*listen, *publishedAs)
+	if err != nil {
 		log.Fatal(err)
 	}
-	handler, err := newInspector(*upstream, os.Getenv(*tokenEnv), *listen, nil)
+	handler, err := newInspector(*upstream, os.Getenv(*tokenEnv), host, nil)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -282,7 +302,7 @@ func main() {
 		}
 	}
 	// The local access token is intentionally disclosed only to the operator.
-	fmt.Fprintf(os.Stderr, "Open inspector: http://%s/?access_token=%s\n", *listen, url.QueryEscape(handler.accessToken))
+	fmt.Fprintf(os.Stderr, "Open inspector: http://%s/?access_token=%s\n", host, url.QueryEscape(handler.accessToken))
 	server := &http.Server{Addr: *listen, Handler: handler, ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 * 1024}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -293,7 +313,7 @@ func main() {
 		_ = server.Shutdown(shutdown)
 		_ = server.Close()
 	}()
-	log.Print("read-only inspector listening on loopback")
+	log.Printf("read-only inspector listening on %s for http://%s", *listen, host)
 	if err = server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		log.Fatal("inspector listener failed")
 	}

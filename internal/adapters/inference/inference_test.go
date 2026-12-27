@@ -99,7 +99,7 @@ func TestWaitClassBecomesPriority(t *testing.T) {
 // Real adapter, Seigo server and cache; the target is a stub.
 func TestDraftsLive(t *testing.T) {
 	seigo, world, _ := livetest.Start(t, map[string]config.TargetConfig{
-		"crm": {ToolEffects: map[string]string{"lookup": "read_only"}}, "bank": {}})
+		"crm": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, ToolEffects: map[string]string{"lookup": "read_only"}}, "bank": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}}})
 	// The operator listed two tools as reads. Seigo knows that one is not.
 	var obs []inference.Observation
 	for _, s := range []string{"crm:lookup", "crm:/items", "bank:wire", "bank:/pay"} {
@@ -217,7 +217,7 @@ func listRuns(t *testing.T, base string) (int, string) {
 }
 
 func TestNothingIsOnByDefault(t *testing.T) {
-	seigo, _, _ := livetest.Start(t, map[string]config.TargetConfig{"crm": {}})
+	seigo, _, _ := livetest.Start(t, map[string]config.TargetConfig{"crm": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}}})
 	client := livetest.Client(t, seigo, livetest.AgentToken)
 	obs := []inference.Observation{{Target: "crm", Tool: "lookup"}}
 	for name, o := range map[string]inference.Options{

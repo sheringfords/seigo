@@ -55,10 +55,12 @@ func retentionForRun(target config.TargetConfig, inputs map[string]string) time.
 
 // evaluateTargetPolicy evaluates target policy and enforces the RFC-002 rule that
 // pivot effects always require approval (auto_approve_if can never waive it).
+// The effect class does not stand in for a policy: what the policy refuses is
+// refused, and not held.
 // The optional risk classifier is asked last and can only make it stricter.
 func (s *Server) evaluateTargetPolicy(ctx context.Context, run store.RunRecord, scope string, target config.TargetConfig, effect config.EffectClass, operation string, params map[string]any) (policy.Result, error) {
 	force := config.RulesFor(effect).ForceApproval
-	res, err := policy.EvaluateAt(ctx, s.now(), s.store, scope, target.Policy, params, target.RequireApproval || force)
+	res, err := policy.EvaluateAt(ctx, s.now(), s.store, scope, target.Policy, params, target.RequireApproval)
 	if err == nil && force && res.Decision == policy.DecisionAllow {
 		res.Decision = policy.DecisionRequireApproval
 		res.Reason = fmt.Sprintf("effect class %s always requires approval", effect)

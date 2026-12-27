@@ -23,7 +23,7 @@ func TestIsReadOnlyHonoursDeclaredEffect(t *testing.T) {
 	}
 	defer func() { _ = st.Close() }()
 	cfg := &config.Config{Version: 1, Targets: map[string]config.TargetConfig{
-		"tickets": {BaseURL: "http://127.0.0.1:1", ToolEffects: map[string]string{
+		"tickets": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: "http://127.0.0.1:1", ToolEffects: map[string]string{
 			"search":       "read_only",
 			"close_ticket": "pivot",
 			"forced_ro":    "pivot",

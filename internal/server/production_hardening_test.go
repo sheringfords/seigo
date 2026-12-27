@@ -144,7 +144,7 @@ func addRun(t *testing.T, s *Server, id, tenant, at string) {
 // TestBusyTenantDoesNotHideAnothersRuns: 120 newer runs of one tenant used to
 // fill the 100 places that were read before the tenant was looked at.
 func TestBusyTenantDoesNotHideAnothersRuns(t *testing.T) {
-	s := v07Server(t, Options{Config: &config.Config{Version: 1, Targets: map[string]config.TargetConfig{"crm": {BaseURL: "http://127.0.0.1:1"}}}, Auth: hardeningTenants()})
+	s := v07Server(t, Options{Config: &config.Config{Version: 1, Targets: map[string]config.TargetConfig{"crm": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: "http://127.0.0.1:1"}}}, Auth: hardeningTenants()})
 	ts := httptest.NewServer(s)
 	defer ts.Close()
 	for i := range 3 {
@@ -178,7 +178,7 @@ func TestBusyTenantDoesNotHideAnothersRuns(t *testing.T) {
 // TestEventStreamKeepsUpWithABusyTenant: 1000 events of another tenant are
 // ten batches. The stream reads them at once, and not one per poll (3 s).
 func TestEventStreamKeepsUpWithABusyTenant(t *testing.T) {
-	s := v07Server(t, Options{Config: &config.Config{Version: 1, Targets: map[string]config.TargetConfig{"crm": {BaseURL: "http://127.0.0.1:1"}}}, Auth: hardeningTenants()})
+	s := v07Server(t, Options{Config: &config.Config{Version: 1, Targets: map[string]config.TargetConfig{"crm": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: "http://127.0.0.1:1"}}}, Auth: hardeningTenants()})
 	ts := httptest.NewServer(s)
 	defer ts.Close()
 	// Filled before the stream asks for its first batch.
@@ -251,10 +251,11 @@ func TestCircuitBreakerHoldsForSimultaneousCalls(t *testing.T) {
 					_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":1,"result":{"content":[]}}`)
 				}))
 				defer upstream.Close()
-				cfg := &config.Config{Version: 1, Targets: map[string]config.TargetConfig{"pay": {BaseURL: upstream.URL}}}
+				cfg := &config.Config{Version: 1, Targets: map[string]config.TargetConfig{"pay": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: upstream.URL}}}
 				breaker := &config.PolicyConfig{MaxOpenUncertain: limit}
 				if scope == "target" {
 					cfg.Targets["pay"] = config.TargetConfig{BaseURL: upstream.URL, Policy: breaker}
+					breaker.Default = config.DefaultAllow
 				} else {
 					breaker.GlobalCircuit = true
 					cfg.CircuitBreaker = breaker
@@ -390,7 +391,7 @@ func TestCircuitRefusalCostsNoLeaseCall(t *testing.T) {
 				_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":1,"result":{"content":[]}}`)
 			}))
 			defer upstream.Close()
-			_, call := leasedServer(t, config.TargetConfig{BaseURL: upstream.URL, Policy: &config.PolicyConfig{MaxOpenUncertain: 1}}, route.action, route.prefix)
+			_, call := leasedServer(t, config.TargetConfig{BaseURL: upstream.URL, Policy: &config.PolicyConfig{Default: config.DefaultAllow, MaxOpenUncertain: 1}}, route.action, route.prefix)
 			send := func(key string) (int, map[string]any) {
 				return call("POST", route.path, "agent-test-token", key, route.body)
 			}
@@ -438,7 +439,7 @@ func TestApprovedRunKeepsItsResource(t *testing.T) {
 		fenced.Store(err != nil)
 	}))
 	defer upstream.Close()
-	s, call := leasedServer(t, config.TargetConfig{BaseURL: upstream.URL, Effect: "pivot",
+	s, call := leasedServer(t, config.TargetConfig{Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: upstream.URL, Effect: "pivot",
 		Reconcile: &config.ReconcileConfig{Driver: "http", URL: upstream.URL + "/status"}}, "http:pay:post:/charge", "/charge")
 	st, out := call("POST", "/proxy/pay/charge", "agent-test-token", "k1", `{"amount":5}`)
 	if st != http.StatusAccepted {
@@ -467,7 +468,7 @@ func TestLeaseScopeIsWhatTheCallTouches(t *testing.T) {
 				_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":1,"result":{"content":[]}}`)
 			}))
 			defer upstream.Close()
-			target := config.TargetConfig{BaseURL: upstream.URL}
+			target := config.TargetConfig{Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: upstream.URL}
 			n := 0
 			call := func(guards *config.GuardPolicy, l lease.Lease, customer, resourceKey string) (int64, string) {
 				t.Helper()

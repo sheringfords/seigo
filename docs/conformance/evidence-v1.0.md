@@ -1296,6 +1296,22 @@ Tests ran on macOS with SQLite, and the store also with PostgreSQL (a throwaway 
 
 39 mutants were added for these properties.
 
+### 2.24 Refusal by default, startup, transport and release checks
+
+| Claim | Tests | Real or modeled | Limits |
+|---|---|---|---|
+| **A write that no rule matches is refused**, with no policy, an empty one, and a default that nobody knows. `allow` overrides no rule, and `require_approval: true` still holds. | `policy.TestPolicyDefault`, `…FuzzPolicyEval`, `engine.TestActionWithoutPolicyIsRefused`, `proxy.TestStdioPolicyDefault`, `server.TestServerWithoutAuthRefusesEverybody`, `config.TestV2PolicyDefault` | real | Reads by `GET` and MCP discovery are outside the default. |
+| **A refused call takes nothing from the rate limit**, and an approval does not send what the policy refuses by then. | `policy.TestDefaultDenyAndLimits`, `engine.TestApprovalDoesNotOverrideALaterRefusal` | real | |
+| **The server does not start** without a token for each role, with a blank or shared one, or off loopback without TLS, and has made nothing by then. No message repeats a token. | `main.TestServeRefusesToStart`, `…ServeTokenProblems`, `…RequireRoles`, `…Exposure`, `…SecretFlagWarning` | real program | |
+| **TLS works without client certificates, and with a client CA every caller needs one.** `X-Forwarded-*` gives nobody a role. | `main.TestServeTLSWithoutMTLS`, `…ServeMTLSNeedsACertificate`, `…ServeTrustUpstreamTLS` | real program and handshakes | Nothing checks that a proxy really ends TLS. |
+| **The Vault token goes out over `https` only**, and follows no redirect. | `broker.TestVaultAddress`, `…VaultTokenIsNotSentInClearText`, `…BrokerVaultProviderAndNoRedirect` | local HTTP and TLS servers | Not run against Vault. |
+| **A quarantine stays in its tenant, follows the whole lineage, writes all or nothing, and holds after a restart and a replay.** | `airlock.TestQuarantineStaysInItsTenant`, `…FollowsTheWholeLineage`, `…TestFailedQuarantineWritesNothing`, `…SurvivesRestartAndReplay` | real files and SQLite | Not run on PostgreSQL. |
+| **The installer installs only what the release workflow is shown to have built.** | `main.TestInstallScript` | the real script, with a stand-in for `curl` and `gh` | No release with an attestation exists yet, so the real `gh` check has not run. |
+| **The OS user of an agent is compared only if the operator names it.** | `main.TestSharedUserWarning` | real | Seigo cannot see who sends a request. |
+
+25 mutants were added for these properties. The fuzz targets `FuzzJCSCanonicalize`, `FuzzPolicyEval` and
+`FuzzWitnessVerify` ran for 45 seconds each on the development host without a finding. CI runs each for 15 seconds.
+
 ## 3. Integration evidence
 
 **None was produced in this stage.** That covers live provider contract

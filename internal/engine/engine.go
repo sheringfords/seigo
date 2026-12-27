@@ -164,12 +164,6 @@ func (e *Engine) guardPolicy(act config.Action) config.GuardPolicy {
 	return guard.ApplyEffect(guard.MergePolicy(global, act.Guards), act.EffectClass())
 }
 
-// requiresApproval combines the action's require_approval flag with the RFC-002
-// effect-class rule (pivot effects always require approval).
-func requiresApproval(act config.Action) bool {
-	return act.RequireApproval || act.EffectRules().ForceApproval
-}
-
 func (e *Engine) markActive(runID string) {
 	e.activeMu.Lock()
 	e.active[runID] = struct{}{}
@@ -359,7 +353,7 @@ func (e *Engine) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 	// Evaluate global circuit breaker and action-level parameter-aware policy (fail-closed).
 	params := policy.ParamsFromStrings(inputs)
 	if e.Config != nil && e.Config.CircuitBreaker != nil {
-		if _, err := policy.Evaluate(ctx, e.Store, actionName, e.Config.CircuitBreaker, params, false); err != nil {
+		if err := policy.EvaluateLimits(ctx, time.Now(), e.Store, actionName, e.Config.CircuitBreaker, params); err != nil {
 			if uErr := e.refuseRun(ctx, run, err); uErr != nil {
 				return nil, fmt.Errorf("%w (persist failed state: %v)", err, uErr)
 			}
@@ -512,7 +506,7 @@ func (e *Engine) handleExistingRun(
 		// Re-run full policy + circuit breaker + guards before reclaiming a RETRYABLE_CONFLICT run (N-1).
 		params := policy.ParamsFromStrings(existing.Inputs)
 		if e.Config != nil && e.Config.CircuitBreaker != nil {
-			if _, err := policy.Evaluate(ctx, e.Store, actionName, e.Config.CircuitBreaker, params, false); err != nil {
+			if err := policy.EvaluateLimits(ctx, time.Now(), e.Store, actionName, e.Config.CircuitBreaker, params); err != nil {
 				return nil, err
 			}
 		}
@@ -532,6 +526,17 @@ func (e *Engine) handleExistingRun(
 	if existing.State == StateAwaitingApproval && approve {
 		if existing.CommandRendered != renderedCmd.Command {
 			return nil, errors.New("command changed since approval request; inspect the action before submitting a new request")
+		}
+		// The approval answers a question of the policy. It does not override a
+		// refusal that holds now.
+		callerInputs := make(map[string]string, len(existing.Inputs))
+		for k, v := range existing.Inputs {
+			if !store.IsReservedInputKey(k) {
+				callerInputs[k] = v
+			}
+		}
+		if _, err := policy.Decide(act.Policy, policy.ParamsFromStrings(callerInputs), act.RequireApproval); err != nil {
+			return nil, fmt.Errorf("run %s is not dispatched by its approval: %w", existing.ID, err)
 		}
 		return e.claimAndDispatch(ctx, existing, StateAwaitingApproval, act, renderedCmd, renderedVerify, actor)
 	}
@@ -759,7 +764,7 @@ func (e *Engine) controlledRetry(
 			callerInputs[k] = v
 		}
 	}
-	if _, err := policy.EvaluateDeny(act.Policy, policy.ParamsFromStrings(callerInputs)); err != nil {
+	if _, err := policy.Decide(act.Policy, policy.ParamsFromStrings(callerInputs), act.RequireApproval); err != nil {
 		return &RunResult{Run: existing, Deduplicated: true, BlockedBlindReplay: true, ProbeResult: probeRes},
 			fmt.Errorf("%w: run %s retry refused by current policy: %v", ErrBlindReplayBlocked, existing.ID, err)
 	}
@@ -1674,7 +1679,7 @@ func (e *Engine) circuitLimits(actionName, fromState string, act config.Action) 
 // timestamps of the runs that the rate limit counts; Engine.Now is only for
 // simulated probes.
 func (e *Engine) evaluate(ctx context.Context, run store.RunRecord, name string, act config.Action, params map[string]any) (policy.Result, error) {
-	res, err := policy.Evaluate(ctx, e.Store, name, act.Policy, params, requiresApproval(act))
+	res, err := policy.Evaluate(ctx, e.Store, name, act.Policy, params, act.RequireApproval)
 	if err != nil {
 		return res, err
 	}

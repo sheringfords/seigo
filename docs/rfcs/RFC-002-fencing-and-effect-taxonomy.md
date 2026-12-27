@@ -22,6 +22,7 @@ mutation identically.
 targets:
   payments:
     base_url: https://payments.internal
+    require_approval: true        # a pivot is held whatever is allowed, and allows nothing itself
     effect: pivot                 # irreversible: approval + fence + reconcile required
     reconcile: { driver: http, url: "https://payments.internal/v1/transfers/{{.idempotency_key}}" }
   search:
@@ -30,6 +31,7 @@ targets:
     read_only_routes: ["POST /query"]
   tickets:
     base_url: https://mcp.tickets.internal/mcp
+    policy: { default: allow }    # without a default, what no rule matches is refused
     effect: compensatable
     reconcile: { driver: http, url: "https://mcp.tickets.internal/v1/ops/{{.idempotency_key}}" }
     dedupe_retention: 24h         # how long the target remembers an Idempotency-Key
@@ -39,10 +41,12 @@ targets:
 actions:
   refund.issue:
     command: ./ops/refund --charge {{.charge}}
+    require_approval: true
     effect: idempotent            # target dedupes on SEIGO_IDEMPOTENCY_KEY
     dedupe_retention: 24h
   user.create:
     command: ./ops/create-user --email {{.email}}
+    policy: { default: allow }
     effect: compensatable
     compensate_action: user.delete
 ```

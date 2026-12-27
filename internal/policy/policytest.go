@@ -20,8 +20,8 @@ import (
 // A suite is a policy (a bare PolicyConfig plus an optional
 // require_approval default) and fixtures: named parameter objects with the
 // decision each must produce. Evaluation uses the same content rules as the
-// gateway (deny_if, require_approval_if, auto_approve_if and the
-// require_approval default) on parameters decoded exactly as request
+// gateway (deny_if, require_approval_if, auto_approve_if, default and
+// require_approval) on parameters decoded exactly as request
 // bodies are (ParamsFromJSON). The circuit breaker and rate limit need live
 // run state and are not evaluated.
 //
@@ -88,6 +88,11 @@ func LoadTestPolicy(data []byte) (*TestPolicy, error) {
 	dec.KnownFields(true)
 	if err := dec.Decode(&p); err != nil && !errors.Is(err, io.EOF) {
 		return nil, fmt.Errorf("policy: %w", err)
+	}
+	switch p.Default {
+	case "", config.DefaultDeny, config.DefaultRequireApproval, config.DefaultAllow:
+	default:
+		return nil, fmt.Errorf("policy: default %q must be deny, require_approval or allow", p.Default)
 	}
 	for _, group := range [][]string{p.DenyIf, p.RequireApprovalIf, p.AutoApproveIf} {
 		for _, r := range group {

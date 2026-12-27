@@ -22,7 +22,7 @@ func writePolicySuite(t *testing.T, policyYAML, fixtures string) (string, string
 	return p, f
 }
 
-const numericPolicy = "deny_if:\n  - \"amount > 1000\"\nrequire_approval_if:\n  - \"amount > 100\"\n"
+const numericPolicy = "default: allow\ndeny_if:\n  - \"amount > 1000\"\nrequire_approval_if:\n  - \"amount > 100\"\n"
 const numericFixtures = `{"cases":[
  {"name":"small","params":{"amount":5},"expect":"ALLOW"},
  {"name":"medium","params":{"amount":500},"expect":"REQUIRE_APPROVAL"},
@@ -48,7 +48,7 @@ func TestPolicyTestCLI_ExitCodesAndBlindSpots(t *testing.T) {
 		t.Fatalf("mismatch: exit %d\n%s", code, out)
 	}
 	// A case-sensitive string rule has blind spots: exit 3, or 0 when allowed.
-	p3, f3 := writePolicySuite(t, "require_approval_if:\n  - 'currency == \"usd\"'\n",
+	p3, f3 := writePolicySuite(t, "default: allow\nrequire_approval_if:\n  - 'currency == \"usd\"'\n",
 		`{"cases":[{"name":"usd","params":{"currency":"usd"},"expect":"REQUIRE_APPROVAL"}]}`)
 	code, out := runPolicy(t, "test", p3, f3)
 	if code != 3 || !strings.Contains(out, "BLIND SPOT") || !strings.Contains(out, "string case variant currency") {
