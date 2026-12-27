@@ -192,7 +192,7 @@ func (s *Server) consumeApprovalToken(ctx context.Context, p approvalTokenPayloa
 	})
 }
 
-func writeApprovalTokenError(w http.ResponseWriter, err error) {
+func (s *Server) writeApprovalTokenError(w http.ResponseWriter, err error) {
 	if errors.Is(err, errApprovalTokenReused) {
 		writeProblem(w, http.StatusConflict, problemTypeApprovalTokenReused, "Approval Token Already Used",
 			"this approval token was already consumed; mint a new one", map[string]any{"error": "approval_token_reused"})
@@ -203,7 +203,7 @@ func writeApprovalTokenError(w http.ResponseWriter, err error) {
 			map[string]any{"error": "approval_token_invalid"})
 		return
 	}
-	writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "approval token: " + err.Error()})
+	s.internalError(w, "redeem the approval token", err, nil)
 }
 
 // handleApprovalToken mints a token for the authenticated operator to
@@ -250,7 +250,7 @@ func (s *Server) handleApprovalToken(w http.ResponseWriter, r *http.Request) {
 	}
 	tok, p, err := s.mintApprovalToken(r.Context(), *run, actor, time.Duration(req.TTLSeconds)*time.Second)
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		s.internalError(w, "mint the approval token", err, nil)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"approval_token": tok, "run_id": run.ID, "approver": actor, "jti": p.JTI, "expires_at": p.ExpiresAt})
@@ -265,7 +265,7 @@ func (s *Server) redeemApprovalToken(w http.ResponseWriter, r *http.Request, run
 	if strings.TrimSpace(token) == "" {
 		t, _, err := s.mintApprovalToken(r.Context(), run, actor, 0)
 		if err != nil {
-			writeApprovalTokenError(w, err)
+			s.writeApprovalTokenError(w, err)
 			return false
 		}
 		token, minted = t, true
@@ -275,11 +275,11 @@ func (s *Server) redeemApprovalToken(w http.ResponseWriter, r *http.Request, run
 		err = s.consumeApprovalToken(r.Context(), p)
 	}
 	if err != nil {
-		writeApprovalTokenError(w, err)
+		s.writeApprovalTokenError(w, err)
 		return false
 	}
 	if _, err := s.store.AppendEvent(r.Context(), s.identity, proofEventApprovalToken(run, actor, p, minted, s.nowUTC())); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "persist approval token event: " + err.Error()})
+		s.internalError(w, "persist approval token event", err, nil)
 		return false
 	}
 	return true

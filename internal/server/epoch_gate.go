@@ -113,7 +113,7 @@ func (s *Server) epochGate(ctx context.Context, run store.RunRecord) *gateError 
 	case admission.CodeStaleResourceFrontier:
 		g.problemType, g.title = problemTypeStaleResourceFrontier, "Stale Resource Frontier"
 	default:
-		g.status = http.StatusInternalServerError
+		return s.gateUnavailable(ref.Code, "check the epoch of the run", errors.New(ref.Detail))
 	}
 	return g
 }
@@ -141,7 +141,7 @@ func (s *Server) preDispatchGate(ctx context.Context, run store.RunRecord) *gate
 			return &gateError{status: http.StatusConflict, problemType: problemTypeSemanticSnapshotDrift, title: "Semantic Snapshot Drift",
 				code: "semantic_snapshot_drift", detail: d.Error(), extras: map[string]any{"fields": d.Fields}}
 		}
-		return &gateError{status: http.StatusInternalServerError, code: "semantic_snapshot_unavailable", detail: err.Error()}
+		return s.gateUnavailable("semantic_snapshot_unavailable", "check the semantic snapshot", err)
 	}
 	if g := s.ifcClearanceGate(ctx, run, "dispatch-gate"); g != nil {
 		return g

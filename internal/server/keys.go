@@ -94,7 +94,7 @@ func mcpDerivedKeyInput(p authPrincipal, targetName, tool string, args []byte, o
 // false when it has written the answer.
 func (s *Server) gateNewMCPCall(w http.ResponseWriter, ctx context.Context, targetName, tool, scopedKey, previousKey string) bool {
 	fail := func(err error) bool {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "idempotency key lookup failed", "detail": err.Error()})
+		s.internalError(w, "look up the idempotency key", err, nil)
 		return false
 	}
 	if _, err := s.store.GetRunByIdempotencyKey(ctx, scopedKey); err == nil {

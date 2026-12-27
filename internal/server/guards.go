@@ -368,7 +368,7 @@ func (s *Server) handleLeaseRevoke(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.leases.Revoke(id); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		s.internalError(w, "revoke the lease", err, nil)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"revoked": s.unscopeForCaller(principal, id)})
@@ -487,6 +487,10 @@ func (s *Server) handleEpochRecordApproval(w http.ResponseWriter, r *http.Reques
 		if errors.Is(err, epoch.ErrNotCurrentEpoch) || errors.Is(err, epoch.ErrApprovalUnusable) || errors.Is(err, errUnknownCheckpointSession) {
 			status = http.StatusConflict
 		}
+		if status == http.StatusInternalServerError {
+			s.internalError(w, "record the epoch approval", err, nil)
+			return
+		}
 		writeJSON(w, status, map[string]any{"error": err.Error()})
 		return
 	}
@@ -557,7 +561,7 @@ func (s *Server) handleEpochRollback(w http.ResponseWriter, r *http.Request) {
 	if err := s.abandonEpoch(r.Context(), actor, session, old.ActiveEpoch, old.MaxEpoch+1,
 		fmt.Sprintf("%s@%d", session, req.ToEpoch), "checkpoint rollback"); err != nil {
 		_ = s.clearMemoryRollback(r.Context(), rollbackKey)
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "epoch abandonment failed: " + err.Error()})
+		s.internalError(w, "abandon the epoch", err, nil)
 		return
 	}
 	st, err := s.epochs.RollbackAndFork(session, req.ToEpoch, req.NewBranch)

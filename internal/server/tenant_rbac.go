@@ -53,7 +53,7 @@ func (s *Server) loadVisibleRun(w http.ResponseWriter, r *http.Request, p authPr
 			writeJSON(w, http.StatusNotFound, map[string]any{"error": "run not found"})
 			return nil, false
 		}
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		s.internalError(w, "read the run", err, nil)
 		return nil, false
 	}
 	if !s.canAccessRun(p, *run) {

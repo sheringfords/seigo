@@ -222,7 +222,9 @@ func single(h http.Header, name string) (string, error) {
 	return "", fmt.Errorf("%w: %s repeated %d times", ErrInvalidHeader, name, len(vals))
 }
 
-func checkProtocol(h http.Header) error {
+// CheckProtocol refuses headers that announce another protocol version. A peer
+// that announces none is taken to speak this one.
+func CheckProtocol(h http.Header) error {
 	v, err := single(h, HeaderProtocol)
 	if err != nil {
 		return err
@@ -315,7 +317,7 @@ func (r RequestHeaders) Apply(h http.Header) error {
 // idempotency keys and foreign protocol versions are all rejected.
 func ParseRequestHeaders(h http.Header) (RequestHeaders, error) {
 	var r RequestHeaders
-	if err := checkProtocol(h); err != nil {
+	if err := CheckProtocol(h); err != nil {
 		return r, err
 	}
 	get := func(name string, dst *string) error {
@@ -409,7 +411,7 @@ func (r ResponseHeaders) Apply(h http.Header) error {
 // ParseResponseHeaders strictly decodes response headers.
 func ParseResponseHeaders(h http.Header) (ResponseHeaders, error) {
 	var r ResponseHeaders
-	if err := checkProtocol(h); err != nil {
+	if err := CheckProtocol(h); err != nil {
 		return r, err
 	}
 	var dedup, recon, taint string
