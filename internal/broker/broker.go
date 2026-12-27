@@ -227,8 +227,10 @@ type Broker struct {
 	httpClient *http.Client
 	vaultAddr  func() string
 	vaultToken func() string
-	vaultTTL   time.Duration
-	now        func() time.Time
+	// vaultLoopbackHTTP allows http:// to a loopback IP address.
+	vaultLoopbackHTTP func() bool
+	vaultTTL          time.Duration
+	now               func() time.Time
 
 	mu    sync.Mutex
 	cache map[string]vaultCacheEntry
@@ -243,11 +245,12 @@ func New() *Broker {
 				return http.ErrUseLastResponse
 			},
 		},
-		vaultAddr:  func() string { return strings.TrimSpace(os.Getenv("VAULT_ADDR")) },
-		vaultToken: func() string { return strings.TrimSpace(os.Getenv("VAULT_TOKEN")) },
-		vaultTTL:   defaultVaultTTL,
-		now:        func() time.Time { return time.Now().UTC() },
-		cache:      make(map[string]vaultCacheEntry),
+		vaultAddr:         func() string { return strings.TrimSpace(os.Getenv("VAULT_ADDR")) },
+		vaultToken:        func() string { return strings.TrimSpace(os.Getenv("VAULT_TOKEN")) },
+		vaultLoopbackHTTP: func() bool { return os.Getenv(VaultLoopbackHTTPEnv) == "1" },
+		vaultTTL:          defaultVaultTTL,
+		now:               func() time.Time { return time.Now().UTC() },
+		cache:             make(map[string]vaultCacheEntry),
 	}
 }
 
@@ -310,6 +313,31 @@ func resolveFileSecret(p string) (string, error) {
 	return val, nil
 }
 
+// VaultLoopbackHTTPEnv set to 1 allows a VAULT_ADDR with http:// on a loopback
+// IP address, for a Vault dev server and for tests. It allows no other host.
+const VaultLoopbackHTTPEnv = "SEIGO_VAULT_LOOPBACK_HTTP"
+
+// vaultBase checks VAULT_ADDR before the Vault token is sent there. No error
+// repeats the address: it may hold a password.
+func vaultBase(addr string, loopbackHTTP bool) (string, error) {
+	u, err := url.Parse(addr)
+	if err != nil || u.Hostname() == "" || u.Opaque != "" {
+		return "", errors.New("VAULT_ADDR is not an https:// address")
+	}
+	if u.User != nil || strings.ContainsAny(addr, "?#") {
+		return "", errors.New("VAULT_ADDR must not have a user, a query or a fragment")
+	}
+	if u.Scheme != "https" {
+		if u.Scheme != "http" || !config.LoopbackHost(u.Hostname()) {
+			return "", errors.New("VAULT_ADDR must be https://, or the Vault token would travel in clear text")
+		}
+		if !loopbackHTTP {
+			return "", errors.New("VAULT_ADDR must be https://; for a Vault dev server on a loopback IP address set " + VaultLoopbackHTTPEnv + "=1")
+		}
+	}
+	return strings.TrimRight(u.String(), "/"), nil
+}
+
 func (b *Broker) resolveVaultSecret(ctx context.Context, ref string) (string, error) {
 	parts := strings.SplitN(ref, "#", 2)
 	if len(parts) != 2 || strings.TrimSpace(parts[0]) == "" || strings.TrimSpace(parts[1]) == "" {
@@ -326,10 +354,13 @@ func (b *Broker) resolveVaultSecret(ctx context.Context, ref string) (string, er
 	}
 	b.mu.Unlock()
 
-	addr := strings.TrimRight(b.vaultAddr(), "/")
-	token := b.vaultToken()
+	addr, token := b.vaultAddr(), b.vaultToken()
 	if addr == "" || token == "" {
 		return "", errors.New("VAULT_ADDR and VAULT_TOKEN must be set in seigo serve environment")
+	}
+	addr, err := vaultBase(addr, b.vaultLoopbackHTTP())
+	if err != nil {
+		return "", err
 	}
 	reqURL := addr + "/v1/" + secretPath
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
