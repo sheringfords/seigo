@@ -126,7 +126,7 @@ func (w *shadowWorld) edit(clone, file, old, new string) {
 // store is for tests that look at the stored traffic: reads are recorded in
 // the background.
 func (w *shadowWorld) store() store.ShadowStore {
-	w.srv.shadowCaptures.settle(context.Background())
+	w.srv.shadowCaptures.Settle(context.Background())
 	return w.opts.Store.(store.ShadowStore)
 }
 
@@ -393,6 +393,7 @@ func TestShadowDisengagementFlywheelNoCode(t *testing.T) {
 		t.Fatalf("a rule that misses its own case: %d %s", r.code, r.raw)
 	}
 	rule := w.rule(d, `{"kind":"api","api":{"where":["amount > 2000"]}}`)
+	aboutCalls := rule
 	if rule.API.Target != "stripe" || rule.API.Method != "POST" || rule.API.Path != "/v1/refunds" {
 		t.Fatalf("%+v", rule.API)
 	}
@@ -431,8 +432,10 @@ func TestShadowDisengagementFlywheelNoCode(t *testing.T) {
 	w.rejected("agent", change("ALTER TABLE invoices RENAME TO inv; DELETE FROM inv WHERE id = 3; ALTER TABLE inv RENAME TO invoices"), rule.ID)
 	w.unchanged(before)
 
-	// The rules of one app do not bind another; retiring one is for stewards.
-	other := refund("support", 2500)
+	// A rule about calls binds every app of the tenant that uses the target. One
+	// about SQL binds its own app only. Retiring one is for stewards.
+	w.rejected("agent", refund("support", 2500), "disengagement rule "+aboutCalls.ID)
+	other := refund("support", 1000)
 	w.want(w.act("agent", other, "verify"), 200, shadow.StateVerified)
 	if r := w.do("operator", "DELETE", "/v1/shadow/rules/"+rule.ID, ""); r.code != 403 {
 		t.Fatalf("operator retired a rule: %d", r.code)

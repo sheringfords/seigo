@@ -125,8 +125,10 @@ func canonicalBody(body string) string {
 
 // Report is the result of one verification.
 type Report struct {
-	Passed       bool          `json:"passed"`
-	Failures     []string      `json:"failures,omitempty"`
+	Passed   bool     `json:"passed"`
+	Failures []string `json:"failures,omitempty"`
+	// Observed is what rules in observe mode would have refused.
+	Observed     []string      `json:"observed_rules,omitempty"`
 	BaseSHA      string        `json:"base_sha,omitempty"`
 	Candidate    string        `json:"candidate_sha,omitempty"`
 	CombinedTree string        `json:"combined_tree_sha,omitempty"`
@@ -143,7 +145,9 @@ type Report struct {
 	ServeOutput string              `json:"serve_output,omitempty"` // the tail, after a failed replay
 	// Attestation is what the external verifier signed, if one ran the candidate.
 	Attestation *Attestation `json:"attestation,omitempty"`
-	At          string       `json:"at"`
+	// Protected says which test files the candidate could not change.
+	Protected *ProtectedTests `json:"protected_tests,omitempty"`
+	At        string          `json:"at"`
 }
 
 func (r *Report) fail(msg string) { r.Failures = append(r.Failures, msg) }

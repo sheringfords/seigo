@@ -75,7 +75,7 @@ seigo init [--state <dir>] [--harness <claude|codex|cursor|openclaw|t3code|rex|e
 seigo serve [--listen 127.0.0.1:7700] [--state <dir>] [--dsn postgres://...] [--webhook <url>] [--allow-shell-actions] [--allow-local-shadow-verify] [--appa-default-budget-bits 64] [--authority-checkpoint <file>]
 seigo proxy [--scope <name>] [--state <dir>] [--principal <name>] [--session-id <id> --epoch <n>] -- <mcp-cmd> [args...]
 seigo wrap <claude|codex|cursor|generic> [--scope <name>] -- <mcp-cmd> [args...]
-seigo shadow <create|changes|verify|evidence|replay|promote|settle|status|discard|traffic|disengage|rule|rules|retire-rule|check-receipt|refresh-template> [flags] [<session>]
+seigo shadow <create|changes|verify|evidence|replay|promote|settle|status|discard|traffic|disengage|rule|rules|rule-mode|rule-summary|catches|false-reject|retire-rule|check-receipt|refresh-template> [flags] [<session>]
 seigo verifier <keygen|serve|enroll|revoke|check-sandbox> [flags]
 seigo tx <begin|step|attach|commit-step|commit|compensate|repair|resolve|status|list> [args...]
 seigo run <action> [--key <key>] [--input k=v ...] [--approve]
@@ -105,6 +105,8 @@ seigo evidence <keygen|sign> [flags]
 - `seigo shadow refresh-template --app <app>` makes the golden template for the copies of a
   PostgreSQL database. It runs locally with the DSNs of `seigo.yaml`, not on the server. See [golden
   template](shadow-databases.md#a-golden-template).
+- `seigo shadow rule-mode`, `catches`, `false-reject` and `rule-summary` try a rule on live traffic and show how
+  well it does. See [rules](shadow-rules.md).
 - `seigo shadow settle` ends a promotion that cannot finish. See [database
   changes](shadow-databases.md#when-a-promotion-cannot-finish).
 - `seigo verifier serve --sandbox-profile unshare` needs `--allow-sockets-exposed`

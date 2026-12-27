@@ -375,10 +375,10 @@ func (p *promotion) checkCurrent(ctx context.Context) error {
 		return ErrWitness
 	}
 	// A rule or fixture added since verification was never checked here.
-	if _, now, err := p.m.rulesInForce(ctx, p.s.Tenant, p.s.App); err != nil {
+	if _, now, err := p.m.rulesInForce(ctx, p.app, p.s.Tenant, p.s.App); err != nil {
 		return err
 	} else if now != w.RulesDigest {
-		return fmt.Errorf("%w: the app's disengagement rules or fixtures changed since verification", ErrWitness)
+		return fmt.Errorf("%w: the disengagement rules or fixtures changed since verification", ErrWitness)
 	}
 	if err := p.m.checkEvidence(p.app, p.s); err != nil {
 		return err
@@ -703,12 +703,12 @@ func (p *promotion) dispatch(ctx context.Context) (complete bool, err error) {
 			err = m.checkIntent(p.app, in)
 		}
 		if err == nil {
-			err = m.checkIntentRules(ctx, s, in)
+			err = m.checkIntentRules(ctx, p.app, s, in)
 		}
 		if err != nil {
 			return false, p.unknown(fmt.Errorf("API call %d: %w", in.Seq, err))
 		}
-		res := m.Dispatch(ctx, s.CreatedBy, s.Tenant, s.CreatorEnrollment, in)
+		res := m.Dispatch(WithOrigin(ctx, Origin{Session: s.ID}), s.CreatedBy, s.Tenant, s.CreatorEnrollment, in)
 		res.Seq, res.Target, res.Key, res.Operation = in.Seq, in.Target, in.Key, ops[i]
 		if m.crashAt(fmt.Sprintf("after-api-%d", in.Seq)) {
 			return false, errCrashed

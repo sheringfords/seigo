@@ -70,6 +70,11 @@ const (
 	CodeNotGranted        = "target_not_granted"
 	CodeRouteNotAllowed   = "route_not_allowed"
 	CodeToolNotAllowed    = "tool_not_allowed"
+	CodeRuleDenied        = "rule_denied"
+	CodeRulesUnavailable  = "rules_unavailable"
+	// CodeRulesLost is for a call that was ended because the rules could not be
+	// read at its dispatch: the same call is not tried again.
+	CodeRulesLost = "rules_unavailable_at_dispatch"
 )
 
 type entry struct {
@@ -117,6 +122,9 @@ var codes = map[string]entry{
 	CodeNotGranted:         {ChooseOtherApproach, "This target is not granted to you. " + sayOther},
 	CodeRouteNotAllowed:    {ChooseOtherApproach, "This target does not accept this method and path. " + sayOther},
 	CodeToolNotAllowed:     {ChooseOtherApproach, "This target does not accept calls of this tool. " + sayOther},
+	CodeRuleDenied:         {ChooseOtherApproach, "A rule that people made after an earlier mistake forbids this call. " + sayOther},
+	CodeRulesUnavailable:   {RetrySame, "Seigo could not read its rules. Nothing was sent. " + sayAgain},
+	CodeRulesLost:          {ChooseOtherApproach, "Seigo could not read its rules and ended this call. Nothing was sent. Tell the user."},
 	"shadow_only":          {ChooseOtherApproach, "This target accepts writes only through a reviewed shadow session. " + sayOther},
 	"ifc_exfiltration_blocked": {ChooseOtherApproach, "This session has read data that this target must not receive. Nothing was sent. " +
 		"Finish with internal tools or ask the user."},

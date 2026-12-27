@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/sheringfords/seigo/internal/config"
+	"github.com/sheringfords/seigo/internal/rules"
 )
 
 func TestSQLRuleMatch(t *testing.T) {
@@ -59,25 +60,25 @@ func TestAPIRuleMatch(t *testing.T) {
 		`{"amount":200,"currency":"EUR"}`: true, `{"amount":50,"currency":"EUR"}`: false, `{"amount":200,"currency":"USD"}`: false,
 		`{"currency":"EUR"}`: true, `{"amount":"many","currency":"EUR"}`: true, `not json`: true, // undecidable: forbidden
 	} {
-		if got := r.match(Intent{Target: "pay", Method: "POST", Path: "/v1/refunds", Body: body}); got != hit {
+		if got := r.Match(rules.Call{Target: "pay", Method: "POST", Path: "/v1/refunds", Body: body}); got != hit {
 			t.Errorf("%s: %v", body, got)
 		}
 	}
 	for path, hit := range map[string]bool{"/v1/refunds/": true, "/v1/%72efunds": true, "/v1/refunds/7": false, "/v1": false} {
 		r := APIRule{Target: "pay", Method: "POST", Path: "/v1/refunds"}
-		if got := r.match(Intent{Target: "pay", Method: "POST", Path: path}); got != hit {
+		if got := r.Match(rules.Call{Target: "pay", Method: "POST", Path: path}); got != hit {
 			t.Errorf("%s: %v", path, got)
 		}
 	}
 	below := APIRule{Target: "pay", Method: "POST", Path: "/v1/*"}
-	if !below.match(Intent{Target: "pay", Method: "POST", Path: "/v1/x/y"}) || below.match(Intent{Target: "pay", Method: "POST", Path: "/v10"}) ||
-		below.match(Intent{Target: "mail", Method: "POST", Path: "/v1/x"}) || below.match(Intent{Target: "pay", Method: "PUT", Path: "/v1/x"}) {
+	if !below.Match(rules.Call{Target: "pay", Method: "POST", Path: "/v1/x/y"}) || below.Match(rules.Call{Target: "pay", Method: "POST", Path: "/v10"}) ||
+		below.Match(rules.Call{Target: "mail", Method: "POST", Path: "/v1/x"}) || below.Match(rules.Call{Target: "pay", Method: "PUT", Path: "/v1/x"}) {
 		t.Error("wildcard rule")
 	}
 	// Spellings that servers treat alike.
 	for path, hit := range map[string]bool{"/V1/Refunds": true, "/v1;a=b/refunds;v=1": true, "/v1/refunds%3bx": true, "/v1/%52EFUNDS/": true, "/v1/refundsx": false, "/v1;/refunds/7": false} {
 		r := APIRule{Target: "pay", Method: "POST", Path: "/v1/refunds"}
-		if got := r.match(Intent{Target: "pay", Method: "POST", Path: path}); got != hit {
+		if got := r.Match(rules.Call{Target: "pay", Method: "POST", Path: path}); got != hit {
 			t.Errorf("%s: %v", path, got)
 		}
 	}
@@ -102,7 +103,7 @@ func TestAPIRuleMatch(t *testing.T) {
 		{"amount=%zz", "", true},
 		{"", "", true}, // nothing is known
 	} {
-		if got := where.match(Intent{Target: "pay", Method: "POST", Path: "/v1/refunds", Query: c.query, Body: c.body}); got != c.hit {
+		if got := where.Match(rules.Call{Target: "pay", Method: "POST", Path: "/v1/refunds", Query: c.query, Body: c.body}); got != c.hit {
 			t.Errorf("?%s %s: %v", c.query, c.body, got)
 		}
 	}
@@ -198,7 +199,7 @@ func TestCorpusPrefersRules(t *testing.T) {
 	}{{Expect{Status: 404}, 2}, {Expect{Status: 200, Body: json.RawMessage(`{}`)}, 2}, {Expect{Status: 200, Required: []string{"$.a"}}, 3}} {
 		f := x
 		f.Expect = c.expect
-		if got, err := corpus(items, []Rule{{ID: "r", Fixture: &f}}); err != nil || len(got) != c.total || got[0].RuleID != "r" {
+		if got, err := corpus(items, []Rule{{Rule: rules.Rule{ID: "r"}, Fixture: &f}}); err != nil || len(got) != c.total || got[0].RuleID != "r" {
 			t.Errorf("%+v: %+v", c.expect, got)
 		}
 	}

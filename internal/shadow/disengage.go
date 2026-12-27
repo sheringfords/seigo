@@ -5,25 +5,26 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/url"
 	"regexp"
 	"slices"
 	"strings"
 
 	"github.com/sheringfords/seigo/internal/config"
-	"github.com/sheringfords/seigo/internal/policy"
 	"github.com/sheringfords/seigo/internal/proof"
+	"github.com/sheringfords/seigo/internal/rules"
 	"github.com/sheringfords/seigo/internal/store"
 )
 
 // A disengagement records that a steward had to step in: what the agent tried
 // and why it was wrong. A steward can turn it into a rule. Every later
-// verification of the app checks all active rules, without asking anyone.
+// verification of the app, and every live call to its targets, is checked
+// against the active rules, without asking anyone.
 
 const (
-	KindSQL    = "sql"
-	KindAPI    = "api"
-	KindReplay = "replay"
+	KindSQL     = rules.KindSQL
+	KindAPI     = rules.KindAPI
+	KindReplay  = rules.KindReplay
+	KindMCPTool = rules.KindMCPTool
 
 	maxActiveRules = 500
 	maxNote        = 4000
@@ -90,46 +91,38 @@ type SQLRule struct {
 	Pattern string `json:"pattern,omitempty"`
 }
 
-// APIRule forbids calls. Where lists predicates, such as "amount > 1000", that
-// must all hold. Each looks at the JSON body and at the query parameters, and
-// holds if it does in either. A predicate that cannot be decided, because the
-// field is in neither for example, counts as true.
-type APIRule struct {
-	Target string   `json:"target"`
-	Method string   `json:"method"`
-	Path   string   `json:"path"` // a trailing /* covers everything below
-	Where  []string `json:"where,omitempty"`
-}
+// APIRule and MCPRule are about calls. internal/rules evaluates them, here and on
+// live traffic.
+type (
+	APIRule = rules.APIRule
+	MCPRule = rules.MCPRule
+)
 
-// Rule is a permanent guard made from a disengagement. Exactly one of SQL, API
-// and Fixture is set.
+// Rule is a permanent guard made from a disengagement. Exactly one of SQL, API,
+// MCP and Fixture is set.
 type Rule struct {
-	ID              string    `json:"id"`
-	Tenant          string    `json:"tenant"`
-	App             string    `json:"app"`
-	Kind            string    `json:"kind"`
-	DisengagementID string    `json:"disengagement_id"`
-	ReasonCode      string    `json:"reason_code"`
-	Steward         string    `json:"steward"`
-	CreatedAt       string    `json:"created_at"`
-	SQL             *SQLRule  `json:"sql,omitempty"`
-	API             *APIRule  `json:"api,omitempty"`
-	Fixture         *Exchange `json:"replay,omitempty"`
-	RetiredBy       string    `json:"retired_by,omitempty"`
-	RetiredAt       string    `json:"retired_at,omitempty"`
+	rules.Rule
+	SQL     *SQLRule  `json:"sql,omitempty"`
+	Fixture *Exchange `json:"replay,omitempty"`
+	// Stats is only set in lists.
+	Stats *store.RuleStats `json:"stats,omitempty"`
 }
 
 // RuleRequest says what to forbid. Fields left out are taken from the
 // disengagement's repro payload.
 type RuleRequest struct {
-	Kind   string    `json:"kind"`
+	Kind string `json:"kind"`
+	// Mode is enforce (the default) or observe.
+	Mode   string    `json:"mode,omitempty"`
 	SQL    *SQLRule  `json:"sql,omitempty"`
 	API    *APIRule  `json:"api,omitempty"`
+	MCP    *MCPRule  `json:"mcp_tool,omitempty"`
 	Replay *Exchange `json:"replay,omitempty"`
 }
 
-func (r Rule) name() string {
-	return fmt.Sprintf("disengagement rule %s (%s)", r.ID, r.ReasonCode)
+// call is the intent as rules see it.
+func (i Intent) call() rules.Call {
+	return rules.Call{Target: i.Target, Method: i.Method, Path: i.Path, Query: i.Query, ContentType: i.ContentType, Body: i.Body}
 }
 
 // stewardApp returns an app of the caller's tenant if the caller is one of its
@@ -209,7 +202,7 @@ func (m *Manager) Disengage(ctx context.Context, c Caller, req DisengageRequest,
 	d.Repro.Intents = slices.Clone(d.Repro.Intents)
 	for i := range d.Repro.Intents {
 		in := &d.Repro.Intents[i]
-		in.Body, in.Query = redactBody(in.Body, secret), strings.TrimPrefix(proof.RedactTextSecrets("?"+in.Query), "?")
+		in.Body, in.Query = redactCall(in.Body, secret), strings.TrimPrefix(proof.RedactTextSecrets("?"+in.Query), "?")
 	}
 	if x := d.Repro.Request; x != nil {
 		y := *x
@@ -306,20 +299,28 @@ func (m *Manager) AddRule(ctx context.Context, c Caller, id string, req RuleRequ
 	if err != nil {
 		return nil, err
 	}
-	r := &Rule{Tenant: row.Tenant, App: row.App, Kind: req.Kind, DisengagementID: d.ID, ReasonCode: d.ReasonCode, Steward: c.Principal,
-		CreatedAt: m.Now().UTC().Format(fixedWidthMicros)}
-	if req.SQL != nil && req.Kind != KindSQL || req.API != nil && req.Kind != KindAPI || req.Replay != nil && req.Kind != KindReplay {
+	r := &Rule{Rule: rules.Rule{Tenant: row.Tenant, App: row.App, Kind: req.Kind, DisengagementID: d.ID, SourceSessionID: d.SessionID, SourceRunID: d.RunID,
+		ReasonCode: d.ReasonCode, Steward: c.Principal, CreatedAt: m.Now().UTC().Format(fixedWidthMicros)}}
+	if req.SQL != nil && req.Kind != KindSQL || req.API != nil && req.Kind != KindAPI || req.MCP != nil && req.Kind != KindMCPTool || req.Replay != nil && req.Kind != KindReplay {
 		return nil, fmt.Errorf("%w: the request describes another kind of rule", ErrInvalid)
+	}
+	if req.Mode == "" {
+		req.Mode = rules.ModeEnforce
+	}
+	if err := checkMode(req.Kind, req.Mode); err != nil {
+		return nil, err
 	}
 	switch req.Kind {
 	case KindSQL:
 		r.SQL, err = compileSQL(req.SQL, app, d.Repro.Changes)
 	case KindAPI:
 		r.API, err = compileAPI(req.API, app, d.Repro.Intents)
+	case KindMCPTool:
+		r.MCP, err = compileMCP(req.MCP, app, d.Repro.Intents)
 	case KindReplay:
 		r.Fixture, err = compileFixture(req.Replay, app, d.Repro.Request)
 	default:
-		err = fmt.Errorf("%w: kind must be sql, api or replay", ErrInvalid)
+		err = fmt.Errorf("%w: kind must be sql, api, mcp_tool or replay", ErrInvalid)
 	}
 	if err != nil {
 		return nil, err
@@ -329,7 +330,11 @@ func (m *Manager) AddRule(ctx context.Context, c Caller, id string, req RuleRequ
 		x := r.Fixture.bound()
 		fixture = &x
 	}
-	ruleID, err := digest("seigo.shadow-rule.v1", []any{r.Tenant, r.App, r.DisengagementID, r.Kind, r.SQL, r.API, fixture})
+	identity := []any{r.Tenant, r.App, r.DisengagementID, r.Kind, r.SQL, r.API, fixture}
+	if r.MCP != nil {
+		identity = append(identity, r.MCP)
+	}
+	ruleID, err := digest("seigo.shadow-rule.v1", identity)
 	if err != nil {
 		return nil, err
 	}
@@ -348,10 +353,11 @@ func (m *Manager) AddRule(ctx context.Context, c Caller, id string, req RuleRequ
 	if err != nil {
 		return nil, err
 	}
-	added, err := m.Guards.AddShadowRule(ctx, store.ShadowRecord{Tenant: r.Tenant, App: r.App, ID: r.ID, CreatedAt: r.CreatedAt, JSON: string(raw)})
+	added, err := m.Guards.AddShadowRule(ctx, store.ShadowRecord{Tenant: r.Tenant, App: r.App, ID: r.ID, CreatedAt: r.CreatedAt, JSON: string(raw), Mode: req.Mode})
 	if err != nil {
 		return nil, err
 	}
+	r.Mode = req.Mode
 	if !added { // retired, or added by someone else just now
 		row, err := m.Guards.GetShadowRule(ctx, r.Tenant, r.ID)
 		if err != nil {
@@ -370,7 +376,7 @@ func readRule(row store.ShadowRecord) (*Rule, error) {
 	if err := json.Unmarshal([]byte(row.JSON), r); err != nil {
 		return nil, fmt.Errorf("shadow: rule %s is unreadable", row.ID)
 	}
-	r.RetiredBy, r.RetiredAt = row.RetiredBy, row.RetiredAt
+	r.SetRow(row)
 	return r, nil
 }
 
@@ -399,11 +405,49 @@ func (m *Manager) rules(ctx context.Context, tenant, app string) ([]Rule, error)
 	return slices.DeleteFunc(all, func(r Rule) bool { return r.RetiredAt != "" }), err
 }
 
-// rulesInForce also returns the digest that a witness carries. It covers the
-// active rules and the fixtures that stewards registered, not the captured
-// samples, which change all the time.
-func (m *Manager) rulesInForce(ctx context.Context, tenant, app string) ([]Rule, string, error) {
-	rules, err := m.rules(ctx, tenant, app)
+// callRules returns the active rules that other apps of the tenant have about
+// calls to the targets of app. The live gate asks them about a promotion's calls
+// too. Looking at them before anything lands keeps a promotion from stopping
+// half way.
+func (m *Manager) callRules(ctx context.Context, app config.ShadowApp, tenant, name string) ([]Rule, error) {
+	if len(app.API) == 0 {
+		return nil, nil
+	}
+	rows, err := m.Guards.ListActiveShadowRules(ctx, tenant)
+	if err != nil {
+		return nil, err
+	}
+	reaches := func(target string) bool {
+		return slices.ContainsFunc(app.API, func(a config.ShadowAPI) bool { return a.Target == target })
+	}
+	var out []Rule
+	for _, row := range rows {
+		if row.App == name {
+			continue
+		}
+		r, err := readRule(row)
+		if err != nil {
+			return nil, err
+		}
+		switch {
+		case r.SQL != nil, r.Fixture != nil: // about the other app's database and answers
+		case r.API != nil && !reaches(r.API.Target), r.MCP != nil && !reaches(r.MCP.Target):
+		default: // also one without content, which checkRules refuses
+			out = append(out, *r)
+		}
+	}
+	return out, nil
+}
+
+// rulesInForce returns the app's rules and those of callRules, and the digest
+// that a witness carries. It covers them and the fixtures that stewards
+// registered, not the captured samples, which change all the time.
+func (m *Manager) rulesInForce(ctx context.Context, cfg config.ShadowApp, tenant, app string) ([]Rule, string, error) {
+	active, err := m.rules(ctx, tenant, app)
+	if err != nil {
+		return nil, "", err
+	}
+	others, err := m.callRules(ctx, cfg, tenant, app)
 	if err != nil {
 		return nil, "", err
 	}
@@ -417,15 +461,21 @@ func (m *Manager) rulesInForce(ctx context.Context, tenant, app string) ([]Rule,
 			pinned[it.ID] = it.Exchange.bound()
 		}
 	}
-	bound := slices.Clone(rules)
+	active = append(active, others...)
+	bound := slices.Clone(active)
 	for i, r := range bound {
+		// An enforced rule has the digest that it had before there were modes. An
+		// observed one is another rule: it permits what it matches.
+		if bound[i].ModeBy, bound[i].ModeAt = "", ""; r.Enforced() {
+			bound[i].Mode = ""
+		}
 		if r.Fixture != nil {
 			x := r.Fixture.bound()
 			bound[i].Fixture = &x
 		}
 	}
 	d, err := digest("seigo.shadow-rules.v1", map[string]any{"rules": bound, "fixtures": pinned})
-	return rules, d, err
+	return active, d, err
 }
 
 // Rules lists the active and retired rules of an app.
@@ -433,78 +483,107 @@ func (m *Manager) Rules(ctx context.Context, c Caller, app string) ([]Rule, erro
 	if _, err := m.app(app, c.Tenant); err != nil {
 		return nil, err
 	}
-	return m.allRules(ctx, c.Tenant, app)
+	all, err := m.allRules(ctx, c.Tenant, app)
+	if err != nil {
+		return nil, err
+	}
+	stats, err := m.Guards.ListRuleStats(ctx, c.Tenant, app)
+	if err != nil {
+		return nil, err
+	}
+	for i := range all {
+		all[i].Stats = &store.RuleStats{}
+		if j := slices.IndexFunc(stats, func(s store.RuleStats) bool { return s.RuleID == all[i].ID }); j >= 0 {
+			all[i].Stats = &stats[j]
+		}
+	}
+	return all, nil
 }
 
 // RetireRule ends a rule that turned out to be wrong. The record stays.
 func (m *Manager) RetireRule(ctx context.Context, c Caller, id string) (*Rule, error) {
-	if m.Guards == nil {
-		return nil, errNoGuardStore
-	}
-	row, err := m.Guards.GetShadowRule(ctx, c.Tenant, id)
-	if errors.Is(err, store.ErrNotFound) {
-		return nil, ErrNotFound
-	}
-	if err != nil {
-		return nil, err
-	}
-	if _, err := m.stewardApp(c, row.App); err != nil {
+	if _, err := m.stewardRule(ctx, c, id); err != nil {
 		return nil, err
 	}
 	if _, err := m.Guards.RetireShadowRule(ctx, c.Tenant, id, c.Principal, m.timestamp()); err != nil {
 		return nil, err
 	}
-	if row, err = m.Guards.GetShadowRule(ctx, c.Tenant, id); err != nil {
+	row, err := m.Guards.GetShadowRule(ctx, c.Tenant, id)
+	if err != nil {
 		return nil, err
 	}
 	return readRule(row)
 }
 
-// checkRules evaluates the SQL and API rules. replay runs the fixtures.
-func checkRules(rules []Rule, app config.ShadowApp, changes []Change, intents []Intent, r *Report) error {
-	for _, rule := range rules {
+// checkRules evaluates all rules but the fixtures, which the replay runs. It
+// returns the rules that matched. An observed rule is noted in the report and
+// fails nothing.
+func checkRules(active []Rule, app config.ShadowApp, changes []Change, intents []Intent, r *Report) (matched []Rule, err error) {
+	for _, rule := range active {
+		say := func(msg string) {
+			if !slices.ContainsFunc(matched, func(m Rule) bool { return m.ID == rule.ID }) {
+				matched = append(matched, rule)
+			}
+			if rule.Enforced() {
+				r.fail(msg)
+			} else {
+				r.Observed = append(r.Observed, msg)
+			}
+		}
 		switch {
 		case rule.SQL != nil:
 			if len(changes) == 0 {
 				continue
 			}
 			if app.Database == nil {
-				r.fail(rule.name() + " cannot be checked: the app has no database any more")
+				say(rule.Name() + " cannot be checked: the app has no database any more")
 				continue
 			}
 			hits, err := rule.SQL.match(app.Database.Driver, changes, r.Database)
 			if err != nil {
-				r.fail(rule.name() + " cannot be checked: " + err.Error())
+				say(rule.Name() + " cannot be checked: " + err.Error())
 			}
 			for _, hit := range hits {
-				r.fail(rule.name() + " forbids " + hit)
+				say(rule.Name() + " forbids " + hit)
 			}
-		case rule.API != nil:
+		case rule.API != nil || rule.MCP != nil:
 			for _, in := range intents {
-				if rule.API.match(in) {
-					r.fail(fmt.Sprintf("%s forbids API call %d: %s %s %s", rule.name(), in.Seq, in.Target, in.Method, in.Path))
+				if rule.Matches(in.call()) {
+					say(fmt.Sprintf("%s forbids API call %d: %s %s %s", rule.Name(), in.Seq, in.Target, in.Method, in.Path))
 				}
 			}
 		case rule.Fixture == nil:
-			return fmt.Errorf("shadow: %s has no content", rule.name())
+			return nil, fmt.Errorf("shadow: %s has no content", rule.Name())
 		}
 	}
-	return nil
+	return matched, nil
 }
 
 // checkIntentRules asks again right before a call is sent. A call that the
 // kernel already holds is left alone: stopping there would undo nothing.
-func (m *Manager) checkIntentRules(ctx context.Context, s *Session, in Intent) error {
+func (m *Manager) checkIntentRules(ctx context.Context, app config.ShadowApp, s *Session, in Intent) error {
 	if _, sent, err := m.Started(ctx, s.CreatedBy, s.Tenant, in); err != nil || sent {
 		return err
 	}
-	rules, err := m.rules(ctx, s.Tenant, s.App)
+	active, err := m.rules(ctx, s.Tenant, s.App)
 	if err != nil {
 		return err
 	}
-	for _, rule := range rules {
-		if rule.API != nil && rule.API.match(in) {
-			return errors.New(rule.name() + " forbids it")
+	others, err := m.callRules(ctx, app, s.Tenant, s.App)
+	if err != nil {
+		return err
+	}
+	active = append(active, others...)
+	var matched []Rule
+	for _, rule := range active {
+		if rule.Matches(in.call()) {
+			matched = append(matched, rule)
+		}
+	}
+	m.caught(s, matched)
+	for _, rule := range matched {
+		if rule.Enforced() {
+			return errors.New(rule.Name() + " forbids it")
 		}
 	}
 	return nil
@@ -545,104 +624,13 @@ func compileAPI(spec *APIRule, app config.ShadowApp, tried []Intent) (*APIRule, 
 		return nil, fmt.Errorf("%w: an API rule needs a target of the app, a method and a path", ErrInvalid)
 	}
 	for _, in := range tried {
-		if ok, err := r.decide(in, false); err != nil {
+		if ok, err := r.Decide(in.call(), false); err != nil {
 			return nil, fmt.Errorf("%w: %v", ErrInvalid, err)
 		} else if ok {
 			return r, nil
 		}
 	}
 	return nil, fmt.Errorf("%w: the rule would not have stopped the recorded API call", ErrInvalid)
-}
-
-func (r APIRule) match(in Intent) bool {
-	ok, err := r.decide(in, true)
-	return ok || err != nil
-}
-
-// decide evaluates the rule. undecided is the result of a predicate that
-// cannot be evaluated.
-func (r APIRule) decide(in Intent, undecided bool) (bool, error) {
-	path, want := plainPath(in.Path), plainPath(r.Path)
-	below, wild := strings.CutSuffix(want, "/*")
-	if in.Target != r.Target || !strings.EqualFold(in.Method, r.Method) ||
-		wild && !strings.HasPrefix(path, below+"/") || !wild && path != want {
-		return false, nil
-	}
-	if len(r.Where) == 0 {
-		return true, nil
-	}
-	body, err := policy.ParamsFromJSONStrict([]byte(in.Body))
-	if err != nil {
-		return false, err
-	}
-	query, err := url.ParseQuery(in.Query)
-	if err != nil {
-		return false, err
-	}
-	for _, rule := range r.Where {
-		pred, err := policy.ParseRule(rule)
-		if err != nil {
-			return false, err
-		}
-		// Everything the call says about the field, wherever it says it.
-		given := []map[string]any{}
-		first, _, _ := strings.Cut(pred.Field, ".")
-		for name := range body { // also as Amount, which leaves it undecided
-			if strings.EqualFold(name, first) || strings.EqualFold(name, pred.Field) {
-				given = append(given, body)
-				break
-			}
-		}
-		for name, values := range query { // a[b]=1 and a[]=1 are common spellings
-			name = strings.NewReplacer("[]", "", "[", ".", "]", "").Replace(name)
-			if strings.EqualFold(name, pred.Field) {
-				for _, v := range values {
-					given = append(given, queryParam(pred.Field, v))
-				}
-			}
-		}
-		holds := len(given) == 0 && undecided
-		for _, params := range given {
-			matched, unknown, err := policy.EvalRuleDetailed(rule, params)
-			if err != nil {
-				return false, err
-			}
-			holds = holds || matched || unknown && undecided
-		}
-		if !holds {
-			return false, nil
-		}
-	}
-	return true, nil
-}
-
-// queryParam makes a value look like a body that holds it under field.
-func queryParam(field, value string) map[string]any {
-	var v any = value
-	names := strings.Split(field, ".")
-	for _, n := range slices.Backward(names) {
-		v = map[string]any{n: v}
-	}
-	return v.(map[string]any)
-}
-
-// plainPath makes paths equal that many servers treat alike: /a%62/, /ab,
-// /AB and /ab;v=1 are the same call.
-func plainPath(p string) string {
-	if u, err := url.PathUnescape(p); err == nil {
-		p = u
-	}
-	parts := strings.Split(p, "/")
-	for i, part := range parts {
-		parts[i], _, _ = strings.Cut(part, ";")
-	}
-	p = strings.Map(func(c rune) rune {
-		if c >= 'A' && c <= 'Z' {
-			c += 'a' - 'A'
-		}
-		return c
-	}, strings.Join(parts, "/"))
-	return strings.TrimRight(p, "/")
 }
 
 // --- SQL rules ---

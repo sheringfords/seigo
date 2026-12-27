@@ -22,6 +22,7 @@ import (
 	"github.com/sheringfords/seigo/internal/airlock"
 	"github.com/sheringfords/seigo/internal/alert"
 	"github.com/sheringfords/seigo/internal/authority"
+	"github.com/sheringfords/seigo/internal/backlog"
 	"github.com/sheringfords/seigo/internal/broker"
 	"github.com/sheringfords/seigo/internal/concurrency"
 	"github.com/sheringfords/seigo/internal/config"
@@ -39,6 +40,7 @@ import (
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/protocol"
 	"github.com/sheringfords/seigo/internal/reconcile"
+	"github.com/sheringfords/seigo/internal/rules"
 	"github.com/sheringfords/seigo/internal/shadow"
 	"github.com/sheringfords/seigo/internal/speculate"
 	"github.com/sheringfords/seigo/internal/store"
@@ -157,7 +159,9 @@ type Server struct {
 	mux               *http.ServeMux
 
 	shadow         *shadow.Manager
-	shadowCaptures *captureQueue
+	shadowCaptures *backlog.Queue
+	rules          *rules.Engine
+	ruleCatches    *backlog.Queue // counts for rules, apart from captures so that neither can starve the other
 	warnings       io.Writer
 	skippedRows    sync.Map // rows that recovery could not read and has logged
 
@@ -297,7 +301,9 @@ func New(opts Options) *Server {
 		s.warnings = os.Stderr
 	}
 	s.warnings = &lockedWriter{w: s.warnings}
-	s.shadowCaptures = &captureQueue{warnings: s.warnings}
+	s.shadowCaptures = &backlog.Queue{Warnings: s.warnings, What: "shadow traffic"}
+	s.ruleCatches = &backlog.Queue{Warnings: s.warnings, What: "rule catch"}
+	s.rules = newRuleEngine(opts.Store)
 	s.allowShell = opts.AllowShellActions
 	if s.allowShell {
 		fmt.Fprint(s.warnings, ShellActionsWarning)
@@ -664,6 +670,10 @@ func (s *Server) approveRun(w http.ResponseWriter, r *http.Request, id string, p
 	if isProxy {
 		if g := s.grantGate(*run); g != nil {
 			g.write(w, run.ID)
+			return
+		}
+		if g := s.ruleGate(r.Context(), *run); g != nil {
+			g.write(w, run.ID) // the run keeps waiting: the rule may be retired
 			return
 		}
 	}
@@ -1089,6 +1099,9 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 		if _, ok := s.enforceIdentityAndEpochGuards(w, r, principal, target, "http:"+targetName+":read", cleanPath, config.EffectReadOnly); !ok {
 			return
 		}
+		if s.refusedByRules(w, r, principal, rules.SurfaceProxy, rules.Call{Target: targetName, Method: r.Method, Path: cleanPath, Query: canonQuery}) {
+			return
+		}
 		rec, record := s.recordForShadow(w, r, principal, targetName, upstreamURL, nil, false)
 		s.forwardCachedPassthrough(rec, r, upstreamURL, target, nil, config.EffectReadOnly)
 		record()
@@ -1125,6 +1138,10 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 		}
 		w.Header().Set(protocol.HeaderProtocol, protocol.ProtocolVersion)
 		if !s.enforceIFCSinkGuard(w, r, principal, targetName, target, cleanPath, bodyBytes) {
+			return
+		}
+		if s.refusedByRules(w, r, principal, rules.SurfaceProxy, rules.Call{Target: targetName, Method: r.Method, Path: cleanPath, Query: canonQuery,
+			ContentType: r.Header.Get("Content-Type"), Body: string(bodyBytes)}) {
 			return
 		}
 		rec, record := s.recordForShadow(w, r, principal, targetName, upstreamURL, bodyBytes, false)
@@ -1233,6 +1250,7 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	}
+	bindShadowOrigin(r.Context(), inputs)
 	guard.PersistToInputs(inputs, gc.req)
 	bindIFCContext(inputs, r, principal)
 	// InputHash binds the key to the immutable canonical descriptor (target, method, path+query, body)
@@ -1326,6 +1344,9 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !s.registerAdmittedIntent(w, r.Context(), run, gc) {
+		return
+	}
+	if !s.admitByRules(w, r, run, gc) {
 		return
 	}
 
@@ -1686,6 +1707,10 @@ func (s *Server) handleExistingRESTRun(
 			writePolicyDenied(w, targetName, target, existing.ID, err.Error(), nil)
 			return
 		}
+		if g := s.ruleGate(r.Context(), existing); g != nil {
+			s.writeRuleRefusal(w, g, existing.ID)
+			return
+		}
 		policyScope := "http:" + targetName + ":*"
 		if isMCP {
 			policyScope = "mcp-http:" + targetName + ":*"
@@ -1798,6 +1823,10 @@ func (s *Server) controlledRESTRetry(
 	if polErr != nil {
 		// The run stays UNCERTAIN: the first attempt may have had its effect.
 		writePolicyDenied(w, targetName, target, existing.ID, polErr.Error(), retryParams)
+		return true
+	}
+	if g := s.ruleGate(r.Context(), existing); g != nil {
+		s.writeRuleRefusal(w, g, existing.ID)
 		return true
 	}
 	retryTok, gErr := s.guards.CheckExecutionAndAcquire(restoredReq, gp, retryParams)
@@ -2408,6 +2437,9 @@ func (s *Server) handleHTTPMCPProxy(w http.ResponseWriter, r *http.Request) {
 		if !s.enforceIFCSinkGuard(w, r, principal, targetName, target, rpcReq.Method, rawBody) {
 			return
 		}
+		if s.refusedByRules(w, r, principal, rules.SurfaceMCP, mcpCall(targetName, rawBody)) {
+			return
+		}
 		if isResponse {
 			peer := mcpPeer{s.tenantFromRequest(r), principal.actor(), targetName, strings.TrimSpace(r.Header.Get(protocol.HeaderMCPSessionID))}
 			if cerr := s.consumeServerRequest(r.Context(), peer, rpcReq.ID); cerr != nil {
@@ -2497,6 +2529,9 @@ func (s *Server) handleHTTPMCPProxy(w http.ResponseWriter, r *http.Request) {
 		}
 		w.Header().Set(protocol.HeaderProtocol, protocol.ProtocolVersion)
 		if !s.enforceIFCSinkGuard(w, r, principal, targetName, target, params.Name, rawBody) {
+			return
+		}
+		if s.refusedByRules(w, r, principal, rules.SurfaceMCP, mcpCall(targetName, rawBody)) {
 			return
 		}
 		rec, record := s.recordForShadow(w, r, principal, targetName, target.BaseURL, rawBody, true)
@@ -2670,6 +2705,9 @@ func (s *Server) handleHTTPMCPProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !s.registerAdmittedIntent(w, r.Context(), run, gc) {
+		return
+	}
+	if !s.admitByRules(w, r, run, gc) {
 		return
 	}
 

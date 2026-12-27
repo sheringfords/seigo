@@ -52,7 +52,8 @@ the two counts. The worst that a bad extension can do is to stop work.
 | `deny_if`, `require_approval_if`, rate and circuit limits | One match is enough to refuse or to hold |
 | Labels that a caller or harness reports | Joined to the ones on record. None is removed, and an unregistered one is refused |
 | Probe | "Absent" allows one controlled retry of the same run, under the same key, only after the time in which the first request can still arrive, and after every gate again. Without a clear answer the run stays `UNCERTAIN`. A `pivot` is never retried |
-| External test evidence, shadow rules, a second witness | Each can stop a promotion. None replaces a check of Seigo |
+| External test evidence, a second witness | Each can stop a promotion. None replaces a check of Seigo |
+| [Rules from interventions](shadow-rules.md) | Asked before the policy, on live calls and in shadow sessions. A match refuses, or in the mode `observe` is only counted. No answer of a rule lifts another check, and rules that cannot be read refuse |
 | Agent hints, such as MCP tool annotations and speculation | Not a reason to allow. `--trust-tool-annotations` of `seigo proxy` is the operator's exception, off by default |
 
 **Caller-chosen names may only narrow, never grant.** A name that arrives with a
