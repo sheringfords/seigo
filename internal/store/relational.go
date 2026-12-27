@@ -128,6 +128,9 @@ type RelationalStore interface {
 	ImportLegacyMemory(ctx context.Context, entries []MemoryEntryRow, fences []MemoryFenceRow) error
 
 	// Airlock tables (airlock_provenance, airlock_quarantines)
+	// UpsertProvenanceNode records where a run came from, once. A second record
+	// for the run changes nothing: a retry that names another parent or agent
+	// must not take the run out of the lineage that a quarantine follows.
 	UpsertProvenanceNode(ctx context.Context, row ProvenanceRow) error
 	ListProvenanceNodes(ctx context.Context) ([]ProvenanceRow, error)
 	UpsertQuarantines(ctx context.Context, rows []QuarantineRow) error

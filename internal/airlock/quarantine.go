@@ -181,12 +181,19 @@ func New(stateDir string) (*Airlock, error) {
 			return nil, err
 		}
 		a.stateFile = filepath.Join(stateDir, "airlock.json")
-		if data, err := os.ReadFile(a.stateFile); err == nil && len(data) > 0 {
-			var ps persistedState
-			if err := json.Unmarshal(data, &ps); err == nil {
-				normalizeState(&ps)
-				a.state = &ps
+		data, err := os.ReadFile(a.stateFile)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+		if err == nil {
+			// A file that cannot be read may hold a quarantine: starting without
+			// it would let the quarantined agent go on.
+			ps := newPersistedState()
+			if err := json.Unmarshal(data, ps); err != nil {
+				return nil, fmt.Errorf("airlock state %s: %w", a.stateFile, err)
 			}
+			normalizeState(ps)
+			a.state = ps
 		}
 	}
 	return a, nil
