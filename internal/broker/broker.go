@@ -27,8 +27,8 @@ var (
 )
 
 const (
-	maxSecretFileBytes = 64 * 1024
-	defaultVaultTTL    = 5 * time.Minute
+	maxSecretFileBytes  = 64 * 1024
+	defaultVaultTTL     = 5 * time.Minute
 	defaultVaultTimeout = 5 * time.Second
 )
 
