@@ -427,6 +427,29 @@ func TestServeInsecureLocalDev(t *testing.T) {
 	}
 }
 
+// Leading global --dsn before serve also emits the CLI secret warning.
+func TestServeGlobalDSNWarnsSecretFlag(t *testing.T) {
+	bin := buildSeigo(t)
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "seigo.yaml"), []byte(preflightYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	addr := freeAddr(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin, "--dsn", "postgres://user:canary@127.0.0.1:1/db?sslmode=disable",
+		"serve", "--state", filepath.Join(dir, "state"), "--listen", addr, "--insecure-local-dev")
+	cmd.Dir, cmd.Env = dir, cleanEnv()
+	out, _ := cmd.CombinedOutput()
+	got := string(out)
+	if !strings.Contains(got, "warning: --dsn: a secret on the command line") {
+		t.Errorf("missing --dsn warning:\n%s", got)
+	}
+	if strings.Contains(got, "canary") {
+		t.Errorf("warning leaked password:\n%s", got)
+	}
+}
+
 // seigo wrap passes the default on, and says what happens without one.
 func TestWrapPolicyDefault(t *testing.T) {
 	bin := buildSeigo(t)

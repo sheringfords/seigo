@@ -279,6 +279,129 @@ func TestOptions(t *testing.T) {
 	}
 }
 
+func TestTenantScopedSagaRoutes(t *testing.T) {
+	w := newWorld(t, false)
+	for _, c := range []struct {
+		path string
+		want string
+	}{
+		{"/api/changes/tenant%2Facme%2Ftx-1", "GET /v1/changes/tenant%2Facme%2Ftx-1"},
+		{"/api/changes/tenant%2Facme%2520corp%2Ftx-uncertain", "GET /v1/changes/tenant%2Facme%2520corp%2Ftx-uncertain"},
+		{"/api/changes/tenant%2Fa%252Fb%2Ftx%3A9", "GET /v1/changes/tenant%2Fa%252Fb%2Ftx:9"},
+		{"/api/changes/tx%3Adefault-1", "GET /v1/changes/tx:default-1"},
+	} {
+		w.got = nil
+		if r := w.do("GET", c.path, ""); r.Code != 200 || len(w.got) != 1 || w.got[0] != c.want {
+			t.Errorf("%s: %d %q, want %q", c.path, r.Code, w.got, c.want)
+		}
+	}
+	w.got = nil
+	for _, c := range [][3]string{
+		{"GET", "/api/changes/tenant/acme/tx-1", ""},
+		{"GET", "/api/changes/..", ""},
+		{"GET", "/api/changes/.", ""},
+		{"GET", "/api/changes/a%2Fb", ""},
+		{"GET", "/api/changes/tenant%2Facme%2F..", ""},
+		{"GET", "/api/changes/tenant%2F..%2Ftx-1", ""},
+		{"GET", "/api/changes/tenant%2Facme%2Ftx%2Fextra", ""},
+		{"GET", "/api/changes/tenant%2Fdefault%2Ftx-1", ""},
+		{"GET", "/api/changes/tenant%2Facme%2Ftx-1/proof", ""},
+		{"GET", "/api/changes/tenant%2Facme%2Ftx-1/receipt", ""},
+		{"POST", "/api/changes/tenant%2Facme%2Ftx-1/approve", `{}`},
+		{"POST", "/api/changes/tenant%2Facme%2Ftx-1/deny", `{"reason":"no"}`},
+	} {
+		if r := w.do(c[0], c[1], c[2]); r.Code < 400 {
+			t.Errorf("%s %s: %d", c[0], c[1], r.Code)
+		}
+	}
+	if len(w.got) != 0 {
+		t.Errorf("refused saga requests arrived: %q", w.got)
+	}
+}
+
+func TestRuleRoutesAndProtections(t *testing.T) {
+	w := newWorld(t, false)
+	for _, c := range []struct {
+		method, path, body, want string
+	}{
+		{"GET", "/api/rules/apps/billing", "", "GET /v1/shadow/rules?app=billing"},
+		{"GET", "/api/rules/apps/billing/summary", "", "GET /v1/shadow/rules/summary?app=billing"},
+		{"GET", "/api/rules/rule_1/catches", "", "GET /v1/shadow/rules/rule_1/catches"},
+		{"POST", "/api/rules/rule_1/mode", `{"mode":"observe"}`, `POST /v1/shadow/rules/rule_1/mode {"mode":"observe"}`},
+		{"POST", "/api/rules/rule_1/mode", `{"mode":"enforce"}`, `POST /v1/shadow/rules/rule_1/mode {"mode":"enforce"}`},
+		{"POST", "/api/rules/rule_1/false-rejects", `{"catch_id":"run_99"}`, `POST /v1/shadow/rules/rule_1/false-rejects {"catch_id":"run_99"}`},
+	} {
+		w.got = nil
+		if r := w.do(c.method, c.path, c.body); r.Code != 200 || len(w.got) != 1 || w.got[0] != c.want {
+			t.Errorf("%s %s: %d %q, want %q", c.method, c.path, r.Code, w.got, c.want)
+		}
+	}
+
+	// Refused routes, bad inputs, traversal, and arbitrary proxy attempts.
+	w.got = nil
+	for _, c := range [][3]string{
+		{"GET", "/api/rules/apps/..", ""},
+		{"GET", "/api/rules/apps/.", ""},
+		{"GET", "/api/rules/apps/billing/other", ""},
+		{"GET", "/api/rules/apps/billing?app=other", ""},
+		{"GET", "/api/rules/a%2Fb/catches", ""},
+		{"GET", "/api/rules/rule_1/mode", ""},
+		{"POST", "/api/rules/rule_1/mode", `{"mode":"bypass"}`},
+		{"POST", "/api/rules/rule_1/mode", `{}`},
+		{"POST", "/api/rules/rule_1/false-rejects", `{}`},
+		{"POST", "/api/rules/rule_1/false-rejects", `{"catch_id":"a\nb"}`},
+		{"POST", "/api/rules/rule_1/retire", `{}`},
+		{"POST", "/api/rules/a%2Fb/mode", `{"mode":"observe"}`},
+		{"POST", "/api/rules/rule_1/mode", `{"mode":"observe","extra":1}`},
+		{"DELETE", "/api/rules/rule_1", ""},
+	} {
+		if r := w.do(c[0], c[1], c[2]); r.Code < 400 {
+			t.Errorf("%s %s %s: %d", c[0], c[1], c[2], r.Code)
+		}
+	}
+
+	// Origin / Host / Sec-Fetch-Site / session checks on rule endpoints.
+	for _, h := range [][]string{
+		{"Origin", "https://evil.example"},
+		{"Origin", ""},
+		{"Host", "evil.example"},
+		{"Sec-Fetch-Site", "cross-site"},
+		{sessionHeader, ""},
+		{sessionHeader, "wrong"},
+	} {
+		if r := w.do("POST", "/api/rules/rule_1/mode", `{"mode":"observe"}`, h...); r.Code < 400 {
+			t.Errorf("POST rule mode with %v: %d", h, r.Code)
+		}
+		if h[0] == "Origin" && h[1] == "" {
+			continue
+		}
+		if r := w.do("GET", "/api/rules/apps/billing/summary", "", h...); r.Code < 400 {
+			t.Errorf("GET rule summary with %v: %d", h, r.Code)
+		}
+	}
+	if len(w.got) != 0 {
+		t.Errorf("refused rule requests arrived: %q", w.got)
+	}
+
+	// Read-only Studio allows reading rule summary/list/catches, refuses mode and false-rejects.
+	ro := newWorld(t, true)
+	for _, path := range []string{"/api/rules/apps/billing", "/api/rules/apps/billing/summary", "/api/rules/rule_1/catches"} {
+		if r := ro.do("GET", path, ""); r.Code != 200 {
+			t.Errorf("read-only GET %s: %d", path, r.Code)
+		}
+	}
+	ro.got = nil
+	if r := ro.do("POST", "/api/rules/rule_1/mode", `{"mode":"observe"}`); r.Code != 403 {
+		t.Errorf("read-only mode: %d", r.Code)
+	}
+	if r := ro.do("POST", "/api/rules/rule_1/false-rejects", `{"catch_id":"run_1"}`); r.Code != 403 {
+		t.Errorf("read-only false-rejects: %d", r.Code)
+	}
+	if len(ro.got) != 0 {
+		t.Errorf("read-only writes arrived: %q", ro.got)
+	}
+}
+
 func TestApp(t *testing.T) {
 	node, err := exec.LookPath("node")
 	if err != nil {

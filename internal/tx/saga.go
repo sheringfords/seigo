@@ -893,30 +893,44 @@ func (c *Coordinator) Get(txID string) (*Saga, error) {
 }
 
 // List returns all sagas sorted by txID.
-func (c *Coordinator) List() []*Saga {
+func (c *Coordinator) List() ([]*Saga, error) {
+	return c.ListFiltered(nil)
+}
+
+// ListFiltered returns all sagas whose txID matches accept (or all sagas when
+// accept is nil), sorted by txID. Rows rejected by accept are not decoded, so
+// a corrupt record outside the caller's scope does not fail the caller's list.
+func (c *Coordinator) ListFiltered(accept func(txID string) bool) ([]*Saga, error) {
 	if c.be != nil {
 		all, err := c.be.ListKV(context.Background(), kvNamespace)
 		if err != nil {
-			return nil
+			return nil, fmt.Errorf("list sagas: %w", err)
 		}
 		ids := make([]string, 0, len(all))
 		for id := range all {
+			if accept != nil && !accept(id) {
+				continue
+			}
 			ids = append(ids, id)
 		}
 		sort.Strings(ids)
 		out := make([]*Saga, 0, len(ids))
 		for _, id := range ids {
 			var s Saga
-			if json.Unmarshal(all[id], &s) == nil {
-				out = append(out, &s)
+			if err := json.Unmarshal(all[id], &s); err != nil {
+				return nil, fmt.Errorf("decode saga %q: %w", id, err)
 			}
+			out = append(out, &s)
 		}
-		return out
+		return out, nil
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	ids := make([]string, 0, len(c.sagas))
 	for id := range c.sagas {
+		if accept != nil && !accept(id) {
+			continue
+		}
 		ids = append(ids, id)
 	}
 	sort.Strings(ids)
@@ -924,7 +938,7 @@ func (c *Coordinator) List() []*Saga {
 	for _, id := range ids {
 		out = append(out, cloneSaga(c.sagas[id]))
 	}
-	return out
+	return out, nil
 }
 
 // VerifyProof verifies the Ed25519 hash-chained event log of a saga offline.
