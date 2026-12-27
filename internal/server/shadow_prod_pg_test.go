@@ -91,8 +91,11 @@ func TestShadowProductionPostgres(t *testing.T) {
 
 	// No database of the cluster may be open to every role.
 	exec(root, "REVOKE CONNECT ON DATABASE shop FROM PUBLIC", "GRANT CONNECT ON DATABASE postgres TO PUBLIC") // also after an earlier run
-	if r := w.do("agent", "POST", "/v1/shadow/sessions", `{"app":"billing"}`); r.code != 500 || !strings.Contains(r.Det, "REVOKE CONNECT") || strings.Contains(r.Det, "shop") {
-		t.Fatalf("clone in a cluster with open databases: %d %s", r.code, r.raw)
+	w.takeLog()
+	res := w.do("agent", "POST", "/v1/shadow/sessions", `{"app":"billing"}`)
+	logged := w.takeLog()
+	if res.code != 500 || !strings.Contains(res.Det, "The server log has the reason under reference ") || !strings.Contains(logged, "REVOKE CONNECT") || strings.Contains(logged, "shop") {
+		t.Fatalf("clone in a cluster with open databases: %d %s (log: %s)", res.code, res.raw, logged)
 	}
 	if l := leftovers(); l != "" {
 		t.Fatalf("a failed creation left %s", l)

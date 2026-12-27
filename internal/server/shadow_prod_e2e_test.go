@@ -79,6 +79,25 @@ func (p *paymentAPI) once(n int) bool {
 	return p.requests == n && len(p.keys) == n && p.badKey == 0
 }
 
+type shadowLogWriter struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (l *shadowLogWriter) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.Write(p)
+}
+
+func (l *shadowLogWriter) take() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	s := l.buf.String()
+	l.buf.Reset()
+	return s
+}
+
 type shadowWorld struct {
 	t       *testing.T
 	srv     *Server
@@ -88,8 +107,13 @@ type shadowWorld struct {
 	repo    string
 	db      string
 	seen    strings.Builder // everything the server ever answered
+	log     *shadowLogWriter
 	clockMu sync.Mutex
 	skew    time.Duration
+}
+
+func (w *shadowWorld) takeLog() string {
+	return w.log.take()
 }
 
 var shadowTokens = map[string]string{"agent": "tok-agent", "other-agent": "tok-agent2", "foreign-agent": "tok-foreign",
@@ -189,7 +213,8 @@ func newShadowWorld(t *testing.T) *shadowWorld {
 		}
 		return m
 	}
-	w.opts = Options{AllowLocalShadowVerify: true, Warnings: io.Discard, Config: w.cfg, Store: st, Identity: id, StateDir: stateDir, WorkDir: root, Now: w.now,
+	w.log = &shadowLogWriter{}
+	w.opts = Options{AllowLocalShadowVerify: true, Warnings: w.log, Config: w.cfg, Store: st, Identity: id, StateDir: stateDir, WorkDir: root, Now: w.now,
 		Auth: AuthConfig{AgentTokens: tok("agent", "other-agent", "foreign-agent"), OperatorTokens: tok("steward", "operator", "foreign-steward"),
 			PrincipalTenants: map[string]string{"foreign-agent": "acme", "foreign-steward": "acme", "agent": "default", "other-agent": "default",
 				"steward": "default", "operator": "default", "verifier-1": "default"}}}
