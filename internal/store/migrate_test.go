@@ -391,3 +391,40 @@ func TestCircuitClaimsCannotOvershoot(t *testing.T) {
 		}
 	})
 }
+
+// TestNewerSchemaIsRefused: a program does not open a database that a later
+// version has migrated, and leaves it as it is.
+func TestNewerSchemaIsRefused(t *testing.T) {
+	eachMigrationDB(t, func(t *testing.T, db migrationDB) {
+		last := sqliteMigrations()[len(sqliteMigrations())-1].version
+		if p := postgresMigrations(); p[len(p)-1].version != last {
+			t.Fatal("the two databases have different last versions")
+		}
+		// A missing earlier version must not be applied either.
+		for _, q := range []string{
+			`DELETE FROM schema_migrations WHERE version = 11`,
+			fmt.Sprintf(`INSERT INTO schema_migrations(version, applied_at) VALUES (%d, 'later')`, last+1),
+		} {
+			if err := db.exec(q); err != nil {
+				t.Fatal(err)
+			}
+		}
+		again, err := db.reopen()
+		if err == nil {
+			_ = again.Close()
+		}
+		if !errors.Is(err, ErrSchemaTooNew) {
+			t.Fatalf("a database of version %d was opened: %v", last+1, err)
+		}
+		if n := db.count(`SELECT COUNT(*) FROM schema_migrations WHERE version = 11`); n != 0 {
+			t.Fatal("the refused open migrated the database")
+		}
+		if err := db.exec(fmt.Sprintf(`DELETE FROM schema_migrations WHERE version = %d`, last+1)); err != nil {
+			t.Fatal(err)
+		}
+		if again, err = db.reopen(); err != nil {
+			t.Fatalf("the current version was refused: %v", err)
+		}
+		_ = again.Close()
+	})
+}
