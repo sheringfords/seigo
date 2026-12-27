@@ -729,7 +729,7 @@ func TestAmbiguousOutcomeIsNotRetried(t *testing.T) {
 	}{
 		{"dedupe", config.TargetConfig{Policy: &config.PolicyConfig{Default: config.DefaultAllow}, Effect: "idempotent", DedupeRetention: "24h"}, "", true, http.StatusConflict, 1},
 		{"dedupe, control", config.TargetConfig{Policy: &config.PolicyConfig{Default: config.DefaultAllow}, Effect: "idempotent", DedupeRetention: "24h"}, "", false, http.StatusOK, 2},
-		{"probe absent", config.TargetConfig{Policy: &config.PolicyConfig{Default: config.DefaultAllow}, Effect: "compensatable"}, reconcile.VerdictConfirmedAbsent, true, http.StatusConflict, 1},
+		{"probe absent", config.TargetConfig{Policy: &config.PolicyConfig{Default: config.DefaultAllow}, Effect: "compensatable", AllowTimedAbsentRetry: true}, reconcile.VerdictConfirmedAbsent, true, http.StatusConflict, 1},
 		{"probe absent, control", config.TargetConfig{Policy: &config.PolicyConfig{Default: config.DefaultAllow}, Effect: "compensatable", AllowTimedAbsentRetry: true}, reconcile.VerdictConfirmedAbsent, false, http.StatusOK, 2},
 		{"probe absent, no opt-in", config.TargetConfig{Policy: &config.PolicyConfig{Default: config.DefaultAllow}, Effect: "compensatable"}, reconcile.VerdictConfirmedAbsent, false, http.StatusConflict, 1},
 		{"probe committed", config.TargetConfig{Policy: &config.PolicyConfig{Default: config.DefaultAllow}, Effect: "compensatable"}, reconcile.VerdictConfirmedCommitted, true, http.StatusOK, 1},
