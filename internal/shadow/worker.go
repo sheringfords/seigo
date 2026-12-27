@@ -239,7 +239,7 @@ func (m *Manager) runOnWorker(ctx context.Context, app config.ShadowApp, s *Sess
 	if command && len(app.VerifyCommand) > 0 {
 		o.Command, o.TimeoutMS = app.VerifyCommand, limit.Milliseconds()
 		if o.InTree {
-			o.Protected = app.VerifierTestPaths
+			o.Protected = app.ProtectedPaths()
 		}
 	}
 	if len(o.Command) == 0 && job == nil {

@@ -69,6 +69,8 @@ type ShadowSummary struct {
 	Command  []string `json:"verify_command,omitempty"`
 	// TestPaths are the verifier_test_paths, which no candidate may change.
 	TestPaths []string `json:"verifier_test_paths,omitempty"`
+	// AbsentTestPaths are those that the repository need not have.
+	AbsentTestPaths []string `json:"verifier_absent_test_paths,omitempty"`
 }
 
 // SecretPlace is one place where a secret is expected. The value never appears.
@@ -202,7 +204,7 @@ func Explain(path string) (*Explanation, error) {
 	if c.Shadow != nil {
 		for _, name := range sortedKeys(c.Shadow.Apps) {
 			app := c.Shadow.Apps[name]
-			e.ShadowApps = append(e.ShadowApps, ShadowSummary{Name: name, Tenant: app.TenantID(), Stewards: app.Stewards, Command: app.VerifyCommand, TestPaths: app.VerifierTestPaths})
+			e.ShadowApps = append(e.ShadowApps, ShadowSummary{Name: name, Tenant: app.TenantID(), Stewards: app.Stewards, Command: app.VerifyCommand, TestPaths: app.VerifierTestPaths, AbsentTestPaths: app.VerifierAbsentTestPaths})
 			if app.Repository != "" && len(app.VerifierTestPaths) == 0 {
 				warn("shadow app %s: no verifier_test_paths, so a candidate may change the tests that judge it", name)
 			}

@@ -3,6 +3,7 @@ package testpaths
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -179,5 +180,13 @@ func TestFreeze(t *testing.T) {
 		if err == nil {
 			f.Thaw()
 		}
+	}
+}
+
+func TestUnmatched(t *testing.T) {
+	tree := map[string]Entry{"tests/a.py": {}, "sub/conftest.py": {}, "tools/check.sh": {}}
+	got, err := Unmatched([]string{"tests/", "conftest.py", "conftets.py", "/tools/check.sh", "/conftest.py", "tests/b.py"}, tree)
+	if err != nil || !slices.Equal(got, []string{"conftets.py", "/conftest.py", "tests/b.py"}) {
+		t.Errorf("%q %v", got, err)
 	}
 }

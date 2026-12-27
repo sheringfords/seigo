@@ -19,20 +19,21 @@ import (
 // This keeps the files honest, not the process: code under test that is loaded
 // into the test program can still change that program in memory.
 
-// ProtectedTests is what verifier_test_paths covered. Files 0 means that the
-// paths name nothing in the base, which may be a typing error.
+// ProtectedTests is what verifier_test_paths and verifier_absent_test_paths
+// covered. Files counts those in the base.
 type ProtectedTests struct {
 	Paths []string `json:"paths"`
 	Files int      `json:"files"`
 }
 
 // protectTests compares the protected files of the candidate's tree with those
-// of the base.
+// of the base. An entry that names nothing there protects nothing that the
+// operator meant, so it fails.
 func protectTests(ctx context.Context, app config.ShadowApp, r *Report, w *Witness) error {
-	if len(app.VerifierTestPaths) == 0 {
+	if len(app.ProtectedPaths()) == 0 {
 		return nil
 	}
-	set, err := testpaths.Parse(app.VerifierTestPaths)
+	set, err := testpaths.Parse(app.ProtectedPaths())
 	if err != nil {
 		return err
 	}
@@ -44,7 +45,15 @@ func protectTests(ctx context.Context, app config.ShadowApp, r *Report, w *Witne
 	if err != nil {
 		return err
 	}
-	r.Protected = &ProtectedTests{Paths: app.VerifierTestPaths, Files: set.Count(base)}
+	r.Protected = &ProtectedTests{Paths: app.ProtectedPaths(), Files: set.Count(base)}
+	missing, err := testpaths.Unmatched(app.VerifierTestPaths, base)
+	if err != nil {
+		return err
+	}
+	if len(missing) > 0 {
+		r.fail("verifier_test_paths names files that " + app.TargetRef + " does not have: " + testpaths.Summary(missing) +
+			". An operator must correct the path, or list it under verifier_absent_test_paths if it is meant to be missing")
+	}
 	if found := set.Compare(base, tree); len(found) > 0 {
 		r.fail("the candidate changes tests that only the operator may change (verifier_test_paths): " + testpaths.Summary(found))
 	}
@@ -57,7 +66,7 @@ var errTestFiles = errors.New("the protected test files are not those of the bas
 // writes for the base. A candidate's .gitattributes can change the bytes of a
 // file whose blob is unchanged.
 func sameTests(ctx context.Context, app config.ShadowApp, base, work string, r *Report) error {
-	set, err := testpaths.Parse(app.VerifierTestPaths)
+	set, err := testpaths.Parse(app.ProtectedPaths())
 	if err != nil || set.Empty() {
 		return err
 	}

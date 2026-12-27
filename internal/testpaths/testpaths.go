@@ -163,6 +163,21 @@ func (s Set) Count(tree map[string]Entry) int {
 	return n
 }
 
+// Unmatched returns the entries of list that name no file of the tree.
+func Unmatched(list []string, tree map[string]Entry) ([]string, error) {
+	var out []string
+	for _, p := range list {
+		s, err := Parse([]string{p})
+		if err != nil {
+			return nil, err
+		}
+		if s.Count(tree) == 0 {
+			out = append(out, p)
+		}
+	}
+	return out, nil
+}
+
 // Summary shortens a list of findings.
 func Summary(found []string) string {
 	const shown = 10
