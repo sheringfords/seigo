@@ -326,8 +326,11 @@ func TestShadowTemplateStoryPostgres(t *testing.T) {
 	})
 	refused := func(why string) {
 		t.Helper()
-		if r := p.do("agent", "POST", "/v1/shadow/sessions", `{"app":"billing"}`); r.code < 400 || !strings.Contains(string(r.raw), why) {
-			t.Errorf("%d %s, want %q", r.code, r.raw, why)
+		p.takeLog()
+		r := p.do("agent", "POST", "/v1/shadow/sessions", `{"app":"billing"}`)
+		logged := p.takeLog()
+		if r.code != 500 || !strings.Contains(r.Det, "The server log has the reason under reference ") || !strings.Contains(logged, why) {
+			t.Errorf("%d %s (log: %s), want %q in server log", r.code, r.raw, logged, why)
 			if r.Sess != nil { // later tests look for leftovers
 				p.act("agent", r.Sess.ID, "discard")
 			}
@@ -355,8 +358,11 @@ func TestShadowTemplateStoryPostgres(t *testing.T) {
 	p.run(p.prod, "ALTER TABLE invoices ADD COLUMN passing int")
 	refresh()
 	p.run(p.prod, "ALTER TABLE invoices DROP COLUMN passing")
-	if v := p.act("operator", r.Sess.ID, "verify"); v.code < 400 || !strings.Contains(string(v.raw), "another schema than production") {
-		t.Errorf("another template passed: %d %s", v.code, v.raw)
+	p.takeLog()
+	v := p.act("operator", r.Sess.ID, "verify")
+	logged := p.takeLog()
+	if v.code != 500 || !strings.Contains(v.Det, "The server log has the reason under reference ") || !strings.Contains(logged, "another schema than production") {
+		t.Errorf("another template passed: %d %s (log: %s)", v.code, v.raw, logged)
 	}
 	if l := p.leftovers(); strings.Contains(l, "seigo_verify") {
 		t.Errorf("left behind: %s", l)
