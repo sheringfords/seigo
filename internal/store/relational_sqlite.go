@@ -357,14 +357,7 @@ func (s *Store) UpsertProvenanceNode(ctx context.Context, row ProvenanceRow) err
 		_, err := conn.ExecContext(ctx, `
 			INSERT INTO airlock_provenance (id, agent_id, run_id, tx_id, parent_agent_id, parent_run_id, target, recorded_at)
 			VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-			ON CONFLICT(id) DO UPDATE SET
-				agent_id = excluded.agent_id,
-				run_id = excluded.run_id,
-				tx_id = excluded.tx_id,
-				parent_agent_id = excluded.parent_agent_id,
-				parent_run_id = excluded.parent_run_id,
-				target = excluded.target,
-				recorded_at = excluded.recorded_at`,
+			ON CONFLICT(id) DO NOTHING`,
 			row.ID, row.AgentID, row.RunID, row.TxID, row.ParentAgentID, row.ParentRunID, row.Target, row.RecordedAt,
 		)
 		return err

@@ -374,14 +374,7 @@ func (p *PostgresStore) UpsertProvenanceNode(ctx context.Context, row Provenance
 	_, err := p.pool.Exec(ctx, `
 		INSERT INTO airlock_provenance (id, agent_id, run_id, tx_id, parent_agent_id, parent_run_id, target, recorded_at)
 		VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
-		ON CONFLICT(id) DO UPDATE SET
-			agent_id = EXCLUDED.agent_id,
-			run_id = EXCLUDED.run_id,
-			tx_id = EXCLUDED.tx_id,
-			parent_agent_id = EXCLUDED.parent_agent_id,
-			parent_run_id = EXCLUDED.parent_run_id,
-			target = EXCLUDED.target,
-			recorded_at = EXCLUDED.recorded_at`,
+		ON CONFLICT(id) DO NOTHING`,
 		row.ID, row.AgentID, row.RunID, row.TxID, row.ParentAgentID, row.ParentRunID, row.Target, row.RecordedAt,
 	)
 	return err
