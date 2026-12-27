@@ -42,7 +42,7 @@ func TestPhase2AuthRoleSeparationSelfApprovalRedactionAndHTTPBoundaries(t *testi
 		Targets: map[string]config.TargetConfig{
 			"pay": {
 				BaseURL: upstream.URL,
-				Policy: &config.PolicyConfig{
+				Policy: &config.PolicyConfig{Default: config.DefaultAllow,
 					DenyIf:            config.StringList{"amount > 100000"},
 					RequireApprovalIf: config.StringList{"amount >= 5000"},
 					AutoApproveIf:     config.StringList{"amount < 5000"},

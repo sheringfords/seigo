@@ -70,7 +70,7 @@ func want(t *testing.T, out map[string]any, key, value string) {
 }
 
 func targets() map[string]config.TargetConfig {
-	return map[string]config.TargetConfig{"tools": {}, "bank": {RequireApproval: true}}
+	return map[string]config.TargetConfig{"tools": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}}, "bank": {RequireApproval: true}}
 }
 
 // Real gateway, server and store; the target is a stub.

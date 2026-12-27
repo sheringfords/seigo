@@ -40,6 +40,9 @@ func (p *Proxy) currentSnapshot(ctx context.Context, tool, actionName string) (a
 		return admission.Snapshot{}, err
 	}
 	pol := map[string]any{"read_only_tool": p.explicitRO[tool], "mutating_tool": p.explicitMut[tool]}
+	if p.policyDefault != "" {
+		pol["policy_default"] = p.policyDefault
+	}
 	if p.cfg != nil {
 		if t, ok := p.cfg.Targets[p.scope]; ok {
 			pol["target"] = admission.PolicyRevision(t)

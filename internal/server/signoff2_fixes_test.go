@@ -304,7 +304,7 @@ func TestWithheldToolsListLeavesNothing(t *testing.T) {
 // Medium 4: a run refused at its frontier, or whose frontier cannot be
 // claimed, does not use up its epoch approval.
 func TestStaleFrontierKeepsEpochApproval(t *testing.T) {
-	e := newPhaseBEnv(t, map[string]config.TargetConfig{"inventory": {}})
+	e := newPhaseBEnv(t, map[string]config.TargetConfig{"inventory": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}}})
 	ctx := context.Background()
 	for path, body := range map[string]string{"/v1/epochs/start": `{"session_id":"a"}`} {
 		e.req(t, http.MethodPost, path, "operator-test-token", body, nil)

@@ -130,7 +130,7 @@ func TestDoctorFirstOp(t *testing.T) {
 	run(2, "--server", "http://127.0.0.1:1")
 	run(2, "--target", "x1")
 
-	srv, world, _ := livetest.Start(t, map[string]config.TargetConfig{"crm": {}, "held": {RequireApproval: true}})
+	srv, world, _ := livetest.Start(t, map[string]config.TargetConfig{"crm": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}}, "held": {RequireApproval: true}})
 	key := filepath.Join(t.TempDir(), "other.pub")
 	other, _, err := proof.LoadOrCreateIdentity(t.TempDir())
 	if err != nil {

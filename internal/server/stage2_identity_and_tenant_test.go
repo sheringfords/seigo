@@ -196,7 +196,7 @@ func TestStage2_T01_T07_TenantUniquenessRFC9457AndRevokedReplayDenial(t *testing
 		Config: &config.Config{
 			Version: 1,
 			Targets: map[string]config.TargetConfig{
-				"api": {BaseURL: upstream.URL},
+				"api": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: upstream.URL},
 			},
 		},
 		// Tenancy is bound to the authenticated principal, never chosen by a header.

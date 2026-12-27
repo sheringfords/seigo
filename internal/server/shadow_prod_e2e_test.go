@@ -159,7 +159,7 @@ func newShadowWorld(t *testing.T) *shadowWorld {
 	w.cfg = &config.Config{Version: 1,
 		Targets: map[string]config.TargetConfig{"stripe": {BaseURL: w.api.URL, Effect: "idempotent", DedupeRetention: "24h",
 			SecretRefs: []config.SecretRef{{Name: "key", Provider: "env", Ref: "SHADOW_TEST_STRIPE_KEY", Header: "Authorization", Format: "Bearer {{secret}}"}},
-			Policy:     &config.PolicyConfig{DenyIf: []string{"amount > 5000"}}}},
+			Policy:     &config.PolicyConfig{Default: config.DefaultAllow, DenyIf: []string{"amount > 5000"}}}},
 		Shadow: &config.ShadowConfig{Apps: map[string]config.ShadowApp{
 			"billing": {Stewards: []string{"steward", "foreign-steward", "agent"}, Repository: w.repo, TargetRef: "refs/heads/main",
 				MigrationsDir: "migrations", VerifyCommand: []string{python, "-B", "-m", "unittest"}, Database: database, API: stripe},
@@ -604,7 +604,7 @@ func TestShadowPromotionAuthority(t *testing.T) {
 
 	// A server without authentication has no stewards.
 	open := w.opts
-	open.Auth = AuthConfig{}
+	open.Auth, open.InsecureLocalDev = AuthConfig{}, true
 	w.srv = New(open)
 	if r := w.do("", "POST", path+"/promote", ""); r.code != 403 || r.Err != "steward_required" {
 		t.Errorf("unauthenticated server: %d %s", r.code, r.raw)
@@ -626,7 +626,7 @@ func TestShadowPromotionRefusedWhenProductionMoved(t *testing.T) {
 		"invariant": {func(w *shadowWorld) { w.exec("UPDATE invoices SET amount_cents = 0 WHERE customer_id = 2") }, "promotion_refused"},
 		"policy": {func(w *shadowWorld) {
 			t := w.cfg.Targets["stripe"]
-			t.Policy = &config.PolicyConfig{DenyIf: []string{"amount > 6000"}}
+			t.Policy = &config.PolicyConfig{Default: config.DefaultAllow, DenyIf: []string{"amount > 6000"}}
 			w.cfg.Targets["stripe"] = t
 		}, "witness_invalid"},
 		"signing key": {func(w *shadowWorld) {

@@ -31,7 +31,7 @@ func TestMCPStdioRoundTrip(t *testing.T) {
 	cfg := &config.Config{
 		Version: 1,
 		Actions: map[string]config.Action{
-			"deploy.staging": {
+			"deploy.staging": {Policy: &config.PolicyConfig{Default: config.DefaultAllow},
 				Description: "Deploy staging",
 				Command:     "echo deployed {{.service}}",
 				VerifyCmd:   "echo verified {{.service}}",

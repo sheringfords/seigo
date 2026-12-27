@@ -40,9 +40,9 @@ func newLiveWorld(t *testing.T, change ...func(*config.Config)) *liveWorld {
 		t.Cleanup(s.Close)
 		return s.URL
 	}
-	w.cfg.Targets["mail"] = config.TargetConfig{BaseURL: serve(&w.mail, `{"ok":true}`)}
-	w.cfg.Targets["index"] = config.TargetConfig{BaseURL: w.cfg.Targets["mail"].BaseURL, Effect: "read_only", ReadOnlyRoutes: []string{"POST /search"}}
-	w.cfg.Targets["bank"] = config.TargetConfig{BaseURL: serve(&w.bank, `{"jsonrpc":"2.0","id":1,"result":{"content":[],"tools":[]}}`),
+	w.cfg.Targets["mail"] = config.TargetConfig{Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: serve(&w.mail, `{"ok":true}`)}
+	w.cfg.Targets["index"] = config.TargetConfig{Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: w.cfg.Targets["mail"].BaseURL, Effect: "read_only", ReadOnlyRoutes: []string{"POST /search"}}
+	w.cfg.Targets["bank"] = config.TargetConfig{Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: serve(&w.bank, `{"jsonrpc":"2.0","id":1,"result":{"content":[],"tools":[]}}`),
 		ToolEffects: map[string]string{"balance": "read_only"}, AgentFeedback: &config.AgentFeedbackConfig{Disclosure: config.DiscloseRuleID}}
 	api := []config.ShadowAPI{{Target: "mail", Allow: []string{"POST /*"}, MaxCalls: 5}, {Target: "bank", Allow: []string{"POST /", "POST /mcp"}, MaxCalls: 5}, {Target: "index", Allow: []string{"POST /search"}, MaxCalls: 5}}
 	w.cfg.Shadow.Apps["notify"] = config.ShadowApp{Stewards: []string{"steward"}, API: api}
@@ -304,7 +304,7 @@ func TestOnlyStewardsChangeRules(t *testing.T) {
 func TestLiveRulesOnlyTighten(t *testing.T) {
 	w := newLiveWorld(t, func(c *config.Config) {
 		b := c.Targets["bank"]
-		b.Policy = &config.PolicyConfig{DenyIf: []string{"amount > 5000"}, RequireApprovalIf: []string{"amount > 100"}}
+		b.Policy = &config.PolicyConfig{Default: config.DefaultAllow, DenyIf: []string{"amount > 5000"}, RequireApprovalIf: []string{"amount > 100"}}
 		c.Targets["bank"] = b
 	})
 	w.intervene("steward", "notify", toolIntent("transfer", `{"amount":1}`), `{"kind":"mcp_tool","mode":"observe"}`)
@@ -592,7 +592,7 @@ func TestLiveRuleBeforeRetry(t *testing.T) {
 	}))
 	t.Cleanup(lost.Close)
 	w := newLiveWorld(t, func(c *config.Config) {
-		c.Targets["mail"] = config.TargetConfig{BaseURL: lost.URL, Effect: "idempotent", DedupeRetention: "24h"}
+		c.Targets["mail"] = config.TargetConfig{Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: lost.URL, Effect: "idempotent", DedupeRetention: "24h"}
 	})
 	first := w.post("agent", "/send", `{"n":1}`)
 	if first.code == 200 || arrived.Load() != 1 {

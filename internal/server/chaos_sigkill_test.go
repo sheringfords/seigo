@@ -45,7 +45,7 @@ func TestChaosHelperSubprocess(t *testing.T) {
 	cfg := &config.Config{
 		Version: 1,
 		Targets: map[string]config.TargetConfig{
-			"pay": {BaseURL: upstreamURL, Timeout: "2s"},
+			"pay": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: upstreamURL, Timeout: "2s"},
 		},
 	}
 	srv := New(Options{
@@ -166,7 +166,7 @@ func TestStage2_T02_RealOSSIGKILLMidCommitAndRestart(t *testing.T) {
 	// Advance clock past lease expiry so leader Sweep transitions expired DISPATCHED -> UNCERTAIN.
 	future := time.Now().UTC().Add(5 * time.Minute)
 	restarted := New(Options{
-		Config:   &config.Config{Version: 1, Targets: map[string]config.TargetConfig{"pay": {BaseURL: upstream.URL}}},
+		Config:   &config.Config{Version: 1, Targets: map[string]config.TargetConfig{"pay": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: upstream.URL}}},
 		Store:    st,
 		Identity: id,
 		StateDir: stateDir,

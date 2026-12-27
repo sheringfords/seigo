@@ -133,7 +133,7 @@ func pay(args string, meta ...string) string {
 }
 
 func gated(deny, approve string) config.TargetConfig {
-	return config.TargetConfig{Policy: &config.PolicyConfig{DenyIf: config.StringList{deny}, RequireApprovalIf: config.StringList{approve}}}
+	return config.TargetConfig{Policy: &config.PolicyConfig{Default: config.DefaultAllow, DenyIf: config.StringList{deny}, RequireApprovalIf: config.StringList{approve}}}
 }
 
 // TestStdioRefusalIsStable: a refused call gets the same answer every time, and
@@ -281,7 +281,7 @@ func TestStdioUnknownTool(t *testing.T) {
 // is settled, and never while it is open.
 func TestStdioOccurrences(t *testing.T) {
 	w := newStdioWorld(t)
-	target := config.TargetConfig{}
+	target := config.TargetConfig{Policy: &config.PolicyConfig{Default: config.DefaultAllow}}
 	a := w.session(target, pay(`{"n":1}`), pay(`{"n":1}`), pay(`{"n":1}`, "1"), pay(`{"n":1}`, "3"), pay(`{"n":1}`, "2"), pay(`{"n":1}`, "2"), pay(`{"n":1}`, "3"),
 		pay(`{"n":1}`, "0"), pay(`{"n":1}`, `"2"`), pay(`{"n":1}`, `null`), pay(`{"n":1}`, `1.5`))
 	if !a[3].says("fix_call", "occurrence_gap") || a[4].Result.IsError || a[6].Result.IsError || len(w.sent) != 3 {
@@ -316,13 +316,13 @@ func TestStdioOccurrences(t *testing.T) {
 func TestStdioFailedCallIsReplayed(t *testing.T) {
 	w := newStdioWorld(t)
 	w.answer = func(string) string { return `"error":{"code":-7,"message":"no funds"}` }
-	for _, a := range w.session(config.TargetConfig{}, pay(`{"n":1}`), pay(`{"n":1}`)) {
+	for _, a := range w.session(config.TargetConfig{Policy: &config.PolicyConfig{Default: config.DefaultAllow}}, pay(`{"n":1}`), pay(`{"n":1}`)) {
 		if a.Error == nil || a.Error.Code != -7 {
 			t.Errorf("error: %s", a.raw)
 		}
 	}
 	w.answer = func(string) string { return `"result":{"isError":true,"content":[{"type":"text","text":"no funds"}]}` }
-	for _, a := range w.session(config.TargetConfig{}, pay(`{"n":2}`), pay(`{"n":2}`)) {
+	for _, a := range w.session(config.TargetConfig{Policy: &config.PolicyConfig{Default: config.DefaultAllow}}, pay(`{"n":2}`), pay(`{"n":2}`)) {
 		if !a.Result.IsError || a.Result.Content[0]["text"] != "no funds" {
 			t.Errorf("isError: %s", a.raw)
 		}
@@ -336,7 +336,7 @@ func TestStdioFailedCallIsReplayed(t *testing.T) {
 // the same call is sent once the breaker closes.
 func TestStdioPauseEnds(t *testing.T) {
 	w := newStdioWorld(t)
-	target := config.TargetConfig{Policy: &config.PolicyConfig{MaxOpenUncertain: 1}}
+	target := config.TargetConfig{Policy: &config.PolicyConfig{Default: config.DefaultAllow, MaxOpenUncertain: 1}}
 	w.answer = func(string) string { return `"result":null` }
 	w.session(target, pay(`{"n":1}`))
 	w.answer = func(string) string { return `"result":{}` }
@@ -364,7 +364,7 @@ func TestStdioPauseEnds(t *testing.T) {
 // null id.
 func TestStdioFaultsAreFramed(t *testing.T) {
 	w := newStdioWorld(t)
-	a := w.session(config.TargetConfig{}, `hello`, `{"jsonrpc":"2.0","method":"tools/call","params":{"name":"pay"}}`, `{"jsonrpc":"2.0","id":4,"method":"resources/read"}`)
+	a := w.session(config.TargetConfig{Policy: &config.PolicyConfig{Default: config.DefaultAllow}}, `hello`, `{"jsonrpc":"2.0","method":"tools/call","params":{"name":"pay"}}`, `{"jsonrpc":"2.0","id":4,"method":"resources/read"}`)
 	if string(a[0].ID) != "null" || string(a[1].ID) != "null" || string(a[2].ID) != "4" || a[0].Error == nil || a[2].Error == nil || len(w.sent) != 0 {
 		t.Fatalf("%+v", a)
 	}
@@ -373,7 +373,7 @@ func TestStdioFaultsAreFramed(t *testing.T) {
 // TestStdioStripeStampIsReserved: see reconcile.CheckReservedMetadata.
 func TestStdioStripeStampIsReserved(t *testing.T) {
 	w := newStdioWorld(t)
-	target := config.TargetConfig{Reconcile: &config.ReconcileConfig{Driver: "stripe", Resource: "refunds"}}
+	target := config.TargetConfig{Policy: &config.PolicyConfig{Default: config.DefaultAllow}, Reconcile: &config.ReconcileConfig{Driver: "stripe", Resource: "refunds"}}
 	a := w.session(target, pay(`{"metadata":{"seigo_key":""}}`), pay(`{"metadata":{"order":"7"}}`))
 	if !a[0].says("fix_call", "invalid_request") || a[1].Result.IsError || len(w.sent) != 1 {
 		t.Fatalf("sent %v: %s", w.sent, a[0].raw)
@@ -385,7 +385,7 @@ func TestStdioProxyHasOneClock(t *testing.T) {
 	w := newStdioWorld(t)
 	at := time.Date(2031, 5, 6, 7, 8, 9, 0, time.UTC)
 	w.now = func() time.Time { return at }
-	w.session(config.TargetConfig{}, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"pay","arguments":{"amount":1}}}`)
+	w.session(config.TargetConfig{Policy: &config.PolicyConfig{Default: config.DefaultAllow}}, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"pay","arguments":{"amount":1}}}`)
 	runs, err := w.st.ListRuns(t.Context(), 1)
 	if err != nil || len(runs) != 1 {
 		t.Fatalf("%+v %v", runs, err)
@@ -408,7 +408,7 @@ func TestStdioProxyHasOneClock(t *testing.T) {
 // allow_tools also covers tools that count as read-only.
 func TestStdioAllowTools(t *testing.T) {
 	w := newStdioWorld(t)
-	target := config.TargetConfig{AllowTools: config.AllowList{"other"}}
+	target := config.TargetConfig{Policy: &config.PolicyConfig{Default: config.DefaultAllow}, AllowTools: config.AllowList{"other"}}
 	for name, effects := range map[string]map[string]string{"write": nil, "read": {"pay": "read_only"}} {
 		target.ToolEffects = effects
 		if a := w.session(target, pay(`{"amount":1}`))[0]; !a.says("choose_other_approach", "tool_not_allowed") || len(w.sent) != 0 {

@@ -184,6 +184,25 @@ func (c *Config) LeaselessTargets() []string {
 	return out
 }
 
+// UndecidedDefaults names the targets and actions whose policy does not say what
+// happens to a call that no rule matches. Such a call is refused.
+func (c *Config) UndecidedDefaults() []string {
+	var out []string
+	add := func(what string, p *PolicyConfig, requireApproval bool) {
+		if !requireApproval && (p == nil || p.Default == "") {
+			out = append(out, what)
+		}
+	}
+	for name, t := range c.Targets {
+		add("target "+name, t.Policy, t.RequireApproval)
+	}
+	for name, a := range c.Actions {
+		add("action "+name, a.Policy, a.RequireApproval)
+	}
+	slices.Sort(out)
+	return out
+}
+
 // StringList unmarshals either a single YAML string or a YAML sequence of strings.
 type StringList []string
 
@@ -213,6 +232,12 @@ func (s *StringList) UnmarshalYAML(value *yaml.Node) error {
 // PolicyConfig defines deterministic parameter-aware threshold rules, rate limits,
 // and circuit-breaker limits (no arbitrary code eval).
 type PolicyConfig struct {
+	// Default decides about a call that no rule matched: deny, require_approval
+	// or allow. Without it (and without a policy) such a call is refused, unless
+	// require_approval: true says that an operator decides. It never overrides
+	// deny_if, grants or allowlists.
+	Default string `yaml:"default,omitempty" json:"Default,omitempty"` // omitempty: no revision changes with an upgrade
+
 	DenyIf            StringList `yaml:"deny_if,omitempty"`
 	RequireApprovalIf StringList `yaml:"require_approval_if,omitempty"`
 	AutoApproveIf     StringList `yaml:"auto_approve_if,omitempty"`
@@ -221,6 +246,13 @@ type PolicyConfig struct {
 	MaxOpenUncertain  int        `yaml:"max_open_uncertain,omitempty"`
 	GlobalCircuit     bool       `yaml:"global_circuit,omitempty"`
 }
+
+// Values of PolicyConfig.Default.
+const (
+	DefaultDeny            = "deny"
+	DefaultRequireApproval = "require_approval"
+	DefaultAllow           = "allow"
+)
 
 // SecretRef declares a zero-secret credential resolved exclusively inside
 // seigo serve and injected only after all RFC-001/002/003 gates pass.
@@ -471,6 +503,7 @@ targets:
   default:
     base_url: http://` + StarterTargetAddr + `
     policy:
+      default: allow                          # without it, what no rule matches is refused
       require_approval_if: ["amount > 100"]   # an operator decides
       deny_if: ["amount > 1000"]              # never sent
     # Seigo adds the credential from its own environment. Agents never see it.
@@ -485,6 +518,7 @@ actions:
     command: 'printf "%s\n" "$SEIGO_RUN_ID" >> .seigo/example.log'
     verify_cmd: 'grep -Fxq "$SEIGO_RUN_ID" .seigo/example.log'
     timeout: "5s"
+    policy: { default: allow }
 `
 }
 
@@ -579,6 +613,9 @@ func (c *Config) Validate() error {
 		if err := validatePolicyConfig("circuit_breaker", c.CircuitBreaker); err != nil {
 			return err
 		}
+		if c.CircuitBreaker.Default != "" {
+			return errors.New("circuit_breaker only limits and has no default: set policy.default of each target or action")
+		}
 	}
 	for name, tgt := range c.Targets {
 		if !validActionName.MatchString(name) {
@@ -657,6 +694,11 @@ func validateSecretRefs(scope string, refs []SecretRef) error {
 }
 
 func validatePolicyConfig(scope string, p *PolicyConfig) error {
+	switch p.Default {
+	case "", DefaultDeny, DefaultRequireApproval, DefaultAllow:
+	default:
+		return fmt.Errorf("%s: policy default %q must be deny, require_approval or allow", scope, p.Default)
+	}
 	if strings.TrimSpace(p.Window) != "" {
 		d, err := time.ParseDuration(strings.TrimSpace(p.Window))
 		if err != nil || d <= 0 {

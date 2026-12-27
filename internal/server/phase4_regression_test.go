@@ -43,8 +43,8 @@ func TestPhase4_C2_ProductionDispatchGuards(t *testing.T) {
 	cfg := &config.Config{
 		Version: 1,
 		Targets: map[string]config.TargetConfig{
-			"api": {BaseURL: upstream.URL},
-			"mcp": {BaseURL: upstream.URL},
+			"api": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: upstream.URL},
+			"mcp": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: upstream.URL},
 		},
 	}
 	srv := New(Options{

@@ -62,12 +62,16 @@ type Options struct {
 	Engine        *engine.Engine
 	Notifier      *alert.Notifier
 	Auth          AuthConfig
-	MaxBodyBytes  int64
-	WorkDir       string
-	StateDir      string
-	BackendKind   string
-	Version       string
-	Drivers       map[string]reconcile.Driver
+	// InsecureLocalDev makes everybody an operator while Auth names nobody.
+	// Without it such a server refuses every request. The caller must bind a
+	// loopback address only.
+	InsecureLocalDev bool
+	MaxBodyBytes     int64
+	WorkDir          string
+	StateDir         string
+	BackendKind      string
+	Version          string
+	Drivers          map[string]reconcile.Driver
 	// PendingStaleAfter overrides store.DefaultPendingStaleAfter (tests).
 	PendingStaleAfter time.Duration
 	// HTTPClient overrides the outbound HTTP client (used by RFC-005 DST).
@@ -113,6 +117,7 @@ type Server struct {
 	allowCNOnly  bool
 	trustedProxy bool
 	allowShell   bool
+	insecure     bool // no authentication, by --insecure-local-dev
 	// allowShadowVerify permits the unsandboxed shadow verify command.
 	allowShadowVerify bool
 	dpop              *lease.DPoPVerifier
@@ -240,6 +245,7 @@ func New(opts Options) *Server {
 		engine:        eng,
 		notifier:      opts.Notifier,
 		auth:          opts.Auth,
+		insecure:      opts.InsecureLocalDev && !opts.Auth.Enabled() && !opts.RequireDPoP,
 		maxBodyBytes:  maxBody,
 		ownerID:       ownerID,
 		pendingStaleAfter: func() time.Duration {
@@ -470,11 +476,15 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"status": "unhealthy", "error": "the store does not answer"})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "backend": s.backendKind})
+	body := map[string]any{"status": "ok", "backend": s.backendKind}
+	if s.insecure {
+		body["insecure_local_dev"] = true
+	}
+	writeJSON(w, http.StatusOK, body)
 }
 
 func (s *Server) handleDeepHealth(w http.ResponseWriter, r *http.Request) {
-	if s.auth.Enabled() {
+	if !s.insecure {
 		if _, ok := s.requireRole(w, r, RoleOperator); !ok {
 			return
 		}
@@ -1353,7 +1363,7 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 	// H-1: Key rate limits and circuit breaker by target scope (never variable path/query).
 	policyScope := "http:" + targetName + ":*"
 	if s.cfg.CircuitBreaker != nil {
-		if _, err := policy.EvaluateAt(r.Context(), s.now(), s.store, policyScope, s.cfg.CircuitBreaker, params, false); err != nil {
+		if err := policy.EvaluateLimits(r.Context(), s.now(), s.store, policyScope, s.cfg.CircuitBreaker, params); err != nil {
 			s.pauseRun(w, r.Context(), run, err)
 			return
 		}
@@ -1716,7 +1726,7 @@ func (s *Server) handleExistingRESTRun(
 			policyScope = "mcp-http:" + targetName + ":*"
 		}
 		if s.cfg.CircuitBreaker != nil {
-			if _, err := policy.EvaluateAt(r.Context(), s.now(), s.store, policyScope, s.cfg.CircuitBreaker, retryParams, false); err != nil {
+			if err := policy.EvaluateLimits(r.Context(), s.now(), s.store, policyScope, s.cfg.CircuitBreaker, retryParams); err != nil {
 				writeCircuitOpen(w, existing.ID)
 				return
 			}
@@ -2720,7 +2730,7 @@ func (s *Server) handleHTTPMCPProxy(w http.ResponseWriter, r *http.Request) {
 	// H-1: Enforce global circuit breaker AND target policy keyed by target scope.
 	policyScope := "mcp-http:" + targetName + ":*"
 	if s.cfg.CircuitBreaker != nil {
-		if _, err := policy.EvaluateAt(r.Context(), s.now(), s.store, policyScope, s.cfg.CircuitBreaker, argParams, false); err != nil {
+		if err := policy.EvaluateLimits(r.Context(), s.now(), s.store, policyScope, s.cfg.CircuitBreaker, argParams); err != nil {
 			s.pauseRun(w, r.Context(), run, err)
 			return
 		}

@@ -57,8 +57,8 @@ func (w *shadowWorld) withReplay(change ...func(*config.ShadowReplay)) {
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	w.cfg.Targets["billing-api"] = config.TargetConfig{BaseURL: "http://" + addr}
-	w.cfg.Targets["billing-mcp"] = config.TargetConfig{BaseURL: "http://" + addr + "/mcp", ToolEffects: map[string]string{"customer": "read_only"}}
+	w.cfg.Targets["billing-api"] = config.TargetConfig{Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: "http://" + addr}
+	w.cfg.Targets["billing-mcp"] = config.TargetConfig{Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: "http://" + addr + "/mcp", ToolEffects: map[string]string{"customer": "read_only"}}
 	replay := config.ShadowReplay{ServeCommand: []string{python, "-B", "server.py"}, Capture: []string{"billing-api", "billing-mcp"},
 		IgnoreJSONPaths: []string{"$..generated_at"}, SensitiveFields: []string{"name"}, MaxSamples: 10}
 	for _, f := range change {
@@ -631,7 +631,7 @@ func TestShadowCaptureDoesNotChangeTheAnswer(t *testing.T) {
 		_, _ = io.WriteString(rw, `"`+big+`"`)
 	}))
 	defer up.Close()
-	w.cfg.Targets["app"] = config.TargetConfig{BaseURL: up.URL}
+	w.cfg.Targets["app"] = config.TargetConfig{Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: up.URL}
 	w.app("support", func(a *config.ShadowApp) {
 		a.Replay = &config.ShadowReplay{ServeCommand: []string{"true"}, Capture: []string{"app"}}
 	})

@@ -85,7 +85,12 @@ func TestREADMEQuickstart(t *testing.T) {
 			t.Errorf("no %q in the output", want)
 		}
 	}
-	if strings.Contains(out, "call 3:") || strings.Contains(out, "warning:") || t.Failed() {
+	// One user runs everything here, which is what the only warning is about.
+	warnings := strings.Count(out, "warning:")
+	if !strings.Contains(out, "warning: it is not verified that agents run as another OS user") {
+		t.Error("the server does not say that the agent shares its OS user")
+	}
+	if strings.Contains(out, "call 3:") || warnings != 1 || t.Failed() {
 		t.Errorf("script:\n%s\noutput:\n%s", text, out)
 	}
 	if mcp, err := os.ReadFile(filepath.Join(dir, "seigo-demo", ".mcp.json")); err != nil || !strings.Contains(string(mcp), `"default"`) {

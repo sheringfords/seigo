@@ -142,13 +142,14 @@ func storedPolicyParams(inputs map[string]string, body []byte) (map[string]any, 
 	return req.Params, err
 }
 
-// storedPolicyDeny applies the deny rules in force now to a stored request.
+// storedPolicyDeny applies the policy in force now to a stored request. It
+// refuses what the policy refuses; what needs an approval passes.
 func storedPolicyDeny(target config.TargetConfig, inputs map[string]string, body []byte) (map[string]any, error) {
 	params, err := storedPolicyParams(inputs, body)
 	if err != nil {
 		return nil, fmt.Errorf("%w: the stored request cannot be read: %v", policy.ErrPolicyDenied, err)
 	}
-	_, err = policy.EvaluateDeny(target.Policy, params)
+	_, err = policy.Decide(target.Policy, params, target.RequireApproval)
 	return params, err
 }
 

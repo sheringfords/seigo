@@ -45,7 +45,7 @@ func TestProbeSteeringCannotCauseDoubleExecution(t *testing.T) {
 	defer srv.Close()
 
 	eng, _ := newTestEngine(t, map[string]config.Action{
-		"charge.create": {
+		"charge.create": {Policy: &config.PolicyConfig{Default: config.DefaultAllow},
 			// --path-as-is is NOT passed: curl normalises x/../101 to /101.
 			Command: `curl -fsS -X POST ` + srv.URL + `/charges/{{.id}}`,
 			Timeout: "5s",
@@ -74,7 +74,7 @@ func TestProbeSteeringCannotCauseDoubleExecution(t *testing.T) {
 
 	// An input the operator did not declare in probe_inputs is invisible.
 	eng2, _ := newTestEngine(t, map[string]config.Action{
-		"charge.create": {
+		"charge.create": {Policy: &config.PolicyConfig{Default: config.DefaultAllow},
 			Command: `curl -fsS -X POST ` + srv.URL + `/charges/{{.id}}`, Timeout: "5s",
 			Reconcile: &config.ReconcileConfig{Driver: "http", URL: srv.URL + "/charges/{{.id}}", JSONField: "status", JSONEquals: "committed"},
 		},
@@ -93,7 +93,7 @@ func TestInlineApprovalRecordedForPolicyRule(t *testing.T) {
 	eng, _ := newTestEngine(t, map[string]config.Action{
 		"db.migrate": {
 			Command: "true", Timeout: "5s",
-			Policy: &config.PolicyConfig{RequireApprovalIf: config.StringList{`env == "prod"`}},
+			Policy: &config.PolicyConfig{Default: config.DefaultAllow, RequireApprovalIf: config.StringList{`env == "prod"`}},
 		},
 	})
 	res, err := eng.Run(context.Background(), engine.RunRequest{
@@ -109,7 +109,7 @@ func TestInlineApprovalRecordedForPolicyRule(t *testing.T) {
 
 // Round 5 B1-C1: the CLI (engine.Run) path rejects reserved input keys.
 func TestCLIRejectsReservedInputs(t *testing.T) {
-	eng, _ := newTestEngine(t, map[string]config.Action{"a.b": {Command: "true", Timeout: "5s"}})
+	eng, _ := newTestEngine(t, map[string]config.Action{"a.b": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, Command: "true", Timeout: "5s"}})
 	if _, err := eng.Run(context.Background(), engine.RunRequest{ActionName: "a.b", IdempotencyKey: "k", Inputs: map[string]string{"_http_url": "x"}}); err == nil {
 		t.Fatal("reserved key accepted on the CLI path")
 	}
@@ -118,7 +118,7 @@ func TestCLIRejectsReservedInputs(t *testing.T) {
 // Round 5 B1-M1: a creator that crashed while its run was PENDING (nothing
 // dispatched, no lease held) no longer bricks the idempotency key.
 func TestCrashedPendingCreatorDoesNotBrickKey(t *testing.T) {
-	eng, _ := newTestEngine(t, map[string]config.Action{"a.b": {Command: "true", Timeout: "5s"}})
+	eng, _ := newTestEngine(t, map[string]config.Action{"a.b": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, Command: "true", Timeout: "5s"}})
 	eng.PendingStaleAfter = time.Nanosecond
 	inputs := map[string]string{"x": "1"}
 	hash, _ := proof.HashInputs(inputs)
@@ -142,7 +142,7 @@ func TestCircuitLimitHoldsForSimultaneousRuns(t *testing.T) {
 	log := filepath.Join(t.TempDir(), "log")
 	eng, _ := newTestEngine(t, map[string]config.Action{"slow.write": {
 		Command: "echo start >> " + log + " && sleep 0.3 && echo end >> " + log, Timeout: "10s",
-		Policy: &config.PolicyConfig{MaxOpenUncertain: 1},
+		Policy: &config.PolicyConfig{Default: config.DefaultAllow, MaxOpenUncertain: 1},
 	}})
 	run := func(i int) error {
 		_, err := eng.Run(context.Background(), engine.RunRequest{ActionName: "slow.write", IdempotencyKey: fmt.Sprint("k", i)})
@@ -184,7 +184,7 @@ func TestCircuitLimitHoldsForSimultaneousRuns(t *testing.T) {
 // refuses another one again and again. The lease has calls for both.
 func TestCircuitRefusalCostsNoLeaseCall(t *testing.T) {
 	eng, dir := newTestEngine(t, map[string]config.Action{"wait": {
-		Command: "touch started; while [ ! -e go ]; do sleep 0.02; done", Timeout: "20s", Policy: &config.PolicyConfig{MaxOpenUncertain: 1},
+		Command: "touch started; while [ ! -e go ]; do sleep 0.02; done", Timeout: "20s", Policy: &config.PolicyConfig{Default: config.DefaultAllow, MaxOpenUncertain: 1},
 	}})
 	l, err := lease.NewManagerWithBackend(eng.Identity, eng.Store).Issue(lease.Lease{AllowedActions: []string{"wait"}, MaxCalls: 2,
 		ExpiresAt: time.Now().Add(time.Hour).UTC().Format(time.RFC3339Nano)})

@@ -37,7 +37,7 @@ func TestRFC004AndRFC006ServerWiring(t *testing.T) {
 		Version: 1,
 		Actions: map[string]config.Action{},
 		Targets: map[string]config.TargetConfig{
-			"web": {
+			"web": {Policy: &config.PolicyConfig{Default: config.DefaultAllow},
 				BaseURL: upstream.URL,
 				Effect:  "read_only",
 				IFC: &config.IFCConfig{
@@ -45,7 +45,7 @@ func TestRFC004AndRFC006ServerWiring(t *testing.T) {
 					OutputLabels: []string{"untrusted_web"},
 				},
 			},
-			"webhook": {
+			"webhook": {Policy: &config.PolicyConfig{Default: config.DefaultAllow},
 				BaseURL: upstream.URL,
 				IFC: &config.IFCConfig{
 					SinkClass:      "external_http",

@@ -88,7 +88,7 @@ func TestServerSharesGuardKernel(t *testing.T) {
 	}
 	defer st.Close()
 	for name, eng := range map[string]*engine.Engine{"own": nil, "handed in": engine.New(&config.Config{Version: 1}, st, id, dir)} {
-		s := New(Options{Store: st, Identity: id, StateDir: dir, WorkDir: dir, Engine: eng, Warnings: &bytes.Buffer{}})
+		s := New(Options{InsecureLocalDev: true, Store: st, Identity: id, StateDir: dir, WorkDir: dir, Engine: eng, Warnings: &bytes.Buffer{}})
 		if g := s.engine.Guards; g == nil || g.Airlock != s.airlock || g.Concurrency != s.concurrency {
 			t.Errorf("%s: two guard kernels in one process", name)
 		}

@@ -54,6 +54,7 @@ actions:
   write:
     command: '{post}/"$SEIGO_IDEMPOTENCY_KEY"'
     timeout: 1s
+    policy: {{ default: allow }}
   gated:
     command: '{post}/approved'
     require_approval: true

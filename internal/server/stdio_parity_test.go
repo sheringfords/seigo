@@ -153,8 +153,8 @@ func TestStdioKeyMatchesSDKVectors(t *testing.T) {
 			continue
 		}
 		n++
-		e := newPhaseBEnv(t, map[string]config.TargetConfig{"svc": {}})
-		got := e.stdio(t, proxy.Options{Scope: scope, Principal: k.Principal},
+		e := newPhaseBEnv(t, map[string]config.TargetConfig{"svc": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}}})
+		got := e.stdio(t, proxy.Options{PolicyDefault: config.DefaultAllow, Scope: scope, Principal: k.Principal},
 			`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"`+k.Tool+`","arguments":`+k.Arguments+`}}`)
 		e.wantStdio(t, got[0], `"ok":true`, 1)
 		if run := e.latestRun(t); run.IdempotencyKey != k.Key {
@@ -175,20 +175,20 @@ func TestStdioKeyIsSharedWithHTTPMCP(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Run("http first", func(t *testing.T) {
-		e := newPhaseBEnv(t, map[string]config.TargetConfig{"svc": {}})
+		e := newPhaseBEnv(t, map[string]config.TargetConfig{"svc": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}}})
 		if st, _ := e.req(t, http.MethodPost, "/mcp/svc", "agent-test-token", stdioRefund, nil); st != http.StatusOK {
 			t.Fatalf("http call %d", st)
 		}
 		if k := e.latestRun(t).IdempotencyKey; k != want {
 			t.Fatalf("http key %s", k)
 		}
-		e.wantStdio(t, e.stdio(t, proxy.Options{Principal: "worker"}, stdioRefund)[0], "idempotency_conflict", 1)
+		e.wantStdio(t, e.stdio(t, proxy.Options{PolicyDefault: config.DefaultAllow, Principal: "worker"}, stdioRefund)[0], "idempotency_conflict", 1)
 		// Another principal has another key.
-		e.wantStdio(t, e.stdio(t, proxy.Options{}, stdioRefund)[0], `"ok":true`, 2)
+		e.wantStdio(t, e.stdio(t, proxy.Options{PolicyDefault: config.DefaultAllow}, stdioRefund)[0], `"ok":true`, 2)
 	})
 	t.Run("stdio first", func(t *testing.T) {
-		e := newPhaseBEnv(t, map[string]config.TargetConfig{"svc": {}})
-		e.wantStdio(t, e.stdio(t, proxy.Options{Principal: "worker"}, stdioRefund)[0], `"ok":true`, 1)
+		e := newPhaseBEnv(t, map[string]config.TargetConfig{"svc": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}}})
+		e.wantStdio(t, e.stdio(t, proxy.Options{PolicyDefault: config.DefaultAllow, Principal: "worker"}, stdioRefund)[0], `"ok":true`, 1)
 		if k := e.latestRun(t).IdempotencyKey; k != want {
 			t.Fatalf("stdio key %s", k)
 		}
@@ -205,7 +205,7 @@ func TestStdioKeyIsSharedWithHTTPMCP(t *testing.T) {
 // A run left UNCERTAIN under the pre-v1 key is found after the upgrade and
 // not sent again under a new key.
 func TestStdioFindsRunUnderLegacyKey(t *testing.T) {
-	e := newPhaseBEnv(t, map[string]config.TargetConfig{"svc": {}})
+	e := newPhaseBEnv(t, map[string]config.TargetConfig{"svc": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}}})
 	const crash = `{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"crash","arguments":{"order":"o-1"}}}`
 	legacy, err := identity.ForMCPTool("svc", "crash", json.RawMessage(`{"order":"o-1"}`))
 	if err != nil {
@@ -218,9 +218,9 @@ func TestStdioFindsRunUnderLegacyKey(t *testing.T) {
 	if _, created, err := e.s.store.CreateRunWithEventIfNotExists(t.Context(), e.s.identity, run, store.AdmittedEvent(run, "old-proxy")); err != nil || !created {
 		t.Fatalf("%v %v", created, err)
 	}
-	e.wantStdio(t, e.stdio(t, proxy.Options{}, crash)[0], "blocked_blind_replay", 0)
+	e.wantStdio(t, e.stdio(t, proxy.Options{PolicyDefault: config.DefaultAllow}, crash)[0], "blocked_blind_replay", 0)
 	// A different call has no legacy run and is sent.
-	e.stdio(t, proxy.Options{}, strings.Replace(crash, "o-1", "o-2", 1))
+	e.stdio(t, proxy.Options{PolicyDefault: config.DefaultAllow}, strings.Replace(crash, "o-1", "o-2", 1))
 	if n, k := e.applied.Load(), e.latestRun(t).IdempotencyKey; n != 1 || !strings.HasPrefix(k, protocol.KeyPrefixDerived) {
 		t.Fatalf("control: applied %d, key %s", n, k)
 	}
@@ -231,10 +231,10 @@ func TestStdioFindsRunUnderLegacyKey(t *testing.T) {
 func TestStdioSnapshotDriftRefused(t *testing.T) {
 	withPolicy := func(expr string) *config.Config {
 		return &config.Config{Version: 1, Targets: map[string]config.TargetConfig{"svc": {BaseURL: "http://127.0.0.1:1",
-			Policy: &config.PolicyConfig{DenyIf: config.StringList{expr}}}}}
+			Policy: &config.PolicyConfig{Default: config.DefaultAllow, DenyIf: config.StringList{expr}}}}}
 	}
 	opts := func(cfg *config.Config) proxy.Options {
-		return proxy.Options{Config: cfg, Guard: guard.Request{ResourceKey: "R"}}
+		return proxy.Options{Config: cfg, PolicyDefault: config.DefaultAllow, Guard: guard.Request{ResourceKey: "R"}}
 	}
 	refused := func(t *testing.T, e *phaseBEnv, run store.RunRecord, reply, field string) {
 		t.Helper()
@@ -253,12 +253,12 @@ func TestStdioSnapshotDriftRefused(t *testing.T) {
 		_ = e.s.concurrency.Abort(tok)
 	}
 	t.Run("policy", func(t *testing.T) {
-		e := newPhaseBEnv(t, map[string]config.TargetConfig{"svc": {}})
+		e := newPhaseBEnv(t, map[string]config.TargetConfig{"svc": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}}})
 		run := e.parkStdio(t, opts(withPolicy("amount > 10")))
 		refused(t, e, run, e.stdio(t, opts(withPolicy("amount > 99")), stdioRefund)[0], "policy_rev")
 	})
 	t.Run("tool definition", func(t *testing.T) {
-		e := newPhaseBEnv(t, map[string]config.TargetConfig{"svc": {}})
+		e := newPhaseBEnv(t, map[string]config.TargetConfig{"svc": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}}})
 		e.stdio(t, opts(nil), stdioList)
 		run := e.parkStdio(t, opts(nil))
 		e.mu.Lock()
@@ -267,7 +267,7 @@ func TestStdioSnapshotDriftRefused(t *testing.T) {
 		refused(t, e, run, e.stdio(t, opts(nil), stdioList, stdioRefund)[1], "tool_schema_hash")
 	})
 	t.Run("unchanged", func(t *testing.T) {
-		e := newPhaseBEnv(t, map[string]config.TargetConfig{"svc": {}})
+		e := newPhaseBEnv(t, map[string]config.TargetConfig{"svc": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}}})
 		e.stdio(t, opts(nil), stdioList)
 		e.parkStdio(t, opts(withPolicy("amount > 10")))
 		e.wantStdio(t, e.stdio(t, opts(withPolicy("amount > 10")), stdioList, stdioRefund)[1], `"ok":true`, 1)
@@ -277,11 +277,11 @@ func TestStdioSnapshotDriftRefused(t *testing.T) {
 // A retry that the gate refuses leaves the run UNCERTAIN: the first attempt
 // may have been applied.
 func TestStdioRefusedRetryStaysUncertain(t *testing.T) {
-	e := newPhaseBEnv(t, map[string]config.TargetConfig{"svc": {}})
+	e := newPhaseBEnv(t, map[string]config.TargetConfig{"svc": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}}})
 	const crash = `{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"crash","arguments":{"amount":5}}}`
 	cfg := func(expr string) *config.Config {
 		return &config.Config{Version: 1, Targets: map[string]config.TargetConfig{"svc": {BaseURL: "http://127.0.0.1:1", Effect: string(config.EffectIdempotent), DedupeRetention: "24h",
-			Policy: &config.PolicyConfig{DenyIf: config.StringList{expr}}}}}
+			Policy: &config.PolicyConfig{Default: config.DefaultAllow, DenyIf: config.StringList{expr}}}}}
 	}
 	e.stdio(t, proxy.Options{Config: cfg("amount > 10")}, crash)
 	run := e.latestRun(t)
@@ -293,7 +293,7 @@ func TestStdioRefusedRetryStaysUncertain(t *testing.T) {
 		t.Fatalf("state %s: %s", got.State, got.ErrorSummary)
 	}
 	// Control: under the admitted policy the idempotent call is retried.
-	e = newPhaseBEnv(t, map[string]config.TargetConfig{"svc": {}})
+	e = newPhaseBEnv(t, map[string]config.TargetConfig{"svc": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}}})
 	e.stdio(t, proxy.Options{Config: cfg("amount > 10")}, crash)
 	e.stdio(t, proxy.Options{Config: cfg("amount > 10")}, crash)
 	if n := e.applied.Load(); n != 2 {
@@ -312,10 +312,10 @@ func (e *phaseBEnv) operator(t *testing.T, path, body string, want int) {
 // and once the epoch is abandoned it is never sent.
 func TestStdioEpochAbandonmentRefused(t *testing.T) {
 	inEpoch := func(session string, ep uint64) proxy.Options {
-		return proxy.Options{Guard: guard.Request{SessionID: session, Epoch: ep, BranchID: "main", ResourceKey: "R"}}
+		return proxy.Options{PolicyDefault: config.DefaultAllow, Guard: guard.Request{SessionID: session, Epoch: ep, BranchID: "main", ResourceKey: "R"}}
 	}
 	t.Run("rollback between claim and send", func(t *testing.T) {
-		e := newPhaseBEnv(t, map[string]config.TargetConfig{"svc": {}})
+		e := newPhaseBEnv(t, map[string]config.TargetConfig{"svc": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}}})
 		e.operator(t, "/v1/epochs/start", `{"session_id":"s1"}`, http.StatusCreated)
 		o := inEpoch("s1", 1)
 		o.Store = &afterClaim{e.s.store, func() {
@@ -329,7 +329,7 @@ func TestStdioEpochAbandonmentRefused(t *testing.T) {
 	// The ledger alone refuses: a crash between the ledger update and the
 	// tracker fork leaves the tracker at the old epoch.
 	t.Run("ledger only", func(t *testing.T) {
-		e := newPhaseBEnv(t, map[string]config.TargetConfig{"svc": {}})
+		e := newPhaseBEnv(t, map[string]config.TargetConfig{"svc": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}}})
 		e.operator(t, "/v1/epochs/start", `{"session_id":"s2"}`, http.StatusCreated)
 		o := inEpoch("s2", 1)
 		o.Store = &afterClaim{e.s.store, func() {
@@ -340,7 +340,7 @@ func TestStdioEpochAbandonmentRefused(t *testing.T) {
 		e.wantStdio(t, e.stdio(t, o, stdioRefund)[0], "epoch_abandoned", 0)
 	})
 	t.Run("rollback cancels a parked run", func(t *testing.T) {
-		e := newPhaseBEnv(t, map[string]config.TargetConfig{"svc": {}})
+		e := newPhaseBEnv(t, map[string]config.TargetConfig{"svc": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}}})
 		e.operator(t, "/v1/epochs/start", `{"session_id":"s3"}`, http.StatusCreated)
 		run := e.parkStdio(t, inEpoch("s3", 1))
 		if run.Inputs["_seigo_epoch"] != "1" || run.Inputs["_seigo_epoch_branch"] != "main" {
@@ -355,7 +355,7 @@ func TestStdioEpochAbandonmentRefused(t *testing.T) {
 		}
 	})
 	t.Run("sent in the current epoch", func(t *testing.T) {
-		e := newPhaseBEnv(t, map[string]config.TargetConfig{"svc": {}})
+		e := newPhaseBEnv(t, map[string]config.TargetConfig{"svc": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}}})
 		e.operator(t, "/v1/epochs/start", `{"session_id":"s4"}`, http.StatusCreated)
 		e.wantStdio(t, e.stdio(t, inEpoch("s4", 1), stdioRefund)[0], `"ok":true`, 1)
 		run := e.latestRun(t)
@@ -369,7 +369,7 @@ func TestStdioEpochAbandonmentRefused(t *testing.T) {
 		}
 	})
 	t.Run("stale frontier", func(t *testing.T) {
-		e := newPhaseBEnv(t, map[string]config.TargetConfig{"svc": {}})
+		e := newPhaseBEnv(t, map[string]config.TargetConfig{"svc": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}}})
 		e.operator(t, "/v1/epochs/start", `{"session_id":"s5"}`, http.StatusCreated)
 		o := inEpoch("s5", 1)
 		o.Store = &afterClaim{e.s.store, func() {
@@ -383,23 +383,23 @@ func TestStdioEpochAbandonmentRefused(t *testing.T) {
 
 // A tools/list that cannot be recorded is not shown to the client.
 func TestStdioUnreadableToolsListWithheld(t *testing.T) {
-	e := newPhaseBEnv(t, map[string]config.TargetConfig{"svc": {}})
+	e := newPhaseBEnv(t, map[string]config.TargetConfig{"svc": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}}})
 	e.tools = `"none"`
-	got := e.stdio(t, proxy.Options{}, stdioList)[0]
+	got := e.stdio(t, proxy.Options{PolicyDefault: config.DefaultAllow}, stdioList)[0]
 	if !strings.Contains(got, "-32603") || strings.Contains(got, `"tools":`) {
 		t.Fatal(got)
 	}
 	e.tools = `[]`
-	if got := e.stdio(t, proxy.Options{}, stdioList)[0]; !strings.Contains(got, `"tools":[]`) {
+	if got := e.stdio(t, proxy.Options{PolicyDefault: config.DefaultAllow}, stdioList)[0]; !strings.Contains(got, `"tools":[]`) {
 		t.Fatal(got)
 	}
 }
 
 // The proxy cannot be started into another tenant's namespace.
 func TestStdioRefusesTenantNamespaces(t *testing.T) {
-	e := newPhaseBEnv(t, map[string]config.TargetConfig{"svc": {}})
+	e := newPhaseBEnv(t, map[string]config.TargetConfig{"svc": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}}})
 	for _, g := range []guard.Request{{SessionID: "tenant/b/s1"}, {ResourceKey: "tenant/b/R"}, {ResourceKey: guard.CheckpointLockPrefix + "s1"}} {
-		if _, err := proxy.New(proxy.Options{Store: e.s.store, Identity: e.s.identity, Guard: g}); err == nil {
+		if _, err := proxy.New(proxy.Options{PolicyDefault: config.DefaultAllow, Store: e.s.store, Identity: e.s.identity, Guard: g}); err == nil {
 			t.Fatalf("accepted %+v", g)
 		}
 	}

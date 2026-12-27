@@ -125,15 +125,12 @@ func (s *Server) shadowWorker(id string) (uint64, string, error) {
 	return e.Incarnation, e.JKT, nil
 }
 
+// denyByPolicy refuses a call of a promotion that the target's policy refuses.
+// The steward's promotion is the approval that the policy may ask for; it does
+// not stand in for a policy that allows nothing.
 func denyByPolicy(t config.TargetConfig, params map[string]any) error {
-	res, err := policy.EvaluateDeny(t.Policy, params)
-	if err != nil {
-		return err
-	}
-	if res.Decision == policy.DecisionDeny {
-		return errors.New("denied by the target's policy")
-	}
-	return nil
+	_, err := policy.Decide(t.Policy, params, t.RequireApproval)
+	return err
 }
 
 func (s *Server) registerShadowRoutes() {

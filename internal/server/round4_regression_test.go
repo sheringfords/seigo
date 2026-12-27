@@ -56,11 +56,11 @@ func TestRound4_N1_40RoundConcurrentSameKeyRace(t *testing.T) {
 			"gated": {BaseURL: upstream.URL, RequireApproval: true},
 			"denied": {
 				BaseURL: upstream.URL,
-				Policy:  &config.PolicyConfig{DenyIf: config.StringList{"amount > 100"}},
+				Policy:  &config.PolicyConfig{Default: config.DefaultAllow, DenyIf: config.StringList{"amount > 100"}},
 			},
 		},
 	}
-	srv := New(Options{Config: cfg, Store: st, Identity: id, WorkDir: dir, StateDir: dir})
+	srv := New(Options{InsecureLocalDev: true, Config: cfg, Store: st, Identity: id, WorkDir: dir, StateDir: dir})
 	ts := httptest.NewServer(srv)
 	defer ts.Close()
 
@@ -169,7 +169,7 @@ func TestRound4_N2_CompensationNeverRotatesPastUncertainAttempt(t *testing.T) {
 	cfg := &config.Config{
 		Version: 1,
 		Actions: map[string]config.Action{
-			"refund": {Command: "sleep 0.25", VerifyCmd: "true", Timeout: "40ms"},
+			"refund": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, Command: "sleep 0.25", VerifyCmd: "true", Timeout: "40ms"},
 		},
 	}
 	eng := engine.New(cfg, st, id, dir)
@@ -242,12 +242,12 @@ func TestRound4_H6_M4_M5_M6_ReconciliationRedaction_StdioRetry_QuarantineTx_DupK
 		Targets: map[string]config.TargetConfig{
 			"api": {
 				BaseURL: upstream.URL,
-				Policy:  &config.PolicyConfig{DenyIf: config.StringList{"a.b.c > 100"}},
+				Policy:  &config.PolicyConfig{Default: config.DefaultAllow, DenyIf: config.StringList{"a.b.c > 100"}},
 			},
-			"secretprobe": {BaseURL: upstream.URL},
+			"secretprobe": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: upstream.URL},
 		},
 	}
-	srv := New(Options{
+	srv := New(Options{InsecureLocalDev: true,
 		Config: cfg, Store: st, Identity: id, WorkDir: dir, StateDir: dir,
 		Drivers: map[string]reconcile.Driver{
 			"secretprobe": &reconcile.HTTPDriver{
@@ -320,7 +320,7 @@ func TestRound4_H6_M4_M5_M6_ReconciliationRedaction_StdioRetry_QuarantineTx_DupK
 	if err != nil {
 		t.Fatal(err)
 	}
-	p, err := proxy.New(proxy.Options{
+	p, err := proxy.New(proxy.Options{PolicyDefault: config.DefaultAllow,
 		Scope:    "stdio_retry",
 		Store:    st,
 		Identity: id,

@@ -65,6 +65,9 @@ type Options struct {
 	// mcp_passthrough_methods, when the config has a target named Scope).
 	// Any other method except tools/call is refused with -32601.
 	PassthroughMethods []string
+	// PolicyDefault is the policy default of tools for which Config says
+	// nothing: deny, require_approval or allow. Empty means deny.
+	PolicyDefault string
 	// Now overrides the clock of recorded times, of the epoch ledger and of
 	// the waiting times. Dispatch leases keep the clock of the machine.
 	Now func() time.Time
@@ -98,11 +101,13 @@ type Proxy struct {
 	trustHints  bool
 	methods     protocol.MCPMethodAllowlist
 	principal   string
-	epochs      *admission.Epochs
-	rules       *rules.Engine // nil: the store holds no rules
-	catches     *backlog.Queue
-	warnings    io.Writer
-	downstream  []string // command of the downstream server; set before Serve
+	// policyDefault fills in where the configuration says nothing.
+	policyDefault string
+	epochs        *admission.Epochs
+	rules         *rules.Engine // nil: the store holds no rules
+	catches       *backlog.Queue
+	warnings      io.Writer
+	downstream    []string // command of the downstream server; set before Serve
 
 	metaMu       sync.RWMutex
 	toolReadOnly map[string]bool // populated from downstream tools/list annotations.readOnlyHint
@@ -164,6 +169,11 @@ func New(opts Options) (*Proxy, error) {
 	if principal == "" {
 		principal = protocol.UnauthenticatedPrincipal
 	}
+	switch opts.PolicyDefault {
+	case "", config.DefaultDeny, config.DefaultRequireApproval, config.DefaultAllow:
+	default:
+		return nil, fmt.Errorf("policy default %q must be deny, require_approval or allow", opts.PolicyDefault)
+	}
 	now := func() time.Time {
 		if opts.Now != nil {
 			return opts.Now().UTC()
@@ -171,29 +181,30 @@ func New(opts Options) (*Proxy, error) {
 		return time.Now().UTC()
 	}
 	p := &Proxy{
-		now:          now,
-		scope:        scope,
-		store:        opts.Store,
-		identity:     opts.Identity,
-		workDir:      opts.WorkDir,
-		cfg:          opts.Config,
-		baseGuard:    baseGuard,
-		guards:       guard.New(opts.Store, opts.Identity),
-		ownerID:      fmt.Sprintf("mcp-%d-%s", os.Getpid(), newRunID()),
-		callTimeout:  timeout,
-		drivers:      opts.Drivers,
-		notifier:     opts.Notifier,
-		explicitRO:   ro,
-		explicitMut:  mut,
-		trustHints:   opts.TrustToolAnnotations,
-		methods:      methods,
-		principal:    principal,
-		epochs:       &admission.Epochs{Store: opts.Store, Identity: opts.Identity, Ledger: &epoch.Coordinator{KV: opts.Store, Now: now}},
-		rules:        newRuleEngine(opts),
-		catches:      &backlog.Queue{Warnings: opts.Warnings, What: "rule catch"},
-		warnings:     opts.Warnings,
-		toolReadOnly: make(map[string]bool),
-		activeRuns:   make(map[string]struct{}),
+		now:           now,
+		scope:         scope,
+		store:         opts.Store,
+		identity:      opts.Identity,
+		workDir:       opts.WorkDir,
+		cfg:           opts.Config,
+		baseGuard:     baseGuard,
+		guards:        guard.New(opts.Store, opts.Identity),
+		ownerID:       fmt.Sprintf("mcp-%d-%s", os.Getpid(), newRunID()),
+		callTimeout:   timeout,
+		drivers:       opts.Drivers,
+		notifier:      opts.Notifier,
+		explicitRO:    ro,
+		explicitMut:   mut,
+		trustHints:    opts.TrustToolAnnotations,
+		methods:       methods,
+		principal:     principal,
+		policyDefault: opts.PolicyDefault,
+		epochs:        &admission.Epochs{Store: opts.Store, Identity: opts.Identity, Ledger: &epoch.Coordinator{KV: opts.Store, Now: now}},
+		rules:         newRuleEngine(opts),
+		catches:       &backlog.Queue{Warnings: opts.Warnings, What: "rule catch"},
+		warnings:      opts.Warnings,
+		toolReadOnly:  make(map[string]bool),
+		activeRuns:    make(map[string]struct{}),
 	}
 	p.epochs.NowUTC = p.nowUTC
 	return p, nil
@@ -755,9 +766,18 @@ func (p *Proxy) toolRules(toolName, actionName string) config.EffectRules {
 func (p *Proxy) resolveToolPolicy(actionName, toolName string) (gp config.GuardPolicy, localPol *config.PolicyConfig, requireApproval bool) {
 	effect := p.toolEffect(toolName, actionName)
 	defer func() {
-		// RFC-002: pivot effects always require approval and a resource fence.
+		// RFC-002: pivot effects always require a resource fence. They always
+		// require approval too, but only for what the policy does not refuse, so
+		// callers check ForceApproval after the policy.
 		gp = guard.ApplyEffect(gp, effect)
-		requireApproval = requireApproval || p.toolRules(toolName, actionName).ForceApproval
+		if p.policyDefault != "" && !requireApproval && (localPol == nil || localPol.Default == "") {
+			pol := config.PolicyConfig{}
+			if localPol != nil {
+				pol = *localPol
+			}
+			pol.Default = p.policyDefault
+			localPol = &pol
+		}
 	}()
 	var globalGP, localGP *config.GuardPolicy
 	if p.cfg != nil {
@@ -937,27 +957,25 @@ func (p *Proxy) handleMutatingToolCall(
 	// Enforce global circuit breaker AND per-tool/target policy if configured (H-1/M-e/N-1).
 	policyScope := "mcp:" + p.scope + ":*"
 	if p.cfg != nil && p.cfg.CircuitBreaker != nil {
-		if _, err := policy.Evaluate(ctx, p.store, policyScope, p.cfg.CircuitBreaker, argParams, false); err != nil {
+		if err := policy.EvaluateLimits(ctx, time.Now(), p.store, policyScope, p.cfg.CircuitBreaker, argParams); err != nil {
 			return p.pauseRun(ctx, reqID, run, err)
 		}
 	}
-	if localPol != nil || requireApproval || p.cfg != nil && p.cfg.RiskClassifierURL != "" {
-		polRes, err := p.evaluate(ctx, run, policyScope, params.Name, localPol, argParams, requireApproval)
-		if errors.Is(err, policy.ErrCircuitBreakerOpen) {
-			return p.pauseRun(ctx, reqID, run, err)
+	polRes, err := p.evaluate(ctx, run, policyScope, params.Name, localPol, argParams, requireApproval)
+	if errors.Is(err, policy.ErrCircuitBreakerOpen) {
+		return p.pauseRun(ctx, reqID, run, err)
+	}
+	if err != nil {
+		if uErr := p.refuseRun(ctx, run, engine.StatePending, err.Error()); uErr != nil {
+			return toolErrorResponse(reqID, map[string]any{"error": fmt.Sprintf("persist policy failure: %v", uErr), "run_id": run.ID})
 		}
-		if err != nil {
-			if uErr := p.refuseRun(ctx, run, engine.StatePending, err.Error()); uErr != nil {
-				return toolErrorResponse(reqID, map[string]any{"error": fmt.Sprintf("persist policy failure: %v", uErr), "run_id": run.ID})
-			}
-			return p.denied(reqID, run.ID, err.Error(), localPol, argParams)
-		}
-		if p.toolRules(params.Name, actionName).ForceApproval {
-			polRes.Decision = policy.DecisionRequireApproval
-		}
-		if polRes.Decision == policy.DecisionRequireApproval {
-			return p.hold(ctx, reqID, run, localPol, polRes)
-		}
+		return p.denied(reqID, run.ID, err.Error(), localPol, argParams)
+	}
+	if p.toolRules(params.Name, actionName).ForceApproval {
+		polRes.Decision = policy.DecisionRequireApproval
+	}
+	if polRes.Decision == policy.DecisionRequireApproval {
+		return p.hold(ctx, reqID, run, localPol, polRes)
 	}
 
 	// Persist authorized event BEFORE claiming DISPATCHED and forwarding.
@@ -1143,24 +1161,22 @@ func (p *Proxy) handleExistingProxyRun(
 		}
 		policyScope := "mcp:" + p.scope + ":*"
 		if p.cfg != nil && p.cfg.CircuitBreaker != nil {
-			if _, err := policy.Evaluate(ctx, p.store, policyScope, p.cfg.CircuitBreaker, argParams, false); err != nil {
+			if err := policy.EvaluateLimits(ctx, time.Now(), p.store, policyScope, p.cfg.CircuitBreaker, argParams); err != nil {
 				return toolErrorResponse(reqID, map[string]any{"error": feedback.CodeCircuitOpen, "run_id": existing.ID})
 			}
 		}
-		if localPol != nil || requireApproval || p.cfg != nil && p.cfg.RiskClassifierURL != "" {
-			polRes, err := p.evaluate(ctx, existing, policyScope, params.Name, localPol, argParams, requireApproval)
-			if errors.Is(err, policy.ErrCircuitBreakerOpen) {
-				return toolErrorResponse(reqID, map[string]any{"error": feedback.CodeCircuitOpen, "run_id": existing.ID})
-			}
-			if err != nil {
-				return p.denied(reqID, existing.ID, err.Error(), localPol, argParams)
-			}
-			if p.toolRules(params.Name, existing.ActionName).ForceApproval {
-				polRes.Decision = policy.DecisionRequireApproval
-			}
-			if polRes.Decision == policy.DecisionRequireApproval {
-				return p.hold(ctx, reqID, existing, localPol, polRes)
-			}
+		polRes, err := p.evaluate(ctx, existing, policyScope, params.Name, localPol, argParams, requireApproval)
+		if errors.Is(err, policy.ErrCircuitBreakerOpen) {
+			return toolErrorResponse(reqID, map[string]any{"error": feedback.CodeCircuitOpen, "run_id": existing.ID})
+		}
+		if err != nil {
+			return p.denied(reqID, existing.ID, err.Error(), localPol, argParams)
+		}
+		if p.toolRules(params.Name, existing.ActionName).ForceApproval {
+			polRes.Decision = policy.DecisionRequireApproval
+		}
+		if polRes.Decision == policy.DecisionRequireApproval {
+			return p.hold(ctx, reqID, existing, localPol, polRes)
 		}
 		fenceTok, refund, gErr := p.guards.CheckExecutionWithRefund(restoredReq, gp, argParams)
 		if gErr != nil {
@@ -1385,10 +1401,10 @@ func (p *Proxy) controlledProxyRetry(
 	authEv proof.Event,
 ) rpcMessage {
 	// M-4/M-7: Re-enforce persisted guards with per-target/tool GuardPolicy and MinLockTTL before retry.
-	gp, localPol, _ := p.resolveToolPolicy(existing.ActionName, params.Name)
+	gp, localPol, requireApproval := p.resolveToolPolicy(existing.ActionName, params.Name)
 	// Round 5 B1-H3: a retry is a new dispatch; the stored arguments must
 	// satisfy the policy in force now.
-	if _, polErr := policy.EvaluateDeny(localPol, policy.ParamsFromJSON(params.Arguments)); polErr != nil {
+	if _, polErr := policy.Decide(localPol, policy.ParamsFromJSON(params.Arguments), requireApproval); polErr != nil {
 		return toolErrorResponse(reqID, map[string]any{
 			"error": "policy_denied", "detail": "retry refused: " + polErr.Error(),
 			"run_id": existing.ID, "state": existing.State,

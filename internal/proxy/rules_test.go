@@ -31,7 +31,7 @@ func TestStdioRules(t *testing.T) {
 	look := func(n string) string {
 		return `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"look","arguments":{"n":` + n + `}}}`
 	}
-	target := config.TargetConfig{ToolEffects: map[string]string{"look": "read_only"}}
+	target := config.TargetConfig{Policy: &config.PolicyConfig{Default: config.DefaultAllow}, ToolEffects: map[string]string{"look": "read_only"}}
 
 	// The rules hold although no app of the tenant is configured, or none at all.
 	for i, apps := range []*config.ShadowConfig{nil, {Apps: map[string]config.ShadowApp{"app": {Tenant: "acme"}}}} {
@@ -102,7 +102,7 @@ func TestStdioCountersNeverDelayACall(t *testing.T) {
 	be := stalled{w.st, make(chan struct{}, 100)}
 	w.be, w.warn = be, text
 	start := time.Now()
-	a := w.session(config.TargetConfig{}, pay(`{"n":1}`), pay(`{"n":2}`))
+	a := w.session(config.TargetConfig{Policy: &config.PolicyConfig{Default: config.DefaultAllow}}, pay(`{"n":1}`), pay(`{"n":2}`))
 	if a[0].Result.IsError || a[1].Result.IsError || len(w.sent) != 2 {
 		t.Fatalf("%s %s", a[0].raw, a[1].raw)
 	}

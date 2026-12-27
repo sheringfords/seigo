@@ -40,9 +40,9 @@ func TestT12_BusinessIntentBlocksReplannedRefundOnRESTRoute(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg := &config.Config{Version: 1, Actions: map[string]config.Action{}, Targets: map[string]config.TargetConfig{
-		"payments": {BaseURL: upstream.URL},
+		"payments": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: upstream.URL},
 	}}
-	ts := httptest.NewServer(New(Options{Config: cfg, Store: st, Identity: id, Version: "t12"}))
+	ts := httptest.NewServer(New(Options{InsecureLocalDev: true, Config: cfg, Store: st, Identity: id, Version: "t12"}))
 	defer ts.Close()
 
 	send := func(key, intent string) (*http.Response, map[string]any) {
