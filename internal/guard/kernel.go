@@ -132,16 +132,35 @@ func LockKey(tenant, resource string) string {
 	return tenancy.Scope(tenant, resource)
 }
 
+// PivotLockKey is the lock of a pivot operation, "" when resource is empty. A
+// query string is left out: the caller could vary it to get another lock.
+func PivotLockKey(resource string) string {
+	resource = strings.TrimSpace(resource)
+	if strings.HasPrefix(resource, "/") {
+		resource, _, _ = strings.Cut(resource, "?")
+	}
+	if resource == "" {
+		return ""
+	}
+	return PivotLockPrefix + resource
+}
+
 // ReservedLockKey reports whether a caller's resource key would name a lock
-// that Seigo takes for itself.
+// that Seigo takes for itself, in its own tenant or in another one.
 func ReservedLockKey(resource string) bool {
-	for _, p := range []string{gitfence.LockPrefix, CheckpointLockPrefix} {
+	if _, bare, ok := tenancy.Split(resource); ok {
+		resource = bare
+	}
+	for _, p := range []string{gitfence.LockPrefix, CheckpointLockPrefix, PivotLockPrefix} {
 		if strings.HasPrefix(resource, p) {
 			return true
 		}
 	}
 	return false
 }
+
+// PivotLockPrefix starts the locks that serialize the pivots of an operation.
+const PivotLockPrefix = "effect:"
 
 // CheckpointLockPrefix starts the locks that serialize checkpoint updates.
 const CheckpointLockPrefix = "server/checkpoint/"
@@ -191,12 +210,22 @@ func (k *Kernel) CheckExecutionWithRefund(req Request, gp config.GuardPolicy, pa
 	refund = func() error { return nil }
 	// 1. Resource-Keyed Concurrency Control (Fencing) FIRST.
 	var fenceTok *concurrency.FenceToken
-	rk := strings.TrimSpace(req.ResourceKey)
-	if rk == "" && gp.DefaultResourceFence && strings.TrimSpace(req.DefaultResource) != "" {
-		// RFC-002: pivot effects are serialized per operation even without X-Seigo-Resource-Key.
-		rk = "effect:" + strings.TrimSpace(req.DefaultResource)
+	callerKey, base := strings.TrimSpace(req.ResourceKey), ""
+	if gp.DefaultResourceFence {
+		// RFC-002: a pivot is serialized per operation, whatever key the caller
+		// names. Its key is a second lock below this one, never a replacement:
+		// two keys would otherwise be two independent fences for one effect.
+		if base = PivotLockKey(req.DefaultResource); base == "" {
+			return nil, nil, fmt.Errorf("%w: a pivot needs the resource of its operation", ErrResourceConflict)
+		}
 	}
-	if rk == "" {
+	if callerKey == base {
+		callerKey = ""
+	}
+	if ReservedLockKey(callerKey) {
+		return nil, nil, fmt.Errorf("%w: the resource key is reserved for the server's own locks", ErrInvalidGuardInput)
+	}
+	if callerKey == "" && base == "" {
 		if gp.RequireFencing {
 			return nil, nil, fmt.Errorf("%w: resource_key fencing required by policy", ErrResourceConflict)
 		}
@@ -216,11 +245,25 @@ func (k *Kernel) CheckExecutionWithRefund(req Request, gp config.GuardPolicy, pa
 		if agent == "" {
 			agent = req.OwnerID
 		}
-		tok, err := k.Concurrency.Acquire(LockKey(req.Tenant, rk), holderRun, agent, req.ExpectedVersion, ttl)
-		if err != nil {
-			return nil, nil, fmt.Errorf("%w: %v", ErrResourceConflict, err)
+		// The expected version is that of the key the caller named.
+		keys, versions := []string{callerKey}, []uint64{req.ExpectedVersion}
+		if base != "" && callerKey != "" {
+			keys, versions = []string{base, callerKey}, []uint64{0, req.ExpectedVersion}
+		} else if base != "" {
+			keys = []string{base}
 		}
-		fenceTok = &tok
+		for i, key := range keys {
+			tok, err := k.Concurrency.Acquire(LockKey(req.Tenant, key), holderRun, agent, versions[i], ttl)
+			if err != nil {
+				_ = k.AbortFence(fenceTok)
+				return nil, nil, fmt.Errorf("%w: %v", ErrResourceConflict, err)
+			}
+			if fenceTok == nil {
+				fenceTok = &tok
+			} else {
+				fenceTok.Narrower = &tok
+			}
+		}
 	}
 
 	// 2. Monotonic Capability Leases (charged only after fencing succeeds).
@@ -288,7 +331,7 @@ func (k *Kernel) CommitFence(tok *concurrency.FenceToken) error {
 		return nil
 	}
 	_, err := k.Concurrency.Commit(*tok)
-	return err
+	return errors.Join(err, k.CommitFence(tok.Narrower))
 }
 
 // AbortFence releases an acquired fencing token on clean failure.
@@ -296,7 +339,7 @@ func (k *Kernel) AbortFence(tok *concurrency.FenceToken) error {
 	if tok == nil {
 		return nil
 	}
-	return k.Concurrency.Abort(*tok)
+	return errors.Join(k.Concurrency.Abort(*tok), k.AbortFence(tok.Narrower))
 }
 
 // RenewFence extends an active fencing token's expiration during long dispatches.
@@ -304,7 +347,7 @@ func (k *Kernel) RenewFence(tok *concurrency.FenceToken, ttl time.Duration) erro
 	if tok == nil {
 		return nil
 	}
-	return k.Concurrency.Renew(*tok, ttl)
+	return errors.Join(k.Concurrency.Renew(*tok, ttl), k.RenewFence(tok.Narrower, ttl))
 }
 
 // PersistToInputs stores guard metadata on a RunRecord's Inputs map so approved or

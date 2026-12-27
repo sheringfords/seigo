@@ -585,7 +585,11 @@ func (s *Server) handleConcurrencyStatus(w http.ResponseWriter, r *http.Request)
 	if !ok {
 		return
 	}
+	// The lock of a pivot is the server's own, but an operator may read its version.
 	key, err := s.callerResourceKey(principal, r.PathValue("key"))
+	if errors.Is(err, errReservedKey) && strings.HasPrefix(r.PathValue("key"), guard.PivotLockPrefix) {
+		key, err = r.PathValue("key"), nil
+	}
 	if err != nil {
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "tenant_scope_denied", "detail": err.Error()})
 		return
