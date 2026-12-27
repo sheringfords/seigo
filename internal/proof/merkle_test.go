@@ -210,11 +210,11 @@ func TestMerkleAttestationOverBundle(t *testing.T) {
 			t.Fatal(err)
 		}
 		er := a.Roots[inc.Epoch-1]
-		if err := proof.VerifyEventInclusion(er, inc, id.PublicKey); err != nil {
+		if err := proof.VerifyEventInclusion(b.Run.RunID, er, inc, id.PublicKey); err != nil {
 			t.Fatalf("seq %d: %v", seq, err)
 		}
 		inc.EventHash = b.Events[(seq % 11)].EventHash
-		if proof.VerifyEventInclusion(er, inc, id.PublicKey) == nil {
+		if proof.VerifyEventInclusion(b.Run.RunID, er, inc, id.PublicKey) == nil {
 			t.Fatalf("seq %d: inclusion of another event accepted", seq)
 		}
 	}
@@ -238,5 +238,32 @@ func TestMerkleAttestationOverBundle(t *testing.T) {
 	foreign, _ := proof.BuildMerkleAttestation(other, b, 4)
 	if _, err := proof.VerifyMerkleAttestation(b, foreign); err == nil {
 		t.Fatal("foreign attestation accepted")
+	}
+}
+
+// One key signs the epoch roots of all runs. A valid root and inclusion of one
+// run must not prove an event of another.
+func TestEventInclusionIsBoundToTheRun(t *testing.T) {
+	b, id := longBundle(t, 5)
+	a, err := proof.BuildMerkleAttestation(id, b, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inc, err := proof.ProveEvent(b, a, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	er := a.Roots[inc.Epoch-1]
+	if err := proof.VerifyEventInclusion("run_m", er, inc, id.PublicKey); err != nil {
+		t.Fatal(err)
+	}
+	for _, run := range []string{"run_other", ""} {
+		if err := proof.VerifyEventInclusion(run, er, inc, id.PublicKey); err == nil {
+			t.Fatalf("an epoch root of run_m proved an event of %q", run)
+		}
+	}
+	er.Scope = "run_other"
+	if err := proof.VerifyEventInclusion("run_other", er, inc, id.PublicKey); err == nil {
+		t.Fatal("a root with a rewritten scope was accepted")
 	}
 }

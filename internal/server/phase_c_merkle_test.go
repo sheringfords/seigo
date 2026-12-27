@@ -66,7 +66,7 @@ func TestPhaseCProofEndpointMerkle(t *testing.T) {
 		t.Fatalf("offline verify: %+v %v", chain, err)
 	}
 	pub, _ := proof.ParsePublicKeyPEM(out.Bundle.PublicKeyPEM)
-	if err := proof.VerifyEventInclusion(out.Merkle.Roots[out.Inclusion.Epoch-1], out.Inclusion, pub); err != nil {
+	if err := proof.VerifyEventInclusion(runID, out.Merkle.Roots[out.Inclusion.Epoch-1], out.Inclusion, pub); err != nil {
 		t.Fatalf("inclusion: %v", err)
 	}
 

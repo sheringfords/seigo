@@ -60,8 +60,7 @@ const (
 )
 
 // eventDomain keeps an event signature from being taken for the signature of
-// another Seigo artifact. Leases and revocation lists have no domain yet; their
-// signed fields are not those of an event.
+// another Seigo artifact. Leases and revocation lists have their own (package lease).
 const eventDomain = "seigo.event.v1\x00"
 
 // Identity holds a local Ed25519 signing keypair.
