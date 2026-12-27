@@ -13,6 +13,7 @@ let latest = null; // the list that is on the page
 let view = "changes";
 let rulesApp = "";
 let rulesData = null; // { summary, rules }
+let pendingRuleAction = null; // { kind: "mode"|"false-reject", ruleID, mode?, catchID? }
 const catchesByRule = new Map();
 
 function el(tag, props = {}, ...children) {
@@ -64,7 +65,7 @@ async function ask(path, body) {
 // forget ends the session on this page only.
 function forget() {
   session = selected = shown = rulesApp = "";
-  latest = rulesData = null;
+  latest = rulesData = pendingRuleAction = null;
   view = "changes";
   catchesByRule.clear();
   sessionStorage.removeItem(KEY);
@@ -458,6 +459,7 @@ async function loadRules(appName) {
   }
   byId("rules-app").value = app;
   rulesApp = app;
+  pendingRuleAction = null;
   try {
     const [summary, list] = await Promise.all([
       ask("/api/rules/apps/" + encodeURIComponent(app) + "/summary"),
@@ -479,6 +481,7 @@ async function setRuleMode(ruleID, mode, errorEl) {
   errorEl.textContent = "";
   try {
     await ask("/api/rules/" + encodeURIComponent(ruleID) + "/mode", { mode });
+    pendingRuleAction = null;
     await loadRules(rulesApp);
   } catch (error) {
     errorEl.textContent = error.message;
@@ -500,12 +503,46 @@ async function markFalseReject(ruleID, catchID, errorEl) {
   errorEl.textContent = "";
   try {
     await ask("/api/rules/" + encodeURIComponent(ruleID) + "/false-rejects", { catch_id: catchID });
+    pendingRuleAction = null;
     const data = await ask("/api/rules/" + encodeURIComponent(ruleID) + "/catches");
     catchesByRule.set(ruleID, data);
     await loadRules(rulesApp);
   } catch (error) {
     errorEl.textContent = error.message;
   }
+}
+
+function renderRuleConfirm(ruleID, errorEl) {
+  if (!pendingRuleAction || pendingRuleAction.ruleID !== ruleID) return null;
+  if (pendingRuleAction.kind === "mode") {
+    const targetMode = pendingRuleAction.mode;
+    return el(
+      "div",
+      { class: "decide confirm" },
+      el("p", { text: "Observe mode stops this rule from blocking live traffic. Matches will only be recorded." }),
+      el(
+        "div",
+        { class: "row" },
+        el("button", { text: "Confirm switch to observe", class: "danger", click: () => setRuleMode(ruleID, targetMode, errorEl) }),
+        el("button", { text: "Cancel", click: () => { pendingRuleAction = null; renderRules(); } }),
+      ),
+    );
+  }
+  if (pendingRuleAction.kind === "false-reject") {
+    const catchID = pendingRuleAction.catchID;
+    return el(
+      "div",
+      { class: "decide confirm" },
+      el("p", { text: "Mark catch " + catchID + " as a false reject? This cannot be undone." }),
+      el(
+        "div",
+        { class: "row" },
+        el("button", { text: "Confirm false reject", class: "danger", click: () => markFalseReject(ruleID, catchID, errorEl) }),
+        el("button", { text: "Cancel", click: () => { pendingRuleAction = null; renderRules(); } }),
+      ),
+    );
+  }
+  return null;
 }
 
 function renderRuleCatches(ruleID, errorEl) {
@@ -536,7 +573,13 @@ function renderRuleCatches(ruleID, errorEl) {
               ? el("span", { text: "marked by " + c.false_reject_by })
               : readOnly
                 ? el("span", { text: "read-only" })
-                : el("button", { text: "Mark false reject", click: () => markFalseReject(ruleID, c.id, errorEl) }),
+                : el("button", {
+                    text: "Mark false reject",
+                    click: () => {
+                      pendingRuleAction = { kind: "false-reject", ruleID, catchID: c.id };
+                      renderRules();
+                    },
+                  }),
           ),
         ),
       ),
@@ -589,7 +632,14 @@ function renderRules() {
         el("button", {
           text: nextMode === "observe" ? "Switch to observe" : "Switch to enforce",
           class: nextMode === "enforce" ? "primary" : "",
-          click: () => setRuleMode(r.id, nextMode, errorEl),
+          click: () => {
+            if (nextMode === "observe") {
+              pendingRuleAction = { kind: "mode", ruleID: r.id, mode: "observe" };
+              renderRules();
+            } else {
+              setRuleMode(r.id, nextMode, errorEl);
+            }
+          },
         }),
       );
     }
@@ -605,6 +655,7 @@ function renderRules() {
         ["Catches", (stats.catch_count || 0) + " (" + (stats.blocked || 0) + " blocked, " + (stats.observed || 0) + " observed, " + (stats.false_reject_count || 0) + " false rejects)"],
       ]),
       el("div", { class: "row" }, ...controls),
+      renderRuleConfirm(r.id, errorEl),
       errorEl,
       renderRuleCatches(r.id, errorEl),
     );

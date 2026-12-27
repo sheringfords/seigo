@@ -125,6 +125,101 @@ func TestFromSagaStatesAndStepEvidence(t *testing.T) {
 			forbid: []string{"committed steps are undone"},
 		},
 		{
+			name: "open with pending pivot",
+			saga: &tx.Saga{
+				TxID:  "tx-pivot-pending",
+				State: tx.StateOpen,
+				Steps: map[string]*tx.Step{
+					"s1": {ID: "s1", Effect: "pivot", State: tx.StepPending},
+				},
+			},
+			status: StatusOpen,
+			want:   []string{"irreversible pivot", "started or may have acted"},
+			forbid: []string{"only until the pivot commits"},
+		},
+		{
+			name: "open after repair with uncertain inverse",
+			saga: &tx.Saga{
+				TxID:  "tx-open-uncertain",
+				State: tx.StateOpen,
+				Steps: map[string]*tx.Step{
+					"s1": {ID: "s1", State: tx.StepCompensationUncertain},
+				},
+			},
+			status: StatusUnknown,
+			waits:  true,
+			want:   []string{"1 uncertain inverse action(s)", "may persist"},
+			forbid: []string{"no step has committed yet"},
+		},
+		{
+			name: "open after repair with rejected inverse",
+			saga: &tx.Saga{
+				TxID:  "tx-open-rejected",
+				State: tx.StateOpen,
+				Steps: map[string]*tx.Step{
+					"s1": {ID: "s1", State: tx.StepCompensationFailed},
+				},
+			},
+			status: StatusOpen,
+			want:   []string{"1 failed compensation(s)", "uncompensated effects persist"},
+			forbid: []string{"no step has committed yet"},
+		},
+		{
+			name: "open after repair with compensated step",
+			saga: &tx.Saga{
+				TxID:  "tx-open-compensated",
+				State: tx.StateOpen,
+				Steps: map[string]*tx.Step{
+					"s1": {ID: "s1", State: tx.StepCompensated},
+					"s2": {ID: "s2", State: tx.StepPending},
+				},
+			},
+			status: StatusOpen,
+			want:   []string{"1 compensated step(s)", "1 pending step(s)"},
+			forbid: []string{"no step has committed yet"},
+		},
+		{
+			name: "committed after repair with compensated step",
+			saga: &tx.Saga{
+				TxID:  "tx-committed-repaired",
+				State: tx.StateCommitted,
+				Steps: map[string]*tx.Step{
+					"s1": {ID: "s1", State: tx.StepCommitted},
+					"s2": {ID: "s2", State: tx.StepCompensated, Repaired: true},
+				},
+			},
+			status: StatusDone,
+			want:   []string{"committed after repair", "1 committed, 1 compensated", "1 committed step(s) persist", "1 step(s) were undone"},
+			forbid: []string{"all steps committed"},
+		},
+		{
+			name: "committed after repair with only compensated steps",
+			saga: &tx.Saga{
+				TxID:  "tx-committed-all-compensated",
+				State: tx.StateCommitted,
+				Steps: map[string]*tx.Step{
+					"s1": {ID: "s1", State: tx.StepCompensated, Repaired: true},
+				},
+			},
+			status: StatusDone,
+			want:   []string{"committed after repair", "0 committed, 1 compensated", "undone by their inverse actions"},
+			forbid: []string{"all steps committed", "effects persist"},
+		},
+		{
+			name: "compensation uncertain after all steps resolved",
+			saga: &tx.Saga{
+				TxID:  "tx-resolved",
+				State: tx.StateCompensationUncertain,
+				Steps: map[string]*tx.Step{
+					"s1": {ID: "s1", State: tx.StepCompensated},
+				},
+			},
+			status: StatusUnknown,
+			waits:  true,
+			want:   []string{"after step resolution", "1 compensated"},
+			forbid: []string{"unresolved inverse action"},
+		},
+		{
 			name: "compensation aborted",
 			saga: &tx.Saga{
 				TxID:  "tx-aborted",
@@ -165,6 +260,77 @@ func TestFromSagaStatesAndStepEvidence(t *testing.T) {
 				t.Errorf("%s: promise %q must not contain %q", c.name, got.Promise, f)
 			}
 		}
+		if c.saga.State == tx.StateAborted && strings.Contains(got.Reason, "seigo tx repair") {
+			t.Errorf("%s: ABORTED reason %q must not suggest seigo tx repair", c.name, got.Reason)
+		}
+	}
+}
+
+func TestFromSagaAfterRealRepairStep(t *testing.T) {
+	ctx := context.Background()
+	makeCoord := func(txID string) *tx.Coordinator {
+		t.Helper()
+		coord, err := tx.NewCoordinator(nil, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := coord.Begin(txID); err != nil {
+			t.Fatal(err)
+		}
+		if err := coord.AddStep(txID, tx.Step{ID: "s1", Action: "charge", CompensateAction: "refund"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := coord.CommitStep(txID, "s1", "run_1"); err != nil {
+			t.Fatal(err)
+		}
+		return coord
+	}
+
+	// Uncertain inverse (502) leaves saga OPEN and step COMPENSATION_UNCERTAIN.
+	coord := makeCoord("tx-repair-uncertain")
+	_, _ = coord.RepairStep(ctx, "tx-repair-uncertain", "s1", "boom", tx.RepairOptions{
+		Compensate: func(context.Context, tx.Step) error { return errors.New("502 bad gateway") },
+	})
+	saga, err := coord.Get("tx-repair-uncertain")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := FromSaga(saga)
+	if !got.Waits || got.Status != StatusUnknown || strings.Contains(got.Promise, "no step has committed") || !strings.Contains(got.Promise, "1 uncertain inverse") {
+		t.Fatalf("repair uncertain: %+v", got)
+	}
+
+	// Rejected inverse leaves saga OPEN and step COMPENSATION_FAILED.
+	coord = makeCoord("tx-repair-rejected")
+	_, _ = coord.RepairStep(ctx, "tx-repair-rejected", "s1", "boom", tx.RepairOptions{
+		Compensate: func(context.Context, tx.Step) error { return tx.ErrCompensationRejected },
+	})
+	saga, err = coord.Get("tx-repair-rejected")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got = FromSaga(saga)
+	if strings.Contains(got.Promise, "no step has committed") || !strings.Contains(got.Promise, "1 failed compensation") {
+		t.Fatalf("repair rejected: %+v", got)
+	}
+
+	// Succeeded inverse followed by CommitTx leaves saga COMMITTED and step COMPENSATED.
+	coord = makeCoord("tx-repair-committed")
+	if _, err := coord.RepairStep(ctx, "tx-repair-committed", "s1", "boom", tx.RepairOptions{
+		Compensate: func(context.Context, tx.Step) error { return nil },
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := coord.CommitTx("tx-repair-committed"); err != nil {
+		t.Fatal(err)
+	}
+	saga, err = coord.Get("tx-repair-committed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got = FromSaga(saga)
+	if strings.Contains(got.Promise, "all steps committed") || strings.Contains(got.Promise, "effects persist") || !strings.Contains(got.Promise, "0 committed, 1 compensated") {
+		t.Fatalf("repair committed: %+v", got)
 	}
 }
 
