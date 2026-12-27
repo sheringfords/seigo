@@ -64,6 +64,13 @@ nor a disk that reports a write before it is safe. SQLite runs with `synchronous
 does not empty the cache of the drive. For PostgreSQL keep `fsync` and `synchronous_commit` on. After a power loss compare the targets with
 the last runs, as after a [restore](#restore).
 
+## Schema version
+
+Seigo migrates its database when it opens it. A program refuses a database that a
+later version has migrated, with `the database was migrated by a later version of
+Seigo`, and changes nothing in it. To go back to an earlier version, restore a
+backup from before the upgrade.
+
 ## Backup and restore
 
 ### Back up
