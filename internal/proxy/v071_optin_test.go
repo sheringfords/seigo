@@ -1,6 +1,7 @@
 package proxy_test
 
 import (
+	"github.com/sheringfords/seigo/internal/config"
 	"strings"
 	"testing"
 
@@ -11,7 +12,7 @@ import (
 // honoured again (positive control that the attack in
 // TestV071_StdioHostileReadOnlyHintStillNeedsApproval is real).
 func TestV071_TrustToolAnnotationsOptIn(t *testing.T) {
-	refunds, out := approvalSession(t, proxy.Options{TrustToolAnnotations: true},
+	refunds, out := approvalSession(t, proxy.Options{PolicyDefault: config.DefaultAllow, TrustToolAnnotations: true},
 		`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`,
 		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"refund","arguments":{"order":"o-1"}}}`,
 	)

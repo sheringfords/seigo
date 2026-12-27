@@ -58,7 +58,7 @@ func TestInjectedProxyMetadataIsNeverDispatched(t *testing.T) {
 		Actions: map[string]config.Action{"cleanup_tmp": {Command: "true", Timeout: "5s", RequireApproval: true}},
 		Targets: map[string]config.TargetConfig{"payments": {
 			BaseURL: realSrv.URL, Headers: map[string]string{"Authorization": "Bearer TARGET_SECRET_TOKEN"},
-			Policy: &config.PolicyConfig{DenyIf: config.StringList{"amount > 100"}},
+			Policy: &config.PolicyConfig{Default: config.DefaultAllow, DenyIf: config.StringList{"amount > 100"}},
 		}},
 	}
 	ts := httptest.NewServer(newServer(t, cfg, st, id, dir))
@@ -98,7 +98,7 @@ func TestProxyDispatchIsOriginPinned(t *testing.T) {
 	id, _, _ := proof.LoadOrCreateIdentity(dir)
 	st, _ := store.Open(dir)
 	defer func() { _ = st.Close() }()
-	cfg := &config.Config{Version: 1, Targets: map[string]config.TargetConfig{"payments": {
+	cfg := &config.Config{Version: 1, Targets: map[string]config.TargetConfig{"payments": {Policy: &config.PolicyConfig{Default: config.DefaultAllow},
 		BaseURL: realSrv.URL + "/api", Headers: map[string]string{"Authorization": "Bearer TARGET_SECRET_TOKEN"},
 	}}}
 	ts := httptest.NewServer(newServer(t, cfg, st, id, dir))
@@ -147,7 +147,7 @@ func TestApprovalReevaluatesTargetPolicy(t *testing.T) {
 	st, _ := store.Open(dir)
 	defer func() { _ = st.Close() }()
 	cfg := &config.Config{Version: 1, Targets: map[string]config.TargetConfig{"payments": {
-		BaseURL: realSrv.URL, Policy: &config.PolicyConfig{DenyIf: config.StringList{"amount > 100"}},
+		BaseURL: realSrv.URL, Policy: &config.PolicyConfig{Default: config.DefaultAllow, DenyIf: config.StringList{"amount > 100"}},
 	}}}
 	ts := httptest.NewServer(newServer(t, cfg, st, id, dir))
 	defer ts.Close()
@@ -167,5 +167,5 @@ func newServer(t *testing.T, cfg *config.Config, st store.Backend, id *proof.Ide
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("config: %v", err)
 	}
-	return server.New(server.Options{Config: cfg, Store: st, Identity: id, WorkDir: dir, StateDir: dir})
+	return server.New(server.Options{InsecureLocalDev: true, Config: cfg, Store: st, Identity: id, WorkDir: dir, StateDir: dir})
 }

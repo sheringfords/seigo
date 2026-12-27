@@ -226,7 +226,7 @@ func RunDST(ctx context.Context, opts DSTOptions) (*DSTReport, error) {
 		Version: 1,
 		Actions: map[string]config.Action{},
 		Targets: map[string]config.TargetConfig{
-			"pay": {
+			"pay": {Policy: &config.PolicyConfig{Default: config.DefaultAllow},
 				BaseURL: targetBase,
 				Effect:  "compensatable",
 				Reconcile: &config.ReconcileConfig{
@@ -236,7 +236,7 @@ func RunDST(ctx context.Context, opts DSTOptions) (*DSTReport, error) {
 					AbsentStatus:    []int{404},
 				},
 			},
-			"wire": {
+			"wire": {Policy: &config.PolicyConfig{Default: config.DefaultAllow},
 				BaseURL: targetBase,
 				Effect:  "pivot",
 				Reconcile: &config.ReconcileConfig{
@@ -276,7 +276,7 @@ func RunDST(ctx context.Context, opts DSTOptions) (*DSTReport, error) {
 			inner = opts.Recorder.Wrap(rawStore)
 		}
 		fb = dst.NewFaultyBackend(inner, env.Faults)
-		srv = server.New(server.Options{
+		srv = server.New(server.Options{InsecureLocalDev: true,
 			Config:     cfg,
 			Store:      fb,
 			Identity:   env.Identity,

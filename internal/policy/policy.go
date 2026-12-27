@@ -31,6 +31,9 @@ var (
 	ErrCircuitBreakerOpen = errors.New("circuit breaker open")
 )
 
+// ReasonDefaultDeny is the reason of a refusal that no rule made.
+const ReasonDefaultDeny = "no rule allows this call, and the policy default is deny"
+
 // Result captures the evaluated decision, reason, and circuit telemetry.
 type Result struct {
 	Decision      Decision `json:"decision"`
@@ -56,26 +59,13 @@ type ClassifierVerdict struct {
 
 // CircuitStatus reports live circuit breaker state for Control Plane / UI display.
 type CircuitStatus struct {
-	Open            bool   `json:"open"`
-	OpenUncertain   int    `json:"open_uncertain"`
-	MaxUncertain    int    `json:"max_open_uncertain"`
-	Reason          string `json:"reason,omitempty"`
+	Open          bool   `json:"open"`
+	OpenUncertain int    `json:"open_uncertain"`
+	MaxUncertain  int    `json:"max_open_uncertain"`
+	Reason        string `json:"reason,omitempty"`
 }
 
-// Evaluate checks circuit breakers, sliding-window rate limits, and parameter-aware
-// threshold rules in strict fail-closed order:
-//  1. Circuit breaker (max_open_uncertain)
-//  2. Sliding-window rate limit (max_runs_per_window + window)
-//  3. deny_if rules
-//  4. require_approval_if rules
-//  5. auto_approve_if rules
-//  6. defaultRequireApproval fallback
-// EvaluateDeny re-evaluates only the side-effect-free content rules (deny_if)
-// of pol against params. It is used at every dispatch that is not the first
-// one — approval-time dispatch and probe-authorised retries — so the bytes
-// that leave the gateway satisfy the policy in force at dispatch time
-// (RFC-001 NoPolicyBypass, Round 5 B1-H3) without re-reserving rate-limit
-// budget or counting the run's own UNCERTAIN state against the breaker.
+// EvaluateDeny evaluates only the deny_if rules of pol against params.
 func EvaluateDeny(pol *config.PolicyConfig, params map[string]any) (Result, error) {
 	if pol == nil {
 		return Result{Decision: DecisionAllow}, nil
@@ -98,6 +88,90 @@ func EvaluateDeny(pol *config.PolicyConfig, params map[string]any) (Result, erro
 		}
 	}
 	return Result{Decision: DecisionAllow}, nil
+}
+
+// fallback is the decision about a call that no rule matched. Only a literal
+// "allow" lets one through, and require_approval: true still holds that one. A
+// policy that says neither refuses, and so does a value that is not known.
+func fallback(pol *config.PolicyConfig, requireApproval bool) (Result, error) {
+	def := ""
+	if pol != nil {
+		def = pol.Default
+	}
+	switch {
+	case def == config.DefaultAllow && !requireApproval:
+		return Result{Decision: DecisionAllow}, nil
+	case def == config.DefaultRequireApproval, requireApproval && (def == config.DefaultAllow || def == ""):
+		return Result{Decision: DecisionRequireApproval, Reason: "action requires approval"}, nil
+	}
+	return Result{Decision: DecisionDeny, Reason: ReasonDefaultDeny}, fmt.Errorf("%w: %s", ErrPolicyDenied, ReasonDefaultDeny)
+}
+
+// Decide evaluates the content rules of pol and its default, and nothing that
+// depends on other runs. requireApproval is the configured require_approval: it
+// is itself a decision of the operator, so it takes the place of a missing
+// default. A caller that needs an approval for a reason of its own (the effect
+// class, the risk classifier) must not pass it here: that would turn a refusal
+// into a question.
+//
+// Every dispatch that is not the first one uses it (after an approval, and for
+// a retry), so that the bytes that leave the gateway satisfy the policy in
+// force at that time (RFC-001 NoPolicyBypass, Round 5 B1-H3) without taking
+// from the rate limit again or counting the run's own UNCERTAIN state against
+// the breaker.
+func Decide(pol *config.PolicyConfig, params map[string]any, requireApproval bool) (Result, error) {
+	if pol == nil {
+		return fallback(nil, requireApproval)
+	}
+	if res, err := EvaluateDeny(pol, params); err != nil {
+		return res, err
+	}
+	// require_approval_if (fail-closed on malformed rule or indeterminate operand).
+	for _, ruleStr := range pol.RequireApprovalIf {
+		matched, indeterminate, err := EvalRuleDetailed(ruleStr, params)
+		if err != nil {
+			return Result{Decision: DecisionRequireApproval, Reason: fmt.Sprintf("fail-closed on rule %q: %v", ruleStr, err), MatchedRule: ruleStr}, nil
+		}
+		if indeterminate {
+			return Result{
+				Decision:    DecisionRequireApproval,
+				Reason:      fmt.Sprintf("fail-closed: indeterminate operand for require_approval_if rule %q", ruleStr),
+				MatchedRule: ruleStr,
+			}, nil
+		}
+		if matched {
+			return Result{
+				Decision:    DecisionRequireApproval,
+				Reason:      fmt.Sprintf("matched require_approval_if rule %q", ruleStr),
+				MatchedRule: ruleStr,
+			}, nil
+		}
+	}
+	// auto_approve_if (only allows when deterministically true; indeterminate -> false).
+	for _, ruleStr := range pol.AutoApproveIf {
+		matched, indeterminate, err := EvalRuleDetailed(ruleStr, params)
+		if err == nil && !indeterminate && matched {
+			return Result{
+				Decision:    DecisionAllow,
+				Reason:      fmt.Sprintf("matched auto_approve_if rule %q", ruleStr),
+				MatchedRule: ruleStr,
+			}, nil
+		}
+	}
+	return fallback(pol, requireApproval)
+}
+
+// EvaluateLimits applies the global circuit_breaker block. It only limits: a
+// call within the limits still needs the policy of its own target, so what the
+// block does not name passes here.
+func EvaluateLimits(ctx context.Context, now time.Time, be store.Backend, actionName string, breaker *config.PolicyConfig, params map[string]any) error {
+	if breaker == nil {
+		return nil
+	}
+	limits := *breaker
+	limits.Default = config.DefaultAllow
+	_, err := EvaluateAt(ctx, now, be, actionName, &limits, params, false)
+	return err
 }
 
 // Evaluate is EvaluateAt with the wall clock.
@@ -156,7 +230,14 @@ func circuitScope(actionName string, pol *config.PolicyConfig) string {
 	return actionName
 }
 
-// EvaluateAt evaluates pol at the caller's time now.
+// EvaluateAt evaluates pol at the caller's time now, in strict fail-closed
+// order:
+//  1. circuit breaker (max_open_uncertain)
+//  2. deny_if, require_approval_if, auto_approve_if and the default (Decide)
+//  3. sliding-window rate limit (max_runs_per_window + window)
+//
+// A refusal by 2 takes nothing from the rate limit, so refused calls cannot use
+// up the budget of others.
 func EvaluateAt(
 	ctx context.Context,
 	now time.Time,
@@ -167,10 +248,7 @@ func EvaluateAt(
 	defaultRequireApproval bool,
 ) (Result, error) {
 	if pol == nil {
-		if defaultRequireApproval {
-			return Result{Decision: DecisionRequireApproval, Reason: "action requires approval"}, nil
-		}
-		return Result{Decision: DecisionAllow}, nil
+		return Decide(nil, params, defaultRequireApproval)
 	}
 
 	// 1. Circuit breaker: halt if too many runs are stuck UNCERTAIN.
@@ -191,10 +269,10 @@ func EvaluateAt(
 		}
 	}
 
-	// 2. deny_if (fail-closed on match, malformed rule, or indeterminate operand).
-	// Evaluated before rate-limit reservation so denied payloads cannot exhaust rate budgets.
-	if res, err := EvaluateDeny(pol, params); err != nil {
-		return res, err
+	// 2. The rules and the default.
+	decided, err := Decide(pol, params, defaultRequireApproval)
+	if err != nil {
+		return decided, err
 	}
 
 	// 3. Atomic sliding-window rate limit (serialized inside store.Backend UpdateKV
@@ -253,48 +331,13 @@ func EvaluateAt(
 		}
 	}
 
-	// 4. require_approval_if (fail-closed on malformed rule or indeterminate operand).
-	for _, ruleStr := range pol.RequireApprovalIf {
-		matched, indeterminate, err := EvalRuleDetailed(ruleStr, params)
-		if err != nil {
-			return Result{Decision: DecisionRequireApproval, Reason: fmt.Sprintf("fail-closed on rule %q: %v", ruleStr, err), MatchedRule: ruleStr}, nil
-		}
-		if indeterminate {
-			return Result{
-				Decision:    DecisionRequireApproval,
-				Reason:      fmt.Sprintf("fail-closed: indeterminate operand for require_approval_if rule %q", ruleStr),
-				MatchedRule: ruleStr,
-			}, nil
-		}
-		if matched {
-			return Result{
-				Decision:    DecisionRequireApproval,
-				Reason:      fmt.Sprintf("matched require_approval_if rule %q", ruleStr),
-				MatchedRule: ruleStr,
-			}, nil
-		}
-	}
-
-	// 5. auto_approve_if (only allows when deterministically true; indeterminate -> false).
-	for _, ruleStr := range pol.AutoApproveIf {
-		matched, indeterminate, err := EvalRuleDetailed(ruleStr, params)
-		if err == nil && !indeterminate && matched {
-			return Result{
-				Decision:    DecisionAllow,
-				Reason:      fmt.Sprintf("matched auto_approve_if rule %q", ruleStr),
-				MatchedRule: ruleStr,
-			}, nil
-		}
-	}
-
-	if defaultRequireApproval {
-		return Result{Decision: DecisionRequireApproval, Reason: "action requires approval"}, nil
-	}
-	return Result{Decision: DecisionAllow}, nil
+	return decided, nil
 }
 
 // ParseRule parses a simple deterministic threshold expression:
-//   `<field> <op> <value>`
+//
+//	`<field> <op> <value>`
+//
 // where <op> is one of: >, >=, <, <=, ==, !=, in
 type Rule struct {
 	Field string

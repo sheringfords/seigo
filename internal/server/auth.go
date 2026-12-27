@@ -129,6 +129,9 @@ func (s *Server) authenticateIdentity(r *http.Request) (authPrincipal, bool) {
 }
 
 func (s *Server) identify(r *http.Request) (authPrincipal, bool) {
+	if !s.insecure && !s.auth.Enabled() && !s.requireDPoP {
+		return authPrincipal{}, false // nobody was configured, so nobody is let in
+	}
 	var mesh *MeshIdentity
 	if r.TLS != nil && len(r.TLS.PeerCertificates) > 0 {
 		id, err := MTLSIdentity(r, MTLSOptions{AllowCNOnly: s.allowCNOnly})
@@ -148,7 +151,7 @@ func (s *Server) identify(r *http.Request) (authPrincipal, bool) {
 		return authPrincipal{Role: role, Principal: mesh.WorkloadID, Enforced: true}, true
 	}
 
-	if !s.auth.Enabled() && mesh == nil && !s.requireDPoP {
+	if s.insecure && mesh == nil {
 		return authPrincipal{Role: RoleOperator, Principal: "local-unauthenticated", Enforced: false}, true
 	}
 	hdr := strings.TrimSpace(r.Header.Get("Authorization"))
@@ -339,15 +342,6 @@ func redactProbeResult(p reconcile.ProbeResult) reconcile.ProbeResult {
 		}
 	}
 	return cp
-}
-
-func isLoopbackAddr(addr string) bool {
-	host := addr
-	if idx := strings.LastIndex(addr, ":"); idx >= 0 {
-		host = addr[:idx]
-	}
-	host = strings.Trim(host, "[]")
-	return host == "127.0.0.1" || host == "localhost" || host == "::1"
 }
 
 // proxyRunTarget identifies a run created by the REST or HTTP MCP proxy. A run

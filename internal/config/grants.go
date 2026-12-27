@@ -138,9 +138,11 @@ func (c *Config) Resolve(getenv func(string) string) (agents, operators map[stri
 	resolve := func(literal, env map[string]string) map[string]string {
 		out := map[string]string{}
 		for name, tok := range literal {
-			if tok = strings.TrimSpace(tok); tok != "" {
-				out[strings.TrimSpace(name)] = tok
+			if tok = strings.TrimSpace(tok); tok == "" {
+				err = errors.Join(err, fmt.Errorf("the token of %s in seigo.yaml is blank", name))
+				continue
 			}
+			out[strings.TrimSpace(name)] = tok
 		}
 		for name, v := range env {
 			tok := strings.TrimSpace(getenv(v))

@@ -176,6 +176,7 @@ ifc_labels: ["domain:hr"]                  # labels that callers may use, too
 targets:
   slack:
     base_url: https://slack.example/api
+    policy: { default: allow }             # the labels below still refuse
     ifc:
       sink_class: messaging                # external; internal, memory and local_log are not
       allowed_labels: [untrusted_web]      # may flow here although it is blocked by default

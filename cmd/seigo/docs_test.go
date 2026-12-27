@@ -65,4 +65,23 @@ func TestDocumentsAreTrue(t *testing.T) {
 	if strings.Contains(string(raw), "auto_approve_if:") {
 		t.Error("the playbook tells an agent to loosen the rules")
 	}
+	// What a step of the agent runs neither makes nor names an operator token.
+	agents := 0
+	for _, step := range strings.Split(string(raw), "\n## ")[1:] {
+		title, body, _ := strings.Cut(step, "\n")
+		if !strings.Contains(title, "Agent:") {
+			continue
+		}
+		agents++
+		for _, m := range block.FindAllStringSubmatch(body, -1) {
+			for _, bad := range []string{"OPERATOR_TOKEN", "--init-tokens", "seigo up\n", "seigo studio", "seigo approve", "sudo", "seigo/env", "insecure", "allow-unverified"} {
+				if strings.Contains(m[2], bad) {
+					t.Errorf("step %q makes the agent use %q", title, bad)
+				}
+			}
+		}
+	}
+	if agents < 5 {
+		t.Errorf("found only %d steps of the agent", agents)
+	}
 }

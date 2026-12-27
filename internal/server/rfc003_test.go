@@ -42,7 +42,7 @@ func TestRFC003ZeroSecretBrokerEndToEndAndScrubbing(t *testing.T) {
 		Version: 1,
 		Actions: map[string]config.Action{},
 		Targets: map[string]config.TargetConfig{
-			"billing": {
+			"billing": {Policy: &config.PolicyConfig{Default: config.DefaultAllow},
 				BaseURL: upstream.URL,
 				SecretRefs: []config.SecretRef{{
 					Name:     "billing_key",
@@ -55,7 +55,7 @@ func TestRFC003ZeroSecretBrokerEndToEndAndScrubbing(t *testing.T) {
 		},
 	}
 
-	srv := New(Options{Config: cfg, Store: st, Identity: id, Version: "0.6.0"})
+	srv := New(Options{InsecureLocalDev: true, Config: cfg, Store: st, Identity: id, Version: "0.6.0"})
 	ts := httptest.NewServer(srv)
 	defer ts.Close()
 
@@ -151,7 +151,7 @@ func TestRFC003WorkloadBindingAndLoopbackEnforcement(t *testing.T) {
 		Version: 1,
 		Actions: map[string]config.Action{},
 		Targets: map[string]config.TargetConfig{
-			"pay": {
+			"pay": {Policy: &config.PolicyConfig{Default: config.DefaultAllow},
 				BaseURL: upstream.URL,
 				Guards:  &config.GuardPolicy{RequireLease: true},
 			},

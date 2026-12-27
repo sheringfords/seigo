@@ -182,7 +182,7 @@ func TestPhaseBPolicyDriftRefusesApproval(t *testing.T) {
 	tokBody, _ := json.Marshal(map[string]any{"approval_token": body["approval_token"]})
 
 	e.setTarget("payments", func(tc *config.TargetConfig) {
-		tc.Policy = &config.PolicyConfig{DenyIf: config.StringList{"amount > 1000000"}}
+		tc.Policy = &config.PolicyConfig{Default: config.DefaultAllow, DenyIf: config.StringList{"amount > 1000000"}}
 	})
 	st, body = e.req(t, http.MethodPost, "/v1/runs/"+run.ID+"/approve", "operator-test-token", string(tokBody), nil)
 	wantProblem(t, st, body, http.StatusConflict, problemTypeSemanticSnapshotDrift)
@@ -209,7 +209,7 @@ func TestPhaseBPolicyDriftRefusesApproval(t *testing.T) {
 // drifted. The run is parked in RETRYABLE_CONFLICT by a real resource-lock
 // conflict (the test holds the persisted fence on the resource).
 func TestPhaseBPolicyDriftRefusesResumeAtDispatchGate(t *testing.T) {
-	e := newPhaseBEnv(t, map[string]config.TargetConfig{"payments": {}})
+	e := newPhaseBEnv(t, map[string]config.TargetConfig{"payments": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}}})
 	tok, err := e.s.concurrency.Acquire("R", "test-holder", "test", 0, time.Minute)
 	if err != nil {
 		t.Fatal(err)
@@ -226,7 +226,7 @@ func TestPhaseBPolicyDriftRefusesResumeAtDispatchGate(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.setTarget("payments", func(tc *config.TargetConfig) {
-		tc.Policy = &config.PolicyConfig{DenyIf: config.StringList{"amount > 1000000"}}
+		tc.Policy = &config.PolicyConfig{Default: config.DefaultAllow, DenyIf: config.StringList{"amount > 1000000"}}
 	})
 	st, body := e.req(t, http.MethodPost, "/proxy/payments/refunds", "agent-test-token", refundBody, hdr)
 	wantProblem(t, st, body, http.StatusConflict, problemTypeSemanticSnapshotDrift)
@@ -402,7 +402,7 @@ func TestPhaseBAbandonedIntentRefusedAtEgressGate(t *testing.T) {
 func TestPhaseBStaleResourceFrontierRefused(t *testing.T) {
 	for _, advance := range []bool{true, false} {
 		t.Run("advance="+strconv.FormatBool(advance), func(t *testing.T) {
-			e := newPhaseBEnv(t, map[string]config.TargetConfig{"inventory": {}})
+			e := newPhaseBEnv(t, map[string]config.TargetConfig{"inventory": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}}})
 			e.req(t, http.MethodPost, "/v1/epochs/start", "operator-test-token", `{"session_id":"s4"}`, nil)
 			var fired atomic.Bool
 			var bStatus int
@@ -460,7 +460,7 @@ func TestPhaseBStaleResourceFrontierRefused(t *testing.T) {
 // is rolled back directly (no memory fence) so the epoch filter alone is
 // under test; a second session goes through the full rollback handler.
 func TestPhaseBAbandonedEpochMemoryExcluded(t *testing.T) {
-	e := newPhaseBEnv(t, map[string]config.TargetConfig{"unused": {}})
+	e := newPhaseBEnv(t, map[string]config.TargetConfig{"unused": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}}})
 	write := func(id, session string, ep int, branch string) {
 		b, _ := json.Marshal(memory.Entry{ID: id, Content: id, Provenance: memory.TrustedUser, SessionID: session, Epoch: uint64(ep), BranchID: branch, EntryKind: memory.Fact})
 		if st, body := e.req(t, http.MethodPost, "/v1/memory", "operator-test-token", string(b), nil); st != http.StatusCreated {
@@ -540,7 +540,7 @@ func TestPhaseBAbandonedEpochMemoryExcluded(t *testing.T) {
 // Writes are stamped with the caller's bound tenant; asserting another
 // tenant is refused.
 func TestPhaseBMemoryTenantBinding(t *testing.T) {
-	e := newPhaseBEnv(t, map[string]config.TargetConfig{"unused": {}})
+	e := newPhaseBEnv(t, map[string]config.TargetConfig{"unused": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}}})
 	e.s.auth.PrincipalTenants = map[string]string{"supervisor": "acme"}
 	e.req(t, http.MethodPost, "/v1/epochs/start", "operator-test-token", `{"session_id":"t"}`, nil)
 	b, _ := json.Marshal(memory.Entry{ID: "t1", Content: "x", Provenance: memory.TrustedUser, EntryKind: memory.Fact, Tenant: "globex", SessionID: "t", Epoch: 1, BranchID: "main"})

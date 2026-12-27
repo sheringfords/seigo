@@ -29,7 +29,7 @@ func tenantCaller(t *testing.T, e *phaseCEnv) func(int, string, string, string, 
 
 func TestLeasesStayInsideTenant(t *testing.T) {
 	e := openTenants(t)
-	e.s.cfg.Targets["leased"] = config.TargetConfig{BaseURL: e.s.cfg.Targets["gated"].BaseURL, Guards: &config.GuardPolicy{RequireLease: true}}
+	e.s.cfg.Targets["leased"] = config.TargetConfig{Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: e.s.cfg.Targets["gated"].BaseURL, Guards: &config.GuardPolicy{RequireLease: true}}
 	must := tenantCaller(t, e)
 	const spec = `"allowed_actions":["http:leased:post:/pay"],"max_calls":5,"ttl_seconds":600`
 	issue := func(token, parent string) (string, string) {
@@ -90,7 +90,7 @@ func TestLeasesStayInsideTenant(t *testing.T) {
 
 func TestResourceLocksStayInsideTenant(t *testing.T) {
 	e := openTenants(t)
-	e.s.cfg.Targets["plain"] = config.TargetConfig{BaseURL: e.s.cfg.Targets["gated"].BaseURL}
+	e.s.cfg.Targets["plain"] = config.TargetConfig{Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: e.s.cfg.Targets["gated"].BaseURL}
 	must := tenantCaller(t, e)
 	call := func(want int, token, resource string, more ...string) map[string]any {
 		t.Helper()
@@ -162,7 +162,7 @@ func TestApprovedRunLocksItsTenant(t *testing.T) {
 
 func TestGitFenceStaysInsideTenant(t *testing.T) {
 	e := openTenants(t)
-	e.s.cfg.Targets["plain"] = config.TargetConfig{BaseURL: e.s.cfg.Targets["gated"].BaseURL}
+	e.s.cfg.Targets["plain"] = config.TargetConfig{Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: e.s.cfg.Targets["gated"].BaseURL}
 	must := tenantCaller(t, e)
 	const whole = `{"scopes":["repo:app"],"run_id":"edit"}`
 	globex, _ := must(201, "POST", "/v1/gitfence/acquire", "globex-agent", whole, nil)["lease_id"].(string)

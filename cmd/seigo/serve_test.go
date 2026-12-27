@@ -47,7 +47,7 @@ func TestServeAPPABudget(t *testing.T) {
 		{"appa_budget_bits: 7\n", []string{"--appa-default-budget-bits", "0"}, 0},
 	} {
 		dir := t.TempDir()
-		if err := os.WriteFile(filepath.Join(dir, "seigo.yaml"), []byte("version: 1\ntargets: {crm: {base_url: \"http://127.0.0.1:1\"}}\n"+c.yaml), 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, "seigo.yaml"), []byte("version: 1\ntargets: {crm: {base_url: \"http://127.0.0.1:1\", policy: {default: deny}}}\n"+c.yaml), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		l, err := net.Listen("tcp", "127.0.0.1:0")

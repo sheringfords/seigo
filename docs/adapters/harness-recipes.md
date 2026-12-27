@@ -59,7 +59,7 @@ SEIGO_TOKEN=<operator token> seigo approve <run-id> --server <url>   # a server
 
 The first shows the call, asks you to type its run ID at a terminal, records a
 signed approval in the state directory and sends nothing: the agent's next
-identical call does, after every other check, a deny rule of that moment included.
+identical call does, after every other check, a refusal of the policy of that moment included.
 It has no expiry.
 
 **The terminal is a safeguard and no boundary.** The agent runs as your user. A

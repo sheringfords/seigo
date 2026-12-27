@@ -5,12 +5,38 @@ Two runbooks and one check: [backup and restore](#backup-and-restore), and
 tests with the real program (`TestBackupAndRestore`, `TestKeyChange`), and
 `internal/store` restores a real `pg_dump` (`TestPostgresBackupAndRestore`).
 
+## Start the server
+
+`seigo serve` checks these before it opens its port, makes a key or touches the store, and
+ends with exit code 2 if one fails:
+
+- **Tokens.** At least one agent and one operator have a token, and no two of them have the same token or name. Put tokens into the
+  environment, or into a file with mode 0600 that `seigo up --env-file` reads. On the command line every user of the
+  machine can see them, so the server warns and names the flag.
+- **Transport.** An address that is not a loopback IP address needs one of these:
+
+  | | Flags |
+  | :--- | :--- |
+  | TLS (1.2 or later), callers show their token | `--tls-cert`, `--tls-key` |
+  | TLS 1.3, and every caller also needs a certificate | the same and `--mtls-client-ca` |
+  | Plain HTTP behind a proxy that ends TLS | `--trust-upstream-tls` |
+
+  With the last one you promise that nothing but the proxy reaches the address. Seigo cannot check it. It ignores
+  `X-Forwarded-*` headers in every mode: they change neither who a caller is nor what is trusted. The name
+  `localhost` does not count as a loopback address, because it can resolve to something else. Write `127.0.0.1`.
+
+**Give the server an OS user of its own.** A request does not say which user sent it, so Seigo cannot verify this. It
+warns at every start, unless `--agent-uid <uid or name>` names the agents' user and that is another one. The
+[playbook](../PLAYBOOK.md) has the commands.
+
+`docker compose up` publishes the server and `seigo-inspect` on `127.0.0.1` of the host only.
+
 ## Health
 
 `GET /v1/health` is for load balancers. It needs no token, asks the store one
 small question, and answers `status` and `backend`, or `503`.
 
-`GET /v1/health?deep=1` is for people. With authentication on it needs an operator
+`GET /v1/health?deep=1` is for people. It needs an operator
 token. It says which version runs, counts runs and events, checks the integrity of SQLite, and says whether
 each configured secret can be read. It reads the whole database, so do not poll it.
 
@@ -25,6 +51,11 @@ each configured secret can be read. It reads the whole database, so do not poll 
 | A verifier's key and chain | `worker.key`, `worker.key.chain` on the verifier | Enroll it again. Do not restore them: see [remote workers](remote-worker-profile.md) |
 
 `<state>` is what `seigo init` printed, or `--state`.
+
+**A killed process loses nothing that it acknowledged. Power loss is another matter:** no test covers it,
+nor a disk that reports a write before it is safe. SQLite runs with `synchronous=FULL`; on macOS that
+does not empty the cache of the drive. For PostgreSQL keep `fsync` and `synchronous_commit` on. After a power loss compare the targets with
+the last runs, as after a [restore](#restore).
 
 ## Backup and restore
 

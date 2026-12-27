@@ -467,7 +467,7 @@ func openMCP(t *testing.T, reply func(string) (string, string)) (*phaseCEnv, *mc
 	}))
 	t.Cleanup(up.Close)
 	e, _ := openPhaseC(t, t.TempDir(), up.URL, nil, func(o *Options) {
-		o.Config.Targets = map[string]config.TargetConfig{"svc": {BaseURL: up.URL}, "other": {BaseURL: up.URL}, "gated": {BaseURL: up.URL, RequireApproval: true}}
+		o.Config.Targets = map[string]config.TargetConfig{"svc": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: up.URL}, "other": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: up.URL}, "gated": {BaseURL: up.URL, RequireApproval: true}}
 	})
 	return e, m
 }
@@ -631,7 +631,7 @@ func TestApproveDoesNotMutateForeignRun(t *testing.T) {
 // Item 9: an epoch approval is consumed by one dispatch, a finished intent is
 // settled in the ledger, and sessions do not fence each other's resources.
 func TestEpochApprovalSettleAndFrontierScope(t *testing.T) {
-	e := newPhaseBEnv(t, map[string]config.TargetConfig{"inventory": {}})
+	e := newPhaseBEnv(t, map[string]config.TargetConfig{"inventory": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}}})
 	post := func(path, body string) (int, map[string]any) {
 		return e.req(t, http.MethodPost, path, "operator-test-token", body, nil)
 	}
@@ -679,7 +679,7 @@ func TestEpochApprovalSettleAndFrontierScope(t *testing.T) {
 
 // The sweep settles an admitted intent whose settlement was lost.
 func TestSweepSettlesAdmittedIntent(t *testing.T) {
-	e := newPhaseBEnv(t, map[string]config.TargetConfig{"inventory": {}})
+	e := newPhaseBEnv(t, map[string]config.TargetConfig{"inventory": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}}})
 	e.req(t, http.MethodPost, "/v1/epochs/start", "operator-test-token", `{"session_id":"a"}`, nil)
 	if st, _ := e.req(t, http.MethodPost, "/proxy/inventory/items", "agent-test-token", `{"n":1}`, epochHeaders("a", 1, "main", "")); st != http.StatusOK {
 		t.Fatal(st)

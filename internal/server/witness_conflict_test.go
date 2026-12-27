@@ -35,7 +35,7 @@ func TestWitnessConflict_ProbeKeepsRunUncertain(t *testing.T) {
 	ledger := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNotFound) }))
 	defer ledger.Close()
 
-	s := v07Server(t, Options{Config: &config.Config{Version: 1, Targets: map[string]config.TargetConfig{"payments": {
+	s := v07Server(t, Options{Config: &config.Config{Version: 1, Targets: map[string]config.TargetConfig{"payments": {Policy: &config.PolicyConfig{Default: config.DefaultAllow},
 		BaseURL: upstream.URL,
 		Reconcile: &config.ReconcileConfig{Driver: "http", URL: refundsAPI.URL + "/refunds/{{.run_id}}",
 			Witnesses: []config.ReconcileConfig{{Driver: "http", URL: ledger.URL + "/entries/{{.run_id}}"}}},

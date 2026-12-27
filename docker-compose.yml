@@ -24,11 +24,17 @@ services:
       SEIGO_DSN: postgres://${SEIGO_PG_USER:-seigo}:${SEIGO_PG_PASSWORD}@postgres:5432/${SEIGO_PG_DB:-seigo}?sslmode=disable
       SEIGO_AGENT_TOKEN: ${SEIGO_AGENT_TOKEN:?set SEIGO_AGENT_TOKEN}
       SEIGO_OPERATOR_TOKEN: ${SEIGO_OPERATOR_TOKEN:?set SEIGO_OPERATOR_TOKEN}
+    # Host loopback only. 7701 is seigo-inspect, which shares this network.
     ports:
       - "127.0.0.1:7700:7700"
+      - "127.0.0.1:7701:7701"
     volumes:
       - seigo_state:/var/lib/seigo
-    command: ["serve", "--listen", "0.0.0.0:7700", "--state", "/var/lib/seigo"]
+    # Plain HTTP inside the container. --trust-upstream-tls is right only while
+    # the port is published on the loopback address of the host, or behind a
+    # proxy that ends TLS. To publish it anywhere else, give Seigo --tls-cert and
+    # --tls-key instead.
+    command: ["serve", "--listen", "0.0.0.0:7700", "--trust-upstream-tls", "--state", "/var/lib/seigo"]
 
   seigo-inspect:
     build:
@@ -40,10 +46,13 @@ services:
     environment:
       SEIGO_OPERATOR_TOKEN: ${SEIGO_OPERATOR_TOKEN:?set SEIGO_OPERATOR_TOKEN}
       SEIGO_INSPECT_TOKEN: ${SEIGO_INSPECT_TOKEN:?set SEIGO_INSPECT_TOKEN}
-    ports:
-      - "127.0.0.1:7701:7701"
+    # The network of the seigo container: the operator token goes to Seigo over
+    # loopback, and never in clear text over the compose network.
+    network_mode: "service:seigo"
     entrypoint: ["/usr/local/bin/seigo-inspect"]
-    command: ["--listen", "127.0.0.1:7701", "--upstream", "http://seigo:7700"]
+    # A published port reaches only the container's own interface, so listen
+    # there. The port itself is published (above) on 127.0.0.1 of the host.
+    command: ["--listen", "0.0.0.0:7701", "--published-as", "127.0.0.1:7701", "--upstream", "http://127.0.0.1:7700"]
 
 volumes:
   seigo_pgdata:

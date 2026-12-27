@@ -112,7 +112,7 @@ func newCompEngine(t *testing.T) (*engine.Engine, store.Backend) {
 	}
 	t.Cleanup(func() { _ = st.Close() })
 	cfg := &config.Config{Version: 1, Actions: map[string]config.Action{
-		"user.delete": {Command: "true", VerifyCmd: "true", Timeout: "5s"},
+		"user.delete": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, Command: "true", VerifyCmd: "true", Timeout: "5s"},
 	}}
 	return engine.New(cfg, st, id, dir), st
 }

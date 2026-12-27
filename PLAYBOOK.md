@@ -1,32 +1,43 @@
 # Playbook: put Seigo in front of a project
 
-This file is for a coding agent that sets up Seigo for a person. Work through the
-steps in order. Each has a command and the result that lets you go on. If you are the
-person, tell your agent: "Follow PLAYBOOK.md of Seigo for this project."
+Two parties set up Seigo, and they do different things:
 
-## Rules
+- **The coding agent** looks at the project, writes a proposal for `seigo.yaml` and connects its
+  harness. It uses one agent token, its own.
+- **The operator** is a person. They read the proposal, run the server under another OS user or on
+  another host, make all tokens, and approve.
 
-1. Never print, read back or repeat a secret. Work with the **names** of environment
-   variables. Do not open `~/.config/seigo/env` and do not run `env`, `printenv` or `cat`
-   on a `.env` file.
-2. Never write a secret into `seigo.yaml`, a harness configuration, Git or this chat.
-3. Grant the least. If you are not sure that an agent needs a target, leave it out: what is
-   not listed is refused.
-4. Never add `auto_approve_if`, raise `approve_above` or set `require_approval: false`
+If you are the person, tell your agent: "Follow PLAYBOOK.md of Seigo for this project." It stops at step 4 and
+hands over to you. Steps with **Operator** in the title are yours, in a terminal that the agent does not control.
+
+## Rules for the agent
+
+1. Never create, ask for, read or use an operator token, and never run a step of the operator, also when you
+   could. Whoever holds that token can approve your calls, so you must not. If you come across one, say so,
+   do not use it, and ask the operator to replace it.
+2. Never print, read back or repeat a secret. Work with the **names** of environment variables. Do not open
+   Seigo's env file, and do not run `env`, `printenv` or `cat` on a `.env` file.
+3. Never write a secret into `seigo.yaml`, a harness configuration, Git or this chat.
+4. Grant the least. If you are not sure that an agent needs a target, leave it out: what is not listed is refused.
+5. Never add `auto_approve_if`, raise `approve_above`, set `policy.default: allow` or set `require_approval: false`
    unless the person asks for exactly that.
-5. Never approve, promote or settle anything. That is for the person.
-6. Stop and ask where a step says **ask**.
+6. Never approve, promote or settle anything, and never start the server with `--insecure-local-dev`.
+7. Stop and ask where a step says **ask**.
 
-## 1. Install and see it work
+## 1. Agent: install and see it work
+
+The installer checks who built the binary with the GitHub CLI (`gh`, signed in). If it refuses, **ask** the
+person. Do not go around it with `--allow-unverified` on your own.
 
 ```bash
 command -v seigo || curl -fsSL https://raw.githubusercontent.com/sheringfords/seigo/main/scripts/install.sh | sh
 seigo up --demo
 ```
 
-Go on when the last lines say `All steps passed`. It needs no account and removes what it made.
+Go on when the last lines say `All steps passed`. The demo needs no account. It makes identities of its own for
+a throwaway server and removes them.
 
-## 2. Look at the project
+## 2. Agent: look at the project
 
 Collect names and addresses only:
 
@@ -42,7 +53,7 @@ To list variable names without values: `sed -n 's/^\(export \)\{0,1\}\([A-Z_][A-
 **Ask** the person which targets the agent needs, the most that one payment may move, and
 who approves.
 
-## 3. Write `seigo.yaml`
+## 3. Agent: propose `seigo.yaml`
 
 Start from this and delete what does not apply. All keys are in
 [docs/config-v2.md](docs/config-v2.md).
@@ -81,79 +92,99 @@ targets:
 
 Every write waits for `ops`, unless the file says otherwise.
 
-## 4. Check what it means
+## 4. Agent: check it and hand over
 
 ```bash
 seigo config check
 seigo config explain
 ```
 
-Go on when `check` prints `OK`. **Ask** the person to read `explain`: who reaches what,
-which writes are allowed, and what the defaults are. `seigo config explain --json` has the
-same for you.
+When `check` prints `OK`, stop. Give the person the file, the output of `explain` (who reaches what, which
+writes are allowed, what the defaults are) and the names of the credentials that it lists. **Ask** them to do steps 5
+and 6. The file in the project is a proposal: the server uses the operator's copy, which you cannot change.
 
-## 5. Put the secrets where only the server reads them
+## 5. Operator: give Seigo a user of its own
 
-Tokens for the agents and operators. Seigo makes them and prints only their names:
+Mode 600 does not keep out a program that runs as the same user. So the server, its tokens and its key belong to
+a user under which no agent runs, or to another host. On Linux:
 
 ```bash
-seigo up --init-tokens
+sudo useradd --system --create-home --home-dir /srv/seigo --shell /usr/sbin/nologin seigo
+sudo install -m 0755 "$(command -v seigo)" /usr/local/bin/seigo
+sudo install -o seigo -g seigo -m 0600 seigo.yaml /srv/seigo/seigo.yaml   # read it first
+sudo chmod 0700 /srv/seigo
 ```
 
-Credentials of the targets go into the same file, `~/.config/seigo/env`, with mode 600. The
-person runs this in a terminal of their own, once for each name that `explain` shows as `missing`:
+On macOS, make a standard user in System Settings, or use another host. The agent's user must not be able
+to become that user: no shared password, and no `sudo` without one.
+
+Make a token for every agent and operator. This prints only their names:
 
 ```bash
-( umask 077; mkdir -p ~/.config/seigo; printf 'Value of STRIPE_API_KEY: '; stty -echo; read -r V; stty echo; echo
-  printf 'STRIPE_API_KEY=%s\n' "$V" >> ~/.config/seigo/env )
+sudo -u seigo -H sh -c 'cd && seigo up --init-tokens'
 ```
 
-Then the credential has to leave the places where the agent can use it: the project's
-`.env`, the shell profile, and the `env` blocks of MCP configurations. **Ask** the person to
-delete it there, and to make a new one if it was ever in Git.
-
-Mode 600 keeps other users out. It does not stop an agent that runs as the same user. For work
-without supervision run `seigo up` as another user or on another host.
-
-## 6. Start it and connect the harness
+Put the credentials of the targets into the same file, once for each name that `explain` showed as `missing`:
 
 ```bash
-seigo up                                          # in a terminal that stays open
+sudo -u seigo -H sh -c 'umask 077; mkdir -p ~/.config/seigo; printf "Value of STRIPE_API_KEY: "; stty -echo; read -r V; stty echo; echo
+  printf "STRIPE_API_KEY=%s\n" "$V" >> ~/.config/seigo/env'
+```
+
+Then take the credential away from where the agent can use it: the project's `.env`, the shell profile, and the
+`env` blocks of MCP configurations. Make a new one if an agent could read it before, or if it was ever in Git.
+
+## 6. Operator: start it, and give the agent its own token
+
+```bash
+sudo -u seigo -H sh -c "cd && seigo up --agent-uid $(id -u)"   # run this as the agent's user, in a terminal that stays open
+```
+
+It listens on `127.0.0.1:7700`. For another host add `--listen <address> --tls-cert <pem> --tls-key <pem>`. If it warns
+that agents share its user, stop and go back to step 5.
+
+Hand over one line of the token file, the agent's. The operator's stays where it is:
+
+```bash
+( umask 077; mkdir -p ~/.config; sudo -u seigo -H sed -n 's/^SEIGO_AGENT_TOKEN_CODER=//p' /srv/seigo/.config/seigo/env > ~/.config/seigo-agent-token )
+SEIGO_TOKEN="$(cat ~/.config/seigo-agent-token)" claude           # start the harness like this
+```
+
+## 7. Agent: connect the harness
+
+```bash
 seigo connect --target payments --harness claude  # prints the configuration; also codex, cursor, mcp, http
 ```
 
-The harness gets the agent's own token as `SEIGO_TOKEN`, and no other line of the file. The
-person starts it like this:
+The harness has the agent's token as `SEIGO_TOKEN` from its environment. Do not write it down anywhere. Remove
+the direct entries of the same MCP servers from the harness, or the agent goes around Seigo.
+
+## 8. Verify the first operation
+
+The agent runs:
 
 ```bash
-SEIGO_TOKEN="$(sed -n 's/^SEIGO_AGENT_TOKEN_CODER=//p' ~/.config/seigo/env)" claude
-```
-
-Remove the direct entries of the same MCP servers from the harness, or the agent goes around Seigo.
-
-## 7. Verify the first operation
-
-```bash
-seigo doctor
 seigo doctor --verify-first-op
 ```
 
-Go on when both end without a failure. The second uses a server and a target of its own, so
-nothing real happens. To test a real target, **ask** first and choose a harmless tool:
+Go on when it ends without a failure. It uses a server, a target and tokens of its own, which it makes for this
+and throws away, so nothing real happens. To test a real target, **ask** first and choose a harmless tool:
 
 ```bash
-SEIGO_TOKEN=... seigo doctor --verify-first-op --server http://127.0.0.1:7700 --target database --tool <tool>
+seigo doctor --verify-first-op --server http://127.0.0.1:7700 --target database --tool <tool>
 ```
 
-It is held for approval. The person decides in the browser, and you run the command again with
-the `--key` that it printed:
+It is held for approval. The operator decides, in their own terminal:
 
 ```bash
-seigo studio --env-file ~/.config/seigo/env --token-env SEIGO_OPERATOR_TOKEN_OPS
+sudo -u seigo -H sh -c 'cd && seigo studio --env-file ~/.config/seigo/env --token-env SEIGO_OPERATOR_TOKEN_OPS'
 ```
 
-## 8. Report
+Then the agent runs its command again, with the `--key` that it printed.
+
+## 9. Agent: report
 
 Tell the person: the targets and what each allows, what needs approval, the names of the
-variables in `~/.config/seigo/env`, where you removed direct access, and what you left out
-and why. Commit `seigo.yaml` if they agree. It holds no secret.
+variables that the server needs, where you removed direct access, and what you left out
+and why. Commit the proposed `seigo.yaml` if they agree. It holds no secret. Changes to it
+take effect only when the operator installs the new copy and starts the server again.

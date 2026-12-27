@@ -47,18 +47,18 @@ func TestSignoffItem1_IFCOnRESTReadsReadOnlyPOSTAndMCP(t *testing.T) {
 		Version: 1,
 		Actions: map[string]config.Action{},
 		Targets: map[string]config.TargetConfig{
-			"ext": {
+			"ext": {Policy: &config.PolicyConfig{Default: config.DefaultAllow},
 				BaseURL:        upstream.URL,
 				Effect:         "read_only",
 				ReadOnlyRoutes: []string{"POST /search"},
 				IFC:            &config.IFCConfig{SinkClass: "external_http"},
 			},
-			"mcp_ext": {
+			"mcp_ext": {Policy: &config.PolicyConfig{Default: config.DefaultAllow},
 				BaseURL:     upstream.URL,
 				ToolEffects: map[string]string{"fetch_web": "read_only"},
 				IFC:         &config.IFCConfig{SinkClass: "external_http"},
 			},
-			"mcp_reader": {
+			"mcp_reader": {Policy: &config.PolicyConfig{Default: config.DefaultAllow},
 				BaseURL:     upstream.URL,
 				ToolEffects: map[string]string{"fetch_web": "read_only"},
 				IFC: &config.IFCConfig{
@@ -189,7 +189,7 @@ func TestSignoffItem2_RESTAbsentProbeRefusedBeforeQuiescence(t *testing.T) {
 		Version: 1,
 		Actions: map[string]config.Action{},
 		Targets: map[string]config.TargetConfig{
-			"pay": {
+			"pay": {Policy: &config.PolicyConfig{Default: config.DefaultAllow},
 				BaseURL: upstream.URL,
 				Timeout: "10s",
 				Effect:  "compensatable",
@@ -203,7 +203,7 @@ func TestSignoffItem2_RESTAbsentProbeRefusedBeforeQuiescence(t *testing.T) {
 		},
 	}
 
-	srv := New(Options{
+	srv := New(Options{InsecureLocalDev: true,
 		Config:   cfg,
 		Store:    st,
 		Identity: id,
@@ -300,8 +300,8 @@ func TestSignoffItem4_RFC006NamespacedKeysMCPHeadersAndFenceToken(t *testing.T) 
 		Version: 1,
 		Actions: map[string]config.Action{},
 		Targets: map[string]config.TargetConfig{
-			"pay": {BaseURL: upstream.URL},
-			"mcp": {BaseURL: upstream.URL},
+			"pay": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: upstream.URL},
+			"mcp": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: upstream.URL},
 		},
 	}
 	srv := New(Options{
@@ -408,7 +408,7 @@ func TestSignoffItem5_SecretURLTemplatesTargetAndProbe(t *testing.T) {
 		Version: 1,
 		Actions: map[string]config.Action{},
 		Targets: map[string]config.TargetConfig{
-			"hook": {
+			"hook": {Policy: &config.PolicyConfig{Default: config.DefaultAllow},
 				BaseURL:    upstream.URL + "/hooks/{{secret.token}}",
 				SecretRefs: []config.SecretRef{secRef},
 				Reconcile: &config.ReconcileConfig{
@@ -422,7 +422,7 @@ func TestSignoffItem5_SecretURLTemplatesTargetAndProbe(t *testing.T) {
 		},
 	}
 
-	srv := New(Options{Config: cfg, Store: st, Identity: id})
+	srv := New(Options{InsecureLocalDev: true, Config: cfg, Store: st, Identity: id})
 	ts := httptest.NewServer(srv)
 	defer ts.Close()
 
@@ -500,7 +500,7 @@ func TestSignoffB1_NonToolsCallHTTPMCPBlockedByIFC(t *testing.T) {
 		Version: 1,
 		Actions: map[string]config.Action{},
 		Targets: map[string]config.TargetConfig{
-			"ext_mcp": {
+			"ext_mcp": {Policy: &config.PolicyConfig{Default: config.DefaultAllow},
 				BaseURL: upstream.URL,
 				IFC:     &config.IFCConfig{SinkClass: "external_http"},
 				// Opted in so the IFC sink guard, not the method allowlist,
@@ -569,7 +569,7 @@ func TestSignoffB2_HTTPMCPExplicitKeysAndPrincipalIsolation(t *testing.T) {
 		Version: 1,
 		Actions: map[string]config.Action{},
 		Targets: map[string]config.TargetConfig{
-			"tickets": {BaseURL: upstream.URL},
+			"tickets": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: upstream.URL},
 		},
 	}
 	srv := New(Options{
@@ -664,7 +664,7 @@ func TestSignoffB3_CallerSecMarkerInQueryNeverExpandsSecret(t *testing.T) {
 		Version: 1,
 		Actions: map[string]config.Action{},
 		Targets: map[string]config.TargetConfig{
-			"hook": {
+			"hook": {Policy: &config.PolicyConfig{Default: config.DefaultAllow},
 				BaseURL: upstream.URL + "/hooks/{{secret.token}}",
 				SecretRefs: []config.SecretRef{{
 					Name:     "tok",
@@ -675,7 +675,7 @@ func TestSignoffB3_CallerSecMarkerInQueryNeverExpandsSecret(t *testing.T) {
 			},
 		},
 	}
-	srv := New(Options{Config: cfg, Store: st, Identity: id})
+	srv := New(Options{InsecureLocalDev: true, Config: cfg, Store: st, Identity: id})
 	ts := httptest.NewServer(srv)
 	defer ts.Close()
 

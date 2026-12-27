@@ -51,8 +51,9 @@ that no candidate may change, and `verifier_absent_test_paths` those that none m
 
 An agent that is not listed reaches nothing. That holds for reads, for calls that wait for
 approval, and for shadow sessions, and it is checked again before each dispatch. An
-operator decides and does not send. `seigo serve` does not start while a token is missing.
-On a server without authentication everybody is refused.
+operator decides and does not send. `seigo serve` does not start while a token is missing, or
+without at least one agent and one operator that have one. That holds with client certificates too: `none`
+is for further workloads. With `--insecure-local-dev` nobody has a name, so everybody is refused.
 
 Two things are outside the grants. `seigo proxy` and `seigo wrap` gate one local MCP server
 for the user who starts them, and know no agents: they apply `read_tools`, `write_tools` and
@@ -71,8 +72,9 @@ the policy. And an agent that holds a credential itself does not need Seigo to u
 
 Unless the file says otherwise:
 
-- every write waits for an operator (`require_approval: false` ends that, and
-  `approve_above` for Stripe);
+- every write waits for an operator, except up to `approve_above` for Stripe. `policy.default` says
+  something else about writes that no rule matches: `deny`, `require_approval` or `allow`.
+  `require_approval: false` alone is an error, because it does not say which;
 - a route or tool that is not listed is refused. `allow: ["POST /v1/orders/*"]` adds routes:
   `*` stands for one segment, and at the end for everything below;
 - the credential is not added to reads (`reads: true` adds it);
@@ -85,6 +87,27 @@ A credential is `env:NAME`, `file:/path` or `vault:path#field`. A literal one is
 so are unknown keys. `policy`, `timeout`, `headers`, `ifc`, `guards`, `effect`, `tool_effects`,
 `read_only_routes`, `dedupe_retention`, `mcp_passthrough_methods` and `agent_feedback` mean
 what they do in version 1.
+
+## Writes that no rule matches
+
+Rules are asked in this order: `deny_if`, `require_approval_if`, `auto_approve_if`. If none matches,
+`policy.default` decides, in version 1 as well:
+
+| `policy.default` | A write that no rule matches |
+| :--- | :--- |
+| `deny` | is refused |
+| `require_approval` | waits for an operator |
+| `allow` | is sent |
+| not set | is refused, or waits if `require_approval: true` is set |
+
+`allow` overrides nothing: grants, allowlists, `deny_if`, limits, leases and quarantine still refuse, `require_approval:
+true` still holds, and a `pivot` always needs an operator. The effect class of a target asks for more and never
+for less: a `pivot` whose policy allows nothing is refused, and not held. An approval answers a question of
+the policy, so a call that the policy refuses by the time of the approval is not sent.
+
+`default` is about writes. Reads by `GET` and the discovery of MCP tools need a token and a grant. In a `circuit_breaker`
+block it is an error, because that block only limits. `seigo serve` names every target and action of a version 1 file
+that does not say what its default is.
 
 ## Probes
 

@@ -38,7 +38,7 @@ func TestSweepReadsOpenRunsOnlyAndAllOfThem(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = inner.Close() })
 	st := &listCountingStore{Store: inner}
-	s := New(Options{Store: st})
+	s := New(Options{InsecureLocalDev: true, Store: st})
 	old := s.now().Add(-time.Hour).UTC().Format(time.RFC3339Nano)
 	const open = openRunPage + 20
 	for i := range open + 40 {
@@ -71,7 +71,7 @@ func TestLegacyOutboxMovesOnce(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := New(Options{Store: st, NotifyWebhook: wh, WebhookURL: "https://example.test/hook"})
+	s := New(Options{InsecureLocalDev: true, Store: st, NotifyWebhook: wh, WebhookURL: "https://example.test/hook"})
 	ev, err := wh.Prepare(t.Context(), "run-1", notify.ApprovalPending, "x", time.Hour)
 	if err != nil {
 		t.Fatal(err)

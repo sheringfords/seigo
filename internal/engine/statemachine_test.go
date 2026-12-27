@@ -17,9 +17,9 @@ import (
 // runs are immutable against every store CAS entry point (RFC-001).
 func TestEngineRunsSatisfyKernelInvariants(t *testing.T) {
 	eng, _ := newTestEngine(t, map[string]config.Action{
-		"ok.act":   {Command: "true", VerifyCmd: "true", Timeout: "5s"},
-		"bad.act":  {Command: "exit 7", Timeout: "5s"},
-		"deny.act": {Command: "true", Timeout: "5s", Policy: &config.PolicyConfig{DenyIf: config.StringList{"amount > 10"}}},
+		"ok.act":   {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, Command: "true", VerifyCmd: "true", Timeout: "5s"},
+		"bad.act":  {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, Command: "exit 7", Timeout: "5s"},
+		"deny.act": {Command: "true", Timeout: "5s", Policy: &config.PolicyConfig{Default: config.DefaultAllow, DenyIf: config.StringList{"amount > 10"}}},
 	})
 	ctx := context.Background()
 

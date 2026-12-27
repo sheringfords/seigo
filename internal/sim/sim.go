@@ -118,16 +118,16 @@ type Report struct {
 	ByFault     map[string]int
 
 	// Hard zero-violation invariants (all 10 must be 0).
-	DuplicateWrites               int
-	SilentFalseSuccess            int
-	UnreconciledBlindReplay       int
-	TamperEscapes                 int
-	OrphanedSagaStates            int
-	ResourceConflictsLeaked       int
-	TaintedSubgraphEscapes        int
-	HealthyBranchCollateralKills  int
-	LeasePrivilegeEscalations     int
-	StaleEpochReplays             int
+	DuplicateWrites              int
+	SilentFalseSuccess           int
+	UnreconciledBlindReplay      int
+	TamperEscapes                int
+	OrphanedSagaStates           int
+	ResourceConflictsLeaked      int
+	TaintedSubgraphEscapes       int
+	HealthyBranchCollateralKills int
+	LeasePrivilegeEscalations    int
+	StaleEpochReplays            int
 
 	// Honest reconciliation and verification telemetry.
 	AutoReconciledCommitted   int
@@ -903,7 +903,7 @@ func runMCPProxySchedule(
 
 	switch fault {
 	case FaultCrashBeforeWrite:
-		p1, _ := proxy.New(proxy.Options{Scope: "sim-mcp", Store: st, Identity: id, WorkDir: workDir, CallTimeout: 500 * time.Millisecond})
+		p1, _ := proxy.New(proxy.Options{PolicyDefault: config.DefaultAllow, Scope: "sim-mcp", Store: st, Identity: id, WorkDir: workDir, CallTimeout: 500 * time.Millisecond})
 		lines1 := runSession(p1, []string{call1}, true, false)
 		if len(lines1) != 1 || !strings.Contains(lines1[0], "UNCERTAIN") {
 			rep.SilentFalseSuccess++
@@ -920,7 +920,7 @@ func runMCPProxySchedule(
 			}
 		}
 		// Restart proxy WITH HTTP driver -> probe sees 404 (CONFIRMED_ABSENT) -> single controlled retry succeeds!
-		p2, _ := proxy.New(proxy.Options{
+		p2, _ := proxy.New(proxy.Options{PolicyDefault: config.DefaultAllow,
 			Scope: "sim-mcp", Store: st, Identity: id, WorkDir: workDir, CallTimeout: 500 * time.Millisecond,
 			Drivers: map[string]reconcile.Driver{"apply_effect": httpDrv},
 		})
@@ -932,14 +932,14 @@ func runMCPProxySchedule(
 		rep.AutoReconciledAbsentRetry++
 
 	case FaultCrashAfterWriteBeforeAck, FaultDroppedTCPEOF:
-		p1, _ := proxy.New(proxy.Options{Scope: "sim-mcp", Store: st, Identity: id, WorkDir: workDir, CallTimeout: 500 * time.Millisecond})
+		p1, _ := proxy.New(proxy.Options{PolicyDefault: config.DefaultAllow, Scope: "sim-mcp", Store: st, Identity: id, WorkDir: workDir, CallTimeout: 500 * time.Millisecond})
 		lines1 := runSession(p1, []string{call1}, false, true)
 		if len(lines1) != 1 || !strings.Contains(lines1[0], "UNCERTAIN") {
 			rep.SilentFalseSuccess++
 			return
 		}
 		// Restart proxy WITH HTTP driver -> probe sees 200 committed -> auto-reconciled without second write!
-		p2, _ := proxy.New(proxy.Options{
+		p2, _ := proxy.New(proxy.Options{PolicyDefault: config.DefaultAllow,
 			Scope: "sim-mcp", Store: st, Identity: id, WorkDir: workDir, CallTimeout: 500 * time.Millisecond,
 			Drivers: map[string]reconcile.Driver{"apply_effect": httpDrv},
 		})
@@ -959,7 +959,7 @@ func runMCPProxySchedule(
 			go func() {
 				defer wg.Done()
 				<-startCh
-				p, _ := proxy.New(proxy.Options{Scope: "sim-mcp", Store: st, Identity: id, WorkDir: workDir, CallTimeout: 500 * time.Millisecond})
+				p, _ := proxy.New(proxy.Options{PolicyDefault: config.DefaultAllow, Scope: "sim-mcp", Store: st, Identity: id, WorkDir: workDir, CallTimeout: 500 * time.Millisecond})
 				_ = runSession(p, []string{call1}, false, false)
 			}()
 		}
@@ -968,7 +968,7 @@ func runMCPProxySchedule(
 		rep.DeduplicatedClean++
 
 	case FaultRetryMissingOrReorderedKey:
-		p, _ := proxy.New(proxy.Options{Scope: "sim-mcp", Store: st, Identity: id, WorkDir: workDir, CallTimeout: 500 * time.Millisecond})
+		p, _ := proxy.New(proxy.Options{PolicyDefault: config.DefaultAllow, Scope: "sim-mcp", Store: st, Identity: id, WorkDir: workDir, CallTimeout: 500 * time.Millisecond})
 		lines := runSession(p, []string{call1, call2Reordered}, false, false)
 		if len(lines) != 2 {
 			rep.Violations = append(rep.Violations, fmt.Sprintf("mcp %s reordered retry: expected 2 responses", opID))
@@ -978,9 +978,9 @@ func runMCPProxySchedule(
 
 	case FaultProbeTimeoutInconclusive:
 		target.setBehavior(opID, httpOpBehavior{probeFail500: true})
-		p1, _ := proxy.New(proxy.Options{Scope: "sim-mcp", Store: st, Identity: id, WorkDir: workDir, CallTimeout: 500 * time.Millisecond})
+		p1, _ := proxy.New(proxy.Options{PolicyDefault: config.DefaultAllow, Scope: "sim-mcp", Store: st, Identity: id, WorkDir: workDir, CallTimeout: 500 * time.Millisecond})
 		_ = runSession(p1, []string{call1}, false, true)
-		p2, _ := proxy.New(proxy.Options{
+		p2, _ := proxy.New(proxy.Options{PolicyDefault: config.DefaultAllow,
 			Scope: "sim-mcp", Store: st, Identity: id, WorkDir: workDir, CallTimeout: 500 * time.Millisecond,
 			Drivers: map[string]reconcile.Driver{"apply_effect": httpDrv},
 		})
@@ -993,7 +993,7 @@ func runMCPProxySchedule(
 		rep.EscalatedInconclusive++
 
 	case FaultProofOneByteTamper:
-		p, _ := proxy.New(proxy.Options{Scope: "sim-mcp", Store: st, Identity: id, WorkDir: workDir, CallTimeout: 500 * time.Millisecond})
+		p, _ := proxy.New(proxy.Options{PolicyDefault: config.DefaultAllow, Scope: "sim-mcp", Store: st, Identity: id, WorkDir: workDir, CallTimeout: 500 * time.Millisecond})
 		_ = runSession(p, []string{call1}, false, false)
 		opKey, _ := protocol.CanonicalKey(protocol.KeyInput{Principal: protocol.UnauthenticatedPrincipal, Target: "mcp:sim-mcp",
 			Tool: "apply_effect", Arguments: json.RawMessage(fmt.Sprintf(`{"op_id":%q,"amount":%d}`, opID, amount))})
@@ -1139,7 +1139,7 @@ func runTxSagaSchedule(ctx context.Context, eng *engine.Engine, st *store.Store,
 	}
 	if useRealEngineComp {
 		// Exercise real EngineCompensator timeout -> UNCERTAIN -> ErrCompensationUncertain -> COMPENSATION_UNCERTAIN -> reconcile -> resume!
-		eng.Config.Actions["sim.undo.slow"] = config.Action{
+		eng.Config.Actions["sim.undo.slow"] = config.Action{Policy: &config.PolicyConfig{Default: config.DefaultAllow},
 			Command:   "sleep 0.25",
 			VerifyCmd: "true",
 			Timeout:   "40ms",

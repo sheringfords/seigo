@@ -170,7 +170,11 @@ func (m *Manager) Disengage(ctx context.Context, c Caller, req DisengageRequest,
 	if !reasonCode.MatchString(req.ReasonCode) || len(req.Note) > maxNote {
 		return nil, fmt.Errorf("%w: reason_code must be a short lower_case word", ErrInvalid)
 	}
-	d := &Disengagement{ID: randomHex(8), Tenant: c.Tenant, App: req.App, SessionID: req.SessionID, RunID: req.RunID, Author: req.Author,
+	id, err := randomHex(8)
+	if err != nil {
+		return nil, err
+	}
+	d := &Disengagement{ID: id, Tenant: c.Tenant, App: req.App, SessionID: req.SessionID, RunID: req.RunID, Author: req.Author,
 		Steward: c.Principal, ReasonCode: req.ReasonCode, Note: proof.RedactTextSecrets(req.Note), Repro: req.Repro, CreatedAt: m.Now().UTC().Format(fixedWidthMicros)}
 	if (s != nil || run != nil) && req.Author != "" {
 		return nil, fmt.Errorf("%w: the author is known from the session or run", ErrInvalid)

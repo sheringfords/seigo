@@ -279,7 +279,7 @@ func engineSaga(t *testing.T) (*ruleSaga, *engine.Engine, func() (*RepairReport,
 	dir := t.TempDir()
 	log := filepath.Join(dir, "sent")
 	eng := engine.New(&config.Config{Version: 1, Actions: map[string]config.Action{
-		"refund": {Command: "echo x >> " + log + "; test -e " + filepath.Join(dir, "up"), VerifyCmd: "true", Timeout: "1s"}}}, w.st, w.id, dir)
+		"refund": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, Command: "echo x >> " + log + "; test -e " + filepath.Join(dir, "up"), VerifyCmd: "true", Timeout: "1s"}}}, w.st, w.id, dir)
 	repair := func() (*RepairReport, error) {
 		return w.c.RepairStep(context.Background(), "tx", "a", "x", RepairOptions{Compensate: EngineCompensator(eng, "tx"), IdempotentCompensate: true})
 	}

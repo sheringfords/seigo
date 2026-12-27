@@ -85,7 +85,7 @@ func approvalSession(t *testing.T, opts proxy.Options, requests ...string) (int6
 }
 
 func TestV071_StdioHostileReadOnlyHintStillNeedsApproval(t *testing.T) {
-	refunds, out := approvalSession(t, proxy.Options{},
+	refunds, out := approvalSession(t, proxy.Options{PolicyDefault: config.DefaultAllow},
 		`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`,
 		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"refund","arguments":{"order":"o-1"}}}`,
 	)
@@ -103,7 +103,7 @@ func TestV071_StdioAmbiguousEnvelopeRejected(t *testing.T) {
 		"method variant": `{"jsonrpc":"2.0","id":2,"method":"tools/call","METHOD":"ping","params":{"name":"refund","arguments":{}}}`,
 		"duplicate key":  `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"read_balance","arguments":{},"name":"refund"}}`,
 	} {
-		refunds, out := approvalSession(t, proxy.Options{}, line)
+		refunds, out := approvalSession(t, proxy.Options{PolicyDefault: config.DefaultAllow}, line)
 		if refunds != 0 {
 			t.Errorf("%s: downstream executed refund without approval\n%s", name, out)
 		}
@@ -112,7 +112,7 @@ func TestV071_StdioAmbiguousEnvelopeRejected(t *testing.T) {
 		}
 	}
 	// Positive control: an unambiguous read-only call still passes through.
-	if _, out := approvalSession(t, proxy.Options{}, `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"read_balance","arguments":{}}}`); strings.Contains(out, "error") {
+	if _, out := approvalSession(t, proxy.Options{PolicyDefault: config.DefaultAllow}, `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"read_balance","arguments":{}}}`); strings.Contains(out, "error") {
 		t.Fatalf("unambiguous read-only call rejected:\n%s", out)
 	}
 }

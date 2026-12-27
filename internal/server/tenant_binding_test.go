@@ -28,8 +28,8 @@ import (
 func tenantBoundServer(t *testing.T, upstreamURL string, auth AuthConfig) *httptest.Server {
 	t.Helper()
 	s := v07Server(t, Options{Config: &config.Config{Version: 1, Targets: map[string]config.TargetConfig{
-		"payments": {BaseURL: upstreamURL},
-		"tools":    {BaseURL: upstreamURL},
+		"payments": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: upstreamURL},
+		"tools":    {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: upstreamURL},
 	}}, Auth: auth})
 	ts := httptest.NewServer(s)
 	t.Cleanup(ts.Close)
@@ -173,8 +173,8 @@ func TestTenantBinding_UnauthenticatedModeIsSingleTenant(t *testing.T) {
 		_, _ = io.WriteString(w, `{"refunded":true}`)
 	}))
 	defer upstream.Close()
-	s := v07Server(t, Options{Config: &config.Config{Version: 1, Targets: map[string]config.TargetConfig{"payments": {BaseURL: upstream.URL}}}})
-	s.auth = AuthConfig{} // v07Server installs test tokens; run unauthenticated.
+	s := v07Server(t, Options{Config: &config.Config{Version: 1, Targets: map[string]config.TargetConfig{"payments": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: upstream.URL}}}})
+	s.auth, s.insecure = AuthConfig{}, true // v07Server installs test tokens; run unauthenticated.
 	ts := httptest.NewServer(s)
 	defer ts.Close()
 	if st, b := tenantRefund(t, ts, "", "k1", "order-1/refund", ""); st != 200 {

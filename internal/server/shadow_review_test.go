@@ -152,7 +152,9 @@ func TestShadowUnstartedPromotionIsCheckedAgain(t *testing.T) {
 	w.act("steward", id, "promote")
 	w.srv = New(w.opts)
 	w.later()
-	w.target(func(tg *config.TargetConfig) { tg.Policy = &config.PolicyConfig{DenyIf: []string{"amount > 9000"}} })
+	w.target(func(tg *config.TargetConfig) {
+		tg.Policy = &config.PolicyConfig{Default: config.DefaultAllow, DenyIf: []string{"amount > 9000"}}
+	})
 	if r := w.act("steward", id, "promote"); r.code != 409 || r.Err != "witness_invalid" {
 		t.Fatalf("got %d %s", r.code, r.raw)
 	}
@@ -472,7 +474,9 @@ func TestShadowAPIOnlyResumeChecksPolicyBeforeTheFirstCall(t *testing.T) {
 			if s := w.session(id); !s.Dispatching {
 				t.Fatal("the crash came too early to test anything")
 			}
-			w.target(func(tg *config.TargetConfig) { tg.Policy = &config.PolicyConfig{DenyIf: []string{"amount > 9000"}} })
+			w.target(func(tg *config.TargetConfig) {
+				tg.Policy = &config.PolicyConfig{Default: config.DefaultAllow, DenyIf: []string{"amount > 9000"}}
+			})
 			r := w.act("steward", id, "promote")
 			if stage == "after-api-1" { // one call was sent: only forward
 				w.want(r, 200, shadow.StatePromoted)

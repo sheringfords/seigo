@@ -50,9 +50,9 @@ func (e *phaseCEnv) taintOf(t *testing.T, principal string) ifc.LabelSet {
 func labelledMod(base string) func(*Options) {
 	return func(o *Options) {
 		o.Config.IFCLabels = []string{"domain:hr"}
-		o.Config.Targets["crm"] = config.TargetConfig{BaseURL: base, IFC: &config.IFCConfig{SinkClass: "internal", OutputLabels: []string{"untrusted_web"}}}
-		o.Config.Targets["vault"] = config.TargetConfig{BaseURL: base, IFC: &config.IFCConfig{SinkClass: "internal", OutputLabels: []string{"secret"}}}
-		o.Config.Targets["trap"] = config.TargetConfig{BaseURL: base, IFC: &config.IFCConfig{SinkClass: "external_http", AutoQuarantine: true}}
+		o.Config.Targets["crm"] = config.TargetConfig{Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: base, IFC: &config.IFCConfig{SinkClass: "internal", OutputLabels: []string{"untrusted_web"}}}
+		o.Config.Targets["vault"] = config.TargetConfig{Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: base, IFC: &config.IFCConfig{SinkClass: "internal", OutputLabels: []string{"secret"}}}
+		o.Config.Targets["trap"] = config.TargetConfig{Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: base, IFC: &config.IFCConfig{SinkClass: "external_http", AutoQuarantine: true}}
 	}
 }
 
@@ -65,7 +65,7 @@ func TestChildCredentialIsConfined(t *testing.T) {
 			e, _ := openPhaseC(t, t.TempDir(), base, applied, func(o *Options) {
 				labelledMod(base)(o)
 				if !auth {
-					o.Auth = AuthConfig{}
+					o.Auth, o.InsecureLocalDev = AuthConfig{}, true
 				}
 			})
 			parent := childParent
@@ -514,7 +514,7 @@ func TestApprovedRunCarriesOutputLabels(t *testing.T) {
 // blocked one would then block nothing.
 func TestCheckLabels(t *testing.T) {
 	with := func(i config.IFCConfig, labels ...string) *config.Config {
-		return &config.Config{IFCLabels: labels, Targets: map[string]config.TargetConfig{"t": {IFC: &i}}}
+		return &config.Config{IFCLabels: labels, Targets: map[string]config.TargetConfig{"t": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, IFC: &i}}}
 	}
 	for name, c := range map[string]struct {
 		cfg *config.Config

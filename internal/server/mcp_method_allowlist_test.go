@@ -63,9 +63,9 @@ func newAllowlistServer(t *testing.T, extra []string) (*httptest.Server, func() 
 		t.Fatal(err)
 	}
 	cfg := &config.Config{Version: 1, Actions: map[string]config.Action{}, Targets: map[string]config.TargetConfig{
-		"svc": {BaseURL: upstream.URL, MCPPassthroughMethods: extra},
+		"svc": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: upstream.URL, MCPPassthroughMethods: extra},
 	}}
-	ts := httptest.NewServer(New(Options{Config: cfg, Store: st, Identity: id}))
+	ts := httptest.NewServer(New(Options{InsecureLocalDev: true, Config: cfg, Store: st, Identity: id}))
 	t.Cleanup(ts.Close)
 	return ts, func() []string {
 		mu.Lock()
@@ -141,7 +141,7 @@ func TestHTTPMCP_MethodAllowlistExplicitOptIn(t *testing.T) {
 	if got := seen(); strings.Join(got, ",") != "resources/read" {
 		t.Fatalf("upstream saw %v", got)
 	}
-	bad := &config.Config{Version: 1, Targets: map[string]config.TargetConfig{"svc": {BaseURL: "http://x", MCPPassthroughMethods: []string{"Tools/Call"}}}}
+	bad := &config.Config{Version: 1, Targets: map[string]config.TargetConfig{"svc": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: "http://x", MCPPassthroughMethods: []string{"Tools/Call"}}}}
 	if err := bad.Validate(); err == nil {
 		t.Fatal("config accepted tools/call in mcp_passthrough_methods")
 	}

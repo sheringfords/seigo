@@ -43,21 +43,21 @@ const (
 
 // Lease is an Ed25519-signed, short-lived, call-bounded capability token.
 type Lease struct {
-	ID                  string   `json:"id"`
-	ParentLeaseID       string   `json:"parent_lease_id,omitempty"`
-	Version             int      `json:"version,omitempty"`
-	Ancestors           []string `json:"ancestors,omitempty"`
-	AllowedActions      []string `json:"allowed_actions"`
-	MaxCalls            int      `json:"max_calls"`
-	ResourcePrefix      string   `json:"resource_prefix,omitempty"`
-	MaxAmount           float64  `json:"max_amount,omitempty"`
-	ExpiresAt           string   `json:"expires_at"`
-	BoundWorkload       string   `json:"bound_workload,omitempty"`
-	Caveats             []Caveat `json:"caveats,omitempty"`
+	ID                   string   `json:"id"`
+	ParentLeaseID        string   `json:"parent_lease_id,omitempty"`
+	Version              int      `json:"version,omitempty"`
+	Ancestors            []string `json:"ancestors,omitempty"`
+	AllowedActions       []string `json:"allowed_actions"`
+	MaxCalls             int      `json:"max_calls"`
+	ResourcePrefix       string   `json:"resource_prefix,omitempty"`
+	MaxAmount            float64  `json:"max_amount,omitempty"`
+	ExpiresAt            string   `json:"expires_at"`
+	BoundWorkload        string   `json:"bound_workload,omitempty"`
+	Caveats              []Caveat `json:"caveats,omitempty"`
 	AllowFineGrainedIFC  bool     `json:"allow_fine_grained_ifc,omitempty"`
 	AuthorityIncarnation uint64   `json:"authority_incarnation,omitempty"`
 	KeyID                string   `json:"key_id"`
-	Signature           string   `json:"signature"`
+	Signature            string   `json:"signature"`
 }
 
 type leaseRecord struct {
@@ -75,13 +75,13 @@ type leaseRegistry struct {
 // When backed by store.Backend, all lease records, ancestor chains, revocations,
 // and call usage counters are persisted transactionally in SQLite/PostgreSQL.
 type Manager struct {
-	mu                      sync.Mutex
-	be                      store.Backend
-	rel                     store.RelationalStore
-	migrated                bool
-	identity                *proof.Identity
-	reg                     *leaseRegistry
-	now                     func() time.Time
+	mu       sync.Mutex
+	be       store.Backend
+	rel      store.RelationalStore
+	migrated bool
+	identity *proof.Identity
+	reg      *leaseRegistry
+	now      func() time.Time
 	// incarnation returns the authority incarnation in force (package
 	// authority). A lease is good only under the one that issued it.
 	incarnation func(context.Context) (uint64, error)
