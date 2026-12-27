@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -439,5 +440,28 @@ func TestShellInjectionBlockedEndToEnd(t *testing.T) {
 	}
 	if !strings.Contains(res.Run.TargetOutput, malicious) {
 		t.Fatalf("expected literal output containing %q, got %q", malicious, res.Run.TargetOutput)
+	}
+}
+
+// TestShellOutputIsBounded: a command with much output ends normally, and only
+// the start of its output is kept.
+func TestShellOutputIsBounded(t *testing.T) {
+	eng, _ := newTestEngine(t, map[string]config.Action{
+		"noisy": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, Timeout: "30s",
+			Command: "echo first; head -c 50000000 /dev/zero | tr '\\0' x"},
+	})
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	res, err := eng.Run(context.Background(), engine.RunRequest{ActionName: "noisy", IdempotencyKey: "noisy-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtime.ReadMemStats(&after)
+	out := res.Run.TargetOutput
+	if !strings.HasPrefix(out, "first\nxxx") || !strings.HasSuffix(out, "x...[truncated]") || len(out) > 8300 {
+		t.Fatalf("state %s, %d bytes of output", res.Run.State, len(out))
+	}
+	if used := after.TotalAlloc - before.TotalAlloc; used > 25<<20 {
+		t.Fatalf("50 MB of output took %d bytes of memory", used)
 	}
 }
