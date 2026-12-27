@@ -10,6 +10,10 @@ let selected = "";
 let shown = ""; // the version of the selected change that is on the page
 let busy = false;
 let latest = null; // the list that is on the page
+let view = "changes";
+let rulesApp = "";
+let rulesData = null; // { summary, rules }
+const catchesByRule = new Map();
 
 function el(tag, props = {}, ...children) {
   const node = document.createElement(tag);
@@ -59,11 +63,14 @@ async function ask(path, body) {
 
 // forget ends the session on this page only.
 function forget() {
-  session = selected = shown = "";
-  latest = null;
+  session = selected = shown = rulesApp = "";
+  latest = rulesData = null;
+  view = "changes";
+  catchesByRule.clear();
   sessionStorage.removeItem(KEY);
   byId("summary").textContent = "";
-  for (const id of ["waiting", "recent", "detail"]) byId(id).replaceChildren();
+  byId("rules-error").textContent = "";
+  for (const id of ["waiting", "recent", "detail", "rules-summary", "rules-list"]) byId(id).replaceChildren();
   show();
 }
 
@@ -82,9 +89,22 @@ async function signOut() {
 
 function show() {
   byId("login").hidden = session !== "";
-  byId("inbox").hidden = session === "";
+  byId("inbox").hidden = session === "" || view !== "changes";
+  byId("rules").hidden = session === "" || view !== "rules";
+  byId("views").hidden = session === "";
+  byId("tab-changes").setAttribute("aria-pressed", String(view === "changes"));
+  byId("tab-rules").setAttribute("aria-pressed", String(view === "rules"));
   byId("leave").hidden = session === "";
   byId("mode").hidden = !readOnly || session === "";
+}
+
+function setView(next) {
+  view = next === "rules" ? "rules" : "changes";
+  if (view === "rules" && !byId("rules-app").value && latest) {
+    const sess = latest.changes.find((c) => c.kind === "session" && c.title.startsWith("shadow of "));
+    if (sess) byId("rules-app").value = sess.title.slice("shadow of ".length).split(" (")[0];
+  }
+  show();
 }
 
 async function signIn() {
@@ -342,7 +362,15 @@ function copied(copy) {
 
 function transaction(saga) {
   const steps = (saga.step_order || Object.keys(saga.steps || {})).map((id) => (saga.steps || {})[id]).filter((step) => step);
-  return section("Steps", bullets(steps.map((s) => s.id + ": " + s.state + (s.run_id ? " (" + s.run_id + ")" : ""))));
+  const formatStep = (s) => {
+    const bits = [s.id + ": " + s.state];
+    if (String(s.effect || "").toLowerCase() === "pivot") bits.push("[irreversible pivot]");
+    if (s.run_id) bits.push("run " + s.run_id);
+    if (s.compensate_action) bits.push("inverse " + s.compensate_action);
+    if (s.error_summary) bits.push("error: " + s.error_summary);
+    return bits.join(" | ");
+  };
+  return section("Steps", bullets(steps.map(formatStep)));
 }
 
 function history(events) {
@@ -416,8 +444,186 @@ function decisions(detail) {
   return box;
 }
 
+function formatRate(value) {
+  if (value === null || value === undefined) return "n/a (no promotions yet)";
+  return Number(value).toFixed(1);
+}
+
+async function loadRules(appName) {
+  const app = String(appName !== undefined ? appName : byId("rules-app").value || "").trim();
+  byId("rules-error").textContent = "";
+  if (!app) {
+    byId("rules-error").textContent = "Enter an app name.";
+    return;
+  }
+  byId("rules-app").value = app;
+  rulesApp = app;
+  try {
+    const [summary, list] = await Promise.all([
+      ask("/api/rules/apps/" + encodeURIComponent(app) + "/summary"),
+      ask("/api/rules/apps/" + encodeURIComponent(app)),
+    ]);
+    if (rulesApp !== app) return;
+    rulesData = { summary, rules: list.rules || [] };
+    renderRules();
+  } catch (error) {
+    if (rulesApp === app) {
+      byId("rules-error").textContent = error.message;
+      byId("rules-summary").replaceChildren();
+      byId("rules-list").replaceChildren();
+    }
+  }
+}
+
+async function setRuleMode(ruleID, mode, errorEl) {
+  errorEl.textContent = "";
+  try {
+    await ask("/api/rules/" + encodeURIComponent(ruleID) + "/mode", { mode });
+    await loadRules(rulesApp);
+  } catch (error) {
+    errorEl.textContent = error.message;
+  }
+}
+
+async function loadRuleCatches(ruleID, errorEl) {
+  errorEl.textContent = "";
+  try {
+    const data = await ask("/api/rules/" + encodeURIComponent(ruleID) + "/catches");
+    catchesByRule.set(ruleID, data);
+    renderRules();
+  } catch (error) {
+    errorEl.textContent = error.message;
+  }
+}
+
+async function markFalseReject(ruleID, catchID, errorEl) {
+  errorEl.textContent = "";
+  try {
+    await ask("/api/rules/" + encodeURIComponent(ruleID) + "/false-rejects", { catch_id: catchID });
+    const data = await ask("/api/rules/" + encodeURIComponent(ruleID) + "/catches");
+    catchesByRule.set(ruleID, data);
+    await loadRules(rulesApp);
+  } catch (error) {
+    errorEl.textContent = error.message;
+  }
+}
+
+function renderRuleCatches(ruleID, errorEl) {
+  const data = catchesByRule.get(ruleID);
+  if (!data) return null;
+  const rows = data.catches || [];
+  if (!rows.length) return el("p", { class: "reason rule-catches", text: "No catches recorded for this rule." });
+  return el(
+    "div",
+    { class: "rule-catches" },
+    el(
+      "table",
+      {},
+      el("tr", {}, ...["Catch", "Mode", "Surface", "Principal", "Caught", "False reject"].map((text) => el("th", { text }))),
+      ...rows.map((c) =>
+        el(
+          "tr",
+          {},
+          el("td", { text: c.id }),
+          el("td", { text: c.mode }),
+          el("td", { text: c.surface }),
+          el("td", { text: c.principal || "" }),
+          el("td", { text: when(c.caught_at) }),
+          el(
+            "td",
+            {},
+            c.false_reject_by
+              ? el("span", { text: "marked by " + c.false_reject_by })
+              : readOnly
+                ? el("span", { text: "read-only" })
+                : el("button", { text: "Mark false reject", click: () => markFalseReject(ruleID, c.id, errorEl) }),
+          ),
+        ),
+      ),
+    ),
+  );
+}
+
+function renderRules() {
+  if (!rulesData) return;
+  const s = rulesData.summary;
+  const summaryParts = [
+    el("h2", { text: "Rule efficacy for " + (s.app || rulesApp) }),
+    facts([
+      ["Interventions per 100 promotions", formatRate(s.interventions_per_100_promotions)],
+      ["Interventions", s.interventions],
+      ["Promotions", s.promotions],
+      ["Active rules", (s.rules_enforcing || 0) + " enforcing, " + (s.rules_observing || 0) + " observing (" + (s.rules_retired || 0) + " retired)"],
+      ["Catches", (s.catch_count || 0) + " total (" + (s.blocked || 0) + " blocked, " + (s.observed || 0) + " observed)"],
+      ["False rejects", s.false_reject_count || 0],
+      s.catches_not_counted ? ["Catches not counted", s.catches_not_counted] : ["", ""],
+    ]),
+  ];
+  if (s.months && s.months.length) {
+    summaryParts.push(
+      ...section(
+        "By month",
+        el(
+          "table",
+          {},
+          el("tr", {}, ...["Month", "Interventions", "Promotions", "Per 100 promotions"].map((text) => el("th", { text }))),
+          ...s.months.map((m) =>
+            el("tr", {}, el("td", { text: m.month }), el("td", { text: m.interventions }), el("td", { text: m.promotions }), el("td", { text: formatRate(m.interventions_per_100_promotions) })),
+          ),
+        ),
+      ),
+    );
+  }
+  byId("rules-summary").replaceChildren(...summaryParts);
+
+  const active = rulesData.rules.filter((r) => !r.retired_at);
+  const retired = rulesData.rules.filter((r) => r.retired_at);
+  const card = (r) => {
+    const mode = r.retired_at ? "retired" : r.mode === "observe" ? "observe" : "enforce";
+    const stats = r.stats || {};
+    const errorEl = el("p", { class: "error", role: "alert" });
+    const controls = [el("button", { text: "Show catches", click: () => loadRuleCatches(r.id, errorEl) })];
+    if (!r.retired_at && !readOnly) {
+      const nextMode = mode === "observe" ? "enforce" : "observe";
+      controls.unshift(
+        el("button", {
+          text: nextMode === "observe" ? "Switch to observe" : "Switch to enforce",
+          class: nextMode === "enforce" ? "primary" : "",
+          click: () => setRuleMode(r.id, nextMode, errorEl),
+        }),
+      );
+    }
+    return el(
+      "div",
+      { class: "rule-card" },
+      el("h4", { text: r.id + " (" + r.kind + ")" }),
+      el("div", { class: "row" }, el("span", { class: mode === "enforce" ? "chip ok" : mode === "observe" ? "chip wait" : "chip", text: mode })),
+      facts([
+        ["Reason", r.reason_code],
+        ["Steward", r.steward],
+        ["Created", when(r.created_at)],
+        ["Catches", (stats.catch_count || 0) + " (" + (stats.blocked || 0) + " blocked, " + (stats.observed || 0) + " observed, " + (stats.false_reject_count || 0) + " false rejects)"],
+      ]),
+      el("div", { class: "row" }, ...controls),
+      errorEl,
+      renderRuleCatches(r.id, errorEl),
+    );
+  };
+  const listParts = [
+    ...section("Active rules", active.length ? el("div", {}, ...active.map(card)) : el("p", { class: "reason", text: "No active rules for this app." })),
+    ...(retired.length ? section("Retired rules", el("div", {}, ...retired.map(card))) : []),
+  ];
+  byId("rules-list").replaceChildren(...listParts);
+}
+
 byId("enter").addEventListener("click", signIn);
 byId("leave").addEventListener("click", signOut);
+byId("tab-changes").addEventListener("click", () => setView("changes"));
+byId("tab-rules").addEventListener("click", () => setView("rules"));
+byId("rules-load").addEventListener("click", () => loadRules());
+byId("rules-app").addEventListener("keydown", (event) => {
+  if (event.key === "Enter") loadRules();
+});
 byId("code").addEventListener("keydown", (event) => {
   if (event.key === "Enter") signIn();
 });

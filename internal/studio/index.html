@@ -10,6 +10,10 @@
 <body>
 <header>
   <h1>Seigo <span>Studio</span></h1>
+  <div id="views" class="row" hidden>
+    <button id="tab-changes" aria-pressed="true">Changes</button>
+    <button id="tab-rules" aria-pressed="false">Rules</button>
+  </div>
   <p id="summary" role="status"></p>
   <span id="mode" class="chip" hidden>read-only</span>
   <button id="leave" hidden>Sign out</button>
@@ -33,6 +37,18 @@
     <ul id="recent"></ul>
   </nav>
   <article id="detail" aria-live="polite"></article>
+</main>
+
+<main id="rules" hidden>
+  <section class="rules-bar">
+    <div class="row">
+      <input id="rules-app" type="text" autocomplete="off" spellcheck="false" placeholder="App name" aria-label="App name">
+      <button id="rules-load" class="primary">Load rules</button>
+    </div>
+    <p id="rules-error" class="error" role="alert"></p>
+  </section>
+  <section id="rules-summary"></section>
+  <section id="rules-list"></section>
 </main>
 </body>
 </html>
