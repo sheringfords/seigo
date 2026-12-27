@@ -60,6 +60,7 @@ jobs:
       - name: Short fuzz runs
         run: |
           go test -run '^$' -fuzz '^FuzzJCSCanonicalize$' -fuzztime 15s ./internal/canonjson
+          go test -run '^$' -fuzz '^FuzzNumbersDoNotCollide$' -fuzztime 15s ./internal/canonjson
           go test -run '^$' -fuzz '^FuzzPolicyEval$' -fuzztime 15s ./internal/policy
           go test -run '^$' -fuzz '^FuzzWitnessVerify$' -fuzztime 15s ./internal/witness
       - name: PostgreSQL Backend Contract Tests

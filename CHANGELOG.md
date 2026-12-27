@@ -1,5 +1,42 @@
 # Changelog
 
+## Unreleased
+
+**Check these before you upgrade:**
+
+1. **An absent write is not sent again on its own.** After a probe that finds no write, Seigo used to repeat it once. For an
+   effect that is unspecified or `compensatable` only time says that the first request cannot still arrive, so the
+   run now stays UNCERTAIN for a person. Set `allow_timed_absent_retry: true` on the action or target to have the
+   retry back. Nothing changes for `idempotent` and `pivot`. See [provider contracts](docs/provider-contracts.md).
+2. **There is no way back without a backup.** This version, and those after it, refuse a database that a later version has migrated.
+3. **Upgrade all servers that share a database together.** New leases have version 3, which older servers refuse. Leases
+   and revocation lists that older versions signed stay valid.
+4. **A pivot always holds the lock of its operation**, also when the caller names a resource key, which is a second
+   lock then. The fence token that the target gets names the operation, as `effect:<operation>`. Callers cannot use keys
+   that begin with `effect:`.
+5. **A number from 2^53 on must be exact in every spelling.** `9007199254740993.0` and `9007199254740993e0` are refused, like
+   `9007199254740993` before.
+6. **`X-Seigo-Protocol` is checked.** Another version than `seigo.wire.v1` gets `400 unsupported_protocol`.
+7. **An answer with status 500 has a reference instead of the reason**, and is `application/problem+json`. The
+   `error` is `seigo_internal_error`, unless it had a code of its own. The server's log has the reason under that reference.
+8. **The server does not start beside a `signing.pub` of another key**, or beside one whose private key is missing.
+
+### Fixed
+
+- A probe that began before the first request had run out of time counted as proof that the write is absent.
+- Two callers with different resource keys could send the same pivot at the same time.
+- A session could read an answer from its cache that was older than its own write.
+- `VerifyEventInclusion` accepted the epoch root of another run. It takes the run now.
+- A lease whose ancestor is missing from the store was charged without the budget and the revocation of that ancestor.
+- 21 places dropped the error of a signed event that could not be written. Such a gap is now reported on standard error
+  and counted as `audit_gaps` in `/v1/health?deep=1`.
+- A crash could leave a key, checkpoint or state file half written.
+- All the output of a shell action or a command probe was kept in memory.
+
+### Added
+
+- 15 more mutants (710 in total), and the fuzz target `FuzzNumbersDoNotCollide`. See evidence §2.25 for tests and gaps.
+
 ## 1.5.0
 
 **Before you upgrade:** rules of the kind `api` that stewards made so far held in shadow sessions only. They now also
