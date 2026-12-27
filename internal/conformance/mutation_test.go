@@ -2871,8 +2871,8 @@ var mutants = []mutant{
 	{
 		name: "approval overrides a deny rule", invariant: "I5 (approval)",
 		file: "internal/proxy/approval.go",
-		old:  "if _, err := policy.EvaluateDeny(localPol, args); err != nil {",
-		new:  "if _, err := policy.EvaluateDeny(localPol, args); false && err != nil {",
+		old:  "if _, err := policy.Decide(localPol, args, requireApproval); err != nil {",
+		new:  "if _, err := policy.Decide(localPol, args, requireApproval); false && err != nil {",
 		pkg:  "./internal/proxy", run: "^TestStdioHeldCallCanBeApproved$",
 	},
 	{
@@ -3375,8 +3375,8 @@ var mutants = []mutant{
 	{
 		name: "plain health check names the version", invariant: "I3 (operators only)",
 		file: "internal/server/server.go",
-		old:  "\"status\": \"ok\", \"backend\": s.backendKind})",
-		new:  "\"status\": \"ok\", \"version\": s.version, \"backend\": s.backendKind})",
+		old:  "\"status\": \"ok\", \"backend\": s.backendKind}",
+		new:  "\"status\": \"ok\", \"version\": s.version, \"backend\": s.backendKind}",
 		pkg:  "./internal/server", run: "^TestPlainHealthIsCheapAndDeepHealthIsForOperators$",
 	},
 	{
@@ -4558,6 +4558,33 @@ var mutants = []mutant{
 		new:  "_ = app.ProtectedPaths()",
 		pkg:  "./internal/server", run: "^TestVerifierProtectsTests$",
 	},
+
+	// Secure by default (issue 29).
+	{name: "server starts without tokens", invariant: "S1 (fail-closed startup)", file: "cmd/seigo/serve_preflight.go", old: "if len(tokens) == 0 {", new: "if false {", pkg: "./cmd/seigo", run: "^TestServeRefusesToStart$"},
+	{name: "one token for an agent and an operator", invariant: "S1 (fail-closed startup)", file: "cmd/seigo/serve_preflight.go", old: "if old, ok := owner[tok]; ok && old != who {", new: "if old, ok := owner[tok]; ok && old != who && false {", pkg: "./cmd/seigo", run: "^TestServeTokenProblems$"},
+	{name: "a blank token is a token", invariant: "S1 (fail-closed startup)", file: "cmd/seigo/serve_preflight.go", old: "case strings.TrimSpace(tok) == \"\":", new: "case false:", pkg: "./cmd/seigo", run: "^TestServeTokenProblems$"},
+	{name: "one principal in both roles", invariant: "S1 (fail-closed startup)", file: "cmd/seigo/serve_preflight.go", old: "if old, ok := roles[name]; ok && old != role {", new: "if old, ok := roles[name]; ok && old != role && false {", pkg: "./cmd/seigo", run: "^TestServeTokenProblems$"},
+	{name: "a retired flag is ignored", invariant: "S1 (fail-closed startup)", file: "cmd/seigo/main.go", old: "\tif retired {", new: "\tif retired && false {", pkg: "./cmd/seigo", run: "^TestServeRefusesToStart$"},
+	{name: "insecure mode for everybody", invariant: "S1 (fail-closed startup)", file: "cmd/seigo/serve_preflight.go", old: "\tif e.insecureLocalDev {\n\t\tif !loopback {", new: "\tif e.insecureLocalDev {\n\t\tif false {", pkg: "./cmd/seigo", run: "^TestExposure$"},
+	{name: "insecure mode beside tokens", invariant: "S1 (fail-closed startup)", file: "cmd/seigo/serve_preflight.go", old: "if len(auth.AgentTokens)+len(auth.OperatorTokens) > 0 {", new: "if false {", pkg: "./cmd/seigo", run: "^TestRequireRoles$"},
+	{name: "embedded server without tokens is open", invariant: "S1 (fail-closed startup)", file: "internal/server/auth.go", old: "if !s.insecure && !s.auth.Enabled() && !s.requireDPoP {\n\t\treturn authPrincipal{}, false", new: "if !s.insecure && !s.auth.Enabled() && !s.requireDPoP {\n\t\treturn authPrincipal{Principal: \"x\", Role: RoleOperator}, true", pkg: "./internal/server", run: "^TestServerWithoutAuthRefusesEverybody$"},
+	{name: "a warning repeats the secret", invariant: "S1 (fail-closed startup)", file: "cmd/seigo/serve_preflight.go", old: "used = append(used, \"--\"+f.Name)", new: "used = append(used, \"--\"+f.Name+\" \"+f.Value.String())", pkg: "./cmd/seigo", run: "^TestSecretFlagWarning$"},
+	{name: "plain HTTP off loopback", invariant: "S2 (transport)", file: "cmd/seigo/serve_preflight.go", old: "if !loopback && !e.tls && !e.trustUpstreamTLS {", new: "if false {", pkg: "./cmd/seigo", run: "^TestExposure$"},
+	{name: "a host name counts as loopback", invariant: "S2 (transport)", file: "cmd/seigo/serve_preflight.go", old: "\treturn ip != nil && ip.IsLoopback()", new: "\treturn ip != nil && ip.IsLoopback() || host == \"localhost\" || host == \"\"", pkg: "./cmd/seigo", run: "^TestExposure$"},
+	{name: "TLS alone asks for a client certificate", invariant: "S2 (transport)", file: "internal/server/mtls.go", old: "return &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{cert}}", new: "return &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{cert}, ClientAuth: tls.RequireAnyClientCert}", pkg: "./cmd/seigo", run: "^TestServeTLSWithoutMTLS$"},
+	{name: "TLS 1.1 is accepted", invariant: "S2 (transport)", file: "internal/server/mtls.go", old: "return &tls.Config{MinVersion: tls.VersionTLS12, Certificates", new: "return &tls.Config{MinVersion: tls.VersionTLS10, Certificates", pkg: "./cmd/seigo", run: "^TestServeTLSWithoutMTLS$"},
+	{name: "a client CA is configured and not asked", invariant: "S2 (transport)", file: "cmd/seigo/main.go", old: "\t\tif mtlsEnabled {\n\t\t\tcaPEM", new: "\t\tif false {\n\t\t\tcaPEM", pkg: "./cmd/seigo", run: "^TestServeMTLSNeedsACertificate$"},
+	{name: "Vault token over plain HTTP", invariant: "S2 (transport)", file: "internal/broker/broker.go", old: "addr, err := vaultBase(addr, b.vaultLoopbackHTTP())", new: "addr, err := vaultBase(addr, true)", pkg: "./internal/broker", run: "^TestVaultTokenIsNotSentInClearText$"},
+	{name: "silence allows", invariant: "P1 (default deny)", file: "internal/policy/policy.go", old: "case def == config.DefaultAllow && !requireApproval:", new: "case (def == config.DefaultAllow || def == \"\") && !requireApproval:", pkg: "./internal/policy", run: "^TestPolicyDefault$"},
+	{name: "a missing policy allows", invariant: "P1 (default deny)", file: "internal/policy/policy.go", old: "\t\treturn fallback(nil, requireApproval)\n", new: "\t\treturn Result{Decision: DecisionAllow}, nil\n", pkg: "./internal/policy", run: "^TestPolicyDefault$"},
+	{name: "default allow skips the approval", invariant: "P1 (default deny)", file: "internal/policy/policy.go", old: "case def == config.DefaultAllow && !requireApproval:", new: "case def == config.DefaultAllow:", pkg: "./internal/policy", run: "^TestPolicyDefault$"},
+	{name: "refused calls use up the rate limit", invariant: "P1 (default deny)", file: "internal/policy/policy.go", old: "\tdecided, err := Decide(pol, params, defaultRequireApproval)\n\tif err != nil {", new: "\tdecided, err := Decide(pol, params, defaultRequireApproval)\n\tif err != nil && pol.MaxRunsPerWindow == 0 {", pkg: "./internal/policy", run: "^TestDefaultDenyAndLimits$"},
+	{name: "an approval overrides a later refusal of an action", invariant: "P1 (default deny)", file: "internal/engine/engine.go", old: "if _, err := policy.Decide(act.Policy, policy.ParamsFromStrings(callerInputs), act.RequireApproval); err != nil {\n\t\t\treturn nil, fmt.Errorf(\"run %s is not dispatched", new: "if _, err := policy.Decide(act.Policy, policy.ParamsFromStrings(callerInputs), act.RequireApproval); err != nil && false {\n\t\t\treturn nil, fmt.Errorf(\"run %s is not dispatched", pkg: "./internal/engine", run: "^TestApprovalDoesNotOverrideALaterRefusal$"},
+	{name: "the proxy default overrides the file", invariant: "P1 (default deny)", file: "internal/proxy/proxy.go", old: "if p.policyDefault != \"\" && !requireApproval && (localPol == nil || localPol.Default == \"\") {", new: "if p.policyDefault != \"\" && !requireApproval {", pkg: "./internal/proxy", run: "^TestStdioPolicyDefault$"},
+	{name: "the breaker block takes a default", invariant: "P1 (default deny)", file: "internal/config/config.go", old: "if c.CircuitBreaker.Default != \"\" {", new: "if false {", pkg: "./internal/config", run: "^TestPolicyDefaultIsValidated$"},
+	{name: "an unknown default is taken", invariant: "P1 (default deny)", file: "internal/config/config.go", old: "\tcase \"\", DefaultDeny, DefaultRequireApproval, DefaultAllow:\n\tdefault:\n\t\treturn fmt.Errorf(\"%s: policy default", new: "\tcase \"\", DefaultDeny, DefaultRequireApproval, DefaultAllow:\n\tcase \"\\x00\":\n\t\treturn fmt.Errorf(\"%s: policy default", pkg: "./internal/config", run: "^TestPolicyDefaultIsValidated$"},
+	{name: "a retry rewrites the lineage of a run", invariant: "I12 (transitive quarantine)", file: "internal/store/relational_sqlite.go", old: "ON CONFLICT(id) DO NOTHING`,\n\t\t\trow.ID, row.AgentID", new: "ON CONFLICT(id) DO UPDATE SET agent_id = excluded.agent_id, parent_run_id = excluded.parent_run_id`,\n\t\t\trow.ID, row.AgentID", pkg: "./internal/airlock", run: "^TestQuarantineSurvivesRestartAndReplay$"},
+	{name: "an unreadable airlock file is ignored", invariant: "I12 (transitive quarantine)", file: "internal/airlock/quarantine.go", old: "return nil, fmt.Errorf(\"airlock state %s: %w\", a.stateFile, err)", new: "return a, nil", pkg: "./internal/airlock", run: "^TestUnreadableStateFileIsAnError$"},
 }
 
 func repoRoot(t *testing.T) string {
@@ -4581,6 +4608,29 @@ func goTest(t *testing.T, root, pkg, run, overlay string) (bool, string) {
 	cmd.Stdout, cmd.Stderr = &out, &out
 	err := cmd.Run()
 	return err == nil, out.String()
+}
+
+// A mutant whose target moved tests nothing. This finds it without the suite.
+func TestMutantTargetsExist(t *testing.T) {
+	root := repoRoot(t)
+	names := map[string]bool{}
+	for _, m := range mutants {
+		if names[m.name] {
+			t.Errorf("two mutants are called %q", m.name)
+		}
+		names[m.name] = true
+		src, err := os.ReadFile(filepath.Join(root, m.file))
+		if err != nil {
+			t.Fatal(err)
+		}
+		mut := string(src)
+		for _, e := range append([][2]string{{m.old, m.new}}, m.more...) {
+			if n := strings.Count(mut, e[0]); n != 1 {
+				t.Errorf("%s: %q occurs %d times in %s", m.name, e[0], n, m.file)
+			}
+			mut = strings.Replace(mut, e[0], e[1], 1)
+		}
+	}
 }
 
 func TestMutantsAreKilled(t *testing.T) {
