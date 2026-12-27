@@ -3162,12 +3162,13 @@ func (s *Server) handleTxList(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	sagas := s.txCoord.List()
-	visible := sagas[:0]
-	for _, saga := range sagas {
-		if s.canAccessScopedID(principal, saga.TxID) {
-			visible = append(visible, saga)
-		}
+	visible, err := s.txCoord.ListFiltered(func(txID string) bool {
+		return s.canAccessScopedID(principal, txID)
+	})
+	if err != nil {
+		fmt.Fprintf(s.warnings, "seigo: tx list failed reading sagas: %v\n", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "sagas cannot be read"})
+		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"sagas": visible})
 }
