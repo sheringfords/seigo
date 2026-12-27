@@ -17,6 +17,7 @@ import (
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/shadow"
 	"github.com/sheringfords/seigo/internal/store"
+	"github.com/sheringfords/seigo/internal/tenancy"
 	"github.com/sheringfords/seigo/internal/tx"
 )
 
@@ -187,17 +188,94 @@ func FromSession(s *shadow.Session) Change {
 // FromSaga describes one transaction. Its steps are decided one by one with
 // seigo tx, so it offers nothing here.
 func FromSaga(s *tx.Saga) Change {
-	c := Change{ID: s.TxID, Kind: KindTransaction, State: s.State, CreatedAt: s.CreatedAt, UpdatedAt: s.UpdatedAt, Actions: []string{},
-		Title: fmt.Sprintf("transaction of %d steps", len(s.Steps)), Promise: "each step is a call of its own; committed steps are undone by their inverse actions"}
+	c := Change{
+		ID:        s.TxID,
+		Kind:      KindTransaction,
+		State:     s.State,
+		CreatedAt: s.CreatedAt,
+		UpdatedAt: s.UpdatedAt,
+		Actions:   []string{},
+		Title:     fmt.Sprintf("transaction of %d steps", len(s.Steps)),
+	}
+	if tenant, _, ok := tenancy.Split(s.TxID); ok && tenant != tenancy.Default {
+		c.Tenant = tenant
+	}
+	var (
+		hasPivot         bool
+		pivotCommitted   bool
+		committedCount   int
+		compensatedCount int
+		failedCompCount  int
+	)
+	for _, st := range s.Steps {
+		if st == nil {
+			continue
+		}
+		if strings.EqualFold(st.Effect, "pivot") {
+			hasPivot = true
+			if st.State == tx.StepCommitted {
+				pivotCommitted = true
+			}
+		}
+		switch st.State {
+		case tx.StepCommitted:
+			committedCount++
+		case tx.StepCompensated:
+			compensatedCount++
+		case tx.StepCompensationFailed:
+			failedCompCount++
+		}
+	}
 	switch s.State {
-	case tx.StateOpen, tx.StateCompensating:
+	case tx.StateOpen:
 		c.Status = StatusOpen
+		switch {
+		case pivotCommitted:
+			c.Promise = "passed an irreversible pivot step; backward compensation is not available and only forward recovery is allowed"
+		case hasPivot:
+			c.Promise = "open transaction with an irreversible pivot step; steps before the pivot can be compensated only until the pivot commits"
+		case committedCount > 0:
+			c.Promise = fmt.Sprintf("open transaction with %d committed step(s); committed effects persist unless compensated", committedCount)
+		default:
+			c.Promise = "open transaction; no step has committed yet"
+		}
+	case tx.StateCompensating:
+		c.Status = StatusOpen
+		c.Promise = fmt.Sprintf("compensation is in progress (%d step(s) compensated so far); remaining committed effects persist until undone", compensatedCount)
+	case tx.StateCompensated:
+		c.Status = StatusFailed
+		if compensatedCount > 0 {
+			c.Promise = fmt.Sprintf("compensation completed for %d committed step(s) via their inverse actions", compensatedCount)
+		} else {
+			c.Promise = "transaction ended without committed steps to compensate"
+		}
 	case tx.StateCompensationUncertain:
-		c.Status, c.Waits, c.Reason = StatusUnknown, true, "an inverse action has no known outcome; use seigo tx repair or seigo tx resolve"
+		c.Status = StatusUnknown
+		c.Waits = true
+		c.Reason = "an inverse action has no known outcome; use seigo tx repair or seigo tx resolve"
+		if compensatedCount > 0 {
+			c.Promise = fmt.Sprintf("compensation outcome is uncertain (%d step(s) compensated; unresolved inverse action and any remaining committed effects may persist)", compensatedCount)
+		} else {
+			c.Promise = "compensation outcome is uncertain; unresolved inverse action and committed effects may persist"
+		}
+	case tx.StateAborted, "COMPENSATION_ABORTED":
+		c.Status = StatusFailed
+		c.Reason = "compensation aborted; inspect steps with seigo tx status or seigo tx repair"
+		if failedCompCount > 0 || committedCount > 0 {
+			c.Promise = fmt.Sprintf("compensation aborted (%d step(s) compensated, %d failed compensation, %d still committed); uncompensated effects persist", compensatedCount, failedCompCount, committedCount)
+		} else {
+			c.Promise = "compensation aborted; uncompensated effects may persist"
+		}
 	case tx.StateCommitted:
 		c.Status = StatusDone
+		if pivotCommitted {
+			c.Promise = "all steps committed, including an irreversible pivot step; committed effects persist"
+		} else {
+			c.Promise = "all steps committed; each step is a call of its own and its effects persist"
+		}
 	default:
 		c.Status = StatusFailed
+		c.Promise = "transaction state is unrecognized; inspect steps with seigo tx status"
 	}
 	return c
 }
@@ -277,7 +355,11 @@ func Local(ctx context.Context, be store.Backend, recent int) (*List, error) {
 	for _, s := range sessions {
 		cs = append(cs, FromSession(s))
 	}
-	for _, s := range tx.NewCoordinatorWithBackend(nil, be).List() {
+	sagas, err := tx.NewCoordinatorWithBackend(nil, be).List()
+	if err != nil {
+		return nil, err
+	}
+	for _, s := range sagas {
 		cs = append(cs, FromSaga(s))
 	}
 	return NewList(cs, truncated, recent), nil

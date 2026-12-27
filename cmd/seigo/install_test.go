@@ -80,4 +80,21 @@ func TestInstallScript(t *testing.T) {
 			t.Errorf("%s: gh was asked %q", c.name, asked)
 		}
 	}
+
+	for _, c := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"missing version value", []string{"--version"}, "--version requires a value"},
+		{"empty version value", []string{"--version", ""}, "--version requires a value"},
+		{"missing install-dir value", []string{"--install-dir"}, "--install-dir requires a value"},
+		{"empty install-dir value", []string{"--install-dir", ""}, "--install-dir requires a value"},
+	} {
+		cmd := exec.Command("/bin/sh", append([]string{script}, c.args...)...)
+		out, err := cmd.CombinedOutput()
+		if err == nil || cmd.ProcessState.ExitCode() != 2 || !strings.Contains(string(out), c.want) || !strings.Contains(string(out), "Usage:") {
+			t.Errorf("%s: err=%v code=%d out=%s", c.name, err, cmd.ProcessState.ExitCode(), out)
+		}
+	}
 }

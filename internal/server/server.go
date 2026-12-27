@@ -3162,7 +3162,11 @@ func (s *Server) handleTxList(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	sagas := s.txCoord.List()
+	sagas, err := s.txCoord.List()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "sagas cannot be read"})
+		return
+	}
 	visible := sagas[:0]
 	for _, saga := range sagas {
 		if s.canAccessScopedID(principal, saga.TxID) {

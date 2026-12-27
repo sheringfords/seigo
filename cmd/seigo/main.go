@@ -1235,7 +1235,7 @@ func cmdServe(args []string) int {
 		}
 	}
 	reach.warn(os.Stderr)
-	warnSecretFlags(fs, *dsnFlag, os.Stderr)
+	warnSecretFlags(fs, resolveDSNFlag(*dsnFlag), os.Stderr)
 	warnUndecided(cfg)
 
 	res := config.ResolveStateDir(wd, resolveStateFlag(*stateFlag))
@@ -1533,7 +1533,12 @@ func cmdTx(args []string) int {
 		fmt.Println(string(b))
 		return 0
 	case "list":
-		for _, s := range coord.List() {
+		sagas, err := coord.List()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			return 1
+		}
+		for _, s := range sagas {
 			fmt.Printf("%-24s %-14s steps=%d events=%d\n", s.TxID, s.State, len(s.StepOrder), len(s.Events))
 		}
 		return 0
