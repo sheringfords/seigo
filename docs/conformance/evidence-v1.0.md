@@ -126,7 +126,7 @@ external business effects or multi-node PostgreSQL failover.
 
 ### 2.4 Wire profile and cross-language vectors
 
-`protocol/vectors/v1/profile.json` (`seigo.profile.v1`) holds 42 positive and
+`protocol/vectors/v1/profile.json` (`seigo.profile.v1`) holds 51 positive and
 negative cases. The expected acceptance and canonical form are hand-written.
 Keys are derived from that hand-written canonical text with the published
 formula, independently of every SDK canonicalizer. The cases cover:

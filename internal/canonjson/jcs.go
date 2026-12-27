@@ -20,8 +20,8 @@ import (
 
 // ErrNonCanonicalJSON is returned for JSON that cannot be canonicalized
 // unambiguously: duplicate object keys, invalid UTF-8, lone surrogates,
-// non-finite numbers, integers beyond IEEE-754 exact range, or nesting deeper
-// than maxJCSDepth.
+// non-finite numbers, numbers from 2^53 on that a double does not hold as written,
+// or nesting deeper than maxJCSDepth.
 var ErrNonCanonicalJSON = errors.New("protocol: JSON cannot be canonicalized")
 
 const maxJCSDepth = 128
@@ -195,12 +195,12 @@ func formatNumber(lit json.Number) (string, error) {
 	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
 		return "", fmt.Errorf("%w: number %q is not a finite IEEE-754 double", ErrNonCanonicalJSON, s)
 	}
-	if !strings.ContainsAny(s, ".eE") && math.Abs(f) >= maxExactInt {
-		// An integer literal that a double cannot represent exactly would
-		// silently collide with a neighbouring integer.
-		if strconv.FormatFloat(f, 'f', -1, 64) != strings.TrimPrefix(s, "+") {
-			return "", fmt.Errorf("%w: integer %s exceeds exact double range", ErrNonCanonicalJSON, s)
-		}
+	if math.Abs(f) >= maxExactInt && decimalOf(s) != decimalOf(strconv.FormatFloat(f, 'e', -1, 64)) {
+		// From 2^53 on, doubles are further apart than integers. A literal that
+		// is not the number written back below would silently collide with a
+		// neighbour, whether it is spelled 9007199254740993, 9007199254740993.0
+		// or 9007199254740993e0.
+		return "", fmt.Errorf("%w: number %s exceeds exact double range", ErrNonCanonicalJSON, s)
 	}
 	if f == 0 {
 		return "0", nil // also normalizes -0
@@ -213,6 +213,31 @@ func formatNumber(lit json.Number) (string, error) {
 	sign := exp[:1]
 	digits := strings.TrimLeft(exp[1:], "0")
 	return mant + "e" + sign + digits, nil
+}
+
+// decimal is the value of a JSON number literal: 0.digits * 10^exp, without
+// zeros at either end of digits. Equal values are equal structs.
+type decimal struct {
+	negative bool
+	digits   string
+	exp      int
+}
+
+func decimalOf(lit string) decimal {
+	var d decimal
+	lit, d.negative = strings.CutPrefix(lit, "-")
+	mant := lit
+	if i := strings.IndexAny(lit, "eE"); i >= 0 {
+		mant = lit[:i]
+		// The literal is a finite double of at least 2^53, so its exponent is
+		// not larger than its length and a double's range together.
+		d.exp, _ = strconv.Atoi(lit[i+1:])
+	}
+	whole, frac, _ := strings.Cut(mant, ".")
+	digits := strings.TrimLeft(whole+frac, "0")
+	d.exp += len(digits) - len(frac)
+	d.digits = strings.TrimRight(digits, "0")
+	return d
 }
 
 func writeJCSString(buf *bytes.Buffer, s string) {
