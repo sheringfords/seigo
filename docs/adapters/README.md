@@ -5,6 +5,9 @@ part of the kernel: each is an ordinary caller with an ordinary token, or a
 check that promotion makes. Policy, leases, labels, approvals and evidence stay
 in `seigo serve`.
 
+**All of them are experimental.** The tests of Temporal, Restate, vLLM and SGLang use local stubs: none has run
+against the real system.
+
 | You have | Use |
 |---|---|
 | Claude Code, Codex, T3 Code, Rex or Executor | [Harness recipes](harness-recipes.md): `seigo init --harness` |

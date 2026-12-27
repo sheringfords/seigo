@@ -29,6 +29,7 @@ An absent verdict can lead to another attempt, so each driver has to earn it.
 targets:
   stripe:
     base_url: https://api.stripe.com
+    policy: { default: require_approval }
     reconcile:
       driver: stripe
       resource: refunds        # or charges, payment_intents

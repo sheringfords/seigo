@@ -51,6 +51,7 @@ which checks can be made offline and which need the store.
 targets:
   github:
     base_url: https://api.github.com
+    policy: { default: require_approval }
     effect: compensatable
     reconcile: { driver: github, repo: example/repo, kind: release }
     secret_refs:
@@ -76,7 +77,7 @@ targets:
 | :--- | :--- | :--- |
 | `env` | `os.Getenv(ref)` in the serve process | Empty value fails closed |
 | `file` | Reads `ref`, trims a trailing newline | Rejects group/world-readable files, symlinks to other users' files and files over 64 KiB |
-| `vault` | `GET $VAULT_ADDR/v1/<path>`, then `data.data.<field>` (KV v2) or `data.<field>` (KV v1), with `X-Vault-Token` | Redirects disabled, bounded timeout. TTL-bounded in-memory cache. Never logged |
+| `vault` | `GET $VAULT_ADDR/v1/<path>`, then `data.data.<field>` (KV v2) or `data.<field>` (KV v1), with `X-Vault-Token` | `VAULT_ADDR` must be `https://`, without user, query or fragment. `http://` works only for a loopback IP address with `SEIGO_VAULT_LOOPBACK_HTTP=1`. Redirects disabled, bounded timeout. TTL-bounded in-memory cache. Never logged |
 
 Resolution is lazy. The resolved value lives only in process memory as a
 `broker.Secret`, whose `String()` and `MarshalJSON` print
@@ -187,7 +188,7 @@ agent**:
 
 1. mTLS peer certificate URI SAN `spiffe://…` (SPIFFE X.509-SVID), if present;
 2. otherwise `principal:<name>` from the authenticated bearer token (RBAC);
-3. only when auth is disabled AND the connection originates from a loopback address (`127.0.0.1`/`::1`), the `X-Seigo-Workload-Id` header.
+3. only when auth is disabled (`--insecure-local-dev`) AND the connection originates from a loopback address (`127.0.0.1`/`::1`), the `X-Seigo-Workload-Id` header.
 
 Ephemeral forks and remote runners receive a lease bound to their SVID or
 principal. A lease exfiltrated to another host fails with

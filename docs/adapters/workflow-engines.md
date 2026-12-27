@@ -1,5 +1,7 @@
 # Workflow engines
 
+**Experimental, tested with stubs only:** not run against a live Temporal or Restate.
+
 A durable workflow engine remembers which steps finished. It cannot know whether
 a step whose worker died had its effect. Its answer is to run the step again,
 and that is how a customer pays twice. Seigo knows, because it records the

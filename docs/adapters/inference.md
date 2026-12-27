@@ -1,5 +1,7 @@
 # Inference
 
+**Experimental, tested with stubs only:** not run against a live vLLM or SGLang.
+
 `seigo inference serve` is optional and off by default. It has two parts, and you
 can use either one alone.
 
