@@ -53,7 +53,7 @@ func newAllowlistServer(t *testing.T, extra []string) (*httptest.Server, func() 
 	}))
 	t.Cleanup(upstream.Close)
 	dir := t.TempDir()
-	st, err := store.Open(dir)
+	st, err := store.OpenTestCopy(dir)
 	if err != nil {
 		t.Fatal(err)
 	}

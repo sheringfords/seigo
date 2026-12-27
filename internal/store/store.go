@@ -69,6 +69,12 @@ const maxSQLiteReaders = 8
 
 // Open opens (or creates) `.seigo/seigo.db` in WAL mode and ensures schema exists.
 func Open(stateDir string) (*Store, error) {
+	return openSQLite(stateDir, "FULL", true)
+}
+
+// openSQLite is Open. Only OpenTestCopy has other values for synchronous, the
+// SQLite setting, and migrate.
+func openSQLite(stateDir, synchronous string, migrate bool) (*Store, error) {
 	if err := os.MkdirAll(stateDir, 0o700); err != nil {
 		return nil, fmt.Errorf("create state dir: %w", err)
 	}
@@ -83,7 +89,7 @@ func Open(stateDir string) (*Store, error) {
 		// WAL initialization and multi-process swarm writers can contend heavily.
 		"PRAGMA busy_timeout=15000;",
 		"PRAGMA journal_mode=WAL;",
-		"PRAGMA synchronous=FULL;",
+		"PRAGMA synchronous=" + synchronous + ";",
 		"PRAGMA foreign_keys=ON;",
 	}
 	for _, p := range pragmas {
@@ -115,6 +121,9 @@ func Open(stateDir string) (*Store, error) {
 	rdb.SetMaxOpenConns(maxSQLiteReaders)
 	rdb.SetMaxIdleConns(maxSQLiteReaders)
 	s := &Store{db: db, rdb: rdb}
+	if !migrate {
+		return s, nil
+	}
 	if err := s.migrate(context.Background(), sqliteMigrations()); err != nil {
 		_ = s.Close()
 		return nil, fmt.Errorf("init schema: %w", err)

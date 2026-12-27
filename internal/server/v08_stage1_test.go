@@ -56,7 +56,7 @@ func TestV08MemoryWriteRejectsUnknownSession(t *testing.T) {
 }
 
 func TestV08PendingMemoryRollbackTargetEpochPreventsOverFence(t *testing.T) {
-	s := v07Server(t, Options{})
+	s := v07DurableServer(t, Options{})
 	ctx := context.Background()
 
 	if _, err := s.epochs.StartSession("s-target"); err != nil {

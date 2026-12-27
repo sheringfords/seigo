@@ -64,7 +64,7 @@ func newEffectServer(t *testing.T, targets map[string]config.TargetConfig, drive
 	if err != nil {
 		t.Fatal(err)
 	}
-	st, err := store.Open(dir)
+	st, err := store.OpenTestCopy(dir)
 	if err != nil {
 		t.Fatal(err)
 	}

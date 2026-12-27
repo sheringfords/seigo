@@ -25,12 +25,23 @@ import (
 
 func v07Server(t *testing.T, opts Options) *Server {
 	t.Helper()
+	return v07ServerOn(t, opts, store.OpenTestCopy)
+}
+
+// v07DurableServer is v07Server for tests of what is left after a crash.
+func v07DurableServer(t *testing.T, opts Options) *Server {
+	t.Helper()
+	return v07ServerOn(t, opts, store.Open)
+}
+
+func v07ServerOn(t *testing.T, opts Options, open func(string) (*store.Store, error)) *Server {
+	t.Helper()
 	dir := t.TempDir()
 	id, _, err := proof.LoadOrCreateIdentity(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	st, err := store.Open(dir)
+	st, err := open(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -398,7 +409,7 @@ func TestV07LiveGitFenceConflictOwnershipAndProxyEnforcement(t *testing.T) {
 }
 
 func TestV07LeaderSweepRecoversInterruptedMemoryAndExpiredRuns(t *testing.T) {
-	s := v07Server(t, Options{})
+	s := v07DurableServer(t, Options{})
 	ctx := context.Background()
 	if _, err := s.epochs.StartSession("interrupted"); err != nil {
 		t.Fatal(err)
