@@ -96,6 +96,15 @@ func Open(stateDir string) (*Store, error) {
 		}
 	}
 
+	version, err := sqliteSchemaVersion(context.Background(), db)
+	if err == nil {
+		err = checkSchemaVersion(version, sqliteMigrations())
+	}
+	if err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("open %s: %w", dbPath, err)
+	}
+
 	// Readers. In WAL mode they see the last commit and neither wait for the
 	// writer nor hold it up. query_only makes a write through them an error.
 	rdb, err := sql.Open("sqlite", dbPath+"?_pragma=busy_timeout(15000)&_pragma=query_only(1)")

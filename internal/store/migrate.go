@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"regexp"
 	"strings"
@@ -83,6 +84,45 @@ func postgresMigrations() []migration {
 		{13, v13Migrations(true)},
 		{14, V14MigrationsSQL()},
 	}
+}
+
+// ErrSchemaTooNew is returned for a database that a later version of Seigo has
+// migrated. This version does not know what the later schema means: a column
+// that it does not write can be the one that a later rule relies on.
+var ErrSchemaTooNew = errors.New("the database was migrated by a later version of Seigo")
+
+// checkSchemaVersion refuses a database with a migration after the last of list.
+func checkSchemaVersion(applied int, list []migration) error {
+	if last := list[len(list)-1].version; applied > last {
+		return fmt.Errorf("%w: it has schema version %d and this program knows %d; run the later version, or restore a backup from before the upgrade", ErrSchemaTooNew, applied, last)
+	}
+	return nil
+}
+
+// sqliteSchemaVersion returns the highest applied migration, or 0 for a new
+// database. It writes nothing.
+func sqliteSchemaVersion(ctx context.Context, db *sql.DB) (version int, err error) {
+	err = retryBusy(ctx, func() error {
+		var tables int
+		if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'`).Scan(&tables); err != nil || tables == 0 {
+			return err
+		}
+		return db.QueryRowContext(ctx, `SELECT COALESCE(MAX(version), 0) FROM schema_migrations`).Scan(&version)
+	})
+	return version, err
+}
+
+// checkPostgresSchema is checkSchemaVersion for PostgreSQL.
+func checkPostgresSchema(ctx context.Context, pool *pgxpool.Pool, list []migration) error {
+	done, err := pgAppliedVersions(ctx, pool)
+	if err != nil {
+		return err
+	}
+	applied := 0
+	for v := range done {
+		applied = max(applied, v)
+	}
+	return checkSchemaVersion(applied, list)
 }
 
 const createMigrationsTable = `CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)`

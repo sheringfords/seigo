@@ -96,6 +96,10 @@ func OpenPostgres(ctx context.Context, dsn string) (*PostgresStore, error) {
 		pool.Close()
 		return nil, fmt.Errorf("ping postgres: %w", err)
 	}
+	if err := checkPostgresSchema(ctx, pool, postgresMigrations()); err != nil {
+		pool.Close()
+		return nil, fmt.Errorf("open postgres: %w", err)
+	}
 	if err := migratePostgres(ctx, pool, postgresMigrations()); err != nil {
 		pool.Close()
 		return nil, fmt.Errorf("init postgres schema: %w", err)
