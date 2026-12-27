@@ -43,4 +43,13 @@ func TestSagaListPropagatesReadAndDecodeErrors(t *testing.T) {
 	if sagas, err := coord.List(); err == nil || !strings.Contains(err.Error(), "tx-bad") || sagas != nil {
 		t.Fatalf("corrupt saga JSON: got sagas=%v err=%v", sagas, err)
 	}
+
+	// ListFiltered skips decoding records rejected by accept.
+	if _, err := coord.Begin("tx-good"); err != nil {
+		t.Fatal(err)
+	}
+	filtered, err := coord.ListFiltered(func(txID string) bool { return txID != "tx-bad" })
+	if err != nil || len(filtered) != 1 || filtered[0].TxID != "tx-good" {
+		t.Fatalf("ListFiltered skipping corrupt row: got sagas=%v err=%v", filtered, err)
+	}
 }

@@ -894,6 +894,13 @@ func (c *Coordinator) Get(txID string) (*Saga, error) {
 
 // List returns all sagas sorted by txID.
 func (c *Coordinator) List() ([]*Saga, error) {
+	return c.ListFiltered(nil)
+}
+
+// ListFiltered returns all sagas whose txID matches accept (or all sagas when
+// accept is nil), sorted by txID. Rows rejected by accept are not decoded, so
+// a corrupt record outside the caller's scope does not fail the caller's list.
+func (c *Coordinator) ListFiltered(accept func(txID string) bool) ([]*Saga, error) {
 	if c.be != nil {
 		all, err := c.be.ListKV(context.Background(), kvNamespace)
 		if err != nil {
@@ -901,6 +908,9 @@ func (c *Coordinator) List() ([]*Saga, error) {
 		}
 		ids := make([]string, 0, len(all))
 		for id := range all {
+			if accept != nil && !accept(id) {
+				continue
+			}
 			ids = append(ids, id)
 		}
 		sort.Strings(ids)
@@ -918,6 +928,9 @@ func (c *Coordinator) List() ([]*Saga, error) {
 	defer c.mu.Unlock()
 	ids := make([]string, 0, len(c.sagas))
 	for id := range c.sagas {
+		if accept != nil && !accept(id) {
+			continue
+		}
 		ids = append(ids, id)
 	}
 	sort.Strings(ids)

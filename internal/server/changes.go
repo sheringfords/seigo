@@ -2,6 +2,7 @@ package server
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 
 	"github.com/sheringfords/seigo/internal/change"
@@ -34,8 +35,11 @@ func (s *Server) handleListChanges(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "the changes cannot be read"})
 		return
 	}
-	sagas, err := s.txCoord.List()
+	sagas, err := s.txCoord.ListFiltered(func(txID string) bool {
+		return s.canAccessScopedID(p, txID)
+	})
 	if err != nil {
+		fmt.Fprintf(s.warnings, "seigo: changes list failed reading sagas: %v\n", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "the changes cannot be read"})
 		return
 	}
@@ -43,9 +47,7 @@ func (s *Server) handleListChanges(w http.ResponseWriter, r *http.Request) {
 		cs = append(cs, change.FromSession(x))
 	}
 	for _, x := range sagas {
-		if s.canAccessScopedID(p, x.TxID) {
-			cs = append(cs, change.FromSaga(x))
-		}
+		cs = append(cs, change.FromSaga(x))
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, change.NewList(cs, truncated, recentChanges))
@@ -95,6 +97,7 @@ func (s *Server) handleGetChange(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if !errors.Is(err, tx.ErrTxNotFound) {
+			fmt.Fprintf(s.warnings, "seigo: change %q failed reading saga: %v\n", scoped, err)
 			fail()
 			return
 		}

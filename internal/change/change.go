@@ -205,7 +205,10 @@ func FromSaga(s *tx.Saga) Change {
 		pivotCommitted   bool
 		committedCount   int
 		compensatedCount int
+		uncertainCount   int
 		failedCompCount  int
+		failedStepCount  int
+		pendingCount     int
 	)
 	for _, st := range s.Steps {
 		if st == nil {
@@ -222,20 +225,47 @@ func FromSaga(s *tx.Saga) Change {
 			committedCount++
 		case tx.StepCompensated:
 			compensatedCount++
+		case tx.StepCompensating, tx.StepCompensationUncertain:
+			uncertainCount++
 		case tx.StepCompensationFailed:
 			failedCompCount++
+		case tx.StepFailed:
+			failedStepCount++
+		default:
+			pendingCount++
 		}
 	}
 	switch s.State {
 	case tx.StateOpen:
 		c.Status = StatusOpen
 		switch {
+		case uncertainCount > 0:
+			c.Status = StatusUnknown
+			c.Waits = true
+			c.Reason = "an inverse action has no known outcome; use seigo tx resolve"
+			c.Promise = fmt.Sprintf("open transaction with %d uncertain inverse action(s) (%d committed, %d compensated, %d failed compensation, %d pending); unresolved and committed effects may persist",
+				uncertainCount, committedCount, compensatedCount, failedCompCount, pendingCount)
+		case failedCompCount > 0:
+			c.Reason = "a step inverse action was rejected; inspect with seigo tx status or retry with seigo tx repair"
+			c.Promise = fmt.Sprintf("open transaction with %d failed compensation(s) (%d committed, %d compensated, %d pending); uncompensated effects persist",
+				failedCompCount, committedCount, compensatedCount, pendingCount)
 		case pivotCommitted:
 			c.Promise = "passed an irreversible pivot step; backward compensation is not available and only forward recovery is allowed"
 		case hasPivot:
-			c.Promise = "open transaction with an irreversible pivot step; steps before the pivot can be compensated only until the pivot commits"
+			if committedCount > 0 || compensatedCount > 0 {
+				c.Promise = fmt.Sprintf("open transaction with an irreversible pivot step (%d committed, %d compensated, %d pending); compensation is refused once the pivot has started or may have acted",
+					committedCount, compensatedCount, pendingCount)
+			} else {
+				c.Promise = "open transaction with an irreversible pivot step; compensation is refused once the pivot has started or may have acted"
+			}
+		case committedCount > 0 && compensatedCount > 0:
+			c.Promise = fmt.Sprintf("open transaction with %d committed step(s) and %d compensated step(s); remaining committed effects persist unless compensated", committedCount, compensatedCount)
 		case committedCount > 0:
 			c.Promise = fmt.Sprintf("open transaction with %d committed step(s); committed effects persist unless compensated", committedCount)
+		case compensatedCount > 0:
+			c.Promise = fmt.Sprintf("open transaction with %d compensated step(s) and %d pending step(s); compensated steps were undone by their inverse actions", compensatedCount, pendingCount)
+		case failedStepCount > 0:
+			c.Promise = fmt.Sprintf("open transaction with %d failed step(s) and %d pending step(s); no step is currently committed", failedStepCount, pendingCount)
 		default:
 			c.Promise = "open transaction; no step has committed yet"
 		}
@@ -252,15 +282,21 @@ func FromSaga(s *tx.Saga) Change {
 	case tx.StateCompensationUncertain:
 		c.Status = StatusUnknown
 		c.Waits = true
-		c.Reason = "an inverse action has no known outcome; use seigo tx repair or seigo tx resolve"
-		if compensatedCount > 0 {
-			c.Promise = fmt.Sprintf("compensation outcome is uncertain (%d step(s) compensated; unresolved inverse action and any remaining committed effects may persist)", compensatedCount)
+		if uncertainCount > 0 {
+			c.Reason = "an inverse action has no known outcome; use seigo tx repair or seigo tx resolve"
+			if compensatedCount > 0 {
+				c.Promise = fmt.Sprintf("compensation outcome is uncertain (%d step(s) compensated, %d inverse action(s) unresolved; unresolved and any remaining committed effects may persist)", compensatedCount, uncertainCount)
+			} else {
+				c.Promise = fmt.Sprintf("compensation outcome is uncertain (%d inverse action(s) unresolved; unresolved and committed effects may persist)", uncertainCount)
+			}
 		} else {
-			c.Promise = "compensation outcome is uncertain; unresolved inverse action and committed effects may persist"
+			c.Reason = "step inverse outcomes have been resolved; inspect with seigo tx status or resume with seigo tx compensate"
+			c.Promise = fmt.Sprintf("saga remains in compensation-uncertain state after step resolution (%d compensated, %d failed compensation, %d still committed); inspect remaining steps",
+				compensatedCount, failedCompCount, committedCount)
 		}
 	case tx.StateAborted, "COMPENSATION_ABORTED":
 		c.Status = StatusFailed
-		c.Reason = "compensation aborted; inspect steps with seigo tx status or seigo tx repair"
+		c.Reason = "compensation aborted; inspect step receipts with seigo tx status, reconcile any uncertain steps, or resume with seigo tx compensate"
 		if failedCompCount > 0 || committedCount > 0 {
 			c.Promise = fmt.Sprintf("compensation aborted (%d step(s) compensated, %d failed compensation, %d still committed); uncompensated effects persist", compensatedCount, failedCompCount, committedCount)
 		} else {
@@ -268,10 +304,21 @@ func FromSaga(s *tx.Saga) Change {
 		}
 	case tx.StateCommitted:
 		c.Status = StatusDone
-		if pivotCommitted {
+		allCommitted := compensatedCount == 0 && failedStepCount == 0 && pendingCount == 0 && failedCompCount == 0 && uncertainCount == 0
+		switch {
+		case allCommitted && pivotCommitted:
 			c.Promise = "all steps committed, including an irreversible pivot step; committed effects persist"
-		} else {
+		case allCommitted:
 			c.Promise = "all steps committed; each step is a call of its own and its effects persist"
+		case committedCount == 0:
+			c.Promise = fmt.Sprintf("transaction committed after repair (0 committed, %d compensated, %d failed); compensated steps were undone by their inverse actions",
+				compensatedCount, failedStepCount)
+		case pivotCommitted:
+			c.Promise = fmt.Sprintf("transaction committed after repair (%d committed, %d compensated, %d failed); %d committed step(s) persist (includes an irreversible pivot step) and %d step(s) were undone",
+				committedCount, compensatedCount, failedStepCount, committedCount, compensatedCount)
+		default:
+			c.Promise = fmt.Sprintf("transaction committed after repair (%d committed, %d compensated, %d failed); %d committed step(s) persist and %d step(s) were undone",
+				committedCount, compensatedCount, failedStepCount, committedCount, compensatedCount)
 		}
 	default:
 		c.Status = StatusFailed

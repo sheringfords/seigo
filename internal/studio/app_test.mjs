@@ -344,24 +344,38 @@ await p.settle();
 let rulesText = p.byId("rules-summary").text + "\n" + p.byId("rules-list").text;
 for (const want of ["20.0", "1 enforcing, 0 observing", "rule_1 (api)", "bad_" + hostile]) assert.ok(rulesText.includes(want), want);
 
-// Switch rule mode enforce -> observe.
+// Switch rule mode enforce -> observe requires confirmation.
+const postsBeforeObserve = posts().length;
 const switchBtn = p.byId("rules-list").find((node) => node.tag === "button" && node.textContent === "Switch to observe");
 assert.ok(switchBtn, "Switch to observe button");
 await switchBtn.listeners.click();
 await p.settle();
+assert.equal(posts().length, postsBeforeObserve, "first click must not POST observe mode");
+assert.ok(p.byId("rules-list").text.includes("stops this rule from blocking live traffic"));
+const confirmObserveBtn = p.byId("rules-list").find((node) => node.tag === "button" && node.textContent === "Confirm switch to observe");
+assert.ok(confirmObserveBtn, "Confirm switch to observe button");
+await confirmObserveBtn.listeners.click();
+await p.settle();
 assert.deepEqual([posts().at(-1).path, posts().at(-1).body], ["/api/rules/rule_1/mode", { mode: "observe" }]);
 assert.ok(p.byId("rules-summary").text.includes("0 enforcing, 1 observing"));
 
-// Show catches and mark a false reject.
+// Show catches and mark a false reject (also requires confirmation).
 const catchesBtn = p.byId("rules-list").find((node) => node.tag === "button" && node.textContent === "Show catches");
 assert.ok(catchesBtn, "Show catches button");
 await catchesBtn.listeners.click();
 await p.settle();
 assert.ok(p.byId("rules-list").text.includes("run_caught_1"));
 assert.ok(p.byId("rules-list").text.includes(hostile));
+const postsBeforeFalse = posts().length;
 const falseBtn = p.byId("rules-list").find((node) => node.tag === "button" && node.textContent === "Mark false reject");
 assert.ok(falseBtn, "Mark false reject button");
 await falseBtn.listeners.click();
+await p.settle();
+assert.equal(posts().length, postsBeforeFalse, "first click must not POST false reject");
+assert.ok(p.byId("rules-list").text.includes("cannot be undone"));
+const confirmFalseBtn = p.byId("rules-list").find((node) => node.tag === "button" && node.textContent === "Confirm false reject");
+assert.ok(confirmFalseBtn, "Confirm false reject button");
+await confirmFalseBtn.listeners.click();
 await p.settle();
 assert.deepEqual([posts().at(-1).path, posts().at(-1).body], ["/api/rules/rule_1/false-rejects", { catch_id: "run_caught_1" }]);
 assert.ok(p.byId("rules-list").text.includes("marked by steward-1"));

@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
 
 	"github.com/sheringfords/seigo/internal/change"
@@ -178,6 +179,47 @@ func TestChangesSagaReadAndDecodeErrors(t *testing.T) {
 		}
 		if r := w.do("operator", "GET", "/v1/tx", ""); r.code != http.StatusInternalServerError {
 			t.Fatalf("GET /v1/tx with corrupt saga: got %d %s, want 500", r.code, r.raw)
+		}
+	})
+
+	t.Run("corrupt saga in one tenant does not break another tenant inbox and logs key", func(t *testing.T) {
+		w := newShadowWorld(t)
+		var warnBuf strings.Builder
+		w.opts.Warnings = &warnBuf
+		w.srv = New(w.opts)
+
+		badKey := tenancy.Scope("acme", "tx-bad")
+		if err := w.srv.store.UpdateKV(t.Context(), "sagas", badKey, func([]byte, bool) ([]byte, error) {
+			return []byte("{corrupt"), nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.srv.txCoord.Begin("tx-default-ok"); err != nil {
+			t.Fatal(err)
+		}
+
+		// Default-tenant operator's inbox and tx list succeed despite acme's corrupt row.
+		r := w.do("operator", "GET", "/v1/changes", "")
+		if r.code != http.StatusOK {
+			t.Fatalf("default-tenant GET /v1/changes with acme corrupt saga: got %d %s, want 200", r.code, r.raw)
+		}
+		var l change.List
+		if err := json.Unmarshal(r.raw, &l); err != nil {
+			t.Fatal(err)
+		}
+		if len(l.Changes) != 1 || l.Changes[0].ID != "tx-default-ok" {
+			t.Fatalf("unexpected default-tenant list: %+v", l)
+		}
+		if r := w.do("operator", "GET", "/v1/tx", ""); r.code != http.StatusOK {
+			t.Fatalf("default-tenant GET /v1/tx: got %d %s, want 200", r.code, r.raw)
+		}
+
+		// Acme operator fails closed with 500, and server warnings log the corrupt key.
+		if r := w.do("foreign-steward", "GET", "/v1/changes", ""); r.code != http.StatusInternalServerError {
+			t.Fatalf("acme GET /v1/changes with acme corrupt saga: got %d %s, want 500", r.code, r.raw)
+		}
+		if !strings.Contains(warnBuf.String(), badKey) {
+			t.Fatalf("expected server warnings to name corrupt key %q, got %q", badKey, warnBuf.String())
 		}
 	})
 
