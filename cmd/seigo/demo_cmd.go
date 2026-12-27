@@ -20,6 +20,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/sheringfords/seigo/internal/atomicfile"
 	"github.com/sheringfords/seigo/internal/change"
 	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/engine"
@@ -517,7 +518,7 @@ func (d *demo) evidence(ctx context.Context, runID, sessionID string) error {
 		raw  []byte
 	}{{"refund.witness.json", call}, {"promotion.witness.json", promotion}} {
 		file := filepath.Join(d.dir, w.name)
-		if err := writeWitness(file, w.raw); err != nil {
+		if err := atomicfile.Write(file, w.raw, 0o644); err != nil {
 			return err
 		}
 		raw, err := os.ReadFile(file)

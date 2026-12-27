@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/sheringfords/seigo/internal/atomicfile"
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/store"
 )
@@ -344,11 +345,7 @@ func (c *Coordinator) saveFileLocked() error {
 	if err != nil {
 		return err
 	}
-	tmp := c.stateFile + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, c.stateFile)
+	return atomicfile.Write(c.stateFile, data, 0o600)
 }
 
 func (c *Coordinator) appendSigned(s *Saga, eventType, actor, summary string, details map[string]any) error {
