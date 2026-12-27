@@ -334,7 +334,11 @@ func (p *SandboxProfile) prepare(ctx context.Context, command []string, work str
 			mounts = append(mounts, filepath.Dir(v))
 		}
 	}
-	name := "seigo-verifier-" + randomHex(8)
+	suffix, err := randomHex(8)
+	if err != nil {
+		return s, err
+	}
+	name := "seigo-verifier-" + suffix
 	s.argv, s.env = p.argv(name, work, mounts, names, links, command), append(s.env, p.runtimeEnv()...)
 	s.end = append(s.end, func() error { return p.remove(ctx, name) })
 	return s, nil

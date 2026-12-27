@@ -340,7 +340,10 @@ func (m *Manager) order(ctx context.Context, app config.ShadowApp, o workOrder, 
 			return nil, nil, err
 		}
 	}
-	o.Nonce, o.Expires = randomHex(16), time.Now().UTC().Add(orderValidity) // the hosts' clocks, not a test's
+	if o.Nonce, err = randomHex(16); err != nil {
+		return nil, nil, err
+	}
+	o.Expires = time.Now().UTC().Add(orderValidity) // the hosts' clocks, not a test's
 	d, err := o.digest()
 	if o.Signature, err = signWith(m.Identity.PrivateKey, d, err); err != nil {
 		return nil, nil, err
@@ -773,7 +776,11 @@ func (k *Worker) run(ctx context.Context, o *workOrder, dir string) (*Attestatio
 		if err != nil {
 			return nil, err
 		}
-		name := "seigo_worker_" + randomHex(8)
+		suffix, err := randomHex(8)
+		if err != nil {
+			return nil, err
+		}
+		name := "seigo_worker_" + suffix
 		if access, err = db.clone(ctx, k.file(dir, "database"), name); err != nil {
 			return nil, err
 		}
