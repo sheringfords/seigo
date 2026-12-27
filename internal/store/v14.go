@@ -43,7 +43,8 @@ func V14MigrationsSQL() []string {
 }
 
 // RuleCatch is one thing that a rule matched. ID names it: a run, a session or
-// a read. A rule catches it once, whatever the number of attempts.
+// a read. While the row is kept, a rule catches it once, whatever the number of
+// attempts.
 type RuleCatch struct {
 	Tenant    string `json:"-"`
 	App       string `json:"app"`
@@ -78,11 +79,12 @@ type RuleStore interface {
 	// RecordRuleCatch stores a catch and counts it in one transaction. One that
 	// is known is not counted again, except that a refusal replaces an
 	// observation. At most keep catches of the rule stay; the oldest go first.
+	// One that is gone is not known any more: it counts again if it comes back.
 	RecordRuleCatch(ctx context.Context, c RuleCatch, keep int) error
 	// ListRuleCatches returns the newest catches of a rule first.
 	ListRuleCatches(ctx context.Context, tenant, rule string, limit int) ([]RuleCatch, error)
 	// MarkRuleFalseReject records that a catch was wrong and counts it once. It
-	// returns ErrNotFound for a catch that is not stored.
+	// returns ErrNotFound for a catch that is not stored, or not any more.
 	MarkRuleFalseReject(ctx context.Context, tenant, rule, id, by, at string) (bool, error)
 	ListRuleStats(ctx context.Context, tenant, app string) ([]RuleStats, error)
 }

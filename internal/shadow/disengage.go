@@ -405,11 +405,49 @@ func (m *Manager) rules(ctx context.Context, tenant, app string) ([]Rule, error)
 	return slices.DeleteFunc(all, func(r Rule) bool { return r.RetiredAt != "" }), err
 }
 
-// rulesInForce also returns the digest that a witness carries. It covers the
-// active rules and the fixtures that stewards registered, not the captured
-// samples, which change all the time.
-func (m *Manager) rulesInForce(ctx context.Context, tenant, app string) ([]Rule, string, error) {
+// callRules returns the active rules that other apps of the tenant have about
+// calls to the targets of app. The live gate asks them about a promotion's calls
+// too. Looking at them before anything lands keeps a promotion from stopping
+// half way.
+func (m *Manager) callRules(ctx context.Context, app config.ShadowApp, tenant, name string) ([]Rule, error) {
+	if len(app.API) == 0 {
+		return nil, nil
+	}
+	rows, err := m.Guards.ListActiveShadowRules(ctx, tenant)
+	if err != nil {
+		return nil, err
+	}
+	reaches := func(target string) bool {
+		return slices.ContainsFunc(app.API, func(a config.ShadowAPI) bool { return a.Target == target })
+	}
+	var out []Rule
+	for _, row := range rows {
+		if row.App == name {
+			continue
+		}
+		r, err := readRule(row)
+		if err != nil {
+			return nil, err
+		}
+		switch {
+		case r.SQL != nil, r.Fixture != nil: // about the other app's database and answers
+		case r.API != nil && !reaches(r.API.Target), r.MCP != nil && !reaches(r.MCP.Target):
+		default: // also one without content, which checkRules refuses
+			out = append(out, *r)
+		}
+	}
+	return out, nil
+}
+
+// rulesInForce returns the app's rules and those of callRules, and the digest
+// that a witness carries. It covers them and the fixtures that stewards
+// registered, not the captured samples, which change all the time.
+func (m *Manager) rulesInForce(ctx context.Context, cfg config.ShadowApp, tenant, app string) ([]Rule, string, error) {
 	active, err := m.rules(ctx, tenant, app)
+	if err != nil {
+		return nil, "", err
+	}
+	others, err := m.callRules(ctx, cfg, tenant, app)
 	if err != nil {
 		return nil, "", err
 	}
@@ -423,6 +461,7 @@ func (m *Manager) rulesInForce(ctx context.Context, tenant, app string) ([]Rule,
 			pinned[it.ID] = it.Exchange.bound()
 		}
 	}
+	active = append(active, others...)
 	bound := slices.Clone(active)
 	for i, r := range bound {
 		// An enforced rule has the digest that it had before there were modes. An
@@ -522,7 +561,7 @@ func checkRules(active []Rule, app config.ShadowApp, changes []Change, intents [
 
 // checkIntentRules asks again right before a call is sent. A call that the
 // kernel already holds is left alone: stopping there would undo nothing.
-func (m *Manager) checkIntentRules(ctx context.Context, s *Session, in Intent) error {
+func (m *Manager) checkIntentRules(ctx context.Context, app config.ShadowApp, s *Session, in Intent) error {
 	if _, sent, err := m.Started(ctx, s.CreatedBy, s.Tenant, in); err != nil || sent {
 		return err
 	}
@@ -530,6 +569,11 @@ func (m *Manager) checkIntentRules(ctx context.Context, s *Session, in Intent) e
 	if err != nil {
 		return err
 	}
+	others, err := m.callRules(ctx, app, s.Tenant, s.App)
+	if err != nil {
+		return err
+	}
+	active = append(active, others...)
 	var matched []Rule
 	for _, rule := range active {
 		if rule.Matches(in.call()) {

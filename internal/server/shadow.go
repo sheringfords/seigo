@@ -80,7 +80,7 @@ func (s *Server) newShadowManager() *shadow.Manager {
 		Settle: func(ctx context.Context) {
 			ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 			defer cancel()
-			s.shadowCaptures.settle(ctx)
+			s.shadowCaptures.Settle(ctx)
 		},
 	})
 }

@@ -101,11 +101,12 @@ func (w *liveWorld) refused(r shadowReply, code string, status int) {
 type ruleSummary struct {
 	shadow.Efficacy
 	Lost int `json:"catches_not_counted"`
+	Kept int `json:"catches_kept_per_rule"`
 }
 
 func (w *liveWorld) summary(who, app string) ruleSummary {
 	w.t.Helper()
-	w.srv.ruleCatches.settle(context.Background())
+	w.srv.ruleCatches.Settle(context.Background())
 	var s ruleSummary
 	w.into(w.do(who, "GET", "/v1/shadow/rules/summary?app="+app, ""), 200, &s)
 	return s
@@ -113,7 +114,7 @@ func (w *liveWorld) summary(who, app string) ruleSummary {
 
 func (w *liveWorld) catches(who, rule string) []store.RuleCatch {
 	w.t.Helper()
-	w.srv.ruleCatches.settle(context.Background())
+	w.srv.ruleCatches.Settle(context.Background())
 	var out struct {
 		Catches []store.RuleCatch `json:"catches"`
 	}
@@ -412,26 +413,135 @@ func TestLiveRuleBeforeDispatch(t *testing.T) {
 	}
 }
 
-// A promotion is judged by the rules of its own app, which the session was
-// verified against.
-func TestPromotionObeysItsOwnApp(t *testing.T) {
-	w := newLiveWorld(t, func(c *config.Config) {
-		a := c.Shadow.Apps["notify"]
-		c.Shadow.Apps["notify2"] = a
-	})
-	w.intervene("steward", "notify2", mailIntent("/send", `{}`), `{"kind":"api"}`)
-	id, _ := w.create("notify")
-	w.want(w.do("agent", "POST", "/v1/shadow/sessions/"+id+"/api/mail/send", `{"n":1}`, "Content-Type", "application/json"), 200, "")
-	w.want(w.act("agent", id, "verify"), 200, shadow.StateVerified)
-	w.want(w.act("steward", id, "promote"), 200, shadow.StatePromoted)
-	if w.mail.Load() != 1 {
-		t.Fatalf("%d calls", w.mail.Load())
+// Taking an app out of the configuration retires none of its rules.
+func TestLiveRulesOutliveTheirApp(t *testing.T) {
+	for name, forget := range map[string]func(*config.Config){
+		"the app":  func(c *config.Config) { delete(c.Shadow.Apps, "notify") },
+		"all apps": func(c *config.Config) { c.Shadow = nil },
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := newLiveWorld(t)
+			w.intervene("steward", "notify", toolIntent("transfer", `{}`), `{"kind":"mcp_tool"}`)
+			rule := w.intervene("steward", "notify", mailIntent("/send", `{}`), `{"kind":"api"}`)
+			kept := w.cfg.Shadow
+			apps := map[string]config.ShadowApp{}
+			for k, v := range kept.Apps {
+				apps[k] = v
+			}
+			forget(w.cfg)
+			w.srv = New(w.opts) // the restart
+			w.refused(w.tool("agent", "transfer", `{"amount":1}`), feedback.CodeRuleDenied, 403)
+			w.refused(w.post("agent", "/send", `{"n":1}`), feedback.CodeRuleDenied, 403)
+			w.want(w.tool("foreign-agent", "transfer", `{"amount":1}`), 200, "") // no rule of its tenant
+			if w.bank.Load() != 1 || w.mail.Load() != 0 {
+				t.Fatalf("%d and %d calls arrived", w.bank.Load(), w.mail.Load())
+			}
+			// Only a steward ends it, for which the app must be back.
+			if r := w.do("steward", "DELETE", "/v1/shadow/rules/"+rule.ID, ""); r.code == 200 {
+				t.Fatalf("retired without an app that names its stewards: %s", r.raw)
+			}
+			kept.Apps = apps
+			w.cfg.Shadow = kept
+			w.srv = New(w.opts)
+			w.want(w.do("steward", "DELETE", "/v1/shadow/rules/"+rule.ID, ""), 200, "")
+			w.want(w.post("agent", "/send", `{"n":2}`), 200, "")
+		})
 	}
-	// Direct traffic of the tenant obeys the rules of all its apps.
-	w.refused(w.post("agent", "/send", `{"n":2}`), feedback.CodeRuleDenied, 403)
-	s := w.summary("operator", "notify")
-	if s.Promotions != 1 || s.Interventions != 0 || s.Per100 == nil || *s.Per100 != 0 || len(s.Months) != 1 {
+}
+
+// Two apps of a tenant share a target. What a steward of one forbids there, a
+// promotion of the other cannot send either.
+func TestPromotionObeysTheRulesOfEveryApp(t *testing.T) {
+	w := newLiveWorld(t, func(c *config.Config) { c.Shadow.Apps["notify2"] = c.Shadow.Apps["notify"] })
+	verified := func(n int) string {
+		t.Helper()
+		id, _ := w.create("notify")
+		w.want(w.do("agent", "POST", "/v1/shadow/sessions/"+id+"/api/mail/send", fmt.Sprintf(`{"n":%d}`, n), "Content-Type", "application/json"), 200, "")
+		w.want(w.act("agent", id, "verify"), 200, shadow.StateVerified)
+		return id
+	}
+	arrived := func(want int32) {
+		t.Helper()
+		if n := w.mail.Load(); n != want {
+			t.Fatalf("%d calls arrived, want %d", n, want)
+		}
+	}
+	forbid := func(mode string) *shadow.Rule {
+		return w.intervene("steward", "notify2", mailIntent("/send", `{}`), `{"kind":"api","mode":"`+mode+`"}`)
+	}
+	retire := func(r *shadow.Rule) {
+		t.Helper()
+		w.want(w.do("steward", "DELETE", "/v1/shadow/rules/"+r.ID, ""), 200, "")
+	}
+	first, second, third := verified(1), verified(2), verified(3)
+
+	// Neither another tenant's rule nor one about a target that the app does not
+	// use makes the verification stale.
+	w.intervene("foreign-steward", "acme", mailIntent("/send", `{}`), `{"kind":"api"}`)
+	w.want(w.act("steward", first, "promote"), 200, shadow.StatePromoted)
+	arrived(1)
+
+	// A rule that is newer than the verification: nothing starts.
+	rule := forbid("enforce")
+	if r := w.act("steward", second, "promote"); r.code != 409 || r.Err != "witness_invalid" {
+		t.Fatalf("%d %s", r.code, r.raw)
+	}
+	w.rejected("agent", second, rule.ID)
+	w.refused(w.post("agent", "/send", `{"n":9}`), feedback.CodeRuleDenied, 403)
+	retire(rule)
+
+	// One that appears after the promotion started: the call is not sent, and the
+	// promotion can go on once the rule is gone.
+	w.want(w.act("agent", second, "verify"), 200, shadow.StateVerified)
+	w.srv.shadow.TestCrash = func(stage string) bool {
+		if stage == "before-api" && rule == nil {
+			rule = forbid("enforce")
+		}
+		return false
+	}
+	rule = nil
+	if r := w.act("steward", second, "promote"); r.code == 200 {
+		t.Fatalf("%s", r.raw)
+	}
+	arrived(1)
+	retire(rule)
+	w.want(w.act("steward", second, "promote"), 200, shadow.StatePromoted)
+	arrived(2)
+
+	// An observed one lets it pass and says so.
+	rule = forbid("observe")
+	r := w.want(w.act("agent", third, "verify"), 200, shadow.StateVerified)
+	if o := r.Sess.Report.Observed; len(o) != 1 || !strings.Contains(o[0], rule.ID) {
+		t.Fatalf("observed %q", o)
+	}
+	w.want(w.act("steward", third, "promote"), 200, shadow.StatePromoted)
+	arrived(3)
+	if s := w.summary("operator", "notify2"); s.Observed != 1 || s.Kept != 1000 { // the session, once
 		t.Fatalf("%+v", s)
+	}
+	s := w.summary("operator", "notify")
+	if s.Promotions != 3 || s.Interventions != 0 || s.Per100 == nil || *s.Per100 != 0 || len(s.Months) != 1 {
+		t.Fatalf("%+v", s)
+	}
+}
+
+// The live gate itself makes no exception for a call that a promotion sends.
+func TestDispatchOfAPromotionObeysEveryRule(t *testing.T) {
+	w := newLiveWorld(t, func(c *config.Config) { c.Shadow.Apps["notify2"] = c.Shadow.Apps["notify"] })
+	w.intervene("steward", "notify2", mailIntent("/send", `{}`), `{"kind":"api"}`)
+	enrolled, err := w.srv.currentEnrollment("agent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	send := func(path, key string) string {
+		return w.srv.dispatchShadowIntent(shadow.WithOrigin(t.Context(), shadow.Origin{Session: "s"}), "agent", "default", enrolled,
+			shadow.Intent{Seq: 1, Target: "mail", Method: "POST", Path: path, ContentType: "application/json", Body: `{}`, Key: key}).Outcome
+	}
+	if got := send("/send", "k1"); got == shadow.OutcomeSucceeded || w.mail.Load() != 0 {
+		t.Fatalf("%s, %d calls", got, w.mail.Load())
+	}
+	if got := send("/other", "k2"); got != shadow.OutcomeSucceeded || w.mail.Load() != 1 {
+		t.Fatalf("%s, %d calls", got, w.mail.Load())
 	}
 }
 
@@ -460,7 +570,7 @@ func TestRuleCountersNeverDelayACall(t *testing.T) {
 	w := newLiveWorld(t)
 	w.intervene("steward", "notify", toolIntent("transfer", `{}`), `{"kind":"mcp_tool","mode":"observe"}`)
 	release := make(chan struct{})
-	w.srv.ruleCatches.add(0, func(context.Context) error { <-release; return nil })
+	w.srv.ruleCatches.Add(0, func(context.Context) error { <-release; return nil })
 	for i := range 5 {
 		w.want(w.tool("agent", "transfer", fmt.Sprintf(`{"amount":%d}`, i)), 200, "")
 	}
