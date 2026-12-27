@@ -505,6 +505,11 @@ func (s *Server) handleDeepHealth(w http.ResponseWriter, r *http.Request) {
 		"circuit_breaker": cs,
 		"state_dir":       s.stateDir,
 	}
+	if gaps, err := store.ReadAuditGaps(r.Context(), s.store); err != nil {
+		resp["audit_gaps"] = "unknown: " + err.Error()
+	} else {
+		resp["audit_gaps"] = gaps
+	}
 	if health.QuickCheck != "" {
 		resp["quick_check"] = health.QuickCheck
 		if health.QuickCheck != "ok" {
@@ -1659,15 +1664,15 @@ func (s *Server) handleExistingRESTRun(
 				}
 				if ambiguous {
 					probeEv.Summary = "probe confirmed absent, but the target's reply was ambiguous; human reconciliation required: " + probeRes.Reason
-					_, _ = s.store.AppendEvent(r.Context(), s.identity, probeEv)
+					store.RecordAudit(r.Context(), s.store, s.identity, probeEv)
 				} else if ok, why := config.AbsentRetryAllowed(uncEffect, target.AllowTimedAbsentRetry); !ok {
 					probeEv.Summary = fmt.Sprintf("probe confirmed absent; human reconciliation required (%s): %s", why, probeRes.Reason)
-					_, _ = s.store.AppendEvent(r.Context(), s.identity, probeEv)
+					store.RecordAudit(r.Context(), s.store, s.identity, probeEv)
 					blockedDetail = why
 				} else if ok, qReason := absentCounts(); !ok {
 					// RFC-001/SeigoKernel.tla quiescence gate: refuse absence-based retry before quiescence.
 					probeEv.Summary = fmt.Sprintf("probe confirmed absent, but automatic retry refused (%s): %s", qReason, probeRes.Reason)
-					_, _ = s.store.AppendEvent(r.Context(), s.identity, probeEv)
+					store.RecordAudit(r.Context(), s.store, s.identity, probeEv)
 					blockedDetail = fmt.Sprintf("quiescence_pending: %s", qReason)
 				} else if s.controlledRESTRetry(w, r, existing, targetName, target, uncEffect, upstreamURL, bodyBytes, isMCP, probeEv) {
 					return
@@ -2197,7 +2202,7 @@ func (s *Server) dispatchRESTClaimed(
 		// H-2: Never return a non-2xx HTTP status after upstream REPORTED_SUCCESS;
 		// record warning header and event instead.
 		w.Header().Set("X-Seigo-Fence-Warning", fErr.Error())
-		_, _ = s.store.AppendEvent(finCtx, s.identity, proof.Event{
+		store.RecordAudit(finCtx, s.store, s.identity, proof.Event{
 			RunID: run.ID, ActionName: run.ActionName, IdempotencyKey: run.IdempotencyKey,
 			EventType: "fencing_warning", TimestampUTC: s.nowUTC(), Actor: "http-proxy",
 			Summary: fmt.Sprintf("Fence commit warning after REPORTED_SUCCESS: %v", fErr),

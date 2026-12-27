@@ -717,7 +717,7 @@ func (e *Engine) handleUncertainWithDriver(
 
 	default:
 		// VerdictInconclusive: record signed evidence and fail closed.
-		_, _ = e.Store.AppendEvent(ctx, e.Identity, proof.Event{
+		if _, err := e.Store.AppendEvent(ctx, e.Identity, proof.Event{
 			RunID:          existing.ID,
 			ActionName:     existing.ActionName,
 			IdempotencyKey: existing.IdempotencyKey,
@@ -726,7 +726,9 @@ func (e *Engine) handleUncertainWithDriver(
 			Actor:          autoActor,
 			Summary:        fmt.Sprintf("Authoritative %s probe inconclusive: %s", probeRes.Driver, probeRes.Reason),
 			Details:        e.probeEventDetails(probeRes),
-		})
+		}); err != nil {
+			return nil, fmt.Errorf("record probe_inconclusive event: %w", err)
+		}
 		return &RunResult{
 			Run:                existing,
 			Deduplicated:       true,
