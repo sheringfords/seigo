@@ -27,7 +27,7 @@ func (s *Server) handleReceiptRun(w http.ResponseWriter, r *http.Request) {
 	}
 	pb, err := s.engine.BuildProof(r.Context(), runID)
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		s.internalError(w, "build the receipt", err, nil)
 		return
 	}
 	redactedRun := redactRunRecord(*runRec)
@@ -46,12 +46,12 @@ func (s *Server) handleReceiptRun(w http.ResponseWriter, r *http.Request) {
 		Events: pb.Events,
 	})
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		s.internalError(w, "build the receipt", err, nil)
 		return
 	}
 	raw, err := protocol.MarshalReceipt(receipt)
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		s.internalError(w, "build the receipt", err, nil)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -76,7 +76,7 @@ func (s *Server) handleIFCIssueSession(w http.ResponseWriter, r *http.Request) {
 	}
 	sessID, err := s.ifcTracker.IssueSession(r.Context(), pName)
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		s.internalError(w, "issue the session", err, nil)
 		return
 	}
 	labels, _ := s.ifcTracker.SessionLabels(r.Context(), ifc.SessionRef{Principal: pName, SessionID: sessID})
@@ -195,7 +195,7 @@ func (s *Server) ifcSinkGuard(
 	// must not be a way out.
 	childTaint, cerr := s.ifcScopes.ActivePrincipalLabels(r.Context(), pName)
 	if cerr != nil {
-		ifcDeny(w, "ifc_scope_state_unavailable", cerr.Error())
+		ifcDeny(w, "ifc_scope_state_unavailable", s.hideError("read the child scopes", cerr))
 		return false
 	}
 	// After the children: one that has expired by now left its labels here.

@@ -24,11 +24,11 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"strconv"
 	"sync"
 	"time"
 
+	"github.com/sheringfords/seigo/internal/atomicfile"
 	"github.com/sheringfords/seigo/internal/store"
 )
 
@@ -291,7 +291,7 @@ func (a *Authority) write() error {
 	if err != nil {
 		return err
 	}
-	if err := writeFile(a.path, append(raw, '\n')); err != nil {
+	if err := atomicfile.Write(a.path, append(raw, '\n'), 0o600); err != nil {
 		return fmt.Errorf("write the authority checkpoint: %w", err)
 	}
 	a.unsaved, a.markedAt = false, now
@@ -321,26 +321,4 @@ func (a *Authority) load() (*Checkpoint, error) {
 		return nil, fmt.Errorf("%s is not an authority checkpoint", a.path)
 	}
 	return &c, nil
-}
-
-func writeFile(path string, raw []byte) error {
-	dir := filepath.Dir(path)
-	f, err := os.CreateTemp(dir, ".authority-*.tmp")
-	if err != nil {
-		return err
-	}
-	defer func() { _ = os.Remove(f.Name()) }()
-	_, err = f.Write(raw)
-	if err = errors.Join(err, f.Sync(), f.Close()); err != nil {
-		return err
-	}
-	if err := os.Rename(f.Name(), path); err != nil {
-		return err
-	}
-	d, err := os.Open(dir)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = d.Close() }()
-	return d.Sync()
 }

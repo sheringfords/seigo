@@ -196,7 +196,7 @@ func (e *Epochs) Gate(ctx context.Context, run store.RunRecord) *Refusal {
 		return nil
 	}
 	abandoned := func(why string) *Refusal {
-		_, _ = e.Store.AppendEvent(ctx, e.Identity, proof.Event{
+		store.RecordAudit(ctx, e.Store, e.Identity, proof.Event{
 			RunID: run.ID, ActionName: run.ActionName, IdempotencyKey: run.IdempotencyKey,
 			EventType: EventEpochAbandoned, TimestampUTC: e.NowUTC(), Actor: "epoch-gate",
 			Summary: "epoch " + strconv.FormatUint(ep, 10) + " of session " + session + " " + why + "; not dispatched",
@@ -266,7 +266,7 @@ func (e *Epochs) frontierGate(ctx context.Context, run store.RunRecord, claim bo
 	}
 	if errors.Is(err, store.ErrStaleResourceFrontier) {
 		detail := fmt.Sprintf("resource %q is at epoch %d (run %s); this run was admitted in epoch %d", resource, f.Epoch, f.RunID, ep)
-		_, _ = e.Store.AppendEvent(ctx, e.Identity, proof.Event{
+		store.RecordAudit(ctx, e.Store, e.Identity, proof.Event{
 			RunID: run.ID, ActionName: run.ActionName, IdempotencyKey: run.IdempotencyKey,
 			EventType: EventStaleResourceFrontier, TimestampUTC: e.NowUTC(), Actor: "frontier-gate",
 			Summary: detail + "; not dispatched",

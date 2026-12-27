@@ -238,7 +238,12 @@ func (s *Server) writeShadow(w http.ResponseWriter, status int, sess *shadow.Ses
 			break
 		}
 	}
-	body := map[string]any{"error": code, "detail": proof.RedactTextSecrets(err.Error())}
+	body := map[string]any{"error": code}
+	if status == http.StatusInternalServerError {
+		body["detail"] = s.hideError("shadow session", err)
+	} else {
+		body["detail"] = proof.RedactTextSecrets(err.Error())
+	}
 	if sess != nil {
 		body["session"] = sess
 	}

@@ -10,10 +10,10 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
+	"github.com/sheringfords/seigo/internal/atomicfile"
 	"github.com/sheringfords/seigo/internal/shadow"
 	"github.com/sheringfords/seigo/internal/witness"
 )
@@ -57,7 +57,7 @@ func runWitnessCmd(args []string, stdout, stderr io.Writer) int {
 		}
 		file, err := exportWitness(*state, *run, *session, *format, old)
 		if err == nil && *out != "" {
-			err = writeWitness(*out, file)
+			err = atomicfile.Write(*out, file, 0o644)
 		} else if err == nil {
 			_, err = stdout.Write(file)
 		}
@@ -124,20 +124,6 @@ func exportWitness(state, runID, sessionID, format string, eventKeys keyFiles) (
 		return file, err
 	}
 	return witness.InToto(eng.Identity.PrivateKey, file)
-}
-
-// writeWitness replaces path in one step, so that nobody reads half a file.
-func writeWitness(path string, data []byte) error {
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".seigo-witness-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(tmp.Name())
-	_, err = tmp.Write(data)
-	if err = errors.Join(err, tmp.Chmod(0o644), tmp.Close()); err != nil {
-		return err
-	}
-	return os.Rename(tmp.Name(), path)
 }
 
 // witnessPins is the repeatable --key flag.

@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/sheringfords/seigo/internal/atomicfile"
 	"github.com/sheringfords/seigo/internal/store"
 )
 
@@ -240,11 +241,7 @@ func (a *Airlock) mutate(fn func(ps *persistedState) error) error {
 		if err != nil {
 			return err
 		}
-		tmp := a.stateFile + ".tmp"
-		if err := os.WriteFile(tmp, b, 0o600); err != nil {
-			return err
-		}
-		return os.Rename(tmp, a.stateFile)
+		return atomicfile.Write(a.stateFile, b, 0o600)
 	}
 	return nil
 }

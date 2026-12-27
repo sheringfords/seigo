@@ -118,7 +118,7 @@ func Compare(pinned, cur Snapshot) error {
 
 // RecordDrift appends the signed event of a drift refusal.
 func RecordDrift(ctx context.Context, be store.Backend, id *proof.Identity, now string, run store.RunRecord, actor string, d *DriftError) {
-	_, _ = be.AppendEvent(ctx, id, proof.Event{
+	store.RecordAudit(ctx, be, id, proof.Event{
 		RunID: run.ID, ActionName: run.ActionName, IdempotencyKey: run.IdempotencyKey,
 		EventType: EventSemanticSnapshotDrift, TimestampUTC: now, Actor: actor,
 		Summary: d.Error() + "; not dispatched",

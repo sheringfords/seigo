@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/sheringfords/seigo/internal/admission"
 	"github.com/sheringfords/seigo/internal/concurrency"
 	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/epoch"
@@ -722,6 +723,27 @@ func (s *Server) forwardCachedPassthrough(w http.ResponseWriter, r *http.Request
 		raw, _ := json.Marshal(speculativeResponse{Status: capture.status, ContentType: w.Header().Get("Content-Type"), Body: capture.body.Bytes(), Headers: headers})
 		_ = s.speculation.Put(key, protocol.EffectClass(effect), raw)
 	}
+}
+
+// forgetSessionReads drops the cached reads of the session that run writes in,
+// up to the session's epoch, and refuses a read that is still on its way. The
+// session's reads go to the target from then on, until its next epoch. The
+// session may have advanced while the write was on its way, so its own epoch
+// counts, not only that of the run. If that cannot be read, the session is not
+// cached any more.
+func (s *Server) forgetSessionReads(ctx context.Context, run store.RunRecord) {
+	session := run.Inputs["_guard_session_id"]
+	if session == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	cp, err := s.checkpoint(ctx, session)
+	if err != nil {
+		s.speculation.InvalidateSession(session)
+		return
+	}
+	s.speculation.InvalidateEpoch(session, max(cp.ActiveEpoch, admission.RunEpoch(run)))
 }
 
 type passthroughCapture struct {

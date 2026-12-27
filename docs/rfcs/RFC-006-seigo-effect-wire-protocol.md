@@ -31,7 +31,7 @@ The protocol defines:
 
 ```json
 {
-  "protocol":  "seigo-effect/1",
+  "protocol":  "seigo.wire.v1",
   "transport": "http",                  // http | mcp | git | sql | cli
   "target":    "payments",
   "operation": "POST /v1/refunds",      // http: METHOD + normalized path?canonical-query
@@ -101,7 +101,7 @@ derived key; the Go, Python and Node runners must agree on both.
 | HTTP header | MCP `_meta` key | Meaning |
 | :--- | :--- | :--- |
 | `Idempotency-Key` / `X-Seigo-Key` | `seigo/key` | Explicit operation key (else derived, §2) |
-| `X-Seigo-Protocol` | `seigo/protocol` | `seigo-effect/1` |
+| `X-Seigo-Protocol` | `seigo/protocol` | `seigo.wire.v1` |
 | `X-Seigo-Lease` | `seigo/lease` | Capability lease (RFC-003), base64url JSON |
 | `X-Seigo-Session-Id`, `X-Seigo-Epoch` | `seigo/session`, `seigo/epoch` | Checkpoint epoch continuity |
 | `X-Seigo-Fork-Token` | `seigo/fork` | `<session>:<epoch>:<branch>:<sig>`, signed by Seigo when a session is forked (VM or worktree fork). It binds a fork to its parent epoch, so replays from a rolled-back branch are refused |
@@ -118,7 +118,7 @@ comes from mTLS or the bearer principal (RFC-003 §4.4).
 
 | Header | Meaning |
 | :--- | :--- |
-| `X-Seigo-Protocol` | `seigo-effect/1` |
+| `X-Seigo-Protocol` | `seigo.wire.v1` |
 | `X-Seigo-Run-Id`, `X-Seigo-Operation-Key` | Durable run and its key |
 | `X-Seigo-State` | RFC-001 state after this request |
 | `X-Seigo-Deduplicated`, `X-Seigo-Reconciled` | Replay served from the durable record |
@@ -211,7 +211,7 @@ A portable, offline-verifiable statement of what Seigo observed:
 ```json
 {
   "receipt_version": "seigo-receipt/1",
-  "protocol": "seigo-effect/1",
+  "protocol": "seigo.wire.v1",
   "descriptor": { … },                 // §2
   "operation_key": "op:…",
   "run": { "run_id", "state", "effect", "disposition", "dispatch_generation", … },
@@ -263,10 +263,13 @@ does not answer within `--timeout` (10 minutes) or answers with something else.
 
 ## 7. Versioning
 
-- `seigo-effect/1` is additive-only. New optional headers and `_meta` keys may
+- `seigo.wire.v1` is additive-only. New optional headers and `_meta` keys may
   be added. Semantics of existing ones never change.
-- A server receiving an unknown major version (`seigo-effect/2`) on
-  `X-Seigo-Protocol` answers `400 unsupported_protocol`.
+- A server that receives another version (`seigo.wire.v2`) on
+  `X-Seigo-Protocol`, or the header more than once, answers
+  `400 unsupported_protocol` on every route, before it authenticates the caller
+  or reads another header. The answer lists the versions in `supported`. A
+  request without the header is taken as `seigo.wire.v1`.
 
 ## 8. References
 

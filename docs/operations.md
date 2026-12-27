@@ -40,6 +40,13 @@ small question, and answers `status` and `backend`, or `503`.
 token. It says which version runs, counts runs and events, checks the integrity of SQLite, and says whether
 each configured secret can be read. It reads the whole database, so do not poll it.
 
+`audit_gaps` counts signed events that could not be written, with the run and type of the last
+one. These are records such as the reason of a refusal, which no state change depends on. The
+refusal stood, but the log lacks its reason. Each one is also reported on standard error as
+`seigo: audit gap: ...`. More than 0 means that the store refused writes: look at the disk and
+at the database. An event that has to precede a dispatch is not among them, because the dispatch does
+not happen without it.
+
 ## What there is to keep
 
 | What | Where | Without it |
@@ -56,6 +63,13 @@ each configured secret can be read. It reads the whole database, so do not poll 
 nor a disk that reports a write before it is safe. SQLite runs with `synchronous=FULL`; on macOS that
 does not empty the cache of the drive. For PostgreSQL keep `fsync` and `synchronous_commit` on. After a power loss compare the targets with
 the last runs, as after a [restore](#restore).
+
+## Schema version
+
+Seigo migrates its database when it opens it. A program refuses a database that a
+later version has migrated, with `the database was migrated by a later version of
+Seigo`, and changes nothing in it. To go back to an earlier version, restore a
+backup from before the upgrade.
 
 ## Backup and restore
 

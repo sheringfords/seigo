@@ -120,7 +120,7 @@ func (s *Server) checkIFCEnvelope(w http.ResponseWriter, r *http.Request, pName,
 		ctxLabels = ctxLabels.Join(own)
 	}
 	if err != nil {
-		ifcDeny(w, "ifc_exfiltration_blocked", "taint lookup failed: "+err.Error())
+		ifcDeny(w, "ifc_exfiltration_blocked", s.hideError("look up the taint of the session", err))
 		return ifc.LabelSet{}, false
 	}
 	pc = pc.Join(ctxLabels)
@@ -222,7 +222,7 @@ func (s *Server) handleIFCForkScope(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "unknown_session"})
 		return
 	case err != nil:
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		s.internalError(w, "fork the scope", err, nil)
 		return
 	}
 	view := scopeView(c)
@@ -276,7 +276,7 @@ func (s *Server) handleIFCScopeTaint(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	case err != nil:
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		s.internalError(w, "record the taint", err, nil)
 		return
 	}
 	writeJSON(w, http.StatusOK, scopeView(c))
@@ -385,7 +385,7 @@ func (s *Server) handleIFCGetBudget(w http.ResponseWriter, r *http.Request) {
 	}
 	b, err := s.ifcScopes.Budget(r.Context(), name)
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		s.internalError(w, "read the budget", err, nil)
 		return
 	}
 	writeJSON(w, http.StatusOK, b)
@@ -428,7 +428,7 @@ func (s *Server) handleIFCBudgetGrant(w http.ResponseWriter, r *http.Request) {
 	case errors.Is(err, ifc.ErrGrantExists):
 		writeJSON(w, http.StatusConflict, map[string]any{"error": "grant_exists", "detail": err.Error()})
 	case err != nil:
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		s.internalError(w, "record the budget grant", err, nil)
 	default:
 		writeJSON(w, http.StatusCreated, map[string]any{"grant_id": body.GrantID, "event": ev})
 	}

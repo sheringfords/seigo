@@ -730,7 +730,8 @@ func TestAmbiguousOutcomeIsNotRetried(t *testing.T) {
 		{"dedupe", config.TargetConfig{Policy: &config.PolicyConfig{Default: config.DefaultAllow}, Effect: "idempotent", DedupeRetention: "24h"}, "", true, http.StatusConflict, 1},
 		{"dedupe, control", config.TargetConfig{Policy: &config.PolicyConfig{Default: config.DefaultAllow}, Effect: "idempotent", DedupeRetention: "24h"}, "", false, http.StatusOK, 2},
 		{"probe absent", config.TargetConfig{Policy: &config.PolicyConfig{Default: config.DefaultAllow}, Effect: "compensatable"}, reconcile.VerdictConfirmedAbsent, true, http.StatusConflict, 1},
-		{"probe absent, control", config.TargetConfig{Policy: &config.PolicyConfig{Default: config.DefaultAllow}, Effect: "compensatable"}, reconcile.VerdictConfirmedAbsent, false, http.StatusOK, 2},
+		{"probe absent, control", config.TargetConfig{Policy: &config.PolicyConfig{Default: config.DefaultAllow}, Effect: "compensatable", AllowTimedAbsentRetry: true}, reconcile.VerdictConfirmedAbsent, false, http.StatusOK, 2},
+		{"probe absent, no opt-in", config.TargetConfig{Policy: &config.PolicyConfig{Default: config.DefaultAllow}, Effect: "compensatable"}, reconcile.VerdictConfirmedAbsent, false, http.StatusConflict, 1},
 		{"probe committed", config.TargetConfig{Policy: &config.PolicyConfig{Default: config.DefaultAllow}, Effect: "compensatable"}, reconcile.VerdictConfirmedCommitted, true, http.StatusOK, 1},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -771,7 +772,7 @@ func TestAmbiguousOutcomeIsNotRetried(t *testing.T) {
 				t.Fatal(err)
 			}
 			st, h, out = e.rawMCP(t, "/mcp/svc", call, nil)
-			if st != c.status || sent.Load() != c.sent || (h.Get(headerMCPWarning) != "") != (st == http.StatusConflict) {
+			if st != c.status || sent.Load() != c.sent || (h.Get(headerMCPWarning) != "") != (c.ambiguous && st == http.StatusConflict) {
 				t.Fatalf("replay: %d %s, sent %d times, warning %q", st, out, sent.Load(), h.Get(headerMCPWarning))
 			}
 		})

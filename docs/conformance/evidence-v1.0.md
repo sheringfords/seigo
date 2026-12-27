@@ -126,7 +126,7 @@ external business effects or multi-node PostgreSQL failover.
 
 ### 2.4 Wire profile and cross-language vectors
 
-`protocol/vectors/v1/profile.json` (`seigo.profile.v1`) holds 42 positive and
+`protocol/vectors/v1/profile.json` (`seigo.profile.v1`) holds 51 positive and
 negative cases. The expected acceptance and canonical form are hand-written.
 Keys are derived from that hand-written canonical text with the published
 formula, independently of every SDK canonicalizer. The cases cover:
@@ -1311,6 +1311,24 @@ Tests ran on macOS with SQLite, and the store also with PostgreSQL (a throwaway 
 
 25 mutants were added for these properties. The fuzz targets `FuzzJCSCanonicalize`, `FuzzPolicyEval` and
 `FuzzWitnessVerify` ran for 45 seconds each on the development host without a finding. CI runs each for 15 seconds.
+
+### 2.25 Quiescence, fences, exact proofs and audit gaps
+
+| Claim | Tests | Real or modeled | Limits |
+|---|---|---|---|
+| **An absent verdict counts only if the probe began after the first request had run out of time**, measured with the timeout that the run was sent with. It settles only the dispatch that was probed. | `engine.TestProbeCountsOnlyAfterQuiescence`, `…QuiescenceUsesTheTimeoutOfTheDispatch`, `proxy.TestStdioProbeCountsOnlyAfterQuiescence`, `server.TestProbeBeganBeforeQuiescence` | real SQLite and PostgreSQL 14 for the generation, a moved clock for the time | That no request arrives after the window is an assumption about the network, not a result. |
+| **No automatic retry of an effect that the target does not dedupe**, unless an operator opted in. | `config.TestAbsentRetryNeedsOptIn` | real | Seigo cannot see whether a target checks fence tokens, so a fenced target needs the opt-in too. |
+| **One pivot holds one fence**, whatever key its callers name. | `guard.TestCallerKeyNeverReplacesThePivotFence` | real | |
+| **A session reads its own write.** | `server.TestSessionReadsItsOwnWrite` | real | The cache belongs to one process. A write without the session's headers belongs to no session. |
+| **An inclusion proof holds for its run only.** | `proof.TestEventInclusionIsBoundToTheRun` | real | |
+| **Two numbers with different values have no canonical form in common.** | `canonjson.TestInexactNumbersAreRefusedInEverySpelling`, `…FuzzNumbersDoNotCollide`, 51 profile vectors in Go, Python and TypeScript | real | |
+| **A lease is not charged if an ancestor is missing**, and a signature holds for its kind of document only. | `lease.TestMissingAncestorIsRefused`, `…NewSignaturesCarryADomain`, `…SignaturesBeforeTheDomainStillVerify` | real, with fixtures that version 1.5 signed | Signatures without a domain stay valid. |
+| **A lost audit event is reported and counted.** | `conformance.TestNoSilentAuditAppendFailure` (a scan of all code, and a store that refuses events), `server.TestDeepHealthShowsAuditGaps` | the refusal is a stand-in | A count that the store does not accept either is lost when the process ends. Standard error has it. |
+| **A database of a later version is refused and left as it is.** | `store.TestNewerSchemaIsRefused` | real, SQLite and PostgreSQL 14 | The check is at the start. A server that already runs does not notice that a later one migrates its database. |
+| **An answer with status 500 does not have the text of the error**, and another protocol version is refused on every route. | `server.TestInternalErrorsStayOnTheServer`, `…NoRawErrorInA500`, `…ProtocolHeaderIsChecked` | real | The scan sees literal statuses. Answers with other statuses can have the text of an error. |
+| **The output of a command is bounded while it runs.** | `capped.TestOutputEqualsTheCutOfTheWholeText`, `…OutputKeepsNoMoreThanItsLimit`, `engine.TestShellOutputIsBounded` | real | |
+
+15 mutants were added for these properties. The one for PostgreSQL needs `SEIGO_TEST_PG_DSN`.
 
 ## 3. Integration evidence
 

@@ -143,6 +143,50 @@ func runBackendContractSuite(t *testing.T, be store.Backend, id *proof.Identity)
 		t.Fatalf("valid gen2 complete: %v", err)
 	}
 
+	// A probe of generation 1 says nothing about generation 2: a verdict on the
+	// older one must not settle the run.
+	staleID := "run_stale_probe_" + newContractNonce(t)
+	stale := store.RunRecord{ID: staleID, ActionName: "contract.stale", IdempotencyKey: "k_" + staleID, State: "PENDING", CreatedAt: now, UpdatedAt: now}
+	if err := be.CreateRun(ctx, stale); err != nil {
+		t.Fatal(err)
+	}
+	leaseEnd := time.Now().UTC().Add(time.Minute).Format(time.RFC3339Nano)
+	event := func(kind string) proof.Event {
+		return proof.Event{RunID: staleID, ActionName: "contract.stale", IdempotencyKey: "k_" + staleID, EventType: kind, TimestampUTC: now, Actor: "test"}
+	}
+	if _, ok, err := be.ClaimDispatchLease(ctx, staleID, "PENDING", "o", leaseEnd, now); err != nil || !ok {
+		t.Fatalf("claim: %v %v", ok, err)
+	}
+	uncertain := store.RunRecord{ID: staleID, State: "UNCERTAIN", UpdatedAt: now}
+	if err := be.CompleteDispatchedRun(ctx, "o", 1, uncertain); err != nil {
+		t.Fatal(err)
+	}
+	probed, err := be.GetRunByID(ctx, staleID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := be.ClaimAbsentRetryLease(ctx, id, staleID, "o", leaseEnd, now, 1, event(proof.EventProbeConfirmedAbsent)); err != nil || !ok {
+		t.Fatalf("retry: %v %v", ok, err)
+	}
+	if err := be.CompleteDispatchedRun(ctx, "o", 2, uncertain); err != nil {
+		t.Fatal(err)
+	}
+	settle := func(run store.RunRecord) bool {
+		t.Helper()
+		run.State, run.ReconciliationDisposition, run.ReconciliationReason, run.ReconciliationActor, run.ReconciledAt = "RECONCILED", "failed", "absent", "seigo-auto:test", now
+		ok, err := be.AutoReconcile(ctx, id, run, event(proof.EventProbeConfirmedAbsent), event(proof.EventReconciled))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ok
+	}
+	if settle(*probed) {
+		t.Fatal("a probe of the first request settled the second one")
+	}
+	if probed, err = be.GetRunByID(ctx, staleID); err != nil || probed.State != "UNCERTAIN" || !settle(*probed) {
+		t.Fatalf("a probe of the last request does not settle it: %+v %v", probed, err)
+	}
+
 	// 6. Concurrent UpdateKV serialization (10 goroutines incrementing a counter -> exact 10).
 	const incWorkers = 10
 	kvKey := "counter_" + newContractNonce(t)

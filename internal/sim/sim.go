@@ -231,7 +231,7 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 		opts.Schedules = 5000
 	}
 
-	start := time.Now()
+	start, lostBefore := time.Now(), simLostEvents.Load()
 	tmpDir, err := os.MkdirTemp("", "seigo-sim-*")
 	if err != nil {
 		return nil, fmt.Errorf("create temp sim dir: %w", err)
@@ -356,6 +356,9 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 		}
 	}
 
+	if n := simLostEvents.Load() - lostBefore; n > 0 {
+		rep.Violations = append(rep.Violations, fmt.Sprintf("%d signed events could not be written", n))
+	}
 	rep.Duration = time.Since(start)
 	return rep, nil
 }
@@ -580,7 +583,7 @@ func runHTTPSchedule(
 				if err != nil || !created {
 					return
 				}
-				_, _ = st.AppendEvent(ctx, id, proof.Event{
+				appendSim(ctx, st, id, proof.Event{
 					RunID: rec.ID, ActionName: rec.ActionName, IdempotencyKey: rec.IdempotencyKey,
 					EventType: proof.EventAuthorized, TimestampUTC: now, Actor: "sim", Summary: "Authorized",
 				})
@@ -745,7 +748,7 @@ func runSQLSchedule(
 				if err != nil || !created {
 					return
 				}
-				_, _ = st.AppendEvent(ctx, id, proof.Event{
+				appendSim(ctx, st, id, proof.Event{
 					RunID: rec.ID, ActionName: rec.ActionName, IdempotencyKey: rec.IdempotencyKey,
 					EventType: proof.EventAuthorized, TimestampUTC: now, Actor: "sim", Summary: "Authorized",
 				})
@@ -903,7 +906,8 @@ func runMCPProxySchedule(
 
 	switch fault {
 	case FaultCrashBeforeWrite:
-		p1, _ := proxy.New(proxy.Options{PolicyDefault: config.DefaultAllow, Scope: "sim-mcp", Store: st, Identity: id, WorkDir: workDir, CallTimeout: 500 * time.Millisecond})
+		cfg := &config.Config{Version: 1, Targets: map[string]config.TargetConfig{"sim-mcp": {AllowTimedAbsentRetry: true}}}
+		p1, _ := proxy.New(proxy.Options{PolicyDefault: config.DefaultAllow, Scope: "sim-mcp", Store: st, Identity: id, WorkDir: workDir, CallTimeout: 500 * time.Millisecond, Config: cfg})
 		lines1 := runSession(p1, []string{call1}, true, false)
 		if len(lines1) != 1 || !strings.Contains(lines1[0], "UNCERTAIN") {
 			rep.SilentFalseSuccess++
@@ -923,6 +927,7 @@ func runMCPProxySchedule(
 		p2, _ := proxy.New(proxy.Options{PolicyDefault: config.DefaultAllow,
 			Scope: "sim-mcp", Store: st, Identity: id, WorkDir: workDir, CallTimeout: 500 * time.Millisecond,
 			Drivers: map[string]reconcile.Driver{"apply_effect": httpDrv},
+			Config:  cfg,
 		})
 		lines2 := runSession(p2, []string{call2Reordered}, false, false)
 		if len(lines2) != 1 || !strings.Contains(lines2[0], `"ok"`) {
@@ -1018,6 +1023,16 @@ func runMCPProxySchedule(
 
 var simRunSeq atomic.Uint64
 
+// simLostEvents counts events that the schedules could not write. Run reports
+// them as a violation: a proof over the rest would say too much.
+var simLostEvents atomic.Int64
+
+func appendSim(ctx context.Context, st *store.Store, id *proof.Identity, ev proof.Event) {
+	if _, err := st.AppendEvent(ctx, id, ev); err != nil {
+		simLostEvents.Add(1)
+	}
+}
+
 func newSimRunID() string {
 	return fmt.Sprintf("run_sim_%08x", simRunSeq.Add(1))
 }
@@ -1028,12 +1043,12 @@ func createPendingAndClaim(ctx context.Context, st *store.Store, id *proof.Ident
 		Inputs: inputs, InputHash: inputHash, State: engine.StatePending, CreatedAt: now, UpdatedAt: now,
 	}
 	_ = st.CreateRun(ctx, run)
-	_, _ = st.AppendEvent(ctx, id, proof.Event{
+	appendSim(ctx, st, id, proof.Event{
 		RunID: run.ID, ActionName: action, IdempotencyKey: key,
 		EventType: proof.EventAuthorized, TimestampUTC: now, Actor: "sim", Summary: "Authorized " + action,
 	})
 	_, _ = st.ClaimTransition(ctx, run.ID, engine.StatePending, engine.StateDispatched, os.Getpid(), "", now)
-	_, _ = st.AppendEvent(ctx, id, proof.Event{
+	appendSim(ctx, st, id, proof.Event{
 		RunID: run.ID, ActionName: action, IdempotencyKey: key,
 		EventType: proof.EventDispatched, TimestampUTC: now, Actor: "sim", Summary: "Dispatched " + action,
 	})
@@ -1049,11 +1064,11 @@ func createCrashedDispatchedRun(ctx context.Context, st *store.Store, id *proof.
 		CreatedAt:   now, UpdatedAt: now,
 	}
 	_ = st.CreateRun(ctx, run)
-	_, _ = st.AppendEvent(ctx, id, proof.Event{
+	appendSim(ctx, st, id, proof.Event{
 		RunID: run.ID, ActionName: action, IdempotencyKey: key,
 		EventType: proof.EventAuthorized, TimestampUTC: now, Actor: "sim", Summary: "Authorized " + action,
 	})
-	_, _ = st.AppendEvent(ctx, id, proof.Event{
+	appendSim(ctx, st, id, proof.Event{
 		RunID: run.ID, ActionName: action, IdempotencyKey: key,
 		EventType: proof.EventDispatched, TimestampUTC: now, Actor: "sim", Summary: "Dispatched " + action,
 	})
@@ -1066,7 +1081,7 @@ func finishRunReported(ctx context.Context, st *store.Store, id *proof.Identity,
 	run.DispatchPID = 0
 	run.UpdatedAt = now
 	_ = st.UpdateRun(ctx, run)
-	_, _ = st.AppendEvent(ctx, id, proof.Event{
+	appendSim(ctx, st, id, proof.Event{
 		RunID: run.ID, ActionName: run.ActionName, IdempotencyKey: run.IdempotencyKey,
 		EventType: proof.EventTargetReported, TimestampUTC: now, Actor: "target", Summary: "Target reported success",
 	})
@@ -1079,7 +1094,7 @@ func markRunUncertain(ctx context.Context, st *store.Store, id *proof.Identity, 
 	run.ErrorSummary = reason
 	run.UpdatedAt = now
 	_ = st.UpdateRun(ctx, run)
-	_, _ = st.AppendEvent(ctx, id, proof.Event{
+	appendSim(ctx, st, id, proof.Event{
 		RunID: run.ID, ActionName: run.ActionName, IdempotencyKey: run.IdempotencyKey,
 		EventType: proof.EventUncertain, TimestampUTC: now, Actor: "seigo", Summary: reason,
 	})

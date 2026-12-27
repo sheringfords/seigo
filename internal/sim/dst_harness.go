@@ -229,6 +229,8 @@ func RunDST(ctx context.Context, opts DSTOptions) (*DSTReport, error) {
 			"pay": {Policy: &config.PolicyConfig{Default: config.DefaultAllow},
 				BaseURL: targetBase,
 				Effect:  "compensatable",
+				// The oracle has to see absent retries to judge them.
+				AllowTimedAbsentRetry: true,
 				Reconcile: &config.ReconcileConfig{
 					Driver:          "http",
 					URL:             targetBase + "/v1/status/{{.idempotency_key}}",

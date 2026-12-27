@@ -298,7 +298,15 @@ export function fold_key(key) {
   );
 }
 
-/** Parse unambiguous JSON, rejecting duplicate members and inexact integers. */
+/** The value of a number literal as "sign digits e exponent", without outer zeros. */
+function decimal(literal) {
+  const [, sign, whole, frac = "", exp = "0"] =
+    /^(-?)([0-9]+)(?:\.([0-9]+))?(?:[eE]([+-]?[0-9]+))?$/.exec(literal);
+  const digits = (whole + frac).replace(/^0+/, "");
+  return `${sign}${digits.replace(/0+$/, "")}e${Number(exp) + digits.length - frac.length}`;
+}
+
+/** Parse unambiguous JSON, rejecting duplicate members and inexact numbers. */
 export function strict_loads(raw) {
   return parseJSON(raw, false);
 }
@@ -369,8 +377,10 @@ function parseJSON(raw, preserveNumbers) {
     const parsed = JSON.parse(match[0]);
     if (typeof parsed === "number") {
       if (!Number.isFinite(parsed)) throw new Error("nonfinite number");
-      if (/^-?[0-9]+$/.test(match[0]) && BigInt(parsed) !== BigInt(match[0]))
-        throw new Error("inexact integer");
+      // From 2^53 on doubles are further apart than integers, however the
+      // literal is spelled (9007199254740993, 9007199254740993.0, ...e0).
+      if (Math.abs(parsed) >= 2 ** 53 && decimal(match[0]) !== decimal(String(parsed)))
+        throw new Error("inexact number");
     }
     return parsed;
   };

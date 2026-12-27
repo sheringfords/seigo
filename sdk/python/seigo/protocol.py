@@ -39,15 +39,25 @@ def _pairs(items):
     return result
 
 
+def _exact(literal):
+    """Refuse a number from 2^53 on that is not the shortest form of its double.
+
+    Doubles are further apart than integers there, so 9007199254740993, also when
+    spelled 9007199254740993.0 or 9007199254740993e0, would become a neighbour.
+    """
+    value = float(literal)
+    if math.isfinite(value) and abs(value) >= 2**53 and Decimal(literal) != Decimal(repr(value)):
+        raise ValueError("inexact number")
+    return value
+
+
 def strict_loads(raw):
     """Parse unambiguous wire JSON without losing integer precision."""
     def integer(literal):
-        value = int(literal)
-        if int(float(value)) != value:
-            raise ValueError("inexact integer")
-        return value
+        _exact(literal)
+        return int(literal)
 
-    value = json.loads(raw, object_pairs_hook=_pairs, parse_int=integer,
+    value = json.loads(raw, object_pairs_hook=_pairs, parse_int=integer, parse_float=_exact,
                        parse_constant=lambda _: (_ for _ in ()).throw(ValueError("nonfinite")))
     # UTF-16 surrogate pairs are joined by json.loads; lone surrogates fail here.
     def validate(item):
@@ -103,8 +113,10 @@ def jcs(value, _depth=0):
     if isinstance(value, bool):
         return "true" if value else "false"
     if isinstance(value, (int, float)):
-        if not math.isfinite(value) or (isinstance(value, int) and int(float(value)) != value):
-            raise ValueError("nonfinite or inexact JSON number")
+        if not math.isfinite(value):
+            raise ValueError("nonfinite JSON number")
+        if isinstance(value, int):
+            _exact(str(value))
         return number(value)
     if isinstance(value, str):
         value.encode("utf-8")

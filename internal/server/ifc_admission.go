@@ -207,9 +207,9 @@ func (s *Server) ifcClearanceGate(ctx context.Context, run store.RunRecord, acto
 	}
 	var ce *ifcClearanceError
 	if !errors.As(err, &ce) {
-		return &gateError{status: http.StatusInternalServerError, code: "ifc_clearance_unavailable", detail: err.Error()}
+		return s.gateUnavailable("ifc_clearance_unavailable", "check the IFC clearance", err)
 	}
-	_, _ = s.store.AppendEvent(ctx, s.identity, proof.Event{
+	store.RecordAudit(ctx, s.store, s.identity, proof.Event{
 		RunID: run.ID, ActionName: run.ActionName, IdempotencyKey: run.IdempotencyKey,
 		EventType: EventIFCClearanceStale, TimestampUTC: s.nowUTC(), Actor: actor,
 		Summary: "run no longer clears the IFC sink guard (" + ce.reason + "); not dispatched",
