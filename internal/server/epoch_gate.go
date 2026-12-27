@@ -10,6 +10,7 @@ import (
 	"github.com/sheringfords/seigo/internal/admission"
 	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/epoch"
+	"github.com/sheringfords/seigo/internal/feedback"
 	"github.com/sheringfords/seigo/internal/guard"
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/store"
@@ -118,7 +119,7 @@ func (s *Server) epochGate(ctx context.Context, run store.RunRecord) *gateError 
 }
 
 // preDispatchGate is the last check before a claimed run's bytes leave the
-// gateway: quarantine, semantic snapshot, IFC clearance, epoch abandonment,
+// gateway: quarantine, grants, rules, semantic snapshot, IFC clearance, epoch abandonment,
 // epoch approval, resource frontier.
 func (s *Server) preDispatchGate(ctx context.Context, run store.RunRecord) *gateError {
 	if err := s.guards.CheckQuarantine(guard.RestoreFromRun(run, run.ActionName, s.ownerID)); err != nil {
@@ -126,6 +127,12 @@ func (s *Server) preDispatchGate(ctx context.Context, run store.RunRecord) *gate
 			code: "quarantined", detail: err.Error()}
 	}
 	if g := s.grantGate(run); g != nil {
+		return g
+	}
+	if g := s.ruleGate(ctx, run); g != nil {
+		if g.code == feedback.CodeRulesUnavailable {
+			g.code = feedback.CodeRulesLost
+		}
 		return g
 	}
 	if err := s.checkSnapshot(ctx, run); err != nil {

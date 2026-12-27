@@ -11,6 +11,7 @@ import (
 	"github.com/sheringfords/seigo/internal/concurrency"
 	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/engine"
+	"github.com/sheringfords/seigo/internal/feedback"
 	"github.com/sheringfords/seigo/internal/guard"
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/store"
@@ -93,11 +94,17 @@ func (p *Proxy) checkSnapshot(ctx context.Context, run store.RunRecord) error {
 	return admission.Compare(pinned, cur)
 }
 
-// dispatchGate is the last check before a claimed call is sent: quarantine,
+// dispatchGate is the last check before a claimed call is sent: quarantine, rules,
 // semantic snapshot, epoch abandonment, epoch approval, resource frontier.
 func (p *Proxy) dispatchGate(ctx context.Context, run store.RunRecord) *admission.Refusal {
 	if err := p.guards.CheckQuarantine(guard.RestoreFromRun(run, run.Inputs["tool"], p.ownerID)); err != nil {
 		return &admission.Refusal{Code: "quarantined", Detail: err.Error()}
+	}
+	if ref := p.ruleGate(ctx, run.ID, run.PrincipalID, run.Inputs["tool"], []byte(run.Inputs["arguments"])); ref != nil {
+		if ref.Code == feedback.CodeRulesUnavailable {
+			ref.Code = feedback.CodeRulesLost
+		}
+		return ref
 	}
 	if err := p.checkSnapshot(ctx, run); err != nil {
 		d, ok := admission.AsDrift(err)

@@ -80,6 +80,8 @@ type Options struct {
 	TargetURL func(target string) string
 	// Settle waits a moment for reads that are answered but not yet recorded.
 	Settle func(context.Context)
+	// Caught counts what rules matched. It must not block. Nil counts nothing.
+	Caught func([]store.RuleCatch)
 	// Worker returns the current enrollment of an external verifier, and an
 	// error when it has none, or it was revoked or quarantined.
 	Worker func(id string) (incarnation uint64, thumbprint string, err error)

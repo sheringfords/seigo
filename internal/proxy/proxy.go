@@ -30,6 +30,7 @@ import (
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/protocol"
 	"github.com/sheringfords/seigo/internal/reconcile"
+	"github.com/sheringfords/seigo/internal/rules"
 	"github.com/sheringfords/seigo/internal/store"
 	"github.com/sheringfords/seigo/internal/tenancy"
 )
@@ -95,7 +96,8 @@ type Proxy struct {
 	methods     protocol.MCPMethodAllowlist
 	principal   string
 	epochs      *admission.Epochs
-	downstream  []string // command of the downstream server; set before Serve
+	rules       *rules.Engine // nil: no rules apply here
+	downstream  []string      // command of the downstream server; set before Serve
 
 	metaMu       sync.RWMutex
 	toolReadOnly map[string]bool // populated from downstream tools/list annotations.readOnlyHint
@@ -182,6 +184,7 @@ func New(opts Options) (*Proxy, error) {
 		methods:      methods,
 		principal:    principal,
 		epochs:       &admission.Epochs{Store: opts.Store, Identity: opts.Identity, Ledger: &epoch.Coordinator{KV: opts.Store, Now: now}},
+		rules:        newRuleEngine(opts),
 		toolReadOnly: make(map[string]bool),
 		activeRuns:   make(map[string]struct{}),
 	}
@@ -650,6 +653,10 @@ func (p *Proxy) Serve(ctx context.Context, clientIn io.Reader, clientOut io.Writ
 				continue
 			}
 			if p.IsReadOnly(params.Name) {
+				if ref := p.ruleGate(ctx, "read:"+newRunID(), p.principal, params.Name, params.Arguments); ref != nil {
+					_ = writeClientJSON(toolErrorResponse(req.ID, map[string]any{"error": ref.Code}))
+					continue
+				}
 				respLine, err := roundTripDownstream(ctx, req.ID, rawLine)
 				if err != nil {
 					_ = writeClientJSON(toolErrorResponse(req.ID, map[string]any{"error": "target_unreachable"}))
