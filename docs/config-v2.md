@@ -36,7 +36,8 @@ shadow:
 
 `shadow` has the same fields as in version 1. `database.branch` selects how the copies of a PostgreSQL
 database are made (`dump`, `pg_template` or `neon`), see
-[database changes](shadow-databases.md#how-the-copies-are-made).
+[database changes](shadow-databases.md#how-the-copies-are-made). `verifier_test_paths` lists the tests
+that no candidate may change, see [protected tests](shadow-rules.md#tests-that-the-candidate-cannot-change).
 
 ## Agents and operators
 

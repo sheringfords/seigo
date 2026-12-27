@@ -132,6 +132,7 @@ shadow:
       target_ref: refs/heads/main
       migrations_dir: migrations
       verify_command: ["python3", "-m", "unittest"]
+      verifier_test_paths: [tests/, unittest.py]
       database:
         driver: postgres
         dsn_env: BILLING_DSN
@@ -161,7 +162,8 @@ More that you can do with it:
 - **Change a large table.** `CREATE INDEX CONCURRENTLY` runs after the commit, a lock that does not come within 2 seconds ends the attempt, and a dropped column does not pass because one of the same name comes back. See [database changes](docs/shadow-databases.md).
 - **Copy a large database fast.** Copies come from `pg_dump`, from a golden template that PostgreSQL 18 can clone, or from a Neon branch. The report shows the locks, rewrites and rows of the migration. See [how the copies are made](docs/shadow-databases.md#how-the-copies-are-made).
 - **Push with plain Git.** With `git_remote: true`, agents on any machine clone from Seigo and push back to it. A push starts a session and never moves a production branch. See [the Git remote](docs/git-remote.md).
-- **Keep what a steward learned.** `seigo shadow disengage` records why a session was stopped, and `seigo shadow rule` turns that into a check for every later session of that app. A steward writes the rule: Seigo does not infer any, and these rules hold in shadow sessions only, not for live calls.
+- **Keep what a steward learned.** `seigo shadow disengage` records why a session or call was stopped, and `seigo shadow rule` turns that into a rule for later sessions and for live calls through `/proxy` and `/mcp`. Rules can watch before they refuse, and count what they catch. A steward writes each rule: Seigo infers none. See [rules](docs/shadow-rules.md).
+- **Protect the tests.** With `verifier_test_paths`, a candidate that changes the tests that judge it is rejected. See [protected tests](docs/shadow-rules.md#tests-that-the-candidate-cannot-change).
 - **Verify on another machine.** `seigo verifier serve` runs untrusted code in Docker, Podman or a Linux namespace, on a host without Seigo keys or production credentials. See [remote verifiers](docs/remote-worker-profile.md).
 - **Hand over the proof.** `seigo witness export` writes a signed file about a run or a promotion that anyone can check offline. See [Execution Witness v1](docs/witness-v1.md).
 
