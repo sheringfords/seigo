@@ -1,7 +1,6 @@
 package engine
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -16,6 +15,7 @@ import (
 	"time"
 
 	"github.com/sheringfords/seigo/internal/alert"
+	"github.com/sheringfords/seigo/internal/capped"
 	"github.com/sheringfords/seigo/internal/concurrency"
 	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/guard"
@@ -1567,9 +1567,9 @@ func runShellCommand(parentCtx context.Context, workDir, command string, extraEn
 	// Put child in its own process group so timeouts terminate subshells cleanly.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
-	var outBuf bytes.Buffer
-	cmd.Stdout = &outBuf
-	cmd.Stderr = &outBuf
+	out := capped.New(maxCapturedOutput)
+	cmd.Stdout = out
+	cmd.Stderr = out
 
 	start := time.Now()
 	if err := cmd.Start(); err != nil {
@@ -1598,7 +1598,7 @@ func runShellCommand(parentCtx context.Context, workDir, command string, extraEn
 	}
 
 	durMS := time.Since(start).Milliseconds()
-	output := truncate(strings.TrimSpace(outBuf.String()), maxCapturedOutput)
+	output := out.Text("...[truncated]")
 
 	if waitErr == nil {
 		return shellResult{
