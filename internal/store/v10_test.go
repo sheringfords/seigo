@@ -14,7 +14,7 @@ import (
 )
 
 var v10Downgrade = []string{`DROP TABLE shadow_traffic`, `DROP TABLE shadow_disengagements`, `DROP TABLE shadow_rules`,
-	`DELETE FROM schema_migrations WHERE version = 10`}
+	`DROP TABLE shadow_rule_catches`, `DROP TABLE shadow_rule_stats`, `DELETE FROM schema_migrations WHERE version IN (10, 14)`}
 
 func runShadowStoreSuite(t *testing.T, st ShadowStore) {
 	t.Helper()
@@ -137,6 +137,7 @@ func TestShadowStoreSQLite(t *testing.T) {
 		t.Fatalf("upgrade: %v", err)
 	}
 	runShadowStoreSuite(t, st)
+	runRuleStoreSuite(t, st)
 	_ = st.Close()
 	if st, err = Open(dir); err != nil {
 		t.Fatal(err)
@@ -181,6 +182,7 @@ func TestShadowStorePostgres(t *testing.T) {
 		t.Fatalf("upgrade: %v", err)
 	}
 	runShadowStoreSuite(t, pg)
+	runRuleStoreSuite(t, pg)
 	_ = pg.Close()
 	if pg, err = OpenPostgres(ctx, dsn+sep+"search_path="+schema); err != nil {
 		t.Fatal(err)
