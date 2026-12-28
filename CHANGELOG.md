@@ -4,6 +4,38 @@
 
 **Check these before you upgrade:**
 
+1. **The database gets schema version 15.** Upgrade all servers that share a database together. An older program refuses
+   the database afterwards, so make a backup first.
+2. **`seigo inference serve` no longer believes `fast_fenced` from everybody.** Set `SEIGO_PRIORITY_TOKEN` (at least 32
+   characters) and let the harness send it in `X-Seigo-Priority-Token`. Without it, such a turn gets the default
+   priority. `human_approval_long`, which makes a turn wait longer, needs no token.
+3. **A server that is told to stop takes up to 30 seconds**, where it took 3. Calls in flight have `--drain-timeout`
+   (15 seconds by default), and the records have at most 15 more. Give the supervisor 35 seconds before it kills the process. See [operations](docs/operations.md#stop-the-server).
+
+### Fixed
+
+- A second `seigo proxy` on the same store took a call that the first had in flight for crashed, and marked it UNCERTAIN. It
+  waits for the end of the lease now, unless the owner's process is dead on the same machine.
+- A server that stopped closed its store after 3 seconds, although calls were in flight. Their outcomes were lost,
+  and an event stream always used up the 3 seconds.
+- A downstream MCP server that did not read its input held the session of `seigo proxy` for ever, and so did an idle client
+  after a signal.
+- A command that had left a process behind with its output open was not ended by its timeout.
+
+### Added
+
+- **A dispatch claim can be used once.** Whoever claims a run gets a claim that only the store's transaction can make. It is
+  used up in memory and in the database, right before the call is sent, and holds for one operation, input, owner,
+  generation and incarnation. A call without a good claim is not sent: `dispatch_claim_refused`.
+  An approval is such a permit as well.
+- `seigo serve --drain-timeout`. While a server stops, new requests get a 503 with `Retry-After`. A second signal ends it at once.
+- A test holds the layers of the packages. `policy` and `rules` link no network, processes, store or configuration.
+- 28 more mutants (739 in total). See evidence §2.26 for tests and gaps.
+
+## 1.5.1
+
+**Check these before you upgrade:**
+
 1. **An absent write is not sent again on its own.** After a probe that finds no write, Seigo used to repeat it once. For an
    effect that is unspecified or `compensatable` only time says that the first request cannot still arrive, so the
    run now stays UNCERTAIN for a person. Set `allow_timed_absent_retry: true` on the action or target to have the

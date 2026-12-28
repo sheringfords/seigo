@@ -110,9 +110,17 @@ crashed or paused worker ("zombie") keeps a stale generation, so every write it
 attempts after recovery or a retry claim is fenced out (`ErrLeaseLost`). In the
 model this is `held[w][r]` versus `gen[r]`.
 
+A claim is good for one call. `UseDispatch` sets `dispatch_spent` to the generation right
+before the call is sent, in one statement that also checks the owner, the generation,
+the action, the input hash and the incarnation of the store. A generation that was spent is refused, in
+the same process and after a restart. `internal/permit` is the only package that claims, and gives out a handle
+that nobody else can make. If the use fails and nobody else can have sent the call, the run becomes
+FAILED, or UNCERTAIN when an earlier generation was sent. The model does not have this
+step: it is a stricter form of its dispatch.
+
 ### 4.3 Rate-limit admission
 
-`policy.Evaluate` counts runs in the configured window before admitting a new
+`policy.EvaluateAt` counts runs in the configured window before admitting a new
 one (`max_runs_per_window`). The model abstracts the window as a monotone
 `admitted` set bounded by `RateLimit`. A run that is not admitted moves to
 `FAILED` and is never dispatched.
