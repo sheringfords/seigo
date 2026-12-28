@@ -33,8 +33,9 @@ type shadowDispatchKey struct{}
 
 func (s *Server) newShadowManager() *shadow.Manager {
 	guards, _ := s.store.(store.ShadowStore)
+	sessions, _ := s.store.(shadow.Store) // both databases are
 	return shadow.NewManager(shadow.Options{
-		Store: s.store, Guards: guards, Identity: s.identity, Fence: s.gitFence, Config: s.cfg.Shadow, Now: s.now,
+		Store: sessions, Guards: guards, Identity: s.identity, Fence: s.gitFence, Config: s.cfg.Shadow, Now: s.now,
 		Dir:            filepath.Join(s.stateDir, "shadow"),
 		PolicyRevision: func(t string) string { return policyRevision(s.cfg.Targets[t]) + " " + s.cfg.Targets[t].BaseURL },
 		Admit: func(principal string) error {
@@ -138,20 +139,20 @@ func (s *Server) registerShadowRoutes() {
 		return
 	}
 	s.shadow = s.newShadowManager()
-	s.mux.HandleFunc("POST /v1/shadow/sessions", s.handleShadowCreate)
-	s.mux.HandleFunc("GET /v1/shadow/sessions", s.handleShadowList)
-	s.mux.HandleFunc("GET /v1/shadow/sessions/{id}", s.shadowAction(RoleAgent, s.shadow.Get))
-	s.mux.HandleFunc("DELETE /v1/shadow/sessions/{id}", s.shadowAction(RoleAgent, s.shadow.Discard))
-	s.mux.HandleFunc("PUT /v1/shadow/sessions/{id}/changes", s.handleShadowChanges)
-	s.mux.HandleFunc("DELETE /v1/shadow/sessions/{id}/api", s.shadowAction(RoleAgent, s.shadow.ResetRehearsal))
-	s.mux.HandleFunc("/v1/shadow/sessions/{id}/api/{target}/{path...}", s.handleShadowRehearse)
-	s.mux.HandleFunc("POST /v1/shadow/sessions/{id}/verify", s.shadowAction(RoleAgent, s.shadow.Verify))
-	s.mux.HandleFunc("POST /v1/shadow/sessions/{id}/promote", s.shadowAction(RoleOperator, s.shadow.Promote))
-	s.mux.HandleFunc("POST /v1/shadow/sessions/{id}/settle", s.shadowAction(RoleOperator, s.shadow.SettlePromotion))
-	s.mux.HandleFunc("POST /v1/shadow/sessions/{id}/replay", s.shadowAction(RoleAgent, s.shadow.Replay))
-	s.mux.HandleFunc("POST /v1/shadow/sessions/{id}/evidence", s.handleShadowEvidence)
+	s.on(laneShadow, "POST /v1/shadow/sessions", s.handleShadowCreate)
+	s.on(laneCaller, "GET /v1/shadow/sessions", s.handleShadowList)
+	s.on(laneCaller, "GET /v1/shadow/sessions/{id}", s.shadowAction(RoleAgent, s.shadow.Get))
+	s.on(laneShadow, "DELETE /v1/shadow/sessions/{id}", s.shadowAction(RoleAgent, s.shadow.Discard))
+	s.on(laneShadow, "PUT /v1/shadow/sessions/{id}/changes", s.handleShadowChanges)
+	s.on(laneCaller, "DELETE /v1/shadow/sessions/{id}/api", s.shadowAction(RoleAgent, s.shadow.ResetRehearsal))
+	s.on(laneCaller, "/v1/shadow/sessions/{id}/api/{target}/{path...}", s.handleShadowRehearse)
+	s.on(laneShadow, "POST /v1/shadow/sessions/{id}/verify", s.shadowAction(RoleAgent, s.shadow.Verify))
+	s.on(laneApproval, "POST /v1/shadow/sessions/{id}/promote", s.shadowAction(RoleOperator, s.shadow.Promote))
+	s.on(laneApproval, "POST /v1/shadow/sessions/{id}/settle", s.shadowAction(RoleOperator, s.shadow.SettlePromotion))
+	s.on(laneShadow, "POST /v1/shadow/sessions/{id}/replay", s.shadowAction(RoleAgent, s.shadow.Replay))
+	s.on(laneCaller, "POST /v1/shadow/sessions/{id}/evidence", s.handleShadowEvidence)
 	s.registerShadowGuardRoutes()
-	s.mux.HandleFunc(gitPrefix, s.handleGit)
+	s.on(laneNone, gitPrefix, s.handleGit) // it has gitSlots
 }
 
 // handleShadowEvidence takes the signed bundle of an external test engine.
@@ -300,6 +301,10 @@ func (s *Server) handleShadowChanges(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	body, err := readBodyStrict(w, r, maxShadowBody)
+	if errors.Is(err, errOverloaded) {
+		writeOverloaded(w)
+		return
+	}
 	var req struct {
 		Changes []shadow.Change `json:"changes"`
 	}

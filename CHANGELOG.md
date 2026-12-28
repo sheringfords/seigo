@@ -4,7 +4,7 @@
 
 **Check these before you upgrade:**
 
-1. **The database gets schema version 15.** Upgrade all servers that share a database together. An older program refuses
+1. **The database gets schema version 16.** Upgrade all servers that share a database together. An older program refuses
    the database afterwards, so make a backup first.
 2. **`seigo inference serve` no longer believes `fast_fenced` from everybody.** Set `SEIGO_PRIORITY_TOKEN` (at least 32
    characters) and let the harness send it in `X-Seigo-Priority-Token`. Without it, such a turn gets the default
@@ -21,8 +21,23 @@
      at its approval ends the run as FAILED, as it did for the proxies. It kept waiting before.
    - A retry of an UNCERTAIN run that is refused right before it is sent keeps the lock, because the first call may still arrive.
 
+5. **A server turns work away when it has too much.** It answers `503 seigo_overloaded` with `Retry-After`, before there is a run. By default
+   32 calls of agents are at work at once, 24 of one agent, and each waits up to 2 seconds for a slot. If your targets take long, set `overload.data_slots`.
+   The limits are in [operations](docs/operations.md#overload).
+6. **Forks of child scopes cost a little more.** A yes/no fork takes 2.322 of the 64 bits instead of 2. An answer that depends on the limit of 64 open
+   scopes costs one bit. Each secret label has a budget of its own, as large as the allowance: a grant raises it only if its `labels` name the secret.
+7. **On macOS a commit in SQLite takes about 5 ms where it took 0.5 ms**, and an allowed write about 30 ms where it took 5 ms. `fsync` alone leaves
+   data in the cache of the drive there. Linux is as before.
+
 ### Fixed
 
+- On macOS an acknowledged commit could be lost with the power, because SQLite did not ask the drive to write its cache.
+- SQLite settings such as `synchronous` and `foreign_keys` were set on the first connection only. If the driver opened another one, that had the defaults.
+- After a failed sync of the database, Seigo went on. The next sync can succeed without the pages that were lost. The store refuses all work now,
+  and `seigo serve` stops with exit code 1.
+- The entry of a new state directory was not synced, so a power loss right after the first start could take the signing key with it.
+- A step of a shadow session wrote its whole history again, and a list read the sessions of all tenants. With 10,000 events a step took 95 ms
+  in SQLite, and takes 5 ms now however long the history is.
 - A call of a saga step could be sent while the saga was being undone: the check of the open runs and the change of the saga
   were two transactions. A claim refuses such a call now (`saga_undone`).
 - A crash between the reservation of a lease and the claim cost the lease a call. A retry of the same dispatch pays once.
@@ -52,7 +67,12 @@
   late compensation, probes that see an effect too late or say nothing, and targets that forget a key.
 - Tests compare every change of a run in the database with a step of the TLA+ model, also for several servers on PostgreSQL and for a
   connection that ends right after a commit. See evidence §2.27.
-- 745 mutants in total. See evidence §2.26 and §2.27 for tests and gaps.
+- `overload` in the configuration: a budget for the bodies in memory and slots for each kind of work, with separate ones for operators.
+  `/v1/health?deep=1` shows them as `load`, and `store_wait_ms`.
+- `keep_alive_reads` on a target: the reads that may share connections. All other requests keep a connection of their own.
+- `appa_label_budget_bits`, `appa_exit_quantum`, and `labels` in a budget grant. See [RFC-004](docs/rfcs/RFC-004-ifc-and-airlock-taint-tracking.md).
+- Benchmarks of latency at a fixed rate, of allocations and of long shadow histories, on both databases.
+- 778 mutants in total. See evidence §2.26 to §2.28 for tests and gaps.
 
 ## 1.5.1
 

@@ -112,7 +112,7 @@ func (m *Manager) Promote(ctx context.Context, c Caller, id string) (*Session, e
 				s.Lease = nil
 			}
 		}
-		_, err := m.update(ctx, id, nonce, func(cur *Session) error {
+		err := m.change(ctx, id, nonce, func(cur *Session) error {
 			cur.Op, cur.Lease = nil, s.Lease
 			if resumable {
 				return m.event(cur, "promotion_paused", c.Principal, "Promotion is not finished and can be resumed", nil)
@@ -304,7 +304,7 @@ func (p *promotion) unknown(err error) error { return fmt.Errorf("%w: %w", ErrIn
 
 // record saves progress that recovery depends on, before the step it is about.
 func (p *promotion) record(ctx context.Context, fn func(*Session)) error {
-	_, err := p.m.update(ctx, p.s.ID, p.nonce, func(cur *Session) error { fn(cur); return nil })
+	err := p.m.change(ctx, p.s.ID, p.nonce, func(cur *Session) error { fn(cur); return nil })
 	return err
 }
 
@@ -677,7 +677,7 @@ func (p *promotion) dispatch(ctx context.Context) (complete bool, err error) {
 	var results []CallResult
 	save := func() error {
 		s.Results = results
-		_, err := m.update(ctx, s.ID, p.nonce, func(cur *Session) error {
+		err := m.change(ctx, s.ID, p.nonce, func(cur *Session) error {
 			cur.Results, cur.Commit, cur.Steward = results, s.Commit, p.steward
 			cur.Dispatching = len(s.Intents) > 0
 			return nil
@@ -776,7 +776,7 @@ func (p *promotion) conclude(ctx context.Context, l landed, complete bool) error
 	if err != nil {
 		return p.unknown(err)
 	}
-	_, err = m.update(ctx, s.ID, p.nonce, func(cur *Session) error {
+	err = m.change(ctx, s.ID, p.nonce, func(cur *Session) error {
 		cur.State, cur.Op, cur.Receipt, cur.Steward = StatePromoted, nil, r, p.steward
 		cur.Results, cur.Commit, cur.Lease = s.Results, s.Commit, s.Lease
 		if !complete {

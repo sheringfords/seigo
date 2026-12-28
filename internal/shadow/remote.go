@@ -2,7 +2,6 @@ package shadow
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -12,6 +11,7 @@ import (
 
 	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/reconcile"
+	"github.com/sheringfords/seigo/internal/store"
 )
 
 // The quarantine remote. An agent on any machine clones an app from Seigo and
@@ -89,19 +89,13 @@ func (m *Manager) GitRemote(ctx context.Context, c Caller, name string) (*Remote
 // pushed returns the caller's unfinished sessions of an app that take pushes,
 // by branch.
 func (m *Manager) pushed(ctx context.Context, c Caller, app string) (map[string]*Session, error) {
-	all, err := m.Store.ListKV(ctx, kvNamespace)
+	all, err := listSessions(ctx, m.Store, store.ShadowSessionFilter{Tenant: &c.Tenant, CreatedBy: &c.Principal, App: app, Pushed: true})
 	if err != nil {
 		return nil, err
 	}
 	out := map[string]*Session{}
-	for id, raw := range all {
-		s := &Session{}
-		if err := json.Unmarshal(raw, s); err != nil {
-			return nil, fmt.Errorf("shadow: session %s is unreadable", id)
-		}
-		if s.GitRemote && !s.finished() && s.App == app && s.Tenant == c.Tenant && s.CreatedBy == c.Principal {
-			out[s.Branch] = s
-		}
+	for _, s := range all {
+		out[s.Branch] = s
 	}
 	return out, nil
 }
@@ -188,7 +182,7 @@ func (m *Manager) receive(ctx context.Context, c Caller, app config.ShadowApp, i
 	work, cancel := context.WithTimeout(ctx, PushTimeout)
 	defer cancel()
 	err = func() (err error) {
-		if len(s.Events) >= maxEvents {
+		if s.chain.n >= maxEvents {
 			return fmt.Errorf("%w: too many operations; discard it and start again", ErrState)
 		}
 		if s.Candidate != cmd.Old {

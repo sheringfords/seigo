@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -12,7 +13,9 @@ import (
 	"github.com/sheringfords/seigo/internal/protocol"
 )
 
-func (s *Server) forwardPassthrough(w http.ResponseWriter, r *http.Request, upstreamURL string, target config.TargetConfig, body []byte) {
+// forwardPassthrough sends a read with client, which is s.readClient only for a
+// route that the target lists in keep_alive_reads.
+func (s *Server) forwardPassthrough(w http.ResponseWriter, r *http.Request, upstreamURL string, target config.TargetConfig, body []byte, client *http.Client) {
 	stripeAccount, err := callerStripeAccount(r.Header, target)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
@@ -64,7 +67,7 @@ func (s *Server) forwardPassthrough(w http.ResponseWriter, r *http.Request, upst
 		}
 		injected = injected.Merge(hdrInj)
 	}
-	resp, err := s.httpClient.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]any{"error": injected.ScrubString(err.Error())})
 		return
@@ -74,7 +77,11 @@ func (s *Server) forwardPassthrough(w http.ResponseWriter, r *http.Request, upst
 	if maxResp <= 0 {
 		maxResp = DefaultMaxBodyBytes
 	}
-	respBody, readErr := io.ReadAll(io.LimitReader(resp.Body, maxResp+1))
+	respBody, readErr := readCounted(r.Context(), resp.Body, maxResp, false)
+	if errors.Is(readErr, errOverloaded) {
+		writeOverloaded(w) // a read: it can be sent again
+		return
+	}
 	if readErr != nil || int64(len(respBody)) > maxResp {
 		writeJSON(w, http.StatusBadGateway, map[string]any{"error": "upstream response incomplete or too large"})
 		return
@@ -146,7 +153,9 @@ func (s *Server) forwardRawPOST(w http.ResponseWriter, r *http.Request, upstream
 	if maxResp <= 0 {
 		maxResp = DefaultMaxBodyBytes
 	}
-	respBody, readErr := io.ReadAll(io.LimitReader(resp.Body, maxResp+1))
+	// A message that Seigo does not admit may still count at the target, such as the
+	// answer to a request of its own.
+	respBody, readErr := readCounted(r.Context(), resp.Body, maxResp, true)
 	if readErr != nil || int64(len(respBody)) > maxResp {
 		writeJSON(w, http.StatusBadGateway, map[string]any{"error": "upstream response incomplete or too large"})
 		return
@@ -196,4 +205,15 @@ func copyUpstreamHeaders(dst, src http.Header, mcp bool, inj *broker.Injected) {
 			}
 		}
 	}
+}
+
+// clientForRead returns the client for a read. Go's client sends a request again by
+// itself when a connection that was used before turns out to be closed. A write must
+// never go that way, and that a request is a GET does not show that it is no write:
+// only a route that the target lists in keep_alive_reads does.
+func (s *Server) clientForRead(target config.TargetConfig, method, cleanPath string) *http.Client {
+	if target.ReusesConnection(method, cleanPath) {
+		return s.readClient
+	}
+	return s.httpClient
 }

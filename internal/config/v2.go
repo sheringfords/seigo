@@ -32,13 +32,16 @@ type v2File struct {
 	Actions   map[string]v2Action    `yaml:"actions"`
 	Shadow    *ShadowConfig          `yaml:"shadow"`
 
-	CircuitBreaker         *PolicyConfig `yaml:"circuit_breaker"`
-	Guards                 *GuardPolicy  `yaml:"guards"`
-	RiskClassifierURL      string        `yaml:"risk_classifier_url"`
-	RiskClassifierTimeout  string        `yaml:"risk_classifier_timeout"`
-	RiskClassifierFailMode string        `yaml:"risk_classifier_fail_mode"`
-	APPABudgetBits         *int64        `yaml:"appa_budget_bits"`
-	IFCLabels              []string      `yaml:"ifc_labels"`
+	CircuitBreaker         *PolicyConfig   `yaml:"circuit_breaker"`
+	Guards                 *GuardPolicy    `yaml:"guards"`
+	RiskClassifierURL      string          `yaml:"risk_classifier_url"`
+	RiskClassifierTimeout  string          `yaml:"risk_classifier_timeout"`
+	RiskClassifierFailMode string          `yaml:"risk_classifier_fail_mode"`
+	APPABudgetBits         *int64          `yaml:"appa_budget_bits"`
+	APPALabelBudgetBits    *int64          `yaml:"appa_label_budget_bits"`
+	APPAExitQuantum        string          `yaml:"appa_exit_quantum"`
+	IFCLabels              []string        `yaml:"ifc_labels"`
+	Overload               *OverloadConfig `yaml:"overload"`
 }
 
 // v2Principal is one agent or operator.
@@ -67,6 +70,7 @@ type v2Target struct {
 	Effect                string               `yaml:"effect"`
 	ToolEffects           map[string]string    `yaml:"tool_effects"`
 	ReadOnlyRoutes        []string             `yaml:"read_only_routes"`
+	KeepAliveReads        []string             `yaml:"keep_alive_reads"`
 	DedupeRetention       string               `yaml:"dedupe_retention"`
 	ToolDedupeRetention   map[string]string    `yaml:"tool_dedupe_retention"`
 	AllowTimedAbsentRetry bool                 `yaml:"allow_timed_absent_retry"`
@@ -162,7 +166,7 @@ func compileV2(data []byte) (*Config, *compilation, error) {
 	out := &Config{
 		Version: 1, Shadow: f.Shadow, CircuitBreaker: f.CircuitBreaker, Guards: f.Guards,
 		RiskClassifierURL: f.RiskClassifierURL, RiskClassifierTimeout: f.RiskClassifierTimeout, RiskClassifierFailMode: f.RiskClassifierFailMode,
-		APPABudgetBits: f.APPABudgetBits, IFCLabels: f.IFCLabels,
+		APPABudgetBits: f.APPABudgetBits, APPALabelBudgetBits: f.APPALabelBudgetBits, APPAExitQuantum: f.APPAExitQuantum, IFCLabels: f.IFCLabels, Overload: f.Overload,
 	}
 	comp := &compilation{Project: f.Project, Templates: map[string]string{}}
 	var errs []error
@@ -321,7 +325,7 @@ func (t v2Target) compile(where, name string, comp *compilation) (TargetConfig, 
 	out := TargetConfig{
 		Timeout: t.Timeout, Headers: map[string]string{}, IFC: t.IFC, Guards: t.Guards,
 		RequireApproval: true, Policy: &PolicyConfig{MaxOpenUncertain: maxOpenUncertain},
-		ReadOnlyRoutes: t.ReadOnlyRoutes, ToolDedupeRetention: t.ToolDedupeRetention, ToolEffects: map[string]string{},
+		ReadOnlyRoutes: t.ReadOnlyRoutes, KeepAliveReads: t.KeepAliveReads, ToolDedupeRetention: t.ToolDedupeRetention, ToolEffects: map[string]string{},
 		AllowTimedAbsentRetry: t.AllowTimedAbsentRetry,
 		MCPPassthroughMethods: t.MCPPassthroughMethods, AgentFeedback: t.AgentFeedback,
 		AllowRoutes: AllowList{}, AllowTools: AllowList{},

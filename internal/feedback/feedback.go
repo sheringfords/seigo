@@ -60,6 +60,7 @@ const (
 	CodeUnauthorized      = "unauthorized"
 	CodeUnreachable       = "seigo_unreachable"
 	CodeInternal          = "seigo_internal_error"
+	CodeOverloaded        = "seigo_overloaded"
 	CodeMisconfigured     = "seigo_misconfigured"
 	CodeAnswerTooLarge    = "answer_too_large"
 	CodeInvalidRequest    = "invalid_request"
@@ -105,6 +106,7 @@ var codes = map[string]entry{
 	CodeInFlight:           {RetrySame, "The same call is still running. " + sayAgain},
 	CodeUnreachable:        {RetrySame, "Seigo could not be reached or gave no answer. " + sayAgain},
 	CodeInternal:           {RetrySame, "Seigo could not complete this call. " + sayAgain},
+	CodeOverloaded:         {RetrySame, "Seigo has too much work at once and did not take this call. It changed nothing. " + sayAgain},
 	"target_unreachable":   {RetrySame, "The target did not answer this read. " + sayAgain},
 	CodeCircuitOpen:        {RetrySame, "Calls to this target are paused. Nothing was sent. " + sayAgain},
 	"resource_conflict":    {RetrySame, "Another call holds the same resource. Nothing was sent. " + sayAgain},

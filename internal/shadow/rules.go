@@ -288,25 +288,13 @@ func (m *Manager) Efficacy(ctx context.Context, c Caller, app string) (*Efficacy
 		out.Interventions++
 		month(d.CreatedAt).Interventions++
 	}
-	sessions, err := m.Store.ListKV(ctx, kvNamespace)
+	promoted, err := m.Store.ShadowPromotions(ctx, c.Tenant, app)
 	if err != nil {
 		return nil, err
 	}
-	for id, raw := range sessions {
-		var s struct {
-			App, Tenant, State string
-			Receipt            *struct {
-				At string `json:"promoted_at"`
-			}
-		}
-		if err := json.Unmarshal(raw, &s); err != nil {
-			return nil, fmt.Errorf("shadow: session %s is unreadable", id)
-		}
-		if s.App != app || s.Tenant != c.Tenant || s.Receipt == nil || s.State != StatePromoted && s.State != StatePartial {
-			continue
-		}
+	for _, at := range promoted {
 		out.Promotions++
-		month(s.Receipt.At).Promotions++
+		month(at).Promotions++
 	}
 	out.rate()
 	for _, name := range slices.Sorted(maps.Keys(months)) {

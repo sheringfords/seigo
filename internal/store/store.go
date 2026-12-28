@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/sheringfords/seigo/internal/atomicfile"
 	"github.com/sheringfords/seigo/internal/proof"
 	_ "modernc.org/sqlite"
 )
@@ -63,6 +64,11 @@ type Store struct {
 	db  *sql.DB    // one connection, for writes
 	mu  sync.Mutex // held by the write transaction
 	rdb *sql.DB    // read-only connections
+
+	poisonOnce sync.Once
+	poisoned   chan struct{} // closed when a sync has failed
+
+	testHookCommit func() error // nil outside tests: what COMMIT returns instead of committing
 }
 
 const maxSQLiteReaders = 8
@@ -75,31 +81,24 @@ func Open(stateDir string) (*Store, error) {
 // openSQLite is Open. Only OpenTestCopy has other values for synchronous, the
 // SQLite setting, and migrate.
 func openSQLite(stateDir, synchronous string, migrate bool) (*Store, error) {
-	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+	if err := atomicfile.MkdirAll(stateDir, 0o700); err != nil {
 		return nil, fmt.Errorf("create state dir: %w", err)
 	}
 	dbPath := filepath.Join(stateDir, DBFilename)
-	db, err := sql.Open("sqlite", dbPath)
+	db, err := sql.Open("sqlite", sqliteDSN(dbPath, writerPragmas(synchronous)...))
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite %s: %w", dbPath, err)
 	}
 	db.SetMaxOpenConns(1)
 
-	pragmas := []string{
-		// WAL initialization and multi-process swarm writers can contend heavily.
-		"PRAGMA busy_timeout=15000;",
-		"PRAGMA journal_mode=WAL;",
-		"PRAGMA synchronous=" + synchronous + ";",
-		"PRAGMA foreign_keys=ON;",
-	}
-	for _, p := range pragmas {
-		if err := retryBusy(context.Background(), func() error {
-			_, err := db.Exec(p)
-			return err
-		}); err != nil {
-			_ = db.Close()
-			return nil, fmt.Errorf("exec %q: %w", p, err)
-		}
+	// The journal mode is stored in the file. Several processes that open a new
+	// database at the same time contend for this.
+	if err := retryBusy(context.Background(), func() error {
+		_, err := db.Exec("PRAGMA journal_mode=WAL")
+		return err
+	}); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("set the journal mode of %s: %w", dbPath, err)
 	}
 
 	version, err := sqliteSchemaVersion(context.Background(), db)
@@ -113,14 +112,14 @@ func openSQLite(stateDir, synchronous string, migrate bool) (*Store, error) {
 
 	// Readers. In WAL mode they see the last commit and neither wait for the
 	// writer nor hold it up. query_only makes a write through them an error.
-	rdb, err := sql.Open("sqlite", dbPath+"?_pragma=busy_timeout(15000)&_pragma=query_only(1)")
+	rdb, err := sql.Open("sqlite", sqliteDSN(dbPath, "busy_timeout(15000)", "query_only(1)"))
 	if err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("open sqlite %s for reading: %w", dbPath, err)
 	}
 	rdb.SetMaxOpenConns(maxSQLiteReaders)
 	rdb.SetMaxIdleConns(maxSQLiteReaders)
-	s := &Store{db: db, rdb: rdb}
+	s := &Store{db: db, rdb: rdb, poisoned: make(chan struct{})}
 	if !migrate {
 		return s, nil
 	}
@@ -135,6 +134,9 @@ func openSQLite(stateDir, synchronous string, migrate bool) (*Store, error) {
 func (s *Store) Close() error {
 	if s == nil || s.db == nil {
 		return nil
+	}
+	if err := s.usable(); err != nil {
+		return err
 	}
 	// The writer closes last, so that it can fold the WAL into the database.
 	return errors.Join(s.rdb.Close(), s.db.Close())
@@ -192,9 +194,13 @@ CREATE INDEX IF NOT EXISTS idx_events_run_seq ON events(run_id, seq ASC);
 // serializing concurrent writers safely both in-process and across processes,
 // with bounded jittered retries on transient SQLITE_BUSY / SQLITE_LOCKED errors.
 func (s *Store) withImmediateTx(ctx context.Context, fn func(conn *sql.Conn) error) error {
-	return retryBusy(ctx, func() error {
+	return retryBusy(ctx, func() (err error) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
+		if err := s.usable(); err != nil {
+			return err
+		}
+		defer func() { err = s.poison(err) }()
 
 		conn, err := s.db.Conn(ctx)
 		if err != nil {
@@ -209,7 +215,13 @@ func (s *Store) withImmediateTx(ctx context.Context, fn func(conn *sql.Conn) err
 			_, _ = conn.ExecContext(context.Background(), "ROLLBACK")
 			return err
 		}
-		if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
+		if s.testHookCommit != nil {
+			err = s.testHookCommit()
+		}
+		if err == nil {
+			_, err = conn.ExecContext(ctx, "COMMIT")
+		}
+		if err != nil {
 			_, _ = conn.ExecContext(context.Background(), "ROLLBACK")
 			return err
 		}
@@ -1004,6 +1016,9 @@ type HealthReport struct {
 
 // Ping reads at most one row.
 func (s *Store) Ping(ctx context.Context) error {
+	if err := s.usable(); err != nil {
+		return err
+	}
 	var any bool
 	return s.rdb.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM runs)`).Scan(&any)
 }

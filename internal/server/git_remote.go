@@ -180,7 +180,8 @@ func (s *Server) handleGit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// The whole request first: a client that is still writing does not read.
-	request, err := io.ReadAll(body)
+	// It counts, but gitSlots is what bounds it.
+	request, err := readCounted(r.Context(), body, limit, true)
 	if err != nil {
 		fail(http.StatusBadRequest, "the request is incomplete or too large")
 		return

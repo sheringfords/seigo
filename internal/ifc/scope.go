@@ -64,7 +64,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"math/big"
+	"math/bits"
 	"regexp"
 	"sort"
 	"strconv"
@@ -137,90 +137,86 @@ func (s ExitShape) Digest() string {
 	return hex.EncodeToString(sum[:])
 }
 
-// maxOutcomes is 2^MaxExitCapacityBits.
-var maxOutcomes = new(big.Int).Lsh(big.NewInt(1), MaxExitCapacityBits)
-
-// CapacityBits validates s and returns its worst-case information capacity
-// in bits per exit. The number is rounded and for display only: limits are
-// checked on Outcomes.
-func (s ExitShape) CapacityBits() (float64, error) {
-	n, err := s.Outcomes()
+// CapacityMillibits validates s and returns its worst-case information capacity
+// per exit in thousandths of a bit, rounded up.
+func (s ExitShape) CapacityMillibits() (int64, error) {
+	last, err := s.LastOutcome()
 	if err != nil {
 		return 0, err
 	}
-	f, _ := new(big.Float).SetInt(n).Float64()
-	return math.Log2(f), nil
+	if last == math.MaxUint64 {
+		return MaxExitCapacityBits * 1000, nil
+	}
+	return CeilMillibitsU64(last + 1), nil
 }
 
-// Outcomes validates s and returns the exact number of values that Conform
-// can return for it. More than 2^MaxExitCapacityBits is an error.
-func (s ExitShape) Outcomes() (*big.Int, error) {
-	n, err := s.outcomes(0)
-	if err != nil {
-		return nil, err
-	}
-	if n.Cmp(maxOutcomes) > 0 {
-		return nil, fmt.Errorf("%w: more than 2^%d possible values", ErrInvalidShape, MaxExitCapacityBits)
-	}
-	return n, nil
-}
+// LastOutcome validates s and returns the number of the last value that Conform
+// can return for it, counted from 0. That is exactly one less than the number of
+// values, so that all of 2^MaxExitCapacityBits values fit. More are an error.
+func (s ExitShape) LastOutcome() (uint64, error) { return s.lastOutcome(0) }
 
-func (s ExitShape) outcomes(depth int) (*big.Int, error) {
+func (s ExitShape) lastOutcome(depth int) (uint64, error) {
 	if depth > MaxExitDepth {
-		return nil, fmt.Errorf("%w: nesting deeper than %d", ErrInvalidShape, MaxExitDepth)
+		return 0, fmt.Errorf("%w: nesting deeper than %d", ErrInvalidShape, MaxExitDepth)
 	}
 	switch s.Kind {
 	case ShapeEnum:
 		if len(s.Values) == 0 || len(s.Values) > MaxExitEnumValues || s.Min != nil || s.Max != nil || s.Fields != nil {
-			return nil, fmt.Errorf("%w: enum needs 1..%d values and nothing else", ErrInvalidShape, MaxExitEnumValues)
+			return 0, fmt.Errorf("%w: enum needs 1..%d values and nothing else", ErrInvalidShape, MaxExitEnumValues)
 		}
 		seen := map[string]bool{}
 		for _, v := range s.Values {
 			if !identRE.MatchString(v) || seen[v] {
-				return nil, fmt.Errorf("%w: enum value %q is not a unique identifier", ErrInvalidShape, v)
+				return 0, fmt.Errorf("%w: enum value %q is not a unique identifier", ErrInvalidShape, v)
 			}
 			seen[v] = true
 		}
-		return big.NewInt(int64(len(s.Values))), nil
+		return uint64(len(s.Values)) - 1, nil
 	case ShapeBool:
 		if s.Values != nil || s.Min != nil || s.Max != nil || s.Fields != nil {
-			return nil, fmt.Errorf("%w: bool takes no parameters", ErrInvalidShape)
+			return 0, fmt.Errorf("%w: bool takes no parameters", ErrInvalidShape)
 		}
-		return big.NewInt(2), nil
+		return 1, nil
 	case ShapeInt:
 		if s.Min == nil || s.Max == nil || *s.Min > *s.Max || s.Values != nil || s.Fields != nil {
-			return nil, fmt.Errorf("%w: int needs min <= max and nothing else", ErrInvalidShape)
+			return 0, fmt.Errorf("%w: int needs min <= max and nothing else", ErrInvalidShape)
 		}
-		span := new(big.Int).Sub(big.NewInt(*s.Max), big.NewInt(*s.Min))
-		return span.Add(span, big.NewInt(1)), nil
+		return uint64(*s.Max) - uint64(*s.Min), nil // exact, also where the difference overflows an int64
 	case ShapeObject:
 		if len(s.Fields) == 0 || len(s.Fields) > MaxExitFields || s.Values != nil || s.Min != nil || s.Max != nil {
-			return nil, fmt.Errorf("%w: object needs 1..%d fields and nothing else", ErrInvalidShape, MaxExitFields)
+			return 0, fmt.Errorf("%w: object needs 1..%d fields and nothing else", ErrInvalidShape, MaxExitFields)
 		}
-		total := big.NewInt(1)
+		total := uint64(0)
 		for name, f := range s.Fields {
 			if !identRE.MatchString(name) {
-				return nil, fmt.Errorf("%w: field name %q", ErrInvalidShape, name)
+				return 0, fmt.Errorf("%w: field name %q", ErrInvalidShape, name)
 			}
-			n, err := f.outcomes(depth + 1)
+			n, err := f.lastOutcome(depth + 1)
 			if err != nil {
-				return nil, err
+				return 0, err
 			}
-			total.Mul(total, n)
+			// (total+1)*(n+1) - 1
+			hi, lo := bits.Mul64(total, n)
+			lo, c1 := bits.Add64(lo, total, 0)
+			lo, c2 := bits.Add64(lo, n, 0)
+			if hi|c1|c2 != 0 {
+				return 0, fmt.Errorf("%w: more than 2^%d possible values", ErrInvalidShape, MaxExitCapacityBits)
+			}
+			total = lo
 		}
 		return total, nil
 	default:
 		// There is deliberately no string kind.
-		return nil, fmt.Errorf("%w: unknown kind %q (allowed: enum, bool, int, object)", ErrInvalidShape, s.Kind)
+		return 0, fmt.Errorf("%w: unknown kind %q (allowed: enum, bool, int, object)", ErrInvalidShape, s.Kind)
 	}
 }
 
 // Conform strictly checks raw (one JSON value) against s and returns its
 // canonical JSON encoding. The output is rebuilt from the typed values that
 // were checked, never from the input's own spelling, so the set of possible
-// outputs is exactly the set that Outcomes counts.
+// outputs is exactly the set that LastOutcome counts.
 func (s ExitShape) Conform(raw []byte) ([]byte, error) {
-	if _, err := s.Outcomes(); err != nil {
+	if _, err := s.LastOutcome(); err != nil {
 		return nil, err
 	}
 	v, err := parseStrictJSON(raw)
@@ -339,8 +335,10 @@ type ChildScope struct {
 	// ForkLabels are the labels that could have influenced the choice of the
 	// exit shape: the parent's context and the principal's child scopes that
 	// were active at fork. They flow to the parent with the exit value.
-	ForkLabels   LabelSet `json:"fork_labels"`
-	CapacityBits float64  `json:"capacity_bits"`
+	ForkLabels LabelSet `json:"fork_labels"`
+	// ExitQuantum is the distance of the moments at which the scope can end
+	// (UseExitQuantum), 0 if it can end at any time.
+	ExitQuantum time.Duration `json:"exit_quantum_ns,omitempty"`
 	// ChargedMillibits is what the fork cost its principal's ledger. GrantID
 	// and Declassify are set when an operator's grant paid for it: these
 	// labels do not follow the exit value into the parent.
@@ -371,7 +369,9 @@ const (
 
 // Outcome is how the scope was closed, as far as a caller may know: "exit",
 // "refused" or "expired" ("" while active). The ledger charges a fork for one
-// refused and one expired outcome, so the two kinds of refusal look the same.
+// refused and one expired outcome, so the kinds of refusal look the same here.
+// That a label was above the ceiling is told once, to who reported it, and is an
+// outcome of its own.
 func (c ChildScope) Outcome() string {
 	switch c.CloseReason {
 	case "", closeExit, closeExpired:
@@ -408,6 +408,24 @@ type ScopeManager struct {
 
 	identity     *proof.Identity // signs scope and grant events; nil: no grants
 	allowanceMbt int64           // what a principal may spend without a grant
+	// labelAllowanceMbt is what may be spent about one secret (UseLabelBudget).
+	labelAllowanceMbt int64
+	exitQuantum       time.Duration
+	sleep             func(context.Context, time.Duration) error // replaced in tests
+}
+
+func sleepContext(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
 }
 
 // NewScopeManager returns a ScopeManager over be (in-memory when be is nil)
@@ -420,7 +438,7 @@ func NewScopeManager(be store.Backend, tracker *Tracker, now func() time.Time) *
 	if be != nil {
 		k = be
 	}
-	return &ScopeManager{kv: k, tracker: tracker, now: now, allowanceMbt: DefaultBudgetBits * 1000}
+	return &ScopeManager{kv: k, tracker: tracker, now: now, sleep: sleepContext, allowanceMbt: DefaultBudgetBits * 1000, labelAllowanceMbt: DefaultBudgetBits * 1000}
 }
 
 func scopeKVKey(id string) string { return "v1/scope/" + esc(id) }
@@ -557,11 +575,10 @@ func (m *ScopeManager) ForkScope(ctx context.Context, parent SessionRef, req For
 	if err := m.tracker.CheckSession(ctx, parent); err != nil {
 		return ChildScope{}, err
 	}
-	outcomes, err := shape.Outcomes()
+	last, err := shape.LastOutcome()
 	if err != nil {
 		return ChildScope{}, err
 	}
-	bits, _ := shape.CapacityBits()
 	if ttl <= 0 {
 		ttl = DefaultScopeTTL
 	}
@@ -583,10 +600,10 @@ func (m *ScopeManager) ForkScope(ctx context.Context, parent SessionRef, req For
 	now := m.now().UTC()
 	c := ChildScope{
 		ID: scopeIDPrefix + hex.EncodeToString(raw[:scopeIDBytes]), Principal: strings.TrimSpace(parent.Principal), ParentSession: parent.SessionID,
-		Labels: parentLabels.Join(req.Initial), Ceiling: parentLabels.Join(req.Initial, req.Ceiling), Exit: shape, CapacityBits: bits, State: ScopeActive,
+		Labels: parentLabels.Join(req.Initial), Ceiling: parentLabels.Join(req.Initial, req.Ceiling), Exit: shape, State: ScopeActive,
 		ExitDigest: shape.Digest(), ForkLabels: parentLabels.Join(siblings),
 		CreatedAt: now, ExpiresAt: now.Add(ttl), Sources: []string{"fork"},
-		ChargedMillibits: forkCharge(outcomes), GrantID: req.GrantID, Attested: req.Attested,
+		ExitQuantum: m.exitQuantum, ChargedMillibits: forkCharge(last, m.ticks(ttl)), GrantID: req.GrantID, Attested: req.Attested,
 	}
 	if req.MintToken {
 		c.Token = ChildTokenPrefix + hex.EncodeToString(raw[:])
@@ -595,22 +612,37 @@ func (m *ScopeManager) ForkScope(ctx context.Context, parent SessionRef, req For
 	// Index and charge first, in one write: a scope that exists is always
 	// found by ActivePrincipalLabels and has always been paid for.
 	var spent, granted int64
+	var full bool
+	forkCost := c.ChargedMillibits
 	if err := m.updatePrincipal(ctx, c.Principal, func(rec *principalRecord) error {
-		if len(rec.Active) >= MaxActiveScopes {
-			return ErrTooManyScopes
+		c.ChargedMillibits = forkCost // this function can run again
+		if rec.contended(now) {
+			c.ChargedMillibits += slotCharge
 		}
-		if c.Declassify, err = m.charge(rec, c.Principal, c.GrantID, c.ChargedMillibits); err != nil {
+		// Whether the ledger can pay is decided first: the parent can work that
+		// out beforehand, so this refusal tells it nothing about its children.
+		acct, err := m.account(rec, c.Principal, c.GrantID, c.Ceiling, c.ChargedMillibits)
+		if err != nil {
 			return err
 		}
+		if full = len(rec.Active) >= MaxActiveScopes; full {
+			rec.book(acct, slotCharge)
+			return nil
+		}
+		rec.book(acct, c.ChargedMillibits)
+		c.Declassify = acct.declassify
 		spent, granted = rec.SpentMbt, m.granted(rec, c.Principal)
-		rec.Active[c.ID] = c.ExpiresAt
+		rec.opened(c.ID, c.ExpiresAt)
 		return nil
 	}); err != nil {
 		return ChildScope{}, err
 	}
+	if full {
+		return ChildScope{}, ErrTooManyScopes
+	}
 	if err := m.scopeEvent(&c, "ifc_appa_charge", "fork charged to the APPA bit ledger", map[string]any{
 		"charged_millibits": c.ChargedMillibits, "spent_millibits": spent, "granted_millibits": granted, "grant_id": c.GrantID,
-		"exit_digest": c.ExitDigest, "outcomes": new(big.Int).Add(outcomes, extraOutcomes).String(), "declassify": c.Declassify.String(), "ceiling": c.Ceiling.String(), "own_credential": c.TokenSHA256 != "",
+		"exit_digest": c.ExitDigest, "outcomes": outcomeCount(last), "moments": m.ticks(ttl), "declassify": c.Declassify.String(), "ceiling": c.Ceiling.String(), "own_credential": c.TokenSHA256 != "",
 	}); err != nil {
 		return ChildScope{}, err
 	}
@@ -747,6 +779,9 @@ func (m *ScopeManager) Active(ctx context.Context, principal, id string) (ChildS
 // Refuse retires an active scope whose child tried something it must not do.
 // The parent sees the same as after a refused exit.
 func (m *ScopeManager) Refuse(ctx context.Context, principal, id string) error {
+	if err := m.untilTick(ctx, principal, id); err != nil {
+		return err
+	}
 	_, err := m.update(ctx, principal, id, func(c *ChildScope) error {
 		c.State, c.CloseReason, c.ClosedAt = ScopeDiscarded, closeBlocked, m.now().UTC()
 		return nil
@@ -761,6 +796,13 @@ func (m *ScopeManager) Observe(ctx context.Context, principal, id, source string
 	src, err := validSource(source)
 	if err != nil {
 		return ChildScope{}, err
+	}
+	if c, err := m.Get(ctx, principal, id); err != nil {
+		return ChildScope{}, err
+	} else if !labels.FlowsTo(c.CeilingLabels()) { // this ends the scope
+		if err := m.untilTick(ctx, principal, id); err != nil {
+			return ChildScope{}, err
+		}
 	}
 	return m.update(ctx, principal, id, func(c *ChildScope) error {
 		if !labels.FlowsTo(c.CeilingLabels()) {
@@ -788,6 +830,9 @@ type ExitClaim struct {
 // disagrees with the fixed shape). When Exit returns, the parent session has
 // the scope's ExitLabels.
 func (m *ScopeManager) Exit(ctx context.Context, principal, id string, raw []byte, claims ...ExitClaim) ([]byte, ChildScope, error) {
+	if err := m.untilTick(ctx, principal, id); err != nil {
+		return nil, ChildScope{}, err
+	}
 	var value []byte
 	c, err := m.update(ctx, principal, id, func(c *ChildScope) error {
 		c.ClosedAt = m.now().UTC()

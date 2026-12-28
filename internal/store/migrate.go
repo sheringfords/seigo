@@ -61,6 +61,7 @@ func sqliteMigrations() []migration {
 		{13, v13Migrations(false)},
 		{14, V14MigrationsSQL()},
 		{15, V15MigrationsSQL()},
+		{16, V16MigrationsSQL()},
 	}
 }
 
@@ -85,6 +86,7 @@ func postgresMigrations() []migration {
 		{13, v13Migrations(true)},
 		{14, V14MigrationsSQL()},
 		{15, V15MigrationsSQL()},
+		{16, V16MigrationsSQL()},
 	}
 }
 
@@ -167,6 +169,11 @@ func (s *Store) migrate(ctx context.Context, list []migration) error {
 					return err
 				}
 			}
+			if step := migrationSteps[m.version]; step != nil {
+				if err := step(ctx, sqliteShadowTx{conn}); err != nil {
+					return err
+				}
+			}
 			_, err := conn.ExecContext(ctx, `INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)`, m.version, time.Now().UTC().Format(time.RFC3339Nano))
 			return err
 		}); err != nil {
@@ -234,6 +241,11 @@ func pgMigrateOne(ctx context.Context, pool *pgxpool.Pool, m migration) error {
 	}
 	for _, stmt := range m.stmts {
 		if _, err := tx.Exec(ctx, strings.TrimSpace(stmt)); err != nil {
+			return err
+		}
+	}
+	if step := migrationSteps[m.version]; step != nil {
+		if err := step(ctx, pgShadowTx{tx}); err != nil {
 			return err
 		}
 	}
