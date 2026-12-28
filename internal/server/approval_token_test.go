@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/sheringfords/seigo/internal/config"
+	"github.com/sheringfords/seigo/internal/permit"
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/store"
 )
@@ -204,7 +205,7 @@ func TestApprovalToken_OneShotBoundToRunApproverAndIncarnation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := e.s.consumeApprovalToken(context.Background(), p); err != nil {
+	if _, err := permit.Redeem(context.Background(), e.s.store, permit.Approval{TokenID: p.JTI, RunID: p.RunID, InputHash: p.InputHash, Approver: p.Approver}); err != nil {
 		t.Fatal(err)
 	}
 	if st, body := e.do(t, http.MethodPost, "/v1/runs/"+b+"/approve", "t-acme-op", map[string]any{"approval_token": tokB}); st != http.StatusConflict || body["error"] != "approval_token_reused" {

@@ -56,7 +56,7 @@ func TestQuarantinedRunCannotBeApproved(t *testing.T) {
 				t.Fatalf("applied=%d state=%s", applied.Load(), pb.run(t, bad).State)
 			}
 			// The dispatch path refuses on its own too.
-			if _, status, err := e.s.dispatchApprovedProxyRun(context.Background(), pb.run(t, bad), "gated", "supervisor"); err == nil || status != http.StatusForbidden || applied.Load() != 0 {
+			if _, status, err := e.s.dispatchApprovedProxyRun(context.Background(), pb.run(t, bad), approvalOf(t, e.s, pb.run(t, bad), "supervisor"), "gated", "supervisor"); err == nil || status != http.StatusForbidden || applied.Load() != 0 {
 				t.Fatalf("dispatch: %d %v applied=%d", status, err, applied.Load())
 			}
 			if st, out := e.approve(t, good); st != http.StatusOK || applied.Load() != 1 {
@@ -506,7 +506,7 @@ func TestStoredRunWithoutPathFailsClosed(t *testing.T) {
 			})
 			run := (&phaseBEnv{s: e.s}).run(t, id)
 			if remove != nil {
-				if _, status, err := e.s.dispatchApprovedProxyRun(context.Background(), run, "gated", "supervisor"); err == nil || status != http.StatusConflict {
+				if _, status, err := e.s.dispatchApprovedProxyRun(context.Background(), run, approvalOf(t, e.s, run, "supervisor"), "gated", "supervisor"); err == nil || status != http.StatusConflict {
 					t.Fatalf("dispatch: %d %v", status, err)
 				}
 				if applied.Load() != 0 || (&phaseBEnv{s: e.s}).run(t, id).State != store.StateFailed {

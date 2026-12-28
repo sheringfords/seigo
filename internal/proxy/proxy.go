@@ -27,6 +27,7 @@ import (
 	"github.com/sheringfords/seigo/internal/feedback"
 	"github.com/sheringfords/seigo/internal/guard"
 	"github.com/sheringfords/seigo/internal/identity"
+	"github.com/sheringfords/seigo/internal/permit"
 	"github.com/sheringfords/seigo/internal/policy"
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/protocol"
@@ -1039,7 +1040,7 @@ func (p *Proxy) handleMutatingToolCall(
 	leaseTTL := p.callTimeout + 30*time.Second
 	leaseExp := time.Now().UTC().Add(leaseTTL).Format(time.RFC3339Nano)
 	p.markActive(run.ID)
-	gen, claimed, err := p.store.ClaimDispatchLease(ctx, run.ID, engine.StatePending, p.ownerID, leaseExp, p.nowUTC(), p.circuitLimits(policyScope, localPol)...)
+	claim, err := permit.Dispatch(ctx, p.store, &run, engine.StatePending, permit.Lease{Owner: p.ownerID, ExpiresAt: leaseExp, Now: p.nowUTC()}, p.circuitLimits(policyScope, localPol)...)
 	if err != nil {
 		p.unmarkActive(run.ID)
 		_ = p.guards.AbortFence(fenceTok)
@@ -1054,7 +1055,7 @@ func (p *Proxy) handleMutatingToolCall(
 		}
 		return toolErrorResponse(reqID, map[string]any{"error": fmt.Sprintf("claim dispatch: %v", err)})
 	}
-	if !claimed {
+	if claim == nil {
 		p.unmarkActive(run.ID)
 		_ = p.guards.AbortFence(fenceTok)
 		refreshed, err := p.store.GetRunByID(ctx, run.ID)
@@ -1066,12 +1067,8 @@ func (p *Proxy) handleMutatingToolCall(
 	defer p.unmarkActive(run.ID)
 
 	_ = p.guards.RecordProvenance(run.ID, gReq)
-	run.State = engine.StateDispatched
 	run.DispatchPID = pid
-	run.DispatchOwner = p.ownerID
-	run.DispatchGeneration = gen
-	run.LeaseExpiresAt = leaseExp
-	return p.forwardClaimedCall(ctx, reqID, run, params, rawLine, roundTrip, fenceTok)
+	return p.forwardClaimedCall(ctx, reqID, run, claim, params, rawLine, roundTrip, fenceTok)
 }
 
 // pauseRun refuses a new run because the circuit breaker is open or the rate
@@ -1207,7 +1204,7 @@ func (p *Proxy) handleExistingProxyRun(
 		pid := os.Getpid()
 		leaseExp := time.Now().UTC().Add(p.callTimeout + 30*time.Second).Format(time.RFC3339Nano)
 		p.markActive(existing.ID)
-		gen, claimed, err := p.store.ClaimDispatchLease(ctx, existing.ID, engine.StateRetryableConflict, p.ownerID, leaseExp, p.nowUTC(), p.circuitLimits(policyScope, localPol)...)
+		claim, err := permit.Dispatch(ctx, p.store, &existing, engine.StateRetryableConflict, permit.Lease{Owner: p.ownerID, ExpiresAt: leaseExp, Now: p.nowUTC()}, p.circuitLimits(policyScope, localPol)...)
 		if err != nil {
 			p.unmarkActive(existing.ID)
 			_ = p.guards.AbortFence(fenceTok)
@@ -1217,7 +1214,7 @@ func (p *Proxy) handleExistingProxyRun(
 			}
 			return toolErrorResponse(reqID, map[string]any{"error": err.Error()})
 		}
-		if !claimed {
+		if claim == nil {
 			p.unmarkActive(existing.ID)
 			_ = p.guards.AbortFence(fenceTok)
 			return toolErrorResponse(reqID, map[string]any{
@@ -1226,12 +1223,8 @@ func (p *Proxy) handleExistingProxyRun(
 			})
 		}
 		defer p.unmarkActive(existing.ID)
-		existing.State = engine.StateDispatched
 		existing.DispatchPID = pid
-		existing.DispatchOwner = p.ownerID
-		existing.DispatchGeneration = gen
-		existing.LeaseExpiresAt = leaseExp
-		return p.forwardClaimedCall(ctx, reqID, existing, params, rawLine, roundTrip, fenceTok)
+		return p.forwardClaimedCall(ctx, reqID, existing, claim, params, rawLine, roundTrip, fenceTok)
 
 	default:
 		// PENDING or live DISPATCHED in flight.
@@ -1450,13 +1443,13 @@ func (p *Proxy) controlledProxyRetry(
 	authEv.TimestampUTC = now
 	leaseExp := time.Now().UTC().Add(p.callTimeout + 30*time.Second).Format(time.RFC3339Nano)
 	p.markActive(existing.ID)
-	gen, claimed, err := p.store.ClaimAbsentRetryLease(ctx, p.identity, existing.ID, p.ownerID, leaseExp, now, maxAutoRetries, authEv)
+	claim, err := permit.Retry(ctx, p.store, p.identity, &existing, permit.Lease{Owner: p.ownerID, ExpiresAt: leaseExp, Now: now}, maxAutoRetries, authEv)
 	if err != nil {
 		p.unmarkActive(existing.ID)
 		p.guards.AbortFence(fenceTok)
 		return toolErrorResponse(reqID, map[string]any{"error": err.Error()})
 	}
-	if !claimed {
+	if claim == nil {
 		p.unmarkActive(existing.ID)
 		p.guards.AbortFence(fenceTok)
 		return toolErrorResponse(reqID, map[string]any{
@@ -1469,13 +1462,9 @@ func (p *Proxy) controlledProxyRetry(
 		})
 	}
 	defer p.unmarkActive(existing.ID)
-	existing.State = engine.StateDispatched
 	existing.DispatchPID = pid
-	existing.DispatchOwner = p.ownerID
-	existing.DispatchGeneration = gen
-	existing.LeaseExpiresAt = leaseExp
 	existing.RetryCount++
-	return p.forwardClaimedCall(ctx, reqID, existing, params, rawLine, roundTrip, fenceTok)
+	return p.forwardClaimedCall(ctx, reqID, existing, claim, params, rawLine, roundTrip, fenceTok)
 }
 
 // refuseRun ends a run that was refused before anything was sent.
@@ -1503,6 +1492,7 @@ func (p *Proxy) forwardClaimedCall(
 	ctx context.Context,
 	reqID json.RawMessage,
 	run store.RunRecord,
+	claim *permit.DispatchClaim,
 	params toolCallParams,
 	rawLine []byte,
 	roundTrip func(context.Context, json.RawMessage, []byte) ([]byte, error),
@@ -1510,6 +1500,13 @@ func (p *Proxy) forwardClaimedCall(
 ) rpcMessage {
 	if refusal := p.dispatchGate(ctx, run); refusal != nil {
 		return p.refuseDispatch(ctx, reqID, run, refusal, fenceTok)
+	}
+	if err := claim.Use(ctx, run); err != nil {
+		if permit.Unsent(err) {
+			return p.refuseDispatch(ctx, reqID, run, &admission.Refusal{Code: feedback.CodeClaimRefused, Detail: err.Error()}, fenceTok)
+		}
+		p.guards.AbortFence(fenceTok)
+		return toolErrorResponse(reqID, map[string]any{"error": feedback.CodeInFlight, "run_id": run.ID})
 	}
 	if _, err := p.store.AppendEvent(ctx, p.identity, proof.Event{
 		RunID:          run.ID,
@@ -1718,7 +1715,7 @@ func (p *Proxy) recoverIfStaleDispatched(ctx context.Context, run *store.RunReco
 	if p.isActive(run.ID) {
 		return nil
 	}
-	if run.DispatchPID > 0 && run.DispatchPID != os.Getpid() && isProcessAlive(run.DispatchPID) {
+	if !engine.Abandoned(p.store, *run, time.Now()) {
 		return nil
 	}
 	reason := fmt.Sprintf("Dispatching proxy process (pid=%d) terminated before recording outcome; external effect is unknown", run.DispatchPID)
@@ -1760,14 +1757,6 @@ const maxServerRequests = 1024
 
 func canonicalID(raw json.RawMessage) string {
 	return string(bytes.TrimSpace(raw))
-}
-
-func isProcessAlive(pid int) bool {
-	if pid <= 0 {
-		return false
-	}
-	err := syscall.Kill(pid, 0)
-	return err == nil || errors.Is(err, syscall.EPERM)
 }
 
 func newRunID() string {

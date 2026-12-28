@@ -37,7 +37,7 @@ import (
 var ErrRewound = errors.New("the database is older than its authority checkpoint")
 
 const (
-	rowName       = "authority" // in leader_leases, or a key of kvNamespace
+	rowName       = store.AuthorityLease // in leader_leases, or a key of kvNamespace
 	kvNamespace   = "authority"
 	markKey       = "mark"
 	fileSchema    = "seigo.authority-checkpoint.v1"
