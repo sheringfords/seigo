@@ -17,6 +17,14 @@
 (*   - dispatch lease: one generation per Run sends (claimable states only *)
 (*     -- the kernel's lease CAS, abstracted to a phase change).           *)
 (*                                                                         *)
+(* A contract here stands for the content of a tool definition, as its      *)
+(* digest does in Seigo (admission.Digest).  Announced says which version  *)
+(* the tool gives itself.  Two contents may carry one version, because a   *)
+(* server can change a tool in place, and the same content can come back   *)
+(* under a later one.  So the gate compares contents (SameContract).  A    *)
+(* gate that compares versions lets a phantom tool pass, which             *)
+(* scripts/check_tlc.sh checks.                                            *)
+(*                                                                         *)
 (* The anomaly names follow arXiv:2606.17182; the definitions are Seigo's  *)
 (* own operationalization (internal/linearize/anomalies.go).  The paper    *)
 (* was not consulted.                                                      *)
@@ -153,8 +161,14 @@ Repolicy ==
     /\ UNCHANGED <<epoch, abandoned, contract, phase, runEpoch, runContract, runPolicy, frontier,
                    fenceHolder, applied, lastEpoch, staleGen, phantom, cascade, reordered>>
 
+\* The version that a tool with this content announces. The contents 1 and 2 are
+\* a tool that was changed in place.
+Announced(c) == IF c = 2 THEN 1 ELSE c
+
+SameContract(a, b) == a = b    \* the digests, never Announced(a) = Announced(b)
+
 GateOK(r) ==
-    /\ r \in ToolRuns => runContract[r] = contract   \* semantic snapshot: tool
+    /\ r \in ToolRuns => SameContract(runContract[r], contract)   \* semantic snapshot: tool
     /\ runPolicy[r] = policy                         \* semantic snapshot: policy
     /\ runEpoch[r] \notin abandoned       \* egress admission
     /\ runEpoch[r] >= frontier            \* resource frontier
@@ -231,6 +245,24 @@ Next ==
     \/ Done
 
 Spec == Init /\ [][Next]_vars
+
+(***************************************************************************)
+(* Liveness (MA-L1).  Whoever may send either does or is told no, and the  *)
+(* resource is free again after each effect.  A run that is refused for    *)
+(* now (RefuseRetain) waits for as long as its epoch stands: it ends when  *)
+(* somebody rolls the epoch back, or approves it in time.                  *)
+(***************************************************************************)
+Fairness ==
+    \A r \in Runs :
+        /\ WF_vars(Apply(r) \/ TargetFail(r))
+        /\ WF_vars(FailCancelled(r))
+
+FairSpec == Spec /\ Fairness
+
+MA_L1 ==
+    \A r \in Runs :
+        /\ (fenceHolder = r) ~> (fenceHolder # r)
+        /\ (phase[r] = "admitted" /\ runEpoch[r] \in abandoned) ~> (phase[r] = "refused")
 
 (* The four anomaly invariants. *)
 NoStaleGeneration == ~staleGen /\ \A r \in Runs : applied[r] <= 1

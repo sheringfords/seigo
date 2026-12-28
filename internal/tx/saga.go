@@ -252,50 +252,77 @@ func NewCoordinator(id *proof.Identity, stateDir string) (*Coordinator, error) {
 	return c, nil
 }
 
+// mutateSagaByRuns is mutateSaga for a change that depends on what became of the
+// runs of the steps. facts are read in the transaction of the change, and until
+// that ends none of these runs can be claimed, whether it exists already or not.
+func (c *Coordinator) mutateSagaByRuns(ctx context.Context, txID string, fn func(s *Saga, facts RunFacts) error) (*Saga, error) {
+	if c.be == nil {
+		return c.mutateSaga(txID, false, func(s *Saga) error { return fn(s, nil) })
+	}
+	return c.mutateStored(txID, false, func(s *Saga, runs store.RunView) error {
+		facts, err := factsOf(ctx, s, runs.RunByID, runs.RunByKey)
+		if err != nil {
+			return err
+		}
+		if err := fn(s, facts); err != nil {
+			return err
+		}
+		return facts.closeKeys(ctx, s, runs)
+	})
+}
+
 func (c *Coordinator) mutateSaga(txID string, createOnly bool, fn func(*Saga) error) (*Saga, error) {
 	if c.be != nil {
-		var out Saga
-		err := c.be.UpdateKV(context.Background(), kvNamespace, txID, func(cur []byte, exists bool) ([]byte, error) {
-			if createOnly {
-				if exists {
-					return nil, fmt.Errorf("%w: %s", ErrTxExists, txID)
-				}
-				s := &Saga{TxID: txID, Steps: make(map[string]*Step)}
-				if err := fn(s); err != nil {
-					return nil, err
-				}
-				if err := validateSagaMutation(nil, s); err != nil {
-					return nil, err
-				}
-				out = *cloneSaga(s)
-				return json.Marshal(s)
+		return c.mutateStored(txID, createOnly, func(s *Saga, _ store.RunView) error { return fn(s) })
+	}
+	return c.mutateLocal(txID, createOnly, fn)
+}
+
+func (c *Coordinator) mutateStored(txID string, createOnly bool, change func(*Saga, store.RunView) error) (*Saga, error) {
+	var out Saga
+	err := c.be.UpdateKVWithRuns(context.Background(), kvNamespace, txID, func(runs store.RunView, cur []byte, exists bool) ([]byte, error) {
+		fn := func(s *Saga) error { return change(s, runs) }
+		if createOnly {
+			if exists {
+				return nil, fmt.Errorf("%w: %s", ErrTxExists, txID)
 			}
-			if !exists {
-				return nil, fmt.Errorf("%w: %s", ErrTxNotFound, txID)
-			}
-			var s Saga
-			if err := json.Unmarshal(cur, &s); err != nil {
+			s := &Saga{TxID: txID, Steps: make(map[string]*Step)}
+			if err := fn(s); err != nil {
 				return nil, err
 			}
-			if s.Steps == nil {
-				s.Steps = make(map[string]*Step)
-			}
-			before := cloneSaga(&s)
-			if err := fn(&s); err != nil {
+			if err := validateSagaMutation(nil, s); err != nil {
 				return nil, err
 			}
-			if err := validateSagaMutation(before, &s); err != nil {
-				return nil, err
-			}
-			out = *cloneSaga(&s)
-			return json.Marshal(&s)
-		})
-		if err != nil {
+			out = *cloneSaga(s)
+			return json.Marshal(s)
+		}
+		if !exists {
+			return nil, fmt.Errorf("%w: %s", ErrTxNotFound, txID)
+		}
+		var s Saga
+		if err := json.Unmarshal(cur, &s); err != nil {
 			return nil, err
 		}
-		return &out, nil
+		if s.Steps == nil {
+			s.Steps = make(map[string]*Step)
+		}
+		before := cloneSaga(&s)
+		if err := fn(&s); err != nil {
+			return nil, err
+		}
+		if err := validateSagaMutation(before, &s); err != nil {
+			return nil, err
+		}
+		out = *cloneSaga(&s)
+		return json.Marshal(&s)
+	})
+	if err != nil {
+		return nil, err
 	}
+	return &out, nil
+}
 
+func (c *Coordinator) mutateLocal(txID string, createOnly bool, fn func(*Saga) error) (*Saga, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if createOnly {
@@ -654,12 +681,8 @@ func (c *Coordinator) FailStepAndCompensate(ctx context.Context, txID, failedSte
 	}
 
 	compOwner := fmt.Sprintf("comp-%d-%d", os.Getpid(), time.Now().UTC().UnixNano())
-	facts, err := c.runFacts(ctx, txID)
-	if err != nil {
-		return nil, err
-	}
 	var order, unlinked []string
-	_, err = c.mutateSaga(txID, false, func(s *Saga) error {
+	_, err := c.mutateSagaByRuns(ctx, txID, func(s *Saga, facts RunFacts) error {
 		switch s.State {
 		case StateOpen, StateCompensationUncertain, StateAborted:
 			// Allowed to start or resume compensation.

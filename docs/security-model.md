@@ -192,8 +192,9 @@ effect passes through Seigo, where the budget is.
   as an incident: [Operations](operations.md#restore) has the steps.
 - That a request "can no longer arrive" is an assumption about the network: the
   timeout of the call plus 5 seconds. A proxy that holds a request for longer breaks it.
-- A run that starts under the key of a saga step after the compensation has begun is
-  not seen by it. Stop the workflow before you compensate its saga.
+- Compensation closes the operation keys of the steps that it gives up, so a run that
+  starts under such a key later is never sent. A call that names neither the key nor the
+  run of its step is unknown to the saga, and only listed as a step without a run.
 - A child scope with its own credential still shares things with its parent: response
   times, limits and the lock that Seigo puts around each `pivot`. These are not
   equalised. It cannot name a resource, session, saga, lease or intent of its own choice.

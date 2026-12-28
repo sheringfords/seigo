@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/policy"
@@ -51,7 +52,7 @@ func BenchmarkDeterministicGate(b *testing.B) {
 		params := map[string]any{"amount": 100.0, "currency": "eur", "account": "known", "country": "DE", "kind": "transfer"}
 		b.ReportAllocs()
 		for b.Loop() {
-			res, err := srv.evaluateTargetPolicy(context.Background(), store.RunRecord{}, "http:bank:*", target, config.EffectClass(""), "POST /pay", params)
+			res, err := policy.EvaluateAt(context.Background(), time.Now(), st, "http:bank:*", target.Policy, params, target.RequireApproval)
 			if err != nil || res.Decision != policy.DecisionAllow {
 				b.Fatal(res, err)
 			}

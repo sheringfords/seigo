@@ -1,9 +1,8 @@
 name: tlc
 
-# TLC model checking of spec/SeigoKernel.tla, spec/SeigoMultiAgent.tla and
-# spec/APPALedger.tla,
-# TLC validation of runtime traces exported from the real kernel's DSTs, and
-# negative controls that must fail. See scripts/check_tlc.sh.
+# TLC model checking of the specs in spec/ (safety, and liveness on smaller bounds),
+# validation of traces that the server and several replicas on PostgreSQL left in
+# their database, and negative controls that must fail. See scripts/check_tlc.sh.
 
 on:
   push:
@@ -17,7 +16,21 @@ permissions:
 jobs:
   tlc:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 120
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: seigo_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -28,4 +41,6 @@ jobs:
           distribution: temurin
           java-version: "17"
       - name: TLC (specs, runtime traces, negative controls)
+        env:
+          SEIGO_TEST_PG_DSN: postgres://postgres:postgres@127.0.0.1:5432/seigo_test?sslmode=disable
         run: ./scripts/check_tlc.sh

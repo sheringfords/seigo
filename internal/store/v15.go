@@ -2,8 +2,13 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/sheringfords/seigo/internal/proof"
 )
 
 // Migration v15: what was spent of a dispatch claim. A claim (owner and
@@ -57,14 +62,25 @@ const (
 
 // useDispatch spends u in one statement. When that changes nothing it reads, in
 // the same transaction, why.
-func useDispatch(ctx context.Context, write shadowRunner, u DispatchUse) error {
+func useDispatch(ctx context.Context, write func(context.Context, func(eventTx) error) error, id *proof.Identity, u DispatchUse, evs []proof.Event) error {
+	if err := checkTransitionEvents(u.RunID, evs); err != nil {
+		return err
+	}
 	if u.RunID == "" || u.Owner == "" || u.Generation <= 0 {
 		return fmt.Errorf("%w: run %q has no dispatch claim", ErrLeaseLost, u.RunID)
 	}
-	return write(ctx, func(tx shadowTx) error {
+	return write(ctx, func(tx eventTx) error {
 		n, err := tx.exec(ctx, spendDispatch, u.RunID, u.Owner, u.Generation, u.Operation, u.Resource, int64(u.Incarnation))
-		if err != nil || n == 1 {
+		if err != nil {
 			return err
+		}
+		if n == 1 {
+			for _, ev := range evs {
+				if err := tx.append(ctx, id, ev); err != nil {
+					return err
+				}
+			}
+			return nil
 		}
 		why := fmt.Errorf("%w: run %s", ErrLeaseLost, u.RunID)
 		err = tx.query(ctx, whyNotSpent, func(scan func(...any) error) error {
@@ -97,8 +113,27 @@ func incarnation(ctx context.Context, read shadowRunner) (uint64, error) {
 }
 
 // UseDispatch implements Backend.
-func (s *Store) UseDispatch(ctx context.Context, u DispatchUse) error {
-	return useDispatch(ctx, s.shadowWrite, u)
+func (s *Store) UseDispatch(ctx context.Context, id *proof.Identity, u DispatchUse, evs ...proof.Event) error {
+	return useDispatch(ctx, func(ctx context.Context, fn func(eventTx) error) error {
+		return s.withImmediateTx(ctx, func(conn *sql.Conn) error { return fn(sqliteEventTx{sqliteShadowTx{conn}, conn}) })
+	}, id, u, evs)
+}
+
+type sqliteEventTx struct {
+	sqliteShadowTx
+	conn *sql.Conn
+}
+
+func (t sqliteEventTx) append(ctx context.Context, id *proof.Identity, ev proof.Event) error {
+	_, err := appendEvent(ctx, t.conn, id, ev)
+	return err
+}
+
+type pgEventTx struct{ pgShadowTx }
+
+func (t pgEventTx) append(ctx context.Context, id *proof.Identity, ev proof.Event) error {
+	_, err := pgAppendEvent(ctx, t.tx, id, ev)
+	return err
 }
 
 // Incarnation implements Backend.
@@ -111,8 +146,10 @@ func (s *Store) Incarnation(ctx context.Context) (n uint64, err error) {
 }
 
 // UseDispatch implements Backend on PostgreSQL.
-func (p *PostgresStore) UseDispatch(ctx context.Context, u DispatchUse) error {
-	return useDispatch(ctx, p.shadowWrite, u)
+func (p *PostgresStore) UseDispatch(ctx context.Context, id *proof.Identity, u DispatchUse, evs ...proof.Event) error {
+	return useDispatch(ctx, func(ctx context.Context, fn func(eventTx) error) error {
+		return pgx.BeginFunc(ctx, p.pool, func(tx pgx.Tx) error { return fn(pgEventTx{pgShadowTx{tx}}) })
+	}, id, u, evs)
 }
 
 // Incarnation implements Backend on PostgreSQL.

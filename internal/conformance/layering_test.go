@@ -29,7 +29,7 @@ var layers = []struct {
 	{"store", "store"},
 	{"state", "airlock authority concurrency epoch gitfence ifc lease memory permit"},
 	{"transport", "alert broker ifc/ifchttp notify protocol reconcile speculate"},
-	{"enforcement", "admission change engine feedback guard shadow tx witness"},
+	{"enforcement", "admission change effectkernel engine feedback guard shadow tx witness"},
 	{"surface", "adapters/codemode adapters/effect adapters/inference adapters/workflow mcp proxy server studio"},
 	{"harness", "adapters/livetest conformance dst sim"},
 }
@@ -157,6 +157,8 @@ func layerErrors(packages map[string]source, legacy map[string]string) []string 
 				breaks = "a decision has no use for it"
 			case at < transportLayer && (path == "net/http" || path == "os/exec"):
 				breaks = "it is below the transport layer"
+			case p == "effectkernel" && (path == "net/http" || path == "os/exec"):
+				breaks = "a surface gives it the Call that sends"
 			default:
 				continue
 			}
@@ -175,7 +177,7 @@ func layerErrors(packages map[string]source, legacy map[string]string) []string 
 		// Only package permit claims a run or uses a claim. The others that name
 		// these methods implement or wrap the store.
 		if !slices.Contains([]string{"permit", "store", "dst", "sim"}, p) {
-			for _, use := range []string{".ClaimDispatchLease", ".ClaimAbsentRetryLease", ".UseDispatch"} {
+			for _, use := range []string{".ClaimDispatchLease", ".ClaimWithEvents", ".ClaimAbsentRetryLease", ".UseDispatch"} {
 				if pos := src.uses[use]; pos != "" {
 					out = append(out, fmt.Sprintf("%s: %s calls %s: claim through package permit", pos, p, use[1:]))
 				}
@@ -215,6 +217,8 @@ func TestPackageLayersFindsViolations(t *testing.T) {
 		"files in a decision":       {"policy", "os", "", "policy imports os"},
 		"clock in a decision":       {"rules", "", "time.Now", "rules calls time.Now"},
 		"network in the store":      {"store", "net/http", "", "store imports net/http"},
+		"network in the kernel":     {"effectkernel", "net/http", "", "effectkernel imports net/http"},
+		"process in the kernel":     {"effectkernel", "os/exec", "", "effectkernel imports os/exec"},
 		"server in the engine":      {"engine", internalPath + "server", "", "the enforcement layer imports the surface layer"},
 		"claim outside permit":      {"server", "", ".ClaimDispatchLease", "server calls ClaimDispatchLease"},
 		"package without a layer":   {"new", "", "", "new has no layer"},
@@ -247,6 +251,31 @@ func TestPackageLayersFindsViolations(t *testing.T) {
 	delete(packages["memory"].imports, "net/http")
 	if errs := layerErrors(packages, legacyImports); len(errs) != 1 || !strings.Contains(errs[0], "memory net/http is gone") {
 		t.Errorf("an entry that is not needed: %q", errs)
+	}
+}
+
+// What the kernel does next is decided in one file that asks nobody: it has no
+// context to wait with and does not look at a clock.
+func TestKernelDecisionsArePure(t *testing.T) {
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, filepath.Join(repoRoot(t), "internal", "effectkernel", "decide.go"), nil, parser.SkipObjectResolution)
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := source{map[string]string{}, map[string]string{}}
+	if err := readSource(fset, file, src); err != nil {
+		t.Fatal(err)
+	}
+	if len(src.imports) == 0 || src.uses["config.AbsentRetryAllowed"]+src.uses[internalPath+"config.AbsentRetryAllowed"] == "" {
+		t.Fatalf("the decisions are not there any more: %v", src.imports)
+	}
+	for _, path := range []string{"context", "database/sql", "net", "net/http", "os", "os/exec"} {
+		if pos := src.imports[path]; pos != "" {
+			t.Errorf("%s: imports %s", pos, path)
+		}
+	}
+	if pos := src.uses["time.Now"]; pos != "" {
+		t.Errorf("%s: looks at the clock", pos)
 	}
 }
 

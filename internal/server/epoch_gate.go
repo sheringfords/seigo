@@ -11,7 +11,6 @@ import (
 	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/epoch"
 	"github.com/sheringfords/seigo/internal/feedback"
-	"github.com/sheringfords/seigo/internal/guard"
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/store"
 )
@@ -45,7 +44,10 @@ type gateError struct {
 func (g *gateError) Error() string { return g.code + ": " + g.detail }
 
 func (g *gateError) write(w http.ResponseWriter, runID string) {
-	extras := map[string]any{"error": g.code, "run_id": runID}
+	extras := map[string]any{"error": g.code}
+	if runID != "" {
+		extras["run_id"] = runID
+	}
 	for k, v := range g.extras {
 		extras[k] = v
 	}
@@ -119,13 +121,9 @@ func (s *Server) epochGate(ctx context.Context, run store.RunRecord) *gateError 
 }
 
 // preDispatchGate is the last check before a claimed run's bytes leave the
-// gateway: quarantine, grants, rules, semantic snapshot, IFC clearance, epoch abandonment,
+// gateway, after the quarantine: grants, rules, semantic snapshot, IFC clearance, epoch abandonment,
 // epoch approval, resource frontier.
 func (s *Server) preDispatchGate(ctx context.Context, run store.RunRecord) *gateError {
-	if err := s.guards.CheckQuarantine(guard.RestoreFromRun(run, run.ActionName, s.ownerID)); err != nil {
-		return &gateError{status: http.StatusForbidden, problemType: problemTypeQuarantined, title: "Quarantined",
-			code: "quarantined", detail: err.Error()}
-	}
 	if g := s.grantGate(run); g != nil {
 		return g
 	}
@@ -244,12 +242,10 @@ func (s *Server) recoverEpochAbandonments(ctx context.Context) error {
 func (s *Server) admitSemantics(w http.ResponseWriter, ctx context.Context, targetName string, target config.TargetConfig, tool string, isMCP bool, gc *guardContext, inputs map[string]string) (string, bool) {
 	snapshot, err := s.admissionSnapshot(ctx, targetName, target, tool, isMCP, gc)
 	if err != nil {
-		_ = s.finalizeFencing(gc, false, true)
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "semantic_snapshot_unavailable"})
 		return "", false
 	}
 	if err := s.bindRunEpoch(ctx, inputs, gc); err != nil {
-		_ = s.finalizeFencing(gc, false, true)
 		if errors.Is(err, epoch.ErrNotCurrentEpoch) {
 			writeJSON(w, http.StatusConflict, map[string]any{"error": "stale_epoch_replay", "detail": err.Error()})
 			return "", false
@@ -261,19 +257,15 @@ func (s *Server) admitSemantics(w http.ResponseWriter, ctx context.Context, targ
 }
 
 // registerAdmittedIntent registers a freshly created run's intent in the
-// abandonment ledger; on failure the run is failed and a 409 is written.
-func (s *Server) registerAdmittedIntent(w http.ResponseWriter, ctx context.Context, run store.RunRecord, gc *guardContext) bool {
+// abandonment ledger.
+func (s *Server) registerAdmittedIntent(ctx context.Context, run store.RunRecord) *gateError {
 	err := s.runEpochs().Register(ctx, run)
-	if err == nil {
-		return true
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, epoch.ErrNotCurrentEpoch), errors.Is(err, epoch.ErrEpochAbandoned):
+		return &gateError{status: http.StatusConflict, problemType: problemTypeEpochAbandoned, title: "Epoch Abandoned",
+			code: admission.CodeEpochAbandoned, detail: "the run's epoch is no longer the session's current epoch"}
 	}
-	_ = s.failPolicyRun(ctx, run, "epoch intent registration failed: "+err.Error())
-	_ = s.finalizeFencing(gc, false, true)
-	if errors.Is(err, epoch.ErrNotCurrentEpoch) || errors.Is(err, epoch.ErrEpochAbandoned) {
-		writeProblem(w, http.StatusConflict, problemTypeEpochAbandoned, "Epoch Abandoned",
-			"the run's epoch is no longer the session's current epoch", map[string]any{"error": "epoch_abandoned", "run_id": run.ID})
-		return false
-	}
-	writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "epoch_ledger_unavailable", "run_id": run.ID})
-	return false
+	return s.gateUnavailable(admission.CodeEpochLedger, "register the intent of the run", err)
 }

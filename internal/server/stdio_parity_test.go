@@ -25,6 +25,7 @@ import (
 	"github.com/sheringfords/seigo/internal/epoch"
 	"github.com/sheringfords/seigo/internal/guard"
 	"github.com/sheringfords/seigo/internal/identity"
+	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/protocol"
 	"github.com/sheringfords/seigo/internal/proxy"
 	"github.com/sheringfords/seigo/internal/store"
@@ -36,8 +37,8 @@ type afterClaim struct {
 	fn func()
 }
 
-func (a *afterClaim) ClaimDispatchLease(ctx context.Context, runID, from, owner, exp, at string, limits ...store.CircuitLimit) (int64, bool, error) {
-	gen, ok, err := a.Backend.ClaimDispatchLease(ctx, runID, from, owner, exp, at, limits...)
+func (a *afterClaim) ClaimWithEvents(ctx context.Context, id *proof.Identity, c store.ClaimRequest) (int64, bool, error) {
+	gen, ok, err := a.Backend.ClaimWithEvents(ctx, id, c)
 	if fn := a.fn; fn != nil {
 		a.fn = nil
 		fn()

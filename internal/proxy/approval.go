@@ -4,19 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
-	"os"
 	"strings"
-	"time"
 
 	"github.com/sheringfords/seigo/internal/admission"
 	"github.com/sheringfords/seigo/internal/config"
-	"github.com/sheringfords/seigo/internal/engine"
 	"github.com/sheringfords/seigo/internal/feedback"
 	"github.com/sheringfords/seigo/internal/guard"
-	"github.com/sheringfords/seigo/internal/permit"
 	"github.com/sheringfords/seigo/internal/policy"
-	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/protocol"
 	"github.com/sheringfords/seigo/internal/store"
 )
@@ -46,95 +40,9 @@ func guardRefusal(reqID json.RawMessage, err error, runID string) rpcMessage {
 	return toolErrorResponse(reqID, map[string]any{"error": code, "detail": err.Error(), "run_id": runID})
 }
 
-// hold parks a run until a person approves it.
-func (p *Proxy) hold(ctx context.Context, reqID json.RawMessage, run store.RunRecord, pol *config.PolicyConfig, res policy.Result) rpcMessage {
-	now := p.nowUTC()
-	ok, err := p.store.TransitionWithEvent(ctx, p.identity, run.ID, run.State, engine.StateAwaitingApproval, "", now, proof.Event{
-		RunID: run.ID, ActionName: run.ActionName, IdempotencyKey: run.IdempotencyKey,
-		EventType: proof.EventApprovalRequested, TimestampUTC: now, Actor: "mcp-proxy",
-		Summary: fmt.Sprintf("Approval required (%s)", res.Reason),
-	})
-	if err == nil && !ok {
-		return toolErrorResponse(reqID, map[string]any{"error": "operation_conflict", "run_id": run.ID})
-	}
-	if err != nil {
-		return toolErrorResponse(reqID, map[string]any{"error": fmt.Sprintf("persist awaiting_approval: %v", err), "run_id": run.ID})
-	}
-	var rules []string
-	if pol != nil {
-		rules = pol.RequireApprovalIf
-	}
-	run.State = engine.StateAwaitingApproval
-	return heldResponse(reqID, run, feedback.Rule(p.disclosure(), p.scope, "approve", res.MatchedRule, rules))
-}
-
 func heldResponse(reqID json.RawMessage, run store.RunRecord, body map[string]any) rpcMessage {
 	body["approval_required"], body["state"], body["run_id"], body["operation_key"] = true, run.State, run.ID, run.IdempotencyKey
 	return toolErrorResponse(reqID, body)
-}
-
-// resumeHeld answers a repeated call whose run waits for approval. If a person
-// has approved it, every check but the one that asked for the approval is made
-// again, and the call is sent.
-func (p *Proxy) resumeHeld(
-	ctx context.Context,
-	reqID json.RawMessage,
-	run store.RunRecord,
-	params toolCallParams,
-	rawLine []byte,
-	roundTrip func(context.Context, json.RawMessage, []byte) ([]byte, error),
-) rpcMessage {
-	approved, err := admission.LocallyApproved(ctx, p.store, p.identity, run)
-	if err != nil {
-		return toolErrorResponse(reqID, map[string]any{"error": err.Error(), "run_id": run.ID, "state": run.State})
-	}
-	if !approved {
-		return heldResponse(reqID, run, map[string]any{})
-	}
-	gp, localPol, requireApproval := p.resolveToolPolicy(run.ActionName, params.Name)
-	req := guard.RestoreFromRun(run, params.Name, p.ownerID)
-	if req.AgentID == "" {
-		req.AgentID = p.baseGuard.AgentID
-	}
-	req.MinLockTTL = p.callTimeout + 30*time.Second
-	if err := p.guards.CheckIdentityAndEpoch(req, gp); err != nil {
-		return guardRefusal(reqID, err, run.ID)
-	}
-	args, err := policy.ParamsFromJSONStrict(params.Arguments)
-	if err != nil {
-		return toolErrorResponse(reqID, map[string]any{"error": feedback.CodeInvalidRequest, "detail": err.Error()})
-	}
-	// An approval satisfies the need for one. It never overrides a refusal that
-	// holds now.
-	if _, err := policy.Decide(localPol, args, requireApproval); err != nil {
-		reason := "policy denied at approval time: " + err.Error()
-		if tErr := p.refuseRun(ctx, run, engine.StateAwaitingApproval, reason); tErr != nil {
-			return toolErrorResponse(reqID, map[string]any{"error": tErr.Error(), "run_id": run.ID})
-		}
-		return p.denied(reqID, run.ID, reason, localPol, args)
-	}
-	fenceTok, refund, err := p.guards.CheckExecutionWithRefund(req, gp, args)
-	if err != nil {
-		return guardRefusal(reqID, err, run.ID)
-	}
-	leaseExp := time.Now().UTC().Add(p.callTimeout + 30*time.Second).Format(time.RFC3339Nano)
-	p.markActive(run.ID)
-	defer p.unmarkActive(run.ID)
-	// No circuit limit: the person decided about this one call.
-	claim, err := permit.Dispatch(ctx, p.store, &run, engine.StateAwaitingApproval, permit.Lease{Owner: p.ownerID, ExpiresAt: leaseExp, Now: p.nowUTC()})
-	if err != nil || claim == nil {
-		p.guards.AbortFence(fenceTok)
-		if rErr := refund(); rErr != nil && err == nil {
-			err = rErr
-		}
-		if err != nil {
-			return toolErrorResponse(reqID, map[string]any{"error": err.Error(), "run_id": run.ID})
-		}
-		return toolErrorResponse(reqID, map[string]any{"error": feedback.CodeInFlight, "run_id": run.ID})
-	}
-	_ = p.guards.RecordProvenance(run.ID, req)
-	run.DispatchPID = os.Getpid()
-	return p.forwardClaimedCall(ctx, reqID, run, claim, params, rawLine, roundTrip, fenceTok)
 }
 
 const jsonRPCErrorReason = "downstream MCP returned JSON-RPC error "
@@ -192,7 +100,7 @@ func (p *Proxy) gateNewCall(ctx context.Context, reqID json.RawMessage, in proto
 		return fail(map[string]any{"error": err.Error()})
 	}
 	if previous != nil {
-		if err := p.recoverIfStaleDispatched(ctx, previous); err != nil {
+		if err := p.kernel().Recover(ctx, previous); err != nil {
 			return fail(map[string]any{"error": err.Error()})
 		}
 	}

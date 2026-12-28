@@ -1,12 +1,17 @@
 package store
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
 )
 
 // errNotATest is what OpenTestCopy returns in a program that is no test.
@@ -57,4 +62,70 @@ func OpenTestCopy(stateDir string) (*Store, error) {
 		return nil, fmt.Errorf("copy the template: %w", err)
 	}
 	return openSQLite(stateDir, "OFF", false)
+}
+
+// TestDSN names the PostgreSQL server for tests (SEIGO_TEST_PG_DSN).
+const TestDSN = "SEIGO_TEST_PG_DSN"
+
+// OnEachTestBackend runs test on a new database of each kind, so that both keep
+// the same promises. open opens the database, again after it was closed: what a
+// process does that is started anew. PostgreSQL is skipped without a TestDSN.
+func OnEachTestBackend(t *testing.T, test func(t *testing.T, open func() Backend)) {
+	t.Run("sqlite", func(t *testing.T) {
+		dir := t.TempDir()
+		test(t, func() Backend {
+			st, err := Open(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = st.Close() })
+			return st
+		})
+	})
+	t.Run("postgres", func(t *testing.T) {
+		scoped := TestPostgres(t)
+		test(t, func() Backend {
+			pg, err := OpenPostgres(context.Background(), scoped)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = pg.Close() })
+			return pg
+		})
+	})
+}
+
+// TestPostgres returns the DSN of a new schema of the test server. Without a TestDSN
+// it skips the test.
+func TestPostgres(t *testing.T) string {
+	dsn := os.Getenv(TestDSN)
+	if dsn == "" {
+		t.Skip(TestDSN + " not set")
+	}
+	return testSchema(t, dsn)
+}
+
+// testSchema creates a schema that lasts as long as the test and returns the DSN
+// of a database in it.
+func testSchema(t *testing.T, dsn string) string {
+	ctx := context.Background()
+	exec := func(sql string) error {
+		conn, err := pgx.Connect(ctx, dsn)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = conn.Close(ctx) }()
+		_, err = conn.Exec(ctx, sql)
+		return err
+	}
+	schema := fmt.Sprintf("seigo_test_%d", time.Now().UnixNano())
+	if err := exec("CREATE SCHEMA " + schema); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = exec("DROP SCHEMA " + schema + " CASCADE") })
+	sep := "?"
+	if strings.Contains(dsn, "?") {
+		sep = "&"
+	}
+	return dsn + sep + "search_path=" + schema
 }

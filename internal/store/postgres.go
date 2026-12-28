@@ -247,40 +247,6 @@ WHERE id = $5 AND state = $6`,
 	return tag.RowsAffected() == 1, nil
 }
 
-func (p *PostgresStore) ClaimDispatchLease(ctx context.Context, runID, fromState, ownerID, leaseExpiresAt, updatedAt string, limits ...CircuitLimit) (int64, bool, error) {
-	if err := ValidateRunTransition(fromState, StateDispatched); err != nil {
-		return 0, false, err
-	}
-	if len(limits) > 0 {
-		return p.claimWithin(ctx, runID, fromState, ownerID, leaseExpiresAt, updatedAt, limits)
-	}
-	return pgClaimDispatch(ctx, p.pool, runID, fromState, ownerID, leaseExpiresAt, updatedAt)
-}
-
-func pgClaimDispatch(ctx context.Context, q interface {
-	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
-}, runID, fromState, ownerID, leaseExpiresAt, updatedAt string) (int64, bool, error) {
-	var gen int64
-	err := q.QueryRow(ctx, `
-UPDATE runs
-SET state = 'DISPATCHED',
-    dispatch_owner = $1,
-    dispatch_generation = dispatch_generation + 1,
-    lease_expires_at = $2,
-    updated_at = $3
-WHERE id = $4 AND state = $5
-RETURNING dispatch_generation`,
-		ownerID, leaseExpiresAt, updatedAt, runID, fromState,
-	).Scan(&gen)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return 0, false, nil
-	}
-	if err != nil {
-		return 0, false, err
-	}
-	return gen, true, nil
-}
-
 func (p *PostgresStore) RenewDispatchLease(ctx context.Context, runID, ownerID string, generation int64, leaseExpiresAt, updatedAt string) (bool, error) {
 	tag, err := p.pool.Exec(ctx, `
 UPDATE runs
@@ -324,7 +290,14 @@ func (p *PostgresStore) ListKV(ctx context.Context, namespace string) (map[strin
 }
 
 func (p *PostgresStore) UpdateKV(ctx context.Context, namespace, key string, fn func(current []byte, exists bool) ([]byte, error)) error {
-	tx, err := p.pool.Begin(ctx)
+	return p.UpdateKVWithRuns(ctx, namespace, key, func(_ RunView, current []byte, exists bool) ([]byte, error) { return fn(current, exists) })
+}
+
+// UpdateKVWithRuns implements Backend on PostgreSQL. READ COMMITTED: a read that
+// follows a lock sees what the last holder committed.
+func (p *PostgresStore) UpdateKVWithRuns(ctx context.Context, namespace, key string, fn func(runs RunView, current []byte, exists bool) ([]byte, error)) error {
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	tx, err := p.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
 		return err
 	}
@@ -346,7 +319,7 @@ func (p *PostgresStore) UpdateKV(ctx context.Context, namespace, key string, fn 
 	if exists {
 		curBytes = []byte(current)
 	}
-	nextBytes, err := fn(curBytes, exists)
+	nextBytes, err := fn(pgRunView{tx, now}, curBytes, exists)
 	if err != nil {
 		return err
 	}
@@ -359,7 +332,7 @@ func (p *PostgresStore) UpdateKV(ctx context.Context, namespace, key string, fn 
 	if _, err := tx.Exec(ctx, `
 INSERT INTO kv_state (namespace, key, value_json, updated_at) VALUES ($1, $2, $3, $4)
 ON CONFLICT (namespace, key) DO UPDATE SET value_json = EXCLUDED.value_json, updated_at = EXCLUDED.updated_at`,
-		namespace, key, string(nextBytes), time.Now().UTC().Format(time.RFC3339Nano),
+		namespace, key, string(nextBytes), now,
 	); err != nil {
 		return err
 	}
@@ -706,7 +679,7 @@ func (p *PostgresStore) ClaimAbsentRetryLease(ctx context.Context, id *proof.Ide
 	if err := ValidateRunTransition(StateUncertain, StateDispatched); err != nil {
 		return 0, false, err
 	}
-	tx, err := p.pool.Begin(ctx)
+	tx, err := p.beginClaim(ctx, runID)
 	if err != nil {
 		return 0, false, err
 	}

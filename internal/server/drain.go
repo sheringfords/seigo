@@ -13,7 +13,7 @@ import (
 // next server finds it by its lease and reports it UNCERTAIN.
 const (
 	// settleTime is for the requests whose calls were cut off. The store gets 5
-	// seconds for the outcome of a call (finCtx in dispatchRESTClaimed).
+	// seconds for the outcome of a call (settleTime of package effectkernel).
 	settleTime = 6 * time.Second
 	// recordTime is for the records that wait in the queues.
 	recordTime = 2 * time.Second

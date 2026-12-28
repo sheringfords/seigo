@@ -89,6 +89,14 @@ type leaseRecord struct {
 type leaseRegistry struct {
 	Records       map[string]*leaseRecord `json:"records"`
 	RevocationSeq uint64                  `json:"revocation_seq,omitempty"`
+	// Holds are the charges that are neither spent nor given back.
+	Holds map[string]*heldCharge `json:"holds,omitempty"`
+}
+
+// heldCharge is one charge and who may still give it back (store.LeaseHold).
+type heldCharge struct {
+	Leases  []string `json:"leases"`
+	Holders []string `json:"holders"`
 }
 
 // Manager issues, attenuates, verifies, consumes, and revokes capability leases.
@@ -514,54 +522,53 @@ func (m *Manager) AuthorizeAndConsume(l *Lease, action, resourceKey string, amou
 // amount, workload binding, and all caveats, then transactionally checks and
 // charges the ENTIRE ancestor chain up to the root lease.
 func (m *Manager) AuthorizeAndConsumeWithContext(l *Lease, actx AuthContext) error {
-	_, err := m.Charge(l, actx)
-	return err
+	return m.Reserve(l, actx, store.LeaseHold{})
 }
 
-// Charge does what AuthorizeAndConsumeWithContext does. refund gives the call
-// back to exactly the leases that were charged; call it at most once, and only
-// when nothing was dispatched for this charge.
-func (m *Manager) Charge(l *Lease, actx AuthContext) (refund func() error, err error) {
+// Reserve does what AuthorizeAndConsumeWithContext does, once for hold.Key: who
+// reserves the same key again is checked, and not charged. End it with Settle. A
+// hold without a key cannot be given back.
+func (m *Manager) Reserve(l *Lease, actx AuthContext, hold store.LeaseHold) error {
 	if l == nil {
-		return nil, ErrLeaseInvalid
+		return ErrLeaseInvalid
 	}
 	if err := m.VerifySignature(*l); err != nil {
-		return nil, err
+		return err
 	}
 	if err := m.checkIncarnation(*l); err != nil {
-		return nil, err
+		return err
 	}
 	if actx.Now.IsZero() {
 		actx.Now = m.now()
 	}
 	if err := checkLeaseClaims(*l, actx); err != nil {
-		return nil, err
+		return err
 	}
 	now := actx.Now
 
 	if m.rel != nil {
 		ctx := context.Background()
 		if err := m.ensureLegacyMigrated(ctx); err != nil {
-			return nil, err
+			return err
 		}
 		nowUTC := now.UTC().Format(time.RFC3339Nano)
 		// Every ancestor must be there, or its budget and revocation would
 		// silently not count.
 		chain, err := m.storedChain(ctx, l.ParentLeaseID, maxDelegationDepth-1)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		if err := checkSignedAncestors(l.Ancestors, chain); err != nil {
-			return nil, err
+			return err
 		}
 		// An externally signed lease gets its row here, once its ancestors are
 		// known to be there.
 		if _, exists, err := m.rel.GetLease(ctx, l.ID); err != nil {
-			return nil, err
+			return err
 		} else if !exists {
 			raw, err := json.Marshal(*l)
 			if err != nil {
-				return nil, err
+				return err
 			}
 			if err := m.rel.InsertLease(ctx, store.LeaseRow{
 				LeaseID:   l.ID,
@@ -571,35 +578,32 @@ func (m *Manager) Charge(l *Lease, actx AuthContext) (refund func() error, err e
 				ExpiresAt: l.ExpiresAt,
 				UpdatedAt: nowUTC,
 			}); err != nil && !errors.Is(err, store.ErrLeaseDuplicate) { // another call was first
-				return nil, err
+				return err
 			}
 		}
 		persistedAncestors := make([]string, 0, len(chain)+1)
 		for _, row := range chain {
 			persistedAncestors = append(persistedAncestors, row.LeaseID)
 		}
-		err = m.rel.ConsumeLeaseCall(ctx, l.ID, persistedAncestors, nowUTC)
+		if hold.Key == "" {
+			err = m.rel.ConsumeLeaseCall(ctx, l.ID, persistedAncestors, nowUTC)
+		} else {
+			err = m.rel.ReserveLeaseCall(ctx, hold, l.ID, persistedAncestors, nowUTC)
+		}
 		switch {
 		case errors.Is(err, store.ErrLeaseRevoked):
-			return nil, ErrLeaseRevoked
+			return ErrLeaseRevoked
 		case errors.Is(err, store.ErrLeaseExpired):
-			return nil, ErrLeaseExpired
+			return ErrLeaseExpired
 		case errors.Is(err, store.ErrLeaseExhausted):
-			return nil, fmt.Errorf("%w: lease %s exhausted", ErrLeaseConsumed, l.ID)
+			return fmt.Errorf("%w: lease %s exhausted", ErrLeaseConsumed, l.ID)
 		case errors.Is(err, store.ErrLeaseNotFound):
-			return nil, ErrLeaseInvalid
-		case err != nil:
-			return nil, err
+			return ErrLeaseInvalid
 		}
-		charged := append(persistedAncestors, l.ID)
-		return func() error {
-			return m.rel.RefundLeaseCall(ctx, charged, m.now().UTC().Format(time.RFC3339Nano))
-		}, nil
+		return err
 	}
 
-	var charged []string
-	err = m.withRegistry(func(reg *leaseRegistry) (err error) {
-		charged = nil // this function can run again
+	return m.withRegistry(func(reg *leaseRegistry) (err error) {
 		if _, ok := reg.Records[l.ID]; !ok {
 			reg.Records[l.ID] = &leaseRecord{Lease: *l}
 			defer func() {
@@ -612,6 +616,8 @@ func (m *Manager) Charge(l *Lease, actx AuthContext) (refund func() error, err e
 		if err != nil {
 			return err
 		}
+		held := reg.Holds[hold.Key]
+		charged := held != nil
 		// Validate EVERY lease in the ancestor chain before charging any of them.
 		for _, rec := range chain {
 			if rec.Revoked {
@@ -621,33 +627,58 @@ func (m *Manager) Charge(l *Lease, actx AuthContext) (refund func() error, err e
 			if pErr != nil || now.After(aExp) {
 				return ErrLeaseExpired
 			}
-			if rec.Used >= rec.Lease.MaxCalls {
+			if !charged && rec.Used >= rec.Lease.MaxCalls {
 				return fmt.Errorf("%w: lease %s exhausted (%d/%d)", ErrLeaseConsumed, rec.Lease.ID, rec.Used, rec.Lease.MaxCalls)
 			}
 		}
 		if err := checkSignedAncestors(l.Ancestors, recordRows(chain)); err != nil {
 			return err
 		}
-		// Atomically charge every lease in the ancestor chain up to the root!
-		for _, rec := range chain {
-			rec.Used++
-			charged = append(charged, rec.Lease.ID)
+		if !charged {
+			// Atomically charge every lease in the ancestor chain up to the root!
+			held = &heldCharge{}
+			for _, rec := range chain {
+				rec.Used++
+				held.Leases = append(held.Leases, rec.Lease.ID)
+			}
+		}
+		if hold.Key != "" && !slices.Contains(held.Holders, hold.Holder) {
+			held.Holders = append(held.Holders, hold.Holder)
+			if reg.Holds == nil {
+				reg.Holds = map[string]*heldCharge{}
+			}
+			reg.Holds[hold.Key] = held
 		}
 		return nil
 	})
-	if err != nil {
-		return nil, err
+}
+
+// Settle ends the part of hold.Holder in a reserved charge. A spent call is gone.
+// Otherwise the leases get it back once the last holder has settled. Settling
+// again changes nothing.
+func (m *Manager) Settle(hold store.LeaseHold, spent bool) error {
+	if m.rel != nil {
+		return m.rel.SettleLeaseCall(context.Background(), hold, spent, m.now().UTC().Format(time.RFC3339Nano))
 	}
-	return func() error {
-		return m.withRegistry(func(reg *leaseRegistry) error {
-			for _, id := range charged {
+	return m.withRegistry(func(reg *leaseRegistry) error {
+		held := reg.Holds[hold.Key]
+		if held == nil || !slices.Contains(held.Holders, hold.Holder) {
+			return nil
+		}
+		held.Holders = slices.DeleteFunc(held.Holders, func(h string) bool { return h == hold.Holder })
+		if !spent && len(held.Holders) > 0 {
+			return nil
+		}
+		delete(reg.Holds, hold.Key)
+		if !spent {
+			for _, id := range held.Leases {
 				if rec := reg.Records[id]; rec != nil && rec.Used > 0 {
 					rec.Used--
 				}
 			}
-			return nil
-		})
-	}, nil
+		}
+		return nil
+	})
 }
 
 // Revoke durably revokes leaseID (and transitively invalidates all descendants),

@@ -12,8 +12,25 @@
 3. **A server that is told to stop takes up to 30 seconds**, where it took 3. Calls in flight have `--drain-timeout`
    (15 seconds by default), and the records have at most 15 more. Give the supervisor 35 seconds before it kills the process. See [operations](docs/operations.md#stop-the-server).
 
+4. **All ways to send a call share one implementation now, and answer alike.** What changes for a client:
+   - HTTP: a call whose server crashed is UNCERTAIN as soon as its key is sent again after the lease ended, and no longer only
+     after the next sweep.
+   - HTTP: the refusal of a run by a rule is `application/problem+json`.
+   - MCP over HTTP: a call with arguments that are not valid gets its 400 without leaving a failed run.
+   - `seigo run`: while the circuit breaker is open, the call leaves a run that may try again. A policy that refuses an action
+     at its approval ends the run as FAILED, as it did for the proxies. It kept waiting before.
+   - A retry of an UNCERTAIN run that is refused right before it is sent keeps the lock, because the first call may still arrive.
+
 ### Fixed
 
+- A call of a saga step could be sent while the saga was being undone: the check of the open runs and the change of the saga
+  were two transactions. A claim refuses such a call now (`saga_undone`).
+- A crash between the reservation of a lease and the claim cost the lease a call. A retry of the same dispatch pays once.
+- `seigo proxy` did not renew the lock of a call that took long. It does now, and is cut off when it loses the lock.
+- `seigo proxy` and `seigo run` reported a call that succeeded as an error when its lock could not be committed. The success
+  is reported now, and the run gets the event `fencing_warning`. `seigo run` prints a warning.
+- The error for a key that belongs to somebody else named that run. Keys name their principal, so only a run from an old version
+  could be named.
 - A second `seigo proxy` on the same store took a call that the first had in flight for crashed, and marked it UNCERTAIN. It
   waits for the end of the lease now, unless the owner's process is dead on the same machine.
 - A server that stopped closed its store after 3 seconds, although calls were in flight. Their outcomes were lost,
@@ -30,7 +47,12 @@
   An approval is such a permit as well.
 - `seigo serve --drain-timeout`. While a server stops, new requests get a 503 with `Retry-After`. A second signal ends it at once.
 - A test holds the layers of the packages. `policy` and `rules` link no network, processes, store or configuration.
-- 28 more mutants (739 in total). See evidence §2.26 for tests and gaps.
+- `internal/effectkernel`, the one way from a request to its effect. Each state of a run commits together with its signed event.
+- `spec/SeigoSaga.tla`, and liveness: every run ends if somebody looks at the ones that no probe can settle. `SeigoKernel.tla` has
+  late compensation, probes that see an effect too late or say nothing, and targets that forget a key.
+- Tests compare every change of a run in the database with a step of the TLA+ model, also for several servers on PostgreSQL and for a
+  connection that ends right after a commit. See evidence §2.27.
+- 745 mutants in total. See evidence §2.26 and §2.27 for tests and gaps.
 
 ## 1.5.1
 

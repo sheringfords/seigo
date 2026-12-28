@@ -23,6 +23,7 @@ import (
 	"github.com/sheringfords/seigo/internal/lease"
 	"github.com/sheringfords/seigo/internal/memory"
 	"github.com/sheringfords/seigo/internal/notify"
+	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/protocol"
 	"github.com/sheringfords/seigo/internal/shadow"
 	"github.com/sheringfords/seigo/internal/speculate"
@@ -549,7 +550,8 @@ func (s *Server) applyWebhookCallback(w http.ResponseWriter, r *http.Request, ca
 
 // denyRun refuses a run that waits for approval.
 func (s *Server) denyRun(ctx context.Context, run *store.RunRecord, actor, summary string) (bool, error) {
-	return s.store.TransitionWithEvent(ctx, s.identity, run.ID, store.StateAwaitingApproval, store.StateFailed, "approval denied", s.nowUTC(), s.failedEvent(*run, actor, summary))
+	return s.store.TransitionWithEvent(ctx, s.identity, run.ID, store.StateAwaitingApproval, store.StateFailed, "approval denied", s.nowUTC(), proof.Event{
+		RunID: run.ID, ActionName: run.ActionName, IdempotencyKey: run.IdempotencyKey, EventType: proof.EventFailed, TimestampUTC: s.nowUTC(), Actor: actor, Summary: summary})
 }
 
 type gitFenceRequest struct {

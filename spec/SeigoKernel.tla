@@ -25,9 +25,17 @@
 (* Delivery is DELAYED, not instantly lost (Round 5): when the gateway     *)
 (* gives up on a request (timeout, transport error), the bytes may still   *)
 (* be in the network or a target-side queue (`late[r]`) and may be         *)
-(* applied later (LateDeliver).  A CONFIRMED_ABSENT probe is therefore     *)
-(* only authoritative once delivery is quiescent, or when the target       *)
-(* dedupes on the Idempotency-Key (DedupeRuns).                            *)
+(* applied later (LateDeliver).  The same holds for the request of a       *)
+(* compensation (`compLate[s]`): an undo that seemed lost can still land.  *)
+(*                                                                         *)
+(* Probes are not perfect.  A probe can say nothing (ProbeInconclusive),   *)
+(* and it can read a target that does not show an effect yet (`lag[r]`),   *)
+(* and then says "absent" about an effect that happened.  So an absent     *)
+(* verdict counts only when nothing can still land or appear (Quiet).      *)
+(*                                                                         *)
+(* A target that dedupes (DedupeRuns) forgets a key after a time           *)
+(* (KeyExpires).  A run is sent again without that a probe is trusted      *)
+(* only while the target remembers the key (`keyLive[r]`).                 *)
 (*                                                                         *)
 (* Assumption A1 (bounded delay): a dispatch lease never expires while a   *)
 (* request it authorised is still in flight.  Seigo realises A1 by         *)
@@ -36,10 +44,19 @@
 (* for the targets where A1 cannot be guaranteed and where the target      *)
 (* itself must check the fencing token or Idempotency-Key.                 *)
 (*                                                                         *)
+(* Assumption A2 (bounded lag): the time that Seigo waits before it trusts *)
+(* an absent verdict (config.AbsentRetryQuiescenceCheck: dispatch timeout  *)
+(* plus grace) is longer than a late request and the lag of the target's   *)
+(* reads together.                                                         *)
+(*                                                                         *)
+(* Assumption A3 (retention): a target remembers a key longer than a retry *)
+(* needs from its claim to its landing.  Seigo retries only within half of *)
+(* the declared retention (config.IdempotentRetryWindow).                  *)
+(*                                                                         *)
 (* VERIFIED is the "CONFIRMED" state: the target reported success and an   *)
 (* independent check confirmed it.                                         *)
 (***************************************************************************)
-EXTENDS Naturals, FiniteSets
+EXTENDS Naturals, FiniteSets, TLC
 
 CONSTANTS
     Runs,        \* set of run identifiers (one idempotency key each)
@@ -113,7 +130,9 @@ VARIABLES
     late,           \* late[r]: generation of a request the gateway gave up on that may still land (0 = none)
     applied,        \* applied[r]: times the external target applied r's effect
     disposition,    \* disposition[r] \in Dispositions (set by reconciliation)
-    retries,        \* retries[r]: controlled retries after a CONFIRMED_ABSENT probe
+    retries,        \* retries[r]: controlled retries of an UNCERTAIN run
+    lag,            \* lag[r]: the effect happened, but a probe does not see it yet
+    keyLive,        \* keyLive[r]: a deduping target still remembers r's key
     policyOK,       \* policyOK[r]: static policy decision (deny_if etc.)
     needsApproval,  \* needsApproval[r]: static approval requirement
     approved,       \* approved[r]: an operator approved r
@@ -126,12 +145,13 @@ VARIABLES
     comp,           \* comp[s] \in CompStates
     compSent,       \* the current compensation attempt has been sent
     compInflight,   \* a compensation request is in flight
+    compLate,       \* the gateway gave up on a compensation request that may still land
     compApplied     \* times the target applied s's compensating effect
 
-runVars  == <<state, gen, owner, held, sent, inflight, outcome, late, applied, disposition, retries>>
+runVars  == <<state, gen, owner, held, sent, inflight, outcome, late, applied, disposition, retries, lag, keyLive>>
 gateVars == <<policyOK, needsApproval, approved, admitted, fence>>
 histVars == <<everDispatched, gatedGen, firstTerminal>>
-compVars == <<stepRun, comp, compSent, compInflight, compApplied>>
+compVars == <<stepRun, comp, compSent, compInflight, compLate, compApplied>>
 vars     == <<runVars, gateVars, histVars, compVars>>
 
 -----------------------------------------------------------------------------
@@ -162,8 +182,19 @@ Succeeded(r) ==
 \* No request of r can still land: nothing in flight, nothing late.
 Quiescent(r) == inflight[r] = 0 /\ late[r] = 0
 
-\* Applying an effect at the target. A deduping target applies a key at most once.
-Apply(r) == IF r \in DedupeRuns /\ applied[r] > 0 THEN applied[r] ELSE applied[r] + 1
+\* What a probe that answers sees.
+Shown(r) == applied[r] > 0 /\ ~lag[r]
+
+\* Nothing of r can still land, or appear after it landed (A2).
+Quiet(r) == Quiescent(r) /\ ~lag[r]
+
+\* Applying an effect at the target.  A deduping target applies a key at most
+\* once, for as long as it remembers the key.
+Duplicate(r) == r \in DedupeRuns /\ keyLive[r] /\ applied[r] > 0
+Apply(r) == IF Duplicate(r) THEN applied[r] ELSE applied[r] + 1
+Land(r) ==
+    /\ applied' = [applied EXCEPT ![r] = Apply(r)]
+    /\ lag' = [lag EXCEPT ![r] = @ \/ ~Duplicate(r)]
 
 -----------------------------------------------------------------------------
 TypeOK ==
@@ -178,6 +209,8 @@ TypeOK ==
     /\ applied \in [Runs -> Nat]
     /\ disposition \in [Runs -> Dispositions]
     /\ retries \in [Runs -> 0..MaxRetries]
+    /\ lag \in [Runs -> BOOLEAN]
+    /\ keyLive \in [Runs -> BOOLEAN]
     /\ policyOK \in [Runs -> BOOLEAN]
     /\ needsApproval \in [Runs -> BOOLEAN]
     /\ approved \in [Runs -> BOOLEAN]
@@ -190,6 +223,7 @@ TypeOK ==
     /\ comp \in [Steps -> CompStates]
     /\ compSent \in [Steps -> BOOLEAN]
     /\ compInflight \in [Steps -> BOOLEAN]
+    /\ compLate \in [Steps -> BOOLEAN]
     /\ compApplied \in [Steps -> Nat]
 
 Init ==
@@ -204,6 +238,8 @@ Init ==
     /\ applied = [r \in Runs |-> 0]
     /\ disposition = [r \in Runs |-> "NONE"]
     /\ retries = [r \in Runs |-> 0]
+    /\ lag = [r \in Runs |-> FALSE]
+    /\ keyLive = [r \in Runs |-> TRUE]
     /\ policyOK \in [Runs -> BOOLEAN]
     /\ needsApproval \in [Runs -> BOOLEAN]
     /\ approved = [r \in Runs |-> FALSE]
@@ -216,6 +252,7 @@ Init ==
     /\ comp = [s \in Steps |-> "NONE"]
     /\ compSent = [s \in Steps |-> FALSE]
     /\ compInflight = [s \in Steps |-> FALSE]
+    /\ compLate = [s \in Steps |-> FALSE]
     /\ compApplied = [s \in Steps |-> 0]
 
 -----------------------------------------------------------------------------
@@ -224,7 +261,7 @@ Init ==
 PolicyDeny(r) ==
     /\ ~policyOK[r]
     /\ CAS(r, "PENDING", "FAILED")
-    /\ UNCHANGED <<gen, owner, held, sent, inflight, outcome, late, applied, disposition, retries,
+    /\ UNCHANGED <<gen, owner, held, sent, inflight, outcome, late, applied, disposition, retries, lag, keyLive,
                    gateVars, everDispatched, gatedGen, compVars>>
 
 Admit(r) ==
@@ -240,7 +277,7 @@ RateLimited(r) ==
     /\ r \notin admitted
     /\ Cardinality(admitted) >= RateLimit
     /\ CAS(r, "PENDING", "FAILED")
-    /\ UNCHANGED <<gen, owner, held, sent, inflight, outcome, late, applied, disposition, retries,
+    /\ UNCHANGED <<gen, owner, held, sent, inflight, outcome, late, applied, disposition, retries, lag, keyLive,
                    gateVars, everDispatched, gatedGen, compVars>>
 
 RequestApproval(r) ==
@@ -249,7 +286,7 @@ RequestApproval(r) ==
     /\ ~approved[r]
     /\ \/ CAS(r, "PENDING", "AWAITING_APPROVAL")
        \/ CAS(r, "RETRYABLE_CONFLICT", "AWAITING_APPROVAL")
-    /\ UNCHANGED <<gen, owner, held, sent, inflight, outcome, late, applied, disposition, retries,
+    /\ UNCHANGED <<gen, owner, held, sent, inflight, outcome, late, applied, disposition, retries, lag, keyLive,
                    gateVars, everDispatched, gatedGen, compVars>>
 
 \* Policy is re-evaluated at every dispatch, and it may change between
@@ -257,6 +294,7 @@ RequestApproval(r) ==
 \* trips).  PolicyRevoke models that change (Round 5 B1-H3).
 PolicyRevoke(r) ==
     /\ policyOK[r]
+    /\ state[r] \notin TerminalStates  \* nobody reads it afterwards
     /\ policyOK' = [policyOK EXCEPT ![r] = FALSE]
     /\ UNCHANGED <<runVars, needsApproval, approved, admitted, fence, histVars, compVars>>
 
@@ -266,7 +304,7 @@ ApprovalDispatchDenied(r) ==
     /\ approved[r]
     /\ ~policyOK[r]
     /\ CAS(r, "AWAITING_APPROVAL", "FAILED")
-    /\ UNCHANGED <<gen, owner, held, sent, inflight, outcome, late, applied, disposition, retries,
+    /\ UNCHANGED <<gen, owner, held, sent, inflight, outcome, late, applied, disposition, retries, lag, keyLive,
                    gateVars, everDispatched, gatedGen, compVars>>
 
 Approve(r) ==
@@ -278,19 +316,19 @@ Approve(r) ==
 RejectApproval(r) ==
     /\ ~approved[r]
     /\ CAS(r, "AWAITING_APPROVAL", "FAILED")
-    /\ UNCHANGED <<gen, owner, held, sent, inflight, outcome, late, applied, disposition, retries,
+    /\ UNCHANGED <<gen, owner, held, sent, inflight, outcome, late, applied, disposition, retries, lag, keyLive,
                    gateVars, everDispatched, gatedGen, compVars>>
 
 FenceConflict(r) ==
     /\ r \in admitted
     /\ fence \notin {None, r}
     /\ CAS(r, "PENDING", "RETRYABLE_CONFLICT")
-    /\ UNCHANGED <<gen, owner, held, sent, inflight, outcome, late, applied, disposition, retries,
+    /\ UNCHANGED <<gen, owner, held, sent, inflight, outcome, late, applied, disposition, retries, lag, keyLive,
                    gateVars, everDispatched, gatedGen, compVars>>
 
 ConflictAbandon(r) ==
     /\ CAS(r, "RETRYABLE_CONFLICT", "FAILED")
-    /\ UNCHANGED <<gen, owner, held, sent, inflight, outcome, late, applied, disposition, retries,
+    /\ UNCHANGED <<gen, owner, held, sent, inflight, outcome, late, applied, disposition, retries, lag, keyLive,
                    gateVars, everDispatched, gatedGen, compVars>>
 
 -----------------------------------------------------------------------------
@@ -309,7 +347,7 @@ Claim(w, r) ==
     /\ fence' = r
     /\ everDispatched' = [everDispatched EXCEPT ![r] = TRUE]
     /\ gatedGen' = [gatedGen EXCEPT ![r] = gen[r] + 1]
-    /\ UNCHANGED <<sent, inflight, late, applied, disposition, retries, policyOK, needsApproval,
+    /\ UNCHANGED <<sent, inflight, late, applied, disposition, retries, lag, keyLive, policyOK, needsApproval,
                    approved, admitted, compVars>>
 
 \* The gateway sends the effect only while holding the CURRENT generation.
@@ -321,21 +359,21 @@ Send(w, r) ==
     /\ inflight[r] = 0
     /\ sent' = [sent EXCEPT ![r] = gen[r]]
     /\ inflight' = [inflight EXCEPT ![r] = gen[r]]
-    /\ UNCHANGED <<state, gen, owner, held, outcome, late, applied, disposition, retries,
+    /\ UNCHANGED <<state, gen, owner, held, outcome, late, applied, disposition, retries, lag, keyLive,
                    gateVars, histVars, compVars>>
 
 Deliver(r) ==
     /\ inflight[r] > 0
-    /\ applied' = [applied EXCEPT ![r] = Apply(r)]
+    /\ Land(r)
     /\ inflight' = [inflight EXCEPT ![r] = 0]
     /\ outcome' = [outcome EXCEPT ![r] = "applied"]
-    /\ UNCHANGED <<state, gen, owner, held, sent, late, disposition, retries, gateVars, histVars, compVars>>
+    /\ UNCHANGED <<state, gen, owner, held, sent, late, disposition, retries, keyLive, gateVars, histVars, compVars>>
 
 Reject(r) ==
     /\ inflight[r] > 0
     /\ inflight' = [inflight EXCEPT ![r] = 0]
     /\ outcome' = [outcome EXCEPT ![r] = "rejected"]
-    /\ UNCHANGED <<state, gen, owner, held, sent, late, applied, disposition, retries, gateVars, histVars, compVars>>
+    /\ UNCHANGED <<state, gen, owner, held, sent, late, applied, disposition, retries, lag, keyLive, gateVars, histVars, compVars>>
 
 \* The gateway stops waiting (timeout / transport error / lost response), but
 \* the request is NOT gone: it becomes `late` and may still be applied.
@@ -344,20 +382,39 @@ Timeout(r) ==
     /\ late' = [late EXCEPT ![r] = inflight[r]]
     /\ inflight' = [inflight EXCEPT ![r] = 0]
     /\ outcome' = [outcome EXCEPT ![r] = "lost"]
-    /\ UNCHANGED <<state, gen, owner, held, sent, applied, disposition, retries, gateVars, histVars, compVars>>
+    /\ UNCHANGED <<state, gen, owner, held, sent, applied, disposition, retries, lag, keyLive, gateVars, histVars, compVars>>
 
 \* A late request lands at the target, whatever Seigo has concluded meanwhile.
 LateDeliver(r) ==
     /\ late[r] > 0
-    /\ applied' = [applied EXCEPT ![r] = Apply(r)]
+    /\ Land(r)
     /\ late' = [late EXCEPT ![r] = 0]
-    /\ UNCHANGED <<state, gen, owner, held, sent, inflight, outcome, disposition, retries, gateVars, histVars, compVars>>
+    /\ UNCHANGED <<state, gen, owner, held, sent, inflight, outcome, disposition, retries, keyLive, gateVars, histVars, compVars>>
 
 \* The delivery bound elapses: the late request was really lost.
 LateDrop(r) ==
     /\ late[r] > 0
     /\ late' = [late EXCEPT ![r] = 0]
-    /\ UNCHANGED <<state, gen, owner, held, sent, inflight, outcome, applied, disposition, retries, gateVars, histVars, compVars>>
+    /\ UNCHANGED <<state, gen, owner, held, sent, inflight, outcome, applied, disposition, retries, lag, keyLive, gateVars, histVars, compVars>>
+
+\* The target shows the effect to whoever asks.
+ShowEffect(r) ==
+    /\ lag[r]
+    /\ lag' = [lag EXCEPT ![r] = FALSE]
+    /\ UNCHANGED <<state, gen, owner, held, sent, inflight, outcome, late, applied, disposition, retries, keyLive,
+                   gateVars, histVars, compVars>>
+
+\* A deduping target forgets the key.  By A3 no request that was sent while it
+\* knew the key is still on its way.  It matters only for a run that may be
+\* sent again.
+KeyExpires(r) ==
+    /\ r \in DedupeRuns
+    /\ keyLive[r]
+    /\ state[r] = "UNCERTAIN"
+    /\ Quiescent(r)
+    /\ keyLive' = [keyLive EXCEPT ![r] = FALSE]
+    /\ UNCHANGED <<state, gen, owner, held, sent, inflight, outcome, late, applied, disposition, retries, lag,
+                   gateVars, histVars, compVars>>
 
 \* Outcome recording is fenced on (owner, generation): CompleteDispatchedRun.
 Fenced(w, r) ==
@@ -374,7 +431,7 @@ ReportSuccess(w, r) ==
        \/ CAS(r, "DISPATCHED", "VERIFIED")
     /\ owner' = [owner EXCEPT ![r] = None]
     /\ fence' = IF fence = r THEN None ELSE fence
-    /\ UNCHANGED <<gen, held, sent, inflight, outcome, late, applied, disposition, retries,
+    /\ UNCHANGED <<gen, held, sent, inflight, outcome, late, applied, disposition, retries, lag, keyLive,
                    policyOK, needsApproval, approved, admitted, everDispatched, gatedGen, compVars>>
 
 ReportFailure(w, r) ==
@@ -383,7 +440,7 @@ ReportFailure(w, r) ==
     /\ CAS(r, "DISPATCHED", "FAILED")
     /\ owner' = [owner EXCEPT ![r] = None]
     /\ fence' = IF fence = r THEN None ELSE fence
-    /\ UNCHANGED <<gen, held, sent, inflight, outcome, late, applied, disposition, retries,
+    /\ UNCHANGED <<gen, held, sent, inflight, outcome, late, applied, disposition, retries, lag, keyLive,
                    policyOK, needsApproval, approved, admitted, everDispatched, gatedGen, compVars>>
 
 \* Timeout, transport error, 5xx, unparsable reply: any outcome may be UNCERTAIN.
@@ -392,7 +449,7 @@ ReportUncertain(w, r) ==
     /\ Fenced(w, r)
     /\ CAS(r, "DISPATCHED", "UNCERTAIN")
     /\ owner' = [owner EXCEPT ![r] = None]
-    /\ UNCHANGED <<gen, held, sent, inflight, outcome, late, applied, disposition, retries,
+    /\ UNCHANGED <<gen, held, sent, inflight, outcome, late, applied, disposition, retries, lag, keyLive,
                    gateVars, everDispatched, gatedGen, compVars>>
 
 \* Crash recovery: an expired lease moves DISPATCHED -> UNCERTAIN (A1: nothing in flight).
@@ -402,29 +459,36 @@ LeaseExpire(r) ==
     /\ inflight[r] = 0
     /\ CAS(r, "DISPATCHED", "UNCERTAIN")
     /\ owner' = [owner EXCEPT ![r] = None]
-    /\ UNCHANGED <<gen, held, sent, inflight, outcome, late, applied, disposition, retries,
+    /\ UNCHANGED <<gen, held, sent, inflight, outcome, late, applied, disposition, retries, lag, keyLive,
                    gateVars, everDispatched, gatedGen, compVars>>
 
 -----------------------------------------------------------------------------
-(* Reconciliation: authoritative probe or human disposition *)
+(* Reconciliation: probe or human disposition *)
+
+\* The target did not answer, or its answer says nothing: the run stays as it is.
+ProbeInconclusive(r) ==
+    /\ state[r] = "UNCERTAIN"
+    /\ UNCHANGED vars
 
 ProbeCommitted(r) ==
-    /\ applied[r] > 0
+    /\ Shown(r)
     /\ CAS(r, "UNCERTAIN", "RECONCILED")
     /\ disposition' = [disposition EXCEPT ![r] = "CONFIRMED_PRESENT"]
     /\ fence' = IF fence = r THEN None ELSE fence
-    /\ UNCHANGED <<gen, owner, held, sent, inflight, outcome, late, applied, retries,
+    /\ UNCHANGED <<gen, owner, held, sent, inflight, outcome, late, applied, retries, lag, keyLive,
                    policyOK, needsApproval, approved, admitted, everDispatched, gatedGen, compVars>>
 
-\* CONFIRMED_ABSENT permits at most MaxRetries controlled retries, each with a
-\* fresh generation, after re-checking every admission gate (policy is
-\* re-evaluated now, B1-H3).  The absent verdict is only trusted once delivery
-\* is quiescent, unless the target dedupes on the Idempotency-Key, in which
-\* case a late duplicate of the original request is harmless (B1-H2).
-ProbeAbsentRetry(w, r) ==
-    /\ applied[r] = 0
+\* An UNCERTAIN run may be sent again at most MaxRetries times, each with a fresh
+\* generation, after re-checking every admission gate (policy is re-evaluated
+\* now, B1-H3).  Either the target dedupes and still knows the key, and then
+\* nobody has to ask it (config.ProbeFreeRetryAllowed).  Or a probe said that
+\* the effect is absent, once nothing could still land or appear (B1-H2).
+MayRepeat(r) ==
+    IF r \in DedupeRuns THEN keyLive[r] ELSE ~Shown(r) /\ Quiet(r)
+
+RetryUncertain(w, r) ==
+    /\ MayRepeat(r)
     /\ inflight[r] = 0
-    /\ late[r] = 0 \/ r \in DedupeRuns
     /\ retries[r] < MaxRetries
     /\ PassedGates(r)
     /\ fence \in {None, r}
@@ -438,26 +502,26 @@ ProbeAbsentRetry(w, r) ==
     /\ fence' = r
     /\ everDispatched' = [everDispatched EXCEPT ![r] = TRUE]
     /\ gatedGen' = [gatedGen EXCEPT ![r] = gen[r] + 1]
-    /\ UNCHANGED <<sent, inflight, late, applied, disposition, policyOK, needsApproval, approved,
+    /\ UNCHANGED <<sent, inflight, late, applied, disposition, lag, keyLive, policyOK, needsApproval, approved,
                    admitted, compVars>>
 
 ProbeAbsentDispose(r) ==
-    /\ applied[r] = 0
-    /\ Quiescent(r)
+    /\ ~Shown(r)
+    /\ Quiet(r)
     /\ CAS(r, "UNCERTAIN", "RECONCILED")
     /\ disposition' = [disposition EXCEPT ![r] = "CONFIRMED_ABSENT"]
     /\ fence' = IF fence = r THEN None ELSE fence
-    /\ UNCHANGED <<gen, owner, held, sent, inflight, outcome, late, applied, retries,
+    /\ UNCHANGED <<gen, owner, held, sent, inflight, outcome, late, applied, retries, lag, keyLive,
                    policyOK, needsApproval, approved, admitted, everDispatched, gatedGen, compVars>>
 
-\* An operator inspects the target (after quiescence) and records what it saw.
+\* An operator inspects the target (once it is quiet) and records what it saw.
 HumanReconcile(r) ==
-    /\ Quiescent(r)
+    /\ Quiet(r)
     /\ CAS(r, "UNCERTAIN", "RECONCILED")
     /\ disposition' = [disposition EXCEPT ![r] =
-                          IF applied[r] > 0 THEN "CONFIRMED_PRESENT" ELSE "CONFIRMED_ABSENT"]
+                          IF Shown(r) THEN "CONFIRMED_PRESENT" ELSE "CONFIRMED_ABSENT"]
     /\ fence' = IF fence = r THEN None ELSE fence
-    /\ UNCHANGED <<gen, owner, held, sent, inflight, outcome, late, applied, retries,
+    /\ UNCHANGED <<gen, owner, held, sent, inflight, outcome, late, applied, retries, lag, keyLive,
                    policyOK, needsApproval, approved, admitted, everDispatched, gatedGen, compVars>>
 
 -----------------------------------------------------------------------------
@@ -471,7 +535,7 @@ BindStep(s, r) ==
     /\ Succeeded(r)
     /\ \A other \in Steps : stepRun[other] # r
     /\ stepRun' = [stepRun EXCEPT ![s] = r]
-    /\ UNCHANGED <<runVars, gateVars, histVars, comp, compSent, compInflight, compApplied>>
+    /\ UNCHANGED <<runVars, gateVars, histVars, comp, compSent, compInflight, compLate, compApplied>>
 
 CompStep(s, from, to) ==
     /\ comp[s] = from
@@ -482,7 +546,7 @@ BeginComp(s) ==
     /\ stepRun[s] # None
     /\ CompStep(s, "NONE", "COMPENSATING")
     /\ compSent' = [compSent EXCEPT ![s] = FALSE]
-    /\ UNCHANGED <<runVars, gateVars, histVars, stepRun, compInflight, compApplied>>
+    /\ UNCHANGED <<runVars, gateVars, histVars, stepRun, compInflight, compLate, compApplied>>
 
 CompSend(s) ==
     /\ comp[s] = "COMPENSATING"
@@ -490,31 +554,44 @@ CompSend(s) ==
     /\ ~compInflight[s]
     /\ compSent' = [compSent EXCEPT ![s] = TRUE]
     /\ compInflight' = [compInflight EXCEPT ![s] = TRUE]
-    /\ UNCHANGED <<runVars, gateVars, histVars, stepRun, comp, compApplied>>
+    /\ UNCHANGED <<runVars, gateVars, histVars, stepRun, comp, compLate, compApplied>>
 
 CompDeliver(s) ==
     /\ compInflight[s]
     /\ compApplied' = [compApplied EXCEPT ![s] = compApplied[s] + 1]
     /\ compInflight' = [compInflight EXCEPT ![s] = FALSE]
-    /\ UNCHANGED <<runVars, gateVars, histVars, stepRun, comp, compSent>>
+    /\ UNCHANGED <<runVars, gateVars, histVars, stepRun, comp, compSent, compLate>>
 
+\* The gateway stops waiting; the request may still land.
 CompLose(s) ==
     /\ compInflight[s]
     /\ compInflight' = [compInflight EXCEPT ![s] = FALSE]
+    /\ compLate' = [compLate EXCEPT ![s] = TRUE]
     /\ UNCHANGED <<runVars, gateVars, histVars, stepRun, comp, compSent, compApplied>>
+
+CompLateDeliver(s) ==
+    /\ compLate[s]
+    /\ compLate' = [compLate EXCEPT ![s] = FALSE]
+    /\ compApplied' = [compApplied EXCEPT ![s] = compApplied[s] + 1]
+    /\ UNCHANGED <<runVars, gateVars, histVars, stepRun, comp, compSent, compInflight>>
+
+CompLateDrop(s) ==
+    /\ compLate[s]
+    /\ compLate' = [compLate EXCEPT ![s] = FALSE]
+    /\ UNCHANGED <<runVars, gateVars, histVars, stepRun, comp, compSent, compInflight, compApplied>>
 
 CompAck(s) ==
     /\ compSent[s]
     /\ ~compInflight[s]
     /\ compApplied[s] > 0
     /\ CompStep(s, "COMPENSATING", "COMPENSATED")
-    /\ UNCHANGED <<runVars, gateVars, histVars, stepRun, compSent, compInflight, compApplied>>
+    /\ UNCHANGED <<runVars, gateVars, histVars, stepRun, compSent, compInflight, compLate, compApplied>>
 
 CompTimeout(s) ==
     /\ compSent[s]
     /\ ~compInflight[s]
     /\ CompStep(s, "COMPENSATING", "COMPENSATION_UNCERTAIN")
-    /\ UNCHANGED <<runVars, gateVars, histVars, stepRun, compSent, compInflight, compApplied>>
+    /\ UNCHANGED <<runVars, gateVars, histVars, stepRun, compSent, compInflight, compLate, compApplied>>
 
 \* Only an authoritative reconciliation of the prior attempt may re-arm a send
 \* (EngineCompensator refuses to rotate keys while an attempt is UNCERTAIN).
@@ -524,9 +601,10 @@ CompReconcile(s) ==
           /\ CompStep(s, "COMPENSATION_UNCERTAIN", "COMPENSATED")
           /\ UNCHANGED compSent
        \/ /\ compApplied[s] = 0
+          /\ ~compLate[s]            \* else a second undo could follow the first
           /\ CompStep(s, "COMPENSATION_UNCERTAIN", "COMPENSATING")
           /\ compSent' = [compSent EXCEPT ![s] = FALSE]
-    /\ UNCHANGED <<runVars, gateVars, histVars, stepRun, compInflight, compApplied>>
+    /\ UNCHANGED <<runVars, gateVars, histVars, stepRun, compInflight, compLate, compApplied>>
 
 -----------------------------------------------------------------------------
 \* Explicit terminal stutter (Round 5 B1-C3): once every run is terminal,
@@ -539,6 +617,7 @@ Settled(r) ==
 
 StepSettled(s) ==
     /\ ~compInflight[s]
+    /\ ~compLate[s]
     /\ comp[s] \in {"NONE", "COMPENSATED"}
 
 Terminated ==
@@ -553,19 +632,69 @@ Next ==
           \/ RequestApproval(r) \/ Approve(r) \/ RejectApproval(r)
           \/ FenceConflict(r) \/ ConflictAbandon(r)
           \/ Deliver(r) \/ Reject(r) \/ Timeout(r) \/ LeaseExpire(r)
-          \/ LateDeliver(r) \/ LateDrop(r)
+          \/ LateDeliver(r) \/ LateDrop(r) \/ ShowEffect(r) \/ KeyExpires(r)
+          \/ ProbeInconclusive(r)
           \/ ProbeCommitted(r) \/ ProbeAbsentDispose(r) \/ HumanReconcile(r)
     \/ \E s \in Steps :
           \/ BeginComp(s) \/ CompSend(s) \/ CompDeliver(s) \/ CompLose(s)
+          \/ CompLateDeliver(s) \/ CompLateDrop(s)
           \/ CompAck(s) \/ CompTimeout(s) \/ CompReconcile(s)
           \/ \E r \in Runs : BindStep(s, r)
     \/ \E w \in Workers, r \in Runs :
           \/ Claim(w, r) \/ Send(w, r)
           \/ ReportSuccess(w, r) \/ ReportFailure(w, r) \/ ReportUncertain(w, r)
-          \/ ProbeAbsentRetry(w, r)
+          \/ RetryUncertain(w, r)
     \/ Terminated
 
 Spec == Init /\ [][Next]_vars
+
+(***************************************************************************)
+(* Liveness.  Fairness says what has to go on for a run to end: the        *)
+(* gateway works, a lease that ran out is noticed, a request ends or is    *)
+(* given up, a person answers and looks.  Nothing here says that a request *)
+(* arrives, except for a compensation that is repeated for ever            *)
+(* (CompDeliver).  Checked by SeigoKernelLive.cfg.                         *)
+(***************************************************************************)
+Gateway(r) ==
+    \/ PolicyDeny(r) \/ Admit(r) \/ RateLimited(r) \/ RequestApproval(r)
+    \/ ApprovalDispatchDenied(r) \/ FenceConflict(r)
+    \/ \E w \in Workers : Claim(w, r)
+Person(r)     == Approve(r) \/ RejectApproval(r)
+Record(r)     == \E w \in Workers : ReportSuccess(w, r) \/ ReportFailure(w, r) \/ ReportUncertain(w, r)
+Look(r)       == ProbeCommitted(r) \/ ProbeAbsentDispose(r) \/ HumanReconcile(r)
+
+Fairness ==
+    /\ \A r \in Runs :
+          /\ WF_vars(Gateway(r))
+          /\ WF_vars(Person(r))
+          /\ WF_vars(Record(r))
+          /\ WF_vars(LeaseExpire(r))
+          /\ WF_vars(ConflictAbandon(r))
+          /\ WF_vars(Deliver(r) \/ Reject(r) \/ Timeout(r))
+          /\ WF_vars(LateDeliver(r) \/ LateDrop(r))
+          /\ WF_vars(ShowEffect(r))
+          /\ WF_vars(Look(r))
+    /\ \A s \in Steps :
+          /\ WF_vars(CompSend(s))
+          /\ WF_vars(CompDeliver(s) \/ CompLose(s))
+          /\ SF_vars(CompDeliver(s))
+          /\ WF_vars(CompLateDeliver(s) \/ CompLateDrop(s))
+          /\ WF_vars(CompAck(s) \/ CompTimeout(s))
+          /\ WF_vars(CompReconcile(s))
+
+FairSpec == Spec /\ Fairness
+
+\* L1: a dispatched run gets an outcome, also when its worker died.
+L1 == \A r \in Runs : (state[r] = "DISPATCHED") ~> (state[r] # "DISPATCHED")
+
+\* L2: a run with an unknown outcome is settled in the end.
+L2 == \A r \in Runs : (state[r] = "UNCERTAIN") ~> (state[r] \in TerminalStates)
+
+\* L3: every run ends, so no key and no resource stays blocked for ever.
+L3 == \A r \in Runs : <>[](state[r] \in TerminalStates /\ fence # r)
+
+\* L4: a compensation that was started ends with the effect undone.
+L4 == \A s \in Steps : (comp[s] = "COMPENSATING") ~> (comp[s] = "COMPENSATED")
 
 -----------------------------------------------------------------------------
 (* Safety invariants *)
@@ -605,6 +734,11 @@ SoundDisposition ==
 \* unreconciled: the target applies each compensation at most once.
 NoUnreconciledCompensationReplay == \A s \in Steps : compApplied[s] <= 1
 
+\* A step counts as compensated only when its inverse was applied, and nothing
+\* of it is still on its way.
+CompensatedIsUndone ==
+    \A s \in Steps : comp[s] = "COMPENSATED" => compApplied[s] = 1 /\ ~compLate[s] /\ ~compInflight[s]
+
 \* Lease generations identify a unique holder; a worker never believes it holds
 \* a generation newer than the store's; the recorded owner holds the current one.
 MonotonicLeaseOwnership ==
@@ -633,6 +767,7 @@ SafetyInvariant ==
     /\ CompensationsLeqEffects
     /\ SoundDisposition
     /\ NoUnreconciledCompensationReplay
+    /\ CompensatedIsUndone
     /\ MonotonicLeaseOwnership
     /\ TerminalImmutability
     /\ RateLimitAdmission
@@ -665,5 +800,10 @@ TerminalStutters ==
 (* They are kept in a separate module so this kernel model, and its        *)
 (* exhaustive Go mirror, keep their state space.                           *)
 (***************************************************************************)
+
+-----------------------------------------------------------------------------
+\* The steps are interchangeable, so SeigoKernel.cfg looks at one of each two
+\* states that differ only in their names.  Not for liveness.
+StepSymmetry == Permutations(Steps)
 
 =============================================================================

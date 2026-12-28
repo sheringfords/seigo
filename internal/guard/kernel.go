@@ -57,6 +57,10 @@ type Request struct {
 	WorkloadID      string
 	// Tenant owns the resource locks this request takes ("" = default).
 	Tenant string
+	// Budget names the charge of the capability lease. Everybody who competes for
+	// the same dispatch has to use the same one, and the lease is charged once.
+	// Without a name this is a charge of its own.
+	Budget string
 }
 
 // Kernel is the shared execution guard kernel invoked by CLI (engine), stdio MCP (proxy),
@@ -203,11 +207,11 @@ func (k *Kernel) CheckExecutionAndAcquire(req Request, gp config.GuardPolicy, pa
 	return tok, err
 }
 
-// CheckExecutionWithRefund does what CheckExecutionAndAcquire does. refund, never
-// nil without an error, returns the call that the lease was charged. It is for a
-// dispatch that did not happen after all: call it at most once.
-func (k *Kernel) CheckExecutionWithRefund(req Request, gp config.GuardPolicy, params map[string]any) (_ *concurrency.FenceToken, refund func() error, _ error) {
-	refund = func() error { return nil }
+// CheckExecutionWithRefund does what CheckExecutionAndAcquire does. settle, never
+// nil without an error, ends the charge of the lease: spent, or given back because
+// this dispatch did not happen. Only the first call counts.
+func (k *Kernel) CheckExecutionWithRefund(req Request, gp config.GuardPolicy, params map[string]any) (_ *concurrency.FenceToken, settle func(spent bool) error, _ error) {
+	settle = func(bool) error { return nil }
 	// 1. Resource-Keyed Concurrency Control (Fencing) FIRST.
 	var fenceTok *concurrency.FenceToken
 	callerKey, base := strings.TrimSpace(req.ResourceKey), ""
@@ -301,20 +305,25 @@ func (k *Kernel) CheckExecutionWithRefund(req Request, gp config.GuardPolicy, pa
 			_ = k.AbortFence(fenceTok)
 			return nil, nil, fmt.Errorf("%w: the query string also states %q, and the lease limits it", ErrLeaseDenied, amountField)
 		}
-		if refund, err = k.Leases.Charge(&l, lease.AuthContext{
+		hold := store.LeaseHold{Key: req.Budget, Holder: randomID("hold_")}
+		if hold.Key == "" {
+			hold.Key = hold.Holder
+		}
+		if err = k.Leases.Reserve(&l, lease.AuthContext{
 			Action:      req.ActionName,
 			ResourceKey: resForLease,
 			Method:      req.Method,
 			Transport:   req.Transport,
 			WorkloadID:  req.WorkloadID,
 			Amount:      amount,
-		}); err != nil {
+		}, hold); err != nil {
 			_ = k.AbortFence(fenceTok)
 			return nil, nil, fmt.Errorf("%w: %v", ErrLeaseDenied, err)
 		}
+		settle = func(spent bool) error { return k.Leases.Settle(hold, spent) }
 	}
 
-	return fenceTok, refund, nil
+	return fenceTok, settle, nil
 }
 
 // RecordProvenance persists the provenance DAG edge in Airlock.

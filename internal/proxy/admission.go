@@ -2,18 +2,12 @@ package proxy
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
-	"fmt"
-	"time"
 
 	"github.com/sheringfords/seigo/internal/admission"
-	"github.com/sheringfords/seigo/internal/concurrency"
 	"github.com/sheringfords/seigo/internal/config"
-	"github.com/sheringfords/seigo/internal/engine"
 	"github.com/sheringfords/seigo/internal/feedback"
 	"github.com/sheringfords/seigo/internal/guard"
-	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/store"
 )
 
@@ -97,12 +91,9 @@ func (p *Proxy) checkSnapshot(ctx context.Context, run store.RunRecord) error {
 	return admission.Compare(pinned, cur)
 }
 
-// dispatchGate is the last check before a claimed call is sent: quarantine, rules,
+// dispatchGate is the last check before a claimed call is sent, after the quarantine: rules,
 // semantic snapshot, epoch abandonment, epoch approval, resource frontier.
 func (p *Proxy) dispatchGate(ctx context.Context, run store.RunRecord) *admission.Refusal {
-	if err := p.guards.CheckQuarantine(guard.RestoreFromRun(run, run.Inputs["tool"], p.ownerID)); err != nil {
-		return &admission.Refusal{Code: "quarantined", Detail: err.Error()}
-	}
 	if ref := p.ruleGate(ctx, run.ID, run.PrincipalID, run.Inputs["tool"], []byte(run.Inputs["arguments"])); ref != nil {
 		if ref.Code == feedback.CodeRulesUnavailable {
 			ref.Code = feedback.CodeRulesLost
@@ -118,34 +109,4 @@ func (p *Proxy) dispatchGate(ctx context.Context, run store.RunRecord) *admissio
 		return &admission.Refusal{Code: admission.EventSemanticSnapshotDrift, Detail: d.Error(), Extras: map[string]any{"fields": d.Fields}}
 	}
 	return p.epochs.Gate(ctx, run)
-}
-
-// refuseDispatch ends a claimed run that the gate refused. Nothing was sent
-// now; an earlier attempt of a retried run may have been, so that one stays
-// UNCERTAIN and keeps its resource lock.
-func (p *Proxy) refuseDispatch(ctx context.Context, reqID json.RawMessage, run store.RunRecord, ref *admission.Refusal, fenceTok *concurrency.FenceToken) rpcMessage {
-	finCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	defer cancel()
-	run.DispatchPID = 0
-	var err error
-	if run.DispatchGeneration > 1 {
-		err = p.markUncertain(finCtx, &run, ref.Code+" (retry not dispatched): "+ref.Detail)
-	} else {
-		run.State = engine.StateFailed
-		run.ErrorSummary = ref.Code + " (not dispatched): " + ref.Detail
-		run.UpdatedAt = p.nowUTC()
-		err = p.completeDispatched(finCtx, run, proof.Event{
-			RunID: run.ID, ActionName: run.ActionName, IdempotencyKey: run.IdempotencyKey,
-			EventType: proof.EventFailed, TimestampUTC: p.nowUTC(), Actor: "mcp-proxy", Summary: run.ErrorSummary,
-		})
-		_ = p.guards.AbortFence(fenceTok)
-	}
-	out := map[string]any{"error": ref.Code, "detail": ref.Detail, "run_id": run.ID, "operation_key": run.IdempotencyKey, "state": run.State}
-	for k, v := range ref.Extras {
-		out[k] = v
-	}
-	if err != nil {
-		out["persist_error"] = fmt.Sprint(err)
-	}
-	return toolErrorResponse(reqID, out)
 }

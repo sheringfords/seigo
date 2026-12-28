@@ -69,9 +69,7 @@ func planStripeStamp(inputs map[string]string, target config.TargetConfig, h htt
 	if rc == nil || !strings.EqualFold(strings.TrimSpace(rc.Driver), "stripe") {
 		return nil
 	}
-	if account := effectiveStripeAccount(h, target); account != "" {
-		inputs[reconcile.InputStripeProbeOn] = account
-	}
+	reconcile.StripeFacts{Account: effectiveStripeAccount(h, target)}.Record(inputs)
 	u, err := url.Parse(inputs["_http_url"])
 	if !rc.StampMetadata || err != nil || !reconcile.StampsStripeCall(inputs["_http_method"], u.Path, rc.Resource) {
 		return nil
@@ -80,7 +78,7 @@ func planStripeStamp(inputs map[string]string, target config.TargetConfig, h htt
 	if len(req.Params) == 0 || !stampable(inputs, req) {
 		return nil // nothing to add it to: a probe will not claim absence
 	}
-	inputs[reconcile.InputStripeStamp] = key
+	reconcile.StripeFacts{Stamp: key}.Record(inputs)
 	return nil
 }
 
@@ -103,19 +101,17 @@ func effectiveStripeAccount(h http.Header, target config.TargetConfig) string {
 	return h.Get(headerStripeAccount) // validated by callerStripeAccount
 }
 
-// applyStripeStamp returns the bytes to send for a run, and a note for its
-// signed event if they are not the caller's own.
-func applyStripeStamp(run store.RunRecord, body []byte) ([]byte, string, error) {
-	key := run.Inputs[reconcile.InputStripeStamp]
+// applyStripeStamp returns the bytes to send for a run.
+func applyStripeStamp(run store.RunRecord, body []byte) ([]byte, error) {
+	key := reconcile.StripeStampOf(run.Inputs)
 	if key == "" || run.Inputs["_seigo_is_mcp"] == "true" {
-		return body, "", nil
+		return body, nil
 	}
 	req, err := policy.ReadRequest(run.Inputs["_content_type"], "", body)
 	if err != nil {
-		return nil, "", err
+		return nil, err
 	}
-	out, err := reconcile.StampStripe(body, req.Form != "", key, run.IdempotencyKey, run.ID)
-	return out, " and metadata[" + key + "]", err
+	return reconcile.StampStripe(body, req.Form != "", key, run.IdempotencyKey, run.ID)
 }
 
 // storedPolicyParams reads the policy parameters of a stored proxy request
@@ -140,17 +136,6 @@ func storedPolicyParams(inputs map[string]string, body []byte) (map[string]any, 
 	}
 	req, err := readRESTParams(inputs["_content_type"], query, inputs[inputStripeAccount], body)
 	return req.Params, err
-}
-
-// storedPolicyDeny applies the policy in force now to a stored request. It
-// refuses what the policy refuses; what needs an approval passes.
-func storedPolicyDeny(target config.TargetConfig, inputs map[string]string, body []byte) (map[string]any, error) {
-	params, err := storedPolicyParams(inputs, body)
-	if err != nil {
-		return nil, fmt.Errorf("%w: the stored request cannot be read: %v", policy.ErrPolicyDenied, err)
-	}
-	_, err = policy.Decide(target.Policy, params, target.RequireApproval)
-	return params, err
 }
 
 // outcomeUnknownStatus reports whether a target's status leaves open whether

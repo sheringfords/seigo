@@ -28,7 +28,34 @@ type StripeDriver struct {
 	Client      *http.Client
 }
 
-func (d *StripeDriver) Name() string { return "stripe" }
+const stripeName = "stripe"
+
+func (d *StripeDriver) Name() string { return stripeName }
+
+// StripeFacts is what a dispatch sent to Stripe beyond the caller's request.
+type StripeFacts struct {
+	Stamp   string // the metadata key that holds the operation key, if one was written
+	Account string // the connected account that the call named
+}
+
+// The server-owned inputs of a run in which StripeFacts are kept.
+const (
+	inputStripeStamp   = "_http_stripe_stamp"
+	inputStripeProbeOn = "_http_stripe_probe_account"
+)
+
+// Record keeps f with a run.
+func (f StripeFacts) Record(inputs map[string]string) {
+	if f.Stamp != "" {
+		inputs[inputStripeStamp] = f.Stamp
+	}
+	if f.Account != "" {
+		inputs[inputStripeProbeOn] = f.Account
+	}
+}
+
+// StripeStampOf returns the stamp that a run was admitted with.
+func StripeStampOf(inputs map[string]string) string { return inputs[inputStripeStamp] }
 
 func (d *StripeDriver) apiKey() string {
 	if s := strings.TrimSpace(d.APIKey); s != "" {
@@ -83,6 +110,7 @@ func (d *StripeDriver) Probe(ctx context.Context, req ProbeRequest) ProbeResult 
 	}
 
 	metaKey := StripeMetadataKey(d.MetadataKey)
+	facts := factsFor[StripeFacts](req.Facts, stripeName)
 	client := probeClient(d.Client, timeout)
 	evidence := map[string]any{"resource": resource}
 	result := func(v Verdict, reason string) ProbeResult {
@@ -95,7 +123,7 @@ func (d *StripeDriver) Probe(ctx context.Context, req ProbeRequest) ProbeResult 
 	}
 	checked := 0
 	for range maxStripePages {
-		page, err := d.list(probeCtx, client, resource, query, req)
+		page, err := d.list(probeCtx, client, resource, query, facts.Account)
 		if err != nil {
 			return result(VerdictInconclusive, err.Error())
 		}
@@ -114,7 +142,7 @@ func (d *StripeDriver) Probe(ctx context.Context, req ProbeRequest) ProbeResult 
 		if !*page.HasMore {
 			// Without a stamp of its own the object could be in the list and not
 			// be recognised: that nothing matches proves nothing.
-			if req.MetadataStamp == "" || req.MetadataStamp != metaKey || req.IdempotencyKey == "" {
+			if facts.Stamp == "" || facts.Stamp != metaKey || req.IdempotencyKey == "" {
 				return result(VerdictInconclusive, fmt.Sprintf("no Stripe %s object matches, but the call was not sent with metadata[%s], so its object could not be recognised", resource, metaKey))
 			}
 			return result(VerdictConfirmedAbsent, fmt.Sprintf("Stripe %s list (%d items, complete) contains no object with metadata[%s]=%s", resource, checked, metaKey, req.IdempotencyKey))
@@ -148,7 +176,7 @@ type stripeList struct {
 	} `json:"data"`
 }
 
-func (d *StripeDriver) list(ctx context.Context, client *http.Client, resource string, query url.Values, req ProbeRequest) (*stripeList, error) {
+func (d *StripeDriver) list(ctx context.Context, client *http.Client, resource string, query url.Values, account string) (*stripeList, error) {
 	probeURL := fmt.Sprintf("%s/v1/%s?%s", d.baseURL(), resource, query.Encode())
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, probeURL, nil)
 	if err != nil {
@@ -157,8 +185,8 @@ func (d *StripeDriver) list(ctx context.Context, client *http.Client, resource s
 	if key := d.apiKey(); key != "" {
 		httpReq.Header.Set("Authorization", "Bearer "+key)
 	}
-	if req.StripeAccount != "" {
-		httpReq.Header.Set("Stripe-Account", req.StripeAccount)
+	if account != "" {
+		httpReq.Header.Set("Stripe-Account", account)
 	}
 	resp, err := client.Do(httpReq)
 	if err != nil {
