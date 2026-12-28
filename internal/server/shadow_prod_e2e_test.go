@@ -2,9 +2,11 @@ package server
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -682,6 +684,27 @@ func TestShadowPromotionRefusedWhenProductionMoved(t *testing.T) {
 	}
 }
 
+// editStored changes a session as somebody with access to the database can.
+func (w *shadowWorld) editStored(id string, edit func(*shadow.Session)) {
+	w.t.Helper()
+	if err := w.opts.Store.(shadow.Store).UpdateShadowSession(w.t.Context(), id, false, func(row store.ShadowSession) (store.ShadowSession, []store.ShadowEvent, error) {
+		s := &shadow.Session{}
+		if err := json.Unmarshal([]byte(row.Body), s); err != nil {
+			return row, nil, err
+		}
+		if err := json.Unmarshal([]byte(cmp.Or(row.Detail, "{}")), s); err != nil {
+			return row, nil, err
+		}
+		edit(s)
+		body, err := json.Marshal(s)
+		detail, derr := json.Marshal(map[string]any{"changes": s.Changes, "last_verification": s.Report, "last_replay": s.Replay})
+		row.Body, row.Detail = string(body), string(detail)
+		return row, nil, errors.Join(err, derr)
+	}); err != nil {
+		w.t.Fatal(err)
+	}
+}
+
 // Someone who can write to Seigo's store still cannot forge a promotion.
 func TestShadowWitnessBindsTheStoredSession(t *testing.T) {
 	for name, tamper := range map[string]func(*shadow.Session){
@@ -695,16 +718,7 @@ func TestShadowWitnessBindsTheStoredSession(t *testing.T) {
 			w := newShadowWorld(t)
 			id := w.ready()
 			before := w.production()
-			if err := w.opts.Store.UpdateKV(context.Background(), "shadow_sessions", id, func(raw []byte, _ bool) ([]byte, error) {
-				s := &shadow.Session{}
-				if err := json.Unmarshal(raw, s); err != nil {
-					return nil, err
-				}
-				tamper(s)
-				return json.Marshal(s)
-			}); err != nil {
-				t.Fatal(err)
-			}
+			w.editStored(id, tamper)
 			if r := w.act("steward", id, "promote"); r.code != 409 || r.Err != "witness_invalid" {
 				t.Fatalf("got %d %s", r.code, r.raw)
 			}

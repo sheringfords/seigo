@@ -368,7 +368,7 @@ func TestWaitingIsNeverHidden(t *testing.T) {
 		add(i, "acme", store.StateReported)
 	}
 	raw, _ := json.Marshal(shadow.Session{ID: "00112233445566aa", App: "billing", State: shadow.StateVerified, CreatedAt: "2026-01-01T00:00:00Z"})
-	if err := st.UpdateKV(ctx, "shadow_sessions", "00112233445566aa", func([]byte, bool) ([]byte, error) { return raw, nil }); err != nil {
+	if err := st.CreateShadowSession(ctx, store.ShadowSession{ID: "00112233445566aa", Body: string(raw)}, nil, store.ShadowLimits{}); err != nil {
 		t.Fatal(err)
 	}
 	l, err := Local(ctx, st, 5)

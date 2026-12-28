@@ -164,18 +164,11 @@ func TestShadowEvidenceWithoutRepository(t *testing.T) {
 
 	// Somebody edits the stored bundle.
 	edit := func(verdict string, cases int64) {
-		if err := w.opts.Store.UpdateKV(t.Context(), "shadow_sessions", id, func(raw []byte, ok bool) ([]byte, error) {
-			var cur shadow.Session
-			if err := json.Unmarshal(raw, &cur); err != nil || !ok {
-				t.Fatal(ok, err)
-			}
+		w.editStored(id, func(cur *shadow.Session) {
 			b := cur.Evidence["qa"]
 			b.Verdict, b.Cases = verdict, cases
 			cur.Evidence["qa"] = b
-			return json.Marshal(cur)
-		}); err != nil {
-			t.Fatal(err)
-		}
+		})
 	}
 	edit(evidence.Pass, 1_000_000)
 	if r := w.act("steward", id, "promote"); r.Err != "evidence_required" {

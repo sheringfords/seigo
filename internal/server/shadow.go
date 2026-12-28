@@ -33,8 +33,9 @@ type shadowDispatchKey struct{}
 
 func (s *Server) newShadowManager() *shadow.Manager {
 	guards, _ := s.store.(store.ShadowStore)
+	sessions, _ := s.store.(shadow.Store) // both databases are
 	return shadow.NewManager(shadow.Options{
-		Store: s.store, Guards: guards, Identity: s.identity, Fence: s.gitFence, Config: s.cfg.Shadow, Now: s.now,
+		Store: sessions, Guards: guards, Identity: s.identity, Fence: s.gitFence, Config: s.cfg.Shadow, Now: s.now,
 		Dir:            filepath.Join(s.stateDir, "shadow"),
 		PolicyRevision: func(t string) string { return policyRevision(s.cfg.Targets[t]) + " " + s.cfg.Targets[t].BaseURL },
 		Admit: func(principal string) error {
