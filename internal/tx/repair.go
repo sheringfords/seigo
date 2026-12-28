@@ -280,7 +280,7 @@ func (c *Coordinator) PlanFor(ctx context.Context, s *Saga, failed string) (Repa
 		}
 		return *s.Repair, nil
 	}
-	facts, err := c.factsOf(ctx, s)
+	facts, err := c.runFacts(ctx, s)
 	if err != nil {
 		return RepairPlan{}, err
 	}
@@ -357,11 +357,7 @@ func (c *Coordinator) RepairStep(ctx context.Context, txID, failedStepID, reason
 
 	// 2. Plan (or resume the persisted plan) under the repair lease.
 	var plan RepairPlan
-	facts, err := c.runFacts(ctx, txID)
-	if err != nil {
-		return rep, err
-	}
-	_, err = c.mutateSaga(txID, false, func(s *Saga) error {
+	_, err := c.mutateSagaByRuns(ctx, txID, func(s *Saga, facts RunFacts) error {
 		if s.State != StateOpen {
 			return fmt.Errorf("%w: %s is %s", ErrTxClosed, txID, s.State)
 		}
