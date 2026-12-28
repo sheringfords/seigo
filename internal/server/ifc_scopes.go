@@ -159,9 +159,10 @@ func decodeStrictBody(w http.ResponseWriter, r *http.Request, v any) bool {
 // scopeView is what the principal may know about a scope. Its labels are the
 // ceiling fixed at fork, not the ones that the child has collected.
 func scopeView(c ifc.ChildScope) map[string]any {
+	capacity, _ := c.Exit.CapacityMillibits() // valid since the fork
 	return map[string]any{
 		"scope_id": c.ID, "parent_session": c.ParentSession, "labels": c.CeilingLabels().Labels(), "exit": c.Exit, "exit_digest": c.ExitDigest,
-		"capacity_bits": c.CapacityBits, "state": c.State, "expires_at": c.ExpiresAt, "close_reason": c.Outcome(),
+		"capacity_bits": float64(capacity) / 1000, "state": c.State, "expires_at": c.ExpiresAt, "close_reason": c.Outcome(),
 		"charged_millibits": c.ChargedMillibits, "grant_id": c.GrantID, "declassify": c.Declassify.Labels(),
 	}
 }
@@ -404,6 +405,7 @@ func (s *Server) handleIFCBudgetGrant(w http.ResponseWriter, r *http.Request) {
 		Principal  string   `json:"principal"`
 		Bits       int64    `json:"bits"`
 		Declassify []string `json:"declassify"`
+		Labels     []string `json:"labels"`
 		Reason     string   `json:"reason"`
 		TTLSeconds int64    `json:"ttl_seconds"`
 	}
@@ -411,8 +413,9 @@ func (s *Server) handleIFCBudgetGrant(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	labels, err := s.parseLabels(body.Declassify...)
-	if err != nil || body.TTLSeconds < 0 || body.TTLSeconds > int64(ifc.MaxGrantTTL/time.Second) {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_grant", "detail": "declassify or ttl_seconds is invalid"})
+	secrets, lerr := s.parseLabels(body.Labels...)
+	if err != nil || lerr != nil || body.TTLSeconds < 0 || body.TTLSeconds > int64(ifc.MaxGrantTTL/time.Second) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_grant", "detail": "declassify, labels or ttl_seconds is invalid"})
 		return
 	}
 	if !s.canActOnPrincipal(principal, strings.TrimSpace(body.Principal)) {
@@ -420,7 +423,7 @@ func (s *Server) handleIFCBudgetGrant(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ev, err := s.ifcScopes.AddGrant(r.Context(), principal.Principal, ifc.Grant{
-		ID: body.GrantID, Principal: body.Principal, Bits: body.Bits, Declassify: labels, Reason: body.Reason,
+		ID: body.GrantID, Principal: body.Principal, Bits: body.Bits, Declassify: labels, Labels: secrets, Reason: body.Reason,
 	}, time.Duration(body.TTLSeconds)*time.Second)
 	switch {
 	case errors.Is(err, ifc.ErrGrant):

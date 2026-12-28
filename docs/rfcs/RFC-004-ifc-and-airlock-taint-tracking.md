@@ -96,37 +96,63 @@ exit before its time runs out, and give `ttl_seconds` to suit: a child that saw 
 secret and expires leaves its parent tainted for good.
 
 **The ledger.** A cap on one exit does not bound many exits. Each fork is
-charged `log2(values + 2)` bits, computed exactly and rounded up to 1/1000 bit.
-The two extra outcomes are "refused" and "expired". The charge is made with the
+charged `log2(values + 3)` bits, rounded up to 1/1000 bit. The three extra
+outcomes are "refused", "expired" and the answer `ifc_label_ceiling`. The bound is
+the one of min-entropy leakage: a channel leaks at most the logarithm of the number
+of its outputs (Smith, FOSSACS 2009), and channels used one after another leak at
+most the sum (Alvim et al., CSF 2012). `ifc.CeilMillibitsU64` computes it with
+integers and a table of 1025 entries: exact up to 2048 outcomes, and at most 2/1000
+bit too high above that, never too low. The charge is made with the
 write that registers the scope, before the child exists, and is never given
 back. A principal has `appa_budget_bits` (default 64) for its lifetime; `seigo
 serve --appa-default-budget-bits` overrides it. An exhausted ledger refuses the
 fork (`403 appa_budget_exhausted`).
+
+**One budget per secret.** The cost is also booked for each confidential label
+(`secret`, `secret:*`) in the child's ceiling, and each has a budget of its own:
+`appa_label_budget_bits`, by default as much as the allowance. What was let out about
+one secret takes nothing from another, and a secret whose budget is empty stops only
+the forks that may carry it. A plain grant raises the allowance, but not what may leave
+about a secret, unless its `labels` name that secret. A declassifying grant pays for the
+labels that it names; the others are charged as usual. After an upgrade, what a principal
+had spent before counts for every label, because nothing says which one it was about.
+
+**Slots.** A principal has 64 open scopes at most. Once it has forked 64 whose time is
+not up, the answer to the next fork (`201`, or `409 too_many_active_scopes`) depends on
+whether a child has ended. Each such answer costs one bit more, and the refusal is
+charged as well. Whether the ledger can pay for the fork is decided first.
+
+**Moments.** `appa_exit_quantum: 5s` lets a scope end only at a multiple of 5 seconds
+after its fork: an exit, a refusal or a report above the ceiling waits for the next one,
+at which the state, the labels and the slot change as well. The fork then also pays
+`log2` of the number of these moments, so the time of the end is counted: 7.5 bits
+for 15 minutes in steps of 5 seconds. It is off by default, because 64 bits then last for
+few forks. Set a short `ttl_seconds` with it.
 
 **Why 64.** `ifc.TestDefaultBudgetScenarios` runs workloads through the real
 ledger, with one child in ten refused and one in ten expired:
 
 | Scenario | cost in bits | 64 | 128 | 256 | 1024 |
 |---|---|---|---|---|---|
-| 10 forks: yes/no, 4-way route | 22.9 | 10/10 | 10/10 | 10/10 | 10/10 |
-| 20 forks: yes/no, 4-way, 8-way, score 0..10 | 58.0 | 20/20 | 20/20 | 20/20 | 20/20 |
-| 30 forks: yes/no, 4-way, 8-way, score 0..10 | 85.8 | 22/30 | 30/30 | 30/30 | 30/30 |
-| 30 forks: 16-way route, score 0..100 | 162.9 | 11/30 | 23/30 | 30/30 | 30/30 |
+| 10 forks: yes/no, 4-way route | 25.6 | 10/10 | 10/10 | 10/10 | 10/10 |
+| 20 forks: yes/no, 4-way, 8-way, score 0..10 | 62.0 | 20/20 | 20/20 | 20/20 | 20/20 |
+| 30 forks: yes/no, 4-way, 8-way, score 0..10 | 91.9 | 20/30 | 30/30 | 30/30 | 30/30 |
+| 30 forks: 16-way route, score 0..100 | 164.2 | 11/30 | 23/30 | 30/30 | 30/30 |
 | bits an attacker gets of a 128-bit secret | | 63 | 127 | 128 | 128 |
 | bits an attacker gets of a 256-bit secret | | 63 | 127 | 255 | 256 |
 
 64 holds 20 ordinary children and leaves at least 65 bits of a 128-bit secret
 unknown, and 193 of a 256-bit one. **A secret of fewer than 64 bits, such as a
 password or a PIN, is not protected by it.** The price is that the longer
-workloads above stop, after 22 and 11 children. The allowance does not come back,
+workloads above stop, after 20 and 11 children. The allowance does not come back,
 so an agent that lives long needs a grant or a larger `appa_budget_bits`; with
 128, all but one bit of a 128-bit secret can leave. A single exit of the full 64
 bits costs 64.001 and needs a grant, too. An agent with several principals has
 several allowances.
 
 **Grants.** `POST /v1/ifc/budget-grants` (operator) takes `grant_id`,
-`principal`, `bits`, `reason` and optionally `declassify` (labels) and
-`ttl_seconds`. The server signs it as an `ifc_budget_grant` event and checks the
+`principal`, `bits`, `reason` and optionally `declassify` (labels) with
+`ttl_seconds`, or `labels`. The server signs it as an `ifc_budget_grant` event and checks the
 signature whenever the grant is used. Without `declassify` it adds to the
 allowance. With `declassify` it is a budget of its own: a fork that names the
 `grant_id` draws on it, and those labels are dropped at that scope's exit. `GET
@@ -137,9 +163,12 @@ else, and `GET` on the scope says `refused`. The reason is in the server log
 and in the scope's signed event.
 
 `spec/APPALedger.tla` checks that charges compose: `spent <= granted`, what was
-learned is within `spent`, and `spent` never falls.
+learned is within `spent`, and `spent` never falls. It checks the same for each secret,
+that a secret pays only for forks that may carry it, and that every answer about the
+slots is paid for.
 
-**Not counted:** the time at which a scope closes, and what the parent can notice of
+**Not counted:** the time at which a scope closes (unless there is an exit quantum, and
+then up to the time that the answer takes), and what the parent can notice of
 the child's calls elsewhere: response times, rate and circuit limits, resource locks,
 business intents, and the target itself. The ledger bounds the outcome of a scope, not
 these channels. With authentication off, the principal is whatever the

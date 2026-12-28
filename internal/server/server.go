@@ -289,6 +289,12 @@ func New(opts Options) *Server {
 		allowance = *opts.APPABudgetBits
 	}
 	s.ifcScopes.UseLedger(opts.Identity, allowance)
+	if b := s.cfg.APPALabelBudgetBits; b != nil {
+		s.ifcScopes.UseLabelBudget(*b)
+	}
+	if q, err := s.cfg.ExitQuantum(); err == nil { // Validate refuses a bad one
+		s.ifcScopes.UseExitQuantum(q)
+	}
 	var err error
 	if s.ifcLabels, err = labelVocabulary(s.cfg); err != nil {
 		// seigo serve refuses such a file (CheckLabels). Without it only the built-in
