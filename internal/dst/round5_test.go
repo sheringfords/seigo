@@ -590,3 +590,34 @@ func TestExtendedFaultMenu(t *testing.T) {
 		}
 	}
 }
+
+// A late delivery has a heavy tail: it is often short, often enough longer than the
+// quiescence window of a 30s timeout, and never without a bound.
+func TestLateDeliveryHasAHeavyTail(t *testing.T) {
+	fi, err := dst.NewFaultInjector(7, dst.FaultConfig{NetworkDelayRate: 1}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const n = 20000
+	later := map[time.Duration]int{}
+	for range n {
+		d := fi.Network("POST", "/x").Delay
+		if d < dst.MinLateDelivery || d > dst.MaxLateDelivery {
+			t.Fatalf("a delivery after %s", d)
+		}
+		for _, limit := range []time.Duration{10 * time.Second, 50 * time.Second, 500 * time.Second, dst.MaxLateDelivery - 1} {
+			if d > limit {
+				later[limit]++
+			}
+		}
+	}
+	for limit, want := range map[time.Duration]int{10 * time.Second: n / 2, 50 * time.Second: n / 10, 500 * time.Second: n / 100, dst.MaxLateDelivery - 1: n / 180} {
+		if got := later[limit]; got < want*3/4 || got > want*5/4 {
+			t.Errorf("%d of %d deliveries came after %s, want about %d", got, n, limit, want)
+		}
+	}
+	fixed, _ := dst.NewFaultInjector(7, dst.FaultConfig{NetworkDelayRate: 1, DelayedDelivery: time.Minute}, nil)
+	if d := fixed.Network("POST", "/x").Delay; d != time.Minute {
+		t.Errorf("a fixed delay became %s", d)
+	}
+}

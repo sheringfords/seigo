@@ -1,12 +1,14 @@
 package dst
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
+	"math/bits"
 	"slices"
 	"sync"
 	"time"
@@ -80,7 +82,8 @@ type FaultConfig struct {
 	StaleReadRate      float64 `json:"stale_read_rate"`
 	DedupeExpiryRate   float64 `json:"dedupe_expiry_rate"`
 	ExecCrashRate      float64 `json:"exec_crash_rate"`
-	// DelayedDelivery is how late a FaultNetDelay request lands (default 45s).
+	// DelayedDelivery is how late every FaultNetDelay request lands. 0 takes a
+	// delay from a distribution with a heavy tail for each one (lateDelivery).
 	DelayedDelivery time.Duration `json:"delayed_delivery"`
 	// MaxClockSkew bounds the magnitude of an injected skew (default 5s).
 	MaxClockSkew time.Duration `json:"max_clock_skew"`
@@ -88,6 +91,34 @@ type FaultConfig struct {
 	TimeoutDelay time.Duration `json:"timeout_delay"`
 	// MaxFaults caps the number of injected faults per run (0 = unlimited).
 	MaxFaults int `json:"max_faults"`
+}
+
+// Bounds of a late delivery. TCP sends a lost segment again after a time that
+// doubles, up to a limit that RFC 6298 allows to be 60 seconds or more, and Linux
+// gives up only after about 15 minutes.
+const (
+	MinLateDelivery = 5 * time.Second
+	MaxLateDelivery = 15 * time.Minute
+)
+
+// lateDelivery maps a uniform draw to a delay with a heavy tail (Pareto, shape 1):
+// one delivery in k comes later than k times MinLateDelivery, up to MaxLateDelivery.
+// It is integer arithmetic, so a seed gives the same delay on every machine.
+func lateDelivery(draw uint64) time.Duration {
+	u := draw>>11 + 1 // 1 to 2^53
+	hi, lo := bits.Mul64(uint64(MinLateDelivery), rollScale)
+	if hi >= u {
+		return MaxLateDelivery
+	}
+	d, _ := bits.Div64(hi, lo, u)
+	return time.Duration(min(d, uint64(MaxLateDelivery)))
+}
+
+// WirelessProfile is the network of a client that moves between Wi-Fi and 5G. Most
+// faults leave the outcome open, and a request can land long after its caller gave
+// up, also after the quiescence window.
+func WirelessProfile() FaultConfig {
+	return FaultConfig{NetworkDropRate: 0.05, NetworkTimeoutRate: 0.05, Network5xxRate: 0.02, NetworkDelayRate: 0.40}
 }
 
 // Validate checks rates and bounds.
@@ -201,9 +232,6 @@ func NewFaultInjector(seed uint64, cfg FaultConfig, clock Clock) (*FaultInjector
 	}
 	if cfg.TimeoutDelay == 0 {
 		cfg.TimeoutDelay = 30 * time.Second
-	}
-	if cfg.DelayedDelivery == 0 {
-		cfg.DelayedDelivery = 45 * time.Second
 	}
 	f := &FaultInjector{
 		cfg:        cfg,
@@ -331,7 +359,7 @@ func (f *FaultInjector) Network(op, target string) NetworkFault {
 		case roll < f.net5xx:
 			return FaultEvent{Kind: FaultNet5xx, Status: []int{500, 502, 503}[aux%3]}
 		case roll < f.netDelay:
-			return FaultEvent{Kind: FaultNetDelay, Delay: f.cfg.DelayedDelivery}
+			return FaultEvent{Kind: FaultNetDelay, Delay: cmp.Or(f.cfg.DelayedDelivery, lateDelivery(aux))}
 		}
 		return FaultEvent{Kind: FaultNone}
 	})
