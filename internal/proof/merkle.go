@@ -11,7 +11,7 @@ package proof
 // Nothing is anchored anywhere external: a verifier detects tampering,
 // omission, reordering and gaps inside what it holds, but detecting a
 // truncated tail needs a head (latest root hash or leaf count) obtained out
-// of band; see VerifyEpochRootChain.
+// of band; see VerifyEpochRootChain. For a log that grows, see EpochHead.
 
 import (
 	"bytes"
@@ -186,7 +186,14 @@ func SignEpochRoots(id *Identity, scope string, leaves [][]byte, batch int) ([]E
 	prev := ""
 	for start := 0; start < len(leaves); start += batch {
 		end := min(start+batch, len(leaves))
-		root, _ := BuildMerkleRoot(leaves[start:end])
+		var tree MerkleTree
+		for _, leaf := range leaves[start:end] {
+			tree.Append(leaf)
+		}
+		root, err := tree.Root()
+		if err != nil {
+			return nil, err
+		}
 		er := EpochRoot{
 			Schema: EpochRootSchema, Scope: scope, Epoch: uint64(len(out) + 1), StartIndex: start, Size: end - start,
 			Root: hex.EncodeToString(root), PrevRootHash: prev, KeyID: KeyIDFor(id.PublicKey),

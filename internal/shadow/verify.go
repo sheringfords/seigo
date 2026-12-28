@@ -120,7 +120,35 @@ func (m *Manager) verify(ctx context.Context, c Caller, id string, replayOnly bo
 	if !passed {
 		return out.view(), ErrRejected
 	}
+	if out.State == StateVerified && out.Witness.Worker != nil {
+		if out, err = m.witnessHead(ctx, app, out); err != nil {
+			return nil, err
+		}
+	}
 	return out.view(), nil
+}
+
+// witnessHead has the worker sign the head of the session's events, with the
+// verification that it just carried out. Promotion asks for that signature. If
+// there is none, the session is open again.
+func (m *Manager) witnessHead(ctx context.Context, app config.ShadowApp, s *Session) (*Session, error) {
+	ctx = context.WithoutCancel(ctx)
+	head, refusal := m.cosign(ctx, app, s, s.Witness.Worker)
+	out, err := m.update(ctx, s.ID, "", func(cur *Session) error {
+		if cur.Witness == nil || cur.Witness.Signature != s.Witness.Signature || cur.State != StateVerified {
+			return ErrBusy // somebody changed the session meanwhile
+		}
+		if refusal == nil {
+			cur.Head = head
+			return nil
+		}
+		cur.State, cur.Witness = StateOpen, nil
+		return m.event(cur, "head_refused", "seigo", "The verifier did not sign the head of the session's events", nil)
+	})
+	if refusal != nil {
+		return nil, fmt.Errorf("%w: %w", ErrVerifier, errors.Join(refusal, err))
+	}
+	return out, err
 }
 
 // runVerification collects failures the agent can fix in the report. It

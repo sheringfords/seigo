@@ -51,6 +51,8 @@ type workerChain struct {
 	// Missing holds the attestations before Seq that have not arrived.
 	Missing map[uint64]string `json:"missing,omitempty"`
 	Fork    *chainFork        `json:"fork,omitempty"`
+	// Cosigns says that this incarnation has signed the head of a session.
+	Cosigns bool `json:"cosigns,omitempty"`
 }
 
 // chainFork is why an incarnation is no longer believed.
@@ -168,8 +170,8 @@ type chainState struct {
 	Recent      []string `json:"recent,omitempty"`
 }
 
-// OpenChain reads the worker's chain from file, or begins it there. The file
-// must be writable: the worker signs nothing that it could forget.
+// OpenChain reads the worker's chain from file, or begins it there, and the heads
+// that it signed from file.heads. The files must be writable: the worker signs nothing that it could forget.
 func (k *Worker) OpenChain(file string) error {
 	raw, err := os.ReadFile(file)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -188,7 +190,10 @@ func (k *Worker) OpenChain(file string) error {
 		}
 	}
 	k.chainFile, k.chain = file, c
-	return k.saveChain(c)
+	if err := k.openHeads(file + ".heads"); err != nil {
+		return err
+	}
+	return errors.Join(k.saveChain(c), k.saveHeads())
 }
 
 func (k *Worker) saveChain(c chainState) error {

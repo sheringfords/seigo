@@ -73,6 +73,13 @@ func (m *Manager) Promote(ctx context.Context, c Caller, id string) (*Session, e
 		if err := m.checkEvidence(app, s); err != nil {
 			return nil, err
 		}
+		d, err := s.Witness.Digest()
+		if err != nil {
+			return nil, err
+		}
+		if err := m.checkHistory(ctx, s, d); err != nil {
+			return nil, err
+		}
 	}
 	limit := promoteTimeout
 	if m.TestLimit > 0 {
@@ -394,6 +401,9 @@ func (p *promotion) checkCurrent(ctx context.Context) error {
 		}
 		if err := p.m.checkFork(ctx, w.Worker.ID, w.Worker.Incarnation); err != nil {
 			return fmt.Errorf("%w: worker %s: %w", ErrWitness, w.Worker.ID, err)
+		}
+		if err := p.m.checkHistory(ctx, p.s, p.witness); err != nil {
+			return err
 		}
 	}
 	if p.s.Surfaces.Code {
