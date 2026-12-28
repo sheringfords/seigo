@@ -355,7 +355,7 @@ func (m *Manager) order(ctx context.Context, app config.ShadowApp, o workOrder, 
 	if len(raw) > maxOrder {
 		return bad(errors.New("the recorded traffic is too large to send; lower max_samples"))
 	}
-	tlsConfig, err := verifierTLS(app)
+	client, err := verifierClient(app)
 	if err != nil {
 		return bad(err)
 	}
@@ -370,8 +370,6 @@ func (m *Manager) order(ctx context.Context, app config.ShadowApp, o workOrder, 
 		return bad(errors.New("verifier_url is invalid"))
 	}
 	req.Header.Set("Content-Type", form.FormDataContentType())
-	client := &http.Client{Transport: &http.Transport{TLSClientConfig: tlsConfig, DisableKeepAlives: true}, // no proxy from the environment
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	resp, err := client.Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -398,6 +396,12 @@ func (m *Manager) order(ctx context.Context, app config.ShadowApp, o workOrder, 
 		return bad(err)
 	}
 	return a, ref, nil
+}
+
+func verifierClient(app config.ShadowApp) (*http.Client, error) {
+	tlsConfig, err := verifierTLS(app)
+	return &http.Client{Transport: &http.Transport{TLSClientConfig: tlsConfig, DisableKeepAlives: true}, // no proxy from the environment
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, err
 }
 
 func writeOrder(form *multipart.Writer, order []byte, files map[string]string) error {
@@ -560,9 +564,11 @@ type Worker struct {
 	MaxFile  int64 // default 4 GiB
 
 	chainFile string // "": the chain lasts as long as the process
+	headFile  string // "": and so do the heads
 
 	mu     sync.Mutex
 	chain  chainState
+	heads  headState
 	nonces map[string]time.Time
 	busy   chan struct{}
 	once   sync.Once
@@ -571,6 +577,9 @@ type Worker struct {
 func (k *Worker) init() {
 	k.once.Do(func() {
 		k.nonces, k.busy = map[string]time.Time{}, make(chan struct{}, 1)
+		if k.heads.Heads == nil {
+			k.heads.Heads = map[string]knownHead{}
+		}
 		if k.Log == nil {
 			k.Log = io.Discard
 		}
@@ -580,7 +589,8 @@ func (k *Worker) init() {
 	})
 }
 
-// ServeHTTP takes signed orders at VerifierPath and says who it is at /healthz.
+// ServeHTTP takes signed orders at VerifierPath and heads of sessions at CosignPath,
+// and says who it is at /healthz.
 func (k *Worker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	k.init()
 	answer := func(status int, v any) {
@@ -599,6 +609,13 @@ func (k *Worker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		answer(200, a)
+	case r.Method == http.MethodPost && r.URL.Path == CosignPath:
+		c, status, refusal := k.cosign(r.Body)
+		if refusal != nil {
+			answer(status, refusal)
+			return
+		}
+		answer(status, c)
 	default:
 		answer(404, map[string]any{"error": "not found"})
 	}

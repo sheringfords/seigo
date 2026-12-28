@@ -302,6 +302,8 @@ type Session struct {
 	// about an earlier witness counts for nothing.
 	Evidence map[string]evidence.Bundle `json:"evidence,omitempty"`
 	Receipt  *Receipt                   `json:"receipt,omitempty"`
+	// Head is the last head of Events that the external verifier has seen.
+	Head *CosignedHead `json:"cosigned_head,omitempty"`
 	// Steward and Results belong to a running or finished promotion.
 	Steward string `json:"steward,omitempty"`
 	// Dispatching is set before the first real API call: from then on

@@ -5467,6 +5467,126 @@ ORDER BY e.xid ASC`,
 		new:  "l.Number < seen.Number",
 		pkg:  "./internal/authority", run: "^(TestTheSameNumberIsNotTheSameIncarnation|TestCheckpointComparesTheNonce)$",
 	},
+	{
+		name: "growing tree forgets a subtree", invariant: "I4 (Merkle epoch roots)",
+		file: "internal/proof/heads.go",
+		old:  "for n := t.size; n&1 == 1; n >>= 1 {",
+		new:  "for n := t.size; n&3 == 3; n >>= 1 {",
+		pkg:  "./internal/proof", run: "^TestMerkleTreeGrowsLikeTheWholeTree$",
+	},
+	{
+		name: "consistency proof ignores the old root", invariant: "I4 (Merkle epoch roots)",
+		file: "internal/proof/heads.go",
+		old:  "if !bytes.Equal(was, oldRoot) || !bytes.Equal(is, root) {",
+		new:  "if len(was) == 0 || !bytes.Equal(is, root) {",
+		pkg:  "./internal/proof", run: "^TestConsistencyProofs$",
+	},
+	{
+		name: "consistency proof ignores the new root", invariant: "I4 (Merkle epoch roots)",
+		file: "internal/proof/heads.go",
+		old:  "if !bytes.Equal(was, oldRoot) || !bytes.Equal(is, root) {",
+		new:  "if !bytes.Equal(was, oldRoot) || len(is) == 0 {",
+		pkg:  "./internal/proof", run: "^TestConsistencyProofs$",
+	},
+	{
+		name: "consistency proof may be too short", invariant: "I4 (Merkle epoch roots)",
+		file: "internal/proof/heads.go",
+		old: `	if sn != 0 {
+		return merkleErr("proof shorter`,
+		new: `	if sn < 0 {
+		return merkleErr("proof shorter`,
+		pkg: "./internal/proof", run: "^TestConsistencyProofs$",
+	},
+	{
+		name: "head is believed without its signature", invariant: "I4 (Merkle epoch roots)",
+		file: "internal/proof/heads.go",
+		old:  "if d, err := h.Digest(); err != nil || !ed25519.Verify(pub, d, sig) {",
+		new:  "if d, err := h.Digest(); err != nil || len(d) == 0 || len(sig) == 0 {",
+		pkg:  "./internal/proof", run: "^TestEpochHeads$",
+	},
+	{
+		name: "two heads of one size are no contradiction", invariant: "I4 (Merkle epoch roots)",
+		file: "internal/proof/heads.go",
+		old:  "if h.Size == last.Size && !bytes.Equal(was, is) {",
+		new:  "if h.Size < 0 && !bytes.Equal(was, is) {",
+		pkg:  "./internal/proof", run: "^TestEpochHeads$",
+	},
+	{
+		name: "shorter log holds an old head", invariant: "I4 (Merkle epoch roots)",
+		file: "internal/proof/heads.go",
+		old: `	if h.Size > len(leaves) {
+`,
+		new: `	if h.Size > len(leaves) {
+		return nil
+	}
+	if h.Size > len(leaves) {
+`,
+		pkg: "./internal/proof", run: "^TestEpochHeads$",
+	},
+	{
+		name: "worker signs without a proof", invariant: "SP2 (verified before promoted)",
+		file: "internal/shadow/cosign.go",
+		old:  "if err := req.Head.Extends(known.Head, path); err != nil {",
+		new:  "if err := req.Head.Extends(known.Head, path); err != nil && len(path) > 9 {",
+		pkg:  "./internal/shadow", run: "^TestWorkerChecksTheProof$",
+	},
+	{
+		name: "worker lets the server begin again", invariant: "SP2 (verified before promoted)",
+		file: "internal/shadow/cosign.go",
+		old:  "if known, ok := k.heads.Heads[req.Head.Scope]; ok {",
+		new:  "if known, ok := k.heads.Heads[req.Head.Scope]; ok && req.From != 0 {",
+		pkg:  "./internal/shadow", run: "^TestWorkerChecksTheProof$",
+	},
+	{
+		name: "worker signs the heads of any server", invariant: "SP2 (verified before promoted)",
+		file: "internal/shadow/cosign.go",
+		old:  "if err := req.Head.Verify(k.Authority); err != nil {",
+		new:  "if err := req.Head.Verify(k.Authority); err != nil && req.Head.Size < 0 {",
+		pkg:  "./internal/shadow", run: "^TestWorkerChecksTheProof$",
+	},
+	{
+		name: "worker signs a head that it did not store", invariant: "SP2 (verified before promoted)",
+		file: "internal/shadow/cosign.go",
+		old:  "\tif err := k.rememberHead(req.Head); err != nil {",
+		new:  "\tif err := k.rememberHead(req.Head); err != nil && k.Log == nil {",
+		pkg:  "./internal/shadow", run: "^TestWorkerStoresHeadsFirst$",
+	},
+	{
+		name: "signature on another head counts", invariant: "SP2 (verified before promoted)",
+		file: "internal/shadow/cosign.go",
+		old:  "if err != nil || c.HeadDigest != want || c.WorkerID",
+		new:  `if err != nil || want == "" || c.WorkerID`,
+		pkg:  "./internal/shadow", run: "^TestServerChecksTheCosignature$",
+	},
+	{
+		name: "worker may stop to sign heads", invariant: "SP2 (verified before promoted)",
+		file: "internal/shadow/cosign.go",
+		old:  "} else if can || last != nil {",
+		new:  "} else if can && last != nil {",
+		pkg:  "./internal/shadow", run: "^TestWorkerCannotUnlearnToCosign$",
+	},
+	{
+		name: "promotion does not compare the history", invariant: "SP2 (verified before promoted)",
+		file: "internal/shadow/cosign.go",
+		old:  "if err := s.Head.Head.Holds(leaves); err != nil || s.Head.Head.Scope",
+		new:  "if err := s.Head.Head.Holds(leaves); err != nil && len(leaves) == 0 || s.Head.Head.Scope",
+		pkg:  "./internal/shadow", run: "^TestPromotionChecksTheHistory$",
+	},
+	{
+		name: "promotion of a verification that the verifier has not seen", invariant: "SP2 (verified before promoted)",
+		file: "internal/shadow/cosign.go",
+		old:  `	return again("its verifier has not seen this verification")`,
+		new:  "\treturn nil",
+		pkg:  "./internal/shadow", run: "^TestPromotionChecksTheHistory$",
+	},
+	{
+		name: "session stays verified without a signed head", invariant: "SP2 (verified before promoted)",
+		file: "internal/shadow/verify.go",
+		old: `		cur.State, cur.Witness = StateOpen, nil
+		return m.event(cur, "head_refused"`,
+		new: `		return m.event(cur, "head_refused"`,
+		pkg: "./internal/server", run: "^TestShadowVerifierForgeries$",
+	},
 }
 
 func repoRoot(t *testing.T) string {
