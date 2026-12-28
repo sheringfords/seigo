@@ -1,144 +1,109 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 560" width="1200" height="560" role="img" aria-labelledby="title desc">
-  <title id="title">Seigo architecture</title>
-  <desc id="desc">Agents without credentials send every write to one gate. The gate refuses it, holds it for approval, sends it once to production, or rehearses it in Shadow Production, where a signed witness and a steward come before promotion. Runs and promotions go into a signed event log.</desc>
-  <style>
-    text { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace; }
-    .t { fill: #ededed; font-size: 15px; }
-    .d { fill: #9a9a9a; font-size: 13px; }
-    .h { fill: #ededed; font-size: 15px; font-weight: 600; letter-spacing: 1.6px; }
-    .n { fill: #858585; font-size: 13px; letter-spacing: 1.6px; }
-    .g { fill: #34d399; font-size: 14px; font-weight: 600; }
-    .r { fill: #fb7185; font-size: 14px; }
-    .c { fill: #7dd3fc; font-size: 14px; }
-    .line { fill: none; stroke-width: 1.5; stroke-linejoin: round; stroke-linecap: round; }
-    .rule { stroke: #2b2b2b; stroke-width: 1; }
-  </style>
-  <rect width="1200" height="560" rx="12" fill="#141414"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 560" width="980" height="560" role="img" aria-label="Seigo isometric three-layer runtime architecture: Agents and Ephemeral Scripts on top, Seigo Execution Kernel in the middle, and Production State and Cryptographic Proof below.">
+  <defs>
+    <pattern id="isoGrid" width="60" height="34.64" patternUnits="userSpaceOnUse">
+      <path d="M0 17.32 L30 0 L60 17.32 L30 34.64 Z" fill="none" stroke="#1c1c20" stroke-width="0.8"/>
+    </pattern>
+    <style>
+      .sans { font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Helvetica, Arial, sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+      .h { fill: #f4f4f5; font-size: 16px; font-weight: 600; letter-spacing: -0.01em; }
+      .p { fill: #a1a1aa; font-size: 12.5px; }
+      .tag { fill: #71717a; font-size: 10.5px; letter-spacing: 1px; }
+      .mid-glow { animation: slabPulse 4.5s ease-in-out infinite; }
+      @keyframes slabPulse { 0%,100% { stroke-opacity: 0.75; } 50% { stroke-opacity: 1; } }
+    </style>
+  </defs>
 
-  <!-- Stage headers -->
-  <text class="n" x="40" y="44">01</text>
-  <text class="h" x="70" y="44">AGENTS</text>
-  <text class="n" x="362" y="44">02</text>
-  <text class="h" x="392" y="44">GATE</text>
-  <text class="n" x="690" y="44">03</text>
-  <text class="h" x="720" y="44">SEND OR REHEARSE</text>
-  <text class="n" x="1022" y="44">04</text>
-  <text class="h" x="1052" y="44">PRODUCTION</text>
-  <line class="rule" x1="40" y1="66" x2="1160" y2="66"/>
+  <!-- Pure Matte Background + Isometric Hairline Grid -->
+  <rect x="0" y="0" width="980" height="560" rx="14" fill="#101012"/>
+  <rect x="0" y="0" width="980" height="560" rx="14" fill="url(#isoGrid)"/>
+  <rect x="0.75" y="0.75" width="978.5" height="558.5" rx="13.5" fill="none" stroke="#242429" stroke-width="1"/>
 
-  <!-- Agents: no production credentials -->
-  <text class="t" x="40" y="147">Coding agents</text>
-  <text class="d" x="40" y="166">Claude Code, Codex, Cursor</text>
-  <path class="line" d="M 268 150 H 284 L 330 255" stroke="#8a8a8a"/>
-  <circle cx="262" cy="150" r="6" fill="#141414" stroke="#8a8a8a" stroke-width="1.5"/><circle cx="262" cy="150" r="2" fill="#8a8a8a"/>
-  <text class="t" x="40" y="217">Workflow engines</text>
-  <text class="d" x="40" y="236">Temporal, Restate</text>
-  <path class="line" d="M 268 220 H 284 L 330 255" stroke="#8a8a8a"/>
-  <circle cx="262" cy="220" r="6" fill="#141414" stroke="#8a8a8a" stroke-width="1.5"/><circle cx="262" cy="220" r="2" fill="#8a8a8a"/>
-  <text class="t" x="40" y="287">Generated programs</text>
-  <text class="d" x="40" y="306">each tool call gated</text>
-  <path class="line" d="M 268 290 H 284 L 330 255" stroke="#8a8a8a"/>
-  <circle cx="262" cy="290" r="6" fill="#141414" stroke="#8a8a8a" stroke-width="1.5"/><circle cx="262" cy="290" r="2" fill="#8a8a8a"/>
-  <text class="t" x="40" y="357">API and data agents</text>
-  <text class="d" x="40" y="376">HTTP or MCP, no repo</text>
-  <path class="line" d="M 268 360 H 284 L 330 255" stroke="#8a8a8a"/>
-  <circle cx="262" cy="360" r="6" fill="#141414" stroke="#8a8a8a" stroke-width="1.5"/><circle cx="262" cy="360" r="2" fill="#8a8a8a"/>
+  <text x="36" y="34" class="mono tag">SYSTEM TOPOLOGY · THREE-LAYER EXECUTION STACK</text>
 
-  <!-- Gate -->
-  <path class="line" d="M 330 255 L 362 135 H 588 L 620 255 L 588 375 H 362 Z" stroke="#ededed" style="fill:#1a1a1a"/>
-  <text class="t" x="475" y="164" text-anchor="middle">identity, tenant, lease</text>
-  <text class="t" x="475" y="212" text-anchor="middle">policy, limits, budget</text>
-  <line class="rule" x1="372" y1="183" x2="578" y2="183"/>
-  <text class="t" x="475" y="260" text-anchor="middle">taint and data flow</text>
-  <line class="rule" x1="372" y1="231" x2="578" y2="231"/>
-  <text class="t" x="475" y="308" text-anchor="middle">epoch and fence</text>
-  <line class="rule" x1="372" y1="279" x2="578" y2="279"/>
-  <text class="t" x="475" y="356" text-anchor="middle">durable record first</text>
-  <line class="rule" x1="372" y1="327" x2="578" y2="327"/>
-  <circle cx="330" cy="255" r="8" fill="#141414" stroke="#ededed" stroke-width="1.5"/><circle cx="330" cy="255" r="2.66667" fill="#ededed"/>
+  <!-- ==================== LAYER 3 (BOTTOM): PRODUCTION STATE ==================== -->
+  <g transform="translate(245, 360)">
+    <!-- Outer Containment Wireframe -->
+    <polygon points="0,-54 112,10 0,74 -112,10" fill="#14161a" fill-opacity="0.9" stroke="#52525b" stroke-width="1.2"/>
+    <polygon points="-112,10 0,74 0,132 -112,68" fill="#111317" fill-opacity="0.85" stroke="#52525b" stroke-width="1.2"/>
+    <polygon points="112,10 0,74 0,132 112,68" fill="#17191f" fill-opacity="0.85" stroke="#52525b" stroke-width="1.2"/>
 
-  <!-- Refused and held -->
-  <path class="line" d="M 410 375 V 430" stroke="#fb7185" stroke-dasharray="5 5"/>
-  <circle cx="410" cy="430" r="6" fill="#141414" stroke="#fb7185" stroke-width="1.5"/><circle cx="410" cy="430" r="2" fill="#fb7185"/>
-  <text class="r" x="410" y="458" text-anchor="middle">refused</text>
-  <path class="line" d="M 540 375 V 430" stroke="#8a8a8a" stroke-dasharray="5 5"/>
-  <circle cx="540" cy="430" r="6" fill="#141414" stroke="#8a8a8a" stroke-width="1.5"/><circle cx="540" cy="430" r="2" fill="#8a8a8a"/>
-  <text class="d" x="540" y="458" text-anchor="middle">held for approval</text>
+    <!-- Inner Isometric Nodes (DB, Git, APIs, Receipt Store) -->
+    <!-- Back-top node -->
+    <polygon points="0,-32 34,-12 0,8 -34,-12" fill="#23262e" stroke="#a1a1aa" stroke-width="1"/>
+    <polygon points="-34,-12 0,8 0,34 -34,14" fill="#1a1c22" stroke="#71717a" stroke-width="1"/>
+    <polygon points="34,-12 0,8 0,34 34,14" fill="#20232b" stroke="#71717a" stroke-width="1"/>
+    <!-- Left node -->
+    <polygon points="-44,-6 -10,14 -44,34 -78,14" fill="#23262e" stroke="#a1a1aa" stroke-width="1"/>
+    <polygon points="-78,14 -44,34 -44,60 -78,40" fill="#1a1c22" stroke="#71717a" stroke-width="1"/>
+    <polygon points="-10,14 -44,34 -44,60 -10,40" fill="#20232b" stroke="#71717a" stroke-width="1"/>
+    <!-- Right node -->
+    <polygon points="44,-6 78,14 44,34 10,14" fill="#23262e" stroke="#a1a1aa" stroke-width="1"/>
+    <polygon points="10,14 44,34 44,60 10,40" fill="#1a1c22" stroke="#71717a" stroke-width="1"/>
+    <polygon points="78,14 44,34 44,60 78,40" fill="#20232b" stroke="#71717a" stroke-width="1"/>
+    <!-- Front node -->
+    <polygon points="0,20 34,40 0,60 -34,40" fill="#282b34" stroke="#d4d4d8" stroke-width="1.1"/>
+    <polygon points="-34,40 0,60 0,86 -34,66" fill="#1c1f26" stroke="#a1a1aa" stroke-width="1"/>
+    <polygon points="34,40 0,60 0,86 34,66" fill="#23262e" stroke="#a1a1aa" stroke-width="1"/>
+  </g>
 
-  <!-- Path A: direct write -->
-  <path class="line" d="M 620 255 L 660 150 H 985 L 1022 255" stroke="#ededed"/>
-  <text class="t" x="690" y="138">Direct write</text>
-  <text class="d" x="690" y="172">sent once, credential added here</text>
+  <!-- ==================== LAYER 2 (MIDDLE): SEIGO EXECUTION KERNEL ==================== -->
+  <g transform="translate(245, 240)">
+    <!-- Lower stacked plates -->
+    <polygon points="0,-46 112,18 0,82 -112,18" fill="#1a1312" stroke="#ff5e3a" stroke-opacity="0.4" stroke-width="1.1"/>
+    <polygon points="0,-58 112,6 0,70 -112,6" fill="#221614" stroke="#ff5e3a" stroke-opacity="0.6" stroke-width="1.2"/>
+    <!-- Primary Kernel Slab -->
+    <polygon points="0,-70 112,-6 0,58 -112,-6" fill="#2b1815" stroke="#ff5e3a" stroke-width="1.8" class="mid-glow"/>
+    <polygon points="-112,-6 0,58 0,68 -112,4" fill="#1f110f" stroke="#ff5e3a" stroke-width="1.2"/>
+    <polygon points="112,-6 0,58 0,68 112,4" fill="#271411" stroke="#ff5e3a" stroke-width="1.2"/>
+    <!-- Center Hexagonal Kernel Emblem -->
+    <polygon points="0,-24 24,-10 24,4 0,18 -24,4 -24,-10" fill="none" stroke="#ff5e3a" stroke-width="2.4"/>
+    <polygon points="0,-13 12,-6 12,1 0,8 -12,1 -12,-6" fill="#ff5e3a"/>
+  </g>
 
-  <!-- Path B: Shadow Production -->
-  <path class="line" d="M 620 255 L 660 330 H 690" stroke="#7dd3fc"/>
-  <path class="line" d="M 890 330 H 932" stroke="#7dd3fc"/>
-  <path class="line" d="M 700 245 H 880 Q 890 245 890 255 V 405 Q 890 415 880 415 H 700 Q 690 415 690 405 V 255 Q 690 245 700 245 Z" stroke="#7dd3fc" style="fill:#1a1a1a"/>
-  <text class="c" x="690" y="230">Shadow Production</text>
-  <text class="t" x="706" y="273">Code</text>
-  <text class="d" x="706" y="292">merged with main</text>
-  <text class="t" x="706" y="328">Database</text>
-  <text class="d" x="706" y="347">cloned and migrated</text>
-  <line class="rule" x1="700" y1="306" x2="880" y2="306"/>
-  <text class="t" x="706" y="383">Traffic</text>
-  <text class="d" x="706" y="402">replayed, compared</text>
-  <line class="rule" x1="700" y1="361" x2="880" y2="361"/>
-  <path class="line" d="M 790 415 V 430" stroke="#fb7185" stroke-dasharray="5 5"/>
-  <circle cx="790" cy="430" r="6" fill="#141414" stroke="#fb7185" stroke-width="1.5"/><circle cx="790" cy="430" r="2" fill="#fb7185"/>
-  <text class="r" x="790" y="458" text-anchor="middle">check failed: production unchanged</text>
+  <!-- ==================== LAYER 1 (TOP): AGENTS & EPHEMERAL CODE ==================== -->
+  <g transform="translate(245, 118)">
+    <!-- 4 Isometric Blocks -->
+    <!-- Top cube -->
+    <polygon points="0,-64 46,-38 0,-12 -46,-38" fill="#232327" stroke="#e4e4e7" stroke-width="1.2"/>
+    <polygon points="-46,-38 0,-12 0,18 -46,-8" fill="#18181b" stroke="#a1a1aa" stroke-width="1.1"/>
+    <polygon points="46,-38 0,-12 0,18 46,-8" fill="#1e1e22" stroke="#a1a1aa" stroke-width="1.1"/>
+    <!-- Left cube -->
+    <polygon points="-50,-35 -4,-9 -50,17 -96,-9" fill="#232327" stroke="#e4e4e7" stroke-width="1.2"/>
+    <polygon points="-96,-9 -50,17 -50,47 -96,21" fill="#18181b" stroke="#a1a1aa" stroke-width="1.1"/>
+    <polygon points="-4,-9 -50,17 -50,47 -4,21" fill="#1e1e22" stroke="#a1a1aa" stroke-width="1.1"/>
+    <!-- Right cube -->
+    <polygon points="50,-35 96,-9 50,17 4,-9" fill="#232327" stroke="#e4e4e7" stroke-width="1.2"/>
+    <polygon points="4,-9 50,17 50,47 4,21" fill="#18181b" stroke="#a1a1aa" stroke-width="1.1"/>
+    <polygon points="96,-9 50,17 50,47 96,21" fill="#1e1e22" stroke="#a1a1aa" stroke-width="1.1"/>
+    <!-- Front cube -->
+    <polygon points="0,-6 46,20 0,46 -46,20" fill="#2a2a30" stroke="#f4f4f5" stroke-width="1.3"/>
+    <polygon points="-46,20 0,46 0,76 -46,50" fill="#1b1b1f" stroke="#d4d4d8" stroke-width="1.1"/>
+    <polygon points="46,20 0,46 0,76 46,50" fill="#222227" stroke="#d4d4d8" stroke-width="1.1"/>
+  </g>
 
-  <!-- Witness and promotion -->
-  <path class="line" d="M 966 330 H 985 L 1022 255" stroke="#34d399"/>
-  <circle cx="950" cy="330" r="16" fill="#141414" stroke="#34d399" stroke-width="1.5"/><circle cx="950" cy="330" r="5.33333" fill="#34d399"/>
-  <text class="g" x="950" y="370" text-anchor="middle">signed</text>
-  <text class="g" x="950" y="387" text-anchor="middle">witness</text>
-  <text class="d" x="950" y="408" text-anchor="middle">steward</text>
-  <text class="d" x="950" y="424" text-anchor="middle">promotes</text>
+  <!-- ==================== RIGHT CALLOUTS ==================== -->
+  <!-- Callout 1: Agents -->
+  <circle cx="430" cy="108" r="4.5" fill="#e4e4e7"/>
+  <line x1="435" y1="108" x2="462" y2="108" stroke="#e4e4e7" stroke-width="1.5"/>
+  <text x="476" y="113" class="sans h">Agents &amp; Ephemeral Scripts</text>
+  <text x="476" y="138" class="sans p">Coding agents, MCP clients, and throwaway scripts</text>
+  <text x="476" y="157" class="sans p">propose writes over HTTP or stdio. They hold zero</text>
+  <text x="476" y="176" class="sans p">production credentials and cannot bypass rules.</text>
 
-  <!-- Production -->
-  <path class="line" d="M 1022 255 L 1050 185 H 1064" stroke="#34d399"/>
-  <circle cx="1070" cy="185" r="6" fill="#141414" stroke="#34d399" stroke-width="1.5"/><circle cx="1070" cy="185" r="2" fill="#34d399"/>
-  <text class="t" x="1088" y="190">Git</text>
-  <path class="line" d="M 1022 255 L 1050 255 H 1064" stroke="#34d399"/>
-  <circle cx="1070" cy="255" r="6" fill="#141414" stroke="#34d399" stroke-width="1.5"/><circle cx="1070" cy="255" r="2" fill="#34d399"/>
-  <text class="t" x="1088" y="260">Databases</text>
-  <path class="line" d="M 1022 255 L 1050 325 H 1064" stroke="#34d399"/>
-  <circle cx="1070" cy="325" r="6" fill="#141414" stroke="#34d399" stroke-width="1.5"/><circle cx="1070" cy="325" r="2" fill="#34d399"/>
-  <text class="t" x="1088" y="330">APIs, MCP</text>
-  <circle cx="1022" cy="255" r="8" fill="#141414" stroke="#34d399" stroke-width="1.5"/><circle cx="1022" cy="255" r="2.66667" fill="#34d399"/>
-  <circle cx="620" cy="255" r="8" fill="#141414" stroke="#ededed" stroke-width="1.5"/><circle cx="620" cy="255" r="2.66667" fill="#ededed"/>
+  <!-- Callout 2: Seigo Kernel -->
+  <circle cx="430" cy="242" r="4.5" fill="#ff5e3a"/>
+  <line x1="435" y1="242" x2="462" y2="242" stroke="#ff5e3a" stroke-width="1.8"/>
+  <text x="476" y="247" class="sans h">Seigo Execution &amp; Authority Kernel</text>
+  <text x="476" y="272" class="sans p">One Go binary (3 direct deps, zero LLMs). Evaluates</text>
+  <text x="476" y="291" class="sans p">pure policy in 1.6 us, enforces single-use permits and</text>
+  <text x="476" y="310" class="sans p">fencing, and rehearses changes in Shadow Production.</text>
 
-  <!-- Evidence rail -->
-  <line class="rule" x1="40" y1="496" x2="1160" y2="496"/>
-  <line class="rule" x1="40" y1="496" x2="40" y2="506"/>
-  <line class="rule" x1="80" y1="496" x2="80" y2="501"/>
-  <line class="rule" x1="120" y1="496" x2="120" y2="501"/>
-  <line class="rule" x1="160" y1="496" x2="160" y2="501"/>
-  <line class="rule" x1="200" y1="496" x2="200" y2="506"/>
-  <line class="rule" x1="240" y1="496" x2="240" y2="501"/>
-  <line class="rule" x1="280" y1="496" x2="280" y2="501"/>
-  <line class="rule" x1="320" y1="496" x2="320" y2="501"/>
-  <line class="rule" x1="360" y1="496" x2="360" y2="506"/>
-  <line class="rule" x1="400" y1="496" x2="400" y2="501"/>
-  <line class="rule" x1="440" y1="496" x2="440" y2="501"/>
-  <line class="rule" x1="480" y1="496" x2="480" y2="501"/>
-  <line class="rule" x1="520" y1="496" x2="520" y2="506"/>
-  <line class="rule" x1="560" y1="496" x2="560" y2="501"/>
-  <line class="rule" x1="600" y1="496" x2="600" y2="501"/>
-  <line class="rule" x1="640" y1="496" x2="640" y2="501"/>
-  <line class="rule" x1="680" y1="496" x2="680" y2="506"/>
-  <line class="rule" x1="720" y1="496" x2="720" y2="501"/>
-  <line class="rule" x1="760" y1="496" x2="760" y2="501"/>
-  <line class="rule" x1="800" y1="496" x2="800" y2="501"/>
-  <line class="rule" x1="840" y1="496" x2="840" y2="506"/>
-  <line class="rule" x1="880" y1="496" x2="880" y2="501"/>
-  <line class="rule" x1="920" y1="496" x2="920" y2="501"/>
-  <line class="rule" x1="960" y1="496" x2="960" y2="501"/>
-  <line class="rule" x1="1000" y1="496" x2="1000" y2="506"/>
-  <line class="rule" x1="1040" y1="496" x2="1040" y2="501"/>
-  <line class="rule" x1="1080" y1="496" x2="1080" y2="501"/>
-  <line class="rule" x1="1120" y1="496" x2="1120" y2="501"/>
-  <line class="rule" x1="1160" y1="496" x2="1160" y2="506"/>
-  <text class="c" x="40" y="533">SIGNED EVENT LOG</text>
-  <text class="d" x="1160" y="533" text-anchor="end">runs and promotions are hash-chained and can be checked offline</text>
+  <!-- Callout 3: Production State -->
+  <circle cx="430" cy="396" r="4.5" fill="#a1a1aa"/>
+  <line x1="435" y1="396" x2="462" y2="396" stroke="#a1a1aa" stroke-width="1.5"/>
+  <text x="476" y="401" class="sans h">Production State &amp; Offline Proof</text>
+  <text x="476" y="426" class="sans p">PostgreSQL, Git repositories, and external APIs receive</text>
+  <text x="476" y="445" class="sans p">each approved write once. Every decision leaves an</text>
+  <text x="476" y="464" class="sans p">Ed25519 + Merkle receipt anyone can verify offline.</text>
 </svg>
