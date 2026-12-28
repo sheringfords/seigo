@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/sheringfords/seigo/internal/permit"
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/protocol"
 	"github.com/sheringfords/seigo/internal/store"
@@ -32,7 +33,6 @@ import (
 
 const (
 	approvalTokenType       = "seigo.approval.v1"
-	approvalTokenNamespace  = "approval_tokens"
 	approvalTokenDefaultTTL = 15 * time.Minute
 	approvalTokenMaxTTL     = 24 * time.Hour
 	approvalTokenClockSkew  = 2 * time.Minute
@@ -179,21 +179,8 @@ func (s *Server) verifyApprovalToken(ctx context.Context, token string, run stor
 	return p, nil
 }
 
-var errApprovalTokenReused = errors.New("approval token already used")
-
-// consumeApprovalToken marks the jti used, atomically: a second consume of
-// the same jti fails, whichever process or replica attempts it.
-func (s *Server) consumeApprovalToken(ctx context.Context, p approvalTokenPayload) error {
-	return s.store.UpdateKV(ctx, approvalTokenNamespace, p.JTI, func(_ []byte, exists bool) ([]byte, error) {
-		if exists {
-			return nil, errApprovalTokenReused
-		}
-		return json.Marshal(map[string]string{"run_id": p.RunID, "approver": p.Approver, "consumed_at": s.nowUTC()})
-	})
-}
-
 func (s *Server) writeApprovalTokenError(w http.ResponseWriter, err error) {
-	if errors.Is(err, errApprovalTokenReused) {
+	if errors.Is(err, permit.ErrUsed) {
 		writeProblem(w, http.StatusConflict, problemTypeApprovalTokenReused, "Approval Token Already Used",
 			"this approval token was already consumed; mint a new one", map[string]any{"error": "approval_token_reused"})
 		return
@@ -258,31 +245,32 @@ func (s *Server) handleApprovalToken(w http.ResponseWriter, r *http.Request) {
 
 // redeemApprovalToken verifies (or, when token is empty, mints) the token
 // for this approval, consumes its jti once, and appends a signed event
-// naming the token. It writes the error response and returns false when
-// the approval must not proceed.
-func (s *Server) redeemApprovalToken(w http.ResponseWriter, r *http.Request, run store.RunRecord, actor, token string) bool {
+// naming the token. It returns the permit that the approval needs to go on, or
+// nil when it has written the error response.
+func (s *Server) redeemApprovalToken(w http.ResponseWriter, r *http.Request, run store.RunRecord, actor, token string) *permit.ApprovalPermit {
 	minted := false
 	if strings.TrimSpace(token) == "" {
 		t, _, err := s.mintApprovalToken(r.Context(), run, actor, 0)
 		if err != nil {
 			s.writeApprovalTokenError(w, err)
-			return false
+			return nil
 		}
 		token, minted = t, true
 	}
 	p, err := s.verifyApprovalToken(r.Context(), token, run, actor)
+	var approval *permit.ApprovalPermit
 	if err == nil {
-		err = s.consumeApprovalToken(r.Context(), p)
+		approval, err = permit.Redeem(r.Context(), s.store, permit.Approval{TokenID: p.JTI, RunID: p.RunID, InputHash: p.InputHash, Approver: p.Approver, Now: s.nowUTC()})
 	}
 	if err != nil {
 		s.writeApprovalTokenError(w, err)
-		return false
+		return nil
 	}
 	if _, err := s.store.AppendEvent(r.Context(), s.identity, proofEventApprovalToken(run, actor, p, minted, s.nowUTC())); err != nil {
 		s.internalError(w, "persist approval token event", err, nil)
-		return false
+		return nil
 	}
-	return true
+	return approval
 }
 
 func proofEventApprovalToken(run store.RunRecord, actor string, p approvalTokenPayload, minted bool, now string) proof.Event {

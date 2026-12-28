@@ -14,6 +14,7 @@ import (
 	"github.com/sheringfords/seigo/internal/engine"
 	"github.com/sheringfords/seigo/internal/feedback"
 	"github.com/sheringfords/seigo/internal/guard"
+	"github.com/sheringfords/seigo/internal/permit"
 	"github.com/sheringfords/seigo/internal/policy"
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/protocol"
@@ -120,8 +121,8 @@ func (p *Proxy) resumeHeld(
 	p.markActive(run.ID)
 	defer p.unmarkActive(run.ID)
 	// No circuit limit: the person decided about this one call.
-	gen, claimed, err := p.store.ClaimDispatchLease(ctx, run.ID, engine.StateAwaitingApproval, p.ownerID, leaseExp, p.nowUTC())
-	if err != nil || !claimed {
+	claim, err := permit.Dispatch(ctx, p.store, &run, engine.StateAwaitingApproval, permit.Lease{Owner: p.ownerID, ExpiresAt: leaseExp, Now: p.nowUTC()})
+	if err != nil || claim == nil {
 		p.guards.AbortFence(fenceTok)
 		if rErr := refund(); rErr != nil && err == nil {
 			err = rErr
@@ -132,9 +133,8 @@ func (p *Proxy) resumeHeld(
 		return toolErrorResponse(reqID, map[string]any{"error": feedback.CodeInFlight, "run_id": run.ID})
 	}
 	_ = p.guards.RecordProvenance(run.ID, req)
-	run.State, run.DispatchPID, run.DispatchOwner = engine.StateDispatched, os.Getpid(), p.ownerID
-	run.DispatchGeneration, run.LeaseExpiresAt = gen, leaseExp
-	return p.forwardClaimedCall(ctx, reqID, run, params, rawLine, roundTrip, fenceTok)
+	run.DispatchPID = os.Getpid()
+	return p.forwardClaimedCall(ctx, reqID, run, claim, params, rawLine, roundTrip, fenceTok)
 }
 
 const jsonRPCErrorReason = "downstream MCP returned JSON-RPC error "
