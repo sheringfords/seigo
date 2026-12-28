@@ -229,7 +229,8 @@ Reproduce locally:
 ```bash
 make sim
 go run ./cmd/seigo-sim --dst --seed 20260301 --steps 200
-go vet ./... && go test -race -count=1 ./...
+make race       # every test with the race detector, without the C code of SQLite
+make race-full  # with it
 ```
 
 ### Speed

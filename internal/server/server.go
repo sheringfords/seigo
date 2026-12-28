@@ -136,6 +136,8 @@ type Server struct {
 	auth              AuthConfig
 	maxBodyBytes      int64
 	ownerID           string
+	// after is time.After. Tests replace it to see how long an event stream waits.
+	after func(time.Duration) <-chan time.Time
 	// pendingStaleAfter bounds how long a crashed creator can hold a key in PENDING.
 	pendingStaleAfter time.Duration
 	workDir           string
@@ -248,6 +250,7 @@ func New(opts Options) *Server {
 		insecure:      opts.InsecureLocalDev && !opts.Auth.Enabled() && !opts.RequireDPoP,
 		maxBodyBytes:  maxBody,
 		ownerID:       ownerID,
+		after:         time.After,
 		pendingStaleAfter: func() time.Duration {
 			if opts.PendingStaleAfter > 0 {
 				return opts.PendingStaleAfter
@@ -1037,14 +1040,12 @@ func (s *Server) handleEventsSSE(w http.ResponseWriter, r *http.Request) {
 	flusher.Flush()
 
 	const sseBatch, ssePoll = 100, 300 * time.Millisecond
-	ticker := time.NewTicker(ssePoll)
-	defer ticker.Stop()
-	behind := false
+	wait := ssePoll
 	for {
 		select {
 		case <-r.Context().Done():
 			return
-		case <-ticker.C:
+		case <-s.after(wait):
 			events, err := s.store.ListEventsSince(r.Context(), cursor, sseBatch)
 			if err != nil {
 				errPayload, _ := json.Marshal(map[string]any{"error": s.hideError("read the events", err), "cursor": cursor})
@@ -1053,12 +1054,9 @@ func (s *Server) handleEventsSSE(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			// A full batch may have more behind it: read on without waiting.
+			wait = ssePoll
 			if len(events) == sseBatch {
-				ticker.Reset(time.Millisecond)
-				behind = true
-			} else if behind {
-				ticker.Reset(ssePoll)
-				behind = false
+				wait = 0
 			}
 			for _, se := range events {
 				cursor = se.ID

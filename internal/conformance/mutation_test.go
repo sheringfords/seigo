@@ -5,7 +5,9 @@
 // modified. Every mutant first checks that its target text occurs exactly
 // once (a refactor that moves the guard makes the mutant fail loudly rather
 // than silently test nothing), then runs the oracle test unmutated (control,
-// must pass) and mutated (must fail).
+// must pass) and mutated (must fail). Mutants with the same oracle share the
+// control. SEIGO_MUTATION_SINCE=<git ref> runs only the mutants that the changes
+// since that commit can concern (`make mutants-changed`).
 //
 // The DST harness carries one more mutant of its own ("probe_always_absent",
 // sim.TestT15_ReplayTwiceAndMinimizeFailingSchedule).
@@ -19,6 +21,7 @@ import (
 	"encoding/json"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -4692,6 +4695,13 @@ var mutants = []mutant{
 		new:  "",
 		pkg:  "./internal/server", run: "^TestSessionReadsItsOwnWrite$",
 	},
+	{
+		name: "wait behind a full batch of events", invariant: "liveness",
+		file: "internal/server/server.go",
+		old:  "\t\t\t\twait = 0\n",
+		new:  "",
+		pkg:  "./internal/server", run: "^TestEventStreamKeepsUpWithABusyTenant$",
+	},
 }
 
 func repoRoot(t *testing.T) string {
@@ -4715,6 +4725,64 @@ func goTest(t *testing.T, root, pkg, run, overlay string) (bool, string) {
 	cmd.Stdout, cmd.Stderr = &out, &out
 	err := cmd.Run()
 	return err == nil, out.String()
+}
+
+// changedSince returns the files of the working tree, committed or not, that
+// differ from where this branch left ref.
+func changedSince(t *testing.T, root, ref string) []string {
+	t.Helper()
+	git := func(args ...string) []string {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = root
+		out, err := cmd.Output()
+		if err != nil {
+			t.Fatalf("git %v: %v", args, err)
+		}
+		return strings.FieldsFunc(string(out), func(r rune) bool { return r == 0 || r == '\n' })
+	}
+	base := git("merge-base", ref, "HEAD")
+	return append(git("diff", "--name-only", "--no-renames", "-z", base[0]), git("ls-files", "--others", "--exclude-standard", "-z")...)
+}
+
+// concernedBy returns the mutants of a changed file, those whose oracle is in a
+// package with a changed test, and all of them if the module's dependencies or
+// this suite changed. It is a screen for work in progress: a change elsewhere can
+// weaken an oracle too, and only the whole suite shows that.
+func concernedBy(mutants []mutant, changed []string) []mutant {
+	files, tests := map[string]bool{}, map[string]bool{}
+	for _, file := range changed {
+		switch file {
+		case "go.mod", "go.sum", "internal/conformance/mutation_test.go":
+			return mutants
+		}
+		files[file] = true
+		if strings.HasSuffix(file, "_test.go") {
+			tests["./"+path.Dir(file)] = true
+		}
+	}
+	var concerned []mutant
+	for _, m := range mutants {
+		if files[m.file] || tests[m.pkg] {
+			concerned = append(concerned, m)
+		}
+	}
+	return concerned
+}
+
+func TestMutantsConcernedByAChange(t *testing.T) {
+	all := []mutant{{name: "a", file: "x/a.go", pkg: "./x"}, {name: "b", file: "x/b.go", pkg: "./y"}, {name: "c", file: "z/c.go", pkg: "./z"}}
+	for changed, want := range map[string]string{
+		"x/a.go": "a", "x/b.go": "b", "x/some_test.go": "a", "y/y_test.go": "b", "docs/z.md": "", "go.sum": "abc",
+		"internal/conformance/mutation_test.go": "abc", "x/a.go z/c.go": "ac", "": "",
+	} {
+		got := ""
+		for _, m := range concernedBy(all, strings.Fields(changed)) {
+			got += m.name
+		}
+		if got != want {
+			t.Errorf("%q concerns %q, want %q", changed, got, want)
+		}
+	}
 }
 
 // A mutant whose target moved tests nothing. This finds it without the suite.
@@ -4745,6 +4813,20 @@ func TestMutantsAreKilled(t *testing.T) {
 		t.Skip("set SEIGO_MUTATION=1 to run the mutation suite")
 	}
 	root := repoRoot(t)
+	mutants := mutants
+	if since := os.Getenv("SEIGO_MUTATION_SINCE"); since != "" {
+		changed := changedSince(t, root, since)
+		mutants = concernedBy(mutants, changed)
+		t.Logf("%d mutants concern the %d files that changed since %s", len(mutants), len(changed), since)
+	}
+	// Mutants with the same oracle share its control. The tree does not change
+	// while the suite runs, so a second control says nothing new.
+	type oracle struct{ pkg, run string }
+	type verdict struct {
+		ok  bool
+		out string
+	}
+	controls := map[oracle]verdict{}
 	for _, m := range mutants {
 		m := m
 		t.Run(m.name, func(t *testing.T) {
@@ -4764,7 +4846,12 @@ func TestMutantsAreKilled(t *testing.T) {
 				}
 				mut = strings.Replace(mut, e[0], e[1], 1)
 			}
-			ok, out := goTest(t, root, m.pkg, m.run, "")
+			control, known := controls[oracle{m.pkg, m.run}]
+			if !known {
+				control.ok, control.out = goTest(t, root, m.pkg, m.run, "")
+				controls[oracle{m.pkg, m.run}] = control
+			}
+			ok, out := control.ok, control.out
 			if !ok || !strings.Contains(out, "--- PASS") || strings.Contains(out, "no tests to run") {
 				t.Fatalf("control: oracle %s did not run and pass on unmutated code:\n%s", m.run, out)
 			}

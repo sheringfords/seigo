@@ -175,6 +175,16 @@ same key as the HTTP-MCP route (§2.12).
 - runs it mutated, which must fail. Programs that a test builds and starts are
   mutated as well.
 
+Mutants with the same oracle share its unmutated run. `make mutants` runs all of them, and
+only that is the proof. `make mutants-changed` runs those whose file, or a test in the package of
+their oracle, changed since `origin/main`. A change elsewhere can weaken an oracle too.
+
+`make race` and CI leave the C code of SQLite, translated to Go, out of the race detector, and nothing
+else: `conformance.TestRaceFlagsKeepTheDetector` has a data race in `internal/store` that these flags must
+find. The release workflow runs the detector on SQLite too. Tests of `internal/server` that are not
+about crashes or corruption open their database with `store.OpenTestCopy`, which does not sync. It
+returns an error in a program that is no test (`store.TestOpenTestCopyNeedsATest`).
+
 | Mutant | Invariant | Oracle that must fail |
 |---|---|---|
 | Remove the dispatch fence (owner + generation CAS) | I3 | `store.TestBackendContractSQLite` |
