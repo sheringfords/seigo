@@ -493,3 +493,96 @@ func TestQueueWithCoDel(t *testing.T) {
 		t.Logf("%d served, %d turned away, %d waiting at the end of the storm", len(served), shed, n)
 	})
 }
+
+// flakyBus tells of releases, but its first connections break at once.
+type flakyBus struct {
+	store.Backend
+	breaks int
+	names  chan string
+
+	mu               sync.Mutex
+	connected, ended int
+}
+
+func (b *flakyBus) NotifyLock(_ context.Context, name string) error {
+	b.names <- name
+	return nil
+}
+
+func (b *flakyBus) ListenLocks(ctx context.Context, free func(string)) error {
+	b.mu.Lock()
+	b.connected++
+	broken := b.connected <= b.breaks
+	b.mu.Unlock()
+	if broken {
+		return errors.New("connection reset")
+	}
+	defer func() {
+		b.mu.Lock()
+		b.ended++
+		b.mu.Unlock()
+	}()
+	for {
+		select {
+		case name := <-b.names:
+			free(name)
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
+func (b *flakyBus) counts() (connected, ended int) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.connected, b.ended
+}
+
+// A server that lost its connection listens again while the same call still waits, and
+// stops when nobody waits.
+func TestListensAgainAfterABrokenConnection(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	bus := &flakyBus{Backend: st, breaks: 2, names: make(chan string, 10)}
+	c := concurrency.NewControllerWithBackend(bus)
+	// No timer of the line ever fires, so only the bus can wake the call.
+	c.UseClock(time.Now, func(time.Duration) <-chan time.Time { return nil })
+	c.UseQueue(withDefaults(concurrency.QueueOptions{}))
+	other := concurrency.NewControllerWithBackend(bus)
+	other.UseQueue(withDefaults(concurrency.QueueOptions{}))
+	held := mustAcquire(t, other, by(0), time.Minute, "k")
+
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	got := make(chan error, 1)
+	go func() {
+		toks, err := c.AcquireAll(ctx, by(1), locks("k"), time.Minute)
+		if err == nil {
+			err = c.Abort(toks[0])
+		}
+		got <- err
+	}()
+	waiting(t, c, 1)
+	for n := 0; n != 3 && ctx.Err() == nil; n, _ = bus.counts() {
+		time.Sleep(time.Millisecond)
+	}
+	if _, err := other.Commit(held[0]); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-got; err != nil {
+		t.Fatalf("nobody woke the call: %v", err)
+	}
+	for ended := 0; ended == 0; _, ended = bus.counts() {
+		if ctx.Err() != nil {
+			t.Fatal("it still listens although nobody waits")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	time.Sleep(300 * time.Millisecond) // longer than the first pause
+	if n, ended := bus.counts(); n != 3 || ended != 1 {
+		t.Fatalf("%d connections, %d ended", n, ended)
+	}
+}

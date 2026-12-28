@@ -398,6 +398,12 @@ func lockName(key string) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// The pauses before a server listens again after its connection broke.
+const (
+	listenAgain     = 100 * time.Millisecond
+	listenAgainMost = 5 * time.Second
+)
+
 // listen hears of the releases of other processes while somebody waits here.
 func (c *Controller) listen() {
 	bus, ok := c.be.(lockBus)
@@ -414,7 +420,18 @@ func (c *Controller) listen() {
 	q.unlisten = cancel
 	go func() {
 		defer cancel()
-		// Without it the first in line still looks at the lock from time to time.
-		_ = bus.ListenLocks(ctx, func(name string) { q.wake(func(key string) bool { return lockName(key) == name }) })
+		// While the connection is broken, the first in line still looks at the lock from
+		// time to time.
+		for pause := listenAgain; ctx.Err() == nil; pause = min(2*pause, listenAgainMost) {
+			begun := time.Now()
+			_ = bus.ListenLocks(ctx, func(name string) { q.wake(func(key string) bool { return lockName(key) == name }) })
+			if time.Since(begun) > listenAgainMost { // it worked for a while
+				pause = listenAgain
+			}
+			select {
+			case <-ctx.Done():
+			case <-time.After(pause):
+			}
+		}
 	}()
 }
