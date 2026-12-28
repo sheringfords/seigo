@@ -18,8 +18,8 @@ import (
 	"time"
 
 	"github.com/sheringfords/seigo/internal/admission"
-	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/proof"
+	"github.com/sheringfords/seigo/internal/statedir"
 	"github.com/sheringfords/seigo/internal/store"
 )
 
@@ -83,7 +83,7 @@ func cmdManifest(args []string) int {
 		}
 		return operatorJSON(method, *base, path, body)
 	}
-	dir := config.ResolveStateDir(workDir(), resolveStateFlag(*state)).Dir
+	dir := statedir.Resolve(workDir(), resolveStateFlag(*state)).Dir
 	be, _, err := store.OpenBackend(context.Background(), dir, "")
 	if err != nil {
 		return txFail(err)

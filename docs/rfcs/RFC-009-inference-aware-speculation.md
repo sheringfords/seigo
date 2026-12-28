@@ -113,6 +113,11 @@ A hint is neither an SLA nor a retry schedule. `fast_fenced` does not imply
 permission to cache, safe re-execution, successful external delivery, or a receipt.
 Changing a hint must never change effect authorization or execution state.
 
+A hint that comes back in a request is what the caller says, and any caller can say
+it. An adapter must not serve a turn ahead of others for it unless the caller has shown
+that it may: `seigo inference serve` wants a token for that and otherwise treats
+`fast_fenced` as no preference. The Seigo server itself acts on no wait class in a request.
+
 An inference adapter can use the hint with its own residency budget:
 
 * `fast_fenced`: consider a short bounded KV retention interval when the predicted

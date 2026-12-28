@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"slices"
@@ -20,6 +21,7 @@ import (
 	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/guard"
 	"github.com/sheringfords/seigo/internal/identity"
+	"github.com/sheringfords/seigo/internal/permit"
 	"github.com/sheringfords/seigo/internal/policy"
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/reconcile"
@@ -202,6 +204,23 @@ func (e *Engine) GetRun(ctx context.Context, runID string) (*store.RunRecord, er
 	return run, nil
 }
 
+// Abandoned reports whether nobody holds the DISPATCHED run any more. On local
+// SQLite an owner whose process is provably dead (SIGKILL) has given it up at
+// once. Otherwise the lease decides: the owner can be on another host, or be
+// another part of this process.
+func Abandoned(be store.Backend, run store.RunRecord, now time.Time) bool {
+	otherPID := run.DispatchPID > 0 && run.DispatchPID != os.Getpid()
+	if _, local := be.(*store.Store); local && otherPID && !isProcessAlive(run.DispatchPID) {
+		return true
+	}
+	if run.LeaseExpiresAt != "" {
+		exp, err := time.Parse(time.RFC3339Nano, run.LeaseExpiresAt)
+		return err != nil || !now.Before(exp)
+	}
+	// A row of an older version has only the PID.
+	return !otherPID || !isProcessAlive(run.DispatchPID)
+}
+
 // recoverIfStaleDispatched detects if the dispatching worker crashed while this Run
 // was in DISPATCHED state and atomically transitions it to UNCERTAIN.
 func (e *Engine) recoverIfStaleDispatched(ctx context.Context, run *store.RunRecord) error {
@@ -211,18 +230,7 @@ func (e *Engine) recoverIfStaleDispatched(ctx context.Context, run *store.RunRec
 	if e.isActiveInProcess(run.ID) {
 		return nil
 	}
-	// On local SQLite, if the owning OS process is provably dead (e.g. SIGKILL),
-	// recover immediately even before lease_expires_at elapses. On distributed
-	// PostgreSQL (different hosts/containers), respect lease_expires_at.
-	_, isLocalSQLite := e.Store.(*store.Store)
-	if isLocalSQLite && run.DispatchPID > 0 && run.DispatchPID != os.Getpid() && !isProcessAlive(run.DispatchPID) {
-		// Local process is dead; proceed to recover DISPATCHED -> UNCERTAIN.
-	} else if run.LeaseExpiresAt != "" {
-		if exp, err := time.Parse(time.RFC3339Nano, run.LeaseExpiresAt); err == nil && time.Now().UTC().Before(exp) {
-			return nil
-		}
-	} else if run.DispatchPID > 0 && run.DispatchPID != os.Getpid() && isProcessAlive(run.DispatchPID) {
-		// Legacy PID-only row: another live OS process is actively dispatching this run.
+	if !Abandoned(e.Store, *run, time.Now()) {
 		return nil
 	}
 
@@ -785,13 +793,13 @@ func (e *Engine) controlledRetry(
 	authEv.TimestampUTC = now
 
 	e.markActive(existing.ID)
-	gen, claimed, err := e.Store.ClaimAbsentRetryLease(ctx, e.Identity, existing.ID, e.ownerID, leaseExp, now, maxAutoRetries, authEv)
+	claim, err := permit.Retry(ctx, e.Store, e.Identity, &existing, permit.Lease{Owner: e.ownerID, ExpiresAt: leaseExp, Now: now}, maxAutoRetries, authEv)
 	if err != nil {
 		e.unmarkActive(existing.ID)
 		e.guardKernel().AbortFence(fenceTok)
 		return nil, fmt.Errorf("claim controlled retry: %w", err)
 	}
-	if !claimed {
+	if claim == nil {
 		e.unmarkActive(existing.ID)
 		e.guardKernel().AbortFence(fenceTok)
 		refreshed, err := e.Store.GetRunByID(ctx, existing.ID)
@@ -814,15 +822,11 @@ func (e *Engine) controlledRetry(
 	}
 	defer e.unmarkActive(existing.ID)
 
-	existing.State = StateDispatched
 	existing.DispatchPID = pid
-	existing.DispatchOwner = e.ownerID
-	existing.DispatchGeneration = gen
-	existing.LeaseExpiresAt = leaseExp
 	existing.RetryCount++
 	existing.ErrorSummary = ""
 	existing.UpdatedAt = now
-	res, err := e.dispatchClaimed(ctx, existing, act, renderedCmd, renderedVerify, actor, fenceTok)
+	res, err := e.dispatchClaimed(ctx, existing, claim, act, renderedCmd, renderedVerify, actor, fenceTok)
 	if res != nil {
 		res.RetriedAfterAbsent = true
 		res.ProbeResult = probeRes
@@ -875,7 +879,7 @@ func (e *Engine) claimAndDispatch(
 	// Mark active BEFORE claiming DISPATCHED so a concurrent in-process caller
 	// seeing DISPATCHED immediately knows this run is live, not crashed.
 	e.markActive(run.ID)
-	gen, claimed, err := e.Store.ClaimDispatchLease(ctx, run.ID, expectedFromState, e.ownerID, leaseExp, now, e.circuitLimits(run.ActionName, expectedFromState, act)...)
+	claim, err := permit.Dispatch(ctx, e.Store, &run, expectedFromState, permit.Lease{Owner: e.ownerID, ExpiresAt: leaseExp, Now: now}, e.circuitLimits(run.ActionName, expectedFromState, act)...)
 	if err != nil {
 		e.unmarkActive(run.ID)
 		e.guardKernel().AbortFence(fenceTok)
@@ -894,7 +898,7 @@ func (e *Engine) claimAndDispatch(
 		}
 		return nil, fmt.Errorf("claim dispatch lease: %w", err)
 	}
-	if !claimed {
+	if claim == nil {
 		e.unmarkActive(run.ID)
 		e.guardKernel().AbortFence(fenceTok)
 		refreshed, err := e.Store.GetRunByID(ctx, run.ID)
@@ -917,11 +921,7 @@ func (e *Engine) claimAndDispatch(
 	defer e.unmarkActive(run.ID)
 
 	_ = e.guardKernel().RecordProvenance(run.ID, gReq)
-	run.State = StateDispatched
 	run.DispatchPID = pid
-	run.DispatchOwner = e.ownerID
-	run.DispatchGeneration = gen
-	run.LeaseExpiresAt = leaseExp
 	run.UpdatedAt = now
 
 	if expectedFromState == StateAwaitingApproval {
@@ -939,7 +939,7 @@ func (e *Engine) claimAndDispatch(
 		}
 	}
 
-	return e.dispatchClaimed(ctx, run, act, renderedCmd, renderedVerify, actor, fenceTok)
+	return e.dispatchClaimed(ctx, run, claim, act, renderedCmd, renderedVerify, actor, fenceTok)
 }
 
 // refuseRun ends a PENDING run that was refused before anything was sent.
@@ -963,9 +963,31 @@ func (e *Engine) completeDispatched(ctx context.Context, run store.RunRecord, ev
 	return fmt.Errorf("%w: run %s has no dispatch lease (owner=%q generation=%d); refusing unfenced outcome write", store.ErrLeaseLost, run.ID, run.DispatchOwner, run.DispatchGeneration)
 }
 
+// refuseClaim settles a run whose call was not made because its claim is not good
+// (any more), unless somebody else can be making it.
+func (e *Engine) refuseClaim(ctx context.Context, run store.RunRecord, why error) error {
+	if permit.Unsent(why) {
+		finCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		run.State, run.ErrorSummary = StateFailed, "dispatch_claim_refused (not dispatched): "+why.Error()
+		kind := proof.EventFailed
+		if run.DispatchGeneration > 1 { // an earlier attempt was made
+			run.State, kind = StateUncertain, proof.EventUncertain
+			run.ErrorSummary = "dispatch_claim_refused (retry not dispatched): " + why.Error()
+		}
+		run.DispatchPID, run.UpdatedAt = 0, e.nowUTC()
+		if err := e.completeDispatched(finCtx, run, proof.Event{RunID: run.ID, ActionName: run.ActionName, IdempotencyKey: run.IdempotencyKey,
+			EventType: kind, TimestampUTC: run.UpdatedAt, Actor: "seigo", Summary: run.ErrorSummary}); err != nil {
+			why = errors.Join(why, err)
+		}
+	}
+	return fmt.Errorf("use the dispatch claim: %w", why)
+}
+
 func (e *Engine) dispatchClaimed(
 	ctx context.Context,
 	run store.RunRecord,
+	claim *permit.DispatchClaim,
 	act config.Action,
 	renderedCmd, renderedVerify config.RenderedCommand,
 	actor string,
@@ -976,6 +998,10 @@ func (e *Engine) dispatchClaimed(
 	if err != nil {
 		e.guardKernel().AbortFence(fenceTok)
 		return nil, err
+	}
+	if err := claim.Use(ctx, run); err != nil {
+		e.guardKernel().AbortFence(fenceTok)
+		return nil, e.refuseClaim(ctx, run, err)
 	}
 	if _, err := e.Store.AppendEvent(ctx, e.Identity, proof.Event{
 		RunID:          run.ID,
@@ -1554,6 +1580,9 @@ func (r shellResult) successful() bool {
 	return r.HasExitCode && r.ExitCode == 0 && !r.TimedOut && !r.Signaled && r.ErrText == ""
 }
 
+// killTime is how long a command that was killed may keep its output open.
+const killTime = 2 * time.Second
+
 func runShellCommand(parentCtx context.Context, workDir, command string, extraEnv []string, timeout time.Duration) shellResult {
 	ctx, cancel := context.WithTimeout(parentCtx, timeout)
 	defer cancel()
@@ -1567,21 +1596,28 @@ func runShellCommand(parentCtx context.Context, workDir, command string, extraEn
 	// Put child in its own process group so timeouts terminate subshells cleanly.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
+	// The pipe is ours, so that it can be closed: a process that left the group
+	// keeps its end open, and then waiting for the output would never end.
 	out := capped.New(maxCapturedOutput)
-	cmd.Stdout = out
-	cmd.Stderr = out
-
 	start := time.Now()
-	if err := cmd.Start(); err != nil {
-		return shellResult{
-			ExitCode:   -1,
-			ErrText:    err.Error(),
-			DurationMS: time.Since(start).Milliseconds(),
-		}
+	notStarted := func(err error) shellResult {
+		return shellResult{ExitCode: -1, ErrText: err.Error(), DurationMS: time.Since(start).Milliseconds()}
+	}
+	read, write, err := os.Pipe()
+	if err != nil {
+		return notStarted(err)
+	}
+	defer read.Close()
+	cmd.Stdout, cmd.Stderr = write, write
+	err = cmd.Start()
+	_ = write.Close()
+	if err != nil {
+		return notStarted(err)
 	}
 
 	done := make(chan error, 1)
 	go func() {
+		_, _ = io.Copy(out, read)
 		done <- cmd.Wait()
 	}()
 
@@ -1594,7 +1630,9 @@ func runShellCommand(parentCtx context.Context, workDir, command string, extraEn
 		if cmd.Process != nil {
 			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 		}
+		stuck := time.AfterFunc(killTime, func() { _ = read.Close() })
 		waitErr = <-done
+		stuck.Stop()
 	}
 
 	durMS := time.Since(start).Milliseconds()
@@ -1681,7 +1719,7 @@ func (e *Engine) circuitLimits(actionName, fromState string, act config.Action) 
 // timestamps of the runs that the rate limit counts; Engine.Now is only for
 // simulated probes.
 func (e *Engine) evaluate(ctx context.Context, run store.RunRecord, name string, act config.Action, params map[string]any) (policy.Result, error) {
-	res, err := policy.Evaluate(ctx, e.Store, name, act.Policy, params, act.RequireApproval)
+	res, err := policy.EvaluateAt(ctx, time.Now(), e.Store, name, act.Policy, params, act.RequireApproval)
 	if err != nil {
 		return res, err
 	}

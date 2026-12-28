@@ -72,7 +72,7 @@ view of runs, transactions and live events.
 
 ```bash
 seigo init [--state <dir>] [--harness <claude|codex|cursor|openclaw|t3code|rex|executor> [--server <url>] [--target <name>] [--write]] [--service <launchd|systemd>]
-seigo serve [--listen 127.0.0.1:7700] [--state <dir>] [--dsn postgres://...] [--tls-cert <pem> --tls-key <pem> [--mtls-client-ca <pem>]] [--trust-upstream-tls] [--insecure-local-dev] [--agent-uid <uid|name>] [--webhook <url>] [--allow-shell-actions] [--allow-local-shadow-verify] [--appa-default-budget-bits 64] [--authority-checkpoint <file>]
+seigo serve [--listen 127.0.0.1:7700] [--state <dir>] [--dsn postgres://...] [--tls-cert <pem> --tls-key <pem> [--mtls-client-ca <pem>]] [--trust-upstream-tls] [--insecure-local-dev] [--agent-uid <uid|name>] [--webhook <url>] [--allow-shell-actions] [--allow-local-shadow-verify] [--appa-default-budget-bits 64] [--authority-checkpoint <file>] [--drain-timeout 15s]
 seigo proxy [--scope <name>] [--state <dir>] [--policy-default deny|require_approval|allow] [--principal <name>] [--session-id <id> --epoch <n>] -- <mcp-cmd> [args...]
 seigo wrap <claude|codex|cursor|generic> [--scope <name>] [--policy-default deny|require_approval|allow] -- <mcp-cmd> [args...]
 seigo shadow <create|changes|verify|evidence|replay|promote|settle|status|discard|traffic|disengage|rule|rules|rule-mode|rule-summary|catches|false-reject|retire-rule|check-receipt|refresh-template> [flags] [<session>]

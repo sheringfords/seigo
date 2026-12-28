@@ -37,6 +37,13 @@ type Backend interface {
 	// ErrCircuitFull instead when the runs that are UNCERTAIN or DISPATCHED
 	// already fill one; the count and the claim are one atomic step.
 	ClaimDispatchLease(ctx context.Context, runID, fromState, ownerID, leaseExpiresAt, updatedAt string, limits ...CircuitLimit) (int64, bool, error)
+	// UseDispatch uses up a dispatch claim, right before the call is sent. It
+	// succeeds once for each generation of a run, and only while the claim holds
+	// and everything that it is bound to is unchanged. Otherwise it returns
+	// ErrClaimSpent, ErrClaimMismatch or ErrLeaseLost and changes nothing.
+	UseDispatch(ctx context.Context, u DispatchUse) error
+	// Incarnation returns the authority incarnation in force, 0 before the first.
+	Incarnation(ctx context.Context) (uint64, error)
 	RenewDispatchLease(ctx context.Context, runID, ownerID string, generation int64, leaseExpiresAt, updatedAt string) (bool, error)
 	CompleteDispatchedRun(ctx context.Context, ownerID string, generation int64, r RunRecord) error
 	// CompleteWithEvents is CompleteDispatchedRun that appends the signed

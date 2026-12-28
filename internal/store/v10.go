@@ -7,6 +7,8 @@ import (
 	"regexp"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/sheringfords/seigo/internal/model"
 )
 
 // Migration v10 (Shadow Production): recorded read-only traffic, records of
@@ -57,14 +59,8 @@ type ShadowTraffic struct {
 	JSON                   string
 }
 
-// ShadowRecord is one disengagement or one rule. Only rules can be retired.
-type ShadowRecord struct {
-	Tenant, App, ID, CreatedAt, JSON string
-	RetiredBy, RetiredAt             string
-	// Mode is enforce or observe, for rules only. It counts as enforce when it
-	// is anything else than observe.
-	Mode, ModeBy, ModeAt string
-}
+// ShadowRecord is a stored disengagement or rule.
+type ShadowRecord = model.ShadowRecord
 
 // ErrShadowPinnedFull means that an app holds the most pinned traffic allowed.
 var ErrShadowPinnedFull = errors.New("store: too many pinned traffic fixtures")

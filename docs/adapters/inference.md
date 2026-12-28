@@ -17,17 +17,29 @@ sits in front of the engine and turns it into the engine's `priority`.
 seigo inference serve --engine vllm --upstream http://127.0.0.1:8000
 ```
 
+**Going ahead of others needs a token.** Every client can write a header, so
+`fast_fenced` counts only from a harness that shows the token. For everybody else it is
+the engine's default, 0. A class that makes the turn wait longer needs no token.
+
+```bash
+export SEIGO_PRIORITY_TOKEN=$(openssl rand -hex 32)   # for the adapter and the harness, not for agents
+```
+
+Without `SEIGO_PRIORITY_TOKEN` nobody goes ahead. The token never reaches the engine.
+
 Point the harness at `http://127.0.0.1:7795/v1` and copy the wait class of the
 last answer from Seigo to the next completion:
 
 ```
 Seigo-Hint-Version: 1
 Seigo-Wait-Class: fast_fenced
+X-Seigo-Priority-Token: <SEIGO_PRIORITY_TOKEN>
 ```
 
 | Wait class | vLLM, `sglang-low-first` | `sglang` |
 |---|---|---|
-| `fast_fenced` | -10 | 10 |
+| `fast_fenced` with the token | -10 | 10 |
+| `fast_fenced` without it | 0 | 0 |
 | `reconciling` | 0 | 0 |
 | `human_approval_long`, or unknown | 10 | -10 |
 | no hint | not sent | not sent |
@@ -68,8 +80,10 @@ gets the cached answer.
 
 - No speed-up is claimed. Nothing was measured, and neither engine was run: the
   tests use a stub that records what it receives.
-- Hints come from the harness and are believed. A lie changes the order of
-  requests, not what is allowed. Do not offer the port to untrusted clients.
+- The token says who may go ahead, not whether a wait was fast. A harness that has
+  it is believed. A lie changes the order of requests, not what is allowed. A
+  request without a hint keeps the engine's default, like a turn after `reconciling`.
+- Do not offer the port to untrusted clients: it does not ask who they are.
 - Neither engine has a way to keep or drop the cached state of one request, so
   the adapter does not try.
 - A drafted read is a read: the provider sees it, and it taints an IFC session as

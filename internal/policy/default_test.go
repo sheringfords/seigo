@@ -40,7 +40,7 @@ func TestPolicyDefault(t *testing.T) {
 		if res.Decision != c.want || errors.Is(err, ErrPolicyDenied) != (c.want == DecisionDeny) {
 			t.Errorf("Decide, %s: %s %v, want %s", c.name, res.Decision, err, c.want)
 		}
-		again, err := Evaluate(t.Context(), nil, "s", c.pol, params, c.approve)
+		again, err := EvaluateAt(t.Context(), time.Now(), nil, "s", c.pol, params, c.approve)
 		if again != res || errors.Is(err, ErrPolicyDenied) != (c.want == DecisionDeny) {
 			t.Errorf("Evaluate, %s: %+v %v, want %+v", c.name, again, err, res)
 		}
@@ -57,15 +57,15 @@ func TestDefaultDenyAndLimits(t *testing.T) {
 	defer st.Close()
 	pol := &config.PolicyConfig{AutoApproveIf: config.StringList{"amount < 100"}, MaxRunsPerWindow: 1, Window: "1h"}
 	for range 3 {
-		if _, err := Evaluate(t.Context(), st, "s", pol, map[string]any{"amount": 500}, false); !errors.Is(err, ErrPolicyDenied) {
+		if _, err := EvaluateAt(t.Context(), time.Now(), st, "s", pol, map[string]any{"amount": 500}, false); !errors.Is(err, ErrPolicyDenied) {
 			t.Fatalf("no rule allows it: %v", err)
 		}
 	}
 	small := map[string]any{"amount": 5}
-	if res, err := Evaluate(t.Context(), st, "s", pol, small, false); err != nil || res.Decision != DecisionAllow {
+	if res, err := EvaluateAt(t.Context(), time.Now(), st, "s", pol, small, false); err != nil || res.Decision != DecisionAllow {
 		t.Fatalf("refused calls used up the rate limit: %+v %v", res, err)
 	}
-	if _, err := Evaluate(t.Context(), st, "s", pol, small, false); !errors.Is(err, ErrCircuitBreakerOpen) {
+	if _, err := EvaluateAt(t.Context(), time.Now(), st, "s", pol, small, false); !errors.Is(err, ErrCircuitBreakerOpen) {
 		t.Fatalf("the rate limit: %v", err)
 	}
 

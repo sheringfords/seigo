@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/sheringfords/seigo/internal/ifc"
+	"github.com/sheringfords/seigo/internal/ifc/ifchttp"
 	"github.com/sheringfords/seigo/internal/store"
 )
 
@@ -320,7 +321,7 @@ func TestPersistBeforeStream(t *testing.T) {
 	s := issue(t, tr, "streamer")
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		pw := ifc.NewPersistBeforeStream(r.Context(), w, func(ctx context.Context) error {
+		pw := ifchttp.NewPersistBeforeStream(r.Context(), w, func(ctx context.Context) error {
 			if _, err := tr.RecordObservation(ctx, s, "web_fetch", ls(ifc.LabelUntrustedWeb)); err != nil {
 				return err
 			}
@@ -348,11 +349,11 @@ func TestPersistBeforeStream(t *testing.T) {
 	}
 
 	rec := httptest.NewRecorder()
-	failing := ifc.NewPersistBeforeStream(ctx, rec, func(context.Context) error { return errors.New("disk full") })
+	failing := ifchttp.NewPersistBeforeStream(ctx, rec, func(context.Context) error { return errors.New("disk full") })
 	failing.Header().Set("Content-Type", "text/plain")
 	failing.WriteHeader(http.StatusOK)
 	n, werr := failing.Write([]byte("TAINTED WEB CONTENT"))
-	if n != 0 || !errors.Is(werr, ifc.ErrTaintNotPersisted) || !errors.Is(failing.Err(), ifc.ErrTaintNotPersisted) {
+	if n != 0 || !errors.Is(werr, ifchttp.ErrTaintNotPersisted) || !errors.Is(failing.Err(), ifchttp.ErrTaintNotPersisted) {
 		t.Fatalf("write after failed persist: n=%d err=%v", n, werr)
 	}
 	if rec.Code != http.StatusServiceUnavailable || strings.Contains(rec.Body.String(), "TAINTED") || rec.Header().Get("Content-Type") != "application/json" {
@@ -365,7 +366,7 @@ func TestPersistBeforeStream(t *testing.T) {
 	// Helper closures from the Tracker.
 	sc := scopeOf(s, "r1", "fetch")
 	rec2 := httptest.NewRecorder()
-	pw := ifc.NewPersistBeforeStream(ctx, rec2, tr.PersistOutputFunc(sc, ls(ifc.LabelUntrustedToolOutput)))
+	pw := ifchttp.NewPersistBeforeStream(ctx, rec2, tr.PersistOutputFunc(sc, ls(ifc.LabelUntrustedToolOutput)))
 	if err := pw.Persist(); err != nil {
 		t.Fatal(err)
 	}

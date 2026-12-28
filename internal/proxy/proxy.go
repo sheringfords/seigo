@@ -27,6 +27,7 @@ import (
 	"github.com/sheringfords/seigo/internal/feedback"
 	"github.com/sheringfords/seigo/internal/guard"
 	"github.com/sheringfords/seigo/internal/identity"
+	"github.com/sheringfords/seigo/internal/permit"
 	"github.com/sheringfords/seigo/internal/policy"
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/protocol"
@@ -302,6 +303,8 @@ func (p *Proxy) RunCommand(ctx context.Context, clientIn io.Reader, clientOut io
 	}
 	// Isolate child into its own process group for clean teardown of subshells/npx trees.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	// A grandchild that keeps stderr open must not hold the session.
+	cmd.WaitDelay = 2 * time.Second
 
 	downIn, err := cmd.StdinPipe()
 	if err != nil {
@@ -356,7 +359,19 @@ func (p *Proxy) RunCommand(ctx context.Context, clientIn io.Reader, clientOut io
 		}
 	}()
 
-	err = p.Serve(ctx, clientIn, clientOut, downOut, downIn)
+	served := make(chan error, 1)
+	go func() { served <- p.Serve(ctx, clientIn, clientOut, downOut, downIn) }()
+	select {
+	case err = <-served:
+	case <-ctx.Done():
+		// Serve records the call in flight and returns, unless the client does not
+		// read its answer. Nothing is lost then: the outcome comes before the answer.
+		select {
+		case err = <-served:
+		case <-time.After(stopTime):
+			err = ctx.Err()
+		}
+	}
 	if p.notifier != nil {
 		p.notifier.Flush(2 * time.Second)
 	}
@@ -365,6 +380,10 @@ func (p *Proxy) RunCommand(ctx context.Context, clientIn io.Reader, clientOut io
 	}
 	return err
 }
+
+// stopTime bounds how long a stopped session records the call in flight: 5
+// seconds for its outcome, and what is left for the counters (catchDrain).
+const stopTime = 8 * time.Second
 
 // readFrameLine reads a single newline-delimited JSON-RPC frame of arbitrary size
 // using bufio.Reader (avoiding bufio.Scanner's 64KB default token limit).
@@ -490,9 +509,18 @@ func (p *Proxy) Serve(ctx context.Context, clientIn io.Reader, clientOut io.Writ
 	}()
 
 	var downWriteMu sync.Mutex
-	sendDownstream := func(raw []byte) error {
+	// A server that does not read must not hold the session for ever. When ctx
+	// ends during a write its input is closed: half a message is in it, so it
+	// could not take another one anyway.
+	sendDownstream := func(ctx context.Context, raw []byte) error {
 		downWriteMu.Lock()
 		defer downWriteMu.Unlock()
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if c, ok := downIn.(io.Closer); ok {
+			defer context.AfterFunc(ctx, func() { _ = c.Close() })()
+		}
 		if _, err := downIn.Write(raw); err != nil {
 			return err
 		}
@@ -523,15 +551,16 @@ func (p *Proxy) Serve(ctx context.Context, clientIn io.Reader, clientOut io.Writ
 		}
 		pendingMu.Unlock()
 
-		if err := sendDownstream(raw); err != nil {
+		sendCtx, cancel := context.WithTimeout(reqCtx, p.callTimeout)
+		defer cancel()
+		timer := time.NewTimer(p.callTimeout)
+		defer timer.Stop()
+		if err := sendDownstream(sendCtx, raw); err != nil {
 			pendingMu.Lock()
 			delete(pending, key)
 			pendingMu.Unlock()
 			return nil, fmt.Errorf("write to downstream MCP server: %w", err)
 		}
-
-		timer := time.NewTimer(p.callTimeout)
-		defer timer.Stop()
 
 		select {
 		case ev := <-ch:
@@ -552,15 +581,49 @@ func (p *Proxy) Serve(ctx context.Context, clientIn io.Reader, clientOut io.Writ
 		}
 	}
 
-	clientReader := bufio.NewReaderSize(clientIn, 256*1024)
+	// notify sends what has no answer.
+	notify := func(raw []byte) error {
+		sendCtx, cancel := context.WithTimeout(ctx, p.callTimeout)
+		defer cancel()
+		return sendDownstream(sendCtx, raw)
+	}
+
+	// A read of the client's input cannot be cancelled, so it does not happen
+	// here: a session that is stopped while it is idle has to end. The reader ends
+	// with its input, or with the process.
+	type clientLine struct {
+		raw []byte
+		err error
+	}
+	lines, ended := make(chan clientLine), make(chan struct{})
+	defer close(ended)
+	go func() {
+		reader := bufio.NewReaderSize(clientIn, 256*1024)
+		for {
+			raw, err := readFrameLine(reader)
+			select {
+			case lines <- clientLine{raw, err}:
+			case <-ended:
+				return
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
 
 	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		var rawLine []byte
+		var err error
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		default:
+		case l := <-lines:
+			rawLine, err = l.raw, l.err
 		}
-		rawLine, err := readFrameLine(clientReader)
 		if err != nil {
 			if errors.Is(err, io.EOF) {
 				return nil
@@ -600,7 +663,7 @@ func (p *Proxy) Serve(ctx context.Context, clientIn io.Reader, clientOut io.Writ
 			delete(serverRequests, key)
 			pendingMu.Unlock()
 			if solicited {
-				_ = sendDownstream(rawLine)
+				_ = notify(rawLine)
 			}
 			continue
 		}
@@ -615,7 +678,7 @@ func (p *Proxy) Serve(ctx context.Context, clientIn io.Reader, clientOut io.Writ
 				continue
 			}
 			if p.methods.Allows(req.Method) {
-				_ = sendDownstream(rawLine)
+				_ = notify(rawLine)
 			}
 			continue
 		}
@@ -1039,7 +1102,7 @@ func (p *Proxy) handleMutatingToolCall(
 	leaseTTL := p.callTimeout + 30*time.Second
 	leaseExp := time.Now().UTC().Add(leaseTTL).Format(time.RFC3339Nano)
 	p.markActive(run.ID)
-	gen, claimed, err := p.store.ClaimDispatchLease(ctx, run.ID, engine.StatePending, p.ownerID, leaseExp, p.nowUTC(), p.circuitLimits(policyScope, localPol)...)
+	claim, err := permit.Dispatch(ctx, p.store, &run, engine.StatePending, permit.Lease{Owner: p.ownerID, ExpiresAt: leaseExp, Now: p.nowUTC()}, p.circuitLimits(policyScope, localPol)...)
 	if err != nil {
 		p.unmarkActive(run.ID)
 		_ = p.guards.AbortFence(fenceTok)
@@ -1054,7 +1117,7 @@ func (p *Proxy) handleMutatingToolCall(
 		}
 		return toolErrorResponse(reqID, map[string]any{"error": fmt.Sprintf("claim dispatch: %v", err)})
 	}
-	if !claimed {
+	if claim == nil {
 		p.unmarkActive(run.ID)
 		_ = p.guards.AbortFence(fenceTok)
 		refreshed, err := p.store.GetRunByID(ctx, run.ID)
@@ -1066,12 +1129,8 @@ func (p *Proxy) handleMutatingToolCall(
 	defer p.unmarkActive(run.ID)
 
 	_ = p.guards.RecordProvenance(run.ID, gReq)
-	run.State = engine.StateDispatched
 	run.DispatchPID = pid
-	run.DispatchOwner = p.ownerID
-	run.DispatchGeneration = gen
-	run.LeaseExpiresAt = leaseExp
-	return p.forwardClaimedCall(ctx, reqID, run, params, rawLine, roundTrip, fenceTok)
+	return p.forwardClaimedCall(ctx, reqID, run, claim, params, rawLine, roundTrip, fenceTok)
 }
 
 // pauseRun refuses a new run because the circuit breaker is open or the rate
@@ -1207,7 +1266,7 @@ func (p *Proxy) handleExistingProxyRun(
 		pid := os.Getpid()
 		leaseExp := time.Now().UTC().Add(p.callTimeout + 30*time.Second).Format(time.RFC3339Nano)
 		p.markActive(existing.ID)
-		gen, claimed, err := p.store.ClaimDispatchLease(ctx, existing.ID, engine.StateRetryableConflict, p.ownerID, leaseExp, p.nowUTC(), p.circuitLimits(policyScope, localPol)...)
+		claim, err := permit.Dispatch(ctx, p.store, &existing, engine.StateRetryableConflict, permit.Lease{Owner: p.ownerID, ExpiresAt: leaseExp, Now: p.nowUTC()}, p.circuitLimits(policyScope, localPol)...)
 		if err != nil {
 			p.unmarkActive(existing.ID)
 			_ = p.guards.AbortFence(fenceTok)
@@ -1217,7 +1276,7 @@ func (p *Proxy) handleExistingProxyRun(
 			}
 			return toolErrorResponse(reqID, map[string]any{"error": err.Error()})
 		}
-		if !claimed {
+		if claim == nil {
 			p.unmarkActive(existing.ID)
 			_ = p.guards.AbortFence(fenceTok)
 			return toolErrorResponse(reqID, map[string]any{
@@ -1226,12 +1285,8 @@ func (p *Proxy) handleExistingProxyRun(
 			})
 		}
 		defer p.unmarkActive(existing.ID)
-		existing.State = engine.StateDispatched
 		existing.DispatchPID = pid
-		existing.DispatchOwner = p.ownerID
-		existing.DispatchGeneration = gen
-		existing.LeaseExpiresAt = leaseExp
-		return p.forwardClaimedCall(ctx, reqID, existing, params, rawLine, roundTrip, fenceTok)
+		return p.forwardClaimedCall(ctx, reqID, existing, claim, params, rawLine, roundTrip, fenceTok)
 
 	default:
 		// PENDING or live DISPATCHED in flight.
@@ -1450,13 +1505,13 @@ func (p *Proxy) controlledProxyRetry(
 	authEv.TimestampUTC = now
 	leaseExp := time.Now().UTC().Add(p.callTimeout + 30*time.Second).Format(time.RFC3339Nano)
 	p.markActive(existing.ID)
-	gen, claimed, err := p.store.ClaimAbsentRetryLease(ctx, p.identity, existing.ID, p.ownerID, leaseExp, now, maxAutoRetries, authEv)
+	claim, err := permit.Retry(ctx, p.store, p.identity, &existing, permit.Lease{Owner: p.ownerID, ExpiresAt: leaseExp, Now: now}, maxAutoRetries, authEv)
 	if err != nil {
 		p.unmarkActive(existing.ID)
 		p.guards.AbortFence(fenceTok)
 		return toolErrorResponse(reqID, map[string]any{"error": err.Error()})
 	}
-	if !claimed {
+	if claim == nil {
 		p.unmarkActive(existing.ID)
 		p.guards.AbortFence(fenceTok)
 		return toolErrorResponse(reqID, map[string]any{
@@ -1469,13 +1524,9 @@ func (p *Proxy) controlledProxyRetry(
 		})
 	}
 	defer p.unmarkActive(existing.ID)
-	existing.State = engine.StateDispatched
 	existing.DispatchPID = pid
-	existing.DispatchOwner = p.ownerID
-	existing.DispatchGeneration = gen
-	existing.LeaseExpiresAt = leaseExp
 	existing.RetryCount++
-	return p.forwardClaimedCall(ctx, reqID, existing, params, rawLine, roundTrip, fenceTok)
+	return p.forwardClaimedCall(ctx, reqID, existing, claim, params, rawLine, roundTrip, fenceTok)
 }
 
 // refuseRun ends a run that was refused before anything was sent.
@@ -1503,6 +1554,7 @@ func (p *Proxy) forwardClaimedCall(
 	ctx context.Context,
 	reqID json.RawMessage,
 	run store.RunRecord,
+	claim *permit.DispatchClaim,
 	params toolCallParams,
 	rawLine []byte,
 	roundTrip func(context.Context, json.RawMessage, []byte) ([]byte, error),
@@ -1510,6 +1562,13 @@ func (p *Proxy) forwardClaimedCall(
 ) rpcMessage {
 	if refusal := p.dispatchGate(ctx, run); refusal != nil {
 		return p.refuseDispatch(ctx, reqID, run, refusal, fenceTok)
+	}
+	if err := claim.Use(ctx, run); err != nil {
+		if permit.Unsent(err) {
+			return p.refuseDispatch(ctx, reqID, run, &admission.Refusal{Code: feedback.CodeClaimRefused, Detail: err.Error()}, fenceTok)
+		}
+		p.guards.AbortFence(fenceTok)
+		return toolErrorResponse(reqID, map[string]any{"error": feedback.CodeInFlight, "run_id": run.ID})
 	}
 	if _, err := p.store.AppendEvent(ctx, p.identity, proof.Event{
 		RunID:          run.ID,
@@ -1718,7 +1777,7 @@ func (p *Proxy) recoverIfStaleDispatched(ctx context.Context, run *store.RunReco
 	if p.isActive(run.ID) {
 		return nil
 	}
-	if run.DispatchPID > 0 && run.DispatchPID != os.Getpid() && isProcessAlive(run.DispatchPID) {
+	if !engine.Abandoned(p.store, *run, time.Now()) {
 		return nil
 	}
 	reason := fmt.Sprintf("Dispatching proxy process (pid=%d) terminated before recording outcome; external effect is unknown", run.DispatchPID)
@@ -1762,14 +1821,6 @@ func canonicalID(raw json.RawMessage) string {
 	return string(bytes.TrimSpace(raw))
 }
 
-func isProcessAlive(pid int) bool {
-	if pid <= 0 {
-		return false
-	}
-	err := syscall.Kill(pid, 0)
-	return err == nil || errors.Is(err, syscall.EPERM)
-}
-
 func newRunID() string {
 	b := make([]byte, 8)
 	_, _ = rand.Read(b)
@@ -1797,7 +1848,7 @@ func (p *Proxy) circuitLimits(scope string, local *config.PolicyConfig) []store.
 // evaluate applies the tool's policy, and then the optional risk classifier,
 // which can only make the decision stricter.
 func (p *Proxy) evaluate(ctx context.Context, run store.RunRecord, scope, tool string, pol *config.PolicyConfig, args map[string]any, requireApproval bool) (policy.Result, error) {
-	res, err := policy.Evaluate(ctx, p.store, scope, pol, args, requireApproval)
+	res, err := policy.EvaluateAt(ctx, time.Now(), p.store, scope, pol, args, requireApproval)
 	if err != nil {
 		return res, err
 	}

@@ -36,6 +36,7 @@ import (
 	"github.com/sheringfords/seigo/internal/lease"
 	"github.com/sheringfords/seigo/internal/memory"
 	"github.com/sheringfords/seigo/internal/notify"
+	"github.com/sheringfords/seigo/internal/permit"
 	"github.com/sheringfords/seigo/internal/policy"
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/protocol"
@@ -172,6 +173,11 @@ type Server struct {
 	warnings       io.Writer
 	skippedRows    sync.Map // rows that recovery could not read and has logged
 
+	active   inFlight           // requests and sweeps
+	stopping chan struct{}      // closed when the server begins to stop
+	cut      context.Context    // ends when a stopping server runs out of time
+	cutOff   context.CancelFunc // ends cut
+
 	// testHookBeforeExecGuards is nil outside tests.
 	testHookBeforeExecGuards func(store.RunRecord)
 }
@@ -276,7 +282,9 @@ func New(opts Options) *Server {
 		abandon:     &epoch.Coordinator{KV: opts.Store, Now: nowFn},
 		newRunIDFn:  newRunIDFn,
 		mux:         http.NewServeMux(),
+		stopping:    make(chan struct{}),
 	}
+	s.cut, s.cutOff = context.WithCancel(context.Background())
 	if s.authority = opts.Authority; s.authority == nil {
 		s.authority = authority.New(opts.Store, "", nowFn)
 	}
@@ -360,6 +368,16 @@ func (s *Server) refuseShellAction(w http.ResponseWriter, run *store.RunRecord) 
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w = newAgentReply(w, r)
+	if !s.active.enter() {
+		w.Header().Set("Connection", "close")
+		w.Header().Set("Retry-After", "1")
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": feedback.CodeUnreachable, "detail": "the server is stopping"})
+		return
+	}
+	defer s.active.leave()
+	ctx, done := s.untilCut(r.Context())
+	defer done()
+	r = r.WithContext(ctx)
 	// Before anything reads the other headers: another version may give them
 	// another meaning.
 	if err := protocol.CheckProtocol(r.Header); err != nil {
@@ -733,11 +751,12 @@ func (s *Server) approveRun(w http.ResponseWriter, r *http.Request, id string, p
 			return
 		}
 	}
-	if !s.redeemApprovalToken(w, r, *run, actor, token) {
+	approval := s.redeemApprovalToken(w, r, *run, actor, token)
+	if approval == nil {
 		return
 	}
 	if isProxy {
-		res, status, dispatchErr := s.dispatchApprovedProxyRun(r.Context(), *run, targetName, actor)
+		res, status, dispatchErr := s.dispatchApprovedProxyRun(r.Context(), *run, approval, targetName, actor)
 		var problem *capturedProblem
 		if errors.As(dispatchErr, &problem) {
 			problem.write(w)
@@ -767,6 +786,10 @@ func (s *Server) approveRun(w http.ResponseWriter, r *http.Request, id string, p
 			continue
 		}
 		cleanInputs[k] = v
+	}
+	if err := approval.Use(*run, actor); err != nil {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error(), "run_id": run.ID})
+		return
 	}
 	res, err := s.engine.Run(r.Context(), engine.RunRequest{
 		ActionName:     run.ActionName,
@@ -1044,6 +1067,8 @@ func (s *Server) handleEventsSSE(w http.ResponseWriter, r *http.Request) {
 	for {
 		select {
 		case <-r.Context().Done():
+			return
+		case <-s.stopping:
 			return
 		case <-s.after(wait):
 			events, err := s.store.ListEventsSince(r.Context(), cursor, sseBatch)
@@ -1455,7 +1480,7 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 
 	leaseTTL := targetTimeout(target) + 30*time.Second
 	leaseExp := s.now().Add(leaseTTL).Format(time.RFC3339Nano)
-	gen, claimed, err := s.store.ClaimDispatchLease(r.Context(), run.ID, engine.StatePending, s.ownerID, leaseExp, s.nowUTC(), policy.CircuitLimits(policyScope, s.cfg.CircuitBreaker, target.Policy)...)
+	claim, err := permit.Dispatch(r.Context(), s.store, &run, engine.StatePending, permit.Lease{Owner: s.ownerID, ExpiresAt: leaseExp, Now: s.nowUTC()}, policy.CircuitLimits(policyScope, s.cfg.CircuitBreaker, target.Policy)...)
 	if err != nil {
 		_ = s.finalizeFencing(gc, false, true)
 		if s.refuseCircuitFull(w, r.Context(), run, gc, err) {
@@ -1464,17 +1489,13 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 		s.internalError(w, "claim dispatch lease", err, nil)
 		return
 	}
-	if !claimed {
+	if claim == nil {
 		_ = s.finalizeFencing(gc, false, true)
 		writeJSON(w, http.StatusConflict, map[string]any{"error": "concurrent dispatch claim failed", "run_id": run.ID})
 		return
 	}
 	s.recordGuardProvenance(gc, run.ID)
-	run.State = engine.StateDispatched
-	run.DispatchOwner = s.ownerID
-	run.DispatchGeneration = gen
-	run.LeaseExpiresAt = leaseExp
-	s.dispatchRESTClaimed(w, r.Context(), run, target, r.Method, upstreamURL, r.Header.Get("Content-Type"), bodyBytes, false, gc)
+	s.dispatchRESTClaimed(w, r.Context(), run, claim, target, r.Method, upstreamURL, r.Header.Get("Content-Type"), bodyBytes, false, gc)
 }
 
 // refuseCircuitFull answers a claim that found the circuit breaker's limit
@@ -1776,7 +1797,7 @@ func (s *Server) handleExistingRESTRun(
 		retryGC := &guardContext{req: restoredReq, fencingTok: tok, refundLease: refund}
 		leaseTTL := targetTimeout(target) + 30*time.Second
 		leaseExp := s.now().Add(leaseTTL).Format(time.RFC3339Nano)
-		gen, claimed, err := s.store.ClaimDispatchLease(r.Context(), existing.ID, engine.StateRetryableConflict, s.ownerID, leaseExp, s.nowUTC(), policy.CircuitLimits(policyScope, s.cfg.CircuitBreaker, target.Policy)...)
+		claim, err := permit.Dispatch(r.Context(), s.store, &existing, engine.StateRetryableConflict, permit.Lease{Owner: s.ownerID, ExpiresAt: leaseExp, Now: s.nowUTC()}, policy.CircuitLimits(policyScope, s.cfg.CircuitBreaker, target.Policy)...)
 		if err != nil {
 			_ = s.finalizeFencing(retryGC, false, true)
 			if s.refuseCircuitFull(w, r.Context(), existing, retryGC, err) {
@@ -1785,16 +1806,12 @@ func (s *Server) handleExistingRESTRun(
 			s.internalError(w, "claim retryable lease", err, nil)
 			return
 		}
-		if !claimed {
+		if claim == nil {
 			_ = s.finalizeFencing(retryGC, false, true)
 			writeJSON(w, http.StatusConflict, map[string]any{"error": "operation_in_flight", "run_id": existing.ID, "state": existing.State})
 			return
 		}
 		s.recordGuardProvenance(retryGC, existing.ID)
-		existing.State = engine.StateDispatched
-		existing.DispatchOwner = s.ownerID
-		existing.DispatchGeneration = gen
-		existing.LeaseExpiresAt = leaseExp
 		storedMethod := existing.Inputs["_http_method"]
 		if storedMethod == "" {
 			storedMethod = r.Method
@@ -1803,7 +1820,7 @@ func (s *Server) handleExistingRESTRun(
 		if storedCT == "" {
 			storedCT = r.Header.Get("Content-Type")
 		}
-		s.dispatchRESTClaimed(w, r.Context(), existing, target, storedMethod, s.upstreamForRun(target, existing, upstreamURL), storedCT, storedBody, isMCP, retryGC)
+		s.dispatchRESTClaimed(w, r.Context(), existing, claim, target, storedMethod, s.upstreamForRun(target, existing, upstreamURL), storedCT, storedBody, isMCP, retryGC)
 
 	default:
 		writeProblem(w, http.StatusConflict, problemTypeInFlight, "Operation In Flight", "an identical idempotent operation is already in flight", map[string]any{
@@ -1867,20 +1884,16 @@ func (s *Server) controlledRESTRetry(
 	authEv.TimestampUTC = now
 	leaseTTL := targetTimeout(target) + 30*time.Second
 	leaseExp := s.now().Add(leaseTTL).Format(time.RFC3339Nano)
-	gen, claimed, err := s.store.ClaimAbsentRetryLease(r.Context(), s.identity, existing.ID, s.ownerID, leaseExp, now, store.MaxAbsentRetries, authEv)
+	claim, err := permit.Retry(r.Context(), s.store, s.identity, &existing, permit.Lease{Owner: s.ownerID, ExpiresAt: leaseExp, Now: now}, store.MaxAbsentRetries, authEv)
 	if err != nil {
 		_ = s.finalizeFencing(retryGC, false, true)
 		s.internalError(w, "claim controlled retry", err, nil)
 		return true
 	}
-	if !claimed {
+	if claim == nil {
 		_ = s.finalizeFencing(retryGC, false, true)
 		return false
 	}
-	existing.State = engine.StateDispatched
-	existing.DispatchOwner = s.ownerID
-	existing.DispatchGeneration = gen
-	existing.LeaseExpiresAt = leaseExp
 	// Dispatch from stored immutable descriptor when present.
 	storedMethod := existing.Inputs["_http_method"]
 	if storedMethod == "" {
@@ -1890,14 +1903,39 @@ func (s *Server) controlledRESTRetry(
 	if storedCT == "" {
 		storedCT = r.Header.Get("Content-Type")
 	}
-	s.dispatchRESTClaimed(w, r.Context(), existing, target, storedMethod, s.upstreamForRun(target, existing, upstreamURL), storedCT, storedBody, isMCP, retryGC)
+	s.dispatchRESTClaimed(w, r.Context(), existing, claim, target, storedMethod, s.upstreamForRun(target, existing, upstreamURL), storedCT, storedBody, isMCP, retryGC)
 	return true
+}
+
+// refuseClaim answers a call that was not sent because its claim is not good (any
+// more). The run is settled only if nobody else can be sending the call.
+func (s *Server) refuseClaim(w http.ResponseWriter, ctx context.Context, run store.RunRecord, gc *guardContext, err error) {
+	if !permit.Unsent(err) {
+		_ = s.finalizeFencing(gc, false, false)
+		writeJSON(w, http.StatusConflict, map[string]any{"error": "dispatch_lease_lost", "run_id": run.ID})
+		return
+	}
+	finCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	detail := s.hideError("use the dispatch claim", err)
+	if run.DispatchGeneration > 1 {
+		// An earlier attempt was sent.
+		_ = s.markProxyUncertain(finCtx, &run, feedback.CodeClaimRefused+" (retry not dispatched): "+detail)
+		_ = s.finalizeFencing(gc, false, false)
+	} else {
+		run.State, run.DispatchPID, run.UpdatedAt = engine.StateFailed, 0, s.nowUTC()
+		run.ErrorSummary = feedback.CodeClaimRefused + " (not dispatched): " + detail
+		_ = s.completeDispatched(finCtx, run, s.failedEvent(run, "http-proxy", run.ErrorSummary))
+		_ = s.finalizeFencing(gc, false, true)
+	}
+	writeJSON(w, http.StatusConflict, map[string]any{"error": feedback.CodeClaimRefused, "detail": detail, "run_id": run.ID, "state": run.State})
 }
 
 func (s *Server) dispatchRESTClaimed(
 	w http.ResponseWriter,
 	ctx context.Context,
 	run store.RunRecord,
+	claim *permit.DispatchClaim,
 	target config.TargetConfig,
 	method, upstreamURL, contentType string,
 	bodyBytes []byte,
@@ -1962,6 +2000,12 @@ func (s *Server) dispatchRESTClaimed(
 		writeJSON(w, http.StatusBadGateway, map[string]any{"error": "uncertain_outcome", "state": engine.StateUncertain, "run_id": run.ID, "detail": run.ErrorSummary})
 		return
 	}
+	// The claim is used up here, in memory and in the store. After this nobody
+	// can send the call under it again, also not this server after a restart.
+	if err := claim.Use(ctx, run); err != nil {
+		s.refuseClaim(w, ctx, run, gc, err)
+		return
+	}
 	// Never dispatch externally if recording the dispatched event fails.
 	if _, err := s.store.AppendEvent(ctx, s.identity, proof.Event{
 		RunID: run.ID, ActionName: run.ActionName, IdempotencyKey: run.IdempotencyKey,
@@ -1976,6 +2020,9 @@ func (s *Server) dispatchRESTClaimed(
 
 	reqCtx, reqCancel := context.WithTimeout(ctx, targetTimeout(target))
 	defer reqCancel()
+	// A server that stops and runs out of time cuts the call off, so that there
+	// is time to record it as UNCERTAIN.
+	defer context.AfterFunc(s.cut, reqCancel)()
 
 	// Start background lease + fence renewal so long upstream calls never expire prematurely (H-2/C5).
 	// If the dispatch lease is lost, cancel reqCtx immediately.
@@ -2076,6 +2123,9 @@ func (s *Server) dispatchRESTClaimed(
 	defer finCancel()
 
 	if err != nil {
+		if s.cut.Err() != nil {
+			err = errors.New("the server stopped before the answer came")
+		}
 		if mErr := s.markProxyUncertain(finCtx, &run, injected.ScrubString(fmt.Sprintf("upstream transport error: %v", err))); errors.Is(mErr, store.ErrLeaseLost) {
 			writeJSON(w, http.StatusConflict, map[string]any{"error": "dispatch_lease_lost", "run_id": run.ID})
 			return
@@ -2267,7 +2317,10 @@ func (s *Server) failCorruptRun(ctx context.Context, run store.RunRecord, actor 
 	_, _ = s.store.TransitionWithEvent(ctx, s.identity, run.ID, engine.StateAwaitingApproval, engine.StateFailed, cause.Error(), s.nowUTC(), s.failedEvent(run, actor, cause.Error()))
 }
 
-func (s *Server) dispatchApprovedProxyRun(ctx context.Context, run store.RunRecord, targetName, actor string) (*store.RunRecord, int, error) {
+func (s *Server) dispatchApprovedProxyRun(ctx context.Context, run store.RunRecord, approval *permit.ApprovalPermit, targetName, actor string) (*store.RunRecord, int, error) {
+	if err := approval.Use(run, actor); err != nil {
+		return nil, http.StatusConflict, err
+	}
 	target, ok := s.cfg.Targets[targetName]
 	if !ok {
 		return nil, http.StatusNotFound, fmt.Errorf("unknown target %q", targetName)
@@ -2323,20 +2376,16 @@ func (s *Server) dispatchApprovedProxyRun(ctx context.Context, run store.RunReco
 	gc := &guardContext{req: restoredReq, fencingTok: tok, effect: effect}
 
 	leaseExp := s.now().Add(targetTimeout(target) + 30*time.Second).Format(time.RFC3339Nano)
-	gen, claimed, err := s.store.ClaimDispatchLease(ctx, run.ID, engine.StateAwaitingApproval, s.ownerID, leaseExp, s.nowUTC())
+	claim, err := permit.Dispatch(ctx, s.store, &run, engine.StateAwaitingApproval, permit.Lease{Owner: s.ownerID, ExpiresAt: leaseExp, Now: s.nowUTC()})
 	if err != nil {
 		_ = s.finalizeFencing(gc, false, true)
 		return nil, http.StatusInternalServerError, errors.New(s.hideError("claim approval lease", err))
 	}
-	if !claimed {
+	if claim == nil {
 		_ = s.finalizeFencing(gc, false, true)
 		return nil, http.StatusConflict, errors.New("run is no longer awaiting approval")
 	}
 	s.recordGuardProvenance(gc, run.ID)
-	run.State = engine.StateDispatched
-	run.DispatchOwner = s.ownerID
-	run.DispatchGeneration = gen
-	run.LeaseExpiresAt = leaseExp
 	if _, err := s.store.AppendEvent(ctx, s.identity, proof.Event{
 		RunID: run.ID, ActionName: run.ActionName, IdempotencyKey: run.IdempotencyKey,
 		EventType: proof.EventApproved, TimestampUTC: s.nowUTC(), Actor: actor,
@@ -2347,7 +2396,7 @@ func (s *Server) dispatchApprovedProxyRun(ctx context.Context, run store.RunReco
 	}
 
 	recW := &captureResponseWriter{header: http.Header{}}
-	s.dispatchRESTClaimed(recW, ctx, run, target, run.Inputs["_http_method"], s.upstreamForRun(target, run, ""), run.Inputs["_content_type"], storedBody, isMCPRun, gc)
+	s.dispatchRESTClaimed(recW, ctx, run, claim, target, run.Inputs["_http_method"], s.upstreamForRun(target, run, ""), run.Inputs["_content_type"], storedBody, isMCPRun, gc)
 	updated, err := s.store.GetRunByID(ctx, run.ID)
 	if err != nil {
 		return nil, http.StatusInternalServerError, errors.New(s.hideError("read the run", err))
@@ -2815,7 +2864,7 @@ func (s *Server) handleHTTPMCPProxy(w http.ResponseWriter, r *http.Request) {
 	}
 
 	leaseExp := s.now().Add(targetTimeout(target) + 30*time.Second).Format(time.RFC3339Nano)
-	gen, claimed, err := s.store.ClaimDispatchLease(r.Context(), run.ID, engine.StatePending, s.ownerID, leaseExp, s.nowUTC(), policy.CircuitLimits(policyScope, s.cfg.CircuitBreaker, target.Policy)...)
+	claim, err := permit.Dispatch(r.Context(), s.store, &run, engine.StatePending, permit.Lease{Owner: s.ownerID, ExpiresAt: leaseExp, Now: s.nowUTC()}, policy.CircuitLimits(policyScope, s.cfg.CircuitBreaker, target.Policy)...)
 	if err != nil {
 		_ = s.finalizeFencing(gc, false, true)
 		if s.refuseCircuitFull(w, r.Context(), run, gc, err) {
@@ -2824,17 +2873,13 @@ func (s *Server) handleHTTPMCPProxy(w http.ResponseWriter, r *http.Request) {
 		s.internalError(w, "claim dispatch lease", err, nil)
 		return
 	}
-	if !claimed {
+	if claim == nil {
 		_ = s.finalizeFencing(gc, false, true)
 		writeJSON(w, http.StatusConflict, map[string]any{"error": "concurrent claim failed", "run_id": run.ID})
 		return
 	}
 	s.recordGuardProvenance(gc, run.ID)
-	run.State = engine.StateDispatched
-	run.DispatchOwner = s.ownerID
-	run.DispatchGeneration = gen
-	run.LeaseExpiresAt = leaseExp
-	s.dispatchRESTClaimed(w, r.Context(), run, target, http.MethodPost, target.BaseURL, "application/json", rawBody, true, gc)
+	s.dispatchRESTClaimed(w, r.Context(), run, claim, target, http.MethodPost, target.BaseURL, "application/json", rawBody, true, gc)
 }
 
 // detectMCPError classifies the response to an MCP call (JSON or SSE) from the

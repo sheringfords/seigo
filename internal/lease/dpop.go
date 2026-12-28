@@ -11,7 +11,6 @@ import (
 	"errors"
 	"io"
 	"net"
-	"net/http"
 	"net/url"
 	"strings"
 	"sync"
@@ -362,13 +361,14 @@ func (v *DPoPVerifier) Verify(ctx context.Context, proof string, request DPoPReq
 	return claims, nil
 }
 
-// VerifyHTTPRequest can be called from server/auth.go after token verification.
+// VerifyHeader is Verify for an HTTP request: proofs are the values of its DPoP
+// header, of which there must be one.
 // The caller provides the trusted public URL and issuer-verified confirmation key.
-func (v *DPoPVerifier) VerifyHTTPRequest(ctx context.Context, r *http.Request, externalURL, token, jkt string) (DPoPClaims, error) {
-	if r == nil || len(r.Header.Values("DPoP")) != 1 {
+func (v *DPoPVerifier) VerifyHeader(ctx context.Context, method string, proofs []string, externalURL, token, jkt string) (DPoPClaims, error) {
+	if len(proofs) != 1 {
 		return DPoPClaims{}, ErrDPoPInvalid
 	}
-	return v.Verify(ctx, r.Header.Get("DPoP"), DPoPRequest{Method: r.Method, URL: externalURL, AccessToken: token, JKT: jkt})
+	return v.Verify(ctx, proofs[0], DPoPRequest{Method: method, URL: externalURL, AccessToken: token, JKT: jkt})
 }
 
 // JSON struct decoding accepts case-insensitive names; JOSE members and claims
