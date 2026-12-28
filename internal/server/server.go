@@ -173,6 +173,11 @@ type Server struct {
 	warnings       io.Writer
 	skippedRows    sync.Map // rows that recovery could not read and has logged
 
+	active   inFlight           // requests and sweeps
+	stopping chan struct{}      // closed when the server begins to stop
+	cut      context.Context    // ends when a stopping server runs out of time
+	cutOff   context.CancelFunc // ends cut
+
 	// testHookBeforeExecGuards is nil outside tests.
 	testHookBeforeExecGuards func(store.RunRecord)
 }
@@ -277,7 +282,9 @@ func New(opts Options) *Server {
 		abandon:     &epoch.Coordinator{KV: opts.Store, Now: nowFn},
 		newRunIDFn:  newRunIDFn,
 		mux:         http.NewServeMux(),
+		stopping:    make(chan struct{}),
 	}
+	s.cut, s.cutOff = context.WithCancel(context.Background())
 	if s.authority = opts.Authority; s.authority == nil {
 		s.authority = authority.New(opts.Store, "", nowFn)
 	}
@@ -361,6 +368,16 @@ func (s *Server) refuseShellAction(w http.ResponseWriter, run *store.RunRecord) 
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w = newAgentReply(w, r)
+	if !s.active.enter() {
+		w.Header().Set("Connection", "close")
+		w.Header().Set("Retry-After", "1")
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": feedback.CodeUnreachable, "detail": "the server is stopping"})
+		return
+	}
+	defer s.active.leave()
+	ctx, done := s.untilCut(r.Context())
+	defer done()
+	r = r.WithContext(ctx)
 	// Before anything reads the other headers: another version may give them
 	// another meaning.
 	if err := protocol.CheckProtocol(r.Header); err != nil {
@@ -1050,6 +1067,8 @@ func (s *Server) handleEventsSSE(w http.ResponseWriter, r *http.Request) {
 	for {
 		select {
 		case <-r.Context().Done():
+			return
+		case <-s.stopping:
 			return
 		case <-s.after(wait):
 			events, err := s.store.ListEventsSince(r.Context(), cursor, sseBatch)
@@ -2001,6 +2020,9 @@ func (s *Server) dispatchRESTClaimed(
 
 	reqCtx, reqCancel := context.WithTimeout(ctx, targetTimeout(target))
 	defer reqCancel()
+	// A server that stops and runs out of time cuts the call off, so that there
+	// is time to record it as UNCERTAIN.
+	defer context.AfterFunc(s.cut, reqCancel)()
 
 	// Start background lease + fence renewal so long upstream calls never expire prematurely (H-2/C5).
 	// If the dispatch lease is lost, cancel reqCtx immediately.
@@ -2101,6 +2123,9 @@ func (s *Server) dispatchRESTClaimed(
 	defer finCancel()
 
 	if err != nil {
+		if s.cut.Err() != nil {
+			err = errors.New("the server stopped before the answer came")
+		}
 		if mErr := s.markProxyUncertain(finCtx, &run, injected.ScrubString(fmt.Sprintf("upstream transport error: %v", err))); errors.Is(mErr, store.ErrLeaseLost) {
 			writeJSON(w, http.StatusConflict, map[string]any{"error": "dispatch_lease_lost", "run_id": run.ID})
 			return

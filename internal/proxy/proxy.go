@@ -303,6 +303,8 @@ func (p *Proxy) RunCommand(ctx context.Context, clientIn io.Reader, clientOut io
 	}
 	// Isolate child into its own process group for clean teardown of subshells/npx trees.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	// A grandchild that keeps stderr open must not hold the session.
+	cmd.WaitDelay = 2 * time.Second
 
 	downIn, err := cmd.StdinPipe()
 	if err != nil {
@@ -357,7 +359,19 @@ func (p *Proxy) RunCommand(ctx context.Context, clientIn io.Reader, clientOut io
 		}
 	}()
 
-	err = p.Serve(ctx, clientIn, clientOut, downOut, downIn)
+	served := make(chan error, 1)
+	go func() { served <- p.Serve(ctx, clientIn, clientOut, downOut, downIn) }()
+	select {
+	case err = <-served:
+	case <-ctx.Done():
+		// Serve records the call in flight and returns, unless the client does not
+		// read its answer. Nothing is lost then: the outcome comes before the answer.
+		select {
+		case err = <-served:
+		case <-time.After(stopTime):
+			err = ctx.Err()
+		}
+	}
 	if p.notifier != nil {
 		p.notifier.Flush(2 * time.Second)
 	}
@@ -366,6 +380,10 @@ func (p *Proxy) RunCommand(ctx context.Context, clientIn io.Reader, clientOut io
 	}
 	return err
 }
+
+// stopTime bounds how long a stopped session records the call in flight: 5
+// seconds for its outcome, and what is left for the counters (catchDrain).
+const stopTime = 8 * time.Second
 
 // readFrameLine reads a single newline-delimited JSON-RPC frame of arbitrary size
 // using bufio.Reader (avoiding bufio.Scanner's 64KB default token limit).
@@ -491,9 +509,18 @@ func (p *Proxy) Serve(ctx context.Context, clientIn io.Reader, clientOut io.Writ
 	}()
 
 	var downWriteMu sync.Mutex
-	sendDownstream := func(raw []byte) error {
+	// A server that does not read must not hold the session for ever. When ctx
+	// ends during a write its input is closed: half a message is in it, so it
+	// could not take another one anyway.
+	sendDownstream := func(ctx context.Context, raw []byte) error {
 		downWriteMu.Lock()
 		defer downWriteMu.Unlock()
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if c, ok := downIn.(io.Closer); ok {
+			defer context.AfterFunc(ctx, func() { _ = c.Close() })()
+		}
 		if _, err := downIn.Write(raw); err != nil {
 			return err
 		}
@@ -524,15 +551,16 @@ func (p *Proxy) Serve(ctx context.Context, clientIn io.Reader, clientOut io.Writ
 		}
 		pendingMu.Unlock()
 
-		if err := sendDownstream(raw); err != nil {
+		sendCtx, cancel := context.WithTimeout(reqCtx, p.callTimeout)
+		defer cancel()
+		timer := time.NewTimer(p.callTimeout)
+		defer timer.Stop()
+		if err := sendDownstream(sendCtx, raw); err != nil {
 			pendingMu.Lock()
 			delete(pending, key)
 			pendingMu.Unlock()
 			return nil, fmt.Errorf("write to downstream MCP server: %w", err)
 		}
-
-		timer := time.NewTimer(p.callTimeout)
-		defer timer.Stop()
 
 		select {
 		case ev := <-ch:
@@ -553,15 +581,49 @@ func (p *Proxy) Serve(ctx context.Context, clientIn io.Reader, clientOut io.Writ
 		}
 	}
 
-	clientReader := bufio.NewReaderSize(clientIn, 256*1024)
+	// notify sends what has no answer.
+	notify := func(raw []byte) error {
+		sendCtx, cancel := context.WithTimeout(ctx, p.callTimeout)
+		defer cancel()
+		return sendDownstream(sendCtx, raw)
+	}
+
+	// A read of the client's input cannot be cancelled, so it does not happen
+	// here: a session that is stopped while it is idle has to end. The reader ends
+	// with its input, or with the process.
+	type clientLine struct {
+		raw []byte
+		err error
+	}
+	lines, ended := make(chan clientLine), make(chan struct{})
+	defer close(ended)
+	go func() {
+		reader := bufio.NewReaderSize(clientIn, 256*1024)
+		for {
+			raw, err := readFrameLine(reader)
+			select {
+			case lines <- clientLine{raw, err}:
+			case <-ended:
+				return
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
 
 	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		var rawLine []byte
+		var err error
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		default:
+		case l := <-lines:
+			rawLine, err = l.raw, l.err
 		}
-		rawLine, err := readFrameLine(clientReader)
 		if err != nil {
 			if errors.Is(err, io.EOF) {
 				return nil
@@ -601,7 +663,7 @@ func (p *Proxy) Serve(ctx context.Context, clientIn io.Reader, clientOut io.Writ
 			delete(serverRequests, key)
 			pendingMu.Unlock()
 			if solicited {
-				_ = sendDownstream(rawLine)
+				_ = notify(rawLine)
 			}
 			continue
 		}
@@ -616,7 +678,7 @@ func (p *Proxy) Serve(ctx context.Context, clientIn io.Reader, clientOut io.Writ
 				continue
 			}
 			if p.methods.Allows(req.Method) {
-				_ = sendDownstream(rawLine)
+				_ = notify(rawLine)
 			}
 			continue
 		}

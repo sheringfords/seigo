@@ -177,6 +177,10 @@ func (s *Server) recoverSagaMemory(ctx context.Context) error {
 // reduces duplicate scans; correctness survives overlapping sweeper epochs.
 // The parts do not depend on each other: one that fails does not stop the rest.
 func (s *Server) Sweep(ctx context.Context, leadership store.Leadership) error {
+	if !s.active.enter() {
+		return context.Canceled // the server is stopping
+	}
+	defer s.active.leave()
 	if leadership.Owner == "" || leadership.Epoch == 0 || !leadership.ExpiresAt.After(s.now()) {
 		return store.ErrLeadershipLost
 	}

@@ -135,6 +135,7 @@ func (l listener) serve(name string, h http.Handler, stderr io.Writer) int {
 		shut, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		_ = srv.Shutdown(shut)
+		_ = srv.Close() // whoever is still there
 	}()
 	fmt.Fprintf(stderr, "Seigo %s listening on %s\n", name, ln.Addr())
 	if *l.cert != "" {
