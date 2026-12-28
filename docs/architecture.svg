@@ -50,15 +50,15 @@
   <!-- ==================== LAYER 2 (MIDDLE): SEIGO EXECUTION KERNEL ==================== -->
   <g transform="translate(245, 240)">
     <!-- Lower stacked plates -->
-    <polygon points="0,-46 112,18 0,82 -112,18" fill="#1a1312" stroke="#ff5e3a" stroke-opacity="0.4" stroke-width="1.1"/>
-    <polygon points="0,-58 112,6 0,70 -112,6" fill="#221614" stroke="#ff5e3a" stroke-opacity="0.6" stroke-width="1.2"/>
+    <polygon points="0,-46 112,18 0,82 -112,18" fill="#0e1524" stroke="#6ea8fe" stroke-opacity="0.4" stroke-width="1.1"/>
+    <polygon points="0,-58 112,6 0,70 -112,6" fill="#111a2b" stroke="#6ea8fe" stroke-opacity="0.6" stroke-width="1.2"/>
     <!-- Primary Kernel Slab -->
-    <polygon points="0,-70 112,-6 0,58 -112,-6" fill="#2b1815" stroke="#ff5e3a" stroke-width="1.8" class="mid-glow"/>
-    <polygon points="-112,-6 0,58 0,68 -112,4" fill="#1f110f" stroke="#ff5e3a" stroke-width="1.2"/>
-    <polygon points="112,-6 0,58 0,68 112,4" fill="#271411" stroke="#ff5e3a" stroke-width="1.2"/>
+    <polygon points="0,-70 112,-6 0,58 -112,-6" fill="#152136" stroke="#6ea8fe" stroke-width="1.8" class="mid-glow"/>
+    <polygon points="-112,-6 0,58 0,68 -112,4" fill="#0f1828" stroke="#6ea8fe" stroke-width="1.2"/>
+    <polygon points="112,-6 0,58 0,68 112,4" fill="#131e31" stroke="#6ea8fe" stroke-width="1.2"/>
     <!-- Center Hexagonal Kernel Emblem -->
-    <polygon points="0,-24 24,-10 24,4 0,18 -24,4 -24,-10" fill="none" stroke="#ff5e3a" stroke-width="2.4"/>
-    <polygon points="0,-13 12,-6 12,1 0,8 -12,1 -12,-6" fill="#ff5e3a"/>
+    <polygon points="0,-24 24,-10 24,4 0,18 -24,4 -24,-10" fill="none" stroke="#6ea8fe" stroke-width="2.4"/>
+    <polygon points="0,-13 12,-6 12,1 0,8 -12,1 -12,-6" fill="#6ea8fe"/>
   </g>
 
   <!-- ==================== LAYER 1 (TOP): AGENTS & EPHEMERAL CODE ==================== -->
@@ -92,8 +92,8 @@
   <text x="476" y="176" class="sans p">production credentials and cannot bypass rules.</text>
 
   <!-- Callout 2: Seigo Kernel -->
-  <circle cx="430" cy="242" r="4.5" fill="#ff5e3a"/>
-  <line x1="435" y1="242" x2="462" y2="242" stroke="#ff5e3a" stroke-width="1.8"/>
+  <circle cx="430" cy="242" r="4.5" fill="#6ea8fe"/>
+  <line x1="435" y1="242" x2="462" y2="242" stroke="#6ea8fe" stroke-width="1.8"/>
   <text x="476" y="247" class="sans h">Seigo Execution &amp; Authority Kernel</text>
   <text x="476" y="272" class="sans p">One Go binary (3 direct deps, zero LLMs). Evaluates</text>
   <text x="476" y="291" class="sans p">pure policy in 1.6 us, enforces single-use permits and</text>
