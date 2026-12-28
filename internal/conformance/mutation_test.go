@@ -4703,6 +4703,34 @@ var mutants = []mutant{
 		pkg:  "./internal/server", run: "^TestEventStreamKeepsUpWithABusyTenant$",
 	},
 	{
+		name: "claim under a closed key (SQLite)", invariant: "SG1 (no write skew between a saga and its runs)",
+		file: "internal/store/claim.go",
+		old:  "if err := sqliteKeyOpen(ctx, conn, c.RunID); err != nil {",
+		new:  "if err := error(nil); err != nil {",
+		pkg:  "./internal/tx", run: "^TestClaimAndCompensationExclude$",
+	},
+	{
+		name: "saga gives up a step and leaves its key open", invariant: "SG1 (no write skew between a saga and its runs)",
+		file: "internal/tx/saga.go",
+		old:  "return facts.closeKeys(ctx, s, runs)",
+		new:  "return nil",
+		pkg:  "./internal/tx", run: "^TestClaimAndCompensationExclude$",
+	},
+	{
+		name: "saga reads its runs before its transaction", invariant: "SG1 (no write skew between a saga and its runs)",
+		file: "internal/tx/saga.go",
+		old:  "\treturn c.mutateStored(txID, false, func(s *Saga, runs store.RunView) error {\n\t\tfacts, err := factsOf(ctx, s, runs.RunByID, runs.RunByKey)\n",
+		new:  "\told, err := c.Get(txID)\n\tif err != nil {\n\t\treturn nil, err\n\t}\n\tfacts, err := c.runFacts(ctx, old)\n\treturn c.mutateStored(txID, false, func(s *Saga, runs store.RunView) error {\n",
+		pkg:  "./internal/tx", run: "^TestSagaReadsItsRunsInItsTransaction$",
+	},
+	{
+		name: "claim without its evidence", invariant: "E1 (evidence is atomic)",
+		file: "internal/store/claim.go",
+		old:  "if _, err := appendEvent(ctx, conn, id, ev); err != nil {",
+		new:  "if _, err := appendEvent(ctx, conn, id, ev); false {",
+		pkg:  "./internal/store", run: "^TestClaimAndUseCarryTheirEvidence$",
+	},
+	{
 		name: "claim used twice in memory", invariant: "linear handles",
 		file: "internal/permit/permit.go",
 		old:  "if !c.used.CompareAndSwap(false, true) {",
@@ -4719,7 +4747,7 @@ var mutants = []mutant{
 	{
 		name: "claim not used in the store", invariant: "linear handles",
 		file: "internal/permit/permit.go",
-		old:  "err := c.be.UseDispatch(ctx, c.use)",
+		old:  "err := c.be.UseDispatch(ctx, c.id, c.use, evs...)",
 		new:  "err := error(nil)",
 		pkg:  "./internal/permit", run: "^TestDispatchClaimIsUsedOnceAcrossReopen$",
 	},
