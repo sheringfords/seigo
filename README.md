@@ -12,6 +12,10 @@ Agents retry blindly, race each other, and can be talked into things by the text
 
 It works for coding agents and for agents that only call an API or a database.
 
+<p align="center">
+  <img src="docs/demo.svg" width="100%" alt="Animated demo of seigo up --demo: duplicate refund blocked, $50,000 refund denied in 1.6 microseconds, broken database migration caught in Shadow Production, and Ed25519 receipt verified offline.">
+</p>
+
 ![Agents send every write through the Seigo runtime. Seigo refuses it, holds it for approval, dispatches it once, or rehearses it in Shadow Production before a steward promotes it.](docs/architecture.svg)
 
 [Quickstart](#quickstart) · [Shadow Production](#shadow-production) · [Integrations](#integrations) · [Evidence](#evidence) · [Limits](#limits) · [CLI](docs/cli.md) · [Changelog](CHANGELOG.md)
