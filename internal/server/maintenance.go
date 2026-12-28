@@ -173,22 +173,27 @@ func (s *Server) recoverSagaMemory(ctx context.Context) error {
 }
 
 // Sweep performs recovery only, never retries an ambiguous external effect.
-// Each mutation uses state CAS or the dispatch owner's generation. Leadership
-// reduces duplicate scans; correctness survives overlapping sweeper epochs.
+// Each of its transactions checks in the database that leadership is still the
+// one in force, so a leader that was paused changes nothing after another took
+// over. The mutations also use state CAS or the generation of the dispatch owner.
+// The one exception is the outcome of a call or delivery that was sent: its claim
+// protects that, and only its holder knows it.
 // The parts do not depend on each other: one that fails does not stop the rest.
 func (s *Server) Sweep(ctx context.Context, leadership store.Leadership) error {
 	if !s.active.enter() {
 		return context.Canceled // the server is stopping
 	}
 	defer s.active.leave()
-	if leadership.Owner == "" || leadership.Epoch == 0 || !leadership.ExpiresAt.After(s.now()) {
+	// ExpiresAt is in the time of the database, so what is left is measured on the
+	// monotonic clock of this process.
+	left := time.Until(leadership.Deadline)
+	if leadership.Name == "" || leadership.Owner == "" || leadership.Epoch == 0 || left <= 0 {
 		return store.ErrLeadershipLost
 	}
-	// The deadline is the leadership's remaining duration on the server's own
-	// clock; a wall-clock deadline from an injected-clock expiry aborted
-	// recovery immediately (found by the T15 heal phase).
-	sweepCtx, cancel := context.WithTimeout(ctx, leadership.ExpiresAt.Sub(s.now()))
+	sweepCtx, cancel := context.WithTimeout(ctx, left)
 	defer cancel()
+	// Each transaction checks in the database that this server still leads.
+	sweepCtx = store.WithLeadership(sweepCtx, leadership)
 	if err := s.authority.Lead(sweepCtx, leadership.Epoch); err != nil {
 		// Recovery works on what the database has, so it goes on. If the database
 		// went back or the checkpoint cannot be written, Current fails, and with

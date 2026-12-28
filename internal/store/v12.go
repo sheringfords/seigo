@@ -273,7 +273,12 @@ func (p *PostgresStore) ClaimDueWebhookOutbox(ctx context.Context, nowUTC, claim
 	if err := errors.Join(outboxClaimArgs(claimToken, claimFor, &limit), fixedTimes(&nowUTC)); err != nil {
 		return nil, err
 	}
-	rows, err := p.pool.Query(ctx, `
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+	rows, err := tx.Query(ctx, `
 		WITH due AS MATERIALIZED (
 			SELECT id AS due_id FROM webhook_outbox
 			WHERE status = 'pending' AND next_attempt_at <= $1 AND expires_at > $1
@@ -297,6 +302,10 @@ func (p *PostgresStore) ClaimDueWebhookOutbox(ctx context.Context, nowUTC, claim
 		out = append(out, r)
 	}
 	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	rows.Close()
+	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}
 	sortDue(out)

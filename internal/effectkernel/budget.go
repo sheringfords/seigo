@@ -1,6 +1,7 @@
 package effectkernel
 
 import (
+	"context"
 	"fmt"
 
 	"github.com/sheringfords/seigo/internal/concurrency"
@@ -35,7 +36,8 @@ const (
 // ReserveBudget takes the locks and charges the lease for the next dispatch of run.
 // The charge belongs to that dispatch: to reserve it again, after a crash or in a
 // race with another process, costs nothing.
-func (k *Kernel) ReserveBudget(run store.RunRecord, req guard.Request, t Terms) (*Budget, error) {
+func (k *Kernel) ReserveBudget(ctx context.Context, run store.RunRecord, req guard.Request, t Terms) (*Budget, error) {
+	req.Context = ctx
 	req.Budget = fmt.Sprintf("%s/%d", run.ID, run.DispatchGeneration+1)
 	req.MinLockTTL = t.Timeout + leaseSlack
 	fence, lease, err := k.Guards.CheckExecutionWithRefund(req, t.Guard, t.Params)

@@ -56,6 +56,15 @@ func (e *env) start(path string, accept uint64) (*Authority, uint64) {
 	return a, n
 }
 
+func (e *env) life() store.Life {
+	e.t.Helper()
+	l, err := e.authority("").Life(context.Background())
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return l
+}
+
 // both runs f on the relational tables and on the KV fallback.
 func both(t *testing.T, f func(t *testing.T, e *env)) {
 	t.Run("relational", func(t *testing.T) { f(t, newEnv(t, false)) })
@@ -240,7 +249,7 @@ func TestAcceptWithoutAnyCheckpoint(t *testing.T) {
 
 // rewind puts the authority of the store back to what it was, as a restored
 // backup does.
-func (e *env) rewind(incarnation, mark uint64) {
+func (e *env) rewind(l store.Life, mark uint64) {
 	e.t.Helper()
 	ctx := context.Background()
 	if _, ok := e.be.(*store.Store); ok {
@@ -249,18 +258,18 @@ func (e *env) rewind(incarnation, mark uint64) {
 			e.t.Fatal(err)
 		}
 		defer func() { _ = db.Close() }()
-		if _, err := db.ExecContext(ctx, `UPDATE leader_leases SET authority_incarnation = ? WHERE name = ?`, incarnation, rowName); err != nil {
+		if _, err := db.ExecContext(ctx, `UPDATE leader_leases SET authority_incarnation = ?, authority_nonce = ? WHERE name = ?`, l.Number, l.Nonce, rowName); err != nil {
 			e.t.Fatal(err)
 		}
 	} else {
-		e.setKV(rowName, incarnation)
+		e.setKV(rowName, l.String())
 	}
-	e.setKV(markKey, mark)
+	e.setKV(markKey, strconv.FormatUint(mark, 10))
 }
 
-func (e *env) setKV(key string, n uint64) {
+func (e *env) setKV(key, value string) {
 	e.t.Helper()
-	err := e.be.UpdateKV(context.Background(), kvNamespace, key, func([]byte, bool) ([]byte, error) { return strconv.AppendUint(nil, n, 10), nil })
+	err := e.be.UpdateKV(context.Background(), kvNamespace, key, func([]byte, bool) ([]byte, error) { return []byte(value), nil })
 	if err != nil {
 		e.t.Fatal(err)
 	}
@@ -270,6 +279,7 @@ func TestCheckpointFindsARestoredDatabase(t *testing.T) {
 	both(t, func(t *testing.T, e *env) {
 		ctx := context.Background()
 		a, n1 := e.start(e.file, 0)
+		life1 := e.life()
 		_, n2 := e.start(e.file, 0)
 		refused := func(accept uint64, want string) {
 			t.Helper()
@@ -279,7 +289,7 @@ func TestCheckpointFindsARestoredDatabase(t *testing.T) {
 		}
 		refused(n2, "not behind")
 
-		e.rewind(n1, 1)
+		e.rewind(life1, 1)
 		if _, err := a.Current(ctx); err != nil {
 			t.Fatalf("the first server saw %d only: %v", n1, err)
 		}
@@ -302,7 +312,7 @@ func TestCheckpointFindsARestoredDatabase(t *testing.T) {
 		if err := b.Lead(ctx, 1); err != nil || b.mark <= mark {
 			t.Fatalf("mark %d after %d: %v", b.mark, mark, err)
 		}
-		e.rewind(n4, mark)
+		e.rewind(e.life(), mark)
 		refused(0, ErrRewound.Error())
 		// The running server notices as well, and stays wary.
 		e.now = e.now.Add(markInterval)
@@ -331,13 +341,71 @@ func TestCheckpointFindsARestoredDatabase(t *testing.T) {
 func TestClockBehindTheCheckpoint(t *testing.T) {
 	both(t, func(t *testing.T, e *env) {
 		ctx := context.Background()
-		_, n1 := e.start(e.file, 0)
+		e.start(e.file, 0)
+		life1 := e.life()
 		_, n2 := e.start(e.file, 0)
 		_, n3 := e.start(e.file, 0)
-		e.rewind(n1, 1)
+		e.rewind(life1, 1)
 		e.now = e.now.Add(-time.Hour)
 		if err := e.authority(e.file).Start(ctx, n3); !errors.Is(err, ErrRewound) {
 			t.Fatalf("incarnation %d was given out again: %v", n2, err)
 		}
+	})
+}
+
+// Without a checkpoint, a server on a restored database can number an incarnation
+// as a forgotten one was numbered, when its clock is behind. The nonce still tells
+// the two apart.
+func TestTheSameNumberIsNotTheSameIncarnation(t *testing.T) {
+	both(t, func(t *testing.T, e *env) {
+		ctx := context.Background()
+		a, n := e.start("", 0)
+		life, err := a.Life(ctx)
+		if err != nil || life.Number != n || len(life.Nonce) != 16 {
+			t.Fatalf("life %s %v", life, err)
+		}
+		watching, _ := e.start(e.file, 0)
+		if err := os.Remove(e.file); err != nil {
+			t.Fatal(err)
+		}
+		e.rewind(store.Life{Number: n - 1, Nonce: "0123456789abcdef"}, 0)
+		b, again := e.start("", 0)
+		if again != n {
+			t.Fatalf("control: incarnation %d, want %d again", again, n)
+		}
+		if other, err := b.Life(ctx); err != nil || other.Nonce == life.Nonce || other == life {
+			t.Fatalf("the incarnation %s was given twice: %s %v", life, other, err)
+		}
+		if _, err := a.Current(ctx); !errors.Is(err, ErrRewound) {
+			t.Fatalf("a server that saw the first one: %v", err)
+		}
+		if _, err := watching.Current(ctx); !errors.Is(err, ErrRewound) {
+			t.Fatalf("a server that saw a later one: %v", err)
+		}
+	})
+}
+
+// The checkpoint has the nonce as well. One of an older version has none.
+func TestCheckpointComparesTheNonce(t *testing.T) {
+	both(t, func(t *testing.T, e *env) {
+		ctx := context.Background()
+		a, n := e.start(e.file, 0)
+		c, err := a.load()
+		if life, _ := a.Life(ctx); err != nil || c.Nonce != life.Nonce || c.Nonce == "" {
+			t.Fatalf("checkpoint %+v %v, life %s", c, err, life)
+		}
+		write := func(nonce string) {
+			t.Helper()
+			raw := `{"schema":"` + fileSchema + `","incarnation":` + strconv.FormatUint(n, 10) + `,"mark":1,"nonce":"` + nonce + `"}`
+			if err := os.WriteFile(e.file, []byte(raw), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		write("0123456789abcdef")
+		if err := e.authority(e.file).Start(ctx, 0); !errors.Is(err, ErrRewound) {
+			t.Fatalf("a database in another incarnation of the same number: %v", err)
+		}
+		write("")
+		e.start(e.file, 0)
 	})
 }

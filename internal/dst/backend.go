@@ -250,8 +250,12 @@ func (f *FaultyBackend) UseDispatch(ctx context.Context, id *proof.Identity, u s
 	return call0(f, "UseDispatch", u.RunID, func() error { return f.inner.UseDispatch(ctx, id, u, evs...) })
 }
 
-func (f *FaultyBackend) Incarnation(ctx context.Context) (uint64, error) {
-	return call1(f, "Incarnation", "", func() (uint64, error) { return f.inner.Incarnation(ctx) })
+func (f *FaultyBackend) Life(ctx context.Context) (store.Life, error) {
+	return call1(f, "Life", "", func() (store.Life, error) { return f.inner.Life(ctx) })
+}
+
+func (f *FaultyBackend) Clock(ctx context.Context, own time.Time) (time.Time, error) {
+	return f.inner.Clock(ctx, own)
 }
 
 func (f *FaultyBackend) RenewDispatchLease(ctx context.Context, runID, ownerID string, generation int64, leaseExpiresAt, updatedAt string) (bool, error) {

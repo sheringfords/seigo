@@ -215,9 +215,9 @@ func normalizeState(ps *persistedState) {
 	}
 }
 
-func (a *Airlock) mutate(fn func(ps *persistedState) error) error {
+func (a *Airlock) mutate(ctx context.Context, fn func(ps *persistedState) error) error {
 	if a.be != nil {
-		return a.be.UpdateKV(context.Background(), kvNamespace, kvStateKey, func(cur []byte, exists bool) ([]byte, error) {
+		return a.be.UpdateKV(ctx, kvNamespace, kvStateKey, func(cur []byte, exists bool) ([]byte, error) {
 			ps := newPersistedState()
 			if exists && len(cur) > 0 {
 				if err := json.Unmarshal(cur, ps); err != nil {
@@ -275,6 +275,11 @@ func (a *Airlock) loadReadOnly() (*persistedState, error) {
 
 // RecordProvenance registers a swarm run's provenance edges (agent_id, parent_run_id, tx_id).
 func (a *Airlock) RecordProvenance(runID, agentID, parentRunID, txID string) error {
+	return a.RecordProvenanceContext(context.Background(), runID, agentID, parentRunID, txID)
+}
+
+// RecordProvenanceContext is RecordProvenance for work that ctx bounds.
+func (a *Airlock) RecordProvenanceContext(ctx context.Context, runID, agentID, parentRunID, txID string) error {
 	runID = strings.TrimSpace(runID)
 	agentID = strings.TrimSpace(agentID)
 	parentRunID = strings.TrimSpace(parentRunID)
@@ -282,7 +287,6 @@ func (a *Airlock) RecordProvenance(runID, agentID, parentRunID, txID string) err
 		return errors.New("run_id is required")
 	}
 	if a.rel != nil {
-		ctx := context.Background()
 		if err := a.ensureLegacyMigrated(ctx); err != nil {
 			return err
 		}
@@ -295,7 +299,7 @@ func (a *Airlock) RecordProvenance(runID, agentID, parentRunID, txID string) err
 			RecordedAt:  time.Now().UTC().Format("2006-01-02T15:04:05.000000Z"),
 		})
 	}
-	return a.mutate(func(ps *persistedState) error {
+	return a.mutate(ctx, func(ps *persistedState) error {
 		if _, exists := ps.Nodes[runID]; exists {
 			return nil
 		}
@@ -430,7 +434,7 @@ func (a *Airlock) QuarantineWithin(kind Kind, target, reason string, lim Limits)
 		return report, nil
 	}
 	var report *QuarantineReport
-	err := a.mutate(func(ps *persistedState) (err error) {
+	err := a.mutate(context.Background(), func(ps *persistedState) (err error) {
 		report, err = computeQuarantine(ps, kind, target, reason, lim)
 		return err
 	})
@@ -548,10 +552,14 @@ func (a *Airlock) CheckAllowed(agentID, parentRunID, txOrRunID string) error {
 // subject's agent, parent run, run or transaction is quarantined. A run whose
 // parent is quarantined is recorded as quarantined too.
 func (a *Airlock) Check(sub Subject) error {
+	return a.CheckContext(context.Background(), sub)
+}
+
+// CheckContext is Check for work that ctx bounds.
+func (a *Airlock) CheckContext(ctx context.Context, sub Subject) error {
 	aid, prid := strings.TrimSpace(sub.AgentID), strings.TrimSpace(sub.ParentRunID)
 	rid, txid := strings.TrimSpace(sub.RunID), strings.TrimSpace(sub.TxID)
 	if a.rel != nil {
-		ctx := context.Background()
 		if err := a.ensureLegacyMigrated(ctx); err != nil {
 			return fmt.Errorf("%w: airlock state error: %v", ErrQuarantined, err)
 		}
@@ -598,7 +606,7 @@ func (a *Airlock) Check(sub Subject) error {
 	}
 	if reason, bad := ps.QuarantinedRuns[prid]; bad {
 		if rid != "" {
-			_ = a.mutate(func(s *persistedState) error {
+			_ = a.mutate(context.Background(), func(s *persistedState) error {
 				s.QuarantinedRuns[rid] = "descendant of quarantined run " + prid
 				return nil
 			})

@@ -211,7 +211,10 @@ func (s *Store) withImmediateTx(ctx context.Context, fn func(conn *sql.Conn) err
 		if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
 			return err
 		}
-		if err := fn(conn); err != nil {
+		if err = checkLeadership(ctx, sqliteShadowTx{conn}, ""); err == nil {
+			err = fn(conn)
+		}
+		if err != nil {
 			_, _ = conn.ExecContext(context.Background(), "ROLLBACK")
 			return err
 		}

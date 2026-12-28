@@ -35,6 +35,9 @@ var (
 
 // Request carries the transport-agnostic v0.6 guard metadata for a single execution.
 type Request struct {
+	// Context bounds what is written for the request before its call is sent. Nil
+	// is the background. What is given back afterwards does not depend on it.
+	Context context.Context
 	// RunID is the run about to be dispatched; empty before a run exists.
 	RunID           string
 	AgentID         string
@@ -169,10 +172,17 @@ const PivotLockPrefix = "effect:"
 // CheckpointLockPrefix starts the locks that serialize checkpoint updates.
 const CheckpointLockPrefix = "server/checkpoint/"
 
+func (req Request) context() context.Context {
+	if req.Context == nil {
+		return context.Background()
+	}
+	return req.Context
+}
+
 // CheckQuarantine refuses a request whose agent, parent run, saga or own run
 // is quarantined.
 func (k *Kernel) CheckQuarantine(req Request) error {
-	if err := k.Airlock.Check(airlock.Subject{AgentID: req.AgentID, ParentRunID: req.ParentRunID, RunID: req.RunID, TxID: req.TxID}); err != nil {
+	if err := k.Airlock.CheckContext(req.context(), airlock.Subject{AgentID: req.AgentID, ParentRunID: req.ParentRunID, RunID: req.RunID, TxID: req.TxID}); err != nil {
 		return fmt.Errorf("%w: %v", ErrQuarantined, err)
 	}
 	return nil
@@ -257,7 +267,7 @@ func (k *Kernel) CheckExecutionWithRefund(req Request, gp config.GuardPolicy, pa
 			keys = []string{base}
 		}
 		for i, key := range keys {
-			tok, err := k.Concurrency.Acquire(LockKey(req.Tenant, key), holderRun, agent, versions[i], ttl)
+			tok, err := k.Concurrency.AcquireContext(req.context(), LockKey(req.Tenant, key), holderRun, agent, versions[i], ttl)
 			if err != nil {
 				_ = k.AbortFence(fenceTok)
 				return nil, nil, fmt.Errorf("%w: %v", ErrResourceConflict, err)
@@ -309,7 +319,7 @@ func (k *Kernel) CheckExecutionWithRefund(req Request, gp config.GuardPolicy, pa
 		if hold.Key == "" {
 			hold.Key = hold.Holder
 		}
-		if err = k.Leases.Reserve(&l, lease.AuthContext{
+		if err = k.Leases.ReserveContext(req.context(), &l, lease.AuthContext{
 			Action:      req.ActionName,
 			ResourceKey: resForLease,
 			Method:      req.Method,
@@ -331,7 +341,7 @@ func (k *Kernel) RecordProvenance(runID string, req Request) error {
 	if req.AgentID == "" && req.ParentRunID == "" && req.TxID == "" {
 		return nil
 	}
-	return k.Airlock.RecordProvenance(runID, req.AgentID, req.ParentRunID, req.TxID)
+	return k.Airlock.RecordProvenanceContext(req.context(), runID, req.AgentID, req.ParentRunID, req.TxID)
 }
 
 // CommitFence commits an acquired fencing token and propagates any persistence/expiry error.
@@ -539,10 +549,8 @@ func StartLeaseRenewerWithFence(
 		leaseTTL = 30 * time.Second
 	}
 	interval := leaseTTL / 3
-	if fenceTok != nil && !fenceTok.ExpiresAt.IsZero() {
-		if rem := time.Until(fenceTok.ExpiresAt); rem > 0 && rem/3 < interval {
-			interval = rem / 3
-		}
+	if fenceTok != nil && fenceTok.TTL > 0 {
+		interval = min(interval, fenceTok.TTL/3)
 	}
 	if interval < 50*time.Millisecond {
 		interval = 50 * time.Millisecond

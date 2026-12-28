@@ -26,6 +26,12 @@ type Leadership struct {
 	Epoch                uint64    `json:"epoch"`
 	ExpiresAt            time.Time `json:"expires_at"`
 	AuthorityIncarnation uint64    `json:"authority_incarnation,omitempty"`
+
+	// Name is the lease that was won. WithLeadership needs it.
+	Name string `json:"-"`
+	// Deadline ends the leadership on the monotonic clock of this process.
+	// ExpiresAt is in the time of the database.
+	Deadline time.Time `json:"-"`
 }
 
 // Leader uses a PgBouncer-safe relational leader_leases table with atomic SQL
@@ -33,16 +39,15 @@ type Leadership struct {
 // transactional KV only for mock/fault-injection backends).
 // Create a distinct instance per contender. Do not copy a Leader.
 type Leader struct {
-	backend       Backend
-	name          string
-	owner         string
-	ttl           time.Duration
-	now           func() time.Time
-	mu            sync.Mutex
-	held          Leadership
-	localDeadline time.Time
-	conn          *pgx.Conn
-	advisoryKey   int64
+	backend     Backend
+	name        string
+	owner       string
+	ttl         time.Duration
+	now         func() time.Time
+	mu          sync.Mutex
+	held        Leadership
+	conn        *pgx.Conn
+	advisoryKey int64
 }
 
 func NewLeader(backend Backend, name string, ttl time.Duration) (*Leader, error) {
@@ -70,9 +75,7 @@ func (l *Leader) TryAcquire(ctx context.Context) (token Leadership, acquired boo
 		if err != nil || !acquired {
 			return Leadership{}, false, err
 		}
-		l.held = token
-		l.localDeadline = localDeadline
-		return token, true, nil
+		return l.hold(token, localDeadline), true, nil
 	}
 	localDeadline := time.Now().Add(l.ttl)
 	err = l.backend.UpdateKV(ctx, leaderNamespace, l.name, func(current []byte, exists bool) ([]byte, error) {
@@ -105,9 +108,13 @@ func (l *Leader) TryAcquire(ctx context.Context) (token Leadership, acquired boo
 		}
 		return Leadership{}, false, err
 	}
+	return l.hold(token, localDeadline), true, nil
+}
+
+func (l *Leader) hold(token Leadership, deadline time.Time) Leadership {
+	token.Name, token.Deadline = l.name, deadline
 	l.held = token
-	l.localDeadline = localDeadline
-	return token, true, nil
+	return token
 }
 
 func (l *Leader) clock(ctx context.Context) (time.Time, error) {
@@ -137,9 +144,7 @@ func (l *Leader) Renew(ctx context.Context) (Leadership, error) {
 			l.held = Leadership{}
 			return Leadership{}, ErrLeadershipLost
 		}
-		l.held = next
-		l.localDeadline = localDeadline
-		return next, nil
+		return l.hold(next, localDeadline), nil
 	}
 	var next Leadership
 	localDeadline := time.Now().Add(l.ttl)
@@ -164,9 +169,7 @@ func (l *Leader) Renew(ctx context.Context) (Leadership, error) {
 		l.dropConnection()
 		return Leadership{}, err
 	}
-	l.held = next
-	l.localDeadline = localDeadline
-	return next, nil
+	return l.hold(next, localDeadline), nil
 }
 
 // Release uses owner+epoch CAS; a stale leader cannot release its successor.
@@ -244,7 +247,7 @@ func LeaderLoop(ctx context.Context, leader *Leader, interval time.Duration, wor
 func (l *Leader) renewDeadline() time.Time {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return l.localDeadline
+	return l.held.Deadline
 }
 
 func runLeader(ctx context.Context, leader *Leader, interval time.Duration, token Leadership, work func(context.Context, Leadership) error) error {

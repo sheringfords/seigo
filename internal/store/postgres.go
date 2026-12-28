@@ -17,7 +17,7 @@ import (
 // PostgresStore implements Backend using PostgreSQL + pgxpool for distributed
 // multi-container swarms with atomic ON CONFLICT claims and row-level locking.
 type PostgresStore struct {
-	pool *pgxpool.Pool
+	pool fencedPool
 }
 
 // PostgresSchemaSQL returns the idempotent PostgreSQL DDL for Seigo tables.
@@ -108,11 +108,11 @@ func OpenPostgres(ctx context.Context, dsn string) (*PostgresStore, error) {
 		pool.Close()
 		return nil, fmt.Errorf("open postgres: %w", err)
 	}
-	return &PostgresStore{pool: pool}, nil
+	return &PostgresStore{pool: fencedPool{pool}}, nil
 }
 
 func (p *PostgresStore) Close() error {
-	if p != nil && p.pool != nil {
+	if p != nil && p.pool.Pool != nil {
 		p.pool.Close()
 	}
 	return nil

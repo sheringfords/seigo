@@ -141,7 +141,8 @@ func TestDispatchClaimIsBound(t *testing.T) {
 			"generation":  {func(u *store.DispatchUse) { u.Generation++ }, store.ErrLeaseLost},
 			"operation":   {func(u *store.DispatchUse) { u.Operation = "http:refund" }, store.ErrClaimMismatch},
 			"resource":    {func(u *store.DispatchUse) { u.Resource = "hash-changed" }, store.ErrClaimMismatch},
-			"incarnation": {func(u *store.DispatchUse) { u.Incarnation++ }, store.ErrClaimMismatch},
+			"incarnation": {func(u *store.DispatchUse) { u.Life.Number++ }, store.ErrClaimMismatch},
+			"nonce":       {func(u *store.DispatchUse) { u.Life.Nonce = "0123456789abcdef" }, store.ErrClaimMismatch},
 			"no owner":    {func(u *store.DispatchUse) { u.Owner = "" }, store.ErrLeaseLost},
 		} {
 			u := c.use
@@ -175,7 +176,7 @@ func TestDispatchClaimEnds(t *testing.T) {
 			t.Fatalf("a claim whose run was swept: %v", err)
 		}
 
-		if _, err := rel.BumpLeaderAuthorityIncarnation(ctx, store.AuthorityLease, time.Now()); err != nil {
+		if _, err := rel.BeginLife(ctx, store.AuthorityLease, time.Now()); err != nil {
 			t.Fatal(err)
 		}
 		if err := c1.Use(ctx, run); !errors.Is(err, store.ErrClaimMismatch) || !Unsent(err) {
