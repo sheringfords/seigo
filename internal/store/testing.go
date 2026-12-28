@@ -83,11 +83,7 @@ func OnEachTestBackend(t *testing.T, test func(t *testing.T, open func() Backend
 		})
 	})
 	t.Run("postgres", func(t *testing.T) {
-		dsn := os.Getenv(TestDSN)
-		if dsn == "" {
-			t.Skip(TestDSN + " not set")
-		}
-		scoped := testSchema(t, dsn)
+		scoped := TestPostgres(t)
 		test(t, func() Backend {
 			pg, err := OpenPostgres(context.Background(), scoped)
 			if err != nil {
@@ -97,6 +93,16 @@ func OnEachTestBackend(t *testing.T, test func(t *testing.T, open func() Backend
 			return pg
 		})
 	})
+}
+
+// TestPostgres returns the DSN of a new schema of the test server. Without a TestDSN
+// it skips the test.
+func TestPostgres(t *testing.T) string {
+	dsn := os.Getenv(TestDSN)
+	if dsn == "" {
+		t.Skip(TestDSN + " not set")
+	}
+	return testSchema(t, dsn)
 }
 
 // testSchema creates a schema that lasts as long as the test and returns the DSN
