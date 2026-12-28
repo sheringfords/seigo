@@ -24,7 +24,7 @@ func TestDeterministicCrashSimulation(t *testing.T) {
 		t.Fatalf("simulation invariants violated:\n%s", rep.FormatTable())
 	}
 	if rep.SagasCompensated == 0 || rep.ConflictsBlocked == 0 || rep.SubgraphsQuarantined == 0 ||
-		rep.EscalationsBlocked == 0 || rep.StaleEpochsRejected == 0 || rep.DBReopens == 0 {
+		rep.EscalationsBlocked == 0 || rep.StaleEpochsRejected == 0 || rep.DBReopens == 0 || rep.QueuedWritersServed == 0 || rep.ZombieCommitsRefused == 0 {
 		t.Fatalf("expected all 5 foundational primitives and DB reopens to be exercised:\n%s", rep.FormatTable())
 	}
 }
