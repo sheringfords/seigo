@@ -288,10 +288,11 @@ type TargetConfig struct {
 	SecretRefs      []SecretRef       `yaml:"secret_refs,omitempty"`
 	IFC             *IFCConfig        `yaml:"ifc,omitempty"`
 	Timeout         string            `yaml:"timeout,omitempty"`
-	RequireApproval bool              `yaml:"require_approval,omitempty"`
-	Policy          *PolicyConfig     `yaml:"policy,omitempty"`
-	Reconcile       *ReconcileConfig  `yaml:"reconcile,omitempty"`
-	Guards          *GuardPolicy      `yaml:"guards,omitempty"`
+	Timeouts        `yaml:",inline"`
+	RequireApproval bool             `yaml:"require_approval,omitempty"`
+	Policy          *PolicyConfig    `yaml:"policy,omitempty"`
+	Reconcile       *ReconcileConfig `yaml:"reconcile,omitempty"`
+	Guards          *GuardPolicy     `yaml:"guards,omitempty"`
 	// Effect is the RFC-002 effect class of every operation on this target
 	// (read_only, idempotent, compensatable, pivot); ToolEffects overrides it per MCP tool.
 	Effect      string            `yaml:"effect,omitempty"`
@@ -350,10 +351,11 @@ func (t TargetConfig) Disclosure() string {
 
 // Action defines a named, operator-configured consequential operation.
 type Action struct {
-	Description     string           `yaml:"description,omitempty"`
-	Command         string           `yaml:"command"`
-	VerifyCmd       string           `yaml:"verify_cmd,omitempty"`
-	Timeout         string           `yaml:"timeout,omitempty"`
+	Description     string `yaml:"description,omitempty"`
+	Command         string `yaml:"command"`
+	VerifyCmd       string `yaml:"verify_cmd,omitempty"`
+	Timeout         string `yaml:"timeout,omitempty"`
+	Timeouts        `yaml:",inline"`
 	VerifyTimeout   string           `yaml:"verify_timeout,omitempty"`
 	RequireApproval bool             `yaml:"require_approval,omitempty"`
 	RequiredInputs  []string         `yaml:"required_inputs,omitempty"`
@@ -461,24 +463,21 @@ type RenderedCommand struct {
 	Env     []string
 }
 
-// TimeoutDuration parses the action's execution timeout, defaulting to 60s.
+// TimeoutDuration parses the action's attempt timeout, defaulting to 60s.
 func (a Action) TimeoutDuration() (time.Duration, error) {
-	if strings.TrimSpace(a.Timeout) == "" {
-		return DefaultTimeout, nil
-	}
-	d, err := time.ParseDuration(strings.TrimSpace(a.Timeout))
+	d, err := a.attempt(a.Timeout)
 	if err != nil {
-		return 0, fmt.Errorf("invalid timeout %q: %w", a.Timeout, err)
+		return 0, err
 	}
-	if d <= 0 {
-		return 0, fmt.Errorf("timeout must be positive, got %q", a.Timeout)
+	if d == 0 {
+		return DefaultTimeout, nil
 	}
 	return d, nil
 }
 
-// TimeoutDuration is the time limit of one call to the target.
+// TimeoutDuration is the attempt timeout: the time limit of one call to the target.
 func (t TargetConfig) TimeoutDuration() time.Duration {
-	if d, err := time.ParseDuration(strings.TrimSpace(t.Timeout)); err == nil && d > 0 {
+	if d, err := t.attempt(t.Timeout); err == nil && d > 0 {
 		return min(d, MaxTargetTimeout)
 	}
 	return 30 * time.Second
@@ -595,7 +594,11 @@ func (c *Config) Validate() error {
 		if err := validateTemplateQuoting(act.Command); err != nil {
 			return fmt.Errorf("action %q command: %w", name, err)
 		}
-		if _, err := act.TimeoutDuration(); err != nil {
+		attempt, err := act.TimeoutDuration()
+		if err == nil {
+			err = act.Timeouts.validate(attempt)
+		}
+		if err != nil {
 			return fmt.Errorf("action %q: %w", name, err)
 		}
 		if strings.TrimSpace(act.VerifyCmd) != "" {
@@ -636,14 +639,15 @@ func (c *Config) Validate() error {
 		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 			return fmt.Errorf("target %q: invalid base_url %q (must be http:// or https:// with host)", name, redactURL(tgt.BaseURL))
 		}
-		if strings.TrimSpace(tgt.Timeout) != "" {
-			d, err := time.ParseDuration(strings.TrimSpace(tgt.Timeout))
-			if err != nil || d <= 0 {
-				return fmt.Errorf("target %q: invalid timeout %q", name, tgt.Timeout)
-			}
-			if d > MaxTargetTimeout {
-				return fmt.Errorf("target %q: timeout %q is over the limit of %s", name, tgt.Timeout, MaxTargetTimeout)
-			}
+		attempt, err := tgt.attempt(tgt.Timeout)
+		if err == nil && attempt > MaxTargetTimeout {
+			err = fmt.Errorf("the attempt timeout of %s is over the limit of %s", attempt, MaxTargetTimeout)
+		}
+		if err == nil {
+			err = tgt.Timeouts.validate(tgt.TimeoutDuration())
+		}
+		if err != nil {
+			return fmt.Errorf("target %q: %w", name, err)
 		}
 		if tgt.Policy != nil {
 			if err := validatePolicyConfig("target "+name, tgt.Policy); err != nil {

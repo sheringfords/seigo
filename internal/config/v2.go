@@ -61,9 +61,10 @@ type v2Target struct {
 
 	RequireApproval *bool `yaml:"require_approval"`
 	// Allow adds writes to those of the template.
-	Allow                 []string             `yaml:"allow"`
-	Policy                *PolicyConfig        `yaml:"policy"`
-	Timeout               string               `yaml:"timeout"`
+	Allow                 []string      `yaml:"allow"`
+	Policy                *PolicyConfig `yaml:"policy"`
+	Timeout               string        `yaml:"timeout"`
+	Timeouts              `yaml:",inline"`
 	Headers               map[string]string    `yaml:"headers"`
 	IFC                   *IFCConfig           `yaml:"ifc"`
 	Guards                *GuardPolicy         `yaml:"guards"`
@@ -323,7 +324,7 @@ const maxOpenUncertain = 3
 
 func (t v2Target) compile(where, name string, comp *compilation) (TargetConfig, error) {
 	out := TargetConfig{
-		Timeout: t.Timeout, Headers: map[string]string{}, IFC: t.IFC, Guards: t.Guards,
+		Timeout: t.Timeout, Timeouts: t.Timeouts, Headers: map[string]string{}, IFC: t.IFC, Guards: t.Guards,
 		RequireApproval: true, Policy: &PolicyConfig{MaxOpenUncertain: maxOpenUncertain},
 		ReadOnlyRoutes: t.ReadOnlyRoutes, KeepAliveReads: t.KeepAliveReads, ToolDedupeRetention: t.ToolDedupeRetention, ToolEffects: map[string]string{},
 		AllowTimedAbsentRetry: t.AllowTimedAbsentRetry,
@@ -446,7 +447,7 @@ func (t v2Target) compile(where, name string, comp *compilation) (TargetConfig, 
 	} else {
 		note("require_approval", out.RequireApproval, approvalWhy)
 	}
-	if t.Timeout == "" {
+	if t.Timeout == "" && t.AttemptTimeout == "" {
 		out.Timeout = "30s"
 		note("timeout", out.Timeout, "default")
 	}

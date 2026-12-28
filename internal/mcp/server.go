@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -160,7 +161,7 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 			actions = append(actions, map[string]any{
 				"name":             n,
 				"description":      a.Description,
-				"timeout":          a.Timeout,
+				"timeout":          cmp.Or(a.AttemptTimeout, a.Timeout),
 				"require_approval": a.RequireApproval,
 				"required_inputs":  a.RequiredInputs,
 				"has_verify_cmd":   a.VerifyCmd != "",
