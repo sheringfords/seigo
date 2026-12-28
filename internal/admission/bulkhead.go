@@ -2,6 +2,7 @@ package admission
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"time"
 )
@@ -115,16 +116,20 @@ type Bulkhead struct {
 	slots, each, queue int
 	wait               time.Duration
 
-	mu   sync.Mutex
-	used int
-	by   map[Owner]int
-	line []*waiter
-	shed int64
+	mu    sync.Mutex
+	used  int
+	by    map[Owner]int
+	line  []*waiter
+	shed  int64
+	codel func() *CoDel    // nil if the line has no CoDel
+	flows map[Owner]*CoDel // of the owners in line
 }
 
 type waiter struct {
 	owner Owner
-	in    chan struct{} // closed when it has a place
+	since time.Time
+	in    chan struct{} // closed at its turn
+	shed  bool          // turned away then; read it after in is closed
 }
 
 // NewBulkhead has slots places, of which one owner gets at most each. Up to eight
@@ -134,17 +139,25 @@ func NewBulkhead(slots, each int, wait time.Duration) *Bulkhead {
 	return &Bulkhead{slots: slots, each: each, queue: 8 * slots, wait: wait, by: map[Owner]int{}}
 }
 
+// UseCoDel lets the bulkhead turn work away at its turn once the line of its owner
+// stands. Each owner is judged by its own waits, so a greedy one costs nobody else a
+// place. Call it before the first Enter.
+func (b *Bulkhead) UseCoDel(target, interval time.Duration) {
+	b.codel = func() *CoDel { return NewCoDel(target, interval) }
+	b.flows = map[Owner]*CoDel{}
+}
+
 // Enter takes a place. It reports false if there was none in time or ctx ended.
 // leave can be called more than once.
 func (b *Bulkhead) Enter(ctx context.Context, o Owner) (leave func(), ok bool) {
-	w := &waiter{o, make(chan struct{})}
+	w := &waiter{owner: o, since: time.Now(), in: make(chan struct{})}
 	b.mu.Lock()
 	b.line = append(b.line, w)
 	b.advance()
 	select {
 	case <-w.in:
 		b.mu.Unlock()
-		return b.leaver(o), true
+		return b.entered(w)
 	default:
 	}
 	mine := 0
@@ -166,7 +179,7 @@ func (b *Bulkhead) Enter(ctx context.Context, o Owner) (leave func(), ok bool) {
 	defer late.Stop()
 	select {
 	case <-w.in:
-		return b.leaver(o), true
+		return b.entered(w)
 	case <-late.C:
 	case <-ctx.Done():
 	}
@@ -176,17 +189,32 @@ func (b *Bulkhead) Enter(ctx context.Context, o Owner) (leave func(), ok bool) {
 		if other == w {
 			b.line = append(b.line[:i], b.line[i+1:]...)
 			b.shed++
+			b.forget()
 			return nil, false
 		}
 	}
-	return b.leaver(o), true // its turn came at the last moment
+	return b.entered(w) // its turn came at the last moment
+}
+
+// entered is the answer to a waiter whose turn came.
+func (b *Bulkhead) entered(w *waiter) (leave func(), ok bool) {
+	if w.shed {
+		return nil, false
+	}
+	return b.leaver(w.owner), true
 }
 
 // advance gives the free places to the first in line who may have one.
 func (b *Bulkhead) advance() {
 	rest := b.line[:0]
-	for _, w := range b.line {
+	for i, w := range b.line {
 		if b.used < b.slots && b.by[w.owner] < b.each {
+			if b.stands(w, b.line[i+1:]) {
+				b.shed++
+				w.shed = true
+				close(w.in)
+				continue
+			}
 			b.used++
 			b.by[w.owner]++
 			close(w.in)
@@ -196,6 +224,34 @@ func (b *Bulkhead) advance() {
 	}
 	clear(b.line[len(rest):])
 	b.line = rest
+	b.forget()
+}
+
+// stands reports whether w is turned away at its turn.
+func (b *Bulkhead) stands(w *waiter, after []*waiter) bool {
+	if b.codel == nil {
+		return false
+	}
+	flow := b.flows[w.owner]
+	if flow == nil {
+		flow = b.codel()
+		b.flows[w.owner] = flow
+	}
+	now := time.Now()
+	return flow.Shed(now, now.Sub(w.since), waits(after, w.owner))
+}
+
+func waits(line []*waiter, o Owner) bool {
+	return slices.ContainsFunc(line, func(w *waiter) bool { return w.owner == o })
+}
+
+// forget drops what is known about owners who do not wait any more.
+func (b *Bulkhead) forget() {
+	for o := range b.flows {
+		if !waits(b.line, o) {
+			delete(b.flows, o)
+		}
+	}
 }
 
 func (b *Bulkhead) leaver(o Owner) func() {
