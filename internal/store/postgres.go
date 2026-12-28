@@ -104,6 +104,10 @@ func OpenPostgres(ctx context.Context, dsn string) (*PostgresStore, error) {
 		pool.Close()
 		return nil, fmt.Errorf("init postgres schema: %w", err)
 	}
+	if err := resetForeignXIDs(ctx, pool); err != nil {
+		pool.Close()
+		return nil, fmt.Errorf("open postgres: %w", err)
+	}
 	return &PostgresStore{pool: pool}, nil
 }
 
@@ -786,54 +790,6 @@ FROM events WHERE run_id = $1 ORDER BY seq ASC`, runID)
 		events = append(events, ev)
 	}
 	return events, rows.Err()
-}
-
-func (p *PostgresStore) LatestEventID(ctx context.Context) (int64, error) {
-	var id int64
-	err := p.pool.QueryRow(ctx, `SELECT COALESCE(MAX(id), 0) FROM events`).Scan(&id)
-	return id, err
-}
-
-func (p *PostgresStore) ListEventsSince(ctx context.Context, afterID int64, limit int) ([]StoredEvent, error) {
-	if limit <= 0 {
-		limit = 200
-	}
-	rows, err := p.pool.Query(ctx, `
-SELECT e.id, r.state, r.tenant_id, e.seq, e.schema_version, e.run_id, e.action_name, e.idempotency_key,
-       e.event_type, e.timestamp_utc, e.actor, e.summary, e.details_json, e.key_id,
-       e.previous_event_hash, e.event_hash, e.signature
-FROM events e
-JOIN runs r ON r.id = e.run_id
-WHERE e.id > $1
-ORDER BY e.id ASC
-LIMIT $2`, afterID, limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var out []StoredEvent
-	for rows.Next() {
-		var se StoredEvent
-		var detailsJSON string
-		if err := rows.Scan(
-			&se.ID, &se.RunState, &se.TenantID,
-			&se.Event.Seq, &se.Event.SchemaVersion, &se.Event.RunID, &se.Event.ActionName, &se.Event.IdempotencyKey,
-			&se.Event.EventType, &se.Event.TimestampUTC, &se.Event.Actor, &se.Event.Summary, &detailsJSON, &se.Event.KeyID,
-			&se.Event.PreviousEventHash, &se.Event.EventHash, &se.Event.Signature,
-		); err != nil {
-			return nil, err
-		}
-		if detailsJSON != "" && detailsJSON != "{}" && detailsJSON != "null" {
-			var d map[string]any
-			if err := json.Unmarshal([]byte(detailsJSON), &d); err != nil {
-				return nil, err
-			}
-			se.Event.Details = d
-		}
-		out = append(out, se)
-	}
-	return out, rows.Err()
 }
 
 // Ping reads at most one row.

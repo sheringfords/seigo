@@ -328,12 +328,12 @@ func (f *FaultyBackend) ListEvents(ctx context.Context, runID string) ([]proof.E
 	return call1(f, "ListEvents", runID, func() ([]proof.Event, error) { return f.inner.ListEvents(ctx, runID) })
 }
 
-func (f *FaultyBackend) LatestEventID(ctx context.Context) (int64, error) {
-	return call1(f, "LatestEventID", "", func() (int64, error) { return f.inner.LatestEventID(ctx) })
+func (f *FaultyBackend) LatestEvent(ctx context.Context) (store.EventCursor, error) {
+	return call1(f, "LatestEvent", "", func() (store.EventCursor, error) { return f.inner.LatestEvent(ctx) })
 }
 
-func (f *FaultyBackend) ListEventsSince(ctx context.Context, afterID int64, limit int) ([]store.StoredEvent, error) {
-	return call1(f, "ListEventsSince", "", func() ([]store.StoredEvent, error) { return f.inner.ListEventsSince(ctx, afterID, limit) })
+func (f *FaultyBackend) ListEventsSince(ctx context.Context, after store.EventCursor, limit int) ([]store.StoredEvent, error) {
+	return call1(f, "ListEventsSince", "", func() ([]store.StoredEvent, error) { return f.inner.ListEventsSince(ctx, after, limit) })
 }
 
 func (f *FaultyBackend) Ping(ctx context.Context) error {

@@ -71,8 +71,10 @@ type Backend interface {
 	ClaimAbsentRetry(ctx context.Context, id *proof.Identity, runID string, dispatchPID int, updatedAt string, maxRetries int, probeEv proof.Event) (bool, error)
 	ClaimAbsentRetryLease(ctx context.Context, id *proof.Identity, runID, ownerID, leaseExpiresAt, updatedAt string, maxRetries int, probeEv proof.Event) (int64, bool, error)
 	ListEvents(ctx context.Context, runID string) ([]proof.Event, error)
-	LatestEventID(ctx context.Context) (int64, error)
-	ListEventsSince(ctx context.Context, afterID int64, limit int) ([]StoredEvent, error)
+	// LatestEvent and ListEventsSince read the events of all runs in one order,
+	// in which none is skipped, however late its transaction commits.
+	LatestEvent(ctx context.Context) (EventCursor, error)
+	ListEventsSince(ctx context.Context, after EventCursor, limit int) ([]StoredEvent, error)
 	// Ping asks the database for nothing but an answer. CheckHealth reads all
 	// of it: it counts the rows and checks their integrity.
 	Ping(ctx context.Context) error

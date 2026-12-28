@@ -168,6 +168,7 @@ type Server struct {
 	active   inFlight // requests and sweeps
 	sending  effectkernel.Active
 	stopping chan struct{}      // closed when the server begins to stop
+	tail     eventTail          // reads new events for every stream
 	cut      context.Context    // ends when a stopping server runs out of time
 	cutOff   context.CancelFunc // ends cut
 
