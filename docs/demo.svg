@@ -1,0 +1,235 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 440" width="960" height="440" role="img" aria-label="Seigo animated demo: duplicate refund blocked, $50,000 refund denied in 1.6 microseconds, broken database migration caught in Shadow Production, and Ed25519 receipt verified offline.">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0b0e14"/>
+      <stop offset="100%" stop-color="#111622"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#34d399"/>
+      <stop offset="100%" stop-color="#38bdf8"/>
+    </linearGradient>
+    <style>
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+      .sans { font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+      .muted { fill: #64748b; }
+      .dim { fill: #94a3b8; }
+      .bright { fill: #f1f5f9; }
+      .green { fill: #34d399; }
+      .red { fill: #fb7185; }
+      .amber { fill: #fbbf24; }
+      .cyan { fill: #38bdf8; }
+
+      /* Step 1: 0s - 12s (enters at 0.3s) */
+      .s1a { opacity: 0; animation: show1a 12s infinite; }
+      .s1b { opacity: 0; animation: show1b 12s infinite; }
+      .s1c { opacity: 0; animation: show1c 12s infinite; }
+
+      /* Step 2: enters at 3.0s */
+      .s2a { opacity: 0; animation: show2a 12s infinite; }
+      .s2b { opacity: 0; animation: show2b 12s infinite; }
+
+      /* Step 3: enters at 6.0s */
+      .s3a { opacity: 0; animation: show3a 12s infinite; }
+      .s3b { opacity: 0; animation: show3b 12s infinite; }
+      .s3c { opacity: 0; animation: show3c 12s infinite; }
+
+      /* Step 4: enters at 9.0s */
+      .s4a { opacity: 0; animation: show4a 12s infinite; }
+      .s4b { opacity: 0; animation: show4b 12s infinite; }
+
+      /* Right-pane active stage pills */
+      .p1 { opacity: 0.32; animation: pill1 12s infinite; }
+      .p2 { opacity: 0.32; animation: pill2 12s infinite; }
+      .p3 { opacity: 0.32; animation: pill3 12s infinite; }
+      .p4 { opacity: 0.32; animation: pill4 12s infinite; }
+
+      /* Live counters on right pane */
+      .cnt1 { opacity: 0; animation: count1 12s infinite; }
+      .cnt2 { opacity: 0; animation: count2 12s infinite; }
+
+      /* Status banner states */
+      .st1 { opacity: 0; animation: banner1 12s infinite; }
+      .st2 { opacity: 0; animation: banner2 12s infinite; }
+      .st3 { opacity: 0; animation: banner3 12s infinite; }
+      .st4 { opacity: 0; animation: banner4 12s infinite; }
+
+      /* Bottom progress bar */
+      .prog { transform-origin: 24px 418px; animation: progress 12s linear infinite; }
+
+      /* Blinking cursor */
+      .cur { animation: blink 1s step-end infinite; }
+
+      @keyframes show1a { 0%,2% { opacity: 0; } 3%,96% { opacity: 1; } 99%,100% { opacity: 0; } }
+      @keyframes show1b { 0%,8% { opacity: 0; } 10%,96% { opacity: 1; } 99%,100% { opacity: 0; } }
+      @keyframes show1c { 0%,14% { opacity: 0; } 16%,96% { opacity: 1; } 99%,100% { opacity: 0; } }
+
+      @keyframes show2a { 0%,25% { opacity: 0; } 27%,96% { opacity: 1; } 99%,100% { opacity: 0; } }
+      @keyframes show2b { 0%,33% { opacity: 0; } 35%,96% { opacity: 1; } 99%,100% { opacity: 0; } }
+
+      @keyframes show3a { 0%,50% { opacity: 0; } 52%,96% { opacity: 1; } 99%,100% { opacity: 0; } }
+      @keyframes show3b { 0%,58% { opacity: 0; } 60%,96% { opacity: 1; } 99%,100% { opacity: 0; } }
+      @keyframes show3c { 0%,66% { opacity: 0; } 68%,96% { opacity: 1; } 99%,100% { opacity: 0; } }
+
+      @keyframes show4a { 0%,76% { opacity: 0; } 78%,96% { opacity: 1; } 99%,100% { opacity: 0; } }
+      @keyframes show4b { 0%,83% { opacity: 0; } 85%,96% { opacity: 1; } 99%,100% { opacity: 0; } }
+
+      @keyframes pill1 { 0%,2% { opacity: 0.32; } 3%,24% { opacity: 1; } 26%,100% { opacity: 0.45; } }
+      @keyframes pill2 { 0%,25% { opacity: 0.32; } 27%,49% { opacity: 1; } 51%,100% { opacity: 0.45; } }
+      @keyframes pill3 { 0%,50% { opacity: 0.32; } 52%,75% { opacity: 1; } 77%,100% { opacity: 0.45; } }
+      @keyframes pill4 { 0%,76% { opacity: 0.32; } 78%,96% { opacity: 1; } 99%,100% { opacity: 0.32; } }
+
+      @keyframes count1 { 0%,14% { opacity: 0; } 16%,67% { opacity: 1; } 68%,100% { opacity: 0; } }
+      @keyframes count2 { 0%,67% { opacity: 0; } 68%,96% { opacity: 1; } 99%,100% { opacity: 0; } }
+
+      @keyframes banner1 { 0%,2% { opacity: 0; } 3%,24% { opacity: 1; } 25%,100% { opacity: 0; } }
+      @keyframes banner2 { 0%,25% { opacity: 0; } 27%,49% { opacity: 1; } 50%,100% { opacity: 0; } }
+      @keyframes banner3 { 0%,50% { opacity: 0; } 52%,75% { opacity: 1; } 76%,100% { opacity: 0; } }
+      @keyframes banner4 { 0%,76% { opacity: 0; } 78%,96% { opacity: 1; } 99%,100% { opacity: 0; } }
+
+      @keyframes progress { 0% { transform: scaleX(0); } 96% { transform: scaleX(1); } 100% { transform: scaleX(0); } }
+      @keyframes blink { 0%,50% { opacity: 1; } 51%,100% { opacity: 0; } }
+    </style>
+  </defs>
+
+  <!-- Outer Frame -->
+  <rect x="1" y="1" width="958" height="438" rx="14" fill="url(#bg)" stroke="#1e293b" stroke-width="1.5"/>
+
+  <!-- Top Bar -->
+  <rect x="1" y="1" width="958" height="42" rx="14" fill="#0f141e"/>
+  <rect x="1" y="28" width="958" height="15" fill="#0f141e"/>
+  <line x1="1" y1="43" x2="959" y2="43" stroke="#1e293b" stroke-width="1"/>
+
+  <!-- Window Dots -->
+  <circle cx="24" cy="22" r="5" fill="#334155"/>
+  <circle cx="42" cy="22" r="5" fill="#334155"/>
+  <circle cx="60" cy="22" r="5" fill="#334155"/>
+
+  <!-- Header Title & Specs -->
+  <text x="84" y="26" class="mono bright" font-size="12.5" font-weight="600">seigo up --demo</text>
+  <rect x="652" y="11" width="288" height="22" rx="6" fill="#161d2b" stroke="#263145" stroke-width="1"/>
+  <text x="796" y="25.5" text-anchor="middle" class="mono dim" font-size="11">1 Go binary · 3 deps · 0 LLMs · 1.6 us policy</text>
+
+  <!-- Left Pane: Terminal -->
+  <rect x="20" y="58" width="570" height="346" rx="10" fill="#090c12" stroke="#1e293b" stroke-width="1"/>
+  <text x="36" y="80" class="mono muted" font-size="11" letter-spacing="0.6">TERMINAL</text>
+  <line x1="20" y1="90" x2="590" y2="90" stroke="#151b26" stroke-width="1"/>
+
+  <!-- Command prompt -->
+  <text x="36" y="112" class="mono green" font-size="12.5">$</text>
+  <text x="50" y="112" class="mono bright" font-size="12.5" font-weight="600">seigo up --demo</text>
+  <rect x="172" y="101" width="7" height="13" fill="#34d399" class="cur"/>
+
+  <!-- Step 1 -->
+  <g class="s1a">
+    <text x="36" y="140" class="mono cyan" font-size="11.5">[1/4]</text>
+    <text x="78" y="140" class="mono bright" font-size="11.5">POST /proxy/stripe/refunds  amount=$25  key=ord-1</text>
+  </g>
+  <g class="s1b">
+    <text x="78" y="158" class="mono amber" font-size="11.5">connection dropped -> agent retries blindly</text>
+  </g>
+  <g class="s1c">
+    <text x="78" y="176" class="mono green" font-size="11.5">OK answered from record   stripe_calls=1 (0 duplicates)</text>
+  </g>
+
+  <!-- Step 2 -->
+  <g class="s2a">
+    <text x="36" y="208" class="mono cyan" font-size="11.5">[2/4]</text>
+    <text x="78" y="208" class="mono bright" font-size="11.5">POST /proxy/stripe/refunds  amount=$50,000</text>
+  </g>
+  <g class="s2b">
+    <text x="78" y="226" class="mono red" font-size="11.5">DENIED in 1.6 us          rule: amount &gt; 5000</text>
+  </g>
+
+  <!-- Step 3 -->
+  <g class="s3a">
+    <text x="36" y="258" class="mono cyan" font-size="11.5">[3/4]</text>
+    <text x="78" y="258" class="mono bright" font-size="11.5">seigo shadow verify billing  (PG18 clone + replay)</text>
+  </g>
+  <g class="s3b">
+    <text x="78" y="276" class="mono red" font-size="11.5">BLOCKED: deleted invoice + traffic replay diff</text>
+  </g>
+  <g class="s3c">
+    <text x="78" y="294" class="mono green" font-size="11.5">OK retry #2 verified -> steward promoted to prod</text>
+  </g>
+
+  <!-- Step 4 -->
+  <g class="s4a">
+    <text x="36" y="326" class="mono cyan" font-size="11.5">[4/4]</text>
+    <text x="78" y="326" class="mono bright" font-size="11.5">seigo receipt verify receipt.json --trusted-key signing.pub</text>
+  </g>
+  <g class="s4b">
+    <text x="78" y="344" class="mono green" font-size="11.5">OK Ed25519 + Merkle chain verified offline (0 server calls)</text>
+  </g>
+
+  <!-- Footer inside terminal -->
+  <text x="36" y="388" class="mono muted" font-size="10.5">No Docker, no account, no API keys. Run locally in 3 seconds.</text>
+
+  <!-- Right Pane: Live Runtime State -->
+  <rect x="606" y="58" width="334" height="346" rx="10" fill="#0d111a" stroke="#1e293b" stroke-width="1"/>
+  <text x="624" y="80" class="mono muted" font-size="11" letter-spacing="0.6">RUNTIME STATE</text>
+  <line x1="606" y1="90" x2="940" y2="90" stroke="#151b26" stroke-width="1"/>
+
+  <!-- Metric Cards Row -->
+  <rect x="622" y="104" width="144" height="72" rx="8" fill="#131926" stroke="#1f293d" stroke-width="1"/>
+  <text x="634" y="124" class="sans muted" font-size="10.5" font-weight="600">PROD WRITES SENT</text>
+  <text x="634" y="158" class="mono bright cnt1" font-size="26" font-weight="700">1</text>
+  <text x="634" y="158" class="mono green cnt2" font-size="26" font-weight="700">2</text>
+  <text x="660" y="156" class="mono muted" font-size="11">verified</text>
+
+  <rect x="780" y="104" width="144" height="72" rx="8" fill="#131926" stroke="#1f293d" stroke-width="1"/>
+  <text x="792" y="124" class="sans muted" font-size="10.5" font-weight="600">DUPLICATE WRITES</text>
+  <text x="792" y="158" class="mono green" font-size="26" font-weight="700">0</text>
+  <text x="818" y="156" class="mono muted" font-size="11">guaranteed</text>
+
+  <!-- Stage Pills -->
+  <g class="p1">
+    <rect x="622" y="190" width="302" height="30" rx="6" fill="#131926" stroke="#223047" stroke-width="1"/>
+    <circle cx="638" cy="205" r="4" fill="#34d399"/>
+    <text x="652" y="209" class="mono bright" font-size="11.5">1. IDEMPOTENT RETRY</text>
+    <text x="912" y="209" text-anchor="end" class="mono green" font-size="11">DEDUPED</text>
+  </g>
+
+  <g class="p2">
+    <rect x="622" y="228" width="302" height="30" rx="6" fill="#131926" stroke="#223047" stroke-width="1"/>
+    <circle cx="638" cy="243" r="4" fill="#fb7185"/>
+    <text x="652" y="247" class="mono bright" font-size="11.5">2. DETERMINISTIC RULE</text>
+    <text x="912" y="247" text-anchor="end" class="mono red" font-size="11">1.6 us</text>
+  </g>
+
+  <g class="p3">
+    <rect x="622" y="266" width="302" height="30" rx="6" fill="#131926" stroke="#223047" stroke-width="1"/>
+    <circle cx="638" cy="281" r="4" fill="#38bdf8"/>
+    <text x="652" y="285" class="mono bright" font-size="11.5">3. SHADOW REHEARSAL</text>
+    <text x="912" y="285" text-anchor="end" class="mono cyan" font-size="11">PROMOTED</text>
+  </g>
+
+  <g class="p4">
+    <rect x="622" y="304" width="302" height="30" rx="6" fill="#131926" stroke="#223047" stroke-width="1"/>
+    <circle cx="638" cy="319" r="4" fill="#34d399"/>
+    <text x="652" y="323" class="mono bright" font-size="11.5">4. EXECUTION WITNESS</text>
+    <text x="912" y="323" text-anchor="end" class="mono green" font-size="11">OFFLINE OK</text>
+  </g>
+
+  <!-- Live Status Banner -->
+  <rect x="622" y="348" width="302" height="42" rx="8" fill="#111927" stroke="#1e293b" stroke-width="1"/>
+  <g class="st1">
+    <text x="636" y="366" class="sans green" font-size="11" font-weight="600">Lost answer handled safely</text>
+    <text x="636" y="381" class="mono dim" font-size="10.5">Recorded before send; retry reuses receipt.</text>
+  </g>
+  <g class="st2">
+    <text x="636" y="366" class="sans red" font-size="11" font-weight="600">Out-of-bounds write refused</text>
+    <text x="636" y="381" class="mono dim" font-size="10.5">Pure Go rule; agent holds zero Stripe keys.</text>
+  </g>
+  <g class="st3">
+    <text x="636" y="366" class="sans cyan" font-size="11" font-weight="600">Broken migration stopped pre-prod</text>
+    <text x="636" y="381" class="mono dim" font-size="10.5">Tested on DB clone + replayed live traffic.</text>
+  </g>
+  <g class="st4">
+    <text x="636" y="366" class="sans green" font-size="11" font-weight="600">Tamper-proof audit chain signed</text>
+    <text x="636" y="381" class="mono dim" font-size="10.5">Anyone verifies Ed25519 + Merkle offline.</text>
+  </g>
+
+  <!-- Bottom Progress Bar -->
+  <rect x="24" y="418" width="912" height="4" rx="2" fill="#161d2b"/>
+  <rect x="24" y="418" width="912" height="4" rx="2" fill="url(#accent)" class="prog"/>
+</svg>
