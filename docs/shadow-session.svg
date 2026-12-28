@@ -1,45 +1,110 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 300" width="1200" height="300" role="img" aria-labelledby="title desc">
-  <title id="title">A shadow session</title>
-  <desc id="desc">An agent creates a session and works on copies. An operator verifies it, which signs a witness or sends the work back. A steward who is not the author promotes it to production.</desc>
-  <style>
-    text { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace; }
-    .t { fill: #ededed; font-size: 15px; }
-    .d { fill: #9a9a9a; font-size: 13px; }
-    .h { fill: #ededed; font-size: 15px; font-weight: 600; letter-spacing: 1.6px; }
-    .n { fill: #858585; font-size: 13px; letter-spacing: 1.6px; }
-    .g { fill: #34d399; font-size: 14px; font-weight: 600; }
-    .r { fill: #fb7185; font-size: 14px; }
-    .c { fill: #7dd3fc; font-size: 14px; }
-    .line { fill: none; stroke-width: 1.5; stroke-linejoin: round; stroke-linecap: round; }
-    .rule { stroke: #2b2b2b; stroke-width: 1; }
-  </style>
-  <rect width="1200" height="300" rx="12" fill="#141414"/>
-  <path class="line" d="M 140 140 H 680" stroke="#7dd3fc"/>
-  <path class="line" d="M 680 140 H 1090" stroke="#34d399"/>
-  <path class="line" d="M 680 129 V 72 Q 680 62 670 62 H 420 Q 410 62 410 72 V 124" stroke="#fb7185" stroke-dasharray="5 5"/>
-  <path class="line" d="M 404 116 L 410 126 L 416 116" stroke="#fb7185"/>
-  <text class="r" x="545" y="50" text-anchor="middle">a check failed: fix and verify again</text>
-  <circle cx="140" cy="140" r="10" fill="#141414" stroke="#7dd3fc" stroke-width="1.5"/><circle cx="140" cy="140" r="3.33333" fill="#7dd3fc"/>
-  <text class="h" x="140" y="182" text-anchor="middle">CREATE</text>
-  <text class="c" x="140" y="204" text-anchor="middle">agent</text>
-  <text class="d" x="140" y="236" text-anchor="middle">copies of code, database</text>
-  <text class="d" x="140" y="255" text-anchor="middle">and APIs, no credentials</text>
-  <circle cx="410" cy="140" r="10" fill="#141414" stroke="#7dd3fc" stroke-width="1.5"/><circle cx="410" cy="140" r="3.33333" fill="#7dd3fc"/>
-  <text class="h" x="410" y="182" text-anchor="middle">WORK</text>
-  <text class="c" x="410" y="204" text-anchor="middle">agent</text>
-  <text class="d" x="410" y="236" text-anchor="middle">commits and migrations;</text>
-  <text class="d" x="410" y="255" text-anchor="middle">API writes are recorded</text>
-  <circle cx="680" cy="140" r="10" fill="#141414" stroke="#34d399" stroke-width="1.5"/><circle cx="680" cy="140" r="3.33333" fill="#34d399"/>
-  <text class="h" x="680" y="182" text-anchor="middle">VERIFY</text>
-  <text class="g" x="680" y="204" text-anchor="middle">operator</text>
-  <text class="d" x="680" y="236" text-anchor="middle">merge, migrate, test,</text>
-  <text class="d" x="680" y="255" text-anchor="middle">replay real traffic</text>
-  <circle cx="950" cy="140" r="10" fill="#141414" stroke="#34d399" stroke-width="1.5"/><circle cx="950" cy="140" r="3.33333" fill="#34d399"/>
-  <text class="h" x="950" y="182" text-anchor="middle">PROMOTE</text>
-  <text class="g" x="950" y="204" text-anchor="middle">steward, not the author</text>
-  <text class="d" x="950" y="236" text-anchor="middle">re-check, move the branch,</text>
-  <text class="d" x="950" y="255" text-anchor="middle">migrate, send each call once</text>
-  <text class="g" x="815" y="124" text-anchor="middle">signed witness</text>
-  <circle cx="1100" cy="140" r="16" fill="#141414" stroke="#34d399" stroke-width="1.5"/><circle cx="1100" cy="140" r="5.33333" fill="#34d399"/>
-  <text class="g" x="1100" y="108" text-anchor="middle">production</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 390" width="1120" height="390" role="img" aria-label="Shadow Production visual pipeline: fork isolated Git and PostgreSQL 18 clones, verify tests and replayed traffic, sign Ed25519 witness, and promote once to production.">
+  <defs>
+    <style>
+      .sans { font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Helvetica, Arial, sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+      .sec { fill: #71717a; font-size: 10px; letter-spacing: 1.2px; }
+      .num { fill: #6ea8fe; font-size: 10.5px; font-weight: 600; letter-spacing: 0.8px; }
+      .title { fill: #f4f4f5; font-size: 14px; font-weight: 500; }
+      .body { fill: #9e9ea4; font-size: 11px; }
+      .ln { fill: none; stroke: #e4e4e7; stroke-width: 1.35; stroke-linecap: round; stroke-linejoin: round; }
+      .ln-dim { fill: none; stroke: #71717a; stroke-width: 1.1; stroke-linecap: round; stroke-linejoin: round; }
+      .ln-acc { fill: none; stroke: #6ea8fe; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+      .flow { stroke-dasharray: 5 5; animation: dash 2.8s linear infinite; }
+      @keyframes dash { from { stroke-dashoffset: 20; } to { stroke-dashoffset: 0; } }
+    </style>
+  </defs>
+
+  <rect x="0" y="0" width="1120" height="390" rx="14" fill="#0b0b0d"/>
+  <rect x="0.75" y="0.75" width="1118.5" height="388.5" rx="13.5" fill="none" stroke="#242429" stroke-width="1"/>
+
+  <text x="36" y="34" class="mono sec">SHADOW PRODUCTION · VISUAL EXECUTION PIPELINE</text>
+  <text x="1084" y="34" text-anchor="end" class="mono sec">PG18 CLONE · READ-ONLY VERIFIER TESTS · TRAFFIC REPLAY</text>
+  <line x1="36" y1="48" x2="1084" y2="48" stroke="#1e1e22" stroke-width="1"/>
+
+  <line x1="264" y1="186" x2="300" y2="186" class="ln"/>
+  <path d="M294 181 l6 5 l-6 5" class="ln"/>
+  <line x1="536" y1="186" x2="572" y2="186" class="ln"/>
+  <path d="M566 181 l6 5 l-6 5" class="ln"/>
+  <line x1="808" y1="186" x2="844" y2="186" class="ln-acc flow"/>
+  <path d="M838 181 l6 5 l-6 5" class="ln-acc"/>
+
+  <path d="M418 308 v34 H150 v-34" fill="none" stroke="#52525b" stroke-width="1.2" stroke-dasharray="3 3"/>
+  <path d="M145 316 l5 -8 l5 8" fill="none" stroke="#a1a1aa" stroke-width="1.3"/>
+  <rect x="198" y="330" width="440" height="22" rx="4" fill="#141417" stroke="#27272a" stroke-width="1"/>
+  <text x="418" y="344.5" text-anchor="middle" class="mono" fill="#a1a1aa" font-size="10">FAILED INVARIANT / REPLAY DIFF / TAMPERED TEST -&gt; RETURN TO WORK</text>
+
+  <rect x="36" y="68" width="228" height="238" rx="10" fill="#18181b" stroke="#2e2e34" stroke-width="1"/>
+  <text x="54" y="94" class="mono num">01 / WORK ON COPIES</text>
+  <text x="54" y="114" class="sans title">Isolated Sandbox</text>
+  <g transform="translate(56, 134)">
+    <circle cx="22" cy="18" r="5" class="ln"/>
+    <line x1="22" y1="23" x2="22" y2="78" class="ln-dim"/>
+    <path d="M22 36 C22 50, 56 44, 56 58" class="ln-acc"/>
+    <circle cx="56" cy="64" r="5" class="ln-acc"/>
+    <text x="39" y="102" text-anchor="middle" class="mono" fill="#a1a1aa" font-size="9.5">GIT COPY</text>
+    <ellipse cx="114" cy="24" rx="22" ry="7" class="ln"/>
+    <path d="M92 24 v44 c0 4 10 7 22 7 s22 -3 22 -7 v-44" class="ln"/>
+    <path d="M92 46 c0 4 10 7 22 7 s22 -3 22 -7" class="ln-acc"/>
+    <text x="114" y="102" text-anchor="middle" class="mono" fill="#a1a1aa" font-size="9.5">PG18 CLONE</text>
+    <rect x="156" y="30" width="32" height="32" rx="6" class="ln-dim" stroke-dasharray="3 2"/>
+    <circle cx="172" cy="46" r="4" fill="#a1a1aa"/>
+    <text x="172" y="102" text-anchor="middle" class="mono" fill="#a1a1aa" font-size="9.5">SIM API</text>
+  </g>
+  <text x="54" y="272" class="sans body">Agent mutates only throwaway</text>
+  <text x="54" y="288" class="sans body">copies. Production stays untouched.</text>
+
+  <rect x="308" y="68" width="228" height="238" rx="10" fill="#18181b" stroke="#2e2e34" stroke-width="1"/>
+  <text x="326" y="94" class="mono num">02 / VERIFY &amp; REPLAY</text>
+  <text x="326" y="114" class="sans title">Invariants &amp; Traffic</text>
+  <g transform="translate(328, 134)">
+    <path d="M6 48 Q26 18, 46 48 T86 48 T126 48" class="ln-dim"/>
+    <path d="M6 48 Q26 24, 46 48 T86 48 T126 48" class="ln-acc flow"/>
+    <circle cx="46" cy="48" r="3.5" fill="#6ea8fe"/>
+    <circle cx="86" cy="48" r="3.5" fill="#e4e4e7"/>
+    <text x="66" y="102" text-anchor="middle" class="mono" fill="#a1a1aa" font-size="9.5">TRAFFIC DIFF</text>
+    <rect x="148" y="34" width="32" height="28" rx="5" class="ln"/>
+    <path d="M156 34 v-9 a8 8 0 0 1 16 0 v9" class="ln"/>
+    <circle cx="164" cy="48" r="3" fill="#6ea8fe"/>
+    <text x="164" y="102" text-anchor="middle" class="mono" fill="#a1a1aa" font-size="9.5">TESTS RO</text>
+  </g>
+  <text x="326" y="272" class="sans body">Runs read-only tests, SQL checks,</text>
+  <text x="326" y="288" class="sans body">and replays recorded live requests.</text>
+
+  <rect x="580" y="68" width="228" height="238" rx="10" fill="#18181b" stroke="#2e2e34" stroke-width="1"/>
+  <text x="598" y="94" class="mono num">03 / SIGN WITNESS</text>
+  <text x="598" y="114" class="sans title">Cryptographic Proof</text>
+  <g transform="translate(600, 134)">
+    <polygon points="48,14 78,31 78,65 48,82 18,65 18,31" class="ln"/>
+    <polygon points="48,26 67,37 67,59 48,70 29,59 29,37" class="ln-acc"/>
+    <circle cx="48" cy="48" r="6" fill="#6ea8fe"/>
+    <line x1="94" y1="28" x2="180" y2="28" class="ln"/>
+    <text x="94" y="23" class="mono" fill="#a1a1aa" font-size="8.5">SHA256(COMMIT)</text>
+    <line x1="94" y1="50" x2="180" y2="50" class="ln-acc"/>
+    <text x="94" y="45" class="mono" fill="#6ea8fe" font-size="8.5">SHA256(SCHEMA)</text>
+    <line x1="94" y1="72" x2="180" y2="72" class="ln"/>
+    <text x="94" y="67" class="mono" fill="#a1a1aa" font-size="8.5">SHA256(RULES)</text>
+    <text x="94" y="102" text-anchor="middle" class="mono" fill="#a1a1aa" font-size="9.5">ED25519 WITNESS V1</text>
+  </g>
+  <text x="598" y="272" class="sans body">Pins exact code, schema, and rules</text>
+  <text x="598" y="288" class="sans body">into an offline-verifiable witness.</text>
+
+  <rect x="852" y="68" width="232" height="238" rx="10" fill="#121a28" stroke="#6ea8fe" stroke-width="1.5"/>
+  <text x="870" y="94" class="mono num">04 / PROMOTE ONCE</text>
+  <text x="870" y="114" class="sans title">Live Production</text>
+  <g transform="translate(872, 134)">
+    <rect x="8" y="32" width="34" height="34" rx="7" fill="#6ea8fe"/>
+    <line x1="48" y1="42" x2="112" y2="22" class="ln"/>
+    <line x1="48" y1="49" x2="112" y2="49" class="ln-acc"/>
+    <line x1="48" y1="56" x2="112" y2="76" class="ln"/>
+    <rect x="118" y="10" width="66" height="22" rx="4" fill="#121721" stroke="#e4e4e7" stroke-width="1.1"/>
+    <text x="151" y="24.5" text-anchor="middle" class="mono" fill="#f4f4f5" font-size="9.5">MAIN REF</text>
+    <rect x="118" y="38" width="66" height="22" rx="4" fill="#121721" stroke="#6ea8fe" stroke-width="1.2"/>
+    <text x="151" y="52.5" text-anchor="middle" class="mono" fill="#6ea8fe" font-size="9.5">1 TX SQL</text>
+    <rect x="118" y="66" width="66" height="22" rx="4" fill="#121721" stroke="#e4e4e7" stroke-width="1.1"/>
+    <text x="151" y="80.5" text-anchor="middle" class="mono" fill="#f4f4f5" font-size="9.5">1x APIS</text>
+    <text x="96" y="102" text-anchor="middle" class="mono" fill="#6ea8fe" font-size="9.5">STEWARD RECEIPT</text>
+  </g>
+  <text x="870" y="272" class="sans body">Re-checks live state, runs SQL in</text>
+  <text x="870" y="288" class="sans body">one transaction, sends APIs once.</text>
 </svg>
