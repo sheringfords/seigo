@@ -117,7 +117,7 @@
 - `keep_alive_reads` on a target: the reads that may share connections. All other requests keep a connection of their own.
 - `appa_label_budget_bits`, `appa_exit_quantum`, and `labels` in a budget grant. See [RFC-004](docs/rfcs/RFC-004-ifc-and-airlock-taint-tracking.md).
 - Benchmarks of latency at a fixed rate, of allocations and of long shadow histories, on both databases.
-- 873 mutants in total. See evidence §2.26 to §2.31 for tests and gaps.
+- 876 mutants in total. See evidence §2.26 to §2.31 for tests and gaps.
 
 ## 1.5.1
 

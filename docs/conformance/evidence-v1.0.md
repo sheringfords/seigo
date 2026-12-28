@@ -1476,6 +1476,8 @@ The suite had 838 mutants then.
 | **Two calls that need the same two locks never wait for each other**, whatever order they name them in. | `concurrency.TestLocksAreTakenInOneOrder` with `-race`, `guard.TestLocksOfAPivot`; `NoDeadlock` in `SeigoMultiAgent.tla` | real; TLC | Callers of Seigo can name one key, so they could not build such a ring before either. |
 | **When a holder crashes, the first in line gets the lock at the end of its time**, with the next epoch. The commit of the crashed one is refused. | `concurrency.TestQueueGoesOnWhenALockEnds`, `dst.TestDST_CrashedHolderWakesTheFirstWaiter`, `sim.TestDeterministicCrashSimulation`; `StrictFenceMonotonicity` | real SQLite, simulated clock; TLC | The fence protects what is behind Seigo's lock. A target that does not check the epoch can still get a late call. |
 | **A release calls the first in line, also on another server.** | `concurrency.TestReleaseCallsTheFirstInLine`, `…ReleaseWakesAnotherServer` | virtual time; PostgreSQL 14 | A notification that is lost costs up to 250 ms. |
+| **A server that loses its connection listens again** while calls still wait, and stops when nobody waits. | `concurrency.TestListensAgainAfterABrokenConnection` | a store whose connections break in the test | The pause grows from 0.1 to 5 seconds. Until then the first in line looks four times a second. |
+| **Of two calls with one key at the same time, the slower one gives its lock back** before it goes on with the run of the other. | `effectkernel.TestSlowerCallOfAKeyGivesItsLockBack` | real, both databases; the race is forced in the test | |
 | **CoDel lets a burst pass and cuts a line that stands**, in integers. | `admission.TestCoDelControlLaw`, `…CoDelKeepsTheLastOne`, `…BulkheadCoDelIsPerOwner`, `dst.TestCoDelGoodBurstVsStandingQueue` | virtual time | At twice the load that a lock can serve, a call waits half as long as without CoDel, not 5 ms: CoDel is made for senders that slow down. |
 | **A burst does not keep the server down after it ends**, although those turned away come again. | `dst.TestDST_KingmanBurstOverloadNoMetastability`, 6 seeds, each run twice with the same result | modeled arrivals, virtual time | The mean wait is compared with Kingman's formula times two. One key, a load of 0.6, exponential times. |
 | **Operators are answered at once during a storm of writes.** | `dst.TestDST_ControlPlaneLivenessUnderWriteStorm` (the whole server), `dst.TestControlPlaneLaneIsolationUnderSaturation` | virtual time, where only waiting takes time | How long the database takes is not measured. |
@@ -1484,7 +1486,7 @@ The suite had 838 mutants then.
 `scripts/check_tlc.sh` has four controls for `FifoSpec`: locks in the order of the request, a call that jumps the line, a commit without
 the fence, and an epoch that is used twice.
 
-The suite has 873 mutants now.
+The suite has 876 mutants now.
 
 ## 3. Integration evidence
 

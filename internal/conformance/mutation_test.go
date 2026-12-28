@@ -5935,6 +5935,27 @@ ORDER BY e.xid ASC`,
 		new:  "",
 		pkg:  "./internal/server", run: "^TestQueueShedsBeforeARun$",
 	},
+	{
+		name: "slower call of a key keeps its lock", invariant: "I3 (bounded queue)",
+		file: "internal/effectkernel/kernel.go",
+		old:  "\t\tlocks.Release()\n\t\tif p.Match",
+		new:  "\t\tif p.Match",
+		pkg:  "./internal/effectkernel", run: "^TestSlowerCallOfAKeyGivesItsLockBack$",
+	},
+	{
+		name: "server listens for releases only once", invariant: "I3 (wakeup)",
+		file: "internal/concurrency/queue.go",
+		old:  "for pause := listenAgain; ctx.Err() == nil; pause",
+		new:  "for pause := listenAgain; ctx.Err() == nil && pause == listenAgain; pause",
+		pkg:  "./internal/concurrency", run: "^TestListensAgainAfterABrokenConnection$",
+	},
+	{
+		name: "CoDel interval has no limit", invariant: "I3 (CoDel)",
+		file: "internal/admission/codel.go",
+		old:  "min(max(interval, time.Microsecond), maxCoDelInterval)",
+		new:  "min(max(interval, time.Microsecond), 1000*maxCoDelInterval)",
+		pkg:  "./internal/admission", run: "^TestCoDelIntervalHasALimit$",
+	},
 }
 
 func repoRoot(t *testing.T) string {
