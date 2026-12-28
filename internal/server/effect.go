@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -43,7 +44,7 @@ const (
 
 func (s *Server) kernel() *effectkernel.Kernel {
 	return &effectkernel.Kernel{Store: s.store, Identity: s.identity, Guards: s.guards, Config: s.cfg, Notifier: s.notifier,
-		Owner: s.ownerID, WorkDir: s.workDir, Active: &s.sending, Now: s.now, Wall: s.now, PendingStaleAfter: s.pendingStaleAfter,
+		Owner: s.ownerID, WorkDir: s.workDir, Active: &s.sending, Now: s.now, Wall: s.now, Simulated: s.simulated, PendingStaleAfter: s.pendingStaleAfter,
 		Detached: true, Cut: s.cut, Hide: s.hideError, BeforeBudget: s.testHookBeforeExecGuards,
 		OnSettled: func(ctx context.Context, run store.RunRecord) {
 			s.runEpochs().Settle(ctx, run)
@@ -364,6 +365,7 @@ func (c *proxyCall) Terms(run store.RunRecord) effectkernel.Terms {
 		Risk:   guard.RiskRequest{Transport: transport, Target: c.targetName, Operation: storedOperation(run.Inputs)},
 		Effect: effect, Retention: retentionForRun(c.target, run.Inputs), TimedAbsentRetry: c.target.AllowTimedAbsentRetry,
 		Guard: s.guardPolicyForTarget(c.target, effect), Resource: run.ActionName, Timeout: targetTimeout(c.target),
+		Heartbeat: c.target.Heartbeat(), TotalDeadline: c.target.Total(),
 		Authorized: effectkernel.Note{Summary: authorized}, Dispatched: effectkernel.Note{Summary: dispatched},
 	}
 	if t.Params, t.ParamsErr = storedPolicyParams(run.Inputs, c.body(run)); t.ParamsErr != nil {
@@ -514,6 +516,11 @@ func (c *proxyCall) request(ctx context.Context, run store.RunRecord, fence *con
 	if fence != nil {
 		// RFC-006 structured fence token format ("ft1.<b64url(resource)>.<epoch>.<version>").
 		req.Header.Set(protocol.HeaderFenceToken, protocol.FenceToken{ResourceKey: fence.ResourceKey, Epoch: fence.FenceEpoch, Version: fence.Version}.String())
+	}
+	if run.HeartbeatTimeoutMS > 0 {
+		req.Header.Set(protocol.HeaderRunID, run.ID)
+		req.Header.Set(protocol.HeaderDispatchOwner, run.DispatchOwner)
+		req.Header.Set(protocol.HeaderDispatchGeneration, strconv.FormatInt(run.DispatchGeneration, 10))
 	}
 	if c.isMCP {
 		for _, hdr := range protocol.MCPTransportHeaders {

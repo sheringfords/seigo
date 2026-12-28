@@ -131,32 +131,34 @@ type Server struct {
 	after func(time.Duration) <-chan time.Time
 	// pendingStaleAfter bounds how long a crashed creator can hold a key in PENDING.
 	pendingStaleAfter time.Duration
-	workDir           string
-	stateDir          string
-	backendKind       string
-	version           string
-	drivers           map[string]reconcile.Driver
-	txCoord           *tx.Coordinator
-	guards            *guard.Kernel
-	airlock           *airlock.Airlock
-	concurrency       *concurrency.Controller
-	leases            *lease.Manager
-	epochs            *epoch.Tracker
-	broker            *broker.Broker
-	ifcTracker        *ifc.Tracker
-	ifcScopes         *ifc.ScopeManager
-	ifcLabels         ifc.Vocabulary
-	authority         *authority.Authority
-	ifcEnvelopeKeys   []ed25519.PublicKey
-	ifcExceptions     *ifc.ExceptionAuthority
-	memory            *memory.Store
-	httpClient        *http.Client // sends every request on a connection of its own
-	readClient        *http.Client // reuses connections: see clientForRead
-	limits            *overload
-	nowFn             func() time.Time
-	abandon           *epoch.Coordinator
-	newRunIDFn        func() string
-	mux               *http.ServeMux
+	// simulated keeps the time that a probe really took out of the evidence.
+	simulated       bool
+	workDir         string
+	stateDir        string
+	backendKind     string
+	version         string
+	drivers         map[string]reconcile.Driver
+	txCoord         *tx.Coordinator
+	guards          *guard.Kernel
+	airlock         *airlock.Airlock
+	concurrency     *concurrency.Controller
+	leases          *lease.Manager
+	epochs          *epoch.Tracker
+	broker          *broker.Broker
+	ifcTracker      *ifc.Tracker
+	ifcScopes       *ifc.ScopeManager
+	ifcLabels       ifc.Vocabulary
+	authority       *authority.Authority
+	ifcEnvelopeKeys []ed25519.PublicKey
+	ifcExceptions   *ifc.ExceptionAuthority
+	memory          *memory.Store
+	httpClient      *http.Client // sends every request on a connection of its own
+	readClient      *http.Client // reuses connections: see clientForRead
+	limits          *overload
+	nowFn           func() time.Time
+	abandon         *epoch.Coordinator
+	newRunIDFn      func() string
+	mux             *http.ServeMux
 
 	shadow         *shadow.Manager
 	shadowCaptures *backlog.Queue
@@ -259,6 +261,7 @@ func New(opts Options) *Server {
 		maxBodyBytes:  maxBody,
 		ownerID:       ownerID,
 		after:         time.After,
+		simulated:     opts.Now != nil,
 		pendingStaleAfter: func() time.Duration {
 			if opts.PendingStaleAfter > 0 {
 				return opts.PendingStaleAfter

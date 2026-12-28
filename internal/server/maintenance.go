@@ -202,6 +202,7 @@ func (s *Server) Sweep(ctx context.Context, leadership store.Leadership) error {
 	}
 	errs := []error{
 		s.recoverOpenRuns(sweepCtx), // first: it is what callers wait for
+		s.expireApprovals(sweepCtx),
 		s.recoverMemoryRollbacks(sweepCtx),
 		s.recoverSagaMemory(sweepCtx),
 		s.recoverEpochAbandonments(sweepCtx),
@@ -275,12 +276,33 @@ func (s *Server) moveLegacyOutbox(ctx context.Context) error {
 const openRunPage = 500
 
 // recoverOpenRuns settles the runs that a stopped process left PENDING or
-// DISPATCHED. It reads those runs only, a page at a time by ID, so its cost
-// does not grow with the runs that are finished.
+// DISPATCHED. It reads those runs only, so its cost does not grow with the runs that
+// are finished.
 func (s *Server) recoverOpenRuns(ctx context.Context) error {
+	return s.sweepRuns(ctx, func(after string) ([]store.RunRecord, error) {
+		return s.store.ListOpenRuns(ctx, after, openRunPage)
+	}, s.recoverOpenRun)
+}
+
+// expireApprovals fails the runs that waited for an approval until their total
+// deadline.
+func (s *Server) expireApprovals(ctx context.Context) error {
+	now := s.now()
+	return s.sweepRuns(ctx, func(after string) ([]store.RunRecord, error) {
+		return s.store.ListOverdueApprovals(ctx, now, after, openRunPage)
+	}, func(ctx context.Context, run *store.RunRecord) error {
+		if run.Malformed != nil {
+			return run.Malformed
+		}
+		return s.kernel().Expire(ctx, run)
+	})
+}
+
+// sweepRuns does settle for every run that list returns, a page at a time by ID.
+func (s *Server) sweepRuns(ctx context.Context, list func(after string) ([]store.RunRecord, error), settle func(context.Context, *store.RunRecord) error) error {
 	var errs []error
 	for after := ""; ; {
-		runs, err := s.store.ListOpenRuns(ctx, after, openRunPage)
+		runs, err := list(after)
 		if err != nil {
 			return errors.Join(append(errs, err)...)
 		}
@@ -290,7 +312,7 @@ func (s *Server) recoverOpenRuns(ctx context.Context) error {
 			}
 			run := &runs[i]
 			after = run.ID
-			errs = append(errs, s.sweepRow(ctx, "run", run.ID, func() error { return s.recoverOpenRun(ctx, run) }))
+			errs = append(errs, s.sweepRow(ctx, "run", run.ID, func() error { return settle(ctx, run) }))
 		}
 		if len(runs) < openRunPage {
 			return errors.Join(errs...)

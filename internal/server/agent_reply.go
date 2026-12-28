@@ -115,14 +115,15 @@ func (a *agentReply) answer(status int, contentType string, body map[string]any,
 // writeRPC writes a JSON-RPC response. Many MCP clients read the body of a 2xx
 // answer only, so a client that announces the Streamable HTTP transport gets
 // 200, and everyone gets 200 for a held call, which is not an error. 401 stays:
-// clients start their login on it. X-Seigo-Status has the status that the
+// clients start their login on it. 425 stays: a proxy in front sends the request
+// again on it. X-Seigo-Status has the status that the
 // answer stands for.
 func (a *agentReply) writeRPC(status int, hasID, held bool, v any) {
 	h := a.Header()
 	h.Set(headerAnswerStatus, strconv.Itoa(status))
 	h.Set("Content-Type", "application/json")
 	streamable := strings.Contains(strings.ToLower(strings.Join(a.r.Header.Values("Accept"), ",")), "text/event-stream")
-	if hasID && status != http.StatusUnauthorized && (held || streamable) {
+	if hasID && status != http.StatusUnauthorized && status != http.StatusTooEarly && (held || streamable) {
 		status = http.StatusOK
 	}
 	a.WriteHeader(status)
