@@ -1,52 +1,96 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 330" width="1200" height="330" role="img" aria-labelledby="title desc">
-  <title id="title">What happens when an answer is lost</title>
-  <desc id="desc">Without Seigo, a payment is made, its answer is lost, and a blind retry pays again. With Seigo, the write is recorded first, marked uncertain when the answer is lost, checked with a read-only probe, and the retry is answered from the record.</desc>
-  <style>
-    text { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace; }
-    .t { fill: #ededed; font-size: 15px; }
-    .d { fill: #9a9a9a; font-size: 13px; }
-    .h { fill: #ededed; font-size: 15px; font-weight: 600; letter-spacing: 1.6px; }
-    .n { fill: #858585; font-size: 13px; letter-spacing: 1.6px; }
-    .g { fill: #34d399; font-size: 14px; font-weight: 600; }
-    .r { fill: #fb7185; font-size: 14px; }
-    .c { fill: #7dd3fc; font-size: 14px; }
-    .line { fill: none; stroke-width: 1.5; stroke-linejoin: round; stroke-linecap: round; }
-    .rule { stroke: #2b2b2b; stroke-width: 1; }
-  </style>
-  <rect width="1200" height="330" rx="12" fill="#141414"/>
-  <text class="h" x="40" y="92">WITHOUT SEIGO</text>
-  <text class="d" x="40" y="112">a blind retry</text>
-  <path class="line" d="M 330 95 H 1094" stroke="#8a8a8a"/>
-  <circle cx="330" cy="95" r="7" fill="#141414" stroke="#8a8a8a" stroke-width="1.5"/><circle cx="330" cy="95" r="2.33333" fill="#8a8a8a"/>
-  <text class="t" x="330" y="73" text-anchor="middle">send</text>
-  <text class="d" x="330" y="127" text-anchor="middle">pay 50</text>
-  <circle cx="530" cy="95" r="7" fill="#141414" stroke="#8a8a8a" stroke-width="1.5"/><circle cx="530" cy="95" r="2.33333" fill="#8a8a8a"/>
-  <text class="t" x="530" y="73" text-anchor="middle">paid</text>
-  <text class="d" x="530" y="127" text-anchor="middle">target commits</text>
-  <circle cx="730" cy="95" r="7" fill="#141414" stroke="#fb7185" stroke-width="1.5"/><circle cx="730" cy="95" r="2.33333" fill="#fb7185"/>
-  <text class="t" x="730" y="73" text-anchor="middle">answer lost</text>
-  <text class="d" x="730" y="127" text-anchor="middle">connection drops</text>
-  <circle cx="930" cy="95" r="7" fill="#141414" stroke="#fb7185" stroke-width="1.5"/><circle cx="930" cy="95" r="2.33333" fill="#fb7185"/>
-  <text class="t" x="930" y="73" text-anchor="middle">send again</text>
-  <text class="d" x="930" y="127" text-anchor="middle">pay 50</text>
-  <circle cx="1100" cy="95" r="16" fill="#141414" stroke="#fb7185" stroke-width="1.5"/><circle cx="1100" cy="95" r="5.33333" fill="#fb7185"/>
-  <text class="r" x="1100" y="65" text-anchor="middle">paid twice</text>
-  <line class="rule" x1="40" y1="164" x2="1160" y2="164"/>
-  <text class="h" x="40" y="242">WITH SEIGO</text>
-  <text class="d" x="40" y="262">the same retry</text>
-  <path class="line" d="M 330 245 H 1094" stroke="#34d399"/>
-  <circle cx="330" cy="245" r="7" fill="#141414" stroke="#8a8a8a" stroke-width="1.5"/><circle cx="330" cy="245" r="2.33333" fill="#8a8a8a"/>
-  <text class="t" x="330" y="223" text-anchor="middle">record, send</text>
-  <text class="d" x="330" y="277" text-anchor="middle">pay 50, key order-1</text>
-  <circle cx="530" cy="245" r="7" fill="#141414" stroke="#fb7185" stroke-width="1.5"/><circle cx="530" cy="245" r="2.33333" fill="#fb7185"/>
-  <text class="t" x="530" y="223" text-anchor="middle">answer lost</text>
-  <text class="d" x="530" y="277" text-anchor="middle">held as UNCERTAIN</text>
-  <circle cx="730" cy="245" r="7" fill="#141414" stroke="#7dd3fc" stroke-width="1.5"/><circle cx="730" cy="245" r="2.33333" fill="#7dd3fc"/>
-  <text class="t" x="730" y="223" text-anchor="middle">probe</text>
-  <text class="d" x="730" y="277" text-anchor="middle">read-only look</text>
-  <circle cx="930" cy="245" r="7" fill="#141414" stroke="#8a8a8a" stroke-width="1.5"/><circle cx="930" cy="245" r="2.33333" fill="#8a8a8a"/>
-  <text class="t" x="930" y="223" text-anchor="middle">retry</text>
-  <text class="d" x="930" y="277" text-anchor="middle">answered from record</text>
-  <circle cx="1100" cy="245" r="16" fill="#141414" stroke="#34d399" stroke-width="1.5"/><circle cx="1100" cy="245" r="5.33333" fill="#34d399"/>
-  <text class="g" x="1100" y="215" text-anchor="middle">paid once</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 380" width="1120" height="380" role="img" aria-label="Technical schematic comparing blind retry double-payment against Seigo commit-before-send, uncertain state, quiescence check, and read-only probe settlement.">
+  <defs>
+    <style>
+      .sans { font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Helvetica, Arial, sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+      .lbl { fill: #e4e4e7; font-size: 11.5px; font-weight: 500; }
+      .sub { fill: #8a8a93; font-size: 10.5px; }
+      .sec { fill: #71717a; font-size: 10px; letter-spacing: 1.2px; }
+      .bus { fill: none; stroke: #d4d4d8; stroke-width: 1.25; }
+      .bus-dim { fill: none; stroke: #52525b; stroke-width: 1; }
+      .bus-accent { fill: none; stroke: #ff5e3a; stroke-width: 1.8; }
+      .flow-dot { stroke-dasharray: 5 5; animation: trace 3s linear infinite; }
+      @keyframes trace { from { stroke-dashoffset: 20; } to { stroke-dashoffset: 0; } }
+    </style>
+  </defs>
+
+  <!-- Museum-Grade Pitch Black Ground -->
+  <rect x="0" y="0" width="1120" height="380" rx="14" fill="#070708"/>
+  <rect x="0.75" y="0.75" width="1118.5" height="378.5" rx="13.5" fill="none" stroke="#222226" stroke-width="1"/>
+
+  <!-- Header -->
+  <text x="36" y="34" class="mono sec">THE LOST-ANSWER PROBLEM · DETERMINISTIC SETTLEMENT SCHEMATIC</text>
+  <line x1="36" y1="48" x2="1084" y2="48" stroke="#1e1e22" stroke-width="1"/>
+
+  <!-- ==================== TOP TRACK: WITHOUT SEIGO ==================== -->
+  <text x="36" y="76" class="mono sec">01 / WITHOUT SEIGO (BLIND RETRY)</text>
+
+  <!-- Spine -->
+  <line x1="60" y1="114" x2="1040" y2="114" class="bus-dim"/>
+
+  <!-- Nodes -->
+  <circle cx="80" cy="114" r="5" fill="#070708" stroke="#a1a1aa" stroke-width="1.4"/>
+  <text x="80" y="138" text-anchor="middle" class="mono lbl">AGENT</text>
+  <text x="80" y="153" text-anchor="middle" class="sans sub">POST /pay $25</text>
+
+  <circle cx="310" cy="114" r="5" fill="#070708" stroke="#a1a1aa" stroke-width="1.4"/>
+  <text x="310" y="138" text-anchor="middle" class="mono lbl">TARGET PAID</text>
+  <text x="310" y="153" text-anchor="middle" class="sans sub">Charge #1 succeeds</text>
+
+  <!-- Break symbol -->
+  <line x1="510" y1="104" x2="522" y2="124" stroke="#a1a1aa" stroke-width="1.5"/>
+  <line x1="522" y1="104" x2="534" y2="124" stroke="#a1a1aa" stroke-width="1.5"/>
+  <text x="522" y="96" text-anchor="middle" class="mono sub">TCP DROP</text>
+  <text x="522" y="142" text-anchor="middle" class="sans sub">Answer lost in transit</text>
+
+  <circle cx="740" cy="114" r="5" fill="#070708" stroke="#a1a1aa" stroke-width="1.4"/>
+  <text x="740" y="138" text-anchor="middle" class="mono lbl">BLIND RETRY</text>
+  <text x="740" y="153" text-anchor="middle" class="sans sub">Agent sends again</text>
+
+  <rect x="920" y="96" width="150" height="36" rx="4" fill="#181212" stroke="#7f1d1d" stroke-width="1.2"/>
+  <text x="995" y="118" text-anchor="middle" class="mono" fill="#fca5a5" font-size="11.5" font-weight="600">2x CHARGED ($50)</text>
+
+  <!-- Divider -->
+  <line x1="36" y1="184" x2="1084" y2="184" stroke="#1c1c20" stroke-width="1" stroke-dasharray="3 4"/>
+
+  <!-- ==================== BOTTOM TRACK: WITH SEIGO ==================== -->
+  <text x="36" y="212" class="mono" fill="#ff5e3a" font-size="10" letter-spacing="1.2">02 / WITH SEIGO (COMMIT 1 -&gt; UNCERTAIN -&gt; QUIESCENCE -&gt; PROBE -&gt; COMMIT 2)</text>
+
+  <!-- Main Technical Bus -->
+  <line x1="80" y1="262" x2="430" y2="262" class="bus"/>
+  <line x1="430" y1="262" x2="880" y2="262" class="bus-accent flow-dot"/>
+  <line x1="880" y1="262" x2="920" y2="262" class="bus-accent"/>
+
+  <!-- Retry loop dropping down and returning from record -->
+  <path d="M880 262 v58 H255 v-58" fill="none" stroke="#52525b" stroke-width="1" stroke-dasharray="3 3"/>
+  <text x="568" y="336" text-anchor="middle" class="mono sub">AGENT RETRIES WITH SAME KEY -&gt; ANSWERED DIRECTLY FROM SIGNED RECORD</text>
+
+  <!-- Node 1: Commit 1 -->
+  <rect x="52" y="244" width="116" height="36" rx="4" fill="#141417" stroke="#d4d4d8" stroke-width="1.2"/>
+  <text x="110" y="260" text-anchor="middle" class="mono lbl">COMMIT 1</text>
+  <text x="110" y="273" text-anchor="middle" class="mono sub">DISPATCHED</text>
+
+  <!-- Node 2: Single-use permit -->
+  <circle cx="255" cy="262" r="6" fill="#070708" stroke="#e4e4e7" stroke-width="1.5"/>
+  <text x="255" y="244" text-anchor="middle" class="mono lbl">PERMIT SPENT</text>
+  <text x="255" y="286" text-anchor="middle" class="sans sub">Sent once w/ key</text>
+
+  <!-- Node 3: UNCERTAIN -->
+  <rect x="372" y="244" width="128" height="36" rx="4" fill="#231412" stroke="#ff5e3a" stroke-width="1.5"/>
+  <text x="436" y="260" text-anchor="middle" class="mono" fill="#ff5e3a" font-size="11.5" font-weight="600">UNCERTAIN</text>
+  <text x="436" y="273" text-anchor="middle" class="mono sub">NO BLIND RETRY</text>
+
+  <!-- Node 4: Quiescence + Read-Only Probe -->
+  <circle cx="628" cy="262" r="6" fill="#ff5e3a"/>
+  <text x="628" y="244" text-anchor="middle" class="mono lbl">QUIESCENCE + PROBE</text>
+  <text x="628" y="286" text-anchor="middle" class="sans sub">Read-only target check</text>
+
+  <!-- Node 5: Commit 2 -->
+  <rect x="738" y="244" width="136" height="36" rx="4" fill="#141417" stroke="#e4e4e7" stroke-width="1.3"/>
+  <text x="806" y="260" text-anchor="middle" class="mono lbl">COMMIT 2</text>
+  <text x="806" y="273" text-anchor="middle" class="mono sub">SIGNED RECEIPT</text>
+
+  <!-- Outcome Box -->
+  <rect x="920" y="244" width="150" height="36" rx="4" fill="#ff5e3a"/>
+  <text x="995" y="266" text-anchor="middle" class="mono" fill="#070708" font-size="11.5" font-weight="700">1x CHARGED ($25)</text>
 </svg>
