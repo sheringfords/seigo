@@ -15,7 +15,10 @@ import (
 	"github.com/sheringfords/seigo/internal/speculate"
 )
 
-const token = "inference-token-for-tests-0123456789"
+const (
+	token         = "inference-token-for-tests-0123456789"
+	priorityToken = "priority-token-for-tests-01234567890"
+)
 
 // The adapter is real. The engine is a stub that shows what it received.
 func TestWaitClassBecomesPriority(t *testing.T) {
@@ -33,9 +36,10 @@ func TestWaitClassBecomesPriority(t *testing.T) {
 	}))
 	defer engine.Close()
 
-	hint := func(class string) map[string]string {
-		return map[string]string{speculate.HeaderHintVersion: "1", speculate.HeaderSeigoWaitClass: class}
+	claim := func(class, token string) map[string]string {
+		return map[string]string{speculate.HeaderHintVersion: "1", speculate.HeaderSeigoWaitClass: class, inference.HeaderPriorityToken: token}
 	}
+	hint := func(class string) map[string]string { return claim(class, priorityToken) }
 	for _, c := range []struct {
 		name    string
 		engine  inference.Engine
@@ -50,10 +54,18 @@ func TestWaitClassBecomesPriority(t *testing.T) {
 		{"sglang low first", inference.SGLangLowFirst, hint("fast_fenced"), -10.0},
 		{"unknown class waits", inference.VLLM, hint("urgent!!"), 10.0},
 		{"no hint", inference.VLLM, nil, nil},
-		{"no version", inference.VLLM, map[string]string{speculate.HeaderSeigoWaitClass: "fast_fenced"}, nil},
+		{"no version", inference.VLLM, map[string]string{speculate.HeaderSeigoWaitClass: "fast_fenced", inference.HeaderPriorityToken: priorityToken}, nil},
 		{"conflicting hints", inference.VLLM, map[string]string{speculate.HeaderHintVersion: "1", speculate.HeaderSeigoWaitClass: "fast_fenced", speculate.HeaderWaitClass: "reconciling"}, nil},
+		// Without the token a class can only make the turn wait.
+		{"vllm fast, no token", inference.VLLM, claim("fast_fenced", ""), 0.0},
+		{"vllm fast, wrong token", inference.VLLM, claim("fast_fenced", priorityToken+"x"), 0.0},
+		{"sglang fast, no token", inference.SGLang, claim("fast_fenced", ""), 0.0},
+		{"sglang low first, no token", inference.SGLangLowFirst, claim("fast_fenced", ""), 0.0},
+		{"legacy header, no token", inference.VLLM, map[string]string{speculate.HeaderHintVersion: "1", speculate.HeaderWaitClass: "fast_fenced"}, 0.0},
+		{"vllm approval, no token", inference.VLLM, claim("human_approval_long", ""), 10.0},
+		{"sglang approval, no token", inference.SGLang, claim("human_approval_long", ""), -10.0},
 	} {
-		a, err := inference.New(inference.Options{Engine: c.engine, Upstream: engine.URL})
+		a, err := inference.New(inference.Options{Engine: c.engine, Upstream: engine.URL, PriorityToken: priorityToken})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -216,17 +228,47 @@ func listRuns(t *testing.T, base string) (int, string) {
 	return resp.StatusCode, b.String()
 }
 
+// An adapter without a priority token serves nobody ahead of others, whatever a
+// caller sends in the place of one.
+func TestNoPriorityTokenMeansNoPriority(t *testing.T) {
+	var body map[string]any
+	engine := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body = map[string]any{}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+	}))
+	defer engine.Close()
+	a, err := inference.New(inference.Options{Engine: inference.VLLM, Upstream: engine.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, given := range [][]string{nil, {""}, {priorityToken}} {
+		req := httptest.NewRequest("POST", "/v1/completions", strings.NewReader(`{"model":"m"}`))
+		req.Header.Set(speculate.HeaderHintVersion, "1")
+		req.Header.Set(speculate.HeaderSeigoWaitClass, "fast_fenced")
+		for _, v := range given {
+			req.Header.Add(inference.HeaderPriorityToken, v)
+		}
+		w := httptest.NewRecorder()
+		a.ServeHTTP(w, req)
+		if w.Code != http.StatusOK || body["priority"] != 0.0 {
+			t.Errorf("token %q: status %d, priority %v", given, w.Code, body["priority"])
+		}
+	}
+}
+
 func TestNothingIsOnByDefault(t *testing.T) {
 	seigo, _, _ := livetest.Start(t, map[string]config.TargetConfig{"crm": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}}})
 	client := livetest.Client(t, seigo, livetest.AgentToken)
 	obs := []inference.Observation{{Target: "crm", Tool: "lookup"}}
 	for name, o := range map[string]inference.Options{
-		"nothing":        {},
-		"unknown engine": {Upstream: "http://127.0.0.1:1", Engine: "tgi"},
-		"no engine":      {Upstream: "http://127.0.0.1:1"},
-		"no list":        {Seigo: client, ReadBudget: 1, Token: token},
-		"no budget":      {Seigo: client, Observational: obs, Token: token},
-		"short token":    {Seigo: client, Observational: obs, ReadBudget: 1, Token: "x"},
+		"nothing":              {},
+		"unknown engine":       {Upstream: "http://127.0.0.1:1", Engine: "tgi"},
+		"no engine":            {Upstream: "http://127.0.0.1:1"},
+		"no list":              {Seigo: client, ReadBudget: 1, Token: token},
+		"no budget":            {Seigo: client, Observational: obs, Token: token},
+		"short priority token": {Upstream: "http://127.0.0.1:1", Engine: inference.VLLM, PriorityToken: "x"},
+		"priority alone":       {Seigo: client, Observational: obs, ReadBudget: 1, Token: token, PriorityToken: priorityToken},
+		"short token":          {Seigo: client, Observational: obs, ReadBudget: 1, Token: "x"},
 	} {
 		if _, err := inference.New(o); err == nil {
 			t.Errorf("accepted: %s", name)
