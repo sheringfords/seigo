@@ -14,6 +14,7 @@ import (
 
 	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/proof"
+	"github.com/sheringfords/seigo/internal/statedir"
 	"github.com/sheringfords/seigo/internal/store"
 )
 
@@ -52,7 +53,7 @@ func cmdInit(args []string) int {
 	}
 
 	wd := workDir()
-	res := config.ResolveStateDir(wd, resolveStateFlag(*stateFlag))
+	res := statedir.Resolve(wd, resolveStateFlag(*stateFlag))
 	stateDir := res.Dir
 
 	createdCfg, err := config.WriteStarter(wd)

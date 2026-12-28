@@ -177,8 +177,10 @@ func (s *Server) shadowCaller(p authPrincipal) shadow.Caller {
 }
 
 // shadowContext keeps a long step running when the client disconnects or the
-// server's read timeout ends the request context. The manager sets the limits.
-func shadowContext(r *http.Request) context.Context { return context.WithoutCancel(r.Context()) }
+// connection breaks. Only a server that stops and runs out of time ends it.
+func (s *Server) shadowContext(r *http.Request) (context.Context, context.CancelFunc) {
+	return s.detached(r.Context())
+}
 
 // shadowAction serves an operation that takes nothing from the request but the
 // session ID. A body is refused, so nobody believes that a field in it counts.
@@ -194,7 +196,9 @@ func (s *Server) shadowAction(role string, do func(context.Context, shadow.Calle
 		}
 		caller := s.shadowCaller(p)
 		caller.SeenWitness = r.Header.Get("X-Seigo-Seen-Witness")
-		sess, err := do(shadowContext(r), caller, r.PathValue("id"))
+		ctx, cancel := s.shadowContext(r)
+		defer cancel()
+		sess, err := do(ctx, caller, r.PathValue("id"))
 		s.writeShadow(w, http.StatusOK, sess, err)
 	}
 }
@@ -259,7 +263,9 @@ func (s *Server) handleShadowCreate(w http.ResponseWriter, r *http.Request) {
 	if !decodeWiringBody(w, r, &req) {
 		return
 	}
-	sess, access, err := s.shadow.Create(shadowContext(r), s.shadowCaller(p), req)
+	ctx, cancel := s.shadowContext(r)
+	defer cancel()
+	sess, access, err := s.shadow.Create(ctx, s.shadowCaller(p), req)
 	if err != nil {
 		s.writeShadow(w, 0, nil, err)
 		return

@@ -3,6 +3,8 @@ package store
 import (
 	"context"
 	"errors"
+
+	"github.com/sheringfords/seigo/internal/model"
 )
 
 // Migration v14: the mode of a rule (observe or enforce), and how well each rule
@@ -42,22 +44,8 @@ func V14MigrationsSQL() []string {
 	}
 }
 
-// RuleCatch is one thing that a rule matched. ID names it: a run, a session or
-// a read. While the row is kept, a rule catches it once, whatever the number of
-// attempts.
-type RuleCatch struct {
-	Tenant    string `json:"-"`
-	App       string `json:"app"`
-	RuleID    string `json:"rule_id"`
-	ID        string `json:"id"`
-	Mode      string `json:"mode"` // enforce: it was refused; observe: it was not
-	Surface   string `json:"surface"`
-	Principal string `json:"principal,omitempty"`
-	CaughtAt  string `json:"caught_at"`
-	// FalseBy is the steward who said that the rule should not have matched.
-	FalseBy string `json:"false_reject_by,omitempty"`
-	FalseAt string `json:"false_reject_at,omitempty"`
-}
+// RuleCatch is one subject that a rule matched.
+type RuleCatch = model.RuleCatch
 
 // RuleStats are the counters of one rule.
 type RuleStats struct {

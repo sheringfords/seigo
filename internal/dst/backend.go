@@ -240,6 +240,14 @@ func (f *FaultyBackend) ClaimDispatchLease(ctx context.Context, runID, fromState
 	})
 }
 
+func (f *FaultyBackend) UseDispatch(ctx context.Context, u store.DispatchUse) error {
+	return call0(f, "UseDispatch", u.RunID, func() error { return f.inner.UseDispatch(ctx, u) })
+}
+
+func (f *FaultyBackend) Incarnation(ctx context.Context) (uint64, error) {
+	return call1(f, "Incarnation", "", func() (uint64, error) { return f.inner.Incarnation(ctx) })
+}
+
 func (f *FaultyBackend) RenewDispatchLease(ctx context.Context, runID, ownerID string, generation int64, leaseExpiresAt, updatedAt string) (bool, error) {
 	return call1(f, "RenewDispatchLease", runID, func() (bool, error) {
 		return f.inner.RenewDispatchLease(ctx, runID, ownerID, generation, leaseExpiresAt, updatedAt)

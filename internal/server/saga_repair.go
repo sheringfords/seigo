@@ -117,7 +117,9 @@ func (s *Server) handleTxRepair(w http.ResponseWriter, r *http.Request) {
 	}
 	// A client that hangs up does not turn an inverse in flight into an
 	// unknown outcome; every inverse has its own timeout.
-	rep, err := s.txCoord.RepairStep(context.WithoutCancel(r.Context()), saga.TxID, req.FailedStepID, req.Reason, tx.RepairOptions{
+	ctx, cancel := s.detached(r.Context())
+	defer cancel()
+	rep, err := s.txCoord.RepairStep(ctx, saga.TxID, req.FailedStepID, req.Reason, tx.RepairOptions{
 		Compensate:           s.inverses(saga.TxID, req.AllowUnverified),
 		IdempotentCompensate: true, // it looks up the durable runs of earlier attempts first
 		AcceptOrphans:        req.AcceptOrphans,

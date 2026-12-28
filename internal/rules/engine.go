@@ -8,13 +8,13 @@ import (
 	"slices"
 	"sync"
 
-	"github.com/sheringfords/seigo/internal/store"
+	"github.com/sheringfords/seigo/internal/model"
 )
 
 // Store is what the engine reads and writes.
 type Store interface {
-	ListActiveShadowRules(ctx context.Context, tenant string) ([]store.ShadowRecord, error)
-	RecordRuleCatch(ctx context.Context, c store.RuleCatch, keep int) error
+	ListActiveShadowRules(ctx context.Context, tenant string) ([]model.ShadowRecord, error)
+	RecordRuleCatch(ctx context.Context, c model.RuleCatch, keep int) error
 }
 
 // ErrUnavailable means that the rules cannot be read. The caller must refuse
@@ -68,7 +68,7 @@ func (e *Engine) Judge(ctx context.Context, tenant string, c Call) (Verdict, err
 	return v, nil
 }
 
-func (e *Engine) read(row store.ShadowRecord) (Rule, error) {
+func (e *Engine) read(row model.ShadowRecord) (Rule, error) {
 	key := [2]string{row.Tenant, row.ID}
 	e.mu.Lock()
 	p, ok := e.parsed[key]
@@ -112,7 +112,7 @@ func (r Rule) known() error {
 
 // SetRow takes over what the row says and the stored rule does not: its mode
 // and whether it is retired.
-func (r *Rule) SetRow(row store.ShadowRecord) {
+func (r *Rule) SetRow(row model.ShadowRecord) {
 	r.Mode, r.ModeBy, r.ModeAt = row.Mode, row.ModeBy, row.ModeAt
 	r.RetiredBy, r.RetiredAt = row.RetiredBy, row.RetiredAt
 }
@@ -135,14 +135,14 @@ const KeepCatches = 1000
 // Catches describes what matched, for the counters. One subject (a run, a
 // session or a read) counts once for each rule, however often it is judged,
 // while its catch is kept. See KeepCatches.
-func Catches(matched []Rule, subject, surface, principal, at string) []store.RuleCatch {
-	var out []store.RuleCatch
+func Catches(matched []Rule, subject, surface, principal, at string) []model.RuleCatch {
+	var out []model.RuleCatch
 	for _, r := range matched {
 		mode := ModeEnforce
 		if !r.Enforced() {
 			mode = ModeObserve
 		}
-		out = append(out, store.RuleCatch{Tenant: r.Tenant, App: r.App, RuleID: r.ID, ID: subject, Mode: mode, Surface: surface, Principal: principal, CaughtAt: at})
+		out = append(out, model.RuleCatch{Tenant: r.Tenant, App: r.App, RuleID: r.ID, ID: subject, Mode: mode, Surface: surface, Principal: principal, CaughtAt: at})
 	}
 	return slices.Clip(out)
 }

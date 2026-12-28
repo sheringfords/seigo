@@ -12,8 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/sheringfords/seigo/internal/config"
-	"github.com/sheringfords/seigo/internal/store"
+	"github.com/sheringfords/seigo/internal/model"
 )
 
 // Decision is the deterministic outcome of policy & circuit-breaker evaluation.
@@ -65,8 +64,16 @@ type CircuitStatus struct {
 	Reason        string `json:"reason,omitempty"`
 }
 
+// Runs is what the limits need to know about other runs. A store implements it.
+type Runs interface {
+	CountOpenUncertain(ctx context.Context, actionName string) (int, error)
+	CountRunsSince(ctx context.Context, actionName, sinceUTC string) (int, error)
+	// UpdateKV runs fn with the current value, alone among all callers.
+	UpdateKV(ctx context.Context, namespace, key string, fn func(current []byte, exists bool) ([]byte, error)) error
+}
+
 // EvaluateDeny evaluates only the deny_if rules of pol against params.
-func EvaluateDeny(pol *config.PolicyConfig, params map[string]any) (Result, error) {
+func EvaluateDeny(pol *model.PolicyConfig, params map[string]any) (Result, error) {
 	if pol == nil {
 		return Result{Decision: DecisionAllow}, nil
 	}
@@ -93,15 +100,15 @@ func EvaluateDeny(pol *config.PolicyConfig, params map[string]any) (Result, erro
 // fallback is the decision about a call that no rule matched. Only a literal
 // "allow" lets one through, and require_approval: true still holds that one. A
 // policy that says neither refuses, and so does a value that is not known.
-func fallback(pol *config.PolicyConfig, requireApproval bool) (Result, error) {
+func fallback(pol *model.PolicyConfig, requireApproval bool) (Result, error) {
 	def := ""
 	if pol != nil {
 		def = pol.Default
 	}
 	switch {
-	case def == config.DefaultAllow && !requireApproval:
+	case def == model.DefaultAllow && !requireApproval:
 		return Result{Decision: DecisionAllow}, nil
-	case def == config.DefaultRequireApproval, requireApproval && (def == config.DefaultAllow || def == ""):
+	case def == model.DefaultRequireApproval, requireApproval && (def == model.DefaultAllow || def == ""):
 		return Result{Decision: DecisionRequireApproval, Reason: "action requires approval"}, nil
 	}
 	return Result{Decision: DecisionDeny, Reason: ReasonDefaultDeny}, fmt.Errorf("%w: %s", ErrPolicyDenied, ReasonDefaultDeny)
@@ -119,7 +126,7 @@ func fallback(pol *config.PolicyConfig, requireApproval bool) (Result, error) {
 // force at that time (RFC-001 NoPolicyBypass, Round 5 B1-H3) without taking
 // from the rate limit again or counting the run's own UNCERTAIN state against
 // the breaker.
-func Decide(pol *config.PolicyConfig, params map[string]any, requireApproval bool) (Result, error) {
+func Decide(pol *model.PolicyConfig, params map[string]any, requireApproval bool) (Result, error) {
 	if pol == nil {
 		return fallback(nil, requireApproval)
 	}
@@ -164,26 +171,14 @@ func Decide(pol *config.PolicyConfig, params map[string]any, requireApproval boo
 // EvaluateLimits applies the global circuit_breaker block. It only limits: a
 // call within the limits still needs the policy of its own target, so what the
 // block does not name passes here.
-func EvaluateLimits(ctx context.Context, now time.Time, be store.Backend, actionName string, breaker *config.PolicyConfig, params map[string]any) error {
+func EvaluateLimits(ctx context.Context, now time.Time, be Runs, actionName string, breaker *model.PolicyConfig, params map[string]any) error {
 	if breaker == nil {
 		return nil
 	}
 	limits := *breaker
-	limits.Default = config.DefaultAllow
+	limits.Default = model.DefaultAllow
 	_, err := EvaluateAt(ctx, now, be, actionName, &limits, params, false)
 	return err
-}
-
-// Evaluate is EvaluateAt with the wall clock.
-func Evaluate(
-	ctx context.Context,
-	be store.Backend,
-	actionName string,
-	pol *config.PolicyConfig,
-	params map[string]any,
-	defaultRequireApproval bool,
-) (Result, error) {
-	return EvaluateAt(ctx, time.Now(), be, actionName, pol, params, defaultRequireApproval)
 }
 
 // decodeStamps reads the admission times of a rate window as Unix nanoseconds.
@@ -210,20 +205,20 @@ func decodeStamps(raw []byte) ([]int64, error) {
 
 // CircuitLimits returns the circuit breaker limits of pols for a run of
 // actionName. EvaluateAt only looks whether the breaker is open. The claim
-// that dispatches the run (store.Backend.ClaimDispatchLease) enforces these
+// that dispatches the run (ClaimDispatchLease of a store) enforces these
 // limits together with every other claim, so that calls that arrive together
 // cannot overshoot them.
-func CircuitLimits(actionName string, pols ...*config.PolicyConfig) []store.CircuitLimit {
-	var out []store.CircuitLimit
+func CircuitLimits(actionName string, pols ...*model.PolicyConfig) []model.CircuitLimit {
+	var out []model.CircuitLimit
 	for _, pol := range pols {
 		if pol != nil && pol.MaxOpenUncertain > 0 {
-			out = append(out, store.CircuitLimit{Scope: circuitScope(actionName, pol), Max: pol.MaxOpenUncertain})
+			out = append(out, model.CircuitLimit{Scope: circuitScope(actionName, pol), Max: pol.MaxOpenUncertain})
 		}
 	}
 	return out
 }
 
-func circuitScope(actionName string, pol *config.PolicyConfig) string {
+func circuitScope(actionName string, pol *model.PolicyConfig) string {
 	if pol.GlobalCircuit {
 		return ""
 	}
@@ -241,9 +236,9 @@ func circuitScope(actionName string, pol *config.PolicyConfig) string {
 func EvaluateAt(
 	ctx context.Context,
 	now time.Time,
-	be store.Backend,
+	be Runs,
 	actionName string,
-	pol *config.PolicyConfig,
+	pol *model.PolicyConfig,
 	params map[string]any,
 	defaultRequireApproval bool,
 ) (Result, error) {
@@ -275,7 +270,7 @@ func EvaluateAt(
 		return decided, err
 	}
 
-	// 3. Atomic sliding-window rate limit (serialized inside store.Backend UpdateKV
+	// 3. Atomic sliding-window rate limit (serialized inside UpdateKV of the store
 	// so N concurrent callers with limit=1 admit at most 1).
 	if pol.MaxRunsPerWindow > 0 && strings.TrimSpace(pol.Window) != "" && be != nil {
 		win, err := time.ParseDuration(strings.TrimSpace(pol.Window))

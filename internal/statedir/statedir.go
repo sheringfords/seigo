@@ -1,4 +1,6 @@
-package config
+// Package statedir finds the directory in which Seigo keeps its state. It asks
+// git, so it is not part of internal/config, which runs no programs.
+package statedir
 
 import (
 	"bytes"
@@ -6,29 +8,31 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+
+	"github.com/sheringfords/seigo/internal/config"
 )
 
-// StateResolution describes the resolved Seigo state directory and how it was selected.
-type StateResolution struct {
+// Resolution describes the resolved Seigo state directory and how it was selected.
+type Resolution struct {
 	Dir    string
 	Source string // "flag:--state", "env:SEIGO_STATE_DIR", "git-common-dir", or "local:.seigo"
 }
 
-// ResolveStateDir determines the shared Seigo state directory:
+// Resolve determines the shared Seigo state directory:
 //  1. Explicit --state flag value (if non-empty)
 //  2. SEIGO_STATE_DIR environment variable (if non-empty)
 //  3. <git-common-dir>/seigo when inside a git repository or git worktree, so
 //     multiple swarm workers across worktrees automatically share one store
 //  4. <workDir>/.seigo fallback outside git
-func ResolveStateDir(workDir, explicitStateDir string) StateResolution {
+func Resolve(workDir, explicitStateDir string) Resolution {
 	if s := strings.TrimSpace(explicitStateDir); s != "" {
-		return StateResolution{Dir: absClean(workDir, s), Source: "flag:--state"}
+		return Resolution{Dir: absClean(workDir, s), Source: "flag:--state"}
 	}
 	if s := strings.TrimSpace(os.Getenv("SEIGO_STATE_DIR")); s != "" {
-		return StateResolution{Dir: absClean(workDir, s), Source: "env:SEIGO_STATE_DIR"}
+		return Resolution{Dir: absClean(workDir, s), Source: "env:SEIGO_STATE_DIR"}
 	}
 	if commonDir, ok := gitCommonDir(workDir); ok {
-		return StateResolution{
+		return Resolution{
 			Dir:    filepath.Join(commonDir, "seigo"),
 			Source: "git-common-dir",
 		}
@@ -37,8 +41,8 @@ func ResolveStateDir(workDir, explicitStateDir string) StateResolution {
 	if strings.TrimSpace(base) == "" {
 		base = "."
 	}
-	return StateResolution{
-		Dir:    absClean(base, DefaultStateDir),
+	return Resolution{
+		Dir:    absClean(base, config.DefaultStateDir),
 		Source: "local:.seigo",
 	}
 }

@@ -32,7 +32,9 @@ const inferenceUsage = `usage:
                         [--observational <target>:<tool or /path> ... --read-budget <n> [--server <url>]]
 
 Each half is off unless its flags are given. With --upstream, it turns Seigo's
-wait class into the engine's request priority. With --observational, it runs
+wait class into the engine's request priority. A class that goes ahead of other
+requests counts only from a harness that shows SEIGO_PRIORITY_TOKEN (at least 32
+characters) in X-Seigo-Priority-Token; without that variable none does. With --observational, it runs
 drafts of those reads through the Seigo server as SEIGO_TOKEN; the harness shows
 SEIGO_INFERENCE_TOKEN (at least 32 characters).`
 
@@ -74,7 +76,7 @@ func runInferenceCmd(args []string, stderr io.Writer) int {
 		fmt.Fprintln(stderr, inferenceUsage)
 		return 2
 	}
-	o := inference.Options{Engine: inference.Engine(*engine), Upstream: *upstream, ReadBudget: *budget, Token: os.Getenv("SEIGO_INFERENCE_TOKEN")}
+	o := inference.Options{Engine: inference.Engine(*engine), Upstream: *upstream, PriorityToken: os.Getenv("SEIGO_PRIORITY_TOKEN"), ReadBudget: *budget, Token: os.Getenv("SEIGO_INFERENCE_TOKEN")}
 	var err error
 	for _, r := range reads {
 		ob, perr := inference.ParseObservation(r)
@@ -133,6 +135,7 @@ func (l listener) serve(name string, h http.Handler, stderr io.Writer) int {
 		shut, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		_ = srv.Shutdown(shut)
+		_ = srv.Close() // whoever is still there
 	}()
 	fmt.Fprintf(stderr, "Seigo %s listening on %s\n", name, ln.Addr())
 	if *l.cert != "" {

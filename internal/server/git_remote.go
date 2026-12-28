@@ -462,7 +462,9 @@ func (s *Server) gitPush(w http.ResponseWriter, r *http.Request, c shadow.Caller
 	}
 	cmd := req.commands[0]
 	ref := cmd.Ref
-	sess, err := s.shadow.Push(shadowContext(r), c, app, cmd, func(ctx context.Context, dir string, room int64) error {
+	ctx, cancel := s.shadowContext(r)
+	defer cancel()
+	sess, err := s.shadow.Push(ctx, c, app, cmd, func(ctx context.Context, dir string, room int64) error {
 		return receiveInto(ctx, dir, remote.Format, min(room, maxPushBytes), req, in)
 	})
 	if err != nil {
