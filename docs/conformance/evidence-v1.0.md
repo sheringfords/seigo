@@ -1413,7 +1413,29 @@ multi-agent model, a refusal that may be asked again waits for as long as its ep
 The Go mirror of the kernel (`store.TestKernelModel*`) uses the transition table of the program and takes 1 saga step by
 default, 1,744,100 states. `SEIGO_MODEL_FULL=1` takes the bound of the cfg.
 
-The suite has 745 mutants now. Several from before moved to the kernel, where one stands for the three surfaces that it had to be repeated for.
+The suite had 745 mutants then. Several from before moved to the kernel, where one stands for the three surfaces that it had to be repeated for.
+
+### 2.28 Overload, connections, shadow tables, failed syncs and the APPA ledger
+
+| Claim | Tests | Real or modeled | Limits |
+|---|---|---|---|
+| **A body is counted before its first byte is read**, and a request without room gets 503 with `Retry-After`: no run, nothing sent. | `server.TestOverloadShedsBeforeTheBodyIsRead` (with and without a length, REST and MCP) | real | At `/mcp/` up to 64 KiB of the body are read afterwards, to find the id of the request. |
+| **No tenant and no agent can take the whole budget.** | `admission.TestByteBudgetNoTenantStarvation`, 64 goroutines with `-race` | real | Nine callers that each use all of their 8 MiB fill it together. |
+| **The outcome of a call that was sent is recorded even when its answer finds no room.** | `server.TestOverloadNeverDropsAnOutcome`, `admission.TestByteBudgetOverdraft` | real | The budget is overdrawn by up to 4 MiB for each slot. |
+| **Operators can stop, revoke, reconcile and approve while every other slot and all memory for bodies are taken.** One caller cannot take a whole lane or its whole line. | `server.TestControlPlaneLaneIsolationUnderSaturation` (data, probe, shadow and callback slots full, then the approval slots as well), `admission.TestBulkhead`, `…BulkheadLine`, `…BulkheadLineIsShared` | real | The lanes share the database: an operator waits there behind the transactions that are ahead. Authentication needs no slot. |
+| **Only a read that the target lists goes over a connection that was used before.** A GET that is not listed, and every write, arrives once when the target hangs up. | `server.TestKeepAliveOnlyForListedReads` (counts connections and arrivals; the listed read does arrive twice), `config.TestKeepAliveReads` | real sockets | That a listed read changes nothing is the word of the operator. |
+| **A step of a shadow session writes its row and its new events only**, in one transaction. Events are added and never changed. The limits hold for creations at the same time, on several servers. | `store.TestShadowSessionEventsAreAppendOnly`, `…ShadowSessionLimitsAndLists`, `…ShadowSessionHistoryIsComplete`, `…ShadowSessionQueriesUseTheirIndexes` and the shadow suites | real, SQLite and PostgreSQL 14; the query plans on SQLite | Creations take turns on the whole server. A receipt and a list of changes still are one value each. |
+| **The upgrade keeps every byte of the signed events.** An unreadable session stays unreadable and stops nobody. | `store.TestShadowSessionsMoveToTheirTables` | real, both databases | Going back needs a backup. |
+| **A failed sync ends the use of the store**, and is not tried again. | `store.TestStorePoisonsHandleOnFsyncEIO`, `…OnlyASyncFailurePoisons` | The error is injected after the statement, with the code that SQLite gives | No disk failed. No power was cut. |
+| **SQLite gets `F_FULLFSYNC` on macOS, on every connection.** The key file and its directory are synced before the key is used, and `signing.pub` appears whole. | `store.TestPragmasSurviveAReconnect`, `proof.TestIdentityCreationFsyncsParentDirAndAtomicPub`; the source of the driver was read | The settings are read back; the order of the syncs is recorded | What the drive does with a flush is not known. |
+| **A charge is never below `log2` of the outcomes**, in integers and without allocation. | `ifc.TestCeilMillibitsNeverUnderestimates` against exact powers | real | Up to 2/1000 bit too high above 2048 outcomes. |
+| **Each secret has a budget of its own, and the answers about labels and slots are paid for.** | `ifc.TestPerSecretLabelBudgetIsolation`, `server.TestAPPASettings`; `LabelSpentLeqBudget`, `LabelLeakedLeqLabelSpent`, `LabelIsolation`, `AnswersCharged` and `SlotAnswersArePaid` in `APPALedger.tla` | TLC, 4 scopes: 799,849 distinct states. `scripts/check_tlc.sh` has a control for each that TLC rejects | The model charges whole bits. The time of an exit counts only with `appa_exit_quantum`. |
+
+`server.BenchmarkGateLatency` sends at a fixed rate and counts from the moment when a request was due, so a slow server cannot hide its queue.
+`…BenchmarkGateAllocations` and `store.BenchmarkShadowHistory` are its companions. They run on both databases. Their samples are
+numbers only, without keys, callers or addresses.
+
+The suite has 778 mutants now.
 
 ## 3. Integration evidence
 

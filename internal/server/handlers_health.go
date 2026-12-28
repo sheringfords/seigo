@@ -83,6 +83,14 @@ func (s *Server) handleDeepHealth(w http.ResponseWriter, r *http.Request) {
 	} else {
 		resp["audit_gaps"] = gaps
 	}
+	if st, ok := s.store.(interface {
+		WaitForTurn(context.Context) (time.Duration, error)
+	}); ok {
+		// How long the next transaction waits: the first sign of too many data slots.
+		if wait, err := st.WaitForTurn(r.Context()); err == nil {
+			resp["store_wait_ms"] = float64(wait.Microseconds()) / 1000
+		}
+	}
 	if health.QuickCheck != "" {
 		resp["quick_check"] = health.QuickCheck
 		if health.QuickCheck != "ok" {
