@@ -1,21 +1,5 @@
 package server
 
-// T15: stored-request integrity at dispatch.
-//
-// SQLite has no page checksums by default, so a bit flip inside a run row's
-// input_json is read back silently, and PostgreSQL only detects page
-// corruption when data checksums are enabled. A run admitted (and possibly
-// approved) for one request must never dispatch different bytes. Before any
-// dispatch from stored inputs (approval, controlled retry) the admitted
-// descriptor is recomputed from the stored target, method, path, query and
-// body, and the stored IFC admission context, and compared with run.InputHash, which was fixed at admission and is
-// carried in the signed pending/approval events. A mismatch fails closed.
-//
-// Scope: this detects corruption of the fields that define the effect. It
-// does not detect a coordinated rewrite of both the inputs and input_hash
-// (an attacker with database write access); the signed event chain is the
-// control for that, and is verified on export, not on every dispatch.
-
 import (
 	"crypto/sha256"
 	"encoding/hex"
@@ -34,7 +18,26 @@ import (
 	"github.com/sheringfords/seigo/internal/store"
 )
 
-const problemTypeStoredRequestCorrupt = "https://seigo.dev/problems/stored-request-corrupt"
+// T15: stored-request integrity at dispatch.
+//
+// SQLite has no page checksums by default, so a bit flip inside a run row's
+// input_json is read back silently, and PostgreSQL only detects page
+// corruption when data checksums are enabled. A run admitted (and possibly
+// approved) for one request must never dispatch different bytes. Before any
+// dispatch from stored inputs (approval, controlled retry) the admitted
+// descriptor is recomputed from the stored target, method, path, query and
+// body, and the stored IFC admission context, and compared with run.InputHash, which was fixed at admission and is
+// carried in the signed pending/approval events. A mismatch fails closed.
+//
+// Scope: this detects corruption of the fields that define the effect. It
+// does not detect a coordinated rewrite of both the inputs and input_hash
+// (an attacker with database write access); the signed event chain is the
+// control for that, and is verified on export, not on every dispatch.
+
+const (
+	problemTypeStoredRequestCorrupt = "https://seigo.dev/problems/stored-request-corrupt"
+	codeStoredRequestCorrupt        = "stored_request_corrupt"
+)
 
 var errStoredRequestCorrupt = errors.New("stored request does not match its admitted descriptor (storage corruption suspected); refusing to dispatch")
 

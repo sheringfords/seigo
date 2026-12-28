@@ -101,8 +101,10 @@ func TestRefundWithoutAStore(t *testing.T) {
 		if _, _, err := k.CheckExecutionWithRefund(req, config.GuardPolicy{}, nil); !errors.Is(err, guard.ErrLeaseDenied) {
 			t.Fatalf("a second call: %v", err)
 		}
-		if err := refund(); err != nil {
-			t.Fatal(err)
+		for range 2 { // giving it back again changes nothing
+			if err := refund(false); err != nil {
+				t.Fatal(err)
+			}
 		}
 	}
 }

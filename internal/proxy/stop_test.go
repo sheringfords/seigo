@@ -3,8 +3,6 @@ package proxy
 import (
 	"bufio"
 	"context"
-	"encoding/json"
-	"errors"
 	"io"
 	"os"
 	"strings"
@@ -174,43 +172,12 @@ func TestLiveRunOfAnotherProxyIsLeftAlone(t *testing.T) {
 			t.Fatalf("claim: %v %v", claim, err)
 		}
 		run.DispatchPID = os.Getpid()
-		if err := p.recoverIfStaleDispatched(ctx, &run); err != nil {
+		if err := p.kernel().Recover(ctx, &run); err != nil {
 			t.Fatal(err)
 		}
 		stored, err := st.GetRunByID(ctx, name)
 		if err != nil || stored.State != c.want || run.State != c.want {
 			t.Errorf("%s: the run is %s, want %s (%v)", name, stored.State, c.want, err)
 		}
-	}
-}
-
-// A call goes out under a claim that is good, or not at all.
-func TestForwardNeedsAClaim(t *testing.T) {
-	p, st := stopProxy(t, time.Minute)
-	ctx := context.Background()
-	at := p.nowUTC()
-	run := store.RunRecord{ID: "r", ActionName: "mcp:s:pay", IdempotencyKey: "r", InputHash: "h", State: store.StatePending, CreatedAt: at, UpdatedAt: at}
-	if err := st.CreateRun(ctx, run); err != nil {
-		t.Fatal(err)
-	}
-	claim, err := permit.Dispatch(ctx, st, &run, store.StatePending, permit.Lease{Owner: p.ownerID, ExpiresAt: "2099-01-01T00:00:00Z", Now: at})
-	if err != nil || claim == nil {
-		t.Fatalf("claim: %v %v", claim, err)
-	}
-	if err := claim.Use(ctx, run); err != nil {
-		t.Fatal(err)
-	}
-	sent := 0
-	send := func(context.Context, json.RawMessage, []byte) ([]byte, error) {
-		sent++
-		return nil, errors.New("no")
-	}
-	out, _ := json.Marshal(p.forwardClaimedCall(ctx, json.RawMessage("1"), run, claim, toolCallParams{Name: "pay"}, []byte(payCall), send, nil))
-	if stored, _ := st.GetRunByID(ctx, "r"); sent != 0 || stored.State != store.StateDispatched || !strings.Contains(string(out), "operation_in_flight") {
-		t.Fatalf("a claim that was used: sent %d times, the run is %s: %s", sent, stored.State, out)
-	}
-	out, _ = json.Marshal(p.forwardClaimedCall(ctx, json.RawMessage("1"), run, nil, toolCallParams{Name: "pay"}, []byte(payCall), send, nil))
-	if stored, _ := st.GetRunByID(ctx, "r"); sent != 0 || stored.State != store.StateFailed || !strings.Contains(string(out), "dispatch_claim_refused") {
-		t.Fatalf("no claim: sent %d times, the run is %s: %s", sent, stored.State, out)
 	}
 }

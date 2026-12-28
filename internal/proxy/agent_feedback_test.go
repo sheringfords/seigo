@@ -223,7 +223,7 @@ func TestStdioHeldCallCanBeApproved(t *testing.T) {
 	for _, ev := range events {
 		types = append(types, ev.EventType)
 	}
-	if got := strings.Join(types, " "); got != "admitted approval_requested approved approved dispatched target_reported" {
+	if got := strings.Join(types, " "); got != "admitted authorized approval_requested approved approved dispatched target_reported" {
 		t.Fatalf("events: %s", got)
 	}
 

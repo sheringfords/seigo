@@ -529,64 +529,6 @@ func (p *PostgresStore) ListLeases(ctx context.Context) ([]LeaseRow, error) {
 	return out, rows.Err()
 }
 
-func (p *PostgresStore) ConsumeLeaseCall(ctx context.Context, leaseID string, ancestorIDs []string, nowUTC string) error {
-	nowTime, err := time.Parse(time.RFC3339Nano, nowUTC)
-	if err != nil {
-		return err
-	}
-	ids := make([]string, 0, len(ancestorIDs)+1)
-	seen := map[string]bool{}
-	for _, id := range append(append([]string(nil), ancestorIDs...), leaseID) {
-		if id != "" && !seen[id] {
-			seen[id] = true
-			ids = append(ids, id)
-		}
-	}
-	tx, err := p.pool.Begin(ctx)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-	for _, id := range ids {
-		var used, maxCalls, rev int
-		var expStr string
-		err := tx.QueryRow(ctx, `SELECT used_calls, max_calls, revoked, expires_at FROM capability_leases WHERE lease_id = $1 FOR UPDATE`, id).Scan(&used, &maxCalls, &rev, &expStr)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return ErrLeaseNotFound
-		}
-		if err != nil {
-			return err
-		}
-		if rev != 0 {
-			return ErrLeaseRevoked
-		}
-		exp, parseErr := time.Parse(time.RFC3339Nano, expStr)
-		if parseErr != nil || nowTime.After(exp) {
-			return ErrLeaseExpired
-		}
-		if used >= maxCalls {
-			return ErrLeaseExhausted
-		}
-	}
-	for _, id := range ids {
-		if _, err := tx.Exec(ctx, `UPDATE capability_leases SET used_calls = used_calls + 1, updated_at = $1 WHERE lease_id = $2`, nowUTC, id); err != nil {
-			return err
-		}
-	}
-	return tx.Commit(ctx)
-}
-
-// RefundLeaseCall takes one row lock at a time, so it cannot deadlock with a
-// charge. If it stops halfway, some leases stay charged, which is the safe side.
-func (p *PostgresStore) RefundLeaseCall(ctx context.Context, leaseIDs []string, nowUTC string) error {
-	for _, id := range leaseIDs {
-		if _, err := p.pool.Exec(ctx, `UPDATE capability_leases SET used_calls = used_calls - 1, updated_at = $1 WHERE lease_id = $2 AND used_calls > 0`, nowUTC, id); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 func (p *PostgresStore) RevokeLease(ctx context.Context, leaseID string, nowUTC string) (uint64, error) {
 	tx, err := p.pool.Begin(ctx)
 	if err != nil {
@@ -619,17 +561,6 @@ func (p *PostgresStore) GetRevocationSeq(ctx context.Context) (uint64, error) {
 		return 0, nil
 	}
 	return seq, err
-}
-
-func (p *PostgresStore) PruneExpiredLeases(ctx context.Context, nowUTC string) (int64, error) {
-	if err := fixedTimes(&nowUTC); err != nil {
-		return 0, err
-	}
-	tag, err := p.pool.Exec(ctx, `DELETE FROM capability_leases WHERE expires_at <= $1 AND revoked = 0`, nowUTC)
-	if err != nil {
-		return 0, err
-	}
-	return tag.RowsAffected(), nil
 }
 
 func (p *PostgresStore) ClaimDPoPJTI(ctx context.Context, jtiHash, expiresAtUTC, nowUTC string) (bool, error) {

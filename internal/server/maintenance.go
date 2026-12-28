@@ -314,10 +314,7 @@ func (s *Server) recoverOpenRun(ctx context.Context, run *store.RunRecord) error
 	if expiry.After(s.now()) {
 		return nil
 	}
-	if err := s.markProxyUncertain(ctx, run, "dispatch lease expired; reconciliation required"); !errors.Is(err, store.ErrLeaseLost) {
-		return err
-	}
-	return nil
+	return s.kernel().Recover(ctx, run)
 }
 
 type discardResponse struct{ header http.Header }

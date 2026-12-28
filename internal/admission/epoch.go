@@ -55,12 +55,17 @@ const (
 	CodeFrontierUnavailable   = "resource_frontier_unavailable"
 )
 
-// Refusal is a refusal by the epoch gate. The run was not sent.
+// Refusal is a refusal by a check of Seigo's own. The run was not sent.
 type Refusal struct {
 	Code   string
 	Detail string
 	// Extras are further machine-readable members (frontier_epoch).
 	Extras map[string]any
+	// Pause is true when nothing is decided about the call: the check could not be
+	// made, and the same call may try again.
+	Pause bool
+	// Cause is for the surface that answers.
+	Cause error
 }
 
 func (r *Refusal) Error() string { return r.Code + ": " + r.Detail }
