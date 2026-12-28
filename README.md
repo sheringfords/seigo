@@ -1,7 +1,3 @@
-<p align="center">
-  <img src="docs/hero.svg" width="100%" alt="Seigo: Deterministic Execution and Authority Runtime for AI Agents.">
-</p>
-
 # Seigo
 
 **A deterministic execution and authority runtime for AI agents.** Agents propose writes; Seigo enforces rules, fences concurrent callers, rehearses changes on Shadow copies, dispatches approved writes once, and emits offline-verifiable cryptographic proof.
