@@ -127,7 +127,7 @@ func TestProxyDispatchIsOriginPinned(t *testing.T) {
 			}
 			continue
 		}
-		if resp.StatusCode != http.StatusOK || run.State != engine.StateFailed || !strings.HasPrefix(run.ErrorSummary, "origin_pin_violation") || attacker.calls.Load() != 0 {
+		if resp.StatusCode != http.StatusConflict || run.State != engine.StateFailed || !strings.HasPrefix(run.ErrorSummary, "origin_pin_violation") || attacker.calls.Load() != 0 {
 			t.Fatalf("%s: want origin_pin_violation + FAILED, got status=%d state=%s err=%q attacker=%d", runID, resp.StatusCode, run.State, run.ErrorSummary, attacker.calls.Load())
 		}
 	}

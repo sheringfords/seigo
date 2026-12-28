@@ -58,7 +58,7 @@ func TestInternalErrorsStayOnTheServer(t *testing.T) {
 			if strings.Contains(string(raw), "private") || strings.Contains(string(raw), "no space") {
 				t.Fatalf("the answer has the internal error: %s", raw)
 			}
-			if h.Get("Content-Type") != "application/problem+json" || body.Error != "seigo_internal_error" || !strings.Contains(body.Detail, name) || !strings.Contains(string(raw), `"run_id":"run_`) {
+			if h.Get("Content-Type") != "application/problem+json" || body.Error != "seigo_internal_error" || !strings.Contains(body.Detail, "record the outcome") || !strings.Contains(string(raw), `"run_id":"run_`) {
 				t.Fatalf("%s %s", h.Get("Content-Type"), raw)
 			}
 			ref := regexp.MustCompile(`reference ([0-9a-f]{12})`).FindStringSubmatch(body.Detail)

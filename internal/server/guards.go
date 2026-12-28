@@ -1,7 +1,6 @@
 package server
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,23 +10,15 @@ import (
 	"strings"
 	"time"
 
-	"github.com/sheringfords/seigo/internal/concurrency"
 	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/epoch"
 	"github.com/sheringfords/seigo/internal/guard"
 	"github.com/sheringfords/seigo/internal/lease"
-	"github.com/sheringfords/seigo/internal/policy"
 	"github.com/sheringfords/seigo/internal/store"
 )
 
-type guardContext struct {
-	req        guard.Request
-	fencingTok *concurrency.FenceToken
-	effect     config.EffectClass
-	// refundLease returns the call that the capability lease was charged, if
-	// nothing is dispatched for it. It may be nil.
-	refundLease func() error
-}
+// guardContext is what a caller said about locks, leases and epochs.
+type guardContext struct{ req guard.Request }
 
 // effectForRun resolves the RFC-002 effect class of a persisted proxy run. A
 // REST run on a read_only target only exists because the request matched no
@@ -53,26 +44,6 @@ func retentionForRun(target config.TargetConfig, inputs map[string]string) time.
 	return target.DedupeRetentionFor(tool)
 }
 
-// evaluateTargetPolicy evaluates target policy and enforces the RFC-002 rule that
-// pivot effects always require approval (auto_approve_if can never waive it).
-// The effect class does not stand in for a policy: what the policy refuses is
-// refused, and not held.
-// The optional risk classifier is asked last and can only make it stricter.
-func (s *Server) evaluateTargetPolicy(ctx context.Context, run store.RunRecord, scope string, target config.TargetConfig, effect config.EffectClass, operation string, params map[string]any) (policy.Result, error) {
-	force := config.RulesFor(effect).ForceApproval
-	res, err := policy.EvaluateAt(ctx, s.now(), s.store, scope, target.Policy, params, target.RequireApproval)
-	if err == nil && force && res.Decision == policy.DecisionAllow {
-		res.Decision = policy.DecisionRequireApproval
-		res.Reason = fmt.Sprintf("effect class %s always requires approval", effect)
-	}
-	if err != nil {
-		return res, err
-	}
-	transport, name, _ := strings.Cut(strings.TrimSuffix(scope, ":*"), ":")
-	return guard.DecideRisk(ctx, s.cfg, s.store, s.identity, run, s.now(), guard.RiskRequest{Transport: strings.TrimSuffix(transport, "-http"), Target: name,
-		Operation: operation, Effect: string(effect), Arguments: params}, res)
-}
-
 func restOperation(method, path, query string) string {
 	if query != "" {
 		path += "?" + query
@@ -80,8 +51,8 @@ func restOperation(method, path, query string) string {
 	return method + " " + path
 }
 
-// retryOperation describes the operation of a stored run.
-func retryOperation(inputs map[string]string) string {
+// storedOperation describes the operation of a stored run.
+func storedOperation(inputs map[string]string) string {
 	if inputs["_seigo_is_mcp"] == "true" {
 		return inputs["tool"]
 	}
@@ -228,53 +199,7 @@ func (s *Server) enforceIdentityAndEpochGuards(
 		writeGuardError(w, err)
 		return nil, false
 	}
-	return &guardContext{req: req, effect: effect}, true
-}
-
-// enforceExecutionGuards enforces Resource-Keyed Concurrency Fencing and Capability Leases
-// immediately before claiming dispatch and executing an external side effect.
-// Returns the error (after writing the HTTP response) so callers can distinguish
-// transient resource conflicts (keep run PENDING for retry) from permanent denials.
-func (s *Server) enforceExecutionGuards(
-	w http.ResponseWriter,
-	gc *guardContext,
-	target config.TargetConfig,
-	params map[string]any,
-) error {
-	if gc == nil {
-		return nil
-	}
-	gc.req.MinLockTTL = targetTimeout(target) + 30*time.Second
-	gp := s.guardPolicyForTarget(target, gc.effect)
-	tok, refund, err := s.guards.CheckExecutionWithRefund(gc.req, gp, params)
-	if err != nil {
-		writeGuardError(w, err)
-		return err
-	}
-	gc.fencingTok, gc.refundLease = tok, refund
-	return nil
-}
-
-func (s *Server) recordGuardProvenance(gc *guardContext, runID string) {
-	if gc == nil {
-		return
-	}
-	_ = s.guards.RecordProvenance(runID, gc.req)
-}
-
-func (s *Server) finalizeFencing(gc *guardContext, succeeded bool, failedCleanly bool) error {
-	if gc == nil || gc.fencingTok == nil {
-		return nil
-	}
-	if succeeded {
-		return s.guards.CommitFence(gc.fencingTok)
-	}
-	if failedCleanly {
-		return s.guards.AbortFence(gc.fencingTok)
-	}
-	// On UNCERTAIN (succeeded=false, failedCleanly=false), keep the fencing lock held
-	// until TTL/reconciliation so concurrent conflicting writes cannot slip through.
-	return nil
+	return &guardContext{req: req}, true
 }
 
 // --- Additional Control Plane Endpoints for v0.6 Primitives ---

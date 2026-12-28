@@ -78,6 +78,8 @@ const (
 	// CodeClaimRefused is for a call that was ended because its single-use claim
 	// was not good any more when it was about to be sent.
 	CodeClaimRefused = "dispatch_claim_refused"
+	// CodeSagaUndone is for a call that is a step of a saga that is being undone.
+	CodeSagaUndone = "saga_undone"
 )
 
 type entry struct {
@@ -128,6 +130,7 @@ var codes = map[string]entry{
 	CodeRuleDenied:         {ChooseOtherApproach, "A rule that people made after an earlier mistake forbids this call. " + sayOther},
 	CodeRulesUnavailable:   {RetrySame, "Seigo could not read its rules. Nothing was sent. " + sayAgain},
 	CodeRulesLost:          {ChooseOtherApproach, "Seigo could not read its rules and ended this call. Nothing was sent. Tell the user."},
+	CodeSagaUndone:         {ChooseOtherApproach, "This call belongs to a transaction that is being undone. Nothing was sent. Do not repeat it. Tell the user."},
 	CodeClaimRefused:       {ChooseOtherApproach, "Seigo lost the right to send this call and ended it. Nothing was sent. Tell the user."},
 	"shadow_only":          {ChooseOtherApproach, "This target accepts writes only through a reviewed shadow session. " + sayOther},
 	"ifc_exfiltration_blocked": {ChooseOtherApproach, "This session has read data that this target must not receive. Nothing was sent. " +

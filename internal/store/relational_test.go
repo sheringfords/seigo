@@ -106,13 +106,19 @@ func runRelational50GoroutineSuite(t *testing.T, rel RelationalStore) {
 	}
 
 	// 3b. Refunds beside charges: every charge that is not refunded stays, on
-	// the lease and on its ancestor, and a refund never goes below zero.
-	child := prefix + "lease-child"
-	if err := rel.InsertLease(ctx, LeaseRow{LeaseID: child, ParentID: leaseID, LeaseJSON: "{}", MaxCalls: 1000, ExpiresAt: futureUTC, UpdatedAt: nowUTC}); err != nil {
-		t.Fatal(err)
+	// the lease and on its ancestor, and nothing is refunded twice.
+	parent, child := prefix+"lease-parent", prefix+"lease-child"
+	for _, row := range []LeaseRow{{LeaseID: parent, MaxCalls: 20}, {LeaseID: child, ParentID: parent, MaxCalls: 1000}} {
+		row.LeaseJSON, row.ExpiresAt, row.UpdatedAt = "{}", futureUTC, nowUTC
+		if err := rel.InsertLease(ctx, row); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if err := rel.RefundLeaseCall(ctx, []string{leaseID, child, prefix + "no-such-lease"}, nowUTC); err != nil {
-		t.Fatal(err)
+	settle := func(hold LeaseHold, spent bool) {
+		t.Helper()
+		if err := rel.SettleLeaseCall(ctx, hold, spent, nowUTC); err != nil {
+			t.Error(err)
+		}
 	}
 	usedCalls := func(id string) int {
 		row, ok, err := rel.GetLease(ctx, id)
@@ -121,26 +127,25 @@ func runRelational50GoroutineSuite(t *testing.T, rel RelationalStore) {
 		}
 		return row.UsedCalls
 	}
-	if a, c := usedCalls(leaseID), usedCalls(child); a != 19 || c != 0 {
-		t.Fatalf("after one refund: %d and %d", a, c)
-	}
 	var kept atomic.Int32
 	for i := 0; i < workers; i++ {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			if rel.ConsumeLeaseCall(ctx, child, []string{leaseID}, nowUTC) != nil {
+			hold := LeaseHold{fmt.Sprintf("%srun-%d", prefix, i), "h"}
+			if rel.ReserveLeaseCall(ctx, hold, child, []string{parent}, nowUTC) != nil {
 				return
 			}
-			if i%5 == 0 {
+			spent := i%5 == 0
+			if spent {
 				kept.Add(1)
-			} else if err := rel.RefundLeaseCall(ctx, []string{leaseID, child}, nowUTC); err != nil {
-				t.Error(err)
 			}
+			settle(hold, spent)
+			settle(hold, false) // a second time changes nothing
 		}(i)
 	}
 	wg.Wait()
-	if a, c := usedCalls(leaseID), usedCalls(child); a != 19+int(kept.Load()) || c != int(kept.Load()) || a > 20 {
+	if a, c := usedCalls(parent), usedCalls(child); a != int(kept.Load()) || c != int(kept.Load()) || a > 20 {
 		t.Fatalf("%d calls kept: ancestor %d, lease %d", kept.Load(), a, c)
 	}
 

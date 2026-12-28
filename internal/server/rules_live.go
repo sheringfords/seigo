@@ -101,31 +101,6 @@ func mcpCall(target string, body []byte) rules.Call {
 	return rules.Call{Target: target, Method: http.MethodPost, Path: "/", ContentType: "application/json", Body: string(body)}
 }
 
-// admitByRules asks the rules about a new run before the policy. It writes the
-// answer and returns false if the call must not go on.
-func (s *Server) admitByRules(w http.ResponseWriter, r *http.Request, run store.RunRecord, gc *guardContext) bool {
-	g := s.ruleGate(r.Context(), run)
-	if g == nil {
-		return true
-	}
-	_ = s.finalizeFencing(gc, false, true)
-	if g.code == feedback.CodeRulesUnavailable {
-		// Nothing is decided about this call: the same one may try again.
-		_, err := s.store.TransitionRunState(r.Context(), run.ID, store.StatePending, store.StateRetryableConflict, g.code+": "+g.detail, s.nowUTC())
-		if err != nil {
-			g.detail = "the refusal could not be recorded"
-		}
-		s.writeRuleRefusal(w, g, run.ID)
-		return false
-	}
-	if err := s.failPolicyRun(r.Context(), run, g.code+" (not dispatched): "+g.detail); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "the refusal could not be recorded", "run_id": run.ID})
-		return false
-	}
-	s.writeRuleRefusal(w, g, run.ID)
-	return false
-}
-
 // refusedByRules asks the rules about a call that is forwarded without a run.
 // It writes the answer and returns true if the call must not go on.
 func (s *Server) refusedByRules(w http.ResponseWriter, r *http.Request, p authPrincipal, surface string, c rules.Call) bool {
@@ -133,11 +108,6 @@ func (s *Server) refusedByRules(w http.ResponseWriter, r *http.Request, p authPr
 	if g == nil {
 		return false
 	}
-	s.writeRuleRefusal(w, g, "")
-	return true
-}
-
-func (s *Server) writeRuleRefusal(w http.ResponseWriter, g *gateError, runID string) {
 	if g.code == feedback.CodeRulesUnavailable {
 		w.Header().Set("Retry-After", "5")
 	}
@@ -145,10 +115,8 @@ func (s *Server) writeRuleRefusal(w http.ResponseWriter, g *gateError, runID str
 	for k, v := range g.extras {
 		body[k] = v
 	}
-	if runID != "" {
-		body["run_id"] = runID
-	}
 	writeJSON(w, g.status, body)
+	return true
 }
 
 // countCatches counts in the background. A caller never waits for a counter,

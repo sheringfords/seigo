@@ -12,6 +12,8 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -33,6 +35,12 @@ type rbacEnv struct {
 
 func newRBACEnv(t *testing.T) *rbacEnv {
 	t.Helper()
+	return newRBACEnvOn(t, nil)
+}
+
+// newRBACEnvOn is newRBACEnv on this store, or on a new SQLite database.
+func newRBACEnvOn(t *testing.T, be store.Backend) *rbacEnv {
+	t.Helper()
 	applied := &atomic.Int64{}
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		applied.Add(1)
@@ -41,6 +49,7 @@ func newRBACEnv(t *testing.T) *rbacEnv {
 	}))
 	t.Cleanup(upstream.Close)
 	s := v07Server(t, Options{
+		Store:  be,
 		Config: &config.Config{Version: 1, Targets: map[string]config.TargetConfig{"payments": {BaseURL: upstream.URL, RequireApproval: true}}},
 		Auth: AuthConfig{
 			AgentTokens:      map[string]string{"t-acme-agent": "acme-agent", "t-globex-agent": "globex-agent"},
@@ -146,8 +155,15 @@ func (e *rbacEnv) state(t *testing.T, runID string) string {
 	return r.State
 }
 
+// Both databases keep the same promises about a token: its one use, its run, its
+// approver and its end.
 func TestApprovalToken_OneShotBoundToRunApproverAndIncarnation(t *testing.T) {
-	e := newRBACEnv(t)
+	store.OnEachTestBackend(t, func(t *testing.T, open func() store.Backend) {
+		approvalTokenIsOneShot(t, newRBACEnvOn(t, open()))
+	})
+}
+
+func approvalTokenIsOneShot(t *testing.T, e *rbacEnv) {
 	a := e.submit(t, "t-acme-agent", "o-1")
 	b := e.submit(t, "t-acme-agent", "o-2")
 	tokA := e.mint(t, a, "t-acme-op")
@@ -238,6 +254,9 @@ func TestApprovalToken_OneShotBoundToRunApproverAndIncarnation(t *testing.T) {
 	e.s.nowFn = func() time.Time { return time.Now().Add(time.Hour) }
 	if st, _ := e.do(t, http.MethodPost, "/v1/runs/"+b+"/approve", "t-acme-op", map[string]any{"approval_token": tokB3}); st != http.StatusForbidden {
 		t.Fatalf("expired token: %d", st)
+	}
+	if e.applied.Load() != 1 || e.state(t, b) != store.StateAwaitingApproval {
+		t.Fatalf("a refused token had an effect: applied=%d state=%s", e.applied.Load(), e.state(t, b))
 	}
 	e.s.nowFn = nil
 	// A changed descriptor (input hash) invalidates a token.
@@ -361,5 +380,57 @@ func TestOperatorRBAC_EventStreamIsTenantScoped(t *testing.T) {
 	got, acmeRun2 := read("t-root", func() string { return e.submitNoFatal("t-acme-agent", "o-sse2") })
 	if acmeRun2 == "" || !strings.Contains(got, acmeRun2) {
 		t.Fatalf("global operator stream missing run %q:\n%s", acmeRun2, got)
+	}
+}
+
+// A key names its principal, so no key of a request finds the run of somebody else.
+// If a row says otherwise, the caller learns nothing about that run. The one whose
+// run it is, is told which one has the key.
+func TestForeignKeySaysNothingAboutTheRun(t *testing.T) {
+	ctx := context.Background()
+	first := newRBACEnv(t)
+	id := first.submitKeyed(t, "t-acme-agent", "o-1", "key-1")
+	row, err := first.s.store.GetRunByID(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, state := range []string{store.StateAwaitingApproval, store.StateUncertain} {
+		for _, submitter := range []string{"acme-agent", "somebody"} {
+			t.Run(submitter+"/"+state, func(t *testing.T) {
+				e := newRBACEnv(t)
+				run := *row
+				run.State, run.Inputs = state, maps.Clone(row.Inputs)
+				run.Inputs["_seigo_submitter"] = submitter
+				if err := e.s.store.CreateRun(ctx, run); err != nil {
+					t.Fatal(err)
+				}
+				req, _ := http.NewRequest(http.MethodPost, e.ts.URL+"/proxy/payments/refunds", strings.NewReader(`{"order":"o-2","amount":5}`))
+				req.Header.Set("Content-Type", "application/json")
+				req.Header.Set("Authorization", "Bearer t-acme-agent")
+				req.Header.Set("Idempotency-Key", "key-1")
+				resp, err := e.ts.Client().Do(req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer resp.Body.Close()
+				raw, err := io.ReadAll(resp.Body)
+				if err != nil {
+					t.Fatal(err)
+				}
+				code, body, h := resp.StatusCode, string(raw), resp.Header
+				if submitter == "acme-agent" {
+					if code != http.StatusUnprocessableEntity || !strings.Contains(body, id) {
+						t.Fatalf("the owner of the key got %d %s", code, body)
+					}
+					return
+				}
+				if code != http.StatusForbidden || !strings.Contains(body, "idempotency_key_forbidden") {
+					t.Fatalf("%d %s", code, body)
+				}
+				if strings.Contains(body, id) || h.Get("X-Seigo-Run-Id") != "" || h.Get("X-Seigo-State") != "" {
+					t.Fatalf("tells about the run of somebody else: %v %s", h, body)
+				}
+			})
+		}
 	}
 }

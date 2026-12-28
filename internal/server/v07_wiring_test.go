@@ -34,6 +34,7 @@ func v07DurableServer(t *testing.T, opts Options) *Server {
 	return v07ServerOn(t, opts, store.Open)
 }
 
+// v07ServerOn is v07Server on opts.Store, or on a new database from open.
 func v07ServerOn(t *testing.T, opts Options, open func(string) (*store.Store, error)) *Server {
 	t.Helper()
 	dir := t.TempDir()
@@ -41,17 +42,19 @@ func v07ServerOn(t *testing.T, opts Options, open func(string) (*store.Store, er
 	if err != nil {
 		t.Fatal(err)
 	}
-	st, err := open(dir)
-	if err != nil {
-		t.Fatal(err)
+	if opts.Store == nil {
+		st, err := open(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = st.Close() })
+		opts.Store = st
 	}
-	t.Cleanup(func() { _ = st.Close() })
 	if opts.Config != nil {
 		if err := opts.Config.Validate(); err != nil {
 			t.Fatal(err)
 		}
 	}
-	opts.Store = st
 	opts.Identity = id
 	opts.StateDir = dir
 	opts.WorkDir = dir

@@ -143,11 +143,17 @@ type RelationalStore interface {
 	GetLease(ctx context.Context, leaseID string) (*LeaseRow, bool, error)
 	ListLeases(ctx context.Context) ([]LeaseRow, error)
 	ConsumeLeaseCall(ctx context.Context, leaseID string, ancestorIDs []string, nowUTC string) error
-	// RefundLeaseCall takes one call off each of leaseIDs, for a charge of
-	// ConsumeLeaseCall after which nothing was dispatched.
-	RefundLeaseCall(ctx context.Context, leaseIDs []string, nowUTC string) error
+	// ReserveLeaseCall is ConsumeLeaseCall for one dispatch: whoever reserves the
+	// same key again is not charged again.
+	ReserveLeaseCall(ctx context.Context, hold LeaseHold, leaseID string, ancestorIDs []string, nowUTC string) error
+	// SettleLeaseCall ends the part of a holder in that charge. Unless it was
+	// spent, the last one to do so gives the call back to the leases that were
+	// charged. Settling twice changes nothing.
+	SettleLeaseCall(ctx context.Context, hold LeaseHold, spent bool, nowUTC string) error
 	RevokeLease(ctx context.Context, leaseID string, nowUTC string) (uint64, error)
 	GetRevocationSeq(ctx context.Context) (uint64, error)
+	// PruneExpiredLeases also forgets charges that were never settled. Their calls
+	// stay spent.
 	PruneExpiredLeases(ctx context.Context, nowUTC string) (int64, error)
 	ClaimDPoPJTI(ctx context.Context, jtiHash, expiresAtUTC, nowUTC string) (bool, error)
 	PruneDPoPJTI(ctx context.Context, nowUTC string) (int64, error)

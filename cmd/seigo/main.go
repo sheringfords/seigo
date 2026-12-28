@@ -217,6 +217,9 @@ func cmdRun(args []string) int {
 	}
 
 	r := res.Run
+	if res.LockWarning != nil {
+		fmt.Fprintf(os.Stderr, "warning: the action ran, but the lock of its resource could not be committed: %v\n", res.LockWarning)
+	}
 	if res.Deduplicated {
 		fmt.Printf("Deduplicated existing Run %s (no re-execution)\n", r.ID)
 	}
