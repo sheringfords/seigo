@@ -84,6 +84,13 @@
 
 ### Added
 
+- **Calls for a locked resource can wait in line.** `concurrency_mode: fifo` serves them in the order in which they came. Without it
+  nothing changes: such a call gets its `409` at once. A line has limits for its length, for one tenant and for the wait, and CoDel (RFC 8289)
+  cuts it when it no longer gets shorter. Whoever is turned away gets `503 seigo_overloaded` with `Retry-After`, before there is a run.
+  See [operations](docs/operations.md#waiting-for-a-lock).
+- A call that needs two locks takes them in the order of their keys, in both modes. Two such calls cannot wait for each other.
+- `resource_queue` in `/v1/health?deep=1`: how many calls wait for a lock, and how many were turned away.
+- `FifoSpec` in `SeigoMultiAgent.tla`: lines, two locks for each call, and locks that end. See evidence §2.31.
 - **Three limits in place of one timeout**, on targets and actions: `attempt_timeout` (the new name of `timeout`), `heartbeat_timeout` and
   `total_deadline`. Without the last two nothing changes. None of them allows a second call. See
   [operations](docs/operations.md#timeouts-heartbeats-and-deadlines).
@@ -110,7 +117,7 @@
 - `keep_alive_reads` on a target: the reads that may share connections. All other requests keep a connection of their own.
 - `appa_label_budget_bits`, `appa_exit_quantum`, and `labels` in a budget grant. See [RFC-004](docs/rfcs/RFC-004-ifc-and-airlock-taint-tracking.md).
 - Benchmarks of latency at a fixed rate, of allocations and of long shadow histories, on both databases.
-- 853 mutants in total. See evidence §2.26 to §2.30 for tests and gaps.
+- 873 mutants in total. See evidence §2.26 to §2.31 for tests and gaps.
 
 ## 1.5.1
 

@@ -68,7 +68,7 @@ at the database. An event that has to precede a dispatch is not among them, beca
 not happen without it.
 
 `load` says for each limit of the next section how much is in use, how many wait, and how many requests were
-turned away since the start. `store_wait_ms` is how long a transaction waits for its turn at the database.
+turned away since the start. `resource_queue` says the same of the calls that [wait for a lock](#waiting-for-a-lock). `store_wait_ms` is how long a transaction waits for its turn at the database.
 
 ## Overload
 
@@ -111,6 +111,44 @@ overload:
 A slot is held while the target works. If your targets take long, as tools that call a model do, raise `data_slots`: with 32 slots and
 calls of 10 seconds a server takes 3 new calls per second. More slots make the wait for the one writer of SQLite longer, for operators too. At 5 ms
 for a commit, the last of 32 waits about 150 ms for each of its transactions. The limits hold for one server, not for all that share a database.
+
+## Waiting for a lock
+
+A call with an `X-Seigo-Resource-Key` holds the lock of that resource until it is answered. A `pivot` also holds the lock of its operation.
+By default (`concurrency_mode: fail_fast`) another call for the resource gets `409 resource_conflict` at once, and its run can be sent again. If
+many agents write to one resource, let them wait in line:
+
+```yaml
+concurrency_mode: fifo
+concurrency_queue:
+  max_queue_depth: 32       # calls that wait for one resource
+  max_tenant_queued: 24     # calls of one tenant that wait, over all resources
+  queue_timeout: 5s         # the longest wait of one call, at most 20s
+  codel_target: 5ms         # a wait that is always fine
+  codel_interval: 100ms     # how long waits may be longer than that
+```
+
+These are the defaults. Without tenants, `max_tenant_queued` counts for each agent. The first call in line gets the lock when it is given back or when it ends.
+A call whose client disconnects leaves the line at once.
+
+A call that finds no place, or no turn in time, gets `503 seigo_overloaded` with `Retry-After: 1`. It has no run then, and the same call can be sent
+again. A call that already has a run, such as one that was approved, keeps its run and the state of it. The one-time token of an approval is used up.
+
+**Set `codel_target` for your target.** CoDel tells a burst from a line that no longer gets shorter. If every call waited longer than `codel_target` for a whole
+`codel_interval`, it turns calls away at their turn, first one and then more often. The last call in line always gets its turn. Everybody waits for at least one call before them. So with a
+target that takes 200 ms, every wait is longer than 5 ms, and lines are cut after 100 ms. Set `codel_target` to a few times the usual duration of a call, and `codel_interval` to
+several times that. Neither adapts by itself.
+
+In this mode CoDel also cuts the line for the data slots, for each caller by itself. The lines of operators are never cut.
+
+What to know before you turn it on:
+
+- **A call that waits keeps its data slot.** With 32 slots and 24 calls in line, 8 slots are left for everything else. Raise `overload.data_slots` with the
+  limits of the line.
+- **The order holds for one server.** Servers that share a database each have their own line, and the first of each line compete for the lock. On PostgreSQL
+  a server tells the others when it gives a lock back. They also look four times a second, as do processes that share a SQLite file.
+- On PostgreSQL a server uses one more connection while somebody waits.
+- `seigo proxy` and `seigo run` wait in the same way.
 
 ## Connections to targets
 

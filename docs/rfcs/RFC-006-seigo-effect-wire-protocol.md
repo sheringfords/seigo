@@ -129,7 +129,8 @@ comes from mTLS or the bearer principal (RFC-003 §4.4).
 Status mapping: `202` awaiting approval, `409` blocked blind replay / conflict
 / stale epoch, `403` policy, lease, IFC or quarantine denial, `502` uncertain
 outcome, `503` circuit open (with `Retry-After` if calls in flight fill it: send
-the same key again). Error bodies are
+the same key again) or `seigo_overloaded` (too much work, or too many calls wait
+for the lock: always with `Retry-After`). Error bodies are
 `{"error": "<code>", "detail": "…", "run_id": "…", "state": "…"}`. The codes
 are a closed set exported as `protocol.Err*` constants.
 
