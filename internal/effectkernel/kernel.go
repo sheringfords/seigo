@@ -293,6 +293,9 @@ func (k *Kernel) Submit(ctx context.Context, p *Proposal) Outcome {
 		return fault(unknown, "record the run", err)
 	}
 	if !created {
+		// Another call with the key was faster. What becomes of its run takes locks of
+		// its own, and would wait for these.
+		locks.Release()
 		if p.Match != nil {
 			if err := p.Match(ctx, run); err != nil {
 				return Outcome{Kind: Mismatched, Run: run, Err: err}

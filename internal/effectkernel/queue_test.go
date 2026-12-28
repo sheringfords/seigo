@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/sheringfords/seigo/internal/admission"
+	"github.com/sheringfords/seigo/internal/concurrency"
 	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/guard"
 	"github.com/sheringfords/seigo/internal/store"
@@ -77,5 +78,76 @@ func TestQueuedCallHasNoRun(t *testing.T) {
 			t.Fatalf("again: %+v", out)
 		}
 		lock()()
+	})
+}
+
+// lateLookup does not find a run at the first look, as if another call created it right
+// after that.
+type lateLookup struct {
+	store.Backend
+	looked bool
+}
+
+func (b *lateLookup) GetRunByIdempotencyKey(ctx context.Context, key string) (*store.RunRecord, error) {
+	if !b.looked {
+		b.looked = true
+		return nil, store.ErrNotFound
+	}
+	return b.Backend.GetRunByIdempotencyKey(ctx, key)
+}
+
+// Of two calls with one key at the same time, the slower one finds the run after it got
+// the lock. It gives the lock back before it goes on with that run, which needs it.
+func TestSlowerCallOfAKeyGivesItsLockBack(t *testing.T) {
+	store.OnEachTestBackend(t, func(t *testing.T, open func() store.Backend) {
+		ctx, be, id := context.Background(), open(), testIdentity(t)
+		locks := concurrency.NewControllerWithBackend(be)
+		// The run is sent for the first time, sent again, or over.
+		for state, calls := range map[string]int{store.StateRetryableConflict: 1, store.StateUncertain: 2, store.StateReported: 1} {
+			to, key := &target{knowsKeys: true}, "account-"+state
+			lock := func() func() {
+				t.Helper()
+				tok, err := locks.Acquire(guard.LockKey("", key), "other-run", "other", 0, time.Minute)
+				if err != nil {
+					t.Fatalf("%s: the lock is not free: %v", state, err)
+				}
+				return func() { _ = locks.Abort(tok) }
+			}
+			proposal := func(k *Kernel, said string) *Proposal {
+				p := propose(k, state, &testCall{target: to, state: said, terms: Terms{Effect: config.EffectIdempotent, Retention: 24 * time.Hour}})
+				p.Guard.ResourceKey = key
+				guard.PersistToInputs(p.Run.Inputs, p.Guard)
+				return p
+			}
+			faster := process(be, id, "faster", 0)
+			p := proposal(faster, state)
+			if state == store.StateRetryableConflict {
+				unlock := lock()
+				faster.Submit(ctx, p)
+				unlock()
+			} else {
+				p.Guard.ResourceKey = "" // the lock of an unknown outcome would stay
+				faster.Submit(ctx, p)
+			}
+			if run := runOf(t, be, state); run.State != state {
+				t.Fatalf("the faster call left %s, want %s", run.State, state)
+			}
+
+			late := &lateLookup{Backend: be}
+			slower := process(late, id, "slower", 0)
+			QueueLocks(slower.Guards, &config.Config{ConcurrencyMode: config.ModeFIFO, ConcurrencyQueue: &config.QueueConfig{QueueTimeout: "500ms"}})
+			p = proposal(slower, "")
+			matched := false
+			p.Match = func(context.Context, store.RunRecord) error {
+				matched = true
+				lock()()
+				return nil
+			}
+			out := slower.Submit(ctx, p)
+			if !matched || out.Err != nil || to.calls() != calls || runOf(t, be, state).State != store.StateReported {
+				t.Errorf("%s: %d calls, %+v", state, to.calls(), out)
+			}
+			lock()()
+		}
 	})
 }
