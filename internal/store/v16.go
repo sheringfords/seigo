@@ -49,7 +49,7 @@ func V16MigrationsSQL() []string {
 
 // migrationSteps are the parts of migrations that SQL alone cannot do. They run
 // after the statements, in the same transaction.
-var migrationSteps = map[int]func(context.Context, shadowTx) error{16: moveShadowSessions}
+var migrationSteps = map[int]func(context.Context, shadowTx) error{16: moveShadowSessions, 18: moveRateLimits}
 
 // ShadowSession is the row of a shadow session. The columns are copies of what is
 // in Body, for lookups: whoever writes a session derives them from it.

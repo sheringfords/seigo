@@ -3,8 +3,6 @@ package store
 import (
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
-	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -55,8 +53,7 @@ func NewLeader(backend Backend, name string, ttl time.Duration) (*Leader, error)
 	if _, err := rand.Read(owner[:]); err != nil {
 		return nil, err
 	}
-	hash := sha256.Sum256([]byte(leaderNamespace + "\x00" + name))
-	return &Leader{backend: backend, name: name, owner: hex.EncodeToString(owner[:]), ttl: ttl, now: time.Now, advisoryKey: int64(binary.BigEndian.Uint64(hash[:8]))}, nil
+	return &Leader{backend: backend, name: name, owner: hex.EncodeToString(owner[:]), ttl: ttl, now: time.Now, advisoryKey: lockNumber(leaderNamespace, name)}, nil
 }
 
 // TryAcquire returns acquired=false for a healthy competing leader. Epochs are

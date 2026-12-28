@@ -106,7 +106,7 @@ func TestRunViewWaitsForAClaim(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := hold.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, pgCircuitLock); err != nil {
+			if _, err := hold.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, circuitLocks([]CircuitLimit{{Max: 1}})[0]); err != nil {
 				t.Fatal(err)
 			}
 			claimed := make(chan error, 1)

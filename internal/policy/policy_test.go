@@ -129,20 +129,33 @@ func TestRateWindowComparesTimes(t *testing.T) {
 			t.Errorf("%+v: admitted = %v", c, got)
 		}
 	}
+}
 
-	// Times written by an older version still count.
-	old := func(at time.Time) {
-		if err := st.UpdateKV(ctx, "rate_limits", "old", func([]byte, bool) ([]byte, error) {
-			return []byte(`["` + at.Format(time.RFC3339Nano) + `"]`), nil
-		}); err != nil {
-			t.Fatal(err)
+// The circuit_breaker block and a target can both limit the same action. A call
+// takes one place of each, so neither limit makes the other one smaller.
+func TestBreakerAndTargetHaveTheirOwnPlaces(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+	now := time.Date(2030, 1, 1, 12, 0, 0, 0, time.UTC)
+	breaker := &config.PolicyConfig{MaxRunsPerWindow: 5, Window: "1m"}
+	target := &config.PolicyConfig{Default: config.DefaultAllow, MaxRunsPerWindow: 4, Window: "10s"}
+	admitted := 0
+	for i := range 10 {
+		at := now.Add(time.Duration(i) * time.Millisecond)
+		if err := policy.EvaluateLimits(t.Context(), at, st, "a", breaker, nil); err != nil {
+			continue
+		}
+		if _, err := policy.EvaluateAt(t.Context(), at, st, "a", target, nil, false); err == nil {
+			admitted++
 		}
 	}
-	old(base)
-	if admitted("old", base.Add(9*time.Second)) {
-		t.Error("an old stamp inside the window was ignored")
+	if admitted != 4 {
+		t.Errorf("%d calls were admitted, want 4", admitted)
 	}
-	if !admitted("old", base.Add(10*time.Second+time.Millisecond)) {
-		t.Error("an old stamp outside the window still counts")
+	if err := policy.EvaluateLimits(t.Context(), now.Add(30*time.Second), st, "a", breaker, nil); !errors.Is(err, policy.ErrCircuitBreakerOpen) {
+		t.Errorf("the longer window forgot its calls: %v", err)
 	}
 }

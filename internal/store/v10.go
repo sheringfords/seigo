@@ -7,6 +7,7 @@ import (
 	"regexp"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/sheringfords/seigo/internal/model"
 	"github.com/sheringfords/seigo/internal/proof"
@@ -141,7 +142,13 @@ func (t sqliteShadowTx) query(ctx context.Context, q string, row func(func(...an
 	return rows.Err()
 }
 
-type pgShadowTx struct{ tx pgx.Tx }
+// pgShadowTx runs statements in a transaction, or each on its own on the pool.
+type pgShadowTx struct{ tx pgStatements }
+
+type pgStatements interface {
+	Exec(ctx context.Context, q string, args ...any) (pgconn.CommandTag, error)
+	Query(ctx context.Context, q string, args ...any) (pgx.Rows, error)
+}
 
 func (t pgShadowTx) exec(ctx context.Context, q string, args ...any) (int64, error) {
 	tag, err := t.tx.Exec(ctx, q, args...)
