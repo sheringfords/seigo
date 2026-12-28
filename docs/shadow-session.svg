@@ -4,12 +4,12 @@
       .sans { font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Helvetica, Arial, sans-serif; }
       .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
       .sec { fill: #71717a; font-size: 10px; letter-spacing: 1.2px; }
-      .num { fill: #ff5e3a; font-size: 10.5px; font-weight: 600; letter-spacing: 0.8px; }
+      .num { fill: #6ea8fe; font-size: 10.5px; font-weight: 600; letter-spacing: 0.8px; }
       .title { fill: #f4f4f5; font-size: 14px; font-weight: 500; }
       .body { fill: #9e9ea4; font-size: 11px; }
       .ln { fill: none; stroke: #e4e4e7; stroke-width: 1.35; stroke-linecap: round; stroke-linejoin: round; }
       .ln-dim { fill: none; stroke: #71717a; stroke-width: 1.1; stroke-linecap: round; stroke-linejoin: round; }
-      .ln-acc { fill: none; stroke: #ff5e3a; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+      .ln-acc { fill: none; stroke: #6ea8fe; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
       .flow { stroke-dasharray: 5 5; animation: dash 2.8s linear infinite; }
       @keyframes dash { from { stroke-dashoffset: 20; } to { stroke-dashoffset: 0; } }
     </style>
@@ -60,12 +60,12 @@
   <g transform="translate(328, 134)">
     <path d="M6 48 Q26 18, 46 48 T86 48 T126 48" class="ln-dim"/>
     <path d="M6 48 Q26 24, 46 48 T86 48 T126 48" class="ln-acc flow"/>
-    <circle cx="46" cy="48" r="3.5" fill="#ff5e3a"/>
+    <circle cx="46" cy="48" r="3.5" fill="#6ea8fe"/>
     <circle cx="86" cy="48" r="3.5" fill="#e4e4e7"/>
     <text x="66" y="102" text-anchor="middle" class="mono" fill="#a1a1aa" font-size="9.5">TRAFFIC DIFF</text>
     <rect x="148" y="34" width="32" height="28" rx="5" class="ln"/>
     <path d="M156 34 v-9 a8 8 0 0 1 16 0 v9" class="ln"/>
-    <circle cx="164" cy="48" r="3" fill="#ff5e3a"/>
+    <circle cx="164" cy="48" r="3" fill="#6ea8fe"/>
     <text x="164" y="102" text-anchor="middle" class="mono" fill="#a1a1aa" font-size="9.5">TESTS RO</text>
   </g>
   <text x="326" y="272" class="sans body">Runs read-only tests, SQL checks,</text>
@@ -77,11 +77,11 @@
   <g transform="translate(600, 134)">
     <polygon points="48,14 78,31 78,65 48,82 18,65 18,31" class="ln"/>
     <polygon points="48,26 67,37 67,59 48,70 29,59 29,37" class="ln-acc"/>
-    <circle cx="48" cy="48" r="6" fill="#ff5e3a"/>
+    <circle cx="48" cy="48" r="6" fill="#6ea8fe"/>
     <line x1="94" y1="28" x2="180" y2="28" class="ln"/>
     <text x="94" y="23" class="mono" fill="#a1a1aa" font-size="8.5">SHA256(COMMIT)</text>
     <line x1="94" y1="50" x2="180" y2="50" class="ln-acc"/>
-    <text x="94" y="45" class="mono" fill="#ff5e3a" font-size="8.5">SHA256(SCHEMA)</text>
+    <text x="94" y="45" class="mono" fill="#6ea8fe" font-size="8.5">SHA256(SCHEMA)</text>
     <line x1="94" y1="72" x2="180" y2="72" class="ln"/>
     <text x="94" y="67" class="mono" fill="#a1a1aa" font-size="8.5">SHA256(RULES)</text>
     <text x="94" y="102" text-anchor="middle" class="mono" fill="#a1a1aa" font-size="9.5">ED25519 WITNESS V1</text>
@@ -89,21 +89,21 @@
   <text x="598" y="272" class="sans body">Pins exact code, schema, and rules</text>
   <text x="598" y="288" class="sans body">into an offline-verifiable witness.</text>
 
-  <rect x="852" y="68" width="232" height="238" rx="10" fill="#211412" stroke="#ff5e3a" stroke-width="1.5"/>
+  <rect x="852" y="68" width="232" height="238" rx="10" fill="#121a28" stroke="#6ea8fe" stroke-width="1.5"/>
   <text x="870" y="94" class="mono num">04 / PROMOTE ONCE</text>
   <text x="870" y="114" class="sans title">Live Production</text>
   <g transform="translate(872, 134)">
-    <rect x="8" y="32" width="34" height="34" rx="7" fill="#ff5e3a"/>
+    <rect x="8" y="32" width="34" height="34" rx="7" fill="#6ea8fe"/>
     <line x1="48" y1="42" x2="112" y2="22" class="ln"/>
     <line x1="48" y1="49" x2="112" y2="49" class="ln-acc"/>
     <line x1="48" y1="56" x2="112" y2="76" class="ln"/>
-    <rect x="118" y="10" width="66" height="22" rx="4" fill="#181212" stroke="#e4e4e7" stroke-width="1.1"/>
+    <rect x="118" y="10" width="66" height="22" rx="4" fill="#121721" stroke="#e4e4e7" stroke-width="1.1"/>
     <text x="151" y="24.5" text-anchor="middle" class="mono" fill="#f4f4f5" font-size="9.5">MAIN REF</text>
-    <rect x="118" y="38" width="66" height="22" rx="4" fill="#181212" stroke="#ff5e3a" stroke-width="1.2"/>
-    <text x="151" y="52.5" text-anchor="middle" class="mono" fill="#ff5e3a" font-size="9.5">1 TX SQL</text>
-    <rect x="118" y="66" width="66" height="22" rx="4" fill="#181212" stroke="#e4e4e7" stroke-width="1.1"/>
+    <rect x="118" y="38" width="66" height="22" rx="4" fill="#121721" stroke="#6ea8fe" stroke-width="1.2"/>
+    <text x="151" y="52.5" text-anchor="middle" class="mono" fill="#6ea8fe" font-size="9.5">1 TX SQL</text>
+    <rect x="118" y="66" width="66" height="22" rx="4" fill="#121721" stroke="#e4e4e7" stroke-width="1.1"/>
     <text x="151" y="80.5" text-anchor="middle" class="mono" fill="#f4f4f5" font-size="9.5">1x APIS</text>
-    <text x="96" y="102" text-anchor="middle" class="mono" fill="#ff5e3a" font-size="9.5">STEWARD RECEIPT</text>
+    <text x="96" y="102" text-anchor="middle" class="mono" fill="#6ea8fe" font-size="9.5">STEWARD RECEIPT</text>
   </g>
   <text x="870" y="272" class="sans body">Re-checks live state, runs SQL in</text>
   <text x="870" y="288" class="sans body">one transaction, sends APIs once.</text>
