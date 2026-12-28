@@ -1,16 +1,17 @@
 #!/usr/bin/env bash
 # Model-check the TLA+ specs with TLC and validate runtime traces against them.
 #
-#   1. TLC over spec/SeigoKernel.tla, spec/SeigoMultiAgent.tla and
-#      spec/APPALedger.tla (their .cfg).
-#   2. Real-kernel traces: internal/conformance exports run-state traces of the
-#      RFC-005 DST and multi-agent action traces of the multi-agent DST as TLA+
-#      modules (KernelTrace_*, MultiAgentTrace_*); TLC checks each one.
-#   3. Negative controls, each of which MUST fail: a SeigoMultiAgent mutant
-#      without the resource-frontier gate, a SeigoKernel mutant without
-#      Idempotency-Key dedupe or without the global run binding, an APPALedger
-#      mutant that forks without a check or refunds on close, a kernel trace with an illegal transition and a
-#      multi-agent trace that dispatches an abandoned intent.
+#   1. TLC over spec/SeigoKernel.tla, spec/SeigoMultiAgent.tla,
+#      spec/APPALedger.tla and spec/SeigoSaga.tla (their .cfg). The *Live*.cfg
+#      check liveness under fairness, on smaller bounds.
+#   2. Real traces: internal/conformance runs the server and the kernel and
+#      explains what the database recorded as steps of SeigoKernel (KernelTrace_*),
+#      and the multi-agent DST as steps of SeigoMultiAgent (MultiAgentTrace_*). TLC
+#      checks that each step is enabled, is a step of Next and leaves the values
+#      that were recorded. SEIGO_TEST_PG_DSN adds the traces of several replicas on
+#      PostgreSQL.
+#   3. Negative controls, each of which MUST fail: a spec without one of its
+#      guards (or without one fairness condition), and a trace with a false step.
 #
 # Needs Java 11+ and Go. TLA2TOOLS may point at a tla2tools.jar; otherwise the
 # pinned release is downloaded and its SHA-256 checked.
@@ -37,8 +38,8 @@ fi
 # tlc DIR MODULE CFG LOG -> TLC exit status; output in LOG.
 tlc() {
   local dir="$1" module="$2" cfg="$3" log="$4"
-  (cd "$dir" && "$JAVA" -XX:+UseParallelGC -cp "$JAR" tlc2.TLC -workers auto -cleanup \
-    -metadir "$WORK/meta-$module" -config "$cfg" "$module" >"$log" 2>&1)
+  (cd "$dir" && "$JAVA" -XX:+UseParallelGC -cp "$JAR" tlc2.TLC -workers auto -lncheck final -cleanup \
+    -metadir "$WORK/meta-$cfg" -config "$cfg" "$module" >"$log" 2>&1)
 }
 
 pass=0
@@ -75,12 +76,18 @@ echo "== 1. Specifications"
 expect_ok SeigoKernel "$SPEC" SeigoKernel.tla SeigoKernel.cfg
 expect_ok SeigoMultiAgent "$SPEC" SeigoMultiAgent.tla SeigoMultiAgent.cfg
 expect_ok APPALedger "$SPEC" APPALedger.tla APPALedger.cfg
+expect_ok SeigoSaga "$SPEC" SeigoSaga.tla SeigoSaga.cfg
+expect_ok SeigoSagaPivot "$SPEC" SeigoSaga.tla SeigoSagaPivot.cfg
+expect_ok SeigoSagaLive "$SPEC" SeigoSaga.tla SeigoSagaLive.cfg
+expect_ok SeigoKernelLive "$SPEC" SeigoKernel.tla SeigoKernelLive.cfg
+expect_ok SeigoKernelLiveUndo "$SPEC" SeigoKernel.tla SeigoKernelLiveUndo.cfg
+expect_ok SeigoMultiAgentLive "$SPEC" SeigoMultiAgent.tla SeigoMultiAgentLive.cfg
 
-echo "== 2. Runtime traces (real kernel, DST)"
+echo "== 2. Runtime traces (server, kernel, DST)"
 TRACES="$WORK/traces"
 mkdir -p "$TRACES"
 (cd "$ROOT" && SEIGO_TLA_TRACE_DIR="$TRACES" go test ./internal/conformance -count=1 \
-  -run '^(TestKernelDSTTracesConformToSpec|TestMultiAgentDSTTracesConformToSpec|TestExportNegativeTLATraces)$' >"$WORK/export.log" 2>&1) \
+  -run '^(TestServerRefinesKernelSpec|TestReplicasRefineKernelSpec|TestCommitWithoutAnswer|TestRefinementRejectsWhatTheSpecForbids|TestMultiAgentDSTTracesConformToSpec|TestExportNegativeTLATraces)$' >"$WORK/export.log" 2>&1) \
   || { cat "$WORK/export.log"; exit 1; }
 cp "$SPEC"/SeigoKernel.tla "$SPEC"/SeigoMultiAgent.tla "$TRACES"/
 n=0
@@ -93,26 +100,41 @@ done
 
 echo "== 3. Negative controls (must fail)"
 MUT="$WORK/mutants"
-mkdir -p "$MUT"
-cp "$SPEC"/*.cfg "$MUT"/
-grep -v '/\\ runEpoch\[r\] >= frontier' "$SPEC/SeigoMultiAgent.tla" >"$MUT/SeigoMultiAgent.tla"
-cmp -s "$SPEC/SeigoMultiAgent.tla" "$MUT/SeigoMultiAgent.tla" && { echo "frontier mutant did not apply" >&2; exit 1; }
-expect_violation mutant-no-frontier "$MUT" SeigoMultiAgent.tla SeigoMultiAgent.cfg "Invariant NoReordering is violated"
-sed 's/^Apply(r) == IF r \\in DedupeRuns \/\\ applied\[r\] > 0 THEN applied\[r\] ELSE applied\[r\] + 1$/Apply(r) == applied[r] + 1/' \
-  "$SPEC/SeigoKernel.tla" >"$MUT/SeigoKernel.tla"
-cmp -s "$SPEC/SeigoKernel.tla" "$MUT/SeigoKernel.tla" && { echo "dedupe mutant did not apply" >&2; exit 1; }
-expect_violation mutant-no-dedupe "$MUT" SeigoKernel.tla SeigoKernel.cfg "Invariant [A-Za-z]+ is violated"
-grep -v '/\\ \\A other \\in Steps : stepRun\[other\] # r' "$SPEC/SeigoKernel.tla" >"$MUT/SeigoKernel.tla"
-cmp -s "$SPEC/SeigoKernel.tla" "$MUT/SeigoKernel.tla" && { echo "binding mutant did not apply" >&2; exit 1; }
-expect_violation mutant-run-backs-two-steps "$MUT" SeigoKernel.tla SeigoKernel.cfg "Invariant StepRunInjective is violated"
-grep -v '/\\ c <= granted - spent' "$SPEC/APPALedger.tla" >"$MUT/APPALedger.tla"
-cmp -s "$SPEC/APPALedger.tla" "$MUT/APPALedger.tla" && { echo "budget mutant did not apply" >&2; exit 1; }
-expect_violation mutant-uncharged-fork "$MUT" APPALedger.tla APPALedger.cfg "Invariant [A-Za-z]+ is violated"
-sed "s/UNCHANGED spent .*no refund/spent' = spent - cost[s]/" "$SPEC/APPALedger.tla" >"$MUT/APPALedger.tla"
-cmp -s "$SPEC/APPALedger.tla" "$MUT/APPALedger.tla" && { echo "refund mutant did not apply" >&2; exit 1; }
-expect_violation mutant-refund-on-close "$MUT" APPALedger.tla APPALedger.cfg "(Invariant|Action property) .*violated"
-expect_violation trace-illegal-transition "$TRACES" NegKernelTrace.tla NegKernelTrace.cfg "Assumption .* is false|assumption .* is false|Assumption .* is violated"
-expect_violation trace-abandoned-dispatch "$TRACES" NegMultiAgentTrace.tla NegMultiAgentTrace.cfg "Deadlock reached"
+VIOLATION="Invariant [A-Za-z]+ is violated"
+control() { # NAME MODULE CFG SED-SCRIPT [PATTERN]
+  local dir="$MUT/$1"
+  mkdir -p "$dir"
+  cp "$SPEC/$3" "$dir"/
+  sed -E "$4" "$SPEC/$2" >"$dir/$2"
+  if [ "$(diff "$SPEC/$2" "$dir/$2" | grep -c '^<')" -ne 1 ]; then
+    echo "FAIL  $1: the control has to change one line of $2"
+    fail=$((fail + 1))
+    return
+  fi
+  expect_violation "mutant-$1" "$dir" "$2" "$3" "${5:-$VIOLATION}"
+}
+control no-dedupe SeigoKernel.tla SeigoKernel.cfg 's/^Apply\(r\) == IF .*/Apply(r) == applied[r] + 1/'
+control run-backs-two-steps SeigoKernel.tla SeigoKernel.cfg '/A other .in Steps : stepRun\[other\] # r/d' "Invariant StepRunInjective is violated"
+control key-forgotten SeigoKernel.tla SeigoKernel.cfg 's/IF r .in DedupeRuns THEN keyLive\[r\]/IF r \\in DedupeRuns THEN TRUE/' "Invariant NoDoubleExecution is violated"
+control probe-too-early SeigoKernel.tla SeigoKernel.cfg 's/^Quiet\(r\) == .*/Quiet(r) == Quiescent(r)/' "Invariant (NoDoubleExecution|SoundDisposition) is violated"
+control undo-sent-again SeigoKernel.tla SeigoKernelLiveUndo.cfg '/~compLate\[s\] +.. else a second undo/d' "Invariant (NoUnreconciledCompensationReplay|CompensatedIsUndone) is violated"
+control no-recovery SeigoKernel.tla SeigoKernelLive.cfg '/WF_vars\(LeaseExpire\(r\)\)/d' "Temporal properties were violated"
+control nobody-looks SeigoKernel.tla SeigoKernelLive.cfg '/WF_vars\(Look\(r\)\)/d' "Temporal properties were violated"
+control no-frontier SeigoMultiAgent.tla SeigoMultiAgent.cfg '/runEpoch\[r\] >= frontier/d' "Invariant NoReordering is violated"
+control contract-by-version SeigoMultiAgent.tla SeigoMultiAgent.cfg 's/^SameContract\(a, b\) == a = b .*/SameContract(a, b) == Announced(a) = Announced(b)/' "Invariant NoPhantomTool is violated"
+control cancelled-stays SeigoMultiAgent.tla SeigoMultiAgentLive.cfg '/WF_vars\(FailCancelled\(r\)\)/d' "Temporal properties were violated"
+control open-key SeigoSaga.tla SeigoSaga.cfg '/s .notin closed +.. read by the claim/d'
+control late-inverse SeigoSaga.tla SeigoSaga.cfg '/~undoOnWay\[s\] +.. S2/d'
+control undo-order SeigoSaga.tla SeigoSaga.cfg '/A d .in Dependents\(s\) .cap ToUndo/d' "Invariant DependentsGoFirst is violated"
+control pivot-undone SeigoSaga.tla SeigoSagaPivot.cfg 's/^Blocked\(s\) == .*/Blocked(s) == MayHaveActed(s)/' "Invariant PivotIsKept is violated"
+control acted-ignored SeigoSaga.tla SeigoSaga.cfg 's/^Blocked\(s\) == .*/Blocked(s) == PivotStands(s)/'
+control orphan SeigoSaga.tla SeigoSaga.cfg '/orphan # \{\} => accept$/d' "Invariant DependentsGoFirst is violated"
+control inverse-not-tried SeigoSaga.tla SeigoSagaLive.cfg 's/SF_vars\(StartInverse\(s\)\)/TRUE/' "Temporal properties were violated"
+control uncharged-fork APPALedger.tla APPALedger.cfg '/c <= granted - spent/d'
+control refund-on-close APPALedger.tla APPALedger.cfg "s/UNCHANGED spent .*no refund/spent' = spent - cost[s]/" "(Invariant|Action property) .*violated"
+for m in NegKernelTrace_generation NegKernelTrace_no_send NegKernelTrace_in_flight NegMultiAgentTrace; do
+  expect_violation "$m" "$TRACES" "$m.tla" "$m.cfg" "Deadlock reached"
+done
 
 echo "== TLC summary: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]
