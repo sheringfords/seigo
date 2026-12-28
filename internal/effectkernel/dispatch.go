@@ -43,6 +43,9 @@ func (k *Kernel) dispatch(ctx context.Context, run store.RunRecord, claim *permi
 		_ = k.SettleBudget(b, Unknown)
 		return Outcome{Kind: Lost, Run: run, Terms: t, Err: err}
 	}
+	// From here on the claim protects the run in the store. Its holder has to
+	// record the outcome, also if this began in a sweep and somebody else leads now.
+	ctx = store.WithoutLeadership(ctx)
 
 	callCtx, cut := context.WithCancel(ctx)
 	defer cut()

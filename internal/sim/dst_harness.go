@@ -474,10 +474,20 @@ func RunDST(ctx context.Context, opts DSTOptions) (*DSTReport, error) {
 		if fb.IsKilled() {
 			buildServer()
 		}
+		leader, lErr := store.NewLeader(rawStore, "dst-heal", time.Hour)
+		if lErr != nil {
+			return nil, lErr
+		}
 		for round := 1; round <= opts.HealRounds; round++ {
 			env.Clock.Advance(10 * time.Minute)
-			lead := store.Leadership{Owner: "dst-heal", Epoch: uint64(round), ExpiresAt: env.Clock.Now().Add(time.Hour)}
-			if sErr := srv.Sweep(ctx, lead); sErr != nil {
+			lead, won, sErr := leader.TryAcquire(ctx)
+			if sErr == nil && !won {
+				sErr = store.ErrLeadershipLost
+			}
+			if sErr == nil {
+				sErr = errors.Join(srv.Sweep(ctx, lead), leader.Release(ctx))
+			}
+			if sErr != nil {
 				rep.Violations = append(rep.Violations, fmt.Sprintf("heal round %d: sweep failed with faults off: %v", round, sErr))
 			}
 			runs, _ := rawStore.ListRuns(ctx, 500)

@@ -164,7 +164,7 @@ func (k *Kernel) tryRetry(ctx context.Context, run store.RunRecord, call Call, t
 	if err := decide(t); err != nil {
 		return Outcome{Kind: PolicyRefused, Run: run, Terms: t, Err: err}
 	}
-	budget, err := k.ReserveBudget(run, k.guardRequest(run, t), t)
+	budget, err := k.ReserveBudget(ctx, run, k.guardRequest(ctx, run, t), t)
 	if err != nil {
 		return Outcome{Kind: GuardRefused, Run: run, Terms: t, Err: err}
 	}

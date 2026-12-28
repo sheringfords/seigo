@@ -170,7 +170,9 @@ func (s *Server) approveRun(w http.ResponseWriter, r *http.Request, id string, p
 	}
 	// A quarantined run, or one whose agent, parent run or saga is
 	// quarantined, is refused before a token is consumed.
-	if err := s.guards.CheckQuarantine(guard.RestoreFromRun(*run, run.ActionName, s.ownerID)); err != nil {
+	asked := guard.RestoreFromRun(*run, run.ActionName, s.ownerID)
+	asked.Context = r.Context()
+	if err := s.guards.CheckQuarantine(asked); err != nil {
 		writeGuardError(w, err)
 		return
 	}

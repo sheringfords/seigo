@@ -32,13 +32,13 @@ func (k *Kernel) lease(t Terms, why []proof.Event) permit.Lease {
 // it with the evidence why it may be sent, and sends it.
 func (k *Kernel) claimAndSend(ctx context.Context, run store.RunRecord, call Call, t Terms, req *guard.Request, limits []store.CircuitLimit, why []proof.Event) Outcome {
 	if req == nil {
-		restored := k.guardRequest(run, t)
+		restored := k.guardRequest(ctx, run, t)
 		req = &restored
 	}
 	if k.BeforeBudget != nil {
 		k.BeforeBudget(run)
 	}
-	budget, err := k.ReserveBudget(run, *req, t)
+	budget, err := k.ReserveBudget(ctx, run, *req, t)
 	if err != nil {
 		out := Outcome{Kind: GuardRefused, Run: run, Terms: t, Err: err}
 		if run.State != store.StatePending {
@@ -57,6 +57,7 @@ func (k *Kernel) claimAndSend(ctx context.Context, run store.RunRecord, call Cal
 		return k.notClaimed(ctx, from, t, budget, err)
 	}
 	_ = k.SettleBudget(budget, Claimed)
+	req.Context = ctx
 	_ = k.Guards.RecordProvenance(run.ID, *req)
 	return k.dispatch(ctx, run, claim, call, t, budget)
 }

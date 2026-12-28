@@ -8,7 +8,8 @@
 // it starts, and when it leads the store after another server did. An
 // incarnation is larger than the one before and not below the current time in
 // milliseconds, so that a restored database does not number again what it has
-// forgotten.
+// forgotten. A server whose clock is behind could still do so. Each incarnation
+// therefore has a random nonce too, and is another one if that differs.
 //
 // The number is in the same database, so by itself it cannot show that the
 // database went back. For that the operator keeps a checkpoint outside of it: a
@@ -25,6 +26,7 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -49,8 +51,18 @@ const (
 type Checkpoint struct {
 	Schema      string `json:"schema"`
 	Incarnation uint64 `json:"incarnation"`
+	Nonce       string `json:"nonce,omitempty"`
 	Mark        uint64 `json:"mark"`
 	UpdatedAt   string `json:"updated_at"`
+}
+
+// life is the incarnation of the checkpoint. A checkpoint of an older version has
+// no nonce, and then the one of the store counts as right.
+func (c *Checkpoint) life(of store.Life) store.Life {
+	if c.Nonce == "" {
+		return store.Life{Number: c.Incarnation, Nonce: of.Nonce}
+	}
+	return store.Life{Number: c.Incarnation, Nonce: c.Nonce}
 }
 
 // Authority reads and advances the incarnation of a store.
@@ -60,9 +72,9 @@ type Authority struct {
 	path string // of the checkpoint; "": none
 
 	mu       sync.Mutex
-	seen     uint64 // the largest incarnation read or begun
-	own      uint64 // the last one that this process began
-	mark     uint64 // the last one that this process wrote
+	seen     store.Life // the largest incarnation read or begun
+	own      store.Life // the last one that this process began
+	mark     uint64     // the last one that this process wrote
 	markedAt time.Time
 	epoch    uint64 // the leadership that was reported to Lead last
 	entered  bool   // that leadership has not been compared with the store yet
@@ -84,43 +96,64 @@ func New(be store.Backend, path string, now func() time.Time) *Authority {
 // ErrRewound, for good. While the checkpoint cannot be written there is no
 // incarnation to go by: what is spent now would be missing from it.
 func (a *Authority) Current(ctx context.Context) (uint64, error) {
+	l, err := a.Life(ctx)
+	return l.Number, err
+}
+
+// Life is Current with the nonce. What is issued carries both.
+func (a *Authority) Life(ctx context.Context) (store.Life, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	n, err := a.current(ctx)
+	l, err := a.current(ctx)
 	if err == nil && a.unsaved {
 		err = a.write() // not left to the leader, which may be another server
 	}
 	if err != nil {
-		return 0, err
+		return store.Life{}, err
 	}
-	return n, nil
+	return l, nil
 }
 
-func (a *Authority) current(ctx context.Context) (uint64, error) {
+func (a *Authority) current(ctx context.Context) (store.Life, error) {
 	if a.rewound {
-		return 0, ErrRewound
+		return store.Life{}, ErrRewound
 	}
-	n, err := a.read(ctx)
+	l, err := a.read(ctx)
 	if err != nil {
-		return 0, err
+		return store.Life{}, err
 	}
-	if n < a.seen {
+	if behind(l, a.seen) {
 		a.rewound = true
-		return 0, fmt.Errorf("%w: incarnation %d after %d", ErrRewound, n, a.seen)
+		return store.Life{}, fmt.Errorf("%w: incarnation %s after %s", ErrRewound, l, a.seen)
 	}
-	a.seen = n
-	return n, nil
+	a.seen = l
+	return l, nil
 }
 
-func (a *Authority) read(ctx context.Context) (uint64, error) {
-	if rel, ok := a.be.(store.RelationalStore); ok {
-		row, exists, err := rel.GetLeaderLease(ctx, rowName)
-		if err != nil || !exists {
-			return 0, err
-		}
-		return row.AuthorityIncarnation, nil
+// behind reports that a store in life l is not one that was in life seen before:
+// its number is lower, or the number was given twice.
+func behind(l, seen store.Life) bool {
+	return l.Number < seen.Number || l.Number == seen.Number && l.Nonce != seen.Nonce
+}
+
+func (a *Authority) read(ctx context.Context) (store.Life, error) {
+	if _, ok := a.be.(store.RelationalStore); ok {
+		return a.be.Life(ctx)
 	}
-	return a.readKV(ctx, rowName)
+	raw, exists, err := a.be.GetKV(ctx, kvNamespace, rowName)
+	if err != nil || !exists {
+		return store.Life{}, err
+	}
+	return parseLife(raw)
+}
+
+func parseLife(raw []byte) (l store.Life, err error) {
+	number, nonce, _ := strings.Cut(string(raw), "-")
+	if l.Number, err = strconv.ParseUint(number, 10, 64); err != nil {
+		return l, fmt.Errorf("corrupt authority %s: %w", rowName, err)
+	}
+	l.Nonce = nonce
+	return l, nil
 }
 
 func (a *Authority) readKV(ctx context.Context, key string) (uint64, error) {
@@ -135,15 +168,15 @@ func (a *Authority) readKV(ctx context.Context, key string) (uint64, error) {
 	return n, nil
 }
 
-// raise sets a number in the KV store to at least floor and above what it is.
-func (a *Authority) raise(ctx context.Context, key string, floor uint64) (uint64, error) {
+// raise sets the mark to at least floor and above what it is.
+func (a *Authority) raise(ctx context.Context, floor uint64) (uint64, error) {
 	var next uint64
-	err := a.be.UpdateKV(ctx, kvNamespace, key, func(cur []byte, exists bool) ([]byte, error) {
+	err := a.be.UpdateKV(ctx, kvNamespace, markKey, func(cur []byte, exists bool) ([]byte, error) {
 		next = floor
 		if exists {
 			n, err := strconv.ParseUint(string(cur), 10, 64)
 			if err != nil {
-				return nil, fmt.Errorf("corrupt authority %s: %w", key, err)
+				return nil, fmt.Errorf("corrupt authority %s: %w", markKey, err)
 			}
 			next = max(next, n+1)
 		}
@@ -152,24 +185,44 @@ func (a *Authority) raise(ctx context.Context, key string, floor uint64) (uint64
 	return next, err
 }
 
+// beginKV is BeginLife for a backend without tables of its own.
+func (a *Authority) beginKV(ctx context.Context, now time.Time) (l store.Life, err error) {
+	nonce, err := store.NewLifeNonce()
+	if err != nil {
+		return l, err
+	}
+	err = a.be.UpdateKV(ctx, kvNamespace, rowName, func(cur []byte, exists bool) ([]byte, error) {
+		l = store.Life{Number: uint64(max(1, now.UnixMilli())), Nonce: nonce}
+		if exists {
+			old, err := parseLife(cur)
+			if err != nil {
+				return nil, err
+			}
+			l.Number = max(l.Number, old.Number+1)
+		}
+		return []byte(l.String()), nil
+	})
+	return l, err
+}
+
 // begin starts a new incarnation.
 func (a *Authority) begin(ctx context.Context) error {
-	var n uint64
+	var l store.Life
 	var err error
 	now := a.now()
 	if rel, ok := a.be.(store.RelationalStore); ok {
-		n, err = rel.BumpLeaderAuthorityIncarnation(ctx, rowName, now)
+		l, err = rel.BeginLife(ctx, rowName, now)
 	} else {
-		n, err = a.raise(ctx, rowName, uint64(max(1, now.UnixMilli())))
+		l, err = a.beginKV(ctx, now)
 	}
 	if err != nil {
 		return fmt.Errorf("begin an authority incarnation: %w", err)
 	}
-	if n <= a.seen {
+	if l.Number <= a.seen.Number {
 		a.rewound = true
-		return fmt.Errorf("%w: a new incarnation is %d after %d", ErrRewound, n, a.seen)
+		return fmt.Errorf("%w: a new incarnation is %s after %s", ErrRewound, l, a.seen)
 	}
-	a.seen, a.own = n, n
+	a.seen, a.own = l, l
 	return nil
 }
 
@@ -188,10 +241,11 @@ func (a *Authority) Start(ctx context.Context, accept uint64) error {
 	if err != nil {
 		return err
 	}
-	n, err := a.read(ctx)
+	life, err := a.read(ctx)
 	if err != nil {
 		return err
 	}
+	n := life.Number
 	a.mark, err = a.readKV(ctx, markKey)
 	if err != nil {
 		return err
@@ -203,7 +257,7 @@ func (a *Authority) Start(ctx context.Context, accept uint64) error {
 	case known == nil && a.mark == 0 && accept != 0:
 		return fmt.Errorf("--accept-restored-database was given, but there is no authority checkpoint at %s and the database was never used with one; remove the flag", a.path)
 	case known == nil:
-	case n < known.Incarnation || a.mark < known.Mark:
+	case behind(life, known.life(life)) || a.mark < known.Mark:
 		if accept != known.Incarnation {
 			return fmt.Errorf("%w (%s): it has incarnation %d and mark %d, the checkpoint has %d and %d. It was restored from a backup, or it is another database. "+
 				"What happened after the backup is unknown to it: calls that were made can be made again under their old keys, and budgets, revocations and quarantines are as they were. "+
@@ -214,9 +268,9 @@ func (a *Authority) Start(ctx context.Context, accept uint64) error {
 	case accept != 0:
 		return errors.New("--accept-restored-database was given, but the database is not behind its authority checkpoint; remove the flag")
 	}
-	a.seen = n
-	if known != nil {
-		a.seen = max(n, known.Incarnation)
+	a.seen = life
+	if known != nil && known.Incarnation > n {
+		a.seen = known.life(life)
 	}
 	if err := a.begin(ctx); err != nil {
 		return err
@@ -232,7 +286,7 @@ func (a *Authority) Start(ctx context.Context, accept uint64) error {
 func (a *Authority) Lead(ctx context.Context, epoch uint64) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.own == 0 {
+	if a.own.Number == 0 {
 		return nil // not started: nothing here issues under an incarnation
 	}
 	// Noted before anything can fail, or the next epoch would look like a gap.
@@ -240,12 +294,12 @@ func (a *Authority) Lead(ctx context.Context, epoch uint64) error {
 		a.gap = a.gap || a.epoch != 0 && epoch != a.epoch+1
 		a.epoch, a.entered = epoch, true
 	}
-	n, err := a.current(ctx)
+	life, err := a.current(ctx)
 	if err != nil {
 		return err
 	}
 	if a.entered {
-		if a.gap || n != a.own {
+		if a.gap || life != a.own {
 			if err := a.begin(ctx); err != nil {
 				return err
 			}
@@ -276,7 +330,7 @@ func (a *Authority) save(ctx context.Context) error {
 	if a.path == "" {
 		return nil
 	}
-	mark, err := a.raise(ctx, markKey, a.mark+1)
+	mark, err := a.raise(ctx, a.mark+1)
 	if err != nil {
 		return err
 	}
@@ -287,7 +341,7 @@ func (a *Authority) save(ctx context.Context) error {
 // write puts what is known into the checkpoint.
 func (a *Authority) write() error {
 	now := a.now()
-	raw, err := json.Marshal(Checkpoint{Schema: fileSchema, Incarnation: a.seen, Mark: a.mark, UpdatedAt: now.UTC().Format(time.RFC3339)})
+	raw, err := json.Marshal(Checkpoint{Schema: fileSchema, Incarnation: a.seen.Number, Nonce: a.seen.Nonce, Mark: a.mark, UpdatedAt: now.UTC().Format(time.RFC3339)})
 	if err != nil {
 		return err
 	}

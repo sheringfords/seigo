@@ -250,7 +250,7 @@ func TestDPoPReplayPerJTIIsolationAndPruning(t *testing.T) {
 	if err := restarted.Consume(ctx, "unrelated-device", now.Add(time.Hour), now); !errors.Is(err, ErrDPoPReplay) {
 		t.Fatal(err)
 	}
-	later := now.Add(time.Hour)
+	later := now.Add(time.Hour + MaxServerSkew)
 	if err := restarted.Consume(ctx, "fresh-device", later.Add(time.Hour), later); err != nil {
 		t.Fatal(err)
 	}

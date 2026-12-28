@@ -31,6 +31,9 @@ type FenceToken struct {
 	Version     uint64    `json:"version"`
 	FenceEpoch  uint64    `json:"fence_epoch"`
 	ExpiresAt   time.Time `json:"expires_at"`
+	// TTL is how long the lock was good for when it was taken. The holder measures
+	// it on its own clock: ExpiresAt is in the time of the store.
+	TTL time.Duration `json:"-"`
 	// Narrower is a lock taken together with this one, on a key that the caller
 	// chose. The two are committed, aborted and renewed together.
 	Narrower *FenceToken `json:"-"`
@@ -54,11 +57,21 @@ type Controller struct {
 	now   func() time.Time
 }
 
+// clock returns the time that everybody who uses these locks agrees on. For locks
+// in memory that is the monotonic clock of this process, and for others the clock
+// of the store.
+func (c *Controller) clock(ctx context.Context) (time.Time, error) {
+	if c.be == nil {
+		return c.now(), nil
+	}
+	return c.be.Clock(ctx, c.now())
+}
+
 // NewController constructs an in-memory resource-keyed concurrency controller.
 func NewController() *Controller {
 	return &Controller{
 		slots: make(map[string]*resourceSlot),
-		now:   func() time.Time { return time.Now().UTC() },
+		now:   time.Now,
 	}
 }
 
@@ -68,7 +81,7 @@ func NewControllerWithBackend(be store.Backend) *Controller {
 	return &Controller{
 		be:    be,
 		slots: make(map[string]*resourceSlot),
-		now:   func() time.Time { return time.Now().UTC() },
+		now:   time.Now,
 	}
 }
 
@@ -76,6 +89,11 @@ func NewControllerWithBackend(be store.Backend) *Controller {
 // Its errors reach the caller, so they do not say who holds the resource or how
 // often it was written.
 func (c *Controller) Acquire(resourceKey, holderRunID, agentID string, expectedVersion uint64, ttl time.Duration) (FenceToken, error) {
+	return c.AcquireContext(context.Background(), resourceKey, holderRunID, agentID, expectedVersion, ttl)
+}
+
+// AcquireContext is Acquire for work that ctx bounds.
+func (c *Controller) AcquireContext(ctx context.Context, resourceKey, holderRunID, agentID string, expectedVersion uint64, ttl time.Duration) (FenceToken, error) {
 	rk := strings.TrimSpace(resourceKey)
 	if rk == "" {
 		return FenceToken{}, errors.New("resource_key is required")
@@ -85,7 +103,10 @@ func (c *Controller) Acquire(resourceKey, holderRunID, agentID string, expectedV
 	} else if ttl > MaxLockTTL {
 		ttl = MaxLockTTL
 	}
-	now := c.now()
+	now, err := c.clock(ctx)
+	if err != nil {
+		return FenceToken{}, err
+	}
 
 	var tok FenceToken
 	apply := func(slot *resourceSlot) error {
@@ -105,13 +126,14 @@ func (c *Controller) Acquire(resourceKey, holderRunID, agentID string, expectedV
 			AgentID:     agentID,
 			Version:     slot.Version,
 			FenceEpoch:  slot.FenceEpoch,
-			ExpiresAt:   slot.ExpiresAt,
+			ExpiresAt:   slot.ExpiresAt.UTC(),
+			TTL:         ttl,
 		}
 		return nil
 	}
 
 	if c.be != nil {
-		err := c.be.UpdateKV(context.Background(), kvNamespace, rk, func(cur []byte, exists bool) ([]byte, error) {
+		err := c.be.UpdateKV(ctx, kvNamespace, rk, func(cur []byte, exists bool) ([]byte, error) {
 			slot := &resourceSlot{}
 			if exists && len(cur) > 0 {
 				if err := json.Unmarshal(cur, slot); err != nil {
@@ -142,7 +164,10 @@ func (c *Controller) Acquire(resourceKey, holderRunID, agentID string, expectedV
 // Commit validates the fencing token (including expiration!), advances the
 // committed resource version, and releases the exclusive lock atomically.
 func (c *Controller) Commit(tok FenceToken) (uint64, error) {
-	now := c.now()
+	now, err := c.clock(context.Background())
+	if err != nil {
+		return 0, err
+	}
 	var newVersion uint64
 
 	apply := func(slot *resourceSlot, exists bool) error {
@@ -189,7 +214,10 @@ func (c *Controller) Renew(tok FenceToken, ttl time.Duration) error {
 	} else if ttl > MaxLockTTL {
 		ttl = MaxLockTTL
 	}
-	now := c.now()
+	now, err := c.clock(context.Background())
+	if err != nil {
+		return err
+	}
 	apply := func(slot *resourceSlot) error {
 		if slot.HolderRun != tok.HolderRunID || slot.FenceEpoch != tok.FenceEpoch {
 			return fmt.Errorf("%w: resource=%s", ErrInvalidFence, tok.ResourceKey)
@@ -257,7 +285,10 @@ func (c *Controller) Abort(tok FenceToken) error {
 
 // ValidateFence verifies that tok is still the active, un-expired owner of its resource_key.
 func (c *Controller) ValidateFence(tok FenceToken) error {
-	now := c.now()
+	now, err := c.clock(context.Background())
+	if err != nil {
+		return err
+	}
 	if c.be != nil {
 		cur, exists, err := c.be.GetKV(context.Background(), kvNamespace, tok.ResourceKey)
 		if err != nil {

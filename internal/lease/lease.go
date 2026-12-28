@@ -76,6 +76,7 @@ type Lease struct {
 	Caveats              []Caveat `json:"caveats,omitempty"`
 	AllowFineGrainedIFC  bool     `json:"allow_fine_grained_ifc,omitempty"`
 	AuthorityIncarnation uint64   `json:"authority_incarnation,omitempty"`
+	AuthorityNonce       string   `json:"authority_nonce,omitempty"`
 	KeyID                string   `json:"key_id"`
 	Signature            string   `json:"signature"`
 }
@@ -112,7 +113,7 @@ type Manager struct {
 	now      func() time.Time
 	// incarnation returns the authority incarnation in force (package
 	// authority). A lease is good only under the one that issued it.
-	incarnation func(context.Context) (uint64, error)
+	life func(context.Context) (store.Life, error)
 }
 
 // NewManager creates an in-memory lease Manager backed by Seigo's Ed25519 signing identity.
@@ -135,28 +136,28 @@ func NewManagerWithBackend(id *proof.Identity, be store.Backend) *Manager {
 	if rel, ok := be.(store.RelationalStore); ok {
 		m.rel = rel
 	}
-	m.incarnation = authority.New(be, "", nil).Current
+	m.life = authority.New(be, "", nil).Life
 	return m
 }
 
 // UseAuthority makes a the source of the incarnation.
-func (m *Manager) UseAuthority(a *authority.Authority) { m.incarnation = a.Current }
+func (m *Manager) UseAuthority(a *authority.Authority) { m.life = a.Life }
 
-func (m *Manager) currentIncarnation() (uint64, error) {
-	if m.incarnation == nil {
-		return 0, nil // in memory: the leases do not outlive the process
+func (m *Manager) currentLife() (store.Life, error) {
+	if m.life == nil {
+		return store.Life{}, nil // in memory: the leases do not outlive the process
 	}
-	return m.incarnation(context.Background())
+	return m.life(context.Background())
 }
 
 // checkIncarnation refuses a lease of another incarnation. What was spent of it
 // may be forgotten.
 func (m *Manager) checkIncarnation(l Lease) error {
-	n, err := m.currentIncarnation()
+	life, err := m.currentLife()
 	if err != nil {
 		return err
 	}
-	if l.AuthorityIncarnation != n {
+	if (store.Life{Number: l.AuthorityIncarnation, Nonce: l.AuthorityNonce}) != life {
 		return ErrLeaseSuperseded
 	}
 	return nil
@@ -239,11 +240,11 @@ func (m *Manager) sign(l *Lease) error {
 	}
 	l.KeyID = m.identity.KeyID
 	l.Version = leaseVersion
-	n, err := m.currentIncarnation()
+	life, err := m.currentLife()
 	if err != nil {
 		return err
 	}
-	l.AuthorityIncarnation = n
+	l.AuthorityIncarnation, l.AuthorityNonce = life.Number, life.Nonce
 	digest, err := leaseDigest(*l)
 	if err != nil {
 		return err
@@ -529,6 +530,11 @@ func (m *Manager) AuthorizeAndConsumeWithContext(l *Lease, actx AuthContext) err
 // reserves the same key again is checked, and not charged. End it with Settle. A
 // hold without a key cannot be given back.
 func (m *Manager) Reserve(l *Lease, actx AuthContext, hold store.LeaseHold) error {
+	return m.ReserveContext(context.Background(), l, actx, hold)
+}
+
+// ReserveContext is Reserve for work that ctx bounds.
+func (m *Manager) ReserveContext(ctx context.Context, l *Lease, actx AuthContext, hold store.LeaseHold) error {
 	if l == nil {
 		return ErrLeaseInvalid
 	}
@@ -547,7 +553,6 @@ func (m *Manager) Reserve(l *Lease, actx AuthContext, hold store.LeaseHold) erro
 	now := actx.Now
 
 	if m.rel != nil {
-		ctx := context.Background()
 		if err := m.ensureLegacyMigrated(ctx); err != nil {
 			return err
 		}
@@ -817,6 +822,9 @@ func leaseDigest(l Lease) ([]byte, error) {
 	}
 	if l.AuthorityIncarnation > 0 {
 		payload["authority_incarnation"] = l.AuthorityIncarnation
+	}
+	if l.AuthorityNonce != "" {
+		payload["authority_nonce"] = l.AuthorityNonce
 	}
 	canon, err := proof.CanonicalJSON(payload)
 	if err != nil {

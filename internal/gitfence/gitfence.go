@@ -325,7 +325,7 @@ func (c *Controller) AcquireIntents(ctx context.Context, specs []IntentSpec, run
 		}
 		var acquireErr error
 		for _, k := range keys {
-			tok, err := c.exact.Acquire(tenancy.Scope(c.tenant, LockPrefix+"admit/"+k), id, agentID, 0, concurrency.MaxLockTTL)
+			tok, err := c.exact.AcquireContext(ctx, tenancy.Scope(c.tenant, LockPrefix+"admit/"+k), id, agentID, 0, concurrency.MaxLockTTL)
 			if err != nil {
 				acquireErr = err
 				break
@@ -365,15 +365,21 @@ func (c *Controller) AcquireIntents(ctx context.Context, specs []IntentSpec, run
 		if p.spec.Mode == ModeRead {
 			lockKey = LockPrefix + "read/" + p.spec.Scope + "/" + id
 		}
-		tok, err := c.exact.Acquire(tenancy.Scope(c.tenant, lockKey), id, agentID, 0, ttl)
+		tok, err := c.exact.AcquireContext(ctx, tenancy.Scope(c.tenant, lockKey), id, agentID, 0, ttl)
 		if err != nil {
 			return nil, errors.Join(err, release(lease.Tokens))
 		}
 		lease.Tokens = append(lease.Tokens, tok)
 	}
+	now := time.Now()
+	if c.backend != nil {
+		var err error
+		if now, err = c.backend.Clock(ctx, now); err != nil {
+			return nil, errors.Join(err, release(lease.Tokens))
+		}
+	}
 	// The registry is the atomic hierarchy decision, including across processes.
 	err := c.update(ctx, func(entries []entry) ([]entry, error) {
-		now := time.Now()
 		next := make([]entry, 0, len(entries)+1)
 		for _, e := range entries {
 			if !now.Before(e.Expires) {

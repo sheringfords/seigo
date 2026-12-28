@@ -49,8 +49,12 @@ type Backend interface {
 	// it is bound to is unchanged. Otherwise it returns ErrClaimSpent,
 	// ErrClaimMismatch or ErrLeaseLost and changes nothing.
 	UseDispatch(ctx context.Context, id *proof.Identity, u DispatchUse, evs ...proof.Event) error
-	// Incarnation returns the authority incarnation in force, 0 before the first.
-	Incarnation(ctx context.Context) (uint64, error)
+	// Life returns the authority incarnation in force, or the zero value before
+	// the first.
+	Life(ctx context.Context) (Life, error)
+	// Clock returns the time that all processes on this store agree on. own is the
+	// caller's time, and the answer if they share its clock.
+	Clock(ctx context.Context, own time.Time) (time.Time, error)
 	RenewDispatchLease(ctx context.Context, runID, ownerID string, generation int64, leaseExpiresAt, updatedAt string) (bool, error)
 	CompleteDispatchedRun(ctx context.Context, ownerID string, generation int64, r RunRecord) error
 	// CompleteWithEvents is CompleteDispatchedRun that appends the signed

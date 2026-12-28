@@ -69,7 +69,7 @@ func Retry(ctx context.Context, be store.Backend, id *proof.Identity, run *store
 func claim(ctx context.Context, be store.Backend, run *store.RunRecord, l Lease, take func() (int64, bool, error)) (*DispatchClaim, error) {
 	// Read before the claim: if the store enters another life after this, the
 	// claim is void, and not silently a claim of that life.
-	incarnation, err := be.Incarnation(ctx)
+	life, err := be.Life(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -80,7 +80,7 @@ func claim(ctx context.Context, be store.Backend, run *store.RunRecord, l Lease,
 	run.State = store.StateDispatched
 	run.DispatchOwner, run.DispatchGeneration, run.LeaseExpiresAt = l.Owner, generation, l.ExpiresAt
 	return &DispatchClaim{be: be, id: l.Signer, use: store.DispatchUse{RunID: run.ID, Owner: l.Owner, Generation: generation,
-		Operation: run.ActionName, Resource: run.InputHash, Incarnation: incarnation}}, nil
+		Operation: run.ActionName, Resource: run.InputHash, Life: life}}, nil
 }
 
 // Use uses the claim up for run and stores evs, which say so, in the same

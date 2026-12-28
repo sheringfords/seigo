@@ -64,6 +64,7 @@ func sqliteMigrations() []migration {
 		{16, V16MigrationsSQL()},
 		{17, nil}, // only for PostgreSQL
 		{18, V18SQLiteMigrationsSQL()},
+		{19, V19MigrationsSQL()},
 	}
 }
 
@@ -91,6 +92,7 @@ func postgresMigrations() []migration {
 		{16, V16MigrationsSQL()},
 		{17, V17PostgresMigrationsSQL()},
 		{18, V18PostgresMigrationsSQL()},
+		{19, V19MigrationsSQL()},
 	}
 }
 

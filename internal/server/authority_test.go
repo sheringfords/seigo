@@ -144,7 +144,7 @@ func TestUnwritableCheckpointStopsAuthority(t *testing.T) {
 		t.Fatal(err)
 	}
 	now = now.Add(time.Hour)
-	if err := e.s.Sweep(ctx, store.Leadership{Owner: "me", Epoch: 1, ExpiresAt: time.Now().Add(time.Minute)}); err != nil {
+	if err := e.s.Sweep(ctx, testLeadership(t, e.s.store)); err != nil {
 		t.Fatalf("the sweep stopped: %v", err)
 	}
 	approve := func() int {
@@ -184,9 +184,9 @@ func TestSweepRenewsAuthorityAfterFailover(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
-	sweep := func(epoch uint64) uint64 {
+	sweep := func(l store.Leadership) uint64 {
 		t.Helper()
-		if err := e.s.Sweep(ctx, store.Leadership{Owner: "me", Epoch: epoch, ExpiresAt: time.Now().Add(time.Minute)}); err != nil {
+		if err := e.s.Sweep(ctx, l); err != nil {
 			t.Fatal(err)
 		}
 		n, err := e.s.authority.Current(ctx)
@@ -195,14 +195,16 @@ func TestSweepRenewsAuthorityAfterFailover(t *testing.T) {
 		}
 		return n
 	}
-	first := sweep(1)
-	if again := sweep(1); again != first {
+	one := testLeadership(t, e.s.store)
+	first := sweep(one)
+	if again := sweep(one); again != first {
 		t.Fatalf("incarnation %d became %d under one leadership", first, again)
 	}
-	if again := sweep(2); again != first {
+	if again := sweep(testLeadership(t, e.s.store)); again != first {
 		t.Fatalf("incarnation %d became %d though nobody else led", first, again)
 	}
-	if after := sweep(4); after <= first {
+	testLeadership(t, e.s.store) // another server's
+	if after := sweep(testLeadership(t, e.s.store)); after <= first {
 		t.Fatalf("incarnation %d after another server led, %d before", after, first)
 	}
 }

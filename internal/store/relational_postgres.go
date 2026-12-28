@@ -740,17 +740,6 @@ func (p *PostgresStore) GetLeaderLease(ctx context.Context, name string) (Leader
 	return out, true, nil
 }
 
-func (p *PostgresStore) BumpLeaderAuthorityIncarnation(ctx context.Context, name string, now time.Time) (uint64, error) {
-	nowStr, floor := now.UTC().Format(time.RFC3339Nano), incarnationFloor(now)
-	var inc uint64
-	err := p.pool.QueryRow(ctx, `
-		INSERT INTO leader_leases (name, owner, epoch, expires_at, authority_incarnation, updated_at)
-		VALUES ($1, '', 0, '', $2, $3)
-		ON CONFLICT(name) DO UPDATE SET authority_incarnation = GREATEST(leader_leases.authority_incarnation + 1, EXCLUDED.authority_incarnation), updated_at = EXCLUDED.updated_at
-		RETURNING authority_incarnation`, name, floor, nowStr).Scan(&inc)
-	return inc, err
-}
-
 // ---------- Async Webhook Outbox (webhook_outbox) ----------
 
 func (p *PostgresStore) EnqueueWebhookOutbox(ctx context.Context, row OutboxRow) error {

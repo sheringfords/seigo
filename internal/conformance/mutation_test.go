@@ -141,9 +141,9 @@ var mutants = []mutant{
 	{
 		name: "sweep deadline from the wall clock", invariant: "progress (T15 heal)",
 		file: "internal/server/maintenance.go",
-		old:  "sweepCtx, cancel := context.WithTimeout(ctx, leadership.ExpiresAt.Sub(s.now()))",
-		new:  "sweepCtx, cancel := context.WithDeadline(ctx, leadership.ExpiresAt)",
-		pkg:  "./internal/sim", run: "^TestT15_StorageFaultsThenHealSettles$",
+		old:  "left := time.Until(leadership.Deadline)",
+		new:  "left := time.Until(leadership.ExpiresAt)",
+		pkg:  "./internal/server", run: "^TestSweepNeedsALeadership$",
 	},
 	{
 		// Restores the v0.7 behaviour: the tenant header selects the scope.
@@ -757,8 +757,8 @@ var mutants = []mutant{
 	{
 		name: "dispatch gate skips the quarantine", invariant: "I3 (tenant-scoped memory and quarantine)",
 		file: "internal/effectkernel/gate.go",
-		old:  "if err := k.Guards.CheckQuarantine(k.guardRequest(run, t)); err != nil {",
-		new:  "if err := k.Guards.CheckQuarantine(k.guardRequest(run, t)); false && err != nil {",
+		old:  "if err := k.Guards.CheckQuarantine(k.guardRequest(ctx, run, t)); err != nil {",
+		new:  "if err := k.Guards.CheckQuarantine(k.guardRequest(ctx, run, t)); false && err != nil {",
 		pkg:  "./internal/server",
 		run:  "^TestDispatchGateChecksQuarantine$",
 	},
@@ -3283,7 +3283,7 @@ var mutants = []mutant{
 	{
 		name: "stopped sweep forgets a delivery", invariant: "I2 (webhook sent once per claim)",
 		file: "internal/notify/outbox.go",
-		old:  "context.WithTimeout(context.WithoutCancel(ctx), outboxRecordFor)",
+		old:  "context.WithTimeout(store.WithoutLeadership(context.WithoutCancel(ctx)), outboxRecordFor)",
 		new:  "context.WithTimeout(ctx, outboxRecordFor)",
 		pkg:  "./internal/notify", run: "^TestDeliveryIsRecordedWhenTheSweepStops$",
 	},
@@ -3916,15 +3916,15 @@ var mutants = []mutant{
 	{
 		name: "restored database revives a spent approval token", invariant: "I5",
 		file: "internal/server/approval_token.go",
-		old:  "case p.AuthorityIncarnation != strconv.FormatUint(incarnation, 10):",
-		new:  "case false && incarnation > 0:",
+		old:  "case p.AuthorityIncarnation != incarnation.String():",
+		new:  "case false && incarnation.Number > 0:",
 		pkg:  "./internal/server", run: "^TestRestoredDatabaseDoesNotReviveAuthority$",
 	},
 	{
 		name: "restored database revives a spent lease", invariant: "I4",
 		file: "internal/lease/lease.go",
-		old:  "if l.AuthorityIncarnation != n {",
-		new:  "if false && n > 0 {",
+		old:  "if (store.Life{Number: l.AuthorityIncarnation, Nonce: l.AuthorityNonce}) != life {",
+		new:  "if false && life.Number > 0 {",
 		pkg:  "./internal/server", run: "^TestRestoredDatabaseDoesNotReviveAuthority$",
 	},
 	{
@@ -3944,15 +3944,15 @@ var mutants = []mutant{
 	{
 		name: "leadership after a gap keeps its incarnation", invariant: "I4",
 		file: "internal/authority/authority.go",
-		old:  "if a.gap || n != a.own {",
-		new:  "if n != a.own {",
+		old:  "if a.gap || life != a.own {",
+		new:  "if life != a.own {",
 		pkg:  "./internal/authority", run: "^TestLeadershipAndIncarnation$",
 	},
 	{
 		name: "takeover keeps the incarnation of the other server", invariant: "I4",
 		file: "internal/authority/authority.go",
-		old:  "if a.gap || n != a.own {",
-		new:  "if a.gap && n > 0 {",
+		old:  "if a.gap || life != a.own {",
+		new:  "if a.gap && life.Number > 0 {",
 		pkg:  "./internal/authority", run: "^TestLeadershipAndIncarnation$",
 	},
 	{
@@ -3965,8 +3965,8 @@ var mutants = []mutant{
 	{
 		name: "sweep that fails early looks like a gap", invariant: "I4",
 		file: "internal/authority/authority.go",
-		old:  "a.epoch, a.entered = epoch, true\n\t}\n\tn, err := a.current(ctx)",
-		new:  "a.entered = true\n\t}\n\tn, err := a.current(ctx)",
+		old:  "a.epoch, a.entered = epoch, true\n\t}\n\tlife, err := a.current(ctx)",
+		new:  "a.entered = true\n\t}\n\tlife, err := a.current(ctx)",
 		more: [][2]string{{"a.entered, a.gap = false, false", "a.epoch, a.entered, a.gap = epoch, false, false"}},
 		pkg:  "./internal/authority", run: "^TestFailedSweepKeepsTheIncarnation$",
 	},
@@ -4015,15 +4015,15 @@ var mutants = []mutant{
 	{
 		name: "database behind its checkpoint is served", invariant: "I4",
 		file: "internal/authority/authority.go",
-		old:  "case n < known.Incarnation || a.mark < known.Mark:",
+		old:  "case behind(life, known.life(life)) || a.mark < known.Mark:",
 		new:  "case false:",
 		pkg:  "./internal/authority", run: "^TestCheckpointFindsARestoredDatabase$",
 	},
 	{
 		name: "checkpoint does not see a backup of the same incarnation", invariant: "I4",
 		file: "internal/authority/authority.go",
-		old:  "case n < known.Incarnation || a.mark < known.Mark:",
-		new:  "case n < known.Incarnation:",
+		old:  "case behind(life, known.life(life)) || a.mark < known.Mark:",
+		new:  "case behind(life, known.life(life)):",
 		pkg:  "./internal/authority", run: "^TestCheckpointFindsARestoredDatabase$",
 	},
 	{
@@ -4050,15 +4050,15 @@ var mutants = []mutant{
 	{
 		name: "slow clock numbers an incarnation again", invariant: "I4",
 		file: "internal/authority/authority.go",
-		old:  "\tif n <= a.seen {\n",
+		old:  "\tif l.Number <= a.seen.Number {\n",
 		new:  "\tif false {\n",
 		pkg:  "./internal/authority", run: "^TestClockBehindTheCheckpoint$",
 	},
 	{
 		name: "start does not raise the incarnation", invariant: "I4",
-		file: "internal/store/relational_sqlite.go",
-		old:  "MAX(authority_incarnation + 1, excluded.authority_incarnation)",
-		new:  "MAX(authority_incarnation, excluded.authority_incarnation)",
+		file: "internal/store/v19.go",
+		old:  "(leader_leases.authority_incarnation + 1, excluded",
+		new:  "(leader_leases.authority_incarnation, excluded",
 		pkg:  "./internal/authority", run: "^TestEveryStartIsANewIncarnation$",
 	},
 	{
@@ -4983,8 +4983,8 @@ var mutants = []mutant{
 	{
 		name: "claim outlives its incarnation", invariant: "linear handles",
 		file: "internal/store/v15.go",
-		old:  "+ incarnationSQL + `) = $6`",
-		new:  "+ incarnationSQL + `) >= 0 AND $6 >= 0`",
+		old:  "+ lifeSQL + `) = $6`",
+		new:  "+ lifeSQL + `) >= '' AND $6 >= ''`",
 		pkg:  "./internal/permit", run: "^TestDispatchClaimEnds$",
 	},
 	{
@@ -5380,6 +5380,92 @@ ORDER BY e.xid ASC`,
 		old:  "16: moveShadowSessions, 18: moveRateLimits",
 		new:  "16: moveShadowSessions, -18: moveRateLimits",
 		pkg:  "./internal/store", run: "^TestRunCountsAreExact$",
+	},
+	{
+		name: "stale leader writes in SQLite", invariant: "I4",
+		file: "internal/store/store.go",
+		old:  `if err = checkLeadership(ctx, sqliteShadowTx{conn}, ""); err == nil {`,
+		new:  "if true {",
+		pkg:  "./internal/server", run: "^TestStaleLeaderChangesNothing$/^sqlite$",
+	},
+	{
+		name: "stale leader writes in PostgreSQL", invariant: "I4",
+		file: "internal/store/fence.go",
+		old:  "if err := checkLeadership(ctx, pgShadowTx{tx}, ` FOR SHARE`); err != nil {",
+		new:  "if false {",
+		pkg:  "./internal/server", run: "^TestStaleLeaderChangesNothing$/^postgres$", env: "SEIGO_TEST_PG_DSN",
+	},
+	{
+		name: "single statements of a stale leader pass", invariant: "I4",
+		file: "internal/store/fence.go",
+		old: `if _, led := ctx.Value(leadershipKey{}).(Leadership); !led {
+		return p.Pool`,
+		new: `if true {
+		return p.Pool`,
+		pkg: "./internal/server", run: "^TestStaleLeaderChangesNothing$/^postgres$", env: "SEIGO_TEST_PG_DSN",
+	},
+	{
+		name: "leadership without its epoch", invariant: "I4",
+		file: "internal/store/fence.go",
+		old:  "now.Owner != l.Owner || now.Epoch != l.Epoch {",
+		new:  "now.Owner != l.Owner {",
+		pkg:  "./internal/store", run: "^TestLeadershipFencesWrites$",
+	},
+	{
+		name: "successor takes over during a write", invariant: "I4",
+		file: "internal/store/fence.go",
+		old:  "` FOR SHARE`",
+		new:  "``",
+		pkg:  "./internal/store", run: "^TestSuccessorWaitsForTheWrite$", env: "SEIGO_TEST_PG_DSN",
+	},
+	{
+		name: "sweep does not carry its leadership", invariant: "I4",
+		file: "internal/server/maintenance.go",
+		old:  "sweepCtx = store.WithLeadership(sweepCtx, leadership)",
+		new:  "",
+		pkg:  "./internal/server", run: "^TestStaleLeaderChangesNothing$",
+	},
+	{
+		name: "lock of an approval ignores the leadership", invariant: "I4",
+		file: "internal/guard/kernel.go",
+		old:  "k.Concurrency.AcquireContext(req.context(), LockKey",
+		new:  "k.Concurrency.AcquireContext(context.Background(), LockKey",
+		pkg:  "./internal/server", run: "^TestStaleLeaderChangesNothing$",
+	},
+	{
+		name: "outcome of a sent call needs the leadership", invariant: "I1",
+		file: "internal/effectkernel/dispatch.go",
+		old:  "ctx = store.WithoutLeadership(ctx)",
+		new:  "",
+		pkg:  "./internal/server", run: "^TestSweepRecordsACallThatItSent$",
+	},
+	{
+		name: "locks end by the clock of the server", invariant: "I2",
+		file: "internal/concurrency/fencing.go",
+		old:  "return c.be.Clock(ctx, c.now())",
+		new:  "return c.now(), nil",
+		pkg:  "./internal/concurrency", run: "^TestLocksEndByTheClockOfTheDatabase$", env: "SEIGO_TEST_PG_DSN",
+	},
+	{
+		name: "proof is forgotten by the fastest clock", invariant: "I4",
+		file: "internal/lease/dpop.go",
+		old:  "expiresAt = expiresAt.Add(MaxServerSkew)",
+		new:  "",
+		pkg:  "./internal/lease", run: "^TestDPoPReplayWithClocksThatDiffer$",
+	},
+	{
+		name: "nonce of a lease is not signed", invariant: "I4",
+		file: "internal/lease/lease.go",
+		old:  `if l.AuthorityNonce != "" {`,
+		new:  "if false {",
+		pkg:  "./internal/lease", run: "^TestLeaseIsBoundToTheNonce$",
+	},
+	{
+		name: "same number counts as the same incarnation", invariant: "I4",
+		file: "internal/authority/authority.go",
+		old:  "l.Number < seen.Number || l.Number == seen.Number && l.Nonce != seen.Nonce",
+		new:  "l.Number < seen.Number",
+		pkg:  "./internal/authority", run: "^(TestTheSameNumberIsNotTheSameIncarnation|TestCheckpointComparesTheNonce)$",
 	},
 }
 

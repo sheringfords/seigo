@@ -131,11 +131,11 @@ func DrainOutbox(ctx context.Context, backend store.Backend, webhook *Webhook, m
 
 // deliverOutboxRow sends one claimed row and records the outcome. A sweep that
 // is stopped meanwhile still records it: a delivery that is not written down
-// would be repeated.
+// would be repeated. The claim token protects the row then, not the leadership.
 func deliverOutboxRow(ctx context.Context, rel store.RelationalStore, webhook *Webhook, r store.OutboxRow, token string, now time.Time) bool {
 	nowUTC := now.UTC().Format(time.RFC3339Nano)
 	record := func(write func(context.Context) error) error {
-		recordCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), outboxRecordFor)
+		recordCtx, cancel := context.WithTimeout(store.WithoutLeadership(context.WithoutCancel(ctx)), outboxRecordFor)
 		defer cancel()
 		var err error
 		for try := range 3 {
