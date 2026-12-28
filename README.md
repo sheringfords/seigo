@@ -198,6 +198,10 @@ The adapters are **experimental and stub-tested**: their tests use local stubs, 
 
 ## Evidence
 
+<p align="center">
+  <img src="docs/kernel-flow.svg" width="100%" alt="Seigo hourglass flow: chaotic agent traffic funneled through the deterministic kernel waist into four verified execution channels and signed outcomes.">
+</p>
+
 The state machine, the multi-agent rules and the data-flow budget are model-checked in TLA+, each for a small bounded model: 2 or 3 runs, 2 workers, a few epochs or scopes. That finds design errors within these bounds. It proves neither larger systems nor the Go code, which is tested on its own, also by breaking it on purpose. [The evidence file](docs/conformance/evidence-v1.0.md) lists every test, whether it ran against real code or a model, and what is not covered.
 
 | Spec / Suite | Scope | Verified Result |
