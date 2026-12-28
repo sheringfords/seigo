@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -45,9 +46,9 @@ type DSTOptions struct {
 	// "probe_always_absent" replaces the reconciliation driver with one that
 	// reports CONFIRMED_ABSENT without looking (retry without evidence, I2).
 	Mutant string
-	// Recorder, if set, records every committed run-state transition of the
-	// real store (beneath the fault layer) for trace validation (v0.8 C3).
-	Recorder *TransitionRecorder
+	// Changes, if set, receives every committed change of a run and every effect at
+	// the target (store.WatchRuns). It works only in a test binary.
+	Changes *[]store.RunChange
 }
 
 // DSTReport summarizes one deterministic real-kernel simulation run.
@@ -159,6 +160,8 @@ func RunDST(ctx context.Context, opts DSTOptions) (*DSTReport, error) {
 	var targetMu sync.Mutex
 	applied := make(map[string]int)
 	oracle := dst.NewEffectOracle()
+	landed := func(string) error { return nil } // notes an effect, before the answer
+	var noteErr error
 
 	targetHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
@@ -167,6 +170,7 @@ func RunDST(ctx context.Context, opts DSTOptions) (*DSTReport, error) {
 			targetMu.Lock()
 			applied[key]++
 			count := applied[key]
+			noteErr = errors.Join(noteErr, landed(key))
 			targetMu.Unlock()
 			oracle.RecordEffect(dst.Effect{
 				IdempotencyKey: key,
@@ -221,6 +225,13 @@ func RunDST(ctx context.Context, opts DSTOptions) (*DSTReport, error) {
 		}
 	}()
 
+	if opts.Changes != nil {
+		if err := store.WatchRuns(ctx, rawStore); err != nil {
+			return nil, err
+		}
+		landed = func(key string) error { return store.NoteEffect(ctx, rawStore, key) }
+	}
+
 	const targetBase = "http://dst-target.internal"
 	cfg := &config.Config{
 		Version: 1,
@@ -273,11 +284,7 @@ func RunDST(ctx context.Context, opts DSTOptions) (*DSTReport, error) {
 	var srv *server.Server
 	buildServer := func() {
 		restartNum++
-		var inner store.Backend = rawStore
-		if opts.Recorder != nil {
-			inner = opts.Recorder.Wrap(rawStore)
-		}
-		fb = dst.NewFaultyBackend(inner, env.Faults)
+		fb = dst.NewFaultyBackend(rawStore, env.Faults)
 		srv = server.New(server.Options{InsecureLocalDev: true,
 			Config:     cfg,
 			Store:      fb,
@@ -555,6 +562,15 @@ func RunDST(ctx context.Context, opts DSTOptions) (*DSTReport, error) {
 			for _, ev := range b.Events {
 				_, _ = fmt.Fprintf(traceHash, "ev|%s|%s|%s\n", r.IdempotencyKey, ev.EventType, ev.EventHash)
 			}
+		}
+	}
+
+	if opts.Changes != nil {
+		if *opts.Changes, err = store.RunChanges(ctx, rawStore); err == nil {
+			err = noteErr
+		}
+		if err != nil {
+			return nil, fmt.Errorf("the list of changes is not complete: %w", err)
 		}
 	}
 

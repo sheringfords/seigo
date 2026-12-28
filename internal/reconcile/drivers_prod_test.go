@@ -49,10 +49,10 @@ func TestStripeDriverProbesCommittedAbsentAndTruncated(t *testing.T) {
 	if res := drv.Probe(ctx, reconcile.ProbeRequest{IdempotencyKey: "op:abc"}); res.Verdict != reconcile.VerdictInconclusive {
 		t.Fatalf("expected INCONCLUSIVE for a call that was not stamped, got %+v", res)
 	}
-	if res := drv.Probe(ctx, reconcile.ProbeRequest{IdempotencyKey: "op:abc", MetadataStamp: "other_key"}); res.Verdict != reconcile.VerdictInconclusive {
+	if res := drv.Probe(ctx, reconcile.ProbeRequest{IdempotencyKey: "op:abc", Facts: stripeFacts("other_key", "")}); res.Verdict != reconcile.VerdictInconclusive {
 		t.Fatalf("expected INCONCLUSIVE for a stamp under another key, got %+v", res)
 	}
-	if res := drv.Probe(ctx, reconcile.ProbeRequest{IdempotencyKey: "op:abc", MetadataStamp: "seigo_key"}); res.Verdict != reconcile.VerdictConfirmedAbsent {
+	if res := drv.Probe(ctx, reconcile.ProbeRequest{IdempotencyKey: "op:abc", Facts: stripeFacts("seigo_key", "")}); res.Verdict != reconcile.VerdictConfirmedAbsent {
 		t.Fatalf("expected CONFIRMED_ABSENT, got %+v", res)
 	}
 	mode = "truncated"
@@ -104,4 +104,10 @@ func TestPostgresDriverReadOnlyGuard(t *testing.T) {
 	if res.Verdict != reconcile.VerdictInconclusive {
 		t.Fatalf("expected INCONCLUSIVE for non-SELECT query, got %+v", res)
 	}
+}
+
+func stripeFacts(stamp, account string) reconcile.DispatchFacts {
+	inputs := map[string]string{}
+	reconcile.StripeFacts{Stamp: stamp, Account: account}.Record(inputs)
+	return reconcile.FactsOf(inputs)
 }

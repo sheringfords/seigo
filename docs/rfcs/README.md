@@ -2,8 +2,8 @@
 
 | RFC | Title | Status | Implementation |
 | :--- | :--- | :--- | :--- |
-| [RFC-001](RFC-001-formal-state-machine.md) | Formal state machine (`spec/SeigoKernel.tla`) | Implemented (`v0.6.0`) | `internal/store/statemachine.go`, `internal/tx/statemachine.go` |
-| [RFC-002](RFC-002-fencing-and-effect-taxonomy.md) | Effect taxonomy & the boundary of fencing | Implemented (`v0.6.0`) | `internal/config/effect.go` + enforcement in engine/server/proxy |
+| [RFC-001](RFC-001-formal-state-machine.md) | Formal state machine (`spec/SeigoKernel.tla`, `spec/SeigoSaga.tla`) | Implemented (`v0.6.0`) | `internal/store/statemachine.go`, `internal/tx/statemachine.go`, `internal/effectkernel/` |
+| [RFC-002](RFC-002-fencing-and-effect-taxonomy.md) | Effect taxonomy & the boundary of fencing | Implemented (`v0.6.0`) | `internal/config/effect.go` + enforcement in `internal/effectkernel/` |
 | [RFC-003](RFC-003-capabilities-and-zero-secret-broker.md) | Attenuated capabilities & zero-secret broker | Implemented (`v0.6.0`) | `internal/broker/`, `internal/lease/` |
 | [RFC-004](RFC-004-ifc-and-airlock-taint-tracking.md) | IFC & airlock taint containment | Implemented (`v0.6.0`) | `internal/ifc/`, `internal/airlock/` |
 | [RFC-005](RFC-005-deterministic-simulation-testing.md) | Deterministic simulation testing | Implemented (`v0.6.0`) | `internal/dst/`, `internal/sim/dst_harness.go` (`sim.RunDST`, `seigo-sim --dst`) |

@@ -1,15 +1,5 @@
 package server
 
-// IFC clearance of stored runs.
-//
-// The sink guard judges a request when it is admitted. A run that waits
-// (for approval, for a resource, for a controlled retry) is dispatched later,
-// from stored bytes, when the child scope it was admitted under may be
-// retired or its submitter may have been tainted. Admission therefore stores
-// the IFC context the guard used, and the same guard runs again on the stored
-// request before approval consumes a token and again, under the dispatch
-// lease, immediately before egress. A refusal sends nothing.
-
 import (
 	"context"
 	"crypto/sha256"
@@ -25,6 +15,16 @@ import (
 	"github.com/sheringfords/seigo/internal/protocol"
 	"github.com/sheringfords/seigo/internal/store"
 )
+
+// IFC clearance of stored runs.
+//
+// The sink guard judges a request when it is admitted. A run that waits
+// (for approval, for a resource, for a controlled retry) is dispatched later,
+// from stored bytes, when the child scope it was admitted under may be
+// retired or its submitter may have been tainted. Admission therefore stores
+// the IFC context the guard used, and the same guard runs again on the stored
+// request before approval consumes a token and again, under the dispatch
+// lease, immediately before egress. A refusal sends nothing.
 
 const (
 	problemTypeIFCClearanceStale = "https://seigo.dev/problems/ifc-clearance-stale"
@@ -100,22 +100,17 @@ func bindIFCContext(inputs map[string]string, r *http.Request, principal authPri
 	inputs[inputIFCContext] = string(raw)
 }
 
-// persistIFCEvidence stores the run's signed envelope and exceptions. On
-// failure the run is failed and a 500 is written: without them it could
-// never be cleared for dispatch.
-func (s *Server) persistIFCEvidence(w http.ResponseWriter, r *http.Request, run store.RunRecord, gc *guardContext) bool {
+// persistIFCEvidence stores the run's signed envelope and exceptions. Without
+// them the run could never be cleared for dispatch.
+func (s *Server) persistIFCEvidence(ctx context.Context, r *http.Request, run store.RunRecord) *gateError {
 	ev := ifcEvidenceFrom(r)
 	if ev == (ifcEvidence{}) {
-		return true
+		return nil
 	}
-	err := s.store.UpdateKV(r.Context(), ifcAdmissionNamespace, run.ID, func([]byte, bool) ([]byte, error) { return json.Marshal(ev) })
-	if err == nil {
-		return true
+	if err := s.store.UpdateKV(ctx, ifcAdmissionNamespace, run.ID, func([]byte, bool) ([]byte, error) { return json.Marshal(ev) }); err != nil {
+		return s.gateUnavailable("ifc_evidence_persist_failed", "store the IFC evidence of the run", err)
 	}
-	_ = s.failPolicyRun(r.Context(), run, "persist IFC evidence: "+err.Error())
-	_ = s.finalizeFencing(gc, false, true)
-	writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "ifc_evidence_persist_failed", "run_id": run.ID})
-	return false
+	return nil
 }
 
 func (s *Server) dropIFCEvidence(ctx context.Context, run store.RunRecord) {

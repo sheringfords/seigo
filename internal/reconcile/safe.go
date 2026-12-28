@@ -48,7 +48,7 @@ type restrictedDriver struct {
 func (r *restrictedDriver) Name() string { return r.inner.Name() }
 
 func (r *restrictedDriver) Probe(ctx context.Context, req ProbeRequest) ProbeResult {
-	req.dispatchFacts()
+	req.Facts = FactsOf(req.Inputs) // before the inputs are filtered
 	filtered := make(map[string]string, len(r.allowed))
 	for k := range r.allowed {
 		if v, ok := req.Inputs[k]; ok {

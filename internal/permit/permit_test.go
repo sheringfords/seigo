@@ -3,15 +3,10 @@ package permit
 import (
 	"context"
 	"errors"
-	"fmt"
-	"os"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/store"
@@ -20,53 +15,6 @@ import (
 const at = "2026-01-02T03:04:05.000000Z"
 
 var lease = Lease{Owner: "server-a", ExpiresAt: "2099-01-01T00:00:00Z", Now: at}
-
-// onStores runs test on a new database of each kind. open opens it, again after
-// it was closed: what a process does that is started anew.
-func onStores(t *testing.T, test func(t *testing.T, open func() store.Backend)) {
-	t.Run("sqlite", func(t *testing.T) {
-		dir := t.TempDir()
-		test(t, func() store.Backend {
-			st, err := store.Open(dir)
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { _ = st.Close() })
-			return st
-		})
-	})
-	t.Run("postgres", func(t *testing.T) {
-		dsn := os.Getenv("SEIGO_TEST_PG_DSN")
-		if dsn == "" {
-			t.Skip("SEIGO_TEST_PG_DSN not set")
-		}
-		ctx := context.Background()
-		admin, err := pgxpool.New(ctx, dsn)
-		if err != nil {
-			t.Fatal(err)
-		}
-		schema := fmt.Sprintf("permit_%d", time.Now().UnixNano())
-		if _, err := admin.Exec(ctx, "CREATE SCHEMA "+schema); err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() {
-			_, _ = admin.Exec(ctx, "DROP SCHEMA "+schema+" CASCADE")
-			admin.Close()
-		})
-		sep := "?"
-		if strings.Contains(dsn, "?") {
-			sep = "&"
-		}
-		test(t, func() store.Backend {
-			pg, err := store.OpenPostgres(ctx, dsn+sep+"search_path="+schema)
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { _ = pg.Close() })
-			return pg
-		})
-	})
-}
 
 func newRun(t *testing.T, be store.Backend, id string) store.RunRecord {
 	t.Helper()
@@ -93,7 +41,7 @@ func again(be store.Backend, c *DispatchClaim) *DispatchClaim {
 }
 
 func TestDispatchClaimIsUsedOnceAcrossReopen(t *testing.T) {
-	onStores(t, func(t *testing.T, open func() store.Backend) {
+	store.OnEachTestBackend(t, func(t *testing.T, open func() store.Backend) {
 		ctx := context.Background()
 		be := open()
 		spent, unspent := newRun(t, be, "spent"), newRun(t, be, "unspent")
@@ -133,7 +81,7 @@ func TestDispatchClaimIsUsedOnceAcrossReopen(t *testing.T) {
 // Many goroutines use one claim, and claims that are equal but do not share
 // memory, as in two processes. One of all wins.
 func TestDispatchClaimRace(t *testing.T) {
-	onStores(t, func(t *testing.T, open func() store.Backend) {
+	store.OnEachTestBackend(t, func(t *testing.T, open func() store.Backend) {
 		ctx := context.Background()
 		be := open()
 		run := newRun(t, be, "raced")
@@ -162,7 +110,7 @@ func TestDispatchClaimRace(t *testing.T) {
 }
 
 func TestDispatchClaimIsBound(t *testing.T) {
-	onStores(t, func(t *testing.T, open func() store.Backend) {
+	store.OnEachTestBackend(t, func(t *testing.T, open func() store.Backend) {
 		ctx := context.Background()
 		be := open()
 		run, other := newRun(t, be, "bound"), newRun(t, be, "other")
@@ -198,7 +146,7 @@ func TestDispatchClaimIsBound(t *testing.T) {
 		} {
 			u := c.use
 			tc.change(&u)
-			if err := be.UseDispatch(ctx, u); !errors.Is(err, tc.want) {
+			if err := be.UseDispatch(ctx, nil, u); !errors.Is(err, tc.want) {
 				t.Errorf("another %s in the store: %v, want %v", name, err, tc.want)
 			}
 		}
@@ -211,7 +159,7 @@ func TestDispatchClaimIsBound(t *testing.T) {
 
 // A claim ends with the life of the store that gave it, and with its lease.
 func TestDispatchClaimEnds(t *testing.T) {
-	onStores(t, func(t *testing.T, open func() store.Backend) {
+	store.OnEachTestBackend(t, func(t *testing.T, open func() store.Backend) {
 		ctx := context.Background()
 		be := open()
 		rel := be.(store.RelationalStore)
@@ -247,12 +195,12 @@ type countingStore struct {
 	err  error
 }
 
-func (s *countingStore) UseDispatch(ctx context.Context, u store.DispatchUse) error {
+func (s *countingStore) UseDispatch(ctx context.Context, id *proof.Identity, u store.DispatchUse, evs ...proof.Event) error {
 	s.uses.Add(1)
 	if s.err != nil {
 		return s.err
 	}
-	return s.Backend.UseDispatch(ctx, u)
+	return s.Backend.UseDispatch(ctx, id, u, evs...)
 }
 
 // Whoever does not know whether the store took the claim must not send, and
@@ -323,7 +271,7 @@ func TestRetryClaim(t *testing.T) {
 }
 
 func TestApprovalPermitIsUsedOnceAcrossReopen(t *testing.T) {
-	onStores(t, func(t *testing.T, open func() store.Backend) {
+	store.OnEachTestBackend(t, func(t *testing.T, open func() store.Backend) {
 		ctx := context.Background()
 		be := open()
 		run := store.RunRecord{ID: "r1", InputHash: "h1"}

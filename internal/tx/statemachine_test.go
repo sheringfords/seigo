@@ -3,6 +3,7 @@ package tx
 import (
 	"context"
 	"errors"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -69,6 +70,37 @@ func TestCompTransitionsMatchTLASpec(t *testing.T) {
 	for edge := range spec {
 		if !reached[edge] {
 			t.Errorf("TLA+ CompTransitions %v has no Go step transition", edge)
+		}
+	}
+}
+
+// TestSagaTablesMatchTLASpec compares the two tables with spec/SeigoSaga.tla,
+// edge by edge. What was not created yet ("") is not in the model.
+func TestSagaTablesMatchTLASpec(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("..", "..", "spec", "SeigoSaga.tla"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, table := range map[string]map[string][]string{"SAGA": SagaTransitions, "STEP": StepTransitions} {
+		_, rest, ok := strings.Cut(string(data), `\* BEGIN-`+name+`-TRANSITIONS`)
+		block, _, end := strings.Cut(rest, `\* END-`+name+`-TRANSITIONS`)
+		if !ok || !end {
+			t.Fatalf("%s-TRANSITIONS markers not found", name)
+		}
+		spec := map[[2]string]bool{}
+		for _, m := range tlaPair.FindAllStringSubmatch(block, -1) {
+			spec[[2]string{m[1], m[2]}] = true
+		}
+		code := map[[2]string]bool{}
+		for from, tos := range table {
+			for _, to := range tos {
+				if from != "" {
+					code[[2]string{from, to}] = true
+				}
+			}
+		}
+		if !maps.Equal(spec, code) {
+			t.Errorf("%s transitions differ:\nspec %v\ncode %v", name, spec, code)
 		}
 	}
 }

@@ -20,7 +20,6 @@ import (
 	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/ifc"
 	"github.com/sheringfords/seigo/internal/proof"
-	"github.com/sheringfords/seigo/internal/reconcile"
 	"github.com/sheringfords/seigo/internal/store"
 )
 
@@ -329,19 +328,6 @@ func redactEvents(events []proof.Event) []proof.Event {
 		out[i] = cp
 	}
 	return out
-}
-
-// redactProbeResult recursively redacts query-string secrets and credential fields
-// from an authoritative reconciliation probe's reason and evidence map (H-6).
-func redactProbeResult(p reconcile.ProbeResult) reconcile.ProbeResult {
-	cp := p
-	cp.Reason = proof.RedactTextSecrets(p.Reason)
-	if len(p.Evidence) > 0 {
-		if m, ok := proof.RedactAny(p.Evidence).(map[string]any); ok {
-			cp.Evidence = m
-		}
-	}
-	return cp
 }
 
 // proxyRunTarget identifies a run created by the REST or HTTP MCP proxy. A run

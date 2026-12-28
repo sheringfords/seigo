@@ -1,101 +1,26 @@
-// Package conformance validates runtime traces of the real kernel against the
-// TLA+ specifications in spec/ (v0.8 C3, trace validation).
+// Package conformance checks what the real kernel does against the TLA+
+// specifications in spec/ (trace validation).
 //
-// Two checks, one per spec:
-//
-//   - Kernel: a trace of committed run-state changes (internal/sim
-//     TransitionRecorder) must start every run in the state Init assigns,
-//     use only pairs in LegalTransitions and never leave a TerminalStates
-//     state (OnlyLegalTransitions and TerminalStutters). Both sets are parsed
-//     from spec/SeigoKernel.tla, not copied. This validates the projection of
-//     the trace onto the spec's `state` variable only.
+//   - Runs: every committed change of a run, and every effect at the target, is
+//     explained by steps of SeigoKernel.tla (refine.go).
 //   - Multi-agent: a trace of SeigoMultiAgent.tla actions observed in the
 //     multi-agent DST is replayed, per resource, by an interpreter of the
 //     spec's actions: every step must be enabled in the spec state reached so
 //     far, and the four anomaly invariants must hold in every state.
 //
-// The same traces are written as TLA+ modules (KernelTrace_*.tla,
-// MultiAgentTrace_*.tla) for TLC in CI (scripts/check_tlc.sh). The Go
-// interpreter is a hand mirror of the TLA+ actions; TLC is the independent
-// check of that mirror.
+// Both are written as TLA+ modules (KernelTrace_*.tla, MultiAgentTrace_*.tla) for
+// TLC in CI (scripts/check_tlc.sh). The Go code mirrors the TLA+ actions by hand;
+// TLC is the independent check of that mirror.
 package conformance
 
 import (
 	"fmt"
-	"os"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 
 	"github.com/sheringfords/seigo/internal/sim"
 )
-
-// KernelSpec is what kernel trace validation reads from SeigoKernel.tla.
-type KernelSpec struct {
-	Initial  string
-	Legal    map[[2]string]bool
-	Terminal map[string]bool
-}
-
-var (
-	pairRE    = regexp.MustCompile(`<<"([A-Z_]+)",\s*"([A-Z_]+)">>`)
-	initRE    = regexp.MustCompile(`state\s*=\s*\[r \\in Runs \|->\s*"([A-Z_]+)"\]`)
-	terminalR = regexp.MustCompile(`(?s)TerminalStates\s*==\s*\{([^}]*)\}`)
-	quotedRE  = regexp.MustCompile(`"([A-Z_]+)"`)
-)
-
-// ParseKernelSpec reads Init's run state, LegalTransitions and
-// TerminalStates from the TLA+ source.
-func ParseKernelSpec(path string) (KernelSpec, error) {
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return KernelSpec{}, err
-	}
-	src := string(raw)
-	begin := strings.Index(src, `\* BEGIN-LEGAL-TRANSITIONS`)
-	end := strings.Index(src, `\* END-LEGAL-TRANSITIONS`)
-	if begin < 0 || end < begin {
-		return KernelSpec{}, fmt.Errorf("conformance: LegalTransitions markers not found in %s", path)
-	}
-	ks := KernelSpec{Legal: map[[2]string]bool{}, Terminal: map[string]bool{}}
-	for _, m := range pairRE.FindAllStringSubmatch(src[begin:end], -1) {
-		ks.Legal[[2]string{m[1], m[2]}] = true
-	}
-	if m := initRE.FindStringSubmatch(src); m != nil {
-		ks.Initial = m[1]
-	}
-	if m := terminalR.FindStringSubmatch(src); m != nil {
-		for _, q := range quotedRE.FindAllStringSubmatch(m[1], -1) {
-			ks.Terminal[q[1]] = true
-		}
-	}
-	if len(ks.Legal) == 0 || ks.Initial == "" || len(ks.Terminal) == 0 {
-		return KernelSpec{}, fmt.Errorf("conformance: incomplete kernel spec parse (legal=%d initial=%q terminal=%d)", len(ks.Legal), ks.Initial, len(ks.Terminal))
-	}
-	return ks, nil
-}
-
-// ValidateKernelTrace returns one message per violation (empty = valid).
-func ValidateKernelTrace(ks KernelSpec, tr sim.KernelTrace) []string {
-	var bad []string
-	cur := map[string]string{}
-	for i, t := range tr.Transitions {
-		prev, seen := cur[t.Run]
-		switch {
-		case t.From != prev || (!seen && t.From != ""):
-			bad = append(bad, fmt.Sprintf("step %d %s: recorded from %q but run is in %q", i, t.Run, t.From, prev))
-		case !seen && t.To != ks.Initial:
-			bad = append(bad, fmt.Sprintf("step %d %s: created in %s, Init requires %s", i, t.Run, t.To, ks.Initial))
-		case seen && ks.Terminal[prev]:
-			bad = append(bad, fmt.Sprintf("step %d %s: left terminal state %s for %s (TerminalStutters)", i, t.Run, prev, t.To))
-		case seen && !ks.Legal[[2]string{prev, t.To}]:
-			bad = append(bad, fmt.Sprintf("step %d %s: %s -> %s is not in LegalTransitions (via %s)", i, t.Run, prev, t.To, t.Op))
-		}
-		cur[t.Run] = t.To
-	}
-	return bad
-}
 
 // maSpecState is the state of SeigoMultiAgent.tla for one resource.
 type maSpecState struct {
@@ -290,55 +215,6 @@ func ValidateMultiAgentTrace(tr sim.MultiAgentTrace) []string {
 
 // tlaString quotes s as a TLA+ string.
 func tlaString(s string) string { return strconv.Quote(s) }
-
-// KernelTraceModule renders tr as a TLA+ module that extends SeigoKernel and
-// asserts (ASSUME) that every step is a creation in the Init state or a
-// LegalTransitions pair out of a non-terminal state. TLC evaluates it with
-// cfg INIT Init NEXT Frozen.
-func KernelTraceModule(name string, tr sim.KernelTrace) (tla, cfg string) {
-	var b strings.Builder
-	fmt.Fprintf(&b, "---- MODULE %s ----\n", name)
-	fmt.Fprintf(&b, "\\* Generated by internal/conformance from a real-kernel DST trace (%s, seed %d). Do not edit.\n", tr.Source, tr.Seed)
-	b.WriteString("EXTENDS SeigoKernel, Sequences\n\n")
-	b.WriteString("Trace == <<\n")
-	for i, t := range tr.Transitions {
-		sep := ","
-		if i == len(tr.Transitions)-1 {
-			sep = ""
-		}
-		fmt.Fprintf(&b, "    <<%s, %s, %s>>%s\n", tlaString(t.Run), tlaString(t.From), tlaString(t.To), sep)
-	}
-	b.WriteString(">>\n\n")
-	b.WriteString(`\* Init assigns "PENDING" to every run (SeigoKernel Init).
-StepOK(t) ==
-    IF t[2] = "" THEN t[3] = "PENDING"
-    ELSE /\ t[2] \notin TerminalStates
-         /\ <<t[2], t[3]>> \in LegalTransitions
-
-Prev(i) == LET earlier == {j \in 1..(i-1) : Trace[j][1] = Trace[i][1]}
-           IN IF earlier = {} THEN "" ELSE Trace[CHOOSE j \in earlier : \A k \in earlier : k <= j][3]
-
-ASSUME \A i \in 1..Len(Trace) : Trace[i][2] = Prev(i) /\ StepOK(Trace[i])
-
-Frozen == UNCHANGED vars
-====
-`)
-	cfg = `\* Generated. Constants as in spec/SeigoKernel.cfg; TLC only evaluates the ASSUME.
-INIT Init
-NEXT Frozen
-CHECK_DEADLOCK FALSE
-CONSTANTS
-    Runs = {r1, r2}
-    Workers = {w1, w2}
-    Steps = {s1, s2}
-    MaxRetries = 1
-    RateLimit = 2
-    MaxGen = 3
-    DedupeRuns = {r2}
-    None = None
-`
-	return b.String(), cfg
-}
 
 // MultiAgentTraceModule renders one resource projection as a TLA+ trace
 // specification over SeigoMultiAgent: step i must be the named spec action

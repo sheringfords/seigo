@@ -552,61 +552,6 @@ func (s *Store) ListLeases(ctx context.Context) ([]LeaseRow, error) {
 	return out, err
 }
 
-func (s *Store) ConsumeLeaseCall(ctx context.Context, leaseID string, ancestorIDs []string, nowUTC string) error {
-	nowTime, err := time.Parse(time.RFC3339Nano, nowUTC)
-	if err != nil {
-		return err
-	}
-	ids := make([]string, 0, len(ancestorIDs)+1)
-	seen := map[string]bool{}
-	for _, id := range append(append([]string(nil), ancestorIDs...), leaseID) {
-		if id != "" && !seen[id] {
-			seen[id] = true
-			ids = append(ids, id)
-		}
-	}
-	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
-		for _, id := range ids {
-			var used, maxCalls, rev int
-			var expStr string
-			err := conn.QueryRowContext(ctx, `SELECT used_calls, max_calls, revoked, expires_at FROM capability_leases WHERE lease_id = ?`, id).Scan(&used, &maxCalls, &rev, &expStr)
-			if errors.Is(err, sql.ErrNoRows) {
-				return ErrLeaseNotFound
-			}
-			if err != nil {
-				return err
-			}
-			if rev != 0 {
-				return ErrLeaseRevoked
-			}
-			exp, parseErr := time.Parse(time.RFC3339Nano, expStr)
-			if parseErr != nil || nowTime.After(exp) {
-				return ErrLeaseExpired
-			}
-			if used >= maxCalls {
-				return ErrLeaseExhausted
-			}
-		}
-		for _, id := range ids {
-			if _, err := conn.ExecContext(ctx, `UPDATE capability_leases SET used_calls = used_calls + 1, updated_at = ? WHERE lease_id = ?`, nowUTC, id); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
-}
-
-func (s *Store) RefundLeaseCall(ctx context.Context, leaseIDs []string, nowUTC string) error {
-	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
-		for _, id := range leaseIDs {
-			if _, err := conn.ExecContext(ctx, `UPDATE capability_leases SET used_calls = used_calls - 1, updated_at = ? WHERE lease_id = ? AND used_calls > 0`, nowUTC, id); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
-}
-
 func (s *Store) RevokeLease(ctx context.Context, leaseID string, nowUTC string) (uint64, error) {
 	var seq uint64
 	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
@@ -637,22 +582,6 @@ func (s *Store) GetRevocationSeq(ctx context.Context) (uint64, error) {
 		return err
 	})
 	return seq, err
-}
-
-func (s *Store) PruneExpiredLeases(ctx context.Context, nowUTC string) (int64, error) {
-	if err := fixedTimes(&nowUTC); err != nil {
-		return 0, err
-	}
-	var deleted int64
-	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
-		res, err := conn.ExecContext(ctx, `DELETE FROM capability_leases WHERE expires_at <= ? AND revoked = 0`, nowUTC)
-		if err != nil {
-			return err
-		}
-		deleted, err = res.RowsAffected()
-		return err
-	})
-	return deleted, err
 }
 
 func (s *Store) ClaimDPoPJTI(ctx context.Context, jtiHash, expiresAtUTC, nowUTC string) (bool, error) {

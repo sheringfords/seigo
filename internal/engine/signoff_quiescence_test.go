@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/sheringfords/seigo/internal/config"
+	"github.com/sheringfords/seigo/internal/effectkernel"
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/reconcile"
 	"github.com/sheringfords/seigo/internal/store"
@@ -203,8 +204,9 @@ func TestQuiescenceUsesTheTimeoutOfTheDispatch(t *testing.T) {
 	if err := st.CreateRun(ctx, run); err != nil {
 		t.Fatal(err)
 	}
+	k := &effectkernel.Kernel{Store: st, Now: func() time.Time { return now }}
 	quiet := func() bool {
-		ok, _ := QuietBeforeProbe(ctx, st, run, config.EffectUnspecified, time.Second, 0, func() time.Time { return now })()
+		ok, _ := k.QuietBeforeProbe(ctx, run, config.EffectUnspecified, time.Second, 0)()
 		return ok
 	}
 	if !quiet() {

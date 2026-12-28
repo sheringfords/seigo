@@ -38,24 +38,32 @@ func TestApprovalDoesNotOverrideALaterRefusal(t *testing.T) {
 	log := filepath.Join(t.TempDir(), "ran")
 	act := config.Action{Command: "echo x >> " + log, Timeout: "5s", RequireApproval: true}
 	eng, _ := newTestEngine(t, map[string]config.Action{"pay": act})
-	req := engine.RunRequest{ActionName: "pay", IdempotencyKey: "p1", Inputs: map[string]string{"amount": "50"}}
-	if res, err := eng.Run(t.Context(), req); err != nil || !res.AwaitingApproval {
-		t.Fatalf("%+v %v", res, err)
+	ask := func(key string) engine.RunRequest {
+		req := engine.RunRequest{ActionName: "pay", IdempotencyKey: key, Inputs: map[string]string{"amount": "50"}}
+		if res, err := eng.Run(t.Context(), req); err != nil || !res.AwaitingApproval {
+			t.Fatalf("%+v %v", res, err)
+		}
+		req.Approve, req.Actor = true, "operator"
+		return req
 	}
-	req.Approve, req.Actor = true, "operator"
 	for name, pol := range map[string]*config.PolicyConfig{
 		"deny_if": {DenyIf: config.StringList{"amount > 10"}},
 		"default": {Default: config.DefaultDeny},
 	} {
+		req := ask(name)
 		refusing := act
 		refusing.Policy = pol
 		eng.Config.Actions["pay"] = refusing
 		if _, err := eng.Run(t.Context(), req); !errors.Is(err, policy.ErrPolicyDenied) || countLines(t, log) != 0 {
 			t.Errorf("%s: %v, %d commands ran", name, err, countLines(t, log))
 		}
+		// The refusal ends the run, as it does on every surface.
+		eng.Config.Actions["pay"] = act
+		if res, err := eng.Run(t.Context(), req); err != nil || res.Run.State != engine.StateFailed || countLines(t, log) != 0 {
+			t.Errorf("%s, once more: %+v %v, %d commands ran", name, res, err, countLines(t, log))
+		}
 	}
-	eng.Config.Actions["pay"] = act
-	if _, err := eng.Run(t.Context(), req); err != nil || countLines(t, log) != 1 {
+	if _, err := eng.Run(t.Context(), ask("control")); err != nil || countLines(t, log) != 1 {
 		t.Errorf("control: %v, %d commands ran", err, countLines(t, log))
 	}
 }

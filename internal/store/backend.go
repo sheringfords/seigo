@@ -37,11 +37,16 @@ type Backend interface {
 	// ErrCircuitFull instead when the runs that are UNCERTAIN or DISPATCHED
 	// already fill one; the count and the claim are one atomic step.
 	ClaimDispatchLease(ctx context.Context, runID, fromState, ownerID, leaseExpiresAt, updatedAt string, limits ...CircuitLimit) (int64, bool, error)
-	// UseDispatch uses up a dispatch claim, right before the call is sent. It
-	// succeeds once for each generation of a run, and only while the claim holds
-	// and everything that it is bound to is unchanged. Otherwise it returns
-	// ErrClaimSpent, ErrClaimMismatch or ErrLeaseLost and changes nothing.
-	UseDispatch(ctx context.Context, u DispatchUse) error
+	// ClaimWithEvents is ClaimDispatchLease that appends the signed evidence for
+	// the claim in the same transaction. Every claim, this one included, fails
+	// with ErrKeyClosed when the saga of the call is being undone.
+	ClaimWithEvents(ctx context.Context, id *proof.Identity, c ClaimRequest) (int64, bool, error)
+	// UseDispatch uses up a dispatch claim, right before the call is sent, and
+	// appends evs, which say so, in the same transaction. It succeeds once for
+	// each generation of a run, and only while the claim holds and everything that
+	// it is bound to is unchanged. Otherwise it returns ErrClaimSpent,
+	// ErrClaimMismatch or ErrLeaseLost and changes nothing.
+	UseDispatch(ctx context.Context, id *proof.Identity, u DispatchUse, evs ...proof.Event) error
 	// Incarnation returns the authority incarnation in force, 0 before the first.
 	Incarnation(ctx context.Context) (uint64, error)
 	RenewDispatchLease(ctx context.Context, runID, ownerID string, generation int64, leaseExpiresAt, updatedAt string) (bool, error)
@@ -76,6 +81,9 @@ type Backend interface {
 	GetKV(ctx context.Context, namespace, key string) ([]byte, bool, error)
 	ListKV(ctx context.Context, namespace string) (map[string][]byte, error)
 	UpdateKV(ctx context.Context, namespace, key string, fn func(current []byte, exists bool) ([]byte, error)) error
+	// UpdateKVWithRuns is UpdateKV whose decision depends on runs: fn reads them
+	// in the same transaction, and no claim can come in between.
+	UpdateKVWithRuns(ctx context.Context, namespace, key string, fn func(runs RunView, current []byte, exists bool) ([]byte, error)) error
 }
 
 var _ Backend = (*Store)(nil)

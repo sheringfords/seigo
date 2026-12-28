@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 
 	"github.com/sheringfords/seigo/internal/engine"
@@ -14,8 +16,11 @@ import (
 // says PENDING, also when the run is on its way, has no known outcome, or
 // succeeded. So whoever undoes a saga asks the runs, not only the steps.
 //
-// The runs are read before the saga changes, not in the same transaction. A run
-// that starts under a step's key after that is not seen.
+// The runs are read in the transaction that changes the saga (mutateSagaByRuns).
+// It also closes the operation keys of the steps that it gives up: a run that
+// starts under such a key later, or that waited for its turn, is never sent. So
+// one of the two is always seen by the other: the run by whoever undoes the saga,
+// or the closed key by whoever claims the run.
 
 var (
 	// ErrStepInFlight: the run of a step that never committed may still act.
@@ -47,29 +52,30 @@ func (st *Step) link() string {
 
 func (st *Step) open() bool { return st.State == StepPending || st.State == StepFailed }
 
-func (c *Coordinator) runFacts(ctx context.Context, txID string) (RunFacts, error) {
-	s, err := c.Get(txID)
-	if err != nil {
-		return nil, err
-	}
-	return c.factsOf(ctx, s)
-}
-
-// factsOf is nil without a store: then there are no runs to ask.
-func (c *Coordinator) factsOf(ctx context.Context, s *Saga) (RunFacts, error) {
+// runFacts reads the runs of s outside a transaction, for a plan that somebody
+// looks at. It is nil without a store: then there are no runs to ask.
+func (c *Coordinator) runFacts(ctx context.Context, s *Saga) (RunFacts, error) {
 	if c.be == nil {
 		return nil, nil
 	}
+	return factsOf(ctx, s, c.be.GetRunByID, c.be.GetRunByIdempotencyKey)
+}
+
+type readRun func(ctx context.Context, idOrKey string) (*store.RunRecord, error)
+
+func factsOf(ctx context.Context, s *Saga, byID, byKey readRun) (RunFacts, error) {
 	facts := RunFacts{}
-	for id, st := range s.Steps {
+	// In one order, because each read can take a lock.
+	for _, id := range slices.Sorted(maps.Keys(s.Steps)) {
+		st := s.Steps[id]
 		if !st.open() || st.link() == "" {
 			continue
 		}
 		var run *store.RunRecord
 		var err error
 		if st.RunID != "" {
-			run, err = c.be.GetRunByID(ctx, st.RunID)
-		} else if run, err = c.be.GetRunByIdempotencyKey(ctx, st.OperationKey); errors.Is(err, store.ErrNotFound) {
+			run, err = byID(ctx, st.RunID)
+		} else if run, err = byKey(ctx, st.OperationKey); errors.Is(err, store.ErrNotFound) {
 			run, err = nil, nil // never admitted
 		}
 		if err != nil {
@@ -78,6 +84,29 @@ func (c *Coordinator) factsOf(ctx context.Context, s *Saga) (RunFacts, error) {
 		facts[id] = runFact{st.link(), run}
 	}
 	return facts, nil
+}
+
+// closeKeys ends the dispatch under the keys of the steps that s gives up: all
+// that did not commit when the whole saga is undone, and those that a repair
+// closes.
+func (f RunFacts) closeKeys(ctx context.Context, s *Saga, runs store.RunView) error {
+	for _, id := range slices.Sorted(maps.Keys(s.Steps)) {
+		st := s.Steps[id]
+		if !st.open() || st.Effect == effectReadOnly || s.State == StateOpen && (s.Repair == nil || !slices.Contains(s.Repair.Close, id)) {
+			continue
+		}
+		key := st.OperationKey
+		if run := f[id].run; run != nil {
+			key = run.IdempotencyKey
+		}
+		if key == "" {
+			continue
+		}
+		if err := runs.CloseKey(ctx, key, "saga "+s.TxID+", step "+id); err != nil {
+			return fmt.Errorf("close the operation key of step %q: %w", id, err)
+		}
+	}
+	return nil
 }
 
 // mayHaveActed reports whether the run of a step that did not commit has, or
@@ -191,11 +220,7 @@ func (c *Coordinator) AttachRun(ctx context.Context, txID, stepID, runID string)
 	if err != nil {
 		return fmt.Errorf("validate run_id %q: %w", runID, err)
 	}
-	facts, err := c.runFacts(ctx, txID)
-	if err != nil {
-		return err
-	}
-	check := func(s *Saga) (*Step, error) {
+	check := func(s *Saga, facts RunFacts) (*Step, error) {
 		st, ok := s.Steps[stepID]
 		switch {
 		case !ok:
@@ -220,14 +245,18 @@ func (c *Coordinator) AttachRun(ctx context.Context, txID, stepID, runID string)
 	if err != nil {
 		return err
 	}
-	if _, err := check(s); err != nil {
+	facts, err := c.runFacts(ctx, s)
+	if err != nil {
+		return err
+	}
+	if _, err := check(s, facts); err != nil {
 		return err
 	}
 	if err := c.bindRun(runID, txID, stepID); err != nil {
 		return err
 	}
-	_, err = c.mutateSaga(txID, false, func(s *Saga) error {
-		st, err := check(s)
+	_, err = c.mutateSagaByRuns(ctx, txID, func(s *Saga, facts RunFacts) error {
+		st, err := check(s, facts)
 		if err != nil || st.RunID == runID {
 			return err
 		}
