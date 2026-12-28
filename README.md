@@ -101,7 +101,17 @@ seigo init --state .seigo --harness claude --write
 export SEIGO_TOKEN=$SEIGO_AGENT_TOKEN
 ```
 
-There are [recipes](docs/adapters/harness-recipes.md) for Claude Code, Codex, Cursor, OpenClaw, T3 Code, Rex and Executor. Config files hold no raw token.
+<p align="left">
+  <a href="docs/adapters/harness-recipes.md#claude-code"><img alt="Claude Code" src="https://img.shields.io/badge/Claude%20Code-18181b?style=for-the-badge&logo=claude&logoColor=D97757"></a>
+  <a href="docs/adapters/harness-recipes.md#codex"><img alt="OpenAI Codex" src="https://img.shields.io/badge/Codex-18181b?style=for-the-badge&logo=openai&logoColor=ffffff"></a>
+  <a href="docs/adapters/harness-recipes.md#cursor"><img alt="Cursor" src="https://img.shields.io/badge/Cursor-18181b?style=for-the-badge&logo=cursor&logoColor=ffffff"></a>
+  <a href="docs/adapters/harness-recipes.md#openclaw"><img alt="OpenClaw" src="https://img.shields.io/badge/OpenClaw-18181b?style=for-the-badge&logo=terminal&logoColor=6ea8fe"></a>
+  <a href="docs/adapters/harness-recipes.md#t3-code"><img alt="T3 Code" src="https://img.shields.io/badge/T3%20Code-18181b?style=for-the-badge&logo=gnometerminal&logoColor=6ea8fe"></a>
+  <a href="docs/adapters/harness-recipes.md#rex"><img alt="Rex" src="https://img.shields.io/badge/Rex-18181b?style=for-the-badge&logo=iterm2&logoColor=6ea8fe"></a>
+  <a href="docs/adapters/harness-recipes.md#executor"><img alt="Executor" src="https://img.shields.io/badge/Executor-18181b?style=for-the-badge&logo=windowsterminal&logoColor=6ea8fe"></a>
+</p>
+
+See the [harness recipes](docs/adapters/harness-recipes.md) for setup details. Config files hold no raw token.
 
 For a local stdio MCP server without `seigo serve`. A tool that may write is refused unless `seigo.yaml` or `--policy-default` says otherwise:
 
