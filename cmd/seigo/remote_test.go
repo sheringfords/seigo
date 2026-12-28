@@ -305,6 +305,8 @@ func TestVerifierCommands(t *testing.T) {
 	run(2, append(serve, "--sandbox-profile", "chroot")...)
 	run(2, append(serve, "--sandbox", "nice", "--allow-files-exposed")...)
 	run(2, append(serve, "--sandbox", "nice", "--allow-sockets-exposed")...)
+	run(2, append(serve, "--sandbox", "nice", "--allow-no-limits")...)
+	run(2, append(serve, "--sandbox-profile", "docker", "--sandbox-image", "i", "--allow-files-exposed")...)
 	run(2, append(serve, "--sandbox", "nice", "--sandbox-read", "/usr")...)
 	run(2, append(serve, "--sandbox-profile", "docker", "--sandbox-image", "i", "--sandbox-read", "/usr")...)
 	run(2, append(serve, "--sandbox", "nice", "--sandbox-image", "i")...)

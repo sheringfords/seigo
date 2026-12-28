@@ -1,6 +1,7 @@
 package shadow
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"runtime"
@@ -12,6 +13,10 @@ const (
 	prSetNoNewPrivs = 38
 	prCapAmbient    = 47
 	ambientClearAll = 4
+
+	prSetSeccomp      = 22
+	seccompModeFilter = 2
+	capVersion3       = 0x20080522
 )
 
 // loopbackUp is "ip link set lo up". The kernel then gives it its addresses.
@@ -36,25 +41,42 @@ func loopbackUp() error {
 	return nil
 }
 
-// becomeUnprivileged replaces this process by command. Ambient capabilities
-// are all that a user other than root would keep over execve. files, unless
-// nil, are all that command can open.
-func becomeUnprivileged(command []string, files *sandboxFiles) error {
-	path, err := exec.LookPath(command[0])
+// becomeUnprivileged replaces this process by the command, which can never get a
+// privilege again. The root directory hides this machine's files already; Landlock,
+// if the kernel has it, says once more what the command can open.
+func becomeUnprivileged(a sandboxArgs) error {
+	path, err := exec.LookPath(a.command[0])
+	if err != nil {
+		return err
+	}
+	filter, err := seccompFilter(runtime.GOARCH)
 	if err != nil {
 		return err
 	}
 	runtime.LockOSThread() // these settings belong to the thread that calls Exec
+	// Ambient capabilities are all that a user other than root would keep over
+	// execve. The empty sets take the rest away now.
 	if _, _, e := syscall.RawSyscall6(syscall.SYS_PRCTL, prCapAmbient, ambientClearAll, 0, 0, 0, 0); e != 0 {
-		return e
+		return fmt.Errorf("the capabilities cannot be given up: %w", e)
+	}
+	header, none := struct{ version, pid uint32 }{version: capVersion3}, [6]uint32{}
+	if _, _, e := syscall.RawSyscall(syscall.SYS_CAPSET, uintptr(unsafe.Pointer(&header)), uintptr(unsafe.Pointer(&none)), 0); e != 0 {
+		return fmt.Errorf("the capabilities cannot be given up: %w", e)
 	}
 	if _, _, e := syscall.RawSyscall6(syscall.SYS_PRCTL, prSetNoNewPrivs, 1, 0, 0, 0, 0); e != 0 {
-		return e
+		return fmt.Errorf("new privileges cannot be forbidden: %w", e)
 	}
-	if files != nil {
-		if err := confineFiles(files.write, append(files.read, systemFiles...), systemDevices); err != nil {
+	if landlockABI() > 0 {
+		if err := confineFiles(a.write, append(a.read, systemFiles...), systemDevices); err != nil {
 			return err
 		}
 	}
-	return syscall.Exec(path, command, os.Environ())
+	prog := struct { // struct sock_fprog
+		n      uint16
+		filter *bpfInsn
+	}{uint16(len(filter)), &filter[0]}
+	if _, _, e := syscall.RawSyscall(syscall.SYS_PRCTL, prSetSeccomp, seccompModeFilter, uintptr(unsafe.Pointer(&prog))); e != 0 {
+		return fmt.Errorf("the system call filter cannot be set: %w", e)
+	}
+	return syscall.Exec(path, a.command, os.Environ())
 }

@@ -27,6 +27,9 @@ import (
 
 func buildSeigo(t *testing.T) string {
 	t.Helper()
+	if built := os.Getenv("SEIGO_TEST_PROGRAM"); built != "" { // where a test must start no compiler
+		return built
+	}
 	seigo := filepath.Join(t.TempDir(), "seigo")
 	cmd := exec.Command("go", "build", "-o", seigo, "../../cmd/seigo")
 	cmd.Env = append(os.Environ(), "CGO_ENABLED=0") // a container has no libraries for it
@@ -191,9 +194,9 @@ func TestLinkedArgv(t *testing.T) {
 		!strings.HasSuffix(got, "--entrypoint=/seigo-link tests:1 verifier sandbox-link db=/j/l/db -- sh x") {
 		t.Error(got)
 	}
-	unshare := &SandboxProfile{runtime: SandboxUnshare, linker: "/opt/seigo", helper: []string{"h"}, confined: true}
+	unshare := &SandboxProfile{runtime: SandboxUnshare, linker: "/opt/seigo", helper: []string{"h"}}
 	got = strings.Join(unshare.argv("n", "/j/w", []string{"/j/l"}, nil, links, []string{"sh", "x"}), " ")
-	if !strings.HasSuffix(got, "--net --ipc --keep-caps -- h loopback confined rw=/j/w rw=/j/l ro=/opt/seigo -- /opt/seigo verifier sandbox-link db=/j/l/db -- sh x") {
+	if !strings.HasSuffix(got, "h loopback unlimited rw=/j/w rw=/j/l ro=/opt/seigo -- /opt/seigo verifier sandbox-link db=/j/l/db -- sh x") {
 		t.Error(got)
 	}
 }
