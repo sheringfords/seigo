@@ -1389,7 +1389,7 @@ func runLockQueueSchedule(ctx context.Context, st *store.Store, opID string, rng
 			time.Sleep(50 * time.Microsecond)
 		}
 	}
-	for len(turns) == 0 {
+	for len(turns) == 0 && clock.Now().Before(ends) {
 		// Each writer has a timer for its patience, and the first in line one for its
 		// next look at the lock.
 		clock.BlockUntil(queuedWriters + 1)
