@@ -81,6 +81,12 @@ const (
 	CodeClaimRefused = "dispatch_claim_refused"
 	// CodeSagaUndone is for a call that is a step of a saga that is being undone.
 	CodeSagaUndone = "saga_undone"
+	// CodeDeadlinePassed is for a call that was not sent before its total deadline.
+	CodeDeadlinePassed = "total_deadline_passed"
+	// CodeTooEarly is for a write in TLS early data, which can be replayed.
+	CodeTooEarly = "too_early"
+	// CodeLeaseLost is for a heartbeat of a worker whose claim ended.
+	CodeLeaseLost = "lease_lost"
 )
 
 type entry struct {
@@ -133,6 +139,9 @@ var codes = map[string]entry{
 	CodeRulesUnavailable:   {RetrySame, "Seigo could not read its rules. Nothing was sent. " + sayAgain},
 	CodeRulesLost:          {ChooseOtherApproach, "Seigo could not read its rules and ended this call. Nothing was sent. Tell the user."},
 	CodeSagaUndone:         {ChooseOtherApproach, "This call belongs to a transaction that is being undone. Nothing was sent. Do not repeat it. Tell the user."},
+	CodeDeadlinePassed:     {ChooseOtherApproach, "The time for this call is over and it was ended. Nothing was sent. Do not repeat it. Tell the user."},
+	CodeTooEarly:           {RetrySame, "The call came in TLS early data and was not taken. Nothing was sent. " + sayAgain},
+	CodeLeaseLost:          {OutcomeUnknown, "This worker has lost its claim on the run. Stop the work. What it did so far may have taken effect. Do not repeat it in any form. Tell the user."},
 	CodeClaimRefused:       {ChooseOtherApproach, "Seigo lost the right to send this call and ended it. Nothing was sent. Tell the user."},
 	"shadow_only":          {ChooseOtherApproach, "This target accepts writes only through a reviewed shadow session. " + sayOther},
 	"ifc_exfiltration_blocked": {ChooseOtherApproach, "This session has read data that this target must not receive. Nothing was sent. " +

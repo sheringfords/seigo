@@ -149,12 +149,17 @@ func (e *Engine) GetRunReadOnly(ctx context.Context, runID string) (*store.RunRe
 
 // GetRun returns a Run by ID, automatically recovering any crashed DISPATCHED
 // run (whose dispatch lease has expired or whose legacy PID is dead) into UNCERTAIN.
+// A run whose total deadline passed while it waited for an approval becomes FAILED.
 func (e *Engine) GetRun(ctx context.Context, runID string) (*store.RunRecord, error) {
 	run, err := e.Store.GetRunByID(ctx, strings.TrimSpace(runID))
 	if err != nil {
 		return nil, err
 	}
-	if err := e.kernel().Recover(ctx, run); err != nil {
+	k := e.kernel()
+	if err := k.Recover(ctx, run); err != nil {
+		return nil, err
+	}
+	if err := k.Expire(ctx, run); err != nil {
 		return nil, err
 	}
 	return run, nil

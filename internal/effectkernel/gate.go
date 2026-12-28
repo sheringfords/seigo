@@ -102,7 +102,7 @@ func (k *Kernel) evaluate(ctx context.Context, run store.RunRecord, t Terms) (po
 func (k *Kernel) hold(ctx context.Context, run store.RunRecord, t Terms, res policy.Result, why []proof.Event) Outcome {
 	evs := append(why, k.event(run, proof.EventApprovalRequested, t.Actor, Note{Summary: fmt.Sprintf("Approval required (%s)", res.Reason)}))
 	now := k.stamp()
-	ok, err := k.Store.TransitionWithEvent(ctx, k.Identity, run.ID, run.State, store.StateAwaitingApproval, "", now, evs...)
+	ok, err := k.Store.TransitionWithEvent(context.WithoutCancel(ctx), k.Identity, run.ID, run.State, store.StateAwaitingApproval, "", now, evs...)
 	if err != nil {
 		return fault(run, "hold the run for approval", err)
 	}
@@ -115,6 +115,9 @@ func (k *Kernel) hold(ctx context.Context, run store.RunRecord, t Terms, res pol
 
 // denied answers a call that the policy refuses.
 func (k *Kernel) denied(ctx context.Context, run store.RunRecord, t Terms, why error) Outcome {
+	if ctx.Err() != nil { // it is not the policy that refused
+		return k.callerLeft(ctx, run, t)
+	}
 	out := Outcome{Kind: PolicyRefused, Run: run, Terms: t, Err: why}
 	if run.State == store.StatePending {
 		return k.end(ctx, out, t.Actor, why.Error())

@@ -102,7 +102,7 @@ func TestGuardKernel_WildcardTxQuarantine_DottedShadow_FenceBeforeLease_Renewer(
 		t.Fatalf("expected wildcard * quarantine to block all agents, got %v", err)
 	}
 
-	// 4. M-g: StartLeaseRenewerWithFence calls onLeaseLost when RenewDispatchLease reports lost lease.
+	// 4. M-g: StartLeaseRenewer calls Lost when RenewDispatchLease reports lost lease.
 	now := time.Now().UTC().Format("2006-01-02T15:04:05.000000Z")
 	_ = st.CreateRun(context.Background(), store.RunRecord{
 		ID: "run_renew_lost", ActionName: "a", IdempotencyKey: "k_rl", State: "PENDING", CreatedAt: now, UpdatedAt: now,
@@ -113,15 +113,15 @@ func TestGuardKernel_WildcardTxQuarantine_DottedShadow_FenceBeforeLease_Renewer(
 
 	var lostCalled atomic.Bool
 	done := make(chan struct{})
-	stop := guard.StartLeaseRenewerWithFence(context.Background(), st, "run_renew_lost", "owner-A", gen, 150*time.Millisecond, nil, nil, func() {
+	stop := guard.StartLeaseRenewer(context.Background(), guard.Renewal{Store: st, RunID: "run_renew_lost", Owner: "owner-A", Generation: gen, TTL: 150 * time.Millisecond, Lost: func() {
 		if lostCalled.CompareAndSwap(false, true) {
 			close(done)
 		}
-	})
+	}})
 	select {
 	case <-done:
 	case <-time.After(2 * time.Second):
-		t.Fatalf("expected onLeaseLost callback to fire when dispatch lease was lost")
+		t.Fatalf("expected Lost callback to fire when dispatch lease was lost")
 	}
 	stop()
 }

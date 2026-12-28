@@ -130,7 +130,7 @@ func runBackendContractSuite(t *testing.T, be store.Backend, id *proof.Identity)
 	gen2, retryClaimed, err := be.ClaimAbsentRetryLease(ctx, id, leaseRunID, "owner-2", time.Now().UTC().Add(time.Minute).Format(time.RFC3339Nano), now, 1, proof.Event{
 		RunID: leaseRunID, ActionName: "contract.lease", IdempotencyKey: "k_" + leaseRunID,
 		EventType: proof.EventProbeConfirmedAbsent, TimestampUTC: now, Actor: "seigo-auto:test", Summary: "absent",
-	})
+	}, store.Attempt{})
 	if err != nil || !retryClaimed || gen2 != 2 {
 		t.Fatalf("ClaimAbsentRetryLease: gen=%d claimed=%v err=%v", gen2, retryClaimed, err)
 	}
@@ -165,7 +165,7 @@ func runBackendContractSuite(t *testing.T, be store.Backend, id *proof.Identity)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, ok, err := be.ClaimAbsentRetryLease(ctx, id, staleID, "o", leaseEnd, now, 1, event(proof.EventProbeConfirmedAbsent)); err != nil || !ok {
+	if _, ok, err := be.ClaimAbsentRetryLease(ctx, id, staleID, "o", leaseEnd, now, 1, event(proof.EventProbeConfirmedAbsent), store.Attempt{}); err != nil || !ok {
 		t.Fatalf("retry: %v %v", ok, err)
 	}
 	if err := be.CompleteDispatchedRun(ctx, "o", 2, uncertain); err != nil {

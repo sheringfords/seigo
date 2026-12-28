@@ -55,6 +55,11 @@ type Backend interface {
 	// Clock returns the time that all processes on this store agree on. own is the
 	// caller's time, and the answer if they share its clock.
 	Clock(ctx context.Context, own time.Time) (time.Time, error)
+	// RenewDispatchLease extends the lease of a dispatch for the process that made
+	// it. It reports false when the claim is no longer that of ownerID and
+	// generation, and when the time of the attempt is over. The lease never goes
+	// beyond the deadline of the attempt. While a run expects heartbeats, only
+	// those extend its lease, and this only looks whether it holds.
 	RenewDispatchLease(ctx context.Context, runID, ownerID string, generation int64, leaseExpiresAt, updatedAt string) (bool, error)
 	CompleteDispatchedRun(ctx context.Context, ownerID string, generation int64, r RunRecord) error
 	// CompleteWithEvents is CompleteDispatchedRun that appends the signed
@@ -78,7 +83,14 @@ type Backend interface {
 	Reconcile(ctx context.Context, id *proof.Identity, r RunRecord, ev proof.Event) error
 	AutoReconcile(ctx context.Context, id *proof.Identity, r RunRecord, probeEv, reconcileEv proof.Event) (bool, error)
 	ClaimAbsentRetry(ctx context.Context, id *proof.Identity, runID string, dispatchPID int, updatedAt string, maxRetries int, probeEv proof.Event) (bool, error)
-	ClaimAbsentRetryLease(ctx context.Context, id *proof.Identity, runID, ownerID, leaseExpiresAt, updatedAt string, maxRetries int, probeEv proof.Event) (int64, bool, error)
+	ClaimAbsentRetryLease(ctx context.Context, id *proof.Identity, runID, ownerID, leaseExpiresAt, updatedAt string, maxRetries int, probeEv proof.Event, at Attempt) (int64, bool, error)
+	// RecordHeartbeat extends the lease of a dispatch for the worker that runs it.
+	// It fails with ErrLeaseLost when the claim ended or belongs to another
+	// generation, and changes nothing then.
+	RecordHeartbeat(ctx context.Context, h Heartbeat) (Beat, error)
+	// ListOverdueApprovals returns the runs that wait for an approval and whose
+	// total deadline is not after now, by ID, beginning after afterID.
+	ListOverdueApprovals(ctx context.Context, now time.Time, afterID string, limit int) ([]RunRecord, error)
 	ListEvents(ctx context.Context, runID string) ([]proof.Event, error)
 	// LatestEvent and ListEventsSince read the events of all runs in one order,
 	// in which none is skipped, however late its transaction commits.
@@ -135,6 +147,14 @@ func AdmittedEvent(r RunRecord, actor string) proof.Event {
 	if tenant == "" {
 		tenant = "default"
 	}
+	details := map[string]any{
+		"input_hash": r.InputHash,
+		"tenant":     tenant,
+		"principal":  r.PrincipalID,
+	}
+	if r.TotalDeadlineAt != "" {
+		details["total_deadline_at"] = r.TotalDeadlineAt
+	}
 	return proof.Event{
 		RunID:          r.ID,
 		ActionName:     r.ActionName,
@@ -143,10 +163,6 @@ func AdmittedEvent(r RunRecord, actor string) proof.Event {
 		TimestampUTC:   r.CreatedAt,
 		Actor:          actor,
 		Summary:        "Admitted " + r.ActionName,
-		Details: map[string]any{
-			"input_hash": r.InputHash,
-			"tenant":     tenant,
-			"principal":  r.PrincipalID,
-		},
+		Details:        details,
 	}
 }

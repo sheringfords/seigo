@@ -22,7 +22,7 @@ import (
 
 func (e *Engine) kernel() *effectkernel.Kernel {
 	return &effectkernel.Kernel{Store: e.Store, Identity: e.Identity, Guards: e.guardKernel(), Config: e.Config, Notifier: e.Notifier,
-		Owner: e.ownerID, WorkDir: e.WorkDir, Active: e.active, Now: e.now, Simulated: e.Now != nil, PendingStaleAfter: e.PendingStaleAfter}
+		Owner: e.ownerID, WorkDir: e.WorkDir, Active: e.active, Now: e.now, Wall: e.now, Simulated: e.Now != nil, PendingStaleAfter: e.PendingStaleAfter}
 }
 
 // Run executes or deduplicates an Action Run according to the honest state machine.
@@ -215,7 +215,8 @@ func (c *actionCall) Terms(run store.RunRecord) effectkernel.Terms {
 		Actor: c.actor, Scope: run.ActionName, Policy: c.act.Policy, RequireApproval: c.act.RequireApproval, Params: policy.ParamsFromStrings(inputs),
 		Risk:   guard.RiskRequest{Transport: "cli", Target: run.ActionName, Operation: run.ActionName},
 		Effect: c.act.EffectClass(), Retention: c.act.DedupeRetentionDuration(), TimedAbsentRetry: c.act.AllowTimedAbsentRetry,
-		Guard: c.guardPolicy(), Resource: run.ActionName, Agent: c.actor, Timeout: c.timeout,
+		Guard: c.guardPolicy(), Resource: run.ActionName, Agent: c.actor, Timeout: c.timeout, Checks: c.verifyTimeout,
+		Heartbeat: c.act.Heartbeat(), TotalDeadline: c.act.Total(),
 		Authorized: effectkernel.Note{Summary: fmt.Sprintf("Authorized action %s (key=%s)", run.ActionName, run.IdempotencyKey),
 			Details: map[string]any{"input_hash": run.InputHash, "redacted_inputs": proof.RedactInputs(inputs), "key_source": c.keySource}},
 		Dispatched: effectkernel.Note{Summary: fmt.Sprintf("Dispatched command with timeout %s", c.timeout)},
@@ -236,6 +237,9 @@ func (c *actionCall) Send(ctx context.Context, run store.RunRecord, fence *concu
 	env := []string{"SEIGO_ACTION=" + run.ActionName, "SEIGO_RUN_ID=" + run.ID, "SEIGO_IDEMPOTENCY_KEY=" + run.IdempotencyKey}
 	if fence != nil {
 		env = append(env, fmt.Sprintf("SEIGO_FENCE_TOKEN=%s:%d:%d", fence.ResourceKey, fence.FenceEpoch, fence.Version))
+	}
+	if run.HeartbeatTimeoutMS > 0 {
+		env = append(env, "SEIGO_DISPATCH_OWNER="+run.DispatchOwner, fmt.Sprintf("SEIGO_DISPATCH_GENERATION=%d", run.DispatchGeneration))
 	}
 	ran := runShellCommand(ctx, c.e.WorkDir, c.command.Command, append(c.command.Env, env...), c.timeout)
 	said := fmt.Sprintf("Command exited with code %d in %dms", ran.ExitCode, ran.DurationMS)

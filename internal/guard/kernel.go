@@ -523,76 +523,73 @@ func ExtractAmountStrict(params map[string]any, amountField string) (*float64, e
 	return &f, nil
 }
 
-// StartLeaseRenewer starts a background goroutine that periodically calls
-// RenewDispatchLease (and optionally renews an active fence token) until stop() is called.
-func StartLeaseRenewer(ctx context.Context, be store.Backend, runID, ownerID string, generation int64, leaseTTL time.Duration) func() {
-	return StartLeaseRenewerWithFence(ctx, be, runID, ownerID, generation, leaseTTL, nil, nil, nil)
+// Renewal is what a LeaseRenewer keeps up while a call is on its way: the dispatch
+// lease of a run and, if there is one, the lock of its resource.
+type Renewal struct {
+	Store      store.Backend
+	RunID      string
+	Owner      string
+	Generation int64
+	// TTL is how long each renewal lasts, and Every how often the lease is looked at.
+	// Every is a third of TTL when it is not set.
+	TTL, Every time.Duration
+	Now        func() time.Time // nil is the clock of the machine
+	Kernel     *Kernel
+	Fence      *concurrency.FenceToken
+	// Lost is called when the claim or the lock is lost, so that the caller can stop
+	// the call.
+	Lost func()
 }
 
-// StartLeaseRenewerWithFence renews both the dispatch lease and an optional fencing token.
-// If RenewDispatchLease reports lease loss (!renewed), onLeaseLost (if non-nil) is called
-// so the caller can cancel the in-flight execution context.
-func StartLeaseRenewerWithFence(
-	ctx context.Context,
-	be store.Backend,
-	runID, ownerID string,
-	generation int64,
-	leaseTTL time.Duration,
-	kernel *Kernel,
-	fenceTok *concurrency.FenceToken,
-	onLeaseLost func(),
-) func() {
-	if (be == nil || ownerID == "" || generation <= 0) && (kernel == nil || fenceTok == nil) {
+// StartLeaseRenewer renews in the background until stop is called.
+func StartLeaseRenewer(ctx context.Context, r Renewal) (stop func()) {
+	leased := r.Store != nil && r.Owner != "" && r.Generation > 0
+	fenced := r.Kernel != nil && r.Fence != nil
+	if !leased && !fenced {
 		return func() {}
 	}
-	if leaseTTL <= 0 {
-		leaseTTL = 30 * time.Second
+	if r.TTL <= 0 {
+		r.TTL = 30 * time.Second
 	}
-	interval := leaseTTL / 3
-	if fenceTok != nil && fenceTok.TTL > 0 {
-		interval = min(interval, fenceTok.TTL/3)
+	if r.Every <= 0 {
+		r.Every = r.TTL / 3
 	}
-	if interval < 50*time.Millisecond {
-		interval = 50 * time.Millisecond
+	if fenced && r.Fence.TTL > 0 {
+		r.Every = min(r.Every, r.Fence.TTL/3)
 	}
-	if interval > 10*time.Second {
-		interval = 10 * time.Second
+	r.Every = min(max(r.Every, 50*time.Millisecond), 10*time.Second)
+	if r.Now == nil {
+		r.Now = time.Now
+	}
+	if r.Lost == nil {
+		r.Lost = func() {}
 	}
 	renewCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		ticker := time.NewTicker(interval)
+		ticker := time.NewTicker(r.Every)
 		defer ticker.Stop()
 		for {
 			select {
 			case <-renewCtx.Done():
 				return
 			case <-ticker.C:
-				if be != nil && ownerID != "" && generation > 0 {
-					rCtx, rCancel := context.WithTimeout(renewCtx, 2*time.Second)
-					now := time.Now().UTC()
-					renewed, err := be.RenewDispatchLease(
-						rCtx, runID, ownerID, generation,
-						now.Add(leaseTTL).Format(time.RFC3339Nano),
-						now.Format("2006-01-02T15:04:05.000000Z"),
-					)
-					rCancel()
-					if err == nil && !renewed {
-						if onLeaseLost != nil {
-							onLeaseLost()
-						}
-						return
-					}
+			}
+			if leased {
+				rCtx, rCancel := context.WithTimeout(renewCtx, 2*time.Second)
+				now := r.Now().UTC()
+				renewed, err := r.Store.RenewDispatchLease(rCtx, r.RunID, r.Owner, r.Generation,
+					now.Add(r.TTL).Format(time.RFC3339Nano), now.Format(store.DeadlineTime))
+				rCancel()
+				if err == nil && !renewed {
+					r.Lost()
+					return
 				}
-				if kernel != nil && fenceTok != nil {
-					if err := kernel.RenewFence(fenceTok, leaseTTL); err != nil {
-						if onLeaseLost != nil {
-							onLeaseLost()
-						}
-						return
-					}
-				}
+			}
+			if fenced && r.Kernel.RenewFence(r.Fence, r.TTL) != nil {
+				r.Lost()
+				return
 			}
 		}
 	}()

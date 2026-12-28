@@ -21,6 +21,9 @@ func (k *Kernel) resume(ctx context.Context, run store.RunRecord, p *Proposal) O
 	if err := k.Recover(ctx, &run); err != nil {
 		return fault(run, "recover the run", err)
 	}
+	if err := k.Expire(ctx, &run); err != nil {
+		return fault(run, "end the run at its deadline", err)
+	}
 	stale := k.PendingStaleAfter
 	if stale <= 0 {
 		stale = store.DefaultPendingStaleAfter
@@ -98,13 +101,17 @@ func decide(t Terms) error {
 // a target that knows the key, or ask the target, or leave it to a person.
 func (k *Kernel) uncertain(ctx context.Context, run store.RunRecord, call Call) Outcome {
 	t := call.Terms(run)
-	if repeatable(run, t, k.now()) {
+	late := ""
+	if run.PastTotalDeadline(k.now()) {
+		late = tooLate(run).Detail
+	}
+	if late == "" && repeatable(run, t, k.now()) {
 		return k.retry(ctx, run, call, t, nil, k.event(run, proof.EventEffectRetryAuthorized, "seigo", Note{
 			Summary: fmt.Sprintf("Effect class %s permits a bounded same-key re-dispatch of an UNCERTAIN run without a probe (RFC-002)", t.Effect),
 			Details: map[string]any{"effect": string(t.Effect)}}))
 	}
 	if t.Driver == nil {
-		return k.blocked(run, t, nil, "")
+		return k.blocked(run, t, nil, late)
 	}
 	settled := k.QuietBeforeProbe(ctx, run, t.Effect, t.Timeout, t.Retention)
 	probe := k.Ask(ctx, run, t.Driver)
@@ -156,6 +163,9 @@ func (k *Kernel) retry(ctx context.Context, run store.RunRecord, call Call, t Te
 }
 
 func (k *Kernel) tryRetry(ctx context.Context, run store.RunRecord, call Call, t Terms, why proof.Event) Outcome {
+	if run.PastTotalDeadline(k.now()) {
+		return k.blocked(run, t, nil, tooLate(run).Detail)
+	}
 	if out := k.recheck(ctx, run, call, t); out != nil {
 		return *out
 	}
@@ -168,10 +178,16 @@ func (k *Kernel) tryRetry(ctx context.Context, run store.RunRecord, call Call, t
 	if err != nil {
 		return Outcome{Kind: GuardRefused, Run: run, Terms: t, Err: err}
 	}
+	if ctx.Err() != nil { // the caller left, and the run is as it was
+		_ = k.SettleBudget(budget, GivenUp)
+		return fault(run, "claim the retry", context.Cause(ctx))
+	}
 	defer k.Active.add(run.ID)()
 	before, lease := run, k.lease(t, nil)
 	why.TimestampUTC = lease.Now
-	claim, err := permit.Retry(ctx, k.Store, k.Identity, &run, lease, store.MaxAbsentRetries, why)
+	claim, err := claimed(ctx, func(ctx context.Context) (*permit.DispatchClaim, error) {
+		return permit.Retry(ctx, k.Store, k.Identity, &run, lease, store.MaxAbsentRetries, why)
+	})
 	if errors.Is(err, store.ErrKeyClosed) {
 		_ = k.SettleBudget(budget, GivenUp)
 		return k.blocked(before, t, nil, sagaUndone().Detail)
