@@ -1022,7 +1022,7 @@ an independent HTTP server that counts API requests. Exceptions are stated.
 | **Recording never delays a read.** A store that hangs does not hold up production reads; a full queue drops; shutdown records what is waiting. | `server.TestShadowCaptureNeverDelaysARead` | A server that is killed loses what was queued. `verify` waits at most two seconds for the queue. |
 | **Remote profile.** The server reports each requirement from its own running state. | `server.TestRemoteProfile`, `cmd/seigo.TestDoctorRemote` | It checks settings. It cannot see the network, the verifier's sandbox or what else an agent holds. |
 | **Traffic and rules stay in their tenant and app.** Only operators of the tenant read them and only the app's stewards change them. | `server.TestShadowGuardsTenantIsolation`, `store.TestShadowStoreSQLite`, `…Postgres` | Apps of one tenant that capture the same target each record its traffic. |
-| **The same on PostgreSQL** (migration v10): Seigo's state, the app's database and the replayed candidate, across a restart. | `server.TestShadowGuardsPostgres`, `store.TestShadowStorePostgres` (also the upgrade from v9) | Recorded on 14.18 and 16.4, on macOS. CI runs these tests against PostgreSQL 16 since v1.0; that job has not run on GitHub yet. |
+| **The same on PostgreSQL** (migration v10): Seigo's state, the app's database and the replayed candidate, across a restart. | `server.TestShadowGuardsPostgres`, `store.TestShadowStorePostgres` (also the upgrade from v9) | Recorded on 14.18 and 16.4 on macOS, and verified on PostgreSQL 18 in GitHub Actions CI on every pull request. |
 
 **What a PostgreSQL promotion can do.** The change runs with the rights of
 `promotion_dsn_env`, or of `dsn_env` if that is not set. Seigo refuses

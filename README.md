@@ -1,6 +1,6 @@
 # Seigo
 
-**A gate between AI agents and production.** Agents ask, Seigo checks, and each approved write is sent once and leaves signed evidence.
+**A deterministic execution and authority runtime for AI agents.** Agents propose writes; Seigo enforces rules, fences concurrent callers, rehearses changes on Shadow copies, dispatches approved writes once, and emits offline-verifiable cryptographic proof.
 
 [![CI](https://github.com/sheringfords/seigo/actions/workflows/ci.yml/badge.svg)](https://github.com/sheringfords/seigo/actions/workflows/ci.yml)
 [![TLC](https://github.com/sheringfords/seigo/actions/workflows/tlc.yml/badge.svg)](https://github.com/sheringfords/seigo/actions/workflows/tlc.yml)
@@ -12,7 +12,7 @@ Agents retry blindly, race each other, and can be talked into things by the text
 
 It works for coding agents and for agents that only call an API or a database.
 
-![Agents send every write to the Seigo gate. The gate refuses it, holds it for approval, sends it once, or rehearses it in Shadow Production before a steward promotes it.](docs/architecture.svg)
+![Agents send every write through the Seigo runtime. Seigo refuses it, holds it for approval, dispatches it once, or rehearses it in Shadow Production before a steward promotes it.](docs/architecture.svg)
 
 [Quickstart](#quickstart) · [Shadow Production](#shadow-production) · [Integrations](#integrations) · [Evidence](#evidence) · [Limits](#limits) · [CLI](docs/cli.md) · [Changelog](CHANGELOG.md)
 
@@ -33,38 +33,15 @@ A lost answer is one of six problems that Seigo handles:
 | **A change passes its tests and breaks production** | Rehearses it on copies, with recorded traffic, before a steward promotes it. |
 | **Nobody can prove what happened** | Signs a hash-chained log. Receipts can be checked offline, without access to the server. |
 
-### What is hardened, and what is experimental
-
-| Surface | State |
-| :--- | :--- |
-| REST at `/proxy/<target>/...` and MCP over HTTP at `/mcp/<target>` of `seigo serve` | **Primary.** The tests that crash the server, corrupt its store or drop answers concentrate on these. Put production writes here. |
-| The stdio proxy (`seigo proxy`, `seigo wrap`), shell actions (`seigo run`), sagas (`seigo tx`) | **Experimental.** They share the kernel. Single crashes are tested, not every point between two commits. |
-| Shadow Production, the Git remote, remote verifiers, rules on live traffic | **Experimental.** Promotions are tested against real Git, SQLite and PostgreSQL, and one crash in the middle of one. |
-| Information-flow labels, child scopes, memory lineage, quarantine, code mode, Studio | **Experimental** |
-| Adapters for Temporal, Restate, vLLM and SGLang, and the Neon provider | **Experimental, tested with stubs only.** Never run against the real systems. |
-
-A surface stays experimental until it has a test suite of its own that kills it between each two commits.
-
-### What crash-safe means here
-
-Seigo's claims about crashes are about a **process that dies**: tests end the real program with `SIGKILL`, also in the
-middle of a commit, and start it again. They are not about **power loss** or a disk that says it has written what it
-has not. No test covers those, and an acknowledged record could be lost, so that a repeated call would be
-sent again. SQLite runs with `synchronous=FULL`, which asks the system for every commit to reach the disk. With PostgreSQL it depends on
-your server: keep `fsync` and `synchronous_commit` on.
-
 ## Quickstart
-
-Install the binary for macOS or Linux (amd64 and arm64). The script checks its SHA-256, and with the
-[GitHub CLI](https://cli.github.com) (`gh`, signed in) that this repository's release workflow built it. It installs nothing
-if it cannot check that. Releases up to v1.4.0 have no such attestation and need `sh -s -- --allow-unverified`. See
-[how to check a release](SECURITY.md#check-a-release).
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/sheringfords/seigo/main/scripts/install.sh | sh
 ```
 
 Or build it with Go 1.26 or later: `go install github.com/sheringfords/seigo/cmd/seigo@latest`
+
+The install script checks SHA-256 and, with the [GitHub CLI](https://cli.github.com) (`gh`, signed in), verifies that this repository's release workflow built the binary (it installs nothing if verification fails). Releases up to v1.4.0 predate attestation and require `sh -s -- --allow-unverified`; see [how to check a release](SECURITY.md#check-a-release).
 
 ### 1. See it work
 
@@ -188,7 +165,7 @@ More that you can do with it:
 - **Change a large table.** `CREATE INDEX CONCURRENTLY` runs after the commit, a lock that does not come within 2 seconds ends the attempt, and a dropped column does not pass because one of the same name comes back. See [database changes](docs/shadow-databases.md).
 - **Copy a large database fast.** Copies come from `pg_dump`, from a golden template that PostgreSQL 18 can clone, or from a Neon branch. The report shows the locks, rewrites and rows of the migration. See [how the copies are made](docs/shadow-databases.md#how-the-copies-are-made).
 - **Push with plain Git.** With `git_remote: true`, agents on any machine clone from Seigo and push back to it. A push starts a session and never moves a production branch. See [the Git remote](docs/git-remote.md).
-- **Keep what a steward learned.** `seigo shadow disengage` records why a session or call was stopped, and `seigo shadow rule` turns that into a rule for later sessions and for live calls through `/proxy` and `/mcp`. Rules can watch before they refuse, and count what they catch. A steward writes each rule: Seigo infers none. See [rules](docs/shadow-rules.md).
+- **Keep what a steward learned.** `seigo shadow disengage` records why a session or call was stopped, and `seigo shadow rule` turns that into a rule for later sessions and for live calls through `/proxy` and `/mcp`. Rules can watch before they refuse, and count what they catch; operators can also inspect rules, toggle modes, and mark false rejects directly in Studio. A steward writes each rule: Seigo infers none. See [rules](docs/shadow-rules.md).
 - **Protect the tests.** With `verifier_test_paths`, a candidate that changes the tests that judge it is rejected. See [protected tests](docs/shadow-rules.md#tests-that-the-candidate-cannot-change).
 - **Verify on another machine.** `seigo verifier serve` runs untrusted code in Docker, Podman or a Linux namespace, on a host without Seigo keys or production credentials. See [remote verifiers](docs/remote-worker-profile.md).
 - **Hand over the proof.** `seigo witness export` writes a signed file about a run or a promotion that anyone can check offline. See [Execution Witness v1](docs/witness-v1.md).
@@ -199,10 +176,10 @@ Keep the tools that you have ([overview](docs/adapters/README.md)):
 
 | You use | Seigo adds |
 | :--- | :--- |
-| Claude Code, Codex, Cursor and other harnesses | A stdio connection to the gate ([recipes](docs/adapters/harness-recipes.md)) |
+| Claude Code, Codex, Cursor and other harnesses | A stdio connection to the runtime ([recipes](docs/adapters/harness-recipes.md)) |
 | Any HTTP API or MCP server | A target in `seigo.yaml`, or `seigo wrap` for a local MCP server |
 | Temporal, Restate and similar engines | Go, Python and TypeScript helpers that give each step one key ([guide](docs/adapters/workflow-engines.md)) |
-| Programs written by a model | A gate on each tool call, not only on the script ([guide](docs/adapters/code-mode.md)) |
+| Programs written by a model | Deterministic enforcement on each tool call, not only on the script ([guide](docs/adapters/code-mode.md)) |
 | Fuzzers and static analyzers | Signed test evidence that a promotion can require ([guide](docs/adapters/test-evidence.md)) |
 | vLLM or SGLang | Request priorities, opt-in ([guide](docs/adapters/inference.md)) |
 | Computer use | An [example](examples/computer-use-mcp/README.md) with blocked apps, approved clicks and a call budget |
@@ -222,7 +199,7 @@ The state machine, the multi-agent rules and the data-flow budget are model-chec
 | [spec/APPALedger.tla](spec/APPALedger.tla) | Bounded model (4 scopes): the bit budget adds up and never falls | 166,366 distinct states, 0 violations |
 | Deterministic simulation (`make sim`) | 5,000-schedule fault-injection of process crashes (not power loss) and swarms (seed `20260301`) | 0 invariant violations |
 | Cross-language vectors (`protocol/vectors/`) | Go, Python (`sdk/python/`), and TypeScript (`sdk/ts/`) conformance | All suites verified in CI |
-| Mutation suite (`internal/conformance/`) | Overlay fault-injection mutants across kernel, IFC, shadow, and adapters | 574/574 killed at 1.2.0 |
+| Mutation suite (`internal/conformance/`) | Overlay fault-injection mutants across kernel, IFC, shadow, permit, drain, and adapters | 739 mutants, 0 survived (733/733 runnable killed on macOS; 6 PG 15+ template mutants verified in CI) |
 
 Reproduce locally:
 
@@ -245,6 +222,26 @@ make race-full  # with it
 Medians of 5 runs on a 2017 dual-core Intel Core i5-7360U with 8 GB of RAM and SQLite on a local disk. To repeat: `go test ./internal/server -run xxx -bench=BenchmarkDeterministicGate -benchmem -count=5`
 
 ## Limits
+
+### What is hardened, and what is experimental
+
+| Surface | State |
+| :--- | :--- |
+| REST at `/proxy/<target>/...` and MCP over HTTP at `/mcp/<target>` of `seigo serve` | **Primary.** The tests that crash the server, corrupt its store or drop answers concentrate on these. Put production writes here. |
+| The stdio proxy (`seigo proxy`, `seigo wrap`), shell actions (`seigo run`), sagas (`seigo tx`) | **Experimental.** They share the kernel. Single crashes are tested, not every point between two commits. |
+| Shadow Production, the Git remote, remote verifiers, rules on live traffic | **Experimental.** Promotions are tested against real Git, SQLite and PostgreSQL, and one crash in the middle of one. |
+| Information-flow labels, child scopes, memory lineage, quarantine, code mode, Studio | **Experimental** |
+| Adapters for Temporal, Restate, vLLM and SGLang, and the Neon provider | **Experimental, tested with stubs only.** Never run against the real systems. |
+
+A surface stays experimental until it has a test suite of its own that kills it between each two commits.
+
+### What crash-safe means here
+
+Seigo's claims about crashes are about a **process that dies**: tests end the real program with `SIGKILL`, also in the
+middle of a commit, and start it again. They are not about **power loss** or a disk that says it has written what it
+has not. No test covers those, and an acknowledged record could be lost, so that a repeated call would be
+sent again. SQLite runs with `synchronous=FULL`, which asks the system for every commit to reach the disk. With PostgreSQL it depends on
+your server: keep `fsync` and `synchronous_commit` on.
 
 Read these before you rely on Seigo. [The security model](docs/security-model.md) has the details.
 

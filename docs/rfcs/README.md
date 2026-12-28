@@ -14,6 +14,6 @@
 | [RFC-010](RFC-010-transactional-multi-agent-git.md) | Transactional Multi-Agent Git & Deploy Probes | Implemented (`v0.7.0`) | `internal/gitfence/`, `internal/reconcile/git.go`, `internal/reconcile/deploy.go` |
 | [RFC-011](RFC-011-conformance-and-inspector.md) | Cross-Language Wire Conformance & Read-Only Inspector | Implemented (`v0.7.0`) | `protocol/vectors/v1/`, `sdk/python/test_vectors.py`, `sdk/ts/test_vectors.mjs`, `cmd/seigo-inspect/` |
 
-RFCs are numbered in dependency order. Each RFC names the invariants it relies on
+RFCs are numbered in dependency order. The Status column records the version in which each RFC was first implemented (several have since been updated through v1.5.x). Each RFC names the invariants it relies on
 from RFC-001 so that changes to the kernel state machine can be traced to every
 dependent design.
