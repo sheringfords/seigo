@@ -1104,10 +1104,15 @@ func cmdServe(args []string) int {
 	notifyInboundSecret := fs.String("notify-inbound-secret", "", "distinct inbound callback key (or SEIGO_NOTIFY_INBOUND_SECRET)")
 	notifyFormat := fs.String("notify-format", "generic", "signed notification format: generic, slack, telegram, discord")
 	notifyChatID := fs.String("notify-chat-id", "", "Telegram notification chat ID")
+	drainTimeout := fs.Duration("drain-timeout", 15*time.Second, "how long calls in flight may take when the server is stopped, before they are cut off and recorded as UNCERTAIN (0s to 10m); the process ends at most 15 seconds after that")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
 
+	if *drainTimeout < 0 || *drainTimeout > config.MaxTargetTimeout {
+		fmt.Fprintf(os.Stderr, "error: --drain-timeout must be 0s to %s\n", config.MaxTargetTimeout)
+		return 2
+	}
 	if *appaBits < 0 || *appaBits > ifc.MaxGrantBits {
 		fmt.Fprintf(os.Stderr, "error: --appa-default-budget-bits must be 0..%d\n", ifc.MaxGrantBits)
 		return 2
@@ -1353,7 +1358,14 @@ func cmdServe(args []string) int {
 			}
 		}
 	}()
-	defer func() { cancelMaintenance(); <-maintenanceDone }()
+	defer func() {
+		cancelMaintenance()
+		select {
+		case <-maintenanceDone:
+		case <-time.After(3 * time.Second): // a database that does not answer
+			fmt.Fprintln(os.Stderr, "warning: the maintenance sweep did not end in time")
+		}
+	}()
 	httpSrv := &http.Server{
 		TLSConfig:         tlsConfig,
 		Addr:              *listen,
@@ -1368,17 +1380,15 @@ func cmdServe(args []string) int {
 	go func() {
 		defer close(stopped)
 		<-ctx.Done()
-		shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		_ = httpSrv.Shutdown(shutCtx)
+		stop() // a second signal ends the process at once
+		if err := srv.Shutdown(httpSrv, *drainTimeout); err != nil {
+			fmt.Fprintf(os.Stderr, "warning: shutdown: %v\n", err)
+		}
 	}()
-	// Before the store closes: the last answers may still wait to be recorded.
+	// Before the store closes: calls in flight and the last records are written.
 	defer func() {
 		stop()
 		<-stopped
-		drainCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		srv.Drain(drainCtx)
 	}()
 
 	scheme := "http"

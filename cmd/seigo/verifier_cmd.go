@@ -424,6 +424,7 @@ func serveWorker(w *shadow.Worker, listen, cert, key string) int {
 		shut, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		_ = srv.Shutdown(shut)
+		_ = srv.Close() // whoever is still there
 	}()
 	fmt.Fprintf(os.Stderr, "Seigo verifier %s (incarnation %d) listening on %s\n", w.ID, w.Incarnation, l.Addr())
 	if cert != "" {

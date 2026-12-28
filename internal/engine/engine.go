@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"slices"
@@ -1579,6 +1580,9 @@ func (r shellResult) successful() bool {
 	return r.HasExitCode && r.ExitCode == 0 && !r.TimedOut && !r.Signaled && r.ErrText == ""
 }
 
+// killTime is how long a command that was killed may keep its output open.
+const killTime = 2 * time.Second
+
 func runShellCommand(parentCtx context.Context, workDir, command string, extraEnv []string, timeout time.Duration) shellResult {
 	ctx, cancel := context.WithTimeout(parentCtx, timeout)
 	defer cancel()
@@ -1592,21 +1596,28 @@ func runShellCommand(parentCtx context.Context, workDir, command string, extraEn
 	// Put child in its own process group so timeouts terminate subshells cleanly.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
+	// The pipe is ours, so that it can be closed: a process that left the group
+	// keeps its end open, and then waiting for the output would never end.
 	out := capped.New(maxCapturedOutput)
-	cmd.Stdout = out
-	cmd.Stderr = out
-
 	start := time.Now()
-	if err := cmd.Start(); err != nil {
-		return shellResult{
-			ExitCode:   -1,
-			ErrText:    err.Error(),
-			DurationMS: time.Since(start).Milliseconds(),
-		}
+	notStarted := func(err error) shellResult {
+		return shellResult{ExitCode: -1, ErrText: err.Error(), DurationMS: time.Since(start).Milliseconds()}
+	}
+	read, write, err := os.Pipe()
+	if err != nil {
+		return notStarted(err)
+	}
+	defer read.Close()
+	cmd.Stdout, cmd.Stderr = write, write
+	err = cmd.Start()
+	_ = write.Close()
+	if err != nil {
+		return notStarted(err)
 	}
 
 	done := make(chan error, 1)
 	go func() {
+		_, _ = io.Copy(out, read)
 		done <- cmd.Wait()
 	}()
 
@@ -1619,7 +1630,9 @@ func runShellCommand(parentCtx context.Context, workDir, command string, extraEn
 		if cmd.Process != nil {
 			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 		}
+		stuck := time.AfterFunc(killTime, func() { _ = read.Close() })
 		waitErr = <-done
+		stuck.Stop()
 	}
 
 	durMS := time.Since(start).Milliseconds()

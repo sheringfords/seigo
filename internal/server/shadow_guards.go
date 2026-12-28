@@ -177,12 +177,3 @@ func (s *Server) recordForShadow(w http.ResponseWriter, r *http.Request, p authP
 		})
 	}
 }
-
-// Drain records what is still queued and accepts nothing more. Call it after
-// the last request and before the store is closed.
-func (s *Server) Drain(ctx context.Context) {
-	s.shadowCaptures.Stop()
-	s.ruleCatches.Stop()
-	s.shadowCaptures.Flush(ctx)
-	s.ruleCatches.Flush(ctx)
-}
