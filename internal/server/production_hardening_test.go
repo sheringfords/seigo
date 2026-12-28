@@ -232,7 +232,7 @@ type holdEvents struct {
 	ready chan struct{}
 }
 
-func (h *holdEvents) ListEventsSince(ctx context.Context, after int64, limit int) ([]store.StoredEvent, error) {
+func (h *holdEvents) ListEventsSince(ctx context.Context, after store.EventCursor, limit int) ([]store.StoredEvent, error) {
 	<-h.ready
 	return h.Backend.ListEventsSince(ctx, after, limit)
 }

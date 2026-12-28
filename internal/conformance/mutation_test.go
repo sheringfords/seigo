@@ -2512,8 +2512,8 @@ var mutants = []mutant{
 	{
 		name: "Event stream ignores the tenant of the event", invariant: "I3",
 		file: "internal/server/handlers_runs.go",
-		old:  "return s.canAccessRun(principal, store.RunRecord{TenantID: se.TenantID})",
-		new:  "return s.canAccessRun(principal, store.RunRecord{TenantID: se.TenantID}) || true",
+		old:  "if s.canAccessRun(principal, store.RunRecord{TenantID: ev.tenant}) {",
+		new:  "if s.canAccessRun(principal, store.RunRecord{TenantID: ev.tenant}) || true {",
 		pkg:  "./internal/server", run: "^TestOperatorRBAC_EventStreamIsTenantScoped$",
 	},
 	{
@@ -4898,8 +4898,8 @@ var mutants = []mutant{
 	},
 	{
 		name: "wait behind a full batch of events", invariant: "liveness",
-		file: "internal/server/handlers_runs.go",
-		old:  "\t\t\t\twait = 0\n",
+		file: "internal/server/tail.go",
+		old:  "\t\t\twait = 0\n",
 		new:  "",
 		pkg:  "./internal/server", run: "^TestEventStreamKeepsUpWithABusyTenant$",
 	},
@@ -5235,6 +5235,52 @@ var mutants = []mutant{
 		old:  "return isRead(m) || t.EffectForRequest(method, cleanPath) == EffectReadOnly",
 		new:  "return true",
 		pkg:  "./internal/config", run: "^TestKeepAliveReads$",
+	},
+	{
+		name: "events are read past a running transaction", invariant: "I9 (complete event stream)",
+		file: "internal/store/v17.go",
+		old: `AND e.xid < pg_snapshot_xmin(pg_current_snapshot())
+ORDER BY e.xid ASC`,
+		new: `
+ORDER BY e.xid ASC`,
+		pkg: "./internal/store", run: "^TestPostgresEventStreamNoSkipOutOfOrderCommit$", env: "SEIGO_TEST_PG_DSN",
+	},
+	{
+		name: "a stream starts past a running transaction", invariant: "I9 (complete event stream)",
+		file: "internal/store/v17.go",
+		old:  "FROM events WHERE xid < pg_snapshot_xmin(pg_current_snapshot()) ORDER BY xid DESC, id DESC",
+		new:  "FROM events ORDER BY xid DESC, id DESC",
+		pkg:  "./internal/store", run: "^TestPostgresEventStreamNoSkipOutOfOrderCommit$", env: "SEIGO_TEST_PG_DSN",
+	},
+	{
+		name: "events are read by number alone", invariant: "I9 (complete event stream)",
+		file: "internal/store/v17.go",
+		old:  "WHERE (e.xid, e.id) > ($1::xid8, $2::bigint)",
+		new:  "WHERE $1::xid8 IS NOT NULL AND e.id > $2::bigint",
+		pkg:  "./internal/store", run: "^TestPostgresEventStreamNoSkipOutOfOrderCommit$", env: "SEIGO_TEST_PG_DSN",
+	},
+	{
+		name: "transactions of another cluster are kept", invariant: "I9 (complete event stream)",
+		file: "internal/store/v17.go",
+		old:  "SELECT MAX(id) FROM events WHERE xid >= pg_snapshot_xmax",
+		new:  "SELECT MAX(id) FROM events WHERE xid < '0' AND xid >= pg_snapshot_xmax",
+		pkg:  "./internal/store", run: "^TestPostgresEventsOfAnotherCluster$", env: "SEIGO_TEST_PG_DSN",
+	},
+	{
+		name: "a late stream skips events", invariant: "I9 (complete event stream)",
+		file: "internal/server/tail.go",
+		old:  "if c.Before(r.from) {",
+		new:  "if false && c.Before(r.from) {",
+		pkg:  "./internal/server", run: "^TestOneTailForAllStreams$",
+	},
+	{
+		name: "every stream reads the database", invariant: "one tail per replica",
+		file: "internal/server/tail.go",
+		old: `	if t.cur == nil {
+`,
+		new: `	if t.cur == nil || true {
+`,
+		pkg: "./internal/server", run: "^TestOneTailForAllStreams$",
 	},
 }
 

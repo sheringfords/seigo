@@ -747,9 +747,9 @@ func cmdWatch(args []string) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	var cursor int64
+	var cursor store.EventCursor
 	if !*fromStart {
-		cursor, err = st.LatestEventID(ctx)
+		cursor, err = st.LatestEvent(ctx)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "error: %v\n", err)
 			return 1
@@ -769,7 +769,7 @@ func cmdWatch(args []string) int {
 			return err
 		}
 		for _, se := range events {
-			cursor = se.ID
+			cursor = se.Cursor
 			if *asJSON {
 				_ = enc.Encode(se)
 				continue

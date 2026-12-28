@@ -944,25 +944,27 @@ INSERT INTO events (
 	return signed, err
 }
 
-// StoredEvent pairs a signed Event with its monotonic SQLite row ID and current Run state.
+// StoredEvent is a signed Event with its row ID, its place in the order of all
+// events and the current state of its run.
 type StoredEvent struct {
 	ID       int64       `json:"id"`
 	RunState string      `json:"run_state"`
+	Cursor   EventCursor `json:"-"`
 	TenantID string      `json:"-"` // the run's tenant
 	Event    proof.Event `json:"event"`
 }
 
-// LatestEventID returns the highest recorded event row ID (0 if none).
-func (s *Store) LatestEventID(ctx context.Context) (int64, error) {
-	var id int64
+// LatestEvent returns the cursor of the last event.
+func (s *Store) LatestEvent(ctx context.Context) (EventCursor, error) {
+	var c EventCursor
 	err := retryBusy(ctx, func() error {
-		return s.rdb.QueryRowContext(ctx, `SELECT COALESCE(MAX(id), 0) FROM events`).Scan(&id)
+		return s.rdb.QueryRowContext(ctx, `SELECT COALESCE(MAX(id), 0) FROM events`).Scan(&c.ID)
 	})
-	return id, err
+	return c, err
 }
 
-// ListEventsSince returns newly recorded signed events with id > afterID in ascending ID order.
-func (s *Store) ListEventsSince(ctx context.Context, afterID int64, limit int) ([]StoredEvent, error) {
+// ListEventsSince returns the events after a cursor, in the order of cursors.
+func (s *Store) ListEventsSince(ctx context.Context, after EventCursor, limit int) ([]StoredEvent, error) {
 	if limit <= 0 {
 		limit = 200
 	}
@@ -976,7 +978,7 @@ FROM events e
 JOIN runs r ON r.id = e.run_id
 WHERE e.id > ?
 ORDER BY e.id ASC
-LIMIT ?`, afterID, limit)
+LIMIT ?`, after.ID, limit)
 		if err != nil {
 			return err
 		}
@@ -998,7 +1000,7 @@ LIMIT ?`, afterID, limit)
 			if err != nil {
 				return err
 			}
-			se.Event.Details = d
+			se.Event.Details, se.Cursor.ID = d, se.ID
 			out = append(out, se)
 		}
 		return rows.Err()
