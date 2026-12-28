@@ -1379,10 +1379,18 @@ func cmdServe(args []string) int {
 		MaxHeaderBytes:    1 << 20,
 	}
 
+	var poisoned <-chan struct{}
+	if p, ok := be.(interface{ Poisoned() <-chan struct{} }); ok {
+		poisoned = p.Poisoned()
+	}
 	stopped := make(chan struct{})
 	go func() {
 		defer close(stopped)
-		<-ctx.Done()
+		select {
+		case <-ctx.Done():
+		case <-poisoned:
+			fmt.Fprintln(os.Stderr, "error: a sync of the database to disk failed; stopping. Check the disk and start again: the next start reads back what is on it")
+		}
 		stop() // a second signal ends the process at once
 		if err := srv.Shutdown(httpSrv, *drainTimeout); err != nil {
 			fmt.Fprintf(os.Stderr, "warning: shutdown: %v\n", err)
@@ -1409,7 +1417,12 @@ func cmdServe(args []string) int {
 		fmt.Fprintln(os.Stderr, "server error: listener stopped unexpectedly")
 		return 1
 	}
-	return 0
+	select {
+	case <-poisoned:
+		return 1 // a supervisor starts it again
+	default:
+		return 0
+	}
 }
 
 func cmdTx(args []string) int {

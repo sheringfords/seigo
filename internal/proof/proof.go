@@ -151,7 +151,7 @@ func KeyIDFor(pub ed25519.PublicKey) string {
 // keypair. It refuses to go on beside a signing.pub of another key
 // (ErrPublicKeyMismatch).
 func LoadOrCreateIdentity(stateDir string) (*Identity, bool, error) {
-	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+	if err := atomicfile.MkdirAll(stateDir, 0o700); err != nil {
 		return nil, false, fmt.Errorf("create state dir %s: %w", stateDir, err)
 	}
 	privPath := filepath.Join(stateDir, PrivateKeyFilename)

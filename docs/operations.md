@@ -79,10 +79,27 @@ not happen without it.
 
 `<state>` is what `seigo init` printed, or `--state`.
 
-**A killed process loses nothing that it acknowledged. Power loss is another matter:** no test covers it,
-nor a disk that reports a write before it is safe. SQLite runs with `synchronous=FULL`; on macOS that
-does not empty the cache of the drive. For PostgreSQL keep `fsync` and `synchronous_commit` on. After a power loss compare the targets with
-the last runs, as after a [restore](#restore).
+### What survives a crash
+
+| | Process killed | Kernel crash or power loss |
+| :--- | :--- | :--- |
+| SQLite on Linux | Every acknowledged commit. Tested with `SIGKILL` | Every acknowledged commit, if the drive obeys a flush. SQLite syncs the log at each commit (`synchronous=FULL`: `fsync` or `fdatasync`) and the database before it reuses the log. Not tested |
+| SQLite on macOS | The same | The same. `fsync` alone leaves data in the cache of the drive there, so Seigo sets `fullfsync=ON`, and SQLite calls `F_FULLFSYNC`. On a file system that does not know that call, SQLite falls back to `fsync` without a word: use a local APFS volume. Not tested |
+| PostgreSQL | Every acknowledged commit | What your server promises: keep `fsync` and `synchronous_commit` on |
+| `signing.key`, `signing.pub`, a verifier's chain | Whole or not there | The file is synced before it gets its name, and its directory (and the one above a new state directory) before the key signs anything |
+
+A commit costs about 5 ms on the SSD of a MacBook with `F_FULLFSYNC`, and 0.5 ms without. A new call has four commits.
+
+"Not tested" means that no test cuts the power. A drive that reports a flush that it did not make can lose
+acknowledged records, and then a repeated call would be sent again. After a power loss compare the targets with the last runs, as after
+a [restore](#restore).
+
+**A failed sync ends the server.** When SQLite reports that a sync failed, the kernel may have dropped the pages
+that it could not write, and the next sync can succeed without them. So Seigo does not try again: the commit fails, all
+later reads and writes of that process are refused, `/v1/health` answers 503, and `seigo serve` stops with exit code 1. Check the disk
+and start it again. It then reads what is really on the disk. Calls that were in flight become UNCERTAIN. PostgreSQL
+does the same by itself since version 12. SQLite reports no error for the checkpoint that it runs after a commit; that is safe,
+because the log is kept, and copied again as a whole, until a checkpoint succeeds.
 
 ## Schema version
 

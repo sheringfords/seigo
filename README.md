@@ -241,8 +241,8 @@ A surface stays experimental until it has a test suite of its own that kills it 
 Seigo's claims about crashes are about a **process that dies**: tests end the real program with `SIGKILL`, also in the
 middle of a commit, and start it again. They are not about **power loss** or a disk that says it has written what it
 has not. No test covers those, and an acknowledged record could be lost, so that a repeated call would be
-sent again. SQLite runs with `synchronous=FULL`, which asks the system for every commit to reach the disk. With PostgreSQL it depends on
-your server: keep `fsync` and `synchronous_commit` on.
+sent again. SQLite runs with `synchronous=FULL`, which asks the system for every commit to reach the disk, on macOS with `F_FULLFSYNC`. With PostgreSQL it depends on
+your server: keep `fsync` and `synchronous_commit` on. [Operations](docs/operations.md#what-survives-a-crash) has the exact contract, and what happens when a sync fails.
 
 Read these before you rely on Seigo. [The security model](docs/security-model.md) has the details.
 
