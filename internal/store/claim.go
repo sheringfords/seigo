@@ -81,7 +81,11 @@ func (s *Store) ClaimWithEvents(ctx context.Context, id *proof.Identity, c Claim
 		if err := sqliteKeyOpen(ctx, conn, c.RunID); err != nil {
 			return err
 		}
-		if err := checkCircuit(c.Limits, sqliteCircuitCount(ctx, conn)); err != nil {
+		own := 0
+		if c.From == StateUncertain { // counted already
+			own = 1
+		}
+		if err := checkCircuit(ctx, sqliteShadowTx{conn}, c.Limits, own); err != nil {
 			return err
 		}
 		res, err := conn.ExecContext(ctx, `
@@ -152,8 +156,8 @@ func (p *PostgresStore) ClaimWithEvents(ctx context.Context, id *proof.Identity,
 		return 0, false, err
 	}
 	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
-	if len(c.Limits) > 0 {
-		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, pgCircuitLock); err != nil {
+	for _, lock := range circuitLocks(c.Limits) {
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, lock); err != nil {
 			return 0, false, err
 		}
 	}
@@ -175,11 +179,7 @@ RETURNING dispatch_generation`,
 		return 0, false, err
 	}
 	// The run itself is DISPATCHED now, so it is left out of the count.
-	if err := checkCircuit(c.Limits, func(q string, args ...any) (n int, err error) {
-		args = append(args, c.RunID)
-		err = tx.QueryRow(ctx, fmt.Sprintf("%s AND id <> $%d", q, len(args)), args...).Scan(&n)
-		return n, err
-	}); err != nil {
+	if err := checkCircuit(ctx, pgShadowTx{tx}, c.Limits, 1); err != nil {
 		return 0, false, err
 	}
 	for _, ev := range c.Events {

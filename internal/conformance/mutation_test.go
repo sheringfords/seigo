@@ -141,9 +141,9 @@ var mutants = []mutant{
 	{
 		name: "sweep deadline from the wall clock", invariant: "progress (T15 heal)",
 		file: "internal/server/maintenance.go",
-		old:  "sweepCtx, cancel := context.WithTimeout(ctx, leadership.ExpiresAt.Sub(s.now()))",
-		new:  "sweepCtx, cancel := context.WithDeadline(ctx, leadership.ExpiresAt)",
-		pkg:  "./internal/sim", run: "^TestT15_StorageFaultsThenHealSettles$",
+		old:  "left := time.Until(leadership.Deadline)",
+		new:  "left := time.Until(leadership.ExpiresAt)",
+		pkg:  "./internal/server", run: "^TestSweepNeedsALeadership$",
 	},
 	{
 		// Restores the v0.7 behaviour: the tenant header selects the scope.
@@ -757,8 +757,8 @@ var mutants = []mutant{
 	{
 		name: "dispatch gate skips the quarantine", invariant: "I3 (tenant-scoped memory and quarantine)",
 		file: "internal/effectkernel/gate.go",
-		old:  "if err := k.Guards.CheckQuarantine(k.guardRequest(run, t)); err != nil {",
-		new:  "if err := k.Guards.CheckQuarantine(k.guardRequest(run, t)); false && err != nil {",
+		old:  "if err := k.Guards.CheckQuarantine(k.guardRequest(ctx, run, t)); err != nil {",
+		new:  "if err := k.Guards.CheckQuarantine(k.guardRequest(ctx, run, t)); false && err != nil {",
 		pkg:  "./internal/server",
 		run:  "^TestDispatchGateChecksQuarantine$",
 	},
@@ -2096,17 +2096,17 @@ var mutants = []mutant{
 		pkg:  "./internal/guard", run: "^TestLeaseAmountFailsClosed$",
 	},
 	{
-		name: "rate window compares times as text", invariant: "I2",
-		file: "internal/policy/policy.go",
-		old:  "if ts >= since {",
-		new:  "if time.Unix(0, ts).UTC().Format(time.RFC3339Nano) >= time.Unix(0, since).UTC().Format(time.RFC3339Nano) {",
+		name: "rate window ends a moment too late", invariant: "I2",
+		file: "internal/store/v18.go",
+		old:  "tat += int64(l.Window) + 1",
+		new:  "tat += int64(l.Window) + 2",
 		pkg:  "./internal/policy", run: "^TestRateWindowComparesTimes$",
 	},
 	{
 		name: "rate window ignores the caller's clock", invariant: "I2",
-		file: "internal/policy/policy.go",
-		old:  "\t\tnow = now.UTC()\n",
-		new:  "\t\tnow = time.Now().UTC()\n",
+		file: "internal/store/v18.go",
+		old:  "return now.UnixNano(), nil",
+		new:  "return time.Now().UnixNano(), nil",
 		pkg:  "./internal/policy", run: "^TestRateWindowComparesTimes$",
 	},
 	{
@@ -2512,8 +2512,8 @@ var mutants = []mutant{
 	{
 		name: "Event stream ignores the tenant of the event", invariant: "I3",
 		file: "internal/server/handlers_runs.go",
-		old:  "return s.canAccessRun(principal, store.RunRecord{TenantID: se.TenantID})",
-		new:  "return s.canAccessRun(principal, store.RunRecord{TenantID: se.TenantID}) || true",
+		old:  "if s.canAccessRun(principal, store.RunRecord{TenantID: ev.tenant}) {",
+		new:  "if s.canAccessRun(principal, store.RunRecord{TenantID: ev.tenant}) || true {",
 		pkg:  "./internal/server", run: "^TestOperatorRBAC_EventStreamIsTenantScoped$",
 	},
 	{
@@ -2547,15 +2547,15 @@ var mutants = []mutant{
 	{
 		name: "Circuit breaker lets one call too many through", invariant: "I4",
 		file: "internal/store/circuit.go",
-		old:  "if n >= l.Max {",
-		new:  "if n > l.Max {",
+		old:  "if n -= own; n >= l.Max {",
+		new:  "if n -= own; n > l.Max {",
 		pkg:  "./internal/store", run: "^TestCircuitClaimsCannotOvershoot$",
 	},
 	{
 		name: "Circuit breaker does not count calls in flight", invariant: "I4",
 		file: "internal/store/circuit.go",
-		old:  "state IN ('UNCERTAIN', 'DISPATCHED')",
-		new:  "state IN ('UNCERTAIN')",
+		old:  "SUM(uncertain + dispatched)",
+		new:  "SUM(uncertain)",
 		pkg:  "./internal/server", run: "^TestCircuitBreakerHoldsForSimultaneousCalls$",
 	},
 	{
@@ -2638,24 +2638,10 @@ var mutants = []mutant{
 		pkg:  "./internal/proof", run: "^TestBothVerifiersRefuseTheSameBundles$",
 	},
 	{
-		name: "Unshare profile starts with the files exposed", invariant: "SP3",
-		file: "cmd/seigo/verifier_cmd.go",
-		old:  "if box.FilesExposed() && !files {",
-		new:  "if box.FilesExposed() && !files && false {",
-		pkg:  "./cmd/seigo", run: "^TestUnshareNeedsLandlockOrAFlag$",
-	},
-	{
-		name: "Unreadable treatment of files means exposed", invariant: "SP3",
-		file: "internal/shadow/netns.go",
-		old:  "return \"\", nil, nil, fmt.Errorf(\"unknown treatment of files %q\", args[1])",
-		new:  "files = nil",
-		pkg:  "./internal/shadow", run: "^TestInitSandboxFailsClosed$",
-	},
-	{
 		name: "Relative path in the list of files", invariant: "SP3",
 		file: "internal/shadow/netns.go",
-		old:  "case !filepath.IsAbs(path):",
-		new:  "case !filepath.IsAbs(path) && false:",
+		old:  "case !filepath.IsAbs(path) || filepath.Clean(path) != path:",
+		new:  "case false:",
 		pkg:  "./internal/shadow", run: "^TestInitSandboxFailsClosed$",
 	},
 	{
@@ -2702,13 +2688,6 @@ var mutants = []mutant{
 		old:  " || sub == protocol.UnauthenticatedPrincipal",
 		new:  "",
 		pkg:  "./internal/server", run: "^TestDerivedKeys_LegacyRunWithoutAuthentication$",
-	},
-	{
-		name: "Profile hides that Unix sockets are open", invariant: "SP3",
-		file: "internal/shadow/sandbox.go",
-		old:  "(!p.confined || p.landlock < landlockSocketsABI)",
-		new:  "!p.confined",
-		pkg:  "./internal/shadow", run: "^TestIsolationSaysWhatTheKernelDoes$",
 	},
 	// Parallel sessions, the git remote and the execution witness.
 	{name: "digest replaces bytes that are not UTF-8", invariant: "SP1", file: "internal/shadow/shadow.go",
@@ -3283,7 +3262,7 @@ var mutants = []mutant{
 	{
 		name: "stopped sweep forgets a delivery", invariant: "I2 (webhook sent once per claim)",
 		file: "internal/notify/outbox.go",
-		old:  "context.WithTimeout(context.WithoutCancel(ctx), outboxRecordFor)",
+		old:  "context.WithTimeout(store.WithoutLeadership(context.WithoutCancel(ctx)), outboxRecordFor)",
 		new:  "context.WithTimeout(ctx, outboxRecordFor)",
 		pkg:  "./internal/notify", run: "^TestDeliveryIsRecordedWhenTheSweepStops$",
 	},
@@ -3433,13 +3412,6 @@ var mutants = []mutant{
 		old:  "if err := p.checkDestinations(); err != nil {",
 		new:  "if err := p.checkDestinations(); false && err != nil {",
 		pkg:  "./internal/server", run: "^TestShadowSettleNeedsTheSameDatabase$",
-	},
-	{
-		name: "Unshare profile starts with the sockets exposed", invariant: "SP5 (isolation)",
-		file: "cmd/seigo/verifier_cmd.go",
-		old:  "if box.SocketsExposed() && !sockets {",
-		new:  "if box.SocketsExposed() && !sockets && false {",
-		pkg:  "./cmd/seigo", run: "^TestUnshareNeedsLandlockOrAFlag$",
 	},
 	{
 		name: "relay into PostgreSQL with any login", invariant: "SP5 (isolation)",
@@ -3916,15 +3888,15 @@ var mutants = []mutant{
 	{
 		name: "restored database revives a spent approval token", invariant: "I5",
 		file: "internal/server/approval_token.go",
-		old:  "case p.AuthorityIncarnation != strconv.FormatUint(incarnation, 10):",
-		new:  "case false && incarnation > 0:",
+		old:  "case p.AuthorityIncarnation != incarnation.String():",
+		new:  "case false && incarnation.Number > 0:",
 		pkg:  "./internal/server", run: "^TestRestoredDatabaseDoesNotReviveAuthority$",
 	},
 	{
 		name: "restored database revives a spent lease", invariant: "I4",
 		file: "internal/lease/lease.go",
-		old:  "if l.AuthorityIncarnation != n {",
-		new:  "if false && n > 0 {",
+		old:  "if (store.Life{Number: l.AuthorityIncarnation, Nonce: l.AuthorityNonce}) != life {",
+		new:  "if false && life.Number > 0 {",
 		pkg:  "./internal/server", run: "^TestRestoredDatabaseDoesNotReviveAuthority$",
 	},
 	{
@@ -3944,15 +3916,15 @@ var mutants = []mutant{
 	{
 		name: "leadership after a gap keeps its incarnation", invariant: "I4",
 		file: "internal/authority/authority.go",
-		old:  "if a.gap || n != a.own {",
-		new:  "if n != a.own {",
+		old:  "if a.gap || life != a.own {",
+		new:  "if life != a.own {",
 		pkg:  "./internal/authority", run: "^TestLeadershipAndIncarnation$",
 	},
 	{
 		name: "takeover keeps the incarnation of the other server", invariant: "I4",
 		file: "internal/authority/authority.go",
-		old:  "if a.gap || n != a.own {",
-		new:  "if a.gap && n > 0 {",
+		old:  "if a.gap || life != a.own {",
+		new:  "if a.gap && life.Number > 0 {",
 		pkg:  "./internal/authority", run: "^TestLeadershipAndIncarnation$",
 	},
 	{
@@ -3965,8 +3937,8 @@ var mutants = []mutant{
 	{
 		name: "sweep that fails early looks like a gap", invariant: "I4",
 		file: "internal/authority/authority.go",
-		old:  "a.epoch, a.entered = epoch, true\n\t}\n\tn, err := a.current(ctx)",
-		new:  "a.entered = true\n\t}\n\tn, err := a.current(ctx)",
+		old:  "a.epoch, a.entered = epoch, true\n\t}\n\tlife, err := a.current(ctx)",
+		new:  "a.entered = true\n\t}\n\tlife, err := a.current(ctx)",
 		more: [][2]string{{"a.entered, a.gap = false, false", "a.epoch, a.entered, a.gap = epoch, false, false"}},
 		pkg:  "./internal/authority", run: "^TestFailedSweepKeepsTheIncarnation$",
 	},
@@ -4015,15 +3987,15 @@ var mutants = []mutant{
 	{
 		name: "database behind its checkpoint is served", invariant: "I4",
 		file: "internal/authority/authority.go",
-		old:  "case n < known.Incarnation || a.mark < known.Mark:",
+		old:  "case behind(life, known.life(life)) || a.mark < known.Mark:",
 		new:  "case false:",
 		pkg:  "./internal/authority", run: "^TestCheckpointFindsARestoredDatabase$",
 	},
 	{
 		name: "checkpoint does not see a backup of the same incarnation", invariant: "I4",
 		file: "internal/authority/authority.go",
-		old:  "case n < known.Incarnation || a.mark < known.Mark:",
-		new:  "case n < known.Incarnation:",
+		old:  "case behind(life, known.life(life)) || a.mark < known.Mark:",
+		new:  "case behind(life, known.life(life)):",
 		pkg:  "./internal/authority", run: "^TestCheckpointFindsARestoredDatabase$",
 	},
 	{
@@ -4050,15 +4022,15 @@ var mutants = []mutant{
 	{
 		name: "slow clock numbers an incarnation again", invariant: "I4",
 		file: "internal/authority/authority.go",
-		old:  "\tif n <= a.seen {\n",
+		old:  "\tif l.Number <= a.seen.Number {\n",
 		new:  "\tif false {\n",
 		pkg:  "./internal/authority", run: "^TestClockBehindTheCheckpoint$",
 	},
 	{
 		name: "start does not raise the incarnation", invariant: "I4",
-		file: "internal/store/relational_sqlite.go",
-		old:  "MAX(authority_incarnation + 1, excluded.authority_incarnation)",
-		new:  "MAX(authority_incarnation, excluded.authority_incarnation)",
+		file: "internal/store/v19.go",
+		old:  "(leader_leases.authority_incarnation + 1, excluded",
+		new:  "(leader_leases.authority_incarnation, excluded",
 		pkg:  "./internal/authority", run: "^TestEveryStartIsANewIncarnation$",
 	},
 	{
@@ -4898,8 +4870,8 @@ var mutants = []mutant{
 	},
 	{
 		name: "wait behind a full batch of events", invariant: "liveness",
-		file: "internal/server/handlers_runs.go",
-		old:  "\t\t\t\twait = 0\n",
+		file: "internal/server/tail.go",
+		old:  "\t\t\twait = 0\n",
 		new:  "",
 		pkg:  "./internal/server", run: "^TestEventStreamKeepsUpWithABusyTenant$",
 	},
@@ -4983,8 +4955,8 @@ var mutants = []mutant{
 	{
 		name: "claim outlives its incarnation", invariant: "linear handles",
 		file: "internal/store/v15.go",
-		old:  "+ incarnationSQL + `) = $6`",
-		new:  "+ incarnationSQL + `) >= 0 AND $6 >= 0`",
+		old:  "+ lifeSQL + `) = $6`",
+		new:  "+ lifeSQL + `) >= '' AND $6 >= ''`",
 		pkg:  "./internal/permit", run: "^TestDispatchClaimEnds$",
 	},
 	{
@@ -5235,6 +5207,486 @@ var mutants = []mutant{
 		old:  "return isRead(m) || t.EffectForRequest(method, cleanPath) == EffectReadOnly",
 		new:  "return true",
 		pkg:  "./internal/config", run: "^TestKeepAliveReads$",
+	},
+	{
+		name: "events are read past a running transaction", invariant: "I9 (complete event stream)",
+		file: "internal/store/v17.go",
+		old: `AND e.xid < pg_snapshot_xmin(pg_current_snapshot())
+ORDER BY e.xid ASC`,
+		new: `
+ORDER BY e.xid ASC`,
+		pkg: "./internal/store", run: "^TestPostgresEventStreamNoSkipOutOfOrderCommit$", env: "SEIGO_TEST_PG_DSN",
+	},
+	{
+		name: "a stream starts past a running transaction", invariant: "I9 (complete event stream)",
+		file: "internal/store/v17.go",
+		old:  "FROM events WHERE xid < pg_snapshot_xmin(pg_current_snapshot()) ORDER BY xid DESC, id DESC",
+		new:  "FROM events ORDER BY xid DESC, id DESC",
+		pkg:  "./internal/store", run: "^TestPostgresEventStreamNoSkipOutOfOrderCommit$", env: "SEIGO_TEST_PG_DSN",
+	},
+	{
+		name: "events are read by number alone", invariant: "I9 (complete event stream)",
+		file: "internal/store/v17.go",
+		old:  "WHERE (e.xid, e.id) > ($1::xid8, $2::bigint)",
+		new:  "WHERE $1::xid8 IS NOT NULL AND e.id > $2::bigint",
+		pkg:  "./internal/store", run: "^TestPostgresEventStreamNoSkipOutOfOrderCommit$", env: "SEIGO_TEST_PG_DSN",
+	},
+	{
+		name: "transactions of another cluster are kept", invariant: "I9 (complete event stream)",
+		file: "internal/store/v17.go",
+		old:  "SELECT MAX(id) FROM events WHERE xid >= pg_snapshot_xmax",
+		new:  "SELECT MAX(id) FROM events WHERE xid < '0' AND xid >= pg_snapshot_xmax",
+		pkg:  "./internal/store", run: "^TestPostgresEventsOfAnotherCluster$", env: "SEIGO_TEST_PG_DSN",
+	},
+	{
+		name: "a late stream skips events", invariant: "I9 (complete event stream)",
+		file: "internal/server/tail.go",
+		old:  "if c.Before(r.from) {",
+		new:  "if false && c.Before(r.from) {",
+		pkg:  "./internal/server", run: "^TestOneTailForAllStreams$",
+	},
+	{
+		name: "every stream reads the database", invariant: "one tail per replica",
+		file: "internal/server/tail.go",
+		old: `	if t.cur == nil {
+`,
+		new: `	if t.cur == nil || true {
+`,
+		pkg: "./internal/server", run: "^TestOneTailForAllStreams$",
+	},
+	{
+		name: "a full rate limit is known without a lock too early", invariant: "I2",
+		file: "internal/store/v18.go",
+		old:  "tat_ns = $3, reserved = $4 WHERE",
+		new:  "tat_ns = $3 + 5, reserved = $4 WHERE",
+		pkg:  "./internal/store", run: "^TestReserveRateKeepsTheWindow$",
+	},
+	{
+		name: "a changed rate limit goes by its old state", invariant: "I2",
+		file: "internal/store/v18.go",
+		old:  "return r.window == int64(l.Window) && r.max == int64(l.Max) && now < r.tat",
+		new:  "return now < r.tat",
+		pkg:  "./internal/store", run: "^TestReserveRateKeepsTheWindow$",
+	},
+	{
+		name: "a call one window old does not count", invariant: "I2",
+		file: "internal/store/v18.go",
+		old:  "AND at_ns < $3`, l.Name",
+		new:  "AND at_ns <= $3`, l.Name",
+		pkg:  "./internal/store", run: "^TestReserveRateKeepsTheWindow$",
+	},
+	{
+		name: "rate window on the clock of a server", invariant: "C1 (clock skew)",
+		file: "internal/store/v18.go",
+		old:  "extract(epoch FROM clock_timestamp()) * 1000000",
+		new:  "extract(epoch FROM clock_timestamp()) * 1000000 + random() * 3600000000",
+		pkg:  "./internal/store", run: "^TestReserveRateHoldsForSimultaneousCalls$", env: "SEIGO_TEST_PG_DSN",
+	},
+	{
+		name: "rate limit row is read without a lock", invariant: "I2",
+		file: "internal/store/v18.go",
+		old:  "}, l, pgForUpdate,",
+		new:  `}, l, "",`,
+		pkg:  "./internal/store", run: "^TestReserveRateHoldsForSimultaneousCalls$", env: "SEIGO_TEST_PG_DSN",
+	},
+	{
+		name: "a flood waits for the rate limit's row", invariant: "liveness",
+		file: "internal/store/v18.go",
+		old:  "}); err != nil || full {",
+		new:  "}); err != nil || full && false {",
+		pkg:  "./internal/store", run: "^TestPostgresFloodIsRefusedWithoutALock$", env: "SEIGO_TEST_PG_DSN",
+	},
+	{
+		name: "breaker and target share one rate limit", invariant: "I2",
+		file: "internal/policy/policy.go",
+		old:  "be, model.BreakerLimit, actionName",
+		new:  "be, model.TargetLimit, actionName",
+		pkg:  "./internal/policy", run: "^TestBreakerAndTargetHaveTheirOwnPlaces$",
+	},
+	{
+		name: "circuit locks in the order of the caller", invariant: "liveness",
+		file: "internal/store/v18.go",
+		old: `	slices.Sort(locks)
+`,
+		new: "",
+		pkg: "./internal/store", run: "^TestPostgresCircuitLocksPerScope$", env: "SEIGO_TEST_PG_DSN",
+	},
+	{
+		name: "one circuit lock for all scopes", invariant: "I4",
+		file: "internal/store/v18.go",
+		old:  `lockNumber("circuit", l.Scope)`,
+		new:  `lockNumber("circuit", "")`,
+		pkg:  "./internal/store", run: "^TestPostgresCircuitLocksPerScope$", env: "SEIGO_TEST_PG_DSN",
+	},
+	{
+		name: "claims take no circuit lock", invariant: "I4",
+		file: "internal/store/claim.go",
+		old:  "range circuitLocks(c.Limits)",
+		new:  "range circuitLocks(nil)",
+		pkg:  "./internal/store", run: "^TestPostgresCircuitLocksPerScope$", env: "SEIGO_TEST_PG_DSN",
+	},
+	{
+		name: "PostgreSQL's counts miss a settled run", invariant: "I4",
+		file: "internal/store/v18.go",
+		old:  "\t\td := d - (OLD.state = 'DISPATCHED')::int;",
+		new:  "\t\td := d;",
+		pkg:  "./internal/store", run: "^TestRunCountsAreExact$", env: "SEIGO_TEST_PG_DSN",
+	},
+	{
+		name: "SQLite's counts miss a settled run", invariant: "I4",
+		file: "internal/store/v18.go",
+		old:  `add("OLD", "-")+add("NEW", "+")`,
+		new:  `add("NEW", "+")`,
+		pkg:  "./internal/store", run: "^TestRunCountsAreExact$",
+	},
+	{
+		name: "the upgrade does not count the runs", invariant: "I4",
+		file: "internal/store/v18.go",
+		old:  "FROM runs WHERE state IN ('UNCERTAIN', 'DISPATCHED') GROUP BY 1, 2",
+		new:  "FROM runs WHERE state = 'DISPATCHED' GROUP BY 1, 2",
+		pkg:  "./internal/store", run: "^TestRunCountsAreExact$",
+	},
+	{
+		name: "the upgrade forgets the admitted calls", invariant: "I2",
+		file: "internal/store/v16.go",
+		old:  "16: moveShadowSessions, 18: moveRateLimits",
+		new:  "16: moveShadowSessions, -18: moveRateLimits",
+		pkg:  "./internal/store", run: "^TestRunCountsAreExact$",
+	},
+	{
+		name: "stale leader writes in SQLite", invariant: "I4",
+		file: "internal/store/store.go",
+		old:  `if err = checkLeadership(ctx, sqliteShadowTx{conn}, ""); err == nil {`,
+		new:  "if true {",
+		pkg:  "./internal/server", run: "^TestStaleLeaderChangesNothing$/^sqlite$",
+	},
+	{
+		name: "stale leader writes in PostgreSQL", invariant: "I4",
+		file: "internal/store/fence.go",
+		old:  "if err := checkLeadership(ctx, pgShadowTx{tx}, ` FOR SHARE`); err != nil {",
+		new:  "if false {",
+		pkg:  "./internal/server", run: "^TestStaleLeaderChangesNothing$/^postgres$", env: "SEIGO_TEST_PG_DSN",
+	},
+	{
+		name: "single statements of a stale leader pass", invariant: "I4",
+		file: "internal/store/fence.go",
+		old: `if _, led := ctx.Value(leadershipKey{}).(Leadership); !led {
+		return p.Pool`,
+		new: `if true {
+		return p.Pool`,
+		pkg: "./internal/server", run: "^TestStaleLeaderChangesNothing$/^postgres$", env: "SEIGO_TEST_PG_DSN",
+	},
+	{
+		name: "leadership without its epoch", invariant: "I4",
+		file: "internal/store/fence.go",
+		old:  "now.Owner != l.Owner || now.Epoch != l.Epoch {",
+		new:  "now.Owner != l.Owner {",
+		pkg:  "./internal/store", run: "^TestLeadershipFencesWrites$",
+	},
+	{
+		name: "successor takes over during a write", invariant: "I4",
+		file: "internal/store/fence.go",
+		old:  "` FOR SHARE`",
+		new:  "``",
+		pkg:  "./internal/store", run: "^TestSuccessorWaitsForTheWrite$", env: "SEIGO_TEST_PG_DSN",
+	},
+	{
+		name: "sweep does not carry its leadership", invariant: "I4",
+		file: "internal/server/maintenance.go",
+		old:  "sweepCtx = store.WithLeadership(sweepCtx, leadership)",
+		new:  "",
+		pkg:  "./internal/server", run: "^TestStaleLeaderChangesNothing$",
+	},
+	{
+		name: "lock of an approval ignores the leadership", invariant: "I4",
+		file: "internal/guard/kernel.go",
+		old:  "k.Concurrency.AcquireContext(req.context(), LockKey",
+		new:  "k.Concurrency.AcquireContext(context.Background(), LockKey",
+		pkg:  "./internal/server", run: "^TestStaleLeaderChangesNothing$",
+	},
+	{
+		name: "outcome of a sent call needs the leadership", invariant: "I1",
+		file: "internal/effectkernel/dispatch.go",
+		old:  "ctx = store.WithoutLeadership(ctx)",
+		new:  "",
+		pkg:  "./internal/server", run: "^TestSweepRecordsACallThatItSent$",
+	},
+	{
+		name: "locks end by the clock of the server", invariant: "I2",
+		file: "internal/concurrency/fencing.go",
+		old:  "return c.be.Clock(ctx, c.now())",
+		new:  "return c.now(), nil",
+		pkg:  "./internal/concurrency", run: "^TestLocksEndByTheClockOfTheDatabase$", env: "SEIGO_TEST_PG_DSN",
+	},
+	{
+		name: "proof is forgotten by the fastest clock", invariant: "I4",
+		file: "internal/lease/dpop.go",
+		old:  "expiresAt = expiresAt.Add(MaxServerSkew)",
+		new:  "",
+		pkg:  "./internal/lease", run: "^TestDPoPReplayWithClocksThatDiffer$",
+	},
+	{
+		name: "nonce of a lease is not signed", invariant: "I4",
+		file: "internal/lease/lease.go",
+		old:  `if l.AuthorityNonce != "" {`,
+		new:  "if false {",
+		pkg:  "./internal/lease", run: "^TestLeaseIsBoundToTheNonce$",
+	},
+	{
+		name: "same number counts as the same incarnation", invariant: "I4",
+		file: "internal/authority/authority.go",
+		old:  "l.Number < seen.Number || l.Number == seen.Number && l.Nonce != seen.Nonce",
+		new:  "l.Number < seen.Number",
+		pkg:  "./internal/authority", run: "^(TestTheSameNumberIsNotTheSameIncarnation|TestCheckpointComparesTheNonce)$",
+	},
+	{
+		name: "growing tree forgets a subtree", invariant: "I4 (Merkle epoch roots)",
+		file: "internal/proof/heads.go",
+		old:  "for n := t.size; n&1 == 1; n >>= 1 {",
+		new:  "for n := t.size; n&3 == 3; n >>= 1 {",
+		pkg:  "./internal/proof", run: "^TestMerkleTreeGrowsLikeTheWholeTree$",
+	},
+	{
+		name: "consistency proof ignores the old root", invariant: "I4 (Merkle epoch roots)",
+		file: "internal/proof/heads.go",
+		old:  "if !bytes.Equal(was, oldRoot) || !bytes.Equal(is, root) {",
+		new:  "if len(was) == 0 || !bytes.Equal(is, root) {",
+		pkg:  "./internal/proof", run: "^TestConsistencyProofs$",
+	},
+	{
+		name: "consistency proof ignores the new root", invariant: "I4 (Merkle epoch roots)",
+		file: "internal/proof/heads.go",
+		old:  "if !bytes.Equal(was, oldRoot) || !bytes.Equal(is, root) {",
+		new:  "if !bytes.Equal(was, oldRoot) || len(is) == 0 {",
+		pkg:  "./internal/proof", run: "^TestConsistencyProofs$",
+	},
+	{
+		name: "consistency proof may be too short", invariant: "I4 (Merkle epoch roots)",
+		file: "internal/proof/heads.go",
+		old: `	if sn != 0 {
+		return merkleErr("proof shorter`,
+		new: `	if sn < 0 {
+		return merkleErr("proof shorter`,
+		pkg: "./internal/proof", run: "^TestConsistencyProofs$",
+	},
+	{
+		name: "head is believed without its signature", invariant: "I4 (Merkle epoch roots)",
+		file: "internal/proof/heads.go",
+		old:  "if d, err := h.Digest(); err != nil || !ed25519.Verify(pub, d, sig) {",
+		new:  "if d, err := h.Digest(); err != nil || len(d) == 0 || len(sig) == 0 {",
+		pkg:  "./internal/proof", run: "^TestEpochHeads$",
+	},
+	{
+		name: "two heads of one size are no contradiction", invariant: "I4 (Merkle epoch roots)",
+		file: "internal/proof/heads.go",
+		old:  "if h.Size == last.Size && !bytes.Equal(was, is) {",
+		new:  "if h.Size < 0 && !bytes.Equal(was, is) {",
+		pkg:  "./internal/proof", run: "^TestEpochHeads$",
+	},
+	{
+		name: "shorter log holds an old head", invariant: "I4 (Merkle epoch roots)",
+		file: "internal/proof/heads.go",
+		old: `	if h.Size > len(leaves) {
+`,
+		new: `	if h.Size > len(leaves) {
+		return nil
+	}
+	if h.Size > len(leaves) {
+`,
+		pkg: "./internal/proof", run: "^TestEpochHeads$",
+	},
+	{
+		name: "worker signs without a proof", invariant: "SP2 (verified before promoted)",
+		file: "internal/shadow/cosign.go",
+		old:  "if err := req.Head.Extends(known.Head, path); err != nil {",
+		new:  "if err := req.Head.Extends(known.Head, path); err != nil && len(path) > 9 {",
+		pkg:  "./internal/shadow", run: "^TestWorkerChecksTheProof$",
+	},
+	{
+		name: "worker lets the server begin again", invariant: "SP2 (verified before promoted)",
+		file: "internal/shadow/cosign.go",
+		old:  "if known, ok := k.heads.Heads[req.Head.Scope]; ok {",
+		new:  "if known, ok := k.heads.Heads[req.Head.Scope]; ok && req.From != 0 {",
+		pkg:  "./internal/shadow", run: "^TestWorkerChecksTheProof$",
+	},
+	{
+		name: "worker signs the heads of any server", invariant: "SP2 (verified before promoted)",
+		file: "internal/shadow/cosign.go",
+		old:  "if err := req.Head.Verify(k.Authority); err != nil {",
+		new:  "if err := req.Head.Verify(k.Authority); err != nil && req.Head.Size < 0 {",
+		pkg:  "./internal/shadow", run: "^TestWorkerChecksTheProof$",
+	},
+	{
+		name: "worker signs a head that it did not store", invariant: "SP2 (verified before promoted)",
+		file: "internal/shadow/cosign.go",
+		old:  "\tif err := k.rememberHead(req.Head); err != nil {",
+		new:  "\tif err := k.rememberHead(req.Head); err != nil && k.Log == nil {",
+		pkg:  "./internal/shadow", run: "^TestWorkerStoresHeadsFirst$",
+	},
+	{
+		name: "signature on another head counts", invariant: "SP2 (verified before promoted)",
+		file: "internal/shadow/cosign.go",
+		old:  "if err != nil || c.HeadDigest != want || c.WorkerID",
+		new:  `if err != nil || want == "" || c.WorkerID`,
+		pkg:  "./internal/shadow", run: "^TestServerChecksTheCosignature$",
+	},
+	{
+		name: "worker may stop to sign heads", invariant: "SP2 (verified before promoted)",
+		file: "internal/shadow/cosign.go",
+		old:  "} else if can || last != nil {",
+		new:  "} else if can && last != nil {",
+		pkg:  "./internal/shadow", run: "^TestWorkerCannotUnlearnToCosign$",
+	},
+	{
+		name: "promotion does not compare the history", invariant: "SP2 (verified before promoted)",
+		file: "internal/shadow/cosign.go",
+		old:  "if err := s.Head.Head.Holds(leaves); err != nil || s.Head.Head.Scope",
+		new:  "if err := s.Head.Head.Holds(leaves); err != nil && len(leaves) == 0 || s.Head.Head.Scope",
+		pkg:  "./internal/shadow", run: "^TestPromotionChecksTheHistory$",
+	},
+	{
+		name: "promotion of a verification that the verifier has not seen", invariant: "SP2 (verified before promoted)",
+		file: "internal/shadow/cosign.go",
+		old:  `	return again("its verifier has not seen this verification")`,
+		new:  "\treturn nil",
+		pkg:  "./internal/shadow", run: "^TestPromotionChecksTheHistory$",
+	},
+	{
+		name: "session stays verified without a signed head", invariant: "SP2 (verified before promoted)",
+		file: "internal/shadow/verify.go",
+		old: `		cur.State, cur.Witness = StateOpen, nil
+		return m.event(cur, "head_refused"`,
+		new: `		return m.event(cur, "head_refused"`,
+		pkg: "./internal/server", run: "^TestShadowVerifierForgeries$",
+	},
+	{
+		name: "profile without limits starts", invariant: "SP5 (isolation)",
+		file: "cmd/seigo/verifier_cmd.go",
+		old: `	if unlimited {
+`,
+		new: `	if unlimited || err != nil {
+`,
+		pkg: "./cmd/seigo", run: "^TestProfileNeedsLimitsOrAFlag$",
+	},
+	{
+		name: "profile hides that there are no limits", invariant: "SP5 (isolation)",
+		file: "internal/shadow/sandbox.go",
+		old: `		if !p.Limited() {
+`,
+		new: `		if !p.Limited() && p.loopback != p.loopback {
+`,
+		pkg: "./internal/shadow", run: "^TestUnshareLoopbackArgv$",
+	},
+	{
+		name: "unreadable limits mean none", invariant: "SP5 (isolation)",
+		file: "internal/shadow/netns.go",
+		old: `	case args[1] != unlimited:
+`,
+		new: `	case args[1] == "":
+`,
+		pkg: "./internal/shadow", run: "^TestInitSandboxFailsClosed$",
+	},
+	{
+		name: "limits do not reach the command", invariant: "SP5 (isolation)",
+		file: "internal/shadow/sandbox.go",
+		old: `		if p.limits != nil {
+			limits = `,
+		new: `		if p.limits != nil && p.loopback != p.loopback {
+			limits = `,
+		pkg: "./internal/shadow", run: "^TestUnshareLoopbackArgv$",
+	},
+	{
+		name: "command starts without one of its limits", invariant: "SP5 (isolation)",
+		file: "internal/shadow/cgroup.go",
+		old: `			return fmt.Errorf("%w: no limit %s: %w", errSandbox, l.file, err)
+`,
+		new: `			continue
+`,
+		pkg: "./internal/shadow", run: "^TestCommandLimits$",
+	},
+	{
+		name: "worker moves out of a cgroup with others", invariant: "SP5 (isolation)",
+		file: "internal/shadow/cgroup.go",
+		old:  "if strings.TrimSpace(string(raw)) != strconv.Itoa(pid) {",
+		new:  `if strings.TrimSpace(string(raw)) == "" {`,
+		pkg:  "./internal/shadow", run: "^TestDelegatedCgroups$",
+	},
+	{
+		name: "missing cgroup controller goes unseen", invariant: "SP5 (isolation)",
+		file: "internal/shadow/cgroup.go",
+		old:  "if !slices.Contains(strings.Fields(string(raw)), c) {",
+		new:  "if !slices.Contains(strings.Fields(string(raw)), c) && c == \"\" {",
+		pkg:  "./internal/shadow", run: "^TestDelegatedCgroups$",
+	},
+	{
+		name: "filter reads the calls of another processor", invariant: "SP5 (isolation)",
+		file: "internal/shadow/seccomp.go",
+		old:  "{code: bpfEqual, jt: 1, k: p.audit}, end(seccompKill)",
+		new:  "{code: bpfEqual, jt: 1, k: p.audit}, end(seccompAllow)",
+		pkg:  "./internal/shadow", run: "^TestSystemCallFilter$",
+	},
+	{
+		name: "filter forgets the second table of calls", invariant: "SP5 (isolation)",
+		file: "internal/shadow/seccomp.go",
+		old: `	if p.x32 {
+`,
+		new: `	if p.x32 && arch == "" {
+`,
+		pkg: "./internal/shadow", run: "^TestSystemCallFilter$",
+	},
+	{
+		name: "command makes namespaces with clone", invariant: "SP5 (isolation)",
+		file: "internal/shadow/seccomp.go",
+		old:  "{code: bpfAnySet, jf: 1, k: cloneNamespaces}",
+		new:  "{code: bpfAnySet, jf: 1, k: cloneNamespaces &^ 0x10000000}",
+		pkg:  "./internal/shadow", run: "^TestSystemCallFilter$",
+	},
+	{
+		name: "command makes namespaces with clone3", invariant: "SP5 (isolation)",
+		file: "internal/shadow/seccomp.go",
+		old:  "{code: bpfEqual, jf: 1, k: callClone3}, end(errNoSys)",
+		new:  "{code: bpfEqual, jf: 1, k: callClone3}, end(seccompAllow)",
+		pkg:  "./internal/shadow", run: "^TestSystemCallFilter$",
+	},
+	{
+		name: "command opens a socket to the host of the machine", invariant: "SP5 (isolation)",
+		file: "internal/shadow/seccomp.go",
+		old:  "end(errNoFamily), end(seccompAllow)",
+		new:  "end(seccompAllow), end(seccompAllow)",
+		pkg:  "./internal/shadow", run: "^TestSystemCallFilter$",
+	},
+	{
+		name: "processor without a filter starts commands", invariant: "SP5 (isolation)",
+		file: "internal/shadow/seccomp.go",
+		old: `	if !ok {
+		return nil, fmt.Errorf("no system call filter for the processor %s", arch)
+	}
+`,
+		new: "\tif !ok {\n\t\t_ = fmt.Sprint()\n\t}\n",
+		pkg: "./internal/shadow", run: "^TestSystemCallFilter$",
+	},
+	{
+		name: "programs get the open files of the worker", invariant: "SP5 (isolation)",
+		file: "internal/shadow/fds.go",
+		old:  "err == nil && fd > 2 {",
+		new:  "err == nil && fd > 2000 {",
+		pkg:  "./internal/shadow", run: "^TestProgramsGetNoOpenFiles$",
+	},
+	{
+		name: "seatbelt allows what it does not name", invariant: "SP5 (isolation)",
+		file: "internal/shadow/seatbelt.go",
+		old: `(deny default)
+`,
+		new: `(allow default)
+`,
+		pkg: "./internal/shadow", run: "^TestSeatbeltArgv$",
+	},
+	{
+		name: "seatbelt lets a command write everywhere it reads", invariant: "SP5 (isolation)",
+		file: "internal/shadow/seatbelt.go",
+		old:  `allow("file-read* process-exec file-map-executable", append`,
+		new:  `allow("file-read* file-write* process-exec file-map-executable", append`,
+		pkg:  "./internal/shadow", run: "^TestSeatbeltArgv$",
 	},
 }
 

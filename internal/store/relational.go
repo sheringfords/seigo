@@ -164,10 +164,11 @@ type RelationalStore interface {
 	RenewLeaderLease(ctx context.Context, name, owner string, epoch uint64, ttl time.Duration, now time.Time) (Leadership, bool, error)
 	ReleaseLeaderLease(ctx context.Context, name, owner string, epoch uint64, now time.Time) error
 	GetLeaderLease(ctx context.Context, name string) (Leadership, bool, error)
-	// BumpLeaderAuthorityIncarnation raises the incarnation of name by at least
+	// BeginLife raises the incarnation of name by at least
 	// one, and to no less than now in milliseconds. A database that was restored
 	// from a backup therefore does not give out again the numbers that it forgot.
-	BumpLeaderAuthorityIncarnation(ctx context.Context, name string, now time.Time) (uint64, error)
+	// It has a new random nonce.
+	BeginLife(ctx context.Context, name string, now time.Time) (Life, error)
 
 	// Async transactional webhook outbox table (webhook_outbox)
 	EnqueueWebhookOutbox(ctx context.Context, row OutboxRow) error

@@ -8,6 +8,7 @@ package model
 import (
 	"fmt"
 	"strings"
+	"time"
 
 	"gopkg.in/yaml.v3"
 )
@@ -62,6 +63,22 @@ const (
 	DefaultRequireApproval = "require_approval"
 	DefaultAllow           = "allow"
 )
+
+// The names of the rate limits that one action can have: of its target's policy
+// and of the global circuit_breaker block.
+const (
+	TargetLimit  = "target"
+	BreakerLimit = "breaker"
+)
+
+// RateLimit allows Max calls of Action in any Window. Limits of the same action
+// with different names have places of their own.
+type RateLimit struct {
+	Name   string
+	Action string
+	Max    int
+	Window time.Duration
+}
 
 // CircuitLimit is a circuit breaker's limit on the runs whose outcome is
 // unknown. Scope is an action name, a prefix ending in "*", or "" for all.

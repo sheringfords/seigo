@@ -118,6 +118,7 @@ seigo evidence <keygen|sign> [flags]
   well it does. See [rules](shadow-rules.md).
 - `seigo shadow settle` ends a promotion that cannot finish. See [database
   changes](shadow-databases.md#when-a-promotion-cannot-finish).
-- `seigo verifier serve --sandbox-profile unshare` needs `--allow-sockets-exposed`
-  below Landlock ABI 9, and `--allow-files-exposed` as well without Landlock. See
+- `seigo verifier serve --sandbox-profile unshare` limits each command with a delegated
+  cgroup. Without one it needs `--allow-no-limits`, and so does `--sandbox-profile seatbelt`
+  on macOS. `--allow-files-exposed` and `--allow-sockets-exposed` have no effect any more. See
   [remote workers](remote-worker-profile.md).

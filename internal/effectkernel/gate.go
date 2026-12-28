@@ -55,7 +55,7 @@ func (k *Kernel) admit(ctx context.Context, run store.RunRecord, call Call, req 
 
 // recheck makes the checks again that a new run passed before it was created.
 func (k *Kernel) recheck(ctx context.Context, run store.RunRecord, call Call, t Terms) *Outcome {
-	if err := k.Guards.CheckIdentityAndEpoch(k.guardRequest(run, t), t.Guard); err != nil {
+	if err := k.Guards.CheckIdentityAndEpoch(k.guardRequest(ctx, run, t), t.Guard); err != nil {
 		return &Outcome{Kind: GuardRefused, Run: run, Terms: t, Err: err}
 	}
 	if ref := call.Check(ctx, run); ref != nil {
@@ -65,8 +65,9 @@ func (k *Kernel) recheck(ctx context.Context, run store.RunRecord, call Call, t 
 }
 
 // guardRequest is what a run was admitted with.
-func (k *Kernel) guardRequest(run store.RunRecord, t Terms) guard.Request {
+func (k *Kernel) guardRequest(ctx context.Context, run store.RunRecord, t Terms) guard.Request {
 	req := guard.RestoreFromRun(run, t.Resource, k.Owner)
+	req.Context = ctx
 	if req.AgentID == "" {
 		req.AgentID = t.Agent
 	}
@@ -169,7 +170,7 @@ func (k *Kernel) end(ctx context.Context, out Outcome, actor, why string) Outcom
 // lastGate looks once more at what can have changed since the admission, while
 // nobody else can send the run.
 func (k *Kernel) lastGate(ctx context.Context, run store.RunRecord, call Call, t Terms) *admission.Refusal {
-	if err := k.Guards.CheckQuarantine(k.guardRequest(run, t)); err != nil {
+	if err := k.Guards.CheckQuarantine(k.guardRequest(ctx, run, t)); err != nil {
 		return &admission.Refusal{Code: CodeQuarantined, Detail: err.Error()}
 	}
 	return call.Gate(ctx, run)

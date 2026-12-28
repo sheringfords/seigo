@@ -10,7 +10,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"strconv"
 	"strings"
 	"time"
 
@@ -49,7 +48,7 @@ type approvalTokenPayload struct {
 	Typ                  string `json:"typ"`
 	RunID                string `json:"run_id"`
 	InputHash            string `json:"input_hash"`
-	AuthorityIncarnation string `json:"authority_incarnation"` // decimal uint64
+	AuthorityIncarnation string `json:"authority_incarnation"` // number-nonce
 	Approver             string `json:"approver"`
 	JTI                  string `json:"jti"`
 	IssuedAt             string `json:"iat"`
@@ -87,7 +86,7 @@ func (s *Server) mintApprovalToken(ctx context.Context, run store.RunRecord, app
 	if ttl > approvalTokenMaxTTL {
 		ttl = approvalTokenMaxTTL
 	}
-	incarnation, err := s.authority.Current(ctx)
+	incarnation, err := s.authority.Life(ctx)
 	if err != nil {
 		return "", approvalTokenPayload{}, err
 	}
@@ -98,7 +97,7 @@ func (s *Server) mintApprovalToken(ctx context.Context, run store.RunRecord, app
 	now := s.now().UTC()
 	p := approvalTokenPayload{
 		V: 1, Typ: approvalTokenType, RunID: run.ID, InputHash: run.InputHash,
-		AuthorityIncarnation: strconv.FormatUint(incarnation, 10),
+		AuthorityIncarnation: incarnation.String(),
 		Approver:             approver, JTI: jti,
 		IssuedAt: now.Format(time.RFC3339Nano), ExpiresAt: now.Add(ttl).Format(time.RFC3339Nano),
 		KeyID: s.identity.KeyID,
@@ -144,7 +143,7 @@ func (s *Server) verifyApprovalToken(ctx context.Context, token string, run stor
 		return p, fmt.Errorf("%w: payload: %v", errApprovalToken, err)
 	}
 	// Whether a token was spent is known only to the incarnation that issued it.
-	incarnation, err := s.authority.Current(ctx)
+	incarnation, err := s.authority.Life(ctx)
 	if err != nil {
 		return p, err
 	}
@@ -157,7 +156,7 @@ func (s *Server) verifyApprovalToken(ctx context.Context, token string, run stor
 		return p, fmt.Errorf("%w: token was issued for another run", errApprovalToken)
 	case p.InputHash != run.InputHash:
 		return p, fmt.Errorf("%w: run inputs changed since the token was issued", errApprovalToken)
-	case p.AuthorityIncarnation != strconv.FormatUint(incarnation, 10):
+	case p.AuthorityIncarnation != incarnation.String():
 		return p, fmt.Errorf("%w: issued under another authority incarnation", errApprovalToken)
 	case p.Approver != actor:
 		return p, fmt.Errorf("%w: token was issued to another approver", errApprovalToken)

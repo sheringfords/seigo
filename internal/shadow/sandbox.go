@@ -21,9 +21,10 @@ import (
 
 // The runtimes a SandboxProfile knows.
 const (
-	SandboxDocker  = "docker"
-	SandboxPodman  = "podman"
-	SandboxUnshare = "unshare"
+	SandboxDocker   = "docker"
+	SandboxPodman   = "podman"
+	SandboxUnshare  = "unshare"
+	SandboxSeatbelt = "seatbelt"
 )
 
 // The networks that the unshare profile knows. Both are a new network
@@ -34,7 +35,8 @@ const (
 )
 
 // SandboxProfile runs each of a job's commands in isolation of its own: a new
-// container, or new Linux namespaces. It has no network. A replay, and one
+// container, new Linux namespaces, or a process that macOS confines. It has no
+// network. A replay, and one
 // copy on the worker's PostgreSQL server, go through a relay; see link.go.
 type SandboxProfile struct {
 	runtime  string
@@ -42,13 +44,15 @@ type SandboxProfile struct {
 	uid, gid int
 	// loopback, for unshare: programs in the sandbox can reach each other.
 	loopback bool
-	// confined, for unshare: Landlock hides this machine's files, except those
-	// of the system and in readable.
-	confined bool
+	// readable, for unshare and seatbelt, are directories of this machine that a
+	// command can read, besides those of the system.
 	readable []string
+	// limits, for unshare, are where each command gets a cgroup. nil: there are no
+	// limits.
+	limits *cgroups
 	// landlock is the version of Landlock (ABI) that this kernel has, or 0.
 	landlock int
-	// helper is the program and arguments that end in InitSandbox.
+	// helper is the program and arguments that end in StartSandbox.
 	helper []string
 	// linker is the seigo program that ends in LinkSandbox, or "": then noLink
 	// says why there is no relay.
@@ -59,11 +63,12 @@ type SandboxProfile struct {
 	Secrets []string
 }
 
-// UseNamespaceHelper sets how the unshare profile starts InitSandbox, which
-// checks the network of every sandbox from the inside, and which network it
-// gives.
+// UseNamespaceHelper sets how the unshare profile starts StartSandbox, and which
+// network it gives.
 func (p *SandboxProfile) UseNamespaceHelper(network string, helper ...string) error {
 	switch {
+	case p.runtime == SandboxSeatbelt:
+		return errors.New("the seatbelt profile has no network at all")
 	case p.runtime != SandboxUnshare:
 		return fmt.Errorf("the %s profile always has a network of its own, with nothing but loopback", p.runtime)
 	case network != NetworkNone && network != NetworkLoopback:
@@ -72,7 +77,6 @@ func (p *SandboxProfile) UseNamespaceHelper(network string, helper ...string) er
 		return errors.New("the unshare profile needs its helper program")
 	}
 	p.loopback, p.helper, p.landlock = network == NetworkLoopback, helper, landlockABI()
-	p.confined = p.landlock > 0
 	return nil
 }
 
@@ -80,8 +84,11 @@ func (p *SandboxProfile) UseNamespaceHelper(network string, helper ...string) er
 // runs inside the sandbox.
 func (p *SandboxProfile) UseLinkHelper(program string) error {
 	p.linker, p.noLink = "", nil
-	if p.runtime != SandboxUnshare {
+	switch {
+	case p.container():
 		p.noLink = CheckLinkHelper(program)
+	case p.runtime == SandboxSeatbelt:
+		p.noLink = errors.New("the seatbelt profile has no network of its own that a relay could serve")
 	}
 	if p.noLink == nil && !filepath.IsAbs(program) {
 		p.noLink = fmt.Errorf("%q is not an absolute path", program)
@@ -118,8 +125,15 @@ func NewSandboxProfile(runtime, image, goos string, uid, gid int) (*SandboxProfi
 		if goos != "linux" {
 			return nil, errors.New("the unshare profile needs Linux")
 		}
+	case SandboxSeatbelt:
+		if image != "" {
+			return nil, errors.New("the seatbelt profile uses this machine's files, not an image")
+		}
+		if goos != "darwin" {
+			return nil, errors.New("the seatbelt profile needs macOS")
+		}
 	default:
-		return nil, fmt.Errorf("unknown sandbox profile %q: use docker, podman or unshare", runtime)
+		return nil, fmt.Errorf("unknown sandbox profile %q: use docker, podman, unshare or seatbelt", runtime)
 	}
 	if uid <= 0 || gid <= 0 {
 		// Candidates run with this ID, and the files they get belong to it.
@@ -128,11 +142,11 @@ func NewSandboxProfile(runtime, image, goos string, uid, gid int) (*SandboxProfi
 	return &SandboxProfile{runtime: runtime, image: image, uid: uid, gid: gid}, nil
 }
 
-// AllowRead lets the commands of the unshare profile read and execute what is
+// AllowRead lets the commands of the unshare and seatbelt profiles read and execute what is
 // in dirs, for tools that are not where the system keeps its own.
 func (p *SandboxProfile) AllowRead(dirs ...string) error {
 	for _, dir := range dirs {
-		if p.runtime != SandboxUnshare {
+		if p.container() {
 			return fmt.Errorf("the %s profile takes its tools from the image", p.runtime)
 		}
 		if info, err := os.Stat(dir); err != nil || !filepath.IsAbs(dir) || !info.IsDir() {
@@ -143,36 +157,51 @@ func (p *SandboxProfile) AllowRead(dirs ...string) error {
 	return nil
 }
 
-// FilesExposed reports that candidates can read what the worker's user can,
-// its key included. The unshare profile prevents that only with Landlock.
-func (p *SandboxProfile) FilesExposed() bool { return p.runtime == SandboxUnshare && !p.confined }
-
-// SocketsExposed reports that candidates can connect to the Unix sockets that
-// the worker's user can open. A socket has a path and is outside the network
-// namespace, so what listens there (the user's service manager, Docker, an SSH
-// agent) can act for the candidate outside the sandbox.
-func (p *SandboxProfile) SocketsExposed() bool {
-	return p.runtime == SandboxUnshare && (!p.confined || p.landlock < landlockSocketsABI)
+// container says that a container runtime makes the sandbox.
+func (p *SandboxProfile) container() bool {
+	return p.runtime == SandboxDocker || p.runtime == SandboxPodman
 }
+
+// UseLimits makes every command run with a limit on its processors, memory and
+// processes. A container always has limits. The unshare profile needs a delegated
+// cgroup, to which this process moves.
+func (p *SandboxProfile) UseLimits() error {
+	switch p.runtime {
+	case SandboxDocker, SandboxPodman:
+		return nil
+	case SandboxSeatbelt:
+		return errors.New("macOS has no limits that an ordinary user could set")
+	}
+	var err error
+	p.limits, err = ownCgroups()
+	return err
+}
+
+// Limited reports that no command can use up this machine.
+func (p *SandboxProfile) Limited() bool { return p.container() || p.limits != nil }
 
 // Isolation says in one line what the profile keeps from candidates on this
 // machine, and what it does not.
 func (p *SandboxProfile) Isolation() string {
-	if p.runtime != SandboxUnshare {
-		return "own network without a way out, hides this machine's files"
+	switch p.runtime {
+	case SandboxUnshare:
+		network := NetworkNone
+		if p.loopback {
+			network = NetworkLoopback
+		}
+		landlock := "no Landlock as a second barrier"
+		if p.landlock > 0 {
+			landlock = fmt.Sprintf("Landlock ABI %d", p.landlock)
+		}
+		limits := "2 processors, 512 MB and 256 processes for each command"
+		if !p.Limited() {
+			limits = "no limits: a command can use up this machine (serve needs --allow-no-limits)"
+		}
+		return "own network without a way out (" + network + "), own root directory that hides this machine's files and sockets, system call filter, " + landlock + "; " + limits
+	case SandboxSeatbelt:
+		return "no network and no sockets, hides this machine's files; no limits: a command can use up this machine and leave a process behind (serve needs --allow-no-limits)"
 	}
-	network := NetworkNone
-	if p.loopback {
-		network = NetworkLoopback
-	}
-	const sockets = "candidates can connect to Unix sockets that this user can open, which can be a way out"
-	switch {
-	case p.FilesExposed():
-		return "own network (" + network + "), but no Landlock: candidates can read what this user can (serve needs --allow-files-exposed and --allow-sockets-exposed), and " + sockets
-	case p.SocketsExposed():
-		return fmt.Sprintf("partly confined: own network (%s), and Landlock ABI %d hides this user's files, but not Unix sockets (that needs ABI %d; serve needs --allow-sockets-exposed): %s", network, p.landlock, landlockSocketsABI, sockets)
-	}
-	return fmt.Sprintf("own network without a way out (%s), and Landlock ABI %d hides this user's files and Unix sockets", network, p.landlock)
+	return "own network without a way out, hides this machine's files; 512 MB and 256 processes for each command"
 }
 
 // argv is the command that runs command in the directory work. A container is
@@ -182,25 +211,20 @@ func (p *SandboxProfile) Isolation() string {
 func (p *SandboxProfile) argv(name, work string, mounts, env, links, command []string) []string {
 	if len(links) > 0 {
 		program := p.linker
-		if p.runtime != SandboxUnshare {
+		if p.container() {
 			program = linkerInside
 		}
 		command = slices.Concat([]string{program, "verifier", "sandbox-link"}, links, []string{"--"}, command)
 	}
 	if p.runtime == SandboxUnshare {
-		// --kill-child ends everything in the PID namespace with unshare.
-		a := []string{SandboxUnshare, "--user", "--map-current-user", "--pid", "--fork", "--kill-child", "--mount-proc", "--net", "--ipc"}
-		network := NetworkNone
+		network, limits := NetworkNone, unlimited
 		if p.loopback || len(links) > 0 {
-			// The helper needs its namespace's CAP_NET_ADMIN to bring loopback
-			// up. It gives everything up before it starts the command.
-			network, a = NetworkLoopback, append(a, "--keep-caps")
+			network = NetworkLoopback
 		}
-		a = append(append(a, "--"), p.helper...)
-		if a = append(a, network); !p.confined {
-			return append(append(a, filesExposed, "--"), command...)
+		if p.limits != nil {
+			limits = "cgroup=" + filepath.Join(p.limits.dir, name)
 		}
-		a = append(a, filesConfined)
+		a := append(slices.Clone(p.helper), network, limits)
 		for _, dir := range append([]string{work}, mounts...) {
 			a = append(a, "rw="+dir)
 		}
@@ -211,6 +235,9 @@ func (p *SandboxProfile) argv(name, work string, mounts, env, links, command []s
 			a = append(a, "ro="+p.linker)
 		}
 		return append(append(a, "--"), command...)
+	}
+	if p.runtime == SandboxSeatbelt {
+		return seatbeltArgv(append([]string{work}, mounts...), p.readable, command)
 	}
 	a := []string{p.runtime, "run", "--rm", "--name=" + name, "--pull=never", "--network=none", "--cap-drop=ALL",
 		"--security-opt=no-new-privileges", "--read-only", "--tmpfs=/tmp:rw,nosuid,nodev,size=64m",
@@ -239,7 +266,7 @@ const linkerInside = "/seigo-link"
 // runtimeEnv is what the container runtime needs to find its images and its
 // service. The candidate does not get it.
 func (p *SandboxProfile) runtimeEnv() []string {
-	if p.runtime == SandboxUnshare {
+	if !p.container() {
 		return nil
 	}
 	var env []string
@@ -317,7 +344,7 @@ func (p *SandboxProfile) prepare(ctx context.Context, command []string, work str
 			links = append(links, linkServe+"="+socket)
 		}
 	}
-	if p.confined { // the usual HOME and TMPDIR are out of reach
+	if !p.container() { // the usual HOME and TMPDIR are out of reach
 		tmp, err := dir("seigo-tmp-*")
 		if err != nil {
 			return s, err
@@ -341,6 +368,11 @@ func (p *SandboxProfile) prepare(ctx context.Context, command []string, work str
 	name := "seigo-verifier-" + suffix
 	s.argv, s.env = p.argv(name, work, mounts, names, links, command), append(s.env, p.runtimeEnv()...)
 	s.end = append(s.end, func() error { return p.remove(ctx, name) })
+	if p.limits != nil {
+		if err := p.limits.create(name); err != nil {
+			return s, err
+		}
+	}
 	return s, nil
 }
 
@@ -421,9 +453,13 @@ func (p *SandboxProfile) serve(ctx context.Context, command []string, work strin
 		}}, nil
 }
 
-// remove ends the container. Killing the program that started it does not.
+// remove ends the container, which killing the program that started it does not, or
+// the cgroup.
 func (p *SandboxProfile) remove(ctx context.Context, name string) error {
-	if p.runtime == SandboxUnshare {
+	if p.limits != nil {
+		return p.limits.remove(name)
+	}
+	if !p.container() {
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
@@ -458,7 +494,7 @@ func (p *SandboxProfile) Check(ctx context.Context, dir string) error {
 	if err := p.tryLink(ctx, dir); err != nil {
 		p.linker, p.noLink = "", err
 	}
-	if !p.confined {
+	if p.container() {
 		return nil
 	}
 	for _, file := range p.Secrets {
@@ -499,7 +535,7 @@ func (p *SandboxProfile) start(ctx context.Context, dir string) error {
 	out := &tail{}
 	code, err := p.run(ctx, []string{"true"}, dir, nil, nil, out)
 	// 126 and 127: the container started, but the image has no "true".
-	if err == nil && (code == 0 || p.runtime != SandboxUnshare && (code == 126 || code == 127)) {
+	if err == nil && (code == 0 || p.container() && (code == 126 || code == 127)) {
 		return nil
 	}
 	why := strings.TrimSpace(string(out.b))

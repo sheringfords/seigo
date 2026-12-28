@@ -4,7 +4,9 @@ import (
 	"context"
 	"os"
 	"strings"
+	"time"
 
+	"github.com/sheringfords/seigo/internal/model"
 	"github.com/sheringfords/seigo/internal/proof"
 )
 
@@ -47,8 +49,12 @@ type Backend interface {
 	// it is bound to is unchanged. Otherwise it returns ErrClaimSpent,
 	// ErrClaimMismatch or ErrLeaseLost and changes nothing.
 	UseDispatch(ctx context.Context, id *proof.Identity, u DispatchUse, evs ...proof.Event) error
-	// Incarnation returns the authority incarnation in force, 0 before the first.
-	Incarnation(ctx context.Context) (uint64, error)
+	// Life returns the authority incarnation in force, or the zero value before
+	// the first.
+	Life(ctx context.Context) (Life, error)
+	// Clock returns the time that all processes on this store agree on. own is the
+	// caller's time, and the answer if they share its clock.
+	Clock(ctx context.Context, own time.Time) (time.Time, error)
 	RenewDispatchLease(ctx context.Context, runID, ownerID string, generation int64, leaseExpiresAt, updatedAt string) (bool, error)
 	CompleteDispatchedRun(ctx context.Context, ownerID string, generation int64, r RunRecord) error
 	// CompleteWithEvents is CompleteDispatchedRun that appends the signed
@@ -64,6 +70,9 @@ type Backend interface {
 	// and DISPATCHED), by ID, beginning after afterID ("" for the first page).
 	ListOpenRuns(ctx context.Context, afterID string, limit int) ([]RunRecord, error)
 	CountRunsSince(ctx context.Context, actionName, sinceUTC string) (int, error)
+	// ReserveRate is documented at policy.Runs. The window is on the clock of the
+	// database where servers can have clocks of their own.
+	ReserveRate(ctx context.Context, l model.RateLimit, now time.Time) (used int, ok bool, err error)
 	CountOpenUncertain(ctx context.Context, actionName string) (int, error)
 	AppendEvent(ctx context.Context, id *proof.Identity, ev proof.Event) (proof.Event, error)
 	Reconcile(ctx context.Context, id *proof.Identity, r RunRecord, ev proof.Event) error
@@ -71,8 +80,10 @@ type Backend interface {
 	ClaimAbsentRetry(ctx context.Context, id *proof.Identity, runID string, dispatchPID int, updatedAt string, maxRetries int, probeEv proof.Event) (bool, error)
 	ClaimAbsentRetryLease(ctx context.Context, id *proof.Identity, runID, ownerID, leaseExpiresAt, updatedAt string, maxRetries int, probeEv proof.Event) (int64, bool, error)
 	ListEvents(ctx context.Context, runID string) ([]proof.Event, error)
-	LatestEventID(ctx context.Context) (int64, error)
-	ListEventsSince(ctx context.Context, afterID int64, limit int) ([]StoredEvent, error)
+	// LatestEvent and ListEventsSince read the events of all runs in one order,
+	// in which none is skipped, however late its transaction commits.
+	LatestEvent(ctx context.Context) (EventCursor, error)
+	ListEventsSince(ctx context.Context, after EventCursor, limit int) ([]StoredEvent, error)
 	// Ping asks the database for nothing but an answer. CheckHealth reads all
 	// of it: it counts the rows and checks their integrity.
 	Ping(ctx context.Context) error

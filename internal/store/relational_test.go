@@ -184,17 +184,18 @@ func runRelational50GoroutineSuite(t *testing.T, rel RelationalStore) {
 	if leaderWins.Load() != 1 {
 		t.Fatalf("expected strictly 1 leader winner, got %d", leaderWins.Load())
 	}
-	inc, err := rel.BumpLeaderAuthorityIncarnation(ctx, leaderName, time.Now().UTC())
-	if err != nil || inc < 2 {
-		t.Fatalf("expected authority_incarnation >= 2, got %d err=%v", inc, err)
+	life, err := rel.BeginLife(ctx, leaderName, time.Now().UTC())
+	inc := life.Number
+	if err != nil || inc < 2 || len(life.Nonce) != 16 {
+		t.Fatalf("expected authority_incarnation >= 2 and a nonce, got %s err=%v", life, err)
 	}
 	// It never goes back or stands still, and is not below the clock.
 	for _, at := range []time.Time{time.Now().Add(time.Hour), time.Now(), time.Unix(0, 0)} {
-		next, err := rel.BumpLeaderAuthorityIncarnation(ctx, leaderName, at)
-		if err != nil || next <= inc || next < uint64(at.UnixMilli()) {
-			t.Fatalf("incarnation %d after %d at %v: %v", next, inc, at, err)
+		next, err := rel.BeginLife(ctx, leaderName, at)
+		if err != nil || next.Number <= inc || next.Number < uint64(at.UnixMilli()) || next.Nonce == life.Nonce {
+			t.Fatalf("incarnation %s after %s at %v: %v", next, life, at, err)
 		}
-		inc = next
+		life, inc = next, next.Number
 	}
 	if row, ok, err := rel.GetLeaderLease(ctx, leaderName); err != nil || !ok || row.AuthorityIncarnation != inc {
 		t.Fatalf("stored incarnation %+v %v %v, want %d", row, ok, err, inc)

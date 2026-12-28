@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/sheringfords/seigo/internal/admission"
 	"github.com/sheringfords/seigo/internal/engine"
@@ -171,7 +170,9 @@ func (s *Server) approveRun(w http.ResponseWriter, r *http.Request, id string, p
 	}
 	// A quarantined run, or one whose agent, parent run or saga is
 	// quarantined, is refused before a token is consumed.
-	if err := s.guards.CheckQuarantine(guard.RestoreFromRun(*run, run.ActionName, s.ownerID)); err != nil {
+	asked := guard.RestoreFromRun(*run, run.ActionName, s.ownerID)
+	asked.Context = r.Context()
+	if err := s.guards.CheckQuarantine(asked); err != nil {
 		writeGuardError(w, err)
 		return
 	}
@@ -504,12 +505,6 @@ func (s *Server) handleEventsSSE(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	// Tenant-scoped stream: events of runs the operator may not access are
-	// skipped. Each event names its run's tenant, so a stream keeps no state
-	// about the runs it has seen.
-	canSee := func(se store.StoredEvent) bool {
-		return s.canAccessRun(principal, store.RunRecord{TenantID: se.TenantID})
-	}
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
@@ -519,52 +514,46 @@ func (s *Server) handleEventsSSE(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
 
-	cursor, err := s.store.LatestEventID(r.Context())
+	run, cursor, err := s.joinTail(r.Context())
 	if err != nil {
 		return
 	}
+	defer run.leave()
 	_, _ = fmt.Fprintf(w, ": connected\n\n")
 	flusher.Flush()
 
-	const sseBatch, ssePoll = 100, 300 * time.Millisecond
-	wait := ssePoll
 	for {
+		events, changed, late, err := run.after(cursor)
+		if late { // this client took longer than the events are kept
+			events, err = readTail(r.Context(), s.store, cursor)
+		}
+		for _, ev := range events {
+			cursor = ev.cursor
+			// Tenant-scoped stream: events of runs the operator may not access are
+			// skipped. Each event names its run's tenant, so a stream keeps no
+			// state about the runs it has seen.
+			if s.canAccessRun(principal, store.RunRecord{TenantID: ev.tenant}) {
+				_, _ = fmt.Fprintf(w, "id: %d\ndata: %s\n\n", ev.id, ev.payload)
+			}
+		}
+		if err != nil {
+			errPayload, _ := json.Marshal(map[string]any{"error": s.hideError("read the events", err), "cursor": cursor.String()})
+			_, _ = fmt.Fprintf(w, "event: error\ndata: %s\n\n", errPayload)
+			flusher.Flush()
+			return
+		}
+		if len(events) > 0 {
+			flusher.Flush()
+		}
+		if late && len(events) > 0 {
+			changed = closedChan // read on
+		}
 		select {
 		case <-r.Context().Done():
 			return
 		case <-s.stopping:
 			return
-		case <-s.after(wait):
-			events, err := s.store.ListEventsSince(r.Context(), cursor, sseBatch)
-			if err != nil {
-				errPayload, _ := json.Marshal(map[string]any{"error": s.hideError("read the events", err), "cursor": cursor})
-				_, _ = fmt.Fprintf(w, "event: error\ndata: %s\n\n", errPayload)
-				flusher.Flush()
-				return
-			}
-			// A full batch may have more behind it: read on without waiting.
-			wait = ssePoll
-			if len(events) == sseBatch {
-				wait = 0
-			}
-			for _, se := range events {
-				cursor = se.ID
-				if !canSee(se) {
-					continue
-				}
-				se.Event.ActionName = proof.RedactTextSecrets(se.Event.ActionName)
-				se.Event.Summary = proof.RedactTextSecrets(se.Event.Summary)
-				if len(se.Event.Details) > 0 {
-					if m, ok := proof.RedactAny(se.Event.Details).(map[string]any); ok {
-						se.Event.Details = m
-					}
-				}
-				b, _ := json.Marshal(se)
-				_, _ = fmt.Fprintf(w, "id: %d\ndata: %s\n\n", se.ID, b)
-			}
-			if len(events) > 0 {
-				flusher.Flush()
-			}
+		case <-changed:
 		}
 	}
 }

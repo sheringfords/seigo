@@ -36,6 +36,21 @@ func freeAddr(t *testing.T) string {
 	return l.Addr().String()
 }
 
+func freeAddrPair(t *testing.T) (string, string) {
+	t.Helper()
+	l1, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l1.Close()
+	l2, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l2.Close()
+	return l1.Addr().String(), l2.Addr().String()
+}
+
 // The commands of the README's Quickstart, from "Do it yourself" to the
 // receipt, as one shell session with the real program. Only the two ports are
 // others, so that the test can run beside a real server.
@@ -50,7 +65,7 @@ func TestREADMEQuickstart(t *testing.T) {
 		t.Fatal(err)
 	}
 	var script strings.Builder
-	server, target := freeAddr(t), freeAddr(t)
+	server, target := freeAddrPair(t)
 	for _, title := range []string{"### 3. Start a local control plane", "### 4. Connect an agent harness", "### 5. Verify a signed receipt"} {
 		_, section, ok := strings.Cut(string(raw), title)
 		if !ok {

@@ -48,15 +48,17 @@ type DispatchUse struct {
 	Operation string
 	// Resource is the input hash of the run: what the call acts on, and how.
 	Resource string
-	// Incarnation is the life of the store in which the claim was made.
-	Incarnation uint64
+	// Life is the life of the store in which the claim was made.
+	Life Life
 }
 
 const (
-	incarnationSQL = `SELECT COALESCE(MAX(authority_incarnation), 0) FROM leader_leases WHERE name = '` + AuthorityLease + `'`
-	spendDispatch  = `UPDATE runs SET dispatch_spent = $3
+	// The life in the words of Life.String.
+	lifeSQL = `SELECT COALESCE(MAX(authority_incarnation || CASE authority_nonce WHEN '' THEN '' ELSE '-' || authority_nonce END), '0')
+		FROM leader_leases WHERE name = '` + AuthorityLease + `'`
+	spendDispatch = `UPDATE runs SET dispatch_spent = $3
 		WHERE id = $1 AND state = 'DISPATCHED' AND dispatch_owner = $2 AND dispatch_generation = $3
-		  AND dispatch_spent < $3 AND action_name = $4 AND input_hash = $5 AND (` + incarnationSQL + `) = $6`
+		  AND dispatch_spent < $3 AND action_name = $4 AND input_hash = $5 AND (` + lifeSQL + `) = $6`
 	whyNotSpent = `SELECT dispatch_spent, state, dispatch_owner, dispatch_generation FROM runs WHERE id = $1`
 )
 
@@ -70,7 +72,7 @@ func useDispatch(ctx context.Context, write func(context.Context, func(eventTx) 
 		return fmt.Errorf("%w: run %q has no dispatch claim", ErrLeaseLost, u.RunID)
 	}
 	return write(ctx, func(tx eventTx) error {
-		n, err := tx.exec(ctx, spendDispatch, u.RunID, u.Owner, u.Generation, u.Operation, u.Resource, int64(u.Incarnation))
+		n, err := tx.exec(ctx, spendDispatch, u.RunID, u.Owner, u.Generation, u.Operation, u.Resource, u.Life.String())
 		if err != nil {
 			return err
 		}
@@ -104,14 +106,6 @@ func useDispatch(ctx context.Context, write func(context.Context, func(eventTx) 
 	})
 }
 
-func incarnation(ctx context.Context, read shadowRunner) (uint64, error) {
-	var n int64
-	err := read(ctx, func(tx shadowTx) error {
-		return tx.query(ctx, incarnationSQL, func(scan func(...any) error) error { return scan(&n) })
-	})
-	return uint64(n), err
-}
-
 // UseDispatch implements Backend.
 func (s *Store) UseDispatch(ctx context.Context, id *proof.Identity, u DispatchUse, evs ...proof.Event) error {
 	return useDispatch(ctx, func(ctx context.Context, fn func(eventTx) error) error {
@@ -129,30 +123,19 @@ func (t sqliteEventTx) append(ctx context.Context, id *proof.Identity, ev proof.
 	return err
 }
 
-type pgEventTx struct{ pgShadowTx }
+type pgEventTx struct {
+	pgShadowTx
+	tx pgx.Tx
+}
 
 func (t pgEventTx) append(ctx context.Context, id *proof.Identity, ev proof.Event) error {
 	_, err := pgAppendEvent(ctx, t.tx, id, ev)
 	return err
 }
 
-// Incarnation implements Backend.
-func (s *Store) Incarnation(ctx context.Context) (n uint64, err error) {
-	err = retryBusy(ctx, func() error {
-		n, err = incarnation(ctx, s.shadowRead)
-		return err
-	})
-	return n, err
-}
-
 // UseDispatch implements Backend on PostgreSQL.
 func (p *PostgresStore) UseDispatch(ctx context.Context, id *proof.Identity, u DispatchUse, evs ...proof.Event) error {
 	return useDispatch(ctx, func(ctx context.Context, fn func(eventTx) error) error {
-		return pgx.BeginFunc(ctx, p.pool, func(tx pgx.Tx) error { return fn(pgEventTx{pgShadowTx{tx}}) })
+		return pgx.BeginFunc(ctx, p.pool, func(tx pgx.Tx) error { return fn(pgEventTx{pgShadowTx{tx}, tx}) })
 	}, id, u, evs)
-}
-
-// Incarnation implements Backend on PostgreSQL.
-func (p *PostgresStore) Incarnation(ctx context.Context) (uint64, error) {
-	return incarnation(ctx, p.shadowRead)
 }

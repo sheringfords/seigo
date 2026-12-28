@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"time"
 
+	"github.com/sheringfords/seigo/internal/model"
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/store"
 )
@@ -248,8 +250,12 @@ func (f *FaultyBackend) UseDispatch(ctx context.Context, id *proof.Identity, u s
 	return call0(f, "UseDispatch", u.RunID, func() error { return f.inner.UseDispatch(ctx, id, u, evs...) })
 }
 
-func (f *FaultyBackend) Incarnation(ctx context.Context) (uint64, error) {
-	return call1(f, "Incarnation", "", func() (uint64, error) { return f.inner.Incarnation(ctx) })
+func (f *FaultyBackend) Life(ctx context.Context) (store.Life, error) {
+	return call1(f, "Life", "", func() (store.Life, error) { return f.inner.Life(ctx) })
+}
+
+func (f *FaultyBackend) Clock(ctx context.Context, own time.Time) (time.Time, error) {
+	return f.inner.Clock(ctx, own)
 }
 
 func (f *FaultyBackend) RenewDispatchLease(ctx context.Context, runID, ownerID string, generation int64, leaseExpiresAt, updatedAt string) (bool, error) {
@@ -296,6 +302,10 @@ func (f *FaultyBackend) CountRunsSince(ctx context.Context, actionName, sinceUTC
 	return call1(f, "CountRunsSince", actionName, func() (int, error) { return f.inner.CountRunsSince(ctx, actionName, sinceUTC) })
 }
 
+func (f *FaultyBackend) ReserveRate(ctx context.Context, l model.RateLimit, now time.Time) (used int, ok bool, err error) {
+	return call2(f, "ReserveRate", l.Action, func() (int, bool, error) { return f.inner.ReserveRate(ctx, l, now) })
+}
+
 func (f *FaultyBackend) CountOpenUncertain(ctx context.Context, actionName string) (int, error) {
 	return call1(f, "CountOpenUncertain", actionName, func() (int, error) { return f.inner.CountOpenUncertain(ctx, actionName) })
 }
@@ -328,12 +338,12 @@ func (f *FaultyBackend) ListEvents(ctx context.Context, runID string) ([]proof.E
 	return call1(f, "ListEvents", runID, func() ([]proof.Event, error) { return f.inner.ListEvents(ctx, runID) })
 }
 
-func (f *FaultyBackend) LatestEventID(ctx context.Context) (int64, error) {
-	return call1(f, "LatestEventID", "", func() (int64, error) { return f.inner.LatestEventID(ctx) })
+func (f *FaultyBackend) LatestEvent(ctx context.Context) (store.EventCursor, error) {
+	return call1(f, "LatestEvent", "", func() (store.EventCursor, error) { return f.inner.LatestEvent(ctx) })
 }
 
-func (f *FaultyBackend) ListEventsSince(ctx context.Context, afterID int64, limit int) ([]store.StoredEvent, error) {
-	return call1(f, "ListEventsSince", "", func() ([]store.StoredEvent, error) { return f.inner.ListEventsSince(ctx, afterID, limit) })
+func (f *FaultyBackend) ListEventsSince(ctx context.Context, after store.EventCursor, limit int) ([]store.StoredEvent, error) {
+	return call1(f, "ListEventsSince", "", func() ([]store.StoredEvent, error) { return f.inner.ListEventsSince(ctx, after, limit) })
 }
 
 func (f *FaultyBackend) Ping(ctx context.Context) error {

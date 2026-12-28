@@ -183,6 +183,8 @@ type verifierHost struct {
 	tamper func(order, answer []byte) []byte
 	// spoil does the same to an order on its way to the worker.
 	spoil func(order []byte) []byte
+	// cosign, when set, answers a request to sign a head in the worker's place.
+	cosign http.HandlerFunc
 	// last is the last order as it was sent.
 	last struct {
 		contentType string
@@ -211,16 +213,23 @@ func (w *shadowWorld) withVerifier(extra ...string) *verifierHost {
 	// Between the two hosts, to look at the orders and to forge answers.
 	wire := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
-		if h.spoil != nil {
+		order := r.URL.Path == shadow.VerifierPath
+		if !order && h.cosign != nil {
+			h.cosign(rw, r)
+			return
+		}
+		if order && h.spoil != nil {
 			body = h.spoil(body)
 		}
 		r.Body, r.ContentLength = io.NopCloser(bytes.NewReader(body)), int64(len(body))
-		h.last.contentType, h.last.body = r.Header.Get("Content-Type"), body
+		if order {
+			h.last.contentType, h.last.body = r.Header.Get("Content-Type"), body
+		}
 		target, _ := url.Parse(h.direct)
 		proxy := httputil.NewSingleHostReverseProxy(target)
 		proxy.ErrorHandler = func(rw http.ResponseWriter, _ *http.Request, _ error) { rw.WriteHeader(502) }
 		proxy.ModifyResponse = func(resp *http.Response) error {
-			if h.tamper != nil {
+			if order && h.tamper != nil {
 				answer, _ := io.ReadAll(resp.Body)
 				answer = h.tamper(body, answer)
 				resp.Body, resp.ContentLength = io.NopCloser(bytes.NewReader(answer)), int64(len(answer))
@@ -348,6 +357,9 @@ func TestShadowExternalVerifier(t *testing.T) {
 		t.Fatalf("%s", r.raw)
 	}
 	w.unchanged(before)
+	if s := w.session(id); s.Head == nil || s.Head.Cosignature == nil || s.Head.Head.Size != len(s.Events) {
+		t.Fatalf("the worker did not sign the session's events: %+v", s.Head)
+	}
 
 	// What left this host: nothing that opens production.
 	for _, secret := range []string{shadowStripeKey, w.repo, w.db, w.opts.StateDir, shadowTokens["agent"], shadowTokens["operator"]} {
@@ -404,6 +416,13 @@ func TestShadowVerifierForgeries(t *testing.T) {
 	var genuine []byte
 	h.tamper = func(_, answer []byte) []byte { genuine = answer; return answer }
 	w.want(w.act("agent", id, "verify"), 200, shadow.StateVerified)
+
+	// It attests the run, but does not sign the history that the run belongs to.
+	h.cosign = func(rw http.ResponseWriter, _ *http.Request) { rw.WriteHeader(500) }
+	h.refused(id, "did not sign the head")
+	h.cosign = http.NotFound // as if it were of an older version
+	h.refused(id, "did not sign the head")
+	h.cosign = nil
 
 	h.tamper = func(_, _ []byte) []byte { return genuine }
 	h.refused(id, "answers another order") // a replayed attestation

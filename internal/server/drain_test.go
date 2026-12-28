@@ -121,7 +121,7 @@ func TestShutdownLetsCallsInFlightSettle(t *testing.T) {
 	if w.Code != http.StatusServiceUnavailable || w.Header().Get("Retry-After") == "" {
 		t.Fatalf("a request during the shutdown: %d %v", w.Code, w.Header())
 	}
-	if err := e.s.Sweep(context.Background(), store.Leadership{Owner: "o", Epoch: 1, ExpiresAt: e.s.now().Add(time.Minute)}); err == nil {
+	if err := e.s.Sweep(context.Background(), testLeadership(t, e.s.store)); err == nil {
 		t.Fatal("a sweep began during the shutdown")
 	}
 	select {

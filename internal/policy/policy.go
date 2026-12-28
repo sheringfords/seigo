@@ -67,9 +67,10 @@ type CircuitStatus struct {
 // Runs is what the limits need to know about other runs. A store implements it.
 type Runs interface {
 	CountOpenUncertain(ctx context.Context, actionName string) (int, error)
-	CountRunsSince(ctx context.Context, actionName, sinceUTC string) (int, error)
-	// UpdateKV runs fn with the current value, alone among all callers.
-	UpdateKV(ctx context.Context, namespace, key string, fn func(current []byte, exists bool) ([]byte, error)) error
+	// ReserveRate gives a call a place in the window of l that ends now, if one
+	// is free. However many callers come at once, no window of that length has
+	// more than l.Max. used is the number of places that others have.
+	ReserveRate(ctx context.Context, l model.RateLimit, now time.Time) (used int, ok bool, err error)
 }
 
 // EvaluateDeny evaluates only the deny_if rules of pol against params.
@@ -177,30 +178,8 @@ func EvaluateLimits(ctx context.Context, now time.Time, be Runs, actionName stri
 	}
 	limits := *breaker
 	limits.Default = model.DefaultAllow
-	_, err := EvaluateAt(ctx, now, be, actionName, &limits, params, false)
+	_, err := evaluateAt(ctx, now, be, model.BreakerLimit, actionName, &limits, params, false)
 	return err
-}
-
-// decodeStamps reads the admission times of a rate window as Unix nanoseconds.
-// Older versions wrote RFC 3339 strings of varying width, which do not sort as
-// text ("...05Z" is after "...05.5Z").
-func decodeStamps(raw []byte) ([]int64, error) {
-	var items []json.RawMessage
-	if err := json.Unmarshal(raw, &items); err != nil {
-		return nil, err
-	}
-	out := make([]int64, len(items))
-	for i, item := range items {
-		if json.Unmarshal(item, &out[i]) == nil {
-			continue
-		}
-		var ts time.Time
-		if err := json.Unmarshal(item, &ts); err != nil {
-			return nil, err
-		}
-		out[i] = ts.UnixNano()
-	}
-	return out, nil
 }
 
 // CircuitLimits returns the circuit breaker limits of pols for a run of
@@ -242,6 +221,10 @@ func EvaluateAt(
 	params map[string]any,
 	defaultRequireApproval bool,
 ) (Result, error) {
+	return evaluateAt(ctx, now, be, model.TargetLimit, actionName, pol, params, defaultRequireApproval)
+}
+
+func evaluateAt(ctx context.Context, now time.Time, be Runs, limit, actionName string, pol *model.PolicyConfig, params map[string]any, defaultRequireApproval bool) (Result, error) {
 	if pol == nil {
 		return Decide(nil, params, defaultRequireApproval)
 	}
@@ -270,59 +253,25 @@ func EvaluateAt(
 		return decided, err
 	}
 
-	// 3. Atomic sliding-window rate limit (serialized inside UpdateKV of the store
-	// so N concurrent callers with limit=1 admit at most 1).
+	// 3. The sliding-window rate limit.
 	if pol.MaxRunsPerWindow > 0 && strings.TrimSpace(pol.Window) != "" && be != nil {
 		win, err := time.ParseDuration(strings.TrimSpace(pol.Window))
 		if err != nil || win <= 0 {
 			return Result{Decision: DecisionCircuitOpen, Reason: "invalid policy window"},
 				fmt.Errorf("%w: invalid policy window %q", ErrCircuitBreakerOpen, pol.Window)
 		}
-		now = now.UTC()
-		since := now.Add(-win).UnixNano()
-		sinceDB := now.Add(-win).Format("2006-01-02T15:04:05.000000Z")
-		dbCount, dbErr := be.CountRunsSince(ctx, actionName, sinceDB)
-		if dbErr != nil {
-			return Result{Decision: DecisionCircuitOpen, Reason: fmt.Sprintf("rate limit check failed: %v", dbErr)},
-				fmt.Errorf("%w: %v", ErrCircuitBreakerOpen, dbErr)
+		inWindow, ok, err := be.ReserveRate(ctx, model.RateLimit{Name: limit, Action: actionName, Max: pol.MaxRunsPerWindow, Window: win}, now)
+		if err != nil {
+			return Result{Decision: DecisionCircuitOpen, Reason: fmt.Sprintf("rate limit check failed: %v", err)},
+				fmt.Errorf("%w: %v", ErrCircuitBreakerOpen, err)
 		}
-		var countInWin int
-		errRateExceeded := errors.New("rate_limit_exceeded")
-		rlErr := be.UpdateKV(ctx, "rate_limits", actionName, func(cur []byte, exists bool) ([]byte, error) {
-			var stamps []int64
-			if exists && len(cur) > 0 {
-				var err error
-				if stamps, err = decodeStamps(cur); err != nil {
-					return nil, err
-				}
-			}
-			active := make([]int64, 0, len(stamps)+1)
-			for _, ts := range stamps {
-				if ts >= since {
-					active = append(active, ts)
-				}
-			}
-			countInWin = len(active)
-			if dbCount > countInWin {
-				countInWin = dbCount
-			}
-			if countInWin >= pol.MaxRunsPerWindow {
-				return nil, errRateExceeded
-			}
-			active = append(active, now.UnixNano())
-			return json.Marshal(active)
-		})
-		if errors.Is(rlErr, errRateExceeded) {
-			reason := fmt.Sprintf("rate limit exceeded: %d runs in last %s (limit=%d)", countInWin, win, pol.MaxRunsPerWindow)
+		if !ok {
+			reason := fmt.Sprintf("rate limit exceeded: %d runs in last %s (limit=%d)", inWindow, win, pol.MaxRunsPerWindow)
 			return Result{
 				Decision:     DecisionCircuitOpen,
 				Reason:       reason,
-				RunsInWindow: countInWin,
+				RunsInWindow: inWindow,
 			}, fmt.Errorf("%w: %s", ErrCircuitBreakerOpen, reason)
-		}
-		if rlErr != nil {
-			return Result{Decision: DecisionCircuitOpen, Reason: fmt.Sprintf("rate limit check failed: %v", rlErr)},
-				fmt.Errorf("%w: %v", ErrCircuitBreakerOpen, rlErr)
 		}
 	}
 

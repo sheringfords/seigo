@@ -76,7 +76,7 @@ func postgresMigrationDB(t *testing.T) migrationDB {
 	}
 	t.Cleanup(func() { _ = pg.Close() })
 	return migrationDB{b: pg,
-		migrate: func(m ...migration) error { return migratePostgres(ctx, pg.pool, m) },
+		migrate: func(m ...migration) error { return migratePostgres(ctx, pg.pool.Pool, m) },
 		exec:    func(q string) error { _, err := pg.pool.Exec(ctx, q); return err },
 		count: func(q string) (n int) {
 			if err := pg.pool.QueryRow(ctx, q).Scan(&n); err != nil {

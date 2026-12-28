@@ -130,6 +130,10 @@ type DPoPReplayCache interface {
 
 type replayEntries map[string]int64
 
+// MaxServerSkew is how far apart the clocks of the servers on one store may be.
+// Within it, a proof is spent for all of them.
+const MaxServerSkew = 5 * time.Minute
+
 type dpopReplayCache struct {
 	backend   store.Backend
 	mu        sync.Mutex
@@ -152,6 +156,9 @@ func (c *dpopReplayCache) Consume(ctx context.Context, key string, expiresAt, no
 	if key == "" || !expiresAt.After(now) {
 		return ErrDPoPInvalid
 	}
+	// A server whose clock is behind still accepts this proof when the clock of
+	// another one says that it has ended. So no server forgets it that early.
+	expiresAt = expiresAt.Add(MaxServerSkew)
 	if c.backend == nil {
 		c.mu.Lock()
 		defer c.mu.Unlock()
