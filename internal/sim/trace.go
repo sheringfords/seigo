@@ -168,6 +168,12 @@ func (b *recordingBackend) ClaimDispatchLease(ctx context.Context, runID, from, 
 	return g, ok, err
 }
 
+func (b *recordingBackend) ClaimWithEvents(ctx context.Context, id *proof.Identity, c store.ClaimRequest) (int64, bool, error) {
+	g, ok, err := b.Backend.ClaimWithEvents(ctx, id, c)
+	b.observe(ctx, c.RunID, "ClaimWithEvents", err)
+	return g, ok, err
+}
+
 func (b *recordingBackend) CompleteDispatchedRun(ctx context.Context, owner string, gen int64, r store.RunRecord) error {
 	err := b.Backend.CompleteDispatchedRun(ctx, owner, gen, r)
 	b.observe(ctx, r.ID, "CompleteDispatchedRun", err)

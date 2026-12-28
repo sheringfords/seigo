@@ -1,0 +1,269 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"os"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/sheringfords/seigo/internal/proof"
+)
+
+// A claim and the decision to undo a saga exclude each other. Whoever undoes a
+// saga reads the runs of its steps and closes their operation keys, and whoever
+// claims a run reads whether its key is closed. Both reads would be out of date
+// if the two transactions could interleave (write skew), so both take the lock of
+// the key first: SQLite has one writer at a time, and PostgreSQL has an advisory
+// lock, which the claims share.
+
+// closedKeys is the namespace of the operation keys that are closed: no run that
+// has one is dispatched any more.
+const closedKeys = "closed_operation_keys"
+
+// ErrKeyClosed means that a run may not be sent, because the saga that it is a
+// step of is being undone or was.
+var ErrKeyClosed = errors.New("store: the operation key is closed: the saga of this call is being undone")
+
+// ClaimRequest is everything that a dispatch claim depends on.
+type ClaimRequest struct {
+	RunID     string
+	From      string // the state in which the run must be
+	Owner     string
+	ExpiresAt string
+	Now       string
+	Limits    []CircuitLimit
+	// Events are the evidence that the run may be sent. They are stored with the
+	// claim or not at all.
+	Events []proof.Event
+}
+
+func (c ClaimRequest) check() error {
+	if err := checkTransitionEvents(c.RunID, c.Events); err != nil {
+		return err
+	}
+	return ValidateRunTransition(c.From, StateDispatched)
+}
+
+// RunView reads runs inside the transaction of UpdateKVWithRuns. Until that ends,
+// no run that was read, and no other one with a key that was asked for, can be
+// claimed.
+type RunView interface {
+	RunByID(ctx context.Context, id string) (*RunRecord, error)
+	RunByKey(ctx context.Context, key string) (*RunRecord, error)
+	// CloseKey ends the dispatch of runs that have this operation key. by says
+	// for what.
+	CloseKey(ctx context.Context, key, by string) error
+}
+
+// ClaimDispatchLease implements Backend.
+func (s *Store) ClaimDispatchLease(ctx context.Context, runID, fromState, ownerID, leaseExpiresAt, updatedAt string, limits ...CircuitLimit) (int64, bool, error) {
+	return s.ClaimWithEvents(ctx, nil, ClaimRequest{RunID: runID, From: fromState, Owner: ownerID, ExpiresAt: leaseExpiresAt, Now: updatedAt, Limits: limits})
+}
+
+// ClaimWithEvents implements Backend.
+func (s *Store) ClaimWithEvents(ctx context.Context, id *proof.Identity, c ClaimRequest) (int64, bool, error) {
+	if err := c.check(); err != nil {
+		return 0, false, err
+	}
+	var gen int64
+	var claimed bool
+	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		gen, claimed = 0, false
+		var state string
+		if err := conn.QueryRowContext(ctx, `SELECT state FROM runs WHERE id = ?`, c.RunID).Scan(&state); errors.Is(err, sql.ErrNoRows) || err == nil && state != c.From {
+			return nil
+		} else if err != nil {
+			return err
+		}
+		if err := sqliteKeyOpen(ctx, conn, c.RunID); err != nil {
+			return err
+		}
+		if err := checkCircuit(c.Limits, sqliteCircuitCount(ctx, conn)); err != nil {
+			return err
+		}
+		res, err := conn.ExecContext(ctx, `
+UPDATE runs
+SET state = 'DISPATCHED',
+    dispatch_pid = ?,
+    dispatch_owner = ?,
+    dispatch_generation = dispatch_generation + 1,
+    lease_expires_at = ?,
+    updated_at = ?
+WHERE id = ? AND state = ?`,
+			os.Getpid(), c.Owner, c.ExpiresAt, c.Now, c.RunID, c.From,
+		)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n != 1 {
+			return nil
+		}
+		if err := conn.QueryRowContext(ctx, `SELECT dispatch_generation FROM runs WHERE id = ?`, c.RunID).Scan(&gen); err != nil {
+			return err
+		}
+		for _, ev := range c.Events {
+			if _, err := appendEvent(ctx, conn, id, ev); err != nil {
+				return err
+			}
+		}
+		claimed = true
+		return nil
+	})
+	if err != nil {
+		return 0, false, err
+	}
+	return gen, claimed, nil
+}
+
+const keyClosedSQL = `SELECT COUNT(*) FROM kv_state WHERE namespace = '` + closedKeys + `' AND key = (SELECT idempotency_key FROM runs WHERE id = $1)`
+
+func sqliteKeyOpen(ctx context.Context, conn *sql.Conn, runID string) error {
+	return keyOpen(runID, func(n *int) error {
+		return conn.QueryRowContext(ctx, dollarParam.ReplaceAllString(keyClosedSQL, "?$1"), runID).Scan(n)
+	})
+}
+
+func keyOpen(runID string, count func(*int) error) error {
+	var n int
+	if err := count(&n); err != nil {
+		return err
+	}
+	if n > 0 {
+		return fmt.Errorf("%w: run %s", ErrKeyClosed, runID)
+	}
+	return nil
+}
+
+// ClaimDispatchLease implements Backend on PostgreSQL.
+func (p *PostgresStore) ClaimDispatchLease(ctx context.Context, runID, fromState, ownerID, leaseExpiresAt, updatedAt string, limits ...CircuitLimit) (int64, bool, error) {
+	return p.ClaimWithEvents(ctx, nil, ClaimRequest{RunID: runID, From: fromState, Owner: ownerID, ExpiresAt: leaseExpiresAt, Now: updatedAt, Limits: limits})
+}
+
+// ClaimWithEvents implements Backend on PostgreSQL.
+func (p *PostgresStore) ClaimWithEvents(ctx context.Context, id *proof.Identity, c ClaimRequest) (gen int64, claimed bool, err error) {
+	if err := c.check(); err != nil {
+		return 0, false, err
+	}
+	tx, err := p.beginClaim(ctx, c.RunID)
+	if err != nil {
+		return 0, false, err
+	}
+	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+	if len(c.Limits) > 0 {
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, pgCircuitLock); err != nil {
+			return 0, false, err
+		}
+	}
+	err = tx.QueryRow(ctx, `
+UPDATE runs
+SET state = 'DISPATCHED',
+    dispatch_owner = $1,
+    dispatch_generation = dispatch_generation + 1,
+    lease_expires_at = $2,
+    updated_at = $3
+WHERE id = $4 AND state = $5
+RETURNING dispatch_generation`,
+		c.Owner, c.ExpiresAt, c.Now, c.RunID, c.From,
+	).Scan(&gen)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	// The run itself is DISPATCHED now, so it is left out of the count.
+	if err := checkCircuit(c.Limits, func(q string, args ...any) (n int, err error) {
+		args = append(args, c.RunID)
+		err = tx.QueryRow(ctx, fmt.Sprintf("%s AND id <> $%d", q, len(args)), args...).Scan(&n)
+		return n, err
+	}); err != nil {
+		return 0, false, err
+	}
+	for _, ev := range c.Events {
+		if _, err := pgAppendEvent(ctx, tx, id, ev); err != nil {
+			return 0, false, err
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return 0, false, err
+	}
+	return gen, true, nil
+}
+
+// pgLockKey is the transaction's lock of an operation key. READ COMMITTED: what
+// is read after it includes what the last holder committed.
+const (
+	pgLockKey      = `SELECT pg_advisory_xact_lock(hashtext('` + closedKeys + `'), hashtext($1))`
+	pgShareRunsKey = `SELECT pg_advisory_xact_lock_shared(hashtext('` + closedKeys + `'), hashtext(idempotency_key)) FROM runs WHERE id = $1`
+)
+
+// beginClaim begins the transaction of a claim and makes sure that the key of the
+// run stays open until it ends. The lock comes before every other one: whoever
+// undoes a saga waits for it while it holds other keys.
+func (p *PostgresStore) beginClaim(ctx context.Context, runID string) (pgx.Tx, error) {
+	tx, err := p.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	if err != nil {
+		return nil, err
+	}
+	if _, err = tx.Exec(ctx, pgShareRunsKey, runID); err == nil {
+		err = keyOpen(runID, func(n *int) error { return tx.QueryRow(ctx, keyClosedSQL, runID).Scan(n) })
+	}
+	if err != nil {
+		_ = tx.Rollback(context.WithoutCancel(ctx))
+		return nil, err
+	}
+	return tx, nil
+}
+
+type sqliteRunView struct {
+	conn *sql.Conn
+	now  string
+}
+
+func (v sqliteRunView) RunByID(ctx context.Context, id string) (*RunRecord, error) {
+	return scanRun(v.conn.QueryRowContext(ctx, selectRunSQL+` WHERE id = ?`, id))
+}
+
+func (v sqliteRunView) RunByKey(ctx context.Context, key string) (*RunRecord, error) {
+	return scanRun(v.conn.QueryRowContext(ctx, selectRunSQL+` WHERE idempotency_key = ?`, key))
+}
+
+func (v sqliteRunView) CloseKey(ctx context.Context, key, by string) error {
+	_, err := sqliteShadowTx{v.conn}.exec(ctx, closeKeySQL, key, by, v.now)
+	return err
+}
+
+const closeKeySQL = `INSERT INTO kv_state (namespace, key, value_json, updated_at) VALUES ('` + closedKeys + `', $1, $2, $3)
+	ON CONFLICT (namespace, key) DO NOTHING`
+
+type pgRunView struct {
+	tx  pgx.Tx
+	now string
+}
+
+func (v pgRunView) RunByID(ctx context.Context, id string) (*RunRecord, error) {
+	r, err := scanPGRun(v.tx.QueryRow(ctx, pgSelectRunSQL+` WHERE id = $1`, id))
+	if err != nil {
+		return nil, err
+	}
+	// Its key never changes, and its state counts only once the key is locked.
+	return v.RunByKey(ctx, r.IdempotencyKey)
+}
+
+func (v pgRunView) RunByKey(ctx context.Context, key string) (*RunRecord, error) {
+	if _, err := v.tx.Exec(ctx, pgLockKey, key); err != nil {
+		return nil, err
+	}
+	return scanPGRun(v.tx.QueryRow(ctx, pgSelectRunSQL+` WHERE idempotency_key = $1`, key))
+}
+
+func (v pgRunView) CloseKey(ctx context.Context, key, by string) error {
+	if _, err := v.tx.Exec(ctx, pgLockKey, key); err != nil {
+		return err
+	}
+	_, err := v.tx.Exec(ctx, closeKeySQL, key, by, v.now)
+	return err
+}

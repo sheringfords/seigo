@@ -175,7 +175,7 @@ func layerErrors(packages map[string]source, legacy map[string]string) []string 
 		// Only package permit claims a run or uses a claim. The others that name
 		// these methods implement or wrap the store.
 		if !slices.Contains([]string{"permit", "store", "dst", "sim"}, p) {
-			for _, use := range []string{".ClaimDispatchLease", ".ClaimAbsentRetryLease", ".UseDispatch"} {
+			for _, use := range []string{".ClaimDispatchLease", ".ClaimWithEvents", ".ClaimAbsentRetryLease", ".UseDispatch"} {
 				if pos := src.uses[use]; pos != "" {
 					out = append(out, fmt.Sprintf("%s: %s calls %s: claim through package permit", pos, p, use[1:]))
 				}

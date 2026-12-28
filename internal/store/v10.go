@@ -9,6 +9,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/sheringfords/seigo/internal/model"
+	"github.com/sheringfords/seigo/internal/proof"
 )
 
 // Migration v10 (Shadow Production): recorded read-only traffic, records of
@@ -101,6 +102,12 @@ var (
 type shadowTx interface {
 	exec(ctx context.Context, q string, args ...any) (int64, error)
 	query(ctx context.Context, q string, row func(scan func(...any) error) error, args ...any) error
+}
+
+// eventTx is a transaction that can also append signed events.
+type eventTx interface {
+	shadowTx
+	append(ctx context.Context, id *proof.Identity, ev proof.Event) error
 }
 
 var dollarParam = regexp.MustCompile(`\$(\d+)`)
