@@ -19,13 +19,13 @@ script runs in `.github/workflows/tlc.yml` on GitHub.
 
 | Claim | Evidence | Status |
 |---|---|---|
-| Run state machine safety (`spec/SeigoKernel.tla`, SHA-256 `7cac6c50…989648ad`; cfg `4ce23572…d285dff1`) | TLC over `spec/SeigoKernel.cfg` (2 runs, 2 workers, MaxRetries 1, RateLimit 2, MaxGen 3, DedupeRuns {r2}, Steps {s1, s2}, which are interchangeable) | **TLC: 10,759,796 distinct states, no error** (13 invariants, 3 action properties, deadlock check on). The Go mirror counts the same number with `SEIGO_MODEL_FULL=1`. |
-| APPA bit ledger (`spec/APPALedger.tla`, SHA-256 `6a4dce3d…aaf56c87`; cfg `03b1025e…5b85a35f`) | TLC over `spec/APPALedger.cfg` | **TLC: 166,366 distinct states, no error.** |
+| Run state machine safety (`spec/SeigoKernel.tla`, SHA-256 `bf9d77ee…e2c4a711`; cfg `4ce23572…d285dff1`) | TLC over `spec/SeigoKernel.cfg` (2 runs, 2 workers, MaxRetries 1, RateLimit 2, MaxGen 3, DedupeRuns {r2}, Steps {s1, s2}, which are interchangeable) | **TLC: 11,374,825 distinct states, no error** (13 invariants, 3 action properties, deadlock check on). The Go mirror counts the same number with `SEIGO_MODEL_FULL=1`. |
+| APPA bit ledger (`spec/APPALedger.tla`, SHA-256 `651a0482…7602210c`; cfg `501dca21…3147fd13`) | TLC over `spec/APPALedger.cfg` | **TLC: 799,849 distinct states, no error.** |
 | Multi-agent anomaly invariants (`spec/SeigoMultiAgent.tla`, SHA-256 `9087b5f1…637f941e`; cfg `9c3ed5fe…3a599f01`) | TLC over `spec/SeigoMultiAgent.cfg` (3 runs of which 2 tool runs, MaxEpoch 3, MaxContract 2, MaxPolicy 1, StrictEpochGuard FALSE) | **TLC: 10,418,694 distinct states, no error.** Contracts 1 and 2 announce the same version. |
 | Sagas (`spec/SeigoSaga.tla`, SHA-256 `138aa42f…ed53b7cd`): undo, repair of a region, pivots, retained steps, late inverses | TLC over `spec/SeigoSaga.cfg` (4 steps, a fan, one retained) and `spec/SeigoSagaPivot.cfg` (4 steps, one pivot, steps started out of order, 2 runs per step) | **TLC: 88,181 and 172,416 distinct states, no error** (8 invariants, `EndsStay`). |
-| Liveness under fairness | TLC over `SeigoKernelLive.cfg` (2 runs, 1 worker), `SeigoKernelLiveUndo.cfg` (1 run, 1 step), `SeigoSagaLive.cfg` (a chain of 3), `SeigoMultiAgentLive.cfg` (2 runs) | **No error**, 84,132, 726, 1,837 and 55,612 distinct states. What L1 to L4 and MA-L1 say, and what they assume: §2.27. |
-| Negative controls | the script removes one guard or one fairness condition of a spec at a time and requires TLC to reject it | **19 of 19 rejected**, by the invariant or the temporal property that the guard is for (`scripts/check_tlc.sh` names them). |
-| Runtime traces are steps of the specs | 11 kernel traces (server under faults, several replicas on SQLite and PostgreSQL, commits without an answer) and 18 multi-agent traces of the server's DST, as TLA+ modules (§2.27, §2.9) | **TLC: 29 of 29 accepted**, 4 of 4 false ones rejected. |
+| Liveness under fairness | TLC over `SeigoKernelLive.cfg` (2 runs, 1 worker), `SeigoKernelLiveUndo.cfg` (1 run, 1 step), `SeigoSagaLive.cfg` (a chain of 3), `SeigoMultiAgentLive.cfg` (2 runs) | **No error**, 89,721, 735, 1,837 and 55,612 distinct states. What L1 to L4 and MA-L1 say, and what they assume: §2.27. |
+| Negative controls | the script removes one guard or one fairness condition of a spec at a time and requires TLC to reject it | **24 of 24 rejected**, by the invariant or the temporal property that the guard is for (`scripts/check_tlc.sh` names them). |
+| Runtime traces are steps of the specs | 13 kernel traces (server under faults, several replicas on SQLite and PostgreSQL, commits without an answer, heartbeats that stop and approvals that never come) and 18 multi-agent traces of the server's DST, as TLA+ modules (§2.27, §2.9) | **TLC: 31 of 31 accepted**, 4 of 4 false ones rejected. |
 | Go transition tables equal the TLA+ relations | `store.TestTransitionTableMatchesTLASpec`, `tx.TestCompTransitionsMatchTLASpec`, `tx.TestSagaTablesMatchTLASpec` | Implementation check of text agreement. |
 | Go mirror of the multi-agent model | `linearize.TestMultiAgentModelExhaustive` | Default bound 2 runs (1 tool run): 184,578 states, five negative controls. `SEIGO_MODEL_FULL=1` explores the cfg bound. |
 
@@ -1451,7 +1451,21 @@ numbers only, without keys, callers or addresses.
 | **The `unshare` profile hides files, sockets with a path or an abstract name, and open files. It filters system calls and limits processors, memory and processes.** | `shadow.TestSandboxProfileLive`, `…SystemCallFilter`, `…DelegatedCgroups`, `…CommandLimits`, `…ProgramsGetNoOpenFiles` | Linux 7.3 on x86-64 in a virtual machine, with Landlock and without. Builds without the filter, the cgroup, the network namespace, read-only mounts or the loss of capabilities fail there. | On arm64 it was only compiled. Other kernels, distributions and systemd units: CI. No attack on the kernel was tried. |
 | **The `seatbelt` profile hides files, sockets, the network and other processes.** | `shadow.TestSeatbeltProfileLive`, `…SeatbeltArgv` | macOS 13 | No limits. CI has no macOS. |
 
-The suite has 838 mutants now.
+The suite had 838 mutants then.
+
+### 2.30 Timeouts, heartbeats, early data and wireless networks
+
+| Claim | Tests | Real or modeled | Limits |
+|---|---|---|---|
+| **A heartbeat extends the lease of its own owner and generation only**, while it lasts, and never beyond `attempt_deadline_at`. | `store.TestHeartbeatIsBoundToItsClaim`, `…HeartbeatOfARunWithoutLimits`, `…RenewalEndsWithTheAttempt`, `server.TestHeartbeatEndpoint`, `…HeartbeatStaysInItsTenant` | real, both databases | A worker proves its claim with an owner and a generation, which are no secret. The token of the caller is what protects the run. |
+| **A silent worker loses its claim while its request is on the way.** Its late answer is not recorded, and nothing is sent again before the attempt timeout and 5 seconds have passed since then. | `effectkernel.TestSilentWorkerIsFencedOut`, `…SilenceEndsTheClaimInItsOwnProcess`, `sim.TestStalledWorkerIsFencedOutInSimulation` | the kernel on both databases; the server in the simulation, on SQLite | The window is a time, not a bound on the delivery. |
+| **After its total deadline a run is not sent.** One that waits for an approval fails, one with an unknown outcome keeps it. | `effectkernel.TestTotalDeadline`, `server.TestApprovalEndsAtTheTotalDeadline`, `store.TestOverdueApprovalsAreListed` | real, both databases; the clock is set in the test | An attempt that began before the deadline may finish. `seigo proxy` for stdio has no total deadline. |
+| **These two steps are steps of the spec.** | `HeartbeatTimeout` and `ApprovalDeadlineExpire` in `SeigoKernel.tla`; `conformance.TestTimeoutsRefineKernelSpec` | TLC; real rows of both databases | A control that lets a heartbeat timeout end the quiescence is rejected (`heartbeat-ends-quiescence`). |
+| **A write from TLS early data leaves the store as it was**, row by row, and does not use up its DPoP proof. | `server.TestEarlyDataChangesNothing`, `…EarlyDataDoesNotUseUpAProof` | real, both databases | Seigo learns of early data only from the header that the proxy sets. |
+| **A client that disconnects never makes an outcome unknown.** Before the claim the key is free again, from the claim on the call is sent and recorded. | `server.TestDisconnectAroundTheClaim`, `effectkernel.TestCallerThatLeavesAroundTheClaim`, `server.TestCallerDisconnectDoesNotCancelTheWrite` | real, both databases; the connection ends at a point that the test chooses | If the claim itself takes longer than 10 seconds, it is given up, and the lease decides. |
+| **On a network whose late deliveries have a heavy tail, no operation is applied twice** if the target knows keys, or if `allow_timed_absent_retry` is off. | `sim.TestWirelessProfileNoDoubleExecution`, the same twice by `FaultTraceHash`; `dst.TestLateDeliveryHasAHeavyTail` | modeled: a delay from 5 seconds to 15 minutes, of which one in k is above k times 5 seconds | The test has a control: with the option on and a target without keys, the same seeds apply an operation twice. The numbers are not measurements of a network. |
+
+The suite has 853 mutants now.
 
 ## 3. Integration evidence
 

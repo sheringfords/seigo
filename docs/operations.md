@@ -127,6 +127,76 @@ targets:
 An entry is a method and a path with everything below it. List only what changes nothing at the target: many older APIs start work on a `GET`.
 A `POST` is accepted only if `read_only_routes` has it too. All other requests keep their own connection, every write among them.
 
+## Timeouts, heartbeats and deadlines
+
+A target and an action have three limits:
+
+```yaml
+targets:
+  render:
+    base_url: https://render.example.com
+    attempt_timeout: 5m
+    heartbeat_timeout: 20s
+    total_deadline: 24h
+```
+
+| Key | Question | Default | At the end |
+| :--- | :--- | :--- | :--- |
+| `attempt_timeout` | How long does one attempt wait for its answer? | 30s for a target, 60s for an action | The run is `UNCERTAIN` |
+| `heartbeat_timeout` | How long may the worker be silent? | none, no heartbeat is expected | The run is `UNCERTAIN`, and the claim is lost |
+| `total_deadline` | How long after its admission may a run still be sent? | none | A run that waits for an approval is `FAILED` |
+
+`timeout` is the older name of `attempt_timeout`. If both are set, they must be equal. A target allows at most 10 minutes for an attempt.
+`heartbeat_timeout` is at least 1 second and shorter than the attempt timeout. `total_deadline` is not shorter than the attempt timeout.
+
+**No limit proves that a request had no effect.** An `UNCERTAIN` run is not sent again because a limit passed. The quiescence window is the attempt
+timeout plus 5 seconds. It begins when the run becomes `UNCERTAIN`, and a short `heartbeat_timeout` does not shorten it.
+
+### Heartbeats
+
+Set `heartbeat_timeout` only if the worker behind the target sends heartbeats. Without them every call that takes longer ends as `UNCERTAIN`.
+
+1. Seigo sends `X-Seigo-Run-Id`, `X-Seigo-Dispatch-Owner` and `X-Seigo-Dispatch-Generation` with the call. A command of an action has them
+   as `SEIGO_RUN_ID`, `SEIGO_DISPATCH_OWNER` and `SEIGO_DISPATCH_GENERATION`.
+2. The worker calls `POST /v1/runs/{id}/heartbeat` with the token of the agent that made the run, or of an operator:
+
+   ```json
+   {"dispatch_owner": "srv-1", "dispatch_generation": 1}
+   ```
+
+3. The answer has `lease_expires_at` and `attempt_deadline_at`. No heartbeat extends the lease beyond the second one, which is the attempt
+   timeout, plus the time for the check, plus 30 seconds.
+4. The answer `409 lease_lost` means that the claim ended. The worker must stop: its result is not recorded any more.
+
+Send three heartbeats in each `heartbeat_timeout`. The process that sends the call does not send heartbeats for the worker. `seigo proxy` for
+MCP over stdio has only its `--timeout`, and knows neither heartbeats nor a total deadline.
+
+### The total deadline
+
+The sweep ends an overdue run that waits for an approval. An approval that comes later is refused with `total_deadline_passed`. An attempt that began
+before the deadline may finish. An `UNCERTAIN` run stays `UNCERTAIN` after the deadline and is not sent again: a probe or a person settles it.
+
+### Wi-Fi, 5G and late requests
+
+TCP repeats a lost segment after a time that doubles. RFC 6298 allows a limit of 60 seconds or more for that time, and Linux gives up only after about 15
+minutes. So a request can arrive long after its attempt timeout, and also after the quiescence window. **The window is a time on a clock, not
+a bound on delivery.** Only the target can make a second attempt safe: it recognises the `Idempotency-Key`, or it refuses an older
+`X-Seigo-Fence-Token`. Leave `allow_timed_absent_retry` off for a target that does neither. See [provider contracts](provider-contracts.md).
+
+A client that loses its connection to Seigo leaves one of two states:
+
+- Before the claim nothing is sent, and the run is `RETRYABLE_CONFLICT`. The same key works at once.
+- From the claim on Seigo sends the call and records its outcome. The same key gives the answer.
+
+Writes never share a connection with another request, because Go repeats a request with an `Idempotency-Key` by itself when a shared connection breaks.
+
+### TLS early data
+
+A request in TLS 1.3 early data (0-RTT) can be recorded and sent again by somebody else. Seigo itself accepts no early data. If a proxy in front
+of it does, the proxy must add `Early-Data: 1` (RFC 8470). Seigo then answers a write with `425 Too Early` before it reads a credential or changes
+the store, and the proxy or the client sends it again after the handshake. `GET`, `HEAD` and `OPTIONS` go on, and a read through `/proxy/` carries
+the header to the target. An MCP call is a `POST`, so it always gets the 425.
+
 ## What there is to keep
 
 | What | Where | Without it |
@@ -163,7 +233,7 @@ because the log is kept, and copied again as a whole, until a checkpoint succeed
 
 ## Schema version
 
-This version has schema version 19:
+This version has schema version 20:
 
 - 16 moves shadow sessions from `kv_state` into the tables `shadow_sessions` and `shadow_session_events`, in one
   transaction. Every signed event keeps its bytes.
@@ -172,6 +242,8 @@ This version has schema version 19:
   `rate_reservations`. On PostgreSQL it waits for the writers of runs.
 - 19 gives the authority incarnation its random part. All leases and approval tokens from before end with the
   next start, as with every start.
+- 20 adds the limits of a run to the table `runs`: `attempt_deadline_at`, `total_deadline_at`, `heartbeat_timeout_ms` and
+  `last_heartbeat_at`. Runs from before have none of them and go on as they were.
 
 Do not run an older server on the same database at the same time.
 

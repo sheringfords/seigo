@@ -202,7 +202,7 @@ The state machine, the multi-agent rules and the data-flow budget are model-chec
 
 | Spec / Suite | Scope | Verified Result |
 | :--- | :--- | :--- |
-| [spec/SeigoKernel.tla](spec/SeigoKernel.tla) | Bounded model (2 runs, 2 workers, 2 saga steps): run transitions, approvals, probes, compensation. That every run ends, on smaller bounds | 10,759,796 distinct states, 0 violations |
+| [spec/SeigoKernel.tla](spec/SeigoKernel.tla) | Bounded model (2 runs, 2 workers, 2 saga steps): run transitions, approvals, probes, compensation. That every run ends, on smaller bounds | 11,374,825 distinct states, 0 violations |
 | [spec/SeigoMultiAgent.tla](spec/SeigoMultiAgent.tla) | Bounded model (3 runs, 3 epochs): fencing, semantic snapshots, anomaly invariants | 10,418,694 distinct states, 0 violations |
 | [spec/SeigoSaga.tla](spec/SeigoSaga.tla) | Bounded model (4 steps): undo and repair of a saga, pivots, retained steps, inverses that arrive late | 260,597 distinct states in two shapes, 0 violations |
 | [spec/APPALedger.tla](spec/APPALedger.tla) | Bounded model (4 scopes): the bit budget adds up and never falls | 799,849 distinct states, 0 violations |
