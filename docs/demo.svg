@@ -1,235 +1,168 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 440" width="960" height="440" role="img" aria-label="Seigo animated demo: duplicate refund blocked, $50,000 refund denied in 1.6 microseconds, broken database migration caught in Shadow Production, and Ed25519 receipt verified offline.">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 420" width="1120" height="420" role="img" aria-label="Seigo core capabilities: Idempotent Execution, Deterministic Rules, Zero-Secret Broker, and Shadow Production.">
   <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#0b0e14"/>
-      <stop offset="100%" stop-color="#111622"/>
-    </linearGradient>
-    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0%" stop-color="#34d399"/>
-      <stop offset="100%" stop-color="#38bdf8"/>
+    <radialGradient id="backdrop" cx="22%" cy="18%" r="85%">
+      <stop offset="0%" stop-color="#1f1f22"/>
+      <stop offset="55%" stop-color="#0d0d0f"/>
+      <stop offset="100%" stop-color="#070708"/>
+    </radialGradient>
+    <linearGradient id="sheen" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.06"/>
+      <stop offset="45%" stop-color="#ffffff" stop-opacity="0.01"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0.04"/>
     </linearGradient>
     <style>
+      .sans { font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Helvetica, Arial, sans-serif; }
       .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
-      .sans { font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
-      .muted { fill: #64748b; }
-      .dim { fill: #94a3b8; }
-      .bright { fill: #f1f5f9; }
-      .green { fill: #34d399; }
-      .red { fill: #fb7185; }
-      .amber { fill: #fbbf24; }
-      .cyan { fill: #38bdf8; }
+      .title { fill: #f4f4f5; font-size: 15.5px; font-weight: 500; letter-spacing: -0.01em; }
+      .body { fill: #9e9ea4; font-size: 12px; font-weight: 400; }
+      .foot { fill: #d4d4d8; font-size: 11px; font-weight: 500; }
+      .line { fill: none; stroke: #e4e4e7; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+      .line-dim { fill: none; stroke: #a1a1aa; stroke-width: 1.25; stroke-linecap: round; stroke-linejoin: round; }
+      .accent-stroke { fill: none; stroke: #ff5e3a; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
+      .accent-fill { fill: #ff5e3a; }
 
-      /* Step 1: 0s - 12s (enters at 0.3s) */
-      .s1a { opacity: 0; animation: show1a 12s infinite; }
-      .s1b { opacity: 0; animation: show1b 12s infinite; }
-      .s1c { opacity: 0; animation: show1c 12s infinite; }
+      .pulse { animation: softPulse 4.5s ease-in-out infinite; }
+      .flow { stroke-dasharray: 6 6; animation: dashFlow 3.2s linear infinite; }
+      .spin-slow { transform-origin: 690px 268px; animation: slowRotate 28s linear infinite; }
+      .branch-dot { animation: branchPulse 3.6s ease-in-out infinite; }
 
-      /* Step 2: enters at 3.0s */
-      .s2a { opacity: 0; animation: show2a 12s infinite; }
-      .s2b { opacity: 0; animation: show2b 12s infinite; }
-
-      /* Step 3: enters at 6.0s */
-      .s3a { opacity: 0; animation: show3a 12s infinite; }
-      .s3b { opacity: 0; animation: show3b 12s infinite; }
-      .s3c { opacity: 0; animation: show3c 12s infinite; }
-
-      /* Step 4: enters at 9.0s */
-      .s4a { opacity: 0; animation: show4a 12s infinite; }
-      .s4b { opacity: 0; animation: show4b 12s infinite; }
-
-      /* Right-pane active stage pills */
-      .p1 { opacity: 0.32; animation: pill1 12s infinite; }
-      .p2 { opacity: 0.32; animation: pill2 12s infinite; }
-      .p3 { opacity: 0.32; animation: pill3 12s infinite; }
-      .p4 { opacity: 0.32; animation: pill4 12s infinite; }
-
-      /* Live counters on right pane */
-      .cnt1 { opacity: 0; animation: count1 12s infinite; }
-      .cnt2 { opacity: 0; animation: count2 12s infinite; }
-
-      /* Status banner states */
-      .st1 { opacity: 0; animation: banner1 12s infinite; }
-      .st2 { opacity: 0; animation: banner2 12s infinite; }
-      .st3 { opacity: 0; animation: banner3 12s infinite; }
-      .st4 { opacity: 0; animation: banner4 12s infinite; }
-
-      /* Bottom progress bar */
-      .prog { transform-origin: 24px 418px; animation: progress 12s linear infinite; }
-
-      /* Blinking cursor */
-      .cur { animation: blink 1s step-end infinite; }
-
-      @keyframes show1a { 0%,2% { opacity: 0; } 3%,96% { opacity: 1; } 99%,100% { opacity: 0; } }
-      @keyframes show1b { 0%,8% { opacity: 0; } 10%,96% { opacity: 1; } 99%,100% { opacity: 0; } }
-      @keyframes show1c { 0%,14% { opacity: 0; } 16%,96% { opacity: 1; } 99%,100% { opacity: 0; } }
-
-      @keyframes show2a { 0%,25% { opacity: 0; } 27%,96% { opacity: 1; } 99%,100% { opacity: 0; } }
-      @keyframes show2b { 0%,33% { opacity: 0; } 35%,96% { opacity: 1; } 99%,100% { opacity: 0; } }
-
-      @keyframes show3a { 0%,50% { opacity: 0; } 52%,96% { opacity: 1; } 99%,100% { opacity: 0; } }
-      @keyframes show3b { 0%,58% { opacity: 0; } 60%,96% { opacity: 1; } 99%,100% { opacity: 0; } }
-      @keyframes show3c { 0%,66% { opacity: 0; } 68%,96% { opacity: 1; } 99%,100% { opacity: 0; } }
-
-      @keyframes show4a { 0%,76% { opacity: 0; } 78%,96% { opacity: 1; } 99%,100% { opacity: 0; } }
-      @keyframes show4b { 0%,83% { opacity: 0; } 85%,96% { opacity: 1; } 99%,100% { opacity: 0; } }
-
-      @keyframes pill1 { 0%,2% { opacity: 0.32; } 3%,24% { opacity: 1; } 26%,100% { opacity: 0.45; } }
-      @keyframes pill2 { 0%,25% { opacity: 0.32; } 27%,49% { opacity: 1; } 51%,100% { opacity: 0.45; } }
-      @keyframes pill3 { 0%,50% { opacity: 0.32; } 52%,75% { opacity: 1; } 77%,100% { opacity: 0.45; } }
-      @keyframes pill4 { 0%,76% { opacity: 0.32; } 78%,96% { opacity: 1; } 99%,100% { opacity: 0.32; } }
-
-      @keyframes count1 { 0%,14% { opacity: 0; } 16%,67% { opacity: 1; } 68%,100% { opacity: 0; } }
-      @keyframes count2 { 0%,67% { opacity: 0; } 68%,96% { opacity: 1; } 99%,100% { opacity: 0; } }
-
-      @keyframes banner1 { 0%,2% { opacity: 0; } 3%,24% { opacity: 1; } 25%,100% { opacity: 0; } }
-      @keyframes banner2 { 0%,25% { opacity: 0; } 27%,49% { opacity: 1; } 50%,100% { opacity: 0; } }
-      @keyframes banner3 { 0%,50% { opacity: 0; } 52%,75% { opacity: 1; } 76%,100% { opacity: 0; } }
-      @keyframes banner4 { 0%,76% { opacity: 0; } 78%,96% { opacity: 1; } 99%,100% { opacity: 0; } }
-
-      @keyframes progress { 0% { transform: scaleX(0); } 96% { transform: scaleX(1); } 100% { transform: scaleX(0); } }
-      @keyframes blink { 0%,50% { opacity: 1; } 51%,100% { opacity: 0; } }
+      @keyframes softPulse { 0%,100% { opacity: 0.72; } 50% { opacity: 1; } }
+      @keyframes dashFlow { from { stroke-dashoffset: 24; } to { stroke-dashoffset: 0; } }
+      @keyframes slowRotate { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+      @keyframes branchPulse { 0%,100% { opacity: 0.45; } 50% { opacity: 1; } }
     </style>
   </defs>
 
-  <!-- Outer Frame -->
-  <rect x="1" y="1" width="958" height="438" rx="14" fill="url(#bg)" stroke="#1e293b" stroke-width="1.5"/>
+  <!-- Editorial Dark Backdrop -->
+  <rect x="0" y="0" width="1120" height="420" rx="14" fill="url(#backdrop)"/>
+  <rect x="0" y="0" width="1120" height="420" rx="14" fill="url(#sheen)"/>
+  <rect x="0.75" y="0.75" width="1118.5" height="418.5" rx="13.5" fill="none" stroke="#232327" stroke-width="1"/>
 
-  <!-- Top Bar -->
-  <rect x="1" y="1" width="958" height="42" rx="14" fill="#0f141e"/>
-  <rect x="1" y="28" width="958" height="15" fill="#0f141e"/>
-  <line x1="1" y1="43" x2="959" y2="43" stroke="#1e293b" stroke-width="1"/>
+  <!-- Subtle Top Label -->
+  <text x="44" y="34" class="mono" fill="#6b6b73" font-size="10.5" letter-spacing="1.4">SEIGO RUNTIME · CORE GUARANTEES</text>
+  <text x="1076" y="34" text-anchor="end" class="mono" fill="#6b6b73" font-size="10.5" letter-spacing="0.8">1 GO BINARY · 3 DEPS · 0 LLMS</text>
 
-  <!-- Window Dots -->
-  <circle cx="24" cy="22" r="5" fill="#334155"/>
-  <circle cx="42" cy="22" r="5" fill="#334155"/>
-  <circle cx="60" cy="22" r="5" fill="#334155"/>
+  <!-- ================= CARD 1: IDEMPOTENT EXECUTION ================= -->
+  <g>
+    <rect x="40" y="54" width="244" height="330" rx="10" fill="#232326" stroke="#323237" stroke-width="1"/>
+    <text x="64" y="88" class="sans title">Idempotent</text>
+    <text x="64" y="108" class="sans title">side-effect execution</text>
+    <text x="64" y="132" class="sans body">Record intent before send. Lost</text>
+    <text x="64" y="149" class="sans body">answers settle once, never twice.</text>
 
-  <!-- Header Title & Specs -->
-  <text x="84" y="26" class="mono bright" font-size="12.5" font-weight="600">seigo up --demo</text>
-  <rect x="652" y="11" width="288" height="22" rx="6" fill="#161d2b" stroke="#263145" stroke-width="1"/>
-  <text x="796" y="25.5" text-anchor="middle" class="mono dim" font-size="11">1 Go binary · 3 deps · 0 LLMs · 1.6 us policy</text>
+    <!-- Geometric Icon: Ledger Cylinder inside Rounded Frame -->
+    <rect x="108" y="198" width="108" height="108" rx="22" class="line" stroke-opacity="0.9"/>
+    <!-- Cylinder Top -->
+    <ellipse cx="162" cy="226" rx="31" ry="9" class="line"/>
+    <!-- Cylinder Sides -->
+    <path d="M131 226 v52 c0 5 14 9 31 9 s31 -4 31 -9 v-52" class="line"/>
+    <!-- Middle rings -->
+    <path d="M131 243 c0 5 14 9 31 9 s31 -4 31 -9" class="line-dim"/>
+    <!-- Highlighted Commit Ring in Vermilion -->
+    <path d="M131 261 c0 5 14 9 31 9 s31 -4 31 -9" class="accent-stroke pulse"/>
 
-  <!-- Left Pane: Terminal -->
-  <rect x="20" y="58" width="570" height="346" rx="10" fill="#090c12" stroke="#1e293b" stroke-width="1"/>
-  <text x="36" y="80" class="mono muted" font-size="11" letter-spacing="0.6">TERMINAL</text>
-  <line x1="20" y1="90" x2="590" y2="90" stroke="#151b26" stroke-width="1"/>
-
-  <!-- Command prompt -->
-  <text x="36" y="112" class="mono green" font-size="12.5">$</text>
-  <text x="50" y="112" class="mono bright" font-size="12.5" font-weight="600">seigo up --demo</text>
-  <rect x="172" y="101" width="7" height="13" fill="#34d399" class="cur"/>
-
-  <!-- Step 1 -->
-  <g class="s1a">
-    <text x="36" y="140" class="mono cyan" font-size="11.5">[1/4]</text>
-    <text x="78" y="140" class="mono bright" font-size="11.5">POST /proxy/stripe/refunds  amount=$25  key=ord-1</text>
-  </g>
-  <g class="s1b">
-    <text x="78" y="158" class="mono amber" font-size="11.5">connection dropped -> agent retries blindly</text>
-  </g>
-  <g class="s1c">
-    <text x="78" y="176" class="mono green" font-size="11.5">OK answered from record   stripe_calls=1 (0 duplicates)</text>
+    <!-- Footer -->
+    <text x="64" y="358" class="sans foot">Commit 1 -&gt; Probe -&gt; Commit 2</text>
+    <rect x="248" y="348" width="13" height="13" rx="2.5" fill="none" stroke="#71717a" stroke-width="1"/>
+    <path d="M252.5 354.5 h4 m-1.5 -2 l2 2 l-2 2" fill="none" stroke="#d4d4d8" stroke-width="1.1" stroke-linecap="round" stroke-linejoin="round"/>
   </g>
 
-  <!-- Step 2 -->
-  <g class="s2a">
-    <text x="36" y="208" class="mono cyan" font-size="11.5">[2/4]</text>
-    <text x="78" y="208" class="mono bright" font-size="11.5">POST /proxy/stripe/refunds  amount=$50,000</text>
-  </g>
-  <g class="s2b">
-    <text x="78" y="226" class="mono red" font-size="11.5">DENIED in 1.6 us          rule: amount &gt; 5000</text>
+  <!-- ================= CARD 2: DETERMINISTIC RULES ================= -->
+  <g>
+    <rect x="304" y="54" width="244" height="330" rx="10" fill="#232326" stroke="#323237" stroke-width="1"/>
+    <text x="328" y="88" class="sans title">Deterministic rules</text>
+    <text x="328" y="108" class="sans title">at 1.6 us latency</text>
+    <text x="328" y="132" class="sans body">Zero LLMs in the path. Human</text>
+    <text x="328" y="149" class="sans body">catches compile into live rules.</text>
+
+    <!-- Geometric Icon: Converging Bezier Curves into Single Vermilion Axis -->
+    <path d="M498 206 C452 206, 444 252, 396 252" class="line-dim"/>
+    <path d="M498 221 C456 221, 446 252, 396 252" class="line-dim"/>
+    <path d="M498 236 C460 236, 448 252, 396 252" class="line"/>
+    <path d="M498 268 C460 268, 448 252, 396 252" class="line"/>
+    <path d="M498 283 C456 283, 446 252, 396 252" class="line-dim"/>
+    <path d="M498 298 C452 298, 444 252, 396 252" class="line-dim"/>
+    <!-- Central Vermilion Axis with Arrow -->
+    <line x1="498" y1="252" x2="356" y2="252" class="accent-stroke flow"/>
+    <path d="M362 247 l-6 5 l6 5" class="accent-stroke"/>
+
+    <!-- Footer -->
+    <text x="328" y="358" class="sans foot">Pure Go policy · 0 allocs</text>
+    <rect x="512" y="348" width="13" height="13" rx="2.5" fill="none" stroke="#71717a" stroke-width="1"/>
+    <path d="M516.5 354.5 h4 m-1.5 -2 l2 2 l-2 2" fill="none" stroke="#d4d4d8" stroke-width="1.1" stroke-linecap="round" stroke-linejoin="round"/>
   </g>
 
-  <!-- Step 3 -->
-  <g class="s3a">
-    <text x="36" y="258" class="mono cyan" font-size="11.5">[3/4]</text>
-    <text x="78" y="258" class="mono bright" font-size="11.5">seigo shadow verify billing  (PG18 clone + replay)</text>
-  </g>
-  <g class="s3b">
-    <text x="78" y="276" class="mono red" font-size="11.5">BLOCKED: deleted invoice + traffic replay diff</text>
-  </g>
-  <g class="s3c">
-    <text x="78" y="294" class="mono green" font-size="11.5">OK retry #2 verified -> steward promoted to prod</text>
+  <!-- ================= CARD 3: ZERO-SECRET BROKER ================= -->
+  <g>
+    <rect x="568" y="54" width="244" height="330" rx="10" fill="#232326" stroke="#323237" stroke-width="1"/>
+    <text x="592" y="88" class="sans title">Zero-secret</text>
+    <text x="592" y="108" class="sans title">credential broker</text>
+    <text x="592" y="132" class="sans body">Agents never hold live keys.</text>
+    <text x="592" y="149" class="sans body">Secrets attach only after approval.</text>
+
+    <!-- Geometric Icon: Radial Spokes around Solid Vermilion Core -->
+    <g class="spin-slow">
+      <g stroke="#d4d4d8" stroke-width="1.2" stroke-linecap="round">
+        <line x1="690" y1="204" x2="690" y2="246"/><circle cx="690" cy="204" r="2.2" fill="#e4e4e7"/>
+        <line x1="690" y1="290" x2="690" y2="332"/><circle cx="690" cy="332" r="2.2" fill="#e4e4e7"/>
+        <line x1="626" y1="268" x2="668" y2="268"/><circle cx="626" cy="268" r="2.2" fill="#e4e4e7"/>
+        <line x1="712" y1="268" x2="754" y2="268"/><circle cx="754" cy="268" r="2.2" fill="#e4e4e7"/>
+        <line x1="645" y1="223" x2="674" y2="252"/><circle cx="645" cy="223" r="2.2" fill="#e4e4e7"/>
+        <line x1="735" y1="313" x2="706" y2="284"/><circle cx="735" cy="313" r="2.2" fill="#e4e4e7"/>
+        <line x1="735" y1="223" x2="706" y2="252"/><circle cx="735" cy="223" r="2.2" fill="#e4e4e7"/>
+        <line x1="645" y1="313" x2="674" y2="284"/><circle cx="645" cy="313" r="2.2" fill="#e4e4e7"/>
+        <line x1="665" y1="209" x2="681" y2="247"/><circle cx="665" cy="209" r="1.8" fill="#a1a1aa"/>
+        <line x1="715" y1="327" x2="699" y2="289"/><circle cx="715" cy="327" r="1.8" fill="#a1a1aa"/>
+        <line x1="715" y1="209" x2="699" y2="247"/><circle cx="715" cy="209" r="1.8" fill="#a1a1aa"/>
+        <line x1="665" y1="327" x2="681" y2="289"/><circle cx="665" cy="327" r="1.8" fill="#a1a1aa"/>
+        <line x1="631" y1="243" x2="669" y2="259"/><circle cx="631" cy="243" r="1.8" fill="#a1a1aa"/>
+        <line x1="749" y1="293" x2="711" y2="277"/><circle cx="749" cy="293" r="1.8" fill="#a1a1aa"/>
+        <line x1="749" y1="243" x2="711" y2="259"/><circle cx="749" cy="243" r="1.8" fill="#a1a1aa"/>
+        <line x1="631" y1="293" x2="669" y2="277"/><circle cx="631" cy="293" r="1.8" fill="#a1a1aa"/>
+      </g>
+    </g>
+    <!-- Solid Vermilion Core -->
+    <rect x="674" y="252" width="32" height="32" rx="7" class="accent-fill pulse"/>
+
+    <!-- Footer -->
+    <text x="592" y="358" class="sans foot">Single-use permits · IFC taint</text>
+    <rect x="776" y="348" width="13" height="13" rx="2.5" fill="none" stroke="#71717a" stroke-width="1"/>
+    <path d="M780.5 354.5 h4 m-1.5 -2 l2 2 l-2 2" fill="none" stroke="#d4d4d8" stroke-width="1.1" stroke-linecap="round" stroke-linejoin="round"/>
   </g>
 
-  <!-- Step 4 -->
-  <g class="s4a">
-    <text x="36" y="326" class="mono cyan" font-size="11.5">[4/4]</text>
-    <text x="78" y="326" class="mono bright" font-size="11.5">seigo receipt verify receipt.json --trusted-key signing.pub</text>
-  </g>
-  <g class="s4b">
-    <text x="78" y="344" class="mono green" font-size="11.5">OK Ed25519 + Merkle chain verified offline (0 server calls)</text>
-  </g>
+  <!-- ================= CARD 4: SHADOW PRODUCTION ================= -->
+  <g>
+    <rect x="832" y="54" width="244" height="330" rx="10" fill="#232326" stroke="#323237" stroke-width="1"/>
+    <text x="856" y="88" class="sans title">Shadow Production</text>
+    <text x="856" y="108" class="sans title">&amp; signed witnesses</text>
+    <text x="856" y="132" class="sans body">Rehearse on DB clones and live</text>
+    <text x="856" y="149" class="sans body">traffic before promoting once.</text>
 
-  <!-- Footer inside terminal -->
-  <text x="36" y="388" class="mono muted" font-size="10.5">No Docker, no account, no API keys. Run locally in 3 seconds.</text>
+    <!-- Geometric Icon: Solid Vermilion Witness Branching to 3 Targets -->
+    <rect x="866" y="246" width="36" height="36" rx="8" class="accent-fill pulse"/>
+    <!-- 3 Target Arrows -->
+    <line x1="908" y1="257" x2="964" y2="233" class="line"/>
+    <path d="M958 231 l6 2 l-2 6" class="line"/>
 
-  <!-- Right Pane: Live Runtime State -->
-  <rect x="606" y="58" width="334" height="346" rx="10" fill="#0d111a" stroke="#1e293b" stroke-width="1"/>
-  <text x="624" y="80" class="mono muted" font-size="11" letter-spacing="0.6">RUNTIME STATE</text>
-  <line x1="606" y1="90" x2="940" y2="90" stroke="#151b26" stroke-width="1"/>
+    <line x1="908" y1="264" x2="1002" y2="264" class="line"/>
+    <path d="M997 260 l5 4 l-5 4" class="line"/>
 
-  <!-- Metric Cards Row -->
-  <rect x="622" y="104" width="144" height="72" rx="8" fill="#131926" stroke="#1f293d" stroke-width="1"/>
-  <text x="634" y="124" class="sans muted" font-size="10.5" font-weight="600">PROD WRITES SENT</text>
-  <text x="634" y="158" class="mono bright cnt1" font-size="26" font-weight="700">1</text>
-  <text x="634" y="158" class="mono green cnt2" font-size="26" font-weight="700">2</text>
-  <text x="660" y="156" class="mono muted" font-size="11">verified</text>
+    <line x1="908" y1="271" x2="948" y2="293" class="line"/>
+    <path d="M946 287 l2 6 l-6 1" class="line"/>
 
-  <rect x="780" y="104" width="144" height="72" rx="8" fill="#131926" stroke="#1f293d" stroke-width="1"/>
-  <text x="792" y="124" class="sans muted" font-size="10.5" font-weight="600">DUPLICATE WRITES</text>
-  <text x="792" y="158" class="mono green" font-size="26" font-weight="700">0</text>
-  <text x="818" y="156" class="mono muted" font-size="11">guaranteed</text>
+    <!-- 3 Outlined Target Boxes (Git, DB, API) -->
+    <rect x="970" y="214" width="30" height="30" rx="6" class="line branch-dot"/>
+    <text x="985" y="232.5" text-anchor="middle" class="mono" fill="#a1a1aa" font-size="9">GIT</text>
 
-  <!-- Stage Pills -->
-  <g class="p1">
-    <rect x="622" y="190" width="302" height="30" rx="6" fill="#131926" stroke="#223047" stroke-width="1"/>
-    <circle cx="638" cy="205" r="4" fill="#34d399"/>
-    <text x="652" y="209" class="mono bright" font-size="11.5">1. IDEMPOTENT RETRY</text>
-    <text x="912" y="209" text-anchor="end" class="mono green" font-size="11">DEDUPED</text>
+    <rect x="1010" y="249" width="30" height="30" rx="6" class="line branch-dot"/>
+    <text x="1025" y="267.5" text-anchor="middle" class="mono" fill="#a1a1aa" font-size="9">DB</text>
+
+    <rect x="954" y="284" width="30" height="30" rx="6" class="line branch-dot"/>
+    <text x="969" y="302.5" text-anchor="middle" class="mono" fill="#a1a1aa" font-size="9">API</text>
+
+    <!-- Footer -->
+    <text x="856" y="358" class="sans foot">Ed25519 + Merkle offline proof</text>
+    <rect x="1040" y="348" width="13" height="13" rx="2.5" fill="none" stroke="#71717a" stroke-width="1"/>
+    <path d="M1044.5 354.5 h4 m-1.5 -2 l2 2 l-2 2" fill="none" stroke="#d4d4d8" stroke-width="1.1" stroke-linecap="round" stroke-linejoin="round"/>
   </g>
-
-  <g class="p2">
-    <rect x="622" y="228" width="302" height="30" rx="6" fill="#131926" stroke="#223047" stroke-width="1"/>
-    <circle cx="638" cy="243" r="4" fill="#fb7185"/>
-    <text x="652" y="247" class="mono bright" font-size="11.5">2. DETERMINISTIC RULE</text>
-    <text x="912" y="247" text-anchor="end" class="mono red" font-size="11">1.6 us</text>
-  </g>
-
-  <g class="p3">
-    <rect x="622" y="266" width="302" height="30" rx="6" fill="#131926" stroke="#223047" stroke-width="1"/>
-    <circle cx="638" cy="281" r="4" fill="#38bdf8"/>
-    <text x="652" y="285" class="mono bright" font-size="11.5">3. SHADOW REHEARSAL</text>
-    <text x="912" y="285" text-anchor="end" class="mono cyan" font-size="11">PROMOTED</text>
-  </g>
-
-  <g class="p4">
-    <rect x="622" y="304" width="302" height="30" rx="6" fill="#131926" stroke="#223047" stroke-width="1"/>
-    <circle cx="638" cy="319" r="4" fill="#34d399"/>
-    <text x="652" y="323" class="mono bright" font-size="11.5">4. EXECUTION WITNESS</text>
-    <text x="912" y="323" text-anchor="end" class="mono green" font-size="11">OFFLINE OK</text>
-  </g>
-
-  <!-- Live Status Banner -->
-  <rect x="622" y="348" width="302" height="42" rx="8" fill="#111927" stroke="#1e293b" stroke-width="1"/>
-  <g class="st1">
-    <text x="636" y="366" class="sans green" font-size="11" font-weight="600">Lost answer handled safely</text>
-    <text x="636" y="381" class="mono dim" font-size="10.5">Recorded before send; retry reuses receipt.</text>
-  </g>
-  <g class="st2">
-    <text x="636" y="366" class="sans red" font-size="11" font-weight="600">Out-of-bounds write refused</text>
-    <text x="636" y="381" class="mono dim" font-size="10.5">Pure Go rule; agent holds zero Stripe keys.</text>
-  </g>
-  <g class="st3">
-    <text x="636" y="366" class="sans cyan" font-size="11" font-weight="600">Broken migration stopped pre-prod</text>
-    <text x="636" y="381" class="mono dim" font-size="10.5">Tested on DB clone + replayed live traffic.</text>
-  </g>
-  <g class="st4">
-    <text x="636" y="366" class="sans green" font-size="11" font-weight="600">Tamper-proof audit chain signed</text>
-    <text x="636" y="381" class="mono dim" font-size="10.5">Anyone verifies Ed25519 + Merkle offline.</text>
-  </g>
-
-  <!-- Bottom Progress Bar -->
-  <rect x="24" y="418" width="912" height="4" rx="2" fill="#161d2b"/>
-  <rect x="24" y="418" width="912" height="4" rx="2" fill="url(#accent)" class="prog"/>
 </svg>
