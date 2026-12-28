@@ -55,11 +55,18 @@ func (s *Server) handleHTTPMCPProxy(w http.ResponseWriter, r *http.Request) {
 
 	rawBody, err := readBodyStrict(w, r, s.maxBodyBytes)
 	if err != nil {
+		if errors.Is(err, errOverloaded) {
+			writeOverloaded(w)
+			return
+		}
 		if errors.Is(err, errBodyTooLarge) {
 			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": err.Error()})
 			return
 		}
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	if !s.enter(w, r, laneData) {
 		return
 	}
 	// T15: Go decodes struct fields case-insensitively and keeps the last
@@ -216,7 +223,7 @@ func (s *Server) handleHTTPMCPProxy(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		rec, record := s.recordForShadow(w, r, principal, targetName, target.BaseURL, rawBody, true)
-		s.forwardCachedPassthrough(rec, r, target.BaseURL, target, rawBody, effect, true)
+		s.forwardCachedPassthrough(rec, r, target.BaseURL, target, rawBody, effect, nil)
 		record()
 		return
 	}

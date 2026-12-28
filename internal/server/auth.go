@@ -202,12 +202,28 @@ func (s *Server) requireRole(w http.ResponseWriter, r *http.Request, requiredRol
 }
 
 // readBodyStrict reads up to maxBytes using http.MaxBytesReader, returning
-// errBodyTooLarge (413) instead of silently truncating oversized payloads.
+// errBodyTooLarge (413) instead of silently truncating oversized payloads, and
+// errOverloaded (503) if there is no room for the body.
 var errBodyTooLarge = errors.New("request body exceeds maximum allowed size")
 
-func readBodyStrict(w http.ResponseWriter, r *http.Request, maxBytes int64) ([]byte, error) {
+func readBodyStrict(w http.ResponseWriter, r *http.Request, maxBytes int64) (body []byte, _ error) {
 	if maxBytes <= 0 {
 		maxBytes = DefaultMaxBodyBytes
+	}
+	if t := ticketOf(r.Context()); t != nil && maxBytes > smallBody {
+		if r.ContentLength > maxBytes {
+			return nil, errBodyTooLarge
+		}
+		// Counted before the first byte is read. Without a length it can be the
+		// largest.
+		n := r.ContentLength
+		if n < 0 {
+			n = maxBytes
+		}
+		if !t.bytes.Grow(n) {
+			return nil, errOverloaded
+		}
+		defer func() { t.bytes.Shrink(n - int64(len(body))) }()
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
 	b, err := io.ReadAll(r.Body)

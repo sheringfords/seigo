@@ -130,10 +130,10 @@ func (s *Server) countCatches(catches []store.RuleCatch) {
 // --- /v1/shadow/rules ---
 
 func (s *Server) registerRuleRoutes() {
-	s.mux.HandleFunc("GET /v1/shadow/rules/summary", s.handleRuleEfficacy)
-	s.mux.HandleFunc("GET /v1/shadow/rules/{id}/catches", s.handleRuleCatches)
-	s.mux.HandleFunc("POST /v1/shadow/rules/{id}/mode", s.handleRuleMode)
-	s.mux.HandleFunc("POST /v1/shadow/rules/{id}/false-rejects", s.handleRuleFalseReject)
+	s.on(laneCaller, "GET /v1/shadow/rules/summary", s.handleRuleEfficacy)
+	s.on(laneCaller, "GET /v1/shadow/rules/{id}/catches", s.handleRuleCatches)
+	s.on(laneCaller, "POST /v1/shadow/rules/{id}/mode", s.handleRuleMode)
+	s.on(laneCaller, "POST /v1/shadow/rules/{id}/false-rejects", s.handleRuleFalseReject)
 }
 
 func (s *Server) handleRuleEfficacy(w http.ResponseWriter, r *http.Request) {

@@ -62,6 +62,9 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 	// Read-only HTTP methods pass through directly, after IFC sink check.
 	switch r.Method {
 	case http.MethodGet, http.MethodHead, http.MethodOptions:
+		if !s.enter(w, r, laneData) {
+			return
+		}
 		w.Header().Set(protocol.HeaderProtocol, protocol.ProtocolVersion)
 		if !s.enforceIFCSinkGuard(w, r, principal, targetName, target, cleanPath, nil) {
 			return
@@ -73,7 +76,7 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		rec, record := s.recordForShadow(w, r, principal, targetName, upstreamURL, nil, false)
-		s.forwardCachedPassthrough(rec, r, upstreamURL, target, nil, config.EffectReadOnly)
+		s.forwardCachedPassthrough(rec, r, upstreamURL, target, nil, config.EffectReadOnly, s.clientForRead(target, r.Method, cleanPath))
 		record()
 		return
 	}
@@ -89,11 +92,19 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 	// Mutating HTTP method (POST/PUT/PATCH/DELETE) with strict max body limit (413).
 	bodyBytes, err := readBodyStrict(w, r, s.maxBodyBytes)
 	if err != nil {
+		if errors.Is(err, errOverloaded) {
+			writeOverloaded(w)
+			return
+		}
 		if errors.Is(err, errBodyTooLarge) {
 			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": err.Error()})
 			return
 		}
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": fmt.Sprintf("read body: %v", err)})
+		return
+	}
+
+	if !s.enter(w, r, laneData) {
 		return
 	}
 
@@ -115,7 +126,7 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		rec, record := s.recordForShadow(w, r, principal, targetName, upstreamURL, bodyBytes, false)
-		s.forwardCachedPassthrough(rec, r, upstreamURL, target, bodyBytes, effect)
+		s.forwardCachedPassthrough(rec, r, upstreamURL, target, bodyBytes, effect, s.clientForRead(target, r.Method, cleanPath))
 		record()
 		return
 	}

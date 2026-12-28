@@ -76,6 +76,7 @@ func (s *Server) handleDeepHealth(w http.ResponseWriter, r *http.Request) {
 		"open_uncertain":  cs.OpenUncertain,
 		"circuit_breaker": cs,
 		"state_dir":       s.stateDir,
+		"load":            s.limits.load(),
 	}
 	if gaps, err := store.ReadAuditGaps(r.Context(), s.store); err != nil {
 		resp["audit_gaps"] = "unknown: " + err.Error()

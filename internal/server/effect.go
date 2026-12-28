@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -430,7 +429,7 @@ func (c *proxyCall) Send(ctx context.Context, run store.RunRecord, fence *concur
 	if most <= 0 {
 		most = DefaultMaxBodyBytes
 	}
-	body, readErr := io.ReadAll(io.LimitReader(resp.Body, most+1))
+	body, readErr := readCounted(ctx, resp.Body, most, true)
 	body = said.injected.Scrub(body)
 	// The run is settled whether or not the labels are recorded: the call was made.
 	// Only the answer is withheld.

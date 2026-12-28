@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -17,14 +18,14 @@ import (
 // are for operators of the app's tenant, and only its stewards can change them.
 
 func (s *Server) registerShadowGuardRoutes() {
-	s.mux.HandleFunc("GET /v1/shadow/traffic", shadowList(s, "traffic", s.shadow.Traffic))
-	s.mux.HandleFunc("GET /v1/shadow/disengagements", shadowList(s, "disengagements", s.shadow.Disengagements))
-	s.mux.HandleFunc("GET /v1/shadow/rules", shadowList(s, "rules", s.shadow.Rules))
-	s.mux.HandleFunc("POST /v1/shadow/traffic", s.handleShadowTraffic)
-	s.mux.HandleFunc("DELETE /v1/shadow/traffic/{id}", s.handleShadowTrafficDelete)
-	s.mux.HandleFunc("POST /v1/shadow/disengagements", s.handleShadowDisengage)
-	s.mux.HandleFunc("POST /v1/shadow/disengagements/{id}/rule", s.handleShadowRule)
-	s.mux.HandleFunc("DELETE /v1/shadow/rules/{id}", s.handleShadowRuleRetire)
+	s.on(laneCaller, "GET /v1/shadow/traffic", shadowList(s, "traffic", s.shadow.Traffic))
+	s.on(laneCaller, "GET /v1/shadow/disengagements", shadowList(s, "disengagements", s.shadow.Disengagements))
+	s.on(laneCaller, "GET /v1/shadow/rules", shadowList(s, "rules", s.shadow.Rules))
+	s.on(laneCaller, "POST /v1/shadow/traffic", s.handleShadowTraffic)
+	s.on(laneCaller, "DELETE /v1/shadow/traffic/{id}", s.handleShadowTrafficDelete)
+	s.on(laneCaller, "POST /v1/shadow/disengagements", s.handleShadowDisengage)
+	s.on(laneCaller, "POST /v1/shadow/disengagements/{id}/rule", s.handleShadowRule)
+	s.on(laneCaller, "DELETE /v1/shadow/rules/{id}", s.handleShadowRuleRetire)
 	s.registerRuleRoutes()
 }
 
@@ -55,6 +56,10 @@ func (s *Server) shadowRequest(w http.ResponseWriter, r *http.Request, into any)
 		return p, false
 	}
 	body, err := readBodyStrict(w, r, maxShadowBody)
+	if errors.Is(err, errOverloaded) {
+		writeOverloaded(w)
+		return p, false
+	}
 	dec := json.NewDecoder(bytes.NewReader(body))
 	dec.DisallowUnknownFields()
 	if err == nil {
