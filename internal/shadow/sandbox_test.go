@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -31,26 +32,22 @@ func TestSandboxProfileArgv(t *testing.T) {
 			"--tmpfs=/tmp:rw,nosuid,nodev,size=64m --pids-limit=256 --memory=512m --memory-swap=512m --log-driver=none --userns=keep-id --user=1001:1002 " +
 			"--mount=type=bind,source=/j/command,target=/j/command --mount=type=bind,source=/j/db,target=/j/db --workdir=/j/command " +
 			"--env=HOME=/tmp --env=SEIGO_SHADOW_DATABASE --env=SEIGO_SHADOW_DB_DRIVER --entrypoint=python3 tests:1 -m unittest"},
-		SandboxUnshare: {"", "unshare --user --map-current-user --pid --fork --kill-child --mount-proc --net --ipc -- /bin/seigo verifier sandbox-init none exposed -- python3 -m unittest"},
+		SandboxUnshare: {"", "/bin/seigo verifier sandbox-start none unlimited rw=/j/command rw=/j/db -- python3 -m unittest"},
 	} {
 		p, err := NewSandboxProfile(name, c.image, "linux", 1001, 1002)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if name == SandboxUnshare {
-			if err := p.UseNamespaceHelper(NetworkNone, "/bin/seigo", "verifier", "sandbox-init"); err != nil {
+			if err := p.UseNamespaceHelper(NetworkNone, "/bin/seigo", "verifier", "sandbox-start"); err != nil {
 				t.Fatal(err)
 			}
-			p.confined = false // as on a kernel without Landlock
 		} else if p.UseNamespaceHelper(NetworkLoopback, "x") == nil {
 			t.Errorf("%s took a network setting that it ignores", name)
 		}
 		got := strings.Join(p.argv("n", "/j/command", []string{"/j/db"}, env, nil, []string{"python3", "-m", "unittest"}), " ")
 		if got != c.want {
 			t.Errorf("%s:\n got %s\nwant %s", name, got, c.want)
-		}
-		if p.FilesExposed() != (name == SandboxUnshare) {
-			t.Errorf("%s: files exposed: %v", name, p.FilesExposed())
 		}
 	}
 }
@@ -73,45 +70,38 @@ func TestUnshareLoopbackArgv(t *testing.T) {
 	if err := p.AllowRead(tools); err != nil || p.AllowRead("tools") == nil || p.AllowRead(tools+"/none") == nil {
 		t.Errorf("directories to read: %v", err)
 	}
-	for confined, files := range map[bool]string{false: "exposed", true: "confined rw=/j/w rw=/j/db ro=" + tools} {
-		p.confined = confined
-		want := "unshare --user --map-current-user --pid --fork --kill-child --mount-proc --net --ipc --keep-caps -- h loopback " + files + " -- true"
+	for limits, c := range map[string]*cgroups{"unlimited": nil, "cgroup=/cg/unit/n": {dir: "/cg/unit"}} {
+		p.limits = c
+		want := "h loopback " + limits + " rw=/j/w rw=/j/db ro=" + tools + " -- true"
 		if got := strings.Join(p.argv("n", "/j/w", []string{"/j/db"}, nil, nil, []string{"true"}), " "); got != want {
 			t.Errorf("got %s", got)
 		}
-		if p.FilesExposed() == confined {
-			t.Errorf("confined %v: files exposed: %v", confined, p.FilesExposed())
+		if p.Limited() != (c != nil) || strings.Contains(p.Isolation(), "--allow-no-limits") != (c == nil) {
+			t.Errorf("%s: limited: %v, %s", limits, p.Limited(), p.Isolation())
 		}
+	}
+}
+
+// The profile says which barriers this machine has.
+func TestIsolationSaysWhatTheKernelDoes(t *testing.T) {
+	for abi, says := range map[int]string{0: "no Landlock", 4: "Landlock ABI 4"} {
+		if said := (&SandboxProfile{runtime: SandboxUnshare, landlock: abi}).Isolation(); !strings.Contains(said, says) {
+			t.Errorf("ABI %d: %s", abi, said)
+		}
+	}
+	if p := (&SandboxProfile{runtime: SandboxDocker}); !p.Limited() || strings.Contains(p.Isolation(), "no limits") {
+		t.Error("a container has limits")
+	}
+	if p := (&SandboxProfile{runtime: SandboxSeatbelt}); p.Limited() || !strings.Contains(p.Isolation(), "no limits") || p.UseLimits() == nil {
+		t.Error("macOS has no limits")
 	}
 }
 
 // The helper runs nothing unless it is where it should be.
-// The profile must not claim more than this kernel's Landlock does.
-func TestIsolationSaysWhatTheKernelDoes(t *testing.T) {
-	for _, c := range []struct {
-		abi            int
-		files, sockets bool // exposed
-		says           string
-	}{{0, true, true, "no Landlock"}, {1, false, true, "partly confined"}, {8, false, true, "Landlock ABI 8 hides this user's files, but not Unix sockets"},
-		{9, false, false, "without a way out"}, {10, false, false, "without a way out"}} {
-		p := &SandboxProfile{runtime: SandboxUnshare, landlock: c.abi, confined: c.abi > 0}
-		if p.FilesExposed() != c.files || p.SocketsExposed() != c.sockets {
-			t.Errorf("ABI %d: files exposed %v, sockets exposed %v", c.abi, p.FilesExposed(), p.SocketsExposed())
-		}
-		said := p.Isolation()
-		if !strings.Contains(said, c.says) || strings.Contains(said, "way out (") == c.sockets || c.sockets != strings.Contains(said, "can connect to Unix sockets") {
-			t.Errorf("ABI %d: %s", c.abi, said)
-		}
-	}
-	if p := (&SandboxProfile{runtime: SandboxDocker}); p.FilesExposed() || p.SocketsExposed() {
-		t.Error("a container sees neither")
-	}
-}
-
 func TestInitSandboxFailsClosed(t *testing.T) {
 	marker := filepath.Join(t.TempDir(), "ran")
 	for _, args := range [][]string{nil, {"none"}, {"none", "--"}, {"host", "--", "touch", marker}, {"none", "touch", marker}, {"none", "--", "touch", marker},
-		{"none", "exposed", "--", "touch", marker}, {"loopback", "exposed", "--", "touch", marker}, {"none", "confined", "rw=/", "--", "touch", marker}} {
+		{"none", "unlimited", "--", "touch", marker}, {"loopback", "unlimited", "--", "touch", marker}, {"none", "unlimited", "rw=/", "--", "touch", marker}} {
 		if err := InitSandbox(args); err == nil {
 			t.Errorf("%q was accepted outside a sandbox", args)
 		}
@@ -119,20 +109,20 @@ func TestInitSandboxFailsClosed(t *testing.T) {
 	if _, err := os.Stat(marker); err == nil {
 		t.Error("the command ran")
 	}
-	// What it cannot read must not become "exposed".
-	for _, args := range []string{"none -- true", "none open -- true", "none confined rw=rel -- true", "none confined /j -- true", "none confined x=/j -- true",
-		"none exposed ro=/j -- true", "none confined rw=/j --", "none confined rw=/j", "host confined -- true"} {
-		if _, _, _, err := parseSandboxArgs(strings.Fields(args)); err == nil {
+	// What it cannot read must not mean "without limits" or "every file".
+	for _, args := range []string{"none -- true", "none open -- true", "none unlimited rw=rel -- true", "none unlimited /j -- true", "none unlimited x=/j -- true",
+		"none rw=/j -- true", "none cgroup= -- true", "none cgroup=rel -- true", "none unlimited rw=/j/../k -- true", "none unlimited rw=/j --", "none unlimited rw=/j", "host unlimited -- true"} {
+		if _, err := parseSandboxArgs(strings.Fields(args)); err == nil {
 			t.Errorf("%q was accepted", args)
 		}
 	}
-	network, files, command, err := parseSandboxArgs(strings.Fields("none confined rw=/j ro=/a=b rw=/k -- sh -- x"))
-	if err != nil || network != NetworkNone || strings.Join(command, " ") != "sh -- x" || files == nil ||
-		strings.Join(files.write, " ") != "/j /k" || strings.Join(files.read, " ") != "/a=b" {
-		t.Errorf("%q %+v %q %v", network, files, command, err)
+	a, err := parseSandboxArgs(strings.Fields("none cgroup=/cg/x rw=/j ro=/a=b rw=/k -- sh -- x"))
+	if err != nil || a.loopback || a.cgroup != "/cg/x" || strings.Join(a.command, " ") != "sh -- x" ||
+		strings.Join(a.write, " ") != "/j /k" || strings.Join(a.read, " ") != "/a=b" {
+		t.Errorf("%+v %v", a, err)
 	}
-	if _, files, _, err := parseSandboxArgs(strings.Fields("none exposed -- true")); err != nil || files != nil {
-		t.Errorf("%+v %v", files, err)
+	if a, err := parseSandboxArgs(strings.Fields("loopback unlimited -- true")); err != nil || !a.loopback || a.cgroup != "" {
+		t.Errorf("%+v %v", a, err)
 	}
 	lo, tun, eth := net.Interface{Name: "lo", Flags: net.FlagUp | net.FlagLoopback}, net.Interface{Name: "tunl0"}, net.Interface{Name: "eth0", Flags: net.FlagUp}
 	loDown := net.Interface{Name: "lo", Flags: net.FlagLoopback}
@@ -168,6 +158,9 @@ func TestSandboxProfileRefusals(t *testing.T) {
 		{"unshare", "i", "linux", 1, 1, "not an image"},
 		{"unshare", "", "darwin", 1, 1, "Linux"},
 		{"unshare", "", "linux", 0, 0, "root"},
+		{"seatbelt", "i", "darwin", 1, 1, "not an image"},
+		{"seatbelt", "", "linux", 1, 1, "macOS"},
+		{"seatbelt", "", "darwin", 0, 0, "root"},
 	} {
 		if p, err := NewSandboxProfile(c.runtime, c.image, c.goos, c.uid, c.gid); p != nil || err == nil || !strings.Contains(err.Error(), c.want) {
 			t.Errorf("%+v: %v", c, err)
@@ -342,7 +335,7 @@ func TestSandboxProfileLive(t *testing.T) {
 		if loopback {
 			network = NetworkLoopback
 		}
-		if err := p.UseNamespaceHelper(network, seigo, "verifier", "sandbox-init"); err != nil {
+		if err := p.UseNamespaceHelper(network, seigo, "verifier", "sandbox-start"); err != nil {
 			t.Fatal(err)
 		}
 		// Python is wherever the machine has it.
@@ -353,8 +346,11 @@ func TestSandboxProfileLive(t *testing.T) {
 		} else if err := p.AllowRead(filepath.Dir(filepath.Dir(python))); err != nil {
 			t.Fatal(err)
 		}
-		if os.Getenv("SEIGO_TEST_SANDBOX_LANDLOCK") != "" && p.FilesExposed() {
+		if os.Getenv("SEIGO_TEST_SANDBOX_LANDLOCK") != "" && p.landlock == 0 {
 			t.Fatal("this kernel has no Landlock")
+		}
+		if err := p.UseLimits(); err != nil && os.Getenv("SEIGO_TEST_SANDBOX_LIMITS") != "" {
+			t.Fatal(err)
 		}
 	}
 	// The worker's own files, where an operator would have them.
@@ -365,6 +361,12 @@ func TestSandboxProfileLive(t *testing.T) {
 			t.Fatal(err)
 		}
 		p.Secrets = append(p.Secrets, file)
+	}
+	tool := filepath.Join(shortDir(t), "tool") // it belongs to this user, so only the sandbox protects it
+	if name == SandboxUnshare {
+		if err := errors.Join(os.WriteFile(tool, []byte("#!/bin/sh\necho works\n"), 0o700), p.AllowRead(filepath.Dir(tool))); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := p.Check(t.Context(), j.k.Dir); err != nil {
 		t.Fatal(err)
@@ -433,7 +435,11 @@ func TestSandboxProfileLive(t *testing.T) {
 			t.Errorf("the host was reached %d times", n-1)
 		}
 	}
-	if name == SandboxUnshare && !p.FilesExposed() {
+	if name == SandboxUnshare {
+		want("a tool", tool, 0)
+		want("not to change a tool", "sh -c 'echo x >> "+tool+"' 2>/dev/null || exit 7", 7)
+		want("not to add a tool", "touch "+tool+"2 2>/dev/null || exit 7", 7)
+		liveNamespaces(t, p, want)
 		key := p.Secrets[0]
 		want("not the worker's key", "cat "+key+" 2>/dev/null || exit 7", 7)
 		want("not its chain either", "cat "+p.Secrets[1]+" 2>/dev/null || exit 7", 7)
@@ -443,7 +449,7 @@ func TestSandboxProfileLive(t *testing.T) {
 		want("no list of its directory", "ls "+secrets+" >/dev/null 2>&1 || exit 7", 7)
 		want("not to write", "sh -c 'echo x >> "+key+"' 2>/dev/null || exit 7", 7)
 		want("not to replace", "mv -f tool.sh "+key+" 2>/dev/null || exit 7", 7)
-		want("not to remove", "rm -f "+key+" 2>/dev/null || exit 7", 7)
+		want("not to remove", "rm "+key+" 2>/dev/null </dev/null || exit 7", 7)
 		want("not to add to the machine", "touch /tmp/seigo-escape /var/tmp/seigo-escape 2>/dev/null; test ! -e /tmp/seigo-escape && test ! -e /var/tmp/seigo-escape", 0)
 		want("a temporary directory of its own", "echo x > $TMPDIR/t && test \"$HOME\" = \"$TMPDIR\" && cat $HOME/t", 0)
 		want("a directory of its own", "mkdir a b && echo x > a/f && mv a/f b/f && cat b/f && rm -r a b", 0)
@@ -451,15 +457,6 @@ func TestSandboxProfileLive(t *testing.T) {
 		if raw, err := os.ReadFile(key); err != nil || string(raw) != "secret" {
 			t.Errorf("the key is now %q: %v", raw, err)
 		}
-		// What the profile says about Unix sockets is what this kernel does.
-		sock := filepath.Join(secrets, "s")
-		l, err := net.Listen("unix", sock)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer l.Close()
-		reached := map[bool]int{true: 0, false: 7}[p.SocketsExposed()]
-		want("a Unix socket, as reported", "python3 -c 'import socket; socket.socket(socket.AF_UNIX).connect(\""+sock+"\")' 2>/dev/null || exit 7", reached)
 		t.Log(p.Isolation())
 		// Where the operator's choice of directories exposes the key, serve
 		// must not start.
@@ -488,4 +485,92 @@ func TestSandboxProfileLive(t *testing.T) {
 		t.Error("the command went on after it was killed")
 	}
 	_ = os.RemoveAll(marker)
+}
+
+// liveNamespaces tries the ways out of the unshare profile's namespaces.
+func liveNamespaces(t *testing.T, p *SandboxProfile, want func(what, script string, code int)) {
+	t.Helper()
+	python := func(code string) string { return "python3 -c '" + code + "' 2>/dev/null || exit 7" }
+
+	// A socket with a path, in a directory that every user can open, and one with
+	// an abstract name, which has no path and no permissions.
+	sock := filepath.Join(shortDir(t), "s")
+	abstract := "seigo-test-" + strconv.Itoa(os.Getpid())
+	for _, addr := range []string{sock, "@" + abstract} {
+		l, err := net.Listen("unix", addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer l.Close()
+		c, err := net.Dial("unix", addr)
+		if err != nil {
+			t.Fatalf("control: %v", err)
+		}
+		_ = c.Close()
+	}
+	want("no Unix socket with a path", python(`import socket; socket.socket(socket.AF_UNIX).connect("`+sock+`")`), 7)
+	want("no abstract Unix socket", python(`import socket; socket.socket(socket.AF_UNIX).connect("\0`+abstract+`")`), 7)
+	want("its own Unix sockets", python(`import socket; s = socket.socket(socket.AF_UNIX); s.bind("u"); s.listen(); socket.socket(socket.AF_UNIX).connect("u")`), 0)
+
+	// The worker was started with an open file. No command gets it.
+	fd := inherited(t)
+	want("no inherited file", "cat /dev/fd/"+strconv.Itoa(fd)+" 2>/dev/null || exit 7", 7)
+	want("three open files", python(`import os; assert sorted(map(int, os.listdir("/proc/self/fd")))[:-1] == [0, 1, 2]`), 0)
+
+	want("a root of its own", `test -z "$(ls -A / | grep -vxE "bin|sbin|lib|lib32|lib64|libx32|usr|nix|proc|sys|etc|dev|tmp|home|opt|run|var|root|`+firstDir(p, t)+`")" && test ! -e /old`, 0)
+	want("a read-only root", "mkdir /x 2>/dev/null || exit 7", 7)
+	want("a read-only system", "touch /usr/x 2>/dev/null || exit 7", 7)
+	want("read-only devices", "rm -f /dev/null 2>/dev/null || exit 7", 7)
+	want("working devices", "echo x > /dev/null && head -c 9 /dev/urandom >/dev/null", 0)
+	want("a name that is not this machine's", `test "$(cat /proc/sys/kernel/hostname)" = localhost`, 0)
+
+	want("a system call filter", "grep -q 'Seccomp:.*2' /proc/self/status", 0)
+	want("no new user namespace", python("import os; os.unshare(os.CLONE_NEWUSER)"), 7)
+	want("no socket to a host of this machine", python("import socket; socket.socket(40, socket.SOCK_STREAM)"), 7)
+	want("no inheritable capability", "grep -q 'CapInh:.*0000000000000000' /proc/self/status", 0)
+
+	if p.limits == nil {
+		return
+	}
+	want("too much memory", "python3 -c 'x = bytearray(700 << 20)'", 137)
+	want("enough memory", "python3 -c 'x = bytearray(100 << 20)'", 0)
+	want("too many processes", python(`
+import subprocess
+try:
+    all = [subprocess.Popen(["sleep", "9"]) for _ in range(300)]
+except OSError:
+    raise SystemExit(0)
+raise SystemExit(1)`), 0)
+	seen := make(chan string, 1)
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	go func() {
+		for ctx.Err() == nil {
+			if files, _ := filepath.Glob(filepath.Join(p.limits.dir, "seigo-verifier-*", "cpu.max")); len(files) > 0 {
+				if procs, _ := os.ReadFile(filepath.Join(filepath.Dir(files[0]), "cgroup.procs")); len(procs) > 0 {
+					raw, _ := os.ReadFile(files[0])
+					seen <- string(raw)
+					return
+				}
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		seen <- "nothing"
+	}()
+	want("a process that stays", "setsid sleep 60 & sleep 1", 0)
+	if got := <-seen; got != "200000 100000\n" {
+		t.Errorf("cpu.max is %q", got)
+	}
+	if left, _ := filepath.Glob(filepath.Join(p.limits.dir, "seigo-verifier-*")); len(left) > 0 {
+		t.Errorf("cgroups left: %v", left)
+	}
+}
+
+// firstDir is where the directories of this test begin.
+func firstDir(p *SandboxProfile, t *testing.T) string {
+	names := []string{strings.Split(t.TempDir(), "/")[1], strings.Split(p.linker, "/")[1]}
+	for _, dir := range p.readable {
+		names = append(names, strings.Split(dir, "/")[1])
+	}
+	return strings.Join(names, "|")
 }

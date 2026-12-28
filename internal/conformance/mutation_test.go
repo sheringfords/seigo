@@ -2638,24 +2638,10 @@ var mutants = []mutant{
 		pkg:  "./internal/proof", run: "^TestBothVerifiersRefuseTheSameBundles$",
 	},
 	{
-		name: "Unshare profile starts with the files exposed", invariant: "SP3",
-		file: "cmd/seigo/verifier_cmd.go",
-		old:  "if box.FilesExposed() && !files {",
-		new:  "if box.FilesExposed() && !files && false {",
-		pkg:  "./cmd/seigo", run: "^TestUnshareNeedsLandlockOrAFlag$",
-	},
-	{
-		name: "Unreadable treatment of files means exposed", invariant: "SP3",
-		file: "internal/shadow/netns.go",
-		old:  "return \"\", nil, nil, fmt.Errorf(\"unknown treatment of files %q\", args[1])",
-		new:  "files = nil",
-		pkg:  "./internal/shadow", run: "^TestInitSandboxFailsClosed$",
-	},
-	{
 		name: "Relative path in the list of files", invariant: "SP3",
 		file: "internal/shadow/netns.go",
-		old:  "case !filepath.IsAbs(path):",
-		new:  "case !filepath.IsAbs(path) && false:",
+		old:  "case !filepath.IsAbs(path) || filepath.Clean(path) != path:",
+		new:  "case false:",
 		pkg:  "./internal/shadow", run: "^TestInitSandboxFailsClosed$",
 	},
 	{
@@ -2702,13 +2688,6 @@ var mutants = []mutant{
 		old:  " || sub == protocol.UnauthenticatedPrincipal",
 		new:  "",
 		pkg:  "./internal/server", run: "^TestDerivedKeys_LegacyRunWithoutAuthentication$",
-	},
-	{
-		name: "Profile hides that Unix sockets are open", invariant: "SP3",
-		file: "internal/shadow/sandbox.go",
-		old:  "(!p.confined || p.landlock < landlockSocketsABI)",
-		new:  "!p.confined",
-		pkg:  "./internal/shadow", run: "^TestIsolationSaysWhatTheKernelDoes$",
 	},
 	// Parallel sessions, the git remote and the execution witness.
 	{name: "digest replaces bytes that are not UTF-8", invariant: "SP1", file: "internal/shadow/shadow.go",
@@ -3433,13 +3412,6 @@ var mutants = []mutant{
 		old:  "if err := p.checkDestinations(); err != nil {",
 		new:  "if err := p.checkDestinations(); false && err != nil {",
 		pkg:  "./internal/server", run: "^TestShadowSettleNeedsTheSameDatabase$",
-	},
-	{
-		name: "Unshare profile starts with the sockets exposed", invariant: "SP5 (isolation)",
-		file: "cmd/seigo/verifier_cmd.go",
-		old:  "if box.SocketsExposed() && !sockets {",
-		new:  "if box.SocketsExposed() && !sockets && false {",
-		pkg:  "./cmd/seigo", run: "^TestUnshareNeedsLandlockOrAFlag$",
 	},
 	{
 		name: "relay into PostgreSQL with any login", invariant: "SP5 (isolation)",
@@ -5586,6 +5558,135 @@ ORDER BY e.xid ASC`,
 		return m.event(cur, "head_refused"`,
 		new: `		return m.event(cur, "head_refused"`,
 		pkg: "./internal/server", run: "^TestShadowVerifierForgeries$",
+	},
+	{
+		name: "profile without limits starts", invariant: "SP5 (isolation)",
+		file: "cmd/seigo/verifier_cmd.go",
+		old: `	if unlimited {
+`,
+		new: `	if unlimited || err != nil {
+`,
+		pkg: "./cmd/seigo", run: "^TestProfileNeedsLimitsOrAFlag$",
+	},
+	{
+		name: "profile hides that there are no limits", invariant: "SP5 (isolation)",
+		file: "internal/shadow/sandbox.go",
+		old: `		if !p.Limited() {
+`,
+		new: `		if !p.Limited() && p.loopback != p.loopback {
+`,
+		pkg: "./internal/shadow", run: "^TestUnshareLoopbackArgv$",
+	},
+	{
+		name: "unreadable limits mean none", invariant: "SP5 (isolation)",
+		file: "internal/shadow/netns.go",
+		old: `	case args[1] != unlimited:
+`,
+		new: `	case args[1] == "":
+`,
+		pkg: "./internal/shadow", run: "^TestInitSandboxFailsClosed$",
+	},
+	{
+		name: "limits do not reach the command", invariant: "SP5 (isolation)",
+		file: "internal/shadow/sandbox.go",
+		old: `		if p.limits != nil {
+			limits = `,
+		new: `		if p.limits != nil && p.loopback != p.loopback {
+			limits = `,
+		pkg: "./internal/shadow", run: "^TestUnshareLoopbackArgv$",
+	},
+	{
+		name: "command starts without one of its limits", invariant: "SP5 (isolation)",
+		file: "internal/shadow/cgroup.go",
+		old: `			return fmt.Errorf("%w: no limit %s: %w", errSandbox, l.file, err)
+`,
+		new: `			continue
+`,
+		pkg: "./internal/shadow", run: "^TestCommandLimits$",
+	},
+	{
+		name: "worker moves out of a cgroup with others", invariant: "SP5 (isolation)",
+		file: "internal/shadow/cgroup.go",
+		old:  "if strings.TrimSpace(string(raw)) != strconv.Itoa(pid) {",
+		new:  `if strings.TrimSpace(string(raw)) == "" {`,
+		pkg:  "./internal/shadow", run: "^TestDelegatedCgroups$",
+	},
+	{
+		name: "missing cgroup controller goes unseen", invariant: "SP5 (isolation)",
+		file: "internal/shadow/cgroup.go",
+		old:  "if !slices.Contains(strings.Fields(string(raw)), c) {",
+		new:  "if !slices.Contains(strings.Fields(string(raw)), c) && c == \"\" {",
+		pkg:  "./internal/shadow", run: "^TestDelegatedCgroups$",
+	},
+	{
+		name: "filter reads the calls of another processor", invariant: "SP5 (isolation)",
+		file: "internal/shadow/seccomp.go",
+		old:  "{code: bpfEqual, jt: 1, k: p.audit}, end(seccompKill)",
+		new:  "{code: bpfEqual, jt: 1, k: p.audit}, end(seccompAllow)",
+		pkg:  "./internal/shadow", run: "^TestSystemCallFilter$",
+	},
+	{
+		name: "filter forgets the second table of calls", invariant: "SP5 (isolation)",
+		file: "internal/shadow/seccomp.go",
+		old: `	if p.x32 {
+`,
+		new: `	if p.x32 && arch == "" {
+`,
+		pkg: "./internal/shadow", run: "^TestSystemCallFilter$",
+	},
+	{
+		name: "command makes namespaces with clone", invariant: "SP5 (isolation)",
+		file: "internal/shadow/seccomp.go",
+		old:  "{code: bpfAnySet, jf: 1, k: cloneNamespaces}",
+		new:  "{code: bpfAnySet, jf: 1, k: cloneNamespaces &^ 0x10000000}",
+		pkg:  "./internal/shadow", run: "^TestSystemCallFilter$",
+	},
+	{
+		name: "command makes namespaces with clone3", invariant: "SP5 (isolation)",
+		file: "internal/shadow/seccomp.go",
+		old:  "{code: bpfEqual, jf: 1, k: callClone3}, end(errNoSys)",
+		new:  "{code: bpfEqual, jf: 1, k: callClone3}, end(seccompAllow)",
+		pkg:  "./internal/shadow", run: "^TestSystemCallFilter$",
+	},
+	{
+		name: "command opens a socket to the host of the machine", invariant: "SP5 (isolation)",
+		file: "internal/shadow/seccomp.go",
+		old:  "end(errNoFamily), end(seccompAllow)",
+		new:  "end(seccompAllow), end(seccompAllow)",
+		pkg:  "./internal/shadow", run: "^TestSystemCallFilter$",
+	},
+	{
+		name: "processor without a filter starts commands", invariant: "SP5 (isolation)",
+		file: "internal/shadow/seccomp.go",
+		old: `	if !ok {
+		return nil, fmt.Errorf("no system call filter for the processor %s", arch)
+	}
+`,
+		new: "\tif !ok {\n\t\t_ = fmt.Sprint()\n\t}\n",
+		pkg: "./internal/shadow", run: "^TestSystemCallFilter$",
+	},
+	{
+		name: "programs get the open files of the worker", invariant: "SP5 (isolation)",
+		file: "internal/shadow/fds.go",
+		old:  "err == nil && fd > 2 {",
+		new:  "err == nil && fd > 2000 {",
+		pkg:  "./internal/shadow", run: "^TestProgramsGetNoOpenFiles$",
+	},
+	{
+		name: "seatbelt allows what it does not name", invariant: "SP5 (isolation)",
+		file: "internal/shadow/seatbelt.go",
+		old: `(deny default)
+`,
+		new: `(allow default)
+`,
+		pkg: "./internal/shadow", run: "^TestSeatbeltArgv$",
+	},
+	{
+		name: "seatbelt lets a command write everywhere it reads", invariant: "SP5 (isolation)",
+		file: "internal/shadow/seatbelt.go",
+		old:  `allow("file-read* process-exec file-map-executable", append`,
+		new:  `allow("file-read* file-write* process-exec file-map-executable", append`,
+		pkg:  "./internal/shadow", run: "^TestSeatbeltArgv$",
 	},
 }
 
