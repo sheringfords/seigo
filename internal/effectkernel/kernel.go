@@ -275,6 +275,13 @@ func (k *Kernel) Serve(ctx context.Context, s Surface) {
 // Submit admits a proposal, or finds the run that its key has already, and takes
 // it as far as it can go now.
 func (k *Kernel) Submit(ctx context.Context, p *Proposal) Outcome {
+	locks, err := k.waitForLocks(ctx, p)
+	if err != nil {
+		unknown := p.Run // there is no row, so nobody is told its ID
+		unknown.ID = ""
+		return Outcome{Kind: GuardRefused, Run: unknown, Terms: p.Call.Terms(p.Run), Err: err}
+	}
+	defer locks.Release()
 	if d := p.Call.Terms(p.Run).TotalDeadline; d > 0 {
 		p.Run.TotalDeadlineAt = k.now().Add(d).Format(store.DeadlineTime)
 	}
@@ -299,6 +306,7 @@ func (k *Kernel) Submit(ctx context.Context, p *Proposal) Outcome {
 		}
 	}
 	req := p.Guard
+	req.Locks = locks
 	return k.admit(ctx, run, p.Call, &req, p.Inline)
 }
 

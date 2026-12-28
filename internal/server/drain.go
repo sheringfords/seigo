@@ -100,6 +100,7 @@ func (s *Server) untilCut(ctx context.Context) (context.Context, context.CancelF
 func (s *Server) stopAccepting() {
 	if s.active.close() {
 		close(s.stopping)
+		s.concurrency.StopQueue() // whoever waits for a lock has sent nothing yet
 	}
 }
 

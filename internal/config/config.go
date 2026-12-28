@@ -98,6 +98,11 @@ type Config struct {
 	APPAExitQuantum string `yaml:"appa_exit_quantum,omitempty"`
 	// Overload bounds the work that seigo serve takes at once.
 	Overload *OverloadConfig `yaml:"overload,omitempty"`
+	// ConcurrencyMode says what a call does whose resource is locked: fail_fast
+	// (default) refuses it with a 409, and fifo lets it wait in line.
+	ConcurrencyMode string `yaml:"concurrency_mode,omitempty"`
+	// ConcurrencyQueue bounds the lines of concurrency_mode: fifo.
+	ConcurrencyQueue *QueueConfig `yaml:"concurrency_queue,omitempty"`
 	// IFCLabels registers taint labels, such as domain:hr, besides the built-in
 	// ones and those that a target's ifc block names. Callers may use only
 	// registered labels.
@@ -148,7 +153,8 @@ func (c *Config) validateAPPA() error {
 	}
 	_, err := c.ExitQuantum()
 	_, limits := c.Limits()
-	return errors.Join(err, limits)
+	_, queue := c.LockQueue()
+	return errors.Join(err, limits, queue)
 }
 
 func (c *Config) validateRisk() error {

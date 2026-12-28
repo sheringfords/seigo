@@ -31,6 +31,9 @@ var (
 	ErrLeaseDenied       = errors.New("lease_denied")
 	ErrResourceConflict  = errors.New("resource_conflict")
 	ErrInvalidGuardInput = errors.New("invalid_guard_input")
+	// ErrQueueShed comes with ErrResourceConflict: nobody waited until the lock was
+	// free. The same call can be sent again.
+	ErrQueueShed = concurrency.ErrQueueShed
 )
 
 // Request carries the transport-agnostic v0.6 guard metadata for a single execution.
@@ -64,6 +67,8 @@ type Request struct {
 	// the same dispatch has to use the same one, and the lease is charged once.
 	// Without a name this is a charge of its own.
 	Budget string
+	// Locks are the locks of this request, if they were taken before it had a run.
+	Locks *Locks
 }
 
 // Kernel is the shared execution guard kernel invoked by CLI (engine), stdio MCP (proxy),
@@ -223,60 +228,11 @@ func (k *Kernel) CheckExecutionAndAcquire(req Request, gp config.GuardPolicy, pa
 func (k *Kernel) CheckExecutionWithRefund(req Request, gp config.GuardPolicy, params map[string]any) (_ *concurrency.FenceToken, settle func(spent bool) error, _ error) {
 	settle = func(bool) error { return nil }
 	// 1. Resource-Keyed Concurrency Control (Fencing) FIRST.
-	var fenceTok *concurrency.FenceToken
-	callerKey, base := strings.TrimSpace(req.ResourceKey), ""
-	if gp.DefaultResourceFence {
-		// RFC-002: a pivot is serialized per operation, whatever key the caller
-		// names. Its key is a second lock below this one, never a replacement:
-		// two keys would otherwise be two independent fences for one effect.
-		if base = PivotLockKey(req.DefaultResource); base == "" {
-			return nil, nil, fmt.Errorf("%w: a pivot needs the resource of its operation", ErrResourceConflict)
-		}
-	}
-	if callerKey == base {
-		callerKey = ""
-	}
-	if ReservedLockKey(callerKey) {
-		return nil, nil, fmt.Errorf("%w: the resource key is reserved for the server's own locks", ErrInvalidGuardInput)
-	}
-	if callerKey == "" && base == "" {
-		if gp.RequireFencing {
-			return nil, nil, fmt.Errorf("%w: resource_key fencing required by policy", ErrResourceConflict)
-		}
-	} else {
-		ttl := req.LockTTL
-		if ttl <= 0 {
-			ttl = 30 * time.Second
-		}
-		if req.MinLockTTL > ttl {
-			ttl = req.MinLockTTL
-		}
-		if ttl > concurrency.MaxLockTTL {
-			ttl = concurrency.MaxLockTTL
-		}
-		holderRun := randomID("fence_")
-		agent := req.AgentID
-		if agent == "" {
-			agent = req.OwnerID
-		}
-		// The expected version is that of the key the caller named.
-		keys, versions := []string{callerKey}, []uint64{req.ExpectedVersion}
-		if base != "" && callerKey != "" {
-			keys, versions = []string{base, callerKey}, []uint64{0, req.ExpectedVersion}
-		} else if base != "" {
-			keys = []string{base}
-		}
-		for i, key := range keys {
-			tok, err := k.Concurrency.AcquireContext(req.context(), LockKey(req.Tenant, key), holderRun, agent, versions[i], ttl)
-			if err != nil {
-				_ = k.AbortFence(fenceTok)
-				return nil, nil, fmt.Errorf("%w: %v", ErrResourceConflict, err)
-			}
-			if fenceTok == nil {
-				fenceTok = &tok
-			} else {
-				fenceTok.Narrower = &tok
-			}
+	fenceTok, held := req.Locks.take()
+	if !held {
+		var err error
+		if fenceTok, err = k.acquireLocks(req, gp); err != nil {
+			return nil, nil, err
 		}
 	}
 

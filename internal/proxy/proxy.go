@@ -176,6 +176,8 @@ func New(opts Options) (*Proxy, error) {
 		}
 		return time.Now().UTC()
 	}
+	guards := guard.New(opts.Store, opts.Identity)
+	effectkernel.QueueLocks(guards, opts.Config)
 	p := &Proxy{
 		now:           now,
 		scope:         scope,
@@ -184,7 +186,7 @@ func New(opts Options) (*Proxy, error) {
 		workDir:       opts.WorkDir,
 		cfg:           opts.Config,
 		baseGuard:     baseGuard,
-		guards:        guard.New(opts.Store, opts.Identity),
+		guards:        guards,
 		ownerID:       fmt.Sprintf("mcp-%d-%s", os.Getpid(), newRunID()),
 		callTimeout:   timeout,
 		drivers:       opts.Drivers,

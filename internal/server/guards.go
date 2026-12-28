@@ -158,6 +158,8 @@ func (s *Server) buildGuardRequest(r *http.Request, principal authPrincipal, act
 
 func writeGuardError(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, guard.ErrQueueShed): // also an ErrResourceConflict
+		writeOverloaded(w)
 	case errors.Is(err, guard.ErrQuarantined):
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "quarantined", "detail": err.Error()})
 	case errors.Is(err, guard.ErrLeaseDenied):

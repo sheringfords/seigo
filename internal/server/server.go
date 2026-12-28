@@ -204,6 +204,7 @@ func New(opts Options) *Server {
 	// One kernel for the process: with two, a limit kept in memory counts twice.
 	gk := guard.New(opts.Store, opts.Identity)
 	eng.Guards = gk
+	effectkernel.QueueLocks(gk, cfg)
 	maxBody := opts.MaxBodyBytes
 	if maxBody <= 0 {
 		maxBody = DefaultMaxBodyBytes
@@ -231,6 +232,10 @@ func New(opts Options) *Server {
 	limits, err := cfg.Limits()
 	if err != nil { // Validate refuses such a file
 		limits = config.DefaultOverload
+	}
+	queue, err := cfg.LockQueue()
+	if err != nil {
+		queue = config.LockQueue{}
 	}
 	nowFn := opts.Now
 	if nowFn == nil {
@@ -284,7 +289,7 @@ func New(opts Options) *Server {
 		memory:      memory.New(opts.Store, opts.Identity, memory.Options{}),
 		httpClient:  httpClient,
 		readClient:  readClient,
-		limits:      newOverload(limits, maxBody),
+		limits:      newOverload(limits, queue, maxBody),
 		nowFn:       nowFn,
 		abandon:     &epoch.Coordinator{KV: opts.Store, Now: nowFn},
 		newRunIDFn:  newRunIDFn,
