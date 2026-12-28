@@ -163,8 +163,17 @@ because the log is kept, and copied again as a whole, until a checkpoint succeed
 
 ## Schema version
 
-This version has schema version 16. It moves shadow sessions from `kv_state` into the tables `shadow_sessions` and
-`shadow_session_events`, in one transaction. Every signed event keeps its bytes.
+This version has schema version 19:
+
+- 16 moves shadow sessions from `kv_state` into the tables `shadow_sessions` and `shadow_session_events`, in one
+  transaction. Every signed event keeps its bytes.
+- 17 gives each event on PostgreSQL the number of its transaction.
+- 18 counts the runs of each scope in rows of their own, and moves the calls of the rate limits to the table
+  `rate_reservations`. On PostgreSQL it waits for the writers of runs.
+- 19 gives the authority incarnation its random part. All leases and approval tokens from before end with the
+  next start, as with every start.
+
+Do not run an older server on the same database at the same time.
 
 Seigo migrates its database when it opens it. A program refuses a database that a
 later version has migrated, with `the database was migrated by a later version of
@@ -235,8 +244,8 @@ What a checkpoint cannot do:
   or if the standby lacks less than that, spent leases and approval tokens can work again.
   Restart every `seigo serve` after a failover of the database.
 - Whoever can change the file and the database can hide a restore.
-- Without the file, only the clock keeps a new incarnation above the forgotten ones, so
-  it must not go back.
+- Without the file, a restore goes unnoticed. The leases and approval tokens from before it end all the same: each
+  incarnation has 64 random bits, so a number that a slow clock gives twice is still another incarnation.
 
 1. Stop every `seigo serve`, and keep the damaged state for the investigation.
 2. Put the files back into an empty state directory, for the server's user only:
@@ -262,6 +271,21 @@ What a checkpoint cannot do:
 
 Runs that were open in the backup are `UNCERTAIN` or wait for approval after the
 restore. Resolve them as usual, with `seigo reconcile`.
+
+## Several servers
+
+**Clocks.** The servers that share a PostgreSQL use its clock for locks, fences and rate limits. A lease and a
+DPoP proof carry a time that the server's own clock judges. Keep the clocks within five minutes of each other: a server
+remembers each used proof for that much longer than the proof is valid.
+
+**Leadership.** One server sweeps. Each of its writes checks in the same transaction that it still leads. A server that
+was stopped or cut off, and wakes up after another one took over, changes nothing more. Two things it may still record: the outcome of a call that it
+had sent already, and the return of a lock.
+
+**Event streams.** On PostgreSQL an event shows only when no older transaction with writes is open any more, so that none is
+skipped. A transaction that has written and stays open for minutes, in any database of the same PostgreSQL, holds back
+`/v1/events` for as long. Set `idle_in_transaction_session_timeout`, and look for old transactions in
+`pg_stat_activity`. The runs and their records do not wait.
 
 ## Change the signing key
 

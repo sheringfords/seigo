@@ -4,7 +4,7 @@
 
 **Check these before you upgrade:**
 
-1. **The database gets schema version 16.** Upgrade all servers that share a database together. An older program refuses
+1. **The database gets schema version 19.** Upgrade all servers that share a database together. An older program refuses
    the database afterwards, so make a backup first.
 2. **`seigo inference serve` no longer believes `fast_fenced` from everybody.** Set `SEIGO_PRIORITY_TOKEN` (at least 32
    characters) and let the harness send it in `X-Seigo-Priority-Token`. Without it, such a turn gets the default
@@ -29,8 +29,21 @@
 7. **On macOS a commit in SQLite takes about 5 ms where it took 0.5 ms**, and an allowed write about 30 ms where it took 5 ms. `fsync` alone leaves
    data in the cache of the drive there. Linux is as before.
 
+8. **`--sandbox-profile unshare` needs a delegated cgroup**, or `--allow-no-limits`. With systemd, add `Delegate=cpu memory pids` to the
+   unit of the verifier. It needs Linux 5.12, and no `unshare` program any more. An AppArmor profile must name `seigo` now. See
+   [remote workers](docs/remote-worker-profile.md).
+9. **Verify shadow sessions again** that an external verifier verified before the upgrade and that are not promoted yet. The verifier has not
+   signed their history.
+10. **A rate limit counts each call once.** The circuit breaker and the target shared one list, so a call that both
+    limited counted twice. On PostgreSQL the window follows the clock of the database.
+
 ### Fixed
 
+- `/v1/events` on PostgreSQL skipped events of a transaction that got its numbers early and committed late.
+- A leader that was stopped for longer than its lease could go on with its sweep when it woke up, beside its successor.
+- A server with a fast clock forgot a used DPoP proof while another server still accepted it.
+- After a restore, a clock that was behind could give an authority incarnation the number of a forgotten one. Its spent leases then worked again.
+- A verifier passed files that it was started with, such as those of a supervisor, on to candidates.
 - On macOS an acknowledged commit could be lost with the power, because SQLite did not ask the drive to write its cache.
 - SQLite settings such as `synchronous` and `foreign_keys` were set on the first connection only. If the driver opened another one, that had the defaults.
 - After a failed sync of the database, Seigo went on. The next sync can succeed without the pages that were lost. The store refuses all work now,
@@ -54,8 +67,21 @@
   after a signal.
 - A command that had left a process behind with its output open was not ended by its timeout.
 
+### Changed
+
+- Counts of runs and rate limits read no list and no `COUNT(*)`. The circuit breaker takes a lock for each scope that it limits, in
+  one order, in place of one lock for all tenants. A call over its rate limit is refused without a lock.
+- All event streams of a server share one reader of the database.
+- Locks and fences on PostgreSQL end by the clock of the database. In memory they use the monotonic clock.
+- The `unshare` profile starts its namespaces itself and gives each command a root directory of its own (`pivot_root`), a filter for
+  system calls and a cgroup. `--allow-files-exposed` and `--allow-sockets-exposed` have no effect any more.
+
 ### Added
 
+- **An external verifier signs the history of each shadow session** that it verifies, and refuses one that does not extend what it saw
+  before. See [remote workers](docs/remote-worker-profile.md#one-history-of-a-session).
+- `proof.MerkleTree`, `proof.ConsistencyProof` and `proof.EpochHead`: a root that grows with its log, and proofs that a longer log only adds (RFC 6962).
+- `--sandbox-profile seatbelt` for macOS, and `verifier check-sandbox` names the barriers that a machine has.
 - **A dispatch claim can be used once.** Whoever claims a run gets a claim that only the store's transaction can make. It is
   used up in memory and in the database, right before the call is sent, and holds for one operation, input, owner,
   generation and incarnation. A call without a good claim is not sent: `dispatch_claim_refused`.
@@ -72,7 +98,7 @@
 - `keep_alive_reads` on a target: the reads that may share connections. All other requests keep a connection of their own.
 - `appa_label_budget_bits`, `appa_exit_quantum`, and `labels` in a budget grant. See [RFC-004](docs/rfcs/RFC-004-ifc-and-airlock-taint-tracking.md).
 - Benchmarks of latency at a fixed rate, of allocations and of long shadow histories, on both databases.
-- 778 mutants in total. See evidence §2.26 to §2.28 for tests and gaps.
+- 838 mutants in total. See evidence §2.26 to §2.29 for tests and gaps.
 
 ## 1.5.1
 

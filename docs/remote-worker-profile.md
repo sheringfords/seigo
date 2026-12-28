@@ -81,9 +81,9 @@ profile refuses replays and PostgreSQL copies, `check-sandbox` says why, and
 `serve` does not start with `--postgres-dsn-env`. A socket's path is limited to 103
 characters, so keep `--work-dir` short.
 
-**`--sandbox-profile unshare`** (Linux, no image, needs `unshare` of util-linux)
-gives each command new user, PID, mount, IPC and network namespaces, and ends
-all its processes. The network namespace has no way out:
+**`--sandbox-profile unshare`** (Linux 5.12 or later, no image, no other program)
+gives each command new user, PID, mount, IPC, host name and network namespaces, and
+ends all its processes. The network namespace has no way out:
 
 - `--sandbox-network none` (default): no interface is up.
 - `--sandbox-network loopback`: `127.0.0.1` works, but only between the
@@ -94,11 +94,12 @@ A replay and a PostgreSQL copy turn loopback on for their commands, with either
 setting.
 
 Before every command, a small helper inside the namespaces (Seigo itself) checks
-that nothing but loopback is up, gives up all capabilities and forbids new ones.
-If something is wrong, the command does not run.
+that nothing but loopback is up. It moves to a new root directory, gives up all
+capabilities, forbids new ones and sets the system call filter. If one of these steps
+fails, the command does not run.
 
-**Files.** On a kernel with Landlock (5.13 and later, unless it is switched off)
-the helper also takes away every file except these:
+**Files.** The new root is an empty file system in memory (`pivot_root`). It holds
+only these:
 
 - to read and write: the job's directory, its database copy, and an empty
   directory of its own, which is `HOME` and `TMPDIR`;
@@ -107,43 +108,58 @@ the helper also takes away every file except these:
   public certificates;
 - `/dev/null`, `/dev/zero`, `/dev/full`, `/dev/random` and `/dev/urandom`.
 
-So `/tmp`, `/opt`, `/dev/shm`, home directories and the rest of `/etc` are out of
-reach. If a test needs tools from elsewhere, name their directory with
+So `/tmp`, `/opt`, `/dev/shm`, home directories and the rest of `/etc` are not there.
+If a test needs tools from elsewhere, name their directory with
 `--sandbox-read /opt/go` (repeatable). At start, the verifier tries to read its
 own key, its chain and its TLS key from inside, and does not start if it can. It
-does not look for sockets.
+does not look for sockets: name no directory that holds one.
 
-Without Landlock, candidates can read whatever the worker's user can, the
-worker's key included, and `verifier serve` refuses to start. If you accept
-that, add `--allow-files-exposed` and `--allow-sockets-exposed`.
+**Sockets.** The Unix sockets of this machine have no path in the new root, and those
+with an abstract name belong to another network namespace. A command cannot reach
+Docker, the service manager or an SSH agent. Files that the verifier had open when it
+was started do not reach a command either.
 
-Landlock is not a container:
+**System calls.** The filter refuses mounts, new namespaces, kernel modules, BPF, keys,
+clocks, `io_uring` and every kind of socket except Unix, IPv4, IPv6 and netlink. It exists for
+x86-64 and arm64. On another processor the profile does not start.
 
-- it does not control `chmod`, `chown`, `touch` or `stat`. The candidate runs as
-  the worker's user, so it can change the mode of a file that it cannot open;
-- before kernel 6.2, a file that is out of reach can still be emptied with
-  `truncate`;
-- **below Landlock ABI 9 it does not control connecting to a Unix socket**, and
-  most kernels are below: Ubuntu 24.04 with Linux 6.8 has ABI 4. What listens
-  there is outside the sandbox and acts for whoever connects. The user's service
-  manager (`/run/user/<uid>/bus`), Docker (`/run/docker.sock`) or an SSH agent is
-  then a way out, **also to the worker's key**. So `verifier serve` refuses to
-  start there. If you want it, run the verifier as a user of its own, with no login
-  session and no lingering (`loginctl disable-linger`), and in no group that opens
-  such a socket, and add `--allow-sockets-exposed`. `check-sandbox` names the ABI
-  and calls the profile `partly confined`. From ABI 9 on, Landlock blocks these
-  connections.
+**Landlock.** Where the kernel has it, Landlock says once more which files a command can
+open. It is a second barrier, and the profile does not need it.
 
-For code that you do not trust, use a container.
+**Limits.** Each command gets a cgroup with two processors, 512 MB of memory without swap, and
+256 processes. The verifier needs a cgroup v2 that is delegated to its user, with
+no other process in it. With systemd:
+
+```ini
+# /etc/systemd/system/seigo-verifier.service
+[Service]
+User=seigo-verifier
+Delegate=cpu memory pids
+ExecStart=/usr/local/bin/seigo verifier serve --sandbox-profile unshare ...
+```
+
+The verifier moves itself to the cgroup `worker` beneath it, and makes one for each command beside
+that. If it cannot set the limits, it does not start. `--allow-no-limits` accepts that a candidate can use up
+the machine.
+
+The candidate runs as the worker's user, and shares the kernel with the machine. For code that
+you do not trust, use a virtual machine for the verifier, and nothing else on it.
 
 It needs a kernel that lets ordinary users create user namespaces. Ubuntu 23.10
-and later stop that with AppArmor; allow it with an AppArmor profile for
-`unshare`, or for the whole machine with `sysctl
+and later stop that with AppArmor; allow it with an AppArmor profile for the
+`seigo` program (`userns,`), or for the whole machine with `sysctl
 kernel.apparmor_restrict_unprivileged_userns=0`.
 
+**`--sandbox-profile seatbelt`** (macOS) is for trying things out on a Mac. It uses
+`sandbox-exec`. A command has no network, no sockets and no system services. It reads the
+system's programs, writes to the job's directories, and sees no other file of this machine. There is no
+relay, so replays and PostgreSQL copies are refused. macOS cannot limit memory or processes here, and
+a process that leaves its group stays, still confined. So this profile always needs `--allow-no-limits`.
+
 **See what a machine can do** before you choose. This tries the profiles and
-exits with 1 if none works, or if the one you name does not. On macOS, `unshare`
-is reported as unavailable, and `verifier serve` refuses to start with it.
+exits with 1 if none works, or if the one you name does not. It names each barrier that this
+machine has, and why there are no limits. Run it in the same cgroup as the verifier. On macOS, `unshare` is
+reported as unavailable, and `verifier serve` refuses to start with it.
 
 ```bash
 seigo verifier check-sandbox --sandbox-image candidate-tests:1
@@ -218,6 +234,24 @@ incarnation verified. Find out what happened, and enroll with `--replaces`.
 - Update Seigo and its verifiers together: attestations without a chain are
   refused.
 
+### One history of a session
+
+After each verification, the server signs the head of the session's events: how many there are, and the
+root of their Merkle tree (RFC 6962). The verifier signs it too. It keeps the last head of each session in
+`<chain file>.heads`, and signs a new one only with a proof that the new log adds to the old one.
+
+So whoever holds the server's key and database cannot take back or replace what the verifier has
+seen and then promote. Promotion computes the root again. If two heads contradict each other, the
+verifier writes both to its log. Both carry the server's signature, which proves the change.
+
+- If the verifier does not sign, the session is open again (`head_refused`), and `verify` answers
+  `502 verifier_failed`.
+- A verifier of an older version signs no heads, and the server accepts that. Once an incarnation has signed one, it
+  has to sign all.
+- A new verifier, and one that lost the `.heads` file, begins with the head that it is shown first. It keeps
+  the heads of the last 10,000 sessions.
+- Nobody else sees the heads. A server and a verifier in the same hands can agree on any history.
+
 ## 3. Check it
 
 ```bash
@@ -249,8 +283,8 @@ ends in `502 verifier_failed` with no witness.
 ## What it does not do
 
 - **Seigo is not the sandbox.** A profile asks Docker, Podman or the kernel for
-  isolation. Apart from the look at the interfaces and at the worker's own keys
-  in the `unshare` profile, it does not test that it holds. `--sandbox` is only
+  isolation. Apart from the look at the interfaces and at the worker's own keys, it does not test
+  that it holds. `--sandbox` is only
   the words put before each command. A
   candidate that can read the worker's key can sign its own passing result, and
   one that leaves a process behind can tamper with later jobs. `--allow-unsandboxed` accepts exactly that risk.
