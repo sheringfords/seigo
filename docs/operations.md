@@ -31,6 +31,26 @@ warns at every start, unless `--agent-uid <uid or name>` names the agents' user 
 
 `docker compose up` publishes the server and `seigo-inspect` on `127.0.0.1` of the host only.
 
+## Stop the server
+
+`seigo serve` stops on SIGTERM or SIGINT (Ctrl-C), in this order:
+
+1. It takes no new connections. A request on an open one gets `503` with `Retry-After`, and event streams end.
+2. Calls that are at a target have `--drain-timeout` (15 seconds by default, at most 10 minutes) to end by themselves.
+   Their outcomes are recorded as always, also when the caller has gone.
+3. What is left is cut off and recorded as UNCERTAIN, because the target may have done it. The next server probes it
+   as after a lost answer.
+4. The queues of captures and rule counts are written, and the leader's role is given up.
+
+Steps 3 and 4 have fixed limits too. A server ends at most 15 seconds after its
+`--drain-timeout`, even if a target or a caller hangs. Give the supervisor more time than that before it kills the process:
+35 seconds with the default (`docker-compose.yml` says so; for systemd it is `TimeoutStopSec`). Choose a
+`--drain-timeout` above the longest `timeout` of your targets if no call should be cut off.
+
+A second signal ends the process at once. That is safe, as a crash is: a run in flight becomes UNCERTAIN when its lease ends.
+
+A promotion of a shadow session is not cut off. It continues where it was after the next start.
+
 ## Health
 
 `GET /v1/health` is for load balancers. It needs no token, asks the store one

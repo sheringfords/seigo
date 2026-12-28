@@ -762,6 +762,34 @@ returns an error in a program that is no test (`store.TestOpenTestCopyNeedsATest
 | Local manifest approval skips the terminal | I11 | `seigo.TestManifestLocalCLI` |
 | Influence attributes another principal's runs | I12 | `server.TestMemoryRevocationAndInfluenceAreTenantScoped` |
 | Memory influence read is not recorded | I12 | `memory.TestOriginRevocationAndInfluencedRuns` |
+| Claim used twice in memory | linear handles | `permit.TestDispatchClaimIsSpentInMemoryFirst` |
+| Claim not bound to its run in memory | linear handles | `permit.TestDispatchClaimIsBound` |
+| Claim not used in the store | linear handles | `permit.TestDispatchClaimIsUsedOnceAcrossReopen` |
+| Spent claim can be used after a restart | linear handles | `permit.TestDispatchClaimIsUsedOnceAcrossReopen` |
+| Claim of an earlier generation is used | linear handles | `permit.TestDispatchClaimIsBound` |
+| Claim not bound to the operation | linear handles | `permit.TestDispatchClaimIsBound` |
+| Claim not bound to the resource | linear handles | `permit.TestDispatchClaimIsBound` |
+| Claim outlives its incarnation | linear handles | `permit.TestDispatchClaimEnds` |
+| Used claim settles the run of its first user | linear handles | `permit.TestDispatchClaimIsUsedOnceAcrossReopen` |
+| Approval permit used twice in memory | linear handles | `permit.TestApprovalPermitIsUsedOnceAcrossReopen` |
+| Approval permit good for another run | linear handles | `permit.TestApprovalPermitIsUsedOnceAcrossReopen` |
+| Server sends without using the claim | linear handles | `server.TestDispatchClaimSendsOnce` |
+| Server dispatches without using the approval | linear handles | `server.TestApprovalPermitDispatchesOnce` |
+| Engine runs a command without using the claim | linear handles | `engine.TestCommandNeedsAClaim` |
+| Proxy forwards without using the claim | linear handles | `proxy.TestForwardNeedsAClaim` |
+| Live run of another proxy taken for a crash | I1 | `proxy.TestLiveRunOfAnotherProxyIsLeftAlone` |
+| Stopping server lets new requests in | bounded drain | `server.TestShutdownLetsCallsInFlightSettle` |
+| Server does not wait for calls in flight | bounded drain | `server.TestShutdownLetsCallsInFlightSettle` |
+| Hanging target is not cut off | bounded drain | `server.TestShutdownCutsOffATargetThatHangs` |
+| Event stream holds up a server that stops | bounded drain | `server.TestShutdownEndsEventStreams` |
+| Target that does not read holds a proxy call | bounded drain | `proxy.TestDownstreamThatDoesNotRead` |
+| Idle proxy session does not stop | bounded drain | `proxy.TestIdleSessionStops` |
+| Client that does not read holds a stopped proxy | bounded drain | `proxy.TestSessionWithAClientThatDoesNotReadStops` |
+| Detached child holds a killed command | bounded drain | `engine.TestCommandWithADetachedChildEnds` |
+| Wait class of an untrusted caller goes ahead | I9 | `inference.TestWaitClassBecomesPriority` |
+| Wrong priority token accepted | I9 | `inference.TestWaitClassBecomesPriority` |
+| Priority without a configured token | I9 | `inference.TestNoPriorityTokenMeansNoPriority` |
+| Short priority token accepted | I9 | `inference.TestNothingIsOnByDefault` |
 
 SP1 to SP5 belong to Shadow Production (§2.11): SP1 steward authority, SP2
 nothing is promoted unverified, SP3 a refusal leaves production unchanged, SP4
@@ -1134,7 +1162,7 @@ and AD3 that a caller cannot widen what it was given.
 | **Outcomes are what Seigo recorded**, whatever the target writes in its answer. | `effect.TestOutcomesLive`, `…RedirectDoesNotCarryTheToken`, `workflow.TestAnswerVectors` (39 cases, also Python and Node) | real; the vectors use a stub server | A read has no run, so its error codes may be the target's. |
 | **A workflow step has one effect** through a lost worker, an approval, a lost answer and a lost history. An uncertain effect never fails a step, and neither does any refusal but `policy_denied`, which comes after the look for an earlier run. | `workflow.TestDurableWorkflowLive`, `…SDKHelpersLive` (python3 and node), `…StepKeyVectors`, `…OnlyAbsentEffectsFailAStep`, `…ChangedStepDoesNotFailLive` (MCP and REST), `…RefusalBeforeTheLookupDoesNotFailLive` (expired token, quarantine, renamed target), `…DeniedStepFailsLive`, `…SagaRecordRefusesASecondRun` | real adapter; the engine is a **model** of 40 lines | A step that was refused and never sent waits as well, until someone acts on its code. A lease or label refusal was not run as a case of its own. Never run with Temporal or Restate. The two snippets in the docs were not run. |
 | **Promotion needs the required bundles** about exactly this witness, by the configured key, with enough cases and fresh. A failure is final. The receipt names them. | `server.TestShadowPromotionNeedsExternalEvidence` (code, SQLite, API), `…ShadowEvidenceWithoutRepository` (API only), `evidence.TestBundleIsBoundToOneCandidate`, `…Summarize`, `main.TestEvidenceSignCommand` | real; the engines are keys in the test, the reports short samples | No real fuzzer or analyzer was run. The database was SQLite. Seigo cannot tell whether the engine tested the tree it names. A failure that nobody submits is not seen. |
-| **Wait classes become priorities**; a caller's own is removed. | `inference.TestWaitClassBecomesPriority` | real adapter, **stub** engine; field names, bounds and directions taken from the engines' documentation | No engine was run and nothing was measured. |
+| **Wait classes become priorities**; a caller's own is removed, and only a caller with the token goes ahead. | `inference.TestWaitClassBecomesPriority`, `…NoPriorityTokenMeansNoPriority` | real adapter, **stub** engine; field names, bounds and directions taken from the engines' documentation | No engine was run and nothing was measured. |
 | **A draft never has an effect**, even if an operator lists one by mistake, and a cached answer is not served after quarantine. | `inference.TestDraftsLive`, `…NothingIsOnByDefault` | real | The draft budget is kept in memory, per session. |
 
 ### 2.15 Closing the loop (v1.0)
@@ -1339,6 +1367,19 @@ Tests ran on macOS with SQLite, and the store also with PostgreSQL (a throwaway 
 | **The output of a command is bounded while it runs.** | `capped.TestOutputEqualsTheCutOfTheWholeText`, `…OutputKeepsNoMoreThanItsLimit`, `engine.TestShellOutputIsBounded` | real | |
 
 15 mutants were added for these properties. The one for PostgreSQL needs `SEIGO_TEST_PG_DSN`.
+
+### 2.26 Layers, claims that are used once, and stopping
+
+| Claim | Tests | Real or modeled | Limits |
+|---|---|---|---|
+| **`policy` and `rules` decide from what they are given.** They reach no network, process, store, broker or configuration, and read no clock. Every package below `internal/` has a layer and imports no later one. | `conformance.TestPackageLayers` (`go/parser`, all build tags), `…PackageLayersFindsViolations`, `…DecisionsLinkNoTransport` (`go list -deps`) | real | Two older imports are on a list that can only get shorter: `net/http` in `memory`, `os/exec` in `statedir`. Everything from `store` on links `os/exec` through the SQLite library. |
+| **A dispatch claim is used once**, by one of many goroutines, and not again after the store was opened anew. It holds for its run, owner, generation, action, input and incarnation. | `permit.TestDispatchClaimIsUsedOnceAcrossReopen`, `…DispatchClaimRace`, `…DispatchClaimIsBound`, `…DispatchClaimEnds`, `…DispatchClaimIsSpentInMemoryFirst`, `…RetryClaim` | real, SQLite and PostgreSQL 14 | A crash after the use and before the call leaves a run that was not sent and is UNCERTAIN: that is the safe side. Go cannot stop code inside the process that uses `unsafe` or its own SQL. |
+| **Nothing is sent without a good claim or approval.** | `server.TestDispatchClaimSendsOnce`, `…ApprovalPermitDispatchesOnce`, `engine.TestCommandNeedsAClaim`, `proxy.TestForwardNeedsAClaim`, and the scan of `conformance.TestPackageLayers` for claims outside `permit` | real | The approval token is redeemed in one transaction and the run claimed in the next. After a crash between them the run still waits, and needs a new token. |
+| **A server that stops records its calls in flight**, and ends in a bounded time if a target hangs. | `server.TestShutdownLetsCallsInFlightSettle`, `…ShutdownCutsOffATargetThatHangs`, `…ShutdownWaitsForACallWithoutCaller`, `…ShutdownEndsEventStreams`, `…InFlight`, `main.TestServeStops` (the real program, with one signal and with two) | real; the first five also run with the race detector | A store that hangs is cut off by its own timeouts, which was not tested. |
+| **A proxy session and a command end in a bounded time**, whatever the other side does. | `proxy.TestIdleSessionStops`, `…SessionWithAClientThatDoesNotReadStops`, `…StoppedSessionRecordsTheCallInFlight`, `…DownstreamThatDoesNotRead`, `engine.TestCommandWithADetachedChildEnds` | real | A process that left its group is not killed. It only no longer holds the caller. |
+| **A live run is not taken for a crash** by another proxy on the store. | `proxy.TestLiveRunOfAnotherProxyIsLeftAlone` | real, SQLite | |
+
+28 mutants were added for these properties.
 
 ## 3. Integration evidence
 
