@@ -12,6 +12,10 @@ Agents retry blindly, race each other, and can be talked into things by the text
 
 It works for coding agents and for agents that only call an API or a database.
 
+<p align="center">
+  <img src="docs/demo.svg" width="100%" alt="Animated demo of seigo up --demo: duplicate refund blocked, $50,000 refund denied in 1.6 microseconds, broken database migration caught in Shadow Production, and Ed25519 receipt verified offline.">
+</p>
+
 ![Agents send every write through the Seigo runtime. Seigo refuses it, holds it for approval, dispatches it once, or rehearses it in Shadow Production before a steward promotes it.](docs/architecture.svg)
 
 [Quickstart](#quickstart) · [Shadow Production](#shadow-production) · [Integrations](#integrations) · [Evidence](#evidence) · [Limits](#limits) · [CLI](docs/cli.md) · [Changelog](CHANGELOG.md)
@@ -93,7 +97,7 @@ seigo init --state .seigo --harness claude --write
 export SEIGO_TOKEN=$SEIGO_AGENT_TOKEN
 ```
 
-There are [recipes](docs/adapters/harness-recipes.md) for Claude Code, Codex, Cursor, OpenClaw, T3 Code, Rex and Executor. Config files hold no raw token.
+See the [harness recipes](docs/adapters/harness-recipes.md) for setup steps across Claude Code, Codex, Build, OpenCode, T3 Code, Devin, OpenClaw, Capy, Hermes, Grok Bot, Rex, and Executor. Config files hold no raw token.
 
 For a local stdio MCP server without `seigo serve`. A tool that may write is refused unless `seigo.yaml` or `--policy-default` says otherwise:
 
@@ -176,7 +180,7 @@ Keep the tools that you have ([overview](docs/adapters/README.md)):
 
 | You use | Seigo adds |
 | :--- | :--- |
-| Claude Code, Codex, Cursor and other harnesses | A stdio connection to the runtime ([recipes](docs/adapters/harness-recipes.md)) |
+| Claude Code, Codex, Build, OpenCode, Devin and other harnesses | A stdio connection to the runtime ([recipes](docs/adapters/harness-recipes.md)) |
 | Any HTTP API or MCP server | A target in `seigo.yaml`, or `seigo wrap` for a local MCP server |
 | Temporal, Restate and similar engines | Go, Python and TypeScript helpers that give each step one key ([guide](docs/adapters/workflow-engines.md)) |
 | Programs written by a model | Deterministic enforcement on each tool call, not only on the script ([guide](docs/adapters/code-mode.md)) |
@@ -189,6 +193,10 @@ A risk classifier of your own can also be attached. It can make a decision stric
 The adapters are **experimental and stub-tested**: their tests use local stubs, and they have not been run against live Temporal, Restate, vLLM or SGLang clusters.
 
 ## Evidence
+
+<p align="center">
+  <img src="docs/kernel-flow.svg" width="100%" alt="Seigo hourglass flow: chaotic agent traffic funneled through the deterministic kernel waist into four verified execution channels and signed outcomes.">
+</p>
 
 The state machine, the multi-agent rules and the data-flow budget are model-checked in TLA+, each for a small bounded model: 2 or 3 runs, 2 workers, a few epochs or scopes. That finds design errors within these bounds. It proves neither larger systems nor the Go code, which is tested on its own, also by breaking it on purpose. [The evidence file](docs/conformance/evidence-v1.0.md) lists every test, whether it ran against real code or a model, and what is not covered.
 
@@ -261,6 +269,19 @@ Read these before you rely on Seigo. [The security model](docs/security-model.md
 - **A restart ends leases and approval tokens:** Every start of `seigo serve`, and every takeover by another server, begins a new authority incarnation, so that a restored database cannot revive spent ones. Issue leases again after it. Other records of a restored database are as old as the backup; `--authority-checkpoint` makes the server notice that ([operations](docs/operations.md#restore)).
 - **Offline Merkle roots are unanchored:** They detect tampering and gaps; detecting a truncated tail requires pinning a head out of band (`seigo verify --merkle-head`).
 - **PostgreSQL shadow cloning requirements:** By default it needs `pg_dump`/`pg_restore`, a cloning role, and `REVOKE CONNECT ON DATABASE <name> FROM PUBLIC` on every database in the cluster. The `pg_template` provider needs the same on the server of the copies, and PostgreSQL 18 there, or 15 with full copies. The `neon` provider is experimental: it was tested against a local stand-in for the API, not against Neon.
+
+## Roadmap
+
+<p align="center">
+  <img src="docs/roadmap.svg" width="88%" alt="Seigo roadmap: Phase 1 Kernel shipped, Phase 2 Scale and Queueing, Phase 3 Craft and Awakeables, Phase 4 Trust and Post-Quantum KMS.">
+</p>
+
+| Phase | Focus | Issues |
+| :--- | :--- | :--- |
+| **01 Kernel (Shipped)** | Unified `effectkernel`, pure policy layers, single-use permits, TLA+ and trace refinement | `#34`, `#33`, `#28`, `#14` |
+| **02 Scale (In Progress)** | `ByteBudget` bulkheads, indexed shadow, APPA ledger, search attributes, split timeouts, FIFO queuing | [#23](https://github.com/sheringfords/seigo/issues/23), [#39](https://github.com/sheringfords/seigo/issues/39), [#40](https://github.com/sheringfords/seigo/issues/40), [#41](https://github.com/sheringfords/seigo/issues/41) |
+| **03 Craft & DX** | Durable awakeables, keyboard-first Studio, `seigo witness card`, `seigo exec`, SDK 1.0 | [#26](https://github.com/sheringfords/seigo/issues/26), [#38](https://github.com/sheringfords/seigo/issues/38), [#43](https://github.com/sheringfords/seigo/issues/43), [#44](https://github.com/sheringfords/seigo/issues/44), [#21](https://github.com/sheringfords/seigo/issues/21) |
+| **04 Enterprise Trust** | Pluggable KMS/HSM & ML-DSA witness agility, Shadow DB masking, `seigo probe verify` | [#30](https://github.com/sheringfords/seigo/issues/30), [#31](https://github.com/sheringfords/seigo/issues/31), [#48](https://github.com/sheringfords/seigo/issues/48) |
 
 ## Documentation
 
