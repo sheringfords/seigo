@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/hero.jpg" width="100%" alt="Seigo: Deterministic Execution and Authority Runtime for AI Agents.">
+  <img src="docs/hero.png" width="100%" alt="Seigo: Deterministic Execution and Authority Runtime for AI Agents.">
 </p>
 
 # Seigo
@@ -283,6 +283,19 @@ Read these before you rely on Seigo. [The security model](docs/security-model.md
 - **A restart ends leases and approval tokens:** Every start of `seigo serve`, and every takeover by another server, begins a new authority incarnation, so that a restored database cannot revive spent ones. Issue leases again after it. Other records of a restored database are as old as the backup; `--authority-checkpoint` makes the server notice that ([operations](docs/operations.md#restore)).
 - **Offline Merkle roots are unanchored:** They detect tampering and gaps; detecting a truncated tail requires pinning a head out of band (`seigo verify --merkle-head`).
 - **PostgreSQL shadow cloning requirements:** By default it needs `pg_dump`/`pg_restore`, a cloning role, and `REVOKE CONNECT ON DATABASE <name> FROM PUBLIC` on every database in the cluster. The `pg_template` provider needs the same on the server of the copies, and PostgreSQL 18 there, or 15 with full copies. The `neon` provider is experimental: it was tested against a local stand-in for the API, not against Neon.
+
+## Roadmap
+
+<p align="center">
+  <img src="docs/roadmap.svg" width="88%" alt="Seigo roadmap: Phase 1 Kernel shipped, Phase 2 Scale and Queueing, Phase 3 Craft and Awakeables, Phase 4 Trust and Post-Quantum KMS.">
+</p>
+
+| Phase | Focus | Issues |
+| :--- | :--- | :--- |
+| **01 Kernel (Shipped)** | Unified `effectkernel`, pure policy layers, single-use permits, TLA+ and trace refinement | `#34`, `#33`, `#28`, `#14` |
+| **02 Scale (In Progress)** | `ByteBudget` bulkheads, indexed shadow, APPA ledger, search attributes, split timeouts, FIFO queuing | [#23](https://github.com/sheringfords/seigo/issues/23), [#39](https://github.com/sheringfords/seigo/issues/39), [#40](https://github.com/sheringfords/seigo/issues/40), [#41](https://github.com/sheringfords/seigo/issues/41) |
+| **03 Craft & DX** | Durable awakeables, keyboard-first Studio, `seigo witness card`, `seigo exec`, SDK 1.0 | [#26](https://github.com/sheringfords/seigo/issues/26), [#38](https://github.com/sheringfords/seigo/issues/38), [#43](https://github.com/sheringfords/seigo/issues/43), [#44](https://github.com/sheringfords/seigo/issues/44), [#21](https://github.com/sheringfords/seigo/issues/21) |
+| **04 Enterprise Trust** | Pluggable KMS/HSM & ML-DSA witness agility, Shadow DB masking, `seigo probe verify` | [#30](https://github.com/sheringfords/seigo/issues/30), [#31](https://github.com/sheringfords/seigo/issues/31), [#48](https://github.com/sheringfords/seigo/issues/48) |
 
 ## Documentation
 
