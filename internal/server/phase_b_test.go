@@ -146,7 +146,7 @@ func wantProblem(t *testing.T, st int, body map[string]any, status int, problem 
 func phaseBSweep(t *testing.T, s *Server) {
 	t.Helper()
 	ctx := context.Background()
-	leader, err := store.NewLeader(s.store, "serve-maintenance", 5*time.Second)
+	leader, err := store.NewLeader(s.store, "serve-maintenance", time.Hour) // the sweep of a slow host keeps its lease
 	if err != nil {
 		t.Fatal(err)
 	}

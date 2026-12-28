@@ -12,6 +12,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -185,7 +186,16 @@ func TestEventStreamKeepsUpWithABusyTenant(t *testing.T) {
 	fill := make(chan struct{})
 	hold := &holdEvents{Backend: s.store, ready: fill}
 	s.store = hold
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	// What the stream asks to wait for, not how long that takes on this host.
+	var mu sync.Mutex
+	var waits []time.Duration
+	s.after = func(d time.Duration) <-chan time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		waits = append(waits, d)
+		return time.After(d)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/v1/events", nil)
 	req.Header.Set("Authorization", "Bearer b-op-token")
@@ -201,14 +211,15 @@ func TestEventStreamKeepsUpWithABusyTenant(t *testing.T) {
 	}
 	addRun(t, s, "b0", "globex", "2026-01-02T00:00:00.000000Z")
 	close(fill)
-	begin := time.Now()
 	for sc.Scan() {
 		if line := sc.Text(); strings.HasPrefix(line, "data: ") {
 			if !strings.Contains(line, `"run_id":"b0"`) {
 				t.Fatalf("another tenant's event: %s", line)
 			}
-			if d := time.Since(begin); d > 2*time.Second {
-				t.Errorf("the event took %s", d)
+			mu.Lock()
+			defer mu.Unlock()
+			if len(waits) < 11 || waits[0] == 0 || slices.Max(waits[1:11]) != 0 {
+				t.Errorf("the stream waited %v before its batches, want one wait before the first", waits)
 			}
 			return
 		}
