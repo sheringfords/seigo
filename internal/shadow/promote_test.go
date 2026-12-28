@@ -2,7 +2,6 @@ package shadow
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"testing"
 	"testing/synctest"
@@ -29,10 +28,7 @@ func testIndexBuildKeepsItsClaim(t *testing.T) {
 	const limit = 15 * time.Minute
 	start := func(id string) (*promotion, context.Context) {
 		t.Helper()
-		err := st.UpdateKV(t.Context(), kvNamespace, id, func([]byte, bool) ([]byte, error) {
-			return json.Marshal(&Session{ID: id, State: StateVerified})
-		})
-		if err != nil {
+		if err := m.insert(t.Context(), &Session{ID: id, State: StateVerified}); err != nil {
 			t.Fatal(err)
 		}
 		s, nonce, err := m.claim(t.Context(), id, "promote", StatePromoting, limit, StateVerified)
@@ -45,7 +41,7 @@ func testIndexBuildKeepsItsClaim(t *testing.T) {
 	}
 	expires := func(id string) time.Time {
 		t.Helper()
-		s, err := m.read(t.Context(), id)
+		s, err := readSession(t.Context(), m.Store, id, false)
 		if err != nil {
 			t.Fatal(err)
 		}

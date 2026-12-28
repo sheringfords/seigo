@@ -190,7 +190,7 @@ type lockWatch struct {
 	locked int
 }
 
-func (l *lockWatch) UpdateKV(ctx context.Context, ns, key string, fn func([]byte, bool) ([]byte, error)) error {
+func (l *lockWatch) UpdateShadowSession(ctx context.Context, id string, history bool, change func(store.ShadowSession) (store.ShadowSession, []store.ShadowEvent, error)) error {
 	var n int
 	if err := l.root.QueryRowContext(ctx, "SELECT count(*) FROM pg_locks WHERE mode = 'AccessExclusiveLock' AND locktype = 'relation' AND database = (SELECT oid FROM pg_database WHERE datname = 'phases')").Scan(&n); err != nil {
 		return err
@@ -199,7 +199,7 @@ func (l *lockWatch) UpdateKV(ctx context.Context, ns, key string, fn func([]byte
 	if n > 0 {
 		l.locked++
 	}
-	return l.Store.UpdateKV(ctx, ns, key, fn)
+	return l.Store.UpdateShadowSession(ctx, id, history, change)
 }
 
 // TestShadowPhasesPostgres covers what a change of a busy production needs:

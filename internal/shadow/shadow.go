@@ -335,6 +335,8 @@ type Session struct {
 
 	Op    *operation      `json:"op,omitempty"`
 	Lease *gitfence.Lease `json:"lease,omitempty"`
+
+	chain chain
 }
 
 func (s *Session) view() *Session {
