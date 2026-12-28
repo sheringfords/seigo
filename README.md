@@ -1,7 +1,3 @@
-<p align="center">
-  <img src="docs/hero.png" width="100%" alt="Seigo: Deterministic Execution and Authority Runtime for AI Agents.">
-</p>
-
 # Seigo
 
 **A deterministic execution and authority runtime for AI agents.** Agents propose writes; Seigo enforces rules, fences concurrent callers, rehearses changes on Shadow copies, dispatches approved writes once, and emits offline-verifiable cryptographic proof.
@@ -100,10 +96,6 @@ Next steps: add your own HTTP API or MCP server under `targets:` in `seigo.yaml`
 seigo init --state .seigo --harness claude --write
 export SEIGO_TOKEN=$SEIGO_AGENT_TOKEN
 ```
-
-<p align="center">
-  <img src="docs/harnesses.svg" width="100%" alt="Supported agent harnesses: Claude Code, Codex, Build, OpenCode, T3 Code, Devin, OpenClaw, Capy, Hermes, Grok Bot, Rex, and Executor.">
-</p>
 
 See the [harness recipes](docs/adapters/harness-recipes.md) for setup steps across Claude Code, Codex, Build, OpenCode, T3 Code, Devin, OpenClaw, Capy, Hermes, Grok Bot, Rex, and Executor. Config files hold no raw token.
 
