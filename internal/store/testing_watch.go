@@ -16,6 +16,10 @@ type RunChange struct {
 	Generation  int64  `json:"generation,omitempty"`
 	Retries     int    `json:"retries,omitempty"`
 	Disposition string `json:"disposition,omitempty"`
+	// Beats says that the worker of this claim has to send heartbeats, and Limited
+	// that the run has a total deadline.
+	Beats   bool `json:"beats,omitempty"`
+	Limited bool `json:"limited,omitempty"`
 	// Effect says that the target applied the run. Only Run is set then.
 	Effect bool `json:"effect,omitempty"`
 }
@@ -29,9 +33,9 @@ var errNotWatched = errors.New("runs are watched only in a test binary, on a sto
 func WatchRuns(ctx context.Context, be Backend) error {
 	const (
 		columns = `, run_id TEXT NOT NULL, state TEXT NOT NULL DEFAULT '', owner TEXT NOT NULL DEFAULT '', generation BIGINT NOT NULL DEFAULT 0,
-	retries INTEGER NOT NULL DEFAULT 0, disposition TEXT NOT NULL DEFAULT '', effect INTEGER NOT NULL DEFAULT 0);`
-		insert = `INSERT INTO run_changes (run_id, state, owner, generation, retries, disposition)
-	VALUES (NEW.id, NEW.state, NEW.dispatch_owner, NEW.dispatch_generation, NEW.retry_count, NEW.reconciliation_disposition);`
+	retries INTEGER NOT NULL DEFAULT 0, disposition TEXT NOT NULL DEFAULT '', beat_ms BIGINT NOT NULL DEFAULT 0, deadline TEXT NOT NULL DEFAULT '', effect INTEGER NOT NULL DEFAULT 0);`
+		insert = `INSERT INTO run_changes (run_id, state, owner, generation, retries, disposition, beat_ms, deadline)
+	VALUES (NEW.id, NEW.state, NEW.dispatch_owner, NEW.dispatch_generation, NEW.retry_count, NEW.reconciliation_disposition, NEW.heartbeat_timeout_ms, NEW.total_deadline_at);`
 	)
 	return execWatched(ctx, be,
 		`CREATE TABLE run_changes (seq INTEGER PRIMARY KEY AUTOINCREMENT`+columns+`
@@ -66,7 +70,7 @@ func execWatched(ctx context.Context, be Backend, sqlite, postgres string, args 
 
 // RunChanges returns the list of WatchRuns, oldest first.
 func RunChanges(ctx context.Context, be Backend) ([]RunChange, error) {
-	const query = `SELECT run_id, state, owner, generation, retries, disposition, effect FROM run_changes ORDER BY seq`
+	const query = `SELECT run_id, state, owner, generation, retries, disposition, beat_ms, deadline, effect FROM run_changes ORDER BY seq`
 	var rows interface {
 		Next() bool
 		Scan(...any) error
@@ -93,11 +97,12 @@ func RunChanges(ctx context.Context, be Backend) ([]RunChange, error) {
 	var out []RunChange
 	for rows.Next() {
 		var c RunChange
-		var effect int
-		if err := rows.Scan(&c.Run, &c.State, &c.Owner, &c.Generation, &c.Retries, &c.Disposition, &effect); err != nil {
+		var effect, beatMS int64
+		var deadline string
+		if err := rows.Scan(&c.Run, &c.State, &c.Owner, &c.Generation, &c.Retries, &c.Disposition, &beatMS, &deadline, &effect); err != nil {
 			return nil, err
 		}
-		c.Effect = effect != 0
+		c.Beats, c.Limited, c.Effect = beatMS > 0, deadline != "", effect != 0
 		out = append(out, c)
 	}
 	return out, rows.Err()

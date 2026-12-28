@@ -157,12 +157,16 @@ func replica(be store.Backend, id *proof.Identity, name string, late time.Durati
 	return &effectkernel.Kernel{Store: be, Identity: id, Guards: guard.New(be, id), Owner: name, Active: &effectkernel.Active{}, Now: now, Wall: now}
 }
 
-func submit(k *effectkernel.Kernel, key string, call replicaCall) effectkernel.Outcome {
+func proposal(k *effectkernel.Kernel, key string) *effectkernel.Proposal {
 	at := k.Now().UTC().Format(effectkernel.EventTime)
-	return k.Submit(context.Background(), &effectkernel.Proposal{AdmittedBy: "test", Call: call,
+	return &effectkernel.Proposal{AdmittedBy: "test",
 		Guard: guard.Request{AgentID: "agent", ActionName: "pay", DefaultResource: key, OwnerID: k.Owner},
 		Run: store.RunRecord{ID: "run-" + key + "-" + k.Owner, ActionName: "pay", IdempotencyKey: key, InputHash: "hash", Inputs: map[string]string{},
-			State: store.StatePending, CreatedAt: at, UpdatedAt: at}})
+			State: store.StatePending, CreatedAt: at, UpdatedAt: at}}
+}
+
+func submit(k *effectkernel.Kernel, key string, call replicaCall) effectkernel.Outcome {
+	return submitCall(k, key, call)
 }
 
 // Several replicas on one database race for the same keys, die in the middle, and

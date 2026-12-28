@@ -153,6 +153,9 @@ func (e *explainer) next(now store.RunChange, first bool) error {
 		act = "ConflictAbandon"
 	case [2]string{store.StateAwaitingApproval, store.StateFailed}:
 		act = "RejectApproval"
+		if was.Limited { // by whom it ended is not in the row; the spec allows both
+			act = "ApprovalDeadlineExpire"
+		}
 	case [2]string{store.StateDispatched, store.StateReported}, [2]string{store.StateDispatched, store.StateVerified}:
 		if !e.landed {
 			return fmt.Errorf("a success is recorded and the target applied nothing")
@@ -169,11 +172,13 @@ func (e *explainer) next(now store.RunChange, first bool) error {
 	case [2]string{store.StateDispatched, store.StateUncertain}:
 		// Whether the request left is not known, so it did: that allows more.
 		e.send()
-		if e.inFlight {
-			e.do("Timeout")
-			e.inFlight, e.late = false, true
+		if act = "LeaseExpire"; e.inFlight {
+			if was.Beats {
+				act = "HeartbeatTimeout" // the request stays in flight
+			} else {
+				e.giveUp()
+			}
 		}
-		act = "LeaseExpire"
 	case [2]string{store.StateUncertain, store.StateDispatched}:
 		if !e.dedupes {
 			if e.applied {
@@ -181,6 +186,7 @@ func (e *explainer) next(now store.RunChange, first bool) error {
 			}
 			e.settle()
 		}
+		e.giveUp() // the spec has one request of a run in flight at a time
 		act, worker = "RetryUncertain", now.Owner
 		e.sent, e.landed = false, false
 	case [2]string{store.StateUncertain, store.StateReconciled}:
@@ -235,8 +241,17 @@ func (e *explainer) effect() error {
 	return nil
 }
 
+// giveUp stops waiting for the answer. The request can still land.
+func (e *explainer) giveUp() {
+	if e.inFlight {
+		e.do("Timeout")
+		e.inFlight, e.late = false, true
+	}
+}
+
 // settle waits until nothing can land or appear any more.
 func (e *explainer) settle() {
+	e.giveUp()
 	if e.late {
 		e.do("LateDrop")
 		e.late = false
@@ -320,6 +335,7 @@ Act(t) ==
       [] t.a = "RequestApproval"    -> RequestApproval(t.r)
       [] t.a = "Approve"            -> Approve(t.r)
       [] t.a = "RejectApproval"     -> RejectApproval(t.r)
+      [] t.a = "ApprovalDeadlineExpire" -> ApprovalDeadlineExpire(t.r)
       [] t.a = "Claim"              -> Claim(t.w, t.r)
       [] t.a = "Send"               -> Send(t.w, t.r)
       [] t.a = "Deliver"            -> Deliver(t.r)
@@ -331,6 +347,7 @@ Act(t) ==
       [] t.a = "ReportSuccess"      -> ReportSuccess(t.w, t.r)
       [] t.a = "ReportFailure"      -> ReportFailure(t.w, t.r)
       [] t.a = "LeaseExpire"        -> LeaseExpire(t.r)
+      [] t.a = "HeartbeatTimeout"   -> HeartbeatTimeout(t.r)
       [] t.a = "RetryUncertain"     -> RetryUncertain(t.w, t.r)
       [] t.a = "ProbeCommitted"     -> ProbeCommitted(t.r)
       [] t.a = "ProbeAbsentDispose" -> ProbeAbsentDispose(t.r)

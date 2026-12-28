@@ -87,7 +87,7 @@ echo "== 2. Runtime traces (server, kernel, DST)"
 TRACES="$WORK/traces"
 mkdir -p "$TRACES"
 (cd "$ROOT" && SEIGO_TLA_TRACE_DIR="$TRACES" go test ./internal/conformance -count=1 \
-  -run '^(TestServerRefinesKernelSpec|TestReplicasRefineKernelSpec|TestCommitWithoutAnswer|TestRefinementRejectsWhatTheSpecForbids|TestMultiAgentDSTTracesConformToSpec|TestExportNegativeTLATraces)$' >"$WORK/export.log" 2>&1) \
+  -run '^(TestServerRefinesKernelSpec|TestReplicasRefineKernelSpec|TestTimeoutsRefineKernelSpec|TestCommitWithoutAnswer|TestRefinementRejectsWhatTheSpecForbids|TestMultiAgentDSTTracesConformToSpec|TestExportNegativeTLATraces)$' >"$WORK/export.log" 2>&1) \
   || { cat "$WORK/export.log"; exit 1; }
 cp "$SPEC"/SeigoKernel.tla "$SPEC"/SeigoMultiAgent.tla "$TRACES"/
 n=0
@@ -117,6 +117,7 @@ control no-dedupe SeigoKernel.tla SeigoKernel.cfg 's/^Apply\(r\) == IF .*/Apply(
 control run-backs-two-steps SeigoKernel.tla SeigoKernel.cfg '/A other .in Steps : stepRun\[other\] # r/d' "Invariant StepRunInjective is violated"
 control key-forgotten SeigoKernel.tla SeigoKernel.cfg 's/IF r .in DedupeRuns THEN keyLive\[r\]/IF r \\in DedupeRuns THEN TRUE/' "Invariant NoDoubleExecution is violated"
 control probe-too-early SeigoKernel.tla SeigoKernel.cfg 's/^Quiet\(r\) == .*/Quiet(r) == Quiescent(r)/' "Invariant (NoDoubleExecution|SoundDisposition) is violated"
+control heartbeat-ends-quiescence SeigoKernel.tla SeigoKernel.cfg 's/^Quiescent\(r\) == .*/Quiescent(r) == late[r] = 0/' "Invariant SoundDisposition is violated"
 control undo-sent-again SeigoKernel.tla SeigoKernelLiveUndo.cfg '/~compLate\[s\] +.. else a second undo/d' "Invariant (NoUnreconciledCompensationReplay|CompensatedIsUndone) is violated"
 control no-recovery SeigoKernel.tla SeigoKernelLive.cfg '/WF_vars\(LeaseExpire\(r\)\)/d' "Temporal properties were violated"
 control nobody-looks SeigoKernel.tla SeigoKernelLive.cfg '/WF_vars\(Look\(r\)\)/d' "Temporal properties were violated"

@@ -37,17 +37,26 @@
 (* (KeyExpires).  A run is sent again without that a probe is trusted      *)
 (* only while the target remembers the key (`keyLive[r]`).                 *)
 (*                                                                         *)
-(* Assumption A1 (bounded delay): a dispatch lease never expires while a   *)
-(* request it authorised is still in flight.  Seigo realises A1 by         *)
-(* setting lease TTL = transport timeout + 30s and cancelling the request  *)
-(* context on lease loss (guard.StartLeaseRenewerWithFence).  See RFC-002  *)
-(* for the targets where A1 cannot be guaranteed and where the target      *)
-(* itself must check the fencing token or Idempotency-Key.                 *)
+(* Timeouts are liveness signals, never proofs.  A worker that has to send *)
+(* heartbeats can lose its claim while its request is in flight            *)
+(* (HeartbeatTimeout).  The run becomes UNCERTAIN, the worker is fenced    *)
+(* out, and its request can still land: Quiescent counts it.  A run that   *)
+(* waits for an approval fails at its total deadline                       *)
+(* (ApprovalDeadlineExpire), because nothing was sent for it.              *)
+(*                                                                         *)
+(* Assumption A1 (bounded delay): without heartbeats, a dispatch lease     *)
+(* never expires while a request it authorised is still in flight.  Seigo  *)
+(* realises A1 by setting lease TTL = transport timeout + 30s and          *)
+(* cancelling the request context on lease loss (guard.StartLeaseRenewer). *)
+(* No safety invariant needs A1: HeartbeatTimeout does without it.  See    *)
+(* RFC-002 for the targets that must check the fencing token or the        *)
+(* Idempotency-Key themselves.                                             *)
 (*                                                                         *)
 (* Assumption A2 (bounded lag): the time that Seigo waits before it trusts *)
 (* an absent verdict (config.AbsentRetryQuiescenceCheck: dispatch timeout  *)
 (* plus grace) is longer than a late request and the lag of the target's   *)
-(* reads together.                                                         *)
+(* reads together.  The time is counted from the attempt timeout, never    *)
+(* from the heartbeat timeout.                                             *)
 (*                                                                         *)
 (* Assumption A3 (retention): a target remembers a key longer than a retry *)
 (* needs from its claim to its landing.  Seigo retries only within half of *)
@@ -319,6 +328,13 @@ RejectApproval(r) ==
     /\ UNCHANGED <<gen, owner, held, sent, inflight, outcome, late, applied, disposition, retries, lag, keyLive,
                    gateVars, everDispatched, gatedGen, compVars>>
 
+\* The total deadline passes while the run waits, approved or not.  A claim that
+\* came first wins, because both are a CAS out of AWAITING_APPROVAL.
+ApprovalDeadlineExpire(r) ==
+    /\ CAS(r, "AWAITING_APPROVAL", "FAILED")
+    /\ UNCHANGED <<gen, owner, held, sent, inflight, outcome, late, applied, disposition, retries, lag, keyLive,
+                   gateVars, everDispatched, gatedGen, compVars>>
+
 FenceConflict(r) ==
     /\ r \in admitted
     /\ fence \notin {None, r}
@@ -457,6 +473,16 @@ ReportUncertain(w, r) ==
 \* CAS it attempts is fenced out because gen[r] or state[r] has moved on.
 LeaseExpire(r) ==
     /\ inflight[r] = 0
+    /\ CAS(r, "DISPATCHED", "UNCERTAIN")
+    /\ owner' = [owner EXCEPT ![r] = None]
+    /\ UNCHANGED <<gen, held, sent, inflight, outcome, late, applied, disposition, retries, lag, keyLive,
+                   gateVars, everDispatched, gatedGen, compVars>>
+
+\* The worker was silent for too long, and its request is still in flight.  The
+\* request stays there: it can still land, and the worker can still get the answer,
+\* but it can no longer record it (Fenced).
+HeartbeatTimeout(r) ==
+    /\ inflight[r] > 0
     /\ CAS(r, "DISPATCHED", "UNCERTAIN")
     /\ owner' = [owner EXCEPT ![r] = None]
     /\ UNCHANGED <<gen, held, sent, inflight, outcome, late, applied, disposition, retries, lag, keyLive,
@@ -630,8 +656,10 @@ Next ==
           \/ PolicyDeny(r) \/ Admit(r) \/ RateLimited(r)
           \/ PolicyRevoke(r) \/ ApprovalDispatchDenied(r)
           \/ RequestApproval(r) \/ Approve(r) \/ RejectApproval(r)
+          \/ ApprovalDeadlineExpire(r)
           \/ FenceConflict(r) \/ ConflictAbandon(r)
           \/ Deliver(r) \/ Reject(r) \/ Timeout(r) \/ LeaseExpire(r)
+          \/ HeartbeatTimeout(r)
           \/ LateDeliver(r) \/ LateDrop(r) \/ ShowEffect(r) \/ KeyExpires(r)
           \/ ProbeInconclusive(r)
           \/ ProbeCommitted(r) \/ ProbeAbsentDispose(r) \/ HumanReconcile(r)
@@ -726,7 +754,7 @@ CompensationsLeqEffects ==
 \* when nothing was (or can still be) applied.
 SoundDisposition ==
     \A r \in Runs :
-        /\ disposition[r] = "CONFIRMED_ABSENT" => applied[r] = 0 /\ late[r] = 0
+        /\ disposition[r] = "CONFIRMED_ABSENT" => applied[r] = 0 /\ late[r] = 0 /\ inflight[r] = 0
         /\ disposition[r] = "CONFIRMED_PRESENT" => applied[r] > 0
         /\ disposition[r] # "NONE" <=> state[r] = "RECONCILED"
 

@@ -106,6 +106,8 @@ type kparams struct {
 	mutReconciledIsSuccess    bool // BeginComp on any RECONCILED run
 	mutRetrySkipsPolicy       bool // RetryUncertain without re-evaluating policy
 	mutRunBacksTwoSteps       bool // BindStep without the global run binding (B3-1)
+	// ProbeAbsentDispose while the request of a silent worker is in flight.
+	mutHeartbeatEndsQuiescence bool
 }
 
 func (s *kstate) cas(r int, from, to uint8) bool {
@@ -161,6 +163,11 @@ func (s *kstate) succeeded(r int, p kparams) bool {
 }
 
 func (s *kstate) quiescent(r int) bool { return s.inflight[r] == 0 && s.late[r] == 0 }
+
+// quietFor is quiet for a kernel that may have a mutation.
+func (s *kstate) quietFor(r int, p kparams) bool {
+	return s.quiet(r) || p.mutHeartbeatEndsQuiescence && s.late[r] == 0 && !s.lag[r]
+}
 
 // shown and quiet mirror TLA Shown(r) and Quiet(r).
 func (s *kstate) shown(r int) bool { return s.applied[r] > 0 && !s.lag[r] }
@@ -258,6 +265,7 @@ func successors(s kstate, p kparams) []kstate {
 			return true
 		})
 		try(func(n *kstate) bool { return !n.approved[r] && n.cas(r, sAwaiting, sFailed) }) // RejectApproval
+		try(func(n *kstate) bool { return n.cas(r, sAwaiting, sFailed) })                   // ApprovalDeadlineExpire
 		try(func(n *kstate) bool {                                                          // PolicyRevoke
 			if !n.policyOK[r] || IsTerminal(mStates[n.st[r]]) {
 				return false
@@ -325,6 +333,13 @@ func successors(s kstate, p kparams) []kstate {
 			n.owner[r] = noneIdx
 			return true
 		})
+		try(func(n *kstate) bool { // HeartbeatTimeout
+			if n.inflight[r] == 0 || !n.cas(r, sDisp, sUnc) {
+				return false
+			}
+			n.owner[r] = noneIdx
+			return true
+		})
 		try(func(n *kstate) bool { // ProbeCommitted
 			if !n.shown(r) || !n.cas(r, sUnc, sRecon) {
 				return false
@@ -334,7 +349,7 @@ func successors(s kstate, p kparams) []kstate {
 			return true
 		})
 		try(func(n *kstate) bool { // ProbeAbsentDispose
-			if n.shown(r) || !n.quiet(r) || !n.cas(r, sUnc, sRecon) {
+			if n.shown(r) || !n.quietFor(r, p) || !n.cas(r, sUnc, sRecon) {
 				return false
 			}
 			n.disp[r] = dAbsent
@@ -551,8 +566,8 @@ func checkInvariants(s kstate, p kparams) error {
 		}
 		switch s.disp[r] {
 		case dAbsent:
-			if s.applied[r] != 0 || s.late[r] != 0 {
-				return fmt.Errorf("SoundDisposition: run %d CONFIRMED_ABSENT but applied=%d late=%d", r, s.applied[r], s.late[r])
+			if s.applied[r] != 0 || s.late[r] != 0 || s.inflight[r] != 0 {
+				return fmt.Errorf("SoundDisposition: run %d CONFIRMED_ABSENT but applied=%d late=%d inflight=%d", r, s.applied[r], s.late[r], s.inflight[r])
 			}
 		case dPresent:
 			if s.applied[r] == 0 {
@@ -737,6 +752,7 @@ func TestKernelModelMutationsAreCaught(t *testing.T) {
 		{"undo-sent-again-while-the-first-may-land", func(p *kparams) { p.mutUndoIgnoresLate = true }, "NoUnreconciledCompensationReplay"},
 		{"reconciled-counts-as-success", func(p *kparams) { p.mutReconciledIsSuccess = true }, "NoCompensationWithoutEffect"},
 		{"absent-retry-skips-policy", func(p *kparams) { p.mutRetrySkipsPolicy = true }, "NoPolicyBypass"},
+		{"heartbeat-ends-quiescence", func(p *kparams) { p.mutHeartbeatEndsQuiescence = true }, "SoundDisposition"},
 		{"run-backs-two-steps", func(p *kparams) { p.mutRunBacksTwoSteps = true }, "CompensationsLeqEffects"},
 	}
 	for _, tc := range cases {
