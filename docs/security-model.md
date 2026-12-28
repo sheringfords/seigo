@@ -140,6 +140,7 @@ of them out of the store is a security bug.**
 | Signed run evidence and receipts | `proof.VerifyBundleWithKeys`, `protocol.VerifyReceiptWithKeys` | Whether more happened afterwards |
 | [Execution witness](witness-v1.md) | `witness.Verify`, `tools/execution-witness-verify.mjs` | Whether you should trust the key: that is your pin. Whether another witness was withheld |
 | Merkle epoch roots | `proof.VerifyEpochRootChain` | Whether the tail is cut, unless you hold a later head |
+| Two heads of one log | `proof.EpochHead.Verify`, `…Extends` with a consistency proof | Whether there is a third head that you were not shown |
 | Shadow witness, receipt and evidence bundle | `shadow.Witness.Verify`, `shadow.Receipt.Verify`, `evidence.Requirement.Verify` | Whether production still is what was tested. A bundle's age is judged by the reader's clock. |
 | Joining labels: data only gains them | `ifc.LabelSet.Join` | Whether you know all labels: a stale set is too small. Enforcement reads the store. |
 
@@ -151,7 +152,7 @@ of them out of the store is a security bug.**
 | One dispatch at a time | uniqueness | compare-and-swap of state and generation, `ClaimDispatchLease` |
 | Lease not revoked, not expired, calls left | a revocation arrives; a counter runs out | `ConsumeLeaseCall` charges the lease and all its ancestors in one transaction |
 | Approval token used once | uniqueness | `consumeApprovalToken` (`UpdateKV`) |
-| Lease or approval token is of the incarnation in force | the server restarts or another one takes over | `authority.Authority.Current` reads the store. `Start` and `Lead` begin a new incarnation |
+| Lease or approval token is of the incarnation in force | the server restarts or another one takes over | `authority.Authority.Life` reads the store, number and random part. `Start` and `Lead` begin a new incarnation |
 | Request of a run can no longer arrive | time passes | `engine.Quiescent`, before a run is settled as not applied and before a new compensation key |
 | No open run behind a saga that is undone | a run starts or ends | `tx.Coordinator` reads the runs of all open steps first. Not in one transaction: see below |
 | Credential of a child scope | the scope ends | `ifc.ScopeManager.ByToken` |
@@ -160,12 +161,14 @@ of them out of the store is a security bug.**
 | No child scope restricts the principal | scopes end | `ifc.ScopeManager.ActivePrincipalLabels` reads the live record. A scope leaves it only after its labels are on the parent |
 | Bits left for child scopes | a counter runs out | `ifc.ScopeManager.Fork` charges in the write that registers the scope |
 | One saga step per run | uniqueness | `tx.Coordinator.bindRun` (`UpdateKV`) |
-| Rate limit | a counter runs out | `policy.EvaluateAt` (`UpdateKV`) |
-| Circuit breaker on `UNCERTAIN` runs | a count goes up and down | `ClaimDispatchLease` counts in the write that starts the call, and calls in flight count too. `policy.EvaluateAt` only counts, to refuse early. |
+| Rate limit | a counter runs out | `ReserveRate` takes a row for the call while it holds the row of the limit |
+| Circuit breaker on `UNCERTAIN` runs | a count goes up and down | `ClaimDispatchLease` reads the counter rows in the write that starts the call, and calls in flight count too. `policy.EvaluateAt` only counts, to refuse early. |
 | One promotion per session | uniqueness | `shadow.Manager.claim`, and again where it lands: a lock and a marker in the database, compare-and-swap of the branch, idempotency keys |
 | One sender per webhook | uniqueness | `ClaimDueWebhookOutbox` gives a row to one sweeper for 45 seconds. Delivery is at least once: a receiver tells a repeat by the event ID |
 | Verifier is the enrolled incarnation | it is replaced or revoked | `checkWorker`, at order, answer and promotion |
 | Verifier has one history | a copy of it answers | `followChain` keeps the last link; `checkFork` at order and promotion |
+| Session has one history | somebody changes its events | the external verifier signs each head, `checkHistory` at promotion |
+| Leader still leads | another server takes over | every write of the sweep reads the epoch in its transaction (`store.WithLeadership`) |
 | Required external evidence is there, and none has failed | a failure arrives | `checkEvidence`, again at promotion |
 
 No budget is split into shares for offline use. A share on a machine can be

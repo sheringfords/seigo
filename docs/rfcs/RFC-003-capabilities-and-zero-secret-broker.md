@@ -233,9 +233,9 @@ another server did. A server that gives the leadership up after a failed sweep a
 it again keeps its incarnation. A database that goes back while the servers run, as in a
 failover that loses transactions, shows only in the checkpoint: restart the servers after
 one ([operations](../operations.md#restore)). An incarnation's number is above the one before and not below the
-current time in milliseconds. **So a restart ends all outstanding leases.** An
-offline verifier cannot check the incarnation, and a server without a checkpoint
-file relies on a clock that does not go back.
+current time in milliseconds. Beside it are 64 random bits, `authority_nonce`, which the lease carries too. A clock
+that is behind can give a number again after a restore, but not the same incarnation. **So a restart ends all
+outstanding leases.** An offline verifier cannot check the incarnation.
 
 ## 5. Interaction with other RFCs
 
