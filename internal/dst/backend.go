@@ -240,8 +240,12 @@ func (f *FaultyBackend) ClaimDispatchLease(ctx context.Context, runID, fromState
 	})
 }
 
-func (f *FaultyBackend) UseDispatch(ctx context.Context, u store.DispatchUse) error {
-	return call0(f, "UseDispatch", u.RunID, func() error { return f.inner.UseDispatch(ctx, u) })
+func (f *FaultyBackend) ClaimWithEvents(ctx context.Context, id *proof.Identity, c store.ClaimRequest) (int64, bool, error) {
+	return call2(f, "ClaimWithEvents", c.RunID, func() (int64, bool, error) { return f.inner.ClaimWithEvents(ctx, id, c) })
+}
+
+func (f *FaultyBackend) UseDispatch(ctx context.Context, id *proof.Identity, u store.DispatchUse, evs ...proof.Event) error {
+	return call0(f, "UseDispatch", u.RunID, func() error { return f.inner.UseDispatch(ctx, id, u, evs...) })
 }
 
 func (f *FaultyBackend) Incarnation(ctx context.Context) (uint64, error) {
@@ -350,4 +354,8 @@ func (f *FaultyBackend) ListKV(ctx context.Context, namespace string) (map[strin
 
 func (f *FaultyBackend) UpdateKV(ctx context.Context, namespace, key string, fn func(current []byte, exists bool) ([]byte, error)) error {
 	return call0(f, "UpdateKV", namespace+"/"+key, func() error { return f.inner.UpdateKV(ctx, namespace, key, fn) })
+}
+
+func (f *FaultyBackend) UpdateKVWithRuns(ctx context.Context, namespace, key string, fn func(runs store.RunView, current []byte, exists bool) ([]byte, error)) error {
+	return call0(f, "UpdateKVWithRuns", namespace+"/"+key, func() error { return f.inner.UpdateKVWithRuns(ctx, namespace, key, fn) })
 }

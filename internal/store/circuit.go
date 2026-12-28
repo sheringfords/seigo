@@ -7,8 +7,6 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/jackc/pgx/v5"
-
 	"github.com/sheringfords/seigo/internal/model"
 )
 
@@ -61,32 +59,6 @@ func sqliteCircuitCount(ctx context.Context, conn *sql.Conn) func(string, ...any
 
 // pgCircuitLock makes limited claims on PostgreSQL take turns ("seigocir").
 const pgCircuitLock int64 = 0x73656967_6f636972
-
-func (p *PostgresStore) claimWithin(ctx context.Context, runID, fromState, ownerID, leaseExpiresAt, updatedAt string, limits []CircuitLimit) (gen int64, claimed bool, err error) {
-	// READ COMMITTED: the counts include what the last holder of the lock
-	// committed, whatever the server's default level is.
-	tx, err := p.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
-	if err != nil {
-		return 0, false, err
-	}
-	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
-	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, pgCircuitLock); err != nil {
-		return 0, false, err
-	}
-	gen, claimed, err = pgClaimDispatch(ctx, tx, runID, fromState, ownerID, leaseExpiresAt, updatedAt)
-	if err != nil || !claimed {
-		return 0, false, err
-	}
-	// The run itself is DISPATCHED now, so it is left out of the count.
-	if err := checkCircuit(limits, func(q string, args ...any) (n int, err error) {
-		args = append(args, runID)
-		err = tx.QueryRow(ctx, fmt.Sprintf("%s AND id <> $%d", q, len(args)), args...).Scan(&n)
-		return n, err
-	}); err != nil {
-		return 0, false, err
-	}
-	return gen, true, tx.Commit(ctx)
-}
 
 // ListTenantRuns returns the most recent runs of one tenant, newest first.
 func (s *Store) ListTenantRuns(ctx context.Context, tenant string, limit int) ([]RunRecord, error) {

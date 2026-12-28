@@ -382,49 +382,6 @@ WHERE id = ? AND state = ?`,
 	return claimed, err
 }
 
-// ClaimDispatchLease atomically claims DISPATCHED with a durable owner_id,
-// monotonic generation, and lease_expires_at timestamp. It fails with
-// ErrCircuitFull when a limit leaves no room for another unsettled run.
-func (s *Store) ClaimDispatchLease(ctx context.Context, runID, fromState, ownerID, leaseExpiresAt, updatedAt string, limits ...CircuitLimit) (int64, bool, error) {
-	if err := ValidateRunTransition(fromState, StateDispatched); err != nil {
-		return 0, false, err
-	}
-	var gen int64
-	var claimed bool
-	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
-		var state string
-		if err := conn.QueryRowContext(ctx, `SELECT state FROM runs WHERE id = ?`, runID).Scan(&state); errors.Is(err, sql.ErrNoRows) || err == nil && state != fromState {
-			return nil
-		} else if err != nil {
-			return err
-		}
-		if err := checkCircuit(limits, sqliteCircuitCount(ctx, conn)); err != nil {
-			return err
-		}
-		res, err := conn.ExecContext(ctx, `
-UPDATE runs
-SET state = 'DISPATCHED',
-    dispatch_pid = ?,
-    dispatch_owner = ?,
-    dispatch_generation = dispatch_generation + 1,
-    lease_expires_at = ?,
-    updated_at = ?
-WHERE id = ? AND state = ?`,
-			os.Getpid(), ownerID, leaseExpiresAt, updatedAt, runID, fromState,
-		)
-		if err != nil {
-			return err
-		}
-		n, _ := res.RowsAffected()
-		if n != 1 {
-			return nil
-		}
-		claimed = true
-		return conn.QueryRowContext(ctx, `SELECT dispatch_generation FROM runs WHERE id = ?`, runID).Scan(&gen)
-	})
-	return gen, claimed, err
-}
-
 // RenewDispatchLease extends lease_expires_at iff owner_id and generation still match.
 func (s *Store) RenewDispatchLease(ctx context.Context, runID, ownerID string, generation int64, leaseExpiresAt, updatedAt string) (bool, error) {
 	var renewed bool
@@ -490,7 +447,13 @@ func (s *Store) ListKV(ctx context.Context, namespace string) (map[string][]byte
 
 // UpdateKV transactionally reads, transforms, and persists a kv_state entry inside BEGIN IMMEDIATE.
 func (s *Store) UpdateKV(ctx context.Context, namespace, key string, fn func(current []byte, exists bool) ([]byte, error)) error {
+	return s.UpdateKVWithRuns(ctx, namespace, key, func(_ RunView, current []byte, exists bool) ([]byte, error) { return fn(current, exists) })
+}
+
+// UpdateKVWithRuns implements Backend.
+func (s *Store) UpdateKVWithRuns(ctx context.Context, namespace, key string, fn func(runs RunView, current []byte, exists bool) ([]byte, error)) error {
 	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		now := time.Now().UTC().Format(time.RFC3339Nano)
 		var current string
 		exists := true
 		err := conn.QueryRowContext(ctx, `SELECT value_json FROM kv_state WHERE namespace = ? AND key = ?`, namespace, key).Scan(&current)
@@ -503,7 +466,7 @@ func (s *Store) UpdateKV(ctx context.Context, namespace, key string, fn func(cur
 		if exists {
 			curBytes = []byte(current)
 		}
-		nextBytes, err := fn(curBytes, exists)
+		nextBytes, err := fn(sqliteRunView{conn, now}, curBytes, exists)
 		if err != nil {
 			return err
 		}
@@ -514,7 +477,7 @@ func (s *Store) UpdateKV(ctx context.Context, namespace, key string, fn func(cur
 		_, err = conn.ExecContext(ctx, `
 INSERT INTO kv_state (namespace, key, value_json, updated_at) VALUES (?, ?, ?, ?)
 ON CONFLICT(namespace, key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
-			namespace, key, string(nextBytes), time.Now().UTC().Format(time.RFC3339Nano),
+			namespace, key, string(nextBytes), now,
 		)
 		return err
 	})
@@ -889,6 +852,9 @@ func (s *Store) ClaimAbsentRetryLease(ctx context.Context, id *proof.Identity, r
 		claimed bool
 	)
 	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		if err := sqliteKeyOpen(ctx, conn, runID); err != nil {
+			return err
+		}
 		result, err := conn.ExecContext(ctx, `
 UPDATE runs
 SET state = 'DISPATCHED',

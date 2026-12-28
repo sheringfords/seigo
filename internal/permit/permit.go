@@ -33,6 +33,7 @@ var (
 // DispatchClaim is the right to send the call of one run once.
 type DispatchClaim struct {
 	be   store.Backend
+	id   *proof.Identity
 	use  store.DispatchUse
 	used atomic.Bool
 }
@@ -42,19 +43,24 @@ type Lease struct {
 	Owner     string
 	ExpiresAt string
 	Now       string
+	// Events are the evidence that the run may be sent, signed by Signer. They are
+	// stored in the transaction of the claim. Signer also signs what Use stores.
+	Signer *proof.Identity
+	Events []proof.Event
 }
 
 // Dispatch claims run, which must be in state from, and returns nil when it is
 // no longer there. It fails with store.ErrCircuitFull when a limit is reached.
 func Dispatch(ctx context.Context, be store.Backend, run *store.RunRecord, from string, l Lease, limits ...store.CircuitLimit) (*DispatchClaim, error) {
 	return claim(ctx, be, run, l, func() (int64, bool, error) {
-		return be.ClaimDispatchLease(ctx, run.ID, from, l.Owner, l.ExpiresAt, l.Now, limits...)
+		return be.ClaimWithEvents(ctx, l.Signer, store.ClaimRequest{RunID: run.ID, From: from, Owner: l.Owner, ExpiresAt: l.ExpiresAt, Now: l.Now, Limits: limits, Events: l.Events})
 	})
 }
 
 // Retry claims an UNCERTAIN run whose write is proven absent, together with the
 // evidence of that. It returns nil when no retry is left.
 func Retry(ctx context.Context, be store.Backend, id *proof.Identity, run *store.RunRecord, l Lease, maxRetries int, evidence proof.Event) (*DispatchClaim, error) {
+	l.Signer = id
 	return claim(ctx, be, run, l, func() (int64, bool, error) {
 		return be.ClaimAbsentRetryLease(ctx, id, run.ID, l.Owner, l.ExpiresAt, l.Now, maxRetries, evidence)
 	})
@@ -73,13 +79,14 @@ func claim(ctx context.Context, be store.Backend, run *store.RunRecord, l Lease,
 	}
 	run.State = store.StateDispatched
 	run.DispatchOwner, run.DispatchGeneration, run.LeaseExpiresAt = l.Owner, generation, l.ExpiresAt
-	return &DispatchClaim{be: be, use: store.DispatchUse{RunID: run.ID, Owner: l.Owner, Generation: generation,
+	return &DispatchClaim{be: be, id: l.Signer, use: store.DispatchUse{RunID: run.ID, Owner: l.Owner, Generation: generation,
 		Operation: run.ActionName, Resource: run.InputHash, Incarnation: incarnation}}, nil
 }
 
-// Use uses the claim up for run. Only after a nil error may the call be sent.
-// With ErrUsed the run must not be settled either: see Unsent.
-func (c *DispatchClaim) Use(ctx context.Context, run store.RunRecord) error {
+// Use uses the claim up for run and stores evs, which say so, in the same
+// transaction. Only after a nil error may the call be sent. With ErrUsed the run
+// must not be settled either: see Unsent.
+func (c *DispatchClaim) Use(ctx context.Context, run store.RunRecord, evs ...proof.Event) error {
 	if c == nil || c.be == nil {
 		return fmt.Errorf("%w: run %s has no dispatch claim", ErrNone, run.ID)
 	}
@@ -90,7 +97,7 @@ func (c *DispatchClaim) Use(ctx context.Context, run store.RunRecord) error {
 	if !c.used.CompareAndSwap(false, true) {
 		return fmt.Errorf("%w: run %s, generation %d", ErrUsed, run.ID, c.use.Generation)
 	}
-	err := c.be.UseDispatch(ctx, c.use)
+	err := c.be.UseDispatch(ctx, c.id, c.use, evs...)
 	if errors.Is(err, store.ErrClaimSpent) {
 		return fmt.Errorf("%w: %w", ErrUsed, err)
 	}
