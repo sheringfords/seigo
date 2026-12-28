@@ -138,8 +138,9 @@ An operator or a probe that calls a run absent, and a new attempt key for an
 inverse, both wait until the request can no longer arrive: the longer of the
 configured and the dispatched timeout, plus 5 seconds, after the last thing known
 about the run (`engine.Quiescent`, `ErrNotQuiescent`; over HTTP with
-`Retry-After`). Calling it `succeeded` does not wait. In the model this is the
-condition `inflight = 0`.
+`Retry-After`). Calling it `succeeded` does not wait. In the model this is `Quiet`:
+nothing is in flight or late, and the effect has become visible. For an inverse it
+is `~compLate`.
 
 An error of the inverse counts as "not applied" only if the executor says so
 (`ErrCompensationRejected`). Every other error leaves the step
@@ -153,6 +154,11 @@ Seigo implements A1 in three ways:
 - lease TTL = transport timeout + 30 s;
 - a renewer cancels the request context on lease loss;
 - `LeaseExpire` requires `inflight = 0`.
+
+Two more assumptions are about the target. **A2:** a probe sees an effect after a
+bounded time, so a probe that runs too early proves nothing. **A3:** a target that
+dedupes forgets a key only after its stated retention, and Seigo repeats a call
+without a probe only within that.
 
 When A1 cannot be guaranteed (for example, a target that queues requests), the
 target itself must check the fencing token or the `Idempotency-Key`. RFC-002
@@ -171,6 +177,7 @@ defines that boundary.
 | Terminal immutability | `TerminalImmutability`, `TerminalStutters` | A terminal Run never changes state again |
 | Rate-limit admission | `RateLimitAdmission` | `Cardinality(admitted) ≤ RateLimit` |
 | Bounded retry | `BoundedRetry` | Controlled retries ≤ `MaxRetries` |
+| Compensated means undone | `CompensatedIsUndone` | A step is `COMPENSATED` only when its inverse was applied once and nothing of it can still arrive |
 
 `OnlyLegalTransitions` is the action-level form of the transition table.
 
@@ -210,23 +217,29 @@ defines that boundary.
    mutation is overwriting `COMPENSATION_UNCERTAIN` with `FAILED`.
    `CommitStep` first binds the Run to the step in `kv_state` namespace
    `saga_run_binding`, insert-if-absent, and refuses a Run that is bound to
-   another step.
+   another step. `spec/SeigoSaga.tla` models whole sagas: the order of the steps,
+   pivots, the repair of a region and inverses that arrive late.
 5. **Drift detection.** `TestTransitionTableMatchesTLASpec` parses
    `LegalTransitions` and `CompTransitions` out of `SeigoKernel.tla`. It fails if
-   the Go tables differ.
-6. **Exhaustive model check in Go.** `TestKernelModelExhaustive` explores the
-   same bounded model as `SeigoKernel.cfg` with breadth-first search:
-   2 runs, 2 workers, 2 saga steps, `MaxGen = 3`, `MaxRetries = 1`, and `RateLimit` set to 1
-   and 2. It uses the *production* `ValidateRunTransition` as its CAS guard and
+   the Go tables differ. `TestSagaTablesMatchTLASpec` does the same for `SeigoSaga.tla`.
+6. **Refinement.** `internal/conformance/refine.go` maps the row of a run to the
+   variables of the spec. The tests take every change that the database committed
+   and name the action of `Next` that makes it. TLC checks those steps.
+7. **Exhaustive model check in Go.** `TestKernelModelExhaustive` explores the
+   same model as `SeigoKernel.cfg` with breadth-first search:
+   2 runs, 2 workers, `MaxGen = 3`, `MaxRetries = 1`, and `RateLimit` set to 1
+   and 2, with 1 saga step, or 2 with `SEIGO_MODEL_FULL=1`. It uses the *production* `ValidateRunTransition` as its CAS guard and
    asserts every invariant in §5 in every reachable state. This lets CI check
    the design without a JVM. TLC remains the reference checker for the `.tla`
    text.
 
 ## 7. Non-goals and limits
 
-- **Liveness.** The spec is safety-only. An `UNCERTAIN` run may stay
-  `UNCERTAIN` forever by design, because Seigo prefers a stuck run to a
-  duplicate effect.
+- **Liveness needs people.** Every run ends (`L1` to `L3` in the spec), and every
+  compensation that was started (`L4`), but only if somebody looks at a run that no
+  probe can settle. Without that an `UNCERTAIN` run stays `UNCERTAIN` by design,
+  because Seigo prefers a stuck run to a duplicate effect. The spec states each
+  condition in `Fairness`.
 - **Honest operators.** A human `RECONCILED` disposition is modelled as an
   honest assertion. Ed25519-signed events make the assertion attributable. They
   do not make it true.
