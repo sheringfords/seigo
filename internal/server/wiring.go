@@ -662,12 +662,13 @@ type speculativeResponse struct {
 	Headers     http.Header `json:"headers,omitempty"`
 }
 
-func (s *Server) forwardCachedPassthrough(w http.ResponseWriter, r *http.Request, upstream string, target config.TargetConfig, body []byte, effect config.EffectClass, mcp ...bool) {
+// forwardCachedPassthrough sends a read with client. Nil is for a message on /mcp/.
+func (s *Server) forwardCachedPassthrough(w http.ResponseWriter, r *http.Request, upstream string, target config.TargetConfig, body []byte, effect config.EffectClass, client *http.Client) {
 	forward := func(writer http.ResponseWriter) {
-		if len(mcp) > 0 && mcp[0] {
+		if client == nil {
 			s.forwardRawPOST(writer, r, upstream, target, body, "", nil)
 		} else {
-			s.forwardPassthrough(writer, r, upstream, target, body)
+			s.forwardPassthrough(writer, r, upstream, target, body, client)
 		}
 	}
 	speculate.ApplyWaitHeaders(w.Header(), speculate.ClassifyWait("", protocol.EffectClass(effect), 0))

@@ -96,6 +96,8 @@ type Config struct {
 	// this time after its fork, and charges the fork for the number of these
 	// moments. Without it the time of an exit is not counted. At most 1m.
 	APPAExitQuantum string `yaml:"appa_exit_quantum,omitempty"`
+	// Overload bounds the work that seigo serve takes at once.
+	Overload *OverloadConfig `yaml:"overload,omitempty"`
 	// IFCLabels registers taint labels, such as domain:hr, besides the built-in
 	// ones and those that a target's ifc block names. Callers may use only
 	// registered labels.
@@ -145,7 +147,8 @@ func (c *Config) validateAPPA() error {
 		}
 	}
 	_, err := c.ExitQuantum()
-	return err
+	_, limits := c.Limits()
+	return errors.Join(err, limits)
 }
 
 func (c *Config) validateRisk() error {
@@ -296,6 +299,9 @@ type TargetConfig struct {
 	// ReadOnlyRoutes is the strict allowlist ("METHOD /path-prefix") of mutating
 	// requests a read_only target may pass through without a durable run.
 	ReadOnlyRoutes []string `yaml:"read_only_routes,omitempty"`
+	// KeepAliveReads lists the reads ("METHOD /path-prefix") that may share
+	// connections. Without it every request has a connection of its own.
+	KeepAliveReads []string `yaml:"keep_alive_reads,omitempty"`
 	// DedupeRetention is how long the target remembers an Idempotency-Key
 	// (required for effect idempotent); ToolDedupeRetention overrides it per tool.
 	DedupeRetention     string            `yaml:"dedupe_retention,omitempty"`
