@@ -1797,7 +1797,7 @@ func (p *Proxy) circuitLimits(scope string, local *config.PolicyConfig) []store.
 // evaluate applies the tool's policy, and then the optional risk classifier,
 // which can only make the decision stricter.
 func (p *Proxy) evaluate(ctx context.Context, run store.RunRecord, scope, tool string, pol *config.PolicyConfig, args map[string]any, requireApproval bool) (policy.Result, error) {
-	res, err := policy.Evaluate(ctx, p.store, scope, pol, args, requireApproval)
+	res, err := policy.EvaluateAt(ctx, time.Now(), p.store, scope, pol, args, requireApproval)
 	if err != nil {
 		return res, err
 	}

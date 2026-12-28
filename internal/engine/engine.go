@@ -1681,7 +1681,7 @@ func (e *Engine) circuitLimits(actionName, fromState string, act config.Action) 
 // timestamps of the runs that the rate limit counts; Engine.Now is only for
 // simulated probes.
 func (e *Engine) evaluate(ctx context.Context, run store.RunRecord, name string, act config.Action, params map[string]any) (policy.Result, error) {
-	res, err := policy.Evaluate(ctx, e.Store, name, act.Policy, params, act.RequireApproval)
+	res, err := policy.EvaluateAt(ctx, time.Now(), e.Store, name, act.Policy, params, act.RequireApproval)
 	if err != nil {
 		return res, err
 	}

@@ -2,7 +2,6 @@ package policy
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,7 +11,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
-	"github.com/sheringfords/seigo/internal/config"
+	"github.com/sheringfords/seigo/internal/model"
 )
 
 // Deterministic policy testing for `seigo policy test` (Phase A item 5).
@@ -34,8 +33,8 @@ import (
 
 // TestPolicy is the policy file of a suite.
 type TestPolicy struct {
-	config.PolicyConfig `yaml:",inline"`
-	RequireApproval     bool `yaml:"require_approval,omitempty"`
+	model.PolicyConfig `yaml:",inline"`
+	RequireApproval    bool `yaml:"require_approval,omitempty"`
 }
 
 // TestCase is one fixture.
@@ -90,7 +89,7 @@ func LoadTestPolicy(data []byte) (*TestPolicy, error) {
 		return nil, fmt.Errorf("policy: %w", err)
 	}
 	switch p.Default {
-	case "", config.DefaultDeny, config.DefaultRequireApproval, config.DefaultAllow:
+	case "", model.DefaultDeny, model.DefaultRequireApproval, model.DefaultAllow:
 	default:
 		return nil, fmt.Errorf("policy: default %q must be deny, require_approval or allow", p.Default)
 	}
@@ -141,10 +140,8 @@ func decisionRank(d Decision) int {
 }
 
 func (p *TestPolicy) evaluate(raw json.RawMessage) Result {
-	pc := p.PolicyConfig
 	// Live-state checks are out of scope for a fixture run.
-	pc.MaxOpenUncertain, pc.MaxRunsPerWindow, pc.Window = 0, 0, ""
-	res, _ := Evaluate(context.Background(), nil, "policy-test", &pc, ParamsFromJSON(raw), p.RequireApproval)
+	res, _ := Decide(&p.PolicyConfig, ParamsFromJSON(raw), p.RequireApproval)
 	return res
 }
 

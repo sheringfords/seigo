@@ -8,14 +8,12 @@ import (
 	"strings"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/sheringfords/seigo/internal/model"
 )
 
-// CircuitLimit is a circuit breaker's limit on the runs whose outcome is
-// unknown. Scope is an action name, a prefix ending in "*", or "" for all.
-type CircuitLimit struct {
-	Scope string
-	Max   int
-}
+// CircuitLimit is a circuit breaker's limit that a claim enforces.
+type CircuitLimit = model.CircuitLimit
 
 // ErrCircuitFull means that a claim would have let more runs than a
 // CircuitLimit allows end UNCERTAIN.

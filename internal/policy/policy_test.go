@@ -20,35 +20,35 @@ func TestPolicyThresholdsDenyApproveAutoApprove(t *testing.T) {
 	ctx := context.Background()
 
 	// 1. amount=150000 -> DENY
-	res, err := policy.Evaluate(ctx, nil, "refund", pol, map[string]any{"amount": 150000, "env": "prod"}, false)
+	res, err := policy.EvaluateAt(ctx, time.Now(), nil, "refund", pol, map[string]any{"amount": 150000, "env": "prod"}, false)
 	if !errors.Is(err, policy.ErrPolicyDenied) || res.Decision != policy.DecisionDeny {
 		t.Fatalf("expected DENY, got res=%+v err=%v", res, err)
 	}
 
 	// 2. amount=10000 -> REQUIRE_APPROVAL
-	res, err = policy.Evaluate(ctx, nil, "refund", pol, map[string]any{"amount": 10000, "env": "prod"}, false)
+	res, err = policy.EvaluateAt(ctx, time.Now(), nil, "refund", pol, map[string]any{"amount": 10000, "env": "prod"}, false)
 	if err != nil || res.Decision != policy.DecisionRequireApproval {
 		t.Fatalf("expected REQUIRE_APPROVAL, got res=%+v err=%v", res, err)
 	}
 
 	// 3. amount=2500 -> ALLOW (auto-approved even when defaultRequireApproval=true)
-	res, err = policy.Evaluate(ctx, nil, "refund", pol, map[string]any{"amount": 2500, "env": "prod"}, true)
+	res, err = policy.EvaluateAt(ctx, time.Now(), nil, "refund", pol, map[string]any{"amount": 2500, "env": "prod"}, true)
 	if err != nil || res.Decision != policy.DecisionAllow {
 		t.Fatalf("expected ALLOW via auto_approve_if, got res=%+v err=%v", res, err)
 	}
 
 	// 4. String equality deny
-	res, err = policy.Evaluate(ctx, nil, "refund", pol, map[string]any{"amount": 100, "env": "forbidden"}, false)
+	res, err = policy.EvaluateAt(ctx, time.Now(), nil, "refund", pol, map[string]any{"amount": 100, "env": "forbidden"}, false)
 	if !errors.Is(err, policy.ErrPolicyDenied) {
 		t.Fatalf("expected string deny_if to block, got res=%+v err=%v", res, err)
 	}
 
 	// 5. H7 fail-closed: missing or non-numeric operand on deny_if MUST fail closed (DENY)!
-	res, err = policy.Evaluate(ctx, nil, "refund", pol, map[string]any{"amount": "not-a-number", "env": "prod"}, false)
+	res, err = policy.EvaluateAt(ctx, time.Now(), nil, "refund", pol, map[string]any{"amount": "not-a-number", "env": "prod"}, false)
 	if !errors.Is(err, policy.ErrPolicyDenied) || res.Decision != policy.DecisionDeny {
 		t.Fatalf("expected fail-closed DENY on non-numeric amount, got res=%+v err=%v", res, err)
 	}
-	res, err = policy.Evaluate(ctx, nil, "refund", pol, map[string]any{"amount": 100}, false)
+	res, err = policy.EvaluateAt(ctx, time.Now(), nil, "refund", pol, map[string]any{"amount": 100}, false)
 	if !errors.Is(err, policy.ErrPolicyDenied) || res.Decision != policy.DecisionDeny {
 		t.Fatalf("expected fail-closed DENY on missing env field in deny_if, got res=%+v err=%v", res, err)
 	}
@@ -77,14 +77,14 @@ func TestCircuitBreakerAndSlidingWindowRateLimit(t *testing.T) {
 
 	// Circuit breaker trips at max_open_uncertain=2.
 	pol := &config.PolicyConfig{Default: config.DefaultAllow, MaxOpenUncertain: 2}
-	res, err := policy.Evaluate(ctx, st, "billing.refund", pol, map[string]any{}, false)
+	res, err := policy.EvaluateAt(ctx, time.Now(), st, "billing.refund", pol, map[string]any{}, false)
 	if !errors.Is(err, policy.ErrCircuitBreakerOpen) || res.Decision != policy.DecisionCircuitOpen {
 		t.Fatalf("expected circuit breaker open, got res=%+v err=%v", res, err)
 	}
 
 	// Sliding-window rate limit trips at max_runs_per_window=2 in 1m.
 	ratePol := &config.PolicyConfig{Default: config.DefaultAllow, MaxRunsPerWindow: 2, Window: "1m"}
-	res, err = policy.Evaluate(ctx, st, "billing.refund", ratePol, map[string]any{}, false)
+	res, err = policy.EvaluateAt(ctx, time.Now(), st, "billing.refund", ratePol, map[string]any{}, false)
 	if !errors.Is(err, policy.ErrCircuitBreakerOpen) || res.Decision != policy.DecisionCircuitOpen {
 		t.Fatalf("expected rate limit trip, got res=%+v err=%v", res, err)
 	}

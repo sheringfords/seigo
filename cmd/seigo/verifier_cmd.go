@@ -24,6 +24,7 @@ import (
 	"github.com/sheringfords/seigo/internal/lease"
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/shadow"
+	"github.com/sheringfords/seigo/internal/statedir"
 	"github.com/sheringfords/seigo/internal/store"
 )
 
@@ -312,7 +313,7 @@ func checkWorkerHost(stateFlag string) error {
 			return fmt.Errorf("%s is set: a verifier must not hold credentials of the Seigo server", name)
 		}
 	}
-	dir := config.ResolveStateDir(workDir(), resolveStateFlag(stateFlag)).Dir
+	dir := statedir.Resolve(workDir(), resolveStateFlag(stateFlag)).Dir
 	if _, err := os.Stat(filepath.Join(dir, proof.PrivateKeyFilename)); err == nil {
 		return fmt.Errorf("%s holds a Seigo signing key: a verifier must run where there is none", dir)
 	}
@@ -362,7 +363,7 @@ func enrollWorker(verb, id, pub string, replaces uint64, stateFlag, dsn string) 
 	if verb == "enroll" && (err != nil || len(key) != ed25519.PublicKeySize) {
 		return fail(2, errors.New("--public-key must be what seigo verifier keygen printed"))
 	}
-	res := config.ResolveStateDir(workDir(), resolveStateFlag(stateFlag))
+	res := statedir.Resolve(workDir(), resolveStateFlag(stateFlag))
 	server, _, err := proof.LoadOrCreateIdentity(res.Dir)
 	if err != nil {
 		return fail(1, err)

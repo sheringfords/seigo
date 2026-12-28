@@ -1,4 +1,4 @@
-package config_test
+package statedir_test
 
 import (
 	"os"
@@ -6,7 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/sheringfords/seigo/internal/config"
+	"github.com/sheringfords/seigo/internal/statedir"
 )
 
 func TestResolveStateDirWorktreeSharing(t *testing.T) {
@@ -41,8 +41,8 @@ func TestResolveStateDirWorktreeSharing(t *testing.T) {
 	runGit(mainRepo, "commit", "-m", "init")
 	runGit(mainRepo, "worktree", "add", "-b", "worker-1", worktreeDir)
 
-	rMain := config.ResolveStateDir(mainRepo, "")
-	rWT := config.ResolveStateDir(worktreeDir, "")
+	rMain := statedir.Resolve(mainRepo, "")
+	rWT := statedir.Resolve(worktreeDir, "")
 	if rMain.Source != "git-common-dir" || rWT.Source != "git-common-dir" {
 		t.Fatalf("expected git-common-dir for both, got main=%+v wt=%+v", rMain, rWT)
 	}
@@ -52,7 +52,7 @@ func TestResolveStateDirWorktreeSharing(t *testing.T) {
 
 	// Explicit --state overrides git-common-dir.
 	custom := filepath.Join(tmp, "custom-state")
-	rFlag := config.ResolveStateDir(worktreeDir, custom)
+	rFlag := statedir.Resolve(worktreeDir, custom)
 	if rFlag.Source != "flag:--state" || rFlag.Dir != custom {
 		t.Fatalf("expected flag override %s, got %+v", custom, rFlag)
 	}
@@ -62,7 +62,7 @@ func TestResolveStateDirWorktreeSharing(t *testing.T) {
 	if err := os.MkdirAll(nonGit, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	rPlain := config.ResolveStateDir(nonGit, "")
+	rPlain := statedir.Resolve(nonGit, "")
 	if rPlain.Source != "local:.seigo" {
 		t.Fatalf("expected local:.seigo outside git, got %+v", rPlain)
 	}

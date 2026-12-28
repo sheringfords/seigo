@@ -359,7 +359,7 @@ func (t *Tracker) Propagate(ctx context.Context, scope Scope, inputs, intrinsic 
 }
 
 // PersistOutputFunc returns a closure that records the call's output taint;
-// pass it to NewPersistBeforeStream so taint is durable before the first
+// pass it to ifchttp.NewPersistBeforeStream so taint is durable before the first
 // response byte reaches the agent.
 func (t *Tracker) PersistOutputFunc(scope Scope, intrinsic LabelSet) func(context.Context) error {
 	return func(ctx context.Context) error {

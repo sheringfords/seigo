@@ -1,4 +1,6 @@
-package ifc
+// Package ifchttp holds back an HTTP answer until its taint is stored. It is
+// apart from package ifc so that information-flow control does not link net/http.
+package ifchttp
 
 import (
 	"context"
@@ -25,7 +27,7 @@ type PersistBeforeStream struct {
 }
 
 // NewPersistBeforeStream wraps w. persist is typically
-// Tracker.PersistOutputFunc or Tracker.PersistObservationFunc.
+// ifc.Tracker.PersistOutputFunc or ifc.Tracker.PersistObservationFunc.
 func NewPersistBeforeStream(ctx context.Context, w http.ResponseWriter, persist func(context.Context) error) *PersistBeforeStream {
 	return &PersistBeforeStream{w: w, ctx: ctx, persist: persist}
 }
