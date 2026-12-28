@@ -188,7 +188,7 @@ The headers below are set by Seigo. Agent-supplied values are discarded.
 | :--- | :--- |
 | `Idempotency-Key` | The operation key. `idempotent` targets MUST dedupe on it |
 | `X-Seigo-Fence-Token` | `<resource>:<fence_epoch>:<version>`. Fencing-aware targets SHOULD reject non-monotonic tokens |
-| `X-Seigo-Run-Id`, `X-Seigo-Generation` | For target-side audit and fencing on the dispatch generation |
+| `X-Seigo-Run-Id`, `X-Seigo-Dispatch-Owner`, `X-Seigo-Dispatch-Generation` | Only to a target with a `heartbeat_timeout`. A worker sends them back with `POST /v1/runs/{id}/heartbeat` |
 | broker-injected credentials | RFC-003. Never visible upstream of Seigo |
 
 ## 4. Asynchronous approval

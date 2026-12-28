@@ -56,6 +56,9 @@ func (s *Server) forwardPassthrough(w http.ResponseWriter, r *http.Request, upst
 	if stripeAccount != "" {
 		req.Header.Set(headerStripeAccount, stripeAccount)
 	}
+	if inEarlyData(r) { // the target decides (RFC 8470, section 5.2)
+		req.Header.Set(headerEarlyData, "1")
+	}
 	for k, v := range target.Headers {
 		req.Header.Set(k, v)
 	}

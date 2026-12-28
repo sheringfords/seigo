@@ -8,6 +8,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/sheringfords/seigo/internal/admission"
+	"github.com/sheringfords/seigo/internal/feedback"
 	"github.com/sheringfords/seigo/internal/guard"
 	"github.com/sheringfords/seigo/internal/permit"
 	"github.com/sheringfords/seigo/internal/proof"
@@ -23,9 +25,42 @@ const leaseSlack = 30 * time.Second
 // settleTime bounds the writes after a call. They do not end with the caller.
 const settleTime = 5 * time.Second
 
+// claimTime bounds a claim, which goes on when its caller leaves.
+const claimTime = 10 * time.Second
+
+// attemptTime is what an attempt has from its claim to its outcome.
+func (t Terms) attemptTime() time.Duration { return t.Timeout + t.Checks + leaseSlack }
+
+// leaseTime is what a claim lasts without a renewal or a heartbeat.
+func (t Terms) leaseTime() time.Duration {
+	if t.Heartbeat > 0 {
+		return min(t.Heartbeat, t.attemptTime())
+	}
+	return t.Timeout + leaseSlack
+}
+
 func (k *Kernel) lease(t Terms, why []proof.Event) permit.Lease {
-	return permit.Lease{Owner: k.Owner, ExpiresAt: k.wall().Add(t.Timeout + leaseSlack).Format(time.RFC3339Nano), Now: k.stamp(),
-		Signer: k.Identity, Events: why}
+	now := k.wall()
+	return permit.Lease{Owner: k.Owner, ExpiresAt: now.Add(t.leaseTime()).Format(time.RFC3339Nano), Now: k.stamp(),
+		Attempt: store.Attempt{DeadlineAt: now.Add(t.attemptTime()).Format(time.RFC3339Nano), Heartbeat: t.Heartbeat},
+		Signer:  k.Identity, Events: why}
+}
+
+// claimed runs claim, which goes on when the caller leaves in the middle of it. A
+// transaction that is cut off at its commit leaves open whether the claim is stored,
+// and then a run to which nothing was sent would have an unknown outcome.
+func claimed(ctx context.Context, claim func(context.Context) (*permit.DispatchClaim, error)) (*permit.DispatchClaim, error) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), claimTime)
+	defer cancel()
+	return claim(ctx)
+}
+
+// callerLeft answers when the caller was gone before the claim. Nothing was sent,
+// and the same key can try again at once.
+func (k *Kernel) callerLeft(ctx context.Context, run store.RunRecord, t Terms) Outcome {
+	out := fault(run, "claim the run", context.Cause(ctx))
+	out.Terms = t
+	return k.postpone(ctx, out, "the caller left before the call was sent")
 }
 
 // claimAndSend reserves the budget of a run to which nothing was sent yet, claims
@@ -35,10 +70,19 @@ func (k *Kernel) claimAndSend(ctx context.Context, run store.RunRecord, call Cal
 		restored := k.guardRequest(ctx, run, t)
 		req = &restored
 	}
+	if run.PastTotalDeadline(k.now()) {
+		return k.Refuse(ctx, run, t.Actor, tooLate(run))
+	}
 	if k.BeforeBudget != nil {
 		k.BeforeBudget(run)
 	}
 	budget, err := k.ReserveBudget(ctx, run, *req, t)
+	if ctx.Err() != nil {
+		if err == nil {
+			_ = k.SettleBudget(budget, GivenUp)
+		}
+		return k.callerLeft(ctx, run, t)
+	}
 	if err != nil {
 		out := Outcome{Kind: GuardRefused, Run: run, Terms: t, Err: err}
 		if run.State != store.StatePending {
@@ -52,7 +96,9 @@ func (k *Kernel) claimAndSend(ctx context.Context, run store.RunRecord, call Cal
 	// Before the claim, so that nobody here takes the run for abandoned.
 	defer k.Active.add(run.ID)()
 	from := run
-	claim, err := permit.Dispatch(ctx, k.Store, &run, run.State, k.lease(t, why), limits...)
+	claim, err := claimed(ctx, func(ctx context.Context) (*permit.DispatchClaim, error) {
+		return permit.Dispatch(ctx, k.Store, &run, run.State, k.lease(t, why), limits...)
+	})
 	if claim == nil {
 		return k.notClaimed(ctx, from, t, budget, err)
 	}
@@ -131,6 +177,10 @@ func Abandoned(be store.Backend, run store.RunRecord, now time.Time) bool {
 	return !otherPID || !processAlive(run.DispatchPID)
 }
 
+func (k *Kernel) abandoned(run store.RunRecord) bool {
+	return run.State == store.StateDispatched && Abandoned(k.Store, run, k.wall())
+}
+
 func processAlive(pid int) bool {
 	if pid <= 0 {
 		return false
@@ -139,16 +189,33 @@ func processAlive(pid int) bool {
 	return err == nil || errors.Is(err, syscall.EPERM)
 }
 
-// Recover marks a DISPATCHED run UNCERTAIN whose process is gone: the call may have
-// been sent, and nobody will say what became of it.
+// Recover marks a DISPATCHED run UNCERTAIN whose process is gone, or whose worker sent
+// no heartbeat in time: the call may have been sent, and nobody will say what became
+// of it. This says nothing about the request, which can still arrive: the quiescence
+// window begins now.
 func (k *Kernel) Recover(ctx context.Context, run *store.RunRecord) error {
-	if run.State != store.StateDispatched || k.Active.Has(run.ID) || !Abandoned(k.Store, *run, k.wall()) {
+	beats := run.HeartbeatTimeoutMS > 0
+	if !k.abandoned(*run) || k.Active.Has(run.ID) && !beats {
 		return nil
+	}
+	if beats { // the last heartbeat may be newer than this copy of the run
+		fresh, err := k.Store.GetRunByID(ctx, run.ID)
+		if err != nil {
+			return err
+		}
+		if *run = *fresh; !k.abandoned(*run) {
+			return nil
+		}
 	}
 	pid, now := run.DispatchPID, k.stamp()
 	why := fmt.Sprintf("The dispatching process (pid=%d) is gone or lost its claim before it recorded an outcome; the external effect is unknown", pid)
-	ev := k.event(*run, proof.EventUncertain, "seigo", Note{Summary: why + "; blind replay is blocked until reconciled",
-		Details: map[string]any{"stale_dispatch_pid": pid, "recovery_reason": "process_crashed_while_dispatched"}})
+	details := map[string]any{"stale_dispatch_pid": pid, "recovery_reason": "process_crashed_while_dispatched"}
+	if beats {
+		silence := time.Duration(run.HeartbeatTimeoutMS) * time.Millisecond
+		why = fmt.Sprintf("No heartbeat came within %s, so the claim of generation %d ended; the external effect is unknown", silence, run.DispatchGeneration)
+		details["recovery_reason"], details["heartbeat_timeout"], details["last_heartbeat_at"] = "heartbeat_timeout", silence.String(), run.LastHeartbeatAt
+	}
+	ev := k.event(*run, proof.EventUncertain, "seigo", Note{Summary: why + "; blind replay is blocked until reconciled", Details: details})
 	next := *run
 	next.State, next.DispatchPID, next.ErrorSummary, next.UpdatedAt = store.StateUncertain, 0, why, now
 	var ok bool
@@ -175,4 +242,30 @@ func (k *Kernel) Recover(ctx context.Context, run *store.RunRecord) error {
 	}
 	*run = *fresh
 	return nil
+}
+
+// Expire fails a run that waited for an approval until its total deadline. Nothing was
+// sent for it.
+func (k *Kernel) Expire(ctx context.Context, run *store.RunRecord) error {
+	if run.State != store.StateAwaitingApproval || !run.PastTotalDeadline(k.now()) {
+		return nil
+	}
+	out := k.Refuse(ctx, *run, "seigo", tooLate(*run))
+	if out.Kind == Faulted {
+		return fmt.Errorf("%s: %w", out.Doing, out.Err)
+	}
+	if *run = out.Run; run.State != store.StateAwaitingApproval {
+		return nil
+	}
+	fresh, err := k.Store.GetRunByID(ctx, run.ID) // somebody else was faster
+	if err != nil {
+		return err
+	}
+	*run = *fresh
+	return nil
+}
+
+// tooLate refuses to send a run after its total deadline.
+func tooLate(run store.RunRecord) *admission.Refusal {
+	return &admission.Refusal{Code: feedback.CodeDeadlinePassed, Detail: "the total deadline of the run was " + run.TotalDeadlineAt}
 }

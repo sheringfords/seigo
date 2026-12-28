@@ -21,7 +21,7 @@ func (k *Kernel) dispatch(ctx context.Context, run store.RunRecord, claim *permi
 		// A caller that leaves must not cut off a write that may have reached the
 		// target already. The steps around the call are bounded as well.
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), t.Timeout+leaseSlack)
+		ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), t.attemptTime())
 		defer cancel()
 	}
 	if ref := k.lastGate(ctx, run, call, t); ref != nil {
@@ -32,6 +32,9 @@ func (k *Kernel) dispatch(ctx context.Context, run store.RunRecord, claim *permi
 	// process after a restart.
 	said := t.Dispatched
 	details := map[string]any{"timeout": t.Timeout.String(), "pid": run.DispatchPID}
+	if t.Heartbeat > 0 {
+		details["heartbeat_timeout"] = t.Heartbeat.String()
+	}
 	for name, v := range said.Details {
 		details[name] = v
 	}
@@ -52,9 +55,10 @@ func (k *Kernel) dispatch(ctx context.Context, run store.RunRecord, claim *permi
 	if k.Cut != nil {
 		defer context.AfterFunc(k.Cut, cut)()
 	}
-	// Whoever loses the claim or the lock stops sending.
-	stop := guard.StartLeaseRenewerWithFence(callCtx, k.Store, run.ID, run.DispatchOwner, run.DispatchGeneration, t.Timeout+leaseSlack, k.Guards, b.fence, cut)
-	defer stop()
+	// Whoever loses the claim or the lock stops sending. The lock has to outlast the
+	// attempt, so its time does not depend on heartbeats.
+	defer guard.StartLeaseRenewer(callCtx, guard.Renewal{Store: k.Store, RunID: run.ID, Owner: run.DispatchOwner, Generation: run.DispatchGeneration,
+		TTL: t.Timeout + leaseSlack, Every: t.leaseTime() / 3, Now: k.wall, Kernel: k.Guards, Fence: b.fence, Lost: cut})()
 	return k.settle(ctx, run, t, b, call.Send(callCtx, run, b.fence))
 }
 

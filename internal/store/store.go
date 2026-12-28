@@ -57,6 +57,7 @@ type RunRecord struct {
 	// (policy revision, tool schema hash, memory epoch watermark; migration
 	// v8). Immutable after insert; empty on rows written before v8.
 	SemanticSnapshot string
+	Limits
 }
 
 // Store manages durable Runs and signed Events in embedded SQLite (WAL mode).
@@ -291,12 +292,12 @@ INSERT INTO runs (
 	id, tenant_id, principal_id, action_name, idempotency_key, input_json, input_hash, state, dispatch_pid,
 	command_rendered, exit_code, target_output, verify_output, error_summary,
 	reconciliation_disposition, reconciliation_reason, reconciliation_actor, reconciled_at,
-	created_at, updated_at, semantic_snapshot
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+	created_at, updated_at, semantic_snapshot, total_deadline_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			r.ID, tenantID, r.PrincipalID, r.ActionName, r.IdempotencyKey, string(inputJSON), r.InputHash, r.State, r.DispatchPID,
 			r.CommandRendered, r.ExitCode, r.TargetOutput, r.VerifyOutput, r.ErrorSummary,
 			r.ReconciliationDisposition, r.ReconciliationReason, r.ReconciliationActor, r.ReconciledAt,
-			r.CreatedAt, r.UpdatedAt, r.SemanticSnapshot,
+			r.CreatedAt, r.UpdatedAt, r.SemanticSnapshot, r.TotalDeadlineAt,
 		)
 		return err
 	})
@@ -340,12 +341,12 @@ INSERT OR IGNORE INTO runs (
 	id, tenant_id, principal_id, action_name, idempotency_key, input_json, input_hash, state, dispatch_pid,
 	command_rendered, exit_code, target_output, verify_output, error_summary,
 	reconciliation_disposition, reconciliation_reason, reconciliation_actor, reconciled_at,
-	created_at, updated_at, semantic_snapshot
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+	created_at, updated_at, semantic_snapshot, total_deadline_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			r.ID, tenantID, r.PrincipalID, r.ActionName, r.IdempotencyKey, string(inputJSON), r.InputHash, r.State, r.DispatchPID,
 			r.CommandRendered, r.ExitCode, r.TargetOutput, r.VerifyOutput, r.ErrorSummary,
 			r.ReconciliationDisposition, r.ReconciliationReason, r.ReconciliationActor, r.ReconciledAt,
-			r.CreatedAt, r.UpdatedAt, r.SemanticSnapshot,
+			r.CreatedAt, r.UpdatedAt, r.SemanticSnapshot, r.TotalDeadlineAt,
 		)
 		if err != nil {
 			return err
@@ -395,26 +396,6 @@ WHERE id = ? AND state = ?`,
 		return nil
 	})
 	return claimed, err
-}
-
-// RenewDispatchLease extends lease_expires_at iff owner_id and generation still match.
-func (s *Store) RenewDispatchLease(ctx context.Context, runID, ownerID string, generation int64, leaseExpiresAt, updatedAt string) (bool, error) {
-	var renewed bool
-	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
-		res, err := conn.ExecContext(ctx, `
-UPDATE runs
-SET lease_expires_at = ?, updated_at = ?
-WHERE id = ? AND state = 'DISPATCHED' AND dispatch_owner = ? AND dispatch_generation = ?`,
-			leaseExpiresAt, updatedAt, runID, ownerID, generation,
-		)
-		if err != nil {
-			return err
-		}
-		n, _ := res.RowsAffected()
-		renewed = n == 1
-		return nil
-	})
-	return renewed, err
 }
 
 // GetKV reads a durable JSON blob from kv_state.
@@ -835,14 +816,14 @@ func (s *Store) AutoReconcile(ctx context.Context, id *proof.Identity, r RunReco
 func (s *Store) ClaimAbsentRetry(ctx context.Context, id *proof.Identity, runID string, dispatchPID int, updatedAt string, maxRetries int, probeEv proof.Event) (bool, error) {
 	owner := fmt.Sprintf("pid-%d", dispatchPID)
 	leaseExp := time.Now().UTC().Add(60 * time.Second).Format(time.RFC3339Nano)
-	_, claimed, err := s.ClaimAbsentRetryLease(ctx, id, runID, owner, leaseExp, updatedAt, maxRetries, probeEv)
+	_, claimed, err := s.ClaimAbsentRetryLease(ctx, id, runID, owner, leaseExp, updatedAt, maxRetries, probeEv, Attempt{})
 	return claimed, err
 }
 
 // ClaimAbsentRetryLease atomically transitions an UNCERTAIN run back to DISPATCHED
 // for a single controlled retry with a fresh monotonic dispatch_generation and lease,
 // recording the signed probe_confirmed_absent event in the same transaction.
-func (s *Store) ClaimAbsentRetryLease(ctx context.Context, id *proof.Identity, runID, ownerID, leaseExpiresAt, updatedAt string, maxRetries int, probeEv proof.Event) (int64, bool, error) {
+func (s *Store) ClaimAbsentRetryLease(ctx context.Context, id *proof.Identity, runID, ownerID, leaseExpiresAt, updatedAt string, maxRetries int, probeEv proof.Event, at Attempt) (int64, bool, error) {
 	if err := ValidateRunTransition(StateUncertain, StateDispatched); err != nil {
 		return 0, false, err
 	}
@@ -863,9 +844,12 @@ SET state = 'DISPATCHED',
     lease_expires_at = ?,
     retry_count = retry_count + 1,
     error_summary = '',
-    updated_at = ?
+    updated_at = ?,
+    attempt_deadline_at = ?,
+    heartbeat_timeout_ms = ?,
+    last_heartbeat_at = ''
 WHERE id = ? AND state = 'UNCERTAIN' AND retry_count < ?`,
-			os.Getpid(), ownerID, leaseExpiresAt, updatedAt, runID, maxRetries,
+			os.Getpid(), ownerID, leaseExpiresAt, updatedAt, at.DeadlineAt, at.heartbeatMS(), runID, maxRetries,
 		)
 		if err != nil {
 			return err
@@ -1077,7 +1061,8 @@ SELECT id, action_name, idempotency_key, input_json, input_hash, state, dispatch
        dispatch_owner, dispatch_generation, lease_expires_at,
        command_rendered, exit_code, target_output, verify_output, error_summary,
        reconciliation_disposition, reconciliation_reason, reconciliation_actor, reconciled_at,
-       retry_count, created_at, updated_at, tenant_id, principal_id, semantic_snapshot
+       retry_count, created_at, updated_at, tenant_id, principal_id, semantic_snapshot,
+       attempt_deadline_at, total_deadline_at, heartbeat_timeout_ms, last_heartbeat_at
 FROM runs`
 
 type rowScanner interface {
@@ -1103,6 +1088,7 @@ func scanRunRow(row rowScanner) (*RunRecord, error) {
 		&r.CommandRendered, &exitCode, &r.TargetOutput, &r.VerifyOutput, &r.ErrorSummary,
 		&r.ReconciliationDisposition, &r.ReconciliationReason, &r.ReconciliationActor, &r.ReconciledAt,
 		&r.RetryCount, &r.CreatedAt, &r.UpdatedAt, &r.TenantID, &r.PrincipalID, &r.SemanticSnapshot,
+		&r.AttemptDeadlineAt, &r.TotalDeadlineAt, &r.HeartbeatTimeoutMS, &r.LastHeartbeatAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound

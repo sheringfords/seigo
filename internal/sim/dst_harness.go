@@ -46,6 +46,11 @@ type DSTOptions struct {
 	// "probe_always_absent" replaces the reconciliation driver with one that
 	// reports CONFIRMED_ABSENT without looking (retry without evidence, I2).
 	Mutant string
+	// TargetKnowsKeys lets the target apply a key only once, whatever arrives.
+	TargetKnowsKeys bool
+	// HoldAbsent leaves out allow_timed_absent_retry, as a target without that key
+	// in its configuration does.
+	HoldAbsent bool
 	// Changes, if set, receives every committed change of a run and every effect at
 	// the target (store.WatchRuns). It works only in a test binary.
 	Changes *[]store.RunChange
@@ -71,6 +76,8 @@ type DSTReport struct {
 	FinalStates map[string]int
 	// Findings are tolerated anomalies the oracle reports but does not fail.
 	Findings []string
+	// Late counts the requests that landed after their caller gave up.
+	Late int
 }
 
 func (r *DSTReport) OK() bool { return len(r.Violations) == 0 }
@@ -168,6 +175,11 @@ func RunDST(ctx context.Context, opts DSTOptions) (*DSTReport, error) {
 		case r.Method == http.MethodPost && (r.URL.Path == "/v1/charges" || r.URL.Path == "/v1/wire"):
 			key := r.Header.Get("Idempotency-Key")
 			targetMu.Lock()
+			if opts.TargetKnowsKeys && applied[key] > 0 {
+				targetMu.Unlock()
+				_, _ = fmt.Fprintf(w, `{"ok":true,"key":%q,"count":1}`, key)
+				return
+			}
 			applied[key]++
 			count := applied[key]
 			noteErr = errors.Join(noteErr, landed(key))
@@ -241,7 +253,7 @@ func RunDST(ctx context.Context, opts DSTOptions) (*DSTReport, error) {
 				BaseURL: targetBase,
 				Effect:  "compensatable",
 				// The oracle has to see absent retries to judge them.
-				AllowTimedAbsentRetry: true,
+				AllowTimedAbsentRetry: !opts.HoldAbsent,
 				Reconcile: &config.ReconcileConfig{
 					Driver:          "http",
 					URL:             targetBase + "/v1/status/{{.idempotency_key}}",
@@ -584,6 +596,11 @@ func RunDST(ctx context.Context, opts DSTOptions) (*DSTReport, error) {
 		}
 	}
 
+	for _, d := range env.Transport.Delivered() {
+		if d.Late {
+			rep.Late++
+		}
+	}
 	rep.TraceHash = hex.EncodeToString(traceHash.Sum(nil))
 	rep.Faults = env.Faults.FaultSeqs()
 	rep.FaultTraceHash = env.Faults.TraceHash()

@@ -43,6 +43,7 @@ type Lease struct {
 	Owner     string
 	ExpiresAt string
 	Now       string
+	Attempt   store.Attempt
 	// Events are the evidence that the run may be sent, signed by Signer. They are
 	// stored in the transaction of the claim. Signer also signs what Use stores.
 	Signer *proof.Identity
@@ -53,7 +54,7 @@ type Lease struct {
 // no longer there. It fails with store.ErrCircuitFull when a limit is reached.
 func Dispatch(ctx context.Context, be store.Backend, run *store.RunRecord, from string, l Lease, limits ...store.CircuitLimit) (*DispatchClaim, error) {
 	return claim(ctx, be, run, l, func() (int64, bool, error) {
-		return be.ClaimWithEvents(ctx, l.Signer, store.ClaimRequest{RunID: run.ID, From: from, Owner: l.Owner, ExpiresAt: l.ExpiresAt, Now: l.Now, Limits: limits, Events: l.Events})
+		return be.ClaimWithEvents(ctx, l.Signer, store.ClaimRequest{RunID: run.ID, From: from, Owner: l.Owner, ExpiresAt: l.ExpiresAt, Now: l.Now, Limits: limits, Attempt: l.Attempt, Events: l.Events})
 	})
 }
 
@@ -62,7 +63,7 @@ func Dispatch(ctx context.Context, be store.Backend, run *store.RunRecord, from 
 func Retry(ctx context.Context, be store.Backend, id *proof.Identity, run *store.RunRecord, l Lease, maxRetries int, evidence proof.Event) (*DispatchClaim, error) {
 	l.Signer = id
 	return claim(ctx, be, run, l, func() (int64, bool, error) {
-		return be.ClaimAbsentRetryLease(ctx, id, run.ID, l.Owner, l.ExpiresAt, l.Now, maxRetries, evidence)
+		return be.ClaimAbsentRetryLease(ctx, id, run.ID, l.Owner, l.ExpiresAt, l.Now, maxRetries, evidence, l.Attempt)
 	})
 }
 
@@ -79,6 +80,7 @@ func claim(ctx context.Context, be store.Backend, run *store.RunRecord, l Lease,
 	}
 	run.State = store.StateDispatched
 	run.DispatchOwner, run.DispatchGeneration, run.LeaseExpiresAt = l.Owner, generation, l.ExpiresAt
+	run.AttemptDeadlineAt, run.HeartbeatTimeoutMS, run.LastHeartbeatAt = l.Attempt.DeadlineAt, l.Attempt.Heartbeat.Milliseconds(), ""
 	return &DispatchClaim{be: be, id: l.Signer, use: store.DispatchUse{RunID: run.ID, Owner: l.Owner, Generation: generation,
 		Operation: run.ActionName, Resource: run.InputHash, Life: life}}, nil
 }

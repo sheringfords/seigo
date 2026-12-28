@@ -35,6 +35,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	// Before the authentication, which uses up the proof of the caller.
+	if refuseEarlyWrite(w, r) {
+		return
+	}
 	r, ok := s.authenticateRequest(w, gitCredentials(r))
 	if !ok {
 		return
@@ -59,6 +63,7 @@ func (s *Server) registerRoutes() {
 	s.on(laneCaller, "POST /v1/runs/{id}/deny", s.handleDenyRun)
 	s.on(laneCaller, "POST /v1/runs/{id}/approval-token", s.handleApprovalToken)
 	s.on(laneCaller, "POST /v1/runs/{id}/reconcile", s.handleReconcileRun)
+	s.on(laneCaller, "POST /v1/runs/{id}/heartbeat", s.handleHeartbeat)
 	s.on(laneProbe, "POST /v1/runs/{id}/probe", s.handleProbeRun)
 	s.on(laneCaller, "GET /v1/runs/{id}/proof", s.handleProofRun)
 	s.on(laneCaller, "GET /v1/runs/{id}/receipt", s.handleReceiptRun)

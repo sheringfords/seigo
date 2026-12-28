@@ -132,12 +132,12 @@ INSERT INTO runs (
 	id, tenant_id, principal_id, action_name, idempotency_key, input_json, input_hash, state, dispatch_pid,
 	command_rendered, exit_code, target_output, verify_output, error_summary,
 	reconciliation_disposition, reconciliation_reason, reconciliation_actor, reconciled_at,
-	retry_count, created_at, updated_at, semantic_snapshot
-) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22)`,
+	retry_count, created_at, updated_at, semantic_snapshot, total_deadline_at
+) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23)`,
 		r.ID, tenantID, r.PrincipalID, r.ActionName, r.IdempotencyKey, string(inputJSON), r.InputHash, r.State, r.DispatchPID,
 		r.CommandRendered, r.ExitCode, r.TargetOutput, r.VerifyOutput, r.ErrorSummary,
 		r.ReconciliationDisposition, r.ReconciliationReason, r.ReconciliationActor, r.ReconciledAt,
-		r.RetryCount, r.CreatedAt, r.UpdatedAt, r.SemanticSnapshot,
+		r.RetryCount, r.CreatedAt, r.UpdatedAt, r.SemanticSnapshot, r.TotalDeadlineAt,
 	)
 	return err
 }
@@ -157,13 +157,13 @@ INSERT INTO runs (
 	id, tenant_id, principal_id, action_name, idempotency_key, input_json, input_hash, state, dispatch_pid,
 	command_rendered, exit_code, target_output, verify_output, error_summary,
 	reconciliation_disposition, reconciliation_reason, reconciliation_actor, reconciled_at,
-	retry_count, created_at, updated_at, semantic_snapshot
-) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22)
+	retry_count, created_at, updated_at, semantic_snapshot, total_deadline_at
+) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23)
 ON CONFLICT (idempotency_key) DO NOTHING`,
 		r.ID, tenantID, r.PrincipalID, r.ActionName, r.IdempotencyKey, string(inputJSON), r.InputHash, r.State, r.DispatchPID,
 		r.CommandRendered, r.ExitCode, r.TargetOutput, r.VerifyOutput, r.ErrorSummary,
 		r.ReconciliationDisposition, r.ReconciliationReason, r.ReconciliationActor, r.ReconciledAt,
-		r.RetryCount, r.CreatedAt, r.UpdatedAt, r.SemanticSnapshot,
+		r.RetryCount, r.CreatedAt, r.UpdatedAt, r.SemanticSnapshot, r.TotalDeadlineAt,
 	)
 	if err != nil {
 		return RunRecord{}, false, err
@@ -201,13 +201,13 @@ INSERT INTO runs (
 	id, tenant_id, principal_id, action_name, idempotency_key, input_json, input_hash, state, dispatch_pid,
 	command_rendered, exit_code, target_output, verify_output, error_summary,
 	reconciliation_disposition, reconciliation_reason, reconciliation_actor, reconciled_at,
-	retry_count, created_at, updated_at, semantic_snapshot
-) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22)
+	retry_count, created_at, updated_at, semantic_snapshot, total_deadline_at
+) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23)
 ON CONFLICT (idempotency_key) DO NOTHING`,
 		r.ID, r.TenantID, r.PrincipalID, r.ActionName, r.IdempotencyKey, string(inputJSON), r.InputHash, r.State, r.DispatchPID,
 		r.CommandRendered, r.ExitCode, r.TargetOutput, r.VerifyOutput, r.ErrorSummary,
 		r.ReconciliationDisposition, r.ReconciliationReason, r.ReconciliationActor, r.ReconciledAt,
-		r.RetryCount, r.CreatedAt, r.UpdatedAt, r.SemanticSnapshot,
+		r.RetryCount, r.CreatedAt, r.UpdatedAt, r.SemanticSnapshot, r.TotalDeadlineAt,
 	)
 	if err != nil {
 		return RunRecord{}, false, err
@@ -244,19 +244,6 @@ SET state = $1,
     updated_at = $4
 WHERE id = $5 AND state = $6`,
 		toState, dispatchPID, errorSummary, updatedAt, runID, fromState,
-	)
-	if err != nil {
-		return false, err
-	}
-	return tag.RowsAffected() == 1, nil
-}
-
-func (p *PostgresStore) RenewDispatchLease(ctx context.Context, runID, ownerID string, generation int64, leaseExpiresAt, updatedAt string) (bool, error) {
-	tag, err := p.pool.Exec(ctx, `
-UPDATE runs
-SET lease_expires_at = $1, updated_at = $2
-WHERE id = $3 AND state = 'DISPATCHED' AND dispatch_owner = $4 AND dispatch_generation = $5`,
-		leaseExpiresAt, updatedAt, runID, ownerID, generation,
 	)
 	if err != nil {
 		return false, err
@@ -484,7 +471,8 @@ SELECT id, action_name, idempotency_key, input_json, input_hash, state, dispatch
        dispatch_owner, dispatch_generation, lease_expires_at,
        command_rendered, exit_code, target_output, verify_output, error_summary,
        reconciliation_disposition, reconciliation_reason, reconciliation_actor, reconciled_at,
-       retry_count, created_at, updated_at, tenant_id, principal_id, semantic_snapshot
+       retry_count, created_at, updated_at, tenant_id, principal_id, semantic_snapshot,
+       attempt_deadline_at, total_deadline_at, heartbeat_timeout_ms, last_heartbeat_at
 FROM runs`
 
 func scanPGRun(row pgx.Row) (*RunRecord, error) {
@@ -506,6 +494,7 @@ func scanPGRunRow(row pgx.Row) (*RunRecord, error) {
 		&r.CommandRendered, &exitCode, &r.TargetOutput, &r.VerifyOutput, &r.ErrorSummary,
 		&r.ReconciliationDisposition, &r.ReconciliationReason, &r.ReconciliationActor, &r.ReconciledAt,
 		&r.RetryCount, &r.CreatedAt, &r.UpdatedAt, &r.TenantID, &r.PrincipalID, &r.SemanticSnapshot,
+		&r.AttemptDeadlineAt, &r.TotalDeadlineAt, &r.HeartbeatTimeoutMS, &r.LastHeartbeatAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
@@ -661,11 +650,11 @@ WHERE id = $6 AND state = 'UNCERTAIN' AND dispatch_generation = $7`,
 func (p *PostgresStore) ClaimAbsentRetry(ctx context.Context, id *proof.Identity, runID string, dispatchPID int, updatedAt string, maxRetries int, probeEv proof.Event) (bool, error) {
 	owner := fmt.Sprintf("pid-%d", dispatchPID)
 	leaseExp := time.Now().UTC().Add(60 * time.Second).Format(time.RFC3339Nano)
-	_, claimed, err := p.ClaimAbsentRetryLease(ctx, id, runID, owner, leaseExp, updatedAt, maxRetries, probeEv)
+	_, claimed, err := p.ClaimAbsentRetryLease(ctx, id, runID, owner, leaseExp, updatedAt, maxRetries, probeEv, Attempt{})
 	return claimed, err
 }
 
-func (p *PostgresStore) ClaimAbsentRetryLease(ctx context.Context, id *proof.Identity, runID, ownerID, leaseExpiresAt, updatedAt string, maxRetries int, probeEv proof.Event) (int64, bool, error) {
+func (p *PostgresStore) ClaimAbsentRetryLease(ctx context.Context, id *proof.Identity, runID, ownerID, leaseExpiresAt, updatedAt string, maxRetries int, probeEv proof.Event, at Attempt) (int64, bool, error) {
 	if err := ValidateRunTransition(StateUncertain, StateDispatched); err != nil {
 		return 0, false, err
 	}
@@ -685,10 +674,13 @@ SET state = 'DISPATCHED',
     lease_expires_at = $3,
     retry_count = retry_count + 1,
     error_summary = '',
-    updated_at = $4
+    updated_at = $4,
+    attempt_deadline_at = $7,
+    heartbeat_timeout_ms = $8,
+    last_heartbeat_at = ''
 WHERE id = $5 AND state = 'UNCERTAIN' AND retry_count < $6
 RETURNING dispatch_generation`,
-		os.Getpid(), ownerID, leaseExpiresAt, updatedAt, runID, maxRetries,
+		os.Getpid(), ownerID, leaseExpiresAt, updatedAt, runID, maxRetries, at.DeadlineAt, at.heartbeatMS(),
 	).Scan(&gen)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return 0, false, nil

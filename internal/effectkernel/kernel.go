@@ -124,7 +124,19 @@ type Terms struct {
 	Resource string // for runs from before it was stored
 	Agent    string // for runs without one
 
-	Timeout    time.Duration
+	// Timeout is the attempt timeout. After it nobody waits for the answer. It says
+	// nothing about the request, which can still arrive.
+	Timeout time.Duration
+	// Checks is how long the check after the call may take. The claim lasts so much
+	// longer.
+	Checks time.Duration
+	// Heartbeat is how long the worker may be silent before its claim ends, 0 when
+	// it sends no heartbeats.
+	Heartbeat time.Duration
+	// TotalDeadline is how long after its admission a run may still be sent, 0 for
+	// ever.
+	TotalDeadline time.Duration
+
 	Authorized Note
 	Dispatched Note
 }
@@ -218,7 +230,7 @@ type Kernel struct {
 }
 
 // Active are the runs that this process is sending. They are not taken for
-// abandoned, whatever their lease says.
+// abandoned, whatever their lease says, unless their worker has to send heartbeats.
 type Active struct {
 	mu   sync.Mutex
 	runs map[string]int
@@ -263,6 +275,9 @@ func (k *Kernel) Serve(ctx context.Context, s Surface) {
 // Submit admits a proposal, or finds the run that its key has already, and takes
 // it as far as it can go now.
 func (k *Kernel) Submit(ctx context.Context, p *Proposal) Outcome {
+	if d := p.Call.Terms(p.Run).TotalDeadline; d > 0 {
+		p.Run.TotalDeadlineAt = k.now().Add(d).Format(store.DeadlineTime)
+	}
 	// Evidence before effect: the run and its first signed event commit together.
 	run, created, err := k.Store.CreateRunWithEventIfNotExists(ctx, k.Identity, p.Run, store.AdmittedEvent(p.Run, p.AdmittedBy))
 	if err != nil {

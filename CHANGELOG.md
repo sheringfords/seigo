@@ -4,7 +4,7 @@
 
 **Check these before you upgrade:**
 
-1. **The database gets schema version 19.** Upgrade all servers that share a database together. An older program refuses
+1. **The database gets schema version 20.** Upgrade all servers that share a database together. An older program refuses
    the database afterwards, so make a backup first.
 2. **`seigo inference serve` no longer believes `fast_fenced` from everybody.** Set `SEIGO_PRIORITY_TOKEN` (at least 32
    characters) and let the harness send it in `X-Seigo-Priority-Token`. Without it, such a turn gets the default
@@ -36,9 +36,15 @@
    signed their history.
 10. **A rate limit counts each call once.** The circuit breaker and the target shared one list, so a call that both
     limited counted twice. On PostgreSQL the window follows the clock of the database.
+11. **A write with an `Early-Data` header gets `425 Too Early`.** If a proxy in front of Seigo accepts TLS early data (0-RTT), let it
+    send that header, and let it send the write again after a 425. See [operations](docs/operations.md#tls-early-data).
+12. **The lease of a run ends with its attempt.** The process renews it up to the attempt timeout plus the time for the check and 30 seconds,
+    and no longer for as long as it lives.
 
 ### Fixed
 
+- A client that lost its connection right when its run was claimed could leave the run UNCERTAIN although nothing was sent. Before the claim the
+  run goes to `RETRYABLE_CONFLICT` now, and from the claim on the call is sent and recorded.
 - `/v1/events` on PostgreSQL skipped events of a transaction that got its numbers early and committed late.
 - A leader that was stopped for longer than its lease could go on with its sweep when it woke up, beside its successor.
 - A server with a fast clock forgot a used DPoP proof while another server still accepted it.
@@ -78,6 +84,12 @@
 
 ### Added
 
+- **Three limits in place of one timeout**, on targets and actions: `attempt_timeout` (the new name of `timeout`), `heartbeat_timeout` and
+  `total_deadline`. Without the last two nothing changes. None of them allows a second call. See
+  [operations](docs/operations.md#timeouts-heartbeats-and-deadlines).
+- `POST /v1/runs/{id}/heartbeat`, for a worker that has a `heartbeat_timeout`. A stale generation gets `409 lease_lost`.
+- `HeartbeatTimeout` and `ApprovalDeadlineExpire` in `SeigoKernel.tla`. The safety invariants no longer need the assumption that a lease outlives its request.
+- The simulation has a wireless network, whose late deliveries have a heavy tail. See evidence §2.30.
 - **An external verifier signs the history of each shadow session** that it verifies, and refuses one that does not extend what it saw
   before. See [remote workers](docs/remote-worker-profile.md#one-history-of-a-session).
 - `proof.MerkleTree`, `proof.ConsistencyProof` and `proof.EpochHead`: a root that grows with its log, and proofs that a longer log only adds (RFC 6962).
@@ -98,7 +110,7 @@
 - `keep_alive_reads` on a target: the reads that may share connections. All other requests keep a connection of their own.
 - `appa_label_budget_bits`, `appa_exit_quantum`, and `labels` in a budget grant. See [RFC-004](docs/rfcs/RFC-004-ifc-and-airlock-taint-tracking.md).
 - Benchmarks of latency at a fixed rate, of allocations and of long shadow histories, on both databases.
-- 838 mutants in total. See evidence §2.26 to §2.29 for tests and gaps.
+- 853 mutants in total. See evidence §2.26 to §2.30 for tests and gaps.
 
 ## 1.5.1
 

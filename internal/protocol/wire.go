@@ -52,7 +52,13 @@ const (
 	// Seigo -> upstream target.
 	HeaderFenceToken = "X-Seigo-Fence-Token" // structured "ft1.<b64url resource>.<epoch>.<version>"
 
-	// Response (Seigo -> harness).
+	// HeaderDispatchOwner and HeaderDispatchGeneration name the claim of the call.
+	// A worker sends them back with each heartbeat for the run of HeaderRunID. All
+	// three are there only when the target has a heartbeat_timeout.
+	HeaderDispatchOwner      = "X-Seigo-Dispatch-Owner"
+	HeaderDispatchGeneration = "X-Seigo-Dispatch-Generation"
+
+	// Response (Seigo -> harness), and to a target with a heartbeat_timeout.
 	HeaderRunID = "X-Seigo-Run-Id"
 	HeaderState = "X-Seigo-State"
 	// HeaderAnswerStatus is the HTTP status that a JSON-RPC answer of Seigo's

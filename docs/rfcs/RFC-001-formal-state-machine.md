@@ -148,12 +148,23 @@ An error of the inverse counts as "not applied" only if the executor says so
 
 ### 4.5 Assumption A1: bounded delay
 
-A dispatch lease never expires while a request it authorised is still in flight.
-Seigo implements A1 in three ways:
+Without heartbeats, a dispatch lease never expires while a request it authorised is
+still in flight. Seigo implements A1 in three ways:
 
 - lease TTL = transport timeout + 30 s;
 - a renewer cancels the request context on lease loss;
 - `LeaseExpire` requires `inflight = 0`.
+
+No safety invariant needs A1. `HeartbeatTimeout` ends a claim while `inflight > 0`: the
+worker is silent, and its request is still on the way. The run becomes `UNCERTAIN`, the
+generation fences the worker out, and `Quiescent` still counts the request. Expiry is a
+liveness signal and never evidence of absence. The quiescence window is therefore counted
+from the attempt timeout and not from the heartbeat timeout. No renewal and no heartbeat
+extends a lease beyond `attempt_deadline_at`.
+
+`ApprovalDeadlineExpire` takes a run from `AWAITING_APPROVAL` to `FAILED` at its total
+deadline. Nothing was sent for it, so nothing is uncertain. A claim that came first wins,
+because both are a CAS out of `AWAITING_APPROVAL`.
 
 Two more assumptions are about the target. **A2:** a probe sees an effect after a
 bounded time, so a probe that runs too early proves nothing. **A3:** a target that

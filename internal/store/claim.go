@@ -35,6 +35,7 @@ type ClaimRequest struct {
 	ExpiresAt string
 	Now       string
 	Limits    []CircuitLimit
+	Attempt   Attempt
 	// Events are the evidence that the run may be sent. They are stored with the
 	// claim or not at all.
 	Events []proof.Event
@@ -95,9 +96,12 @@ SET state = 'DISPATCHED',
     dispatch_owner = ?,
     dispatch_generation = dispatch_generation + 1,
     lease_expires_at = ?,
-    updated_at = ?
+    updated_at = ?,
+    attempt_deadline_at = ?,
+    heartbeat_timeout_ms = ?,
+    last_heartbeat_at = ''
 WHERE id = ? AND state = ?`,
-			os.Getpid(), c.Owner, c.ExpiresAt, c.Now, c.RunID, c.From,
+			os.Getpid(), c.Owner, c.ExpiresAt, c.Now, c.Attempt.DeadlineAt, c.Attempt.heartbeatMS(), c.RunID, c.From,
 		)
 		if err != nil {
 			return err
@@ -167,10 +171,13 @@ SET state = 'DISPATCHED',
     dispatch_owner = $1,
     dispatch_generation = dispatch_generation + 1,
     lease_expires_at = $2,
-    updated_at = $3
+    updated_at = $3,
+    attempt_deadline_at = $6,
+    heartbeat_timeout_ms = $7,
+    last_heartbeat_at = ''
 WHERE id = $4 AND state = $5
 RETURNING dispatch_generation`,
-		c.Owner, c.ExpiresAt, c.Now, c.RunID, c.From,
+		c.Owner, c.ExpiresAt, c.Now, c.RunID, c.From, c.Attempt.DeadlineAt, c.Attempt.heartbeatMS(),
 	).Scan(&gen)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return 0, false, nil

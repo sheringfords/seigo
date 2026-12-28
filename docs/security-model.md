@@ -194,7 +194,9 @@ effect passes through Seigo, where the budget is.
   checkpoint: restart the servers after one. Treat a restore
   as an incident: [Operations](operations.md#restore) has the steps.
 - That a request "can no longer arrive" is an assumption about the network: the
-  timeout of the call plus 5 seconds. A proxy that holds a request for longer breaks it.
+  timeout of the call plus 5 seconds. A proxy that holds a request for longer breaks it, and so does TCP
+  on a bad wireless network. Only a target that checks keys or fence tokens is safe then:
+  [Operations](operations.md#wi-fi-5g-and-late-requests).
 - Compensation closes the operation keys of the steps that it gives up, so a run that
   starts under such a key later is never sent. A call that names neither the key nor the
   run of its step is unknown to the saga, and only listed as a step without a run.

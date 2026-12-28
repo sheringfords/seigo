@@ -32,11 +32,14 @@ earlier does not count, whenever it ended.
 This is a bet on partial synchrony, not a proof. It assumes that:
 
 - no request reaches the target, or takes effect there, later than its timeout plus 5 seconds. A
-  proxy, a load balancer or a queue in front of the target can hold one for longer;
+  proxy, a load balancer or a queue in front of the target can hold one for longer. So can TCP: RFC 6298 allows
+  60 seconds or more between two attempts to send a lost segment;
 - the clock of the Seigo host does not jump ahead by more than the window;
 - the probe reads what the target has committed, not a replica that lags behind.
 
-If one of them fails, the effect can happen twice. Set the option only if the
+The timeout here is the `attempt_timeout`. A `heartbeat_timeout` never shortens the wait.
+
+If one of the assumptions fails, the effect can happen twice. Set the option only if the
 target checks `X-Seigo-Fence-Token`, if you know the longest delay on the way to it, or
 if a second effect is acceptable. Seigo cannot check any of this, and it does not know
 whether a target reads fence tokens. Without the option the run stays `UNCERTAIN` and a person

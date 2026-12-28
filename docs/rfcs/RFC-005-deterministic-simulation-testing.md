@@ -31,7 +31,7 @@ RFC-005 adopts the FoundationDB / TigerBeetle discipline:
 | :--- | :--- | :--- |
 | Clock | `time.Now()` | `dst.SimClock`: virtual time that advances only through `Advance(d)` or the scheduler's timers |
 | Randomness | `crypto/rand` (run IDs, owner IDs, lease IDs) | `dst.RNG`: seeded PCG stream. IDs are derived from it |
-| Network | `net/http` client, stdio pipes | `dst.Network`: in-memory transport with seeded drop-before-write, drop-after-write (TCP EOF after commit), delay, duplicate and reorder |
+| Network | `net/http` client, stdio pipes | `dst.Network`: in-memory transport with seeded drop-before-write, drop-after-write (TCP EOF after commit), late delivery with a heavy tail (`dst.WirelessProfile`), duplicate and reorder |
 | Storage | SQLite WAL / PostgreSQL | `dst.FaultyBackend`: wraps a real `store.Backend` and injects `fail_before`, `fail_after_commit` ("crash after write, before ack") and latency at named points |
 | Process crash | `SIGKILL` | `dst.FaultyBackend.KillAt` freezes an instance before or after a durable operation. Every later operation fails, including finalization. Recovery uses a fresh instance on the same store. Context cancellation alone models graceful shutdown, not process death |
 | Signing key | random Ed25519 | `ed25519.NewKeyFromSeed(seed)`, so event hashes are reproducible |
