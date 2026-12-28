@@ -129,7 +129,10 @@ func (t sqliteEventTx) append(ctx context.Context, id *proof.Identity, ev proof.
 	return err
 }
 
-type pgEventTx struct{ pgShadowTx }
+type pgEventTx struct {
+	pgShadowTx
+	tx pgx.Tx
+}
 
 func (t pgEventTx) append(ctx context.Context, id *proof.Identity, ev proof.Event) error {
 	_, err := pgAppendEvent(ctx, t.tx, id, ev)
@@ -148,7 +151,7 @@ func (s *Store) Incarnation(ctx context.Context) (n uint64, err error) {
 // UseDispatch implements Backend on PostgreSQL.
 func (p *PostgresStore) UseDispatch(ctx context.Context, id *proof.Identity, u DispatchUse, evs ...proof.Event) error {
 	return useDispatch(ctx, func(ctx context.Context, fn func(eventTx) error) error {
-		return pgx.BeginFunc(ctx, p.pool, func(tx pgx.Tx) error { return fn(pgEventTx{pgShadowTx{tx}}) })
+		return pgx.BeginFunc(ctx, p.pool, func(tx pgx.Tx) error { return fn(pgEventTx{pgShadowTx{tx}, tx}) })
 	}, id, u, evs)
 }
 

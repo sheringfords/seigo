@@ -572,20 +572,6 @@ func (p *PostgresStore) CountRunsSince(ctx context.Context, actionName, sinceUTC
 	return n, err
 }
 
-func (p *PostgresStore) CountOpenUncertain(ctx context.Context, actionName string) (int, error) {
-	var n int
-	var err error
-	if actionName == "" {
-		err = p.pool.QueryRow(ctx, `SELECT COUNT(*) FROM runs WHERE state = 'UNCERTAIN'`).Scan(&n)
-	} else if len(actionName) > 0 && actionName[len(actionName)-1] == '*' {
-		prefix := actionName[:len(actionName)-1]
-		err = p.pool.QueryRow(ctx, `SELECT COUNT(*) FROM runs WHERE state = 'UNCERTAIN' AND left(action_name, length($1)) = $1`, prefix).Scan(&n)
-	} else {
-		err = p.pool.QueryRow(ctx, `SELECT COUNT(*) FROM runs WHERE state = 'UNCERTAIN' AND action_name = $1`, actionName).Scan(&n)
-	}
-	return n, err
-}
-
 func (p *PostgresStore) AppendEvent(ctx context.Context, id *proof.Identity, ev proof.Event) (proof.Event, error) {
 	tx, err := p.pool.Begin(ctx)
 	if err != nil {

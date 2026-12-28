@@ -754,22 +754,6 @@ func (s *Store) CountRunsSince(ctx context.Context, actionName, sinceUTC string)
 	return n, err
 }
 
-// CountOpenUncertain counts runs currently in UNCERTAIN state (optionally filtered by actionName or exact trailing "*" prefix).
-func (s *Store) CountOpenUncertain(ctx context.Context, actionName string) (int, error) {
-	var n int
-	err := retryBusy(ctx, func() error {
-		if actionName == "" {
-			return s.rdb.QueryRowContext(ctx, `SELECT COUNT(*) FROM runs WHERE state = 'UNCERTAIN'`).Scan(&n)
-		}
-		if strings.HasSuffix(actionName, "*") {
-			prefix := strings.TrimSuffix(actionName, "*")
-			return s.rdb.QueryRowContext(ctx, `SELECT COUNT(*) FROM runs WHERE state = 'UNCERTAIN' AND substr(action_name, 1, length(?)) = ?`, prefix, prefix).Scan(&n)
-		}
-		return s.rdb.QueryRowContext(ctx, `SELECT COUNT(*) FROM runs WHERE state = 'UNCERTAIN' AND action_name = ?`, actionName).Scan(&n)
-	})
-	return n, err
-}
-
 // AppendEvent atomically computes the next seq + previous_event_hash, signs the event, and inserts it.
 func (s *Store) AppendEvent(ctx context.Context, id *proof.Identity, ev proof.Event) (proof.Event, error) {
 	var signed proof.Event

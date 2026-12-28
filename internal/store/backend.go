@@ -4,7 +4,9 @@ import (
 	"context"
 	"os"
 	"strings"
+	"time"
 
+	"github.com/sheringfords/seigo/internal/model"
 	"github.com/sheringfords/seigo/internal/proof"
 )
 
@@ -64,6 +66,9 @@ type Backend interface {
 	// and DISPATCHED), by ID, beginning after afterID ("" for the first page).
 	ListOpenRuns(ctx context.Context, afterID string, limit int) ([]RunRecord, error)
 	CountRunsSince(ctx context.Context, actionName, sinceUTC string) (int, error)
+	// ReserveRate is documented at policy.Runs. The window is on the clock of the
+	// database where servers can have clocks of their own.
+	ReserveRate(ctx context.Context, l model.RateLimit, now time.Time) (used int, ok bool, err error)
 	CountOpenUncertain(ctx context.Context, actionName string) (int, error)
 	AppendEvent(ctx context.Context, id *proof.Identity, ev proof.Event) (proof.Event, error)
 	Reconcile(ctx context.Context, id *proof.Identity, r RunRecord, ev proof.Event) error

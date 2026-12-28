@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"time"
 
+	"github.com/sheringfords/seigo/internal/model"
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/store"
 )
@@ -294,6 +296,10 @@ func (f *FaultyBackend) ListRunsInState(ctx context.Context, tenant, state strin
 
 func (f *FaultyBackend) CountRunsSince(ctx context.Context, actionName, sinceUTC string) (int, error) {
 	return call1(f, "CountRunsSince", actionName, func() (int, error) { return f.inner.CountRunsSince(ctx, actionName, sinceUTC) })
+}
+
+func (f *FaultyBackend) ReserveRate(ctx context.Context, l model.RateLimit, now time.Time) (used int, ok bool, err error) {
+	return call2(f, "ReserveRate", l.Action, func() (int, bool, error) { return f.inner.ReserveRate(ctx, l, now) })
 }
 
 func (f *FaultyBackend) CountOpenUncertain(ctx context.Context, actionName string) (int, error) {
