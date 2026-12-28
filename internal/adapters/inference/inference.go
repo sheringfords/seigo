@@ -62,13 +62,18 @@ func urgency(w speculate.WaitClass) int {
 }
 
 // Priority returns the engine's value for a turn, and false for a turn without
-// a valid hint, which keeps the engine's default.
-func (e Engine) Priority(h http.Header) (int, bool) {
+// a valid hint, which keeps the engine's default. The wait class is only what the
+// caller says. Without trust it can make a turn wait longer, but never go ahead
+// of one that says nothing: a higher class counts as the default.
+func (e Engine) Priority(h http.Header, trusted bool) (int, bool) {
 	hint, err := speculate.ParseHints(h)
 	if err != nil || hint.Version == 0 {
 		return 0, false
 	}
 	p := urgency(hint.WaitClass)
+	if !trusted {
+		p = min(p, 0)
+	}
 	if e != SGLang {
 		p = -p
 	}
@@ -79,12 +84,20 @@ const (
 	maxRequest    = 32 << 20
 	maxDraftBody  = 1 << 20
 	maxReadBudget = 10_000
+	minToken      = 32
 )
+
+// HeaderPriorityToken carries Options.PriorityToken. The engine never sees it.
+const HeaderPriorityToken = "X-Seigo-Priority-Token"
 
 // Options configures the adapter. A part whose fields are empty is off.
 type Options struct {
 	Engine   Engine
 	Upstream string
+	// PriorityToken is what a caller must show, in HeaderPriorityToken, to be
+	// served ahead of others. Give it to the harness and not to its agents. With
+	// "" nobody can be.
+	PriorityToken string
 
 	// Seigo runs drafts. Observational lists what may be drafted, ReadBudget
 	// how many drafts a session gets, and Token is what the harness must show.
@@ -121,11 +134,20 @@ type Adapter struct {
 	mux   *http.ServeMux
 	gate  *speculate.Speculator
 	token [32]byte
+	// priority is the digest of the priority token, or nil when there is none.
+	priority *[32]byte
 }
 
 // New checks the options. Nothing is on by default.
 func New(o Options) (*Adapter, error) {
 	a := &Adapter{opts: o, mux: http.NewServeMux()}
+	if o.PriorityToken != "" {
+		if len(o.PriorityToken) < minToken || o.Upstream == "" {
+			return nil, fmt.Errorf("inference: a priority token has at least %d characters and needs an engine", minToken)
+		}
+		sum := sha256.Sum256([]byte(o.PriorityToken))
+		a.priority = &sum
+	}
 	if o.Upstream != "" {
 		if o.Engine != VLLM && o.Engine != SGLang && o.Engine != SGLangLowFirst {
 			return nil, fmt.Errorf("inference: unknown engine %q", o.Engine)
@@ -144,8 +166,8 @@ func New(o Options) (*Adapter, error) {
 		a.mux.HandleFunc("GET /v1/models", func(w http.ResponseWriter, r *http.Request) { cleanHeaders(r.Header); proxy.ServeHTTP(w, r) })
 	}
 	if o.Seigo != nil {
-		if len(o.Observational) == 0 || o.ReadBudget < 1 || o.ReadBudget > maxReadBudget || len(o.Token) < 32 {
-			return nil, fmt.Errorf("inference: drafts need a list of observations, a read budget of 1 to %d per session, and a token of at least 32 characters", maxReadBudget)
+		if len(o.Observational) == 0 || o.ReadBudget < 1 || o.ReadBudget > maxReadBudget || len(o.Token) < minToken {
+			return nil, fmt.Errorf("inference: drafts need a list of observations, a read budget of 1 to %d per session, and a token of at least %d characters", maxReadBudget, minToken)
 		}
 		a.token = sha256.Sum256([]byte(o.Token))
 		a.gate = &speculate.Speculator{Enabled: true, ReadBudget: o.ReadBudget, Tools: map[string]speculate.ToolRegistration{}}
@@ -173,6 +195,16 @@ func cleanHeaders(h http.Header) {
 	}
 }
 
+// mayElevate reports whether the caller showed the priority token.
+func (a *Adapter) mayElevate(h http.Header) bool {
+	given := h.Values(HeaderPriorityToken)
+	if a.priority == nil || len(given) != 1 {
+		return false
+	}
+	got := sha256.Sum256([]byte(given[0]))
+	return subtle.ConstantTimeCompare(got[:], a.priority[:]) == 1
+}
+
 func (a *Adapter) prioritize(next http.Handler) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxRequest))
@@ -185,10 +217,10 @@ func (a *Adapter) prioritize(next http.Handler) http.HandlerFunc {
 			fail(w, http.StatusBadRequest, "invalid_json")
 			return
 		}
-		// Only the wait class sets the priority. A caller that names one itself
-		// would pass everybody else.
+		// Only the wait class sets the priority, and only a caller with the token
+		// gets a high one. A caller that names one itself would pass everybody else.
 		delete(body, "priority")
-		if p, ok := a.opts.Engine.Priority(r.Header); ok {
+		if p, ok := a.opts.Engine.Priority(r.Header, a.mayElevate(r.Header)); ok {
 			body["priority"] = json.RawMessage(strconv.Itoa(p))
 		}
 		if raw, err = json.Marshal(body); err != nil {
