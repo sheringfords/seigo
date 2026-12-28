@@ -2734,7 +2734,7 @@ var mutants = []mutant{
 	{
 		name: "Stripe absence without a stamp", invariant: "I2 (absence needs evidence)",
 		file: "internal/reconcile/stripe.go",
-		old:  "if req.MetadataStamp == \"\" || req.MetadataStamp != metaKey || req.IdempotencyKey == \"\" {",
+		old:  "if facts.Stamp == \"\" || facts.Stamp != metaKey || req.IdempotencyKey == \"\" {",
 		new:  "if false {",
 		pkg:  "./internal/reconcile", run: "^TestStripeProbeReadsEveryPageOfTheRightAccount$",
 	},
@@ -2748,7 +2748,7 @@ var mutants = []mutant{
 	{
 		name: "Stripe probe asks the wrong account", invariant: "I2 (absence needs evidence)",
 		file: "internal/reconcile/stripe.go",
-		old:  "if req.StripeAccount != \"\" {",
+		old:  "if account != \"\" {",
 		new:  "if false {",
 		pkg:  "./internal/reconcile", run: "^TestStripeProbeReadsEveryPageOfTheRightAccount$",
 	},

@@ -54,8 +54,9 @@ func TestStripeProbeReadsEveryPageOfTheRightAccount(t *testing.T) {
 		t.Fatal(err)
 	}
 	probe := func(stamp string) reconcile.Verdict {
-		return d.Probe(context.Background(), reconcile.ProbeRequest{RunID: "run-1", IdempotencyKey: "key-1", CreatedAt: created.Format(time.RFC3339Nano),
-			Inputs: map[string]string{reconcile.InputStripeStamp: stamp, reconcile.InputStripeProbeOn: "acct_1"}}).Verdict
+		inputs := map[string]string{}
+		reconcile.StripeFacts{Stamp: stamp, Account: "acct_1"}.Record(inputs)
+		return d.Probe(context.Background(), reconcile.ProbeRequest{RunID: "run-1", IdempotencyKey: "key-1", CreatedAt: created.Format(time.RFC3339Nano), Inputs: inputs}).Verdict
 	}
 	if v := probe("seigo_key"); v != reconcile.VerdictConfirmedAbsent {
 		t.Errorf("three complete pages without the key: %s", v)
