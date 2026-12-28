@@ -2,7 +2,6 @@ package config
 
 import (
 	"fmt"
-	"net/http"
 	"path"
 	"slices"
 	"sort"
@@ -236,7 +235,7 @@ func parseReadOnlyRoute(s string) (method, prefix string, err error) {
 	}
 	method = strings.ToUpper(fields[0])
 	switch method {
-	case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
+	case "POST", "PUT", "PATCH", "DELETE":
 	default:
 		return "", "", fmt.Errorf("read_only_routes entry %q: method must be POST, PUT, PATCH, or DELETE (GET/HEAD/OPTIONS already pass through)", s)
 	}

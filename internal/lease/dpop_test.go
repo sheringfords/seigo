@@ -173,11 +173,11 @@ func TestDPoPHTTPHelperAndStrictJSON(t *testing.T) {
 	key, v, request, now := dpopFixture(t)
 	r := httptest.NewRequest(http.MethodPost, request.URL, nil)
 	r.Header.Set("DPoP", mustDPoP(t, key, request, now))
-	if _, err := v.VerifyHTTPRequest(context.Background(), r, request.URL, request.AccessToken, request.JKT); err != nil {
+	if _, err := v.VerifyHeader(context.Background(), r.Method, r.Header.Values("DPoP"), request.URL, request.AccessToken, request.JKT); err != nil {
 		t.Fatal(err)
 	}
 	r.Header.Add("DPoP", "second")
-	if _, err := v.VerifyHTTPRequest(context.Background(), r, request.URL, request.AccessToken, request.JKT); err == nil {
+	if _, err := v.VerifyHeader(context.Background(), r.Method, r.Header.Values("DPoP"), request.URL, request.AccessToken, request.JKT); err == nil {
 		t.Fatal("multiple DPoP headers accepted")
 	}
 	for _, raw := range []string{`{"jti":"a","jti":"b"}`, `{"jwk":{"x":"a","x":"b"}}`, `{} {}`, `null`} {

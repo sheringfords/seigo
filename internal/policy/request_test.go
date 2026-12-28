@@ -5,6 +5,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/sheringfords/seigo/internal/config"
 )
@@ -120,11 +121,11 @@ func TestRulesDoNotDecideOnAListOrObject(t *testing.T) {
 			if res, err := EvaluateDeny(&config.PolicyConfig{DenyIf: config.StringList{rule}}, req.Params); err == nil {
 				t.Errorf("%s, deny_if %s: %+v", c.name, rule, res)
 			}
-			held, err := Evaluate(t.Context(), nil, "s", &config.PolicyConfig{RequireApprovalIf: config.StringList{rule}}, req.Params, false)
+			held, err := EvaluateAt(t.Context(), time.Now(), nil, "s", &config.PolicyConfig{RequireApprovalIf: config.StringList{rule}}, req.Params, false)
 			if err != nil || held.Decision != DecisionRequireApproval {
 				t.Errorf("%s, require_approval_if %s: %+v %v", c.name, rule, held, err)
 			}
-			auto, err := Evaluate(t.Context(), nil, "s", &config.PolicyConfig{AutoApproveIf: config.StringList{rule}}, req.Params, true)
+			auto, err := EvaluateAt(t.Context(), time.Now(), nil, "s", &config.PolicyConfig{AutoApproveIf: config.StringList{rule}}, req.Params, true)
 			if err != nil || auto.Decision != DecisionRequireApproval {
 				t.Errorf("%s, auto_approve_if %s: %+v %v", c.name, rule, auto, err)
 			}

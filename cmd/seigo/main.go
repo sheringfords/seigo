@@ -33,6 +33,7 @@ import (
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/proxy"
 	"github.com/sheringfords/seigo/internal/server"
+	"github.com/sheringfords/seigo/internal/statedir"
 	"github.com/sheringfords/seigo/internal/store"
 	"github.com/sheringfords/seigo/internal/tx"
 )
@@ -140,7 +141,7 @@ func openEngineWithOptions(requireConfig bool, stateFlag, webhookFlag string) (*
 		}
 		cfg = &config.Config{Version: 1, Actions: map[string]config.Action{}}
 	}
-	res := config.ResolveStateDir(wd, resolveStateFlag(stateFlag))
+	res := statedir.Resolve(wd, resolveStateFlag(stateFlag))
 	id, _, err := proof.LoadOrCreateIdentity(res.Dir)
 	if err != nil {
 		return nil, nil, err
@@ -649,7 +650,7 @@ func cmdProxy(args []string) int {
 		fmt.Fprintf(os.Stderr, "error: %v\n", cfgErr)
 		return 1
 	}
-	res := config.ResolveStateDir(wd, resolveStateFlag(*stateFlag))
+	res := statedir.Resolve(wd, resolveStateFlag(*stateFlag))
 	id, _, err := proof.LoadOrCreateIdentity(res.Dir)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
@@ -732,7 +733,7 @@ func cmdWatch(args []string) int {
 		return 2
 	}
 
-	res := config.ResolveStateDir(workDir(), resolveStateFlag(*stateFlag))
+	res := statedir.Resolve(workDir(), resolveStateFlag(*stateFlag))
 	st, _, err := store.OpenBackend(context.Background(), res.Dir, resolveDSNFlag(*dsnFlag))
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
@@ -844,7 +845,7 @@ func cmdDoctor(args []string) int {
 	}
 
 	wd := workDir()
-	res := config.ResolveStateDir(wd, resolveStateFlag(*stateFlag))
+	res := statedir.Resolve(wd, resolveStateFlag(*stateFlag))
 	fmt.Printf("Seigo Doctor (v%s)\n", version)
 	fmt.Printf("============================================================\n")
 	fmt.Printf("Work Dir:        %s\n", wd)
@@ -1238,7 +1239,7 @@ func cmdServe(args []string) int {
 	warnSecretFlags(fs, resolveDSNFlag(*dsnFlag), os.Stderr)
 	warnUndecided(cfg)
 
-	res := config.ResolveStateDir(wd, resolveStateFlag(*stateFlag))
+	res := statedir.Resolve(wd, resolveStateFlag(*stateFlag))
 	id, _, err := proof.LoadOrCreateIdentity(res.Dir)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
@@ -1435,7 +1436,7 @@ func cmdTx(args []string) int {
 		posID = fs.Arg(0)
 	}
 
-	res := config.ResolveStateDir(workDir(), resolveStateFlag(*stateFlag))
+	res := statedir.Resolve(workDir(), resolveStateFlag(*stateFlag))
 	id, _, err := proof.LoadOrCreateIdentity(res.Dir)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
@@ -1575,7 +1576,7 @@ func cmdQuarantine(args []string) int {
 		return 2
 	}
 
-	res := config.ResolveStateDir(workDir(), resolveStateFlag(*stateFlag))
+	res := statedir.Resolve(workDir(), resolveStateFlag(*stateFlag))
 	dsn := strings.TrimSpace(*dsnFlag)
 	if dsn == "" {
 		dsn = strings.TrimSpace(os.Getenv("SEIGO_DSN"))

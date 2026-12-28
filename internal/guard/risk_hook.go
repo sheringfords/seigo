@@ -49,7 +49,7 @@ var riskClient = &http.Client{
 }
 
 // TightenRisk returns res, or a stricter decision. A refusal comes with an
-// error that wraps policy.ErrPolicyDenied, as from policy.Evaluate. Call it
+// error that wraps policy.ErrPolicyDenied, as from policy.EvaluateAt. Call it
 // only when the policy did not refuse.
 func TightenRisk(ctx context.Context, cfg *config.Config, req RiskRequest, res policy.Result) (policy.Result, error) {
 	if cfg == nil || cfg.RiskClassifierURL == "" || strictness(res.Decision) >= strictness(policy.DecisionDeny) {
