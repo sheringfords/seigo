@@ -132,6 +132,10 @@ control orphan SeigoSaga.tla SeigoSaga.cfg '/orphan # \{\} => accept$/d' "Invari
 control inverse-not-tried SeigoSaga.tla SeigoSagaLive.cfg 's/SF_vars\(StartInverse\(s\)\)/TRUE/' "Temporal properties were violated"
 control uncharged-fork APPALedger.tla APPALedger.cfg '/c <= granted - spent/d'
 control refund-on-close APPALedger.tla APPALedger.cfg "s/UNCHANGED spent .*no refund/spent' = spent - cost[s]/" "(Invariant|Action property) .*violated"
+control unbounded-label APPALedger.tla APPALedger.cfg '/c <= LabelBudget - labelSpent/d' "Invariant LabelSpentLeqBudget is violated"
+control label-pays-for-another APPALedger.tla APPALedger.cfg 's/IF l .in ls THEN (labelSpent\[l\] \+ c) ELSE labelSpent\[l\]\] .*only these/\1]/' "Invariant LabelIsolation is violated"
+control free-slot-answer APPALedger.tla APPALedger.cfg 's/Book\(SlotDue, ls\) .*the answer alone/Book(0, ls)/' "Invariant (LeakedLeqSpent|AnswersCharged) is violated"
+control label-learned-for-free APPALedger.tla APPALedger.cfg 's/Book\(c \+ SlotDue, ls\) .*its answer/Book(c + SlotDue, {})/' "Invariant (LabelLeakedLeqLabelSpent|LabelIsolation) is violated"
 for m in NegKernelTrace_generation NegKernelTrace_no_send NegKernelTrace_in_flight NegMultiAgentTrace; do
   expect_violation "$m" "$TRACES" "$m.tla" "$m.cfg" "Deadlock reached"
 done

@@ -12,7 +12,7 @@ func i64(v int64) *int64 { return &v }
 func TestExitShapeCapacityAndValidation(t *testing.T) {
 	good := []struct {
 		s    ExitShape
-		bits float64
+		bits int64
 	}{
 		{ExitShape{Kind: ShapeBool}, 1},
 		{ExitShape{Kind: ShapeEnum, Values: []string{"approve", "reject", "escalate", "defer"}}, 2},
@@ -22,8 +22,8 @@ func TestExitShapeCapacityAndValidation(t *testing.T) {
 		}}, 3},
 	}
 	for _, g := range good {
-		bits, err := g.s.CapacityBits()
-		if err != nil || bits != g.bits {
+		bits, err := g.s.CapacityMillibits()
+		if err != nil || bits != g.bits*1000 {
 			t.Fatalf("%+v: bits=%v err=%v, want %v", g.s, bits, err, g.bits)
 		}
 	}
@@ -44,7 +44,7 @@ func TestExitShapeCapacityAndValidation(t *testing.T) {
 		{Kind: ShapeBool, Values: []string{"x"}},
 	}
 	for _, b := range bad {
-		if _, err := b.CapacityBits(); !errors.Is(err, ErrInvalidShape) {
+		if _, err := b.CapacityMillibits(); !errors.Is(err, ErrInvalidShape) {
 			t.Fatalf("%+v: want ErrInvalidShape, got %v", b, err)
 		}
 	}
@@ -105,7 +105,7 @@ func TestChildScopeKeepsParentCleanAndRetiresOnExit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !c.Labels.HasUntrusted() || c.CapacityBits != 1 {
+	if !c.Labels.HasUntrusted() || c.ChargedMillibits != 2322 {
 		t.Fatalf("child = %+v", c)
 	}
 	if _, err := m.Observe(ctx, "agent", c.ID, "web_fetch:https://example.org", MustLabelSet(LabelSecret)); err != nil {

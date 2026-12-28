@@ -38,6 +38,8 @@ type v2File struct {
 	RiskClassifierTimeout  string        `yaml:"risk_classifier_timeout"`
 	RiskClassifierFailMode string        `yaml:"risk_classifier_fail_mode"`
 	APPABudgetBits         *int64        `yaml:"appa_budget_bits"`
+	APPALabelBudgetBits    *int64        `yaml:"appa_label_budget_bits"`
+	APPAExitQuantum        string        `yaml:"appa_exit_quantum"`
 	IFCLabels              []string      `yaml:"ifc_labels"`
 }
 
@@ -162,7 +164,7 @@ func compileV2(data []byte) (*Config, *compilation, error) {
 	out := &Config{
 		Version: 1, Shadow: f.Shadow, CircuitBreaker: f.CircuitBreaker, Guards: f.Guards,
 		RiskClassifierURL: f.RiskClassifierURL, RiskClassifierTimeout: f.RiskClassifierTimeout, RiskClassifierFailMode: f.RiskClassifierFailMode,
-		APPABudgetBits: f.APPABudgetBits, IFCLabels: f.IFCLabels,
+		APPABudgetBits: f.APPABudgetBits, APPALabelBudgetBits: f.APPALabelBudgetBits, APPAExitQuantum: f.APPAExitQuantum, IFCLabels: f.IFCLabels,
 	}
 	comp := &compilation{Project: f.Project, Templates: map[string]string{}}
 	var errs []error
