@@ -69,9 +69,7 @@ func planStripeStamp(inputs map[string]string, target config.TargetConfig, h htt
 	if rc == nil || !strings.EqualFold(strings.TrimSpace(rc.Driver), "stripe") {
 		return nil
 	}
-	if account := effectiveStripeAccount(h, target); account != "" {
-		inputs[reconcile.InputStripeProbeOn] = account
-	}
+	reconcile.StripeFacts{Account: effectiveStripeAccount(h, target)}.Record(inputs)
 	u, err := url.Parse(inputs["_http_url"])
 	if !rc.StampMetadata || err != nil || !reconcile.StampsStripeCall(inputs["_http_method"], u.Path, rc.Resource) {
 		return nil
@@ -80,7 +78,7 @@ func planStripeStamp(inputs map[string]string, target config.TargetConfig, h htt
 	if len(req.Params) == 0 || !stampable(inputs, req) {
 		return nil // nothing to add it to: a probe will not claim absence
 	}
-	inputs[reconcile.InputStripeStamp] = key
+	reconcile.StripeFacts{Stamp: key}.Record(inputs)
 	return nil
 }
 
@@ -106,7 +104,7 @@ func effectiveStripeAccount(h http.Header, target config.TargetConfig) string {
 // applyStripeStamp returns the bytes to send for a run, and a note for its
 // signed event if they are not the caller's own.
 func applyStripeStamp(run store.RunRecord, body []byte) ([]byte, string, error) {
-	key := run.Inputs[reconcile.InputStripeStamp]
+	key := reconcile.StripeStampOf(run.Inputs)
 	if key == "" || run.Inputs["_seigo_is_mcp"] == "true" {
 		return body, "", nil
 	}

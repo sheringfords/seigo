@@ -40,20 +40,38 @@ type ProbeRequest struct {
 	// older.
 	CreatedAt string
 
-	// Set from the server-owned inputs of the run (see dispatchFacts).
-	MetadataStamp string // the metadata key that the dispatch wrote, if any
-	StripeAccount string // the connected account that the dispatch named
+	// Facts is what else was sent with the call, for the driver that knows it.
+	Facts DispatchFacts
 }
 
-// The inputs in which the REST proxy records what else it sent to Stripe.
-const (
-	InputStripeStamp   = "_http_stripe_stamp"
-	InputStripeProbeOn = "_http_stripe_probe_account"
-)
+// DispatchFacts holds what the dispatch did beyond the caller's request, as each
+// driver recorded it. Only that driver can read its part: everything else passes
+// it on.
+type DispatchFacts struct{ of map[string]any }
 
-// dispatchFacts copies them into the request. Probe templates never see them.
-func (r *ProbeRequest) dispatchFacts() {
-	r.MetadataStamp, r.StripeAccount = r.Inputs[InputStripeStamp], r.Inputs[InputStripeProbeOn]
+// factReaders read the facts of each driver from the server-owned inputs of a
+// run. Probe templates never see these.
+var factReaders = map[string]func(inputs map[string]string) any{
+	stripeName: func(in map[string]string) any {
+		return StripeFacts{Stamp: in[inputStripeStamp], Account: in[inputStripeProbeOn]}
+	},
+}
+
+// FactsOf reads the facts of every driver, because the probe of a run can ask
+// several.
+func FactsOf(inputs map[string]string) DispatchFacts {
+	f := DispatchFacts{of: make(map[string]any, len(factReaders))}
+	for name, read := range factReaders {
+		f.of[name] = read(inputs)
+	}
+	return f
+}
+
+// factsFor returns the facts of one driver, or the zero value: then the driver
+// must not conclude that a write is absent from how it was sent.
+func factsFor[T any](f DispatchFacts, driver string) T {
+	t, _ := f.of[driver].(T)
+	return t
 }
 
 // notBefore is the creation time less an allowance for clock differences.
