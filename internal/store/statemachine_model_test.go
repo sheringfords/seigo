@@ -2,6 +2,7 @@ package store
 
 import (
 	"fmt"
+	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -86,19 +87,24 @@ type kstate struct {
 	owner                                                         [mRuns]int8
 	held                                                          [mWorkers][mRuns]uint8
 	policyOK, needsApproval, approved, admitted                   [mRuns]bool
-	compSent, compInflight                                        [mSteps]bool
+	lag, keyGone                                                  [mRuns]bool // keyGone is the negation of TLA keyLive
+	compSent, compInflight, compLate                              [mSteps]bool
 	fence                                                         int8
 }
 
 type kparams struct {
 	maxRetries, rateLimit, maxGen uint8
+	steps                         int         // how many of the mSteps can be bound to a run
 	dedupe                        [mRuns]bool // TLA DedupeRuns
 
 	// Mutations (non-vacuity tests only): each re-introduces one bug the
 	// Round 5 TLC review found, and the checker must report it.
-	mutAbsentRetryIgnoresLate bool // ProbeAbsentRetry without quiescence/dedupe gate
+	mutAbsentRetryIgnoresLate bool // MayRepeat without Quiescent
+	mutAbsentRetryIgnoresLag  bool // Quiet without the lag of the target's reads
+	mutRetryIgnoresRetention  bool // MayRepeat when the target forgot the key
+	mutUndoIgnoresLate        bool // CompReconcile while a lost request may land
 	mutReconciledIsSuccess    bool // BeginComp on any RECONCILED run
-	mutRetrySkipsPolicy       bool // ProbeAbsentRetry without re-evaluating policy
+	mutRetrySkipsPolicy       bool // RetryUncertain without re-evaluating policy
 	mutRunBacksTwoSteps       bool // BindStep without the global run binding (B3-1)
 }
 
@@ -156,12 +162,30 @@ func (s *kstate) succeeded(r int, p kparams) bool {
 
 func (s *kstate) quiescent(r int) bool { return s.inflight[r] == 0 && s.late[r] == 0 }
 
-// apply mirrors TLA Apply(r): a deduping target applies a key at most once.
-func (s *kstate) apply(r int, p kparams) {
-	if p.dedupe[r] && s.applied[r] > 0 {
+// shown and quiet mirror TLA Shown(r) and Quiet(r).
+func (s *kstate) shown(r int) bool { return s.applied[r] > 0 && !s.lag[r] }
+
+func (s *kstate) quiet(r int) bool { return s.quiescent(r) && !s.lag[r] }
+
+// land mirrors TLA Land(r): a deduping target applies a key at most once while it
+// remembers it, and shows an effect only after a while.
+func (s *kstate) land(r int, p kparams) {
+	if p.dedupe[r] && !s.keyGone[r] && s.applied[r] > 0 {
 		return
 	}
 	s.applied[r]++
+	s.lag[r] = true
+}
+
+// mayRepeat mirrors TLA MayRepeat(r).
+func (s *kstate) mayRepeat(r int, p kparams) bool {
+	if p.dedupe[r] {
+		return !s.keyGone[r] || p.mutRetryIgnoresRetention
+	}
+	if p.mutAbsentRetryIgnoresLate && s.inflight[r] == 0 || p.mutAbsentRetryIgnoresLag && s.quiescent(r) {
+		return !s.shown(r)
+	}
+	return !s.shown(r) && s.quiet(r)
 }
 
 // settled mirrors TLA Settled(r) (the Terminated stutter step's guard).
@@ -171,20 +195,20 @@ func (s *kstate) settled(r int) bool {
 
 // stepSettled mirrors TLA StepSettled(s).
 func (s *kstate) stepSettled(i int) bool {
-	return !s.compInflight[i] && (s.comp[i] == cNone || s.comp[i] == cCompensated)
+	return !s.compInflight[i] && !s.compLate[i] && (s.comp[i] == cNone || s.comp[i] == cCompensated)
 }
 
 // sortSteps picks one of the states that differ only in which step is which.
 // The steps are interchangeable, so exploring one of them is enough.
 func (s *kstate) sortSteps() {
-	key := func(i int) [5]int {
+	key := func(i int) [6]int {
 		b := func(v bool) int {
 			if v {
 				return 1
 			}
 			return 0
 		}
-		return [5]int{int(s.stepRun[i]), int(s.comp[i]), int(s.compApplied[i]), b(s.compSent[i]), b(s.compInflight[i])}
+		return [6]int{int(s.stepRun[i]), int(s.comp[i]), int(s.compApplied[i]), b(s.compSent[i]), b(s.compInflight[i]), b(s.compLate[i])}
 	}
 	a, b := key(0), key(1)
 	if slices.Compare(a[:], b[:]) > 0 {
@@ -193,6 +217,7 @@ func (s *kstate) sortSteps() {
 		s.compApplied[0], s.compApplied[1] = s.compApplied[1], s.compApplied[0]
 		s.compSent[0], s.compSent[1] = s.compSent[1], s.compSent[0]
 		s.compInflight[0], s.compInflight[1] = s.compInflight[1], s.compInflight[0]
+		s.compLate[0], s.compLate[1] = s.compLate[1], s.compLate[0]
 	}
 }
 
@@ -234,7 +259,7 @@ func successors(s kstate, p kparams) []kstate {
 		})
 		try(func(n *kstate) bool { return !n.approved[r] && n.cas(r, sAwaiting, sFailed) }) // RejectApproval
 		try(func(n *kstate) bool {                                                          // PolicyRevoke
-			if !n.policyOK[r] {
+			if !n.policyOK[r] || IsTerminal(mStates[n.st[r]]) {
 				return false
 			}
 			n.policyOK[r] = false
@@ -255,7 +280,7 @@ func successors(s kstate, p kparams) []kstate {
 				}
 				switch oc {
 				case oApplied:
-					n.apply(r, p)
+					n.land(r, p)
 				case oLost:
 					n.late[r] = n.inflight[r] // the request may still land
 				}
@@ -268,7 +293,7 @@ func successors(s kstate, p kparams) []kstate {
 			if n.late[r] == 0 {
 				return false
 			}
-			n.apply(r, p)
+			n.land(r, p)
 			n.late[r] = 0
 			return true
 		})
@@ -279,6 +304,20 @@ func successors(s kstate, p kparams) []kstate {
 			n.late[r] = 0
 			return true
 		})
+		try(func(n *kstate) bool { // ShowEffect
+			if !n.lag[r] {
+				return false
+			}
+			n.lag[r] = false
+			return true
+		})
+		try(func(n *kstate) bool { // KeyExpires
+			if !p.dedupe[r] || n.keyGone[r] || n.st[r] != sUnc || !n.quiescent(r) {
+				return false
+			}
+			n.keyGone[r] = true
+			return true
+		})
 		try(func(n *kstate) bool { // LeaseExpire
 			if n.inflight[r] != 0 || !n.cas(r, sDisp, sUnc) {
 				return false
@@ -287,7 +326,7 @@ func successors(s kstate, p kparams) []kstate {
 			return true
 		})
 		try(func(n *kstate) bool { // ProbeCommitted
-			if n.applied[r] == 0 || !n.cas(r, sUnc, sRecon) {
+			if !n.shown(r) || !n.cas(r, sUnc, sRecon) {
 				return false
 			}
 			n.disp[r] = dPresent
@@ -295,7 +334,7 @@ func successors(s kstate, p kparams) []kstate {
 			return true
 		})
 		try(func(n *kstate) bool { // ProbeAbsentDispose
-			if n.applied[r] != 0 || !n.quiescent(r) || !n.cas(r, sUnc, sRecon) {
+			if n.shown(r) || !n.quiet(r) || !n.cas(r, sUnc, sRecon) {
 				return false
 			}
 			n.disp[r] = dAbsent
@@ -303,10 +342,10 @@ func successors(s kstate, p kparams) []kstate {
 			return true
 		})
 		try(func(n *kstate) bool { // HumanReconcile
-			if !n.quiescent(r) || !n.cas(r, sUnc, sRecon) {
+			if !n.quiet(r) || !n.cas(r, sUnc, sRecon) {
 				return false
 			}
-			if n.applied[r] > 0 {
+			if n.shown(r) {
 				n.disp[r] = dPresent
 			} else {
 				n.disp[r] = dAbsent
@@ -368,10 +407,9 @@ func successors(s kstate, p kparams) []kstate {
 				n.owner[r] = noneIdx
 				return true
 			})
-			try(func(n *kstate) bool { // ProbeAbsentRetry
-				lateOK := n.late[r] == 0 || p.dedupe[r] || p.mutAbsentRetryIgnoresLate
+			try(func(n *kstate) bool { // RetryUncertain
 				gatesOK := n.passedGates(r) || (p.mutRetrySkipsPolicy && n.admitted[r])
-				if n.applied[r] != 0 || n.inflight[r] != 0 || !lateOK || n.retries[r] >= p.maxRetries || !gatesOK ||
+				if !n.mayRepeat(r, p) || n.inflight[r] != 0 || n.retries[r] >= p.maxRetries || !gatesOK ||
 					!n.fenceFree(r) || n.gen[r] >= p.maxGen || !n.cas(r, sUnc, sDisp) {
 					return false
 				}
@@ -388,7 +426,7 @@ func successors(s kstate, p kparams) []kstate {
 			})
 		}
 	}
-	for i := 0; i < mSteps; i++ { // saga steps and compensation
+	for i := 0; i < p.steps; i++ { // saga steps and compensation
 		i := i
 		for r := 0; r < mRuns; r++ {
 			r := r
@@ -431,7 +469,22 @@ func successors(s kstate, p kparams) []kstate {
 			if !n.compInflight[i] {
 				return false
 			}
-			n.compInflight[i] = false
+			n.compInflight[i], n.compLate[i] = false, true
+			return true
+		})
+		try(func(n *kstate) bool { // CompLateDeliver
+			if !n.compLate[i] {
+				return false
+			}
+			n.compApplied[i]++
+			n.compLate[i] = false
+			return true
+		})
+		try(func(n *kstate) bool { // CompLateDrop
+			if !n.compLate[i] {
+				return false
+			}
+			n.compLate[i] = false
 			return true
 		})
 		try(func(n *kstate) bool { // CompAck
@@ -447,7 +500,7 @@ func successors(s kstate, p kparams) []kstate {
 			if n.compApplied[i] > 0 {
 				return n.compStep(i, cUncertain, cCompensated)
 			}
-			if !n.compStep(i, cUncertain, cCompensating) {
+			if n.compLate[i] && !p.mutUndoIgnoresLate || !n.compStep(i, cUncertain, cCompensating) {
 				return false
 			}
 			n.compSent[i] = false
@@ -464,6 +517,9 @@ func checkInvariants(s kstate, p kparams) error {
 	for i, by := range s.stepRun {
 		if s.compApplied[i] > 1 {
 			return fmt.Errorf("NoUnreconciledCompensationReplay violated for step %d", i)
+		}
+		if s.comp[i] == cCompensated && (s.compApplied[i] != 1 || s.compLate[i] || s.compInflight[i]) {
+			return fmt.Errorf("CompensatedIsUndone violated for step %d", i)
 		}
 		if s.comp[i] != cNone && by == noneIdx {
 			return fmt.Errorf("NoCompensationWithoutEffect: step %d has no run", i)
@@ -626,21 +682,27 @@ func exploreKernelModelErr(p kparams) (int, map[string]bool, error) {
 
 // cfgParams are the SeigoKernel.cfg bounds: r1's target does not dedupe, r2's does.
 func cfgParams() kparams {
-	return kparams{maxRetries: 1, rateLimit: 2, maxGen: 3, dedupe: [mRuns]bool{false, true}}
+	return kparams{maxRetries: 1, rateLimit: 2, maxGen: 3, steps: mSteps, dedupe: [mRuns]bool{false, true}}
 }
 
 // TestKernelModelExhaustive model-checks the RFC-001 kernel (SeigoKernel.cfg bounds)
 // using the production transition table as the CAS guard, including the
-// deadlock check (every successor-free state must be settled).
+// deadlock check (every successor-free state must be settled). One step of a saga
+// is bound to a run, and both of the cfg with SEIGO_MODEL_FULL=1, which takes a
+// minute.
 func TestKernelModelExhaustive(t *testing.T) {
-	saturated := cfgParams()
+	bound := cfgParams()
+	if os.Getenv("SEIGO_MODEL_FULL") != "1" {
+		bound.steps = 1
+	}
+	saturated := bound
 	saturated.rateLimit = 1
 	cases := []struct {
 		name     string
 		p        kparams
 		allReach bool // every kernel state must be reachable (non-vacuity)
 	}{
-		{"cfg", cfgParams(), true},
+		{"cfg", bound, true},
 		{"saturated-rate-limiter", saturated, false}, // no fence contention
 	}
 	for _, tc := range cases {
@@ -670,6 +732,9 @@ func TestKernelModelMutationsAreCaught(t *testing.T) {
 		want string
 	}{
 		{"absent-retry-ignores-late-delivery", func(p *kparams) { p.mutAbsentRetryIgnoresLate = true }, "NoDoubleExecution"},
+		{"absent-retry-ignores-lag", func(p *kparams) { p.mutAbsentRetryIgnoresLag = true }, "NoDoubleExecution"},
+		{"retry-after-the-target-forgot-the-key", func(p *kparams) { p.mutRetryIgnoresRetention = true }, "NoDoubleExecution"},
+		{"undo-sent-again-while-the-first-may-land", func(p *kparams) { p.mutUndoIgnoresLate = true }, "NoUnreconciledCompensationReplay"},
 		{"reconciled-counts-as-success", func(p *kparams) { p.mutReconciledIsSuccess = true }, "NoCompensationWithoutEffect"},
 		{"absent-retry-skips-policy", func(p *kparams) { p.mutRetrySkipsPolicy = true }, "NoPolicyBypass"},
 		{"run-backs-two-steps", func(p *kparams) { p.mutRunBacksTwoSteps = true }, "CompensationsLeqEffects"},
@@ -688,6 +753,7 @@ func TestKernelModelMutationsAreCaught(t *testing.T) {
 	// With a deduping target, a late duplicate of the original request is
 	// harmless, so even the ignore-late mutation cannot double-apply there.
 	p := cfgParams()
+	p.steps = 0
 	p.dedupe = [mRuns]bool{true, true}
 	p.mutAbsentRetryIgnoresLate = true
 	if _, _, err := exploreKernelModelErr(p); err != nil {
@@ -732,7 +798,7 @@ func TestKernelModelDetectsUnsafeTable(t *testing.T) {
 	}
 	for _, n := range successors(s, p) {
 		if n.st[0] == sDisp {
-			t.Fatalf("ProbeAbsentRetry enabled although the effect was applied: %+v", n)
+			t.Fatalf("RetryUncertain enabled although the effect was applied: %+v", n)
 		}
 	}
 }
