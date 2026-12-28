@@ -101,17 +101,11 @@ seigo init --state .seigo --harness claude --write
 export SEIGO_TOKEN=$SEIGO_AGENT_TOKEN
 ```
 
-<p align="left">
-  <a href="docs/adapters/harness-recipes.md#claude-code"><img alt="Claude Code" src="https://img.shields.io/badge/Claude%20Code-18181b?style=for-the-badge&logo=claude&logoColor=D97757"></a>
-  <a href="docs/adapters/harness-recipes.md#codex"><img alt="OpenAI Codex" src="https://img.shields.io/badge/Codex-18181b?style=for-the-badge&logo=openai&logoColor=ffffff"></a>
-  <a href="docs/adapters/harness-recipes.md#cursor"><img alt="Cursor" src="https://img.shields.io/badge/Cursor-18181b?style=for-the-badge&logo=cursor&logoColor=ffffff"></a>
-  <a href="docs/adapters/harness-recipes.md#openclaw"><img alt="OpenClaw" src="https://img.shields.io/badge/OpenClaw-18181b?style=for-the-badge&logo=terminal&logoColor=6ea8fe"></a>
-  <a href="docs/adapters/harness-recipes.md#t3-code"><img alt="T3 Code" src="https://img.shields.io/badge/T3%20Code-18181b?style=for-the-badge&logo=gnometerminal&logoColor=6ea8fe"></a>
-  <a href="docs/adapters/harness-recipes.md#rex"><img alt="Rex" src="https://img.shields.io/badge/Rex-18181b?style=for-the-badge&logo=iterm2&logoColor=6ea8fe"></a>
-  <a href="docs/adapters/harness-recipes.md#executor"><img alt="Executor" src="https://img.shields.io/badge/Executor-18181b?style=for-the-badge&logo=windowsterminal&logoColor=6ea8fe"></a>
+<p align="center">
+  <img src="docs/harnesses.svg" width="100%" alt="Supported agent harnesses: Claude Code, Codex, Build, OpenCode, T3 Code, Devin, OpenClaw, Capy, Hermes, Grok Bot, Rex, and Executor.">
 </p>
 
-See the [harness recipes](docs/adapters/harness-recipes.md) for setup details. Config files hold no raw token.
+See the [harness recipes](docs/adapters/harness-recipes.md) for setup steps across Claude Code, Codex, Build, OpenCode, T3 Code, Devin, OpenClaw, Capy, Hermes, Grok Bot, Rex, and Executor. Config files hold no raw token.
 
 For a local stdio MCP server without `seigo serve`. A tool that may write is refused unless `seigo.yaml` or `--policy-default` says otherwise:
 
@@ -194,7 +188,7 @@ Keep the tools that you have ([overview](docs/adapters/README.md)):
 
 | You use | Seigo adds |
 | :--- | :--- |
-| Claude Code, Codex, Cursor and other harnesses | A stdio connection to the runtime ([recipes](docs/adapters/harness-recipes.md)) |
+| Claude Code, Codex, Build, OpenCode, Devin and other harnesses | A stdio connection to the runtime ([recipes](docs/adapters/harness-recipes.md)) |
 | Any HTTP API or MCP server | A target in `seigo.yaml`, or `seigo wrap` for a local MCP server |
 | Temporal, Restate and similar engines | Go, Python and TypeScript helpers that give each step one key ([guide](docs/adapters/workflow-engines.md)) |
 | Programs written by a model | Deterministic enforcement on each tool call, not only on the script ([guide](docs/adapters/code-mode.md)) |
