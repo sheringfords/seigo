@@ -65,6 +65,36 @@ func TestCoDelKeepsTheLastOne(t *testing.T) {
 	}
 }
 
+// The square of a longer interval does not fit, and the gap would be any number.
+func TestCoDelIntervalHasALimit(t *testing.T) {
+	for _, interval := range []time.Duration{time.Hour, 72 * time.Minute, 1000 * time.Hour, math.MaxInt64} {
+		c := NewCoDel(time.Millisecond, interval)
+		for c.count = 1; c.count <= 100; c.count++ {
+			want := time.Duration(float64(time.Hour) / math.Sqrt(float64(c.count)))
+			if got := c.gap(); got > want || got < want-2*time.Microsecond {
+				t.Fatalf("interval %s: gap %d is %s, want %s", interval, c.count, got, want)
+			}
+		}
+	}
+}
+
+func TestBulkheadWithoutALineHasNoCoDel(t *testing.T) {
+	b := NewBulkhead(4, 3, time.Minute)
+	b.UseCoDel(5*time.Millisecond, 100*time.Millisecond)
+	made, codel := 0, b.codel
+	b.codel = func() *CoDel { made++; return codel() }
+	for range 3 {
+		leave, ok := b.Enter(context.Background(), Owner{Agent: "a"})
+		if !ok {
+			t.Fatal("no place")
+		}
+		defer leave()
+	}
+	if made != 0 {
+		t.Fatalf("made %d for calls that did not wait", made)
+	}
+}
+
 // A line that stands is cut before the wait of its members ends, and only for the
 // owner whose line it is.
 func TestBulkheadCoDelIsPerOwner(t *testing.T) {

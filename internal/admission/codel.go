@@ -29,9 +29,13 @@ const (
 	DefaultCoDelInterval = 100 * time.Millisecond
 )
 
-// NewCoDel accepts waits up to target, and longer ones for up to interval.
+// maxCoDelInterval is an interval whose square in microseconds fits 64 bits.
+const maxCoDelInterval = time.Hour
+
+// NewCoDel accepts waits up to target, and longer ones for up to interval, which is
+// at most an hour.
 func NewCoDel(target, interval time.Duration) *CoDel {
-	return &CoDel{target: uint64(max(target, 0).Microseconds()), interval: uint64(max(interval, time.Microsecond).Microseconds())}
+	return &CoDel{target: uint64(max(target, 0).Microseconds()), interval: uint64(min(max(interval, time.Microsecond), maxCoDelInterval).Microseconds())}
 }
 
 // Shed reports whether the work whose turn it is at now, after it waited, is turned

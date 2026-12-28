@@ -232,13 +232,17 @@ func (b *Bulkhead) stands(w *waiter, after []*waiter) bool {
 	if b.codel == nil {
 		return false
 	}
+	behind := waits(after, w.owner)
 	flow := b.flows[w.owner]
+	if flow == nil && !behind {
+		return false // the last one in line never is
+	}
 	if flow == nil {
 		flow = b.codel()
 		b.flows[w.owner] = flow
 	}
 	now := time.Now()
-	return flow.Shed(now, now.Sub(w.since), waits(after, w.owner))
+	return flow.Shed(now, now.Sub(w.since), behind)
 }
 
 func waits(line []*waiter, o Owner) bool {
