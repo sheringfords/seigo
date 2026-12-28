@@ -150,7 +150,9 @@ type Server struct {
 	ifcEnvelopeKeys   []ed25519.PublicKey
 	ifcExceptions     *ifc.ExceptionAuthority
 	memory            *memory.Store
-	httpClient        *http.Client
+	httpClient        *http.Client // sends every request on a connection of its own
+	readClient        *http.Client // reuses connections: see clientForRead
+	limits            *overload
 	nowFn             func() time.Time
 	abandon           *epoch.Coordinator
 	newRunIDFn        func() string
@@ -207,7 +209,7 @@ func New(opts Options) *Server {
 	if ownerID == "" {
 		ownerID = fmt.Sprintf("srv-%d-%s", os.Getpid(), newRunID())
 	}
-	httpClient := opts.HTTPClient
+	httpClient, readClient := opts.HTTPClient, opts.HTTPClient
 	if httpClient == nil {
 		// Disable keep-alives (prevents silent net/http POST retry on TCP EOF),
 		// disable automatic redirects (prevents SSRF/cross-origin redirect leaks),
@@ -218,6 +220,14 @@ func New(opts Options) *Server {
 				return http.ErrUseLastResponse
 			},
 		}
+		readClient = &http.Client{
+			Transport:     &http.Transport{MaxIdleConns: 64, MaxIdleConnsPerHost: 16, IdleConnTimeout: 30 * time.Second},
+			CheckRedirect: httpClient.CheckRedirect,
+		}
+	}
+	limits, err := cfg.Limits()
+	if err != nil { // Validate refuses such a file
+		limits = config.DefaultOverload
 	}
 	nowFn := opts.Now
 	if nowFn == nil {
@@ -269,6 +279,8 @@ func New(opts Options) *Server {
 		ifcTracker:  ifc.NewTracker(opts.Store),
 		memory:      memory.New(opts.Store, opts.Identity, memory.Options{}),
 		httpClient:  httpClient,
+		readClient:  readClient,
+		limits:      newOverload(limits, maxBody),
 		nowFn:       nowFn,
 		abandon:     &epoch.Coordinator{KV: opts.Store, Now: nowFn},
 		newRunIDFn:  newRunIDFn,
@@ -289,7 +301,12 @@ func New(opts Options) *Server {
 		allowance = *opts.APPABudgetBits
 	}
 	s.ifcScopes.UseLedger(opts.Identity, allowance)
-	var err error
+	if b := s.cfg.APPALabelBudgetBits; b != nil {
+		s.ifcScopes.UseLabelBudget(*b)
+	}
+	if q, err := s.cfg.ExitQuantum(); err == nil { // Validate refuses a bad one
+		s.ifcScopes.UseExitQuantum(q)
+	}
 	if s.ifcLabels, err = labelVocabulary(s.cfg); err != nil {
 		// seigo serve refuses such a file (CheckLabels). Without it only the built-in
 		// labels are registered.

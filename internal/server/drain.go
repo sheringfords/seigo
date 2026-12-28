@@ -126,6 +126,7 @@ func (s *Server) drain(ctx context.Context, hangUp func()) error {
 		left = s.active.wait(last)
 		cancel()
 	}
+	s.readClient.CloseIdleConnections()
 	s.shadowCaptures.Stop()
 	s.ruleCatches.Stop()
 	record, cancel := context.WithTimeout(context.Background(), recordTime)

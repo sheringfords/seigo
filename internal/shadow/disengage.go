@@ -237,7 +237,7 @@ func (m *Manager) Disengage(ctx context.Context, c Caller, req DisengageRequest,
 // reject voids the witness of a session that was not promoted yet. The agent
 // can still correct its work and verify again.
 func (m *Manager) reject(ctx context.Context, c Caller, s *Session, d *Disengagement) error {
-	_, err := m.update(ctx, s.ID, "", func(cur *Session) error {
+	err := m.change(ctx, s.ID, "", func(cur *Session) error {
 		if m.busy(cur) {
 			return ErrBusy
 		}

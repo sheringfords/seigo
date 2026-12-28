@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -22,7 +21,6 @@ import (
 )
 
 const (
-	kvNamespace    = "shadow_sessions"
 	maxEvents      = 500 // for the agent; promotion and discard still append
 	maxChanges     = 100
 	fenceTTL       = 5 * time.Minute // the most gitfence allows
@@ -35,16 +33,17 @@ const (
 	claimBeat = time.Minute
 )
 
-// KV is the part of the store that sessions need.
-type KV interface {
+// Store is the part of the store that sessions need. The two KV methods are for
+// the chains of external verifiers.
+type Store interface {
+	store.ShadowSessionStore
 	GetKV(ctx context.Context, namespace, key string) ([]byte, bool, error)
-	ListKV(ctx context.Context, namespace string) (map[string][]byte, error)
 	UpdateKV(ctx context.Context, namespace, key string, fn func(current []byte, exists bool) ([]byte, error)) error
 }
 
 // Options wires a Manager into the server.
 type Options struct {
-	Store KV
+	Store Store
 	// Guards holds recorded traffic, disengagements and rules.
 	Guards   store.ShadowStore
 	Identity *proof.Identity
@@ -132,74 +131,29 @@ func randomHex(n int) (string, error) {
 	return hex.EncodeToString(b), nil
 }
 
-func (m *Manager) read(ctx context.Context, id string) (*Session, error) {
-	raw, ok, err := m.Store.GetKV(ctx, kvNamespace, id)
-	if err != nil {
-		return nil, err
-	}
-	if !ok {
-		return nil, ErrNotFound
-	}
-	s := &Session{}
-	return s, json.Unmarshal(raw, s)
+// load returns a session the caller may see, with its history. Anyone else learns
+// nothing, not even that it exists.
+func (m *Manager) load(ctx context.Context, c Caller, id string) (*Session, error) {
+	return m.loadSession(ctx, c, id, true)
 }
 
-// load returns a session the caller may see: its creator, or an operator of
-// its tenant. Anyone else learns nothing, not even that it exists.
-func (m *Manager) load(ctx context.Context, c Caller, id string) (*Session, error) {
-	s, err := m.read(ctx, id)
+func (m *Manager) loadSession(ctx context.Context, c Caller, id string, history bool) (*Session, error) {
+	s, err := readSession(ctx, m.Store, id, history)
 	if err != nil {
 		return nil, err
 	}
-	if s.Tenant != c.Tenant && !(c.Operator && c.Global) {
-		return nil, ErrNotFound
-	}
-	if !c.Operator && s.CreatedBy != c.Principal {
+	if !c.sees(s) {
 		return nil, ErrNotFound
 	}
 	return s, nil
 }
 
-// update changes the stored session atomically. With a nonce it also checks
-// that the caller's operation still owns the session.
-func (m *Manager) update(ctx context.Context, id, nonce string, fn func(*Session) error) (*Session, error) {
-	var out *Session
-	err := m.Store.UpdateKV(ctx, kvNamespace, id, func(cur []byte, exists bool) ([]byte, error) {
-		if !exists {
-			return nil, ErrNotFound
-		}
-		s := &Session{}
-		if err := json.Unmarshal(cur, s); err != nil {
-			return nil, err
-		}
-		if nonce != "" && (s.Op == nil || s.Op.Nonce != nonce) {
-			return nil, ErrBusy
-		}
-		if err := fn(s); err != nil {
-			return nil, err
-		}
-		s.UpdatedAt = m.timestamp()
-		out = s
-		return json.Marshal(s)
-	})
-	return out, err
+// sees: a session is visible to its creator and to the operators of its tenant.
+func (c Caller) sees(s *Session) bool {
+	return (s.Tenant == c.Tenant || c.Operator && c.Global) && (c.Operator || s.CreatedBy == c.Principal)
 }
 
 func (m *Manager) timestamp() string { return m.Now().UTC().Format(time.RFC3339Nano) }
-
-// event appends to the session's signed hash chain.
-func (m *Manager) event(s *Session, kind, actor, summary string, details map[string]any) error {
-	ev := proof.Event{Seq: len(s.Events) + 1, RunID: s.ID, ActionName: "shadow:" + s.App, IdempotencyKey: s.ID,
-		EventType: "shadow." + kind, TimestampUTC: m.timestamp(), Actor: actor, Summary: summary, Details: details}
-	if n := len(s.Events); n > 0 {
-		ev.PreviousEventHash = s.Events[n-1].EventHash
-	}
-	ev, err := m.Identity.SignEvent(ev)
-	if err == nil {
-		s.Events = append(s.Events, ev)
-	}
-	return err
-}
 
 func (m *Manager) busy(s *Session) bool { return s.Op != nil && m.Now().Before(s.Op.Expires) }
 
@@ -329,16 +283,8 @@ func (m *Manager) create(ctx context.Context, c Caller, req CreateRequest, branc
 			return nil, nil, err
 		}
 	}
-	if err := m.reserve(ctx, s); err != nil {
-		return nil, nil, err
-	}
 	// Record before creating anything, so that a crash leaves something to discard.
-	if err := m.Store.UpdateKV(ctx, kvNamespace, s.ID, func(_ []byte, exists bool) ([]byte, error) {
-		if exists {
-			return nil, errors.New("shadow: session ID collision")
-		}
-		return json.Marshal(s)
-	}); err != nil {
+	if err := m.insert(ctx, s); err != nil {
 		return nil, nil, err
 	}
 	work, cancel := context.WithTimeout(ctx, createTimeout)
@@ -367,7 +313,7 @@ func (m *Manager) abandon(app config.ShadowApp, s *Session, nonce, why string) {
 	ctx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
 	defer cancel()
 	cleanErr := m.removeResources(ctx, app, s)
-	_, _ = m.update(ctx, s.ID, nonce, func(cur *Session) error {
+	_ = m.change(ctx, s.ID, nonce, func(cur *Session) error {
 		cur.State, cur.Op, cur.CleanedUp, cur.Unsure = StateDiscarded, nil, cleanErr == nil, s.Unsure
 		return m.event(cur, "discarded", "seigo", why, nil)
 	})
@@ -539,7 +485,7 @@ var errMovedDatabase = errors.New("shadow: the database, or the provider of its 
 func (m *Manager) cleanup(s *Session) *Session {
 	ctx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
 	defer cancel()
-	if cur, err := m.read(ctx, s.ID); err != nil {
+	if cur, err := readSession(ctx, m.Store, s.ID, true); err != nil {
 		return s
 	} else if s = cur; s.CleanedUp {
 		return s
@@ -573,21 +519,22 @@ func (m *Manager) Get(ctx context.Context, c Caller, id string) (*Session, error
 
 // List returns the sessions the caller may see, newest first.
 func (m *Manager) List(ctx context.Context, c Caller) ([]*Session, error) {
-	all, err := m.Store.ListKV(ctx, kvNamespace)
+	var f store.ShadowSessionFilter
+	if !c.Operator || !c.Global {
+		f.Tenant = &c.Tenant
+	}
+	if !c.Operator {
+		f.CreatedBy = &c.Principal
+	}
+	all, err := listSessions(ctx, m.Store, f)
 	if err != nil {
 		return nil, err
 	}
 	out := []*Session{}
-	for id := range all {
-		s, err := m.load(ctx, c, id)
-		if errors.Is(err, ErrNotFound) {
-			continue
+	for _, s := range all {
+		if c.sees(s) { // the columns select, the session decides
+			out = append(out, s.view())
 		}
-		if err != nil {
-			return nil, err
-		}
-		s.Events, s.Changes, s.Report, s.Replay = nil, nil, nil, nil
-		out = append(out, s.view())
 	}
 	slices.SortFunc(out, func(a, b *Session) int { return strings.Compare(b.CreatedAt, a.CreatedAt) })
 	return out, nil
@@ -601,7 +548,7 @@ func (m *Manager) Discard(ctx context.Context, c Caller, id string) (*Session, e
 		return nil, err
 	}
 	if !s.finished() {
-		if _, err := m.update(ctx, id, "", func(cur *Session) error {
+		if err := m.change(ctx, id, "", func(cur *Session) error {
 			if m.busy(cur) {
 				return ErrBusy
 			}
@@ -618,8 +565,9 @@ func (m *Manager) Discard(ctx context.Context, c Caller, id string) (*Session, e
 }
 
 // mutate runs an agent's change to its own open session and voids the witness.
-func (m *Manager) mutate(ctx context.Context, c Caller, id string, fn func(*Session, config.ShadowApp) error) (*Session, error) {
-	s, err := m.load(ctx, c, id)
+// Without history the session that it returns has none.
+func (m *Manager) mutate(ctx context.Context, c Caller, id string, history bool, fn func(*Session, config.ShadowApp) error) (*Session, error) {
+	s, err := m.loadSession(ctx, c, id, false)
 	if err != nil {
 		return nil, err
 	}
@@ -633,14 +581,14 @@ func (m *Manager) mutate(ctx context.Context, c Caller, id string, fn func(*Sess
 	if err != nil {
 		return nil, err
 	}
-	return m.update(ctx, id, "", func(cur *Session) error {
+	return m.write(ctx, id, "", history, func(cur *Session) error {
 		if m.busy(cur) {
 			return ErrBusy
 		}
 		if cur.State != StateOpen && cur.State != StateVerified {
 			return fmt.Errorf("%w (it is %s)", ErrState, cur.State)
 		}
-		if len(cur.Events) >= maxEvents {
+		if cur.chain.n >= maxEvents {
 			return fmt.Errorf("%w: too many operations; discard it and start again", ErrState)
 		}
 		cur.State, cur.Witness = StateOpen, nil
@@ -657,7 +605,7 @@ func changesFromCode(s *Session, app config.ShadowApp) bool {
 // SetChanges replaces the database changes of a session that has no
 // migrations directory.
 func (m *Manager) SetChanges(ctx context.Context, c Caller, id string, changes []Change) (*Session, error) {
-	s, err := m.mutate(ctx, c, id, func(s *Session, app config.ShadowApp) error {
+	s, err := m.mutate(ctx, c, id, true, func(s *Session, app config.ShadowApp) error {
 		if !s.Surfaces.Database || changesFromCode(s, app) {
 			return fmt.Errorf("%w: this session takes its database changes from migration files, or has no database", ErrInvalid)
 		}
@@ -715,7 +663,7 @@ type Rehearsal struct {
 // idempotency key, or empty. policyErr is the target's content-policy refusal.
 func (m *Manager) Rehearse(ctx context.Context, c Caller, id string, call Intent, policyErr error) (*Rehearsal, error) {
 	var out *Rehearsal
-	_, err := m.mutate(ctx, c, id, func(s *Session, app config.ShadowApp) error {
+	_, err := m.mutate(ctx, c, id, false, func(s *Session, app config.ShadowApp) error {
 		in, r := call, &Rehearsal{} // the store may run this function again
 		out = r
 		violate := func(why string) error {
@@ -799,7 +747,7 @@ func simulate(rule config.ShadowAPI, session string, in Intent) Rehearsal {
 // ResetRehearsal forgets the recorded calls and violations. The signed event
 // history keeps them.
 func (m *Manager) ResetRehearsal(ctx context.Context, c Caller, id string) (*Session, error) {
-	s, err := m.mutate(ctx, c, id, func(s *Session, _ config.ShadowApp) error {
+	s, err := m.mutate(ctx, c, id, true, func(s *Session, _ config.ShadowApp) error {
 		n := len(s.Violations)
 		s.Intents, s.Violations = nil, nil
 		return m.event(s, "api_reset", c.Principal, "API rehearsal reset", map[string]any{"violations_dropped": n})
@@ -817,40 +765,4 @@ func (m *Manager) policyRev(app config.ShadowApp) (string, error) {
 		revs[a.Target] = m.PolicyRevision(a.Target)
 	}
 	return digest("seigo.shadow-policy.v1", map[string]any{"app": app, "targets": revs})
-}
-
-// Stored reads a session without a manager, for offline export. The caller
-// checks what it relies on: see Session.CheckReceipt.
-func Stored(ctx context.Context, st store.Backend, id string) (*Session, error) {
-	raw, ok, err := st.GetKV(ctx, kvNamespace, id)
-	if err != nil {
-		return nil, err
-	}
-	if !ok {
-		return nil, ErrNotFound
-	}
-	s := &Session{}
-	if err := json.Unmarshal(raw, s); err != nil {
-		return nil, fmt.Errorf("shadow: session %s is unreadable", id)
-	}
-	return s, nil
-}
-
-// StoredAll reads every session, without its history, for the owner of the
-// store. Unreadable ones are an error.
-func StoredAll(ctx context.Context, st store.Backend) ([]*Session, error) {
-	all, err := st.ListKV(ctx, kvNamespace)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]*Session, 0, len(all))
-	for id, raw := range all {
-		s := &Session{}
-		if err := json.Unmarshal(raw, s); err != nil {
-			return nil, fmt.Errorf("shadow: session %s is unreadable", id)
-		}
-		s.Events = nil
-		out = append(out, s)
-	}
-	return out, nil
 }

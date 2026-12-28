@@ -407,6 +407,9 @@ func validateTargetEffect(name string, tgt TargetConfig) error {
 			return fmt.Errorf("target %q: %w", name, err)
 		}
 	}
+	if err := validateKeepAliveReads(name, tgt); err != nil {
+		return err
+	}
 	if err := validateRetention(fmt.Sprintf("target %q", name), c, tgt.DedupeRetention); err != nil {
 		// A target-level retention also serves idempotent tools.
 		if !(c != EffectIdempotent && strings.TrimSpace(tgt.DedupeRetention) != "" && hasToolClass(tgt, EffectIdempotent)) {

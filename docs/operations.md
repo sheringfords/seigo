@@ -67,6 +67,66 @@ refusal stood, but the log lacks its reason. Each one is also reported on standa
 at the database. An event that has to precede a dispatch is not among them, because the dispatch does
 not happen without it.
 
+`load` says for each limit of the next section how much is in use, how many wait, and how many requests were
+turned away since the start. `store_wait_ms` is how long a transaction waits for its turn at the database.
+
+## Overload
+
+`seigo serve` takes only as much work as it can finish. A request that finds no place gets `503 seigo_overloaded` with
+`Retry-After: 1`, before there is a run and before anything is sent. The same call can be sent again.
+
+**Bodies.** The bodies of requests and answers have 64 MiB in memory together, and 8 MiB for one tenant and for one agent. The
+size of a request counts before its first byte is read. Without a `Content-Length` it counts as the largest that is allowed (4 MiB),
+until it is there. An answer counts as it arrives. A read whose answer finds no room gets the 503. The answer to a call that
+may have changed something is always read, because its outcome has to be recorded: the budget is then overdrawn, and takes no
+new request until enough is given back. In the worst case that is one answer of 4 MiB for each slot. Requests of up to 64 KiB
+to the control API and Git transfers have limits of their own. A stored call takes more memory than its body, because its record has a copy.
+
+**Slots.** Each kind of work has its own, so that none can take the place of another:
+
+| Slots | Default | For |
+| :--- | ---: | :--- |
+| data | 32 | Calls of agents at `/proxy/` and `/mcp/`, from the moment their body is there until they are answered, and what agents ask at `/v1/` |
+| control | 8 | Operators at `/v1/`: quarantine, revocation, reconciliation, refusals, leases, lists |
+| approval | 8 | Approvals, repairs, compensations and promotions. They send calls, so a target that hangs can fill them |
+| callback | 8 | Approvals by webhook |
+| probe | 8 | `POST /v1/runs/{id}/probe` |
+| shadow | 32 | Steps that copy, change, verify, replay or discard a shadow session. Live sessions are limited as well |
+
+`/healthz`, `/v1/health`, event streams and the exit of a child scope need no slot. One caller gets at most three quarters of the data,
+approval and shadow slots. Whoever finds none waits up to 2 seconds (20 for approvals, probes and shadow steps) in a line that is
+eight times as long as there are slots.
+
+```yaml
+overload:
+  data_slots: 32
+  control_slots: 8          # and as many for approvals and for callbacks
+  shadow_slots: 32
+  probe_slots: 8
+  queue_wait: 2s
+  body_bytes: 67108864
+  body_bytes_per_caller: 8388608
+```
+
+A slot is held while the target works. If your targets take long, as tools that call a model do, raise `data_slots`: with 32 slots and
+calls of 10 seconds a server takes 3 new calls per second. More slots make the wait for the one writer of SQLite longer, for operators too. At 5 ms
+for a commit, the last of 32 waits about 150 ms for each of its transactions. The limits hold for one server, not for all that share a database.
+
+## Connections to targets
+
+Every request to a target has a connection of its own. When a connection that was used before turns out to be closed, Go's HTTP client may send
+the request again by itself, and Seigo would not know. For reads that is harmless, and a new connection costs two or three round trips. So a target can
+list reads that share connections:
+
+```yaml
+targets:
+  billing:
+    keep_alive_reads: ["GET /v1/customers", "GET /v1/invoices"]
+```
+
+An entry is a method and a path with everything below it. List only what changes nothing at the target: many older APIs start work on a `GET`.
+A `POST` is accepted only if `read_only_routes` has it too. All other requests keep their own connection, every write among them.
+
 ## What there is to keep
 
 | What | Where | Without it |
@@ -79,12 +139,32 @@ not happen without it.
 
 `<state>` is what `seigo init` printed, or `--state`.
 
-**A killed process loses nothing that it acknowledged. Power loss is another matter:** no test covers it,
-nor a disk that reports a write before it is safe. SQLite runs with `synchronous=FULL`; on macOS that
-does not empty the cache of the drive. For PostgreSQL keep `fsync` and `synchronous_commit` on. After a power loss compare the targets with
-the last runs, as after a [restore](#restore).
+### What survives a crash
+
+| | Process killed | Kernel crash or power loss |
+| :--- | :--- | :--- |
+| SQLite on Linux | Every acknowledged commit. Tested with `SIGKILL` | Every acknowledged commit, if the drive obeys a flush. SQLite syncs the log at each commit (`synchronous=FULL`: `fsync` or `fdatasync`) and the database before it reuses the log. Not tested |
+| SQLite on macOS | The same | The same. `fsync` alone leaves data in the cache of the drive there, so Seigo sets `fullfsync=ON`, and SQLite calls `F_FULLFSYNC`. On a file system that does not know that call, SQLite falls back to `fsync` without a word: use a local APFS volume. Not tested |
+| PostgreSQL | Every acknowledged commit | What your server promises: keep `fsync` and `synchronous_commit` on |
+| `signing.key`, `signing.pub`, a verifier's chain | Whole or not there | The file is synced before it gets its name, and its directory (and the one above a new state directory) before the key signs anything |
+
+A commit costs about 5 ms on the SSD of a MacBook with `F_FULLFSYNC`, and 0.5 ms without. A new call has four commits.
+
+"Not tested" means that no test cuts the power. A drive that reports a flush that it did not make can lose
+acknowledged records, and then a repeated call would be sent again. After a power loss compare the targets with the last runs, as after
+a [restore](#restore).
+
+**A failed sync ends the server.** When SQLite reports that a sync failed, the kernel may have dropped the pages
+that it could not write, and the next sync can succeed without them. So Seigo does not try again: the commit fails, all
+later reads and writes of that process are refused, `/v1/health` answers 503, and `seigo serve` stops with exit code 1. Check the disk
+and start it again. It then reads what is really on the disk. Calls that were in flight become UNCERTAIN. PostgreSQL
+does the same by itself since version 12. SQLite reports no error for the checkpoint that it runs after a commit; that is safe,
+because the log is kept, and copied again as a whole, until a checkpoint succeeds.
 
 ## Schema version
+
+This version has schema version 16. It moves shadow sessions from `kv_state` into the tables `shadow_sessions` and
+`shadow_session_events`, in one transaction. Every signed event keeps its bytes.
 
 Seigo migrates its database when it opens it. A program refuses a database that a
 later version has migrated, with `the database was migrated by a later version of

@@ -205,7 +205,7 @@ The state machine, the multi-agent rules and the data-flow budget are model-chec
 | [spec/SeigoKernel.tla](spec/SeigoKernel.tla) | Bounded model (2 runs, 2 workers, 2 saga steps): run transitions, approvals, probes, compensation. That every run ends, on smaller bounds | 10,759,796 distinct states, 0 violations |
 | [spec/SeigoMultiAgent.tla](spec/SeigoMultiAgent.tla) | Bounded model (3 runs, 3 epochs): fencing, semantic snapshots, anomaly invariants | 10,418,694 distinct states, 0 violations |
 | [spec/SeigoSaga.tla](spec/SeigoSaga.tla) | Bounded model (4 steps): undo and repair of a saga, pivots, retained steps, inverses that arrive late | 260,597 distinct states in two shapes, 0 violations |
-| [spec/APPALedger.tla](spec/APPALedger.tla) | Bounded model (4 scopes): the bit budget adds up and never falls | 166,366 distinct states, 0 violations |
+| [spec/APPALedger.tla](spec/APPALedger.tla) | Bounded model (4 scopes): the bit budget adds up and never falls | 799,849 distinct states, 0 violations |
 | Deterministic simulation (`make sim`) | 5,000-schedule fault-injection of process crashes (not power loss) and swarms (seed `20260301`) | 0 invariant violations |
 | Cross-language vectors (`protocol/vectors/`) | Go, Python (`sdk/python/`), and TypeScript (`sdk/ts/`) conformance | All suites verified in CI |
 | Mutation suite (`internal/conformance/`) | Overlay fault-injection mutants across kernel, IFC, shadow, permit, drain, and adapters | 739 mutants, 0 survived (733/733 runnable killed on macOS; 6 PG 15+ template mutants verified in CI) |
@@ -224,11 +224,24 @@ make race-full  # with it
 | Operation | Median Latency | Allocations |
 | :--- | ---: | ---: |
 | Policy decision alone (8 rules) | **1.6 us** | 0 allocs |
-| Full refused HTTP request | 2.0 ms | 71 KB, 1,265 allocs |
-| Full allowed write (durable signed record + local target) | 6.4 ms | 172 KB, 2,733 allocs |
+| Full refused HTTP request | 12.5 ms | 109 KB, 1,849 allocs |
+| Full allowed write (durable signed record + local target) | 29.9 ms | 225 KB, 3,369 allocs |
 | Direct call to local target without Seigo | 0.1 ms | 6.5 KB, 79 allocs |
 
-Medians of 5 runs on a 2017 dual-core Intel Core i5-7360U with 8 GB of RAM and SQLite on a local disk. To repeat: `go test ./internal/server -run xxx -bench=BenchmarkDeterministicGate -benchmem -count=5`
+Medians of 5 runs on a 2017 dual-core Intel Core i5-7360U with 8 GB of RAM and SQLite on a local disk, on macOS. Most of the time goes to commits that wait until the drive has written its cache (`F_FULLFSYNC`). Without that wait, which earlier versions did not have on macOS, the two requests take 2.3 ms and 5.6 ms. To repeat: `go test ./internal/server -run xxx -bench=BenchmarkDeterministicGate -benchmem -count=5`
+
+Latency at a fixed rate of 10 requests per second, counted from the moment when each was due (1,000 requests each, same machine):
+
+| Request | Database | p50 | p95 | p99 | p99.9 |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| Write, target on loopback | SQLite | 30.6 ms | 38.9 ms | 49.4 ms | 78.4 ms |
+| | PostgreSQL 14 | 13.6 ms | 15.9 ms | 19.1 ms | 52.6 ms |
+| Write, target with TLS 10 ms away | SQLite | 63.1 ms | 71.5 ms | 81.1 ms | 97.7 ms |
+| | PostgreSQL 14 | 46.6 ms | 50.3 ms | 53.7 ms | 76.6 ms |
+| Read, target with TLS 10 ms away | SQLite | 34.6 ms | 35.9 ms | 38.0 ms | 43.5 ms |
+| The same read in `keep_alive_reads` | SQLite | 11.9 ms | 12.8 ms | 13.1 ms | 15.5 ms |
+
+PostgreSQL ran on the same machine with its default settings, which on macOS do not wait for the cache of the drive, so the two databases do not promise the same here. The distance is simulated. To repeat: `go test ./internal/server -run xxx -bench=BenchmarkGateLatency -benchtime=1000x`, with `-v` for histograms and `SEIGO_TEST_PG_DSN` for PostgreSQL
 
 ## Limits
 
@@ -249,8 +262,8 @@ A surface stays experimental until it has a test suite of its own that kills it 
 Seigo's claims about crashes are about a **process that dies**: tests end the real program with `SIGKILL`, also in the
 middle of a commit, and start it again. They are not about **power loss** or a disk that says it has written what it
 has not. No test covers those, and an acknowledged record could be lost, so that a repeated call would be
-sent again. SQLite runs with `synchronous=FULL`, which asks the system for every commit to reach the disk. With PostgreSQL it depends on
-your server: keep `fsync` and `synchronous_commit` on.
+sent again. SQLite runs with `synchronous=FULL`, which asks the system for every commit to reach the disk, on macOS with `F_FULLFSYNC`. With PostgreSQL it depends on
+your server: keep `fsync` and `synchronous_commit` on. [Operations](docs/operations.md#what-survives-a-crash) has the exact contract, and what happens when a sync fails.
 
 Read these before you rely on Seigo. [The security model](docs/security-model.md) has the details.
 

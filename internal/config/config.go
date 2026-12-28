@@ -88,6 +88,16 @@ type Config struct {
 	// total, for good, without an operator's grant (default 64, 0 = nothing).
 	// seigo serve --appa-default-budget-bits overrides it.
 	APPABudgetBits *int64 `yaml:"appa_budget_bits,omitempty"`
+	// APPALabelBudgetBits is what child scopes may let through about one secret
+	// label (default: the same as appa_budget_bits). Grants that add to the
+	// allowance do not raise it unless they name the label.
+	APPALabelBudgetBits *int64 `yaml:"appa_label_budget_bits,omitempty"`
+	// APPAExitQuantum, such as 5s, lets a child scope end only at multiples of
+	// this time after its fork, and charges the fork for the number of these
+	// moments. Without it the time of an exit is not counted. At most 1m.
+	APPAExitQuantum string `yaml:"appa_exit_quantum,omitempty"`
+	// Overload bounds the work that seigo serve takes at once.
+	Overload *OverloadConfig `yaml:"overload,omitempty"`
 	// IFCLabels registers taint labels, such as domain:hr, besides the built-in
 	// ones and those that a target's ifc block names. Callers may use only
 	// registered labels.
@@ -118,9 +128,32 @@ func (c *Config) RiskTimeout() (time.Duration, error) {
 	return d, nil
 }
 
+// ExitQuantum parses appa_exit_quantum.
+func (c *Config) ExitQuantum() (time.Duration, error) {
+	if c.APPAExitQuantum == "" {
+		return 0, nil
+	}
+	d, err := time.ParseDuration(c.APPAExitQuantum)
+	if err != nil || d < 0 || d > time.Minute {
+		return 0, fmt.Errorf("invalid appa_exit_quantum %q (want a duration up to 1m)", c.APPAExitQuantum)
+	}
+	return d, nil
+}
+
+func (c *Config) validateAPPA() error {
+	for name, b := range map[string]*int64{"appa_budget_bits": c.APPABudgetBits, "appa_label_budget_bits": c.APPALabelBudgetBits} {
+		if b != nil && (*b < 0 || *b > 1<<20) {
+			return fmt.Errorf("%s %d must be 0..%d", name, *b, 1<<20)
+		}
+	}
+	_, err := c.ExitQuantum()
+	_, limits := c.Limits()
+	return errors.Join(err, limits)
+}
+
 func (c *Config) validateRisk() error {
-	if b := c.APPABudgetBits; b != nil && (*b < 0 || *b > 1<<20) {
-		return fmt.Errorf("appa_budget_bits %d must be 0..%d", *b, 1<<20)
+	if err := c.validateAPPA(); err != nil {
+		return err
 	}
 	if c.RiskClassifierURL == "" {
 		if c.RiskClassifierTimeout != "" || c.RiskClassifierFailMode != "" {
@@ -266,6 +299,9 @@ type TargetConfig struct {
 	// ReadOnlyRoutes is the strict allowlist ("METHOD /path-prefix") of mutating
 	// requests a read_only target may pass through without a durable run.
 	ReadOnlyRoutes []string `yaml:"read_only_routes,omitempty"`
+	// KeepAliveReads lists the reads ("METHOD /path-prefix") that may share
+	// connections. Without it every request has a connection of its own.
+	KeepAliveReads []string `yaml:"keep_alive_reads,omitempty"`
 	// DedupeRetention is how long the target remembers an Idempotency-Key
 	// (required for effect idempotent); ToolDedupeRetention overrides it per tool.
 	DedupeRetention     string            `yaml:"dedupe_retention,omitempty"`

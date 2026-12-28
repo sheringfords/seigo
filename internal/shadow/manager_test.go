@@ -15,18 +15,18 @@ import (
 	"github.com/sheringfords/seigo/internal/store"
 )
 
-// failingKV refuses every write after the first allowed ones.
-type failingKV struct {
-	KV
+// failingStore refuses every write after the first allowed ones.
+type failingStore struct {
+	Store
 	allowed int
 }
 
-func (f *failingKV) UpdateKV(ctx context.Context, ns, key string, fn func([]byte, bool) ([]byte, error)) error {
+func (f *failingStore) UpdateShadowSession(ctx context.Context, id string, history bool, change func(store.ShadowSession) (store.ShadowSession, []store.ShadowEvent, error)) error {
 	if f.allowed == 0 {
 		return errors.New("disk full")
 	}
 	f.allowed--
-	return f.KV.UpdateKV(ctx, ns, key, fn)
+	return f.Store.UpdateShadowSession(ctx, id, history, change)
 }
 
 // The store fails after the copies were made: no copy and no lease may stay.
@@ -50,7 +50,7 @@ func TestCreateCleansUpWhenTheStoreFails(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m := NewManager(Options{Store: &failingKV{KV: st, allowed: 2}, Identity: id, Fence: gitfence.NewWithBackend(st), Dir: filepath.Join(dir, "shadow"), Now: time.Now,
+	m := NewManager(Options{Store: &failingStore{Store: st}, Identity: id, Fence: gitfence.NewWithBackend(st), Dir: filepath.Join(dir, "shadow"), Now: time.Now,
 		Config: &config.ShadowConfig{Apps: map[string]config.ShadowApp{"a": {Stewards: []string{"s"}, Database: &config.ShadowDatabase{Driver: "sqlite", Path: path}}}},
 		Admit:  func(string) error { return nil }, Enrollment: func(string) (string, error) { return "", nil }, TargetURL: func(string) string { return "" }})
 	if _, _, err := m.Create(context.Background(), Caller{Principal: "agent", Tenant: "default"}, CreateRequest{App: "a"}); err == nil {

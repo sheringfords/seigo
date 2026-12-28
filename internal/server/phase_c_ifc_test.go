@@ -329,7 +329,7 @@ func TestPhaseCAPPAScopeWithGrantLive(t *testing.T) {
 	}
 	scope := out["scope_id"].(string)
 	// log2(4 values + refused + expired) = 2.585 bits of the grant's 3.
-	if out["charged_millibits"] != 2585.0 {
+	if out["charged_millibits"] != 2808.0 {
 		t.Fatalf("charge = %v", out["charged_millibits"])
 	}
 	st, out = e.req(t, http.MethodPost, "/v1/ifc/scopes", "agent-test-token", forkG, nil)
