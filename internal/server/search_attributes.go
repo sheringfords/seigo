@@ -65,7 +65,7 @@ func (s *Server) runQuery(params url.Values) (store.RunQuery, error) {
 		switch name {
 		case "limit":
 			n, err := strconv.Atoi(value)
-			if err != nil || n < 1 || n > store.MaxRunPage {
+			if err != nil || strconv.Itoa(n) != value || n < 1 || n > store.MaxRunPage {
 				return q, fmt.Errorf("the limit is 1 to %d", store.MaxRunPage)
 			}
 			q.Limit = n
@@ -84,7 +84,10 @@ func (s *Server) runQuery(params url.Values) (store.RunQuery, error) {
 			if !ok {
 				return q, fmt.Errorf("there is no parameter %.80q", name)
 			}
-			name, bound, _ := strings.Cut(name, ".")
+			name, bound, dotted := strings.Cut(name, ".")
+			if dotted && bound == "" { // a second spelling of the plain filter
+				return q, fmt.Errorf("a filter on %.80q ends with .min, .max or nothing", name)
+			}
 			a, err := s.cfg.SearchAttribute(name, value)
 			if err != nil {
 				return q, err

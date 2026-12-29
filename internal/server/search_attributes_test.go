@@ -239,9 +239,9 @@ func TestListRunsFiltersAndPages(t *testing.T) {
 			}
 		}
 		for query, why := range map[string]string{
-			"limit=0": "limit", "limit=101": "limit", "limit=x": "limit", "cursor=x": "cursor", "cursor=": "needs one value", "state=nope": "state", "state=A&state=B": "needs one value",
+			"limit=0": "limit", "limit=101": "limit", "limit=x": "limit", "limit=%2B10": "limit", "limit=010": "limit", "cursor=x": "cursor", "cursor=": "needs one value", "state=nope": "state", "state=A&state=B": "needs one value",
 			"customer_id=c1": "no parameter", "tenant=globex": "no parameter", "attr.region=eu": "not declared", "attr.api_key=x": "not declared", "attr.amount=x": "integer",
-			"attr.amount.above=1": "ends with", "attr.amount.min.x=1": "ends with", "attr.customer_id.min=a": "range", "attr.amount=1&attr.amount.min=1": "range",
+			"attr.amount.=5": "ends with", "attr.amount=5&attr.amount.=6": "ends with", "attr.amount.above=1": "ends with", "attr.amount.min.x=1": "ends with", "attr.customer_id.min=a": "range", "attr.amount=1&attr.amount.min=1": "range",
 			"attr.customer_id=" + strings.Repeat("a", 129): "129 bytes", "action=%00": "control", "principal=%ff": "UTF-8", "a=%zz": "query string", "a;b=1": "query string",
 		} {
 			if code, out := e.do("a-op-token", http.MethodGet, "/v1/runs?"+query, "", nil); code != http.StatusBadRequest || !strings.Contains(fmt.Sprint(out["error"]), why) {

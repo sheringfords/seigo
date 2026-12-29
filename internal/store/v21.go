@@ -227,6 +227,9 @@ func (q RunQuery) check() error {
 		}
 	}
 	for name, f := range q.Attributes {
+		if !plainText(name) {
+			return fmt.Errorf("%w: the name of an attribute must be UTF-8 without control characters", ErrRunQuery)
+		}
 		if err := f.check(); err != nil {
 			return fmt.Errorf("%w: attribute %q: %w", ErrRunQuery, name, err)
 		}
@@ -237,13 +240,21 @@ func (q RunQuery) check() error {
 func (f AttributeFilter) check() error {
 	kind := ""
 	for _, a := range []*model.Attribute{f.Is, f.Min, f.Max} {
-		switch {
-		case a == nil:
-		case kind != "" && a.Type != kind:
-			return errors.New("its values have different types")
-		default:
-			kind = a.Type
+		if a == nil {
+			continue
 		}
+		switch a.Type {
+		case model.AttributeString, model.AttributeInt, model.AttributeBool, model.AttributeTimestamp:
+		default:
+			return fmt.Errorf("there is no type %.80q", a.Type)
+		}
+		if kind != "" && a.Type != kind {
+			return errors.New("its values have different types")
+		}
+		if a.Type == model.AttributeString && !plainText(a.Text) {
+			return errors.New("its value must be UTF-8 without control characters")
+		}
+		kind = a.Type
 	}
 	ranged := f.Min != nil || f.Max != nil
 	switch {

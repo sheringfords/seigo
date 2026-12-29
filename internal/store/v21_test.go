@@ -299,6 +299,7 @@ func TestRunQueryRefusals(t *testing.T) {
 	OnEachTestBackend(t, func(t *testing.T, open func() Backend) {
 		b, ctx := open(), t.Context()
 		one, yes, text := intAttr(1), boolAttr(1), textAttr("a")
+		zero, broken, odd, untyped := textAttr("a\x00"), textAttr("\xff"), model.Attribute{Type: "float", Int: 1}, model.Attribute{Int: 1}
 		for name, q := range map[string]RunQuery{
 			"no tenant":              {},
 			"a tenant and all":       {Tenant: "acme", AllTenants: true},
@@ -312,6 +313,12 @@ func TestRunQueryRefusals(t *testing.T) {
 			"range of two types":     {Tenant: "acme", Attributes: map[string]AttributeFilter{"a": {Min: &one, Max: &yes}}},
 			"range of a bool":        {Tenant: "acme", Attributes: map[string]AttributeFilter{"a": {Min: &yes}}},
 			"range of text":          {Tenant: "acme", Attributes: map[string]AttributeFilter{"a": {Max: &text}}},
+			"name with a zero byte":  {Tenant: "acme", Attributes: map[string]AttributeFilter{"a\x00": {Is: &one}}},
+			"name of bad UTF-8":      {Tenant: "acme", Attributes: map[string]AttributeFilter{"\xff": {Is: &one}}},
+			"value with a zero byte": {Tenant: "acme", Attributes: map[string]AttributeFilter{"a": {Is: &zero}}},
+			"value of bad UTF-8":     {Tenant: "acme", Attributes: map[string]AttributeFilter{"a": {Is: &broken}}},
+			"unknown type":           {Tenant: "acme", Attributes: map[string]AttributeFilter{"a": {Is: &odd}}},
+			"range from no type":     {Tenant: "acme", Attributes: map[string]AttributeFilter{"a": {Min: &untyped, Max: &one}}},
 			"a bad one behind a cut": {Tenant: "acme", Cursor: "x", Limit: 1000},
 		} {
 			if _, err := b.QueryRuns(ctx, q); !errors.Is(err, ErrRunQuery) {
