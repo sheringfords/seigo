@@ -121,6 +121,8 @@ jobs:
           go test -run '^$' -fuzz '^FuzzNumbersDoNotCollide$' -fuzztime 15s ./internal/canonjson
           go test -run '^$' -fuzz '^FuzzPolicyEval$' -fuzztime 15s ./internal/policy
           go test -run '^$' -fuzz '^FuzzWitnessVerify$' -fuzztime 15s ./internal/witness
+          go test -run '^$' -fuzz '^FuzzProbePackEvaluate$' -fuzztime 15s ./internal/reconcile
+          go test -run '^$' -fuzz '^FuzzValidateProbePack$' -fuzztime 15s ./internal/reconcile
       - name: PostgreSQL Backend Contract Tests
         env:
           SEIGO_TEST_PG_DSN: postgres://postgres:postgres@127.0.0.1:5432/seigo_test?sslmode=disable
@@ -176,7 +178,7 @@ jobs:
             unit -E SEIGO_TEST_SANDBOX_NETWORK="$network" "$RUNNER_TEMP/shadow.test" -test.v -test.run '^TestSandboxProfileLive$' | tee "$RUNNER_TEMP/sandbox.log"
             if grep -q -- '--- SKIP' "$RUNNER_TEMP/sandbox.log"; then exit 1; fi
           done
-      - name: Deterministic 5,000-schedule simulation
+      - name: Deterministic 5,000-schedule simulation, 1,000 seeds of lying probes
         run: make sim
       - name: Build static binary & stress tests
         run: |

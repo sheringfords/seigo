@@ -35,6 +35,8 @@ const (
 	FaultProcessKill FaultKind = "process_kill"
 	// FaultStaleRead: a reconciliation probe is served by a stale replica.
 	FaultStaleRead FaultKind = "stale_replica_read"
+	// FaultProbeLie: the answer to a probe is spoiled; Phase names how (ProbeLies).
+	FaultProbeLie FaultKind = "probe_lie"
 	// FaultDedupeExpiry: the target has forgotten (expired) an idempotency key.
 	FaultDedupeExpiry FaultKind = "dedupe_key_expired"
 	// FaultExecCrash: a subprocess is killed (phase before/after its effect).
@@ -82,6 +84,7 @@ type FaultConfig struct {
 	StaleReadRate      float64 `json:"stale_read_rate"`
 	DedupeExpiryRate   float64 `json:"dedupe_expiry_rate"`
 	ExecCrashRate      float64 `json:"exec_crash_rate"`
+	ProbeLieRate       float64 `json:"probe_lie_rate"`
 	// DelayedDelivery is how late every FaultNetDelay request lands. 0 takes a
 	// delay from a distribution with a heavy tail for each one (lateDelivery).
 	DelayedDelivery time.Duration `json:"delayed_delivery"`
@@ -129,7 +132,7 @@ func (c FaultConfig) Validate() error {
 		"storage_crash_rate": c.StorageCrashRate, "clock_skew_rate": c.ClockSkewRate,
 		"network_delay_rate": c.NetworkDelayRate, "storage_kill_rate": c.StorageKillRate,
 		"stale_read_rate": c.StaleReadRate, "dedupe_expiry_rate": c.DedupeExpiryRate,
-		"exec_crash_rate": c.ExecCrashRate,
+		"exec_crash_rate": c.ExecCrashRate, "probe_lie_rate": c.ProbeLieRate,
 	}
 	for name, r := range rates {
 		if math.IsNaN(r) || r < 0 || r > 1 {
@@ -218,7 +221,7 @@ type FaultInjector struct {
 
 	netDrop, netTimeout, net5xx, netDelay uint64
 	stBusy, stCrash, stKill               uint64
-	skew, stale, dedupe, execCrash        uint64
+	skew, stale, dedupe, execCrash, lie   uint64
 }
 
 // NewFaultInjector returns an injector seeded with seed. clock (may be nil)
@@ -251,6 +254,7 @@ func NewFaultInjector(seed uint64, cfg FaultConfig, clock Clock) (*FaultInjector
 	f.stale = threshold(cfg.StaleReadRate)
 	f.dedupe = threshold(cfg.DedupeExpiryRate)
 	f.execCrash = threshold(cfg.ExecCrashRate)
+	f.lie = threshold(cfg.ProbeLieRate)
 	return f, nil
 }
 
@@ -415,6 +419,17 @@ func (f *FaultInjector) StaleRead(op, target string) bool {
 		}
 		return FaultEvent{Kind: FaultNone}
 	}).Kind == FaultStaleRead
+}
+
+// ProbeLie decides whether the answer to a probe is spoiled, and returns one of
+// ProbeLies, or "" for an honest answer.
+func (f *FaultInjector) ProbeLie(op, target string) string {
+	return f.decide(DomainProbe, op, target, func(roll, aux uint64) FaultEvent {
+		if roll < f.lie {
+			return FaultEvent{Kind: FaultProbeLie, Phase: ProbeLies[aux%uint64(len(ProbeLies))]}
+		}
+		return FaultEvent{Kind: FaultNone}
+	}).Phase
 }
 
 // DedupeExpired decides whether the target has expired the idempotency key.

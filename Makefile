@@ -38,8 +38,10 @@ SINCE := origin/main
 mutants-changed:
 	SEIGO_MUTATION=1 SEIGO_MUTATION_SINCE=$(SINCE) go test -count=1 -timeout 0 -v -run '^TestMutantsAreKilled$$' ./internal/conformance
 
+# With the 1,000 seeds of the probe packs, of which race runs 100.
 sim:
 	go run ./cmd/seigo-sim --seed 20260301 --schedules 5000
+	go test -count=1 -v -run '^TestProbePackDST' ./internal/sim
 
 demo:
 	bash examples/ambiguous-migration-demo.sh

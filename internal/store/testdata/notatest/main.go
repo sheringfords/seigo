@@ -12,4 +12,6 @@ import (
 func main() {
 	_, err := store.OpenTestCopy(os.Args[1])
 	fmt.Println(err)
+	_, err = store.ReopenTestCopy(os.Args[1])
+	fmt.Println(err)
 }

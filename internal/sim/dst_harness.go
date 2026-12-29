@@ -51,6 +51,16 @@ type DSTOptions struct {
 	// HoldAbsent leaves out allow_timed_absent_retry, as a target without that key
 	// in its configuration does.
 	HoldAbsent bool
+	// ProbePack asks the target through a probe pack instead of the http driver, at
+	// a list of operations whose answers dst.ProbeTransport spoils at
+	// Faults.ProbeLieRate, and holds every verdict against what the target did
+	// (SoundDisposition of spec/SeigoKernel.tla). The mutant "status_probe" asks
+	// the same list with the http driver, which believes a 404.
+	ProbePack bool
+	// Unsynced keeps the database out of the syncs to the disk
+	// (store.OpenTestCopy): a killed process loses nothing by it, only a killed
+	// operating system does. It works only in a test binary.
+	Unsynced bool
 	// Changes, if set, receives every committed change of a run and every effect at
 	// the target (store.WatchRuns). It works only in a test binary.
 	Changes *[]store.RunChange
@@ -76,6 +86,9 @@ type DSTReport struct {
 	FinalStates map[string]int
 	// Findings are tolerated anomalies the oracle reports but does not fail.
 	Findings []string
+	// Verdicts counts what the probe pack said, and ProbeLies the spoiled answers.
+	Verdicts  map[reconcile.Verdict]int
+	ProbeLies map[string]int
 	// Late counts the requests that landed after their caller gave up.
 	Late int
 }
@@ -166,6 +179,8 @@ func RunDST(ctx context.Context, opts DSTOptions) (*DSTReport, error) {
 	// Deterministic in-memory target model (ground truth applied[key]).
 	var targetMu sync.Mutex
 	applied := make(map[string]int)
+	appliedAt := make(map[string]time.Time)
+	clock := time.Now // that of the simulation, once there is one
 	oracle := dst.NewEffectOracle()
 	landed := func(string) error { return nil } // notes an effect, before the answer
 	var noteErr error
@@ -181,6 +196,7 @@ func RunDST(ctx context.Context, opts DSTOptions) (*DSTReport, error) {
 				return
 			}
 			applied[key]++
+			appliedAt[key] = clock()
 			count := applied[key]
 			noteErr = errors.Join(noteErr, landed(key))
 			targetMu.Unlock()
@@ -203,6 +219,17 @@ func RunDST(ctx context.Context, opts DSTOptions) (*DSTReport, error) {
 				return
 			}
 			w.WriteHeader(http.StatusNotFound)
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/operations":
+			key := r.URL.Query().Get("reference")
+			list := []map[string]any{}
+			targetMu.Lock()
+			if applied[key] > 0 {
+				list = append(list, map[string]any{"reference": key, "status": "succeeded", "created_at": appliedAt[key].UTC().Format(time.RFC3339Nano)})
+			}
+			targetMu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": list, "has_more": false})
+		case r.URL.Path == "/nothing-here": // where a redirect of dst.ProbeTransport leads
+			_, _ = w.Write([]byte(`{"data":[],"has_more":false}`))
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -220,6 +247,7 @@ func RunDST(ctx context.Context, opts DSTOptions) (*DSTReport, error) {
 	if err != nil {
 		return nil, fmt.Errorf("dst.NewEnv: %w", err)
 	}
+	clock = env.Clock.Now
 	if opts.AllowFaults != nil {
 		env.Faults.AllowOnly(opts.AllowFaults...)
 	}
@@ -227,7 +255,12 @@ func RunDST(ctx context.Context, opts DSTOptions) (*DSTReport, error) {
 	openSQLite := func() (*store.Store, error) {
 		return store.Open(dir)
 	}
-	rawStore, err := openSQLite()
+	first := openSQLite
+	if opts.Unsynced {
+		first = func() (*store.Store, error) { return store.OpenTestCopy(dir) }
+		openSQLite = func() (*store.Store, error) { return store.ReopenTestCopy(dir) }
+	}
+	rawStore, err := first()
 	if err != nil {
 		return nil, err
 	}
@@ -282,9 +315,34 @@ func RunDST(ctx context.Context, opts DSTOptions) (*DSTReport, error) {
 		Client:          env.HTTP,
 	}
 
+	rep := &DSTReport{
+		Seed:  seed,
+		Steps: steps,
+	}
 	var driver reconcile.Driver = probeDriver
+	var spoiled *dst.ProbeTransport
+	if opts.ProbePack {
+		spoiled = &dst.ProbeTransport{Next: env.Transport, Faults: env.Faults, Oversize: simPackBody + 1}
+		inner, err := simPackDriver(&http.Client{Transport: spoiled}, opts.Mutant)
+		if err != nil {
+			return nil, err
+		}
+		rep.Verdicts = map[reconcile.Verdict]int{}
+		driver = soundDriver{Driver: inner, seen: func(req reconcile.ProbeRequest, v reconcile.Verdict) {
+			rep.Verdicts[v]++
+			targetMu.Lock()
+			defer targetMu.Unlock()
+			if n := applied[req.IdempotencyKey]; v == reconcile.VerdictConfirmedAbsent && n > 0 || v == reconcile.VerdictConfirmedCommitted && n == 0 {
+				rep.Violations = append(rep.Violations, fmt.Sprintf("sound_disposition: the probe said %s for key %s, which the target applied %d times", v, req.IdempotencyKey, n))
+			}
+		}}
+	}
 	switch opts.Mutant {
 	case "":
+	case "status_probe":
+		if !opts.ProbePack {
+			return nil, errors.New("the mutant status_probe needs ProbePack")
+		}
 	case "probe_always_absent":
 		driver = absentDriver{}
 	default:
@@ -316,10 +374,6 @@ func RunDST(ctx context.Context, opts DSTOptions) (*DSTReport, error) {
 	}
 	buildServer()
 
-	rep := &DSTReport{
-		Seed:  seed,
-		Steps: steps,
-	}
 	traceHash := sha256.New()
 	observed := make(map[string]dstObservedRun)
 	var knownKeys []string
@@ -568,6 +622,14 @@ func RunDST(ctx context.Context, opts DSTOptions) (*DSTReport, error) {
 			rep.Violations = append(rep.Violations, fmt.Sprintf("build proof key=%s state=%s: %v", r.IdempotencyKey, r.State, bErr))
 			continue
 		}
+		if opts.ProbePack && r.State == store.StateReconciled {
+			targetMu.Lock()
+			n := applied[r.IdempotencyKey]
+			targetMu.Unlock()
+			if (r.ReconciliationDisposition == store.DispositionSucceeded) != (n > 0) {
+				rep.Violations = append(rep.Violations, fmt.Sprintf("sound_disposition: key %s was reconciled as %s, and the target applied it %d times", r.IdempotencyKey, r.ReconciliationDisposition, n))
+			}
+		}
 		if len(b.Events) == 0 || b.Events[0].EventType != proof.EventAdmitted {
 			first := "none"
 			if len(b.Events) > 0 {
@@ -596,6 +658,9 @@ func RunDST(ctx context.Context, opts DSTOptions) (*DSTReport, error) {
 		}
 	}
 
+	if spoiled != nil {
+		rep.ProbeLies = spoiled.Told()
+	}
 	for _, d := range env.Transport.Delivered() {
 		if d.Late {
 			rep.Late++
