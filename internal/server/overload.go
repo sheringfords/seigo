@@ -40,12 +40,12 @@ type overload struct {
 	lanes map[lane]*admission.Bulkhead
 }
 
-func newOverload(l config.Overload, maxBody int64) *overload {
+func newOverload(l config.Overload, q config.LockQueue, maxBody int64) *overload {
 	// The largest body that is allowed must fit.
 	each := max(l.BytesPerCaller, maxBody)
 	most := func(slots int) int { return (3*slots + 3) / 4 } // one caller leaves a quarter to the others
 	slow := 10 * l.Wait
-	return &overload{
+	o := &overload{
 		bytes: admission.NewByteBudget(max(l.Bytes, each), each),
 		lanes: map[lane]*admission.Bulkhead{
 			laneData:     admission.NewBulkhead(l.Data, most(l.Data), l.Wait),
@@ -56,6 +56,12 @@ func newOverload(l config.Overload, maxBody int64) *overload {
 			laneShadow:   admission.NewBulkhead(l.Shadow, most(l.Shadow), slow),
 		},
 	}
+	if q.FIFO {
+		// Calls that wait for a lock keep their slot, so the line in front of the slots
+		// can stand as well. The lanes of operators are never cut short.
+		o.lanes[laneData].UseCoDel(q.Target, q.Interval)
+	}
+	return o
 }
 
 func (o *overload) load() map[string]admission.Load {
@@ -139,7 +145,8 @@ func (s *Server) on(l lane, pattern string, h http.HandlerFunc) {
 // errOverloaded means that a body has no room in memory now.
 var errOverloaded = errors.New("the server holds too many bodies at once")
 
-// writeOverloaded turns a request away before it became a run.
+// writeOverloaded turns a request away that was not sent. Unless it repeats an
+// earlier one, it did not become a run either.
 func writeOverloaded(w http.ResponseWriter) {
 	w.Header().Set("Retry-After", "1")
 	writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": feedback.CodeOverloaded})

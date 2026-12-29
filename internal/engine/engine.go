@@ -122,12 +122,14 @@ type ReconcileRequest struct {
 // New constructs an Engine.
 func New(cfg *config.Config, st store.Backend, id *proof.Identity, workDir string) *Engine {
 	cfg.RegisterBrokerEnv()
+	guards := guard.New(st, id)
+	effectkernel.QueueLocks(guards, cfg)
 	return &Engine{
 		Config:   cfg,
 		Store:    st,
 		Identity: id,
 		WorkDir:  workDir,
-		Guards:   guard.New(st, id),
+		Guards:   guards,
 		ownerID:  fmt.Sprintf("eng-%d-%s", os.Getpid(), newRunID()),
 		active:   &effectkernel.Active{},
 	}

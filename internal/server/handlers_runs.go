@@ -263,6 +263,10 @@ func (s *Server) approveRun(w http.ResponseWriter, r *http.Request, id string, p
 		Approve:        true,
 		Actor:          actor,
 	})
+	if errors.Is(err, guard.ErrQueueShed) { // the run still waits for its approval
+		writeOverloaded(w)
+		return
+	}
 	if err != nil {
 		s.internalError(w, "approve the run", err, nil)
 		return

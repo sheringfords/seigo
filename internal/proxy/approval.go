@@ -37,6 +37,9 @@ func guardRefusal(reqID json.RawMessage, err error, runID string) rpcMessage {
 			code = e.Error()
 		}
 	}
+	if errors.Is(err, guard.ErrQueueShed) { // also an ErrResourceConflict
+		code = feedback.CodeOverloaded
+	}
 	return toolErrorResponse(reqID, map[string]any{"error": code, "detail": err.Error(), "run_id": runID})
 }
 

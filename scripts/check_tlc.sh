@@ -75,6 +75,7 @@ cp "$ROOT"/spec/*.tla "$ROOT"/spec/*.cfg "$SPEC"/
 echo "== 1. Specifications"
 expect_ok SeigoKernel "$SPEC" SeigoKernel.tla SeigoKernel.cfg
 expect_ok SeigoMultiAgent "$SPEC" SeigoMultiAgent.tla SeigoMultiAgent.cfg
+expect_ok SeigoMultiAgentFifo "$SPEC" SeigoMultiAgent.tla SeigoMultiAgentFifo.cfg
 expect_ok APPALedger "$SPEC" APPALedger.tla APPALedger.cfg
 expect_ok SeigoSaga "$SPEC" SeigoSaga.tla SeigoSaga.cfg
 expect_ok SeigoSagaPivot "$SPEC" SeigoSaga.tla SeigoSagaPivot.cfg
@@ -124,6 +125,10 @@ control nobody-looks SeigoKernel.tla SeigoKernelLive.cfg '/WF_vars\(Look\(r\)\)/
 control no-frontier SeigoMultiAgent.tla SeigoMultiAgent.cfg '/runEpoch\[r\] >= frontier/d' "Invariant NoReordering is violated"
 control contract-by-version SeigoMultiAgent.tla SeigoMultiAgent.cfg 's/^SameContract\(a, b\) == a = b .*/SameContract(a, b) == Announced(a) = Announced(b)/' "Invariant NoPhantomTool is violated"
 control cancelled-stays SeigoMultiAgent.tla SeigoMultiAgentLive.cfg '/WF_vars\(FailCancelled\(r\)\)/d' "Temporal properties were violated"
+control locks-unsorted SeigoMultiAgent.tla SeigoMultiAgentFifo.cfg 's/^Order\(ks\) == .*/Order(ks) == ks/' "Invariant NoDeadlock is violated"
+control line-jumped SeigoMultiAgent.tla SeigoMultiAgentFifo.cfg '/Head\(line\[k\]\) = q +.. the first in line/d' "Invariant FirstComeFirstServed is violated"
+control zombie-commits SeigoMultiAgent.tla SeigoMultiAgentFifo.cfg 's/^Holds\(q, k\) == .*/Holds(q, k) == TRUE/' "Invariant StrictFenceMonotonicity is violated"
+control epoch-used-twice SeigoMultiAgent.tla SeigoMultiAgentFifo.cfg "s/fence' = \[fence EXCEPT !\[k\] = @ \+ 1\]/fence' = [fence EXCEPT ![k] = IF @ = 0 THEN 1 ELSE @]/" "Invariant StrictFenceMonotonicity is violated"
 control open-key SeigoSaga.tla SeigoSaga.cfg '/s .notin closed +.. read by the claim/d'
 control late-inverse SeigoSaga.tla SeigoSaga.cfg '/~undoOnWay\[s\] +.. S2/d'
 control undo-order SeigoSaga.tla SeigoSaga.cfg '/A d .in Dependents\(s\) .cap ToUndo/d' "Invariant DependentsGoFirst is violated"

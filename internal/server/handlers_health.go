@@ -78,6 +78,10 @@ func (s *Server) handleDeepHealth(w http.ResponseWriter, r *http.Request) {
 		"state_dir":       s.stateDir,
 		"load":            s.limits.load(),
 	}
+	if s.concurrency.Queues() {
+		waiting, shed := s.concurrency.QueueLoad()
+		resp["resource_queue"] = map[string]any{"waiting": waiting, "shed": shed}
+	}
 	if gaps, err := store.ReadAuditGaps(r.Context(), s.store); err != nil {
 		resp["audit_gaps"] = "unknown: " + err.Error()
 	} else {

@@ -22,6 +22,7 @@ import (
 	"github.com/sheringfords/seigo/internal/airlock"
 	"github.com/sheringfords/seigo/internal/concurrency"
 	"github.com/sheringfords/seigo/internal/config"
+	"github.com/sheringfords/seigo/internal/dst"
 	"github.com/sheringfords/seigo/internal/engine"
 	"github.com/sheringfords/seigo/internal/epoch"
 	"github.com/sheringfords/seigo/internal/identity"
@@ -138,6 +139,8 @@ type Report struct {
 	ProofsVerified            int
 	SagasCompensated          int
 	ConflictsBlocked          int
+	QueuedWritersServed       int
+	ZombieCommitsRefused      int
 	SubgraphsQuarantined      int
 	EscalationsBlocked        int
 	StaleEpochsRejected       int
@@ -202,6 +205,8 @@ func (r *Report) FormatTable() string {
 	fmt.Fprintf(&sb, "  %-32s %d\n", "proofs_verified", r.ProofsVerified)
 	fmt.Fprintf(&sb, "  %-32s %d\n", "sagas_compensated_dcc", r.SagasCompensated)
 	fmt.Fprintf(&sb, "  %-32s %d\n", "resource_conflicts_blocked", r.ConflictsBlocked)
+	fmt.Fprintf(&sb, "  %-32s %d\n", "queued_writers_served", r.QueuedWritersServed)
+	fmt.Fprintf(&sb, "  %-32s %d\n", "zombie_commits_refused", r.ZombieCommitsRefused)
 	fmt.Fprintf(&sb, "  %-32s %d\n", "subgraphs_quarantined", r.SubgraphsQuarantined)
 	fmt.Fprintf(&sb, "  %-32s %d\n", "lease_escalations_blocked", r.EscalationsBlocked)
 	fmt.Fprintf(&sb, "  %-32s %d\n", "stale_epochs_rejected", r.StaleEpochsRejected)
@@ -344,6 +349,13 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 		case SubsystemResourceConcurrency:
 			rep.ByFault[FaultResourceConflict]++
 			runResourceConcurrencySchedule(concCtrl, opID, rng, rep)
+			if err := runLockQueueSchedule(ctx, st, opID, rng); err != nil {
+				rep.ResourceConflictsLeaked++
+				rep.Violations = append(rep.Violations, fmt.Sprintf("queue %s: %v", opID, err))
+			} else {
+				rep.QueuedWritersServed += queuedWriters
+				rep.ZombieCommitsRefused++
+			}
 		case SubsystemAirlockQuarantine:
 			rep.ByFault[FaultAirlockTaintCut]++
 			runAirlockSchedule(al, opID, rng, rep)
@@ -1321,6 +1333,89 @@ func runResourceConcurrencySchedule(ctrl *concurrency.Controller, opID string, r
 		return
 	}
 	rep.ConflictsBlocked += workers - 1
+}
+
+const queuedWriters = 4
+
+// runLockQueueSchedule lets writers wait in line for the two locks a and b, which they
+// name in either order. Whoever holds a has crashed. When its lock ends, the writers
+// are served in the order in which they came, each with the next epoch, and what the
+// crashed one still commits is refused.
+func runLockQueueSchedule(ctx context.Context, st *store.Store, opID string, rng *rand.Rand) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	clock := dst.NewSimClock(time.Now())
+	ctrl := concurrency.NewControllerWithBackend(st)
+	ctrl.UseClock(clock.Now, clock.After)
+	ctrl.UseQueue(concurrency.QueueOptions{Depth: queuedWriters, PerTenant: queuedWriters, Timeout: time.Hour})
+	a, b := "queue:"+opID+":a", "queue:"+opID+":b"
+	lasts := time.Duration(1+rng.Intn(30)) * time.Second
+	crashed, err := ctrl.Acquire(a, "crashed_"+opID, "agent-crashed", 0, lasts)
+	if err != nil {
+		return err
+	}
+	ends := clock.Now().Add(lasts)
+
+	type turn struct {
+		writer int
+		a, b   concurrency.FenceToken
+		err    error
+	}
+	turns := make(chan turn, queuedWriters)
+	for w := range queuedWriters {
+		swapped := rng.Intn(2) == 0
+		go func() {
+			reqs := []concurrency.LockRequest{{ResourceKey: a}, {ResourceKey: b}}
+			if swapped {
+				reqs[0], reqs[1] = reqs[1], reqs[0]
+			}
+			toks, err := ctrl.AcquireAll(ctx, concurrency.Claimant{RunID: fmt.Sprintf("run_%s_%d", opID, w), AgentID: fmt.Sprint("agent-", w)}, reqs, time.Hour)
+			if err != nil {
+				turns <- turn{writer: w, err: err}
+				return
+			}
+			if swapped {
+				toks[0], toks[1] = toks[1], toks[0]
+			}
+			turns <- turn{w, toks[0], toks[1], nil}
+		}()
+		for { // until it is in line
+			if n, _ := ctrl.QueueLoad(); n == w+1 {
+				break
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			time.Sleep(50 * time.Microsecond)
+		}
+	}
+	for len(turns) == 0 && clock.Now().Before(ends) {
+		// Each writer has a timer for its patience, and the first in line one for its
+		// next look at the lock.
+		clock.BlockUntil(queuedWriters + 1)
+		clock.RunNext()
+	}
+	if clock.Now().Before(ends) {
+		return fmt.Errorf("a lock was taken %s before it ended", ends.Sub(clock.Now()))
+	}
+	for w := range queuedWriters {
+		got := <-turns
+		if got.err != nil {
+			return got.err
+		}
+		if want := uint64(w + 1); got.writer != w || got.a.FenceEpoch != crashed.FenceEpoch+want || got.b.FenceEpoch != want {
+			return fmt.Errorf("turn %d went to writer %d with the epochs %d and %d", w, got.writer, got.a.FenceEpoch, got.b.FenceEpoch)
+		}
+		if _, err := ctrl.Commit(crashed); !errors.Is(err, concurrency.ErrInvalidFence) {
+			return fmt.Errorf("the crashed writer committed after its lock had ended: %v", err)
+		}
+		for _, tok := range []concurrency.FenceToken{got.b, got.a} {
+			if v, err := ctrl.Commit(tok); err != nil || v != uint64(w+1) {
+				return fmt.Errorf("writer %d: version %d, %v", w, v, err)
+			}
+		}
+	}
+	return nil
 }
 
 // --- Subsystem 6: Surgical Swarm Blast-Radius Containment (Airlock) ---

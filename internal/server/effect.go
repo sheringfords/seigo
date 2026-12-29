@@ -568,18 +568,25 @@ func (s *Server) dispatchApprovedProxyRun(ctx context.Context, run store.RunReco
 	}
 	call := &proxyCall{s: s, targetName: targetName, target: target, isMCP: run.Inputs["_seigo_is_mcp"] == "true"}
 	out := s.kernel().Approve(ctx, run, call, effectkernel.Approval{By: actor, Permit: approval})
+	captured := func() (*store.RunRecord, int, error) {
+		rec := &captureResponseWriter{header: http.Header{}}
+		call.render(ctx, rec, out)
+		return &out.Run, rec.code(), &capturedProblem{status: rec.code(), contentType: rec.header.Get("Content-Type"),
+			retryAfter: rec.header.Get("Retry-After"), body: rec.body.Bytes()}
+	}
 	status := http.StatusConflict
 	switch out.Kind {
 	case effectkernel.Sent:
 		return &out.Run, http.StatusOK, nil
 	case effectkernel.Refused:
 		// The approver gets the same problem as any caller.
-		rec := &captureResponseWriter{header: http.Header{}}
-		call.render(ctx, rec, out)
-		return &out.Run, rec.code(), &capturedProblem{status: rec.code(), contentType: rec.header.Get("Content-Type"), body: rec.body.Bytes()}
+		return captured()
 	case effectkernel.PolicyRefused:
 		status = http.StatusForbidden
 	case effectkernel.GuardRefused:
+		if errors.Is(out.Err, guard.ErrQueueShed) { // the run still waits for its approval
+			return captured()
+		}
 		if errors.Is(out.Err, guard.ErrQuarantined) || errors.Is(out.Err, guard.ErrLeaseDenied) {
 			status = http.StatusForbidden
 		}
@@ -596,6 +603,7 @@ func (s *Server) dispatchApprovedProxyRun(ctx context.Context, run store.RunReco
 type capturedProblem struct {
 	status      int
 	contentType string
+	retryAfter  string
 	body        []byte
 }
 
@@ -603,6 +611,9 @@ func (c *capturedProblem) Error() string { return string(c.body) }
 
 func (c *capturedProblem) write(w http.ResponseWriter) {
 	w.Header().Set("Content-Type", c.contentType)
+	if c.retryAfter != "" {
+		w.Header().Set("Retry-After", c.retryAfter)
+	}
 	w.WriteHeader(c.status)
 	_, _ = w.Write(c.body)
 }

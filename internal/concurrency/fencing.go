@@ -55,6 +55,13 @@ type Controller struct {
 	be    store.Backend
 	slots map[string]*resourceSlot
 	now   func() time.Time
+	after func(time.Duration) <-chan time.Time
+	queue *lockQueue // nil: a lock that is held is a conflict at once
+}
+
+// UseClock sets the clock, for simulations. after is what time.After is for it.
+func (c *Controller) UseClock(now func() time.Time, after func(time.Duration) <-chan time.Time) {
+	c.now, c.after = now, after
 }
 
 // clock returns the time that everybody who uses these locks agrees on. For locks
@@ -72,6 +79,7 @@ func NewController() *Controller {
 	return &Controller{
 		slots: make(map[string]*resourceSlot),
 		now:   time.Now,
+		after: time.After,
 	}
 }
 
@@ -82,6 +90,7 @@ func NewControllerWithBackend(be store.Backend) *Controller {
 		be:    be,
 		slots: make(map[string]*resourceSlot),
 		now:   time.Now,
+		after: time.After,
 	}
 }
 
@@ -164,6 +173,7 @@ func (c *Controller) AcquireContext(ctx context.Context, resourceKey, holderRunI
 // Commit validates the fencing token (including expiration!), advances the
 // committed resource version, and releases the exclusive lock atomically.
 func (c *Controller) Commit(tok FenceToken) (uint64, error) {
+	defer c.released(tok.ResourceKey)
 	now, err := c.clock(context.Background())
 	if err != nil {
 		return 0, err
@@ -254,6 +264,7 @@ func (c *Controller) Renew(tok FenceToken, ttl time.Duration) error {
 
 // Abort releases the exclusive lock without advancing the committed version.
 func (c *Controller) Abort(tok FenceToken) error {
+	defer c.released(tok.ResourceKey)
 	if c.be != nil {
 		return c.be.UpdateKV(context.Background(), kvNamespace, tok.ResourceKey, func(cur []byte, exists bool) ([]byte, error) {
 			if !exists || len(cur) == 0 {
@@ -283,34 +294,35 @@ func (c *Controller) Abort(tok FenceToken) error {
 	return nil
 }
 
+// read returns what is stored about a lock. One that nobody ever took is empty.
+func (c *Controller) read(ctx context.Context, resourceKey string) (resourceSlot, error) {
+	var slot resourceSlot
+	if c.be != nil {
+		cur, exists, err := c.be.GetKV(ctx, kvNamespace, resourceKey)
+		if err != nil || !exists {
+			return slot, err
+		}
+		return slot, json.Unmarshal(cur, &slot)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if held := c.slots[resourceKey]; held != nil {
+		slot = *held
+	}
+	return slot, nil
+}
+
 // ValidateFence verifies that tok is still the active, un-expired owner of its resource_key.
 func (c *Controller) ValidateFence(tok FenceToken) error {
 	now, err := c.clock(context.Background())
 	if err != nil {
 		return err
 	}
-	if c.be != nil {
-		cur, exists, err := c.be.GetKV(context.Background(), kvNamespace, tok.ResourceKey)
-		if err != nil {
-			return err
-		}
-		if !exists {
-			return fmt.Errorf("%w: resource=%s", ErrInvalidFence, tok.ResourceKey)
-		}
-		var slot resourceSlot
-		if err := json.Unmarshal(cur, &slot); err != nil {
-			return err
-		}
-		if slot.HolderRun != tok.HolderRunID || slot.FenceEpoch != tok.FenceEpoch || now.After(slot.ExpiresAt) {
-			return fmt.Errorf("%w: resource=%s", ErrInvalidFence, tok.ResourceKey)
-		}
-		return nil
+	slot, err := c.read(context.Background(), tok.ResourceKey)
+	if err != nil {
+		return err
 	}
-
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	slot, ok := c.slots[tok.ResourceKey]
-	if !ok || slot.HolderRun != tok.HolderRunID || slot.FenceEpoch != tok.FenceEpoch || now.After(slot.ExpiresAt) {
+	if slot.HolderRun != tok.HolderRunID || slot.FenceEpoch != tok.FenceEpoch || now.After(slot.ExpiresAt) {
 		return fmt.Errorf("%w: resource=%s", ErrInvalidFence, tok.ResourceKey)
 	}
 	return nil
@@ -318,22 +330,9 @@ func (c *Controller) ValidateFence(tok FenceToken) error {
 
 // Version returns the latest committed version for resourceKey.
 func (c *Controller) Version(resourceKey string) uint64 {
-	if c.be != nil {
-		cur, exists, err := c.be.GetKV(context.Background(), kvNamespace, resourceKey)
-		if err != nil || !exists {
-			return 0
-		}
-		var slot resourceSlot
-		if json.Unmarshal(cur, &slot) == nil {
-			return slot.Version
-		}
+	slot, err := c.read(context.Background(), resourceKey)
+	if err != nil {
 		return 0
 	}
-
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if slot, ok := c.slots[resourceKey]; ok {
-		return slot.Version
-	}
-	return 0
+	return slot.Version
 }

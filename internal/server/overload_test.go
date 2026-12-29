@@ -33,7 +33,7 @@ type overloadEnv struct {
 	hits map[string]int // by path, at the target
 }
 
-func newOverloadEnv(t *testing.T, limits config.OverloadConfig, targets map[string]config.TargetConfig, target http.HandlerFunc) *overloadEnv {
+func newOverloadEnv(t *testing.T, limits config.OverloadConfig, targets map[string]config.TargetConfig, target http.HandlerFunc, change ...func(*config.Config)) *overloadEnv {
 	t.Helper()
 	e := &overloadEnv{t: t, hits: map[string]int{}}
 	e.up = httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -55,6 +55,9 @@ func newOverloadEnv(t *testing.T, limits config.OverloadConfig, targets map[stri
 		targets[name] = tc
 	}
 	cfg := &config.Config{Version: 1, Overload: &limits, Targets: targets}
+	for _, f := range change {
+		f(cfg)
+	}
 	if err := cfg.Validate(); err != nil {
 		t.Fatal(err)
 	}
