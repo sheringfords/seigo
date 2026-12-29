@@ -101,6 +101,9 @@ func decide(t Terms) error {
 // a target that knows the key, or ask the target, or leave it to a person.
 func (k *Kernel) uncertain(ctx context.Context, run store.RunRecord, call Call) Outcome {
 	t := call.Terms(run)
+	if t.PrepareOnly {
+		return Outcome{Kind: Blocked, Run: run, Terms: t, Detail: run.ErrorSummary, Repeated: true}
+	}
 	// A target that asked for a pause is neither probed nor sent anything before it
 	// is over: more requests can get the account of the operator blocked.
 	events, err := k.Store.ListEvents(ctx, run.ID)
@@ -121,6 +124,15 @@ func (k *Kernel) uncertain(ctx context.Context, run store.RunRecord, call Call) 
 		return k.retry(ctx, run, call, t, nil, k.event(run, proof.EventEffectRetryAuthorized, "seigo", Note{
 			Summary: fmt.Sprintf("Effect class %s permits a bounded same-key re-dispatch of an UNCERTAIN run without a probe (RFC-002)", t.Effect),
 			Details: map[string]any{"effect": string(t.Effect)}}))
+	}
+	if t.Driver == nil && t.Worker && late == "" && permitted(events, run.DispatchGeneration) {
+		// Judged again: the operator may have changed the class since.
+		if ok, why := retryAllowed(run, t, k.now()); !ok {
+			return k.blocked(run, t, nil, why)
+		}
+		return k.retry(ctx, run, call, t, nil, k.event(run, proof.EventEffectRetryAuthorized, "seigo", Note{
+			Summary: "The recorded finding that the effect is absent permits a single controlled retry",
+			Details: map[string]any{"effect": string(t.Effect), claimGeneration: run.DispatchGeneration}}))
 	}
 	if t.Driver == nil {
 		return k.blocked(run, t, nil, late)

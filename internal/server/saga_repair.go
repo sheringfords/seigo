@@ -142,12 +142,15 @@ func stepRunKey(enforced bool, tenant string, st tx.Step, principal string) (str
 	}
 	transport, rest, _ := strings.Cut(st.Action, ":")
 	target, _, _ := strings.Cut(rest, ":")
-	if enforced && (transport == "http" || transport == "mcp-http") && target != "" {
+	if enforced && (transport == "http" || transport == "mcp-http" || transport == "effect") && target != "" {
 		if principal = strings.TrimSpace(principal); principal == "" {
 			return "", errors.New("operation_key needs operation_principal, the principal that sends the step's call")
 		}
-		if transport == "mcp-http" {
+		switch transport {
+		case "mcp-http":
 			target = "mcp:" + target
+		case "effect":
+			target = "effect:" + target
 		}
 		var err error
 		if key, err = protocol.CanonicalKey(protocol.KeyInput{Principal: principal, Target: target, ExplicitKey: key}); err != nil {

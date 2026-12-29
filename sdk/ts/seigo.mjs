@@ -3,6 +3,8 @@
  * TypeScript declarations live in `./seigo.d.ts` (and full TS source in `./seigo.ts`).
  */
 
+import { checkTimeout, runEffect } from "./src/effects.mjs";
+
 export class SeigoError extends Error {
   constructor(message, status = 0, runId = undefined, payload = {}) {
     super(message);
@@ -10,6 +12,11 @@ export class SeigoError extends Error {
     this.status = status;
     this.runId = runId;
     this.payload = payload;
+  }
+
+  /** Milliseconds until the same call can lead further, or 0. */
+  get retryAfterMs() {
+    return Number(this.payload.retry_after_ms ?? 0);
   }
 }
 
@@ -41,13 +48,37 @@ export class CircuitBreakerOpenError extends SeigoError {
   }
 }
 
+/** Somebody else holds the claim of an effect, or its resource. */
+export class InFlightError extends SeigoError {
+  constructor(message, status, runId, payload) {
+    super(message, status, runId, payload);
+    this.name = "InFlightError";
+  }
+}
+
+/** An effect did not happen, and never will under its key. */
+export class EffectFailedError extends SeigoError {
+  constructor(message, status, runId, payload) {
+    super(message, status, runId, payload);
+    this.name = "EffectFailedError";
+  }
+}
+
+const effectErrors = {
+  failed: EffectFailedError, uncertain: UncertainError, approval: ApprovalRequiredError, in_flight: InFlightError,
+  circuit: CircuitBreakerOpenError, denied: PolicyDeniedError, other: SeigoError,
+};
+
 // token is the agent's token. Give a client an operator's token only in a program
 // that no agent controls: it can approve calls. A token is not sent in clear text
 // to another machine, and fetch drops it when a redirect leaves the origin.
+// A redirect ends a request of do with an error, and so does effectTimeoutMs (30 seconds
+// by default). It has to be longer than a claim may wait in line at the server.
 export class SeigoClient {
   #token;
 
-  constructor(baseUrl = "http://127.0.0.1:7700", { token } = {}) {
+  constructor(baseUrl = "http://127.0.0.1:7700", { token, effectTimeoutMs = 30_000 } = {}) {
+    this.effectTimeoutMs = checkTimeout(effectTimeoutMs);
     this.baseUrl = baseUrl.replace(/\/+$/, "");
     const { protocol, hostname } = new URL(baseUrl);
     if (token && protocol !== "https:" && !/^(localhost|127(\.\d+){3}|\[::1\])$/.test(hostname)) {
@@ -56,16 +87,21 @@ export class SeigoClient {
     this.#token = token;
   }
 
-  async _request(method, path, body, extraHeaders = {}) {
+  _send(method, path, body, extraHeaders = {}, init = {}) {
     const headers = { Accept: "application/json", ...extraHeaders };
     if (this.#token) headers.Authorization = `Bearer ${this.#token}`;
     if (body !== undefined) headers["Content-Type"] = "application/json";
 
-    const res = await fetch(`${this.baseUrl}/${path.replace(/^\/+/, "")}`, {
+    return fetch(`${this.baseUrl}/${path.replace(/^\/+/, "")}`, {
+      ...init,
       method,
       headers,
       body: body !== undefined ? JSON.stringify(body) : undefined,
     });
+  }
+
+  async _request(method, path, body, extraHeaders = {}) {
+    const res = await this._send(method, path, body, extraHeaders);
     const text = await res.text();
     let data = {};
     try {
@@ -98,6 +134,26 @@ export class SeigoClient {
       throw new SeigoError(`seigo proxy HTTP ${status}`, status, runId, data);
     }
     return data;
+  }
+
+  /**
+   * Carry out an effect once for `key` that Seigo cannot send itself: a SQL statement,
+   * an RPC, a message to a queue. `fn` runs only under a claim. Any error but NotApplied
+   * means that the outcome is unknown. If an earlier attempt ended without an outcome,
+   * `probe` says what became of it before anything is done again. Without it the server
+   * decides alone.
+   */
+  async do(key, fn, probe, effect) {
+    return runEffect(
+      (path, body, init) => this._send("POST", `/v1/effects/${path}`, body, {}, init),
+      this.effectTimeoutMs,
+      (kind, message, status, data, cause) => {
+        const err = new effectErrors[kind](message, status, data.run_id, data);
+        if (cause !== undefined) err.cause = cause;
+        return err;
+      },
+      key, fn, probe, effect,
+    );
   }
 
   // deep adds counts, the circuit breaker and secret references, and needs an
@@ -136,3 +192,5 @@ export function seigoGuard(client, target, path, buildPayload) {
 
 export {canonical_key, downstream_idempotency_key, encode_fence_token,
   parse_fence_token, jcs, strict_loads, verify_receipt, fold_key} from "./src/protocol.mjs";
+
+export { NotApplied } from "./src/effects.mjs";

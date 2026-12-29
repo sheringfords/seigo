@@ -128,3 +128,73 @@ func afterProbe(run store.RunRecord, t Terms, v reconcile.Verdict, settled quiet
 	}
 	return leaveIt, ""
 }
+
+// Verdict is what somebody found at the target of an UNCERTAIN run.
+type Verdict string
+
+const (
+	FoundSucceeded Verdict = "succeeded"        // the effect is there
+	FoundFailed    Verdict = "failed"           // the target refused it for good
+	FoundAbsent    Verdict = "confirmed_absent" // the target does not have it
+	FoundNothing   Verdict = "inconclusive"     // it cannot be said
+)
+
+// findingStep is what a Finding allows.
+type findingStep int
+
+const (
+	keepUncertain findingStep = iota
+	settleSucceeded
+	settleFailed
+	permitRetry // the run stays UNCERTAIN, and may be claimed once more
+)
+
+// retryPermitted is the detail of a finding that allows a retry.
+const retryPermitted = "retry_permitted"
+
+// quietAt adds the time that a request may take to the last thing known about run.
+func quietAt(run store.RunRecord, timeout time.Duration) (time.Time, error) {
+	at, err := time.Parse(time.RFC3339Nano, run.UpdatedAt)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("the run has no valid time: %w", err)
+	}
+	return at.Add(timeout + config.DefaultQuiescenceGrace), nil
+}
+
+// afterFinding decides about an UNCERTAIN run. That the effect is there can be said at
+// any time. That it is not, or never will be, only by somebody who began to look when
+// the first request could not arrive any more (HumanReconcile and RetryUncertain in
+// spec/SeigoKernel.tla). until is that time, if it was too early.
+func afterFinding(run store.RunRecord, t Terms, f Finding, timeout time.Duration) (_ findingStep, until time.Time, why string) {
+	switch f.Verdict {
+	case FoundSucceeded:
+		return settleSucceeded, until, ""
+	case FoundFailed, FoundAbsent:
+	default:
+		return keepUncertain, until, ""
+	}
+	if !config.RulesFor(t.Effect).AllowAbsentRetry && !f.Operator {
+		return keepUncertain, until, fmt.Sprintf("effect class %s: an operator has to reconcile the run", t.Effect)
+	}
+	quiet, err := quietAt(run, timeout)
+	if err != nil {
+		return keepUncertain, until, err.Error()
+	}
+	if left := quiet.Sub(f.SeenAfter); left > 0 {
+		return keepUncertain, quiet, fmt.Sprintf("quiescence_pending: the first request can still arrive for %s after the look began", left.Round(time.Millisecond))
+	}
+	allowed, _ := retryAllowed(run, t, f.SeenAfter)
+	if f.Verdict == FoundAbsent && allowed && run.RetryCount < store.MaxAbsentRetries && !run.PastTotalDeadline(f.SeenAfter) {
+		return permitRetry, until, ""
+	}
+	return settleFailed, until, ""
+}
+
+// retryAllowed says whether an effect that is absent may be tried once more. That the
+// target knows the key helps only for as long as it does.
+func retryAllowed(run store.RunRecord, t Terms, at time.Time) (bool, string) {
+	if t.Effect == config.EffectIdempotent && !t.TimedAbsentRetry && !repeatable(run, t, at) {
+		return false, "the target does not know the key any more (dedupe_retention)"
+	}
+	return config.AbsentRetryAllowed(t.Effect, t.TimedAbsentRetry)
+}

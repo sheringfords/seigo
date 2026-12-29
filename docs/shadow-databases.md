@@ -244,6 +244,48 @@ holds its digest. **It informs you and decides nothing**: no check reads it, and
 changes are the same with or without it. It does not cover statements with `CONCURRENTLY`, and the time on the
 copy is not the time in production.
 
+## A database of another kind
+
+PostgreSQL and SQLite are built in. For another database, or a staging system, write a `shadow.Surface` in Go and register it in
+a build of your own. Seigo keeps the session, the witness, the steward, the receipt and the recovery after a crash.
+
+```go
+func init() {
+	shadow.RegisterSurface("documents", func(options map[string]string) (shadow.Surface, error) {
+		return openDocuments(options["url"], os.Getenv("DOCUMENTS_TOKEN"))
+	})
+}
+```
+
+```yaml
+database:
+  driver: surface
+  surface: documents
+  options: { url: "https://documents.internal" }   # no secrets
+  secret_env: [DOCUMENTS_TOKEN]                    # no child process gets these
+```
+
+| Method | What it does |
+| :--- | :--- |
+| `Place` | Names production. A session never goes on at another place |
+| `Clone` | Makes a copy that does not lead to production |
+| `Verify` | Applies the changes to a copy, and names the state before and after |
+| `Digest` | Names all that a copy holds, to find changes by `verify_command` |
+| `Promote` | Opens production. `Apply` makes the changes and stores the session with them, both or neither. `Applied` finds that record after a crash |
+| `Cleanup` | Removes a copy |
+
+`Apply` calls `Check` with the state that it found and the one that it made, before it commits. Seigo compares both with the witness. A surface that
+skips the check, or keeps no record of the session, gets `promotion_incomplete`. Seigo notices this
+**after** the surface wrote. A surface runs inside the server and is trusted like the server, so review it like the server.
+
+- The `sql` field of a change holds the text that the surface understands. It does not have to be SQL.
+- A surface takes no `invariants`, `allow_destructive`, `skip_unchanged` or `branch`. Put such checks into `Verify`.
+- It cannot be used with `verifier_url`, and a rule about SQL refuses its sessions.
+- `seigo serve` does not start if the file names a surface that the program does not have.
+
+`internal/server/shadow_surface_e2e_test.go` has a complete one in 150 lines. The package is under `internal/`, so your build has
+to be in a copy of this repository.
+
 ## What an agent's copy is
 
 - The Git clone has the target branch only, not the objects of other sessions.

@@ -641,6 +641,9 @@ func compileAPI(spec *APIRule, app config.ShadowApp, tried []Intent) (*APIRule, 
 
 // scanAll splits every change without judging it.
 func scanAll(dialect string, changes []Change) (names []string, stmts []statement, err error) {
+	if dialect == config.DriverSurface {
+		return nil, nil, errors.New("the changes of a registered surface are not SQL that Seigo can read")
+	}
 	for _, ch := range changes {
 		got, err := scanSQL(dialect, ch.SQL, func(string, []string) error { return nil })
 		if err != nil {

@@ -165,7 +165,8 @@ func (k *Kernel) settled(ctx context.Context, run store.RunRecord) {
 // once. Otherwise the lease decides: the owner can be on another host, or be
 // another part of this process.
 func Abandoned(be store.Backend, run store.RunRecord, now time.Time) bool {
-	otherPID := run.DispatchPID > 0 && run.DispatchPID != os.Getpid()
+	// The process that gave a worker its claim is not the one that holds it.
+	otherPID := run.DispatchPID > 0 && run.DispatchPID != os.Getpid() && !ofWorker(run)
 	if _, local := be.(*store.Store); local && otherPID && !processAlive(run.DispatchPID) {
 		return true
 	}
@@ -210,6 +211,10 @@ func (k *Kernel) Recover(ctx context.Context, run *store.RunRecord) error {
 	pid, now := run.DispatchPID, k.stamp()
 	why := fmt.Sprintf("The dispatching process (pid=%d) is gone or lost its claim before it recorded an outcome; the external effect is unknown", pid)
 	details := map[string]any{"stale_dispatch_pid": pid, "recovery_reason": "process_crashed_while_dispatched"}
+	if ofWorker(*run) {
+		why = fmt.Sprintf("The worker of generation %d did not settle its claim in time; the external effect is unknown", run.DispatchGeneration)
+		details = map[string]any{"recovery_reason": "worker_claim_expired"}
+	}
 	if beats {
 		silence := time.Duration(run.HeartbeatTimeoutMS) * time.Millisecond
 		why = fmt.Sprintf("No heartbeat came within %s, so the claim of generation %d ended; the external effect is unknown", silence, run.DispatchGeneration)

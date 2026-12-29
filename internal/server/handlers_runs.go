@@ -196,8 +196,32 @@ func (s *Server) approveRun(w http.ResponseWriter, r *http.Request, id string, p
 			return
 		}
 	}
+	if workerRun(*run) {
+		given, err := s.approvalOf(r.Context(), *run)
+		if err != nil {
+			s.internalError(w, "approve the run", err, nil)
+			return
+		}
+		if given != nil {
+			writeJSON(w, http.StatusConflict, map[string]any{"error": "run " + run.ID + " is approved already and waits for its worker", "run_id": run.ID})
+			return
+		}
+	}
 	approval := s.redeemApprovalToken(w, r, *run, actor, token)
 	if approval == nil {
+		return
+	}
+	if workerRun(*run) {
+		// There is nothing to send. The worker comes for the claim.
+		if err := approval.Use(*run, actor); err != nil {
+			writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error(), "run_id": run.ID})
+			return
+		}
+		if err := s.recordEffectApproval(r.Context(), *run, actor); err != nil {
+			s.internalError(w, "approve the run", err, nil)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"approved": true, "approved_by": actor, "run": redactRunRecord(*run)})
 		return
 	}
 	if isProxy {

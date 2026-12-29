@@ -1575,8 +1575,30 @@ The new reads and writes of the store move the schedules of the simulation. `sim
 reason: its control needs seeds with which an unsafe target does apply a write twice. That is so for 8 of the seeds 1 to 30, before this change and after it.
 With a safe target none of the 30 has a violation.
 
-30 mutants were added for these properties. The suite has 1,098, of which 4 need Go 1.27. `spec/` did not change, so TLC was not run
+30 mutants were added for these properties. The suite had 1,098 then, of which 4 need Go 1.27. `spec/` did not change, so TLC was not run
 again for this section.
+
+### 2.37 Effects of workers, `Do`, and custom shadow surfaces
+
+| Property | Tests | Environment | Gaps |
+| :--- | :--- | :--- | :--- |
+| **One caller gets the claim of an effect, once.** | `server.TestEffectClaimIsSingleUse` (16 callers), `…DoAtOnce` | SQLite and PostgreSQL, `-race` | One server. The compare-and-set of the store is the same as for `/proxy`, whose tests use several. |
+| **A settlement needs the owner and the generation of the claim that holds the run.** A late worker gets `lease_lost`, and a repeated settlement changes nothing. | `server.TestEffectSettleIsFenced`, `…Heartbeat` | as above | |
+| **Fence tokens grow from claim to claim of one resource**, also across runs. | `server.TestEffectFenceTokensGrow` | as above | Whether a target compares them is up to the target. |
+| **The claim and its lock outlive the server that granted them.** | `server.TestEffectClaimOutlivesTheServer`, `effectkernel.TestWorkerClaimOutlivesTheProcess` | as above; unit | No real restart of the program was run for this. |
+| **An unknown outcome is not carried out again blindly.** "Absent" counts only if the look began late enough, and permits one retry at most. | `server.TestEffectCrashAndReconcile`, `…AbsentWithoutRetry`, `…UncertainKeepsTheLock`, `effectkernel.TestAfterFinding`, `…FindingIsForOneAttempt` | as above, with a clock that the test moves; unit | The timing assumption of `provider-contracts.md` holds here too. |
+| **A probe of the target overrules the word of the caller**, which is recorded under another name. | `server.TestEffectProbeOverrulesTheCaller`, `…CrashAndReconcile` | as above | Without a probe the word of the agent settles the run. |
+| **An effect of another tenant is not found, and one of another agent is refused.** | `server.TestEffectTenantsAndAgents` | as above | |
+| **An approval counts only with its signature and for its input**, and every check is made again at the claim. | `server.TestEffectApproval`, `…ApprovalIsVerified`, `…ClaimChecksAgain` | as above; the second on SQLite | |
+| **`Do` leaves one row after a crash.** A process ends right after or right before its SQL write, and the next `Do` settles it. The receipt verifies offline. No proxy is involved. | `server.TestDoSurvivesACrash`, `…FromPython`, `…FromNode` | a real process that ends itself with `exit`, a SQLite table without a unique key (a file for Node); Go on both stores, the others on SQLite | No `SIGKILL`, and no crash between each two steps. |
+| **`Do` copes with lost requests and answers**, panics, cancelled callers and results that are no JSON. | `server.TestDoWithAFaultyNetwork`, `…Outcomes` | an HTTP client that drops them | Lost messages are tested in Go only. |
+| **`Do` follows no redirect and waits for no answer without end.** A redirect of any step sends nothing to the other server, and an answer that stalls, trickles, is empty or names no outcome ends one try. | `sdk/go.TestRedirectsAreRefused`, `…StalledAnswers`, `…UnreadableSettlements`, `…TransportOfTheOtherLanguages` | real HTTP between local servers, in Go, Python and Node | No proxy in between. A slow DNS lookup can outlast the timeout in Python. |
+| **A custom surface goes from a copy to a promotion that is bound to the witness**, and resumes after a crash. | `server.TestShadowCustomSurfaceFullStory`, `…IsBoundToTheWitness`, `…ResumesAfterCrash`, `…Discard` | a store of JSON documents in a file, written for the test | No real database besides PostgreSQL and SQLite. The crash is simulated. |
+| **A surface is not believed** when it skips the witness, keeps no record or names no state. | `shadow.TestSurfaceIsNotBelieved`, `…UnknownSurface` | unit | Seigo notices the first two after the surface wrote. |
+| **Callers that bring one new key at the same moment all get the one run.** | `store.TestAdmissionsAtOnce` | SQLite and PostgreSQL, `-race` | On PostgreSQL one of them could get an error before. |
+
+39 mutants were added for these properties, one of which needs `SEIGO_TEST_PG_DSN`. The suite has 1,137, of which 4 need Go 1.27. For this section the 266 mutants
+of the source files that changed were run, and all were killed. The other 871 were not run again. `spec/` did not change, so TLC was not run again.
 
 ## 3. Integration evidence
 

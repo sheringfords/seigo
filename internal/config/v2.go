@@ -90,6 +90,7 @@ type v2Designate struct {
 	GitHub   *v2GitHub   `yaml:"github"`
 	Postgres *v2Postgres `yaml:"postgres"`
 	HTTP     *v2HTTP     `yaml:"http"`
+	Worker   *v2Worker   `yaml:"worker"`
 }
 
 // v2Stripe lets agents create objects of one kind.
@@ -343,13 +344,13 @@ func (t v2Target) compile(where, name string, comp *compilation) (TargetConfig, 
 
 	d := t.Designate
 	set := 0
-	for _, on := range []bool{d.Stripe != nil, d.GitHub != nil, d.Postgres != nil, d.HTTP != nil} {
+	for _, on := range []bool{d.Stripe != nil, d.GitHub != nil, d.Postgres != nil, d.HTTP != nil, d.Worker != nil} {
 		if on {
 			set++
 		}
 	}
 	if set != 1 {
-		return out, fmt.Errorf("designate needs exactly one of stripe, github, postgres and http, and has %d", set)
+		return out, fmt.Errorf("designate needs exactly one of stripe, github, postgres, http and worker, and has %d", set)
 	}
 	tools := func(read, write []string) error {
 		for _, tool := range slices.Concat(read, write) {
@@ -383,6 +384,9 @@ func (t v2Target) compile(where, name string, comp *compilation) (TargetConfig, 
 			err = p.Credential.compile(&out, true)
 		}
 		note("allow_routes", "[]", "template postgres: the server is reached as MCP only, not by plain HTTP writes")
+	case d.Worker != nil:
+		comp.Templates[name] = "worker"
+		err = d.Worker.compile(&out, note)
 	case d.HTTP != nil:
 		h := d.HTTP
 		comp.Templates[name] = "http"
@@ -397,7 +401,7 @@ func (t v2Target) compile(where, name string, comp *compilation) (TargetConfig, 
 	if err != nil {
 		return out, err
 	}
-	if u, uerr := url.Parse(out.BaseURL); uerr != nil || u.User != nil || u.Host == "" {
+	if u, uerr := url.Parse(out.BaseURL); !out.Worker && (uerr != nil || u.User != nil || u.Host == "") {
 		return out, fmt.Errorf("designate.%s.url must be an http or https address without a user or password", comp.Templates[name])
 	}
 

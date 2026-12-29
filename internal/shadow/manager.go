@@ -115,7 +115,7 @@ func (m *Manager) snapshot(id string) string { return filepath.Join(m.dir(id), "
 
 // dbName is the name of a session's clone for the agent or for verification.
 func (m *Manager) dbName(app config.ShadowApp, id, use string) string {
-	if app.Database.Driver == "postgres" {
+	if app.Database.Driver != "sqlite" {
 		return "seigo_" + use + "_" + id
 	}
 	return filepath.Join(m.dir(id), map[string]string{"shadow": "agent", "verify": "server"}[use], use+".db")
@@ -274,12 +274,7 @@ func (m *Manager) create(ctx context.Context, c Caller, req CreateRequest, branc
 	}
 	if want.Database {
 		s.DatabaseDriver = app.Database.Driver
-		p, err := openBranches(app.Database, m.snapshot(s.ID))
-		if err != nil {
-			return nil, nil, err
-		}
-		s.Copies = &BranchBase{Provider: p.Kind()}
-		if s.Copies.Place, err = p.Place(); err != nil {
+		if s.Copies, err = m.copiesOf(app, s); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -356,22 +351,23 @@ func (m *Manager) build(ctx context.Context, app config.ShadowApp, s *Session, c
 		}
 	}
 	if s.Surfaces.Database {
-		db, err := openDatabase(app.Database)
+		sf, err := m.copies(app, s)
 		if err != nil {
 			return nil, err
 		}
 		// Learn now, not at promotion, that the promotion role is unusable.
-		conn, err := db.promotion(ctx)
+		p, err := sf.Promote(ctx, s.ID)
 		if err != nil {
 			return nil, err
 		}
-		conn.close()
+		p.Close()
 		if copyDB {
-			b, err := m.copyDatabase(ctx, app, s, "shadow")
+			c, err := sf.Clone(ctx, m.dbName(app, s.ID, "shadow"))
 			if err != nil {
 				return nil, err
 			}
-			access.Driver, access.Database = b.Access.Driver, b.Access.Database
+			access.Driver, access.Database = c.Driver, c.Address
+			s.Copies.Ready = true
 		}
 	}
 	return access, nil
@@ -382,9 +378,9 @@ func (m *Manager) build(ctx context.Context, app config.ShadowApp, s *Session, c
 func (m *Manager) destinations(app config.ShadowApp, on Surfaces) (map[string]string, error) {
 	out := map[string]string{}
 	if on.Database {
-		db, err := openDatabase(app.Database)
+		sf, err := m.surface(app, nil)
 		if err == nil {
-			out["database"], err = db.identity()
+			out["database"], err = sf.Place()
 		}
 		if err != nil {
 			return nil, err
@@ -460,7 +456,7 @@ func (m *Manager) removeResources(ctx context.Context, app config.ShadowApp, s *
 	if s.Surfaces.Code && app.Repository != "" {
 		errs = append(errs, reconcile.DropCandidate(ctx, app.Repository, s.ID))
 	}
-	if s.DatabaseDriver == "postgres" { // a SQLite copy is in the session directory
+	if s.DatabaseDriver != "" && s.DatabaseDriver != "sqlite" { // a SQLite copy is in the session directory
 		errs = append(errs, m.dropClones(ctx, app, s))
 	}
 	if err := os.RemoveAll(m.dir(s.ID)); err != nil {
@@ -469,13 +465,13 @@ func (m *Manager) removeResources(ctx context.Context, app config.ShadowApp, s *
 	return errors.Join(errs...)
 }
 
-// dropClones removes the PostgreSQL clones from the place that holds them.
+// dropClones removes the copies from the place that holds them.
 func (m *Manager) dropClones(ctx context.Context, app config.ShadowApp, s *Session) error {
-	p, err := m.branches(app, s)
+	sf, err := m.copies(app, s)
 	if err != nil {
 		return err
 	}
-	return errors.Join(m.dropCopy(ctx, p, s, m.dbName(app, s.ID, "shadow")), m.dropCopy(ctx, p, s, m.dbName(app, s.ID, "verify")))
+	return errors.Join(sf.Cleanup(ctx, m.dbName(app, s.ID, "shadow")), sf.Cleanup(ctx, m.dbName(app, s.ID, "verify")))
 }
 
 var errMovedDatabase = errors.New("shadow: the database, or the provider of its copies, is configured at another address than when the session was created; the copies there are neither used nor removed")
@@ -617,8 +613,10 @@ func (m *Manager) SetChanges(ctx context.Context, c Caller, id string, changes [
 				return fmt.Errorf("%w: every change needs a name", ErrInvalid)
 			}
 		}
-		if _, err := planChanges(app.Database.Driver, changes); err != nil {
-			return fmt.Errorf("%w: %w", ErrInvalid, err)
+		if app.Database.Driver != config.DriverSurface { // another surface judges them in Verify
+			if _, err := planChanges(app.Database.Driver, changes); err != nil {
+				return fmt.Errorf("%w: %w", ErrInvalid, err)
+			}
 		}
 		d, err := changesDigest(changes)
 		if err != nil {

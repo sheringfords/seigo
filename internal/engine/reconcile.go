@@ -30,7 +30,7 @@ func (e *Engine) Quiescent(ctx context.Context, run *store.RunRecord) error {
 	settled := run.State == StateReconciled
 	for _, ev := range slices.Backward(events) {
 		switch ev.EventType {
-		case proof.EventReconciled, proof.EventProbeConfirmedAbsent, proof.EventProbeConfirmedCommitted, proof.EventProbeInconclusive:
+		case proof.EventReconciled, proof.EventProbeConfirmedAbsent, proof.EventProbeConfirmedCommitted, proof.EventProbeInconclusive, proof.EventOutcomeClaimed:
 			continue
 		case proof.EventDispatched:
 			// What the dispatcher used, whatever the configuration says now.

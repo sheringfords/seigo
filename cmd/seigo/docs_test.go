@@ -15,7 +15,7 @@ import (
 func TestDocumentsAreTrue(t *testing.T) {
 	block := regexp.MustCompile("(?s)```(yaml|bash)\n(.*?)```")
 	files, commandsSeen := 0, 0
-	for _, doc := range []string{"PLAYBOOK.md", "README.md", "docs/cli.md", "docs/config-v2.md"} {
+	for _, doc := range []string{"PLAYBOOK.md", "README.md", "docs/cli.md", "docs/config-v2.md", "docs/effects-api.md"} {
 		raw, err := os.ReadFile(filepath.Join("../..", doc))
 		if err != nil {
 			t.Fatal(err)

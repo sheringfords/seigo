@@ -104,8 +104,11 @@ func (x Export) Run(run store.RunRecord, bundle proof.Bundle, session *shadow.Se
 		return nil, err
 	}
 	notClaimed = append(notClaimed, "that taint is complete: it lists the labels that the caller presented")
+	if run.Inputs["_seigo_worker"] == "true" {
+		notClaimed = append(notClaimed, "that Seigo saw the target answer: the worker that carried it out says so")
+	}
 	target, tool := "command", run.ActionName // an action of the CLI
-	for _, transport := range []string{"http:", "mcp-http:", "mcp:"} {
+	for _, transport := range []string{"http:", "mcp-http:", "mcp:", "effect:"} {
 		if rest, ok := strings.CutPrefix(run.ActionName, transport); ok {
 			if a, b, ok := strings.Cut(rest, ":"); ok && a != "" && b != "" {
 				target, tool = a, b

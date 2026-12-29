@@ -371,7 +371,7 @@ func (q RunQuery) runConditions(args *sqlArgs) string {
 		is(`runs.action_name`, q.Action)
 	}
 	if q.Target != "" { // the server names the action after the target
-		conds = append(conds, `(`+begins("http:"+q.Target+":")+` OR `+begins("mcp-http:"+q.Target+":")+`)`)
+		conds = append(conds, `(`+begins("http:"+q.Target+":")+` OR `+begins("mcp-http:"+q.Target+":")+` OR `+begins("effect:"+q.Target+":")+`)`)
 	}
 	return strings.Join(conds, ` AND `)
 }

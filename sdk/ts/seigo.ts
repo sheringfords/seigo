@@ -3,6 +3,9 @@
  * Works with Node 18+, Bun, Deno, and Vercel AI SDK tool handlers.
  */
 
+import { checkTimeout, runEffect } from "./src/effects.mjs";
+import type { EffectClaim, EffectRef, EffectResult, EffectSpec, Finding } from "./src/effects.mjs";
+
 export class SeigoError extends Error {
   constructor(
     message: string,
@@ -12,6 +15,11 @@ export class SeigoError extends Error {
   ) {
     super(message);
     this.name = "SeigoError";
+  }
+
+  /** Milliseconds until the same call can lead further, or 0. */
+  get retryAfterMs(): number {
+    return Number(this.payload.retry_after_ms ?? 0);
   }
 }
 
@@ -43,14 +51,39 @@ export class CircuitBreakerOpenError extends SeigoError {
   }
 }
 
+/** Somebody else holds the claim of an effect, or its resource. */
+export class InFlightError extends SeigoError {
+  constructor(message: string, status: number, runId?: string, payload?: Record<string, unknown>) {
+    super(message, status, runId, payload);
+    this.name = "InFlightError";
+  }
+}
+
+/** An effect did not happen, and never will under its key. */
+export class EffectFailedError extends SeigoError {
+  constructor(message: string, status: number, runId?: string, payload?: Record<string, unknown>) {
+    super(message, status, runId, payload);
+    this.name = "EffectFailedError";
+  }
+}
+
+const effectErrors = {
+  failed: EffectFailedError, uncertain: UncertainError, approval: ApprovalRequiredError, in_flight: InFlightError,
+  circuit: CircuitBreakerOpenError, denied: PolicyDeniedError, other: SeigoError,
+};
+
 // token is the agent's token. Give a client an operator's token only in a program
 // that no agent controls: it can approve calls. A token is not sent in clear text
 // to another machine, and fetch drops it when a redirect leaves the origin.
+// A redirect ends a request of do with an error, and so does effectTimeoutMs (30 seconds
+// by default). It has to be longer than a claim may wait in line at the server.
 export class SeigoClient {
   private readonly baseUrl: string;
+  private readonly effectTimeoutMs: number;
   readonly #token?: string;
 
-  constructor(baseUrl = "http://127.0.0.1:7700", { token }: { token?: string } = {}) {
+  constructor(baseUrl = "http://127.0.0.1:7700", { token, effectTimeoutMs = 30_000 }: { token?: string; effectTimeoutMs?: number } = {}) {
+    this.effectTimeoutMs = checkTimeout(effectTimeoutMs);
     this.baseUrl = baseUrl.replace(/\/+$/, "");
     const { protocol, hostname } = new URL(baseUrl);
     if (token && protocol !== "https:" && !/^(localhost|127(\.\d+){3}|\[::1\])$/.test(hostname)) {
@@ -59,21 +92,32 @@ export class SeigoClient {
     this.#token = token;
   }
 
+  private send(
+    method: string,
+    path: string,
+    body?: Record<string, unknown>,
+    extraHeaders?: Record<string, string>,
+    init?: RequestInit,
+  ): Promise<Response> {
+    const headers: Record<string, string> = { Accept: "application/json", ...extraHeaders };
+    if (this.#token) headers.Authorization = `Bearer ${this.#token}`;
+    if (body !== undefined) headers["Content-Type"] = "application/json";
+
+    return fetch(`${this.baseUrl}/${path.replace(/^\/+/, "")}`, {
+      ...init,
+      method,
+      headers,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+  }
+
   private async request(
     method: string,
     path: string,
     body?: Record<string, unknown>,
     extraHeaders?: Record<string, string>,
   ): Promise<{ status: number; data: Record<string, unknown> }> {
-    const headers: Record<string, string> = { Accept: "application/json", ...extraHeaders };
-    if (this.#token) headers.Authorization = `Bearer ${this.#token}`;
-    if (body !== undefined) headers["Content-Type"] = "application/json";
-
-    const res = await fetch(`${this.baseUrl}/${path.replace(/^\/+/, "")}`, {
-      method,
-      headers,
-      body: body !== undefined ? JSON.stringify(body) : undefined,
-    });
+    const res = await this.send(method, path, body, extraHeaders);
     const text = await res.text();
     let data: Record<string, unknown> = {};
     try {
@@ -111,6 +155,31 @@ export class SeigoClient {
       throw new SeigoError(`seigo proxy HTTP ${status}`, status, runId, data);
     }
     return data;
+  }
+
+  /**
+   * Carry out an effect once for `key` that Seigo cannot send itself: a SQL statement,
+   * an RPC, a message to a queue. `fn` runs only under a claim. Any error but NotApplied
+   * means that the outcome is unknown. If an earlier attempt ended without an outcome,
+   * `probe` says what became of it before anything is done again. Without it the server
+   * decides alone.
+   */
+  async do<T>(
+    key: string,
+    fn: (claim: EffectClaim) => Promise<T> | T,
+    probe: ((ref: EffectRef) => Promise<Finding> | Finding) | undefined | null,
+    effect: EffectSpec,
+  ): Promise<EffectResult<T>> {
+    return runEffect<T>(
+      (path, body, init) => this.send("POST", `/v1/effects/${path}`, body, {}, init),
+      this.effectTimeoutMs,
+      (kind, message, status, data, cause) => {
+        const err = new effectErrors[kind](message, status, typeof data.run_id === "string" ? data.run_id : undefined, data);
+        if (cause !== undefined) (err as { cause?: unknown }).cause = cause;
+        return err;
+      },
+      key, fn, probe, effect,
+    );
   }
 
   // deep adds counts, the circuit breaker and secret references, and needs an
@@ -154,3 +223,6 @@ export function seigoGuard<TArgs extends unknown[]>(
 
 export {canonical_key, downstream_idempotency_key, encode_fence_token,
   parse_fence_token, jcs, strict_loads, verify_receipt} from "./src/protocol.mjs";
+
+export { NotApplied } from "./src/effects.mjs";
+export type { EffectClaim, EffectRef, EffectResult, EffectSpec, Finding } from "./src/effects.mjs";

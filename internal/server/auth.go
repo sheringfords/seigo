@@ -373,9 +373,15 @@ func (s *Server) proxyRunTarget(run store.RunRecord) (targetName string, isProxy
 	if _, ok := s.cfg.Targets[targetName]; !ok {
 		return "", false, true
 	}
+	if workerRun(run) != s.cfg.Targets[targetName].Worker {
+		return "", false, true
+	}
 	prefix := "http:" + targetName + ":"
 	if run.Inputs["_seigo_is_mcp"] == "true" {
 		prefix = "mcp-http:" + targetName + ":"
+	}
+	if workerRun(run) {
+		prefix = "effect:" + targetName + ":"
 	}
 	if !strings.HasPrefix(run.ActionName, prefix) {
 		return "", false, true

@@ -65,6 +65,12 @@ func (s *Server) registerRoutes() {
 	s.on(laneCaller, "POST /v1/runs/{id}/approval-token", s.handleApprovalToken)
 	s.on(laneCaller, "POST /v1/runs/{id}/reconcile", s.handleReconcileRun)
 	s.on(laneCaller, "POST /v1/runs/{id}/heartbeat", s.handleHeartbeat)
+	// The first two can have a large body or wait for a lock, and take a slot of the
+	// data lane once the body is there. A settlement ends such a wait, so it has none.
+	s.on(laneNone, "POST /v1/effects/prepare", s.handleEffectPrepare)
+	s.on(laneNone, "POST /v1/effects/{id}/claim", s.handleEffectClaim)
+	s.on(laneCaller, "POST /v1/effects/{id}/settle", s.handleEffectSettle)
+	s.on(laneProbe, "POST /v1/effects/{id}/reconcile", s.handleEffectReconcile)
 	s.on(laneProbe, "POST /v1/runs/{id}/probe", s.handleProbeRun)
 	s.on(laneCaller, "GET /v1/runs/{id}/proof", s.handleProofRun)
 	s.on(laneCaller, "GET /v1/runs/{id}/receipt", s.handleReceiptRun)

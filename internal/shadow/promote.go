@@ -169,7 +169,7 @@ func (p *promotion) run(ctx context.Context) error {
 	attempted := s.PlannedCommit != "" || s.Committing || s.Dispatching
 	early := func(err error) error {
 		if attempted {
-			return p.unknown(err)
+			return unknown(err)
 		}
 		return refuse(err)
 	}
@@ -179,7 +179,7 @@ func (p *promotion) run(ctx context.Context) error {
 	// Never look for, or continue, a promotion at another address.
 	if err := p.checkDestinations(); err != nil {
 		if changed, qerr := p.maybeChanged(ctx); changed || qerr != nil {
-			return p.unknown(errors.Join(err, qerr))
+			return unknown(errors.Join(err, qerr))
 		}
 		return refuse(err)
 	}
@@ -188,32 +188,25 @@ func (p *promotion) run(ctx context.Context) error {
 	if s.PlannedCommit != "" {
 		var err error
 		if codeDone, err = p.codeLanded(ctx); err != nil {
-			return p.unknown(err)
+			return unknown(err)
 		}
 	}
-	var conn *dbConn
+	var db SurfacePromotion
 	hasDB := s.Surfaces.Database && len(s.Changes) > 0
 	if hasDB {
-		db, err := openDatabase(p.app.Database)
+		sf, err := m.surface(p.app, s)
 		if err == nil {
-			conn, err = db.promotion(ctx)
+			db, err = sf.Promote(ctx, s.ID)
 		}
 		if err != nil {
-			return early(err)
-		}
-		defer conn.close()
-		// An earlier attempt that still works there could commit after the next
-		// question, so keep it out from here until the promotion is over.
-		unlock, err := conn.lockSession(ctx, s.ID)
-		if err != nil {
-			if errors.Is(err, ErrIncomplete) {
+			if errors.Is(err, ErrIncomplete) { // an earlier attempt is still at work
 				return err
 			}
 			return early(err)
 		}
-		defer unlock()
-		if dbDone, err = conn.applied(ctx, s.ID, w.ChangesDigest); err != nil {
-			return p.unknown(err)
+		defer db.Close()
+		if dbDone, err = db.Applied(ctx, w.ChangesDigest); err != nil {
+			return unknown(err)
 		}
 	}
 	p.started = codeDone || dbDone
@@ -223,7 +216,7 @@ func (p *promotion) run(ctx context.Context) error {
 		for _, in := range s.Intents {
 			_, ok, err := m.Started(ctx, s.CreatedBy, s.Tenant, in)
 			if err != nil {
-				return p.unknown(err)
+				return unknown(err)
 			}
 			p.started = p.started || ok
 		}
@@ -238,7 +231,7 @@ func (p *promotion) run(ctx context.Context) error {
 			return err
 		}
 		if p.started {
-			return p.unknown(err)
+			return unknown(err)
 		}
 		return refuse(err)
 	}
@@ -246,7 +239,7 @@ func (p *promotion) run(ctx context.Context) error {
 		if !hasDB {
 			return nil
 		}
-		return p.promoteDatabase(ctx, conn, dbDone)
+		return p.promoteDatabase(ctx, db, dbDone)
 	}
 	if s.Surfaces.Code && !codeDone {
 		// The database goes first, so that code never runs before the columns that
@@ -262,7 +255,7 @@ func (p *promotion) run(ctx context.Context) error {
 				landed, rerr = p.codeLanded(ctx)
 			}
 			if rerr != nil {
-				return p.unknown(errors.Join(err, rerr))
+				return unknown(errors.Join(err, rerr))
 			}
 			if !landed {
 				return stop(err)
@@ -307,7 +300,7 @@ func (p *promotion) maybeChanged(ctx context.Context) (bool, error) {
 }
 
 // unknown is for errors that leave open whether production changed.
-func (p *promotion) unknown(err error) error { return fmt.Errorf("%w: %w", ErrIncomplete, err) }
+func unknown(err error) error { return fmt.Errorf("%w: %w", ErrIncomplete, err) }
 
 // record saves progress that recovery depends on, before the step it is about.
 func (p *promotion) record(ctx context.Context, fn func(*Session)) error {
@@ -429,14 +422,11 @@ func (p *promotion) checkBase(ctx context.Context) error {
 	return nil
 }
 
-// promoteDatabase runs both phases of the change. done says that the first one
-// is committed already.
-func (p *promotion) promoteDatabase(ctx context.Context, conn *dbConn, done bool) error {
-	m, s := p.m, p.s
-	plan, err := planChanges(conn.dialect, s.Changes)
-	if err != nil {
-		return err
-	}
+// promoteDatabase has the surface apply exactly the changes that the witness
+// covers. done says that production holds them already; a surface may still have
+// work left that follows its commit.
+func (p *promotion) promoteDatabase(ctx context.Context, db SurfacePromotion, done bool) error {
+	m, s, w := p.m, p.s, p.s.Witness
 	if !done {
 		if !p.started { // otherwise the branch moved because the code landed
 			if err := p.checkBase(ctx); err != nil {
@@ -448,23 +438,30 @@ func (p *promotion) promoteDatabase(ctx context.Context, conn *dbConn, done bool
 		if err := p.record(ctx, func(cur *Session) { cur.Committing = true }); err != nil {
 			return err
 		}
-		if err := p.transact(ctx, conn, plan.tx); err != nil {
+	}
+	err := db.Apply(ctx, Candidate{Session: s.ID, Changes: s.Changes, ChangesDigest: w.ChangesDigest, Slow: p.unlimited,
+		Check: func(before, after string) error {
+			if before != w.SchemaBefore {
+				return errors.New("production changed since the copy was made; create a new session")
+			}
+			if after != w.SchemaAfter {
+				return errors.New("the changes had another effect than on the copy")
+			}
+			return nil
+		}})
+	if err != nil {
+		if errors.Is(err, errCrashed) || errors.Is(err, ErrIncomplete) {
 			return err
 		}
-		p.started = true
-		if m.crashAt("after-transaction") {
-			return errCrashed
+		// Ask production whether the changes landed in spite of the error.
+		landed, aerr := db.Applied(ctx, w.ChangesDigest)
+		if aerr != nil {
+			return unknown(errors.Join(err, aerr))
 		}
-	}
-	builds := func(ctx context.Context) error { return conn.promoteOnline(ctx, plan.online, s.Witness.Online) }
-	if len(plan.online) == 0 {
-		err = builds(ctx)
-	} else {
-		err = p.unlimited(ctx, builds)
-	}
-	if err != nil {
+		p.started = p.started || landed
 		return err
 	}
+	p.started = true
 	if m.crashAt("after-database") {
 		return errCrashed
 	}
@@ -477,10 +474,10 @@ func (p *promotion) promoteDatabase(ctx context.Context, conn *dbConn, done bool
 func (p *promotion) unlimited(ctx context.Context, builds func(context.Context) error) error {
 	// Whoever took the claim over may have settled the session meanwhile.
 	if err := p.renew(ctx); err != nil {
-		return p.unknown(err)
+		return unknown(err)
 	}
 	if !p.clock.Stop() {
-		return p.unknown(context.DeadlineExceeded)
+		return unknown(context.DeadlineExceeded)
 	}
 	build, cancel := context.WithCancelCause(context.WithoutCancel(ctx))
 	stop, stopped := make(chan struct{}), make(chan struct{})
@@ -519,7 +516,7 @@ func (p *promotion) unlimited(ctx context.Context, builds func(context.Context) 
 	}
 	p.clock.Reset(p.limit)
 	if err != nil {
-		return p.unknown(err)
+		return unknown(err)
 	}
 	return nil
 }
@@ -539,11 +536,11 @@ func (p *promotion) renew(ctx context.Context) error {
 }
 
 // transact commits the first phase together with its marker row, or nothing.
-func (p *promotion) transact(ctx context.Context, conn *dbConn, steps []step) error {
+func (p *sqlPromotion) transact(ctx context.Context, conn *dbConn, steps []step) error {
 	applyErr := p.applyToProduction(ctx, conn, steps)
 	if applyErr == nil {
 		if err := conn.commit(ctx); err != nil {
-			return p.unknown(err) // it may have committed: the marker row tells
+			return unknown(err) // it may have committed: the marker row tells
 		}
 		return nil
 	}
@@ -552,10 +549,11 @@ func (p *promotion) transact(ctx context.Context, conn *dbConn, steps []step) er
 	done, err := conn.applied(ctx, p.s.ID, p.s.Witness.ChangesDigest)
 	switch {
 	case err != nil:
-		return p.unknown(errors.Join(applyErr, err))
+		return unknown(errors.Join(applyErr, err))
 	case done:
 		return nil
 	}
+	p.refused = true
 	return databaseBusy(applyErr)
 }
 
@@ -572,7 +570,7 @@ func databaseBusy(err error) error {
 // applyToProduction applies the verified changes in an open transaction and
 // repeats the checks on production's own rows, which may differ from the
 // snapshot by now.
-func (p *promotion) applyToProduction(ctx context.Context, conn *dbConn, steps []step) error {
+func (p *sqlPromotion) applyToProduction(ctx context.Context, conn *dbConn, steps []step) error {
 	w, cfg := p.s.Witness, p.app.Database
 	if err := conn.begin(ctx); err != nil {
 		return err
@@ -695,7 +693,7 @@ func (p *promotion) dispatch(ctx context.Context) (complete bool, err error) {
 		return err
 	}
 	if err := save(); err != nil { // before the first call can have an effect
-		return false, p.unknown(err)
+		return false, unknown(err)
 	}
 	if m.crashAt("before-api") {
 		return false, errCrashed
@@ -703,7 +701,7 @@ func (p *promotion) dispatch(ctx context.Context) (complete bool, err error) {
 	ops := make([]string, len(s.Intents))
 	for i, in := range s.Intents {
 		if ops[i], err = in.operation(); err != nil {
-			return false, p.unknown(err)
+			return false, unknown(err)
 		}
 	}
 	for i, in := range s.Intents {
@@ -716,7 +714,7 @@ func (p *promotion) dispatch(ctx context.Context) (complete bool, err error) {
 			err = m.checkIntentRules(ctx, p.app, s, in)
 		}
 		if err != nil {
-			return false, p.unknown(fmt.Errorf("API call %d: %w", in.Seq, err))
+			return false, unknown(fmt.Errorf("API call %d: %w", in.Seq, err))
 		}
 		res := m.Dispatch(WithOrigin(ctx, Origin{Session: s.ID}), s.CreatedBy, s.Tenant, s.CreatorEnrollment, in)
 		res.Seq, res.Target, res.Key, res.Operation = in.Seq, in.Target, in.Key, ops[i]
@@ -731,7 +729,7 @@ func (p *promotion) dispatch(ctx context.Context) (complete bool, err error) {
 			return false, save()
 		}
 		if err := save(); err != nil {
-			return false, p.unknown(err)
+			return false, unknown(err)
 		}
 		if res.Outcome != OutcomeSucceeded {
 			return false, fmt.Errorf("%w: API call %d (%s): %s", ErrIncomplete, in.Seq, in.Target, res.Detail)
@@ -784,7 +782,7 @@ func (p *promotion) conclude(ctx context.Context, l landed, complete bool) error
 		r.Signature, err = signWith(m.Identity.Key(), d, nil)
 	}
 	if err != nil {
-		return p.unknown(err)
+		return unknown(err)
 	}
 	err = m.change(ctx, s.ID, p.nonce, func(cur *Session) error {
 		cur.State, cur.Op, cur.Receipt, cur.Steward = StatePromoted, nil, r, p.steward
@@ -799,7 +797,7 @@ func (p *promotion) conclude(ctx context.Context, l landed, complete bool) error
 		return m.event(cur, kind, p.steward, text, details)
 	})
 	if err != nil {
-		return p.unknown(err)
+		return unknown(err)
 	}
 	return nil
 }

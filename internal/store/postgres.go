@@ -147,8 +147,10 @@ INSERT INTO runs (
 	return true, insertAwakeable(ctx, pgShadowTx{tx}, r)
 }
 
+// It names no index: a key is unique in two of them, and a run that arrives at the same
+// moment may violate either.
 const keepExistingRun = `
-ON CONFLICT (idempotency_key) DO NOTHING`
+ON CONFLICT DO NOTHING`
 
 func (p *PostgresStore) CreateRun(ctx context.Context, r RunRecord) error {
 	return pgx.BeginFunc(ctx, p.pool, func(tx pgx.Tx) error {

@@ -36,7 +36,7 @@ shadow:
 
 `shadow` has the same fields as in version 1. `database.branch` selects how the copies of a PostgreSQL
 database are made (`dump`, `pg_template` or `neon`), see
-[database changes](shadow-databases.md#how-the-copies-are-made). `verifier_test_paths` lists the tests
+[database changes](shadow-databases.md#how-the-copies-are-made). `driver: surface` takes [a database of another kind](shadow-databases.md#a-database-of-another-kind). `verifier_test_paths` lists the tests
 that no candidate may change, and `verifier_absent_test_paths` those that none may add, see [protected tests](shadow-rules.md#tests-that-the-candidate-cannot-change).
 
 ## Agents and operators
@@ -73,6 +73,7 @@ the policy. And an agent that holds a credential itself does not need Seigo to u
 | `github` | `repo` (required), `operations` (`comment`, `issue`, `pr`, `release`, `merge`), `token`, `reads`, `url` | Those operations in that one repository |
 | `postgres` | `url` of the MCP server in front of the database (required), `read_tools`, `write_tools`, `credential` | The listed tools, by MCP only |
 | `http` | `url` (required), `read_tools`, `write_tools`, `credential`, `reads` | The listed tools, and the routes under `allow` |
+| `worker` | `actions` (required) | The listed actions, which a program of yours carries out under a claim. Seigo sends nothing there. See [the effects API](effects-api.md) |
 
 Unless the file says otherwise:
 
