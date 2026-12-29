@@ -60,14 +60,7 @@ func runAnchor(args []string, stdout, stderr io.Writer) int {
 		if keys == nil {
 			return usage()
 		}
-		log, err := openAnchorLog(rest, keys, stderr)
-		if err != nil {
-			fmt.Fprintf(stderr, "ANCHOR LOG REFUSED: %v\n", err)
-			return 1
-		}
-		head := log.Head()
-		fmt.Fprintf(stdout, "ANCHOR LOG VERIFIED\n  Log:    %s\n  Epochs: %d\n  Head:   %s\n", head.Scope, head.Epoch, head.Digest)
-		return 0
+		return checkAnchorLog(rest, keys, stdout, stderr)
 	case "publish", "prove":
 		if (args[0] == "publish") == (*file == "" && *target == "") || (args[0] == "prove") != (len(rest) == 1) || len(rest) > 1 {
 			return usage()
@@ -173,6 +166,17 @@ func runAnchors(ctx context.Context, be store.Backend, id *proof.Identity, ancho
 			return
 		}
 	}
+}
+
+func checkAnchorLog(files []string, keys *proof.Keyring, stdout, stderr io.Writer) int {
+	log, err := openAnchorLog(files, keys, stderr)
+	if err != nil {
+		fmt.Fprintf(stderr, "ANCHOR LOG REFUSED: %v\n", err)
+		return 1
+	}
+	head := log.Head()
+	fmt.Fprintf(stdout, "ANCHOR LOG VERIFIED\n  Log:    %s\n  Epochs: %d\n  Head:   %s\n", head.Scope, head.Epoch, head.Digest)
+	return 0
 }
 
 // openAnchorLog joins the logs in files, which can be copies from several places,

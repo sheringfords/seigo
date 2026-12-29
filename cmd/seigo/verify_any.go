@@ -1,15 +1,18 @@
 package main
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
+	"regexp"
 	"strings"
 
 	"github.com/sheringfords/seigo/internal/proof"
+	"github.com/sheringfords/seigo/internal/protocol"
 	"github.com/sheringfords/seigo/internal/shadow"
 	"github.com/sheringfords/seigo/internal/witness"
 )
@@ -83,9 +86,28 @@ func (k *verifyKeys) keyring(historyFile string) (*proof.Keyring, error) {
 	return h.Keyring()
 }
 
-// verify checks an Execution Witness or a shadow receipt.
-func (k *verifyKeys) verify(kind, file string) int {
-	if kind == "receipt" {
+// verify checks what is not a proof bundle.
+func (k *verifyKeys) verify(kind, file string, ring *proof.Keyring, requireTerminal bool) int {
+	switch kind {
+	case kindProbePack:
+		if ring != nil {
+			fmt.Fprintln(os.Stderr, "error: a probe pack is tried on lying answers and has no signature; its attestation is checked when seigo.yaml is loaded")
+			return 2
+		}
+		return cmdProbe([]string{"verify", file})
+	case kindAnchorLog:
+		if ring == nil {
+			fmt.Fprintln(os.Stderr, "error: an anchor log needs a --key or --key-history that you got from the operator")
+			return 2
+		}
+		return checkAnchorLog([]string{file}, ring, os.Stdout, os.Stderr)
+	case kindExecutionReceipt:
+		if ring == nil {
+			fmt.Fprintln(os.Stderr, "error: --require-terminal needs a --key or --key-history that you got from the operator")
+			return 2
+		}
+		return verifyReceipt(file, k.events(), requireTerminal)
+	case "receipt":
 		if len(k.paths) != 1 || len(k.pins) > 0 {
 			fmt.Fprintln(os.Stderr, "error: a shadow receipt needs one --key <signing.pub>")
 			return 2
@@ -126,21 +148,39 @@ func (k *verifyKeys) witnessPins() witnessPins {
 	return pins
 }
 
-// evidenceKind tells what a file claims to be: "witness", "receipt" (or a
-// session with one) or "proof". The check that follows does not trust it.
+const (
+	kindExecutionReceipt = "execution receipt"
+	kindAnchorLog        = "anchor log"
+	kindProbePack        = "probe pack"
+)
+
+var probePackLine = regexp.MustCompile(`(?m)^schema:\s*["']?seigo\.probe-pack\.v`)
+
+// evidenceKind tells what a file claims to be: "witness", "receipt" of a shadow
+// session (or a session with one), one of the kinds above, or "proof". The check
+// that follows does not trust it.
 func evidenceKind(raw []byte) string {
+	if probePackLine.Match(raw) {
+		return kindProbePack
+	}
+	if recs, _, err := proof.ReadAnchorLog(bytes.NewReader(raw)); err == nil && len(recs) > 0 {
+		return kindAnchorLog
+	}
 	var top struct {
-		Schema      string          `json:"schema"`
-		Type        string          `json:"_type"`
-		PayloadType string          `json:"payloadType"`
-		Receipt     json.RawMessage `json:"receipt"`
-		App         string          `json:"app"`
+		SchemaVersion string          `json:"schema_version"`
+		Schema        string          `json:"schema"`
+		Type          string          `json:"_type"`
+		PayloadType   string          `json:"payloadType"`
+		Receipt       json.RawMessage `json:"receipt"`
+		App           string          `json:"app"`
 	}
 	switch _ = json.Unmarshal(raw, &top); {
 	case top.Schema == witness.Schema, top.Type != "", top.PayloadType != "":
 		return "witness"
 	case top.Schema == shadow.ReceiptSchema, len(top.Receipt) > 0 && top.App != "":
 		return "receipt"
+	case top.SchemaVersion == protocol.ReceiptSchemaVersion:
+		return kindExecutionReceipt
 	}
 	return "proof"
 }

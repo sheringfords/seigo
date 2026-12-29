@@ -14,6 +14,9 @@ against the real system.
 | A model that writes programs which call tools (code mode, programmatic tool calling) | [Code mode](code-mode.md): `seigo codemode serve` |
 | Temporal, Restate or another durable workflow engine | [Workflow engines](workflow-engines.md): Python, TypeScript and Go helpers |
 | A fuzzer, property tests, a static analyzer, an agent that tests | [Test evidence](test-evidence.md): `seigo evidence`, `evidence:` in a shadow app |
+| Any HTTP API or MCP server over HTTP | No adapter: a target in [`seigo.yaml`](../config-v2.md) |
+| An agent that uses a computer | An [example](../../examples/computer-use-mcp/README.md) with blocked apps, approved clicks and a call budget |
+| A risk classifier of your own | `risk_classifier_url` in `seigo.yaml`. It can make a decision stricter, never looser |
 | vLLM or SGLang behind your agents | [Inference](inference.md): `seigo inference serve`, opt-in |
 
 ## What a caller must do with each outcome

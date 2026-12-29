@@ -516,12 +516,12 @@ func (k *keyFiles) Set(path string) error {
 	return nil
 }
 
-// cmdVerify checks a proof bundle, an Execution Witness or a shadow receipt
-// offline. A run's ID stands for its record in the local state directory, and a
+// cmdVerify checks any evidence offline: a proof bundle, an Execution Witness, a
+// shadow or an execution receipt, an anchor log or a probe pack. A run's ID stands for its record in the local state directory, and a
 // session's ID runs the session's checks on its server.
 func cmdVerify(args []string) int {
 	usage := func() int {
-		fmt.Fprintln(os.Stderr, "usage: seigo verify <proof.json | witness.json | receipt.json | run-id | session> [--key <signing.pub | key_id=base64>]... [--key-history <keys.json>] [--merkle attestation.json] [--merkle-head <hex>] [--anchor <log>]... [--anchor-proof <file>] [--bundle <proof.json>]")
+		fmt.Fprintln(os.Stderr, "usage: seigo verify <proof.json | witness.json | receipt.json | anchor.log | probe-pack.yaml | run-id | session> [--key <signing.pub | key_id=base64>]... [--key-history <keys.json>] [--merkle attestation.json] [--merkle-head <hex>] [--anchor <log>]... [--anchor-proof <file>] [--bundle <proof.json>] [--require-terminal]")
 		return 2
 	}
 	vfs := flag.NewFlagSet("verify", flag.ContinueOnError)
@@ -535,6 +535,7 @@ func cmdVerify(args []string) int {
 	var anchorLogs inputList
 	vfs.Var(&anchorLogs, "anchor", "anchor log that must have every event (repeat for copies from several places)")
 	anchorProof := vfs.String("anchor-proof", "", "what seigo anchor prove printed for the run")
+	requireTerminal := vfs.Bool("require-terminal", false, "refuse an execution receipt of a run that has not ended")
 	bundleFile := vfs.String("bundle", "", "proof bundle of the run, to check a witness against --anchor")
 	files, err := parseAround(vfs, args)
 	if err != nil {
@@ -586,7 +587,15 @@ func cmdVerify(args []string) int {
 			return 1
 		}
 	}
-	if kind := evidenceKind(data); kind != "proof" {
+	kind := evidenceKind(data)
+	if kind == kindExecutionReceipt && ring == nil && !*requireTerminal {
+		kind = "proof" // its events, against the key that it brings along
+	}
+	if *requireTerminal && kind != kindExecutionReceipt {
+		fmt.Fprintln(os.Stderr, "error: --require-terminal is for an execution receipt")
+		return 2
+	}
+	if kind != "proof" {
 		if *merklePath != "" {
 			fmt.Fprintln(os.Stderr, "error: --merkle is for a proof bundle")
 			return 2
@@ -598,7 +607,7 @@ func cmdVerify(args []string) int {
 			}
 			return trusted.verifyAnchored(data, *bundleFile, ring, anchored)
 		}
-		return trusted.verify(kind, files[0])
+		return trusted.verify(kind, files[0], ring, *requireTerminal)
 	}
 	var bundle proof.Bundle
 	if err := json.Unmarshal(data, &bundle); err != nil {
@@ -704,6 +713,7 @@ func cmdProxy(args []string) int {
 		fmt.Fprintf(os.Stderr, "error: invalid --timeout %q\n", *timeoutStr)
 		return 2
 	}
+	fmt.Fprintln(os.Stderr, legacyStdio)
 
 	wd := workDir()
 	cfgPath := filepath.Join(wd, config.DefaultConfigFile)
@@ -1025,6 +1035,9 @@ func cmdDoctor(args []string) int {
 	return 1
 }
 
+// legacyStdio is said by seigo proxy and seigo wrap, on standard error.
+const legacyStdio = "note: seigo proxy and seigo wrap are kept for older setups: they run as the agent's user and know no grants. For new ones use seigo serve, and seigo connect --stdio in the harness"
+
 func cmdWrap(args []string) int {
 	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
 		fmt.Fprintln(os.Stderr, "usage: seigo wrap <claude|codex|cursor|generic> [--scope <name>] [--state <dir>] [--read-only-tools t1,t2] [--policy-default deny|require_approval|allow] -- <mcp-cmd> [args...]")
@@ -1044,6 +1057,7 @@ func cmdWrap(args []string) int {
 		fmt.Fprintln(os.Stderr, "usage: seigo wrap <claude|codex|cursor|generic> [--scope <name>] [--state <dir>] -- <mcp-cmd> [args...]")
 		return 2
 	}
+	fmt.Fprintln(os.Stderr, legacyStdio)
 
 	serverName := strings.TrimSpace(*scope)
 	if serverName == "" {
@@ -1151,6 +1165,7 @@ func cmdServe(args []string) int {
 	trustUpstreamTLS := fs.Bool("trust-upstream-tls", false, "allow plain HTTP on an address that is not loopback: you vouch that a proxy in front ends TLS and that nothing else reaches the address")
 	agentUser := fs.String("agent-uid", "", "OS user (uid or name) that agents run as, to warn when this server shares it")
 	checkpointPath := fs.String("authority-checkpoint", "", "file outside the database, and outside its backups, that shows when the database was restored from a backup")
+	rotateIncarnation := fs.Bool("rotate-incarnation", false, "begin a new authority incarnation at this start, also after a clean stop: every lease, approval token and awakeable from before ends")
 	acceptRestored := fs.Uint64("accept-restored-database", 0, "start once with a database that is behind its --authority-checkpoint; the value is in the error message")
 	allowShell := fs.Bool("allow-shell-actions", false, "let the HTTP approve, probe, repair and compensate routes execute configured shell actions on this host (NOT sandboxed; no credential isolation)")
 	appaBits := fs.Int64("appa-default-budget-bits", ifc.DefaultBudgetBits, "bits that one principal's child scopes may let through, for good, without an operator's grant (overrides appa_budget_bits; 0: none)")
@@ -1312,6 +1327,9 @@ func cmdServe(args []string) int {
 	reach.warn(os.Stderr)
 	warnSecretFlags(fs, resolveDSNFlag(*dsnFlag), os.Stderr)
 	warnUndecided(cfg)
+	if !*insecureLocalDev { // there nobody has a name to grant anything to
+		warnOpenGrants(cfg)
+	}
 
 	res := statedir.Resolve(wd, resolveStateFlag(*stateFlag))
 	id, _, err := openIdentity(res.Dir)
@@ -1380,11 +1398,18 @@ func cmdServe(args []string) int {
 			return 2
 		}
 	}
-	// Leases and approval tokens from before this start end here.
+	// Leases and approval tokens from before this start end here, unless the last stop
+	// was clean and the checkpoint shows that the database is as it was left.
 	auth := authority.New(be, *checkpointPath, nil)
+	auth.Rotate = *rotateIncarnation
 	if err := auth.Start(ctx, *acceptRestored); err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		return 1
+	}
+	if life, why := auth.Started(); why == "" {
+		fmt.Fprintf(os.Stderr, "Authority incarnation %d goes on after a clean stop\n", life.Number)
+	} else {
+		fmt.Fprintf(os.Stderr, "Authority incarnation %d is new (%s): issue leases and approval tokens again\n", life.Number, why)
 	}
 	srv := server.New(server.Options{
 		Authority:     auth,
@@ -1439,12 +1464,22 @@ func cmdServe(args []string) int {
 			}
 		}
 	}()
+	drained := false // everything that spends has ended, and the database is sound
 	defer func() {
 		cancelMaintenance()
 		select {
 		case <-maintenanceDone:
 		case <-time.After(3 * time.Second): // a database that does not answer
 			fmt.Fprintln(os.Stderr, "warning: the maintenance sweep did not end in time")
+			return
+		}
+		if !drained {
+			return
+		}
+		stopCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		if err := auth.Stop(stopCtx); err != nil {
+			fmt.Fprintf(os.Stderr, "warning: the clean stop is not on record, so the next start ends all leases and approval tokens: %v\n", err)
 		}
 	}()
 	if len(anchors) > 0 {
@@ -1480,15 +1515,19 @@ func cmdServe(args []string) int {
 	stopped := make(chan struct{})
 	go func() {
 		defer close(stopped)
+		sound := true
 		select {
 		case <-ctx.Done():
 		case <-poisoned:
+			sound = false
 			fmt.Fprintln(os.Stderr, "error: a sync of the database to disk failed; stopping. Check the disk and start again: the next start reads back what is on it")
 		}
 		stop() // a second signal ends the process at once
 		if err := srv.Shutdown(httpSrv, *drainTimeout); err != nil {
 			fmt.Fprintf(os.Stderr, "warning: shutdown: %v\n", err)
+			sound = false
 		}
+		drained = sound
 	}()
 	// Before the store closes: calls in flight and the last records are written.
 	defer func() {
@@ -1727,6 +1766,12 @@ func cmdQuarantine(args []string) int {
 
 // warnUndecided tells an operator whose file is from before policy.default what
 // it now means.
+func warnOpenGrants(cfg *config.Config) {
+	if open := cfg.OpenToEveryAgent(); len(open) > 0 {
+		fmt.Fprintf(os.Stderr, "warning: seigo.yaml grants nothing, so every agent token reaches %s. List who may reach what under agent_targets: and agent_apps:, or use a version 2 file (seigo config explain)\n", strings.Join(open, ", "))
+	}
+}
+
 func warnUndecided(cfg *config.Config) {
 	if open := cfg.UndecidedDefaults(); len(open) > 0 {
 		fmt.Fprintf(os.Stderr, "warning: no policy.default for %s: a write there that no rule allows is refused. Set policy.default to deny to confirm that, to require_approval, or to allow\n", strings.Join(open, ", "))

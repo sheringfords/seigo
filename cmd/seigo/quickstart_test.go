@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -51,11 +52,12 @@ func freeAddrPair(t *testing.T) (string, string) {
 	return l1.Addr().String(), l2.Addr().String()
 }
 
-// The commands of the README's Quickstart, from "Do it yourself" to the
-// receipt, as one shell session with the real program. Only the two ports are
-// others, so that the test can run beside a real server.
+// The two blocks of the README's Quickstart, as one shell session with the real
+// program. Only the ports are others, so that the test can run beside a real server,
+// and the program is built here instead of downloaded. Between the blocks a harness
+// does what .mcp.json says.
 func TestREADMEQuickstart(t *testing.T) {
-	for _, tool := range []string{"sh", "curl", "openssl", "sed"} {
+	for _, tool := range []string{"sh", "sed"} {
 		if _, err := exec.LookPath(tool); err != nil {
 			t.Skip(tool + " is not installed")
 		}
@@ -64,52 +66,131 @@ func TestREADMEQuickstart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var script strings.Builder
+	_, section, ok := strings.Cut(string(raw), "\n## Quickstart\n")
+	section, _, _ = strings.Cut(section, "\n## ")
+	var blocks []string
+	for _, b := range regexp.MustCompile("(?s)```bash\n(.*?)```").FindAllStringSubmatch(section, -1) {
+		blocks = append(blocks, b[1])
+	}
+	if !ok || len(blocks) != 2 {
+		t.Fatalf("the README's Quickstart has %d blocks", len(blocks))
+	}
 	server, target := freeAddrPair(t)
-	for _, title := range []string{"### 3. Start a local control plane", "### 4. Connect an agent harness", "### 5. Verify a signed receipt"} {
-		_, section, ok := strings.Cut(string(raw), title)
-		if !ok {
-			t.Fatalf("the README has no %q", title)
-		}
-		_, block, _ := strings.Cut(section, "```bash\n")
-		block, _, _ = strings.Cut(block, "```")
-		script.WriteString(block + "\n")
+	setup := strings.Split(strings.TrimSpace(blocks[0]), "\n")
+	const start, wire = "seigo up", "seigo init --harness claude --write && "
+	if len(setup) != 3 || !strings.Contains(setup[0], "scripts/install.sh | sh") || !strings.HasPrefix(setup[1], "seigo up --demo ") || !strings.HasPrefix(setup[2], wire+start+" ") {
+		t.Fatalf("the README's Quickstart has other commands:\n%s", blocks[0])
 	}
-	text := script.String()
-	const start = "seigo example-target &"
-	if !strings.Contains(text, start) {
-		t.Fatalf("the target is not started:\n%s", text)
-	}
-	text = strings.ReplaceAll(text, "127.0.0.1:7700", server)
-	text = strings.Replace(text, start, "sed -i.bak s/"+config.StarterTargetAddr+"/"+target+"/ seigo.yaml\nseigo example-target --listen "+target+" &", 1)
-	bin := buildSeigo(t)
-	dir := t.TempDir()
-	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
+	// The shell stays up for the whole test: seigo up runs in it, as in a terminal.
+	first := setup[1] + "\n" + strings.TrimSuffix(wire, "&& ") + "--server http://" + server + "\n" +
+		"sed -i.bak s/" + config.StarterTargetAddr + "/" + target + "/ seigo.yaml\n" +
+		"seigo example-target --listen " + target + " &\n" + start + " --listen " + server + "\n"
+
+	bin, dir, home := buildSeigo(t), t.TempDir(), t.TempDir()
+	env := cleanEnv("HOME="+home, "TMPDIR="+t.TempDir(), "PATH="+filepath.Dir(bin)+":"+os.Getenv("PATH"))
+	ctx, cancel := context.WithTimeout(t.Context(), 120*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "sh", "-eu", "-c", text+"\nkill $(jobs -p)\nwait")
-	cmd.Dir, cmd.Env = dir, cleanEnv("PATH="+filepath.Dir(bin)+":"+os.Getenv("PATH"))
+	log, err := os.Create(filepath.Join(t.TempDir(), "log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer log.Close()
+	cmd := exec.CommandContext(ctx, "sh", "-eu", "-c", first)
+	cmd.Dir, cmd.Env, cmd.Stdout, cmd.Stderr = dir, env, log, log
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
-	cmd.WaitDelay = time.Second
-	raw, _ = cmd.CombinedOutput()
-	_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-	out := string(raw)
-	for _, want := range []string{"seigo doctor --verify-first-op", `call 1: POST /pay "{\"amount\": 50}"`, `call 2: POST /pay "{\"amount\": 500}"`,
-		`"approval_required":true`, "Created ", ".mcp.json", `"Valid": true`} {
-		if !strings.Contains(out, want) {
-			t.Errorf("no %q in the output", want)
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		_ = cmd.Wait()
+	}()
+	said := func() string { raw, _ := os.ReadFile(log.Name()); return string(raw) }
+	for !strings.Contains(said(), "listening on") {
+		if ctx.Err() != nil || syscall.Kill(cmd.Process.Pid, 0) != nil {
+			t.Fatalf("seigo up does not run:\n%s", said())
 		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	// The tokens are in the file that seigo up names, and nowhere in its output.
+	tokens := map[string]string{}
+	raw, err = os.ReadFile(filepath.Join(home, ".config", "seigo", "env"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range strings.Fields(string(raw)) {
+		name, value, _ := strings.Cut(line, "=")
+		tokens[name] = value
+		if len(value) < 32 || strings.Contains(said(), value) {
+			t.Errorf("%s has %d characters, or was printed", name, len(value))
+		}
+	}
+	// The line that seigo up prints gives the agent its own token.
+	_, export, _ := strings.Cut(said(), "\n  export ")
+	export, _, _ = strings.Cut(export, "\n")
+	give := exec.CommandContext(ctx, "sh", "-eu", "-c", export+`; printf %s "$SEIGO_TOKEN"`)
+	give.Env = env
+	if got, err := give.Output(); err != nil || string(got) != tokens["SEIGO_AGENT_TOKEN"] || len(got) == 0 {
+		t.Fatalf("%v: %q does not give the agent its token", err, export)
+	}
+
+	// The harness starts what .mcp.json names.
+	var mcp struct {
+		Servers map[string]struct {
+			Command string
+			Args    []string
+			Env     map[string]string
+		} `json:"mcpServers"`
+	}
+	raw, err = os.ReadFile(filepath.Join(dir, ".mcp.json"))
+	if err != nil || json.Unmarshal(raw, &mcp) != nil || mcp.Servers["seigo-default"].Env["SEIGO_TOKEN"] != "${SEIGO_TOKEN}" {
+		t.Fatalf("%v\n%s", err, raw)
+	}
+	transfer := func(amount string) (id, code string) {
+		t.Helper()
+		s := mcp.Servers["seigo-default"]
+		bridge := exec.CommandContext(ctx, filepath.Join(filepath.Dir(bin), s.Command), s.Args...)
+		bridge.Dir, bridge.Env = dir, append(slices.Clone(env), "SEIGO_TOKEN="+tokens["SEIGO_AGENT_TOKEN"])
+		bridge.Stdin = strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"transfer","arguments":{"amount":` + amount + `}}}` + "\n")
+		out, err := bridge.Output()
+		answers := readAnswers(t, string(out))
+		if err != nil || len(answers) != 1 || answers[0].Result == nil {
+			t.Fatalf("transfer %s: %v\n%s", amount, err, out)
+		}
+		id, _ = answers[0].Result.Data.Seigo["run_id"].(string)
+		code, _ = answers[0].Result.Data.Seigo["code"].(string)
+		return id, code
+	}
+	calls := func() int { return strings.Count(said(), "example target: call ") }
+	for range 2 { // the second one is answered from the record
+		if _, code := transfer("50"); code != "" || calls() != 1 {
+			t.Fatalf("a small transfer: %q, %d calls", code, calls())
+		}
+	}
+	id, code := transfer("500")
+	if code != "approval_required" || id == "" || calls() != 1 {
+		t.Fatalf("a large transfer: %q, run %q, %d calls", code, id, calls())
+	}
+
+	second := strings.NewReplacer("http://127.0.0.1:7700", "http://"+server, "<operator token>", tokens["SEIGO_OPERATOR_TOKEN"], "<id>", id).Replace(blocks[1])
+	decide := exec.CommandContext(ctx, "sh", "-eu", "-c", second)
+	decide.Dir, decide.Env = dir, env
+	out, err := decide.CombinedOutput()
+	for _, want := range []string{id, "Approved Run " + id, "EVENT SIGNATURES VERIFIED"} {
+		if !strings.Contains(string(out), want) {
+			t.Errorf("no %q", want)
+		}
+	}
+	if err != nil || t.Failed() {
+		t.Fatalf("%v\n%s\n%s", err, second, out)
+	}
+	if _, code := transfer("500"); code != "" || calls() != 2 {
+		t.Errorf("after the approval: %q, %d calls", code, calls())
 	}
 	// One user runs everything here, which is what the only warning is about.
-	warnings := strings.Count(out, "warning:")
-	if !strings.Contains(out, "warning: it is not verified that agents run as another OS user") {
-		t.Error("the server does not say that the agent shares its OS user")
-	}
-	if strings.Contains(out, "call 3:") || warnings != 1 || t.Failed() {
-		t.Errorf("script:\n%s\noutput:\n%s", text, out)
-	}
-	if mcp, err := os.ReadFile(filepath.Join(dir, "seigo-demo", ".mcp.json")); err != nil || !strings.Contains(string(mcp), `"default"`) {
-		t.Errorf("%s %v", mcp, err)
+	if n := strings.Count(said(), "warning:"); n != 1 || !strings.Contains(said(), "warning: it is not verified that agents run as another OS user") {
+		t.Errorf("%d warnings:\n%s", n, said())
 	}
 }
 
@@ -128,6 +209,9 @@ func TestStarterConfig(t *testing.T) {
 			t.Fatalf("%s: %v\n%s", name, err, y)
 		}
 		target := cfg.Targets["default"]
+		if !cfg.AgentMayReach("agent", "default") || cfg.AgentMayReach("somebody", "default") || cfg.AgentTargets == nil {
+			t.Errorf("%s: grants %v", name, cfg.AgentTargets)
+		}
 		if target.BaseURL != "http://"+config.StarterTargetAddr || (len(target.SecretRefs) == 1) != (name == "with a secret") {
 			t.Errorf("%s: %+v", name, target)
 		}

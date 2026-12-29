@@ -44,8 +44,10 @@ warns at every start, unless `--agent-uid <uid or name>` names the agents' user 
 3. What is left is cut off and recorded as UNCERTAIN, because the target may have done it. The next server probes it
    as after a lost answer.
 4. The queues of captures and rule counts are written, and the leader's role is given up.
+5. With `--authority-checkpoint` the clean stop is recorded, so leases and approval tokens stay good. See
+   [restarts and authority](#restarts-and-authority).
 
-Steps 3 and 4 have fixed limits too. A server ends at most 15 seconds after its
+Steps 3 to 5 have fixed limits too. A server ends at most 15 seconds after its
 `--drain-timeout`, even if a target or a caller hangs. Give the supervisor more time than that before it kills the process:
 35 seconds with the default (`docker-compose.yml` says so; for systemd it is `TimeoutStopSec`). Choose a
 `--drain-timeout` above the longest `timeout` of your targets if no call should be cut off.
@@ -53,6 +55,33 @@ Steps 3 and 4 have fixed limits too. A server ends at most 15 seconds after its
 A second signal ends the process at once. That is safe, as a crash is: a run in flight becomes UNCERTAIN when its lease ends.
 
 A promotion of a shadow session is not cut off. It continues where it was after the next start.
+
+## Restarts and authority
+
+Each lease, approval token and callback registration belongs to an **authority incarnation**, and ends with it. That stops a restored
+database from giving back what was spent since. The server says at each start whether the incarnation goes on or is new, and why.
+
+| What happened | Incarnation |
+| :--- | :--- |
+| Clean stop and start, with `--authority-checkpoint` | goes on |
+| Rolling restart of several servers, each with a checkpoint file | goes on |
+| Crash, `SIGKILL`, or a stop that did not end in time | new |
+| A leader takes over from one that crashed | new |
+| The database is not the one that was stopped, or was restored | new, after you [accept it](#restore) |
+| `--rotate-incarnation` | new |
+| Any start without `--authority-checkpoint` | new |
+
+A stop writes one random word into the database and into the checkpoint file. The next start needs both, and uses the word up. A copy of
+the database that was made while the server was stopped has an old word, so it does not pass. Without the file outside of the database Seigo cannot tell
+the two apart, so it does not try.
+
+- **Several servers:** restart one, wait until it answers, then restart the next. A server that comes back waits up to 15 seconds for the
+  leader to admit it. If all servers stop, start the one that stopped last first. Another order begins a new incarnation.
+- **Between a stop and the next start** no command can use a lease or an approval token.
+- **Do not put the file into a snapshot of the whole machine.** If the database and the file go back together, the start looks like one after a clean stop, and
+  spent leases can work again. Keep the file on another disk or volume. After such a restore, start once with `--rotate-incarnation`.
+- **After a failover of the database**, restart every server with `--rotate-incarnation`.
+- **While you upgrade from a version without this**, the old servers are not on the list of servers. Replace all of them, and do not run both for long.
 
 ## Health
 
@@ -252,7 +281,8 @@ Seigo commits the callback together with the change of the run, so a crash loses
 It tries a callback up to 20 times within a day, with pauses that grow from 2 seconds to 5 minutes. Callbacks can arrive in another order than the
 changes. `at` has the time of the change.
 
-**After a server starts, register again.** Each start of a server, and some changes of the leader, begin a new authority incarnation. The callbacks that were
+**After a new authority incarnation, register again.** A crash, a restore and some changes of the leader begin one, and so does each start without
+`--authority-checkpoint`. A [clean restart](#restarts-and-authority) does not. The callbacks that were
 registered before end then. Every caller with a run that was still open gets one callback of the kind `awakeable.stale`, with the state that the run
 has now. If `settled` is `false`, send the same call again with the same key and the header, or use `/wait`. Callbacks for changes from before the start are still sent.
 
@@ -275,6 +305,29 @@ targets:
 
 An entry is a method and a path with everything below it. List only what changes nothing at the target: many older APIs start work on a `GET`.
 A `POST` is accepted only if `read_only_routes` has it too. All other requests keep their own connection, every write among them.
+
+### What a target sees
+
+A target gets the method, path, body and content type of the call, the headers that MCP needs, an `Idempotency-Key`, your `headers:` and the
+credential. Seigo removes every `X-Seigo-*`, `X-Forwarded-*`, `Forwarded` and `Via` header, so an API on the internet does not learn how your
+network is built. Two settings add headers back, for services of your own:
+
+| Setting of the target | Headers |
+| :--- | :--- |
+| `fence_token_header: true` | `X-Seigo-Fence-Token`, with a call that holds a lock |
+| `heartbeat_timeout` | `X-Seigo-Run-Id`, `X-Seigo-Dispatch-Owner` and `X-Seigo-Dispatch-Generation`, for [heartbeats](#heartbeats) |
+
+### A target that asks for a pause
+
+If a target answers `429` or `503` with `Retry-After`, Seigo records the pause with the run. Whether the write took effect is not known, so the run
+is `UNCERTAIN`. Until the pause is over Seigo sends nothing for this run: no repeated call and no probe.
+
+- If the same call can lead further afterwards, because the target is `idempotent` or has a probe, the agent gets `429` with `Retry-After`, the code
+  `upstream_rate_limited` and the time in `retry_after_ms`. After the pause the same call is sent once more, or the target is asked.
+- If not, the agent gets the usual answer for an unknown outcome, without `Retry-After`. An operator settles the run.
+
+Seigo waits at most 24 hours. The pause is about one run: other calls to the target still go out. Limit them with a rate limit in the policy. An operator's
+`seigo reconcile --auto` asks at once.
 
 ## Timeouts, heartbeats and deadlines
 
@@ -330,7 +383,7 @@ before the deadline may finish. An `UNCERTAIN` run stays `UNCERTAIN` after the d
 TCP repeats a lost segment after a time that doubles. RFC 6298 allows a limit of 60 seconds or more for that time, and Linux gives up only after about 15
 minutes. So a request can arrive long after its attempt timeout, and also after the quiescence window. **The window is a time on a clock, not
 a bound on delivery.** Only the target can make a second attempt safe: it recognises the `Idempotency-Key`, or it refuses an older
-`X-Seigo-Fence-Token`. Leave `allow_timed_absent_retry` off for a target that does neither. See [provider contracts](provider-contracts.md).
+`X-Seigo-Fence-Token`, which it gets with `fence_token_header: true`. Leave `allow_timed_absent_retry` off for a target that does neither. See [provider contracts](provider-contracts.md).
 
 A client that loses its connection to Seigo leaves one of two states:
 
@@ -443,9 +496,8 @@ quarantines and spent APPA budgets from that time are gone too. A backup
 is a last resort; a PostgreSQL replica loses less.
 
 Capability leases and approval tokens do not come back to life. Each belongs to an
-**authority incarnation**, and `seigo serve` begins a new one at every start, and when it
-leads a shared store after another server did. A failed maintenance sweep does not begin
-one. What an earlier incarnation issued is then refused (`another authority incarnation`): issue leases again, and ask for a new
+**authority incarnation**, and `seigo serve` begins a new one unless it can show that the database is as a
+[clean stop](#restarts-and-authority) left it. A failed maintenance sweep does not begin one. What an earlier incarnation issued is then refused (`another authority incarnation`): issue leases again, and ask for a new
 approval token.
 
 **Let the server notice a restore.** Start it with `--authority-checkpoint <file>`, on
@@ -472,7 +524,7 @@ What a checkpoint cannot do:
 - If the database goes back under a running server, as when a standby without the last
   transactions is promoted, only the checkpoint shows it, at the next mark. Without one,
   or if the standby lacks less than that, spent leases and approval tokens can work again.
-  Restart every `seigo serve` after a failover of the database.
+  Restart every `seigo serve` with `--rotate-incarnation` after a failover of the database.
 - Whoever can change the file and the database can hide a restore.
 - Without the file, a restore goes unnoticed. The leases and approval tokens from before it end all the same: each
   incarnation has 64 random bits, so a number that a slow clock gives twice is still another incarnation.
