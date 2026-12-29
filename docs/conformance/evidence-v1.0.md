@@ -1505,7 +1505,7 @@ The suite had 876 mutants then.
 | Property | Tests | Environment | Gaps |
 | :--- | :--- | :--- | :--- |
 | **A change of a run and its callback commit together or not at all.** A trigger on `runs` writes the callback, so no path to a state can leave it out. | `store.TestCallbacksOfARun`, `…CallbackCommitsWithTheChange`, `…RegistrationLosesNoChange` | real, both databases | A run that never had to wait has no callback. |
-| **An awakeable of an old incarnation announces nothing more.** Its caller gets one `awakeable.stale` with the state of the run. | `store.TestNewIncarnationRetiresAwakeables`, `…RegisterNothingForASettledRun` | real, both databases | Each start of a server makes a new incarnation, also in a rolling deployment. Callbacks that were committed before are still sent. |
+| **An awakeable of an old incarnation announces nothing more.** Its caller gets one `awakeable.stale` with the state of the run. | `store.TestNewIncarnationRetiresAwakeables`, `…RegisterNothingForASettledRun` | real, both databases | A crash or a start without a checkpoint makes a new incarnation; a clean restart does not (§2.36). Callbacks that were committed before are still sent. |
 | **A wait misses no change.** The waiter registers first and reads the run after that. | `server.TestWaitLosesNoWakeUp`, `…WaitSeesAChangeBetweenItsSteps`, `…WaitOutlivesABrokenConnection` | real, with `-race`; the third ends the PostgreSQL connection of the listener | |
 | **A change on one server wakes a wait on another in under 50 ms.** | `server.TestWaitWakesAcrossServers` | two servers and one PostgreSQL on one machine: median 1.4 ms from the start of the change, longest 3.5 ms in 3 runs, and 34 ms at most with TLC and the mutation suite on the same 4 CPUs | Not measured over a network. SQLite reads every 50 ms instead. |
 | **`/wait` shows a run only to those who can read it**, has slots of its own, and ends when the server drains. | `server.TestWaitKeepsTenantsApart`, `…WaitsAreBounded`, `…ShutdownEndsWaits`, `…WaitAnswers` | real | |
@@ -1554,7 +1554,28 @@ The suite had 876 mutants then.
 | **The composite signature is that of RFC 10073, and neither half works alone.** | `proof.TestCompositeKnownAnswer` (a vector of the RFC), `…CompositeIsNotSeparable`, `…CompositeContext`, `…CompositeIdentity` | unit, only with Go 1.27 | CI builds with Go 1.26 and does not run these. No server signs with it. |
 | **`seigo.execution-witness.v1` is unchanged.** | `witness.TestVectors`: all 67 vectors are the same bytes. Both verifiers accept them. | real | |
 
-40 mutants were added for these properties. The suite has 1,068, of which 4 need Go 1.27. `spec/` did not change, so TLC was not run
+40 mutants were added for these properties. The suite had 1,068 then, of which 4 need Go 1.27. `spec/` did not change, so TLC was not run
+again for this section.
+
+### 2.36 Clean restarts, what targets see, and grants
+
+| Property | Tests | Environment | Gaps |
+| :--- | :--- | :--- | :--- |
+| **A clean stop and start keep leases, approval tokens and waiting callers.** | `server.TestCleanRestartPreservesAuthority`, `authority.TestCleanStopKeepsTheIncarnation`, `cmd/seigo.TestServeRefusesARestoredDatabase` | the server on SQLite; the authority on SQLite and the KV fallback; the real program | Only with `--authority-checkpoint`. Not run on PostgreSQL. |
+| **A crash, a restored copy, `--rotate-incarnation` and a start without a checkpoint begin a new incarnation**, and what was issued before is refused. | `authority.TestCopyOfAStoppedDatabase`, `…CleanStopWithoutCheckpoint`, `…CleanStopKeepsTheIncarnation`, `server.TestCleanRestartPreservesAuthority`, `cmd/seigo.TestServeRefusesARestoredDatabase` (with a real `SIGKILL`) | as above | A snapshot that has both the database and the checkpoint file from the same clean stop passes for that stop. Use `--rotate-incarnation` after such a restore. |
+| **A rolling restart keeps the incarnation, and a leader that crashed ends it.** A server is admitted only by a leader whose own checkpoint agrees with the database. | `authority.TestRollingRestartKeepsTheIncarnation`, `…NobodyAdmitsAServerToACopy`, `…LeaderOnACopyAdmitsNobody`, `…ForgottenServerDoesNotSpendAfterTheWord` | several servers in one process, on one SQLite database | No rolling restart of real processes was run, and none on PostgreSQL. |
+| **A target sees no `X-Seigo-*`, `X-Forwarded-*`, `Forwarded` or `Via` header**, except the fence token and the heartbeat headers that its settings ask for. | `server.TestTargetsDoNotSeeSeigo`, `…CleanEgress` | real HTTP to a local server; the second is a unit test | Requests are built from nothing, so the headers of a proxy are tested in the unit test only. |
+| **A target that answers `429` or `503` with `Retry-After` gets nothing more for that run until the pause is over.** The agent is told how long to wait. | `server.TestTargetThatAsksForAPause`, `…RetryAfter` | real HTTP to a local server, SQLite | The pause is about one run, and not about the target. `seigo reconcile --auto` does not wait for it. |
+| **A version 1 file that grants one kind of thing refuses the other.** | `config.TestV1GrantsAreClosed` | unit | A file without any grant stays open, and `seigo serve` warns. |
+| **`seigo up` makes tokens only for a file that names nobody**, and does not print them. | `cmd/seigo.TestUpMakesTheFirstTokens` | the real program | |
+| **`seigo verify` tells the kinds of evidence apart** and does not believe a key inside a receipt. | `cmd/seigo.TestVerifyTellsEvidenceApart` | the real program | |
+| **The quickstart in the README works, and old commands still do.** | `cmd/seigo.TestREADMEQuickstart`, `…EveryOldCommandStillWorks`, `…HelpTiers` | the real program | The line that downloads Seigo is not run. |
+
+The new reads and writes of the store move the schedules of the simulation. `sim.TestWirelessProfileNoDoubleExecution` has other seeds for that
+reason: its control needs seeds with which an unsafe target does apply a write twice. That is so for 8 of the seeds 1 to 30, before this change and after it.
+With a safe target none of the 30 has a violation.
+
+29 mutants were added for these properties. The suite has 1,097, of which 4 need Go 1.27. `spec/` did not change, so TLC was not run
 again for this section.
 
 ## 3. Integration evidence
