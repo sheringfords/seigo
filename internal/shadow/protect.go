@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 
 	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/reconcile"
@@ -54,10 +56,36 @@ func protectTests(ctx context.Context, app config.ShadowApp, r *Report, w *Witne
 		r.fail("verifier_test_paths names files that " + app.TargetRef + " does not have: " + testpaths.Summary(missing) +
 			". An operator must correct the path, or list it under verifier_absent_test_paths if it is meant to be missing")
 	}
+	if w.VerifierTestsDigest, err = testsManifest(app, set, base); err != nil {
+		r.fail("the test files that only the operator may change cannot be signed: a name is not valid UTF-8")
+	}
 	if found := set.Compare(base, tree); len(found) > 0 {
 		r.fail("the candidate changes tests that only the operator may change (verifier_test_paths): " + testpaths.Summary(found))
 	}
 	return nil
+}
+
+// testsManifest names the protected files of the base with their modes and blobs,
+// and the paths that protect them. The candidate has the same files, or
+// protectTests rejects it.
+func testsManifest(app config.ShadowApp, set testpaths.Set, base map[string]testpaths.Entry) (string, error) {
+	type file struct {
+		Path string `json:"path"`
+		Mode string `json:"mode"`
+		OID  string `json:"oid"`
+	}
+	files := []file{}
+	for name, e := range base {
+		if set.Match(name) {
+			files = append(files, file{name, e.Mode, e.OID})
+		}
+	}
+	slices.SortFunc(files, func(a, b file) int { return strings.Compare(a.Path, b.Path) })
+	return digest("seigo.verifier-test-paths.v1", struct {
+		Present []string `json:"verifier_test_paths"`
+		Absent  []string `json:"verifier_absent_test_paths"`
+		Files   []file   `json:"files"`
+	}{append([]string{}, app.VerifierTestPaths...), append([]string{}, app.VerifierAbsentTestPaths...), files})
 }
 
 var errTestFiles = errors.New("the protected test files are not those of the base")

@@ -64,6 +64,18 @@ func OpenTestCopy(stateDir string) (*Store, error) {
 	return openSQLite(stateDir, "OFF", false)
 }
 
+// ReopenTestCopy opens a database of OpenTestCopy again, still not synced to the
+// disk, as a process does that is started anew. It works only in a test binary.
+func ReopenTestCopy(stateDir string) (*Store, error) {
+	if !testing.Testing() {
+		return nil, errNotATest
+	}
+	if _, err := os.Stat(filepath.Join(stateDir, DBFilename)); err != nil {
+		return nil, err // a new database is for OpenTestCopy
+	}
+	return openSQLite(stateDir, "OFF", false)
+}
+
 // TestDSN names the PostgreSQL server for tests (SEIGO_TEST_PG_DSN).
 const TestDSN = "SEIGO_TEST_PG_DSN"
 

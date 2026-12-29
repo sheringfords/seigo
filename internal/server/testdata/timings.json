@@ -104,6 +104,7 @@
   "TestMemoryTenantBoundary": 0.2,
   "TestMerkleExportVerifies": 0.2,
   "TestMeshRealTLSAuthentication": 0.1,
+  "TestModProofOfAPromotion": 2.9,
   "TestNoRawErrorInA500": 0.2,
   "TestOnlyStewardsChangeRules": 0.2,
   "TestOperatorRBAC_EventStreamIsTenantScoped": 3.1,

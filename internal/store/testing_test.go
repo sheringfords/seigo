@@ -74,7 +74,7 @@ func TestOpenTestCopyEqualsOpen(t *testing.T) {
 func TestOpenTestCopyNeedsATest(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "state")
 	out, err := exec.Command("go", "run", "./testdata/notatest", dir).CombinedOutput()
-	if err != nil || strings.TrimSpace(string(out)) != errNotATest.Error() {
+	if err != nil || string(out) != strings.Repeat(errNotATest.Error()+"\n", 2) {
 		t.Fatalf("%v: %s", err, out)
 	}
 	if _, err := os.Stat(dir); !errors.Is(err, fs.ErrNotExist) {

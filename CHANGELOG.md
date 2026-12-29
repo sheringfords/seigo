@@ -45,6 +45,9 @@
 14. **`seigo studio` is gone**, with its page. Decide with `seigo changes`, `seigo show`, `seigo approve` and `seigo deny`. Set `SEIGO_SERVER`,
     and an operator's token in `SEIGO_TOKEN`. The routes under `/v1` that Studio used have not changed. `seigo up --demo --keep` prints
     these commands with the address and the operator token of the demo.
+15. **An `http` probe says less when its answer is not whole.** It answers `INCONCLUSIVE` if a placeholder stands in the scheme or host of its `url`, if
+    the answer that it reads a field from has more than 64 KiB or data after the JSON value, and if `json_absent_equals` matches on one page of several.
+    The run stays UNCERTAIN then. Write the host into `url`, and see [what "absent" needs](docs/provider-contracts.md#what-absent-needs).
 
 ### Fixed
 
@@ -89,6 +92,12 @@
 
 ### Added
 
+- **Probe packs** (`seigo.probe-pack.v0`): a YAML file without code that tells Seigo how to ask an API about a run, and what proves that the write landed or
+  did not. `seigo probe verify` tries the pack on a server on this machine that lies in twelve ways, and signs it only if no lie settles a run. The driver `pack`
+  takes only signed packs. See [probe packs](docs/probe-packs.md).
+- **Mod proofs** (`seigo.mod-proof.v1`): the witness of a promotion names the patch, what it added to production, and the tests that the candidate could not
+  change. The format of the witness is as before. `seigo witness verify --mod-proof` checks it offline. See [mod proofs](docs/witness-v1.md#mod-proofs).
+- The simulation can spoil the answers to probes in twelve ways. See evidence §2.34.
 - **Callers hear when a run goes on.** `GET /v1/runs/{id}/wait` answers as soon as the run has settled, at most 55 seconds later. On PostgreSQL every
   server hears of a change at once, whichever server made it. See [operations](docs/operations.md#wait-for-a-run).
 - **Signed callbacks.** A call names a URL in `X-Seigo-Callback-URL`, and Seigo calls it when the run leaves an approval or an unknown outcome. The

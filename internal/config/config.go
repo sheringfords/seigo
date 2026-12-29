@@ -2,6 +2,8 @@ package config
 
 import (
 	"bytes"
+	"crypto/ed25519"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"net/url"
@@ -392,7 +394,7 @@ type Action struct {
 
 // ReconcileConfig configures an authoritative read-only target reconciliation driver.
 type ReconcileConfig struct {
-	Driver  string `yaml:"driver"` // http, sql, cmd, postgres, stripe, github, git, deploy, object
+	Driver  string `yaml:"driver"` // http, sql, cmd, postgres, stripe, github, git, deploy, object, pack
 	Timeout string `yaml:"timeout,omitempty"`
 	// ProbeInputs is the explicit allowlist of run inputs a probe template may
 	// reference ({{.name}}). run_id, idempotency_key and action are always
@@ -447,6 +449,12 @@ type ReconcileConfig struct {
 	ExpectedETag  string            `yaml:"expected_etag,omitempty"`
 	ContentLength *int64            `yaml:"content_length,omitempty"`
 	Metadata      map[string]string `yaml:"metadata,omitempty"`
+	// A probe pack (seigo.probe-pack.v0), the attestation that seigo probe verify
+	// signed for it, and the base64 of the 32-byte public key that must have
+	// signed. Relative paths start at the working directory of the server.
+	PackFile        string `yaml:"pack_file,omitempty"`
+	PackAttestation string `yaml:"pack_attestation,omitempty"`
+	PackKey         string `yaml:"pack_key,omitempty"`
 	// Witnesses are independent probes consulted with this one. Conflicting
 	// definitive verdicts end in CONFLICTING_EVIDENCE, which nothing overrides;
 	// CONFIRMED_ABSENT requires every probe to confirm absence. A witness
@@ -882,6 +890,21 @@ func validateReconcileConfig(actionName string, rc *ReconcileConfig) error {
 				return fmt.Errorf("action %q object reconciliation requires a run-bound expected_etag or metadata constraint", actionName)
 			}
 		}
+	case "pack":
+		if rc.PackFile == "" || rc.PackAttestation == "" {
+			return fmt.Errorf("action %q reconcile.pack_file and reconcile.pack_attestation are required for pack driver: seigo probe verify --attest writes the attestation", actionName)
+		}
+		if key, err := base64.StdEncoding.Strict().DecodeString(rc.PackKey); err != nil || len(key) != ed25519.PublicKeySize {
+			return fmt.Errorf("action %q reconcile.pack_key must be the base64 of the 32-byte Ed25519 public key that signed the attestation", actionName)
+		}
+		if len(rc.ProbeInputs) > 0 {
+			return fmt.Errorf("action %q reconcile.probe_inputs: a probe pack sees only the run ID and the idempotency key", actionName)
+		}
+		for _, ref := range rc.SecretRefs {
+			if strings.TrimSpace(ref.URLVar) != "" || strings.TrimSpace(ref.Header) == "" {
+				return fmt.Errorf("action %q reconcile.secret_refs %q: a probe pack takes secrets only in a header", actionName, ref.Name)
+			}
+		}
 	case "cmd":
 		if strings.TrimSpace(rc.ProbeCmd) == "" {
 			return fmt.Errorf("action %q reconcile.probe_cmd is required for cmd driver", actionName)
@@ -890,7 +913,7 @@ func validateReconcileConfig(actionName string, rc *ReconcileConfig) error {
 			return fmt.Errorf("action %q reconcile.probe_cmd: %w", actionName, err)
 		}
 	default:
-		return fmt.Errorf("action %q: unsupported reconcile.driver %q (expected http, sql, postgres, stripe, github, cmd, git, deploy, or object)", actionName, rc.Driver)
+		return fmt.Errorf("action %q: unsupported reconcile.driver %q (expected http, sql, postgres, stripe, github, cmd, git, deploy, object, or pack)", actionName, rc.Driver)
 	}
 	return nil
 }

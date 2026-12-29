@@ -3,6 +3,7 @@ package reconcile
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -61,6 +62,14 @@ func (d *HTTPDriver) Probe(ctx context.Context, req ProbeRequest) ProbeResult {
 	defer cancel()
 
 	vars := templateVars(req)
+	if hostIsTemplate(d.URL) {
+		return ProbeResult{
+			Verdict:    VerdictInconclusive,
+			Driver:     d.Name(),
+			Reason:     "the scheme and host of a probe URL must be literal: an input would choose who answers",
+			DurationMS: time.Since(start).Milliseconds(),
+		}
+	}
 	renderedURL, err := renderURL(d.URL, vars)
 	if err != nil {
 		return ProbeResult{
@@ -163,7 +172,8 @@ func (d *HTTPDriver) Probe(ctx context.Context, req ProbeRequest) ProbeResult {
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxProbeBodyBytes))
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxProbeBodyBytes+1))
+	tooLarge := len(body) > maxProbeBodyBytes
 	body = injected.Scrub(body)
 	durMS := time.Since(start).Milliseconds()
 	evidence := map[string]any{
@@ -221,6 +231,15 @@ func (d *HTTPDriver) Probe(ctx context.Context, req ProbeRequest) ProbeResult {
 		}
 	}
 
+	if tooLarge {
+		return ProbeResult{
+			Verdict:    VerdictInconclusive,
+			Driver:     d.Name(),
+			Reason:     fmt.Sprintf("GET %s returned more than %d bytes, so %q was not read", renderedURL, maxProbeBodyBytes, d.JSONField),
+			Evidence:   evidence,
+			DurationMS: durMS,
+		}
+	}
 	val, found, parseErr := extractJSONPath(body, d.JSONField)
 	if parseErr != nil {
 		return ProbeResult{
@@ -267,6 +286,16 @@ func (d *HTTPDriver) Probe(ctx context.Context, req ProbeRequest) ProbeResult {
 	if strings.TrimSpace(d.JSONAbsentEquals) != "" {
 		expectedAbsent, err := renderValue(d.JSONAbsentEquals, vars)
 		if err == nil && valStr == expectedAbsent {
+			// The write can be on a page that this probe did not read.
+			if more, ok, _ := extractJSONPath(body, "has_more"); linkHasNext(resp.Header.Values("Link")) != no || ok && more != any(false) {
+				return ProbeResult{
+					Verdict:    VerdictInconclusive,
+					Driver:     d.Name(),
+					Reason:     fmt.Sprintf("GET %s returned one page of several; absence needs all of them", renderedURL),
+					Evidence:   evidence,
+					DurationMS: durMS,
+				}
+			}
 			return ProbeResult{
 				Verdict:    VerdictConfirmedAbsent,
 				Driver:     d.Name(),
@@ -292,6 +321,9 @@ func extractJSONPath(body []byte, path string) (any, bool, error) {
 	var root any
 	if err := dec.Decode(&root); err != nil {
 		return nil, false, err
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, false, errors.New("trailing data")
 	}
 	curr := root
 	for _, seg := range strings.Split(path, ".") {
@@ -325,6 +357,17 @@ func stringifyJSONValue(v any) string {
 		b, _ := json.Marshal(val)
 		return string(b)
 	}
+}
+
+// hostIsTemplate reports whether a placeholder stands before the path of a URL.
+func hostIsTemplate(tmpl string) bool {
+	head := tmpl
+	if _, rest, ok := strings.Cut(tmpl, "://"); ok {
+		if i := strings.IndexAny(rest, "/?#"); i >= 0 {
+			head = tmpl[:len(tmpl)-len(rest)+i]
+		}
+	}
+	return strings.Contains(head, "{{")
 }
 
 // staticTemplateOrigin returns the lowercase scheme://host of a probe URL

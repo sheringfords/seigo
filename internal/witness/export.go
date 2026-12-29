@@ -361,5 +361,13 @@ func sessionEvidence(s *shadow.Session) ([]any, error) {
 	entry := func(kind, verdict, digest string) any {
 		return map[string]any{"kind": kind, "verdict": verdict, "artifact_digest": "sha256:" + digest, "at": s.Receipt.PromotedAt}
 	}
-	return []any{entry("seigo.shadow-witness", "passed", verified), entry("seigo.shadow-receipt", verdict, receipt)}, errors.Join(err1, err2)
+	mod, err3 := modProof(s)
+	if err := errors.Join(err1, err2, err3); err != nil {
+		return nil, err
+	}
+	out := []any{entry("seigo.shadow-witness", "passed", verified), entry("seigo.shadow-receipt", verdict, receipt)}
+	if mod != nil {
+		out = append(out, mod)
+	}
+	return out, nil
 }

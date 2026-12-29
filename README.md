@@ -310,6 +310,7 @@ Read these before you rely on Seigo. [The security model](docs/security-model.md
 | [Security model](docs/security-model.md) | Trust boundaries, and which checks need the store |
 | [Pinned manifests and memory lineage](docs/pinned-manifests-memory-lineage.md) | Approve MCP definitions, revoke memory sources, and inspect affected sessions |
 | [Provider contracts](docs/provider-contracts.md) | What Seigo expects of a target |
+| [Probe packs](docs/probe-packs.md) | Ask an API without a driver what happened to a run |
 | [RFCs](docs/rfcs/) | The protocol, RFC-001 to RFC-011 |
 
 ## License

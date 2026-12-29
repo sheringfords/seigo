@@ -121,6 +121,8 @@ of them out of the store is a security bug.**
 | Signature of a lease, with its scope, caveats and ancestors | `lease.VerifyOffline` | Whether it is revoked or has calls left. Expiry is judged by the reader's clock. |
 | Signed run evidence and receipts | `proof.VerifyBundleWithKeys`, `protocol.VerifyReceiptWithKeys` | Whether more happened afterwards |
 | [Execution witness](witness-v1.md) | `witness.Verify`, `tools/execution-witness-verify.mjs` | Whether you should trust the key: that is your pin. Whether another witness was withheld |
+| [Mod proof](witness-v1.md#mod-proofs) of a promotion | `witness.VerifyModProof` | Whether the protected tests are good. The digests say which ones they were |
+| [Probe pack](probe-packs.md) and its attestation | `reconcile.ValidateProbePack`, `reconcile.OpenAttestedPack` | Whether the API answers as the pack says |
 | Merkle epoch roots | `proof.VerifyEpochRootChain` | Whether the tail is cut, unless you hold a later head |
 | Two heads of one log | `proof.EpochHead.Verify`, `…Extends` with a consistency proof | Whether there is a third head that you were not shown |
 | Shadow witness, receipt and evidence bundle | `shadow.Witness.Verify`, `shadow.Receipt.Verify`, `evidence.Requirement.Verify` | Whether production still is what was tested. A bundle's age is judged by the reader's clock. |

@@ -235,6 +235,7 @@ func buildVectors(t *testing.T) vectorFile {
 	text.Events[0].Detail = map[string]any{"\ufb33": 1, "\U0001F600": 2, "__proto__": []any{}, "10": true, "9": nil}
 	text.Evidence = []any{map[string]any{"kind": "ci", "verdict": "passed", "artifact_digest": "sha256:" + strings.Repeat("d", 64), "at": "2028-02-29T23:59:59.999999999Z", "uri": "https://ci.example.test/1"}}
 	valid("text, evidence and an extra nested field", issue(t, text), pins...)
+	valid("a mod proof in evidence", issue(t, modDraft(modEntry(t, testModProof()))), pins...)
 
 	// Changes by somebody without the key.
 	invalid("tampered finality", "witness_id_mismatch", replace(`"finality": "confirmed"`, `"finality": "failed"`))

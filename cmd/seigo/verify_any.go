@@ -64,7 +64,7 @@ func (k *verifyKeys) verify(kind, file string) int {
 	for _, pub := range k.files {
 		pins[witness.KeyID(pub)] = pub
 	}
-	return verifyWitness(file, pins, os.Stdout, os.Stderr)
+	return verifyWitness(file, pins, false, os.Stdout, os.Stderr)
 }
 
 // evidenceKind tells what a file claims to be: "witness", "receipt" (or a

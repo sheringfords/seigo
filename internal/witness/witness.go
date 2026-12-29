@@ -144,6 +144,14 @@ func Issue(key ed25519.PrivateKey, d Draft) ([]byte, error) {
 	if _, err := Verify(out, map[string]ed25519.PublicKey{KeyID(pub): pub}); err != nil {
 		return nil, err
 	}
+	for _, e := range d.Evidence {
+		if entry, ok := e.(map[string]any); ok && entry["kind"] == ModProofSchema {
+			if _, _, err := VerifyModProof(out, nil); err != nil {
+				return nil, err
+			}
+			break
+		}
+	}
 	return out, nil
 }
 
