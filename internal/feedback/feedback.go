@@ -65,14 +65,16 @@ const (
 	CodeAnswerTooLarge    = "answer_too_large"
 	CodeInvalidRequest    = "invalid_request"
 	CodeInvalidOccurrence = "invalid_occurrence"
-	CodeOccurrenceGap     = "occurrence_gap"
-	CodeOccurrenceOpen    = "previous_occurrence_open"
-	CodeRefused           = "refused"
-	CodeNotGranted        = "target_not_granted"
-	CodeRouteNotAllowed   = "route_not_allowed"
-	CodeToolNotAllowed    = "tool_not_allowed"
-	CodeRuleDenied        = "rule_denied"
-	CodeRulesUnavailable  = "rules_unavailable"
+	// CodeInvalidAttribute refuses a call whose X-Seigo-Attr-* headers do not fit search_attributes.
+	CodeInvalidAttribute = "invalid_search_attribute"
+	CodeOccurrenceGap    = "occurrence_gap"
+	CodeOccurrenceOpen   = "previous_occurrence_open"
+	CodeRefused          = "refused"
+	CodeNotGranted       = "target_not_granted"
+	CodeRouteNotAllowed  = "route_not_allowed"
+	CodeToolNotAllowed   = "tool_not_allowed"
+	CodeRuleDenied       = "rule_denied"
+	CodeRulesUnavailable = "rules_unavailable"
 	// CodeRulesLost is for a call that was ended because the rules could not be
 	// read at its dispatch: the same call is not tried again.
 	CodeRulesLost = "rules_unavailable_at_dispatch"
@@ -125,6 +127,7 @@ var codes = map[string]entry{
 	CodeInvalidRequest:     {FixCall, "The call is not valid. Nothing was sent. Correct the call."},
 	"invalid_guard_input":  {FixCall, "The call is not valid. Nothing was sent. Correct the call."},
 	"idempotency_conflict": {FixCall, "This operation key was already used for a different call. Nothing was sent. Use a new key for a new operation."},
+	CodeInvalidAttribute:   {FixCall, "A search attribute of the call is not declared or has a value that is not valid. Nothing was sent."},
 	CodeInvalidOccurrence:  {FixCall, "The occurrence number is not valid. Nothing was sent. It is an integer from 1, and not combined with an operation key."},
 	CodeOccurrenceGap:      {FixCall, "The previous occurrence of this call does not exist. Nothing was sent. Number the occurrences 1, 2, 3 without gaps."},
 	"invalid_taint_labels": {FixCall, "The call is not valid. Nothing was sent. Correct the call."},

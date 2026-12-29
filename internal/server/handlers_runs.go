@@ -18,42 +18,6 @@ import (
 	"github.com/sheringfords/seigo/internal/store"
 )
 
-// listRunsLimit is how many runs GET /v1/runs returns at most.
-const listRunsLimit = 100
-
-func (s *Server) handleListRuns(w http.ResponseWriter, r *http.Request) {
-	principal, ok := s.requireRole(w, r, RoleOperator)
-	if !ok {
-		return
-	}
-	// Tenant-scoped: only runs of the operator's bound tenant, unless it is
-	// a global operator. The database applies the tenant before the limit, so
-	// another tenant's runs cannot take this one's places.
-	var runs []store.RunRecord
-	var err error
-	if !principal.Enforced || s.isGlobalOperator(principal) {
-		runs, err = s.store.ListRuns(r.Context(), listRunsLimit)
-	} else {
-		runs, err = s.store.ListTenantRuns(r.Context(), s.boundTenant(principal), listRunsLimit)
-	}
-	if err != nil {
-		s.internalError(w, "list the runs", err, nil)
-		return
-	}
-	redacted := make([]store.RunRecord, 0, len(runs))
-	for _, run := range runs {
-		if s.canAccessRun(principal, run) {
-			redacted = append(redacted, redactRunRecord(run))
-		}
-	}
-	cs := s.circuitStatus(r.Context())
-	writeJSON(w, http.StatusOK, map[string]any{
-		"runs":           redacted,
-		"open_uncertain": cs.OpenUncertain,
-		"circuit_open":   cs.Open,
-	})
-}
-
 func (s *Server) handleGetRun(w http.ResponseWriter, r *http.Request) {
 	principal, ok := s.requireRole(w, r, RoleAgent)
 	if !ok {
@@ -88,6 +52,10 @@ func (s *Server) handleGetRun(w http.ResponseWriter, r *http.Request) {
 			s.withholdOutput(w, *run, err)
 			return
 		}
+	}
+	if run.SearchAttributes, err = s.store.RunAttributes(r.Context(), run.ID); err != nil {
+		s.internalError(w, "read the run", err, nil)
+		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"run":    redactRunRecord(*run),

@@ -45,6 +45,10 @@ const (
 	HeaderLockTTLMs       = "X-Seigo-Lock-TTL-Ms"      // requested lock TTL in milliseconds
 	HeaderTaintLabels     = "X-Seigo-Taint-Labels"     // RFC-004 IFC labels (comma-separated)
 
+	// HeaderAttributePrefix begins the headers that set search attributes:
+	// X-Seigo-Attr-Customer-Id sets customer_id.
+	HeaderAttributePrefix = "X-Seigo-Attr-"
+
 	// HeaderForkToken carries a server-issued, MAC-authenticated fork token
 	// (see IssueForkToken); clients never mint one.
 	HeaderForkToken = "X-Seigo-Fork-Token"

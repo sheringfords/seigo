@@ -9,11 +9,13 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -305,6 +307,18 @@ func cmdStatus(args []string) int {
 	}
 	if r.ErrorSummary != "" {
 		fmt.Printf("Error Summary:   %s\n", r.ErrorSummary)
+	}
+	attributes, err := eng.Store.RunAttributes(context.Background(), r.ID)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
+	for _, name := range slices.Sorted(maps.Keys(attributes)) {
+		value := attributes[name].Value()
+		if text, ok := value.(string); ok {
+			value = proof.RedactTextSecrets(text)
+		}
+		fmt.Printf("Attribute:       %s=%v\n", name, value)
 	}
 	if r.ReconciliationDisposition != "" {
 		fmt.Printf("Reconciliation:  %s by %s at %s (%s)\n", r.ReconciliationDisposition, r.ReconciliationActor, r.ReconciledAt, r.ReconciliationReason)
