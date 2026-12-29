@@ -603,6 +603,7 @@ var probeFields = map[string][]string{
 	"deploy":   {"url", "headers", "provider", "deployment_id", "revision_id", "id_field", "revision_field", "ready_field", "ready_value"},
 	"object":   {"url", "headers", "expected_etag", "content_length", "metadata"},
 	"cmd":      {"probe_cmd", "absent_exit_code"},
+	"pack":     {"pack_file", "pack_attestation", "pack_key", "secret_refs"},
 }
 
 var commonProbeFields = []string{"timeout", "probe_inputs", "witnesses"}

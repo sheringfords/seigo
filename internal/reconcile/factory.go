@@ -107,6 +107,8 @@ func fromConfig(rc *config.ReconcileConfig) (Driver, error) {
 		return &DeployDriver{URL: rc.URL, Headers: rc.Headers, Provider: rc.Provider, DeploymentID: rc.DeploymentID, RevisionID: rc.RevisionID, IDField: rc.IDField, RevisionField: rc.RevisionField, ReadyField: rc.ReadyField, ReadyValue: rc.ReadyValue, Timeout: timeout}, nil
 	case "object":
 		return &ObjectDriver{URL: rc.URL, Headers: rc.Headers, ExpectedETag: rc.ExpectedETag, ContentLength: rc.ContentLength, Metadata: rc.Metadata, Timeout: timeout}, nil
+	case "pack":
+		return packFromConfig(rc, timeout)
 	case "cmd":
 		return &CmdDriver{
 			Command:        rc.ProbeCmd,
