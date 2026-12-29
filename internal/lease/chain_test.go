@@ -167,13 +167,13 @@ func TestSignaturesBeforeTheDomainStillVerify(t *testing.T) {
 		if err := json.Unmarshal([]byte(raw), &l); err != nil {
 			t.Fatal(err)
 		}
-		if err := VerifyOffline(l, pub, "ed25519:legacy", at); err != nil {
+		if err := VerifyOffline(l, ed25519Key(t, pub), "ed25519:legacy", at); err != nil {
 			t.Fatalf("%s: %v", l.ID, err)
 		}
 		// The version is signed: an old lease cannot be passed off as a new one.
 		for _, v := range []int{-1, 1, 3, 4} {
 			l.Version = v
-			if err := VerifyOffline(l, pub, "", at); !errors.Is(err, ErrLeaseInvalid) {
+			if err := VerifyOffline(l, ed25519Key(t, pub), "", at); !errors.Is(err, ErrLeaseInvalid) {
 				t.Fatalf("%s as version %d: %v", l.ID, v, err)
 			}
 		}
@@ -182,12 +182,12 @@ func TestSignaturesBeforeTheDomainStillVerify(t *testing.T) {
 	if err := json.Unmarshal([]byte(revocationV1), &rl); err != nil {
 		t.Fatal(err)
 	}
-	if err := VerifyRevocations(rl, pub, "ed25519:legacy"); err != nil {
+	if err := VerifyRevocations(rl, ed25519Key(t, pub), "ed25519:legacy"); err != nil {
 		t.Fatal(err)
 	}
 	for _, v := range []int{0, 2, 3} {
 		rl.Version = v
-		if err := VerifyRevocations(rl, pub, ""); !errors.Is(err, ErrLeaseInvalid) {
+		if err := VerifyRevocations(rl, ed25519Key(t, pub), ""); !errors.Is(err, ErrLeaseInvalid) {
 			t.Fatalf("revocation list as version %d: %v", v, err)
 		}
 	}
@@ -213,10 +213,10 @@ func TestNewSignaturesCarryADomain(t *testing.T) {
 	if rl.Version != 2 {
 		t.Fatalf("revocation list version %d, want 2", rl.Version)
 	}
-	if err := VerifyRevocations(*rl, id.PublicKey, id.KeyID); err != nil {
+	if err := VerifyRevocations(*rl, ed25519Key(t, id.PublicKey), id.KeyID); err != nil {
 		t.Fatal(err)
 	}
-	if err := VerifyOffline(*l, id.PublicKey, id.KeyID, AuthContext{Action: "deploy"}); err != nil {
+	if err := VerifyOffline(*l, ed25519Key(t, id.PublicKey), id.KeyID, AuthContext{Action: "deploy"}); err != nil {
 		t.Fatal(err)
 	}
 	// The digest under the domain differs from the one without it, so neither
@@ -231,7 +231,16 @@ func TestNewSignaturesCarryADomain(t *testing.T) {
 	}
 	bare := *l
 	bare.Version = 2
-	if err := VerifyOffline(bare, id.PublicKey, "", AuthContext{Action: "deploy"}); !errors.Is(err, ErrLeaseInvalid) {
+	if err := VerifyOffline(bare, ed25519Key(t, id.PublicKey), "", AuthContext{Action: "deploy"}); !errors.Is(err, ErrLeaseInvalid) {
 		t.Fatalf("a version 3 signature verified as version 2: %v", err)
 	}
+}
+
+func ed25519Key(t *testing.T, pub ed25519.PublicKey) proof.Verifier {
+	t.Helper()
+	v, err := proof.NewVerifier(proof.AlgEd25519, pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return v
 }

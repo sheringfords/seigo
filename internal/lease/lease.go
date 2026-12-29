@@ -2,7 +2,6 @@ package lease
 
 import (
 	"context"
-	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
@@ -236,7 +235,7 @@ func (m *Manager) withRegistry(fn func(*leaseRegistry) error) error {
 
 func (m *Manager) sign(l *Lease) error {
 	if m.identity == nil {
-		return errors.New("lease manager requires Ed25519 identity")
+		return errors.New("lease manager requires a signing identity")
 	}
 	l.KeyID = m.identity.KeyID
 	l.Version = leaseVersion
@@ -249,25 +248,24 @@ func (m *Manager) sign(l *Lease) error {
 	if err != nil {
 		return err
 	}
-	sig := ed25519.Sign(m.identity.PrivateKey, digest)
+	sig, err := m.identity.Sign(digest)
+	if err != nil {
+		return err
+	}
 	l.Signature = base64.StdEncoding.EncodeToString(sig)
 	return nil
 }
 
-// VerifySignature checks the Ed25519 signature over the canonical lease payload.
+// VerifySignature checks the signature over the canonical lease payload.
 func (m *Manager) VerifySignature(l Lease) error {
 	if m.identity == nil || l.KeyID != m.identity.KeyID {
 		return ErrLeaseInvalid
 	}
-	digest, err := leaseDigest(l)
+	v, err := m.identity.Verifier()
 	if err != nil {
 		return ErrLeaseInvalid
 	}
-	sig, err := base64.StdEncoding.DecodeString(l.Signature)
-	if err != nil || !ed25519.Verify(m.identity.PublicKey, digest, sig) {
-		return ErrLeaseInvalid
-	}
-	return nil
+	return verifySignature(l, v)
 }
 
 // Issue creates, signs, and durably registers a new root capability lease.

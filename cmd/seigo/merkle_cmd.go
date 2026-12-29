@@ -20,7 +20,7 @@ func writeMerkleAttestation(id *proof.Identity, b proof.Bundle, batch int, path 
 	return os.WriteFile(path, append(raw, '\n'), 0o600)
 }
 
-func verifyMerkleAttestationFile(b proof.Bundle, path, wantHead string) (proof.EpochChain, error) {
+func verifyMerkleAttestationFile(b proof.Bundle, path, wantHead string, keys *proof.Keyring, anchored *proof.Anchored) (proof.EpochChain, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return proof.EpochChain{}, err
@@ -29,7 +29,7 @@ func verifyMerkleAttestationFile(b proof.Bundle, path, wantHead string) (proof.E
 	if err := json.Unmarshal(raw, &a); err != nil {
 		return proof.EpochChain{}, fmt.Errorf("invalid merkle attestation JSON: %w", err)
 	}
-	chain, err := proof.VerifyMerkleAttestation(b, a)
+	chain, err := proof.VerifyMerkleAttestation(b, a, keys, anchored)
 	if err != nil {
 		return chain, err
 	}

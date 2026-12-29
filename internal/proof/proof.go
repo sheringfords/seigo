@@ -63,7 +63,7 @@ const (
 // another Seigo artifact. Leases and revocation lists have their own (package lease).
 const eventDomain = "seigo.event.v1\x00"
 
-// Identity holds a local Ed25519 signing keypair.
+// Identity is a signing key: PrivateKey, or Signer if NewIdentity made it.
 //
 // AuthorityIncarnation is not set by seigo, so events and witnesses do not name
 // one. Leases and approval tokens do: they get it from the store (package
@@ -76,9 +76,12 @@ type Identity struct {
 	KeyID                string
 	PublicPEM            string
 	AuthorityIncarnation uint64
+	// Signer, if it is set, signs in place of PrivateKey, which is then empty.
+	Signer   Signer
+	verifier Verifier
 }
 
-// Event is a single hash-linked, Ed25519-signed record in a Run's proof log.
+// Event is a single hash-linked, signed record in a Run's proof log.
 type Event struct {
 	SchemaVersion        string         `json:"schema_version"`
 	Seq                  int            `json:"seq"`
@@ -149,22 +152,26 @@ func KeyIDFor(pub ed25519.PublicKey) string {
 
 // LoadOrCreateIdentity loads `.seigo/signing.key` or creates a new Ed25519
 // keypair. It refuses to go on beside a signing.pub of another key
-// (ErrPublicKeyMismatch).
+// (ErrPublicKeyMismatch), and does not open an encrypted key (OpenIdentity).
 func LoadOrCreateIdentity(stateDir string) (*Identity, bool, error) {
+	return OpenIdentity(stateDir, nil, nil)
+}
+
+func loadOrCreate(stateDir string, passphrase []byte) (*Identity, bool, error) {
 	if err := atomicfile.MkdirAll(stateDir, 0o700); err != nil {
 		return nil, false, fmt.Errorf("create state dir %s: %w", stateDir, err)
 	}
 	privPath := filepath.Join(stateDir, PrivateKeyFilename)
 	pubPath := filepath.Join(stateDir, PublicKeyFilename)
 
-	if id, err := loadIdentity(privPath, pubPath); err == nil || !errors.Is(err, os.ErrNotExist) {
+	if id, err := loadIdentity(privPath, pubPath, passphrase); err == nil || !errors.Is(err, os.ErrNotExist) {
 		return id, false, err
 	}
 	// A public key without its private key is not ours to replace: whoever
 	// verifies with it would stop trusting what this server signs.
 	if _, err := os.Stat(pubPath); err == nil {
 		// Another process that starts now writes the private key first.
-		id, err := loadIdentity(privPath, pubPath)
+		id, err := loadIdentity(privPath, pubPath, passphrase)
 		if errors.Is(err, os.ErrNotExist) {
 			err = fmt.Errorf("%w: %s exists and %s does not; restore the private key, or move the public key away to start with a new one", ErrPublicKeyMismatch, pubPath, privPath)
 		}
@@ -177,29 +184,28 @@ func LoadOrCreateIdentity(stateDir string) (*Identity, bool, error) {
 	if err != nil {
 		return nil, false, fmt.Errorf("generate ed25519 key: %w", err)
 	}
-	privDER, err := x509.MarshalPKCS8PrivateKey(priv)
+	data, err := marshalKey(priv, passphrase)
 	if err != nil {
-		return nil, false, fmt.Errorf("marshal private key: %w", err)
+		return nil, false, err
 	}
-	privPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: privDER})
 
-	err = atomicfile.Create(privPath, privPEM, 0o600)
+	err = atomicfile.Create(privPath, data, 0o600)
 	if err != nil && !errors.Is(err, os.ErrExist) {
 		return nil, false, fmt.Errorf("create %s: %w", privPath, err)
 	}
 	// If another process was faster, its key file is complete and counts.
-	id, loadErr := loadIdentity(privPath, pubPath)
+	id, loadErr := loadIdentity(privPath, pubPath, passphrase)
 	return id, err == nil && loadErr == nil, loadErr
 }
 
 // loadIdentity reads the signing key and checks the public key beside it. The
 // error is os.ErrNotExist only if there is no signing key.
-func loadIdentity(privPath, pubPath string) (*Identity, error) {
+func loadIdentity(privPath, pubPath string, passphrase []byte) (*Identity, error) {
 	data, err := os.ReadFile(privPath)
 	if err != nil {
 		return nil, fmt.Errorf("read %s: %w", privPath, err)
 	}
-	id, err := parsePrivateKeyPEM(data)
+	id, err := parseKey(data, passphrase)
 	if err != nil {
 		return nil, fmt.Errorf("load %s: %w", privPath, err)
 	}
@@ -253,17 +259,45 @@ func parsePrivateKeyPEM(data []byte) (*Identity, error) {
 		return nil, errors.New("key is not Ed25519")
 	}
 	pub := priv.Public().(ed25519.PublicKey)
-	pubDER, err := x509.MarshalPKIXPublicKey(pub)
+	pubPEM, err := publicPEM(AlgEd25519, pub)
 	if err != nil {
 		return nil, err
 	}
-	pubPEM := pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: pubDER})
 	return &Identity{
 		PrivateKey: priv,
 		PublicKey:  pub,
 		KeyID:      KeyIDFor(pub),
-		PublicPEM:  string(pubPEM),
+		PublicPEM:  pubPEM,
 	}, nil
+}
+
+// rawKeyPEM is the PEM type of a public key that is not Ed25519. Its Algorithm
+// header names the algorithm, and the content is the raw key.
+const rawKeyPEM = "SEIGO PUBLIC KEY"
+
+// publicPEM writes a public key as text: PKIX for Ed25519.
+func publicPEM(algorithm string, public []byte) (string, error) {
+	block := &pem.Block{Type: rawKeyPEM, Headers: map[string]string{"Algorithm": algorithm}, Bytes: public}
+	if algorithm == AlgEd25519 {
+		der, err := x509.MarshalPKIXPublicKey(ed25519.PublicKey(public))
+		if err != nil {
+			return "", err
+		}
+		block = &pem.Block{Type: "PUBLIC KEY", Bytes: der}
+	}
+	return string(pem.EncodeToMemory(block)), nil
+}
+
+// ParseVerifierPEM reads a public key of any algorithm that this build knows.
+func ParseVerifierPEM(pemStr string) (Verifier, error) {
+	if block, _ := pem.Decode([]byte(pemStr)); block != nil && block.Type == rawKeyPEM {
+		return NewVerifier(block.Headers["Algorithm"], block.Bytes)
+	}
+	pub, err := ParsePublicKeyPEM(pemStr)
+	if err != nil {
+		return nil, err
+	}
+	return newEd25519Verifier(pub)
 }
 
 // ParsePublicKeyPEM decodes an Ed25519 PKIX public key PEM.
@@ -571,8 +605,11 @@ func EventDigest(ev Event) ([]byte, error) {
 }
 
 // SignEvent populates SchemaVersion, KeyID, optional AuthorityIncarnation,
-// EventHash, and Ed25519 Signature over the raw SHA-256 digest.
+// EventHash, and the Signature over the raw SHA-256 digest.
 func (id *Identity) SignEvent(ev Event) (Event, error) {
+	if id == nil {
+		return Event{}, ErrNoSigner
+	}
 	ev.SchemaVersion = EventSchemaVersion
 	ev.KeyID = id.KeyID
 	if id.AuthorityIncarnation > 0 && ev.AuthorityIncarnation == 0 {
@@ -583,7 +620,10 @@ func (id *Identity) SignEvent(ev Event) (Event, error) {
 		return Event{}, fmt.Errorf("compute event digest: %w", err)
 	}
 	ev.EventHash = hex.EncodeToString(digest)
-	sig := ed25519.Sign(id.PrivateKey, digest)
+	sig, err := id.Sign(digest)
+	if err != nil {
+		return Event{}, err
+	}
 	ev.Signature = base64.StdEncoding.EncodeToString(sig)
 	return ev, nil
 }
@@ -602,44 +642,55 @@ type VerifyResult struct {
 // it carries. That shows the bundle was not changed since its key signed it,
 // and nothing about whose key that is: use VerifyBundleWithKeys for that.
 func VerifyBundle(b Bundle) (*VerifyResult, error) {
-	pub, err := ParsePublicKeyPEM(b.PublicKeyPEM)
+	v, err := ParseVerifierPEM(b.PublicKeyPEM)
 	if err != nil {
 		return nil, fmt.Errorf("invalid public_key_pem: %w", err)
 	}
-	return VerifyBundleWithKeys(b, map[string]ed25519.PublicKey{KeyIDFor(pub): pub})
+	return Trust(v).VerifyBundle(b, nil)
 }
 
-// VerifyBundleWithKeys verifies a Proof Bundle against the caller's trusted
-// Ed25519 public keys (key ID to key) and never trusts the key in the bundle.
-// It fails closed: every event must be of a known schema, belong to the run,
-// the action and the idempotency key of the bundle, follow the event before
-// it, and be signed by a trusted key. The bundle's own key ID must be trusted
-// too, and fit the public key next to it if there is one. More than one trusted
-// key serves a run that was open while the signing key changed.
+// VerifyBundleWithKeys is Keyring.VerifyBundle for Ed25519 public keys by their
+// key IDs.
 func VerifyBundleWithKeys(b Bundle, trustedKeys map[string]ed25519.PublicKey) (*VerifyResult, error) {
+	var pubs []ed25519.PublicKey
+	for id, pub := range trustedKeys {
+		if len(pub) != ed25519.PublicKeySize || KeyIDFor(pub) != id {
+			return nil, fmt.Errorf("trusted key %q does not match its public key", id)
+		}
+		pubs = append(pubs, pub)
+	}
+	return TrustEd25519(pubs...).VerifyBundle(b, nil)
+}
+
+// VerifyBundle verifies a Proof Bundle against the caller's trusted keys and never
+// trusts the key in the bundle. It fails closed: every event must be of a known
+// schema, belong to the run, the action and the idempotency key of the bundle,
+// follow the event before it, and be signed by a trusted key. The bundle's own key
+// ID must be trusted too, and fit the public key next to it if there is one. More
+// than one trusted key serves a run that was open while the signing key changed; the
+// keys of one history may only follow each other in their order.
+//
+// An event of a compromised key counts only if anchored shows that it is older.
+// anchored may be nil.
+func (r *Keyring) VerifyBundle(b Bundle, anchored *Anchored) (*VerifyResult, error) {
 	if b.SchemaVersion != SchemaVersion {
 		return nil, fmt.Errorf("unsupported proof schema_version %q (expected %q)", b.SchemaVersion, SchemaVersion)
 	}
 	if len(b.Events) == 0 {
 		return nil, errors.New("proof bundle contains zero events")
 	}
-	if len(trustedKeys) == 0 {
+	if r.Len() == 0 {
 		return nil, errors.New("trustedKeys must be non-empty")
 	}
-	for id, pub := range trustedKeys {
-		if len(pub) != ed25519.PublicKeySize || KeyIDFor(pub) != id {
-			return nil, fmt.Errorf("trusted key %q does not match its public key", id)
-		}
-	}
-	if _, ok := trustedKeys[b.KeyID]; !ok {
-		return nil, fmt.Errorf("untrusted bundle key_id %q", b.KeyID)
+	if _, err := r.key(b.KeyID); err != nil {
+		return nil, fmt.Errorf("bundle: %w", err)
 	}
 	if b.PublicKeyPEM != "" {
-		pub, err := ParsePublicKeyPEM(b.PublicKeyPEM)
+		v, err := ParseVerifierPEM(b.PublicKeyPEM)
 		if err != nil {
 			return nil, fmt.Errorf("invalid public_key_pem: %w", err)
 		}
-		if id := KeyIDFor(pub); b.KeyID != id {
+		if id := v.KeyID(); b.KeyID != id {
 			return nil, fmt.Errorf("key_id mismatch: bundle claims %q, public key derives %q", b.KeyID, id)
 		}
 	}
@@ -647,7 +698,7 @@ func VerifyBundleWithKeys(b Bundle, trustedKeys map[string]ed25519.PublicKey) (*
 		return nil, errors.New("bundle has no run_id")
 	}
 
-	prevHash, prevSchema := "", ""
+	prevHash, prevSchema, version := "", "", 0
 	for i, ev := range b.Events {
 		if ev.Seq != i+1 {
 			return nil, fmt.Errorf("event %d: sequence mismatch (got %d, expected %d)", i, ev.Seq, i+1)
@@ -666,9 +717,12 @@ func VerifyBundleWithKeys(b Bundle, trustedKeys map[string]ed25519.PublicKey) (*
 		if ev.IdempotencyKey != b.Run.IdempotencyKey {
 			return nil, fmt.Errorf("event #%d: idempotency_key mismatch", ev.Seq)
 		}
-		pub, ok := trustedKeys[ev.KeyID]
-		if !ok {
-			return nil, fmt.Errorf("event #%d: untrusted key_id %q", ev.Seq, ev.KeyID)
+		key, err := r.key(ev.KeyID)
+		if err != nil {
+			return nil, fmt.Errorf("event #%d: %w", ev.Seq, err)
+		}
+		if key.version < version {
+			return nil, fmt.Errorf("event #%d: signed by key version %d after version %d", ev.Seq, key.version, version)
 		}
 		if ev.PreviousEventHash != prevHash {
 			return nil, fmt.Errorf("event #%d: hash chain broken (got previous_event_hash %q, expected %q)", ev.Seq, ev.PreviousEventHash, prevHash)
@@ -682,14 +736,16 @@ func VerifyBundleWithKeys(b Bundle, trustedKeys map[string]ed25519.PublicKey) (*
 		if ev.EventHash != expectedHash {
 			return nil, fmt.Errorf("event #%d (%s): event_hash mismatch (tampered payload: recorded %s, computed %s)", ev.Seq, ev.EventType, ev.EventHash, expectedHash)
 		}
-		sigBytes, err := base64.StdEncoding.DecodeString(ev.Signature)
-		if err != nil || base64.StdEncoding.EncodeToString(sigBytes) != ev.Signature {
+		if !canonical64(ev.Signature) {
 			return nil, fmt.Errorf("event #%d: signature is not canonical base64", ev.Seq)
 		}
-		if !ed25519.Verify(pub, digest, sigBytes) {
-			return nil, fmt.Errorf("event #%d (%s): Ed25519 signature verification failed", ev.Seq, ev.EventType)
+		if err := verify64(key.v, digest, ev.Signature); err != nil {
+			return nil, fmt.Errorf("event #%d (%s): %s signature verification failed", ev.Seq, ev.EventType, key.v.Algorithm())
 		}
-		prevHash, prevSchema = ev.EventHash, ev.SchemaVersion
+		if err := key.admit(ev, anchored); err != nil {
+			return nil, fmt.Errorf("event #%d (%s): %w", ev.Seq, ev.EventType, err)
+		}
+		prevHash, prevSchema, version = ev.EventHash, ev.SchemaVersion, key.version
 	}
 
 	if b.RootHash != prevHash {

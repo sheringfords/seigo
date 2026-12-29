@@ -148,11 +148,15 @@ func (c *Callbacks) Send(ctx context.Context, url, id string, body []byte) error
 // The signature is over "seigo.callback.v1", a zero byte, the time in Unix seconds, a
 // dot and the body as it is sent.
 func SignCallback(id *proof.Identity, body []byte, now time.Time) (string, error) {
-	if id == nil || len(id.PrivateKey) != ed25519.PrivateKeySize || len(body) > MaxWebhookBody {
+	if proof.Ed25519Public(id.Key()) == nil || len(body) > MaxWebhookBody {
 		return "", ErrSignature
 	}
 	t := strconv.FormatInt(now.Unix(), 10)
-	return "t=" + t + ",kid=" + id.KeyID + ",ed25519=" + base64.StdEncoding.EncodeToString(ed25519.Sign(id.PrivateKey, callbackInput(t, body))), nil
+	sig, err := id.Sign(callbackInput(t, body))
+	if err != nil {
+		return "", err
+	}
+	return "t=" + t + ",kid=" + id.KeyID + ",ed25519=" + base64.StdEncoding.EncodeToString(sig), nil
 }
 
 func callbackInput(t string, body []byte) []byte {

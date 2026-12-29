@@ -7,6 +7,7 @@ package witness
 
 import (
 	"bytes"
+	"crypto"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/base64"
@@ -99,12 +100,12 @@ type Draft struct {
 }
 
 // Issue signs d and returns the witness file. What Verify would refuse is not
-// signed.
-func Issue(key ed25519.PrivateKey, d Draft) ([]byte, error) {
-	if len(key) != ed25519.PrivateKeySize {
+// signed. Version 1 is Ed25519 only: another key is refused.
+func Issue(key crypto.Signer, d Draft) ([]byte, error) {
+	pub := proof.Ed25519Public(key)
+	if pub == nil {
 		return nil, fail("bad_field", "no signing key")
 	}
-	pub := key.Public().(ed25519.PublicKey)
 	events, leaves, prev := []any{}, [][]byte{}, ""
 	for i, e := range d.Events {
 		if e.Detail == nil {
@@ -156,13 +157,17 @@ func Issue(key ed25519.PrivateKey, d Draft) ([]byte, error) {
 }
 
 // sign sets witness_id and signature.
-func sign(key ed25519.PrivateKey, w map[string]any) error {
+func sign(key crypto.Signer, w map[string]any) error {
 	id, err := hash(witnessDomain, without(w, "witness_id", "signature"))
 	if err != nil {
 		return err
 	}
+	sig, err := proof.SignEd25519(key, id)
+	if err != nil {
+		return err
+	}
 	w["witness_id"] = hex.EncodeToString(id)
-	w["signature"] = map[string]any{"alg": "ed25519", "key_id": KeyID(key.Public().(ed25519.PublicKey)), "value": base64.StdEncoding.EncodeToString(ed25519.Sign(key, id))}
+	w["signature"] = map[string]any{"alg": "ed25519", "key_id": KeyID(proof.Ed25519Public(key)), "value": base64.StdEncoding.EncodeToString(sig)}
 	return nil
 }
 
@@ -186,9 +191,9 @@ func pae(payload []byte) []byte {
 
 // InToto wraps a standalone witness, unchanged, in an in-toto Statement and a
 // DSSE envelope with the same key.
-func InToto(key ed25519.PrivateKey, witness []byte) ([]byte, error) {
-	pub, ok := key.Public().(ed25519.PublicKey)
-	if !ok || len(key) != ed25519.PrivateKeySize {
+func InToto(key crypto.Signer, witness []byte) ([]byte, error) {
+	pub := proof.Ed25519Public(key)
+	if pub == nil {
 		return nil, fail("bad_field", "no signing key")
 	}
 	pins := map[string]ed25519.PublicKey{KeyID(pub): pub}
@@ -210,9 +215,13 @@ func InToto(key ed25519.PrivateKey, witness []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	sig, err := proof.SignEd25519(key, pae(payload))
+	if err != nil {
+		return nil, err
+	}
 	out, err := encode(map[string]any{
 		"payloadType": PayloadType, "payload": base64.StdEncoding.EncodeToString(payload),
-		"signatures": []any{map[string]any{"keyid": KeyID(pub), "sig": base64.StdEncoding.EncodeToString(ed25519.Sign(key, pae(payload)))}},
+		"signatures": []any{map[string]any{"keyid": KeyID(pub), "sig": base64.StdEncoding.EncodeToString(sig)}},
 	})
 	if err != nil {
 		return nil, err

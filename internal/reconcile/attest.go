@@ -71,7 +71,11 @@ func AttestProbePack(ctx context.Context, raw []byte, id *proof.Identity, now ti
 	if err != nil {
 		return nil, report, err
 	}
-	a.Signature = base64.StdEncoding.EncodeToString(ed25519.Sign(id.PrivateKey, d))
+	sig, err := proof.SignEd25519(id.Key(), d)
+	if err != nil {
+		return nil, report, err
+	}
+	a.Signature = base64.StdEncoding.EncodeToString(sig)
 	return a, report, nil
 }
 

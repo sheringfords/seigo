@@ -6,16 +6,16 @@ package proof
 // needs every event to check one. Merkle batching adds O(log N) inclusion
 // proofs: events are grouped into fixed-size batches ("epochs"), each batch
 // gets an RFC 6962-style SHA-256 Merkle root, and each epoch root is
-// Ed25519-signed and names the digest of the previous epoch root, giving a
+// signed and names the digest of the previous epoch root, giving a
 // second, coarser chain next to the event chain. Everything verifies offline.
-// Nothing is anchored anywhere external: a verifier detects tampering,
-// omission, reordering and gaps inside what it holds, but detecting a
-// truncated tail needs a head (latest root hash or leaf count) obtained out
-// of band; see VerifyEpochRootChain. For a log that grows, see EpochHead.
+// A verifier detects tampering, omission, reordering and gaps inside what it
+// holds. Detecting a truncated tail needs a head (latest root hash or leaf
+// count) from somewhere else; see VerifyEpochRootChain. The roots of one run
+// are signed when somebody asks for them. For roots over all runs that are kept
+// outside of the server, see AnchorLog. For a log that grows, see EpochHead.
 
 import (
 	"bytes"
-	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -173,7 +173,7 @@ func (e EpochRoot) hashHex() (string, error) {
 // SignEpochRoots batches leaves into epochs of batch leaves (the last may be
 // shorter) and returns the signed, chained epoch roots.
 func SignEpochRoots(id *Identity, scope string, leaves [][]byte, batch int) ([]EpochRoot, error) {
-	if id == nil || len(id.PrivateKey) != ed25519.PrivateKeySize {
+	if id == nil {
 		return nil, merkleErr("signing identity required")
 	}
 	if batch < 1 || batch > MaxMerkleBatch {
@@ -183,53 +183,84 @@ func SignEpochRoots(id *Identity, scope string, leaves [][]byte, batch int) ([]E
 		return nil, merkleErr("no leaves")
 	}
 	var out []EpochRoot
-	prev := ""
+	var prev *EpochRoot
 	for start := 0; start < len(leaves); start += batch {
-		end := min(start+batch, len(leaves))
-		var tree MerkleTree
-		for _, leaf := range leaves[start:end] {
-			tree.Append(leaf)
-		}
-		root, err := tree.Root()
+		er, err := NextEpochRoot(id, scope, prev, leaves[start:min(start+batch, len(leaves))])
 		if err != nil {
 			return nil, err
 		}
-		er := EpochRoot{
-			Schema: EpochRootSchema, Scope: scope, Epoch: uint64(len(out) + 1), StartIndex: start, Size: end - start,
-			Root: hex.EncodeToString(root), PrevRootHash: prev, KeyID: KeyIDFor(id.PublicKey),
-		}
-		d, err := er.Digest()
-		if err != nil {
-			return nil, err
-		}
-		er.Signature = base64.StdEncoding.EncodeToString(ed25519.Sign(id.PrivateKey, d))
-		prev = hex.EncodeToString(d)
 		out = append(out, er)
+		prev = &er
 	}
 	return out, nil
 }
 
+// NextEpochRoot signs the epoch after prev, which is nil for the first one.
+func NextEpochRoot(id *Identity, scope string, prev *EpochRoot, leaves [][]byte) (EpochRoot, error) {
+	if len(leaves) > MaxMerkleBatch {
+		return EpochRoot{}, merkleErr("%d leaves in one epoch", len(leaves))
+	}
+	root, err := BuildMerkleRoot(leaves)
+	if err != nil {
+		return EpochRoot{}, err
+	}
+	if id == nil {
+		return EpochRoot{}, merkleErr("signing identity required")
+	}
+	er := EpochRoot{
+		Schema: EpochRootSchema, Scope: scope, Epoch: 1, Size: len(leaves),
+		Root: hex.EncodeToString(root), KeyID: id.KeyID,
+	}
+	if prev != nil {
+		er.Epoch, er.StartIndex = prev.Epoch+1, prev.StartIndex+prev.Size
+		if er.PrevRootHash, err = prev.hashHex(); err != nil {
+			return EpochRoot{}, err
+		}
+	}
+	d, err := er.Digest()
+	if err != nil {
+		return EpochRoot{}, err
+	}
+	sig, err := id.Sign(d)
+	if err != nil {
+		return EpochRoot{}, err
+	}
+	er.Signature = base64.StdEncoding.EncodeToString(sig)
+	return er, nil
+}
+
 // VerifyEpochRoot checks one root's schema, key and signature.
-func VerifyEpochRoot(er EpochRoot, pub ed25519.PublicKey) error {
+func VerifyEpochRoot(er EpochRoot, keys *Keyring) error {
+	if err := keys.verifyRootSignature(er); err != nil {
+		return err
+	}
+	if k, err := keys.key(er.KeyID); err != nil || !k.compromised.IsZero() {
+		return fmt.Errorf("%w: %s signed epoch %d", ErrKeyCompromised, er.KeyID, er.Epoch)
+	}
+	return nil
+}
+
+// verifyRootSignature is VerifyEpochRoot for a key that may be compromised.
+func (r *Keyring) verifyRootSignature(er EpochRoot) error {
 	if er.Schema != EpochRootSchema {
 		return merkleErr("epoch %d: unsupported schema %q", er.Epoch, er.Schema)
 	}
-	if len(pub) != ed25519.PublicKeySize || er.KeyID != KeyIDFor(pub) {
-		return merkleErr("epoch %d: key_id %q is not the trusted key", er.Epoch, er.KeyID)
-	}
-	sig, err := base64.StdEncoding.Strict().DecodeString(er.Signature)
+	k, err := r.key(er.KeyID)
 	if err != nil {
-		return merkleErr("epoch %d: bad signature encoding", er.Epoch)
+		return fmt.Errorf("%w: epoch %d: %w", ErrMerkle, er.Epoch, err)
 	}
 	d, err := er.Digest()
-	if err != nil || !ed25519.Verify(pub, d, sig) {
+	if err != nil {
+		return merkleErr("epoch %d: %v", er.Epoch, err)
+	}
+	if err := verify64(k.v, d, er.Signature); err != nil {
 		return merkleErr("epoch %d: signature does not verify", er.Epoch)
 	}
-	if _, err := hex.DecodeString(er.Root); err != nil || len(er.Root) != 64 {
+	if !isDigest(er.Root) {
 		return merkleErr("epoch %d: malformed root", er.Epoch)
 	}
-	if er.Size < 1 || er.StartIndex < 0 {
-		return merkleErr("epoch %d: empty or negative range", er.Epoch)
+	if er.Size < 1 || er.Size > MaxMerkleBatch || er.StartIndex < 0 {
+		return merkleErr("epoch %d: empty, too large or negative range", er.Epoch)
 	}
 	return nil
 }
@@ -246,15 +277,22 @@ type EpochChain struct {
 // previous-root digests and valid signatures. If wantHead is non-empty the
 // chain must end at that digest, which detects a truncated tail; without an
 // out-of-band head, dropping trailing epochs is undetectable by design.
-func VerifyEpochRootChain(roots []EpochRoot, pub ed25519.PublicKey, wantHead string) (EpochChain, error) {
+func VerifyEpochRootChain(roots []EpochRoot, keys *Keyring, wantHead string) (EpochChain, error) {
+	for _, er := range roots {
+		if err := VerifyEpochRoot(er, keys); err != nil {
+			return EpochChain{}, err
+		}
+	}
+	return linkRoots(roots, wantHead)
+}
+
+// linkRoots is VerifyEpochRootChain for roots whose signatures were checked.
+func linkRoots(roots []EpochRoot, wantHead string) (EpochChain, error) {
 	if len(roots) == 0 {
 		return EpochChain{}, merkleErr("no epoch roots")
 	}
 	prev, next, scope := "", 0, roots[0].Scope
 	for i, er := range roots {
-		if err := VerifyEpochRoot(er, pub); err != nil {
-			return EpochChain{}, err
-		}
 		if er.Epoch != uint64(i+1) {
 			return EpochChain{}, merkleErr("epoch gap: position %d holds epoch %d", i, er.Epoch)
 		}
@@ -281,8 +319,8 @@ func VerifyEpochRootChain(roots []EpochRoot, pub ed25519.PublicKey, wantHead str
 
 // VerifyEpochBatches verifies the root chain and that leaves are exactly the
 // leaves it commits to: any altered, missing, extra or reordered leaf fails.
-func VerifyEpochBatches(roots []EpochRoot, leaves [][]byte, pub ed25519.PublicKey, wantHead string) (EpochChain, error) {
-	chain, err := VerifyEpochRootChain(roots, pub, wantHead)
+func VerifyEpochBatches(roots []EpochRoot, leaves [][]byte, keys *Keyring, wantHead string) (EpochChain, error) {
+	chain, err := VerifyEpochRootChain(roots, keys, wantHead)
 	if err != nil {
 		return EpochChain{}, err
 	}
@@ -333,14 +371,12 @@ func BuildMerkleAttestation(id *Identity, b Bundle, batch int) (MerkleAttestatio
 	return MerkleAttestation{Schema: MerkleAttestationSchema, RunID: b.Run.RunID, BatchSize: batch, BundleRootHash: b.RootHash, Roots: roots}, nil
 }
 
-// VerifyMerkleAttestation verifies b (linear chain and signatures) and that
-// a commits to exactly b's events under b's key, in fixed-size batches.
-func VerifyMerkleAttestation(b Bundle, a MerkleAttestation) (EpochChain, error) {
-	if _, err := VerifyBundle(b); err != nil {
-		return EpochChain{}, err
-	}
-	pub, err := ParsePublicKeyPEM(b.PublicKeyPEM)
-	if err != nil {
+// VerifyMerkleAttestation verifies b (linear chain and signatures) and that a
+// commits to exactly b's events under b's key, in fixed-size batches. The caller
+// pins keys: the public key in b is never used, because whoever makes a bundle
+// chooses it. anchored may be nil (Keyring.VerifyBundle).
+func VerifyMerkleAttestation(b Bundle, a MerkleAttestation, keys *Keyring, anchored *Anchored) (EpochChain, error) {
+	if _, err := keys.VerifyBundle(b, anchored); err != nil {
 		return EpochChain{}, err
 	}
 	if a.Schema != MerkleAttestationSchema || a.RunID != b.Run.RunID || a.BundleRootHash != b.RootHash {
@@ -350,6 +386,9 @@ func VerifyMerkleAttestation(b Bundle, a MerkleAttestation) (EpochChain, error) 
 		return EpochChain{}, merkleErr("batch size %d", a.BatchSize)
 	}
 	for i, er := range a.Roots {
+		if er.KeyID != b.KeyID {
+			return EpochChain{}, merkleErr("epoch %d: signed by %s, and the bundle is of %s", er.Epoch, er.KeyID, b.KeyID)
+		}
 		if er.Scope != b.Run.RunID || (i < len(a.Roots)-1 && er.Size != a.BatchSize) || er.Size > a.BatchSize {
 			return EpochChain{}, merkleErr("epoch %d: not a %d-leaf batch of run %s", er.Epoch, a.BatchSize, b.Run.RunID)
 		}
@@ -358,7 +397,7 @@ func VerifyMerkleAttestation(b Bundle, a MerkleAttestation) (EpochChain, error) 
 	if err != nil {
 		return EpochChain{}, err
 	}
-	return VerifyEpochBatches(a.Roots, leaves, pub, "")
+	return VerifyEpochBatches(a.Roots, leaves, keys, "")
 }
 
 // EventInclusion proves one event is in an epoch without the other events.
@@ -399,8 +438,8 @@ func ProveEvent(b Bundle, a MerkleAttestation, seq int) (EventInclusion, error) 
 // VerifyEventInclusion checks inc against one signed epoch root of the run
 // runID, offline and in O(log batch). The same key signs the roots of every run,
 // so without the run a root of another one would do.
-func VerifyEventInclusion(runID string, er EpochRoot, inc EventInclusion, pub ed25519.PublicKey) error {
-	if err := VerifyEpochRoot(er, pub); err != nil {
+func VerifyEventInclusion(runID string, er EpochRoot, inc EventInclusion, keys *Keyring) error {
+	if err := VerifyEpochRoot(er, keys); err != nil {
 		return err
 	}
 	if runID == "" || er.Scope != runID {
@@ -409,18 +448,23 @@ func VerifyEventInclusion(runID string, er EpochRoot, inc EventInclusion, pub ed
 	if inc.Epoch != er.Epoch || inc.Seq-1 != er.StartIndex+inc.Index {
 		return merkleErr("inclusion for epoch %d/seq %d does not match epoch %d", inc.Epoch, inc.Seq, er.Epoch)
 	}
-	root, _ := hex.DecodeString(er.Root)
-	leaf, err := hex.DecodeString(inc.EventHash)
-	if err != nil {
+	return er.includes(inc.EventHash, inc.Index, inc.Proof)
+}
+
+// includes checks an inclusion proof against the root, whose signature was checked.
+func (e EpochRoot) includes(eventHash string, index int, nodes []string) error {
+	root, _ := hex.DecodeString(e.Root)
+	leaf, err := hex.DecodeString(eventHash)
+	if err != nil || !isDigest(eventHash) {
 		return merkleErr("malformed event hash")
 	}
-	proof := make([][]byte, 0, len(inc.Proof))
-	for _, p := range inc.Proof {
+	proof := make([][]byte, 0, len(nodes))
+	for _, p := range nodes {
 		h, err := hex.DecodeString(p)
 		if err != nil || len(h) != sha256.Size {
 			return merkleErr("malformed proof node")
 		}
 		proof = append(proof, h)
 	}
-	return VerifyInclusionProof(root, leaf, inc.Index, er.Size, proof)
+	return VerifyInclusionProof(root, leaf, index, e.Size, proof)
 }

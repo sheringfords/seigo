@@ -726,24 +726,24 @@ func TestMerkleExportVerifies(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := verifyMerkleExport(*b, att, inc); err != nil {
+	if _, _, err := verifyMerkleExport(*b, att, inc, e.s.keys); err != nil {
 		t.Fatalf("control: %v", err)
 	}
 	badInc := inc
 	badInc.EventHash = strings.Repeat("0", 64)
-	if _, _, err := verifyMerkleExport(*b, att, badInc); err == nil {
+	if _, _, err := verifyMerkleExport(*b, att, badInc, e.s.keys); err == nil {
 		t.Fatal("altered inclusion proof verified")
 	}
 	badAtt := att
 	badAtt.Roots = append([]proof.EpochRoot(nil), att.Roots[:len(att.Roots)-1]...)
-	if _, _, err := verifyMerkleExport(*b, badAtt, nil); err == nil {
+	if _, _, err := verifyMerkleExport(*b, badAtt, nil, e.s.keys); err == nil {
 		t.Fatal("truncated attestation verified")
 	}
 	badBundle := *b
 	badBundle.Events = append([]proof.Event(nil), b.Events...)
 	badBundle.Events[0].Summary += "x"
 	badBundle.Events[0].Actor += "x"
-	if _, _, err := verifyMerkleExport(badBundle, att, nil); err == nil {
+	if _, _, err := verifyMerkleExport(badBundle, att, nil, e.s.keys); err == nil {
 		t.Fatal("altered event verified")
 	}
 }

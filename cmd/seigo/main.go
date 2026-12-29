@@ -538,6 +538,11 @@ func cmdVerify(args []string) int {
 	if len(files) != 1 {
 		return usage()
 	}
+	keys := trusted.events()
+	if len(keys) == 0 && *merklePath != "" {
+		fmt.Fprintln(os.Stderr, "error: --merkle needs a --key that you got from the operator: the key inside the file proves nothing about who signed it")
+		return 2
+	}
 	if *merkleHead != "" && *merklePath == "" {
 		fmt.Fprintln(os.Stderr, "error: --merkle-head needs --merkle: without an attestation the head is not checked")
 		return 2
@@ -574,7 +579,7 @@ func cmdVerify(args []string) int {
 		return 1
 	}
 	verify, by := proof.VerifyBundle, "bundled key only"
-	if keys := trusted.events(); len(keys) > 0 {
+	if len(keys) > 0 {
 		by = "trusted keys"
 		verify = func(b proof.Bundle) (*proof.VerifyResult, error) { return proof.VerifyBundleWithKeys(b, keys) }
 	}
@@ -590,7 +595,11 @@ func cmdVerify(args []string) int {
 	fmt.Printf("  Signing Key:     %s\n", res.KeyID)
 	fmt.Printf("  Root Hash:       %s\n", res.RootHash)
 	if *merklePath != "" {
-		chain, err := verifyMerkleAttestationFile(bundle, *merklePath, *merkleHead)
+		var pubs []ed25519.PublicKey
+		for _, pub := range keys {
+			pubs = append(pubs, pub)
+		}
+		chain, err := verifyMerkleAttestationFile(bundle, *merklePath, *merkleHead, proof.TrustEd25519(pubs...), nil)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "VERIFY FAILED: %v\n", err)
 			return 1

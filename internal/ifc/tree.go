@@ -17,6 +17,7 @@ package ifc
 // authority that is not the value's producer (see flow.go).
 
 import (
+	"crypto"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/base64"
@@ -28,6 +29,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/sheringfords/seigo/internal/proof"
 )
 
 // ErrEnvelope is returned for envelopes that are malformed, unsigned, signed
@@ -394,15 +397,16 @@ func (w envelopeWire) digest() ([]byte, error) {
 
 // Seal serializes t as a signed envelope. Attachment bytes are bound by
 // digest; the caller transports them separately.
-func (t *LabeledTree) Seal(priv ed25519.PrivateKey) ([]byte, error) {
-	if len(priv) != ed25519.PrivateKeySize {
+func (t *LabeledTree) Seal(key crypto.Signer) ([]byte, error) {
+	pub := proof.Ed25519Public(key)
+	if pub == nil {
 		return nil, fmt.Errorf("%w: signing key required", ErrEnvelope)
 	}
 	payload, err := canonicalJSON(t.doc)
 	if err != nil {
 		return nil, err
 	}
-	w := envelopeWire{Version: envelopeVersion, Payload: payload, Labels: map[string][]string{}, KeyID: keyID(priv.Public().(ed25519.PublicKey))}
+	w := envelopeWire{Version: envelopeVersion, Payload: payload, Labels: map[string][]string{}, KeyID: keyID(pub)}
 	keys := make([]string, 0, len(t.nodes))
 	for k := range t.nodes {
 		keys = append(keys, k)
@@ -419,7 +423,11 @@ func (t *LabeledTree) Seal(priv ed25519.PrivateKey) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	w.Signature = base64.StdEncoding.EncodeToString(ed25519.Sign(priv, d))
+	sig, err := proof.SignEd25519(key, d)
+	if err != nil {
+		return nil, err
+	}
+	w.Signature = base64.StdEncoding.EncodeToString(sig)
 	return json.Marshal(w)
 }
 

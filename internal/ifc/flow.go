@@ -25,6 +25,7 @@ package ifc
 // covert channels; FlowDecision.ExcludedChannels always lists them.
 
 import (
+	"crypto"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/base64"
@@ -34,6 +35,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/sheringfords/seigo/internal/proof"
 )
 
 var (
@@ -97,16 +100,21 @@ func (e FlowException) digest() ([]byte, error) {
 
 // SignException signs e with the authority's key. It does not check
 // separation of duty; ExceptionAuthority.Verify does, at use.
-func SignException(e FlowException, priv ed25519.PrivateKey) (FlowException, error) {
-	if len(priv) != ed25519.PrivateKeySize {
+func SignException(e FlowException, key crypto.Signer) (FlowException, error) {
+	pub := proof.Ed25519Public(key)
+	if pub == nil {
 		return FlowException{}, fmt.Errorf("%w: signing key required", ErrInvalidException)
 	}
-	e.KeyID = keyID(priv.Public().(ed25519.PublicKey))
+	e.KeyID = keyID(pub)
 	d, err := e.digest()
 	if err != nil {
 		return FlowException{}, err
 	}
-	e.Signature = base64.StdEncoding.EncodeToString(ed25519.Sign(priv, d))
+	sig, err := proof.SignEd25519(key, d)
+	if err != nil {
+		return FlowException{}, err
+	}
+	e.Signature = base64.StdEncoding.EncodeToString(sig)
 	return e, nil
 }
 

@@ -305,7 +305,7 @@ func (m *Manager) runVerification(ctx context.Context, app config.ShadowApp, s *
 	w.IssuedAt = m.timestamp()
 	if w.IntentsDigest, err = intentsDigest(s.Intents); err == nil {
 		d, derr := w.Digest()
-		w.Signature, err = signWith(m.Identity.PrivateKey, d, derr)
+		w.Signature, err = signWith(m.Identity.Key(), d, derr)
 	}
 	if err != nil {
 		return nil, nil, nil, err
@@ -505,7 +505,7 @@ func (m *Manager) runCommand(ctx context.Context, app config.ShadowApp, s *Sessi
 	var code int
 	if s.Surfaces.Code {
 		d := &reconcile.GitDriver{Repository: app.Repository, BaseRef: app.TargetRef, BaseSHA: w.BaseSHA, Branch: w.CandidateSHA,
-			Command: app.VerifyCommand, SigningKey: m.Identity.PrivateKey, AuthorityIncarnation: m.Identity.AuthorityIncarnation,
+			Command: app.VerifyCommand, SigningKey: m.Identity.Key(), AuthorityIncarnation: m.Identity.AuthorityIncarnation,
 			Timeout: limit, Env: env, Output: out}
 		if len(app.ProtectedPaths()) > 0 {
 			d.Run = func(ctx context.Context, work string) (int, error) {

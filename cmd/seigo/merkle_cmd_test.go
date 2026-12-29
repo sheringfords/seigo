@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -28,15 +29,36 @@ func TestMerkleAttestationFileRoundTrip(t *testing.T) {
 	if err := writeMerkleAttestation(id, b, 2, path); err != nil {
 		t.Fatal(err)
 	}
-	chain, err := verifyMerkleAttestationFile(b, path, "")
+	keys := proof.TrustEd25519(id.PublicKey)
+	chain, err := verifyMerkleAttestationFile(b, path, "", keys, nil)
 	if err != nil || chain.Epochs != 3 {
 		t.Fatalf("verify: %+v %v", chain, err)
 	}
-	if _, err := verifyMerkleAttestationFile(b, path, chain.Head); err != nil {
+	if _, err := verifyMerkleAttestationFile(b, path, chain.Head, keys, nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := verifyMerkleAttestationFile(b, path, "00"); !errors.Is(err, proof.ErrMerkle) {
+	if _, err := verifyMerkleAttestationFile(b, path, "00", keys, nil); !errors.Is(err, proof.ErrMerkle) {
 		t.Fatalf("wrong head accepted: %v", err)
+	}
+	// The key inside the bundle is not a reason to trust it.
+	if _, err := verifyMerkleAttestationFile(b, path, "", nil, nil); err == nil {
+		t.Fatal("verified without a trusted key")
+	}
+	file := filepath.Join(dir, "proof.json")
+	text, err := proof.FormatJSON(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(file, []byte(text), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for want, args := range map[int][]string{
+		0: {file, "--merkle", path, "--key", filepath.Join(dir, proof.PublicKeyFilename)},
+		2: {file, "--merkle", path},
+	} {
+		if got := cmdVerify(args); got != want {
+			t.Errorf("verify %v: exit %d, want %d", args[1:], got, want)
+		}
 	}
 }
 

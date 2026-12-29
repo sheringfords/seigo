@@ -98,6 +98,9 @@ type Options struct {
 	// IFCExceptions verifies declassification/endorsement exceptions sent in
 	// X-Seigo-IFC-Exceptions. Nil refuses every exception.
 	IFCExceptions *ifc.ExceptionAuthority
+	// Keys are the keys that the server's own records may have, from its key
+	// history (proof.ServerKeyring). Nil: only the key of Identity.
+	Keys *proof.Keyring
 }
 
 // Server exposes the headless transparent REST effect proxy (/proxy/<target>/*),
@@ -125,6 +128,7 @@ type Server struct {
 	engine            *engine.Engine
 	notifier          *alert.Notifier
 	auth              AuthConfig
+	keys              *proof.Keyring // what the server trusts for its own records
 	maxBodyBytes      int64
 	ownerID           string
 	// after is time.After. Tests replace it to see how long an event stream waits.
@@ -300,6 +304,10 @@ func New(opts Options) *Server {
 		stopping:    make(chan struct{}),
 	}
 	s.cut, s.cutOff = context.WithCancel(context.Background())
+	s.keys = opts.Keys
+	if v, err := opts.Identity.Verifier(); s.keys == nil && err == nil {
+		s.keys = proof.Trust(v)
+	}
 	if opts.Identity != nil {
 		s.callbacks = notify.NewCallbacks(opts.Identity, cfg.AllowsCallback, nowFn)
 	}

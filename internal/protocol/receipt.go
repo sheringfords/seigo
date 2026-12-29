@@ -231,7 +231,7 @@ func checkEvents(keyID string, run proof.RunSummary, events []proof.Event, keys 
 // ExportReceipt builds and signs an ExecutionReceiptBundle with id. The event
 // chain is verified first, so a broken or foreign chain is never signed.
 func ExportReceipt(id *proof.Identity, in ReceiptInput) (*ExecutionReceiptBundle, error) {
-	if id == nil || len(id.PrivateKey) != ed25519.PrivateKeySize {
+	if id == nil || proof.Ed25519Public(id.Key()) == nil {
 		return nil, fmt.Errorf("%w: signing identity is required", ErrInvalidReceipt)
 	}
 	if strings.TrimSpace(in.Run.RunID) == "" {
@@ -295,7 +295,11 @@ func ExportReceipt(id *proof.Identity, in ReceiptInput) (*ExecutionReceiptBundle
 		return nil, fmt.Errorf("%w: digest: %v", ErrInvalidReceipt, err)
 	}
 	r.ReceiptHash = hex.EncodeToString(digest)
-	r.Signature = base64.StdEncoding.EncodeToString(ed25519.Sign(id.PrivateKey, digest))
+	sig, err := id.Sign(digest)
+	if err != nil {
+		return nil, err
+	}
+	r.Signature = base64.StdEncoding.EncodeToString(sig)
 	// Round-trip through the strict parser so an exported receipt is always
 	// one ParseReceipt accepts.
 	data, err := MarshalReceipt(r)
