@@ -42,12 +42,15 @@ func TestAllowsCallback(t *testing.T) {
 }
 
 func TestCallbackAllowlistOfAFile(t *testing.T) {
-	for _, head := range []string{"version: 1\n", "version: 2\nproject: p\n"} {
-		c, err := loadText(t, head+"targets: {}\ncallback_allowlist: [\"https://hooks.example.com/seigo/\"]\n")
+	for _, head := range []string{
+		"version: 1\ntargets: { aa: { base_url: http://127.0.0.1:1 } }\n",
+		"version: 2\ntargets: { aa: { designate: { http: { url: http://127.0.0.1:1 } } } }\n",
+	} {
+		c, err := loadText(t, head+"callback_allowlist: [\"https://hooks.example.com/seigo/\"]\n")
 		if err != nil || c.AllowsCallback("https://hooks.example.com/seigo/a") != nil {
 			t.Errorf("%q: %+v %v", head, c, err)
 		}
-		for _, entry := range []string{"http://hooks.example.com/", "https://hooks.example.com", "https://*.example.com/a/?q=1", "https://u@h.example.com/", "https://h.example.com/a/../"} {
+		for _, entry := range []string{"http://hooks.example.com/", "https://hooks.example.com", "https://*.example.com/a/", "https://h.example.com/a/?q=1", "https://u@h.example.com/", "https://h.example.com/a/../"} {
 			if _, err := loadText(t, head+"callback_allowlist: [\""+entry+"\"]\n"); err == nil || !strings.Contains(err.Error(), "callback_allowlist: entry 1") {
 				t.Errorf("%q %s: %v", head, entry, err)
 			}

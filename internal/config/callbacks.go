@@ -40,6 +40,8 @@ func parseCallbackURL(raw string) (callbackTarget, error) {
 	switch {
 	case err != nil || u.Scheme != "https" || u.Opaque != "" || u.Hostname() == "":
 		return bad("it must begin with https:// and a host")
+	case strings.Contains(u.Host, "*"):
+		return bad("its host must not have a wildcard")
 	case u.User != nil:
 		return bad("it must not have a user or a password")
 	case strings.Contains(raw, "#"):

@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -45,7 +46,7 @@ func TestPublicAddress(t *testing.T) {
 		"127.0.0.1", "127.8.8.8", "::1", "0.0.0.0", "::", "10.0.0.1", "172.16.0.1", "172.31.255.255", "192.168.1.1", "169.254.169.254", "169.254.0.1",
 		"fe80::1", "fe80::1%en0", "fd00::1", "fd00:ec2::254", "fec0::1", "224.0.0.1", "239.1.1.1", "ff02::1", "255.255.255.255", "100.64.0.1", "100.127.255.255",
 		"192.0.0.192", "192.0.2.1", "198.18.0.1", "198.51.100.1", "203.0.113.1", "240.0.0.1", "0.1.2.3",
-		"::ffff:127.0.0.1", "::ffff:169.254.169.254", "::ffff:10.0.0.1", "::127.0.0.1", "64:ff9b::a9fe:a9fe", "64:ff9b:1::1", "2002:a9fe:a9fe::1", "2001::1", "2001:db8::1", "100::1",
+		"::ffff:127.0.0.1", "::ffff:169.254.169.254", "::ffff:10.0.0.1", "::ffff:100.64.0.1", "::ffff:198.18.0.1", "::127.0.0.1", "64:ff9b::a9fe:a9fe", "64:ff9b:1::1", "2002:a9fe:a9fe::1", "2001::1", "2001:db8::1", "100::1",
 	} {
 		if publicAddress(netip.MustParseAddr(s)) {
 			t.Errorf("%s is taken for public", s)
@@ -113,12 +114,15 @@ func TestCallbackRefusesARedirect(t *testing.T) {
 			second.Add(1)
 			return
 		}
-		http.Redirect(w, r, srv.URL+"/second", http.StatusTemporaryRedirect)
+		status, _ := strconv.Atoi(r.URL.Path[1:])
+		http.Redirect(w, r, srv.URL+"/second", status)
 	}))
 	defer srv.Close()
 	trust(t, c, srv)
-	if err := c.Send(t.Context(), srv.URL+"/first", "id", []byte("{}")); !errors.Is(err, errCallbackRedirect) || second.Load() != 0 {
-		t.Fatalf("%v, followed %d times", err, second.Load())
+	for _, status := range []string{"301", "302", "303", "307", "308"} {
+		if err := c.Send(t.Context(), srv.URL+"/"+status, "id", []byte("{}")); !errors.Is(err, errCallbackRedirect) || second.Load() != 0 {
+			t.Fatalf("%s: %v, followed %d times", status, err, second.Load())
+		}
 	}
 }
 

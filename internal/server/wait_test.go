@@ -208,7 +208,7 @@ func TestWaitLosesNoWakeUp(t *testing.T) {
 		}
 		wg.Wait()
 		e.inBus(0)
-		e.s.waits.alive.Wait() // no goroutine stays when nobody waits
+		noneStay(t, e.s.waits) // no goroutine stays when nobody waits
 	})
 }
 
@@ -369,7 +369,22 @@ func TestWaitOutlivesABrokenConnection(t *testing.T) {
 	e.hears(true) // again
 	moveTo(t, pg, "r2", store.StateAwaitingApproval, store.StateFailed)
 	<-second
-	e.s.waits.alive.Wait()
+	noneStay(t, e.s.waits)
+}
+
+// noneStay fails if a goroutine of the bus outlives the last waiter.
+func noneStay(t *testing.T, b *waitBus) {
+	t.Helper()
+	gone := make(chan struct{})
+	go func() {
+		b.alive.Wait()
+		close(gone)
+	}()
+	select {
+	case <-gone:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the goroutines of the bus stay after the last waiter")
+	}
 }
 
 // A server that stops answers those who wait at once.
@@ -396,7 +411,7 @@ func TestShutdownEndsWaits(t *testing.T) {
 		if a.code != http.StatusOK || a.out["settled"] != false || time.Since(begun) > 10*time.Second {
 			t.Fatalf("%d %v after %s", a.code, a.out, time.Since(begun))
 		}
-		e.s.waits.alive.Wait()
+		noneStay(t, e.s.waits)
 	})
 }
 
@@ -441,7 +456,7 @@ func TestWaitsAreBounded(t *testing.T) {
 	hangUp()
 	wg.Wait()
 	e.inBus(0)
-	e.s.waits.alive.Wait()
+	noneStay(t, e.s.waits)
 	if code := wait(t.Context(), "a-token", "10ms"); code != http.StatusOK {
 		t.Errorf("the places are not free again: %d", code)
 	}
