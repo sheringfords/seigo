@@ -64,6 +64,7 @@ func TestDatabaseCopySaysWhatItIs(t *testing.T) {
 	for want, c := range map[string]*DatabaseCopy{
 		"": nil, "skipped: why": {Skipped: "why"}, "made": {Made: true}, "made by dump": {Made: true, Base: &BranchBase{Provider: "dump"}},
 		"made by neon br-main": {Made: true, Base: &BranchBase{Provider: "neon", Source: "br-main"}},
+		"made by dump, isolation managed_postgres, 1 columns masked": {Made: true, Base: &BranchBase{Provider: "dump", Isolation: "managed_postgres"}, Masking: &MaskingRecord{Columns: make([]MaskedColumn, 1)}},
 	} {
 		if got := c.String(); got != want {
 			t.Errorf("%q, want %q", got, want)

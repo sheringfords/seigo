@@ -169,6 +169,15 @@ func (m *Manager) runVerification(ctx context.Context, app config.ShadowApp, s *
 		r.fail("production is configured at another address than when the session was created; create a new session")
 		return r, nil, s.Changes, nil
 	}
+	if s.Surfaces.Database {
+		if why, err := s.wrongMasking(app.Database); err != nil {
+			return nil, nil, nil, err
+		} else if why != "" {
+			r.fail(why)
+			return r, nil, s.Changes, nil
+		}
+		w.AgentMasking = s.Masking
+	}
 	// Read once, before the long steps: a rule added meanwhile makes the
 	// digest stale, and promotion then refuses.
 	rules, rulesDigest, err := m.rulesInForce(ctx, app, s.Tenant, s.App)
@@ -261,7 +270,8 @@ func (m *Manager) runVerification(ctx context.Context, app config.ShadowApp, s *
 			s.Copies.Ready = true
 		}
 		base := s.base()
-		r.DatabaseCopy = &DatabaseCopy{Made: true, Base: &base}
+		r.DatabaseCopy = &DatabaseCopy{Made: true, Base: &base, Masking: copied.masking}
+		w.Masking, w.DatabaseIsolation = copied.masking, base.Isolation
 		got, err := sf.Verify(ctx, copied, changes)
 		if err != nil {
 			return nil, nil, nil, err

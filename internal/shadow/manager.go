@@ -290,10 +290,18 @@ func (m *Manager) create(ctx context.Context, c Caller, req CreateRequest, branc
 	var opened *Session // never overwrite s: cleanup needs it when the store fails
 	if err == nil {
 		opened, err = m.update(ctx, s.ID, nonce, func(cur *Session) error {
-			cur.Owners, cur.Copies, cur.Unsure = s.Owners, s.Copies, s.Unsure
+			cur.Owners, cur.Copies, cur.Unsure, cur.Masking = s.Owners, s.Copies, s.Unsure, s.Masking
 			cur.State, cur.Op = StateOpen, nil
 			cur.TargetRef, cur.BaseSHA = s.TargetRef, s.BaseSHA
-			return m.event(cur, "opened", "seigo", "Shadow copies are ready", map[string]any{"base_sha": cur.BaseSHA})
+			details := map[string]any{"base_sha": cur.BaseSHA}
+			if s.Masking != nil { // signed before the agent gets the address
+				d, err := s.Masking.Digest()
+				if err != nil {
+					return err
+				}
+				details["masking_digest"] = d
+			}
+			return m.event(cur, "opened", "seigo", "Shadow copies are ready", details)
 		})
 	}
 	if err != nil {
@@ -366,7 +374,7 @@ func (m *Manager) build(ctx context.Context, app config.ShadowApp, s *Session, c
 			if err != nil {
 				return nil, err
 			}
-			access.Driver, access.Database = c.Driver, c.Address
+			access.Driver, access.Database, s.Masking = c.Driver, c.Address, c.masking
 			s.Copies.Ready = true
 		}
 	}

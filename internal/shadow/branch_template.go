@@ -130,7 +130,7 @@ func (t templateBranches) Create(ctx context.Context, name string, base BranchBa
 			err = errors.Join(err, t.admin.undo(ctx, name))
 		}
 	}()
-	password, err := c.newLogin(ctx, name)
+	password, err := t.admin.newLogin(ctx, c, name)
 	if err != nil {
 		return nil, err
 	}

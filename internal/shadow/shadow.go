@@ -182,6 +182,13 @@ type Witness struct {
 	// DatabaseSkipped says why no copy of the database was made. The digests
 	// above are empty then, and the session has no database change.
 	DatabaseSkipped string `json:"database_skipped,omitempty"`
+	// Masking says what was masked in the copy that was verified, before the
+	// changes and the verification command ran on it. AgentMasking says the same of
+	// the copy that the agent got. DatabaseIsolation is the isolation_mode of the
+	// copies, if it is not the default.
+	Masking           *MaskingRecord `json:"database_masking,omitempty"`
+	AgentMasking      *MaskingRecord `json:"agent_copy_masking,omitempty"`
+	DatabaseIsolation string         `json:"database_isolation,omitempty"`
 	// OwnersBefore covers the owners of production's routines and relations.
 	OwnersBefore  string `json:"owners_before_digest,omitempty"`
 	ChangesDigest string `json:"changes_digest"`
@@ -326,6 +333,8 @@ type Session struct {
 	// Copies says what the database copies are made of and where they are. A
 	// session of an earlier version has none: its copies were made with pg_dump.
 	Copies *BranchBase `json:"database_copies,omitempty"`
+	// Masking says what was masked in the copy that the agent got.
+	Masking *MaskingRecord `json:"agent_copy_masking,omitempty"`
 	// Unsure has the copies whose creation may have worked although it failed,
 	// with the time of the attempt. Until they are removed, or long enough not
 	// there, the session is not cleaned up.
@@ -524,6 +533,9 @@ func (s *Session) CheckReceipt(pub ed25519.PublicKey) error {
 		return errors.New("shadow: the session lists other API results than the receipt")
 	case s.State != state, s.Steward != r.Steward, s.Commit != commit, s.Surfaces != w.Surfaces, !same(s.Destinations, w.Destinations):
 		return errors.New("shadow: the session differs from its receipt or witness")
+	}
+	if !same(s.Masking, w.AgentMasking) {
+		return errors.New("shadow: the session shows another masking of the agent's copy than the witness")
 	}
 	for name, want := range r.Evidence {
 		if got, err := s.Evidence[name].Digest(); err != nil || got != want {
