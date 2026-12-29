@@ -110,6 +110,7 @@ derived key; the Go, Python and Node runners must agree on both.
 | `X-Seigo-Parent-Run-Id`, `X-Seigo-Tx-Id` | `seigo/parent_run`, `seigo/tx` | Provenance DAG and saga membership |
 | `X-Seigo-Taint`, `X-Seigo-Arg-Labels` | `seigo/labels` | IFC labels (RFC-004), add-only |
 | `X-Seigo-Attr-<name>` | none, the header only | A declared search attribute of the run. Not signed, not part of the input hash, and not forwarded |
+| `X-Seigo-Callback-URL` | none, the header only | Where Seigo sends word when a run that has to wait goes on. It must be in `callback_allowlist`. Not signed, not part of the input hash, and not forwarded |
 | `Authorization: Bearer` | transport auth | RBAC principal |
 
 Workload identity is **never** taken from the agent when auth is enforced. It
@@ -203,8 +204,11 @@ The headers below are set by Seigo. Agent-supplied values are discarded.
 3. An operator calls `POST /v1/runs/{id}/approve` (self-approval rejected).
    Seigo dispatches the *stored* request (method, URL, body), never a re-sent
    one.
-4. The agent polls `GET /v1/runs/{id}`, or re-sends the identical request,
-   which deduplicates to the final state.
+4. The agent waits with `GET /v1/runs/{id}/wait`, polls `GET /v1/runs/{id}`, or
+   re-sends the identical request, which deduplicates to the final state.
+5. If the request had `X-Seigo-Callback-URL`, Seigo POSTs each later change of the
+   state there, with `X-Seigo-Idempotency-Key` and `X-Seigo-Callback-Signature`.
+   See [operations](../operations.md#let-seigo-call).
 
 ## 5. Execution Receipt Bundle
 
