@@ -506,7 +506,8 @@ func TestDST_CrashedHolderWakesTheFirstWaiter(t *testing.T) {
 			}
 			return got
 		}
-		for len(turns) == 0 {
+		ends := begun.Add(ttl)
+		for len(turns) == 0 && clock.Now().Before(ends) {
 			// Each of the four calls has a timer for its patience, and the first in line one
 			// for its next look at the lock.
 			clock.BlockUntil(5)
