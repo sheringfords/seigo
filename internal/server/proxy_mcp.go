@@ -254,7 +254,7 @@ func (p *mcpSurface) Propose(ctx context.Context) *effectkernel.Proposal {
 	s, w, r, principal, target := p.s, p.w, p.r, p.principal, p.call.target
 	targetName, rawBody, occurrence := p.call.targetName, p.call.rawBody, p.occurrence
 	actionName := "mcp-http:" + targetName + ":" + p.tool
-	if !p.readAttributes() {
+	if !p.readAttributes() || !p.readCallback() {
 		return nil
 	}
 

@@ -32,6 +32,9 @@ const (
 	laneCallback
 	laneProbe
 	laneShadow
+	// laneWait is for those who wait for a run. They do no work, but each holds a
+	// connection.
+	laneWait
 )
 
 // overload has the limits of a server.
@@ -54,6 +57,7 @@ func newOverload(l config.Overload, q config.LockQueue, maxBody int64) *overload
 			laneCallback: admission.NewBulkhead(l.Control, l.Control, l.Wait),
 			laneProbe:    admission.NewBulkhead(l.Probe, l.Probe, slow),
 			laneShadow:   admission.NewBulkhead(l.Shadow, most(l.Shadow), slow),
+			laneWait:     admission.NewBulkhead(l.Waiters, most(l.Waiters), l.Wait),
 		},
 	}
 	if q.FIFO {
@@ -66,7 +70,7 @@ func newOverload(l config.Overload, q config.LockQueue, maxBody int64) *overload
 
 func (o *overload) load() map[string]admission.Load {
 	out := map[string]admission.Load{"body_bytes": o.bytes.Load()}
-	for l, name := range map[lane]string{laneData: "data", laneControl: "control", laneApproval: "approval", laneCallback: "callback", laneProbe: "probe", laneShadow: "shadow"} {
+	for l, name := range map[lane]string{laneData: "data", laneControl: "control", laneApproval: "approval", laneCallback: "callback", laneProbe: "probe", laneShadow: "shadow", laneWait: "wait"} {
 		out[name] = o.lanes[l].Load()
 	}
 	return out

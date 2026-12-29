@@ -296,6 +296,29 @@ type Callback struct {
 	At                   string `json:"at"`
 }
 
+func awakeableWork(ctx context.Context, tx shadowTx, now time.Time) (retire, callbacks bool, err error) {
+	err = tx.query(ctx, `SELECT EXISTS (SELECT 1 FROM run_awakeables WHERE state = 'armed' AND authority_incarnation <> `+currentLife+`)
+			OR EXISTS (SELECT 1 FROM run_awakeables WHERE state <> 'armed' AND updated_at < $1),
+		EXISTS (SELECT 1 FROM webhook_outbox WHERE status = 'pending' AND format = '`+CallbackFormat+`' AND next_attempt_at <= $2)`,
+		func(scan func(...any) error) error { return scan(&retire, &callbacks) },
+		now.UTC().Add(-awakeableKeep).Format(createdAtFormat), now.UTC().Format(fixedTimeLayout))
+	return retire, callbacks, err
+}
+
+// AwakeableWork implements RelationalStore.
+func (s *Store) AwakeableWork(ctx context.Context, now time.Time) (retire, callbacks bool, err error) {
+	err = retryBusy(ctx, func() error {
+		retire, callbacks, err = awakeableWork(ctx, sqliteShadowTx{s.rdb}, now)
+		return err
+	})
+	return retire, callbacks, err
+}
+
+// AwakeableWork implements RelationalStore on PostgreSQL.
+func (p *PostgresStore) AwakeableWork(ctx context.Context, now time.Time) (retire, callbacks bool, err error) {
+	return awakeableWork(ctx, pgShadowTx{p.pool}, now)
+}
+
 // RetireAwakeables implements RelationalStore.
 func (s *Store) RetireAwakeables(ctx context.Context, now time.Time) (stale int, err error) {
 	err = s.shadowWrite(ctx, func(tx shadowTx) (err error) {

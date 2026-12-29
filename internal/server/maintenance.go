@@ -213,6 +213,8 @@ func (s *Server) Sweep(ctx context.Context, leadership store.Leadership) error {
 		// concurrency, exponential backoff, max retries, and TTL pruning.
 		_, _ = notify.DrainOutbox(sweepCtx, s.store, s.notifyWebhook, notify.DefaultOutboxConcurrency, s.now())
 	}
+	// Last, because receivers can be slow.
+	errs = append(errs, s.tellCallers(sweepCtx))
 	return errors.Join(errs...)
 }
 

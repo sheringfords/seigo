@@ -301,6 +301,21 @@ func (k *Kernel) Submit(ctx context.Context, p *Proposal) Outcome {
 				return Outcome{Kind: Mismatched, Run: run, Err: err}
 			}
 		}
+		if p.Run.CallbackURL != "" {
+			// First the callback and then the state: what happens to the run from now on
+			// is either in the answer or announced.
+			state, err := k.Store.RegisterAwakeable(ctx, store.Awakeable{RunID: run.ID, CallbackURL: p.Run.CallbackURL, Now: k.stamp()})
+			if err != nil {
+				return fault(run, "register the callback", err)
+			}
+			if state != run.State {
+				now, err := k.Store.GetRunByID(ctx, run.ID)
+				if err != nil {
+					return fault(run, "read the run", err)
+				}
+				run = *now
+			}
+		}
 		return k.resume(ctx, run, p)
 	}
 	if p.Admitted != nil {

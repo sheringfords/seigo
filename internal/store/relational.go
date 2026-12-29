@@ -180,6 +180,9 @@ type RelationalStore interface {
 	// that one leaves out. So neither kind is sent in the way of the other, and
 	// neither keeps the other waiting.
 	ClaimDueCallbacks(ctx context.Context, nowUTC, claimToken string, claimFor time.Duration, limit int) ([]OutboxRow, error)
+	// AwakeableWork reports whether RetireAwakeables or ClaimDueCallbacks has something
+	// to do. It writes nothing.
+	AwakeableWork(ctx context.Context, now time.Time) (retire, callbacks bool, err error)
 	// RetireAwakeables ends the awakeables of older authority incarnations. Whoever
 	// left a URL with one gets a CallbackStale. It returns how many there were, at
 	// most a batch.
