@@ -49,6 +49,10 @@ const (
 	// X-Seigo-Attr-Customer-Id sets customer_id.
 	HeaderAttributePrefix = "X-Seigo-Attr-"
 
+	// HeaderCallbackURL is where Seigo sends word when a run that has to wait goes on.
+	// It must be in callback_allowlist, and the target never gets it.
+	HeaderCallbackURL = "X-Seigo-Callback-URL"
+
 	// HeaderForkToken carries a server-issued, MAC-authenticated fork token
 	// (see IssueForkToken); clients never mint one.
 	HeaderForkToken = "X-Seigo-Fork-Token"
@@ -61,6 +65,11 @@ const (
 	// three are there only when the target has a heartbeat_timeout.
 	HeaderDispatchOwner      = "X-Seigo-Dispatch-Owner"
 	HeaderDispatchGeneration = "X-Seigo-Dispatch-Generation"
+
+	// Seigo -> the URL of HeaderCallbackURL. The key is the same each time that a
+	// callback is sent. The signature is described at notify.SignCallback.
+	HeaderCallbackKey       = "X-Seigo-Idempotency-Key"
+	HeaderCallbackSignature = "X-Seigo-Callback-Signature"
 
 	// Response (Seigo -> harness), and to a target with a heartbeat_timeout.
 	HeaderRunID = "X-Seigo-Run-Id"
