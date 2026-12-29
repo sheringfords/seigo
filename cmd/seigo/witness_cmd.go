@@ -21,12 +21,13 @@ import (
 const witnessUsage = `usage:
   seigo witness export --run <id> [--session <id>] [--format standalone|in-toto] [--out <file>] [--event-key <old signing.pub>]...
   seigo witness export --session <id> [...]        (the promotion of a shadow session)
-  seigo witness verify <file> [--key <key_id>=<base64>]...
+  seigo witness verify <file> [--key <key_id>=<base64>]... [--mod-proof]
   seigo witness key                                (this server's key, as --key takes it)
 
 verify ends with 0 only if a key that you gave signed the witness, 1 if the
 witness is invalid, 2 for wrong usage, and 3 if the witness is intact but no
-key that you gave signed it. docs/witness-v1.md is the specification.`
+key that you gave signed it. --mod-proof also requires the one seigo.mod-proof.v1
+in the witness, and prints it. docs/witness-v1.md is the specification.`
 
 const (
 	exitInvalid   = 1
@@ -69,11 +70,12 @@ func runWitnessCmd(args []string, stdout, stderr io.Writer) int {
 	case "verify":
 		pins := witnessPins{}
 		fs.Var(&pins, "key", "key that you trust, as <key_id>=<base64 of the 32-byte public key> (repeatable)")
+		mod := fs.Bool("mod-proof", false, "require the seigo.mod-proof.v1 in the witness, and print it")
 		files, err := parseAround(fs, args[1:])
 		if err != nil || len(files) != 1 {
 			return usage()
 		}
-		return verifyWitness(files[0], pins, stdout, stderr)
+		return verifyWitness(files[0], pins, *mod, stdout, stderr)
 	case "key":
 		state := fs.String("state", "", "shared state directory")
 		if rest, err := parseAround(fs, args[1:]); err != nil || len(rest) != 0 {
@@ -144,7 +146,7 @@ func (p *witnessPins) Set(v string) error {
 	return nil
 }
 
-func verifyWitness(file string, pins witnessPins, stdout, stderr io.Writer) int {
+func verifyWitness(file string, pins witnessPins, mod bool, stdout, stderr io.Writer) int {
 	f, err := os.Open(file)
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
@@ -157,7 +159,16 @@ func verifyWitness(file string, pins witnessPins, stdout, stderr io.Writer) int 
 		return exitUsage
 	}
 	enc := json.NewEncoder(stdout)
-	r, err := witness.Verify(raw, pins)
+	var r *witness.Result
+	var out struct {
+		*witness.Result
+		ModProof *witness.ModProof `json:"mod_proof,omitempty"`
+	}
+	if mod {
+		out.ModProof, r, err = witness.VerifyModProof(raw, pins)
+	} else {
+		r, err = witness.Verify(raw, pins)
+	}
 	if err != nil {
 		var why *witness.Error
 		if !errors.As(err, &why) {
@@ -167,7 +178,8 @@ func verifyWitness(file string, pins witnessPins, stdout, stderr io.Writer) int 
 		fmt.Fprintf(stderr, "INVALID: %v\n", err)
 		return exitInvalid
 	}
-	_ = enc.Encode(r)
+	out.Result = r
+	_ = enc.Encode(out)
 	if !r.Trusted {
 		fmt.Fprintln(stderr, "NOT TRUSTED: the witness is intact, but no key given with --key signed it")
 		return exitUntrusted

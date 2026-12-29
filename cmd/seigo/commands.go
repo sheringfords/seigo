@@ -92,8 +92,10 @@ func commands() []command {
 			"seigo proof <run-id> [--format terminal|markdown|json] [--state <dir>]"}, cmdProof},
 		{"witness", admin, "export or verify an Execution Witness", []string{
 			"seigo witness export --run <id> [--session <id>] [--format standalone|in-toto] [--out <file>]",
-			"seigo witness verify <file> --key <key_id>=<base64>",
+			"seigo witness verify <file> --key <key_id>=<base64> [--mod-proof]",
 			"seigo witness key"}, cmdWitness},
+		{"probe", admin, "check a probe pack against lying answers, and sign it", []string{
+			"seigo probe verify <pack.yaml> [--json] [--attest <file>] [--state <dir>]"}, cmdProbe},
 		{"receipt", admin, "verify an execution receipt", []string{
 			"seigo receipt verify <receipt.json> --trusted-key <pub.pem> [--require-terminal]"}, cmdReceipt},
 		{"manifest", admin, "review and pin the tools of an MCP target", []string{
