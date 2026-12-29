@@ -178,6 +178,10 @@ func (c *proxyCall) render(ctx context.Context, w http.ResponseWriter, out effec
 		writeProblem(w, http.StatusConflict, problemTypeInFlight, "Operation In Flight", "an identical idempotent operation is already in flight",
 			map[string]any{"error": feedback.CodeInFlight, "run_id": run.ID, "state": run.State})
 	case effectkernel.Blocked:
+		if out.RetryAfter > 0 {
+			writeSlowDown(w, out, 0)
+			return
+		}
 		if out.Ambiguous() {
 			w.Header().Set(headerMCPWarning, warnOutcomeNotTrusted)
 		}
@@ -212,6 +216,19 @@ func (c *proxyCall) render(ctx context.Context, w http.ResponseWriter, out effec
 		}
 		s.internalError(w, out.Doing, out.Err, extras)
 	}
+}
+
+// writeSlowDown passes on that the target wants to be left alone for a time. The
+// same call may come again after it: Seigo then asks the target or repeats the call
+// under its key, and until then does neither.
+func writeSlowDown(w http.ResponseWriter, out effectkernel.Outcome, upstream int) {
+	setRetryAfter(w.Header(), out.RetryAfter)
+	body := map[string]any{"error": feedback.CodeUpstreamLimited, "run_id": out.Run.ID, "operation_key": out.Run.IdempotencyKey,
+		"state": out.Run.State, "detail": out.Run.ErrorSummary}
+	if upstream != 0 {
+		body["upstream_status"] = upstream
+	}
+	writeJSON(w, http.StatusTooManyRequests, body)
 }
 
 // renderSettled answers with what became of an earlier call.
@@ -272,6 +289,10 @@ func (c *proxyCall) renderSent(ctx context.Context, w http.ResponseWriter, out e
 	s, run, said := c.s, out.Run, c.said
 	if said.warning != "" {
 		w.Header().Set(headerMCPWarning, said.warning)
+	}
+	if run.State == store.StateUncertain && out.RetryAfter > 0 {
+		writeSlowDown(w, out, said.status)
+		return
 	}
 	if run.State == store.StateUncertain {
 		body := map[string]any{"error": feedback.CodeOutcomeUnknown, "state": run.State, "run_id": run.ID, "operation_key": run.IdempotencyKey, "detail": run.ErrorSummary}
@@ -447,7 +468,13 @@ func (c *proxyCall) Send(ctx context.Context, run store.RunRecord, fence *concur
 	}
 	if readErr != nil || outcomeUnknownStatus(resp.StatusCode) {
 		said.status = resp.StatusCode
-		return unknown(fmt.Sprintf("upstream returned HTTP %d (readErr=%v)", resp.StatusCode, readErr))
+		pause, why := retryAfter(resp.StatusCode, resp.Header, s.now()), fmt.Sprintf("upstream returned HTTP %d (readErr=%v)", resp.StatusCode, readErr)
+		if pause > 0 {
+			why += fmt.Sprintf(" and wants no request for %s", pause.Round(time.Second))
+		}
+		rep := unknown(why)
+		rep.RetryAfter = pause
+		return rep
 	}
 	rep := effectkernel.Report{State: store.StateReported, ExitCode: &resp.StatusCode, Output: string(body), Actor: upstreamActor}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -535,6 +562,7 @@ func (c *proxyCall) request(ctx context.Context, run store.RunRecord, fence *con
 	} else if acct := run.Inputs[inputStripeAccount]; acct != "" {
 		req.Header.Set(headerStripeAccount, acct)
 	}
+	cleanEgress(req.Header, target)
 	for k, v := range target.Headers {
 		req.Header.Set(k, v)
 	}

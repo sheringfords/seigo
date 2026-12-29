@@ -81,6 +81,7 @@ type v2Target struct {
 	AllowTimedAbsentRetry bool                 `yaml:"allow_timed_absent_retry"`
 	MCPPassthroughMethods []string             `yaml:"mcp_passthrough_methods"`
 	AgentFeedback         *AgentFeedbackConfig `yaml:"agent_feedback"`
+	FenceTokenHeader      bool                 `yaml:"fence_token_header"`
 }
 
 // v2Designate is a sum type: exactly one of its fields is set.
@@ -334,7 +335,7 @@ func (t v2Target) compile(where, name string, comp *compilation) (TargetConfig, 
 		RequireApproval: true, Policy: &PolicyConfig{MaxOpenUncertain: maxOpenUncertain},
 		ReadOnlyRoutes: t.ReadOnlyRoutes, KeepAliveReads: t.KeepAliveReads, ToolDedupeRetention: t.ToolDedupeRetention, ToolEffects: map[string]string{},
 		AllowTimedAbsentRetry: t.AllowTimedAbsentRetry,
-		MCPPassthroughMethods: t.MCPPassthroughMethods, AgentFeedback: t.AgentFeedback,
+		MCPPassthroughMethods: t.MCPPassthroughMethods, AgentFeedback: t.AgentFeedback, FenceTokenHeader: t.FenceTokenHeader,
 		AllowRoutes: AllowList{}, AllowTools: AllowList{},
 	}
 	approvalWhy := "default: an operator decides about every write"

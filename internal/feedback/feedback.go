@@ -89,6 +89,9 @@ const (
 	CodeDeadlinePassed = "total_deadline_passed"
 	// CodeTooEarly is for a write in TLS early data, which can be replayed.
 	CodeTooEarly = "too_early"
+	// CodeUpstreamLimited is for a call that the target answered with "slow down",
+	// and that may be sent again after a time.
+	CodeUpstreamLimited = "upstream_rate_limited"
 	// CodeLeaseLost is for a heartbeat of a worker whose claim ended.
 	CodeLeaseLost = "lease_lost"
 )
@@ -147,9 +150,11 @@ var codes = map[string]entry{
 	CodeSagaUndone:         {ChooseOtherApproach, "This call belongs to a transaction that is being undone. Nothing was sent. Do not repeat it. Tell the user."},
 	CodeDeadlinePassed:     {ChooseOtherApproach, "The time for this call is over and it was ended. Nothing was sent. Do not repeat it. Tell the user."},
 	CodeTooEarly:           {RetrySame, "The call came in TLS early data and was not taken. Nothing was sent. " + sayAgain},
-	CodeLeaseLost:          {OutcomeUnknown, "This worker has lost its claim on the run. Stop the work. What it did so far may have taken effect. Do not repeat it in any form. Tell the user."},
-	CodeClaimRefused:       {ChooseOtherApproach, "Seigo lost the right to send this call and ended it. Nothing was sent. Tell the user."},
-	"shadow_only":          {ChooseOtherApproach, "This target accepts writes only through a reviewed shadow session. " + sayOther},
+	CodeUpstreamLimited: {RetrySame, "The target asked for a pause, and whether the call took effect is not known yet. Wait for the time in retry_after_ms, then send exactly the same call again. " +
+		"Do not change it or send others in its place. Seigo does not run it twice."},
+	CodeLeaseLost:    {OutcomeUnknown, "This worker has lost its claim on the run. Stop the work. What it did so far may have taken effect. Do not repeat it in any form. Tell the user."},
+	CodeClaimRefused: {ChooseOtherApproach, "Seigo lost the right to send this call and ended it. Nothing was sent. Tell the user."},
+	"shadow_only":    {ChooseOtherApproach, "This target accepts writes only through a reviewed shadow session. " + sayOther},
 	"ifc_exfiltration_blocked": {ChooseOtherApproach, "This session has read data that this target must not receive. Nothing was sent. " +
 		"Finish with internal tools or ask the user."},
 	"manifest_drift":            {ChooseOtherApproach, "The MCP tool definitions differ from the approved manifest. Nothing was sent. Ask an operator to review and approve the observed digest."},
@@ -237,6 +242,8 @@ func Read(status int, state string, body map[string]any) Envelope {
 		return e
 	case held || raw == "" && state == store.StateAwaitingApproval:
 		e.Code = CodeApprovalRequired
+	case raw == CodeUpstreamLimited:
+		e.Code = raw
 	case blocked || state == store.StateUncertain && (!listed || known.directive != OutcomeUnknown):
 		e.Code = CodeBlockedReplay
 	case raw == "" && status < 300 && state == store.StateFailed:
@@ -433,5 +440,8 @@ func (e Envelope) Extend(body map[string]any) {
 		if v != "" {
 			body[k] = v
 		}
+	}
+	if e.RetryAfterMS > 0 { // many callers see only the body
+		body["retry_after_ms"] = e.RetryAfterMS
 	}
 }

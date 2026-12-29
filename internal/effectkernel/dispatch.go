@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"time"
 
 	"github.com/sheringfords/seigo/internal/admission"
 	"github.com/sheringfords/seigo/internal/feedback"
@@ -81,9 +82,16 @@ func (k *Kernel) settle(ctx context.Context, run store.RunRecord, t Terms, b *Bu
 		}
 		evs, fate = append(evs, k.event(run, proof.EventFailed, actor, Note{Summary: rep.Reason})), NotApplied
 	case store.StateUncertain:
-		evs, fate = append(evs, k.uncertainEvent(run, t, rep.Reason)), Unknown
+		ev := k.uncertainEvent(run, t, rep.Reason)
+		if rep.RetryAfter > 0 {
+			ev.Details[pausedUntil] = k.now().Add(rep.RetryAfter).UTC().Format(time.RFC3339Nano)
+		}
+		evs, fate = append(evs, ev), Unknown
 	}
 	out := Outcome{Kind: Sent, Run: run, Terms: t}
+	if rep.State == store.StateUncertain && rep.RetryAfter > 0 && leadsFurther(run, t, k.now().Add(rep.RetryAfter)) {
+		out.RetryAfter = rep.RetryAfter
+	}
 	err := k.complete(ctx, run, evs...)
 	if errors.Is(err, store.ErrLeaseLost) {
 		_ = k.SettleBudget(b, Unknown)
@@ -128,6 +136,10 @@ func (k *Kernel) notSent(ctx context.Context, run store.RunRecord, t Terms, b *B
 	}
 	return out
 }
+
+// pausedUntil is the detail of an UNCERTAIN event that says when the target may be
+// asked again.
+const pausedUntil = "target_paused_until"
 
 func (k *Kernel) uncertainEvent(run store.RunRecord, t Terms, why string) proof.Event {
 	return k.event(run, proof.EventUncertain, t.Actor, Note{Summary: "External effect is uncertain; blind replay is blocked until reconciled: " + why,

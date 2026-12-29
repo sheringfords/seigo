@@ -247,6 +247,7 @@ func Render(c ConnectConfig) (string, error) {
 			},
 			"response_headers":  []string{HeaderRunID, HeaderState, HeaderFenceWarning, HeaderDeduplicated, HeaderReconciled, HeaderTaintLabels},
 			"upstream_headers":  []string{HeaderFenceToken, HeaderRunID, HeaderDispatchOwner, HeaderDispatchGeneration},
+			"upstream_opt_in":   "fence_token_header sends the first, heartbeat_timeout the others; without them a target gets no X-Seigo-* header",
 			"preserved_headers": MCPTransportHeaders,
 			"key_precedence":    "X-Seigo-Key and Idempotency-Key are aliases; if both are sent they must be identical. Seigo namespaces the key by (principal, target) and sends a derived Idempotency-Key downstream.",
 		})

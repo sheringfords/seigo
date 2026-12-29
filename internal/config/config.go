@@ -337,6 +337,10 @@ type TargetConfig struct {
 	MCPPassthroughMethods []string `yaml:"mcp_passthrough_methods,omitempty"`
 	// AgentFeedback decides how much a refusal tells the agent.
 	AgentFeedback *AgentFeedbackConfig `yaml:"agent_feedback,omitempty"`
+	// FenceTokenHeader sends X-Seigo-Fence-Token with a write that holds a lock. It
+	// is for a service of your own that compares the tokens. No other target gets a
+	// header with Seigo's name, unless it has a heartbeat_timeout.
+	FenceTokenHeader bool `yaml:"fence_token_header,omitempty"`
 	// AllowRoutes lists the writes that may be sent, as "METHOD /path". A *
 	// stands for one path segment, and at the end for everything below.
 	// AllowTools lists the MCP tools that may be called. Without them all may.
@@ -541,6 +545,11 @@ targets:
     # Seigo adds the credential from its own environment. Agents never see it.
     # secret_refs:
     #   - { name: api, provider: env, ref: MY_API_TOKEN, header: Authorization, format: "Bearer {{secret}}" }
+
+# Who may reach what. An agent that is not listed, or a target that is not in its
+# list, is refused. "agent" has the token in SEIGO_AGENT_TOKEN.
+agent_targets:
+  agent: [default]
 
 # For "seigo run", without a server. Local example only. Replace with an
 # operator-reviewed command and check.
