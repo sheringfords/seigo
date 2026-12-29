@@ -62,6 +62,9 @@ type RunRecord struct {
 	// SearchAttributes are stored with the run and never change. QueryRuns and
 	// RunAttributes read them; the other methods leave them out.
 	SearchAttributes model.Attributes `json:"search_attributes,omitempty"`
+	// CallbackURL is where a new run sends its callbacks. Only the methods that make
+	// a run use it, and no method reads it.
+	CallbackURL string `json:"-"`
 }
 
 // Store manages durable Runs and signed Events in embedded SQLite (WAL mode).
@@ -306,7 +309,10 @@ INSERT INTO runs (
 		if err != nil {
 			return err
 		}
-		return insertAttributes(ctx, sqliteShadowTx{conn}, r)
+		if err := insertAttributes(ctx, sqliteShadowTx{conn}, r); err != nil {
+			return err
+		}
+		return insertAwakeable(ctx, sqliteShadowTx{conn}, r)
 	})
 }
 
@@ -362,6 +368,9 @@ INSERT OR IGNORE INTO runs (
 		if n == 1 {
 			if err := insertAttributes(ctx, sqliteShadowTx{conn}, r); err != nil {
 				return err // the run is rolled back as well
+			}
+			if err := insertAwakeable(ctx, sqliteShadowTx{conn}, r); err != nil {
+				return err
 			}
 			if onCreated != nil {
 				if err := onCreated(conn); err != nil {

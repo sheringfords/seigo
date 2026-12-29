@@ -77,6 +77,12 @@ type Backend interface {
 	QueryRuns(ctx context.Context, q RunQuery) (RunPage, error)
 	// RunAttributes returns the search attributes of one run, or nil.
 	RunAttributes(ctx context.Context, runID string) (model.Attributes, error)
+	// RegisterAwakeable asks for word of what becomes of a run and returns its state.
+	// Every later change of the state finds the awakeable. A run that has settled
+	// gets none.
+	RegisterAwakeable(ctx context.Context, a Awakeable) (state string, err error)
+	// RunStates returns the state of each of these runs that exists.
+	RunStates(ctx context.Context, ids []string) (map[string]string, error)
 	// ListOpenRuns returns the runs that recovery may have to act on (PENDING
 	// and DISPATCHED), by ID, beginning after afterID ("" for the first page).
 	ListOpenRuns(ctx context.Context, afterID string, limit int) ([]RunRecord, error)

@@ -1,10 +1,6 @@
 package store
 
-import (
-	"context"
-
-	"github.com/jackc/pgx/v5"
-)
+import "context"
 
 // lockChannel is where servers tell each other on PostgreSQL that a lock is free.
 const lockChannel = "seigo_resource_locks"
@@ -19,19 +15,5 @@ func (p *PostgresStore) NotifyLock(ctx context.Context, name string) error {
 // ListenLocks calls free for each name until ctx ends or the connection breaks. The
 // connection is not one of the pool, which a wait must not take away from others.
 func (p *PostgresStore) ListenLocks(ctx context.Context, free func(name string)) error {
-	conn, err := pgx.ConnectConfig(ctx, p.pool.Config().ConnConfig)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = conn.Close(context.WithoutCancel(ctx)) }()
-	if _, err := conn.Exec(ctx, `LISTEN `+lockChannel); err != nil {
-		return err
-	}
-	for {
-		n, err := conn.WaitForNotification(ctx)
-		if err != nil {
-			return err
-		}
-		free(n.Payload)
-	}
+	return p.listen(ctx, lockChannel, func() {}, free)
 }
