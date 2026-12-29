@@ -259,6 +259,16 @@ type ShadowDatabase struct {
 	// verify_command does not read the copy.
 	SkipUnchanged bool `yaml:"skip_unchanged,omitempty" json:",omitempty"`
 
+	// Sensitive labels every table, and SensitiveTables single ones. No copy is
+	// made unless masking decides about each column of a labeled table.
+	Sensitive       bool     `yaml:"sensitive,omitempty" json:",omitempty"`
+	SensitiveTables []string `yaml:"sensitive_tables,omitempty" json:",omitempty"`
+	// Masking changes columns of each copy before anybody gets it.
+	Masking *ShadowMasking `yaml:"masking,omitempty" json:",omitempty"`
+	// IsolationMode is empty, or managed_postgres for a cluster whose other
+	// databases the operator cannot close to PUBLIC.
+	IsolationMode string `yaml:"isolation_mode,omitempty" json:",omitempty"`
+
 	// Surface names what a program registered with shadow.RegisterSurface, for
 	// driver surface. Options are its own settings and hold no secret.
 	Surface string            `yaml:"surface,omitempty" json:",omitempty"`
@@ -266,6 +276,24 @@ type ShadowDatabase struct {
 	// SurfaceSecretEnv names the environment variables that hold the
 	// credentials of the surface, so that no child process gets them.
 	SurfaceSecretEnv []string `yaml:"secret_env,omitempty" json:",omitempty"`
+}
+
+// IsolationManaged is the isolation_mode for Amazon RDS, Azure Database for
+// PostgreSQL and other managed servers. It is weaker than the default, so it is
+// never chosen without the operator's word.
+const IsolationManaged = "managed_postgres"
+
+func (d *ShadowDatabase) validateIsolation() error {
+	switch d.IsolationMode {
+	case "":
+		return nil
+	case IsolationManaged:
+		if d.Driver != "postgres" || d.BranchProvider() != BranchDump {
+			return errors.New("isolation_mode managed_postgres needs a postgres database whose copies are made by the branch provider dump")
+		}
+		return nil
+	}
+	return errors.New("isolation_mode must be managed_postgres, or left out")
 }
 
 // DriverSurface is the driver of a database that is neither PostgreSQL nor SQLite.
@@ -348,6 +376,9 @@ func (d *ShadowDatabase) SecretEnv() []string {
 	names := append([]string{d.DSNEnv, d.PromotionDSNEnv}, d.SurfaceSecretEnv...)
 	if d.Branch != nil {
 		names = append(names, d.Branch.DSNEnv, d.Branch.APIKeyEnv)
+	}
+	if d.Masking != nil {
+		names = append(names, d.Masking.KeyEnv)
 	}
 	return slices.DeleteFunc(names, func(n string) bool { return n == "" })
 }
@@ -593,6 +624,12 @@ func (c *Config) validateShadowApp(a ShadowApp) error {
 			return errors.New("surface, options and secret_env need driver surface")
 		}
 		if err := db.validateBranch(); err != nil {
+			return err
+		}
+		if err := db.validateIsolation(); err != nil {
+			return err
+		}
+		if err := db.CheckMasking(); err != nil {
 			return err
 		}
 		for _, inv := range db.Invariants {
