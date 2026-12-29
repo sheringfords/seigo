@@ -18,6 +18,7 @@ import (
 	"github.com/sheringfords/seigo/internal/effectkernel"
 	"github.com/sheringfords/seigo/internal/feedback"
 	"github.com/sheringfords/seigo/internal/guard"
+	"github.com/sheringfords/seigo/internal/model"
 	"github.com/sheringfords/seigo/internal/notify"
 	"github.com/sheringfords/seigo/internal/permit"
 	"github.com/sheringfords/seigo/internal/policy"
@@ -60,7 +61,9 @@ type proxySurface struct {
 	principal authPrincipal
 	call      *proxyCall
 	created   string // the ID that a new run gets
-	foreign   bool   // the key belongs to a run of another principal
+	// attributes are what readAttributes found. A run keeps those of its first call.
+	attributes model.Attributes
+	foreign    bool // the key belongs to a run of another principal
 }
 
 // proposal makes a run of a request that was read and bound to its key.
@@ -68,7 +71,7 @@ func (p *proxySurface) proposal(run store.RunRecord, req guard.Request, admitted
 	s := p.s
 	now := s.nowUTC()
 	run.ID, run.TenantID, run.PrincipalID, run.State = s.newRunID(), s.tenantFromRequest(p.r), p.principal.Principal, store.StatePending
-	run.CreatedAt, run.UpdatedAt = now, now
+	run.CreatedAt, run.UpdatedAt, run.SearchAttributes = now, now, p.attributes
 	p.created = run.ID
 	return &effectkernel.Proposal{Run: run, AdmittedBy: admittedBy, Call: p.call, Guard: req, Admitted: p.admitted,
 		Match: func(_ context.Context, existing store.RunRecord) error {

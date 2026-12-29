@@ -86,7 +86,47 @@ amount is refused.
 A credential is `env:NAME`, `file:/path` or `vault:path#field`. A literal one is an error, and
 so are unknown keys. `policy`, `timeout`, `attempt_timeout`, `heartbeat_timeout`, `total_deadline`, `headers`, `ifc`, `guards`, `effect`, `tool_effects`,
 `read_only_routes`, `keep_alive_reads`, `dedupe_retention`, `allow_timed_absent_retry`, `mcp_passthrough_methods` and `agent_feedback` mean
-what they do in version 1. So do `overload`, `concurrency_mode` and `concurrency_queue` at the top level.
+what they do in version 1. So do `overload`, `concurrency_mode`, `concurrency_queue` and `search_attributes` at the top level.
+
+## Search attributes
+
+A search attribute is a value that a call puts on its run, so that you can [find the run](operations.md#find-runs) by it later.
+Declare the names and types at the top level, in version 1 as well:
+
+```yaml
+search_attributes:
+  customer_id: string
+  amount: int
+  rush: bool
+  due: timestamp
+```
+
+A call sets them with headers. A hyphen stands for an underscore, and capitals do not matter:
+
+```
+X-Seigo-Attr-Customer-Id: c-42
+X-Seigo-Attr-Due: 2026-01-31T12:00:00Z
+```
+
+| Type | Value |
+| :--- | :--- |
+| `string` | UTF-8 without control characters |
+| `int` | a decimal integer of 64 bits, without a plus sign or leading zeros |
+| `bool` | `true` or `false` |
+| `timestamp` | an RFC 3339 time with at most microseconds |
+
+- A file can declare 16 names. A name has lowercase letters, digits and underscores, starts with a letter, and has at most 63 characters.
+- A name that Seigo takes for a secret, such as `api_key`, is an error. Attributes are stored and listed as plain text. Do not put secrets into values.
+- A value has at most 128 bytes and is not empty.
+- A call with a name that is not declared, a bad value, or a header that is there twice gets `400 invalid_search_attribute`. There is no run then, and
+  nothing was sent. The error does not repeat the value.
+- The first call with a key sets the attributes of the run. When the same call comes again, its attributes are checked but not stored.
+- A call that gets no run, such as a read, ignores the headers. The target never gets them.
+- Attributes are not part of the input hash, the signed events, the receipt or the proof. Do not use them as evidence.
+- `seigo run`, `seigo proxy` and `seigo connect` cannot set attributes.
+
+If you remove a name from the file, its values stay in the database and on the runs, but you cannot filter by it. If you change a type, a filter finds only runs that
+have the new type.
 
 ## Writes that no rule matches
 

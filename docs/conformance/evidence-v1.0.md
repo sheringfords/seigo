@@ -1486,7 +1486,21 @@ The suite had 838 mutants then.
 `scripts/check_tlc.sh` has four controls for `FifoSpec`: locks in the order of the request, a call that jumps the line, a commit without
 the fence, and an epoch that is used twice.
 
-The suite has 876 mutants now.
+The suite had 876 mutants then.
+
+### 2.32 Search attributes and pages of runs
+
+| Property | Tests | Environment | Gaps |
+| :--- | :--- | :--- | :--- |
+| **A bad attribute stops a call before there is a run**: a name that is not declared or names a secret, a value over 128 bytes, a bad type, a header that is there twice. | `config.TestSearchAttributesOfAFile`, `…SearchAttributeValues`, `server.TestBadAttributesStopBeforeARun` | real, both databases, over HTTP and MCP | A secret in the value of a harmless name is stored. Known forms are hidden in answers only. |
+| **A run and its attributes commit together or not at all.** | `store.TestAttributesCommitWithTheRun` | real, both databases; the insert of an attribute fails in the test | |
+| **Filters and pages agree with a plain model**: the same runs, in the same order, each once. | `store.TestQueryRunsMatchesTheModel` | real, both databases, with many runs of the same time | |
+| **No filter and no cursor reaches another tenant**, also a forged one. | `store.TestRunCursorNeverCrossesTenants`, `server.TestListRunsKeepsTenantsApart` | real, both databases | A cursor is checked, not signed. |
+| **Runs made during a scan neither repeat nor hide those from before.** | `store.TestPagesUnderConcurrentInserts`, `dst.TestDST_FilteredPagesUnderWriteContention` with 500 writes at once | real, both databases; the second on a SQLite file in WAL mode | A run whose state changes can enter or leave a list that filters by state. |
+| **A page seeks in an index**, for equality, a range and the next page. | `store.TestRunQueriesSeekSQLite`, `…SeekPostgres` | the plans of both databases | PostgreSQL chooses by its statistics, so another database can get another plan. The filters without an index are in [operations](../operations.md#find-runs). |
+| **An upgrade keeps old runs**, and PostgreSQL orders them by bytes and not by its locale. | `store.TestMigrationV21KeepsOldRuns` | real, both databases | Not timed on a large database. |
+
+40 mutants were added for these properties. Two need `SEIGO_TEST_PG_DSN`. The suite has 916 mutants now.
 
 ## 3. Integration evidence
 

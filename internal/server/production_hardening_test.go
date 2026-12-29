@@ -168,10 +168,10 @@ func TestBusyTenantDoesNotHideAnothersRuns(t *testing.T) {
 		t.Errorf("the quiet tenant sees %s", got)
 	}
 	got := list("a-op-token")
-	if len(got) != listRunsLimit || got[0] != "a119" || strings.Contains(fmt.Sprint(got), "b") {
+	if len(got) != store.MaxRunPage || got[0] != "a119" || strings.Contains(fmt.Sprint(got), "b") {
 		t.Errorf("the busy tenant sees %d runs: %v", len(got), got)
 	}
-	if got := list("root-token"); len(got) != listRunsLimit || got[0] != "a119" {
+	if got := list("root-token"); len(got) != store.MaxRunPage || got[0] != "a119" {
 		t.Errorf("the global operator sees %d runs", len(got))
 	}
 }

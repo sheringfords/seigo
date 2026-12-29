@@ -150,6 +150,49 @@ What to know before you turn it on:
 - On PostgreSQL a server uses one more connection while somebody waits.
 - `seigo proxy` and `seigo run` wait in the same way.
 
+## Find runs
+
+`GET /v1/runs` lists runs, the newest first. It needs the token of an operator. An operator of a tenant sees the runs of that tenant only.
+
+```bash
+curl -sS -H "Authorization: Bearer $SEIGO_OPERATOR_TOKEN" \
+  "http://127.0.0.1:7700/v1/runs?state=UNCERTAIN&attr.customer_id=c-42&attr.amount.min=1000&limit=50"
+```
+
+| Parameter | Finds |
+| :--- | :--- |
+| `state` | runs in this state |
+| `action` | the action with this name. A `*` at the end stands for any rest |
+| `principal` | runs of this agent |
+| `target` | calls of this target, over HTTP and MCP |
+| `attr.<name>` | runs whose [attribute](config-v2.md#search-attributes) has this value |
+| `attr.<name>.min`, `attr.<name>.max` | an `int` or `timestamp` from or up to this value, both included |
+| `limit` | at most so many runs, 1 to 100. The default is 100 |
+| `cursor` | the page after the one that had this `next_cursor` |
+
+A run must match all filters. A parameter that Seigo does not know is a 400.
+
+If there are more runs, the answer has a `next_cursor`. Send it as `cursor` with the same filters. With other filters, or as an operator of another
+tenant, it is a 400. A cursor is not signed. It only says where a page starts, and the tenant always comes from the token.
+
+**What the pages promise.** A run that was there before the first page, and that matches all the time, is on exactly one page. Runs made since
+may be missing: read the first page again for them. A run whose state changes while you read can enter or leave a list that filters by `state`.
+
+What a page costs, measured in SQLite on a laptop with 200,000 runs of one tenant:
+
+| Filter | Time |
+| :--- | :--- |
+| none | 2 ms |
+| the value of an attribute | 4 ms |
+| a range that half of the runs match | 33 ms |
+| a state that few runs have | 248 ms |
+| a principal | 267 ms |
+| an action that no run has | 421 ms |
+
+Attributes have an index. `state`, `action`, `principal` and `target` have none: Seigo reads the runs of the tenant from the newest on until the page is full. Add an
+attribute filter to make such a search fast. The indexes start with the tenant, so an operator of all tenants does not have their help: the search by a value
+took 98 ms.
+
 ## Connections to targets
 
 Every request to a target has a connection of its own. When a connection that was used before turns out to be closed, Go's HTTP client may send
@@ -271,7 +314,7 @@ because the log is kept, and copied again as a whole, until a checkpoint succeed
 
 ## Schema version
 
-This version has schema version 20:
+This version has schema version 21:
 
 - 16 moves shadow sessions from `kv_state` into the tables `shadow_sessions` and `shadow_session_events`, in one
   transaction. Every signed event keeps its bytes.
@@ -282,6 +325,8 @@ This version has schema version 20:
   next start, as with every start.
 - 20 adds the limits of a run to the table `runs`: `attempt_deadline_at`, `total_deadline_at`, `heartbeat_timeout_ms` and
   `last_heartbeat_at`. Runs from before have none of them and go on as they were.
+- 21 adds the table `run_attributes`, and replaces two indexes of `runs` with two that also order runs of the same time. It builds them while
+  Seigo starts, which takes longer the more runs there are. Runs from before have no attributes.
 
 Do not run an older server on the same database at the same time.
 

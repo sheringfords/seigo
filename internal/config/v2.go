@@ -32,18 +32,19 @@ type v2File struct {
 	Actions   map[string]v2Action    `yaml:"actions"`
 	Shadow    *ShadowConfig          `yaml:"shadow"`
 
-	CircuitBreaker         *PolicyConfig   `yaml:"circuit_breaker"`
-	Guards                 *GuardPolicy    `yaml:"guards"`
-	RiskClassifierURL      string          `yaml:"risk_classifier_url"`
-	RiskClassifierTimeout  string          `yaml:"risk_classifier_timeout"`
-	RiskClassifierFailMode string          `yaml:"risk_classifier_fail_mode"`
-	APPABudgetBits         *int64          `yaml:"appa_budget_bits"`
-	APPALabelBudgetBits    *int64          `yaml:"appa_label_budget_bits"`
-	APPAExitQuantum        string          `yaml:"appa_exit_quantum"`
-	IFCLabels              []string        `yaml:"ifc_labels"`
-	Overload               *OverloadConfig `yaml:"overload"`
-	ConcurrencyMode        string          `yaml:"concurrency_mode"`
-	ConcurrencyQueue       *QueueConfig    `yaml:"concurrency_queue"`
+	CircuitBreaker         *PolicyConfig     `yaml:"circuit_breaker"`
+	Guards                 *GuardPolicy      `yaml:"guards"`
+	RiskClassifierURL      string            `yaml:"risk_classifier_url"`
+	RiskClassifierTimeout  string            `yaml:"risk_classifier_timeout"`
+	RiskClassifierFailMode string            `yaml:"risk_classifier_fail_mode"`
+	APPABudgetBits         *int64            `yaml:"appa_budget_bits"`
+	APPALabelBudgetBits    *int64            `yaml:"appa_label_budget_bits"`
+	APPAExitQuantum        string            `yaml:"appa_exit_quantum"`
+	IFCLabels              []string          `yaml:"ifc_labels"`
+	Overload               *OverloadConfig   `yaml:"overload"`
+	ConcurrencyMode        string            `yaml:"concurrency_mode"`
+	ConcurrencyQueue       *QueueConfig      `yaml:"concurrency_queue"`
+	SearchAttributes       map[string]string `yaml:"search_attributes"`
 }
 
 // v2Principal is one agent or operator.
@@ -170,7 +171,7 @@ func compileV2(data []byte) (*Config, *compilation, error) {
 		Version: 1, Shadow: f.Shadow, CircuitBreaker: f.CircuitBreaker, Guards: f.Guards,
 		RiskClassifierURL: f.RiskClassifierURL, RiskClassifierTimeout: f.RiskClassifierTimeout, RiskClassifierFailMode: f.RiskClassifierFailMode,
 		APPABudgetBits: f.APPABudgetBits, APPALabelBudgetBits: f.APPALabelBudgetBits, APPAExitQuantum: f.APPAExitQuantum, IFCLabels: f.IFCLabels, Overload: f.Overload,
-		ConcurrencyMode: f.ConcurrencyMode, ConcurrencyQueue: f.ConcurrencyQueue,
+		ConcurrencyMode: f.ConcurrencyMode, ConcurrencyQueue: f.ConcurrencyQueue, SearchAttributes: f.SearchAttributes,
 	}
 	comp := &compilation{Project: f.Project, Templates: map[string]string{}}
 	var errs []error

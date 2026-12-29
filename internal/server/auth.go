@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -326,6 +327,13 @@ func redactRunRecord(r store.RunRecord) store.RunRecord {
 	}
 	if s, ok := proof.RedactAny(r.VerifyOutput).(string); ok {
 		cp.VerifyOutput = s
+	}
+	if len(r.SearchAttributes) > 0 {
+		cp.SearchAttributes = maps.Clone(r.SearchAttributes)
+		for name, a := range cp.SearchAttributes {
+			a.Text = proof.RedactTextSecrets(a.Text)
+			cp.SearchAttributes[name] = a
+		}
 	}
 	return cp
 }

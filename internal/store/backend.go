@@ -71,6 +71,12 @@ type Backend interface {
 	ListRuns(ctx context.Context, limit int) ([]RunRecord, error)
 	ListTenantRuns(ctx context.Context, tenant string, limit int) ([]RunRecord, error)
 	ListRunsInState(ctx context.Context, tenant, state string, limit int) ([]RunRecord, error)
+	// QueryRuns returns one page of the runs that match q, newest first, and the
+	// cursor of the next page. A run that was committed before the first page was
+	// read, and that matches all the time, is on exactly one page.
+	QueryRuns(ctx context.Context, q RunQuery) (RunPage, error)
+	// RunAttributes returns the search attributes of one run, or nil.
+	RunAttributes(ctx context.Context, runID string) (model.Attributes, error)
 	// ListOpenRuns returns the runs that recovery may have to act on (PENDING
 	// and DISPATCHED), by ID, beginning after afterID ("" for the first page).
 	ListOpenRuns(ctx context.Context, afterID string, limit int) ([]RunRecord, error)

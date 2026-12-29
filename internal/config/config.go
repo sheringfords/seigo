@@ -103,6 +103,10 @@ type Config struct {
 	ConcurrencyMode string `yaml:"concurrency_mode,omitempty"`
 	// ConcurrencyQueue bounds the lines of concurrency_mode: fifo.
 	ConcurrencyQueue *QueueConfig `yaml:"concurrency_queue,omitempty"`
+	// SearchAttributes declares what else a run can be found by: the name of each
+	// attribute and its type (string, int, bool or timestamp). A call sets them with
+	// X-Seigo-Attr-* headers.
+	SearchAttributes map[string]string `yaml:"search_attributes,omitempty"`
 	// IFCLabels registers taint labels, such as domain:hr, besides the built-in
 	// ones and those that a target's ifc block names. Callers may use only
 	// registered labels.
@@ -587,7 +591,7 @@ func (c *Config) Validate() error {
 	if len(c.Actions) == 0 && len(c.Targets) == 0 && (c.Shadow == nil || len(c.Shadow.Apps) == 0) {
 		return errors.New("at least one action, target or shadow app must be configured")
 	}
-	if err := errors.Join(c.validateShadow(), c.validateRisk(), c.validateLeaseResources(), c.validateGrants()); err != nil {
+	if err := errors.Join(c.validateShadow(), c.validateRisk(), c.validateLeaseResources(), c.validateGrants(), c.validateSearchAttributes()); err != nil {
 		return err
 	}
 	for name, act := range c.Actions {

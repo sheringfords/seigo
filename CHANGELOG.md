@@ -4,7 +4,7 @@
 
 **Check these before you upgrade:**
 
-1. **The database gets schema version 20.** Upgrade all servers that share a database together. An older program refuses
+1. **The database gets schema version 21.** Upgrade all servers that share a database together. An older program refuses
    the database afterwards, so make a backup first.
 2. **`seigo inference serve` no longer believes `fast_fenced` from everybody.** Set `SEIGO_PRIORITY_TOKEN` (at least 32
    characters) and let the harness send it in `X-Seigo-Priority-Token`. Without it, such a turn gets the default
@@ -40,6 +40,8 @@
     send that header, and let it send the write again after a 425. See [operations](docs/operations.md#tls-early-data).
 12. **The lease of a run ends with its attempt.** The process renews it up to the attempt timeout plus the time for the check and 30 seconds,
     and no longer for as long as it lives.
+13. **`GET /v1/runs` refuses a parameter that it does not know**, an empty one, one that is there twice, and a `limit` outside of 1 to 100, with a 400.
+    It ignored them before, and a filter with a typing error would return every run.
 
 ### Fixed
 
@@ -84,6 +86,12 @@
 
 ### Added
 
+- **Runs can be found by attributes that you declare.** `search_attributes` in `seigo.yaml` names up to 16 of them with a type, and a call sets
+  them with `X-Seigo-Attr-<name>`. A name that is not declared, or a bad value, gets a 400 before there is a run. The run and its attributes commit together.
+  See [seigo.yaml version 2](docs/config-v2.md#search-attributes).
+- `GET /v1/runs` filters by state, action, principal, target and attributes, and has pages: `next_cursor` and `cursor`. New runs do not
+  move the pages. See [operations](docs/operations.md#find-runs).
+- `search_attributes` in the answers of `GET /v1/runs` and `GET /v1/runs/{id}`, and in `seigo status`.
 - **Calls for a locked resource can wait in line.** `concurrency_mode: fifo` serves them in the order in which they came. Without it
   nothing changes: such a call gets its `409` at once. A line has limits for its length, for one tenant and for the wait, and CoDel (RFC 8289)
   cuts it when it no longer gets shorter. Whoever is turned away gets `503 seigo_overloaded` with `Retry-After`, before there is a run.
@@ -117,7 +125,7 @@
 - `keep_alive_reads` on a target: the reads that may share connections. All other requests keep a connection of their own.
 - `appa_label_budget_bits`, `appa_exit_quantum`, and `labels` in a budget grant. See [RFC-004](docs/rfcs/RFC-004-ifc-and-airlock-taint-tracking.md).
 - Benchmarks of latency at a fixed rate, of allocations and of long shadow histories, on both databases.
-- 876 mutants in total. See evidence §2.26 to §2.31 for tests and gaps.
+- 916 mutants in total. See evidence §2.26 to §2.32 for tests and gaps.
 
 ## 1.5.1
 

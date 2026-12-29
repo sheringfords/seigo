@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/sheringfords/seigo/internal/atomicfile"
+	"github.com/sheringfords/seigo/internal/model"
 	"github.com/sheringfords/seigo/internal/proof"
 	_ "modernc.org/sqlite"
 )
@@ -58,6 +59,9 @@ type RunRecord struct {
 	// v8). Immutable after insert; empty on rows written before v8.
 	SemanticSnapshot string
 	Limits
+	// SearchAttributes are stored with the run and never change. QueryRuns and
+	// RunAttributes read them; the other methods leave them out.
+	SearchAttributes model.Attributes `json:"search_attributes,omitempty"`
 }
 
 // Store manages durable Runs and signed Events in embedded SQLite (WAL mode).
@@ -299,7 +303,10 @@ INSERT INTO runs (
 			r.ReconciliationDisposition, r.ReconciliationReason, r.ReconciliationActor, r.ReconciledAt,
 			r.CreatedAt, r.UpdatedAt, r.SemanticSnapshot, r.TotalDeadlineAt,
 		)
-		return err
+		if err != nil {
+			return err
+		}
+		return insertAttributes(ctx, sqliteShadowTx{conn}, r)
 	})
 }
 
@@ -353,6 +360,9 @@ INSERT OR IGNORE INTO runs (
 		}
 		n, _ := res.RowsAffected()
 		if n == 1 {
+			if err := insertAttributes(ctx, sqliteShadowTx{conn}, r); err != nil {
+				return err // the run is rolled back as well
+			}
 			if onCreated != nil {
 				if err := onCreated(conn); err != nil {
 					return err // rolls back the run insert too
@@ -701,7 +711,7 @@ func (s *Store) listRuns(ctx context.Context, where string, args []any, limit in
 	}
 	var out []RunRecord
 	err := retryBusy(ctx, func() error {
-		rows, err := s.rdb.QueryContext(ctx, selectRunSQL+where+` ORDER BY created_at DESC LIMIT ?`, append(args, limit)...)
+		rows, err := s.rdb.QueryContext(ctx, selectRunSQL+where+newestFirst("runs.created_at", "runs.id", "")+` LIMIT ?`, append(args, limit)...)
 		if err != nil {
 			return err
 		}
