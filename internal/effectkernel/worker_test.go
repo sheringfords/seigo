@@ -6,6 +6,7 @@ import (
 
 	"github.com/sheringfords/seigo/internal/concurrency"
 	"github.com/sheringfords/seigo/internal/config"
+	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/store"
 )
 
@@ -37,6 +38,18 @@ func TestWorkerClaimOutlivesTheProcess(t *testing.T) {
 func TestWorkerLockOutlastsItsClaim(t *testing.T) {
 	if (Terms{Timeout: config.MaxWorkerTimeout}).leaseTime() > concurrency.MaxLockTTL {
 		t.Error("a claim can last longer than its lock")
+	}
+}
+
+// What was found about one attempt says nothing about the next one.
+func TestFindingIsForOneAttempt(t *testing.T) {
+	events := []proof.Event{{EventType: proof.EventOutcomeClaimed, Details: map[string]any{claimGeneration: 1, retryPermitted: true}}}
+	if !permitted(events, 1) || permitted(events, 2) {
+		t.Error("the finding is not bound to its attempt")
+	}
+	events[0].EventType = proof.EventDispatched
+	if permitted(events, 1) {
+		t.Error("another event permits a retry")
 	}
 }
 

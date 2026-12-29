@@ -218,9 +218,13 @@ func (w *documentWorld) left() int {
 	return len(files)
 }
 
-func (w *documentWorld) change(id, change string) {
+func (w *documentWorld) change(id string, sql ...string) {
 	w.t.Helper()
-	body, _ := json.Marshal(map[string]any{"changes": []shadow.Change{{Name: "price", SQL: change}}})
+	var changes []shadow.Change
+	for i, text := range sql {
+		changes = append(changes, shadow.Change{Name: fmt.Sprintf("change-%d", i), SQL: text})
+	}
+	body, _ := json.Marshal(map[string]any{"changes": changes})
 	w.want(w.do("agent", "PUT", "/v1/shadow/sessions/"+id+"/changes", string(body)), 200, shadow.StateOpen)
 }
 
@@ -228,7 +232,7 @@ func (w *documentWorld) change(id, change string) {
 func (w *documentWorld) verified() string {
 	w.t.Helper()
 	id, _ := w.create("prices")
-	w.change(id, `{"collection":"plans","put":{"pro":20}}`)
+	w.change(id, `{"collection":"plans","put":{"pro":20}}`, `{"collection":"coupons","put":{}}`)
 	w.want(w.act("agent", id, "verify"), 200, shadow.StateVerified)
 	return id
 }
@@ -290,6 +294,9 @@ func TestShadowCustomSurfaceIsBoundToTheWitness(t *testing.T) {
 			w.editStored(id, func(s *shadow.Session) { s.Changes[0].SQL = `{"collection":"plans","put":{"pro":1}}` })
 		}, "witness_invalid"},
 		"production moved on": {func(w *documentWorld, _ string) {
+			w.set(func(d *documentFile) { d.Collections["vouchers"] = map[string]any{} })
+		}, ""},
+		"somebody made the same collection": {func(w *documentWorld, _ string) { // the end would be the same
 			w.set(func(d *documentFile) { d.Collections["coupons"] = map[string]any{} })
 		}, ""},
 		"another production": {func(w *documentWorld, _ string) {

@@ -250,6 +250,13 @@ func TestEffectSettleIsFenced(t *testing.T) {
 		if code, out := e.settle("tok-alice", id, second, "succeeded", `,"result": 1`); code != http.StatusOK || out["repeated"] != true {
 			t.Errorf("the same settlement again: %d %v", code, out)
 		}
+		// Nobody else gets that answer, not even with the same words.
+		for name, c := range map[string]struct{ owner, gen any }{
+			"the first worker": {first["dispatch_owner"], 1}, "another owner at the end": {"effect-worker:00", 2}, "the owner of before": {first["dispatch_owner"], 2},
+		} {
+			code, out = e.settle("tok-alice", id, map[string]any{"dispatch_owner": c.owner, "dispatch_generation": c.gen}, "succeeded", `,"result":1`)
+			e.expect(name, code, out, http.StatusConflict, "lease_lost")
+		}
 		code, out = e.settle("tok-alice", id, second, "failed", `,"reason":"no"`)
 		e.expect("another outcome", code, out, http.StatusConflict, "lease_lost")
 		code, out = e.settle("tok-alice", id, second, "succeeded", `,"result":2`)
