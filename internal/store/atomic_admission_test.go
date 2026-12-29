@@ -18,6 +18,7 @@ import (
 	"os/exec"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -342,4 +343,33 @@ func TestAtomicAdmission_SIGKILLLeavesNoRunWithoutEvidence(t *testing.T) {
 		t.Logf("round %d: killed after %d acks; %d runs on disk, all with a signed admitted event", round, len(acked), n)
 		_ = st.Close()
 	}
+}
+
+// Callers that bring the same new key at the same moment all get the one run.
+func TestAdmissionsAtOnce(t *testing.T) {
+	OnEachTestBackend(t, func(t *testing.T, open func() Backend) {
+		b, id := open(), epochIdentity(t)
+		for round := range 20 {
+			start := make(chan struct{})
+			ids := make([]string, 8)
+			var wg sync.WaitGroup
+			for i := range ids {
+				wg.Go(func() {
+					r := atomicRun(round, "at-once")
+					r.ID = fmt.Sprintf("%s-%d", r.ID, i)
+					<-start
+					got, _, err := b.CreateRunWithEventIfNotExists(context.Background(), id, r, AdmittedEvent(r, "test"))
+					if err != nil {
+						t.Error(err)
+					}
+					ids[i] = got.ID
+				})
+			}
+			close(start)
+			wg.Wait()
+			if slices.Sort(ids); ids[0] != ids[len(ids)-1] {
+				t.Fatalf("several runs for one key: %v", ids)
+			}
+		}
+	})
 }
