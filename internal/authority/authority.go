@@ -5,7 +5,8 @@
 //
 // Every lease and approval token therefore names the incarnation that issued
 // it, and is good for that incarnation only. seigo serve begins a new one when
-// it starts, and when it leads the store after another server did. An
+// it starts, unless it can show that the store is as a clean stop left it (see
+// fleet.go), and when it leads the store after another server did. An
 // incarnation is larger than the one before and not below the current time in
 // milliseconds, so that a restored database does not number again what it has
 // forgotten. A server whose clock is behind could still do so. Each incarnation
@@ -53,7 +54,11 @@ type Checkpoint struct {
 	Incarnation uint64 `json:"incarnation"`
 	Nonce       string `json:"nonce,omitempty"`
 	Mark        uint64 `json:"mark"`
-	UpdatedAt   string `json:"updated_at"`
+	// Server is the name of the server that keeps this file.
+	Server string `json:"server,omitempty"`
+	// Stopped is there after a clean stop, until the next start.
+	Stopped   string `json:"stopped,omitempty"`
+	UpdatedAt string `json:"updated_at"`
 }
 
 // life is the incarnation of the checkpoint. A checkpoint of an older version has
@@ -70,6 +75,8 @@ type Authority struct {
 	be   store.Backend
 	now  func() time.Time
 	path string // of the checkpoint; "": none
+	// Rotate makes Start begin a new incarnation whatever the last stop was like.
+	Rotate bool
 
 	mu       sync.Mutex
 	seen     store.Life // the largest incarnation read or begun
@@ -81,6 +88,10 @@ type Authority struct {
 	gap      bool   // somebody else may have led before it
 	rewound  bool
 	unsaved  bool // the checkpoint file is behind mark
+	id       string
+	kept     bool   // own was begun by another server or an earlier start
+	why      string // of the new incarnation that Start began
+	stopped  bool
 }
 
 // New returns the Authority of be. path is the checkpoint file, or "".
@@ -105,6 +116,18 @@ func (a *Authority) Life(ctx context.Context) (store.Life, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	l, err := a.current(ctx)
+	switch {
+	case err != nil:
+	case a.own.Number != 0:
+		l, err = a.enter(ctx, l, false)
+	default:
+		// A command, and no server. After a clean stop nothing may be spent, because
+		// the next start relies on that.
+		var f fleet
+		if f, err = a.readFleet(ctx); err == nil && f.Stopped != "" {
+			err = ErrStopped
+		}
+	}
 	if err == nil && a.unsaved {
 		err = a.write() // not left to the leader, which may be another server
 	}
@@ -114,7 +137,34 @@ func (a *Authority) Life(ctx context.Context) (store.Life, error) {
 	return l, nil
 }
 
+// Started returns the incarnation after Start, and why it is a new one. The reason
+// is empty if it was kept.
+func (a *Authority) Started() (life store.Life, why string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.own, a.why
+}
+
+// enter makes sure that the other servers know of this one before anything is
+// issued or spent in l. It returns the incarnation in force after that.
+func (a *Authority) enter(ctx context.Context, l store.Life, lead bool) (store.Life, error) {
+	f, err := a.readFleet(ctx)
+	if err == nil {
+		err = a.present(ctx, f, lead)
+	}
+	if errors.Is(err, errStopWord) {
+		if err = a.begin(ctx, false); err == nil {
+			l = a.own
+			err = a.present(ctx, fleet{}, lead)
+		}
+	}
+	return l, err
+}
+
 func (a *Authority) current(ctx context.Context) (store.Life, error) {
+	if a.stopped {
+		return store.Life{}, ErrStopped
+	}
 	if a.rewound {
 		return store.Life{}, ErrRewound
 	}
@@ -205,10 +255,22 @@ func (a *Authority) beginKV(ctx context.Context, now time.Time) (l store.Life, e
 	return l, err
 }
 
-// begin starts a new incarnation.
-func (a *Authority) begin(ctx context.Context) error {
+// begin starts a new incarnation. alone is for a start: whoever else is on the list
+// may be gone for good, and puts itself on it again if not. The list comes first, or
+// a server that was taken off it could issue in the new incarnation.
+func (a *Authority) begin(ctx context.Context, alone bool) error {
+	err := a.updateFleet(ctx, func(f *fleet) error {
+		if alone {
+			*f = fleet{Servers: map[string]bool{}}
+		}
+		f.Stopped = ""
+		f.Servers[a.id] = true
+		return nil
+	})
+	if err != nil {
+		return err
+	}
 	var l store.Life
-	var err error
 	now := a.now()
 	if rel, ok := a.be.(store.RelationalStore); ok {
 		l, err = rel.BeginLife(ctx, rowName, now)
@@ -222,12 +284,12 @@ func (a *Authority) begin(ctx context.Context) error {
 		a.rewound = true
 		return fmt.Errorf("%w: a new incarnation is %s after %s", ErrRewound, l, a.seen)
 	}
-	a.seen, a.own = l, l
+	a.seen, a.own, a.kept = l, l, false
 	return nil
 }
 
-// Start compares the store with its checkpoint, begins a new incarnation and
-// writes it to the checkpoint. It returns ErrRewound, and changes nothing, when
+// Start compares the store with its checkpoint, begins a new incarnation, or keeps
+// the one that a clean stop left, and writes it to the checkpoint. It returns ErrRewound, and changes nothing, when
 // the store is behind, or was used with a checkpoint that is gone. accept is the
 // operator's answer to that: the incarnation that the error names. It is good for
 // this one start, because the next incarnation is another one.
@@ -240,6 +302,15 @@ func (a *Authority) Start(ctx context.Context, accept uint64) error {
 	known, err := a.load()
 	if err != nil {
 		return err
+	}
+	a.stopped = false
+	if known != nil {
+		a.id = known.Server
+	}
+	if a.id == "" {
+		if a.id, err = store.NewLifeNonce(); err != nil {
+			return err
+		}
 	}
 	life, err := a.read(ctx)
 	if err != nil {
@@ -272,7 +343,24 @@ func (a *Authority) Start(ctx context.Context, accept uint64) error {
 	if known != nil && known.Incarnation > n {
 		a.seen = known.life(life)
 	}
-	if err := a.begin(ctx); err != nil {
+	kept := false
+	switch {
+	case accept != 0:
+		a.why = "the database was restored"
+	case a.Rotate:
+		a.why = "--rotate-incarnation"
+	default:
+		if kept, a.why, err = a.resume(ctx, known, life); err != nil {
+			return err
+		}
+	}
+	if kept {
+		// Read again: the leader that answered may have begun one meanwhile.
+		if life, err = a.current(ctx); err != nil {
+			return err
+		}
+		a.own, a.kept = life, true
+	} else if err := a.begin(ctx, true); err != nil {
 		return err
 	}
 	return a.save(ctx)
@@ -298,18 +386,46 @@ func (a *Authority) Lead(ctx context.Context, epoch uint64) error {
 	if err != nil {
 		return err
 	}
+	servers, err := a.readFleet(ctx)
+	if err != nil {
+		return err
+	}
 	if a.entered {
-		if a.gap || life != a.own {
-			if err := a.begin(ctx); err != nil {
+		// In an incarnation that was kept, the last leader must have stopped cleanly.
+		crashed := a.kept && servers.Leader != "" && servers.Leader != a.id
+		if a.gap || life != a.own || crashed {
+			if err := a.begin(ctx, false); err != nil {
 				return err
 			}
+			life = a.own
 		}
 		a.entered, a.gap = false, false
 		a.markedAt = time.Time{} // compare the mark now
 	}
-	if a.path == "" || !a.unsaved && a.now().Sub(a.markedAt) < markInterval {
+	if _, err := a.enter(ctx, life, true); err != nil {
+		return err
+	}
+	asked := len(servers.Asking) > 0
+	if a.path == "" || !asked && !a.unsaved && a.now().Sub(a.markedAt) < markInterval {
 		return nil
 	}
+	if err := a.level(ctx); err != nil {
+		return err
+	}
+	if a.unsaved {
+		err = a.write()
+	} else {
+		err = a.save(ctx)
+	}
+	if err != nil || !asked {
+		return err
+	}
+	return a.admit(ctx)
+}
+
+// level reports ErrRewound if the mark in the database is behind the last one that
+// this process wrote.
+func (a *Authority) level(ctx context.Context) error {
 	mark, err := a.readKV(ctx, markKey)
 	if err != nil {
 		return err
@@ -318,10 +434,7 @@ func (a *Authority) Lead(ctx context.Context, epoch uint64) error {
 		a.rewound = true
 		return fmt.Errorf("%w: mark %d after %d", ErrRewound, mark, a.mark)
 	}
-	if a.unsaved {
-		return a.write()
-	}
-	return a.save(ctx)
+	return nil
 }
 
 // save raises the mark in the database and then writes the checkpoint. A crash
@@ -339,9 +452,11 @@ func (a *Authority) save(ctx context.Context) error {
 }
 
 // write puts what is known into the checkpoint.
-func (a *Authority) write() error {
+func (a *Authority) write() error { return a.writeStopped("") }
+
+func (a *Authority) writeStopped(word string) error {
 	now := a.now()
-	raw, err := json.Marshal(Checkpoint{Schema: fileSchema, Incarnation: a.seen.Number, Nonce: a.seen.Nonce, Mark: a.mark, UpdatedAt: now.UTC().Format(time.RFC3339)})
+	raw, err := json.Marshal(Checkpoint{Schema: fileSchema, Incarnation: a.seen.Number, Nonce: a.seen.Nonce, Mark: a.mark, Server: a.id, Stopped: word, UpdatedAt: now.UTC().Format(time.RFC3339)})
 	if err != nil {
 		return err
 	}

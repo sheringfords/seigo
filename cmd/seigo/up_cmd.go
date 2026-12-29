@@ -23,6 +23,9 @@ const upUsage = `usage: seigo up --demo [--keep] [--port <n>]
   --port <n>     with --demo: the loopback port of the server (default: a free one)
   --env-file     tokens and credentials as NAME=value, mode 0600
                  (default ~/.config/seigo/env, if it exists)
+  Without a principal in seigo.yaml, as after seigo init, the first start makes a
+  token for "agent" and one for "operator" in that file.
+
   --init-tokens  add a random token to that file for each agent and operator of
                  seigo.yaml that has none, and end; no token is printed`
 
@@ -64,7 +67,7 @@ func cmdUp(args []string) int {
 	path := filepath.Join(workDir(), config.DefaultConfigFile)
 	cfg, err := config.Load(path)
 	if errors.Is(err, os.ErrNotExist) {
-		fmt.Fprintf(os.Stderr, "error: there is no %s here.\n  See Seigo work first:   seigo up --demo\n  Let your agent write it: %s\n  Start from an example:  seigo admin init\n", config.DefaultConfigFile, playbookURL)
+		fmt.Fprintf(os.Stderr, "error: there is no %s here.\n  See Seigo work first:   seigo up --demo\n  Let your agent write it: %s\n  Start from an example:  seigo init\n", config.DefaultConfigFile, playbookURL)
 		return 1
 	}
 	if err != nil {
@@ -75,11 +78,13 @@ func cmdUp(args []string) int {
 			fmt.Fprintf(os.Stderr, "error: --init-tokens starts no server, so %s has no meaning\n", serve[0])
 			return 2
 		}
-		if len(cfg.AgentTokenEnv)+len(cfg.OperatorTokenEnv) == 0 {
+		var names []string
+		if namesNobody(cfg) {
+			names = missingEnv(defaultTokens)
+		} else if len(cfg.AgentTokenEnv)+len(cfg.OperatorTokenEnv) == 0 {
 			fmt.Fprintln(os.Stderr, "error: seigo.yaml names no agent or operator whose token is in the environment")
 			return 1
 		}
-		var names []string
 		for _, m := range []map[string]string{cfg.AgentTokenEnv, cfg.OperatorTokenEnv} {
 			for _, env := range m {
 				if os.Getenv(env) == "" {
@@ -99,6 +104,9 @@ func cmdUp(args []string) int {
 		return 0
 	}
 	if err := loadEnv(envPath, given); err != nil {
+		return fail(err)
+	}
+	if err := firstTokens(cfg, envPath, serve); err != nil {
 		return fail(err)
 	}
 	if _, _, err := cfg.Resolve(os.Getenv); err != nil {
@@ -121,6 +129,40 @@ func cmdUp(args []string) int {
 	}
 	fmt.Fprintf(os.Stderr, "%s is valid. What it allows: seigo config explain\nWhat waits for you: seigo changes --server <url>\n", path)
 	return cmdServe(serve)
+}
+
+// defaultTokens are what seigo serve reads if seigo.yaml names nobody.
+var defaultTokens = []string{"SEIGO_AGENT_TOKEN", "SEIGO_OPERATOR_TOKEN"}
+
+func namesNobody(cfg *config.Config) bool {
+	return len(cfg.AgentTokens)+len(cfg.OperatorTokens)+len(cfg.AgentTokenEnv)+len(cfg.OperatorTokenEnv) == 0
+}
+
+func missingEnv(names []string) (out []string) {
+	for _, n := range names {
+		if os.Getenv(n) == "" {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+// firstTokens gives a file that names no agent and no operator the two tokens that
+// seigo serve needs. A file that names them is another matter: there a missing token
+// is a mistake, and seigo up says which.
+func firstTokens(cfg *config.Config, envPath string, serve []string) error {
+	if !namesNobody(cfg) || slices.ContainsFunc(serve, func(a string) bool {
+		name, _, _ := strings.Cut(strings.TrimLeft(a, "-"), "=")
+		return slices.Contains([]string{"agent-token", "agent-tokens", "operator-token", "operator-tokens", "insecure-local-dev"}, name)
+	}) {
+		return nil
+	}
+	added, err := envfile.AddTokens(envPath, missingEnv(defaultTokens))
+	if err != nil || len(added) == 0 {
+		return err
+	}
+	fmt.Fprintf(os.Stderr, "Made %s in %s, which only you can read. An agent gets its own token alone:\n  export SEIGO_TOKEN=$(sed -n 's/^SEIGO_AGENT_TOKEN=//p' %s)\n", strings.Join(added, " and "), envPath, shellQuote(envPath))
+	return loadEnv(envPath, true)
 }
 
 // upFlags takes the flags of up itself and leaves the others to serve.

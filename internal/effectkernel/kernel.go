@@ -156,6 +156,8 @@ type Report struct {
 	Reason       string // why not a success
 	Actor        string // who said FAILED; Terms.Actor if empty
 	Evidence     []Evidence
+	// RetryAfter is how long the target wants to be left alone, for an UNCERTAIN run.
+	RetryAfter time.Duration
 }
 
 // Kind says how a proposal ended.
@@ -193,6 +195,9 @@ type Outcome struct {
 	Full     bool
 	// Retried is true when an UNCERTAIN run was sent again.
 	Retried bool
+	// RetryAfter is there for an UNCERTAIN run whose target asked for a pause, if the
+	// same call can lead further after it.
+	RetryAfter time.Duration
 	// Fence is why the lock could not be committed after a success.
 	Fence error
 }

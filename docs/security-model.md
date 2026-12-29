@@ -5,6 +5,8 @@ may run on another machine: which checks need Seigo's store, and which part
 answers for safety. RFC-003 §2 lists the adversaries; the
 [evidence](conformance/evidence-v1.0.md) says what is tested and what is not.
 
+![Agent traffic goes through the deterministic kernel into four verified channels and signed outcomes.](kernel-flow.svg)
+
 ## Who is trusted with what (Simplex)
 
 A Simplex architecture lets a controller that nobody has verified run a plant,
@@ -95,6 +97,9 @@ a change to it like a change of permissions.
 policy and again before each dispatch. What is not listed is refused, and nothing in them lifts
 another check.
 
+A version 1 file with `agent_targets` or `agent_apps` refuses what neither names. One without both leaves
+every target open to every agent token, and `seigo serve` warns about it.
+
 Other settings, such as `effect: idempotent`, tools declared read-only and the `--allow-*`
 flags, state a fact about a target or switch on a feature. They too belong to the
 operator, and a false one is as dangerous.
@@ -138,7 +143,7 @@ of them out of the store is a security bug.**
 | One dispatch at a time | uniqueness | compare-and-swap of state and generation, `ClaimDispatchLease` |
 | Lease not revoked, not expired, calls left | a revocation arrives; a counter runs out | `ConsumeLeaseCall` charges the lease and all its ancestors in one transaction |
 | Approval token used once | uniqueness | `consumeApprovalToken` (`UpdateKV`) |
-| Lease or approval token is of the incarnation in force | the server restarts or another one takes over | `authority.Authority.Life` reads the store, number and random part. `Start` and `Lead` begin a new incarnation |
+| Lease or approval token is of the incarnation in force | the server crashes, or another one takes over | `authority.Authority.Life` reads the store, number and random part. `Start` and `Lead` begin a new incarnation, unless `resume` finds a clean stop |
 | Request of a run can no longer arrive | time passes | `engine.Quiescent`, before a run is settled as not applied and before a new compensation key |
 | No open run behind a saga that is undone | a run starts or ends | `tx.Coordinator` reads the runs of all open steps first. Not in one transaction: see below |
 | Credential of a child scope | the scope ends | `ifc.ScopeManager.ByToken` |
@@ -162,22 +167,29 @@ copied with the machine, and *k* clones would spend it *k* times. It is not
 needed either: agents and verifiers hold no production credentials, so an
 effect passes through Seigo, where the budget is.
 
+### One enforcement engine
+
+`seigo serve` makes every decision about production. `seigo connect --stdio` holds no rule, no key and no record: it passes messages on to the server. The
+stdio proxy (`seigo proxy`, `seigo wrap`) uses the same kernel, but it runs as the user of the agent and knows no grants. It is kept for older setups.
+
 ### What is not promised
 
 - Crash safety is about processes that die (`SIGKILL`). Power loss, and a disk that
   reports a write before it is safe, are tested nowhere and can lose acknowledged records.
-- Every surface but `/proxy` and `/mcp` of `seigo serve` is experimental. The
-  [README](../README.md#what-is-hardened-and-what-is-experimental) lists them.
+- Every surface but `/proxy` and `/mcp` of `seigo serve` is
+  [experimental](#what-is-hardened-and-what-is-experimental).
 - Resource frontiers order the epochs of **one session**. Epoch numbers of two
   sessions say nothing about which came first, so writes of different sessions
   to one resource are not put into causal order.
 - A store restored from an old backup forgets revocations, quarantines, spent APPA
   budgets, and effects that came after it. Leases and approval tokens from before the
-  restore are refused, because every start of `seigo serve` begins a new authority
-  incarnation. The rest is not protected. With `--authority-checkpoint`, `seigo serve`
-  notices the restore and does not start until an operator accepts it. A database that
+  restore are refused, because `seigo serve` begins a new authority incarnation unless it can show that nothing
+  happened since a clean stop. For that a random word must be the same in the database and in the file of
+  `--authority-checkpoint`, and each start uses it up. A snapshot that holds both, and is put back as a whole, passes
+  as a clean stop: keep the file elsewhere, or start with `--rotate-incarnation`. The rest is not protected. With the file, `seigo serve`
+  also notices the restore and does not start until an operator accepts it. A database that
   loses transactions under a running server, as in a failover, is noticed only by the
-  checkpoint: restart the servers after one. Treat a restore
+  checkpoint: restart the servers with `--rotate-incarnation` after one. Treat a restore
   as an incident: [Operations](operations.md#restore) has the steps.
 - That a request "can no longer arrive" is an assumption about the network: the
   timeout of the call plus 5 seconds. A proxy that holds a request for longer breaks it, and so does TCP
@@ -197,3 +209,33 @@ effect passes through Seigo, where the budget is.
   if the client offers it. Its certificates are classical.
 - Copies of `seigo serve` itself, each on its own copy of the store, are not
   detected. Replicas must share one PostgreSQL.
+
+## What is hardened, and what is experimental
+
+| Surface | State |
+| :--- | :--- |
+| REST at `/proxy/<target>/...` and MCP over HTTP at `/mcp/<target>` of `seigo serve` | **Primary.** The tests that crash the server, corrupt its store or drop answers concentrate on these. Put production writes here. |
+| The stdio proxy (`seigo proxy`, `seigo wrap`), shell actions (`seigo run`), sagas (`seigo tx`) | **Experimental.** They share the kernel. Single crashes are tested, not every point between two commits. |
+| Shadow Production, the Git remote, remote verifiers, rules on live traffic | **Experimental.** Promotions are tested against real Git, SQLite and PostgreSQL, and one crash in the middle of one. |
+| Information-flow labels, child scopes, memory lineage, quarantine, code mode | **Experimental** |
+| Adapters for Temporal, Restate, vLLM and SGLang, and the Neon provider | **Experimental, tested with stubs only.** Never run against the real systems. |
+
+A surface stays experimental until it has a test suite of its own that kills it between each two commits.
+
+## Know these before you rely on Seigo
+
+- **Control plane as trust anchor:** `seigo serve`, its store, and its Ed25519 key are the trust boundary. The key can be [encrypted, or stay in a KMS](keys-and-anchors.md). If an agent holds raw target credentials or shell access to the Seigo host, it can bypass Seigo.
+- **Writes are refused by default, reads are not:** `policy.default` is about writes. A `GET` through `/proxy` and the discovery of MCP tools need a token and a grant, and no policy.
+- **Seigo cannot see the OS user of an agent:** It warns at startup unless you name another user with `--agent-uid`. An agent that shares the server's user can read its tokens and its key.
+- **Grants are for `seigo serve`:** With a version 2 file, or `agent_targets:` in version 1, an agent reaches only what is granted. Without them every agent token reaches every target, and `seigo serve` warns about it. `seigo proxy` and `seigo wrap` know no agents.
+- **The demo runs as you:** `seigo up --demo` shows the rules on one machine under one user, which is not a boundary against an agent with a shell there.
+- **Fail-closed tenancy:** Map principals to tenants with `principal_tenants:` in `seigo.yaml`. Once `principal_tenants:` names any principal, every caller (including `global_operators:`) must appear in it or receive `403`.
+- **Sandbox limits need a delegated cgroup:** The `unshare` profile gives each command a root directory of its own and limits its processors, memory and processes. The limits need cgroup v2, delegated to the user of the worker. Without it, and always with `seatbelt` on macOS, `seigo verifier serve` starts only with `--allow-no-limits`. No profile is a virtual machine: a bug in the kernel is a way out.
+- **Local shadow verify and shell actions are off by default:** Both run as the server OS user and provide no credential isolation. They return `403` unless explicitly enabled (`--allow-local-shadow-verify`, `--allow-shell-actions`).
+- **Shadow promotion across Code, DB, and API is not one atomic transaction:** Refusals before the first production change leave production untouched. After that, promotion is forward-only and resumable; partial API failures produce `complete: false` receipts that `check-receipt` rejects unless `--allow-partial` is passed. A steward can end a promotion that cannot finish with `seigo shadow settle`.
+- **Shadow DB clones hold real data:** Nothing is masked; traffic replay scrubs fields by name (`sensitive_fields` plus common auth/token/password names).
+- **IFC covers the proxy boundary only:** Labels follow data through Seigo (requests, responses, memory, child scopes). Model-internal state and ungoverned egress paths are outside what Seigo can observe. The stdio `seigo proxy` does not track them.
+- **The APPA budget bounds one channel, the outcome of a child scope:** 64 bits per principal for life by default (`--appa-default-budget-bits`), so a secret shorter than that is not protected. Response times, limits, locks and what the child sends to targets are not counted. Seigo cannot check that a harness really keeps the context of the child apart.
+- **Leases and approval tokens end with an unclean stop:** With `--authority-checkpoint`, a clean stop and the next start keep them. After a crash, a takeover, a restore or `--rotate-incarnation`, and at each start without that flag, a new authority incarnation begins, so that a restored database cannot revive spent ones. Issue leases again then ([operations](operations.md#restarts-and-authority)).
+- **A stolen key can rewrite history unless you anchor the log:** With `--anchor-file` or `--anchor-url` the server keeps its signed Merkle roots outside, and `seigo verify --anchor` finds a rewritten run. It is off by default. The anchor does not show a missing end of the log, events of the last interval, or shadow sessions ([keys and anchors](keys-and-anchors.md#what-anchors-do-not-show)). For shadow sessions an external verifier keeps the last head and signs it. It guards only the sessions that it verified, and only while it is not in league with the server.
+- **PostgreSQL shadow cloning requirements:** By default it needs `pg_dump`/`pg_restore`, a cloning role, and `REVOKE CONNECT ON DATABASE <name> FROM PUBLIC` on every database in the cluster. The `pg_template` provider needs the same on the server of the copies, and PostgreSQL 18 there, or 15 with full copies. The `neon` provider is experimental: it was tested against a local stand-in for the API, not against Neon.

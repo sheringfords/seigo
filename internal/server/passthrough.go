@@ -59,6 +59,7 @@ func (s *Server) forwardPassthrough(w http.ResponseWriter, r *http.Request, upst
 	if inEarlyData(r) { // the target decides (RFC 8470, section 5.2)
 		req.Header.Set(headerEarlyData, "1")
 	}
+	cleanEgress(req.Header, target)
 	for k, v := range target.Headers {
 		req.Header.Set(k, v)
 	}
@@ -135,6 +136,7 @@ func (s *Server) forwardRawPOST(w http.ResponseWriter, r *http.Request, upstream
 	}
 	// RFC-006: preserve MCP Streamable-HTTP transport headers on outbound request.
 	protocol.CopyMCPHeaders(req.Header, r.Header)
+	cleanEgress(req.Header, target)
 	for k, v := range target.Headers {
 		req.Header.Set(k, v)
 	}
@@ -187,12 +189,13 @@ func (s *Server) forwardRawPOST(w http.ResponseWriter, r *http.Request, upstream
 }
 
 // copyUpstreamHeaders copies the only upstream response headers Seigo
-// forwards (Content-Type, plus the MCP transport headers for MCP targets).
+// forwards (Content-Type and Retry-After, plus the MCP transport headers for MCP
+// targets).
 // T11: an upstream can reflect an injected credential into a header, so a
 // value that still contains any injected secret representation after
 // scrubbing is dropped rather than forwarded.
 func copyUpstreamHeaders(dst, src http.Header, mcp bool, inj *broker.Injected) {
-	names := []string{"Content-Type"}
+	names := []string{"Content-Type", "Retry-After"}
 	if mcp {
 		names = append(names, protocol.MCPTransportHeaders...)
 	}

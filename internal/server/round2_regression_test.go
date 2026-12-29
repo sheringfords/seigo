@@ -122,7 +122,7 @@ func TestRound2_C2_QuarantineSpoofing_ApprovalFencing_MandatoryGuards(t *testing
 		Version: 1,
 		Targets: map[string]config.TargetConfig{
 			"api":   {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: upstream.URL},
-			"gated": {BaseURL: upstream.URL, RequireApproval: true},
+			"gated": {BaseURL: upstream.URL, RequireApproval: true, FenceTokenHeader: true},
 			"strict": {Policy: &config.PolicyConfig{Default: config.DefaultAllow},
 				BaseURL: upstream.URL,
 				Guards:  &config.GuardPolicy{RequireLease: true, RequireEpoch: true, RequireFencing: true},

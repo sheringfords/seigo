@@ -76,7 +76,7 @@ func TestQueueServesWritersInOrder(t *testing.T) {
 	var order []string
 	var epochs []uint64
 	all := make(chan struct{})
-	e := newOverloadEnv(t, config.OverloadConfig{}, map[string]config.TargetConfig{"api": {}}, func(w http.ResponseWriter, r *http.Request) {
+	e := newOverloadEnv(t, config.OverloadConfig{}, map[string]config.TargetConfig{"api": {FenceTokenHeader: true}}, func(w http.ResponseWriter, r *http.Request) {
 		<-all // the first call holds the lock until the others wait
 		tok, err := protocol.ParseFenceToken(r.Header.Get(protocol.HeaderFenceToken))
 		if err != nil {

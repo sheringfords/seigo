@@ -3,7 +3,7 @@
 With `git_remote: true` in a shadow app, `seigo serve` is a Git remote for it.
 Agents clone, commit and push with ordinary `git` and their Seigo token. They need
 no deploy key and no token of a Git host, and they never see one. A push goes into a
-[shadow session](../README.md), not to a branch of production.
+[shadow session](shadow-production.md), not to a branch of production.
 
 ```yaml
 shadow:

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"io"
 	"os"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -35,6 +36,18 @@ func captured(t *testing.T, f func() int) (code int, stdout, stderr string) {
 var v1Commands = strings.Fields(`init run status list reconcile proof verify receipt connect mcp proxy wrap watch
 	serve tx doctor quarantine approve shadow witness verifier policy evidence codemode inference memory example-target manifest`)
 
+// v1Words are the words that a command could have in front in version 1.4.
+var v1Words = func() map[string]string {
+	words := map[string]string{}
+	for _, name := range strings.Fields("serve init run status list reconcile watch tx quarantine proof witness key anchor probe receipt manifest memory") {
+		words[name] = adminWord
+	}
+	for _, name := range strings.Fields("proxy wrap mcp shadow verifier evidence codemode inference example-target") {
+		words[name] = extraWord
+	}
+	return words
+}()
+
 func TestEveryOldCommandStillWorks(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	for _, name := range v1Commands {
@@ -50,11 +63,19 @@ func TestEveryOldCommandStillWorks(t *testing.T) {
 			if strings.Contains(plain, "unknown command") {
 				t.Fatalf("seigo %s: %s", name, plain)
 			}
-			if c.tier != core {
-				_, _, tiered := captured(t, func() int { return runCLI([]string{c.tier.String(), name, "--no-such-flag"}) })
-				if tiered != plain {
-					t.Errorf("seigo %s %s says\n%s\nand seigo %s\n%s", c.tier, name, tiered, name, plain)
+			words := 0
+			for _, word := range []string{adminWord, extraWord} {
+				if !c.under(word) {
+					continue
 				}
+				words++
+				_, _, tiered := captured(t, func() int { return runCLI([]string{word, name, "--no-such-flag"}) })
+				if tiered != plain {
+					t.Errorf("seigo %s %s says\n%s\nand seigo %s\n%s", word, name, tiered, name, plain)
+				}
+			}
+			if old := v1Words[name]; old != "" && !c.under(old) || c.tier != core && words == 0 {
+				t.Errorf("seigo %s %s is gone", old, name)
 			}
 		})
 	}
@@ -77,19 +98,35 @@ func TestHelpTiers(t *testing.T) {
 		return out
 	}
 	top := help("--help")
-	for _, name := range strings.Fields("up connect changes show approve deny verify doctor policy config") {
-		if !strings.Contains(top, "\n  "+name+" ") {
-			t.Errorf("help does not list %s", name)
+	// Six lines, and every command of the first page is on one of them.
+	_, lines, _ := strings.Cut(top, "[args...]\n\n")
+	lines, _, _ = strings.Cut(lines, "\n\n")
+	var verbs []string
+	for _, line := range strings.Split(lines, "\n") {
+		verbs = append(verbs, strings.Fields(line)[0])
+	}
+	if got := strings.Join(verbs, " "); got != "init up connect approve verify shadow" {
+		t.Errorf("the first help page has the verbs %s", got)
+	}
+	for _, c := range commands() {
+		if named := regexp.MustCompile(`\b` + c.name + `\b`).MatchString(lines); c.tier == core && !named {
+			t.Errorf("the first help page does not name %s", c.name)
 		}
 	}
-	if strings.Contains(top, "\n  serve ") || strings.Count(top, "\n") > 25 {
+	if !strings.Contains(lines, startAlias) || strings.Contains(top, "\n  serve ") || strings.Count(top, "\n") > 25 {
 		t.Errorf("the first help page is not short:\n%s", top)
 	}
 	if out := help("help", "admin"); !strings.Contains(out, "\n  serve ") || strings.Contains(out, "\n  shadow ") || out != help("admin", "--help") {
 		t.Errorf("admin help:\n%s", out)
 	}
-	if out := help("help", "x"); !strings.Contains(out, "\n  shadow ") {
+	if out := help("help", "x"); out != help("help", "admin") {
 		t.Errorf("x help:\n%s", out)
+	}
+	if _, old, ok := strings.Cut(help("help", "admin"), "older setups"); !ok || !strings.Contains(old, "\n  proxy ") || !strings.Contains(old, "\n  wrap ") {
+		t.Errorf("proxy and wrap are not marked as old:\n%s", old)
+	}
+	if out := help("help", startAlias); out != help("help", "up") {
+		t.Errorf("start help:\n%s", out)
 	}
 	all := help("help", "--all")
 	for name := range seen {
@@ -108,7 +145,7 @@ func TestHelpTiers(t *testing.T) {
 			t.Errorf("%v: exit %d, want 2", args, code)
 		}
 	}
-	if _, _, hint := captured(t, func() int { return runCLI([]string{"admin", "shadow"}) }); !strings.Contains(hint, "it is seigo x shadow") {
+	if _, _, hint := captured(t, func() int { return runCLI([]string{"admin", "shadow"}) }); !strings.Contains(hint, "it is seigo shadow") {
 		t.Errorf("hint: %s", hint)
 	}
 }

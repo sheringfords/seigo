@@ -86,12 +86,15 @@ func cmdInit(args []string) int {
 
 	next := []string{
 		"See the whole path work, with a server and a target of its own: seigo doctor --verify-first-op",
-		"Give agents and operators a token each: export SEIGO_AGENT_TOKEN=$(openssl rand -hex 24) SEIGO_OPERATOR_TOKEN=$(openssl rand -hex 24)",
 	}
 	if createdCfg {
 		next = append(next, "Start the harmless target that seigo.yaml points to, in a terminal of its own: seigo example-target")
 	}
-	next = append(next, "Start the server, here: seigo serve --state "+shellQuote(stateDir))
+	up := "seigo up"
+	if strings.TrimSpace(*stateFlag) != "" {
+		up += " --state " + shellQuote(stateDir)
+	}
+	next = append(next, "Start Seigo, here: "+up+"   (it makes a token for the agent and one for the operator)")
 	if harness != "" {
 		fmt.Println()
 		fmt.Print(wiring.text)

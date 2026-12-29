@@ -1,7 +1,7 @@
 # Rules from interventions
 
 When a steward stops an agent, the reason can become a rule. The rule then holds for every later
-[shadow session](../README.md#shadow-production) of the app, and for live calls through `/proxy` and `/mcp`.
+[shadow session](shadow-production.md) of the app, and for live calls through `/proxy` and `/mcp`.
 A steward writes each rule. Seigo infers none.
 
 A rule can only refuse a call or take note of it. It allows nothing that a policy, a grant or an approval
@@ -155,6 +155,6 @@ verification says how many files they cover.
 **What this does not do.** Code under test often runs inside the test program, and can change that program in
 memory or end it with status 0. No file check sees that. List every file that selects or configures tests
 (`pytest.ini`, `pyproject.toml`, `package.json`, a `Makefile`), and the script that `verify_command` starts. For a judge that
-the candidate cannot reach, use `invariants`, [replayed traffic](../README.md#shadow-production) or
+the candidate cannot reach, use `invariants`, [replayed traffic](shadow-production.md) or
 [external test evidence](adapters/test-evidence.md). While the command runs, a file that is not protected yet
 could also be put in place and removed again unseen.

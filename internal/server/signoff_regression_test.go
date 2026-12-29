@@ -302,7 +302,7 @@ func TestSignoffItem4_RFC006NamespacedKeysMCPHeadersAndFenceToken(t *testing.T) 
 		Version: 1,
 		Actions: map[string]config.Action{},
 		Targets: map[string]config.TargetConfig{
-			"pay": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: upstream.URL},
+			"pay": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: upstream.URL, FenceTokenHeader: true},
 			"mcp": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: upstream.URL},
 		},
 	}

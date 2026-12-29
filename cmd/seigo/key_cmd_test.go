@@ -59,6 +59,12 @@ func TestKeyRotationAndAnchors(t *testing.T) {
 	proofs := map[string]string{first: s.save(first, "proof"), held: s.save(held, "proof")}
 	s.stop()
 	s.seigo(0, "anchor", "check", log, "--key-history", history)
+	// seigo verify knows the log and a receipt by what is in them.
+	if out := s.seigo(0, "verify", log, "--key-history", history); !strings.Contains(out, "ANCHOR LOG VERIFIED") {
+		t.Error(out)
+	}
+	s.seigo(2, "verify", log)
+	s.seigo(1, "verify", log, "--key", otherKey(t))
 	inclusion := map[string]string{}
 	verify := func(want int, run string) {
 		t.Helper()
@@ -105,6 +111,59 @@ func TestKeyRotationAndAnchors(t *testing.T) {
 	if out := s.seigo(0, "anchor", "check", log, "--key-history", history); !strings.Contains(out, "Epochs:") {
 		t.Error(out)
 	}
+}
+
+// otherKey returns the public key file of a server that signed nothing here.
+func otherKey(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	if _, _, err := proof.LoadOrCreateIdentity(dir); err != nil {
+		t.Fatal(err)
+	}
+	return filepath.Join(dir, proof.PublicKeyFilename)
+}
+
+// One command checks each kind of evidence, and a file cannot choose a weaker check
+// by what it says it is.
+func TestVerifyTellsEvidenceApart(t *testing.T) {
+	s := newSite(t)
+	s.start()
+	done, _ := s.pay("k-1", 1)
+	held, _ := s.pay("k-2", 500)
+	receipts, bundle := map[string]string{done: s.save(done, "receipt"), held: s.save(held, "receipt")}, s.save(done, "proof")
+	s.stop()
+	const own = ".seigo/signing.pub"
+	for _, c := range []struct {
+		want int
+		says string
+		args []string
+	}{
+		{0, `"Valid": true`, []string{receipts[done], "--key", own}},
+		{0, `"Valid": true`, []string{receipts[done], "--key", own, "--require-terminal"}},
+		{0, `"Terminal": false`, []string{receipts[held], "--key", own}},
+		{1, "", []string{receipts[held], "--key", own, "--require-terminal"}},
+		{1, "", []string{receipts[done], "--key", otherKey(t)}},
+		{2, "", []string{receipts[done], "--require-terminal"}},
+		{2, "", []string{bundle, "--key", own, "--require-terminal"}},
+		// An ID has no receipt, so the flag is refused and not ignored.
+		{0, held, []string{held}},
+		{2, "", []string{held, "--require-terminal"}},
+		{2, "", []string{done, "--require-terminal"}},
+		{2, "", []string{"0123456789abcdef", "--require-terminal"}},
+		{0, "ok ", []string{s.write("pack.yaml", testPack, 0o600)}},
+		{2, "", []string{s.write("pack.yaml", testPack, 0o600), "--key", own}},
+		{1, "", []string{s.write("bad.yaml", strings.Replace(testPack, "absent_when: [{pointer: /data, empty: true}]", "absent_when: []", 1), 0o600)}},
+	} {
+		if out := s.seigo(c.want, append([]string{"verify"}, c.args...)...); !strings.Contains(out, c.says) {
+			t.Errorf("%v: no %q in\n%s", c.args, c.says, out)
+		}
+	}
+	// One changed value, and the receipt is refused.
+	raw, err := os.ReadFile(receipts[done])
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.seigo(1, "verify", s.write("forged.json", strings.Replace(string(raw), done, held, 1), 0o600), "--key", own)
 }
 
 func TestEncryptedKeyOfAServer(t *testing.T) {

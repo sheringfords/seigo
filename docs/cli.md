@@ -1,27 +1,35 @@
 # CLI reference
 
-Commands come in three tiers. The first follows a change from the agent's request to its
-evidence. `seigo admin` runs Seigo and `seigo x` builds on it. `seigo help`, `seigo help
-admin`, `seigo help x` and `seigo help <command>` show them.
+`seigo help` shows six verbs, which follow a change from the setup to its evidence: `init`, `up`, `connect`,
+`approve` (with `deny` and `changes`), `verify` and `shadow`. `seigo admin` lists every other command, and
+`seigo help <command>` explains one.
 
-Every command also works without its tier: `seigo serve` and `seigo admin serve` are the
-same. Scripts for version 1 need no change.
+Every command also works without `admin`: `seigo serve` and `seigo admin serve` are the
+same. `seigo x <command>` of version 1.4 still works too. Scripts need no change. `seigo start` is `seigo up`.
 
 ## Everyday commands
 
 ```bash
+seigo init [--harness <claude|codex|cursor|openclaw|t3code|rex|executor> [--server <url>] [--target <name>] [--write]] [--service <launchd|systemd>] [--state <dir>]
 seigo up --demo [--keep] [--port <n>]
 seigo up [--env-file <file>] [serve flags] | seigo up --init-tokens
 seigo connect [--target <name>] [--harness claude|codex|cursor|mcp|http] [--server <url>] [--stdio]
 seigo changes [--all] [--json] [--limit 10]
-seigo show <id> [--json]
 seigo approve <id> [--actor <name>]
 seigo deny <id> [--reason "..."]
-seigo verify <file | run-id | session> [--key <signing.pub | key_id=base64> | --key-history <keys.json>] [--anchor <log> --anchor-proof <file> [--bundle <proof.json>]]
-seigo doctor [--state <dir>] [--remote --server <url>] [--verify-first-op]
-seigo policy test [--json] <policy.yaml> <fixtures.json>
-seigo config explain [--json | --yaml] [<file>] | seigo config check [<file>]
+seigo verify <file | run-id | session> [--key <signing.pub | key_id=base64> | --key-history <keys.json>] [--anchor <log> --anchor-proof <file> [--bundle <proof.json>]] [--require-terminal]
+seigo shadow <create|changes|verify|evidence|replay|promote|settle|status|discard|traffic|disengage|rule|rules|rule-mode|rule-summary|catches|false-reject|retire-rule|check-receipt|refresh-template> [flags] [<session>]
 ```
+
+### Start
+
+`seigo init` writes a starter `seigo.yaml` in which the agent `agent` reaches the target `default` and nothing else. With `--harness
+claude --write` it also writes `.mcp.json`.
+
+`seigo up` checks `seigo.yaml`, reads the tokens from `~/.config/seigo/env` and runs `seigo serve`. If `seigo.yaml` names no agent and
+no operator, as after `seigo init`, the first start makes a token for `agent` and one for `operator` in that file, with mode 0600. It
+prints no token. It makes none if you pass tokens, or `--insecure-local-dev`. If `seigo.yaml` names principals, a missing
+token is an error, and `seigo up --init-tokens` makes what is missing.
 
 ### Changes
 
@@ -53,20 +61,44 @@ interrupted continues without it.
 `http://127.0.0.1:7700`, where `seigo serve` listens. **Up to version 1.2 the default was port 8787.** If
 your server listens there, pass `--server http://127.0.0.1:8787`.
 
-`seigo verify <file>` tells a proof bundle, an [Execution Witness](witness-v1.md) and a shadow
-receipt apart. Without `--key` a proof bundle is only checked against the key that it brings along.
-For a witness the exit code is 3 if no given key signed it.
+### Verify
+
+`seigo verify <file>` looks into the file and runs the check for its kind:
+
+| File | Needs | The same as |
+| :--- | :--- | :--- |
+| Proof bundle | nothing, but give `--key`: without it the key in the file is used | |
+| [Execution Witness](witness-v1.md) | `--key`. The exit code is 3 if no given key signed it | `seigo witness verify` |
+| Shadow receipt | one `--key` | `seigo shadow check-receipt` |
+| Execution receipt | `--key` or `--key-history`. `--require-terminal` refuses a run that has not ended. It needs the receipt: with an ID, or with other evidence, the command ends with exit code 2 | `seigo receipt verify` |
+| [Anchor log](keys-and-anchors.md) | `--key` or `--key-history` | `seigo anchor check` |
+| [Probe pack](probe-packs.md) | nothing. `seigo probe verify --attest` also signs it | `seigo probe verify` |
+
+What a file says it is decides only which check runs, and each check verifies the file by itself.
 
 `seigo-inspect` is a separate program with a read-only view of runs, transactions and live events.
+
+## One way to production
+
+`seigo serve` is the one server that enforces the rules, and `seigo up` starts it. An agent reaches it in one of two ways:
+
+- **MCP:** the harness runs `seigo connect --stdio`, which only passes messages on to `/mcp/<target>`.
+- **HTTP:** the agent calls `/proxy/<target>/...` itself.
+
+`seigo proxy` and `seigo wrap` are kept for older setups, and say so when they start. They gate one stdio MCP server without `seigo serve`, run as the user of the
+agent, and know no grants. Use them only for a local server that has no HTTP. For new setups give the MCP server an HTTP address and
+make it a target.
 
 ## All other commands
 
 ```bash
-seigo init [--state <dir>] [--harness <claude|codex|cursor|openclaw|t3code|rex|executor> [--server <url>] [--target <name>] [--write]] [--service <launchd|systemd>]
-seigo serve [--listen 127.0.0.1:7700] [--state <dir>] [--dsn postgres://...] [--tls-cert <pem> --tls-key <pem> [--mtls-client-ca <pem>]] [--trust-upstream-tls] [--insecure-local-dev] [--agent-uid <uid|name>] [--webhook <url>] [--allow-shell-actions] [--allow-local-shadow-verify] [--appa-default-budget-bits 64] [--authority-checkpoint <file>] [--drain-timeout 15s] [--anchor-file <log>] [--anchor-url <https://...>] [--anchor-interval 5m]
+seigo show <id> [--json]
+seigo doctor [--state <dir>] [--remote --server <url>] [--verify-first-op]
+seigo policy test [--json] <policy.yaml> <fixtures.json>
+seigo config explain [--json | --yaml] [<file>] | seigo config check [<file>]
+seigo serve [--listen 127.0.0.1:7700] [--state <dir>] [--dsn postgres://...] [--tls-cert <pem> --tls-key <pem> [--mtls-client-ca <pem>]] [--trust-upstream-tls] [--insecure-local-dev] [--agent-uid <uid|name>] [--webhook <url>] [--allow-shell-actions] [--allow-local-shadow-verify] [--appa-default-budget-bits 64] [--authority-checkpoint <file>] [--rotate-incarnation] [--drain-timeout 15s] [--anchor-file <log>] [--anchor-url <https://...>] [--anchor-interval 5m]
 seigo proxy [--scope <name>] [--state <dir>] [--policy-default deny|require_approval|allow] [--principal <name>] [--session-id <id> --epoch <n>] -- <mcp-cmd> [args...]
 seigo wrap <claude|codex|cursor|generic> [--scope <name>] [--policy-default deny|require_approval|allow] -- <mcp-cmd> [args...]
-seigo shadow <create|changes|verify|evidence|replay|promote|settle|status|discard|traffic|disengage|rule|rules|rule-mode|rule-summary|catches|false-reject|retire-rule|check-receipt|refresh-template> [flags] [<session>]
 seigo verifier <keygen|serve|enroll|revoke|check-sandbox> [flags]
 seigo tx <begin|step|attach|commit-step|commit|compensate|repair|resolve|status|list> [args...]
 seigo run <action> [--key <key>] [--input k=v ...] [--approve]
@@ -103,7 +135,8 @@ seigo evidence <keygen|sign> [flags]
 - `seigo serve --authority-checkpoint <file>` keeps a small file outside the database
   that shows when the database was restored from a backup. The server then refuses to
   start until it is given `--accept-restored-database <incarnation>`, once. See
-  [operations](operations.md#restore).
+  [operations](operations.md#restore). With the file, leases and approval tokens also outlast a clean
+  restart. `--rotate-incarnation` ends them. See [restarts](operations.md#restarts-and-authority).
 - `seigo tx step --key <operation-key>` says which key the step's call has, and `seigo tx
   attach <tx-id> --step <step> --run <run-id>` names its run. With either, compensation and
   repair take the run into account before it is committed to the step.

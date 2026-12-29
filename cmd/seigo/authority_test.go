@@ -28,7 +28,8 @@ func TestServeRefusesARestoredDatabase(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "seigo.yaml"), []byte("version: 1\ntargets: {crm: {base_url: \"http://127.0.0.1:1\", policy: {default: deny}}}\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	// serve reports whether the server came up; it is stopped again.
+	last := syscall.SIGTERM
+	// serve reports whether the server came up; it is stopped again, by the signal last.
 	serve := func(args ...string) (bool, string) {
 		t.Helper()
 		l, err := net.Listen("tcp", "127.0.0.1:0")
@@ -57,7 +58,7 @@ func TestServeRefusesARestoredDatabase(t *testing.T) {
 				up = resp.StatusCode == http.StatusOK
 			}
 		}
-		_ = cmd.Process.Signal(syscall.SIGTERM)
+		_ = cmd.Process.Signal(last)
 		<-done
 		return up, stderr.String()
 	}
@@ -94,7 +95,25 @@ func TestServeRefusesARestoredDatabase(t *testing.T) {
 	if up, _ := serve("--authority-checkpoint", file, "--accept-restored-database", accept[1]); up {
 		t.Fatal("the operator's word for one restore was good for a second start")
 	}
-	if up, out := serve("--authority-checkpoint", file); !up {
-		t.Fatal(out)
+	// What each stop does to the incarnation, with the program that operators run.
+	const goesOn = "goes on after a clean stop"
+	for _, c := range []struct {
+		name string
+		end  syscall.Signal // of this server
+		args []string
+		want string // about the stop before it
+	}{
+		{"after a restore was accepted", syscall.SIGTERM, []string{"--authority-checkpoint", file}, goesOn},
+		{"after a clean stop", syscall.SIGTERM, []string{"--authority-checkpoint", file}, goesOn},
+		{"by the operator's wish", syscall.SIGTERM, []string{"--authority-checkpoint", file, "--rotate-incarnation"}, "is new (--rotate-incarnation)"},
+		{"before a crash", syscall.SIGKILL, []string{"--authority-checkpoint", file}, goesOn},
+		{"after a crash", syscall.SIGTERM, []string{"--authority-checkpoint", file}, "is new (the last stop of this server was not clean)"},
+		{"after a clean stop again", syscall.SIGTERM, []string{"--authority-checkpoint", file}, goesOn},
+		{"without a checkpoint", syscall.SIGTERM, nil, "is new (without --authority-checkpoint"},
+	} {
+		last = c.end
+		if up, out := serve(c.args...); !up || !strings.Contains(out, c.want) {
+			t.Fatalf("%s: up=%v, no %q in\n%s", c.name, up, c.want, out)
+		}
 	}
 }

@@ -38,7 +38,7 @@ Not a vulnerability by itself, because Seigo does not promise otherwise:
   flag that says it takes a protection away, as long as it takes away no more than it says;
 - a rule in `seigo.yaml` that allows too much. `seigo policy test` looks for such gaps.
 
-Reports about [experimental surfaces](README.md#what-is-hardened-and-what-is-experimental) are welcome too.
+Reports about [experimental surfaces](docs/security-model.md#what-is-hardened-and-what-is-experimental) are welcome too.
 
 ## Trust boundaries when you run it
 

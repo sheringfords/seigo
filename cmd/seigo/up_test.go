@@ -208,6 +208,51 @@ func TestUpNeedsTokens(t *testing.T) {
 	}
 }
 
+// A file that names nobody, as after seigo init, gets the two tokens at the first
+// start. Nothing is made if the caller brings tokens, or wants none.
+func TestUpMakesTheFirstTokens(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Chdir(t.TempDir())
+	if _, err := config.WriteStarter("."); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(home, ".config", "seigo", "env")
+	up := func(args ...string) (int, string) {
+		t.Helper()
+		for _, name := range defaultTokens {
+			t.Setenv(name, "")
+		}
+		// --tls-key alone ends serve before it listens.
+		code, _, msg := captured(t, func() int { return cmdUp(append(args, "--tls-key", "x")) })
+		return code, msg
+	}
+	for _, args := range [][]string{{"--insecure-local-dev"}, {"--agent-token", "a", "--operator-token", "b"}, {"--agent-tokens=a:b"}} {
+		if _, msg := up(args...); strings.Contains(msg, "Made ") {
+			t.Errorf("%v: %s", args, msg)
+		}
+	}
+	if _, err := os.Stat(file); !os.IsNotExist(err) {
+		t.Fatalf("a file without need: %v", err)
+	}
+	code, msg := up()
+	raw, err := os.ReadFile(file)
+	info, _ := os.Stat(file)
+	if code != 2 || !strings.Contains(msg, "Made SEIGO_AGENT_TOKEN and SEIGO_OPERATOR_TOKEN") || err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("%d %s %v", code, msg, err)
+	}
+	a, o := os.Getenv("SEIGO_AGENT_TOKEN"), os.Getenv("SEIGO_OPERATOR_TOKEN")
+	if len(a) != 48 || len(o) != 48 || a == o || strings.Contains(msg, a) || strings.Contains(msg, o) {
+		t.Errorf("the tokens are not in force, are the same, or were printed:\n%s", msg)
+	}
+	if _, msg := up(); strings.Contains(msg, "Made ") {
+		t.Errorf("made again: %s", msg)
+	}
+	if again, _ := os.ReadFile(file); !bytes.Equal(raw, again) {
+		t.Error("the second start changed the file")
+	}
+}
+
 // The server knows the principals of a version 2 file by their variables.
 func TestServeTokens(t *testing.T) {
 	cfg := &config.Config{Version: 1, AgentTokenEnv: map[string]string{"coder": "T_CODER"}, OperatorTokenEnv: map[string]string{"ops": "T_OPS"}, AgentTargets: config.Grants{"coder": {}}}

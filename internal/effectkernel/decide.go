@@ -2,9 +2,11 @@ package effectkernel
 
 import (
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/sheringfords/seigo/internal/config"
+	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/protocol"
 	"github.com/sheringfords/seigo/internal/reconcile"
 	"github.com/sheringfords/seigo/internal/store"
@@ -67,6 +69,28 @@ func succeeded(state string) bool {
 func repeatable(run store.RunRecord, t Terms, now time.Time) bool {
 	return !protocol.IsAmbiguousReply(run.ErrorSummary) &&
 		config.ProbeFreeRetryAllowed(t.Effect, config.RulesFor(t.Effect), t.Retention, run.CreatedAt, now)
+}
+
+// leadsFurther reports whether the same call can do something for an UNCERTAIN run at
+// a later time, without a person.
+func leadsFurther(run store.RunRecord, t Terms, at time.Time) bool {
+	return t.Driver != nil || run.RetryCount < store.MaxAbsentRetries && !run.PastTotalDeadline(at) && repeatable(run, t, at)
+}
+
+// pauseLeft returns how long the target of an UNCERTAIN run still wants to be left
+// alone. The last attempt counts.
+func pauseLeft(events []proof.Event, now time.Time) time.Duration {
+	for _, ev := range slices.Backward(events) {
+		if ev.EventType == proof.EventUncertain {
+			text, _ := ev.Details[pausedUntil].(string)
+			until, err := time.Parse(time.RFC3339Nano, text)
+			if err != nil {
+				return 0
+			}
+			return max(0, until.Sub(now))
+		}
+	}
+	return 0
 }
 
 // quiet says whether what the target shows now is final.

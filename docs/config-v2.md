@@ -55,6 +55,10 @@ operator decides and does not send. `seigo serve` does not start while a token i
 without at least one agent and one operator that have one. That holds with client certificates too: `none`
 is for further workloads. With `--insecure-local-dev` nobody has a name, so everybody is refused.
 
+**Version 1 files.** `agent_targets:` and `agent_apps:` grant the same, with the lists of names per agent. If a file has one of the two, what neither
+names is refused. A file with neither still opens every target to every agent token, as before, and `seigo serve` names the open
+targets in a warning.
+
 Two things are outside the grants. `seigo proxy` and `seigo wrap` gate one local MCP server
 for the user who starts them, and know no agents: they apply `read_tools`, `write_tools` and
 the policy. And an agent that holds a credential itself does not need Seigo to use it.
@@ -85,7 +89,7 @@ amount is refused.
 
 A credential is `env:NAME`, `file:/path` or `vault:path#field`. A literal one is an error, and
 so are unknown keys. `policy`, `timeout`, `attempt_timeout`, `heartbeat_timeout`, `total_deadline`, `headers`, `ifc`, `guards`, `effect`, `tool_effects`,
-`read_only_routes`, `keep_alive_reads`, `dedupe_retention`, `allow_timed_absent_retry`, `mcp_passthrough_methods` and `agent_feedback` mean
+`read_only_routes`, `keep_alive_reads`, `dedupe_retention`, `allow_timed_absent_retry`, `fence_token_header`, `mcp_passthrough_methods` and `agent_feedback` mean
 what they do in version 1. So do `overload`, `concurrency_mode`, `concurrency_queue`,
 `search_attributes` and `callback_allowlist` at the top level.
 

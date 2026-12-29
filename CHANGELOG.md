@@ -52,6 +52,18 @@
 17. **`seigo verify --merkle` needs `--key` or `--key-history`**, and ends with exit code 2 without them. It believed the key inside the file before,
     so anybody could make a proof that passed.
 18. **A run whose events go back to an older key does not verify.** With `--key-history`, the events of one run can only go from an old key to a newer one.
+19. **A target no longer gets `X-Seigo-Fence-Token` by itself.** If yours checks it, set `fence_token_header: true` on that target **before** the upgrade.
+    Seigo removes all other `X-Seigo-*` headers too, and `X-Forwarded-*`, `Forwarded` and `Via`. The headers for heartbeats go only to a target
+    with a `heartbeat_timeout`. See [operations](docs/operations.md#what-a-target-sees).
+20. **Grants in a version 1 file close what they do not name.** A file with `agent_targets` and no `agent_apps` opens no shadow app to agents now, and one with
+    `agent_apps` alone opens no target. Add the missing list. A file with neither still lets every agent reach every target, and `seigo serve` warns
+    about it. In a version 2 file nothing changes. The file that `seigo init` writes grants its target to `agent` only.
+21. **A clean restart keeps leases, approval tokens and callbacks**, if the server has `--authority-checkpoint`. If you restarted Seigo to end them, use
+    `seigo serve --rotate-incarnation`. Use it also after you put back a snapshot that has the database and the checkpoint file together, and after a
+    failover of the database. When all servers stop, start the one that stopped last first. See
+    [restarts and authority](docs/operations.md#restarts-and-authority).
+22. **A target that answers `429` or `503` with `Retry-After` is left alone for that long.** The run is UNCERTAIN as before, but a repeated call within
+    the pause gets `429` with `Retry-After` and the code `upstream_rate_limited`, and no probe is sent.
 
 ### Fixed
 
@@ -89,6 +101,12 @@
 
 ### Changed
 
+- `seigo --help` shows six commands: `init`, `up`, `connect`, `approve` (with `deny` and `changes`), `verify` and `shadow`. The others are in
+  `seigo admin --help`. Every command from before still works under its old name.
+- `seigo proxy` and `seigo wrap` are kept for older setups, and say so on stderr. `seigo connect --stdio` with `seigo serve` is the way to connect
+  an agent that speaks stdio.
+- The README is shorter. Its details are in [Shadow Production](docs/shadow-production.md), [benchmarks](docs/benchmarks.md),
+  [the roadmap](docs/roadmap.md), [the security model](docs/security-model.md) and [operations](docs/operations.md).
 - Counts of runs and rate limits read no list and no `COUNT(*)`. The circuit breaker takes a lock for each scope that it limits, in
   one order, in place of one lock for all tenants. A call over its rate limit is refused without a lock.
 - All event streams of a server share one reader of the database.
@@ -98,6 +116,12 @@
 
 ### Added
 
+- `seigo serve --rotate-incarnation` ends all leases, approval tokens and callback registrations at this start.
+- `fence_token_header` on a target.
+- `Retry-After` of a target reaches the agent, over HTTP and MCP, with `retry_after_ms` in the body.
+- `seigo start` is another name of `seigo up`. The first `seigo up` makes a token for the agent and one for the operator, if `seigo.yaml` names nobody. They are
+  in a file that only you can read, and are not printed.
+- `seigo verify` checks execution receipts, anchor logs and probe packs too.
 - **The signing key can be encrypted** (`seigo key encrypt`, `SEIGO_KEY_PASSPHRASE_FILE`), or stay in a KMS behind a program of yours
   (`SEIGO_SIGNER_COMMAND`). See [signing keys and anchors](docs/keys-and-anchors.md).
 - **`seigo key rotate` changes the key**, and `keys.json` has the history of all keys by version. `seigo verify --key-history` takes it. A crash in the middle
@@ -118,7 +142,7 @@
   server hears of a change at once, whichever server made it. See [operations](docs/operations.md#wait-for-a-run).
 - **Signed callbacks.** A call names a URL in `X-Seigo-Callback-URL`, and Seigo calls it when the run leaves an approval or an unknown outcome. The
   operator lists the URLs in `callback_allowlist`; without it the header is refused. The callback commits together with the change of the run, has the same
-  `X-Seigo-Idempotency-Key` each time, and goes to public addresses only. After a server starts, callers register again.
+  `X-Seigo-Idempotency-Key` each time, and goes to public addresses only. After a new authority incarnation, callers register again.
 - `overload.wait_slots`, how many requests may wait at once.
 - `CallbackNeverMutatesEffect` in `spec/SeigoKernel.tla`: a callback changes no run and sends no call, however often it is repeated.
 - **Runs can be found by attributes that you declare.** `search_attributes` in `seigo.yaml` names up to 16 of them with a type, and a call sets

@@ -101,6 +101,18 @@ func decide(t Terms) error {
 // a target that knows the key, or ask the target, or leave it to a person.
 func (k *Kernel) uncertain(ctx context.Context, run store.RunRecord, call Call) Outcome {
 	t := call.Terms(run)
+	// A target that asked for a pause is neither probed nor sent anything before it
+	// is over: more requests can get the account of the operator blocked.
+	events, err := k.Store.ListEvents(ctx, run.ID)
+	if err != nil {
+		return fault(run, "read when the target may be asked again", err)
+	}
+	if left := pauseLeft(events, k.now()); left > 0 {
+		if !leadsFurther(run, t, k.now().Add(left)) {
+			return k.blocked(run, t, nil, "")
+		}
+		return Outcome{Kind: Blocked, Run: run, Terms: t, Detail: run.ErrorSummary, RetryAfter: left}
+	}
 	late := ""
 	if run.PastTotalDeadline(k.now()) {
 		late = tooLate(run).Detail

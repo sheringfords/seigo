@@ -1,6 +1,7 @@
 package main
 
 import (
+	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -142,7 +143,12 @@ func cmdReceipt(args []string) int {
 		fmt.Fprintf(os.Stderr, "error parsing trusted keys: %v\n", err)
 		return 1
 	}
-	raw, err := os.ReadFile(files[0])
+	return verifyReceipt(files[0], keys, *requireTerminal)
+}
+
+// verifyReceipt checks an execution receipt. keys are by the ID that events carry.
+func verifyReceipt(file string, keys map[string]ed25519.PublicKey, requireTerminal bool) int {
+	raw, err := os.ReadFile(file)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error reading receipt: %v\n", err)
 		return 1
@@ -154,7 +160,7 @@ func cmdReceipt(args []string) int {
 	}
 	ver, err := protocol.VerifyReceipt(bundle, protocol.VerifyOptions{
 		TrustedKeys:     keys,
-		RequireTerminal: *requireTerminal,
+		RequireTerminal: requireTerminal,
 	})
 	out, _ := json.MarshalIndent(ver, "", "  ")
 	if err != nil {

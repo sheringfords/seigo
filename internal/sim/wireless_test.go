@@ -24,7 +24,7 @@ func wireless(t *testing.T, opts DSTOptions) *DSTReport {
 // request. With allow_timed_absent_retry and a target that does not know keys, a
 // request lands after the window, after the probe and after the retry.
 func TestWirelessProfileNoDoubleExecution(t *testing.T) {
-	seeds := []uint64{1, 3, 5}
+	seeds := []uint64{3, 7, 8}
 	for _, seed := range seeds {
 		if !hasDuplicate(wireless(t, DSTOptions{Seed: seed})) {
 			t.Fatalf("control, seed %d: no operation was applied twice, so the seed shows nothing", seed)

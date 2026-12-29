@@ -228,14 +228,16 @@ in the database. After a restore from a backup, a spent lease would work again. 
 `authority_incarnation` that issued it, and `Charge` and `Attenuate` refuse any
 other than the one in force (`ErrLeaseSuperseded`). Approval tokens do the same.
 
-`seigo serve` begins a new incarnation at every start, and when it leads after
-another server did. A server that gives the leadership up after a failed sweep and takes
+`seigo serve` goes on in the same incarnation after a clean stop, if it has a checkpoint outside of the
+database (`--authority-checkpoint`) and both have the word of that stop, or if a server that leads the store admits it.
+Every other start begins a new one, and so does the lead after a server that crashed, or
+`--rotate-incarnation`. A server that gives the leadership up after a failed sweep and takes
 it again keeps its incarnation. A database that goes back while the servers run, as in a
 failover that loses transactions, shows only in the checkpoint: restart the servers after
 one ([operations](../operations.md#restore)). An incarnation's number is above the one before and not below the
 current time in milliseconds. Beside it are 64 random bits, `authority_nonce`, which the lease carries too. A clock
-that is behind can give a number again after a restore, but not the same incarnation. **So a restart ends all
-outstanding leases.** An offline verifier cannot check the incarnation.
+that is behind can give a number again after a restore, but not the same incarnation. **So a crash or a restore
+ends all outstanding leases, and a clean restart does not.** An offline verifier cannot check the incarnation.
 
 ## 5. Interaction with other RFCs
 

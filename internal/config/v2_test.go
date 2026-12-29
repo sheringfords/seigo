@@ -192,6 +192,34 @@ func TestV2Refuses(t *testing.T) {
 	}
 }
 
+// A version 1 file that grants anything refuses everything that it does not name. One
+// that grants nothing is open, as it was, and seigo serve can say what is open.
+func TestV1GrantsAreClosed(t *testing.T) {
+	const head = "version: 1\ntargets: { pay: { base_url: http://127.0.0.1:1 }, crm: { base_url: http://127.0.0.1:2 } }\nshadow: { apps: { billing: { stewards: [ops], repository: /srv/billing, target_ref: refs/heads/main, verify_command: [go, test] } } }\n"
+	for name, c := range map[string]struct {
+		grants         string
+		pay, crm, apps bool
+		open           []string
+	}{
+		"nothing":      {"", true, true, true, []string{"crm", "pay", "shadow app billing"}},
+		"targets only": {"agent_targets: { a: [pay] }\n", true, false, false, nil},
+		"apps only":    {"agent_apps: { a: [billing] }\n", false, false, true, nil},
+		"both":         {"agent_targets: { a: [pay, crm] }\nagent_apps: { b: [billing] }\n", true, true, false, nil},
+		"nobody":       {"agent_targets: {}\n", false, false, false, nil},
+	} {
+		cfg, err := loadText(t, head+c.grants)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if cfg.AgentMayReach("a", "pay") != c.pay || cfg.AgentMayReach("a", "crm") != c.crm || cfg.AgentMayUseApp("a", "billing") != c.apps {
+			t.Errorf("%s: %v %v", name, cfg.AgentTargets, cfg.AgentApps)
+		}
+		if got := cfg.OpenToEveryAgent(); !slices.Equal(got, c.open) {
+			t.Errorf("%s: open to everybody: %v", name, got)
+		}
+	}
+}
+
 // Version 1 files mean what they meant: no grants, no allowlists, and unknown
 // keys are ignored.
 func TestV1IsUnchanged(t *testing.T) {
