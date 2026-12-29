@@ -89,6 +89,7 @@ seigo inference serve --engine <vllm|sglang|sglang-low-first> --upstream <url>
 seigo evidence <keygen|sign> [flags]
 ```
 
+- `seigo status` also prints the [search attributes](config-v2.md#search-attributes) of the run.
 - `seigo doctor` names the targets that every agent token can write to without a
   capability lease. This is a warning and does not change the exit status.
 - `seigo serve` starts only with a token for an agent and another one for an operator:

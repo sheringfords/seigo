@@ -109,6 +109,7 @@ derived key; the Go, Python and Node runners must agree on both.
 | `X-Seigo-Resource-Key`, `X-Seigo-Expected-Version`, `X-Seigo-Lock-TTL-Ms` | `seigo/resource`, … | Resource fencing |
 | `X-Seigo-Parent-Run-Id`, `X-Seigo-Tx-Id` | `seigo/parent_run`, `seigo/tx` | Provenance DAG and saga membership |
 | `X-Seigo-Taint`, `X-Seigo-Arg-Labels` | `seigo/labels` | IFC labels (RFC-004), add-only |
+| `X-Seigo-Attr-<name>` | none, the header only | A declared search attribute of the run. Not signed, not part of the input hash, and not forwarded |
 | `Authorization: Bearer` | transport auth | RBAC principal |
 
 Workload identity is **never** taken from the agent when auth is enforced. It
