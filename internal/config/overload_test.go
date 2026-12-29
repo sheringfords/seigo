@@ -14,9 +14,9 @@ func TestOverloadLimits(t *testing.T) {
 		bad  bool
 	}{
 		{"nothing", nil, DefaultOverload, false},
-		{"one value", &OverloadConfig{DataSlots: 100}, Overload{100, 8, 32, 8, 2 * time.Second, 64 << 20, 8 << 20}, false},
-		{"all", &OverloadConfig{1, 2, 3, 4, "5s", 60, 7}, Overload{1, 2, 3, 4, 5 * time.Second, 60, 7}, false},
-		{"small total", &OverloadConfig{BodyBytes: 1 << 20}, Overload{32, 8, 32, 8, 2 * time.Second, 1 << 20, 1 << 20}, false},
+		{"one value", &OverloadConfig{DataSlots: 100}, Overload{100, 8, 32, 8, 256, 2 * time.Second, 64 << 20, 8 << 20}, false},
+		{"all", &OverloadConfig{1, 2, 3, 4, 9, "5s", 60, 7}, Overload{1, 2, 3, 4, 9, 5 * time.Second, 60, 7}, false},
+		{"small total", &OverloadConfig{BodyBytes: 1 << 20}, Overload{32, 8, 32, 8, 256, 2 * time.Second, 1 << 20, 1 << 20}, false},
 		{"negative slots", &OverloadConfig{ControlSlots: -1}, DefaultOverload, true},
 		{"no wait", &OverloadConfig{QueueWait: "0s"}, DefaultOverload, true},
 		{"not a time", &OverloadConfig{QueueWait: "soon"}, DefaultOverload, true},
