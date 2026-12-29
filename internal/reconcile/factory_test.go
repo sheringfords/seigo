@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/sheringfords/seigo/internal/config"
+	"github.com/sheringfords/seigo/internal/proof"
 	"gopkg.in/yaml.v3"
 )
 
@@ -40,7 +41,7 @@ func TestFromConfigStateAndGitDrivers(t *testing.T) {
 			inner := d.(*restrictedDriver).inner
 			switch driver := inner.(type) {
 			case *GitDriver:
-				if driver.Repository != rc.Repository || driver.BaseSHA != rc.BaseSHA || driver.Command[0] != "go" || len(driver.SigningKey) != ed25519.PrivateKeySize {
+				if driver.Repository != rc.Repository || driver.BaseSHA != rc.BaseSHA || driver.Command[0] != "go" || proof.Ed25519Public(driver.SigningKey) == nil {
 					t.Fatal("git fields lost")
 				}
 			case *DeployDriver:

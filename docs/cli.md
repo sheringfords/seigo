@@ -17,7 +17,7 @@ seigo changes [--all] [--json] [--limit 10]
 seigo show <id> [--json]
 seigo approve <id> [--actor <name>]
 seigo deny <id> [--reason "..."]
-seigo verify <file | run-id | session> [--key <signing.pub | key_id=base64>]
+seigo verify <file | run-id | session> [--key <signing.pub | key_id=base64> | --key-history <keys.json>] [--anchor <log> --anchor-proof <file> [--bundle <proof.json>]]
 seigo doctor [--state <dir>] [--remote --server <url>] [--verify-first-op]
 seigo policy test [--json] <policy.yaml> <fixtures.json>
 seigo config explain [--json | --yaml] [<file>] | seigo config check [<file>]
@@ -63,7 +63,7 @@ For a witness the exit code is 3 if no given key signed it.
 
 ```bash
 seigo init [--state <dir>] [--harness <claude|codex|cursor|openclaw|t3code|rex|executor> [--server <url>] [--target <name>] [--write]] [--service <launchd|systemd>]
-seigo serve [--listen 127.0.0.1:7700] [--state <dir>] [--dsn postgres://...] [--tls-cert <pem> --tls-key <pem> [--mtls-client-ca <pem>]] [--trust-upstream-tls] [--insecure-local-dev] [--agent-uid <uid|name>] [--webhook <url>] [--allow-shell-actions] [--allow-local-shadow-verify] [--appa-default-budget-bits 64] [--authority-checkpoint <file>] [--drain-timeout 15s]
+seigo serve [--listen 127.0.0.1:7700] [--state <dir>] [--dsn postgres://...] [--tls-cert <pem> --tls-key <pem> [--mtls-client-ca <pem>]] [--trust-upstream-tls] [--insecure-local-dev] [--agent-uid <uid|name>] [--webhook <url>] [--allow-shell-actions] [--allow-local-shadow-verify] [--appa-default-budget-bits 64] [--authority-checkpoint <file>] [--drain-timeout 15s] [--anchor-file <log>] [--anchor-url <https://...>] [--anchor-interval 5m]
 seigo proxy [--scope <name>] [--state <dir>] [--policy-default deny|require_approval|allow] [--principal <name>] [--session-id <id> --epoch <n>] -- <mcp-cmd> [args...]
 seigo wrap <claude|codex|cursor|generic> [--scope <name>] [--policy-default deny|require_approval|allow] -- <mcp-cmd> [args...]
 seigo shadow <create|changes|verify|evidence|replay|promote|settle|status|discard|traffic|disengage|rule|rules|rule-mode|rule-summary|catches|false-reject|retire-rule|check-receipt|refresh-template> [flags] [<session>]
@@ -74,6 +74,8 @@ seigo status <run-id> | seigo list [--limit N] | seigo watch [--osc7501 --server
 seigo reconcile <run-id> [--auto | --disposition <succeeded|failed|rolled_back> --reason "..."]
 seigo proof <run-id> | seigo receipt verify <receipt.json> --trusted-key <pub.pem>
 seigo witness export --run <run-id> [--session <id>] [--format standalone|in-toto] [--out <file>] | seigo witness verify <file> --key <key_id>=<base64> [--mod-proof]
+seigo key <show|history|rotate> [--state <dir>] | seigo key encrypt --passphrase-file <file> | seigo key compromised <key-id> --at <time> [--anchor <log>]
+seigo anchor publish [--file <log>] [--url <https://...>] [--new-log] | seigo anchor prove <run-id> | seigo anchor check <log>... --key-history <keys.json>
 seigo probe verify <pack.yaml> [--json] [--attest <file>] [--state <dir>]
 seigo quarantine <agent-or-run-id> [--tx <tx-id>] [--reason "..."]
 seigo codemode serve --server <url> [--listen <addr>]
@@ -81,6 +83,9 @@ seigo inference serve --engine <vllm|sglang|sglang-low-first> --upstream <url>
 seigo evidence <keygen|sign> [flags]
 ```
 
+- `seigo key` shows, encrypts and changes the signing key, and marks one that was stolen. `seigo anchor` keeps the signed roots of the
+  log outside of the server. See [signing keys and anchors](keys-and-anchors.md).
+- `seigo verify --merkle` and `--anchor` need `--key` or `--key-history`. The key inside a file proves nothing about who signed it.
 - `seigo probe verify` checks a [probe pack](probe-packs.md) and tries it on a lying server on this machine.
 - `seigo witness verify --mod-proof` also requires the [mod proof](witness-v1.md#mod-proofs) in the witness, and prints it.
 - `seigo status` also prints the [search attributes](config-v2.md#search-attributes) of the run.

@@ -54,6 +54,7 @@ func commands() []command {
 			`seigo deny <id> [--reason "..."] [--server <url> | --state <dir>]`}, cmdDeny},
 		{"verify", core, "check evidence offline, or verify a shadow session", []string{
 			"seigo verify <proof.json> [--key signing.pub]... [--merkle attestation.json] [--merkle-head <hex>]",
+			"seigo verify <proof.json> --key-history <keys.json> --anchor <log> --anchor-proof <file>   (every event is in the anchor log)",
 			"seigo verify <witness.json> --key <signing.pub | key_id=base64>",
 			"seigo verify <run-id>   (the signed record of a run in the local state directory)",
 			"seigo verify <session>   (run a shadow session's checks on its server; operators only, if the app has a verify command)"}, cmdVerify},
@@ -68,7 +69,7 @@ func commands() []command {
 			"seigo config check [<file>]"}, cmdConfig},
 
 		{"serve", admin, "run the control plane and proxy", []string{
-			"seigo serve [--listen 127.0.0.1:7700] [--state <dir>] [--dsn postgres://...] [--webhook <url>] [--tls-cert <pem> --tls-key <pem> [--mtls-client-ca <pem>]] [--trust-upstream-tls] [--agent-uid <uid|name>] [--authority-checkpoint <file>]   (tokens in SEIGO_AGENT_TOKEN and SEIGO_OPERATOR_TOKEN, or as seigo.yaml names them)",
+			"seigo serve [--listen 127.0.0.1:7700] [--state <dir>] [--dsn postgres://...] [--webhook <url>] [--tls-cert <pem> --tls-key <pem> [--mtls-client-ca <pem>]] [--trust-upstream-tls] [--agent-uid <uid|name>] [--authority-checkpoint <file>] [--anchor-file <log>] [--anchor-url <url>] [--anchor-interval 5m]   (tokens in SEIGO_AGENT_TOKEN and SEIGO_OPERATOR_TOKEN, or as seigo.yaml names them)",
 			"seigo serve --insecure-local-dev   (no tokens: everybody on this machine is an operator; loopback IP address only)"}, cmdServe},
 		{"init", admin, "write a starter seigo.yaml, a harness recipe or a service", []string{
 			"seigo init [--harness claude|codex|cursor|openclaw|t3code|rex|executor [--write]] [--service launchd|systemd] [--state <dir>]"}, cmdInit},
@@ -94,6 +95,16 @@ func commands() []command {
 			"seigo witness export --run <id> [--session <id>] [--format standalone|in-toto] [--out <file>]",
 			"seigo witness verify <file> --key <key_id>=<base64> [--mod-proof]",
 			"seigo witness key"}, cmdWitness},
+		{"key", admin, "encrypt or change the signing key, and keep its history", []string{
+			"seigo key show",
+			"seigo key encrypt --passphrase-file <file>",
+			"seigo key rotate",
+			"seigo key compromised <key-id> --at <time> [--anchor <log>]...",
+			"seigo key history"}, cmdKey},
+		{"anchor", admin, "keep signed roots of the event log outside of the server", []string{
+			"seigo anchor publish [--file <log>] [--url <https://...>] [--new-log]",
+			"seigo anchor prove <run-id>",
+			"seigo anchor check <log>... --key-history <keys.json>"}, cmdAnchor},
 		{"probe", admin, "check a probe pack against lying answers, and sign it", []string{
 			"seigo probe verify <pack.yaml> [--json] [--attest <file>] [--state <dir>]"}, cmdProbe},
 		{"receipt", admin, "verify an execution receipt", []string{

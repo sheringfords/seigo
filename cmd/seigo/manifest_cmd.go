@@ -18,7 +18,6 @@ import (
 	"time"
 
 	"github.com/sheringfords/seigo/internal/admission"
-	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/statedir"
 	"github.com/sheringfords/seigo/internal/store"
 )
@@ -94,7 +93,7 @@ func cmdManifest(args []string) int {
 		err = confirmManifestApproval(target, *digest, st)
 	}
 	if err == nil && sub == "approve" {
-		id, _, e := proof.LoadOrCreateIdentity(dir)
+		id, _, e := openIdentity(dir)
 		if e != nil {
 			return txFail(e)
 		}

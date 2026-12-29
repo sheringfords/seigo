@@ -14,7 +14,9 @@ import (
 	"time"
 
 	"github.com/sheringfords/seigo/internal/atomicfile"
+	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/shadow"
+	"github.com/sheringfords/seigo/internal/statedir"
 	"github.com/sheringfords/seigo/internal/witness"
 )
 
@@ -100,6 +102,16 @@ func exportWitness(state, runID, sessionID, format string, eventKeys keyFiles) (
 		return nil, err
 	}
 	defer done()
+	history, err := proof.ReadKeyHistory(statedir.Resolve(workDir(), resolveStateFlag(state)).Dir)
+	if err != nil {
+		return nil, err
+	}
+	for id, pub := range history.SafeKeys() {
+		if eventKeys == nil {
+			eventKeys = keyFiles{}
+		}
+		eventKeys[id] = pub
+	}
 	ctx := context.Background()
 	x := witness.Export{Identity: eng.Identity, EventKeys: eventKeys, Config: eng.Config, Now: time.Now()}
 	var session *shadow.Session
@@ -125,7 +137,7 @@ func exportWitness(state, runID, sessionID, format string, eventKeys keyFiles) (
 	if err != nil || format == "standalone" {
 		return file, err
 	}
-	return witness.InToto(eng.Identity.PrivateKey, file)
+	return witness.InToto(eng.Identity.Key(), file)
 }
 
 // witnessPins is the repeatable --key flag.

@@ -110,7 +110,10 @@ func (s *Server) mintApprovalToken(ctx context.Context, run store.RunRecord, app
 	if err != nil {
 		return "", p, err
 	}
-	sig := ed25519.Sign(s.identity.PrivateKey, approvalSigningInput(canon))
+	sig, err := proof.SignEd25519(s.identity.Key(), approvalSigningInput(canon))
+	if err != nil {
+		return "", p, err
+	}
 	enc := base64.RawURLEncoding
 	return enc.EncodeToString(canon) + "." + enc.EncodeToString(sig), p, nil
 }

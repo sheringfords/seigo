@@ -1,8 +1,10 @@
 package main
 
 import (
+	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -48,6 +50,39 @@ func (k *verifyKeys) events() keyFiles {
 	return out
 }
 
+// keyring returns what the caller trusts: the pinned keys, or the key history in a
+// file. It is nil if there is neither.
+func (k *verifyKeys) keyring(historyFile string) (*proof.Keyring, error) {
+	if historyFile == "" {
+		var pubs []ed25519.PublicKey
+		for _, pub := range k.events() {
+			pubs = append(pubs, pub)
+		}
+		if len(pubs) == 0 {
+			return nil, nil
+		}
+		return proof.TrustEd25519(pubs...), nil
+	}
+	if len(k.files)+len(k.pins) > 0 {
+		return nil, errors.New("give --key or --key-history, not both")
+	}
+	raw, err := os.ReadFile(historyFile)
+	if err != nil {
+		return nil, err
+	}
+	h, err := proof.ParseKeyHistory(raw)
+	if err != nil {
+		return nil, err
+	}
+	// A witness and a receipt have one signature and no place in an anchor log, so
+	// a compromised key counts for neither.
+	k.pins = witnessPins{}
+	for _, pub := range h.SafeKeys() {
+		k.pins[witness.KeyID(pub)] = pub
+	}
+	return h.Keyring()
+}
+
 // verify checks an Execution Witness or a shadow receipt.
 func (k *verifyKeys) verify(kind, file string) int {
 	if kind == "receipt" {
@@ -57,6 +92,30 @@ func (k *verifyKeys) verify(kind, file string) int {
 		}
 		return checkShadowReceipt(k.paths[0], file, false, os.Stdout, os.Stderr)
 	}
+	return verifyWitness(file, k.witnessPins(), false, os.Stdout, os.Stderr)
+}
+
+// verifyAnchored checks the witness of a run against an anchor log.
+func (k *verifyKeys) verifyAnchored(data []byte, bundleFile string, ring *proof.Keyring, anchored *proof.Anchored) int {
+	raw, err := os.ReadFile(bundleFile)
+	var b proof.Bundle
+	if err == nil {
+		err = json.Unmarshal(raw, &b)
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "VERIFY FAILED: %s: %v\n", bundleFile, err)
+		return 1
+	}
+	r, epoch, err := witness.VerifyAnchored(data, k.witnessPins(), b, ring, anchored)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "VERIFY FAILED: %v\n", err)
+		return 1
+	}
+	fmt.Printf("WITNESS VERIFIED AND ANCHORED\n  Run ID:          %s\n  Finality:        %s\n  Last Epoch:      %d\n", r.RunID, r.Finality, epoch)
+	return 0
+}
+
+func (k *verifyKeys) witnessPins() witnessPins {
 	pins := witnessPins{}
 	for id, pub := range k.pins {
 		pins[id] = pub
@@ -64,7 +123,7 @@ func (k *verifyKeys) verify(kind, file string) int {
 	for _, pub := range k.files {
 		pins[witness.KeyID(pub)] = pub
 	}
-	return verifyWitness(file, pins, false, os.Stdout, os.Stderr)
+	return pins
 }
 
 // evidenceKind tells what a file claims to be: "witness", "receipt" (or a

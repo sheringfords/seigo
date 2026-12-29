@@ -339,7 +339,7 @@ func ask(t *testing.T, client *http.Client, method, url, token string, header ..
 func TestServeTLSWithoutMTLS(t *testing.T) {
 	bin := buildSeigo(t)
 	cert, key, pool := selfSigned(t, t.TempDir())
-	client := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool, MaxVersion: tls.VersionTLS12}}}
+	client := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool}}}
 	_, port, _ := net.SplitHostPort(freeAddr(t))
 	base := "https://127.0.0.1:" + port
 	// A flag for the agent's token, so that its warning is seen too.
@@ -354,10 +354,10 @@ func TestServeTLSWithoutMTLS(t *testing.T) {
 	if code, body := ask(t, client, "POST", base+"/proxy/crm/x", "canary-a"); code != 403 {
 		t.Errorf("a write that no rule allows: %d %s", code, body)
 	}
-	old := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS10, MaxVersion: tls.VersionTLS11}}}
+	old := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS10, MaxVersion: tls.VersionTLS12}}}
 	if resp, err := old.Get(base + "/v1/health"); err == nil {
 		_ = resp.Body.Close()
-		t.Error("TLS 1.1 was accepted")
+		t.Error("TLS 1.2 was accepted")
 	}
 	if resp, err := http.Get("http://127.0.0.1:" + port + "/v1/health"); err == nil {
 		_ = resp.Body.Close()

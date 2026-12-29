@@ -24,9 +24,12 @@ func TLSConfig(cert tls.Certificate, clientCAs *x509.CertPool) (*tls.Config, err
 	}, nil
 }
 
-// ServerTLSConfig is TLS without client certificates: callers show a token.
+// ServerTLSConfig is TLS without client certificates: callers show a token. It needs
+// TLS 1.3, where Go prefers the hybrid key exchange X25519MLKEM768: what somebody
+// records today stays secret from a later quantum computer. A client that does not
+// offer it gets a classical key exchange.
 func ServerTLSConfig(cert tls.Certificate) *tls.Config {
-	return &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{cert}}
+	return &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{cert}}
 }
 
 // MeshIdentity contains authenticated attributes, never caller-supplied headers.

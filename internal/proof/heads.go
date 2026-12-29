@@ -2,7 +2,6 @@ package proof
 
 import (
 	"bytes"
-	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -161,7 +160,7 @@ func (h EpochHead) Digest() ([]byte, error) {
 
 // SignEpochHead signs the head of the log scope with these leaves.
 func SignEpochHead(id *Identity, scope string, leaves [][]byte) (EpochHead, error) {
-	if id == nil || len(id.PrivateKey) != ed25519.PrivateKeySize {
+	if id == nil {
 		return EpochHead{}, merkleErr("signing identity required")
 	}
 	if scope == "" {
@@ -175,33 +174,34 @@ func SignEpochHead(id *Identity, scope string, leaves [][]byte) (EpochHead, erro
 	if err != nil {
 		return EpochHead{}, err
 	}
-	h := EpochHead{Schema: EpochHeadSchema, Scope: scope, Size: t.Size(), Root: hex.EncodeToString(root), KeyID: KeyIDFor(id.PublicKey)}
+	h := EpochHead{Schema: EpochHeadSchema, Scope: scope, Size: t.Size(), Root: hex.EncodeToString(root), KeyID: id.KeyID}
 	d, err := h.Digest()
 	if err != nil {
 		return EpochHead{}, err
 	}
-	h.Signature = base64.StdEncoding.EncodeToString(ed25519.Sign(id.PrivateKey, d))
+	sig, err := id.Sign(d)
+	if err != nil {
+		return EpochHead{}, err
+	}
+	h.Signature = base64.StdEncoding.EncodeToString(sig)
 	return h, nil
 }
 
-// Verify checks the head's form and its signature with a key that the caller
+// Verify checks the head's form and its signature with the keys that the caller
 // trusts already.
-func (h EpochHead) Verify(pub ed25519.PublicKey) error {
+func (h EpochHead) Verify(keys *Keyring) error {
 	if h.Schema != EpochHeadSchema || h.Scope == "" || h.Size < 1 {
 		return merkleErr("malformed head")
 	}
 	if _, err := h.root(); err != nil {
 		return err
 	}
-	if len(pub) != ed25519.PublicKeySize || h.KeyID != KeyIDFor(pub) {
-		return merkleErr("head: key_id %q is not the trusted key", h.KeyID)
-	}
-	sig, err := base64.StdEncoding.Strict().DecodeString(h.Signature)
+	d, err := h.Digest()
 	if err != nil {
-		return merkleErr("head: bad signature encoding")
+		return err
 	}
-	if d, err := h.Digest(); err != nil || !ed25519.Verify(pub, d, sig) {
-		return merkleErr("head: signature does not verify")
+	if err := keys.verify(h.KeyID, d, h.Signature); err != nil {
+		return fmt.Errorf("%w: head: %w", ErrMerkle, err)
 	}
 	return nil
 }

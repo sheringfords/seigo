@@ -169,7 +169,7 @@ func (m *Manager) cosign(ctx context.Context, app config.ShadowApp, s *Session, 
 				last = nil // it no longer has this session, so it begins again
 				continue
 			}
-			if no.Last == nil || no.Last.Scope != req.Head.Scope || no.Last.Verify(m.Identity.PublicKey) != nil {
+			if no.Last == nil || no.Last.Scope != req.Head.Scope || no.Last.Verify(proof.TrustEd25519(m.Identity.PublicKey)) != nil {
 				return nil, fmt.Errorf("%w: it refused: %.300s", errCosign, body)
 			}
 			last = no.Last // its next turn finds out whether that head was honest
@@ -223,7 +223,7 @@ func (m *Manager) checkCosignature(h *CosignedHead, worker *WorkerRef) error {
 		lease.KeyThumbprint(pub) != worker.Thumbprint || !checkSignature(pub, d, c.Signature) {
 		return fmt.Errorf("%w: the signature is not that of worker %s on this head", errCosign, worker.ID)
 	}
-	return h.Head.Verify(m.Identity.PublicKey)
+	return h.Head.Verify(proof.TrustEd25519(m.Identity.PublicKey))
 }
 
 // checkHistory requires that the session's events are the ones that its verifier
@@ -348,7 +348,7 @@ func (k *Worker) cosign(r io.Reader) (*Cosignature, int, *cosignRefusal) {
 	if err := dec.Decode(&req); err != nil {
 		return refuse(400, "the request is malformed", nil)
 	}
-	if err := req.Head.Verify(k.Authority); err != nil {
+	if err := req.Head.Verify(proof.TrustEd25519(k.Authority)); err != nil {
 		return refuse(403, "the head is not signed by the server this worker serves", nil)
 	}
 	path := make([][]byte, len(req.Proof))

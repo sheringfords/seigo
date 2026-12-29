@@ -13,7 +13,6 @@ import (
 	"strings"
 
 	"github.com/sheringfords/seigo/internal/config"
-	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/statedir"
 	"github.com/sheringfords/seigo/internal/store"
 )
@@ -61,7 +60,7 @@ func cmdInit(args []string) int {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		return 1
 	}
-	id, createdKey, err := proof.LoadOrCreateIdentity(stateDir)
+	id, createdKey, err := openIdentity(stateDir)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		return 1

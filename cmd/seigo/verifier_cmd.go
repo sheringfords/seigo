@@ -321,7 +321,7 @@ container per command for code that you would not trust with that.
 
 // checkWorkerHost refuses to run where a Seigo server's secrets are.
 func checkWorkerHost(stateFlag string) error {
-	for _, name := range []string{"SEIGO_DSN", "SEIGO_TOKEN", "SEIGO_AGENT_TOKEN", "SEIGO_OPERATOR_TOKEN", "SEIGO_NOTIFY_SECRET", "SEIGO_NOTIFY_INBOUND_SECRET"} {
+	for _, name := range []string{"SEIGO_DSN", "SEIGO_TOKEN", "SEIGO_AGENT_TOKEN", "SEIGO_OPERATOR_TOKEN", "SEIGO_NOTIFY_SECRET", "SEIGO_NOTIFY_INBOUND_SECRET", passphraseFileEnv, signerCommandEnv} {
 		if os.Getenv(name) != "" {
 			return fmt.Errorf("%s is set: a verifier must not hold credentials of the Seigo server", name)
 		}
@@ -377,7 +377,7 @@ func enrollWorker(verb, id, pub string, replaces uint64, stateFlag, dsn string) 
 		return fail(2, errors.New("--public-key must be what seigo verifier keygen printed"))
 	}
 	res := statedir.Resolve(workDir(), resolveStateFlag(stateFlag))
-	server, _, err := proof.LoadOrCreateIdentity(res.Dir)
+	server, _, err := openIdentity(res.Dir)
 	if err != nil {
 		return fail(1, err)
 	}

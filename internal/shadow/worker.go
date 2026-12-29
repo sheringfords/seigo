@@ -263,7 +263,7 @@ func (m *Manager) runOnWorker(ctx context.Context, app config.ShadowApp, s *Sess
 		// Check also watches the target ref and mints the build witness.
 		wait, _ := ctx.Deadline()
 		d := &reconcile.GitDriver{Repository: app.Repository, BaseRef: app.TargetRef, BaseSHA: w.BaseSHA, Branch: w.CandidateSHA,
-			Command: app.VerifyCommand, SigningKey: m.Identity.PrivateKey, AuthorityIncarnation: m.Identity.AuthorityIncarnation, Timeout: time.Until(wait),
+			Command: app.VerifyCommand, SigningKey: m.Identity.Key(), AuthorityIncarnation: m.Identity.AuthorityIncarnation, Timeout: time.Until(wait),
 			Run: func(ctx context.Context, work string) (int, error) {
 				if err := sameTests(ctx, app, w.BaseSHA, work, r); err != nil {
 					return 0, err
@@ -345,7 +345,7 @@ func (m *Manager) order(ctx context.Context, app config.ShadowApp, o workOrder, 
 	}
 	o.Expires = time.Now().UTC().Add(orderValidity) // the hosts' clocks, not a test's
 	d, err := o.digest()
-	if o.Signature, err = signWith(m.Identity.PrivateKey, d, err); err != nil {
+	if o.Signature, err = signWith(m.Identity.Key(), d, err); err != nil {
 		return nil, nil, err
 	}
 	raw, err := json.Marshal(o)

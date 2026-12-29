@@ -61,25 +61,26 @@ func TestPhaseCProofEndpointMerkle(t *testing.T) {
 	if len(out.Bundle.Events) < 2 {
 		t.Fatalf("want at least 2 events, got %d", len(out.Bundle.Events))
 	}
-	chain, err := proof.VerifyMerkleAttestation(out.Bundle, out.Merkle)
+	pub, _ := proof.ParsePublicKeyPEM(out.Bundle.PublicKeyPEM)
+	keys := proof.TrustEd25519(pub)
+	chain, err := proof.VerifyMerkleAttestation(out.Bundle, out.Merkle, keys, nil)
 	if err != nil || chain.Leaves != len(out.Bundle.Events) {
 		t.Fatalf("offline verify: %+v %v", chain, err)
 	}
-	pub, _ := proof.ParsePublicKeyPEM(out.Bundle.PublicKeyPEM)
-	if err := proof.VerifyEventInclusion(runID, out.Merkle.Roots[out.Inclusion.Epoch-1], out.Inclusion, pub); err != nil {
+	if err := proof.VerifyEventInclusion(runID, out.Merkle.Roots[out.Inclusion.Epoch-1], out.Inclusion, keys); err != nil {
 		t.Fatalf("inclusion: %v", err)
 	}
 
 	tampered := out.Bundle
 	tampered.Events = append([]proof.Event(nil), out.Bundle.Events...)
 	tampered.Events[0].Summary += " (edited)"
-	if _, err := proof.VerifyMerkleAttestation(tampered, out.Merkle); err == nil {
+	if _, err := proof.VerifyMerkleAttestation(tampered, out.Merkle, keys, nil); err == nil {
 		t.Fatal("tampered bundle accepted")
 	}
 	short := out.Bundle
 	short.Events = out.Bundle.Events[:len(out.Bundle.Events)-1]
 	short.RootHash = short.Events[len(short.Events)-1].EventHash
-	if _, err := proof.VerifyMerkleAttestation(short, out.Merkle); err == nil {
+	if _, err := proof.VerifyMerkleAttestation(short, out.Merkle, keys, nil); err == nil {
 		t.Fatal("truncated bundle accepted")
 	}
 }

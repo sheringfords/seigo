@@ -2,6 +2,7 @@ package reconcile
 
 import (
 	"context"
+	"crypto"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/base64"
@@ -20,6 +21,7 @@ import (
 
 	"github.com/sheringfords/seigo/internal/canonjson"
 	"github.com/sheringfords/seigo/internal/config"
+	"github.com/sheringfords/seigo/internal/proof"
 )
 
 // BuildTestWitness attests only to a local merge and optional command execution.
@@ -77,7 +79,7 @@ type GitDriver struct {
 	BaseSHA              string // mandatory full expected commit object ID
 	Branch               string // candidate commit/ref, resolved once
 	Command              []string
-	SigningKey           ed25519.PrivateKey
+	SigningKey           crypto.Signer // Ed25519
 	AuthorityIncarnation uint64
 	Timeout              time.Duration
 	// Env adds KEY=VALUE pairs to the command's otherwise minimal environment.
@@ -119,7 +121,7 @@ func resolveCommit(ctx context.Context, repo, ref string) (string, error) {
 func (d *GitDriver) Check(ctx context.Context) (*BuildTestWitness, error) {
 	ctx, cancel := context.WithTimeout(ctx, effectiveTimeout(d.Timeout, 0))
 	defer cancel()
-	if !gitOID.MatchString(d.BaseSHA) || len(d.SigningKey) != ed25519.PrivateKeySize {
+	if !gitOID.MatchString(d.BaseSHA) || proof.Ed25519Public(d.SigningKey) == nil {
 		return nil, errors.New("pivot: full base SHA and Ed25519 signing key required")
 	}
 	baseRef := d.BaseRef
@@ -198,7 +200,11 @@ func (d *GitDriver) Check(ctx context.Context) (*BuildTestWitness, error) {
 	if err != nil {
 		return nil, err
 	}
-	w.Signature = base64.StdEncoding.EncodeToString(ed25519.Sign(d.SigningKey, digest))
+	sig, err := proof.SignEd25519(d.SigningKey, digest)
+	if err != nil {
+		return nil, err
+	}
+	w.Signature = base64.StdEncoding.EncodeToString(sig)
 	return w, nil
 }
 

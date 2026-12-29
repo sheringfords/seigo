@@ -6,6 +6,7 @@
 package shadow
 
 import (
+	"crypto"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/base64"
@@ -422,7 +423,7 @@ const (
 )
 
 // signWith signs a digest. It takes digest's results, and passes its error on.
-func signWith(key ed25519.PrivateKey, digestHex string, err error) (string, error) {
+func signWith(key crypto.Signer, digestHex string, err error) (string, error) {
 	if err != nil {
 		return "", err
 	}
@@ -430,7 +431,8 @@ func signWith(key ed25519.PrivateKey, digestHex string, err error) (string, erro
 	if err != nil || len(raw) != sha256.Size {
 		return "", errNoDigest
 	}
-	return base64.StdEncoding.EncodeToString(ed25519.Sign(key, raw)), nil
+	sig, err := proof.SignEd25519(key, raw)
+	return base64.StdEncoding.EncodeToString(sig), err
 }
 
 func checkSignature(pub ed25519.PublicKey, digestHex, sig string) bool {

@@ -144,7 +144,7 @@ func openEngineWithOptions(requireConfig bool, stateFlag, webhookFlag string) (*
 		cfg = &config.Config{Version: 1, Actions: map[string]config.Action{}}
 	}
 	res := statedir.Resolve(wd, resolveStateFlag(stateFlag))
-	id, _, err := proof.LoadOrCreateIdentity(res.Dir)
+	id, _, err := openIdentity(res.Dir)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -521,7 +521,7 @@ func (k *keyFiles) Set(path string) error {
 // session's ID runs the session's checks on its server.
 func cmdVerify(args []string) int {
 	usage := func() int {
-		fmt.Fprintln(os.Stderr, "usage: seigo verify <proof.json | witness.json | receipt.json | run-id | session> [--key <signing.pub | key_id=base64>]... [--merkle attestation.json] [--merkle-head <hex>]")
+		fmt.Fprintln(os.Stderr, "usage: seigo verify <proof.json | witness.json | receipt.json | run-id | session> [--key <signing.pub | key_id=base64>]... [--key-history <keys.json>] [--merkle attestation.json] [--merkle-head <hex>] [--anchor <log>]... [--anchor-proof <file>] [--bundle <proof.json>]")
 		return 2
 	}
 	vfs := flag.NewFlagSet("verify", flag.ContinueOnError)
@@ -531,12 +531,30 @@ func cmdVerify(args []string) int {
 	serverFlag := vfs.String("server", "", "server of a shadow session (or set SEIGO_SERVER)")
 	stateFlag := vfs.String("state", "", "local state directory of a run")
 	merkleHead := vfs.String("merkle-head", "", "expected digest of the last epoch root (detects a truncated tail)")
+	historyFile := vfs.String("key-history", "", "key history of a server that you trust (its keys.json), in place of --key")
+	var anchorLogs inputList
+	vfs.Var(&anchorLogs, "anchor", "anchor log that must have every event (repeat for copies from several places)")
+	anchorProof := vfs.String("anchor-proof", "", "what seigo anchor prove printed for the run")
+	bundleFile := vfs.String("bundle", "", "proof bundle of the run, to check a witness against --anchor")
 	files, err := parseAround(vfs, args)
 	if err != nil {
 		return 2
 	}
 	if len(files) != 1 {
 		return usage()
+	}
+	if (len(anchorLogs) > 0) != (*anchorProof != "") || *bundleFile != "" && len(anchorLogs) == 0 {
+		fmt.Fprintln(os.Stderr, "error: --anchor and --anchor-proof go together, and --bundle needs both")
+		return 2
+	}
+	ring, err := trusted.keyring(*historyFile)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 2
+	}
+	if ring == nil && (*merklePath != "" || len(anchorLogs) > 0) {
+		fmt.Fprintln(os.Stderr, "error: --merkle and --anchor need a --key or --key-history that you got from the operator: the key inside the file proves nothing about who signed it")
+		return 2
 	}
 	if *merkleHead != "" && *merklePath == "" {
 		fmt.Fprintln(os.Stderr, "error: --merkle-head needs --merkle: without an attestation the head is not checked")
@@ -545,8 +563,8 @@ func cmdVerify(args []string) int {
 	data, err := os.ReadFile(files[0])
 	if errors.Is(err, os.ErrNotExist) && !strings.ContainsAny(files[0], `./\`) {
 		// No file has this name, so it is an ID. The checks below need the file.
-		if *merklePath != "" || len(trusted.files)+len(trusted.pins) > 0 {
-			fmt.Fprintf(os.Stderr, "error: there is no file %s; --key and --merkle need one (seigo proof %s --format json)\n", files[0], files[0])
+		if ring != nil {
+			fmt.Fprintf(os.Stderr, "error: there is no file %s; --key, --key-history, --merkle and --anchor need one (seigo proof %s --format json)\n", files[0], files[0])
 			return 2
 		}
 		if change.IsSessionID(files[0]) {
@@ -561,10 +579,24 @@ func cmdVerify(args []string) int {
 		fmt.Fprintf(os.Stderr, "VERIFY FAILED: read %s: %v\n", files[0], err)
 		return 1
 	}
+	var anchored *proof.Anchored
+	if len(anchorLogs) > 0 {
+		if anchored, err = openAnchored(anchorLogs, *anchorProof, ring, os.Stderr); err != nil {
+			fmt.Fprintf(os.Stderr, "VERIFY FAILED: %v\n", err)
+			return 1
+		}
+	}
 	if kind := evidenceKind(data); kind != "proof" {
 		if *merklePath != "" {
 			fmt.Fprintln(os.Stderr, "error: --merkle is for a proof bundle")
 			return 2
+		}
+		if anchored != nil {
+			if kind != "witness" || *bundleFile == "" {
+				fmt.Fprintln(os.Stderr, "error: --anchor is for a proof bundle, or for the witness of a run with --bundle <proof.json>")
+				return 2
+			}
+			return trusted.verifyAnchored(data, *bundleFile, ring, anchored)
 		}
 		return trusted.verify(kind, files[0])
 	}
@@ -574,9 +606,9 @@ func cmdVerify(args []string) int {
 		return 1
 	}
 	verify, by := proof.VerifyBundle, "bundled key only"
-	if keys := trusted.events(); len(keys) > 0 {
+	if ring != nil {
 		by = "trusted keys"
-		verify = func(b proof.Bundle) (*proof.VerifyResult, error) { return proof.VerifyBundleWithKeys(b, keys) }
+		verify = func(b proof.Bundle) (*proof.VerifyResult, error) { return ring.VerifyBundle(b, anchored) }
 	}
 	res, err := verify(bundle)
 	if err != nil {
@@ -589,13 +621,26 @@ func cmdVerify(args []string) int {
 	fmt.Printf("  Events Verified: %d\n", res.EventsVerified)
 	fmt.Printf("  Signing Key:     %s\n", res.KeyID)
 	fmt.Printf("  Root Hash:       %s\n", res.RootHash)
-	if *merklePath != "" {
-		chain, err := verifyMerkleAttestationFile(bundle, *merklePath, *merkleHead)
+	if anchored != nil {
+		var hashes []string
+		for _, ev := range bundle.Events {
+			hashes = append(hashes, ev.EventHash)
+		}
+		epoch, err := anchored.Require(hashes)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "VERIFY FAILED: %v\n", err)
 			return 1
 		}
-		fmt.Printf("MERKLE EPOCH ROOTS VERIFIED (offline, no external anchor)\n")
+		fmt.Printf("ANCHORED (every event is in the anchor log)\n")
+		fmt.Printf("  Last Epoch:      %d\n", epoch)
+	}
+	if *merklePath != "" {
+		chain, err := verifyMerkleAttestationFile(bundle, *merklePath, *merkleHead, ring, anchored)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "VERIFY FAILED: %v\n", err)
+			return 1
+		}
+		fmt.Printf("MERKLE EPOCH ROOTS VERIFIED (trusted keys; signed at export, not anchored)\n")
 		fmt.Printf("  Epochs:          %d\n", chain.Epochs)
 		fmt.Printf("  Leaves:          %d\n", chain.Leaves)
 		fmt.Printf("  Head:            %s\n", chain.Head)
@@ -668,7 +713,7 @@ func cmdProxy(args []string) int {
 		return 1
 	}
 	res := statedir.Resolve(wd, resolveStateFlag(*stateFlag))
-	id, _, err := proof.LoadOrCreateIdentity(res.Dir)
+	id, _, err := openIdentity(res.Dir)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		return 1
@@ -885,7 +930,7 @@ func cmdDoctor(args []string) int {
 			fmt.Printf("Signing Key:     WARN %s has permissions %04o (expected 0600)\n", privPath, perm)
 			okAll = false
 		} else {
-			id, _, err := proof.LoadOrCreateIdentity(res.Dir)
+			id, _, err := openIdentity(res.Dir)
 			if err != nil {
 				fmt.Printf("Signing Key:     ERROR (%v)\n", err)
 				okAll = false
@@ -1121,6 +1166,9 @@ func cmdServe(args []string) int {
 	notifyInboundSecret := fs.String("notify-inbound-secret", "", "distinct inbound callback key (or SEIGO_NOTIFY_INBOUND_SECRET)")
 	notifyFormat := fs.String("notify-format", "generic", "signed notification format: generic, slack, telegram, discord")
 	notifyChatID := fs.String("notify-chat-id", "", "Telegram notification chat ID")
+	anchorFile := fs.String("anchor-file", "", "append the signed epoch roots of all events to this file, outside the state directory and best on append-only storage")
+	anchorURL := fs.String("anchor-url", "", "post the signed epoch roots of all events to this HTTPS URL")
+	anchorEvery := fs.Duration("anchor-interval", 5*time.Minute, "how often new events are anchored (1s to 24h)")
 	drainTimeout := fs.Duration("drain-timeout", 15*time.Second, "how long calls in flight may take when the server is stopped, before they are cut off and recorded as UNCERTAIN (0s to 10m); the process ends at most 15 seconds after that")
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -1128,6 +1176,10 @@ func cmdServe(args []string) int {
 
 	if *drainTimeout < 0 || *drainTimeout > config.MaxTargetTimeout {
 		fmt.Fprintf(os.Stderr, "error: --drain-timeout must be 0s to %s\n", config.MaxTargetTimeout)
+		return 2
+	}
+	if *anchorEvery < time.Second || *anchorEvery > 24*time.Hour {
+		fmt.Fprintln(os.Stderr, "error: --anchor-interval must be 1s to 24h")
 		return 2
 	}
 	if *appaBits < 0 || *appaBits > ifc.MaxGrantBits {
@@ -1262,10 +1314,21 @@ func cmdServe(args []string) int {
 	warnUndecided(cfg)
 
 	res := statedir.Resolve(wd, resolveStateFlag(*stateFlag))
-	id, _, err := proof.LoadOrCreateIdentity(res.Dir)
+	id, _, err := openIdentity(res.Dir)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		return 1
+	}
+
+	keys, err := proof.ServerKeyring(res.Dir, id)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
+	anchors, err := newAnchors(res.Dir, id, *anchorFile, *anchorURL)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 2
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -1334,6 +1397,7 @@ func cmdServe(args []string) int {
 		Config:        cfg,
 		Store:         be,
 		Identity:      id,
+		Keys:          keys,
 		Notifier:      notifier,
 		Auth:          authCfg,
 		// Only with a loopback IP address, and never together with tokens.
@@ -1383,6 +1447,22 @@ func cmdServe(args []string) int {
 			fmt.Fprintln(os.Stderr, "warning: the maintenance sweep did not end in time")
 		}
 	}()
+	if len(anchors) > 0 {
+		anchorCtx, cancelAnchors := context.WithCancel(context.WithoutCancel(ctx))
+		anchorsDone := make(chan struct{})
+		go func() {
+			defer close(anchorsDone)
+			runAnchors(anchorCtx, be, id, anchors, *anchorEvery, os.Stderr)
+		}()
+		defer func() { // after the last calls have ended
+			cancelAnchors()
+			select {
+			case <-anchorsDone:
+			case <-time.After(10 * time.Second):
+				fmt.Fprintln(os.Stderr, "warning: the last events are not anchored yet; the next start does it")
+			}
+		}()
+	}
 	httpSrv := &http.Server{
 		TLSConfig:         tlsConfig,
 		Addr:              *listen,
@@ -1477,7 +1557,7 @@ func cmdTx(args []string) int {
 	}
 
 	res := statedir.Resolve(workDir(), resolveStateFlag(*stateFlag))
-	id, _, err := proof.LoadOrCreateIdentity(res.Dir)
+	id, _, err := openIdentity(res.Dir)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		return 1

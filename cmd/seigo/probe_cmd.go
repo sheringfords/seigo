@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/sheringfords/seigo/internal/atomicfile"
-	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/reconcile"
 	"github.com/sheringfords/seigo/internal/statedir"
 )
@@ -108,7 +107,7 @@ func runProbeCmd(args []string, stdout, stderr io.Writer) int {
 // attestPack signs a pack that passes the gate with the key of the server whose
 // state directory this is, and returns that key as pack_key takes it.
 func attestPack(ctx context.Context, raw []byte, file, state string) (string, *reconcile.GateReport, error) {
-	id, _, err := proof.LoadOrCreateIdentity(statedir.Resolve(workDir(), resolveStateFlag(state)).Dir)
+	id, _, err := openIdentity(statedir.Resolve(workDir(), resolveStateFlag(state)).Dir)
 	if err != nil {
 		return "", nil, err
 	}

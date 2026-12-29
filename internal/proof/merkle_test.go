@@ -100,7 +100,7 @@ func TestEpochRootChainDetectsTamperOmissionTruncationAndGaps(t *testing.T) {
 	if err != nil || len(roots) != 5 || roots[4].Size != 3 {
 		t.Fatalf("roots: %d %v", len(roots), err)
 	}
-	chain, err := proof.VerifyEpochBatches(roots, l, id.PublicKey, "")
+	chain, err := proof.VerifyEpochBatches(roots, l, proof.TrustEd25519(id.PublicKey), "")
 	if err != nil || chain.Leaves != 23 || chain.Epochs != 5 {
 		t.Fatalf("clean chain: %+v %v", chain, err)
 	}
@@ -117,42 +117,42 @@ func TestEpochRootChainDetectsTamperOmissionTruncationAndGaps(t *testing.T) {
 	}
 	tampered := append([][]byte(nil), l...)
 	tampered[7] = leavesN(24)[23]
-	_, err = proof.VerifyEpochBatches(roots, tampered, id.PublicKey, "")
+	_, err = proof.VerifyEpochBatches(roots, tampered, proof.TrustEd25519(id.PublicKey), "")
 	mustFail("tampered leaf", err)
 
 	omitted := append(append([][]byte(nil), l[:7]...), l[8:]...)
-	_, err = proof.VerifyEpochBatches(roots, omitted, id.PublicKey, "")
+	_, err = proof.VerifyEpochBatches(roots, omitted, proof.TrustEd25519(id.PublicKey), "")
 	mustFail("omitted leaf", err)
 
-	_, err = proof.VerifyEpochBatches(roots, l[:22], id.PublicKey, "")
+	_, err = proof.VerifyEpochBatches(roots, l[:22], proof.TrustEd25519(id.PublicKey), "")
 	mustFail("truncated leaves", err)
 
 	swapped := append([][]byte(nil), l...)
 	swapped[1], swapped[2] = swapped[2], swapped[1]
-	_, err = proof.VerifyEpochBatches(roots, swapped, id.PublicKey, "")
+	_, err = proof.VerifyEpochBatches(roots, swapped, proof.TrustEd25519(id.PublicKey), "")
 	mustFail("reordered leaves", err)
 
 	gap := append(append([]proof.EpochRoot(nil), roots[:2]...), roots[3:]...)
-	_, err = proof.VerifyEpochRootChain(gap, id.PublicKey, "")
+	_, err = proof.VerifyEpochRootChain(gap, proof.TrustEd25519(id.PublicKey), "")
 	mustFail("missing middle epoch", err)
 
 	// Dropping the last epoch leaves a valid shorter chain: only a head
 	// obtained out of band, or the leaves themselves, reveal it.
-	if _, err := proof.VerifyEpochRootChain(roots[:4], id.PublicKey, ""); err != nil {
+	if _, err := proof.VerifyEpochRootChain(roots[:4], proof.TrustEd25519(id.PublicKey), ""); err != nil {
 		t.Fatalf("prefix chain should verify on its own: %v", err)
 	}
-	_, err = proof.VerifyEpochRootChain(roots[:4], id.PublicKey, chain.Head)
+	_, err = proof.VerifyEpochRootChain(roots[:4], proof.TrustEd25519(id.PublicKey), chain.Head)
 	mustFail("truncated chain against pinned head", err)
-	_, err = proof.VerifyEpochBatches(roots[:4], l, id.PublicKey, "")
+	_, err = proof.VerifyEpochBatches(roots[:4], l, proof.TrustEd25519(id.PublicKey), "")
 	mustFail("truncated chain against leaves", err)
 
 	edited := append([]proof.EpochRoot(nil), roots...)
 	edited[2].Size++
-	_, err = proof.VerifyEpochRootChain(edited, id.PublicKey, "")
+	_, err = proof.VerifyEpochRootChain(edited, proof.TrustEd25519(id.PublicKey), "")
 	mustFail("edited root", err)
 
 	forged, _ := proof.SignEpochRoots(other, "log", l, 5)
-	_, err = proof.VerifyEpochRootChain(forged, id.PublicKey, "")
+	_, err = proof.VerifyEpochRootChain(forged, proof.TrustEd25519(id.PublicKey), "")
 	mustFail("foreign key", err)
 
 	// Re-signing a forked root with the right key still breaks the link.
@@ -160,17 +160,17 @@ func TestEpochRootChainDetectsTamperOmissionTruncationAndGaps(t *testing.T) {
 	early[0] = leavesN(24)[23] // differs in epoch 1, so every later link differs
 	fork, _ := proof.SignEpochRoots(id, "log", early, 5)
 	mixed := append(append([]proof.EpochRoot(nil), roots[:1]...), fork[1:]...)
-	if _, err := proof.VerifyEpochRootChain(mixed, id.PublicKey, chain.Head); err == nil {
+	if _, err := proof.VerifyEpochRootChain(mixed, proof.TrustEd25519(id.PublicKey), chain.Head); err == nil {
 		t.Fatal("forked chain accepted against the pinned head")
 	}
-	_, err = proof.VerifyEpochRootChain(mixed, id.PublicKey, "")
+	_, err = proof.VerifyEpochRootChain(mixed, proof.TrustEd25519(id.PublicKey), "")
 	mustFail("forked chain (previous-root link)", err)
 
 	// Swapping the last root's Merkle root keeps every range and link
 	// intact; only the signature catches it.
 	resealed := append([]proof.EpochRoot(nil), roots...)
 	resealed[4].Root = roots[3].Root
-	_, err = proof.VerifyEpochRootChain(resealed, id.PublicKey, "")
+	_, err = proof.VerifyEpochRootChain(resealed, proof.TrustEd25519(id.PublicKey), "")
 	mustFail("unsigned root edit", err)
 }
 
@@ -201,7 +201,7 @@ func TestMerkleAttestationOverBundle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c, err := proof.VerifyMerkleAttestation(b, a); err != nil || c.Leaves != 11 || c.Epochs != 3 {
+	if c, err := proof.VerifyMerkleAttestation(b, a, proof.TrustEd25519(id.PublicKey), nil); err != nil || c.Leaves != 11 || c.Epochs != 3 {
 		t.Fatalf("verify: %+v %v", c, err)
 	}
 	for seq := 1; seq <= 11; seq++ {
@@ -210,11 +210,11 @@ func TestMerkleAttestationOverBundle(t *testing.T) {
 			t.Fatal(err)
 		}
 		er := a.Roots[inc.Epoch-1]
-		if err := proof.VerifyEventInclusion(b.Run.RunID, er, inc, id.PublicKey); err != nil {
+		if err := proof.VerifyEventInclusion(b.Run.RunID, er, inc, proof.TrustEd25519(id.PublicKey)); err != nil {
 			t.Fatalf("seq %d: %v", seq, err)
 		}
 		inc.EventHash = b.Events[(seq % 11)].EventHash
-		if proof.VerifyEventInclusion(b.Run.RunID, er, inc, id.PublicKey) == nil {
+		if proof.VerifyEventInclusion(b.Run.RunID, er, inc, proof.TrustEd25519(id.PublicKey)) == nil {
 			t.Fatalf("seq %d: inclusion of another event accepted", seq)
 		}
 	}
@@ -224,19 +224,19 @@ func TestMerkleAttestationOverBundle(t *testing.T) {
 	short := b
 	short.Events = b.Events[:10]
 	short.RootHash = b.Events[9].EventHash
-	if _, err := proof.VerifyMerkleAttestation(short, a); err == nil {
+	if _, err := proof.VerifyMerkleAttestation(short, a, proof.TrustEd25519(id.PublicKey), nil); err == nil {
 		t.Fatal("truncated bundle accepted")
 	}
 	// An attestation with a re-batched (non-uniform) epoch is refused.
 	odd, _ := proof.BuildMerkleAttestation(id, b, 4)
 	odd.BatchSize = 5
-	if _, err := proof.VerifyMerkleAttestation(b, odd); err == nil {
+	if _, err := proof.VerifyMerkleAttestation(b, odd, proof.TrustEd25519(id.PublicKey), nil); err == nil {
 		t.Fatal("batch-size mismatch accepted")
 	}
 	// An attestation signed by another key is refused.
 	other, _, _ := proof.LoadOrCreateIdentity(t.TempDir())
 	foreign, _ := proof.BuildMerkleAttestation(other, b, 4)
-	if _, err := proof.VerifyMerkleAttestation(b, foreign); err == nil {
+	if _, err := proof.VerifyMerkleAttestation(b, foreign, proof.TrustEd25519(id.PublicKey), nil); err == nil {
 		t.Fatal("foreign attestation accepted")
 	}
 }
@@ -254,16 +254,16 @@ func TestEventInclusionIsBoundToTheRun(t *testing.T) {
 		t.Fatal(err)
 	}
 	er := a.Roots[inc.Epoch-1]
-	if err := proof.VerifyEventInclusion("run_m", er, inc, id.PublicKey); err != nil {
+	if err := proof.VerifyEventInclusion("run_m", er, inc, proof.TrustEd25519(id.PublicKey)); err != nil {
 		t.Fatal(err)
 	}
 	for _, run := range []string{"run_other", ""} {
-		if err := proof.VerifyEventInclusion(run, er, inc, id.PublicKey); err == nil {
+		if err := proof.VerifyEventInclusion(run, er, inc, proof.TrustEd25519(id.PublicKey)); err == nil {
 			t.Fatalf("an epoch root of run_m proved an event of %q", run)
 		}
 	}
 	er.Scope = "run_other"
-	if err := proof.VerifyEventInclusion("run_other", er, inc, id.PublicKey); err == nil {
+	if err := proof.VerifyEventInclusion("run_other", er, inc, proof.TrustEd25519(id.PublicKey)); err == nil {
 		t.Fatal("a root with a rewritten scope was accepted")
 	}
 }

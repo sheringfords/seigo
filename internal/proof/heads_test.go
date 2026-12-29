@@ -158,7 +158,7 @@ func TestEpochHeads(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := h.Verify(id.PublicKey); err != nil {
+		if err := h.Verify(TrustEd25519(id.PublicKey)); err != nil {
 			t.Fatal(err)
 		}
 		return h
@@ -168,7 +168,7 @@ func TestEpochHeads(t *testing.T) {
 	changed[1] = []byte("x")
 	five, nine := head("log", leaves[:5]), head("log", leaves)
 
-	if err := nine.Verify(stranger.PublicKey); !errors.Is(err, ErrMerkle) {
+	if err := nine.Verify(TrustEd25519(stranger.PublicKey)); !errors.Is(err, ErrMerkle) {
 		t.Error("another key signed it")
 	}
 	for name, change := range map[string]func(*EpochHead){
@@ -177,7 +177,7 @@ func TestEpochHeads(t *testing.T) {
 	} {
 		h := nine
 		change(&h)
-		if err := h.Verify(id.PublicKey); !errors.Is(err, ErrMerkle) {
+		if err := h.Verify(TrustEd25519(id.PublicKey)); !errors.Is(err, ErrMerkle) {
 			t.Errorf("a head with another %s: %v", name, err)
 		}
 	}

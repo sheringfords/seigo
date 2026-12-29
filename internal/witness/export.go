@@ -195,7 +195,7 @@ func (x Export) issue(d Draft) ([]byte, error) {
 			d.Observed = append(d.Observed, e.Type+" at "+e.At)
 		}
 	}
-	return Issue(x.Identity.PrivateKey, d)
+	return Issue(x.Identity.Key(), d)
 }
 
 func tenantOf(t string) string {

@@ -136,7 +136,7 @@ func (s *Server) checkIFCClearance(ctx context.Context, run store.RunRecord, tar
 	} else {
 		// Admitted before contexts were stored: the submitter's current
 		// taint still decides.
-		adm = ifcAdmission{Principal: in["_seigo_submitter"], Enforced: s.auth.Enabled()}
+		adm = ifcAdmission{Principal: in["_seigo_submitter"], Enforced: s.authEnabled()}
 	}
 	var ev ifcEvidence
 	if adm.EnvelopeSHA256 != "" || adm.ExceptionsSHA256 != "" {

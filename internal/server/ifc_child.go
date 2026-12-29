@@ -46,7 +46,7 @@ func (s *Server) identifyChild(ctx context.Context, token string, mesh *MeshIden
 	if err != nil {
 		return authPrincipal{}, false
 	}
-	enforced := s.auth.Enabled() || mesh != nil
+	enforced := s.authEnabled() || mesh != nil
 	if enforced != c.Attested {
 		return authPrincipal{}, false
 	}

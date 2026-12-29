@@ -423,7 +423,7 @@ func (s *Server) handleProofRun(w http.ResponseWriter, r *http.Request) {
 			out["inclusion"] = inc
 		}
 		if q.Get("verify") == "true" {
-			vr, chain, verr := verifyMerkleExport(*bundle, att, out["inclusion"])
+			vr, chain, verr := verifyMerkleExport(*bundle, att, out["inclusion"], s.keys)
 			if verr != nil {
 				writeJSON(w, http.StatusConflict, map[string]any{"valid": false, "error": verr.Error()})
 				return
@@ -435,7 +435,7 @@ func (s *Server) handleProofRun(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if r.URL.Query().Get("verify") == "true" {
-		vr, verr := proof.VerifyBundle(*bundle)
+		vr, verr := s.keys.VerifyBundle(*bundle, nil)
 		if verr != nil {
 			writeJSON(w, http.StatusConflict, map[string]any{"valid": false, "error": verr.Error()})
 			return
@@ -458,13 +458,14 @@ func (s *Server) handleProofRun(w http.ResponseWriter, r *http.Request) {
 
 // verifyMerkleExport verifies a bundle, its Merkle attestation and, when
 // inclusion is a proof.EventInclusion, that inclusion proof against the
-// attestation's signed epoch root.
-func verifyMerkleExport(b proof.Bundle, att proof.MerkleAttestation, inclusion any) (*proof.VerifyResult, proof.EpochChain, error) {
-	vr, err := proof.VerifyBundle(b)
+// attestation's signed epoch root. It takes the keys from the caller: the bundle
+// has a public key too, but whoever wrote the bundle chose it.
+func verifyMerkleExport(b proof.Bundle, att proof.MerkleAttestation, inclusion any, keys *proof.Keyring) (*proof.VerifyResult, proof.EpochChain, error) {
+	vr, err := keys.VerifyBundle(b, nil)
 	if err != nil {
 		return nil, proof.EpochChain{}, err
 	}
-	chain, err := proof.VerifyMerkleAttestation(b, att)
+	chain, err := proof.VerifyMerkleAttestation(b, att, keys, nil)
 	if err != nil {
 		return nil, proof.EpochChain{}, err
 	}
@@ -472,13 +473,9 @@ func verifyMerkleExport(b proof.Bundle, att proof.MerkleAttestation, inclusion a
 	if !ok {
 		return vr, chain, nil
 	}
-	pub, err := proof.ParsePublicKeyPEM(b.PublicKeyPEM)
-	if err != nil {
-		return nil, proof.EpochChain{}, err
-	}
 	for _, er := range att.Roots {
 		if er.Epoch == inc.Epoch {
-			return vr, chain, proof.VerifyEventInclusion(b.Run.RunID, er, inc, pub)
+			return vr, chain, proof.VerifyEventInclusion(b.Run.RunID, er, inc, keys)
 		}
 	}
 	return nil, proof.EpochChain{}, fmt.Errorf("event #%d is in no attested epoch", inc.Seq)

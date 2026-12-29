@@ -30,6 +30,8 @@ type site struct {
 	server *exec.Cmd
 	ended  chan struct{} // closed when server has ended
 	lose   atomic.Bool   // the target's next answer is lost
+	env    []string      // more variables for every command
+	flags  []string      // more flags for serve
 }
 
 func newSite(t *testing.T) *site {
@@ -56,8 +58,8 @@ func (s *site) start() {
 	s.t.Helper()
 	for {
 		addr := freeAddr(s.t)
-		cmd, said := exec.Command(s.bin, "serve", "--listen", addr, "--state", ".seigo"), &bytes.Buffer{}
-		cmd.Dir, cmd.Env, cmd.Stderr = s.dir, cleanEnv("SEIGO_AGENT_TOKEN=a-token", "SEIGO_OPERATOR_TOKEN=o-token"), said
+		cmd, said := exec.Command(s.bin, append([]string{"serve", "--listen", addr, "--state", ".seigo"}, s.flags...)...), &bytes.Buffer{}
+		cmd.Dir, cmd.Env, cmd.Stderr = s.dir, append(cleanEnv("SEIGO_AGENT_TOKEN=a-token", "SEIGO_OPERATOR_TOKEN=o-token"), s.env...), said
 		if err := cmd.Start(); err != nil {
 			s.t.Fatal(err)
 		}
@@ -148,13 +150,17 @@ func (s *site) save(run, what string) string {
 	return file
 }
 
-func (s *site) seigo(want int, args ...string) {
+func (s *site) seigo(want int, args ...string) string {
 	s.t.Helper()
 	cmd := exec.Command(s.bin, args...)
-	cmd.Dir, cmd.Env = s.dir, cleanEnv()
-	if out, _ := cmd.CombinedOutput(); cmd.ProcessState.ExitCode() != want {
-		s.t.Errorf("%v: exit %d, want %d\n%s", args, cmd.ProcessState.ExitCode(), want, out)
+	cmd.Dir, cmd.Env = s.dir, append(cleanEnv(), s.env...)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, _ := cmd.Output()
+	if cmd.ProcessState.ExitCode() != want {
+		s.t.Errorf("%v: exit %d, want %d\n%s%s", args, cmd.ProcessState.ExitCode(), want, out, stderr.String())
 	}
+	return string(out)
 }
 
 func (s *site) sh(script string) {

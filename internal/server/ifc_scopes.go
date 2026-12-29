@@ -356,7 +356,7 @@ func (s *Server) handleIFCScopeExit(w http.ResponseWriter, r *http.Request) {
 		tree, err := ifc.NewLabeledTree(value, plabels)
 		if err == nil {
 			var env []byte
-			if env, err = tree.Seal(s.identity.PrivateKey); err == nil {
+			if env, err = tree.Seal(s.identity.Key()); err == nil {
 				out["envelope"] = json.RawMessage(env)
 				out["envelope_header"] = base64.StdEncoding.EncodeToString(env)
 			}

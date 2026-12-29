@@ -2,7 +2,6 @@ package lease
 
 import (
 	"context"
-	"crypto/ed25519"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -212,30 +211,37 @@ func evalCaveat(c Caveat, actx AuthContext, now time.Time) error {
 	return nil
 }
 
-// VerifyOffline verifies a Lease's Ed25519 signature, expiry, scope, workload
-// binding, and caveats without contacting the store (RFC-003 §4.5). It says
-// nothing about revocation or the remaining budget: only the authority's
-// AuthorizeAndConsume does. A caller-held revocation list cannot replace it,
-// because an offline verifier cannot know that its list is the latest one.
-func VerifyOffline(l Lease, pub ed25519.PublicKey, keyID string, actx AuthContext) error {
-	if len(pub) != ed25519.PublicKeySize || (keyID != "" && l.KeyID != keyID) {
-		return ErrLeaseInvalid
-	}
+func verifySignature(l Lease, v proof.Verifier) error {
 	digest, err := leaseDigest(l)
 	if err != nil {
 		return ErrLeaseInvalid
 	}
 	sig, err := base64.StdEncoding.DecodeString(l.Signature)
-	if err != nil || !ed25519.Verify(pub, digest, sig) {
+	if err != nil || v.Verify(digest, sig) != nil {
 		return ErrLeaseInvalid
+	}
+	return nil
+}
+
+// VerifyOffline verifies a Lease's signature, expiry, scope, workload
+// binding, and caveats without contacting the store (RFC-003 §4.5). It says
+// nothing about revocation or the remaining budget: only the authority's
+// AuthorizeAndConsume does. A caller-held revocation list cannot replace it,
+// because an offline verifier cannot know that its list is the latest one.
+func VerifyOffline(l Lease, key proof.Verifier, keyID string, actx AuthContext) error {
+	if key == nil || (keyID != "" && l.KeyID != keyID) {
+		return ErrLeaseInvalid
+	}
+	if err := verifySignature(l, key); err != nil {
+		return err
 	}
 	return checkLeaseClaims(l, actx)
 }
 
 // VerifyRevocations checks the signature of a RevocationList with the issuer's
 // public key. It cannot tell whether the list is the latest one.
-func VerifyRevocations(rl RevocationList, pub ed25519.PublicKey, keyID string) error {
-	if len(pub) != ed25519.PublicKeySize || (keyID != "" && rl.IssuerKeyID != keyID) {
+func VerifyRevocations(rl RevocationList, key proof.Verifier, keyID string) error {
+	if key == nil || (keyID != "" && rl.IssuerKeyID != keyID) {
 		return ErrLeaseInvalid
 	}
 	digest, err := revocationDigest(rl)
@@ -243,7 +249,7 @@ func VerifyRevocations(rl RevocationList, pub ed25519.PublicKey, keyID string) e
 		return ErrLeaseInvalid
 	}
 	sig, err := base64.StdEncoding.DecodeString(rl.Signature)
-	if err != nil || !ed25519.Verify(pub, digest, sig) {
+	if err != nil || key.Verify(digest, sig) != nil {
 		return ErrLeaseInvalid
 	}
 	return nil
@@ -278,7 +284,7 @@ func revocationDigest(rl RevocationList) ([]byte, error) {
 // the durable lease registry (RFC-003 §4.5, Round 5 B1-H8).
 func (m *Manager) SignedRevocations() (*RevocationList, error) {
 	if m.identity == nil {
-		return nil, errors.New("lease manager requires Ed25519 identity")
+		return nil, errors.New("lease manager requires a signing identity")
 	}
 	var rl RevocationList
 	if m.rel != nil {
@@ -334,6 +340,10 @@ func (m *Manager) SignedRevocations() (*RevocationList, error) {
 	if err != nil {
 		return nil, err
 	}
-	rl.Signature = base64.StdEncoding.EncodeToString(ed25519.Sign(m.identity.PrivateKey, digest))
+	sig, err := m.identity.Sign(digest)
+	if err != nil {
+		return nil, err
+	}
+	rl.Signature = base64.StdEncoding.EncodeToString(sig)
 	return &rl, nil
 }

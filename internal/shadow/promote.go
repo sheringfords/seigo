@@ -781,7 +781,7 @@ func (p *promotion) conclude(ctx context.Context, l landed, complete bool) error
 	}
 	d, err := r.Digest()
 	if err == nil {
-		r.Signature, err = signWith(m.Identity.PrivateKey, d, nil)
+		r.Signature, err = signWith(m.Identity.Key(), d, nil)
 	}
 	if err != nil {
 		return p.unknown(err)

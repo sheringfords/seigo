@@ -157,8 +157,12 @@ A run that is not finished has no witness.
   verify. The witness is signed with the new key.
 
 What it does not show: that the target did what it said, that the effect happened
-only once, or that nothing happened that Seigo did not see. There is no list of
-revoked keys, and no way to see that a witness was withheld.
+only once, or that nothing happened that Seigo did not see. There is no way to see
+that a witness was withheld.
+
+The witness itself does not say whether its key was stolen. `seigo verify --key-history` refuses
+the witness of a key that the operator marked. With `--anchor`, `--anchor-proof` and `--bundle` it also checks
+that the events of a run are in the [anchor log](keys-and-anchors.md#check-a-run-against-the-anchor). The format has not changed: v1 is Ed25519 only.
 
 ## Mod proofs
 
