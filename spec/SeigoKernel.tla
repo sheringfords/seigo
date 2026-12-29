@@ -75,9 +75,10 @@ CONSTANTS
     MaxGen,      \* bound on lease generations (keeps the state space finite)
     Steps,       \* saga steps, of all sagas together
     DedupeRuns,  \* runs whose target dedupes on Idempotency-Key (RFC-002)
+    Callbacks,   \* runs whose caller asked for a callback
     None         \* model value: "no worker" / "no resource holder"
 
-ASSUME DedupeRuns \subseteq Runs
+ASSUME DedupeRuns \subseteq Runs /\ Callbacks \subseteq Runs
 
 RunStates == {"PENDING", "RETRYABLE_CONFLICT", "AWAITING_APPROVAL",
               "DISPATCHED", "UNCERTAIN", "REPORTED_SUCCESS", "VERIFIED",
@@ -90,6 +91,9 @@ Outcomes        == {"none", "applied", "rejected", "lost"}
 \* Reconciliation disposition of a RECONCILED run (Round 5): only
 \* CONFIRMED_PRESENT (store: "succeeded") counts as a successful effect.
 Dispositions    == {"NONE", "CONFIRMED_PRESENT", "CONFIRMED_ABSENT"}
+\* heard: the receiver has it, but its answer was lost, so it is sent again.
+\* moved: sending it changed more than the outbox.  No step may lead there.
+CallbackStates  == {"none", "queued", "heard", "answered", "moved"}
 
 (***************************************************************************)
 (* The run-level transition relation.  internal/store/statemachine.go      *)
@@ -150,6 +154,7 @@ VARIABLES
     everDispatched, \* history: r was ever claimed for dispatch
     gatedGen,       \* history: highest generation whose claim evaluated ALL gates at claim time
     firstTerminal,  \* history: first terminal state reached by r ("NONE" if none)
+    callback,       \* callback[r]: the outbox row of the last change that r's caller waits for
     stepRun,        \* stepRun[s]: the Run that a committed step s cites, or None
     comp,           \* comp[s] \in CompStates
     compSent,       \* the current compensation attempt has been sent
@@ -159,7 +164,7 @@ VARIABLES
 
 runVars  == <<state, gen, owner, held, sent, inflight, outcome, late, applied, disposition, retries, lag, keyLive>>
 gateVars == <<policyOK, needsApproval, approved, admitted, fence>>
-histVars == <<everDispatched, gatedGen, firstTerminal>>
+histVars == <<everDispatched, gatedGen, firstTerminal, callback>>
 compVars == <<stepRun, comp, compSent, compInflight, compLate, compApplied>>
 vars     == <<runVars, gateVars, histVars, compVars>>
 
@@ -168,6 +173,8 @@ vars     == <<runVars, gateVars, histVars, compVars>>
 
 \* The only way state may change: a CAS that is also a legal transition.
 \* firstTerminal records the first terminal state for TerminalImmutability.
+\* A change that ends a wait puts the callback into the outbox in the same step,
+\* as does every later one (the trigger of store migration v22).
 CAS(r, from, to) ==
     /\ state[r] = from
     /\ <<from, to>> \in LegalTransitions
@@ -175,6 +182,9 @@ CAS(r, from, to) ==
     /\ firstTerminal' = IF to \in TerminalStates /\ firstTerminal[r] = "NONE"
                            THEN [firstTerminal EXCEPT ![r] = to]
                            ELSE firstTerminal
+    /\ callback' = IF r \in Callbacks /\ (from \in {"AWAITING_APPROVAL", "UNCERTAIN"} \/ callback[r] # "none")
+                      THEN [callback EXCEPT ![r] = "queued"]
+                      ELSE callback
 
 PassedGates(r) ==
     /\ policyOK[r]
@@ -228,6 +238,7 @@ TypeOK ==
     /\ everDispatched \in [Runs -> BOOLEAN]
     /\ gatedGen \in [Runs -> 0..MaxGen]
     /\ firstTerminal \in [Runs -> TerminalStates \cup {"NONE"}]
+    /\ callback \in [Runs -> CallbackStates]
     /\ stepRun \in [Steps -> Runs \cup {None}]
     /\ comp \in [Steps -> CompStates]
     /\ compSent \in [Steps -> BOOLEAN]
@@ -257,6 +268,7 @@ Init ==
     /\ everDispatched = [r \in Runs |-> FALSE]
     /\ gatedGen = [r \in Runs |-> 0]
     /\ firstTerminal = [r \in Runs |-> "NONE"]
+    /\ callback = [r \in Runs |-> "none"]
     /\ stepRun = [s \in Steps |-> None]
     /\ comp = [s \in Steps |-> "NONE"]
     /\ compSent = [s \in Steps |-> FALSE]
@@ -633,6 +645,19 @@ CompReconcile(s) ==
     /\ UNCHANGED <<runVars, gateVars, histVars, stepRun, compInflight, compLate, compApplied>>
 
 -----------------------------------------------------------------------------
+(* Callbacks: notify.DrainCallbacks *)
+
+\* The row is sent at any time after the commit, also by another server after a
+\* crash, and again for as long as no answer arrives.
+SendCallback(r) ==
+    /\ callback[r] \in {"queued", "heard"}
+    /\ UNCHANGED <<runVars, gateVars, compVars>>  \* it looks at the outbox only
+    /\ \E next \in {"heard", "answered"} :
+          callback' = [callback EXCEPT ![r] =
+              IF <<runVars, gateVars, compVars>>' = <<runVars, gateVars, compVars>> THEN next ELSE "moved"]
+    /\ UNCHANGED <<everDispatched, gatedGen, firstTerminal>>
+
+-----------------------------------------------------------------------------
 \* Explicit terminal stutter (Round 5 B1-C3): once every run is terminal,
 \* quiescent and its compensation settled, the system may idle.  This keeps
 \* TLC's deadlock check meaningful: any OTHER state without a successor is a
@@ -663,6 +688,7 @@ Next ==
           \/ LateDeliver(r) \/ LateDrop(r) \/ ShowEffect(r) \/ KeyExpires(r)
           \/ ProbeInconclusive(r)
           \/ ProbeCommitted(r) \/ ProbeAbsentDispose(r) \/ HumanReconcile(r)
+          \/ SendCallback(r)
     \/ \E s \in Steps :
           \/ BeginComp(s) \/ CompSend(s) \/ CompDeliver(s) \/ CompLose(s)
           \/ CompLateDeliver(s) \/ CompLateDrop(s)
@@ -786,6 +812,10 @@ RateLimitAdmission == Cardinality(admitted) <= RateLimit
 \* Bounded controlled retry.
 BoundedRetry == \A r \in Runs : retries[r] <= MaxRetries
 
+\* A callback tells, and does nothing: however often it is sent, no run, no gate
+\* and no compensation changes, and the target gets no request.
+CallbackNeverMutatesEffect == \A r \in Runs : callback[r] # "moved"
+
 SafetyInvariant ==
     /\ TypeOK
     /\ NoDoubleExecution
@@ -800,6 +830,7 @@ SafetyInvariant ==
     /\ TerminalImmutability
     /\ RateLimitAdmission
     /\ BoundedRetry
+    /\ CallbackNeverMutatesEffect
 
 (* Temporal (action) properties *)
 

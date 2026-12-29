@@ -390,6 +390,7 @@ CONSTANTS
     RateLimit = 2
     MaxGen = %d
     DedupeRuns = %s
+    Callbacks = {}
     None = %q
 INVARIANT SafetyInvariant
 `, store.MaxAbsentRetries, maxGen, deduping, nobody)

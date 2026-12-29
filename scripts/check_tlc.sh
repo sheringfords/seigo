@@ -74,6 +74,7 @@ cp "$ROOT"/spec/*.tla "$ROOT"/spec/*.cfg "$SPEC"/
 
 echo "== 1. Specifications"
 expect_ok SeigoKernel "$SPEC" SeigoKernel.tla SeigoKernel.cfg
+expect_ok SeigoKernelCallback "$SPEC" SeigoKernel.tla SeigoKernelCallback.cfg
 expect_ok SeigoMultiAgent "$SPEC" SeigoMultiAgent.tla SeigoMultiAgent.cfg
 expect_ok SeigoMultiAgentFifo "$SPEC" SeigoMultiAgent.tla SeigoMultiAgentFifo.cfg
 expect_ok APPALedger "$SPEC" APPALedger.tla APPALedger.cfg
@@ -122,6 +123,8 @@ control heartbeat-ends-quiescence SeigoKernel.tla SeigoKernel.cfg 's/^Quiescent\
 control undo-sent-again SeigoKernel.tla SeigoKernelLiveUndo.cfg '/~compLate\[s\] +.. else a second undo/d' "Invariant (NoUnreconciledCompensationReplay|CompensatedIsUndone) is violated"
 control no-recovery SeigoKernel.tla SeigoKernelLive.cfg '/WF_vars\(LeaseExpire\(r\)\)/d' "Temporal properties were violated"
 control nobody-looks SeigoKernel.tla SeigoKernelLive.cfg '/WF_vars\(Look\(r\)\)/d' "Temporal properties were violated"
+control callback-sends-again SeigoKernel.tla SeigoKernelCallback.cfg "s/^    .. UNCHANGED <<runVars, gateVars, compVars>>  .*the outbox only/    \/\\\\ applied' = [applied EXCEPT ![r] = @ + 1] \/\\\\ UNCHANGED <<state, gen, owner, held, sent, inflight, outcome, late, disposition, retries, lag, keyLive, gateVars, compVars>>/" "Invariant CallbackNeverMutatesEffect is violated"
+control callback-approves SeigoKernel.tla SeigoKernelCallback.cfg "s/^    .. UNCHANGED <<runVars, gateVars, compVars>>  .*the outbox only/    \/\\\\ approved' = [approved EXCEPT ![r] = TRUE] \/\\\\ UNCHANGED <<runVars, policyOK, needsApproval, admitted, fence, compVars>>/" "Invariant CallbackNeverMutatesEffect is violated"
 control no-frontier SeigoMultiAgent.tla SeigoMultiAgent.cfg '/runEpoch\[r\] >= frontier/d' "Invariant NoReordering is violated"
 control contract-by-version SeigoMultiAgent.tla SeigoMultiAgent.cfg 's/^SameContract\(a, b\) == a = b .*/SameContract(a, b) == Announced(a) = Announced(b)/' "Invariant NoPhantomTool is violated"
 control cancelled-stays SeigoMultiAgent.tla SeigoMultiAgentLive.cfg '/WF_vars\(FailCancelled\(r\)\)/d' "Temporal properties were violated"
