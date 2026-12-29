@@ -14,7 +14,7 @@ it exercises real code paths or a model.
 
 The TLC run below was recorded for this version on the development host
 (x86_64 macOS) with TLC2 2.19 (`tla2tools.jar` v1.7.4, SHA-256
-`936a2620…1e050e88`), Temurin JRE 17, run by `scripts/check_tlc.sh`. The same
+`936a2620…1e050e88`), Temurin JRE 21, run by `scripts/check_tlc.sh`. The same
 script runs in `.github/workflows/tlc.yml` on GitHub.
 
 | Claim | Evidence | Status |
