@@ -191,6 +191,9 @@ type Witness struct {
 	// RulesDigest covers the disengagement rules and registered fixtures that
 	// were in force.
 	RulesDigest string `json:"rules_digest,omitempty"`
+	// VerifierTestsDigest covers the files that verifier_test_paths protected, in
+	// the base and so in the candidate. It is empty if nothing was protected.
+	VerifierTestsDigest string `json:"verifier_tests_digest,omitempty"`
 	// Worker is the external verifier whose attestation this rests on.
 	Worker *WorkerRef `json:"worker,omitempty"`
 	// PolicyRev covers the app's configuration and the policy of its targets.

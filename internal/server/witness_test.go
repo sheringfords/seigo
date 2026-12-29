@@ -3,6 +3,7 @@ package server
 import (
 	"crypto/ed25519"
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -137,6 +138,60 @@ func TestWitnessOfAPromotion(t *testing.T) {
 	x.Identity = stranger
 	if _, err := x.Session(w.stored(id)); err == nil {
 		t.Error("signed for the log of another server")
+	}
+}
+
+// A promotion of an app that protects its tests carries a mod proof, in the
+// witness of the session and in that of each call. It names the tests that were
+// frozen: another test file gives another digest.
+func TestModProofOfAPromotion(t *testing.T) {
+	seen := map[string]string{} // digest of the tests -> what they were
+	for name, c := range map[string]struct {
+		files  map[string]string
+		absent []string
+	}{
+		"tests":       {map[string]string{"tests/check.py": "x = 1\n"}, nil},
+		"other tests": {map[string]string{"tests/check.py": "x = 2\n"}, nil},
+		"more tests":  {map[string]string{"tests/check.py": "x = 1\n", "tests/more.py": "x = 1\n"}, nil},
+		"more paths":  {map[string]string{"tests/check.py": "x = 1\n"}, []string{"conftest.py"}},
+	} {
+		w := newShadowWorld(t)
+		w.baseFiles(c.files)
+		w.protect([]string{"test_billing.py", "tests/"}, c.absent...)
+		id := w.ready()
+		w.want(w.act("steward", id, "promote"), 200, shadow.StatePromoted)
+		s := w.stored(id)
+		raw, err := w.export().Session(s)
+		w.checkWitness(raw, err, witness.Confirmed)
+		pub := w.opts.Identity.PublicKey
+		pins := map[string]ed25519.PublicKey{witness.KeyID(pub): pub}
+		p, r, err := witness.VerifyModProof(raw, pins)
+		if err != nil || !r.Trusted {
+			t.Fatalf("%s: %+v %v\n%s", name, r, err, raw)
+		}
+		if want := []string{"api:stripe", "code:" + s.Receipt.Code.TargetRef, "database:change"}; !slices.Equal(p.CapabilityDiff.Added, want) || len(p.CapabilityDiff.Removed) != 0 {
+			t.Errorf("%s: %+v, want %v", name, p.CapabilityDiff, want)
+		}
+		if before, ok := seen[p.VerifierTestPathsDigest]; ok {
+			t.Errorf("%s and %s have the same digest", name, before)
+		}
+		seen[p.VerifierTestPathsDigest] = name
+
+		raw, err = w.exportRun(s.Receipt.API[0].RunID, s)
+		w.checkWitness(raw, err, witness.Confirmed)
+		q, r, err := witness.VerifyModProof(raw, pins)
+		if err != nil || !r.Trusted {
+			t.Fatalf("%s: the call: %+v %v", name, r, err)
+		}
+		a, _ := p.Digest()
+		if b, _ := q.Digest(); a != b {
+			t.Errorf("%s: the call has another proof than the promotion", name)
+		}
+		// The server signed the digest of the tests at the verification.
+		s.Witness.VerifierTestsDigest = strings.Repeat("0", 64)
+		if _, err := w.export().Session(s); err == nil {
+			t.Errorf("%s: exported a proof about other tests", name)
+		}
 	}
 }
 
