@@ -31,9 +31,25 @@ import (
 // Client talks to one `seigo serve`.
 type Client struct {
 	base, token string
-	// HTTP sends the requests. New sets one that follows no redirect, so that the token
-	// goes nowhere else.
+	// HTTP sends the requests. Its CheckRedirect is not used: a redirect is an error, so
+	// that neither the token nor a claim goes anywhere else.
 	HTTP *http.Client
+	// Timeout bounds each request, with its answer. It is 30 seconds if it is not set,
+	// and a settlement takes at most settleTimeout of it. It has to be longer than a
+	// claim may wait in line at the server.
+	Timeout time.Duration
+}
+
+const (
+	defaultTimeout = 30 * time.Second
+	settleTimeout  = 10 * time.Second
+)
+
+func (c *Client) timeout() time.Duration {
+	if c.Timeout > 0 {
+		return c.Timeout
+	}
+	return defaultTimeout
 }
 
 // New returns a client. token is that of the agent, or empty for a server without
@@ -46,7 +62,7 @@ func New(baseURL, token string) (*Client, error) {
 	if ip := net.ParseIP(u.Hostname()); token != "" && u.Scheme != "https" && u.Hostname() != "localhost" && (ip == nil || !ip.IsLoopback()) {
 		return nil, errors.New("seigo: a token needs https:// or a loopback address")
 	}
-	return &Client{base: u.String(), token: token, HTTP: &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}, nil
+	return &Client{base: u.String(), token: token, HTTP: &http.Client{}}, nil
 }
 
 // Effect is one kind of change at a target with worker: true.
@@ -340,13 +356,13 @@ func (c *Client) look(ctx context.Context, now *answer, probe Probe) (*answer, e
 }
 
 // settleTries is how often a settlement is sent. The server takes a repetition for what
-// it is.
+// it is. Each try has its own timeout, so an answer that never comes leaves time for the
+// next one.
 const settleTries = 4
 
 // settle records an outcome, also when the caller has left.
 func (c *Client) settle(ctx context.Context, claim *answer, outcome, reason string, result json.RawMessage) (*answer, error) {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
-	defer cancel()
+	ctx = context.WithoutCancel(ctx)
 	body := map[string]any{"dispatch_owner": claim.Owner, "dispatch_generation": claim.Generation, "outcome": outcome}
 	if reason != "" || outcome != "succeeded" {
 		if reason = cut(reason); reason == "" {
@@ -361,13 +377,9 @@ func (c *Client) settle(ctx context.Context, claim *answer, outcome, reason stri
 	var err error
 	for try := range settleTries {
 		if try > 0 {
-			select {
-			case <-ctx.Done():
-				return nil, errors.Join(err, ctx.Err())
-			case <-time.After(time.Duration(try*try) * 100 * time.Millisecond):
-			}
+			time.Sleep(time.Duration(try*try) * 100 * time.Millisecond)
 		}
-		got, err = c.post(ctx, url.PathEscape(claim.RunID)+"/settle", body)
+		got, err = c.postWithin(ctx, min(c.timeout(), settleTimeout), url.PathEscape(claim.RunID)+"/settle", body)
 		if err == nil && got.status < 500 && got.status != http.StatusTooManyRequests {
 			break
 		}
@@ -397,6 +409,12 @@ func cut(s string) string {
 const maxAnswer = 64 << 20
 
 func (c *Client) post(ctx context.Context, path string, body any) (*answer, error) {
+	return c.postWithin(ctx, c.timeout(), path, body)
+}
+
+func (c *Client) postWithin(ctx context.Context, limit time.Duration, path string, body any) (*answer, error) {
+	ctx, cancel := context.WithTimeout(ctx, limit)
+	defer cancel()
 	raw, err := json.Marshal(body)
 	if err != nil {
 		return nil, fmt.Errorf("seigo: the input is not JSON: %w", err)
@@ -410,11 +428,19 @@ func (c *Client) post(ctx context.Context, path string, body any) (*answer, erro
 	if c.token != "" {
 		req.Header.Set("Authorization", "Bearer "+c.token)
 	}
-	resp, err := c.HTTP.Do(req)
+	sender := http.Client{}
+	if c.HTTP != nil {
+		sender = *c.HTTP
+	}
+	sender.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	resp, err := sender.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("seigo: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 { // nothing in it is an answer of Seigo
+		return nil, &Error{Status: resp.StatusCode, Detail: "the server answered with a redirect, which is not followed"}
+	}
 	text, err := io.ReadAll(io.LimitReader(resp.Body, maxAnswer))
 	if err != nil {
 		return nil, fmt.Errorf("seigo: %w", err)

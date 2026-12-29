@@ -50,8 +50,11 @@ export interface EffectResult<T> {
 
 export type FailureKind = "failed" | "uncertain" | "approval" | "in_flight" | "circuit" | "denied" | "other";
 
+export declare function checkTimeout(ms: number): number;
+
 export declare function runEffect<T>(
-  post: (path: string, body: Record<string, unknown>) => Promise<{ status: number; data: Record<string, unknown> }>,
+  send: (path: string, body: Record<string, unknown>, init: RequestInit) => Promise<{ status: number; data: Record<string, unknown> }>,
+  timeout: number,
   fail: (kind: FailureKind, message: string, status: number, data: Record<string, unknown>, cause?: unknown) => Error,
   key: string,
   fn: (claim: EffectClaim) => Promise<T> | T,

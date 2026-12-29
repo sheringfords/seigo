@@ -19,7 +19,8 @@ export declare class InFlightError extends SeigoError {}
 export declare class EffectFailedError extends SeigoError {}
 
 export declare class SeigoClient {
-  constructor(baseUrl?: string, options?: { token?: string });
+  /** effectTimeoutMs bounds each request of do, with its answer. It is 30 seconds by default. */
+  constructor(baseUrl?: string, options?: { token?: string; effectTimeoutMs?: number });
   proxyPost(
     target: string,
     path: string,

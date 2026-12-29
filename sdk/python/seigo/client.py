@@ -8,6 +8,8 @@ import http.client
 import inspect
 import json
 import ipaddress
+import socket
+import threading
 from typing import Any, Awaitable, Callable, Dict, Optional
 import urllib.error
 import urllib.parse
@@ -111,6 +113,53 @@ async def _call(fn: Callable[..., Any], claim: Claim, timeout: Optional[float] =
     return out
 
 
+_SETTLE_TIMEOUT = 10.0  # seconds for each try, so that a lost answer leaves time for the next
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
+        return None  # it becomes an HTTPError with the status of the redirect
+
+
+class _Deadline(urllib.request.HTTPHandler, urllib.request.HTTPSHandler):
+    """Ends the connection when the time for the whole exchange is over. The timeout of a
+    socket begins anew with each byte, so a slow server could go on for ever."""
+
+    def __init__(self) -> None:
+        urllib.request.HTTPSHandler.__init__(self)
+        self.over = False
+        self._sock: Optional[socket.socket] = None
+        self._lock = threading.Lock()
+
+    def cut(self) -> None:
+        with self._lock:
+            self.over = True
+            if self._sock is not None:
+                try:
+                    socket.socket.shutdown(self._sock, socket.SHUT_RDWR)
+                except OSError:
+                    pass  # it is closed already
+
+    def _watch(self, kind: Any) -> Any:
+        handler = self
+
+        class Connection(kind):
+            def connect(self) -> None:
+                super().connect()
+                with handler._lock:
+                    handler._sock = self.sock
+                    if handler.over:
+                        raise TimeoutError("the time for the request is over")
+
+        return Connection
+
+    def http_open(self, req: urllib.request.Request) -> Any:
+        return self.do_open(self._watch(http.client.HTTPConnection), req)
+
+    def https_open(self, req: urllib.request.Request) -> Any:
+        return self.do_open(self._watch(http.client.HTTPSConnection), req)
+
+
 def _loopback(host: Optional[str]) -> bool:
     if host == "localhost":
         return True
@@ -125,7 +174,11 @@ class AsyncSeigoClient:
 
     ``token`` is the agent's token. Give a client an operator's token only in a
     program that no agent controls: it can approve calls. A token is not sent in
-    clear text to another machine, and not to the target of a redirect."""
+    clear text to another machine, and not to the target of a redirect.
+
+    ``timeout`` is in seconds. ``do`` follows no redirect at all, and for its requests the
+    timeout covers the whole answer. It has to be longer than a claim may wait in line at
+    the server."""
 
     def __init__(self, base_url: str = "http://127.0.0.1:7700", timeout: float = 30.0, token: Optional[str] = None):
         self.base_url = base_url.rstrip("/")
@@ -135,13 +188,13 @@ class AsyncSeigoClient:
             raise ValueError("a token needs https:// or a loopback address")
         self._token = token
 
-    def _request_sync(
+    def _prepare(
         self,
         method: str,
         path: str,
         body: Optional[Dict[str, Any]] = None,
         headers: Optional[Dict[str, str]] = None,
-    ) -> tuple[int, Dict[str, Any]]:
+    ) -> urllib.request.Request:
         url = f"{self.base_url}/{path.lstrip('/')}"
         raw = json.dumps(body).encode("utf-8") if body is not None else None
         req_headers = {"Accept": "application/json"}
@@ -153,6 +206,50 @@ class AsyncSeigoClient:
         req = urllib.request.Request(url, data=raw, headers=req_headers, method=method)
         if self._token:
             req.add_unredirected_header("Authorization", f"Bearer {self._token}")
+        return req
+
+    def _effect_sync(self, path: str, body: Dict[str, Any], limit: float) -> tuple[int, Dict[str, Any]]:
+        """Send a request about an effect. It follows no redirect, because the body may hold
+        a claim, and it ends within limit. What is no answer of Seigo is an OSError."""
+        req = self._prepare("POST", f"/v1/effects/{path}", body)
+        deadline = _Deadline()
+        timer = threading.Timer(limit, deadline.cut)
+        timer.daemon = True
+        timer.start()
+        try:
+            try:
+                resp = urllib.request.build_opener(_NoRedirect, deadline).open(req, timeout=limit)
+            except urllib.error.HTTPError as err:
+                resp = err
+            with resp:
+                status = resp.status if resp.status is not None else 0
+                if 300 <= status < 400:
+                    raise SeigoError("the server answered with a redirect, which is not followed", status=status)
+                raw = resp.read()
+        except (OSError, http.client.HTTPException) as err:
+            if deadline.over:
+                raise TimeoutError(f"no answer within {limit:g} s") from err
+            raise
+        finally:
+            timer.cancel()
+        if deadline.over:  # a body without a length just looks shorter
+            raise TimeoutError(f"no answer within {limit:g} s")
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            parsed = None
+        if not isinstance(parsed, dict):
+            raise OSError(f"HTTP {status} without a readable answer")
+        return status, parsed
+
+    def _request_sync(
+        self,
+        method: str,
+        path: str,
+        body: Optional[Dict[str, Any]] = None,
+        headers: Optional[Dict[str, str]] = None,
+    ) -> tuple[int, Dict[str, Any]]:
+        req = self._prepare(method, path, body, headers)
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
                 status = resp.status
@@ -269,12 +366,12 @@ class AsyncSeigoClient:
         if now.get("outcome") == "uncertain" and "error" not in now and probe and not now.get("target_probe"):
             try:
                 status, now = await self._look(now, probe)
-            except (OSError, http.client.HTTPException) as err:
+            except (OSError, http.client.HTTPException, SeigoError) as err:
                 raise UncertainError(f"the finding could not be recorded: {err}", run_id=claim.run_id, payload=now) from failure
         return self._effect_end(status, now, False, failure)
 
-    async def _effect(self, path: str, body: Dict[str, Any]) -> tuple[int, Dict[str, Any]]:
-        return await self._request("POST", f"/v1/effects/{path}", body)
+    async def _effect(self, path: str, body: Dict[str, Any], most: float = float("inf")) -> tuple[int, Dict[str, Any]]:
+        return await asyncio.to_thread(self._effect_sync, path, body, min(self.timeout or 30.0, most))
 
     async def _look(self, now: Dict[str, Any], probe: Callable[[Claim], Any]) -> tuple[int, Dict[str, Any]]:
         try:
@@ -294,8 +391,8 @@ class AsyncSeigoClient:
         for attempt in range(4):
             await asyncio.sleep(attempt * attempt * 0.1)
             try:
-                status, now = await self._effect(f"{got['run_id']}/settle", body)
-            except (OSError, http.client.HTTPException) as err:
+                status, now = await self._effect(f"{got['run_id']}/settle", body, _SETTLE_TIMEOUT)
+            except (OSError, http.client.HTTPException, SeigoError) as err:
                 problem = err
                 continue
             if status == 413 and body["result"] is not None:  # the outcome counts more than the value

@@ -3,7 +3,7 @@
  * TypeScript declarations live in `./seigo.d.ts` (and full TS source in `./seigo.ts`).
  */
 
-import { runEffect } from "./src/effects.mjs";
+import { checkTimeout, runEffect } from "./src/effects.mjs";
 
 export class SeigoError extends Error {
   constructor(message, status = 0, runId = undefined, payload = {}) {
@@ -72,10 +72,13 @@ const effectErrors = {
 // token is the agent's token. Give a client an operator's token only in a program
 // that no agent controls: it can approve calls. A token is not sent in clear text
 // to another machine, and fetch drops it when a redirect leaves the origin.
+// A redirect ends a request of do with an error, and so does effectTimeoutMs (30 seconds
+// by default). It has to be longer than a claim may wait in line at the server.
 export class SeigoClient {
   #token;
 
-  constructor(baseUrl = "http://127.0.0.1:7700", { token } = {}) {
+  constructor(baseUrl = "http://127.0.0.1:7700", { token, effectTimeoutMs = 30_000 } = {}) {
+    this.effectTimeoutMs = checkTimeout(effectTimeoutMs);
     this.baseUrl = baseUrl.replace(/\/+$/, "");
     const { protocol, hostname } = new URL(baseUrl);
     if (token && protocol !== "https:" && !/^(localhost|127(\.\d+){3}|\[::1\])$/.test(hostname)) {
@@ -84,12 +87,13 @@ export class SeigoClient {
     this.#token = token;
   }
 
-  async _request(method, path, body, extraHeaders = {}) {
+  async _request(method, path, body, extraHeaders = {}, init = {}) {
     const headers = { Accept: "application/json", ...extraHeaders };
     if (this.#token) headers.Authorization = `Bearer ${this.#token}`;
     if (body !== undefined) headers["Content-Type"] = "application/json";
 
     const res = await fetch(`${this.baseUrl}/${path.replace(/^\/+/, "")}`, {
+      ...init,
       method,
       headers,
       body: body !== undefined ? JSON.stringify(body) : undefined,
@@ -137,7 +141,8 @@ export class SeigoClient {
    */
   async do(key, fn, probe, effect) {
     return runEffect(
-      (path, body) => this._request("POST", `/v1/effects/${path}`, body),
+      (path, body, init) => this._request("POST", `/v1/effects/${path}`, body, {}, init),
+      this.effectTimeoutMs,
       (kind, message, status, data, cause) => {
         const err = new effectErrors[kind](message, status, data.run_id, data);
         if (cause !== undefined) err.cause = cause;

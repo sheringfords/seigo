@@ -3,7 +3,7 @@
  * Works with Node 18+, Bun, Deno, and Vercel AI SDK tool handlers.
  */
 
-import { runEffect } from "./src/effects.mjs";
+import { checkTimeout, runEffect } from "./src/effects.mjs";
 import type { EffectClaim, EffectRef, EffectResult, EffectSpec, Finding } from "./src/effects.mjs";
 
 export class SeigoError extends Error {
@@ -75,11 +75,15 @@ const effectErrors = {
 // token is the agent's token. Give a client an operator's token only in a program
 // that no agent controls: it can approve calls. A token is not sent in clear text
 // to another machine, and fetch drops it when a redirect leaves the origin.
+// A redirect ends a request of do with an error, and so does effectTimeoutMs (30 seconds
+// by default). It has to be longer than a claim may wait in line at the server.
 export class SeigoClient {
   private readonly baseUrl: string;
+  private readonly effectTimeoutMs: number;
   readonly #token?: string;
 
-  constructor(baseUrl = "http://127.0.0.1:7700", { token }: { token?: string } = {}) {
+  constructor(baseUrl = "http://127.0.0.1:7700", { token, effectTimeoutMs = 30_000 }: { token?: string; effectTimeoutMs?: number } = {}) {
+    this.effectTimeoutMs = checkTimeout(effectTimeoutMs);
     this.baseUrl = baseUrl.replace(/\/+$/, "");
     const { protocol, hostname } = new URL(baseUrl);
     if (token && protocol !== "https:" && !/^(localhost|127(\.\d+){3}|\[::1\])$/.test(hostname)) {
@@ -93,12 +97,14 @@ export class SeigoClient {
     path: string,
     body?: Record<string, unknown>,
     extraHeaders?: Record<string, string>,
+    init?: RequestInit,
   ): Promise<{ status: number; data: Record<string, unknown> }> {
     const headers: Record<string, string> = { Accept: "application/json", ...extraHeaders };
     if (this.#token) headers.Authorization = `Bearer ${this.#token}`;
     if (body !== undefined) headers["Content-Type"] = "application/json";
 
     const res = await fetch(`${this.baseUrl}/${path.replace(/^\/+/, "")}`, {
+      ...init,
       method,
       headers,
       body: body !== undefined ? JSON.stringify(body) : undefined,
@@ -156,7 +162,8 @@ export class SeigoClient {
     effect: EffectSpec,
   ): Promise<EffectResult<T>> {
     return runEffect<T>(
-      (path, body) => this.request("POST", `/v1/effects/${path}`, body),
+      (path, body, init) => this.request("POST", `/v1/effects/${path}`, body, {}, init),
+      this.effectTimeoutMs,
       (kind, message, status, data, cause) => {
         const err = new effectErrors[kind](message, status, typeof data.run_id === "string" ? data.run_id : undefined, data);
         if (cause !== undefined) (err as { cause?: unknown }).cause = cause;

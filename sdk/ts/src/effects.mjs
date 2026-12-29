@@ -1,5 +1,5 @@
 // The effects of `do`: prepare, claim, run the function, settle, and ask the probe about
-// an outcome that is unknown. post(path, body) returns {status, data}; fail(kind, text,
+// an outcome that is unknown. send(path, body, init) returns {status, data}; fail(kind, text,
 // status, data, cause) returns the error to throw.
 
 /** Throw it when it is certain that nothing changed: a transaction that was rolled back,
@@ -14,6 +14,7 @@ export class NotApplied extends Error {
 const maxReason = 1000; // bytes, which is what the server takes
 const cut = (text) => new TextDecoder().decode(new TextEncoder().encode(String(text)).slice(0, maxReason)).replace(/\uFFFD+$/, "").trim();
 const say = (err) => (err instanceof Error ? `${err.name}: ${err.message}` : String(err));
+const settleTimeout = 10_000; // ms for each try, so that a lost answer leaves time for the next
 const pause = (ms) => new Promise((done) => setTimeout(done, ms));
 
 function end(fail, { status, data }, repeated, cause) {
@@ -59,7 +60,7 @@ async function settle(post, fail, claim, outcome, reason, value) {
     await pause(attempt * attempt * 100);
     let got;
     try {
-      got = await post(`${claim.run_id}/settle`, body);
+      got = await post(`${claim.run_id}/settle`, body, settleTimeout);
     } catch (err) {
       problem = say(err);
       continue;
@@ -72,7 +73,30 @@ async function settle(post, fail, claim, outcome, reason, value) {
   throw fail("uncertain", `the outcome ${outcome} could not be recorded: ${problem}`, 0, { run_id: claim.run_id });
 }
 
-export async function runEffect(post, fail, key, fn, probe, effect) {
+/** What fetch needs for a request about an effect: the body may hold a claim, so it goes to
+ * no other server, and the signal also ends the reading of the answer. */
+export const effectInit = (limit) => ({ redirect: "manual", signal: AbortSignal.timeout(limit) });
+
+/** The timeout of a client in ms. */
+export function checkTimeout(ms) {
+  if (!Number.isFinite(ms) || ms < 1) throw new Error("effectTimeoutMs must be at least 1");
+  return Math.floor(ms);
+}
+
+// answers lets only an answer of Seigo through. A browser gives a redirect the status 0.
+const answers = (send, fail, timeout) => async (path, body, most = Infinity) => {
+  const got = await send(path, body, effectInit(Math.min(timeout, most)));
+  if (got.status === 0 || (got.status >= 300 && got.status < 400)) {
+    throw fail("other", "the server answered with a redirect, which is not followed", got.status, {});
+  }
+  if (!got.data || typeof got.data !== "object" || Array.isArray(got.data) || "raw" in got.data) {
+    throw fail("other", `HTTP ${got.status} without a readable answer`, got.status, {});
+  }
+  return got;
+};
+
+export async function runEffect(send, timeout, fail, key, fn, probe, effect) {
+  const post = answers(send, fail, timeout);
   const body = { idempotency_key: key, target: effect.target, action: effect.action, input: effect.input ?? {} };
   if (effect.resourceKey) body.resource_key = effect.resourceKey;
   if (effect.searchAttributes) body.search_attributes = effect.searchAttributes;

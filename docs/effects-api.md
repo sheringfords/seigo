@@ -94,6 +94,14 @@ Without a probe, an unknown outcome waits for `seigo reconcile`, or for the `rec
 | `ErrFailed` | `EffectFailedError` | It did not happen, and never will under this key | No. Use a new key |
 | `ErrRefused` | `PolicyDeniedError` | A policy, a grant or another check refused it | No |
 
+### Redirects and timeouts
+
+- `Do` follows no redirect. The requests hold the claim and the result, and those go to no other server. A redirect is an error.
+- Each request has a timeout, which covers the whole answer. It is 30 seconds by default. Set `Client.Timeout` in Go, `timeout` in
+  Python, or `effectTimeoutMs` in TypeScript.
+- Keep the timeout above the `queue_timeout` and `queue_wait` of the server, because a claim may wait that long.
+- `Do` sends a settlement up to four times, and waits at most 10 seconds for each answer. If none comes, the outcome is unknown.
+
 `Receipt` is a text. Keep its bytes as they are: `seigo verify --key .seigo/signing.pub receipt.json` checks them offline.
 
 ## The four calls
