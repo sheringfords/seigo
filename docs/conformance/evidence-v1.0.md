@@ -1568,14 +1568,14 @@ again for this section.
 | **A target that answers `429` or `503` with `Retry-After` gets nothing more for that run until the pause is over.** The agent is told how long to wait. | `server.TestTargetThatAsksForAPause`, `…RetryAfter` | real HTTP to a local server, SQLite | The pause is about one run, and not about the target. `seigo reconcile --auto` does not wait for it. |
 | **A version 1 file that grants one kind of thing refuses the other.** | `config.TestV1GrantsAreClosed` | unit | A file without any grant stays open, and `seigo serve` warns. |
 | **`seigo up` makes tokens only for a file that names nobody**, and does not print them. | `cmd/seigo.TestUpMakesTheFirstTokens` | the real program | |
-| **`seigo verify` tells the kinds of evidence apart** and does not believe a key inside a receipt. | `cmd/seigo.TestVerifyTellsEvidenceApart` | the real program | |
+| **`seigo verify` tells the kinds of evidence apart** and does not believe a key inside a receipt. It refuses `--require-terminal` where it cannot check it, as for the ID of a run. | `cmd/seigo.TestVerifyTellsEvidenceApart` | the real program | |
 | **The quickstart in the README works, and old commands still do.** | `cmd/seigo.TestREADMEQuickstart`, `…EveryOldCommandStillWorks`, `…HelpTiers` | the real program | The line that downloads Seigo is not run. |
 
 The new reads and writes of the store move the schedules of the simulation. `sim.TestWirelessProfileNoDoubleExecution` has other seeds for that
 reason: its control needs seeds with which an unsafe target does apply a write twice. That is so for 8 of the seeds 1 to 30, before this change and after it.
 With a safe target none of the 30 has a violation.
 
-29 mutants were added for these properties. The suite has 1,097, of which 4 need Go 1.27. `spec/` did not change, so TLC was not run
+30 mutants were added for these properties. The suite has 1,098, of which 4 need Go 1.27. `spec/` did not change, so TLC was not run
 again for this section.
 
 ## 3. Integration evidence

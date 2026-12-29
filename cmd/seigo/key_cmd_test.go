@@ -145,6 +145,11 @@ func TestVerifyTellsEvidenceApart(t *testing.T) {
 		{1, "", []string{receipts[done], "--key", otherKey(t)}},
 		{2, "", []string{receipts[done], "--require-terminal"}},
 		{2, "", []string{bundle, "--key", own, "--require-terminal"}},
+		// An ID has no receipt, so the flag is refused and not ignored.
+		{0, held, []string{held}},
+		{2, "", []string{held, "--require-terminal"}},
+		{2, "", []string{done, "--require-terminal"}},
+		{2, "", []string{"0123456789abcdef", "--require-terminal"}},
 		{0, "ok ", []string{s.write("pack.yaml", testPack, 0o600)}},
 		{2, "", []string{s.write("pack.yaml", testPack, 0o600), "--key", own}},
 		{1, "", []string{s.write("bad.yaml", strings.Replace(testPack, "absent_when: [{pointer: /data, empty: true}]", "absent_when: []", 1), 0o600)}},

@@ -568,6 +568,10 @@ func cmdVerify(args []string) int {
 			fmt.Fprintf(os.Stderr, "error: there is no file %s; --key, --key-history, --merkle and --anchor need one (seigo proof %s --format json)\n", files[0], files[0])
 			return 2
 		}
+		if *requireTerminal {
+			fmt.Fprintf(os.Stderr, "error: there is no file %s; --require-terminal needs the execution receipt, which GET /v1/runs/<run-id>/receipt answers\n", files[0])
+			return 2
+		}
 		if change.IsSessionID(files[0]) {
 			if *serverFlag == "" {
 				*serverFlag = defaultServer()

@@ -70,7 +70,7 @@ your server listens there, pass `--server http://127.0.0.1:8787`.
 | Proof bundle | nothing, but give `--key`: without it the key in the file is used | |
 | [Execution Witness](witness-v1.md) | `--key`. The exit code is 3 if no given key signed it | `seigo witness verify` |
 | Shadow receipt | one `--key` | `seigo shadow check-receipt` |
-| Execution receipt | `--key` or `--key-history`. `--require-terminal` refuses a run that has not ended | `seigo receipt verify` |
+| Execution receipt | `--key` or `--key-history`. `--require-terminal` refuses a run that has not ended. It needs the receipt: with an ID, or with other evidence, the command ends with exit code 2 | `seigo receipt verify` |
 | [Anchor log](keys-and-anchors.md) | `--key` or `--key-history` | `seigo anchor check` |
 | [Probe pack](probe-packs.md) | nothing. `seigo probe verify --attest` also signs it | `seigo probe verify` |
 

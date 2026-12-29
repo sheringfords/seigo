@@ -7117,6 +7117,10 @@ ORDER BY e.xid ASC`,
 		old: "RequireTerminal: requireTerminal,",
 		new: "RequireTerminal: false && requireTerminal,",
 		pkg: "./cmd/seigo", run: "^TestVerifyTellsEvidenceApart$"},
+	{name: "seigo verify ignores --require-terminal for an ID", invariant: "I4 (offline evidence)", file: "cmd/seigo/main.go",
+		old: "\t\tif *requireTerminal {\n",
+		new: "\t\tif false {\n",
+		pkg: "./cmd/seigo", run: "^TestVerifyTellsEvidenceApart$"},
 }
 
 func repoRoot(t *testing.T) string {
