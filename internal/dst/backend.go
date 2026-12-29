@@ -298,6 +298,14 @@ func (f *FaultyBackend) ListOpenRuns(ctx context.Context, afterID string, limit 
 	return call1(f, "ListOpenRuns", afterID, func() ([]store.RunRecord, error) { return f.inner.ListOpenRuns(ctx, afterID, limit) })
 }
 
+func (f *FaultyBackend) QueryRuns(ctx context.Context, q store.RunQuery) (store.RunPage, error) {
+	return call1(f, "QueryRuns", q.Tenant, func() (store.RunPage, error) { return f.inner.QueryRuns(ctx, q) })
+}
+
+func (f *FaultyBackend) RunAttributes(ctx context.Context, runID string) (model.Attributes, error) {
+	return call1(f, "RunAttributes", runID, func() (model.Attributes, error) { return f.inner.RunAttributes(ctx, runID) })
+}
+
 func (f *FaultyBackend) ListTenantRuns(ctx context.Context, tenant string, limit int) ([]store.RunRecord, error) {
 	return call1(f, "ListTenantRuns", tenant, func() ([]store.RunRecord, error) { return f.inner.ListTenantRuns(ctx, tenant, limit) })
 }

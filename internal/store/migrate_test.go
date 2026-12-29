@@ -210,7 +210,7 @@ func TestConcurrentOpenMigratesOnce(t *testing.T) {
 // applied changes nothing, so it does not undo what an operator changed.
 func TestPostgresOpenRunsNoDDLWhenCurrent(t *testing.T) {
 	db := postgresMigrationDB(t)
-	if err := db.exec(`DROP INDEX idx_runs_created_at`); err != nil {
+	if err := db.exec(`DROP INDEX idx_runs_newest`); err != nil {
 		t.Fatal(err)
 	}
 	b, err := db.reopen()
@@ -218,7 +218,7 @@ func TestPostgresOpenRunsNoDDLWhenCurrent(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = b.Close()
-	if n := db.count(`SELECT COUNT(*) FROM pg_indexes WHERE schemaname = current_schema() AND indexname = 'idx_runs_created_at'`); n != 0 {
+	if n := db.count(`SELECT COUNT(*) FROM pg_indexes WHERE schemaname = current_schema() AND indexname = 'idx_runs_newest'`); n != 0 {
 		t.Fatal("an applied migration ran again")
 	}
 }
@@ -234,7 +234,7 @@ func TestRunIndexesExistOnBothDatabases(t *testing.T) {
 	for q, index := range map[string]string{
 		`SELECT COUNT(*) FROM runs WHERE action_name = 'a' AND created_at >= 't'`:      "idx_runs_action_created",
 		`SELECT COUNT(*) FROM runs WHERE state = 'UNCERTAIN' AND action_name = 'a'`:    "idx_runs_state_action",
-		`SELECT id FROM runs WHERE tenant_id = 'a' ORDER BY created_at DESC LIMIT 100`: "idx_runs_tenant_created",
+		`SELECT id FROM runs WHERE tenant_id = 'a' ORDER BY created_at DESC LIMIT 100`: "idx_runs_tenant_newest",
 		selectRunSQL + openRunsIndexed + openRunStates + `'x' ORDER BY id LIMIT 500`:   "idx_runs_open",
 	} {
 		var id, parent, unused int

@@ -118,57 +118,52 @@ func (p *PostgresStore) Close() error {
 	return nil
 }
 
-func (p *PostgresStore) CreateRun(ctx context.Context, r RunRecord) error {
+// insertRun writes the row of a run and its search attributes in the transaction of
+// the caller. conflict says what happens when the row is there already; it reports
+// false if that left the row out.
+func (p *PostgresStore) insertRun(ctx context.Context, tx pgx.Tx, r RunRecord, conflict string) (bool, error) {
 	inputJSON, err := json.Marshal(r.Inputs)
 	if err != nil {
-		return err
+		return false, err
 	}
-	tenantID := r.TenantID
-	if tenantID == "" {
-		tenantID = "default"
-	}
-	_, err = p.pool.Exec(ctx, `
+	tag, err := tx.Exec(ctx, `
 INSERT INTO runs (
 	id, tenant_id, principal_id, action_name, idempotency_key, input_json, input_hash, state, dispatch_pid,
 	command_rendered, exit_code, target_output, verify_output, error_summary,
 	reconciliation_disposition, reconciliation_reason, reconciliation_actor, reconciled_at,
 	retry_count, created_at, updated_at, semantic_snapshot, total_deadline_at
-) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23)`,
-		r.ID, tenantID, r.PrincipalID, r.ActionName, r.IdempotencyKey, string(inputJSON), r.InputHash, r.State, r.DispatchPID,
+) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23)`+conflict,
+		r.ID, runTenantOr(r.TenantID), r.PrincipalID, r.ActionName, r.IdempotencyKey, string(inputJSON), r.InputHash, r.State, r.DispatchPID,
 		r.CommandRendered, r.ExitCode, r.TargetOutput, r.VerifyOutput, r.ErrorSummary,
 		r.ReconciliationDisposition, r.ReconciliationReason, r.ReconciliationActor, r.ReconciledAt,
 		r.RetryCount, r.CreatedAt, r.UpdatedAt, r.SemanticSnapshot, r.TotalDeadlineAt,
 	)
-	return err
+	if err != nil || tag.RowsAffected() != 1 {
+		return false, err
+	}
+	return true, insertAttributes(ctx, pgShadowTx{tx}, r)
+}
+
+const keepExistingRun = `
+ON CONFLICT (idempotency_key) DO NOTHING`
+
+func (p *PostgresStore) CreateRun(ctx context.Context, r RunRecord) error {
+	return pgx.BeginFunc(ctx, p.pool, func(tx pgx.Tx) error {
+		_, err := p.insertRun(ctx, tx, r, "")
+		return err
+	})
 }
 
 func (p *PostgresStore) CreateRunIfNotExists(ctx context.Context, r RunRecord) (RunRecord, bool, error) {
-	inputJSON, err := json.Marshal(r.Inputs)
-	if err != nil {
+	r.TenantID = runTenantOr(r.TenantID)
+	created := false
+	if err := pgx.BeginFunc(ctx, p.pool, func(tx pgx.Tx) (err error) {
+		created, err = p.insertRun(ctx, tx, r, keepExistingRun)
+		return err
+	}); err != nil {
 		return RunRecord{}, false, err
 	}
-	tenantID := r.TenantID
-	if tenantID == "" {
-		tenantID = "default"
-	}
-	r.TenantID = tenantID
-	tag, err := p.pool.Exec(ctx, `
-INSERT INTO runs (
-	id, tenant_id, principal_id, action_name, idempotency_key, input_json, input_hash, state, dispatch_pid,
-	command_rendered, exit_code, target_output, verify_output, error_summary,
-	reconciliation_disposition, reconciliation_reason, reconciliation_actor, reconciled_at,
-	retry_count, created_at, updated_at, semantic_snapshot, total_deadline_at
-) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23)
-ON CONFLICT (idempotency_key) DO NOTHING`,
-		r.ID, tenantID, r.PrincipalID, r.ActionName, r.IdempotencyKey, string(inputJSON), r.InputHash, r.State, r.DispatchPID,
-		r.CommandRendered, r.ExitCode, r.TargetOutput, r.VerifyOutput, r.ErrorSummary,
-		r.ReconciliationDisposition, r.ReconciliationReason, r.ReconciliationActor, r.ReconciledAt,
-		r.RetryCount, r.CreatedAt, r.UpdatedAt, r.SemanticSnapshot, r.TotalDeadlineAt,
-	)
-	if err != nil {
-		return RunRecord{}, false, err
-	}
-	if tag.RowsAffected() == 1 {
+	if created {
 		return r, true, nil
 	}
 	existing, err := p.GetRunByIdempotencyKey(ctx, r.IdempotencyKey)
@@ -184,35 +179,17 @@ func (p *PostgresStore) CreateRunWithEventIfNotExists(ctx context.Context, id *p
 	if id == nil {
 		return RunRecord{}, false, errors.New("create run with event: nil identity")
 	}
-	inputJSON, err := json.Marshal(r.Inputs)
-	if err != nil {
-		return RunRecord{}, false, err
-	}
-	if r.TenantID == "" {
-		r.TenantID = "default"
-	}
+	r.TenantID = runTenantOr(r.TenantID)
 	tx, err := p.pool.Begin(ctx)
 	if err != nil {
 		return RunRecord{}, false, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	tag, err := tx.Exec(ctx, `
-INSERT INTO runs (
-	id, tenant_id, principal_id, action_name, idempotency_key, input_json, input_hash, state, dispatch_pid,
-	command_rendered, exit_code, target_output, verify_output, error_summary,
-	reconciliation_disposition, reconciliation_reason, reconciliation_actor, reconciled_at,
-	retry_count, created_at, updated_at, semantic_snapshot, total_deadline_at
-) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23)
-ON CONFLICT (idempotency_key) DO NOTHING`,
-		r.ID, r.TenantID, r.PrincipalID, r.ActionName, r.IdempotencyKey, string(inputJSON), r.InputHash, r.State, r.DispatchPID,
-		r.CommandRendered, r.ExitCode, r.TargetOutput, r.VerifyOutput, r.ErrorSummary,
-		r.ReconciliationDisposition, r.ReconciliationReason, r.ReconciliationActor, r.ReconciledAt,
-		r.RetryCount, r.CreatedAt, r.UpdatedAt, r.SemanticSnapshot, r.TotalDeadlineAt,
-	)
+	created, err := p.insertRun(ctx, tx, r, keepExistingRun)
 	if err != nil {
 		return RunRecord{}, false, err
 	}
-	if tag.RowsAffected() != 1 {
+	if !created {
 		existing, err := scanPGRun(tx.QueryRow(ctx, pgSelectRunSQL+` WHERE idempotency_key = $1`, r.IdempotencyKey))
 		if err != nil {
 			return RunRecord{}, false, err
@@ -530,7 +507,7 @@ func (p *PostgresStore) listRuns(ctx context.Context, where string, args []any, 
 	if limit <= 0 {
 		limit = 50
 	}
-	rows, err := p.pool.Query(ctx, fmt.Sprintf("%s%s ORDER BY created_at DESC LIMIT $%d", pgSelectRunSQL, where, len(args)+1), append(args, limit)...)
+	rows, err := p.pool.Query(ctx, fmt.Sprintf("%s%s%s LIMIT $%d", pgSelectRunSQL, where, newestFirst("runs.created_at", "runs.id", pgBytewise), len(args)+1), append(args, limit)...)
 	if err != nil {
 		return nil, err
 	}
@@ -551,10 +528,10 @@ func (p *PostgresStore) CountRunsSince(ctx context.Context, actionName, sinceUTC
 	var n int
 	var err error
 	if actionName == "" {
-		err = p.pool.QueryRow(ctx, `SELECT COUNT(*) FROM runs WHERE created_at >= $1 AND state NOT IN ('PENDING', 'RETRYABLE_CONFLICT', 'FAILED')`, sinceUTC).Scan(&n)
+		err = p.pool.QueryRow(ctx, `SELECT COUNT(*) FROM runs WHERE created_at COLLATE "C" >= $1 AND state NOT IN ('PENDING', 'RETRYABLE_CONFLICT', 'FAILED')`, sinceUTC).Scan(&n)
 	} else if len(actionName) > 0 && actionName[len(actionName)-1] == '*' {
 		prefix := actionName[:len(actionName)-1]
-		err = p.pool.QueryRow(ctx, `SELECT COUNT(*) FROM runs WHERE left(action_name, length($1)) = $1 AND created_at >= $2 AND state NOT IN ('PENDING', 'RETRYABLE_CONFLICT', 'FAILED')`, prefix, sinceUTC).Scan(&n)
+		err = p.pool.QueryRow(ctx, `SELECT COUNT(*) FROM runs WHERE left(action_name, length($1)) = $1 AND created_at COLLATE "C" >= $2 AND state NOT IN ('PENDING', 'RETRYABLE_CONFLICT', 'FAILED')`, prefix, sinceUTC).Scan(&n)
 	} else {
 		err = p.pool.QueryRow(ctx, `SELECT COUNT(*) FROM runs WHERE action_name = $1 AND created_at >= $2 AND state NOT IN ('PENDING', 'RETRYABLE_CONFLICT', 'FAILED')`, actionName, sinceUTC).Scan(&n)
 	}
