@@ -208,3 +208,128 @@ func TestSweepRenewsAuthorityAfterFailover(t *testing.T) {
 		t.Fatalf("incarnation %d after another server led, %d before", after, first)
 	}
 }
+
+// A server that is stopped and started again goes on with what it issued. A copy
+// of the database that was made while it was stopped does not.
+func TestCleanRestartPreservesAuthority(t *testing.T) {
+	ctx := context.Background()
+	base, applied := phaseCUpstream(t)
+	dir, file := t.TempDir(), filepath.Join(t.TempDir(), "checkpoint.json")
+	ended := 0 // awakeables that the last start found stale
+	start := func(dir string, accept uint64) (*phaseCEnv, func()) {
+		t.Helper()
+		e, stop := openPhaseC(t, dir, base, applied, func(o *Options) {
+			gatedMod(base)(o)
+			o.Authority = authority.New(o.Store, file, nil)
+			if err := o.Authority.Start(ctx, accept); err != nil {
+				t.Fatal(err)
+			}
+		})
+		var err error
+		if ended, err = e.st.(store.RelationalStore).RetireAwakeables(ctx, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.s.Sweep(ctx, testLeadership(t, e.s.store)); err != nil {
+			t.Fatal(err)
+		}
+		return e, func() {
+			t.Helper()
+			if err := e.s.Drain(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if l, ok := testLeaders.LoadAndDelete(e.s.store); ok {
+				if err := l.(*store.Leader).Release(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := e.s.authority.Stop(ctx); err != nil {
+				t.Fatal(err)
+			}
+			stop()
+		}
+	}
+	e, stop := start(dir, 0)
+	// held returns a run that waits, with a token for it and a callback.
+	held := func(body string) (id, token string) {
+		t.Helper()
+		st, out := e.req(t, "POST", "/proxy/gated/pay", childParent, body, nil)
+		id, _ = out["run_id"].(string)
+		if st != http.StatusAccepted {
+			t.Fatalf("submit: %d %v", st, out)
+		}
+		_, out = e.req(t, "POST", "/v1/runs/"+id+"/approval-token", "operator-test-token", "", nil)
+		token, _ = out["approval_token"].(string)
+		if _, err := e.s.store.RegisterAwakeable(ctx, store.Awakeable{RunID: id, CallbackURL: "https://caller.example/hook", Now: e.s.nowUTC()}); err != nil || token == "" {
+			t.Fatal(err, out)
+		}
+		return id, token
+	}
+	approve := func(e *phaseCEnv, id, token string) (int, map[string]any) {
+		t.Helper()
+		return e.req(t, "POST", "/v1/runs/"+id+"/approve", "operator-test-token", `{"approval_token":"`+token+`"}`, nil)
+	}
+	first, firstToken := held(`{"n":1}`)
+	second, secondToken := held(`{"n":2}`)
+	l, err := e.s.leases.Issue(lease.Lease{AllowedActions: []string{"pay"}, MaxCalls: 1, ExpiresAt: time.Now().Add(time.Hour).UTC().Format(time.RFC3339Nano)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop()
+
+	copied := t.TempDir()
+	for _, name := range []string{store.DBFilename, proof.PrivateKeyFilename} {
+		raw, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(copied, name), raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	e, stop = start(dir, 0)
+	life, why := e.s.authority.Started()
+	if why != "" {
+		t.Fatalf("the incarnation ended with a clean stop: %s", why)
+	}
+	if ended != 0 {
+		t.Fatalf("%d awakeables ended with a clean stop", ended)
+	}
+	if st, out := approve(e, first, firstToken); st != http.StatusOK || applied.Load() != 1 {
+		t.Fatalf("the approval token after a clean restart: %d %v", st, out)
+	}
+	if err := e.s.leases.AuthorizeAndConsume(l, "pay", "", 0); err != nil {
+		t.Fatalf("the lease after a clean restart: %v", err)
+	}
+	// What was spent stays spent.
+	if err := e.s.leases.AuthorizeAndConsume(l, "pay", "", 0); !errors.Is(err, lease.ErrLeaseConsumed) {
+		t.Fatalf("second call of the lease: %v", err)
+	}
+	stop()
+
+	st, err := store.Open(copied)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := authority.New(st, file, nil).Start(ctx, 0); !errors.Is(err, authority.ErrRewound) {
+		t.Fatalf("the copy was served: %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	e, _ = start(copied, life.Number)
+	if next, why := e.s.authority.Started(); why == "" || next == life {
+		t.Fatalf("the copy kept incarnation %s", life)
+	}
+	if ended != 2 {
+		t.Fatalf("%d awakeables of the copy ended, want 2", ended)
+	}
+	for id, token := range map[string]string{first: firstToken, second: secondToken} {
+		if st, out := approve(e, id, token); st != http.StatusForbidden || out["error"] != "approval_token_invalid" {
+			t.Errorf("an approval token worked on the copy: %d %v", st, out)
+		}
+	}
+	if err := e.s.leases.AuthorizeAndConsume(l, "pay", "", 0); !errors.Is(err, lease.ErrLeaseSuperseded) || applied.Load() != 1 {
+		t.Errorf("a spent lease on the copy: %v, %d calls", err, applied.Load())
+	}
+}
