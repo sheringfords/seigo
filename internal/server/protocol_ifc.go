@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -10,6 +11,7 @@ import (
 	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/ifc"
 	"github.com/sheringfords/seigo/internal/protocol"
+	"github.com/sheringfords/seigo/internal/store"
 )
 
 // handleReceiptRun exports a portable Ed25519-signed RFC-006 ExecutionReceiptBundle
@@ -25,12 +27,23 @@ func (s *Server) handleReceiptRun(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	pb, err := s.engine.BuildProof(r.Context(), runID)
+	raw, err := s.receiptOf(r.Context(), *runRec)
 	if err != nil {
 		s.internalError(w, "build the receipt", err, nil)
 		return
 	}
-	redactedRun := redactRunRecord(*runRec)
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(raw)
+}
+
+// receiptOf exports the signed receipt of a run.
+func (s *Server) receiptOf(ctx context.Context, run store.RunRecord) ([]byte, error) {
+	pb, err := s.engine.BuildProof(ctx, run.ID)
+	if err != nil {
+		return nil, err
+	}
+	redactedRun := redactRunRecord(run)
 	desc := map[string]any{
 		"action":          redactedRun.ActionName,
 		"idempotency_key": redactedRun.IdempotencyKey,
@@ -46,17 +59,9 @@ func (s *Server) handleReceiptRun(w http.ResponseWriter, r *http.Request) {
 		Events: pb.Events,
 	})
 	if err != nil {
-		s.internalError(w, "build the receipt", err, nil)
-		return
+		return nil, err
 	}
-	raw, err := protocol.MarshalReceipt(receipt)
-	if err != nil {
-		s.internalError(w, "build the receipt", err, nil)
-		return
-	}
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(raw)
+	return protocol.MarshalReceipt(receipt)
 }
 
 // handleIFCIssueSession issues a server-generated RFC-004 session bound to the

@@ -299,7 +299,11 @@ type IFCConfig struct {
 // TargetConfig configures a downstream HTTP/REST or Streamable-HTTP MCP upstream
 // served by `seigo serve` under `/proxy/<name>/*` or `/mcp/<name>`.
 type TargetConfig struct {
-	BaseURL         string            `yaml:"base_url"`
+	BaseURL string `yaml:"base_url"`
+	// Worker says that Seigo sends nothing to this target. A program of your own
+	// carries out each effect, under a claim that it gets from /v1/effects. Such a
+	// target has no base_url, and allow_tools and tool_effects name its actions.
+	Worker          bool              `yaml:"worker,omitempty"`
 	Headers         map[string]string `yaml:"headers,omitempty"`
 	SecretRefs      []SecretRef       `yaml:"secret_refs,omitempty"`
 	IFC             *IFCConfig        `yaml:"ifc,omitempty"`
@@ -668,7 +672,11 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("invalid target name %q", name)
 		}
 		u, err := url.Parse(strings.TrimSpace(tgt.BaseURL))
-		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		if tgt.Worker {
+			if err := tgt.validateWorker(); err != nil {
+				return fmt.Errorf("target %q: %w", name, err)
+			}
+		} else if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 			return fmt.Errorf("target %q: invalid base_url %q (must be http:// or https:// with host)", name, redactURL(tgt.BaseURL))
 		}
 		attempt, err := tgt.attempt(tgt.Timeout)

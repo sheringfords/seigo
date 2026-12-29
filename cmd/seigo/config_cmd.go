@@ -130,7 +130,11 @@ func explain(w io.Writer, e *config.Explanation) {
 		if t.Template != "" {
 			p(" (%s)", t.Template)
 		}
-		p(" at %s\n", t.BaseURL)
+		if t.Worker {
+			p(", carried out by workers through /v1/effects\n")
+		} else {
+			p(" at %s\n", t.BaseURL)
+		}
 		p("    agents:    %s\n", list(t.Agents, "none"))
 		if t.Writes == nil {
 			p("    writes:    all routes\n")

@@ -86,7 +86,10 @@ func buildClaims(run store.RunRecord, events []proof.Event) proof.ClaimBoundary 
 		case proof.EventProbeInconclusive:
 			c.IndependentlyVerified = fmt.Sprintf("PROBE INCONCLUSIVE: %s (%s)", ev.Summary, ev.TimestampUTC)
 		case proof.EventReconciled:
-			if strings.HasPrefix(run.ReconciliationActor, "seigo-auto:") {
+			if strings.HasPrefix(run.ReconciliationActor, "caller:") {
+				c.Reconciled = fmt.Sprintf("Settled as %q by %s at %s: %s (assertion of the caller that carried it out)",
+					run.ReconciliationDisposition, run.ReconciliationActor, run.ReconciledAt, run.ReconciliationReason)
+			} else if strings.HasPrefix(run.ReconciliationActor, "seigo-auto:") {
 				c.Reconciled = fmt.Sprintf("Auto-reconciled disposition=%q by %s at %s: %s",
 					run.ReconciliationDisposition, run.ReconciliationActor, run.ReconciledAt, run.ReconciliationReason)
 			} else {

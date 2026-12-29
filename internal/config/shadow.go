@@ -640,6 +640,9 @@ func (c *Config) validateShadowApp(a ShadowApp) error {
 		if !ok {
 			return fmt.Errorf("api target %q is not configured under targets", r.Target)
 		}
+		if t.Worker {
+			return fmt.Errorf("api target %q is a worker target: a promotion sends HTTP calls", r.Target)
+		}
 		if seen[r.Target] {
 			return fmt.Errorf("api target %q is listed twice", r.Target)
 		}

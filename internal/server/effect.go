@@ -598,6 +598,9 @@ func (s *Server) dispatchApprovedProxyRun(ctx context.Context, run store.RunReco
 		}
 		defer release()
 	}
+	if workerRun(run) {
+		return &run, http.StatusConflict, errors.New("a worker carries out this run")
+	}
 	call := &proxyCall{s: s, targetName: targetName, target: target, isMCP: run.Inputs["_seigo_is_mcp"] == "true"}
 	out := s.kernel().Approve(ctx, run, call, effectkernel.Approval{By: actor, Permit: approval})
 	captured := func() (*store.RunRecord, int, error) {

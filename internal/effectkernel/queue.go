@@ -30,6 +30,9 @@ func (k *Kernel) waitForLocks(ctx context.Context, p *Proposal) (*guard.Locks, e
 		return nil, nil
 	}
 	t := p.Call.Terms(p.Run)
+	if t.PrepareOnly { // the claim waits
+		return nil, nil
+	}
 	if p.Inline == nil {
 		res, err := policy.Decide(t.Policy, t.Params, t.RequireApproval)
 		if err != nil || res.Decision != policy.DecisionAllow || config.RulesFor(t.Effect).ForceApproval {

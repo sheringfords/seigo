@@ -41,6 +41,12 @@ func (k *Kernel) admit(ctx context.Context, run store.RunRecord, call Call, req 
 	if err != nil {
 		return k.denied(ctx, run, t, err)
 	}
+	if t.PrepareOnly && (res.Decision != policy.DecisionRequireApproval || inline != nil) {
+		if run.PastTotalDeadline(k.now()) {
+			return k.Refuse(ctx, run, t.Actor, tooLate(run))
+		}
+		return k.ready(ctx, run, t)
+	}
 	why := []proof.Event{k.event(run, proof.EventAuthorized, t.Actor, t.Authorized)}
 	if res.Decision == policy.DecisionRequireApproval {
 		if inline == nil {

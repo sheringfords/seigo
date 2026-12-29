@@ -137,6 +137,13 @@ type Terms struct {
 	// ever.
 	TotalDeadline time.Duration
 
+	// PrepareOnly stops where a run would be claimed. Nothing is reserved, claimed,
+	// probed or sent.
+	PrepareOnly bool
+	// Worker says that somebody outside this process carries out the effect. Call.Send
+	// is never asked: the claim is handed over instead.
+	Worker bool
+
 	Authorized Note
 	Dispatched Note
 }
@@ -177,6 +184,8 @@ const (
 	Blocked                   // the outcome of an earlier attempt is unknown: Detail
 	Sent                      // see the state of Run
 	Lost                      // the claim was lost: another one settles the run
+	Ready                     // nothing stands in the way of a claim: see Terms.PrepareOnly
+	Granted                   // a worker has the claim now: see Terms.Worker
 )
 
 // Outcome is what a surface renders.
@@ -198,6 +207,8 @@ type Outcome struct {
 	// RetryAfter is there for an UNCERTAIN run whose target asked for a pause, if the
 	// same call can lead further after it.
 	RetryAfter time.Duration
+	// Token is the fence token of a Granted run.
+	Token string
 	// Fence is why the lock could not be committed after a success.
 	Fence error
 }

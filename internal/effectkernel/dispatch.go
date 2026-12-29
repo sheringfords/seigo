@@ -40,12 +40,18 @@ func (k *Kernel) dispatch(ctx context.Context, run store.RunRecord, claim *permi
 		details[name] = v
 	}
 	said.Details = details
+	if t.Worker {
+		said = withDetails(said, claimDetails(run, b.fence))
+	}
 	if err := claim.Use(ctx, run, k.event(run, proof.EventDispatched, t.Actor, said)); err != nil {
 		if permit.Unsent(err) {
 			return k.notSent(ctx, run, t, b, &admission.Refusal{Code: feedback.CodeClaimRefused, Detail: k.hide("use the dispatch claim", err), Cause: err})
 		}
 		_ = k.SettleBudget(b, Unknown)
 		return Outcome{Kind: Lost, Run: run, Terms: t, Err: err}
+	}
+	if t.Worker {
+		return k.handOver(run, t, b)
 	}
 	// From here on the claim protects the run in the store. Its holder has to
 	// record the outcome, also if this began in a sweep and somebody else leads now.

@@ -57,6 +57,9 @@ const (
 	// EventEffectRetryAuthorized records an RFC-002 effect-class retry of an
 	// UNCERTAIN run (read_only / idempotent) authorized WITHOUT a probe.
 	EventEffectRetryAuthorized = "effect_retry_authorized"
+	// EventOutcomeClaimed records what a caller says that it saw at the target of an
+	// UNCERTAIN run. Nobody else looked, so it is no probe.
+	EventOutcomeClaimed = "outcome_claimed"
 )
 
 // eventDomain keeps an event signature from being taken for the signature of

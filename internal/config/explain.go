@@ -49,6 +49,7 @@ type TargetSummary struct {
 	Name     string `json:"name"`
 	Template string `json:"template,omitempty"`
 	BaseURL  string `json:"base_url"`
+	Worker   bool   `json:"worker,omitempty"`
 	// Writes and Tools are nil when no allowlist is in force.
 	Writes          []string `json:"writes"`
 	Tools           []string `json:"tools"`
@@ -159,7 +160,7 @@ func Explain(path string) (*Explanation, error) {
 	}
 	for _, name := range sortedKeys(c.Targets) {
 		t := c.Targets[name]
-		s := TargetSummary{Name: name, BaseURL: redactURL(t.BaseURL), Writes: t.AllowRoutes, Tools: t.AllowTools, Effect: t.Effect, Probe: "none", ShadowOnly: c.Shadow.ExclusiveTarget(name), Agents: []string{}}
+		s := TargetSummary{Name: name, BaseURL: redactURL(t.BaseURL), Worker: t.Worker, Writes: t.AllowRoutes, Tools: t.AllowTools, Effect: t.Effect, Probe: "none", ShadowOnly: c.Shadow.ExclusiveTarget(name), Agents: []string{}}
 		if comp != nil {
 			s.Template = comp.Templates[name]
 		}
