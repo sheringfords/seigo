@@ -1085,7 +1085,7 @@ Not covered by any test:
   for a changed author there is no way to finish it, but a steward can settle it.
 - Databases that are added to the PostgreSQL cluster after a session was created
   are not checked; PostgreSQL lets every login connect to them by default.
-- Shadow copies hold unmasked production data until the session ends. Sessions
+- Shadow copies hold production data until the session ends, unmasked except for the columns under `masking` (§2.38). Sessions
   do not expire; `shadow.limits` bounds their number (§2.17).
 - PostgreSQL is cloned with `pg_dump`, not `CREATE DATABASE … TEMPLATE`, which
   needs production to have no connections. Databases with extensions that
@@ -1597,8 +1597,24 @@ again for this section.
 | **A surface is not believed** when it skips the witness, keeps no record or names no state. | `shadow.TestSurfaceIsNotBelieved`, `…UnknownSurface` | unit | Seigo notices the first two after the surface wrote. |
 | **Callers that bring one new key at the same moment all get the one run.** | `store.TestAdmissionsAtOnce` | SQLite and PostgreSQL, `-race` | On PostgreSQL one of them could get an error before. |
 
-39 mutants were added for these properties, one of which needs `SEIGO_TEST_PG_DSN`. The suite has 1,137, of which 4 need Go 1.27. For this section the 266 mutants
+39 mutants were added for these properties, one of which needs `SEIGO_TEST_PG_DSN`. The suite had 1,137 then, of which 4 need Go 1.27. For this section the 266 mutants
 of the source files that changed were run, and all were killed. The other 871 were not run again. `spec/` did not change, so TLC was not run again.
+
+### 2.38 Masked shadow copies, and managed PostgreSQL servers
+
+| Property | Tests | Environment | Gaps |
+| :--- | :--- | :--- | :--- |
+| **The agent and the verification command get a masked copy, and production keeps its rows**, from the creation of a session to its promotion. The file that the agent gets has no old value in any page. | `server.TestShadowMaskingStory`, `…StoryPostgres`, `…TemplatePostgres` | SQLite, PostgreSQL 14 and 18, the template on 18 only | The Neon provider takes the same path and has no test with masking. |
+| **Nothing that a copy derives keeps an old value**: triggers, partitions, materialized views that read each other, statistics. The schema and the state of each trigger are as before. | `shadow.TestMaskSQLite`, `…ShadowMaskingPostgres` | as above | A column with `STATISTICS 0` keeps the statistics that it had. Dead rows stay in the files of PostgreSQL, where a copy's login cannot read them. |
+| **A masking that fails leaves no copy and no session**: a missing table or column, a constraint, a wrong type, hidden rows, a rule, a large object, a short key. The error holds no value. | `shadow.TestMaskFailsClosed`, `…ShadowMaskingFailsClosedPostgres`, `…FailedMaskingLeavesNoCopy`, `server.TestShadowMaskingFailsClosed` | as above | No server was killed in the middle of a masking. The login of such a copy was given to nobody. |
+| **A `sensitive` label without a masking that covers it is refused**, when the file is loaded and again before a copy is made. Each column of a labeled table needs an entry. | `config.TestSensitiveNeedsMasking`, `…ShadowMaskingConfig`, `server.TestShadowMaskingFailsClosed` | unit; SQLite | Version 1 files ignore an unknown field, so a misspelled label is not noticed there. |
+| **Names and values of the configuration are no SQL.** | `shadow.TestMaskSQLite`, `…ShadowMaskingPostgres` (a table called `odd "t"; DROP TABLE people; --`) | as above | |
+| **`hash` and `email` give the same result in SQLite, PostgreSQL and Go**, and masked keys still join. | the same, `shadow.TestMaskingKey`, `…MaskKeysSQLite`, `…ShadowMaskingKeysPostgres` | as above | |
+| **The witness, the session and the signed event of the creation say what was masked**, and a masking that is configured later voids the session. | `server.TestShadowMaskingStory`, `…MaskingAddedLater`, `shadow.TestWrongMasking` | SQLite | The record is the word of the server, like the rest of the witness. |
+| **`managed_postgres` works for a role that is no superuser, with an unrelated database open to `PUBLIC`.** Production, and anything that `PUBLIC` can use elsewhere, still stops it. Without the mode the open database is refused. | `shadow.TestShadowManagedPostgres`, `server.TestShadowMaskingStoryPostgres`, `config.TestShadowIsolationMode` | PostgreSQL 14 and 18 on macOS | Not run on Amazon RDS or on Azure. A right that is granted after the check is not seen. |
+
+38 mutants were added for these properties, 10 of which need `SEIGO_SHADOW_PG_DSN`. The suite has 1,175, of which 4 need Go 1.27. For this section the 100 mutants
+of the source files that changed were run, and all were killed. The other 1,075 were not run again. `spec/` did not change, so TLC was not run again.
 
 ## 3. Integration evidence
 

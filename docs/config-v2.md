@@ -30,13 +30,20 @@ shadow:
         driver: postgres
         dsn_env: BILLING_DSN
         promotion_dsn_env: BILLING_APP_DSN
+        sensitive_tables: [customers]
+        masking:
+          key_env: SHADOW_MASKING_KEY
+          transforms: { customers.id: keep, customers.name: redact, customers.email: email }
         invariants:
           - { name: no negative invoice, query: "SELECT count(*) FROM invoices WHERE amount_cents < 0", equals: "0" }
 ```
 
 `shadow` has the same fields as in version 1. `database.branch` selects how the copies of a PostgreSQL
 database are made (`dump`, `pg_template` or `neon`), see
-[database changes](shadow-databases.md#how-the-copies-are-made). `driver: surface` takes [a database of another kind](shadow-databases.md#a-database-of-another-kind). `verifier_test_paths` lists the tests
+[database changes](shadow-databases.md#how-the-copies-are-made). `driver: surface` takes [a database of another kind](shadow-databases.md#a-database-of-another-kind).
+`masking` changes columns of each copy, and `sensitive: true` or `sensitive_tables` refuse a copy without it, see
+[hide sensitive columns](shadow-databases.md#hide-sensitive-columns). `isolation_mode: managed_postgres` is for
+[RDS and Azure](shadow-databases.md#a-managed-postgresql-server). `verifier_test_paths` lists the tests
 that no candidate may change, and `verifier_absent_test_paths` those that none may add, see [protected tests](shadow-rules.md#tests-that-the-candidate-cannot-change).
 
 ## Agents and operators

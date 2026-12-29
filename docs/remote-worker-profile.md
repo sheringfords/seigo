@@ -291,8 +291,8 @@ ends in `502 verifier_failed` with no witness.
 - **Network access is yours to block.** A candidate that reaches the internet
   can send away the database copy. Give the verifier no route out, and none to
   production.
-- **The database copy holds real data**, unmasked, on the verifier for the
-  length of a job.
+- **The database copy holds real data** on the verifier for the length of a job, except
+  for the columns under [`masking`](shadow-databases.md#hide-sensitive-columns).
 - **The verifier is trusted for its verdict.** Someone who controls it can
   attest that anything passed. The steward's decision, the invariants, the SQL
   and API rules and the scope checks do not depend on it: the server does those.

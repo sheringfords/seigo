@@ -173,7 +173,7 @@ itself. Run it again after each promotion that changes the schema, and from cron
   server. `clone` shares the blocks of the files until one side changes them. That needs a file system
   that can do it, such as XFS with reflinks, Btrfs or APFS. `file_copy_method: copy` makes full
   copies, also with PostgreSQL 15 to 17.
-- As with `dump`, no database of that server may be open to `PUBLIC`.
+- As with `dump`, no database of that server may be open to `PUBLIC`. The template holds production's rows as they are; `masking` changes each copy.
 - You can also make the template yourself. Its tables must belong to an ordinary role that owns no
   database, and it must have no foreign server.
 
@@ -211,6 +211,52 @@ database:
 
 The adapter is tested against a server on the same machine that answers like Neon's API, not against Neon.
 
+### A managed PostgreSQL server
+
+A login of a copy must not open any other database. PostgreSQL lets every login connect to every
+database that is open to `PUBLIC`, so by default Seigo refuses to work until all of them are closed. On Amazon RDS or
+Azure Database for PostgreSQL you may not be allowed to close them all. Say so:
+
+```yaml
+database:
+  driver: postgres
+  dsn_env: BILLING_DSN
+  isolation_mode: managed_postgres
+```
+
+Seigo never chooses this mode itself. It needs no superuser: the role of `dsn_env` needs `CREATEDB` and `CREATEROLE`. Copies are
+made with `pg_dump` and `pg_restore`. The providers `pg_template` and `neon` are refused in this mode.
+
+For each new login, before the copy is restored, Seigo checks:
+
+| Check | Default | `managed_postgres` |
+| :--- | :--- | :--- |
+| The login cannot connect to production, or to another copy | yes | yes |
+| The login cannot connect to any other database | yes | **no** |
+| The login is a member of no role | not checked | yes |
+| In each database that the login can open, it can use no table, view, `SECURITY DEFINER` routine or foreign server. Seigo connects as the login and looks. Objects of extensions do not count | not needed | yes |
+
+If a check fails, there is no copy, and the server log names the database and the object. Production itself always
+needs this, which its owner can run:
+
+```sql
+REVOKE CONNECT ON DATABASE billing FROM PUBLIC;
+GRANT CONNECT ON DATABASE billing TO billing_app;   -- each role that needs it
+```
+
+**What you give up:**
+
+- An agent can connect to the open databases. It sees their catalogs: the names of tables, roles and databases, and the source of functions.
+- Up to PostgreSQL 14, `PUBLIC` may create tables in the schema `public` there. Agents can use that to leave data for each other, or to
+  fill the disk. Run `REVOKE CREATE ON SCHEMA public FROM PUBLIC` where you can, also in `template1`.
+- Seigo checks when it makes a copy. A right that somebody grants to `PUBLIC` later is open to the agents that are at work.
+- All copies share the processors, memory and disk of production's server, as with `dump` in the default mode.
+
+If that is too much, let `dsn_env` lead to a server of its own. The report names the databases that stayed open, under
+`open_databases`, and the witness has `database_isolation`.
+
+This mode is tested with a role that is no superuser on PostgreSQL 14 and 18, but not on RDS or Azure.
+
 ### Without a copy
 
 ```yaml
@@ -228,6 +274,77 @@ This is off by default because only you know what `verify_command` reads. Withou
 database must fail without it, and not skip themselves.
 
 A session that was started with `git push` gets its first copy when it is verified, because nobody receives a login for one before.
+
+## Hide sensitive columns
+
+`masking` changes columns in every copy, for the agent and for each verification, before anybody gets its address. It
+works with SQLite and PostgreSQL and with each provider. Production is not written to.
+
+```yaml
+database:
+  driver: postgres
+  dsn_env: CRM_DSN
+  sensitive_tables: [customers]
+  masking:
+    key_env: SHADOW_MASKING_KEY       # at least 32 characters, for hash and email
+    transforms:
+      customers.id: keep
+      customers.email: email
+      customers.tax_id: hash
+      customers.phone: null
+      customers.notes: redact
+      customers.plan: { constant: basic }
+      hr.staff.salary: { constant: "0" }
+```
+
+| Transform | The column holds |
+| :--- | :--- |
+| `null` | `NULL` |
+| `redact` | `REDACTED` |
+| `hash` | 32 hexadecimal digits of an HMAC-SHA-256 of the value. They fit into a `uuid` column too |
+| `email` | `user-<24 digits of the HMAC>@example.invalid` |
+| `constant` | The value that you wrote |
+| `keep` | What production has. It says that you looked at the column |
+
+- A `NULL` stays `NULL`. So a reader still sees whether there was a value, except with `null`.
+- `hash` and `email` give the same result for the same value and key, in each table and each copy. So joins still work. Whoever has the
+  key can test guesses, so keep it like a password. No child process gets it.
+- Write names as the database has them, with capitals. A table without a schema is in `public`. A name with a dot cannot be written.
+- `table.*` takes `keep` only.
+
+**Label what is sensitive.** `sensitive_tables` labels tables, and `sensitive: true` the whole database. Then a missing decision is an
+error:
+
+- `seigo.yaml` does not load without `masking`, or without a transform other than `keep` for each labeled table.
+- A session does not start, and a verification does not run, until each column of a labeled table has an entry. A new column in production stops new sessions until you decide about it.
+- A label or a transform for a table or column that does not exist is an error too.
+
+If a transform fails, for example `null` on a `NOT NULL` column, the copy is removed and there is no session. The server log
+names the table and the reason, and no value.
+
+What Seigo does so that no old value stays:
+
+- All transforms run in one transaction, with the triggers of the copy switched off. An audit trigger would store the old value elsewhere.
+- In PostgreSQL, materialized views are filled again, and `ANALYZE` renews the statistics, which hold frequent values.
+- In SQLite, the agent's file is written anew from the masked copy, because old values stay in unused pages.
+- In PostgreSQL, a rule for `UPDATE`, a foreign table, or a row security policy that hides rows from the owner is refused. So is a large
+  object in a database with `sensitive: true`.
+
+**What masking does not cover:**
+
+- Columns that you did not name, if their table has no label. A value that is also in another column, a `tsvector` or a full-text index needs an entry there.
+- The schema: names, comments, default values, enum labels and the source of functions.
+- What the promoted code reads. It runs on production's own rows.
+- Recorded traffic for a replay. It holds answers of production: use `sensitive_fields` under `replay`.
+- The snapshot that copies are made of. It is raw, in the directory `server` of the session or in the golden template, until it is removed. Only the server opens it.
+
+A key that other tables refer to can be masked only if the reference is `ON UPDATE CASCADE`, or deferrable with the same transform on both columns.
+With a cascade, name only the column that is referred to. An invariant that reads a masked column sees the masked value on the copy.
+
+The session, the report and the witness list each masked column, its transform and the number of rows. The signed event `opened`, which comes
+before the agent gets the address, has the digest of that list. If you change `masking`, open sessions have to be created again.
+
+Use a version 2 file for this. Version 1 ignores a field that it does not know, so it does not notice `sensitve: true`.
 
 ## What a migration did
 
@@ -280,6 +397,7 @@ skips the check, or keeps no record of the session, gets `promotion_incomplete`.
 
 - The `sql` field of a change holds the text that the surface understands. It does not have to be SQL.
 - A surface takes no `invariants`, `allow_destructive`, `skip_unchanged` or `branch`. Put such checks into `Verify`.
+- It takes no `sensitive`, `sensitive_tables` or `masking` either. Mask in `Clone`.
 - It cannot be used with `verifier_url`, and a rule about SQL refuses its sessions.
 - `seigo serve` does not start if the file names a surface that the program does not have.
 
@@ -292,4 +410,4 @@ to be in a copy of this repository.
 - A PostgreSQL copy has a login of its own, with at most 16 connections. The
   timeouts on it are defaults that the agent can change. The password is not in
   PostgreSQL's log: the server gets a verifier.
-- The data is real and not masked.
+- The data is real, except for the columns under [`masking`](#hide-sensitive-columns).
