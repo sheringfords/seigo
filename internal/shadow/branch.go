@@ -142,7 +142,7 @@ func (s *Session) base() BranchBase {
 
 // copyDatabase makes a branch for s. The first one also fixes, in s, what all
 // of the session's branches are made of.
-func (m *Manager) copyDatabase(ctx context.Context, app config.ShadowApp, s *Session, use string) (*DBBranch, error) {
+func (m *Manager) copyDatabase(ctx context.Context, app config.ShadowApp, s *Session, name string) (*DBBranch, error) {
 	p, err := m.branches(app, s)
 	if err != nil {
 		return nil, err
@@ -162,7 +162,6 @@ func (m *Manager) copyDatabase(ctx context.Context, app config.ShadowApp, s *Ses
 		base.Provider, base.Place = s.Copies.Provider, s.Copies.Place
 		*s.Copies = base
 	}
-	name := m.dbName(app, s.ID, use)
 	b, err := p.Create(ctx, name, s.base())
 	if err != nil {
 		if errors.Is(err, errUnsureCopy) {

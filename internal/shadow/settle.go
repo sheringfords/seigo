@@ -66,10 +66,10 @@ func (m *Manager) SettlePromotion(ctx context.Context, c Caller, id string) (*Se
 func (p *promotion) settle(ctx context.Context) (unchanged bool, err error) {
 	m, s, w := p.m, p.s, p.s.Witness
 	if err := p.checkWitness(); err != nil {
-		return false, p.unknown(err)
+		return false, unknown(err)
 	}
 	if err := p.checkDestinations(); err != nil {
-		return false, p.unknown(err)
+		return false, unknown(err)
 	}
 	l := landed{settled: true}
 	any, complete := false, true
@@ -78,7 +78,7 @@ func (p *promotion) settle(ctx context.Context) (unchanged bool, err error) {
 	}
 	if s.Surfaces.Database && len(s.Changes) > 0 {
 		if l.database, err = p.settleDatabase(ctx, lacks); err != nil {
-			return false, p.unknown(err)
+			return false, unknown(err)
 		}
 		l.schemaTx = len(l.missing) > 0
 		any = l.database
@@ -86,7 +86,7 @@ func (p *promotion) settle(ctx context.Context) (unchanged bool, err error) {
 	if s.Surfaces.Code {
 		if s.PlannedCommit != "" {
 			if l.code, err = p.codeLanded(ctx); err != nil {
-				return false, p.unknown(err)
+				return false, unknown(err)
 			}
 		}
 		if !l.code {
@@ -100,12 +100,12 @@ func (p *promotion) settle(ctx context.Context) (unchanged bool, err error) {
 		res := CallResult{Outcome: OutcomeNotSent}
 		if s.Dispatching {
 			if res, err = m.Outcome(ctx, s.CreatedBy, s.Tenant, in); err != nil {
-				return false, p.unknown(fmt.Errorf("API call %d: %w", in.Seq, err))
+				return false, unknown(fmt.Errorf("API call %d: %w", in.Seq, err))
 			}
 		}
 		res.Seq, res.Target, res.Key = in.Seq, in.Target, in.Key
 		if res.Operation, err = in.operation(); err != nil {
-			return false, p.unknown(err)
+			return false, unknown(err)
 		}
 		any = any || res.RunID != ""
 		complete = complete && res.Outcome == OutcomeSucceeded
@@ -118,47 +118,62 @@ func (p *promotion) settle(ctx context.Context) (unchanged bool, err error) {
 	return false, p.conclude(ctx, l, complete)
 }
 
-// settleDatabase reads whether the transaction landed, and which indexes of
-// the second phase are missing.
+// settleDatabase reads whether the changes landed, and what is missing of the
+// work that follows them.
 func (p *promotion) settleDatabase(ctx context.Context, lacks func(string)) (bool, error) {
-	s, w := p.s, p.s.Witness
-	db, err := openDatabase(p.app.Database)
+	sf, err := p.m.surface(p.app, p.s)
 	if err != nil {
 		return false, err
 	}
-	conn, err := db.promotion(ctx)
+	db, err := sf.Promote(ctx, p.s.ID)
 	if err != nil {
 		return false, err
 	}
-	defer conn.close()
-	// First make sure that no earlier attempt can still commit.
-	if err := conn.begin(ctx); err != nil {
-		return false, err
+	defer db.Close()
+	digest := p.s.Witness.ChangesDigest
+	var done bool
+	var missing []string
+	if sql, ok := db.(*sqlPromotion); ok {
+		done, missing, err = sql.settle(ctx, digest)
+	} else {
+		done, err = db.Applied(ctx, digest)
 	}
-	err = conn.holdSession(ctx, s.ID)
-	conn.rollback()
-	if err != nil {
-		return false, err
-	}
-	done, err := conn.applied(ctx, s.ID, w.ChangesDigest)
 	if err != nil {
 		return false, err
 	}
 	if !done {
 		lacks("database: no change was applied")
-		return false, nil
 	}
-	if len(w.Online) == 0 {
-		return true, nil
+	for _, m := range missing {
+		lacks("database: " + m)
+	}
+	return done, nil
+}
+
+// settle is Applied for a promotion that ends as it stands. It also names the
+// indexes of the second phase that are missing.
+func (p *sqlPromotion) settle(ctx context.Context, changesDigest string) (done bool, missing []string, err error) {
+	conn, w := p.conn, p.s.Witness
+	// First make sure that no earlier attempt can still commit.
+	if err := conn.begin(ctx); err != nil {
+		return false, nil, err
+	}
+	err = conn.holdSession(ctx, p.s.ID)
+	conn.rollback()
+	if err != nil {
+		return false, nil, err
+	}
+	if done, err = conn.applied(ctx, p.s.ID, changesDigest); err != nil || !done || len(w.Online) == 0 {
+		return done, nil, err
 	}
 	have, err := conn.indexes(ctx)
 	if err != nil {
-		return false, err
+		return false, nil, err
 	}
 	for _, o := range w.Online {
 		pending, err := onlinePending(have, []OnlineIndex{o})
 		if errors.Is(err, ErrIncomplete) {
-			return false, err // it may become valid after the receipt says otherwise
+			return false, nil, err // it may become valid after the receipt says otherwise
 		}
 		if err == nil && len(pending) == 0 {
 			continue
@@ -167,9 +182,9 @@ func (p *promotion) settleDatabase(ctx context.Context, lacks func(string)) (boo
 		if o.Drop {
 			verb = "dropped"
 		}
-		lacks("database: index " + o.Index + " was not " + verb)
+		missing = append(missing, "index "+o.Index+" was not "+verb)
 	}
-	return true, nil
+	return true, missing, nil
 }
 
 // checkSettled ties the parts of a settled receipt to the session's surfaces.

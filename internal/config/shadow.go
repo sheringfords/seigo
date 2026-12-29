@@ -239,7 +239,7 @@ func ParseJSONPath(path string) ([]string, error) {
 
 // ShadowDatabase names the production database that sessions clone.
 type ShadowDatabase struct {
-	Driver string `yaml:"driver"`            // sqlite or postgres
+	Driver string `yaml:"driver"`            // sqlite, postgres or surface
 	Path   string `yaml:"path,omitempty"`    // sqlite: absolute file path
 	DSNEnv string `yaml:"dsn_env,omitempty"` // postgres: environment variable holding the DSN
 	// PromotionDSNEnv optionally names a second DSN of the same database whose
@@ -258,6 +258,33 @@ type ShadowDatabase struct {
 	// database change. Off by default: only the operator knows that
 	// verify_command does not read the copy.
 	SkipUnchanged bool `yaml:"skip_unchanged,omitempty" json:",omitempty"`
+
+	// Surface names what a program registered with shadow.RegisterSurface, for
+	// driver surface. Options are its own settings and hold no secret.
+	Surface string            `yaml:"surface,omitempty" json:",omitempty"`
+	Options map[string]string `yaml:"options,omitempty" json:",omitempty"`
+	// SurfaceSecretEnv names the environment variables that hold the
+	// credentials of the surface, so that no child process gets them.
+	SurfaceSecretEnv []string `yaml:"secret_env,omitempty" json:",omitempty"`
+}
+
+// DriverSurface is the driver of a database that is neither PostgreSQL nor SQLite.
+const DriverSurface = "surface"
+
+func (d *ShadowDatabase) validateSurface() error {
+	if !shadowSurface.MatchString(d.Surface) {
+		return errors.New("driver surface needs surface, the lower-case name that the program registered")
+	}
+	if d.Path != "" || d.DSNEnv != "" || d.PromotionDSNEnv != "" || d.PGBinDir != "" || d.Branch != nil ||
+		d.SkipUnchanged || len(d.AllowDestructive) > 0 || len(d.Invariants) > 0 {
+		return errors.New("driver surface takes surface, options and secret_env only")
+	}
+	for _, name := range d.SurfaceSecretEnv {
+		if !reconcileEnvName.MatchString(name) {
+			return errors.New("secret_env must hold names of environment variables") // do not repeat the value
+		}
+	}
+	return nil
 }
 
 // Providers of database branches.
@@ -318,7 +345,7 @@ func (b *ShadowBranch) ReadyTimeoutDuration() (time.Duration, error) {
 
 // SecretEnv lists the variables that hold the database's credentials.
 func (d *ShadowDatabase) SecretEnv() []string {
-	names := []string{d.DSNEnv, d.PromotionDSNEnv}
+	names := append([]string{d.DSNEnv, d.PromotionDSNEnv}, d.SurfaceSecretEnv...)
 	if d.Branch != nil {
 		names = append(names, d.Branch.DSNEnv, d.Branch.APIKeyEnv)
 	}
@@ -326,6 +353,7 @@ func (d *ShadowDatabase) SecretEnv() []string {
 }
 
 var (
+	shadowSurface = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,39}$`)
 	// 40 characters leave room for what Seigo appends (PostgreSQL allows 63).
 	branchTemplate = regexp.MustCompile(`^[a-z_][a-z0-9_]{0,39}$`)
 	neonID         = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
@@ -551,8 +579,18 @@ func (c *Config) validateShadowApp(a ShadowApp) error {
 				db.PromotionDSNEnv != "" && !reconcileEnvName.MatchString(db.PromotionDSNEnv) {
 				return errors.New("a postgres database needs dsn_env, the name of an environment variable (and no path); promotion_dsn_env is one too")
 			}
+		case DriverSurface:
+			if err := db.validateSurface(); err != nil {
+				return err
+			}
+			if a.VerifierURL != "" {
+				return errors.New("a database with driver surface cannot be sent to a verifier_url")
+			}
 		default:
-			return fmt.Errorf("database driver %q must be sqlite or postgres", db.Driver)
+			return fmt.Errorf("database driver %q must be sqlite, postgres or surface", db.Driver)
+		}
+		if db.Driver != DriverSurface && (db.Surface != "" || len(db.Options) > 0 || len(db.SurfaceSecretEnv) > 0) {
+			return errors.New("surface, options and secret_env need driver surface")
 		}
 		if err := db.validateBranch(); err != nil {
 			return err
@@ -562,7 +600,7 @@ func (c *Config) validateShadowApp(a ShadowApp) error {
 				return errors.New("an invariant needs a name and a query")
 			}
 		}
-		if a.Repository == "" && len(db.Invariants) == 0 && len(a.VerifyCommand) == 0 {
+		if a.Repository == "" && db.Driver != DriverSurface && len(db.Invariants) == 0 && len(a.VerifyCommand) == 0 {
 			return errors.New("a database without a repository needs invariants or a verify_command")
 		}
 	}

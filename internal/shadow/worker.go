@@ -875,7 +875,7 @@ func (k *Worker) run(ctx context.Context, o *workOrder, dir string) (*Attestatio
 			a.ExitCode = &code
 		}
 		if access.Driver != "" {
-			if err := checkUntouched(ctx, access, r, before); err != nil {
+			if err := checkUntouched(ctx, &sqlSurface{}, &Copy{Driver: access.Driver, Address: access.Database}, r, before); err != nil {
 				return nil, err
 			}
 		}

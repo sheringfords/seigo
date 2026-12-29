@@ -231,7 +231,8 @@ func (m *Manager) runVerification(ctx context.Context, app config.ShadowApp, s *
 		return r, nil, nil, nil
 	}
 	var env []string
-	var copyDB dbAccess
+	var sf Surface
+	var copied *Copy
 	if s.Surfaces.Database {
 		if w.DatabaseSkipped, err = m.noDatabaseWork(ctx, app, s, changes, w); err != nil {
 			return nil, nil, nil, err
@@ -241,23 +242,35 @@ func (m *Manager) runVerification(ctx context.Context, app config.ShadowApp, s *
 		r.DatabaseCopy = &DatabaseCopy{Skipped: "the session does not cover the database"}
 	}
 	if s.Surfaces.Database && w.DatabaseSkipped == "" {
-		p, err := m.branches(app, s)
+		name := m.dbName(app, s.ID, "verify")
+		if sf, err = m.copies(app, s); err != nil {
+			return nil, nil, nil, err
+		}
+		if err := sf.Cleanup(ctx, name); err != nil { // left by a crash
+			return nil, nil, nil, err
+		}
+		if copied, err = sf.Clone(ctx, name); err != nil {
+			return nil, nil, nil, err
+		}
+		defer func() { // discarding and promoting try again
+			ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
+			defer cancel()
+			_ = sf.Cleanup(ctx, name)
+		}()
+		if s.Copies != nil {
+			s.Copies.Ready = true
+		}
+		base := s.base()
+		r.DatabaseCopy = &DatabaseCopy{Made: true, Base: &base}
+		got, err := sf.Verify(ctx, copied, changes)
 		if err != nil {
 			return nil, nil, nil, err
 		}
-		if err := m.dropCopy(ctx, p, s, m.dbName(app, s.ID, "verify")); err != nil { // left by a crash
-			return nil, nil, nil, err
-		}
-		b, err := m.copyDatabase(ctx, app, s, "verify")
-		if err != nil {
-			return nil, nil, nil, err
-		}
-		defer func() { _ = dropBranch(context.WithoutCancel(ctx), p, b.Name) }() // cleanup tries again
-		r.DatabaseCopy = &DatabaseCopy{Made: true, Base: &b.Base}
-		if err := applyToShadow(ctx, app.Database, b.Access, changes, r, w); err != nil {
-			return nil, nil, nil, err
-		}
-		env, copyDB = b.Access.env(), b.Access
+		r.Failures = append(r.Failures, got.Failures...)
+		r.Database, r.Migration = got.Diff, got.migration
+		w.SchemaBefore, w.SchemaAfter, w.ShadowDBDigest = got.Before, got.After, got.Content
+		w.SchemaTx, w.Online = got.schemaTx, got.online
+		env = copied.access().env()
 	}
 	w.OwnersBefore = s.Owners
 	matched, err := checkRules(rules, app, changes, s.Intents, r)
@@ -273,6 +286,10 @@ func (m *Manager) runVerification(ctx context.Context, app config.ShadowApp, s *
 		return nil, nil, nil, err
 	}
 	if app.VerifierURL != "" {
+		var copyDB dbAccess
+		if copied != nil {
+			copyDB = copied.access()
+		}
 		if err := m.runOnWorker(ctx, app, s, job, !replayOnly, changes, copyDB, r, w); err != nil {
 			return nil, nil, nil, err
 		}
@@ -281,8 +298,8 @@ func (m *Manager) runVerification(ctx context.Context, app config.ShadowApp, s *
 			if err := m.runCommand(ctx, app, s, env, r, w); err != nil {
 				return nil, nil, nil, err
 			}
-			if copyDB.Driver != "" && len(app.VerifyCommand) > 0 {
-				if err := checkUntouched(ctx, copyDB, r, w.ShadowDBDigest); err != nil {
+			if copied != nil && len(app.VerifyCommand) > 0 {
+				if err := checkUntouched(ctx, sf, copied, r, w.ShadowDBDigest); err != nil {
 					return nil, nil, nil, err
 				}
 			}
@@ -449,25 +466,14 @@ func applyToShadow(ctx context.Context, cfg *config.ShadowDatabase, access dbAcc
 
 // checkUntouched fails verification when the command changed the database copy:
 // it then tested something that the recorded changes alone do not produce.
-func checkUntouched(ctx context.Context, access dbAccess, r *Report, want string) error {
-	const unreadable = "the database copy cannot be read after the verification command"
-	conn, err := access.open(ctx)
-	if err != nil {
-		r.fail(unreadable)
-		return nil
-	}
-	defer conn.close()
-	if err := conn.begin(ctx); err != nil {
-		return err
-	}
-	defer conn.rollback()
-	after, err := conn.state(ctx, true)
+func checkUntouched(ctx context.Context, sf Surface, c *Copy, r *Report, want string) error {
+	got, err := sf.Digest(ctx, c)
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
 	if err != nil {
-		r.fail(unreadable)
-	} else if got, err := after.digest(); err != nil || got != want {
+		r.fail("the database copy cannot be read after the verification command")
+	} else if got != want {
 		r.fail("the verification command changed the database copy; it must only read it, or roll back")
 	}
 	return nil

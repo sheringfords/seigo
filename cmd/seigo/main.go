@@ -35,6 +35,7 @@ import (
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/proxy"
 	"github.com/sheringfords/seigo/internal/server"
+	"github.com/sheringfords/seigo/internal/shadow"
 	"github.com/sheringfords/seigo/internal/statedir"
 	"github.com/sheringfords/seigo/internal/store"
 	"github.com/sheringfords/seigo/internal/tx"
@@ -1401,6 +1402,10 @@ func cmdServe(args []string) int {
 			fmt.Fprintln(os.Stderr, "error: invalid notification format or missing chat ID")
 			return 2
 		}
+	}
+	if err := shadow.CheckSurfaces(cfg.Shadow); err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
 	}
 	// Leases and approval tokens from before this start end here, unless the last stop
 	// was clean and the checkpoint shows that the database is as it was left.
