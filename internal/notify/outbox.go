@@ -94,16 +94,71 @@ func DrainOutbox(ctx context.Context, backend store.Backend, webhook *Webhook, m
 	nowUTC := now.UTC().Format(time.RFC3339Nano)
 	_, _ = rel.PruneWebhookOutbox(ctx, nowUTC)
 
+	return outboxDrain{claim: rel.ClaimDueWebhookOutbox, most: outboxClaimBatch, atOnce: maxConcurrency, sendFor: outboxSendFor, now: now,
+		send: func(ctx context.Context, r store.OutboxRow) error {
+			var ev Event
+			if err := json.Unmarshal([]byte(r.EventJSON), &ev); err != nil {
+				return errUndeliverable{errors.New("invalid event payload")}
+			}
+			format := Format(r.Format)
+			if format == "" {
+				format = Generic
+			}
+			return webhook.Deliver(ctx, r.URL, format, r.ChatID, ev)
+		}}.run(ctx, rel)
+}
+
+const (
+	// callbackBatch and callbackDrainFor bound what the callbacks of one sweep cost.
+	// Callers choose where they go, so some receivers are slow or gone.
+	callbackBatch       = 256
+	callbackConcurrency = 16
+	callbackSendFor     = 5 * time.Second
+	callbackDrainFor    = 10 * time.Second
+)
+
+// DrainCallbacks sends the callbacks that are due, in the way of DrainOutbox: at least
+// once each, and with the same ID each time. It reads and writes the outbox only. No
+// run is looked at or changed, whatever a receiver answers.
+func DrainCallbacks(ctx context.Context, rel store.RelationalStore, c *Callbacks, now time.Time) (int, error) {
+	ctx, cancel := context.WithTimeout(ctx, callbackDrainFor)
+	defer cancel()
+	if _, err := rel.PruneWebhookOutbox(ctx, now.UTC().Format(time.RFC3339Nano)); err != nil {
+		return 0, err
+	}
+	return outboxDrain{claim: rel.ClaimDueCallbacks, most: callbackBatch, atOnce: callbackConcurrency, sendFor: callbackSendFor, now: now,
+		send: func(ctx context.Context, r store.OutboxRow) error {
+			return c.Send(ctx, r.URL, r.ID, []byte(r.EventJSON))
+		}}.run(ctx, rel)
+}
+
+// errUndeliverable is a failure that no other attempt can mend.
+type errUndeliverable struct{ error }
+
+func (e errUndeliverable) Unwrap() error { return e.error }
+
+// outboxDrain sends the due rows of one kind.
+type outboxDrain struct {
+	claim   func(ctx context.Context, nowUTC, claimToken string, claimFor time.Duration, limit int) ([]store.OutboxRow, error)
+	send    func(ctx context.Context, r store.OutboxRow) error
+	most    int // rows in all
+	atOnce  int
+	sendFor time.Duration
+	now     time.Time
+}
+
+func (d outboxDrain) run(ctx context.Context, rel store.RelationalStore) (int, error) {
 	claimToken := make([]byte, 16)
 	if _, err := rand.Read(claimToken); err != nil {
 		return 0, err
 	}
 	token := hex.EncodeToString(claimToken)
+	nowUTC := d.now.UTC().Format(time.RFC3339Nano)
 
 	delivered := 0
-	for claimed := 0; claimed < outboxClaimBatch && ctx.Err() == nil; {
+	for claimed := 0; claimed < d.most && ctx.Err() == nil; {
 		claimedAt := time.Now()
-		rows, err := rel.ClaimDueWebhookOutbox(ctx, nowUTC, token, outboxClaimFor, min(maxConcurrency, outboxClaimBatch-claimed))
+		rows, err := d.claim(ctx, nowUTC, token, outboxClaimFor, min(d.atOnce, d.most-claimed))
 		if err != nil {
 			return delivered, err
 		}
@@ -112,12 +167,12 @@ func DrainOutbox(ctx context.Context, backend store.Backend, webhook *Webhook, m
 		}
 		claimed += len(rows)
 		// A claim that took long to arrive leaves less time to send.
-		sendCtx, cancel := context.WithDeadline(ctx, claimedAt.Add(outboxSendFor))
+		sendCtx, cancel := context.WithDeadline(ctx, claimedAt.Add(d.sendFor))
 		var ok atomic.Int64
 		var wg sync.WaitGroup
 		for _, row := range rows {
 			wg.Go(func() {
-				if deliverOutboxRow(sendCtx, rel, webhook, row, token, now) {
+				if d.deliver(sendCtx, rel, row, token) {
 					ok.Add(1)
 				}
 			})
@@ -129,11 +184,11 @@ func DrainOutbox(ctx context.Context, backend store.Backend, webhook *Webhook, m
 	return delivered, nil
 }
 
-// deliverOutboxRow sends one claimed row and records the outcome. A sweep that
-// is stopped meanwhile still records it: a delivery that is not written down
-// would be repeated. The claim token protects the row then, not the leadership.
-func deliverOutboxRow(ctx context.Context, rel store.RelationalStore, webhook *Webhook, r store.OutboxRow, token string, now time.Time) bool {
-	nowUTC := now.UTC().Format(time.RFC3339Nano)
+// deliver sends one claimed row and records the outcome. A sweep that is stopped
+// meanwhile still records it: a delivery that is not written down would be repeated.
+// The claim token protects the row then, not the leadership.
+func (d outboxDrain) deliver(ctx context.Context, rel store.RelationalStore, r store.OutboxRow, token string) bool {
+	nowUTC := d.now.UTC().Format(time.RFC3339Nano)
 	record := func(write func(context.Context) error) error {
 		recordCtx, cancel := context.WithTimeout(store.WithoutLeadership(context.WithoutCancel(ctx)), outboxRecordFor)
 		defer cancel()
@@ -150,24 +205,14 @@ func deliverOutboxRow(ctx context.Context, rel store.RelationalStore, webhook *W
 		}
 		return err
 	}
-	fail := func(nextAt, reason string, dead bool) {
-		_ = record(func(ctx context.Context) error {
-			return rel.RecordWebhookOutboxFailure(ctx, r.ID, token, nextAt, reason, nowUTC, dead)
-		})
-	}
-	var ev Event
-	if err := json.Unmarshal([]byte(r.EventJSON), &ev); err != nil {
-		fail(nowUTC, "invalid event payload", true)
-		return false
-	}
-	format := Format(r.Format)
-	if format == "" {
-		format = Generic
-	}
-	if err := webhook.Deliver(ctx, r.URL, format, r.ChatID, ev); err != nil {
+	if err := d.send(ctx, r); err != nil {
 		attempt := r.Attempts + 1
-		dead := attempt >= r.MaxAttempts && r.MaxAttempts > 0
-		fail(now.UTC().Add(outboxBackoff(attempt)).Format(time.RFC3339Nano), err.Error(), dead)
+		never := errors.As(err, new(errUndeliverable))
+		dead := never || attempt >= r.MaxAttempts && r.MaxAttempts > 0
+		nextAt := d.now.UTC().Add(outboxBackoff(attempt)).Format(time.RFC3339Nano)
+		_ = record(func(ctx context.Context) error {
+			return rel.RecordWebhookOutboxFailure(ctx, r.ID, token, nextAt, err.Error(), nowUTC, dead)
+		})
 		return false
 	}
 	return record(func(ctx context.Context) error {

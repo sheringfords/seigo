@@ -14,18 +14,19 @@ it exercises real code paths or a model.
 
 The TLC run below was recorded for this version on the development host
 (x86_64 macOS) with TLC2 2.19 (`tla2tools.jar` v1.7.4, SHA-256
-`936a2620…1e050e88`), Temurin JRE 17, run by `scripts/check_tlc.sh`. The same
+`936a2620…1e050e88`), Temurin JRE 21, run by `scripts/check_tlc.sh`. The same
 script runs in `.github/workflows/tlc.yml` on GitHub.
 
 | Claim | Evidence | Status |
 |---|---|---|
-| Run state machine safety (`spec/SeigoKernel.tla`, SHA-256 `bf9d77ee…e2c4a711`; cfg `4ce23572…d285dff1`) | TLC over `spec/SeigoKernel.cfg` (2 runs, 2 workers, MaxRetries 1, RateLimit 2, MaxGen 3, DedupeRuns {r2}, Steps {s1, s2}, which are interchangeable) | **TLC: 11,374,825 distinct states, no error** (13 invariants, 3 action properties, deadlock check on). The Go mirror counts the same number with `SEIGO_MODEL_FULL=1`. |
+| Run state machine safety (`spec/SeigoKernel.tla`, SHA-256 `0eb848fb…73fb641d`; cfg `78797c0b…8a31dd9d`) | TLC over `spec/SeigoKernel.cfg` (2 runs, 2 workers, MaxRetries 1, RateLimit 2, MaxGen 3, DedupeRuns {r2}, Steps {s1, s2}, which are interchangeable) | **TLC: 11,374,825 distinct states, no error** (14 invariants, 3 action properties, deadlock check on). The Go mirror counts the same number with `SEIGO_MODEL_FULL=1`. |
+| Callbacks (the same file): a callback is sent any number of times and never changes an effect | TLC over `spec/SeigoKernelCallback.cfg` (2 runs, 1 worker, Steps {s1}, Callbacks {r1}) | **TLC: 1,616,428 distinct states, no error** (`CallbackNeverMutatesEffect`). |
 | APPA bit ledger (`spec/APPALedger.tla`, SHA-256 `651a0482…7602210c`; cfg `501dca21…3147fd13`) | TLC over `spec/APPALedger.cfg` | **TLC: 799,849 distinct states, no error.** |
 | Multi-agent anomaly invariants (`spec/SeigoMultiAgent.tla`, SHA-256 `ffeaa2cb…6bacd354`; cfg `9c3ed5fe…3a599f01`) | TLC over `spec/SeigoMultiAgent.cfg` (3 runs of which 2 tool runs, MaxEpoch 3, MaxContract 2, MaxPolicy 1, StrictEpochGuard FALSE) | **TLC: 10,418,694 distinct states, no error.** Contracts 1 and 2 announce the same version. |
 | Lines for locks (`FifoSpec` in the same file; cfg `b218b5ff…04cfcf23`): no calls wait for each other, epochs only rise, first come is first served | TLC over `spec/SeigoMultiAgentFifo.cfg` (3 keys; 4 calls with 2 locks each, whose names make a ring; locks may end at any time) | **TLC: 463,654 distinct states, no error** (4 invariants, 1 action property, deadlock check on). |
 | Sagas (`spec/SeigoSaga.tla`, SHA-256 `138aa42f…ed53b7cd`): undo, repair of a region, pivots, retained steps, late inverses | TLC over `spec/SeigoSaga.cfg` (4 steps, a fan, one retained) and `spec/SeigoSagaPivot.cfg` (4 steps, one pivot, steps started out of order, 2 runs per step) | **TLC: 88,181 and 172,416 distinct states, no error** (8 invariants, `EndsStay`). |
 | Liveness under fairness | TLC over `SeigoKernelLive.cfg` (2 runs, 1 worker), `SeigoKernelLiveUndo.cfg` (1 run, 1 step), `SeigoSagaLive.cfg` (a chain of 3), `SeigoMultiAgentLive.cfg` (2 runs) | **No error**, 89,721, 735, 1,837 and 55,612 distinct states. What L1 to L4 and MA-L1 say, and what they assume: §2.27. |
-| Negative controls | the script removes one guard or one fairness condition of a spec at a time and requires TLC to reject it | **28 of 28 rejected**, by the invariant or the temporal property that the guard is for (`scripts/check_tlc.sh` names them). |
+| Negative controls | the script removes one guard or one fairness condition of a spec at a time and requires TLC to reject it | **30 of 30 rejected**, by the invariant or the temporal property that the guard is for (`scripts/check_tlc.sh` names them). |
 | Runtime traces are steps of the specs | 13 kernel traces (server under faults, several replicas on SQLite and PostgreSQL, commits without an answer, heartbeats that stop and approvals that never come) and 18 multi-agent traces of the server's DST, as TLA+ modules (§2.27, §2.9) | **TLC: 31 of 31 accepted**, 4 of 4 false ones rejected. |
 | Go transition tables equal the TLA+ relations | `store.TestTransitionTableMatchesTLASpec`, `tx.TestCompTransitionsMatchTLASpec`, `tx.TestSagaTablesMatchTLASpec` | Implementation check of text agreement. |
 | Go mirror of the multi-agent model | `linearize.TestMultiAgentModelExhaustive` | Default bound 2 runs (1 tool run): 184,578 states, five negative controls. `SEIGO_MODEL_FULL=1` explores the cfg bound. |
@@ -1500,7 +1501,25 @@ The suite had 876 mutants then.
 | **A page seeks in an index**, for equality, a range and the next page. | `store.TestRunQueriesSeekSQLite`, `…SeekPostgres` | the plans of both databases | PostgreSQL chooses by its statistics, so another database can get another plan. The filters without an index are in [operations](../operations.md#find-runs). |
 | **An upgrade keeps old runs**, and PostgreSQL orders them by bytes and not by its locale. | `store.TestMigrationV21KeepsOldRuns` | real, both databases | Not timed on a large database. |
 
-40 mutants were added for these properties. Two need `SEIGO_TEST_PG_DSN`. The suite has 916 mutants now.
+40 mutants were added for these properties. Two need `SEIGO_TEST_PG_DSN`. The suite had 916 mutants then.
+
+### 2.33 Waiting for a run, and callbacks
+
+| Property | Tests | Environment | Gaps |
+| :--- | :--- | :--- | :--- |
+| **A change of a run and its callback commit together or not at all.** A trigger on `runs` writes the callback, so no path to a state can leave it out. | `store.TestCallbacksOfARun`, `…CallbackCommitsWithTheChange`, `…RegistrationLosesNoChange` | real, both databases | A run that never had to wait has no callback. |
+| **An awakeable of an old incarnation announces nothing more.** Its caller gets one `awakeable.stale` with the state of the run. | `store.TestNewIncarnationRetiresAwakeables`, `…RegisterNothingForASettledRun` | real, both databases | Each start of a server makes a new incarnation, also in a rolling deployment. Callbacks that were committed before are still sent. |
+| **A wait misses no change.** The waiter registers first and reads the run after that. | `server.TestWaitLosesNoWakeUp`, `…WaitSeesAChangeBetweenItsSteps`, `…WaitOutlivesABrokenConnection` | real, with `-race`; the third ends the PostgreSQL connection of the listener | |
+| **A change on one server wakes a wait on another in under 50 ms.** | `server.TestWaitWakesAcrossServers` | two servers and one PostgreSQL on one machine: median 1.4 ms from the start of the change, longest 3.5 ms in 3 runs, and 34 ms at most with TLC and the mutation suite on the same 4 CPUs | Not measured over a network. SQLite reads every 50 ms instead. |
+| **`/wait` shows a run only to those who can read it**, has slots of its own, and ends when the server drains. | `server.TestWaitKeepsTenantsApart`, `…WaitsAreBounded`, `…ShutdownEndsWaits`, `…WaitAnswers` | real | |
+| **A callback URL must be in `callback_allowlist`** when the call comes in and at each attempt. The header never goes upstream. | `config.TestAllowsCallback`, `…CallbackAllowlistOfAFile`, `server.TestCallbackURLMustBeAllowed`, `notify.TestCallbackAsksTheListEachTime` | real, over HTTP and MCP | Below an entry that ends with a slash the caller chooses the path and the query. |
+| **A callback connects to public addresses only, and follows no redirect.** The address is judged after the name was resolved, right before the connection. | `notify.TestCallbackIsNotSentToAnAddressInside`, `…PublicAddress`, `…CallbackUsesNoProxy`, `…CallbackRefusesARedirect` | real sockets; no byte reached the server inside | The names in the tests are `localhost` and literal addresses. No name server that changes its answer was used. |
+| **Each attempt has the same body and `X-Seigo-Idempotency-Key`, and a valid Ed25519 signature.** | `notify.TestCallbackSignature`, `…CallbackIsRepeatedUnchanged`, `…CallbackDrainIsBounded` | real HTTP over TLS to a local server | Order is not kept. |
+| **A callback never makes an effect.** A storm of failed and repeated callbacks leaves one call at the target. | `server.TestCallbackStormSendsTheCallOnce`, `…RepeatedCallRegistersItsCallback`; `CallbackNeverMutatesEffect` | real; TLC. The controls `callback-sends-again` and `callback-approves` are rejected. | |
+| **A crash between the approval and the callback loses neither.** The next leader sends the callback at least once, with the same key, and the target gets the call once. | `server.TestDST_CallbackSurvivesACrashAfterTheApproval` | simulated kill before and after each write of the store, SQLite | No real process was killed between the send and its record. A lost answer is a `502` there. |
+| **An upgrade keeps old runs.** | `store.TestMigrationV22KeepsOldRuns` | real, both databases | Not timed on a large database. |
+
+60 mutants were added for these properties. Those of the PostgreSQL parts need `SEIGO_TEST_PG_DSN`. The suite has 976 mutants now.
 
 ## 3. Integration evidence
 

@@ -188,6 +188,7 @@ defines that boundary.
 | Terminal immutability | `TerminalImmutability`, `TerminalStutters` | A terminal Run never changes state again |
 | Rate-limit admission | `RateLimitAdmission` | `Cardinality(admitted) ≤ RateLimit` |
 | Bounded retry | `BoundedRetry` | Controlled retries ≤ `MaxRetries` |
+| A callback changes nothing | `CallbackNeverMutatesEffect` | However often a callback is sent, no run, gate or compensation changes and the target gets no request. Checked by TLC only (`SeigoKernelCallback.cfg`): the Go mirror has no callbacks |
 | Compensated means undone | `CompensatedIsUndone` | A step is `COMPENSATED` only when its inverse was applied once and nothing of it can still arrive |
 
 `OnlyLegalTransitions` is the action-level form of the transition table.

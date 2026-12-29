@@ -67,6 +67,8 @@ const (
 	CodeInvalidOccurrence = "invalid_occurrence"
 	// CodeInvalidAttribute refuses a call whose X-Seigo-Attr-* headers do not fit search_attributes.
 	CodeInvalidAttribute = "invalid_search_attribute"
+	// CodeInvalidCallback refuses a call whose X-Seigo-Callback-URL is not in callback_allowlist.
+	CodeInvalidCallback  = "invalid_callback_url"
 	CodeOccurrenceGap    = "occurrence_gap"
 	CodeOccurrenceOpen   = "previous_occurrence_open"
 	CodeRefused          = "refused"
@@ -128,6 +130,7 @@ var codes = map[string]entry{
 	"invalid_guard_input":  {FixCall, "The call is not valid. Nothing was sent. Correct the call."},
 	"idempotency_conflict": {FixCall, "This operation key was already used for a different call. Nothing was sent. Use a new key for a new operation."},
 	CodeInvalidAttribute:   {FixCall, "A search attribute of the call is not declared or has a value that is not valid. Nothing was sent."},
+	CodeInvalidCallback:    {FixCall, "The callback URL of the call is not allowed here. Nothing was sent. Leave it out or use one that the operator allows."},
 	CodeInvalidOccurrence:  {FixCall, "The occurrence number is not valid. Nothing was sent. It is an integer from 1, and not combined with an operation key."},
 	CodeOccurrenceGap:      {FixCall, "The previous occurrence of this call does not exist. Nothing was sent. Number the occurrences 1, 2, 3 without gaps."},
 	"invalid_taint_labels": {FixCall, "The call is not valid. Nothing was sent. Correct the call."},

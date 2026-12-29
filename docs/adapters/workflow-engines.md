@@ -94,6 +94,22 @@ const paid = await ctx.run("charge", async () => {
 These two snippets show where the calls go. They were not run against Temporal
 or Restate.
 
+## Wait without asking all the time
+
+A step whose directive is `wait` has a `run_id`. Seigo offers two ways to hear when that run goes on:
+
+- **Stay on the line.** `GET /v1/runs/{id}/wait?timeout=30s` answers as soon as the run has settled. Ask again while `settled` is `false`. This needs
+  nothing in the configuration, and works in private networks.
+- **Get a call.** Send the step with `X-Seigo-Callback-URL` set to the URL that wakes the workflow in your engine, for example its signal or awakeable. The
+  operator has to [allow it](../config-v2.md#callbacks). Most engines need a small receiver of your own in between, which checks the signature.
+
+In both cases send the same step again with the same key afterwards. Its answer has the directive and the value, and Seigo does not send the effect
+twice. Do not decide by the body of a callback alone: `FAILED` can mean that a person refused, and `settled` says nothing about success.
+
+Keep a slow timer as well, for example every 10 minutes. It covers a receiver that was down for longer than Seigo tries. A callback of the kind
+`awakeable.stale` means that a server started anew: send the step again with the header to register the URL again. See
+[operations](../operations.md#let-seigo-call).
+
 ## Evidence for the whole workflow
 
 `internal/adapters/workflow` is the reference in Go. Besides steps it has a
@@ -106,8 +122,10 @@ with another run is refused, because one of the two effects is then a duplicate.
 
 - Tested with a model of an engine that loses answers, waits and loses its
   history, not with a real engine.
-- Seigo does not run workflows, timers or retries, and offers no callback when an
-  approval arrives. The engine asks again.
+- Seigo does not run workflows, timers or retries. It tells the engine that a run
+  went on, and the engine sends the step again.
+- The helpers for steps do not set `X-Seigo-Callback-URL` and do not call `/wait`
+  yet. Add these to your own code.
 - **A misconfigured step waits.** A step that was never sent and never will be,
   because its target does not exist for example, waits like one that may have
   been. Only a person can tell them apart, so the alert on `refused` matters.

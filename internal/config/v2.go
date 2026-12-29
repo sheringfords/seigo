@@ -45,6 +45,7 @@ type v2File struct {
 	ConcurrencyMode        string            `yaml:"concurrency_mode"`
 	ConcurrencyQueue       *QueueConfig      `yaml:"concurrency_queue"`
 	SearchAttributes       map[string]string `yaml:"search_attributes"`
+	CallbackAllowlist      []string          `yaml:"callback_allowlist"`
 }
 
 // v2Principal is one agent or operator.
@@ -172,6 +173,7 @@ func compileV2(data []byte) (*Config, *compilation, error) {
 		RiskClassifierURL: f.RiskClassifierURL, RiskClassifierTimeout: f.RiskClassifierTimeout, RiskClassifierFailMode: f.RiskClassifierFailMode,
 		APPABudgetBits: f.APPABudgetBits, APPALabelBudgetBits: f.APPALabelBudgetBits, APPAExitQuantum: f.APPAExitQuantum, IFCLabels: f.IFCLabels, Overload: f.Overload,
 		ConcurrencyMode: f.ConcurrencyMode, ConcurrencyQueue: f.ConcurrencyQueue, SearchAttributes: f.SearchAttributes,
+		CallbackAllowlist: f.CallbackAllowlist,
 	}
 	comp := &compilation{Project: f.Project, Templates: map[string]string{}}
 	var errs []error

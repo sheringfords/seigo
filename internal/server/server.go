@@ -155,6 +155,8 @@ type Server struct {
 	httpClient      *http.Client // sends every request on a connection of its own
 	readClient      *http.Client // reuses connections: see clientForRead
 	limits          *overload
+	waits           *waitBus          // who waits for a run
+	callbacks       *notify.Callbacks // nil without an identity
 	nowFn           func() time.Time
 	abandon         *epoch.Coordinator
 	newRunIDFn      func() string
@@ -290,6 +292,7 @@ func New(opts Options) *Server {
 		httpClient:  httpClient,
 		readClient:  readClient,
 		limits:      newOverload(limits, queue, maxBody),
+		waits:       newWaitBus(opts.Store, limits.Waiters),
 		nowFn:       nowFn,
 		abandon:     &epoch.Coordinator{KV: opts.Store, Now: nowFn},
 		newRunIDFn:  newRunIDFn,
@@ -297,6 +300,9 @@ func New(opts Options) *Server {
 		stopping:    make(chan struct{}),
 	}
 	s.cut, s.cutOff = context.WithCancel(context.Background())
+	if opts.Identity != nil {
+		s.callbacks = notify.NewCallbacks(opts.Identity, cfg.AllowsCallback, nowFn)
+	}
 	if s.authority = opts.Authority; s.authority == nil {
 		s.authority = authority.New(opts.Store, "", nowFn)
 	}

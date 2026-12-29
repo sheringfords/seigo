@@ -91,10 +91,11 @@ to the control API and Git transfers have limits of their own. A stored call tak
 | approval | 8 | Approvals, repairs, compensations and promotions. They send calls, so a target that hangs can fill them |
 | callback | 8 | Approvals by webhook |
 | probe | 8 | `POST /v1/runs/{id}/probe` |
+| wait | 256 | `GET /v1/runs/{id}/wait`. A request holds its slot while it waits |
 | shadow | 32 | Steps that copy, change, verify, replay or discard a shadow session. Live sessions are limited as well |
 
 `/healthz`, `/v1/health`, event streams and the exit of a child scope need no slot. One caller gets at most three quarters of the data,
-approval and shadow slots. Whoever finds none waits up to 2 seconds (20 for approvals, probes and shadow steps) in a line that is
+approval, shadow and wait slots. Whoever finds none waits up to 2 seconds (20 for approvals, probes and shadow steps) in a line that is
 eight times as long as there are slots.
 
 ```yaml
@@ -103,6 +104,7 @@ overload:
   control_slots: 8          # and as many for approvals and for callbacks
   shadow_slots: 32
   probe_slots: 8
+  wait_slots: 256
   queue_wait: 2s
   body_bytes: 67108864
   body_bytes_per_caller: 8388608
@@ -192,6 +194,69 @@ What a page costs, measured in SQLite on a laptop with 200,000 runs of one tenan
 Attributes have an index. `state`, `action`, `principal` and `target` have none: Seigo reads the runs of the tenant from the newest on until the page is full. Add an
 attribute filter to make such a search fast. The indexes start with the tenant, so an operator of all tenants does not have their help: the search by a value
 took 98 ms.
+
+## Wait for a run
+
+A run that waits for a person, or whose outcome is unknown, settles later. A caller can ask for the run and stay, or let Seigo call.
+
+### Ask and stay
+
+```bash
+curl -sS -H "Authorization: Bearer $SEIGO_AGENT_TOKEN" "http://127.0.0.1:7700/v1/runs/$RUN_ID/wait?timeout=30s"
+```
+
+The answer is that of `GET /v1/runs/{id}` with `settled`. It comes when the run has settled, and at the end of the `timeout` at the latest. Read `settled`:
+if it is `false`, ask again. A server that stops also answers with `false`.
+
+- `timeout` is a duration from `0s` to `55s`. The default is `30s`. Let the client, and a proxy in front of Seigo, wait longer than that.
+- An agent can wait for its own runs, and an operator for those of the tenant. The refusals are the same as without `/wait`.
+- A run in `RETRYABLE_CONFLICT` is answered at once. It goes on only when its caller sends the call again.
+- Waiting changes nothing about the run, and never sends it.
+
+On PostgreSQL the database tells all servers when a run changes for which somebody waits. In a test with two servers on one machine, the
+answer came 1 to 4 ms after the change. If the connection for this breaks, the server reads the runs four times a second until it has another. A
+server uses one more connection while somebody waits. A pooler in transaction mode does not pass notifications on. On SQLite the server
+reads the runs 20 times a second while somebody waits.
+
+### Let Seigo call
+
+List in `seigo.yaml` where callbacks may go. See [callbacks](config-v2.md#callbacks). A call then names a URL:
+
+```
+X-Seigo-Callback-URL: https://engine.example.com/seigo/step-7
+```
+
+The header is not forwarded to the target. Seigo sends a `POST` there when the run leaves `AWAITING_APPROVAL` or `UNCERTAIN`, and at each later change:
+
+```json
+{"id": "cb:run_1f:1767225600000001:1", "kind": "run.changed", "run_id": "run_1f", "tenant_id": "acme", "state": "FAILED",
+ "previous_state": "AWAITING_APPROVAL", "settled": true, "authority_incarnation": 1767225600000001, "at": "2026-01-01T00:00:00.000000Z"}
+```
+
+What the answer to the call itself said is not repeated: a call that succeeds at once has no callback. If the call is sent again with the header, its URL
+replaces the one before.
+
+**A callback says that something changed, and no more.** Read the run with your own token for the result. A callback never sends the guarded call again.
+
+What the receiver has to do:
+
+1. Check `X-Seigo-Callback-Signature`, which is `t=<Unix seconds>,kid=<key ID>,ed25519=<base64>`. The signature is over the bytes `seigo.callback.v1`,
+   a zero byte, the value of `t`, a dot, and the body as it arrived. The key is `signing.pub` of the server. Refuse a `t` that is older than a few minutes.
+2. Look up `X-Seigo-Idempotency-Key`, which is the `id` in the body. The same callback can arrive more than once, always with the same key and the same body.
+3. Answer with a 2xx status within 5 seconds. Any other answer, a redirect too, counts as a failure.
+
+Seigo commits the callback together with the change of the run, so a crash loses neither. The leader sends what is due with each sweep, every 5 seconds.
+It tries a callback up to 20 times within a day, with pauses that grow from 2 seconds to 5 minutes. Callbacks can arrive in another order than the
+changes. `at` has the time of the change.
+
+**After a server starts, register again.** Each start of a server, and some changes of the leader, begin a new authority incarnation. The callbacks that were
+registered before end then. Every caller with a run that was still open gets one callback of the kind `awakeable.stale`, with the state that the run
+has now. If `settled` is `false`, send the same call again with the same key and the header, or use `/wait`. Callbacks for changes from before the start are still sent.
+
+A caller in a child scope cannot name a URL.
+
+**Restored copies send too.** A server on a copy of the database sends the callbacks that were pending in it. For a drill, take `callback_allowlist` out
+of the file first. Those callbacks are then given up.
 
 ## Connections to targets
 
@@ -314,7 +379,7 @@ because the log is kept, and copied again as a whole, until a checkpoint succeed
 
 ## Schema version
 
-This version has schema version 21:
+This version has schema version 22:
 
 - 16 moves shadow sessions from `kv_state` into the tables `shadow_sessions` and `shadow_session_events`, in one
   transaction. Every signed event keeps its bytes.
@@ -327,6 +392,8 @@ This version has schema version 21:
   `last_heartbeat_at`. Runs from before have none of them and go on as they were.
 - 21 adds the table `run_attributes`, and replaces two indexes of `runs` with two that also order runs of the same time. It builds them while
   Seigo starts, which takes longer the more runs there are. Runs from before have no attributes.
+- 22 adds the table `run_awakeables`, and a trigger on `runs` that writes callbacks into `webhook_outbox`. PostgreSQL holds back writers of
+  `runs` for a moment while it makes the trigger.
 
 Do not run an older server on the same database at the same time.
 

@@ -21,6 +21,8 @@ type OverloadConfig struct {
 	ShadowSlots int `yaml:"shadow_slots,omitempty"`
 	// ProbeSlots is for operators who ask a target what became of a call.
 	ProbeSlots int `yaml:"probe_slots,omitempty"`
+	// WaitSlots is for those who wait for a run with GET /v1/runs/{id}/wait.
+	WaitSlots int `yaml:"wait_slots,omitempty"`
 	// QueueWait is how long a request waits for a slot before it gets a 503. In front
 	// of approvals, probes and shadow steps, which are slow, it is ten times as long.
 	QueueWait string `yaml:"queue_wait,omitempty"`
@@ -33,14 +35,15 @@ type OverloadConfig struct {
 // Overload is an OverloadConfig with every value set.
 type Overload struct {
 	Data, Control, Shadow, Probe int
-	Wait                         time.Duration
+	Waiters                      int           // how many wait for a run
+	Wait                         time.Duration // for a slot
 	Bytes, BytesPerCaller        int64
 }
 
 // DefaultOverload fits a SQLite store. A commit that waits for the disk takes up to
 // 5 ms, there is one writer, and the last of 32 waits about 150 ms for its turn. Shadow
 // steps have as many slots, because the number of live sessions is limited as well.
-var DefaultOverload = Overload{Data: 32, Control: 8, Shadow: 32, Probe: 8, Wait: 2 * time.Second, Bytes: 64 << 20, BytesPerCaller: 8 << 20}
+var DefaultOverload = Overload{Data: 32, Control: 8, Shadow: 32, Probe: 8, Waiters: 256, Wait: 2 * time.Second, Bytes: 64 << 20, BytesPerCaller: 8 << 20}
 
 // Limits resolves the overload block.
 func (c *Config) Limits() (Overload, error) {
@@ -54,7 +57,7 @@ func (c *Config) Limits() (Overload, error) {
 		value int
 		into  *int
 	}{{"data_slots", o.DataSlots, &out.Data}, {"control_slots", o.ControlSlots, &out.Control},
-		{"shadow_slots", o.ShadowSlots, &out.Shadow}, {"probe_slots", o.ProbeSlots, &out.Probe}} {
+		{"shadow_slots", o.ShadowSlots, &out.Shadow}, {"probe_slots", o.ProbeSlots, &out.Probe}, {"wait_slots", o.WaitSlots, &out.Waiters}} {
 		if f.value < 0 || f.value > 10000 {
 			return DefaultOverload, fmt.Errorf("overload.%s %d must be 1..10000", f.name, f.value)
 		}

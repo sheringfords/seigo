@@ -141,7 +141,10 @@ INSERT INTO runs (
 	if err != nil || tag.RowsAffected() != 1 {
 		return false, err
 	}
-	return true, insertAttributes(ctx, pgShadowTx{tx}, r)
+	if err := insertAttributes(ctx, pgShadowTx{tx}, r); err != nil {
+		return true, err
+	}
+	return true, insertAwakeable(ctx, pgShadowTx{tx}, r)
 }
 
 const keepExistingRun = `

@@ -146,7 +146,7 @@ func TestChildHasNoSharedNames(t *testing.T) {
 		t.Fatalf("child read: %d %v", st, out)
 	}
 	before := applied.Load()
-	for _, h := range childForbiddenHeaders {
+	for _, h := range append([]string{"X-Seigo-Callback-URL"}, childForbiddenHeaders...) {
 		for path, body := range map[string]string{"/proxy/crm/x": `{"n":1}`, "/mcp/crm": `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"pay","arguments":{"n":1}}}`} {
 			st, out := e.req(t, "POST", path, child, body, map[string]string{h: "7"})
 			wantDeny(t, st, out, "child_scope_forbidden")

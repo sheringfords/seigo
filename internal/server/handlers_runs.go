@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"net/http"
 	"strconv"
@@ -19,9 +20,16 @@ import (
 )
 
 func (s *Server) handleGetRun(w http.ResponseWriter, r *http.Request) {
-	principal, ok := s.requireRole(w, r, RoleAgent)
+	if principal, run, ok := s.runToShow(w, r); ok {
+		s.showRun(w, r, principal, run, nil)
+	}
+}
+
+// runToShow finds the run of the path that the caller may see. It writes the refusal.
+func (s *Server) runToShow(w http.ResponseWriter, r *http.Request) (principal authPrincipal, run *store.RunRecord, ok bool) {
+	principal, ok = s.requireRole(w, r, RoleAgent)
 	if !ok {
-		return
+		return principal, nil, false
 	}
 	id := r.PathValue("id")
 	// Observational read-only lookup: never mutates or falsely crashes an active DISPATCHED run.
@@ -29,19 +37,24 @@ func (s *Server) handleGetRun(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeJSON(w, http.StatusNotFound, map[string]any{"error": "run not found"})
-			return
+			return principal, nil, false
 		}
 		s.internalError(w, "read the run", err, nil)
-		return
+		return principal, nil, false
 	}
 	if !s.canAccessRun(principal, *run) {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "run not found"})
-		return
+		return principal, nil, false
 	}
 	if principal.Enforced && principal.Role == RoleAgent && run.Inputs["_seigo_submitter"] != principal.Principal {
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden: agents may only inspect their own runs"})
-		return
+		return principal, nil, false
 	}
+	return principal, run, true
+}
+
+// showRun answers with a run of runToShow, its events, and extra.
+func (s *Server) showRun(w http.ResponseWriter, r *http.Request, principal authPrincipal, run *store.RunRecord, extra map[string]any) {
 	events, err := s.store.ListEvents(r.Context(), run.ID)
 	if err != nil {
 		s.internalError(w, "read the run", err, nil)
@@ -57,10 +70,9 @@ func (s *Server) handleGetRun(w http.ResponseWriter, r *http.Request) {
 		s.internalError(w, "read the run", err, nil)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"run":    redactRunRecord(*run),
-		"events": redactEvents(events),
-	})
+	body := map[string]any{"run": redactRunRecord(*run), "events": redactEvents(events)}
+	maps.Copy(body, extra)
+	writeJSON(w, http.StatusOK, body)
 }
 
 func (s *Server) handleApproveRun(w http.ResponseWriter, r *http.Request) {

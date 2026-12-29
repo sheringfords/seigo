@@ -306,6 +306,14 @@ func (f *FaultyBackend) RunAttributes(ctx context.Context, runID string) (model.
 	return call1(f, "RunAttributes", runID, func() (model.Attributes, error) { return f.inner.RunAttributes(ctx, runID) })
 }
 
+func (f *FaultyBackend) RegisterAwakeable(ctx context.Context, a store.Awakeable) (string, error) {
+	return call1(f, "RegisterAwakeable", a.RunID, func() (string, error) { return f.inner.RegisterAwakeable(ctx, a) })
+}
+
+func (f *FaultyBackend) RunStates(ctx context.Context, ids []string) (map[string]string, error) {
+	return call1(f, "RunStates", fmt.Sprint(len(ids)), func() (map[string]string, error) { return f.inner.RunStates(ctx, ids) })
+}
+
 func (f *FaultyBackend) ListTenantRuns(ctx context.Context, tenant string, limit int) ([]store.RunRecord, error) {
 	return call1(f, "ListTenantRuns", tenant, func() ([]store.RunRecord, error) { return f.inner.ListTenantRuns(ctx, tenant, limit) })
 }

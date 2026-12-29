@@ -4,7 +4,7 @@
 
 **Check these before you upgrade:**
 
-1. **The database gets schema version 21.** Upgrade all servers that share a database together. An older program refuses
+1. **The database gets schema version 22.** Upgrade all servers that share a database together. An older program refuses
    the database afterwards, so make a backup first.
 2. **`seigo inference serve` no longer believes `fast_fenced` from everybody.** Set `SEIGO_PRIORITY_TOKEN` (at least 32
    characters) and let the harness send it in `X-Seigo-Priority-Token`. Without it, such a turn gets the default
@@ -86,6 +86,13 @@
 
 ### Added
 
+- **Callers hear when a run goes on.** `GET /v1/runs/{id}/wait` answers as soon as the run has settled, at most 55 seconds later. On PostgreSQL every
+  server hears of a change at once, whichever server made it. See [operations](docs/operations.md#wait-for-a-run).
+- **Signed callbacks.** A call names a URL in `X-Seigo-Callback-URL`, and Seigo calls it when the run leaves an approval or an unknown outcome. The
+  operator lists the URLs in `callback_allowlist`; without it the header is refused. The callback commits together with the change of the run, has the same
+  `X-Seigo-Idempotency-Key` each time, and goes to public addresses only. After a server starts, callers register again.
+- `overload.wait_slots`, how many requests may wait at once.
+- `CallbackNeverMutatesEffect` in `spec/SeigoKernel.tla`: a callback changes no run and sends no call, however often it is repeated.
 - **Runs can be found by attributes that you declare.** `search_attributes` in `seigo.yaml` names up to 16 of them with a type, and a call sets
   them with `X-Seigo-Attr-<name>`. A name that is not declared, or a bad value, gets a 400 before there is a run. The run and its attributes commit together.
   See [seigo.yaml version 2](docs/config-v2.md#search-attributes).
@@ -125,7 +132,7 @@
 - `keep_alive_reads` on a target: the reads that may share connections. All other requests keep a connection of their own.
 - `appa_label_budget_bits`, `appa_exit_quantum`, and `labels` in a budget grant. See [RFC-004](docs/rfcs/RFC-004-ifc-and-airlock-taint-tracking.md).
 - Benchmarks of latency at a fixed rate, of allocations and of long shadow histories, on both databases.
-- 916 mutants in total. See evidence §2.26 to §2.32 for tests and gaps.
+- 976 mutants in total. See evidence §2.26 to §2.33 for tests and gaps.
 
 ## 1.5.1
 

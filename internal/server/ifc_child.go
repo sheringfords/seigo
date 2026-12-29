@@ -17,6 +17,7 @@ import (
 	"github.com/sheringfords/seigo/internal/airlock"
 	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/ifc"
+	"github.com/sheringfords/seigo/internal/protocol"
 	"github.com/sheringfords/seigo/internal/store"
 )
 
@@ -73,12 +74,13 @@ func (a AuthConfig) hasToken(principal string) bool {
 // childForbiddenHeaders name things that a child would share with its parent or
 // its siblings: resources, sessions, sagas, leases, approvals and intents. Each
 // is a place where the child could leave a message that no label and no budget
-// covers, or spend what is not its own.
+// covers, or spend what is not its own. The URL of a callback leaves Seigo.
 var childForbiddenHeaders = []string{
 	"X-Seigo-Resource-Key", "X-Seigo-Expected-Version", "X-Seigo-Lock-TTL-Ms",
 	"X-Seigo-Session-Id", "X-Seigo-Epoch", "X-Seigo-Branch-Id",
 	"X-Seigo-Tx-Id", "X-Seigo-Parent-Run-Id", "X-Seigo-Lease", "X-Seigo-Approval-Id",
 	"X-Seigo-Git-Intent", "X-Seigo-Git-Lease-Id", HeaderBusinessIntent,
+	protocol.HeaderCallbackURL,
 }
 
 // confineChild lets the credential of a child scope do what a child does: call
@@ -101,7 +103,7 @@ func confineChild(w http.ResponseWriter, r *http.Request, p authPrincipal) bool 
 	}
 	for _, h := range childForbiddenHeaders {
 		if len(r.Header.Values(h)) > 0 {
-			ifcDeny(w, "child_scope_forbidden", "a child scope may not send "+h+": it is shared with the parent")
+			ifcDeny(w, "child_scope_forbidden", "a child scope may not send "+h+": it reaches out of the scope")
 			return false
 		}
 	}

@@ -86,7 +86,8 @@ amount is refused.
 A credential is `env:NAME`, `file:/path` or `vault:path#field`. A literal one is an error, and
 so are unknown keys. `policy`, `timeout`, `attempt_timeout`, `heartbeat_timeout`, `total_deadline`, `headers`, `ifc`, `guards`, `effect`, `tool_effects`,
 `read_only_routes`, `keep_alive_reads`, `dedupe_retention`, `allow_timed_absent_retry`, `mcp_passthrough_methods` and `agent_feedback` mean
-what they do in version 1. So do `overload`, `concurrency_mode`, `concurrency_queue` and `search_attributes` at the top level.
+what they do in version 1. So do `overload`, `concurrency_mode`, `concurrency_queue`,
+`search_attributes` and `callback_allowlist` at the top level.
 
 ## Search attributes
 
@@ -127,6 +128,29 @@ X-Seigo-Attr-Due: 2026-01-31T12:00:00Z
 
 If you remove a name from the file, its values stay in the database and on the runs, but you cannot filter by it. If you change a type, a filter finds only runs that
 have the new type.
+
+## Callbacks
+
+A call can name a URL that Seigo [calls when its run goes on](operations.md#wait-for-a-run). List what may be named, in version 1 as well:
+
+```yaml
+callback_allowlist:
+  - https://engine.example.com/seigo/       # everything below it
+  - https://hooks.example.com/approvals     # this URL only
+```
+
+- Without the list Seigo refuses the header.
+- An entry begins with `https://` and has a host and a path. It has no user, query, fragment or wildcard. A file can have 64 entries.
+- An entry that ends with a slash allows every URL below it, with or without a query. The host and the port must be equal.
+- A call whose URL is not allowed gets `400 invalid_callback_url`. There is no run then, and nothing was sent. The error does not repeat the URL.
+- Seigo looks at the list again before it sends. A callback whose URL is not in it any more is given up.
+- Seigo connects to public addresses only. It looks at the address right before it connects, so a name that points to `127.0.0.1`, `169.254.169.254`
+  or `10.0.0.0/8` is refused. It follows no redirect and uses no proxy. There is no setting for a receiver in your own network: use `/wait` there.
+- A call that gets no run, such as a read, ignores the header. The target never gets it.
+- `seigo run`, `seigo proxy` and `seigo connect` cannot name a URL.
+
+**The caller chooses what comes after an entry with a slash.** An agent can put data into that part of the URL. Allow a whole prefix only on hosts that you
+trust with what the agent knows.
 
 ## Writes that no rule matches
 

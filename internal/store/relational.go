@@ -176,6 +176,17 @@ type RelationalStore interface {
 	// claimFor. The outcome of a row is recorded with the same token, once: a
 	// later or a second outcome fails with ErrOutboxClaimLost.
 	ClaimDueWebhookOutbox(ctx context.Context, nowUTC, claimToken string, claimFor time.Duration, limit int) ([]OutboxRow, error)
+	// ClaimDueCallbacks is ClaimDueWebhookOutbox for the callbacks to callers, which
+	// that one leaves out. So neither kind is sent in the way of the other, and
+	// neither keeps the other waiting.
+	ClaimDueCallbacks(ctx context.Context, nowUTC, claimToken string, claimFor time.Duration, limit int) ([]OutboxRow, error)
+	// AwakeableWork reports whether RetireAwakeables or ClaimDueCallbacks has something
+	// to do. It writes nothing.
+	AwakeableWork(ctx context.Context, now time.Time) (retire, callbacks bool, err error)
+	// RetireAwakeables ends the awakeables of older authority incarnations. Whoever
+	// left a URL with one gets a CallbackStale. It returns how many there were, at
+	// most a batch.
+	RetireAwakeables(ctx context.Context, now time.Time) (stale int, err error)
 	MarkWebhookOutboxDelivered(ctx context.Context, id, claimToken, nowUTC string) error
 	RecordWebhookOutboxFailure(ctx context.Context, id, claimToken, nextAttemptAtUTC, lastError, nowUTC string, dead bool) error
 	PruneWebhookOutbox(ctx context.Context, nowUTC string) (int64, error)

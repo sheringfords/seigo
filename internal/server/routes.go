@@ -59,6 +59,7 @@ func (s *Server) registerRoutes() {
 	s.on(laneCaller, "GET /v1/changes/{id}", s.handleGetChange)
 	s.on(laneCaller, "GET /v1/runs", s.handleListRuns)
 	s.on(laneCaller, "GET /v1/runs/{id}", s.handleGetRun)
+	s.on(laneWait, "GET /v1/runs/{id}/wait", s.handleWaitRun)
 	s.on(laneApproval, "POST /v1/runs/{id}/approve", s.handleApproveRun)
 	s.on(laneCaller, "POST /v1/runs/{id}/deny", s.handleDenyRun)
 	s.on(laneCaller, "POST /v1/runs/{id}/approval-token", s.handleApprovalToken)

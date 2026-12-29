@@ -107,6 +107,10 @@ type Config struct {
 	// attribute and its type (string, int, bool or timestamp). A call sets them with
 	// X-Seigo-Attr-* headers.
 	SearchAttributes map[string]string `yaml:"search_attributes,omitempty"`
+	// CallbackAllowlist has the https URLs that a call may name in
+	// X-Seigo-Callback-URL. One that ends with a slash allows everything below it.
+	// Without a list the header is refused.
+	CallbackAllowlist []string `yaml:"callback_allowlist,omitempty"`
 	// IFCLabels registers taint labels, such as domain:hr, besides the built-in
 	// ones and those that a target's ifc block names. Callers may use only
 	// registered labels.
@@ -591,7 +595,7 @@ func (c *Config) Validate() error {
 	if len(c.Actions) == 0 && len(c.Targets) == 0 && (c.Shadow == nil || len(c.Shadow.Apps) == 0) {
 		return errors.New("at least one action, target or shadow app must be configured")
 	}
-	if err := errors.Join(c.validateShadow(), c.validateRisk(), c.validateLeaseResources(), c.validateGrants(), c.validateSearchAttributes()); err != nil {
+	if err := errors.Join(c.validateShadow(), c.validateRisk(), c.validateLeaseResources(), c.validateGrants(), c.validateSearchAttributes(), c.validateCallbacks()); err != nil {
 		return err
 	}
 	for name, act := range c.Actions {

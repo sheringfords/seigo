@@ -199,6 +199,16 @@ func claimHeld(n int64, err error) error {
 // ClaimDueWebhookOutbox claims rows in one write transaction. The end of a
 // claim is on this host's clock, which every process with this file shares.
 func (s *Store) ClaimDueWebhookOutbox(ctx context.Context, nowUTC, claimToken string, claimFor time.Duration, limit int) ([]OutboxRow, error) {
+	return s.claimOutbox(ctx, `<>`, nowUTC, claimToken, claimFor, limit)
+}
+
+// ClaimDueCallbacks implements RelationalStore.
+func (s *Store) ClaimDueCallbacks(ctx context.Context, nowUTC, claimToken string, claimFor time.Duration, limit int) ([]OutboxRow, error) {
+	return s.claimOutbox(ctx, `=`, nowUTC, claimToken, claimFor, limit)
+}
+
+// claimOutbox claims the rows whose format is, or is not, CallbackFormat.
+func (s *Store) claimOutbox(ctx context.Context, is, nowUTC, claimToken string, claimFor time.Duration, limit int) ([]OutboxRow, error) {
 	if err := errors.Join(outboxClaimArgs(claimToken, claimFor, &limit), fixedTimes(&nowUTC)); err != nil {
 		return nil, err
 	}
@@ -209,7 +219,7 @@ func (s *Store) ClaimDueWebhookOutbox(ctx context.Context, nowUTC, claimToken st
 			UPDATE webhook_outbox SET claim_token = ?, claim_until = ?
 			WHERE id IN (
 				SELECT id FROM webhook_outbox
-				WHERE status = 'pending' AND next_attempt_at <= ? AND expires_at > ? AND claim_until <= ?
+				WHERE status = 'pending' AND format `+is+` '`+CallbackFormat+`' AND next_attempt_at <= ? AND expires_at > ? AND claim_until <= ?
 				ORDER BY next_attempt_at, id LIMIT ?)
 			RETURNING `+outboxColumns,
 			claimToken, clock.Add(claimFor).Format(fixedTimeLayout), nowUTC, nowUTC, clock.Format(fixedTimeLayout), limit)
@@ -270,6 +280,16 @@ const pgFixedTime = `to_char(%s AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US'
 // ClaimDueWebhookOutbox skips the rows that another sweeper is claiming at
 // this moment, so two sweepers neither wait for each other nor share a row.
 func (p *PostgresStore) ClaimDueWebhookOutbox(ctx context.Context, nowUTC, claimToken string, claimFor time.Duration, limit int) ([]OutboxRow, error) {
+	return p.claimOutbox(ctx, `<>`, nowUTC, claimToken, claimFor, limit)
+}
+
+// ClaimDueCallbacks implements RelationalStore.
+func (p *PostgresStore) ClaimDueCallbacks(ctx context.Context, nowUTC, claimToken string, claimFor time.Duration, limit int) ([]OutboxRow, error) {
+	return p.claimOutbox(ctx, `=`, nowUTC, claimToken, claimFor, limit)
+}
+
+// claimOutbox claims the rows whose format is, or is not, CallbackFormat.
+func (p *PostgresStore) claimOutbox(ctx context.Context, is, nowUTC, claimToken string, claimFor time.Duration, limit int) ([]OutboxRow, error) {
 	if err := errors.Join(outboxClaimArgs(claimToken, claimFor, &limit), fixedTimes(&nowUTC)); err != nil {
 		return nil, err
 	}
@@ -281,7 +301,7 @@ func (p *PostgresStore) ClaimDueWebhookOutbox(ctx context.Context, nowUTC, claim
 	rows, err := tx.Query(ctx, `
 		WITH due AS MATERIALIZED (
 			SELECT id AS due_id FROM webhook_outbox
-			WHERE status = 'pending' AND next_attempt_at <= $1 AND expires_at > $1
+			WHERE status = 'pending' AND format `+is+` '`+CallbackFormat+`' AND next_attempt_at <= $1 AND expires_at > $1
 			  AND claim_until <= `+fmt.Sprintf(pgFixedTime, `clock_timestamp()`)+`
 			ORDER BY next_attempt_at, id LIMIT $2
 			FOR UPDATE SKIP LOCKED)

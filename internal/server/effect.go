@@ -63,7 +63,8 @@ type proxySurface struct {
 	created   string // the ID that a new run gets
 	// attributes are what readAttributes found. A run keeps those of its first call.
 	attributes model.Attributes
-	foreign    bool // the key belongs to a run of another principal
+	callback   string // the URL that readCallback found
+	foreign    bool   // the key belongs to a run of another principal
 }
 
 // proposal makes a run of a request that was read and bound to its key.
@@ -71,7 +72,7 @@ func (p *proxySurface) proposal(run store.RunRecord, req guard.Request, admitted
 	s := p.s
 	now := s.nowUTC()
 	run.ID, run.TenantID, run.PrincipalID, run.State = s.newRunID(), s.tenantFromRequest(p.r), p.principal.Principal, store.StatePending
-	run.CreatedAt, run.UpdatedAt, run.SearchAttributes = now, now, p.attributes
+	run.CreatedAt, run.UpdatedAt, run.SearchAttributes, run.CallbackURL = now, now, p.attributes, p.callback
 	p.created = run.ID
 	return &effectkernel.Proposal{Run: run, AdmittedBy: admittedBy, Call: p.call, Guard: req, Admitted: p.admitted,
 		Match: func(_ context.Context, existing store.RunRecord) error {

@@ -148,7 +148,7 @@ type restSurface struct {
 func (p *restSurface) Propose(ctx context.Context) *effectkernel.Proposal {
 	s, w, r, principal, target := p.s, p.w, p.r, p.principal, p.call.target
 	targetName, upstreamURL, bodyBytes, cleanPath, canonQuery := p.call.targetName, p.call.url, p.call.rawBody, p.path, p.query
-	if !p.readAttributes() {
+	if !p.readAttributes() || !p.readCallback() {
 		return nil
 	}
 	stripeAccount, err := callerStripeAccount(r.Header, target)
