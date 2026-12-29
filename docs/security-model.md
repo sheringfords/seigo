@@ -119,11 +119,13 @@ of them out of the store is a security bug.**
 | Check | Where | What it does not say |
 |---|---|---|
 | Signature of a lease, with its scope, caveats and ancestors | `lease.VerifyOffline` | Whether it is revoked or has calls left. Expiry is judged by the reader's clock. |
-| Signed run evidence and receipts | `proof.VerifyBundleWithKeys`, `protocol.VerifyReceiptWithKeys` | Whether more happened afterwards |
+| Signed run evidence and receipts | `proof.Keyring.VerifyBundle`, `protocol.VerifyReceiptWithKeys` | Whether more happened afterwards. Without an anchor: whether whoever has the key wrote it later |
 | [Execution witness](witness-v1.md) | `witness.Verify`, `tools/execution-witness-verify.mjs` | Whether you should trust the key: that is your pin. Whether another witness was withheld |
 | [Mod proof](witness-v1.md#mod-proofs) of a promotion | `witness.VerifyModProof` | Whether the protected tests are good. The digests say which ones they were |
 | [Probe pack](probe-packs.md) and its attestation | `reconcile.ValidateProbePack`, `reconcile.OpenAttestedPack` | Whether the API answers as the pack says |
 | Merkle epoch roots | `proof.VerifyEpochRootChain` | Whether the tail is cut, unless you hold a later head |
+| [Anchored events](keys-and-anchors.md#anchor-the-log) | `proof.Keyring.VerifyAnchorLog`, `proof.AnchorLog.VerifyProof`, `witness.VerifyAnchored` | Whether the end of the log was withheld, and what is not in an epoch yet |
+| Mark of a stolen key | `proof.KeyHistory`, given to you by the operator | Whether a newer history marks a key that yours trusts |
 | Two heads of one log | `proof.EpochHead.Verify`, `…Extends` with a consistency proof | Whether there is a third head that you were not shown |
 | Shadow witness, receipt and evidence bundle | `shadow.Witness.Verify`, `shadow.Receipt.Verify`, `evidence.Requirement.Verify` | Whether production still is what was tested. A bundle's age is judged by the reader's clock. |
 | Joining labels: data only gains them | `ifc.LabelSet.Join` | Whether you know all labels: a stale set is too small. Enforcement reads the store. |
@@ -187,5 +189,11 @@ effect passes through Seigo, where the budget is.
 - A child scope with its own credential still shares things with its parent: response
   times, limits and the lock that Seigo puts around each `pivot`. These are not
   equalised. It cannot name a resource, session, saga, lease or intent of its own choice.
+- The key history has no signature, and Seigo does not distribute it. A verifier with an old copy still
+  trusts a key that was marked as stolen since.
+- An event names its own time. After a theft only the [anchor log](keys-and-anchors.md) shows which events are older. It has
+  no shadow sessions, no transactions, and nothing from the last interval before the theft.
+- Records are signed with Ed25519, which a quantum computer could forge. TLS has a hybrid key exchange
+  if the client offers it. Its certificates are classical.
 - Copies of `seigo serve` itself, each on its own copy of the store, are not
   detected. Replicas must share one PostgreSQL.

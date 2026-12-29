@@ -268,7 +268,7 @@ your server: keep `fsync` and `synchronous_commit` on. [Operations](docs/operati
 
 Read these before you rely on Seigo. [The security model](docs/security-model.md) has the details.
 
-- **Control plane as trust anchor:** `seigo serve`, its store, and its Ed25519 key are the trust boundary. If an agent holds raw target credentials or shell access to the Seigo host, it can bypass Seigo.
+- **Control plane as trust anchor:** `seigo serve`, its store, and its Ed25519 key are the trust boundary. The key can be [encrypted, or stay in a KMS](docs/keys-and-anchors.md). If an agent holds raw target credentials or shell access to the Seigo host, it can bypass Seigo.
 - **Writes are refused by default, reads are not:** `policy.default` is about writes. A `GET` through `/proxy` and the discovery of MCP tools need a token and a grant, and no policy.
 - **Seigo cannot see the OS user of an agent:** It warns at startup unless you name another user with `--agent-uid`. An agent that shares the server's user can read its tokens and its key.
 - **Grants are for `seigo serve`:** With a version 2 file, or `agent_targets:` in version 1, an agent reaches only what is granted. Without them every agent token reaches every target. `seigo proxy` and `seigo wrap` know no agents.
@@ -281,7 +281,7 @@ Read these before you rely on Seigo. [The security model](docs/security-model.md
 - **IFC covers the proxy boundary only:** Labels follow data through Seigo (requests, responses, memory, child scopes). Model-internal state and ungoverned egress paths are outside what Seigo can observe. The stdio `seigo proxy` does not track them.
 - **The APPA budget bounds one channel, the outcome of a child scope:** 64 bits per principal for life by default (`--appa-default-budget-bits`), so a secret shorter than that is not protected. Response times, limits, locks and what the child sends to targets are not counted. Seigo cannot check that a harness really keeps the context of the child apart.
 - **A restart ends leases and approval tokens:** Every start of `seigo serve`, and every takeover by another server, begins a new authority incarnation, so that a restored database cannot revive spent ones. Issue leases again after it. Other records of a restored database are as old as the backup; `--authority-checkpoint` makes the server notice that ([operations](docs/operations.md#restore)).
-- **Offline Merkle roots are unanchored:** They detect tampering and gaps; detecting a truncated tail requires pinning a head out of band (`seigo verify --merkle-head`). For shadow sessions an external verifier keeps the last head and signs it. It guards only the sessions that it verified, and only while it is not in league with the server.
+- **A stolen key can rewrite history unless you anchor the log:** With `--anchor-file` or `--anchor-url` the server keeps its signed Merkle roots outside, and `seigo verify --anchor` finds a rewritten run. It is off by default. The anchor does not show a missing end of the log, events of the last interval, or shadow sessions ([keys and anchors](docs/keys-and-anchors.md#what-anchors-do-not-show)). For shadow sessions an external verifier keeps the last head and signs it. It guards only the sessions that it verified, and only while it is not in league with the server.
 - **PostgreSQL shadow cloning requirements:** By default it needs `pg_dump`/`pg_restore`, a cloning role, and `REVOKE CONNECT ON DATABASE <name> FROM PUBLIC` on every database in the cluster. The `pg_template` provider needs the same on the server of the copies, and PostgreSQL 18 there, or 15 with full copies. The `neon` provider is experimental: it was tested against a local stand-in for the API, not against Neon.
 
 ## Roadmap
@@ -306,6 +306,7 @@ Read these before you rely on Seigo. [The security model](docs/security-model.md
 | [seigo.yaml version 2](docs/config-v2.md) | Agents, targets, probes and secrets |
 | [CLI reference](docs/cli.md) | Every command and its main flags |
 | [Operations](docs/operations.md) | Backup, restore, key rotation |
+| [Signing keys and anchors](docs/keys-and-anchors.md) | Encrypt, change and revoke the signing key, and keep the log roots elsewhere |
 | [Database changes](docs/shadow-databases.md) | Migrations, index builds and stuck promotions in a shadow session |
 | [Security model](docs/security-model.md) | Trust boundaries, and which checks need the store |
 | [Pinned manifests and memory lineage](docs/pinned-manifests-memory-lineage.md) | Approve MCP definitions, revoke memory sources, and inspect affected sessions |

@@ -47,6 +47,8 @@ Reports about [experimental surfaces](README.md#what-is-hardened-and-what-is-exp
 - **Files with mode 0600 do not separate programs of one user.** An agent with a shell under the server's
   user can read its tokens, its key and its environment. Seigo cannot see which OS user sends a request. It
   warns at startup, and compares only the user that you name with `--agent-uid`.
+- **The signing key can be encrypted**, or stay in a KMS. An anchor outside of the server shows a history that somebody
+  rewrote with a stolen key. Both are off by default: see [signing keys and anchors](docs/keys-and-anchors.md).
 - **An operator token approves.** Give an agent its own agent token and nothing else. The [playbook](PLAYBOOK.md)
   keeps the two apart.
 - **Tokens need TLS.** Off loopback, Seigo asks for `--tls-cert` and `--tls-key`. With `--trust-upstream-tls`

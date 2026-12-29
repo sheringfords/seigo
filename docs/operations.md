@@ -2,7 +2,7 @@
 
 Two runbooks and one check: [backup and restore](#backup-and-restore), and
 [changing the signing key](#change-the-signing-key). `cmd/seigo` runs both as
-tests with the real program (`TestBackupAndRestore`, `TestKeyChange`), and
+tests with the real program (`TestBackupAndRestore`, `TestKeyChange`, `TestKeyRotationAndAnchors`), and
 `internal/store` restores a real `pg_dump` (`TestPostgresBackupAndRestore`).
 
 ## Start the server
@@ -17,9 +17,12 @@ ends with exit code 2 if one fails:
 
   | | Flags |
   | :--- | :--- |
-  | TLS (1.2 or later), callers show their token | `--tls-cert`, `--tls-key` |
-  | TLS 1.3, and every caller also needs a certificate | the same and `--mtls-client-ca` |
+  | TLS 1.3, callers show their token | `--tls-cert`, `--tls-key` |
+  | The same, and every caller also needs a certificate | the same and `--mtls-client-ca` |
   | Plain HTTP behind a proxy that ends TLS | `--trust-upstream-tls` |
+
+  A client that offers the hybrid key exchange `X25519MLKEM768` gets it, so a recording of the connection stays secret
+  from a later quantum computer. A client of Go 1.24 or later offers it by itself. Other TLS 1.3 clients connect with X25519.
 
   With the last one you promise that nothing but the proxy reaches the address. Seigo cannot check it. It ignores
   `X-Forwarded-*` headers in every mode: they change neither who a caller is nor what is trusted. The name
@@ -348,6 +351,9 @@ the header to the target. An MCP call is a `POST`, so it always gets the 425.
 | What | Where | Without it |
 | :--- | :--- | :--- |
 | Signing key | `<state>/signing.key`, secret | Nothing new can be signed under that key, and tokens, leases and grants made with it end |
+| Passphrase of the key, if it has one | The file in `SEIGO_KEY_PASSPHRASE_FILE`. Keep it apart from the key | The key is lost |
+| Key history | `<state>/keys.json` | Nobody knows which old keys count, and from when a stolen one does not |
+| Anchor log, if you have one | `--anchor-file` or `--anchor-url`, outside of `<state>` | A rewritten history cannot be told from the true one |
 | Public key | `<state>/signing.pub` | Nobody can verify the old records. Keep a copy elsewhere, with every earlier one |
 | Runs, approvals, budgets, revocations | `<state>/seigo.db`, or PostgreSQL | **Seigo forgets which effects happened, and would send them again** |
 | Rules | `seigo.yaml` | Seigo has no targets |
@@ -425,7 +431,9 @@ cp .seigo/signing.key .seigo/signing.pub seigo.yaml backup/
 ```
 
 The backup holds the signing key and what agents sent. Encrypt it, and keep it
-where no agent can read it.
+where no agent can read it. Copy `.seigo/keys.json` as well if it is there. When you restore, keep the newest
+`keys.json` that you have: an older one does not know that a key was stolen since. If you have an anchor, a restore needs
+a [new anchor file](keys-and-anchors.md#anchor-the-log).
 
 ### Restore
 
@@ -532,33 +540,36 @@ record.
    ```
 
 3. Make a [backup](#back-up). Stop every server.
-4. Move the old key away. The next start makes a new one:
+4. Change the key. The command adds the new key to the history, `keys.json`:
 
    ```bash
-   mv .seigo/signing.pub signing-until-$(date +%Y-%m-%d).pub
-   mv .seigo/signing.key retired-signing.key      # destroy it once the backup is checked
+   cp .seigo/signing.pub signing-until-$(date +%Y-%m-%d).pub
+   seigo key rotate
    ```
 
-   Several servers on one PostgreSQL need the same key: start one, and copy its
-   `signing.key` and `signing.pub` to the others before they start.
-5. Start the server, and give the new `signing.pub` to everyone who verifies:
-   verifiers (`--authority-key`, then restart them), and scripts that use
-   `--trusted-key` or `--key`.
+   The old private key is in `signing.v<N>.key` afterwards. Destroy it once the backup is checked.
+   Several servers on one PostgreSQL need the same key: copy `signing.key`, `signing.pub` and
+   `keys.json` to the others before they start.
+5. Start the server. Give the new `signing.pub` to verifiers (`--authority-key`, then restart them) and to
+   scripts that use `--trusted-key`. Give `keys.json` to everyone who uses `--key-history`.
 6. Issue leases and budget grants again.
 
-Old records verify with the old public key, for good:
+Old records verify with the old public key, for good, unless you mark the key as stolen:
+
+```bash
+seigo verify p.json --key-history .seigo/keys.json
+```
+
+The history also covers a run that was open during the change. Single public keys work as well. Name each one:
 
 ```bash
 seigo receipt verify old.receipt.json --trusted-key signing-until-2026-12-24.pub
-```
-
-A bundle that the server exports now names the new key, also for an old run. Give
-both keys. This also covers a run that was open during the change:
-
-```bash
-seigo proof <run> --format json > p.json
 seigo verify p.json --key .seigo/signing.pub --key signing-until-2026-12-24.pub
 ```
 
+If you move `signing.key` and `signing.pub` away by hand, the next start makes a new key too (`TestKeyChange`). Keep the old
+public key then. The old key is in `keys.json` only if a command had written it there before.
+
 If the old key was **stolen**, its signatures prove nothing about the time after
-the theft. Trust only records that you saved elsewhere before.
+the theft. Mark it, as [signing keys and anchors](keys-and-anchors.md#if-a-key-was-stolen) says. With an anchor log, records from before the
+theft still count. Without one, trust only what you saved elsewhere before.

@@ -48,9 +48,15 @@
 15. **An `http` probe says less when its answer is not whole.** It answers `INCONCLUSIVE` if a placeholder stands in the scheme or host of its `url`, if
     the answer that it reads a field from has more than 64 KiB or data after the JSON value, and if `json_absent_equals` matches on one page of several.
     The run stays UNCERTAIN then. Write the host into `url`, and see [what "absent" needs](docs/provider-contracts.md#what-absent-needs).
+16. **`seigo serve` accepts TLS 1.3 only.** It took TLS 1.2 without `--mtls-client-ca` before. A client that knows only 1.2 needs a proxy in front.
+17. **`seigo verify --merkle` needs `--key` or `--key-history`**, and ends with exit code 2 without them. It believed the key inside the file before,
+    so anybody could make a proof that passed.
+18. **A run whose events go back to an older key does not verify.** With `--key-history`, the events of one run can only go from an old key to a newer one.
 
 ### Fixed
 
+- `GET /v1/runs/{id}/proof?merkle=…&verify=true` and `seigo verify --merkle` checked the Merkle roots with the key inside the proof. They use the
+  keys of the server and of the caller now. A run with events of two keys verifies there as well.
 - A client that lost its connection right when its run was claimed could leave the run UNCERTAIN although nothing was sent. Before the claim the
   run goes to `RETRYABLE_CONFLICT` now, and from the claim on the call is sent and recorded.
 - `/v1/events` on PostgreSQL skipped events of a transaction that got its numbers early and committed late.
@@ -92,6 +98,16 @@
 
 ### Added
 
+- **The signing key can be encrypted** (`seigo key encrypt`, `SEIGO_KEY_PASSPHRASE_FILE`), or stay in a KMS behind a program of yours
+  (`SEIGO_SIGNER_COMMAND`). See [signing keys and anchors](docs/keys-and-anchors.md).
+- **`seigo key rotate` changes the key**, and `keys.json` has the history of all keys by version. `seigo verify --key-history` takes it. A crash in the middle
+  of a change can be completed.
+- **`seigo key compromised` marks a stolen key.** What it signed counts only if it is older than the theft and in an anchored epoch from before it.
+- **The signed Merkle roots of the log can be kept outside of the server**: `seigo serve --anchor-file` and `--anchor-url`, and `seigo anchor
+  publish`, `prove` and `check`. `seigo verify --anchor` finds a run or a witness that was rewritten with the server's own key, without a server.
+- **TLS connections have the hybrid key exchange `X25519MLKEM768`** if the client offers it.
+- Interfaces for a build of your own: `proof.Signer`, `proof.Verifier`, `server.Authenticator`, `store.AuditSink`, `store.Replicator` and
+  `notify.Anchor`. With Go 1.27, `proof` also has the composite signature `ed25519+ml-dsa-65` of RFC 10073. `seigo serve` does not sign with it.
 - **Probe packs** (`seigo.probe-pack.v0`): a YAML file without code that tells Seigo how to ask an API about a run, and what proves that the write landed or
   did not. `seigo probe verify` tries the pack on a server on this machine that lies in twelve ways, and signs it only if no lie settles a run. The driver `pack`
   takes only signed packs. See [probe packs](docs/probe-packs.md).
