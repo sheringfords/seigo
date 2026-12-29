@@ -160,6 +160,27 @@ What it does not show: that the target did what it said, that the effect happene
 only once, or that nothing happened that Seigo did not see. There is no list of
 revoked keys, and no way to see that a witness was withheld.
 
+## Mod proofs
+
+The witness of a promotion, and of each API call in it, carries a mod proof if the app protects tests with
+`verifier_test_paths` and the session changed code. It is one entry of `evidence` with the kind
+`seigo.mod-proof.v1`. It says which patch was promoted, what the patch added to production, and which tests the candidate could not change.
+v1 allows and signs an extra nested field, so both verifiers accept the witness, and an older one does too.
+
+| Field of the entry | Content |
+|---|---|
+| `artifact_digest` | `sha256:` + hex(SHA-256(`seigo.mod-proof.v1\0` \|\| JCS(`mod_proof`))) |
+| `mod_proof.schema` | `seigo.mod-proof.v1` |
+| `mod_proof.patch_digest` | Covers the base, the candidate, the combined tree, the database changes and the API calls |
+| `mod_proof.capability_diff` | `added` and `removed`, sorted: `code:<ref>`, `database:change`, `api:<target>`. A promotion only adds, so `removed` is empty |
+| `mod_proof.verifier_test_paths_digest` | Covers the configured paths, and the name, mode and Git blob of each protected file |
+
+`seigo witness verify <file> --key <pin> --mod-proof` also requires exactly one mod proof, checks its digest and form, and
+prints it. The code of a refusal is then `mod_proof`, or one of those below. The check works offline. The Node verifier checks the
+signature over the entry, but not the digest inside it.
+
+The proof does not say that the tests are good, or that the patch is safe.
+
 ## Error codes
 
 Both verifiers print a JSON object on standard output, with `error` if the file is

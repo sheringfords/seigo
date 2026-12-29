@@ -1212,7 +1212,7 @@ and AD3 that a caller cannot widen what it was given.
 | **Only the target branch can be fetched**, and only by an authenticated principal of the app's tenant that is not quarantined, if the app has turned the remote on. | `server.TestGitRemoteHidesOtherRefs` (commits, trees, blobs and tags by object ID, `deepen-not`, `filter`, and whether a hidden object exists), `…Fetches` (clone, shallow, deepen, unshallow), `…TestReadFetch`, `…Refusals`, `…QuarantinedAgent`, `…IsOptIn` | real | An agent that knows the ID of a hidden object can refer to it in a commit, and a verify command could print it. Leases and DPoP tokens are not Git credentials. |
 | **A crash between a push and its record leaves the recorded candidate.** | `server.TestGitRemoteCrashBeforeRecord` | the state after the crash is **made by the test**; no process is killed | |
 | **Nothing without a canonical form is digested or signed.** The old code fell back to another encoding. | `shadow.TestDigestHasNoFallback`, `witness.TestIssueFailsClosed` | unit | Digests of ordinary values did not change; that of a database state did. |
-| **Two verifiers agree on every vector**: 33 of JSON, 66 of witnesses and envelopes, with a code for every refusal. | `witness.TestVectors`, `tools/execution-witness-verify_test.mjs`, `witness.TestParserAgainstEncodingJSON` (220,000 inputs against `encoding/json` and the other JCS code) | real; both verifiers were **written by the same author**, and the vectors come from the Go code | No third party has implemented it. The in-toto form was not read by another in-toto or DSSE tool. |
+| **Two verifiers agree on every vector**: 33 of JSON, 67 of witnesses and envelopes, with a code for every refusal. | `witness.TestVectors`, `tools/execution-witness-verify_test.mjs`, `witness.TestParserAgainstEncodingJSON` (220,000 inputs against `encoding/json` and the other JCS code) | real; both verifiers were **written by the same author**, and the vectors come from the Go code | No third party has implemented it. The in-toto form was not read by another in-toto or DSSE tool. |
 | **An export says no more than the signed events.** A changed row, event, receipt or input digest is refused, and unknown facts are listed as not claimed. | `cmd/seigo.TestWitnessOfRealRuns` (both verifiers on the same files), `…WitnessExportRefusals`, `server.TestWitnessOfAPromotion`, `…OfAPartialPromotion`, `…OfAProxiedCall` | real runs and promotions, SQLite; the forged rows are written by the test | What a run did not record (its effect class, the policy of a CLI action, labels of its session) is missing or restrictive. A run that was denied has no signed event about it. Exports of stdio proxy runs have no test. |
 
 [The security model](../security-model.md) sorts the checks by whether they need
@@ -1516,7 +1516,23 @@ The suite had 876 mutants then.
 | **A crash between the approval and the callback loses neither.** The next leader sends the callback at least once, with the same key, and the target gets the call once. | `server.TestDST_CallbackSurvivesACrashAfterTheApproval` | simulated kill before and after each write of the store, SQLite | No real process was killed between the send and its record. A lost answer is a `502` there. |
 | **An upgrade keeps old runs.** | `store.TestMigrationV22KeepsOldRuns` | real, both databases | Not timed on a large database. |
 
-60 mutants were added for these properties. Those of the PostgreSQL parts need `SEIGO_TEST_PG_DSN`. The suite had 976 mutants then. It has 971 since Studio was removed.
+60 mutants were added for these properties. Those of the PostgreSQL parts need `SEIGO_TEST_PG_DSN`. The suite had 976 mutants then. It had 971 after Studio was removed.
+
+### 2.34 Probe packs and mod proofs
+
+| Property | Tests | Environment | Gaps |
+| :--- | :--- | :--- | :--- |
+| **A pack that could be wrong by its design is refused**: writes, redirects, an open host, no token of the run, unbounded pagination, matchers that prove nothing, credentials. The check is pure. | `reconcile.TestValidateProbePack` (61 packs, each with one fault), `…ParseProbePackRefuses`, `FuzzValidateProbePack` | unit | Credentials are found by their name and by known forms. One in an unknown form under a harmless name passes. |
+| **None of twelve faults settles a run**, and two honest answers do. | `reconcile.TestProbePackGate` (4 packs: list, bare array, one record, `HEAD`) | the real driver over HTTP to a server on 127.0.0.1 | The adversary makes its answers from the pack. No real API was asked. |
+| **The gate finds a bad driver.** A driver that believes what it reads fails all twelve cases, one that never settles anything fails the two others, and one that asks another host fails. | `reconcile.TestProbePackGateRefusesBadDrivers`, `…GateFindsContradictions` | the bad drivers are written for the test | |
+| **Unknown is never a proof.** Matchers follow Kleene's logic, and a missing field, another type or another spelling of a number is unknown. | `reconcile.TestKleene`, `…JSONPointer` (the examples of RFC 6901), `…LinkHeader`, `…ProbePackEvaluate`, `FuzzJSONPointer`, `FuzzLinkHeader`, `FuzzProbePackEvaluate` | unit; each fuzz target ran for 20 seconds on a busy machine | |
+| **Only a signed pack is used**, byte for byte the one that passed. Nothing is signed for one that failed. | `reconcile.TestPackAttestation`, `config.TestPackDriverConfig`, `cmd/seigo.TestProbeVerify` | real files and keys | Whoever holds the server's key can sign without the gate. |
+| **SoundDisposition holds with a target that lies to its probes.** Over 1,000 seeds no run was found absent that had an effect, none present that had none, and no effect happened twice. | `sim.TestProbePackDSTSoundDisposition`; the control `…NegativeControlAndReplay` lets the `http` driver believe a 404, and the oracle reports it | simulation, SQLite, 16 steps for each seed: 778 absent, 1,627 committed and 1,794 inconclusive verdicts, and each lie at least 56 times | `make sim` runs 1,000 seeds. With the race detector it is 100, because of the time. The target answers in one form only. |
+| **An `http` probe does not take a part of an answer for all of it**, and no input chooses its host. | `reconcile.TestHTTPProbeIncompleteAnswers` | real HTTP to a local server | A 404 still means absent by default. Without `has_more` or `Link` a cut list looks whole. |
+| **A mod proof names the tests that were frozen**, and a change of the proof is found offline. A witness with a bad one is not signed. | `witness.TestVerifyModProof`, `…IssueRefusesABadModProof`, `server.TestModProofOfAPromotion` (real promotions: another file, another content and another path give another digest) | real, SQLite and Git | The Node verifier accepts the witness and does not check the digest of the proof. |
+| **`seigo.execution-witness.v1` is unchanged.** | `witness.TestVectors`: the 66 vectors from before are the same bytes, and one with a mod proof was added. Both verifiers accept it. | real | |
+
+57 mutants were added for these properties. The suite has 1,028. `spec/` did not change, so TLC was not run again for this section.
 
 ## 3. Integration evidence
 
@@ -1553,8 +1569,9 @@ The DST environment (`internal/dst`, `internal/sim`) does not represent:
    now fixed. Other wall-clock uses (TLS, HTTP client timeouts, SQLite
    `busy_timeout`) remain outside simulated time.
 6. **The network beyond the target model.** DST models drop, timeout, 5xx and
-   delayed delivery to one in-process target. It does not model DNS, TLS,
-   redirects to other origins, partial responses, or slow-loris behaviour.
+   delayed delivery to one in-process target. Only the answers to a probe pack
+   are also redirected, cut off or too large (§2.34). It does not model DNS, TLS,
+   redirects to other origins, or slow-loris behaviour.
 7. **Stale-read and dedupe-expiry faults.** The injector can make these
    decisions, but `RunDST` does not route its probes through them, so
    reconciliation against a stale replica is not simulated.

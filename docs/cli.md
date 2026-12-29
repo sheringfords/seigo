@@ -73,13 +73,16 @@ seigo run <action> [--key <key>] [--input k=v ...] [--approve]
 seigo status <run-id> | seigo list [--limit N] | seigo watch [--osc7501 --server <url>]
 seigo reconcile <run-id> [--auto | --disposition <succeeded|failed|rolled_back> --reason "..."]
 seigo proof <run-id> | seigo receipt verify <receipt.json> --trusted-key <pub.pem>
-seigo witness export --run <run-id> [--session <id>] [--format standalone|in-toto] [--out <file>] | seigo witness verify <file> --key <key_id>=<base64>
+seigo witness export --run <run-id> [--session <id>] [--format standalone|in-toto] [--out <file>] | seigo witness verify <file> --key <key_id>=<base64> [--mod-proof]
+seigo probe verify <pack.yaml> [--json] [--attest <file>] [--state <dir>]
 seigo quarantine <agent-or-run-id> [--tx <tx-id>] [--reason "..."]
 seigo codemode serve --server <url> [--listen <addr>]
 seigo inference serve --engine <vllm|sglang|sglang-low-first> --upstream <url>
 seigo evidence <keygen|sign> [flags]
 ```
 
+- `seigo probe verify` checks a [probe pack](probe-packs.md) and tries it on a lying server on this machine.
+- `seigo witness verify --mod-proof` also requires the [mod proof](witness-v1.md#mod-proofs) in the witness, and prints it.
 - `seigo status` also prints the [search attributes](config-v2.md#search-attributes) of the run.
 - `seigo doctor` names the targets that every agent token can write to without a
   capability lease. This is a warning and does not change the exit status.

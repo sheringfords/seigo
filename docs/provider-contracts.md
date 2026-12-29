@@ -13,6 +13,9 @@ Seigo never claims to manufacture distributed ACID transactions across third-par
 | **Deploy (`deploy`: `k8s`, `vercel`, `fly`, `http`)** | `compensatable` / `pivot` | Run-bound `deployment_id` or `revision_id` template (`{{.field}}`) | Provider rollout history | K8s `metadata.generation` / `observedGeneration` | Read-only `GET` requiring run-bound identity + ready state | **Never** without probe; missing/pending is always `INCONCLUSIVE` |
 | **Object Storage (`object`)** | `idempotent` / `compensatable` | Run-bound `expected_etag` or `x-amz-meta-*` template (`{{.field}}`) | Object lifecycle | Conditional `If-Match` / generation match | Read-only `HEAD` requiring run-bound ETag or metadata (never `content_length`-only) | **Never** without run-bound probe |
 
+An API without a driver of its own can have a [probe pack](probe-packs.md) (`pack`): a file that names one read-only request and
+what proves that the write landed or did not. Seigo uses it only after `seigo probe verify` signed it.
+
 ## Invariant Boundaries
 
 1. **Dedupe Retention Cutoff:** If `now - run.CreatedAt >= dedupe_retention`, Seigo **refuses** probe-free same-key retry (`config.ProbeFreeRetryAllowed == false`) and requires either an authoritative read-only probe or human reconciliation.
@@ -74,6 +77,11 @@ targets:
 **GitHub.** A release or tag must have exactly the name. A PR matches by its branch or whole title, a comment by a whole line. A marker made from `{{.idempotency_key}}` or `{{.run_id}}` (12 characters or more) may also stand inside a text, as a word of its own. `v1.2` never matches `v1.20`. A near miss, a match from before the run, and a 404 from a repository that the token cannot see are `INCONCLUSIVE`. A **draft** release has no tag yet, so GitHub reports it as absent: do not use the `release` kind for drafts.
 
 **PostgreSQL.** A standby can lag behind, so a row that is missing there is `INCONCLUSIVE`. On a primary the driver waits for every transaction that is writing, prepared ones included, and looks again. If one stays open for three quarters of the probe's timeout, the verdict is `INCONCLUSIVE`. Such transactions are counted for the whole server, because PostgreSQL does not show an ordinary role which database they write to. A transaction that starts to write after the probe looked is not covered; the wait after the dispatch timeout before an automatic retry is there for that. The `sql` driver with `sql_driver: pgx` does the same.
+
+**HTTP.** The `http` driver believes what you configure: with its defaults a 404 means absent. If the API also answers 404 to
+a key that may not see the record, use a [probe pack](probe-packs.md), which never takes a 404 for absence. The driver answers `INCONCLUSIVE`
+if a placeholder stands in the scheme or host of `url`, if an answer that it reads a field from has more than 64 KiB or data after the JSON value, and if
+`json_absent_equals` matches on one page of several (`Link: rel="next"`, or a `has_more` that is not `false`).
 
 ## Status codes of `/proxy`
 

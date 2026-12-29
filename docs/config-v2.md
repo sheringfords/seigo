@@ -186,8 +186,9 @@ probe:
     absent_status: 404
 ```
 
-The drivers are `http`, `sql`, `postgres`, `stripe`, `github`, `git`, `deploy`, `object` and
-`cmd`. Only the `stripe` template brings one: Seigo puts its key into the object's metadata
+The drivers are `http`, `sql`, `postgres`, `stripe`, `github`, `git`, `deploy`, `object`,
+`cmd` and `pack`. A [probe pack](probe-packs.md) is a file for an API that has no driver. The scheme and the host of an
+`http` probe must be literal. Only the `stripe` template brings one: Seigo puts its key into the object's metadata
 and looks for it there. `github` has none, because a wrong "not there" would send a call
 twice. Without a probe an operator settles what is unknown.
 
