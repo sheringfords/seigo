@@ -210,6 +210,9 @@ stdio proxy (`seigo proxy`, `seigo wrap`) uses the same kernel, but it runs as t
 - Copies of `seigo serve` itself, each on its own copy of the store, are not
   detected. Replicas must share one PostgreSQL.
 
+- An effect through `/v1/effects` is carried out by a program that Seigo does not see. The claim keeps honest workers apart. It does not stop
+  one that writes without a claim or reports a wrong outcome ([effects API](effects-api.md)).
+
 ## What is hardened, and what is experimental
 
 | Surface | State |
@@ -217,6 +220,7 @@ stdio proxy (`seigo proxy`, `seigo wrap`) uses the same kernel, but it runs as t
 | REST at `/proxy/<target>/...` and MCP over HTTP at `/mcp/<target>` of `seigo serve` | **Primary.** The tests that crash the server, corrupt its store or drop answers concentrate on these. Put production writes here. |
 | The stdio proxy (`seigo proxy`, `seigo wrap`), shell actions (`seigo run`), sagas (`seigo tx`) | **Experimental.** They share the kernel. Single crashes are tested, not every point between two commits. |
 | Shadow Production, the Git remote, remote verifiers, rules on live traffic | **Experimental.** Promotions are tested against real Git, SQLite and PostgreSQL, and one crash in the middle of one. |
+| The effects API (`/v1/effects`) and `Do`, and custom shadow surfaces | **Experimental.** They share the kernel. A worker that is killed before or after its write is tested. |
 | Information-flow labels, child scopes, memory lineage, quarantine, code mode | **Experimental** |
 | Adapters for Temporal, Restate, vLLM and SGLang, and the Neon provider | **Experimental, tested with stubs only.** Never run against the real systems. |
 

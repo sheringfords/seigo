@@ -69,6 +69,8 @@
 
 - `GET /v1/runs/{id}/proof?merkle=…&verify=true` and `seigo verify --merkle` checked the Merkle roots with the key inside the proof. They use the
   keys of the server and of the caller now. A run with events of two keys verifies there as well.
+- On PostgreSQL, two calls that brought the same new key at the same moment could get a `500` for one of them. Both get the one run now. Nothing was sent
+  twice before.
 - A client that lost its connection right when its run was claimed could leave the run UNCERTAIN although nothing was sent. Before the claim the
   run goes to `RETRYABLE_CONFLICT` now, and from the claim on the call is sent and recorded.
 - `/v1/events` on PostgreSQL skipped events of a transaction that got its numbers early and committed late.
@@ -116,6 +118,12 @@
 
 ### Added
 
+- **Effects that Seigo does not send** (`/v1/effects/prepare`, `claim`, `settle` and `reconcile`): a program of yours carries out a SQL statement, an RPC or
+  another write under a claim that is good once. A target needs `worker: true`, or `designate: { worker: … }`. See [the effects API](docs/effects-api.md).
+- **`Do(key, fn, probe)`** in Go (`sdk/go`), Python and TypeScript makes these calls. After a crash it asks the probe, and does not repeat the write blindly.
+- **Custom shadow surfaces**: a build of your own can register a database that is neither PostgreSQL nor SQLite, with `driver: surface`. See
+  [a database of another kind](docs/shadow-databases.md#a-database-of-another-kind).
+- The signed event `outcome_claimed` records what a caller saw at a target. Seigo's own probes have other events.
 - `seigo serve --rotate-incarnation` ends all leases, approval tokens and callback registrations at this start.
 - `fence_token_header` on a target.
 - `Retry-After` of a target reaches the agent, over HTTP and MCP, with `retry_after_ms` in the body.

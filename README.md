@@ -62,7 +62,7 @@ seigo verify <id>
 | :--- | :--- |
 | TLA+ model checking | 11,374,825 states of the kernel model and 0 violations, within small bounds |
 | Crash simulation | 5,000 schedules with killed processes and swarms, 0 violations |
-| Mutation tests | 1,098 deliberate bugs, each caught by a test |
+| Mutation tests | 1,133 deliberate bugs, each caught by a test |
 | Policy decision | 1.6 us for 8 rules, without an allocation ([benchmarks](docs/benchmarks.md)) |
 
 The models prove neither larger systems nor the Go code. [The evidence file](docs/conformance/evidence-v1.0.md) names every test and what it does not cover.
@@ -88,7 +88,7 @@ make race   # every test, with the race detector
 | [CLI](docs/cli.md) · [seigo.yaml](docs/config-v2.md) · [Playbook](PLAYBOOK.md) | Every command, the configuration, and the setup steps for an agent and its operator |
 | [Operations](docs/operations.md) · [Keys and anchors](docs/keys-and-anchors.md) | Start, stop, backup, restore, several servers, signing keys |
 | [Shadow Production](docs/shadow-production.md) · [Databases](docs/shadow-databases.md) · [Rules](docs/shadow-rules.md) · [Git](docs/git-remote.md) · [Verifiers](docs/remote-worker-profile.md) | Rehearse and promote changes |
-| [Provider contracts](docs/provider-contracts.md) · [Probe packs](docs/probe-packs.md) · [Pinned manifests](docs/pinned-manifests-memory-lineage.md) | What Seigo expects of a target |
+| [Effects API](docs/effects-api.md) · [Provider contracts](docs/provider-contracts.md) · [Probe packs](docs/probe-packs.md) · [Pinned manifests](docs/pinned-manifests-memory-lineage.md) | What Seigo expects of a target |
 | [Adapters](docs/adapters/README.md) | Harnesses, workflow engines, code mode, inference |
 | [Execution Witness](docs/witness-v1.md) · [RFCs](docs/rfcs/) | File formats and the protocol |
 | [Security policy](SECURITY.md) · [Roadmap](docs/roadmap.md) · [Changelog](CHANGELOG.md) | Reports, plans and changes |
