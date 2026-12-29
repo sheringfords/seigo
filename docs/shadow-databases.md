@@ -234,7 +234,7 @@ For each new login, before the copy is restored, Seigo checks:
 | The login cannot connect to production, or to another copy | yes | yes |
 | The login cannot connect to any other database | yes | **no** |
 | The login is a member of no role | not checked | yes |
-| In each database that the login can open, it can use no table, view, `SECURITY DEFINER` routine or foreign server. Seigo connects as the login and looks. Objects of extensions do not count | not needed | yes |
+| In each database that the login can open, it can use no table, view, sequence, `SECURITY DEFINER` routine, large object or foreign server. Seigo connects as the login and looks. A closed schema does not help, because an operator or a type can lead into it. Objects of extensions do not count | not needed | yes |
 
 If a check fails, there is no copy, and the server log names the database and the object. Production itself always
 needs this, which its owner can run:
@@ -252,8 +252,9 @@ GRANT CONNECT ON DATABASE billing TO billing_app;   -- each role that needs it
 - Seigo checks when it makes a copy. A right that somebody grants to `PUBLIC` later is open to the agents that are at work.
 - All copies share the processors, memory and disk of production's server, as with `dump` in the default mode.
 
-If that is too much, let `dsn_env` lead to a server of its own. The report names the databases that stayed open, under
-`open_databases`, and the witness has `database_isolation`.
+If that is too much, let `dsn_env` lead to a server of its own. The signed witness has `database_isolation`, and names the databases
+that stayed open: `agent_copy_open_databases` for the agent's copy, and `open_databases` for the verified one. When a receipt is checked, the session and its
+report must say the same.
 
 This mode is tested with a role that is no superuser on PostgreSQL 14 and 18, but not on RDS or Azure.
 
@@ -325,10 +326,22 @@ names the table and the reason, and no value.
 What Seigo does so that no old value stays:
 
 - All transforms run in one transaction, with the triggers of the copy switched off. An audit trigger would store the old value elsewhere.
-- In PostgreSQL, materialized views are filled again, and `ANALYZE` renews the statistics, which hold frequent values.
+- In PostgreSQL, materialized views are filled again, and `ANALYZE` renews the statistics, which hold frequent values. See below for
+  statistics that it does not renew.
 - In SQLite, the agent's file is written anew from the masked copy, because old values stay in unused pages.
 - In PostgreSQL, a rule for `UPDATE`, a foreign table, or a row security policy that hides rows from the owner is refused. So is a large
   object in a database with `sensitive: true`.
+
+**Statistics that `ANALYZE` does not renew.** It leaves the old ones if a table, partition, materialized view or partial index has no row, if a view
+has no data, or if a column has `STATISTICS 0`. A copy made with `pg_template` or `neon` brings such statistics from its source. From PostgreSQL 18 on
+Seigo clears them first. Before 18, and for `CREATE STATISTICS` objects in every version, a session does not start if a masked
+table, its partitions or parents, or any materialized view has some. The server log names them. To get rid of them, do one of these in the source:
+
+- Create the view, index or statistics object again. Do not run `ANALYZE` while it holds values.
+- Set the target back with `ALTER TABLE ... ALTER COLUMN ... SET STATISTICS -1`.
+- For an empty table, create the table again, or use the provider `dump`, which does not copy statistics.
+
+An empty partition with `FORCE ROW LEVEL SECURITY` is refused too, because its statistics are hidden from the check.
 
 **What masking does not cover:**
 
