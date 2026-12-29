@@ -3,6 +3,9 @@
  * Works with Node 18+, Bun, Deno, and Vercel AI SDK tool handlers.
  */
 
+import { runEffect } from "./src/effects.mjs";
+import type { EffectClaim, EffectRef, EffectResult, EffectSpec, Finding } from "./src/effects.mjs";
+
 export class SeigoError extends Error {
   constructor(
     message: string,
@@ -12,6 +15,11 @@ export class SeigoError extends Error {
   ) {
     super(message);
     this.name = "SeigoError";
+  }
+
+  /** Milliseconds until the same call can lead further, or 0. */
+  get retryAfterMs(): number {
+    return Number(this.payload.retry_after_ms ?? 0);
   }
 }
 
@@ -42,6 +50,27 @@ export class CircuitBreakerOpenError extends SeigoError {
     this.name = "CircuitBreakerOpenError";
   }
 }
+
+/** Somebody else holds the claim of an effect, or its resource. */
+export class InFlightError extends SeigoError {
+  constructor(message: string, status: number, runId?: string, payload?: Record<string, unknown>) {
+    super(message, status, runId, payload);
+    this.name = "InFlightError";
+  }
+}
+
+/** An effect did not happen, and never will under its key. */
+export class EffectFailedError extends SeigoError {
+  constructor(message: string, status: number, runId?: string, payload?: Record<string, unknown>) {
+    super(message, status, runId, payload);
+    this.name = "EffectFailedError";
+  }
+}
+
+const effectErrors = {
+  failed: EffectFailedError, uncertain: UncertainError, approval: ApprovalRequiredError, in_flight: InFlightError,
+  circuit: CircuitBreakerOpenError, denied: PolicyDeniedError, other: SeigoError,
+};
 
 // token is the agent's token. Give a client an operator's token only in a program
 // that no agent controls: it can approve calls. A token is not sent in clear text
@@ -113,6 +142,30 @@ export class SeigoClient {
     return data;
   }
 
+  /**
+   * Carry out an effect once for `key` that Seigo cannot send itself: a SQL statement,
+   * an RPC, a message to a queue. `fn` runs only under a claim. Any error but NotApplied
+   * means that the outcome is unknown. If an earlier attempt ended without an outcome,
+   * `probe` says what became of it before anything is done again. Without it the server
+   * decides alone.
+   */
+  async do<T>(
+    key: string,
+    fn: (claim: EffectClaim) => Promise<T> | T,
+    probe: ((ref: EffectRef) => Promise<Finding> | Finding) | undefined | null,
+    effect: EffectSpec,
+  ): Promise<EffectResult<T>> {
+    return runEffect<T>(
+      (path, body) => this.request("POST", `/v1/effects/${path}`, body),
+      (kind, message, status, data, cause) => {
+        const err = new effectErrors[kind](message, status, typeof data.run_id === "string" ? data.run_id : undefined, data);
+        if (cause !== undefined) (err as { cause?: unknown }).cause = cause;
+        return err;
+      },
+      key, fn, probe, effect,
+    );
+  }
+
   // deep adds counts, the circuit breaker and secret references, and needs an
   // operator token.
   async health({ deep = false }: { deep?: boolean } = {}): Promise<Record<string, unknown>> {
@@ -154,3 +207,6 @@ export function seigoGuard<TArgs extends unknown[]>(
 
 export {canonical_key, downstream_idempotency_key, encode_fence_token,
   parse_fence_token, jcs, strict_loads, verify_receipt} from "./src/protocol.mjs";
+
+export { NotApplied } from "./src/effects.mjs";
+export type { EffectClaim, EffectRef, EffectResult, EffectSpec, Finding } from "./src/effects.mjs";

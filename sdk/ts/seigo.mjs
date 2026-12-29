@@ -3,6 +3,8 @@
  * TypeScript declarations live in `./seigo.d.ts` (and full TS source in `./seigo.ts`).
  */
 
+import { runEffect } from "./src/effects.mjs";
+
 export class SeigoError extends Error {
   constructor(message, status = 0, runId = undefined, payload = {}) {
     super(message);
@@ -10,6 +12,11 @@ export class SeigoError extends Error {
     this.status = status;
     this.runId = runId;
     this.payload = payload;
+  }
+
+  /** Milliseconds until the same call can lead further, or 0. */
+  get retryAfterMs() {
+    return Number(this.payload.retry_after_ms ?? 0);
   }
 }
 
@@ -40,6 +47,27 @@ export class CircuitBreakerOpenError extends SeigoError {
     this.name = "CircuitBreakerOpenError";
   }
 }
+
+/** Somebody else holds the claim of an effect, or its resource. */
+export class InFlightError extends SeigoError {
+  constructor(message, status, runId, payload) {
+    super(message, status, runId, payload);
+    this.name = "InFlightError";
+  }
+}
+
+/** An effect did not happen, and never will under its key. */
+export class EffectFailedError extends SeigoError {
+  constructor(message, status, runId, payload) {
+    super(message, status, runId, payload);
+    this.name = "EffectFailedError";
+  }
+}
+
+const effectErrors = {
+  failed: EffectFailedError, uncertain: UncertainError, approval: ApprovalRequiredError, in_flight: InFlightError,
+  circuit: CircuitBreakerOpenError, denied: PolicyDeniedError, other: SeigoError,
+};
 
 // token is the agent's token. Give a client an operator's token only in a program
 // that no agent controls: it can approve calls. A token is not sent in clear text
@@ -100,6 +128,25 @@ export class SeigoClient {
     return data;
   }
 
+  /**
+   * Carry out an effect once for `key` that Seigo cannot send itself: a SQL statement,
+   * an RPC, a message to a queue. `fn` runs only under a claim. Any error but NotApplied
+   * means that the outcome is unknown. If an earlier attempt ended without an outcome,
+   * `probe` says what became of it before anything is done again. Without it the server
+   * decides alone.
+   */
+  async do(key, fn, probe, effect) {
+    return runEffect(
+      (path, body) => this._request("POST", `/v1/effects/${path}`, body),
+      (kind, message, status, data, cause) => {
+        const err = new effectErrors[kind](message, status, data.run_id, data);
+        if (cause !== undefined) err.cause = cause;
+        return err;
+      },
+      key, fn, probe, effect,
+    );
+  }
+
   // deep adds counts, the circuit breaker and secret references, and needs an
   // operator token.
   async health({ deep = false } = {}) {
@@ -136,3 +183,5 @@ export function seigoGuard(client, target, path, buildPayload) {
 
 export {canonical_key, downstream_idempotency_key, encode_fence_token,
   parse_fence_token, jcs, strict_loads, verify_receipt, fold_key} from "./src/protocol.mjs";
+
+export { NotApplied } from "./src/effects.mjs";
