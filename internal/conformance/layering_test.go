@@ -30,7 +30,7 @@ var layers = []struct {
 	{"state", "airlock authority concurrency epoch gitfence ifc lease memory permit"},
 	{"transport", "alert broker ifc/ifchttp notify protocol reconcile speculate"},
 	{"enforcement", "admission change effectkernel engine feedback guard shadow tx witness"},
-	{"surface", "adapters/codemode adapters/effect adapters/inference adapters/workflow mcp proxy server studio"},
+	{"surface", "adapters/codemode adapters/effect adapters/inference adapters/workflow mcp proxy server"},
 	{"harness", "adapters/livetest conformance dst sim"},
 }
 

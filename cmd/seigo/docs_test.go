@@ -74,7 +74,7 @@ func TestDocumentsAreTrue(t *testing.T) {
 		}
 		agents++
 		for _, m := range block.FindAllStringSubmatch(body, -1) {
-			for _, bad := range []string{"OPERATOR_TOKEN", "--init-tokens", "seigo up\n", "seigo studio", "seigo approve", "sudo", "seigo/env", "insecure", "allow-unverified"} {
+			for _, bad := range []string{"OPERATOR_TOKEN", "--init-tokens", "seigo up\n", "seigo approve", "sudo", "seigo/env", "insecure", "allow-unverified"} {
 				if strings.Contains(m[2], bad) {
 					t.Errorf("step %q makes the agent use %q", title, bad)
 				}

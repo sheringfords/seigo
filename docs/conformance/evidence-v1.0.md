@@ -1280,10 +1280,9 @@ on macOS). "Real" means that the test uses the shipped code with a real store.
 | **Without a checkpoint that can be written, nothing is issued or spent**, and all of it works again afterwards. | `authority.TestUnwritableCheckpointHasNoIncarnation`, `server.TestUnwritableCheckpointStopsAuthority` | real; the directory of the file is moved away | No disk was filled. |
 | **Two integers that are one floating-point number have two cache keys.** | `speculate.TestT13_ArgumentsKeepEveryDigit` | real | |
 
-### 2.21 Grants, version 2 files, changes, Studio and the demo
+### 2.21 Grants, version 2 files, changes and the demo
 
-Tests ran on SQLite on macOS. The page's code runs in Node against a small stand-in for the
-browser.
+Tests ran on SQLite on macOS.
 
 | Property | Tests | Evidence class | Gaps |
 |---|---|---|---|
@@ -1292,12 +1291,10 @@ browser.
 | **`seigo config explain` prints no secret field, and no user, password, query value or fragment of a URL.** | `config.TestExplain`, `…ExplainRedactsV1`, `…ExplainRedactsURLs`, `cmd/seigo.TestConfigExplain`, `…ConfigExplainHidesURLCredentials` | real | As above. |
 | **What waits for a person is never hidden by newer calls**, and a list that is not complete says so. | `change.TestWaitingIsNeverHidden`, `server.TestChangesList` (roles and tenants) | real | More than 200 waiting calls of one state are cut, with `truncated`. |
 | **A steward promotes the verification that they named**, and nothing starts without a name, also when a crash follows the claim. | `server.TestPromoteOnlyWhatWasSeen`, `…PromotionContinuesWithoutSeenWitness`, `cmd/seigo.TestChangeCommandsOnAServer` | real server | Seigo cannot know that a person read what they named. A promotion that an earlier version started continues without a name. |
-| **Signing out of Studio ends the session**, also for a copy of it. | `studio.TestSignOutEndsTheSession`, `app_test.mjs` | real handler | The access code stays valid until Studio ends. |
-| **Only Studio's own page decides**: not another origin, a rebound name, a request without the session, or an unlisted route. | `studio.TestOnlyThePageItselfDecides`, `…DecisionsReachOnlyTheirRoute`, `…Login`, `…PageLoadsNothingFromElsewhere`, `app_test.mjs` | real handler; requests are made by the test and not by a browser | A program of the same user is not kept out. |
 | **Earlier commands work without a tier.** | `cmd/seigo.TestEveryOldCommandStillWorks` | real | It compares how both forms parse, not every effect. |
 | **The demo leaves nothing behind**, also when it is interrupted. | `cmd/seigo.TestDemo`, `…DemoKeep`, `…DemoInterrupted` | real, in one process | A `kill -9` leaves a temporary directory. |
 
-18 mutants were added for these properties.
+18 mutants were added for these properties. 5 of them went with Studio, which was removed.
 
 ### 2.22 Database branches and migration telemetry
 
@@ -1519,7 +1516,7 @@ The suite had 876 mutants then.
 | **A crash between the approval and the callback loses neither.** The next leader sends the callback at least once, with the same key, and the target gets the call once. | `server.TestDST_CallbackSurvivesACrashAfterTheApproval` | simulated kill before and after each write of the store, SQLite | No real process was killed between the send and its record. A lost answer is a `502` there. |
 | **An upgrade keeps old runs.** | `store.TestMigrationV22KeepsOldRuns` | real, both databases | Not timed on a large database. |
 
-60 mutants were added for these properties. Those of the PostgreSQL parts need `SEIGO_TEST_PG_DSN`. The suite has 976 mutants now.
+60 mutants were added for these properties. Those of the PostgreSQL parts need `SEIGO_TEST_PG_DSN`. The suite had 976 mutants then. It has 971 since Studio was removed.
 
 ## 3. Integration evidence
 

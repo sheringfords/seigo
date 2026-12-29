@@ -18,7 +18,6 @@ seigo show <id> [--json]
 seigo approve <id> [--actor <name>]
 seigo deny <id> [--reason "..."]
 seigo verify <file | run-id | session> [--key <signing.pub | key_id=base64>]
-seigo studio [--listen 127.0.0.1:7702] [--token-env SEIGO_TOKEN] [--env-file <file>] [--read-only]
 seigo doctor [--state <dir>] [--remote --server <url>] [--verify-first-op]
 seigo policy test [--json] <policy.yaml> <fixtures.json>
 seigo config explain [--json | --yaml] [<file>] | seigo config check [<file>]
@@ -58,15 +57,7 @@ your server listens there, pass `--server http://127.0.0.1:8787`.
 receipt apart. Without `--key` a proof bundle is only checked against the key that it brings along.
 For a witness the exit code is 3 if no given key signed it.
 
-### Studio
-
-`seigo studio` serves a page on a loopback address with the changes that wait, what they do, and
-buttons to decide. It prints an access code, which you enter once in each browser tab. Whoever has the code
-decides as the operator whose token Studio holds. The page never gets that token. Studio refuses
-requests of other origins, loads nothing from elsewhere, and promotes only the verification that
-was on the page. "Sign out" ends the session in every tab, also for a copy of it. The access code
-stays valid until Studio ends. `--read-only` refuses every decision. `seigo-inspect` is a separate read-only
-view of runs, transactions and live events.
+`seigo-inspect` is a separate program with a read-only view of runs, transactions and live events.
 
 ## All other commands
 

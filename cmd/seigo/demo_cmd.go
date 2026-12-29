@@ -28,7 +28,6 @@ import (
 	"github.com/sheringfords/seigo/internal/server"
 	"github.com/sheringfords/seigo/internal/shadow"
 	"github.com/sheringfords/seigo/internal/store"
-	"github.com/sheringfords/seigo/internal/studio"
 	"github.com/sheringfords/seigo/internal/witness"
 )
 
@@ -100,7 +99,7 @@ func cmdDemo(keep bool, port int) int {
 
 // runDemo returns an exit code. With keep it calls ready, if set, and stays
 // until ctx ends.
-func runDemo(ctx context.Context, out io.Writer, exe string, keep bool, port int, ready func(*demo, string, string)) (code int) {
+func runDemo(ctx context.Context, out io.Writer, exe string, keep bool, port int, ready func(*demo)) (code int) {
 	start := time.Now()
 	d := &demo{out: out, exe: exe, tokens: map[string]string{"coder": randomToken(), "release-manager": randomToken()}}
 	defer d.close()
@@ -125,7 +124,7 @@ shows the rules, not a boundary: an agent with a shell here could go around
 them. For real use run Seigo as another user or on another host.
 `)
 	if !keep {
-		fmt.Fprintf(out, "\nEverything was removed. Next:\n  seigo up --demo --keep   decide yourself, in Studio\n  %s\n                           lets your coding agent set up your project\n", playbookURL)
+		fmt.Fprintf(out, "\nEverything was removed. Next:\n  seigo up --demo --keep   decide about two changes yourself\n  %s\n                           lets your coding agent set up your project\n", playbookURL)
 		return 0
 	}
 	if err := d.wait(ctx, ready); err != nil {
@@ -545,8 +544,9 @@ func (d *demo) evidence(ctx context.Context, runID, sessionID string) error {
 	return nil
 }
 
-// wait leaves two changes for a person and serves Studio until ctx ends.
-func (d *demo) wait(ctx context.Context, ready func(*demo, string, string)) error {
+// wait leaves two changes for a person until ctx ends. The operator token that
+// it prints opens nothing but this demo and ends with it.
+func (d *demo) wait(ctx context.Context, ready func(*demo)) error {
 	if a, err := d.refund(ctx, "refund-4", 60000); err != nil || a.run == "" {
 		return errors.Join(err, want("held refund", false, a))
 	}
@@ -557,23 +557,16 @@ func (d *demo) wait(ctx context.Context, ready func(*demo, string, string)) erro
 	if _, err = d.rehearse(ctx, id, "002_note.sql", "ALTER TABLE invoices ADD COLUMN note TEXT;\n", true); err != nil {
 		return err
 	}
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return err
-	}
-	st, err := studio.New(studio.Options{Upstream: d.base, Token: d.tokens["release-manager"], Host: l.Addr().String()})
-	if err != nil {
-		_ = l.Close()
-		return err
-	}
-	srv := &http.Server{Handler: st, ReadHeaderTimeout: 5 * time.Second}
-	done := make(chan struct{})
-	go func() { defer close(done); _ = srv.Serve(l) }()
-	d.later(func() { _ = srv.Close(); <-done })
-	link := "http://" + l.Addr().String()
-	fmt.Fprintf(d.out, "\nTwo changes wait for you: a $600 refund and a database change.\n  Studio:      %s\n  Access code: %s\nCtrl-C ends the demo and removes everything.\n", link, st.Code())
+	fmt.Fprintf(d.out, `
+Two changes wait for you: a $600 refund and a database change. In another terminal:
+  export SEIGO_SERVER=%s SEIGO_TOKEN=%s
+  seigo changes
+  seigo show <id>
+  seigo approve <id> --server "$SEIGO_SERVER"   or: seigo deny <id>
+Ctrl-C ends the demo and removes everything.
+`, d.base, d.tokens["release-manager"])
 	if ready != nil {
-		ready(d, link, st.Code())
+		ready(d)
 	}
 	<-ctx.Done()
 	return nil

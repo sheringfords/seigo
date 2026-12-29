@@ -57,8 +57,6 @@ func commands() []command {
 			"seigo verify <witness.json> --key <signing.pub | key_id=base64>",
 			"seigo verify <run-id>   (the signed record of a run in the local state directory)",
 			"seigo verify <session>   (run a shadow session's checks on its server; operators only, if the app has a verify command)"}, cmdVerify},
-		{"studio", core, "decide in the browser instead", []string{
-			"seigo studio [--server <url>] [--listen 127.0.0.1:7702] [--read-only]   (operator token in SEIGO_TOKEN)"}, cmdStudio},
 		{"doctor", core, "check this installation", []string{
 			"seigo doctor [--state <dir>]",
 			"seigo doctor --verify-first-op   (send one operation the whole way: gate, approval, retry, evidence; --target and --tool use a running server)",

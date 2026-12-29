@@ -239,7 +239,7 @@ With PostgreSQL, a verification also records what the change did in its transact
   the lock is held all the while;
 - **rows** inserted, updated and deleted in each table, also by triggers and cascades.
 
-It stands under `migration_telemetry` in the report, in `seigo show` and in Studio, and a signed event
+It stands under `migration_telemetry` in the report and in `seigo show`, and a signed event
 holds its digest. **It informs you and decides nothing**: no check reads it, and the rules for destructive
 changes are the same with or without it. It does not cover statements with `CONCURRENTLY`, and the time on the
 copy is not the time in production.

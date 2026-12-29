@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"os"
@@ -65,62 +66,59 @@ func TestDemo(t *testing.T) {
 	}
 }
 
-// With --keep two changes wait, and Studio decides about them.
+// With --keep two changes wait, and what the demo prints is enough to decide
+// about them.
 func TestDemoKeep(t *testing.T) {
 	t.Setenv("TMPDIR", t.TempDir())
+	t.Chdir(t.TempDir())
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
 	ctx, stop := context.WithCancel(t.Context())
 	defer stop()
-	var link string
-	code := runDemo(ctx, io.Discard, exe, true, 0, func(d *demo, url, access string) {
-		link = url
-		ask := func(method, path, session, body string) (int, string) {
-			req, _ := http.NewRequest(method, url+path, strings.NewReader(body))
-			req.Header.Set("Origin", url)
-			req.Header.Set("Content-Type", "application/json")
-			req.Header.Set("X-Seigo-Studio-Session", session)
-			resp, err := http.DefaultClient.Do(req)
-			if err != nil {
-				t.Error(err)
-				return 0, ""
-			}
-			defer resp.Body.Close()
-			raw, _ := io.ReadAll(resp.Body)
-			return resp.StatusCode, string(raw)
+	var out bytes.Buffer
+	var base string
+	code := runDemo(ctx, &out, exe, true, 0, func(d *demo) {
+		defer stop()
+		base = d.base
+		_, line, _ := strings.Cut(out.String(), "\n  export ")
+		line, _, _ = strings.Cut(line, "\n")
+		for _, name := range []string{"SEIGO_SERVER", "SEIGO_TOKEN"} {
+			t.Setenv(name, "")
 		}
-		status, raw := ask("POST", "/api/login", "", `{"code":"`+access+`"}`)
-		_, rest, _ := strings.Cut(raw, `"session":"`)
-		session, _, _ := strings.Cut(rest, `"`)
-		if status != 200 || session == "" {
-			t.Errorf("login: %d %s", status, raw)
+		for _, set := range strings.Fields(line) {
+			name, value, _ := strings.Cut(set, "=")
+			t.Setenv(name, value)
+		}
+		do := func(args ...string) string {
+			code, stdout, msg := captured(t, func() int { return runCLI(args) })
+			if code != 0 {
+				t.Errorf("seigo %v: exit %d\n%s%s", args, code, stdout, msg)
+			}
+			return stdout
 		}
 		var l change.List
-		err := askAs(d.tokens["release-manager"], d.base, "/v1/changes", readTimeout, http.MethodGet, nil, &l)
-		if err != nil || l.Waiting != 2 {
+		if err := json.Unmarshal([]byte(do("changes", "--json")), &l); err != nil || l.Waiting != 2 {
 			t.Errorf("%+v %v", l, err)
+			return
 		}
+		terminal := approveTerminal
+		defer func() { approveTerminal = terminal }()
 		for _, c := range l.Changes[:l.Waiting] {
-			action, body := "approve", "{}"
-			if c.Kind == "session" {
-				_, raw := ask("GET", "/api/changes/"+c.ID, session, "")
-				i := strings.LastIndex(raw[:strings.Index(raw, `"cleaned_up"`)], `"signature":"`)
-				seen, _, _ := strings.Cut(raw[i+len(`"signature":"`):], `"`)
-				action, body = "promote", `{"seen":"`+seen+`"}`
-			}
-			if status, raw := ask("POST", "/api/changes/"+c.ID+"/"+action, session, body); status != 200 {
-				t.Errorf("%s: %d %s", action, status, raw)
-			}
+			approveTerminal = func() io.Reader { return strings.NewReader(c.ID + "\n") }
+			do("show", c.ID)
+			do("approve", c.ID, "--server", os.Getenv("SEIGO_SERVER"))
 		}
 		if err := d.sent(3); err != nil {
 			t.Error(err)
 		}
+		if here, err := os.ReadDir("."); err != nil || len(here) != 0 {
+			t.Errorf("the commands left %v here: %v", here, err)
+		}
 		if n := 0; d.db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('invoices') WHERE name = 'note'`).Scan(&n) != nil || n != 1 {
 			t.Error("the promotion did not reach production")
 		}
-		stop()
 	})
 	if code != 0 {
 		t.Errorf("exit %d", code)
@@ -128,8 +126,8 @@ func TestDemoKeep(t *testing.T) {
 	if left := demoDirs(t); len(left) != 0 {
 		t.Errorf("left behind: %v", left)
 	}
-	if _, err := http.Get(link); err == nil {
-		t.Error("Studio still listens")
+	if _, err := http.Get(base); err == nil {
+		t.Error("the server still listens")
 	}
 }
 
