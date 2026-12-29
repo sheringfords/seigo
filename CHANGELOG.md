@@ -42,6 +42,9 @@
     and no longer for as long as it lives.
 13. **`GET /v1/runs` refuses a parameter that it does not know**, an empty one, one that is there twice, and a `limit` outside of 1 to 100, with a 400.
     It ignored them before, and a filter with a typing error would return every run.
+14. **`seigo studio` is gone**, with its page. Decide with `seigo changes`, `seigo show`, `seigo approve` and `seigo deny`. Set `SEIGO_SERVER`,
+    and an operator's token in `SEIGO_TOKEN`. The routes under `/v1` that Studio used have not changed. `seigo up --demo --keep` prints
+    these commands with the address and the operator token of the demo.
 
 ### Fixed
 

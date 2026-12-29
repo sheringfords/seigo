@@ -177,7 +177,13 @@ seigo doctor --verify-first-op --server http://127.0.0.1:7700 --target database 
 It is held for approval. The operator decides, in their own terminal:
 
 ```bash
-sudo -u seigo -H sh -c 'cd && seigo studio --env-file ~/.config/seigo/env --token-env SEIGO_OPERATOR_TOKEN_OPS'
+sudo -u seigo -H sh   # a shell of the server's user; the next lines are typed in it
+cd && export SEIGO_SERVER=http://127.0.0.1:7700
+export SEIGO_TOKEN="$(sed -n 's/^SEIGO_OPERATOR_TOKEN_OPS=//p' .config/seigo/env)"
+seigo changes
+seigo show <run-id>
+seigo approve <run-id> --server "$SEIGO_SERVER"   # or: seigo deny <run-id>
+exit
 ```
 
 Then the agent runs its command again, with the `--key` that it printed.

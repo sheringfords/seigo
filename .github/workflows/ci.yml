@@ -100,7 +100,7 @@ jobs:
         run: |
           go test -count=1 -run '^TestVectors$' ./internal/witness
           node tools/execution-witness-verify_test.mjs
-      - name: Inspector and Studio UI tests
+      - name: Inspector tests
         run: node cmd/seigo-inspect/app_test.mjs
       - name: gofmt
         run: |

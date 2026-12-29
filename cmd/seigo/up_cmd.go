@@ -119,7 +119,7 @@ func cmdUp(args []string) int {
 		fmt.Fprintf(os.Stderr, "error: not set: %s\nPut each in %s (chmod 600)\n", strings.Join(missing, ", "), envPath)
 		return 1
 	}
-	fmt.Fprintf(os.Stderr, "%s is valid. What it allows: seigo config explain\nWhat waits for you: seigo studio, or seigo changes --server <url>\n", path)
+	fmt.Fprintf(os.Stderr, "%s is valid. What it allows: seigo config explain\nWhat waits for you: seigo changes --server <url>\n", path)
 	return cmdServe(serve)
 }
 

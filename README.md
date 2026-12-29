@@ -55,7 +55,7 @@ seigo up --demo
 
 This needs no account, no Docker and no other program, and takes a few seconds. An agent refunds $25 and retries. A refund of $50,000 is denied, and one of $800 waits for an operator. Then the agent changes a billing database on a copy, where Seigo catches a deleted invoice and an answer that differs from recorded traffic. A steward promotes the third try, and the signed evidence is checked offline. At the end everything is removed.
 
-`seigo up --demo --keep` leaves two changes for you to decide in [Studio](docs/cli.md#studio), in the browser.
+`seigo up --demo --keep` leaves two changes for you to decide with `seigo changes`, `seigo show` and `seigo approve`.
 
 ### 2. Let your coding agent set it up
 
@@ -88,7 +88,7 @@ RUN=$(sed 's/.*"run_id":"\([^"]*\)".*/\1/' held.json)
 curl -sS -X POST -H "Authorization: Bearer $SEIGO_OPERATOR_TOKEN" http://127.0.0.1:7700/v1/runs/$RUN/approve; echo
 ```
 
-Next steps: add your own HTTP API or MCP server under `targets:` in `seigo.yaml`, pass `--dsn postgres://...` to use PostgreSQL instead of SQLite, or decide about held calls in the browser with `seigo studio`. To listen on another address than loopback, `seigo serve` needs `--tls-cert` and `--tls-key`; client certificates (`--mtls-client-ca`) are optional. [Operations](docs/operations.md) covers backup, restore and key rotation.
+Next steps: add your own HTTP API or MCP server under `targets:` in `seigo.yaml`, pass `--dsn postgres://...` to use PostgreSQL instead of SQLite, or decide about held calls with [`seigo changes`](docs/cli.md#changes). To listen on another address than loopback, `seigo serve` needs `--tls-cert` and `--tls-key`; client certificates (`--mtls-client-ca`) are optional. [Operations](docs/operations.md) covers backup, restore and key rotation.
 
 ### 4. Connect an agent harness
 
@@ -169,7 +169,7 @@ More that you can do with it:
 - **Change a large table.** `CREATE INDEX CONCURRENTLY` runs after the commit, a lock that does not come within 2 seconds ends the attempt, and a dropped column does not pass because one of the same name comes back. See [database changes](docs/shadow-databases.md).
 - **Copy a large database fast.** Copies come from `pg_dump`, from a golden template that PostgreSQL 18 can clone, or from a Neon branch. The report shows the locks, rewrites and rows of the migration. See [how the copies are made](docs/shadow-databases.md#how-the-copies-are-made).
 - **Push with plain Git.** With `git_remote: true`, agents on any machine clone from Seigo and push back to it. A push starts a session and never moves a production branch. See [the Git remote](docs/git-remote.md).
-- **Keep what a steward learned.** `seigo shadow disengage` records why a session or call was stopped, and `seigo shadow rule` turns that into a rule for later sessions and for live calls through `/proxy` and `/mcp`. Rules can watch before they refuse, and count what they catch; operators can also inspect rules, toggle modes, and mark false rejects directly in Studio. A steward writes each rule: Seigo infers none. See [rules](docs/shadow-rules.md).
+- **Keep what a steward learned.** `seigo shadow disengage` records why a session or call was stopped, and `seigo shadow rule` turns that into a rule for later sessions and for live calls through `/proxy` and `/mcp`. Rules can watch before they refuse, and count what they catch; operators can also list rules, switch their mode and mark false rejects with `seigo shadow`. A steward writes each rule: Seigo infers none. See [rules](docs/shadow-rules.md).
 - **Protect the tests.** With `verifier_test_paths`, a candidate that changes the tests that judge it is rejected. See [protected tests](docs/shadow-rules.md#tests-that-the-candidate-cannot-change).
 - **Verify on another machine.** `seigo verifier serve` runs untrusted code in Docker, Podman or a Linux namespace, on a host without Seigo keys or production credentials. See [remote verifiers](docs/remote-worker-profile.md).
 - **Hand over the proof.** `seigo witness export` writes a signed file about a run or a promotion that anyone can check offline. See [Execution Witness v1](docs/witness-v1.md).
@@ -253,7 +253,7 @@ PostgreSQL ran on the same machine with its default settings, which on macOS do 
 | REST at `/proxy/<target>/...` and MCP over HTTP at `/mcp/<target>` of `seigo serve` | **Primary.** The tests that crash the server, corrupt its store or drop answers concentrate on these. Put production writes here. |
 | The stdio proxy (`seigo proxy`, `seigo wrap`), shell actions (`seigo run`), sagas (`seigo tx`) | **Experimental.** They share the kernel. Single crashes are tested, not every point between two commits. |
 | Shadow Production, the Git remote, remote verifiers, rules on live traffic | **Experimental.** Promotions are tested against real Git, SQLite and PostgreSQL, and one crash in the middle of one. |
-| Information-flow labels, child scopes, memory lineage, quarantine, code mode, Studio | **Experimental** |
+| Information-flow labels, child scopes, memory lineage, quarantine, code mode | **Experimental** |
 | Adapters for Temporal, Restate, vLLM and SGLang, and the Neon provider | **Experimental, tested with stubs only.** Never run against the real systems. |
 
 A surface stays experimental until it has a test suite of its own that kills it between each two commits.
@@ -272,7 +272,7 @@ Read these before you rely on Seigo. [The security model](docs/security-model.md
 - **Writes are refused by default, reads are not:** `policy.default` is about writes. A `GET` through `/proxy` and the discovery of MCP tools need a token and a grant, and no policy.
 - **Seigo cannot see the OS user of an agent:** It warns at startup unless you name another user with `--agent-uid`. An agent that shares the server's user can read its tokens and its key.
 - **Grants are for `seigo serve`:** With a version 2 file, or `agent_targets:` in version 1, an agent reaches only what is granted. Without them every agent token reaches every target. `seigo proxy` and `seigo wrap` know no agents.
-- **Studio and the demo run as you:** Whoever has Studio's access code decides as its operator. `seigo up --demo` shows the rules on one machine under one user, which is not a boundary against an agent with a shell there.
+- **The demo runs as you:** `seigo up --demo` shows the rules on one machine under one user, which is not a boundary against an agent with a shell there.
 - **Fail-closed tenancy:** Map principals to tenants with `principal_tenants:` in `seigo.yaml`. Once `principal_tenants:` names any principal, every caller (including `global_operators:`) must appear in it or receive `403`.
 - **Sandbox limits need a delegated cgroup:** The `unshare` profile gives each command a root directory of its own and limits its processors, memory and processes. The limits need cgroup v2, delegated to the user of the worker. Without it, and always with `seatbelt` on macOS, `seigo verifier serve` starts only with `--allow-no-limits`. No profile is a virtual machine: a bug in the kernel is a way out.
 - **Local shadow verify and shell actions are off by default:** Both run as the server OS user and provide no credential isolation. They return `403` unless explicitly enabled (`--allow-local-shadow-verify`, `--allow-shell-actions`).
@@ -294,7 +294,7 @@ Read these before you rely on Seigo. [The security model](docs/security-model.md
 | :--- | :--- | :--- |
 | **01 Kernel (Shipped)** | Unified `effectkernel`, pure policy layers, single-use permits, TLA+ and trace refinement | `#34`, `#33`, `#28`, `#14` |
 | **02 Scale (In Progress)** | `ByteBudget` bulkheads, indexed shadow, APPA ledger, search attributes, split timeouts, FIFO queuing | [#23](https://github.com/sheringfords/seigo/issues/23), [#39](https://github.com/sheringfords/seigo/issues/39), [#40](https://github.com/sheringfords/seigo/issues/40), [#41](https://github.com/sheringfords/seigo/issues/41) |
-| **03 Craft & DX** | Durable awakeables, keyboard-first Studio, `seigo witness card`, `seigo exec`, SDK 1.0 | [#26](https://github.com/sheringfords/seigo/issues/26), [#38](https://github.com/sheringfords/seigo/issues/38), [#43](https://github.com/sheringfords/seigo/issues/43), [#44](https://github.com/sheringfords/seigo/issues/44), [#21](https://github.com/sheringfords/seigo/issues/21) |
+| **03 Craft & DX** | Durable awakeables, `seigo witness card`, `seigo exec`, SDK 1.0 | [#38](https://github.com/sheringfords/seigo/issues/38), [#43](https://github.com/sheringfords/seigo/issues/43), [#44](https://github.com/sheringfords/seigo/issues/44), [#21](https://github.com/sheringfords/seigo/issues/21) |
 | **04 Enterprise Trust** | Pluggable KMS/HSM & ML-DSA witness agility, Shadow DB masking, `seigo probe verify` | [#30](https://github.com/sheringfords/seigo/issues/30), [#31](https://github.com/sheringfords/seigo/issues/31), [#48](https://github.com/sheringfords/seigo/issues/48) |
 
 ## Documentation

@@ -77,7 +77,7 @@ func TestHelpTiers(t *testing.T) {
 		return out
 	}
 	top := help("--help")
-	for _, name := range strings.Fields("up connect changes show approve deny verify studio doctor policy config") {
+	for _, name := range strings.Fields("up connect changes show approve deny verify doctor policy config") {
 		if !strings.Contains(top, "\n  "+name+" ") {
 			t.Errorf("help does not list %s", name)
 		}

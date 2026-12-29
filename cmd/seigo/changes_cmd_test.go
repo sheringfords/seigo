@@ -32,7 +32,7 @@ func TestChangeCommandsOnAServer(t *testing.T) {
 	}
 	ctx, stop := context.WithCancel(t.Context())
 	defer stop()
-	code := runDemo(ctx, io.Discard, exe, true, 0, func(d *demo, _, _ string) {
+	code := runDemo(ctx, io.Discard, exe, true, 0, func(d *demo) {
 		defer stop()
 		t.Setenv("SEIGO_SERVER", d.base)
 		t.Setenv("SEIGO_TOKEN", d.tokens["release-manager"])
@@ -205,7 +205,7 @@ func TestVerifyAnyEvidence(t *testing.T) {
 	}
 	ctx, stop := context.WithCancel(t.Context())
 	defer stop()
-	runDemo(ctx, io.Discard, exe, true, 0, func(d *demo, _, _ string) {
+	runDemo(ctx, io.Discard, exe, true, 0, func(d *demo) {
 		defer stop()
 		pub := filepath.Join(d.dir, "state", "signing.pub")
 		pin := pinOf(d.id.PublicKey)
