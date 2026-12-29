@@ -128,7 +128,7 @@ func (s *Server) buildGuardRequest(r *http.Request, principal authPrincipal, act
 		OwnerID:         s.ownerID,
 		Method:          r.Method,
 		Transport:       transport,
-		WorkloadID:      deriveWorkloadID(r, principal, s.auth.Enabled(), MTLSOptions{AllowCNOnly: s.allowCNOnly}),
+		WorkloadID:      deriveWorkloadID(r, principal, s.authEnabled(), MTLSOptions{AllowCNOnly: s.allowCNOnly}),
 	}
 
 	if req.SessionID != "" {

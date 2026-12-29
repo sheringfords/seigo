@@ -129,7 +129,7 @@ func (s *Server) authenticateIdentity(r *http.Request) (authPrincipal, bool) {
 }
 
 func (s *Server) identify(r *http.Request) (authPrincipal, bool) {
-	if !s.insecure && !s.auth.Enabled() && !s.requireDPoP {
+	if !s.insecure && !s.authEnabled() && !s.requireDPoP {
 		return authPrincipal{}, false // nobody was configured, so nobody is let in
 	}
 	var mesh *MeshIdentity
@@ -156,7 +156,7 @@ func (s *Server) identify(r *http.Request) (authPrincipal, bool) {
 	}
 	hdr := strings.TrimSpace(r.Header.Get("Authorization"))
 	if !strings.HasPrefix(hdr, "Bearer ") {
-		return authPrincipal{}, false
+		return s.identifyExternal(r)
 	}
 	tok := strings.TrimSpace(strings.TrimPrefix(hdr, "Bearer "))
 	if tok == "" {
@@ -185,7 +185,7 @@ func (s *Server) identify(r *http.Request) (authPrincipal, bool) {
 			return authPrincipal{Role: RoleAgent, Principal: name, Enforced: true}, true
 		}
 	}
-	return authPrincipal{}, false
+	return s.identifyExternal(r)
 }
 
 func (s *Server) requireRole(w http.ResponseWriter, r *http.Request, requiredRole string) (authPrincipal, bool) {

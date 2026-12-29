@@ -39,7 +39,7 @@ func (s *Server) remoteProfile() []ProfileCheck {
 		}
 		out = append(out, ProfileCheck{name, ok, good})
 	}
-	add("authentication", s.auth.Enabled(), "every request is authenticated", "no tokens and no mTLS: everybody who reaches the server is an operator")
+	add("authentication", s.authEnabled(), "every request is authenticated", "no tokens and no mTLS: everybody who reaches the server is an operator")
 	add("shell actions", !s.allowShell, "off", "--allow-shell-actions is on: HTTP callers can run commands on this host")
 	add("local verification", !s.allowShadowVerify, "off", "--allow-local-shadow-verify is on: code written by agents can run on this host")
 	out = append(out, ConfigProfile(s.cfg)...)
