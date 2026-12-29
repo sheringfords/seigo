@@ -6201,6 +6201,41 @@ ORDER BY e.xid ASC`,
 		new:  "continue",
 		pkg:  "./internal/server", run: "^TestListRunsFiltersAndPages$",
 	},
+	{
+		name: "filter with a dot at its end is a value", invariant: "run lists (typed filters)",
+		file: "internal/server/search_attributes.go",
+		old:  "if dotted && bound == \"\" {",
+		new:  "if false && dotted {",
+		pkg:  "./internal/server", run: "^TestListRunsFiltersAndPages$",
+	},
+	{
+		name: "limit has two spellings", invariant: "run lists (typed filters)",
+		file: "internal/server/search_attributes.go",
+		old:  "strconv.Itoa(n) != value || ",
+		new:  "",
+		pkg:  "./internal/server", run: "^TestListRunsFiltersAndPages$",
+	},
+	{
+		name: "filter name has a zero byte", invariant: "run lists (typed filters)",
+		file: "internal/store/v21.go",
+		old:  "if !plainText(name) {",
+		new:  "if false {",
+		pkg:  "./internal/store", run: "^TestRunQueryRefusals$",
+	},
+	{
+		name: "filter value has a zero byte", invariant: "run lists (typed filters)",
+		file: "internal/store/v21.go",
+		old:  "a.Type == model.AttributeString && !plainText(a.Text)",
+		new:  "false",
+		pkg:  "./internal/store", run: "^TestRunQueryRefusals$",
+	},
+	{
+		name: "filter has a type that does not exist", invariant: "run lists (typed filters)",
+		file: "internal/store/v21.go",
+		old:  "return fmt.Errorf(\"there is no type %.80q\", a.Type)",
+		new:  "_ = fmt.Errorf(\"there is no type %.80q\", a.Type)",
+		pkg:  "./internal/store", run: "^TestRunQueryRefusals$",
+	},
 }
 
 func repoRoot(t *testing.T) string {

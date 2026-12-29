@@ -1500,7 +1500,7 @@ The suite had 876 mutants then.
 | **A page seeks in an index**, for equality, a range and the next page. | `store.TestRunQueriesSeekSQLite`, `…SeekPostgres` | the plans of both databases | PostgreSQL chooses by its statistics, so another database can get another plan. The filters without an index are in [operations](../operations.md#find-runs). |
 | **An upgrade keeps old runs**, and PostgreSQL orders them by bytes and not by its locale. | `store.TestMigrationV21KeepsOldRuns` | real, both databases | Not timed on a large database. |
 
-35 mutants were added for these properties. Two need `SEIGO_TEST_PG_DSN`. The suite has 911 mutants now.
+40 mutants were added for these properties. Two need `SEIGO_TEST_PG_DSN`. The suite has 916 mutants now.
 
 ## 3. Integration evidence
 
