@@ -380,12 +380,14 @@ func (c *Client) settle(ctx context.Context, claim *answer, outcome, reason stri
 			time.Sleep(time.Duration(try*try) * 100 * time.Millisecond)
 		}
 		got, err = c.postWithin(ctx, min(c.timeout(), settleTimeout), url.PathEscape(claim.RunID)+"/settle", body)
-		if err == nil && got.status < 500 && got.status != http.StatusTooManyRequests {
+		if err != nil {
+			continue
+		}
+		silent := got.status == http.StatusOK && got.Outcome == "" // it does not say what is recorded
+		if !silent && got.status < 500 && got.status != http.StatusTooManyRequests {
 			break
 		}
-		if err == nil {
-			err = got.fail(nil, nil)
-		}
+		err = got.fail(nil, nil)
 	}
 	if err == nil && got.status != http.StatusOK && got.Error != "lease_lost" {
 		if len(result) > 0 && got.status == http.StatusRequestEntityTooLarge { // the outcome counts more than the value

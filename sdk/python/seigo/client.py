@@ -397,9 +397,9 @@ class AsyncSeigoClient:
                 continue
             if status == 413 and body["result"] is not None:  # the outcome counts more than the value
                 body["result"] = None
-            elif status < 500 and status != 429:
-                if status == 200 or now.get("error") == "lease_lost":
-                    return status, now
+            elif status == 200 and now.get("outcome") or now.get("error") == "lease_lost":
+                return status, now
+            elif status != 200 and status < 500 and status != 429:
                 problem = now
                 break
             problem = now

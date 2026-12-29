@@ -131,18 +131,24 @@ async def stalls():
 
 
 async def unreadable():
-    """An answer that is cut off settles nothing."""
-    def cut(handler, step, n):
-        if step == "settle" and n == 1:
-            handler.send_response(200)
-            handler.end_headers()
-            handler.wfile.write(b'{"outcome":')
-            return True
-        return False
+    """An answer that is empty, cut off or silent about the outcome settles nothing."""
+    for answer in (b"", b" \n\t ", b'{"outcome":', b"null", b"[]", b"{}"):
+        for bad, tries in ((1, 2), (99, 4)):
+            def reply(handler, step, n):
+                if step != "settle" or n > bad:
+                    return False
+                handler.send_response(200)
+                handler.end_headers()
+                handler.wfile.write(answer)
+                return True
 
-    with Fake(cut) as srv:
-        await AsyncSeigoClient(srv.url).do("k", lambda c: 1, target="db", action="transfer")
-        assert len(srv.got["settle"]) == 2
+            with Fake(reply) as srv:
+                try:
+                    await AsyncSeigoClient(srv.url).do("k", lambda c: 1, target="db", action="transfer")
+                    assert bad == 1, answer
+                except UncertainError:
+                    assert bad == 99, answer
+                assert len(srv.got["settle"]) == tries, (answer, srv.got)
 
 
 async def main():

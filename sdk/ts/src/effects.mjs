@@ -1,5 +1,5 @@
 // The effects of `do`: prepare, claim, run the function, settle, and ask the probe about
-// an outcome that is unknown. send(path, body, init) returns {status, data}; fail(kind, text,
+// an outcome that is unknown. send(path, body, init) returns the Response; fail(kind, text,
 // status, data, cause) returns the error to throw.
 
 /** Throw it when it is certain that nothing changed: a transaction that was rolled back,
@@ -65,10 +65,10 @@ async function settle(post, fail, claim, outcome, reason, value) {
       problem = say(err);
       continue;
     }
-    if (got.status === 200 || got.data.error === "lease_lost") return got;
+    if ((got.status === 200 && got.data.outcome) || got.data.error === "lease_lost") return got;
     problem = `HTTP ${got.status} ${got.data.error ?? ""}`;
     if (got.status === 413 && body.result !== undefined) body.result = undefined; // the outcome counts more than the value
-    else if (got.status < 500 && got.status !== 429) break;
+    else if (got.status !== 200 && got.status < 500 && got.status !== 429) break;
   }
   throw fail("uncertain", `the outcome ${outcome} could not be recorded: ${problem}`, 0, { run_id: claim.run_id });
 }
@@ -83,16 +83,26 @@ export function checkTimeout(ms) {
   return Math.floor(ms);
 }
 
-// answers lets only an answer of Seigo through. A browser gives a redirect the status 0.
+// answers lets only an answer of Seigo through, which is a JSON object. The body of a
+// redirect is not even read. A browser gives a redirect the status 0.
 const answers = (send, fail, timeout) => async (path, body, most = Infinity) => {
-  const got = await send(path, body, effectInit(Math.min(timeout, most)));
-  if (got.status === 0 || (got.status >= 300 && got.status < 400)) {
-    throw fail("other", "the server answered with a redirect, which is not followed", got.status, {});
+  const res = await send(path, body, effectInit(Math.min(timeout, most)));
+  const { status } = res;
+  if (status === 0 || (status >= 300 && status < 400)) {
+    await res.body?.cancel().catch(() => {});
+    throw fail("other", "the server answered with a redirect, which is not followed", status, {});
   }
-  if (!got.data || typeof got.data !== "object" || Array.isArray(got.data) || "raw" in got.data) {
-    throw fail("other", `HTTP ${got.status} without a readable answer`, got.status, {});
+  const text = await res.text();
+  let data;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    data = undefined; // also an empty body
   }
-  return got;
+  if (!data || typeof data !== "object" || Array.isArray(data)) {
+    throw fail("other", `HTTP ${status} without a readable answer`, status, {});
+  }
+  return { status, data };
 };
 
 export async function runEffect(send, timeout, fail, key, fn, probe, effect) {

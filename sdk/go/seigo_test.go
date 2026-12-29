@@ -167,6 +167,25 @@ func TestStalledAnswers(t *testing.T) {
 	}
 }
 
+// An answer that is empty, cut off or silent about the outcome settles nothing.
+func TestUnreadableSettlements(t *testing.T) {
+	for _, answer := range []string{"", " \n\t ", `{"outcome":`, "null", "[]", "{}"} {
+		for bad, tries := range map[int]int{1: 2, 99: settleTries} {
+			srv := newFakeServer(t, func(w http.ResponseWriter, _ *http.Request, step string, n int) bool {
+				if step != "settle" || n > bad {
+					return false
+				}
+				_, _ = io.WriteString(w, answer)
+				return true
+			})
+			_, err := fakeEffect(t, srv.URL).Do(context.Background(), "k", func(context.Context, Claim) (any, error) { return 1, nil }, nil)
+			if (err == nil) != (bad == 1) || err != nil && !errors.Is(err, ErrUncertain) || srv.got("settle") != tries {
+				t.Errorf("%q, %d times: %d tries, %v", answer, bad, srv.got("settle"), err)
+			}
+		}
+	}
+}
+
 func TestTimeoutHasADefault(t *testing.T) {
 	if c := (&Client{}); c.timeout() != 30*time.Second || settleTimeout >= c.timeout() {
 		t.Errorf("the default is %s", c.timeout())

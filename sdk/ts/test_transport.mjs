@@ -76,11 +76,38 @@ for (const trickle of [false, true]) {
   }
 }
 
-// An answer that is cut off settles nothing.
-const srv = await fake((res, step, n) => step === "settle" && n === 1 && (res.end('{"outcome":'), true));
-await new SeigoClient(srv.url).do("k", () => 1, null, effect);
-assert.equal(srv.got.settle.length, 2);
-srv.close();
+// The body of a redirect is not read: this one never ends, and the client hangs up.
+for (const at of ["prepare", "settle"]) {
+  let left = 0;
+  const srv = await fake((res, step) => {
+    if (step !== at) return false;
+    res.writeHead(307, { Location: "/elsewhere" });
+    const timer = setInterval(() => res.write("{"), 5);
+    res.on("close", () => { left++; clearInterval(timer); });
+    return true;
+  });
+  const start = Date.now();
+  const { err } = await outcome(new SeigoClient(srv.url).do("k", () => 1, null, effect));
+  assert.match(err.message, /redirect/);
+  assert.ok(Date.now() - start < 5000, `${at}: it waited for the body of the redirect`);
+  await new Promise((done) => setTimeout(done, 100));
+  assert.equal(left, srv.got[at].length, `${at}: the body was not cancelled`);
+  srv.close();
+}
 
-for (const bad of [0, -1, NaN, Infinity]) assert.throws(() => new SeigoClient(srv.url, { effectTimeoutMs: bad }));
+// An answer that is empty, cut off or silent about the outcome settles nothing.
+for (const answer of ["", " \n\t ", '{"outcome":', "null", "[]", "{}"]) {
+  const what = `settlement answered with ${JSON.stringify(answer)}`;
+  const once = await fake((res, step, n) => step === "settle" && n === 1 && (res.end(answer), true));
+  const got = await new SeigoClient(once.url).do("k", () => 1, null, effect);
+  assert.deepEqual([got.state, once.got.settle.length], ["REPORTED_SUCCESS", 2], what);
+  once.close();
+  const always = await fake((res, step) => step === "settle" && (res.end(answer), true));
+  const { err } = await outcome(new SeigoClient(always.url).do("k", () => 1, null, effect));
+  assert.ok(err instanceof UncertainError, `${what}: ${err}`);
+  assert.equal(always.got.settle.length, 4, what);
+  always.close();
+}
+
+for (const bad of [0, -1, NaN, Infinity]) assert.throws(() => new SeigoClient("http://127.0.0.1:1", { effectTimeoutMs: bad }));
 console.log("PASS transport of do (Node/TS): redirects, stalled and unreadable answers");

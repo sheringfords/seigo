@@ -53,7 +53,7 @@ export type FailureKind = "failed" | "uncertain" | "approval" | "in_flight" | "c
 export declare function checkTimeout(ms: number): number;
 
 export declare function runEffect<T>(
-  send: (path: string, body: Record<string, unknown>, init: RequestInit) => Promise<{ status: number; data: Record<string, unknown> }>,
+  send: (path: string, body: Record<string, unknown>, init: RequestInit) => Promise<Response>,
   timeout: number,
   fail: (kind: FailureKind, message: string, status: number, data: Record<string, unknown>, cause?: unknown) => Error,
   key: string,

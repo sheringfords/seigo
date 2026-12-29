@@ -87,17 +87,21 @@ export class SeigoClient {
     this.#token = token;
   }
 
-  async _request(method, path, body, extraHeaders = {}, init = {}) {
+  _send(method, path, body, extraHeaders = {}, init = {}) {
     const headers = { Accept: "application/json", ...extraHeaders };
     if (this.#token) headers.Authorization = `Bearer ${this.#token}`;
     if (body !== undefined) headers["Content-Type"] = "application/json";
 
-    const res = await fetch(`${this.baseUrl}/${path.replace(/^\/+/, "")}`, {
+    return fetch(`${this.baseUrl}/${path.replace(/^\/+/, "")}`, {
       ...init,
       method,
       headers,
       body: body !== undefined ? JSON.stringify(body) : undefined,
     });
+  }
+
+  async _request(method, path, body, extraHeaders = {}) {
+    const res = await this._send(method, path, body, extraHeaders);
     const text = await res.text();
     let data = {};
     try {
@@ -141,7 +145,7 @@ export class SeigoClient {
    */
   async do(key, fn, probe, effect) {
     return runEffect(
-      (path, body, init) => this._request("POST", `/v1/effects/${path}`, body, {}, init),
+      (path, body, init) => this._send("POST", `/v1/effects/${path}`, body, {}, init),
       this.effectTimeoutMs,
       (kind, message, status, data, cause) => {
         const err = new effectErrors[kind](message, status, data.run_id, data);
