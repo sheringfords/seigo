@@ -10,9 +10,11 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// Grants and allowlists. All of them are off in a version 1 file that does not
-// name them, and the version 2 compiler always sets them. Each one can only
-// refuse more: none of them lets a call through that another gate refuses.
+// Grants and allowlists. The version 2 compiler always sets them. A version 1 file
+// that has neither agent_targets nor agent_apps leaves every agent every target, as
+// it always did, and seigo serve warns about it. With one of the two, what neither
+// names is refused. Each gate can only refuse more: none of them lets a call through
+// that another one refuses.
 
 // Grants maps the name of an agent to what it may reach. Nil means that no
 // grants are in force. A map that is there refuses everyone it does not name.
@@ -42,6 +44,35 @@ func (c *Config) AgentMayReach(principal, target string) bool {
 // of the app or clone it.
 func (c *Config) AgentMayUseApp(principal, app string) bool {
 	return c == nil || c.AgentApps.allows(principal, app)
+}
+
+// closeGrants makes a version 1 file that grants anything refuse everything else:
+// a file with agent_targets alone opens no shadow app, and the other way round.
+func (c *Config) closeGrants() {
+	if c.AgentTargets == nil && c.AgentApps == nil {
+		return
+	}
+	if c.AgentTargets == nil {
+		c.AgentTargets = Grants{}
+	}
+	if c.AgentApps == nil {
+		c.AgentApps = Grants{}
+	}
+}
+
+// OpenToEveryAgent names the targets and shadow apps that every agent token reaches,
+// because a version 1 file grants nothing.
+func (c *Config) OpenToEveryAgent() []string {
+	var out []string
+	if c.AgentTargets == nil {
+		out = append(out, sortedKeys(c.Targets)...)
+	}
+	if c.AgentApps == nil && c.Shadow != nil {
+		for _, app := range sortedKeys(c.Shadow.Apps) {
+			out = append(out, "shadow app "+app)
+		}
+	}
+	return out
 }
 
 // AllowsRoute reports whether allow_routes lets a write through. Reads (GET,

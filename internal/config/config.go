@@ -601,6 +601,7 @@ func parse(path string, data []byte) (*Config, *compilation, error) {
 	if err := errors.Join(rejectNullGrants(&root), cfg.Validate()); err != nil {
 		return nil, nil, fmt.Errorf("invalid config %s: %w", path, err)
 	}
+	cfg.closeGrants()
 	return &cfg, nil, nil
 }
 

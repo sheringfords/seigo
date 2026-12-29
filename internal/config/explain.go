@@ -133,7 +133,7 @@ func Explain(path string) (*Explanation, error) {
 	}
 	e.Operators = principals("operator", c.OperatorTokens, c.OperatorTokenEnv, operators)
 	if c.AgentTargets == nil && len(c.Targets) > 0 {
-		warn("every agent reaches every target; version: 2 grants targets to agents one by one")
+		warn("every agent reaches every target; agent_targets, or version: 2, grants targets to agents one by one")
 	}
 
 	probeSecrets := func(where string, rc *ReconcileConfig) {
