@@ -16,8 +16,8 @@ import (
 //   - The login cannot connect to production, nor to another copy.
 //   - It is a member of no role.
 //   - In every other database that it can open, it can use no table, view,
-//     SECURITY DEFINER routine or foreign server, except those of extensions.
-//     Seigo connects as the login and looks.
+//     sequence, SECURITY DEFINER routine, large object or foreign server, except
+//     those of extensions. Seigo connects as the login and looks.
 
 // openTo lists the databases, other than its own, that the login of a copy may
 // connect to.
@@ -58,11 +58,17 @@ func (d pgDB) closedEnough(ctx context.Context, c *dbConn, role, password string
 	return nil
 }
 
-const pgUsable = `SELECT 'the relation '||c.oid::regclass FROM pg_class c WHERE c.relkind IN ('r','p','v','m','f')
-		AND (has_table_privilege(c.oid,'SELECT,INSERT,UPDATE,DELETE,TRUNCATE') OR has_any_column_privilege(c.oid,'SELECT,INSERT,UPDATE'))
-		AND has_schema_privilege(c.relnamespace,'USAGE') AND %s
-	UNION ALL SELECT 'the SECURITY DEFINER routine '||p.oid::regprocedure FROM pg_proc p WHERE p.prosecdef AND has_function_privilege(p.oid,'EXECUTE')
-		AND has_schema_privilege(p.pronamespace,'USAGE') AND %s
+// pgUsable does not ask for USAGE on the schema. That right is needed to look up
+// a name, and there are ways without one: a public operator, cast, aggregate or
+// type calls its function, a SQL-standard function body has its tables by OID,
+// and nextval takes an OID. The login belongs to no role and owns nothing there,
+// so a large object is open to it through PUBLIC, or if nobody checks.
+const pgUsable = `SELECT 'the relation '||c.oid::regclass FROM pg_class c WHERE CASE
+		WHEN c.relkind IN ('r','p','v','m','f') THEN has_table_privilege(c.oid,'SELECT,INSERT,UPDATE,DELETE,TRUNCATE') OR has_any_column_privilege(c.oid,'SELECT,INSERT,UPDATE')
+		WHEN c.relkind='S' THEN has_sequence_privilege(c.oid,'USAGE,SELECT,UPDATE') END AND %s
+	UNION ALL SELECT 'the SECURITY DEFINER routine '||p.oid::regprocedure FROM pg_proc p WHERE p.prosecdef AND has_function_privilege(p.oid,'EXECUTE') AND %s
+	UNION ALL SELECT 'the large object '||l.oid FROM pg_largeobject_metadata l
+		WHERE current_setting('lo_compat_privileges')::bool OR EXISTS (SELECT 1 FROM aclexplode(l.lomacl) a WHERE a.grantee=0)
 	UNION ALL SELECT 'the foreign server '||s.srvname FROM pg_foreign_server s WHERE has_server_privilege(s.oid,'USAGE')
 	ORDER BY 1`
 

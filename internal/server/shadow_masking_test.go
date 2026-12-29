@@ -3,7 +3,10 @@ package server
 import (
 	"bytes"
 	"io/fs"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -185,6 +188,46 @@ func TestShadowMaskingAddedLater(t *testing.T) {
 	w.failures(w.act("operator", id, "verify"), "made with other masking")
 }
 
+// staticReplay records an answer that needs no database, and sets up its replay.
+func (p pgWorld) staticReplay() {
+	p.t.Helper()
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		p.t.Skip("python3 is needed")
+	}
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	p.t.Cleanup(up.Close)
+	const serve = `import http.server, os
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = b'{"ok":true}'
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+host, port = os.environ["SEIGO_SHADOW_ADDR"].split(":")
+s = http.server.HTTPServer((host, int(port)), H)
+if "SEIGO_SHADOW_ADDR_FILE" in os.environ:
+    with open(os.environ["SEIGO_SHADOW_ADDR_FILE"], "w") as f:
+        f.write("%s:%d" % s.server_address)
+s.serve_forever()
+`
+	p.cfg.Targets["billing-api"] = config.TargetConfig{Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: up.URL}
+	p.app("billing", func(a *config.ShadowApp) {
+		a.Replay = &config.ShadowReplay{ServeCommand: []string{python, "-c", serve}, Capture: []string{"billing-api"}, MaxSamples: 5}
+	})
+	if err := p.cfg.Validate(); err != nil {
+		p.t.Fatal(err)
+	}
+	p.srv = New(p.opts)
+	p.read("agent", "/status")
+	p.store() // has the record
+}
+
 func TestShadowMaskingStoryPostgres(t *testing.T) {
 	p := newPGWorld(t, "maskshop")
 	t.Setenv("SHADOW_TEST_MASKING_KEY", strings.Repeat("k", 40))
@@ -207,6 +250,8 @@ func TestShadowMaskingStoryPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	p.staticReplay()
+
 	r := p.want(p.do("agent", "POST", "/v1/shadow/sessions", `{"app":"billing"}`), 201, shadow.StateOpen)
 	id := r.Sess.ID
 	if got := p.text(p.connect(r.Acc.Database), "SELECT count(*) FILTER (WHERE email LIKE '%corp.test')||':'||count(DISTINCT email) FROM people"); got != "0:20" {
@@ -218,8 +263,40 @@ func TestShadowMaskingStoryPostgres(t *testing.T) {
 	if w := r.Sess.Witness; w.DatabaseIsolation != config.IsolationManaged || strings.Join(r.Sess.Copies.OpenDatabases, ",") != "maskneighbor" {
 		t.Errorf("isolation: %q, copies %+v", w.DatabaseIsolation, r.Sess.Copies)
 	}
-	if done := p.want(p.act("steward", id, "promote"), 200, shadow.StatePromoted); !done.Sess.CleanedUp || p.leftovers() != "" {
+	if w := r.Sess.Witness; strings.Join(w.OpenDatabases, ",") != "maskneighbor" || strings.Join(w.AgentOpenDatabases, ",") != "maskneighbor" {
+		t.Errorf("the witness names the open databases %q and, for the agent, %q", w.OpenDatabases, w.AgentOpenDatabases)
+	}
+	// A replay on its own makes another copy, and the witness stays about the
+	// verified one.
+	p.run(p.root, "CREATE DATABASE maskneighbor2")
+	t.Cleanup(func() {
+		p.run(p.connect(os.Getenv("SEIGO_SHADOW_PG_DSN")), "DROP DATABASE IF EXISTS maskneighbor2 WITH (FORCE)")
+	})
+	r = p.want(p.act("operator", id, "replay"), 200, shadow.StateVerified)
+	if got := strings.Join(r.Sess.Copies.OpenDatabases, ","); got != "maskneighbor" {
+		t.Errorf("after the replay the session names %s", got)
+	}
+	done := p.want(p.act("steward", id, "promote"), 200, shadow.StatePromoted)
+	if !done.Sess.CleanedUp || p.leftovers() != "" {
 		t.Errorf("left behind: %s", p.leftovers())
+	}
+	if err := done.Sess.CheckReceipt(p.opts.Identity.PublicKey); err != nil {
+		t.Error(err)
+	}
+	for name, forge := range map[string]func(*shadow.Session){
+		"the agent's copy": func(s *shadow.Session) { s.OpenDatabases = nil },
+		"the last copy":    func(s *shadow.Session) { b := *s.Copies; b.OpenDatabases = nil; s.Copies = &b },
+		"the isolation":    func(s *shadow.Session) { b := *s.Copies; b.Isolation = ""; s.Copies = &b },
+		"the report": func(s *shadow.Session) {
+			rep, c, b := *s.Report, *s.Report.DatabaseCopy, *s.Report.DatabaseCopy.Base
+			b.OpenDatabases = []string{"other"}
+			c.Base, rep.DatabaseCopy, s.Report = &b, &c, &rep
+		},
+	} {
+		forged := *done.Sess
+		if forge(&forged); forged.CheckReceipt(p.opts.Identity.PublicKey) == nil {
+			t.Errorf("%s: the session does not have to say what the witness says", name)
+		}
 	}
 	if got := p.text(p.prod, "SELECT count(*) FILTER (WHERE email LIKE 'ada%@corp.test')::text FROM people"); got != "20" {
 		t.Errorf("production has %s raw rows", got)

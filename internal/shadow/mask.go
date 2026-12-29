@@ -474,7 +474,85 @@ func (c *dbConn) postgresMasking(ctx context.Context, cfg *config.ShadowDatabase
 			}
 		}
 	}
-	return run("renew the statistics", "ANALYZE")
+	return c.renewStatistics(ctx, cfg)
+}
+
+// pgSampled are the relations whose statistics may hold a value that was masked:
+// the masked tables, what inherits from them (such as partitions), the parents
+// of all these, every materialized view, and the indexes of all of them. An
+// index on an expression has statistics of its own. pgSampledColumns has their
+// columns; of a table only the masked and the generated ones. $1 to $3 are the
+// masked columns.
+const pgSampled = `WITH RECURSIVE masked(oid,col,above) AS (
+		SELECT c.oid, m.col::name, false FROM unnest($1::text[],$2::text[],$3::text[]) m(nsp,rel,col)
+		JOIN pg_namespace n ON n.nspname=m.nsp JOIN pg_class c ON c.relnamespace=n.oid AND c.relname=m.rel
+		UNION SELECT CASE i.inhrelid WHEN masked.oid THEN i.inhparent ELSE i.inhrelid END, masked.col, i.inhrelid=masked.oid
+		FROM masked JOIN pg_inherits i ON i.inhrelid=masked.oid OR i.inhparent=masked.oid AND NOT masked.above
+	), holder(oid) AS (
+		SELECT oid FROM masked UNION SELECT c.oid FROM pg_class c WHERE c.relkind='m' AND `
+const pgSampledColumns = `
+	), sampled AS (
+		SELECT n.nspname, c.oid, c.relname, c.relkind, c.relispopulated, c.reltuples, a.attname, a.attstattarget
+		FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace JOIN pg_attribute a ON a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped
+		WHERE c.oid IN (SELECT oid FROM holder) AND (c.relkind='m' OR a.attgenerated<>'' OR (c.oid,a.attname) IN (SELECT oid,col FROM masked))
+		OR c.relkind='i' AND c.oid IN (SELECT indexrelid FROM pg_index WHERE indrelid IN (SELECT oid FROM holder))
+	) `
+
+// pgStale lists what ANALYZE left as it was, and so may be from before the
+// masking. ANALYZE writes statistics only if it got a row, and reltuples is 0 if
+// it got none. It passes over a view without data, and a column or an object
+// with the target 0. The statistics that a table has together with its children
+// come from the rows of all of them. The rows of a table with forced row
+// security are hidden from pg_stats, but the owner can lift that.
+const pgStale = `SELECT s.oid::regclass::text FROM sampled s LEFT JOIN pg_stats p ON p.schemaname=s.nspname AND p.tablename=s.relname AND p.attname=s.attname
+	WHERE (p.attname IS NOT NULL OR row_security_active(s.oid)) AND (s.attstattarget=0 OR NOT s.relispopulated OR
+		CASE WHEN p.inherited AND s.relkind='r' THEN NOT EXISTS (SELECT 1 FROM pg_inherits WHERE inhparent=s.oid) OR NOT EXISTS (
+			WITH RECURSIVE tree(oid) AS (SELECT s.oid UNION SELECT i.inhrelid FROM tree JOIN pg_inherits i ON i.inhparent=tree.oid)
+			SELECT 1 FROM tree JOIN pg_class k ON k.oid=tree.oid WHERE k.reltuples>0)
+		ELSE s.reltuples<=0 END)
+	UNION SELECT c.oid::regclass::text FROM pg_statistic_ext e JOIN pg_class c ON c.oid=e.stxrelid JOIN pg_namespace n ON n.oid=e.stxnamespace
+	WHERE c.oid IN (SELECT oid FROM holder) AND (e.stxstattarget=0 OR NOT c.relispopulated OR c.reltuples<=0
+		OR EXISTS (SELECT 1 FROM pg_attribute a WHERE a.attrelid=c.oid AND a.attnum=ANY(e.stxkeys) AND a.attstattarget=0))
+	AND (EXISTS (SELECT 1 FROM pg_stats_ext p WHERE p.statistics_schemaname=n.nspname AND p.statistics_name=e.stxname AND p.most_common_vals IS NOT NULL)
+		OR EXISTS (SELECT 1 FROM pg_stats_ext_exprs p WHERE p.statistics_schemaname=n.nspname AND p.statistics_name=e.stxname
+			AND (p.most_common_vals IS NOT NULL OR p.histogram_bounds IS NOT NULL OR p.most_common_elems IS NOT NULL)))
+	ORDER BY 1`
+
+// renewStatistics makes sure that no statistics are left from before the
+// masking. From version 18 on the owner can clear them; before, statistics that
+// ANALYZE does not replace are an error.
+func (c *dbConn) renewStatistics(ctx context.Context, cfg *config.ShadowDatabase) error {
+	rules, err := cfg.MaskRules()
+	if err != nil {
+		return err
+	}
+	schemas, tables, columns := []string{}, []string{}, []string{}
+	for _, r := range rules {
+		if r.Kind != config.MaskKeep {
+			schemas, tables, columns = append(schemas, r.Schema), append(tables, r.Table), append(columns, r.Column)
+		}
+	}
+	sampled := pgSampled + pgUserRelation + pgSampledColumns
+	clears, err := c.strings(ctx, "SELECT 'x' WHERE has_function_privilege(to_regprocedure('pg_clear_attribute_stats(text,text,text,boolean)'),'EXECUTE')")
+	if err != nil {
+		return maskError("clear the statistics", err)
+	}
+	if len(clears) > 0 {
+		if _, err := c.strings(ctx, sampled+`SELECT count(pg_clear_attribute_stats(nspname::text,relname::text,attname::text,inherited))::text FROM sampled, (VALUES (true),(false)) v(inherited)`, schemas, tables, columns); err != nil {
+			return maskError("clear the statistics", err)
+		}
+	}
+	if err := c.exec(ctx, "ANALYZE"); err != nil {
+		return maskError("renew the statistics", err)
+	}
+	stale, err := c.strings(ctx, sampled+pgStale, schemas, tables, columns)
+	if err != nil {
+		return maskError("check the statistics", err)
+	}
+	if len(stale) > 0 {
+		return fmt.Errorf("shadow: masking cannot renew the statistics of %s, which may hold old values: ANALYZE gets no row there, or its statistics target is 0; see masking in docs/shadow-databases.md", strings.Join(stale, ", "))
+	}
+	return nil
 }
 
 func (c *dbConn) pgMaskables(ctx context.Context) ([]maskable, error) {

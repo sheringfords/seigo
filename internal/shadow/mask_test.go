@@ -281,6 +281,92 @@ func TestShadowMaskingPostgres(t *testing.T) {
 	}
 }
 
+// ANALYZE keeps the statistics of what has no row, no data or the target 0. From
+// PostgreSQL 18 on they are cleared, and before such a copy is refused.
+func TestShadowMaskingStatisticsPostgres(t *testing.T) {
+	const statistics = `SELECT count(*) FROM (
+		SELECT concat(most_common_vals::text,histogram_bounds::text) v FROM pg_stats
+		UNION ALL SELECT most_common_vals::text FROM pg_stats_ext UNION ALL SELECT most_common_vals::text FROM pg_stats_ext_exprs) x WHERE v ~ 'corp.test|stale-'`
+	const all, none, clearable = "all", "none", "clearable"
+	const fill = ` SELECT 'stale-'||g%3 FROM generate_series(1,30) g`
+	for name, x := range map[string]struct {
+		do     []string
+		mask   []string
+		accept string // when there is a copy: clearable needs pg_clear_attribute_stats
+		stale  string // what the refusal names
+	}{
+		"a view that masking empties": {[]string{`CREATE MATERIALIZED VIEW v AS SELECT email FROM hr.people WHERE email LIKE '%corp.test'`, `ANALYZE`},
+			[]string{"hr.people.email", "email"}, clearable, "public.v"},
+		"a view that lost its data": {[]string{`CREATE MATERIALIZED VIEW v AS SELECT email FROM hr.people`, `ANALYZE`, `REFRESH MATERIALIZED VIEW v WITH NO DATA`},
+			[]string{"hr.people.email", "email"}, clearable, "public.v"},
+		"an emptied table": {[]string{`CREATE TABLE gone (a text)`, `INSERT INTO gone` + fill, `ANALYZE`, `DELETE FROM gone`},
+			[]string{"gone.a", "redact"}, clearable, "public.gone"},
+		"a generated column": {[]string{`CREATE TABLE gone (a text, b text GENERATED ALWAYS AS (lower(a)) STORED)`, `ALTER TABLE gone ALTER a SET STATISTICS 0`, `INSERT INTO gone` + fill, `ANALYZE`, `ALTER TABLE gone ALTER b SET STATISTICS 0`},
+			[]string{"gone.a", "redact"}, clearable, "public.gone"},
+		"an emptied partition": {[]string{`INSERT INTO visits SELECT 11, 'stale-'||g%3 FROM generate_series(1,30) g`, `ANALYZE`, `DELETE FROM visits_2`},
+			[]string{"visits.email", "email"}, clearable, "public.visits_2"},
+		"the parent of an emptied partition": {[]string{`INSERT INTO visits SELECT 11, 'stale-'||g%3 FROM generate_series(1,30) g`, `ANALYZE`, `DELETE FROM visits`},
+			[]string{"visits_2.email", "email"}, clearable, "public.visits, public.visits_2"},
+		"the target 0": {[]string{`ALTER TABLE hr.people ALTER email SET STATISTICS 0`},
+			[]string{"hr.people.email", "email"}, clearable, "hr.people"},
+		"an index without a row": {[]string{`CREATE INDEX low ON hr.people (lower(email)) WHERE email LIKE '%corp.test'`, `ANALYZE`},
+			[]string{"hr.people.email", "email"}, clearable, "hr.low"},
+		"a parent without children": {[]string{`CREATE TABLE par (a text)`, `CREATE TABLE kid () INHERITS (par)`, `INSERT INTO par` + fill, `INSERT INTO kid` + fill, `ANALYZE`, `ALTER TABLE kid NO INHERIT par`},
+			[]string{"par.a", "redact", "kid.a", "redact"}, clearable, "public.par"},
+		"an empty parent of a full child": {[]string{`CREATE TABLE par (a text)`, `CREATE TABLE kid () INHERITS (par)`, `INSERT INTO kid` + fill, `ANALYZE`},
+			[]string{"par.a", "redact"}, all, ""},
+		"extended statistics": {[]string{`CREATE STATISTICS combo (mcv) ON phone, ssn FROM hr.people`, `ANALYZE`},
+			[]string{"hr.people.ssn", "hash"}, all, ""},
+		"extended statistics of an emptied table": {[]string{`CREATE TABLE gone (a text, b text)`, `CREATE STATISTICS combo (mcv) ON a, b FROM gone`, `INSERT INTO gone` + fill, `ANALYZE`, `DELETE FROM gone`},
+			[]string{"gone.a", "redact"}, none, "public.gone"},
+		"extended statistics of an expression": {[]string{`CREATE TABLE gone (a text)`, `CREATE STATISTICS combo ON (lower(a)) FROM gone`, `INSERT INTO gone` + fill, `ANALYZE`, `DELETE FROM gone`},
+			[]string{"gone.a", "redact"}, none, "public.gone"},
+		"extended statistics of a column with the target 0": {[]string{`CREATE TABLE gone (a text, b text)`, `CREATE STATISTICS combo (mcv) ON a, b FROM gone`, `INSERT INTO gone` + fill, `ANALYZE`, `ALTER TABLE gone ALTER a SET STATISTICS 0`},
+			[]string{"gone.a", "redact"}, none, "public.gone"},
+		"hidden by row security": {[]string{`INSERT INTO visits SELECT 11, 'stale-'||g%3 FROM generate_series(1,30) g`, `ANALYZE`, `DELETE FROM visits_2`, `ALTER TABLE visits_2 ENABLE ROW LEVEL SECURITY, FORCE ROW LEVEL SECURITY`},
+			[]string{"visits.email", "email"}, none, "public.visits_2"},
+		"a table that is not masked": {[]string{`CREATE TABLE other (a text)`, `INSERT INTO other SELECT 'other' FROM generate_series(1,30)`, `ANALYZE`, `DELETE FROM other`},
+			[]string{"hr.people.email", "email"}, all, ""},
+	} {
+		try := func(t *testing.T, clears bool) {
+			c := maskedCluster(t)
+			if clear := "pg_catalog.pg_clear_attribute_stats"; c.text("SELECT to_regproc('"+clear+"') IS NOT NULL") == "true" {
+				if !clears { // as before version 18
+					root := c.connect(c.address("", "", "masktest"))
+					root.run("REVOKE EXECUTE ON FUNCTION " + clear + " FROM PUBLIC")
+				}
+			} else if clears {
+				t.Skip("needs PostgreSQL 18")
+			}
+			c.run(x.do...)
+			if c.text(statistics) == "0" {
+				t.Fatal("the statistics of the test hold no old value")
+			}
+			mask := slices.Clone(x.mask)
+			for i := 0; i < len(pgPeople); i += 2 { // so that nothing else holds an old value
+				if !slices.Contains(mask, pgPeople[i]) && !(pgPeople[i] == "visits.email" && mask[0] == "visits_2.email") {
+					mask = append(mask, pgPeople[i], pgPeople[i+1])
+				}
+			}
+			done, err := c.mask(t.Context(), maskDB("postgres", mask...), testMaskKey)
+			if x.accept == all || x.accept == clearable && clears {
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := c.text(statistics); got != "0" {
+					t.Errorf("%s statistics hold old values", got)
+				}
+				return
+			}
+			if err == nil || done != nil || !strings.Contains(err.Error(), "the statistics of "+x.stale+", which") {
+				t.Errorf("%+v %v, want %s", done, err, x.stale)
+			}
+		}
+		t.Run(name, func(t *testing.T) { try(t, false) })
+		t.Run(name+", cleared", func(t *testing.T) { try(t, true) })
+	}
+}
+
 func TestShadowMaskingFailsClosedPostgres(t *testing.T) {
 	c := maskedCluster(t)
 	sensitive := func(cfg *config.ShadowDatabase) *config.ShadowDatabase { cfg.Sensitive = true; return cfg }
@@ -371,6 +457,24 @@ func TestShadowManagedPostgres(t *testing.T) {
 	neighbor.run("DROP FUNCTION peek()", "CREATE EXTENSION postgres_fdw", "CREATE SERVER way_out FOREIGN DATA WRAPPER postgres_fdw", "GRANT USAGE ON FOREIGN SERVER way_out TO PUBLIC")
 	refused(managed, "foreign server way_out")
 	neighbor.run("DROP SERVER way_out")
+	// A schema that is closed stops only who looks up a name.
+	neighbor.run("CREATE SCHEMA closed", "CREATE FUNCTION closed.peek(int, int) RETURNS bigint LANGUAGE sql SECURITY DEFINER AS 'SELECT count(*) FROM public.theirs'",
+		"CREATE OPERATOR public.<?> (LEFTARG=int, RIGHTARG=int, FUNCTION=closed.peek)", "SET ROLE managed_owner")
+	if got := neighbor.text("SELECT 1 <?> 2"); got != "0" {
+		t.Fatalf("the operator of the test gives %s", got)
+	}
+	neighbor.run("RESET ROLE")
+	refused(managed, "routine closed.peek(integer,integer)")
+	neighbor.run("DROP FUNCTION closed.peek CASCADE", "CREATE TABLE closed.hidden (a int)", "GRANT SELECT ON closed.hidden TO PUBLIC")
+	refused(managed, "the relation closed.hidden")
+	neighbor.run("DROP TABLE closed.hidden", "CREATE SEQUENCE closed.counter", "GRANT USAGE ON SEQUENCE closed.counter TO PUBLIC")
+	refused(managed, "the relation closed.counter")
+	neighbor.run("REVOKE USAGE ON SEQUENCE closed.counter FROM PUBLIC", "SELECT lo_create(4711)", "GRANT SELECT ON LARGE OBJECT 4711 TO PUBLIC")
+	refused(managed, "the large object 4711")
+	neighbor.run("REVOKE SELECT ON LARGE OBJECT 4711 FROM PUBLIC")
+	root.run("ALTER DATABASE neighbor SET lo_compat_privileges=on")
+	refused(managed, "the large object 4711")
+	root.run("ALTER DATABASE neighbor RESET lo_compat_privileges")
 	root.run("ALTER DATABASE neighbor CONNECTION LIMIT 0")
 	refused(managed, "cannot look into it")
 	root.run("ALTER DATABASE neighbor CONNECTION LIMIT -1")

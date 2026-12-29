@@ -185,10 +185,13 @@ type Witness struct {
 	// Masking says what was masked in the copy that was verified, before the
 	// changes and the verification command ran on it. AgentMasking says the same of
 	// the copy that the agent got. DatabaseIsolation is the isolation_mode of the
-	// copies, if it is not the default.
-	Masking           *MaskingRecord `json:"database_masking,omitempty"`
-	AgentMasking      *MaskingRecord `json:"agent_copy_masking,omitempty"`
-	DatabaseIsolation string         `json:"database_isolation,omitempty"`
+	// copies, if it is not the default. The logins of the two copies could then
+	// connect to OpenDatabases and AgentOpenDatabases.
+	Masking            *MaskingRecord `json:"database_masking,omitempty"`
+	AgentMasking       *MaskingRecord `json:"agent_copy_masking,omitempty"`
+	DatabaseIsolation  string         `json:"database_isolation,omitempty"`
+	OpenDatabases      []string       `json:"open_databases,omitempty"`
+	AgentOpenDatabases []string       `json:"agent_copy_open_databases,omitempty"`
 	// OwnersBefore covers the owners of production's routines and relations.
 	OwnersBefore  string `json:"owners_before_digest,omitempty"`
 	ChangesDigest string `json:"changes_digest"`
@@ -335,6 +338,9 @@ type Session struct {
 	Copies *BranchBase `json:"database_copies,omitempty"`
 	// Masking says what was masked in the copy that the agent got.
 	Masking *MaskingRecord `json:"agent_copy_masking,omitempty"`
+	// OpenDatabases are the other databases that the agent's login could connect
+	// to when its copy was made. Copies has those of the last copy.
+	OpenDatabases []string `json:"agent_copy_open_databases,omitempty"`
 	// Unsure has the copies whose creation may have worked although it failed,
 	// with the time of the attempt. Until they are removed, or long enough not
 	// there, the session is not cleaned up.
@@ -482,8 +488,8 @@ func (r Receipt) Verify(pub ed25519.PublicKey) error {
 
 // CheckReceipt verifies the session's receipt and witness with a trusted key,
 // that both are about this session, and that the session's own fields say the
-// same as they do. Of last_verification only the replay is compared, and the
-// events are not.
+// same as they do. Of last_verification only the replay, the worker's attestation
+// and the isolation of the copy are compared, and the events are not.
 func (s *Session) CheckReceipt(pub ed25519.PublicKey) error {
 	r, w := s.Receipt, s.Witness
 	if r == nil || w == nil {
@@ -536,6 +542,20 @@ func (s *Session) CheckReceipt(pub ed25519.PublicKey) error {
 	}
 	if !same(s.Masking, w.AgentMasking) {
 		return errors.New("shadow: the session shows another masking of the agent's copy than the witness")
+	}
+	if !slices.Equal(s.OpenDatabases, w.AgentOpenDatabases) {
+		return errors.New("shadow: the session shows other open databases for the agent's copy than the witness")
+	}
+	if w.Surfaces.Database && w.DatabaseSkipped == "" { // a copy was verified
+		shown := []BranchBase{s.base()}
+		if s.Report != nil && s.Report.DatabaseCopy != nil && s.Report.DatabaseCopy.Base != nil {
+			shown = append(shown, *s.Report.DatabaseCopy.Base)
+		}
+		for _, b := range shown {
+			if b.Isolation != w.DatabaseIsolation || !slices.Equal(b.OpenDatabases, w.OpenDatabases) {
+				return errors.New("shadow: the session shows another isolation of the verified copy, or other open databases, than the witness")
+			}
+		}
 	}
 	for name, want := range r.Evidence {
 		if got, err := s.Evidence[name].Digest(); err != nil || got != want {

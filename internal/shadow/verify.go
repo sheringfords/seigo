@@ -85,11 +85,12 @@ func (m *Manager) verify(ctx context.Context, c Caller, id string, replayOnly bo
 	// The claim must be released even if the caller has gone away.
 	passed := report != nil && report.Passed
 	out, err := m.update(context.WithoutCancel(ctx), id, nonce, func(cur *Session) error {
+		copies := cur.Copies
 		cur.Owners, cur.Copies, cur.Unsure = s.Owners, s.Copies, s.Unsure // the first copy may have fixed them
 		if replayOnly && passed {
 			// The witness stays only if this was the candidate it is about.
 			if old := cur.replayReport(); cur.Op.From == StateVerified && old != nil && old.Candidate == report.Replay.Candidate {
-				cur.State = StateVerified
+				cur.State, cur.Copies = StateVerified, copies // what the witness is about
 			} else {
 				cur.State, cur.Witness = StateOpen, nil
 			}
@@ -177,6 +178,7 @@ func (m *Manager) runVerification(ctx context.Context, app config.ShadowApp, s *
 			return r, nil, s.Changes, nil
 		}
 		w.AgentMasking = s.Masking
+		w.AgentOpenDatabases = s.OpenDatabases
 	}
 	// Read once, before the long steps: a rule added meanwhile makes the
 	// digest stale, and promotion then refuses.
@@ -272,6 +274,7 @@ func (m *Manager) runVerification(ctx context.Context, app config.ShadowApp, s *
 		base := s.base()
 		r.DatabaseCopy = &DatabaseCopy{Made: true, Base: &base, Masking: copied.masking}
 		w.Masking, w.DatabaseIsolation = copied.masking, base.Isolation
+		w.OpenDatabases = base.OpenDatabases
 		got, err := sf.Verify(ctx, copied, changes)
 		if err != nil {
 			return nil, nil, nil, err

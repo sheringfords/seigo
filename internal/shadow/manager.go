@@ -290,7 +290,7 @@ func (m *Manager) create(ctx context.Context, c Caller, req CreateRequest, branc
 	var opened *Session // never overwrite s: cleanup needs it when the store fails
 	if err == nil {
 		opened, err = m.update(ctx, s.ID, nonce, func(cur *Session) error {
-			cur.Owners, cur.Copies, cur.Unsure, cur.Masking = s.Owners, s.Copies, s.Unsure, s.Masking
+			cur.Owners, cur.Copies, cur.Unsure, cur.Masking, cur.OpenDatabases = s.Owners, s.Copies, s.Unsure, s.Masking, s.OpenDatabases
 			cur.State, cur.Op = StateOpen, nil
 			cur.TargetRef, cur.BaseSHA = s.TargetRef, s.BaseSHA
 			details := map[string]any{"base_sha": cur.BaseSHA}
@@ -375,7 +375,7 @@ func (m *Manager) build(ctx context.Context, app config.ShadowApp, s *Session, c
 				return nil, err
 			}
 			access.Driver, access.Database, s.Masking = c.Driver, c.Address, c.masking
-			s.Copies.Ready = true
+			s.Copies.Ready, s.OpenDatabases = true, s.Copies.OpenDatabases
 		}
 	}
 	return access, nil
