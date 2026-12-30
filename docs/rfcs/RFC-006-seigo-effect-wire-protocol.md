@@ -126,15 +126,13 @@ comes from mTLS or the bearer principal (RFC-003 §4.4).
 | `X-Seigo-Deduplicated`, `X-Seigo-Reconciled` | Replay served from the durable record |
 | `X-Seigo-Effect` | Resolved RFC-002 class |
 | `X-Seigo-Receipt` | URL of the Execution Receipt (`/v1/runs/{id}/receipt`) |
-| `X-Seigo-Status` | On `/mcp/`, only if Seigo itself answers: the status that the answer stands for (§3.2.1) |
+| `X-Seigo-Status` | On `/proxy/` and `/mcp/`, only if Seigo itself answers: its status, or the one that a JSON-RPC answer stands for (§3.2.1). A target cannot set it |
 
 Status mapping: `202` awaiting approval, `409` blocked blind replay / conflict
 / stale epoch, `403` policy, lease, IFC or quarantine denial, `502` uncertain
 outcome, `503` circuit open (with `Retry-After` if calls in flight fill it: send
 the same key again) or `seigo_overloaded` (too much work, or too many calls wait
-for the lock: always with `Retry-After`). Error bodies are
-`{"error": "<code>", "detail": "…", "run_id": "…", "state": "…"}`. The codes
-are a closed set exported as `protocol.Err*` constants.
+for the lock: always with `Retry-After`). An error is a problem (§3.2.2).
 
 #### 3.2.1 Answers on `/mcp/<target>` and the agent feedback envelope
 
@@ -183,6 +181,61 @@ their status. `X-Seigo-Status` always has the original one.
   `rule_text`.
 - A repeated refusal gets the same code and directive.
 
+#### 3.2.2 Errors are problems
+
+Every error of Seigo's own on `/proxy/` and `/v1/`, with a status from 400 on, is a
+problem of RFC 9457 with the content type `application/problem+json`:
+
+```json
+{"type": "https://seigo.dev/problems/idempotency-mismatch", "title": "…", "status": 422, "detail": "…",
+ "code": "idempotency_conflict", "outcome": "refused", "retryable": false,
+ "error": "idempotency_conflict", "run_id": "run_…", "state": "…"}
+```
+
+| Member | Meaning |
+| :--- | :--- |
+| `type`, `title`, `status`, `detail` | As in RFC 9457. `type` is an identifier and need not lead to a page. Do not parse `title` and `detail` |
+| `code` | The stable name of the error. A client that decides by the kind of error MUST use it, or `outcome` |
+| `outcome` | What is known about the effect: one of the six values below. There are no others |
+| `retryable` | `true` exactly if `outcome` is `retry` |
+| `error` | What the member had before errors were problems: the code, or on many routes under `/v1/` a sentence. It stays for older clients |
+| others | Such as `run_id`, `state`, `retry_after_ms`: they depend on the error |
+
+| `outcome` | The effect | The same request again |
+| :--- | :--- | :--- |
+| `done` | happened | changes nothing |
+| `failed` | was tried and did not happen | gets the same answer |
+| `refused` | was not tried | is refused again |
+| `awaiting_approval` | waits for a person | after the decision |
+| `uncertain` | may have happened | is held back until the outcome is known |
+| `retry` | was not tried now | may be sent. Seigo does not carry it out twice |
+
+A client MUST NOT take a status alone for an unknown outcome. A `409` can be a call that
+is still running (`retry`), a stale epoch (`refused`), an effect that is settled (`done` or
+`failed`), or a repeated call that Seigo held back (`uncertain`).
+
+Outside of `/proxy/`, a failure inside of Seigo (`500`) is `uncertain` for a request that changes
+something, because nobody knows how far it came. It is `retry` for a read and for a request about
+an effect under `/v1/effects/`, which finds the effect by its key or its ID.
+
+These are no problems: an answer with a status below 400 such as `202`, the report of `/v1/health`,
+JSON-RPC answers on `/mcp/` (§3.2.1), and what a target answers. An error of a target on `/proxy/` comes
+as the target sent it, without `X-Seigo-Status`.
+
+Under `/v1/effects/`, `effect_outcome` says how the effect ended (`succeeded`, `failed`,
+`rolled_back`, `uncertain`). An answer below 400 has the same value in `outcome`, as it had
+before `effect_outcome` existed.
+
+`protocol/vectors/problems.json` has answers of a server, and the kind of error that a client has to
+make of each. The Go, Python and Node SDKs are tested against it.
+
+#### 3.2.3 Trace context
+
+`traceparent` and `tracestate` (W3C Trace Context) MAY be sent on every request. Seigo writes
+the trace ID as `trace_id` into the details of the events `admitted` and `dispatched`. A header that
+is not valid counts as absent and never fails the request. The trace ID is a claim of the
+caller: it is not part of the key or of the input hash, and decides nothing.
+
 ### 3.3 Downstream (Seigo → target)
 
 The headers below are set by Seigo. Agent-supplied values are discarded.
@@ -192,6 +245,7 @@ The headers below are set by Seigo. Agent-supplied values are discarded.
 | `Idempotency-Key` | The operation key. `idempotent` targets MUST dedupe on it |
 | `X-Seigo-Fence-Token` | `<resource>:<fence_epoch>:<version>`. Fencing-aware targets SHOULD reject non-monotonic tokens |
 | `X-Seigo-Run-Id`, `X-Seigo-Dispatch-Owner`, `X-Seigo-Dispatch-Generation` | Only to a target with a `heartbeat_timeout`. A worker sends them back with `POST /v1/runs/{id}/heartbeat` |
+| `traceparent`, `tracestate` | Only to a target with `trace_context: true`: those of the call that made the run, unchanged |
 | broker-injected credentials | RFC-003. Never visible upstream of Seigo |
 
 ## 4. Asynchronous approval

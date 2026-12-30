@@ -93,6 +93,9 @@ Without a probe, an unknown outcome waits for `seigo reconcile`, or for the `rec
 | `ErrUncertain` | `UncertainError` | It may have happened | Yes, after `RetryAfter`. `Do` asks the probe first |
 | `ErrFailed` | `EffectFailedError` | It did not happen, and never will under this key | No. Use a new key |
 | `ErrRefused` | `PolicyDeniedError` | A policy, a grant or another check refused it | No |
+| `ErrRefused` | `RefusedError` | The call is not valid, or its key was used for another effect. `PolicyDeniedError` is a kind of it | No |
+
+Each error has the `code` of the server, `outcome` (what is known about the effect) and `retryable` (whether the same call may come again). In Go they are fields of `*seigo.Error`.
 
 ### Redirects and timeouts
 
@@ -125,7 +128,8 @@ All are `POST` with the token of the agent. An agent acts on its own effects onl
 | `uncertain` | Look at the target, and call `reconcile` |
 | `settled` | Nothing. `outcome`, `result` and `receipt` are in the answer |
 
-Every answer about an effect has `server_time`. These refusals have a code of their own:
+Every answer about an effect has `server_time`, and `effect_outcome` once it ended: `succeeded`, `failed`, `rolled_back` or `uncertain`. An error is
+[a problem](rfcs/RFC-006-seigo-effect-wire-protocol.md#322-errors-are-problems), whose `outcome` is another list. These refusals have a code of their own:
 
 | Code | Status | Meaning |
 | :--- | :--- | :--- |
