@@ -19,6 +19,7 @@ import (
 	"github.com/sheringfords/seigo/internal/epoch"
 	"github.com/sheringfords/seigo/internal/gitfence"
 	"github.com/sheringfords/seigo/internal/lease"
+	"github.com/sheringfords/seigo/internal/model"
 	"github.com/sheringfords/seigo/internal/policy"
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/store"
@@ -115,6 +116,12 @@ func MergePolicy(global, local *config.GuardPolicy) config.GuardPolicy {
 		}
 		if strings.TrimSpace(local.AmountField) != "" {
 			out.AmountField = strings.TrimSpace(local.AmountField)
+		}
+		if strings.TrimSpace(local.CurrencyField) != "" {
+			out.CurrencyField = local.CurrencyField
+		}
+		if strings.TrimSpace(local.TokenField) != "" {
+			out.TokenField = local.TokenField
 		}
 	}
 	if out.AmountField == "" {
@@ -216,7 +223,8 @@ func (k *Kernel) CheckIdentityAndEpoch(req Request, gp config.GuardPolicy) error
 
 // CheckExecutionAndAcquire enforces Resource-Keyed Concurrency Fencing BEFORE
 // charging Capability Leases (so a transient 409 conflict never burns lease call budget).
-// Note: lease max_amount is enforced as a per-call ceiling.
+// Note: lease max_amount is enforced as a per-call ceiling, and max_total_amount over
+// all calls.
 func (k *Kernel) CheckExecutionAndAcquire(req Request, gp config.GuardPolicy, params map[string]any) (*concurrency.FenceToken, error) {
 	tok, _, err := k.CheckExecutionWithRefund(req, gp, params)
 	return tok, err
@@ -258,18 +266,10 @@ func (k *Kernel) CheckExecutionWithRefund(req Request, gp config.GuardPolicy, pa
 				return nil, nil, fmt.Errorf("%w: %v", ErrLeaseDenied, err)
 			}
 		}
-		amountField := gp.AmountField
-		if amountField == "" {
-			amountField = "amount"
-		}
-		amount, err := ExtractAmountStrict(params, amountField)
+		cost, err := costOf(&l, req.ActionName, gp, params)
 		if err != nil {
 			_ = k.AbortFence(fenceTok)
 			return nil, nil, fmt.Errorf("%w: %v", ErrLeaseDenied, err)
-		}
-		if l.LimitsAmount() && queryNames(req.ActionName, amountField) {
-			_ = k.AbortFence(fenceTok)
-			return nil, nil, fmt.Errorf("%w: the query string also states %q, and the lease limits it", ErrLeaseDenied, amountField)
 		}
 		hold := store.LeaseHold{Key: req.Budget, Holder: randomID("hold_")}
 		if hold.Key == "" {
@@ -281,7 +281,9 @@ func (k *Kernel) CheckExecutionWithRefund(req Request, gp config.GuardPolicy, pa
 			Method:      req.Method,
 			Transport:   req.Transport,
 			WorkloadID:  req.WorkloadID,
-			Amount:      amount,
+			Amount:      cost.amount,
+			Currency:    cost.currency,
+			Tokens:      cost.tokens,
 		}, hold); err != nil {
 			_ = k.AbortFence(fenceTok)
 			return nil, nil, fmt.Errorf("%w: %v", ErrLeaseDenied, err)
@@ -429,6 +431,52 @@ func ParseLease(raw string) (lease.Lease, error) {
 	return l, nil
 }
 
+// cost is what a call states about its price.
+type cost struct {
+	amount   *model.Decimal
+	currency string
+	tokens   *int64
+}
+
+// costOf reads from the parameters what l limits. A name that is also in the query
+// string is refused: the target may read the other one.
+func costOf(l *lease.Lease, action string, gp config.GuardPolicy, params map[string]any) (c cost, err error) {
+	amountField, currencyField, tokenField := gp.AmountField, policy.CurrencyFieldOr(gp.CurrencyField), strings.TrimSpace(gp.TokenField)
+	if amountField == "" {
+		amountField = "amount"
+	}
+	if tokenField == "" {
+		tokenField = "max_tokens"
+	}
+	if c.amount, err = ExtractAmountStrict(params, amountField); err != nil {
+		return cost{}, err
+	}
+	for field, limited := range map[string]bool{amountField: l.LimitsAmount(), currencyField: l.Currency != "", tokenField: l.MaxTotalTokens != 0} {
+		if limited && queryNames(action, field) {
+			return cost{}, fmt.Errorf("the query string also states %q, and the lease limits it", field)
+		}
+	}
+	if l.Currency != "" {
+		if c.currency, err = policy.CurrencyOf(params, currencyField); err != nil {
+			return cost{}, err
+		}
+	}
+	if l.MaxTotalTokens != 0 {
+		tokens, err := ExtractAmountStrict(params, tokenField)
+		if err != nil {
+			return cost{}, err
+		}
+		if tokens != nil {
+			n, err := strconv.ParseInt(tokens.String(), 10, 64)
+			if err != nil {
+				return cost{}, fmt.Errorf("the number of tokens in %q is no whole number: %s", tokenField, tokens)
+			}
+			c.tokens = &n
+		}
+	}
+	return c, nil
+}
+
 // queryNames reports whether the request of an HTTP action
 // ("http:<target>:<method>:<path>?<query>") names field in its query string.
 // The target may read the amount there instead of in the body. A query that
@@ -453,9 +501,9 @@ func queryNames(action, field string) bool {
 
 // ExtractAmountStrict looks up amountField (supports dot-notation like "payment.amount")
 // and fails closed if a literal dotted key shadows a nested path or if the value is
-// non-numeric, NaN, Inf, or negative. An absent field gives nil, which a lease
+// non-numeric, NaN, Inf, or negative. It never rounds. An absent field gives nil, which a lease
 // that limits the amount refuses.
-func ExtractAmountStrict(params map[string]any, amountField string) (*float64, error) {
+func ExtractAmountStrict(params map[string]any, amountField string) (*model.Decimal, error) {
 	if params == nil {
 		return nil, nil
 	}
@@ -469,14 +517,14 @@ func ExtractAmountStrict(params map[string]any, amountField string) (*float64, e
 	if !ok {
 		return nil, nil
 	}
-	f, valid := policy.StrictFloat(v)
+	d, valid := policy.StrictDecimal(v)
 	if !valid {
 		return nil, fmt.Errorf("unparsable or non-finite amount field %q: %v", amountField, v)
 	}
-	if f < 0 {
-		return nil, fmt.Errorf("negative amount field %q: %v", amountField, f)
+	if d.Sign() < 0 {
+		return nil, fmt.Errorf("negative amount field %q: %v", amountField, d)
 	}
-	return &f, nil
+	return &d, nil
 }
 
 // Renewal is what a LeaseRenewer keeps up while a call is on its way: the dispatch

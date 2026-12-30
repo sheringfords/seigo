@@ -16,6 +16,7 @@ var (
 	ErrLeaseRevoked      = errors.New("capability lease has been revoked")
 	ErrLeaseExpired      = errors.New("capability lease has expired")
 	ErrLeaseExhausted    = errors.New("capability lease call budget exhausted")
+	ErrLeaseTotal        = errors.New("capability lease total amount or tokens exceeded")
 )
 
 // MemoryEntryRow is the indexed relational representation of an agent memory entry.
@@ -88,6 +89,7 @@ type LeaseRow struct {
 	LeaseJSON string
 	UsedCalls int
 	MaxCalls  int
+	Used      LeaseSpend // InsertLease does not take it
 	Revoked   bool
 	ExpiresAt string
 	UpdatedAt string
@@ -144,8 +146,8 @@ type RelationalStore interface {
 	ListLeases(ctx context.Context) ([]LeaseRow, error)
 	ConsumeLeaseCall(ctx context.Context, leaseID string, ancestorIDs []string, nowUTC string) error
 	// ReserveLeaseCall is ConsumeLeaseCall for one dispatch: whoever reserves the
-	// same key again is not charged again.
-	ReserveLeaseCall(ctx context.Context, hold LeaseHold, leaseID string, ancestorIDs []string, nowUTC string) error
+	// same key again is not charged again. Without a hold it is spent at once.
+	ReserveLeaseCall(ctx context.Context, hold LeaseHold, charge LeaseCharge, nowUTC string) error
 	// SettleLeaseCall ends the part of a holder in that charge. Unless it was
 	// spent, the last one to do so gives the call back to the leases that were
 	// charged. Settling twice changes nothing.

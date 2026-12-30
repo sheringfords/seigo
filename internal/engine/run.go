@@ -215,6 +215,7 @@ func (c *actionCall) Terms(run store.RunRecord) effectkernel.Terms {
 		Actor: c.actor, Scope: run.ActionName, Policy: c.act.Policy, RequireApproval: c.act.RequireApproval, Params: policy.ParamsFromStrings(inputs),
 		Risk:   guard.RiskRequest{Transport: "cli", Target: run.ActionName, Operation: run.ActionName},
 		Effect: c.act.EffectClass(), Retention: c.act.DedupeRetentionDuration(), TimedAbsentRetry: c.act.AllowTimedAbsentRetry,
+		Identity: c.act.Identity(), Operation: "action:" + run.ActionName,
 		Guard: c.guardPolicy(), Resource: run.ActionName, Agent: c.actor, Timeout: c.timeout, Checks: c.verifyTimeout,
 		Heartbeat: c.act.Heartbeat(), TotalDeadline: c.act.Total(),
 		Authorized: effectkernel.Note{Summary: fmt.Sprintf("Authorized action %s (key=%s)", run.ActionName, run.IdempotencyKey),

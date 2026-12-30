@@ -81,6 +81,9 @@ type Backend interface {
 	// Every later change of the state finds the awakeable. A run that has settled
 	// gets none.
 	RegisterAwakeable(ctx context.Context, a Awakeable) (state string, err error)
+	// RegisterEffect notes the declared identity of the effect of a run. It returns
+	// the ID of another run that had, has or may still have the same effect, or "".
+	RegisterEffect(ctx context.Context, e EffectIdentity) (other string, err error)
 	// RunStates returns the state of each of these runs that exists.
 	RunStates(ctx context.Context, ids []string) (map[string]string, error)
 	// ListOpenRuns returns the runs that recovery may have to act on (PENDING

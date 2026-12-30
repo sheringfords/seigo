@@ -271,6 +271,22 @@ func TestMCPOccurrenceChain(t *testing.T) {
 	}
 }
 
+// TestMCPNearDuplicateIsHeld: other arguments with the same invoice are the same
+// payment.
+func TestMCPNearDuplicateIsHeld(t *testing.T) {
+	e := newFramedEnv(t, config.TargetConfig{Policy: &config.PolicyConfig{Default: config.DefaultAllow}, ToolEffectIdentity: map[string]config.IdentityFields{"pay": {"invoice"}}})
+	for _, c := range []struct {
+		args string
+		sent int64
+		held bool
+	}{{`{"invoice":42,"note":"a"}`, 1, false}, {`{"invoice":"42","note":"b"}`, 1, true}, {`{"invoice":43,"note":"b"}`, 2, false}} {
+		f := e.do("POST", "/mcp/svc", streamable, "agent-test-token", toolCall("1", "pay", c.args, ""))
+		if f.msg.Result == nil || (f.msg.Result.Data.Seigo.Code == "approval_required") != c.held || e.calls.Load() != c.sent {
+			t.Fatalf("%s: %d sent, %s", c.args, e.calls.Load(), f.raw)
+		}
+	}
+}
+
 // TestRefusedRetryTellsNoRule: the policy got stricter while a call was
 // uncertain. Its repeat is refused without the rule, and is not called safe:
 // the first attempt may have had its effect.

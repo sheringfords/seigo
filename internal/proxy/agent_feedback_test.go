@@ -242,6 +242,17 @@ func TestStdioHeldCallCanBeApproved(t *testing.T) {
 	}
 }
 
+// TestStdioNearDuplicateIsHeld: other arguments with the same invoice are the same
+// payment.
+func TestStdioNearDuplicateIsHeld(t *testing.T) {
+	w := newStdioWorld(t)
+	target := config.TargetConfig{Policy: &config.PolicyConfig{Default: config.DefaultAllow}, EffectIdentity: config.IdentityFields{"invoice"}}
+	a := w.session(target, pay(`{"invoice":42,"note":"a"}`), pay(`{"invoice":"42","note":"b"}`), pay(`{"invoice":43,"note":"b"}`))
+	if a[0].Result.IsError || !a[1].says("wait_for_human", "approval_required") || a[2].Result.IsError || len(w.sent) != 2 {
+		t.Fatalf("sent %v: %s", w.sent, a[1].raw)
+	}
+}
+
 // TestStdioForgedApprovalIsRefused: an approval that this installation did not
 // sign releases nothing.
 func TestStdioForgedApprovalIsRefused(t *testing.T) {

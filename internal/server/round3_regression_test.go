@@ -266,14 +266,14 @@ func TestRound3_H2_H3_H5_H6_Ma_FenceRenewal_DottedShadow_CLIApprove_ProbeRedact_
 }
 
 func TestRound3_Mb_Mc_Md_Me_StrictFloat(t *testing.T) {
-	// Strict JSON number grammar in policy.StrictFloat: reject Go-only "0x1p10" and "1_000".
+	// Strict JSON number grammar in policy.StrictDecimal: reject Go-only "0x1p10" and "1_000".
 	for _, bad := range []string{"0x1p10", "1_000", "NaN", "Inf", "-Inf", "5,000", "+10"} {
-		if _, ok := policy.StrictFloat(bad); ok {
-			t.Fatalf("StrictFloat accepted non-JSON number %q", bad)
+		if _, ok := policy.StrictDecimal(bad); ok {
+			t.Fatalf("StrictDecimal accepted non-JSON number %q", bad)
 		}
 	}
-	if f, ok := policy.StrictFloat("123.45e2"); !ok || f != 12345 {
-		t.Fatalf("StrictFloat rejected valid JSON number: f=%v ok=%v", f, ok)
+	if f, ok := policy.StrictDecimal("123.45e2"); !ok || f.String() != "12345" {
+		t.Fatalf("StrictDecimal rejected valid JSON number: f=%v ok=%v", f, ok)
 	}
 
 	dir := t.TempDir()

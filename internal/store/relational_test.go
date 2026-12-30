@@ -133,7 +133,7 @@ func runRelational50GoroutineSuite(t *testing.T, rel RelationalStore) {
 		go func(i int) {
 			defer wg.Done()
 			hold := LeaseHold{fmt.Sprintf("%srun-%d", prefix, i), "h"}
-			if rel.ReserveLeaseCall(ctx, hold, child, []string{parent}, nowUTC) != nil {
+			if rel.ReserveLeaseCall(ctx, hold, LeaseCharge{LeaseID: child, AncestorIDs: []string{parent}}, nowUTC) != nil {
 				return
 			}
 			spent := i%5 == 0

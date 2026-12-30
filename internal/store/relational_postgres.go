@@ -494,9 +494,9 @@ func (p *PostgresStore) GetLease(ctx context.Context, leaseID string) (*LeaseRow
 	var r LeaseRow
 	var rev int
 	err := p.pool.QueryRow(ctx, `
-		SELECT lease_id, parent_id, lease_json, used_calls, max_calls, revoked, expires_at, updated_at
+		SELECT lease_id, parent_id, lease_json, used_calls, max_calls, revoked, expires_at, updated_at, used_amount, used_tokens
 		FROM capability_leases WHERE lease_id = $1`, leaseID).Scan(
-		&r.LeaseID, &r.ParentID, &r.LeaseJSON, &r.UsedCalls, &r.MaxCalls, &rev, &r.ExpiresAt, &r.UpdatedAt,
+		&r.LeaseID, &r.ParentID, &r.LeaseJSON, &r.UsedCalls, &r.MaxCalls, &rev, &r.ExpiresAt, &r.UpdatedAt, &r.Used.Amount, &r.Used.Tokens,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, false, nil
@@ -510,7 +510,7 @@ func (p *PostgresStore) GetLease(ctx context.Context, leaseID string) (*LeaseRow
 
 func (p *PostgresStore) ListLeases(ctx context.Context) ([]LeaseRow, error) {
 	rows, err := p.pool.Query(ctx, `
-		SELECT lease_id, parent_id, lease_json, used_calls, max_calls, revoked, expires_at, updated_at
+		SELECT lease_id, parent_id, lease_json, used_calls, max_calls, revoked, expires_at, updated_at, used_amount, used_tokens
 		FROM capability_leases`)
 	if err != nil {
 		return nil, err
@@ -520,7 +520,7 @@ func (p *PostgresStore) ListLeases(ctx context.Context) ([]LeaseRow, error) {
 	for rows.Next() {
 		var r LeaseRow
 		var rev int
-		if err := rows.Scan(&r.LeaseID, &r.ParentID, &r.LeaseJSON, &r.UsedCalls, &r.MaxCalls, &rev, &r.ExpiresAt, &r.UpdatedAt); err != nil {
+		if err := rows.Scan(&r.LeaseID, &r.ParentID, &r.LeaseJSON, &r.UsedCalls, &r.MaxCalls, &rev, &r.ExpiresAt, &r.UpdatedAt, &r.Used.Amount, &r.Used.Tokens); err != nil {
 			return nil, err
 		}
 		r.Revoked = rev != 0

@@ -55,6 +55,13 @@ type PolicyConfig struct {
 	Window            string     `yaml:"window,omitempty"`
 	MaxOpenUncertain  int        `yaml:"max_open_uncertain,omitempty"`
 	GlobalCircuit     bool       `yaml:"global_circuit,omitempty"`
+
+	// Currency is the only currency (ISO 4217) that a call may be in. A call that
+	// names another one or none is refused, because the amounts in the rules are
+	// meant in this one. CurrencyField is the parameter that states it, "currency"
+	// if it is not set.
+	Currency      string `yaml:"currency,omitempty" json:"Currency,omitempty"`
+	CurrencyField string `yaml:"currency_field,omitempty" json:"CurrencyField,omitempty"`
 }
 
 // Values of PolicyConfig.Default.

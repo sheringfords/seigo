@@ -27,6 +27,42 @@ func tenantCaller(t *testing.T, e *phaseCEnv) func(int, string, string, string, 
 	}
 }
 
+// The amounts of a lease go through JSON and the header without being rounded.
+func TestLeaseTotalsOverHTTP(t *testing.T) {
+	e := openTenants(t)
+	e.s.cfg.Targets["leased"] = config.TargetConfig{Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: e.s.cfg.Targets["gated"].BaseURL, Guards: &config.GuardPolicy{RequireLease: true}}
+	must := tenantCaller(t, e)
+	issue := func(want int, more string) string {
+		t.Helper()
+		raw, _ := json.Marshal(must(want, "POST", "/v1/leases", "globex-op", `{"allowed_actions":["http:leased:post:/pay"],"max_calls":9,"ttl_seconds":600`+more+`}`, nil))
+		return string(raw)
+	}
+	pay := func(want int, lease, body string) {
+		t.Helper()
+		out := must(want, "POST", "/proxy/leased/pay", "globex-agent", body, map[string]string{
+			"X-Seigo-Key": "k-" + newRunID(), "X-Seigo-Lease": base64.StdEncoding.EncodeToString([]byte(lease))})
+		if want == 403 && out["error"] != "lease_denied" {
+			t.Errorf("%s: %v", body, out)
+		}
+	}
+	// 0.1 + 0.2 is 0.3, and a number is as good as a text.
+	for _, total := range []string{`0.3`, `"0.30"`} {
+		lease := issue(201, `,"max_total_amount":`+total+`,"currency":"usd","max_total_tokens":100`)
+		if !strings.Contains(lease, `"max_total_amount":"0.3"`) || !strings.Contains(lease, `"currency":"USD"`) {
+			t.Fatalf("%s", lease)
+		}
+		pay(200, lease, `{"amount":0.1,"currency":"USD","max_tokens":10}`)
+		pay(403, lease, `{"amount":0.1,"currency":"EUR","max_tokens":10}`)
+		pay(403, lease, `{"amount":0.1,"currency":"USD"}`)
+		pay(403, lease, `{"amount":0.1,"currency":"USD","max_tokens":91}`)
+		pay(403, lease, `{"amount":0.20000000000000001,"currency":"USD","max_tokens":10}`)
+		pay(200, lease, `{"amount":"0.2","currency":"USD","max_tokens":10}`)
+		pay(403, lease, `{"amount":0.01,"currency":"USD","max_tokens":10}`)
+	}
+	issue(400, `,"max_total_amount":5`)
+	issue(400, `,"max_total_amount":5,"currency":"USDT"`)
+}
+
 func TestLeasesStayInsideTenant(t *testing.T) {
 	e := openTenants(t)
 	e.s.cfg.Targets["leased"] = config.TargetConfig{Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: e.s.cfg.Targets["gated"].BaseURL, Guards: &config.GuardPolicy{RequireLease: true}}

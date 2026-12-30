@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/sheringfords/seigo/internal/model"
 	"github.com/sheringfords/seigo/internal/policy"
 )
 
@@ -329,13 +330,8 @@ func (p ArgPredicate) holds(args map[string]any) (holds, known bool, err error) 
 		if _, isBool := got.(bool); isBool {
 			return false, false, nil
 		}
-		have, ok := policy.StrictFloat(got) // also "5000": many servers convert it
+		have, ok := policy.StrictDecimal(got) // also "5000": many servers convert it
 		if !ok {
-			return false, false, nil
-		}
-		// Whole numbers beyond this are not exact, so equal ones may differ.
-		const exact = 1 << 53
-		if have == want && (have >= exact || have <= -exact) {
 			return false, false, nil
 		}
 		switch p.Op {
@@ -344,13 +340,13 @@ func (p ArgPredicate) holds(args map[string]any) (holds, known bool, err error) 
 		case "ne":
 			return have != want, true, nil
 		case "gt":
-			return have > want, true, nil
+			return have.Cmp(want) > 0, true, nil
 		case "gte":
-			return have >= want, true, nil
+			return have.Cmp(want) >= 0, true, nil
 		case "lt":
-			return have < want, true, nil
+			return have.Cmp(want) < 0, true, nil
 		case "lte":
-			return have <= want, true, nil
+			return have.Cmp(want) <= 0, true, nil
 		}
 		return false, false, p.unknownOp()
 	}
@@ -397,12 +393,12 @@ func (p ArgPredicate) unknownOp() error {
 	return fmt.Errorf("the predicate on %s cannot be evaluated", p.Arg)
 }
 
-func number(v any) (float64, bool) {
+func number(v any) (model.Decimal, bool) {
 	switch v.(type) {
 	case json.Number, float64, int, int64:
-		return policy.StrictFloat(v)
+		return policy.StrictDecimal(v)
 	}
-	return 0, false
+	return model.Decimal{}, false
 }
 
 // ToolCall is one tools/call of a body.

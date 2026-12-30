@@ -11,6 +11,7 @@ import (
 	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/guard"
 	"github.com/sheringfords/seigo/internal/lease"
+	"github.com/sheringfords/seigo/internal/model"
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/store"
 )
@@ -34,7 +35,7 @@ func TestGuardKernel_WildcardTxQuarantine_DottedShadow_FenceBeforeLease_Renewer(
 		AllowedActions: []string{"pay"},
 		ResourcePrefix: "acct:",
 		MaxCalls:       1,
-		MaxAmount:      50,
+		MaxAmount:      model.MustDecimal("50"),
 		ExpiresAt:      time.Now().UTC().Add(time.Minute).Format(time.RFC3339Nano),
 	})
 	if err != nil {
@@ -143,8 +144,8 @@ func TestLeaseAmountFailsClosed(t *testing.T) {
 	k := guard.New(st, id)
 	const post = "http:bank:post:/refunds"
 	actions := []string{post, post + "?amount=9000", post + "?note=x&AMOUNT=1", post + "?a=%zz", post + "?note=x"}
-	issue := func(maxAmount float64) string {
-		l, err := k.Leases.Issue(lease.Lease{AllowedActions: actions, MaxCalls: 2, MaxAmount: maxAmount,
+	issue := func(maxAmount string) string {
+		l, err := k.Leases.Issue(lease.Lease{AllowedActions: actions, MaxCalls: 2, MaxAmount: model.MustDecimal(maxAmount),
 			ExpiresAt: time.Now().UTC().Add(time.Minute).Format(time.RFC3339Nano)})
 		if err != nil {
 			t.Fatal(err)
@@ -152,7 +153,7 @@ func TestLeaseAmountFailsClosed(t *testing.T) {
 		raw, _ := json.Marshal(l)
 		return string(raw)
 	}
-	limited, free := issue(50), issue(0)
+	limited, free := issue("50"), issue("0")
 	gp := config.GuardPolicy{AmountField: "payment.amount"}
 	call := func(raw, action string, params map[string]any) error {
 		_, err := k.CheckExecutionAndAcquire(guard.Request{AgentID: "w", ActionName: action, RawLease: raw}, gp, params)
@@ -183,5 +184,69 @@ func TestLeaseAmountFailsClosed(t *testing.T) {
 	}
 	if err := call(free, actions[1], nil); err != nil {
 		t.Errorf("a lease without a limit needs no amount: %v", err)
+	}
+}
+
+// A lease for one currency and a number of tokens needs both in the call, and takes
+// neither from the query string.
+func TestLeaseCurrencyAndTokensFailClosed(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+	id, _, err := proof.LoadOrCreateIdentity(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	k := guard.New(st, id)
+	const post = "http:llm:post:/chat"
+	actions := []string{post, post + "?currency=USD", post + "?limit=9"}
+	l, err := k.Leases.Issue(lease.Lease{AllowedActions: actions, MaxCalls: 50, MaxTotalAmount: model.MustDecimal("0.3"), Currency: "EUR", MaxTotalTokens: 300,
+		ExpiresAt: time.Now().UTC().Add(time.Minute).Format(time.RFC3339Nano)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(l)
+	call := func(action string, change map[string]any) error {
+		params := map[string]any{"amount": 0.1, "currency": "eur", "limit": 100.0}
+		for name, v := range change {
+			if params[name] = v; v == nil {
+				delete(params, name)
+			}
+		}
+		_, err := k.CheckExecutionAndAcquire(guard.Request{AgentID: "w", ActionName: action, RawLease: string(raw)}, config.GuardPolicy{TokenField: "limit"}, params)
+		return err
+	}
+	for name, c := range map[string]struct {
+		action string
+		change map[string]any
+	}{
+		"another currency":      {post, map[string]any{"currency": "USD"}},
+		"no currency":           {post, map[string]any{"currency": nil}},
+		"no text":               {post, map[string]any{"currency": 978.0}},
+		"no such currency":      {post, map[string]any{"currency": "XXX"}},
+		"currency in the query": {actions[1], nil},
+		"no tokens":             {post, map[string]any{"limit": nil}},
+		"half a token":          {post, map[string]any{"limit": 0.5}},
+		"tokens below zero":     {post, map[string]any{"limit": -1.0}},
+		"too many to count":     {post, map[string]any{"limit": "1e30"}},
+		"tokens in the query":   {actions[2], nil},
+	} {
+		if err := call(c.action, c.change); !errors.Is(err, guard.ErrLeaseDenied) {
+			t.Errorf("%s: %v, want ErrLeaseDenied", name, err)
+		}
+	}
+	// 0.1 + 0.1 + 0.1 is 0.3 and not 0.30000000000000004.
+	for i := range 3 {
+		if err := call(post, nil); err != nil {
+			t.Errorf("call %d: %v", i, err)
+		}
+	}
+	if err := call(post, map[string]any{"amount": 0.0, "limit": 0.0}); err != nil {
+		t.Errorf("a call that costs nothing: %v", err)
+	}
+	if err := call(post, map[string]any{"limit": 0.0, "amount": json.Number("0.00000000000000000001")}); !errors.Is(err, guard.ErrLeaseDenied) {
+		t.Errorf("over the total: %v", err)
 	}
 }

@@ -41,13 +41,22 @@ func (k *Kernel) admit(ctx context.Context, run store.RunRecord, call Call, req 
 	if err != nil {
 		return k.denied(ctx, run, t, err)
 	}
+	why := []proof.Event{k.event(run, proof.EventAuthorized, t.Actor, t.Authorized)}
+	// Last, so that a call that is refused never stands in the way of another one.
+	near, err := k.nearDuplicate(ctx, run, t)
+	if err != nil {
+		return fault(run, "look for another run with the same effect", err)
+	}
+	if near != nil {
+		res.Decision, res.MatchedRule, res.Reason = policy.DecisionRequireApproval, IdentityRule, near.Summary
+		why = append(why, *near)
+	}
 	if t.PrepareOnly && (res.Decision != policy.DecisionRequireApproval || inline != nil) {
 		if run.PastTotalDeadline(k.now()) {
 			return k.Refuse(ctx, run, t.Actor, tooLate(run))
 		}
 		return k.ready(ctx, run, t)
 	}
-	why := []proof.Event{k.event(run, proof.EventAuthorized, t.Actor, t.Authorized)}
 	if res.Decision == policy.DecisionRequireApproval {
 		if inline == nil {
 			return k.hold(ctx, run, t, res, why)
@@ -103,6 +112,32 @@ func (k *Kernel) evaluate(ctx context.Context, run store.RunRecord, t Terms) (po
 	risk.Effect, risk.Arguments = string(t.Effect), t.Params
 	return guard.DecideRisk(ctx, k.Config, k.Store, k.Identity, run, k.now(), risk, res)
 }
+
+// nearDuplicate says that another run had, has or may still have the effect of run,
+// although the key is new, or that nobody can tell. The event names that run for the
+// operator, and the answer to the call does not.
+func (k *Kernel) nearDuplicate(ctx context.Context, run store.RunRecord, t Terms) (*proof.Event, error) {
+	if len(t.Identity.Fields) == 0 || t.Effect == config.EffectReadOnly {
+		return nil, nil
+	}
+	note := Note{Details: map[string]any{"effect_identity": []string(t.Identity.Fields)}}
+	digest, err := identityDigest(run.TenantID, t.Operation, t.Identity, t.Params)
+	if err != nil {
+		note.Summary = "the effect_identity cannot be read: " + err.Error()
+	} else {
+		other, err := k.Store.RegisterEffect(ctx, store.EffectIdentity{RunID: run.ID, TenantID: run.TenantID, Digest: digest, Now: k.now(), Window: t.Identity.Window})
+		if err != nil || other == "" {
+			return nil, err
+		}
+		note.Summary = "another run has the same effect_identity"
+		note.Details["digest"], note.Details["same_effect_as"] = digest, other
+	}
+	ev := k.event(run, EventNearDuplicate, "seigo", note)
+	return &ev, nil
+}
+
+// EventNearDuplicate names, in same_effect_as, the run that has the same effect.
+const EventNearDuplicate = "near_duplicate"
 
 // hold parks a run until a person approves it.
 func (k *Kernel) hold(ctx context.Context, run store.RunRecord, t Terms, res policy.Result, why []proof.Event) Outcome {

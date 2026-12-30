@@ -225,7 +225,11 @@ func printDetail(w io.Writer, d *change.Detail) {
 		if i == 0 {
 			fmt.Fprintln(w, "Record:")
 		}
-		fmt.Fprintf(w, "  %s  %-26s %s\n", ev.TimestampUTC, ev.EventType, change.Text(ev.Summary))
+		summary := ev.Summary
+		if other, _ := ev.Details["same_effect_as"].(string); other != "" {
+			summary += ": " + other
+		}
+		fmt.Fprintf(w, "  %s  %-26s %s\n", ev.TimestampUTC, ev.EventType, change.Text(summary))
 	}
 	if len(c.Actions) > 0 {
 		fmt.Fprintf(w, "You can:     %s\n", strings.Join(commandsFor(c), "\n             "))
