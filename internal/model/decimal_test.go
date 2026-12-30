@@ -20,9 +20,41 @@ func TestDecimalHasOneFormPerValue(t *testing.T) {
 		}
 	}
 	for _, text := range []string{"", "-", ".", "e5", "1e", "1e401", "1e-401", "1e99999999999999999999", "NaN", "Inf", "-inf", "0x10", "0x1p4", "1_000", "1,5", " 1", "1 ",
-		"--1", "1.2.3", "1.-2", "٣", strings.Repeat("9", 1001)} {
+		"--1", "1.2.3", "1.-2", "٣", strings.Repeat("9", 1001),
+		strings.Repeat("9", 1000) + "e1", strings.Repeat("9", 501), strings.Repeat("9", 500) + "e1", "0." + strings.Repeat("0", 500) + "1", "1" + strings.Repeat("0", 200) + "e301"} {
 		if d, err := ParseDecimal(text); !errors.Is(err, ErrDecimal) {
 			t.Errorf("%.20q was read as %.20s", text, d)
+		}
+	}
+}
+
+// Whatever was read can be written and read again, at every limit.
+func TestDecimalIsReadAgain(t *testing.T) {
+	nines, zeros := strings.Repeat("9", 500), strings.Repeat("0", 499)
+	limit := MustDecimal(nines + "." + nines)
+	tiny := MustDecimal("0." + zeros + "1")
+	numbers := []Decimal{limit, tiny, limit.Sub(tiny), limit.Sub(tiny).Add(tiny), MustDecimal("0").Sub(limit), MustDecimal("0")}
+	for _, text := range []string{"1e400", "1e-400", strings.Repeat("9", 100) + "e400", "0." + strings.Repeat("9", 100) + "e-400", nines + "e-400", strings.Repeat("0", 900) + "7e400"} {
+		numbers = append(numbers, MustDecimal(text))
+	}
+	for _, f := range []float64{math.MaxFloat64, math.SmallestNonzeroFloat64, 2.2250738585072014e-308} {
+		d, ok := DecimalFromFloat(f)
+		if !ok {
+			t.Fatalf("%v has no decimal", f)
+		}
+		numbers = append(numbers, d)
+	}
+	for _, d := range numbers {
+		if again, err := ParseDecimal(d.String()); err != nil || again != d {
+			t.Errorf("%.40s: %v", d, err)
+		}
+		var read, bare, text, raw Decimal
+		written, err := json.Marshal(d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := errors.Join(json.Unmarshal(written, &read), json.Unmarshal([]byte(d.String()), &bare), text.Scan(d.String()), raw.Scan([]byte(d.String()))); err != nil || read != d || bare != d || text != d || raw != d {
+			t.Errorf("%.40s through JSON and SQL: %v", d, err)
 		}
 	}
 }

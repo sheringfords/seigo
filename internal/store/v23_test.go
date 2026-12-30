@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -110,6 +111,30 @@ func TestLeaseTotalsRefuse(t *testing.T) {
 		// The same dispatch again is not charged again.
 		if err := reserve(LeaseHold{"0", "other"}, "9007199254740992", 60); err != nil {
 			t.Error(err)
+		}
+	})
+}
+
+// What a lease has spent can be read again up to the longest total that there is.
+func TestLongestLeaseTotal(t *testing.T) {
+	onEachAwakeStore(t, func(t *testing.T, st awakeStore) {
+		const now = "2026-01-01T00:00:00Z"
+		if err := st.InsertLease(t.Context(), LeaseRow{LeaseID: "l", LeaseJSON: "{}", MaxCalls: 100, ExpiresAt: "2099-01-01T00:00:00Z", UpdatedAt: now}); err != nil {
+			t.Fatal(err)
+		}
+		nines := strings.Repeat("9", 500)
+		limit, tiny := model.MustDecimal(nines+"."+nines), model.MustDecimal("0."+strings.Repeat("0", 499)+"1")
+		for i, c := range []struct {
+			amount model.Decimal
+			want   error
+		}{{limit.Sub(tiny), nil}, {tiny.Add(tiny), ErrLeaseTotal}, {tiny, nil}, {tiny, ErrLeaseTotal}} {
+			err := st.ReserveLeaseCall(t.Context(), LeaseHold{fmt.Sprint(i), "h"}, LeaseCharge{LeaseID: "l", Spend: LeaseSpend{Amount: c.amount}, Totals: map[string]LeaseSpend{"l": {Amount: limit}}}, now)
+			if !errors.Is(err, c.want) {
+				t.Errorf("call %d: %v, want %v", i, err, c.want)
+			}
+		}
+		if row, ok, err := st.GetLease(t.Context(), "l"); err != nil || !ok || row.Used.Amount != limit {
+			t.Errorf("the row cannot be read: %v", err)
 		}
 	})
 }

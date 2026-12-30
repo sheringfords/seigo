@@ -19,11 +19,13 @@ type Decimal struct {
 	text string // without an exponent or needless zeros, "" for 0
 }
 
-// A number with more is refused, not rounded. A float64 has an exponent of at most
-// 324, so whatever one can hold fits.
+// A number with more is refused, not rounded. The last limit is for each side of the
+// point in the form that String writes, so that whatever was read can be read again.
+// The largest float64 has 309 digits there, and the smallest 324.
 const (
 	maxDecimalExponent = 400
-	maxDecimalDigits   = 1000
+	maxDecimalInput    = 1000
+	maxDecimalSide     = 500
 )
 
 // ErrDecimal means that a text is no decimal number, or one out of range.
@@ -47,10 +49,14 @@ func ParseDecimal(s string) (Decimal, error) {
 	}
 	whole, fraction, _ := strings.Cut(rest, ".")
 	digits := whole + fraction
-	if digits == "" || len(digits) > maxDecimalDigits || strings.Trim(digits, "0123456789") != "" {
+	if digits == "" || len(digits) > maxDecimalInput || strings.Trim(digits, "0123456789") != "" {
 		return Decimal{}, bad
 	}
-	return newDecimal(negative, digits, len(fraction)-exponent), nil
+	d := newDecimal(negative, digits, len(fraction)-exponent)
+	if whole, _, _ := strings.Cut(strings.TrimPrefix(d.text, "-"), "."); len(whole) > maxDecimalSide || d.scale() > maxDecimalSide {
+		return Decimal{}, bad
+	}
+	return d, nil
 }
 
 // newDecimal is digits with the last scale of them behind the point.
@@ -149,7 +155,9 @@ func (d Decimal) Cmp(o Decimal) int {
 	return d.scaled(scale).Cmp(o.scaled(scale))
 }
 
-// Add returns d + o exactly.
+// Add returns d + o exactly. The sum of two numbers that were read can have one digit
+// more than ParseDecimal takes. One that is not above a number that was read, such as
+// what is spent of a limit, can always be read again.
 func (d Decimal) Add(o Decimal) Decimal {
 	scale := max(d.scale(), o.scale())
 	return fromScaled(new(big.Int).Add(d.scaled(scale), o.scaled(scale)), scale)
