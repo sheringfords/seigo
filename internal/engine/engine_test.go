@@ -143,6 +143,30 @@ func TestApprovalGate(t *testing.T) {
 	}
 }
 
+// The same invoice under another key waits for a person, who may be the one that starts
+// the action.
+func TestNearDuplicateActionIsHeld(t *testing.T) {
+	eng, _ := newTestEngine(t, map[string]config.Action{"pay": {
+		Command: "echo paid {{.invoice}}", Timeout: "5s", Policy: &config.PolicyConfig{Default: config.DefaultAllow}, EffectIdentity: config.IdentityFields{"invoice"}}})
+	run := func(key, note string, approve bool) *engine.RunResult {
+		t.Helper()
+		res, err := eng.Run(t.Context(), engine.RunRequest{ActionName: "pay", IdempotencyKey: key, Inputs: map[string]string{"invoice": "42", "note": note}, Approve: approve})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res
+	}
+	if res := run("one", "a", false); res.AwaitingApproval {
+		t.Fatalf("the first call: %s", res.Run.State)
+	}
+	if res := run("two", "b", false); !res.AwaitingApproval || res.Run.TargetOutput != "" {
+		t.Fatalf("the second call: %s %q", res.Run.State, res.Run.TargetOutput)
+	}
+	if res := run("three", "c", true); res.AwaitingApproval || res.Run.TargetOutput == "" {
+		t.Fatalf("with an approval: %s", res.Run.State)
+	}
+}
+
 func TestTimeoutEntersUncertainBlocksBlindReplayAndReconciles(t *testing.T) {
 	eng, _ := newTestEngine(t, map[string]config.Action{
 		"migrate.database": {Policy: &config.PolicyConfig{Default: config.DefaultAllow},

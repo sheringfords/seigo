@@ -115,9 +115,10 @@ one resolved, never a value.
 ```json
 {
   "id": "lease_…", "parent_lease_id": "lease_…",
-  "version": 3, "ancestors": ["lease_parent", "lease_root"],
+  "version": 4, "ancestors": ["lease_parent", "lease_root"],
   "allowed_actions": ["http:payments:post:/v1/refunds"],
-  "max_calls": 3, "resource_prefix": "customer:42/", "max_amount": 50,
+  "max_calls": 3, "resource_prefix": "customer:42/", "max_amount": "50",
+  "max_total_amount": "120.50", "currency": "USD", "max_total_tokens": 200000,
   "expires_at": "2026-12-20T18:00:00Z",
   "bound_workload": "spiffe://example.internal/agent/fork-7",
   "allow_fine_grained_ifc": false,
@@ -132,11 +133,13 @@ one resolved, never a value.
 
 `version`, `ancestors`, `bound_workload`, `caveats`, and `allow_fine_grained_ifc` are included in the Ed25519 signed digest only when non-empty/non-zero. Workload prefix matching is strictly segment-aware (`fork-7` matches `fork-7` and `fork-7/...`, never `fork-70`). `allow_fine_grained_ifc` is a top-level field that attenuation may only clear, never enable.
 
-**The signature.** A lease signed now has version 3. What is signed is
-`SHA-256("seigo.lease.v3" || 0x00 || JCS(fields))`. The prefix keeps the signature from
-being taken for that of another artifact of the same key. Versions 0 to 2, issued up to
-Seigo 1.5, were signed without the prefix. They still verify byte for byte, but are not
-issued any more. The version is one of the signed fields from version 1 on, and version 0 has
+**The signature.** A lease signed now has version 4. What is signed is
+`SHA-256("seigo.lease.v4" || 0x00 || JCS(fields))`. The prefix keeps the signature from
+being taken for that of another artifact of the same key. In version 4 the amounts are
+texts, so that no reader rounds them. Version 3 had the prefix `seigo.lease.v3` and `max_amount` as a
+number, and versions 0 to 2, issued up to Seigo 1.5, had no prefix. They still verify byte for byte, but are not
+issued any more. A lease of these versions that has one of the fields from §4.7, or an amount
+that a `float64` does not hold exactly, is refused, because its signature does not cover it. The version is one of the signed fields from version 1 on, and version 0 has
 none, so a lease cannot change its version. An unknown version is refused.
 
 **What `resource_prefix` is compared with.** Seigo names the resource from the
@@ -168,9 +171,23 @@ cycles. In addition:
 
 - **Caveats ⊇.** The child carries every parent caveat verbatim and may add more.
   This is the Macaroons rule: caveats can only be appended.
+- **Totals and currency.** `max_total_amount` and `max_total_tokens` ≤ the parent's, and
+  ≤ what the parent has left when the child is made. If the parent has a currency, the
+  child has the same.
 - **Workload binding narrows.** If the parent is bound to `W`, the child must be
   bound to `W` or to a path-descendant `W/…` (for example a VM fork of the
   parent's VM). An unbound parent may bind a child to anything.
+
+**The rules are checked at use too.** `AuthorizeAndConsume` and `Reserve` read the chain
+from the store and verify, from the leaf to the root:
+
+- the signature of each lease, and that its row (parent, calls, expiry) says the same;
+- that each lease is the parent that the one below was signed with;
+- every rule of this section, except what the parent had left. That is what the shared budget is for.
+
+A signed child that this rule set would not have made is refused with
+`ErrPrivilegeEscalation`, and a changed row with `ErrLeaseCorrupt`. Whoever has the
+signing key can still sign a new root.
 
 ### 4.3 Caveat language
 
@@ -204,7 +221,8 @@ principal. A lease exfiltrated to another host fails with
 ### 4.5 Offline verification and partition-tolerant revocation
 
 - `lease.VerifyOffline(l, pubKey, ctx)` checks the signature, expiry and caveats
-  with only the issuer's public key. Remote verifiers do not need the store.
+  with only the issuer's public key. Remote verifiers do not need the store. It sees neither
+  the totals that are spent nor the parent.
 - `Manager.SignedRevocations()` returns a signed `RevocationList`:
   `{version, issuer_key_id, seq, issued_at, revoked: [ids…], signature}`.
   The signature is under `"seigo.revocations.v2" || 0x00` from version 2 on; version 1
@@ -238,6 +256,27 @@ one ([operations](../operations.md#restore)). An incarnation's number is above t
 current time in milliseconds. Beside it are 64 random bits, `authority_nonce`, which the lease carries too. A clock
 that is behind can give a number again after a restore, but not the same incarnation. **So a crash or a restore
 ends all outstanding leases, and a clean restart does not.** An offline verifier cannot check the incarnation.
+
+### 4.7 Totals and currency
+
+`max_amount` limits one call. Two more fields limit all calls of a lease together, those
+of its descendants included:
+
+| Field | Counts | A call that does not state it |
+| :--- | :--- | :--- |
+| `max_total_amount`, with a `currency` | The amount of each call | is refused |
+| `max_total_tokens` | The most tokens that each call may use: `max_tokens`, or the parameter in `token_field` | is refused |
+
+- Amounts are exact decimals (`internal/model`). JSON may have them as numbers or texts.
+- `currency` is an ISO 4217 code. A call in another currency, or that names none, is refused. A
+  `max_total_amount` needs one, because amounts of different currencies cannot be added.
+- A negative amount or token count is refused, because it would fill the total up again.
+- One transaction of the store adds the call to the lease and all its ancestors, or to none. On
+  PostgreSQL it locks the rows in one order. So calls at the same time cannot spend more than the total.
+- The reservation is made right before the call is sent. A retry of the same dispatch pays once. A call that
+  was certainly not sent gets its amount back, and one with an unknown outcome does not.
+- The amount is what the call states. Seigo does not know what a target charged in the end,
+  or how many tokens a model used.
 
 ## 5. Interaction with other RFCs
 

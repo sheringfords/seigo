@@ -252,10 +252,15 @@ func jitter(base time.Duration, frac float64, uintn func(uint64) uint64) time.Du
 		return base
 	}
 	frac = min(frac, 1)
-	spread := int64(float64(base) * frac)
-	if spread <= 0 {
+	spread := uint64(base)
+	if s := float64(base) * frac; s < float64(base) {
+		spread = uint64(s)
+	}
+	if spread == 0 {
 		return base
 	}
-	off := int64(uintn(uint64(2*spread) + 1))
-	return max(base-time.Duration(spread)+time.Duration(off), 0)
+	// base and spread are at most 2^63-1, so neither 2*spread+1 nor their sum
+	// overflows a uint64. The sum can be more than a Duration holds.
+	off := uintn(2*spread + 1)
+	return time.Duration(min(uint64(base)-spread+off, math.MaxInt64))
 }

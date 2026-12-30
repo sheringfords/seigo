@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sheringfords/seigo/internal/model"
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/store"
 )
@@ -57,7 +58,7 @@ func TestLeaseIsBoundToTheNonce(t *testing.T) {
 		if err != nil || l.AuthorityNonce == "" {
 			t.Fatalf("%+v %v", l, err)
 		}
-		if err := m.AuthorizeAndConsume(l, "pay", "", 0); err != nil {
+		if err := m.AuthorizeAndConsume(l, "pay", "", model.MustDecimal("0")); err != nil {
 			t.Fatal(err)
 		}
 		forged := *l
@@ -69,7 +70,7 @@ func TestLeaseIsBoundToTheNonce(t *testing.T) {
 		m.life = func(context.Context) (store.Life, error) {
 			return store.Life{Number: l.AuthorityIncarnation, Nonce: "0123456789abcdef"}, nil
 		}
-		if err := m.AuthorizeAndConsume(l, "pay", "", 0); !errors.Is(err, ErrLeaseSuperseded) {
+		if err := m.AuthorizeAndConsume(l, "pay", "", model.MustDecimal("0")); !errors.Is(err, ErrLeaseSuperseded) {
 			t.Fatalf("a lease of a forgotten life: %v", err)
 		}
 	})

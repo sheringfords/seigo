@@ -120,6 +120,11 @@ type Terms struct {
 	TimedAbsentRetry bool
 	Driver           reconcile.Driver // asks the target what happened; may be nil
 
+	// Identity is the declared identity of the effect, and Operation what the call
+	// does, without its arguments.
+	Identity  config.EffectIdentity
+	Operation string
+
 	Guard    config.GuardPolicy
 	Resource string // for runs from before it was stored
 	Agent    string // for runs without one

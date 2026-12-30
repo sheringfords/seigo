@@ -4,7 +4,7 @@
 
 **Check these before you upgrade:**
 
-1. **The database gets schema version 22.** Upgrade all servers that share a database together. An older program refuses
+1. **The database gets schema version 23.** Upgrade all servers that share a database together. An older program refuses
    the database afterwards, so make a backup first.
 2. **`seigo inference serve` no longer believes `fast_fenced` from everybody.** Set `SEIGO_PRIORITY_TOKEN` (at least 32
    characters) and let the harness send it in `X-Seigo-Priority-Token`. Without it, such a turn gets the default
@@ -64,9 +64,18 @@
     [restarts and authority](docs/operations.md#restarts-and-authority).
 22. **A target that answers `429` or `503` with `Retry-After` is left alone for that long.** The run is UNCERTAIN as before, but a repeated call within
     the pause gets `429` with `Retry-After` and the code `upstream_rate_limited`, and no probe is sent.
+23. **New leases have version 4, and their amounts are texts in JSON.** `POST /v1/leases` takes `max_amount` as a number or a text, and answers `"50"` where it
+    answered `50`. Older leases stay valid, and older servers refuse the new ones. A program that verifies leases offline needs this version.
+24. **A lease is compared with its parent at each use.** A child that allows more than its parent, or a row in the database that differs from the signed lease,
+    is refused, whoever signed it.
 
 ### Fixed
 
+- Amounts in policies, rules and leases were compared as `float64`. `0.1 + 0.2` was more than `0.3`, and above 2^53 two different amounts could be equal.
+  They are exact decimals now, also in the thresholds of `mcp_tool` rules. A rule from before keeps the threshold that was stored: if it had more than about
+  16 digits, make it again. A bare number from 2^53 on that a `float64` does not hold is still refused in a call by canonical JSON. Send it as a text.
+- The policy judged the input of a worker effect after its fractions were rounded to a `float64`.
+- The jitter of the simulated clock overflowed for a spread above 2^62 ns.
 - `GET /v1/runs/{id}/proof?merkle=…&verify=true` and `seigo verify --merkle` checked the Merkle roots with the key inside the proof. They use the
   keys of the server and of the caller now. A run with events of two keys verifies there as well.
 - On PostgreSQL, two calls that brought the same new key at the same moment could get a `500` for one of them. Both get the one run now. Nothing was sent
@@ -118,6 +127,14 @@
 
 ### Added
 
+- **Handlers for targets that check `X-Seigo-Fence-Token`**, in Go (`seigo.RequireFence`), Python (`FenceMiddleware`) and TypeScript (`requireFence`), without
+  dependencies. They refuse a write that arrives after a newer one, in the transaction of the write. See
+  [how a target checks the token](docs/provider-contracts.md#how-a-target-checks-the-fence-token).
+- **`effect_identity`** on targets, tools, routes and actions names the parameters that say what a call does, such as `customer_id` and `invoice_id`. A call with a new
+  key and the same values as a recent one waits for an operator. See [the same effect under another key](docs/config-v2.md#the-same-effect-under-another-key).
+- **`currency` in a policy** (ISO 4217), and in the `stripe` template. A call in another currency, or that names none, is refused.
+- **Totals on leases**: `max_total_amount` with a `currency`, and `max_total_tokens`. All calls of a lease and of its children share them, on all servers.
+  See [RFC-003](docs/rfcs/RFC-003-capabilities-and-zero-secret-broker.md#47-totals-and-currency).
 - **Effects that Seigo does not send** (`/v1/effects/prepare`, `claim`, `settle` and `reconcile`): a program of yours carries out a SQL statement, an RPC or
   another write under a claim that is good once. A target needs `worker: true`, or `designate: { worker: … }`. See [the effects API](docs/effects-api.md).
 - **`Do(key, fn, probe)`** in Go (`sdk/go`), Python and TypeScript makes these calls. After a crash it asks the probe, and does not repeat the write blindly.
@@ -197,7 +214,7 @@
 - `keep_alive_reads` on a target: the reads that may share connections. All other requests keep a connection of their own.
 - `appa_label_budget_bits`, `appa_exit_quantum`, and `labels` in a budget grant. See [RFC-004](docs/rfcs/RFC-004-ifc-and-airlock-taint-tracking.md).
 - Benchmarks of latency at a fixed rate, of allocations and of long shadow histories, on both databases.
-- 976 mutants in total. See evidence §2.26 to §2.33 for tests and gaps.
+- 976 mutants at that point. See evidence §2.26 to §2.33 for tests and gaps.
 
 ## 1.5.1
 

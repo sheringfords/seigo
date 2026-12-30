@@ -310,6 +310,10 @@ func (f *FaultyBackend) RegisterAwakeable(ctx context.Context, a store.Awakeable
 	return call1(f, "RegisterAwakeable", a.RunID, func() (string, error) { return f.inner.RegisterAwakeable(ctx, a) })
 }
 
+func (f *FaultyBackend) RegisterEffect(ctx context.Context, e store.EffectIdentity) (string, error) {
+	return call1(f, "RegisterEffect", e.RunID, func() (string, error) { return f.inner.RegisterEffect(ctx, e) })
+}
+
 func (f *FaultyBackend) RunStates(ctx context.Context, ids []string) (map[string]string, error) {
 	return call1(f, "RunStates", fmt.Sprint(len(ids)), func() (map[string]string, error) { return f.inner.RunStates(ctx, ids) })
 }

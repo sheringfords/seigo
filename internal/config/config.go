@@ -12,7 +12,6 @@ import (
 	"regexp"
 	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"text/template"
 	"time"
@@ -48,6 +47,12 @@ type GuardPolicy struct {
 	RequireEpoch   bool   `yaml:"require_epoch,omitempty"`
 	RequireFencing bool   `yaml:"require_fencing,omitempty"`
 	AmountField    string `yaml:"amount_field,omitempty"`
+	// CurrencyField names the parameter with the ISO 4217 code of the amount, for
+	// leases with a currency (default "currency"). TokenField names the one with the
+	// most tokens that the call may use, for leases with max_total_tokens (default
+	// "max_tokens").
+	CurrencyField string `yaml:"currency_field,omitempty"`
+	TokenField    string `yaml:"token_field,omitempty"`
 	// LeaseResource says how to name what a call touches, from the call's own
 	// parameters: "customer:{customer}/". A lease with a resource prefix is
 	// checked against that name. Without it, the name is the path of a REST
@@ -350,6 +355,16 @@ type TargetConfig struct {
 	// AllowTools lists the MCP tools that may be called. Without them all may.
 	AllowRoutes AllowList `yaml:"allow_routes,omitempty"`
 	AllowTools  AllowList `yaml:"allow_tools,omitempty"`
+	// EffectIdentity names the parameters that say which effect a call has, such as
+	// customer_id and invoice_id. A call with a new key and the same values as another
+	// one waits for an operator, if that one is not over or ended within
+	// EffectIdentityWindow (default 24h).
+	EffectIdentity       IdentityFields `yaml:"effect_identity,omitempty"`
+	EffectIdentityWindow string         `yaml:"effect_identity_window,omitempty"`
+	// ToolEffectIdentity and RouteEffectIdentity ("METHOD /path", like AllowRoutes)
+	// replace it for one tool or route. An empty list there turns it off.
+	ToolEffectIdentity  map[string]IdentityFields `yaml:"tool_effect_identity,omitempty"`
+	RouteEffectIdentity map[string]IdentityFields `yaml:"route_effect_identity,omitempty"`
 }
 
 // Disclosure levels of agent_feedback, from the least to the most.
@@ -398,6 +413,12 @@ type Action struct {
 	// a request cannot arrive later than its timeout and a grace of 5 seconds,
 	// or if the target refuses an older fence token.
 	AllowTimedAbsentRetry bool `yaml:"allow_timed_absent_retry,omitempty"`
+	// EffectIdentity names the parameters that say which effect a call has, such as
+	// customer_id and invoice_id. A call with a new key and the same values as another
+	// one waits for an operator, if that one is not over or ended within
+	// EffectIdentityWindow (default 24h).
+	EffectIdentity       IdentityFields `yaml:"effect_identity,omitempty"`
+	EffectIdentityWindow string         `yaml:"effect_identity_window,omitempty"`
 }
 
 // ReconcileConfig configures an authoritative read-only target reconciliation driver.
@@ -655,6 +676,9 @@ func (c *Config) Validate() error {
 				return err
 			}
 		}
+		if err := act.validateIdentity(); err != nil {
+			return fmt.Errorf("action %q: %w", name, err)
+		}
 		if err := validateActionEffect(name, act, c.Actions); err != nil {
 			return err
 		}
@@ -703,6 +727,9 @@ func (c *Config) Validate() error {
 			if err := validateReconcileConfig("target "+name, tgt.Reconcile); err != nil {
 				return err
 			}
+		}
+		if err := tgt.validateIdentity(); err != nil {
+			return fmt.Errorf("target %q: %w", name, err)
 		}
 		if err := validateTargetEffect(name, tgt); err != nil {
 			return err
@@ -760,6 +787,13 @@ func validatePolicyConfig(scope string, p *PolicyConfig) error {
 			return fmt.Errorf("%s: invalid policy window %q", scope, p.Window)
 		}
 	}
+	if p.Currency != "" {
+		if _, err := model.ParseCurrency(p.Currency); err != nil {
+			return fmt.Errorf("%s: policy currency: %w", scope, err)
+		}
+	} else if p.CurrencyField != "" {
+		return fmt.Errorf("%s: policy currency_field has no use without currency", scope)
+	}
 	if p.MaxRunsPerWindow < 0 || p.MaxOpenUncertain < 0 {
 		return fmt.Errorf("%s: policy limits must be non-negative", scope)
 	}
@@ -778,7 +812,7 @@ func validatePolicyConfig(scope string, p *PolicyConfig) error {
 			}
 			opTrim := strings.TrimSpace(op)
 			if opTrim == ">" || opTrim == ">=" || opTrim == "<" || opTrim == "<=" {
-				if _, err := strconv.ParseFloat(strings.Trim(val, `"'`), 64); err != nil {
+				if _, err := model.ParseDecimal(strings.Trim(val, `"'`)); err != nil {
 					return fmt.Errorf("%s: %s rule %q requires numeric threshold", scope, kind, expr)
 				}
 			}

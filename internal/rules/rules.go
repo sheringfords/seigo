@@ -8,6 +8,7 @@
 package rules
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,6 +18,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/sheringfords/seigo/internal/model"
 	"github.com/sheringfords/seigo/internal/policy"
 )
 
@@ -73,7 +75,51 @@ type ArgPredicate struct {
 	Op string `json:"op"`
 	// Value is a string, a number or a boolean. The order comparisons need a
 	// number, and prefix and regex a string.
-	Value any `json:"value"`
+	Value ArgValue `json:"value"`
+}
+
+// ArgValue is a value of a predicate. It reads itself from JSON, because whoever
+// decodes a rule into an any gets a float64, and with it another threshold than the
+// steward wrote. A number is a json.Number here.
+type ArgValue struct{ Any any }
+
+// MarshalJSON writes the value alone.
+func (v ArgValue) MarshalJSON() ([]byte, error) { return json.Marshal(v.Any) }
+
+// UnmarshalJSON keeps the digits of a number, in the one form that model.Decimal has
+// for it.
+func (v *ArgValue) UnmarshalJSON(raw []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var got any
+	if err := dec.Decode(&got); err != nil {
+		return err
+	}
+	if n, ok := got.(json.Number); ok {
+		d, err := model.ParseDecimal(n.String())
+		if err != nil {
+			return err
+		}
+		got = json.Number(d.String())
+	}
+	v.Any = got
+	return nil
+}
+
+// Identity is what the ID of a rule is made of. Canonical JSON has numbers as float64
+// only, so a number that a float64 does not name is a text there, under a name that no
+// other value has. All other rules keep the ID that they always had.
+func (r MCPRule) Identity() any {
+	args := slices.Clone(r.Args)
+	for i, p := range args {
+		if d, ok := number(p.Value.Any); ok {
+			if _, exact := d.Float64(); !exact {
+				args[i].Value.Any = map[string]string{"exact_number": d.String()}
+			}
+		}
+	}
+	r.Args = args
+	return r
 }
 
 // Rule is what all kinds of rules have in common, and the content of the kinds
@@ -243,9 +289,9 @@ func (p ArgPredicate) check() error {
 	if !argName.MatchString(p.Arg) {
 		return fmt.Errorf("argument %q is not a name or a path such as card.type", p.Arg)
 	}
-	text, isText := p.Value.(string)
-	_, isNumber := number(p.Value)
-	_, isBool := p.Value.(bool)
+	text, isText := p.Value.Any.(string)
+	_, isNumber := number(p.Value.Any)
+	_, isBool := p.Value.Any.(bool)
 	switch p.Op {
 	case "eq", "ne":
 		if !isText && !isNumber && !isBool {
@@ -325,17 +371,12 @@ func (p ArgPredicate) holds(args map[string]any) (holds, known bool, err error) 
 	if err != nil || !given || got == nil {
 		return false, false, nil
 	}
-	if want, ok := number(p.Value); ok {
+	if want, ok := number(p.Value.Any); ok {
 		if _, isBool := got.(bool); isBool {
 			return false, false, nil
 		}
-		have, ok := policy.StrictFloat(got) // also "5000": many servers convert it
+		have, ok := policy.StrictDecimal(got) // also "5000": many servers convert it
 		if !ok {
-			return false, false, nil
-		}
-		// Whole numbers beyond this are not exact, so equal ones may differ.
-		const exact = 1 << 53
-		if have == want && (have >= exact || have <= -exact) {
 			return false, false, nil
 		}
 		switch p.Op {
@@ -344,17 +385,17 @@ func (p ArgPredicate) holds(args map[string]any) (holds, known bool, err error) 
 		case "ne":
 			return have != want, true, nil
 		case "gt":
-			return have > want, true, nil
+			return have.Cmp(want) > 0, true, nil
 		case "gte":
-			return have >= want, true, nil
+			return have.Cmp(want) >= 0, true, nil
 		case "lt":
-			return have < want, true, nil
+			return have.Cmp(want) < 0, true, nil
 		case "lte":
-			return have <= want, true, nil
+			return have.Cmp(want) <= 0, true, nil
 		}
 		return false, false, p.unknownOp()
 	}
-	if want, ok := p.Value.(bool); ok {
+	if want, ok := p.Value.Any.(bool); ok {
 		have, ok := got.(bool)
 		switch {
 		case !ok:
@@ -366,7 +407,7 @@ func (p ArgPredicate) holds(args map[string]any) (holds, known bool, err error) 
 		}
 		return false, false, p.unknownOp()
 	}
-	want, ok := p.Value.(string)
+	want, ok := p.Value.Any.(string)
 	if !ok {
 		return false, false, p.unknownOp()
 	}
@@ -397,12 +438,12 @@ func (p ArgPredicate) unknownOp() error {
 	return fmt.Errorf("the predicate on %s cannot be evaluated", p.Arg)
 }
 
-func number(v any) (float64, bool) {
+func number(v any) (model.Decimal, bool) {
 	switch v.(type) {
 	case json.Number, float64, int, int64:
-		return policy.StrictFloat(v)
+		return policy.StrictDecimal(v)
 	}
-	return 0, false
+	return model.Decimal{}, false
 }
 
 // ToolCall is one tools/call of a body.

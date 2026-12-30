@@ -9,13 +9,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
 	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/sheringfords/seigo/internal/authority"
+	"github.com/sheringfords/seigo/internal/model"
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/store"
 )
@@ -25,6 +25,8 @@ var (
 	ErrLeaseInvalid        = errors.New("invalid lease signature or key")
 	ErrLeaseExpired        = errors.New("capability lease has expired")
 	ErrLeaseConsumed       = errors.New("capability lease call budget exhausted")
+	ErrLeaseTotal          = errors.New("capability lease total amount or tokens would be exceeded")
+	ErrLeaseCorrupt        = errors.New("the stored lease does not say what was signed")
 	ErrLeaseRevoked        = errors.New("capability lease has been revoked")
 	ErrLeaseScopeDenied    = errors.New("operation outside capability lease scope")
 	ErrDelegationDepth     = errors.New("capability lease delegation depth or cycle limit exceeded")
@@ -42,11 +44,12 @@ const (
 )
 
 const (
-	// leaseVersion is the version of every lease signed now. From this one on the
-	// signature is under leaseDomain. Leases of version 0 to 2 were signed
-	// without a domain and still verify, but are not issued any more.
-	leaseVersion = 3
-	leaseDomain  = "seigo.lease.v3\x00"
+	// leaseVersion is the version of every lease signed now: amounts are decimal text
+	// in it. Older leases still verify, but are not issued any more. Up to version 3
+	// max_amount is a float64, and up to version 2 they have no domain.
+	leaseVersion  = 4
+	leaseDomain   = "seigo.lease.v4\x00"
+	leaseDomainV3 = "seigo.lease.v3\x00"
 
 	// The same for the revocation list.
 	revocationVersion = 2
@@ -62,14 +65,22 @@ func domainDigest(domain string, canon []byte) []byte {
 
 // Lease is an Ed25519-signed, short-lived, call-bounded capability token.
 type Lease struct {
-	ID                   string   `json:"id"`
-	ParentLeaseID        string   `json:"parent_lease_id,omitempty"`
-	Version              int      `json:"version,omitempty"`
-	Ancestors            []string `json:"ancestors,omitempty"`
-	AllowedActions       []string `json:"allowed_actions"`
-	MaxCalls             int      `json:"max_calls"`
-	ResourcePrefix       string   `json:"resource_prefix,omitempty"`
-	MaxAmount            float64  `json:"max_amount,omitempty"`
+	ID             string   `json:"id"`
+	ParentLeaseID  string   `json:"parent_lease_id,omitempty"`
+	Version        int      `json:"version,omitempty"`
+	Ancestors      []string `json:"ancestors,omitempty"`
+	AllowedActions []string `json:"allowed_actions"`
+	MaxCalls       int      `json:"max_calls"`
+	ResourcePrefix string   `json:"resource_prefix,omitempty"`
+	// MaxAmount is the most that one call may name, 0 for no limit.
+	MaxAmount model.Decimal `json:"max_amount,omitzero"`
+	// MaxTotalAmount is the most that all calls together may name, those of every
+	// child included. It needs a Currency.
+	MaxTotalAmount model.Decimal `json:"max_total_amount,omitzero"`
+	// Currency is the ISO 4217 code that every call has to state.
+	Currency string `json:"currency,omitempty"`
+	// MaxTotalTokens is the same as MaxTotalAmount for the tokens that a call may use.
+	MaxTotalTokens       int64    `json:"max_total_tokens,omitempty"`
 	ExpiresAt            string   `json:"expires_at"`
 	BoundWorkload        string   `json:"bound_workload,omitempty"`
 	Caveats              []Caveat `json:"caveats,omitempty"`
@@ -84,6 +95,8 @@ type leaseRecord struct {
 	Lease   Lease `json:"lease"`
 	Used    int   `json:"used"`
 	Revoked bool  `json:"revoked"`
+
+	Spent store.LeaseSpend `json:"spent,omitzero"`
 }
 
 type leaseRegistry struct {
@@ -95,8 +108,9 @@ type leaseRegistry struct {
 
 // heldCharge is one charge and who may still give it back (store.LeaseHold).
 type heldCharge struct {
-	Leases  []string `json:"leases"`
-	Holders []string `json:"holders"`
+	Leases  []string         `json:"leases"`
+	Holders []string         `json:"holders"`
+	Spend   store.LeaseSpend `json:"spend,omitzero"`
 }
 
 // Manager issues, attenuates, verifies, consumes, and revokes capability leases.
@@ -276,8 +290,8 @@ func (m *Manager) Issue(spec Lease) (*Lease, error) {
 	if spec.MaxCalls <= 0 {
 		return nil, errors.New("max_calls must be positive")
 	}
-	if !(spec.MaxAmount >= 0) || math.IsInf(spec.MaxAmount, 0) {
-		return nil, errors.New("max_amount must be zero (no limit) or a positive number")
+	if err := validateTotals(&spec); err != nil {
+		return nil, err
 	}
 	if _, err := time.Parse(time.RFC3339Nano, spec.ExpiresAt); err != nil {
 		return nil, fmt.Errorf("invalid expires_at: %w", err)
@@ -361,43 +375,17 @@ func (m *Manager) Attenuate(parent *Lease, child Lease) (*Lease, error) {
 	if err != nil || m.now().After(parentExp) {
 		return nil, ErrLeaseExpired
 	}
-	childExp, err := time.Parse(time.RFC3339Nano, child.ExpiresAt)
-	if err != nil {
+	if _, err := time.Parse(time.RFC3339Nano, child.ExpiresAt); err != nil {
 		return nil, fmt.Errorf("invalid child expires_at: %w", err)
 	}
-	if childExp.After(parentExp) {
-		return nil, fmt.Errorf("%w: child expires_at (%s) exceeds parent (%s)", ErrPrivilegeEscalation, child.ExpiresAt, parent.ExpiresAt)
+	if err := validateTotals(&child); err != nil {
+		return nil, err
 	}
-	if len(child.AllowedActions) == 0 {
-		return nil, fmt.Errorf("%w: child allowed_actions cannot be empty", ErrPrivilegeEscalation)
-	}
-	for _, act := range child.AllowedActions {
-		if !slices.Contains(parent.AllowedActions, act) {
-			return nil, fmt.Errorf("%w: action %q not allowed by parent lease", ErrPrivilegeEscalation, act)
-		}
-	}
-	if parent.ResourcePrefix != "" && !MatchResourcePrefix(child.ResourcePrefix, parent.ResourcePrefix) {
-		return nil, fmt.Errorf("%w: child resource_prefix %q widens parent %q", ErrPrivilegeEscalation, child.ResourcePrefix, parent.ResourcePrefix)
-	}
-	if parent.MaxAmount != 0 && (!(child.MaxAmount > 0) || child.MaxAmount > parent.MaxAmount) {
-		return nil, fmt.Errorf("%w: child max_amount=%v widens parent max_amount=%v", ErrPrivilegeEscalation, child.MaxAmount, parent.MaxAmount)
-	}
-	// RFC-003 §4.2 + Round 5 B1-H7: segment-aware workload narrowing.
-	if parent.BoundWorkload != "" {
-		if child.BoundWorkload == "" || !MatchWorkloadPrefix(child.BoundWorkload, parent.BoundWorkload) {
-			return nil, fmt.Errorf("%w: child bound_workload %q widens parent %q", ErrPrivilegeEscalation, child.BoundWorkload, parent.BoundWorkload)
-		}
-	}
-	// RFC-003 §4.2: Macaroons rule — child must carry every parent caveat verbatim.
 	if err := validateCaveats(child.Caveats); err != nil {
 		return nil, err
 	}
-	if !caveatsSuperset(child.Caveats, parent.Caveats) {
-		return nil, fmt.Errorf("%w: child caveats must include every parent caveat verbatim", ErrPrivilegeEscalation)
-	}
-	// Round 5 B2-H1: AllowFineGrainedIFC can only be cleared by attenuation, never set.
-	if !parent.AllowFineGrainedIFC && child.AllowFineGrainedIFC {
-		return nil, fmt.Errorf("%w: child cannot enable allow_fine_grained_ifc when parent disables it", ErrPrivilegeEscalation)
+	if err := checkAttenuation(child, *parent); err != nil {
+		return nil, err
 	}
 
 	if m.rel != nil {
@@ -410,6 +398,12 @@ func (m *Manager) Attenuate(parent *Lease, child Lease) (*Lease, error) {
 			return nil, err
 		}
 		if err := checkSignedAncestors(parent.Ancestors, chain); err != nil {
+			return nil, err
+		}
+		if _, err := m.checkChain(*parent, chain[0], chain[1:]); err != nil {
+			return nil, err
+		}
+		if err := checkRemaining(child, *parent, chain[0].Used); err != nil {
 			return nil, err
 		}
 		parentUsed := chain[0].UsedCalls
@@ -467,7 +461,17 @@ func (m *Manager) Attenuate(parent *Lease, child Lease) (*Lease, error) {
 				return ErrLeaseRevoked
 			}
 		}
-		if err := checkSignedAncestors(parent.Ancestors, recordRows(chain)); err != nil {
+		rows, err := recordRows(chain)
+		if err != nil {
+			return err
+		}
+		if err := checkSignedAncestors(parent.Ancestors, rows); err != nil {
+			return err
+		}
+		if _, err := m.checkChain(*parent, rows[0], rows[1:]); err != nil {
+			return err
+		}
+		if err := checkRemaining(child, *parent, chain[0].Spent); err != nil {
 			return err
 		}
 		parentUsed := chain[0].Used
@@ -508,7 +512,7 @@ func (m *Manager) Attenuate(parent *Lease, child Lease) (*Lease, error) {
 
 // AuthorizeAndConsume validates signature, scope, amount, and transactionally
 // checks and charges the ENTIRE ancestor chain up to the root lease.
-func (m *Manager) AuthorizeAndConsume(l *Lease, action, resourceKey string, amount float64) error {
+func (m *Manager) AuthorizeAndConsume(l *Lease, action, resourceKey string, amount model.Decimal) error {
 	return m.AuthorizeAndConsumeWithContext(l, AuthContext{
 		Action:      action,
 		ResourceKey: resourceKey,
@@ -564,11 +568,20 @@ func (m *Manager) ReserveContext(ctx context.Context, l *Lease, actx AuthContext
 		if err := checkSignedAncestors(l.Ancestors, chain); err != nil {
 			return err
 		}
-		// An externally signed lease gets its row here, once its ancestors are
-		// known to be there.
-		if _, exists, err := m.rel.GetLease(ctx, l.ID); err != nil {
+		own, exists, err := m.rel.GetLease(ctx, l.ID)
+		if err != nil {
 			return err
-		} else if !exists {
+		}
+		if !exists {
+			own = &store.LeaseRow{LeaseID: l.ID, ParentID: l.ParentLeaseID, MaxCalls: l.MaxCalls, ExpiresAt: l.ExpiresAt}
+		}
+		totals, err := m.checkChain(*l, *own, chain)
+		if err != nil {
+			return err
+		}
+		// An externally signed lease gets its row here, once its ancestors are
+		// known to be there and to allow it.
+		if !exists {
 			raw, err := json.Marshal(*l)
 			if err != nil {
 				return err
@@ -588,11 +601,7 @@ func (m *Manager) ReserveContext(ctx context.Context, l *Lease, actx AuthContext
 		for _, row := range chain {
 			persistedAncestors = append(persistedAncestors, row.LeaseID)
 		}
-		if hold.Key == "" {
-			err = m.rel.ConsumeLeaseCall(ctx, l.ID, persistedAncestors, nowUTC)
-		} else {
-			err = m.rel.ReserveLeaseCall(ctx, hold, l.ID, persistedAncestors, nowUTC)
-		}
+		err = m.rel.ReserveLeaseCall(ctx, hold, store.LeaseCharge{LeaseID: l.ID, AncestorIDs: persistedAncestors, Spend: actx.spend(), Totals: totals}, nowUTC)
 		switch {
 		case errors.Is(err, store.ErrLeaseRevoked):
 			return ErrLeaseRevoked
@@ -600,6 +609,8 @@ func (m *Manager) ReserveContext(ctx context.Context, l *Lease, actx AuthContext
 			return ErrLeaseExpired
 		case errors.Is(err, store.ErrLeaseExhausted):
 			return fmt.Errorf("%w: lease %s exhausted", ErrLeaseConsumed, l.ID)
+		case errors.Is(err, store.ErrLeaseTotal):
+			return fmt.Errorf("%w: lease %s or an ancestor", ErrLeaseTotal, l.ID)
 		case errors.Is(err, store.ErrLeaseNotFound):
 			return ErrLeaseInvalid
 		}
@@ -619,6 +630,17 @@ func (m *Manager) ReserveContext(ctx context.Context, l *Lease, actx AuthContext
 		if err != nil {
 			return err
 		}
+		rows, err := recordRows(chain)
+		if err != nil {
+			return err
+		}
+		if err := checkSignedAncestors(l.Ancestors, rows); err != nil {
+			return err
+		}
+		totals, err := m.checkChain(*l, rows[0], rows[1:])
+		if err != nil {
+			return err
+		}
 		held := reg.Holds[hold.Key]
 		charged := held != nil
 		// Validate EVERY lease in the ancestor chain before charging any of them.
@@ -633,15 +655,17 @@ func (m *Manager) ReserveContext(ctx context.Context, l *Lease, actx AuthContext
 			if !charged && rec.Used >= rec.Lease.MaxCalls {
 				return fmt.Errorf("%w: lease %s exhausted (%d/%d)", ErrLeaseConsumed, rec.Lease.ID, rec.Used, rec.Lease.MaxCalls)
 			}
-		}
-		if err := checkSignedAncestors(l.Ancestors, recordRows(chain)); err != nil {
-			return err
+			if !charged && !actx.spend().Limited(totals[rec.Lease.ID]).Within(rec.Spent, totals[rec.Lease.ID]) {
+				return fmt.Errorf("%w: lease %s", ErrLeaseTotal, rec.Lease.ID)
+			}
 		}
 		if !charged {
 			// Atomically charge every lease in the ancestor chain up to the root!
-			held = &heldCharge{}
+			held = &heldCharge{Spend: actx.spend()}
 			for _, rec := range chain {
+				spend := held.Spend.Limited(totals[rec.Lease.ID])
 				rec.Used++
+				rec.Spent.Amount, rec.Spent.Tokens = rec.Spent.Amount.Add(spend.Amount), rec.Spent.Tokens+spend.Tokens
 				held.Leases = append(held.Leases, rec.Lease.ID)
 			}
 		}
@@ -676,7 +700,9 @@ func (m *Manager) Settle(hold store.LeaseHold, spent bool) error {
 		if !spent {
 			for _, id := range held.Leases {
 				if rec := reg.Records[id]; rec != nil && rec.Used > 0 {
+					spend := held.Spend.Limited(rec.Lease.totals())
 					rec.Used--
+					rec.Spent.Amount, rec.Spent.Tokens = rec.Spent.Amount.Sub(spend.Amount), rec.Spent.Tokens-spend.Tokens
 				}
 			}
 		}
@@ -754,12 +780,18 @@ func checkSignedAncestors(signed []string, chain []store.LeaseRow) error {
 	return nil
 }
 
-func recordRows(chain []*leaseRecord) []store.LeaseRow {
+// recordRows is chain in the form that it has in a relational store.
+func recordRows(chain []*leaseRecord) ([]store.LeaseRow, error) {
 	rows := make([]store.LeaseRow, len(chain))
 	for i, rec := range chain {
-		rows[i].LeaseID = rec.Lease.ID
+		raw, err := json.Marshal(rec.Lease)
+		if err != nil {
+			return nil, err
+		}
+		rows[i] = store.LeaseRow{LeaseID: rec.Lease.ID, ParentID: rec.Lease.ParentLeaseID, LeaseJSON: string(raw),
+			MaxCalls: rec.Lease.MaxCalls, Revoked: rec.Revoked, ExpiresAt: rec.Lease.ExpiresAt}
 	}
-	return rows
+	return rows, nil
 }
 
 func collectAncestors(reg *leaseRegistry, startID string) ([]*leaseRecord, error) {
@@ -789,8 +821,21 @@ func leaseDigest(l Lease) ([]byte, error) {
 		return nil, fmt.Errorf("unsupported lease version %d", l.Version)
 	}
 	domain := ""
-	if l.Version == leaseVersion {
+	switch l.Version {
+	case leaseVersion:
 		domain = leaseDomain
+	case 3:
+		domain = leaseDomainV3
+	}
+	var maxAmount any = l.MaxAmount
+	if l.Version < 4 {
+		// What was signed is a float64. A decimal that it does not name is another
+		// amount than the signed one.
+		amount, exact := l.MaxAmount.Float64()
+		if !exact {
+			return nil, fmt.Errorf("max_amount %s was not signed by a lease of version %d", l.MaxAmount, l.Version)
+		}
+		maxAmount = amount
 	}
 	payload := map[string]any{
 		"id":              l.ID,
@@ -798,7 +843,7 @@ func leaseDigest(l Lease) ([]byte, error) {
 		"allowed_actions": l.AllowedActions,
 		"max_calls":       l.MaxCalls,
 		"resource_prefix": l.ResourcePrefix,
-		"max_amount":      l.MaxAmount,
+		"max_amount":      maxAmount,
 		"expires_at":      l.ExpiresAt,
 		"key_id":          l.KeyID,
 	}
@@ -823,6 +868,15 @@ func leaseDigest(l Lease) ([]byte, error) {
 	}
 	if l.AuthorityNonce != "" {
 		payload["authority_nonce"] = l.AuthorityNonce
+	}
+	if !l.MaxTotalAmount.IsZero() {
+		payload["max_total_amount"] = l.MaxTotalAmount
+	}
+	if l.Currency != "" {
+		payload["currency"] = l.Currency
+	}
+	if l.MaxTotalTokens != 0 {
+		payload["max_total_tokens"] = l.MaxTotalTokens
 	}
 	canon, err := proof.CanonicalJSON(payload)
 	if err != nil {

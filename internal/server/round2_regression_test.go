@@ -24,6 +24,7 @@ import (
 	"github.com/sheringfords/seigo/internal/engine"
 	"github.com/sheringfords/seigo/internal/guard"
 	"github.com/sheringfords/seigo/internal/lease"
+	"github.com/sheringfords/seigo/internal/model"
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/protocol"
 	"github.com/sheringfords/seigo/internal/proxy"
@@ -296,7 +297,7 @@ func TestRound2_H6_H7_H3_M6_PolicyNaN_TrailingJSON_MCPSSE_QueryRedaction(t *test
 		AllowedActions: []string{"http:open:post:/pay"},
 		ResourcePrefix: "/pay",
 		MaxCalls:       5,
-		MaxAmount:      50,
+		MaxAmount:      model.MustDecimal("50"),
 		ExpiresAt:      time.Now().UTC().Add(time.Minute).Format(time.RFC3339Nano),
 	})
 	if err != nil {

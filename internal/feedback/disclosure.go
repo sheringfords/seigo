@@ -23,6 +23,10 @@ func Rule(level, target, kind, rule string, rules []string) map[string]any {
 		out["limit_class"] = "risk"
 		return out
 	}
+	if rule == policy.IdentityRule { // the other run is not named: it can be of another agent
+		out["limit_class"] = rule
+		return out
+	}
 	if r, err := policy.ParseRule(rule); err == nil {
 		out["limit_class"] = r.Field
 	}

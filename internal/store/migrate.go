@@ -68,6 +68,7 @@ func sqliteMigrations() []migration {
 		{20, V20MigrationsSQL()},
 		{21, v21Migrations("")},
 		{22, v22SQLiteMigrations()},
+		{23, v23Migrations(`INTEGER`)},
 	}
 }
 
@@ -99,6 +100,7 @@ func postgresMigrations() []migration {
 		{20, V20MigrationsSQL()},
 		{21, v21Migrations(pgBytewise)},
 		{22, v22PostgresMigrations()},
+		{23, v23Migrations(`BIGINT`)},
 	}
 }
 

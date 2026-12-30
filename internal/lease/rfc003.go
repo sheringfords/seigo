@@ -5,15 +5,14 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
-	"math"
 	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/sheringfords/seigo/internal/model"
 	"github.com/sheringfords/seigo/internal/proof"
 )
 
@@ -34,7 +33,11 @@ type AuthContext struct {
 	WorkloadID  string // derived by Seigo (mTLS SPIFFE SAN, principal:<name>, or loopback dev header)
 	// Amount is the call's amount, or nil when the call states none. A lease
 	// that limits the amount refuses a call whose amount is unknown.
-	Amount *float64
+	Amount *model.Decimal
+	// Currency is the ISO 4217 code that the call states, or "".
+	Currency string
+	// Tokens is the most that the call may use, or nil when it does not say.
+	Tokens *int64
 	Now    time.Time
 }
 
@@ -101,8 +104,7 @@ func validateCaveats(caveats []Caveat) error {
 				}
 			}
 		case "max_amount":
-			v, err := strconv.ParseFloat(strings.TrimSpace(c.Value), 64)
-			if err != nil || !(v >= 0) || math.IsInf(v, 0) {
+			if v, err := model.ParseDecimal(strings.TrimSpace(c.Value)); err != nil || v.Sign() < 0 {
 				return fmt.Errorf("%w: invalid max_amount %q", ErrCaveatDenied, c.Value)
 			}
 		default:
@@ -123,7 +125,7 @@ func caveatsSuperset(child, parent []Caveat) bool {
 
 // LimitsAmount reports whether l bounds the amount of a call.
 func (l Lease) LimitsAmount() bool {
-	return l.MaxAmount != 0 || slices.ContainsFunc(l.Caveats, func(c Caveat) bool { return c.Type == "max_amount" })
+	return !l.MaxAmount.IsZero() || !l.MaxTotalAmount.IsZero() || slices.ContainsFunc(l.Caveats, func(c Caveat) bool { return c.Type == "max_amount" })
 }
 
 // LimitsResource reports whether l bounds what a call may touch.
@@ -131,16 +133,16 @@ func (l Lease) LimitsResource() bool {
 	return l.ResourcePrefix != "" || slices.ContainsFunc(l.Caveats, func(c Caveat) bool { return c.Type == "resource_prefix" })
 }
 
-// withinAmount is false for an unknown amount and for NaN on either side.
-func withinAmount(amount *float64, limit float64) bool {
-	return amount != nil && *amount >= 0 && *amount <= limit
+// withinAmount is false for an unknown amount.
+func withinAmount(amount *model.Decimal, limit model.Decimal) bool {
+	return amount != nil && amount.Sign() >= 0 && amount.Cmp(limit) <= 0
 }
 
-func amountText(amount *float64) string {
+func amountText(amount *model.Decimal) string {
 	if amount == nil {
 		return "(not stated in the call)"
 	}
-	return strconv.FormatFloat(*amount, 'g', -1, 64)
+	return amount.String()
 }
 
 func checkLeaseClaims(l Lease, actx AuthContext) error {
@@ -158,8 +160,22 @@ func checkLeaseClaims(l Lease, actx AuthContext) error {
 	if l.ResourcePrefix != "" && !MatchResourcePrefix(actx.ResourceKey, l.ResourcePrefix) {
 		return fmt.Errorf("%w: resource %q outside prefix %q", ErrLeaseScopeDenied, actx.ResourceKey, l.ResourcePrefix)
 	}
-	if l.MaxAmount != 0 && !withinAmount(actx.Amount, l.MaxAmount) {
+	if !l.MaxAmount.IsZero() && !withinAmount(actx.Amount, l.MaxAmount) {
 		return fmt.Errorf("%w: amount %s exceeds lease max_amount %v", ErrLeaseScopeDenied, amountText(actx.Amount), l.MaxAmount)
+	}
+	if !l.MaxTotalAmount.IsZero() && !withinAmount(actx.Amount, l.MaxTotalAmount) {
+		return fmt.Errorf("%w: amount %s exceeds lease max_total_amount %v", ErrLeaseScopeDenied, amountText(actx.Amount), l.MaxTotalAmount)
+	}
+	if l.Currency != "" && actx.Currency != l.Currency {
+		return fmt.Errorf("%w: the call states the currency %q and the lease is for %s", ErrLeaseScopeDenied, actx.Currency, l.Currency)
+	}
+	if l.MaxTotalTokens != 0 {
+		if actx.Tokens == nil {
+			return fmt.Errorf("%w: the call does not state how many tokens it may use, and the lease limits them", ErrLeaseScopeDenied)
+		}
+		if *actx.Tokens < 0 || *actx.Tokens > l.MaxTotalTokens {
+			return fmt.Errorf("%w: %d tokens exceed lease max_total_tokens %d", ErrLeaseScopeDenied, *actx.Tokens, l.MaxTotalTokens)
+		}
 	}
 	if l.BoundWorkload != "" {
 		if !MatchWorkloadPrefix(actx.WorkloadID, l.BoundWorkload) {
@@ -201,7 +217,7 @@ func evalCaveat(c Caveat, actx AuthContext, now time.Time) error {
 			return fmt.Errorf("%w: not valid before %s", ErrCaveatDenied, c.Value)
 		}
 	case "max_amount":
-		lim, err := strconv.ParseFloat(strings.TrimSpace(c.Value), 64)
+		lim, err := model.ParseDecimal(strings.TrimSpace(c.Value))
 		if err != nil || !withinAmount(actx.Amount, lim) {
 			return fmt.Errorf("%w: amount %s exceeds caveat max_amount %v", ErrCaveatDenied, amountText(actx.Amount), c.Value)
 		}

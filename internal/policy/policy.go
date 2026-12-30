@@ -6,9 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"regexp"
-	"strconv"
 	"strings"
 	"time"
 
@@ -43,6 +41,10 @@ type Result struct {
 	// Classifier is set when the optional risk classifier was asked.
 	Classifier *ClassifierVerdict `json:"classifier,omitempty"`
 }
+
+// IdentityRule is the MatchedRule of a call that is held because another run has the
+// same declared effect_identity.
+const IdentityRule = "effect_identity"
 
 // ClassifierVerdict is what the risk classifier said about a call. It is not
 // reproducible, so it is recorded: together with PolicyDecision, which is, it
@@ -95,7 +97,55 @@ func EvaluateDeny(pol *model.PolicyConfig, params map[string]any) (Result, error
 				fmt.Errorf("%w: %s", ErrPolicyDenied, reason)
 		}
 	}
+	if err := checkCurrency(pol, params); err != nil {
+		return Result{Decision: DecisionDeny, Reason: err.Error()}, fmt.Errorf("%w: %w", ErrPolicyDenied, err)
+	}
 	return Result{Decision: DecisionAllow}, nil
+}
+
+// checkCurrency refuses a call that is not in the currency of pol. The amounts in the
+// rules mean nothing in another one.
+func checkCurrency(pol *model.PolicyConfig, params map[string]any) error {
+	if pol.Currency == "" {
+		return nil
+	}
+	want, err := model.ParseCurrency(pol.Currency)
+	if err != nil {
+		return fmt.Errorf("the currency of the policy: %w", err)
+	}
+	field := CurrencyFieldOr(pol.CurrencyField)
+	got, err := CurrencyOf(params, field)
+	switch {
+	case err != nil:
+		return err
+	case got == "":
+		return fmt.Errorf("the call does not state its currency in %q, and only %s is allowed", field, want)
+	case got != want:
+		return fmt.Errorf("the call is in %s, and only %s is allowed", got, want)
+	}
+	return nil
+}
+
+// CurrencyFieldOr is the name of the parameter that states the currency.
+func CurrencyFieldOr(field string) string {
+	if field = strings.TrimSpace(field); field != "" {
+		return field
+	}
+	return "currency"
+}
+
+// CurrencyOf returns the ISO 4217 code that params state in field, in capitals, or ""
+// if they state none.
+func CurrencyOf(params map[string]any, field string) (string, error) {
+	v, ok, err := LookupFieldStrict(params, field)
+	if err != nil || !ok {
+		return "", err
+	}
+	text, isText := v.(string)
+	if !isText {
+		return "", fmt.Errorf("the currency in %q is no text", field)
+	}
+	return model.ParseCurrency(text)
 }
 
 // fallback is the decision about a call that no rule matched. Only a literal
@@ -338,29 +388,30 @@ func EvalRuleDetailed(expr string, params map[string]any) (matched bool, indeter
 
 	switch r.Op {
 	case ">", ">=", "<", "<=":
-		lhs, ok1 := toFloat(raw)
-		rhs, err2 := strconv.ParseFloat(strings.Trim(r.Value, `"'`), 64)
+		lhs, ok1 := StrictDecimal(raw)
+		rhs, err2 := model.ParseDecimal(strings.Trim(r.Value, `"'`))
 		if err2 != nil {
 			return false, false, fmt.Errorf("numeric rule %q has non-numeric threshold %q", expr, r.Value)
 		}
 		if !ok1 {
 			return false, true, nil
 		}
+		order := lhs.Cmp(rhs)
 		switch r.Op {
 		case ">":
-			return lhs > rhs, false, nil
+			return order > 0, false, nil
 		case ">=":
-			return lhs >= rhs, false, nil
+			return order >= 0, false, nil
 		case "<":
-			return lhs < rhs, false, nil
+			return order < 0, false, nil
 		case "<=":
-			return lhs <= rhs, false, nil
+			return order <= 0, false, nil
 		}
 
 	case "==", "!=":
 		// Try numeric comparison first if both parse cleanly as numbers.
-		if lhs, ok1 := toFloat(raw); ok1 {
-			if rhs, err2 := strconv.ParseFloat(strings.Trim(r.Value, `"'`), 64); err2 == nil {
+		if lhs, ok1 := StrictDecimal(raw); ok1 {
+			if rhs, err2 := model.ParseDecimal(strings.Trim(r.Value, `"'`)); err2 == nil {
 				eq := lhs == rhs
 				if r.Op == "!=" {
 					return !eq, false, nil
@@ -560,48 +611,28 @@ func LookupField(params map[string]any, path string) (any, bool) {
 	return v, ok
 }
 
-// StrictFloat converts a JSON/numeric/string value to a finite float64,
-// rejecting NaN, Inf, and non-JSON numeric formats (e.g. "0x1p10", "1_000", "5,000").
-func StrictFloat(v any) (float64, bool) {
-	return toFloat(v)
-}
-
-func toFloat(v any) (float64, bool) {
-	var f float64
+// StrictDecimal converts a number, or a text that JSON would read as one, without
+// rounding. NaN, infinity and forms that JSON does not have (0x1p10, 1_000, 5,000)
+// are refused.
+func StrictDecimal(v any) (model.Decimal, bool) {
+	var text string
 	switch x := v.(type) {
 	case float64:
-		f = x
-	case int:
-		f = float64(x)
-	case int64:
-		f = float64(x)
+		return model.DecimalFromFloat(x)
+	case int, int64:
+		text = fmt.Sprint(x)
 	case json.Number:
-		s := strings.TrimSpace(x.String())
-		if !jsonNumberRe.MatchString(s) {
-			return 0, false
-		}
-		var err error
-		f, err = strconv.ParseFloat(s, 64)
-		if err != nil {
-			return 0, false
-		}
+		text = x.String()
 	case string:
-		s := strings.TrimSpace(x)
-		if !jsonNumberRe.MatchString(s) {
-			return 0, false
-		}
-		var err error
-		f, err = strconv.ParseFloat(s, 64)
-		if err != nil {
-			return 0, false
-		}
+		text = x
 	default:
-		return 0, false
+		return model.Decimal{}, false
 	}
-	if math.IsNaN(f) || math.IsInf(f, 0) {
-		return 0, false
+	if text = strings.TrimSpace(text); !jsonNumberRe.MatchString(text) {
+		return model.Decimal{}, false
 	}
-	return f, true
+	d, err := model.ParseDecimal(text)
+	return d, err == nil
 }
 
 func toString(v any) string {

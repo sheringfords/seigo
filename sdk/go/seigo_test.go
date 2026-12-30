@@ -1,6 +1,7 @@
 package seigo
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -192,9 +193,17 @@ func TestTimeoutHasADefault(t *testing.T) {
 	}
 }
 
-// The other languages pass the same tests against servers of their own.
+// The other languages pass the same tests against servers of their own, and for the
+// middleware of a target against a database of their own.
 func TestTransportOfTheOtherLanguages(t *testing.T) {
-	for _, c := range [][]string{{"python3", "../python/test_transport.py"}, {"node", "../ts/test_transport.mjs"}} {
+	inOtherLanguages(t, "test_transport")
+}
+
+func TestFenceOfTheOtherLanguages(t *testing.T) { inOtherLanguages(t, "test_fence") }
+
+func inOtherLanguages(t *testing.T, name string) {
+	sdk := cmp.Or(os.Getenv("SEIGO_SDK_DIR"), "..") // the mutation suite sets it to a copy
+	for _, c := range [][]string{{"python3", sdk + "/python/" + name + ".py"}, {"node", sdk + "/ts/" + name + ".mjs"}} {
 		t.Run(c[0], func(t *testing.T) {
 			if _, err := exec.LookPath(c[0]); err != nil {
 				if os.Getenv("CI") != "" {

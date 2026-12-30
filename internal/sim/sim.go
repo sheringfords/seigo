@@ -27,6 +27,7 @@ import (
 	"github.com/sheringfords/seigo/internal/epoch"
 	"github.com/sheringfords/seigo/internal/identity"
 	"github.com/sheringfords/seigo/internal/lease"
+	"github.com/sheringfords/seigo/internal/model"
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/protocol"
 	"github.com/sheringfords/seigo/internal/proxy"
@@ -1470,7 +1471,7 @@ func runLeaseSchedule(mgr *lease.Manager, opID string, rng *rand.Rand, rep *Repo
 		AllowedActions: []string{"refund.create"},
 		MaxCalls:       2,
 		ResourcePrefix: "billing:eu:",
-		MaxAmount:      1000,
+		MaxAmount:      model.MustDecimal("1000"),
 		ExpiresAt:      exp,
 	})
 	if err != nil {
@@ -1481,15 +1482,15 @@ func runLeaseSchedule(mgr *lease.Manager, opID string, rng *rand.Rand, rep *Repo
 	var escChild lease.Lease
 	switch rng.Intn(5) {
 	case 0:
-		escChild = lease.Lease{AllowedActions: []string{"refund.create", "db.drop"}, MaxCalls: 1, ResourcePrefix: "billing:eu:", MaxAmount: 500, ExpiresAt: exp}
+		escChild = lease.Lease{AllowedActions: []string{"refund.create", "db.drop"}, MaxCalls: 1, ResourcePrefix: "billing:eu:", MaxAmount: model.MustDecimal("500"), ExpiresAt: exp}
 	case 1:
-		escChild = lease.Lease{AllowedActions: []string{"refund.create"}, MaxCalls: 1, ResourcePrefix: "billing:eu:", MaxAmount: 5000, ExpiresAt: exp}
+		escChild = lease.Lease{AllowedActions: []string{"refund.create"}, MaxCalls: 1, ResourcePrefix: "billing:eu:", MaxAmount: model.MustDecimal("5000"), ExpiresAt: exp}
 	case 2:
-		escChild = lease.Lease{AllowedActions: []string{"refund.create"}, MaxCalls: 1, ResourcePrefix: "billing:", MaxAmount: 500, ExpiresAt: exp}
+		escChild = lease.Lease{AllowedActions: []string{"refund.create"}, MaxCalls: 1, ResourcePrefix: "billing:", MaxAmount: model.MustDecimal("500"), ExpiresAt: exp}
 	case 3:
-		escChild = lease.Lease{AllowedActions: []string{"refund.create"}, MaxCalls: 1, ResourcePrefix: "billing:eu:", MaxAmount: 500, ExpiresAt: time.Now().UTC().Add(20 * time.Minute).Format(time.RFC3339Nano)}
+		escChild = lease.Lease{AllowedActions: []string{"refund.create"}, MaxCalls: 1, ResourcePrefix: "billing:eu:", MaxAmount: model.MustDecimal("500"), ExpiresAt: time.Now().UTC().Add(20 * time.Minute).Format(time.RFC3339Nano)}
 	default:
-		escChild = lease.Lease{AllowedActions: []string{"refund.create"}, MaxCalls: 5, ResourcePrefix: "billing:eu:", MaxAmount: 500, ExpiresAt: exp}
+		escChild = lease.Lease{AllowedActions: []string{"refund.create"}, MaxCalls: 5, ResourcePrefix: "billing:eu:", MaxAmount: model.MustDecimal("500"), ExpiresAt: exp}
 	}
 	if _, err := mgr.Attenuate(root, escChild); !errors.Is(err, lease.ErrPrivilegeEscalation) {
 		rep.LeasePrivilegeEscalations++
@@ -1501,18 +1502,18 @@ func runLeaseSchedule(mgr *lease.Manager, opID string, rng *rand.Rand, rep *Repo
 		AllowedActions: []string{"refund.create"},
 		MaxCalls:       1,
 		ResourcePrefix: "billing:eu:de:",
-		MaxAmount:      500,
+		MaxAmount:      model.MustDecimal("500"),
 		ExpiresAt:      exp,
 	})
 	if err != nil {
 		rep.Violations = append(rep.Violations, fmt.Sprintf("lease %s valid attenuate: %v", opID, err))
 		return
 	}
-	if err := mgr.AuthorizeAndConsume(child, "refund.create", "billing:eu:de:1", 250); err != nil {
+	if err := mgr.AuthorizeAndConsume(child, "refund.create", "billing:eu:de:1", model.MustDecimal("250")); err != nil {
 		rep.Violations = append(rep.Violations, fmt.Sprintf("lease %s valid consume: %v", opID, err))
 		return
 	}
-	if err := mgr.AuthorizeAndConsume(child, "refund.create", "billing:eu:de:2", 250); !errors.Is(err, lease.ErrLeaseConsumed) {
+	if err := mgr.AuthorizeAndConsume(child, "refund.create", "billing:eu:de:2", model.MustDecimal("250")); !errors.Is(err, lease.ErrLeaseConsumed) {
 		rep.LeasePrivilegeEscalations++
 		return
 	}

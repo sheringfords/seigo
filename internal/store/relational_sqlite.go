@@ -507,9 +507,9 @@ func (s *Store) GetLease(ctx context.Context, leaseID string) (*LeaseRow, bool, 
 		var r LeaseRow
 		var rev int
 		err := s.rdb.QueryRowContext(ctx, `
-			SELECT lease_id, parent_id, lease_json, used_calls, max_calls, revoked, expires_at, updated_at
+			SELECT lease_id, parent_id, lease_json, used_calls, max_calls, revoked, expires_at, updated_at, used_amount, used_tokens
 			FROM capability_leases WHERE lease_id = ?`, leaseID).Scan(
-			&r.LeaseID, &r.ParentID, &r.LeaseJSON, &r.UsedCalls, &r.MaxCalls, &rev, &r.ExpiresAt, &r.UpdatedAt,
+			&r.LeaseID, &r.ParentID, &r.LeaseJSON, &r.UsedCalls, &r.MaxCalls, &rev, &r.ExpiresAt, &r.UpdatedAt, &r.Used.Amount, &r.Used.Tokens,
 		)
 		if errors.Is(err, sql.ErrNoRows) {
 			exists = false
@@ -531,7 +531,7 @@ func (s *Store) ListLeases(ctx context.Context) ([]LeaseRow, error) {
 	var out []LeaseRow
 	err := retryBusy(ctx, func() error {
 		rows, err := s.rdb.QueryContext(ctx, `
-			SELECT lease_id, parent_id, lease_json, used_calls, max_calls, revoked, expires_at, updated_at
+			SELECT lease_id, parent_id, lease_json, used_calls, max_calls, revoked, expires_at, updated_at, used_amount, used_tokens
 			FROM capability_leases`)
 		if err != nil {
 			return err
@@ -541,7 +541,7 @@ func (s *Store) ListLeases(ctx context.Context) ([]LeaseRow, error) {
 		for rows.Next() {
 			var r LeaseRow
 			var rev int
-			if err := rows.Scan(&r.LeaseID, &r.ParentID, &r.LeaseJSON, &r.UsedCalls, &r.MaxCalls, &rev, &r.ExpiresAt, &r.UpdatedAt); err != nil {
+			if err := rows.Scan(&r.LeaseID, &r.ParentID, &r.LeaseJSON, &r.UsedCalls, &r.MaxCalls, &rev, &r.ExpiresAt, &r.UpdatedAt, &r.Used.Amount, &r.Used.Tokens); err != nil {
 				return err
 			}
 			r.Revoked = rev != 0

@@ -389,6 +389,7 @@ func (c *proxyCall) Terms(run store.RunRecord) effectkernel.Terms {
 		Actor: actor, Scope: scope, Policy: c.target.Policy, RequireApproval: c.target.RequireApproval,
 		Risk:   guard.RiskRequest{Transport: transport, Target: c.targetName, Operation: storedOperation(run.Inputs)},
 		Effect: effect, Retention: retentionForRun(c.target, run.Inputs), TimedAbsentRetry: c.target.AllowTimedAbsentRetry,
+		Identity: identityForRun(c.target, run.Inputs), Operation: effectOperation(c.targetName, run.Inputs),
 		Guard: s.guardPolicyForTarget(c.target, effect), Resource: run.ActionName, Timeout: targetTimeout(c.target),
 		Heartbeat: c.target.Heartbeat(), TotalDeadline: c.target.Total(),
 		Authorized: effectkernel.Note{Summary: authorized}, Dispatched: effectkernel.Note{Summary: dispatched},

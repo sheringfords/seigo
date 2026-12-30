@@ -163,6 +163,9 @@ func PolicyRevision(target config.TargetConfig) string {
 	if target.AllowTools != nil {
 		rev["allow_tools"] = target.AllowTools
 	}
+	if len(target.EffectIdentity)+len(target.ToolEffectIdentity)+len(target.RouteEffectIdentity) > 0 {
+		rev["effect_identity"] = []any{target.EffectIdentity, target.ToolEffectIdentity, target.RouteEffectIdentity, target.EffectIdentityWindow}
+	}
 	return Digest("pr1:", rev)
 }
 

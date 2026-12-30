@@ -44,7 +44,7 @@ func TestLeaseHoldIsChargedOnce(t *testing.T) {
 				hold := LeaseHold{name + s.hold.Key, s.hold.Holder}
 				var err error
 				if s.do == "reserve" {
-					err = be.ReserveLeaseCall(ctx, hold, name+"/leaf", []string{name + "/root"}, now)
+					err = be.ReserveLeaseCall(ctx, hold, LeaseCharge{LeaseID: name + "/leaf", AncestorIDs: []string{name + "/root"}}, now)
 				} else {
 					err = be.SettleLeaseCall(ctx, hold, s.do == "spend", now)
 				}
@@ -59,16 +59,16 @@ func TestLeaseHoldIsChargedOnce(t *testing.T) {
 			}
 		}
 		// A lease that was revoked in the meantime stops the ones that come later.
-		if err := be.ReserveLeaseCall(ctx, LeaseHold{"r", "a"}, "both give up/leaf", nil, now); err != nil {
+		if err := be.ReserveLeaseCall(ctx, LeaseHold{"r", "a"}, LeaseCharge{LeaseID: "both give up/leaf"}, now); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := be.RevokeLease(ctx, "both give up/leaf", now); err != nil {
 			t.Fatal(err)
 		}
-		if err := be.ReserveLeaseCall(ctx, LeaseHold{"r", "b"}, "both give up/leaf", nil, now); !errors.Is(err, ErrLeaseRevoked) {
+		if err := be.ReserveLeaseCall(ctx, LeaseHold{"r", "b"}, LeaseCharge{LeaseID: "both give up/leaf"}, now); !errors.Is(err, ErrLeaseRevoked) {
 			t.Fatal(err)
 		}
-		if err := be.ReserveLeaseCall(ctx, LeaseHold{Key: "r"}, "x", nil, now); !errors.Is(err, errNoHold) {
+		if err := be.ReserveLeaseCall(ctx, LeaseHold{Key: "r"}, LeaseCharge{LeaseID: "x"}, now); !errors.Is(err, errNoHold) {
 			t.Fatal(err)
 		}
 		// A charge that nobody settles is forgotten and stays spent.

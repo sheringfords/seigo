@@ -14,6 +14,7 @@ import (
 	"github.com/sheringfords/seigo/internal/epoch"
 	"github.com/sheringfords/seigo/internal/guard"
 	"github.com/sheringfords/seigo/internal/lease"
+	"github.com/sheringfords/seigo/internal/model"
 	"github.com/sheringfords/seigo/internal/store"
 )
 
@@ -42,6 +43,23 @@ func retentionForRun(target config.TargetConfig, inputs map[string]string) time.
 		tool = inputs["tool"]
 	}
 	return target.DedupeRetentionFor(tool)
+}
+
+// identityForRun is the declared effect_identity of a persisted proxy run.
+func identityForRun(target config.TargetConfig, inputs map[string]string) config.EffectIdentity {
+	if inputs["_seigo_is_mcp"] == "true" {
+		return target.IdentityFor(inputs["tool"], "", "")
+	}
+	return target.IdentityFor("", inputs["_http_method"], inputs["_http_path"])
+}
+
+// effectOperation is the operation that an effect_identity belongs to. A query string
+// is no part of it: it holds arguments.
+func effectOperation(target string, inputs map[string]string) string {
+	if inputs["_seigo_is_mcp"] == "true" {
+		return "tool:" + target + ":" + inputs["tool"]
+	}
+	return "http:" + target + ":" + restOperation(inputs["_http_method"], inputs["_http_path"], "")
 }
 
 func restOperation(method, path, query string) string {
@@ -244,8 +262,12 @@ func (s *Server) handleLeaseIssue(w http.ResponseWriter, r *http.Request) {
 		AllowedActions []string     `json:"allowed_actions"`
 		ResourcePrefix string       `json:"resource_prefix"`
 		MaxCalls       int          `json:"max_calls"`
-		MaxAmount      float64      `json:"max_amount"`
-		TTLSeconds     int          `json:"ttl_seconds"`
+		// The amounts may be numbers or texts. Neither is rounded.
+		MaxAmount      model.Decimal `json:"max_amount"`
+		MaxTotalAmount model.Decimal `json:"max_total_amount"`
+		Currency       string        `json:"currency"`
+		MaxTotalTokens int64         `json:"max_total_tokens"`
+		TTLSeconds     int           `json:"ttl_seconds"`
 	}
 	if err := json.Unmarshal(body, &req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid JSON"})
@@ -260,6 +282,9 @@ func (s *Server) handleLeaseIssue(w http.ResponseWriter, r *http.Request) {
 		ResourcePrefix: req.ResourcePrefix,
 		MaxCalls:       req.MaxCalls,
 		MaxAmount:      req.MaxAmount,
+		MaxTotalAmount: req.MaxTotalAmount,
+		Currency:       req.Currency,
+		MaxTotalTokens: req.MaxTotalTokens,
 		ExpiresAt:      s.now().Add(ttl).Format(time.RFC3339Nano),
 	}
 	var issued *lease.Lease

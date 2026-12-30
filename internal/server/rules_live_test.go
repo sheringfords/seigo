@@ -399,6 +399,49 @@ func TestLiveRulesUnreadable(t *testing.T) {
 	}
 }
 
+// The threshold of a rule stays what the steward wrote, from the request over the
+// database to a server that starts later. A float64 has none of these numbers.
+func TestLiveRuleNumbersAreExact(t *testing.T) {
+	w := newLiveWorld(t)
+	call := func(key, amount string) shadowReply {
+		return w.do("agent", "POST", "/mcp/bank", toolBody("transfer", `{"amount":`+amount+`}`), "Content-Type", "application/json", "X-Seigo-Key", key)
+	}
+	seen := map[string]string{}
+	for i, c := range []struct{ threshold, below string }{{"0.10000000000000001", "0.1"}, {"0.1", "0.09999999999999999999"}, {"9007199254740993", `"9007199254740992"`}, {"9007199254740992", `"9007199254740991"`}} {
+		request := `{"kind":"mcp_tool","mcp_tool":{"target":"bank","tool":"transfer","args":[{"arg":"amount","op":"eq","value":` + c.threshold + `}]}}`
+		rule := w.intervene("steward", "notify", toolIntent("transfer", `{"amount":"`+c.threshold+`"}`), request)
+		if other := seen[rule.ID]; other != "" {
+			t.Fatalf("%s and %s are one rule", c.threshold, other)
+		}
+		seen[rule.ID] = c.threshold
+		listed := w.want(w.do("operator", "GET", "/v1/shadow/rules?app=notify", ""), 200, "")
+		if !strings.Contains(string(listed.raw), `"value":`+c.threshold+`}`) {
+			t.Errorf("%s is not in the list: %s", c.threshold, listed.raw)
+		}
+		w.srv = New(w.opts) // reads the rules from the database
+		sent := w.bank.Load()
+		// As a text, because a request with the bare number 2^53+1 is not accepted.
+		w.refused(call(fmt.Sprint("at", i), `"`+c.threshold+`"`), feedback.CodeRuleDenied, 403)
+		w.want(call(fmt.Sprint("below", i), c.below), 200, "")
+		if n := w.bank.Load(); n != sent+1 {
+			t.Errorf("%s: %d calls arrived, want one", c.threshold, n-sent)
+		}
+		w.want(w.do("steward", "DELETE", "/v1/shadow/rules/"+rule.ID, ""), 200, "")
+	}
+	// Two thresholds of one intervention that a float64 cannot tell apart are two rules.
+	d := &shadow.Disengagement{}
+	w.into(w.do("steward", "POST", "/v1/shadow/disengagements", `{"app":"notify","reason_code":"wrong_call","repro_payload":{"api_intents":[`+toolIntent("transfer", `{"amount":5}`)+`]}}`), 201, d)
+	ids := map[string]bool{}
+	for _, n := range []string{"0.1", "0.10000000000000001", "0.10000000000000001", "1e-1"} {
+		r := &shadow.Rule{}
+		w.into(w.do("steward", "POST", "/v1/shadow/disengagements/"+d.ID+"/rule", `{"kind":"mcp_tool","mcp_tool":{"target":"bank","tool":"transfer","args":[{"arg":"amount","op":"gt","value":`+n+`}]}}`), 201, r)
+		ids[r.ID] = true
+	}
+	if len(ids) != 2 {
+		t.Errorf("%d rules, want 2", len(ids))
+	}
+}
+
 // A rule that appears between admission and dispatch still holds, and one that
 // refuses a call that is sent again leaves its outcome unknown.
 func TestLiveRuleBeforeDispatch(t *testing.T) {

@@ -2,11 +2,11 @@ package lease
 
 import (
 	"errors"
-	"math"
 	"slices"
 	"testing"
 	"time"
 
+	"github.com/sheringfords/seigo/internal/model"
 	"github.com/sheringfords/seigo/internal/proof"
 )
 
@@ -45,8 +45,8 @@ func TestRFC003CaveatsAttenuationAndWorkloadBinding(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Issue: %v", err)
 	}
-	if root.Version != 3 {
-		t.Fatalf("expected Version=3 for a new lease, got %d", root.Version)
+	if root.Version != 4 {
+		t.Fatalf("expected Version=4 for a new lease, got %d", root.Version)
 	}
 
 	// Dropping parent caveat fails.
@@ -184,19 +184,19 @@ func TestRFC003OfflineVerificationAndMonotonicRevocationReplay(t *testing.T) {
 // B2-2: a lease that limits the amount refuses a call that states none.
 func TestAmountLimitNeedsAnAmount(t *testing.T) {
 	now := time.Now().UTC()
-	f := func(v float64) *float64 { return &v }
+	f := func(v string) *model.Decimal { d := model.MustDecimal(v); return &d }
 	limits := map[string]Lease{
-		"field":    {MaxAmount: 50},
+		"field":    {MaxAmount: model.MustDecimal("50")},
 		"caveat":   {Caveats: []Caveat{{Type: "max_amount", Value: "50"}}},
-		"negative": {MaxAmount: -1},
+		"negative": {MaxAmount: model.MustDecimal("-1")},
 		"nan":      {Caveats: []Caveat{{Type: "max_amount", Value: "NaN"}}},
 	}
 	for name, l := range limits {
 		l.AllowedActions, l.ExpiresAt = []string{"pay"}, now.Add(time.Minute).Format(time.RFC3339Nano)
 		for _, c := range []struct {
-			amount *float64
+			amount *model.Decimal
 			ok     bool
-		}{{nil, false}, {f(math.NaN()), false}, {f(-1), false}, {f(51), false}, {f(50), true}, {f(0), true}} {
+		}{{nil, false}, {f("-1"), false}, {f("50.00000000000000000001"), false}, {f("51"), false}, {f("50"), true}, {f("0"), true}} {
 			want := c.ok && (name == "field" || name == "caveat")
 			if err := checkLeaseClaims(l, AuthContext{Action: "pay", Amount: c.amount, Now: now}); (err == nil) != want {
 				t.Errorf("%s, amount %s: %v", name, amountText(c.amount), err)

@@ -195,9 +195,8 @@ yields safety where they are enforced. Seigo states the boundary explicitly.
   allows a TCP sender to wait 60 s or more before it repeats a lost segment. One of the following must hold:
   1. the target **dedupes on `Idempotency-Key`** (`idempotent` class). A late
      duplicate is a no-op. This is the strongest option;
-  2. the target **checks `X-Seigo-Fence-Token`** monotonically and rejects
-     tokens older than the highest it has seen. This is Kleppmann-style storage
-     fencing;
+  2. the target **checks `X-Seigo-Fence-Token`** by the contract of §4.4, in the
+     transaction of the write. This is Kleppmann-style storage fencing;
   3. an **authoritative read-only probe** (`reconcile.*` drivers) establishes
      `CONFIRMED_COMMITTED` or `CONFIRMED_ABSENT` before any retry. The probe
      must read the same linearizable source of truth that the effect writes;
@@ -269,6 +268,63 @@ margin for the retry's own transit time and for clock skew between Seigo and
 the target. Operators should declare the retention the target *guarantees*, not
 the one it usually achieves. A probe-free retry is recorded as a signed
 `effect_retry_authorized` event, never disguised as a probe verdict.
+
+### 4.4 The contract of a target that checks the token
+
+Seigo sends the token only with `fence_token_header: true`. It names a resource, an
+epoch that grows by at least one each time the lock of the resource is taken, and a version.
+The *holder* is the `Idempotency-Key` of the request. For each resource the target
+keeps the last epoch `e` and its holder `h`, at first `e = 0`. A request with the
+epoch `f` and the holder `k` is
+
+- **applied** if `f > e`. Every new generation has a strictly higher epoch. The target
+  stores `(f, k)`;
+- **repeated** if `f = e`, `k = h` and `k` is not empty: one request that arrived
+  twice. The target changes nothing and answers as before;
+- **stale** in all other cases, also if `f < e` and `k = h`.
+
+`f >= e` alone is wrong. Two holders with one epoch cannot come from one Seigo
+database, so the second is a forgery or comes from a database that was put back.
+
+**Atomicity.** The comparison, the storing of `(f, k)` and the change of the
+resource are one atomic step. Otherwise this history is possible, with the epochs 1
+and 2:
+
+```
+write 1: read e = 0, 1 > 0
+write 2: read e = 0, 2 > 0, apply, store 2
+write 1: apply                       <- the late write wins
+```
+
+In SQL the comparison belongs into the statement that stores the epoch, as in
+`UPDATE ... SET last_fence_epoch = $1 WHERE resource = $2 AND last_fence_epoch < $1`. That
+statement locks the row until the transaction with the write ends.
+`sdk/go.TestSeparateComparisonLetsAStaleWriteThrough` runs the history above
+against a target that compares first.
+
+`sdk/go/fence.go`, `sdk/python/seigo/fence.py` and `sdk/ts/src/fence.mjs`
+implement the contract over a store that the target provides, and
+[provider contracts](../provider-contracts.md#how-a-target-checks-the-fence-token) shows how to use
+them. The limits are: the token is not signed, a retry after a crash has a higher
+epoch and the same key, so the target needs the key too, and a new Seigo database
+begins with the epoch 1.
+
+### 4.5 Two keys for one effect
+
+Fences and idempotency keys tell apart the attempts of one call. An agent that is
+restored from a checkpoint makes another call: a new key, and often other bytes. No
+fence can refuse it, because its epoch is the highest.
+
+`effect_identity` declares the parameters that name the effect. The digest is
+SHA-256 over the JSON array of a domain, the tenant, the operation, and each field with its
+value, in the order of the names. Numbers count by their exact value, so `42`, `42.0` and `"42"` are equal.
+Right after the policy has allowed or held the call, one transaction of the store records the digest with
+the run and looks for another run with it. The transactions of one digest run one
+after the other, so of two calls that arrive together one sees the other. If there is another run
+that acted, may have acted or came first and can still act, the call is held for approval
+with the signed event `near_duplicate`.
+
+This is a check of what the agent states, and no proof that two calls are different.
 
 ## 5. Compatibility
 

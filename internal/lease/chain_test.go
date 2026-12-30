@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sheringfords/seigo/internal/model"
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/store"
 )
@@ -51,14 +52,14 @@ func TestMissingAncestorIsRefused(t *testing.T) {
 		if leaf, err = m.Attenuate(mid, spec); err != nil {
 			t.Fatal(err)
 		}
-		if err := m.AuthorizeAndConsume(leaf, "deploy", "", 0); err != nil {
+		if err := m.AuthorizeAndConsume(leaf, "deploy", "", model.MustDecimal("0")); err != nil {
 			t.Fatalf("the whole chain is there: %v", err)
 		}
 		return root, mid, leaf
 	}
 	refused := func(t *testing.T, m *Manager, l *Lease) {
 		t.Helper()
-		if err := m.AuthorizeAndConsume(l, "deploy", "", 0); !errors.Is(err, ErrAncestorMissing) {
+		if err := m.AuthorizeAndConsume(l, "deploy", "", model.MustDecimal("0")); !errors.Is(err, ErrAncestorMissing) {
 			t.Fatalf("charge: %v, want ErrAncestorMissing", err)
 		}
 		one := spec
@@ -138,31 +139,33 @@ func TestRefusedExternalLeaseLeavesNoRow(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if err := c.m.AuthorizeAndConsume(&orphan, "deploy", "", 0); !errors.Is(err, ErrAncestorMissing) {
+			if err := c.m.AuthorizeAndConsume(&orphan, "deploy", "", model.MustDecimal("0")); !errors.Is(err, ErrAncestorMissing) {
 				t.Fatalf("%v, want ErrAncestorMissing", err)
 			}
 			if c.stored(orphan.ID) {
 				t.Fatal("the refused lease has a row")
 			}
-			if err := c.m.AuthorizeAndConsume(&ext, "deploy", "", 0); err != nil || !c.stored(ext.ID) {
+			if err := c.m.AuthorizeAndConsume(&ext, "deploy", "", model.MustDecimal("0")); err != nil || !c.stored(ext.ID) {
 				t.Fatalf("an external root lease: %v", err)
 			}
 		})
 	}
 }
 
-// Signed by Seigo 1.5 with the key below.
+// Signed by Seigo 1.5, and leaseV3 by the version before decimal amounts, with the key
+// below.
 const (
 	leaseV0      = `{"id":"lease_v0","allowed_actions":["deploy"],"max_calls":3,"resource_prefix":"r/","max_amount":50,"expires_at":"2026-12-20T18:00:00Z","key_id":"ed25519:legacy","signature":"ztCopcCDCpKvVe7rSIYc3AYdqG3A2+HpaTqU0JSSBJLDC/vGrNQl+035rQB8DzrS3xYAU+nku/g1kQeifXq9Cg=="}`
 	leaseV2      = `{"id":"lease_v2","parent_lease_id":"lease_v0","version":2,"ancestors":["lease_v0"],"allowed_actions":["deploy"],"max_calls":1,"resource_prefix":"r/","max_amount":50,"expires_at":"2026-12-20T18:00:00Z","authority_incarnation":9,"key_id":"ed25519:legacy","signature":"w9DRICK1JdinshgXDB3iMkPcCBMydhuSCrbAS6WTlWFSIvMEQ6Ledh1DlXyUeP2Xw7NsgjJWUIIL5ikDVsEDAg=="}`
+	leaseV3      = `{"id":"lease_v3","version":3,"allowed_actions":["deploy"],"max_calls":3,"resource_prefix":"r/","max_amount":19.99,"expires_at":"2026-12-20T18:00:00Z","key_id":"ed25519:legacy","signature":"BrZ70DtiQmEmze8dDt4IPRPrQ4p9w/3+IiXUglYYYcByFgIAAhiBeCYIWL0VQAgUDSJo48ZsrnDXiHCAkktdAA=="}`
 	revocationV1 = `{"version":1,"issuer_key_id":"ed25519:legacy","seq":4,"issued_at":"2026-12-20T18:00:00Z","revoked":["lease_v0"],"signature":"uJVjJCUleo16ikAGT6qP/OBDn6UxMqskOxH9ax26Z5UPMxzYuTDdKgZ15MQlKee0u8EuTQpyhJdyQqrYZgQcCw=="}`
 )
 
 func TestSignaturesBeforeTheDomainStillVerify(t *testing.T) {
 	pub := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{7}, 32)).Public().(ed25519.PublicKey)
-	amount := 1.0
+	amount := model.MustDecimal("1")
 	at := AuthContext{Action: "deploy", ResourceKey: "r/1", Amount: &amount, Now: time.Date(2026, 12, 20, 17, 0, 0, 0, time.UTC)}
-	for _, raw := range []string{leaseV0, leaseV2} {
+	for _, raw := range []string{leaseV0, leaseV2, leaseV3} {
 		var l Lease
 		if err := json.Unmarshal([]byte(raw), &l); err != nil {
 			t.Fatal(err)
@@ -171,10 +174,28 @@ func TestSignaturesBeforeTheDomainStillVerify(t *testing.T) {
 			t.Fatalf("%s: %v", l.ID, err)
 		}
 		// The version is signed: an old lease cannot be passed off as a new one.
-		for _, v := range []int{-1, 1, 3, 4} {
+		signed := l.Version
+		for _, v := range []int{-1, 1, 3, 4, 5} {
+			if v == signed {
+				continue
+			}
 			l.Version = v
 			if err := VerifyOffline(l, ed25519Key(t, pub), "", at); !errors.Is(err, ErrLeaseInvalid) {
 				t.Fatalf("%s as version %d: %v", l.ID, v, err)
+			}
+		}
+		// What such a lease did not sign does not count.
+		for name, change := range map[string]func(*Lease){
+			"an amount beside the float64": func(l *Lease) { l.MaxAmount = l.MaxAmount.Add(model.MustDecimal("1e-20")) },
+			"a total":                      func(l *Lease) { l.MaxTotalAmount = model.MustDecimal("1") },
+			"tokens":                       func(l *Lease) { l.MaxTotalTokens = 1 },
+			"a currency":                   func(l *Lease) { l.Currency = "EUR" },
+		} {
+			other := l
+			other.Version = signed
+			change(&other)
+			if err := VerifyOffline(other, ed25519Key(t, pub), "", at); !errors.Is(err, ErrLeaseInvalid) {
+				t.Fatalf("%s with %s: %v", l.ID, name, err)
 			}
 		}
 	}
@@ -203,8 +224,8 @@ func TestNewSignaturesCarryADomain(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if l.Version != 3 {
-		t.Fatalf("version %d, want 3", l.Version)
+	if l.Version != 4 {
+		t.Fatalf("version %d, want 4", l.Version)
 	}
 	rl, err := m.SignedRevocations()
 	if err != nil {
@@ -223,10 +244,10 @@ func TestNewSignaturesCarryADomain(t *testing.T) {
 	// signature can stand for the other.
 	canon := []byte(`{}`)
 	seen := map[string]bool{}
-	for _, d := range []string{"", leaseDomain, revocationDomain} {
+	for _, d := range []string{"", leaseDomainV3, leaseDomain, revocationDomain} {
 		seen[base64.StdEncoding.EncodeToString(domainDigest(d, canon))] = true
 	}
-	if len(seen) != 3 {
+	if len(seen) != 4 {
 		t.Fatal("two domains give one digest")
 	}
 	bare := *l

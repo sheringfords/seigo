@@ -269,7 +269,9 @@ func (c *toolCall) Terms(run store.RunRecord) effectkernel.Terms {
 	p, tool := c.p, c.params.Name
 	gp, pol, requireApproval := p.resolveToolPolicy(run.ActionName, tool)
 	effect, _, retention, _ := p.effectRules(tool, run.ActionName)
+	identity, operation := p.effectIdentity(tool, run.ActionName)
 	t := effectkernel.Terms{
+		Identity: identity, Operation: operation,
 		Actor: mcpActor, Scope: "mcp:" + p.scope + ":*", Policy: pol, RequireApproval: requireApproval, Params: c.args,
 		Risk:   guard.RiskRequest{Transport: "mcp", Target: p.scope, Operation: tool},
 		Effect: effect, Retention: retention, TimedAbsentRetry: p.timedAbsentRetry(tool, run.ActionName),

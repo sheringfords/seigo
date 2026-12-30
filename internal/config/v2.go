@@ -82,6 +82,11 @@ type v2Target struct {
 	MCPPassthroughMethods []string             `yaml:"mcp_passthrough_methods"`
 	AgentFeedback         *AgentFeedbackConfig `yaml:"agent_feedback"`
 	FenceTokenHeader      bool                 `yaml:"fence_token_header"`
+
+	EffectIdentity       IdentityFields            `yaml:"effect_identity"`
+	EffectIdentityWindow string                    `yaml:"effect_identity_window"`
+	ToolEffectIdentity   map[string]IdentityFields `yaml:"tool_effect_identity"`
+	RouteEffectIdentity  map[string]IdentityFields `yaml:"route_effect_identity"`
 }
 
 // v2Designate is a sum type: exactly one of its fields is set.
@@ -97,6 +102,7 @@ type v2Designate struct {
 type v2Stripe struct {
 	Resource     string `yaml:"resource"`      // refunds (default), charges or payment_intents
 	MaxAmount    int64  `yaml:"max_amount"`    // required, in the currency's smallest unit
+	Currency     string `yaml:"currency"`      // the only one that a call may be in; without it any
 	ApproveAbove *int64 `yaml:"approve_above"` // without it an operator approves every call
 	Key          string `yaml:"key"`           // default env:STRIPE_API_KEY
 	Reads        bool   `yaml:"reads"`
@@ -337,6 +343,7 @@ func (t v2Target) compile(where, name string, comp *compilation) (TargetConfig, 
 		ReadOnlyRoutes: t.ReadOnlyRoutes, KeepAliveReads: t.KeepAliveReads, ToolDedupeRetention: t.ToolDedupeRetention, ToolEffects: map[string]string{},
 		AllowTimedAbsentRetry: t.AllowTimedAbsentRetry,
 		MCPPassthroughMethods: t.MCPPassthroughMethods, AgentFeedback: t.AgentFeedback, FenceTokenHeader: t.FenceTokenHeader,
+		EffectIdentity: t.EffectIdentity, EffectIdentityWindow: t.EffectIdentityWindow, ToolEffectIdentity: t.ToolEffectIdentity, RouteEffectIdentity: t.RouteEffectIdentity,
 		AllowRoutes: AllowList{}, AllowTools: AllowList{},
 	}
 	approvalWhy := "default: an operator decides about every write"
@@ -442,6 +449,10 @@ func (t v2Target) compile(where, name string, comp *compilation) (TargetConfig, 
 			out.Policy.Default, out.RequireApproval = p.Default, false
 			approvalWhy = "from policy.default"
 		}
+		if p.Currency != "" {
+			out.Policy.Currency = p.Currency
+		}
+		out.Policy.CurrencyField = p.CurrencyField
 		out.Policy.MaxRunsPerWindow, out.Policy.Window, out.Policy.GlobalCircuit = p.MaxRunsPerWindow, p.Window, p.GlobalCircuit
 		if p.MaxOpenUncertain != 0 {
 			out.Policy.MaxOpenUncertain = p.MaxOpenUncertain
@@ -511,6 +522,10 @@ func (s *v2Stripe) compile(out *TargetConfig, note func(string, any, string), ap
 	most := strconv.FormatInt(s.MaxAmount, 10)
 	out.Policy.DenyIf = append(out.Policy.DenyIf, "amount > "+most, "amount <= 0")
 	note("policy.deny_if", out.Policy.DenyIf, "from max_amount: a call that names no amount is refused too")
+	if s.Currency != "" {
+		out.Policy.Currency = s.Currency
+		note("policy.currency", s.Currency, "from currency: a call in another one is refused, and one that names none")
+	}
 	if s.ApproveAbove != nil {
 		if *s.ApproveAbove < 0 || *s.ApproveAbove > s.MaxAmount {
 			return "", errors.New("designate.stripe.approve_above must be between 0 and max_amount")

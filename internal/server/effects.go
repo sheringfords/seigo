@@ -274,8 +274,10 @@ func (p *effectSurface) Propose(ctx context.Context) *effectkernel.Proposal {
 	if !ok {
 		return nil
 	}
+	// As it was sent: canonical JSON rounds a fraction to a float64, and the policy and
+	// the rules judge what is stored.
 	stored, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "method": protocol.MCPToolsCall,
-		"params": map[string]any{"name": p.action, "arguments": json.RawMessage(arguments)}})
+		"params": map[string]any{"name": p.action, "arguments": p.input}})
 	if err != nil {
 		s.internalError(w, "store the effect", err, nil)
 		return nil

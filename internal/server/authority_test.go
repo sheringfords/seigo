@@ -16,6 +16,7 @@ import (
 
 	"github.com/sheringfords/seigo/internal/authority"
 	"github.com/sheringfords/seigo/internal/lease"
+	"github.com/sheringfords/seigo/internal/model"
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/store"
 )
@@ -46,7 +47,7 @@ func TestRestoredDatabaseDoesNotReviveAuthority(t *testing.T) {
 	approve := func(e *phaseCEnv) (int, map[string]any) {
 		return e.req(t, "POST", "/v1/runs/"+id+"/approve", "operator-test-token", `{"approval_token":"`+token+`"}`, nil)
 	}
-	spend := func(e *phaseCEnv) error { return e.s.leases.AuthorizeAndConsume(l, "pay", "", 0) }
+	spend := func(e *phaseCEnv) error { return e.s.leases.AuthorizeAndConsume(l, "pay", "", model.MustDecimal("0")) }
 
 	backup := func() string {
 		to := t.TempDir()
@@ -151,7 +152,7 @@ func TestUnwritableCheckpointStopsAuthority(t *testing.T) {
 		st, _ := e.req(t, "POST", "/v1/runs/"+id+"/approve", "operator-test-token", `{"approval_token":"`+token+`"}`, nil)
 		return st
 	}
-	if err := e.s.leases.AuthorizeAndConsume(l, "pay", "", 0); err == nil {
+	if err := e.s.leases.AuthorizeAndConsume(l, "pay", "", model.MustDecimal("0")); err == nil {
 		t.Error("a lease was spent")
 	}
 	if _, err := e.s.leases.Issue(want); err == nil {
@@ -166,7 +167,7 @@ func TestUnwritableCheckpointStopsAuthority(t *testing.T) {
 	if err := os.Rename(dir+".away", dir); err != nil {
 		t.Fatal(err)
 	}
-	if err := e.s.leases.AuthorizeAndConsume(l, "pay", "", 0); err != nil {
+	if err := e.s.leases.AuthorizeAndConsume(l, "pay", "", model.MustDecimal("0")); err != nil {
 		t.Errorf("the lease with the checkpoint back: %v", err)
 	}
 	if st := approve(); st != http.StatusOK {
@@ -298,11 +299,11 @@ func TestCleanRestartPreservesAuthority(t *testing.T) {
 	if st, out := approve(e, first, firstToken); st != http.StatusOK || applied.Load() != 1 {
 		t.Fatalf("the approval token after a clean restart: %d %v", st, out)
 	}
-	if err := e.s.leases.AuthorizeAndConsume(l, "pay", "", 0); err != nil {
+	if err := e.s.leases.AuthorizeAndConsume(l, "pay", "", model.MustDecimal("0")); err != nil {
 		t.Fatalf("the lease after a clean restart: %v", err)
 	}
 	// What was spent stays spent.
-	if err := e.s.leases.AuthorizeAndConsume(l, "pay", "", 0); !errors.Is(err, lease.ErrLeaseConsumed) {
+	if err := e.s.leases.AuthorizeAndConsume(l, "pay", "", model.MustDecimal("0")); !errors.Is(err, lease.ErrLeaseConsumed) {
 		t.Fatalf("second call of the lease: %v", err)
 	}
 	stop()
@@ -329,7 +330,7 @@ func TestCleanRestartPreservesAuthority(t *testing.T) {
 			t.Errorf("an approval token worked on the copy: %d %v", st, out)
 		}
 	}
-	if err := e.s.leases.AuthorizeAndConsume(l, "pay", "", 0); !errors.Is(err, lease.ErrLeaseSuperseded) || applied.Load() != 1 {
+	if err := e.s.leases.AuthorizeAndConsume(l, "pay", "", model.MustDecimal("0")); !errors.Is(err, lease.ErrLeaseSuperseded) || applied.Load() != 1 {
 		t.Errorf("a spent lease on the copy: %v, %d calls", err, applied.Load())
 	}
 }

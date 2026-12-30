@@ -71,7 +71,7 @@ The Go package is `github.com/sheringfords/seigo/sdk/go`.
 ### What the function has to do
 
 1. **Store the operation key with the change**, in the same transaction. The probe finds the change by it.
-2. **Compare the fence token** if the target can. It grows with each claim of the same `resource_key`. Without
+2. **Compare the fence token** if the target can, in the transaction of the write ([how](provider-contracts.md#how-a-target-checks-the-fence-token)). It grows with each claim of the same `resource_key`. Without
    one it grows with each attempt of the run. A target that refuses a lower token is safe from a worker that comes back late.
 3. **End with the claim.** Its context, or `signal` in TypeScript, ends at the timeout. In Python only a coroutine is ended.
 4. **Return `NotApplied` only if nothing changed for certain**, for example after a rollback. Every other error means that

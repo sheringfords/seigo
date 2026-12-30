@@ -794,6 +794,26 @@ func (p *Proxy) effectRules(toolName, actionName string) (config.EffectClass, co
 	return config.EffectUnspecified, config.RulesFor(config.EffectUnspecified), 0, false
 }
 
+// effectIdentity is the declared identity of a tool and the operation it belongs to:
+// that of the scope target, else that of an action with the name of the tool.
+func (p *Proxy) effectIdentity(toolName, actionName string) (config.EffectIdentity, string) {
+	if p.cfg == nil {
+		return config.EffectIdentity{}, ""
+	}
+	if t, ok := p.cfg.Targets[p.scope]; ok {
+		id := t.IdentityFor(toolName, "", "")
+		if _, own := t.ToolEffectIdentity[toolName]; own || len(id.Fields) > 0 {
+			return id, "tool:" + p.scope + ":" + toolName
+		}
+	}
+	for _, name := range []string{actionName, toolName} {
+		if act, ok := p.cfg.Actions[name]; ok && len(act.EffectIdentity) > 0 {
+			return act.Identity(), "action:" + name
+		}
+	}
+	return config.EffectIdentity{}, ""
+}
+
 // timedAbsentRetry is the operator's allow_timed_absent_retry for a tool: that of
 // the entry which declares its effect, else that of any entry for it.
 func (p *Proxy) timedAbsentRetry(toolName, actionName string) bool {

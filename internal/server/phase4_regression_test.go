@@ -14,6 +14,7 @@ import (
 	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/epoch"
 	"github.com/sheringfords/seigo/internal/lease"
+	"github.com/sheringfords/seigo/internal/model"
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/store"
 	"github.com/sheringfords/seigo/internal/tx"
@@ -280,7 +281,7 @@ func TestPhase4_H1_H2_H6_M2_DurablePersistenceAcrossReopen(t *testing.T) {
 		AllowedActions: []string{"deploy"},
 		ResourcePrefix: "k8s/",
 		MaxCalls:       2,
-		MaxAmount:      100,
+		MaxAmount:      model.MustDecimal("100"),
 		ExpiresAt:      exp,
 	})
 	if err != nil {
@@ -290,7 +291,7 @@ func TestPhase4_H1_H2_H6_M2_DurablePersistenceAcrossReopen(t *testing.T) {
 		AllowedActions: []string{"deploy"},
 		ResourcePrefix: "k8s/prod",
 		MaxCalls:       2,
-		MaxAmount:      80,
+		MaxAmount:      model.MustDecimal("80"),
 		ExpiresAt:      exp,
 	})
 	if err != nil {
@@ -300,14 +301,14 @@ func TestPhase4_H1_H2_H6_M2_DurablePersistenceAcrossReopen(t *testing.T) {
 		AllowedActions: []string{"deploy"},
 		ResourcePrefix: "k8s/prod/api",
 		MaxCalls:       2,
-		MaxAmount:      50,
+		MaxAmount:      model.MustDecimal("50"),
 		ExpiresAt:      exp,
 	})
 	if err != nil {
 		t.Fatalf("attenuate leaf: %v", err)
 	}
 	// Consume 1 call via leaf (charges leaf=1, mid=1, root=1).
-	if err := lm1.AuthorizeAndConsume(leaf, "deploy", "k8s/prod/api", 20); err != nil {
+	if err := lm1.AuthorizeAndConsume(leaf, "deploy", "k8s/prod/api", model.MustDecimal("20")); err != nil {
 		t.Fatalf("leaf call 1: %v", err)
 	}
 
@@ -385,10 +386,10 @@ func TestPhase4_H1_H2_H6_M2_DurablePersistenceAcrossReopen(t *testing.T) {
 
 	// Lease: root had max 2, 1 already consumed before restart -> 1 more succeeds, 3rd fails!
 	lm2 := lease.NewManagerWithBackend(id, st2)
-	if err := lm2.AuthorizeAndConsume(leaf, "deploy", "k8s/prod/api", 10); err != nil {
+	if err := lm2.AuthorizeAndConsume(leaf, "deploy", "k8s/prod/api", model.MustDecimal("10")); err != nil {
 		t.Fatalf("leaf call 2 after reopen: %v", err)
 	}
-	if err := lm2.AuthorizeAndConsume(root, "deploy", "k8s/prod/api", 10); err == nil {
+	if err := lm2.AuthorizeAndConsume(root, "deploy", "k8s/prod/api", model.MustDecimal("10")); err == nil {
 		t.Fatalf("expected root lease to be exhausted after 2 leaf calls across reopen")
 	}
 
