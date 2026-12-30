@@ -46,7 +46,7 @@ const (
 func (s *Server) kernel() *effectkernel.Kernel {
 	return &effectkernel.Kernel{Store: s.store, Identity: s.identity, Guards: s.guards, Config: s.cfg, Notifier: s.notifier,
 		Owner: s.ownerID, WorkDir: s.workDir, Active: &s.sending, Now: s.now, Wall: s.now, Simulated: s.simulated, PendingStaleAfter: s.pendingStaleAfter,
-		Detached: true, Cut: s.cut, Hide: s.hideError, BeforeBudget: s.testHookBeforeExecGuards,
+		Log: s.log, Detached: true, Cut: s.cut, Hide: s.hideError, BeforeBudget: s.testHookBeforeExecGuards,
 		OnSettled: func(ctx context.Context, run store.RunRecord) {
 			s.runEpochs().Settle(ctx, run)
 			s.dropIFCEvidence(ctx, run)
@@ -589,7 +589,10 @@ func (s *Server) dispatchApprovedProxyRun(ctx context.Context, run store.RunReco
 		return &run, http.StatusNotFound, fmt.Errorf("unknown target %q", targetName)
 	}
 	if intent := run.Inputs["_seigo_git_intent"]; intent != "" {
-		request, _ := http.NewRequestWithContext(ctx, http.MethodPost, "http://localhost", nil)
+		request, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://localhost", nil)
+		if err != nil {
+			return &run, http.StatusInternalServerError, errors.New(s.hideError("check the Git intent of the run", err))
+		}
 		request.Header.Set("X-Seigo-Git-Intent", intent)
 		request.Header.Set("X-Seigo-Git-Lease-Id", run.Inputs["_seigo_git_lease_id"])
 		response := &captureResponseWriter{header: make(http.Header)}

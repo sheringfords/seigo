@@ -583,7 +583,7 @@ func (s *Server) handleGitFenceAcquire(w http.ResponseWriter, r *http.Request) {
 	// never accepts caller-fabricated fence tokens or a different owner's lease.
 	err = s.store.UpdateKV(r.Context(), "server_git_leases", l.ID, func(_ []byte, _ bool) ([]byte, error) { return json.Marshal(l) })
 	if err != nil {
-		_ = s.gitFence.Release(r.Context(), l)
+		s.releaseGitFence(r.Context(), l)
 		writeJSON(w, 500, map[string]any{"error": "git lease persistence failed"})
 		return
 	}
@@ -652,8 +652,16 @@ func (s *Server) enforceGitIntent(w http.ResponseWriter, r *http.Request, p auth
 	return func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-		_ = s.gitFence.Release(ctx, l)
+		s.releaseGitFence(ctx, l)
 	}, true
+}
+
+// releaseGitFence gives a scope back that the caller does not know of. If the store
+// does not take it, pushes to the scope wait until it expires.
+func (s *Server) releaseGitFence(ctx context.Context, l *gitfence.Lease) {
+	if err := s.gitFence.Release(ctx, l); err != nil {
+		s.log.Warn("a Git scope could not be given back", "scopes", strings.Join(l.Scopes, " "), "error", err)
+	}
 }
 
 type speculativeResponse struct {

@@ -25,6 +25,7 @@ import (
 	"github.com/sheringfords/seigo/internal/epoch"
 	"github.com/sheringfords/seigo/internal/feedback"
 	"github.com/sheringfords/seigo/internal/guard"
+	"github.com/sheringfords/seigo/internal/logging"
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/protocol"
 	"github.com/sheringfords/seigo/internal/reconcile"
@@ -205,6 +206,10 @@ func New(opts Options) (*Proxy, error) {
 		simulated:     opts.Now != nil,
 	}
 	p.epochs.NowUTC = p.nowUTC
+	if opts.Warnings != nil {
+		p.guards.Log, _ = logging.New(opts.Warnings, "text") // the format is known
+		p.epochs.Log = p.guards.Log
+	}
 	return p, nil
 }
 

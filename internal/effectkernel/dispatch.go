@@ -47,7 +47,7 @@ func (k *Kernel) dispatch(ctx context.Context, run store.RunRecord, claim *permi
 		if permit.Unsent(err) {
 			return k.notSent(ctx, run, t, b, &admission.Refusal{Code: feedback.CodeClaimRefused, Detail: k.hide("use the dispatch claim", err), Cause: err})
 		}
-		_ = k.SettleBudget(b, Unknown)
+		k.settleBudget(run, b, Unknown)
 		return Outcome{Kind: Lost, Run: run, Terms: t, Err: err}
 	}
 	if t.Worker {
@@ -100,13 +100,16 @@ func (k *Kernel) settle(ctx context.Context, run store.RunRecord, t Terms, b *Bu
 	}
 	err := k.complete(ctx, run, evs...)
 	if errors.Is(err, store.ErrLeaseLost) {
-		_ = k.SettleBudget(b, Unknown)
+		k.settleBudget(run, b, Unknown)
 		return Outcome{Kind: Lost, Run: run, Terms: t, Err: err}
 	}
 	if err != nil && succeeded(rep.State) {
 		fate = Unknown // the row does not say yet that it was applied
 	}
 	fenceErr := k.SettleBudget(b, fate)
+	if fenceErr != nil {
+		k.notSettled(run, fenceErr)
+	}
 	switch {
 	case rep.State == store.StateUncertain:
 		// Without the row the run stays DISPATCHED and becomes UNCERTAIN when its
@@ -136,7 +139,7 @@ func (k *Kernel) notSent(ctx context.Context, run store.RunRecord, t Terms, b *B
 		ev, fate = k.uncertainEvent(run, t, run.ErrorSummary), Unknown
 	}
 	out := Outcome{Kind: Refused, Run: run, Terms: t, Refusal: ref, Err: k.complete(ctx, run, ev)}
-	_ = k.SettleBudget(b, fate)
+	k.settleBudget(run, b, fate)
 	if state == store.StateUncertain {
 		k.alert("uncertain", run, run.ErrorSummary)
 	}

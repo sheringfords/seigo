@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/url"
 	"strconv"
 	"strings"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/sheringfords/seigo/internal/epoch"
 	"github.com/sheringfords/seigo/internal/guard"
+	"github.com/sheringfords/seigo/internal/logging"
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/store"
 )
@@ -88,6 +90,7 @@ type Epochs struct {
 	Identity *proof.Identity
 	Ledger   *epoch.Coordinator
 	NowUTC   func() string
+	Log      *slog.Logger // nil is standard error
 }
 
 // Checkpoint reads the state of a session.
@@ -160,7 +163,9 @@ func (e *Epochs) Settle(ctx context.Context, run store.RunRecord) {
 	if session == "" || RunEpoch(run) == 0 || !IntentResolved(run.State) {
 		return
 	}
-	_ = e.Ledger.Settle(ctx, session, run.ID)
+	if err := e.Ledger.Settle(ctx, session, run.ID); err != nil {
+		logging.Or(e.Log).Warn("the epoch ledger does not have the outcome of a run yet; the next sweep repeats it", "run_id", run.ID, "error", err)
+	}
 }
 
 // IntentResolved reports whether a run in this state has a known outcome.
@@ -241,7 +246,9 @@ func (e *Epochs) Gate(ctx context.Context, run store.RunRecord) *Refusal {
 		if admitted {
 			relCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 			defer cancel()
-			_ = e.Ledger.ReleaseEgress(relCtx, session, run.ID)
+			if err := e.Ledger.ReleaseEgress(relCtx, session, run.ID); err != nil {
+				logging.Or(e.Log).Warn("a refused run keeps its admission, and its epoch approval stays used", "run_id", run.ID, "error", err)
+			}
 		}
 		return g
 	}

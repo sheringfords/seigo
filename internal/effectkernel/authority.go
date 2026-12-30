@@ -79,7 +79,7 @@ func (k *Kernel) claimAndSend(ctx context.Context, run store.RunRecord, call Cal
 	budget, err := k.ReserveBudget(ctx, run, *req, t)
 	if ctx.Err() != nil {
 		if err == nil {
-			_ = k.SettleBudget(budget, GivenUp)
+			k.settleBudget(run, budget, GivenUp)
 		}
 		return k.callerLeft(ctx, run, t)
 	}
@@ -93,6 +93,18 @@ func (k *Kernel) claimAndSend(ctx context.Context, run store.RunRecord, call Cal
 		}
 		return k.end(ctx, out, t.Actor, err.Error())
 	}
+	// Before the claim, because nothing may be sent whose place in the quarantine graph
+	// is not on record: a later quarantine of its parent would miss it.
+	req.Context = ctx
+	if err := k.Guards.RecordProvenance(run.ID, *req); err != nil {
+		k.settleBudget(run, budget, GivenUp)
+		if ctx.Err() != nil {
+			return k.callerLeft(ctx, run, t)
+		}
+		out := fault(run, "record where the run came from", err)
+		out.Terms = t
+		return k.postpone(ctx, out, "the origin of the run could not be recorded")
+	}
 	// Before the claim, so that nobody here takes the run for abandoned.
 	defer k.Active.add(run.ID)()
 	from := run
@@ -102,9 +114,7 @@ func (k *Kernel) claimAndSend(ctx context.Context, run store.RunRecord, call Cal
 	if claim == nil {
 		return k.notClaimed(ctx, from, t, budget, err)
 	}
-	_ = k.SettleBudget(budget, Claimed)
-	req.Context = ctx
-	_ = k.Guards.RecordProvenance(run.ID, *req)
+	k.settleBudget(run, budget, Claimed)
 	return k.dispatch(ctx, run, claim, call, t, budget)
 }
 
@@ -112,7 +122,7 @@ func (k *Kernel) claimAndSend(ctx context.Context, run store.RunRecord, call Cal
 func (k *Kernel) notClaimed(ctx context.Context, run store.RunRecord, t Terms, b *Budget, why error) Outcome {
 	switch {
 	case why == nil: // somebody else was faster
-		_ = k.SettleBudget(b, GivenUp)
+		k.settleBudget(run, b, GivenUp)
 		return k.look(ctx, run, t)
 	case errors.Is(why, store.ErrCircuitFull): // the calls ahead may settle
 		if err := k.SettleBudget(b, GivenUp); err != nil {
@@ -122,12 +132,12 @@ func (k *Kernel) notClaimed(ctx context.Context, run store.RunRecord, t Terms, b
 		out.Full = out.Kind == CircuitOpen
 		return out
 	case errors.Is(why, store.ErrKeyClosed):
-		_ = k.SettleBudget(b, GivenUp)
+		k.settleBudget(run, b, GivenUp)
 		return k.Refuse(ctx, run, t.Actor, sagaUndone())
 	}
 	// Nobody knows whether the claim is stored, so the lease stays charged. The
 	// same dispatch is not charged again.
-	_ = k.SettleBudget(b, NotApplied)
+	k.settleBudget(run, b, NotApplied)
 	return fault(run, "claim the run", why)
 }
 

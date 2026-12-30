@@ -37,7 +37,7 @@ func (l *Locks) take() (fence *concurrency.FenceToken, held bool) {
 // Release gives the locks back if no dispatch took them.
 func (l *Locks) Release() {
 	if fence, held := l.take(); held {
-		_ = l.k.AbortFence(fence)
+		l.k.dropFence(fence)
 	}
 }
 

@@ -151,7 +151,11 @@ func (s *Server) handleListRuns(w http.ResponseWriter, r *http.Request) {
 			redacted = append(redacted, redactRunRecord(run))
 		}
 	}
-	cs := s.circuitStatus(r.Context())
+	cs, err := s.circuitStatus(r.Context())
+	if err != nil {
+		s.internalError(w, "count the open UNCERTAIN runs", err, nil)
+		return
+	}
 	body := map[string]any{
 		"runs":           redacted,
 		"open_uncertain": cs.OpenUncertain,

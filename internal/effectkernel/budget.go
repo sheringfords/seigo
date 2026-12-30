@@ -2,10 +2,12 @@ package effectkernel
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/sheringfords/seigo/internal/concurrency"
 	"github.com/sheringfords/seigo/internal/guard"
+	"github.com/sheringfords/seigo/internal/logging"
 	"github.com/sheringfords/seigo/internal/store"
 )
 
@@ -54,12 +56,24 @@ func (k *Kernel) SettleBudget(b *Budget, f Fate) error {
 		if settle := b.lease; settle != nil {
 			b.lease = nil
 			if err := settle(f == Claimed); err != nil {
-				_ = k.releaseFence(b, f)
-				return fmt.Errorf("the lease stays charged for this call: %w", err)
+				return errors.Join(fmt.Errorf("the lease stays charged for this call: %w", err), k.releaseFence(b, f))
 			}
 		}
 	}
 	return k.releaseFence(b, f)
+}
+
+// settleBudget is SettleBudget where the answer to the caller is the same either way.
+// What could not be written errs on the safe side: a lock stays until it expires, and
+// a lease keeps its charge. The operator is told, because both hold up later calls.
+func (k *Kernel) settleBudget(run store.RunRecord, b *Budget, f Fate) {
+	if err := k.SettleBudget(b, f); err != nil {
+		k.notSettled(run, err)
+	}
+}
+
+func (k *Kernel) notSettled(run store.RunRecord, err error) {
+	logging.Or(k.Log).Warn("the lock or the lease of a run could not be settled", "run_id", run.ID, "error", err)
 }
 
 func (k *Kernel) releaseFence(b *Budget, f Fate) error {

@@ -201,8 +201,13 @@ func (m *Manager) ensureLegacyMigrated(ctx context.Context) error {
 			if rec == nil {
 				continue
 			}
-			b, _ := json.Marshal(rec.Lease)
-			_ = m.rel.InsertLease(ctx, store.LeaseRow{
+			b, err := json.Marshal(rec.Lease)
+			if err != nil {
+				return err
+			}
+			// A row that is there already has the newer count: an earlier move got this
+			// far, and stopped before it could clear the old state.
+			if err := m.rel.InsertLease(ctx, store.LeaseRow{
 				LeaseID:   rec.Lease.ID,
 				ParentID:  rec.Lease.ParentLeaseID,
 				LeaseJSON: string(b),
@@ -211,12 +216,18 @@ func (m *Manager) ensureLegacyMigrated(ctx context.Context) error {
 				Revoked:   rec.Revoked,
 				ExpiresAt: rec.Lease.ExpiresAt,
 				UpdatedAt: nowUTC,
-			})
+			}); err != nil && !errors.Is(err, store.ErrLeaseDuplicate) {
+				return fmt.Errorf("move lease %s: %w", rec.Lease.ID, err)
+			}
 			if rec.Revoked {
-				_, _ = m.rel.RevokeLease(ctx, rec.Lease.ID, nowUTC)
+				if _, err := m.rel.RevokeLease(ctx, rec.Lease.ID, nowUTC); err != nil {
+					return fmt.Errorf("move the revocation of lease %s: %w", rec.Lease.ID, err)
+				}
 			}
 		}
-		_ = m.be.UpdateKV(ctx, kvNamespace, kvStateKey, func(_ []byte, _ bool) ([]byte, error) { return nil, nil })
+		if err := m.be.UpdateKV(ctx, kvNamespace, kvStateKey, func(_ []byte, _ bool) ([]byte, error) { return nil, nil }); err != nil {
+			return fmt.Errorf("clear the moved leases: %w", err)
+		}
 	}
 	m.mu.Lock()
 	m.migrated = true

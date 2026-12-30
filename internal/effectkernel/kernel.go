@@ -27,6 +27,7 @@ package effectkernel
 
 import (
 	"context"
+	"log/slog"
 	"sync"
 	"time"
 
@@ -242,6 +243,9 @@ type Kernel struct {
 	Detached bool
 	Cut      context.Context
 
+	// Log hears of what went wrong beside a call and changes nothing for its caller,
+	// such as a lock that could not be given back. Nil is standard error.
+	Log *slog.Logger
 	// OnSettled is told when it is known what became of a run.
 	OnSettled func(ctx context.Context, run store.RunRecord)
 	// Hide returns what callers and stored runs may see of an internal error.

@@ -257,7 +257,11 @@ func (p *restSurface) Propose(ctx context.Context) *effectkernel.Proposal {
 	// InputHash binds the key to the immutable canonical descriptor (target, method, path+query, body)
 	// and to the IFC context the request was admitted under.
 	descriptor := restDescriptor(targetName, r.Method, cleanPath, canonQuery, r.Header.Get("Content-Type"), stripeAccount, bodyBytes)
-	descriptorHash, _ := admittedInputHash(descriptor, inputs)
+	descriptorHash, err := admittedInputHash(descriptor, inputs)
+	if err != nil {
+		s.internalError(w, "hash the request", err, nil)
+		return nil
+	}
 	tenantID := s.tenantFromRequest(r)
 	scopedKey := scopedIdempotencyKey(tenantID, opKey)
 	if derived {

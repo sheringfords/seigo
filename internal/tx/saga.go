@@ -245,8 +245,16 @@ func NewCoordinator(id *proof.Identity, stateDir string) (*Coordinator, error) {
 			return nil, err
 		}
 		c.stateFile = filepath.Join(stateDir, "sagas.json")
-		if data, err := os.ReadFile(c.stateFile); err == nil && len(data) > 0 {
-			_ = json.Unmarshal(data, &c.sagas)
+		// Without its file a coordinator would begin every saga anew, and undo nothing
+		// of what was done.
+		data, err := os.ReadFile(c.stateFile)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+		if len(data) > 0 {
+			if err := json.Unmarshal(data, &c.sagas); err != nil {
+				return nil, fmt.Errorf("read %s: %w", c.stateFile, err)
+			}
 		}
 	}
 	return c, nil

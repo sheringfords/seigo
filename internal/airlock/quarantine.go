@@ -130,7 +130,10 @@ func (a *Airlock) ensureLegacyMigrated(ctx context.Context) error {
 		if err := a.rel.UpsertQuarantines(ctx, qrows); err != nil {
 			return err
 		}
-		_ = a.be.UpdateKV(ctx, kvNamespace, kvStateKey, func(_ []byte, _ bool) ([]byte, error) { return nil, nil })
+		// The old state must not come back: it would quarantine what was released since.
+		if err := a.be.UpdateKV(ctx, kvNamespace, kvStateKey, func(_ []byte, _ bool) ([]byte, error) { return nil, nil }); err != nil {
+			return fmt.Errorf("clear the moved quarantines: %w", err)
+		}
 	}
 	a.mu.Lock()
 	a.migrated = true
@@ -581,16 +584,18 @@ func (a *Airlock) CheckContext(ctx context.Context, sub Subject) error {
 			return fmt.Errorf("%w: airlock state error: %v", ErrQuarantined, err)
 		}
 		if bad {
+			refusal := fmt.Errorf("%w: %s is quarantined (%s)", ErrQuarantined, hit, reason)
 			if prid != "" && hit == "run:"+prid && rid != "" {
-				_ = a.rel.UpsertQuarantines(ctx, []store.QuarantineRow{{
+				err := a.rel.UpsertQuarantines(ctx, []store.QuarantineRow{{
 					TargetID:      "run:" + rid,
 					Kind:          "run",
 					Reason:        "descendant of quarantined run " + prid,
 					QuarantinedAt: time.Now().UTC().Format("2006-01-02T15:04:05.000000Z"),
 					Active:        true,
 				}})
+				return notRecorded(refusal, rid, err)
 			}
-			return fmt.Errorf("%w: %s is quarantined (%s)", ErrQuarantined, hit, reason)
+			return refusal
 		}
 		return nil
 	}
@@ -605,13 +610,14 @@ func (a *Airlock) CheckContext(ctx context.Context, sub Subject) error {
 		return fmt.Errorf("%w: agent %q is quarantined (%s)", ErrQuarantined, aid, reason)
 	}
 	if reason, bad := ps.QuarantinedRuns[prid]; bad {
+		refusal := fmt.Errorf("%w: parent_run_id %q is quarantined (%s)", ErrQuarantined, prid, reason)
 		if rid != "" {
-			_ = a.mutate(context.Background(), func(s *persistedState) error {
+			return notRecorded(refusal, rid, a.mutate(context.Background(), func(s *persistedState) error {
 				s.QuarantinedRuns[rid] = "descendant of quarantined run " + prid
 				return nil
-			})
+			}))
 		}
-		return fmt.Errorf("%w: parent_run_id %q is quarantined (%s)", ErrQuarantined, prid, reason)
+		return refusal
 	}
 	if reason, bad := ps.QuarantinedRuns[rid]; bad {
 		return fmt.Errorf("%w: run %q is quarantined (%s)", ErrQuarantined, rid, reason)
@@ -622,11 +628,21 @@ func (a *Airlock) CheckContext(ctx context.Context, sub Subject) error {
 	return nil
 }
 
-// Status returns all currently quarantined agents and runs.
-func (a *Airlock) Status() (agents map[string]string, runs map[string]string) {
+// notRecorded adds to the refusal of a run that its own quarantine could not be
+// stored. The run is refused either way, but its descendants are not fenced yet.
+func notRecorded(refusal error, run string, err error) error {
+	if err == nil {
+		return refusal
+	}
+	return fmt.Errorf("%w; the quarantine of run %s itself is not recorded: %w", refusal, run, err)
+}
+
+// Status returns all currently quarantined agents and runs. Without an answer of the
+// store nobody knows them, which is not the same as none.
+func (a *Airlock) Status() (agents map[string]string, runs map[string]string, _ error) {
 	ps, err := a.loadReadOnly()
 	if err != nil {
-		return map[string]string{}, map[string]string{}
+		return nil, nil, fmt.Errorf("read the quarantines: %w", err)
 	}
-	return ps.QuarantinedAgents, ps.QuarantinedRuns
+	return ps.QuarantinedAgents, ps.QuarantinedRuns, nil
 }

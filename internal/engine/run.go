@@ -22,7 +22,7 @@ import (
 
 func (e *Engine) kernel() *effectkernel.Kernel {
 	return &effectkernel.Kernel{Store: e.Store, Identity: e.Identity, Guards: e.guardKernel(), Config: e.Config, Notifier: e.Notifier,
-		Owner: e.ownerID, WorkDir: e.WorkDir, Active: e.active, Now: e.now, Wall: e.now, Simulated: e.Now != nil, PendingStaleAfter: e.PendingStaleAfter}
+		Owner: e.ownerID, WorkDir: e.WorkDir, Active: e.active, Now: e.now, Wall: e.now, Simulated: e.Now != nil, PendingStaleAfter: e.PendingStaleAfter, Log: e.guardKernel().Log}
 }
 
 // Run executes or deduplicates an Action Run according to the honest state machine.

@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"sort"
 	"strings"
 	"sync"
@@ -195,7 +196,9 @@ func (m *Store) ensureLegacyMigrated(ctx context.Context) error {
 		if err := m.rel.ImportLegacyMemory(ctx, entries, fences); err != nil {
 			return err
 		}
-		_ = m.be.UpdateKV(ctx, Namespace, stateKey, func(_ []byte, _ bool) ([]byte, error) { return nil, nil })
+		if err := m.be.UpdateKV(ctx, Namespace, stateKey, func(_ []byte, _ bool) ([]byte, error) { return nil, nil }); err != nil {
+			return fmt.Errorf("clear the moved memory: %w", err)
+		}
 	}
 	m.mu.Lock()
 	m.migrated = true

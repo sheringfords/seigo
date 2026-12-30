@@ -182,9 +182,9 @@ func TestFailedQuarantineWritesNothing(t *testing.T) {
 		if _, err := al.QuarantineWithin(airlock.KindRun, "  ", "x", airlock.Limits{}); err == nil {
 			t.Error("a blank target was taken")
 		}
-		for _, again := range []*airlock.Airlock{al, open()} {
-			if agents, runs := again.Status(); len(agents)+len(runs) != 0 {
-				t.Errorf("left behind: %v %v", agents, runs)
+		for _, again := range []func() *airlock.Airlock{func() *airlock.Airlock { return al }, open} { // open closes al
+			if agents, runs, err := again().Status(); err != nil || len(agents)+len(runs) != 0 {
+				t.Errorf("left behind: %v %v %v", agents, runs, err)
 			}
 		}
 	})

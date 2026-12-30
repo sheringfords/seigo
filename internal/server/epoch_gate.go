@@ -95,7 +95,7 @@ func (s *Server) recordEpochApproval(ctx context.Context, session, approvalID st
 }
 
 func (s *Server) runEpochs() *admission.Epochs {
-	return &admission.Epochs{Store: s.store, Identity: s.identity, Ledger: s.abandon, NowUTC: s.nowUTC}
+	return &admission.Epochs{Store: s.store, Identity: s.identity, Ledger: s.abandon, NowUTC: s.nowUTC, Log: s.log}
 }
 
 func frontierKey(session, resource string) string { return admission.FrontierKey(session, resource) }
