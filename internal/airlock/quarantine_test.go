@@ -14,15 +14,15 @@ func TestSurgicalFenceThenPrunePreservesHealthyBranches(t *testing.T) {
 	}
 
 	// Branch 1 (tainted): run_bad_root (agent-bad) -> run_bad_child (agent-sub-bad) -> run_bad_leaf (agent-leaf-bad)
-	_ = al.RecordProvenance("run_bad_root", "agent-bad", "", "tx_1")
-	_ = al.RecordProvenance("run_bad_child", "agent-sub-bad", "run_bad_root", "tx_1")
-	_ = al.RecordProvenance("run_bad_leaf", "agent-leaf-bad", "run_bad_child", "tx_1")
+	_ = al.RecordProvenance(t.Context(), "run_bad_root", "agent-bad", "", "tx_1")
+	_ = al.RecordProvenance(t.Context(), "run_bad_child", "agent-sub-bad", "run_bad_root", "tx_1")
+	_ = al.RecordProvenance(t.Context(), "run_bad_leaf", "agent-leaf-bad", "run_bad_child", "tx_1")
 
 	// Branch 2 (healthy, completely unrelated): run_ok_root (agent-ok) -> run_ok_child (agent-sub-ok)
-	_ = al.RecordProvenance("run_ok_root", "agent-ok", "", "tx_2")
-	_ = al.RecordProvenance("run_ok_child", "agent-sub-ok", "run_ok_root", "tx_2")
+	_ = al.RecordProvenance(t.Context(), "run_ok_root", "agent-ok", "", "tx_2")
+	_ = al.RecordProvenance(t.Context(), "run_ok_child", "agent-sub-ok", "run_ok_root", "tx_2")
 
-	rep, err := al.Quarantine("agent-bad", "anomalous refund loop")
+	rep, err := al.Quarantine(t.Context(), "agent-bad", "anomalous refund loop")
 	if err != nil {
 		t.Fatalf("Quarantine: %v", err)
 	}
@@ -37,7 +37,7 @@ func TestSurgicalFenceThenPrunePreservesHealthyBranches(t *testing.T) {
 		{"agent-leaf-bad", "", "run_new_3"},
 		{"agent-fresh", "run_bad_leaf", "run_new_4"}, // transitive child of tainted leaf!
 	} {
-		if err := al.CheckAllowed(tc[0], tc[1], tc[2]); !errors.Is(err, airlock.ErrQuarantined) {
+		if err := al.CheckAllowed(t.Context(), tc[0], tc[1], tc[2]); !errors.Is(err, airlock.ErrQuarantined) {
 			t.Fatalf("expected ErrQuarantined for %v, got %v", tc, err)
 		}
 	}
@@ -48,7 +48,7 @@ func TestSurgicalFenceThenPrunePreservesHealthyBranches(t *testing.T) {
 		{"agent-sub-ok", "run_ok_root", "run_ok_next_2"},
 		{"agent-unrelated", "", "run_ok_next_3"},
 	} {
-		if err := al.CheckAllowed(tc[0], tc[1], tc[2]); err != nil {
+		if err := al.CheckAllowed(t.Context(), tc[0], tc[1], tc[2]); err != nil {
 			t.Fatalf("collateral kill on healthy branch %v: %v", tc, err)
 		}
 	}

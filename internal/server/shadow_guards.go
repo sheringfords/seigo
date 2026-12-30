@@ -36,7 +36,7 @@ func shadowList[T any](s *Server, name string, list func(context.Context, shadow
 		if !ok {
 			return
 		}
-		out, err := list(r.Context(), s.shadowCaller(p), r.URL.Query().Get("app"))
+		out, err := list(r.Context(), s.shadowCaller(r.Context(), p), r.URL.Query().Get("app"))
 		s.writeShadowValue(w, http.StatusOK, map[string]any{name: out}, err)
 	}
 }
@@ -81,7 +81,7 @@ func (s *Server) handleShadowTraffic(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	item, err := s.shadow.RegisterTraffic(r.Context(), s.shadowCaller(p), req.App, req.Exchange)
+	item, err := s.shadow.RegisterTraffic(r.Context(), s.shadowCaller(r.Context(), p), req.App, req.Exchange)
 	s.writeShadowValue(w, http.StatusCreated, item, err)
 }
 
@@ -90,7 +90,7 @@ func (s *Server) handleShadowTrafficDelete(w http.ResponseWriter, r *http.Reques
 	if !ok {
 		return
 	}
-	err := s.shadow.DeleteTraffic(r.Context(), s.shadowCaller(p), r.URL.Query().Get("app"), r.PathValue("id"))
+	err := s.shadow.DeleteTraffic(r.Context(), s.shadowCaller(r.Context(), p), r.URL.Query().Get("app"), r.PathValue("id"))
 	s.writeShadowValue(w, http.StatusOK, map[string]any{"deleted": r.PathValue("id")}, err)
 }
 
@@ -112,7 +112,7 @@ func (s *Server) handleShadowDisengage(w http.ResponseWriter, r *http.Request) {
 		}
 		ref = s.shadowRunRef(run, p.Principal)
 	}
-	d, err := s.shadow.Disengage(r.Context(), s.shadowCaller(p), req, ref)
+	d, err := s.shadow.Disengage(r.Context(), s.shadowCaller(r.Context(), p), req, ref)
 	s.writeShadowValue(w, http.StatusCreated, d, err)
 }
 
@@ -137,7 +137,7 @@ func (s *Server) handleShadowRule(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	rule, err := s.shadow.AddRule(r.Context(), s.shadowCaller(p), r.PathValue("id"), req)
+	rule, err := s.shadow.AddRule(r.Context(), s.shadowCaller(r.Context(), p), r.PathValue("id"), req)
 	s.writeShadowValue(w, http.StatusCreated, rule, err)
 }
 
@@ -146,7 +146,7 @@ func (s *Server) handleShadowRuleRetire(w http.ResponseWriter, r *http.Request) 
 	if !ok {
 		return
 	}
-	rule, err := s.shadow.RetireRule(r.Context(), s.shadowCaller(p), r.PathValue("id"))
+	rule, err := s.shadow.RetireRule(r.Context(), s.shadowCaller(r.Context(), p), r.PathValue("id"))
 	s.writeShadowValue(w, http.StatusOK, rule, err)
 }
 

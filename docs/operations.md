@@ -34,6 +34,30 @@ warns at every start, unless `--agent-uid <uid or name>` names the agents' user 
 
 `docker compose up` publishes the server and `seigo-inspect` on `127.0.0.1` of the host only.
 
+### PostgreSQL
+
+Seigo writes the record of a call before it sends the call. That helps only if PostgreSQL keeps what it has committed:
+
+- **`fsync` must be on.** Seigo asks at the start (`SHOW fsync`), and does not open a server that runs with `fsync=off`: a crash of its machine can
+  lose the record of a call that was sent, and the call would be sent again. For a test database only, there is `seigo serve --unsafe-allow-fsync-off`,
+  or `SEIGO_UNSAFE_ALLOW_FSYNC_OFF=1` for every command. The server warns each time that the flag is on.
+- **`synchronous_commit` is on for each connection of Seigo**, whatever the server, the database or the role say. `remote_apply` stays as it is, because it
+  promises more.
+- **Failover to an asynchronous replica breaks the write guarantee.** Such a replica can lack the last commits. A call whose record is among them was sent,
+  and Seigo does not know it any more: the same key would send it again. Use a synchronous standby (`synchronous_standby_names`), and fail over only
+  to that one. After a failover to another one do what the steps for a [restore](#restore) say, and start every server with `--rotate-incarnation`.
+- **A pooler that gives a connection to another client after each transaction** (PgBouncer with `pool_mode=transaction`) can lose the settings of a session. Seigo
+  refuses to start if it sees that. It looks only once. Use session pooling, or set them for the role:
+  `ALTER ROLE seigo SET synchronous_commit = on`.
+
+**Connections.** A server opens up to 36 connections for agents and for its own work, and 12 more that only operators use: approvals, refusals,
+reconciliation, lists, health checks, and the short lookup of the token of each request. So an operator gets an answer also while agents hold all of theirs. Calls under
+`/proxy`, `/mcp`, `/v1/effects` and `/v1/shadow` use the connections of agents, whoever makes them. The numbers are `overload.data_slots` and `overload.control_slots`, each plus 4. `max_connections` of PostgreSQL has to be enough for all servers
+together. `pool_max_conns` in the DSN sets the first number.
+
+**Time limits.** Opening a connection may take 5 seconds, a statement 30, and the wait for a lock in the database 10. A value that the DSN
+(`connect_timeout`), the role or the database sets is kept. A migration has no such limits.
+
 ## Stop the server
 
 `seigo serve` stops on SIGTERM or SIGINT (Ctrl-C), in this order:
@@ -420,6 +444,11 @@ targets:
 `timeout` is the older name of `attempt_timeout`. If both are set, they must be equal. A target allows at most 10 minutes for an attempt.
 `heartbeat_timeout` is at least 1 second and shorter than the attempt timeout. `total_deadline` is not shorter than the attempt timeout.
 
+**A call does not outlive its claim.** The process that sends it renews the claim in the database, from the claim until the outcome is recorded. If no renewal
+works before the last one runs out, by a clock that nobody can set back, the process cuts the call off, and the run is `UNCERTAIN`. The
+database checks the claim once more right before the call is sent. A process that sleeps between that check and the first byte can still send late, and nothing on the side of Seigo
+excludes that. A target that checks `X-Seigo-Fence-Token` or the `Idempotency-Key` does.
+
 **No limit proves that a request had no effect.** An `UNCERTAIN` run is not sent again because a limit passed. The quiescence window is the attempt
 timeout plus 5 seconds. It begins when the run becomes `UNCERTAIN`, and a short `heartbeat_timeout` does not shorten it.
 
@@ -483,13 +512,36 @@ the header to the target. An MCP call is a `POST`, so it always gets the 425.
 
 `<state>` is what `seigo init` printed, or `--state`.
 
+### An answer that could not be recorded
+
+If a target reports success and the database does not take the outcome, Seigo tries again for up to 15 seconds. If another process has marked the run
+`UNCERTAIN` in the meantime, the late answer settles it: the run becomes `RECONCILED` as succeeded, if nobody sent it a second time since.
+
+If nothing of that works, the caller still gets the answer of the target, with its status and
+
+```http
+X-Seigo-Settlement-Warning: not_recorded
+```
+
+**The effect took place.** Do not send it again under another key. The same key is not sent again: the run stays open, becomes `UNCERTAIN` when its claim ends, and is
+then settled by a probe or a person. `seigo run` prints a warning. `seigo proxy` for MCP over stdio has only a line in its log. An answer that is no success
+is still a `409 dispatch_lease_lost` after the claim was lost.
+
+Answers can have any bytes: text is stored as text, and everything else in base64. The API and `seigo show` give an answer that is no text as base64 and say so in
+`target_output_encoding`. The content type is not stored, so a repeated call gets such an answer as `application/octet-stream`.
+
 ### What survives a crash
+
+A process that ends after it claimed a call and before it sent it leaves a run that is `FAILED` as soon as somebody finds it, because the database knows that
+the claim was not used. Nothing was sent. Send the call again under a new key. If an earlier attempt of the run was sent, it is `UNCERTAIN`. A claim that was used
+is always `UNCERTAIN`.
+
 
 | | Process killed | Kernel crash or power loss |
 | :--- | :--- | :--- |
 | SQLite on Linux | Every acknowledged commit. Tested with `SIGKILL` | Every acknowledged commit, if the drive obeys a flush. SQLite syncs the log at each commit (`synchronous=FULL`: `fsync` or `fdatasync`) and the database before it reuses the log. Not tested |
 | SQLite on macOS | The same | The same. `fsync` alone leaves data in the cache of the drive there, so Seigo sets `fullfsync=ON`, and SQLite calls `F_FULLFSYNC`. On a file system that does not know that call, SQLite falls back to `fsync` without a word: use a local APFS volume. Not tested |
-| PostgreSQL | Every acknowledged commit | What your server promises: keep `fsync` and `synchronous_commit` on |
+| PostgreSQL | Every acknowledged commit | What its drive promises. Seigo refuses `fsync=off` and sets `synchronous_commit` itself. A failover is [another matter](#postgresql). Not tested |
 | `signing.key`, `signing.pub`, a verifier's chain | Whole or not there | The file is synced before it gets its name, and its directory (and the one above a new state directory) before the key signs anything |
 
 A commit costs about 5 ms on the SSD of a MacBook with `F_FULLFSYNC`, and 0.5 ms without. A new call has four commits.
@@ -507,7 +559,7 @@ because the log is kept, and copied again as a whole, until a checkpoint succeed
 
 ## Schema version
 
-This version has schema version 23:
+This version has schema version 24:
 
 - 16 moves shadow sessions from `kv_state` into the tables `shadow_sessions` and `shadow_session_events`, in one
   transaction. Every signed event keeps its bytes.
@@ -524,6 +576,8 @@ This version has schema version 23:
   `runs` for a moment while it makes the trigger.
 - 23 adds what each lease has spent to `capability_leases`, and the table `run_effect_identities`. Runs from before have no `effect_identity`, so a call
   that repeats one of them is not noticed.
+- 24 adds `target_output_encoding` and `dispatch_host` to `runs`. The first is `base64` for an answer that is no text, such as a PDF. Decode
+  `target_output` yourself then if you read the table directly. The second says on which machine, or in which container, the sender of a call runs.
 
 Do not run an older server on the same database at the same time.
 
@@ -588,6 +642,11 @@ If the leader cannot write its file (a full or read-only disk), it says so in it
 refuses leases and approval tokens, because a restore would not show what was spent
 since. They work again as soon as the file can be written; none is lost.
 
+**An anchor log shows lost commits as well.** With `--anchor-file <log>`, the server compares its database with the last checkpoint in that file
+before it opens its port. If the run or the event that the checkpoint ends with is missing or different, the database lost commits, and `seigo
+serve` ends with exit code 1. Follow the steps below. After a restore that you want, begin a new file with `seigo anchor publish --file <new file> --new-log`
+and start with that one. An anchor behind `--anchor-url` cannot be read back, so it shows nothing at the start.
+
 What a checkpoint cannot do:
 
 - A backup that is less than about a minute old can pass as current. Its leases and
@@ -627,8 +686,10 @@ restore. Resolve them as usual, with `seigo reconcile`.
 
 ## Several servers
 
-**Clocks.** The servers that share a PostgreSQL use its clock for locks, fences and rate limits. A lease and a
-DPoP proof carry a time that the server's own clock judges. Keep the clocks within five minutes of each other: a server
+**Clocks.** The servers that share a PostgreSQL use its clock for the claims of calls, locks, fences and rate limits, so a server whose clock is wrong
+cannot take the call of another one for dead. How long a request may still arrive is counted by the clock of each server, with 5 seconds to spare: keep
+the clocks closer together than that, with NTP. A server whose clock is behind the last change of a run
+sends no retry of that run. A capability lease and a DPoP proof carry a time that the server's own clock judges. For those, five minutes are enough: a server
 remembers each used proof for that much longer than the proof is valid.
 
 **Leadership.** One server sweeps. Each of its writes checks in the same transaction that it still leads. A server that

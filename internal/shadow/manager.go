@@ -57,7 +57,7 @@ type Options struct {
 	// PolicyRevision describes the current policy of an API target.
 	PolicyRevision func(target string) string
 	// Admit refuses quarantined principals.
-	Admit func(principal string) error
+	Admit func(ctx context.Context, principal string) error
 	// Granted refuses a principal that the configuration grants neither the app
 	// nor every target of intents. Nil grants everything.
 	Granted func(principal, app string, intents []Intent) error
@@ -75,7 +75,7 @@ type Options struct {
 	Outcome func(ctx context.Context, creator, tenant string, in Intent) (CallResult, error)
 	// Enrollment returns the current device enrollment of a principal, "" when
 	// it has none, and an error when it was revoked.
-	Enrollment func(principal string) (string, error)
+	Enrollment func(ctx context.Context, principal string) (string, error)
 	// TargetURL returns the base URL that an API target leads to.
 	TargetURL func(target string) string
 	// Settle waits a moment for reads that are answered but not yet recorded.
@@ -84,7 +84,7 @@ type Options struct {
 	Caught func([]store.RuleCatch)
 	// Worker returns the current enrollment of an external verifier, and an
 	// error when it has none, or it was revoked or quarantined.
-	Worker func(id string) (incarnation uint64, thumbprint string, err error)
+	Worker func(ctx context.Context, id string) (incarnation uint64, thumbprint string, err error)
 	// AllowLocalVerify permits the unsandboxed verification command.
 	AllowLocalVerify bool
 }
@@ -209,7 +209,7 @@ func (m *Manager) create(ctx context.Context, c Caller, req CreateRequest, branc
 	if err != nil {
 		return nil, nil, err
 	}
-	if err := m.Admit(c.Principal); err != nil {
+	if err := m.Admit(ctx, c.Principal); err != nil {
 		return nil, nil, fmt.Errorf("%w: %v", ErrForbidden, err)
 	}
 	if err := m.granted(c.Principal, req.App, nil); err != nil {
@@ -305,15 +305,15 @@ func (m *Manager) create(ctx context.Context, c Caller, req CreateRequest, branc
 		})
 	}
 	if err != nil {
-		m.abandon(app, s, nonce, "creation failed")
+		m.abandon(ctx, app, s, nonce, "creation failed")
 		return nil, nil, err
 	}
 	return opened.view(), access, nil
 }
 
 // abandon marks a session that could not be created as discarded and cleans up.
-func (m *Manager) abandon(app config.ShadowApp, s *Session, nonce, why string) {
-	ctx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
+func (m *Manager) abandon(ctx context.Context, app config.ShadowApp, s *Session, nonce, why string) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
 	defer cancel()
 	cleanErr := m.removeResources(ctx, app, s)
 	_ = m.change(ctx, s.ID, nonce, func(cur *Session) error {
@@ -417,14 +417,14 @@ func (m *Manager) granted(principal, app string, intents []Intent) error {
 
 // checkCreator refuses work of an author who was quarantined, revoked or
 // enrolled again since the session was created.
-func (m *Manager) checkCreator(s *Session) error {
+func (m *Manager) checkCreator(ctx context.Context, s *Session) error {
 	if err := m.granted(s.CreatedBy, s.App, s.Intents); err != nil {
 		return err
 	}
-	if err := m.Admit(s.CreatedBy); err != nil {
+	if err := m.Admit(ctx, s.CreatedBy); err != nil {
 		return fmt.Errorf("%w: %v", ErrForbidden, err)
 	}
-	now, err := m.Enrollment(s.CreatedBy)
+	now, err := m.Enrollment(ctx, s.CreatedBy)
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrForbidden, err)
 	}
@@ -486,8 +486,8 @@ var errMovedDatabase = errors.New("shadow: the database, or the provider of its 
 
 // cleanup removes the copies of a finished session. A failure is recorded in
 // the session (cleaned_up false); promoting or discarding again retries it.
-func (m *Manager) cleanup(s *Session) *Session {
-	ctx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
+func (m *Manager) cleanup(ctx context.Context, s *Session) *Session {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
 	defer cancel()
 	if cur, err := readSession(ctx, m.Store, s.ID, true); err != nil {
 		return s
@@ -565,7 +565,7 @@ func (m *Manager) Discard(ctx context.Context, c Caller, id string) (*Session, e
 			return nil, err
 		}
 	}
-	return m.cleanup(s).view(), nil
+	return m.cleanup(ctx, s).view(), nil
 }
 
 // mutate runs an agent's change to its own open session and voids the witness.
@@ -578,7 +578,7 @@ func (m *Manager) mutate(ctx context.Context, c Caller, id string, history bool,
 	if s.CreatedBy != c.Principal {
 		return nil, fmt.Errorf("%w: only the agent that created the session may change it", ErrForbidden)
 	}
-	if err := m.checkCreator(s); err != nil {
+	if err := m.checkCreator(ctx, s); err != nil {
 		return nil, err
 	}
 	app, err := m.app(s.App, s.Tenant)

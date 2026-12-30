@@ -1161,7 +1161,7 @@ func checkOneByteTamper(ctx context.Context, eng *engine.Engine, runID string, r
 
 func runTxSagaSchedule(ctx context.Context, eng *engine.Engine, st *store.Store, coord *tx.Coordinator, opID string, interruptComp bool, useRealEngineComp bool, rng *rand.Rand, rep *Report) {
 	txID := "tx_" + opID
-	if _, err := coord.Begin(txID); err != nil {
+	if _, err := coord.Begin(ctx, txID); err != nil {
 		rep.Violations = append(rep.Violations, fmt.Sprintf("tx %s begin: %v", txID, err))
 		return
 	}
@@ -1172,11 +1172,11 @@ func runTxSagaSchedule(ctx context.Context, eng *engine.Engine, st *store.Store,
 			VerifyCmd: "true",
 			Timeout:   "40ms",
 		}
-		_ = coord.AddStep(txID, tx.Step{ID: "A", Action: "reserve", CompensateAction: "sim.undo.slow"})
+		_ = coord.AddStep(ctx, txID, tx.Step{ID: "A", Action: "reserve", CompensateAction: "sim.undo.slow"})
 		now := time.Now().UTC().Format("2006-01-02T15:04:05.000000Z")
 		ridA := newSimRunID()
 		_ = st.CreateRun(ctx, store.RunRecord{ID: ridA, ActionName: "reserve", IdempotencyKey: "k_" + ridA, State: engine.StateReported, CreatedAt: now, UpdatedAt: now})
-		_ = coord.CommitStep(txID, "A", ridA)
+		_ = coord.CommitStep(ctx, txID, "A", ridA)
 		intRep, err := coord.FailStepAndCompensate(ctx, txID, "B", "step B failed", tx.EngineCompensator(eng, txID), tx.WithIdempotentCompensate())
 		if err != nil || intRep.FinalState != tx.StateCompensationUncertain {
 			rep.OrphanedSagaStates++
@@ -1215,7 +1215,7 @@ func runTxSagaSchedule(ctx context.Context, eng *engine.Engine, st *store.Store,
 		{ID: "E", Action: "notify", DependsOn: []string{"D"}, CompensateAction: "noop"},
 	}
 	for _, st := range steps {
-		if err := coord.AddStep(txID, st); err != nil {
+		if err := coord.AddStep(ctx, txID, st); err != nil {
 			rep.Violations = append(rep.Violations, fmt.Sprintf("tx %s add %s: %v", txID, st.ID, err))
 			return
 		}
@@ -1238,7 +1238,7 @@ func runTxSagaSchedule(ctx context.Context, eng *engine.Engine, st *store.Store,
 			rep.Violations = append(rep.Violations, fmt.Sprintf("tx %s create run %s: %v", txID, sid, err))
 			return
 		}
-		if err := coord.CommitStep(txID, sid, rid); err != nil {
+		if err := coord.CommitStep(ctx, txID, sid, rid); err != nil {
 			rep.Violations = append(rep.Violations, fmt.Sprintf("tx %s commit %s: %v", txID, sid, err))
 			return
 		}
@@ -1278,7 +1278,7 @@ func runTxSagaSchedule(ctx context.Context, eng *engine.Engine, st *store.Store,
 		rep.Violations = append(rep.Violations, fmt.Sprintf("tx %s DCC order violated: %v", txID, compOrder))
 		return
 	}
-	if _, err := coord.VerifyProof(txID); err != nil {
+	if _, err := coord.VerifyProof(ctx, txID); err != nil {
 		rep.TamperEscapes++
 		rep.Violations = append(rep.Violations, fmt.Sprintf("tx %s proof verify failed: %v", txID, err))
 		return
@@ -1302,7 +1302,7 @@ func runResourceConcurrencySchedule(ctrl *concurrency.Controller, opID string, r
 		go func(idx int) {
 			defer wg.Done()
 			<-start
-			tok, err := ctrl.Acquire(rk, fmt.Sprintf("run_%s_%d", opID, idx), fmt.Sprintf("agent-%d", idx), 0, 2*time.Second)
+			tok, err := ctrl.Acquire(context.Background(), rk, fmt.Sprintf("run_%s_%d", opID, idx), fmt.Sprintf("agent-%d", idx), 0, 2*time.Second)
 			if err == nil {
 				winners.Add(1)
 				tokMu.Lock()
@@ -1321,14 +1321,14 @@ func runResourceConcurrencySchedule(ctrl *concurrency.Controller, opID string, r
 		rep.Violations = append(rep.Violations, fmt.Sprintf("conc %s: expected 1 lock winner, got %d", opID, winners.Load()))
 		return
 	}
-	v, err := ctrl.Commit(tokWin)
+	v, err := ctrl.Commit(context.Background(), tokWin)
 	if err != nil || v != 1 {
 		rep.ResourceConflictsLeaked++
 		rep.Violations = append(rep.Violations, fmt.Sprintf("conc %s: commit failed v=%d err=%v", opID, v, err))
 		return
 	}
 	// Stale version write MUST fail with ErrStaleVersion.
-	if _, err := ctrl.Acquire(rk, "run_stale_"+opID, "agent-stale", uint64(2+rng.Intn(5)), time.Second); !errors.Is(err, concurrency.ErrStaleVersion) {
+	if _, err := ctrl.Acquire(context.Background(), rk, "run_stale_"+opID, "agent-stale", uint64(2+rng.Intn(5)), time.Second); !errors.Is(err, concurrency.ErrStaleVersion) {
 		rep.ResourceConflictsLeaked++
 		rep.Violations = append(rep.Violations, fmt.Sprintf("conc %s: stale version allowed (%v)", opID, err))
 		return
@@ -1351,7 +1351,7 @@ func runLockQueueSchedule(ctx context.Context, st *store.Store, opID string, rng
 	ctrl.UseQueue(concurrency.QueueOptions{Depth: queuedWriters, PerTenant: queuedWriters, Timeout: time.Hour})
 	a, b := "queue:"+opID+":a", "queue:"+opID+":b"
 	lasts := time.Duration(1+rng.Intn(30)) * time.Second
-	crashed, err := ctrl.Acquire(a, "crashed_"+opID, "agent-crashed", 0, lasts)
+	crashed, err := ctrl.Acquire(ctx, a, "crashed_"+opID, "agent-crashed", 0, lasts)
 	if err != nil {
 		return err
 	}
@@ -1407,11 +1407,11 @@ func runLockQueueSchedule(ctx context.Context, st *store.Store, opID string, rng
 		if want := uint64(w + 1); got.writer != w || got.a.FenceEpoch != crashed.FenceEpoch+want || got.b.FenceEpoch != want {
 			return fmt.Errorf("turn %d went to writer %d with the epochs %d and %d", w, got.writer, got.a.FenceEpoch, got.b.FenceEpoch)
 		}
-		if _, err := ctrl.Commit(crashed); !errors.Is(err, concurrency.ErrInvalidFence) {
+		if _, err := ctrl.Commit(ctx, crashed); !errors.Is(err, concurrency.ErrInvalidFence) {
 			return fmt.Errorf("the crashed writer committed after its lock had ended: %v", err)
 		}
 		for _, tok := range []concurrency.FenceToken{got.b, got.a} {
-			if v, err := ctrl.Commit(tok); err != nil || v != uint64(w+1) {
+			if v, err := ctrl.Commit(ctx, tok); err != nil || v != uint64(w+1) {
 				return fmt.Errorf("writer %d: version %d, %v", w, v, err)
 			}
 		}
@@ -1430,33 +1430,33 @@ func runAirlockSchedule(al *airlock.Airlock, opID string, rng *rand.Rand, rep *R
 	okRoot := "run_ok_" + opID
 	okAgent := "agent_ok_" + opID
 
-	_ = al.RecordProvenance(badRoot, badAgent, "", "tx_bad_"+opID)
-	_ = al.RecordProvenance(badChild, badSub, badRoot, "tx_bad_"+opID)
-	_ = al.RecordProvenance(okRoot, okAgent, "", "tx_ok_"+opID)
+	_ = al.RecordProvenance(context.Background(), badRoot, badAgent, "", "tx_bad_"+opID)
+	_ = al.RecordProvenance(context.Background(), badChild, badSub, badRoot, "tx_bad_"+opID)
+	_ = al.RecordProvenance(context.Background(), okRoot, okAgent, "", "tx_ok_"+opID)
 
 	target := badAgent
 	if rng.Intn(2) == 0 {
 		target = badRoot
 	}
-	if _, err := al.Quarantine(target, "injected anomaly"); err != nil {
+	if _, err := al.Quarantine(context.Background(), target, "injected anomaly"); err != nil {
 		rep.Violations = append(rep.Violations, fmt.Sprintf("airlock %s quarantine err: %v", opID, err))
 		return
 	}
 	// Tainted worker + downstream child + transitive grandchild MUST all be blocked.
-	if err := al.CheckAllowed(badAgent, "", "run_esc1_"+opID); !errors.Is(err, airlock.ErrQuarantined) {
+	if err := al.CheckAllowed(context.Background(), badAgent, "", "run_esc1_"+opID); !errors.Is(err, airlock.ErrQuarantined) {
 		rep.TaintedSubgraphEscapes++
 		return
 	}
-	if err := al.CheckAllowed(badSub, badRoot, "run_esc2_"+opID); !errors.Is(err, airlock.ErrQuarantined) {
+	if err := al.CheckAllowed(context.Background(), badSub, badRoot, "run_esc2_"+opID); !errors.Is(err, airlock.ErrQuarantined) {
 		rep.TaintedSubgraphEscapes++
 		return
 	}
-	if err := al.CheckAllowed("agent_fresh_"+opID, badChild, "run_esc3_"+opID); !errors.Is(err, airlock.ErrQuarantined) {
+	if err := al.CheckAllowed(context.Background(), "agent_fresh_"+opID, badChild, "run_esc3_"+opID); !errors.Is(err, airlock.ErrQuarantined) {
 		rep.TaintedSubgraphEscapes++
 		return
 	}
 	// Healthy unrelated branch MUST continue unimpeded!
-	if err := al.CheckAllowed(okAgent, okRoot, "run_ok_next_"+opID); err != nil {
+	if err := al.CheckAllowed(context.Background(), okAgent, okRoot, "run_ok_next_"+opID); err != nil {
 		rep.HealthyBranchCollateralKills++
 		return
 	}
@@ -1467,7 +1467,7 @@ func runAirlockSchedule(al *airlock.Airlock, opID string, rng *rand.Rand, rep *R
 
 func runLeaseSchedule(mgr *lease.Manager, opID string, rng *rand.Rand, rep *Report) {
 	exp := time.Now().UTC().Add(5 * time.Minute).Format(time.RFC3339Nano)
-	root, err := mgr.Issue(lease.Lease{
+	root, err := mgr.Issue(context.Background(), lease.Lease{
 		AllowedActions: []string{"refund.create"},
 		MaxCalls:       2,
 		ResourcePrefix: "billing:eu:",
@@ -1492,13 +1492,13 @@ func runLeaseSchedule(mgr *lease.Manager, opID string, rng *rand.Rand, rep *Repo
 	default:
 		escChild = lease.Lease{AllowedActions: []string{"refund.create"}, MaxCalls: 5, ResourcePrefix: "billing:eu:", MaxAmount: model.MustDecimal("500"), ExpiresAt: exp}
 	}
-	if _, err := mgr.Attenuate(root, escChild); !errors.Is(err, lease.ErrPrivilegeEscalation) {
+	if _, err := mgr.Attenuate(context.Background(), root, escChild); !errors.Is(err, lease.ErrPrivilegeEscalation) {
 		rep.LeasePrivilegeEscalations++
 		rep.Violations = append(rep.Violations, fmt.Sprintf("lease %s escalation escaped: %v", opID, err))
 		return
 	}
 	// Valid narrowed single-use child succeeds once, then fails closed on 2nd call.
-	child, err := mgr.Attenuate(root, lease.Lease{
+	child, err := mgr.Attenuate(context.Background(), root, lease.Lease{
 		AllowedActions: []string{"refund.create"},
 		MaxCalls:       1,
 		ResourcePrefix: "billing:eu:de:",
@@ -1509,11 +1509,11 @@ func runLeaseSchedule(mgr *lease.Manager, opID string, rng *rand.Rand, rep *Repo
 		rep.Violations = append(rep.Violations, fmt.Sprintf("lease %s valid attenuate: %v", opID, err))
 		return
 	}
-	if err := mgr.AuthorizeAndConsume(child, "refund.create", "billing:eu:de:1", model.MustDecimal("250")); err != nil {
+	if err := mgr.AuthorizeAndConsume(context.Background(), child, "refund.create", "billing:eu:de:1", model.MustDecimal("250")); err != nil {
 		rep.Violations = append(rep.Violations, fmt.Sprintf("lease %s valid consume: %v", opID, err))
 		return
 	}
-	if err := mgr.AuthorizeAndConsume(child, "refund.create", "billing:eu:de:2", model.MustDecimal("250")); !errors.Is(err, lease.ErrLeaseConsumed) {
+	if err := mgr.AuthorizeAndConsume(context.Background(), child, "refund.create", "billing:eu:de:2", model.MustDecimal("250")); !errors.Is(err, lease.ErrLeaseConsumed) {
 		rep.LeasePrivilegeEscalations++
 		return
 	}
@@ -1524,27 +1524,27 @@ func runLeaseSchedule(mgr *lease.Manager, opID string, rng *rand.Rand, rep *Repo
 
 func runEpochSchedule(tr *epoch.Tracker, opID string, rng *rand.Rand, rep *Report) {
 	sid := "sess_" + opID
-	cp1, _ := tr.StartSession(sid)
-	cp2, _ := tr.Advance(sid)
-	_ = tr.RecordApproval(sid, "appr_old_"+opID, cp2.Epoch, cp2.BranchID)
+	cp1, _ := tr.StartSession(context.Background(), sid)
+	cp2, _ := tr.Advance(context.Background(), sid)
+	_ = tr.RecordApproval(context.Background(), sid, "appr_old_"+opID, cp2.Epoch, cp2.BranchID)
 
-	forkCP, err := tr.RollbackAndFork(sid, cp1.Epoch, fmt.Sprintf("fork-%d", rng.Intn(1000)))
+	forkCP, err := tr.RollbackAndFork(context.Background(), sid, cp1.Epoch, fmt.Sprintf("fork-%d", rng.Intn(1000)))
 	if err != nil {
 		rep.Violations = append(rep.Violations, fmt.Sprintf("epoch %s rollback: %v", opID, err))
 		return
 	}
 	// Stale epoch replay MUST be rejected.
-	if err := tr.ValidateCall(sid, cp2.Epoch, cp2.BranchID, ""); !errors.Is(err, epoch.ErrStaleEpoch) {
+	if err := tr.ValidateCall(context.Background(), sid, cp2.Epoch, cp2.BranchID, ""); !errors.Is(err, epoch.ErrStaleEpoch) {
 		rep.StaleEpochReplays++
 		return
 	}
 	// Rolled-back approval reuse MUST be rejected.
-	if err := tr.ValidateCall(sid, forkCP.Epoch, forkCP.BranchID, "appr_old_"+opID); !errors.Is(err, epoch.ErrRolledBackApproval) {
+	if err := tr.ValidateCall(context.Background(), sid, forkCP.Epoch, forkCP.BranchID, "appr_old_"+opID); !errors.Is(err, epoch.ErrRolledBackApproval) {
 		rep.StaleEpochReplays++
 		return
 	}
 	// Clean forked branch call MUST succeed.
-	if err := tr.ValidateCall(sid, forkCP.Epoch, forkCP.BranchID, ""); err != nil {
+	if err := tr.ValidateCall(context.Background(), sid, forkCP.Epoch, forkCP.BranchID, ""); err != nil {
 		rep.Violations = append(rep.Violations, fmt.Sprintf("epoch %s clean fork rejected: %v", opID, err))
 		return
 	}

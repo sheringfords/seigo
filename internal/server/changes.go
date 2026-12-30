@@ -29,13 +29,13 @@ func (s *Server) handleListChanges(w http.ResponseWriter, r *http.Request) {
 	cs, truncated, err := change.Runs(r.Context(), s.store, tenant, change.MaxWaiting, recentChanges)
 	var sessions []*shadow.Session
 	if err == nil && s.shadow != nil {
-		sessions, err = s.shadow.List(r.Context(), s.shadowCaller(p))
+		sessions, err = s.shadow.List(r.Context(), s.shadowCaller(r.Context(), p))
 	}
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "the changes cannot be read"})
 		return
 	}
-	sagas, err := s.txCoord.ListFiltered(func(txID string) bool {
+	sagas, err := s.txCoord.ListFiltered(r.Context(), func(txID string) bool {
 		return s.canAccessScopedID(p, txID)
 	})
 	if err != nil {
@@ -80,7 +80,7 @@ func (s *Server) handleGetChange(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.shadow != nil {
-		sess, err := s.shadow.Get(r.Context(), s.shadowCaller(p), id)
+		sess, err := s.shadow.Get(r.Context(), s.shadowCaller(r.Context(), p), id)
 		if err == nil {
 			writeJSON(w, http.StatusOK, change.Detail{Change: change.FromSession(sess), Session: sess})
 			return
@@ -91,7 +91,7 @@ func (s *Server) handleGetChange(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if scoped, err := s.scopeCallerID(p, id); err == nil {
-		saga, err := s.txCoord.Get(scoped)
+		saga, err := s.txCoord.Get(r.Context(), scoped)
 		if err == nil {
 			writeJSON(w, http.StatusOK, change.Detail{Change: change.FromSaga(saga), Transaction: saga})
 			return

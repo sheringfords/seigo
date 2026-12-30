@@ -9,6 +9,7 @@ import (
 	"github.com/sheringfords/seigo/internal/admission"
 	"github.com/sheringfords/seigo/internal/feedback"
 	"github.com/sheringfords/seigo/internal/guard"
+	"github.com/sheringfords/seigo/internal/logging"
 	"github.com/sheringfords/seigo/internal/permit"
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/store"
@@ -26,7 +27,21 @@ func (k *Kernel) dispatch(ctx context.Context, run store.RunRecord, claim *permi
 		ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), t.attemptTime())
 		defer cancel()
 	}
-	if ref := k.lastGate(ctx, run, call, t); ref != nil {
+	callCtx, cut := context.WithCancel(ctx)
+	defer cut()
+	if k.Cut != nil {
+		defer context.AfterFunc(k.Cut, cut)()
+	}
+	// The claim is kept from here on, also while the last gate asks somebody. Whoever
+	// loses the claim or the lock stops sending. The lock has to outlast the attempt,
+	// so its time does not depend on heartbeats.
+	defer guard.StartLeaseRenewer(store.WithoutLeadership(callCtx), guard.Renewal{Store: k.Store, RunID: run.ID, Owner: run.DispatchOwner, Generation: run.DispatchGeneration,
+		Until: claim.Until(), TTL: t.Timeout + leaseSlack, Every: t.leaseTime() / 3, Now: k.wall, Kernel: k.Guards, Fence: b.fence, Lost: cut})()
+	ref := k.lastGate(callCtx, run, call, t)
+	if callCtx.Err() != nil && ctx.Err() == nil { // what the gate says then is only that
+		ref = &admission.Refusal{Code: feedback.CodeClaimRefused, Detail: "the claim could not be kept until the call was sent"}
+	}
+	if ref != nil {
 		return k.notSent(ctx, run, t, b, ref)
 	}
 	// The claim is used up here, in memory and in the store, together with the
@@ -51,7 +66,7 @@ func (k *Kernel) dispatch(ctx context.Context, run store.RunRecord, claim *permi
 		if permit.Unsent(err) {
 			return k.notSent(ctx, run, t, b, &admission.Refusal{Code: feedback.CodeClaimRefused, Detail: k.hide("use the dispatch claim", err), Cause: err})
 		}
-		k.settleBudget(run, b, Unknown)
+		k.settleBudget(ctx, run, b, Unknown)
 		return Outcome{Kind: Lost, Run: run, Terms: t, Err: err}
 	}
 	k.passed(ctx, run)
@@ -62,21 +77,24 @@ func (k *Kernel) dispatch(ctx context.Context, run store.RunRecord, claim *permi
 	// record the outcome, also if this began in a sweep and somebody else leads now.
 	ctx = store.WithoutLeadership(ctx)
 
-	callCtx, cut := context.WithCancel(ctx)
-	defer cut()
-	if k.Cut != nil {
-		defer context.AfterFunc(k.Cut, cut)()
+	out := k.settle(ctx, run, t, b, call.Send(store.WithoutLeadership(callCtx), run, b.fence))
+	if err := out.Err; out.applied && (out.Kind == Lost || out.Kind == Faulted) {
+		// The caller gets the answer of the target, whatever became of the record.
+		logging.Or(k.Log).Error("a call succeeded and its outcome could not be recorded", "run_id", run.ID, "generation", run.DispatchGeneration, "error", err)
+		out.Kind, out.Unrecorded, out.Err = Sent, err, nil
 	}
-	// Whoever loses the claim or the lock stops sending. The lock has to outlast the
-	// attempt, so its time does not depend on heartbeats.
-	defer guard.StartLeaseRenewer(callCtx, guard.Renewal{Store: k.Store, RunID: run.ID, Owner: run.DispatchOwner, Generation: run.DispatchGeneration,
-		TTL: t.Timeout + leaseSlack, Every: t.leaseTime() / 3, Now: k.wall, Kernel: k.Guards, Fence: b.fence, Lost: cut})()
-	return k.settle(ctx, run, t, b, call.Send(callCtx, run, b.fence))
+	return out
+}
+
+// afterCall is for everything that is written about a call once it is over. The caller
+// may have left.
+func afterCall(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), leaseSlack)
 }
 
 // settle records the outcome, also when the caller has left.
 func (k *Kernel) settle(ctx context.Context, run store.RunRecord, t Terms, b *Budget, rep Report) Outcome {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), settleTime)
+	ctx, cancel := afterCall(ctx)
 	defer cancel()
 	run.State, run.ExitCode, run.TargetOutput, run.VerifyOutput, run.ErrorSummary = rep.State, rep.ExitCode, rep.Output, rep.VerifyOutput, rep.Reason
 	run.DispatchPID, run.UpdatedAt = 0, k.stamp()
@@ -105,13 +123,17 @@ func (k *Kernel) settle(ctx context.Context, run store.RunRecord, t Terms, b *Bu
 	}
 	err := k.complete(ctx, run, evs...)
 	if errors.Is(err, store.ErrLeaseLost) {
-		k.settleBudget(run, b, Unknown)
-		return Outcome{Kind: Lost, Run: run, Terms: t, Err: err}
+		if done, ok := k.settleLate(ctx, run, rep); ok {
+			out.Run, err = done, nil
+		} else {
+			k.settleBudget(ctx, run, b, Unknown)
+			return Outcome{Kind: Lost, Run: run, Terms: t, Err: err, applied: succeeded(rep.State)}
+		}
 	}
 	if err != nil && succeeded(rep.State) {
 		fate = Unknown // the row does not say yet that it was applied
 	}
-	fenceErr := k.SettleBudget(b, fate)
+	fenceErr := k.SettleBudget(ctx, b, fate)
 	if fenceErr != nil {
 		k.notSettled(run, fenceErr)
 	}
@@ -122,7 +144,8 @@ func (k *Kernel) settle(ctx context.Context, run store.RunRecord, t Terms, b *Bu
 		out.Err = err
 		k.alert("uncertain", run, rep.Reason)
 	case err != nil:
-		return fault(run, "record the outcome", err)
+		out = fault(run, "record the outcome", err)
+		out.Terms, out.applied = t, succeeded(rep.State)
 	case fenceErr != nil && fate == Applied:
 		// The call succeeded, and the answer has to say so.
 		out.Fence = fenceErr
@@ -132,9 +155,54 @@ func (k *Kernel) settle(ctx context.Context, run store.RunRecord, t Terms, b *Bu
 	return out
 }
 
+// settleLate records a success that arrived after the claim had ended. The run is
+// UNCERTAIN then, and what it waits for is somebody who knows the outcome of this very
+// generation. ok is false when the run went on without it: it was sent again, or
+// somebody else has settled it.
+func (k *Kernel) settleLate(ctx context.Context, run store.RunRecord, rep Report) (_ store.RunRecord, ok bool) {
+	if !succeeded(rep.State) {
+		return run, false
+	}
+	const actor = "seigo"
+	const reason = "the target reported success after the claim had ended"
+	var done store.RunRecord
+	err := k.persist(ctx, func(ctx context.Context) error {
+		now, err := k.Store.GetRunByID(ctx, run.ID)
+		if err != nil {
+			return err
+		}
+		if now.State == store.StateReconciled && now.DispatchGeneration == run.DispatchGeneration && now.UpdatedAt == done.UpdatedAt && now.ReconciliationReason == reason {
+			ok = true // by a try whose answer was lost
+			return nil
+		}
+		if now.State != store.StateUncertain || now.DispatchGeneration != run.DispatchGeneration {
+			return store.ErrLeaseLost
+		}
+		done = *now
+		done.State, done.ReconciliationDisposition, done.ReconciliationReason, done.ReconciliationActor = store.StateReconciled, store.DispositionSucceeded, reason, actor
+		done.ExitCode, done.TargetOutput, done.VerifyOutput = rep.ExitCode, rep.Output, rep.VerifyOutput
+		done.UpdatedAt = k.stamp()
+		done.ReconciledAt = done.UpdatedAt
+		details := map[string]any{claimGeneration: run.DispatchGeneration, "outcome": rep.State}
+		if rep.ExitCode != nil {
+			details["exit_code"] = *rep.ExitCode
+		}
+		ok, err = k.Store.AutoReconcile(ctx, k.Identity, done,
+			k.event(run, proof.EventTargetReported, actor, Note{Summary: "The target reported success after the claim of this generation had ended", Details: details}),
+			k.event(run, proof.EventReconciled, actor, Note{Summary: "Reconciled as succeeded: " + reason,
+				Details: map[string]any{"disposition": store.DispositionSucceeded, "reason": reason, "actor": actor, "source": "late_answer"}}))
+		return err
+	})
+	if err != nil || !ok {
+		return run, false
+	}
+	k.settled(ctx, done)
+	return done, true
+}
+
 // notSent settles a claimed run whose call was refused before it left.
 func (k *Kernel) notSent(ctx context.Context, run store.RunRecord, t Terms, b *Budget, ref *admission.Refusal) Outcome {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), settleTime)
+	ctx, cancel := afterCall(ctx)
 	defer cancel()
 	state, note := unsent(run.DispatchGeneration)
 	run.State, run.ErrorSummary = state, ref.Code+" ("+note+"): "+ref.Detail
@@ -144,7 +212,7 @@ func (k *Kernel) notSent(ctx context.Context, run store.RunRecord, t Terms, b *B
 		ev, fate = k.uncertainEvent(run, t, run.ErrorSummary), Unknown
 	}
 	out := Outcome{Kind: Refused, Run: run, Terms: t, Refusal: ref, Err: k.complete(ctx, run, ev)}
-	k.settleBudget(run, b, fate)
+	k.settleBudget(ctx, run, b, fate)
 	if state == store.StateUncertain {
 		k.alert("uncertain", run, run.ErrorSummary)
 	}

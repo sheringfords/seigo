@@ -30,7 +30,7 @@ func TestSagaListPropagatesReadAndDecodeErrors(t *testing.T) {
 
 	sentinel := errors.New("kv storage offline")
 	failingCoord := NewCoordinatorWithBackend(nil, failingListKVBackend{Backend: st, listErr: sentinel})
-	if sagas, err := failingCoord.List(); !errors.Is(err, sentinel) || sagas != nil {
+	if sagas, err := failingCoord.List(t.Context()); !errors.Is(err, sentinel) || sagas != nil {
 		t.Fatalf("failing ListKV: got sagas=%v err=%v, want %v", sagas, err, sentinel)
 	}
 
@@ -40,15 +40,15 @@ func TestSagaListPropagatesReadAndDecodeErrors(t *testing.T) {
 		t.Fatal(err)
 	}
 	coord := NewCoordinatorWithBackend(nil, st)
-	if sagas, err := coord.List(); err == nil || !strings.Contains(err.Error(), "tx-bad") || sagas != nil {
+	if sagas, err := coord.List(t.Context()); err == nil || !strings.Contains(err.Error(), "tx-bad") || sagas != nil {
 		t.Fatalf("corrupt saga JSON: got sagas=%v err=%v", sagas, err)
 	}
 
 	// ListFiltered skips decoding records rejected by accept.
-	if _, err := coord.Begin("tx-good"); err != nil {
+	if _, err := coord.Begin(t.Context(), "tx-good"); err != nil {
 		t.Fatal(err)
 	}
-	filtered, err := coord.ListFiltered(func(txID string) bool { return txID != "tx-bad" })
+	filtered, err := coord.ListFiltered(t.Context(), func(txID string) bool { return txID != "tx-bad" })
 	if err != nil || len(filtered) != 1 || filtered[0].TxID != "tx-good" {
 		t.Fatalf("ListFiltered skipping corrupt row: got sagas=%v err=%v", filtered, err)
 	}

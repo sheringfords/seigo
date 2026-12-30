@@ -199,16 +199,16 @@ func newSweepWork(t *testing.T, be store.Backend) *sweepWork {
 		t.Fatal(ok, err)
 	}
 	// A rollback of a session, stopped between its two parts.
-	_, err = s.epochs.StartSession("rolled")
+	_, err = s.epochs.StartSession(ctx, "rolled")
 	must(err)
-	_, err = s.epochs.Advance("rolled")
+	_, err = s.epochs.Advance(ctx, "rolled")
 	must(err)
 	_, err = s.memory.Write(ctx, memory.Entry{ID: "from-epoch-2", Content: "x", Principal: "supervisor", Provenance: memory.TrustedUser,
 		SessionID: "rolled", BranchID: "main", Epoch: 2, EntryKind: memory.Fact})
 	must(err)
 	_, _, err = s.prepareMemoryRollback(ctx, "rolled", 1)
 	must(err)
-	_, err = s.epochs.RollbackAndFork("rolled", 1, "again")
+	_, err = s.epochs.RollbackAndFork(ctx, "rolled", 1, "again")
 	must(err)
 	// A saga that was undone, and its memory was not.
 	put("sagas", "tx-1", map[string]any{"tx_id": "tx-1", "state": "ABORTED"})
@@ -293,7 +293,7 @@ func TestStaleLeaderChangesNothing(t *testing.T) {
 		if n := w.sent.Load(); n != 1 {
 			t.Errorf("control: the leader sent %d calls", n)
 		}
-		for id, want := range map[string]string{"stale-pending": store.StateRetryableConflict, "lost-dispatch": store.StateUncertain,
+		for id, want := range map[string]string{"stale-pending": store.StateRetryableConflict, "lost-dispatch": store.StateFailed,
 			"cancelled": store.StateFailed, w.approved: store.StateReported} {
 			if run, err := be.GetRunByID(ctx, id); err != nil || run.State != want {
 				t.Errorf("control: run %s is %+v %v, want %s", id, run, err, want)

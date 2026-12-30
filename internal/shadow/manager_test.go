@@ -52,7 +52,7 @@ func TestCreateCleansUpWhenTheStoreFails(t *testing.T) {
 	}
 	m := NewManager(Options{Store: &failingStore{Store: st}, Identity: id, Fence: gitfence.NewWithBackend(st), Dir: filepath.Join(dir, "shadow"), Now: time.Now,
 		Config: &config.ShadowConfig{Apps: map[string]config.ShadowApp{"a": {Stewards: []string{"s"}, Database: &config.ShadowDatabase{Driver: "sqlite", Path: path}}}},
-		Admit:  func(string) error { return nil }, Enrollment: func(string) (string, error) { return "", nil }, TargetURL: func(string) string { return "" }})
+		Admit:  func(context.Context, string) error { return nil }, Enrollment: func(context.Context, string) (string, error) { return "", nil }, TargetURL: func(string) string { return "" }})
 	if _, _, err := m.Create(context.Background(), Caller{Principal: "agent", Tenant: "default"}, CreateRequest{App: "a"}); err == nil {
 		t.Fatal("creation succeeded")
 	}

@@ -34,7 +34,7 @@ func TestRFC003CaveatsAttenuationAndWorkloadBinding(t *testing.T) {
 	mgr := NewManager(id)
 	exp := time.Now().UTC().Add(10 * time.Minute).Format(time.RFC3339Nano)
 
-	root, err := mgr.Issue(Lease{
+	root, err := mgr.Issue(t.Context(), Lease{
 		AllowedActions:      []string{"http:pay:post:/v1/refunds", "http:pay:get:/v1/refunds"},
 		MaxCalls:            5,
 		ExpiresAt:           exp,
@@ -50,7 +50,7 @@ func TestRFC003CaveatsAttenuationAndWorkloadBinding(t *testing.T) {
 	}
 
 	// Dropping parent caveat fails.
-	if _, err := mgr.Attenuate(root, Lease{
+	if _, err := mgr.Attenuate(t.Context(), root, Lease{
 		AllowedActions: []string{"http:pay:post:/v1/refunds"},
 		MaxCalls:       2,
 		ExpiresAt:      exp,
@@ -60,7 +60,7 @@ func TestRFC003CaveatsAttenuationAndWorkloadBinding(t *testing.T) {
 	}
 
 	// Widening workload (fork-70 vs fork-7) fails.
-	if _, err := mgr.Attenuate(root, Lease{
+	if _, err := mgr.Attenuate(t.Context(), root, Lease{
 		AllowedActions: []string{"http:pay:post:/v1/refunds"},
 		MaxCalls:       2,
 		ExpiresAt:      exp,
@@ -71,7 +71,7 @@ func TestRFC003CaveatsAttenuationAndWorkloadBinding(t *testing.T) {
 	}
 
 	// Enabling AllowFineGrainedIFC when parent has false fails (Round 5 B2-H1).
-	if _, err := mgr.Attenuate(root, Lease{
+	if _, err := mgr.Attenuate(t.Context(), root, Lease{
 		AllowedActions:      []string{"http:pay:post:/v1/refunds"},
 		MaxCalls:            2,
 		ExpiresAt:           exp,
@@ -83,7 +83,7 @@ func TestRFC003CaveatsAttenuationAndWorkloadBinding(t *testing.T) {
 	}
 
 	// Valid narrowed child.
-	child, err := mgr.Attenuate(root, Lease{
+	child, err := mgr.Attenuate(t.Context(), root, Lease{
 		AllowedActions: []string{"http:pay:post:/v1/refunds"},
 		MaxCalls:       2,
 		ExpiresAt:      exp,
@@ -101,7 +101,7 @@ func TestRFC003CaveatsAttenuationAndWorkloadBinding(t *testing.T) {
 	}
 
 	// Wrong workload rejected.
-	if err := mgr.AuthorizeAndConsumeWithContext(child, AuthContext{
+	if err := mgr.AuthorizeAndConsumeWithContext(t.Context(), child, AuthContext{
 		Action: "http:pay:post:/v1/refunds", Method: "POST", Transport: "http",
 		WorkloadID: "spiffe://example.internal/agent/fork-70/sub",
 	}); !errors.Is(err, ErrWorkloadMismatch) {
@@ -109,7 +109,7 @@ func TestRFC003CaveatsAttenuationAndWorkloadBinding(t *testing.T) {
 	}
 
 	// Wrong method rejected.
-	if err := mgr.AuthorizeAndConsumeWithContext(child, AuthContext{
+	if err := mgr.AuthorizeAndConsumeWithContext(t.Context(), child, AuthContext{
 		Action: "http:pay:post:/v1/refunds", Method: "GET", Transport: "http",
 		WorkloadID: "spiffe://example.internal/agent/fork-7/sub",
 	}); !errors.Is(err, ErrCaveatDenied) {
@@ -117,7 +117,7 @@ func TestRFC003CaveatsAttenuationAndWorkloadBinding(t *testing.T) {
 	}
 
 	// Matching context succeeds.
-	if err := mgr.AuthorizeAndConsumeWithContext(child, AuthContext{
+	if err := mgr.AuthorizeAndConsumeWithContext(t.Context(), child, AuthContext{
 		Action: "http:pay:post:/v1/refunds", Method: "POST", Transport: "http",
 		WorkloadID: "spiffe://example.internal/agent/fork-7/sub",
 	}); err != nil {
@@ -133,7 +133,7 @@ func TestRFC003OfflineVerificationAndMonotonicRevocationReplay(t *testing.T) {
 	mgr := NewManager(id)
 	exp := time.Now().UTC().Add(10 * time.Minute).Format(time.RFC3339Nano)
 
-	root, err := mgr.Issue(Lease{
+	root, err := mgr.Issue(t.Context(), Lease{
 		AllowedActions: []string{"deploy"},
 		MaxCalls:       5,
 		ExpiresAt:      exp,
@@ -141,7 +141,7 @@ func TestRFC003OfflineVerificationAndMonotonicRevocationReplay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	child, err := mgr.Attenuate(root, Lease{
+	child, err := mgr.Attenuate(t.Context(), root, Lease{
 		AllowedActions: []string{"deploy"},
 		MaxCalls:       2,
 		ExpiresAt:      exp,
@@ -149,7 +149,7 @@ func TestRFC003OfflineVerificationAndMonotonicRevocationReplay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	grandchild, err := mgr.Attenuate(child, Lease{
+	grandchild, err := mgr.Attenuate(t.Context(), child, Lease{
 		AllowedActions: []string{"deploy"},
 		MaxCalls:       1,
 		ExpiresAt:      exp,
@@ -158,15 +158,15 @@ func TestRFC003OfflineVerificationAndMonotonicRevocationReplay(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	rl0, err := mgr.SignedRevocations()
+	rl0, err := mgr.SignedRevocations(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
 	// Revoke root -> seq advances to 1; grandchild must fail via signed Ancestors chain!
-	if err := mgr.Revoke(root.ID); err != nil {
+	if err := mgr.Revoke(t.Context(), root.ID); err != nil {
 		t.Fatal(err)
 	}
-	rl1, err := mgr.SignedRevocations()
+	rl1, err := mgr.SignedRevocations(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -176,7 +176,7 @@ func TestRFC003OfflineVerificationAndMonotonicRevocationReplay(t *testing.T) {
 	if !slices.Contains(rl1.Revoked, root.ID) || !slices.Contains(grandchild.Ancestors, root.ID) {
 		t.Fatalf("the signed list %v and the signed ancestors %v do not meet", rl1.Revoked, grandchild.Ancestors)
 	}
-	if err := mgr.AuthorizeAndConsumeWithContext(grandchild, AuthContext{Action: "deploy"}); !errors.Is(err, ErrLeaseRevoked) {
+	if err := mgr.AuthorizeAndConsumeWithContext(t.Context(), grandchild, AuthContext{Action: "deploy"}); !errors.Is(err, ErrLeaseRevoked) {
 		t.Fatalf("the authority accepted a lease with a revoked ancestor: %v", err)
 	}
 }

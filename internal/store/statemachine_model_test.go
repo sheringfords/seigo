@@ -88,6 +88,7 @@ type kstate struct {
 	held                                                          [mWorkers][mRuns]uint8
 	policyOK, needsApproval, approved, admitted                   [mRuns]bool
 	lag, keyGone                                                  [mRuns]bool // keyGone is the negation of TLA keyLive
+	over                                                          [mRuns]bool // only the database knows it
 	compSent, compInflight, compLate                              [mSteps]bool
 	fence                                                         int8
 }
@@ -108,6 +109,9 @@ type kparams struct {
 	mutRunBacksTwoSteps       bool // BindStep without the global run binding (B3-1)
 	// ProbeAbsentDispose while the request of a silent worker is in flight.
 	mutHeartbeatEndsQuiescence bool
+	mutSendAfterExpiry         bool // Send on the clock of the worker
+	mutUnusedIgnoresSent       bool // ClaimUnused without looking at sent
+	mutLateSuccessIsAnyAnswer  bool // LateSuccess for a request without a success
 }
 
 func (s *kstate) cas(r int, from, to uint8) bool {
@@ -326,18 +330,35 @@ func successors(s kstate, p kparams) []kstate {
 			n.keyGone[r] = true
 			return true
 		})
-		try(func(n *kstate) bool { // LeaseExpire
-			if n.inflight[r] != 0 || !n.cas(r, sDisp, sUnc) {
+		try(func(n *kstate) bool { // LeaseRunsOut
+			if n.st[r] != sDisp || n.over[r] {
 				return false
 			}
-			n.owner[r] = noneIdx
+			n.over[r] = true
 			return true
 		})
-		try(func(n *kstate) bool { // HeartbeatTimeout
-			if n.inflight[r] == 0 || !n.cas(r, sDisp, sUnc) {
+		try(func(n *kstate) bool { // LeaseExpire
+			if !n.over[r] || n.sent[r] != n.gen[r] || !n.cas(r, sDisp, sUnc) {
 				return false
 			}
-			n.owner[r] = noneIdx
+			n.owner[r], n.over[r] = noneIdx, false
+			return true
+		})
+		try(func(n *kstate) bool { // ClaimUnused
+			if !n.over[r] || n.sent[r] >= n.gen[r] && !p.mutUnusedIgnoresSent {
+				return false
+			}
+			to := sUnc
+			if n.gen[r] == 1 {
+				to = sFailed
+			}
+			if !n.cas(r, sDisp, to) {
+				return false
+			}
+			if to == sFailed {
+				n.releaseFence(r)
+			}
+			n.owner[r], n.over[r] = noneIdx, false
 			return true
 		})
 		try(func(n *kstate) bool { // ProbeCommitted
@@ -379,6 +400,7 @@ func successors(s kstate, p kparams) []kstate {
 					n.gen[r]++
 					n.owner[r] = int8(w)
 					n.held[w][r] = n.gen[r]
+					n.over[r] = false
 					n.outcome[r] = oNone
 					n.fence = int8(r)
 					n.gatedGen[r] = n.gen[r]
@@ -386,7 +408,7 @@ func successors(s kstate, p kparams) []kstate {
 				})
 			}
 			try(func(n *kstate) bool { // Send
-				if n.st[r] != sDisp || n.owner[r] != int8(w) || n.held[w][r] != n.gen[r] || n.sent[r] >= n.gen[r] || n.inflight[r] != 0 {
+				if n.st[r] != sDisp || n.owner[r] != int8(w) || n.held[w][r] != n.gen[r] || n.sent[r] >= n.gen[r] || n.inflight[r] != 0 || n.over[r] && !p.mutSendAfterExpiry {
 					return false
 				}
 				n.sent[r] = n.gen[r]
@@ -402,7 +424,7 @@ func successors(s kstate, p kparams) []kstate {
 					if !fenced(n) || n.outcome[r] != oApplied || !n.cas(r, sDisp, to) {
 						return false
 					}
-					n.owner[r] = noneIdx
+					n.owner[r], n.over[r] = noneIdx, false
 					n.releaseFence(r)
 					return true
 				})
@@ -411,7 +433,7 @@ func successors(s kstate, p kparams) []kstate {
 				if !fenced(n) || n.outcome[r] != oRejected || !n.cas(r, sDisp, sFailed) {
 					return false
 				}
-				n.owner[r] = noneIdx
+				n.owner[r], n.over[r] = noneIdx, false
 				n.releaseFence(r)
 				return true
 			})
@@ -419,7 +441,16 @@ func successors(s kstate, p kparams) []kstate {
 				if !fenced(n) || !n.cas(r, sDisp, sUnc) {
 					return false
 				}
-				n.owner[r] = noneIdx
+				n.owner[r], n.over[r] = noneIdx, false
+				return true
+			})
+			try(func(n *kstate) bool { // LateSuccess
+				if n.held[w][r] != n.gen[r] || n.sent[r] != n.gen[r] || n.inflight[r] != 0 ||
+					n.outcome[r] != oApplied && !p.mutLateSuccessIsAnyAnswer || !n.cas(r, sUnc, sRecon) {
+					return false
+				}
+				n.disp[r] = dPresent
+				n.releaseFence(r)
 				return true
 			})
 			try(func(n *kstate) bool { // RetryUncertain
@@ -431,6 +462,7 @@ func successors(s kstate, p kparams) []kstate {
 				n.gen[r]++
 				n.owner[r] = int8(w)
 				n.held[w][r] = n.gen[r]
+				n.over[r] = false
 				n.outcome[r] = oNone
 				n.retries[r]++
 				n.fence = int8(r)
@@ -574,6 +606,9 @@ func checkInvariants(s kstate, p kparams) error {
 				return fmt.Errorf("SoundDisposition: run %d CONFIRMED_PRESENT but nothing applied", r)
 			}
 		}
+		if s.st[r] == sFailed && s.gen[r] <= 1 && (s.applied[r] != 0 || !s.quiescent(r)) {
+			return fmt.Errorf("FailedFirstIsHarmless violated for run %d", r)
+		}
 		if (s.disp[r] != dNone) != (s.st[r] == sRecon) {
 			return fmt.Errorf("SoundDisposition: run %d disposition/state mismatch", r)
 		}
@@ -607,6 +642,9 @@ func checkStep(a, b kstate) error {
 	for r := 0; r < mRuns; r++ {
 		if b.gen[r] < a.gen[r] {
 			return fmt.Errorf("LeaseMonotonic violated for run %d", r)
+		}
+		if a.sent[r] != b.sent[r] && a.over[r] {
+			return fmt.Errorf("SendsUnderALease violated for run %d", r)
 		}
 		if a.st[r] != b.st[r] {
 			if IsTerminal(mStates[a.st[r]]) {
@@ -753,6 +791,9 @@ func TestKernelModelMutationsAreCaught(t *testing.T) {
 		{"reconciled-counts-as-success", func(p *kparams) { p.mutReconciledIsSuccess = true }, "NoCompensationWithoutEffect"},
 		{"absent-retry-skips-policy", func(p *kparams) { p.mutRetrySkipsPolicy = true }, "NoPolicyBypass"},
 		{"heartbeat-ends-quiescence", func(p *kparams) { p.mutHeartbeatEndsQuiescence = true }, "SoundDisposition"},
+		{"sent-after-the-lease", func(p *kparams) { p.mutSendAfterExpiry = true }, "SendsUnderALease"},
+		{"used-claim-counts-as-unused", func(p *kparams) { p.mutUnusedIgnoresSent = true }, "FailedFirstIsHarmless"},
+		{"any-late-answer-is-a-success", func(p *kparams) { p.mutLateSuccessIsAnyAnswer = true }, "SoundDisposition"},
 		{"run-backs-two-steps", func(p *kparams) { p.mutRunBacksTwoSteps = true }, "CompensationsLeqEffects"},
 	}
 	for _, tc := range cases {

@@ -202,7 +202,7 @@ func printDetail(w io.Writer, d *change.Detail) {
 			body = r.Inputs["arguments"]
 		}
 		line("Input", clip(body, 2000))
-		line("Answer", clip(r.TargetOutput, 2000))
+		line("Answer", clip(shownOutput(r.TargetOutput), 2000))
 		var snap struct {
 			Policy string `json:"policy_rev"`
 			Tool   string `json:"tool_schema_hash"`

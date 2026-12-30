@@ -59,10 +59,10 @@ func TestSweepSkipsMalformedRows(t *testing.T) {
 		phaseBSweep(t, e.s)
 	}
 	run, err := e.st.GetRunByID(ctx, "run_4")
-	if err != nil || run.State != store.StateUncertain {
+	if err != nil || run.State != store.StateFailed { // nobody used its claim
 		t.Fatalf("%+v %v", run, err)
 	}
-	if evs, _ := e.st.ListEvents(ctx, "run_4"); len(evs) != 1 || evs[0].EventType != proof.EventUncertain {
+	if evs, _ := e.st.ListEvents(ctx, "run_4"); len(evs) != 1 || evs[0].EventType != proof.EventFailed {
 		t.Fatalf("%+v", evs)
 	}
 	if _, ok, _ := e.st.GetKV(ctx, "server_saga_memory_rollbacks", "good"); !ok {

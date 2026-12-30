@@ -241,7 +241,7 @@ func TestShadowCreatorEnrollmentIsRevalidated(t *testing.T) {
 		}
 	}
 	enroll("device-1", 0)
-	was, err := w.srv.currentEnrollment("agent")
+	was, err := w.srv.currentEnrollment(t.Context(), "agent")
 	if err != nil || was == "" {
 		t.Fatalf("enrollment %q, %v", was, err)
 	}

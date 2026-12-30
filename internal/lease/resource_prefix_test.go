@@ -40,12 +40,12 @@ func TestAttenuationStaysInTheSegment(t *testing.T) {
 	}
 	m := NewManager(id)
 	exp := time.Now().Add(time.Hour).UTC().Format(time.RFC3339Nano)
-	parent, err := m.Issue(Lease{AllowedActions: []string{"pay"}, MaxCalls: 3, ResourcePrefix: "acct/12", ExpiresAt: exp})
+	parent, err := m.Issue(t.Context(), Lease{AllowedActions: []string{"pay"}, MaxCalls: 3, ResourcePrefix: "acct/12", ExpiresAt: exp})
 	if err != nil {
 		t.Fatal(err)
 	}
 	for prefix, ok := range map[string]bool{"acct/123": false, "acct/1": false, "": false, "acct/12": true, "acct/12/eu": true} {
-		_, err := m.Attenuate(parent, Lease{AllowedActions: []string{"pay"}, MaxCalls: 1, ResourcePrefix: prefix, ExpiresAt: exp})
+		_, err := m.Attenuate(t.Context(), parent, Lease{AllowedActions: []string{"pay"}, MaxCalls: 1, ResourcePrefix: prefix, ExpiresAt: exp})
 		if (err == nil) != ok || !ok && !errors.Is(err, ErrPrivilegeEscalation) {
 			t.Errorf("child %q: %v", prefix, err)
 		}

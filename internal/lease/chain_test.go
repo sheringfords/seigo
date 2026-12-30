@@ -42,29 +42,29 @@ func TestMissingAncestorIsRefused(t *testing.T) {
 	spec := Lease{AllowedActions: []string{"deploy"}, MaxCalls: 3, ExpiresAt: time.Now().UTC().Add(time.Hour).Format(time.RFC3339Nano)}
 	chain := func(t *testing.T, m *Manager) (root, mid, leaf *Lease) {
 		t.Helper()
-		root, err := m.Issue(spec)
+		root, err := m.Issue(t.Context(), spec)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if mid, err = m.Attenuate(root, spec); err != nil {
+		if mid, err = m.Attenuate(t.Context(), root, spec); err != nil {
 			t.Fatal(err)
 		}
-		if leaf, err = m.Attenuate(mid, spec); err != nil {
+		if leaf, err = m.Attenuate(t.Context(), mid, spec); err != nil {
 			t.Fatal(err)
 		}
-		if err := m.AuthorizeAndConsume(leaf, "deploy", "", model.MustDecimal("0")); err != nil {
+		if err := m.AuthorizeAndConsume(t.Context(), leaf, "deploy", "", model.MustDecimal("0")); err != nil {
 			t.Fatalf("the whole chain is there: %v", err)
 		}
 		return root, mid, leaf
 	}
 	refused := func(t *testing.T, m *Manager, l *Lease) {
 		t.Helper()
-		if err := m.AuthorizeAndConsume(l, "deploy", "", model.MustDecimal("0")); !errors.Is(err, ErrAncestorMissing) {
+		if err := m.AuthorizeAndConsume(t.Context(), l, "deploy", "", model.MustDecimal("0")); !errors.Is(err, ErrAncestorMissing) {
 			t.Fatalf("charge: %v, want ErrAncestorMissing", err)
 		}
 		one := spec
 		one.MaxCalls = 1
-		if _, err := m.Attenuate(l, one); !errors.Is(err, ErrAncestorMissing) {
+		if _, err := m.Attenuate(t.Context(), l, one); !errors.Is(err, ErrAncestorMissing) {
 			t.Fatalf("attenuate: %v, want ErrAncestorMissing", err)
 		}
 	}
@@ -135,17 +135,17 @@ func TestRefusedExternalLeaseLeavesNoRow(t *testing.T) {
 			orphan := ext
 			orphan.ID, orphan.ParentLeaseID, orphan.Ancestors = "lease_orphan", "lease_gone", []string{"lease_gone"}
 			for _, l := range []*Lease{&ext, &orphan} {
-				if err := c.m.sign(l); err != nil {
+				if err := c.m.sign(t.Context(), l); err != nil {
 					t.Fatal(err)
 				}
 			}
-			if err := c.m.AuthorizeAndConsume(&orphan, "deploy", "", model.MustDecimal("0")); !errors.Is(err, ErrAncestorMissing) {
+			if err := c.m.AuthorizeAndConsume(t.Context(), &orphan, "deploy", "", model.MustDecimal("0")); !errors.Is(err, ErrAncestorMissing) {
 				t.Fatalf("%v, want ErrAncestorMissing", err)
 			}
 			if c.stored(orphan.ID) {
 				t.Fatal("the refused lease has a row")
 			}
-			if err := c.m.AuthorizeAndConsume(&ext, "deploy", "", model.MustDecimal("0")); err != nil || !c.stored(ext.ID) {
+			if err := c.m.AuthorizeAndConsume(t.Context(), &ext, "deploy", "", model.MustDecimal("0")); err != nil || !c.stored(ext.ID) {
 				t.Fatalf("an external root lease: %v", err)
 			}
 		})
@@ -220,14 +220,14 @@ func TestNewSignaturesCarryADomain(t *testing.T) {
 		t.Fatal(err)
 	}
 	m := NewManager(id)
-	l, err := m.Issue(Lease{AllowedActions: []string{"deploy"}, MaxCalls: 1, Version: 1, ExpiresAt: time.Now().UTC().Add(time.Hour).Format(time.RFC3339Nano)})
+	l, err := m.Issue(t.Context(), Lease{AllowedActions: []string{"deploy"}, MaxCalls: 1, Version: 1, ExpiresAt: time.Now().UTC().Add(time.Hour).Format(time.RFC3339Nano)})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if l.Version != 4 {
 		t.Fatalf("version %d, want 4", l.Version)
 	}
-	rl, err := m.SignedRevocations()
+	rl, err := m.SignedRevocations(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}

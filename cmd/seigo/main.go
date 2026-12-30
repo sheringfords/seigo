@@ -225,6 +225,9 @@ func cmdRun(args []string) int {
 	if res.LockWarning != nil {
 		fmt.Fprintf(os.Stderr, "warning: the action ran, but the lock of its resource could not be committed: %v\n", res.LockWarning)
 	}
+	if res.RecordWarning != nil {
+		fmt.Fprintf(os.Stderr, "warning: the action succeeded, but that could not be recorded: %v\n", res.RecordWarning)
+	}
 	if res.Deduplicated {
 		fmt.Printf("Deduplicated existing Run %s (no re-execution)\n", r.ID)
 	}
@@ -236,7 +239,7 @@ func cmdRun(args []string) int {
 		fmt.Printf("Exit Code:       %d\n", *r.ExitCode)
 	}
 	if r.TargetOutput != "" {
-		fmt.Printf("Target Output:   %s\n", r.TargetOutput)
+		fmt.Printf("Target Output:   %s\n", shownOutput(r.TargetOutput))
 	}
 	if r.VerifyOutput != "" {
 		fmt.Printf("Verify Output:   %s\n", r.VerifyOutput)
@@ -1172,6 +1175,7 @@ func cmdServe(args []string) int {
 	trustUpstreamTLS := fs.Bool("trust-upstream-tls", false, "allow plain HTTP on an address that is not loopback: you vouch that a proxy in front ends TLS and that nothing else reaches the address")
 	agentUser := fs.String("agent-uid", "", "OS user (uid or name) that agents run as, to warn when this server shares it")
 	checkpointPath := fs.String("authority-checkpoint", "", "file outside the database, and outside its backups, that shows when the database was restored from a backup")
+	unsafeFsyncOff := fs.Bool("unsafe-allow-fsync-off", false, "start on a PostgreSQL server that runs with fsync=off, which can lose the record of calls that were sent (test databases only)")
 	rotateIncarnation := fs.Bool("rotate-incarnation", false, "begin a new authority incarnation at this start, also after a clean stop: every lease, approval token and awakeable from before ends")
 	acceptRestored := fs.Uint64("accept-restored-database", 0, "start once with a database that is behind its --authority-checkpoint; the value is in the error message")
 	allowShell := fs.Bool("allow-shell-actions", false, "let the HTTP approve, probe, repair and compensate routes execute configured shell actions on this host (NOT sandboxed; no credential isolation)")
@@ -1375,12 +1379,28 @@ func cmdServe(args []string) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	be, backendKind, err := store.OpenBackend(ctx, res.Dir, resolveDSNFlag(*dsnFlag))
+	limits, err := cfg.Limits()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 2
+	}
+	pg := store.PostgresOptions{AllowFsyncOff: *unsafeFsyncOff}
+	pg.Connections, pg.OperatorConnections = limits.Connections()
+	be, backendKind, err := store.OpenBackendWith(ctx, res.Dir, resolveDSNFlag(*dsnFlag), pg)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		return 1
 	}
 	defer func() { _ = be.Close() }()
+	if *unsafeFsyncOff {
+		fmt.Fprintln(notes, "warning: --unsafe-allow-fsync-off is on: a crash of the machine of PostgreSQL can lose the record of calls that were sent, and they can be sent again. It is for test databases only.")
+	}
+	for _, a := range anchors {
+		if err := notify.CheckAnchor(ctx, be, a); err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			return 1
+		}
+	}
 
 	if *checkpointPath != "" {
 		if err := outsideOf(res.Dir, *checkpointPath); err != nil {
@@ -1648,7 +1668,7 @@ func cmdTx(args []string) int {
 
 	switch sub {
 	case "begin":
-		s, err := coord.Begin(posID)
+		s, err := coord.Begin(context.Background(), posID)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "error: %v\n", err)
 			return 1
@@ -1656,7 +1676,7 @@ func cmdTx(args []string) int {
 		fmt.Printf("Started saga %s (state=%s)\n", s.TxID, s.State)
 		return 0
 	case "step":
-		err := coord.AddStep(posID, tx.Step{
+		err := coord.AddStep(context.Background(), posID, tx.Step{
 			ID:               *stepID,
 			Action:           *action,
 			DependsOn:        splitCSV(*depends),
@@ -1678,14 +1698,14 @@ func cmdTx(args []string) int {
 		fmt.Printf("Attached run %s to step %s of saga %s\n", *runID, *stepID, posID)
 		return 0
 	case "commit-step":
-		if err := coord.CommitStep(posID, *stepID, *runID); err != nil {
+		if err := coord.CommitStep(context.Background(), posID, *stepID, *runID); err != nil {
 			fmt.Fprintf(os.Stderr, "error: %v\n", err)
 			return 1
 		}
 		fmt.Printf("Committed step %s in saga %s\n", *stepID, posID)
 		return 0
 	case "commit":
-		if err := coord.CommitTx(posID); err != nil {
+		if err := coord.CommitTx(context.Background(), posID); err != nil {
 			fmt.Fprintf(os.Stderr, "error: %v\n", err)
 			return 1
 		}
@@ -1714,7 +1734,7 @@ func cmdTx(args []string) int {
 	case "resolve":
 		return txResolve(coord, be, id, posID, *stepID, *outcome, *reason, *txActor, *attemptID)
 	case "status":
-		s, err := coord.Get(posID)
+		s, err := coord.Get(context.Background(), posID)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "error: %v\n", err)
 			return 1
@@ -1723,7 +1743,7 @@ func cmdTx(args []string) int {
 		fmt.Println(string(b))
 		return 0
 	case "list":
-		sagas, err := coord.List()
+		sagas, err := coord.List(context.Background())
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "error: %v\n", err)
 			return 1
@@ -1779,9 +1799,9 @@ func cmdQuarantine(args []string) int {
 	al := airlock.NewWithBackend(be)
 	var rep *airlock.QuarantineReport
 	if *isTx {
-		rep, err = al.QuarantineTx(target, *reason)
+		rep, err = al.QuarantineTx(context.Background(), target, *reason)
 	} else {
-		rep, err = al.Quarantine(target, *reason)
+		rep, err = al.Quarantine(context.Background(), target, *reason)
 	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)

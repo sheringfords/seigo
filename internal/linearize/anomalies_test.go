@@ -336,7 +336,7 @@ func runMultiAgent(t *testing.T, b store.Backend, gated bool) []ev {
 				fmt.Sscan(run.Inputs["epoch"], &runEp)
 				var tok concurrency.FenceToken
 				for try := 0; try < 200; try++ {
-					if tok, err = fences.Acquire(res, run.ID, owner, 0, time.Minute); err == nil {
+					if tok, err = fences.Acquire(ctx, res, run.ID, owner, 0, time.Minute); err == nil {
 						break
 					}
 					time.Sleep(time.Millisecond)
@@ -365,7 +365,7 @@ func runMultiAgent(t *testing.T, b store.Backend, gated bool) []ev {
 							outcome = store.StateReported
 						}
 					}
-					_ = fences.Abort(tok)
+					_ = fences.Abort(ctx, tok)
 				}
 				run.State = outcome
 				_ = b.CompleteDispatchedRun(ctx, owner, gen, run)

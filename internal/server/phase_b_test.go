@@ -210,7 +210,7 @@ func TestPhaseBPolicyDriftRefusesApproval(t *testing.T) {
 // conflict (the test holds the persisted fence on the resource).
 func TestPhaseBPolicyDriftRefusesResumeAtDispatchGate(t *testing.T) {
 	e := newPhaseBEnv(t, map[string]config.TargetConfig{"payments": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}}})
-	tok, err := e.s.concurrency.Acquire("R", "test-holder", "test", 0, time.Minute)
+	tok, err := e.s.concurrency.Acquire(t.Context(), "R", "test-holder", "test", 0, time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -222,7 +222,7 @@ func TestPhaseBPolicyDriftRefusesResumeAtDispatchGate(t *testing.T) {
 	if run.State != store.StateRetryableConflict {
 		t.Fatalf("state %s", run.State)
 	}
-	if err := e.s.concurrency.Abort(tok); err != nil {
+	if err := e.s.concurrency.Abort(t.Context(), tok); err != nil {
 		t.Fatal(err)
 	}
 	e.setTarget("payments", func(tc *config.TargetConfig) {
@@ -509,7 +509,7 @@ func TestPhaseBAbandonedEpochMemoryExcluded(t *testing.T) {
 		t.Fatalf("before rollback: %d %q", st, got)
 	}
 	// Tracker-only rollback: no memory fence is written.
-	if _, err := e.s.epochs.RollbackAndFork("m1", 1, "clean"); err != nil {
+	if _, err := e.s.epochs.RollbackAndFork(t.Context(), "m1", 1, "clean"); err != nil {
 		t.Fatal(err)
 	}
 	if got := query(); strings.Contains(got, "m1-e2") || !strings.Contains(got, "m1-e1") {

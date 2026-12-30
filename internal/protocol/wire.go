@@ -83,8 +83,13 @@ const (
 	HeaderAnsweredBy   = "X-Seigo-Answered-By"
 	AnsweredByTarget   = "target"
 	HeaderFenceWarning = "X-Seigo-Fence-Warning"
-	HeaderDeduplicated = "X-Seigo-Deduplicated"
-	HeaderReconciled   = "X-Seigo-Reconciled"
+	// HeaderSettlementWarning is NotRecorded on the answer of a target that reported
+	// success when Seigo could not store that. The effect took place. The run stays open
+	// or becomes UNCERTAIN, and the same key is not sent again until it is reconciled.
+	HeaderSettlementWarning = "X-Seigo-Settlement-Warning"
+	NotRecorded             = "not_recorded"
+	HeaderDeduplicated      = "X-Seigo-Deduplicated"
+	HeaderReconciled        = "X-Seigo-Reconciled"
 
 	// MCP Streamable-HTTP transport headers that proxies and shims must
 	// preserve end to end.

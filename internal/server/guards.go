@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -233,7 +234,7 @@ func (s *Server) handleTxCommit(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if err := s.txCoord.CommitTx(saga.TxID); err != nil {
+	if err := s.txCoord.CommitTx(r.Context(), saga.TxID); err != nil {
 		writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error()})
 		return
 	}
@@ -299,9 +300,9 @@ func (s *Server) handleLeaseIssue(w http.ResponseWriter, r *http.Request) {
 	}
 	spec.ID = scopeTenantID(tenant, lease.NewID())
 	if req.ParentLease != nil {
-		issued, err = s.leases.Attenuate(req.ParentLease, spec)
+		issued, err = s.leases.Attenuate(r.Context(), req.ParentLease, spec)
 	} else {
-		issued, err = s.leases.Issue(spec)
+		issued, err = s.leases.Issue(r.Context(), spec)
 	}
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
@@ -319,7 +320,7 @@ func (s *Server) handleLeaseRevoke(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if err := s.leases.Revoke(id); err != nil {
+	if err := s.leases.Revoke(r.Context(), id); err != nil {
 		s.internalError(w, "revoke the lease", err, nil)
 		return
 	}
@@ -351,7 +352,7 @@ func (s *Server) handleEpochStart(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	st, err := s.epochs.StartSession(session)
+	st, err := s.epochs.StartSession(r.Context(), session)
 	if err != nil {
 		writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error()})
 		return
@@ -395,7 +396,7 @@ func (s *Server) handleEpochAdvance(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer release()
-	cp, err := s.epochs.Advance(session)
+	cp, err := s.epochs.Advance(r.Context(), session)
 	if err != nil {
 		writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error()})
 		return
@@ -452,7 +453,7 @@ func (s *Server) handleEpochRecordApproval(w http.ResponseWriter, r *http.Reques
 		writeJSON(w, status, map[string]any{"error": err.Error()})
 		return
 	}
-	if err := s.epochs.RecordApproval(session, req.ApprovalID, req.Epoch, req.BranchID); err != nil {
+	if err := s.epochs.RecordApproval(r.Context(), session, req.ApprovalID, req.Epoch, req.BranchID); err != nil {
 		writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error()})
 		return
 	}
@@ -522,9 +523,17 @@ func (s *Server) handleEpochRollback(w http.ResponseWriter, r *http.Request) {
 		s.internalError(w, "abandon the epoch", err, nil)
 		return
 	}
-	st, err := s.epochs.RollbackAndFork(session, req.ToEpoch, req.NewBranch)
+	// The epoch is given up, so the fork follows also when the caller has gone.
+	fork, cancel := store.Detached(r.Context())
+	defer cancel()
+	st, err := s.epochs.RollbackAndFork(fork, session, req.ToEpoch, req.NewBranch)
 	if err != nil {
-		_ = s.clearMemoryRollback(r.Context(), rollbackKey)
+		if fork.Err() != nil || errors.Is(err, context.DeadlineExceeded) {
+			// It may be stored. The sweep looks, and rolls the memory back if it is.
+			s.internalError(w, "fork the epoch", err, nil)
+			return
+		}
+		_ = s.clearMemoryRollback(fork, rollbackKey)
 		writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error()})
 		return
 	}
@@ -558,6 +567,6 @@ func (s *Server) handleConcurrencyStatus(w http.ResponseWriter, r *http.Request)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"resource_key": key,
-		"version":      s.concurrency.Version(guard.LockKey(s.boundTenant(principal), key)),
+		"version":      s.concurrency.Version(r.Context(), guard.LockKey(s.boundTenant(principal), key)),
 	})
 }

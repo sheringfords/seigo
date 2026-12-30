@@ -22,6 +22,7 @@ import (
 //	retries      runs.retry_count
 //	disposition  runs.reconciliation_disposition (succeeded: CONFIRMED_PRESENT;
 //	             failed, rolled_back: CONFIRMED_ABSENT)
+//	sent         runs.dispatch_spent
 //	applied      the number of effects that the target counted
 //
 // The other variables are not in the row, because they belong to the network, to
@@ -124,6 +125,14 @@ func (e *explainer) next(now store.RunChange, first bool) error {
 	if now == was {
 		return nil // nothing that the spec knows about
 	}
+	if now.State == store.StateDispatched && !was.Used {
+		again := now
+		if again.Used = false; again == was {
+			e.seen = now
+			e.send()
+			return nil
+		}
+	}
 	act, worker := "", ""
 	switch edge := [2]string{was.State, now.State}; edge {
 	case [2]string{store.StatePending, store.StateDispatched}, [2]string{store.StateRetryableConflict, store.StateDispatched},
@@ -165,18 +174,26 @@ func (e *explainer) next(now store.RunChange, first bool) error {
 		if e.landed {
 			return fmt.Errorf("a failure is recorded and the target applied the run")
 		}
-		e.send()
+		if !e.sent { // also a call that the last gate refused, whose holder gives the claim up
+			if was.Generation > 1 {
+				return fmt.Errorf("a failure is recorded and nobody knows about the generations before")
+			}
+			e.do("LeaseRunsOut")
+			act = "ClaimUnused"
+			break
+		}
+		if !e.inFlight {
+			return fmt.Errorf("a failure is recorded and no answer came")
+		}
 		e.do("Reject")
 		e.inFlight = false
 		act, worker = "ReportFailure", was.Owner
 	case [2]string{store.StateDispatched, store.StateUncertain}:
-		// Whether the request left is not known, so it did: that allows more.
-		e.send()
-		if act = "LeaseExpire"; e.inFlight {
-			if was.Beats {
-				act = "HeartbeatTimeout" // the request stays in flight
-			} else {
-				e.giveUp()
+		// By whom it ended is not in the row. A request that is in flight stays there.
+		e.do("LeaseRunsOut")
+		if act = "LeaseExpire"; !e.sent {
+			if act = "ClaimUnused"; was.Generation <= 1 {
+				return fmt.Errorf("the outcome is unknown and nothing was ever sent")
 			}
 		}
 	case [2]string{store.StateUncertain, store.StateDispatched}:
@@ -190,6 +207,8 @@ func (e *explainer) next(now store.RunChange, first bool) error {
 		act, worker = "RetryUncertain", now.Owner
 		e.sent, e.landed = false, false
 	case [2]string{store.StateUncertain, store.StateReconciled}:
+		// A success that came after the claim had ended (LateSuccess) is explained as a
+		// probe that finds the effect, because the row does not say who knew it.
 		e.settle()
 		act = "ProbeCommitted"
 		if now.Disposition != "CONFIRMED_PRESENT" {
@@ -346,8 +365,9 @@ Act(t) ==
       [] t.a = "ShowEffect"         -> ShowEffect(t.r)
       [] t.a = "ReportSuccess"      -> ReportSuccess(t.w, t.r)
       [] t.a = "ReportFailure"      -> ReportFailure(t.w, t.r)
+      [] t.a = "LeaseRunsOut"       -> LeaseRunsOut(t.r)
       [] t.a = "LeaseExpire"        -> LeaseExpire(t.r)
-      [] t.a = "HeartbeatTimeout"   -> HeartbeatTimeout(t.r)
+      [] t.a = "ClaimUnused"        -> ClaimUnused(t.r)
       [] t.a = "RetryUncertain"     -> RetryUncertain(t.w, t.r)
       [] t.a = "ProbeCommitted"     -> ProbeCommitted(t.r)
       [] t.a = "ProbeAbsentDispose" -> ProbeAbsentDispose(t.r)

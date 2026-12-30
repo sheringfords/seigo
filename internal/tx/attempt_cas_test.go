@@ -26,18 +26,18 @@ func casSaga(t *testing.T) *Coordinator {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.Begin("tx"); err != nil {
+	if _, err := c.Begin(t.Context(), "tx"); err != nil {
 		t.Fatal(err)
 	}
 	for _, st := range []Step{
 		{ID: "a", Action: "a", CompensateAction: "undo-a"},
 		{ID: "b", Action: "b", CompensateAction: "undo-b", DependsOn: []string{"a"}},
 	} {
-		if err := c.AddStep("tx", st); err != nil {
+		if err := c.AddStep(t.Context(), "tx", st); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := c.CommitStep("tx", "a", "run-a"); err != nil {
+	if err := c.CommitStep(t.Context(), "tx", "a", "run-a"); err != nil {
 		t.Fatal(err)
 	}
 	return c
@@ -63,7 +63,7 @@ func TestStaleRepairCompletionRefused(t *testing.T) {
 			if !errors.Is(err, ErrStaleCompletion) {
 				t.Fatalf("late completion: %v, want ErrStaleCompletion", err)
 			}
-			s, _ := c.Get("tx")
+			s, _ := c.Get(ctx, "tx")
 			if st := s.Steps["a"]; st.State != StepCompensationFailed || st.CompAttempt != 2 {
 				t.Fatalf("late completion changed the step: %+v", st)
 			}
@@ -78,7 +78,7 @@ func TestStaleSagaCompensationCompletionRefused(t *testing.T) {
 			ctx := context.Background()
 			slow := func(context.Context, Step) error {
 				// The lease of the slow owner expires and another takes over.
-				if _, err := c.mutateSaga("tx", false, func(s *Saga) error {
+				if _, err := c.mutateSaga(ctx, "tx", false, func(s *Saga) error {
 					s.CompLeaseExpiresAt = time.Now().Add(-time.Second).UTC().Format(time.RFC3339Nano)
 					return nil
 				}); err != nil {
@@ -95,7 +95,7 @@ func TestStaleSagaCompensationCompletionRefused(t *testing.T) {
 			if _, err := c.FailStepAndCompensate(ctx, "tx", "b", "x", slow); !errors.Is(err, ErrStaleCompletion) {
 				t.Fatalf("late completion: %v, want ErrStaleCompletion", err)
 			}
-			s, _ := c.Get("tx")
+			s, _ := c.Get(ctx, "tx")
 			if s.State != StateAborted || s.Steps["a"].State != StepCompensationFailed {
 				t.Fatalf("late completion changed the saga: %s %+v", s.State, s.Steps["a"])
 			}
@@ -108,7 +108,7 @@ func TestCommitStepOnlyFromPending(t *testing.T) {
 	c := casSaga(t)
 	for _, state := range []string{StepFailed, StepCompensating, StepCompensated, StepCompensationUncertain, StepCompensationFailed} {
 		c.sagas["tx"].Steps["b"].State = state
-		if err := c.CommitStep("tx", "b", "run-b"); !errors.Is(err, ErrIllegalSagaTransition) {
+		if err := c.CommitStep(t.Context(), "tx", "b", "run-b"); !errors.Is(err, ErrIllegalSagaTransition) {
 			t.Fatalf("commit from %s: %v", state, err)
 		}
 		if got := c.sagas["tx"].Steps["b"]; got.State != state || got.RunID != "" {
@@ -116,7 +116,7 @@ func TestCommitStepOnlyFromPending(t *testing.T) {
 		}
 	}
 	c.sagas["tx"].Steps["b"].State = StepPending
-	if err := c.CommitStep("tx", "b", "run-b"); err != nil {
+	if err := c.CommitStep(t.Context(), "tx", "b", "run-b"); err != nil {
 		t.Fatalf("control: commit from PENDING: %v", err)
 	}
 }
@@ -152,7 +152,7 @@ func TestSagaCompensationNotRepeatedAfterUnknownOutcome(t *testing.T) {
 		if calls != 0 || (rep != nil && len(rep.CompensatedOrder) != 0) {
 			t.Fatalf("from %s: calls=%d err=%v report=%+v", state, calls, err, rep)
 		}
-		if s, _ := c.Get("tx"); s.Steps["a"].State != StepCompensationUncertain {
+		if s, _ := c.Get(t.Context(), "tx"); s.Steps["a"].State != StepCompensationUncertain {
 			t.Fatalf("from %s: step is %s", state, s.Steps["a"].State)
 		}
 		// Control: the same saga proceeds with an idempotent executor.
@@ -168,10 +168,10 @@ func TestAddStepIgnoresExecutionState(t *testing.T) {
 	policy := &StepPolicy{}
 	in := Step{ID: "c", Action: "c", DependsOn: []string{"a"}, CompensateAction: "undo-c", CompensateInputs: map[string]string{"k": "v"}, Policy: policy,
 		RunID: "forged", State: StepCommitted, CommitSeq: 9, CompAttempt: 9, CompAttemptID: "forged", ErrorSummary: "forged", Attempts: 9, Repaired: true}
-	if err := c.AddStep("tx", in); err != nil {
+	if err := c.AddStep(t.Context(), "tx", in); err != nil {
 		t.Fatal(err)
 	}
-	s, _ := c.Get("tx")
+	s, _ := c.Get(t.Context(), "tx")
 	want := Step{ID: "c", Action: "c", DependsOn: []string{"a"}, CompensateAction: "undo-c", CompensateInputs: map[string]string{"k": "v"}, Policy: policy, State: StepPending}
 	if got := *s.Steps["c"]; !reflect.DeepEqual(got, want) {
 		t.Fatalf("stored step %+v, want %+v", got, want)

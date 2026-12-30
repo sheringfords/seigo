@@ -29,22 +29,26 @@ var (
 // RunRecord represents a persisted durable Run in SQLite.
 type RunRecord struct {
 	// Malformed is set by ListOpenRuns when some column could not be read.
-	Malformed                 error `json:"-"`
-	ID                        string
-	TenantID                  string
-	PrincipalID               string
-	ActionName                string
-	IdempotencyKey            string
-	Inputs                    map[string]string
-	InputHash                 string
-	State                     string
-	DispatchPID               int
-	DispatchOwner             string
-	DispatchGeneration        int64
-	LeaseExpiresAt            string
-	CommandRendered           string
-	ExitCode                  *int
-	TargetOutput              string
+	Malformed          error `json:"-"`
+	ID                 string
+	TenantID           string
+	PrincipalID        string
+	ActionName         string
+	IdempotencyKey     string
+	Inputs             map[string]string
+	InputHash          string
+	State              string
+	DispatchPID        int
+	DispatchHost       string `json:"-"` // the ProcessSpace of DispatchPID
+	DispatchOwner      string
+	DispatchGeneration int64
+	LeaseExpiresAt     string
+	CommandRendered    string
+	ExitCode           *int
+	TargetOutput       string // the bytes of the answer
+	// TargetOutputEncoding is set where a run is shown to a person or a program:
+	// TargetOutput is what EncodeOutput made of it then.
+	TargetOutputEncoding      string `json:"target_output_encoding,omitempty"`
 	VerifyOutput              string
 	ErrorSummary              string
 	ReconciliationDisposition string
@@ -69,15 +73,29 @@ type RunRecord struct {
 
 // Store manages durable Runs and signed Events in embedded SQLite (WAL mode).
 type Store struct {
-	db  *sql.DB    // one connection, for writes
-	mu  sync.Mutex // held by the write transaction
-	rdb *sql.DB    // read-only connections
+	db  *sql.DB   // one connection, for writes
+	mu  writeLock // held by the write transaction
+	rdb *sql.DB   // read-only connections
 
 	poisonOnce sync.Once
 	poisoned   chan struct{} // closed when a sync has failed
 
 	testHookCommit func() error // nil outside tests: what COMMIT returns instead of committing
 }
+
+// writeLock is a mutex that is waited for no longer than ctx lasts.
+type writeLock chan struct{}
+
+func (l writeLock) lock(ctx context.Context) error {
+	select {
+	case l <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (l writeLock) unlock() { <-l }
 
 const maxSQLiteReaders = 8
 
@@ -127,7 +145,7 @@ func openSQLite(stateDir, synchronous string, migrate bool) (*Store, error) {
 	}
 	rdb.SetMaxOpenConns(maxSQLiteReaders)
 	rdb.SetMaxIdleConns(maxSQLiteReaders)
-	s := &Store{db: db, rdb: rdb, poisoned: make(chan struct{})}
+	s := &Store{db: db, rdb: rdb, mu: make(writeLock, 1), poisoned: make(chan struct{})}
 	if !migrate {
 		return s, nil
 	}
@@ -203,8 +221,10 @@ CREATE INDEX IF NOT EXISTS idx_events_run_seq ON events(run_id, seq ASC);
 // with bounded jittered retries on transient SQLITE_BUSY / SQLITE_LOCKED errors.
 func (s *Store) withImmediateTx(ctx context.Context, fn func(conn *sql.Conn) error) error {
 	return retryBusy(ctx, func() (err error) {
-		s.mu.Lock()
-		defer s.mu.Unlock()
+		if err := s.mu.lock(ctx); err != nil {
+			return err
+		}
+		defer s.mu.unlock()
 		if err := s.usable(); err != nil {
 			return err
 		}
@@ -293,18 +313,19 @@ func (s *Store) CreateRun(ctx context.Context, r RunRecord) error {
 	if tenantID == "" {
 		tenantID = "default"
 	}
+	output, encoding := EncodeOutput(r.TargetOutput)
 	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
 		_, err := conn.ExecContext(ctx, `
 INSERT INTO runs (
 	id, tenant_id, principal_id, action_name, idempotency_key, input_json, input_hash, state, dispatch_pid,
 	command_rendered, exit_code, target_output, verify_output, error_summary,
 	reconciliation_disposition, reconciliation_reason, reconciliation_actor, reconciled_at,
-	created_at, updated_at, semantic_snapshot, total_deadline_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+	created_at, updated_at, semantic_snapshot, total_deadline_at, target_output_encoding, dispatch_host
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			r.ID, tenantID, r.PrincipalID, r.ActionName, r.IdempotencyKey, string(inputJSON), r.InputHash, r.State, r.DispatchPID,
-			r.CommandRendered, r.ExitCode, r.TargetOutput, r.VerifyOutput, r.ErrorSummary,
-			r.ReconciliationDisposition, r.ReconciliationReason, r.ReconciliationActor, r.ReconciledAt,
-			r.CreatedAt, r.UpdatedAt, r.SemanticSnapshot, r.TotalDeadlineAt,
+			printable(r.CommandRendered), r.ExitCode, output, printable(r.VerifyOutput), printable(r.ErrorSummary),
+			r.ReconciliationDisposition, printable(r.ReconciliationReason), r.ReconciliationActor, r.ReconciledAt,
+			r.CreatedAt, r.UpdatedAt, r.SemanticSnapshot, r.TotalDeadlineAt, encoding, r.DispatchHost,
 		)
 		if err != nil {
 			return err
@@ -346,6 +367,7 @@ func (s *Store) createRunIfNotExists(ctx context.Context, r RunRecord, onCreated
 		tenantID = "default"
 	}
 	r.TenantID = tenantID
+	output, encoding := EncodeOutput(r.TargetOutput)
 	var result RunRecord
 	var created bool
 	err = s.withImmediateTx(ctx, func(conn *sql.Conn) error {
@@ -354,12 +376,12 @@ INSERT OR IGNORE INTO runs (
 	id, tenant_id, principal_id, action_name, idempotency_key, input_json, input_hash, state, dispatch_pid,
 	command_rendered, exit_code, target_output, verify_output, error_summary,
 	reconciliation_disposition, reconciliation_reason, reconciliation_actor, reconciled_at,
-	created_at, updated_at, semantic_snapshot, total_deadline_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+	created_at, updated_at, semantic_snapshot, total_deadline_at, target_output_encoding, dispatch_host
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			r.ID, tenantID, r.PrincipalID, r.ActionName, r.IdempotencyKey, string(inputJSON), r.InputHash, r.State, r.DispatchPID,
-			r.CommandRendered, r.ExitCode, r.TargetOutput, r.VerifyOutput, r.ErrorSummary,
-			r.ReconciliationDisposition, r.ReconciliationReason, r.ReconciliationActor, r.ReconciledAt,
-			r.CreatedAt, r.UpdatedAt, r.SemanticSnapshot, r.TotalDeadlineAt,
+			printable(r.CommandRendered), r.ExitCode, output, printable(r.VerifyOutput), printable(r.ErrorSummary),
+			r.ReconciliationDisposition, printable(r.ReconciliationReason), r.ReconciliationActor, r.ReconciledAt,
+			r.CreatedAt, r.UpdatedAt, r.SemanticSnapshot, r.TotalDeadlineAt, encoding, r.DispatchHost,
 		)
 		if err != nil {
 			return err
@@ -518,7 +540,7 @@ func (s *Store) TransitionWithEvent(ctx context.Context, id *proof.Identity, run
 UPDATE runs
 SET state = ?, dispatch_pid = 0, error_summary = ?, updated_at = ?
 WHERE id = ? AND state = ?`,
-			toState, errorSummary, updatedAt, runID, fromState,
+			toState, printable(errorSummary), updatedAt, runID, fromState,
 		)
 		if err != nil {
 			return err
@@ -558,6 +580,7 @@ func (s *Store) CompleteWithEvents(ctx context.Context, id *proof.Identity, owne
 	if err := CheckRunInvariants(r); err != nil {
 		return err
 	}
+	output, encoding := EncodeOutput(r.TargetOutput)
 	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
 		res, err := conn.ExecContext(ctx, `
 UPDATE runs SET
@@ -568,6 +591,7 @@ UPDATE runs SET
 	command_rendered = ?,
 	exit_code = ?,
 	target_output = ?,
+	target_output_encoding = ?,
 	verify_output = ?,
 	error_summary = ?,
 	reconciliation_disposition = ?,
@@ -576,8 +600,8 @@ UPDATE runs SET
 	reconciled_at = ?,
 	updated_at = ?
 WHERE id = ? AND state = 'DISPATCHED' AND dispatch_owner = ? AND dispatch_generation = ?`,
-			r.State, r.DispatchPID, r.CommandRendered, r.ExitCode, r.TargetOutput, r.VerifyOutput, r.ErrorSummary,
-			r.ReconciliationDisposition, r.ReconciliationReason, r.ReconciliationActor, r.ReconciledAt,
+			r.State, r.DispatchPID, printable(r.CommandRendered), r.ExitCode, output, encoding, printable(r.VerifyOutput), printable(r.ErrorSummary),
+			r.ReconciliationDisposition, printable(r.ReconciliationReason), r.ReconciliationActor, r.ReconciledAt,
 			r.UpdatedAt, r.ID, ownerID, generation,
 		)
 		if err != nil {
@@ -617,6 +641,7 @@ func (s *Store) UpdateRun(ctx context.Context, r RunRecord) error {
 		return err
 	}
 	allowed := statesAllowedBefore(r.State)
+	output, encoding := EncodeOutput(r.TargetOutput)
 	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
 		res, err := conn.ExecContext(ctx, `
 UPDATE runs SET
@@ -625,6 +650,7 @@ UPDATE runs SET
 	command_rendered = ?,
 	exit_code = ?,
 	target_output = ?,
+	target_output_encoding = ?,
 	verify_output = ?,
 	error_summary = ?,
 	reconciliation_disposition = ?,
@@ -634,8 +660,8 @@ UPDATE runs SET
 	updated_at = ?
 WHERE id = ? AND state IN (`+sqlPlaceholders(len(allowed))+`)`,
 			append([]any{
-				r.State, r.DispatchPID, r.CommandRendered, r.ExitCode, r.TargetOutput, r.VerifyOutput, r.ErrorSummary,
-				r.ReconciliationDisposition, r.ReconciliationReason, r.ReconciliationActor, r.ReconciledAt,
+				r.State, r.DispatchPID, printable(r.CommandRendered), r.ExitCode, output, encoding, printable(r.VerifyOutput), printable(r.ErrorSummary),
+				r.ReconciliationDisposition, printable(r.ReconciliationReason), r.ReconciliationActor, r.ReconciledAt,
 				r.UpdatedAt, r.ID,
 			}, stringsToAny(allowed)...)...,
 		)
@@ -777,7 +803,7 @@ func (s *Store) Reconcile(ctx context.Context, id *proof.Identity, r RunRecord, 
 		result, err := conn.ExecContext(ctx, `UPDATE runs SET state = 'RECONCILED',
             reconciliation_disposition = ?, reconciliation_reason = ?, reconciliation_actor = ?,
             reconciled_at = ?, updated_at = ? WHERE id = ? AND state = 'UNCERTAIN'`,
-			r.ReconciliationDisposition, r.ReconciliationReason, r.ReconciliationActor, r.ReconciledAt, r.UpdatedAt, r.ID)
+			r.ReconciliationDisposition, printable(r.ReconciliationReason), r.ReconciliationActor, r.ReconciledAt, r.UpdatedAt, r.ID)
 		if err != nil {
 			return err
 		}
@@ -797,17 +823,19 @@ func (s *Store) Reconcile(ctx context.Context, id *proof.Identity, r RunRecord, 
 // probe evidence and a reconciled event in a single SQLite transaction.
 // Returns (true, nil) if this caller won the transition, or (false, nil) if
 // another caller already moved the run out of UNCERTAIN, or sent it again since r
-// was read: the probe says nothing about that later request.
+// was read: the probe says nothing about that later request. The answer of the target
+// in r is stored as well, because it can arrive after the run became UNCERTAIN.
 func (s *Store) AutoReconcile(ctx context.Context, id *proof.Identity, r RunRecord, probeEv, reconcileEv proof.Event) (bool, error) {
 	if err := checkReconciled(r); err != nil {
 		return false, err
 	}
 	var claimed bool
+	output, encoding := EncodeOutput(r.TargetOutput)
 	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
-		result, err := conn.ExecContext(ctx, `UPDATE runs SET state = 'RECONCILED',
+		result, err := conn.ExecContext(ctx, `UPDATE runs SET state = 'RECONCILED', exit_code = ?, target_output = ?, target_output_encoding = ?, verify_output = ?,
             reconciliation_disposition = ?, reconciliation_reason = ?, reconciliation_actor = ?,
             reconciled_at = ?, updated_at = ? WHERE id = ? AND state = 'UNCERTAIN' AND dispatch_generation = ?`,
-			r.ReconciliationDisposition, r.ReconciliationReason, r.ReconciliationActor, r.ReconciledAt, r.UpdatedAt, r.ID, r.DispatchGeneration)
+			r.ExitCode, output, encoding, printable(r.VerifyOutput), r.ReconciliationDisposition, printable(r.ReconciliationReason), r.ReconciliationActor, r.ReconciledAt, r.UpdatedAt, r.ID, r.DispatchGeneration)
 		if err != nil {
 			return err
 		}
@@ -834,30 +862,29 @@ func (s *Store) AutoReconcile(ctx context.Context, id *proof.Identity, r RunReco
 // ClaimAbsentRetry delegates to ClaimAbsentRetryLease with a PID-scoped owner and default lease.
 func (s *Store) ClaimAbsentRetry(ctx context.Context, id *proof.Identity, runID string, dispatchPID int, updatedAt string, maxRetries int, probeEv proof.Event) (bool, error) {
 	owner := fmt.Sprintf("pid-%d", dispatchPID)
-	leaseExp := time.Now().UTC().Add(60 * time.Second).Format(time.RFC3339Nano)
-	_, claimed, err := s.ClaimAbsentRetryLease(ctx, id, runID, owner, leaseExp, updatedAt, maxRetries, probeEv, Attempt{})
+	_, claimed, err := s.ClaimAbsentRetryLease(ctx, id, ClaimRequest{RunID: runID, Owner: owner, Lasts: time.Minute, Clock: time.Now(), UpdatedAt: updatedAt}, maxRetries, probeEv)
 	return claimed, err
 }
 
 // ClaimAbsentRetryLease atomically transitions an UNCERTAIN run back to DISPATCHED
 // for a single controlled retry with a fresh monotonic dispatch_generation and lease,
 // recording the signed probe_confirmed_absent event in the same transaction.
-func (s *Store) ClaimAbsentRetryLease(ctx context.Context, id *proof.Identity, runID, ownerID, leaseExpiresAt, updatedAt string, maxRetries int, probeEv proof.Event, at Attempt) (int64, bool, error) {
+func (s *Store) ClaimAbsentRetryLease(ctx context.Context, id *proof.Identity, c ClaimRequest, maxRetries int, probeEv proof.Event) (g Grant, claimed bool, err error) {
 	if err := ValidateRunTransition(StateUncertain, StateDispatched); err != nil {
-		return 0, false, err
+		return Grant{}, false, err
 	}
-	var (
-		gen     int64
-		claimed bool
-	)
-	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
-		if err := sqliteKeyOpen(ctx, conn, runID); err != nil {
+	err = s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		if err := sqliteKeyOpen(ctx, conn, c.RunID); err != nil {
+			return err
+		}
+		if g, err = c.grant(ctx, sqliteShadowTx{conn}); err != nil {
 			return err
 		}
 		result, err := conn.ExecContext(ctx, `
 UPDATE runs
 SET state = 'DISPATCHED',
     dispatch_pid = ?,
+    dispatch_host = ?,
     dispatch_owner = ?,
     dispatch_generation = dispatch_generation + 1,
     lease_expires_at = ?,
@@ -868,7 +895,7 @@ SET state = 'DISPATCHED',
     heartbeat_timeout_ms = ?,
     last_heartbeat_at = ''
 WHERE id = ? AND state = 'UNCERTAIN' AND retry_count < ?`,
-			os.Getpid(), ownerID, leaseExpiresAt, updatedAt, at.DeadlineAt, at.heartbeatMS(), runID, maxRetries,
+			os.Getpid(), ProcessSpace(), c.Owner, g.ExpiresAt, c.UpdatedAt, g.DeadlineAt, c.Attempt.heartbeatMS(), c.RunID, maxRetries,
 		)
 		if err != nil {
 			return err
@@ -881,7 +908,7 @@ WHERE id = ? AND state = 'UNCERTAIN' AND retry_count < ?`,
 			claimed = false
 			return nil
 		}
-		if err := conn.QueryRowContext(ctx, `SELECT dispatch_generation FROM runs WHERE id = ?`, runID).Scan(&gen); err != nil {
+		if err := conn.QueryRowContext(ctx, `SELECT dispatch_generation FROM runs WHERE id = ?`, c.RunID).Scan(&g.Generation); err != nil {
 			return err
 		}
 		if _, err := appendEvent(ctx, conn, id, probeEv); err != nil {
@@ -890,7 +917,7 @@ WHERE id = ? AND state = 'UNCERTAIN' AND retry_count < ?`,
 		claimed = true
 		return nil
 	})
-	return gen, claimed, err
+	return g, claimed && err == nil, err
 }
 
 func appendEvent(ctx context.Context, conn *sql.Conn, id *proof.Identity, ev proof.Event) (proof.Event, error) {
@@ -907,7 +934,7 @@ func appendEvent(ctx context.Context, conn *sql.Conn, id *proof.Identity, ev pro
 	ev.Seq = lastSeq + 1
 	ev.PreviousEventHash = lastHash
 
-	signed, err := id.SignEvent(ev)
+	signed, err := id.SignEvent(printableEvent(ev))
 	if err != nil {
 		return proof.Event{}, err
 	}
@@ -1081,7 +1108,8 @@ SELECT id, action_name, idempotency_key, input_json, input_hash, state, dispatch
        command_rendered, exit_code, target_output, verify_output, error_summary,
        reconciliation_disposition, reconciliation_reason, reconciliation_actor, reconciled_at,
        retry_count, created_at, updated_at, tenant_id, principal_id, semantic_snapshot,
-       attempt_deadline_at, total_deadline_at, heartbeat_timeout_ms, last_heartbeat_at
+       attempt_deadline_at, total_deadline_at, heartbeat_timeout_ms, last_heartbeat_at,
+       target_output_encoding, dispatch_host
 FROM runs`
 
 type rowScanner interface {
@@ -1099,7 +1127,7 @@ func scanRun(row rowScanner) (*RunRecord, error) {
 // scanRunRow returns what it could read of a malformed row with the error.
 func scanRunRow(row rowScanner) (*RunRecord, error) {
 	var r RunRecord
-	var inputJSON string
+	var inputJSON, encoding string
 	var exitCode sql.NullInt64
 	err := row.Scan(
 		&r.ID, &r.ActionName, &r.IdempotencyKey, &inputJSON, &r.InputHash, &r.State, &r.DispatchPID,
@@ -1108,6 +1136,7 @@ func scanRunRow(row rowScanner) (*RunRecord, error) {
 		&r.ReconciliationDisposition, &r.ReconciliationReason, &r.ReconciliationActor, &r.ReconciledAt,
 		&r.RetryCount, &r.CreatedAt, &r.UpdatedAt, &r.TenantID, &r.PrincipalID, &r.SemanticSnapshot,
 		&r.AttemptDeadlineAt, &r.TotalDeadlineAt, &r.HeartbeatTimeoutMS, &r.LastHeartbeatAt,
+		&encoding, &r.DispatchHost,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
@@ -1119,10 +1148,11 @@ func scanRunRow(row rowScanner) (*RunRecord, error) {
 		v := int(exitCode.Int64)
 		r.ExitCode = &v
 	}
-	inputs, err := decodeRunInputs(inputJSON)
-	if err != nil {
+	if r.Inputs, err = decodeRunInputs(inputJSON); err != nil {
 		return &r, err
 	}
-	r.Inputs = inputs
+	if r.TargetOutput, err = DecodeOutput(r.TargetOutput, encoding); err != nil {
+		return &r, err
+	}
 	return &r, nil
 }

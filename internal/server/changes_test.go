@@ -85,10 +85,10 @@ func TestChangesNonDefaultTenantSaga(t *testing.T) {
 	makeUncertain := func(tenant, bare string) string {
 		t.Helper()
 		scopedID := tenancy.Scope(tenant, bare)
-		if _, err := w.srv.txCoord.Begin(scopedID); err != nil {
+		if _, err := w.srv.txCoord.Begin(t.Context(), scopedID); err != nil {
 			t.Fatal(err)
 		}
-		if err := w.srv.txCoord.AddStep(scopedID, tx.Step{ID: "s1", Action: "refund", CompensateAction: "undo_refund"}); err != nil {
+		if err := w.srv.txCoord.AddStep(t.Context(), scopedID, tx.Step{ID: "s1", Action: "refund", CompensateAction: "undo_refund"}); err != nil {
 			t.Fatal(err)
 		}
 		raw, exists, err := w.srv.store.GetKV(t.Context(), "sagas", scopedID)
@@ -194,7 +194,7 @@ func TestChangesSagaReadAndDecodeErrors(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := w.srv.txCoord.Begin("tx-default-ok"); err != nil {
+		if _, err := w.srv.txCoord.Begin(t.Context(), "tx-default-ok"); err != nil {
 			t.Fatal(err)
 		}
 

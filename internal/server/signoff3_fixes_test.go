@@ -96,18 +96,18 @@ func TestWildcardQuarantineNeedsGlobalOperator(t *testing.T) {
 	ctx := context.Background()
 	healthy := func(after string) {
 		t.Helper()
-		if err := e.s.airlock.CheckAllowed("globex-worker", "", ""); err != nil {
+		if err := e.s.airlock.CheckAllowed(ctx, "globex-worker", "", ""); err != nil {
 			t.Fatalf("after %s: everyone is quarantined: %v", after, err)
 		}
 	}
 	for _, p := range []authPrincipal{{Principal: "*", Role: RoleAgent, Enforced: true}, {Principal: "*", Role: RoleOperator}} {
-		if _, err := (tenantQuarantiner{e.s, ctx, p}).Quarantine("*", "ifc"); err == nil {
+		if _, err := (tenantQuarantiner{e.s, p}).Quarantine(ctx, "*", "ifc"); err == nil {
 			t.Fatal(`automatic quarantine of a principal named "*" succeeded`)
 		}
 		healthy("automatic quarantine")
 	}
 	// Scaffolding: lineage recorded under an agent named "*".
-	if err := e.s.airlock.RecordProvenance("run-star", "*", "", ""); err != nil {
+	if err := e.s.airlock.RecordProvenance(ctx, "run-star", "*", "", ""); err != nil {
 		t.Fatal(err)
 	}
 	if st, out := e.req(t, http.MethodPost, "/v1/quarantine", "root-op", `{"target":"run-star"}`, nil); st != http.StatusOK {
@@ -141,7 +141,7 @@ func TestWildcardQuarantineNeedsGlobalOperator(t *testing.T) {
 	st, out := e.req(t, http.MethodPost, "/v1/quarantine", "acme-op", `{"target":" * "}`, nil)
 	wantDeny(t, st, out, "global_operator_required")
 	healthy("tenant operator")
-	if st, out := e.req(t, http.MethodPost, "/v1/quarantine", "root-op", `{"target":"*"}`, nil); st != http.StatusOK || e.s.airlock.CheckAllowed("globex-worker", "", "") == nil {
+	if st, out := e.req(t, http.MethodPost, "/v1/quarantine", "root-op", `{"target":"*"}`, nil); st != http.StatusOK || e.s.airlock.CheckAllowed(ctx, "globex-worker", "", "") == nil {
 		t.Fatalf("control: global operator: %d %v", st, out)
 	}
 }

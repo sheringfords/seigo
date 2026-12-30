@@ -57,7 +57,7 @@ func exercise(t *testing.T, a, b *Controller) {
 	if err = a.Release(ctx, first); err != nil {
 		t.Fatal(err)
 	}
-	if err = b.Validate(parent); err != nil {
+	if err = b.Validate(ctx, parent); err != nil {
 		t.Fatalf("stale release broke parent: %v", err)
 	}
 	if err = b.Release(ctx, parent); err != nil {
@@ -85,7 +85,7 @@ func TestAtomicAndExpired(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.Validate(l) == nil {
+	if c.Validate(ctx, l) == nil {
 		t.Fatal("expired valid")
 	}
 	_ = c.Release(ctx, l)

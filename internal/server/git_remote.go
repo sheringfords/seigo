@@ -129,7 +129,7 @@ func (s *Server) handleGit(w http.ResponseWriter, r *http.Request) {
 		fail(http.StatusForbidden, "only Git's smart HTTP protocol is served")
 		return
 	}
-	caller := s.shadowCaller(p)
+	caller := s.shadowCaller(r.Context(), p)
 	remote, err := s.shadow.GitRemote(r.Context(), caller, app)
 	if err != nil {
 		switch {

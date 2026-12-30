@@ -115,8 +115,8 @@ before the call is sent, in one statement that also checks the owner, the genera
 the action, the input hash and the incarnation of the store. A generation that was spent is refused, in
 the same process and after a restart. `internal/permit` is the only package that claims, and gives out a handle
 that nobody else can make. If the use fails and nobody else can have sent the call, the run becomes
-FAILED, or UNCERTAIN when an earlier generation was sent. The model does not have this
-step: it is a stricter form of its dispatch.
+FAILED, or UNCERTAIN when an earlier generation was sent. The same holds when the process
+ended before the use. In the model the use is `Send`, which sets `sent[r]` to `gen[r]`.
 
 ### 4.3 Rate-limit admission
 
@@ -146,32 +146,41 @@ An error of the inverse counts as "not applied" only if the executor says so
 (`ErrCompensationRejected`). Every other error leaves the step
 `COMPENSATION_UNCERTAIN`.
 
-### 4.5 Assumption A1: bounded delay
+### 4.5 Leases, clocks and pauses
 
-Without heartbeats, a dispatch lease never expires while a request it authorised is
-still in flight. Seigo implements A1 in three ways:
+A claim ends by the clock of the database, and a worker is slow, paused or has a clock of
+its own. The model has no clock. `LeaseRunsOut` can happen at any time and to any claim, also
+while its request is on the way, so it stands for each error of a clock and each pause.
+Three things follow:
 
-- lease TTL = transport timeout + 30 s;
-- a renewer cancels the request context on lease loss;
-- `LeaseExpire` requires `inflight = 0`.
+- `LeaseExpire` takes the run to `UNCERTAIN`, also while `inflight > 0`. The generation
+  fences the worker out, and `Quiescent` still counts the request.
+- `Send` needs a lease that has not run out (`SendsUnderALease`). The program checks
+  this in the transaction that uses the claim, by the clock of the database. The process
+  that sends renews the lease, and cancels its request when the last expiry passes
+  without a renewal, by its monotonic clock.
+- `ClaimUnused` takes a run whose claim ran out before it was used to `FAILED`, if no earlier
+  generation was sent. Otherwise the run is `UNCERTAIN` (`FailedFirstIsHarmless`).
 
-No safety invariant needs A1. `HeartbeatTimeout` ends a claim while `inflight > 0`: the
-worker is silent, and its request is still on the way. The run becomes `UNCERTAIN`, the
-generation fences the worker out, and `Quiescent` still counts the request. Expiry is a
-liveness signal and never evidence of absence. The quiescence window is therefore counted
-from the attempt timeout and not from the heartbeat timeout. No renewal and no heartbeat
-extends a lease beyond `attempt_deadline_at`.
+`LateSuccess` settles an `UNCERTAIN` run at the same generation, when the target reported
+success to the worker that lost its claim.
+
+Expiry is a liveness signal and never evidence of absence. The quiescence window is
+counted from the attempt timeout and not from the heartbeat timeout. No renewal and no
+heartbeat extends a lease beyond `attempt_deadline_at`.
 
 `ApprovalDeadlineExpire` takes a run from `AWAITING_APPROVAL` to `FAILED` at its total
 deadline. Nothing was sent for it, so nothing is uncertain. A claim that came first wins,
 because both are a CAS out of `AWAITING_APPROVAL`.
 
-Two more assumptions are about the target. **A2:** a probe sees an effect after a
-bounded time, so a probe that runs too early proves nothing. **A3:** a target that
+Two assumptions remain. There was an A1, that a lease outlives its request, and nothing
+needs it any more. **A2:** a probe sees an effect after a bounded time, so a probe that
+runs too early proves nothing. That time also covers a worker that is paused between the
+use of its claim and the first byte. **A3:** a target that
 dedupes forgets a key only after its stated retention, and Seigo repeats a call
 without a probe only within that.
 
-When A1 cannot be guaranteed (for example, a target that queues requests), the
+When A2 cannot be guaranteed (for example, a target that queues requests), the
 target itself must check the fencing token or the `Idempotency-Key`. RFC-002
 defines that boundary.
 
@@ -185,6 +194,8 @@ defines that boundary.
 | One run, one saga step | `StepRunInjective` | Two steps, of one saga or of two, never cite the same Run |
 | No surplus compensation | `CompensationsLeqEffects` | `∀r`: the number of steps citing `r` whose compensation started is ≤ `applied[r]` |
 | Monotonic lease ownership | `MonotonicLeaseOwnership`, `LeaseMonotonic` | Generations only grow. Each generation has a unique holder. The recorded owner holds the current generation |
+| Sending under a lease | `SendsUnderALease` | A request leaves only under a lease that has not run out |
+| A failure that hides nothing | `FailedFirstIsHarmless` | A run that is `FAILED` after at most one claim has no effect at the target, and nothing of it can still arrive |
 | Terminal immutability | `TerminalImmutability`, `TerminalStutters` | A terminal Run never changes state again |
 | Rate-limit admission | `RateLimitAdmission` | `Cardinality(admitted) ≤ RateLimit` |
 | Bounded retry | `BoundedRetry` | Controlled retries ≤ `MaxRetries` |

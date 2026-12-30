@@ -135,11 +135,11 @@ func TestNoSilentStateDivergenceOnStoreError(t *testing.T) {
 			}
 			f.breaks(broken)
 			m := lease.NewManagerWithBackend(id, f)
-			if err := m.Revoke("lease_other"); !errors.Is(err, errDisk) {
+			if err := m.Revoke(t.Context(), "lease_other"); !errors.Is(err, errDisk) {
 				t.Errorf("%s fails: %v", broken, err)
 			}
 			f.breaks("")
-			_ = m.Revoke("lease_other") // there is none; the move is complete now
+			_ = m.Revoke(t.Context(), "lease_other") // there is none; the move is complete now
 			row, ok, err := f.GetLease(t.Context(), l.ID)
 			if err != nil || !ok || !row.Revoked || row.UsedCalls != 3 {
 				t.Errorf("%s failed once: the lease is %+v %v %v", broken, row, ok, err)
@@ -155,14 +155,14 @@ func TestNoSilentStateDivergenceOnStoreError(t *testing.T) {
 		putKV(t, f, "airlock", "state", map[string]any{"quarantined_agents": map[string]string{"mallory": "test"}})
 		f.breaks("write airlock")
 		a := airlock.NewWithBackend(f)
-		if err := a.Check(airlock.Subject{AgentID: "alice"}); !errors.Is(err, errDisk) && !strings.Contains(err.Error(), errDisk.Error()) {
+		if err := a.Check(t.Context(), airlock.Subject{AgentID: "alice"}); !errors.Is(err, errDisk) && !strings.Contains(err.Error(), errDisk.Error()) {
 			t.Errorf("the move did not finish, and Check says %v", err)
 		}
 		f.breaks("")
-		if err := a.Check(airlock.Subject{AgentID: "alice"}); err != nil {
+		if err := a.Check(t.Context(), airlock.Subject{AgentID: "alice"}); err != nil {
 			t.Error(err)
 		}
-		if err := a.Check(airlock.Subject{AgentID: "mallory"}); !errors.Is(err, airlock.ErrQuarantined) {
+		if err := a.Check(t.Context(), airlock.Subject{AgentID: "mallory"}); !errors.Is(err, airlock.ErrQuarantined) {
 			t.Errorf("mallory: %v", err)
 		}
 	})
@@ -174,7 +174,7 @@ func TestNoSilentStateDivergenceOnStoreError(t *testing.T) {
 			t.Fatal(err)
 		}
 		f.breaks("quarantine")
-		if err := a.Check(airlock.Subject{ParentRunID: "parent", RunID: "child"}); !errors.Is(err, airlock.ErrQuarantined) || !errors.Is(err, errDisk) {
+		if err := a.Check(t.Context(), airlock.Subject{ParentRunID: "parent", RunID: "child"}); !errors.Is(err, airlock.ErrQuarantined) || !errors.Is(err, errDisk) {
 			t.Errorf("%v", err)
 		}
 	})
@@ -284,5 +284,53 @@ func TestNoSilentStateDivergenceOnStoreError(t *testing.T) {
 				t.Errorf("%v %s", h, body)
 			}
 		})
+	}
+}
+
+// slowFork is a store whose write of an epoch is stored, but not answered in time.
+type slowFork struct {
+	*store.Store
+	slow bool
+}
+
+func (f *slowFork) UpdateKV(ctx context.Context, namespace, key string, fn func([]byte, bool) ([]byte, error)) error {
+	err := f.Store.UpdateKV(ctx, namespace, key, fn)
+	if err == nil && f.slow && namespace == "checkpoint_epochs" {
+		return context.DeadlineExceeded
+	}
+	return err
+}
+
+// If nobody knows whether the fork of a rollback is stored, the memory of the epochs
+// that were given up is still rolled back later.
+func TestRollbackThatIsNotAnsweredIsRecovered(t *testing.T) {
+	st, err := store.OpenTestCopy(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	be := &slowFork{Store: st}
+	s := v07Server(t, Options{Store: be})
+	ts := httptest.NewServer(s)
+	defer ts.Close()
+	post := func(path string, body any, want int) {
+		t.Helper()
+		if code, _, raw := v07Request(t, ts.Client(), ts.URL, "POST", path, "operator-test-token", body, nil); code != want {
+			t.Fatalf("%s: %d %s", path, code, raw)
+		}
+	}
+	post("/v1/epochs/start", map[string]any{"session_id": "s"}, 201)
+	post("/v1/epochs/advance", map[string]any{"session_id": "s"}, 200)
+	be.slow = true
+	post("/v1/epochs/rollback", map[string]any{"session_id": "s", "to_epoch": 1}, 500)
+	be.slow = false
+	if left, err := st.ListKV(t.Context(), "server_memory_rollbacks"); err != nil || len(left) != 1 {
+		t.Fatalf("%v, %v: the rollback of the memory is forgotten", left, err)
+	}
+	if err := s.recoverMemoryRollbacks(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if left, err := st.ListKV(t.Context(), "server_memory_rollbacks"); err != nil || len(left) != 0 {
+		t.Fatalf("%v, %v: the rollback of the memory is not finished", left, err)
 	}
 }

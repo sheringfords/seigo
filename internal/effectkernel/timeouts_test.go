@@ -28,8 +28,8 @@ func (a *absent) Probe(context.Context, reconcile.ProbeRequest) reconcile.ProbeR
 }
 
 // A worker that stops its heartbeats loses its claim while its request is still on the
-// way. Its late answer changes nothing, and nothing is sent again before the whole
-// quiescence window of the attempt has passed.
+// way. If its late answer is not a success it changes nothing, and nothing is sent again
+// before the whole quiescence window of the attempt has passed.
 func TestSilentWorkerIsFencedOut(t *testing.T) {
 	store.OnEachTestBackend(t, func(t *testing.T, open func() store.Backend) {
 		ctx, be, id := context.Background(), open(), testIdentity(t)
@@ -48,12 +48,13 @@ func TestSilentWorkerIsFencedOut(t *testing.T) {
 		}
 		call.after = func() { // the target has the request, and the worker is silent
 			seen["with a heartbeat"] = later(time.Second).State
+			store.AgeClaim(t, be, runOf(t, be, "silent").ID, 3*time.Second)
 			run := later(3 * time.Second)
 			seen["silent"] = run.State
 			// 34s after the claim ended, longer than the heartbeat timeout by far.
 			seen["in the window"] = later(37 * time.Second).State
 		}
-		out := k.Submit(ctx, propose(k, "silent", call))
+		out := k.Submit(ctx, propose(k, "silent", &brokenCall{*call, func(_ *Terms, r *Report) { *r = Report{State: store.StateFailed, Reason: "refused"} }}))
 		if want := map[string]string{"with a heartbeat": store.StateDispatched, "silent": store.StateUncertain, "in the window": store.StateUncertain}; !maps.Equal(seen, want) {
 			t.Fatalf("%v, want %v", seen, want)
 		}
@@ -84,6 +85,60 @@ func TestSilentWorkerIsFencedOut(t *testing.T) {
 	})
 }
 
+// The target did what it was asked, and its answer came after the claim had ended. The
+// answer is not thrown away: the run waits for somebody who knows the outcome of this
+// generation. Once the run was sent again it is not about that any more.
+func TestLateSuccessSettlesTheUncertainRun(t *testing.T) {
+	store.OnEachTestBackend(t, func(t *testing.T, open func() store.Backend) {
+		ctx, be, id := context.Background(), open(), testIdentity(t)
+		for name, c := range map[string]struct {
+			after       func(k *Kernel, run store.RunRecord)
+			state, last string
+			unrecorded  bool
+		}{
+			"uncertain": {func(*Kernel, store.RunRecord) {}, store.StateReconciled, proof.EventReconciled, false},
+			"sent again": {func(k *Kernel, run store.RunRecord) {
+				if claim, err := permit.Retry(ctx, be, id, &run, k.lease(Terms{Timeout: time.Minute}, nil), 1, k.event(run, proof.EventProbeConfirmedAbsent, "test", Note{Summary: "absent"})); err != nil || claim == nil {
+					t.Fatal(claim, err)
+				}
+			}, store.StateDispatched, proof.EventProbeConfirmedAbsent, true},
+			"sent again, and nobody knows": {func(k *Kernel, run store.RunRecord) { unusedRetry(t, k, be, run.IdempotencyKey) },
+				store.StateUncertain, proof.EventUncertain, true},
+			"settled by a person": {func(k *Kernel, run store.RunRecord) {
+				run.State, run.ReconciliationDisposition, run.ReconciliationReason, run.ReconciliationActor = store.StateReconciled, store.DispositionFailed, "looked", "operator"
+				run.ReconciledAt = k.stamp()
+				if ok, err := be.AutoReconcile(ctx, id, run, k.event(run, proof.EventProbeConfirmedAbsent, "test", Note{Summary: "absent"}), k.event(run, proof.EventReconciled, "operator", Note{Summary: "looked"})); err != nil || !ok {
+					t.Fatal(ok, err)
+				}
+			}, store.StateReconciled, proof.EventReconciled, true},
+		} {
+			k, to := process(be, id, "one", 0), &target{}
+			call := &testCall{target: to, terms: Terms{Timeout: 30 * time.Second}}
+			call.after = func() {
+				run := runOf(t, be, name)
+				store.AgeClaim(t, be, run.ID, 2*time.Minute)
+				run = runOf(t, be, name)
+				if err := process(be, id, "two", 0).Recover(ctx, &run); err != nil || run.State != store.StateUncertain {
+					t.Fatalf("%s: the run is %s, %v", name, run.State, err)
+				}
+				c.after(k, runOf(t, be, name))
+			}
+			out := k.Submit(ctx, propose(k, name, call))
+			run := runOf(t, be, name)
+			// Whatever became of the record, the caller hears what the target said.
+			if out.Kind != Sent || out.Err != nil || out.Run.TargetOutput != `{"ok":true}` || (out.Unrecorded != nil) != c.unrecorded || to.calls() != 1 {
+				t.Errorf("%s: %+v, %d calls", name, out, to.calls())
+			}
+			if got := evidenceOf(t, be, id, run); run.State != c.state || got[len(got)-1] != c.last {
+				t.Errorf("%s: the run is %s with %v", name, run.State, got)
+			}
+			if !c.unrecorded && (run.DispatchGeneration != 1 || run.TargetOutput != `{"ok":true}` || run.ReconciliationDisposition != store.DispositionSucceeded || out.Run.State != run.State) {
+				t.Errorf("%s: %+v", name, run)
+			}
+		}
+	})
+}
+
 // The process that waits for the answer is no better than another one: the worker that
 // it waits for is silent. Without a heartbeat timeout it keeps its claim.
 func TestSilenceEndsTheClaimInItsOwnProcess(t *testing.T) {
@@ -95,6 +150,8 @@ func TestSilenceEndsTheClaimInItsOwnProcess(t *testing.T) {
 			call.after = func() {
 				self, run := process(be, id, "one", time.Minute), runOf(t, be, key)
 				self.Active = k.Active
+				store.AgeClaim(t, be, run.ID, 5*time.Second)
+				run = runOf(t, be, key)
 				if err := self.Recover(ctx, &run); err != nil || run.State != want {
 					t.Errorf("heartbeat timeout %s: the run is %s, %v", heartbeat, run.State, err)
 				}
@@ -114,19 +171,22 @@ func TestHeartbeatsKeepTheClaim(t *testing.T) {
 		call := &testCall{target: to, terms: Terms{Timeout: 5 * time.Second, Heartbeat: 2 * time.Second}}
 		call.after = func() {
 			run, start := runOf(t, be, "beats"), time.Now()
-			for after := time.Second; after < 30*time.Second; after += time.Second {
-				if _, err := be.RecordHeartbeat(ctx, store.Heartbeat{RunID: run.ID, Owner: "one", Generation: 1, Now: start.Add(after)}); err != nil {
-					t.Fatalf("after %s: %v", after, err)
-				}
-				if err := process(be, id, "two", after+time.Second/2).Recover(ctx, &run); err != nil || run.State != store.StateDispatched {
-					t.Fatalf("after %s the run is %s, %v", after, run.State, err)
-				}
-			}
 			deadline, err := time.Parse(time.RFC3339Nano, run.AttemptDeadlineAt)
 			if err != nil || deadline.Sub(start) > 5*time.Second+leaseSlack {
 				t.Errorf("the attempt ends at %s, %v", run.AttemptDeadlineAt, err)
 			}
-			if _, err := be.RecordHeartbeat(ctx, store.Heartbeat{RunID: run.ID, Owner: "one", Generation: 1, Now: deadline}); !errors.Is(err, store.ErrLeaseLost) {
+			for after := time.Second; after < 30*time.Second; after += time.Second {
+				store.AgeClaim(t, be, run.ID, time.Second)
+				if _, err := be.RecordHeartbeat(ctx, store.Heartbeat{RunID: run.ID, Owner: "one", Generation: 1, Now: time.Now()}); err != nil {
+					t.Fatalf("after %s: %v", after, err)
+				}
+				run = runOf(t, be, "beats")
+				if err := process(be, id, "two", time.Second/2).Recover(ctx, &run); err != nil || run.State != store.StateDispatched {
+					t.Fatalf("after %s the run is %s, %v", after, run.State, err)
+				}
+			}
+			store.AgeClaim(t, be, run.ID, leaseSlack)
+			if _, err := be.RecordHeartbeat(ctx, store.Heartbeat{RunID: run.ID, Owner: "one", Generation: 1, Now: time.Now()}); !errors.Is(err, store.ErrLeaseLost) {
 				t.Errorf("a heartbeat after the attempt: %v", err)
 			}
 		}
@@ -212,10 +272,10 @@ type leaver struct {
 	during func()
 }
 
-func (l leaver) ClaimWithEvents(ctx context.Context, id *proof.Identity, c store.ClaimRequest) (int64, bool, error) {
+func (l leaver) ClaimWithEvents(ctx context.Context, id *proof.Identity, c store.ClaimRequest) (store.Grant, bool, error) {
 	l.during()
 	if err := ctx.Err(); err != nil {
-		return 0, false, err
+		return store.Grant{}, false, err
 	}
 	return l.Backend.ClaimWithEvents(ctx, id, c)
 }
@@ -265,9 +325,8 @@ func TestLeaseHasTheLimitsOfTheTerms(t *testing.T) {
 		{Terms{Timeout: 10 * time.Second, Heartbeat: 3 * time.Second}, 3 * time.Second, 40 * time.Second},
 	} {
 		l := k.lease(c.t, nil)
-		want := permit.Lease{Owner: "one", ExpiresAt: at.Add(c.lease).Format(time.RFC3339Nano), Now: k.stamp(),
-			Attempt: store.Attempt{DeadlineAt: at.Add(c.deadline).Format(time.RFC3339Nano), Heartbeat: c.t.Heartbeat}}
-		if l.Owner != want.Owner || l.ExpiresAt != want.ExpiresAt || l.Now != want.Now || l.Attempt != want.Attempt {
+		want := permit.Lease{Owner: "one", Lasts: c.lease, UpdatedAt: k.stamp(), Attempt: store.Attempt{Lasts: c.deadline, Heartbeat: c.t.Heartbeat}}
+		if l.Owner != want.Owner || l.Lasts != want.Lasts || l.UpdatedAt != want.UpdatedAt || l.Attempt != want.Attempt || !l.Clock().Equal(at) {
 			t.Errorf("%+v, want %+v", l, want)
 		}
 	}

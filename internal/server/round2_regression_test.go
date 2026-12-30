@@ -186,7 +186,7 @@ func TestRound2_C2_QuarantineSpoofing_ApprovalFencing_MandatoryGuards(t *testing
 	}
 
 	// 3. Approval dispatch MUST enforce persisted fencing on locked acct:42!
-	lockTok, err := srv.concurrency.Acquire("acct:42", "other-run", "other-agent", 0, time.Minute)
+	lockTok, err := srv.concurrency.Acquire(t.Context(), "acct:42", "other-run", "other-agent", 0, time.Minute)
 	if err != nil {
 		t.Fatalf("acquire lock: %v", err)
 	}
@@ -207,7 +207,7 @@ func TestRound2_C2_QuarantineSpoofing_ApprovalFencing_MandatoryGuards(t *testing
 	}
 
 	// Release lock -> approval now succeeds and propagates X-Seigo-Fence-Token upstream!
-	srv.concurrency.Abort(lockTok)
+	srv.concurrency.Abort(t.Context(), lockTok)
 	appOK, _ := doReq(http.MethodPost, "/v1/runs/"+gatedRunID+"/approve", "op-tok", nil, `{}`)
 	if appOK.StatusCode != http.StatusOK || upstreamCalls.Load() != 2 {
 		t.Fatalf("approval after lock release failed: status=%d upstream=%d", appOK.StatusCode, upstreamCalls.Load())
@@ -293,7 +293,7 @@ func TestRound2_H6_H7_H3_M6_PolicyNaN_TrailingJSON_MCPSSE_QueryRedaction(t *test
 	}
 
 	// H6: Unparsable lease amount ("5,000") MUST fail closed (403), never treated as 0.
-	l, err := srv.leases.Issue(lease.Lease{
+	l, err := srv.leases.Issue(t.Context(), lease.Lease{
 		AllowedActions: []string{"http:open:post:/pay"},
 		ResourcePrefix: "/pay",
 		MaxCalls:       5,
@@ -398,7 +398,7 @@ func TestRound2_C5_C1_M5_CLI_Proxy_Quarantine_LeaseLost_TxCLI(t *testing.T) {
 		},
 	}
 	eng := engine.New(cfg, st, id, dir)
-	if _, err := eng.Guards.Airlock.Quarantine("bad-cli-actor", "tainted"); err != nil {
+	if _, err := eng.Guards.Airlock.Quarantine(t.Context(), "bad-cli-actor", "tainted"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := eng.Run(context.Background(), engine.RunRequest{
@@ -418,7 +418,7 @@ func TestRound2_C5_C1_M5_CLI_Proxy_Quarantine_LeaseLost_TxCLI(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := eng.Guards.Airlock.Quarantine("bad-mcp-agent", "tainted mcp"); err != nil {
+	if _, err := eng.Guards.Airlock.Quarantine(t.Context(), "bad-mcp-agent", "tainted mcp"); err != nil {
 		t.Fatal(err)
 	}
 	var cIn bytes.Buffer
@@ -435,13 +435,13 @@ func TestRound2_C5_C1_M5_CLI_Proxy_Quarantine_LeaseLost_TxCLI(t *testing.T) {
 
 	// 4. C1: Compensation timeout -> COMPENSATION_UNCERTAIN -> reconcile -> resume -> COMPENSATED!
 	coord := tx.NewCoordinatorWithBackend(id, st)
-	_, _ = coord.Begin("tx_c1_timeout")
-	_ = coord.AddStep("tx_c1_timeout", tx.Step{ID: "A", Action: "charge", CompensateAction: "slow_undo"})
+	_, _ = coord.Begin(t.Context(), "tx_c1_timeout")
+	_ = coord.AddStep(t.Context(), "tx_c1_timeout", tx.Step{ID: "A", Action: "charge", CompensateAction: "slow_undo"})
 	_ = st.CreateRun(context.Background(), store.RunRecord{
 		ID: "run_c1_a", ActionName: "charge", IdempotencyKey: "k_c1_a",
 		State: engine.StateReported, CreatedAt: now, UpdatedAt: now,
 	})
-	_ = coord.CommitStep("tx_c1_timeout", "A", "run_c1_a")
+	_ = coord.CommitStep(t.Context(), "tx_c1_timeout", "A", "run_c1_a")
 	rep1, err := coord.FailStepAndCompensate(context.Background(), "tx_c1_timeout", "B", "step B failed", tx.EngineCompensator(eng, "tx_c1_timeout"), tx.WithIdempotentCompensate())
 	if err != nil || rep1.FinalState != tx.StateCompensationUncertain {
 		t.Fatalf("expected COMPENSATION_UNCERTAIN on inverse timeout, got %+v err=%v", rep1, err)

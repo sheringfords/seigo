@@ -115,11 +115,20 @@ func TestEpochsOfAnotherHistory(t *testing.T) {
 	if n, err := PumpAudit(t.Context(), st, "siem", sink); err != nil || n != 3 {
 		t.Fatal(n, err)
 	}
+	if rec, _, err := CheckEpoch(t.Context(), st, 1); err != nil || rec.Root.Epoch != 1 {
+		t.Fatalf("%+v %v", rec, err)
+	}
+	if _, _, err := CheckEpoch(t.Context(), st, 2); !errors.Is(err, ErrRegressed) {
+		t.Errorf("an epoch that the store never had: %v", err)
+	}
 	if _, err := st.db.Exec(`DELETE FROM events WHERE seq = 3`); err != nil {
 		t.Fatal(err)
 	}
 	check := func(what string) {
 		t.Helper()
+		if _, _, err := CheckEpoch(t.Context(), st, 1); !errors.Is(err, ErrRegressed) {
+			t.Errorf("%s: the epoch counts as held: %v", what, err)
+		}
 		if _, _, err := CutEpochs(t.Context(), st, id, time.Now()); !errors.Is(err, ErrEpochLog) {
 			t.Errorf("%s: %v", what, err)
 		}

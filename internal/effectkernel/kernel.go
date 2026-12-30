@@ -218,6 +218,11 @@ type Outcome struct {
 	Token string
 	// Fence is why the lock could not be committed after a success.
 	Fence error
+	// Unrecorded is why the store does not say that a Sent call succeeded. The run in
+	// the store stays DISPATCHED or UNCERTAIN, and Run is what is known here.
+	Unrecorded error
+
+	applied bool // the target reported success, whatever Kind says
 }
 
 // Kernel has no state of its own, so a surface makes one for each request from what
@@ -236,6 +241,8 @@ type Kernel struct {
 	// differ only in simulations, which is what Simulated says.
 	Now, Wall func() time.Time
 	Simulated bool
+	// SettleWithin bounds the tries to record an outcome; 0 is the constant of that name.
+	SettleWithin time.Duration
 	// PendingStaleAfter is after what time an unclaimed run was left behind.
 	PendingStaleAfter time.Duration
 
@@ -313,7 +320,7 @@ func (k *Kernel) Submit(ctx context.Context, p *Proposal) Outcome {
 		unknown.ID = ""
 		return Outcome{Kind: GuardRefused, Run: unknown, Terms: p.Call.Terms(p.Run), Err: err}
 	}
-	defer locks.Release()
+	defer locks.Release(ctx)
 	if d := p.Call.Terms(p.Run).TotalDeadline; d > 0 {
 		p.Run.TotalDeadlineAt = k.now().Add(d).Format(store.DeadlineTime)
 	}
@@ -327,7 +334,7 @@ func (k *Kernel) Submit(ctx context.Context, p *Proposal) Outcome {
 	if !created {
 		// Another call with the key was faster. What becomes of its run takes locks of
 		// its own, and would wait for these.
-		locks.Release()
+		locks.Release(ctx)
 		if p.Match != nil {
 			if err := p.Match(ctx, run); err != nil {
 				return Outcome{Kind: Mismatched, Run: run, Err: err}

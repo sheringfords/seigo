@@ -371,7 +371,7 @@ func leasedServer(t *testing.T, target config.TargetConfig, action, prefix strin
 	s := v07Server(t, Options{Config: &config.Config{Version: 1, Targets: map[string]config.TargetConfig{"pay": target}}})
 	ts := httptest.NewServer(s)
 	t.Cleanup(ts.Close)
-	l, err := s.leases.Issue(lease.Lease{AllowedActions: []string{action}, ResourcePrefix: prefix, MaxCalls: 3,
+	l, err := s.leases.Issue(context.Background(), lease.Lease{AllowedActions: []string{action}, ResourcePrefix: prefix, MaxCalls: 3,
 		ExpiresAt: time.Now().Add(time.Hour).UTC().Format(time.RFC3339Nano)})
 	if err != nil {
 		t.Fatal(err)
@@ -446,7 +446,7 @@ func TestApprovedRunKeepsItsResource(t *testing.T) {
 	var s *Server
 	var fenced atomic.Bool
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, err := s.guards.Concurrency.Acquire(guard.LockKey("default", "effect:/charge"), "other", "other", 0, time.Minute)
+		_, err := s.guards.Concurrency.Acquire(t.Context(), guard.LockKey("default", "effect:/charge"), "other", "other", 0, time.Minute)
 		fenced.Store(err != nil)
 	}))
 	defer upstream.Close()
@@ -489,7 +489,7 @@ func TestLeaseScopeIsWhatTheCallTouches(t *testing.T) {
 				ts := httptest.NewServer(s)
 				defer ts.Close()
 				l.AllowedActions, l.MaxCalls, l.ExpiresAt = []string{route.action}, 3, time.Now().Add(time.Hour).UTC().Format(time.RFC3339Nano)
-				issued, err := s.leases.Issue(l)
+				issued, err := s.leases.Issue(t.Context(), l)
 				if err != nil {
 					t.Fatal(err)
 				}

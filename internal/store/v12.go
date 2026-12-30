@@ -297,7 +297,7 @@ func (p *PostgresStore) claimOutbox(ctx context.Context, is, nowUTC, claimToken 
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+	defer rollback(ctx, tx)
 	rows, err := tx.Query(ctx, `
 		WITH due AS MATERIALIZED (
 			SELECT id AS due_id FROM webhook_outbox

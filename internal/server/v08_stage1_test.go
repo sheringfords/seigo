@@ -59,10 +59,10 @@ func TestV08PendingMemoryRollbackTargetEpochPreventsOverFence(t *testing.T) {
 	s := v07DurableServer(t, Options{})
 	ctx := context.Background()
 
-	if _, err := s.epochs.StartSession("s-target"); err != nil {
+	if _, err := s.epochs.StartSession(ctx, "s-target"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.epochs.Advance("s-target"); err != nil {
+	if _, err := s.epochs.Advance(ctx, "s-target"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.memory.Write(ctx, memory.Entry{
@@ -71,7 +71,7 @@ func TestV08PendingMemoryRollbackTargetEpochPreventsOverFence(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.epochs.Advance("s-target"); err != nil {
+	if _, err := s.epochs.Advance(ctx, "s-target"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.memory.Write(ctx, memory.Entry{
@@ -89,7 +89,7 @@ func TestV08PendingMemoryRollbackTargetEpochPreventsOverFence(t *testing.T) {
 	if _, _, err := s.prepareMemoryRollback(ctx, "s-target", 2); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.epochs.RollbackAndFork("s-target", 2, "fork-2"); err != nil {
+	if _, err := s.epochs.RollbackAndFork(ctx, "s-target", 2, "fork-2"); err != nil {
 		t.Fatal(err)
 	}
 

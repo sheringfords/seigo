@@ -64,13 +64,34 @@ func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"status": "ok"})
 }
 
+// ofOperators reports whether a request has the connections that the store keeps for
+// operators once it is authenticated: health checks, approvals by webhook, and what
+// an operator does except calls to a target, which are the work of agents.
+func ofOperators(path string, operator bool) bool {
+	switch path {
+	case "/v1/health", "/metrics", "/v1/webhooks/callback":
+		return true
+	}
+	for _, prefix := range []string{"/proxy/", "/mcp/", "/v1/effects/", "/v1/shadow/"} {
+		if strings.HasPrefix(path, prefix) {
+			return false
+		}
+	}
+	return operator
+}
+
 // Authenticate once per request: helpers must not consume the same DPoP jti twice.
 // Proof targets use the configured public origin; forwarded headers are untrusted.
 func (s *Server) authenticateRequest(w http.ResponseWriter, r *http.Request) (*http.Request, bool) {
 	if r.URL.Path == "/healthz" {
 		return r, true
 	}
-	p, ok := s.authenticateIdentity(r)
+	// Who asks is not known yet, and an operator must not wait for agents to be known. A
+	// look at a token takes a connection for a moment only.
+	p, ok := s.authenticateIdentity(r.WithContext(store.ForOperators(r.Context())))
+	if ofOperators(r.URL.Path, ok && p.Role == RoleOperator) {
+		r = r.WithContext(store.ForOperators(r.Context()))
+	}
 	// Revoked-principal replay denial (T07): fail closed BEFORE any proxy
 	// execution, idempotent replay, or cache read.
 	if ok && p.Enforced && p.Principal != "" && r.URL.Path != "/v1/webhooks/callback" {
@@ -310,11 +331,11 @@ func (s *Server) memoryAccess(r *http.Request) (memory.Access, bool) {
 	}
 	var epochValidator func(ctx context.Context, principal, sessionID, branchID string, ep uint64) error
 	if s.epochs != nil {
-		epochValidator = func(_ context.Context, _ string, sessionID, branchID string, ep uint64) error {
+		epochValidator = func(ctx context.Context, _ string, sessionID, branchID string, ep uint64) error {
 			if strings.TrimSpace(sessionID) == "" {
 				return epoch.ErrUnknownSession
 			}
-			return s.epochs.ValidateCall(sessionID, ep, branchID, "")
+			return s.epochs.ValidateCall(ctx, sessionID, ep, branchID, "")
 		}
 	}
 	tenant := s.boundTenant(p)
@@ -638,7 +659,7 @@ func (s *Server) enforceGitIntent(w http.ResponseWriter, r *http.Request, p auth
 				}
 			}
 		}
-		if !covered || s.gitFence.Validate(&l) != nil {
+		if !covered || s.gitFence.Validate(r.Context(), &l) != nil {
 			writeJSON(w, 403, map[string]any{"error": "invalid git intent lease"})
 			return func() {}, false
 		}
@@ -650,7 +671,7 @@ func (s *Server) enforceGitIntent(w http.ResponseWriter, r *http.Request, p auth
 		return func() {}, false
 	}
 	return func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 2*time.Second)
 		defer cancel()
 		s.releaseGitFence(ctx, l)
 	}, true
@@ -659,6 +680,8 @@ func (s *Server) enforceGitIntent(w http.ResponseWriter, r *http.Request, p auth
 // releaseGitFence gives a scope back that the caller does not know of. If the store
 // does not take it, pushes to the scope wait until it expires.
 func (s *Server) releaseGitFence(ctx context.Context, l *gitfence.Lease) {
+	ctx, cancel := store.Detached(ctx)
+	defer cancel()
 	if err := s.gitFence.Release(ctx, l); err != nil {
 		s.log.Warn("a Git scope could not be given back", "scopes", strings.Join(l.Scopes, " "), "error", err)
 	}
@@ -689,7 +712,7 @@ func (s *Server) forwardCachedPassthrough(w http.ResponseWriter, r *http.Request
 	epoch, err := strconv.ParseUint(r.Header.Get("X-Seigo-Epoch"), 10, 64)
 	// Caching is opt-in through a valid server-tracked checkpoint; no unscoped
 	// responses or arbitrary caller epoch claims can seed the cache.
-	if !ok || !p.Enforced || session == "" || err != nil || s.epochs.ValidateCall(session, epoch, r.Header.Get("X-Seigo-Branch-Id"), "") != nil {
+	if !ok || !p.Enforced || session == "" || err != nil || s.epochs.ValidateCall(r.Context(), session, epoch, r.Header.Get("X-Seigo-Branch-Id"), "") != nil {
 		forward(w)
 		return
 	}

@@ -265,9 +265,9 @@ func NewCoordinator(id *proof.Identity, stateDir string) (*Coordinator, error) {
 // that ends none of these runs can be claimed, whether it exists already or not.
 func (c *Coordinator) mutateSagaByRuns(ctx context.Context, txID string, fn func(s *Saga, facts RunFacts) error) (*Saga, error) {
 	if c.be == nil {
-		return c.mutateSaga(txID, false, func(s *Saga) error { return fn(s, nil) })
+		return c.mutateSaga(ctx, txID, false, func(s *Saga) error { return fn(s, nil) })
 	}
-	return c.mutateStored(txID, false, func(s *Saga, runs store.RunView) error {
+	return c.mutateStored(ctx, txID, false, func(s *Saga, runs store.RunView) error {
 		facts, err := factsOf(ctx, s, runs.RunByID, runs.RunByKey)
 		if err != nil {
 			return err
@@ -279,16 +279,25 @@ func (c *Coordinator) mutateSagaByRuns(ctx context.Context, txID string, fn func
 	})
 }
 
-func (c *Coordinator) mutateSaga(txID string, createOnly bool, fn func(*Saga) error) (*Saga, error) {
+// persist changes a stored saga around an effect: also when the caller has gone, and for
+// a limited time. If it fails, the lease of whoever compensates ends by itself, and a
+// step that was being undone counts as uncertain.
+func (c *Coordinator) persist(ctx context.Context, txID string, fn func(*Saga) error) (*Saga, error) {
+	ctx, cancel := store.Detached(ctx)
+	defer cancel()
+	return c.mutateSaga(ctx, txID, false, fn)
+}
+
+func (c *Coordinator) mutateSaga(ctx context.Context, txID string, createOnly bool, fn func(*Saga) error) (*Saga, error) {
 	if c.be != nil {
-		return c.mutateStored(txID, createOnly, func(s *Saga, _ store.RunView) error { return fn(s) })
+		return c.mutateStored(ctx, txID, createOnly, func(s *Saga, _ store.RunView) error { return fn(s) })
 	}
 	return c.mutateLocal(txID, createOnly, fn)
 }
 
-func (c *Coordinator) mutateStored(txID string, createOnly bool, change func(*Saga, store.RunView) error) (*Saga, error) {
+func (c *Coordinator) mutateStored(ctx context.Context, txID string, createOnly bool, change func(*Saga, store.RunView) error) (*Saga, error) {
 	var out Saga
-	err := c.be.UpdateKVWithRuns(context.Background(), kvNamespace, txID, func(runs store.RunView, cur []byte, exists bool) ([]byte, error) {
+	err := c.be.UpdateKVWithRuns(ctx, kvNamespace, txID, func(runs store.RunView, cur []byte, exists bool) ([]byte, error) {
 		fn := func(s *Saga) error { return change(s, runs) }
 		if createOnly {
 			if exists {
@@ -412,12 +421,12 @@ func (c *Coordinator) appendSigned(s *Saga, eventType, actor, summary string, de
 }
 
 // Begin starts a new multi-step saga transaction group.
-func (c *Coordinator) Begin(txID string) (*Saga, error) {
+func (c *Coordinator) Begin(ctx context.Context, txID string) (*Saga, error) {
 	txID = strings.TrimSpace(txID)
 	if txID == "" {
 		return nil, errors.New("tx_id is required")
 	}
-	return c.mutateSaga(txID, true, func(s *Saga) error {
+	return c.mutateSaga(ctx, txID, true, func(s *Saga) error {
 		now := nowUTC()
 		s.State = StateOpen
 		s.CreatedAt = now
@@ -427,7 +436,7 @@ func (c *Coordinator) Begin(txID string) (*Saga, error) {
 }
 
 // AddStep registers a step and its explicit depends_on edges in an open saga.
-func (c *Coordinator) AddStep(txID string, step Step) error {
+func (c *Coordinator) AddStep(ctx context.Context, txID string, step Step) error {
 	step.ID = strings.TrimSpace(step.ID)
 	if step.ID == "" {
 		return errors.New("step id is required")
@@ -464,7 +473,7 @@ func (c *Coordinator) AddStep(txID string, step Step) error {
 	if step.Effect == effectPivot && strings.TrimSpace(step.CompensateAction) != "" {
 		return fmt.Errorf("%w: pivot step %q is irreversible and cannot declare compensate_action", ErrPivotOrdering, step.ID)
 	}
-	_, err := c.mutateSaga(txID, false, func(s *Saga) error {
+	_, err := c.mutateSaga(ctx, txID, false, func(s *Saga) error {
 		if s.State != StateOpen {
 			return fmt.Errorf("%w: %s is %s", ErrTxClosed, txID, s.State)
 		}
@@ -546,7 +555,7 @@ func orderAroundPivot(s *Saga, step *Step) error {
 // are COMMITTED, preventing duplicate recommits, and validating runID (required,
 // committed/successful state, and matching action) when backed by store.Backend.
 // A run backs at most one step over all sagas (ErrRunAlreadyBound).
-func (c *Coordinator) CommitStep(txID, stepID, runID string) error {
+func (c *Coordinator) CommitStep(ctx context.Context, txID, stepID, runID string) error {
 	runID = strings.TrimSpace(runID)
 	var validatedRun *store.RunRecord
 	if c.be != nil {
@@ -554,7 +563,7 @@ func (c *Coordinator) CommitStep(txID, stepID, runID string) error {
 		if rid == "" {
 			return errors.New("run_id is required when saga coordinator is backed by store.Backend")
 		}
-		rec, err := c.be.GetRunByID(context.Background(), rid)
+		rec, err := c.be.GetRunByID(ctx, rid)
 		if err != nil {
 			return fmt.Errorf("validate run_id %q: %w", runID, err)
 		}
@@ -601,18 +610,18 @@ func (c *Coordinator) CommitStep(txID, stepID, runID string) error {
 		// leaves a binding that only this same step can use: nothing can be
 		// undone twice. The step is checked first, so that a call that could
 		// not commit does not use up the run.
-		s, err := c.Get(txID)
+		s, err := c.Get(ctx, txID)
 		if err != nil {
 			return err
 		}
 		if err := check(s); err != nil {
 			return err
 		}
-		if err := c.bindRun(runID, txID, stepID); err != nil {
+		if err := c.bindRun(ctx, runID, txID, stepID); err != nil {
 			return err
 		}
 	}
-	_, err := c.mutateSaga(txID, false, func(s *Saga) error {
+	_, err := c.mutateSaga(ctx, txID, false, func(s *Saga) error {
 		if err := check(s); err != nil {
 			return err
 		}
@@ -643,8 +652,8 @@ func (c *Coordinator) CommitStep(txID, stepID, runID string) error {
 }
 
 // CommitTx finalizes an OPEN saga once all registered steps are COMMITTED.
-func (c *Coordinator) CommitTx(txID string) error {
-	_, err := c.mutateSaga(txID, false, func(s *Saga) error {
+func (c *Coordinator) CommitTx(ctx context.Context, txID string) error {
+	_, err := c.mutateSaga(ctx, txID, false, func(s *Saga) error {
 		if s.State != StateOpen {
 			return fmt.Errorf("%w: %s is %s", ErrTxClosed, txID, s.State)
 		}
@@ -769,7 +778,7 @@ func (c *Coordinator) FailStepAndCompensate(ctx context.Context, txID, failedSte
 			held         bool
 		)
 		// 1. Durably persist COMPENSATING + attempt ID BEFORE external execution (no lock held during execFn!).
-		_, err := c.mutateSaga(txID, false, func(s *Saga) error {
+		_, err := c.persist(ctx, txID, func(s *Saga) error {
 			if s.CompOwner != compOwner {
 				return fmt.Errorf("%w: ownership lost on %s", ErrCompensationInProgress, txID)
 			}
@@ -824,7 +833,7 @@ func (c *Coordinator) FailStepAndCompensate(ctx context.Context, txID, failedSte
 			if isUncertain {
 				uncertain = true
 			}
-			if _, persistErr := c.mutateSaga(txID, false, func(s *Saga) error {
+			if _, persistErr := c.persist(ctx, txID, func(s *Saga) error {
 				st := s.Steps[stepID]
 				if err := checkCurrentAttempt(st, s.CompOwner, compOwner, stepSnapshot.CompAttemptID); err != nil {
 					return err
@@ -847,7 +856,7 @@ func (c *Coordinator) FailStepAndCompensate(ctx context.Context, txID, failedSte
 			break
 		}
 
-		_, err = c.mutateSaga(txID, false, func(s *Saga) error {
+		_, err = c.persist(ctx, txID, func(s *Saga) error {
 			st := s.Steps[stepID]
 			if err := checkCurrentAttempt(st, s.CompOwner, compOwner, stepSnapshot.CompAttemptID); err != nil {
 				return err
@@ -865,7 +874,7 @@ func (c *Coordinator) FailStepAndCompensate(ctx context.Context, txID, failedSte
 		report.CompensatedOrder = append(report.CompensatedOrder, stepID)
 	}
 
-	finalSaga, err := c.mutateSaga(txID, false, func(s *Saga) error {
+	finalSaga, err := c.persist(ctx, txID, func(s *Saga) error {
 		if s.CompOwner != compOwner {
 			return fmt.Errorf("%w: saga %s is no longer owned by %s", ErrStaleCompletion, txID, compOwner)
 		}
@@ -896,9 +905,9 @@ func (c *Coordinator) FailStepAndCompensate(ctx context.Context, txID, failedSte
 }
 
 // Get returns a snapshot of a saga by txID.
-func (c *Coordinator) Get(txID string) (*Saga, error) {
+func (c *Coordinator) Get(ctx context.Context, txID string) (*Saga, error) {
 	if c.be != nil {
-		cur, exists, err := c.be.GetKV(context.Background(), kvNamespace, txID)
+		cur, exists, err := c.be.GetKV(ctx, kvNamespace, txID)
 		if err != nil {
 			return nil, err
 		}
@@ -921,16 +930,16 @@ func (c *Coordinator) Get(txID string) (*Saga, error) {
 }
 
 // List returns all sagas sorted by txID.
-func (c *Coordinator) List() ([]*Saga, error) {
-	return c.ListFiltered(nil)
+func (c *Coordinator) List(ctx context.Context) ([]*Saga, error) {
+	return c.ListFiltered(ctx, nil)
 }
 
 // ListFiltered returns all sagas whose txID matches accept (or all sagas when
 // accept is nil), sorted by txID. Rows rejected by accept are not decoded, so
 // a corrupt record outside the caller's scope does not fail the caller's list.
-func (c *Coordinator) ListFiltered(accept func(txID string) bool) ([]*Saga, error) {
+func (c *Coordinator) ListFiltered(ctx context.Context, accept func(txID string) bool) ([]*Saga, error) {
 	if c.be != nil {
-		all, err := c.be.ListKV(context.Background(), kvNamespace)
+		all, err := c.be.ListKV(ctx, kvNamespace)
 		if err != nil {
 			return nil, fmt.Errorf("list sagas: %w", err)
 		}
@@ -970,8 +979,8 @@ func (c *Coordinator) ListFiltered(accept func(txID string) bool) ([]*Saga, erro
 }
 
 // VerifyProof verifies the Ed25519 hash-chained event log of a saga offline.
-func (c *Coordinator) VerifyProof(txID string) (*proof.VerifyResult, error) {
-	s, err := c.Get(txID)
+func (c *Coordinator) VerifyProof(ctx context.Context, txID string) (*proof.VerifyResult, error) {
+	s, err := c.Get(ctx, txID)
 	if err != nil {
 		return nil, err
 	}

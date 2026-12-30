@@ -104,6 +104,5 @@ func (s *Store) Clock(_ context.Context, own time.Time) (time.Time, error) { ret
 
 // Clock implements Backend on PostgreSQL.
 func (p *PostgresStore) Clock(ctx context.Context, _ time.Time) (now time.Time, err error) {
-	err = p.pool.QueryRow(ctx, `SELECT clock_timestamp()`).Scan(&now)
-	return now.UTC(), err
+	return pgShadowTx{p.pool}.now(ctx, now)
 }

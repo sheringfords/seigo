@@ -80,7 +80,7 @@ func runLine(t *testing.T, calls []*call, o concurrency.QueueOptions, tries int)
 					}
 					one.waited = time.Since(begun)
 					time.Sleep(one.takes)
-					if _, err := c.Commit(toks[0]); err != nil {
+					if _, err := c.Commit(t.Context(), toks[0]); err != nil {
 						t.Error(err)
 					}
 					one.ok = true
@@ -300,7 +300,7 @@ func TestControlPlaneLaneIsolationUnderSaturation(t *testing.T) {
 							return
 						}
 						time.Sleep(500 * time.Millisecond) // a slow target
-						_ = c.Abort(toks[0])
+						_ = c.Abort(ctx, toks[0])
 					}()
 					time.Sleep(exp(draws, 20*time.Millisecond))
 				}
@@ -496,7 +496,7 @@ func TestDST_CrashedHolderWakesTheFirstWaiter(t *testing.T) {
 			}
 		}
 		first.Kill()
-		if _, err := dying.Commit(dead[0]); !errors.Is(err, dst.ErrProcessKilled) {
+		if _, err := dying.Commit(t.Context(), dead[0]); !errors.Is(err, dst.ErrProcessKilled) {
 			t.Fatal(err)
 		}
 		next := func() turn {
@@ -518,15 +518,15 @@ func TestDST_CrashedHolderWakesTheFirstWaiter(t *testing.T) {
 			t.Fatalf("seed %d: after %s number %d with epoch %d; the lock lasted %s", seed, one.at, one.n, one.tok.FenceEpoch, ttl)
 		}
 		// Its store works again, and its token does not.
-		if _, err := stopped.Commit(dead[0]); !errors.Is(err, concurrency.ErrInvalidFence) {
+		if _, err := stopped.Commit(t.Context(), dead[0]); !errors.Is(err, concurrency.ErrInvalidFence) {
 			t.Fatalf("seed %d: the dead holder committed: %v", seed, err)
 		}
-		if err := stopped.Abort(dead[0]); err != nil || alive.ValidateFence(one.tok) != nil {
+		if err := stopped.Abort(t.Context(), dead[0]); err != nil || alive.ValidateFence(t.Context(), one.tok) != nil {
 			t.Fatalf("seed %d: the dead holder freed the lock of its successor: %v", seed, err)
 		}
 		epochs := []uint64{one.tok.FenceEpoch}
 		for held := one; len(epochs) < 3; {
-			if _, err := alive.Commit(held.tok); err != nil {
+			if _, err := alive.Commit(t.Context(), held.tok); err != nil {
 				t.Fatal(err)
 			}
 			held = next()

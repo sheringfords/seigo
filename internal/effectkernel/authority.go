@@ -22,8 +22,15 @@ import (
 // leaseSlack is what a claim lasts beyond the timeout of its call.
 const leaseSlack = 30 * time.Second
 
-// settleTime bounds the writes after a call. They do not end with the caller.
-const settleTime = 5 * time.Second
+// settleTime bounds one try to write the outcome of a call, and SettleWithin all of
+// them. They do not end with the caller. SettleWithin is less than leaseSlack, so that
+// the claim still holds when the last try begins.
+const (
+	settleTime   = 5 * time.Second
+	SettleWithin = 15 * time.Second
+	firstPause   = 50 * time.Millisecond
+	longestPause = 2 * time.Second
+)
 
 // claimTime bounds a claim, which goes on when its caller leaves.
 const claimTime = 10 * time.Second
@@ -40,10 +47,8 @@ func (t Terms) leaseTime() time.Duration {
 }
 
 func (k *Kernel) lease(t Terms, why []proof.Event) permit.Lease {
-	now := k.wall()
-	return permit.Lease{Owner: k.Owner, ExpiresAt: now.Add(t.leaseTime()).Format(time.RFC3339Nano), Now: k.stamp(),
-		Attempt: store.Attempt{DeadlineAt: now.Add(t.attemptTime()).Format(time.RFC3339Nano), Heartbeat: t.Heartbeat},
-		Signer:  k.Identity, Events: why}
+	return permit.Lease{Owner: k.Owner, Lasts: t.leaseTime(), Clock: k.wall, UpdatedAt: k.stamp(),
+		Attempt: store.Attempt{Lasts: t.attemptTime(), Heartbeat: t.Heartbeat}, Signer: k.Identity, Events: why}
 }
 
 // claimed runs claim, which goes on when the caller leaves in the middle of it. A
@@ -79,7 +84,7 @@ func (k *Kernel) claimAndSend(ctx context.Context, run store.RunRecord, call Cal
 	budget, err := k.ReserveBudget(ctx, run, *req, t)
 	if ctx.Err() != nil {
 		if err == nil {
-			k.settleBudget(run, budget, GivenUp)
+			k.settleBudget(ctx, run, budget, GivenUp)
 		}
 		return k.callerLeft(ctx, run, t)
 	}
@@ -97,7 +102,7 @@ func (k *Kernel) claimAndSend(ctx context.Context, run store.RunRecord, call Cal
 	// is not on record: a later quarantine of its parent would miss it.
 	req.Context = ctx
 	if err := k.Guards.RecordProvenance(run.ID, *req); err != nil {
-		k.settleBudget(run, budget, GivenUp)
+		k.settleBudget(ctx, run, budget, GivenUp)
 		if ctx.Err() != nil {
 			return k.callerLeft(ctx, run, t)
 		}
@@ -114,7 +119,7 @@ func (k *Kernel) claimAndSend(ctx context.Context, run store.RunRecord, call Cal
 	if claim == nil {
 		return k.notClaimed(ctx, from, t, budget, err)
 	}
-	k.settleBudget(run, budget, Claimed)
+	k.settleBudget(ctx, run, budget, Claimed)
 	return k.dispatch(ctx, run, claim, call, t, budget)
 }
 
@@ -122,22 +127,22 @@ func (k *Kernel) claimAndSend(ctx context.Context, run store.RunRecord, call Cal
 func (k *Kernel) notClaimed(ctx context.Context, run store.RunRecord, t Terms, b *Budget, why error) Outcome {
 	switch {
 	case why == nil: // somebody else was faster
-		k.settleBudget(run, b, GivenUp)
+		k.settleBudget(ctx, run, b, GivenUp)
 		return k.look(ctx, run, t)
 	case errors.Is(why, store.ErrCircuitFull): // the calls ahead may settle
-		if err := k.SettleBudget(b, GivenUp); err != nil {
+		if err := k.SettleBudget(ctx, b, GivenUp); err != nil {
 			why = fmt.Errorf("%w; %v", why, err)
 		}
 		out := k.pause(ctx, run, t, why)
 		out.Full = out.Kind == CircuitOpen
 		return out
 	case errors.Is(why, store.ErrKeyClosed):
-		k.settleBudget(run, b, GivenUp)
+		k.settleBudget(ctx, run, b, GivenUp)
 		return k.Refuse(ctx, run, t.Actor, sagaUndone())
 	}
 	// Nobody knows whether the claim is stored, so the lease stays charged. The
 	// same dispatch is not charged again.
-	k.settleBudget(run, b, NotApplied)
+	k.settleBudget(ctx, run, b, NotApplied)
 	return fault(run, "claim the run", why)
 }
 
@@ -157,11 +162,62 @@ func (k *Kernel) complete(ctx context.Context, run store.RunRecord, evs ...proof
 		return fmt.Errorf("%w: run %s has no dispatch lease (owner=%q generation=%d); refusing unfenced outcome write",
 			store.ErrLeaseLost, run.ID, run.DispatchOwner, run.DispatchGeneration)
 	}
-	if err := k.Store.CompleteWithEvents(ctx, k.Identity, run.DispatchOwner, run.DispatchGeneration, run, evs...); err != nil {
+	tries := 0
+	err := k.persist(ctx, func(ctx context.Context) error {
+		tries++
+		err := k.Store.CompleteWithEvents(ctx, k.Identity, run.DispatchOwner, run.DispatchGeneration, run, evs...)
+		if tries > 1 && errors.Is(err, store.ErrLeaseLost) && k.isStored(ctx, run) {
+			return nil // by a try whose answer was lost
+		}
+		return err
+	})
+	if err != nil {
 		return err
 	}
 	k.settled(ctx, run)
 	return nil
+}
+
+// persist repeats write until it succeeds, cannot succeed any more, or its time is
+// over. A database that restarts or fails over is back within seconds, and the outcome
+// of a call that was sent is known only here.
+func (k *Kernel) persist(ctx context.Context, write func(context.Context) error) error {
+	within := k.SettleWithin
+	if within <= 0 {
+		within = SettleWithin
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), within)
+	defer cancel()
+	for pause := firstPause; ; pause = min(2*pause, longestPause) {
+		try, done := context.WithTimeout(ctx, settleTime)
+		err := write(try)
+		done()
+		if err == nil || k.Simulated || final(err) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(pause):
+		}
+	}
+}
+
+// final reports whether the same write would fail again.
+func final(err error) bool {
+	for _, target := range []error{store.ErrLeaseLost, store.ErrNotFound, store.ErrIllegalTransition, store.ErrInvariantViolation, store.ErrPoisoned} {
+		if errors.Is(err, target) {
+			return true
+		}
+	}
+	return false
+}
+
+// isStored reports whether the store has the outcome of run as this process wrote it.
+func (k *Kernel) isStored(ctx context.Context, run store.RunRecord) bool {
+	now, err := k.Store.GetRunByID(ctx, run.ID)
+	return err == nil && now.DispatchGeneration == run.DispatchGeneration && now.State == run.State &&
+		now.UpdatedAt == run.UpdatedAt && now.TargetOutput == run.TargetOutput
 }
 
 func (k *Kernel) settled(ctx context.Context, run store.RunRecord) {
@@ -171,26 +227,34 @@ func (k *Kernel) settled(ctx context.Context, run store.RunRecord) {
 	}
 }
 
-// Abandoned reports whether nobody holds the DISPATCHED run any more. On local
-// SQLite an owner whose process is provably dead (SIGKILL) has given it up at
-// once. Otherwise the lease decides: the owner can be on another host, or be
-// another part of this process.
-func Abandoned(be store.Backend, run store.RunRecord, now time.Time) bool {
-	// The process that gave a worker its claim is not the one that holds it.
-	otherPID := run.DispatchPID > 0 && run.DispatchPID != os.Getpid() && !ofWorker(run)
-	if _, local := be.(*store.Store); local && otherPID && !processAlive(run.DispatchPID) {
-		return true
-	}
-	if run.LeaseExpiresAt != "" {
-		exp, err := time.Parse(time.RFC3339Nano, run.LeaseExpiresAt)
-		return err != nil || !now.Before(exp)
-	}
-	// A row of an older version has only the PID.
-	return !otherPID || !processAlive(run.DispatchPID)
+// holderGone reports whether the process that claimed run is known to have ended. A
+// PID says that only in the list of processes that it is from, so a claim of another
+// container on the same SQLite file ends with its lease. So does one that a worker
+// holds, whose process is not the one that made the claim.
+func (k *Kernel) holderGone(run store.RunRecord) bool {
+	_, local := k.Store.(*store.Store)
+	return local && !ofWorker(run) && run.DispatchPID > 0 && run.DispatchPID != os.Getpid() &&
+		run.DispatchHost != "" && run.DispatchHost == store.ProcessSpace() && !processAlive(run.DispatchPID)
 }
 
-func (k *Kernel) abandoned(run store.RunRecord) bool {
-	return run.State == store.StateDispatched && Abandoned(k.Store, run, k.wall())
+// abandoned reports whether nobody seems to hold the DISPATCHED run any more, by the
+// clock of the store. RecoverDispatch looks again when it ends the claim.
+func (k *Kernel) abandoned(ctx context.Context, run store.RunRecord) (bool, error) {
+	if run.State != store.StateDispatched {
+		return false, nil
+	}
+	if k.holderGone(run) {
+		return true, nil
+	}
+	if run.LeaseExpiresAt == "" { // a row of a version without leases
+		return run.DispatchPID <= 0 || run.DispatchPID == os.Getpid() || !processAlive(run.DispatchPID), nil
+	}
+	now, err := k.Store.Clock(ctx, k.wall())
+	if err != nil {
+		return false, err
+	}
+	exp, err := time.Parse(time.RFC3339Nano, run.LeaseExpiresAt)
+	return err != nil || !now.Before(exp), nil
 }
 
 func processAlive(pid int) bool {
@@ -201,22 +265,28 @@ func processAlive(pid int) bool {
 	return err == nil || errors.Is(err, syscall.EPERM)
 }
 
-// Recover marks a DISPATCHED run UNCERTAIN whose process is gone, or whose worker sent
-// no heartbeat in time: the call may have been sent, and nobody will say what became
-// of it. This says nothing about the request, which can still arrive: the quiescence
-// window begins now.
+// Recover ends the claim of a DISPATCHED run whose process is gone, or whose worker
+// sent no heartbeat in time. If the claim was never used, nothing was sent under it,
+// and the run ends as one whose call was refused before it left: see unsent. Otherwise
+// the call may have been sent and nobody will say what became of it, so the run becomes
+// UNCERTAIN. That says nothing about the request, which can still arrive: the
+// quiescence window begins now.
 func (k *Kernel) Recover(ctx context.Context, run *store.RunRecord) error {
 	beats := run.HeartbeatTimeoutMS > 0
-	if !k.abandoned(*run) || k.Active.Has(run.ID) && !beats {
+	if k.Active.Has(run.ID) && !beats {
 		return nil
+	}
+	if over, err := k.abandoned(ctx, *run); err != nil || !over {
+		return err
 	}
 	if beats { // the last heartbeat may be newer than this copy of the run
 		fresh, err := k.Store.GetRunByID(ctx, run.ID)
 		if err != nil {
 			return err
 		}
-		if *run = *fresh; !k.abandoned(*run) {
-			return nil
+		*run = *fresh
+		if over, err := k.abandoned(ctx, *run); err != nil || !over {
+			return err
 		}
 	}
 	pid, now := run.DispatchPID, k.stamp()
@@ -231,27 +301,41 @@ func (k *Kernel) Recover(ctx context.Context, run *store.RunRecord) error {
 		why = fmt.Sprintf("No heartbeat came within %s, so the claim of generation %d ended; the external effect is unknown", silence, run.DispatchGeneration)
 		details["recovery_reason"], details["heartbeat_timeout"], details["last_heartbeat_at"] = "heartbeat_timeout", silence.String(), run.LastHeartbeatAt
 	}
-	ev := k.event(*run, proof.EventUncertain, "seigo", Note{Summary: why + "; blind replay is blocked until reconciled", Details: details})
-	next := *run
-	next.State, next.DispatchPID, next.ErrorSummary, next.UpdatedAt = store.StateUncertain, 0, why, now
-	var ok bool
-	var err error
-	if run.DispatchOwner != "" && run.DispatchGeneration > 0 {
-		// Under the claim that was looked at, so that a newer one is left alone.
-		err = k.Store.CompleteWithEvents(ctx, k.Identity, run.DispatchOwner, run.DispatchGeneration, next, ev)
-		if ok = err == nil; errors.Is(err, store.ErrLeaseLost) {
-			err = nil
-		}
-	} else { // a row of an older version
-		ok, err = k.Store.TransitionWithEvent(ctx, k.Identity, run.ID, store.StateDispatched, store.StateUncertain, why, now, ev)
+	sent := store.Verdict{State: store.StateUncertain, Why: why,
+		Event: k.event(*run, proof.EventUncertain, "seigo", Note{Summary: why + "; blind replay is blocked until reconciled", Details: details})}
+	if run.DispatchOwner == "" || run.DispatchGeneration <= 0 { // a row of an older version
+		ok, err := k.Store.TransitionWithEvent(ctx, k.Identity, run.ID, store.StateDispatched, sent.State, why, now, sent.Event)
+		return k.recovered(ctx, run, sent, now, ok, err)
 	}
+	// The store decides, under the claim that was looked at, so that a newer one, a
+	// late heartbeat and a late use all win.
+	v, ok, err := k.Store.RecoverDispatch(ctx, k.Identity, store.Recovery{RunID: run.ID, Owner: run.DispatchOwner, Generation: run.DispatchGeneration,
+		Gone: k.holderGone(*run), Now: k.wall(), UpdatedAt: now, Sent: sent, Unsent: k.neverSent(*run, pid)})
+	return k.recovered(ctx, run, v, now, ok, err)
+}
+
+// neverSent is what becomes of a run whose process ended between the claim and its use.
+func (k *Kernel) neverSent(run store.RunRecord, pid int) store.Verdict {
+	state, note := unsent(run.DispatchGeneration)
+	why := fmt.Sprintf("%s (%s): the dispatching process (pid=%d) is gone or lost its claim before it used it, so nothing was sent under generation %d",
+		feedback.CodeClaimRefused, note, pid, run.DispatchGeneration)
+	details := map[string]any{"stale_dispatch_pid": pid, "recovery_reason": "claim_never_used", claimGeneration: run.DispatchGeneration}
+	kind := proof.EventFailed
+	if state == store.StateUncertain {
+		kind, details["reason"] = proof.EventUncertain, why
+	}
+	return store.Verdict{State: state, Why: why, Event: k.event(run, kind, "seigo", Note{Summary: why, Details: details})}
+}
+
+func (k *Kernel) recovered(ctx context.Context, run *store.RunRecord, v store.Verdict, now string, ok bool, err error) error {
 	if err != nil {
 		return fmt.Errorf("recover stale dispatched run: %w", err)
 	}
 	if ok {
-		*run = next
+		run.State, run.DispatchPID, run.ErrorSummary, run.UpdatedAt = v.State, 0, v.Why, now
+		run.DispatchOwner, run.LeaseExpiresAt = "", ""
 		k.Metrics.LeaseExpired()
-		k.reached(ctx, *run)
+		k.settled(ctx, *run)
 		return nil
 	}
 	fresh, err := k.Store.GetRunByID(ctx, run.ID)

@@ -402,7 +402,7 @@ func Local(ctx context.Context, be store.Backend, recent int) (*List, error) {
 	for _, s := range sessions {
 		cs = append(cs, FromSession(s))
 	}
-	sagas, err := tx.NewCoordinatorWithBackend(nil, be).List()
+	sagas, err := tx.NewCoordinatorWithBackend(nil, be).List(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -462,7 +462,7 @@ func Find(ctx context.Context, be store.Backend, id string) (*Detail, error) {
 	if !errors.Is(err, shadow.ErrNotFound) {
 		return nil, err
 	}
-	saga, err := tx.NewCoordinatorWithBackend(nil, be).Get(id)
+	saga, err := tx.NewCoordinatorWithBackend(nil, be).Get(ctx, id)
 	if errors.Is(err, tx.ErrTxNotFound) {
 		return nil, ErrNotFound
 	}

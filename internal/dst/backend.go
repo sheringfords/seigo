@@ -242,8 +242,8 @@ func (f *FaultyBackend) ClaimDispatchLease(ctx context.Context, runID, fromState
 	})
 }
 
-func (f *FaultyBackend) ClaimWithEvents(ctx context.Context, id *proof.Identity, c store.ClaimRequest) (int64, bool, error) {
-	return call2(f, "ClaimWithEvents", c.RunID, func() (int64, bool, error) { return f.inner.ClaimWithEvents(ctx, id, c) })
+func (f *FaultyBackend) ClaimWithEvents(ctx context.Context, id *proof.Identity, c store.ClaimRequest) (store.Grant, bool, error) {
+	return call2(f, "ClaimWithEvents", c.RunID, func() (store.Grant, bool, error) { return f.inner.ClaimWithEvents(ctx, id, c) })
 }
 
 func (f *FaultyBackend) UseDispatch(ctx context.Context, id *proof.Identity, u store.DispatchUse, evs ...proof.Event) error {
@@ -258,10 +258,12 @@ func (f *FaultyBackend) Clock(ctx context.Context, own time.Time) (time.Time, er
 	return f.inner.Clock(ctx, own)
 }
 
-func (f *FaultyBackend) RenewDispatchLease(ctx context.Context, runID, ownerID string, generation int64, leaseExpiresAt, updatedAt string) (bool, error) {
-	return call1(f, "RenewDispatchLease", runID, func() (bool, error) {
-		return f.inner.RenewDispatchLease(ctx, runID, ownerID, generation, leaseExpiresAt, updatedAt)
-	})
+func (f *FaultyBackend) RenewDispatchLease(ctx context.Context, r store.Renew) (time.Duration, bool, error) {
+	return call2(f, "RenewDispatchLease", r.RunID, func() (time.Duration, bool, error) { return f.inner.RenewDispatchLease(ctx, r) })
+}
+
+func (f *FaultyBackend) RecoverDispatch(ctx context.Context, id *proof.Identity, r store.Recovery) (store.Verdict, bool, error) {
+	return call2(f, "RecoverDispatch", r.RunID, func() (store.Verdict, bool, error) { return f.inner.RecoverDispatch(ctx, id, r) })
 }
 
 func (f *FaultyBackend) RecordHeartbeat(ctx context.Context, h store.Heartbeat) (store.Beat, error) {
@@ -358,9 +360,9 @@ func (f *FaultyBackend) ClaimAbsentRetry(ctx context.Context, id *proof.Identity
 	})
 }
 
-func (f *FaultyBackend) ClaimAbsentRetryLease(ctx context.Context, id *proof.Identity, runID, ownerID, leaseExpiresAt, updatedAt string, maxRetries int, probeEv proof.Event, at store.Attempt) (int64, bool, error) {
-	return call2(f, "ClaimAbsentRetryLease", runID, func() (int64, bool, error) {
-		return f.inner.ClaimAbsentRetryLease(ctx, id, runID, ownerID, leaseExpiresAt, updatedAt, maxRetries, probeEv, at)
+func (f *FaultyBackend) ClaimAbsentRetryLease(ctx context.Context, id *proof.Identity, c store.ClaimRequest, maxRetries int, probeEv proof.Event) (store.Grant, bool, error) {
+	return call2(f, "ClaimAbsentRetryLease", c.RunID, func() (store.Grant, bool, error) {
+		return f.inner.ClaimAbsentRetryLease(ctx, id, c, maxRetries, probeEv)
 	})
 }
 

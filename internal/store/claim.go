@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 
@@ -29,16 +30,42 @@ var ErrKeyClosed = errors.New("store: the operation key is closed: the saga of t
 
 // ClaimRequest is everything that a dispatch claim depends on.
 type ClaimRequest struct {
-	RunID     string
-	From      string // the state in which the run must be
-	Owner     string
-	ExpiresAt string
-	Now       string
+	RunID string
+	From  string // the state in which the run must be
+	Owner string
+	// Lasts is how long the lease lasts, from the claim on and by the clock of the
+	// store.
+	Lasts time.Duration
+	// Clock is the clock of the caller. Only SQLite uses it.
+	Clock     time.Time
+	UpdatedAt string
 	Limits    []CircuitLimit
 	Attempt   Attempt
 	// Events are the evidence that the run may be sent. They are stored with the
 	// claim or not at all.
 	Events []proof.Event
+
+	expiresAt string // of ClaimDispatchLease, whose caller names the time itself
+}
+
+// grant counts the times of a claim from now. A claim without a duration would be over
+// as soon as it is made, so it is refused.
+func (c ClaimRequest) grant(ctx context.Context, tx shadowTx) (g Grant, err error) {
+	if c.expiresAt != "" {
+		return Grant{ExpiresAt: c.expiresAt}, nil
+	}
+	if c.Lasts <= 0 {
+		return g, fmt.Errorf("store: the claim of run %s needs to last for some time", c.RunID)
+	}
+	now, err := tx.now(ctx, c.Clock)
+	if err != nil {
+		return g, err
+	}
+	g.ExpiresAt = now.Add(c.Lasts).Format(time.RFC3339Nano)
+	if c.Attempt.Lasts > 0 {
+		g.DeadlineAt = now.Add(c.Attempt.Lasts).Format(time.RFC3339Nano)
+	}
+	return g, nil
 }
 
 func (c ClaimRequest) check() error {
@@ -61,18 +88,17 @@ type RunView interface {
 
 // ClaimDispatchLease implements Backend.
 func (s *Store) ClaimDispatchLease(ctx context.Context, runID, fromState, ownerID, leaseExpiresAt, updatedAt string, limits ...CircuitLimit) (int64, bool, error) {
-	return s.ClaimWithEvents(ctx, nil, ClaimRequest{RunID: runID, From: fromState, Owner: ownerID, ExpiresAt: leaseExpiresAt, Now: updatedAt, Limits: limits})
+	g, ok, err := s.ClaimWithEvents(ctx, nil, ClaimRequest{RunID: runID, From: fromState, Owner: ownerID, expiresAt: leaseExpiresAt, UpdatedAt: updatedAt, Limits: limits})
+	return g.Generation, ok, err
 }
 
 // ClaimWithEvents implements Backend.
-func (s *Store) ClaimWithEvents(ctx context.Context, id *proof.Identity, c ClaimRequest) (int64, bool, error) {
+func (s *Store) ClaimWithEvents(ctx context.Context, id *proof.Identity, c ClaimRequest) (g Grant, claimed bool, err error) {
 	if err := c.check(); err != nil {
-		return 0, false, err
+		return Grant{}, false, err
 	}
-	var gen int64
-	var claimed bool
-	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
-		gen, claimed = 0, false
+	err = s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		claimed = false
 		var state string
 		if err := conn.QueryRowContext(ctx, `SELECT state FROM runs WHERE id = ?`, c.RunID).Scan(&state); errors.Is(err, sql.ErrNoRows) || err == nil && state != c.From {
 			return nil
@@ -89,10 +115,14 @@ func (s *Store) ClaimWithEvents(ctx context.Context, id *proof.Identity, c Claim
 		if err := checkCircuit(ctx, sqliteShadowTx{conn}, c.Limits, own); err != nil {
 			return err
 		}
+		if g, err = c.grant(ctx, sqliteShadowTx{conn}); err != nil {
+			return err
+		}
 		res, err := conn.ExecContext(ctx, `
 UPDATE runs
 SET state = 'DISPATCHED',
     dispatch_pid = ?,
+    dispatch_host = ?,
     dispatch_owner = ?,
     dispatch_generation = dispatch_generation + 1,
     lease_expires_at = ?,
@@ -101,7 +131,7 @@ SET state = 'DISPATCHED',
     heartbeat_timeout_ms = ?,
     last_heartbeat_at = ''
 WHERE id = ? AND state = ?`,
-			os.Getpid(), c.Owner, c.ExpiresAt, c.Now, c.Attempt.DeadlineAt, c.Attempt.heartbeatMS(), c.RunID, c.From,
+			os.Getpid(), ProcessSpace(), c.Owner, g.ExpiresAt, c.UpdatedAt, g.DeadlineAt, c.Attempt.heartbeatMS(), c.RunID, c.From,
 		)
 		if err != nil {
 			return err
@@ -109,7 +139,7 @@ WHERE id = ? AND state = ?`,
 		if n, _ := res.RowsAffected(); n != 1 {
 			return nil
 		}
-		if err := conn.QueryRowContext(ctx, `SELECT dispatch_generation FROM runs WHERE id = ?`, c.RunID).Scan(&gen); err != nil {
+		if err := conn.QueryRowContext(ctx, `SELECT dispatch_generation FROM runs WHERE id = ?`, c.RunID).Scan(&g.Generation); err != nil {
 			return err
 		}
 		for _, ev := range c.Events {
@@ -120,10 +150,10 @@ WHERE id = ? AND state = ?`,
 		claimed = true
 		return nil
 	})
-	if err != nil {
-		return 0, false, err
+	if err != nil || !claimed {
+		return Grant{}, false, err
 	}
-	return gen, claimed, nil
+	return g, true, nil
 }
 
 const keyClosedSQL = `SELECT COUNT(*) FROM kv_state WHERE namespace = '` + closedKeys + `' AND key = (SELECT idempotency_key FROM runs WHERE id = $1)`
@@ -147,27 +177,34 @@ func keyOpen(runID string, count func(*int) error) error {
 
 // ClaimDispatchLease implements Backend on PostgreSQL.
 func (p *PostgresStore) ClaimDispatchLease(ctx context.Context, runID, fromState, ownerID, leaseExpiresAt, updatedAt string, limits ...CircuitLimit) (int64, bool, error) {
-	return p.ClaimWithEvents(ctx, nil, ClaimRequest{RunID: runID, From: fromState, Owner: ownerID, ExpiresAt: leaseExpiresAt, Now: updatedAt, Limits: limits})
+	g, ok, err := p.ClaimWithEvents(ctx, nil, ClaimRequest{RunID: runID, From: fromState, Owner: ownerID, expiresAt: leaseExpiresAt, UpdatedAt: updatedAt, Limits: limits})
+	return g.Generation, ok, err
 }
 
 // ClaimWithEvents implements Backend on PostgreSQL.
-func (p *PostgresStore) ClaimWithEvents(ctx context.Context, id *proof.Identity, c ClaimRequest) (gen int64, claimed bool, err error) {
+func (p *PostgresStore) ClaimWithEvents(ctx context.Context, id *proof.Identity, c ClaimRequest) (g Grant, claimed bool, err error) {
 	if err := c.check(); err != nil {
-		return 0, false, err
+		return Grant{}, false, err
 	}
 	tx, err := p.beginClaim(ctx, c.RunID)
 	if err != nil {
-		return 0, false, err
+		return Grant{}, false, err
 	}
-	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+	defer rollback(ctx, tx)
 	for _, lock := range circuitLocks(c.Limits) {
 		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, lock); err != nil {
-			return 0, false, err
+			return Grant{}, false, err
 		}
+	}
+	// After the locks, which can take a while.
+	if g, err = c.grant(ctx, pgShadowTx{tx}); err != nil {
+		return Grant{}, false, err
 	}
 	err = tx.QueryRow(ctx, `
 UPDATE runs
 SET state = 'DISPATCHED',
+    dispatch_pid = $8,
+    dispatch_host = $9,
     dispatch_owner = $1,
     dispatch_generation = dispatch_generation + 1,
     lease_expires_at = $2,
@@ -177,27 +214,27 @@ SET state = 'DISPATCHED',
     last_heartbeat_at = ''
 WHERE id = $4 AND state = $5
 RETURNING dispatch_generation`,
-		c.Owner, c.ExpiresAt, c.Now, c.RunID, c.From, c.Attempt.DeadlineAt, c.Attempt.heartbeatMS(),
-	).Scan(&gen)
+		c.Owner, g.ExpiresAt, c.UpdatedAt, c.RunID, c.From, g.DeadlineAt, c.Attempt.heartbeatMS(), os.Getpid(), ProcessSpace(),
+	).Scan(&g.Generation)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return 0, false, nil
+		return Grant{}, false, nil
 	}
 	if err != nil {
-		return 0, false, err
+		return Grant{}, false, err
 	}
 	// The run itself is DISPATCHED now, so it is left out of the count.
 	if err := checkCircuit(ctx, pgShadowTx{tx}, c.Limits, 1); err != nil {
-		return 0, false, err
+		return Grant{}, false, err
 	}
 	for _, ev := range c.Events {
 		if _, err := pgAppendEvent(ctx, tx, id, ev); err != nil {
-			return 0, false, err
+			return Grant{}, false, err
 		}
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return 0, false, err
+		return Grant{}, false, err
 	}
-	return gen, true, nil
+	return g, true, nil
 }
 
 // pgLockKey is the transaction's lock of an operation key. READ COMMITTED: what
@@ -219,7 +256,7 @@ func (p *PostgresStore) beginClaim(ctx context.Context, runID string) (pgx.Tx, e
 		err = keyOpen(runID, func(n *int) error { return tx.QueryRow(ctx, keyClosedSQL, runID).Scan(n) })
 	}
 	if err != nil {
-		_ = tx.Rollback(context.WithoutCancel(ctx))
+		rollback(ctx, tx)
 		return nil, err
 	}
 	return tx, nil

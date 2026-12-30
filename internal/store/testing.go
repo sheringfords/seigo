@@ -141,3 +141,47 @@ func testSchema(t testing.TB, dsn string) string {
 	}
 	return dsn + sep + "search_path=" + schema
 }
+
+// AgeClaim makes the claim of a run d older, as if that much time had passed since:
+// the clock that counts can be that of a server. It works only in a test binary.
+func AgeClaim(t testing.TB, be Backend, runID string, d time.Duration) {
+	t.Helper()
+	ctx := context.Background()
+	run, err := be.GetRunByID(ctx, runID)
+	if err != nil || !testing.Testing() {
+		t.Fatal(err)
+	}
+	earlier := func(at string) string {
+		was, err := time.Parse(time.RFC3339Nano, at)
+		if err != nil {
+			return at
+		}
+		return was.Add(-d).UTC().Format(time.RFC3339Nano)
+	}
+	if err := be.(interface {
+		shadowWrite(context.Context, func(shadowTx) error) error
+	}).shadowWrite(ctx, func(tx shadowTx) error {
+		_, err := tx.exec(ctx, `UPDATE runs SET lease_expires_at = $1, attempt_deadline_at = $2 WHERE id = $3`, earlier(run.LeaseExpiresAt), earlier(run.AttemptDeadlineAt), runID)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// PassTime lets d pass for the clock of the store, after a test moved the clock of its
+// server by d. SQLite has that clock, and on PostgreSQL every open claim gets older.
+func PassTime(t testing.TB, be Backend, d time.Duration) {
+	t.Helper()
+	if _, own := be.(*Store); own {
+		return
+	}
+	runs, err := be.ListRuns(context.Background(), 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, run := range runs {
+		if run.State == StateDispatched {
+			AgeClaim(t, be, run.ID, d)
+		}
+	}
+}

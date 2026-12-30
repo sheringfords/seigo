@@ -127,6 +127,7 @@ comes from mTLS or the bearer principal (RFC-003 §4.4).
 | `X-Seigo-Effect` | Resolved RFC-002 class |
 | `X-Seigo-Receipt` | URL of the Execution Receipt (`/v1/runs/{id}/receipt`) |
 | `X-Seigo-Status` | On `/proxy/` and `/mcp/`, only if Seigo itself answers: its status, or the one that a JSON-RPC answer stands for (§3.2.1). A target cannot set it |
+| `X-Seigo-Settlement-Warning` | `not_recorded` on the success of a target that Seigo could not store. The effect took place, and the same key is not sent again |
 | `X-Seigo-Answered-By` | `target` on every other answer on `/proxy/` and `/mcp/`. A target cannot set it (§3.2.2) |
 
 Status mapping: `202` awaiting approval, `409` blocked blind replay / conflict

@@ -249,12 +249,12 @@ func (a *Airlock) mutate(ctx context.Context, fn func(ps *persistedState) error)
 	return nil
 }
 
-func (a *Airlock) loadReadOnly() (*persistedState, error) {
+func (a *Airlock) loadReadOnly(ctx context.Context) (*persistedState, error) {
 	if a.rel != nil {
-		return a.loadRelationalState(context.Background())
+		return a.loadRelationalState(ctx)
 	}
 	if a.be != nil {
-		cur, exists, err := a.be.GetKV(context.Background(), kvNamespace, kvStateKey)
+		cur, exists, err := a.be.GetKV(ctx, kvNamespace, kvStateKey)
 		if err != nil {
 			return nil, err
 		}
@@ -277,12 +277,7 @@ func (a *Airlock) loadReadOnly() (*persistedState, error) {
 }
 
 // RecordProvenance registers a swarm run's provenance edges (agent_id, parent_run_id, tx_id).
-func (a *Airlock) RecordProvenance(runID, agentID, parentRunID, txID string) error {
-	return a.RecordProvenanceContext(context.Background(), runID, agentID, parentRunID, txID)
-}
-
-// RecordProvenanceContext is RecordProvenance for work that ctx bounds.
-func (a *Airlock) RecordProvenanceContext(ctx context.Context, runID, agentID, parentRunID, txID string) error {
+func (a *Airlock) RecordProvenance(ctx context.Context, runID, agentID, parentRunID, txID string) error {
 	runID = strings.TrimSpace(runID)
 	agentID = strings.TrimSpace(agentID)
 	parentRunID = strings.TrimSpace(parentRunID)
@@ -360,8 +355,8 @@ func (l Limits) agent(id string) (bool, error) {
 // agent, then a recorded
 // run, then a transaction (recorded, or with the prefix tx: or tx_), then an
 // agent.
-func (a *Airlock) Resolve(target string) (Kind, error) {
-	ps, err := a.loadReadOnly()
+func (a *Airlock) Resolve(ctx context.Context, target string) (Kind, error) {
+	ps, err := a.loadReadOnly(ctx)
 	if err != nil {
 		return "", err
 	}
@@ -390,21 +385,21 @@ func resolveKind(ps *persistedState, target string) Kind {
 // agent, run or transaction ID, see Resolve), fencing ONLY the tainted worker
 // and its reachable downstream provenance subgraph while leaving healthy
 // unrelated branches intact.
-func (a *Airlock) Quarantine(target, reason string) (*QuarantineReport, error) {
-	return a.QuarantineWithin("", target, reason, Limits{})
+func (a *Airlock) Quarantine(ctx context.Context, target, reason string) (*QuarantineReport, error) {
+	return a.QuarantineWithin(ctx, "", target, reason, Limits{})
 }
 
 // QuarantineTx explicitly quarantines a transaction ID (including unprefixed unseen tx IDs
 // like "payroll-batch-7") along with any recorded runs/agents belonging to that tx and their
 // downstream provenance subgraphs.
-func (a *Airlock) QuarantineTx(txID, reason string) (*QuarantineReport, error) {
-	return a.QuarantineWithin(KindTx, txID, reason, Limits{})
+func (a *Airlock) QuarantineTx(ctx context.Context, txID, reason string) (*QuarantineReport, error) {
+	return a.QuarantineWithin(ctx, KindTx, txID, reason, Limits{})
 }
 
 // QuarantineWithin quarantines exactly the target of the given kind and those
 // of its recorded descendants that lim allows. The caller authorizes the
 // target itself. An empty kind is resolved (see Resolve).
-func (a *Airlock) QuarantineWithin(kind Kind, target, reason string, lim Limits) (*QuarantineReport, error) {
+func (a *Airlock) QuarantineWithin(ctx context.Context, kind Kind, target, reason string, lim Limits) (*QuarantineReport, error) {
 	target = strings.TrimSpace(target)
 	if target == "" {
 		return nil, errors.New("quarantine target (agent_id, run_id or tx_id) is required")
@@ -413,7 +408,6 @@ func (a *Airlock) QuarantineWithin(kind Kind, target, reason string, lim Limits)
 		reason = "quarantined by operator/airlock"
 	}
 	if a.rel != nil {
-		ctx := context.Background()
 		ps, err := a.loadRelationalState(ctx)
 		if err != nil {
 			return nil, err
@@ -437,7 +431,7 @@ func (a *Airlock) QuarantineWithin(kind Kind, target, reason string, lim Limits)
 		return report, nil
 	}
 	var report *QuarantineReport
-	err := a.mutate(context.Background(), func(ps *persistedState) (err error) {
+	err := a.mutate(ctx, func(ps *persistedState) (err error) {
 		report, err = computeQuarantine(ps, kind, target, reason, lim)
 		return err
 	})
@@ -547,19 +541,14 @@ type Subject struct {
 
 // CheckAllowed is Check for an ID that may be a run or a transaction: it is
 // compared with both. Use Check when the kind is known.
-func (a *Airlock) CheckAllowed(agentID, parentRunID, txOrRunID string) error {
-	return a.Check(Subject{AgentID: agentID, ParentRunID: parentRunID, RunID: txOrRunID, TxID: txOrRunID})
+func (a *Airlock) CheckAllowed(ctx context.Context, agentID, parentRunID, txOrRunID string) error {
+	return a.Check(ctx, Subject{AgentID: agentID, ParentRunID: parentRunID, RunID: txOrRunID, TxID: txOrRunID})
 }
 
 // Check fails closed with ErrQuarantined if every agent ("*") or the
 // subject's agent, parent run, run or transaction is quarantined. A run whose
 // parent is quarantined is recorded as quarantined too.
-func (a *Airlock) Check(sub Subject) error {
-	return a.CheckContext(context.Background(), sub)
-}
-
-// CheckContext is Check for work that ctx bounds.
-func (a *Airlock) CheckContext(ctx context.Context, sub Subject) error {
+func (a *Airlock) Check(ctx context.Context, sub Subject) error {
 	aid, prid := strings.TrimSpace(sub.AgentID), strings.TrimSpace(sub.ParentRunID)
 	rid, txid := strings.TrimSpace(sub.RunID), strings.TrimSpace(sub.TxID)
 	if a.rel != nil {
@@ -599,7 +588,7 @@ func (a *Airlock) CheckContext(ctx context.Context, sub Subject) error {
 		}
 		return nil
 	}
-	ps, err := a.loadReadOnly()
+	ps, err := a.loadReadOnly(ctx)
 	if err != nil {
 		return fmt.Errorf("%w: airlock state error: %v", ErrQuarantined, err)
 	}
@@ -612,7 +601,9 @@ func (a *Airlock) CheckContext(ctx context.Context, sub Subject) error {
 	if reason, bad := ps.QuarantinedRuns[prid]; bad {
 		refusal := fmt.Errorf("%w: parent_run_id %q is quarantined (%s)", ErrQuarantined, prid, reason)
 		if rid != "" {
-			return notRecorded(refusal, rid, a.mutate(context.Background(), func(s *persistedState) error {
+			ctx, cancel := store.Detached(ctx)
+			defer cancel()
+			return notRecorded(refusal, rid, a.mutate(ctx, func(s *persistedState) error {
 				s.QuarantinedRuns[rid] = "descendant of quarantined run " + prid
 				return nil
 			}))
@@ -639,8 +630,8 @@ func notRecorded(refusal error, run string, err error) error {
 
 // Status returns all currently quarantined agents and runs. Without an answer of the
 // store nobody knows them, which is not the same as none.
-func (a *Airlock) Status() (agents map[string]string, runs map[string]string, _ error) {
-	ps, err := a.loadReadOnly()
+func (a *Airlock) Status(ctx context.Context) (agents map[string]string, runs map[string]string, _ error) {
+	ps, err := a.loadReadOnly(ctx)
 	if err != nil {
 		return nil, nil, fmt.Errorf("read the quarantines: %w", err)
 	}

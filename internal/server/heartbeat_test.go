@@ -90,6 +90,12 @@ func TestHeartbeatEndpoint(t *testing.T) {
 	store.OnEachTestBackend(t, func(t *testing.T, open func() store.Backend) {
 		be := open()
 		w := newWorker(t, config.TargetConfig{Timeouts: config.Timeouts{AttemptTimeout: "20s", HeartbeatTimeout: "5s"}}, be)
+		// By the clock of the store, so on PostgreSQL about as much passes.
+		pass := func(d time.Duration) {
+			w.clock.add(d)
+			store.PassTime(t, be, d)
+		}
+		_, own := be.(*store.Store)
 		w.work = func(run store.RunRecord, owner string, gen int64) {
 			if id := w.header.Get(protocol.HeaderRunID); id != run.ID {
 				t.Errorf("the call names the run %q, and it is %q", id, run.ID)
@@ -97,7 +103,7 @@ func TestHeartbeatEndpoint(t *testing.T) {
 			if owner == "" || owner != run.DispatchOwner || gen != run.DispatchGeneration {
 				t.Errorf("the call names the claim %q, %d, and the run has %q, %d", owner, gen, run.DispatchOwner, run.DispatchGeneration)
 			}
-			w.clock.add(4 * time.Second)
+			pass(4 * time.Second)
 			before := theRun(t, be)
 			for name, c := range map[string]struct {
 				token, owner string
@@ -129,17 +135,22 @@ func TestHeartbeatEndpoint(t *testing.T) {
 			for i, token := range []string{"tok-alice", "tok-op"} {
 				code, out := w.beat(token, run, owner, gen)
 				got := theRun(t, be)
-				if want := w.clock.now().Add(5 * time.Second).Format(time.RFC3339Nano); code != http.StatusOK || out["lease_expires_at"] != want || got.LeaseExpiresAt != want {
-					t.Errorf("%s: %d %v, the lease ends at %s, want %s", token, code, out, got.LeaseExpiresAt, want)
+				ends, err := time.Parse(time.RFC3339Nano, got.LeaseExpiresAt)
+				off := ends.Sub(w.clock.now().Add(5 * time.Second))
+				if !own {
+					off = time.Until(ends) - 5*time.Second
+				}
+				if code != http.StatusOK || out["lease_expires_at"] != got.LeaseExpiresAt || err != nil || own && off != 0 || off.Abs() > 2*time.Second {
+					t.Errorf("%s: %d %v, the lease ends at %s, %s off", token, code, out, got.LeaseExpiresAt, off)
 				}
 				if i == 0 {
-					w.clock.add(4 * time.Second)
+					pass(4 * time.Second)
 				}
 			}
 			// Up to the deadline of the attempt and no further.
 			last := map[string]any{}
 			for range 20 {
-				w.clock.add(4 * time.Second)
+				pass(4 * time.Second)
 				code, out := w.beat("tok-alice", run, owner, gen)
 				if code != http.StatusOK {
 					if code != http.StatusConflict || last["lease_expires_at"] != last["attempt_deadline_at"] {

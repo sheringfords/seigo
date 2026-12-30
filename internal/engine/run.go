@@ -134,7 +134,7 @@ func (s *actionSurface) propose() (*effectkernel.Proposal, error) {
 func (s *actionSurface) Render(_ context.Context, out effectkernel.Outcome) {
 	run := out.Run
 	res := &RunResult{Run: run, Deduplicated: out.Kind != effectkernel.Sent && out.Kind != effectkernel.Held, ProbeResult: out.Probe,
-		RetriedAfterAbsent: out.Retried, LockWarning: out.Fence}
+		RetriedAfterAbsent: out.Retried, LockWarning: out.Fence, RecordWarning: out.Unrecorded}
 	switch out.Kind {
 	case effectkernel.Sent, effectkernel.Settled, effectkernel.InFlight:
 		s.res = res
@@ -267,7 +267,9 @@ func (c *actionCall) Send(ctx context.Context, run store.RunRecord, fence *concu
 	// The check takes time, so what the target said is on record before it.
 	reported := rep.Evidence[0]
 	rep.Evidence = nil
-	if _, err := c.e.Store.AppendEvent(context.WithoutCancel(ctx), c.e.Identity, proof.Event{RunID: run.ID, ActionName: run.ActionName, IdempotencyKey: run.IdempotencyKey,
+	write, cancel := store.Detached(ctx)
+	defer cancel()
+	if _, err := c.e.Store.AppendEvent(write, c.e.Identity, proof.Event{RunID: run.ID, ActionName: run.ActionName, IdempotencyKey: run.IdempotencyKey,
 		EventType: reported.Type, TimestampUTC: c.e.nowUTC(), Actor: reported.Actor, Summary: reported.Summary, Details: reported.Details}); err != nil {
 		rep.State, rep.Reason = StateUncertain, "target exited 0, but that could not be recorded"
 		logging.Or(c.e.guardKernel().Log).Error("what the target reported is not on record, so the run is UNCERTAIN", "run_id", run.ID, "error", err)

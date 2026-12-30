@@ -16,12 +16,16 @@ import (
 )
 
 func (s *Server) lockCheckpoint(w http.ResponseWriter, r *http.Request, session string) (func(), bool) {
-	token, err := s.concurrency.Acquire(guard.CheckpointLockPrefix+session, newRunID(), "control-plane", 0, 30*time.Second)
+	token, err := s.concurrency.Acquire(r.Context(), guard.CheckpointLockPrefix+session, newRunID(), "control-plane", 0, 30*time.Second)
 	if err != nil {
 		writeJSON(w, http.StatusConflict, map[string]any{"error": "checkpoint update in progress"})
 		return func() {}, false
 	}
-	return func() { _ = s.concurrency.Abort(token) }, true
+	return func() {
+		ctx, cancel := store.Detached(r.Context())
+		defer cancel()
+		_ = s.concurrency.Abort(ctx, token)
+	}, true
 }
 
 type checkpointState = admission.CheckpointState
@@ -342,13 +346,10 @@ func (s *Server) recoverOpenRun(ctx context.Context, run *store.RunRecord) error
 	if run.State != store.StateDispatched || run.DispatchOwner == "" || run.DispatchGeneration <= 0 {
 		return nil
 	}
-	expiry, err := time.Parse(time.RFC3339Nano, run.LeaseExpiresAt)
-	if err != nil {
+	if _, err := time.Parse(time.RFC3339Nano, run.LeaseExpiresAt); err != nil {
 		return fmt.Errorf("%w: lease_expires_at: %w", errMalformedRow, err)
 	}
-	if expiry.After(s.now()) {
-		return nil
-	}
+	// Whether the lease is over is for the clock of the store to say.
 	return s.kernel().Recover(ctx, run)
 }
 

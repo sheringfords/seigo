@@ -115,7 +115,7 @@ func testIdentity(t *testing.T) *proof.Identity {
 // process is one life of Seigo on a database.
 func process(be store.Backend, id *proof.Identity, name string, late time.Duration) *Kernel {
 	now := func() time.Time { return time.Now().Add(late) }
-	return &Kernel{Store: be, Identity: id, Guards: guard.New(be, id), Owner: name, Active: &Active{}, Now: now, Wall: now}
+	return &Kernel{Store: be, Identity: id, Guards: guard.New(be, id), Owner: name, Active: &Active{}, Now: now, Wall: now, SettleWithin: 200 * time.Millisecond}
 }
 
 func propose(k *Kernel, key string, call Call) *Proposal {
@@ -256,7 +256,7 @@ func TestRefusedDispatchCostsNoLeaseCall(t *testing.T) {
 // issueLease returns a capability lease for so many calls, as a caller sends it.
 func issueLease(t *testing.T, id *proof.Identity, be store.Backend, calls int, lasts time.Duration) string {
 	t.Helper()
-	l, err := lease.NewManagerWithBackend(id, be).Issue(lease.Lease{AllowedActions: []string{"pay"}, MaxCalls: calls, ExpiresAt: time.Now().Add(lasts).UTC().Format(time.RFC3339Nano)})
+	l, err := lease.NewManagerWithBackend(id, be).Issue(t.Context(), lease.Lease{AllowedActions: []string{"pay"}, MaxCalls: calls, ExpiresAt: time.Now().Add(lasts).UTC().Format(time.RFC3339Nano)})
 	if err != nil {
 		t.Fatal(err)
 	}

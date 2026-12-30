@@ -37,11 +37,11 @@ func verifiedRun(t *testing.T, st *store.Store, id string) {
 
 func openSaga(t *testing.T, c *Coordinator, txID string, steps ...string) {
 	t.Helper()
-	if _, err := c.Begin(txID); err != nil {
+	if _, err := c.Begin(t.Context(), txID); err != nil {
 		t.Fatal(err)
 	}
 	for _, id := range steps {
-		if err := c.AddStep(txID, Step{ID: id, Action: "pay", CompensateAction: "refund"}); err != nil {
+		if err := c.AddStep(t.Context(), txID, Step{ID: id, Action: "pay", CompensateAction: "refund"}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -56,12 +56,12 @@ func TestOneRunBacksOneStep(t *testing.T) {
 	openSaga(t, c, "tx-a", "s1", "s2")
 	openSaga(t, c, "tx-b", "s1")
 
-	if err := c.CommitStep("tx-a", "s1", "run-1"); err != nil {
+	if err := c.CommitStep(t.Context(), "tx-a", "s1", "run-1"); err != nil {
 		t.Fatal(err)
 	}
 	fresh := NewCoordinatorWithBackend(id, st) // another process
 	for _, again := range []struct{ tx, step, run string }{{"tx-a", "s2", "run-1"}, {"tx-b", "s1", "run-1"}, {"tx-b", "s1", " run-1 "}} {
-		if err := fresh.CommitStep(again.tx, again.step, again.run); !errors.Is(err, ErrRunAlreadyBound) {
+		if err := fresh.CommitStep(t.Context(), again.tx, again.step, again.run); !errors.Is(err, ErrRunAlreadyBound) {
 			t.Fatalf("%+v: %v, want ErrRunAlreadyBound", again, err)
 		}
 	}
@@ -76,10 +76,10 @@ func TestOneRunBacksOneStep(t *testing.T) {
 	}
 	// Compensation does not free the run for another step.
 	openSaga(t, c, "tx-c", "s1")
-	if err := c.CommitStep("tx-c", "s1", "run-1"); !errors.Is(err, ErrRunAlreadyBound) {
+	if err := c.CommitStep(t.Context(), "tx-c", "s1", "run-1"); !errors.Is(err, ErrRunAlreadyBound) {
 		t.Fatalf("a compensated run was used again: %v", err)
 	}
-	if err := c.CommitStep("tx-c", "s1", "run-2"); err != nil {
+	if err := c.CommitStep(t.Context(), "tx-c", "s1", "run-2"); err != nil {
 		t.Fatalf("control: %v", err)
 	}
 }
@@ -96,7 +96,7 @@ func TestRunBindingRace(t *testing.T) {
 	var wg sync.WaitGroup
 	for i := range n {
 		wg.Go(func() {
-			err := NewCoordinatorWithBackend(id, st).CommitStep(fmt.Sprintf("tx-%d", i), "s", "run-1")
+			err := NewCoordinatorWithBackend(id, st).CommitStep(t.Context(), fmt.Sprintf("tx-%d", i), "s", "run-1")
 			if err == nil {
 				won.Add(1)
 			} else if !errors.Is(err, ErrRunAlreadyBound) {
@@ -116,16 +116,16 @@ func TestRunBindingFailuresAreSafe(t *testing.T) {
 	c, st, _ := bindingEnv(t)
 	verifiedRun(t, st, "run-1")
 	openSaga(t, c, "tx-a", "s1", "s2")
-	if err := c.CommitStep("tx-a", "nope", "run-1"); !errors.Is(err, ErrStepNotFound) {
+	if err := c.CommitStep(t.Context(), "tx-a", "nope", "run-1"); !errors.Is(err, ErrStepNotFound) {
 		t.Fatal(err)
 	}
-	if err := c.bindRun("run-1", "tx-a", "s1"); err != nil { // crash after this write
+	if err := c.bindRun(t.Context(), "run-1", "tx-a", "s1"); err != nil { // crash after this write
 		t.Fatal(err)
 	}
-	if err := c.CommitStep("tx-a", "s2", "run-1"); !errors.Is(err, ErrRunAlreadyBound) {
+	if err := c.CommitStep(t.Context(), "tx-a", "s2", "run-1"); !errors.Is(err, ErrRunAlreadyBound) {
 		t.Fatalf("the orphaned binding was ignored: %v", err)
 	}
-	if err := c.CommitStep("tx-a", "s1", "run-1"); err != nil {
+	if err := c.CommitStep(t.Context(), "tx-a", "s1", "run-1"); err != nil {
 		t.Fatalf("the interrupted commit cannot be repeated: %v", err)
 	}
 }
@@ -143,7 +143,7 @@ func TestRunBindingBackfill(t *testing.T) {
 		t.Fatal(err)
 	}
 	openSaga(t, c, "tx-new", "s")
-	if err := c.CommitStep("tx-new", "s", "run-1"); !errors.Is(err, ErrRunAlreadyBound) {
+	if err := c.CommitStep(t.Context(), "tx-new", "s", "run-1"); !errors.Is(err, ErrRunAlreadyBound) {
 		t.Fatalf("a run of an older saga was used again: %v", err)
 	}
 }
@@ -153,11 +153,11 @@ func TestRunBindingWithoutBackend(t *testing.T) {
 	c := newTestCoordinators(t)["file"]
 	openSaga(t, c, "tx-a", "s1", "s2")
 	openSaga(t, c, "tx-b", "s1")
-	if err := c.CommitStep("tx-a", "s1", "r"); err != nil {
+	if err := c.CommitStep(t.Context(), "tx-a", "s1", "r"); err != nil {
 		t.Fatal(err)
 	}
 	for _, x := range [][2]string{{"tx-a", "s2"}, {"tx-b", "s1"}} {
-		if err := c.CommitStep(x[0], x[1], "r"); !errors.Is(err, ErrRunAlreadyBound) {
+		if err := c.CommitStep(t.Context(), x[0], x[1], "r"); !errors.Is(err, ErrRunAlreadyBound) {
 			t.Fatalf("%v: %v", x, err)
 		}
 	}

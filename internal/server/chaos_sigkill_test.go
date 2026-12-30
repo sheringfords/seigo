@@ -277,7 +277,8 @@ func TestStage2_T03_T05_PausedOwnerDelayedDeliveryFencing(t *testing.T) {
 		RunID: run.ID, ActionName: run.ActionName, IdempotencyKey: run.IdempotencyKey,
 		EventType: proof.EventProbeConfirmedAbsent, TimestampUTC: now, Actor: "reconciler", Summary: "confirmed absent",
 	}
-	genB, ok, err := st.ClaimAbsentRetryLease(ctx, id, run.ID, "worker-B", time.Now().UTC().Add(time.Minute).Format(time.RFC3339Nano), now, 3, probeEv, store.Attempt{})
+	retry, ok, err := st.ClaimAbsentRetryLease(ctx, id, store.ClaimRequest{RunID: run.ID, Owner: "worker-B", Lasts: time.Minute, Clock: time.Now(), UpdatedAt: now}, 3, probeEv)
+	genB := retry.Generation
 	if err != nil || !ok || genB != 2 {
 		t.Fatalf("claim genB: gen=%d ok=%v err=%v", genB, ok, err)
 	}

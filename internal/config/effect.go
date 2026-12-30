@@ -224,7 +224,16 @@ func ProbeFreeRetryAllowed(c EffectClass, rules EffectRules, retention time.Dura
 	if window <= 0 || err != nil {
 		return false
 	}
-	return now.Sub(created) < window
+	// A clock that went back does not say how old the run is.
+	age := now.Sub(created)
+	return age >= 0 && age < window
+}
+
+// ClockWentBack reports whether now is before a time that was recorded already. An age
+// that such a clock measures is too small, and says nothing about a retention window.
+func ClockWentBack(recordedAt string, now time.Time) bool {
+	t, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(recordedAt))
+	return err == nil && now.Before(t)
 }
 
 // parseReadOnlyRoute parses "METHOD /path/prefix".
@@ -265,6 +274,9 @@ func AbsentRetryQuiescenceCheck(class EffectClass, createdAtUTC, updatedAtUTC st
 		now = time.Now().UTC()
 	}
 	if class == EffectIdempotent {
+		if ClockWentBack(updatedAtUTC, now) {
+			return false, "the clock is behind the last change of the run, so the age of the key is not known"
+		}
 		if ProbeFreeRetryAllowed(class, RulesFor(class), dedupeRetention, createdAtUTC, now) {
 			return true, ""
 		}

@@ -55,11 +55,11 @@ func (e *overloadEnv) queued(want int) {
 // hold takes the lock of a resource of tenant one, as another call would.
 func (e *overloadEnv) hold(resource string) (release func()) {
 	e.t.Helper()
-	tok, err := e.s.concurrency.Acquire(guard.LockKey("one", resource), "other-run", "other", 0, time.Minute)
+	tok, err := e.s.concurrency.Acquire(context.Background(), guard.LockKey("one", resource), "other-run", "other", 0, time.Minute)
 	if err != nil {
 		e.t.Fatal(err)
 	}
-	return sync.OnceFunc(func() { _ = e.s.concurrency.Abort(tok) })
+	return sync.OnceFunc(func() { _ = e.s.concurrency.Abort(context.Background(), tok) })
 }
 
 func overloaded(w *httptest.ResponseRecorder) bool {
@@ -173,7 +173,7 @@ func TestQueueShedsBeforeARun(t *testing.T) {
 		e := newOverloadEnv(t, config.OverloadConfig{}, map[string]config.TargetConfig{"api": {}}, ok, fifo(q))
 		defer e.hold("x")()
 		defer e.hold("y")()
-		tok, err := e.s.concurrency.Acquire(guard.LockKey("two", "x"), "other-run", "other", 0, time.Minute)
+		tok, err := e.s.concurrency.Acquire(t.Context(), guard.LockKey("two", "x"), "other-run", "other", 0, time.Minute)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -187,7 +187,7 @@ func TestQueueShedsBeforeARun(t *testing.T) {
 		done := make(chan *httptest.ResponseRecorder)
 		go func() { done <- e.send(ctx, "b", "/proxy/api/3", `{}`, resourceKey, "x") }()
 		e.queued(2)
-		_ = e.s.concurrency.Abort(tok)
+		_ = e.s.concurrency.Abort(ctx, tok)
 		if w := <-done; w.Code != http.StatusOK {
 			t.Fatalf("another tenant: %d %s", w.Code, w.Body)
 		}
@@ -313,7 +313,7 @@ func TestQueueIsForCallsThatAreSent(t *testing.T) {
 	if w.Code != http.StatusAccepted || run == "" {
 		t.Fatalf("held: %d %s", w.Code, w.Body)
 	}
-	tok, err := e.s.concurrency.Acquire(guard.LockKey("two", "acct"), "other-run", "other", 0, time.Minute)
+	tok, err := e.s.concurrency.Acquire(ctx, guard.LockKey("two", "acct"), "other-run", "other", 0, time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -323,7 +323,7 @@ func TestQueueIsForCallsThatAreSent(t *testing.T) {
 	if r, err := e.store.GetRunByID(ctx, run); err != nil || r.State != store.StateAwaitingApproval {
 		t.Fatalf("%+v %v", r, err)
 	}
-	_ = e.s.concurrency.Abort(tok)
+	_ = e.s.concurrency.Abort(ctx, tok)
 	if w := e.send(ctx, "op", "/v1/runs/"+run+"/approve", ""); w.Code != http.StatusOK || e.hit("/pay") != 1 {
 		t.Errorf("approved again: %d %s", w.Code, w.Body)
 	}

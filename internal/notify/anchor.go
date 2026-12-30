@@ -112,6 +112,33 @@ func PublishAnchors(ctx context.Context, be store.Backend, id *proof.Identity, a
 	return at, nil
 }
 
+// CheckAnchor compares the store with the last epoch that a holds and changes nothing.
+// It fails with store.ErrRegressed when the store does not have that epoch or its last
+// event any more: commits were lost, as after a failover to a replica that was behind
+// or after a backup was restored. A server that went on would send calls again whose
+// record is gone. An anchor that cannot be read shows less, because what it
+// acknowledged is remembered in the same store.
+func CheckAnchor(ctx context.Context, be store.Backend, a Anchor) error {
+	held, known, err := a.Last(ctx)
+	if err != nil {
+		return fmt.Errorf("anchor %s: %w", a.Name(), err)
+	}
+	if !known || held == nil {
+		return nil
+	}
+	rec, scope, err := store.CheckEpoch(ctx, be, held.Epoch)
+	if err != nil {
+		return fmt.Errorf("anchor %s holds epoch %d of %s: %w", a.Name(), held.Epoch, held.Scope, err)
+	}
+	if scope != held.Scope {
+		return fmt.Errorf("%w: anchor %s holds the log %s, and this store writes %s", store.ErrRegressed, a.Name(), held.Scope, scope)
+	}
+	if digestOf(rec) != held.Digest {
+		return fmt.Errorf("%w: anchor %s holds another root of epoch %d", store.ErrRegressed, a.Name(), held.Epoch)
+	}
+	return nil
+}
+
 func digestOf(rec proof.AnchorRecord) string {
 	d, err := rec.Root.Digest()
 	if err != nil {

@@ -69,7 +69,7 @@ func commands() []command {
 			"seigo shadow <create|changes|verify|promote|status|discard|check-receipt|...>"}, cmdShadow},
 
 		{"serve", admin, "run the control plane and proxy", []string{
-			"seigo serve [--listen 127.0.0.1:7700] [--state <dir>] [--dsn postgres://...] [--webhook <url>] [--tls-cert <pem> --tls-key <pem> [--mtls-client-ca <pem>]] [--trust-upstream-tls] [--agent-uid <uid|name>] [--authority-checkpoint <file>] [--anchor-file <log>] [--anchor-url <url>] [--anchor-interval 5m]   (tokens in SEIGO_AGENT_TOKEN and SEIGO_OPERATOR_TOKEN, or as seigo.yaml names them)",
+			"seigo serve [--listen 127.0.0.1:7700] [--state <dir>] [--dsn postgres://...] [--webhook <url>] [--tls-cert <pem> --tls-key <pem> [--mtls-client-ca <pem>]] [--trust-upstream-tls] [--agent-uid <uid|name>] [--authority-checkpoint <file>] [--unsafe-allow-fsync-off] [--anchor-file <log>] [--anchor-url <url>] [--anchor-interval 5m]   (tokens in SEIGO_AGENT_TOKEN and SEIGO_OPERATOR_TOKEN, or as seigo.yaml names them)",
 			"seigo serve --insecure-local-dev   (no tokens: everybody on this machine is an operator; loopback IP address only)"}, cmdServe},
 		{"show", admin, "show one change: what it does, why it waits, what is known", []string{
 			"seigo show <id> [--json] [--server <url> | --state <dir>]"}, cmdShow},

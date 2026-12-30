@@ -61,7 +61,7 @@ func (m *Manager) GitRemote(ctx context.Context, c Caller, name string) (*Remote
 	if err != nil {
 		return nil, err
 	}
-	if err := m.Admit(c.Principal); err != nil {
+	if err := m.Admit(ctx, c.Principal); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrForbidden, err)
 	}
 	if err := m.granted(c.Principal, name, nil); err != nil {
@@ -118,7 +118,7 @@ func (m *Manager) Push(ctx context.Context, c Caller, name string, cmd PushComma
 	if err != nil {
 		return nil, err
 	}
-	if err := m.Admit(c.Principal); err != nil {
+	if err := m.Admit(ctx, c.Principal); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrForbidden, err)
 	}
 	branch, isBranch := strings.CutPrefix(cmd.Ref, branchPrefix)
@@ -157,7 +157,9 @@ func (m *Manager) Push(ctx context.Context, c Caller, name string, cmd PushComma
 	out, err := m.receive(ctx, c, app, s.ID, cmd, receive)
 	if err != nil {
 		if started { // nothing arrived, so the session would only take a place
-			_, _ = m.Discard(context.WithoutCancel(ctx), c, s.ID)
+			tidy, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
+			defer cancel()
+			_, _ = m.Discard(tidy, c, s.ID)
 		}
 		return nil, err
 	}
@@ -172,7 +174,7 @@ func (m *Manager) receive(ctx context.Context, c Caller, app config.ShadowApp, i
 	if s.CreatedBy != c.Principal {
 		return nil, fmt.Errorf("%w: only the agent that created the session may change it", ErrForbidden)
 	}
-	if err := m.checkCreator(s); err != nil {
+	if err := m.checkCreator(ctx, s); err != nil {
 		return nil, err
 	}
 	s, nonce, err := m.claim(ctx, id, "push", StateOpen, PushTimeout, StateOpen, StateVerified)
@@ -233,7 +235,9 @@ func (m *Manager) receive(ctx context.Context, c Caller, app config.ShadowApp, i
 		}
 		return nil
 	}()
-	out, uerr := m.update(context.WithoutCancel(ctx), id, nonce, func(cur *Session) error {
+	write, done := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
+	defer done()
+	out, uerr := m.update(write, id, nonce, func(cur *Session) error {
 		if err != nil { // the session is what it was before
 			cur.State, cur.Op = cur.Op.From, nil
 			return nil

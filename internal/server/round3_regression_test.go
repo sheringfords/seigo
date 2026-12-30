@@ -286,9 +286,9 @@ func TestRound3_Mb_Mc_Md_Me_StrictFloat(t *testing.T) {
 
 	// M-b: CommitStep rejects empty run_id when backed by store.Backend.
 	coord := tx.NewCoordinatorWithBackend(id, st)
-	_, _ = coord.Begin("tx_mb")
-	_ = coord.AddStep("tx_mb", tx.Step{ID: "s1", Action: "act1", CompensateAction: "undo1"})
-	if err := coord.CommitStep("tx_mb", "s1", ""); err == nil {
+	_, _ = coord.Begin(t.Context(), "tx_mb")
+	_ = coord.AddStep(t.Context(), "tx_mb", tx.Step{ID: "s1", Action: "act1", CompensateAction: "undo1"})
+	if err := coord.CommitStep(t.Context(), "tx_mb", "s1", ""); err == nil {
 		t.Fatalf("M-b failed: CommitStep accepted empty run_id with store.Backend")
 	}
 
@@ -310,9 +310,9 @@ func TestRound3_Mb_Mc_Md_Me_StrictFloat(t *testing.T) {
 		ID: "run_mc_1", ActionName: "act1", IdempotencyKey: "k_mc_1",
 		State: engine.StateReported, CreatedAt: now, UpdatedAt: now,
 	})
-	_, _ = coord.Begin("tx_mc")
-	_ = coord.AddStep("tx_mc", tx.Step{ID: "s1", Action: "act1", CompensateAction: "slow_undo"})
-	if err := coord.CommitStep("tx_mc", "s1", "run_mc_1"); err != nil {
+	_, _ = coord.Begin(t.Context(), "tx_mc")
+	_ = coord.AddStep(t.Context(), "tx_mc", tx.Step{ID: "s1", Action: "act1", CompensateAction: "slow_undo"})
+	if err := coord.CommitStep(t.Context(), "tx_mc", "s1", "run_mc_1"); err != nil {
 		t.Fatal(err)
 	}
 	rep1, err := coord.FailStepAndCompensate(context.Background(), "tx_mc", "s2", "boom", tx.EngineCompensator(eng, "tx_mc"), tx.WithIdempotentCompensate())

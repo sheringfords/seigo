@@ -115,13 +115,12 @@ func confineChild(w http.ResponseWriter, r *http.Request, p authPrincipal) bool 
 // retired. Its parent did nothing, and quarantining it would let the child
 // choose when that happens.
 type scopeQuarantiner struct {
-	s   *Server
-	ctx context.Context
-	p   authPrincipal
+	s *Server
+	p authPrincipal
 }
 
-func (q scopeQuarantiner) Quarantine(string, string) (*airlock.QuarantineReport, error) {
-	return &airlock.QuarantineReport{}, q.s.ifcScopes.Refuse(q.ctx, q.p.Principal, q.p.Child)
+func (q scopeQuarantiner) Quarantine(ctx context.Context, _, _ string) (*airlock.QuarantineReport, error) {
+	return &airlock.QuarantineReport{}, q.s.ifcScopes.Refuse(ctx, q.p.Principal, q.p.Child)
 }
 
 // labelVocabulary collects the registered labels of a configuration: ifc_labels

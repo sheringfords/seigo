@@ -14,6 +14,7 @@ import (
 
 	"github.com/sheringfords/seigo/internal/airlock"
 	"github.com/sheringfords/seigo/internal/proof"
+	"github.com/sheringfords/seigo/internal/store"
 )
 
 // SinkClass categorizes where data goes when it leaves a tool call.
@@ -295,7 +296,7 @@ func (p *SinkPolicy) CheckSink(sinkName string, sinkClass SinkClass, dataLabels 
 
 // Quarantiner is the subset of *airlock.Airlock used for auto-quarantine.
 type Quarantiner interface {
-	Quarantine(target, reason string) (*airlock.QuarantineReport, error)
+	Quarantine(ctx context.Context, target, reason string) (*airlock.QuarantineReport, error)
 }
 
 var _ Quarantiner = (*airlock.Airlock)(nil)
@@ -491,7 +492,10 @@ func (g *Guard) CheckFlow(ctx context.Context, req FlowRequest) error {
 		}
 		if target != "" {
 			reason := fmt.Sprintf("ifc: blocked flow of [%s] to %s sink %q", xe.Offending, xe.Class, xe.Sink)
-			rep, qErr := g.Quarantiner.Quarantine(target, reason)
+			// Also when the caller has gone, or it could escape by hanging up.
+			write, cancel := store.Detached(ctx)
+			rep, qErr := g.Quarantiner.Quarantine(write, target, reason)
+			cancel()
 			if qErr != nil {
 				xe.QuarantineErr = qErr.Error()
 			} else {

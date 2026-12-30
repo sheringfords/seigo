@@ -31,8 +31,7 @@ type runBinding struct {
 
 // bindRun binds runID to the step, or fails with ErrRunAlreadyBound when it is
 // bound to another one. Binding it to the same step again is not an error.
-func (c *Coordinator) bindRun(runID, txID, stepID string) error {
-	ctx := context.Background()
+func (c *Coordinator) bindRun(ctx context.Context, runID, txID, stepID string) error {
 	if err := c.backfillBindings(ctx); err != nil {
 		return fmt.Errorf("read run bindings of existing sagas: %w", err)
 	}

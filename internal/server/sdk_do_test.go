@@ -113,6 +113,7 @@ func newDoWorld(t *testing.T, target config.TargetConfig, be store.Backend) *doW
 // store.
 func (w *doWorld) pass(d time.Duration) {
 	w.clock.add(d)
+	store.PassTime(w.t, w.be, d)
 	ctx := context.Background()
 	locks, err := w.be.ListKV(ctx, "resource_locks")
 	if err != nil {

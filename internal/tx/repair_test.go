@@ -60,7 +60,7 @@ func newRepairCoord(t *testing.T, dir string) *tx.Coordinator {
 // pending. The policy map overrides step policies.
 func dag(t *testing.T, c *tx.Coordinator, txID string, policy map[string]*tx.StepPolicy) {
 	t.Helper()
-	if _, err := c.Begin(txID); err != nil {
+	if _, err := c.Begin(t.Context(), txID); err != nil {
 		t.Fatal(err)
 	}
 	steps := []tx.Step{
@@ -74,12 +74,12 @@ func dag(t *testing.T, c *tx.Coordinator, txID string, policy map[string]*tx.Ste
 	for _, st := range steps {
 		st.CompensateAction = "undo-" + st.ID
 		st.Policy = policy[st.ID]
-		if err := c.AddStep(txID, st); err != nil {
+		if err := c.AddStep(t.Context(), txID, st); err != nil {
 			t.Fatal(err)
 		}
 	}
 	for _, id := range []string{"a", "b", "c", "d", "f"} {
-		if err := c.CommitStep(txID, id, "run-"+id); err != nil {
+		if err := c.CommitStep(t.Context(), txID, id, "run-"+id); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -87,7 +87,7 @@ func dag(t *testing.T, c *tx.Coordinator, txID string, policy map[string]*tx.Ste
 
 func states(t *testing.T, c *tx.Coordinator, txID string) map[string]string {
 	t.Helper()
-	s, err := c.Get(txID)
+	s, err := c.Get(t.Context(), txID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -120,13 +120,13 @@ func TestRepairCompensatesOnlyTheMinimalRegion(t *testing.T) {
 		t.Fatalf("states %v", got)
 	}
 	// The rest of the saga continues forward.
-	if err := c.CommitStep("tx1", "e", "run-e"); err != nil {
+	if err := c.CommitStep(t.Context(), "tx1", "e", "run-e"); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.CommitTx("tx1"); err != nil {
+	if err := c.CommitTx(t.Context(), "tx1"); err != nil {
 		t.Fatalf("commit after repair: %v", err)
 	}
-	if v, err := c.VerifyProof("tx1"); err != nil || !v.Valid {
+	if v, err := c.VerifyProof(t.Context(), "tx1"); err != nil || !v.Valid {
 		t.Fatalf("proof: %v %+v", err, v)
 	}
 
@@ -160,7 +160,7 @@ func TestRepairRetriesForwardFirst(t *testing.T) {
 	if err != nil || !rep.Recovered || rep.Retries != 2 || calls != 2 || len(log.steps) != 0 {
 		t.Fatalf("rep %+v err %v calls %d comp %v", rep, err, calls, log.steps)
 	}
-	s, _ := c.Get("tx")
+	s, _ := c.Get(t.Context(), "tx")
 	if s.Steps["e"].State != tx.StepCommitted || s.Steps["e"].Attempts != 2 || s.Steps["e"].RunID != "run-e-retry" {
 		t.Fatalf("step e %+v", s.Steps["e"])
 	}
@@ -179,7 +179,7 @@ func TestRepairRetriesForwardFirst(t *testing.T) {
 // closed and nothing outside its region changes.
 func TestRepairAfterRetriesExhaustedClosesRegion(t *testing.T) {
 	c := newRepairCoord(t, t.TempDir())
-	if _, err := c.Begin("tx"); err != nil {
+	if _, err := c.Begin(t.Context(), "tx"); err != nil {
 		t.Fatal(err)
 	}
 	for _, st := range []tx.Step{
@@ -188,12 +188,12 @@ func TestRepairAfterRetriesExhaustedClosesRegion(t *testing.T) {
 		{ID: "c", Action: "c", DependsOn: []string{"b"}, CompensateAction: "undo-c"},
 		{ID: "s", Action: "s", DependsOn: []string{"a"}, CompensateAction: "undo-s"},
 	} {
-		if err := c.AddStep("tx", st); err != nil {
+		if err := c.AddStep(t.Context(), "tx", st); err != nil {
 			t.Fatal(err)
 		}
 	}
 	for _, id := range []string{"a", "s"} {
-		if err := c.CommitStep("tx", id, "run-"+id); err != nil {
+		if err := c.CommitStep(t.Context(), "tx", id, "run-"+id); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -210,7 +210,7 @@ func TestRepairAfterRetriesExhaustedClosesRegion(t *testing.T) {
 	if got := states(t, c, "tx"); !reflect.DeepEqual(got, want) {
 		t.Fatalf("states %v", got)
 	}
-	if err := c.CommitTx("tx"); err != nil {
+	if err := c.CommitTx(t.Context(), "tx"); err != nil {
 		t.Fatalf("commit after closing the region: %v", err)
 	}
 }
@@ -218,7 +218,7 @@ func TestRepairAfterRetriesExhaustedClosesRegion(t *testing.T) {
 // A retained step keeps its effect; ordering still flows through it.
 func TestRepairRetainPolicy(t *testing.T) {
 	c := newRepairCoord(t, t.TempDir())
-	if _, err := c.Begin("tx"); err != nil {
+	if _, err := c.Begin(t.Context(), "tx"); err != nil {
 		t.Fatal(err)
 	}
 	for _, st := range []tx.Step{
@@ -226,18 +226,18 @@ func TestRepairRetainPolicy(t *testing.T) {
 		{ID: "r", Action: "r", DependsOn: []string{"f"}, Policy: &tx.StepPolicy{Compensate: tx.CompensateRetain}},
 		{ID: "x", Action: "x", DependsOn: []string{"r"}, CompensateAction: "undo-x"},
 	} {
-		if err := c.AddStep("tx", st); err != nil {
+		if err := c.AddStep(t.Context(), "tx", st); err != nil {
 			t.Fatal(err)
 		}
 	}
 	for _, id := range []string{"f", "r", "x"} {
-		if err := c.CommitStep("tx", id, "run-"+id); err != nil {
+		if err := c.CommitStep(t.Context(), "tx", id, "run-"+id); err != nil {
 			t.Fatal(err)
 		}
 	}
 	var log execLog
 	rep, err := c.RepairStep(context.Background(), "tx", "f", "bad", tx.RepairOptions{Compensate: log.comp(nil)})
-	if s, _ := c.Get("tx"); !errors.Is(err, tx.ErrRetainedDependent) || len(log.steps) != 0 || s.Repair != nil {
+	if s, _ := c.Get(t.Context(), "tx"); !errors.Is(err, tx.ErrRetainedDependent) || len(log.steps) != 0 || s.Repair != nil {
 		t.Fatalf("r would lose f: %v, ran %v", err, log.steps)
 	}
 	rep, err = c.RepairStep(context.Background(), "tx", "f", "bad", tx.RepairOptions{Compensate: log.comp(nil), AcceptOrphans: true})
@@ -253,22 +253,22 @@ func TestRepairRetainPolicy(t *testing.T) {
 // region step without a compensate action, or an invalid policy.
 func TestRepairFailsClosed(t *testing.T) {
 	c := newRepairCoord(t, t.TempDir())
-	if _, err := c.Begin("tx"); err != nil {
+	if _, err := c.Begin(t.Context(), "tx"); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.AddStep("tx", tx.Step{ID: "p", Action: "p", Policy: &tx.StepPolicy{Retry: 11}}); !errors.Is(err, tx.ErrInvalidPolicy) {
+	if err := c.AddStep(t.Context(), "tx", tx.Step{ID: "p", Action: "p", Policy: &tx.StepPolicy{Retry: 11}}); !errors.Is(err, tx.ErrInvalidPolicy) {
 		t.Fatalf("invalid policy accepted: %v", err)
 	}
 	for _, st := range []tx.Step{
 		{ID: "a", Action: "a", CompensateAction: "undo-a"},
 		{ID: "n", Action: "n", DependsOn: []string{"a"}}, // no compensate action
 	} {
-		if err := c.AddStep("tx", st); err != nil {
+		if err := c.AddStep(t.Context(), "tx", st); err != nil {
 			t.Fatal(err)
 		}
 	}
 	for _, id := range []string{"a", "n"} {
-		if err := c.CommitStep("tx", id, "run-"+id); err != nil {
+		if err := c.CommitStep(t.Context(), "tx", id, "run-"+id); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -281,16 +281,16 @@ func TestRepairFailsClosed(t *testing.T) {
 	}
 
 	cp := newRepairCoord(t, t.TempDir())
-	if _, err := cp.Begin("tx"); err != nil {
+	if _, err := cp.Begin(t.Context(), "tx"); err != nil {
 		t.Fatal(err)
 	}
 	for _, st := range []tx.Step{{ID: "a", Action: "a", CompensateAction: "undo-a"}, {ID: "p", Action: "p", Effect: "pivot", DependsOn: []string{"a"}}} {
-		if err := cp.AddStep("tx", st); err != nil {
+		if err := cp.AddStep(t.Context(), "tx", st); err != nil {
 			t.Fatal(err)
 		}
 	}
 	for _, id := range []string{"a", "p"} {
-		if err := cp.CommitStep("tx", id, "run-"+id); err != nil {
+		if err := cp.CommitStep(t.Context(), "tx", id, "run-"+id); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -333,22 +333,22 @@ func TestRepairPlanIsDeterministic(t *testing.T) {
 		}
 		c := newRepairCoord(t, t.TempDir())
 		txID := fmt.Sprintf("tx-%d", trial)
-		if _, err := c.Begin(txID); err != nil {
+		if _, err := c.Begin(t.Context(), txID); err != nil {
 			t.Fatal(err)
 		}
 		for _, s := range order {
-			if err := c.AddStep(txID, tx.Step{ID: s.id, Action: s.id, DependsOn: s.deps, CompensateAction: "undo-" + s.id}); err != nil {
+			if err := c.AddStep(t.Context(), txID, tx.Step{ID: s.id, Action: s.id, DependsOn: s.deps, CompensateAction: "undo-" + s.id}); err != nil {
 				t.Fatal(err)
 			}
 		}
 		// Commit everything except e, in a fixed order, so commit sequences
 		// (the deterministic tie-break) are equal across trials.
 		for _, id := range []string{"a", "b", "c", "d", "g", "h"} {
-			if err := c.CommitStep(txID, id, "run-"+id); err != nil {
+			if err := c.CommitStep(t.Context(), txID, id, "run-"+id); err != nil {
 				t.Fatal(err)
 			}
 		}
-		snap, _ := c.Get(txID)
+		snap, _ := c.Get(t.Context(), txID)
 		want, err := tx.PlanRepair(snap, "c", nil)
 		if err != nil {
 			t.Fatal(err)
@@ -358,7 +358,7 @@ func TestRepairPlanIsDeterministic(t *testing.T) {
 		if err != nil || !rep.Complete || !reflect.DeepEqual(log.steps, want.Compensate) {
 			t.Fatalf("trial %d: %v %v vs %v", trial, err, log.steps, want.Compensate)
 		}
-		after, _ := c.Get(txID)
+		after, _ := c.Get(t.Context(), txID)
 		var recorded []string
 		for _, ev := range after.Events {
 			if ev.EventType == "saga_repair_planned" {
@@ -409,10 +409,10 @@ func TestRepairCrashRecovery(t *testing.T) {
 			t.Fatalf("first pass: %v %+v", err, rep)
 		}
 		planned := append([]string(nil), rep.Plan.Compensate...)
-		if s, _ := c.Get("tx"); s.Repair == nil {
+		if s, _ := c.Get(t.Context(), "tx"); s.Repair == nil {
 			t.Fatal("plan not persisted")
 		}
-		if err := c.CommitTx("tx"); !errors.Is(err, tx.ErrRepairInProgress) {
+		if err := c.CommitTx(t.Context(), "tx"); !errors.Is(err, tx.ErrRepairInProgress) {
 			t.Fatalf("commit during repair: %v", err)
 		}
 
@@ -439,7 +439,7 @@ func TestRepairCrashRecovery(t *testing.T) {
 			defer func() { _ = recover() }()
 			_, _ = c.RepairStep(context.Background(), "tx", "a", "bad", tx.RepairOptions{Compensate: crash, Owner: "node-1"})
 		}()
-		s, _ := c.Get("tx")
+		s, _ := c.Get(t.Context(), "tx")
 		if s.Repair == nil || s.Repair.Owner != "node-1" {
 			t.Fatalf("crash left no held plan: %+v", s.Repair)
 		}
@@ -461,12 +461,12 @@ func TestRepairCrashRecovery(t *testing.T) {
 		if err != nil || !rep.Complete || !rep.Resumed {
 			t.Fatalf("resume: %v %+v", err, rep)
 		}
-		after, _ := restarted.Get("tx")
+		after, _ := restarted.Get(t.Context(), "tx")
 		if after.Steps[interrupted].CompAttempt != 2 {
 			t.Fatalf("interrupted step attempts %d", after.Steps[interrupted].CompAttempt)
 		}
 		assertOncePerStep(t, log.steps, rep.Plan.Compensate)
-		if v, err := restarted.VerifyProof("tx"); err != nil || !v.Valid {
+		if v, err := restarted.VerifyProof(t.Context(), "tx"); err != nil || !v.Valid {
 			t.Fatalf("proof after crash recovery: %v", err)
 		}
 	})

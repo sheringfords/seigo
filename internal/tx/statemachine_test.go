@@ -145,14 +145,14 @@ func newTestCoordinators(t *testing.T) map[string]*Coordinator {
 func TestMutateSagaRejectsIllegalMutations(t *testing.T) {
 	for name, c := range newTestCoordinators(t) {
 		t.Run(name, func(t *testing.T) {
-			if _, err := c.Begin("tx1"); err != nil {
+			if _, err := c.Begin(t.Context(), "tx1"); err != nil {
 				t.Fatal(err)
 			}
-			if err := c.AddStep("tx1", Step{ID: "a", Action: "x", CompensateAction: "y"}); err != nil {
+			if err := c.AddStep(t.Context(), "tx1", Step{ID: "a", Action: "x", CompensateAction: "y"}); err != nil {
 				t.Fatal(err)
 			}
 			// Illegal: jump a PENDING step straight to COMPENSATED.
-			_, err := c.mutateSaga("tx1", false, func(s *Saga) error {
+			_, err := c.mutateSaga(t.Context(), "tx1", false, func(s *Saga) error {
 				s.Steps["a"].State = StepCompensated
 				return nil
 			})
@@ -160,14 +160,14 @@ func TestMutateSagaRejectsIllegalMutations(t *testing.T) {
 				t.Fatalf("expected ErrIllegalSagaTransition, got %v", err)
 			}
 			// Illegal: removing a registered step.
-			_, err = c.mutateSaga("tx1", false, func(s *Saga) error {
+			_, err = c.mutateSaga(t.Context(), "tx1", false, func(s *Saga) error {
 				delete(s.Steps, "a")
 				return nil
 			})
 			if !errors.Is(err, ErrIllegalSagaTransition) {
 				t.Fatalf("expected step removal to fail closed, got %v", err)
 			}
-			got, err := c.Get("tx1")
+			got, err := c.Get(t.Context(), "tx1")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -175,14 +175,14 @@ func TestMutateSagaRejectsIllegalMutations(t *testing.T) {
 				t.Fatalf("illegal mutation leaked into persisted saga: %+v", got.Steps["a"])
 			}
 			// Legal: commit and finalize; then COMMITTED saga is immutable.
-			if err := c.CommitStep("tx1", "a", ""); err != nil && name == "file" {
+			if err := c.CommitStep(t.Context(), "tx1", "a", ""); err != nil && name == "file" {
 				t.Fatal(err)
 			}
 			if name == "file" {
-				if err := c.CommitTx("tx1"); err != nil {
+				if err := c.CommitTx(t.Context(), "tx1"); err != nil {
 					t.Fatal(err)
 				}
-				_, err = c.mutateSaga("tx1", false, func(s *Saga) error {
+				_, err = c.mutateSaga(t.Context(), "tx1", false, func(s *Saga) error {
 					s.State = StateOpen
 					return nil
 				})
@@ -198,13 +198,13 @@ func TestMutateSagaRejectsIllegalMutations(t *testing.T) {
 // overwrite a COMMITTED step with FAILED (it must be compensated instead).
 func TestFailedStepMarkingPreservesCommittedStep(t *testing.T) {
 	c := newTestCoordinators(t)["file"]
-	if _, err := c.Begin("tx2"); err != nil {
+	if _, err := c.Begin(t.Context(), "tx2"); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.AddStep("tx2", Step{ID: "a", Action: "x", CompensateAction: "undo-x"}); err != nil {
+	if err := c.AddStep(t.Context(), "tx2", Step{ID: "a", Action: "x", CompensateAction: "undo-x"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.CommitStep("tx2", "a", "run_a"); err != nil {
+	if err := c.CommitStep(t.Context(), "tx2", "a", "run_a"); err != nil {
 		t.Fatal(err)
 	}
 	var executed []string
@@ -218,7 +218,7 @@ func TestFailedStepMarkingPreservesCommittedStep(t *testing.T) {
 	if rep.FinalState != StateCompensated || len(executed) != 1 {
 		t.Fatalf("committed failed step must be compensated exactly once: %+v executed=%v", rep, executed)
 	}
-	got, _ := c.Get("tx2")
+	got, _ := c.Get(t.Context(), "tx2")
 	if got.Steps["a"].State != StepCompensated {
 		t.Fatalf("step state = %s, want COMPENSATED", got.Steps["a"].State)
 	}

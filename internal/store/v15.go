@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 
@@ -36,6 +37,9 @@ var (
 	// ErrClaimMismatch means that the claim is for another operation, another
 	// input or another incarnation of the store than the run has now.
 	ErrClaimMismatch = errors.New("store: this dispatch claim is not for the run as it is now")
+	// ErrLeaseOver means that the time of the claim was over before it was used. Nobody
+	// has taken the run away yet, so its holder still can settle it.
+	ErrLeaseOver = errors.New("store: the lease of this dispatch claim ended before the call was sent")
 )
 
 // DispatchUse is the one use of a dispatch claim and everything that it is bound
@@ -50,6 +54,8 @@ type DispatchUse struct {
 	Resource string
 	// Life is the life of the store in which the claim was made.
 	Life Life
+	// Now is the clock of the caller. Only SQLite uses it.
+	Now time.Time
 }
 
 const (
@@ -64,7 +70,7 @@ const (
 
 // useDispatch spends u in one statement. When that changes nothing it reads, in
 // the same transaction, why.
-func useDispatch(ctx context.Context, write func(context.Context, func(eventTx) error) error, id *proof.Identity, u DispatchUse, evs []proof.Event) error {
+func useDispatch(ctx context.Context, write func(context.Context, func(eventTx) error) error, lock string, id *proof.Identity, u DispatchUse, evs []proof.Event) error {
 	if err := checkTransitionEvents(u.RunID, evs); err != nil {
 		return err
 	}
@@ -72,6 +78,19 @@ func useDispatch(ctx context.Context, write func(context.Context, func(eventTx) 
 		return fmt.Errorf("%w: run %q has no dispatch claim", ErrLeaseLost, u.RunID)
 	}
 	return write(ctx, func(tx eventTx) error {
+		// The last look at the lease before the call leaves. A holder that was paused, or
+		// whose clock is behind, does not know that its time is over.
+		l, held, err := readLease(ctx, tx, lock, u.RunID, u.Owner, u.Generation)
+		if err != nil {
+			return err
+		}
+		now, err := tx.now(ctx, u.Now)
+		if err != nil {
+			return err
+		}
+		if held && l.spent < u.Generation && !l.lasts(now) {
+			return fmt.Errorf("%w: run %s, generation %d", ErrLeaseOver, u.RunID, u.Generation)
+		}
 		n, err := tx.exec(ctx, spendDispatch, u.RunID, u.Owner, u.Generation, u.Operation, u.Resource, u.Life.String())
 		if err != nil {
 			return err
@@ -108,9 +127,7 @@ func useDispatch(ctx context.Context, write func(context.Context, func(eventTx) 
 
 // UseDispatch implements Backend.
 func (s *Store) UseDispatch(ctx context.Context, id *proof.Identity, u DispatchUse, evs ...proof.Event) error {
-	return useDispatch(ctx, func(ctx context.Context, fn func(eventTx) error) error {
-		return s.withImmediateTx(ctx, func(conn *sql.Conn) error { return fn(sqliteEventTx{sqliteShadowTx{conn}, conn}) })
-	}, id, u, evs)
+	return useDispatch(ctx, s.eventWrite, "", id, u, evs)
 }
 
 type sqliteEventTx struct {
@@ -135,7 +152,5 @@ func (t pgEventTx) append(ctx context.Context, id *proof.Identity, ev proof.Even
 
 // UseDispatch implements Backend on PostgreSQL.
 func (p *PostgresStore) UseDispatch(ctx context.Context, id *proof.Identity, u DispatchUse, evs ...proof.Event) error {
-	return useDispatch(ctx, func(ctx context.Context, fn func(eventTx) error) error {
-		return pgx.BeginFunc(ctx, p.pool, func(tx pgx.Tx) error { return fn(pgEventTx{pgShadowTx{tx}, tx}) })
-	}, id, u, evs)
+	return useDispatch(ctx, p.eventWrite, forUpdate, id, u, evs)
 }

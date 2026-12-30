@@ -37,7 +37,7 @@ type afterClaim struct {
 	fn func()
 }
 
-func (a *afterClaim) ClaimWithEvents(ctx context.Context, id *proof.Identity, c store.ClaimRequest) (int64, bool, error) {
+func (a *afterClaim) ClaimWithEvents(ctx context.Context, id *proof.Identity, c store.ClaimRequest) (store.Grant, bool, error) {
 	gen, ok, err := a.Backend.ClaimWithEvents(ctx, id, c)
 	if fn := a.fn; fn != nil {
 		a.fn = nil
@@ -116,7 +116,7 @@ func (e *phaseBEnv) wantStdio(t *testing.T, got, want string, applied int64) {
 // left in RETRYABLE_CONFLICT, and releases the lock.
 func (e *phaseBEnv) parkStdio(t *testing.T, opts proxy.Options) store.RunRecord {
 	t.Helper()
-	tok, err := e.s.concurrency.Acquire("R", "test-holder", "test", 0, time.Minute)
+	tok, err := e.s.concurrency.Acquire(t.Context(), "R", "test-holder", "test", 0, time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -125,7 +125,7 @@ func (e *phaseBEnv) parkStdio(t *testing.T, opts proxy.Options) store.RunRecord 
 	if run.State != store.StateRetryableConflict || e.applied.Load() != 0 {
 		t.Fatalf("not parked: %s", run.State)
 	}
-	if err := e.s.concurrency.Abort(tok); err != nil {
+	if err := e.s.concurrency.Abort(t.Context(), tok); err != nil {
 		t.Fatal(err)
 	}
 	return run
@@ -247,11 +247,11 @@ func TestStdioSnapshotDriftRefused(t *testing.T) {
 			t.Fatalf("state %s, drift event %v", got.State, e.hasEvent(t, run.ID, admission.EventSemanticSnapshotDrift))
 		}
 		// The refused run gave its lock back.
-		tok, err := e.s.concurrency.Acquire("R", "after", "test", 0, time.Minute)
+		tok, err := e.s.concurrency.Acquire(t.Context(), "R", "after", "test", 0, time.Minute)
 		if err != nil {
 			t.Fatalf("lock still held: %v", err)
 		}
-		_ = e.s.concurrency.Abort(tok)
+		_ = e.s.concurrency.Abort(t.Context(), tok)
 	}
 	t.Run("policy", func(t *testing.T) {
 		e := newPhaseBEnv(t, map[string]config.TargetConfig{"svc": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}}})

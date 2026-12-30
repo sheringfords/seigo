@@ -32,7 +32,7 @@ func TestPromptInjectedExfiltrationBlockedAndQuarantined(t *testing.T) {
 		{"run-sub", "agent-sub", "run-root"},
 		{"run-healthy", "agent-other", ""},
 	} {
-		if err := al.RecordProvenance(p[0], p[1], p[2], ""); err != nil {
+		if err := al.RecordProvenance(ctx, p[0], p[1], p[2], ""); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -71,13 +71,13 @@ func TestPromptInjectedExfiltrationBlockedAndQuarantined(t *testing.T) {
 	if len(hooked) != 1 || hooked[0] != xe || g.Blocked() != 1 || !strings.Contains(err.Error(), "auto-quarantined") {
 		t.Fatalf("hook=%d blocked=%d err=%v", len(hooked), g.Blocked(), err)
 	}
-	if err := al.CheckAllowed("agent-mail", "", "run-root"); !errors.Is(err, airlock.ErrQuarantined) {
+	if err := al.CheckAllowed(ctx, "agent-mail", "", "run-root"); !errors.Is(err, airlock.ErrQuarantined) {
 		t.Fatalf("offending agent still allowed: %v", err)
 	}
-	if err := al.CheckAllowed("agent-sub", "run-root", "run-sub"); !errors.Is(err, airlock.ErrQuarantined) {
+	if err := al.CheckAllowed(ctx, "agent-sub", "run-root", "run-sub"); !errors.Is(err, airlock.ErrQuarantined) {
 		t.Fatalf("downstream sub-agent still allowed: %v", err)
 	}
-	if err := al.CheckAllowed("agent-other", "", "run-healthy"); err != nil {
+	if err := al.CheckAllowed(ctx, "agent-other", "", "run-healthy"); err != nil {
 		t.Fatalf("healthy branch disturbed: %v", err)
 	}
 	other := issue(t, tr, "agent-other")
@@ -88,8 +88,28 @@ func TestPromptInjectedExfiltrationBlockedAndQuarantined(t *testing.T) {
 
 type failingQuarantiner struct{}
 
-func (failingQuarantiner) Quarantine(string, string) (*airlock.QuarantineReport, error) {
+func (failingQuarantiner) Quarantine(context.Context, string, string) (*airlock.QuarantineReport, error) {
 	return nil, errors.New("airlock unavailable")
+}
+
+// An agent that hangs up at the right moment is still quarantined.
+func TestQuarantineOutlivesTheRequest(t *testing.T) {
+	st := openStore(t, t.TempDir())
+	defer st.Close()
+	al := airlock.NewWithBackend(st)
+	ctx, hangUp := context.WithCancel(t.Context())
+	hangUp()
+	err := (&ifc.Guard{Quarantiner: al}).CheckFlow(ctx, ifc.FlowRequest{
+		Scope:   ifc.Scope{Principal: "p", Attested: true, SessionID: "s", RunID: "run-x", ToolName: "git"},
+		AgentID: "p", Sink: "origin", Class: ifc.SinkGitPush, Labels: ls(ifc.LabelUntrustedToolOutput),
+	})
+	var xe *ifc.ExfiltrationError
+	if !errors.As(err, &xe) || xe.QuarantineErr != "" {
+		t.Fatalf("%v", err)
+	}
+	if err := al.CheckAllowed(t.Context(), "p", "", ""); !errors.Is(err, airlock.ErrQuarantined) {
+		t.Fatalf("the agent is still allowed: %v", err)
+	}
 }
 
 func TestGuardQuarantineFailureStillBlocks(t *testing.T) {
@@ -111,7 +131,7 @@ func TestGuardConcurrentChecksQuarantinePrincipal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = al.RecordProvenance("run-a", "agent-a", "", "")
+	_ = al.RecordProvenance(t.Context(), "run-a", "agent-a", "", "")
 	tr := ifc.NewTracker(nil)
 	sess := issue(t, tr, "agent-a")
 	g := &ifc.Guard{Tracker: tr, Quarantiner: al}
@@ -134,7 +154,7 @@ func TestGuardConcurrentChecksQuarantinePrincipal(t *testing.T) {
 	if g.Blocked() != 32 {
 		t.Fatalf("blocked = %d", g.Blocked())
 	}
-	if err := al.CheckAllowed("agent-a", "", "run-a"); !errors.Is(err, airlock.ErrQuarantined) {
+	if err := al.CheckAllowed(ctx, "agent-a", "", "run-a"); !errors.Is(err, airlock.ErrQuarantined) {
 		t.Fatalf("principal-target quarantine did not fence agent-a: %v", err)
 	}
 }

@@ -312,3 +312,122 @@ func TestDecisionsLinkNoTransport(t *testing.T) {
 		}
 	}
 }
+
+// A package that works for a request takes the context of that request. With a new
+// one, an operator would wait for the connections of agents, and nobody could
+// cancel the work.
+func TestWorkKeepsTheContextOfItsRequest(t *testing.T) {
+	packages := parseInternal(t)
+	for _, name := range strings.Fields("admission airlock authority change effectkernel engine epoch gitfence ifc lease memory permit tx") {
+		pkg, ok := packages[name]
+		if !ok {
+			t.Errorf("there is no package %s", name)
+		}
+		for _, use := range []string{"context.Background", "context.TODO"} {
+			if at := pkg.uses[use]; at != "" {
+				t.Errorf("%s: %s in a package that works for requests", at, use)
+			}
+		}
+	}
+}
+
+// detachedWork are the places where work without the deadline of its caller gets its
+// limit in another way than by context.WithTimeout around context.WithoutCancel.
+var detachedWork = map[string]string{
+	"cmd/seigo/main.go cmdServe":                        "the loop of the anchors is cancelled at the end, and waited for for 10 seconds",
+	"internal/adapters/codemode/codemode.go handleCall": "the HTTP client has a timeout",
+	"internal/guard/kernel.go StartLeaseRenewer":        "the renewer ends with the call, and the call is cut off when its claim is not renewed",
+	"internal/server/drain.go detached":                 "it is cut off when the server stops, and the calls in it have their own limits",
+	"internal/shadow/branch.go copyDatabase":            "dropBranch has a limit",
+	"internal/shadow/promote.go Promote":                "a clock ends the work, and what is left after it has a limit",
+	"internal/shadow/promote.go unlimited":              "index builds take hours; they end when the claim cannot be renewed",
+	"internal/shadow/settle.go SettlePromotion":         "the work and what is left after it have limits",
+	"sdk/go/seigo.go settle":                            "a fixed number of tries, each with a limit",
+}
+
+// Work that goes on when its caller has gone must end by itself: a pool without a free
+// connection would hold it, and what waits for it, for ever.
+func TestDetachedWorkHasALimit(t *testing.T) {
+	root, fset, found := repoRoot(t), token.NewFileSet(), map[string]bool{}
+	for _, dir := range []string{"cmd", "internal", "sdk/go"} {
+		err := filepath.WalkDir(filepath.Join(root, dir), func(path string, d fs.DirEntry, err error) error {
+			if err != nil || d.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+				return err
+			}
+			file, err := parser.ParseFile(fset, path, nil, parser.SkipObjectResolution)
+			if err != nil {
+				return err
+			}
+			rel, err := filepath.Rel(root, path)
+			if err != nil {
+				return err
+			}
+			for _, decl := range file.Decls {
+				name := "a variable"
+				if fn, ok := decl.(*ast.FuncDecl); ok {
+					name = fn.Name.Name
+				}
+				for _, at := range withoutLimit(decl) {
+					place := filepath.ToSlash(rel) + " " + name
+					found[place] = true
+					if detachedWork[place] == "" {
+						t.Errorf("%s: %s uses context.WithoutCancel without a time limit; use store.Detached", fset.Position(at), place)
+					}
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	for place := range detachedWork {
+		if !found[place] {
+			t.Errorf("%s is no exception any more; remove it from the list", place)
+		}
+	}
+}
+
+// withoutLimit finds the uses of context.WithoutCancel that are not in the first
+// argument of context.WithTimeout or WithDeadline.
+func withoutLimit(in ast.Node) []token.Pos {
+	isContext := func(n ast.Node, names ...string) bool {
+		sel, ok := n.(*ast.SelectorExpr)
+		if !ok {
+			return false
+		}
+		x, ok := sel.X.(*ast.Ident)
+		return ok && x.Name == "context" && slices.Contains(names, sel.Sel.Name)
+	}
+	limited := map[ast.Node]bool{}
+	var bare []token.Pos
+	ast.Inspect(in, func(n ast.Node) bool {
+		if call, ok := n.(*ast.CallExpr); ok && isContext(call.Fun, "WithTimeout", "WithDeadline") && len(call.Args) > 0 {
+			ast.Inspect(call.Args[0], func(n ast.Node) bool { limited[n] = true; return true })
+		}
+		if isContext(n, "WithoutCancel") && !limited[n] {
+			bare = append(bare, n.Pos())
+		}
+		return true
+	})
+	return bare
+}
+
+func TestWithoutLimit(t *testing.T) {
+	for src, want := range map[string]int{
+		"context.WithTimeout(context.WithoutCancel(ctx), d)":             0,
+		"context.WithTimeout(mark(context.WithoutCancel(ctx)), d)":       0,
+		"write(context.WithoutCancel(ctx))":                              1,
+		"context.WithCancel(context.WithoutCancel(ctx))":                 1,
+		"both(context.WithoutCancel(a), context.WithoutCancel)":          2,
+		"write(context.WithTimeout(ctx, f(context.WithoutCancel(ctx))))": 1,
+	} {
+		expr, err := parser.ParseExpr(src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := len(withoutLimit(expr)); got != want {
+			t.Errorf("%s: %d, want %d", src, got, want)
+		}
+	}
+}

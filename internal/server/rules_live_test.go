@@ -572,7 +572,7 @@ func TestPromotionObeysTheRulesOfEveryApp(t *testing.T) {
 func TestDispatchOfAPromotionObeysEveryRule(t *testing.T) {
 	w := newLiveWorld(t, func(c *config.Config) { c.Shadow.Apps["notify2"] = c.Shadow.Apps["notify"] })
 	w.intervene("steward", "notify2", mailIntent("/send", `{}`), `{"kind":"api"}`)
-	enrolled, err := w.srv.currentEnrollment("agent")
+	enrolled, err := w.srv.currentEnrollment(t.Context(), "agent")
 	if err != nil {
 		t.Fatal(err)
 	}

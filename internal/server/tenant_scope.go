@@ -162,13 +162,12 @@ func (s *Server) quarantineLimits(ctx context.Context, p authPrincipal) airlock.
 // tenantQuarantiner is the airlock as an automatic quarantine sees it: it
 // acts for principal p and stays inside p's tenant.
 type tenantQuarantiner struct {
-	s   *Server
-	ctx context.Context
-	p   authPrincipal
+	s *Server
+	p authPrincipal
 }
 
-func (q tenantQuarantiner) Quarantine(target, reason string) (*airlock.QuarantineReport, error) {
-	return q.s.airlock.QuarantineWithin(airlock.KindAgent, target, reason, q.s.quarantineLimits(q.ctx, q.p))
+func (q tenantQuarantiner) Quarantine(ctx context.Context, target, reason string) (*airlock.QuarantineReport, error) {
+	return q.s.airlock.QuarantineWithin(ctx, airlock.KindAgent, target, reason, q.s.quarantineLimits(ctx, q.p))
 }
 
 // resolveQuarantine turns a caller's quarantine target into the exact kind
@@ -207,7 +206,7 @@ func (s *Server) resolveQuarantine(ctx context.Context, p authPrincipal, target 
 	if strings.HasPrefix(target, "tx:") || strings.HasPrefix(target, "tx_") {
 		return airlock.KindTx, scoped, nil
 	}
-	kind, err := s.airlock.Resolve(scoped)
+	kind, err := s.airlock.Resolve(ctx, scoped)
 	if err != nil {
 		return "", "", err
 	}
@@ -246,7 +245,7 @@ func (s *Server) sagaForCaller(w http.ResponseWriter, r *http.Request, p authPri
 	id, err := s.scopeCallerID(p, r.PathValue("id"))
 	if err == nil {
 		var saga *tx.Saga
-		if saga, err = s.txCoord.Get(id); err == nil {
+		if saga, err = s.txCoord.Get(r.Context(), id); err == nil {
 			return saga, true
 		}
 	}

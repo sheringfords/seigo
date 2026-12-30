@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/sheringfords/seigo/internal/airlock"
@@ -198,7 +199,7 @@ func (req Request) context() context.Context {
 // CheckQuarantine refuses a request whose agent, parent run, saga or own run
 // is quarantined.
 func (k *Kernel) CheckQuarantine(req Request) error {
-	if err := k.Airlock.CheckContext(req.context(), airlock.Subject{AgentID: req.AgentID, ParentRunID: req.ParentRunID, RunID: req.RunID, TxID: req.TxID}); err != nil {
+	if err := k.Airlock.Check(req.context(), airlock.Subject{AgentID: req.AgentID, ParentRunID: req.ParentRunID, RunID: req.RunID, TxID: req.TxID}); err != nil {
 		return fmt.Errorf("%w: %v", ErrQuarantined, err)
 	}
 	return nil
@@ -219,7 +220,7 @@ func (k *Kernel) CheckIdentityAndEpoch(req Request, gp config.GuardPolicy) error
 	if req.Epoch == 0 {
 		return fmt.Errorf("%w: epoch must be a positive integer when session_id is set", ErrInvalidGuardInput)
 	}
-	if err := k.Epochs.ValidateCall(req.SessionID, req.Epoch, req.BranchID, req.ApprovalID); err != nil {
+	if err := k.Epochs.ValidateCall(req.context(), req.SessionID, req.Epoch, req.BranchID, req.ApprovalID); err != nil {
 		return fmt.Errorf("%w: %v", ErrEpochRejected, err)
 	}
 	return nil
@@ -237,8 +238,8 @@ func (k *Kernel) CheckExecutionAndAcquire(req Request, gp config.GuardPolicy, pa
 // CheckExecutionWithRefund does what CheckExecutionAndAcquire does. settle, never
 // nil without an error, ends the charge of the lease: spent, or given back because
 // this dispatch did not happen. Only the first call counts.
-func (k *Kernel) CheckExecutionWithRefund(req Request, gp config.GuardPolicy, params map[string]any) (_ *concurrency.FenceToken, settle func(spent bool) error, _ error) {
-	settle = func(bool) error { return nil }
+func (k *Kernel) CheckExecutionWithRefund(req Request, gp config.GuardPolicy, params map[string]any) (_ *concurrency.FenceToken, settle func(ctx context.Context, spent bool) error, _ error) {
+	settle = func(context.Context, bool) error { return nil }
 	// 1. Resource-Keyed Concurrency Control (Fencing) FIRST.
 	fenceTok, held := req.Locks.take()
 	if !held {
@@ -252,13 +253,13 @@ func (k *Kernel) CheckExecutionWithRefund(req Request, gp config.GuardPolicy, pa
 	rawLease := strings.TrimSpace(req.RawLease)
 	if rawLease == "" {
 		if gp.RequireLease {
-			k.dropFence(fenceTok)
+			k.dropFence(req.context(), fenceTok)
 			return nil, nil, fmt.Errorf("%w: capability lease required by policy", ErrLeaseDenied)
 		}
 	} else {
 		l, err := ParseLease(rawLease)
 		if err != nil {
-			k.dropFence(fenceTok)
+			k.dropFence(req.context(), fenceTok)
 			return nil, nil, fmt.Errorf("%w: invalid lease: %v", ErrLeaseDenied, err)
 		}
 		// Never req.ResourceKey: the caller chooses it, so it may name a lock but
@@ -266,20 +267,20 @@ func (k *Kernel) CheckExecutionWithRefund(req Request, gp config.GuardPolicy, pa
 		resForLease := strings.TrimSpace(req.DefaultResource)
 		if gp.LeaseResource != "" && l.LimitsResource() {
 			if resForLease, err = DeriveResource(gp.LeaseResource, req.ActionName, params); err != nil {
-				k.dropFence(fenceTok)
+				k.dropFence(req.context(), fenceTok)
 				return nil, nil, fmt.Errorf("%w: %v", ErrLeaseDenied, err)
 			}
 		}
 		cost, err := costOf(&l, req.ActionName, gp, params)
 		if err != nil {
-			k.dropFence(fenceTok)
+			k.dropFence(req.context(), fenceTok)
 			return nil, nil, fmt.Errorf("%w: %v", ErrLeaseDenied, err)
 		}
 		hold := store.LeaseHold{Key: req.Budget, Holder: randomID("hold_")}
 		if hold.Key == "" {
 			hold.Key = hold.Holder
 		}
-		if err = k.Leases.ReserveContext(req.context(), &l, lease.AuthContext{
+		if err = k.Leases.Reserve(req.context(), &l, lease.AuthContext{
 			Action:      req.ActionName,
 			ResourceKey: resForLease,
 			Method:      req.Method,
@@ -289,10 +290,10 @@ func (k *Kernel) CheckExecutionWithRefund(req Request, gp config.GuardPolicy, pa
 			Currency:    cost.currency,
 			Tokens:      cost.tokens,
 		}, hold); err != nil {
-			k.dropFence(fenceTok)
+			k.dropFence(req.context(), fenceTok)
 			return nil, nil, fmt.Errorf("%w: %v", ErrLeaseDenied, err)
 		}
-		settle = func(spent bool) error { return k.Leases.Settle(hold, spent) }
+		settle = func(ctx context.Context, spent bool) error { return k.Leases.Settle(ctx, hold, spent) }
 	}
 
 	return fenceTok, settle, nil
@@ -303,41 +304,43 @@ func (k *Kernel) RecordProvenance(runID string, req Request) error {
 	if req.AgentID == "" && req.ParentRunID == "" && req.TxID == "" {
 		return nil
 	}
-	return k.Airlock.RecordProvenanceContext(req.context(), runID, req.AgentID, req.ParentRunID, req.TxID)
+	return k.Airlock.RecordProvenance(req.context(), runID, req.AgentID, req.ParentRunID, req.TxID)
 }
 
 // CommitFence commits an acquired fencing token and propagates any persistence/expiry error.
-func (k *Kernel) CommitFence(tok *concurrency.FenceToken) error {
+func (k *Kernel) CommitFence(ctx context.Context, tok *concurrency.FenceToken) error {
 	if tok == nil {
 		return nil
 	}
-	_, err := k.Concurrency.Commit(*tok)
-	return errors.Join(err, k.CommitFence(tok.Narrower))
+	_, err := k.Concurrency.Commit(ctx, *tok)
+	return errors.Join(err, k.CommitFence(ctx, tok.Narrower))
 }
 
 // AbortFence releases an acquired fencing token on clean failure.
-func (k *Kernel) AbortFence(tok *concurrency.FenceToken) error {
+func (k *Kernel) AbortFence(ctx context.Context, tok *concurrency.FenceToken) error {
 	if tok == nil {
 		return nil
 	}
-	return errors.Join(k.Concurrency.Abort(*tok), k.AbortFence(tok.Narrower))
+	return errors.Join(k.Concurrency.Abort(ctx, *tok), k.AbortFence(ctx, tok.Narrower))
 }
 
 // dropFence gives back the locks of a call that is refused. If the store does not
 // take them, they stay until they expire: the refusal is the same, but the next call
 // waits, so the operator is told.
-func (k *Kernel) dropFence(tok *concurrency.FenceToken) {
-	if err := k.AbortFence(tok); err != nil {
+func (k *Kernel) dropFence(ctx context.Context, tok *concurrency.FenceToken) {
+	ctx, cancel := store.Detached(ctx)
+	defer cancel()
+	if err := k.AbortFence(ctx, tok); err != nil {
 		logging.Or(k.Log).Warn("a lock of a refused call could not be given back", "resource", tok.ResourceKey, "error", err)
 	}
 }
 
 // RenewFence extends an active fencing token's expiration during long dispatches.
-func (k *Kernel) RenewFence(tok *concurrency.FenceToken, ttl time.Duration) error {
+func (k *Kernel) RenewFence(ctx context.Context, tok *concurrency.FenceToken, ttl time.Duration) error {
 	if tok == nil {
 		return nil
 	}
-	return errors.Join(k.Concurrency.Renew(*tok, ttl), k.RenewFence(tok.Narrower, ttl))
+	return errors.Join(k.Concurrency.Renew(ctx, *tok, ttl), k.RenewFence(ctx, tok.Narrower, ttl))
 }
 
 // PersistToInputs stores guard metadata on a RunRecord's Inputs map so approved or
@@ -550,15 +553,26 @@ type Renewal struct {
 	// TTL is how long each renewal lasts, and Every how often the lease is looked at.
 	// Every is a third of TTL when it is not set.
 	TTL, Every time.Duration
-	Now        func() time.Time // nil is the clock of the machine
-	Kernel     *Kernel
-	Fence      *concurrency.FenceToken
+	// Until is when the lease ends that the claim stored, on the monotonic clock of this
+	// process. The zero value is TTL from now.
+	Until  time.Time
+	Now    func() time.Time // nil is the clock of the machine; only SQLite uses it
+	Kernel *Kernel
+	Fence  *concurrency.FenceToken
 	// Lost is called when the claim or the lock is lost, so that the caller can stop
 	// the call.
 	Lost func()
 }
 
-// StartLeaseRenewer renews in the background until stop is called.
+// renewTime bounds one renewal. One that failed is tried again after retryRenewal.
+const (
+	renewTime    = 2 * time.Second
+	retryRenewal = time.Second
+)
+
+// StartLeaseRenewer renews in the background until stop is called. An error of the
+// store is no renewal: Lost is called when the time of the last lease that is known to
+// be stored has passed, whatever the store does meanwhile.
 func StartLeaseRenewer(ctx context.Context, r Renewal) (stop func()) {
 	leased := r.Store != nil && r.Owner != "" && r.Generation > 0
 	fenced := r.Kernel != nil && r.Fence != nil
@@ -581,31 +595,50 @@ func StartLeaseRenewer(ctx context.Context, r Renewal) (stop func()) {
 	if r.Lost == nil {
 		r.Lost = func() {}
 	}
+	if r.Until.IsZero() {
+		r.Until = time.Now().Add(r.TTL)
+	}
 	renewCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	lost := sync.OnceFunc(func() {
+		if renewCtx.Err() == nil {
+			r.Lost()
+		}
+	})
 	done := make(chan struct{})
+	// Beside the loop, because a renewal can hang.
+	var end *time.Timer
+	if leased {
+		end = time.AfterFunc(time.Until(r.Until), lost)
+	}
 	go func() {
 		defer close(done)
-		ticker := time.NewTicker(r.Every)
-		defer ticker.Stop()
+		next := time.NewTimer(r.Every)
+		defer next.Stop()
 		for {
 			select {
 			case <-renewCtx.Done():
 				return
-			case <-ticker.C:
+			case <-next.C:
 			}
+			next.Reset(r.Every)
 			if leased {
-				rCtx, rCancel := context.WithTimeout(renewCtx, 2*time.Second)
-				now := r.Now().UTC()
-				renewed, err := r.Store.RenewDispatchLease(rCtx, r.RunID, r.Owner, r.Generation,
-					now.Add(r.TTL).Format(time.RFC3339Nano), now.Format(store.DeadlineTime))
+				begun := time.Now()
+				rCtx, rCancel := context.WithTimeout(renewCtx, renewTime)
+				left, renewed, err := r.Store.RenewDispatchLease(rCtx, store.Renew{RunID: r.RunID, Owner: r.Owner, Generation: r.Generation, For: r.TTL, Now: r.Now()})
 				rCancel()
 				if err == nil && !renewed {
-					r.Lost()
+					lost()
 					return
 				}
+				if err != nil {
+					next.Reset(min(r.Every, retryRenewal))
+				} else {
+					r.Until = begun.Add(left)
+					end.Reset(time.Until(r.Until))
+				}
 			}
-			if fenced && r.Kernel.RenewFence(r.Fence, r.TTL) != nil {
-				r.Lost()
+			if fenced && r.Kernel.RenewFence(renewCtx, r.Fence, r.TTL) != nil {
+				lost()
 				return
 			}
 		}
@@ -613,6 +646,9 @@ func StartLeaseRenewer(ctx context.Context, r Renewal) (stop func()) {
 	return func() {
 		cancel()
 		<-done
+		if end != nil {
+			end.Stop()
+		}
 	}
 }
 

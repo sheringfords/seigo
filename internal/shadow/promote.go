@@ -58,13 +58,13 @@ func (m *Manager) Promote(ctx context.Context, c Caller, id string) (*Session, e
 	if !isSteward {
 		return nil, ErrStewardOnly
 	}
-	if err := m.Admit(c.Principal); err != nil {
+	if err := m.Admit(ctx, c.Principal); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrForbidden, err)
 	}
 	if s.State == StatePromoted || s.State == StatePartial {
-		return m.cleanup(s).view(), nil
+		return m.cleanup(ctx, s).view(), nil
 	}
-	if err := m.checkCreator(s); err != nil {
+	if err := m.checkCreator(ctx, s); err != nil {
 		return nil, err
 	}
 	if s.State == StateVerified && s.Witness != nil {
@@ -109,6 +109,8 @@ func (m *Manager) Promote(ctx context.Context, c Caller, id string) (*Session, e
 	p.clock = time.AfterFunc(limit, func() { cancel(context.DeadlineExceeded) })
 	defer p.clock.Stop()
 	runErr := p.run(work)
+	ctx, done := context.WithTimeout(ctx, cleanupTimeout) // what is left is short
+	defer done()
 	if errors.Is(runErr, errCrashed) {
 		return nil, runErr
 	}
@@ -133,7 +135,7 @@ func (m *Manager) Promote(ctx context.Context, c Caller, id string) (*Session, e
 		})
 		return nil, errors.Join(runErr, err)
 	}
-	return m.cleanup(s).view(), nil
+	return m.cleanup(ctx, s).view(), nil
 }
 
 // reopen forgets a promotion that changed nothing.
@@ -389,7 +391,7 @@ func (p *promotion) checkCurrent(ctx context.Context) error {
 		}
 	}
 	if w.Worker != nil { // revoked or enrolled again: its word no longer counts
-		if err := p.m.checkWorker(w.Worker.ID, w.Worker.Incarnation, w.Worker.Thumbprint); err != nil {
+		if err := p.m.checkWorker(ctx, w.Worker.ID, w.Worker.Incarnation, w.Worker.Thumbprint); err != nil {
 			return fmt.Errorf("%w: %w", ErrWitness, err)
 		}
 		if err := p.m.checkFork(ctx, w.Worker.ID, w.Worker.Incarnation); err != nil {

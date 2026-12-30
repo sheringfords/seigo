@@ -48,7 +48,7 @@ func txRepair(coord *tx.Coordinator, be store.Backend, id *proof.Identity, txID,
 		return 2
 	}
 	if planOnly {
-		s, err := coord.Get(txID)
+		s, err := coord.Get(context.Background(), txID)
 		if err != nil {
 			return txFail(err)
 		}

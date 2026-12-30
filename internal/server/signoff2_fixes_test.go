@@ -40,18 +40,18 @@ func TestQuarantineStaysInsideTenant(t *testing.T) {
 	}
 	mine, victim := e.only(t, "acme"), e.only(t, "globex")
 	// Provenance is recorded at dispatch, and these runs await approval.
-	if err := e.s.airlock.RecordProvenance(mine.ID, "acme-worker", "", "tenant/acme/tx-1"); err != nil {
+	if err := e.s.airlock.RecordProvenance(ctx, mine.ID, "acme-worker", "", "tenant/acme/tx-1"); err != nil {
 		t.Fatal(err)
 	}
 	// Scaffolding: globex's run recorded as a child of acme's run, inside
 	// acme's saga, by an agent of globex.
-	if err := e.s.airlock.RecordProvenance(victim.ID, "globex-worker", mine.ID, "tenant/acme/tx-1"); err != nil {
+	if err := e.s.airlock.RecordProvenance(ctx, victim.ID, "globex-worker", mine.ID, "tenant/acme/tx-1"); err != nil {
 		t.Fatal(err)
 	}
 	untouched := func(after string) {
 		t.Helper()
 		for _, id := range [][3]string{{"globex-worker", "", ""}, {"", victim.ID, ""}, {"", "", victim.ID}, {"", "", "tenant/globex/tx-1"}} {
-			if err := e.s.airlock.CheckAllowed(id[0], id[1], id[2]); err != nil {
+			if err := e.s.airlock.CheckAllowed(ctx, id[0], id[1], id[2]); err != nil {
 				t.Fatalf("after %s: globex is quarantined: %v", after, err)
 			}
 		}
@@ -95,11 +95,11 @@ func TestQuarantineStaysInsideTenant(t *testing.T) {
 		}
 		untouched(body)
 	}
-	if e.s.airlock.CheckAllowed("acme-worker", "", "") == nil || e.s.airlock.CheckAllowed("", "", "tenant/acme/tx-1") == nil {
+	if e.s.airlock.CheckAllowed(ctx, "acme-worker", "", "") == nil || e.s.airlock.CheckAllowed(ctx, "", "", "tenant/acme/tx-1") == nil {
 		t.Fatal("control: acme's own target is not quarantined")
 	}
 	// The automatic quarantine of a blocked flow has the same boundary.
-	if _, err := (tenantQuarantiner{e.s, ctx, authPrincipal{Principal: "acme-worker", Role: RoleAgent, Enforced: true}}).Quarantine("acme-worker", "ifc"); err != nil {
+	if _, err := (tenantQuarantiner{e.s, authPrincipal{Principal: "acme-worker", Role: RoleAgent, Enforced: true}}).Quarantine(ctx, "acme-worker", "ifc"); err != nil {
 		t.Fatal(err)
 	}
 	untouched("automatic quarantine")
