@@ -157,7 +157,9 @@ func (m *Manager) Push(ctx context.Context, c Caller, name string, cmd PushComma
 	out, err := m.receive(ctx, c, app, s.ID, cmd, receive)
 	if err != nil {
 		if started { // nothing arrived, so the session would only take a place
-			_, _ = m.Discard(context.WithoutCancel(ctx), c, s.ID)
+			tidy, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
+			defer cancel()
+			_, _ = m.Discard(tidy, c, s.ID)
 		}
 		return nil, err
 	}
@@ -233,7 +235,9 @@ func (m *Manager) receive(ctx context.Context, c Caller, app config.ShadowApp, i
 		}
 		return nil
 	}()
-	out, uerr := m.update(context.WithoutCancel(ctx), id, nonce, func(cur *Session) error {
+	write, done := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
+	defer done()
+	out, uerr := m.update(write, id, nonce, func(cur *Session) error {
 		if err != nil { // the session is what it was before
 			cur.State, cur.Op = cur.Op.From, nil
 			return nil

@@ -109,6 +109,7 @@
 - With SQLite, a process in another container was taken for dead, because its process number was not known here. Only the end of its claim counts now.
 - A clock that went back could make a key look younger than it is, and allow a retry after the target had forgotten the key. Such a retry is refused.
 - Calls of agents could use all connections to PostgreSQL, and an operator could not stop them. Operators have connections of their own.
+- With SQLite, a write waited for the one before it without any limit. It ends with its request now.
 - `synchronous_commit` could be off through a setting of the role or the database. Each connection sets it to on.
 - An answer `409` of a worker effect said "settled without this worker" when it was only the claim that had ended.
 - A revocation or a call count of a lease could be lost in the move from version 0.7, if the database failed in the middle. A quarantine that was lifted could

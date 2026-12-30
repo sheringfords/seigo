@@ -73,15 +73,29 @@ type RunRecord struct {
 
 // Store manages durable Runs and signed Events in embedded SQLite (WAL mode).
 type Store struct {
-	db  *sql.DB    // one connection, for writes
-	mu  sync.Mutex // held by the write transaction
-	rdb *sql.DB    // read-only connections
+	db  *sql.DB   // one connection, for writes
+	mu  writeLock // held by the write transaction
+	rdb *sql.DB   // read-only connections
 
 	poisonOnce sync.Once
 	poisoned   chan struct{} // closed when a sync has failed
 
 	testHookCommit func() error // nil outside tests: what COMMIT returns instead of committing
 }
+
+// writeLock is a mutex that is waited for no longer than ctx lasts.
+type writeLock chan struct{}
+
+func (l writeLock) lock(ctx context.Context) error {
+	select {
+	case l <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (l writeLock) unlock() { <-l }
 
 const maxSQLiteReaders = 8
 
@@ -131,7 +145,7 @@ func openSQLite(stateDir, synchronous string, migrate bool) (*Store, error) {
 	}
 	rdb.SetMaxOpenConns(maxSQLiteReaders)
 	rdb.SetMaxIdleConns(maxSQLiteReaders)
-	s := &Store{db: db, rdb: rdb, poisoned: make(chan struct{})}
+	s := &Store{db: db, rdb: rdb, mu: make(writeLock, 1), poisoned: make(chan struct{})}
 	if !migrate {
 		return s, nil
 	}
@@ -207,8 +221,10 @@ CREATE INDEX IF NOT EXISTS idx_events_run_seq ON events(run_id, seq ASC);
 // with bounded jittered retries on transient SQLITE_BUSY / SQLITE_LOCKED errors.
 func (s *Store) withImmediateTx(ctx context.Context, fn func(conn *sql.Conn) error) error {
 	return retryBusy(ctx, func() (err error) {
-		s.mu.Lock()
-		defer s.mu.Unlock()
+		if err := s.mu.lock(ctx); err != nil {
+			return err
+		}
+		defer s.mu.unlock()
 		if err := s.usable(); err != nil {
 			return err
 		}

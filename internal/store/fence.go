@@ -102,7 +102,7 @@ func (p fencedPool) BeginTx(ctx context.Context, o pgx.TxOptions) (pgx.Tx, error
 		return tx, err
 	}
 	if err := checkLeadership(ctx, pgShadowTx{tx}, ` FOR SHARE`); err != nil {
-		_ = tx.Rollback(context.WithoutCancel(ctx))
+		rollback(ctx, tx)
 		return nil, err
 	}
 	return tx, nil

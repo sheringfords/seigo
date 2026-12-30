@@ -21,7 +21,11 @@ func (s *Server) lockCheckpoint(w http.ResponseWriter, r *http.Request, session 
 		writeJSON(w, http.StatusConflict, map[string]any{"error": "checkpoint update in progress"})
 		return func() {}, false
 	}
-	return func() { _ = s.concurrency.Abort(context.WithoutCancel(r.Context()), token) }, true
+	return func() {
+		ctx, cancel := store.Detached(r.Context())
+		defer cancel()
+		_ = s.concurrency.Abort(ctx, token)
+	}, true
 }
 
 type checkpointState = admission.CheckpointState

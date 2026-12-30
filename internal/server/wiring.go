@@ -680,6 +680,8 @@ func (s *Server) enforceGitIntent(w http.ResponseWriter, r *http.Request, p auth
 // releaseGitFence gives a scope back that the caller does not know of. If the store
 // does not take it, pushes to the scope wait until it expires.
 func (s *Server) releaseGitFence(ctx context.Context, l *gitfence.Lease) {
+	ctx, cancel := store.Detached(ctx)
+	defer cancel()
 	if err := s.gitFence.Release(ctx, l); err != nil {
 		s.log.Warn("a Git scope could not be given back", "scopes", strings.Join(l.Scopes, " "), "error", err)
 	}

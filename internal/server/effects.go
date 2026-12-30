@@ -360,7 +360,9 @@ func (p *effectSurface) Render(ctx context.Context, out effectkernel.Outcome) {
 func (s *Server) mayShow(ctx context.Context, w http.ResponseWriter, r *http.Request, p authPrincipal, run store.RunRecord) bool {
 	reader := p
 	reader.Principal = ifcPrincipalName(p, r)
-	if err := s.recordRunRead(context.WithoutCancel(ctx), reader, ifcSessionFrom(r, reader), run); err != nil {
+	ctx, cancel := store.Detached(ctx)
+	defer cancel()
+	if err := s.recordRunRead(ctx, reader, ifcSessionFrom(r, reader), run); err != nil {
 		s.withholdOutput(w, run, err)
 		return false
 	}

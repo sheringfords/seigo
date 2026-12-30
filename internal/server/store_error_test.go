@@ -286,3 +286,51 @@ func TestNoSilentStateDivergenceOnStoreError(t *testing.T) {
 		})
 	}
 }
+
+// slowFork is a store whose write of an epoch is stored, but not answered in time.
+type slowFork struct {
+	*store.Store
+	slow bool
+}
+
+func (f *slowFork) UpdateKV(ctx context.Context, namespace, key string, fn func([]byte, bool) ([]byte, error)) error {
+	err := f.Store.UpdateKV(ctx, namespace, key, fn)
+	if err == nil && f.slow && namespace == "checkpoint_epochs" {
+		return context.DeadlineExceeded
+	}
+	return err
+}
+
+// If nobody knows whether the fork of a rollback is stored, the memory of the epochs
+// that were given up is still rolled back later.
+func TestRollbackThatIsNotAnsweredIsRecovered(t *testing.T) {
+	st, err := store.OpenTestCopy(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	be := &slowFork{Store: st}
+	s := v07Server(t, Options{Store: be})
+	ts := httptest.NewServer(s)
+	defer ts.Close()
+	post := func(path string, body any, want int) {
+		t.Helper()
+		if code, _, raw := v07Request(t, ts.Client(), ts.URL, "POST", path, "operator-test-token", body, nil); code != want {
+			t.Fatalf("%s: %d %s", path, code, raw)
+		}
+	}
+	post("/v1/epochs/start", map[string]any{"session_id": "s"}, 201)
+	post("/v1/epochs/advance", map[string]any{"session_id": "s"}, 200)
+	be.slow = true
+	post("/v1/epochs/rollback", map[string]any{"session_id": "s", "to_epoch": 1}, 500)
+	be.slow = false
+	if left, err := st.ListKV(t.Context(), "server_memory_rollbacks"); err != nil || len(left) != 1 {
+		t.Fatalf("%v, %v: the rollback of the memory is forgotten", left, err)
+	}
+	if err := s.recoverMemoryRollbacks(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if left, err := st.ListKV(t.Context(), "server_memory_rollbacks"); err != nil || len(left) != 0 {
+		t.Fatalf("%v, %v: the rollback of the memory is not finished", left, err)
+	}
+}

@@ -109,6 +109,8 @@ func (m *Manager) Promote(ctx context.Context, c Caller, id string) (*Session, e
 	p.clock = time.AfterFunc(limit, func() { cancel(context.DeadlineExceeded) })
 	defer p.clock.Stop()
 	runErr := p.run(work)
+	ctx, done := context.WithTimeout(ctx, cleanupTimeout) // what is left is short
+	defer done()
 	if errors.Is(runErr, errCrashed) {
 		return nil, runErr
 	}

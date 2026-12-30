@@ -10,8 +10,10 @@ import (
 // It changes nothing. It gives up after a while and says how long that was.
 func (s *Store) WaitForTurn(ctx context.Context) (time.Duration, error) {
 	begun := time.Now()
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	if err := s.mu.lock(ctx); err != nil {
+		return 0, err
+	}
+	defer s.mu.unlock()
 	conn, err := s.db.Conn(ctx)
 	if err != nil {
 		return 0, err

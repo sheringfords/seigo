@@ -14,6 +14,7 @@ import (
 
 	"github.com/sheringfords/seigo/internal/airlock"
 	"github.com/sheringfords/seigo/internal/proof"
+	"github.com/sheringfords/seigo/internal/store"
 )
 
 // SinkClass categorizes where data goes when it leaves a tool call.
@@ -492,7 +493,9 @@ func (g *Guard) CheckFlow(ctx context.Context, req FlowRequest) error {
 		if target != "" {
 			reason := fmt.Sprintf("ifc: blocked flow of [%s] to %s sink %q", xe.Offending, xe.Class, xe.Sink)
 			// Also when the caller has gone, or it could escape by hanging up.
-			rep, qErr := g.Quarantiner.Quarantine(context.WithoutCancel(ctx), target, reason)
+			write, cancel := store.Detached(ctx)
+			rep, qErr := g.Quarantiner.Quarantine(write, target, reason)
+			cancel()
 			if qErr != nil {
 				xe.QuarantineErr = qErr.Error()
 			} else {

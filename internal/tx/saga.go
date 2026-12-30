@@ -279,6 +279,15 @@ func (c *Coordinator) mutateSagaByRuns(ctx context.Context, txID string, fn func
 	})
 }
 
+// persist changes a stored saga around an effect: also when the caller has gone, and for
+// a limited time. If it fails, the lease of whoever compensates ends by itself, and a
+// step that was being undone counts as uncertain.
+func (c *Coordinator) persist(ctx context.Context, txID string, fn func(*Saga) error) (*Saga, error) {
+	ctx, cancel := store.Detached(ctx)
+	defer cancel()
+	return c.mutateSaga(ctx, txID, false, fn)
+}
+
 func (c *Coordinator) mutateSaga(ctx context.Context, txID string, createOnly bool, fn func(*Saga) error) (*Saga, error) {
 	if c.be != nil {
 		return c.mutateStored(ctx, txID, createOnly, func(s *Saga, _ store.RunView) error { return fn(s) })
@@ -769,7 +778,7 @@ func (c *Coordinator) FailStepAndCompensate(ctx context.Context, txID, failedSte
 			held         bool
 		)
 		// 1. Durably persist COMPENSATING + attempt ID BEFORE external execution (no lock held during execFn!).
-		_, err := c.mutateSaga(context.WithoutCancel(ctx), txID, false, func(s *Saga) error {
+		_, err := c.persist(ctx, txID, func(s *Saga) error {
 			if s.CompOwner != compOwner {
 				return fmt.Errorf("%w: ownership lost on %s", ErrCompensationInProgress, txID)
 			}
@@ -824,7 +833,7 @@ func (c *Coordinator) FailStepAndCompensate(ctx context.Context, txID, failedSte
 			if isUncertain {
 				uncertain = true
 			}
-			if _, persistErr := c.mutateSaga(context.WithoutCancel(ctx), txID, false, func(s *Saga) error {
+			if _, persistErr := c.persist(ctx, txID, func(s *Saga) error {
 				st := s.Steps[stepID]
 				if err := checkCurrentAttempt(st, s.CompOwner, compOwner, stepSnapshot.CompAttemptID); err != nil {
 					return err
@@ -847,7 +856,7 @@ func (c *Coordinator) FailStepAndCompensate(ctx context.Context, txID, failedSte
 			break
 		}
 
-		_, err = c.mutateSaga(context.WithoutCancel(ctx), txID, false, func(s *Saga) error {
+		_, err = c.persist(ctx, txID, func(s *Saga) error {
 			st := s.Steps[stepID]
 			if err := checkCurrentAttempt(st, s.CompOwner, compOwner, stepSnapshot.CompAttemptID); err != nil {
 				return err
@@ -865,7 +874,7 @@ func (c *Coordinator) FailStepAndCompensate(ctx context.Context, txID, failedSte
 		report.CompensatedOrder = append(report.CompensatedOrder, stepID)
 	}
 
-	finalSaga, err := c.mutateSaga(context.WithoutCancel(ctx), txID, false, func(s *Saga) error {
+	finalSaga, err := c.persist(ctx, txID, func(s *Saga) error {
 		if s.CompOwner != compOwner {
 			return fmt.Errorf("%w: saga %s is no longer owned by %s", ErrStaleCompletion, txID, compOwner)
 		}

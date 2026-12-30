@@ -524,9 +524,16 @@ func (s *Server) handleEpochRollback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// The epoch is given up, so the fork follows also when the caller has gone.
-	st, err := s.epochs.RollbackAndFork(context.WithoutCancel(r.Context()), session, req.ToEpoch, req.NewBranch)
+	fork, cancel := store.Detached(r.Context())
+	defer cancel()
+	st, err := s.epochs.RollbackAndFork(fork, session, req.ToEpoch, req.NewBranch)
 	if err != nil {
-		_ = s.clearMemoryRollback(r.Context(), rollbackKey)
+		if fork.Err() != nil || errors.Is(err, context.DeadlineExceeded) {
+			// It may be stored. The sweep looks, and rolls the memory back if it is.
+			s.internalError(w, "fork the epoch", err, nil)
+			return
+		}
+		_ = s.clearMemoryRollback(fork, rollbackKey)
 		writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error()})
 		return
 	}

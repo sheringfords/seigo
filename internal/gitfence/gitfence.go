@@ -312,9 +312,11 @@ func (c *Controller) AcquireIntents(ctx context.Context, specs []IntentSpec, run
 	id := hex.EncodeToString(random[:])
 	var gates []concurrency.FenceToken
 	release := func(tokens []concurrency.FenceToken) error {
+		ctx, cancel := store.Detached(ctx)
+		defer cancel()
 		var errs []error
 		for i := len(tokens) - 1; i >= 0; i-- {
-			errs = append(errs, c.exact.Abort(context.WithoutCancel(ctx), tokens[i]))
+			errs = append(errs, c.exact.Abort(ctx, tokens[i]))
 		}
 		return errors.Join(errs...)
 	}

@@ -244,7 +244,7 @@ func pgMigrateOne(ctx context.Context, pool *pgxpool.Pool, m migration) error {
 	if err != nil {
 		return err
 	}
-	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+	defer rollback(ctx, tx)
 	if _, err := tx.Exec(ctx, withoutTimeouts); err != nil {
 		return err
 	}

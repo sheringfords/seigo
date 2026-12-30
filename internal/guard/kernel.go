@@ -328,7 +328,9 @@ func (k *Kernel) AbortFence(ctx context.Context, tok *concurrency.FenceToken) er
 // take them, they stay until they expire: the refusal is the same, but the next call
 // waits, so the operator is told.
 func (k *Kernel) dropFence(ctx context.Context, tok *concurrency.FenceToken) {
-	if err := k.AbortFence(context.WithoutCancel(ctx), tok); err != nil {
+	ctx, cancel := store.Detached(ctx)
+	defer cancel()
+	if err := k.AbortFence(ctx, tok); err != nil {
 		logging.Or(k.Log).Warn("a lock of a refused call could not be given back", "resource", tok.ResourceKey, "error", err)
 	}
 }

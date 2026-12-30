@@ -190,7 +190,7 @@ func (p *PostgresStore) ClaimWithEvents(ctx context.Context, id *proof.Identity,
 	if err != nil {
 		return Grant{}, false, err
 	}
-	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+	defer rollback(ctx, tx)
 	for _, lock := range circuitLocks(c.Limits) {
 		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, lock); err != nil {
 			return Grant{}, false, err
@@ -256,7 +256,7 @@ func (p *PostgresStore) beginClaim(ctx context.Context, runID string) (pgx.Tx, e
 		err = keyOpen(runID, func(n *int) error { return tx.QueryRow(ctx, keyClosedSQL, runID).Scan(n) })
 	}
 	if err != nil {
-		_ = tx.Rollback(context.WithoutCancel(ctx))
+		rollback(ctx, tx)
 		return nil, err
 	}
 	return tx, nil

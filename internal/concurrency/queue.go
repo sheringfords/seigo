@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/sheringfords/seigo/internal/store"
 )
 
 // ErrQueueShed means that a call was turned away while it waited, or before. It took
@@ -149,9 +151,11 @@ func (c *Controller) AcquireAll(ctx context.Context, who Claimant, reqs []LockRe
 	tokens := make([]FenceToken, len(reqs))
 	taken := 0
 	defer func() {
-		if err != nil {
+		if err != nil && taken > 0 {
+			ctx, cancel := store.Detached(ctx)
+			defer cancel()
 			for _, i := range order[:taken] {
-				_ = c.Abort(context.WithoutCancel(ctx), tokens[i])
+				_ = c.Abort(ctx, tokens[i])
 			}
 		}
 	}()
@@ -236,7 +240,9 @@ func (c *Controller) takeLock(ctx context.Context, who Claimant, req LockRequest
 	defer cancel()
 	tok, err := c.Acquire(bounded, req.ResourceKey, who.RunID, who.AgentID, req.ExpectedVersion, ttl)
 	if err == nil && ctx.Err() != nil {
-		_ = c.Abort(context.WithoutCancel(ctx), tok)
+		free, done := store.Detached(ctx)
+		defer done()
+		_ = c.Abort(free, tok)
 		return FenceToken{}, ctx.Err()
 	}
 	return tok, err

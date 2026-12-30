@@ -84,7 +84,9 @@ func (m *Manager) verify(ctx context.Context, c Caller, id string, replayOnly bo
 
 	// The claim must be released even if the caller has gone away.
 	passed := report != nil && report.Passed
-	out, err := m.update(context.WithoutCancel(ctx), id, nonce, func(cur *Session) error {
+	write, done := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
+	defer done()
+	out, err := m.update(write, id, nonce, func(cur *Session) error {
 		copies := cur.Copies
 		cur.Owners, cur.Copies, cur.Unsure = s.Owners, s.Copies, s.Unsure // the first copy may have fixed them
 		if replayOnly && passed {
@@ -133,7 +135,8 @@ func (m *Manager) verify(ctx context.Context, c Caller, id string, replayOnly bo
 // verification that it just carried out. Promotion asks for that signature. If
 // there is none, the session is open again.
 func (m *Manager) witnessHead(ctx context.Context, app config.ShadowApp, s *Session) (*Session, error) {
-	ctx = context.WithoutCancel(ctx)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cosignTimeout+cleanupTimeout)
+	defer cancel()
 	head, refusal := m.cosign(ctx, app, s, s.Witness.Worker)
 	out, err := m.update(ctx, s.ID, "", func(cur *Session) error {
 		if cur.Witness == nil || cur.Witness.Signature != s.Witness.Signature || cur.State != StateVerified {

@@ -601,7 +601,9 @@ func (a *Airlock) Check(ctx context.Context, sub Subject) error {
 	if reason, bad := ps.QuarantinedRuns[prid]; bad {
 		refusal := fmt.Errorf("%w: parent_run_id %q is quarantined (%s)", ErrQuarantined, prid, reason)
 		if rid != "" {
-			return notRecorded(refusal, rid, a.mutate(context.WithoutCancel(ctx), func(s *persistedState) error {
+			ctx, cancel := store.Detached(ctx)
+			defer cancel()
+			return notRecorded(refusal, rid, a.mutate(ctx, func(s *persistedState) error {
 				s.QuarantinedRuns[rid] = "descendant of quarantined run " + prid
 				return nil
 			}))

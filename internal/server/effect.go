@@ -140,7 +140,10 @@ func (p *proxySurface) Render(ctx context.Context, out effectkernel.Outcome) {
 		// The answer is new to this caller, whoever it was for at first.
 		reader := p.principal
 		reader.Principal = ifcPrincipalName(reader, p.r)
-		if err := s.recordRunRead(context.WithoutCancel(ctx), reader, ifcSessionFrom(p.r, reader), run); err != nil {
+		write, cancel := store.Detached(ctx)
+		err := s.recordRunRead(write, reader, ifcSessionFrom(p.r, reader), run)
+		cancel()
+		if err != nil {
 			s.withholdOutput(w, run, err)
 			return
 		}
@@ -443,7 +446,11 @@ func (c *proxyCall) Send(ctx context.Context, run store.RunRecord, fence *concur
 	s, said := c.s, &c.said
 	*said = targetAnswer{}
 	// Again: the session may have entered another epoch in between.
-	defer s.forgetSessionReads(context.WithoutCancel(ctx), run)
+	defer func() {
+		ctx, cancel := store.Detached(ctx)
+		defer cancel()
+		s.forgetSessionReads(ctx, run)
+	}()
 	unknown := func(reason string) effectkernel.Report {
 		return effectkernel.Report{State: store.StateUncertain, Reason: said.injected.ScrubString(reason)}
 	}

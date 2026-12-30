@@ -50,10 +50,11 @@ func (k *Kernel) ReserveBudget(ctx context.Context, run store.RunRecord, req gua
 }
 
 // SettleBudget says what became of the dispatch. Each part is settled once: what
-// comes later changes nothing. It belongs to the caller of ctx, and is done also when that
-// one has gone.
+// comes later changes nothing. It belongs to the caller of ctx, and is tried also when that
+// one has gone, for a limited time.
 func (k *Kernel) SettleBudget(ctx context.Context, b *Budget, f Fate) error {
-	ctx = context.WithoutCancel(ctx)
+	ctx, cancel := store.Detached(ctx)
+	defer cancel()
 	if f == GivenUp || f == Claimed {
 		if settle := b.lease; settle != nil {
 			b.lease = nil

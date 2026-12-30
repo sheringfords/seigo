@@ -38,6 +38,8 @@ func (m *Manager) SettlePromotion(ctx context.Context, c Caller, id string) (*Se
 	defer cancel()
 	p := &promotion{m: m, app: app, s: s, nonce: nonce, steward: c.Principal}
 	unchanged, err := p.settle(work)
+	ctx, done := context.WithTimeout(ctx, cleanupTimeout) // what is left is short
+	defer done()
 	if err != nil || unchanged {
 		if unchanged && s.Lease != nil {
 			if err := m.Fence.Release(ctx, s.Lease); err == nil {

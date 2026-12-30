@@ -143,7 +143,9 @@ const EventNearDuplicate = "near_duplicate"
 func (k *Kernel) hold(ctx context.Context, run store.RunRecord, t Terms, res policy.Result, why []proof.Event) Outcome {
 	evs := append(why, k.event(run, proof.EventApprovalRequested, t.Actor, Note{Summary: fmt.Sprintf("Approval required (%s)", res.Reason)}))
 	now := k.stamp()
-	ok, err := k.Store.TransitionWithEvent(context.WithoutCancel(ctx), k.Identity, run.ID, run.State, store.StateAwaitingApproval, "", now, evs...)
+	write, cancel := store.Detached(ctx)
+	defer cancel()
+	ok, err := k.Store.TransitionWithEvent(write, k.Identity, run.ID, run.State, store.StateAwaitingApproval, "", now, evs...)
 	if err != nil {
 		return fault(run, "hold the run for approval", err)
 	}
@@ -189,7 +191,9 @@ func (k *Kernel) postpone(ctx context.Context, out Outcome, why string) Outcome 
 		return out
 	}
 	now := k.stamp()
-	if _, err := k.Store.TransitionRunState(context.WithoutCancel(ctx), out.Run.ID, store.StatePending, store.StateRetryableConflict, why, now); err != nil {
+	write, cancel := store.Detached(ctx)
+	defer cancel()
+	if _, err := k.Store.TransitionRunState(write, out.Run.ID, store.StatePending, store.StateRetryableConflict, why, now); err != nil {
 		return fault(out.Run, "record that the call may try again", err)
 	}
 	out.Run.State, out.Run.ErrorSummary, out.Run.UpdatedAt = store.StateRetryableConflict, why, now
@@ -199,7 +203,9 @@ func (k *Kernel) postpone(ctx context.Context, out Outcome, why string) Outcome 
 // end fails a run that was refused before anybody claimed it.
 func (k *Kernel) end(ctx context.Context, out Outcome, actor, why string) Outcome {
 	run, now := &out.Run, k.stamp()
-	ok, err := k.Store.TransitionWithEvent(context.WithoutCancel(ctx), k.Identity, run.ID, run.State, store.StateFailed, why, now,
+	write, cancel := store.Detached(ctx)
+	defer cancel()
+	ok, err := k.Store.TransitionWithEvent(write, k.Identity, run.ID, run.State, store.StateFailed, why, now,
 		k.event(*run, proof.EventFailed, actor, Note{Summary: "Refused before dispatch: " + why}))
 	if err != nil {
 		return fault(*run, "record the refusal", err)
