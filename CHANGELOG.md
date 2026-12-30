@@ -4,7 +4,7 @@
 
 **Check these before you upgrade:**
 
-1. **The database gets schema version 23.** Upgrade all servers that share a database together. An older program refuses
+1. **The database gets schema version 24.** Upgrade all servers that share a database together. An older program refuses
    the database afterwards, so make a backup first.
 2. **`seigo inference serve` no longer believes `fast_fenced` from everybody.** Set `SEIGO_PRIORITY_TOKEN` (at least 32
    characters) and let the harness send it in `X-Seigo-Priority-Token`. Without it, such a turn gets the default
@@ -84,9 +84,33 @@
 29. **More failures of the store stop an operation** that went on before: the move of leases, quarantines and memory from an old version, the record of where a run came
     from, and `sagas.json` if it cannot be read. `/v1/health?deep=1`, `/v1/runs` and `/v1/quarantine` answer with an error where they said 0 or nothing.
 30. **A fence token of the old form with a resource that is not UTF-8 is refused.** The present form cannot write such a name.
+31. **A PostgreSQL server that runs with `fsync=off` is refused.** For a test database there is `seigo serve --unsafe-allow-fsync-off`, or
+    `SEIGO_UNSAFE_ALLOW_FSYNC_OFF=1` for every command. Failover to an asynchronous replica still breaks the write guarantee. See
+    [PostgreSQL](docs/operations.md#postgresql).
+32. **A server opens up to 48 connections to PostgreSQL**, 12 of them for operators only. It opened 4, or as many as the machine has processors. Check `max_connections`.
+    `pool_max_conns` in the DSN still sets the first number. A statement may take 30 seconds and wait 10 for a lock, unless the role or the database says something else.
+33. **A success that Seigo could not record reaches the caller.** It was a `500` or a `409`. Now it is the answer of the target with `X-Seigo-Settlement-Warning:
+    not_recorded`. The effect took place, so do not send it under another key.
+34. **A call whose server crashed before it was sent ends as `FAILED`**, and no longer as `UNCERTAIN`. Send it again under a new key.
+35. **`seigo serve --anchor-file` does not start if the database is behind the anchor log.** After a restore that you want, begin a new file with
+    `seigo anchor publish --new-log`. See [restore](docs/operations.md#restore).
+36. **An answer that is no text is base64 in the API**, and `target_output_encoding` says so.
 
 ### Fixed
 
+- On PostgreSQL, an answer with a NUL byte or with bytes that are not UTF-8, such as a PDF, could not be stored. The effect had taken place, and the caller got an
+  error. Such answers are stored in base64 now, on both databases, and a repeated call gets the same bytes.
+- The outcome of a call was written with one try of 5 seconds. There are more tries now, for up to 15 seconds.
+- A success that arrived after the claim was lost was thrown away. It settles the run now, if nobody sent the call again.
+- Claims ended by the clock of each server. A server whose clock was fast could take the call of another one for dead. On PostgreSQL only the clock
+  of the database counts now.
+- An error while a claim was renewed was ignored, so a call could go on after its claim had ended. It is cut off now when the last expiry
+  passes without a renewal. The claim is also renewed between the claim and the call, and checked in the transaction right before the call is sent.
+- With SQLite, a process in another container was taken for dead, because its process number was not known here. Only the end of its claim counts now.
+- A clock that went back could make a key look younger than it is, and allow a retry after the target had forgotten the key. Such a retry is refused.
+- Calls of agents could use all connections to PostgreSQL, and an operator could not stop them. Operators have connections of their own.
+- `synchronous_commit` could be off through a setting of the role or the database. Each connection sets it to on.
+- An answer `409` of a worker effect said "settled without this worker" when it was only the claim that had ended.
 - A revocation or a call count of a lease could be lost in the move from version 0.7, if the database failed in the middle. A quarantine that was lifted could
   come back in the same way.
 - A call could be sent although its place in the quarantine graph was not stored. A later quarantine of its parent then missed it.
@@ -222,7 +246,8 @@
   `total_deadline`. Without the last two nothing changes. None of them allows a second call. See
   [operations](docs/operations.md#timeouts-heartbeats-and-deadlines).
 - `POST /v1/runs/{id}/heartbeat`, for a worker that has a `heartbeat_timeout`. A stale generation gets `409 lease_lost`.
-- `HeartbeatTimeout` and `ApprovalDeadlineExpire` in `SeigoKernel.tla`. The safety invariants no longer need the assumption that a lease outlives its request.
+- `ApprovalDeadlineExpire`, `LeaseRunsOut`, `ClaimUnused` and `LateSuccess` in `SeigoKernel.tla`. A lease can end at any time, which stands for clocks that differ and
+  processes that pause. The safety invariants no longer need the assumption that a lease outlives its request.
 - The simulation has a wireless network, whose late deliveries have a heavy tail. See evidence §2.30.
 - **An external verifier signs the history of each shadow session** that it verifies, and refuses one that does not extend what it saw
   before. See [remote workers](docs/remote-worker-profile.md#one-history-of-a-session).

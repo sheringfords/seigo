@@ -60,7 +60,7 @@ seigo verify <id>
 
 | Method | Result |
 | :--- | :--- |
-| TLA+ model checking | 11,374,825 states of the kernel model and 0 violations, within small bounds |
+| TLA+ model checking | 11,374,825 states of the kernel model and 0 violations, within small bounds. The [latest change of the model](docs/conformance/evidence-v1.0.md#241-durable-commits-leases-by-the-clock-of-the-database-and-known-outcomes) has not been checked with TLC yet |
 | Crash simulation | 5,000 schedules with killed processes and swarms, 0 violations |
 | Mutation tests | 1,199 deliberate bugs, each caught by a test |
 | Policy decision | 1.6 us for 8 rules, without an allocation ([benchmarks](docs/benchmarks.md)) |

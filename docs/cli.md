@@ -96,7 +96,7 @@ seigo show <id> [--json]
 seigo doctor [--state <dir>] [--remote --server <url>] [--verify-first-op]
 seigo policy test [--json] <policy.yaml> <fixtures.json>
 seigo config explain [--json | --yaml] [<file>] | seigo config check [<file>]
-seigo serve [--listen 127.0.0.1:7700] [--state <dir>] [--dsn postgres://...] [--tls-cert <pem> --tls-key <pem> [--mtls-client-ca <pem>]] [--trust-upstream-tls] [--insecure-local-dev] [--agent-uid <uid|name>] [--webhook <url>] [--allow-shell-actions] [--allow-local-shadow-verify] [--appa-default-budget-bits 64] [--authority-checkpoint <file>] [--rotate-incarnation] [--drain-timeout 15s] [--log-format text|json] [--anchor-file <log>] [--anchor-url <https://...>] [--anchor-interval 5m]
+seigo serve [--listen 127.0.0.1:7700] [--state <dir>] [--dsn postgres://...] [--tls-cert <pem> --tls-key <pem> [--mtls-client-ca <pem>]] [--trust-upstream-tls] [--insecure-local-dev] [--agent-uid <uid|name>] [--webhook <url>] [--allow-shell-actions] [--allow-local-shadow-verify] [--appa-default-budget-bits 64] [--authority-checkpoint <file>] [--rotate-incarnation] [--unsafe-allow-fsync-off] [--drain-timeout 15s] [--log-format text|json] [--anchor-file <log>] [--anchor-url <https://...>] [--anchor-interval 5m]
 seigo proxy [--scope <name>] [--state <dir>] [--policy-default deny|require_approval|allow] [--principal <name>] [--session-id <id> --epoch <n>] -- <mcp-cmd> [args...]
 seigo wrap <claude|codex|cursor|generic> [--scope <name>] [--policy-default deny|require_approval|allow] -- <mcp-cmd> [args...]
 seigo verifier <keygen|serve|enroll|revoke|check-sandbox> [flags]
@@ -137,6 +137,8 @@ seigo evidence <keygen|sign> [flags]
   start until it is given `--accept-restored-database <incarnation>`, once. See
   [operations](operations.md#restore). With the file, leases and approval tokens also outlast a clean
   restart. `--rotate-incarnation` ends them. See [restarts](operations.md#restarts-and-authority).
+- `seigo serve --unsafe-allow-fsync-off` opens a PostgreSQL server that runs with `fsync=off`. It is for test databases only. See
+  [operations](operations.md#postgresql).
 - `seigo tx step --key <operation-key>` says which key the step's call has, and `seigo tx
   attach <tx-id> --step <step> --run <run-id>` names its run. With either, compensation and
   repair take the run into account before it is committed to the step.

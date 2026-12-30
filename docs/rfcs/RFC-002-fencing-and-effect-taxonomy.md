@@ -181,7 +181,7 @@ yields safety where they are enforced. Seigo states the boundary explicitly.
 - **The gateway choke point.** On `seigo serve` and `seigo proxy`, Seigo itself
   sends the outbound request. It sends only while holding the current
   generation. It cancels the request context when the lease is lost, and it
-  sets lease TTL = timeout + 30 s (assumption A1), or the heartbeat timeout for a
+  sets lease TTL = timeout + 30 s, or the heartbeat timeout for a
   worker that sends heartbeats. For targets reached only
   through the gateway, this provides at-most-once *dispatch* per generation.
   With RFC-003's zero-secret broker the agent cannot bypass the gateway,
