@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/sheringfords/seigo/internal/proof"
 )
 
@@ -82,33 +81,45 @@ CREATE TABLE IF NOT EXISTS kv_state (
 `
 }
 
-// OpenPostgres connects to PostgreSQL using pgxpool and runs versioned migrations.
+// OpenPostgres is OpenPostgresWith for a command that does one thing at a time.
 func OpenPostgres(ctx context.Context, dsn string) (*PostgresStore, error) {
-	cfg, err := pgxpool.ParseConfig(dsn)
+	return OpenPostgresWith(ctx, dsn, PostgresOptions{})
+}
+
+// OpenPostgresWith connects to PostgreSQL using pgxpool and runs versioned migrations.
+// It fails with ErrNotDurable when the server can lose what it has committed.
+func OpenPostgresWith(ctx context.Context, dsn string, o PostgresOptions) (_ *PostgresStore, err error) {
+	pool, err := postgresPool(ctx, dsn, o.connections(dsn))
 	if err != nil {
-		return nil, fmt.Errorf("parse postgres DSN: %w", err)
+		return nil, err
 	}
-	pool, err := pgxpool.NewWithConfig(ctx, cfg)
-	if err != nil {
-		return nil, fmt.Errorf("connect postgres: %w", err)
-	}
+	p := &PostgresStore{pool: fencedPool{Pool: pool}}
+	defer func() {
+		if err != nil {
+			_ = p.Close()
+		}
+	}()
 	if err := pool.Ping(ctx); err != nil {
-		pool.Close()
 		return nil, fmt.Errorf("ping postgres: %w", err)
 	}
+	if err := checkDurable(ctx, pool, o.AllowFsyncOff || os.Getenv(UnsafeFsyncOff) == "1"); err != nil {
+		return nil, fmt.Errorf("open postgres: %w", err)
+	}
 	if err := checkPostgresSchema(ctx, pool, postgresMigrations()); err != nil {
-		pool.Close()
 		return nil, fmt.Errorf("open postgres: %w", err)
 	}
 	if err := migratePostgres(ctx, pool, postgresMigrations()); err != nil {
-		pool.Close()
 		return nil, fmt.Errorf("init postgres schema: %w", err)
 	}
 	if err := resetForeignXIDs(ctx, pool); err != nil {
-		pool.Close()
 		return nil, fmt.Errorf("open postgres: %w", err)
 	}
-	return &PostgresStore{pool: fencedPool{pool}}, nil
+	if o.OperatorConnections > 0 {
+		if p.pool.operators, err = postgresPool(ctx, dsn, o.OperatorConnections); err != nil {
+			return nil, err
+		}
+	}
+	return p, nil
 }
 
 func (p *PostgresStore) Close() error {
@@ -126,17 +137,20 @@ func (p *PostgresStore) insertRun(ctx context.Context, tx pgx.Tx, r RunRecord, c
 	if err != nil {
 		return false, err
 	}
+	output, encoding := EncodeOutput(r.TargetOutput)
 	tag, err := tx.Exec(ctx, `
 INSERT INTO runs (
 	id, tenant_id, principal_id, action_name, idempotency_key, input_json, input_hash, state, dispatch_pid,
 	command_rendered, exit_code, target_output, verify_output, error_summary,
 	reconciliation_disposition, reconciliation_reason, reconciliation_actor, reconciled_at,
-	retry_count, created_at, updated_at, semantic_snapshot, total_deadline_at
-) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23)`+conflict,
+	retry_count, created_at, updated_at, semantic_snapshot, total_deadline_at,
+	target_output_encoding, dispatch_host
+) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25)`+conflict,
 		r.ID, runTenantOr(r.TenantID), r.PrincipalID, r.ActionName, r.IdempotencyKey, string(inputJSON), r.InputHash, r.State, r.DispatchPID,
-		r.CommandRendered, r.ExitCode, r.TargetOutput, r.VerifyOutput, r.ErrorSummary,
-		r.ReconciliationDisposition, r.ReconciliationReason, r.ReconciliationActor, r.ReconciledAt,
+		printable(r.CommandRendered), r.ExitCode, output, printable(r.VerifyOutput), printable(r.ErrorSummary),
+		r.ReconciliationDisposition, printable(r.ReconciliationReason), r.ReconciliationActor, r.ReconciledAt,
 		r.RetryCount, r.CreatedAt, r.UpdatedAt, r.SemanticSnapshot, r.TotalDeadlineAt,
+		encoding, r.DispatchHost,
 	)
 	if err != nil || tag.RowsAffected() != 1 {
 		return false, err
@@ -333,7 +347,7 @@ func (p *PostgresStore) TransitionWithEvent(ctx context.Context, id *proof.Ident
 UPDATE runs
 SET state = $1, dispatch_pid = 0, error_summary = $2, updated_at = $3
 WHERE id = $4 AND state = $5`,
-		toState, errorSummary, updatedAt, runID, fromState,
+		toState, printable(errorSummary), updatedAt, runID, fromState,
 	)
 	if err != nil || tag.RowsAffected() != 1 {
 		return false, err
@@ -363,6 +377,7 @@ func (p *PostgresStore) CompleteWithEvents(ctx context.Context, id *proof.Identi
 	if err := CheckRunInvariants(r); err != nil {
 		return err
 	}
+	output, encoding := EncodeOutput(r.TargetOutput)
 	tx, err := p.pool.Begin(ctx)
 	if err != nil {
 		return err
@@ -383,11 +398,12 @@ UPDATE runs SET
 	reconciliation_reason = $9,
 	reconciliation_actor = $10,
 	reconciled_at = $11,
-	updated_at = $12
+	updated_at = $12,
+	target_output_encoding = $16
 WHERE id = $13 AND state = 'DISPATCHED' AND dispatch_owner = $14 AND dispatch_generation = $15`,
-		r.State, r.DispatchPID, r.CommandRendered, r.ExitCode, r.TargetOutput, r.VerifyOutput, r.ErrorSummary,
-		r.ReconciliationDisposition, r.ReconciliationReason, r.ReconciliationActor, r.ReconciledAt,
-		r.UpdatedAt, r.ID, ownerID, generation,
+		r.State, r.DispatchPID, printable(r.CommandRendered), r.ExitCode, output, printable(r.VerifyOutput), printable(r.ErrorSummary),
+		r.ReconciliationDisposition, printable(r.ReconciliationReason), r.ReconciliationActor, r.ReconciledAt,
+		r.UpdatedAt, r.ID, ownerID, generation, encoding,
 	)
 	if err != nil {
 		return err
@@ -410,6 +426,7 @@ func (p *PostgresStore) UpdateRun(ctx context.Context, r RunRecord) error {
 		return err
 	}
 	allowed := statesAllowedBefore(r.State)
+	output, encoding := EncodeOutput(r.TargetOutput)
 	tag, err := p.pool.Exec(ctx, `
 UPDATE runs SET
 	state = $1,
@@ -423,11 +440,12 @@ UPDATE runs SET
 	reconciliation_reason = $9,
 	reconciliation_actor = $10,
 	reconciled_at = $11,
-	updated_at = $12
+	updated_at = $12,
+	target_output_encoding = $15
 WHERE id = $13 AND state = ANY($14)`,
-		r.State, r.DispatchPID, r.CommandRendered, r.ExitCode, r.TargetOutput, r.VerifyOutput, r.ErrorSummary,
-		r.ReconciliationDisposition, r.ReconciliationReason, r.ReconciliationActor, r.ReconciledAt,
-		r.UpdatedAt, r.ID, allowed,
+		r.State, r.DispatchPID, printable(r.CommandRendered), r.ExitCode, output, printable(r.VerifyOutput), printable(r.ErrorSummary),
+		r.ReconciliationDisposition, printable(r.ReconciliationReason), r.ReconciliationActor, r.ReconciledAt,
+		r.UpdatedAt, r.ID, allowed, encoding,
 	)
 	if err != nil {
 		return err
@@ -454,7 +472,8 @@ SELECT id, action_name, idempotency_key, input_json, input_hash, state, dispatch
        command_rendered, exit_code, target_output, verify_output, error_summary,
        reconciliation_disposition, reconciliation_reason, reconciliation_actor, reconciled_at,
        retry_count, created_at, updated_at, tenant_id, principal_id, semantic_snapshot,
-       attempt_deadline_at, total_deadline_at, heartbeat_timeout_ms, last_heartbeat_at
+       attempt_deadline_at, total_deadline_at, heartbeat_timeout_ms, last_heartbeat_at,
+       target_output_encoding, dispatch_host
 FROM runs`
 
 func scanPGRun(row pgx.Row) (*RunRecord, error) {
@@ -468,7 +487,7 @@ func scanPGRun(row pgx.Row) (*RunRecord, error) {
 // scanPGRunRow returns what it could read of a malformed row with the error.
 func scanPGRunRow(row pgx.Row) (*RunRecord, error) {
 	var r RunRecord
-	var inputJSON string
+	var inputJSON, encoding string
 	var exitCode sql.NullInt64
 	err := row.Scan(
 		&r.ID, &r.ActionName, &r.IdempotencyKey, &inputJSON, &r.InputHash, &r.State, &r.DispatchPID,
@@ -477,6 +496,7 @@ func scanPGRunRow(row pgx.Row) (*RunRecord, error) {
 		&r.ReconciliationDisposition, &r.ReconciliationReason, &r.ReconciliationActor, &r.ReconciledAt,
 		&r.RetryCount, &r.CreatedAt, &r.UpdatedAt, &r.TenantID, &r.PrincipalID, &r.SemanticSnapshot,
 		&r.AttemptDeadlineAt, &r.TotalDeadlineAt, &r.HeartbeatTimeoutMS, &r.LastHeartbeatAt,
+		&encoding, &r.DispatchHost,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
@@ -488,11 +508,12 @@ func scanPGRunRow(row pgx.Row) (*RunRecord, error) {
 		v := int(exitCode.Int64)
 		r.ExitCode = &v
 	}
-	inputs, err := decodeRunInputs(inputJSON)
-	if err != nil {
+	if r.Inputs, err = decodeRunInputs(inputJSON); err != nil {
 		return &r, err
 	}
-	r.Inputs = inputs
+	if r.TargetOutput, err = DecodeOutput(r.TargetOutput, encoding); err != nil {
+		return &r, err
+	}
 	return &r, nil
 }
 
@@ -580,7 +601,7 @@ UPDATE runs SET state = 'RECONCILED',
     reconciliation_disposition = $1, reconciliation_reason = $2, reconciliation_actor = $3,
     reconciled_at = $4, updated_at = $5
 WHERE id = $6 AND state = 'UNCERTAIN'`,
-		r.ReconciliationDisposition, r.ReconciliationReason, r.ReconciliationActor, r.ReconciledAt, r.UpdatedAt, r.ID,
+		r.ReconciliationDisposition, printable(r.ReconciliationReason), r.ReconciliationActor, r.ReconciledAt, r.UpdatedAt, r.ID,
 	)
 	if err != nil {
 		return err
@@ -598,6 +619,7 @@ func (p *PostgresStore) AutoReconcile(ctx context.Context, id *proof.Identity, r
 	if err := checkReconciled(r); err != nil {
 		return false, err
 	}
+	output, encoding := EncodeOutput(r.TargetOutput)
 	tx, err := p.pool.Begin(ctx)
 	if err != nil {
 		return false, err
@@ -607,9 +629,11 @@ func (p *PostgresStore) AutoReconcile(ctx context.Context, id *proof.Identity, r
 	tag, err := tx.Exec(ctx, `
 UPDATE runs SET state = 'RECONCILED',
     reconciliation_disposition = $1, reconciliation_reason = $2, reconciliation_actor = $3,
-    reconciled_at = $4, updated_at = $5
+    reconciled_at = $4, updated_at = $5,
+    exit_code = $8, target_output = $9, target_output_encoding = $10, verify_output = $11
 WHERE id = $6 AND state = 'UNCERTAIN' AND dispatch_generation = $7`,
-		r.ReconciliationDisposition, r.ReconciliationReason, r.ReconciliationActor, r.ReconciledAt, r.UpdatedAt, r.ID, r.DispatchGeneration,
+		r.ReconciliationDisposition, printable(r.ReconciliationReason), r.ReconciliationActor, r.ReconciledAt, r.UpdatedAt, r.ID, r.DispatchGeneration,
+		r.ExitCode, output, encoding, printable(r.VerifyOutput),
 	)
 	if err != nil {
 		return false, err
@@ -631,26 +655,28 @@ WHERE id = $6 AND state = 'UNCERTAIN' AND dispatch_generation = $7`,
 
 func (p *PostgresStore) ClaimAbsentRetry(ctx context.Context, id *proof.Identity, runID string, dispatchPID int, updatedAt string, maxRetries int, probeEv proof.Event) (bool, error) {
 	owner := fmt.Sprintf("pid-%d", dispatchPID)
-	leaseExp := time.Now().UTC().Add(60 * time.Second).Format(time.RFC3339Nano)
-	_, claimed, err := p.ClaimAbsentRetryLease(ctx, id, runID, owner, leaseExp, updatedAt, maxRetries, probeEv, Attempt{})
+	_, claimed, err := p.ClaimAbsentRetryLease(ctx, id, ClaimRequest{RunID: runID, Owner: owner, Lasts: time.Minute, UpdatedAt: updatedAt}, maxRetries, probeEv)
 	return claimed, err
 }
 
-func (p *PostgresStore) ClaimAbsentRetryLease(ctx context.Context, id *proof.Identity, runID, ownerID, leaseExpiresAt, updatedAt string, maxRetries int, probeEv proof.Event, at Attempt) (int64, bool, error) {
+func (p *PostgresStore) ClaimAbsentRetryLease(ctx context.Context, id *proof.Identity, c ClaimRequest, maxRetries int, probeEv proof.Event) (g Grant, claimed bool, err error) {
 	if err := ValidateRunTransition(StateUncertain, StateDispatched); err != nil {
-		return 0, false, err
+		return Grant{}, false, err
 	}
-	tx, err := p.beginClaim(ctx, runID)
+	tx, err := p.beginClaim(ctx, c.RunID)
 	if err != nil {
-		return 0, false, err
+		return Grant{}, false, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	var gen int64
+	if g, err = c.grant(ctx, pgShadowTx{tx}); err != nil {
+		return Grant{}, false, err
+	}
 	err = tx.QueryRow(ctx, `
 UPDATE runs
 SET state = 'DISPATCHED',
     dispatch_pid = $1,
+    dispatch_host = $9,
     dispatch_owner = $2,
     dispatch_generation = dispatch_generation + 1,
     lease_expires_at = $3,
@@ -662,21 +688,21 @@ SET state = 'DISPATCHED',
     last_heartbeat_at = ''
 WHERE id = $5 AND state = 'UNCERTAIN' AND retry_count < $6
 RETURNING dispatch_generation`,
-		os.Getpid(), ownerID, leaseExpiresAt, updatedAt, runID, maxRetries, at.DeadlineAt, at.heartbeatMS(),
-	).Scan(&gen)
+		os.Getpid(), c.Owner, g.ExpiresAt, c.UpdatedAt, c.RunID, maxRetries, g.DeadlineAt, c.Attempt.heartbeatMS(), ProcessSpace(),
+	).Scan(&g.Generation)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return 0, false, nil
+		return Grant{}, false, nil
 	}
 	if err != nil {
-		return 0, false, err
+		return Grant{}, false, err
 	}
 	if _, err := pgAppendEvent(ctx, tx, id, probeEv); err != nil {
-		return 0, false, err
+		return Grant{}, false, err
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return 0, false, err
+		return Grant{}, false, err
 	}
-	return gen, true, nil
+	return g, true, nil
 }
 
 func pgAppendEvent(ctx context.Context, tx pgx.Tx, id *proof.Identity, ev proof.Event) (proof.Event, error) {
@@ -693,7 +719,7 @@ func pgAppendEvent(ctx context.Context, tx pgx.Tx, id *proof.Identity, ev proof.
 	ev.Seq = lastSeq + 1
 	ev.PreviousEventHash = lastHash
 
-	signed, err := id.SignEvent(ev)
+	signed, err := id.SignEvent(printableEvent(ev))
 	if err != nil {
 		return proof.Event{}, err
 	}

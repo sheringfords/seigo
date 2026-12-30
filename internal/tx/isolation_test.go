@@ -73,7 +73,7 @@ func stepRun(t *testing.T, be store.Backend, txID, state string) store.RunRecord
 }
 
 func claimStep(be store.Backend, run store.RunRecord, limits ...store.CircuitLimit) (*permit.DispatchClaim, error) {
-	return permit.Dispatch(context.Background(), be, &run, run.State, permit.Lease{Owner: "o", ExpiresAt: "2099-01-01T00:00:00Z", Now: run.UpdatedAt}, limits...)
+	return permit.Dispatch(context.Background(), be, &run, run.State, permit.Lease{Owner: "o", Lasts: time.Hour, UpdatedAt: run.UpdatedAt}, limits...)
 }
 
 // Compensation reads that the step of a saga has no run that may act, and
@@ -155,7 +155,7 @@ func TestClaimAndCompensationExclude(t *testing.T) {
 			if err := undoings["compensate"](c, "refused"); !errors.Is(err, ErrStepInFlight) {
 				t.Fatal(err)
 			}
-			if claim, err := permit.Retry(context.Background(), be, c.identity, &run, permit.Lease{Owner: "o", ExpiresAt: "2099-01-01T00:00:00Z", Now: run.UpdatedAt}, 1,
+			if claim, err := permit.Retry(context.Background(), be, c.identity, &run, permit.Lease{Owner: "o", Lasts: time.Hour, UpdatedAt: run.UpdatedAt}, 1,
 				proof.Event{RunID: run.ID, EventType: proof.EventProbeConfirmedAbsent, TimestampUTC: run.UpdatedAt}); claim == nil || err != nil {
 				t.Fatalf("%v %v", claim, err)
 			}

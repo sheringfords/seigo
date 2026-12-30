@@ -69,6 +69,7 @@ func sqliteMigrations() []migration {
 		{21, v21Migrations("")},
 		{22, v22SQLiteMigrations()},
 		{23, v23Migrations(`INTEGER`)},
+		{24, V24MigrationsSQL()},
 	}
 }
 
@@ -101,6 +102,7 @@ func postgresMigrations() []migration {
 		{21, v21Migrations(pgBytewise)},
 		{22, v22PostgresMigrations()},
 		{23, v23Migrations(`BIGINT`)},
+		{24, V24MigrationsSQL()},
 	}
 }
 
@@ -243,6 +245,9 @@ func pgMigrateOne(ctx context.Context, pool *pgxpool.Pool, m migration) error {
 		return err
 	}
 	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+	if _, err := tx.Exec(ctx, withoutTimeouts); err != nil {
+		return err
+	}
 	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, pgMigrationLock); err != nil {
 		return err
 	}

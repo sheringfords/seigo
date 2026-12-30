@@ -115,7 +115,7 @@ func testIdentity(t *testing.T) *proof.Identity {
 // process is one life of Seigo on a database.
 func process(be store.Backend, id *proof.Identity, name string, late time.Duration) *Kernel {
 	now := func() time.Time { return time.Now().Add(late) }
-	return &Kernel{Store: be, Identity: id, Guards: guard.New(be, id), Owner: name, Active: &Active{}, Now: now, Wall: now}
+	return &Kernel{Store: be, Identity: id, Guards: guard.New(be, id), Owner: name, Active: &Active{}, Now: now, Wall: now, SettleWithin: 200 * time.Millisecond}
 }
 
 func propose(k *Kernel, key string, call Call) *Proposal {

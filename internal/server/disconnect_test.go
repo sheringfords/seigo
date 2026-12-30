@@ -20,7 +20,7 @@ type roaming struct {
 	leave func()
 }
 
-func (r *roaming) ClaimWithEvents(ctx context.Context, id *proof.Identity, c store.ClaimRequest) (int64, bool, error) {
+func (r *roaming) ClaimWithEvents(ctx context.Context, id *proof.Identity, c store.ClaimRequest) (store.Grant, bool, error) {
 	r.leave()
 	return r.Backend.ClaimWithEvents(ctx, id, c)
 }

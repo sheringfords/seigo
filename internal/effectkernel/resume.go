@@ -215,7 +215,7 @@ func (k *Kernel) tryRetry(ctx context.Context, run store.RunRecord, call Call, t
 	}
 	defer k.Active.add(run.ID)()
 	before, lease := run, k.lease(t, nil)
-	why.TimestampUTC = lease.Now
+	why.TimestampUTC = lease.UpdatedAt
 	claim, err := claimed(ctx, func(ctx context.Context) (*permit.DispatchClaim, error) {
 		return permit.Retry(ctx, k.Store, k.Identity, &run, lease, store.MaxAbsentRetries, why)
 	})

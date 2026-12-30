@@ -455,7 +455,7 @@ func TestV07LeaderSweepRecoversInterruptedMemoryAndExpiredRuns(t *testing.T) {
 	if err != nil || len(entries) != 0 {
 		t.Fatal("interrupted rollback was not recovered")
 	}
-	for id, want := range map[string]string{"stale-pending": store.StateRetryableConflict, "expired-dispatch": store.StateUncertain} {
+	for id, want := range map[string]string{"stale-pending": store.StateRetryableConflict, "expired-dispatch": store.StateFailed} {
 		run, err := s.store.GetRunByID(ctx, id)
 		if err != nil || run.State != want {
 			t.Fatalf("%s recovery state mismatch", id)

@@ -45,7 +45,7 @@ func TestClaimAndUseCarryTheirEvidence(t *testing.T) {
 		ev := func(kind string, details map[string]any) proof.Event {
 			return proof.Event{RunID: run.ID, EventType: kind, TimestampUTC: run.CreatedAt, Details: details}
 		}
-		req := ClaimRequest{RunID: run.ID, From: StatePending, Owner: "o", ExpiresAt: "2099-01-01T00:00:00Z", Now: run.CreatedAt}
+		req := ClaimRequest{RunID: run.ID, From: StatePending, Owner: "o", Lasts: time.Minute, Clock: time.Now(), UpdatedAt: run.CreatedAt}
 		unsignable := map[string]any{"x": make(chan int)}
 
 		req.Events = []proof.Event{ev(proof.EventAuthorized, unsignable)}
@@ -62,7 +62,8 @@ func TestClaimAndUseCarryTheirEvidence(t *testing.T) {
 			t.Fatalf("a claim with the evidence of another run: %v %v", ok, err)
 		}
 		req.Events = []proof.Event{ev(proof.EventAuthorized, nil)}
-		gen, ok, err := be.ClaimWithEvents(ctx, id, req)
+		got, ok, err := be.ClaimWithEvents(ctx, id, req)
+		gen := got.Generation
 		if err != nil || !ok || gen != 1 {
 			t.Fatalf("%d %v %v", gen, ok, err)
 		}
@@ -70,7 +71,7 @@ func TestClaimAndUseCarryTheirEvidence(t *testing.T) {
 			t.Fatalf("%v %v", ok, err)
 		}
 
-		use := DispatchUse{RunID: run.ID, Owner: "o", Generation: gen, Operation: run.ActionName, Resource: run.InputHash}
+		use := DispatchUse{RunID: run.ID, Owner: "o", Generation: gen, Operation: run.ActionName, Resource: run.InputHash, Now: time.Now()}
 		if err := be.UseDispatch(ctx, id, use, ev(proof.EventDispatched, unsignable)); err == nil {
 			t.Fatal("the claim was used without its evidence")
 		}

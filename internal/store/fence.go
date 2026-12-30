@@ -69,15 +69,35 @@ func checkLeadership(ctx context.Context, tx shadowTx, lock string) error {
 
 // fencedPool is the connection pool of PostgresStore. Every write goes through
 // Begin, BeginTx or Exec, and these check the leadership. Query and QueryRow are
-// for reading.
-type fencedPool struct{ *pgxpool.Pool }
+// for reading. Each method uses the connections that are for its context.
+type fencedPool struct {
+	*pgxpool.Pool
+	operators *pgxpool.Pool // nil when all share Pool
+}
+
+func (p fencedPool) Query(ctx context.Context, q string, args ...any) (pgx.Rows, error) {
+	return p.of(ctx).Query(ctx, q, args...)
+}
+
+func (p fencedPool) QueryRow(ctx context.Context, q string, args ...any) pgx.Row {
+	return p.of(ctx).QueryRow(ctx, q, args...)
+}
+
+func (p fencedPool) Ping(ctx context.Context) error { return p.of(ctx).Ping(ctx) }
+
+func (p fencedPool) Close() {
+	p.Pool.Close()
+	if p.operators != nil {
+		p.operators.Close()
+	}
+}
 
 func (p fencedPool) Begin(ctx context.Context) (pgx.Tx, error) {
 	return p.BeginTx(ctx, pgx.TxOptions{})
 }
 
 func (p fencedPool) BeginTx(ctx context.Context, o pgx.TxOptions) (pgx.Tx, error) {
-	tx, err := p.Pool.BeginTx(ctx, o)
+	tx, err := p.of(ctx).BeginTx(ctx, o)
 	if err != nil || o.AccessMode == pgx.ReadOnly {
 		return tx, err
 	}
@@ -90,7 +110,7 @@ func (p fencedPool) BeginTx(ctx context.Context, o pgx.TxOptions) (pgx.Tx, error
 
 func (p fencedPool) Exec(ctx context.Context, q string, args ...any) (tag pgconn.CommandTag, err error) {
 	if _, led := ctx.Value(leadershipKey{}).(Leadership); !led {
-		return p.Pool.Exec(ctx, q, args...)
+		return p.of(ctx).Exec(ctx, q, args...)
 	}
 	err = pgx.BeginFunc(ctx, p, func(tx pgx.Tx) error {
 		tag, err = tx.Exec(ctx, q, args...)

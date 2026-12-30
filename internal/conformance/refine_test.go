@@ -193,6 +193,11 @@ func TestReplicasRefineKernelSpec(t *testing.T) {
 				// The first round has the crashes. In the next ones nobody dies and the
 				// claims of the dead have run out.
 				for round := range 3 {
+					if round > 0 {
+						for key := range calls {
+							expire(t, watched, key)
+						}
+					}
 					var wg sync.WaitGroup
 					for i, be := range stores {
 						k := replica(be, id, fmt.Sprintf("replica-%d-life-%d", i, round), time.Duration(round)*time.Hour)
@@ -236,6 +241,16 @@ func TestReplicasRefineKernelSpec(t *testing.T) {
 			})
 		})
 	}
+}
+
+// expire lets the time of the claim of a run pass, by the clock of the store.
+func expire(t *testing.T, be store.Backend, key string) {
+	t.Helper()
+	run, err := be.GetRunByIdempotencyKey(context.Background(), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.AgeClaim(t, be, run.ID, time.Hour)
 }
 
 // commitCutter is a proxy to PostgreSQL that lets one COMMIT through and then cuts
@@ -349,6 +364,9 @@ func TestCommitWithoutAnswer(t *testing.T) {
 		// Another replica has a connection that works. It asks at once, and again when
 		// the claim has run out.
 		for i, late := range []time.Duration{0, time.Hour} {
+			if late > 0 {
+				expire(t, direct, key)
+			}
 			submit(replica(direct, id, fmt.Sprintf("second-%d", i), late), key, replicaCall{to: to})
 		}
 		run, err := direct.GetRunByIdempotencyKey(ctx, key)
@@ -395,6 +413,7 @@ func history() []store.RunChange {
 		{Run: "x", State: store.StatePending},
 		{Run: "x", State: store.StateAwaitingApproval},
 		{Run: "x", State: store.StateDispatched, Owner: "a", Generation: 1},
+		{Run: "x", State: store.StateDispatched, Owner: "a", Generation: 1, Used: true},
 		{Run: "x", State: store.StateUncertain, Owner: "a", Generation: 1},
 		{Run: "x", State: store.StateDispatched, Owner: "b", Generation: 2, Retries: 1},
 		{Run: "x", Effect: true},
@@ -412,12 +431,18 @@ func TestRefinementRejectsWhatTheSpecForbids(t *testing.T) {
 	applied := store.RunChange{Run: "x", Effect: true}
 	for name, change := range map[string]func([]store.RunChange) []store.RunChange{
 		"does not begin PENDING":           func(h []store.RunChange) []store.RunChange { return h[1:] },
-		"leaves out the claim":             func(h []store.RunChange) []store.RunChange { return slices.Delete(h, 2, 3) },
-		"goes on after its end":            func(h []store.RunChange) []store.RunChange { return append(h, h[4]) },
-		"claims no success for the target": func(h []store.RunChange) []store.RunChange { return slices.Delete(h, 5, 6) },
-		"sends again what was applied":     func(h []store.RunChange) []store.RunChange { return slices.Insert(h, 4, applied) },
+		"leaves out the claim":             func(h []store.RunChange) []store.RunChange { return slices.Delete(h, 2, 4) },
+		"unknown and nothing was sent":     func(h []store.RunChange) []store.RunChange { return slices.Delete(h, 3, 4) },
+		"goes on after its end":            func(h []store.RunChange) []store.RunChange { return append(h, h[5]) },
+		"claims no success for the target": func(h []store.RunChange) []store.RunChange { return slices.Delete(h, 6, 7) },
+		"sends again what was applied":     func(h []store.RunChange) []store.RunChange { return append(h[:5:5], applied, h[5]) },
 		"an effect that no claim sent":     func(h []store.RunChange) []store.RunChange { return append(h, applied) },
-		"fails and the target applied it":  func(h []store.RunChange) []store.RunChange { h[6].State = store.StateFailed; return h },
+		"fails and the target applied it":  func(h []store.RunChange) []store.RunChange { h[7].State = store.StateFailed; return h },
+		"a later claim that was not used fails": func(h []store.RunChange) []store.RunChange {
+			failed := h[7]
+			failed.State = store.StateFailed
+			return append(h[:5:5], failed)
+		},
 		"another owner without a new claim": func(h []store.RunChange) []store.RunChange {
 			return slices.Insert(h, 3, store.RunChange{Run: "x", State: store.StateDispatched, Owner: "z", Generation: 1})
 		},

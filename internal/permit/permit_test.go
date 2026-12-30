@@ -14,7 +14,7 @@ import (
 
 const at = "2026-01-02T03:04:05.000000Z"
 
-var lease = Lease{Owner: "server-a", ExpiresAt: "2099-01-01T00:00:00Z", Now: at}
+var lease = Lease{Owner: "server-a", Lasts: time.Hour, UpdatedAt: at}
 
 func newRun(t *testing.T, be store.Backend, id string) store.RunRecord {
 	t.Helper()
@@ -37,7 +37,7 @@ func dispatch(t *testing.T, be store.Backend, run *store.RunRecord) *DispatchCla
 // again is the claim that another process would hold if it knew all of c: the
 // memory of the first one is gone.
 func again(be store.Backend, c *DispatchClaim) *DispatchClaim {
-	return &DispatchClaim{be: be, use: c.use}
+	return &DispatchClaim{be: be, now: c.now, use: c.use}
 }
 
 func TestDispatchClaimIsUsedOnceAcrossReopen(t *testing.T) {
@@ -46,8 +46,11 @@ func TestDispatchClaimIsUsedOnceAcrossReopen(t *testing.T) {
 		be := open()
 		spent, unspent := newRun(t, be, "spent"), newRun(t, be, "unspent")
 		c1, c2 := dispatch(t, be, &spent), dispatch(t, be, &unspent)
-		if spent.State != store.StateDispatched || spent.DispatchGeneration != 1 || spent.DispatchOwner != lease.Owner || spent.LeaseExpiresAt != lease.ExpiresAt {
+		if spent.State != store.StateDispatched || spent.DispatchGeneration != 1 || spent.DispatchOwner != lease.Owner || spent.LeaseExpiresAt == "" {
 			t.Fatalf("the run does not show its claim: %+v", spent)
+		}
+		if row, err := be.GetRunByID(ctx, spent.ID); err != nil || row.LeaseExpiresAt != spent.LeaseExpiresAt {
+			t.Fatalf("the claim says %s, and the store %s: %v", spent.LeaseExpiresAt, row.LeaseExpiresAt, err)
 		}
 		// A second claim of the same run is not given.
 		copied := spent

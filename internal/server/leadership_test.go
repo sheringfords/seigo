@@ -293,7 +293,7 @@ func TestStaleLeaderChangesNothing(t *testing.T) {
 		if n := w.sent.Load(); n != 1 {
 			t.Errorf("control: the leader sent %d calls", n)
 		}
-		for id, want := range map[string]string{"stale-pending": store.StateRetryableConflict, "lost-dispatch": store.StateUncertain,
+		for id, want := range map[string]string{"stale-pending": store.StateRetryableConflict, "lost-dispatch": store.StateFailed,
 			"cancelled": store.StateFailed, w.approved: store.StateReported} {
 			if run, err := be.GetRunByID(ctx, id); err != nil || run.State != want {
 				t.Errorf("control: run %s is %+v %v, want %s", id, run, err, want)

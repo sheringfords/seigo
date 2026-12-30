@@ -153,6 +153,9 @@ func TestProbeFreeRetryWindow(t *testing.T) {
 	if ProbeFreeRetryAllowed(EffectIdempotent, idem, 24*time.Hour, at(13*time.Hour), now) {
 		t.Fatal("retry past retention/2 must be refused")
 	}
+	if ProbeFreeRetryAllowed(EffectIdempotent, idem, 24*time.Hour, at(-time.Second), now) {
+		t.Fatal("a clock that went back must not make the key young again")
+	}
 	if ProbeFreeRetryAllowed(EffectIdempotent, idem, 0, at(time.Second), now) {
 		t.Fatal("undeclared retention must fail closed")
 	}
@@ -187,6 +190,22 @@ func TestAbsentRetryQuiescenceIdempotentUsesCreatedAt(t *testing.T) {
 	ok2, _ := AbsentRetryQuiescenceCheck(EffectIdempotent, freshCreated, updatedAt, now, 30*time.Second, DefaultQuiescenceGrace, 10*time.Second)
 	if !ok2 {
 		t.Fatal("expected true when CreatedAt is within dedupe_retention")
+	}
+}
+
+// The clock of the machine jumped back after the run was changed. The run looks young,
+// and its key may be forgotten.
+func TestClockThatWentBackAllowsNoRetry(t *testing.T) {
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	created, updated := now.Add(-time.Hour).Format(time.RFC3339Nano), now.Add(20*time.Hour).Format(time.RFC3339Nano)
+	ok, why := AbsentRetryQuiescenceCheck(EffectIdempotent, created, updated, now, time.Second, DefaultQuiescenceGrace, 24*time.Hour)
+	if ok || !strings.Contains(why, "clock") {
+		t.Errorf("%v %q", ok, why)
+	}
+	for at, back := range map[string]bool{updated: true, created: false, now.Format(time.RFC3339Nano): false, "": false, "no time": false} {
+		if ClockWentBack(at, now) != back {
+			t.Errorf("%q: %v", at, !back)
+		}
 	}
 }
 

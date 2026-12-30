@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"sync/atomic"
+	"time"
 
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/store"
@@ -32,17 +33,23 @@ var (
 
 // DispatchClaim is the right to send the call of one run once.
 type DispatchClaim struct {
-	be   store.Backend
-	id   *proof.Identity
-	use  store.DispatchUse
-	used atomic.Bool
+	be    store.Backend
+	id    *proof.Identity
+	use   store.DispatchUse
+	now   func() time.Time
+	until time.Time
+	used  atomic.Bool
 }
 
-// Lease says who claims a run and until when.
+// Lease says who claims a run and for how long. The store counts the time from the
+// claim on, by its own clock.
 type Lease struct {
-	Owner     string
-	ExpiresAt string
-	Now       string
+	Owner string
+	Lasts time.Duration
+	// Clock is the clock of the caller, for a store that has none of its own. It is
+	// read again when the claim is used.
+	Clock     func() time.Time
+	UpdatedAt string
 	Attempt   store.Attempt
 	// Events are the evidence that the run may be sent, signed by Signer. They are
 	// stored in the transaction of the claim. Signer also signs what Use stores.
@@ -53,8 +60,9 @@ type Lease struct {
 // Dispatch claims run, which must be in state from, and returns nil when it is
 // no longer there. It fails with store.ErrCircuitFull when a limit is reached.
 func Dispatch(ctx context.Context, be store.Backend, run *store.RunRecord, from string, l Lease, limits ...store.CircuitLimit) (*DispatchClaim, error) {
-	return claim(ctx, be, run, l, func() (int64, bool, error) {
-		return be.ClaimWithEvents(ctx, l.Signer, store.ClaimRequest{RunID: run.ID, From: from, Owner: l.Owner, ExpiresAt: l.ExpiresAt, Now: l.Now, Limits: limits, Attempt: l.Attempt, Events: l.Events})
+	return claim(ctx, be, run, l, func(c store.ClaimRequest) (store.Grant, bool, error) {
+		c.From, c.Limits, c.Events = from, limits, l.Events
+		return be.ClaimWithEvents(ctx, l.Signer, c)
 	})
 }
 
@@ -62,27 +70,40 @@ func Dispatch(ctx context.Context, be store.Backend, run *store.RunRecord, from 
 // evidence of that. It returns nil when no retry is left.
 func Retry(ctx context.Context, be store.Backend, id *proof.Identity, run *store.RunRecord, l Lease, maxRetries int, evidence proof.Event) (*DispatchClaim, error) {
 	l.Signer = id
-	return claim(ctx, be, run, l, func() (int64, bool, error) {
-		return be.ClaimAbsentRetryLease(ctx, id, run.ID, l.Owner, l.ExpiresAt, l.Now, maxRetries, evidence, l.Attempt)
+	return claim(ctx, be, run, l, func(c store.ClaimRequest) (store.Grant, bool, error) {
+		return be.ClaimAbsentRetryLease(ctx, id, c, maxRetries, evidence)
 	})
 }
 
-func claim(ctx context.Context, be store.Backend, run *store.RunRecord, l Lease, take func() (int64, bool, error)) (*DispatchClaim, error) {
+func claim(ctx context.Context, be store.Backend, run *store.RunRecord, l Lease, take func(store.ClaimRequest) (store.Grant, bool, error)) (*DispatchClaim, error) {
 	// Read before the claim: if the store enters another life after this, the
 	// claim is void, and not silently a claim of that life.
 	life, err := be.Life(ctx)
 	if err != nil {
 		return nil, err
 	}
-	generation, ok, err := take()
+	if l.Clock == nil {
+		l.Clock = time.Now
+	}
+	begun := time.Now()
+	got, ok, err := take(store.ClaimRequest{RunID: run.ID, Owner: l.Owner, Lasts: l.Lasts, Clock: l.Clock(), UpdatedAt: l.UpdatedAt, Attempt: l.Attempt})
 	if err != nil || !ok {
 		return nil, err
 	}
 	run.State = store.StateDispatched
-	run.DispatchOwner, run.DispatchGeneration, run.LeaseExpiresAt = l.Owner, generation, l.ExpiresAt
-	run.AttemptDeadlineAt, run.HeartbeatTimeoutMS, run.LastHeartbeatAt = l.Attempt.DeadlineAt, l.Attempt.Heartbeat.Milliseconds(), ""
-	return &DispatchClaim{be: be, id: l.Signer, use: store.DispatchUse{RunID: run.ID, Owner: l.Owner, Generation: generation,
+	run.DispatchOwner, run.DispatchGeneration, run.LeaseExpiresAt = l.Owner, got.Generation, got.ExpiresAt
+	run.AttemptDeadlineAt, run.HeartbeatTimeoutMS, run.LastHeartbeatAt = got.DeadlineAt, l.Attempt.Heartbeat.Milliseconds(), ""
+	return &DispatchClaim{be: be, id: l.Signer, now: l.Clock, until: begun.Add(l.Lasts), use: store.DispatchUse{RunID: run.ID, Owner: l.Owner, Generation: got.Generation,
 		Operation: run.ActionName, Resource: run.InputHash, Life: life}}, nil
+}
+
+// Until is when the lease of the claim ends at the earliest if nobody renews it, on the
+// clock of this process that never jumps. Without a claim it is over.
+func (c *DispatchClaim) Until() time.Time {
+	if c == nil {
+		return time.Unix(0, 0)
+	}
+	return c.until
 }
 
 // Use uses the claim up for run and stores evs, which say so, in the same
@@ -99,7 +120,9 @@ func (c *DispatchClaim) Use(ctx context.Context, run store.RunRecord, evs ...pro
 	if !c.used.CompareAndSwap(false, true) {
 		return fmt.Errorf("%w: run %s, generation %d", ErrUsed, run.ID, c.use.Generation)
 	}
-	err := c.be.UseDispatch(ctx, c.id, c.use, evs...)
+	use := c.use
+	use.Now = c.now()
+	err := c.be.UseDispatch(ctx, c.id, use, evs...)
 	if errors.Is(err, store.ErrClaimSpent) {
 		return fmt.Errorf("%w: %w", ErrUsed, err)
 	}

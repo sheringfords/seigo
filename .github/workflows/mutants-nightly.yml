@@ -47,10 +47,15 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+      - name: Start a PostgreSQL server that Seigo has to refuse
+        run: |
+          docker run -d --name nosync -p 5433:5432 -e POSTGRES_PASSWORD=postgres postgres:18 -c fsync=off
+          timeout 60 sh -c 'until docker exec nosync pg_isready -h 127.0.0.1; do sleep 1; done'
       - name: Mutants, shard ${{ matrix.shard }} of 12
         env:
           SEIGO_MUTATION_SHARD: ${{ matrix.shard }}/12
           SEIGO_TEST_PG_DSN: postgres://postgres:postgres@127.0.0.1:5432/seigo_test?sslmode=disable
+          SEIGO_TEST_PG_NOSYNC_DSN: postgres://postgres:postgres@127.0.0.1:5433/postgres?sslmode=disable
           SEIGO_SHADOW_PG_DSN: postgres://postgres:postgres@127.0.0.1:5432/postgres?sslmode=disable
         run: |
           # The shadow tests need pg_dump and pg_restore of at least the server's version.

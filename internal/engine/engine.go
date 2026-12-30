@@ -99,6 +99,8 @@ type RunResult struct {
 	// LockWarning is why the lock of the resource could not be committed after a
 	// success.
 	LockWarning error
+	// RecordWarning is why the store does not say that the action succeeded.
+	RecordWarning error
 }
 
 // AutoReconcileResult is returned by Engine.AutoReconcile.

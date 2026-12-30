@@ -218,6 +218,11 @@ type Outcome struct {
 	Token string
 	// Fence is why the lock could not be committed after a success.
 	Fence error
+	// Unrecorded is why the store does not say that a Sent call succeeded. The run in
+	// the store stays DISPATCHED or UNCERTAIN, and Run is what is known here.
+	Unrecorded error
+
+	applied bool // the target reported success, whatever Kind says
 }
 
 // Kernel has no state of its own, so a surface makes one for each request from what
@@ -236,6 +241,8 @@ type Kernel struct {
 	// differ only in simulations, which is what Simulated says.
 	Now, Wall func() time.Time
 	Simulated bool
+	// SettleWithin bounds the tries to record an outcome; 0 is the constant of that name.
+	SettleWithin time.Duration
 	// PendingStaleAfter is after what time an unclaimed run was left behind.
 	PendingStaleAfter time.Duration
 

@@ -598,7 +598,7 @@ func (s *Server) handleEffectSettle(w http.ResponseWriter, r *http.Request) {
 		s.internalError(w, out.Doing, out.Err, map[string]any{"run_id": run.ID})
 	case effectkernel.Lost:
 		writeJSON(w, http.StatusConflict, map[string]any{"error": feedback.CodeLeaseLost, "run_id": run.ID, "state": out.Run.State,
-			"dispatch_generation": out.Run.DispatchGeneration, "detail": "this claim does not hold the run; the run is settled without this worker"})
+			"dispatch_generation": out.Run.DispatchGeneration, "detail": "this claim does not hold the run any more, and what the worker says was not recorded; the run is " + out.Run.State + " under generation " + fmt.Sprint(out.Run.DispatchGeneration)})
 	default:
 		if s.mayShow(r.Context(), w, r, principal, out.Run) {
 			s.writeEffect(r.Context(), w, http.StatusOK, out, nil)

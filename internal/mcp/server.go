@@ -11,6 +11,8 @@ import (
 
 	"github.com/sheringfords/seigo/internal/engine"
 	"github.com/sheringfords/seigo/internal/proof"
+	"github.com/sheringfords/seigo/internal/protocol"
+	"github.com/sheringfords/seigo/internal/store"
 )
 
 const ProtocolVersion = "2024-11-05"
@@ -197,7 +199,8 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 			}
 			return payload, true
 		}
-		return map[string]any{
+		output, encoding := store.EncodeOutput(res.Run.TargetOutput)
+		answer := map[string]any{
 			"run_id":            res.Run.ID,
 			"action":            res.Run.ActionName,
 			"idempotency_key":   res.Run.IdempotencyKey,
@@ -205,11 +208,18 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 			"deduplicated":      res.Deduplicated,
 			"awaiting_approval": res.AwaitingApproval,
 			"exit_code":         res.Run.ExitCode,
-			"target_output":     res.Run.TargetOutput,
+			"target_output":     output,
 			"verify_output":     res.Run.VerifyOutput,
 			"error_summary":     res.Run.ErrorSummary,
 			"disposition":       res.Run.ReconciliationDisposition,
-		}, !res.Succeeded()
+		}
+		if encoding != "" {
+			answer["target_output_encoding"] = encoding
+		}
+		if res.RecordWarning != nil {
+			answer["settlement_warning"] = protocol.NotRecorded
+		}
+		return answer, !res.Succeeded()
 
 	case "seigo_get_run":
 		var args struct {
@@ -222,13 +232,14 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 		if err != nil {
 			return map[string]any{"error": err.Error()}, true
 		}
-		return map[string]any{
+		output, encoding := store.EncodeOutput(run.TargetOutput)
+		answer := map[string]any{
 			"run_id":                     run.ID,
 			"action":                     run.ActionName,
 			"idempotency_key":            run.IdempotencyKey,
 			"state":                      run.State,
 			"exit_code":                  run.ExitCode,
-			"target_output":              run.TargetOutput,
+			"target_output":              output,
 			"verify_output":              run.VerifyOutput,
 			"error_summary":              run.ErrorSummary,
 			"reconciliation_disposition": run.ReconciliationDisposition,
@@ -236,7 +247,11 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 			"reconciliation_actor":       run.ReconciliationActor,
 			"created_at":                 run.CreatedAt,
 			"updated_at":                 run.UpdatedAt,
-		}, false
+		}
+		if encoding != "" {
+			answer["target_output_encoding"] = encoding
+		}
+		return answer, false
 
 	case "seigo_get_proof":
 		var args struct {

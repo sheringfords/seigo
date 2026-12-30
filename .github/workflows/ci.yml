@@ -117,9 +117,14 @@ jobs:
         run: go run ./tools/testrun -timeout 20m -- $RACE_FLAGS $(go list ./... | grep -v '/internal/server$')
       - name: Short fuzz runs
         run: make fuzz # every target that there is
+      - name: Start a PostgreSQL server that Seigo has to refuse
+        run: |
+          docker run -d --name nosync -p 5433:5432 -e POSTGRES_PASSWORD=postgres postgres:18 -c fsync=off
+          timeout 60 sh -c 'until docker exec nosync pg_isready -h 127.0.0.1; do sleep 1; done'
       - name: PostgreSQL Backend Contract Tests
         env:
           SEIGO_TEST_PG_DSN: postgres://postgres:postgres@127.0.0.1:5432/seigo_test?sslmode=disable
+          SEIGO_TEST_PG_NOSYNC_DSN: postgres://postgres:postgres@127.0.0.1:5433/postgres?sslmode=disable
         run: |
           go test $RACE_FLAGS -count=1 -v ./internal/store/...
           go test $RACE_FLAGS -count=1 -v -run Postgres ./internal/reconcile

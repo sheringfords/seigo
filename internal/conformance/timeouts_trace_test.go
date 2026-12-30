@@ -8,6 +8,7 @@ import (
 
 	"github.com/sheringfords/seigo/internal/concurrency"
 	"github.com/sheringfords/seigo/internal/effectkernel"
+	"github.com/sheringfords/seigo/internal/permit"
 	"github.com/sheringfords/seigo/internal/store"
 )
 
@@ -52,12 +53,53 @@ func TestTimeoutsRefineKernelSpec(t *testing.T) {
 		}
 
 		stalls := plain
+		silent := func(key string) store.RunRecord {
+			run, err := watched.GetRunByIdempotencyKey(ctx, key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			store.AgeClaim(t, watched, run.ID, 3*time.Second)
+			if run, err = watched.GetRunByID(ctx, run.ID); err != nil {
+				t.Fatal(err)
+			}
+			return *run
+		}
 		stalls.inFlight = func() {
+			silent("stalls")
 			if out := submitCall(at(3*time.Second), "stalls", plain); out.Run.State != store.StateReported {
 				t.Errorf("the target knows the key, and the second attempt gave %+v", out)
 			}
 		}
 		submitCall(at(0), "stalls", stalls)
+
+		// Somebody ends the claim, and then the answer comes.
+		late := plain
+		late.inFlight = func() {
+			run := silent("late")
+			if err := at(3*time.Second).Recover(ctx, &run); err != nil || run.State != store.StateUncertain {
+				t.Errorf("the silent worker keeps its claim: %s, %v", run.State, err)
+			}
+		}
+		if out := submitCall(at(0), "late", late); out.Run.State != store.StateReconciled || out.Kind != effectkernel.Sent {
+			t.Errorf("the late answer: %+v", out)
+		}
+		// And one that was never used.
+		unused := plain
+		unused.approval = true
+		if out := submitCall(at(0), "unused", unused); out.Kind != effectkernel.Held {
+			t.Fatalf("%+v", out)
+		}
+		idle, err := watched.GetRunByIdempotencyKey(ctx, "unused")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if claim, err := permit.Dispatch(ctx, watched, idle, store.StateAwaitingApproval, permit.Lease{Owner: "stopped", Lasts: 2 * time.Second, UpdatedAt: idle.UpdatedAt}); err != nil || claim == nil {
+			t.Fatal(claim, err)
+		}
+		run := silent("unused")
+		if err := at(3*time.Second).Recover(ctx, &run); err != nil || run.State != store.StateFailed {
+			t.Errorf("a claim that was never used: %s, %v", run.State, err)
+		}
 
 		held := plain
 		held.approval = true
@@ -73,7 +115,7 @@ func TestTimeoutsRefineKernelSpec(t *testing.T) {
 			t.Fatal(err)
 		}
 		got := explained(t, "KernelTrace_timeouts_"+filepath.Base(t.Name()), "a silent worker and a late approval", changes, true)
-		for _, act := range []string{"HeartbeatTimeout", "ApprovalDeadlineExpire", "RetryUncertain"} {
+		for _, act := range []string{"LeaseExpire", "ClaimUnused", "ProbeCommitted", "ApprovalDeadlineExpire", "RetryUncertain"} {
 			if got[act] == 0 {
 				t.Errorf("no run did %s: %v", act, got)
 			}

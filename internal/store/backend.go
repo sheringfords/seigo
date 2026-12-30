@@ -42,12 +42,13 @@ type Backend interface {
 	ClaimDispatchLease(ctx context.Context, runID, fromState, ownerID, leaseExpiresAt, updatedAt string, limits ...CircuitLimit) (int64, bool, error)
 	// ClaimWithEvents is ClaimDispatchLease that appends the signed evidence for
 	// the claim in the same transaction. Every claim, this one included, fails
-	// with ErrKeyClosed when the saga of the call is being undone.
-	ClaimWithEvents(ctx context.Context, id *proof.Identity, c ClaimRequest) (int64, bool, error)
+	// with ErrKeyClosed when the saga of the call is being undone. The times of the
+	// claim are counted from now by the clock of the store.
+	ClaimWithEvents(ctx context.Context, id *proof.Identity, c ClaimRequest) (Grant, bool, error)
 	// UseDispatch uses up a dispatch claim, right before the call is sent, and
 	// appends evs, which say so, in the same transaction. It succeeds once for
-	// each generation of a run, and only while the claim holds and everything that
-	// it is bound to is unchanged. Otherwise it returns ErrClaimSpent,
+	// each generation of a run, and only while the claim holds, its lease is not over
+	// by the clock of the store, and everything that it is bound to is unchanged. Otherwise it returns ErrLeaseOver, ErrClaimSpent,
 	// ErrClaimMismatch or ErrLeaseLost and changes nothing.
 	UseDispatch(ctx context.Context, id *proof.Identity, u DispatchUse, evs ...proof.Event) error
 	// Life returns the authority incarnation in force, or the zero value before
@@ -57,11 +58,18 @@ type Backend interface {
 	// caller's time, and the answer if they share its clock.
 	Clock(ctx context.Context, own time.Time) (time.Time, error)
 	// RenewDispatchLease extends the lease of a dispatch for the process that made
-	// it. It reports false when the claim is no longer that of ownerID and
-	// generation, and when the time of the attempt is over. The lease never goes
-	// beyond the deadline of the attempt. While a run expects heartbeats, only
-	// those extend its lease, and this only looks whether it holds.
-	RenewDispatchLease(ctx context.Context, runID, ownerID string, generation int64, leaseExpiresAt, updatedAt string) (bool, error)
+	// it, and returns how much time the lease has left. It reports false when the
+	// claim is no longer that of its owner and generation, and when the lease or the
+	// attempt is over. The lease never goes beyond the deadline of the attempt. While
+	// a run expects heartbeats, only those extend its lease, and this only looks
+	// whether it holds.
+	RenewDispatchLease(ctx context.Context, r Renew) (left time.Duration, ok bool, err error)
+	// RecoverDispatch ends the claim of a DISPATCHED run whose holder is gone and
+	// appends the evidence. It reads in the same transaction whether the lease is over
+	// by the clock of the store, and whether the claim was used: r says what becomes of
+	// the run in either case. It reports false, and changes nothing, when the claim is
+	// another one by now or its lease is not over.
+	RecoverDispatch(ctx context.Context, id *proof.Identity, r Recovery) (v Verdict, ok bool, err error)
 	CompleteDispatchedRun(ctx context.Context, ownerID string, generation int64, r RunRecord) error
 	// CompleteWithEvents is CompleteDispatchedRun that appends the signed
 	// evidence for the outcome in the same transaction.
@@ -97,9 +105,14 @@ type Backend interface {
 	CountOpenUncertain(ctx context.Context, actionName string) (int, error)
 	AppendEvent(ctx context.Context, id *proof.Identity, ev proof.Event) (proof.Event, error)
 	Reconcile(ctx context.Context, id *proof.Identity, r RunRecord, ev proof.Event) error
+	// AutoReconcile settles an UNCERTAIN run under the generation of r. It also stores
+	// the answer of the target in r, which can have arrived after the run became
+	// UNCERTAIN.
 	AutoReconcile(ctx context.Context, id *proof.Identity, r RunRecord, probeEv, reconcileEv proof.Event) (bool, error)
 	ClaimAbsentRetry(ctx context.Context, id *proof.Identity, runID string, dispatchPID int, updatedAt string, maxRetries int, probeEv proof.Event) (bool, error)
-	ClaimAbsentRetryLease(ctx context.Context, id *proof.Identity, runID, ownerID, leaseExpiresAt, updatedAt string, maxRetries int, probeEv proof.Event, at Attempt) (int64, bool, error)
+	// ClaimAbsentRetryLease claims an UNCERTAIN run once more, with the evidence that
+	// its write is absent. From and Events of c are not used.
+	ClaimAbsentRetryLease(ctx context.Context, id *proof.Identity, c ClaimRequest, maxRetries int, probeEv proof.Event) (Grant, bool, error)
 	// RecordHeartbeat extends the lease of a dispatch for the worker that runs it.
 	// It fails with ErrLeaseLost when the claim ended or belongs to another
 	// generation, and changes nothing then.
@@ -139,9 +152,14 @@ func ResolveDSN(explicitDSN string) string {
 // OpenBackend opens a PostgreSQL backend when dsn (or SEIGO_DSN) is a postgres://
 // or postgresql:// URL, otherwise opens the local SQLite WAL store in stateDir.
 func OpenBackend(ctx context.Context, stateDir, explicitDSN string) (Backend, string, error) {
+	return OpenBackendWith(ctx, stateDir, explicitDSN, PostgresOptions{})
+}
+
+// OpenBackendWith is OpenBackend with the settings of the connections to PostgreSQL.
+func OpenBackendWith(ctx context.Context, stateDir, explicitDSN string, o PostgresOptions) (Backend, string, error) {
 	dsn := ResolveDSN(explicitDSN)
 	if strings.HasPrefix(dsn, "postgres://") || strings.HasPrefix(dsn, "postgresql://") {
-		pg, err := OpenPostgres(ctx, dsn)
+		pg, err := OpenPostgresWith(ctx, dsn, o)
 		if err != nil {
 			return nil, "postgres", err
 		}

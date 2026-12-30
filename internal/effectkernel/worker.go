@@ -148,7 +148,14 @@ func (k *Kernel) Settle(ctx context.Context, run store.RunRecord, t Terms, owner
 		}
 		run = *now
 	}
-	if run.DispatchGeneration == generation && run.State == rep.State && run.TargetOutput == rep.Output {
+	if run.State == store.StateUncertain && succeeded(rep.State) {
+		// The claim has ended, but nobody knows more about this generation than its worker.
+		if done, ok := k.settleLate(ctx, run, rep); ok {
+			return Outcome{Kind: Reconciled, Run: done, Terms: t}
+		}
+	}
+	said := run.State == rep.State || run.State == store.StateReconciled && run.ReconciliationDisposition == store.DispositionSucceeded && succeeded(rep.State)
+	if run.DispatchGeneration == generation && said && run.TargetOutput == rep.Output {
 		return Outcome{Kind: seenAs(run.State), Run: run, Terms: t, Detail: run.ErrorSummary, Repeated: true}
 	}
 	return Outcome{Kind: Lost, Run: run, Terms: t, Err: store.ErrLeaseLost}

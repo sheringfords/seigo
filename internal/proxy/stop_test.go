@@ -161,16 +161,29 @@ func TestLiveRunOfAnotherProxyIsLeftAlone(t *testing.T) {
 	ctx := context.Background()
 	at := p.nowUTC()
 	for name, c := range map[string]struct {
-		expires time.Time
-		want    string
-	}{"live": {time.Now().Add(time.Minute), store.StateDispatched}, "over": {time.Now().Add(-time.Second), store.StateUncertain}} {
+		age  time.Duration
+		used bool
+		want string
+	}{"live": {0, true, store.StateDispatched}, "over": {time.Minute, true, store.StateUncertain}, "never used": {time.Minute, false, store.StateFailed}} {
 		run := store.RunRecord{ID: name, ActionName: "mcp:s:pay", IdempotencyKey: name, InputHash: "h", State: store.StatePending, CreatedAt: at, UpdatedAt: at}
 		if err := st.CreateRun(ctx, run); err != nil {
 			t.Fatal(err)
 		}
-		if claim, err := permit.Dispatch(ctx, st, &run, store.StatePending, permit.Lease{Owner: "another", ExpiresAt: c.expires.UTC().Format(time.RFC3339Nano), Now: at}); err != nil || claim == nil {
+		claim, err := permit.Dispatch(ctx, st, &run, store.StatePending, permit.Lease{Owner: "another", Lasts: time.Minute, UpdatedAt: at})
+		if err != nil || claim == nil {
 			t.Fatalf("claim: %v %v", claim, err)
 		}
+		if c.used {
+			if err := claim.Use(ctx, run); err != nil {
+				t.Fatal(err)
+			}
+		}
+		store.AgeClaim(t, st, name, c.age)
+		aged, err := st.GetRunByID(ctx, name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		run = *aged
 		run.DispatchPID = os.Getpid()
 		if err := p.kernel().Recover(ctx, &run); err != nil {
 			t.Fatal(err)

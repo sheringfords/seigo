@@ -13,8 +13,32 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sheringfords/seigo/internal/notify"
+	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/store"
 )
+
+// eventThatIsAnchored records a run and anchors its event, as a server does.
+func eventThatIsAnchored(t *testing.T, state, path string) {
+	t.Helper()
+	st, err := store.Open(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+	id, _, err := proof.LoadOrCreateIdentity(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := time.Now().UTC().Format(time.RFC3339Nano)
+	r := store.RunRecord{ID: "anchored", ActionName: "a", IdempotencyKey: "anchored", InputHash: "h", State: store.StatePending, CreatedAt: at, UpdatedAt: at}
+	if _, _, err := st.CreateRunWithEventIfNotExists(t.Context(), id, r, store.AdmittedEvent(r, "t")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := notify.PublishAnchors(t.Context(), st, id, &notify.FileAnchor{Path: path, Keys: proof.TrustEd25519(id.PublicKey)}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+}
 
 // The real command refuses a database that is behind its checkpoint, and starts
 // once with the operator's word for it.
@@ -94,6 +118,23 @@ func TestServeRefusesARestoredDatabase(t *testing.T) {
 	}
 	if up, _ := serve("--authority-checkpoint", file, "--accept-restored-database", accept[1]); up {
 		t.Fatal("the operator's word for one restore was good for a second start")
+	}
+	// An anchor log shows the same, also without a checkpoint. This one holds an event
+	// that the copy of the database does not have.
+	anchored := filepath.Join(dir, "anchor.log")
+	if up, out := serve("--anchor-file", anchored, "--authority-checkpoint", file); !up {
+		t.Fatal(out)
+	}
+	begun, err := os.ReadFile(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eventThatIsAnchored(t, state, anchored)
+	if err := os.WriteFile(db, begun, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if up, out := serve("--anchor-file", anchored, "--authority-checkpoint", file); up || !strings.Contains(out, "anchor") || !strings.Contains(out, store.ErrRegressed.Error()) {
+		t.Fatalf("a database behind its anchor: up=%v %s", up, out)
 	}
 	// What each stop does to the incarnation, with the program that operators run.
 	const goesOn = "goes on after a clean stop"

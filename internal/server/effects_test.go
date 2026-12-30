@@ -51,6 +51,12 @@ func newEffects(t *testing.T, target config.TargetConfig, be store.Backend) *eff
 	return e
 }
 
+func (e *effects) pass(d time.Duration) {
+	e.t.Helper()
+	e.clock.add(d)
+	store.PassTime(e.t, e.be, d)
+}
+
 func (e *effects) prepare(token, key, more string) (int, map[string]any) {
 	e.t.Helper()
 	return e.do(token, "POST", "/v1/effects/prepare", fmt.Sprintf(`{"idempotency_key":%q,"target":"db","action":"transfer","input":{"amount":5}%s}`, key, more))
@@ -230,8 +236,8 @@ func TestEffectSettleIsFenced(t *testing.T) {
 			code, out := e.settle("tok-alice", id, map[string]any{"dispatch_owner": c.owner, "dispatch_generation": c.gen}, "succeeded", "")
 			e.expect(name, code, out, http.StatusConflict, "lease_lost")
 		}
-		e.clock.add(5 * time.Minute) // the worker is gone
-		second := e.claimed(id)      // the target knows the key, so it is tried again
+		e.pass(5 * time.Minute) // the worker is gone
+		second := e.claimed(id) // the target knows the key, so it is tried again
 		if second["dispatch_generation"] != float64(2) || second["dispatch_owner"] == first["dispatch_owner"] || second["retried"] != true {
 			t.Errorf("the second claim: %v", second)
 		}
@@ -357,7 +363,7 @@ func TestEffectCrashAndReconcile(t *testing.T) {
 			if code, out := e.prepare("tok-alice", key, ""); code != http.StatusOK || out["decision"] != "in_flight" {
 				t.Errorf("while the claim holds: %d %v", code, out)
 			}
-			e.clock.add(61 * time.Second)
+			e.pass(61 * time.Second)
 			code, out := e.prepare("tok-alice", key, "")
 			if code != http.StatusOK || out["decision"] != "uncertain" || out["quiet_at"] == "" {
 				t.Fatalf("after the claim: %d %v", code, out)
@@ -388,7 +394,7 @@ func TestEffectCrashAndReconcile(t *testing.T) {
 		id, early := crash("absent")
 		code, out = say(id, "confirmed_absent", early)
 		e.expect("absent too early", code, out, http.StatusConflict, "quiescence_pending")
-		e.clock.add(time.Minute)
+		e.pass(time.Minute)
 		// Late now, but what was seen was seen early.
 		code, out = say(id, "confirmed_absent", early)
 		e.expect("an old observation", code, out, http.StatusConflict, "quiescence_pending")
@@ -400,11 +406,11 @@ func TestEffectCrashAndReconcile(t *testing.T) {
 		if again["dispatch_generation"] != float64(2) {
 			t.Errorf("the retry: %v", again)
 		}
-		e.clock.add(3 * time.Minute) // it crashes as well
+		e.pass(3 * time.Minute) // it crashes as well
 		_, now = e.prepare("tok-alice", "absent", "")
 		code, out = e.claim("tok-alice", id)
 		e.expect("the finding of the first attempt", code, out, http.StatusConflict, "blocked_blind_replay")
-		e.clock.add(time.Minute)
+		e.pass(time.Minute)
 		_, now = e.prepare("tok-alice", "absent", "")
 		if code, out = say(id, "confirmed_absent", now["server_time"].(string)); code != http.StatusOK || out["state"] != store.StateReconciled || out["outcome"] != "failed" {
 			t.Errorf("absent without a retry left: %d %v", code, out)
@@ -444,7 +450,7 @@ func TestEffectAbsentWithoutRetry(t *testing.T) {
 			if code, out := e.settle("tok-alice", id, e.claimed(id), "uncertain", `,"reason":"no answer"`); code != http.StatusOK {
 				t.Fatalf("settle: %d %v", code, out)
 			}
-			e.clock.add(time.Minute)
+			e.pass(time.Minute)
 			_, now := e.prepare("tok-alice", "k", "")
 			body := fmt.Sprintf(`{"verdict":"confirmed_absent","reason":"r","observed_after":%q}`, now["server_time"])
 			if code, out := e.reconcile("tok-alice", id, body); code != http.StatusOK || out["state"] != c.state {
@@ -650,17 +656,33 @@ func TestEffectHeartbeat(t *testing.T) {
 		claim := e.claimed(id)
 		beat := fmt.Sprintf(`{"dispatch_owner":%q,"dispatch_generation":1}`, claim["dispatch_owner"])
 		for range 3 {
-			e.clock.add(4 * time.Second)
+			e.pass(4 * time.Second)
 			if code, out := e.do("tok-alice", "POST", "/v1/runs/"+id+"/heartbeat", beat); code != http.StatusOK {
 				t.Fatalf("heartbeat: %d %v", code, out)
 			}
 		}
-		e.clock.add(6 * time.Second)
+		e.pass(6 * time.Second)
 		if _, out := e.prepare("tok-alice", "k", ""); out["decision"] != "uncertain" {
 			t.Errorf("after the silence: %v", out)
 		}
-		code, out := e.settle("tok-alice", id, claim, "succeeded", "")
+		code, out := e.settle("tok-alice", id, claim, "failed", `,"reason":"declined"`)
 		e.expect("the worker is late", code, out, http.StatusConflict, "lease_lost")
+		if detail, _ := out["detail"].(string); !strings.Contains(detail, "not recorded") || strings.Contains(detail, "settled without") || !strings.Contains(detail, store.StateUncertain) {
+			t.Errorf("the answer to a worker that is late: %q", detail)
+		}
+		// A success is what the run waits for, and somebody else cannot claim it.
+		code, out = e.settle("tok-alice", id, map[string]any{"dispatch_owner": "effect-worker:00", "dispatch_generation": 1}, "succeeded", "")
+		e.expect("another owner", code, out, http.StatusConflict, "lease_lost")
+		for _, repeated := range []bool{false, true} { // the answer to the first can be lost
+			code, out = e.settle("tok-alice", id, claim, "succeeded", `,"result":{"written":true}`)
+			if code != http.StatusOK || out["state"] != store.StateReconciled || out["outcome"] != "succeeded" {
+				t.Errorf("the worker is late with a success (repeated: %v): %d %v", repeated, code, out)
+			}
+			e.checkReceipt(out)
+		}
+		if run := e.run(id); run.TargetOutput != `{"written":true}` || e.count(id, proof.EventReconciled) != 1 {
+			t.Errorf("%+v", run)
+		}
 	})
 }
 

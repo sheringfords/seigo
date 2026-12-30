@@ -19,13 +19,17 @@ func limited(t *testing.T, be store.Backend, id string, now time.Time, heartbeat
 	if err := be.CreateRun(ctx, run); err != nil {
 		t.Fatal(err)
 	}
-	gen, ok, err := be.ClaimWithEvents(ctx, nil, store.ClaimRequest{RunID: id, From: store.StatePending, Owner: "one", ExpiresAt: now.Add(leaseFor).UTC().Format(time.RFC3339Nano), Now: at,
-		Attempt: store.Attempt{DeadlineAt: now.Add(time.Minute).UTC().Format(time.RFC3339Nano), Heartbeat: heartbeat}})
-	if err != nil || !ok || gen != 1 {
-		t.Fatalf("claim: %d %v %v", gen, ok, err)
+	got, ok, err := be.ClaimWithEvents(ctx, nil, store.ClaimRequest{RunID: id, From: store.StatePending, Owner: "one", Lasts: leaseFor, Clock: now, UpdatedAt: at,
+		Attempt: store.Attempt{Lasts: time.Minute, Heartbeat: heartbeat}})
+	if err != nil || !ok || got.Generation != 1 {
+		t.Fatalf("claim: %+v %v %v", got, ok, err)
 	}
 	return stored(t, be, id)
 }
+
+// near reports whether two times are the same but for what a statement takes. On
+// PostgreSQL its clock counts, and not the one that a test names.
+func near(got, want time.Duration) bool { return (got - want).Abs() < 5*time.Second }
 
 func stored(t *testing.T, be store.Backend, id string) store.RunRecord {
 	t.Helper()
@@ -50,9 +54,9 @@ func expiry(t *testing.T, run store.RunRecord) time.Time {
 func TestHeartbeatIsBoundToItsClaim(t *testing.T) {
 	store.OnEachTestBackend(t, func(t *testing.T, open func() store.Backend) {
 		ctx, be, now := context.Background(), open(), time.Now().UTC().Truncate(time.Millisecond)
-		limited(t, be, "r", now, 10*time.Second, 10*time.Second)
-		beat := func(after time.Duration, owner string, gen int64) error {
-			b, err := be.RecordHeartbeat(ctx, store.Heartbeat{RunID: "r", Owner: owner, Generation: gen, Now: now.Add(after)})
+		limited(t, be, "r", now, 20*time.Second, 20*time.Second)
+		beat := func(owner string, gen int64) error {
+			b, err := be.RecordHeartbeat(ctx, store.Heartbeat{RunID: "r", Owner: owner, Generation: gen, Now: time.Now()})
 			if err == nil && (b.LeaseExpiresAt != stored(t, be, "r").LeaseExpiresAt || b.AttemptDeadlineAt == "") {
 				t.Errorf("the answer %+v is not what is stored", b)
 			}
@@ -63,26 +67,28 @@ func TestHeartbeatIsBoundToItsClaim(t *testing.T) {
 			gen   int64
 		}{"another owner": {"two", 1}, "a generation before": {"one", 0}, "a generation after": {"one", 2}, "no owner": {"", 1}} {
 			before := stored(t, be, "r")
-			if err := beat(time.Second, c.owner, c.gen); !errors.Is(err, store.ErrLeaseLost) {
+			if err := beat(c.owner, c.gen); !errors.Is(err, store.ErrLeaseLost) {
 				t.Errorf("%s: %v", name, err)
 			}
 			if got := stored(t, be, "r"); got.LeaseExpiresAt != before.LeaseExpiresAt || got.LastHeartbeatAt != before.LastHeartbeatAt {
 				t.Errorf("%s changed the run", name)
 			}
 		}
-		for after := 5 * time.Second; after < time.Minute; after += 5 * time.Second {
-			if err := beat(after, "one", 1); err != nil {
-				t.Fatalf("after %s: %v", after, err)
+		for age := 10 * time.Second; age < time.Minute; age += 10 * time.Second {
+			store.AgeClaim(t, be, "r", 10*time.Second)
+			if err := beat("one", 1); err != nil {
+				t.Fatalf("after %s: %v", age, err)
 			}
-			want := min(after+10*time.Second, time.Minute)
-			if got := expiry(t, stored(t, be, "r")).Sub(now); got != want {
-				t.Fatalf("the heartbeat after %s extends the lease to %s, want %s", after, got, want)
+			want := min(20*time.Second, time.Minute-age)
+			if got := time.Until(expiry(t, stored(t, be, "r"))); !near(got, want) {
+				t.Fatalf("the heartbeat after %s extends the lease by %s, want %s", age, got, want)
 			}
 		}
 		if stored(t, be, "r").LastHeartbeatAt == "" {
 			t.Error("the last heartbeat is not stored")
 		}
-		if err := beat(time.Minute, "one", 1); !errors.Is(err, store.ErrLeaseLost) {
+		store.AgeClaim(t, be, "r", 10*time.Second)
+		if err := beat("one", 1); !errors.Is(err, store.ErrLeaseLost) {
 			t.Errorf("at the deadline of the attempt: %v", err)
 		}
 		if _, err := be.RecordHeartbeat(ctx, store.Heartbeat{RunID: "nobody", Owner: "one", Generation: 1, Now: now}); !errors.Is(err, store.ErrLeaseLost) {
@@ -91,7 +97,8 @@ func TestHeartbeatIsBoundToItsClaim(t *testing.T) {
 
 		// A silence as long as the timeout ends the claim, and no late sign revives it.
 		limited(t, be, "silent", now, 10*time.Second, 10*time.Second)
-		if _, err := be.RecordHeartbeat(ctx, store.Heartbeat{RunID: "silent", Owner: "one", Generation: 1, Now: now.Add(10 * time.Second)}); !errors.Is(err, store.ErrLeaseLost) {
+		store.AgeClaim(t, be, "silent", 10*time.Second)
+		if _, err := be.RecordHeartbeat(ctx, store.Heartbeat{RunID: "silent", Owner: "one", Generation: 1, Now: time.Now()}); !errors.Is(err, store.ErrLeaseLost) {
 			t.Errorf("after the silence: %v", err)
 		}
 		// A run that has ended takes none.
@@ -134,34 +141,45 @@ func TestHeartbeatOfARunWithoutLimits(t *testing.T) {
 func TestRenewalEndsWithTheAttempt(t *testing.T) {
 	store.OnEachTestBackend(t, func(t *testing.T, open func() store.Backend) {
 		ctx, be, now := context.Background(), open(), time.Now().UTC().Truncate(time.Millisecond)
-		renew := func(id string, after time.Duration) bool {
+		renew := func(id string) (time.Duration, bool) {
 			t.Helper()
-			at := now.Add(after)
-			ok, err := be.RenewDispatchLease(ctx, id, "one", 1, at.Add(30*time.Second).Format(time.RFC3339Nano), at.Format(time.RFC3339Nano))
+			left, ok, err := be.RenewDispatchLease(ctx, store.Renew{RunID: id, Owner: "one", Generation: 1, For: 30 * time.Second, Now: time.Now()})
 			if err != nil {
 				t.Fatal(err)
 			}
-			return ok
+			return left, ok
 		}
 		limited(t, be, "r", now, 0, 30*time.Second)
-		for after, want := range map[time.Duration]time.Duration{10 * time.Second: 40 * time.Second, 50 * time.Second: time.Minute} {
-			if !renew("r", after) {
-				t.Fatalf("no renewal after %s", after)
-			}
-			if got := expiry(t, stored(t, be, "r")).Sub(now); got != want {
-				t.Errorf("renewed after %s, the lease ends after %s, want %s", after, got, want)
+		for i, want := range []time.Duration{30 * time.Second, 20 * time.Second} { // the attempt has a minute
+			store.AgeClaim(t, be, "r", 20*time.Second)
+			left, ok := renew("r")
+			if stored := time.Until(expiry(t, stored(t, be, "r"))); !ok || !near(left, want) || !near(stored, want) {
+				t.Errorf("renewal %d: %v, %s are left and %s stored, want %s", i, ok, left, stored, want)
 			}
 		}
-		if renew("r", time.Minute) {
+		store.AgeClaim(t, be, "r", 20*time.Second)
+		if left, ok := renew("r"); ok || left != 0 {
 			t.Error("the lease was renewed after the attempt")
 		}
 
-		beats := limited(t, be, "beats", now, 10*time.Second, 10*time.Second)
-		if !renew("beats", 9*time.Second) || renew("beats", 10*time.Second) {
-			t.Error("the process does not see that the heartbeats stopped")
+		// Nobody has ended this claim yet, but its time is over.
+		limited(t, be, "late", now, 0, 30*time.Second)
+		store.AgeClaim(t, be, "late", 30*time.Second)
+		if _, ok := renew("late"); ok {
+			t.Error("a lease that was over is renewed")
+		}
+
+		limited(t, be, "beats", now, 10*time.Second, 10*time.Second)
+		beats := stored(t, be, "beats")
+		if left, ok := renew("beats"); !ok || !near(left, 10*time.Second) {
+			t.Errorf("a lease that lives by heartbeats: %s %v", left, ok)
 		}
 		if got := stored(t, be, "beats"); got.LeaseExpiresAt != beats.LeaseExpiresAt {
 			t.Error("the process extended a lease that lives by heartbeats")
+		}
+		store.AgeClaim(t, be, "beats", 10*time.Second)
+		if _, ok := renew("beats"); ok {
+			t.Error("the process does not see that the heartbeats stopped")
 		}
 	})
 }

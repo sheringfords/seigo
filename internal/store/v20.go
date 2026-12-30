@@ -51,33 +51,36 @@ func before(now time.Time, limit string) bool {
 	return err == nil && now.Before(t)
 }
 
-// Attempt has the limits of one dispatch.
+// Attempt has the limits of one dispatch, counted from its claim by the clock of the
+// store.
 type Attempt struct {
-	DeadlineAt string
-	Heartbeat  time.Duration
+	Lasts     time.Duration // 0 is no limit
+	Heartbeat time.Duration
 }
 
 func (a Attempt) heartbeatMS() int64 { return a.Heartbeat.Milliseconds() }
 
 // lease is the part of a run that says who may record its outcome, and until when.
 type lease struct {
-	state, owner        string
-	generation, beatMS  int64
-	expiresAt, deadline string
+	state, owner              string
+	generation, spent, beatMS int64
+	expiresAt, deadline       string
 }
 
-const leaseSQL = `SELECT state, dispatch_owner, dispatch_generation, heartbeat_timeout_ms, lease_expires_at, attempt_deadline_at FROM runs WHERE id = $1`
+const leaseSQL = `SELECT state, dispatch_owner, dispatch_generation, dispatch_spent, heartbeat_timeout_ms, lease_expires_at, attempt_deadline_at FROM runs WHERE id = $1`
 
-// heldLease reads the lease of a run in the transaction that changes it. ok is false
-// when it is not that of owner and generation, and when the attempt is over at now.
-func heldLease(ctx context.Context, tx shadowTx, lock, runID, owner string, generation int64, now time.Time) (l lease, ok bool, err error) {
+// readLease reads the lease of a run in the transaction that changes it. held is false
+// when it is not that of owner and generation.
+func readLease(ctx context.Context, tx shadowTx, lock, runID, owner string, generation int64) (l lease, held bool, err error) {
 	err = tx.query(ctx, leaseSQL+lock, func(scan func(...any) error) error {
-		return scan(&l.state, &l.owner, &l.generation, &l.beatMS, &l.expiresAt, &l.deadline)
+		return scan(&l.state, &l.owner, &l.generation, &l.spent, &l.beatMS, &l.expiresAt, &l.deadline)
 	}, runID)
-	if err != nil || l.state != StateDispatched || owner == "" || l.owner != owner || l.generation != generation {
-		return l, false, err
-	}
-	return l, l.deadline == "" || before(now, l.deadline), nil
+	return l, err == nil && l.state == StateDispatched && owner != "" && l.owner == owner && l.generation == generation, err
+}
+
+// lasts reports whether neither the lease nor the attempt is over at now.
+func (l lease) lasts(now time.Time) bool {
+	return before(now, l.expiresAt) && (l.deadline == "" || before(now, l.deadline))
 }
 
 // capped is until, but not after the deadline of the attempt.
@@ -88,24 +91,38 @@ func (l lease) capped(until time.Time) string {
 	return until.UTC().Format(time.RFC3339Nano)
 }
 
-func renewLease(ctx context.Context, tx shadowTx, lock, runID, owner string, generation int64, leaseExpiresAt, updatedAt string) (bool, error) {
-	until, err := time.Parse(time.RFC3339Nano, leaseExpiresAt)
-	if err != nil {
-		return false, fmt.Errorf("renew the lease of run %s: %w", runID, err)
+// Renew asks for more time for the claim of Owner and Generation.
+type Renew struct {
+	RunID      string
+	Owner      string
+	Generation int64
+	For        time.Duration
+	// Now is the clock of the caller. Only SQLite uses it.
+	Now time.Time
+}
+
+// renewLease returns how much time the lease has left. It is counted by the clock of
+// the store and says nothing about the time of day, so the holder can measure it with
+// a clock that never jumps. A lease that is over is not renewed, also when nobody has
+// ended the claim yet. A worker that has to send heartbeats gets no more time here.
+func renewLease(ctx context.Context, tx shadowTx, lock string, r Renew) (left time.Duration, ok bool, err error) {
+	l, held, err := readLease(ctx, tx, lock, r.RunID, r.Owner, r.Generation)
+	if err != nil || !held {
+		return 0, false, err
 	}
-	now, err := time.Parse(time.RFC3339Nano, updatedAt)
-	if err != nil {
-		return false, fmt.Errorf("renew the lease of run %s: %w", runID, err)
+	now, err := tx.now(ctx, r.Now)
+	if err != nil || !l.lasts(now) {
+		return 0, false, err
 	}
-	l, ok, err := heldLease(ctx, tx, lock, runID, owner, generation, now)
-	if err != nil || !ok {
-		return false, err
+	until := l.expiresAt
+	if l.beatMS == 0 {
+		until = l.capped(now.Add(r.For))
+		if _, err := tx.exec(ctx, `UPDATE runs SET lease_expires_at = $1, updated_at = $2 WHERE id = $3`, until, now.Format(DeadlineTime), r.RunID); err != nil {
+			return 0, false, err
+		}
 	}
-	if l.beatMS > 0 {
-		return before(now, l.expiresAt), nil
-	}
-	_, err = tx.exec(ctx, `UPDATE runs SET lease_expires_at = $1, updated_at = $2 WHERE id = $3`, l.capped(until), updatedAt, runID)
-	return err == nil, err
+	end, err := time.Parse(time.RFC3339Nano, until)
+	return end.Sub(now), err == nil, err
 }
 
 // Heartbeat is a sign of life of the worker that holds a dispatch.
@@ -113,7 +130,7 @@ type Heartbeat struct {
 	RunID      string
 	Owner      string
 	Generation int64
-	Now        time.Time
+	Now        time.Time // the clock of the caller: only SQLite uses it
 }
 
 // Beat is what a heartbeat achieved.
@@ -123,42 +140,46 @@ type Beat struct {
 }
 
 func recordHeartbeat(ctx context.Context, tx shadowTx, lock string, h Heartbeat) (Beat, error) {
-	l, ok, err := heldLease(ctx, tx, lock, h.RunID, h.Owner, h.Generation, h.Now)
+	l, held, err := readLease(ctx, tx, lock, h.RunID, h.Owner, h.Generation)
 	if err != nil {
 		return Beat{}, err
 	}
-	if !ok || !before(h.Now, l.expiresAt) {
+	now, err := tx.now(ctx, h.Now)
+	if err != nil {
+		return Beat{}, err
+	}
+	if !held || !l.lasts(now) {
 		return Beat{}, fmt.Errorf("%w: heartbeat for run %s, generation %d", ErrLeaseLost, h.RunID, h.Generation)
 	}
 	b := Beat{LeaseExpiresAt: l.expiresAt, AttemptDeadlineAt: l.deadline}
 	// A heartbeat never shortens a lease. A run of an older version has no deadline,
 	// so nothing would bound its lease, and it keeps the one it has.
-	if until := h.Now.Add(time.Duration(l.beatMS) * time.Millisecond); l.deadline != "" && !before(until, l.expiresAt) {
+	if until := now.Add(time.Duration(l.beatMS) * time.Millisecond); l.deadline != "" && !before(until, l.expiresAt) {
 		b.LeaseExpiresAt = l.capped(until)
 	}
 	_, err = tx.exec(ctx, `UPDATE runs SET lease_expires_at = $1, last_heartbeat_at = $2 WHERE id = $3`,
-		b.LeaseExpiresAt, h.Now.UTC().Format(DeadlineTime), h.RunID)
+		b.LeaseExpiresAt, now.Format(DeadlineTime), h.RunID)
 	return b, err
 }
 
 const forUpdate = ` FOR UPDATE`
 
 // RenewDispatchLease implements Backend.
-func (s *Store) RenewDispatchLease(ctx context.Context, runID, ownerID string, generation int64, leaseExpiresAt, updatedAt string) (ok bool, err error) {
+func (s *Store) RenewDispatchLease(ctx context.Context, r Renew) (left time.Duration, ok bool, err error) {
 	err = s.shadowWrite(ctx, func(tx shadowTx) error {
-		ok, err = renewLease(ctx, tx, "", runID, ownerID, generation, leaseExpiresAt, updatedAt)
+		left, ok, err = renewLease(ctx, tx, "", r)
 		return err
 	})
-	return ok && err == nil, err
+	return left, ok && err == nil, err
 }
 
 // RenewDispatchLease implements Backend on PostgreSQL.
-func (p *PostgresStore) RenewDispatchLease(ctx context.Context, runID, ownerID string, generation int64, leaseExpiresAt, updatedAt string) (ok bool, err error) {
+func (p *PostgresStore) RenewDispatchLease(ctx context.Context, r Renew) (left time.Duration, ok bool, err error) {
 	err = p.shadowWrite(ctx, func(tx shadowTx) error {
-		ok, err = renewLease(ctx, tx, forUpdate, runID, ownerID, generation, leaseExpiresAt, updatedAt)
+		left, ok, err = renewLease(ctx, tx, forUpdate, r)
 		return err
 	})
-	return ok && err == nil, err
+	return left, ok && err == nil, err
 }
 
 // RecordHeartbeat implements Backend.

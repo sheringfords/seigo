@@ -1,6 +1,7 @@
 package notify
 
 import (
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,15 +21,17 @@ import (
 )
 
 type anchorWorld struct {
-	t  *testing.T
-	st *store.Store
-	id *proof.Identity
-	n  int
+	t   *testing.T
+	st  *store.Store
+	id  *proof.Identity
+	n   int
+	dir string
 }
 
 func newAnchorWorld(t *testing.T) *anchorWorld {
 	t.Helper()
-	st, err := store.OpenTestCopy(t.TempDir())
+	dir := t.TempDir()
+	st, err := store.OpenTestCopy(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -37,7 +40,7 @@ func newAnchorWorld(t *testing.T) *anchorWorld {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &anchorWorld{t: t, st: st, id: id}
+	return &anchorWorld{t: t, st: st, id: id, dir: dir}
 }
 
 func (w *anchorWorld) event() {
@@ -213,5 +216,73 @@ func TestWebhookAnchor(t *testing.T) {
 		if _, err := NewWebhookAnchor(w.id, bad, time.Now); err == nil {
 			t.Errorf("%q was accepted", bad)
 		}
+	}
+}
+
+// A store that lost commits which an anchor has is found before it is used: it is
+// behind, it went on by itself since, or it is another one. The check changes nothing.
+func TestCheckAnchorFindsLostCommits(t *testing.T) {
+	w := newAnchorWorld(t)
+	path := filepath.Join(t.TempDir(), "anchor.log")
+	anchor := func() Anchor { return &FileAnchor{Path: path, Keys: w.keys()} }
+	if err := CheckAnchor(t.Context(), w.st, anchor()); err != nil {
+		t.Fatalf("an anchor that holds nothing yet: %v", err)
+	}
+	w.event()
+	if _, err := w.publish(anchor()); err != nil {
+		t.Fatal(err)
+	}
+	backup := filepath.Join(t.TempDir(), "restored")
+	if err := os.MkdirAll(backup, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", filepath.Join(w.dir, store.DBFilename))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`VACUUM INTO ?`, filepath.Join(backup, store.DBFilename)); err != nil {
+		t.Fatal(err)
+	}
+	_ = db.Close()
+	w.event()
+	if _, err := w.publish(anchor()); err != nil {
+		t.Fatal(err)
+	}
+	w.event() // not anchored yet, and no regression
+	if err := CheckAnchor(t.Context(), w.st, anchor()); err != nil {
+		t.Fatalf("the store that wrote it: %v", err)
+	}
+	before, _ := os.ReadFile(path)
+
+	restored, err := store.Open(backup)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = restored.Close() })
+	if err := CheckAnchor(t.Context(), restored, anchor()); !errors.Is(err, store.ErrRegressed) {
+		t.Errorf("a store that is behind: %v", err)
+	}
+	fork := &anchorWorld{t: t, st: restored, id: w.id, n: 100}
+	fork.event()
+	if _, _, err := store.CutEpochs(t.Context(), restored, w.id, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckAnchor(t.Context(), restored, anchor()); !errors.Is(err, store.ErrRegressed) {
+		t.Errorf("a store that went on by itself: %v", err)
+	}
+	if err := CheckAnchor(t.Context(), newAnchorWorld(t).st, anchor()); !errors.Is(err, store.ErrRegressed) {
+		t.Errorf("an empty store: %v", err)
+	}
+	if after, _ := os.ReadFile(path); string(after) != string(before) {
+		t.Error("the check wrote to the anchor")
+	}
+	forged := newAnchorWorld(t)
+	forged.event()
+	theirs := filepath.Join(t.TempDir(), "theirs.log")
+	if _, err := forged.publish(&FileAnchor{Path: theirs, Keys: forged.keys()}); err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckAnchor(t.Context(), w.st, &FileAnchor{Path: theirs, Keys: w.keys()}); err == nil {
+		t.Error("a log that another key signed passes")
 	}
 }

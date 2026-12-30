@@ -134,7 +134,7 @@ func (s *actionSurface) propose() (*effectkernel.Proposal, error) {
 func (s *actionSurface) Render(_ context.Context, out effectkernel.Outcome) {
 	run := out.Run
 	res := &RunResult{Run: run, Deduplicated: out.Kind != effectkernel.Sent && out.Kind != effectkernel.Held, ProbeResult: out.Probe,
-		RetriedAfterAbsent: out.Retried, LockWarning: out.Fence}
+		RetriedAfterAbsent: out.Retried, LockWarning: out.Fence, RecordWarning: out.Unrecorded}
 	switch out.Kind {
 	case effectkernel.Sent, effectkernel.Settled, effectkernel.InFlight:
 		s.res = res

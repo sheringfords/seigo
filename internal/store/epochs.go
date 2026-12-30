@@ -28,6 +28,8 @@ var (
 	// ErrEpochLog: the store is not the one that the epochs were cut from. That is
 	// so after a backup was restored, and after somebody changed the database.
 	ErrEpochLog = errors.New("the event log does not go on where its last epoch ended; if you restored a backup, start a new log with seigo anchor publish --new-log")
+	// ErrRegressed: the store has less than what was anchored outside of it.
+	ErrRegressed = errors.New("the database is behind its anchor: commits were lost, or a backup was restored. Find out what is missing at the targets before anything is sent again; then start a new log with seigo anchor publish --new-log and a new file")
 	// ErrNotInEpoch: an event is not in an epoch yet.
 	ErrNotInEpoch = errors.New("the event is not in an epoch yet")
 )
@@ -179,6 +181,30 @@ func CutEpochs(ctx context.Context, be Backend, id *proof.Identity, now time.Tim
 		return json.Marshal(st)
 	})
 	return st.Scope, st.Epoch, err
+}
+
+// CheckEpoch returns the record of epoch n and the scope of the log, if the store
+// still has both that epoch and its last event. Otherwise it fails with ErrRegressed.
+func CheckEpoch(ctx context.Context, be Backend, n uint64) (rec proof.AnchorRecord, scope string, err error) {
+	st, _, err := epochLog(ctx, be, false, false)
+	if errors.Is(err, ErrEpochLog) || err == nil && st.Epoch < n {
+		return rec, st.Scope, fmt.Errorf("%w (it has epochs up to %d)", ErrRegressed, st.Epoch)
+	}
+	if err != nil {
+		return rec, "", err
+	}
+	e, err := getEpoch(ctx, be, st.Scope, n)
+	if err != nil {
+		return rec, "", err
+	}
+	if e == nil || len(e.Leaves) < 32 {
+		return rec, st.Scope, fmt.Errorf("%w (epoch %d is gone)", ErrRegressed, n)
+	}
+	err = checkCursor(ctx, be, EventCursor{e.XID, e.ID}, hex.EncodeToString(e.Leaves[len(e.Leaves)-32:]))
+	if errors.Is(err, ErrEpochLog) {
+		err = fmt.Errorf("%w (the last event of epoch %d is gone)", ErrRegressed, n)
+	}
+	return e.Record, st.Scope, err
 }
 
 // checkCursor checks that the event at c is still the one with this hash.

@@ -41,11 +41,11 @@ func TestInternalErrorsStayOnTheServer(t *testing.T) {
 	var log bytes.Buffer
 	s := v07Server(t, Options{Warnings: &log, Config: &config.Config{Version: 1, Targets: map[string]config.TargetConfig{
 		"pay": {BaseURL: up.URL, Policy: &config.PolicyConfig{Default: config.DefaultAllow}}}}})
-	s.store = noOutcomes{s.store}
+	s.store, s.simulated = noOutcomes{s.store}, true // one try is enough
 	ts := httptest.NewServer(s)
 	defer ts.Close()
 
-	for name, code := range map[string]int64{"persist reported run": 200, "persist failed run": 400} {
+	for name, code := range map[string]int64{"persist failed run": 400} {
 		t.Run(name, func(t *testing.T) {
 			log.Reset()
 			status.Store(code)

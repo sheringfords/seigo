@@ -325,7 +325,7 @@ func redactRunRecord(r store.RunRecord) store.RunRecord {
 	cp.ReconciliationReason = proof.RedactTextSecrets(r.ReconciliationReason)
 	cp.Inputs = proof.RedactInputs(r.Inputs)
 	if s, ok := proof.RedactAny(r.TargetOutput).(string); ok {
-		cp.TargetOutput = s
+		cp.TargetOutput, cp.TargetOutputEncoding = store.EncodeOutput(s)
 	}
 	if s, ok := proof.RedactAny(r.VerifyOutput).(string); ok {
 		cp.VerifyOutput = s

@@ -52,7 +52,7 @@ func (s *Server) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 	beat, err := s.store.RecordHeartbeat(r.Context(), store.Heartbeat{RunID: run.ID, Owner: req.Owner, Generation: req.Generation, Now: s.now()})
 	if errors.Is(err, store.ErrLeaseLost) {
 		writeJSON(w, http.StatusConflict, map[string]any{"error": feedback.CodeLeaseLost, "run_id": run.ID,
-			"detail": "the claim of this generation ended; the run is settled without this worker"})
+			"detail": "the claim of this generation has ended: stop, and settle what is done already; a success is still recorded while the run is UNCERTAIN under this generation"})
 		return
 	}
 	if err != nil {

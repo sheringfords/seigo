@@ -249,6 +249,9 @@ func (c *proxyCall) renderSettled(w http.ResponseWriter, run store.RunRecord) {
 	w.Header().Set("X-Seigo-Deduplicated", "true")
 	w.Header().Set("Content-Type", "application/json")
 	answered := run.ExitCode != nil && *run.ExitCode >= 200 && *run.ExitCode < 600
+	if _, encoding := store.EncodeOutput(run.TargetOutput); encoding != "" {
+		w.Header().Set("Content-Type", "application/octet-stream") // what the target called it is not stored
+	}
 	stored := []byte(run.TargetOutput)
 	forClient := stored
 	if c.isMCP && len(c.rpcID) > 0 {
@@ -306,6 +309,9 @@ func (c *proxyCall) renderSent(ctx context.Context, w http.ResponseWriter, out e
 		}
 		writeJSON(w, http.StatusBadGateway, body)
 		return
+	}
+	if out.Unrecorded != nil {
+		w.Header().Set(protocol.HeaderSettlementWarning, protocol.NotRecorded)
 	}
 	if out.Fence != nil {
 		// The target reported success, and the status has to say so.

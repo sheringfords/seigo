@@ -55,3 +55,19 @@ func TestKeepAliveReads(t *testing.T) {
 		t.Error("a GET alone reuses a connection")
 	}
 }
+
+// The pools follow the slots of the server, so that a full server has a connection for
+// each of its calls.
+func TestConnectionsFollowTheSlots(t *testing.T) {
+	c := &Config{}
+	o, err := c.Limits()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if agents, operators := o.Connections(); agents != o.Data+4 || operators != o.Control+4 || o.Data == 0 || o.Control == 0 {
+		t.Errorf("%d and %d connections for %+v", agents, operators, o)
+	}
+	if agents, operators := (Overload{Data: 200, Control: 3}).Connections(); agents != 204 || operators != 7 {
+		t.Errorf("%d and %d", agents, operators)
+	}
+}

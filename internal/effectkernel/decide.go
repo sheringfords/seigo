@@ -67,7 +67,7 @@ func succeeded(state string) bool {
 // target, which knows the key and answers a repetition with the first result
 // (RFC-002). An answer that two readers could read differently proves nothing.
 func repeatable(run store.RunRecord, t Terms, now time.Time) bool {
-	return !protocol.IsAmbiguousReply(run.ErrorSummary) &&
+	return !protocol.IsAmbiguousReply(run.ErrorSummary) && !config.ClockWentBack(run.UpdatedAt, now) &&
 		config.ProbeFreeRetryAllowed(t.Effect, config.RulesFor(t.Effect), t.Retention, run.CreatedAt, now)
 }
 

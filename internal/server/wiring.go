@@ -64,13 +64,34 @@ func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"status": "ok"})
 }
 
+// ofOperators reports whether a request has the connections that the store keeps for
+// operators once it is authenticated: health checks, approvals by webhook, and what
+// an operator does except calls to a target, which are the work of agents.
+func ofOperators(path string, operator bool) bool {
+	switch path {
+	case "/v1/health", "/metrics", "/v1/webhooks/callback":
+		return true
+	}
+	for _, prefix := range []string{"/proxy/", "/mcp/", "/v1/effects/", "/v1/shadow/"} {
+		if strings.HasPrefix(path, prefix) {
+			return false
+		}
+	}
+	return operator
+}
+
 // Authenticate once per request: helpers must not consume the same DPoP jti twice.
 // Proof targets use the configured public origin; forwarded headers are untrusted.
 func (s *Server) authenticateRequest(w http.ResponseWriter, r *http.Request) (*http.Request, bool) {
 	if r.URL.Path == "/healthz" {
 		return r, true
 	}
-	p, ok := s.authenticateIdentity(r)
+	// Who asks is not known yet, and an operator must not wait for agents to be known. A
+	// look at a token takes a connection for a moment only.
+	p, ok := s.authenticateIdentity(r.WithContext(store.ForOperators(r.Context())))
+	if ofOperators(r.URL.Path, ok && p.Role == RoleOperator) {
+		r = r.WithContext(store.ForOperators(r.Context()))
+	}
 	// Revoked-principal replay denial (T07): fail closed BEFORE any proxy
 	// execution, idempotent replay, or cache read.
 	if ok && p.Enforced && p.Principal != "" && r.URL.Path != "/v1/webhooks/callback" {

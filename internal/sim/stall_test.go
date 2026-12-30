@@ -19,8 +19,8 @@ import (
 )
 
 // A worker is silent for longer than its heartbeat timeout while the target still has
-// its request. Another server ends the claim. The late answer of the worker changes
-// nothing, and nobody sends the call again on the word of a probe before the attempt
+// its request. Another server ends the claim. The late success of the worker settles the
+// run at the same generation, and until then nobody sends the call again on the word of a probe before the attempt
 // timeout and its grace have passed since the claim ended. The target knows no keys,
 // so a second call would be applied.
 func TestStalledWorkerIsFencedOutInSimulation(t *testing.T) {
@@ -133,7 +133,9 @@ func TestStalledWorkerIsFencedOutInSimulation(t *testing.T) {
 				held("one second before the window ends")
 			}
 			submit(first)
-			held("after the late answer")
+			if r := run(); r.State != store.StateReconciled || r.ReconciliationDisposition != store.DispositionSucceeded || r.DispatchGeneration != 1 || calls != 1 {
+				t.Fatalf("after the late success the run is %s (%s), generation %d, %d calls", r.State, r.ReconciliationDisposition, r.DispatchGeneration, calls)
+			}
 
 			env.Clock.Advance(time.Minute)
 			submit(second)
@@ -144,10 +146,17 @@ func TestStalledWorkerIsFencedOutInSimulation(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			late := 0
 			for _, ev := range events {
-				if ev.EventType == proof.EventTargetReported {
-					t.Error("the late answer is in the evidence as a report of the target")
+				if ev.EventType != proof.EventTargetReported {
+					continue
 				}
+				if late++; !strings.Contains(ev.Summary, "after the claim of this generation had ended") {
+					t.Errorf("the evidence does not say that the answer was late: %s", ev.Summary)
+				}
+			}
+			if late != 1 {
+				t.Errorf("%d reports of the target in the evidence, want the late one", late)
 			}
 		})
 	}

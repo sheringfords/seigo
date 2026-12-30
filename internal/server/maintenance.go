@@ -342,13 +342,10 @@ func (s *Server) recoverOpenRun(ctx context.Context, run *store.RunRecord) error
 	if run.State != store.StateDispatched || run.DispatchOwner == "" || run.DispatchGeneration <= 0 {
 		return nil
 	}
-	expiry, err := time.Parse(time.RFC3339Nano, run.LeaseExpiresAt)
-	if err != nil {
+	if _, err := time.Parse(time.RFC3339Nano, run.LeaseExpiresAt); err != nil {
 		return fmt.Errorf("%w: lease_expires_at: %w", errMalformedRow, err)
 	}
-	if expiry.After(s.now()) {
-		return nil
-	}
+	// Whether the lease is over is for the clock of the store to say.
 	return s.kernel().Recover(ctx, run)
 }
 

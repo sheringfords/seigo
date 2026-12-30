@@ -88,6 +88,15 @@ func (c *Config) Limits() (Overload, error) {
 	return out, nil
 }
 
+// Connections returns how many connections to PostgreSQL a server needs that is full:
+// one for each call of an agent and a few for the work in the background, and, apart
+// from these, one for each request of an operator and a few for health checks and
+// approvals, which wait for targets most of the time.
+func (o Overload) Connections() (agents, operators int) {
+	const more = 4
+	return o.Data + more, o.Control + more
+}
+
 // ReusesConnection reports whether a request may go over a connection that an
 // earlier one left open. On such a connection Go's client can send a request twice,
 // so keep_alive_reads has to name the route: that a request is a GET does not show

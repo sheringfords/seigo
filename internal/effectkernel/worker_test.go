@@ -18,16 +18,34 @@ func TestWorkerClaimOutlivesTheProcess(t *testing.T) {
 	}
 	defer st.Close()
 	now := time.Now().UTC()
-	run := store.RunRecord{State: store.StateDispatched, DispatchPID: 999998, DispatchOwner: NewWorkerOwner()}
-	run.LeaseExpiresAt = now.Add(time.Minute).Format(time.RFC3339Nano)
-	if Abandoned(st, run, now) {
+	gone := func(owner, host string, expires time.Time) bool {
+		t.Helper()
+		k := &Kernel{Store: st, Wall: func() time.Time { return now }}
+		over, err := k.abandoned(t.Context(), store.RunRecord{State: store.StateDispatched, DispatchPID: 999998, DispatchHost: host, DispatchOwner: owner, LeaseExpiresAt: expires.Format(time.RFC3339Nano)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return over
+	}
+	here, later := store.ProcessSpace(), now.Add(time.Minute)
+	if gone(NewWorkerOwner(), here, later) {
 		t.Error("the worker lost its claim with the process that granted it")
 	}
-	if !Abandoned(st, run, now.Add(time.Minute)) {
+	if !gone(NewWorkerOwner(), here, now) {
 		t.Error("the claim of the worker never ends")
 	}
-	if run.DispatchOwner = "somebody"; !Abandoned(st, run, now) {
+	if here != "" && !gone("somebody", here, later) {
 		t.Error("a dead process keeps its own claim")
+	}
+	// The PID of another container, or of a version that did not say where it is from,
+	// is unknown here although its process may live.
+	for _, host := range []string{"another-boot:pid:[1]", ""} {
+		if gone("somebody", host, later) {
+			t.Errorf("a process of %q counts as dead", host)
+		}
+		if !gone("somebody", host, now) {
+			t.Errorf("the claim of a process of %q never ends", host)
+		}
 	}
 	if NewWorkerOwner() == NewWorkerOwner() {
 		t.Error("two claims have the same owner")

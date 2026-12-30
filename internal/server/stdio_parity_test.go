@@ -37,7 +37,7 @@ type afterClaim struct {
 	fn func()
 }
 
-func (a *afterClaim) ClaimWithEvents(ctx context.Context, id *proof.Identity, c store.ClaimRequest) (int64, bool, error) {
+func (a *afterClaim) ClaimWithEvents(ctx context.Context, id *proof.Identity, c store.ClaimRequest) (store.Grant, bool, error) {
 	gen, ok, err := a.Backend.ClaimWithEvents(ctx, id, c)
 	if fn := a.fn; fn != nil {
 		a.fn = nil

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"regexp"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -103,6 +104,9 @@ var (
 type shadowTx interface {
 	exec(ctx context.Context, q string, args ...any) (int64, error)
 	query(ctx context.Context, q string, row func(scan func(...any) error) error, args ...any) error
+	// now is the clock that leases go by: that of the server on PostgreSQL. All
+	// processes that share a SQLite database are on one machine, so there it is own.
+	now(ctx context.Context, own time.Time) (time.Time, error)
 }
 
 // eventTx is a transaction that can also append signed events.
@@ -142,8 +146,17 @@ func (t sqliteShadowTx) query(ctx context.Context, q string, row func(func(...an
 	return rows.Err()
 }
 
+func (t sqliteShadowTx) now(_ context.Context, own time.Time) (time.Time, error) {
+	return own.UTC(), nil
+}
+
 // pgShadowTx runs statements in a transaction, or each on its own on the pool.
 type pgShadowTx struct{ tx pgStatements }
+
+func (t pgShadowTx) now(ctx context.Context, _ time.Time) (now time.Time, err error) {
+	err = t.query(ctx, `SELECT clock_timestamp()`, func(scan func(...any) error) error { return scan(&now) })
+	return now.UTC(), err
+}
 
 type pgStatements interface {
 	Exec(ctx context.Context, q string, args ...any) (pgconn.CommandTag, error)
@@ -171,6 +184,14 @@ func (t pgShadowTx) query(ctx context.Context, q string, row func(func(...any) e
 
 func (s *Store) shadowWrite(ctx context.Context, fn func(shadowTx) error) error {
 	return s.withImmediateTx(ctx, func(conn *sql.Conn) error { return fn(sqliteShadowTx{conn}) })
+}
+
+func (s *Store) eventWrite(ctx context.Context, fn func(eventTx) error) error {
+	return s.withImmediateTx(ctx, func(conn *sql.Conn) error { return fn(sqliteEventTx{sqliteShadowTx{conn}, conn}) })
+}
+
+func (p *PostgresStore) eventWrite(ctx context.Context, fn func(eventTx) error) error {
+	return pgx.BeginFunc(ctx, p.pool, func(tx pgx.Tx) error { return fn(pgEventTx{pgShadowTx{tx}, tx}) })
 }
 
 func (s *Store) shadowRead(_ context.Context, fn func(shadowTx) error) error {

@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/sheringfords/seigo/internal/airlock"
@@ -550,15 +551,26 @@ type Renewal struct {
 	// TTL is how long each renewal lasts, and Every how often the lease is looked at.
 	// Every is a third of TTL when it is not set.
 	TTL, Every time.Duration
-	Now        func() time.Time // nil is the clock of the machine
-	Kernel     *Kernel
-	Fence      *concurrency.FenceToken
+	// Until is when the lease ends that the claim stored, on the monotonic clock of this
+	// process. The zero value is TTL from now.
+	Until  time.Time
+	Now    func() time.Time // nil is the clock of the machine; only SQLite uses it
+	Kernel *Kernel
+	Fence  *concurrency.FenceToken
 	// Lost is called when the claim or the lock is lost, so that the caller can stop
 	// the call.
 	Lost func()
 }
 
-// StartLeaseRenewer renews in the background until stop is called.
+// renewTime bounds one renewal. One that failed is tried again after retryRenewal.
+const (
+	renewTime    = 2 * time.Second
+	retryRenewal = time.Second
+)
+
+// StartLeaseRenewer renews in the background until stop is called. An error of the
+// store is no renewal: Lost is called when the time of the last lease that is known to
+// be stored has passed, whatever the store does meanwhile.
 func StartLeaseRenewer(ctx context.Context, r Renewal) (stop func()) {
 	leased := r.Store != nil && r.Owner != "" && r.Generation > 0
 	fenced := r.Kernel != nil && r.Fence != nil
@@ -581,31 +593,50 @@ func StartLeaseRenewer(ctx context.Context, r Renewal) (stop func()) {
 	if r.Lost == nil {
 		r.Lost = func() {}
 	}
+	if r.Until.IsZero() {
+		r.Until = time.Now().Add(r.TTL)
+	}
 	renewCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	lost := sync.OnceFunc(func() {
+		if renewCtx.Err() == nil {
+			r.Lost()
+		}
+	})
 	done := make(chan struct{})
+	// Beside the loop, because a renewal can hang.
+	var end *time.Timer
+	if leased {
+		end = time.AfterFunc(time.Until(r.Until), lost)
+	}
 	go func() {
 		defer close(done)
-		ticker := time.NewTicker(r.Every)
-		defer ticker.Stop()
+		next := time.NewTimer(r.Every)
+		defer next.Stop()
 		for {
 			select {
 			case <-renewCtx.Done():
 				return
-			case <-ticker.C:
+			case <-next.C:
 			}
+			next.Reset(r.Every)
 			if leased {
-				rCtx, rCancel := context.WithTimeout(renewCtx, 2*time.Second)
-				now := r.Now().UTC()
-				renewed, err := r.Store.RenewDispatchLease(rCtx, r.RunID, r.Owner, r.Generation,
-					now.Add(r.TTL).Format(time.RFC3339Nano), now.Format(store.DeadlineTime))
+				begun := time.Now()
+				rCtx, rCancel := context.WithTimeout(renewCtx, renewTime)
+				left, renewed, err := r.Store.RenewDispatchLease(rCtx, store.Renew{RunID: r.RunID, Owner: r.Owner, Generation: r.Generation, For: r.TTL, Now: r.Now()})
 				rCancel()
 				if err == nil && !renewed {
-					r.Lost()
+					lost()
 					return
+				}
+				if err != nil {
+					next.Reset(min(r.Every, retryRenewal))
+				} else {
+					r.Until = begun.Add(left)
+					end.Reset(time.Until(r.Until))
 				}
 			}
 			if fenced && r.Kernel.RenewFence(r.Fence, r.TTL) != nil {
-				r.Lost()
+				lost()
 				return
 			}
 		}
@@ -613,6 +644,9 @@ func StartLeaseRenewer(ctx context.Context, r Renewal) (stop func()) {
 	return func() {
 		cancel()
 		<-done
+		if end != nil {
+			end.Stop()
+		}
 	}
 }
 
