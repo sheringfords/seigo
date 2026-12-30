@@ -5,6 +5,8 @@ export declare class SeigoError extends Error {
   readonly status: number;
   readonly runId?: string;
   readonly payload: Record<string, unknown>;
+  /** Whether the target wrote the payload. Then code, outcome, retryable and retryAfterMs say nothing. */
+  readonly fromTarget: boolean;
   /** Milliseconds until the same call can lead further, or 0. */
   readonly retryAfterMs: number;
   /** The stable code of the answer, such as "idempotency_conflict", or "". */
@@ -13,7 +15,7 @@ export declare class SeigoError extends Error {
   readonly outcome: Outcome | "";
   /** Whether the same call may be sent again. */
   readonly retryable: boolean;
-  constructor(message: string, status?: number, runId?: string, payload?: Record<string, unknown>);
+  constructor(message: string, status?: number, runId?: string, payload?: Record<string, unknown>, fromTarget?: boolean);
 }
 
 export declare class UncertainError extends SeigoError {}

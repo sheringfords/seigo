@@ -38,14 +38,19 @@ export function classify(status, data) {
   return "other";
 }
 
-/** classify for an answer of /proxy/, which can also be the target's: then it is "other" for
- * an error and "" for a success. X-Seigo-Status, which a target cannot set, marks an answer
- * of Seigo's own. headers is a Headers. */
+/** Whether the target wrote this answer of /proxy/ and not Seigo. headers is a Headers. Only
+ * headers that a target cannot set decide. Its body, its status and its Content-Type can look
+ * like Seigo's. An older server does not name the author: there a settled run means the target,
+ * and any other answer counts as Seigo's. */
+export function fromTarget(headers) {
+  if (headers.get("X-Seigo-Status")) return false;
+  return headers.get("X-Seigo-Answered-By") === "target" || settled.has(headers.get("X-Seigo-State"));
+}
+
+/** classify for an answer of /proxy/. One of the target's is "other" for an error and "" for a
+ * success, whatever its body says. */
 export function classifyProxy(status, headers, data) {
-  if (headers.get("X-Seigo-Status") === null && settled.has(headers.get("X-Seigo-State"))
-    && !(codeOf(data) && data.run_id)) { // an old server marks its own like this
-    return status >= 400 ? "other" : "";
-  }
+  if (fromTarget(headers)) return status >= 400 ? "other" : "";
   return classify(status, data);
 }
 

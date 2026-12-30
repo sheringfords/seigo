@@ -15,35 +15,40 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from .problem import classify, classify_proxy, code_of, outcome_of
+from .problem import classify, classify_proxy, code_of, from_target, header, outcome_of
 
 class SeigoError(RuntimeError):
-    def __init__(self, message: str, *, status: int = 0, run_id: Optional[str] = None, payload: Optional[Dict[str, Any]] = None):
+    def __init__(self, message: str, *, status: int = 0, run_id: Optional[str] = None, payload: Optional[Dict[str, Any]] = None,
+                 from_target: bool = False):
         super().__init__(message)
         self.status = status
         self.run_id = run_id
         self.payload = payload or {}
+        # Whether the target wrote the payload. Then it is no statement of Seigo's, and
+        # code, outcome, retryable and retry_after say nothing.
+        self.from_target = from_target
+        self._said = {} if from_target else self.payload
 
     @property
     def retry_after(self) -> float:
         """Seconds until the same call can lead further, or 0."""
-        return float(self.payload.get("retry_after_ms") or 0) / 1000
+        return float(self._said.get("retry_after_ms") or 0) / 1000
 
     @property
     def code(self) -> str:
         """The stable code of the answer, such as ``idempotency_conflict``, or ""."""
-        return code_of(self.payload)
+        return code_of(self._said)
 
     @property
     def outcome(self) -> str:
         """What is known about the effect: ``done``, ``failed``, ``refused``,
         ``awaiting_approval``, ``uncertain``, ``retry``, or "" if the answer does not say."""
-        return outcome_of(self.payload)
+        return outcome_of(self._said)
 
     @property
     def retryable(self) -> bool:
         """Whether the same call may be sent again."""
-        return self.payload.get("retryable") is True
+        return self._said.get("retryable") is True
 
 
 class UncertainError(SeigoError):
@@ -325,7 +330,9 @@ class AsyncSeigoClient:
         said = data if isinstance(data, dict) else {"raw": data}
         kind = classify_proxy(status, got, said)
         if kind == "other":
-            raise SeigoError(f"seigo proxy HTTP {status}: {data}", status=status, run_id=said.get("run_id"), payload=said)
+            theirs = from_target(got)
+            run_id = header(got, "X-Seigo-Run-Id") or (None if theirs else said.get("run_id"))
+            raise SeigoError(f"seigo proxy HTTP {status}: {data}", status=status, run_id=run_id, payload=said, from_target=theirs)
         if kind:
             raise _error(kind, status, said, f"seigo proxy HTTP {status}")
         return data

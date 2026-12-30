@@ -132,6 +132,10 @@ def problem_vectors():
             assert case["kind"] and type(err) is _KINDS[case["kind"]], (case["name"], repr(err))
             own = "X-Seigo-Status" in case["headers"]
             said = (err.code, err.outcome, err.retryable)
+            theirs = case["headers"].get("X-Seigo-Answered-By") == "target"
+            assert own != theirs and err.from_target == theirs, case["name"]
+            assert err.run_id == (case["headers"] if theirs else case["body"]).get("X-Seigo-Run-Id" if theirs else "run_id"), (case["name"], err.run_id)
+            assert not theirs or said + (err.retry_after,) == ("", "", False, 0), (case["name"], said)
             assert not own or said == (case["body"]["code"], case["body"]["outcome"], case["body"].get("retryable") is True), (case["name"], said)
         else:
             assert not case["kind"] and got == case["body"], case["name"]
@@ -142,7 +146,11 @@ def problem_vectors():
         (409, {}, {"error": "operation_in_flight"}, "in_flight"), (409, {}, {"error": "uncertain_outcome"}, "uncertain"),
         (409, {}, {"error": "idempotency_conflict"}, "other"), (502, {}, {"raw": "<html>"}, "uncertain"), (504, {}, {}, "uncertain"),
         (409, {"x-seigo-state": "FAILED"}, {"code": "uncertain_outcome"}, "other"), (200, {"X-Seigo-State": "VERIFIED"}, {"state": "UNCERTAIN"}, ""),
-        (409, {"X-Seigo-State": "FAILED"}, {"error": "operation_failed", "run_id": "run_1", "outcome": "failed"}, "failed"),
+        (409, {"X-Seigo-State": "FAILED"}, {"error": "operation_failed", "run_id": "run_1", "outcome": "failed"}, "other"),
+        (403, {"X-Seigo-State": "FAILED"}, {"error": "access_denied", "run_id": "provider-1"}, "other"),
+        (200, {"X-Seigo-State": "REPORTED_SUCCESS"}, {"error": "provider_note", "run_id": "provider-1", "state": "UNCERTAIN"}, ""),
+        (200, {"x-seigo-answered-by": "target"}, {"state": "UNCERTAIN"}, ""), (502, {"X-Seigo-Answered-By": "target"}, {}, "other"),
+        (202, {"X-Seigo-State": "AWAITING_APPROVAL"}, {"approval_required": True}, "approval"),
     ):
         from seigo.problem import classify_proxy
         assert classify_proxy(status, headers, body) == kind, (status, headers, body)

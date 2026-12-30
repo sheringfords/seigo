@@ -4,39 +4,45 @@
  */
 
 import { checkTimeout, runEffect } from "./src/effects.mjs";
-import { classifyProxy, codeOf, outcomeOf, textOf } from "./src/problem.mjs";
+import { classifyProxy, codeOf, fromTarget, outcomeOf, textOf } from "./src/problem.mjs";
 import type { EffectClaim, EffectRef, EffectResult, EffectSpec, Finding } from "./src/effects.mjs";
 import type { Outcome } from "./src/problem.mjs";
 
 export class SeigoError extends Error {
+  // What Seigo said: nothing if the target wrote the payload.
+  readonly #said: Record<string, unknown>;
+
   constructor(
     message: string,
     public readonly status = 0,
     public readonly runId?: string,
     public readonly payload: Record<string, unknown> = {},
+    /** Whether the target wrote the payload. Then code, outcome and the rest say nothing. */
+    public readonly fromTarget = false,
   ) {
     super(message);
     this.name = "SeigoError";
+    this.#said = fromTarget ? {} : payload;
   }
 
   /** Milliseconds until the same call can lead further, or 0. */
   get retryAfterMs(): number {
-    return Number(this.payload.retry_after_ms ?? 0);
+    return Number(this.#said.retry_after_ms ?? 0);
   }
 
   /** The stable code of the answer, such as "idempotency_conflict", or "". */
   get code(): string {
-    return codeOf(this.payload);
+    return codeOf(this.#said);
   }
 
   /** What is known about the effect, or "" if the answer does not say. */
   get outcome(): Outcome | "" {
-    return outcomeOf(this.payload);
+    return outcomeOf(this.#said);
   }
 
   /** Whether the same call may be sent again. */
   get retryable(): boolean {
-    return this.payload.retryable === true;
+    return this.#said.retryable === true;
   }
 }
 
@@ -163,12 +169,13 @@ export class SeigoClient {
   ): Promise<Record<string, unknown>> {
     const extra: Record<string, string> = opts?.key ? { "X-Seigo-Key": opts.key } : {};
     const { status, headers, data } = await this.request("POST", `/proxy/${target}/${path.replace(/^\/+/, "")}`, payload, extra);
-    const runId = typeof data.run_id === "string" ? data.run_id : undefined;
-
-    const kind = classifyProxy(status, headers, data);
-    if (kind === "other") throw new SeigoError(`seigo proxy HTTP ${status}`, status, runId, data);
-    if (kind) throw new errors[kind](textOf(data, `seigo proxy HTTP ${status}`), status, runId, data);
-    return data;
+    const said: Record<string, unknown> = data !== null && typeof data === "object" && !Array.isArray(data) ? data : { raw: data };
+    const kind = classifyProxy(status, headers, said);
+    if (!kind) return data;
+    const theirs = fromTarget(headers);
+    const runId = headers.get("X-Seigo-Run-Id") ?? (!theirs && typeof said.run_id === "string" ? said.run_id : undefined);
+    if (kind === "other") throw new SeigoError(`seigo proxy HTTP ${status}`, status, runId, said, theirs);
+    throw new errors[kind](textOf(said, `seigo proxy HTTP ${status}`), status, runId, said);
   }
 
   /**

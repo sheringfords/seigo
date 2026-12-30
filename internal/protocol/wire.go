@@ -78,6 +78,10 @@ const (
 	// HTTP status, or the one that a JSON-RPC answer stands for. It is absent when
 	// the target answered.
 	HeaderAnswerStatus = "X-Seigo-Status"
+	// HeaderAnsweredBy is AnsweredByTarget on every other answer on /proxy/ and /mcp/.
+	// Nothing in such a body is a statement of Seigo's.
+	HeaderAnsweredBy   = "X-Seigo-Answered-By"
+	AnsweredByTarget   = "target"
 	HeaderFenceWarning = "X-Seigo-Fence-Warning"
 	HeaderDeduplicated = "X-Seigo-Deduplicated"
 	HeaderReconciled   = "X-Seigo-Reconciled"

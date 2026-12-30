@@ -199,9 +199,21 @@ for (const c of problems.answers) {
     continue;
   }
   assert.equal(err?.constructor, errors[c.kind], `${c.name}: ${err}`);
+  const theirs = c.headers["X-Seigo-Answered-By"] === "target";
+  assert.deepEqual(["X-Seigo-Status" in c.headers, err.fromTarget], [!theirs, theirs], c.name);
+  assert.equal(err.runId, theirs ? c.headers["X-Seigo-Run-Id"] : c.headers["X-Seigo-Run-Id"] ?? c.body.run_id, c.name);
+  if (theirs) assert.deepEqual([err.code, err.outcome, err.retryable, err.retryAfterMs], ["", "", false, 0], c.name);
   if ("X-Seigo-Status" in c.headers) {
     assert.deepEqual([err.code, err.outcome, err.retryable], [c.body.code, c.body.outcome, c.body.retryable === true], c.name);
   }
+}
+// A target may answer with JSON that is no object.
+for (const body of [null, [1], "text", 5]) {
+  const headers = { "X-Seigo-Answered-By": "target" };
+  globalThis.fetch = async () => new Response(JSON.stringify(body), { status: 200, headers });
+  assert.deepEqual(await new sdk.SeigoClient().proxyPost("api", "pay", {}), body);
+  globalThis.fetch = async () => new Response(JSON.stringify(body), { status: 404, headers });
+  await assert.rejects(new sdk.SeigoClient().proxyPost("api", "pay", {}), (err) => err.constructor === sdk.SeigoError && err.fromTarget && err.payload.raw !== undefined);
 }
 globalThis.fetch = realFetch;
 assert.deepEqual([...seen].sort(), ["", ...Object.keys(errors)].sort());
@@ -211,7 +223,11 @@ for (const [status, headers, body, kind] of [
   [409, {}, { error: "operation_in_flight" }, "in_flight"], [409, {}, { error: "uncertain_outcome" }, "uncertain"],
   [409, {}, { error: "idempotency_conflict" }, "other"], [502, {}, { raw: "<html>" }, "uncertain"], [504, {}, {}, "uncertain"],
   [409, { "X-Seigo-State": "FAILED" }, { code: "uncertain_outcome" }, "other"], [200, { "X-Seigo-State": "VERIFIED" }, { state: "UNCERTAIN" }, ""],
-  [409, { "X-Seigo-State": "FAILED" }, { error: "operation_failed", run_id: "run_1", outcome: "failed" }, "failed"],
+  [409, { "X-Seigo-State": "FAILED" }, { error: "operation_failed", run_id: "run_1", outcome: "failed" }, "other"],
+  [403, { "X-Seigo-State": "FAILED" }, { error: "access_denied", run_id: "provider-1" }, "other"],
+  [200, { "X-Seigo-State": "REPORTED_SUCCESS" }, { error: "provider_note", run_id: "provider-1", state: "UNCERTAIN" }, ""],
+  [200, { "X-Seigo-Answered-By": "target" }, { state: "UNCERTAIN" }, ""], [502, { "X-Seigo-Answered-By": "target" }, {}, "other"],
+  [202, { "X-Seigo-State": "AWAITING_APPROVAL" }, { approval_required: true }, "approval"],
 ]) assert.equal(classifyProxy(status, new Headers(headers), body), kind, JSON.stringify([status, headers, body]));
 for (const c of problems.effects) {
   globalThis.fetch = async () => new Response(JSON.stringify(c.body), { status: c.status, headers: c.headers });

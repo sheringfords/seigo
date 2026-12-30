@@ -23,10 +23,11 @@ import (
 // passes through unchanged.
 type agentReply struct {
 	http.ResponseWriter
-	r    *http.Request
-	mcp  bool
-	body []byte // the request, once it is read
-	read bool
+	r     *http.Request
+	mcp   bool
+	body  []byte // the request, once it is read
+	read  bool
+	wrote bool
 }
 
 // maxUnreadRequest bounds the request that is read only to find its id, for an
@@ -42,6 +43,23 @@ func newAgentReply(w http.ResponseWriter, r *http.Request) http.ResponseWriter {
 }
 
 func (a *agentReply) Unwrap() http.ResponseWriter { return a.ResponseWriter }
+
+// WriteHeader names the target as the author of each answer that Seigo did not mark as
+// its own. The body cannot tell: a target may write what Seigo writes.
+func (a *agentReply) WriteHeader(status int) {
+	a.wrote = true
+	if h := a.Header(); h.Get(headerAnswerStatus) == "" {
+		h.Set(protocol.HeaderAnsweredBy, protocol.AnsweredByTarget)
+	}
+	a.ResponseWriter.WriteHeader(status)
+}
+
+func (a *agentReply) Write(b []byte) (int, error) {
+	if !a.wrote {
+		a.WriteHeader(http.StatusOK)
+	}
+	return a.ResponseWriter.Write(b)
+}
 
 func (c *passthroughCapture) Unwrap() http.ResponseWriter { return c.ResponseWriter }
 

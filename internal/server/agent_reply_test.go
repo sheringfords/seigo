@@ -119,7 +119,7 @@ func toolCall(id, tool, args, meta string) string {
 func TestMCPAnswersAreFramed(t *testing.T) {
 	e := newFramedEnv(t, config.TargetConfig{Policy: &config.PolicyConfig{Default: config.DefaultAllow,
 		DenyIf: config.StringList{"amount > 1000"}, RequireApprovalIf: config.StringList{"amount > 100"}}})
-	if f := e.do("POST", "/mcp/svc", streamable, "agent-test-token", `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`); f.status != 200 || f.h.Get("X-Seigo-Status") != "" {
+	if f := e.do("POST", "/mcp/svc", streamable, "agent-test-token", `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`); f.status != 200 || f.h.Get("X-Seigo-Status") != "" || f.h.Get("X-Seigo-Answered-By") != "target" {
 		t.Fatalf("tools/list: %d %s", f.status, f.raw)
 	}
 	for _, c := range []struct {
@@ -146,7 +146,7 @@ func TestMCPAnswersAreFramed(t *testing.T) {
 				continue
 			}
 			got := f.msg.Result.Data.Seigo
-			if f.status != status || f.h.Get("X-Seigo-Status") != fmt.Sprint(c.stands) || got.Directive != c.directive || got.Code != c.code {
+			if f.status != status || f.h.Get("X-Seigo-Status") != fmt.Sprint(c.stands) || f.h.Get("X-Seigo-Answered-By") != "" || got.Directive != c.directive || got.Code != c.code {
 				t.Errorf("%s (%s): %d for %s: %s", c.name, accept, f.status, f.h.Get("X-Seigo-Status"), f.raw)
 			}
 			if strings.Contains(f.raw, "1000") {

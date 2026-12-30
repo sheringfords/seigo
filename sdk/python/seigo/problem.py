@@ -63,12 +63,24 @@ def classify(status: int, data: Mapping[str, Any]) -> str:
     return "other"
 
 
+def header(headers: Mapping[str, str], name: str) -> str:
+    """The value of a header, however its name is written, or an empty string."""
+    return next((value for known, value in headers.items() if known.lower() == name.lower()), "")
+
+
+def from_target(headers: Mapping[str, str]) -> bool:
+    """Whether the target wrote this answer of /proxy/ and not Seigo. Only headers that a
+    target cannot set decide. Its body, its status and its Content-Type can look like
+    Seigo's. An older server does not name the author: there a settled run means the target,
+    and any other answer counts as Seigo's."""
+    if header(headers, "X-Seigo-Status"):
+        return False
+    return header(headers, "X-Seigo-Answered-By") == "target" or header(headers, "X-Seigo-State") in _SETTLED
+
+
 def classify_proxy(status: int, headers: Mapping[str, str], data: Dict[str, Any]) -> str:
-    """classify for an answer of /proxy/, which can also be the target's: then it is
-    ``other`` for an error and an empty string for a success. X-Seigo-Status, which a
-    target cannot set, marks an answer of Seigo's own."""
-    known = {name.lower(): value for name, value in headers.items()}
-    if "x-seigo-status" not in known and known.get("x-seigo-state") in _SETTLED:
-        if not (code_of(data) and data.get("run_id")):  # an old server marks its own like this
-            return "other" if status >= 400 else ""
+    """classify for an answer of /proxy/. One of the target's is ``other`` for an error and
+    an empty string for a success, whatever its body says."""
+    if from_target(headers):
+        return "other" if status >= 400 else ""
     return classify(status, data)

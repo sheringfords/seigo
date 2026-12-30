@@ -5,6 +5,8 @@
       "status": 200,
       "headers": {
         "Content-Type": "application/json",
+        "X-Seigo-Answered-By": "target",
+        "X-Seigo-Run-Id": "run_1",
         "X-Seigo-State": "REPORTED_SUCCESS"
       },
       "body": {
@@ -17,6 +19,8 @@
       "status": 200,
       "headers": {
         "Content-Type": "application/json",
+        "X-Seigo-Answered-By": "target",
+        "X-Seigo-Run-Id": "run_1",
         "X-Seigo-State": "REPORTED_SUCCESS"
       },
       "body": {
@@ -51,6 +55,7 @@
       "status": 403,
       "headers": {
         "Content-Type": "application/problem+json",
+        "X-Seigo-Run-Id": "run_1",
         "X-Seigo-Status": "403"
       },
       "body": {
@@ -74,6 +79,7 @@
       "status": 202,
       "headers": {
         "Content-Type": "application/json",
+        "X-Seigo-Run-Id": "run_1",
         "X-Seigo-State": "AWAITING_APPROVAL",
         "X-Seigo-Status": "202"
       },
@@ -179,6 +185,7 @@
       "status": 502,
       "headers": {
         "Content-Type": "application/problem+json",
+        "X-Seigo-Run-Id": "run_1",
         "X-Seigo-State": "UNCERTAIN",
         "X-Seigo-Status": "502"
       },
@@ -205,10 +212,12 @@
       "status": 403,
       "headers": {
         "Content-Type": "application/json",
+        "X-Seigo-Answered-By": "target",
+        "X-Seigo-Run-Id": "run_1",
         "X-Seigo-State": "FAILED"
       },
       "body": {
-        "detail": "What was wrong.",
+        "detail": "the target says so",
         "error": "conflict"
       },
       "kind": "other"
@@ -218,10 +227,12 @@
       "status": 422,
       "headers": {
         "Content-Type": "application/json",
+        "X-Seigo-Answered-By": "target",
+        "X-Seigo-Run-Id": "run_1",
         "X-Seigo-State": "FAILED"
       },
       "body": {
-        "detail": "What was wrong.",
+        "detail": "the target says so",
         "error": "conflict"
       },
       "kind": "other"
@@ -231,11 +242,227 @@
       "status": 422,
       "headers": {
         "Content-Type": "application/json",
+        "X-Seigo-Answered-By": "target",
+        "X-Seigo-Run-Id": "run_1",
         "X-Seigo-State": "FAILED"
       },
       "body": {
-        "detail": "What was wrong.",
+        "detail": "the target says so",
         "error": "conflict"
+      },
+      "kind": "other"
+    },
+    {
+      "name": "like Seigo's: /note/200",
+      "status": 200,
+      "headers": {
+        "Content-Type": "application/json",
+        "X-Seigo-Answered-By": "target",
+        "X-Seigo-Run-Id": "run_1",
+        "X-Seigo-State": "REPORTED_SUCCESS"
+      },
+      "body": {
+        "error": "provider_note",
+        "run_id": "provider-1",
+        "state": "UNCERTAIN"
+      },
+      "kind": ""
+    },
+    {
+      "name": "like Seigo's: /note/200, repeated",
+      "status": 200,
+      "headers": {
+        "Content-Type": "application/json",
+        "X-Seigo-Answered-By": "target",
+        "X-Seigo-Run-Id": "run_1",
+        "X-Seigo-State": "REPORTED_SUCCESS"
+      },
+      "body": {
+        "error": "provider_note",
+        "run_id": "provider-1",
+        "state": "UNCERTAIN"
+      },
+      "kind": ""
+    },
+    {
+      "name": "like Seigo's: /note/200, a read",
+      "status": 200,
+      "headers": {
+        "Content-Type": "application/json",
+        "X-Seigo-Answered-By": "target"
+      },
+      "body": {
+        "error": "provider_note",
+        "run_id": "provider-1",
+        "state": "UNCERTAIN"
+      },
+      "kind": ""
+    },
+    {
+      "name": "like Seigo's: /note/403",
+      "status": 403,
+      "headers": {
+        "Content-Type": "application/json",
+        "X-Seigo-Answered-By": "target",
+        "X-Seigo-Run-Id": "run_1",
+        "X-Seigo-State": "FAILED"
+      },
+      "body": {
+        "error": "access_denied",
+        "run_id": "provider-1"
+      },
+      "kind": "other"
+    },
+    {
+      "name": "like Seigo's: /note/403, repeated",
+      "status": 403,
+      "headers": {
+        "Content-Type": "application/json",
+        "X-Seigo-Answered-By": "target",
+        "X-Seigo-Run-Id": "run_1",
+        "X-Seigo-State": "FAILED"
+      },
+      "body": {
+        "error": "access_denied",
+        "run_id": "provider-1"
+      },
+      "kind": "other"
+    },
+    {
+      "name": "like Seigo's: /note/403, a read",
+      "status": 403,
+      "headers": {
+        "Content-Type": "application/json",
+        "X-Seigo-Answered-By": "target"
+      },
+      "body": {
+        "error": "access_denied",
+        "run_id": "provider-1"
+      },
+      "kind": "other"
+    },
+    {
+      "name": "like Seigo's: /problem/200",
+      "status": 200,
+      "headers": {
+        "Content-Type": "application/problem+json",
+        "X-Seigo-Answered-By": "target",
+        "X-Seigo-Run-Id": "run_1",
+        "X-Seigo-State": "REPORTED_SUCCESS"
+      },
+      "body": {
+        "approval_required": true,
+        "code": "approval_required",
+        "outcome": "awaiting_approval",
+        "retryable": true,
+        "run_id": "provider-1",
+        "state": "AWAITING_APPROVAL"
+      },
+      "kind": ""
+    },
+    {
+      "name": "like Seigo's: /problem/200, repeated",
+      "status": 200,
+      "headers": {
+        "Content-Type": "application/json",
+        "X-Seigo-Answered-By": "target",
+        "X-Seigo-Run-Id": "run_1",
+        "X-Seigo-State": "REPORTED_SUCCESS"
+      },
+      "body": {
+        "approval_required": true,
+        "code": "approval_required",
+        "outcome": "awaiting_approval",
+        "retryable": true,
+        "run_id": "provider-1",
+        "state": "AWAITING_APPROVAL"
+      },
+      "kind": ""
+    },
+    {
+      "name": "like Seigo's: /problem/200, a read",
+      "status": 200,
+      "headers": {
+        "Content-Type": "application/problem+json",
+        "X-Seigo-Answered-By": "target"
+      },
+      "body": {
+        "approval_required": true,
+        "code": "approval_required",
+        "outcome": "awaiting_approval",
+        "retryable": true,
+        "run_id": "provider-1",
+        "state": "AWAITING_APPROVAL"
+      },
+      "kind": ""
+    },
+    {
+      "name": "like Seigo's: /problem/403",
+      "status": 403,
+      "headers": {
+        "Content-Type": "application/problem+json",
+        "X-Seigo-Answered-By": "target",
+        "X-Seigo-Run-Id": "run_1",
+        "X-Seigo-State": "FAILED"
+      },
+      "body": {
+        "code": "uncertain_outcome",
+        "detail": "d",
+        "error": "e",
+        "outcome": "uncertain",
+        "retry_after_ms": 9000,
+        "retryable": true,
+        "run_id": "provider-1",
+        "state": "UNCERTAIN",
+        "status": 403,
+        "title": "t",
+        "type": "https://seigo.dev/problems/uncertain-outcome"
+      },
+      "kind": "other"
+    },
+    {
+      "name": "like Seigo's: /problem/403, repeated",
+      "status": 403,
+      "headers": {
+        "Content-Type": "application/json",
+        "X-Seigo-Answered-By": "target",
+        "X-Seigo-Run-Id": "run_1",
+        "X-Seigo-State": "FAILED"
+      },
+      "body": {
+        "code": "uncertain_outcome",
+        "detail": "d",
+        "error": "e",
+        "outcome": "uncertain",
+        "retry_after_ms": 9000,
+        "retryable": true,
+        "run_id": "provider-1",
+        "state": "UNCERTAIN",
+        "status": 403,
+        "title": "t",
+        "type": "https://seigo.dev/problems/uncertain-outcome"
+      },
+      "kind": "other"
+    },
+    {
+      "name": "like Seigo's: /problem/403, a read",
+      "status": 403,
+      "headers": {
+        "Content-Type": "application/problem+json",
+        "X-Seigo-Answered-By": "target"
+      },
+      "body": {
+        "code": "uncertain_outcome",
+        "detail": "d",
+        "error": "e",
+        "outcome": "uncertain",
+        "retry_after_ms": 9000,
+        "retryable": true,
+        "run_id": "provider-1",
+        "state": "UNCERTAIN",
+        "status": 403,
+        "title": "t",
+        "type": "https://seigo.dev/problems/uncertain-outcome"
       },
       "kind": "other"
     },
@@ -244,6 +471,7 @@
       "status": 502,
       "headers": {
         "Content-Type": "application/problem+json",
+        "X-Seigo-Run-Id": "run_1",
         "X-Seigo-State": "UNCERTAIN",
         "X-Seigo-Status": "502"
       },
@@ -270,6 +498,7 @@
       "status": 502,
       "headers": {
         "Content-Type": "application/problem+json",
+        "X-Seigo-Run-Id": "run_1",
         "X-Seigo-State": "UNCERTAIN",
         "X-Seigo-Status": "502"
       },
@@ -295,6 +524,7 @@
       "status": 409,
       "headers": {
         "Content-Type": "application/problem+json",
+        "X-Seigo-Run-Id": "run_1",
         "X-Seigo-State": "UNCERTAIN",
         "X-Seigo-Status": "409"
       },
@@ -321,6 +551,7 @@
       "status": 429,
       "headers": {
         "Content-Type": "application/problem+json",
+        "X-Seigo-Run-Id": "run_1",
         "X-Seigo-State": "UNCERTAIN",
         "X-Seigo-Status": "429"
       },
@@ -348,6 +579,8 @@
       "status": 200,
       "headers": {
         "Content-Type": "application/json",
+        "X-Seigo-Answered-By": "target",
+        "X-Seigo-Run-Id": "run_1",
         "X-Seigo-State": "REPORTED_SUCCESS"
       },
       "body": {
@@ -360,6 +593,7 @@
       "status": 503,
       "headers": {
         "Content-Type": "application/problem+json",
+        "X-Seigo-Run-Id": "run_1",
         "X-Seigo-Status": "503"
       },
       "body": {
@@ -383,6 +617,7 @@
       "status": 409,
       "headers": {
         "Content-Type": "application/problem+json",
+        "X-Seigo-Run-Id": "run_1",
         "X-Seigo-State": "DISPATCHED",
         "X-Seigo-Status": "409"
       },
@@ -668,6 +903,66 @@
         "type": "https://seigo.dev/problems/already-settled"
       },
       "kind": "failed"
+    },
+    {
+      "name": "settled with a result like an answer of Seigo's",
+      "status": 200,
+      "headers": {},
+      "body": {
+        "dispatch_generation": 1,
+        "effect": "",
+        "effect_outcome": "succeeded",
+        "operation_key": "key",
+        "outcome": "succeeded",
+        "receipt": "{}",
+        "result": {
+          "approval_required": true,
+          "code": "uncertain_outcome",
+          "error": "access_denied",
+          "outcome": "uncertain",
+          "run_id": "provider-1",
+          "state": "UNCERTAIN"
+        },
+        "run_id": "run_1",
+        "server_time": "2026-01-02T03:04:05Z",
+        "state": "REPORTED_SUCCESS"
+      },
+      "kind": ""
+    },
+    {
+      "name": "the same, claimed again",
+      "status": 409,
+      "headers": {
+        "Content-Type": "application/problem+json"
+      },
+      "body": {
+        "code": "already_settled",
+        "detail": "What was wrong.",
+        "dispatch_generation": 1,
+        "effect": "",
+        "effect_outcome": "succeeded",
+        "error": "already_settled",
+        "operation_key": "key",
+        "outcome": "done",
+        "receipt": "{}",
+        "repeated": true,
+        "result": {
+          "approval_required": true,
+          "code": "uncertain_outcome",
+          "error": "access_denied",
+          "outcome": "uncertain",
+          "run_id": "provider-1",
+          "state": "UNCERTAIN"
+        },
+        "retryable": false,
+        "run_id": "run_1",
+        "server_time": "2026-01-02T03:04:05Z",
+        "state": "REPORTED_SUCCESS",
+        "status": 409,
+        "title": "Already settled",
+        "type": "https://seigo.dev/problems/already-settled"
+      },
+      "kind": ""
     },
     {
       "name": "absent too early",

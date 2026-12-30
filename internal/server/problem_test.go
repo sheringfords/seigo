@@ -33,6 +33,12 @@ type problemVector struct {
 
 // steady is v without what differs from one run of the test to the next.
 func (v problemVector) steady() problemVector {
+	if v.Headers[protocol.HeaderRunID] != "" {
+		v.Headers[protocol.HeaderRunID] = "run_1"
+	}
+	if v.Headers[protocol.HeaderAnsweredBy] != "" {
+		return v // the body is the target's, and the same each time
+	}
 	v.Body = maps.Clone(v.Body)
 	for k, always := range map[string]any{"run_id": "run_1", "operation_key": "key", "server_time": "2026-01-02T03:04:05Z",
 		"quiet_at": "2026-01-02T03:04:35Z", "retry_after_ms": 30000, "receipt": "{}", "dispatch_owner": "owner", "lease_expires_at": "2026-01-02T03:05:05Z",
@@ -85,11 +91,24 @@ func effectProblems(t *testing.T) (got []problemVector) {
 	run = e.ready("four", "")
 	step("settled as failed", "failed")(e.settle("tok-alice", run, e.claimed(run), "failed", `,"reason":"no"`))
 	step("claimed after it failed", "failed")(e.claim("tok-alice", run))
+	run = e.ready("six", "")
+	const like = `{"error":"access_denied","code":"uncertain_outcome","outcome":"uncertain","state":"UNCERTAIN","run_id":"provider-1","approval_required":true}`
+	step("settled with a result like an answer of Seigo's", "")(e.settle("tok-alice", run, e.claimed(run), "succeeded", `,"result":`+like))
+	step("the same, claimed again", "")(e.claim("tok-alice", run))
 	run = e.ready("five", "")
 	_, unknown := e.settle("tok-alice", run, e.claimed(run), "uncertain", `,"reason":"lost"`)
 	step("absent too early", "uncertain")(e.reconcile("tok-alice", run, `{"verdict":"confirmed_absent","reason":"no row","observed_after":"`+unknown["server_time"].(string)+`"}`))
 	step("claimed while unknown", "uncertain")(e.claim("tok-alice", run))
 	return got
+}
+
+// likeSeigo are answers of the target, by their path, with the fields of Seigo's own.
+var likeSeigo = map[string]string{
+	"/note/403": `{"error":"access_denied","run_id":"provider-1"}`,
+	"/note/200": `{"error":"provider_note","run_id":"provider-1","state":"UNCERTAIN"}`,
+	"/problem/403": `{"type":"https://seigo.dev/problems/uncertain-outcome","title":"t","status":403,"detail":"d","error":"e","code":"uncertain_outcome",` +
+		`"outcome":"uncertain","retryable":true,"retry_after_ms":9000,"run_id":"provider-1","state":"UNCERTAIN"}`,
+	"/problem/200": `{"code":"approval_required","outcome":"awaiting_approval","approval_required":true,"retryable":true,"run_id":"provider-1","state":"AWAITING_APPROVAL"}`,
 }
 
 // problemWorld is a server with a target that answers as the path says.
@@ -99,6 +118,19 @@ func problemWorld(t *testing.T) (ask func(token, method, path, body string, head
 		_, _ = io.Copy(io.Discard, r.Body)
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("X-Seigo-Status", "403") // it says that it is Seigo
+		w.Header().Set("X-Seigo-State", "UNCERTAIN")
+		w.Header().Set("X-Seigo-Answered-By", "seigo")
+		w.Header().Set("X-Seigo-Run-Id", "provider-1")
+		if body, ok := likeSeigo[r.URL.Path]; ok {
+			if strings.HasPrefix(r.URL.Path, "/problem") {
+				w.Header().Set("Content-Type", protocol.ContentTypeProblem)
+			}
+			if strings.HasSuffix(r.URL.Path, "/403") {
+				w.WriteHeader(http.StatusForbidden)
+			}
+			_, _ = io.WriteString(w, body)
+			return
+		}
 		var status int
 		switch _, _ = fmt.Sscanf(r.URL.Path, "/answer/%d", &status); {
 		case r.URL.Path == "/slow":
@@ -120,8 +152,10 @@ func problemWorld(t *testing.T) (ask func(token, method, path, body string, head
 	t.Cleanup(up.Close)
 	open := &config.PolicyConfig{Default: config.DefaultAllow, DenyIf: config.StringList{"amount > 100"}, RequireApprovalIf: config.StringList{"amount > 10"}}
 	s := v07Server(t, Options{Config: &config.Config{Version: 1, Targets: map[string]config.TargetConfig{
-		"api":     {BaseURL: up.URL, Policy: open},
-		"paced":   {BaseURL: up.URL, Policy: open, Effect: "idempotent", DedupeRetention: "24h"},
+		"api":   {BaseURL: up.URL, Policy: open},
+		"paced": {BaseURL: up.URL, Policy: open, Effect: "idempotent", DedupeRetention: "24h"},
+		"reads": {BaseURL: up.URL, Policy: open, Effect: "read_only",
+			ReadOnlyRoutes: []string{"POST /note/403", "POST /note/200", "POST /problem/403", "POST /problem/200"}},
 		"limited": {BaseURL: up.URL, Policy: &config.PolicyConfig{Default: config.DefaultAllow, MaxRunsPerWindow: 1, Window: "1m"}},
 	}}})
 	ts := httptest.NewServer(s)
@@ -149,7 +183,7 @@ func problemWorld(t *testing.T) (ask func(token, method, path, body string, head
 		if err := json.Unmarshal(raw, &v.Body); err != nil && len(raw) > 0 {
 			t.Fatalf("%s %s: %d is no JSON object: %q", method, path, resp.StatusCode, raw)
 		}
-		for _, h := range []string{"Content-Type", protocol.HeaderState, protocol.HeaderAnswerStatus} {
+		for _, h := range []string{"Content-Type", protocol.HeaderState, protocol.HeaderAnswerStatus, protocol.HeaderAnsweredBy, protocol.HeaderRunID} {
 			if x := resp.Header.Get(h); x != "" {
 				v.Headers[h] = x
 			}
@@ -189,7 +223,11 @@ func TestProblemVectors(t *testing.T) {
 	step := func(name, kind string, v problemVector) {
 		t.Helper()
 		v.Name, v.Kind = name, kind
-		if _, own := v.Headers[protocol.HeaderAnswerStatus]; own && v.Status >= 400 {
+		_, own := v.Headers[protocol.HeaderAnswerStatus]
+		if by := v.Headers[protocol.HeaderAnsweredBy]; own != (by == "") || !own && by != protocol.AnsweredByTarget {
+			t.Errorf("%s: the headers do not say who answered: %v", name, v.Headers)
+		}
+		if own && v.Status >= 400 {
 			isProblemAnswer(t, name, v)
 		}
 		got = append(got, v.steady())
@@ -214,6 +252,17 @@ func TestProblemVectors(t *testing.T) {
 	call("the target answers 403", "other", "api/answer/403", `{"amount":4}`)
 	call("the target answers 422", "other", "api/answer/422", `{"amount":4}`)
 	call("the target answers 422, repeated", "other", "api/answer/422", `{"amount":4}`)
+	// What the target says of itself is not Seigo's word, also in a stored answer and in
+	// one of a route that only reads.
+	for _, path := range slices.Sorted(maps.Keys(likeSeigo)) {
+		kind := ""
+		if strings.HasSuffix(path, "/403") {
+			kind = "other"
+		}
+		call("like Seigo's: "+path, kind, "api"+path, `{"amount":8}`, "X-Seigo-Key", path)
+		call("like Seigo's: "+path+", repeated", kind, "api"+path, `{"amount":8}`, "X-Seigo-Key", path)
+		call("like Seigo's: "+path+", a read", kind, "reads"+path, `{}`)
+	}
 	call("the target answers 503", "uncertain", "api/answer/503", `{"amount":4}`)
 	call("the target drops the call", "uncertain", "api/drop", `{"amount":5}`, "X-Seigo-Key", "lost")
 	call("an uncertain call, repeated", "uncertain", "api/drop", `{"amount":5}`, "X-Seigo-Key", "lost")
