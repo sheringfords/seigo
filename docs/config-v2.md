@@ -76,7 +76,7 @@ the policy. And an agent that holds a credential itself does not need Seigo to u
 
 | Template | Fields | Writes that it allows |
 | :--- | :--- | :--- |
-| `stripe` | `max_amount` (required), `approve_above`, `resource` (`refunds`, `charges`, `payment_intents`), `key`, `reads`, `url` | Creating objects of that one kind, up to `max_amount` |
+| `stripe` | `max_amount` (required), `approve_above`, `currency`, `resource` (`refunds`, `charges`, `payment_intents`), `key`, `reads`, `url` | Creating objects of that one kind, up to `max_amount` |
 | `github` | `repo` (required), `operations` (`comment`, `issue`, `pr`, `release`, `merge`), `token`, `reads`, `url` | Those operations in that one repository |
 | `postgres` | `url` of the MCP server in front of the database (required), `read_tools`, `write_tools`, `credential` | The listed tools, by MCP only |
 | `http` | `url` (required), `read_tools`, `write_tools`, `credential`, `reads` | The listed tools, and the routes under `allow` |
@@ -93,10 +93,11 @@ Unless the file says otherwise:
 - the target pauses while 3 outcomes are unknown.
 
 `max_amount` and `approve_above` count in the currency's smallest unit. A call that names no
-amount is refused.
+amount is refused. Without `currency` they hold for each currency alike, so 10000 is 100 dollars or 10000 yen. With
+`currency: USD` a call in another one, or that names none, is refused.
 
 A credential is `env:NAME`, `file:/path` or `vault:path#field`. A literal one is an error, and
-so are unknown keys. `policy`, `timeout`, `attempt_timeout`, `heartbeat_timeout`, `total_deadline`, `headers`, `ifc`, `guards`, `effect`, `tool_effects`,
+so are unknown keys. `policy`, `timeout`, `attempt_timeout`, `heartbeat_timeout`, `total_deadline`, `headers`, `ifc`, `guards`, `effect`, `tool_effects`, `effect_identity`, `effect_identity_window`, `tool_effect_identity`, `route_effect_identity`,
 `read_only_routes`, `keep_alive_reads`, `dedupe_retention`, `allow_timed_absent_retry`, `fence_token_header`, `mcp_passthrough_methods` and `agent_feedback` mean
 what they do in version 1. So do `overload`, `concurrency_mode`, `concurrency_queue`,
 `search_attributes` and `callback_allowlist` at the top level.
@@ -184,6 +185,60 @@ the policy, so a call that the policy refuses by the time of the approval is not
 `default` is about writes. Reads by `GET` and the discovery of MCP tools need a token and a grant. In a `circuit_breaker`
 block it is an error, because that block only limits. `seigo serve` names every target and action of a version 1 file
 that does not say what its default is.
+
+## Money
+
+Seigo compares amounts as exact decimals, never as floating-point numbers. That holds for policies, rules and leases, for numbers in YAML and JSON, and for
+texts such as `"19.99"`. A number that is too long to be kept exactly is refused.
+
+Seigo does not convert currencies or units. Write a threshold in the unit that the parameter has. To say which currency a rule means:
+
+```yaml
+policy:
+  currency: EUR              # ISO 4217
+  currency_field: currency   # the parameter that has it, this one if you leave it out
+  deny_if: ["amount > 500"]
+  default: require_approval
+```
+
+A write that states another currency, no currency, or two different ones is refused. Capitals do not matter.
+
+`guards` has two names for [leases](rfcs/RFC-003-capabilities-and-zero-secret-broker.md#47-totals-and-currency): `currency_field` (`currency` by default) for a lease with a
+currency, and `token_field` (`max_tokens` by default) for one with `max_total_tokens`.
+
+## The same effect under another key
+
+An agent that goes back to a checkpoint does not remember what it sent. It makes a new key and often slightly different arguments, so to Seigo and to the target it is a new
+call. Name the parameters that say what the call does, in version 1 as well:
+
+```yaml
+targets:
+  payments:
+    designate: { http: { url: "https://payments.internal", write_tools: [refund, note] } }
+    effect_identity: [customer_id, invoice_id]
+    effect_identity_window: 72h                          # 24h if you leave it out
+    tool_effect_identity: { note: [] }                   # this tool has none
+    route_effect_identity: { "POST /v1/payouts": [payout.reference] }
+```
+
+A write waits for an operator if another run of the same tenant and operation has the same values. That holds even if the policy allows the write.
+
+| The other run | The new call waits |
+| :--- | :--- |
+| is being sent, or its outcome is unknown | always |
+| waits for an approval | always, if it came first |
+| succeeded, or is not sent yet and came first | within the window |
+| failed, was denied or was rolled back | no |
+
+- The policy decides first. What it refuses stays refused.
+- A call that does not state one of the fields, or has an empty text, a list or an object there, waits too.
+- `42`, `42.0` and `"42"` are the same value. Spaces around a text do not count, and capitals do.
+- `payout.reference` is a field inside an object. The path of a route is part of the operation, and its query is not.
+- `seigo show <run>` names the other run, in the signed event `near_duplicate`. The answer to the agent only says that there is one.
+- The same call with the same key is no near-duplicate. It gets the answer of its run, as always.
+- Actions of `seigo run` take `effect_identity` and `effect_identity_window`. The answer of the person who starts them counts as the approval.
+
+This finds calls that say they are the same. It does not find a call whose fields the agent also changed.
 
 ## Probes
 

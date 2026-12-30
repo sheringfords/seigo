@@ -1618,6 +1618,28 @@ of the source files that changed were run, and all were killed. The other 871 we
 62 mutants were added for these properties, 34 of which need `SEIGO_SHADOW_PG_DSN`, and one of these PostgreSQL 18. The suite has 1,199, of which 4 need Go 1.27. For this section the 124 mutants
 of the source files that changed were run, and all were killed. The other 1,075 were not run again. `spec/` did not change, so TLC was not run again.
 
+### 2.39 Fences at targets, the same effect under another key, exact amounts and lease totals
+
+| Property | Tests | Environment | Gaps |
+| :--- | :--- | :--- | :--- |
+| **A target that uses the handler applies writes in the order of their epochs**, however they arrive. The same epoch counts only with the same `Idempotency-Key`, and changes nothing then. | `sdk/go.TestFenceAdmits`, `…RequireFence`, `…FenceIsAtomicWithTheWrite` (40 writers), `…FenceOfTheOtherLanguages` | the Go handler on SQLite and PostgreSQL, `-race`; Python and Node on SQLite | Python and Node were not run against PostgreSQL. No web framework was tried. |
+| **The comparison has to be in the transaction of the write.** A target that compares first applies the late write last. | `sdk/go.TestSeparateComparisonLetsAStaleWriteThrough` | the history of RFC-002 §4.4, in one thread | |
+| **A write is reported only after its commit**, and a refused write, a panic or a failed store leaves neither the write nor the epoch. | `sdk/go.TestFenceStoreThatFails`, `…RequireFence` | as above; the failure of the commit is simulated | |
+| **A write that is late at the target is refused there, and Seigo takes it for unknown.** | `server.TestTargetRefusesALateWrite` | a real `/proxy`, HTTP and a SQLite target; the first write is held back until its lock is over | One Seigo server. |
+| **A call with a new key and the declared fields of another call waits for an operator**, also with other arguments beside them, from another agent, or if it does not state a field. | `server.TestNearDuplicateAfterACheckpointRestoreIsHeld`, `…NearDuplicateOfAWorkerEffect`, `…MCPNearDuplicateIsHeld`, `proxy.TestStdioNearDuplicateIsHeld`, `engine.TestNearDuplicateActionIsHeld`, `effectkernel.TestIdentityDigest` | `/v1/effects` on SQLite and PostgreSQL, the others on SQLite | The restore is played by a client that forgets its key. |
+| **Of calls with one effect that arrive together, one is sent.** | `server.TestNearDuplicatesAtTheSameTime`, `store.TestRegisterEffectUnderConcurrency` | SQLite and PostgreSQL, `-race` | |
+| **A run counts by its state**: sent or unknown always, a success within the window, a failure never. | `store.TestRegisterEffect`, `server.TestNearDuplicateAfterTheWindow`, `…RefusedCallIsNoDuplicate` | as above, with a clock that the test moves | |
+| **Amounts are exact**: 0.1 + 0.2 is 0.3, 2^53 + 1 is not 2^53, and a number and its text are equal. What cannot be kept exactly is refused. | `model.TestDecimalIsExact`, `…HasOneFormPerValue`, `…AndFloats`, `…JSON`, `server.TestRefusedCallIsNoDuplicate` | unit; `/proxy` | Seigo does not know the unit or the number of minor digits of a currency. |
+| **A call in another currency, or that names none, is refused** by a policy or lease that has one. | `model.TestParseCurrency`, `server.TestRefusedCallIsNoDuplicate`, `guard.TestLeaseCurrencyAndTokensFailClosed`, `lease.TestLeaseTotalsAndCurrency` | as above | |
+| **Calls at the same time do not spend more than the total of a lease or of its ancestors.** A call that was not sent gets its amount back. | `store.TestLeaseTotalsUnderConcurrency`, `…LeaseTotalsRefuse`, `lease.TestTokenTotalUnderConcurrency`, `server.TestLeaseTotalsOverHTTP` | memory, SQLite and PostgreSQL, `-race` | The total counts what calls state, not what a target charged. `spec/` has the number of calls only. |
+| **A signed child that allows more than its parent, and a changed row, are refused at use**, for each of 16 ways to widen it. | `lease.TestForgedChildIsRefusedAtUse`, `…ChangedRowIsRefusedAtUse` | as above; the second on SQLite | Whoever has the key can sign a new root. |
+| **Leases that older versions signed stay valid**, and cannot carry a field that their signature does not cover. | `lease.TestSignaturesBeforeTheDomainStillVerify` | a lease of version 3 that the code before this change signed | |
+| **The jitter of any spread stays inside its bounds.** | `dst.TestJitterOfLargeDurations` | unit, up to the largest `int64` | |
+
+33 mutants were added for these properties, two of which need `SEIGO_TEST_PG_DSN`. The suite has 1,232, of which 4 need Go 1.27. For this section the 138 mutants
+of the source files that changed were run, and all were killed. The other 1,094 were not run again. The mutants of the Python and Node files run against a copy of `sdk/`.
+`spec/` did not change, so TLC was not run again.
+
 ## 3. Integration evidence
 
 **None was produced in this stage.** That covers live provider contract

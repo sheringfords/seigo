@@ -314,7 +314,7 @@ network is built. Two settings add headers back, for services of your own:
 
 | Setting of the target | Headers |
 | :--- | :--- |
-| `fence_token_header: true` | `X-Seigo-Fence-Token`, with a call that holds a lock |
+| `fence_token_header: true` | `X-Seigo-Fence-Token`, with a call that holds a lock. The SDKs have [a handler that checks it](provider-contracts.md#how-a-target-checks-the-fence-token) |
 | `heartbeat_timeout` | `X-Seigo-Run-Id`, `X-Seigo-Dispatch-Owner` and `X-Seigo-Dispatch-Generation`, for [heartbeats](#heartbeats) |
 
 ### A target that asks for a pause
@@ -438,7 +438,7 @@ because the log is kept, and copied again as a whole, until a checkpoint succeed
 
 ## Schema version
 
-This version has schema version 22:
+This version has schema version 23:
 
 - 16 moves shadow sessions from `kv_state` into the tables `shadow_sessions` and `shadow_session_events`, in one
   transaction. Every signed event keeps its bytes.
@@ -453,6 +453,8 @@ This version has schema version 22:
   Seigo starts, which takes longer the more runs there are. Runs from before have no attributes.
 - 22 adds the table `run_awakeables`, and a trigger on `runs` that writes callbacks into `webhook_outbox`. PostgreSQL holds back writers of
   `runs` for a moment while it makes the trigger.
+- 23 adds what each lease has spent to `capability_leases`, and the table `run_effect_identities`. Runs from before have no `effect_identity`, so a call
+  that repeats one of them is not noticed.
 
 Do not run an older server on the same database at the same time.
 

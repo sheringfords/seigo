@@ -8,7 +8,7 @@ Seigo never claims to manufacture distributed ACID transactions across third-par
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Stripe (`stripe`)** | `idempotent` / `compensatable` | `Idempotency-Key` HTTP header (`sk_...` via `secret_refs`) | **24 hours** (Stripe API contract) | Gateway-enforced (Stripe does not validate monotonic fence tokens) | `GET /v1/<resource>`, every page since the run began, matched on `metadata[seigo_key]` or `metadata[seigo_run_id]`. Absence is only concluded for a call that `/proxy` stamped (`stamp_metadata: true`) | Only within `dedupe_retention` (`<= 24h`) using identical key; escalates to probe/human after expiry |
 | **GitHub (`github`)** | `compensatable` / `pivot` | Client-supplied marker / branch ref | None (non-idempotent on POST unless marker checked) | Optimistic ref CAS (`force: false`) | `GET` release, tag, PR or comment by exact name or exact marker | **Never** without probe confirmation |
-| **SQL / PostgreSQL (`sql`, `postgres`)** | `idempotent` / `compensatable` | Unique constraint on `idempotency_key` / `run_id` | Durable (table retention) | **Yes**, with downstream `WHERE fence_token < $token` | Read-only `SELECT` checking committed row, on the primary, after every open write has ended | Only if the target enforces the unique key (`idempotent`), or after a probe that confirms absence and with `allow_timed_absent_retry` (non-pivot) |
+| **SQL / PostgreSQL (`sql`, `postgres`)** | `idempotent` / `compensatable` | Unique constraint on `idempotency_key` / `run_id` | Durable (table retention) | **Yes**, with downstream `WHERE last_fence_epoch < $epoch` in the transaction of the write | Read-only `SELECT` checking committed row, on the primary, after every open write has ended | Only if the target enforces the unique key (`idempotent`), or after a probe that confirms absence and with `allow_timed_absent_retry` (non-pivot) |
 | **Git (`git`)** | `compensatable` | Commit OID / semantic intent lease (`internal/gitfence`) | Durable (repo history) | Hierarchical semantic intent leases + ref CAS | Read-only `git rev-parse` / ancestor check | **Never** without ref/OID verification |
 | **Deploy (`deploy`: `k8s`, `vercel`, `fly`, `http`)** | `compensatable` / `pivot` | Run-bound `deployment_id` or `revision_id` template (`{{.field}}`) | Provider rollout history | K8s `metadata.generation` / `observedGeneration` | Read-only `GET` requiring run-bound identity + ready state | **Never** without probe; missing/pending is always `INCONCLUSIVE` |
 | **Object Storage (`object`)** | `idempotent` / `compensatable` | Run-bound `expected_etag` or `x-amz-meta-*` template (`{{.field}}`) | Object lifecycle | Conditional `If-Match` / generation match | Read-only `HEAD` requiring run-bound ETag or metadata (never `content_length`-only) | **Never** without run-bound probe |
@@ -19,10 +19,74 @@ what proves that the write landed or did not. Seigo uses it only after `seigo pr
 ## Invariant Boundaries
 
 1. **Dedupe Retention Cutoff:** If `now - run.CreatedAt >= dedupe_retention`, Seigo **refuses** probe-free same-key retry (`config.ProbeFreeRetryAllowed == false`) and requires either an authoritative read-only probe or human reconciliation.
-2. **Fencing Token Boundary:** With `fence_token_header: true` on the target, Seigo sends the monotonic fencing token of the call's lock (`X-Seigo-Fence-Token`). Without it no target gets a header with Seigo's name, because an API on the internet has no use for one. Downstream services that check `incoming_token > last_applied_token` achieve linearizable rejection of delayed-delivery writes from paused or partitioned owners. Targets that ignore fencing tokens rely on Seigo's gateway choke-point + delivery quiescence + external reconciliation.
+2. **Fencing Token Boundary:** With `fence_token_header: true` on the target, Seigo sends the monotonic fencing token of the call's lock (`X-Seigo-Fence-Token`). Without it no target gets a header with Seigo's name, because an API on the internet has no use for one. Downstream services that compare the epoch **in the transaction of the write** reject delayed-delivery writes from paused or partitioned owners. See [how a target checks the token](#how-a-target-checks-the-fence-token). Targets that ignore fencing tokens rely on Seigo's gateway choke-point + delivery quiescence + external reconciliation.
 3. **Fail-Closed Probing:** Any HTTP redirect, 4xx/5xx error, timeout, missing run-bound template variable, or static-only expectation resolves to `INCONCLUSIVE`, never `CONFIRMED_ABSENT` and never `CONFIRMED_COMMITTED`.
 
 4. **Absence and time:** A probe that finds no write does not show that the first request cannot arrive later. Two things make a second attempt safe: the target recognises the key (`idempotent`), or it refuses an older fence token. Without either, Seigo relies on time only, so the automatic retry is off until an operator sets `allow_timed_absent_retry: true`. See below.
+
+## How a target checks the fence token
+
+This is for a service of your own that Seigo sends writes to, with `fence_token_header: true`. A lock of Seigo's ends after a time. The write that held it can
+still be on its way then, and arrive after the next one. The token of the next write has a higher epoch, so the target can refuse the late one.
+
+| The epoch of the request | What the target does |
+| :--- | :--- |
+| higher than the last one | Applies the write and stores the epoch and the `Idempotency-Key` |
+| equal, with the same `Idempotency-Key` | Changes nothing, and answers as it did the first time. This request arrived twice |
+| equal, with another key or none | Refuses |
+| lower | Refuses, whatever its key is |
+
+**The comparison and the write must be one transaction.** If a target reads the last epoch first and writes later, a newer write can come in between, and the late
+one overwrites it. Put the comparison into the statement that stores the epoch:
+
+```sql
+BEGIN;
+UPDATE fences SET last_fence_epoch = $1, holder = $2
+ WHERE resource = $3 AND last_fence_epoch < $1;
+-- no row changed: ROLLBACK, and answer 409
+UPDATE accounts SET limit_cents = $4 WHERE id = $5;
+COMMIT;
+```
+
+The first write to a resource has no row yet. The helpers of the SDKs insert it in the same statement. They work with SQLite and PostgreSQL, need no other package,
+and keep the epochs in a table that `FenceSchema` or `fence_schema` or `fenceSchema` describes:
+
+```go
+fences := seigo.SQLFences(db, "fences")
+http.Handle("/limits", seigo.RequireFence(fences, resourceOf,
+	func(w http.ResponseWriter, r *http.Request, tx *sql.Tx, f seigo.Fence, repeated bool) {
+		// Write with tx only. If repeated is true, change nothing.
+	}))
+```
+
+```python
+app = FenceMiddleware(app, sql_fences(connect, "fences"), resource_of)   # WSGI
+# In the app: environ["seigo.tx"] and environ["seigo.repeated"]
+```
+
+```ts
+const handler = requireFence({ store, resource, write: async (request, { tx, repeated }) => { /* … */ } });
+// In your store, inside the transaction: await advanceFence(run, "fences", fence)
+```
+
+For another database, write the store yourself: a function that opens the transaction, compares, and calls the write.
+
+| Answer | When |
+| :--- | :--- |
+| 428 `fence_token_required` | The request has no token |
+| 400 `fence_token_invalid` | The token cannot be read, has no epoch, or is for another resource |
+| 409 `stale_fence_token` | A newer write was applied. The run is `UNCERTAIN` for Seigo, which asks the probe |
+| 500 `fence_store_failed` | The transaction failed. The run is `UNCERTAIN` as well |
+
+If your write answers with 400 or more, the transaction is rolled back and the epoch is not stored.
+
+What the token does not do:
+
+- **It does not replace the `Idempotency-Key`.** When Seigo sends a call again after a crash, it has the same key and a higher epoch. Look for the key too.
+- **It is not signed.** Accept requests from Seigo only, for example by a credential that only Seigo has.
+- **The resource is the target's own to name.** An agent chooses `X-Seigo-Resource-Key`, so the helper compares it with what the request writes to. In a tenant
+  other than the default one, the name in the token begins with `tenant/<tenant>/`.
+- **A new Seigo database starts at epoch 1 again.** The target then refuses all writes until you delete its rows. Do that only while no old write can still arrive.
 
 ## The timing assumption of a retry after "absent"
 
