@@ -72,7 +72,7 @@ func auditKey(be Backend) any {
 
 // RecordAudit appends an event that no state change depends on, such as the
 // reason of a refusal. The refusal stands when the event cannot be written, but
-// the gap does not stay silent: it is reported on standard error and counted, in
+// the gap does not stay silent: it is reported (SetAuditWarnings) and counted, in
 // the store as soon as that accepts it (ReadAuditGaps, /v1/health?deep=1).
 //
 // An event that goes with a state change belongs in the transaction of that
@@ -143,6 +143,14 @@ func keepAuditGaps(be Backend, gaps AuditGaps) {
 	g := auditState.gaps[key]
 	g.waiting = g.waiting.plus(gaps)
 	auditState.gaps[key] = g
+}
+
+// SetAuditWarnings sends the warnings about missing events of this process to w. They
+// go to standard error before that.
+func SetAuditWarnings(w io.Writer) {
+	auditState.Lock()
+	defer auditState.Unlock()
+	auditState.warnings = w
 }
 
 func auditWarnf(format string, args ...any) {

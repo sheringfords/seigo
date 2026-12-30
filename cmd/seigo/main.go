@@ -9,6 +9,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"maps"
 	"net/http"
 	"net/url"
@@ -30,6 +31,7 @@ import (
 	"github.com/sheringfords/seigo/internal/engine"
 	"github.com/sheringfords/seigo/internal/guard"
 	"github.com/sheringfords/seigo/internal/ifc"
+	"github.com/sheringfords/seigo/internal/logging"
 	"github.com/sheringfords/seigo/internal/mcp"
 	"github.com/sheringfords/seigo/internal/notify"
 	"github.com/sheringfords/seigo/internal/proof"
@@ -753,7 +755,7 @@ func cmdProxy(args []string) int {
 		if cfg == nil {
 			fmt.Fprintln(os.Stderr, "warning: there is no seigo.yaml and no --policy-default, so every mutating call is refused (--policy-default require_approval holds each one for seigo approve)")
 		} else {
-			warnUndecided(cfg)
+			warnUndecided(cfg, os.Stderr)
 		}
 	}
 	notifier := alert.New(resolveWebhookFlag(*webhookFlag))
@@ -1189,11 +1191,16 @@ func cmdServe(args []string) int {
 	anchorFile := fs.String("anchor-file", "", "append the signed epoch roots of all events to this file, outside the state directory and best on append-only storage")
 	anchorURL := fs.String("anchor-url", "", "post the signed epoch roots of all events to this HTTPS URL")
 	anchorEvery := fs.Duration("anchor-interval", 5*time.Minute, "how often new events are anchored (1s to 24h)")
+	logFormat := fs.String("log-format", "text", "how the server writes its log to standard error: text or json, one record per line")
 	drainTimeout := fs.Duration("drain-timeout", 15*time.Second, "how long calls in flight may take when the server is stopped, before they are cut off and recorded as UNCERTAIN (0s to 10m); the process ends at most 15 seconds after that")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
 
+	if !slices.Contains(logging.Formats, *logFormat) {
+		fmt.Fprintf(os.Stderr, "error: --log-format: %v\n", logging.ErrFormat)
+		return 2
+	}
 	if *drainTimeout < 0 || *drainTimeout > config.MaxTargetTimeout {
 		fmt.Fprintf(os.Stderr, "error: --drain-timeout must be 0s to %s\n", config.MaxTargetTimeout)
 		return 2
@@ -1289,6 +1296,17 @@ func cmdServe(args []string) int {
 		return 2
 	}
 
+	logger, err := logging.New(os.Stderr, *logFormat, serveSecrets(authCfg, *notifySecret, *notifyInboundSecret)...)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 2
+	}
+	store.SetAuditWarnings(logging.Lines(logger))
+	var notes io.Writer = os.Stderr // for a person who starts the server
+	if *logFormat == "json" {
+		notes = logging.Lines(logger)
+	}
+
 	authCfg.PrincipalTenants = map[string]string{}
 	for principal, tenant := range cfg.PrincipalTenants {
 		authCfg.PrincipalTenants[strings.TrimSpace(principal)] = strings.TrimSpace(tenant)
@@ -1313,7 +1331,7 @@ func cmdServe(args []string) int {
 		return 2
 	}
 	if unbound := authCfg.UnboundPrincipals(); len(unbound) > 0 {
-		fmt.Fprintf(os.Stderr, "warning: principal_tenants does not list %s; every request from them will be refused (403 tenant_unbound)\n", strings.Join(unbound, ", "))
+		fmt.Fprintf(notes, "warning: principal_tenants does not list %s; every request from them will be refused (403 tenant_unbound)\n", strings.Join(unbound, ", "))
 	}
 	if *requireDPoP && len(authCfg.MTLSOperators) == 0 {
 		fmt.Fprintln(os.Stderr, "error: DPoP enrollment requires --mtls-operators with an explicit supervisor workload ID")
@@ -1324,16 +1342,16 @@ func cmdServe(args []string) int {
 		return 2
 	}
 	if !*insecureLocalDev {
-		if err := warnSharedUser(*agentUser, os.Getuid(), os.Stderr); err != nil {
+		if err := warnSharedUser(*agentUser, os.Getuid(), notes); err != nil {
 			fmt.Fprintf(os.Stderr, "error: %v\n", err)
 			return 2
 		}
 	}
-	reach.warn(os.Stderr)
-	warnSecretFlags(fs, resolveDSNFlag(*dsnFlag), os.Stderr)
-	warnUndecided(cfg)
+	reach.warn(notes)
+	warnSecretFlags(fs, resolveDSNFlag(*dsnFlag), notes)
+	warnUndecided(cfg, notes)
 	if !*insecureLocalDev { // there nobody has a name to grant anything to
-		warnOpenGrants(cfg)
+		warnOpenGrants(cfg, notes)
 	}
 
 	res := statedir.Resolve(wd, resolveStateFlag(*stateFlag))
@@ -1416,11 +1434,12 @@ func cmdServe(args []string) int {
 		return 1
 	}
 	if life, why := auth.Started(); why == "" {
-		fmt.Fprintf(os.Stderr, "Authority incarnation %d goes on after a clean stop\n", life.Number)
+		logger.Info("the authority incarnation goes on after a clean stop", "incarnation", life.Number)
 	} else {
-		fmt.Fprintf(os.Stderr, "Authority incarnation %d is new (%s): issue leases and approval tokens again\n", life.Number, why)
+		logger.Warn("the authority incarnation is new: issue leases and approval tokens again", "incarnation", life.Number, "reason", why)
 	}
 	srv := server.New(server.Options{
+		Logger:        logger,
 		Authority:     auth,
 		RequireDPoP:   *requireDPoP,
 		PublicURL:     *publicURL,
@@ -1462,7 +1481,7 @@ func cmdServe(args []string) int {
 				return
 			}
 			if err != nil {
-				fmt.Fprintln(os.Stderr, "maintenance sweep interrupted; retrying")
+				logger.Error("the maintenance sweep was interrupted and is tried again", "error", err)
 			}
 			timer := time.NewTimer(time.Second)
 			select {
@@ -1479,7 +1498,7 @@ func cmdServe(args []string) int {
 		select {
 		case <-maintenanceDone:
 		case <-time.After(3 * time.Second): // a database that does not answer
-			fmt.Fprintln(os.Stderr, "warning: the maintenance sweep did not end in time")
+			logger.Warn("the maintenance sweep did not end in time")
 			return
 		}
 		if !drained {
@@ -1488,7 +1507,7 @@ func cmdServe(args []string) int {
 		stopCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
 		if err := auth.Stop(stopCtx); err != nil {
-			fmt.Fprintf(os.Stderr, "warning: the clean stop is not on record, so the next start ends all leases and approval tokens: %v\n", err)
+			logger.Warn("the clean stop is not on record, so the next start ends all leases and approval tokens", "error", err)
 		}
 	}()
 	if len(anchors) > 0 {
@@ -1496,14 +1515,14 @@ func cmdServe(args []string) int {
 		anchorsDone := make(chan struct{})
 		go func() {
 			defer close(anchorsDone)
-			runAnchors(anchorCtx, be, id, anchors, *anchorEvery, os.Stderr)
+			runAnchors(anchorCtx, be, id, anchors, *anchorEvery, logging.Lines(logger))
 		}()
 		defer func() { // after the last calls have ended
 			cancelAnchors()
 			select {
 			case <-anchorsDone:
 			case <-time.After(10 * time.Second):
-				fmt.Fprintln(os.Stderr, "warning: the last events are not anchored yet; the next start does it")
+				logger.Warn("the last events are not anchored yet; the next start does it")
 			}
 		}()
 	}
@@ -1527,15 +1546,17 @@ func cmdServe(args []string) int {
 		sound := true
 		select {
 		case <-ctx.Done():
+			logger.Info("stopping", "drain_timeout", drainTimeout.String())
 		case <-poisoned:
 			sound = false
-			fmt.Fprintln(os.Stderr, "error: a sync of the database to disk failed; stopping. Check the disk and start again: the next start reads back what is on it")
+			logger.Error("a sync of the database to disk failed; stopping. Check the disk and start again: the next start reads back what is on it")
 		}
 		stop() // a second signal ends the process at once
 		if err := srv.Shutdown(httpSrv, *drainTimeout); err != nil {
-			fmt.Fprintf(os.Stderr, "warning: shutdown: %v\n", err)
+			logger.Warn("not everything ended in time", "error", err)
 			sound = false
 		}
+		logger.Info("stopped", "clean", sound)
 		drained = sound
 	}()
 	// Before the store closes: calls in flight and the last records are written.
@@ -1548,7 +1569,7 @@ func cmdServe(args []string) int {
 	if tlsEnabled {
 		scheme = "https"
 	}
-	fmt.Fprintf(os.Stderr, "Seigo Control Plane & Proxy listening on %s://%s (backend=%s)\n", scheme, *listen, backendKind)
+	logger.Info("listening on "+scheme+"://"+*listen, "version", version, "backend", backendKind)
 	var serveErr error
 	if tlsEnabled {
 		serveErr = httpSrv.ListenAndServeTLS("", "")
@@ -1556,7 +1577,7 @@ func cmdServe(args []string) int {
 		serveErr = httpSrv.ListenAndServe()
 	}
 	if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
-		fmt.Fprintln(os.Stderr, "server error: listener stopped unexpectedly")
+		logger.Error("the listener stopped unexpectedly", "error", serveErr)
 		return 1
 	}
 	select {
@@ -1775,15 +1796,15 @@ func cmdQuarantine(args []string) int {
 
 // warnUndecided tells an operator whose file is from before policy.default what
 // it now means.
-func warnOpenGrants(cfg *config.Config) {
+func warnOpenGrants(cfg *config.Config, w io.Writer) {
 	if open := cfg.OpenToEveryAgent(); len(open) > 0 {
-		fmt.Fprintf(os.Stderr, "warning: seigo.yaml grants nothing, so every agent token reaches %s. List who may reach what under agent_targets: and agent_apps:, or use a version 2 file (seigo config explain)\n", strings.Join(open, ", "))
+		fmt.Fprintf(w, "warning: seigo.yaml grants nothing, so every agent token reaches %s. List who may reach what under agent_targets: and agent_apps:, or use a version 2 file (seigo config explain)\n", strings.Join(open, ", "))
 	}
 }
 
-func warnUndecided(cfg *config.Config) {
+func warnUndecided(cfg *config.Config, w io.Writer) {
 	if open := cfg.UndecidedDefaults(); len(open) > 0 {
-		fmt.Fprintf(os.Stderr, "warning: no policy.default for %s: a write there that no rule allows is refused. Set policy.default to deny to confirm that, to require_approval, or to allow\n", strings.Join(open, ", "))
+		fmt.Fprintf(w, "warning: no policy.default for %s: a write there that no rule allows is refused. Set policy.default to deny to confirm that, to require_approval, or to allow\n", strings.Join(open, ", "))
 	}
 }
 

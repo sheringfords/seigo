@@ -3,6 +3,7 @@ package server
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"fmt"
 	"net/http"
 	"strings"
 
@@ -23,7 +24,7 @@ func (s *Server) hideError(op string, err error) string {
 	var b [6]byte
 	_, _ = rand.Read(b[:])
 	ref := hex.EncodeToString(b[:])
-	s.warnf("internal error %s: %s: %s", ref, op, strings.Join(strings.Fields(proof.RedactTextSecrets(err.Error())), " "))
+	s.log.Error(fmt.Sprintf("internal error %s: %s: %s", ref, op, strings.Join(strings.Fields(proof.RedactTextSecrets(err.Error())), " ")))
 	return "Seigo could not complete this operation: " + op + ". The server log has the reason under reference " + ref + "."
 }
 

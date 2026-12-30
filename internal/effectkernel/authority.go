@@ -165,6 +165,7 @@ func (k *Kernel) complete(ctx context.Context, run store.RunRecord, evs ...proof
 }
 
 func (k *Kernel) settled(ctx context.Context, run store.RunRecord) {
+	k.reached(ctx, run)
 	if k.OnSettled != nil && run.State != store.StateUncertain {
 		k.OnSettled(ctx, run)
 	}
@@ -249,6 +250,8 @@ func (k *Kernel) Recover(ctx context.Context, run *store.RunRecord) error {
 	}
 	if ok {
 		*run = next
+		k.Metrics.LeaseExpired()
+		k.reached(ctx, *run)
 		return nil
 	}
 	fresh, err := k.Store.GetRunByID(ctx, run.ID)

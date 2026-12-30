@@ -82,6 +82,7 @@ type v2Target struct {
 	MCPPassthroughMethods []string             `yaml:"mcp_passthrough_methods"`
 	AgentFeedback         *AgentFeedbackConfig `yaml:"agent_feedback"`
 	FenceTokenHeader      bool                 `yaml:"fence_token_header"`
+	TraceContext          bool                 `yaml:"trace_context"`
 
 	EffectIdentity       IdentityFields            `yaml:"effect_identity"`
 	EffectIdentityWindow string                    `yaml:"effect_identity_window"`
@@ -342,7 +343,7 @@ func (t v2Target) compile(where, name string, comp *compilation) (TargetConfig, 
 		RequireApproval: true, Policy: &PolicyConfig{MaxOpenUncertain: maxOpenUncertain},
 		ReadOnlyRoutes: t.ReadOnlyRoutes, KeepAliveReads: t.KeepAliveReads, ToolDedupeRetention: t.ToolDedupeRetention, ToolEffects: map[string]string{},
 		AllowTimedAbsentRetry: t.AllowTimedAbsentRetry,
-		MCPPassthroughMethods: t.MCPPassthroughMethods, AgentFeedback: t.AgentFeedback, FenceTokenHeader: t.FenceTokenHeader,
+		MCPPassthroughMethods: t.MCPPassthroughMethods, AgentFeedback: t.AgentFeedback, FenceTokenHeader: t.FenceTokenHeader, TraceContext: t.TraceContext,
 		EffectIdentity: t.EffectIdentity, EffectIdentityWindow: t.EffectIdentityWindow, ToolEffectIdentity: t.ToolEffectIdentity, RouteEffectIdentity: t.RouteEffectIdentity,
 		AllowRoutes: AllowList{}, AllowTools: AllowList{},
 	}

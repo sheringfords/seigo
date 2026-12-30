@@ -12,6 +12,7 @@ import (
 	"github.com/sheringfords/seigo/internal/permit"
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/store"
+	"github.com/sheringfords/seigo/internal/tracectx"
 )
 
 // The Dispatcher: send a claimed run once, and record what became of it.
@@ -36,6 +37,9 @@ func (k *Kernel) dispatch(ctx context.Context, run store.RunRecord, claim *permi
 	if t.Heartbeat > 0 {
 		details["heartbeat_timeout"] = t.Heartbeat.String()
 	}
+	if id := tracectx.FromInputs(run.Inputs).TraceID(); id != "" {
+		details["trace_id"] = id
+	}
 	for name, v := range said.Details {
 		details[name] = v
 	}
@@ -50,6 +54,7 @@ func (k *Kernel) dispatch(ctx context.Context, run store.RunRecord, claim *permi
 		k.settleBudget(run, b, Unknown)
 		return Outcome{Kind: Lost, Run: run, Terms: t, Err: err}
 	}
+	k.passed(ctx, run)
 	if t.Worker {
 		return k.handOver(run, t, b)
 	}

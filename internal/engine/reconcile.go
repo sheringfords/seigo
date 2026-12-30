@@ -132,6 +132,7 @@ func (e *Engine) Reconcile(ctx context.Context, req ReconcileRequest) (*store.Ru
 	}); err != nil {
 		return nil, fmt.Errorf("record reconciled event: %w", err)
 	}
+	e.Metrics.Reached("reconciled")
 	return run, nil
 }
 

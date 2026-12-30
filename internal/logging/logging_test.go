@@ -34,7 +34,7 @@ func TestNoSecretReachesTheLog(t *testing.T) {
 	for _, format := range Formats {
 		for name, do := range write {
 			var out bytes.Buffer
-			l, err := New(&out, format, "known-"+secret, "")
+			l, err := New(&out, format, "known-", "known-"+secret, "")
 			if err != nil {
 				t.Fatal(err)
 			}

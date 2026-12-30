@@ -8,6 +8,7 @@ import (
 
 	"github.com/sheringfords/seigo/internal/model"
 	"github.com/sheringfords/seigo/internal/proof"
+	"github.com/sheringfords/seigo/internal/tracectx"
 )
 
 // Backend is the durable storage interface implemented by both local SQLite WAL
@@ -169,6 +170,9 @@ func AdmittedEvent(r RunRecord, actor string) proof.Event {
 	}
 	if r.TotalDeadlineAt != "" {
 		details["total_deadline_at"] = r.TotalDeadlineAt
+	}
+	if id := tracectx.FromInputs(r.Inputs).TraceID(); id != "" {
+		details["trace_id"] = id
 	}
 	return proof.Event{
 		RunID:          r.ID,

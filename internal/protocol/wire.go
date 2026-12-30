@@ -74,8 +74,9 @@ const (
 	// Response (Seigo -> harness), and to a target with a heartbeat_timeout.
 	HeaderRunID = "X-Seigo-Run-Id"
 	HeaderState = "X-Seigo-State"
-	// HeaderAnswerStatus is the HTTP status that a JSON-RPC answer of Seigo's
-	// own on /mcp/ stands for. It is absent when the target answered.
+	// HeaderAnswerStatus is on /proxy/ and /mcp/ if the answer is Seigo's own: its
+	// HTTP status, or the one that a JSON-RPC answer stands for. It is absent when
+	// the target answered.
 	HeaderAnswerStatus = "X-Seigo-Status"
 	HeaderFenceWarning = "X-Seigo-Fence-Warning"
 	HeaderDeduplicated = "X-Seigo-Deduplicated"

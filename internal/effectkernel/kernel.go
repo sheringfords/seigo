@@ -36,6 +36,7 @@ import (
 	"github.com/sheringfords/seigo/internal/concurrency"
 	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/guard"
+	"github.com/sheringfords/seigo/internal/metrics"
 	"github.com/sheringfords/seigo/internal/permit"
 	"github.com/sheringfords/seigo/internal/policy"
 	"github.com/sheringfords/seigo/internal/proof"
@@ -246,6 +247,9 @@ type Kernel struct {
 	// Log hears of what went wrong beside a call and changes nothing for its caller,
 	// such as a lock that could not be given back. Nil is standard error.
 	Log *slog.Logger
+	// Metrics counts for a server, whose Log then also gets each decision. It may be
+	// nil.
+	Metrics *metrics.Registry
 	// OnSettled is told when it is known what became of a run.
 	OnSettled func(ctx context.Context, run store.RunRecord)
 	// Hide returns what callers and stored runs may see of an internal error.
@@ -292,8 +296,11 @@ func (a *Active) Has(run string) bool {
 
 // Serve takes a request of s from end to end.
 func (k *Kernel) Serve(ctx context.Context, s Surface) {
+	ctx, done := k.timed(ctx)
 	if p := s.Propose(ctx); p != nil {
-		s.Render(ctx, k.Submit(ctx, p))
+		out := k.Submit(ctx, p)
+		done(out)
+		s.Render(ctx, out)
 	}
 }
 

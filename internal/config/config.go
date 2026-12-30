@@ -350,6 +350,10 @@ type TargetConfig struct {
 	// is for a service of your own that compares the tokens. No other target gets a
 	// header with Seigo's name, unless it has a heartbeat_timeout.
 	FenceTokenHeader bool `yaml:"fence_token_header,omitempty"`
+	// TraceContext passes the traceparent and tracestate of a caller on to the target,
+	// unchanged. Without it they end here: they tell a provider on the internet which
+	// of its requests belong together, and tracestate what the caller's vendors write.
+	TraceContext bool `yaml:"trace_context,omitempty"`
 	// AllowRoutes lists the writes that may be sent, as "METHOD /path". A *
 	// stands for one path segment, and at the end for everything below.
 	// AllowTools lists the MCP tools that may be called. Without them all may.

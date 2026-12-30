@@ -72,6 +72,7 @@ func (s *Server) noRoute(w http.ResponseWriter, r *http.Request, h http.Handler)
 func (s *Server) registerRoutes() {
 	s.on(laneNone, "GET /healthz", s.handleHealthz)
 	s.on(laneNone, "GET /v1/health", s.handleHealth)
+	s.on(laneNone, "GET /metrics", s.handleMetrics) // also when the lanes are full
 	s.on(laneCaller, "GET /v1/manifests/{target}", s.handleManifest)
 	s.on(laneCaller, "POST /v1/manifests/{target}/approve", s.handleManifest)
 	s.on(laneCaller, "GET /v1/remote-profile", s.handleRemoteProfile)

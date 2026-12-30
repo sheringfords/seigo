@@ -3,6 +3,8 @@ package store
 import (
 	"context"
 	"errors"
+	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -115,4 +117,17 @@ func TestAuditGapsOfABackendThatIsNoMapKey(t *testing.T) {
 	be := sliceStore{Backend: openForAudit(t)}
 	RecordAudit(context.Background(), be, nil, gapEvent("run", 1))
 	wantGaps(t, be, 1, "run")
+}
+
+// A server puts the warnings into its own log.
+func TestAuditWarningsGoWhereTheServerSays(t *testing.T) {
+	var log strings.Builder
+	SetAuditWarnings(&log)
+	defer SetAuditWarnings(os.Stderr)
+	g := &gateStore{Backend: openForAudit(t), entered: make(chan struct{}, 1), result: make(chan error, 1)}
+	g.result <- nil
+	RecordAudit(t.Context(), g, nil, gapEvent("run_1", 1))
+	if !strings.Contains(log.String(), "audit gap: event refused of run run_1 was not written: disk full") {
+		t.Errorf("the log has %q", log.String())
+	}
 }

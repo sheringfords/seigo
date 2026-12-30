@@ -47,6 +47,8 @@ type AuthConfig struct {
 	// runs of every tenant. Every other operator is scoped to its bound
 	// tenant.
 	GlobalOperators map[string]bool
+	// MetricsToken reads GET /metrics and nothing else. It is no principal.
+	MetricsToken string
 }
 
 func (a AuthConfig) Enabled() bool {

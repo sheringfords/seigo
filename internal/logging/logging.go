@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 
@@ -55,6 +56,8 @@ func Or(l *slog.Logger) *slog.Logger {
 
 // Redact returns a handler that takes secrets out before h gets a record.
 func Redact(h slog.Handler, secrets ...string) slog.Handler {
+	// The longest first: one secret can be the beginning of another.
+	secrets = slices.SortedFunc(slices.Values(secrets), func(a, b string) int { return len(b) - len(a) })
 	var pairs []string
 	for _, s := range secrets {
 		if s != "" {
@@ -132,7 +135,7 @@ type lines struct{ l *slog.Logger }
 
 func (w lines) Write(p []byte) (int, error) {
 	text := strings.Trim(strings.Join(strings.Fields(string(p)), " "), "! ")
-	if text = strings.TrimPrefix(text, "seigo: "); text != "" {
+	if text = strings.TrimPrefix(strings.TrimPrefix(text, "seigo: "), "warning: "); text != "" {
 		w.l.Warn(text)
 	}
 	return len(p), nil

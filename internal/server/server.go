@@ -30,6 +30,7 @@ import (
 	"github.com/sheringfords/seigo/internal/lease"
 	"github.com/sheringfords/seigo/internal/logging"
 	"github.com/sheringfords/seigo/internal/memory"
+	"github.com/sheringfords/seigo/internal/metrics"
 	"github.com/sheringfords/seigo/internal/notify"
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/reconcile"
@@ -178,6 +179,7 @@ type Server struct {
 	rules          *rules.Engine
 	ruleCatches    *backlog.Queue // counts for rules, apart from captures so that neither can starve the other
 	log            *slog.Logger
+	metrics        *metrics.Registry
 	warnings       io.Writer // log, for code that writes text
 	skippedRows    sync.Map  // rows that recovery could not read and has logged
 
@@ -255,6 +257,7 @@ func New(opts Options) *Server {
 		newRunIDFn = newRunID
 	}
 	s := &Server{
+		metrics:       metrics.New(),
 		publicURL:     strings.TrimRight(opts.PublicURL, "/"),
 		requireDPoP:   opts.RequireDPoP,
 		allowCNOnly:   opts.AllowCNOnly,
@@ -356,6 +359,7 @@ func New(opts Options) *Server {
 	}
 	s.warnings = logging.Lines(s.log)
 	gk.Log = s.log
+	eng.Metrics = s.metrics
 	s.shadowCaptures = &backlog.Queue{Warnings: s.warnings, What: "shadow traffic"}
 	s.ruleCatches = &backlog.Queue{Warnings: s.warnings, What: "rule catch"}
 	s.rules = newRuleEngine(opts.Store)

@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/url"
 	"os"
@@ -176,7 +177,22 @@ func serveTokens(cfg *config.Config, agent, agents, operator, operators string) 
 	}
 	collect(server.RoleAgent, fromFileA, cfg.AgentTokenEnv, agent, "SEIGO_AGENT_TOKEN", agents)
 	collect(server.RoleOperator, fromFileO, cfg.OperatorTokenEnv, operator, "SEIGO_OPERATOR_TOKEN", operators)
+	if tok := strings.TrimSpace(os.Getenv("SEIGO_METRICS_TOKEN")); tok != "" {
+		if p := tokenProblem(tok); p != "" {
+			bad = append(bad, fmt.Errorf("SEIGO_METRICS_TOKEN %s", p))
+		} else if who, taken := owner[tok]; taken {
+			bad = append(bad, fmt.Errorf("SEIGO_METRICS_TOKEN is the token of %s: a scraper could then do what %s can", who, who))
+		}
+		auth.MetricsToken = tok
+	}
 	return auth, errors.Join(bad...)
+}
+
+// serveSecrets are the values that the log of the server must never have.
+func serveSecrets(auth server.AuthConfig, more ...string) []string {
+	secrets := append([]string{auth.MetricsToken, os.Getenv("SEIGO_NOTIFY_SECRET"), os.Getenv("SEIGO_NOTIFY_INBOUND_SECRET")}, more...)
+	secrets = slices.AppendSeq(secrets, maps.Keys(auth.AgentTokens))
+	return slices.AppendSeq(secrets, maps.Keys(auth.OperatorTokens))
 }
 
 // namesEnv reports whether seigo.yaml says itself whose token the variable holds.

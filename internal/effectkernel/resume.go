@@ -56,6 +56,13 @@ func (k *Kernel) resume(ctx context.Context, run store.RunRecord, p *Proposal) O
 // one that asked for the approval. No limit of the circuit breaker applies: the
 // person decided about this one call.
 func (k *Kernel) Approve(ctx context.Context, run store.RunRecord, call Call, a Approval) Outcome {
+	ctx, done := k.timed(ctx)
+	out := k.approve(ctx, run, call, a)
+	done(out)
+	return out
+}
+
+func (k *Kernel) approve(ctx context.Context, run store.RunRecord, call Call, a Approval) Outcome {
 	if a.Permit != nil {
 		if err := a.Permit.Use(run, a.By); err != nil {
 			return Outcome{Kind: Mismatched, Run: run, Err: err}
@@ -239,6 +246,7 @@ func (k *Kernel) tryRetry(ctx context.Context, run store.RunRecord, call Call, t
 func (k *Kernel) Ask(ctx context.Context, run store.RunRecord, d reconcile.Driver) reconcile.ProbeResult {
 	res := d.Probe(ctx, reconcile.ProbeRequest{RunID: run.ID, ActionName: run.ActionName, IdempotencyKey: run.IdempotencyKey,
 		Inputs: run.Inputs, CreatedAt: run.CreatedAt, WorkDir: k.WorkDir})
+	k.probed(res.Verdict)
 	res.Reason = proof.RedactTextSecrets(res.Reason)
 	if len(res.Evidence) > 0 {
 		if m, ok := proof.RedactAny(res.Evidence).(map[string]any); ok {

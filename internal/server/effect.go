@@ -27,6 +27,7 @@ import (
 	"github.com/sheringfords/seigo/internal/reconcile"
 	"github.com/sheringfords/seigo/internal/speculate"
 	"github.com/sheringfords/seigo/internal/store"
+	"github.com/sheringfords/seigo/internal/tracectx"
 )
 
 // Every call of the proxy that may have an effect goes through the kernel
@@ -46,7 +47,7 @@ const (
 func (s *Server) kernel() *effectkernel.Kernel {
 	return &effectkernel.Kernel{Store: s.store, Identity: s.identity, Guards: s.guards, Config: s.cfg, Notifier: s.notifier,
 		Owner: s.ownerID, WorkDir: s.workDir, Active: &s.sending, Now: s.now, Wall: s.now, Simulated: s.simulated, PendingStaleAfter: s.pendingStaleAfter,
-		Log: s.log, Detached: true, Cut: s.cut, Hide: s.hideError, BeforeBudget: s.testHookBeforeExecGuards,
+		Log: s.log, Metrics: s.metrics, Detached: true, Cut: s.cut, Hide: s.hideError, BeforeBudget: s.testHookBeforeExecGuards,
 		OnSettled: func(ctx context.Context, run store.RunRecord) {
 			s.runEpochs().Settle(ctx, run)
 			s.dropIFCEvidence(ctx, run)
@@ -74,6 +75,7 @@ func (p *proxySurface) proposal(run store.RunRecord, req guard.Request, admitted
 	run.ID, run.TenantID, run.PrincipalID, run.State = s.newRunID(), s.tenantFromRequest(p.r), p.principal.Principal, store.StatePending
 	run.CreatedAt, run.UpdatedAt, run.SearchAttributes, run.CallbackURL = now, now, p.attributes, p.callback
 	p.created = run.ID
+	traceOf(p.r).Store(run.Inputs) // a run keeps that of its first call
 	return &effectkernel.Proposal{Run: run, AdmittedBy: admittedBy, Call: p.call, Guard: req, Admitted: p.admitted,
 		Match: func(_ context.Context, existing store.RunRecord) error {
 			// Never tell one principal what another one's call returned.
@@ -562,6 +564,9 @@ func (c *proxyCall) request(ctx context.Context, run store.RunRecord, fence *con
 		}
 	} else if acct := run.Inputs[inputStripeAccount]; acct != "" {
 		req.Header.Set(headerStripeAccount, acct)
+	}
+	if target.TraceContext {
+		tracectx.FromInputs(run.Inputs).Headers(req.Header.Set)
 	}
 	cleanEgress(req.Header, target)
 	for k, v := range target.Headers {

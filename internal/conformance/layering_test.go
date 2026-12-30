@@ -23,7 +23,7 @@ var layers = []struct {
 	name     string
 	packages string
 }{
-	{"foundation", "model atomicfile backlog canonjson capped envfile evidence identity linearize logging proof tenancy testpaths"},
+	{"foundation", "model atomicfile backlog canonjson capped envfile evidence identity linearize logging metrics proof tenancy testpaths tracectx"},
 	{"decision", "policy rules"},
 	{"configuration", "config statedir"},
 	{"store", "store"},
