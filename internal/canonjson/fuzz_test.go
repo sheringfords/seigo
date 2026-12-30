@@ -4,8 +4,13 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"maps"
 	"reflect"
+	"slices"
+	"strings"
 	"testing"
+	"unicode/utf16"
 )
 
 // The canonical form is what Seigo hashes and signs: it has one spelling, it
@@ -48,6 +53,7 @@ func FuzzParseProfile(f *testing.F) {
 	for _, s := range []string{
 		`null`, ` {"b":1,"a":[true,false,null,"x"]} `, `{"a":9007199254740991}`, `{"a":9007199254740992}`, `-0`, `1.0`, `1e2`, `01`, `[1,]`, `{} {}`,
 		`{"a":1,"a":2}`, `{"a":1,"\u0061":2}`, `"\ud800"`, `"\ud83d\ude00"`, "\"\xff\"", "\"\x01\"", `"\u0000\/\b"`, `{"é":1,"z":2,"😀":3}`, `[[[[[[[[1]]]]]]]]`,
+		`{"a":1,"A":2}`, `{"ſ":1,"s":[{"K":1,"k":2}]}`,
 	} {
 		f.Add([]byte(s))
 	}
@@ -67,13 +73,62 @@ func FuzzParseProfile(f *testing.F) {
 		if err != nil {
 			t.Fatalf("%q was read and has no form: %v", in, err)
 		}
-		if strict, err := JCS(in); err != nil || !bytes.Equal(strict, out) {
-			t.Fatalf("%q: the form is %q, and by RFC 8785 %q (%v)", in, out, strict, err)
+		if want := formByHand(t, in); string(out) != want {
+			t.Fatalf("%q: the form is %q, and by RFC 8785 %q", in, out, want)
+		}
+		// JCS refuses names that differ only in case, and the profile does not. What both
+		// take has one form.
+		if strict, err := JCS(in); err == nil && !bytes.Equal(strict, out) {
+			t.Fatalf("%q: the form is %q, and JCS says %q", in, out, strict)
 		}
 		if again, err := ParseProfile(out, 2*most+most); err != nil || !reflect.DeepEqual(again, v) {
 			t.Fatalf("%q is read back as %#v (%v), not %#v", out, again, err, v)
 		}
 	})
+}
+
+// formByHand is the form of RFC 8785 for a document of the profile, made from what
+// encoding/json reads and without the writer of this package.
+func formByHand(t *testing.T, in []byte) string {
+	dec := json.NewDecoder(bytes.NewReader(in))
+	dec.UseNumber()
+	var v any
+	if err := dec.Decode(&v); err != nil {
+		t.Fatalf("%q: %v", in, err)
+	}
+	var form func(v any) string
+	form = func(v any) string {
+		var parts []string
+		switch v := v.(type) {
+		case json.Number: // an integer, and the profile takes its shortest spelling only
+			return v.String()
+		case string:
+			var b strings.Builder
+			enc := json.NewEncoder(&b)
+			enc.SetEscapeHTML(false)
+			if err := enc.Encode(v); err != nil {
+				t.Fatal(err)
+			}
+			// encoding/json escapes these two, and RFC 8785 does not. A backslash before
+			// the escape is itself escaped, so it cannot be split.
+			return strings.NewReplacer(`\\`, `\\`, `\u2028`, "\u2028", `\u2029`, "\u2029").Replace(strings.TrimSuffix(b.String(), "\n"))
+		case []any:
+			for _, e := range v {
+				parts = append(parts, form(e))
+			}
+			return "[" + strings.Join(parts, ",") + "]"
+		case map[string]any:
+			names := slices.SortedFunc(maps.Keys(v), func(a, b string) int {
+				return slices.Compare(utf16.Encode([]rune(a)), utf16.Encode([]rune(b)))
+			})
+			for _, name := range names {
+				parts = append(parts, form(name)+":"+form(v[name]))
+			}
+			return "{" + strings.Join(parts, ",") + "}"
+		}
+		return fmt.Sprint(map[any]string{nil: "null", true: "true", false: "false"}[v])
+	}
+	return form(v)
 }
 
 // FuzzMCPEnvelope: a message that passes has one meaning. A decoder that ignores case,
