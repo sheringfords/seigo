@@ -8,12 +8,14 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
 
 	"github.com/sheringfords/seigo/internal/config"
+	"github.com/sheringfords/seigo/internal/server"
 )
 
 // With --log-format json every line that the real program writes is a record, from the
@@ -102,6 +104,18 @@ func TestMetricsToken(t *testing.T) {
 			}
 		} else if err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("%q: %v, want %q", token, err, want)
+		}
+	}
+}
+
+// The log hides every token and secret that the server was started with.
+func TestServeSecrets(t *testing.T) {
+	t.Setenv("SEIGO_NOTIFY_SECRET", "from-env")
+	got := serveSecrets(server.AuthConfig{MetricsToken: "metrics", AgentTokens: map[string]string{"agent": "worker"},
+		OperatorTokens: map[string]string{"operator": "root"}}, "from-flag")
+	for _, want := range []string{"metrics", "agent", "operator", "from-env", "from-flag"} {
+		if !slices.Contains(got, want) {
+			t.Errorf("%q is not hidden: %q", want, got)
 		}
 	}
 }

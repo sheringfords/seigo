@@ -244,6 +244,11 @@ func TestProblemsOfEffects(t *testing.T) {
 	if len(seen) != len(kinds)+1 {
 		t.Errorf("only the kinds %v are there", seen)
 	}
+	// An older server says in outcome how the effect ended, which is none of the six.
+	var said *Error
+	if _, err := (&answer{status: 409, Error: "already_settled", Outcome: "rolled_back"}).end(true, nil); !errors.As(err, &said) || said.Kind != ErrFailed || said.Outcome != "" {
+		t.Errorf("an older server: %+v", said)
+	}
 }
 
 func TestFenceOfTheOtherLanguages(t *testing.T) { inOtherLanguages(t, "test_fence") }

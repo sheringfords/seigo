@@ -19,6 +19,7 @@ import (
 	"github.com/sheringfords/seigo/internal/lease"
 	"github.com/sheringfords/seigo/internal/memory"
 	"github.com/sheringfords/seigo/internal/proof"
+	"github.com/sheringfords/seigo/internal/protocol"
 	"github.com/sheringfords/seigo/internal/store"
 	"github.com/sheringfords/seigo/internal/tx"
 )
@@ -127,6 +128,11 @@ func TestNoSilentStateDivergenceOnStoreError(t *testing.T) {
 			// What version 0.7 kept: the lease is revoked.
 			l := lease.Lease{ID: "lease_old", MaxCalls: 9, AllowedActions: []string{"pay"}, ExpiresAt: time.Now().Add(time.Hour).UTC().Format(time.RFC3339Nano)}
 			putKV(t, f, "capability_leases", "registry", map[string]any{"records": map[string]any{l.ID: map[string]any{"lease": l, "used": 3, "revoked": true}}})
+			if broken == "revoke lease" { // an earlier move stopped before the revocation
+				if err := f.InsertLease(t.Context(), store.LeaseRow{LeaseID: l.ID, LeaseJSON: "{}", UsedCalls: 3, MaxCalls: 9, ExpiresAt: l.ExpiresAt}); err != nil {
+					t.Fatal(err)
+				}
+			}
 			f.breaks(broken)
 			m := lease.NewManagerWithBackend(id, f)
 			if err := m.Revoke("lease_other"); !errors.Is(err, errDisk) {
@@ -184,6 +190,13 @@ func TestNoSilentStateDivergenceOnStoreError(t *testing.T) {
 		m := memory.New(f, id, memory.Options{})
 		if err := m.RollbackTx(t.Context(), "default", "tx_1"); !errors.Is(err, errDisk) {
 			t.Errorf("%v", err)
+		}
+		f.breaks("")
+		if err := m.RollbackTx(t.Context(), "default", "tx_1"); err != nil {
+			t.Error(err)
+		}
+		if raw, _, err := f.GetKV(t.Context(), memory.Namespace, "state"); err != nil || len(raw) != 0 {
+			t.Errorf("the old state is still there, and a restart would bring back what was forgotten: %s %v", raw, err)
 		}
 	})
 
@@ -255,9 +268,20 @@ func TestNoSilentStateDivergenceOnStoreError(t *testing.T) {
 		t.Run("what is not known is not zero: "+path, func(t *testing.T) {
 			f.breaks(broken)
 			defer f.breaks("")
-			status, _, body := v07Request(t, ts.Client(), ts.URL, "GET", path, "operator-test-token", nil, nil)
+			status, h, body := v07Request(t, ts.Client(), ts.URL, "GET", path, "operator-test-token", nil, nil)
 			if status < 500 {
 				t.Errorf("%d %s", status, body)
+			}
+			var said map[string]any
+			if err := json.Unmarshal(body, &said); err != nil {
+				t.Fatal(err)
+			}
+			if strings.HasPrefix(path, "/v1/health") { // a report, whose status is a word
+				if h.Get("Content-Type") != "application/json" || said["status"] != "unhealthy" {
+					t.Errorf("%v %s", h, body)
+				}
+			} else if h.Get("Content-Type") != protocol.ContentTypeProblem || said["outcome"] != "retry" || said["retryable"] != true {
+				t.Errorf("%v %s", h, body)
 			}
 		})
 	}

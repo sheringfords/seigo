@@ -205,8 +205,9 @@ for (const c of problems.answers) {
 }
 globalThis.fetch = realFetch;
 assert.deepEqual([...seen].sort(), ["", ...Object.keys(errors)].sort());
-// An older server, and a proxy in front of the server.
+// An error with a new code, an older server, and a proxy in front of the server.
 for (const [status, headers, body, kind] of [
+  [500, { "X-Seigo-Status": "500" }, { code: "new", outcome: "uncertain" }, "uncertain"],
   [409, {}, { error: "operation_in_flight" }, "in_flight"], [409, {}, { error: "uncertain_outcome" }, "uncertain"],
   [409, {}, { error: "idempotency_conflict" }, "other"], [502, {}, { raw: "<html>" }, "uncertain"], [504, {}, {}, "uncertain"],
   [409, { "X-Seigo-State": "FAILED" }, { code: "uncertain_outcome" }, "other"], [200, { "X-Seigo-State": "VERIFIED" }, { state: "UNCERTAIN" }, ""],

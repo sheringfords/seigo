@@ -136,8 +136,9 @@ def problem_vectors():
         else:
             assert not case["kind"] and got == case["body"], case["name"]
     assert kinds == {"", "approval", "uncertain", "in_flight", "circuit", "denied", "refused", "other"}, kinds
-    # An older server, and a proxy in front of the server.
+    # An error with a new code, an older server, and a proxy in front of the server.
     for status, headers, body, kind in (
+        (500, {"X-Seigo-Status": "500"}, {"code": "new", "outcome": "uncertain"}, "uncertain"),
         (409, {}, {"error": "operation_in_flight"}, "in_flight"), (409, {}, {"error": "uncertain_outcome"}, "uncertain"),
         (409, {}, {"error": "idempotency_conflict"}, "other"), (502, {}, {"raw": "<html>"}, "uncertain"), (504, {}, {}, "uncertain"),
         (409, {"x-seigo-state": "FAILED"}, {"code": "uncertain_outcome"}, "other"), (200, {"X-Seigo-State": "VERIFIED"}, {"state": "UNCERTAIN"}, ""),

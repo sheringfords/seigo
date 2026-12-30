@@ -46,6 +46,9 @@ func TestFormsAreFixed(t *testing.T) {
 	if got, err := Profile(map[string]any{"b": []string{"<"}, "a": int64(1)}); err != nil || string(got) != `{"a":1,"b":["<"]}` {
 		t.Errorf("%s %v", got, err)
 	}
+	if got, err := Profile(map[string]any{"\uff61": maxProfileInt, "\U0001f600": -maxProfileInt}); err != nil || string(got) != "{\"\U0001f600\":-9007199254740991,\"\uff61\":9007199254740991}" {
+		t.Errorf("%s %v", got, err)
+	}
 }
 
 // What a form has no spelling for is an error with the kind of that form.
@@ -58,6 +61,11 @@ func TestFormsRefuse(t *testing.T) {
 		var refused *ProfileError
 		if _, err := Profile(v); !errors.As(err, &refused) || refused.Code != want {
 			t.Errorf("%v, want %s", err, want)
+		}
+	}
+	for _, n := range []int64{maxProfileInt + 1, -maxProfileInt - 1} {
+		if got, err := Profile(n); err == nil {
+			t.Errorf("%d is written as %s", n, got)
 		}
 	}
 	in := strings.Repeat("[", maxJCSDepth+2) + strings.Repeat("]", maxJCSDepth+2)
