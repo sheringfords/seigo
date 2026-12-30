@@ -13,6 +13,7 @@ import (
 	"github.com/sheringfords/seigo/internal/feedback"
 	"github.com/sheringfords/seigo/internal/lease"
 	"github.com/sheringfords/seigo/internal/store"
+	"github.com/sheringfords/seigo/internal/testintent"
 )
 
 // A write from TLS early data is refused before anything is stored, on every route,
@@ -26,6 +27,7 @@ func TestEarlyDataChangesNothing(t *testing.T) {
 			r.Header.Set("Content-Type", "application/json")
 			r.Header.Set("Early-Data", value)
 			rec := httptest.NewRecorder()
+			testintent.Add(r)
 			w.srv.ServeHTTP(rec, r)
 			return rec
 		}

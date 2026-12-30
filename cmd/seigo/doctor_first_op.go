@@ -62,6 +62,7 @@ const firstOpConfig = `version: 1
 targets:
   first-op:
     base_url: %s
+    effect_identity: [amount]
     policy:
       default: allow
       require_approval_if: ["amount > 100"]

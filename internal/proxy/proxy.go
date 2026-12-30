@@ -269,7 +269,8 @@ type toolCallParams struct {
 	Name      string          `json:"name"`
 	Arguments json.RawMessage `json:"arguments"`
 
-	occurrence int // see protocol.MetaOccurrence
+	occurrence int      // see protocol.MetaOccurrence
+	keys       []string // that the caller put into the call
 }
 
 // RunCommand spawns the downstream MCP server command in its own process group,
@@ -722,7 +723,12 @@ func (p *Proxy) Serve(ctx context.Context, clientIn io.Reader, clientOut io.Writ
 					_ = writeClientJSON(toolErrorResponse(req.ID, map[string]any{"error": ref.Code}))
 					continue
 				}
-				respLine, err := roundTripDownstream(ctx, req.ID, rawLine)
+				call, err := protocol.CarryKey(rawLine, nil, "")
+				if err != nil {
+					_ = writeClientJSON(toolErrorResponse(req.ID, map[string]any{"error": feedback.CodeInvalidRequest, "detail": err.Error()}))
+					continue
+				}
+				respLine, err := roundTripDownstream(ctx, req.ID, call)
 				if err != nil {
 					_ = writeClientJSON(toolErrorResponse(req.ID, map[string]any{"error": "target_unreachable"}))
 					continue
@@ -737,7 +743,16 @@ func (p *Proxy) Serve(ctx context.Context, clientIn io.Reader, clientOut io.Writ
 				_ = writeClientJSON(toolErrorResponse(req.ID, map[string]any{"error": feedback.CodeInvalidOccurrence}))
 				continue
 			}
-			params.occurrence = occurrence
+			var place *protocol.KeyPlace
+			if at, ok := p.scopeTarget().KeyPlaceFor(params.Name); ok {
+				place = &at
+			}
+			keys, err := protocol.CallKeys(req.Params, place)
+			if err != nil {
+				_ = writeClientJSON(toolErrorResponse(req.ID, map[string]any{"error": feedback.CodeInvalidRequest, "detail": err.Error()}))
+				continue
+			}
+			params.occurrence, params.keys = occurrence, keys
 			respMsg := p.handleMutatingToolCall(ctx, req.ID, params, rawLine, roundTripDownstream)
 			if err := writeClientJSON(respMsg); err != nil {
 				return err
@@ -797,6 +812,14 @@ func (p *Proxy) effectRules(toolName, actionName string) (config.EffectClass, co
 		}
 	}
 	return config.EffectUnspecified, config.RulesFor(config.EffectUnspecified), 0, false
+}
+
+// scopeTarget is the target of the configuration that has the name of the scope.
+func (p *Proxy) scopeTarget() config.TargetConfig {
+	if p.cfg == nil {
+		return config.TargetConfig{}
+	}
+	return p.cfg.Targets[p.scope]
 }
 
 // effectIdentity is the declared identity of a tool and the operation it belongs to:

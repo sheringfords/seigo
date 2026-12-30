@@ -54,6 +54,7 @@ type TargetSummary struct {
 	Writes          []string `json:"writes"`
 	Tools           []string `json:"tools"`
 	Approval        string   `json:"approval"`
+	Intent          string   `json:"intent"` // how a repeat is told from a second write
 	DenyIf          []string `json:"deny_if,omitempty"`
 	Effect          string   `json:"effect,omitempty"`
 	Probe           string   `json:"probe"`
@@ -164,7 +165,7 @@ func Explain(path string) (*Explanation, error) {
 		if comp != nil {
 			s.Template = comp.Templates[name]
 		}
-		s.Approval = approval(t)
+		s.Approval, s.Intent = approval(t), t.IntentRule()
 		if t.Policy != nil {
 			s.DenyIf = t.Policy.DenyIf
 			if len(t.Policy.AutoApproveIf) > 0 {

@@ -59,13 +59,13 @@ func TestWitnesses_ConflictEscalatesAndAbsenceNeedsUnanimity(t *testing.T) {
 }
 
 func TestWitnesses_FromConfigRealHTTPProbes(t *testing.T) {
-	found := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) }))
+	found := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte(`{"status":"committed"}`)) }))
 	defer found.Close()
 	missing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNotFound) }))
 	defer missing.Close()
 	probe := func(primary, witness string) ProbeResult {
-		rc := &config.ReconcileConfig{Driver: "http", URL: primary + "/refunds/{{.run_id}}",
-			Witnesses: []config.ReconcileConfig{{Driver: "http", URL: witness + "/ledger/{{.run_id}}"}}}
+		rc := &config.ReconcileConfig{Driver: "http", JSONField: "status", JSONEquals: "committed", AbsentStatus: []int{404}, URL: primary + "/refunds/{{.run_id}}",
+			Witnesses: []config.ReconcileConfig{{Driver: "http", JSONField: "status", JSONEquals: "committed", AbsentStatus: []int{404}, URL: witness + "/ledger/{{.run_id}}"}}}
 		d, err := FromConfig(rc)
 		if err != nil {
 			t.Fatal(err)
@@ -81,8 +81,8 @@ func TestWitnesses_FromConfigRealHTTPProbes(t *testing.T) {
 	if r := probe(found.URL, found.URL); r.Verdict != VerdictConfirmedCommitted {
 		t.Fatalf("both committed: %s %s", r.Verdict, r.Reason)
 	}
-	nested := &config.ReconcileConfig{Driver: "http", URL: found.URL, Witnesses: []config.ReconcileConfig{{Driver: "http", URL: found.URL,
-		Witnesses: []config.ReconcileConfig{{Driver: "http", URL: found.URL}}}}}
+	nested := &config.ReconcileConfig{Driver: "http", JSONField: "status", JSONEquals: "committed", AbsentStatus: []int{404}, URL: found.URL, Witnesses: []config.ReconcileConfig{{Driver: "http", JSONField: "status", JSONEquals: "committed", AbsentStatus: []int{404}, URL: found.URL,
+		Witnesses: []config.ReconcileConfig{{Driver: "http", JSONField: "status", JSONEquals: "committed", AbsentStatus: []int{404}, URL: found.URL}}}}}
 	if _, err := FromConfig(nested); err == nil {
 		t.Fatal("nested witnesses accepted")
 	}

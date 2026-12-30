@@ -23,6 +23,7 @@ import (
 
 	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/feedback"
+	"github.com/sheringfords/seigo/internal/testintent"
 )
 
 func tenantBoundServer(t *testing.T, upstreamURL string, auth AuthConfig) *httptest.Server {
@@ -48,7 +49,7 @@ func tenantRefund(t *testing.T, ts *httptest.Server, token, key, intent, tenant 
 	if tenant != "" {
 		req.Header.Set(HeaderTenantID, tenant)
 	}
-	resp, err := ts.Client().Do(req)
+	resp, err := testintent.Do(ts.Client(), req)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -104,7 +105,7 @@ func TestTenantBinding_ForgedTenantCannotReplanRefund(t *testing.T) {
 	req.Header.Set("Authorization", "Bearer acme-token")
 	req.Header.Add(HeaderTenantID, "acme")
 	req.Header.Add(HeaderTenantID, "evil")
-	if resp, err := ts.Client().Do(req); err != nil || resp.StatusCode != http.StatusForbidden {
+	if resp, err := testintent.Do(ts.Client(), req); err != nil || resp.StatusCode != http.StatusForbidden {
 		t.Fatalf("duplicate tenant headers: %v %v", resp, err)
 	}
 	if got := applied.Load(); got != 1 {
@@ -141,7 +142,7 @@ func TestTenantBinding_MCPRouteRefusesForgedTenant(t *testing.T) {
 		if tenant != "" {
 			req.Header.Set(HeaderTenantID, tenant)
 		}
-		resp, err := ts.Client().Do(req)
+		resp, err := testintent.Do(ts.Client(), req)
 		if err != nil {
 			t.Fatal(err)
 		}

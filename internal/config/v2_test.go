@@ -331,7 +331,7 @@ targets:
       witnesses:
         - { driver: stripe, resource: refunds, api_key: CANARY7 }
         - { driver: github, repo: a/b, token: CANARY8 }
-        - { driver: http, url: "http://u:CANARY9@h/x", headers: { X-Key: CANARY10 } }
+        - { driver: http, url: "http://u:CANARY9@h/x", headers: { X-Key: CANARY10 }, json_field: status, json_equals: done }
 `
 	if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
 		t.Fatal(err)
@@ -374,7 +374,7 @@ targets:
   xx:
     base_url: https://example.test/?code=CANARY
     policy: { deny_if: ["body == https://h/?q=CANARY"] }
-    reconcile: { driver: http, url: "https://h/y?session=CANARY&n={{.idempotency_key}}" }
+    reconcile: { driver: http, url: "https://h/y?session=CANARY&n={{.idempotency_key}}", json_field: status, json_equals: done }
 risk_classifier_url: http://127.0.0.1:9/z?c=CANARY
 `
 	path := filepath.Join(t.TempDir(), DefaultConfigFile)

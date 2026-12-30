@@ -297,6 +297,9 @@ func (s *Server) handleReconcileRun(w http.ResponseWriter, r *http.Request) {
 		Disposition string `json:"disposition"`
 		Reason      string `json:"reason"`
 		Actor       string `json:"actor"`
+		// Of the run that the operator looked at (engine.ReconcileRequest).
+		Generation int64  `json:"dispatch_generation"`
+		UpdatedAt  string `json:"updated_at"`
 	}
 	if err := json.Unmarshal(body, &req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid JSON body"})
@@ -314,7 +317,13 @@ func (s *Server) handleReconcileRun(w http.ResponseWriter, r *http.Request) {
 		Disposition: req.Disposition,
 		Reason:      req.Reason,
 		Actor:       actor,
+		Generation:  req.Generation,
+		UpdatedAt:   req.UpdatedAt,
 	})
+	if errors.Is(err, store.ErrRunChanged) {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": "run_changed", "detail": err.Error(), "run_id": id})
+		return
+	}
 	if err != nil {
 		retryWhenQuiescent(w, err)
 		writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error()})

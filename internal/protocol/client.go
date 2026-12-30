@@ -169,8 +169,9 @@ func stripMetaObject(m map[string]any, path string, removed *[]string, keep ...s
 
 // StripSeigoMeta removes agent-supplied Seigo identity keys from MCP
 // JSON-RPC `_meta` objects (params._meta and params.arguments._meta) in a
-// message or batch. MetaOccurrence in params._meta stays: it identifies nobody. Input is parsed strictly (duplicate keys rejected). If
-// nothing is removed the original bytes are returned unchanged.
+// message or batch. MetaOccurrence and MetaIntentKey in params._meta stay: they say
+// which intent of the caller it is, and not who the caller is. Input is parsed strictly
+// (duplicate keys rejected). If nothing is removed the original bytes are returned unchanged.
 func StripSeigoMeta(body []byte) ([]byte, []string, error) {
 	v, err := canonjson.ParseStrict(bytes.TrimSpace(body))
 	if err != nil {
@@ -186,7 +187,7 @@ func StripSeigoMeta(body []byte) ([]byte, []string, error) {
 		if !ok {
 			return
 		}
-		stripMetaObject(params, path+"params", &removed, MetaOccurrence)
+		stripMetaObject(params, path+"params", &removed, MetaOccurrence, MetaIntentKey)
 		if args, ok := params["arguments"].(map[string]any); ok {
 			stripMetaObject(args, path+"params.arguments", &removed)
 		}

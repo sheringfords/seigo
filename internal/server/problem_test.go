@@ -16,6 +16,7 @@ import (
 	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/protocol"
 	"github.com/sheringfords/seigo/internal/store"
+	"github.com/sheringfords/seigo/internal/testintent"
 )
 
 // problemVectors are answers of this server with what an SDK has to make of them.
@@ -40,7 +41,7 @@ func (v problemVector) steady() problemVector {
 		return v // the body is the target's, and the same each time
 	}
 	v.Body = maps.Clone(v.Body)
-	for k, always := range map[string]any{"run_id": "run_1", "operation_key": "key", "server_time": "2026-01-02T03:04:05Z",
+	for k, always := range map[string]any{"run_id": "run_1", "duplicate_of": "run_1", "first_called_at": "2026-01-02T03:04:05Z", "operation_key": "key", "server_time": "2026-01-02T03:04:05Z",
 		"quiet_at": "2026-01-02T03:04:35Z", "retry_after_ms": 30000, "receipt": "{}", "dispatch_owner": "owner", "lease_expires_at": "2026-01-02T03:05:05Z",
 		"attempt_deadline_at": "2026-01-02T03:05:05Z", "fence_token": "ft1.cg.1.1", "detail": "What was wrong."} {
 		if v.Body[k] != nil {
@@ -152,8 +153,10 @@ func problemWorld(t *testing.T) (ask func(token, method, path, body string, head
 	t.Cleanup(up.Close)
 	open := &config.PolicyConfig{Default: config.DefaultAllow, DenyIf: config.StringList{"amount > 100"}, RequireApprovalIf: config.StringList{"amount > 10"}}
 	s := v07Server(t, Options{Config: &config.Config{Version: 1, Targets: map[string]config.TargetConfig{
-		"api":   {BaseURL: up.URL, Policy: open},
-		"paced": {BaseURL: up.URL, Policy: open, Effect: "idempotent", DedupeRetention: "24h"},
+		"api":   {BaseURL: up.URL, Policy: open, AtomicErrors: true},
+		"loose": {BaseURL: up.URL, Policy: open},
+		"named": {BaseURL: up.URL, Policy: open, AtomicErrors: true, EffectIdentity: config.IdentityFields{"amount"}},
+		"paced": {BaseURL: up.URL, Policy: open, Effect: "idempotent", AllowTools: []string{}, DedupeRetention: "24h"},
 		"reads": {BaseURL: up.URL, Policy: open, Effect: "read_only",
 			ReadOnlyRoutes: []string{"POST /note/403", "POST /note/200", "POST /problem/403", "POST /problem/200"}},
 		"limited": {BaseURL: up.URL, Policy: &config.PolicyConfig{Default: config.DefaultAllow, MaxRunsPerWindow: 1, Window: "1m"}},
@@ -173,7 +176,7 @@ func problemWorld(t *testing.T) (ask func(token, method, path, body string, head
 		for i := 0; i < len(headers); i += 2 {
 			req.Header.Set(headers[i], headers[i+1])
 		}
-		resp, err := ts.Client().Do(req)
+		resp, err := testintent.Do(ts.Client(), req)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -264,6 +267,12 @@ func TestProblemVectors(t *testing.T) {
 		call("like Seigo's: "+path+", a read", kind, "reads"+path, `{}`)
 	}
 	call("the target answers 503", "uncertain", "api/answer/503", `{"amount":4}`)
+	call("the target answers 422 and may have done a part", "uncertain", "loose/answer/422", `{"amount":4}`)
+	call("a write without a key", "refused", "api/pay", `{"amount":9}`, testintent.None, "")
+	call("a write that is told by its fields", "", "named/pay", `{"amount":1}`, testintent.None, "")
+	call("the same write again", "other", "named/pay", `{"amount":1}`, testintent.None, "")
+	call("a write that fails", "other", "named/answer/422", `{"amount":2}`, testintent.None, "")
+	call("the failed write again", "failed", "named/answer/422", `{"amount":2}`, testintent.None, "")
 	call("the target drops the call", "uncertain", "api/drop", `{"amount":5}`, "X-Seigo-Key", "lost")
 	call("an uncertain call, repeated", "uncertain", "api/drop", `{"amount":5}`, "X-Seigo-Key", "lost")
 	call("the target wants a pause", "uncertain", "paced/later", `{"amount":6}`)

@@ -380,7 +380,7 @@ func classify(resp *http.Response, raw []byte, mcp bool) Result {
 func answer(contentType string, raw []byte, mcp bool) json.RawMessage {
 	if mcp {
 		if strings.HasPrefix(strings.ToLower(contentType), "text/event-stream") {
-			raw = lastEvent(raw)
+			raw = LastEvent(raw)
 		}
 		var env struct {
 			Result json.RawMessage `json:"result"`
@@ -405,8 +405,8 @@ func answer(contentType string, raw []byte, mcp bool) json.RawMessage {
 	return b
 }
 
-// lastEvent returns the data of the last event that answers a request.
-func lastEvent(raw []byte) []byte {
+// LastEvent returns the data of the last event that answers a request.
+func LastEvent(raw []byte) []byte {
 	var out []byte
 	for _, ev := range strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n\n") {
 		var data []string

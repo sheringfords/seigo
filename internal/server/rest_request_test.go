@@ -17,6 +17,7 @@ import (
 	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/engine"
 	"github.com/sheringfords/seigo/internal/store"
+	"github.com/sheringfords/seigo/internal/testintent"
 )
 
 type sentRequest struct {
@@ -82,10 +83,14 @@ func TestRESTFormBodyIsJudgedKeyedAndForwarded(t *testing.T) {
 	up := &recorder{}
 	upSrv := httptest.NewServer(up)
 	defer upSrv.Close()
-	ts, st := newEffectServer(t, map[string]config.TargetConfig{"pay": {BaseURL: upSrv.URL, Policy: &config.PolicyConfig{Default: config.DefaultAllow,
+	ts, st := newEffectServer(t, map[string]config.TargetConfig{"pay": {BaseURL: upSrv.URL, EffectIdentity: config.IdentityFields{"amount"}, Policy: &config.PolicyConfig{Default: config.DefaultAllow,
 		DenyIf: config.StringList{"amount > 1000"}, RequireApprovalIf: config.StringList{"metadata.kind == manual"}}}}, nil)
 	url := ts.URL + "/proxy/pay/v1/refunds"
 
+	send := func(t *testing.T, url, contentType, body string) (int, http.Header, map[string]any) {
+		t.Helper()
+		return send(t, url, contentType, body, testintent.None, "")
+	}
 	if code, _, out := send(t, url, formType, "charge=ch_1&amount=5000"); code != http.StatusForbidden || up.count() != 0 {
 		t.Fatalf("a form over the limit: %d %v, %d sent", code, out, up.count())
 	}
@@ -96,7 +101,7 @@ func TestRESTFormBodyIsJudgedKeyedAndForwarded(t *testing.T) {
 	}
 	// The order of the fields and their escaping do not make another operation.
 	code, h2, _ := send(t, url, formType, "client_secret=s3cr3t&amount=500&metadata%5Bkind%5D=auto&charge=ch_1")
-	if code != http.StatusOK || up.count() != 1 || h2.Get("X-Seigo-Run-Id") != h.Get("X-Seigo-Run-Id") {
+	if code != http.StatusConflict || up.count() != 1 || h2.Get("X-Seigo-Run-Id") != h.Get("X-Seigo-Run-Id") {
 		t.Fatalf("the same form in another order was sent again: %d, %d sent", code, up.count())
 	}
 	if code, _, _ = send(t, url, formType, "client_secret=s3cr3t&amount=501&metadata[kind]=auto&charge=ch_1"); code != http.StatusOK || up.count() != 2 {
@@ -186,19 +191,20 @@ func TestStripeAccountIsPartOfTheOperation(t *testing.T) {
 	upSrv := httptest.NewServer(up)
 	defer upSrv.Close()
 	ts, _ := newEffectServer(t, map[string]config.TargetConfig{
-		"pay":   {BaseURL: upSrv.URL, Policy: &config.PolicyConfig{Default: config.DefaultAllow, DenyIf: config.StringList{"stripe_account == acct_blocked"}}},
+		"pay":   {BaseURL: upSrv.URL, EffectIdentity: config.IdentityFields{"stripe_account", "amount"}, Policy: &config.PolicyConfig{Default: config.DefaultAllow, DenyIf: config.StringList{"stripe_account == acct_blocked"}}},
 		"fixed": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: upSrv.URL, Headers: map[string]string{"stripe-account": "acct_own"}},
 	}, nil)
 	const acct = "Stripe-Account"
-	for _, a := range []string{"acct_one", "acct_two", "acct_one"} {
-		if code, _, out := send(t, ts.URL+"/proxy/pay/x", formType, "amount=1", acct, a); code != http.StatusOK {
+	for i, a := range []string{"acct_one", "acct_two", "acct_one"} {
+		want := []int{http.StatusOK, http.StatusOK, http.StatusConflict}[i]
+		if code, _, out := send(t, ts.URL+"/proxy/pay/x", formType, "amount=1", acct, a, testintent.None, ""); code != want {
 			t.Fatalf("%s: %d %v", a, code, out)
 		}
 	}
 	if up.count() != 2 || up.last().header.Get(acct) != "acct_two" {
 		t.Fatalf("two accounts are two operations, a repeat is none: %d sent, last %q", up.count(), up.last().header.Get(acct))
 	}
-	if code, _, _ := send(t, ts.URL+"/proxy/pay/x", formType, "amount=1", acct, "acct_one", "Idempotency-Key", "k"); code != http.StatusOK {
+	if code, _, _ := send(t, ts.URL+"/proxy/pay/x", formType, "amount=2", acct, "acct_one", "Idempotency-Key", "k"); code != http.StatusOK {
 		t.Fatal(code)
 	}
 	for _, c := range []struct {
@@ -234,7 +240,7 @@ func TestStatusThatLeavesTheOutcomeOpenIsUncertain(t *testing.T) {
 			up := &recorder{status: status, header: http.Header{"Retry-After": {"7"}, "Location": {"/elsewhere"}}}
 			upSrv := httptest.NewServer(up)
 			defer upSrv.Close()
-			ts, st := newEffectServer(t, map[string]config.TargetConfig{"none": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: upSrv.URL}, "idem": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: upSrv.URL, Effect: "idempotent", DedupeRetention: "24h"}}, nil)
+			ts, st := newEffectServer(t, map[string]config.TargetConfig{"none": {AtomicErrors: true, Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: upSrv.URL}, "idem": {AtomicErrors: true, Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: upSrv.URL, Effect: "idempotent", AllowTools: []string{}, DedupeRetention: "24h"}}, nil)
 			for _, target := range []string{"none", "idem"} {
 				n := up.count()
 				code, h, out := send(t, ts.URL+"/proxy/"+target+"/x", "application/json", `{"a":1}`)
@@ -298,7 +304,7 @@ func TestCallerDisconnectDoesNotCancelTheWrite(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	fmt.Fprintf(conn, "POST /proxy/pay/x HTTP/1.1\r\nHost: seigo\r\nContent-Type: application/json\r\nContent-Length: 7\r\n\r\n{\"a\":1}")
+	fmt.Fprintf(conn, "POST /proxy/pay/x HTTP/1.1\r\nHost: seigo\r\nContent-Type: application/json\r\nX-Seigo-Key: one\r\nContent-Length: 7\r\n\r\n{\"a\":1}")
 	<-arrived
 	conn.Close()
 	time.Sleep(200 * time.Millisecond) // the server notices the closed connection

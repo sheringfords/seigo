@@ -26,7 +26,7 @@ func TestAutoDerivedOperationIdentityDeduplicatesWithoutExplicitKey(t *testing.T
 	eng, _ := newTestEngine(t, map[string]config.Action{
 		"deploy.staging": {Policy: &config.PolicyConfig{Default: config.DefaultAllow},
 			Command: "echo 1 >> " + counterFile + " && echo ok {{.service}} {{.tag}}",
-			Timeout: "5s",
+			Timeout: "5s", EffectIdentity: config.IdentityFields{"service", "tag"},
 		},
 	})
 	ctx := context.Background()
@@ -54,7 +54,7 @@ func TestAutoDerivedOperationIdentityDeduplicatesWithoutExplicitKey(t *testing.T
 	if err != nil {
 		t.Fatalf("second run: %v", err)
 	}
-	if !res2.Deduplicated || res2.Run.ID != res1.Run.ID {
+	if !res2.Deduplicated || !res2.Duplicate || res2.Run.ID != res1.Run.ID {
 		t.Fatalf("expected deduplication to %s, got id=%s dedup=%v", res1.Run.ID, res2.Run.ID, res2.Deduplicated)
 	}
 
@@ -94,11 +94,12 @@ func TestAutoReconcileCommittedOnRetryHTTPDriver(t *testing.T) {
 			Command: `curl -fsS -X POST ` + srv.URL + `/charges/{{.id}}`,
 			Timeout: "5s",
 			Reconcile: &config.ReconcileConfig{
-				Driver:      "http",
-				URL:         srv.URL + "/charges/{{.id}}",
-				ProbeInputs: []string{"id"},
-				JSONField:   "status",
-				JSONEquals:  "committed",
+				Driver:       "http",
+				AbsentStatus: []int{404},
+				URL:          srv.URL + "/charges/{{.id}}",
+				ProbeInputs:  []string{"id"},
+				JSONField:    "status",
+				JSONEquals:   "committed",
 			},
 		},
 	})

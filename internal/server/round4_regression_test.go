@@ -22,6 +22,7 @@ import (
 	"github.com/sheringfords/seigo/internal/proxy"
 	"github.com/sheringfords/seigo/internal/reconcile"
 	"github.com/sheringfords/seigo/internal/store"
+	"github.com/sheringfords/seigo/internal/testintent"
 	"github.com/sheringfords/seigo/internal/tx"
 )
 
@@ -339,7 +340,7 @@ func TestRound4_H6_M4_M5_M6_ReconciliationRedaction_StdioRetry_QuarantineTx_DupK
 	dOutR1, dOutW1 := io.Pipe()
 	_ = dInR1.Close()
 	_ = dOutW1.Close()
-	_ = p.Serve(context.Background(), &cIn1, &cOut1, dOutR1, dInW1)
+	_ = p.Serve(context.Background(), testintent.Lines(&cIn1), &cOut1, dOutR1, dInW1)
 	if !strings.Contains(cOut1.String(), "resource_conflict") {
 		t.Fatalf("M-4 attempt 1 expected resource_conflict, got: %s", cOut1.String())
 	}
@@ -359,7 +360,7 @@ func TestRound4_H6_M4_M5_M6_ReconciliationRedaction_StdioRetry_QuarantineTx_DupK
 			_, _ = dOutW2.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"isError":false,"content":[{"type":"text","text":"ok"}]}}` + "\n"))
 		}
 	}()
-	_ = p.Serve(context.Background(), &cIn2, &cOut2, dOutR2, dInW2)
+	_ = p.Serve(context.Background(), testintent.Lines(&cIn2), &cOut2, dOutR2, dInW2)
 	_ = dInW2.Close()
 	_ = dOutR2.Close()
 

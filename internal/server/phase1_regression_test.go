@@ -68,7 +68,7 @@ func TestPhase1RegressionsHTTP4xxMCPErrorReplayIDAndRateLimitOffByOne(t *testing
 	cfg := &config.Config{
 		Version: 1,
 		Targets: map[string]config.TargetConfig{
-			"api": {Policy: &config.PolicyConfig{Default: config.DefaultAllow},
+			"api": {AtomicErrors: true, Policy: &config.PolicyConfig{Default: config.DefaultAllow},
 				BaseURL: upstream.URL,
 			},
 			"limited": {
@@ -82,7 +82,7 @@ func TestPhase1RegressionsHTTP4xxMCPErrorReplayIDAndRateLimitOffByOne(t *testing
 				BaseURL:         upstream.URL + "/mcp",
 				RequireApproval: true,
 			},
-			"mcp_open": {Policy: &config.PolicyConfig{Default: config.DefaultAllow},
+			"mcp_open": {ToolAtomicErrors: map[string]bool{"fail_tool": true}, Policy: &config.PolicyConfig{Default: config.DefaultAllow},
 				BaseURL: upstream.URL + "/mcp",
 			},
 		},

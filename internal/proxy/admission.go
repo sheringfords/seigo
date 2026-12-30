@@ -3,11 +3,14 @@ package proxy
 import (
 	"context"
 	"errors"
+	"fmt"
+	"strings"
 
 	"github.com/sheringfords/seigo/internal/admission"
 	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/feedback"
 	"github.com/sheringfords/seigo/internal/guard"
+	"github.com/sheringfords/seigo/internal/protocol"
 	"github.com/sheringfords/seigo/internal/store"
 )
 
@@ -15,13 +18,67 @@ import (
 // epoch, and checks both again right before the call is sent, with the code
 // the HTTP routes use (internal/admission).
 
-func (p *Proxy) runExists(ctx context.Context, key string) (bool, error) {
-	_, err := p.store.GetRunByIdempotencyKey(ctx, key)
-	if errors.Is(err, store.ErrNotFound) {
-		return false, nil
+// intent finds the operation key of a call. derived says that the caller chose none, so
+// that an equal call may be a new intent.
+func (p *Proxy) intent(ctx context.Context, params toolCallParams, id config.EffectIdentity) (_ admission.Intent, derived bool, err error) {
+	in := protocol.KeyInput{Principal: p.principal, Target: "mcp:" + p.scope, Tool: params.Name, Arguments: params.Arguments, LegacyScope: p.scope}
+	for _, key := range params.keys {
+		key = strings.TrimSpace(key)
+		if in.ExplicitKey != "" && key != in.ExplicitKey {
+			return admission.Intent{}, false, fmt.Errorf("%w: the call has two different keys", protocol.ErrInvalidKeyInput)
+		}
+		in.ExplicitKey = key
 	}
-	return err == nil, err
+	if in.ExplicitKey != "" {
+		if params.occurrence > 1 {
+			return admission.Intent{}, false, errKeyAndOccurrence
+		}
+		key, err := protocol.CanonicalKey(in)
+		if err != nil {
+			return admission.Intent{}, false, err
+		}
+		run, err := p.store.GetRunByIdempotencyKey(ctx, key)
+		if errors.Is(err, store.ErrNotFound) {
+			run, err = nil, nil
+		}
+		return admission.Intent{Key: key, Run: run}, false, err
+	}
+	// The same derived key as on the HTTP-MCP route. A run admitted under the key of a
+	// version before v0.8 is still found.
+	keys := func(scope, occurrence int) ([]string, error) {
+		in := in
+		in.Scope, in.Occurrence = scope, occurrence
+		key, err := protocol.CanonicalKey(in)
+		if err != nil {
+			return nil, err
+		}
+		legacy, err := protocol.LegacyKeys(in)
+		return append([]string{key}, legacy...), err
+	}
+	first, err := keys(1, 1)
+	if err != nil {
+		return admission.Intent{}, true, err
+	}
+	found, err := admission.ResolveIntent(ctx, p.store, p.now(), admission.DerivedCall{Name: first[0], Keys: keys, Occurrence: params.occurrence, Identity: id})
+	return found, true, err
 }
+
+// sameCall reports whether run was made for the arguments of this call. A key that the
+// caller chose does not say so.
+func (p *Proxy) sameCall(params toolCallParams, run store.RunRecord) bool {
+	key := func(args string) (string, error) {
+		return protocol.CanonicalKey(protocol.KeyInput{Principal: p.principal, Target: "mcp:" + p.scope, Tool: params.Name, Arguments: []byte(args)})
+	}
+	now, err := key(string(params.Arguments))
+	if err != nil {
+		return false
+	}
+	then, err := key(run.Inputs["arguments"])
+	return err == nil && now == then
+}
+
+// errKeyAndOccurrence refuses a call that names its intent and numbers it as well.
+var errKeyAndOccurrence = errors.New("a call with a key has no occurrence")
 
 // currentSnapshot digests what decides a call of the tool now: the operator's
 // policy for it, and the downstream server and tool definition behind it.

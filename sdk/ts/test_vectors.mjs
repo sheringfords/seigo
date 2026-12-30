@@ -181,7 +181,7 @@ console.log(`PASS seigo.adapters.workflow.v1 (Node/TS): ${adapters.keys.length} 
 const problems = JSON.parse(fs.readFileSync(new URL("../../protocol/vectors/problems.json", import.meta.url), "utf8"));
 const errors = {
   approval: sdk.ApprovalRequiredError, uncertain: sdk.UncertainError, in_flight: sdk.InFlightError, circuit: sdk.CircuitBreakerOpenError,
-  denied: sdk.PolicyDeniedError, refused: sdk.RefusedError, other: sdk.SeigoError,
+  denied: sdk.PolicyDeniedError, refused: sdk.RefusedError, failed: sdk.EffectFailedError, other: sdk.SeigoError,
 };
 const seen = new Set();
 const realFetch = globalThis.fetch;
@@ -235,7 +235,7 @@ for (const c of problems.effects) {
   try {
     await new sdk.SeigoClient().do("k", () => assert.fail(c.name), null, { target: "db", action: "transfer" });
   } catch (err) {
-    kind = [...Object.entries(errors), ["failed", sdk.EffectFailedError]].find(([, type]) => err.constructor === type)?.[0] ?? String(err);
+    kind = Object.entries(errors).find(([, type]) => err.constructor === type)?.[0] ?? String(err);
     if (c.status >= 400) assert.deepEqual([err.code, err.outcome], [c.body.code, c.body.outcome], c.name);
   }
   assert.equal(kind, c.kind, c.name);

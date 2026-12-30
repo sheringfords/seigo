@@ -288,7 +288,8 @@ func RunDST(ctx context.Context, opts DSTOptions) (*DSTReport, error) {
 				// The oracle has to see absent retries to judge them.
 				AllowTimedAbsentRetry: !opts.HoldAbsent,
 				Reconcile: &config.ReconcileConfig{
-					Driver:          "http",
+					Driver:    "http",
+					JSONField: "status", JSONEquals: "committed",
 					URL:             targetBase + "/v1/status/{{.idempotency_key}}",
 					CommittedStatus: []int{200},
 					AbsentStatus:    []int{404},
@@ -298,7 +299,8 @@ func RunDST(ctx context.Context, opts DSTOptions) (*DSTReport, error) {
 				BaseURL: targetBase,
 				Effect:  "pivot",
 				Reconcile: &config.ReconcileConfig{
-					Driver:          "http",
+					Driver:    "http",
+					JSONField: "status", JSONEquals: "committed",
 					URL:             targetBase + "/v1/status/{{.idempotency_key}}",
 					CommittedStatus: []int{200},
 					AbsentStatus:    []int{404},
@@ -311,6 +313,8 @@ func RunDST(ctx context.Context, opts DSTOptions) (*DSTReport, error) {
 		URL:             targetBase + "/v1/status/{{.idempotency_key}}",
 		CommittedStatus: []int{200},
 		AbsentStatus:    []int{404},
+		JSONField:       "status",
+		JSONEquals:      "committed",
 		Timeout:         2 * time.Second,
 		Client:          env.HTTP,
 	}

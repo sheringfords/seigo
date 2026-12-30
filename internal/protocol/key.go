@@ -2,7 +2,6 @@ package protocol
 
 import (
 	"bytes"
-	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -56,6 +55,10 @@ type KeyInput struct {
 	// Occurrence numbers identical derived calls that are separate intents
 	// (see MetaOccurrence). 0 and 1 are the first, whose key does not mention it.
 	Occurrence int
+	// Scope numbers the time scopes of a derived key. A repetition long after the call
+	// before it is a new intent and has the next number. 0 and 1 are the first, whose
+	// key does not mention it.
+	Scope int
 	// LegacyScope is the pre-v1 MCP server scope used by
 	// identity.ForMCPTool (defaults to Target).
 	LegacyScope string
@@ -121,6 +124,9 @@ func CanonicalKey(in KeyInput) (string, error) {
 	if in.Occurrence > 1 {
 		v["occ"] = in.Occurrence
 	}
+	if in.Scope > 1 {
+		v["scope"] = in.Scope
+	}
 	h, err := keyHash(v)
 	if err != nil {
 		return "", err
@@ -132,8 +138,8 @@ func CanonicalKey(in KeyInput) (string, error) {
 // under, most specific first: the raw explicit key (v0 stored X-Seigo-Key
 // verbatim), then identity.ForAction / identity.ForMCPTool.
 func LegacyKeys(in KeyInput) ([]string, error) {
-	if in.Occurrence > 1 {
-		return nil, nil // those versions had none
+	if in.Occurrence > 1 || in.Scope > 1 {
+		return nil, nil // those versions had neither
 	}
 	var out []string
 	if k := strings.TrimSpace(in.ExplicitKey); k != "" {
@@ -157,52 +163,6 @@ func LegacyKeys(in KeyInput) ([]string, error) {
 		out = append(out, k)
 	}
 	return slices.Compact(out), nil
-}
-
-// KeyResolution is the outcome of ResolveKey.
-type KeyResolution struct {
-	// Key is the key to use for the run (an existing legacy key if one was
-	// found, otherwise the v1 canonical key).
-	Key string
-	// Canonical is the v1 canonical key.
-	Canonical string
-	// Legacy reports that Key is a pre-v1 key of an existing run.
-	Legacy bool
-	// Existing reports that a run already exists under Key.
-	Existing bool
-}
-
-// ResolveKey finds the key an effect must use across a key-format upgrade.
-// It looks up the v1 canonical key first, then each legacy key; the first
-// that names an existing run wins, so an in-flight UNCERTAIN run created
-// before the upgrade is found (and reconciled) instead of being blindly
-// replayed under a new key. Lookup errors fail closed (no key is returned).
-func ResolveKey(ctx context.Context, in KeyInput, exists func(ctx context.Context, key string) (bool, error)) (KeyResolution, error) {
-	canonical, err := CanonicalKey(in)
-	if err != nil {
-		return KeyResolution{}, err
-	}
-	ok, err := exists(ctx, canonical)
-	if err != nil {
-		return KeyResolution{}, fmt.Errorf("protocol: key lookup failed (refusing to mint a new run): %w", err)
-	}
-	if ok {
-		return KeyResolution{Key: canonical, Canonical: canonical, Existing: true}, nil
-	}
-	legacy, err := LegacyKeys(in)
-	if err != nil {
-		return KeyResolution{}, err
-	}
-	for _, k := range legacy {
-		ok, err := exists(ctx, k)
-		if err != nil {
-			return KeyResolution{}, fmt.Errorf("protocol: legacy key lookup failed (refusing to mint a new run): %w", err)
-		}
-		if ok {
-			return KeyResolution{Key: k, Canonical: canonical, Legacy: true, Existing: true}, nil
-		}
-	}
-	return KeyResolution{Key: canonical, Canonical: canonical}, nil
 }
 
 // DownstreamIdempotencyKey derives the Idempotency-Key Seigo sends to the

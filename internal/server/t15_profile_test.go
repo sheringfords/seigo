@@ -23,6 +23,7 @@ import (
 	"testing"
 
 	"github.com/sheringfords/seigo/internal/config"
+	"github.com/sheringfords/seigo/internal/testintent"
 )
 
 type profileCase struct {
@@ -59,7 +60,7 @@ func TestT15_RESTAdmissionMatchesProfileAcceptance(t *testing.T) {
 		req.Header.Set("Authorization", "Bearer agent-test-token")
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("X-Seigo-Key", "profile-case-"+c.Class+"-"+c.Name)
-		resp, err := ts.Client().Do(req)
+		resp, err := testintent.Do(ts.Client(), req)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -111,7 +112,7 @@ func TestT15_MCPEnvelopeCaseVariantCannotSmuggleATool(t *testing.T) {
 		req.Header.Set("Authorization", "Bearer agent-test-token")
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Accept", "application/json, text/event-stream")
-		resp, err := ts.Client().Do(req)
+		resp, err := testintent.Do(ts.Client(), req)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -135,7 +136,7 @@ func TestT15_MCPEnvelopeCaseVariantCannotSmuggleATool(t *testing.T) {
 	req.Header.Set("Authorization", "Bearer agent-test-token")
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
-	resp, err := ts.Client().Do(req)
+	resp, err := testintent.Do(ts.Client(), req)
 	if err != nil {
 		t.Fatal(err)
 	}

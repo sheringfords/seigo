@@ -50,7 +50,7 @@ func TestProbeSteeringCannotCauseDoubleExecution(t *testing.T) {
 			Command: `curl -fsS -X POST ` + srv.URL + `/charges/{{.id}}`,
 			Timeout: "5s",
 			Reconcile: &config.ReconcileConfig{
-				Driver: "http", URL: srv.URL + "/charges/{{.id}}", ProbeInputs: []string{"id"},
+				Driver: "http", AbsentStatus: []int{404}, URL: srv.URL + "/charges/{{.id}}", ProbeInputs: []string{"id"},
 				JSONField: "status", JSONEquals: "committed",
 			},
 		},
@@ -76,7 +76,7 @@ func TestProbeSteeringCannotCauseDoubleExecution(t *testing.T) {
 	eng2, _ := newTestEngine(t, map[string]config.Action{
 		"charge.create": {Policy: &config.PolicyConfig{Default: config.DefaultAllow},
 			Command: `curl -fsS -X POST ` + srv.URL + `/charges/{{.id}}`, Timeout: "5s",
-			Reconcile: &config.ReconcileConfig{Driver: "http", URL: srv.URL + "/charges/{{.id}}", JSONField: "status", JSONEquals: "committed"},
+			Reconcile: &config.ReconcileConfig{Driver: "http", AbsentStatus: []int{404}, URL: srv.URL + "/charges/{{.id}}", JSONField: "status", JSONEquals: "committed"},
 		},
 	})
 	posts.Store(0)

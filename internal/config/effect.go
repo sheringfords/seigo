@@ -134,7 +134,18 @@ func (a Action) EffectRules() EffectRules { return ActionRules(a.EffectClass()) 
 // override in tool_effects (MCP), else the target-level effect. A target-level
 // read_only is never inherited by an MCP tool (RFC-002 §3.2): a tool is
 // read_only only when tool_effects names it explicitly.
+//
+// A tool counts as idempotent only if its call carries the key (KeyPlaceFor): without
+// that, nothing keeps a second call from having a second effect.
 func (t TargetConfig) EffectFor(tool string) EffectClass {
+	c := t.declaredEffect(tool)
+	if _, ok := t.KeyPlaceFor(tool); c == EffectIdempotent && tool != "" && !t.Worker && !ok {
+		return EffectUnspecified
+	}
+	return c
+}
+
+func (t TargetConfig) declaredEffect(tool string) EffectClass {
 	if tool != "" {
 		if v, ok := t.ToolEffects[tool]; ok {
 			return normalizeEffect(v)

@@ -105,3 +105,51 @@ func TestMCPStdioRoundTrip(t *testing.T) {
 		t.Fatalf("expected markdown proof card in seigo_get_proof response, got: %s", fLines[1])
 	}
 }
+
+// A repeat without a key is not the answer to a second intent.
+func TestRunActionWithoutAKey(t *testing.T) {
+	dir := t.TempDir()
+	stateDir := filepath.Join(dir, config.DefaultStateDir)
+	id, _, err := proof.LoadOrCreateIdentity(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+	act := config.Action{Policy: &config.PolicyConfig{Default: config.DefaultAllow}, Command: "echo {{.order}}", Timeout: "5s"}
+	declared := act
+	declared.EffectIdentity = config.IdentityFields{"order"}
+	srv := mcp.NewServer(engine.New(&config.Config{Version: 1, Actions: map[string]config.Action{"pay": act, "pay.declared": declared}}, st, id, dir))
+	run := func(action string) (isError bool, text string, data map[string]any) {
+		t.Helper()
+		var out bytes.Buffer
+		line := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"seigo_run_action","arguments":{"action":"` + action + `","inputs":{"order":"o1"}}}}` + "\n"
+		if err := srv.Serve(t.Context(), strings.NewReader(line), &out); err != nil {
+			t.Fatal(err)
+		}
+		var a struct {
+			Result struct {
+				IsError bool
+				Content []struct{ Text string }
+			}
+		}
+		if err := json.Unmarshal(out.Bytes(), &a); err != nil || len(a.Result.Content) == 0 {
+			t.Fatalf("%v: %s", err, out.String())
+		}
+		_ = json.Unmarshal([]byte(a.Result.Content[0].Text), &data)
+		return a.Result.IsError, a.Result.Content[0].Text, data
+	}
+	if bad, text, _ := run("pay"); !bad || !strings.Contains(text, "effect_identity") {
+		t.Errorf("no key and nothing declared: %s", text)
+	}
+	bad, text, first := run("pay.declared")
+	if bad || first["duplicate"] != false {
+		t.Fatalf("the first: %s", text)
+	}
+	if bad, text, again := run("pay.declared"); !bad || again["error"] != "duplicate_call" || again["duplicate_of"] != first["run_id"] {
+		t.Errorf("the second: %s", text)
+	}
+}

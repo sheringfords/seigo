@@ -586,7 +586,7 @@ func (p *PostgresStore) AppendEvent(ctx context.Context, id *proof.Identity, ev 
 	return signed, nil
 }
 
-func (p *PostgresStore) Reconcile(ctx context.Context, id *proof.Identity, r RunRecord, ev proof.Event) error {
+func (p *PostgresStore) Reconcile(ctx context.Context, id *proof.Identity, r RunRecord, seenAt string, ev proof.Event) error {
 	if err := checkReconciled(r); err != nil {
 		return err
 	}
@@ -600,14 +600,14 @@ func (p *PostgresStore) Reconcile(ctx context.Context, id *proof.Identity, r Run
 UPDATE runs SET state = 'RECONCILED',
     reconciliation_disposition = $1, reconciliation_reason = $2, reconciliation_actor = $3,
     reconciled_at = $4, updated_at = $5
-WHERE id = $6 AND state = 'UNCERTAIN'`,
-		r.ReconciliationDisposition, printable(r.ReconciliationReason), r.ReconciliationActor, r.ReconciledAt, r.UpdatedAt, r.ID,
+WHERE id = $6 AND state = 'UNCERTAIN' AND dispatch_generation = $7 AND updated_at = $8`,
+		r.ReconciliationDisposition, printable(r.ReconciliationReason), r.ReconciliationActor, r.ReconciledAt, r.UpdatedAt, r.ID, r.DispatchGeneration, seenAt,
 	)
 	if err != nil {
 		return err
 	}
 	if tag.RowsAffected() != 1 {
-		return errors.New("run no longer uncertain")
+		return ErrRunChanged
 	}
 	if _, err := pgAppendEvent(ctx, tx, id, ev); err != nil {
 		return err

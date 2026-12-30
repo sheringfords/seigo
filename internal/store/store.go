@@ -24,6 +24,8 @@ const DBFilename = "seigo.db"
 var (
 	ErrNotFound  = errors.New("run not found")
 	ErrLeaseLost = errors.New("dispatch lease lost or run already transitioned")
+	// ErrRunChanged refuses a decision about a run that has changed since it was read.
+	ErrRunChanged = errors.New("the run has changed since it was read: read it again and decide anew")
 )
 
 // RunRecord represents a persisted durable Run in SQLite.
@@ -795,15 +797,15 @@ func (s *Store) AppendEvent(ctx context.Context, id *proof.Identity, ev proof.Ev
 }
 
 // Reconcile commits a single operator decision and its signed event together.
-func (s *Store) Reconcile(ctx context.Context, id *proof.Identity, r RunRecord, ev proof.Event) error {
+func (s *Store) Reconcile(ctx context.Context, id *proof.Identity, r RunRecord, seenAt string, ev proof.Event) error {
 	if err := checkReconciled(r); err != nil {
 		return err
 	}
 	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
 		result, err := conn.ExecContext(ctx, `UPDATE runs SET state = 'RECONCILED',
             reconciliation_disposition = ?, reconciliation_reason = ?, reconciliation_actor = ?,
-            reconciled_at = ?, updated_at = ? WHERE id = ? AND state = 'UNCERTAIN'`,
-			r.ReconciliationDisposition, printable(r.ReconciliationReason), r.ReconciliationActor, r.ReconciledAt, r.UpdatedAt, r.ID)
+            reconciled_at = ?, updated_at = ? WHERE id = ? AND state = 'UNCERTAIN' AND dispatch_generation = ? AND updated_at = ?`,
+			r.ReconciliationDisposition, printable(r.ReconciliationReason), r.ReconciliationActor, r.ReconciledAt, r.UpdatedAt, r.ID, r.DispatchGeneration, seenAt)
 		if err != nil {
 			return err
 		}
@@ -812,7 +814,7 @@ func (s *Store) Reconcile(ctx context.Context, id *proof.Identity, r RunRecord, 
 			return err
 		}
 		if n != 1 {
-			return errors.New("run no longer uncertain")
+			return ErrRunChanged
 		}
 		_, err = appendEvent(ctx, conn, id, ev)
 		return err

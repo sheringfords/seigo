@@ -245,7 +245,7 @@ func Render(c ConnectConfig) (string, error) {
 				HeaderSessionID, HeaderEpoch, HeaderBranchID, HeaderApprovalID, HeaderLease,
 				HeaderResourceKey, HeaderExpectedVersion, HeaderLockTTLMs, HeaderTaintLabels, HeaderForkToken,
 			},
-			"response_headers":  []string{HeaderRunID, HeaderState, HeaderFenceWarning, HeaderSettlementWarning, HeaderDeduplicated, HeaderReconciled, HeaderTaintLabels},
+			"response_headers":  []string{HeaderRunID, HeaderState, HeaderFenceWarning, HeaderSettlementWarning, HeaderDeduplicated, HeaderDuplicateOf, HeaderReconciled, HeaderTaintLabels},
 			"upstream_headers":  []string{HeaderFenceToken, HeaderRunID, HeaderDispatchOwner, HeaderDispatchGeneration},
 			"upstream_opt_in":   "fence_token_header sends the first, heartbeat_timeout the others; without them a target gets no X-Seigo-* header",
 			"preserved_headers": MCPTransportHeaders,

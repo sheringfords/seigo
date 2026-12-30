@@ -24,6 +24,7 @@ import (
 	"github.com/sheringfords/seigo/internal/guard"
 	"github.com/sheringfords/seigo/internal/lease"
 	"github.com/sheringfords/seigo/internal/store"
+	"github.com/sheringfords/seigo/internal/testintent"
 )
 
 func hardeningCall(t *testing.T, ts *httptest.Server, method, path, token, key, body string) (int, map[string]any) {
@@ -46,7 +47,7 @@ func hardeningCallLease(t *testing.T, ts *httptest.Server, method, path, token, 
 	if rawLease != "" {
 		req.Header.Set("X-Seigo-Lease", rawLease)
 	}
-	resp, err := ts.Client().Do(req)
+	resp, err := testintent.Do(ts.Client(), req)
 	if err != nil {
 		t.Error(err)
 		return 0, nil
@@ -199,7 +200,7 @@ func TestEventStreamKeepsUpWithABusyTenant(t *testing.T) {
 	defer cancel()
 	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/v1/events", nil)
 	req.Header.Set("Authorization", "Bearer b-op-token")
-	resp, err := ts.Client().Do(req)
+	resp, err := testintent.Do(ts.Client(), req)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -352,6 +353,9 @@ func TestAgentsOfOneTenantDoNotShareKeys(t *testing.T) {
 					t.Fatalf("%s key %q as %s: %d %v", c.path, c.key, token, st, out)
 				}
 				got := fmt.Sprint(out["result"])
+				if result, ok := out["result"].(map[string]any); ok { // without what Seigo adds
+					got = fmt.Sprint(result["n"])
+				}
 				if first, ok := answers[token]; ok && first != got {
 					t.Errorf("%s: a repeat answered %s, not %s", token, got, first)
 				}
@@ -451,7 +455,7 @@ func TestApprovedRunKeepsItsResource(t *testing.T) {
 	}))
 	defer upstream.Close()
 	s, call := leasedServer(t, config.TargetConfig{Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: upstream.URL, Effect: "pivot",
-		Reconcile: &config.ReconcileConfig{Driver: "http", URL: upstream.URL + "/status"}}, "http:pay:post:/charge", "/charge")
+		Reconcile: &config.ReconcileConfig{Driver: "http", JSONField: "status", JSONEquals: "committed", AbsentStatus: []int{404}, URL: upstream.URL + "/status"}}, "http:pay:post:/charge", "/charge")
 	st, out := call("POST", "/proxy/pay/charge", "agent-test-token", "k1", `{"amount":5}`)
 	if st != http.StatusAccepted {
 		t.Fatalf("%d %v", st, out)
@@ -503,7 +507,7 @@ func TestLeaseScopeIsWhatTheCallTouches(t *testing.T) {
 					req.Header.Set("X-Seigo-Resource-Key", resourceKey)
 				}
 				before := hits.Load()
-				resp, err := ts.Client().Do(req)
+				resp, err := testintent.Do(ts.Client(), req)
 				if err != nil {
 					t.Fatal(err)
 				}

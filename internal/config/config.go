@@ -369,6 +369,14 @@ type TargetConfig struct {
 	// replace it for one tool or route. An empty list there turns it off.
 	ToolEffectIdentity  map[string]IdentityFields `yaml:"tool_effect_identity,omitempty"`
 	RouteEffectIdentity map[string]IdentityFields `yaml:"route_effect_identity,omitempty"`
+	// AtomicErrors says that an error of this target means that it changed nothing.
+	// Without it, an MCP tool error, a JSON-RPC error and a 4xx leave the outcome
+	// open: a call can fail halfway. ToolAtomicErrors says it for one tool.
+	AtomicErrors     bool            `yaml:"atomic_errors,omitempty"`
+	ToolAtomicErrors map[string]bool `yaml:"tool_atomic_errors,omitempty"`
+	// MCPIdempotency says where in a tools/call the key goes. An MCP tool may only
+	// count as idempotent with it.
+	MCPIdempotency *MCPIdempotency `yaml:"mcp_idempotency,omitempty"`
 }
 
 // Disclosure levels of agent_feedback, from the least to the most.
@@ -571,6 +579,10 @@ targets:
       default: allow                          # without it, what no rule matches is refused
       require_approval_if: ["amount > 100"]   # an operator decides
       deny_if: ["amount > 1000"]              # never sent
+    # A write needs a name for what it is for, so that a repeat is told from a second
+    # one. An SDK sends a key. Most MCP clients cannot, so say here which arguments
+    # name the write, such as [customer_id, invoice_id].
+    effect_identity: [amount]
     # Seigo adds the credential from its own environment. Agents never see it.
     # secret_refs:
     #   - { name: api, provider: env, ref: MY_API_TOKEN, header: Authorization, format: "Bearer {{secret}}" }
@@ -738,6 +750,9 @@ func (c *Config) Validate() error {
 		if err := validateTargetEffect(name, tgt); err != nil {
 			return err
 		}
+		if err := tgt.validateMCPIdempotency(); err != nil {
+			return fmt.Errorf("target %q: %w", name, err)
+		}
 		if err := validateSecretRefs("target "+name, tgt.SecretRefs); err != nil {
 			return err
 		}
@@ -870,6 +885,20 @@ func validateReconcileConfig(actionName string, rc *ReconcileConfig) error {
 	case "http":
 		if strings.TrimSpace(rc.URL) == "" {
 			return fmt.Errorf("action %q reconcile.url is required for http driver", actionName)
+		}
+		if strings.TrimSpace(rc.JSONField) == "" || strings.TrimSpace(rc.JSONEquals) == "" {
+			return fmt.Errorf("action %q: the http driver needs reconcile.json_field and reconcile.json_equals: a status alone does not prove that the write was made. "+
+				"Name a field of the answer and the value that it has then, for example json_field: status and json_equals: succeeded. "+
+				"A status counts as absent only if absent_status names it, for example absent_status: [404]", actionName)
+		}
+		committed := rc.CommittedStatus
+		if len(committed) == 0 {
+			committed = []int{200}
+		}
+		for _, status := range rc.AbsentStatus {
+			if slices.Contains(committed, status) {
+				return fmt.Errorf("action %q: HTTP %d cannot be in reconcile.absent_status and count as committed (committed_status, by default 200)", actionName, status)
+			}
 		}
 	case "sql", "postgres":
 		if strings.TrimSpace(rc.DSN) == "" && rc.DSNEnv == "" {

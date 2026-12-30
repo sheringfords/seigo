@@ -21,6 +21,7 @@ import (
 	"github.com/sheringfords/seigo/internal/proxy"
 	"github.com/sheringfords/seigo/internal/reconcile"
 	"github.com/sheringfords/seigo/internal/store"
+	"github.com/sheringfords/seigo/internal/testintent"
 	"github.com/sheringfords/seigo/internal/tx"
 )
 
@@ -142,10 +143,11 @@ func TestRound3_H2_H3_H5_H6_Ma_FenceRenewal_DottedShadow_CLIApprove_ProbeRedact_
 			"secretprobe": {Policy: &config.PolicyConfig{Default: config.DefaultAllow},
 				BaseURL: upstream.URL,
 				Reconcile: &config.ReconcileConfig{
-					Driver:     "http",
-					URL:        upstream.URL + "/probe?api_key=SUPERSECRET123",
-					JSONField:  "status",
-					JSONEquals: "committed",
+					Driver:       "http",
+					AbsentStatus: []int{404},
+					URL:          upstream.URL + "/probe?api_key=SUPERSECRET123",
+					JSONField:    "status",
+					JSONEquals:   "committed",
 				},
 			},
 		},
@@ -352,7 +354,7 @@ func TestRound3_Mb_Mc_Md_Me_StrictFloat(t *testing.T) {
 			_, _ = dOutW.Write([]byte(`{"jsonrpc":"2.0","id":2,"result":null}` + "\n"))
 		}
 	}()
-	_ = p.Serve(context.Background(), &cIn, &cOut, dOutR, dInW)
+	_ = p.Serve(context.Background(), testintent.Lines(&cIn), &cOut, dOutR, dInW)
 	_ = dInW.Close()
 	_ = dOutR.Close()
 

@@ -25,6 +25,7 @@ import (
 	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/protocol"
 	"github.com/sheringfords/seigo/internal/store"
+	"github.com/sheringfords/seigo/internal/testintent"
 	seigo "github.com/sheringfords/seigo/sdk/go"
 )
 
@@ -96,6 +97,7 @@ func newDoWorld(t *testing.T, target config.TargetConfig, be store.Backend) *doW
 			w.pass(time.Duration(s) * time.Second)
 			return
 		}
+		testintent.Add(r)
 		w.srv.ServeHTTP(rw, r)
 	}))
 	t.Cleanup(w.ts.Close)

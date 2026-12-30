@@ -88,6 +88,10 @@ type v2Target struct {
 	EffectIdentityWindow string                    `yaml:"effect_identity_window"`
 	ToolEffectIdentity   map[string]IdentityFields `yaml:"tool_effect_identity"`
 	RouteEffectIdentity  map[string]IdentityFields `yaml:"route_effect_identity"`
+
+	AtomicErrors     bool            `yaml:"atomic_errors"`
+	ToolAtomicErrors map[string]bool `yaml:"tool_atomic_errors"`
+	MCPIdempotency   *MCPIdempotency `yaml:"mcp_idempotency"`
 }
 
 // v2Designate is a sum type: exactly one of its fields is set.
@@ -345,6 +349,7 @@ func (t v2Target) compile(where, name string, comp *compilation) (TargetConfig, 
 		AllowTimedAbsentRetry: t.AllowTimedAbsentRetry,
 		MCPPassthroughMethods: t.MCPPassthroughMethods, AgentFeedback: t.AgentFeedback, FenceTokenHeader: t.FenceTokenHeader, TraceContext: t.TraceContext,
 		EffectIdentity: t.EffectIdentity, EffectIdentityWindow: t.EffectIdentityWindow, ToolEffectIdentity: t.ToolEffectIdentity, RouteEffectIdentity: t.RouteEffectIdentity,
+		AtomicErrors: t.AtomicErrors, ToolAtomicErrors: t.ToolAtomicErrors, MCPIdempotency: t.MCPIdempotency,
 		AllowRoutes: AllowList{}, AllowTools: AllowList{},
 	}
 	approvalWhy := "default: an operator decides about every write"

@@ -139,7 +139,7 @@ def problem_vectors():
             assert not own or said == (case["body"]["code"], case["body"]["outcome"], case["body"].get("retryable") is True), (case["name"], said)
         else:
             assert not case["kind"] and got == case["body"], case["name"]
-    assert kinds == {"", "approval", "uncertain", "in_flight", "circuit", "denied", "refused", "other"}, kinds
+    assert kinds == {"", "approval", "uncertain", "in_flight", "circuit", "denied", "refused", "failed", "other"}, kinds
     # An error with a new code, an older server, and a proxy in front of the server.
     for status, headers, body, kind in (
         (500, {"X-Seigo-Status": "500"}, {"code": "new", "outcome": "uncertain"}, "uncertain"),

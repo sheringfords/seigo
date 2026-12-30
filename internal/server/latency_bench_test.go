@@ -21,6 +21,7 @@ import (
 	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/store"
+	"github.com/sheringfords/seigo/internal/testintent"
 )
 
 // samples are measurements and nothing else: no key, run, caller or address ever
@@ -175,6 +176,7 @@ func (g *benchGate) next(method, path string) func() error {
 	r.Header.Set("X-Seigo-Key", "bench-"+strconv.Itoa(benchKeys))
 	return func() error {
 		w := httptest.NewRecorder()
+		testintent.Add(r)
 		g.ServeHTTP(w, r)
 		if w.Code != http.StatusOK {
 			return fmt.Errorf("status %d", w.Code)

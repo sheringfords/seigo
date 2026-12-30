@@ -26,6 +26,7 @@ import (
 	"github.com/sheringfords/seigo/internal/proxy"
 	"github.com/sheringfords/seigo/internal/reconcile"
 	"github.com/sheringfords/seigo/internal/store"
+	"github.com/sheringfords/seigo/internal/testintent"
 )
 
 type recordingDownstream struct {
@@ -104,7 +105,7 @@ func allowlistSessionWith(t *testing.T, down *recordingDownstream, opts proxy.Op
 	done := make(chan struct{})
 	go func() { down.serve(downInR, downOutW); close(done) }()
 	var clientOut strings.Builder
-	if err := p.Serve(t.Context(), strings.NewReader(strings.Join(lines, "\n")+"\n"), &clientOut, downOutR, downInW); err != nil {
+	if err := p.Serve(t.Context(), testintent.Lines(strings.NewReader(strings.Join(lines, "\n")+"\n")), &clientOut, downOutR, downInW); err != nil {
 		t.Fatal(err)
 	}
 	_ = downInW.Close()
@@ -272,8 +273,8 @@ func TestStdioAmbiguousReplyIsNotRetried(t *testing.T) {
 		calls       int
 		detail      string
 	}{
-		{"dedupe", ambiguous, config.TargetConfig{Policy: &config.PolicyConfig{Default: config.DefaultAllow}, Effect: "idempotent", DedupeRetention: "24h"}, nil, 1, protocol.AmbiguousReplyReason},
-		{"dedupe, control", empty, config.TargetConfig{Policy: &config.PolicyConfig{Default: config.DefaultAllow}, Effect: "idempotent", DedupeRetention: "24h"}, nil, 2, ""},
+		{"dedupe", ambiguous, config.TargetConfig{Policy: &config.PolicyConfig{Default: config.DefaultAllow}, Effect: "idempotent", MCPIdempotency: &config.MCPIdempotency{Key: "_meta.idempotency-key", Supported: true}, DedupeRetention: "24h"}, nil, 1, protocol.AmbiguousReplyReason},
+		{"dedupe, control", empty, config.TargetConfig{Policy: &config.PolicyConfig{Default: config.DefaultAllow}, Effect: "idempotent", MCPIdempotency: &config.MCPIdempotency{Key: "_meta.idempotency-key", Supported: true}, DedupeRetention: "24h"}, nil, 2, ""},
 		// The probe's own refusal is told apart from the quiescence window by what
 		// is recorded; the agent gets the same directive for both.
 		{"probe absent", ambiguous, config.TargetConfig{Policy: &config.PolicyConfig{Default: config.DefaultAllow}, Effect: "compensatable"}, map[string]reconcile.Driver{"pay": fixedProbe(reconcile.VerdictConfirmedAbsent)}, 1, "the target's reply was ambiguous"},

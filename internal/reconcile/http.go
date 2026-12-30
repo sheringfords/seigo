@@ -195,12 +195,9 @@ func (d *HTTPDriver) Probe(ctx context.Context, req ProbeRequest) ProbeResult {
 	if len(committedCodes) == 0 {
 		committedCodes = []int{http.StatusOK}
 	}
-	absentCodes := d.AbsentStatus
-	if len(absentCodes) == 0 {
-		absentCodes = []int{http.StatusNotFound}
-	}
-
-	if slices.Contains(absentCodes, resp.StatusCode) {
+	// A 404 can come from a gateway, a wrong path or a target that is not ready, so
+	// only a status that the operator named says that the write is absent.
+	if slices.Contains(d.AbsentStatus, resp.StatusCode) {
 		return ProbeResult{
 			Verdict:    VerdictConfirmedAbsent,
 			Driver:     d.Name(),
@@ -220,12 +217,13 @@ func (d *HTTPDriver) Probe(ctx context.Context, req ProbeRequest) ProbeResult {
 		}
 	}
 
-	// Status matched committedCodes. If no JSON field assertion is configured, commit is confirmed.
-	if strings.TrimSpace(d.JSONField) == "" {
+	// The status says that the page exists. That this write is on it, only the body can
+	// say.
+	if strings.TrimSpace(d.JSONField) == "" || strings.TrimSpace(d.JSONEquals) == "" {
 		return ProbeResult{
-			Verdict:    VerdictConfirmedCommitted,
+			Verdict:    VerdictInconclusive,
 			Driver:     d.Name(),
-			Reason:     fmt.Sprintf("GET %s returned HTTP %d (confirmed committed)", renderedURL, resp.StatusCode),
+			Reason:     fmt.Sprintf("GET %s returned HTTP %d, which proves nothing without json_field and json_equals", renderedURL, resp.StatusCode),
 			Evidence:   evidence,
 			DurationMS: durMS,
 		}

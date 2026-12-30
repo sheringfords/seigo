@@ -89,7 +89,9 @@ const (
 	HeaderSettlementWarning = "X-Seigo-Settlement-Warning"
 	NotRecorded             = "not_recorded"
 	HeaderDeduplicated      = "X-Seigo-Deduplicated"
-	HeaderReconciled        = "X-Seigo-Reconciled"
+	// HeaderDuplicateOf goes with HeaderDeduplicated and names the run whose answer this is.
+	HeaderDuplicateOf = "X-Seigo-Duplicate-Of"
+	HeaderReconciled  = "X-Seigo-Reconciled"
 
 	// MCP Streamable-HTTP transport headers that proxies and shims must
 	// preserve end to end.

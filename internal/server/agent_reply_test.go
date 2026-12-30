@@ -12,6 +12,7 @@ import (
 
 	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/store"
+	"github.com/sheringfords/seigo/internal/testintent"
 )
 
 // framedEnv is a server with one MCP target whose answer the test chooses.
@@ -91,7 +92,7 @@ func (e *framedEnv) do(method, path, accept, token, body string) framed {
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", accept)
 	req.Header.Set("Authorization", "Bearer "+token)
-	resp, err := e.ts.Client().Do(req)
+	resp, err := testintent.Do(e.ts.Client(), req)
 	if err != nil {
 		e.t.Fatal(err)
 	}
@@ -117,7 +118,7 @@ func toolCall(id, tool, args, meta string) string {
 // TestMCPAnswersAreFramed: whatever Seigo itself answers on /mcp is a JSON-RPC
 // response to the request's id.
 func TestMCPAnswersAreFramed(t *testing.T) {
-	e := newFramedEnv(t, config.TargetConfig{Policy: &config.PolicyConfig{Default: config.DefaultAllow,
+	e := newFramedEnv(t, config.TargetConfig{ToolEffectIdentity: map[string]config.IdentityFields{"pay": {"amount"}}, Policy: &config.PolicyConfig{Default: config.DefaultAllow,
 		DenyIf: config.StringList{"amount > 1000"}, RequireApprovalIf: config.StringList{"amount > 100"}}})
 	if f := e.do("POST", "/mcp/svc", streamable, "agent-test-token", `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`); f.status != 200 || f.h.Get("X-Seigo-Status") != "" || f.h.Get("X-Seigo-Answered-By") != "target" {
 		t.Fatalf("tools/list: %d %s", f.status, f.raw)
@@ -226,7 +227,7 @@ func TestMCPReplayAnswersTheNewID(t *testing.T) {
 // TestMCPTargetErrorPage: an error page of the target reaches the client as the
 // text of a tool result.
 func TestMCPTargetErrorPage(t *testing.T) {
-	e := newFramedEnv(t, config.TargetConfig{Policy: &config.PolicyConfig{Default: config.DefaultAllow}})
+	e := newFramedEnv(t, config.TargetConfig{AtomicErrors: true, Policy: &config.PolicyConfig{Default: config.DefaultAllow}})
 	e.answer = func(w http.ResponseWriter, _ string) { http.Error(w, "<h1>no such account</h1>", 404) }
 	f := e.call("3", `{"n":1}`)
 	if f.status != 200 || string(f.msg.ID) != "3" || f.msg.Result == nil || f.msg.Result.Data.Seigo.Code != "target_failed" ||
@@ -240,15 +241,28 @@ func TestMCPTargetErrorPage(t *testing.T) {
 }
 
 // TestMCPOccurrenceChain: identical calls are separate intents only when the
-// harness numbers them, and only one after the other.
+// harness numbers them, and only one after the other. The second has the declared
+// identity of the first, so a person looks at it.
 func TestMCPOccurrenceChain(t *testing.T) {
-	e := newFramedEnv(t, config.TargetConfig{Policy: &config.PolicyConfig{Default: config.DefaultAllow}})
+	e := newFramedEnv(t, config.TargetConfig{Policy: &config.PolicyConfig{Default: config.DefaultAllow}, EffectIdentity: config.IdentityFields{"n"}})
 	nth := func(args string, n int) framed {
 		return e.do("POST", "/mcp/svc", streamable, "agent-test-token", toolCall("1", "pay", args, fmt.Sprintf(`{"io.seigo/occurrence":%d}`, n)))
 	}
-	for _, step := range []struct{ n, sent int }{{1, 1}, {1, 1}, {2, 2}, {2, 2}, {3, 3}, {1, 3}} {
-		if f := nth(`{"n":1}`, step.n); f.msg.Result == nil || f.msg.Result.IsError || e.calls.Load() != int64(step.sent) {
+	for _, step := range []struct {
+		n, sent int
+		code    string
+	}{{1, 1, ""}, {1, 1, "duplicate_call"}, {3, 1, "occurrence_gap"}, {2, 2, "approval_required"}, {2, 2, ""}, {3, 3, "approval_required"}, {1, 3, "duplicate_call"}} {
+		f := nth(`{"n":1}`, step.n)
+		if f.msg.Result == nil || f.msg.Result.Data.Seigo.Code != step.code {
 			t.Fatalf("occurrence %d: %d sent, %s", step.n, e.calls.Load(), f.raw)
+		}
+		if step.code == "approval_required" {
+			if st, _, raw := v07Request(t, e.ts.Client(), e.ts.URL, "POST", "/v1/runs/"+f.h.Get("X-Seigo-Run-Id")+"/approve", "operator-test-token", map[string]any{}, nil); st != 200 {
+				t.Fatalf("approve %d: %d %s", step.n, st, raw)
+			}
+		}
+		if e.calls.Load() != int64(step.sent) {
+			t.Fatalf("occurrence %d: %d sent", step.n, e.calls.Load())
 		}
 	}
 	e.answer = func(w http.ResponseWriter, _ string) { w.WriteHeader(503) }
@@ -261,7 +275,7 @@ func TestMCPOccurrenceChain(t *testing.T) {
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer agent-test-token")
 	req.Header.Set("X-Seigo-Key", "k1")
-	resp, err := e.ts.Client().Do(req)
+	resp, err := testintent.Do(e.ts.Client(), req)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -292,7 +306,7 @@ func TestMCPNearDuplicateIsHeld(t *testing.T) {
 // the first attempt may have had its effect.
 func TestRefusedRetryTellsNoRule(t *testing.T) {
 	for _, path := range []string{"/proxy/svc/pay", "/mcp/svc"} {
-		e := newFramedEnv(t, config.TargetConfig{Policy: &config.PolicyConfig{Default: config.DefaultAllow}, Effect: "idempotent", DedupeRetention: "24h"})
+		e := newFramedEnv(t, config.TargetConfig{Policy: &config.PolicyConfig{Default: config.DefaultAllow}, Effect: "idempotent", MCPIdempotency: &config.MCPIdempotency{Key: "_meta.idempotency-key", Supported: true}, DedupeRetention: "24h"})
 		e.answer = func(w http.ResponseWriter, _ string) { w.WriteHeader(503) }
 		body := `{"amount":5000}`
 		if path == "/mcp/svc" {

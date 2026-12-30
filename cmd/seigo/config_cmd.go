@@ -52,11 +52,11 @@ func runConfigCmd(args []string, stdout, stderr io.Writer) int {
 		path = files[0]
 	}
 	e, err := config.Explain(path)
+	var loaded *config.Config
 	if err == nil {
 		// What seigo serve checks besides.
-		var c *config.Config
-		if c, err = config.Load(path); err == nil {
-			err = server.CheckLabels(c)
+		if loaded, err = config.Load(path); err == nil {
+			err = server.CheckLabels(loaded)
 		}
 	}
 	if err != nil {
@@ -70,6 +70,7 @@ func runConfigCmd(args []string, stdout, stderr io.Writer) int {
 	switch {
 	case args[0] == "check":
 		fmt.Fprintf(stdout, "OK    %s (version %d, %d targets, %d agents)\n", path, e.Version, len(e.Targets), len(e.Agents))
+		noteKeys(loaded, stdout)
 	case *asYAML:
 		fmt.Fprint(stdout, e.Effective)
 	case *asJSON:
@@ -147,6 +148,7 @@ func explain(w io.Writer, e *config.Explanation) {
 			p("    MCP tools: %s\n", list(t.Tools, ""))
 		}
 		p("    approval:  %s\n", t.Approval)
+		p("    intent:    %s\n", t.Intent)
 		if len(t.DenyIf) > 0 {
 			p("    denied if: %s\n", strings.Join(t.DenyIf, " or "))
 		}

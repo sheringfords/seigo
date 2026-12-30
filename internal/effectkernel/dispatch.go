@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/sheringfords/seigo/internal/admission"
+	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/feedback"
 	"github.com/sheringfords/seigo/internal/guard"
 	"github.com/sheringfords/seigo/internal/logging"
@@ -86,6 +87,10 @@ func (k *Kernel) dispatch(ctx context.Context, run store.RunRecord, claim *permi
 	return out
 }
 
+// NotAtomic ends the reason of a run whose target answered with an error and does not
+// declare atomic_errors.
+const NotAtomic = "; it may have done part of the call, because the target does not declare atomic_errors"
+
 // afterCall is for everything that is written about a call once it is over. The caller
 // may have left.
 func afterCall(ctx context.Context) (context.Context, context.CancelFunc) {
@@ -96,6 +101,10 @@ func afterCall(ctx context.Context) (context.Context, context.CancelFunc) {
 func (k *Kernel) settle(ctx context.Context, run store.RunRecord, t Terms, b *Budget, rep Report) Outcome {
 	ctx, cancel := afterCall(ctx)
 	defer cancel()
+	if rep.State == store.StateFailed && run.DispatchGeneration > 1 && config.RulesFor(t.Effect).RetryWithoutProbe {
+		// This attempt changed nothing. Nobody asked what became of the one before it.
+		rep.State, rep.Reason = store.StateUncertain, rep.Reason+" (an earlier attempt may have taken effect)"
+	}
 	run.State, run.ExitCode, run.TargetOutput, run.VerifyOutput, run.ErrorSummary = rep.State, rep.ExitCode, rep.Output, rep.VerifyOutput, rep.Reason
 	run.DispatchPID, run.UpdatedAt = 0, k.stamp()
 	var evs []proof.Event

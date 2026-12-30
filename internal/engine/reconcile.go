@@ -102,13 +102,17 @@ func (e *Engine) Reconcile(ctx context.Context, req ReconcileRequest) (*store.Ru
 		return nil, fmt.Errorf("%w: run %s is in state %s", ErrNotReconcilable, run.ID, run.State)
 	}
 
+	if req.Generation != 0 && req.Generation != run.DispatchGeneration || req.UpdatedAt != "" && req.UpdatedAt != run.UpdatedAt {
+		return nil, fmt.Errorf("%w (run %s is at generation %d, updated at %s)", store.ErrRunChanged, run.ID, run.DispatchGeneration, run.UpdatedAt)
+	}
+
 	if disp != DispositionSucceeded {
 		if err := e.Quiescent(ctx, run); err != nil {
 			return nil, err
 		}
 	}
 
-	now := e.nowUTC()
+	now, seenAt := e.nowUTC(), run.UpdatedAt
 	run.State = StateReconciled
 	run.ReconciliationDisposition = disp
 	run.ReconciliationReason = reason
@@ -116,7 +120,7 @@ func (e *Engine) Reconcile(ctx context.Context, req ReconcileRequest) (*store.Ru
 	run.ReconciledAt = now
 	run.UpdatedAt = now
 
-	if err := e.Store.Reconcile(ctx, e.Identity, *run, proof.Event{
+	if err := e.Store.Reconcile(ctx, e.Identity, *run, seenAt, proof.Event{
 		RunID:          run.ID,
 		ActionName:     run.ActionName,
 		IdempotencyKey: run.IdempotencyKey,

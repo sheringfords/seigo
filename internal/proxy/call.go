@@ -8,6 +8,7 @@ import (
 
 	"github.com/sheringfords/seigo/internal/admission"
 	"github.com/sheringfords/seigo/internal/concurrency"
+	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/effectkernel"
 	"github.com/sheringfords/seigo/internal/epoch"
 	"github.com/sheringfords/seigo/internal/feedback"
@@ -43,6 +44,8 @@ type toolSurface struct {
 	params toolCallParams
 	line   []byte // the call as the client wrote it
 	send   roundTripper
+	// derived says that the caller gave no key, so an equal call can be a new intent.
+	derived bool
 
 	args   map[string]any
 	reply  rpcMessage // of the downstream server, if it was asked
@@ -60,25 +63,34 @@ func (s *toolSurface) Propose(ctx context.Context) *effectkernel.Proposal {
 	if p.cfg != nil && p.cfg.Shadow.ExclusiveTarget(p.scope) {
 		return s.refuse(map[string]any{"error": "shadow_only"})
 	}
+	if effect, _, _, _ := p.effectRules(params.Name, "mcp:"+p.scope+":"+params.Name); effect == config.EffectIdempotent {
+		if _, ok := p.scopeTarget().KeyPlaceFor(params.Name); !ok {
+			return s.refuse(map[string]any{"error": feedback.CodeKeyNotCarried})
+		}
+	}
 	invalid := func(err error) *effectkernel.Proposal {
 		return s.refuse(map[string]any{"error": feedback.CodeInvalidRequest, "detail": err.Error()})
 	}
-	// RFC-006 derived key, the same as on the HTTP-MCP route. A run admitted
-	// under the pre-v1 key is still found.
-	keyInput := protocol.KeyInput{
-		Principal: p.principal, Target: "mcp:" + p.scope, Tool: params.Name, Arguments: params.Arguments, LegacyScope: p.scope,
-		Occurrence: params.occurrence,
-	}
-	resolved, err := protocol.ResolveKey(ctx, keyInput, p.runExists)
-	if errors.Is(err, protocol.ErrInvalidKeyInput) {
+	// RFC-006: the caller names its intent, or the operator said how to tell one from
+	// the call.
+	effectID, _ := p.effectIdentity(params.Name, "mcp:"+p.scope+":"+params.Name)
+	resolved, derived, err := p.intent(ctx, params, effectID)
+	switch {
+	case errors.Is(err, admission.ErrIntentKeyRequired):
+		return s.refuse(map[string]any{"error": feedback.CodeIntentKeyRequired})
+	case errors.Is(err, errKeyAndOccurrence):
+		return s.refuse(map[string]any{"error": feedback.CodeInvalidOccurrence})
+	case errors.Is(err, protocol.ErrInvalidKeyInput):
 		return invalid(err)
-	}
-	if err != nil {
+	case err != nil:
 		return s.refuse(map[string]any{"error": fmt.Sprintf("compute canonical operation identity: %v", err)})
 	}
+	s.derived = derived
 	keySource := "canonical_mcp"
 	if resolved.Legacy {
 		keySource = "legacy_mcp"
+	} else if !derived {
+		keySource = "explicit"
 	}
 	canonArgs, err := identity.CanonicalArgsJSON(params.Arguments)
 	if err != nil {
@@ -102,8 +114,8 @@ func (s *toolSurface) Propose(ctx context.Context) *effectkernel.Proposal {
 			return invalid(err)
 		}
 	}
-	if !resolved.Existing {
-		if refusal := p.gateNewCall(ctx, s.reqID, keyInput); refusal != nil {
+	if resolved.Run == nil {
+		if refusal := p.gateNewCall(ctx, s.reqID, params, resolved.Previous); refusal != nil {
 			s.answer = *refusal
 			return nil
 		}
@@ -136,7 +148,10 @@ func (s *toolSurface) Propose(ctx context.Context) *effectkernel.Proposal {
 			State: store.StatePending, CommandRendered: "mcp tools/call " + params.Name, SemanticSnapshot: snapshot, CreatedAt: now, UpdatedAt: now},
 		Match: func(_ context.Context, run store.RunRecord) error {
 			if run.ActionName == action {
-				return nil
+				if derived || p.sameCall(params, run) {
+					return nil
+				}
+				return &admission.Refusal{Code: "idempotency_conflict", Detail: "the operation key was used for other arguments of the tool"}
 			}
 			// The key is shared with the HTTP-MCP route: the same call to a
 			// target of the same name there. Its outcome is not this one's.
@@ -167,7 +182,7 @@ func (s *toolSurface) approved(ctx context.Context, run store.RunRecord) (*effec
 }
 
 // Render implements effectkernel.Surface.
-func (s *toolSurface) Render(_ context.Context, out effectkernel.Outcome) {
+func (s *toolSurface) Render(ctx context.Context, out effectkernel.Outcome) {
 	run := out.Run
 	fail := func(body map[string]any) { s.answer = toolErrorResponse(s.reqID, body) }
 	switch out.Kind {
@@ -179,7 +194,7 @@ func (s *toolSurface) Render(_ context.Context, out effectkernel.Outcome) {
 		fail(map[string]any{"error": feedback.CodeOutcomeUnknown, "run_id": run.ID, "operation_key": run.IdempotencyKey, "state": run.State,
 			"detail": "External effect is UNCERTAIN; blind replay is blocked until reconciled."})
 	case effectkernel.Settled, effectkernel.Reconciled:
-		s.replay(run)
+		s.replay(ctx, run)
 	case effectkernel.Held:
 		body := map[string]any{}
 		if !out.Repeated {
@@ -240,7 +255,23 @@ func blockedBody(out effectkernel.Outcome) map[string]any {
 }
 
 // replay answers with the outcome of a run that is over.
-func (s *toolSurface) replay(run store.RunRecord) {
+func (s *toolSurface) replay(ctx context.Context, run store.RunRecord) {
+	if s.derived && run.State != store.StateReconciled && feedback.RefusedBefore(run) == "" {
+		asked, err := admission.ToldToAskAgain(ctx, s.p.store, run)
+		if err != nil {
+			s.answer = toolErrorResponse(s.reqID, map[string]any{"error": err.Error(), "run_id": run.ID})
+			return
+		}
+		if !asked {
+			s.answer = duplicateResponse(s.reqID, run)
+			return
+		}
+	}
+	defer func() {
+		if marked, ok := feedback.MarkResult(s.answer.Result, run.ID); ok {
+			s.answer.Result = marked
+		}
+	}()
 	switch {
 	case run.State == store.StateFailed:
 		s.answer = s.p.replayFailed(s.reqID, run, s.params)
@@ -296,7 +327,7 @@ func (c *toolCall) Gate(ctx context.Context, run store.RunRecord) *admission.Ref
 
 // Send implements effectkernel.Call. Only an answer that can be read in one way
 // says what became of the call.
-func (c *toolCall) Send(ctx context.Context, _ store.RunRecord, _ *concurrency.FenceToken) effectkernel.Report {
+func (c *toolCall) Send(ctx context.Context, run store.RunRecord, _ *concurrency.FenceToken) effectkernel.Report {
 	tool := c.params.Name
 	said := func(state, what, summary string) effectkernel.Report {
 		return effectkernel.Report{State: state, Actor: downstreamActor, Reason: summary,
@@ -305,11 +336,26 @@ func (c *toolCall) Send(ctx context.Context, _ store.RunRecord, _ *concurrency.F
 	unknown := func(format string, a ...any) effectkernel.Report {
 		return said(store.StateUncertain, proof.EventTargetReported, fmt.Sprintf(format, a...))
 	}
+	target := c.p.scopeTarget()
+	// An error says that the call failed, not that it changed nothing: the server may
+	// have stopped halfway.
 	failed := func(output []byte, format string, a ...any) effectkernel.Report {
-		return effectkernel.Report{State: store.StateFailed, Actor: downstreamActor, Output: string(output), Reason: fmt.Sprintf(format, a...)}
+		rep := effectkernel.Report{State: store.StateFailed, Actor: downstreamActor, Output: string(output), Reason: fmt.Sprintf(format, a...)}
+		if !target.AtomicErrorsFor(tool) {
+			rep.State, rep.Reason = store.StateUncertain, rep.Reason+effectkernel.NotAtomic
+		}
+		return rep
 	}
 
-	line, err := c.send(ctx, c.reqID, c.line)
+	var place *protocol.KeyPlace
+	if at, ok := target.KeyPlaceFor(tool); ok {
+		place = &at
+	}
+	call, err := protocol.CarryKey(c.line, place, run.IdempotencyKey)
+	if err != nil {
+		return unknown("the key could not be put into the call: %v", err)
+	}
+	line, err := c.send(ctx, c.reqID, call)
 	if err != nil {
 		return unknown("downstream MCP failure mid-call: %v", err)
 	}

@@ -35,6 +35,7 @@ func TestStalledWorkerIsFencedOutInSimulation(t *testing.T) {
 					if !written {
 						w.WriteHeader(http.StatusNotFound)
 					}
+					_, _ = io.WriteString(w, `{"status":"committed"}`)
 					return
 				}
 				calls++
@@ -55,7 +56,7 @@ func TestStalledWorkerIsFencedOutInSimulation(t *testing.T) {
 			}
 			defer func() { _ = st.Close() }()
 			const base = "http://dst-target.internal"
-			probe := config.ReconcileConfig{Driver: "http", URL: base + "/v1/status/{{.idempotency_key}}", CommittedStatus: []int{200}, AbsentStatus: []int{404}}
+			probe := config.ReconcileConfig{Driver: "http", JSONField: "status", JSONEquals: "committed", URL: base + "/v1/status/{{.idempotency_key}}", CommittedStatus: []int{200}, AbsentStatus: []int{404}}
 			cfg := &config.Config{Version: 1, Targets: map[string]config.TargetConfig{"pay": {
 				BaseURL: base, Policy: &config.PolicyConfig{Default: config.DefaultAllow}, Effect: "compensatable", AllowTimedAbsentRetry: true, Reconcile: &probe,
 				Timeouts: config.Timeouts{AttemptTimeout: attempt.String(), HeartbeatTimeout: heartbeat.String()},
@@ -66,7 +67,7 @@ func TestStalledWorkerIsFencedOutInSimulation(t *testing.T) {
 			life := func(name string) *server.Server {
 				return server.New(server.Options{InsecureLocalDev: true, Config: cfg, Store: st, Identity: env.Identity, HTTPClient: env.HTTP, OwnerID: name, Now: env.Clock.Now,
 					NewRunID: func() string { return fmt.Sprintf("run_%016x", env.RNG.Uint64()) },
-					Drivers:  map[string]reconcile.Driver{"pay": &reconcile.HTTPDriver{URL: probe.URL, CommittedStatus: probe.CommittedStatus, AbsentStatus: probe.AbsentStatus, Timeout: time.Second, Client: env.HTTP}}})
+					Drivers:  map[string]reconcile.Driver{"pay": &reconcile.HTTPDriver{URL: probe.URL, JSONField: probe.JSONField, JSONEquals: probe.JSONEquals, CommittedStatus: probe.CommittedStatus, AbsentStatus: probe.AbsentStatus, Timeout: time.Second, Client: env.HTTP}}})
 			}
 			first, second := life("first"), life("second")
 			do := func(s *server.Server, path, body string) int {

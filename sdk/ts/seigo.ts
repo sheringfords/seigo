@@ -161,6 +161,12 @@ export class SeigoClient {
     return { status: res.status, headers: res.headers, data };
   }
 
+  /**
+   * Send one write. `opts.key` names it: a retry sends the same key, a second write another
+   * one. A call without a key is refused, unless the server declares effect_identity for the
+   * target. Then a repeat throws a SeigoError with the code "duplicate_call" and the first
+   * answer in `payload`.
+   */
   async proxyPost(
     target: string,
     path: string,
@@ -230,15 +236,21 @@ export class SeigoClient {
   }
 }
 
+/**
+ * Wrap a tool so that its payload goes through Seigo. `key` gets the arguments of the tool
+ * and returns the name of this one write, such as an order number. Without it the server has
+ * to declare effect_identity for the target, or it refuses the call.
+ */
 export function seigoGuard<TArgs extends unknown[]>(
   client: SeigoClient,
   target: string,
   path: string,
   buildPayload: (...args: TArgs) => Promise<Record<string, unknown>> | Record<string, unknown>,
+  key?: (...args: TArgs) => string,
 ): (...args: TArgs) => Promise<Record<string, unknown>> {
   return async (...args: TArgs) => {
     const payload = await buildPayload(...args);
-    return client.proxyPost(target, path, payload);
+    return client.proxyPost(target, path, payload, key ? { key: key(...args) } : undefined);
   };
 }
 

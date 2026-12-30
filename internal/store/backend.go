@@ -104,7 +104,10 @@ type Backend interface {
 	ReserveRate(ctx context.Context, l model.RateLimit, now time.Time) (used int, ok bool, err error)
 	CountOpenUncertain(ctx context.Context, actionName string) (int, error)
 	AppendEvent(ctx context.Context, id *proof.Identity, ev proof.Event) (proof.Event, error)
-	Reconcile(ctx context.Context, id *proof.Identity, r RunRecord, ev proof.Event) error
+	// Reconcile settles an UNCERTAIN run as an operator decided. The decision is about
+	// the run as it was read: under the generation of r, and last changed at seenAt. It
+	// fails with ErrRunChanged, and changes nothing, if either is different by now.
+	Reconcile(ctx context.Context, id *proof.Identity, r RunRecord, seenAt string, ev proof.Event) error
 	// AutoReconcile settles an UNCERTAIN run under the generation of r. It also stores
 	// the answer of the target in r, which can have arrived after the run became
 	// UNCERTAIN.

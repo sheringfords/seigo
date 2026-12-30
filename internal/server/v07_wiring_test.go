@@ -21,6 +21,7 @@ import (
 	"github.com/sheringfords/seigo/internal/notify"
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/store"
+	"github.com/sheringfords/seigo/internal/testintent"
 )
 
 func v07Server(t *testing.T, opts Options) *Server {
@@ -84,7 +85,7 @@ func v07Request(t *testing.T, client *http.Client, base, method, path, token str
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
-	resp, err := client.Do(req)
+	resp, err := testintent.Do(client, req)
 	if err != nil {
 		t.Fatal(err)
 	}

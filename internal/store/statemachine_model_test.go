@@ -18,6 +18,7 @@ const (
 	mRuns    = 2
 	mWorkers = 2
 	mSteps   = 2
+	mIntents = 2
 	noneIdx  = -1
 	noTerm   = 255
 )
@@ -91,12 +92,29 @@ type kstate struct {
 	over                                                          [mRuns]bool // only the database knows it
 	compSent, compInflight, compLate                              [mSteps]bool
 	fence                                                         int8
+
+	// Of the intents. Without any they stay as they are.
+	runOf   [mIntents]int8
+	told    [mIntents]uint8
+	opened  [mIntents]bool
+	current int8
 }
+
+// What the caller of an intent was told (TLA Told).
+const (
+	tNothing uint8 = iota
+	tAnswer
+	tDuplicate
+)
 
 type kparams struct {
 	maxRetries, rateLimit, maxGen uint8
+	workers                       int         // how many of the mWorkers there are; 0: all
 	steps                         int         // how many of the mSteps can be bound to a run
 	dedupe                        [mRuns]bool // TLA DedupeRuns
+	atomic                        [mRuns]bool // TLA AtomicRuns
+	intents                       int         // how many of the mIntents there are; 0: every run is wanted
+	derived                       [mIntents]bool
 
 	// Mutations (non-vacuity tests only): each re-introduces one bug the
 	// Round 5 TLC review found, and the checker must report it.
@@ -112,6 +130,10 @@ type kparams struct {
 	mutSendAfterExpiry         bool // Send on the clock of the worker
 	mutUnusedIgnoresSent       bool // ClaimUnused without looking at sent
 	mutLateSuccessIsAnyAnswer  bool // LateSuccess for a request without a success
+	mutErrorMeansNothing       bool // ReportFailure for a target that is not atomic
+	mutErrorOfTheRetry         bool // ReportFailure although nobody asked about the attempt before
+	mutSilentReplay            bool // Answer tells a duplicate the answer as its own
+	mutOpenScopeEnds           bool // ScopeEnds while the run is open
 }
 
 func (s *kstate) cas(r int, from, to uint8) bool {
@@ -199,9 +221,14 @@ func (s *kstate) mayRepeat(r int, p kparams) bool {
 	return !s.shown(r) && s.quiet(r)
 }
 
+// wanted mirrors TLA Wanted(r).
+func (s *kstate) wanted(r int, p kparams) bool {
+	return p.intents == 0 || slices.Contains(s.runOf[:p.intents], int8(r))
+}
+
 // settled mirrors TLA Settled(r) (the Terminated stutter step's guard).
-func (s *kstate) settled(r int) bool {
-	return IsTerminal(mStates[s.st[r]]) && s.quiescent(r)
+func (s *kstate) settled(r int, p kparams) bool {
+	return IsTerminal(mStates[s.st[r]]) && s.quiescent(r) || !s.wanted(r, p)
 }
 
 // stepSettled mirrors TLA StepSettled(s).
@@ -244,16 +271,16 @@ func successors(s kstate, p kparams) []kstate {
 	}
 	for r := 0; r < mRuns; r++ {
 		r := r
-		try(func(n *kstate) bool { return !n.policyOK[r] && n.cas(r, sPending, sFailed) }) // PolicyDeny
-		try(func(n *kstate) bool {                                                         // Admit
-			if n.st[r] != sPending || !n.policyOK[r] || n.admitted[r] || n.admittedCount() >= p.rateLimit {
+		try(func(n *kstate) bool { return n.wanted(r, p) && !n.policyOK[r] && n.cas(r, sPending, sFailed) }) // PolicyDeny
+		try(func(n *kstate) bool {                                                                           // Admit
+			if !n.wanted(r, p) || n.st[r] != sPending || !n.policyOK[r] || n.admitted[r] || n.admittedCount() >= p.rateLimit {
 				return false
 			}
 			n.admitted[r] = true
 			return true
 		})
 		try(func(n *kstate) bool { // RateLimited
-			return n.policyOK[r] && !n.admitted[r] && n.admittedCount() >= p.rateLimit && n.cas(r, sPending, sFailed)
+			return n.wanted(r, p) && n.policyOK[r] && !n.admitted[r] && n.admittedCount() >= p.rateLimit && n.cas(r, sPending, sFailed)
 		})
 		for _, from := range []uint8{sPending, sRetryable} { // RequestApproval
 			from := from
@@ -298,6 +325,16 @@ func successors(s kstate, p kparams) []kstate {
 				}
 				n.inflight[r] = 0
 				n.outcome[r] = oc
+				return true
+			})
+		}
+		if !p.atomic[r] {
+			try(func(n *kstate) bool { // Reject by a target that did the effect all the same
+				if n.inflight[r] == 0 {
+					return false
+				}
+				n.land(r, p)
+				n.inflight[r], n.outcome[r] = 0, oRejected
 				return true
 			})
 		}
@@ -389,7 +426,7 @@ func successors(s kstate, p kparams) []kstate {
 			n.releaseFence(r)
 			return true
 		})
-		for w := 0; w < mWorkers; w++ {
+		for w := 0; w < mWorkers && (p.workers == 0 || w < p.workers); w++ {
 			w := w
 			for _, from := range []uint8{sPending, sRetryable, sAwaiting} { // Claim
 				from := from
@@ -430,6 +467,9 @@ func successors(s kstate, p kparams) []kstate {
 				})
 			}
 			try(func(n *kstate) bool { // ReportFailure
+				if !p.atomic[r] && !p.mutErrorMeansNothing || n.gen[r] > 1 && p.dedupe[r] && !p.mutErrorOfTheRetry {
+					return false
+				}
 				if !fenced(n) || n.outcome[r] != oRejected || !n.cas(r, sDisp, sFailed) {
 					return false
 				}
@@ -554,6 +594,45 @@ func successors(s kstate, p kparams) []kstate {
 			return true
 		})
 	}
+	for i := 0; i < p.intents; i++ {
+		i := i
+		if s.runOf[i] == noneIdx { // Ask
+			if p.derived[i] && s.current != noneIdx {
+				try(func(n *kstate) bool { n.runOf[i] = n.current; return true })
+			} else {
+				for r := 0; r < mRuns; r++ {
+					r := r
+					try(func(n *kstate) bool {
+						if slices.Contains(n.runOf[:], int8(r)) {
+							return false
+						}
+						n.runOf[i], n.opened[i] = int8(r), true
+						if p.derived[i] {
+							n.current = int8(r)
+						}
+						return true
+					})
+				}
+			}
+		}
+		try(func(n *kstate) bool { // Answer
+			if n.runOf[i] == noneIdx || n.told[i] != tNothing || !IsTerminal(mStates[n.st[n.runOf[i]]]) {
+				return false
+			}
+			n.told[i] = tDuplicate
+			if n.opened[i] || p.mutSilentReplay {
+				n.told[i] = tAnswer
+			}
+			return true
+		})
+	}
+	try(func(n *kstate) bool { // ScopeEnds
+		if n.current == noneIdx || !IsTerminal(mStates[n.st[n.current]]) && !p.mutOpenScopeEnds {
+			return false
+		}
+		n.current = noneIdx
+		return true
+	})
 	return out
 }
 
@@ -574,6 +653,26 @@ func checkInvariants(s kstate, p kparams) error {
 		for j := range i {
 			if by != noneIdx && by == s.stepRun[j] && !p.mutRunBacksTwoSteps {
 				return fmt.Errorf("StepRunInjective violated for steps %d and %d", j, i)
+			}
+		}
+	}
+	for i := 0; i < p.intents; i++ {
+		r := s.runOf[i]
+		if r == noneIdx {
+			continue
+		}
+		if p.derived[i] && !IsTerminal(mStates[s.st[r]]) && s.current != r {
+			return fmt.Errorf("OpenRunKeepsItsKey violated for intent %d", i)
+		}
+		for j := 0; j < p.intents; j++ {
+			if i == j || s.runOf[j] != r {
+				continue
+			}
+			if s.told[i] == tAnswer && s.told[j] == tAnswer {
+				return fmt.Errorf("NoSilentReplay violated for intents %d and %d", i, j)
+			}
+			if !p.derived[i] {
+				return fmt.Errorf("ExplicitKeyIsOwn violated for intents %d and %d", i, j)
 			}
 		}
 	}
@@ -606,8 +705,8 @@ func checkInvariants(s kstate, p kparams) error {
 				return fmt.Errorf("SoundDisposition: run %d CONFIRMED_PRESENT but nothing applied", r)
 			}
 		}
-		if s.st[r] == sFailed && s.gen[r] <= 1 && (s.applied[r] != 0 || !s.quiescent(r)) {
-			return fmt.Errorf("FailedFirstIsHarmless violated for run %d", r)
+		if s.st[r] == sFailed && (s.applied[r] != 0 || !s.quiescent(r)) {
+			return fmt.Errorf("FailedIsHarmless violated for run %d", r)
 		}
 		if (s.disp[r] != dNone) != (s.st[r] == sRecon) {
 			return fmt.Errorf("SoundDisposition: run %d disposition/state mismatch", r)
@@ -672,7 +771,10 @@ func exploreKernelModelErr(p kparams) (int, map[string]bool, error) {
 	var inits []kstate
 	for mask := 0; mask < 1<<(2*mRuns); mask++ {
 		var s kstate
-		s.fence = noneIdx
+		s.fence, s.current = noneIdx, noneIdx
+		for i := range s.runOf {
+			s.runOf[i] = noneIdx
+		}
 		for i := range s.stepRun {
 			s.stepRun[i] = noneIdx
 		}
@@ -706,8 +808,13 @@ func exploreKernelModelErr(p kparams) (int, map[string]bool, error) {
 			// TLA Next also has the Terminated stutter step; any other state
 			// without a successor is a deadlock (CHECK_DEADLOCK TRUE).
 			for r := 0; r < mRuns; r++ {
-				if !cur.settled(r) {
+				if !cur.settled(r, p) {
 					return len(seen), reachedStates, fmt.Errorf("deadlock: run %d stuck in %s\nstate %+v", r, mStates[cur.st[r]], cur)
+				}
+			}
+			for i := 0; i < p.intents; i++ {
+				if cur.runOf[i] == noneIdx {
+					return len(seen), reachedStates, fmt.Errorf("deadlock: intent %d gets no run\nstate %+v", i, cur)
 				}
 			}
 			for i := 0; i < mSteps; i++ {
@@ -733,9 +840,10 @@ func exploreKernelModelErr(p kparams) (int, map[string]bool, error) {
 	return len(seen), reachedStates, nil
 }
 
-// cfgParams are the SeigoKernel.cfg bounds: r1's target does not dedupe, r2's does.
+// cfgParams are the SeigoKernel.cfg bounds: r1's target neither dedupes nor is atomic,
+// r2's is both.
 func cfgParams() kparams {
-	return kparams{maxRetries: 1, rateLimit: 2, maxGen: 3, steps: mSteps, dedupe: [mRuns]bool{false, true}}
+	return kparams{maxRetries: 1, rateLimit: 2, maxGen: 3, steps: mSteps, dedupe: [mRuns]bool{false, true}, atomic: [mRuns]bool{false, true}}
 }
 
 // TestKernelModelExhaustive model-checks the RFC-001 kernel (SeigoKernel.cfg bounds)
@@ -750,6 +858,19 @@ func TestKernelModelExhaustive(t *testing.T) {
 	}
 	saturated := bound
 	saturated.rateLimit = 1
+	// The errors of the target that does not dedupe are atomic, and those of the other
+	// are not, as in SeigoKernelCallback.cfg.
+	atomic := bound
+	atomic.steps, atomic.atomic = 0, [mRuns]bool{true, false}
+	// SeigoKernelIntent.cfg and SeigoKernelIntentMixed.cfg, and two callers with keys of
+	// their own.
+	derived := bound
+	derived.steps, derived.workers, derived.atomic = 0, 1, [mRuns]bool{true, true}
+	derived.intents, derived.derived = mIntents, [mIntents]bool{true, true}
+	mixed := derived
+	mixed.atomic, mixed.derived = [mRuns]bool{true, false}, [mIntents]bool{true, false}
+	explicit := derived
+	explicit.derived = [mIntents]bool{}
 	cases := []struct {
 		name     string
 		p        kparams
@@ -757,6 +878,10 @@ func TestKernelModelExhaustive(t *testing.T) {
 	}{
 		{"cfg", bound, true},
 		{"saturated-rate-limiter", saturated, false}, // no fence contention
+		{"atomic-errors-of-the-other", atomic, true},
+		{"intents-without-keys", derived, false},
+		{"one-intent-with-a-key", mixed, true},
+		{"intents-with-keys", explicit, true},
 	}
 	for _, tc := range cases {
 		tc := tc
@@ -792,8 +917,16 @@ func TestKernelModelMutationsAreCaught(t *testing.T) {
 		{"absent-retry-skips-policy", func(p *kparams) { p.mutRetrySkipsPolicy = true }, "NoPolicyBypass"},
 		{"heartbeat-ends-quiescence", func(p *kparams) { p.mutHeartbeatEndsQuiescence = true }, "SoundDisposition"},
 		{"sent-after-the-lease", func(p *kparams) { p.mutSendAfterExpiry = true }, "SendsUnderALease"},
-		{"used-claim-counts-as-unused", func(p *kparams) { p.mutUnusedIgnoresSent = true }, "FailedFirstIsHarmless"},
+		{"used-claim-counts-as-unused", func(p *kparams) { p.mutUnusedIgnoresSent = true }, "FailedIsHarmless"},
 		{"any-late-answer-is-a-success", func(p *kparams) { p.mutLateSuccessIsAnyAnswer = true }, "SoundDisposition"},
+		{"an-error-means-nothing-happened", func(p *kparams) { p.steps, p.mutErrorMeansNothing = 0, true }, "FailedIsHarmless"},
+		{"an-error-of-the-retry-speaks-for-the-first", func(p *kparams) { p.steps, p.mutErrorOfTheRetry = 0, true }, "FailedIsHarmless"},
+		{"a-duplicate-gets-the-answer", func(p *kparams) {
+			p.steps, p.intents, p.derived, p.mutSilentReplay = 0, mIntents, [mIntents]bool{true, true}, true
+		}, "NoSilentReplay"},
+		{"the-key-of-an-open-run-ends", func(p *kparams) {
+			p.steps, p.intents, p.derived, p.mutOpenScopeEnds = 0, mIntents, [mIntents]bool{true, true}, true
+		}, "OpenRunKeepsItsKey"},
 		{"run-backs-two-steps", func(p *kparams) { p.mutRunBacksTwoSteps = true }, "CompensationsLeqEffects"},
 	}
 	for _, tc := range cases {
@@ -823,8 +956,8 @@ func TestKernelModelMutationsAreCaught(t *testing.T) {
 func TestKernelModelDetectsUnsafeTable(t *testing.T) {
 	p := cfgParams()
 	var s kstate
-	s.fence = noneIdx
-	s.stepRun = [mSteps]int8{noneIdx, noneIdx}
+	s.fence, s.current = noneIdx, noneIdx
+	s.stepRun, s.runOf = [mSteps]int8{noneIdx, noneIdx}, [mIntents]int8{noneIdx, noneIdx}
 	for r := 0; r < mRuns; r++ {
 		s.owner[r] = noneIdx
 		s.firstTerm[r] = noTerm

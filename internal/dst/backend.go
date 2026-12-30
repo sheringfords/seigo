@@ -346,8 +346,8 @@ func (f *FaultyBackend) AppendEvent(ctx context.Context, id *proof.Identity, ev 
 	return call1(f, "AppendEvent", ev.RunID, func() (proof.Event, error) { return f.inner.AppendEvent(ctx, id, ev) })
 }
 
-func (f *FaultyBackend) Reconcile(ctx context.Context, id *proof.Identity, r store.RunRecord, ev proof.Event) error {
-	return call0(f, "Reconcile", r.ID, func() error { return f.inner.Reconcile(ctx, id, r, ev) })
+func (f *FaultyBackend) Reconcile(ctx context.Context, id *proof.Identity, r store.RunRecord, seenAt string, ev proof.Event) error {
+	return call0(f, "Reconcile", r.ID, func() error { return f.inner.Reconcile(ctx, id, r, seenAt, ev) })
 }
 
 func (f *FaultyBackend) AutoReconcile(ctx context.Context, id *proof.Identity, r store.RunRecord, probeEv, reconcileEv proof.Event) (bool, error) {

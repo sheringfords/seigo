@@ -167,7 +167,7 @@ func (c *proxyCall) render(ctx context.Context, w http.ResponseWriter, out effec
 	case effectkernel.Sent:
 		c.renderSent(ctx, w, out)
 	case effectkernel.Settled:
-		c.renderSettled(w, run)
+		c.renderSettled(ctx, w, run)
 	case effectkernel.Reconciled:
 		writeJSON(w, http.StatusOK, map[string]any{"auto_reconciled": true, "deduplicated": true, "run_id": run.ID,
 			"state": run.State, "actor": run.ReconciliationActor, "probe": out.Probe})
@@ -237,7 +237,7 @@ func writeSlowDown(w http.ResponseWriter, out effectkernel.Outcome, upstream int
 }
 
 // renderSettled answers with what became of an earlier call.
-func (c *proxyCall) renderSettled(w http.ResponseWriter, run store.RunRecord) {
+func (c *proxyCall) renderSettled(ctx context.Context, w http.ResponseWriter, run store.RunRecord) {
 	if run.State == store.StateReconciled {
 		w.Header().Set("X-Seigo-Reconciled", "true")
 		if run.ReconciliationDisposition == store.DispositionSucceeded {
@@ -249,7 +249,19 @@ func (c *proxyCall) renderSettled(w http.ResponseWriter, run store.RunRecord) {
 			"disposition": run.ReconciliationDisposition, "reason": run.ReconciliationReason})
 		return
 	}
-	w.Header().Set("X-Seigo-Deduplicated", "true")
+	w.Header().Set(protocol.HeaderDeduplicated, "true")
+	w.Header().Set(protocol.HeaderDuplicateOf, run.ID)
+	if c.derived && feedback.RefusedBefore(run) == "" {
+		asked, err := admission.ToldToAskAgain(ctx, c.s.store, run)
+		if err != nil {
+			c.s.internalError(w, "read the evidence of the run", err, map[string]any{"run_id": run.ID})
+			return
+		}
+		if !asked {
+			writeDuplicate(w, run, c.isMCP)
+			return
+		}
+	}
 	w.Header().Set("Content-Type", "application/json")
 	answered := run.ExitCode != nil && *run.ExitCode >= 200 && *run.ExitCode < 600
 	if _, encoding := store.EncodeOutput(run.TargetOutput); encoding != "" {
@@ -258,7 +270,7 @@ func (c *proxyCall) renderSettled(w http.ResponseWriter, run store.RunRecord) {
 	stored := []byte(run.TargetOutput)
 	forClient := stored
 	if c.isMCP && len(c.rpcID) > 0 {
-		forClient = storedMCPAnswer(run.TargetOutput, c.rpcID)
+		forClient = feedback.MarkDuplicate(storedMCPAnswer(run.TargetOutput, c.rpcID), run.ID)
 	}
 	if run.State != store.StateFailed {
 		status := http.StatusOK
@@ -353,6 +365,8 @@ type proxyCall struct {
 	// What the caller sent now, for runs from versions that did not store it.
 	method, url, contentType string
 	rawBody                  []byte
+	// derived says that the caller gave no key, so an equal call can be a new intent.
+	derived bool
 
 	said targetAnswer
 }
@@ -380,6 +394,14 @@ func (c *proxyCall) body(run store.RunRecord) []byte {
 		return []byte(b)
 	}
 	return c.rawBody
+}
+
+// tool is the MCP tool that run calls, or empty for a REST request.
+func (c *proxyCall) tool(run store.RunRecord) string {
+	if c.isMCP {
+		return run.Inputs["tool"]
+	}
+	return ""
 }
 
 // Terms implements effectkernel.Call.
@@ -493,14 +515,21 @@ func (c *proxyCall) Send(ctx context.Context, run store.RunRecord, fence *concur
 		return rep
 	}
 	rep := effectkernel.Report{State: store.StateReported, ExitCode: &resp.StatusCode, Output: string(body), Actor: upstreamActor}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		rep.State, rep.Reason = store.StateFailed, fmt.Sprintf("upstream returned non-2xx HTTP %d", resp.StatusCode)
+	// An error says that the call failed, not that it changed nothing: the target may
+	// have stopped halfway.
+	failed := store.StateUncertain
+	if c.target.AtomicErrorsFor(c.tool(run)) {
+		failed = store.StateFailed
+	}
+	badStatus := resp.StatusCode < 200 || resp.StatusCode >= 300
+	if badStatus {
+		rep.State, rep.Reason = failed, fmt.Sprintf("upstream returned non-2xx HTTP %d", resp.StatusCode)
 	}
 	if c.isMCP {
 		contentType := resp.Header.Get("Content-Type")
 		envelope := checkMCPResponse(contentType, body)
 		switch failure, unreadable := detectMCPError(contentType, body); {
-		case rep.State == store.StateFailed:
+		case badStatus:
 			if errors.Is(envelope, protocol.ErrAmbiguousEnvelope) {
 				said.warning = warnAmbiguousResponse
 			}
@@ -512,8 +541,13 @@ func (c *proxyCall) Send(ctx context.Context, run store.RunRecord, fence *concur
 		case unreadable:
 			rep.State, rep.Reason = store.StateUncertain, "unparsable MCP upstream response (marking UNCERTAIN)"
 		case failure != "":
-			rep.State, rep.Reason = store.StateFailed, failure
+			rep.State, rep.Reason = failed, failure
+			badStatus = true
 		}
+	}
+	if badStatus && failed == store.StateUncertain {
+		rep.Reason += effectkernel.NotAtomic
+		said.status = resp.StatusCode
 	}
 	if rep.State != store.StateUncertain {
 		said.status, said.header, said.body = resp.StatusCode, resp.Header, body
@@ -551,6 +585,16 @@ func (c *proxyCall) request(ctx context.Context, run store.RunRecord, fence *con
 	body, err := applyStripeStamp(run, c.body(run))
 	if err != nil {
 		return nil, "metadata stamp failed: ", err
+	}
+	if c.isMCP {
+		// The server sees no header of ours, so the key goes into the call.
+		var place *protocol.KeyPlace
+		if at, ok := target.KeyPlaceFor(c.tool(run)); ok {
+			place = &at
+		}
+		if body, err = protocol.CarryKey(body, place, run.IdempotencyKey); err != nil {
+			return nil, "the key could not be put into the call: ", err
+		}
 	}
 	req, err := http.NewRequestWithContext(ctx, storedOr(run, "_http_method", c.method), upstream, bytes.NewReader(body))
 	if err != nil {

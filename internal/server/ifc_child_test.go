@@ -22,6 +22,7 @@ import (
 	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/ifc"
 	"github.com/sheringfords/seigo/internal/store"
+	"github.com/sheringfords/seigo/internal/testintent"
 )
 
 const childParent = "agent-test-token"
@@ -283,7 +284,7 @@ func TestChildRunsAreNotTheParents(t *testing.T) {
 			for k, v := range c.hdr {
 				r.Header.Set(k, v)
 			}
-			resp, err := e.ts.Client().Do(r)
+			resp, err := testintent.Do(e.ts.Client(), r)
 			if err != nil {
 				t.Fatal(err)
 			}

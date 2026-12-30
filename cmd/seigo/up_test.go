@@ -15,6 +15,7 @@ import (
 
 	"github.com/sheringfords/seigo/internal/change"
 	"github.com/sheringfords/seigo/internal/config"
+	"github.com/sheringfords/seigo/internal/testintent"
 )
 
 // The demo starts its billing app as a program of its own, which here is the
@@ -23,6 +24,11 @@ func TestMain(m *testing.M) {
 	if len(os.Args) > 1 && os.Args[1] == demoAppCommand {
 		os.Exit(cmdDemoApp(nil))
 	}
+	if len(os.Args) > 2 && os.Args[1] == ledgerOnStdio {
+		serveLedger(os.Args[2])
+		os.Exit(0)
+	}
+	testintent.Install()
 	os.Exit(m.Run())
 }
 

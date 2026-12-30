@@ -631,3 +631,39 @@ func TestHTTPProbeIncompleteAnswers(t *testing.T) {
 		t.Errorf("a host from an input: %+v", r)
 	}
 }
+
+// A status says that a page exists or not. What became of the write, only a field that
+// the operator named can say, and only a status that they named says that it is absent.
+func TestHTTPStatusAloneProvesNothing(t *testing.T) {
+	status, body := 0, ""
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(status)
+		_, _ = io.WriteString(w, body)
+	}))
+	defer srv.Close()
+	const done = `{"state":"done"}`
+	full := HTTPDriver{JSONField: "state", JSONEquals: "done", AbsentStatus: []int{404}}
+	for _, c := range []struct {
+		name   string
+		d      HTTPDriver
+		status int
+		body   string
+		want   Verdict
+	}{
+		{"200 without an assertion", HTTPDriver{}, 200, done, VerdictInconclusive},
+		{"200 with a status list only", HTTPDriver{CommittedStatus: []int{200}, AbsentStatus: []int{404}}, 200, done, VerdictInconclusive},
+		{"200 with a field and no value", HTTPDriver{JSONField: "state"}, 200, `{"state":""}`, VerdictInconclusive},
+		{"200 with a value and no field", HTTPDriver{JSONEquals: "done"}, 200, done, VerdictInconclusive},
+		{"200 with the value", full, 200, done, VerdictConfirmedCommitted},
+		{"200 with another value", full, 200, `{"state":"open"}`, VerdictInconclusive},
+		{"404 that nobody named", HTTPDriver{}, 404, "", VerdictInconclusive},
+		{"404 that nobody named, with an assertion", HTTPDriver{JSONField: "state", JSONEquals: "done"}, 404, done, VerdictInconclusive},
+		{"404 that is named", full, 404, "", VerdictConfirmedAbsent},
+		{"410 beside a named 404", full, 410, "", VerdictInconclusive},
+	} {
+		status, body, c.d.URL = c.status, c.body, srv.URL+"/{{.idempotency_key}}"
+		if r := c.d.Probe(t.Context(), ProbeRequest{IdempotencyKey: "k"}); r.Verdict != c.want {
+			t.Errorf("%s: %+v", c.name, r)
+		}
+	}
+}

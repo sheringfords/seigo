@@ -355,12 +355,23 @@ func TestCrashWhileDispatchedTransitionsToUncertainAndBlocksReplay(t *testing.T)
 	}
 	eng.Now = func() time.Time { return time.Now().Add(wait.Wait) }
 
+	// What somebody found out about another attempt, or before a change, is not about
+	// this run as it is now.
+	for _, seen := range []engine.ReconcileRequest{{Generation: res.Run.DispatchGeneration + 1}, {UpdatedAt: "2026-01-01T00:00:00Z"}} {
+		seen.RunID, seen.Disposition, seen.Reason = crashedRun.ID, engine.DispositionRolledBack, "seen before"
+		if _, err := eng.Reconcile(ctx, seen); !errors.Is(err, store.ErrRunChanged) {
+			t.Fatalf("a stale decision settled the run: %v", err)
+		}
+	}
+
 	// Human can now reconcile the recovered UNCERTAIN run and verify Proof offline.
 	rec, err := eng.Reconcile(ctx, engine.ReconcileRequest{
 		RunID:       crashedRun.ID,
 		Disposition: engine.DispositionRolledBack,
 		Reason:      "Verified migration did not commit; rolled back lock cleanly",
 		Actor:       "sre",
+		Generation:  res.Run.DispatchGeneration,
+		UpdatedAt:   res.Run.UpdatedAt,
 	})
 	if err != nil || rec.State != engine.StateReconciled {
 		t.Fatalf("Reconcile failed: rec=%+v err=%v", rec, err)

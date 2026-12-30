@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/sheringfords/seigo/internal/proof"
+	"github.com/sheringfords/seigo/internal/testintent"
 )
 
 // badges is an identity provider: the header X-Badge says who somebody is.
@@ -52,7 +53,7 @@ func TestExternalAuthenticator(t *testing.T) {
 		if bearer != "" {
 			r.Header.Set("Authorization", "Bearer "+bearer)
 		}
-		resp, err := e.ts.Client().Do(r)
+		resp, err := testintent.Do(e.ts.Client(), r)
 		if err != nil {
 			t.Fatal(err)
 		}

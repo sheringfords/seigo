@@ -83,11 +83,11 @@ func commands() []command {
 			"seigo config explain [--json] [--yaml] [<file>]   (who reaches what, which defaults apply, where secrets are expected)",
 			"seigo config check [<file>]"}, cmdConfig},
 		{"run", admin, "run an action of seigo.yaml", []string{
-			"seigo run <action> [--key <idempotency-key>] [--input k=v ...] [--approve] [--state <dir>] [--webhook <url>]"}, cmdRun},
+			"seigo run <action> --key <idempotency-key> [--input k=v ...] [--approve] [--state <dir>] [--webhook <url>]"}, cmdRun},
 		{"status", admin, "print one run", []string{"seigo status <run-id> [--state <dir>]"}, cmdStatus},
 		{"list", admin, "list runs", []string{"seigo list [--limit N] [--state <dir>]"}, cmdList},
 		{"reconcile", admin, "settle a run whose outcome is unknown", []string{
-			`seigo reconcile <run-id> --disposition <succeeded|failed|rolled_back> --reason "..." [--actor "..."]`,
+			`seigo reconcile <run-id> --disposition <succeeded|failed|rolled_back> --reason "..." [--actor "..."] [--generation N]`,
 			"seigo reconcile --auto <run-id>"}, cmdReconcile},
 		{"watch", admin, "follow events", []string{
 			"seigo watch [--interval 500ms] [--json] [--from-start] [--state <dir>]",
@@ -118,6 +118,8 @@ func commands() []command {
 			"seigo probe verify <pack.yaml> [--json] [--attest <file>] [--state <dir>]"}, cmdProbe},
 		{"receipt", admin, "verify an execution receipt", []string{
 			"seigo receipt verify <receipt.json> --trusted-key <pub.pem> [--require-terminal]"}, cmdReceipt},
+		{"target", admin, "check that a target applies a key only once", []string{
+			"seigo target verify-idempotency <target> (--tool <name> | --path </path>) --allow-effects [--read-tool <name> | --read-path </path>] [-- <server command>]   (REAL writes: use a test account)"}, cmdTarget},
 		{"manifest", admin, "review and pin the tools of an MCP target", []string{
 			"seigo manifest <show|diff|approve> <target> [--digest <tm1:digest>] [--server <url> | --state <dir>]"}, cmdManifest},
 		{"memory", admin, "revoke a memory origin, or see its influence", []string{

@@ -29,6 +29,7 @@ import (
 	"github.com/sheringfords/seigo/internal/protocol"
 	"github.com/sheringfords/seigo/internal/proxy"
 	"github.com/sheringfords/seigo/internal/store"
+	"github.com/sheringfords/seigo/internal/testintent"
 )
 
 // afterClaim runs a callback once, after the first dispatch claim.
@@ -53,6 +54,15 @@ const stdioList = `{"jsonrpc":"2.0","id":3,"method":"tools/list"}`
 // to each request, in order. A call of the tool "crash" is applied and never
 // answered.
 func (e *phaseBEnv) stdio(t *testing.T, opts proxy.Options, lines ...string) []string {
+	t.Helper()
+	for i := range lines {
+		lines[i] = string(testintent.Line([]byte(lines[i])))
+	}
+	return e.stdioAsIs(t, opts, lines...)
+}
+
+// stdioAsIs gives the calls no key.
+func (e *phaseBEnv) stdioAsIs(t *testing.T, opts proxy.Options, lines ...string) []string {
 	t.Helper()
 	if opts.Store == nil {
 		opts.Store = e.s.store
@@ -131,6 +141,12 @@ func (e *phaseBEnv) parkStdio(t *testing.T, opts proxy.Options) store.RunRecord 
 	return run
 }
 
+// identifiedBy is a configuration in which the calls to scope need no key.
+func identifiedBy(scope string, fields ...string) *config.Config {
+	return &config.Config{Version: 1, Targets: map[string]config.TargetConfig{scope: {BaseURL: "http://127.0.0.1:1",
+		Policy: &config.PolicyConfig{Default: config.DefaultAllow}, EffectIdentity: fields}}}
+}
+
 // The key of a stdio call is the one the conformance vectors fix for it. The
 // Python and TypeScript SDKs are tested against the same vectors.
 func TestStdioKeyMatchesSDKVectors(t *testing.T) {
@@ -154,10 +170,10 @@ func TestStdioKeyMatchesSDKVectors(t *testing.T) {
 			continue
 		}
 		n++
-		e := newPhaseBEnv(t, map[string]config.TargetConfig{"svc": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}}})
-		got := e.stdio(t, proxy.Options{PolicyDefault: config.DefaultAllow, Scope: scope, Principal: k.Principal},
+		e := newPhaseBEnv(t, map[string]config.TargetConfig{"svc": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, EffectIdentity: config.IdentityFields{"order"}}})
+		// Whether the call is sent or waits for a person, it has its key.
+		e.stdioAsIs(t, proxy.Options{Config: identifiedBy(scope, "order"), Scope: scope, Principal: k.Principal},
 			`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"`+k.Tool+`","arguments":`+k.Arguments+`}}`)
-		e.wantStdio(t, got[0], `"ok":true`, 1)
 		if run := e.latestRun(t); run.IdempotencyKey != k.Key {
 			t.Fatalf("stdio key %s, vector %s", run.IdempotencyKey, k.Key)
 		}
@@ -176,24 +192,28 @@ func TestStdioKeyIsSharedWithHTTPMCP(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Run("http first", func(t *testing.T) {
-		e := newPhaseBEnv(t, map[string]config.TargetConfig{"svc": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}}})
-		if st, _ := e.req(t, http.MethodPost, "/mcp/svc", "agent-test-token", stdioRefund, nil); st != http.StatusOK {
+		e := newPhaseBEnv(t, map[string]config.TargetConfig{"svc": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, EffectIdentity: config.IdentityFields{"order"}}})
+		if st, _ := e.req(t, http.MethodPost, "/mcp/svc", "agent-test-token", stdioRefund, map[string]string{testintent.None: ""}); st != http.StatusOK {
 			t.Fatalf("http call %d", st)
 		}
 		if k := e.latestRun(t).IdempotencyKey; k != want {
 			t.Fatalf("http key %s", k)
 		}
-		e.wantStdio(t, e.stdio(t, proxy.Options{PolicyDefault: config.DefaultAllow, Principal: "worker"}, stdioRefund)[0], "idempotency_conflict", 1)
+		e.wantStdio(t, e.stdioAsIs(t, proxy.Options{Config: identifiedBy("svc", "order"), Principal: "worker"}, stdioRefund)[0], "idempotency_conflict", 1)
 		// Another principal has another key.
-		e.wantStdio(t, e.stdio(t, proxy.Options{PolicyDefault: config.DefaultAllow}, stdioRefund)[0], `"ok":true`, 2)
+		was := e.latestRun(t).ID
+		e.wantStdio(t, e.stdioAsIs(t, proxy.Options{Config: identifiedBy("svc", "order")}, stdioRefund)[0], "approval_required", 1) // the same order
+		if run := e.latestRun(t); run.ID == was || run.IdempotencyKey == want {
+			t.Fatalf("another principal got the run of the first")
+		}
 	})
 	t.Run("stdio first", func(t *testing.T) {
-		e := newPhaseBEnv(t, map[string]config.TargetConfig{"svc": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}}})
-		e.wantStdio(t, e.stdio(t, proxy.Options{PolicyDefault: config.DefaultAllow, Principal: "worker"}, stdioRefund)[0], `"ok":true`, 1)
+		e := newPhaseBEnv(t, map[string]config.TargetConfig{"svc": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, EffectIdentity: config.IdentityFields{"order"}}})
+		e.wantStdio(t, e.stdioAsIs(t, proxy.Options{Config: identifiedBy("svc", "order"), Principal: "worker"}, stdioRefund)[0], `"ok":true`, 1)
 		if k := e.latestRun(t).IdempotencyKey; k != want {
 			t.Fatalf("stdio key %s", k)
 		}
-		st, body := e.req(t, http.MethodPost, "/mcp/svc", "agent-test-token", stdioRefund, nil)
+		st, body := e.req(t, http.MethodPost, "/mcp/svc", "agent-test-token", stdioRefund, map[string]string{testintent.None: ""})
 		if st == http.StatusOK && body["error"] == nil {
 			t.Fatalf("http answered with the stdio run: %d %v", st, body)
 		}
@@ -206,7 +226,7 @@ func TestStdioKeyIsSharedWithHTTPMCP(t *testing.T) {
 // A run left UNCERTAIN under the pre-v1 key is found after the upgrade and
 // not sent again under a new key.
 func TestStdioFindsRunUnderLegacyKey(t *testing.T) {
-	e := newPhaseBEnv(t, map[string]config.TargetConfig{"svc": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}}})
+	e := newPhaseBEnv(t, map[string]config.TargetConfig{"svc": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, EffectIdentity: config.IdentityFields{"order"}}})
 	const crash = `{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"crash","arguments":{"order":"o-1"}}}`
 	legacy, err := identity.ForMCPTool("svc", "crash", json.RawMessage(`{"order":"o-1"}`))
 	if err != nil {
@@ -219,9 +239,9 @@ func TestStdioFindsRunUnderLegacyKey(t *testing.T) {
 	if _, created, err := e.s.store.CreateRunWithEventIfNotExists(t.Context(), e.s.identity, run, store.AdmittedEvent(run, "old-proxy")); err != nil || !created {
 		t.Fatalf("%v %v", created, err)
 	}
-	e.wantStdio(t, e.stdio(t, proxy.Options{PolicyDefault: config.DefaultAllow}, crash)[0], "blocked_blind_replay", 0)
+	e.wantStdio(t, e.stdioAsIs(t, proxy.Options{Config: identifiedBy("svc", "order")}, crash)[0], "blocked_blind_replay", 0)
 	// A different call has no legacy run and is sent.
-	e.stdio(t, proxy.Options{PolicyDefault: config.DefaultAllow}, strings.Replace(crash, "o-1", "o-2", 1))
+	e.stdioAsIs(t, proxy.Options{Config: identifiedBy("svc", "order")}, strings.Replace(crash, "o-1", "o-2", 1))
 	if n, k := e.applied.Load(), e.latestRun(t).IdempotencyKey; n != 1 || !strings.HasPrefix(k, protocol.KeyPrefixDerived) {
 		t.Fatalf("control: applied %d, key %s", n, k)
 	}
@@ -281,7 +301,7 @@ func TestStdioRefusedRetryStaysUncertain(t *testing.T) {
 	e := newPhaseBEnv(t, map[string]config.TargetConfig{"svc": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}}})
 	const crash = `{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"crash","arguments":{"amount":5}}}`
 	cfg := func(expr string) *config.Config {
-		return &config.Config{Version: 1, Targets: map[string]config.TargetConfig{"svc": {BaseURL: "http://127.0.0.1:1", Effect: string(config.EffectIdempotent), DedupeRetention: "24h",
+		return &config.Config{Version: 1, Targets: map[string]config.TargetConfig{"svc": {BaseURL: "http://127.0.0.1:1", Effect: string(config.EffectIdempotent), MCPIdempotency: &config.MCPIdempotency{Key: "arguments.key", Supported: true}, DedupeRetention: "24h",
 			Policy: &config.PolicyConfig{Default: config.DefaultAllow, DenyIf: config.StringList{expr}}}}}
 	}
 	e.stdio(t, proxy.Options{Config: cfg("amount > 10")}, crash)

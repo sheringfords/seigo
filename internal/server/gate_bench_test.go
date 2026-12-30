@@ -14,6 +14,7 @@ import (
 	"github.com/sheringfords/seigo/internal/policy"
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/store"
+	"github.com/sheringfords/seigo/internal/testintent"
 )
 
 // BenchmarkDeterministicGate measures the decision alone, and what a whole
@@ -69,6 +70,7 @@ func BenchmarkDeterministicGate(b *testing.B) {
 				r.Header.Set("Content-Type", "application/json")
 				r.Header.Set("X-Seigo-Key", "bench-"+strconv.Itoa(n))
 				w := httptest.NewRecorder()
+				testintent.Add(r)
 				srv.ServeHTTP(w, r)
 				if w.Code != want {
 					b.Fatal(w.Code, w.Body)

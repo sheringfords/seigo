@@ -64,7 +64,7 @@ async def run_python_sdk_suite(seigo_url: str, stripe_writes_ref):
 
     # 1. Policy denial (amount > 100000)
     try:
-        await client.proxy_post("stripe", "v1/refunds", {"amount": 250000, "order": "ord-deny"})
+        await client.proxy_post("stripe", "v1/refunds", {"amount": 250000, "order": "ord-deny"}, key="refund-ord-deny")
         raise RuntimeError("expected PolicyDeniedError")
     except PolicyDeniedError as e:
         check(e.status == 403, f"expected 403, got {e.status}")
@@ -72,7 +72,7 @@ async def run_python_sdk_suite(seigo_url: str, stripe_writes_ref):
 
     # 2. Approval required (amount >= 5000), then approve via Control Plane API
     try:
-        await client.proxy_post("stripe", "v1/refunds", {"amount": 7500, "order": "ord-approve"})
+        await client.proxy_post("stripe", "v1/refunds", {"amount": 7500, "order": "ord-approve"}, key="refund-ord-approve")
         raise RuntimeError("expected ApprovalRequiredError")
     except ApprovalRequiredError as e:
         check(e.run_id, f"missing run_id: {e}")
@@ -84,7 +84,7 @@ async def run_python_sdk_suite(seigo_url: str, stripe_writes_ref):
     print("2. Python SDK approval gate + Control Plane approve + Ed25519 proof verify: OK")
 
     # 3. Mid-write drop -> UncertainError -> retry via @client.guard auto-reconciles via StripeDriver!
-    @client.guard("stripe", "v1/refunds")
+    @client.guard("stripe", "v1/refunds", key=lambda order, amount: f"refund-{order}")
     async def refund_tool(order: str, amount: int):
         return {"amount": amount, "order": order, "drop_ack": True}
 
@@ -101,13 +101,13 @@ async def run_python_sdk_suite(seigo_url: str, stripe_writes_ref):
 
     # 4. Circuit breaker trip (max_open_uncertain = 1)
     try:
-        await client.proxy_post("broken", "fail", {"job": "j1"})
+        await client.proxy_post("broken", "fail", {"job": "j1"}, key="j1")
         raise RuntimeError("expected UncertainError from broken target")
     except UncertainError as e:
         broken_run_id = e.run_id
 
     try:
-        await client.proxy_post("stripe", "v1/refunds", {"amount": 200, "order": "ord-blocked-by-cb"})
+        await client.proxy_post("stripe", "v1/refunds", {"amount": 200, "order": "ord-blocked-by-cb"}, key="refund-ord-blocked-by-cb")
         raise RuntimeError("expected CircuitBreakerOpenError")
     except CircuitBreakerOpenError as e:
         check(e.status == 503, f"expected 503, got {e.status}")
@@ -130,7 +130,7 @@ if (health.status !== "ok") throw new Error("health not ok");
 
 let denied = false;
 try {{
-  await client.proxyPost("stripe", "v1/refunds", {{ amount: 500000, order: "ts-deny" }});
+  await client.proxyPost("stripe", "v1/refunds", {{ amount: 500000, order: "ts-deny" }}, {{ key: "refund-ts-deny" }});
 }} catch (e) {{
   if (e instanceof PolicyDeniedError) denied = true;
 }}
@@ -139,7 +139,7 @@ if (!denied) throw new Error("TS SDK did not raise PolicyDeniedError");
 const guardedRefund = seigoGuard(client, "stripe", "v1/refunds", (order, amount) => ({{
   order,
   amount,
-}}));
+}}), (order) => `refund-${{order}}`);
 const res = await guardedRefund("ts-ok-1", 500);
 if (res.status !== "succeeded") throw new Error("unexpected TS refund result: " + JSON.stringify(res));
 console.log("5. TypeScript/ESM SDK live against seigo serve (health + PolicyDeniedError + seigoGuard): OK");

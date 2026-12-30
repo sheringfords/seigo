@@ -118,7 +118,7 @@ func TestPivotTargetAlwaysRequiresApproval(t *testing.T) {
 			BaseURL:   upSrv.URL,
 			Effect:    "pivot",
 			Policy:    &config.PolicyConfig{Default: config.DefaultAllow, AutoApproveIf: config.StringList{"amount < 100000"}},
-			Reconcile: &config.ReconcileConfig{Driver: "http", URL: upSrv.URL + "/status"},
+			Reconcile: &config.ReconcileConfig{Driver: "http", JSONField: "status", JSONEquals: "committed", AbsentStatus: []int{404}, URL: upSrv.URL + "/status"},
 		},
 	}, nil)
 	resp, out := post(t, ts.URL+"/proxy/payments/v1/transfers", `{"amount":5}`)
@@ -137,7 +137,7 @@ func TestIdempotentTargetRetriesSameKeyWithoutProbe(t *testing.T) {
 	upSrv := httptest.NewServer(up)
 	defer upSrv.Close()
 	ts, st := newEffectServer(t, map[string]config.TargetConfig{
-		"refunds": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: upSrv.URL, Effect: "idempotent", DedupeRetention: "24h"},
+		"refunds": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: upSrv.URL, Effect: "idempotent", AllowTools: []string{}, DedupeRetention: "24h"},
 	}, nil)
 	resp, out := post(t, ts.URL+"/proxy/refunds/v1/refunds", `{"charge":"ch_1"}`)
 	if resp.StatusCode != http.StatusBadGateway || out["state"] != "UNCERTAIN" {
@@ -173,7 +173,7 @@ func TestPivotTargetNeverAutoRetriesOnConfirmedAbsent(t *testing.T) {
 	upSrv := httptest.NewServer(up)
 	defer upSrv.Close()
 	ts, _ := newEffectServer(t, map[string]config.TargetConfig{
-		"wire": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: upSrv.URL, Effect: "pivot", Reconcile: &config.ReconcileConfig{Driver: "http", URL: upSrv.URL + "/status"}},
+		"wire": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: upSrv.URL, Effect: "pivot", Reconcile: &config.ReconcileConfig{Driver: "http", JSONField: "status", JSONEquals: "committed", AbsentStatus: []int{404}, URL: upSrv.URL + "/status"}},
 	}, map[string]reconcile.Driver{"wire": absentDriver{}})
 	_, out := post(t, ts.URL+"/proxy/wire/send", `{"to":"acct"}`)
 	runID, _ := out["run_id"].(string)
@@ -274,7 +274,7 @@ func TestIdempotentTargetStaleRunIsNotRetried(t *testing.T) {
 	upSrv := httptest.NewServer(up)
 	defer upSrv.Close()
 	ts, _ := newEffectServer(t, map[string]config.TargetConfig{
-		"refunds": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: upSrv.URL, Effect: "idempotent", DedupeRetention: "1ns"},
+		"refunds": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: upSrv.URL, Effect: "idempotent", AllowTools: []string{}, DedupeRetention: "1ns"},
 	}, nil)
 	if resp, _ := post(t, ts.URL+"/proxy/refunds/v1/refunds", `{"charge":"ch_9"}`); resp.StatusCode != http.StatusBadGateway {
 		t.Fatalf("first: %d", resp.StatusCode)

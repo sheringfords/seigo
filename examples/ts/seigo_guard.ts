@@ -23,8 +23,20 @@ export class SeigoApprovalRequiredError extends Error {
   }
 }
 
+/** An equal call without a key was already done. Nothing was done again. */
+export class SeigoDuplicateError extends Error {
+  constructor(message: string, public readonly runId?: string) {
+    super(message);
+    this.name = "SeigoDuplicateError";
+  }
+}
+
 export interface SeigoRunOptions {
   inputs?: Record<string, string>;
+  /**
+   * Names the intent: the same key for each attempt, a new one for each new intent.
+   * Without it the action needs effect_identity in seigo.yaml.
+   */
   key?: string;
   stateDir?: string;
   webhookUrl?: string;
@@ -73,6 +85,9 @@ export async function runGuarded(
     }
     if (e.code === 4) {
       throw new SeigoApprovalRequiredError(detail, runId);
+    }
+    if (e.code === 5) {
+      throw new SeigoDuplicateError(detail, runId);
     }
     throw new Error(`seigo run failed (exit ${e.code ?? "unknown"}): ${detail}`);
   }

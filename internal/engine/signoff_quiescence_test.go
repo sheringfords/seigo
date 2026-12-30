@@ -49,8 +49,9 @@ func TestSignoffItem2_EngineAbsentProbeRefusedBeforeQuiescence(t *testing.T) {
 
 				AllowTimedAbsentRetry: true,
 				Reconcile: &config.ReconcileConfig{
-					Driver: "http",
-					URL:    "http://127.0.0.1:1/unused",
+					Driver:    "http",
+					JSONField: "status", JSONEquals: "committed", AbsentStatus: []int{404},
+					URL: "http://127.0.0.1:1/unused",
 				},
 			},
 			"refund": {Policy: &config.PolicyConfig{Default: config.DefaultAllow},

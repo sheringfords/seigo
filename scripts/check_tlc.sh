@@ -75,6 +75,8 @@ cp "$ROOT"/spec/*.tla "$ROOT"/spec/*.cfg "$SPEC"/
 echo "== 1. Specifications"
 expect_ok SeigoKernel "$SPEC" SeigoKernel.tla SeigoKernel.cfg
 expect_ok SeigoKernelCallback "$SPEC" SeigoKernel.tla SeigoKernelCallback.cfg
+expect_ok SeigoKernelIntent "$SPEC" SeigoKernel.tla SeigoKernelIntent.cfg
+expect_ok SeigoKernelIntentMixed "$SPEC" SeigoKernel.tla SeigoKernelIntentMixed.cfg
 expect_ok SeigoMultiAgent "$SPEC" SeigoMultiAgent.tla SeigoMultiAgent.cfg
 expect_ok SeigoMultiAgentFifo "$SPEC" SeigoMultiAgent.tla SeigoMultiAgentFifo.cfg
 expect_ok APPALedger "$SPEC" APPALedger.tla APPALedger.cfg
@@ -121,11 +123,15 @@ control key-forgotten SeigoKernel.tla SeigoKernel.cfg 's/IF r .in DedupeRuns THE
 control probe-too-early SeigoKernel.tla SeigoKernel.cfg 's/^Quiet\(r\) == .*/Quiet(r) == Quiescent(r)/' "Invariant (NoDoubleExecution|SoundDisposition) is violated"
 control heartbeat-ends-quiescence SeigoKernel.tla SeigoKernel.cfg 's/^Quiescent\(r\) == .*/Quiescent(r) == late[r] = 0/' "Invariant SoundDisposition is violated"
 control sent-after-the-lease SeigoKernel.tla SeigoKernel.cfg '/~over\[r\] +.. read in the database/d' "Action property SendsUnderALease is violated"
-control used-counts-as-unused SeigoKernel.tla SeigoKernel.cfg '/sent\[r\] < gen\[r\] +.. read in the same transaction/d' "Invariant FailedFirstIsHarmless is violated"
+control used-counts-as-unused SeigoKernel.tla SeigoKernel.cfg '/sent\[r\] < gen\[r\] +.. read in the same transaction/d' "Invariant FailedIsHarmless is violated"
 control any-answer-is-a-success SeigoKernel.tla SeigoKernel.cfg '/outcome\[r\] = "applied" +.. what the target answered/d' "Invariant SoundDisposition is violated"
+control error-means-nothing SeigoKernel.tla SeigoKernel.cfg '/r .in AtomicRuns +.. atomic_errors/d' "Invariant FailedIsHarmless is violated"
+control error-of-the-retry SeigoKernel.tla SeigoKernel.cfg '/gen\[r\] = 1 .*nobody asked about the attempt before/d' "Invariant FailedIsHarmless is violated"
+control silent-replay SeigoKernel.tla SeigoKernelIntent.cfg 's/IF i .in opened THEN "answer" ELSE "duplicate"/"answer"/' "Invariant NoSilentReplay is violated"
+control key-of-an-open-run-ends SeigoKernel.tla SeigoKernelIntent.cfg '/an open run keeps its key/d' "Invariant OpenRunKeepsItsKey is violated"
 control undo-sent-again SeigoKernel.tla SeigoKernelLiveUndo.cfg '/~compLate\[s\] +.. else a second undo/d' "Invariant (NoUnreconciledCompensationReplay|CompensatedIsUndone) is violated"
-control no-recovery SeigoKernel.tla SeigoKernelLive.cfg '/WF_vars\(LeaseExpire\(r\) .*ClaimUnused\(r\)\)/d' "Temporal properties were violated"
-control nobody-looks SeigoKernel.tla SeigoKernelLive.cfg '/WF_vars\(Look\(r\)\)/d' "Temporal properties were violated"
+control no-recovery SeigoKernel.tla SeigoKernelLive.cfg '/WF_vars\(Only\(LeaseExpire\(r\) .*ClaimUnused\(r\)\)/d' "Temporal properties were violated"
+control nobody-looks SeigoKernel.tla SeigoKernelLive.cfg '/WF_vars\(Only\(Look\(r\)\)/d' "Temporal properties were violated"
 control callback-sends-again SeigoKernel.tla SeigoKernelCallback.cfg "s/^    .. UNCHANGED <<runVars, gateVars, compVars>>  .*the outbox only/    \/\\\\ applied' = [applied EXCEPT ![r] = @ + 1] \/\\\\ UNCHANGED <<state, gen, owner, held, sent, inflight, outcome, late, disposition, retries, lag, keyLive, over, gateVars, compVars>>/" "Invariant CallbackNeverMutatesEffect is violated"
 control callback-approves SeigoKernel.tla SeigoKernelCallback.cfg "s/^    .. UNCHANGED <<runVars, gateVars, compVars>>  .*the outbox only/    \/\\\\ approved' = [approved EXCEPT ![r] = TRUE] \/\\\\ UNCHANGED <<runVars, policyOK, needsApproval, admitted, fence, compVars>>/" "Invariant CallbackNeverMutatesEffect is violated"
 control no-frontier SeigoMultiAgent.tla SeigoMultiAgent.cfg '/runEpoch\[r\] >= frontier/d' "Invariant NoReordering is violated"

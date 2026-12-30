@@ -217,7 +217,7 @@ def main():
                 [
                     {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
                     {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
-                    {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "fetch_large_blob", "arguments": {}}},
+                    {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "fetch_large_blob", "arguments": {}, "_meta": {"io.seigo/intent-key": "blob"}}},
                 ],
             )
             notifs = [f for f in frames if f.get("method") == "notifications/progress"]
@@ -237,7 +237,7 @@ def main():
                     {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
                 ]
                 for j, tx in enumerate(tx_ids):
-                    # Vary JSON argument key ordering across workers to test canonical identity!
+                    # Vary JSON argument key ordering across workers under one intent key to test canonical identity!
                     if worker_idx % 2 == 0:
                         args = {"tx_id": tx, "amount": 42}
                     else:
@@ -246,7 +246,7 @@ def main():
                         "jsonrpc": "2.0",
                         "id": 10 + j,
                         "method": "tools/call",
-                        "params": {"name": "record_transfer", "arguments": args},
+                        "params": {"name": "record_transfer", "arguments": args, "_meta": {"io.seigo/intent-key": tx}},
                     })
                 return run_proxy_worker(worker_dirs[worker_idx], state_dir, server_py, ledger_db, pid_log, webhook_url, msgs)
 
@@ -268,6 +268,7 @@ def main():
                     {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
                         "name": "record_transfer",
                         "arguments": {"tx_id": "crash-tx-1", "crash_after_write": True},
+                        "_meta": {"io.seigo/intent-key": "crash-tx-1"},
                     }},
                 ],
             )
@@ -294,7 +295,8 @@ def main():
             p_hang.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}) + "\n")
             p_hang.stdin.write(json.dumps({
                 "jsonrpc": "2.0", "id": 2, "method": "tools/call",
-                "params": {"name": "record_transfer", "arguments": {"tx_id": "kill-tx-2", "hang_after_write": True}},
+                "params": {"name": "record_transfer", "arguments": {"tx_id": "kill-tx-2", "hang_after_write": True},
+                           "_meta": {"io.seigo/intent-key": "kill-tx-2"}},
             }) + "\n")
             p_hang.stdin.flush()
 
@@ -317,6 +319,7 @@ def main():
                 [{"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {
                     "name": "record_transfer",
                     "arguments": {"crash_after_write": True, "tx_id": "crash-tx-1"},
+                    "_meta": {"io.seigo/intent-key": "crash-tx-1"},
                 }}],
             )
             r1_code = [f for f in retry1 if f.get("id") == 9][0]["result"]["structuredContent"]["seigo"]["code"]
@@ -327,6 +330,7 @@ def main():
                 [{"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {
                     "name": "record_transfer",
                     "arguments": {"hang_after_write": True, "tx_id": "kill-tx-2"},
+                    "_meta": {"io.seigo/intent-key": "kill-tx-2"},
                 }}],
             )
             r2_code = [f for f in retry2 if f.get("id") == 10][0]["result"]["structuredContent"]["seigo"]["code"]

@@ -33,6 +33,11 @@
 (* and then says "absent" about an effect that happened.  So an absent     *)
 (* verdict counts only when nothing can still land or appear (Quiet).      *)
 (*                                                                         *)
+(* An error of a target says that the call failed, and not that it changed  *)
+(* nothing (Reject).  Only a target that its operator declared atomic      *)
+(* (AtomicRuns, atomic_errors in seigo.yaml) is taken at its word, and     *)
+(* then the run is FAILED.  Every other error leaves it UNCERTAIN.         *)
+(*                                                                         *)
 (* A target that dedupes (DedupeRuns) forgets a key after a time           *)
 (* (KeyExpires).  A run is sent again without that a probe is trusted      *)
 (* only while the target remembers the key (`keyLive[r]`).                 *)
@@ -67,6 +72,15 @@
 (* needs from its claim to its landing.  Seigo retries only within half of *)
 (* the declared retention (config.IdempotentRetryWindow).                  *)
 (*                                                                         *)
+(* Intents: a caller wants an effect (Intents) and gets a run for it       *)
+(* (runOf).  It names the intent with a key of its own, or Seigo derives   *)
+(* the key from the call (Derived).  Equal calls then look the same,       *)
+(* whether a caller asks again or another intent wants a second effect.    *)
+(* So a derived key holds for a time only (ScopeEnds), and an equal call   *)
+(* within that time is told that it is a duplicate, and never gets the     *)
+(* answer of the other call as its own (NoSilentReplay).  With Intents =   *)
+(* {} every run is wanted from the beginning, and nothing here changes.    *)
+(*                                                                         *)
 (* VERIFIED is the "CONFIRMED" state: the target reported success and an   *)
 (* independent check confirmed it.                                         *)
 (***************************************************************************)
@@ -80,10 +94,14 @@ CONSTANTS
     MaxGen,      \* bound on lease generations (keeps the state space finite)
     Steps,       \* saga steps, of all sagas together
     DedupeRuns,  \* runs whose target dedupes on Idempotency-Key (RFC-002)
+    AtomicRuns,  \* runs whose target changes nothing when it answers with an error
+    Intents,     \* what callers want: each of them one effect
+    Derived,     \* intents without a key of their own, whose calls are all equal
     Callbacks,   \* runs whose caller asked for a callback
     None         \* model value: "no worker" / "no resource holder"
 
-ASSUME DedupeRuns \subseteq Runs /\ Callbacks \subseteq Runs
+ASSUME DedupeRuns \subseteq Runs /\ Callbacks \subseteq Runs /\ AtomicRuns \subseteq Runs
+ASSUME Derived \subseteq Intents
 
 RunStates == {"PENDING", "RETRYABLE_CONFLICT", "AWAITING_APPROVAL",
               "DISPATCHED", "UNCERTAIN", "REPORTED_SUCCESS", "VERIFIED",
@@ -99,6 +117,7 @@ Dispositions    == {"NONE", "CONFIRMED_PRESENT", "CONFIRMED_ABSENT"}
 \* heard: the receiver has it, but its answer was lost, so it is sent again.
 \* moved: sending it changed more than the outbox.  No step may lead there.
 CallbackStates  == {"none", "queued", "heard", "answered", "moved"}
+Told            == {"nothing", "answer", "duplicate"}
 
 (***************************************************************************)
 (* The run-level transition relation.  internal/store/statemachine.go      *)
@@ -166,13 +185,18 @@ VARIABLES
     compSent,       \* the current compensation attempt has been sent
     compInflight,   \* a compensation request is in flight
     compLate,       \* the gateway gave up on a compensation request that may still land
-    compApplied     \* times the target applied s's compensating effect
+    compApplied,    \* times the target applied s's compensating effect
+    runOf,          \* runOf[i]: the run that the call of intent i led to, or None
+    opened,         \* the intents whose call made a new run
+    current,        \* the run that the derived key leads to now, or None
+    told            \* told[i] \in Told: what the caller of i was told about its effect
 
 runVars  == <<state, gen, owner, held, sent, inflight, outcome, late, applied, disposition, retries, lag, keyLive, over>>
 gateVars == <<policyOK, needsApproval, approved, admitted, fence>>
 histVars == <<everDispatched, gatedGen, firstTerminal, callback>>
 compVars == <<stepRun, comp, compSent, compInflight, compLate, compApplied>>
-vars     == <<runVars, gateVars, histVars, compVars>>
+intentVars == <<runOf, opened, current, told>>
+vars     == <<runVars, gateVars, histVars, compVars, intentVars>>
 
 -----------------------------------------------------------------------------
 (* Helpers *)
@@ -196,6 +220,9 @@ PassedGates(r) ==
     /\ policyOK[r]
     /\ r \in admitted
     /\ needsApproval[r] => approved[r]
+
+\* Somebody asked for r.
+Wanted(r) == Intents = {} \/ \E i \in Intents : runOf[i] = r
 
 \* A successful effect: reported/verified, or reconciled as CONFIRMED_PRESENT.
 \* RECONCILED alone is NOT success (Round 5: TLC found compensation of an
@@ -252,6 +279,10 @@ TypeOK ==
     /\ compInflight \in [Steps -> BOOLEAN]
     /\ compLate \in [Steps -> BOOLEAN]
     /\ compApplied \in [Steps -> Nat]
+    /\ runOf \in [Intents -> Runs \cup {None}]
+    /\ opened \subseteq Intents
+    /\ current \in Runs \cup {None}
+    /\ told \in [Intents -> Told]
 
 Init ==
     /\ state = [r \in Runs |-> "PENDING"]
@@ -283,17 +314,23 @@ Init ==
     /\ compInflight = [s \in Steps |-> FALSE]
     /\ compLate = [s \in Steps |-> FALSE]
     /\ compApplied = [s \in Steps |-> 0]
+    /\ runOf = [i \in Intents |-> None]
+    /\ opened = {}
+    /\ current = None
+    /\ told = [i \in Intents |-> "nothing"]
 
 -----------------------------------------------------------------------------
 (* Admission: policy, rate limit, approval, resource fence *)
 
 PolicyDeny(r) ==
+    /\ Wanted(r)
     /\ ~policyOK[r]
     /\ CAS(r, "PENDING", "FAILED")
     /\ UNCHANGED <<gen, owner, held, sent, inflight, outcome, late, applied, disposition, retries, lag, keyLive, over,
                    gateVars, everDispatched, gatedGen, compVars>>
 
 Admit(r) ==
+    /\ Wanted(r)
     /\ state[r] = "PENDING"
     /\ policyOK[r]
     /\ r \notin admitted
@@ -302,6 +339,7 @@ Admit(r) ==
     /\ UNCHANGED <<runVars, policyOK, needsApproval, approved, fence, histVars, compVars>>
 
 RateLimited(r) ==
+    /\ Wanted(r)
     /\ policyOK[r]
     /\ r \notin admitted
     /\ Cardinality(admitted) >= RateLimit
@@ -418,11 +456,15 @@ Deliver(r) ==
     /\ outcome' = [outcome EXCEPT ![r] = "applied"]
     /\ UNCHANGED <<state, gen, owner, held, sent, late, disposition, retries, keyLive, over, gateVars, histVars, compVars>>
 
+\* The target answers with an error.  It may have done the effect all the same, or a
+\* part of it, unless it is declared atomic.
 Reject(r) ==
     /\ inflight[r] > 0
+    /\ \/ UNCHANGED <<applied, lag>>
+       \/ r \notin AtomicRuns /\ Land(r)
     /\ inflight' = [inflight EXCEPT ![r] = 0]
     /\ outcome' = [outcome EXCEPT ![r] = "rejected"]
-    /\ UNCHANGED <<state, gen, owner, held, sent, late, applied, disposition, retries, lag, keyLive, over, gateVars, histVars, compVars>>
+    /\ UNCHANGED <<state, gen, owner, held, sent, late, disposition, retries, keyLive, over, gateVars, histVars, compVars>>
 
 \* The gateway stops waiting (timeout / transport error / lost response), but
 \* the request is NOT gone: it becomes `late` and may still be applied.
@@ -484,9 +526,14 @@ ReportSuccess(w, r) ==
     /\ UNCHANGED <<gen, held, sent, inflight, outcome, late, applied, disposition, retries, lag, keyLive,
                    policyOK, needsApproval, approved, admitted, everDispatched, gatedGen, compVars>>
 
+\* An error ends the run only if it says that nothing happened.  It speaks of this
+\* attempt.  A run that is sent again without that a probe looked (DedupeRuns) may
+\* have had its effect before.
 ReportFailure(w, r) ==
     /\ Fenced(w, r)
     /\ outcome[r] = "rejected"
+    /\ r \in AtomicRuns                      \* atomic_errors
+    /\ gen[r] = 1 \/ r \notin DedupeRuns     \* nobody asked about the attempt before
     /\ CAS(r, "DISPATCHED", "FAILED")
     /\ owner' = [owner EXCEPT ![r] = None]
     /\ fence' = IF fence = r THEN None ELSE fence
@@ -494,7 +541,7 @@ ReportFailure(w, r) ==
     /\ UNCHANGED <<gen, held, sent, inflight, outcome, late, applied, disposition, retries, lag, keyLive,
                    policyOK, needsApproval, approved, admitted, everDispatched, gatedGen, compVars>>
 
-\* Timeout, transport error, 5xx, unparsable reply: any outcome may be UNCERTAIN.
+\* Timeout, transport error, 5xx, unparsable reply, an error that is not atomic: any outcome may be UNCERTAIN.
 \* The resource fence stays held until reconciliation.
 ReportUncertain(w, r) ==
     /\ Fenced(w, r)
@@ -707,13 +754,51 @@ SendCallback(r) ==
     /\ UNCHANGED <<everDispatched, gatedGen, firstTerminal>>
 
 -----------------------------------------------------------------------------
+(* Intents and keys (admission.ResolveIntent) *)
+
+\* A run that nobody asked for yet, so its key is new.
+Fresh(r) == \A i \in Intents : runOf[i] # r
+
+\* The caller of i sends its call.  With a key of its own it gets a run of its own.
+\* Without one it gets the run of the last equal call, for as long as the scope of the
+\* derived key lasts.  The same caller may ask again at any time; it gets the same run.
+Ask(i) ==
+    /\ runOf[i] = None
+    /\ IF i \in Derived /\ current # None
+          THEN /\ runOf' = [runOf EXCEPT ![i] = current]
+               /\ UNCHANGED <<opened, current>>
+          ELSE \E r \in Runs :
+               /\ Fresh(r)
+               /\ runOf' = [runOf EXCEPT ![i] = r]
+               /\ opened' = opened \cup {i}
+               /\ current' = IF i \in Derived THEN r ELSE current
+    /\ UNCHANGED <<runVars, gateVars, histVars, compVars, told>>
+
+\* The run is over and the caller hears of it.  Only the call that made the run gets
+\* the answer as the answer to its own call.
+Answer(i) ==
+    /\ runOf[i] # None
+    /\ told[i] = "nothing"
+    /\ state[runOf[i]] \in TerminalStates
+    /\ told' = [told EXCEPT ![i] = IF i \in opened THEN "answer" ELSE "duplicate"]
+    /\ UNCHANGED <<runVars, gateVars, histVars, compVars, runOf, opened, current>>
+
+\* effect_identity_window: the run has been over for long enough, and the next equal
+\* call is a new intent.
+ScopeEnds ==
+    /\ current # None
+    /\ state[current] \in TerminalStates  \* an open run keeps its key
+    /\ current' = None
+    /\ UNCHANGED <<runVars, gateVars, histVars, compVars, runOf, opened, told>>
+
+-----------------------------------------------------------------------------
 \* Explicit terminal stutter (Round 5 B1-C3): once every run is terminal,
 \* quiescent and its compensation settled, the system may idle.  This keeps
 \* TLC's deadlock check meaningful: any OTHER state without a successor is a
 \* real deadlock and is reported.
 Settled(r) ==
-    /\ state[r] \in TerminalStates
-    /\ Quiescent(r)
+    \/ state[r] \in TerminalStates /\ Quiescent(r)
+    \/ ~Wanted(r)
 
 StepSettled(s) ==
     /\ ~compInflight[s]
@@ -723,9 +808,10 @@ StepSettled(s) ==
 Terminated ==
     /\ \A r \in Runs : Settled(r)
     /\ \A s \in Steps : StepSettled(s)
+    /\ \A i \in Intents : runOf[i] # None
     /\ UNCHANGED vars
 
-Next ==
+Kernel ==
     \/ \E r \in Runs :
           \/ PolicyDeny(r) \/ Admit(r) \/ RateLimited(r)
           \/ PolicyRevoke(r) \/ ApprovalDispatchDenied(r)
@@ -747,6 +833,11 @@ Next ==
           \/ Claim(w, r) \/ Send(w, r)
           \/ ReportSuccess(w, r) \/ ReportFailure(w, r) \/ ReportUncertain(w, r)
           \/ LateSuccess(w, r) \/ RetryUncertain(w, r)
+
+Next ==
+    \/ Kernel /\ UNCHANGED intentVars
+    \/ \E i \in Intents : Ask(i) \/ Answer(i)
+    \/ ScopeEnds
     \/ Terminated
 
 Spec == Init /\ [][Next]_vars
@@ -766,25 +857,28 @@ Person(r)     == Approve(r) \/ RejectApproval(r)
 Record(r)     == \E w \in Workers : ReportSuccess(w, r) \/ ReportFailure(w, r) \/ ReportUncertain(w, r)
 Look(r)       == ProbeCommitted(r) \/ ProbeAbsentDispose(r) \/ HumanReconcile(r)
 
+\* Fairness is about the kernel: no step of it moves an intent.
+Only(A) == A /\ UNCHANGED intentVars
+
 Fairness ==
     /\ \A r \in Runs :
-          /\ WF_vars(Gateway(r))
-          /\ WF_vars(Person(r))
-          /\ WF_vars(Record(r))
-          /\ WF_vars(LeaseRunsOut(r))
-          /\ WF_vars(LeaseExpire(r) \/ ClaimUnused(r))
-          /\ WF_vars(ConflictAbandon(r))
-          /\ WF_vars(Deliver(r) \/ Reject(r) \/ Timeout(r))
-          /\ WF_vars(LateDeliver(r) \/ LateDrop(r))
-          /\ WF_vars(ShowEffect(r))
-          /\ WF_vars(Look(r))
+          /\ WF_vars(Only(Gateway(r)))
+          /\ WF_vars(Only(Person(r)))
+          /\ WF_vars(Only(Record(r)))
+          /\ WF_vars(Only(LeaseRunsOut(r)))
+          /\ WF_vars(Only(LeaseExpire(r) \/ ClaimUnused(r)))
+          /\ WF_vars(Only(ConflictAbandon(r)))
+          /\ WF_vars(Only(Deliver(r) \/ Reject(r) \/ Timeout(r)))
+          /\ WF_vars(Only(LateDeliver(r) \/ LateDrop(r)))
+          /\ WF_vars(Only(ShowEffect(r)))
+          /\ WF_vars(Only(Look(r)))
     /\ \A s \in Steps :
-          /\ WF_vars(CompSend(s))
-          /\ WF_vars(CompDeliver(s) \/ CompLose(s))
-          /\ SF_vars(CompDeliver(s))
-          /\ WF_vars(CompLateDeliver(s) \/ CompLateDrop(s))
-          /\ WF_vars(CompAck(s) \/ CompTimeout(s))
-          /\ WF_vars(CompReconcile(s))
+          /\ WF_vars(Only(CompSend(s)))
+          /\ WF_vars(Only(CompDeliver(s) \/ CompLose(s)))
+          /\ SF_vars(Only(CompDeliver(s)))
+          /\ WF_vars(Only(CompLateDeliver(s) \/ CompLateDrop(s)))
+          /\ WF_vars(Only(CompAck(s) \/ CompTimeout(s)))
+          /\ WF_vars(Only(CompReconcile(s)))
 
 FairSpec == Spec /\ Fairness
 
@@ -834,10 +928,24 @@ SoundDisposition ==
         /\ disposition[r] = "CONFIRMED_PRESENT" => applied[r] > 0
         /\ disposition[r] # "NONE" <=> state[r] = "RECONCILED"
 
-\* A run that failed at its first claim did nothing, and nothing of it is on its way.
-\* So the caller can ask for the same again under another key.
-FailedFirstIsHarmless ==
-    \A r \in Runs : (state[r] = "FAILED" /\ gen[r] <= 1) => applied[r] = 0 /\ Quiescent(r)
+\* A run that FAILED did nothing, and nothing of it is on its way.  So the caller can
+\* ask for the same again under another key.
+FailedIsHarmless ==
+    \A r \in Runs : state[r] = "FAILED" => applied[r] = 0 /\ Quiescent(r)
+
+\* Whoever gets the answer of a run made it: nobody takes the answer to another call
+\* for the answer to its own.
+NoSilentReplay ==
+    \A i, j \in Intents : (i # j /\ told[i] = "answer") => (runOf[j] # runOf[i] \/ told[j] # "answer")
+
+\* An intent with a key of its own shares its run with nobody.
+ExplicitKeyIsOwn ==
+    \A i, j \in Intents : (i # j /\ i \notin Derived /\ runOf[i] # None) => runOf[j] # runOf[i]
+
+\* While a run without an own key is open, an equal call leads to it.  So asking again
+\* never makes a second run beside one that may still take effect.
+OpenRunKeepsItsKey ==
+    \A i \in Derived : (runOf[i] # None /\ state[runOf[i]] \notin TerminalStates) => current = runOf[i]
 
 \* A compensating (inverse) effect is never replayed while a prior attempt is
 \* unreconciled: the target applies each compensation at most once.
@@ -879,7 +987,10 @@ SafetyInvariant ==
     /\ StepRunInjective
     /\ CompensationsLeqEffects
     /\ SoundDisposition
-    /\ FailedFirstIsHarmless
+    /\ FailedIsHarmless
+    /\ NoSilentReplay
+    /\ ExplicitKeyIsOwn
+    /\ OpenRunKeepsItsKey
     /\ NoUnreconciledCompensationReplay
     /\ CompensatedIsUndone
     /\ MonotonicLeaseOwnership

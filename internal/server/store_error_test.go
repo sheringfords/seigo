@@ -251,7 +251,7 @@ func TestNoSilentStateDivergenceOnStoreError(t *testing.T) {
 		}))
 		defer breaking.Close()
 		target := s.cfg.Targets["pay"]
-		target.BaseURL = breaking.URL
+		target.BaseURL, target.AtomicErrors = breaking.URL, true
 		s.cfg.Targets["pay"] = target
 		status, body := pay("lock")
 		f.breaks("")

@@ -37,6 +37,8 @@ func (e *Engine) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 type actionSurface struct {
 	e   *Engine
 	req RunRequest
+	// derived says that the caller gave no key.
+	derived bool
 
 	res *RunResult
 	err error
@@ -45,12 +47,12 @@ type actionSurface struct {
 // Propose implements effectkernel.Surface. Templates are rendered here, so that a
 // mistake in one never becomes a run.
 func (s *actionSurface) Propose(ctx context.Context) *effectkernel.Proposal {
-	p, err := s.propose()
+	p, err := s.propose(ctx)
 	s.err = err
 	return p
 }
 
-func (s *actionSurface) propose() (*effectkernel.Proposal, error) {
+func (s *actionSurface) propose(ctx context.Context) (*effectkernel.Proposal, error) {
 	e, req := s.e, s.req
 	name := strings.TrimSpace(req.ActionName)
 	act, ok := e.Config.Actions[name]
@@ -73,11 +75,19 @@ func (s *actionSurface) propose() (*effectkernel.Proposal, error) {
 	}
 	key := strings.TrimSpace(req.IdempotencyKey)
 	if key == "" {
-		derived, err := identity.ForAction(name, inputs)
+		first, err := identity.ForAction(name, inputs)
 		if err != nil {
 			return nil, fmt.Errorf("derive canonical operation key: %w", err)
 		}
-		key, call.keySource = derived, "auto"
+		intent, err := admission.ResolveIntent(ctx, e.Store, e.now(), admission.DerivedCall{Name: first, Identity: act.Identity(), ReadOnly: act.EffectClass() == config.EffectReadOnly,
+			Keys: func(scope, _ int) ([]string, error) { return []string{identity.InScope(first, scope)}, nil }})
+		if errors.Is(err, ErrIntentKeyRequired) {
+			return nil, fmt.Errorf("action %q: %w: give the run a key that names this one intent (--key), or let the operator declare effect_identity for the action", name, err)
+		}
+		if err != nil {
+			return nil, err
+		}
+		key, call.keySource, s.derived = intent.Key, "auto", true
 	}
 	inputHash, err := proof.HashInputs(inputs)
 	if err != nil {
@@ -131,12 +141,22 @@ func (s *actionSurface) propose() (*effectkernel.Proposal, error) {
 }
 
 // Render implements effectkernel.Surface.
-func (s *actionSurface) Render(_ context.Context, out effectkernel.Outcome) {
+func (s *actionSurface) Render(ctx context.Context, out effectkernel.Outcome) {
 	run := out.Run
 	res := &RunResult{Run: run, Deduplicated: out.Kind != effectkernel.Sent && out.Kind != effectkernel.Held, ProbeResult: out.Probe,
 		RetriedAfterAbsent: out.Retried, LockWarning: out.Fence, RecordWarning: out.Unrecorded}
 	switch out.Kind {
-	case effectkernel.Sent, effectkernel.Settled, effectkernel.InFlight:
+	case effectkernel.Settled:
+		if s.derived && feedback.RefusedBefore(run) == "" {
+			asked, err := admission.ToldToAskAgain(ctx, s.e.Store, run)
+			if err != nil {
+				s.err = fmt.Errorf("read the evidence of the run: %w", err)
+				return
+			}
+			res.Duplicate = !asked && run.State != StateReconciled
+		}
+		s.res = res
+	case effectkernel.Sent, effectkernel.InFlight:
 		s.res = res
 	case effectkernel.Held:
 		res.Deduplicated, res.AwaitingApproval = out.Repeated, true

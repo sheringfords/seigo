@@ -14,6 +14,7 @@ import (
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/shadow"
 	"github.com/sheringfords/seigo/internal/store"
+	"github.com/sheringfords/seigo/internal/testintent"
 )
 
 // These tests run the real server, store and Git with many agents at once.
@@ -70,6 +71,7 @@ func (w *shadowWorld) call(who, method, path, body string) shadowReply {
 		r.Header.Set("X-Seigo-Seen-Witness", w.witness("Bearer tok-"+who, session))
 	}
 	rec := httptest.NewRecorder()
+	testintent.Add(r)
 	w.srv.ServeHTTP(rec, r)
 	return parseShadowReply(rec.Code, rec.Body.Bytes())
 }

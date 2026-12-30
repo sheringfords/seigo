@@ -69,8 +69,15 @@ const (
 	// CodeInvalidAttribute refuses a call whose X-Seigo-Attr-* headers do not fit search_attributes.
 	CodeInvalidAttribute = "invalid_search_attribute"
 	// CodeInvalidCallback refuses a call whose X-Seigo-Callback-URL is not in callback_allowlist.
-	CodeInvalidCallback  = "invalid_callback_url"
-	CodeOccurrenceGap    = "occurrence_gap"
+	CodeInvalidCallback = "invalid_callback_url"
+	CodeOccurrenceGap   = "occurrence_gap"
+	// CodeIntentKeyRequired is for a write that does not say which intent it belongs to.
+	CodeIntentKeyRequired = "intent_key_required"
+	// CodeDuplicateCall is for a call without a key of its own that was made already.
+	CodeDuplicateCall = "duplicate_call"
+	// CodeKeyNotCarried is for a tool that is called idempotent and does not get the
+	// key of the call.
+	CodeKeyNotCarried    = "idempotency_key_not_carried"
 	CodeOccurrenceOpen   = "previous_occurrence_open"
 	CodeRefused          = "refused"
 	CodeNotGranted       = "target_not_granted"
@@ -149,12 +156,19 @@ var codes = map[string]entry{
 	CodeNotGranted:         {ChooseOtherApproach, "This target is not granted to you. " + sayOther},
 	CodeRouteNotAllowed:    {ChooseOtherApproach, "This target does not accept this method and path. " + sayOther},
 	CodeToolNotAllowed:     {ChooseOtherApproach, "This target does not accept calls of this tool. " + sayOther},
-	CodeRuleDenied:         {ChooseOtherApproach, "A rule that people made after an earlier mistake forbids this call. " + sayOther},
-	CodeRulesUnavailable:   {RetrySame, "Seigo could not read its rules. Nothing was sent. " + sayAgain},
-	CodeRulesLost:          {ChooseOtherApproach, "Seigo could not read its rules and ended this call. Nothing was sent. Tell the user."},
-	CodeSagaUndone:         {ChooseOtherApproach, "This call belongs to a transaction that is being undone. Nothing was sent. Do not repeat it. Tell the user."},
-	CodeDeadlinePassed:     {ChooseOtherApproach, "The time for this call is over and it was ended. Nothing was sent. Do not repeat it. Tell the user."},
-	CodeTooEarly:           {RetrySame, "The call came in TLS early data and was not taken. Nothing was sent. " + sayAgain},
+	CodeIntentKeyRequired: {FixCall, "This write names no intent, so a repeat could not be told from a second one. Nothing was sent. " +
+		"Send it with a key of its own: the header X-Seigo-Key, or " + protocol.MetaIntentKey + " in _meta of a tools/call. " +
+		"If you cannot, tell the user: an operator can declare effect_identity."},
+	CodeDuplicateCall: {UseResult, "The same call was made already, and it was not sent again. Use the answer that it got then. Do not change the call to send it again. " +
+		"If a second effect is wanted, tell the user: it needs an intent key of its own."},
+	CodeKeyNotCarried: {ChooseOtherApproach, "This tool is set up as idempotent and gets no key, so a repeated call would take effect twice. " +
+		"Nothing was sent. Tell the user: an operator has to set mcp_idempotency for the target."},
+	CodeRuleDenied:       {ChooseOtherApproach, "A rule that people made after an earlier mistake forbids this call. " + sayOther},
+	CodeRulesUnavailable: {RetrySame, "Seigo could not read its rules. Nothing was sent. " + sayAgain},
+	CodeRulesLost:        {ChooseOtherApproach, "Seigo could not read its rules and ended this call. Nothing was sent. Tell the user."},
+	CodeSagaUndone:       {ChooseOtherApproach, "This call belongs to a transaction that is being undone. Nothing was sent. Do not repeat it. Tell the user."},
+	CodeDeadlinePassed:   {ChooseOtherApproach, "The time for this call is over and it was ended. Nothing was sent. Do not repeat it. Tell the user."},
+	CodeTooEarly:         {RetrySame, "The call came in TLS early data and was not taken. Nothing was sent. " + sayAgain},
 	CodeUpstreamLimited: {RetrySame, "The target asked for a pause, and whether the call took effect is not known yet. Wait for the time in retry_after_ms, then send exactly the same call again. " +
 		"Do not change it or send others in its place. Seigo does not run it twice."},
 	CodeLeaseLost:    {OutcomeUnknown, "This worker has lost its claim on the run. Stop the work. What it did so far may have taken effect. Do not repeat it in any form. Tell the user."},
@@ -222,6 +236,8 @@ type Envelope struct {
 	// OperatorHint is a command for a human. It is never part of what a model
 	// is shown as an instruction.
 	OperatorHint string `json:"-"`
+	// DuplicateOf is the run that a repeated call belongs to.
+	DuplicateOf string `json:"duplicate_of,omitempty"`
 }
 
 // codeForm is the form of a stable error code. Any other error text is prose
@@ -269,6 +285,12 @@ func Read(status int, state string, body map[string]any) Envelope {
 	known, listed = codes[e.Code]
 	if !listed {
 		known = codes[codeForStatus(status)]
+	}
+	if e.Code == CodeDuplicateCall {
+		e.DuplicateOf = text("duplicate_of")
+		if state == store.StateFailed {
+			known.directive = TargetFailed
+		}
 	}
 	e.Directive, e.Message, e.Outcome = known.directive, known.message, outcomes[known.directive]
 	if e.Directive == FixCall && (e.Code == CodeInvalidRequest || e.Code == "invalid_guard_input") {
@@ -357,6 +379,10 @@ const (
 	metaState = "io.seigo/state"
 	metaKey   = "io.seigo/operation_key"
 	metaHint  = "io.seigo/operator_hint"
+
+	// MetaDuplicateOf is in the _meta of a tool result that a server gave earlier, for
+	// another call with the same key. It names the run.
+	MetaDuplicateOf = "io.seigo/duplicate_of"
 )
 
 // NullID is the id of an answer to a message whose id could not be read.
@@ -377,7 +403,7 @@ func (e Envelope) ToolResult(extra string) json.RawMessage {
 		content = append(content, map[string]string{"type": "text", "text": extra})
 	}
 	out := map[string]any{
-		"isError":           e.Outcome != Done,
+		"isError":           e.Outcome != Done || e.Code == CodeDuplicateCall,
 		"content":           content,
 		"structuredContent": map[string]any{"seigo": e},
 	}

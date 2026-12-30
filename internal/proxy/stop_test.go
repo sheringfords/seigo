@@ -13,6 +13,7 @@ import (
 	"github.com/sheringfords/seigo/internal/permit"
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/store"
+	"github.com/sheringfords/seigo/internal/testintent"
 )
 
 func stopProxy(t *testing.T, timeout time.Duration) (*Proxy, *store.Store) {
@@ -106,7 +107,7 @@ func TestStoppedSessionRecordsTheCallInFlight(t *testing.T) {
 	_, neverRead := io.Pipe() // the client does not read its answer
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go func() { _ = p.Serve(ctx, clientIn, neverRead, downOut, target) }()
+	go func() { _ = p.Serve(ctx, testintent.Lines(clientIn), neverRead, downOut, target) }()
 	go func() { _, _ = io.WriteString(client, payCall) }()
 	arrived := make(chan string, 1)
 	go func() {
@@ -135,7 +136,7 @@ func TestDownstreamThatDoesNotRead(t *testing.T) {
 	out := &strings.Builder{}
 	done := make(chan error, 1)
 	go func() {
-		done <- p.Serve(context.Background(), strings.NewReader(payCall+strings.Replace(payCall, `"n":1`, `"n":2`, 1)), out, downOut, target)
+		done <- p.Serve(context.Background(), testintent.Lines(strings.NewReader(payCall+strings.Replace(payCall, `"n":1`, `"n":2`, 1))), out, downOut, target)
 	}()
 	if err := soon(t, "the session", done); err != nil {
 		t.Fatal(err)

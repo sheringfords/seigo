@@ -185,8 +185,9 @@ func TestRegisterEffect(t *testing.T) {
 					t.Fatal(err)
 				}
 				run.ReconciliationDisposition, run.ReconciliationReason, run.ReconciliationActor = c.disposition, "r", "op"
+				seenAt := run.UpdatedAt
 				run.ReconciledAt, run.UpdatedAt = awakeAt(5), awakeAt(5)
-				if err := st.Reconcile(t.Context(), id, *run, proof.Event{RunID: run.ID, EventType: proof.EventReconciled, TimestampUTC: awakeAt(5), Actor: "op"}); err != nil {
+				if err := st.Reconcile(t.Context(), id, *run, seenAt, proof.Event{RunID: run.ID, EventType: proof.EventReconciled, TimestampUTC: awakeAt(5), Actor: "op"}); err != nil {
 					t.Fatal(err)
 				}
 			}

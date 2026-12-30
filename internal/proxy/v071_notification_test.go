@@ -18,6 +18,7 @@ import (
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/proxy"
 	"github.com/sheringfords/seigo/internal/store"
+	"github.com/sheringfords/seigo/internal/testintent"
 )
 
 // lenientDownstream records every message it receives, including
@@ -78,7 +79,7 @@ func notificationSession(t *testing.T, lines ...string) ([]string, string) {
 	// has been processed before the session ends.
 	lines = append(lines, `{"jsonrpc":"2.0","id":99,"method":"ping"}`)
 	var out strings.Builder
-	if err := p.Serve(t.Context(), strings.NewReader(strings.Join(lines, "\n")+"\n"), &out, downOutR, downInW); err != nil {
+	if err := p.Serve(t.Context(), testintent.Lines(strings.NewReader(strings.Join(lines, "\n")+"\n")), &out, downOutR, downInW); err != nil {
 		t.Fatal(err)
 	}
 	_ = downInW.Close()

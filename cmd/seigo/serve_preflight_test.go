@@ -25,6 +25,7 @@ import (
 
 	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/server"
+	"github.com/sheringfords/seigo/internal/testintent"
 )
 
 func TestExposure(t *testing.T) {
@@ -326,7 +327,7 @@ func ask(t *testing.T, client *http.Client, method, url, token string, header ..
 	for i := 0; i+1 < len(header); i += 2 {
 		req.Header.Set(header[i], header[i+1])
 	}
-	resp, err := client.Do(req)
+	resp, err := testintent.Do(client, req)
 	if err != nil {
 		t.Fatal(err)
 	}

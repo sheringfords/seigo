@@ -38,7 +38,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         rpc = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        key = self.headers.get("Idempotency-Key")
+        key = (rpc.get("params") or {}).get("_meta", {}).get("idempotency-key")
         if rpc.get("method") == "tools/call":
             if key not in answers or key is None:
                 answers[key] = call(rpc["params"]["name"], rpc["params"].get("arguments", {}))
