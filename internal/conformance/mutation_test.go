@@ -71,12 +71,261 @@ var mutants = []mutant{
 		pkg:  "./internal/store", run: "^TestBackendContractSQLite$",
 	},
 	{
+		name: "a sum of money is rounded", invariant: "I4",
+		file: "internal/model/decimal.go",
+		old:  "return fromScaled(new(big.Int).Add(d.scaled(scale), o.scaled(scale)), scale)",
+		new: `_ = scale
+	x, _ := d.Float64()
+	y, _ := o.Float64()
+	z, _ := DecimalFromFloat(x + y)
+	return z`,
+		pkg: "./internal/model", run: "Decimal",
+	},
+	{
+		name: "a parameter is read as a float64", invariant: "I4",
+		file: "internal/policy/policy.go",
+		old: `	d, err := model.ParseDecimal(text)
+	return d, err == nil`,
+		new: `	f, err := json.Number(text).Float64()
+	d, _ := model.DecimalFromFloat(f)
+	return d, err == nil`,
+		pkg: "./internal/server", run: "^TestRefusedCallIsNoDuplicate$",
+	},
+	{
+		name: "a policy ignores the currency of the call", invariant: "I4",
+		file: "internal/policy/policy.go",
+		old:  "	case got != want:",
+		new:  "	case false:",
+		pkg:  "./internal/server", run: "^TestRefusedCallIsNoDuplicate$",
+	},
+	{
+		name: "a call without a currency passes the policy", invariant: "I4",
+		file: "internal/policy/policy.go",
+		old:  `return fmt.Errorf("the call does not state its currency in %q, and only %s is allowed", field, want)`,
+		new:  `return nil`,
+		pkg:  "./internal/server", run: "^TestRefusedCallIsNoDuplicate$",
+	},
+	{
+		name: "a lease ignores the currency of the call", invariant: "I4",
+		file: "internal/lease/rfc003.go",
+		old:  `if l.Currency != "" && actx.Currency != l.Currency {`,
+		new:  "if false {",
+		pkg:  "./internal/lease", run: "^TestLeaseTotalsAndCurrency$",
+	},
+	{
+		name: "a lease with a token total takes a call that states none", invariant: "I4",
+		file: "internal/lease/rfc003.go",
+		old: `		if actx.Tokens == nil {
+`,
+		new: `		if actx.Tokens == nil {
+			return nil
+		}
+		if false {
+`,
+		pkg: "./internal/lease", run: "^TestLeaseTotalsAndCurrency$",
+	},
+	{
+		name: "a child is not compared with its parent at use", invariant: "I4",
+		file: "internal/lease/attenuate.go",
+		old:  "		if err := checkAttenuation(child, parent); err != nil {",
+		new:  "		if err := checkAttenuation(child, parent); false {",
+		pkg:  "./internal/lease", run: "^TestForgedChildIsRefusedAtUse$",
+	},
+	{
+		name: "a changed ancestor in the store is believed", invariant: "I4",
+		file: "internal/lease/attenuate.go",
+		old:  "		if err := m.VerifySignature(parent); err != nil {",
+		new:  "		if err := m.VerifySignature(parent); false {",
+		pkg:  "./internal/lease", run: "^TestChangedRowIsRefusedAtUse$",
+	},
+	{
+		name: "the columns of a lease are believed", invariant: "I4",
+		file: "internal/lease/attenuate.go",
+		old:  " || row.MaxCalls != l.MaxCalls {",
+		new:  " {",
+		pkg:  "./internal/lease", run: "^TestChangedRowIsRefusedAtUse$",
+	},
+	{
+		name: "a child widens the total of its parent", invariant: "I4",
+		file: "internal/lease/attenuate.go",
+		old:  "	if !amountWithin(child.MaxTotalAmount, parent.MaxTotalAmount) {",
+		new:  "	if false {",
+		pkg:  "./internal/lease", run: "^TestForgedChildIsRefusedAtUse$",
+	},
+	{
+		name: "a lease of version 3 takes an amount beside the signed one", invariant: "I4",
+		file: "internal/lease/lease.go",
+		old:  "		if !exact {",
+		new:  "		if false && !exact {",
+		pkg:  "./internal/lease", run: "^TestSignaturesBeforeTheDomainStillVerify$",
+	},
+	{
+		name: "the total of a lease is not signed", invariant: "I4",
+		file: "internal/lease/lease.go",
+		old:  "	if !l.MaxTotalAmount.IsZero() {",
+		new:  "	if false {",
+		pkg:  "./internal/lease", run: "^TestChangedRowIsRefusedAtUse$",
+	},
+	{
+		name: "the total amount of a lease is not checked", invariant: "I4",
+		file: "internal/store/budget.go",
+		old:  "if !limit.Amount.IsZero() && used.Amount.Add(spend.Amount).Cmp(limit.Amount) > 0 {",
+		new:  "if false {",
+		pkg:  "./internal/store", run: "^TestLeaseTotals",
+	},
+	{
+		name: "the token total can overflow", invariant: "I4",
+		file: "internal/store/budget.go",
+		old:  "spend.Tokens <= limit.Tokens-used.Tokens",
+		new:  "used.Tokens+spend.Tokens <= limit.Tokens",
+		pkg:  "./internal/store", run: "^TestLeaseTotalsRefuse$",
+	},
+	{
+		name: "a negative amount fills up a total", invariant: "I4",
+		file: "internal/store/budget.go",
+		old:  "	if spend.Amount.Sign() < 0 || spend.Tokens < 0 {",
+		new:  "	if false {",
+		pkg:  "./internal/store", run: "^TestLeaseTotalsRefuse$",
+	},
+	{
+		name: "a call that was not sent keeps its money", invariant: "I4",
+		file: "internal/store/budget.go",
+		old:  "before.Amount.Sub(back.Amount).String()",
+		new:  "before.Amount.String()",
+		pkg:  "./internal/store", run: "^TestLeaseTotalsUnderConcurrency$",
+	},
+	{
+		name: "concurrent calls read the same total", invariant: "I4",
+		file: "internal/store/budget.go",
+		old:  "pgForUpdate = ` FOR UPDATE`",
+		new:  "pgForUpdate = ` `",
+		pkg:  "./internal/store", run: "^TestLeaseTotalsUnderConcurrency$/^postgres$", env: "SEIGO_TEST_PG_DSN",
+	},
+	{
+		name: "a near-duplicate is sent", invariant: "I2",
+		file: "internal/effectkernel/gate.go",
+		old:  "	if near != nil {",
+		new:  "	if false {",
+		pkg:  "./internal/server", run: "^TestNearDuplicateAfterACheckpointRestoreIsHeld$",
+	},
+	{
+		name: "a call without its effect_identity is sent", invariant: "I2",
+		file: "internal/effectkernel/gate.go",
+		old:  `		note.Summary = "the effect_identity cannot be read: " + err.Error()`,
+		new:  "		return nil, nil",
+		pkg:  "./internal/server", run: "^TestNearDuplicateAfterACheckpointRestoreIsHeld$",
+	},
+	{
+		name: "tenants share their effects", invariant: "I3",
+		file: "internal/store/v23.go",
+		old:  "WHERE i.tenant_id = $2 AND i.digest = $3 AND i.run_id <> $1",
+		new:  "WHERE $2 = $2 AND i.digest = $3 AND i.run_id <> $1",
+		pkg:  "./internal/store", run: "^TestRegisterEffect$/^sqlite$",
+	},
+	{
+		name: "a number and its text are two effects", invariant: "I2",
+		file: "internal/effectkernel/identity.go",
+		old:  "	if d, ok := policy.StrictDecimal(v); ok {",
+		new:  `	if d, ok := policy.StrictDecimal(v); ok && fmt.Sprintf("%T", v) != "string" {`,
+		pkg:  "./internal/effectkernel", run: "^TestIdentityDigest$",
+	},
+	{
+		name: "two calls with one effect wait for each other", invariant: "I2",
+		file: "internal/store/v23.go",
+		old:  "OR i.seq < mine.seq AND (",
+		new:  "OR (",
+		pkg:  "./internal/store", run: "^TestRegisterEffect",
+	},
+	{
+		name: "an approved near-duplicate does not hold the first run", invariant: "I2",
+		file: "internal/store/v23.go",
+		old: `			r.state IN ('DISPATCHED', 'UNCERTAIN')
+`,
+		new: `			i.seq < mine.seq AND r.state IN ('DISPATCHED', 'UNCERTAIN')
+`,
+		pkg: "./internal/store", run: "^TestRegisterEffect$",
+	},
+	{
+		name: "near-duplicates register at the same time", invariant: "I2",
+		file: "internal/store/v23.go",
+		old:  "if _, err := tx.exec(ctx, pgLockEffect, e.TenantID, e.Digest); err != nil {",
+		new:  "if _, err := tx.exec(ctx, `SELECT $1 || $2`, e.TenantID, e.Digest); err != nil {",
+		pkg:  "./internal/store", run: "^TestRegisterEffectUnderConcurrency$/^postgres$", env: "SEIGO_TEST_PG_DSN",
+	},
+	{
+		name: "the same epoch is good for another holder", invariant: "I1",
+		file: "sdk/go/fence.go",
+		old:  "AND last_fence_epoch = $2 AND holder = $3 AND holder <> ''",
+		new:  "AND last_fence_epoch = $2",
+		pkg:  "./sdk/go", run: "^TestRequireFence$",
+	},
+	{
+		name: "an equal epoch counts as a new generation", invariant: "I1",
+		file: "sdk/go/fence.go",
+		old:  "WHERE t.last_fence_epoch < excluded.last_fence_epoch`",
+		new:  "WHERE t.last_fence_epoch <= excluded.last_fence_epoch`",
+		pkg:  "./sdk/go", run: "^TestRequireFence$",
+	},
+	{
+		name: "a fence for another resource is taken", invariant: "I1",
+		file: "sdk/go/fence.go",
+		old:  `if resource == "" || f.Resource != resource {`,
+		new:  "if false {",
+		pkg:  "./sdk/go", run: "^TestRequireFence$",
+	},
+	{
+		name: "a refused write keeps its epoch", invariant: "I1",
+		file: "sdk/go/fence.go",
+		old: `				return errFenceRollback
+`,
+		new: `				return nil
+`,
+		pkg: "./sdk/go", run: "^TestRequireFence$",
+	},
+	{
+		name: "a write is reported before its commit", invariant: "I1",
+		file: "sdk/go/fence.go",
+		old:  "		default: // also a store that did not call write",
+		new: `		case answer.header != nil:
+			answer.send(w)
+		default: // also a store that did not call write`,
+		pkg: "./sdk/go", run: "^TestFenceStoreThatFails$",
+	},
+	{
+		name: "the Python rule takes an older epoch of the same holder", invariant: "I1",
+		file: "sdk/python/seigo/fence.py",
+		old:  "return self.epoch == last_epoch and self.holder",
+		new:  "return self.epoch <= last_epoch and self.holder",
+		pkg:  "./sdk/go", run: "^TestFenceOfTheOtherLanguages$/^python3$",
+	},
+	{
+		name: "the Python store takes an equal epoch", invariant: "I1",
+		file: "sdk/python/seigo/fence.py",
+		old:  `"WHERE t.last_fence_epoch < excluded`,
+		new:  `"WHERE t.last_fence_epoch <= excluded`,
+		pkg:  "./sdk/go", run: "^TestFenceOfTheOtherLanguages$/^python3$",
+	},
+	{
+		name: "the Node rule takes an older epoch of the same holder", invariant: "I1",
+		file: "sdk/ts/src/fence.mjs",
+		old:  "fence.epoch === BigInt(last.epoch)",
+		new:  "fence.epoch <= BigInt(last.epoch)",
+		pkg:  "./sdk/go", run: "^TestFenceOfTheOtherLanguages$/^node$",
+	},
+	{
+		name: "the jitter of a long duration overflows", invariant: "I14 (simulated time)",
+		file: "internal/dst/rng.go",
+		old:  "min(uint64(base)-spread+off, math.MaxInt64)",
+		new:  "(uint64(base) - spread + off)",
+		pkg:  "./internal/dst", run: "^TestJitterOfLargeDurations$",
+	},
+	{
 		name: "remove shared ancestor budget charge", invariant: "I4",
 		file: "internal/store/budget.go",
-		old: `	if !charged {
+		old: `		held = &leaseHoldRow{Leases: ids, Spent: map[string]LeaseSpend{}}
 		for _, id := range ids {
 `,
-		new: `	if !charged {
+		new: `		held = &leaseHoldRow{Leases: ids, Spent: map[string]LeaseSpend{}}
 		for _, id := range ids {
 			if id != ids[0] {
 				continue
@@ -2086,15 +2335,15 @@ var mutants = []mutant{
 	{
 		name: "lease limit ignores a call without an amount", invariant: "I4",
 		file: "internal/lease/rfc003.go",
-		old:  "return amount != nil && *amount >= 0",
-		new:  "return amount == nil || *amount >= 0",
+		old:  "return amount != nil && amount.Sign() >= 0 && amount.Cmp(limit) <= 0",
+		new:  "return amount == nil || amount.Sign() >= 0 && amount.Cmp(limit) <= 0",
 		pkg:  "./internal/lease", run: "^TestAmountLimitNeedsAnAmount$",
 	},
 	{
 		name: "amount in the query string ignored", invariant: "I4",
 		file: "internal/guard/kernel.go",
-		old:  "if l.LimitsAmount() && queryNames(",
-		new:  "if false && queryNames(",
+		old:  "if limited && queryNames(action, field) {",
+		new:  "if limited && false && queryNames(action, field) {",
 		pkg:  "./internal/guard", run: "^TestLeaseAmountFailsClosed$",
 	},
 	{
@@ -3201,9 +3450,9 @@ var mutants = []mutant{
 	},
 	{
 		name: "child lease leaves the segment of its parent", invariant: "I7 (clearance at dispatch)",
-		file: "internal/lease/lease.go",
+		file: "internal/lease/attenuate.go",
 		old:  "!MatchResourcePrefix(child.ResourcePrefix, parent.ResourcePrefix)",
-		new:  "!strings.HasPrefix(child.ResourcePrefix, parent.ResourcePrefix)",
+		new:  "child.ResourcePrefix[:min(len(child.ResourcePrefix), len(parent.ResourcePrefix))] != parent.ResourcePrefix",
 		pkg:  "./internal/lease", run: "^TestAttenuationStaysInTheSegment$",
 	},
 	{
@@ -7687,7 +7936,20 @@ func TestMutantsAreKilled(t *testing.T) {
 			if err := os.WriteFile(mutated, []byte(mut), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			ov, _ := json.Marshal(map[string]map[string]string{"Replace": {path: mutated}})
+			replaced := map[string]string{path: mutated}
+			if strings.HasPrefix(m.file, "sdk/") && !strings.HasSuffix(m.file, ".go") {
+				// Python and Node read the file themselves, so they get a copy of sdk.
+				replaced = nil
+				sdk := filepath.Join(dir, "sdk")
+				if err := os.CopyFS(sdk, os.DirFS(filepath.Join(root, "sdk"))); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(dir, m.file), []byte(mut), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				t.Setenv("SEIGO_SDK_DIR", sdk)
+			}
+			ov, _ := json.Marshal(map[string]map[string]string{"Replace": replaced})
 			ovPath := filepath.Join(dir, "overlay.json")
 			if err := os.WriteFile(ovPath, ov, 0o600); err != nil {
 				t.Fatal(err)
