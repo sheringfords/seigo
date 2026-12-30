@@ -68,9 +68,29 @@
     answered `50`. Older leases stay valid, and older servers refuse the new ones. A program that verifies leases offline needs this version.
 24. **A lease is compared with its parent at each use.** A child that allows more than its parent, or a row in the database that differs from the signed lease,
     is refused, whoever signed it.
+25. **Every error answer of the HTTP API is a problem (RFC 9457).** Its content type is `application/problem+json`, also on the routes under `/v1` that sent
+    `application/json`. `error` and the other members stay as they were. New are `type`, `title`, `status`, `detail`, `code`, `outcome` and `retryable`. Read `code` and
+    `outcome` in new programs. A `405` and a `404` of `/v1` have a body now. The reports of `/v1/health` stay plain JSON.
+    See [RFC-006](docs/rfcs/RFC-006-seigo-effect-wire-protocol.md#322-errors-are-problems).
+26. **In an error of `/v1/effects`, `outcome` is one of the six values of a problem.** How the effect ended (`succeeded`, `failed`, `rolled_back` or `uncertain`) is in
+    `effect_outcome`, in every answer. An answer that is no error still has it in `outcome` too. Upgrade the SDKs with the server. An older SDK whose claim finds that another worker
+    has finished in the meantime can raise its general error, and gets the outcome with the next call.
+27. **The SDKs read the answer, and not the status alone.** `call` in Python and TypeScript raised `UncertainError` for each `409`, and `CircuitBreakerOpenError` for each `503`. Now a stale epoch, a key that was
+    used for another call and a call that is not valid raise the new `RefusedError`, and a call that is still running raises `InFlightError`. `PolicyDeniedError` is a kind of `RefusedError`. An error that the target itself answered with, such as a `403`, is a plain `SeigoError`.
+    The headers decide who answered, and never the body: Seigo marks each answer of a target on `/proxy/` and `/mcp/` with the new `X-Seigo-Answered-By: target`. Such an error has `from_target` (`fromTarget`), and its `code`,
+    `outcome` and `retryable` are empty. Upgrade the server with the SDKs: an older server does not mark its own error about a run that has failed, and that becomes a plain `SeigoError` too.
+28. **The log of `seigo serve` has another form.** Each record is one line with `time`, `level` and `msg`, or JSON with `--log-format json`. A program that reads
+    lines with `seigo: ` needs a change. See [logs](docs/operations.md#logs).
+29. **More failures of the store stop an operation** that went on before: the move of leases, quarantines and memory from an old version, the record of where a run came
+    from, and `sagas.json` if it cannot be read. `/v1/health?deep=1`, `/v1/runs` and `/v1/quarantine` answer with an error where they said 0 or nothing.
+30. **A fence token of the old form with a resource that is not UTF-8 is refused.** The present form cannot write such a name.
 
 ### Fixed
 
+- A revocation or a call count of a lease could be lost in the move from version 0.7, if the database failed in the middle. A quarantine that was lifted could
+  come back in the same way.
+- A call could be sent although its place in the quarantine graph was not stored. A later quarantine of its parent then missed it.
+- Locks, lease charges and epoch records that could not be written after a call left no trace. The log names the run now.
 - Amounts in policies, rules and leases were compared as `float64`. `0.1 + 0.2` was more than `0.3`, and above 2^53 two different amounts could be equal.
   They are exact decimals now, also in the thresholds of `mcp_tool` rules. A rule from before keeps the threshold that was stored: if it had more than about
   16 digits, make it again. A bare number from 2^53 on that a `float64` does not hold is still refused in a call by canonical JSON. Send it as a text.
@@ -112,6 +132,8 @@
 
 ### Changed
 
+- Canonical JSON has one implementation, `internal/canonjson`. Not a byte of its output changed. Signed events, receipts and leases keep the form from before RFC 8785,
+  because their signatures cover it. No other package may use that form.
 - `seigo --help` shows six commands: `init`, `up`, `connect`, `approve` (with `deny` and `changes`), `verify` and `shadow`. The others are in
   `seigo admin --help`. Every command from before still works under its old name.
 - `seigo proxy` and `seigo wrap` are kept for older setups, and say so on stderr. `seigo connect --stdio` with `seigo serve` is the way to connect
@@ -127,6 +149,14 @@
 
 ### Added
 
+- **`GET /metrics`** in OpenMetrics 1.0: latency of the gate, runs by outcome, open unknown outcomes, audit gaps, calls that wait for a lock, lost dispatch leases and
+  probes. It always needs a token, of an operator or the one in `SEIGO_METRICS_TOKEN`, which opens nothing else. See [metrics](docs/operations.md#metrics).
+- **Structured logs** (`seigo serve --log-format json`). A filter takes tokens, passwords and the secrets of the server out of each record.
+- **W3C Trace Context.** The trace ID of a caller is in the signed events of the admission and the dispatch. A target gets `traceparent` and `tracestate` if it has
+  `trace_context: true`. See [traces](docs/operations.md#traces).
+- `code`, `outcome` and `retryable` on the errors of the Python and TypeScript SDKs, and `Outcome` and `Retryable` in Go. `protocol/vectors/problems.json` has answers of
+  a server with what a client has to make of them.
+- A fuzz target for each parser of input that Seigo wrote itself (`make fuzz`), and a workflow for a run of all mutants, which is started by hand.
 - **Handlers for targets that check `X-Seigo-Fence-Token`**, in Go (`seigo.RequireFence`), Python (`FenceMiddleware`) and TypeScript (`requireFence`), without
   dependencies. They refuse a write that arrives after a newer one, in the transaction of the write. See
   [how a target checks the token](docs/provider-contracts.md#how-a-target-checks-the-fence-token).

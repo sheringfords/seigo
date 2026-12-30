@@ -8,6 +8,7 @@ import (
 
 	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/protocol"
+	"github.com/sheringfords/seigo/internal/tracectx"
 )
 
 // What a target learns about Seigo, and what Seigo learns from a target that is
@@ -16,7 +17,8 @@ import (
 // cleanEgress takes out every header that names Seigo or a proxy on the way. A
 // provider on the internet has no use for them: they show how the network behind
 // is built, and a firewall may refuse them. What stays was asked for in seigo.yaml:
-// the fence token with fence_token_header, and the claim with heartbeat_timeout.
+// the fence token with fence_token_header, and the claim with heartbeat_timeout. The
+// trace context of a caller is only there with trace_context.
 // It runs before the headers: of the target are set, which are sent as written.
 func cleanEgress(h http.Header, target config.TargetConfig) {
 	for name := range h {
@@ -28,6 +30,11 @@ func cleanEgress(h http.Header, target config.TargetConfig) {
 			delete(h, name)
 		}
 	}
+}
+
+// traceOf is the trace context of a request, if it has one that can be read.
+func traceOf(r *http.Request) tracectx.Context {
+	return tracectx.Parse(r.Header.Values(tracectx.HeaderParent), r.Header.Values(tracectx.HeaderState))
 }
 
 // maxRetryAfter bounds how long a target can hold a run. An operator can settle the

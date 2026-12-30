@@ -1,4 +1,4 @@
-.PHONY: build test race race-server race-full mutants mutants-changed sim demo clean
+.PHONY: build test race race-server race-full mutants mutants-changed fuzz sim demo clean
 
 BIN := bin/seigo
 
@@ -37,6 +37,15 @@ mutants:
 SINCE := origin/main
 mutants-changed:
 	SEIGO_MUTATION=1 SEIGO_MUTATION_SINCE=$(SINCE) go test -count=1 -timeout 0 -v -run '^TestMutantsAreKilled$$' ./internal/conformance
+
+# Every fuzz target, each for FUZZTIME.
+FUZZTIME := 15s
+fuzz:
+	@grep -rEo '^func Fuzz[A-Za-z0-9_]+' --include='*_test.go' cmd internal sdk | sort | \
+	while IFS=: read -r file target; do \
+		echo "$${target#func } in $$(dirname "$$file")"; \
+		go test -run '^$$' -fuzz "^$${target#func }\$$" -fuzztime $(FUZZTIME) -fuzzminimizetime 10x "./$$(dirname "$$file")" </dev/null || exit 1; \
+	done
 
 # With the 1,000 seeds of the probe packs, of which race runs 100.
 sim:

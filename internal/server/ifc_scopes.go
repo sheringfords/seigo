@@ -11,7 +11,6 @@ import (
 	"io"
 	"net/http"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/sheringfords/seigo/internal/config"
@@ -47,22 +46,8 @@ func decodeB64Header(v string) ([]byte, error) {
 	return base64.RawURLEncoding.Strict().DecodeString(v)
 }
 
-// lockedWriter makes one log writer safe for concurrent requests.
-type lockedWriter struct {
-	mu sync.Mutex
-	w  io.Writer
-}
-
-func (l *lockedWriter) Write(b []byte) (int, error) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return l.w.Write(b)
-}
-
-// warnf writes one line to the server log.
-func (s *Server) warnf(format string, args ...any) {
-	fmt.Fprintf(s.warnings, "seigo: "+format+"\n", args...)
-}
+// warnf writes one warning to the server log.
+func (s *Server) warnf(format string, args ...any) { s.log.Warn(fmt.Sprintf(format, args...)) }
 
 func ifcDeny(w http.ResponseWriter, code, detail string) {
 	writeJSON(w, http.StatusForbidden, map[string]any{"error": code, "detail": detail})

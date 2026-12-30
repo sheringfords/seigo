@@ -7,7 +7,8 @@
 // than silently test nothing), then runs the oracle test unmutated (control,
 // must pass) and mutated (must fail). Mutants with the same oracle share the
 // control. SEIGO_MUTATION_SINCE=<git ref> runs only the mutants that the changes
-// since that commit can concern (`make mutants-changed`).
+// since that commit can concern (`make mutants-changed`), and SEIGO_MUTATION_SHARD=i/n
+// one of n parts, as the workflow mutants-nightly does, which is started by hand.
 //
 // The DST harness carries one more mutant of its own ("probe_always_absent",
 // sim.TestT15_ReplayTwiceAndMinimizeFailingSchedule).
@@ -19,10 +20,12 @@ package conformance
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -3094,11 +3097,11 @@ var mutants = []mutant{
 		old: "if !ed25519.Verify(pub, pae(payload), sig) {",
 		new: "if false && !ed25519.Verify(pub, pae(payload), sig) {",
 		pkg: "./internal/witness", run: "^TestVectors$"},
-	{name: "witness with duplicate keys", invariant: "SP1", file: "internal/witness/json.go",
+	{name: "witness with duplicate keys", invariant: "SP1", file: "internal/canonjson/profile.go",
 		old: "if _, dup := out[k]; dup {",
 		new: "if _, dup := out[k]; false && dup {",
 		pkg: "./internal/witness", run: "^TestVectors$"},
-	{name: "witness number in another spelling", invariant: "SP1", file: "internal/witness/json.go",
+	{name: "witness number in another spelling", invariant: "SP1", file: "internal/canonjson/profile.go",
 		old: " || strconv.FormatInt(n, 10) != lit",
 		new: "",
 		pkg: "./internal/witness", run: "^TestVectors$"},
@@ -6032,6 +6035,8 @@ ORDER BY e.xid ASC`,
 		file: "internal/effectkernel/authority.go",
 		old:  "if ctx.Err() != nil {\n\t\tif err == nil {",
 		new:  "if false {\n\t\tif err == nil {",
+		// Without the record of the origin, which a caller that is gone does not get either.
+		more: [][2]string{{"\treq.Context = ctx\n", "\treq.Context = context.WithoutCancel(ctx)\n"}},
 		pkg:  "./internal/effectkernel", run: "^TestCallerThatLeavesAroundTheClaim$",
 	},
 	{
@@ -7523,7 +7528,7 @@ ORDER BY e.xid ASC`,
 		new: "if false {",
 		pkg: "./sdk/go", run: "^TestRedirectsAreRefused$"},
 	{name: "Do takes an answer without an outcome for a settlement", invariant: "EF6 (Do does not repeat blindly)", file: "sdk/go/seigo.go",
-		old: "silent := got.status == http.StatusOK && got.Outcome == \"\"",
+		old: "silent := got.status == http.StatusOK && got.known() == \"\"",
 		new: "silent := false",
 		pkg: "./sdk/go", run: "^TestUnreadableSettlements$"},
 	{name: "Do waits for an answer that does not come", invariant: "EF6 (Do does not repeat blindly)", file: "sdk/go/seigo.go",
@@ -7807,6 +7812,339 @@ ORDER BY e.xid ASC`,
 		old: "\tif len(clears) > 0 {",
 		new: "\tif len(clears) > 1 {",
 		pkg: "./internal/shadow", run: "^TestShadowMaskingStatisticsPostgres$", env: "SEIGO_SHADOW_PG_DSN"}, // and PostgreSQL 18
+	{name: "the strict form sorts members by UTF-8", invariant: "W1 (one canonical form)", file: "internal/canonjson/write.go",
+		old: "strictForm = form{compareUTF16,",
+		new: "strictForm = form{strings.Compare,",
+		pkg: "./internal/canonjson", run: "^TestFormsAreFixed$"},
+	{name: "the profile form sorts members by UTF-8", invariant: "W1 (one canonical form)", file: "internal/canonjson/write.go",
+		old: "profileForm = form{compareUTF16,",
+		new: "profileForm = form{strings.Compare,",
+		pkg: "./internal/canonjson", run: "^TestFormsAreFixed$"},
+	{name: "the legacy form gets the order of RFC 8785", invariant: "W1 (one canonical form)", file: "internal/canonjson/write.go",
+		old: "legacyForm = form{strings.Compare,",
+		new: "legacyForm = form{func(a, b string) int { _ = strings.Compare; return compareUTF16(a, b) },",
+		pkg: "./internal/canonjson", run: "^TestFormsAreFixed$"},
+	{name: "the legacy form gets the escapes of RFC 8785", invariant: "W1 (one canonical form)", file: "internal/canonjson/write.go",
+		old: "strings.Compare, writeLegacyText,",
+		new: "strings.Compare, writeText,",
+		pkg: "./internal/canonjson", run: "^TestFormsAreFixed$"},
+	{name: "the legacy form escapes for HTML", invariant: "W1 (one canonical form)", file: "internal/canonjson/legacy.go",
+		old: "SetEscapeHTML(false)",
+		new: "SetEscapeHTML(true)",
+		pkg: "./internal/canonjson", run: "^TestFormsAreFixed$"},
+	{name: "the canonical writer takes text that is not UTF-8", invariant: "W1 (one canonical form)", file: "internal/canonjson/write.go",
+		old: "if !utf8.ValidString(s) {",
+		new: "if false && !utf8.ValidString(s) {",
+		pkg: "./internal/canonjson", run: "^TestFormsRefuse$"},
+	{name: "the canonical writer has no limit of depth", invariant: "W1 (one canonical form)", file: "internal/canonjson/write.go",
+		old: "if depth > maxJCSDepth && f.tooDeep != nil {",
+		new: "if false && depth > maxJCSDepth {",
+		pkg: "./internal/canonjson", run: "^TestFormsRefuse$"},
+	{name: "the profile form writes integers beyond 2^53", invariant: "W1 (one canonical form)", file: "internal/canonjson/write.go",
+		old: "if n > maxProfileInt || n < -maxProfileInt {",
+		new: "if n > maxProfileInt && n < -maxProfileInt {",
+		pkg: "./internal/canonjson", run: "^TestFormsRefuse$"},
+	{name: "a change that failed inside counts as harmless to repeat", invariant: "W2 (one problem format)", file: "internal/feedback/problem.go",
+		old: "if e.Directive = OutcomeUnknown; again ||",
+		new: "if e.Directive = RetrySame; again ||",
+		pkg: "./internal/feedback", run: "^TestReadControl$"},
+	{name: "a read that failed inside counts as an unknown effect", invariant: "W2 (one problem format)", file: "internal/feedback/problem.go",
+		old: "if e.Directive = OutcomeUnknown; again || status",
+		new: "if e.Directive = OutcomeUnknown; status",
+		pkg: "./internal/feedback", run: "^TestReadControl$"},
+	{name: "retryable does not follow the outcome", invariant: "W2 (one problem format)", file: "internal/feedback/problem.go",
+		old: `body["retryable"] = e.Outcome, e.Outcome == Retry`,
+		new: `body["retryable"] = e.Outcome, false`,
+		pkg: "./internal/feedback", run: "^TestReadControl$"},
+	{name: "the outcome of a settled effect is that of its request", invariant: "W2 (one problem format)", file: "internal/feedback/problem.go",
+		old: "\t\te.Outcome = own\n",
+		new: "\t\t_ = own\n",
+		pkg: "./internal/server", run: "^TestProblemVectors$"},
+	{name: "a control-plane error is no problem", invariant: "W2 (one problem format)", file: "internal/server/respond.go",
+		old: "c != nil && isProblem(status, body)",
+		new: "c != nil && false",
+		pkg: "./internal/server", run: "^TestControlPlaneProblems$"},
+	{name: "a report about health becomes a problem", invariant: "W2 (one problem format)", file: "internal/server/respond.go",
+		old: "report || status < 400",
+		new: "report && false || status < 400",
+		pkg: "./internal/server", run: "^TestNoSilentStateDivergenceOnStoreError$"},
+	{name: "an answer of Seigo on the proxy route is not marked", invariant: "W2 (one problem format)", file: "internal/server/agent_reply.go",
+		old: "\t\th.Set(headerAnswerStatus, strconv.Itoa(status))\n",
+		new: "",
+		pkg: "./internal/server", run: "^TestProblemVectors$"},
+	{name: "an answer of the target is not named as one", invariant: "W2 (one problem format)", file: "internal/server/agent_reply.go",
+		old: "\t\th.Set(protocol.HeaderAnsweredBy, protocol.AnsweredByTarget)\n",
+		new: "",
+		pkg: "./internal/server", run: "^TestProblemVectors$"},
+	{name: "an answer of Seigo is named as the target's", invariant: "W2 (one problem format)", file: "internal/server/agent_reply.go",
+		old: `if h := a.Header(); h.Get(headerAnswerStatus) == "" {`,
+		new: "if h := a.Header(); true {",
+		pkg: "./internal/server", run: "^TestProblemVectors$"},
+	{name: "a problem about a settled effect hides how it ended", invariant: "W2 (one problem format)", file: "internal/server/effects.go",
+		old: "} else if known, ok := settledOutcome[outcome]; ok {",
+		new: "} else if known, ok := settledOutcome[outcome]; ok && false {",
+		pkg: "./internal/server", run: "^TestProblemVectors$"},
+	{name: "the Python SDK does not read the outcome uncertain", invariant: "W3 (an SDK knows an unknown outcome)", file: "sdk/python/seigo/problem.py",
+		old: ` or outcome == "uncertain"`,
+		new: "",
+		pkg: "./sdk/go", run: "^TestVectorsOfTheOtherLanguages$/^python3$"},
+	{name: "the Python SDK takes a refusal for an unknown outcome", invariant: "W3 (an SDK knows an unknown outcome)", file: "sdk/python/seigo/problem.py",
+		old: `return "denied" if status == 403 else "refused"`,
+		new: `return "uncertain"`,
+		pkg: "./sdk/go", run: "^TestVectorsOfTheOtherLanguages$/^python3$"},
+	{name: "the Python SDK takes an answer of the target for Seigo's", invariant: "W3 (an SDK knows an unknown outcome)", file: "sdk/python/seigo/problem.py",
+		old: `if from_target(headers):`,
+		new: "if False:",
+		pkg: "./sdk/go", run: "^TestVectorsOfTheOtherLanguages$/^python3$"},
+	{name: "the Python SDK does not read who answered", invariant: "W3 (an SDK knows an unknown outcome)", file: "sdk/python/seigo/problem.py",
+		old: `header(headers, "X-Seigo-Answered-By") == "target" or `,
+		new: "",
+		pkg: "./sdk/go", run: "^TestVectorsOfTheOtherLanguages$/^python3$"},
+	{name: "the Python SDK takes a settled answer of an older server for Seigo's", invariant: "W3 (an SDK knows an unknown outcome)", file: "sdk/python/seigo/problem.py",
+		old: ` or header(headers, "X-Seigo-State") in _SETTLED`,
+		new: "",
+		pkg: "./sdk/go", run: "^TestVectorsOfTheOtherLanguages$/^python3$"},
+	{name: "an error in Python repeats the target's words as Seigo's", invariant: "W3 (an SDK knows an unknown outcome)", file: "sdk/python/seigo/client.py",
+		old: "self._said = {} if from_target else self.payload",
+		new: "self._said = self.payload",
+		pkg: "./sdk/go", run: "^TestVectorsOfTheOtherLanguages$/^python3$"},
+	{name: "the Python SDK takes a bad gateway for a clear failure", invariant: "W3 (an SDK knows an unknown outcome)", file: "sdk/python/seigo/problem.py",
+		old: "if status in (502, 504):",
+		new: "if False:",
+		pkg: "./sdk/go", run: "^TestVectorsOfTheOtherLanguages$/^python3$"},
+	{name: "the Node SDK does not read the outcome uncertain", invariant: "W3 (an SDK knows an unknown outcome)", file: "sdk/ts/src/problem.mjs",
+		old: ` || outcome === "uncertain"`,
+		new: "",
+		pkg: "./sdk/go", run: "^TestVectorsOfTheOtherLanguages$/^node$"},
+	{name: "the Node SDK takes a refusal for an unknown outcome", invariant: "W3 (an SDK knows an unknown outcome)", file: "sdk/ts/src/problem.mjs",
+		old: `return status === 403 ? "denied" : "refused"`,
+		new: `return "uncertain"`,
+		pkg: "./sdk/go", run: "^TestVectorsOfTheOtherLanguages$/^node$"},
+	{name: "the Node SDK takes an answer of the target for Seigo's", invariant: "W3 (an SDK knows an unknown outcome)", file: "sdk/ts/src/problem.mjs",
+		old: `if (fromTarget(headers)) return status`,
+		new: "if (false) return status",
+		pkg: "./sdk/go", run: "^TestVectorsOfTheOtherLanguages$/^node$"},
+	{name: "the Node SDK does not read who answered", invariant: "W3 (an SDK knows an unknown outcome)", file: "sdk/ts/src/problem.mjs",
+		old: `headers.get("X-Seigo-Answered-By") === "target" || `,
+		new: "",
+		pkg: "./sdk/go", run: "^TestVectorsOfTheOtherLanguages$/^node$"},
+	{name: "the Node SDK takes a settled answer of an older server for Seigo's", invariant: "W3 (an SDK knows an unknown outcome)", file: "sdk/ts/src/problem.mjs",
+		old: ` || settled.has(headers.get("X-Seigo-State"))`,
+		new: "",
+		pkg: "./sdk/go", run: "^TestVectorsOfTheOtherLanguages$/^node$"},
+	{name: "an error in Node repeats the target's words as Seigo's", invariant: "W3 (an SDK knows an unknown outcome)", file: "sdk/ts/seigo.mjs",
+		old: "this.#said = fromTarget ? {} : payload;",
+		new: "this.#said = payload;",
+		pkg: "./sdk/go", run: "^TestVectorsOfTheOtherLanguages$/^node$"},
+	{name: "the Node SDK takes a bad gateway for a clear failure", invariant: "W3 (an SDK knows an unknown outcome)", file: "sdk/ts/src/problem.mjs",
+		old: "if (status === 502 || status === 504)",
+		new: "if (false)",
+		pkg: "./sdk/go", run: "^TestVectorsOfTheOtherLanguages$/^node$"},
+	{name: "the Python client reads how an effect ended from the outcome of the problem", invariant: "W3 (an SDK knows an unknown outcome)", file: "sdk/python/seigo/client.py",
+		old: `return now.get("effect_outcome") or now.get("outcome")`,
+		new: `return now.get("outcome")`,
+		pkg: "./sdk/go", run: "^TestVectorsOfTheOtherLanguages$/^python3$"},
+	{name: "the Node client reads how an effect ended from the outcome of the problem", invariant: "W3 (an SDK knows an unknown outcome)", file: "sdk/ts/src/effects.mjs",
+		old: "data.effect_outcome || data.outcome",
+		new: "data.outcome",
+		pkg: "./sdk/go", run: "^TestVectorsOfTheOtherLanguages$/^node$"},
+	{name: "the Go SDK reads how an effect ended from the outcome of the problem", invariant: "W3 (an SDK knows an unknown outcome)", file: "sdk/go/seigo.go",
+		old: `if a.EffectOutcome != "" {`,
+		new: "if false {",
+		pkg: "./sdk/go", run: "^TestProblemsOfEffects$"},
+	{name: "the Go SDK does not know a refusal", invariant: "W3 (an SDK knows an unknown outcome)", file: "sdk/go/seigo.go",
+		old: ` || a.Outcome == "refused":`,
+		new: ":",
+		pkg: "./sdk/go", run: "^TestProblemsOfEffects$"},
+	{name: "the Go SDK passes an outcome on that is none", invariant: "W3 (an SDK knows an unknown outcome)", file: "sdk/go/seigo.go",
+		old: "\tcase \"done\", \"failed\", \"refused\", \"awaiting_approval\", \"uncertain\", \"retry\":\n",
+		new: "\tdefault:\n",
+		pkg: "./sdk/go", run: "^TestProblemsOfEffects$"},
+	{name: "a moved revocation that failed is dropped", invariant: "W4 (no store error is dropped)", file: "internal/lease/lease.go",
+		old: `return fmt.Errorf("move the revocation of lease %s: %w", rec.Lease.ID, err)`,
+		new: "_ = err",
+		pkg: "./internal/server", run: "^TestNoSilentStateDivergenceOnStoreError$"},
+	{name: "a lease that could not be moved is dropped", invariant: "W4 (no store error is dropped)", file: "internal/lease/lease.go",
+		old: `return fmt.Errorf("move lease %s: %w", rec.Lease.ID, err)`,
+		new: "_ = err",
+		pkg: "./internal/server", run: "^TestNoSilentStateDivergenceOnStoreError$"},
+	{name: "the old leases stay and nobody hears of it", invariant: "W4 (no store error is dropped)", file: "internal/lease/lease.go",
+		old: `return fmt.Errorf("clear the moved leases: %w", err)`,
+		new: "_ = err",
+		pkg: "./internal/server", run: "^TestNoSilentStateDivergenceOnStoreError$"},
+	{name: "a second try of the move stops at a lease that is there", invariant: "W4 (no store error is dropped)", file: "internal/lease/lease.go",
+		old: " && !errors.Is(err, store.ErrLeaseDuplicate) {\n\t\t\t\treturn fmt.Errorf(\"move",
+		new: " {\n\t\t\t\treturn fmt.Errorf(\"move",
+		pkg: "./internal/server", run: "^TestNoSilentStateDivergenceOnStoreError$"},
+	{name: "the old quarantines stay and nobody hears of it", invariant: "W4 (no store error is dropped)", file: "internal/airlock/quarantine.go",
+		old: `return fmt.Errorf("clear the moved quarantines: %w", err)`,
+		new: "_ = err",
+		pkg: "./internal/server", run: "^TestNoSilentStateDivergenceOnStoreError$"},
+	{name: "the old memory stays and nobody hears of it", invariant: "W4 (no store error is dropped)", file: "internal/memory/memory.go",
+		old: `return fmt.Errorf("clear the moved memory: %w", err)`,
+		new: `_ = fmt.Errorf("%w", err)`,
+		pkg: "./internal/server", run: "^TestNoSilentStateDivergenceOnStoreError$"},
+	{name: "a descendant that is not fenced is not reported", invariant: "W4 (no store error is dropped)", file: "internal/airlock/quarantine.go",
+		old: `return fmt.Errorf("%w; the quarantine of run %s itself is not recorded: %w", refusal, run, err)`,
+		new: "return refusal",
+		pkg: "./internal/server", run: "^TestNoSilentStateDivergenceOnStoreError$"},
+	{name: "quarantines that cannot be read count as none", invariant: "W4 (no store error is dropped)", file: "internal/airlock/quarantine.go",
+		old: `return nil, nil, fmt.Errorf("read the quarantines: %w", err)`,
+		new: "return nil, nil, nil",
+		pkg: "./internal/server", run: "^TestNoSilentStateDivergenceOnStoreError$"},
+	{name: "a coordinator starts without the sagas of its file", invariant: "W4 (no store error is dropped)", file: "internal/tx/saga.go",
+		old: `return nil, fmt.Errorf("read %s: %w", c.stateFile, err)`,
+		new: "c.sagas = map[string]*Saga{}",
+		pkg: "./internal/server", run: "^TestNoSilentStateDivergenceOnStoreError$"},
+	{name: "a call is sent whose origin is not on record", invariant: "W4 (no store error is dropped)", file: "internal/effectkernel/authority.go",
+		old: "if err := k.Guards.RecordProvenance(run.ID, *req); err != nil {",
+		new: "if err := k.Guards.RecordProvenance(run.ID, *req); err != nil && false {",
+		pkg: "./internal/server", run: "^TestNoSilentStateDivergenceOnStoreError$"},
+	{name: "a lock that was not given back is not logged", invariant: "W4 (no store error is dropped)", file: "internal/effectkernel/dispatch.go",
+		old: "\tif fenceErr != nil {\n",
+		new: "\tif false {\n",
+		pkg: "./internal/server", run: "^TestNoSilentStateDivergenceOnStoreError$"},
+	{name: "uncertain runs that cannot be counted are none", invariant: "W4 (no store error is dropped)", file: "internal/server/handlers_health.go",
+		old: "if err != nil { // 0 would say",
+		new: "if err != nil && false { // 0 would say",
+		pkg: "./internal/server", run: "^TestNoSilentStateDivergenceOnStoreError$"},
+	{name: "a missing event is reported past the log of the server", invariant: "W4 (no store error is dropped)", file: "internal/store/audit.go",
+		old: "\tauditState.warnings = w\n",
+		new: "\t_ = w\n",
+		pkg: "./internal/store", run: "^TestAuditWarningsGoWhereTheServerSays$"},
+	{name: "the message of a log record is not filtered", invariant: "W5 (no secret in the log)", file: "internal/logging/logging.go",
+		old: "rec.Level, r.text(rec.Message), rec.PC",
+		new: "rec.Level, rec.Message, rec.PC",
+		pkg: "./internal/logging", run: "^TestNoSecretReachesTheLog$"},
+	{name: "a log attribute with the name of a secret is shown", invariant: "W5 (no secret in the log)", file: "internal/logging/logging.go",
+		old:  "if proof.IsSecretKey(a.Key) {",
+		new:  "if false {",
+		more: [][2]string{{"\n\tv := a.Value.Resolve()", "\n\tv := a.Value.Resolve()\n\t_ = proof.IsSecretKey"}},
+		pkg:  "./internal/logging", run: "^TestNoSecretReachesTheLog$"},
+	{name: "an error in a log record is not filtered", invariant: "W5 (no secret in the log)", file: "internal/logging/logging.go",
+		old: "r.text(fmt.Sprint(v.Any()))",
+		new: "fmt.Sprint(v.Any())",
+		pkg: "./internal/logging", run: "^TestNoSecretReachesTheLog$"},
+	{name: "the attributes of a logger are not filtered", invariant: "W5 (no secret in the log)", file: "internal/logging/logging.go",
+		old: "clean[i] = r.attr(a)",
+		new: "clean[i] = a",
+		pkg: "./internal/logging", run: "^TestNoSecretReachesTheLog$"},
+	{name: "a log group is not filtered", invariant: "W5 (no secret in the log)", file: "internal/logging/logging.go",
+		old: "clean = append(clean, r.attr(member))",
+		new: "clean = append(clean, member)",
+		pkg: "./internal/logging", run: "^TestNoSecretReachesTheLog$"},
+	{name: "a shorter secret hides the longer one from the filter", invariant: "W5 (no secret in the log)", file: "internal/logging/logging.go",
+		old: "return len(b) - len(a)",
+		new: "return len(a) - len(b)",
+		pkg: "./internal/logging", run: "^TestNoSecretReachesTheLog$"},
+	{name: "the password of a DSN is logged", invariant: "W5 (no secret in the log)", file: "internal/logging/logging.go",
+		old: `userinfoRe.ReplaceAllString(r.known.Replace(s), "${1}"+redacted+"@")`,
+		new: "r.known.Replace(s)",
+		pkg: "./internal/logging", run: "^TestNoSecretReachesTheLog$"},
+	{name: "serve does not tell the log its tokens", invariant: "W5 (no secret in the log)", file: "cmd/seigo/serve_preflight.go",
+		old: "secrets = slices.AppendSeq(secrets, maps.Keys(auth.AgentTokens))",
+		new: "_ = maps.Keys(auth.AgentTokens)",
+		pkg: "./cmd/seigo", run: "^TestServeSecrets$"},
+	{name: "metrics are open without authentication", invariant: "W6 (metrics)", file: "internal/server/handlers_metrics.go",
+		old: "if !p.Enforced {",
+		new: "if false {",
+		pkg: "./internal/server", run: "^TestMetricsNeedAToken$"},
+	{name: "an operator of one tenant reads the metrics of all", invariant: "W6 (metrics)", file: "internal/server/handlers_metrics.go",
+		old: "&& !s.isGlobalOperator(p)",
+		new: "&& false",
+		pkg: "./internal/server", run: "^TestMetricsNeedAToken$"},
+	{name: "an agent reads the metrics", invariant: "W6 (metrics)", file: "internal/server/handlers_metrics.go",
+		old: "s.requireRole(w, r, RoleOperator)",
+		new: "s.requireRole(w, r, RoleAgent)",
+		pkg: "./internal/server", run: "^TestMetricsNeedAToken$"},
+	{name: "a server without a metrics token takes an empty one", invariant: "W6 (metrics)", file: "internal/server/handlers_metrics.go",
+		old: `want != "" && `,
+		new: "",
+		pkg: "./internal/server", run: "^TestMetricsNeedAToken$"},
+	{name: "a store that does not answer has no open runs", invariant: "W6 (metrics)", file: "internal/server/handlers_metrics.go",
+		old: `s.log.Error("metrics: the open UNCERTAIN runs cannot be counted", "error", err)`,
+		new: "now.OpenUncertain = &n",
+		pkg: "./internal/server", run: "^TestMetricsAndLogOfTheGate$"},
+	{name: "the scraper may have the token of an operator", invariant: "W6 (metrics)", file: "cmd/seigo/serve_preflight.go",
+		old: "} else if who, taken := owner[tok]; taken {",
+		new: "} else if who, taken := owner[tok]; taken && false {",
+		pkg: "./cmd/seigo", run: "^TestMetricsToken$"},
+	{name: "buckets are not cumulative", invariant: "W6 (metrics)", file: "internal/metrics/metrics.go",
+		old: "\t\t\tn += count\n",
+		new: "\t\t\tn = count\n",
+		pkg: "./internal/metrics", run: "^TestExposition$"},
+	{name: "the exposition has no end", invariant: "W6 (metrics)", file: "internal/metrics/metrics.go",
+		old: `seigo_store_up %d\n# EOF\n`,
+		new: `seigo_store_up %d\n`,
+		pkg: "./internal/metrics", run: "^TestExposition$"},
+	{name: "a label can have any value", invariant: "W6 (metrics)", file: "internal/metrics/metrics.go",
+		old: "\treturn other\n",
+		new: "\treturn name\n",
+		pkg: "./internal/metrics", run: "^TestExposition$"},
+	{name: "the time of the target counts as latency of the gate", invariant: "W6 (metrics)", file: "internal/effectkernel/dispatch.go",
+		old: "\tk.passed(ctx, run)\n",
+		new: "\tdefer k.passed(ctx, run)\n",
+		pkg: "./internal/effectkernel", run: "^TestMetricsOfTheKernel$"},
+	{name: "an expired dispatch lease is not counted", invariant: "W6 (metrics)", file: "internal/effectkernel/authority.go",
+		old: "\t\tk.Metrics.LeaseExpired()\n",
+		new: "",
+		pkg: "./internal/effectkernel", run: "^TestMetricsOfTheKernel$"},
+	{name: "a trace ID of zeros is taken", invariant: "W7 (trace context)", file: "internal/tracectx/tracectx.go",
+		old: `strings.Trim(trace, "0") == "" || `,
+		new: "",
+		pkg: "./internal/tracectx", run: "^TestTraceparent$"},
+	{name: "two traceparent headers are taken", invariant: "W7 (trace context)", file: "internal/tracectx/tracectx.go",
+		old: "if len(parent) != 1 {",
+		new: "if len(parent) == 0 {",
+		pkg: "./internal/tracectx", run: "^TestTraceparent$"},
+	{name: "version ff of traceparent is taken", invariant: "W7 (trace context)", file: "internal/tracectx/tracectx.go",
+		old: ` || version == "ff"`,
+		new: "",
+		pkg: "./internal/tracectx", run: "^TestTraceparent$"},
+	{name: "version 00 of traceparent may be longer", invariant: "W7 (trace context)", file: "internal/tracectx/tracectx.go",
+		old: `version != "00" && s[version00]`,
+		new: "s[version00]",
+		pkg: "./internal/tracectx", run: "^TestTraceparent$"},
+	{name: "a key may be in tracestate twice", invariant: "W7 (trace context)", file: "internal/tracectx/tracectx.go",
+		old: " || seen[key] {",
+		new: " {",
+		pkg: "./internal/tracectx", run: "^TestTracestate$"},
+	{name: "a digit may begin a simple key of tracestate", invariant: "W7 (trace context)", file: "internal/tracectx/tracectx.go",
+		old: "return keyPart(s, maxKey) && letter(s[0])",
+		new: "return keyPart(s, maxKey)",
+		pkg: "./internal/tracectx", run: "^TestTracestate$"},
+	{name: "a digit may begin the system of a tracestate key", invariant: "W7 (trace context)", file: "internal/tracectx/tracectx.go",
+		old: "keyPart(system, maxSystem) && letter(system[0])",
+		new: "keyPart(system, maxSystem)",
+		pkg: "./internal/tracectx", run: "^TestTracestate$"},
+	{name: "the parts of a tracestate key have no limit of their own", invariant: "W7 (trace context)", file: "internal/tracectx/tracectx.go",
+		old: `return s != "" && len(s) <= most`,
+		new: `return s != "" && len(s) <= maxKey`,
+		pkg: "./internal/tracectx", run: "^TestTracestate$"},
+	{name: "tracestate has no limit of members", invariant: "W7 (trace context)", file: "internal/tracectx/tracectx.go",
+		old: "len(seen) > maxMembers",
+		new: "false",
+		pkg: "./internal/tracectx", run: "^TestTracestate$"},
+	{name: "tracestate stays without a traceparent", invariant: "W7 (trace context)", file: "internal/tracectx/tracectx.go",
+		old: "\tif !validParent(p) {\n\t\treturn Context{}",
+		new: "\tif !validParent(p) {\n\t\treturn Context{State: strings.Join(state, \",\")}",
+		pkg: "./internal/tracectx", run: "^TestTraceparent$"},
+	{name: "a target gets the trace headers without asking", invariant: "W7 (trace context)", file: "internal/server/effect.go",
+		old: "if target.TraceContext {",
+		new: "if true {",
+		pkg: "./internal/server", run: "^TestTraceContext$"},
+	{name: "the admission has no trace ID", invariant: "W7 (trace context)", file: "internal/store/backend.go",
+		old: `if id := tracectx.FromInputs(r.Inputs).TraceID(); id != "" {`,
+		new: `if id := tracectx.FromInputs(r.Inputs).TraceID(); id != "" && false {`,
+		pkg: "./internal/server", run: "^TestTraceContext$"},
+	{name: "the dispatch has no trace ID", invariant: "W7 (trace context)", file: "internal/effectkernel/dispatch.go",
+		old: `if id := tracectx.FromInputs(run.Inputs).TraceID(); id != "" {`,
+		new: `if id := tracectx.FromInputs(run.Inputs).TraceID(); id != "" && false {`,
+		pkg: "./internal/server", run: "^TestTraceContext$"},
+	{name: "a fence token names a resource that is not UTF-8", invariant: "W8 (strict parsers)", file: "internal/protocol/wire.go",
+		old: "if !utf8.ValidString(s[:i]) {",
+		new: "if false {",
+		pkg: "./internal/protocol", run: "^FuzzParseFenceToken$"},
 }
 
 func repoRoot(t *testing.T) string {
@@ -7913,6 +8251,62 @@ func TestMutantTargetsExist(t *testing.T) {
 	}
 }
 
+// oracle is the test that has to notice a mutant.
+type oracle struct{ pkg, run string }
+
+// shardOf returns part i of n, written "i/n" with i from 1 on. Each mutant is in one
+// part, and those with the same oracle are in the same part, where they share its
+// control.
+func shardOf(mutants []mutant, shard string) ([]mutant, error) {
+	first, last, _ := strings.Cut(shard, "/")
+	i, err1 := strconv.Atoi(first)
+	n, err2 := strconv.Atoi(last)
+	if err1 != nil || err2 != nil || i < 1 || i > n {
+		return nil, fmt.Errorf("SEIGO_MUTATION_SHARD is i/n with i from 1 to n, not %q", shard)
+	}
+	part := map[oracle]int{}
+	var out []mutant
+	for _, m := range mutants {
+		o := oracle{m.pkg, m.run}
+		if _, ok := part[o]; !ok {
+			part[o] = len(part) % n
+		}
+		if part[o] == i-1 {
+			out = append(out, m)
+		}
+	}
+	return out, nil
+}
+
+func TestShardsHaveEveryMutantOnce(t *testing.T) {
+	const n = 12
+	seen, where := map[string]int{}, map[oracle]int{}
+	for i := 1; i <= n; i++ {
+		part, err := shardOf(mutants, fmt.Sprintf("%d/%d", i, n))
+		if err != nil || len(part) < len(mutants)/n/3 {
+			t.Errorf("shard %d has %d of %d mutants: %v", i, len(part), len(mutants), err)
+		}
+		for _, m := range part {
+			seen[m.name]++
+			if o := (oracle{m.pkg, m.run}); where[o] != 0 && where[o] != i {
+				t.Errorf("%s runs in the shards %d and %d", m.run, where[o], i)
+			} else {
+				where[o] = i
+			}
+		}
+	}
+	for _, m := range mutants {
+		if seen[m.name] != 1 {
+			t.Errorf("%q is in %d shards", m.name, seen[m.name])
+		}
+	}
+	for _, bad := range []string{"", "1", "0/2", "3/2", "1/0", "a/b", "1/2/3"} {
+		if part, err := shardOf(mutants, bad); err == nil {
+			t.Errorf("%q gives %d mutants", bad, len(part))
+		}
+	}
+}
+
 func TestMutantsAreKilled(t *testing.T) {
 	if os.Getenv("SEIGO_MUTATION") != "1" {
 		t.Skip("set SEIGO_MUTATION=1 to run the mutation suite")
@@ -7924,9 +8318,16 @@ func TestMutantsAreKilled(t *testing.T) {
 		mutants = concernedBy(mutants, changed)
 		t.Logf("%d mutants concern the %d files that changed since %s", len(mutants), len(changed), since)
 	}
+	if shard := os.Getenv("SEIGO_MUTATION_SHARD"); shard != "" {
+		all := len(mutants)
+		var err error
+		if mutants, err = shardOf(mutants, shard); err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("shard %s has %d of %d mutants", shard, len(mutants), all)
+	}
 	// Mutants with the same oracle share its control. The tree does not change
 	// while the suite runs, so a second control says nothing new.
-	type oracle struct{ pkg, run string }
 	type verdict struct {
 		ok  bool
 		out string
@@ -7967,11 +8368,14 @@ func TestMutantsAreKilled(t *testing.T) {
 			}
 			replaced := map[string]string{path: mutated}
 			if strings.HasPrefix(m.file, "sdk/") && !strings.HasSuffix(m.file, ".go") {
-				// Python and Node read the file themselves, so they get a copy of sdk.
+				// Python and Node read the file themselves, so they get a copy of sdk, and
+				// of the vectors that its tests look for beside it.
 				replaced = nil
 				sdk := filepath.Join(dir, "sdk")
-				if err := os.CopyFS(sdk, os.DirFS(filepath.Join(root, "sdk"))); err != nil {
-					t.Fatal(err)
+				for _, d := range []string{"sdk", "protocol/vectors"} {
+					if err := os.CopyFS(filepath.Join(dir, d), os.DirFS(filepath.Join(root, d))); err != nil {
+						t.Fatal(err)
+					}
 				}
 				if err := os.WriteFile(filepath.Join(dir, m.file), []byte(mut), 0o600); err != nil {
 					t.Fatal(err)

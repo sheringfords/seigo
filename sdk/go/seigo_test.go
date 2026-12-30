@@ -199,6 +199,58 @@ func TestTransportOfTheOtherLanguages(t *testing.T) {
 	inOtherLanguages(t, "test_transport")
 }
 
+func TestVectorsOfTheOtherLanguages(t *testing.T) { inOtherLanguages(t, "test_vectors") }
+
+// The errors of Do for answers that a server gave. The other languages read the same file.
+func TestProblemsOfEffects(t *testing.T) {
+	raw, err := os.ReadFile("../../protocol/vectors/problems.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var vectors struct {
+		Effects []struct {
+			Name, Kind string
+			Status     int
+			Body       json.RawMessage
+		}
+	}
+	if err := json.Unmarshal(raw, &vectors); err != nil {
+		t.Fatal(err)
+	}
+	kinds := map[string]error{"in_flight": ErrInFlight, "uncertain": ErrUncertain, "refused": ErrRefused, "denied": ErrRefused, "approval": ErrApprovalRequired, "failed": ErrFailed}
+	seen := map[string]bool{}
+	for _, c := range vectors.Effects {
+		a := &answer{status: c.Status}
+		if err := json.Unmarshal(c.Body, a); err != nil {
+			t.Fatal(err)
+		}
+		seen[c.Kind] = true
+		_, err := a.end(true, nil)
+		if c.Kind == "" {
+			if err != nil {
+				t.Errorf("%s: %v", c.Name, err)
+			}
+			continue
+		}
+		var said *Error
+		if !errors.As(err, &said) || said.Kind != kinds[c.Kind] {
+			t.Errorf("%s: %v, want %s", c.Name, err, c.Kind)
+			continue
+		}
+		if c.Status >= 400 && (said.Code != a.ErrorCode || said.Code == "" || said.Outcome != a.Outcome || said.Retryable != (a.Outcome == "retry")) {
+			t.Errorf("%s: %+v", c.Name, said)
+		}
+	}
+	if len(seen) != len(kinds)+1 {
+		t.Errorf("only the kinds %v are there", seen)
+	}
+	// An older server says in outcome how the effect ended, which is none of the six.
+	var said *Error
+	if _, err := (&answer{status: 409, Error: "already_settled", Outcome: "rolled_back"}).end(true, nil); !errors.As(err, &said) || said.Kind != ErrFailed || said.Outcome != "" {
+		t.Errorf("an older server: %+v", said)
+	}
+}
+
 func TestFenceOfTheOtherLanguages(t *testing.T) { inOtherLanguages(t, "test_fence") }
 
 func inOtherLanguages(t *testing.T, name string) {

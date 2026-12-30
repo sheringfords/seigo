@@ -16,11 +16,11 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
 	"strings"
 	"syscall"
 
 	"github.com/sheringfords/seigo/internal/atomicfile"
+	"github.com/sheringfords/seigo/internal/canonjson"
 )
 
 const (
@@ -320,92 +320,9 @@ func ParsePublicKeyPEM(pemStr string) (ed25519.PublicKey, error) {
 	return pub, nil
 }
 
-// CanonicalJSON serializes any JSON-compatible value into compact UTF-8 JSON
-// with lexicographically sorted keys and no HTML escaping.
-func CanonicalJSON(v any) ([]byte, error) {
-	raw, err := json.Marshal(v)
-	if err != nil {
-		return nil, err
-	}
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.UseNumber()
-	var generic any
-	if err := dec.Decode(&generic); err != nil {
-		return nil, err
-	}
-	var buf bytes.Buffer
-	if err := writeCanonical(&buf, generic); err != nil {
-		return nil, err
-	}
-	return buf.Bytes(), nil
-}
-
-func writeCanonical(buf *bytes.Buffer, v any) error {
-	switch val := v.(type) {
-	case nil:
-		buf.WriteString("null")
-	case bool:
-		if val {
-			buf.WriteString("true")
-		} else {
-			buf.WriteString("false")
-		}
-	case json.Number:
-		buf.WriteString(val.String())
-	case string:
-		b, err := marshalStringNoEscape(val)
-		if err != nil {
-			return err
-		}
-		buf.Write(b)
-	case []any:
-		buf.WriteByte('[')
-		for i, item := range val {
-			if i > 0 {
-				buf.WriteByte(',')
-			}
-			if err := writeCanonical(buf, item); err != nil {
-				return err
-			}
-		}
-		buf.WriteByte(']')
-	case map[string]any:
-		keys := make([]string, 0, len(val))
-		for k := range val {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-		buf.WriteByte('{')
-		for i, k := range keys {
-			if i > 0 {
-				buf.WriteByte(',')
-			}
-			kb, err := marshalStringNoEscape(k)
-			if err != nil {
-				return err
-			}
-			buf.Write(kb)
-			buf.WriteByte(':')
-			if err := writeCanonical(buf, val[k]); err != nil {
-				return err
-			}
-		}
-		buf.WriteByte('}')
-	default:
-		return fmt.Errorf("unsupported canonical JSON type %T", v)
-	}
-	return nil
-}
-
-func marshalStringNoEscape(s string) ([]byte, error) {
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(s); err != nil {
-		return nil, err
-	}
-	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
-}
+// CanonicalJSON returns the form that events, receipts and leases are signed in. See
+// canonjson.Legacy.
+func CanonicalJSON(v any) ([]byte, error) { return canonjson.Legacy(v) }
 
 // HashInputs computes a deterministic SHA-256 hex digest of an input map.
 func HashInputs(inputs map[string]string) (string, error) {

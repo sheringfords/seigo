@@ -98,7 +98,7 @@ amount is refused. Without `currency` they hold for each currency alike, so 1000
 
 A credential is `env:NAME`, `file:/path` or `vault:path#field`. A literal one is an error, and
 so are unknown keys. `policy`, `timeout`, `attempt_timeout`, `heartbeat_timeout`, `total_deadline`, `headers`, `ifc`, `guards`, `effect`, `tool_effects`, `effect_identity`, `effect_identity_window`, `tool_effect_identity`, `route_effect_identity`,
-`read_only_routes`, `keep_alive_reads`, `dedupe_retention`, `allow_timed_absent_retry`, `fence_token_header`, `mcp_passthrough_methods` and `agent_feedback` mean
+`read_only_routes`, `keep_alive_reads`, `dedupe_retention`, `allow_timed_absent_retry`, `fence_token_header`, `trace_context`, `mcp_passthrough_methods` and `agent_feedback` mean
 what they do in version 1. So do `overload`, `concurrency_mode`, `concurrency_queue`,
 `search_attributes` and `callback_allowlist` at the top level.
 

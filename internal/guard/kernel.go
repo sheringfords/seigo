@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/url"
 	"strconv"
 	"strings"
@@ -19,6 +20,7 @@ import (
 	"github.com/sheringfords/seigo/internal/epoch"
 	"github.com/sheringfords/seigo/internal/gitfence"
 	"github.com/sheringfords/seigo/internal/lease"
+	"github.com/sheringfords/seigo/internal/logging"
 	"github.com/sheringfords/seigo/internal/model"
 	"github.com/sheringfords/seigo/internal/policy"
 	"github.com/sheringfords/seigo/internal/proof"
@@ -79,6 +81,8 @@ type Kernel struct {
 	Concurrency *concurrency.Controller
 	Leases      *lease.Manager
 	Epochs      *epoch.Tracker
+	// Log hears of locks that could not be given back. Nil is standard error.
+	Log *slog.Logger
 }
 
 // New constructs a durable Kernel backed by store.Backend (SQLite WAL or PostgreSQL).
@@ -248,13 +252,13 @@ func (k *Kernel) CheckExecutionWithRefund(req Request, gp config.GuardPolicy, pa
 	rawLease := strings.TrimSpace(req.RawLease)
 	if rawLease == "" {
 		if gp.RequireLease {
-			_ = k.AbortFence(fenceTok)
+			k.dropFence(fenceTok)
 			return nil, nil, fmt.Errorf("%w: capability lease required by policy", ErrLeaseDenied)
 		}
 	} else {
 		l, err := ParseLease(rawLease)
 		if err != nil {
-			_ = k.AbortFence(fenceTok)
+			k.dropFence(fenceTok)
 			return nil, nil, fmt.Errorf("%w: invalid lease: %v", ErrLeaseDenied, err)
 		}
 		// Never req.ResourceKey: the caller chooses it, so it may name a lock but
@@ -262,13 +266,13 @@ func (k *Kernel) CheckExecutionWithRefund(req Request, gp config.GuardPolicy, pa
 		resForLease := strings.TrimSpace(req.DefaultResource)
 		if gp.LeaseResource != "" && l.LimitsResource() {
 			if resForLease, err = DeriveResource(gp.LeaseResource, req.ActionName, params); err != nil {
-				_ = k.AbortFence(fenceTok)
+				k.dropFence(fenceTok)
 				return nil, nil, fmt.Errorf("%w: %v", ErrLeaseDenied, err)
 			}
 		}
 		cost, err := costOf(&l, req.ActionName, gp, params)
 		if err != nil {
-			_ = k.AbortFence(fenceTok)
+			k.dropFence(fenceTok)
 			return nil, nil, fmt.Errorf("%w: %v", ErrLeaseDenied, err)
 		}
 		hold := store.LeaseHold{Key: req.Budget, Holder: randomID("hold_")}
@@ -285,7 +289,7 @@ func (k *Kernel) CheckExecutionWithRefund(req Request, gp config.GuardPolicy, pa
 			Currency:    cost.currency,
 			Tokens:      cost.tokens,
 		}, hold); err != nil {
-			_ = k.AbortFence(fenceTok)
+			k.dropFence(fenceTok)
 			return nil, nil, fmt.Errorf("%w: %v", ErrLeaseDenied, err)
 		}
 		settle = func(spent bool) error { return k.Leases.Settle(hold, spent) }
@@ -317,6 +321,15 @@ func (k *Kernel) AbortFence(tok *concurrency.FenceToken) error {
 		return nil
 	}
 	return errors.Join(k.Concurrency.Abort(*tok), k.AbortFence(tok.Narrower))
+}
+
+// dropFence gives back the locks of a call that is refused. If the store does not
+// take them, they stay until they expire: the refusal is the same, but the next call
+// waits, so the operator is told.
+func (k *Kernel) dropFence(tok *concurrency.FenceToken) {
+	if err := k.AbortFence(tok); err != nil {
+		logging.Or(k.Log).Warn("a lock of a refused call could not be given back", "resource", tok.ResourceKey, "error", err)
+	}
 }
 
 // RenewFence extends an active fencing token's expiration during long dispatches.

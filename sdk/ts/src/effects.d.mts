@@ -48,7 +48,7 @@ export interface EffectResult<T> {
   repeated: boolean;
 }
 
-export type FailureKind = "failed" | "uncertain" | "approval" | "in_flight" | "circuit" | "denied" | "other";
+export type FailureKind = "failed" | "uncertain" | "approval" | "in_flight" | "circuit" | "denied" | "refused" | "other";
 
 export declare function checkTimeout(ms: number): number;
 

@@ -59,6 +59,9 @@ func (s *Server) forwardPassthrough(w http.ResponseWriter, r *http.Request, upst
 	if inEarlyData(r) { // the target decides (RFC 8470, section 5.2)
 		req.Header.Set(headerEarlyData, "1")
 	}
+	if target.TraceContext {
+		traceOf(r).Headers(req.Header.Set)
+	}
 	cleanEgress(req.Header, target)
 	for k, v := range target.Headers {
 		req.Header.Set(k, v)
@@ -136,6 +139,9 @@ func (s *Server) forwardRawPOST(w http.ResponseWriter, r *http.Request, upstream
 	}
 	// RFC-006: preserve MCP Streamable-HTTP transport headers on outbound request.
 	protocol.CopyMCPHeaders(req.Header, r.Header)
+	if target.TraceContext {
+		traceOf(r).Headers(req.Header.Set)
+	}
 	cleanEgress(req.Header, target)
 	for k, v := range target.Headers {
 		req.Header.Set(k, v)

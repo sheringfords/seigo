@@ -350,7 +350,11 @@ func (p *mcpSurface) Propose(ctx context.Context) *effectkernel.Proposal {
 		"tool":      p.tool,
 		"arguments": canonArgs,
 	}
-	inputHash, _ := admittedInputHash(descriptor, inputs)
+	inputHash, err := admittedInputHash(descriptor, inputs)
+	if err != nil {
+		s.internalError(w, "hash the request", err, nil)
+		return nil
+	}
 
 	tenantID := s.tenantFromRequest(r)
 	scopedKey := scopedIdempotencyKey(tenantID, opKey)

@@ -16,19 +16,20 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/sheringfords/seigo/internal/protocol"
 	"github.com/sheringfords/seigo/internal/store"
 )
 
 // Outcome says what is known about the effect.
-type Outcome string
+type Outcome = protocol.Outcome
 
 const (
-	Done             Outcome = "done"
-	Failed           Outcome = "failed"
-	Refused          Outcome = "refused"
-	AwaitingApproval Outcome = "awaiting_approval"
-	Uncertain        Outcome = "uncertain"
-	Retry            Outcome = "retry"
+	Done             = protocol.OutcomeDone
+	Failed           = protocol.OutcomeFailed
+	Refused          = protocol.OutcomeRefused
+	AwaitingApproval = protocol.OutcomeAwaitingApproval
+	Uncertain        = protocol.OutcomeUncertain
+	Retry            = protocol.OutcomeRetry
 )
 
 // Directive says what the agent does next.
@@ -94,6 +95,10 @@ const (
 	CodeUpstreamLimited = "upstream_rate_limited"
 	// CodeLeaseLost is for a heartbeat of a worker whose claim ended.
 	CodeLeaseLost = "lease_lost"
+	// CodeQuiescence and CodeNotUncertain are for a finding about an effect that says
+	// nothing yet.
+	CodeQuiescence   = "quiescence_pending"
+	CodeNotUncertain = "not_uncertain"
 )
 
 type entry struct {
@@ -185,6 +190,10 @@ var codes = map[string]entry{
 	"ifc_scope_inactive":        {StopSession, "The scope of this session has ended. Nothing was sent. " + sayStop},
 	"ifc_taint_persist_failed":  {RetrySame, "Seigo could not complete this call. " + sayAgain},
 	"business_intent_unclaimed": {RetrySame, "Seigo could not complete this call. " + sayAgain},
+
+	// Of the API for effects that a worker carries out.
+	CodeQuiescence:   {RetrySame, "It is too early to say that the effect is absent. " + sayAgain},
+	CodeNotUncertain: {RetrySame, "The outcome of this effect is not in question: somebody holds its claim, or nobody has claimed it yet. " + sayAgain},
 }
 
 var outcomes = map[Directive]Outcome{

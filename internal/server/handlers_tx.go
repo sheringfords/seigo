@@ -272,7 +272,11 @@ func (s *Server) handleQuarantineStatus(w http.ResponseWriter, r *http.Request) 
 	if !ok {
 		return
 	}
-	agents, runs := s.airlock.Status()
+	agents, runs, err := s.airlock.Status()
+	if err != nil { // an empty list would say that nothing is quarantined
+		s.internalError(w, "read the quarantines", err, nil)
+		return
+	}
 	for id := range agents {
 		if !s.canActOnPrincipal(principal, id) {
 			delete(agents, id)

@@ -1,6 +1,13 @@
-// Package canonjson holds the strict JSON reading and the RFC 8785 canonical
-// form that Seigo hashes, and the reading of JSON-RPC (MCP) messages. It
-// imports nothing else of Seigo, so that a package which only needs a canonical
+// Package canonjson holds the strict JSON reading and every canonical form that
+// Seigo hashes or signs, and the reading of JSON-RPC (MCP) messages. There is one
+// writer (write.go) and three forms of it:
+//
+//   - JCS and JCSValue: RFC 8785. Everything new uses this one.
+//   - Profile: RFC 8785 with integers only, the form of an execution witness.
+//   - Legacy: the form of the signatures and digests that were there before
+//     RFC 8785 was. Its bytes are fixed by the ledgers that exist.
+//
+// It imports nothing else of Seigo, so that a package which only needs a canonical
 // digest does not also link the wire protocol, IFC and Airlock.
 package canonjson
 
@@ -11,10 +18,8 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"slices"
 	"strconv"
 	"strings"
-	"unicode/utf16"
 	"unicode/utf8"
 )
 
@@ -36,11 +41,7 @@ func JCS(data []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	var buf bytes.Buffer
-	if err := writeJCS(&buf, v); err != nil {
-		return nil, err
-	}
-	return buf.Bytes(), nil
+	return strictForm.encode(v)
 }
 
 // JCSValue marshals v with encoding/json and returns its JCS form.
@@ -238,93 +239,6 @@ func decimalOf(lit string) decimal {
 	d.exp += len(digits) - len(frac)
 	d.digits = strings.TrimRight(digits, "0")
 	return d
-}
-
-func writeJCSString(buf *bytes.Buffer, s string) {
-	buf.WriteByte('"')
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		switch c {
-		case '"':
-			buf.WriteString(`\"`)
-		case '\\':
-			buf.WriteString(`\\`)
-		case '\b':
-			buf.WriteString(`\b`)
-		case '\f':
-			buf.WriteString(`\f`)
-		case '\n':
-			buf.WriteString(`\n`)
-		case '\r':
-			buf.WriteString(`\r`)
-		case '\t':
-			buf.WriteString(`\t`)
-		default:
-			if c < 0x20 {
-				fmt.Fprintf(buf, `\u%04x`, c)
-			} else {
-				buf.WriteByte(c)
-			}
-		}
-	}
-	buf.WriteByte('"')
-}
-
-func utf16Less(a, b string) int {
-	return slices.Compare(utf16.Encode([]rune(a)), utf16.Encode([]rune(b)))
-}
-
-func writeJCS(buf *bytes.Buffer, v any) error {
-	switch x := v.(type) {
-	case nil:
-		buf.WriteString("null")
-	case bool:
-		if x {
-			buf.WriteString("true")
-		} else {
-			buf.WriteString("false")
-		}
-	case json.Number:
-		s, err := formatNumber(x)
-		if err != nil {
-			return err
-		}
-		buf.WriteString(s)
-	case string:
-		writeJCSString(buf, x)
-	case []any:
-		buf.WriteByte('[')
-		for i, e := range x {
-			if i > 0 {
-				buf.WriteByte(',')
-			}
-			if err := writeJCS(buf, e); err != nil {
-				return err
-			}
-		}
-		buf.WriteByte(']')
-	case map[string]any:
-		keys := make([]string, 0, len(x))
-		for k := range x {
-			keys = append(keys, k)
-		}
-		slices.SortFunc(keys, utf16Less)
-		buf.WriteByte('{')
-		for i, k := range keys {
-			if i > 0 {
-				buf.WriteByte(',')
-			}
-			writeJCSString(buf, k)
-			buf.WriteByte(':')
-			if err := writeJCS(buf, x[k]); err != nil {
-				return err
-			}
-		}
-		buf.WriteByte('}')
-	default:
-		return fmt.Errorf("%w: unsupported type %T", ErrNonCanonicalJSON, v)
-	}
-	return nil
 }
 
 // FoldKey is the seigo.profile.v1 key fold: ASCII A-Z to a-z, and the two

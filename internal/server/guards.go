@@ -358,7 +358,9 @@ func (s *Server) handleEpochStart(w http.ResponseWriter, r *http.Request) {
 	}
 	// v0.8 B2: the abandonment ledger follows the checkpoint tracker. A lost
 	// update is caught up lazily at the next admission.
-	_ = s.abandon.EnsureCurrent(r.Context(), session, st.Epoch)
+	if err := s.abandon.EnsureCurrent(r.Context(), session, st.Epoch); err != nil {
+		s.log.Warn("the epoch ledger does not have a new session yet; the next admission adds it", "error", err)
+	}
 	st.SessionID = s.unscopeForCaller(principal, st.SessionID)
 	writeJSON(w, http.StatusCreated, st)
 }
@@ -399,8 +401,12 @@ func (s *Server) handleEpochAdvance(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.speculation.InvalidateEpoch(session, cp.ParentEpoch)
-	if l, lErr := s.abandon.Ledger(r.Context(), session); lErr == nil && l.Current != 0 && l.Current < cp.Epoch {
-		_ = s.abandon.Advance(r.Context(), session, l.Current, cp.Epoch)
+	l, err := s.abandon.Ledger(r.Context(), session)
+	if err == nil && l.Current != 0 && l.Current < cp.Epoch {
+		err = s.abandon.Advance(r.Context(), session, l.Current, cp.Epoch)
+	}
+	if err != nil {
+		s.log.Warn("the epoch ledger is behind the checkpoint; the next admission catches it up", "epoch", cp.Epoch, "error", err)
 	}
 	cp.SessionID = s.unscopeForCaller(principal, cp.SessionID)
 	writeJSON(w, http.StatusOK, cp)

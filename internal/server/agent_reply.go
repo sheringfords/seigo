@@ -23,10 +23,11 @@ import (
 // passes through unchanged.
 type agentReply struct {
 	http.ResponseWriter
-	r    *http.Request
-	mcp  bool
-	body []byte // the request, once it is read
-	read bool
+	r     *http.Request
+	mcp   bool
+	body  []byte // the request, once it is read
+	read  bool
+	wrote bool
 }
 
 // maxUnreadRequest bounds the request that is read only to find its id, for an
@@ -36,12 +37,29 @@ const maxUnreadRequest = 64 << 10
 func newAgentReply(w http.ResponseWriter, r *http.Request) http.ResponseWriter {
 	mcp := strings.HasPrefix(r.URL.Path, "/mcp/")
 	if !mcp && !strings.HasPrefix(r.URL.Path, "/proxy/") {
-		return w
+		return &controlReply{ResponseWriter: w, r: r}
 	}
 	return &agentReply{ResponseWriter: w, r: r, mcp: mcp}
 }
 
 func (a *agentReply) Unwrap() http.ResponseWriter { return a.ResponseWriter }
+
+// WriteHeader names the target as the author of each answer that Seigo did not mark as
+// its own. The body cannot tell: a target may write what Seigo writes.
+func (a *agentReply) WriteHeader(status int) {
+	a.wrote = true
+	if h := a.Header(); h.Get(headerAnswerStatus) == "" {
+		h.Set(protocol.HeaderAnsweredBy, protocol.AnsweredByTarget)
+	}
+	a.ResponseWriter.WriteHeader(status)
+}
+
+func (a *agentReply) Write(b []byte) (int, error) {
+	if !a.wrote {
+		a.WriteHeader(http.StatusOK)
+	}
+	return a.ResponseWriter.Write(b)
+}
 
 func (c *passthroughCapture) Unwrap() http.ResponseWriter { return c.ResponseWriter }
 
@@ -103,6 +121,11 @@ func (a *agentReply) answer(status int, contentType string, body map[string]any,
 	}
 	if !a.mcp {
 		e.Extend(body)
+		if status >= 400 {
+			e.Problem(status, body)
+			contentType = protocol.ContentTypeProblem
+		}
+		h.Set(headerAnswerStatus, strconv.Itoa(status))
 		h.Set("Content-Type", contentType)
 		a.WriteHeader(status)
 		encodeJSON(a, body)
@@ -130,7 +153,7 @@ func (a *agentReply) writeRPC(status int, hasID, held bool, v any) {
 	encodeJSON(a, v)
 }
 
-// headerAnswerStatus is set on /mcp/ when the answer is Seigo's own. A target
+// headerAnswerStatus is set on /proxy/ and /mcp/ when the answer is Seigo's own. A target
 // cannot set it: only the MCP transport headers of a target are copied.
 const headerAnswerStatus = protocol.HeaderAnswerStatus
 

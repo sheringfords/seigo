@@ -15,18 +15,40 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from .problem import classify, classify_proxy, code_of, from_target, header, outcome_of
 
 class SeigoError(RuntimeError):
-    def __init__(self, message: str, *, status: int = 0, run_id: Optional[str] = None, payload: Optional[Dict[str, Any]] = None):
+    def __init__(self, message: str, *, status: int = 0, run_id: Optional[str] = None, payload: Optional[Dict[str, Any]] = None,
+                 from_target: bool = False):
         super().__init__(message)
         self.status = status
         self.run_id = run_id
         self.payload = payload or {}
+        # Whether the target wrote the payload. Then it is no statement of Seigo's, and
+        # code, outcome, retryable and retry_after say nothing.
+        self.from_target = from_target
+        self._said = {} if from_target else self.payload
 
     @property
     def retry_after(self) -> float:
         """Seconds until the same call can lead further, or 0."""
-        return float(self.payload.get("retry_after_ms") or 0) / 1000
+        return float(self._said.get("retry_after_ms") or 0) / 1000
+
+    @property
+    def code(self) -> str:
+        """The stable code of the answer, such as ``idempotency_conflict``, or ""."""
+        return code_of(self._said)
+
+    @property
+    def outcome(self) -> str:
+        """What is known about the effect: ``done``, ``failed``, ``refused``,
+        ``awaiting_approval``, ``uncertain``, ``retry``, or "" if the answer does not say."""
+        return outcome_of(self._said)
+
+    @property
+    def retryable(self) -> bool:
+        """Whether the same call may be sent again."""
+        return self._said.get("retryable") is True
 
 
 class UncertainError(SeigoError):
@@ -37,12 +59,18 @@ class ApprovalRequiredError(SeigoError):
     """Raised when policy requires human approval before dispatch."""
 
 
-class PolicyDeniedError(SeigoError):
-    """Raised when deterministic policy rules deny the operation."""
+class RefusedError(SeigoError):
+    """Raised when Seigo did not carry out the call and never will as it is: it is not
+    valid, its key was used for another call, or its session is over. ``code`` says why."""
+
+
+class PolicyDeniedError(RefusedError):
+    """Raised when a policy, a grant or another check denies the operation."""
 
 
 class CircuitBreakerOpenError(SeigoError):
-    """Raised when circuit breaker or sliding-window rate limit is open."""
+    """Raised when calls are paused by a circuit breaker or a rate limit, or the server
+    has too much work at once. Nothing was sent."""
 
 
 class InFlightError(SeigoError):
@@ -51,6 +79,19 @@ class InFlightError(SeigoError):
 
 class EffectFailedError(SeigoError):
     """Raised when an effect did not happen, and never will under its key."""
+
+
+_KINDS: Dict[str, type[SeigoError]] = {
+    "approval": ApprovalRequiredError, "uncertain": UncertainError, "in_flight": InFlightError, "circuit": CircuitBreakerOpenError,
+    "denied": PolicyDeniedError, "refused": RefusedError, "failed": EffectFailedError, "other": SeigoError,
+}
+
+
+def _error(kind: str, status: int, data: Dict[str, Any], otherwise: str, run_id: Optional[str] = None) -> SeigoError:
+    """The exception for an answer of a kind that problem.classify found."""
+    said = [data.get(name) for name in ("detail", "message", "error")]
+    text = next((s for s in said if isinstance(s, str) and s), otherwise)
+    return _KINDS[kind](text, status=status, run_id=data.get("run_id") or run_id, payload=data)
 
 
 class NotApplied(Exception):
@@ -248,21 +289,21 @@ class AsyncSeigoClient:
         path: str,
         body: Optional[Dict[str, Any]] = None,
         headers: Optional[Dict[str, str]] = None,
-    ) -> tuple[int, Dict[str, Any]]:
+    ) -> tuple[int, Dict[str, str], Dict[str, Any]]:
         req = self._prepare(method, path, body, headers)
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                status = resp.status
+                status, got = resp.status, dict(resp.headers.items())
                 data = resp.read().decode("utf-8")
         except urllib.error.HTTPError as err:
-            status = err.code
+            status, got = err.code, dict(err.headers.items()) if err.headers else {}
             data = err.read().decode("utf-8") if err.fp else ""
 
         try:
             parsed = json.loads(data) if data.strip() else {}
         except json.JSONDecodeError:
             parsed = {"raw": data}
-        return status, parsed
+        return status, got, parsed
 
     async def _request(
         self,
@@ -271,7 +312,8 @@ class AsyncSeigoClient:
         body: Optional[Dict[str, Any]] = None,
         headers: Optional[Dict[str, str]] = None,
     ) -> tuple[int, Dict[str, Any]]:
-        return await asyncio.to_thread(self._request_sync, method, path, body, headers)
+        status, _, data = await asyncio.to_thread(self._request_sync, method, path, body, headers)
+        return status, data
 
     async def proxy_post(
         self,
@@ -284,31 +326,15 @@ class AsyncSeigoClient:
         headers: Dict[str, str] = {}
         if key:
             headers["X-Seigo-Key"] = key
-        status, data = await self._request("POST", f"/proxy/{target}/{path.lstrip('/')}", payload, headers)
-        run_id = data.get("run_id")
-
-        if status == 202 or data.get("approval_required"):
-            raise ApprovalRequiredError(
-                data.get("reason") or data.get("message") or "approval required",
-                status=status, run_id=run_id, payload=data,
-            )
-        if status == 403 or data.get("error") == "policy_denied":
-            raise PolicyDeniedError(
-                data.get("detail") or data.get("message") or data.get("error") or "policy denied",
-                status=status, run_id=run_id, payload=data,
-            )
-        if status == 503 or data.get("error") == "circuit_breaker_open":
-            raise CircuitBreakerOpenError(
-                data.get("detail") or data.get("message") or data.get("error") or "circuit breaker open",
-                status=status, run_id=run_id, payload=data,
-            )
-        if status in (409, 502) or data.get("state") == "UNCERTAIN" or data.get("blocked_blind_replay"):
-            raise UncertainError(
-                data.get("detail") or data.get("message") or data.get("error") or "uncertain outcome",
-                status=status, run_id=run_id, payload=data,
-            )
-        if status >= 400:
-            raise SeigoError(f"seigo proxy HTTP {status}: {data}", status=status, run_id=run_id, payload=data)
+        status, got, data = await asyncio.to_thread(self._request_sync, "POST", f"/proxy/{target}/{path.lstrip('/')}", payload, headers)
+        said = data if isinstance(data, dict) else {"raw": data}
+        kind = classify_proxy(status, got, said)
+        if kind == "other":
+            theirs = from_target(got)
+            run_id = header(got, "X-Seigo-Run-Id") or (None if theirs else said.get("run_id"))
+            raise SeigoError(f"seigo proxy HTTP {status}: {data}", status=status, run_id=run_id, payload=said, from_target=theirs)
+        if kind:
+            raise _error(kind, status, said, f"seigo proxy HTTP {status}")
         return data
 
     async def do(
@@ -363,7 +389,7 @@ class AsyncSeigoClient:
         except (TypeError, ValueError):  # it happened, whatever it returned
             stored = None
         status, now = await self._settle(got, outcome, reason, stored)
-        if now.get("outcome") == "uncertain" and "error" not in now and probe and not now.get("target_probe"):
+        if self._known(now) == "uncertain" and "error" not in now and probe and not now.get("target_probe"):
             try:
                 status, now = await self._look(now, probe)
             except (OSError, http.client.HTTPException, SeigoError) as err:
@@ -397,7 +423,7 @@ class AsyncSeigoClient:
                 continue
             if status == 413 and body["result"] is not None:  # the outcome counts more than the value
                 body["result"] = None
-            elif status == 200 and now.get("outcome") or now.get("error") == "lease_lost":
+            elif status == 200 and self._known(now) or now.get("error") == "lease_lost":
                 return status, now
             elif status != 200 and status < 500 and status != 429:
                 problem = now
@@ -405,8 +431,14 @@ class AsyncSeigoClient:
             problem = now
         raise UncertainError(f"the outcome {outcome} could not be recorded: {problem}", run_id=got["run_id"])
 
+    @staticmethod
+    def _known(now: Dict[str, Any]) -> Optional[str]:
+        """How an effect ended. Servers before effect_outcome say it in outcome, which in a
+        problem is one of the six values of problem.OUTCOMES instead."""
+        return now.get("effect_outcome") or now.get("outcome")
+
     def _effect_end(self, status: int, now: Dict[str, Any], repeated: bool, cause: Optional[BaseException] = None) -> EffectResult:
-        outcome, code, decision, state = (now.get(k) for k in ("outcome", "error", "decision", "state"))
+        outcome, (code, decision, state) = self._known(now), (now.get(k) for k in ("error", "decision", "state"))
         if outcome == "succeeded":
             return EffectResult(now["run_id"], now["state"], now.get("result"), now["receipt"], repeated)
         if outcome in ("failed", "rolled_back"):
@@ -423,6 +455,10 @@ class AsyncSeigoClient:
             kind, text = CircuitBreakerOpenError, "calls to the target are paused"
         elif status == 403:
             kind, text = PolicyDeniedError, "the effect was refused"
+        elif outcome == "refused":
+            kind, text = RefusedError, "the effect was refused"
+        elif outcome == "retry" and status == 503:
+            kind, text = CircuitBreakerOpenError, "the server takes no effect now"
         else:
             kind, text = SeigoError, f"effects HTTP {status}"
         detail = now.get("detail") or now.get("reason") or code
@@ -464,7 +500,8 @@ class AsyncSeigoClient:
     async def probe(self, run_id: str) -> Dict[str, Any]:
         status, data = await self._request("POST", f"/v1/runs/{run_id}/probe")
         if status >= 400:
-            raise UncertainError(data.get("error") or "probe failed", status=status, run_id=run_id, payload=data)
+            # That the target could not be asked does not make the run uncertain.
+            raise _error(classify(status, data) or "other", status, data, "probe failed", run_id)
         return data
 
     async def verify_proof(self, run_id: str) -> Dict[str, Any]:

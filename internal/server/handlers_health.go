@@ -10,8 +10,11 @@ import (
 	"github.com/sheringfords/seigo/internal/store"
 )
 
-func (s *Server) circuitStatus(ctx context.Context) policy.CircuitStatus {
-	openUnc, _ := s.store.CountOpenUncertain(ctx, "")
+func (s *Server) circuitStatus(ctx context.Context) (policy.CircuitStatus, error) {
+	openUnc, err := s.store.CountOpenUncertain(ctx, "")
+	if err != nil { // 0 would say that the breaker is closed
+		return policy.CircuitStatus{}, err
+	}
 	cs := policy.CircuitStatus{OpenUncertain: openUnc}
 	if s.cfg != nil && s.cfg.CircuitBreaker != nil && s.cfg.CircuitBreaker.MaxOpenUncertain > 0 {
 		cs.MaxUncertain = s.cfg.CircuitBreaker.MaxOpenUncertain
@@ -20,7 +23,7 @@ func (s *Server) circuitStatus(ctx context.Context) policy.CircuitStatus {
 			cs.Reason = fmt.Sprintf("%d open UNCERTAIN runs >= limit %d", openUnc, cs.MaxUncertain)
 		}
 	}
-	return cs
+	return cs, nil
 }
 
 // healthPingTimeout bounds the one query of the plain health check.
@@ -66,7 +69,11 @@ func (s *Server) handleDeepHealth(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"status": "unhealthy", "error": err.Error()})
 		return
 	}
-	cs := s.circuitStatus(r.Context())
+	cs, err := s.circuitStatus(r.Context())
+	if err != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"status": "unhealthy", "error": err.Error()})
+		return
+	}
 	resp := map[string]any{
 		"status":          "ok",
 		"version":         s.version,

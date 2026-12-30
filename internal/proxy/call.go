@@ -25,7 +25,7 @@ type roundTripper func(context.Context, json.RawMessage, []byte) ([]byte, error)
 
 func (p *Proxy) kernel() *effectkernel.Kernel {
 	return &effectkernel.Kernel{Store: p.store, Identity: p.identity, Guards: p.guards, Config: p.cfg, Notifier: p.notifier,
-		Owner: p.ownerID, WorkDir: p.workDir, Active: &p.active, Now: p.now, Simulated: p.simulated, OnSettled: p.epochs.Settle}
+		Owner: p.ownerID, WorkDir: p.workDir, Active: &p.active, Now: p.now, Simulated: p.simulated, OnSettled: p.epochs.Settle, Log: p.guards.Log}
 }
 
 // handleMutatingToolCall answers a tools/call that may have an effect.

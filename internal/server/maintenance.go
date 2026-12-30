@@ -91,7 +91,7 @@ func (s *Server) sweepRow(ctx context.Context, kind, key string, recoverRow func
 		return nil
 	case errors.Is(err, errMalformedRow), errors.Is(err, errUnknownCheckpointSession), errors.Is(err, store.ErrMalformedRun), errors.As(err, &syntax), errors.As(err, &typed):
 		if _, seen := s.skippedRows.LoadOrStore(kind+"\x00"+key, true); !seen {
-			fmt.Fprintf(s.warnings, "warning: recovery skips %s %q: %v\n", kind, key, err)
+			s.log.Warn("recovery skips a row that it cannot read", "kind", kind, "key", key, "error", err)
 		}
 		return nil
 	}
@@ -211,7 +211,8 @@ func (s *Server) Sweep(ctx context.Context, leadership store.Leadership) error {
 		errs = append(errs, s.recoverCallbacks(sweepCtx), s.moveLegacyOutbox(sweepCtx))
 		// Drain the durable relational webhook_outbox asynchronously with bounded
 		// concurrency, exponential backoff, max retries, and TTL pruning.
-		_, _ = notify.DrainOutbox(sweepCtx, s.store, s.notifyWebhook, notify.DefaultOutboxConcurrency, s.now())
+		_, err := notify.DrainOutbox(sweepCtx, s.store, s.notifyWebhook, notify.DefaultOutboxConcurrency, s.now())
+		errs = append(errs, err)
 	}
 	// Last, because receivers can be slow.
 	errs = append(errs, s.tellCallers(sweepCtx))
@@ -239,7 +240,10 @@ func (s *Server) recoverCallbacks(ctx context.Context) error {
 			if err != nil || run.State != store.StateAwaitingApproval {
 				return err
 			}
-			req, _ := http.NewRequestWithContext(ctx, http.MethodPost, "http://localhost/v1/webhooks/callback", nil)
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://localhost/v1/webhooks/callback", nil)
+			if err != nil {
+				return err
+			}
 			// Recovery goes through exactly the same authorization and transition path.
 			s.applyWebhookCallback(discardResponse{header: make(http.Header)}, req, callback)
 			return nil
@@ -260,7 +264,9 @@ func (s *Server) moveLegacyOutbox(ctx context.Context) error {
 		}
 		if !relational {
 			// Delivery failures stay in the outbox; other recovery work still runs.
-			_ = s.deliverNotification(ctx, key, delivery)
+			if err := s.deliverNotification(ctx, key, delivery); err != nil {
+				s.log.Warn("a notification is not delivered yet", "event_id", delivery.Event.ID, "error", err)
+			}
 			return nil
 		}
 		if delivery.Delivered || !delivery.Event.ExpiresAt.After(s.now()) {

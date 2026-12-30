@@ -74,9 +74,14 @@ const (
 	// Response (Seigo -> harness), and to a target with a heartbeat_timeout.
 	HeaderRunID = "X-Seigo-Run-Id"
 	HeaderState = "X-Seigo-State"
-	// HeaderAnswerStatus is the HTTP status that a JSON-RPC answer of Seigo's
-	// own on /mcp/ stands for. It is absent when the target answered.
+	// HeaderAnswerStatus is on /proxy/ and /mcp/ if the answer is Seigo's own: its
+	// HTTP status, or the one that a JSON-RPC answer stands for. It is absent when
+	// the target answered.
 	HeaderAnswerStatus = "X-Seigo-Status"
+	// HeaderAnsweredBy is AnsweredByTarget on every other answer on /proxy/ and /mcp/.
+	// Nothing in such a body is a statement of Seigo's.
+	HeaderAnsweredBy   = "X-Seigo-Answered-By"
+	AnsweredByTarget   = "target"
 	HeaderFenceWarning = "X-Seigo-Fence-Warning"
 	HeaderDeduplicated = "X-Seigo-Deduplicated"
 	HeaderReconciled   = "X-Seigo-Reconciled"
@@ -177,6 +182,9 @@ func ParseFenceToken(s string) (FenceToken, error) {
 	ver, err2 := parseCanonicalUint(s[j+1:])
 	if err1 != nil || err2 != nil {
 		return FenceToken{}, fmt.Errorf("%w: fence token %q has non-numeric epoch/version", ErrInvalidHeader, s)
+	}
+	if !utf8.ValidString(s[:i]) { // the form of v1 has no way to write it
+		return FenceToken{}, fmt.Errorf("%w: fence token resource is not UTF-8", ErrInvalidHeader)
 	}
 	return FenceToken{ResourceKey: s[:i], Epoch: epoch, Version: ver}, nil
 }

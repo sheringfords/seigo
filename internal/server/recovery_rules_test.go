@@ -68,8 +68,8 @@ func TestSweepSkipsMalformedRows(t *testing.T) {
 	if _, ok, _ := e.st.GetKV(ctx, "server_saga_memory_rollbacks", "good"); !ok {
 		t.Error("the memory of the readable saga was not rolled back")
 	}
-	for _, want := range []string{`run "run_1"`, `run "run_2"`, `run "run_3"`, `sagas "bad"`, `server_memory_rollbacks "bad"`, epoch.AbandonNamespace + ` "bad"`} {
-		if n := strings.Count(log.String(), "recovery skips "+want); n != 1 {
+	for _, want := range []string{"run key=run_1", "run key=run_2", "run key=run_3", "sagas key=bad", "server_memory_rollbacks key=bad", epoch.AbandonNamespace + " key=bad"} {
+		if n := strings.Count(log.String(), `"recovery skips a row that it cannot read" kind=`+want+" "); n != 1 {
 			t.Errorf("%s was logged %d times:\n%s", want, n, log)
 		}
 	}

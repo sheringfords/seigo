@@ -18,6 +18,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -458,7 +459,9 @@ func TestPhaseCMemoryTaintSurvivesRestart(t *testing.T) {
 func wantUniformRefusal(t *testing.T, st int, out map[string]any) {
 	t.Helper()
 	wantDeny(t, st, out, "appa_exit_refused")
-	if len(out) != 1 {
+	uniform := map[string]any{"type": "https://seigo.dev/problems/appa-exit-refused", "title": "Appa exit refused", "status": 403.0,
+		"detail": "Appa exit refused.", "error": "appa_exit_refused", "code": "appa_exit_refused", "outcome": "refused", "retryable": false}
+	if !reflect.DeepEqual(out, uniform) {
 		t.Fatalf("the refusal carries more than its code: %v", out)
 	}
 }

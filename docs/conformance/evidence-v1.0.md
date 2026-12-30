@@ -1641,6 +1641,28 @@ of the source files that changed were run, and all were killed. The other 1,075 
 of the source files that changed were run, and all were killed. The other 1,078 were not run again. The mutants of the Python and Node files run against a copy of `sdk/`.
 `spec/` did not change, so TLC was not run again.
 
+### 2.40 One canonical form, problems, store errors, logs, metrics and traces
+
+| Property | Tests | Environment | Gaps |
+| :--- | :--- | :--- | :--- |
+| **One package puts JSON into a canonical form**, and only five others use the form from before RFC 8785, each for something that is signed or stored. | `conformance.TestOneCanonicalJSON` | the imports and calls in `internal/` | It sees imports, not a sorting that somebody writes by hand. |
+| **The bytes of the three forms are fixed**: order beyond the BMP, numbers, escapes, limits. The 67 witness vectors and all vectors of the protocol are unchanged. | `canonjson.TestFormsAreFixed`, `…FormsRefuse`, `protocol.TestProfileV1Vectors`, `witness.TestVectors`, `node tools/execution-witness-verify_test.mjs` | unit; Go, Python and Node | A comparison of the old writers with the new one on 1,051,227 generated values found no difference. It was made once and is not in the repository. |
+| **Every error is a problem whose `outcome` is one of six**, and `retryable` follows from it. A change that failed inside of the server is never `retry`. | `server.TestProblemVectors`, `…ControlPlaneProblems`, `feedback.TestReadControl` | real HTTP on SQLite, 48 answers and 10 routes | Not every route was made to fail with a `500`. |
+| **An SDK reports an unknown outcome if, and only if, the effect may have happened.** A used key, a call that is not valid, a stale epoch and a call that is still running are not uncertain. | `sdk/go.TestProblemsOfEffects`, `…VectorsOfTheOtherLanguages`, `sdk/python/test_vectors.py`, `sdk/ts/test_vectors.mjs` | the answers in `protocol/vectors/problems.json`, which the server test writes | Answers of older servers are written by hand. |
+| **What a target writes is never taken for a statement of Seigo**, also if its body, its `Content-Type` and its headers are like Seigo's own. | `server.TestProblemVectors`, `…MCPAnswersAreFramed`, the SDK tests above | 12 answers of a target with such fields: new, stored and from a route that only reads | An older server does not mark its own errors about a settled run. The SDKs take them for the target's. |
+| **When the store does not take a write or does not answer, the operation fails and can be done again, or the log says what is missing.** | `server.TestNoSilentStateDivergenceOnStoreError`, `store.TestAuditWarningsGoWhereTheServerSays` | SQLite with a store that fails one kind of call; 12 cases | One failure at a time, and not at every call. PostgreSQL was not made to fail. |
+| **Nothing is sent whose origin is not on record.** The same key can be sent again afterwards. | the same | `/proxy` | |
+| **No token or secret that Seigo knows is in the log**, in a message, a field, a group or an error. | `logging.TestNoSecretReachesTheLog`, `main.TestServeSecrets`, `…ServeLogsJSON` | unit; the real program from start to stop | A secret of an unknown form in a text without a telling name is not found. |
+| **Metrics always need a token**, and the one for metrics opens nothing else. An operator of one tenant does not get them. | `server.TestMetricsNeedAToken`, `main.TestMetricsToken` | real HTTP | |
+| **The exposition is OpenMetrics 1.0**, the counters are those of the calls that were made, and what the store does not say is left out. | `metrics.TestExposition`, `…ExpositionWithoutTheStore`, `…CountingFromManyGoroutines`, `effectkernel.TestMetricsOfTheKernel`, `server.TestMetricsAndLogOfTheGate` | a parser in the test, `-race` | No Prometheus server has read it. |
+| **A key of `tracestate` follows W3C Trace Context Level 1**, and no other grammar. | `tracectx.TestTracestate` | the limits of each part of a key | |
+| **The trace ID of a call is in its two events**, also after a wait for an approval, and only a target with `trace_context` gets the headers. A header that is not valid stops nothing. | `server.TestTraceContext`, `tracectx.TestTraceparent`, `…Tracestate`, `…InputsAndHeaders`, `tracectx.FuzzTraceContext` | `/proxy` and `/mcp`, writes and reads | `seigo proxy` over stdio has no headers, so no trace. |
+| **Each parser of input that Seigo wrote itself has a fuzz target**, and CI runs all of them. | `conformance.TestFuzzTargets`, `make fuzz` (14 targets) | 8 seconds each for this section | Short runs. They found one defect: a fence token of the old form with a resource that is not UTF-8 was taken. |
+
+83 mutants were added for these properties. The suite has 1,313, of which 4 need Go 1.27. For this section the 334 mutants of the source files that changed were
+run, and all were killed. The other 979 were not run again. `mutants-nightly.yml` runs all of them in 12 shards when a person starts it, and has not run on GitHub yet.
+`spec/` did not change, so TLC was not run again.
+
 ## 3. Integration evidence
 
 **None was produced in this stage.** That covers live provider contract

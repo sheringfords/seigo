@@ -94,13 +94,81 @@ each configured secret can be read. It reads the whole database, so do not poll 
 
 `audit_gaps` counts signed events that could not be written, with the run and type of the last
 one. These are records such as the reason of a refusal, which no state change depends on. The
-refusal stood, but the log lacks its reason. Each one is also reported on standard error as
-`seigo: audit gap: ...`. More than 0 means that the store refused writes: look at the disk and
+refusal stood, but the signed log lacks its reason. The [log of the server](#logs) has a warning
+`audit gap: ...` for each one. More than 0 means that the store refused writes: look at the disk and
 at the database. An event that has to precede a dispatch is not among them, because the dispatch does
 not happen without it.
 
 `load` says for each limit of the next section how much is in use, how many wait, and how many requests were
 turned away since the start. `resource_queue` says the same of the calls that [wait for a lock](#waiting-for-a-lock). `store_wait_ms` is how long a transaction waits for its turn at the database.
+
+## Logs
+
+`seigo serve` writes its log to standard error, one record per line. `--log-format json` makes each line a JSON object:
+
+```json
+{"time":"2026-12-30T09:00:00Z","level":"WARN","msg":"the outcome of a run is unknown","run_id":"run_9f2","action":"POST /v1/pay"}
+```
+
+| `level` | What it has |
+| :--- | :--- |
+| `INFO` | The start and the stop, and with `msg` `gate` each call that Seigo refused or that waits for an approval, with `result`, `run_id`, `action`, `code` and `took_ms` |
+| `WARN` | An outcome that nobody knows, a lock or a lease that could not be settled, an audit gap, and settings that you should look at |
+| `ERROR` | A request that Seigo could not decide or answer because something inside failed |
+
+The calls that were sent are not in the log. They are in the signed events (`GET /v1/events`), and [metrics](#metrics) count them.
+
+A filter goes over each record. It removes the tokens and secrets that the server was started with, the value of each field with a name such as `password` or
+`token`, bearer tokens, and the password in a URL. It cannot know a secret of another form, so do not put secrets into names of actions or resources.
+
+If a start fails because of its settings, the reason is one line of plain text that begins with `error:`, also with `--log-format json`.
+
+## Metrics
+
+`GET /metrics` answers in OpenMetrics 1.0. It needs a token at all times, also with `--insecure-local-dev`:
+
+- the token in the environment variable `SEIGO_METRICS_TOKEN`, which can read `/metrics` and nothing else. Give this one to your scraper. The server refuses to start if an
+  agent or operator has the same;
+- or the token of an operator. If the server has tenants, it must be a global operator, because the numbers are about all tenants.
+
+With `--require-dpop`, the token for metrics does not work, because each request needs a DPoP proof there.
+
+```yaml
+scrape_configs:
+  - job_name: seigo
+    scheme: https
+    authorization: { credentials_file: /etc/prometheus/seigo-metrics-token }
+    static_configs: [{ targets: ["seigo.internal:7700"] }]
+```
+
+| Metric | Labels | What it counts |
+| :--- | :--- | :--- |
+| `seigo_gate_latency_seconds` (histogram) | `result`: `sent`, `held`, `refused`, `repeated`, `failed` | The time from a request to Seigo's decision. The time of the target is not in it |
+| `seigo_runs_total` | `state`: `reported`, `verified`, `failed`, `uncertain`, `reconciled` | Runs that came to a state with an outcome. A run that was uncertain and then settled counts in both |
+| `seigo_open_uncertain_runs` | | Runs whose outcome is unknown now |
+| `seigo_audit_gaps_total` | | [Audit gaps](#health) |
+| `seigo_resource_queue_depth` | | Calls that [wait for a lock](#waiting-for-a-lock) in this server |
+| `seigo_dispatch_lease_expirations_total` | | Calls that this server found without their sender, for example after a crash |
+| `seigo_reconcile_probes_total` | `verdict`: `committed`, `absent`, `inconclusive` | Answers of targets to the question what became of a run |
+| `seigo_store_up` | | 1 if the database answered this scrape |
+
+- Open uncertain runs and audit gaps come from the database, so all servers that share it say the same. Do not add them up. The other numbers are of one server, and
+  begin at 0 when it starts.
+- If the database does not answer, those two are missing and `seigo_store_up` is 0. They are not 0 then, because nobody knows them.
+- No label has a value that a caller can choose, so the number of series is fixed.
+
+Alert on `seigo_open_uncertain_runs > 0` for longer than your probes take, on `increase(seigo_audit_gaps_total[1h]) > 0`, and on `seigo_store_up == 0`.
+
+## Traces
+
+Seigo makes no spans. It reads the [W3C Trace Context](https://www.w3.org/TR/trace-context/) of a request, `traceparent` and `tracestate`:
+
+- The signed events `admitted` and `dispatched` have the ID of the trace in `trace_id`, so you can go from a trace to the evidence and back. A run keeps the trace of
+  its first call. The caller chooses the ID: it proves nothing and decides nothing.
+- A target gets both headers unchanged if it has `trace_context: true`. Without it they end at Seigo, because they tell a provider on the internet which of its requests belong
+  together.
+- A `traceparent` that is not valid counts as absent, and so does a second one. A `tracestate` that is not valid is left out. Neither stops the call.
+  The rules are those of Level 1, the Recommendation. Its keys begin with a letter, or have the form `tenant@system`. The draft of Level 2 allows others.
 
 ## Overload
 
@@ -310,12 +378,13 @@ A `POST` is accepted only if `read_only_routes` has it too. All other requests k
 
 A target gets the method, path, body and content type of the call, the headers that MCP needs, an `Idempotency-Key`, your `headers:` and the
 credential. Seigo removes every `X-Seigo-*`, `X-Forwarded-*`, `Forwarded` and `Via` header, so an API on the internet does not learn how your
-network is built. Two settings add headers back, for services of your own:
+network is built. Three settings add headers back, for services of your own:
 
 | Setting of the target | Headers |
 | :--- | :--- |
 | `fence_token_header: true` | `X-Seigo-Fence-Token`, with a call that holds a lock. The SDKs have [a handler that checks it](provider-contracts.md#how-a-target-checks-the-fence-token) |
 | `heartbeat_timeout` | `X-Seigo-Run-Id`, `X-Seigo-Dispatch-Owner` and `X-Seigo-Dispatch-Generation`, for [heartbeats](#heartbeats) |
+| `trace_context: true` | `traceparent` and `tracestate` of the caller, for [traces](#traces) |
 
 ### A target that asks for a pause
 

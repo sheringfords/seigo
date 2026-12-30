@@ -510,11 +510,7 @@ func (s *Server) handleEventsSSE(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	flusher, ok := w.(http.Flusher)
-	if !ok {
-		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
-		return
-	}
+	flusher := http.NewResponseController(w)
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
@@ -525,7 +521,7 @@ func (s *Server) handleEventsSSE(w http.ResponseWriter, r *http.Request) {
 	}
 	defer run.leave()
 	_, _ = fmt.Fprintf(w, ": connected\n\n")
-	flusher.Flush()
+	_ = flusher.Flush()
 
 	for {
 		events, changed, late, err := run.after(cursor)
@@ -544,11 +540,11 @@ func (s *Server) handleEventsSSE(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			errPayload, _ := json.Marshal(map[string]any{"error": s.hideError("read the events", err), "cursor": cursor.String()})
 			_, _ = fmt.Fprintf(w, "event: error\ndata: %s\n\n", errPayload)
-			flusher.Flush()
+			_ = flusher.Flush()
 			return
 		}
 		if len(events) > 0 {
-			flusher.Flush()
+			_ = flusher.Flush()
 		}
 		if late && len(events) > 0 {
 			changed = closedChan // read on

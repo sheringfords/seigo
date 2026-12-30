@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"os"
 	"strings"
@@ -27,7 +28,9 @@ import (
 	"github.com/sheringfords/seigo/internal/guard"
 	"github.com/sheringfords/seigo/internal/ifc"
 	"github.com/sheringfords/seigo/internal/lease"
+	"github.com/sheringfords/seigo/internal/logging"
 	"github.com/sheringfords/seigo/internal/memory"
+	"github.com/sheringfords/seigo/internal/metrics"
 	"github.com/sheringfords/seigo/internal/notify"
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/reconcile"
@@ -90,7 +93,9 @@ type Options struct {
 	// command of a shadow app on this host. Off by default. The command is NOT
 	// sandboxed and usually runs code that an agent wrote.
 	AllowLocalShadowVerify bool
-	// Warnings receives startup warnings (default os.Stderr).
+	// Logger gets the log of the server. Nil: as text on Warnings.
+	Logger *slog.Logger
+	// Warnings is where the log goes without a Logger (default os.Stderr).
 	Warnings io.Writer
 	// IFCEnvelopeKeys are Ed25519 keys, besides the server identity, whose
 	// signed labeled envelopes (X-Seigo-IFC-Envelope) the sink guard trusts.
@@ -173,8 +178,10 @@ type Server struct {
 	shadowCaptures *backlog.Queue
 	rules          *rules.Engine
 	ruleCatches    *backlog.Queue // counts for rules, apart from captures so that neither can starve the other
-	warnings       io.Writer
-	skippedRows    sync.Map // rows that recovery could not read and has logged
+	log            *slog.Logger
+	metrics        *metrics.Registry
+	warnings       io.Writer // log, for code that writes text
+	skippedRows    sync.Map  // rows that recovery could not read and has logged
 
 	active   inFlight // requests and sweeps
 	sending  effectkernel.Active
@@ -200,13 +207,8 @@ func New(opts Options) *Server {
 		eng.Notifier = opts.Notifier
 		eng.Now = opts.Now
 	}
-	var txCoord *tx.Coordinator
-	if opts.Store != nil {
-		txCoord = tx.NewCoordinatorWithBackend(opts.Identity, opts.Store)
-	} else {
-		txCoord, _ = tx.NewCoordinator(opts.Identity, opts.StateDir)
-	}
-	if txCoord != nil && opts.Config != nil {
+	txCoord := tx.NewCoordinatorWithBackend(opts.Identity, opts.Store)
+	if opts.Config != nil {
 		cfg := opts.Config
 		txCoord.SetEffectResolver(func(action string) string { return cfg.Actions[action].Effect })
 	}
@@ -255,6 +257,7 @@ func New(opts Options) *Server {
 		newRunIDFn = newRunID
 	}
 	s := &Server{
+		metrics:       metrics.New(),
 		publicURL:     strings.TrimRight(opts.PublicURL, "/"),
 		requireDPoP:   opts.RequireDPoP,
 		allowCNOnly:   opts.AllowCNOnly,
@@ -351,7 +354,12 @@ func New(opts Options) *Server {
 	if s.warnings = opts.Warnings; s.warnings == nil {
 		s.warnings = os.Stderr
 	}
-	s.warnings = &lockedWriter{w: s.warnings}
+	if s.log = opts.Logger; s.log == nil {
+		s.log, _ = logging.New(s.warnings, "text") // the format is known
+	}
+	s.warnings = logging.Lines(s.log)
+	gk.Log = s.log
+	eng.Metrics = s.metrics
 	s.shadowCaptures = &backlog.Queue{Warnings: s.warnings, What: "shadow traffic"}
 	s.ruleCatches = &backlog.Queue{Warnings: s.warnings, What: "rule catch"}
 	s.rules = newRuleEngine(opts.Store)

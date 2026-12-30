@@ -11,6 +11,8 @@ import {
   strict_loads,
   verify_receipt,
 } from "./seigo.mjs";
+import * as sdk from "./seigo.mjs";
+import { classifyProxy } from "./src/problem.mjs";
 import { classify, directive, stepKey } from "./src/workflow.mjs";
 const vectorsPath = new URL(
   "../../protocol/vectors/v1/vectors.json",
@@ -174,3 +176,69 @@ for (const c of adapters.answers) {
   assert.equal(directive(r.outcome, r.code), c.directive, c.name);
 }
 console.log(`PASS seigo.adapters.workflow.v1 (Node/TS): ${adapters.keys.length} keys, ${adapters.answers.length} answers`);
+
+// seigo.problems.v1: what a call is told, and the error that it becomes.
+const problems = JSON.parse(fs.readFileSync(new URL("../../protocol/vectors/problems.json", import.meta.url), "utf8"));
+const errors = {
+  approval: sdk.ApprovalRequiredError, uncertain: sdk.UncertainError, in_flight: sdk.InFlightError, circuit: sdk.CircuitBreakerOpenError,
+  denied: sdk.PolicyDeniedError, refused: sdk.RefusedError, other: sdk.SeigoError,
+};
+const seen = new Set();
+const realFetch = globalThis.fetch;
+for (const c of problems.answers) {
+  seen.add(c.kind);
+  globalThis.fetch = async () => new Response(JSON.stringify(c.body), { status: c.status, headers: c.headers });
+  let got, err;
+  try {
+    got = await new sdk.SeigoClient().proxyPost("api", "pay", {});
+  } catch (e) {
+    err = e;
+  }
+  if (!c.kind) {
+    assert.deepEqual([err, got], [undefined, c.body], c.name);
+    continue;
+  }
+  assert.equal(err?.constructor, errors[c.kind], `${c.name}: ${err}`);
+  const theirs = c.headers["X-Seigo-Answered-By"] === "target";
+  assert.deepEqual(["X-Seigo-Status" in c.headers, err.fromTarget], [!theirs, theirs], c.name);
+  assert.equal(err.runId, theirs ? c.headers["X-Seigo-Run-Id"] : c.headers["X-Seigo-Run-Id"] ?? c.body.run_id, c.name);
+  if (theirs) assert.deepEqual([err.code, err.outcome, err.retryable, err.retryAfterMs], ["", "", false, 0], c.name);
+  if ("X-Seigo-Status" in c.headers) {
+    assert.deepEqual([err.code, err.outcome, err.retryable], [c.body.code, c.body.outcome, c.body.retryable === true], c.name);
+  }
+}
+// A target may answer with JSON that is no object.
+for (const body of [null, [1], "text", 5]) {
+  const headers = { "X-Seigo-Answered-By": "target" };
+  globalThis.fetch = async () => new Response(JSON.stringify(body), { status: 200, headers });
+  assert.deepEqual(await new sdk.SeigoClient().proxyPost("api", "pay", {}), body);
+  globalThis.fetch = async () => new Response(JSON.stringify(body), { status: 404, headers });
+  await assert.rejects(new sdk.SeigoClient().proxyPost("api", "pay", {}), (err) => err.constructor === sdk.SeigoError && err.fromTarget && err.payload.raw !== undefined);
+}
+globalThis.fetch = realFetch;
+assert.deepEqual([...seen].sort(), ["", ...Object.keys(errors)].sort());
+// An error with a new code, an older server, and a proxy in front of the server.
+for (const [status, headers, body, kind] of [
+  [500, { "X-Seigo-Status": "500" }, { code: "new", outcome: "uncertain" }, "uncertain"],
+  [409, {}, { error: "operation_in_flight" }, "in_flight"], [409, {}, { error: "uncertain_outcome" }, "uncertain"],
+  [409, {}, { error: "idempotency_conflict" }, "other"], [502, {}, { raw: "<html>" }, "uncertain"], [504, {}, {}, "uncertain"],
+  [409, { "X-Seigo-State": "FAILED" }, { code: "uncertain_outcome" }, "other"], [200, { "X-Seigo-State": "VERIFIED" }, { state: "UNCERTAIN" }, ""],
+  [409, { "X-Seigo-State": "FAILED" }, { error: "operation_failed", run_id: "run_1", outcome: "failed" }, "other"],
+  [403, { "X-Seigo-State": "FAILED" }, { error: "access_denied", run_id: "provider-1" }, "other"],
+  [200, { "X-Seigo-State": "REPORTED_SUCCESS" }, { error: "provider_note", run_id: "provider-1", state: "UNCERTAIN" }, ""],
+  [200, { "X-Seigo-Answered-By": "target" }, { state: "UNCERTAIN" }, ""], [502, { "X-Seigo-Answered-By": "target" }, {}, "other"],
+  [202, { "X-Seigo-State": "AWAITING_APPROVAL" }, { approval_required: true }, "approval"],
+]) assert.equal(classifyProxy(status, new Headers(headers), body), kind, JSON.stringify([status, headers, body]));
+for (const c of problems.effects) {
+  globalThis.fetch = async () => new Response(JSON.stringify(c.body), { status: c.status, headers: c.headers });
+  let kind = "";
+  try {
+    await new sdk.SeigoClient().do("k", () => assert.fail(c.name), null, { target: "db", action: "transfer" });
+  } catch (err) {
+    kind = [...Object.entries(errors), ["failed", sdk.EffectFailedError]].find(([, type]) => err.constructor === type)?.[0] ?? String(err);
+    if (c.status >= 400) assert.deepEqual([err.code, err.outcome], [c.body.code, c.body.outcome], c.name);
+  }
+  assert.equal(kind, c.kind, c.name);
+}
+globalThis.fetch = realFetch;
+console.log(`PASS seigo.problems.v1 (Node/TS): ${problems.answers.length + problems.effects.length} answers`);

@@ -55,7 +55,10 @@ const (
 // worker has to carry it out now. approved finds the approval of a run that waits for
 // one.
 func (k *Kernel) Claim(ctx context.Context, run store.RunRecord, call Call, approved func(context.Context, store.RunRecord) (*Approval, error)) Outcome {
-	return k.resume(ctx, run, &Proposal{Call: call, Approved: approved})
+	ctx, done := k.timed(ctx)
+	out := k.resume(ctx, run, &Proposal{Call: call, Approved: approved})
+	done(out)
+	return out
 }
 
 // ready ends the preparation of a run that may be claimed now. Every check is made

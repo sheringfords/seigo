@@ -17,8 +17,12 @@ const say = (err) => (err instanceof Error ? `${err.name}: ${err.message}` : Str
 const settleTimeout = 10_000; // ms for each try, so that a lost answer leaves time for the next
 const pause = (ms) => new Promise((done) => setTimeout(done, ms));
 
+// known is how an effect ended. Servers before effect_outcome say it in outcome, which in a
+// problem is one of the six values of problem.mjs instead.
+const known = (data) => data.effect_outcome || data.outcome;
+
 function end(fail, { status, data }, repeated, cause) {
-  const { outcome, error: code, decision, state } = data;
+  const { error: code, decision, state } = data, outcome = known(data);
   const no = (kind, text) => {
     const detail = data.detail ?? data.reason ?? code;
     return fail(kind, detail ? `${text}: ${detail}` : text, status, data, cause);
@@ -35,6 +39,8 @@ function end(fail, { status, data }, repeated, cause) {
   if (code === "lease_lost" || state === "UNCERTAIN" || state === "DISPATCHED") throw no("uncertain", "the outcome of the effect is unknown");
   if (code === "circuit_breaker_open") throw no("circuit", "calls to the target are paused");
   if (status === 403) throw no("denied", "the effect was refused");
+  if (outcome === "refused") throw no("refused", "the effect was refused");
+  if (outcome === "retry" && status === 503) throw no("circuit", "the server takes no effect now");
   throw no("other", `effects HTTP ${status}`);
 }
 
@@ -65,7 +71,7 @@ async function settle(post, fail, claim, outcome, reason, value) {
       problem = say(err);
       continue;
     }
-    if ((got.status === 200 && got.data.outcome) || got.data.error === "lease_lost") return got;
+    if ((got.status === 200 && known(got.data)) || got.data.error === "lease_lost") return got;
     problem = `HTTP ${got.status} ${got.data.error ?? ""}`;
     if (got.status === 413 && body.result !== undefined) body.result = undefined; // the outcome counts more than the value
     else if (got.status !== 200 && got.status < 500 && got.status !== 429) break;
@@ -150,7 +156,7 @@ export async function runEffect(send, timeout, fail, key, fn, probe, effect) {
     stored = undefined; // it happened, whatever it returned
   }
   now = await settle(post, fail, claim, outcome, reason, stored);
-  if (now.data.outcome === "uncertain" && !now.data.error && probe && !now.data.target_probe) {
+  if (known(now.data) === "uncertain" && !now.data.error && probe && !now.data.target_probe) {
     try {
       now = await look(post, now.data, probe);
     } catch (err) {

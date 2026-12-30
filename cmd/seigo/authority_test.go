@@ -105,11 +105,11 @@ func TestServeRefusesARestoredDatabase(t *testing.T) {
 	}{
 		{"after a restore was accepted", syscall.SIGTERM, []string{"--authority-checkpoint", file}, goesOn},
 		{"after a clean stop", syscall.SIGTERM, []string{"--authority-checkpoint", file}, goesOn},
-		{"by the operator's wish", syscall.SIGTERM, []string{"--authority-checkpoint", file, "--rotate-incarnation"}, "is new (--rotate-incarnation)"},
+		{"by the operator's wish", syscall.SIGTERM, []string{"--authority-checkpoint", file, "--rotate-incarnation"}, "reason=--rotate-incarnation"},
 		{"before a crash", syscall.SIGKILL, []string{"--authority-checkpoint", file}, goesOn},
-		{"after a crash", syscall.SIGTERM, []string{"--authority-checkpoint", file}, "is new (the last stop of this server was not clean)"},
+		{"after a crash", syscall.SIGTERM, []string{"--authority-checkpoint", file}, `reason="the last stop of this server was not clean"`},
 		{"after a clean stop again", syscall.SIGTERM, []string{"--authority-checkpoint", file}, goesOn},
-		{"without a checkpoint", syscall.SIGTERM, nil, "is new (without --authority-checkpoint"},
+		{"without a checkpoint", syscall.SIGTERM, nil, `reason="without --authority-checkpoint`},
 	} {
 		last = c.end
 		if up, out := serve(c.args...); !up || !strings.Contains(out, c.want) {

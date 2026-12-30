@@ -1,0 +1,1028 @@
+{
+  "answers": [
+    {
+      "name": "success",
+      "status": 200,
+      "headers": {
+        "Content-Type": "application/json",
+        "X-Seigo-Answered-By": "target",
+        "X-Seigo-Run-Id": "run_1",
+        "X-Seigo-State": "REPORTED_SUCCESS"
+      },
+      "body": {
+        "ok": true
+      },
+      "kind": ""
+    },
+    {
+      "name": "success, repeated",
+      "status": 200,
+      "headers": {
+        "Content-Type": "application/json",
+        "X-Seigo-Answered-By": "target",
+        "X-Seigo-Run-Id": "run_1",
+        "X-Seigo-State": "REPORTED_SUCCESS"
+      },
+      "body": {
+        "ok": true
+      },
+      "kind": ""
+    },
+    {
+      "name": "the key of another call",
+      "status": 422,
+      "headers": {
+        "Content-Type": "application/problem+json",
+        "X-Seigo-Status": "422"
+      },
+      "body": {
+        "code": "idempotency_conflict",
+        "detail": "What was wrong.",
+        "directive": "fix_call",
+        "error": "idempotency_conflict",
+        "message": "This operation key was already used for a different call. Nothing was sent. Use a new key for a new operation.",
+        "outcome": "refused",
+        "retryable": false,
+        "run_id": "run_1",
+        "status": 422,
+        "title": "Idempotency Key Payload Mismatch",
+        "type": "https://seigo.dev/problems/idempotency-mismatch"
+      },
+      "kind": "refused"
+    },
+    {
+      "name": "denied by the policy",
+      "status": 403,
+      "headers": {
+        "Content-Type": "application/problem+json",
+        "X-Seigo-Run-Id": "run_1",
+        "X-Seigo-Status": "403"
+      },
+      "body": {
+        "code": "policy_denied",
+        "detail": "What was wrong.",
+        "directive": "choose_other_approach",
+        "error": "policy_denied",
+        "limit_class": "amount",
+        "message": "This kind of action is not allowed here. Nothing was sent. Do not rephrase, split or repeat the call. Choose another plan or ask the user.",
+        "outcome": "refused",
+        "retryable": false,
+        "run_id": "run_1",
+        "status": 403,
+        "title": "Policy denied",
+        "type": "https://seigo.dev/problems/policy-denied"
+      },
+      "kind": "denied"
+    },
+    {
+      "name": "held for an approval",
+      "status": 202,
+      "headers": {
+        "Content-Type": "application/json",
+        "X-Seigo-Run-Id": "run_1",
+        "X-Seigo-State": "AWAITING_APPROVAL",
+        "X-Seigo-Status": "202"
+      },
+      "body": {
+        "approval_required": true,
+        "code": "approval_required",
+        "directive": "wait_for_human",
+        "limit_class": "amount",
+        "message": "Held for approval by a person. Nothing was sent. Stop this line of work and tell the user. Once it is approved, send exactly the same call again to get the result.",
+        "operation_key": "key",
+        "outcome": "awaiting_approval",
+        "run_id": "run_1",
+        "state": "AWAITING_APPROVAL"
+      },
+      "kind": "approval"
+    },
+    {
+      "name": "not a valid call",
+      "status": 400,
+      "headers": {
+        "Content-Type": "application/problem+json",
+        "X-Seigo-Status": "400"
+      },
+      "body": {
+        "code": "invalid_search_attribute",
+        "detail": "What was wrong.",
+        "directive": "fix_call",
+        "error": "invalid_search_attribute",
+        "message": "A search attribute of the call is not declared or has a value that is not valid. Nothing was sent.",
+        "outcome": "refused",
+        "retryable": false,
+        "status": 400,
+        "title": "Invalid search attribute",
+        "type": "https://seigo.dev/problems/invalid-search-attribute"
+      },
+      "kind": "refused"
+    },
+    {
+      "name": "unknown target",
+      "status": 404,
+      "headers": {
+        "Content-Type": "application/problem+json",
+        "X-Seigo-Status": "404"
+      },
+      "body": {
+        "code": "unknown_target",
+        "detail": "What was wrong.",
+        "directive": "choose_other_approach",
+        "error": "unknown_target",
+        "message": "This target is not configured. Nothing was sent. Tell the user.",
+        "outcome": "refused",
+        "retryable": false,
+        "status": 404,
+        "title": "Unknown target",
+        "type": "https://seigo.dev/problems/unknown-target"
+      },
+      "kind": "refused"
+    },
+    {
+      "name": "no credentials",
+      "status": 401,
+      "headers": {
+        "Content-Type": "application/problem+json",
+        "X-Seigo-Status": "401"
+      },
+      "body": {
+        "code": "unauthorized",
+        "detail": "What was wrong.",
+        "directive": "stop_session",
+        "error": "unauthorized: valid authentication required",
+        "message": "Seigo does not accept these credentials. Nothing was sent. Stop all tool calls and tell the user.",
+        "outcome": "refused",
+        "retryable": false,
+        "status": 401,
+        "title": "Unauthorized",
+        "type": "https://seigo.dev/problems/unauthorized"
+      },
+      "kind": "refused"
+    },
+    {
+      "name": "stale epoch",
+      "status": 409,
+      "headers": {
+        "Content-Type": "application/problem+json",
+        "X-Seigo-Status": "409"
+      },
+      "body": {
+        "code": "stale_epoch_replay",
+        "detail": "What was wrong.",
+        "directive": "stop_session",
+        "error": "stale_epoch_replay",
+        "message": "This session was rolled back to an earlier point. Nothing was sent. Stop all tool calls and tell the user.",
+        "outcome": "refused",
+        "retryable": false,
+        "status": 409,
+        "title": "Stale epoch replay",
+        "type": "https://seigo.dev/problems/stale-epoch-replay"
+      },
+      "kind": "refused"
+    },
+    {
+      "name": "the target answers 409",
+      "status": 502,
+      "headers": {
+        "Content-Type": "application/problem+json",
+        "X-Seigo-Run-Id": "run_1",
+        "X-Seigo-State": "UNCERTAIN",
+        "X-Seigo-Status": "502"
+      },
+      "body": {
+        "code": "uncertain_outcome",
+        "detail": "What was wrong.",
+        "directive": "do_not_retry_outcome_unknown",
+        "error": "uncertain_outcome",
+        "message": "The call was sent and its outcome is unknown: it may have taken effect. Do not repeat it in any form and do not assume that it failed. Tell the user.",
+        "operation_key": "key",
+        "outcome": "uncertain",
+        "retryable": false,
+        "run_id": "run_1",
+        "state": "UNCERTAIN",
+        "status": 502,
+        "title": "Uncertain outcome",
+        "type": "https://seigo.dev/problems/uncertain-outcome",
+        "upstream_status": 409
+      },
+      "kind": "uncertain"
+    },
+    {
+      "name": "the target answers 403",
+      "status": 403,
+      "headers": {
+        "Content-Type": "application/json",
+        "X-Seigo-Answered-By": "target",
+        "X-Seigo-Run-Id": "run_1",
+        "X-Seigo-State": "FAILED"
+      },
+      "body": {
+        "detail": "the target says so",
+        "error": "conflict"
+      },
+      "kind": "other"
+    },
+    {
+      "name": "the target answers 422",
+      "status": 422,
+      "headers": {
+        "Content-Type": "application/json",
+        "X-Seigo-Answered-By": "target",
+        "X-Seigo-Run-Id": "run_1",
+        "X-Seigo-State": "FAILED"
+      },
+      "body": {
+        "detail": "the target says so",
+        "error": "conflict"
+      },
+      "kind": "other"
+    },
+    {
+      "name": "the target answers 422, repeated",
+      "status": 422,
+      "headers": {
+        "Content-Type": "application/json",
+        "X-Seigo-Answered-By": "target",
+        "X-Seigo-Run-Id": "run_1",
+        "X-Seigo-State": "FAILED"
+      },
+      "body": {
+        "detail": "the target says so",
+        "error": "conflict"
+      },
+      "kind": "other"
+    },
+    {
+      "name": "like Seigo's: /note/200",
+      "status": 200,
+      "headers": {
+        "Content-Type": "application/json",
+        "X-Seigo-Answered-By": "target",
+        "X-Seigo-Run-Id": "run_1",
+        "X-Seigo-State": "REPORTED_SUCCESS"
+      },
+      "body": {
+        "error": "provider_note",
+        "run_id": "provider-1",
+        "state": "UNCERTAIN"
+      },
+      "kind": ""
+    },
+    {
+      "name": "like Seigo's: /note/200, repeated",
+      "status": 200,
+      "headers": {
+        "Content-Type": "application/json",
+        "X-Seigo-Answered-By": "target",
+        "X-Seigo-Run-Id": "run_1",
+        "X-Seigo-State": "REPORTED_SUCCESS"
+      },
+      "body": {
+        "error": "provider_note",
+        "run_id": "provider-1",
+        "state": "UNCERTAIN"
+      },
+      "kind": ""
+    },
+    {
+      "name": "like Seigo's: /note/200, a read",
+      "status": 200,
+      "headers": {
+        "Content-Type": "application/json",
+        "X-Seigo-Answered-By": "target"
+      },
+      "body": {
+        "error": "provider_note",
+        "run_id": "provider-1",
+        "state": "UNCERTAIN"
+      },
+      "kind": ""
+    },
+    {
+      "name": "like Seigo's: /note/403",
+      "status": 403,
+      "headers": {
+        "Content-Type": "application/json",
+        "X-Seigo-Answered-By": "target",
+        "X-Seigo-Run-Id": "run_1",
+        "X-Seigo-State": "FAILED"
+      },
+      "body": {
+        "error": "access_denied",
+        "run_id": "provider-1"
+      },
+      "kind": "other"
+    },
+    {
+      "name": "like Seigo's: /note/403, repeated",
+      "status": 403,
+      "headers": {
+        "Content-Type": "application/json",
+        "X-Seigo-Answered-By": "target",
+        "X-Seigo-Run-Id": "run_1",
+        "X-Seigo-State": "FAILED"
+      },
+      "body": {
+        "error": "access_denied",
+        "run_id": "provider-1"
+      },
+      "kind": "other"
+    },
+    {
+      "name": "like Seigo's: /note/403, a read",
+      "status": 403,
+      "headers": {
+        "Content-Type": "application/json",
+        "X-Seigo-Answered-By": "target"
+      },
+      "body": {
+        "error": "access_denied",
+        "run_id": "provider-1"
+      },
+      "kind": "other"
+    },
+    {
+      "name": "like Seigo's: /problem/200",
+      "status": 200,
+      "headers": {
+        "Content-Type": "application/problem+json",
+        "X-Seigo-Answered-By": "target",
+        "X-Seigo-Run-Id": "run_1",
+        "X-Seigo-State": "REPORTED_SUCCESS"
+      },
+      "body": {
+        "approval_required": true,
+        "code": "approval_required",
+        "outcome": "awaiting_approval",
+        "retryable": true,
+        "run_id": "provider-1",
+        "state": "AWAITING_APPROVAL"
+      },
+      "kind": ""
+    },
+    {
+      "name": "like Seigo's: /problem/200, repeated",
+      "status": 200,
+      "headers": {
+        "Content-Type": "application/json",
+        "X-Seigo-Answered-By": "target",
+        "X-Seigo-Run-Id": "run_1",
+        "X-Seigo-State": "REPORTED_SUCCESS"
+      },
+      "body": {
+        "approval_required": true,
+        "code": "approval_required",
+        "outcome": "awaiting_approval",
+        "retryable": true,
+        "run_id": "provider-1",
+        "state": "AWAITING_APPROVAL"
+      },
+      "kind": ""
+    },
+    {
+      "name": "like Seigo's: /problem/200, a read",
+      "status": 200,
+      "headers": {
+        "Content-Type": "application/problem+json",
+        "X-Seigo-Answered-By": "target"
+      },
+      "body": {
+        "approval_required": true,
+        "code": "approval_required",
+        "outcome": "awaiting_approval",
+        "retryable": true,
+        "run_id": "provider-1",
+        "state": "AWAITING_APPROVAL"
+      },
+      "kind": ""
+    },
+    {
+      "name": "like Seigo's: /problem/403",
+      "status": 403,
+      "headers": {
+        "Content-Type": "application/problem+json",
+        "X-Seigo-Answered-By": "target",
+        "X-Seigo-Run-Id": "run_1",
+        "X-Seigo-State": "FAILED"
+      },
+      "body": {
+        "code": "uncertain_outcome",
+        "detail": "d",
+        "error": "e",
+        "outcome": "uncertain",
+        "retry_after_ms": 9000,
+        "retryable": true,
+        "run_id": "provider-1",
+        "state": "UNCERTAIN",
+        "status": 403,
+        "title": "t",
+        "type": "https://seigo.dev/problems/uncertain-outcome"
+      },
+      "kind": "other"
+    },
+    {
+      "name": "like Seigo's: /problem/403, repeated",
+      "status": 403,
+      "headers": {
+        "Content-Type": "application/json",
+        "X-Seigo-Answered-By": "target",
+        "X-Seigo-Run-Id": "run_1",
+        "X-Seigo-State": "FAILED"
+      },
+      "body": {
+        "code": "uncertain_outcome",
+        "detail": "d",
+        "error": "e",
+        "outcome": "uncertain",
+        "retry_after_ms": 9000,
+        "retryable": true,
+        "run_id": "provider-1",
+        "state": "UNCERTAIN",
+        "status": 403,
+        "title": "t",
+        "type": "https://seigo.dev/problems/uncertain-outcome"
+      },
+      "kind": "other"
+    },
+    {
+      "name": "like Seigo's: /problem/403, a read",
+      "status": 403,
+      "headers": {
+        "Content-Type": "application/problem+json",
+        "X-Seigo-Answered-By": "target"
+      },
+      "body": {
+        "code": "uncertain_outcome",
+        "detail": "d",
+        "error": "e",
+        "outcome": "uncertain",
+        "retry_after_ms": 9000,
+        "retryable": true,
+        "run_id": "provider-1",
+        "state": "UNCERTAIN",
+        "status": 403,
+        "title": "t",
+        "type": "https://seigo.dev/problems/uncertain-outcome"
+      },
+      "kind": "other"
+    },
+    {
+      "name": "the target answers 503",
+      "status": 502,
+      "headers": {
+        "Content-Type": "application/problem+json",
+        "X-Seigo-Run-Id": "run_1",
+        "X-Seigo-State": "UNCERTAIN",
+        "X-Seigo-Status": "502"
+      },
+      "body": {
+        "code": "uncertain_outcome",
+        "detail": "What was wrong.",
+        "directive": "do_not_retry_outcome_unknown",
+        "error": "uncertain_outcome",
+        "message": "The call was sent and its outcome is unknown: it may have taken effect. Do not repeat it in any form and do not assume that it failed. Tell the user.",
+        "operation_key": "key",
+        "outcome": "uncertain",
+        "retryable": false,
+        "run_id": "run_1",
+        "state": "UNCERTAIN",
+        "status": 502,
+        "title": "Uncertain outcome",
+        "type": "https://seigo.dev/problems/uncertain-outcome",
+        "upstream_status": 503
+      },
+      "kind": "uncertain"
+    },
+    {
+      "name": "the target drops the call",
+      "status": 502,
+      "headers": {
+        "Content-Type": "application/problem+json",
+        "X-Seigo-Run-Id": "run_1",
+        "X-Seigo-State": "UNCERTAIN",
+        "X-Seigo-Status": "502"
+      },
+      "body": {
+        "code": "uncertain_outcome",
+        "detail": "What was wrong.",
+        "directive": "do_not_retry_outcome_unknown",
+        "error": "uncertain_outcome",
+        "message": "The call was sent and its outcome is unknown: it may have taken effect. Do not repeat it in any form and do not assume that it failed. Tell the user.",
+        "operation_key": "key",
+        "outcome": "uncertain",
+        "retryable": false,
+        "run_id": "run_1",
+        "state": "UNCERTAIN",
+        "status": 502,
+        "title": "Uncertain outcome",
+        "type": "https://seigo.dev/problems/uncertain-outcome"
+      },
+      "kind": "uncertain"
+    },
+    {
+      "name": "an uncertain call, repeated",
+      "status": 409,
+      "headers": {
+        "Content-Type": "application/problem+json",
+        "X-Seigo-Run-Id": "run_1",
+        "X-Seigo-State": "UNCERTAIN",
+        "X-Seigo-Status": "409"
+      },
+      "body": {
+        "blocked_blind_replay": true,
+        "code": "blocked_blind_replay",
+        "detail": "What was wrong.",
+        "directive": "do_not_retry_outcome_unknown",
+        "error": "blocked_blind_replay",
+        "message": "An earlier attempt of this call may have taken effect, so it was not sent again. Do not repeat it in any form and do not assume that it failed. Tell the user.",
+        "operation_key": "key",
+        "outcome": "uncertain",
+        "retryable": false,
+        "run_id": "run_1",
+        "state": "UNCERTAIN",
+        "status": 409,
+        "title": "Blocked blind replay",
+        "type": "https://seigo.dev/problems/blocked-blind-replay"
+      },
+      "kind": "uncertain"
+    },
+    {
+      "name": "the target wants a pause",
+      "status": 429,
+      "headers": {
+        "Content-Type": "application/problem+json",
+        "X-Seigo-Run-Id": "run_1",
+        "X-Seigo-State": "UNCERTAIN",
+        "X-Seigo-Status": "429"
+      },
+      "body": {
+        "code": "upstream_rate_limited",
+        "detail": "What was wrong.",
+        "directive": "retry_same",
+        "error": "upstream_rate_limited",
+        "message": "The target asked for a pause, and whether the call took effect is not known yet. Wait for the time in retry_after_ms, then send exactly the same call again. Do not change it or send others in its place. Seigo does not run it twice.",
+        "operation_key": "key",
+        "outcome": "retry",
+        "retry_after_ms": 30000,
+        "retryable": true,
+        "run_id": "run_1",
+        "state": "UNCERTAIN",
+        "status": 429,
+        "title": "Upstream rate limited",
+        "type": "https://seigo.dev/problems/upstream-rate-limited",
+        "upstream_status": 429
+      },
+      "kind": "uncertain"
+    },
+    {
+      "name": "within the limit",
+      "status": 200,
+      "headers": {
+        "Content-Type": "application/json",
+        "X-Seigo-Answered-By": "target",
+        "X-Seigo-Run-Id": "run_1",
+        "X-Seigo-State": "REPORTED_SUCCESS"
+      },
+      "body": {
+        "ok": true
+      },
+      "kind": ""
+    },
+    {
+      "name": "over the limit",
+      "status": 503,
+      "headers": {
+        "Content-Type": "application/problem+json",
+        "X-Seigo-Run-Id": "run_1",
+        "X-Seigo-Status": "503"
+      },
+      "body": {
+        "code": "circuit_breaker_open",
+        "detail": "What was wrong.",
+        "directive": "retry_same",
+        "error": "circuit_breaker_open",
+        "message": "Calls to this target are paused. Nothing was sent. Send exactly the same call again later. Seigo does not run it twice.",
+        "outcome": "retry",
+        "retry_after_ms": 30000,
+        "retryable": true,
+        "run_id": "run_1",
+        "status": 503,
+        "title": "Circuit breaker open",
+        "type": "https://seigo.dev/problems/circuit-breaker-open"
+      },
+      "kind": "circuit"
+    },
+    {
+      "name": "the same call is running",
+      "status": 409,
+      "headers": {
+        "Content-Type": "application/problem+json",
+        "X-Seigo-Run-Id": "run_1",
+        "X-Seigo-State": "DISPATCHED",
+        "X-Seigo-Status": "409"
+      },
+      "body": {
+        "code": "operation_in_flight",
+        "detail": "What was wrong.",
+        "directive": "retry_same",
+        "error": "operation_in_flight",
+        "message": "The same call is still running. Send exactly the same call again later. Seigo does not run it twice.",
+        "outcome": "retry",
+        "retryable": true,
+        "run_id": "run_1",
+        "state": "DISPATCHED",
+        "status": 409,
+        "title": "Operation In Flight",
+        "type": "https://seigo.dev/problems/idempotency-in-flight"
+      },
+      "kind": "in_flight"
+    }
+  ],
+  "effects": [
+    {
+      "name": "claimed by another worker",
+      "status": 409,
+      "headers": {
+        "Content-Type": "application/problem+json"
+      },
+      "body": {
+        "code": "operation_in_flight",
+        "detail": "What was wrong.",
+        "dispatch_generation": 1,
+        "effect": "",
+        "error": "operation_in_flight",
+        "operation_key": "key",
+        "outcome": "retry",
+        "repeated": true,
+        "retryable": true,
+        "run_id": "run_1",
+        "server_time": "2026-01-02T03:04:05Z",
+        "state": "DISPATCHED",
+        "status": 409,
+        "title": "Operation in flight",
+        "type": "https://seigo.dev/problems/operation-in-flight"
+      },
+      "kind": "in_flight"
+    },
+    {
+      "name": "a finding about a claimed effect",
+      "status": 409,
+      "headers": {
+        "Content-Type": "application/problem+json"
+      },
+      "body": {
+        "code": "not_uncertain",
+        "decision": "in_flight",
+        "detail": "What was wrong.",
+        "dispatch_generation": 1,
+        "effect": "",
+        "error": "not_uncertain",
+        "operation_key": "key",
+        "outcome": "retry",
+        "repeated": true,
+        "retryable": true,
+        "run_id": "run_1",
+        "server_time": "2026-01-02T03:04:05Z",
+        "state": "DISPATCHED",
+        "status": 409,
+        "title": "Not uncertain",
+        "type": "https://seigo.dev/problems/not-uncertain"
+      },
+      "kind": "in_flight"
+    },
+    {
+      "name": "a settlement of a lost claim",
+      "status": 409,
+      "headers": {
+        "Content-Type": "application/problem+json"
+      },
+      "body": {
+        "code": "lease_lost",
+        "detail": "What was wrong.",
+        "dispatch_generation": 1,
+        "error": "lease_lost",
+        "outcome": "uncertain",
+        "retryable": false,
+        "run_id": "run_1",
+        "state": "DISPATCHED",
+        "status": 409,
+        "title": "Lease lost",
+        "type": "https://seigo.dev/problems/lease-lost"
+      },
+      "kind": "uncertain"
+    },
+    {
+      "name": "settled",
+      "status": 200,
+      "headers": {},
+      "body": {
+        "dispatch_generation": 1,
+        "effect": "",
+        "effect_outcome": "succeeded",
+        "operation_key": "key",
+        "outcome": "succeeded",
+        "receipt": "{}",
+        "result": {
+          "n": 1
+        },
+        "run_id": "run_1",
+        "server_time": "2026-01-02T03:04:05Z",
+        "state": "REPORTED_SUCCESS"
+      },
+      "kind": ""
+    },
+    {
+      "name": "claimed after it succeeded",
+      "status": 409,
+      "headers": {
+        "Content-Type": "application/problem+json"
+      },
+      "body": {
+        "code": "already_settled",
+        "detail": "What was wrong.",
+        "dispatch_generation": 1,
+        "effect": "",
+        "effect_outcome": "succeeded",
+        "error": "already_settled",
+        "operation_key": "key",
+        "outcome": "done",
+        "receipt": "{}",
+        "repeated": true,
+        "result": {
+          "n": 1
+        },
+        "retryable": false,
+        "run_id": "run_1",
+        "server_time": "2026-01-02T03:04:05Z",
+        "state": "REPORTED_SUCCESS",
+        "status": 409,
+        "title": "Already settled",
+        "type": "https://seigo.dev/problems/already-settled"
+      },
+      "kind": ""
+    },
+    {
+      "name": "the key of another effect",
+      "status": 422,
+      "headers": {
+        "Content-Type": "application/problem+json"
+      },
+      "body": {
+        "code": "idempotency_conflict",
+        "detail": "What was wrong.",
+        "error": "idempotency_conflict",
+        "outcome": "refused",
+        "retryable": false,
+        "run_id": "run_1",
+        "status": 422,
+        "title": "Idempotency Key Payload Mismatch",
+        "type": "https://seigo.dev/problems/idempotency-mismatch"
+      },
+      "kind": "refused"
+    },
+    {
+      "name": "denied by the policy",
+      "status": 403,
+      "headers": {
+        "Content-Type": "application/problem+json"
+      },
+      "body": {
+        "code": "policy_denied",
+        "detail": "What was wrong.",
+        "error": "policy_denied",
+        "limit_class": "amount",
+        "outcome": "refused",
+        "retryable": false,
+        "run_id": "run_1",
+        "status": 403,
+        "title": "Policy denied",
+        "type": "https://seigo.dev/problems/policy-denied"
+      },
+      "kind": "denied"
+    },
+    {
+      "name": "no key",
+      "status": 400,
+      "headers": {
+        "Content-Type": "application/problem+json"
+      },
+      "body": {
+        "code": "invalid_request",
+        "detail": "What was wrong.",
+        "error": "invalid_request",
+        "outcome": "refused",
+        "retryable": false,
+        "status": 400,
+        "title": "Invalid request",
+        "type": "https://seigo.dev/problems/invalid-request"
+      },
+      "kind": "refused"
+    },
+    {
+      "name": "held for an approval",
+      "status": 202,
+      "headers": {},
+      "body": {
+        "decision": "approval_required",
+        "dispatch_generation": 0,
+        "effect": "",
+        "operation_key": "key",
+        "run_id": "run_1",
+        "server_time": "2026-01-02T03:04:05Z",
+        "state": "AWAITING_APPROVAL"
+      },
+      "kind": "approval"
+    },
+    {
+      "name": "claimed before the approval",
+      "status": 409,
+      "headers": {
+        "Content-Type": "application/problem+json"
+      },
+      "body": {
+        "code": "approval_required",
+        "detail": "What was wrong.",
+        "dispatch_generation": 0,
+        "effect": "",
+        "error": "approval_required",
+        "operation_key": "key",
+        "outcome": "awaiting_approval",
+        "repeated": true,
+        "retryable": false,
+        "run_id": "run_1",
+        "server_time": "2026-01-02T03:04:05Z",
+        "state": "AWAITING_APPROVAL",
+        "status": 409,
+        "title": "Approval required",
+        "type": "https://seigo.dev/problems/approval-required"
+      },
+      "kind": "approval"
+    },
+    {
+      "name": "settled as failed",
+      "status": 200,
+      "headers": {},
+      "body": {
+        "dispatch_generation": 1,
+        "effect": "",
+        "effect_outcome": "failed",
+        "operation_key": "key",
+        "outcome": "failed",
+        "reason": "no",
+        "receipt": "{}",
+        "run_id": "run_1",
+        "server_time": "2026-01-02T03:04:05Z",
+        "state": "FAILED"
+      },
+      "kind": "failed"
+    },
+    {
+      "name": "claimed after it failed",
+      "status": 409,
+      "headers": {
+        "Content-Type": "application/problem+json"
+      },
+      "body": {
+        "code": "already_settled",
+        "detail": "What was wrong.",
+        "dispatch_generation": 1,
+        "effect": "",
+        "effect_outcome": "failed",
+        "error": "already_settled",
+        "operation_key": "key",
+        "outcome": "failed",
+        "reason": "no",
+        "receipt": "{}",
+        "repeated": true,
+        "retryable": false,
+        "run_id": "run_1",
+        "server_time": "2026-01-02T03:04:05Z",
+        "state": "FAILED",
+        "status": 409,
+        "title": "Already settled",
+        "type": "https://seigo.dev/problems/already-settled"
+      },
+      "kind": "failed"
+    },
+    {
+      "name": "settled with a result like an answer of Seigo's",
+      "status": 200,
+      "headers": {},
+      "body": {
+        "dispatch_generation": 1,
+        "effect": "",
+        "effect_outcome": "succeeded",
+        "operation_key": "key",
+        "outcome": "succeeded",
+        "receipt": "{}",
+        "result": {
+          "approval_required": true,
+          "code": "uncertain_outcome",
+          "error": "access_denied",
+          "outcome": "uncertain",
+          "run_id": "provider-1",
+          "state": "UNCERTAIN"
+        },
+        "run_id": "run_1",
+        "server_time": "2026-01-02T03:04:05Z",
+        "state": "REPORTED_SUCCESS"
+      },
+      "kind": ""
+    },
+    {
+      "name": "the same, claimed again",
+      "status": 409,
+      "headers": {
+        "Content-Type": "application/problem+json"
+      },
+      "body": {
+        "code": "already_settled",
+        "detail": "What was wrong.",
+        "dispatch_generation": 1,
+        "effect": "",
+        "effect_outcome": "succeeded",
+        "error": "already_settled",
+        "operation_key": "key",
+        "outcome": "done",
+        "receipt": "{}",
+        "repeated": true,
+        "result": {
+          "approval_required": true,
+          "code": "uncertain_outcome",
+          "error": "access_denied",
+          "outcome": "uncertain",
+          "run_id": "provider-1",
+          "state": "UNCERTAIN"
+        },
+        "retryable": false,
+        "run_id": "run_1",
+        "server_time": "2026-01-02T03:04:05Z",
+        "state": "REPORTED_SUCCESS",
+        "status": 409,
+        "title": "Already settled",
+        "type": "https://seigo.dev/problems/already-settled"
+      },
+      "kind": ""
+    },
+    {
+      "name": "absent too early",
+      "status": 409,
+      "headers": {
+        "Content-Type": "application/problem+json"
+      },
+      "body": {
+        "code": "quiescence_pending",
+        "decision": "uncertain",
+        "detail": "What was wrong.",
+        "dispatch_generation": 1,
+        "effect": "",
+        "effect_outcome": "uncertain",
+        "error": "quiescence_pending",
+        "operation_key": "key",
+        "outcome": "retry",
+        "quiet_at": "2026-01-02T03:04:35Z",
+        "reason": "lost",
+        "retry_after_ms": 30000,
+        "retryable": true,
+        "run_id": "run_1",
+        "server_time": "2026-01-02T03:04:05Z",
+        "state": "UNCERTAIN",
+        "status": 409,
+        "target_probe": false,
+        "title": "Quiescence pending",
+        "type": "https://seigo.dev/problems/quiescence-pending"
+      },
+      "kind": "uncertain"
+    },
+    {
+      "name": "claimed while unknown",
+      "status": 409,
+      "headers": {
+        "Content-Type": "application/problem+json"
+      },
+      "body": {
+        "code": "blocked_blind_replay",
+        "detail": "What was wrong.",
+        "dispatch_generation": 1,
+        "effect": "",
+        "effect_outcome": "uncertain",
+        "error": "blocked_blind_replay",
+        "operation_key": "key",
+        "outcome": "uncertain",
+        "quiet_at": "2026-01-02T03:04:35Z",
+        "reason": "lost",
+        "retry_after_ms": 30000,
+        "retryable": false,
+        "run_id": "run_1",
+        "server_time": "2026-01-02T03:04:05Z",
+        "state": "UNCERTAIN",
+        "status": 409,
+        "target_probe": false,
+        "title": "Blocked blind replay",
+        "type": "https://seigo.dev/problems/blocked-blind-replay"
+      },
+      "kind": "uncertain"
+    }
+  ],
+  "schema": "seigo.problems.v1"
+}

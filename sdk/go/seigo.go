@@ -144,16 +144,23 @@ var (
 	ErrUncertain = errors.New("seigo: the outcome of the effect is unknown")
 	// ErrFailed: the effect did not happen, and never will under this key.
 	ErrFailed = errors.New("seigo: the effect did not happen")
-	// ErrRefused: a policy, a grant or another check refused the effect.
+	// ErrRefused: the effect was not carried out and never will be as it was asked for.
+	// A policy, a grant or another check refused it, the request is not valid, or its key
+	// was used for something else. Error.Code says which.
 	ErrRefused = errors.New("seigo: the effect was refused")
 )
 
 // Error is every error of Do that comes from an answer of the server. errors.Is finds
 // its kind, which is one of the errors above, or nil.
 type Error struct {
-	Kind       error
-	Status     int    // of the HTTP answer
-	Code       string // "error" of the answer
+	Kind   error
+	Status int    // of the HTTP answer
+	Code   string // the stable name of the error, such as idempotency_conflict
+	// Outcome is what is known about the effect: done, failed, refused,
+	// awaiting_approval, uncertain or retry. It is empty if the answer does not say.
+	Outcome string
+	// Retryable is true if the same call may be sent again.
+	Retryable  bool
 	Detail     string
 	RunID      string
 	RetryAfter time.Duration
@@ -200,24 +207,29 @@ func NotApplied(err error) error { return notApplied{err} }
 
 // answer is what the server says about an effect.
 type answer struct {
-	status      int
-	Error       string          `json:"error"`
-	Detail      string          `json:"detail"`
-	Reason      string          `json:"reason"`
-	Decision    string          `json:"decision"`
-	Outcome     string          `json:"outcome"`
-	State       string          `json:"state"`
-	RunID       string          `json:"run_id"`
-	Key         string          `json:"operation_key"`
-	Token       string          `json:"fence_token"`
-	Owner       string          `json:"dispatch_owner"`
-	Generation  int64           `json:"dispatch_generation"`
-	TimeoutMS   int64           `json:"timeout_ms"`
-	RetryMS     int64           `json:"retry_after_ms"`
-	ServerTime  string          `json:"server_time"`
-	TargetProbe bool            `json:"target_probe"`
-	Result      json.RawMessage `json:"result"`
-	Receipt     string          `json:"receipt"`
+	status    int
+	Error     string `json:"error"`
+	ErrorCode string `json:"code"`
+	Retryable bool   `json:"retryable"`
+	Detail    string `json:"detail"`
+	Reason    string `json:"reason"`
+	Decision  string `json:"decision"`
+	// Outcome is one of the six values of a problem. Without EffectOutcome, which older
+	// servers do not send, it is how the effect ended.
+	Outcome       string          `json:"outcome"`
+	EffectOutcome string          `json:"effect_outcome"`
+	State         string          `json:"state"`
+	RunID         string          `json:"run_id"`
+	Key           string          `json:"operation_key"`
+	Token         string          `json:"fence_token"`
+	Owner         string          `json:"dispatch_owner"`
+	Generation    int64           `json:"dispatch_generation"`
+	TimeoutMS     int64           `json:"timeout_ms"`
+	RetryMS       int64           `json:"retry_after_ms"`
+	ServerTime    string          `json:"server_time"`
+	TargetProbe   bool            `json:"target_probe"`
+	Result        json.RawMessage `json:"result"`
+	Receipt       string          `json:"receipt"`
 }
 
 func (a *answer) claim() Claim {
@@ -229,12 +241,28 @@ func (a *answer) fail(kind, cause error) error {
 	if detail == "" {
 		detail = a.Reason
 	}
-	return &Error{Kind: kind, Status: a.status, Code: a.Error, Detail: detail, RunID: a.RunID, RetryAfter: time.Duration(a.RetryMS) * time.Millisecond, Cause: cause}
+	code, outcome := a.ErrorCode, ""
+	if code == "" {
+		code = a.Error
+	}
+	switch a.Outcome {
+	case "done", "failed", "refused", "awaiting_approval", "uncertain", "retry":
+		outcome = a.Outcome
+	}
+	return &Error{Kind: kind, Status: a.status, Code: code, Outcome: outcome, Retryable: a.Retryable, Detail: detail, RunID: a.RunID, RetryAfter: time.Duration(a.RetryMS) * time.Millisecond, Cause: cause}
+}
+
+// known is how the effect ended.
+func (a *answer) known() string {
+	if a.EffectOutcome != "" {
+		return a.EffectOutcome
+	}
+	return a.Outcome
 }
 
 // end returns what the answer says when nothing more can be done now.
 func (a *answer) end(repeated bool, cause error) (*Result, error) {
-	switch a.Outcome {
+	switch a.known() {
 	case "succeeded":
 		return &Result{RunID: a.RunID, State: a.State, Value: a.Result, Receipt: []byte(a.Receipt), Repeated: repeated}, nil
 	case "failed", "rolled_back":
@@ -249,7 +277,7 @@ func (a *answer) end(repeated bool, cause error) (*Result, error) {
 		return nil, a.fail(ErrInFlight, cause)
 	case a.Error == "lease_lost" || a.State == "UNCERTAIN" || a.State == "DISPATCHED":
 		return nil, a.fail(ErrUncertain, cause)
-	case a.status == http.StatusForbidden:
+	case a.status == http.StatusForbidden || a.Outcome == "refused":
 		return nil, a.fail(ErrRefused, cause)
 	}
 	return nil, a.fail(nil, cause)
@@ -322,7 +350,7 @@ func (c *Client) carryOut(ctx context.Context, got *answer, fn Func, probe Probe
 	if err != nil {
 		return nil, &Error{Kind: ErrUncertain, Detail: "the outcome " + outcome + " could not be recorded", RunID: got.RunID, Cause: errors.Join(failure, err)}
 	}
-	if now.Outcome == "uncertain" && now.Error == "" && probe != nil && !now.TargetProbe && ctx.Err() == nil {
+	if now.known() == "uncertain" && now.Error == "" && probe != nil && !now.TargetProbe && ctx.Err() == nil {
 		if now, err = c.look(ctx, now, probe); err != nil {
 			return nil, &Error{Kind: ErrUncertain, RunID: got.RunID, Cause: errors.Join(failure, err)}
 		}
@@ -383,7 +411,7 @@ func (c *Client) settle(ctx context.Context, claim *answer, outcome, reason stri
 		if err != nil {
 			continue
 		}
-		silent := got.status == http.StatusOK && got.Outcome == "" // it does not say what is recorded
+		silent := got.status == http.StatusOK && got.known() == "" // it does not say what is recorded
 		if !silent && got.status < 500 && got.status != http.StatusTooManyRequests {
 			break
 		}

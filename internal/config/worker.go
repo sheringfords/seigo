@@ -21,7 +21,7 @@ func (t TargetConfig) validateWorker() error {
 	}{
 		{"base_url", t.BaseURL != ""}, {"headers", len(t.Headers) > 0}, {"secret_refs", len(t.SecretRefs) > 0},
 		{"allow_routes", len(t.AllowRoutes) > 0}, {"read_only_routes", len(t.ReadOnlyRoutes) > 0}, {"keep_alive_reads", len(t.KeepAliveReads) > 0},
-		{"mcp_passthrough_methods", len(t.MCPPassthroughMethods) > 0}, {"fence_token_header", t.FenceTokenHeader},
+		{"mcp_passthrough_methods", len(t.MCPPassthroughMethods) > 0}, {"fence_token_header", t.FenceTokenHeader}, {"trace_context", t.TraceContext},
 	} {
 		if f.set {
 			return fmt.Errorf("a worker target has no %s: Seigo sends nothing to it", f.name)

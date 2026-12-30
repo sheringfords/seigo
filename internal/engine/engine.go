@@ -14,6 +14,7 @@ import (
 	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/effectkernel"
 	"github.com/sheringfords/seigo/internal/guard"
+	"github.com/sheringfords/seigo/internal/metrics"
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/reconcile"
 	"github.com/sheringfords/seigo/internal/store"
@@ -66,6 +67,7 @@ type Engine struct {
 	Drivers  map[string]reconcile.Driver
 	Notifier *alert.Notifier
 	Guards   *guard.Kernel
+	Metrics  *metrics.Registry // of the server that this belongs to, or nil
 	// PendingStaleAfter overrides store.DefaultPendingStaleAfter (tests).
 	PendingStaleAfter time.Duration
 	// Now optionally overrides wall-clock time for deterministic simulation (RFC-005).

@@ -115,7 +115,9 @@ func (s *Server) persistIFCEvidence(ctx context.Context, r *http.Request, run st
 
 func (s *Server) dropIFCEvidence(ctx context.Context, run store.RunRecord) {
 	if strings.Contains(run.Inputs[inputIFCContext], "_sha256") {
-		_ = s.store.UpdateKV(ctx, ifcAdmissionNamespace, run.ID, func([]byte, bool) ([]byte, error) { return nil, nil })
+		if err := s.store.UpdateKV(ctx, ifcAdmissionNamespace, run.ID, func([]byte, bool) ([]byte, error) { return nil, nil }); err != nil {
+			s.log.Warn("the IFC evidence of a finished run is still stored", "run_id", run.ID, "error", err)
+		}
 	}
 }
 

@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"strings"
 	"time"
 
@@ -15,6 +14,7 @@ import (
 	"github.com/sheringfords/seigo/internal/feedback"
 	"github.com/sheringfords/seigo/internal/guard"
 	"github.com/sheringfords/seigo/internal/identity"
+	"github.com/sheringfords/seigo/internal/logging"
 	"github.com/sheringfords/seigo/internal/policy"
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/store"
@@ -22,7 +22,7 @@ import (
 
 func (e *Engine) kernel() *effectkernel.Kernel {
 	return &effectkernel.Kernel{Store: e.Store, Identity: e.Identity, Guards: e.guardKernel(), Config: e.Config, Notifier: e.Notifier,
-		Owner: e.ownerID, WorkDir: e.WorkDir, Active: e.active, Now: e.now, Wall: e.now, Simulated: e.Now != nil, PendingStaleAfter: e.PendingStaleAfter}
+		Owner: e.ownerID, WorkDir: e.WorkDir, Active: e.active, Now: e.now, Wall: e.now, Simulated: e.Now != nil, PendingStaleAfter: e.PendingStaleAfter, Log: e.guardKernel().Log, Metrics: e.Metrics}
 }
 
 // Run executes or deduplicates an Action Run according to the honest state machine.
@@ -270,7 +270,7 @@ func (c *actionCall) Send(ctx context.Context, run store.RunRecord, fence *concu
 	if _, err := c.e.Store.AppendEvent(context.WithoutCancel(ctx), c.e.Identity, proof.Event{RunID: run.ID, ActionName: run.ActionName, IdempotencyKey: run.IdempotencyKey,
 		EventType: reported.Type, TimestampUTC: c.e.nowUTC(), Actor: reported.Actor, Summary: reported.Summary, Details: reported.Details}); err != nil {
 		rep.State, rep.Reason = StateUncertain, "target exited 0, but that could not be recorded"
-		fmt.Fprintf(os.Stderr, "seigo: record what the target reported for run %s: %v\n", run.ID, err)
+		logging.Or(c.e.guardKernel().Log).Error("what the target reported is not on record, so the run is UNCERTAIN", "run_id", run.ID, "error", err)
 		return rep
 	}
 	checked := runShellCommand(ctx, c.e.WorkDir, c.verify.Command, append(c.verify.Env, env...), c.verifyTimeout)
