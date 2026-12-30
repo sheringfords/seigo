@@ -9,6 +9,7 @@ from .client import (
     InFlightError,
     NotApplied,
     PolicyDeniedError,
+    RefusedError,
     SeigoError,
     UncertainError,
 )
@@ -24,6 +25,7 @@ __all__ = [
     "InFlightError",
     "NotApplied",
     "PolicyDeniedError",
+    "RefusedError",
     "SeigoError",
     "UncertainError",
 ]

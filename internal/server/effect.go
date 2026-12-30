@@ -646,10 +646,15 @@ type capturedProblem struct {
 func (c *capturedProblem) Error() string { return string(c.body) }
 
 func (c *capturedProblem) write(w http.ResponseWriter) {
-	w.Header().Set("Content-Type", c.contentType)
 	if c.retryAfter != "" {
 		w.Header().Set("Retry-After", c.retryAfter)
 	}
+	var body map[string]any
+	if json.Unmarshal(c.body, &body) == nil {
+		writeJSON(w, c.status, body)
+		return
+	}
+	w.Header().Set("Content-Type", c.contentType)
 	w.WriteHeader(c.status)
 	_, _ = w.Write(c.body)
 }

@@ -7967,11 +7967,14 @@ func TestMutantsAreKilled(t *testing.T) {
 			}
 			replaced := map[string]string{path: mutated}
 			if strings.HasPrefix(m.file, "sdk/") && !strings.HasSuffix(m.file, ".go") {
-				// Python and Node read the file themselves, so they get a copy of sdk.
+				// Python and Node read the file themselves, so they get a copy of sdk, and
+				// of the vectors that its tests look for beside it.
 				replaced = nil
 				sdk := filepath.Join(dir, "sdk")
-				if err := os.CopyFS(sdk, os.DirFS(filepath.Join(root, "sdk"))); err != nil {
-					t.Fatal(err)
+				for _, d := range []string{"sdk", "protocol/vectors"} {
+					if err := os.CopyFS(filepath.Join(dir, d), os.DirFS(filepath.Join(root, d))); err != nil {
+						t.Fatal(err)
+					}
 				}
 				if err := os.WriteFile(filepath.Join(dir, m.file), []byte(mut), 0o600); err != nil {
 					t.Fatal(err)

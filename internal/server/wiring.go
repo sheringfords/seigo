@@ -18,6 +18,7 @@ import (
 	"github.com/sheringfords/seigo/internal/concurrency"
 	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/epoch"
+	"github.com/sheringfords/seigo/internal/feedback"
 	"github.com/sheringfords/seigo/internal/gitfence"
 	"github.com/sheringfords/seigo/internal/ifc"
 	"github.com/sheringfords/seigo/internal/lease"
@@ -456,7 +457,7 @@ var errCallbackRejected = errors.New("callback rejected")
 
 func (s *Server) handleWebhookCallback(w http.ResponseWriter, r *http.Request) {
 	if s.notifyWebhook == nil {
-		http.NotFound(w, r)
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": feedback.CodeNotFound, "detail": "callbacks are not configured"})
 		return
 	}
 	body, err := readBodyStrict(w, r, notify.MaxWebhookBody)

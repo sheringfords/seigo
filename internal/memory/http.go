@@ -55,7 +55,7 @@ type Access struct {
 
 // scope resolves caller-supplied IDs in place. It reports false (after a 403)
 // when one is refused.
-func (a Access) scope(w http.ResponseWriter, ids ...*string) bool {
+func (a Access) scope(w http.ResponseWriter, respond Respond, ids ...*string) bool {
 	if a.ScopeID == nil {
 		return true
 	}
@@ -82,7 +82,11 @@ func (a Access) unscope(entries ...Entry) []Entry {
 
 type AuthFunc func(*http.Request) (Access, bool)
 
-func respond(w http.ResponseWriter, status int, v any) {
+// Respond writes an answer. A server gives its own, so that an error looks like every
+// other one of that server.
+type Respond func(w http.ResponseWriter, status int, v any)
+
+func plain(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
@@ -102,7 +106,7 @@ func readBody(w http.ResponseWriter, r *http.Request, v any) error {
 	return nil
 }
 
-func memoryError(w http.ResponseWriter, err error) {
+func (respond Respond) error(w http.ResponseWriter, err error) {
 	status, message := http.StatusInternalServerError, "memory operation failed"
 	switch {
 	case errors.Is(err, ErrUnverifiedMemoryWrite):
@@ -121,7 +125,10 @@ func memoryError(w http.ResponseWriter, err error) {
 
 // Handler is mountable at /v1/memory and /v1/memory/. It never mounts itself
 // on a global mux; a nil auth function denies every request.
-func (m *Store) Handler(authFn AuthFunc) http.Handler {
+func (m *Store) Handler(authFn AuthFunc) http.Handler { return m.HandlerWith(authFn, plain) }
+
+// HandlerWith is Handler with the answers written by respond.
+func (m *Store) HandlerWith(authFn AuthFunc, respond Respond) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		var access Access
@@ -137,12 +144,12 @@ func (m *Store) Handler(authFn AuthFunc) http.Handler {
 		case "/v1/memory":
 			if r.Method != http.MethodPost {
 				w.Header().Set("Allow", "POST")
-				w.WriteHeader(http.StatusMethodNotAllowed)
+				respond(w, http.StatusMethodNotAllowed, map[string]string{"error": "method_not_allowed"})
 				return
 			}
 			var e Entry
 			if err := readBody(w, r, &e); err != nil {
-				memoryError(w, err)
+				respond.error(w, err)
 				return
 			}
 			if (e.Principal != "" && e.Principal != access.Principal) || (e.Provenance == TrustedUser && !access.CanWriteTrusted) {
@@ -157,26 +164,26 @@ func (m *Store) Handler(authFn AuthFunc) http.Handler {
 			e.Tenant = access.Tenant
 			e.Origin = AuthenticatedOrigin(access.Tenant, access.Principal)
 			e.Origins = nil
-			if !access.scope(w, &e.SessionID, &e.TxID) {
+			if !access.scope(w, respond, &e.SessionID, &e.TxID) {
 				return
 			}
 			if access.EpochValidator != nil {
 				if err := access.EpochValidator(r.Context(), e.Principal, e.SessionID, e.BranchID, e.Epoch); err != nil {
-					memoryError(w, ErrRolledBack)
+					respond.error(w, ErrRolledBack)
 					return
 				}
 			}
 			e.TaintLabels = e.TaintLabels.Join(access.WriteTaint)
 			out, err := m.Write(r.Context(), e)
 			if err != nil {
-				memoryError(w, err)
+				respond.error(w, err)
 				return
 			}
 			respond(w, http.StatusCreated, access.unscope(out)[0])
 		case "/v1/memory/query":
 			if r.Method != http.MethodGet {
 				w.Header().Set("Allow", "GET")
-				w.WriteHeader(http.StatusMethodNotAllowed)
+				respond(w, http.StatusMethodNotAllowed, map[string]string{"error": "method_not_allowed"})
 				return
 			}
 			q := r.URL.Query()
@@ -189,7 +196,7 @@ func (m *Store) Handler(authFn AuthFunc) http.Handler {
 				var err error
 				allowed, err = ifc.ParseLabelSet(q.Get("allowed_taint"))
 				if err != nil {
-					memoryError(w, ErrInvalidEntry)
+					respond.error(w, ErrInvalidEntry)
 					return
 				}
 				if !allowed.FlowsTo(access.AllowedTaint) {
@@ -202,18 +209,18 @@ func (m *Store) Handler(authFn AuthFunc) http.Handler {
 				var err error
 				maxResults, err = strconv.Atoi(q.Get("max_results"))
 				if err != nil {
-					memoryError(w, ErrInvalidEntry)
+					respond.error(w, ErrInvalidEntry)
 					return
 				}
 			}
 			// Quarantined entries are exposed only through the trusted audit API.
 			if q.Has("exclude_quarantined") && q.Get("exclude_quarantined") != "true" {
-				memoryError(w, ErrInvalidEntry)
+				respond.error(w, ErrInvalidEntry)
 				return
 			}
 			out, err := m.Query(r.Context(), QueryOptions{Tenant: access.Tenant, Principal: access.Principal, AllowedTaint: allowed, MaxResults: maxResults, ExcludeQuarantined: true, Eligible: access.EpochEligible, SessionID: access.ReadSessionID})
 			if err != nil {
-				memoryError(w, err)
+				respond.error(w, err)
 				return
 			}
 			if access.EpochEligible != nil {
@@ -229,7 +236,7 @@ func (m *Store) Handler(authFn AuthFunc) http.Handler {
 		case "/v1/memory/retrieve":
 			if r.Method != http.MethodGet {
 				w.Header().Set("Allow", "GET")
-				w.WriteHeader(http.StatusMethodNotAllowed)
+				respond(w, http.StatusMethodNotAllowed, map[string]string{"error": "method_not_allowed"})
 				return
 			}
 			if access.Current == nil {
@@ -241,7 +248,7 @@ func (m *Store) Handler(authFn AuthFunc) http.Handler {
 				Tenant: access.Tenant, Principal: access.Principal, Reader: access.Principal,
 				SessionID: q.Get("session_id"), BranchID: q.Get("branch_id"), Current: access.Current, MaxResults: 32,
 			}
-			if !access.scope(w, &rq.SessionID) {
+			if !access.scope(w, respond, &rq.SessionID) {
 				return
 			}
 			if p := q.Get("principal"); p != "" {
@@ -259,13 +266,13 @@ func (m *Store) Handler(authFn AuthFunc) http.Handler {
 				rq.Epoch, perr = strconv.ParseUint(q.Get("epoch"), 10, 64)
 			}
 			if perr != nil {
-				memoryError(w, ErrInvalidEntry)
+				respond.error(w, ErrInvalidEntry)
 				return
 			}
 			readUp := false
 			if q.Has("taint_session") {
 				if q.Get("taint_session") != "true" {
-					memoryError(w, ErrInvalidEntry)
+					respond.error(w, ErrInvalidEntry)
 					return
 				}
 				if access.ObserveRead == nil {
@@ -286,7 +293,7 @@ func (m *Store) Handler(authFn AuthFunc) http.Handler {
 				return
 			}
 			if err != nil {
-				memoryError(w, err)
+				respond.error(w, err)
 				return
 			}
 			if out == nil {
@@ -299,7 +306,7 @@ func (m *Store) Handler(authFn AuthFunc) http.Handler {
 				}
 				// Fail closed: nothing is returned unless the taint is durable.
 				if err := access.ObserveRead(r.Context(), read); err != nil {
-					memoryError(w, err)
+					respond.error(w, err)
 					return
 				}
 			}
@@ -307,7 +314,7 @@ func (m *Store) Handler(authFn AuthFunc) http.Handler {
 		case "/v1/memory/rollback":
 			if r.Method != http.MethodPost {
 				w.Header().Set("Allow", "POST")
-				w.WriteHeader(http.StatusMethodNotAllowed)
+				respond(w, http.StatusMethodNotAllowed, map[string]string{"error": "method_not_allowed"})
 				return
 			}
 			if !access.CanRollback {
@@ -322,14 +329,14 @@ func (m *Store) Handler(authFn AuthFunc) http.Handler {
 				TxID      string `json:"tx_id"`
 			}
 			if err := readBody(w, r, &req); err != nil {
-				memoryError(w, err)
+				respond.error(w, err)
 				return
 			}
 			if req.Principal != "" && access.AuthorizeRollback != nil && !access.AuthorizeRollback(req.Principal) {
 				respond(w, http.StatusForbidden, map[string]string{"error": "rollback denied: principal belongs to another tenant"})
 				return
 			}
-			if !access.scope(w, &req.SessionID, &req.TxID) {
+			if !access.scope(w, respond, &req.SessionID, &req.TxID) {
 				return
 			}
 			tenant := access.Tenant
@@ -339,7 +346,7 @@ func (m *Store) Handler(authFn AuthFunc) http.Handler {
 			var err error
 			if req.TxID != "" {
 				if req.SessionID != "" || req.BranchID != "" || req.FromEpoch != 0 {
-					memoryError(w, ErrInvalidEntry)
+					respond.error(w, ErrInvalidEntry)
 					return
 				}
 				err = m.rollbackTx(r.Context(), tenant, req.Principal, req.TxID)
@@ -347,12 +354,12 @@ func (m *Store) Handler(authFn AuthFunc) http.Handler {
 				err = m.rollbackEpoch(r.Context(), tenant, req.Principal, req.SessionID, req.BranchID, req.FromEpoch)
 			}
 			if err != nil {
-				memoryError(w, err)
+				respond.error(w, err)
 				return
 			}
 			w.WriteHeader(http.StatusNoContent)
 		default:
-			http.NotFound(w, r)
+			respond(w, http.StatusNotFound, map[string]string{"error": "not_found"})
 		}
 	})
 }

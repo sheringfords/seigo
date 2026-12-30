@@ -3,12 +3,12 @@ package server
 import (
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json"
 	"net/http"
 	"strings"
 	"time"
 
 	"github.com/sheringfords/seigo/internal/lease"
+	"github.com/sheringfords/seigo/internal/protocol"
 	"github.com/sheringfords/seigo/internal/store"
 )
 
@@ -39,12 +39,16 @@ func writeProblem(w http.ResponseWriter, status int, problemType, title, detail 
 		body[k] = v
 	}
 	if a := agentReplyOf(w); a != nil {
-		a.answer(status, "application/problem+json", body, "")
+		a.answer(status, protocol.ContentTypeProblem, body, "")
 		return
 	}
-	w.Header().Set("Content-Type", "application/problem+json")
+	if c := controlReplyOf(w); c != nil {
+		c.problem(status, body)
+		return
+	}
+	w.Header().Set("Content-Type", protocol.ContentTypeProblem)
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(body)
+	encodeJSON(w, body)
 }
 
 // canonicalRequestOrigin derives the canonical scheme+authority for DPoP htu

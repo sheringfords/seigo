@@ -36,7 +36,7 @@ const maxUnreadRequest = 64 << 10
 func newAgentReply(w http.ResponseWriter, r *http.Request) http.ResponseWriter {
 	mcp := strings.HasPrefix(r.URL.Path, "/mcp/")
 	if !mcp && !strings.HasPrefix(r.URL.Path, "/proxy/") {
-		return w
+		return &controlReply{ResponseWriter: w, r: r}
 	}
 	return &agentReply{ResponseWriter: w, r: r, mcp: mcp}
 }
@@ -103,6 +103,11 @@ func (a *agentReply) answer(status int, contentType string, body map[string]any,
 	}
 	if !a.mcp {
 		e.Extend(body)
+		if status >= 400 {
+			e.Problem(status, body)
+			contentType = protocol.ContentTypeProblem
+		}
+		h.Set(headerAnswerStatus, strconv.Itoa(status))
 		h.Set("Content-Type", contentType)
 		a.WriteHeader(status)
 		encodeJSON(a, body)
@@ -130,7 +135,7 @@ func (a *agentReply) writeRPC(status int, hasID, held bool, v any) {
 	encodeJSON(a, v)
 }
 
-// headerAnswerStatus is set on /mcp/ when the answer is Seigo's own. A target
+// headerAnswerStatus is set on /proxy/ and /mcp/ when the answer is Seigo's own. A target
 // cannot set it: only the MCP transport headers of a target are copied.
 const headerAnswerStatus = protocol.HeaderAnswerStatus
 

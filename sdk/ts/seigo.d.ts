@@ -1,4 +1,5 @@
 import type { EffectClaim, EffectRef, EffectResult, EffectSpec, Finding } from "./src/effects.mjs";
+import type { Outcome } from "./src/problem.mjs";
 
 export declare class SeigoError extends Error {
   readonly status: number;
@@ -6,12 +7,21 @@ export declare class SeigoError extends Error {
   readonly payload: Record<string, unknown>;
   /** Milliseconds until the same call can lead further, or 0. */
   readonly retryAfterMs: number;
+  /** The stable code of the answer, such as "idempotency_conflict", or "". */
+  readonly code: string;
+  /** What is known about the effect, or "" if the answer does not say. */
+  readonly outcome: Outcome | "";
+  /** Whether the same call may be sent again. */
+  readonly retryable: boolean;
   constructor(message: string, status?: number, runId?: string, payload?: Record<string, unknown>);
 }
 
 export declare class UncertainError extends SeigoError {}
 export declare class ApprovalRequiredError extends SeigoError {}
-export declare class PolicyDeniedError extends SeigoError {}
+/** Seigo did not carry out the call and never will as it is. `code` says why. */
+export declare class RefusedError extends SeigoError {}
+/** A policy, a grant or another check denies the call. */
+export declare class PolicyDeniedError extends RefusedError {}
 export declare class CircuitBreakerOpenError extends SeigoError {}
 /** Somebody else holds the claim of an effect, or its resource. */
 export declare class InFlightError extends SeigoError {}
@@ -66,4 +76,5 @@ export type { EffectClaim, EffectRef, EffectResult, EffectSpec, Finding } from "
 
 export {FenceError, StaleFenceError, advanceFence, fenceAdmits, fenceRepeats, fenceSchema,
   readFence, requireFence} from "./src/fence.mjs";
+export type { Outcome } from "./src/problem.mjs";
 export type {Fence, FenceMark, FenceOptions, FenceStore} from "./src/fence.mjs";

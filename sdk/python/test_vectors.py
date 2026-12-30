@@ -115,6 +115,57 @@ def workflow_vectors():
         assert (outcome, directive(outcome, code)) == (case["outcome"], case["directive"]), case["name"]
     print("PASS seigo.adapters.workflow.v1 (Python): %d keys, %d answers" % (len(vectors["keys"]), len(vectors["answers"])))
 
+def problem_vectors():
+    """seigo.problems.v1: what a call is told, and the exception that it becomes."""
+    import asyncio
+    from seigo import AsyncSeigoClient, SeigoError, UncertainError
+    from seigo.client import _KINDS
+    vectors = json.loads((Path(__file__).resolve().parents[2] / "protocol/vectors/problems.json").read_text())
+    kinds = set()
+    for case in vectors["answers"]:
+        client = AsyncSeigoClient()
+        client._request_sync = lambda *args, case=case: (case["status"], case["headers"], case["body"])
+        kinds.add(case["kind"])
+        try:
+            got = asyncio.run(client.proxy_post("api", "pay", {}))
+        except SeigoError as err:
+            assert case["kind"] and type(err) is _KINDS[case["kind"]], (case["name"], repr(err))
+            own = "X-Seigo-Status" in case["headers"]
+            said = (err.code, err.outcome, err.retryable)
+            assert not own or said == (case["body"]["code"], case["body"]["outcome"], case["body"].get("retryable") is True), (case["name"], said)
+        else:
+            assert not case["kind"] and got == case["body"], case["name"]
+    assert kinds == {"", "approval", "uncertain", "in_flight", "circuit", "denied", "refused", "other"}, kinds
+    # An older server, and a proxy in front of the server.
+    for status, headers, body, kind in (
+        (409, {}, {"error": "operation_in_flight"}, "in_flight"), (409, {}, {"error": "uncertain_outcome"}, "uncertain"),
+        (409, {}, {"error": "idempotency_conflict"}, "other"), (502, {}, {"raw": "<html>"}, "uncertain"), (504, {}, {}, "uncertain"),
+        (409, {"x-seigo-state": "FAILED"}, {"code": "uncertain_outcome"}, "other"), (200, {"X-Seigo-State": "VERIFIED"}, {"state": "UNCERTAIN"}, ""),
+        (409, {"X-Seigo-State": "FAILED"}, {"error": "operation_failed", "run_id": "run_1", "outcome": "failed"}, "failed"),
+    ):
+        from seigo.problem import classify_proxy
+        assert classify_proxy(status, headers, body) == kind, (status, headers, body)
+    # Only what may have happened is uncertain, also when a run cannot be probed.
+    for status, body, kind in ((404, {"code": "not_found", "outcome": "refused"}, False), (500, {"code": "server_error", "outcome": "retry"}, False),
+                               (409, {"state": "UNCERTAIN"}, True)):
+        client = AsyncSeigoClient()
+        client._request_sync = lambda *args, status=status, body=body: (status, {}, body)
+        try:
+            asyncio.run(client.probe("run_1"))
+            raise AssertionError("no error")
+        except SeigoError as err:
+            assert isinstance(err, UncertainError) == kind and err.run_id == "run_1", (status, body, err)
+    for case in vectors["effects"]:
+        try:
+            AsyncSeigoClient()._effect_end(case["status"], case["body"], True)
+            kind = ""
+        except SeigoError as err:
+            kind = next(k for k, v in _KINDS.items() if type(err) is v)
+            assert case["status"] < 400 or (err.code, err.outcome) == (case["body"]["code"], case["body"]["outcome"]), case["name"]
+        assert kind == case["kind"], (case["name"], kind)
+    print("PASS seigo.problems.v1 (Python): %d answers" % len(vectors["answers"] + vectors["effects"]))
+
 
 if __name__ == "__main__":
     main()
+    problem_vectors()

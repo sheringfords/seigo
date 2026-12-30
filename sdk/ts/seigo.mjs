@@ -4,6 +4,7 @@
  */
 
 import { checkTimeout, runEffect } from "./src/effects.mjs";
+import { classifyProxy, codeOf, outcomeOf, textOf } from "./src/problem.mjs";
 
 export class SeigoError extends Error {
   constructor(message, status = 0, runId = undefined, payload = {}) {
@@ -17,6 +18,21 @@ export class SeigoError extends Error {
   /** Milliseconds until the same call can lead further, or 0. */
   get retryAfterMs() {
     return Number(this.payload.retry_after_ms ?? 0);
+  }
+
+  /** The stable code of the answer, such as "idempotency_conflict", or "". */
+  get code() {
+    return codeOf(this.payload);
+  }
+
+  /** What is known about the effect, or "" if the answer does not say. */
+  get outcome() {
+    return outcomeOf(this.payload);
+  }
+
+  /** Whether the same call may be sent again. */
+  get retryable() {
+    return this.payload.retryable === true;
   }
 }
 
@@ -34,7 +50,17 @@ export class ApprovalRequiredError extends SeigoError {
   }
 }
 
-export class PolicyDeniedError extends SeigoError {
+/** Seigo did not carry out the call and never will as it is: it is not valid, its key was used
+ * for another call, or its session is over. `code` says why. */
+export class RefusedError extends SeigoError {
+  constructor(message, status, runId, payload) {
+    super(message, status, runId, payload);
+    this.name = "RefusedError";
+  }
+}
+
+/** A policy, a grant or another check denies the call. */
+export class PolicyDeniedError extends RefusedError {
   constructor(message, status, runId, payload) {
     super(message, status, runId, payload);
     this.name = "PolicyDeniedError";
@@ -64,9 +90,9 @@ export class EffectFailedError extends SeigoError {
   }
 }
 
-const effectErrors = {
+const errors = {
   failed: EffectFailedError, uncertain: UncertainError, approval: ApprovalRequiredError, in_flight: InFlightError,
-  circuit: CircuitBreakerOpenError, denied: PolicyDeniedError, other: SeigoError,
+  circuit: CircuitBreakerOpenError, denied: PolicyDeniedError, refused: RefusedError, other: SeigoError,
 };
 
 // token is the agent's token. Give a client an operator's token only in a program
@@ -109,30 +135,17 @@ export class SeigoClient {
     } catch {
       data = { raw: text };
     }
-    return { status: res.status, data };
+    return { status: res.status, headers: res.headers, data };
   }
 
   async proxyPost(target, path, payload, opts = {}) {
-    const headers = {};
-    if (opts && opts.key) headers["X-Seigo-Key"] = opts.key;
-    const { status, data } = await this._request("POST", `/proxy/${target}/${path.replace(/^\/+/, "")}`, payload, headers);
+    const extra = opts && opts.key ? { "X-Seigo-Key": opts.key } : {};
+    const { status, headers, data } = await this._request("POST", `/proxy/${target}/${path.replace(/^\/+/, "")}`, payload, extra);
     const runId = typeof data.run_id === "string" ? data.run_id : undefined;
 
-    if (status === 202 || data.approval_required === true) {
-      throw new ApprovalRequiredError(String(data.reason ?? data.message ?? "approval required"), status, runId, data);
-    }
-    if (status === 403 || data.error === "policy_denied") {
-      throw new PolicyDeniedError(String(data.detail ?? data.message ?? data.error ?? "policy denied"), status, runId, data);
-    }
-    if (status === 503 || data.error === "circuit_breaker_open") {
-      throw new CircuitBreakerOpenError(String(data.detail ?? data.message ?? data.error ?? "circuit breaker open"), status, runId, data);
-    }
-    if (status === 409 || status === 502 || data.state === "UNCERTAIN" || data.blocked_blind_replay === true) {
-      throw new UncertainError(String(data.detail ?? data.message ?? data.error ?? "uncertain outcome"), status, runId, data);
-    }
-    if (status >= 400) {
-      throw new SeigoError(`seigo proxy HTTP ${status}`, status, runId, data);
-    }
+    const kind = classifyProxy(status, headers, data);
+    if (kind === "other") throw new SeigoError(`seigo proxy HTTP ${status}`, status, runId, data);
+    if (kind) throw new errors[kind](textOf(data, `seigo proxy HTTP ${status}`), status, runId, data);
     return data;
   }
 
@@ -148,7 +161,7 @@ export class SeigoClient {
       (path, body, init) => this._send("POST", `/v1/effects/${path}`, body, {}, init),
       this.effectTimeoutMs,
       (kind, message, status, data, cause) => {
-        const err = new effectErrors[kind](message, status, data.run_id, data);
+        const err = new errors[kind](message, status, data.run_id, data);
         if (cause !== undefined) err.cause = cause;
         return err;
       },

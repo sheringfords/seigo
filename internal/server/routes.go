@@ -45,7 +45,27 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	r, release := s.ticketFor(r)
 	defer release()
+	if h, pattern := s.mux.Handler(r); pattern == "" && s.noRoute(w, r, h) {
+		return
+	}
 	s.mux.ServeHTTP(w, r)
+}
+
+// noRoute answers a request that no route is for, which the mux would do as plain
+// text. h is what the mux would use. It can also be a redirect, which stays.
+func (s *Server) noRoute(w http.ResponseWriter, r *http.Request, h http.Handler) bool {
+	said := &captureResponseWriter{header: http.Header{}}
+	h.ServeHTTP(said, r)
+	switch status := said.code(); status {
+	case http.StatusMethodNotAllowed:
+		w.Header().Set("Allow", said.header.Get("Allow"))
+		writeJSON(w, status, map[string]any{"error": "method_not_allowed", "detail": "this path does not take " + r.Method})
+	case http.StatusNotFound:
+		writeJSON(w, status, map[string]any{"error": feedback.CodeNotFound, "detail": "there is nothing at this path"})
+	default:
+		return false
+	}
+	return true
 }
 
 // registerRoutes gives every route its lane.
@@ -85,7 +105,7 @@ func (s *Server) registerRoutes() {
 	// It can wait for its moment: see ScopeManager.UseExitQuantum.
 	s.on(laneNone, "POST /v1/ifc/scopes/{id}/exit", s.handleIFCScopeExit)
 	if s.memory != nil {
-		memHandler := s.memory.Handler(s.memoryAccess).ServeHTTP
+		memHandler := s.memory.HandlerWith(s.memoryAccess, writeJSON).ServeHTTP
 		s.on(laneCaller, "/v1/memory", memHandler)
 		s.on(laneCaller, "/v1/memory/", memHandler)
 		s.on(laneCaller, "POST /v1/memory/revoke", s.handleMemorySource)

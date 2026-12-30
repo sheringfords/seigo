@@ -44,7 +44,6 @@ const (
 	codeNotWorkerTarget = "not_a_worker_target"
 	codeNotAnEffect     = "not_an_effect"
 	codeAlreadySettled  = "already_settled"
-	codeQuiescence      = "quiescence_pending"
 )
 
 // What a caller has to do next.
@@ -383,6 +382,11 @@ func effectOutcome(run store.RunRecord) string {
 	return ""
 }
 
+// settledOutcome is what a problem says about an effect that is settled, whatever was
+// wrong with the request.
+var settledOutcome = map[string]protocol.Outcome{store.DispositionSucceeded: protocol.OutcomeDone,
+	store.DispositionFailed: protocol.OutcomeFailed, store.DispositionRolledBack: protocol.OutcomeFailed}
+
 // writeEffect answers with the run of out and extra.
 func (s *Server) writeEffect(ctx context.Context, w http.ResponseWriter, status int, out effectkernel.Outcome, extra map[string]any) {
 	run := out.Run
@@ -392,7 +396,7 @@ func (s *Server) writeEffect(ctx context.Context, w http.ResponseWriter, status 
 	body := map[string]any{"run_id": run.ID, "operation_key": run.IdempotencyKey, "state": run.State, "effect": string(out.Terms.Effect),
 		"dispatch_generation": run.DispatchGeneration, "server_time": s.now().Format(time.RFC3339Nano)}
 	if outcome != "" {
-		body["outcome"] = outcome
+		body["effect_outcome"] = outcome
 	}
 	if out.Repeated {
 		body["repeated"] = true
@@ -432,6 +436,13 @@ func (s *Server) writeEffect(ctx context.Context, w http.ResponseWriter, status 
 	}
 	for k, v := range extra {
 		body[k] = v
+	}
+	if body["error"] == nil {
+		if outcome != "" { // as this answer was before effect_outcome was there
+			body["outcome"] = outcome
+		}
+	} else if known, ok := settledOutcome[outcome]; ok {
+		body["outcome"] = known
 	}
 	w.Header().Set(protocol.HeaderState, run.State)
 	writeJSON(w, status, body)
@@ -692,11 +703,11 @@ func (s *Server) handleEffectReconcile(w http.ResponseWriter, r *http.Request) {
 	case effectkernel.Blocked:
 		extra["decision"], extra["detail"] = decisionUncertain, out.Detail
 		if out.RetryAfter > 0 {
-			status, extra["error"] = http.StatusConflict, codeQuiescence
+			status, extra["error"] = http.StatusConflict, feedback.CodeQuiescence
 			setRetryAfter(w.Header(), out.RetryAfter)
 		}
 	default: // somebody has the claim, or the run never had one
-		status, extra["error"], extra["decision"] = http.StatusConflict, "not_uncertain", decisionInFlight
+		status, extra["error"], extra["decision"] = http.StatusConflict, feedback.CodeNotUncertain, decisionInFlight
 	}
 	s.writeEffect(r.Context(), w, status, out, extra)
 }
