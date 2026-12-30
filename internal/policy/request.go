@@ -44,7 +44,7 @@ func ReadRequest(contentType, rawQuery string, body []byte) (Request, error) {
 		return out, err
 	}
 	if isForm {
-		values, perr := url.ParseQuery(strings.TrimSpace(string(body)))
+		values, perr := url.ParseQuery(trimBlank(body))
 		if perr != nil {
 			return out, fmt.Errorf("malformed form body: %w", perr)
 		}
@@ -74,7 +74,7 @@ func ReadRequest(contentType, rawQuery string, body []byte) (Request, error) {
 // unless a form parser would find a parameter in it.
 func isFormBody(contentType string, body []byte) (bool, error) {
 	mt, attrs, err := mime.ParseMediaType(contentType)
-	trimmed := strings.TrimSpace(string(body))
+	trimmed := trimBlank(body)
 	if err != nil || mt != formMediaType || trimmed == "" {
 		return false, nil
 	}

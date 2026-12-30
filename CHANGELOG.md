@@ -117,6 +117,8 @@
 ### Fixed
 
 - A decision of an operator could settle a newer attempt than the one that they had looked at.
+- The policy cut `\v`, `\f` and Unicode spaces around a body, which JSON does not allow and a target does not cut. Such a JSON body is refused now, and in a form
+  the rules see the character.
 - An error to the second attempt of an `idempotent` call ended the run as `FAILED`, although the first attempt may have taken effect. It stays `UNCERTAIN` now.
 - An `idempotent` tool was called again on MCP although its server never got the key, so the effect could happen twice.
 - On PostgreSQL, an answer with a NUL byte or with bytes that are not UTF-8, such as a PDF, could not be stored. The effect had taken place, and the caller got an
