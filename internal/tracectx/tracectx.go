@@ -1,5 +1,5 @@
 // Package tracectx reads the W3C Trace Context of a request: the headers traceparent
-// and tracestate. Seigo makes no spans. It passes on what the caller sent, unchanged,
+// and tracestate, as the Recommendation of 23 November 2021 (Level 1) defines them. Seigo makes no spans. It passes on what the caller sent, unchanged,
 // and writes the trace ID into the signed events, so that the trace of a caller and
 // the evidence of Seigo can be put side by side.
 //
@@ -24,6 +24,8 @@ const (
 	maxState   = 8 << 10
 	maxMembers = 32
 	maxKey     = 256
+	maxTenant  = 241
+	maxSystem  = 14
 	maxValue   = 256
 )
 
@@ -147,20 +149,28 @@ func validState(s string) bool {
 	return true
 }
 
-// validKey allows what both levels of the specification allow.
+// validKey is section 3.3.1.3.1 of Level 1: a name of up to 256 characters that begins
+// with a letter, or tenant@system, where a digit may begin the tenant (241 characters)
+// and only a letter the system (14). The draft of Level 2 has another grammar.
 func validKey(s string) bool {
-	if s == "" || len(s) > maxKey || !alnum(s[0]) || strings.Count(s, "@") > 1 {
-		return false
+	tenant, system, two := strings.Cut(s, "@")
+	if !two {
+		return keyPart(s, maxKey) && letter(s[0])
 	}
+	return keyPart(tenant, maxTenant) && (letter(tenant[0]) || digit(tenant[0])) && keyPart(system, maxSystem) && letter(system[0])
+}
+
+func keyPart(s string, most int) bool {
 	for _, c := range []byte(s) {
-		if !alnum(c) && !strings.ContainsRune("_-*/@", rune(c)) {
+		if !letter(c) && !digit(c) && !strings.ContainsRune("_-*/", rune(c)) {
 			return false
 		}
 	}
-	return true
+	return s != "" && len(s) <= most
 }
 
-func alnum(c byte) bool { return c >= 'a' && c <= 'z' || c >= '0' && c <= '9' }
+func letter(c byte) bool { return c >= 'a' && c <= 'z' }
+func digit(c byte) bool  { return c >= '0' && c <= '9' }
 
 func validValue(s string) bool {
 	if s == "" || len(s) > maxValue || s[len(s)-1] == ' ' {
