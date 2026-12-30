@@ -127,6 +127,7 @@ comes from mTLS or the bearer principal (RFC-003 §4.4).
 | `X-Seigo-Effect` | Resolved RFC-002 class |
 | `X-Seigo-Receipt` | URL of the Execution Receipt (`/v1/runs/{id}/receipt`) |
 | `X-Seigo-Status` | On `/proxy/` and `/mcp/`, only if Seigo itself answers: its status, or the one that a JSON-RPC answer stands for (§3.2.1). A target cannot set it |
+| `X-Seigo-Answered-By` | `target` on every other answer on `/proxy/` and `/mcp/`. A target cannot set it (§3.2.2) |
 
 Status mapping: `202` awaiting approval, `409` blocked blind replay / conflict
 / stale epoch, `403` policy, lease, IFC or quarantine denial, `502` uncertain
@@ -220,7 +221,13 @@ an effect under `/v1/effects/`, which finds the effect by its key or its ID.
 
 These are no problems: an answer with a status below 400 such as `202`, the report of `/v1/health`,
 JSON-RPC answers on `/mcp/` (§3.2.1), and what a target answers. An error of a target on `/proxy/` comes
-as the target sent it, without `X-Seigo-Status`.
+as the target sent it, with `X-Seigo-Answered-By: target` and without `X-Seigo-Status`.
+
+On `/proxy/` a client MUST tell the two apart by these headers, and MUST NOT take a member of the
+target's body for a statement of Seigo. Neither the body nor its `Content-Type` is a proof: a target
+may send `application/problem+json` too, and Seigo passes its `Content-Type` on. An older server sends
+no `X-Seigo-Answered-By`. There an answer without `X-Seigo-Status` is the target's if `X-Seigo-State`
+is `REPORTED_SUCCESS`, `VERIFIED` or `FAILED`.
 
 Under `/v1/effects/`, `effect_outcome` says how the effect ended (`succeeded`, `failed`,
 `rolled_back`, `uncertain`). An answer below 400 has the same value in `outcome`, as it had
@@ -231,10 +238,11 @@ make of each. The Go, Python and Node SDKs are tested against it.
 
 #### 3.2.3 Trace context
 
-`traceparent` and `tracestate` (W3C Trace Context) MAY be sent on every request. Seigo writes
+`traceparent` and `tracestate` (W3C Trace Context Level 1, the Recommendation) MAY be sent on every request. Seigo writes
 the trace ID as `trace_id` into the details of the events `admitted` and `dispatched`. A header that
 is not valid counts as absent and never fails the request. The trace ID is a claim of the
-caller: it is not part of the key or of the input hash, and decides nothing.
+caller: it is not part of the key or of the input hash, and decides nothing. A key of `tracestate`
+that only the draft of Level 2 allows (`1a`, `a@b@c`) is not valid.
 
 ### 3.3 Downstream (Seigo → target)
 

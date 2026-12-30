@@ -77,6 +77,8 @@
     has finished in the meantime can raise its general error, and gets the outcome with the next call.
 27. **The SDKs read the answer, and not the status alone.** `call` in Python and TypeScript raised `UncertainError` for each `409`, and `CircuitBreakerOpenError` for each `503`. Now a stale epoch, a key that was
     used for another call and a call that is not valid raise the new `RefusedError`, and a call that is still running raises `InFlightError`. `PolicyDeniedError` is a kind of `RefusedError`. An error that the target itself answered with, such as a `403`, is a plain `SeigoError`.
+    The headers decide who answered, and never the body: Seigo marks each answer of a target on `/proxy/` and `/mcp/` with the new `X-Seigo-Answered-By: target`. Such an error has `from_target` (`fromTarget`), and its `code`,
+    `outcome` and `retryable` are empty. Upgrade the server with the SDKs: an older server does not mark its own error about a run that has failed, and that becomes a plain `SeigoError` too.
 28. **The log of `seigo serve` has another form.** Each record is one line with `time`, `level` and `msg`, or JSON with `--log-format json`. A program that reads
     lines with `seigo: ` needs a change. See [logs](docs/operations.md#logs).
 29. **More failures of the store stop an operation** that went on before: the move of leases, quarantines and memory from an old version, the record of where a run came
@@ -154,7 +156,7 @@
   `trace_context: true`. See [traces](docs/operations.md#traces).
 - `code`, `outcome` and `retryable` on the errors of the Python and TypeScript SDKs, and `Outcome` and `Retryable` in Go. `protocol/vectors/problems.json` has answers of
   a server with what a client has to make of them.
-- A fuzz target for each parser of input that Seigo wrote itself (`make fuzz`), and a run of all mutants each night after a change.
+- A fuzz target for each parser of input that Seigo wrote itself (`make fuzz`), and a workflow for a run of all mutants, which is started by hand.
 - **Handlers for targets that check `X-Seigo-Fence-Token`**, in Go (`seigo.RequireFence`), Python (`FenceMiddleware`) and TypeScript (`requireFence`), without
   dependencies. They refuse a write that arrives after a newer one, in the transaction of the write. See
   [how a target checks the token](docs/provider-contracts.md#how-a-target-checks-the-fence-token).

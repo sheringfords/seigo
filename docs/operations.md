@@ -168,6 +168,7 @@ Seigo makes no spans. It reads the [W3C Trace Context](https://www.w3.org/TR/tra
 - A target gets both headers unchanged if it has `trace_context: true`. Without it they end at Seigo, because they tell a provider on the internet which of its requests belong
   together.
 - A `traceparent` that is not valid counts as absent, and so does a second one. A `tracestate` that is not valid is left out. Neither stops the call.
+  The rules are those of Level 1, the Recommendation. Its keys begin with a letter, or have the form `tenant@system`. The draft of Level 2 allows others.
 
 ## Overload
 
