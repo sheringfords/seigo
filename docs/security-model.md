@@ -31,6 +31,7 @@ What follows from it:
   outcome is `UNCERTAIN`: it is probed or handed to a person. Only effects that
   the operator declared `idempotent` are sent again without that, under the same
   key.
+  An error of a target is no known outcome either, unless the operator declared `atomic_errors`.
 - **Advice can only restrict.** The optional risk classifier is part of the
   untrusted side. `guard.tighten` takes the stricter of two decisions, and an
   unreadable one counts as the strictest. A classifier that lies can stop work
@@ -62,7 +63,9 @@ the two counts. The worst that a bad extension can do is to stop work.
 request is a claim. `X-Seigo-Resource-Key` adds a lock. A `pivot` is always locked per
 operation (`effect:<path or tool>`, without the query string), and the key is a second lock
 beside that one, so two callers with two keys cannot send the same pivot at once. Keys that
-start with `effect:` are refused. A tenant or workload header must
+start with `effect:` are refused. An intent key says which writes are
+one. A new one asks for a new write, which every check judges again, and an `effect_identity` holds it for an operator if it looks like an
+earlier write. A tenant or workload header must
 equal what authentication says, and `X-Seigo-IFC-Scope` adds the labels of that scope.
 What a lease allows is judged by the resource and the amount that Seigo reads from the
 call itself. A child scope's ceiling can only add to the labels that its parent has to

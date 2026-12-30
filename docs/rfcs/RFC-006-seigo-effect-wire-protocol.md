@@ -60,8 +60,11 @@ The protocol defines:
 
 ### 2.1 Idempotency keys used by `seigo serve` (v0.8)
 
-When the agent sends no explicit key, the server derives the run's
-idempotency key with `protocol.CanonicalKey` (`sk1_` +
+A write needs an explicit key, or a target whose `effect_identity` covers the
+operation. A write with neither is refused with `428` and `intent_key_required`
+before there is a run, unless an older version left a run for the same call that
+is open or ended within the window. For a target with an `effect_identity` the
+server derives the run's idempotency key with `protocol.CanonicalKey` (`sk1_` +
 hex(SHA-256("seigo.key.v1\0" + JCS{v, kind:"derived", principal, target,
 tool, arguments}))):
 
@@ -69,6 +72,24 @@ tool, arguments}))):
 | :--- | :--- | :--- | :--- | :--- |
 | REST `/proxy/<t>/…` | authenticated principal (`local-unauthenticated` only when `--insecure-local-dev` is explicitly set since v1.5.0) | `<t>` | `METHOD /path?canonical-query` | `{"body": <body>}` if the body is profile JSON, `{"form": "<name-sorted encoding>"}` for a form, else `{"body_sha256": "<hex>"}`; plus `"headers": {"stripe-account": "acct_..."}` when the caller names a connected account |
 | HTTP-MCP `/mcp/<t>` | as above | `mcp:<t>` | `params.name` | `params.arguments` without top-level `_meta` |
+
+A derived key has a scope, a number from 1. From 2 on, the hashed object also has
+`"scope": <n>`. A scope ends when every run in it has been over for the
+`effect_identity_window` (24 hours by default), and the next equal call begins
+the next one. An open run never lets its scope end. Of callers that begin a scope
+at once, all get the same one.
+
+A derived call whose run is over gets `409` with the code `duplicate_call`,
+`duplicate_of` (the run) and the first answer in `original_status` and
+`original_response`. On `/mcp/` the directive is `done`, or `failed` if the run
+failed. It gets the plain answer if it was told before to come back, because the
+run waited for a person or was `UNCERTAIN`. A call with an explicit key always gets the
+answer of its run, with `X-Seigo-Deduplicated: true` and `X-Seigo-Duplicate-Of`.
+
+`params._meta["io.seigo/intent-key"]` is an explicit key as well, and so is the
+member that `mcp_idempotency` names. All keys of one request MUST be equal
+(`400`). Seigo removes `io.seigo/intent-key` before the call goes on. A key that was
+used for another call is refused with `idempotency_conflict`.
 
 An explicit `X-Seigo-Key` / `Idempotency-Key` from an authenticated principal
 becomes `sk1x_` + hash(JCS{principal, target, key}) with the same `target`
@@ -89,7 +110,9 @@ same, with its scope as the target.
 `tools/call` requests that are separate intents. From 2 on, the hashed object
 also has `"occ": <n>`. Occurrence `n` is admitted only once `n-1` is settled
 (`REPORTED_SUCCESS`, `VERIFIED`, `FAILED` or `RECONCILED`); before that the
-answer is about `n-1`. It is refused together with an explicit key.
+answer is about `n-1`. It is refused together with an explicit key. All occurrences
+are in the scope of the first, and need an `effect_identity`. From 2 on they have the
+declared identity of the one before, so an operator decides.
 
 `protocol/vectors/v1/vectors.json` includes a REST-shaped and an MCP-shaped
 derived key; the Go, Python and Node runners must agree on both.
@@ -100,7 +123,7 @@ derived key; the Go, Python and Node runners must agree on both.
 
 | HTTP header | MCP `_meta` key | Meaning |
 | :--- | :--- | :--- |
-| `Idempotency-Key` / `X-Seigo-Key` | `seigo/key` | Explicit operation key (else derived, §2) |
+| `Idempotency-Key` / `X-Seigo-Key` | `io.seigo/intent-key` | Explicit operation key (else derived for a target with `effect_identity`, §2.1) |
 | `X-Seigo-Protocol` | `seigo/protocol` | `seigo.wire.v1` |
 | `X-Seigo-Lease` | `seigo/lease` | Capability lease (RFC-003), base64url JSON |
 | `X-Seigo-Session-Id`, `X-Seigo-Epoch` | `seigo/session`, `seigo/epoch` | Checkpoint epoch continuity |
@@ -124,6 +147,7 @@ comes from mTLS or the bearer principal (RFC-003 §4.4).
 | `X-Seigo-Run-Id`, `X-Seigo-Operation-Key` | Durable run and its key |
 | `X-Seigo-State` | RFC-001 state after this request |
 | `X-Seigo-Deduplicated`, `X-Seigo-Reconciled` | Replay served from the durable record |
+| `X-Seigo-Duplicate-Of` | With `X-Seigo-Deduplicated`: the run whose answer this is. A tool result has it in `_meta["io.seigo/duplicate_of"]` |
 | `X-Seigo-Effect` | Resolved RFC-002 class |
 | `X-Seigo-Receipt` | URL of the Execution Receipt (`/v1/runs/{id}/receipt`) |
 | `X-Seigo-Status` | On `/proxy/` and `/mcp/`, only if Seigo itself answers: its status, or the one that a JSON-RPC answer stands for (§3.2.1). A target cannot set it |
@@ -131,7 +155,7 @@ comes from mTLS or the bearer principal (RFC-003 §4.4).
 | `X-Seigo-Answered-By` | `target` on every other answer on `/proxy/` and `/mcp/`. A target cannot set it (§3.2.2) |
 
 Status mapping: `202` awaiting approval, `409` blocked blind replay / conflict
-/ stale epoch, `403` policy, lease, IFC or quarantine denial, `502` uncertain
+ / stale epoch / duplicate of a call without a key, `428` no intent key, `403` policy, lease, IFC or quarantine denial, `502` uncertain
 outcome, `503` circuit open (with `Retry-After` if calls in flight fill it: send
 the same key again) or `seigo_overloaded` (too much work, or too many calls wait
 for the lock: always with `Retry-After`). An error is a problem (§3.2.2).

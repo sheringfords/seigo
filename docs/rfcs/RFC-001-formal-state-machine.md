@@ -160,7 +160,7 @@ Three things follow:
   that sends renews the lease, and cancels its request when the last expiry passes
   without a renewal, by its monotonic clock.
 - `ClaimUnused` takes a run whose claim ran out before it was used to `FAILED`, if no earlier
-  generation was sent. Otherwise the run is `UNCERTAIN` (`FailedFirstIsHarmless`).
+  generation was sent. Otherwise the run is `UNCERTAIN` (`FailedIsHarmless`).
 
 `LateSuccess` settles an `UNCERTAIN` run at the same generation, when the target reported
 success to the worker that lost its claim.
@@ -184,6 +184,26 @@ When A2 cannot be guaranteed (for example, a target that queues requests), the
 target itself must check the fencing token or the `Idempotency-Key`. RFC-002
 defines that boundary.
 
+### 4.6 Errors of a target
+
+`Reject` is an error that the target answers with. The effect may have happened all the
+same, unless the run is in `AtomicRuns` (`atomic_errors` in `seigo.yaml`). Only for those
+may the worker settle the run as `FAILED` (`ReportFailure`), and for a run of
+`DedupeRuns` only at its first generation: the error says nothing about an attempt
+before it. Every other error becomes `UNCERTAIN`.
+
+### 4.7 Intents and keys
+
+`Intents` are the effects that callers want. `Ask` gives each one a run: one of its own if
+the intent has a key, and the `current` run for the intents of `Derived`, whose calls are all
+equal. `ScopeEnds` is the end of the `effect_identity_window`. It needs a run that is over.
+`Answer` tells the caller what became of its effect, or that its call is a duplicate.
+`SeigoKernelIntent.cfg` has two intents without keys, `SeigoKernelIntentMixed.cfg` one of each
+kind. The other configurations have no intents, and every run is wanted from the beginning.
+
+The model has one name for equal calls, so it does not show occurrences, or that two
+different calls get different keys.
+
 ## 5. Safety properties
 
 | Property | TLA+ name | Statement |
@@ -195,7 +215,10 @@ defines that boundary.
 | No surplus compensation | `CompensationsLeqEffects` | `∀r`: the number of steps citing `r` whose compensation started is ≤ `applied[r]` |
 | Monotonic lease ownership | `MonotonicLeaseOwnership`, `LeaseMonotonic` | Generations only grow. Each generation has a unique holder. The recorded owner holds the current generation |
 | Sending under a lease | `SendsUnderALease` | A request leaves only under a lease that has not run out |
-| A failure that hides nothing | `FailedFirstIsHarmless` | A run that is `FAILED` after at most one claim has no effect at the target, and nothing of it can still arrive |
+| A failure that hides nothing | `FailedIsHarmless` | A run that is `FAILED` has no effect at the target, and nothing of it can still arrive |
+| An answer for one intent | `NoSilentReplay` | Of the intents that lead to one run, at most one gets its answer as its own. The others are told that they are duplicates |
+| A key of one's own | `ExplicitKeyIsOwn` | An intent with a key of its own shares its run with no other |
+| An open run is found | `OpenRunKeepsItsKey` | While a run without an own key is open, an equal call leads to it |
 | Terminal immutability | `TerminalImmutability`, `TerminalStutters` | A terminal Run never changes state again |
 | Rate-limit admission | `RateLimitAdmission` | `Cardinality(admitted) ≤ RateLimit` |
 | Bounded retry | `BoundedRetry` | Controlled retries ≤ `MaxRetries` |

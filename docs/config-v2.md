@@ -97,7 +97,7 @@ amount is refused. Without `currency` they hold for each currency alike, so 1000
 `currency: USD` a call in another one, or that names none, is refused.
 
 A credential is `env:NAME`, `file:/path` or `vault:path#field`. A literal one is an error, and
-so are unknown keys. `policy`, `timeout`, `attempt_timeout`, `heartbeat_timeout`, `total_deadline`, `headers`, `ifc`, `guards`, `effect`, `tool_effects`, `effect_identity`, `effect_identity_window`, `tool_effect_identity`, `route_effect_identity`,
+so are unknown keys. `policy`, `timeout`, `attempt_timeout`, `heartbeat_timeout`, `total_deadline`, `headers`, `ifc`, `guards`, `effect`, `tool_effects`, `effect_identity`, `effect_identity_window`, `tool_effect_identity`, `route_effect_identity`, `atomic_errors`, `tool_atomic_errors`, `mcp_idempotency`,
 `read_only_routes`, `keep_alive_reads`, `dedupe_retention`, `allow_timed_absent_retry`, `fence_token_header`, `trace_context`, `mcp_passthrough_methods` and `agent_feedback` mean
 what they do in version 1. So do `overload`, `concurrency_mode`, `concurrency_queue`,
 `search_attributes` and `callback_allowlist` at the top level.
@@ -207,10 +207,15 @@ A write that states another currency, no currency, or two different ones is refu
 `guards` has two names for [leases](rfcs/RFC-003-capabilities-and-zero-secret-broker.md#47-totals-and-currency): `currency_field` (`currency` by default) for a lease with a
 currency, and `token_field` (`max_tokens` by default) for one with `max_total_tokens`.
 
-## The same effect under another key
+## Which write is which
 
-An agent that goes back to a checkpoint does not remember what it sent. It makes a new key and often slightly different arguments, so to Seigo and to the target it is a new
-call. Name the parameters that say what the call does, in version 1 as well:
+Two equal calls can be one write that was sent twice, or two writes. Nothing in the call says which, so somebody has to:
+
+- **The caller**, with a key for each intent. It sends the same key again when it asks again, and a new key for a new write. The key goes into `X-Seigo-Key` or
+  `Idempotency-Key`, for MCP also into `params._meta["io.seigo/intent-key"]`, or `seigo run --key`.
+- **You**, with `effect_identity`: the parameters that say what a write does. Seigo then derives the key from the whole call, for clients that send none.
+
+A write with neither is refused with `428` and `intent_key_required`. Reads need no key. In version 1 as well:
 
 ```yaml
 targets:
@@ -218,11 +223,23 @@ targets:
     designate: { http: { url: "https://payments.internal", write_tools: [refund, note] } }
     effect_identity: [customer_id, invoice_id]
     effect_identity_window: 72h                          # 24h if you leave it out
-    tool_effect_identity: { note: [] }                   # this tool has none
+    tool_effect_identity: { note: [] }                   # this tool has none, so each call needs a key
     route_effect_identity: { "POST /v1/payouts": [payout.reference] }
 ```
 
-A write waits for an operator if another run of the same tenant and operation has the same values. That holds even if the policy allows the write.
+| The same call again | It gets |
+| :--- | :--- |
+| with the same key | the answer of its run, whenever it comes |
+| without a key, while the run is open | the state of that run |
+| without a key, within the window after the run ended | `409 duplicate_call` with `duplicate_of` and the first answer. Nothing is sent |
+| without a key, after the window | a run of its own. It is sent |
+
+A caller that was told to wait or that the outcome is unknown, and asks again without a key, gets the answer and no `409`.
+
+### The same effect under another key
+
+An agent that goes back to a checkpoint does not remember what it sent. It makes a new key and often slightly different arguments, so to Seigo and to the target it is a new
+call. With `effect_identity` such a write waits for an operator if another run of the same tenant and operation has the same values. That holds even if the policy allows the write.
 
 | The other run | The new call waits |
 | :--- | :--- |
@@ -237,9 +254,33 @@ A write waits for an operator if another run of the same tenant and operation ha
 - `payout.reference` is a field inside an object. The path of a route is part of the operation, and its query is not.
 - `seigo show <run>` names the other run, in the signed event `near_duplicate`. The answer to the agent only says that there is one.
 - The same call with the same key is no near-duplicate. It gets the answer of its run, as always.
+- A call that `io.seigo/occurrence` numbers 2 or higher has the values of the one before it, so it waits too.
 - Actions of `seigo run` take `effect_identity` and `effect_identity_window`. The answer of the person who starts them counts as the approval.
 
 This finds calls that say they are the same. It does not find a call whose fields the agent also changed.
+
+## Errors and keys of a target
+
+```yaml
+targets:
+  tickets:
+    designate: { http: { url: "https://tickets.internal/mcp", write_tools: [create, close] } }
+    atomic_errors: true                       # an error means that nothing changed
+    tool_atomic_errors: { close: false }      # but not for this tool
+    tool_effects: { create: idempotent }
+    dedupe_retention: 24h
+    mcp_idempotency:
+      key: arguments.request_id               # or _meta.<name>
+      tools: { close: _meta.request-id }      # another place for one tool
+      supported: true                         # the server applies a key only once
+```
+
+- **`atomic_errors`**: a target that answers with an error may have done a part of the work before. So `isError`, a JSON-RPC error and a `4xx` leave the run `UNCERTAIN`. Set this only
+  if the target promises that an error changed nothing. The run is `FAILED` then, and the caller may try something else. `408`, `409`, `425`, `429`, `3xx` and `5xx` stay `UNCERTAIN` in any case.
+- **`mcp_idempotency`**: an MCP server does not see HTTP headers, and one on stdio gets none. `effect: idempotent` for MCP tools therefore needs the place in the call where the server
+  looks for a key. Seigo writes the key of the run there, for every attempt. A key that the caller writes there names its intent.
+- Before you write `supported: true`, run [`seigo target verify-idempotency`](cli.md#all-other-commands) against a test account. The server does not check this itself.
+- A target that is a plain HTTP API and `idempotent` says `allow_tools: []`. It gets the key in the `Idempotency-Key` header.
 
 ## Probes
 
@@ -250,9 +291,14 @@ its fields. Two drivers, or a field of another driver, are an error.
 probe:
   http:
     url: https://api.example.com/orders/{{idempotency_key}}
-    committed_status: 200
-    absent_status: 404
+    json_field: status
+    json_equals: paid
+    absent_status: [404]
 ```
+
+An `http` probe says that a write was made only if the answer has the value `json_equals` in `json_field`. Both are required, because a `200` alone can come from a
+page that says nothing about this write. It says that the write is absent only for a status in `absent_status`, or for the value `json_absent_equals`. Everything
+else is `INCONCLUSIVE`, and the run stays `UNCERTAIN`.
 
 The drivers are `http`, `sql`, `postgres`, `stripe`, `github`, `git`, `deploy`, `object`,
 `cmd` and `pack`. A [probe pack](probe-packs.md) is a file for an API that has no driver. The scheme and the host of an

@@ -530,6 +530,31 @@ is still a `409 dispatch_lease_lost` after the claim was lost.
 Answers can have any bytes: text is stored as text, and everything else in base64. The API and `seigo show` give an answer that is no text as base64 and say so in
 `target_output_encoding`. The content type is not stored, so a repeated call gets such an answer as `application/octet-stream`.
 
+### Writes that are refused for want of a key
+
+A write with neither a key nor a declared `effect_identity` gets `428 intent_key_required`, and nothing was sent. `seigo config check` names the targets where this
+can happen. Before an upgrade from a version that made the key itself:
+
+1. Run the new `seigo config check` on `seigo.yaml`. It also refuses an `idempotent` MCP target without `mcp_idempotency`, and an `http` probe without `json_field`
+   and `json_equals`.
+2. For each target that it names, decide who says [which write is which](config-v2.md#which-write-is-which): the harness with a key, or you with `effect_identity`.
+3. For each MCP tool that is `idempotent`, run `seigo target verify-idempotency` against a test account, and write down where the key goes.
+4. Set `atomic_errors` where an error of the target means that nothing changed. Elsewhere expect more runs that are `UNCERTAIN` after an error, and
+   have a [probe](config-v2.md#probes) for them.
+
+The number of the scope of a derived key is in `kv_state` under `intent_scopes`. An older server on the same database does not read it, and takes a later write
+for a repeat of the first one.
+
+### Settle a run by hand
+
+```bash
+seigo status <run-id>      # prints the generation, on the machine of the server
+seigo reconcile <run-id> --disposition succeeded --reason "found re_123 in the dashboard" --generation 2
+```
+
+Over HTTP, send `dispatch_generation` and `updated_at` of the run that you read with the decision to `POST /v1/runs/{id}/reconcile`. If the run was sent again or has changed since
+then, the answer is `409 run_changed` and nothing is settled. Look at the target again, because what you saw was about an earlier attempt.
+
 ### What survives a crash
 
 A process that ends after it claimed a call and before it sent it leaves a run that is `FAILED` as soon as somebody finds it, because the database knows that

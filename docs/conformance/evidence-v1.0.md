@@ -1691,6 +1691,28 @@ second server with `fsync=off`. The suite has 1,372, of which 4 need Go 1.27. Fo
 with both servers, and all were killed. The other 909 were not run again.
 Tests that wait for the oldest open transaction, such as `store.TestEpochsHaveEveryEvent`, can fail while another package uses the same PostgreSQL server. Run `internal/store` alone there.
 
+### 2.42 Intent keys, errors of targets, and decisions about what was seen
+
+| Property | Tests | Environment | Gaps |
+| :--- | :--- | :--- | :--- |
+| **A write that names no intent is not sent.** It needs a key, or a declared `effect_identity`. | `server.TestWriteWithoutAnIntentIsRefused`, `…IntentKeyInTheCall`, `proxy.TestStdioIntent`, `engine.TestActionNeedsAnIntent`, `mcp.TestRunActionWithoutAKey`, `main.TestRunNeedsAnIntent`, `config.TestCallersNeedKeys` | REST, MCP over HTTP and stdio, actions | Seigo cannot tell whether a harness that sends a new key for each attempt meant a new write. |
+| **A key that was used for another call gets no answer of that call.** | `server.TestRepeatWithTheSameKeyGetsTheAnswer`, `proxy.TestStdioIntent` | all three ways of a proxy | |
+| **A derived key holds for a time**: while its run is open, and for the window after that. Callers that begin a new scope at once are in one. | `admission.TestDerivedKeyHasATimeScope`, `…OccurrencesShareAScope`, `…CallersBeginOneScope`, `…UnreadableScopeIsAnError` | both databases | The window has the clock of the server. |
+| **A repeat without a key is told apart from an answer.** It gets `duplicate_call` with the run, and nothing is sent. | `server.TestRepeatWithoutAKeyIsToldApart`, `…CallThatWasToldToComeBackIsNoDuplicate`, `…EqualCallsAtOnceAreOneIntent`, `…ProblemVectors`, `proxy.TestStdioRepeatWithoutAKey`, the SDK vector tests | real HTTP on SQLite; 54 answers read by Go, Python and Node | |
+| **A run that an older version left open is found**, and not sent again under another key. | `admission.TestCallWithoutIdentityNeedsAKey`, `…LegacyRunOfAnotherCallerIsPassedOver`, `server.TestDerivedKeys_*` | rows written with the old keys | No upgrade of a deployment. |
+| **An error of a target settles nothing**, unless its operator declared it atomic. An error to a second attempt never does. | `server.TestTargetErrors`, `…ErrorAfterALostAnswerStaysUnknown`, `proxy.TestStdioTargetErrors` | `404`, `422`, `isError` and JSON-RPC errors | Whether a target keeps the promise of `atomic_errors` cannot be checked. |
+| **An `idempotent` MCP tool gets its key in the call**, the same for every attempt. A configuration without a place for it is refused. | `config.TestIdempotentMCPToolsNeedTheirKey`, `…KeyPlaceFor`, `canonjson.TestCarryKey`, `server.TestMCPCallCarriesItsKey`, `proxy.TestStdioIdempotentCallCarriesItsKey` | HTTP and stdio | |
+| **The check of a target finds one that does not keep its word**: that repeats, that looks at the header only, that goes by the content, or whose read shows nothing. | `main.TestVerifyIdempotency`, `…VerifyIdempotencyStdio` | the command against 24 servers and wrong calls | It was run against no real provider. The server does not know whether it was run. |
+| **A status alone proves nothing to an `http` probe.** | `reconcile.TestHTTPStatusAloneProvesNothing`, `config.TestHTTPProbeNeedsAnAssertion` | real HTTP | |
+| **A decision is about the attempt that was looked at.** An operator or a probe does not settle a later one, and a run is sent again only as often as allowed. | `store.TestReconcileIsFencedOnWhatWasSeen`, `…RetryCapHoldsInTheStore`, `server.TestReconcileNamesWhatWasSeen`, `main.TestReconcileGeneration` | both databases | Without a generation in the request, the decision is about the run as the server read it. |
+| **The new steps are steps of the spec**: errors that are not atomic, intents, scopes. | `store.TestKernelModel*`, `conformance.TestServerRefinesKernelSpec`, `…ReplicasRefineKernelSpec`, `…TimeoutsRefineKernelSpec` | the Go mirror: 18,005,929 states at the bound of the cfg, 513,080 to 884,928 with two intents, no violation | **TLC has not run**, because there was no Java. That covers the two new configurations and the 4 new controls in `scripts/check_tlc.sh`. The rows of a server do not say which intent a call had. |
+
+`spec/SeigoKernel.tla` has the SHA-256 `f20d8faf…be11feaf` now, and `spec/SeigoKernel.cfg` `627b1697…a39afc96`.
+
+49 mutants were added for these properties, and 3 from before were adapted. 4 of the new ones need `SEIGO_TEST_PG_DSN`. The suite has 1,421, of which 4 need Go 1.27.
+For this section the 197 mutants of the source files that changed were run, and all were killed. The other 1,224 were not run again. That a renewal which fails
+is not skipped has had mutants since §2.41.
+
 ## 3. Integration evidence
 
 **None was produced in this stage.** That covers live provider contract

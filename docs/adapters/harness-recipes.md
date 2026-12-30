@@ -31,21 +31,34 @@ changes a file that exists, and never your own settings.
 
 ## The same call twice
 
-Two calls of a tool with the same arguments are one operation to Seigo, and the
-second gets the recorded answer. That is what stops a retry from paying twice.
+Two calls of a tool with the same arguments can be a retry or a second wish, and
+the arguments do not say which. A harness that can set `_meta` gives each intent a
+key. It sends the same key when it asks again, and a new one for a new intent:
 
-A harness that knows better, because its user asked for the same thing again, says
-so by numbering the calls:
+```json
+{"method": "tools/call", "params": {"name": "add_credit", "arguments": {"amount": 5},
+  "_meta": {"io.seigo/intent-key": "add-credit-7f3a"}}}
+```
+
+Claude Code, Codex and Cursor send no such key. For them the target needs an
+[`effect_identity`](../config-v2.md#which-write-is-which), or Seigo refuses their writes
+with `intent_key_required`. Within its window the second equal call gets
+`duplicate_call` with the first answer, and nothing is sent. That is what stops a
+retry from paying twice.
+
+With an `effect_identity` a harness can also number the calls, because its user asked
+for the same thing again:
 
 ```json
 {"method": "tools/call", "params": {"name": "add_credit", "arguments": {"amount": 5},
   "_meta": {"io.seigo/occurrence": 2}}}
 ```
 
-Occurrence 2 is sent once occurrence 1 is settled. While that one is running, held
+Occurrence 2 is looked at once occurrence 1 is settled, and waits for an operator, because
+it has the values of the one before. While that one is running, held
 or uncertain, the answer is about it and nothing is sent. The number belongs to
-the harness: a model that may choose it can repeat any call that has ended. On
-`/proxy/`, use an operation key of your own instead.
+the harness, and so does the key: a model that may choose them can repeat any call.
+On `/proxy/` the key goes into `X-Seigo-Key`.
 
 ## A held call
 

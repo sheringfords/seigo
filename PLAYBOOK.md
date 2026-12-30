@@ -76,21 +76,28 @@ targets:
         resource: refunds
         max_amount: 10000                 # cents; more is refused
         key: env:STRIPE_API_KEY           # a name, never the key itself
+    effect_identity: [payment_intent, amount]
   repo:
     designate:
       github:
         repo: my-org/my-project
         operations: [comment, pr]
         token: env:GITHUB_TOKEN
+    effect_identity: [body]
   database:
     designate:
       postgres:
         url: http://127.0.0.1:8080/mcp    # the MCP server in front of the database
         read_tools: [query]
         write_tools: [execute]
+    effect_identity: [sql]
 ```
 
 Every write waits for `ops`, unless the file says otherwise.
+
+`effect_identity` names the parameters that make two writes the same one. Seigo refuses a write that has neither
+these nor a key of its own, and coding harnesses send no keys. Look up the names in the API or in the schema of the
+tool, and **ask** if you are not sure: with too few of them, two different writes count as one.
 
 ## 4. Agent: check it and hand over
 
