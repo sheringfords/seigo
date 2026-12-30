@@ -236,6 +236,8 @@ targets:
 
 A caller that was told to wait or that the outcome is unknown, and asks again without a key, gets the answer and no `409`.
 
+If you change `effect_identity` or take it away, a run that is still open is found all the same.
+
 ### The same effect under another key
 
 An agent that goes back to a checkpoint does not remember what it sent. It makes a new key and often slightly different arguments, so to Seigo and to the target it is a new

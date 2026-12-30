@@ -77,7 +77,11 @@ A derived key has a scope, a number from 1. From 2 on, the hashed object also ha
 `"scope": <n>`. A scope ends when every run in it has been over for the
 `effect_identity_window` (24 hours by default), and the next equal call begins
 the next one. An open run never lets its scope end. Of callers that begin a scope
-at once, all get the same one.
+at once, all get the same one. A run is created only in the scope that is in force.
+If the scope ended after a call looked for its key and before its run was created, the
+call is refused with `409` and `operation_conflict`, and nothing is sent. The same call
+again finds the new scope. Without a declared `effect_identity` the scope in force is
+still looked at, so that an open run is found after the declaration is taken away.
 
 A derived call whose run is over gets `409` with the code `duplicate_call`,
 `duplicate_of` (the run) and the first answer in `original_status` and
