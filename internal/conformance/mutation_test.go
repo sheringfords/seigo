@@ -7,7 +7,8 @@
 // than silently test nothing), then runs the oracle test unmutated (control,
 // must pass) and mutated (must fail). Mutants with the same oracle share the
 // control. SEIGO_MUTATION_SINCE=<git ref> runs only the mutants that the changes
-// since that commit can concern (`make mutants-changed`).
+// since that commit can concern (`make mutants-changed`), and SEIGO_MUTATION_SHARD=i/n
+// one of n parts, as the nightly workflow does.
 //
 // The DST harness carries one more mutant of its own ("probe_always_absent",
 // sim.TestT15_ReplayTwiceAndMinimizeFailingSchedule).
@@ -19,10 +20,12 @@ package conformance
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -7913,6 +7916,62 @@ func TestMutantTargetsExist(t *testing.T) {
 	}
 }
 
+// oracle is the test that has to notice a mutant.
+type oracle struct{ pkg, run string }
+
+// shardOf returns part i of n, written "i/n" with i from 1 on. Each mutant is in one
+// part, and those with the same oracle are in the same part, where they share its
+// control.
+func shardOf(mutants []mutant, shard string) ([]mutant, error) {
+	first, last, _ := strings.Cut(shard, "/")
+	i, err1 := strconv.Atoi(first)
+	n, err2 := strconv.Atoi(last)
+	if err1 != nil || err2 != nil || i < 1 || i > n {
+		return nil, fmt.Errorf("SEIGO_MUTATION_SHARD is i/n with i from 1 to n, not %q", shard)
+	}
+	part := map[oracle]int{}
+	var out []mutant
+	for _, m := range mutants {
+		o := oracle{m.pkg, m.run}
+		if _, ok := part[o]; !ok {
+			part[o] = len(part) % n
+		}
+		if part[o] == i-1 {
+			out = append(out, m)
+		}
+	}
+	return out, nil
+}
+
+func TestShardsHaveEveryMutantOnce(t *testing.T) {
+	const n = 12
+	seen, where := map[string]int{}, map[oracle]int{}
+	for i := 1; i <= n; i++ {
+		part, err := shardOf(mutants, fmt.Sprintf("%d/%d", i, n))
+		if err != nil || len(part) < len(mutants)/n/3 {
+			t.Errorf("shard %d has %d of %d mutants: %v", i, len(part), len(mutants), err)
+		}
+		for _, m := range part {
+			seen[m.name]++
+			if o := (oracle{m.pkg, m.run}); where[o] != 0 && where[o] != i {
+				t.Errorf("%s runs in the shards %d and %d", m.run, where[o], i)
+			} else {
+				where[o] = i
+			}
+		}
+	}
+	for _, m := range mutants {
+		if seen[m.name] != 1 {
+			t.Errorf("%q is in %d shards", m.name, seen[m.name])
+		}
+	}
+	for _, bad := range []string{"", "1", "0/2", "3/2", "1/0", "a/b", "1/2/3"} {
+		if part, err := shardOf(mutants, bad); err == nil {
+			t.Errorf("%q gives %d mutants", bad, len(part))
+		}
+	}
+}
+
 func TestMutantsAreKilled(t *testing.T) {
 	if os.Getenv("SEIGO_MUTATION") != "1" {
 		t.Skip("set SEIGO_MUTATION=1 to run the mutation suite")
@@ -7924,9 +7983,16 @@ func TestMutantsAreKilled(t *testing.T) {
 		mutants = concernedBy(mutants, changed)
 		t.Logf("%d mutants concern the %d files that changed since %s", len(mutants), len(changed), since)
 	}
+	if shard := os.Getenv("SEIGO_MUTATION_SHARD"); shard != "" {
+		all := len(mutants)
+		var err error
+		if mutants, err = shardOf(mutants, shard); err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("shard %s has %d of %d mutants", shard, len(mutants), all)
+	}
 	// Mutants with the same oracle share its control. The tree does not change
 	// while the suite runs, so a second control says nothing new.
-	type oracle struct{ pkg, run string }
 	type verdict struct {
 		ok  bool
 		out string

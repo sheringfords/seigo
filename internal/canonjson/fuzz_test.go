@@ -41,3 +41,82 @@ func FuzzJCSCanonicalize(f *testing.F) {
 		}
 	})
 }
+
+// FuzzParseProfile: what the profile of witnesses accepts is JSON that means the same
+// to encoding/json, and has one canonical form, which is that of RFC 8785.
+func FuzzParseProfile(f *testing.F) {
+	for _, s := range []string{
+		`null`, ` {"b":1,"a":[true,false,null,"x"]} `, `{"a":9007199254740991}`, `{"a":9007199254740992}`, `-0`, `1.0`, `1e2`, `01`, `[1,]`, `{} {}`,
+		`{"a":1,"a":2}`, `{"a":1,"\u0061":2}`, `"\ud800"`, `"\ud83d\ude00"`, "\"\xff\"", "\"\x01\"", `"\u0000\/\b"`, `{"é":1,"z":2,"😀":3}`, `[[[[[[[[1]]]]]]]]`,
+	} {
+		f.Add([]byte(s))
+	}
+	f.Fuzz(func(t *testing.T, in []byte) {
+		const most = 1 << 12
+		v, err := ParseProfile(in, most)
+		if err != nil {
+			if refused := (*ProfileError)(nil); !errors.As(err, &refused) || refused.Code == "" || v != nil {
+				t.Fatalf("%q: %v %v", in, v, err)
+			}
+			return
+		}
+		if len(in) > most {
+			t.Fatalf("%d bytes were accepted", len(in))
+		}
+		out, err := Profile(v)
+		if err != nil {
+			t.Fatalf("%q was read and has no form: %v", in, err)
+		}
+		if strict, err := JCS(in); err != nil || !bytes.Equal(strict, out) {
+			t.Fatalf("%q: the form is %q, and by RFC 8785 %q (%v)", in, out, strict, err)
+		}
+		if again, err := ParseProfile(out, 2*most+most); err != nil || !reflect.DeepEqual(again, v) {
+			t.Fatalf("%q is read back as %#v (%v), not %#v", out, again, err, v)
+		}
+	})
+}
+
+// FuzzMCPEnvelope: a message that passes has one meaning. A decoder that ignores case,
+// as that of Go does, and one that does not find the same members in it.
+func FuzzMCPEnvelope(f *testing.F) {
+	for _, s := range []string{
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"pay","arguments":{"n":1}}}`, `{"id":1,"result":{"isError":true}}`,
+		`{"id":1,"error":{"code":1}}`, `{"Method":"tools/call"}`, `{"method":"a","method":"b"}`, `{"method":"a","result":null}`, `{"id":1,"result":1,"error":null}`,
+		`{"method":"tools/call","params":{"Name":"pay"}}`, `{"method":"tools/call","params":{"argumentſ":{}}}`, `{"method":"a","params":[1]}`,
+		`{"result":{"isError":false,"iserror":true}}`, `[]`, `null`, `{"\u006dethod":"a"}`,
+	} {
+		f.Add([]byte(s))
+	}
+	f.Fuzz(func(t *testing.T, in []byte) {
+		if err := CheckExactEnvelopeMembers(in); err != nil {
+			if !errors.Is(err, ErrAmbiguousEnvelope) {
+				t.Fatalf("%q: %v", in, err)
+			}
+			return
+		}
+		var exact map[string]json.RawMessage
+		var loose struct{ ID, Method, Params, Result, Error json.RawMessage }
+		if err := errors.Join(json.Unmarshal(in, &exact), json.Unmarshal(in, &loose)); err != nil {
+			t.Fatalf("%q passed and cannot be read: %v", in, err)
+		}
+		for name, got := range map[string]json.RawMessage{"id": loose.ID, "method": loose.Method, "params": loose.Params, "result": loose.Result, "error": loose.Error} {
+			if !bytes.Equal(exact[name], got) {
+				t.Fatalf("%q: %s is %q or %q", in, name, exact[name], got)
+			}
+		}
+		_, isRequest := exact["method"]
+		_, hasResult := exact["result"]
+		_, hasError := exact["error"]
+		if isRequest && (hasResult || hasError) || hasResult && hasError {
+			t.Fatalf("%q is two kinds of message", in)
+		}
+		var params map[string]json.RawMessage
+		if json.Unmarshal(exact["params"], &params) != nil {
+			return
+		}
+		var call struct{ Name, Arguments json.RawMessage }
+		if err := json.Unmarshal(exact["params"], &call); err != nil || !bytes.Equal(params["name"], call.Name) || !bytes.Equal(params["arguments"], call.Arguments) {
+			t.Fatalf("%q: the call is %q or %q (%v)", in, params, call, err)
+		}
+	})
+}

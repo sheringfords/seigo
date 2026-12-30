@@ -1,0 +1,84 @@
+name: mutants-nightly
+
+# The whole mutation suite (internal/conformance/mutation_test.go), which is too long
+# for a pull request: each mutant takes one guard out of the source, and a test has to
+# notice. A night without a new commit on main costs one short job.
+on:
+  schedule:
+    - cron: '17 1 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mutants-nightly
+  cancel-in-progress: false
+
+jobs:
+  changed:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      run: ${{ steps.look.outputs.run }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 50
+      - id: look
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          # 26 hours: a schedule can start late.
+          if [ "$EVENT" = workflow_dispatch ] || [ -n "$(git log -1 --since='26 hours ago' --format=%h)" ]; then
+            echo run=true >> "$GITHUB_OUTPUT"
+          fi
+
+  mutants:
+    name: mutants (${{ matrix.shard }}/12)
+    needs: changed
+    if: needs.changed.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: seigo_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Mutants, shard ${{ matrix.shard }} of 12
+        env:
+          SEIGO_MUTATION_SHARD: ${{ matrix.shard }}/12
+          SEIGO_TEST_PG_DSN: postgres://postgres:postgres@127.0.0.1:5432/seigo_test?sslmode=disable
+          SEIGO_SHADOW_PG_DSN: postgres://postgres:postgres@127.0.0.1:5432/postgres?sslmode=disable
+        run: |
+          # The shadow tests need pg_dump and pg_restore of at least the server's version.
+          sudo apt-get update
+          sudo apt-get install -y postgresql-common
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y postgresql-client-18
+          export SEIGO_SHADOW_PG_BIN=/usr/lib/postgresql/18/bin
+          make mutants

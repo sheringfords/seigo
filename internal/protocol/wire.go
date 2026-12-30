@@ -179,6 +179,9 @@ func ParseFenceToken(s string) (FenceToken, error) {
 	if err1 != nil || err2 != nil {
 		return FenceToken{}, fmt.Errorf("%w: fence token %q has non-numeric epoch/version", ErrInvalidHeader, s)
 	}
+	if !utf8.ValidString(s[:i]) { // the form of v1 has no way to write it
+		return FenceToken{}, fmt.Errorf("%w: fence token resource is not UTF-8", ErrInvalidHeader)
+	}
 	return FenceToken{ResourceKey: s[:i], Epoch: epoch, Version: ver}, nil
 }
 
