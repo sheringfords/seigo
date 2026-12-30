@@ -8,6 +8,7 @@
 package rules
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -74,7 +75,51 @@ type ArgPredicate struct {
 	Op string `json:"op"`
 	// Value is a string, a number or a boolean. The order comparisons need a
 	// number, and prefix and regex a string.
-	Value any `json:"value"`
+	Value ArgValue `json:"value"`
+}
+
+// ArgValue is a value of a predicate. It reads itself from JSON, because whoever
+// decodes a rule into an any gets a float64, and with it another threshold than the
+// steward wrote. A number is a json.Number here.
+type ArgValue struct{ Any any }
+
+// MarshalJSON writes the value alone.
+func (v ArgValue) MarshalJSON() ([]byte, error) { return json.Marshal(v.Any) }
+
+// UnmarshalJSON keeps the digits of a number, in the one form that model.Decimal has
+// for it.
+func (v *ArgValue) UnmarshalJSON(raw []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var got any
+	if err := dec.Decode(&got); err != nil {
+		return err
+	}
+	if n, ok := got.(json.Number); ok {
+		d, err := model.ParseDecimal(n.String())
+		if err != nil {
+			return err
+		}
+		got = json.Number(d.String())
+	}
+	v.Any = got
+	return nil
+}
+
+// Identity is what the ID of a rule is made of. Canonical JSON has numbers as float64
+// only, so a number that a float64 does not name is a text there, under a name that no
+// other value has. All other rules keep the ID that they always had.
+func (r MCPRule) Identity() any {
+	args := slices.Clone(r.Args)
+	for i, p := range args {
+		if d, ok := number(p.Value.Any); ok {
+			if _, exact := d.Float64(); !exact {
+				args[i].Value.Any = map[string]string{"exact_number": d.String()}
+			}
+		}
+	}
+	r.Args = args
+	return r
 }
 
 // Rule is what all kinds of rules have in common, and the content of the kinds
@@ -244,9 +289,9 @@ func (p ArgPredicate) check() error {
 	if !argName.MatchString(p.Arg) {
 		return fmt.Errorf("argument %q is not a name or a path such as card.type", p.Arg)
 	}
-	text, isText := p.Value.(string)
-	_, isNumber := number(p.Value)
-	_, isBool := p.Value.(bool)
+	text, isText := p.Value.Any.(string)
+	_, isNumber := number(p.Value.Any)
+	_, isBool := p.Value.Any.(bool)
 	switch p.Op {
 	case "eq", "ne":
 		if !isText && !isNumber && !isBool {
@@ -326,7 +371,7 @@ func (p ArgPredicate) holds(args map[string]any) (holds, known bool, err error) 
 	if err != nil || !given || got == nil {
 		return false, false, nil
 	}
-	if want, ok := number(p.Value); ok {
+	if want, ok := number(p.Value.Any); ok {
 		if _, isBool := got.(bool); isBool {
 			return false, false, nil
 		}
@@ -350,7 +395,7 @@ func (p ArgPredicate) holds(args map[string]any) (holds, known bool, err error) 
 		}
 		return false, false, p.unknownOp()
 	}
-	if want, ok := p.Value.(bool); ok {
+	if want, ok := p.Value.Any.(bool); ok {
 		have, ok := got.(bool)
 		switch {
 		case !ok:
@@ -362,7 +407,7 @@ func (p ArgPredicate) holds(args map[string]any) (holds, known bool, err error) 
 		}
 		return false, false, p.unknownOp()
 	}
-	want, ok := p.Value.(string)
+	want, ok := p.Value.Any.(string)
 	if !ok {
 		return false, false, p.unknownOp()
 	}

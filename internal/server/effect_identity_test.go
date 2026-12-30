@@ -159,6 +159,17 @@ func TestRefusedCallIsNoDuplicate(t *testing.T) {
 	}
 }
 
+// What the policy judges is what the worker sent, and not its canonical form, which
+// has 0.1 for both of these amounts.
+func TestWorkerAmountIsExact(t *testing.T) {
+	e := newEffects(t, config.TargetConfig{Policy: &config.PolicyConfig{Default: config.DefaultAllow, DenyIf: []string{"amount > 0.1"}}}, nil)
+	for amount, want := range map[string]int{"0.1": http.StatusOK, "0.10000000000000001": http.StatusForbidden} {
+		if code, out := e.do("tok-bob", "POST", "/v1/effects/prepare", `{"idempotency_key":"k`+amount+`","target":"db","action":"transfer","input":{"amount":`+amount+`}}`); code != want {
+			t.Errorf("%s: %d %v, want %d", amount, code, out, want)
+		}
+	}
+}
+
 // The same for an effect that a worker carries out, and for a new tool call.
 func TestNearDuplicateOfAWorkerEffect(t *testing.T) {
 	store.OnEachTestBackend(t, func(t *testing.T, open func() store.Backend) {

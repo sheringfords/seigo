@@ -77,7 +77,8 @@ func TestMCPRuleMatch(t *testing.T) {
 		{"ne", dry, toolCall("transfer", `{"dry_run":false}`), true},
 		{"not ne", dry, toolCall("transfer", `{"dry_run":true}`), false},
 		{"ne with a text", dry, toolCall("transfer", `{"dry_run":"true"}`), true},
-		{"beyond exact numbers", big, toolCall("transfer", `{"id":9007199254740992}`), true},
+		{"above 2^53", big, toolCall("transfer", `{"id":9007199254740993}`), true},
+		{"its neighbour", big, toolCall("transfer", `{"id":9007199254740992}`), false},
 		{"empty", every, "", false},
 	} {
 		if got := c.rule.Match(Call{Target: "bank", Method: "POST", Path: "/", Body: c.body}); got != c.want {
@@ -92,8 +93,36 @@ func TestMCPRuleMatch(t *testing.T) {
 		t.Errorf("undecided: %v %v", ok, err)
 	}
 	// A predicate from a newer version forbids.
-	if !(MCPRule{Target: "bank", Tool: "transfer", Args: []ArgPredicate{{"amount", "near", json.Number("1")}}}).Match(Call{Target: "bank", Body: toolCall("transfer", `{"amount":9}`)}) {
+	if !(MCPRule{Target: "bank", Tool: "transfer", Args: []ArgPredicate{{"amount", "near", ArgValue{json.Number("1")}}}}).Match(Call{Target: "bank", Body: toolCall("transfer", `{"amount":9}`)}) {
 		t.Error("an unknown operator lets the call through")
+	}
+}
+
+// Whatever decodes a rule keeps the digits of its numbers, and writes them again.
+func TestRuleNumbersAreExact(t *testing.T) {
+	const fine, large = "0.10000000000000001", "9007199254740993"
+	for written, want := range map[string]string{fine: fine, large: large, "1e3": "1000", "50.0": "50", "-0.0": "0", `"0.10"`: `"0.10"`, "true": "true"} {
+		var p ArgPredicate
+		if err := json.Unmarshal([]byte(`{"arg":"a","op":"eq","value":`+written+`}`), &p); err != nil {
+			t.Fatal(err)
+		}
+		if raw, err := json.Marshal(p); err != nil || string(raw) != `{"arg":"a","op":"eq","value":`+want+`}` {
+			t.Errorf("%s: %s %v", written, raw, err)
+		}
+	}
+	if err := json.Unmarshal([]byte(`{"arg":"a","op":"eq","value":1e999}`), &ArgPredicate{}); err == nil {
+		t.Error("a number that is out of range was read")
+	}
+
+	for threshold, neighbour := range map[string]string{fine: "0.1", large: "9007199254740992"} {
+		stored := store.ShadowRecord{Tenant: "a", ID: "r", Mode: ModeEnforce, JSON: `{"tenant":"a","id":"r","kind":"mcp_tool","mcp_tool":{"target":"bank","tool":"transfer","args":[{"arg":"amount","op":"eq","value":` + threshold + `}]}}`}
+		e := &Engine{Store: &fakeStore{rows: []store.ShadowRecord{stored}}}
+		for amount, denied := range map[string]bool{threshold: true, neighbour: false} {
+			v, err := e.Judge(t.Context(), "a", Call{Target: "bank", Body: toolCall("transfer", `{"amount":`+amount+`}`)})
+			if err != nil || (v.Denied != nil) != denied {
+				t.Errorf("a rule for %s and a call with %s: %+v %v", threshold, amount, v.Denied, err)
+			}
+		}
 	}
 }
 
@@ -215,7 +244,7 @@ func TestEngine(t *testing.T) {
 func BenchmarkJudge(b *testing.B) {
 	st := &fakeStore{}
 	for i := range 100 {
-		raw, _ := json.Marshal(Rule{ID: fmt.Sprint(i), Tenant: "a", Kind: KindMCPTool, MCP: &MCPRule{Target: "bank", Tool: "transfer", Args: []ArgPredicate{{"amount", "gt", i + 1000}}}})
+		raw, _ := json.Marshal(Rule{ID: fmt.Sprint(i), Tenant: "a", Kind: KindMCPTool, MCP: &MCPRule{Target: "bank", Tool: "transfer", Args: []ArgPredicate{{"amount", "gt", ArgValue{i + 1000}}}}})
 		st.rows = append(st.rows, store.ShadowRecord{Tenant: "a", ID: fmt.Sprint(i), Mode: ModeEnforce, JSON: string(raw)})
 	}
 	e, call := &Engine{Store: st}, Call{Target: "bank", Body: toolCall("transfer", `{"amount":5}`)}

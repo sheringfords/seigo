@@ -336,7 +336,7 @@ func (m *Manager) AddRule(ctx context.Context, c Caller, id string, req RuleRequ
 	}
 	identity := []any{r.Tenant, r.App, r.DisengagementID, r.Kind, r.SQL, r.API, fixture}
 	if r.MCP != nil {
-		identity = append(identity, r.MCP)
+		identity = append(identity, r.MCP.Identity())
 	}
 	ruleID, err := digest("seigo.shadow-rule.v1", identity)
 	if err != nil {
