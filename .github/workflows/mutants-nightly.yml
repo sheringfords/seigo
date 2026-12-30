@@ -2,10 +2,8 @@ name: mutants-nightly
 
 # The whole mutation suite (internal/conformance/mutation_test.go), which is too long
 # for a pull request: each mutant takes one guard out of the source, and a test has to
-# notice. A night without a new commit on main costs one short job.
+# notice. Only a person starts it, because a run can take 70 hours of paid runner time.
 on:
-  schedule:
-    - cron: '17 1 * * *'
   workflow_dispatch:
 
 permissions:
@@ -16,28 +14,8 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  changed:
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    outputs:
-      run: ${{ steps.look.outputs.run }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 50
-      - id: look
-        env:
-          EVENT: ${{ github.event_name }}
-        run: |
-          # 26 hours: a schedule can start late.
-          if [ "$EVENT" = workflow_dispatch ] || [ -n "$(git log -1 --since='26 hours ago' --format=%h)" ]; then
-            echo run=true >> "$GITHUB_OUTPUT"
-          fi
-
   mutants:
     name: mutants (${{ matrix.shard }}/12)
-    needs: changed
-    if: needs.changed.outputs.run == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 350
     strategy:

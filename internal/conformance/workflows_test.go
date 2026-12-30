@@ -63,8 +63,8 @@ func TestFuzzTargets(t *testing.T) {
 	}
 }
 
-// TestNightlyMutants: the shards of the workflow are all of them, and it has what the
-// mutants with an environment need. Without it they would be skipped.
+// TestNightlyMutants: only a person starts the workflow, because its minutes are paid. Its
+// shards are all of them, and it has what the mutants with an environment need. Without it they would be skipped.
 func TestNightlyMutants(t *testing.T) {
 	raw, err := os.ReadFile(filepath.Join(repoRoot(t), ".github", "workflows", "mutants-nightly.yml"))
 	if err != nil {
@@ -76,6 +76,9 @@ func TestNightlyMutants(t *testing.T) {
 	if m == nil || n == nil {
 		t.Fatal("the workflow has no shards")
 	}
+	if on := regexp.MustCompile(`(?m)^on:\n((?:  .*\n)+)`).FindStringSubmatch(text); on == nil || on[1] != "  workflow_dispatch:\n" {
+		t.Errorf("the workflow starts by itself: %q", on)
+	}
 	shards := strings.Split(m[1], ", ")
 	if shards[0] != "1" || shards[len(shards)-1] != n[1] || len(slices.Compact(slices.Clone(shards))) != len(shards) {
 		t.Errorf("shards %v of %s", shards, n[1])
@@ -85,7 +88,7 @@ func TestNightlyMutants(t *testing.T) {
 			t.Errorf("%q needs %s", mutant.name, mutant.env)
 		}
 	}
-	for _, need := range []string{"schedule:", "contents: read", "make mutants"} {
+	for _, need := range []string{"contents: read", "make mutants"} {
 		if !strings.Contains(text, need) {
 			t.Errorf("the workflow has no %q", need)
 		}
