@@ -19,6 +19,7 @@ import (
 	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/store"
+	"github.com/sheringfords/seigo/internal/testintent"
 )
 
 type overloadEnv struct {
@@ -166,6 +167,7 @@ func TestOverloadShedsBeforeTheBodyIsRead(t *testing.T) {
 		r.Header.Set("Authorization", "Bearer a")
 		r.Header.Set("Content-Type", "application/json")
 		w := httptest.NewRecorder()
+		r.Header.Set("X-Seigo-Key", testintent.Key(path, []byte(body)))
 		e.s.ServeHTTP(w, r)
 		return w, b.read
 	}

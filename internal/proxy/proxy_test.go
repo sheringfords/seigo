@@ -21,6 +21,7 @@ import (
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/proxy"
 	"github.com/sheringfords/seigo/internal/store"
+	"github.com/sheringfords/seigo/internal/testintent"
 )
 
 type fakeDownstream struct {
@@ -130,7 +131,7 @@ func runProxySession(t *testing.T, p *proxy.Proxy, down *fakeDownstream, request
 
 	var clientOut bytes.Buffer
 	clientIn := strings.NewReader(strings.Join(requests, "\n") + "\n")
-	if err := p.Serve(context.Background(), clientIn, &clientOut, downOutR, downInW); err != nil {
+	if err := p.Serve(context.Background(), testintent.Lines(clientIn), &clientOut, downOutR, downInW); err != nil {
 		t.Fatalf("proxy.Serve: %v", err)
 	}
 	_ = downInW.Close()
@@ -386,7 +387,7 @@ func TestProxyLargeFramesAndServerNotifications(t *testing.T) {
 
 	var clientOut bytes.Buffer
 	clientIn := strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"fetch_blob","arguments":{}}}` + "\n")
-	if err := p.Serve(context.Background(), clientIn, &clientOut, downOutR, downInW); err != nil {
+	if err := p.Serve(context.Background(), testintent.Lines(clientIn), &clientOut, downOutR, downInW); err != nil {
 		t.Fatalf("Serve failed on >160KB frame: %v", err)
 	}
 	_ = downInW.Close()

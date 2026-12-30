@@ -16,9 +16,10 @@ import (
 // Real server and store; the target is a stub.
 func TestOutcomesLive(t *testing.T) {
 	srv, world, _ := livetest.Start(t, map[string]config.TargetConfig{
-		"tools":  {Policy: &config.PolicyConfig{Default: config.DefaultAllow}},
-		"bank":   {RequireApproval: true},
-		"denied": {Policy: &config.PolicyConfig{Default: config.DefaultAllow, DenyIf: []string{"amount > 10"}}},
+		"tools":   {AtomicErrors: true, Policy: &config.PolicyConfig{Default: config.DefaultAllow}},
+		"partial": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}},
+		"bank":    {RequireApproval: true},
+		"denied":  {Policy: &config.PolicyConfig{Default: config.DefaultAllow, DenyIf: []string{"amount > 10"}}},
 	})
 	c := livetest.Client(t, srv, livetest.AgentToken)
 	do := func(key string, call effect.Call) effect.Result {
@@ -56,6 +57,7 @@ func TestOutcomesLive(t *testing.T) {
 	}
 
 	want(do("k2", effect.Call{Target: "tools", Tool: "broken"}), effect.Failed)
+	want(do("k2b", effect.Call{Target: "partial", Tool: "broken"}), effect.Uncertain)
 
 	// The target's own claims are its answer, not a state.
 	liar := do("k3", post("tools", "/liar", `{}`))

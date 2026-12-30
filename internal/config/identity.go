@@ -104,3 +104,36 @@ func (t TargetConfig) validateIdentity() error {
 func (a Action) validateIdentity() error {
 	return errors.Join(a.EffectIdentity.check(), checkIdentityWindow(a.EffectIdentityWindow, len(a.EffectIdentity) > 0))
 }
+
+// CallersNeedKeys returns the targets with writes for which no effect_identity is
+// declared, not even for a tool or a route: a call to them without a key of its own is
+// refused.
+func (c *Config) CallersNeedKeys() (names []string) {
+	for _, name := range sortedKeys(c.Targets) {
+		if t := c.Targets[name]; !t.Worker && len(t.EffectIdentity)+len(t.ToolEffectIdentity)+len(t.RouteEffectIdentity) == 0 && (normalizeEffect(t.Effect) != EffectReadOnly || t.ServesMCP()) && !t.takesNoWrites() {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
+// takesNoWrites reports whether lists of routes and tools leave no write.
+func (t TargetConfig) takesNoWrites() bool {
+	if t.AllowRoutes == nil || t.AllowTools == nil || len(t.AllowRoutes) > 0 {
+		return false
+	}
+	for _, tool := range t.AllowTools {
+		if t.EffectFor(tool) != EffectReadOnly {
+			return false
+		}
+	}
+	return true
+}
+
+// IntentRule says how the writes of a target name their intent.
+func (t TargetConfig) IntentRule() string {
+	if len(t.EffectIdentity) == 0 {
+		return "each write brings a key of its own"
+	}
+	return "a key of the caller, or else " + strings.Join(t.EffectIdentity, ", ")
+}

@@ -57,6 +57,15 @@ func ForAction(actionName string, inputs map[string]string) (string, error) {
 	return Fingerprint("action", actionName, inputs)
 }
 
+// InScope is the key of the same action in a later time scope. The key of the first scope
+// is ForAction's.
+func InScope(key string, scope int) string {
+	if scope <= 1 {
+		return key
+	}
+	return fmt.Sprintf("%s:%d", key, scope)
+}
+
 // ForMCPTool derives a canonical operation key for a proxied MCP tools/call.
 func ForMCPTool(serverScope, toolName string, rawArgs json.RawMessage) (string, error) {
 	scope := strings.TrimSpace(serverScope)

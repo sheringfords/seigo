@@ -35,6 +35,7 @@ import (
 	"github.com/sheringfords/seigo/internal/mcp"
 	"github.com/sheringfords/seigo/internal/notify"
 	"github.com/sheringfords/seigo/internal/proof"
+	"github.com/sheringfords/seigo/internal/protocol"
 	"github.com/sheringfords/seigo/internal/proxy"
 	"github.com/sheringfords/seigo/internal/server"
 	"github.com/sheringfords/seigo/internal/shadow"
@@ -171,13 +172,13 @@ func openEngine() (*engine.Engine, func(), error) {
 
 func cmdRun(args []string) int {
 	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
-		fmt.Fprintln(os.Stderr, "usage: seigo run <action> [--key <idempotency-key>] [--input k=v ...] [--approve]")
+		fmt.Fprintln(os.Stderr, "usage: seigo run <action> --key <idempotency-key> [--input k=v ...] [--approve]")
 		return 2
 	}
 	actionName := args[0]
 
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
-	key := fs.String("key", "", "stable business idempotency key (optional; auto-derived from action+inputs if omitted)")
+	key := fs.String("key", "", "name of this one intent: the same key never runs twice. An action without effect_identity needs it")
 	approve := fs.Bool("approve", false, "explicitly approve an action requiring approval")
 	actor := fs.String("actor", "", "actor name recorded in signed proof events")
 	stateFlag := fs.String("state", "", "shared state directory")
@@ -228,7 +229,9 @@ func cmdRun(args []string) int {
 	if res.RecordWarning != nil {
 		fmt.Fprintf(os.Stderr, "warning: the action succeeded, but that could not be recorded: %v\n", res.RecordWarning)
 	}
-	if res.Deduplicated {
+	if res.Duplicate {
+		fmt.Printf("Duplicate of Run %s, which was made with the same inputs. Nothing was executed. For a second effect give it a --key of its own.\n", r.ID)
+	} else if res.Deduplicated {
 		fmt.Printf("Deduplicated existing Run %s (no re-execution)\n", r.ID)
 	}
 	fmt.Printf("Run ID:          %s\n", r.ID)
@@ -248,6 +251,9 @@ func cmdRun(args []string) int {
 		fmt.Printf("Detail:          %s\n", r.ErrorSummary)
 	}
 
+	if res.Duplicate {
+		return 5
+	}
 	switch r.State {
 	case engine.StatePending, engine.StateDispatched:
 		return 4
@@ -308,6 +314,7 @@ func cmdStatus(args []string) int {
 	fmt.Printf("State:           %s\n", r.State)
 	fmt.Printf("Created At:      %s\n", r.CreatedAt)
 	fmt.Printf("Updated At:      %s\n", r.UpdatedAt)
+	fmt.Printf("Generation:      %d\n", r.DispatchGeneration)
 	if r.ExitCode != nil {
 		fmt.Printf("Exit Code:       %d\n", *r.ExitCode)
 	}
@@ -385,6 +392,7 @@ func cmdReconcile(args []string) int {
 	disposition := fs.String("disposition", "", "human disposition: succeeded, failed, or rolled_back")
 	reason := fs.String("reason", "", "audit reason explaining how external state was verified")
 	actor := fs.String("actor", "", "operator label (defaults to local-operator)")
+	generation := fs.Int64("generation", 0, "dispatch_generation of the run that you looked at; refuse if it was sent again since")
 	stateFlag := fs.String("state", "", "shared state directory")
 	if err := fs.Parse(flagArgs); err != nil {
 		return 2
@@ -430,6 +438,7 @@ func cmdReconcile(args []string) int {
 		Disposition: *disposition,
 		Reason:      *reason,
 		Actor:       *actor,
+		Generation:  *generation,
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
@@ -756,9 +765,10 @@ func cmdProxy(args []string) int {
 
 	if *policyDefault == "" {
 		if cfg == nil {
-			fmt.Fprintln(os.Stderr, "warning: there is no seigo.yaml and no --policy-default, so every mutating call is refused (--policy-default require_approval holds each one for seigo approve)")
+			fmt.Fprintln(os.Stderr, "warning: there is no seigo.yaml and no --policy-default, so every mutating call is refused (--policy-default require_approval holds each one for seigo approve). Without a target in seigo.yaml that declares effect_identity, a call also needs a key in its _meta")
 		} else {
 			warnUndecided(cfg, os.Stderr)
+			noteKeys(cfg, os.Stderr)
 		}
 	}
 	notifier := alert.New(resolveWebhookFlag(*webhookFlag))
@@ -1084,6 +1094,7 @@ func cmdWrap(args []string) int {
 	switch *policyDefault {
 	case "":
 		fmt.Fprintln(os.Stderr, "note: a mutating call for which seigo.yaml says nothing will be refused; --policy-default require_approval holds it for seigo approve instead")
+		fmt.Fprintln(os.Stderr, "note: the target "+serverName+" in seigo.yaml needs effect_identity, because this client sends no key with a write")
 	case config.DefaultDeny, config.DefaultRequireApproval, config.DefaultAllow:
 		proxyArgs = append(proxyArgs, "--policy-default", *policyDefault)
 	default:
@@ -1354,6 +1365,7 @@ func cmdServe(args []string) int {
 	reach.warn(notes)
 	warnSecretFlags(fs, resolveDSNFlag(*dsnFlag), notes)
 	warnUndecided(cfg, notes)
+	noteKeys(cfg, notes)
 	if !*insecureLocalDev { // there nobody has a name to grant anything to
 		warnOpenGrants(cfg, notes)
 	}
@@ -1825,6 +1837,14 @@ func warnOpenGrants(cfg *config.Config, w io.Writer) {
 func warnUndecided(cfg *config.Config, w io.Writer) {
 	if open := cfg.UndecidedDefaults(); len(open) > 0 {
 		fmt.Fprintf(w, "warning: no policy.default for %s: a write there that no rule allows is refused. Set policy.default to deny to confirm that, to require_approval, or to allow\n", strings.Join(open, ", "))
+	}
+}
+
+// noteKeys names the targets that refuse a call without a key, which earlier versions
+// took.
+func noteKeys(cfg *config.Config, w io.Writer) {
+	if names := cfg.CallersNeedKeys(); len(names) > 0 {
+		fmt.Fprintf(w, "note: a write to %s without a key of its own (X-Seigo-Key, or %s in _meta of a tools/call) is refused. For clients that cannot send one, name the arguments that identify the write under effect_identity\n", strings.Join(names, ", "), protocol.MetaIntentKey)
 	}
 }
 

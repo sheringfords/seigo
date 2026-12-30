@@ -442,11 +442,16 @@ func EvalRuleDetailed(expr string, params map[string]any) (matched bool, indeter
 	return false, false, fmt.Errorf("unsupported operator %q", r.Op)
 }
 
+// trimBlank cuts the four characters that JSON allows around a value (RFC 8259) and no
+// others: strings.TrimSpace also cuts \v, \f and Unicode spaces, which a target reads as
+// part of the body.
+func trimBlank(body []byte) string { return strings.Trim(string(body), " \t\r\n") }
+
 // ParamsFromJSONStrict parses a single JSON object strictly, failing closed on
 // malformed JSON, trailing JSON values, or duplicate object keys.
 // Empty/whitespace bodies return an empty map without error.
 func ParamsFromJSONStrict(raw []byte) (map[string]any, error) {
-	trimmed := strings.TrimSpace(string(raw))
+	trimmed := trimBlank(raw)
 	if trimmed == "" {
 		return map[string]any{}, nil
 	}

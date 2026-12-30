@@ -2,11 +2,13 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strings"
 
 	"github.com/sheringfords/seigo/internal/admission"
+	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/engine"
 	"github.com/sheringfords/seigo/internal/feedback"
 	"github.com/sheringfords/seigo/internal/protocol"
@@ -24,6 +26,23 @@ func keyPrincipal(p authPrincipal) string {
 	return p.actor()
 }
 
+// callerKey reads the key that the caller chose for its intent, or "". The places for
+// it say the same thing, so all that are used have to agree. more are the keys in the
+// call itself.
+func callerKey(h http.Header, more ...string) (string, error) {
+	key := ""
+	for _, k := range append([]string{h.Get("X-Seigo-Key"), h.Get("Idempotency-Key")}, more...) {
+		k = strings.TrimSpace(k)
+		if key != "" && k != "" && k != key {
+			return "", errors.New("conflicting intent keys: X-Seigo-Key, Idempotency-Key and a key in the call must be the same")
+		}
+		if key == "" {
+			key = k
+		}
+	}
+	return key, nil
+}
+
 // boundExplicitKey binds a key that the caller chose to the caller and the target.
 // Without authentication there is nobody to bind it to, except a child scope.
 func boundExplicitKey(p authPrincipal, target, key string) (string, error) {
@@ -33,40 +52,49 @@ func boundExplicitKey(p authPrincipal, target, key string) (string, error) {
 	return protocol.CanonicalKey(protocol.KeyInput{Principal: keyPrincipal(p), Target: target, ExplicitKey: key})
 }
 
-// resolveDerivedKey picks the tenant-scoped idempotency key for a derived
-// (no explicit key) admission across the v0.8 key upgrade.
+// derivedIntent finds the key of a call that came without one. legacy is the key that
+// versions before v0.8 gave to the call, or "": a run that they left open is found, and
+// not sent a second time under a new key.
 //
-// The v1 canonical key (protocol.CanonicalKey) is used for new runs. Runs
-// admitted by earlier versions under the legacy key (identity.Fingerprint /
-// identity.ForMCPTool) are still found: the canonical key is looked up
-// first, then the legacy key, and the first that names an existing run
-// wins, so a pre-upgrade UNCERTAIN run is reconciled rather than blindly
-// replayed under a new key. A lookup error other than not-found fails
-// closed.
-//
-// The canonical key contains the principal; the legacy key does not. A legacy
-// run of another principal is therefore not this caller's run: it is passed
-// over, and not allowed to block the caller's own effect.
-func (s *Server) resolveDerivedKey(ctx context.Context, tenantID string, p authPrincipal, canonical, legacy string) (string, error) {
-	scopedCanon := scopedIdempotencyKey(tenantID, canonical)
-	if _, err := s.store.GetRunByIdempotencyKey(ctx, scopedCanon); err == nil {
-		return scopedCanon, nil
-	} else if !errors.Is(err, store.ErrNotFound) {
-		return "", err
-	}
-	if legacy != "" && legacy != canonical && p.Child == "" {
-		scopedLegacy := scopedIdempotencyKey(tenantID, legacy)
-		if run, err := s.store.GetRunByIdempotencyKey(ctx, scopedLegacy); err == nil {
-			// A run that was admitted without authentication may be this caller's:
-			// find it, so that it is not sent a second time.
-			if sub := run.Inputs["_seigo_submitter"]; !p.Enforced || sub == "" || sub == protocol.UnauthenticatedPrincipal || sub == p.Principal {
-				return scopedLegacy, nil
-			}
-		} else if !errors.Is(err, store.ErrNotFound) {
-			return "", err
+// The canonical key contains the principal and the legacy key does not. A legacy run of
+// another principal is not this caller's: it is passed over, and does not block the
+// caller's own effect.
+func (s *Server) derivedIntent(ctx context.Context, tenantID string, p authPrincipal, in protocol.KeyInput, legacy string, id config.EffectIdentity) (admission.Intent, error) {
+	keys := func(scope, occurrence int) ([]string, error) {
+		in := in
+		in.Scope, in.Occurrence = scope, occurrence
+		key, err := protocol.CanonicalKey(in)
+		if err != nil {
+			return nil, err
 		}
+		out := []string{scopedIdempotencyKey(tenantID, key)}
+		if scope == 1 && occurrence == 1 && legacy != "" && p.Child == "" {
+			out = append(out, scopedIdempotencyKey(tenantID, legacy))
+		}
+		return out, nil
 	}
-	return scopedCanon, nil
+	first, err := keys(1, 1)
+	if err != nil {
+		return admission.Intent{}, err
+	}
+	return admission.ResolveIntent(ctx, s.store, s.now(), admission.DerivedCall{Name: first[0], Keys: keys, Occurrence: in.Occurrence, Identity: id,
+		Mine: func(run store.RunRecord) bool {
+			// A run that was admitted without authentication may be this caller's.
+			sub := run.Inputs["_seigo_submitter"]
+			return !p.Enforced || sub == "" || sub == protocol.UnauthenticatedPrincipal || sub == p.Principal
+		}})
+}
+
+// writeNoIntent answers a call whose key was not found.
+func (s *Server) writeNoIntent(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, admission.ErrIntentKeyRequired):
+		writeJSON(w, http.StatusPreconditionRequired, map[string]any{"error": feedback.CodeIntentKeyRequired})
+	case errors.Is(err, protocol.ErrInvalidKeyInput):
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+	default:
+		s.internalError(w, "look up the idempotency key", err, nil)
+	}
 }
 
 // restDerivedKeyInput is the RFC-006 derived key input of a REST effect. form
@@ -90,9 +118,9 @@ func mcpDerivedKeyInput(p authPrincipal, targetName, tool string, args []byte, o
 
 // gateNewMCPCall refuses a call that would be a new run under scopedKey but must
 // not become one: a tool that the target does not have, or a repeated intent
-// whose previous occurrence (previousKey, if any) is not settled. It returns
-// false when it has written the answer.
-func (s *Server) gateNewMCPCall(w http.ResponseWriter, ctx context.Context, targetName, tool, scopedKey, previousKey string) bool {
+// whose previous occurrence is not settled. It returns false when it has written
+// the answer.
+func (s *Server) gateNewMCPCall(w http.ResponseWriter, ctx context.Context, targetName, tool, scopedKey string, occurrence int, previous *store.RunRecord) bool {
 	fail := func(err error) bool {
 		s.internalError(w, "look up the idempotency key", err, nil)
 		return false
@@ -110,14 +138,8 @@ func (s *Server) gateNewMCPCall(w http.ResponseWriter, ctx context.Context, targ
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": feedback.CodeUnknownTool})
 		return false
 	}
-	if previousKey == "" {
+	if occurrence <= 1 {
 		return true
-	}
-	previous, err := s.store.GetRunByIdempotencyKey(ctx, previousKey)
-	if errors.Is(err, store.ErrNotFound) {
-		previous = nil
-	} else if err != nil {
-		return fail(err)
 	}
 	refusal := feedback.OpenOccurrence(previous)
 	if refusal == nil {
@@ -133,4 +155,38 @@ func (s *Server) gateNewMCPCall(w http.ResponseWriter, ctx context.Context, targ
 	}
 	writeJSON(w, status, refusal)
 	return false
+}
+
+// writeDuplicate answers a call without a key of its own whose equal was made already.
+// The caller may mean a second effect, so it does not get the old answer as if it were
+// the answer to this call.
+func writeDuplicate(w http.ResponseWriter, run store.RunRecord, isMCP bool) {
+	body := map[string]any{"error": feedback.CodeDuplicateCall, "duplicate_of": run.ID, "run_id": run.ID, "state": run.State,
+		"operation_key": run.IdempotencyKey, "first_called_at": run.CreatedAt}
+	if a := agentReplyOf(w); isMCP && a != nil {
+		extra := ""
+		if text, encoding := store.EncodeOutput(run.TargetOutput); text != "" {
+			if raw := lastResponse("text/event-stream", []byte(text)); raw != nil {
+				text = string(raw)
+			}
+			extra = "The target answered then"
+			if encoding != "" {
+				extra += " (" + encoding + ")"
+			}
+			extra += ": " + text
+		}
+		a.answer(http.StatusConflict, "", body, extra)
+		return
+	}
+	if run.ExitCode != nil {
+		body["original_status"] = *run.ExitCode
+	}
+	if text, encoding := store.EncodeOutput(run.TargetOutput); encoding != "" {
+		body["original_response"], body["original_response_encoding"] = text, encoding
+	} else if json.Valid([]byte(text)) {
+		body["original_response"] = json.RawMessage(text)
+	} else if text != "" {
+		body["original_response"] = text
+	}
+	writeJSON(w, http.StatusConflict, body)
 }

@@ -33,6 +33,7 @@ import (
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/shadow"
 	"github.com/sheringfords/seigo/internal/store"
+	"github.com/sheringfords/seigo/internal/testintent"
 )
 
 func (w *shadowWorld) changes(id, sql string) {
@@ -127,6 +128,7 @@ func TestShadowCaptureNeverDelaysARead(t *testing.T) {
 			r := httptest.NewRequest("GET", "/proxy/billing-api/customers/1?page="+string(rune('a'+i)), nil)
 			r.Header.Set("Authorization", "Bearer "+shadowTokens["agent"])
 			rec := httptest.NewRecorder()
+			testintent.Add(r)
 			w.srv.ServeHTTP(rec, r)
 			if rec.Code != 200 {
 				t.Errorf("%d %s", rec.Code, rec.Body)

@@ -25,6 +25,7 @@ import (
 	"github.com/sheringfords/seigo/internal/permit"
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/store"
+	"github.com/sheringfords/seigo/internal/testintent"
 )
 
 type rbacEnv struct {
@@ -78,7 +79,7 @@ func (e *rbacEnv) do(t *testing.T, method, path, token string, body any) (int, m
 	req, _ := http.NewRequest(method, e.ts.URL+path, rd)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+token)
-	resp, err := e.ts.Client().Do(req)
+	resp, err := testintent.Do(e.ts.Client(), req)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -91,7 +92,7 @@ func (e *rbacEnv) do(t *testing.T, method, path, token string, body any) (int, m
 // submit creates one AWAITING_APPROVAL run as agentToken and returns its ID.
 func (e *rbacEnv) submit(t *testing.T, agentToken, order string) string {
 	t.Helper()
-	return e.submitKeyed(t, agentToken, order, "")
+	return e.submitKeyed(t, agentToken, order, "refund-of-"+order)
 }
 
 // submitKeyed submits with an explicit idempotency key, so two runs can
@@ -102,10 +103,8 @@ func (e *rbacEnv) submitKeyed(t *testing.T, agentToken, order, key string) strin
 	req, _ := http.NewRequest(http.MethodPost, e.ts.URL+"/proxy/payments/refunds", strings.NewReader(`{"order":"`+order+`","amount":5}`))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+agentToken)
-	if key != "" {
-		req.Header.Set("Idempotency-Key", key)
-	}
-	if resp, err := e.ts.Client().Do(req); err == nil {
+	req.Header.Set("Idempotency-Key", key)
+	if resp, err := testintent.Do(e.ts.Client(), req); err == nil {
 		_ = resp.Body.Close()
 	}
 	after, _ := e.s.store.ListRuns(context.Background(), 1000)
@@ -125,7 +124,7 @@ func (e *rbacEnv) submitNoFatal(agentToken, order string) string {
 	req, _ := http.NewRequest(http.MethodPost, e.ts.URL+"/proxy/payments/refunds", strings.NewReader(`{"order":"`+order+`","amount":5}`))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+agentToken)
-	resp, err := e.ts.Client().Do(req)
+	resp, err := testintent.Do(e.ts.Client(), req)
 	if err != nil {
 		return ""
 	}
@@ -355,7 +354,7 @@ func TestOperatorRBAC_EventStreamIsTenantScoped(t *testing.T) {
 		defer cancel()
 		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, e.ts.URL+"/v1/events", nil)
 		req.Header.Set("Authorization", "Bearer "+tok)
-		resp, err := e.ts.Client().Do(req)
+		resp, err := testintent.Do(e.ts.Client(), req)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -408,7 +407,7 @@ func TestForeignKeySaysNothingAboutTheRun(t *testing.T) {
 				req.Header.Set("Content-Type", "application/json")
 				req.Header.Set("Authorization", "Bearer t-acme-agent")
 				req.Header.Set("Idempotency-Key", "key-1")
-				resp, err := e.ts.Client().Do(req)
+				resp, err := testintent.Do(e.ts.Client(), req)
 				if err != nil {
 					t.Fatal(err)
 				}

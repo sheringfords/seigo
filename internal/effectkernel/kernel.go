@@ -27,6 +27,7 @@ package effectkernel
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"sync"
 	"time"
@@ -326,6 +327,14 @@ func (k *Kernel) Submit(ctx context.Context, p *Proposal) Outcome {
 	}
 	// Evidence before effect: the run and its first signed event commit together.
 	run, created, err := k.Store.CreateRunWithEventIfNotExists(ctx, k.Identity, p.Run, store.AdmittedEvent(p.Run, p.AdmittedBy))
+	if errors.Is(err, store.ErrIntentScopeEnded) {
+		// Another caller began a new scope after this one had looked. There is no row. The
+		// same call again finds the scope that is in force.
+		none := p.Run
+		none.ID, none.State = "", ""
+		return Outcome{Kind: Refused, Run: none, Terms: p.Call.Terms(p.Run),
+			Refusal: &admission.Refusal{Code: "operation_conflict", Detail: "the time scope of this call ended while the call was being admitted, and nothing was sent"}}
+	}
 	if err != nil {
 		unknown := p.Run // whether the row is there, so nobody is told its ID
 		unknown.ID = ""

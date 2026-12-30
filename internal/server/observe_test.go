@@ -110,7 +110,7 @@ func TestMetricsAndLogOfTheGate(t *testing.T) {
 	s := v07Server(t, Options{Store: f, Logger: logger, Auth: AuthConfig{AgentTokens: map[string]string{"agent-test-token": "worker"},
 		OperatorTokens: map[string]string{"operator-test-token": "supervisor"}, MetricsToken: metricsToken},
 		Config: &config.Config{Version: 1, Targets: map[string]config.TargetConfig{
-			"pay":  {BaseURL: up.URL, Policy: &config.PolicyConfig{Default: config.DefaultAllow}},
+			"pay":  {BaseURL: up.URL, AtomicErrors: true, Policy: &config.PolicyConfig{Default: config.DefaultAllow}},
 			"ask":  {BaseURL: up.URL, Policy: &config.PolicyConfig{Default: config.DefaultRequireApproval}},
 			"none": {BaseURL: up.URL, Policy: &config.PolicyConfig{Default: config.DefaultDeny}}}}})
 	ts := httptest.NewServer(s)

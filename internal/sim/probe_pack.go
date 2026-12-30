@@ -30,7 +30,9 @@ max_body_bytes: %d
 
 func simPackDriver(client *http.Client, mutant string) (reconcile.Driver, error) {
 	if mutant == "status_probe" {
-		return &reconcile.HTTPDriver{URL: "https://dst-target.internal/v1/operations?reference={{.idempotency_key}}", Client: client}, nil
+		// It asks for a field that every answer has, and not for the operation.
+		return &reconcile.HTTPDriver{URL: "https://dst-target.internal/v1/operations?reference={{.idempotency_key}}", JSONField: "has_more", JSONEquals: "false",
+			AbsentStatus: []int{http.StatusNotFound}, Client: client}, nil
 	}
 	p, err := reconcile.ParseProbePack([]byte(simPack))
 	if err != nil {

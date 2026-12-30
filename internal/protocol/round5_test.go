@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -231,99 +232,34 @@ func TestIdempotencyKeyHeaderPrecedence(t *testing.T) {
 	}
 }
 
-func TestResolveKeyLegacyCompatibility(t *testing.T) {
-	ctx := context.Background()
+// Runs of versions before v1 are found under the key that those gave to the same call.
+func TestLegacyKeys(t *testing.T) {
 	in := keyIn()
-	canonical := mustKey(t, in)
-	legacyMCP, err := identity.ForMCPTool("stripe", "refund", in.Arguments)
+	mcp, err := identity.ForMCPTool("stripe", "refund", in.Arguments)
 	if err != nil {
 		t.Fatal(err)
 	}
-	legacy, err := protocol.LegacyKeys(in)
-	if err != nil || len(legacy) != 1 || legacy[0] != legacyMCP {
-		t.Fatalf("LegacyKeys = %v, %v (want %s)", legacy, err, legacyMCP)
-	}
-
-	store := func(keys ...string) func(context.Context, string) (bool, error) {
-		set := map[string]bool{}
-		for _, k := range keys {
-			set[k] = true
+	named, _ := identity.ForMCPTool("payments-mcp", "refund", in.Arguments)
+	action, _ := identity.ForAction("deploy", map[string]string{"env": "prod"})
+	withResource, scoped, second, later := in, in, in, in
+	withResource.ResourceKey, scoped.LegacyScope, second.Occurrence, later.Scope = "db:ledger:row-9", "payments-mcp", 2, 2
+	for name, c := range map[string]struct {
+		in   protocol.KeyInput
+		want []string
+	}{
+		"tool": {in, []string{mcp}}, "resource key": {withResource, []string{mcp}}, "scope": {scoped, []string{named}},
+		"second occurrence": {second, nil}, "second time scope": {later, nil},
+		"action": {protocol.KeyInput{Principal: "ops", Target: "local", Tool: "deploy", ActionInputs: map[string]string{"env": "prod"}}, []string{action}},
+	} {
+		if got, err := protocol.LegacyKeys(c.in); err != nil || !slices.Equal(got, c.want) {
+			t.Errorf("%s: %v %v, want %v", name, got, err, c.want)
 		}
-		return func(_ context.Context, k string) (bool, error) { return set[k], nil }
 	}
-
-	// Fresh effect: canonical key, nothing existing.
-	res, err := protocol.ResolveKey(ctx, in, store())
-	if err != nil || res.Key != canonical || res.Legacy || res.Existing {
-		t.Fatalf("fresh: %+v %v", res, err)
+	first := in
+	first.Scope = 1
+	if mustKey(t, first) != mustKey(t, in) || mustKey(t, later) == mustKey(t, in) || mustKey(t, later) == mustKey(t, second) {
+		t.Error("the key does not tell the time scopes apart")
 	}
-	// A run created before the upgrade is found under its legacy key.
-	res, err = protocol.ResolveKey(ctx, in, store(legacyMCP))
-	if err != nil || res.Key != legacyMCP || !res.Legacy || !res.Existing || res.Canonical != canonical {
-		t.Fatalf("legacy: %+v %v", res, err)
-	}
-	// ... even when the retry adds an agent-supplied resource key.
-	withRes := in
-	withRes.ResourceKey = "db:ledger:row-9"
-	if res2, _ := protocol.ResolveKey(ctx, withRes, store(legacyMCP)); res2 != res {
-		t.Fatalf("resource key changed resolution: %+v vs %+v", res2, res)
-	}
-	// Canonical wins when both exist.
-	res, err = protocol.ResolveKey(ctx, in, store(legacyMCP, canonical))
-	if err != nil || res.Key != canonical || res.Legacy || !res.Existing {
-		t.Fatalf("both: %+v %v", res, err)
-	}
-	// Legacy scope override (pre-v1 MCP server name differed from target).
-	scoped := in
-	scoped.LegacyScope = "payments-mcp"
-	oldScoped, _ := identity.ForMCPTool("payments-mcp", "refund", in.Arguments)
-	if res, _ := protocol.ResolveKey(ctx, scoped, store(oldScoped)); res.Key != oldScoped || !res.Legacy {
-		t.Fatalf("legacy scope: %+v", res)
-	}
-	// CLI/engine actions resolve identity.ForAction keys.
-	act := protocol.KeyInput{Principal: "ops", Target: "local", Tool: "deploy", ActionInputs: map[string]string{"env": "prod"}}
-	oldAct, _ := identity.ForAction("deploy", map[string]string{"env": "prod"})
-	if res, _ := protocol.ResolveKey(ctx, act, store(oldAct)); res.Key != oldAct || !res.Legacy {
-		t.Fatalf("legacy action: %+v", res)
-	}
-	// v0 stored X-Seigo-Key verbatim.
-	exp := protocol.KeyInput{Principal: "p", Target: "stripe", Tool: "refund", ExplicitKey: "pay-001"}
-	if res, _ := protocol.ResolveKey(ctx, exp, store("pay-001")); res.Key != "pay-001" || !res.Legacy {
-		t.Fatalf("legacy explicit: %+v", res)
-	}
-	// Lookup failures fail closed at every stage.
-	boom := errors.New("db down")
-	calls := 0
-	failSecond := func(context.Context, string) (bool, error) {
-		calls++
-		if calls == 2 {
-			return false, boom
-		}
-		return false, nil
-	}
-	if _, err := protocol.ResolveKey(ctx, in, failSecond); !errors.Is(err, boom) {
-		t.Fatalf("legacy lookup error swallowed: %v", err)
-	}
-	if _, err := protocol.ResolveKey(ctx, in, func(context.Context, string) (bool, error) { return false, boom }); !errors.Is(err, boom) {
-		t.Fatalf("canonical lookup error swallowed: %v", err)
-	}
-}
-
-func TestResolveKeyConcurrent(t *testing.T) {
-	in := keyIn()
-	want := mustKey(t, in)
-	var wg sync.WaitGroup
-	for range 16 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			res, err := protocol.ResolveKey(context.Background(), in, func(context.Context, string) (bool, error) { return false, nil })
-			if err != nil || res.Key != want {
-				t.Error(res, err)
-			}
-		}()
-	}
-	wg.Wait()
 }
 
 // --- B2-M2 / B2-M3: HTTP descriptors ---------------------------------------

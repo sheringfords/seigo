@@ -323,6 +323,10 @@ class AsyncSeigoClient:
         *,
         key: Optional[str] = None,
     ) -> Dict[str, Any]:
+        """Send one write. ``key`` names it: a retry sends the same key, a second write
+        another one. A call without a key is refused, unless the server declares
+        ``effect_identity`` for the target. Then a repeat raises ``SeigoError`` with the
+        code ``duplicate_call`` and the first answer in ``payload``."""
         headers: Dict[str, str] = {}
         if key:
             headers["X-Seigo-Key"] = key
@@ -464,13 +468,17 @@ class AsyncSeigoClient:
         detail = now.get("detail") or now.get("reason") or code
         raise kind(f"{text}: {detail}" if detail else text, status=status, run_id=now.get("run_id"), payload=now) from cause
 
-    def guard(self, target: str, path: str):
-        """Decorator middleware that routes an async tool's returned payload through Seigo."""
+    def guard(self, target: str, path: str, key: Optional[Callable[..., str]] = None):
+        """Decorator that sends the payload an async tool returns through Seigo.
+
+        ``key`` gets the arguments of the tool and returns the name of this one write, such
+        as an order number. Without it the server has to declare ``effect_identity`` for
+        the target, or it refuses the call."""
         def decorator(fn: Callable[..., Awaitable[Dict[str, Any]]]):
             @wraps(fn)
             async def wrapper(*args: Any, **kwargs: Any) -> Dict[str, Any]:
                 payload = await fn(*args, **kwargs)
-                return await self.proxy_post(target, path, payload)
+                return await self.proxy_post(target, path, payload, key=key(*args, **kwargs) if key else None)
             return wrapper
         return decorator
 

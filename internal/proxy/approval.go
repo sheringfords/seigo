@@ -11,7 +11,6 @@ import (
 	"github.com/sheringfords/seigo/internal/feedback"
 	"github.com/sheringfords/seigo/internal/guard"
 	"github.com/sheringfords/seigo/internal/policy"
-	"github.com/sheringfords/seigo/internal/protocol"
 	"github.com/sheringfords/seigo/internal/store"
 )
 
@@ -76,31 +75,20 @@ func (p *Proxy) replayFailed(reqID json.RawMessage, run store.RunRecord, params 
 // gateNewCall refuses a call that must not become a new run: a tool that the
 // downstream server does not have, or a repeated intent whose previous
 // occurrence is not settled.
-func (p *Proxy) gateNewCall(ctx context.Context, reqID json.RawMessage, in protocol.KeyInput) *rpcMessage {
+func (p *Proxy) gateNewCall(ctx context.Context, reqID json.RawMessage, params toolCallParams, previous *store.RunRecord) *rpcMessage {
 	fail := func(body map[string]any) *rpcMessage {
 		m := toolErrorResponse(reqID, body)
 		return &m
 	}
-	gone, err := admission.ToolVanished(ctx, p.store, admission.StdioTarget(p.scope), in.Tool)
+	gone, err := admission.ToolVanished(ctx, p.store, admission.StdioTarget(p.scope), params.Name)
 	if err != nil {
 		return fail(map[string]any{"error": err.Error()})
 	}
 	if gone {
 		return fail(map[string]any{"error": feedback.CodeUnknownTool})
 	}
-	if in.Occurrence <= 1 {
+	if params.occurrence <= 1 {
 		return nil
-	}
-	in.Occurrence--
-	previousKey, err := protocol.ResolveKey(ctx, in, p.runExists)
-	if err != nil {
-		return fail(map[string]any{"error": err.Error()})
-	}
-	previous, err := p.store.GetRunByIdempotencyKey(ctx, previousKey.Key)
-	if errors.Is(err, store.ErrNotFound) {
-		previous = nil
-	} else if err != nil {
-		return fail(map[string]any{"error": err.Error()})
 	}
 	if previous != nil {
 		if err := p.kernel().Recover(ctx, previous); err != nil {
@@ -127,6 +115,18 @@ func rpcFault(id json.RawMessage, code int, message string) rpcMessage {
 func toolErrorResponse(id json.RawMessage, payload map[string]any) rpcMessage {
 	const internalError = 500
 	return rpcMessage{JSONRPC: "2.0", ID: id, Result: feedback.Read(internalError, "", payload).ToolResult("")}
+}
+
+// duplicateResponse answers a call without a key of its own whose equal was made
+// already. The caller may mean a second effect, so it does not get the old answer as if
+// it were the answer to this call.
+func duplicateResponse(id json.RawMessage, run store.RunRecord) rpcMessage {
+	extra := ""
+	if run.TargetOutput != "" {
+		extra = "The target answered then: " + run.TargetOutput
+	}
+	e := feedback.Read(409, run.State, map[string]any{"error": feedback.CodeDuplicateCall, "duplicate_of": run.ID, "run_id": run.ID, "operation_key": run.IdempotencyKey})
+	return rpcMessage{JSONRPC: "2.0", ID: id, Result: e.ToolResult(extra)}
 }
 
 // toolDoneResponse says that a call was already done, with what is known of its

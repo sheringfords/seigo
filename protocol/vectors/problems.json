@@ -494,6 +494,148 @@
       "kind": "uncertain"
     },
     {
+      "name": "the target answers 422 and may have done a part",
+      "status": 502,
+      "headers": {
+        "Content-Type": "application/problem+json",
+        "X-Seigo-Run-Id": "run_1",
+        "X-Seigo-State": "UNCERTAIN",
+        "X-Seigo-Status": "502"
+      },
+      "body": {
+        "code": "uncertain_outcome",
+        "detail": "What was wrong.",
+        "directive": "do_not_retry_outcome_unknown",
+        "error": "uncertain_outcome",
+        "message": "The call was sent and its outcome is unknown: it may have taken effect. Do not repeat it in any form and do not assume that it failed. Tell the user.",
+        "operation_key": "key",
+        "outcome": "uncertain",
+        "retryable": false,
+        "run_id": "run_1",
+        "state": "UNCERTAIN",
+        "status": 502,
+        "title": "Uncertain outcome",
+        "type": "https://seigo.dev/problems/uncertain-outcome",
+        "upstream_status": 422
+      },
+      "kind": "uncertain"
+    },
+    {
+      "name": "a write without a key",
+      "status": 428,
+      "headers": {
+        "Content-Type": "application/problem+json",
+        "X-Seigo-Status": "428"
+      },
+      "body": {
+        "code": "intent_key_required",
+        "detail": "What was wrong.",
+        "directive": "fix_call",
+        "error": "intent_key_required",
+        "message": "This write names no intent, so a repeat could not be told from a second one. Nothing was sent. Send it with a key of its own: the header X-Seigo-Key, or io.seigo/intent-key in _meta of a tools/call. If you cannot, tell the user: an operator can declare effect_identity.",
+        "outcome": "refused",
+        "retryable": false,
+        "status": 428,
+        "title": "Intent key required",
+        "type": "https://seigo.dev/problems/intent-key-required"
+      },
+      "kind": "refused"
+    },
+    {
+      "name": "a write that is told by its fields",
+      "status": 200,
+      "headers": {
+        "Content-Type": "application/json",
+        "X-Seigo-Answered-By": "target",
+        "X-Seigo-Run-Id": "run_1",
+        "X-Seigo-State": "REPORTED_SUCCESS"
+      },
+      "body": {
+        "ok": true
+      },
+      "kind": ""
+    },
+    {
+      "name": "the same write again",
+      "status": 409,
+      "headers": {
+        "Content-Type": "application/problem+json",
+        "X-Seigo-Run-Id": "run_1",
+        "X-Seigo-State": "REPORTED_SUCCESS",
+        "X-Seigo-Status": "409"
+      },
+      "body": {
+        "code": "duplicate_call",
+        "detail": "What was wrong.",
+        "directive": "done",
+        "duplicate_of": "run_1",
+        "error": "duplicate_call",
+        "first_called_at": "2026-01-02T03:04:05Z",
+        "message": "The same call was made already, and it was not sent again. Use the answer that it got then. Do not change the call to send it again. If a second effect is wanted, tell the user: it needs an intent key of its own.",
+        "operation_key": "key",
+        "original_response": {
+          "ok": true
+        },
+        "original_status": 200,
+        "outcome": "done",
+        "retryable": false,
+        "run_id": "run_1",
+        "state": "REPORTED_SUCCESS",
+        "status": 409,
+        "title": "Duplicate call",
+        "type": "https://seigo.dev/problems/duplicate-call"
+      },
+      "kind": "other"
+    },
+    {
+      "name": "a write that fails",
+      "status": 422,
+      "headers": {
+        "Content-Type": "application/json",
+        "X-Seigo-Answered-By": "target",
+        "X-Seigo-Run-Id": "run_1",
+        "X-Seigo-State": "FAILED"
+      },
+      "body": {
+        "detail": "the target says so",
+        "error": "conflict"
+      },
+      "kind": "other"
+    },
+    {
+      "name": "the failed write again",
+      "status": 409,
+      "headers": {
+        "Content-Type": "application/problem+json",
+        "X-Seigo-Run-Id": "run_1",
+        "X-Seigo-State": "FAILED",
+        "X-Seigo-Status": "409"
+      },
+      "body": {
+        "code": "duplicate_call",
+        "detail": "What was wrong.",
+        "directive": "failed",
+        "duplicate_of": "run_1",
+        "error": "duplicate_call",
+        "first_called_at": "2026-01-02T03:04:05Z",
+        "message": "The same call was made already, and it was not sent again. Use the answer that it got then. Do not change the call to send it again. If a second effect is wanted, tell the user: it needs an intent key of its own.",
+        "operation_key": "key",
+        "original_response": {
+          "detail": "the target says so",
+          "error": "conflict"
+        },
+        "original_status": 422,
+        "outcome": "failed",
+        "retryable": false,
+        "run_id": "run_1",
+        "state": "FAILED",
+        "status": 409,
+        "title": "Duplicate call",
+        "type": "https://seigo.dev/problems/duplicate-call"
+      },
+      "kind": "failed"
+    },
+    {
       "name": "the target drops the call",
       "status": 502,
       "headers": {

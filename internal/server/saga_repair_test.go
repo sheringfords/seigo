@@ -23,6 +23,7 @@ import (
 	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/store"
+	"github.com/sheringfords/seigo/internal/testintent"
 	"github.com/sheringfords/seigo/internal/tx"
 )
 
@@ -79,7 +80,7 @@ func (e *sagaEnv) begin(t *testing.T, txID string) {
 		req, _ := http.NewRequest("POST", e.ts.URL+"/proxy/plain/"+txID+"/"+st[0], strings.NewReader(`{}`))
 		req.Header.Set("Authorization", "Bearer agent")
 		req.Header.Set("Content-Type", "application/json")
-		resp, err := e.ts.Client().Do(req)
+		resp, err := testintent.Do(e.ts.Client(), req)
 		if err != nil {
 			t.Fatal(err)
 		}

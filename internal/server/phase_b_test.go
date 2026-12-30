@@ -28,6 +28,7 @@ import (
 	"github.com/sheringfords/seigo/internal/feedback"
 	"github.com/sheringfords/seigo/internal/memory"
 	"github.com/sheringfords/seigo/internal/store"
+	"github.com/sheringfords/seigo/internal/testintent"
 )
 
 type phaseBEnv struct {
@@ -73,7 +74,7 @@ func (e *phaseBEnv) req(t *testing.T, method, path, token string, body string, h
 	for k, v := range hdr {
 		r.Header.Set(k, v)
 	}
-	resp, err := e.ts.Client().Do(r)
+	resp, err := testintent.Do(e.ts.Client(), r)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -477,7 +478,7 @@ func TestPhaseBAbandonedEpochMemoryExcluded(t *testing.T) {
 	query := func() string {
 		r, _ := http.NewRequest(http.MethodGet, e.ts.URL+"/v1/memory/query", nil)
 		r.Header.Set("Authorization", "Bearer operator-test-token")
-		resp, err := e.ts.Client().Do(r)
+		resp, err := testintent.Do(e.ts.Client(), r)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -489,7 +490,7 @@ func TestPhaseBAbandonedEpochMemoryExcluded(t *testing.T) {
 	retrieve := func(session string, ep int, branch string) (int, string) {
 		r, _ := http.NewRequest(http.MethodGet, e.ts.URL+"/v1/memory/retrieve?session_id="+session+"&epoch="+strconv.Itoa(ep)+"&branch_id="+branch, nil)
 		r.Header.Set("Authorization", "Bearer operator-test-token")
-		resp, err := e.ts.Client().Do(r)
+		resp, err := testintent.Do(e.ts.Client(), r)
 		if err != nil {
 			t.Fatal(err)
 		}

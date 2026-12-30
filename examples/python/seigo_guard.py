@@ -15,6 +15,10 @@ class SeigoUncertainError(RuntimeError):
     """Raised when an action enters UNCERTAIN or blocks blind replay (exit 3)."""
 
 
+class SeigoDuplicateError(RuntimeError):
+    """Raised when an equal call without a key was already done (exit 5). Nothing was done again."""
+
+
 class SeigoApprovalRequiredError(RuntimeError):
     """Raised when an action awaits human approval or is in flight (exit 4)."""
 
@@ -40,9 +44,11 @@ def run_guarded(
 ) -> SeigoResult:
     """Invoke a configured Seigo action.
 
-    - Omit `key` to let Seigo auto-derive the canonical SHA-256 operation identity.
+    - `key` names the intent: the same one for each attempt, a new one for each new intent.
+      Without it the action needs `effect_identity` in seigo.yaml, and Seigo refuses it otherwise.
     - Raises `SeigoUncertainError` on exit 3 (uncertain / blind replay blocked).
     - Raises `SeigoApprovalRequiredError` on exit 4 (approval pending / in-flight).
+    - Raises `SeigoDuplicateError` on exit 5 (an equal call without a key was already done).
     """
     cmd = [seigo_bin, "run", action]
     if key:
@@ -78,6 +84,8 @@ def run_guarded(
         raise SeigoUncertainError(proc.stderr.strip() or proc.stdout.strip())
     if proc.returncode == 4:
         raise SeigoApprovalRequiredError(proc.stdout.strip() or proc.stderr.strip())
+    if proc.returncode == 5:
+        raise SeigoDuplicateError(proc.stdout.strip() or proc.stderr.strip())
     raise RuntimeError(f"seigo run failed (exit {proc.returncode}): {proc.stderr.strip() or proc.stdout.strip()}")
 
 

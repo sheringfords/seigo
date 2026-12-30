@@ -193,40 +193,39 @@ func (p *restSurface) Propose(ctx context.Context) *effectkernel.Proposal {
 		return nil
 	}
 
-	// RFC-006: resolve explicit key (X-Seigo-Key / Idempotency-Key must agree) and
-	// namespace by (principal, target) when auth is enforced so principals never collide.
-	explicitKey := strings.TrimSpace(r.Header.Get("X-Seigo-Key"))
-	idemHdr := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
-	if explicitKey != "" && idemHdr != "" && explicitKey != idemHdr {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "conflicting X-Seigo-Key and Idempotency-Key headers"})
+	// RFC-006: the caller names its intent, or the operator said how to tell one from
+	// the call.
+	explicitKey, err := callerKey(r.Header)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return nil
 	}
-	if explicitKey == "" {
-		explicitKey = idemHdr
-	}
-	var opKey, legacyKey string
-	derived := explicitKey == ""
+	tenantID, scopedKey := s.tenantFromRequest(r), ""
+	var scope *store.IntentScope
 	if explicitKey != "" {
-		if opKey, err = boundExplicitKey(principal, targetName, explicitKey); err != nil {
+		key, err := boundExplicitKey(principal, targetName, explicitKey)
+		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": fmt.Sprintf("invalid explicit key: %v", err)})
 			return nil
 		}
+		scopedKey = scopedIdempotencyKey(tenantID, key)
 	} else {
-		// RFC-006 derived key: sk1_ CanonicalKey over (principal, target,
-		// "METHOD /path?query", {"body": ...}); the pre-v0.8 fingerprint
-		// is kept only to find runs admitted before the upgrade.
-		in, kerr := restDerivedKeyInput(principal, targetName, r.Method, opPath, bodyBytes, request.Form, stripeAccount)
-		if kerr == nil {
-			opKey, kerr = protocol.CanonicalKey(in)
+		in, err := restDerivedKeyInput(principal, targetName, r.Method, opPath, bodyBytes, request.Form, stripeAccount)
+		legacyKey := ""
+		// Versions before v0.8 refused forms and sent no account.
+		if err == nil && request.Form == "" && stripeAccount == "" {
+			legacyKey, err = identity.Fingerprint("http:"+targetName, r.Method+" "+opPath, bodyBytes)
 		}
-		// Those versions refused forms and sent no account.
-		if kerr == nil && request.Form == "" && stripeAccount == "" {
-			legacyKey, kerr = identity.Fingerprint("http:"+targetName, r.Method+" "+opPath, bodyBytes)
-		}
-		if kerr != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": fmt.Sprintf("compute operation identity: %v", kerr)})
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": fmt.Sprintf("compute operation identity: %v", err)})
 			return nil
 		}
+		intent, err := s.derivedIntent(ctx, tenantID, principal, in, legacyKey, target.IdentityFor("", r.Method, cleanPath))
+		if err != nil {
+			s.writeNoIntent(w, err)
+			return nil
+		}
+		scopedKey, scope, p.call.derived = intent.Key, intent.Scope, true
 	}
 
 	inputs := map[string]string{
@@ -262,14 +261,6 @@ func (p *restSurface) Propose(ctx context.Context) *effectkernel.Proposal {
 		s.internalError(w, "hash the request", err, nil)
 		return nil
 	}
-	tenantID := s.tenantFromRequest(r)
-	scopedKey := scopedIdempotencyKey(tenantID, opKey)
-	if derived {
-		if scopedKey, err = s.resolveDerivedKey(ctx, tenantID, principal, opKey, legacyKey); err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "idempotency key lookup failed"})
-			return nil
-		}
-	}
 	// T12: a business intent identity binds once to the first operation key.
 	// Re-planning the same business action under a fresh key is refused,
 	// across retries, restarts and memory-epoch rollback.
@@ -299,7 +290,7 @@ func (p *restSurface) Propose(ctx context.Context) *effectkernel.Proposal {
 	}
 
 	return p.proposal(store.RunRecord{
-		ActionName: actionName, IdempotencyKey: scopedKey, Inputs: inputs, InputHash: descriptorHash, SemanticSnapshot: snapshot,
+		ActionName: actionName, IdempotencyKey: scopedKey, Scope: scope, Inputs: inputs, InputHash: descriptorHash, SemanticSnapshot: snapshot,
 		CommandRendered: r.Method + " " + proof.RedactTextSecrets(upstreamURL),
 	}, gc.req, "http-proxy", "idempotency key already used for a different target, path, query, or body", func(run store.RunRecord) bool {
 		// A shadow call is verified for one address and content type.

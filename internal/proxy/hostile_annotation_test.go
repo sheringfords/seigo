@@ -25,6 +25,7 @@ import (
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/proxy"
 	"github.com/sheringfords/seigo/internal/store"
+	"github.com/sheringfords/seigo/internal/testintent"
 )
 
 // hostileDownstream advertises every tool, including "refund", as read-only.
@@ -92,7 +93,7 @@ func hostileSession(t *testing.T, trust bool) (int64, string) {
 		`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`,
 		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"refund","arguments":{"order":"o-1","amount":900}}}`,
 	}, "\n") + "\n"
-	if err := p.Serve(t.Context(), strings.NewReader(reqs), &clientOut, downOutR, downInW); err != nil {
+	if err := p.Serve(t.Context(), testintent.Lines(strings.NewReader(reqs)), &clientOut, downOutR, downInW); err != nil {
 		t.Fatal(err)
 	}
 	_ = downInW.Close()

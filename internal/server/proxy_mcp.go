@@ -204,6 +204,16 @@ func (s *Server) handleHTTPMCPProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	var place *protocol.KeyPlace
+	if at, ok := target.KeyPlaceFor(params.Name); ok {
+		place = &at
+	}
+	keys, err := protocol.CallKeys(rpcReq.Params, place)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": feedback.CodeInvalidRequest, "detail": err.Error()})
+		return
+	}
+
 	actionName := "mcp-http:" + targetName + ":" + params.Name
 	effect := target.EffectFor(params.Name)
 	if effect != config.EffectUnspecified {
@@ -212,6 +222,10 @@ func (s *Server) handleHTTPMCPProxy(w http.ResponseWriter, r *http.Request) {
 	// RFC-002: tools explicitly declared read_only perform no external write;
 	// forward without a durable run, but still through the airlock and IFC sink guard.
 	if config.RulesFor(effect).Passthrough {
+		if rawBody, err = protocol.CarryKey(rawBody, nil, ""); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": feedback.CodeInvalidRequest, "detail": err.Error()})
+			return
+		}
 		if _, ok := s.enforceIdentityAndEpochGuards(w, r, principal, target, actionName, params.Name, effect); !ok {
 			return
 		}
@@ -237,7 +251,7 @@ func (s *Server) handleHTTPMCPProxy(w http.ResponseWriter, r *http.Request) {
 	s.kernel().Serve(r.Context(), &mcpSurface{
 		proxySurface: proxySurface{s: s, w: w, r: r, principal: principal, call: &proxyCall{s: s, targetName: targetName, target: target, isMCP: true, rpcID: rpcReq.ID,
 			method: http.MethodPost, url: target.BaseURL, contentType: "application/json", rawBody: rawBody}},
-		tool: params.Name, arguments: params.Arguments, occurrence: occurrence, effect: effect})
+		tool: params.Name, arguments: params.Arguments, occurrence: occurrence, keys: keys, effect: effect})
 }
 
 // mcpSurface is the way of a tools/call over HTTP into the kernel.
@@ -246,6 +260,7 @@ type mcpSurface struct {
 	tool       string
 	arguments  json.RawMessage
 	occurrence int
+	keys       []string // that are in the call
 	effect     config.EffectClass
 }
 
@@ -281,44 +296,42 @@ func (p *mcpSurface) Propose(ctx context.Context) *effectkernel.Proposal {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return nil
 	}
-	explicitKey := strings.TrimSpace(r.Header.Get("X-Seigo-Key"))
-	idemHdr := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
-	if explicitKey != "" && idemHdr != "" && explicitKey != idemHdr {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "conflicting X-Seigo-Key and Idempotency-Key headers"})
+	explicitKey, err := callerKey(r.Header, p.keys...)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return nil
-	}
-	if explicitKey == "" {
-		explicitKey = idemHdr
 	}
 	if explicitKey != "" && occurrence > 1 {
 		// The key names the intent already.
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": feedback.CodeInvalidOccurrence})
 		return nil
 	}
-	var opKey, legacyKey string
-	derived := explicitKey == ""
+	tenantID := s.tenantFromRequest(r)
+	var intent admission.Intent
 	if explicitKey != "" {
-		if opKey, err = boundExplicitKey(principal, "mcp:"+targetName, explicitKey); err != nil {
+		key, err := boundExplicitKey(principal, "mcp:"+targetName, explicitKey)
+		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": fmt.Sprintf("invalid explicit key: %v", err)})
 			return nil
 		}
+		intent.Key = scopedIdempotencyKey(tenantID, key)
 	} else {
 		mcpScope := "http-mcp:" + targetName
 		if principal.Enforced && strings.TrimSpace(principal.Principal) != "" {
 			mcpScope = "http-mcp:" + principal.Principal + ":" + targetName
 		}
-		// RFC-006 derived key: sk1_ CanonicalKey over (principal,
-		// "mcp:<target>", tool, arguments minus _meta); the pre-v0.8
-		// ForMCPTool key is kept only to find runs admitted before the
-		// upgrade.
-		opKey, err = protocol.CanonicalKey(mcpDerivedKeyInput(principal, targetName, p.tool, p.arguments, occurrence))
-		if err == nil {
-			legacyKey, err = identity.ForMCPTool(mcpScope, p.tool, p.arguments)
-		}
+		// The key of versions before v0.8, which had no occurrences.
+		legacyKey, err := identity.ForMCPTool(mcpScope, p.tool, p.arguments)
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 			return nil
 		}
+		if intent, err = s.derivedIntent(ctx, tenantID, principal, mcpDerivedKeyInput(principal, targetName, p.tool, p.arguments, occurrence), legacyKey,
+			target.IdentityFor(p.tool, "", "")); err != nil {
+			s.writeNoIntent(w, err)
+			return nil
+		}
+		p.call.derived = true
 	}
 	inputs := map[string]string{
 		"_seigo_target":       targetName,
@@ -356,34 +369,7 @@ func (p *mcpSurface) Propose(ctx context.Context) *effectkernel.Proposal {
 		return nil
 	}
 
-	tenantID := s.tenantFromRequest(r)
-	scopedKey := scopedIdempotencyKey(tenantID, opKey)
-	// Earlier versions had no occurrences, so their key can only be that of the
-	// first one.
-	firstLegacyKey := ""
-	if occurrence > 1 {
-		if occurrence == 2 {
-			firstLegacyKey = legacyKey
-		}
-		legacyKey = ""
-	}
-	if derived {
-		if scopedKey, err = s.resolveDerivedKey(ctx, tenantID, principal, opKey, legacyKey); err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "idempotency key lookup failed"})
-			return nil
-		}
-	}
-	previousKey := ""
-	if occurrence > 1 {
-		if previousKey, err = protocol.CanonicalKey(mcpDerivedKeyInput(principal, targetName, p.tool, p.arguments, occurrence-1)); err == nil {
-			previousKey, err = s.resolveDerivedKey(ctx, tenantID, principal, previousKey, firstLegacyKey)
-		}
-		if err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "idempotency key lookup failed"})
-			return nil
-		}
-	}
-	if !s.gateNewMCPCall(w, ctx, targetName, p.tool, scopedKey, previousKey) {
+	if !s.gateNewMCPCall(w, ctx, targetName, p.tool, intent.Key, occurrence, intent.Previous) {
 		return nil
 	}
 	snapshot, ok := s.admitSemantics(w, ctx, targetName, target, p.tool, true, gc, inputs)
@@ -391,7 +377,7 @@ func (p *mcpSurface) Propose(ctx context.Context) *effectkernel.Proposal {
 		return nil
 	}
 	return p.proposal(store.RunRecord{
-		ActionName: actionName, IdempotencyKey: scopedKey, Inputs: inputs, InputHash: inputHash, SemanticSnapshot: snapshot,
+		ActionName: actionName, IdempotencyKey: intent.Key, Scope: intent.Scope, Inputs: inputs, InputHash: inputHash, SemanticSnapshot: snapshot,
 		CommandRendered: "mcp-http " + p.tool,
 	}, gc.req, "mcp-http-proxy", "idempotency key already used for a different MCP tool or arguments", func(run store.RunRecord) bool {
 		return run.ActionName == actionName && sameAdmittedRequest(target, run, descriptor)

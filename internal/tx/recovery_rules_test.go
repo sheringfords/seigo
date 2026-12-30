@@ -308,7 +308,7 @@ func TestNoNewKeyInsideTheSettlingWindow(t *testing.T) {
 	}
 	// Reconciled past the engine, as versions before v1.2 did at once.
 	run.State, run.ReconciliationDisposition, run.ReconciledAt = store.StateReconciled, store.DispositionFailed, time.Now().UTC().Format(time.RFC3339Nano)
-	if err := w.st.Reconcile(ctx, w.id, *run, proof.Event{RunID: run.ID, ActionName: run.ActionName, IdempotencyKey: run.IdempotencyKey, EventType: proof.EventReconciled, TimestampUTC: run.ReconciledAt}); err != nil {
+	if err := w.st.Reconcile(ctx, w.id, *run, run.UpdatedAt, proof.Event{RunID: run.ID, ActionName: run.ActionName, IdempotencyKey: run.IdempotencyKey, EventType: proof.EventReconciled, TimestampUTC: run.ReconciledAt}); err != nil {
 		t.Fatal(err)
 	}
 	if rep, err := repair(); err != nil || !slices.Equal(rep.Uncertain, []string{"a"}) {

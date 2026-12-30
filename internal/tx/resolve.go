@@ -274,6 +274,7 @@ func EngineSettler(eng *engine.Engine, txID string) SettleFunc {
 					disposition = engine.DispositionSucceeded
 				}
 				settled, err := eng.Reconcile(ctx, engine.ReconcileRequest{RunID: run.ID, Disposition: disposition, Actor: actor,
+					Generation: run.DispatchGeneration, UpdatedAt: run.UpdatedAt,
 					Reason: fmt.Sprintf("saga %s step %s resolved: %s", txID, step.ID, reason)})
 				if errors.Is(err, engine.ErrNotQuiescent) {
 					return nil, refuse(err, "run %s of the inverse", run.ID)

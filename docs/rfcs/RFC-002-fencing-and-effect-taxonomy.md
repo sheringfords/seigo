@@ -24,7 +24,7 @@ targets:
     base_url: https://payments.internal
     require_approval: true        # a pivot is held whatever is allowed, and allows nothing itself
     effect: pivot                 # irreversible: approval + fence + reconcile required
-    reconcile: { driver: http, url: "https://payments.internal/v1/transfers/{{.idempotency_key}}" }
+    reconcile: { driver: http, url: "https://payments.internal/v1/transfers/{{.idempotency_key}}", json_field: state, json_equals: done, absent_status: [404] }
   search:
     base_url: https://search.internal
     effect: read_only             # only the allowlisted routes below pass through
@@ -33,11 +33,12 @@ targets:
     base_url: https://mcp.tickets.internal/mcp
     policy: { default: allow }    # without a default, what no rule matches is refused
     effect: compensatable
-    reconcile: { driver: http, url: "https://mcp.tickets.internal/v1/ops/{{.idempotency_key}}" }
+    reconcile: { driver: http, url: "https://mcp.tickets.internal/v1/ops/{{.idempotency_key}}", json_field: state, json_equals: done }
     dedupe_retention: 24h         # how long the target remembers an Idempotency-Key
     tool_effects:
       list_tickets: read_only     # MCP tools are read_only only when named here
       close_ticket: idempotent
+    mcp_idempotency: { key: arguments.request_id, supported: true }   # MCP servers do not see headers
 actions:
   refund.issue:
     command: ./ops/refund --charge {{.charge}}
@@ -160,8 +161,9 @@ an operator can most easily misdeclare. Seigo therefore narrows it:
 | `pivot` forces approval | `RequireApproval ∨ pivot` | same | same | same |
 | `pivot` forces fencing | `GuardPolicy.RequireFencing` + default resource | same | same | same |
 | `pivot` blocks absent-retry | `CONFIRMED_ABSENT` keeps the run `UNCERTAIN` and escalates | same | same | same |
-| `idempotent` same-key retry | `UNCERTAIN` re-dispatched once with the same key while inside `dedupe_retention / 2` | same, with `Idempotency-Key` forwarded | same | same |
-| config validation | `compensatable` needs reconcile/verify and `compensate_action`; `pivot` needs reconcile/verify and forbids `compensate_action`; `read_only` needs `reconcile`; `idempotent` needs `dedupe_retention` | `pivot`/`compensatable` targets need `reconcile`; `read_only` needs `read_only_routes`; `idempotent` needs `dedupe_retention` | same | same |
+| `idempotent` same-key retry | `UNCERTAIN` re-dispatched once with the same key while inside `dedupe_retention / 2` | same, with `Idempotency-Key` forwarded | same, with the key inside the `tools/call` | as HTTP MCP |
+| an error of the target | does not apply | `UNCERTAIN`, or `FAILED` with `atomic_errors` | same, also for `isError` and JSON-RPC errors | as HTTP MCP |
+| config validation | `compensatable` needs reconcile/verify and `compensate_action`; `pivot` needs reconcile/verify and forbids `compensate_action`; `read_only` needs `reconcile`; `idempotent` needs `dedupe_retention` | `pivot`/`compensatable` targets need `reconcile`; `read_only` needs `read_only_routes`; `idempotent` needs `dedupe_retention` | same, and `idempotent` needs `mcp_idempotency` | as HTTP MCP |
 
 Every rule is expressed as a pure function, `config.RulesFor(class)` (proxies)
 and `config.ActionRules(class)` (CLI actions). Tests can therefore assert the

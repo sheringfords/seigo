@@ -12,6 +12,7 @@ import (
 	"github.com/sheringfords/seigo/internal/feedback"
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/store"
+	"github.com/sheringfords/seigo/internal/testintent"
 )
 
 // roaming is a store whose client loses its connection when the claim begins.
@@ -39,6 +40,7 @@ func TestDisconnectAroundTheClaim(t *testing.T) {
 			r.Header.Set("Content-Type", "application/json")
 			r.Header.Set("X-Seigo-Key", key)
 			rec := httptest.NewRecorder()
+			testintent.Add(r)
 			w.srv.ServeHTTP(rec, r)
 			code, _ := feedback.Unframe(rec.Header(), rec.Code, rec.Body.Bytes())
 			return code

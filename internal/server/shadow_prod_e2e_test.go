@@ -25,6 +25,7 @@ import (
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/shadow"
 	"github.com/sheringfords/seigo/internal/store"
+	"github.com/sheringfords/seigo/internal/testintent"
 )
 
 // These tests run the real server handlers, kernel, Git, SQLite (and, when
@@ -183,7 +184,7 @@ func newShadowWorld(t *testing.T) *shadowWorld {
 	}}
 	stripe := []config.ShadowAPI{{Target: "stripe", Allow: []string{"POST /v1/refunds"}, MaxCalls: 2, Exclusive: true}}
 	w.cfg = &config.Config{Version: 1,
-		Targets: map[string]config.TargetConfig{"stripe": {BaseURL: w.api.URL, Effect: "idempotent", DedupeRetention: "24h",
+		Targets: map[string]config.TargetConfig{"stripe": {BaseURL: w.api.URL, AtomicErrors: true, Effect: "idempotent", MCPIdempotency: &config.MCPIdempotency{Key: "_meta.idempotency-key", Supported: true}, DedupeRetention: "24h",
 			SecretRefs: []config.SecretRef{{Name: "key", Provider: "env", Ref: "SHADOW_TEST_STRIPE_KEY", Header: "Authorization", Format: "Bearer {{secret}}"}},
 			Policy:     &config.PolicyConfig{Default: config.DefaultAllow, DenyIf: []string{"amount > 5000"}}}},
 		Shadow: &config.ShadowConfig{Apps: map[string]config.ShadowApp{
@@ -275,6 +276,7 @@ func (w *shadowWorld) do(who, method, path, body string, headers ...string) shad
 		r.Header.Set(headers[i], headers[i+1])
 	}
 	rec := httptest.NewRecorder()
+	testintent.Add(r)
 	w.srv.ServeHTTP(rec, r)
 	w.seen.WriteString(rec.Body.String())
 	return parseShadowReply(feedback.Unframe(rec.Header(), rec.Code, rec.Body.Bytes()))
@@ -330,6 +332,7 @@ func (w *shadowWorld) witness(auth, path string) string {
 	r := httptest.NewRequest("GET", path, nil)
 	r.Header.Set("Authorization", auth)
 	rec := httptest.NewRecorder()
+	testintent.Add(r)
 	w.srv.ServeHTTP(rec, r)
 	if s := parseShadowReply(rec.Code, rec.Body.Bytes()).Sess; s != nil && s.Witness != nil {
 		return s.Witness.Signature
@@ -782,6 +785,7 @@ func TestShadowConcurrentPromotions(t *testing.T) {
 			r.Header.Set("Authorization", "Bearer "+shadowTokens["steward"])
 			r.Header.Set("X-Seigo-Seen-Witness", seen)
 			rec := httptest.NewRecorder()
+			testintent.Add(r)
 			w.srv.ServeHTTP(rec, r)
 			codes[i] = rec.Code
 		}()
@@ -816,6 +820,16 @@ func TestShadowAPIOutcomes(t *testing.T) {
 		}
 		if err := rc.Verify(w.opts.Identity.PublicKey); err != nil {
 			t.Fatal(err)
+		}
+	})
+	t.Run("refused, and it may have applied a part", func(t *testing.T) {
+		w := newShadowWorld(t)
+		stripe := w.cfg.Targets["stripe"]
+		stripe.AtomicErrors = false
+		w.cfg.Targets["stripe"] = stripe
+		w.api.status = func(int) int { return 400 }
+		if r := w.act("steward", two(w), "promote"); r.code != 409 || r.Err != "promotion_incomplete" || w.api.count() != 1 {
+			t.Fatalf("%d %s after %d requests", r.code, r.raw, w.api.count())
 		}
 	})
 	t.Run("answer lost", func(t *testing.T) { // the kernel, not the promotion, decides about the retry

@@ -45,6 +45,7 @@ func TestHTTPDriverVerdictsAndDispatchHeader(t *testing.T) {
 		JSONField:        "job.state",
 		JSONEquals:       "applied",
 		JSONAbsentEquals: "not_started",
+		AbsentStatus:     []int{http.StatusNotFound},
 		Timeout:          100 * time.Millisecond,
 	}
 
@@ -211,7 +212,7 @@ func TestProbeURLRenderingRejectsSteering(t *testing.T) {
 	}))
 	defer srv.Close()
 	for _, tmpl := range []string{"/charges/{{.id}}", "/charges/{{printf \"%s\" .id}}", "/charges/{{.id | html}}"} {
-		drv, err := reconcile.FromConfig(&config.ReconcileConfig{Driver: "http", URL: srv.URL + tmpl, ProbeInputs: []string{"id"}})
+		drv, err := reconcile.FromConfig(&config.ReconcileConfig{Driver: "http", JSONField: "status", JSONEquals: "committed", AbsentStatus: []int{404}, URL: srv.URL + tmpl, ProbeInputs: []string{"id"}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -236,7 +237,7 @@ func TestProbeDoesNotFollowRedirects(t *testing.T) {
 	}))
 	defer origin.Close()
 	drv, err := reconcile.FromConfig(&config.ReconcileConfig{
-		Driver: "http", URL: origin.URL + "/charges/{{.idempotency_key}}",
+		Driver: "http", JSONField: "status", JSONEquals: "committed", AbsentStatus: []int{404}, URL: origin.URL + "/charges/{{.idempotency_key}}",
 		Headers: map[string]string{"Authorization": "Bearer PROBE_SECRET"},
 	})
 	if err != nil {

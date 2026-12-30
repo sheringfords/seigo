@@ -30,15 +30,15 @@ func TestWitnessConflict_ProbeKeepsRunUncertain(t *testing.T) {
 		_ = c.Close()
 	}))
 	defer upstream.Close()
-	refundsAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) }))
+	refundsAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte(`{"status":"committed"}`)) }))
 	defer refundsAPI.Close()
 	ledger := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNotFound) }))
 	defer ledger.Close()
 
 	s := v07Server(t, Options{Config: &config.Config{Version: 1, Targets: map[string]config.TargetConfig{"payments": {Policy: &config.PolicyConfig{Default: config.DefaultAllow},
 		BaseURL: upstream.URL,
-		Reconcile: &config.ReconcileConfig{Driver: "http", URL: refundsAPI.URL + "/refunds/{{.run_id}}",
-			Witnesses: []config.ReconcileConfig{{Driver: "http", URL: ledger.URL + "/entries/{{.run_id}}"}}},
+		Reconcile: &config.ReconcileConfig{Driver: "http", JSONField: "status", JSONEquals: "committed", AbsentStatus: []int{404}, URL: refundsAPI.URL + "/refunds/{{.run_id}}",
+			Witnesses: []config.ReconcileConfig{{Driver: "http", JSONField: "status", JSONEquals: "committed", AbsentStatus: []int{404}, URL: ledger.URL + "/entries/{{.run_id}}"}}},
 	}}}})
 	ts := httptest.NewServer(s)
 	defer ts.Close()

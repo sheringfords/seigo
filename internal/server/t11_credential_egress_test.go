@@ -28,6 +28,7 @@ import (
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/reconcile"
 	"github.com/sheringfords/seigo/internal/store"
+	"github.com/sheringfords/seigo/internal/testintent"
 )
 
 const t11Secret = "sk_t11_SYNTHETIC_7f3a9c"
@@ -61,7 +62,7 @@ func rawRequest(t *testing.T, addr, method, rawPath, body string) (int, http.Hea
 	}
 	defer c.Close()
 	_ = c.SetDeadline(time.Now().Add(10 * time.Second))
-	req := method + " " + rawPath + " HTTP/1.1\r\nHost: " + addr + "\r\nContent-Type: application/json\r\nConnection: close\r\n"
+	req := method + " " + rawPath + " HTTP/1.1\r\nHost: " + addr + "\r\nContent-Type: application/json\r\nConnection: close\r\nX-Seigo-Key: " + testintent.Key(rawPath, []byte(body)) + "\r\n"
 	req += "Content-Length: " + strconv.Itoa(len(body)) + "\r\n\r\n" + body
 	if _, err := io.WriteString(c, req); err != nil {
 		t.Fatal(err)

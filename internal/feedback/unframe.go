@@ -40,7 +40,7 @@ func Unframe(h http.Header, status int, raw []byte) (int, []byte) {
 		return stands, raw
 	}
 	body := map[string]any{"run_id": e.RunID}
-	for k, v := range map[string]string{"state": msg.Result.Meta[metaState], "operation_key": msg.Result.Meta[metaKey]} {
+	for k, v := range map[string]string{"duplicate_of": e.DuplicateOf, "state": msg.Result.Meta[metaState], "operation_key": msg.Result.Meta[metaKey]} {
 		if v != "" {
 			body[k] = v
 		}
@@ -49,6 +49,9 @@ func Unframe(h http.Header, status int, raw []byte) (int, []byte) {
 	e.Extend(body)
 	switch e.Outcome {
 	case Done:
+		if e.Code == CodeDuplicateCall {
+			body["error"] = e.Code
+		}
 	case AwaitingApproval:
 		body["approval_required"] = true
 	default:

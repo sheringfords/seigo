@@ -20,6 +20,7 @@ import (
 	"github.com/sheringfords/seigo/internal/protocol"
 	"github.com/sheringfords/seigo/internal/reconcile"
 	"github.com/sheringfords/seigo/internal/store"
+	"github.com/sheringfords/seigo/internal/testintent"
 )
 
 // effects is a server with worker targets: "db" with two agents of one tenant and one
@@ -422,7 +423,7 @@ func TestEffectCrashAndReconcile(t *testing.T) {
 // Without allow_timed_absent_retry an absent effect ends the run, and a pivot is left
 // to an operator.
 func TestEffectAbsentWithoutRetry(t *testing.T) {
-	probe := &config.ReconcileConfig{Driver: "http", URL: "http://127.0.0.1:1/{{.run_id}}"}
+	probe := &config.ReconcileConfig{Driver: "http", JSONField: "status", JSONEquals: "committed", AbsentStatus: []int{404}, URL: "http://127.0.0.1:1/{{.run_id}}"}
 	for _, c := range []struct {
 		name   string
 		target config.TargetConfig
@@ -467,7 +468,7 @@ func TestEffectAbsentWithoutRetry(t *testing.T) {
 
 // When Seigo can ask the target itself, the word of the caller does not count.
 func TestEffectProbeOverrulesTheCaller(t *testing.T) {
-	onEffects(t, config.TargetConfig{Reconcile: &config.ReconcileConfig{Driver: "http", URL: "http://127.0.0.1:1/{{.run_id}}"}}, func(t *testing.T, e *effects) {
+	onEffects(t, config.TargetConfig{Reconcile: &config.ReconcileConfig{Driver: "http", JSONField: "status", JSONEquals: "committed", AbsentStatus: []int{404}, URL: "http://127.0.0.1:1/{{.run_id}}"}}, func(t *testing.T, e *effects) {
 		verdict := reconcile.VerdictInconclusive
 		e.srv.drivers = map[string]reconcile.Driver{"db": verdictOf(func() reconcile.Verdict { return verdict })}
 		id := e.ready("k", "")
@@ -706,6 +707,7 @@ func TestEffectAnswersCarryNoOwnerAfterwards(t *testing.T) {
 		r := httptest.NewRequest("POST", "/v1/effects/"+id+"/claim", nil)
 		r.Header.Set("Authorization", "Bearer tok-alice")
 		rec := httptest.NewRecorder()
+		testintent.Add(r)
 		e.srv.ServeHTTP(rec, r)
 		if rec.Code != http.StatusConflict || strings.Contains(rec.Body.String(), claim["dispatch_owner"].(string)) {
 			t.Errorf("a claim that lost learns the owner: %d %s", rec.Code, rec.Body)

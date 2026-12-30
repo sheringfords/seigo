@@ -13,6 +13,7 @@ import (
 	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/feedback"
 	"github.com/sheringfords/seigo/internal/shadow"
+	"github.com/sheringfords/seigo/internal/testintent"
 )
 
 // grantWorld is a server with two agents and an upstream that records what
@@ -64,6 +65,7 @@ func (w *grantWorld) do(token, method, path, body string) (int, map[string]any) 
 		r.Header.Set("Content-Type", "application/json")
 	}
 	rec := httptest.NewRecorder()
+	testintent.Add(r)
 	w.srv.ServeHTTP(rec, r)
 	code, raw := feedback.Unframe(rec.Header(), rec.Code, rec.Body.Bytes())
 	var out map[string]any

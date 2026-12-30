@@ -26,6 +26,7 @@ import (
 	"github.com/sheringfords/seigo/internal/protocol"
 	"github.com/sheringfords/seigo/internal/reconcile"
 	"github.com/sheringfords/seigo/internal/store"
+	"github.com/sheringfords/seigo/internal/testintent"
 )
 
 // High 1: a run awaiting approval that is quarantined by its own ID cannot be
@@ -299,7 +300,7 @@ func TestUnreadableResponseRecordsNoServerRequest(t *testing.T) {
 		r, _ := http.NewRequest(http.MethodPost, e.ts.URL+"/mcp/svc", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"ping"}`))
 		r.Header.Set("Authorization", "Bearer agent-test-token")
 		r.Header.Set(protocol.HeaderMCPSessionID, "m-1")
-		resp, err := e.ts.Client().Do(r)
+		resp, err := testintent.Do(e.ts.Client(), r)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -416,7 +417,7 @@ func TestRefusedApprovalLeavesFrontierUnchanged(t *testing.T) {
 				r.Header.Set(k, v)
 			}
 			r.Header.Set("X-Seigo-Approval-Id", "raced")
-			resp, err := e.ts.Client().Do(r)
+			resp, err := testintent.Do(e.ts.Client(), r)
 			if err != nil {
 				t.Error(err)
 				return
@@ -585,7 +586,7 @@ func (e *phaseCEnv) rawMCP(t *testing.T, path, body string, hdr map[string]strin
 	for k, v := range hdr {
 		r.Header.Set(k, v)
 	}
-	resp, err := e.ts.Client().Do(r)
+	resp, err := testintent.Do(e.ts.Client(), r)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -616,7 +617,7 @@ func TestAmbiguousMCPOutcomeIsUncertain(t *testing.T) {
 		{"SSE, event without an outcome", "text/event-stream", "data: " + clean + "\n\ndata: {\"jsonrpc\":\"2.0\",\"id\":1}\n\n", store.StateUncertain},
 		{"control: SSE notification then result", "text/event-stream", "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n\ndata: " + clean + "\n\n", store.StateReported},
 		{"control: clean", "application/json", clean, store.StateReported},
-		{"control: error", "application/json", `{"jsonrpc":"2.0","id":1,"error":{"code":1,"message":"x"}}`, store.StateFailed},
+		{"error", "application/json", `{"jsonrpc":"2.0","id":1,"error":{"code":1,"message":"x"}}`, store.StateUncertain},
 		{"control: tool data", "application/json", `{"jsonrpc":"2.0","id":1,"result":{"structuredContent":{"ID":1,"id":1}}}`, store.StateReported},
 	} {
 		n++
@@ -629,6 +630,12 @@ func TestAmbiguousMCPOutcomeIsUncertain(t *testing.T) {
 			t.Fatalf("%s: state %s (%d %s)", c.name, run.State, st, out)
 		}
 		if c.state != store.StateUncertain {
+			continue
+		}
+		if clear := c.name == "error"; clear {
+			if st != http.StatusBadGateway || h.Get(headerMCPWarning) != "" {
+				t.Fatalf("%s: %d warning %q", c.name, st, h.Get(headerMCPWarning))
+			}
 			continue
 		}
 		if st != http.StatusBadGateway || h.Get(headerMCPWarning) == "" || (&phaseBEnv{s: e.s}).hasEvent(t, run.ID, proof.EventTargetReported) {
@@ -727,8 +734,8 @@ func TestAmbiguousOutcomeIsNotRetried(t *testing.T) {
 		status    int
 		sent      int64
 	}{
-		{"dedupe", config.TargetConfig{Policy: &config.PolicyConfig{Default: config.DefaultAllow}, Effect: "idempotent", DedupeRetention: "24h"}, "", true, http.StatusConflict, 1},
-		{"dedupe, control", config.TargetConfig{Policy: &config.PolicyConfig{Default: config.DefaultAllow}, Effect: "idempotent", DedupeRetention: "24h"}, "", false, http.StatusOK, 2},
+		{"dedupe", config.TargetConfig{Policy: &config.PolicyConfig{Default: config.DefaultAllow}, Effect: "idempotent", MCPIdempotency: &config.MCPIdempotency{Key: "_meta.idempotency-key", Supported: true}, DedupeRetention: "24h"}, "", true, http.StatusConflict, 1},
+		{"dedupe, control", config.TargetConfig{Policy: &config.PolicyConfig{Default: config.DefaultAllow}, Effect: "idempotent", MCPIdempotency: &config.MCPIdempotency{Key: "_meta.idempotency-key", Supported: true}, DedupeRetention: "24h"}, "", false, http.StatusOK, 2},
 		{"probe absent", config.TargetConfig{Policy: &config.PolicyConfig{Default: config.DefaultAllow}, Effect: "compensatable", AllowTimedAbsentRetry: true}, reconcile.VerdictConfirmedAbsent, true, http.StatusConflict, 1},
 		{"probe absent, control", config.TargetConfig{Policy: &config.PolicyConfig{Default: config.DefaultAllow}, Effect: "compensatable", AllowTimedAbsentRetry: true}, reconcile.VerdictConfirmedAbsent, false, http.StatusOK, 2},
 		{"probe absent, no opt-in", config.TargetConfig{Policy: &config.PolicyConfig{Default: config.DefaultAllow}, Effect: "compensatable"}, reconcile.VerdictConfirmedAbsent, false, http.StatusConflict, 1},
@@ -800,7 +807,7 @@ func TestAmbiguousFailureReplayKeepsWarning(t *testing.T) {
 		}))
 		t.Cleanup(up.Close)
 		e, _ := openPhaseC(t, t.TempDir(), up.URL, nil, func(o *Options) {
-			o.Config.Targets = map[string]config.TargetConfig{"svc": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: up.URL}}
+			o.Config.Targets = map[string]config.TargetConfig{"svc": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: up.URL, AtomicErrors: true}}
 		})
 		for range 2 {
 			st, h, out := e.rawMCP(t, "/mcp/svc", `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"pay","arguments":{}}}`, nil)

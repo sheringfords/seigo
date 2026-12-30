@@ -27,6 +27,7 @@ import (
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/protocol"
 	"github.com/sheringfords/seigo/internal/store"
+	"github.com/sheringfords/seigo/internal/testintent"
 )
 
 // openTenants: tenants acme and globex, each with an agent and an operator,
@@ -71,7 +72,7 @@ func (e *phaseCEnv) memoryIDs(t *testing.T, token string) string {
 	t.Helper()
 	r, _ := http.NewRequest(http.MethodGet, e.ts.URL+"/v1/memory/query", nil)
 	r.Header.Set("Authorization", "Bearer "+token)
-	resp, err := e.ts.Client().Do(r)
+	resp, err := testintent.Do(e.ts.Client(), r)
 	if err != nil {
 		t.Fatal(err)
 	}

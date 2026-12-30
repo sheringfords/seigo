@@ -16,6 +16,7 @@ import (
 	"github.com/sheringfords/seigo/internal/guard"
 	"github.com/sheringfords/seigo/internal/protocol"
 	"github.com/sheringfords/seigo/internal/store"
+	"github.com/sheringfords/seigo/internal/testintent"
 )
 
 func fifo(q config.QueueConfig) func(*config.Config) {
@@ -35,6 +36,7 @@ func (e *overloadEnv) send(ctx context.Context, token, path, body string, header
 		r.Header.Set(headers[i], headers[i+1])
 	}
 	w := httptest.NewRecorder()
+	testintent.Add(r)
 	e.s.ServeHTTP(w, r)
 	return w
 }

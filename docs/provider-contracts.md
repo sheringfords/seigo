@@ -142,8 +142,8 @@ targets:
 
 **PostgreSQL.** A standby can lag behind, so a row that is missing there is `INCONCLUSIVE`. On a primary the driver waits for every transaction that is writing, prepared ones included, and looks again. If one stays open for three quarters of the probe's timeout, the verdict is `INCONCLUSIVE`. Such transactions are counted for the whole server, because PostgreSQL does not show an ordinary role which database they write to. A transaction that starts to write after the probe looked is not covered; the wait after the dispatch timeout before an automatic retry is there for that. The `sql` driver with `sql_driver: pgx` does the same.
 
-**HTTP.** The `http` driver believes what you configure: with its defaults a 404 means absent. If the API also answers 404 to
-a key that may not see the record, use a [probe pack](probe-packs.md), which never takes a 404 for absence. The driver answers `INCONCLUSIVE`
+**HTTP.** The `http` driver believes what you configure: a status in `absent_status` means absent. Without it no status does, and a 200 counts as
+committed only with `json_field` and `json_equals`. If the API also answers 404 to a key that may not see the record, use a [probe pack](probe-packs.md), which never takes a 404 for absence. The driver answers `INCONCLUSIVE`
 if a placeholder stands in the scheme or host of `url`, if an answer that it reads a field from has more than 64 KiB or data after the JSON value, and if
 `json_absent_equals` matches on one page of several (`Link: rel="next"`, or a `has_more` that is not `false`).
 
@@ -153,4 +153,7 @@ if a placeholder stands in the scheme or host of `url`, if an answer that it rea
 | :--- | :--- |
 | 2xx | `REPORTED_SUCCESS` |
 | 3xx, 408, 409, 425, 429, 5xx, no answer | `UNCERTAIN`: an `idempotent` target gets the same call once more under the same key, any other needs a probe or a person |
-| any other 4xx | `FAILED`, final |
+| any other 4xx | `UNCERTAIN` as above. With `atomic_errors: true` it is `FAILED`, final |
+
+MCP errors count like this 4xx, with `isError: true` and as JSON-RPC errors. Declare `atomic_errors` only for a target that changes nothing when it answers with an error. An error to the
+second attempt of an `idempotent` call leaves the run `UNCERTAIN` also then, because it says nothing about the first one.

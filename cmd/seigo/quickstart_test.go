@@ -163,9 +163,10 @@ func TestREADMEQuickstart(t *testing.T) {
 		return id, code
 	}
 	calls := func() int { return strings.Count(said(), "example target: call ") }
-	for range 2 { // the second one is answered from the record
-		if _, code := transfer("50"); code != "" || calls() != 1 {
-			t.Fatalf("a small transfer: %q, %d calls", code, calls())
+	// The second one has no key of its own, so Seigo says that it is a repeat.
+	for _, want := range []string{"", "duplicate_call"} {
+		if _, code := transfer("50"); code != want || calls() != 1 {
+			t.Fatalf("a small transfer: %q, want %q, %d calls", code, want, calls())
 		}
 	}
 	id, code := transfer("500")

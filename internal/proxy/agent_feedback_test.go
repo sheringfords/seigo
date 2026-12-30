@@ -15,6 +15,7 @@ import (
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/proxy"
 	"github.com/sheringfords/seigo/internal/store"
+	"github.com/sheringfords/seigo/internal/testintent"
 )
 
 // stdioWorld is one state directory behind proxies that come and go.
@@ -24,6 +25,9 @@ type stdioWorld struct {
 	st   *store.Store
 	id   *proof.Identity
 	sent []string // arguments of each tools/call that arrived
+	meta []string // its _meta
+	bare bool     // the calls get no intent key
+	acts map[string]config.Action
 	now  func() time.Time
 	apps *config.ShadowConfig
 	be   store.Backend // instead of st, if it is set
@@ -54,7 +58,10 @@ type told struct {
 		IsError bool                `json:"isError"`
 		Content []map[string]string `json:"content"`
 		Data    struct {
-			Seigo struct{ Outcome, Directive, Code, Rule, Message string } `json:"seigo"`
+			Seigo struct {
+				Outcome, Directive, Code, Rule, Message string
+				DuplicateOf                             string `json:"duplicate_of"`
+			} `json:"seigo"`
 		} `json:"structuredContent"`
 		Meta map[string]string `json:"_meta"`
 	} `json:"result"`
@@ -75,7 +82,7 @@ func (w *stdioWorld) session(target config.TargetConfig, lines ...string) []told
 		be = w.be
 	}
 	p, err := proxy.New(proxy.Options{Scope: "svc", Store: be, Warnings: w.warn, Identity: w.id, WorkDir: w.dir, CallTimeout: 2 * time.Second, Now: w.now,
-		Config: &config.Config{Version: 1, Shadow: w.apps, Targets: map[string]config.TargetConfig{"svc": target}}})
+		Config: &config.Config{Version: 1, Shadow: w.apps, Actions: w.acts, Targets: map[string]config.TargetConfig{"svc": target}}})
 	if err != nil {
 		w.t.Fatal(err)
 	}
@@ -93,19 +100,24 @@ func (w *stdioWorld) session(target config.TargetConfig, lines ...string) []told
 				Params struct {
 					Name      string
 					Arguments json.RawMessage
+					Meta      json.RawMessage `json:"_meta"`
 				}
 			}
 			_ = json.Unmarshal(sc.Bytes(), &m)
 			reply := `"result":{"tools":[{"name":"pay","inputSchema":{"type":"object"}}]}`
 			if m.Method == "tools/call" {
-				w.sent = append(w.sent, string(m.Params.Arguments))
+				w.sent, w.meta = append(w.sent, string(m.Params.Arguments)), append(w.meta, string(m.Params.Meta))
 				reply = w.answer(m.Params.Name)
 			}
 			_, _ = fmt.Fprintf(outW, `{"jsonrpc":"2.0","id":%s,%s}`+"\n", m.ID, reply)
 		}
 	}()
 	var out strings.Builder
-	if err := p.Serve(w.t.Context(), strings.NewReader(strings.Join(lines, "\n")+"\n"), &out, outR, inW); err != nil {
+	var in io.Reader = strings.NewReader(strings.Join(lines, "\n") + "\n")
+	if !w.bare {
+		in = testintent.Lines(in)
+	}
+	if err := p.Serve(w.t.Context(), in, &out, outR, inW); err != nil {
 		w.t.Fatal(err)
 	}
 	_ = inW.Close()
@@ -292,32 +304,63 @@ func TestStdioUnknownTool(t *testing.T) {
 // is settled, and never while it is open.
 func TestStdioOccurrences(t *testing.T) {
 	w := newStdioWorld(t)
-	target := config.TargetConfig{Policy: &config.PolicyConfig{Default: config.DefaultAllow}}
-	a := w.session(target, pay(`{"n":1}`), pay(`{"n":1}`), pay(`{"n":1}`, "1"), pay(`{"n":1}`, "3"), pay(`{"n":1}`, "2"), pay(`{"n":1}`, "2"), pay(`{"n":1}`, "3"),
-		pay(`{"n":1}`, "0"), pay(`{"n":1}`, `"2"`), pay(`{"n":1}`, `null`), pay(`{"n":1}`, `1.5`))
-	if !a[3].says("fix_call", "occurrence_gap") || a[4].Result.IsError || a[6].Result.IsError || len(w.sent) != 3 {
-		t.Fatalf("sent %d: %s", len(w.sent), a[3].raw)
+	target := config.TargetConfig{Policy: &config.PolicyConfig{Default: config.DefaultAllow}, EffectIdentity: config.IdentityFields{"n"}}
+	one := func(target config.TargetConfig, args, occurrence string) told {
+		return w.session(target, pay(args, occurrence))[0]
 	}
-	for _, bad := range a[7:] {
+	approve := func() {
+		t.Helper()
+		runs, err := w.st.ListRuns(t.Context(), 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := admission.ApproveLocal(t.Context(), w.st, w.id, runs[0].ID, "me"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if a := one(target, `{"n":1}`, "1"); a.Result.IsError {
+		t.Fatal(a.raw)
+	}
+	if a := one(target, `{"n":1}`, "1"); !a.says("done", "duplicate_call") || len(w.sent) != 1 {
+		t.Fatalf("sent %d: %s", len(w.sent), a.raw)
+	}
+	if a := one(target, `{"n":1}`, "3"); !a.says("fix_call", "occurrence_gap") {
+		t.Fatal(a.raw)
+	}
+	// The next one has the declared identity of the one before, so a person decides.
+	for _, n := range []string{"2", "3"} {
+		if a := one(target, `{"n":1}`, n); !a.says("wait_for_human", "approval_required") {
+			t.Fatalf("%s: %s", n, a.raw)
+		}
+		approve()
+		if a := one(target, `{"n":1}`, n); a.Result.IsError {
+			t.Fatalf("%s: %s", n, a.raw)
+		}
+	}
+	if len(w.sent) != 3 {
+		t.Fatalf("sent %d", len(w.sent))
+	}
+	for _, bad := range w.session(target, pay(`{"n":1}`, "0"), pay(`{"n":1}`, `"2"`), pay(`{"n":1}`, `null`), pay(`{"n":1}`, `1.5`)) {
 		if !bad.says("fix_call", "invalid_occurrence") {
 			t.Errorf("%s", bad.raw)
 		}
 	}
 	// Uncertain: the outcome of the first is open.
 	w.answer = func(string) string { return `"result":null` }
-	w.session(target, pay(`{"n":2}`))
+	one(target, `{"n":2}`, "1")
 	w.answer = func(string) string { return `"result":{}` }
-	if a := w.session(target, pay(`{"n":2}`, "2"))[0]; !a.says("do_not_retry_outcome_unknown", "blocked_blind_replay") || len(w.sent) != 4 {
+	if a := one(target, `{"n":2}`, "2"); !a.says("do_not_retry_outcome_unknown", "blocked_blind_replay") || len(w.sent) != 4 {
 		t.Fatalf("sent %d: %s", len(w.sent), a.raw)
 	}
 	// Held: the first waits for a person.
-	hold := gated("n > 1000", "n > 2")
-	w.session(hold, pay(`{"n":3}`))
-	if a := w.session(hold, pay(`{"n":3}`, "2"))[0]; !a.says("wait_for_human", "approval_required") || len(w.sent) != 4 {
+	hold, never := gated("n > 1000", "n > 2"), gated("n > 0", "n > 0")
+	hold.EffectIdentity, never.EffectIdentity = target.EffectIdentity, target.EffectIdentity
+	one(hold, `{"n":3}`, "1")
+	if a := one(hold, `{"n":3}`, "2"); !a.says("wait_for_human", "approval_required") || len(w.sent) != 4 {
 		t.Fatalf("sent %d: %s", len(w.sent), a.raw)
 	}
 	// Policy judges every occurrence.
-	if a := w.session(gated("n > 0", "n > 0"), pay(`{"n":1}`, "4"))[0]; !a.says("choose_other_approach", "policy_denied") {
+	if a := one(never, `{"n":1}`, "4"); !a.says("choose_other_approach", "policy_denied") {
 		t.Fatalf("%s", a.raw)
 	}
 }
@@ -327,13 +370,13 @@ func TestStdioOccurrences(t *testing.T) {
 func TestStdioFailedCallIsReplayed(t *testing.T) {
 	w := newStdioWorld(t)
 	w.answer = func(string) string { return `"error":{"code":-7,"message":"no funds"}` }
-	for _, a := range w.session(config.TargetConfig{Policy: &config.PolicyConfig{Default: config.DefaultAllow}}, pay(`{"n":1}`), pay(`{"n":1}`)) {
+	for _, a := range w.session(config.TargetConfig{AtomicErrors: true, Policy: &config.PolicyConfig{Default: config.DefaultAllow}}, pay(`{"n":1}`), pay(`{"n":1}`)) {
 		if a.Error == nil || a.Error.Code != -7 {
 			t.Errorf("error: %s", a.raw)
 		}
 	}
 	w.answer = func(string) string { return `"result":{"isError":true,"content":[{"type":"text","text":"no funds"}]}` }
-	for _, a := range w.session(config.TargetConfig{Policy: &config.PolicyConfig{Default: config.DefaultAllow}}, pay(`{"n":2}`), pay(`{"n":2}`)) {
+	for _, a := range w.session(config.TargetConfig{AtomicErrors: true, Policy: &config.PolicyConfig{Default: config.DefaultAllow}}, pay(`{"n":2}`), pay(`{"n":2}`)) {
 		if !a.Result.IsError || a.Result.Content[0]["text"] != "no funds" {
 			t.Errorf("isError: %s", a.raw)
 		}

@@ -16,6 +16,7 @@ import (
 	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/protocol"
 	"github.com/sheringfords/seigo/internal/reconcile"
+	"github.com/sheringfords/seigo/internal/testintent"
 )
 
 // named returns the headers that tell a target of Seigo or of a proxy on the way.
@@ -175,7 +176,7 @@ func TestTargetThatAsksForAPause(t *testing.T) {
 	e, _ := openPhaseC(t, t.TempDir(), up.URL, nil, func(o *Options) {
 		o.Now = func() time.Time { return time.Unix(0, clock.Load()).UTC() }
 		o.Config.Targets = map[string]config.TargetConfig{
-			"idem":   {Policy: allow, BaseURL: up.URL, Effect: "idempotent", DedupeRetention: "24h"},
+			"idem":   {Policy: allow, BaseURL: up.URL, Effect: "idempotent", MCPIdempotency: &config.MCPIdempotency{Key: "_meta.idempotency-key", Supported: true}, DedupeRetention: "24h"},
 			"probed": {Policy: allow, BaseURL: up.URL, Timeout: "1s", AllowTimedAbsentRetry: true},
 			"plain":  {Policy: allow, BaseURL: up.URL},
 		}
@@ -187,6 +188,7 @@ func TestTargetThatAsksForAPause(t *testing.T) {
 		r.Header.Set("Authorization", "Bearer agent-test-token")
 		r.Header.Set("Content-Type", "application/json")
 		w := httptest.NewRecorder()
+		testintent.Add(r)
 		e.s.ServeHTTP(w, r)
 		var out map[string]any
 		_ = json.Unmarshal(w.Body.Bytes(), &out)
@@ -255,6 +257,7 @@ func TestTargetThatAsksForAPause(t *testing.T) {
 		r := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/proxy/plain/list", nil)
 		r.Header.Set("Authorization", "Bearer agent-test-token")
 		w := httptest.NewRecorder()
+		testintent.Add(r)
 		if e.s.ServeHTTP(w, r); w.Code != 429 || w.Header().Get("Retry-After") != "30" {
 			t.Fatalf("%d %v", w.Code, w.Header())
 		}

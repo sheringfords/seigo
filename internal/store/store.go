@@ -24,6 +24,8 @@ const DBFilename = "seigo.db"
 var (
 	ErrNotFound  = errors.New("run not found")
 	ErrLeaseLost = errors.New("dispatch lease lost or run already transitioned")
+	// ErrRunChanged refuses a decision about a run that has changed since it was read.
+	ErrRunChanged = errors.New("the run has changed since it was read: read it again and decide anew")
 )
 
 // RunRecord represents a persisted durable Run in SQLite.
@@ -69,6 +71,8 @@ type RunRecord struct {
 	// CallbackURL is where a new run sends its callbacks. Only the methods that make
 	// a run use it, and no method reads it.
 	CallbackURL string `json:"-"`
+	// Scope is a condition for the creation of the run, and no method reads it.
+	Scope *IntentScope `json:"-"`
 }
 
 // Store manages durable Runs and signed Events in embedded SQLite (WAL mode).
@@ -333,7 +337,10 @@ INSERT INTO runs (
 		if err := insertAttributes(ctx, sqliteShadowTx{conn}, r); err != nil {
 			return err
 		}
-		return insertAwakeable(ctx, sqliteShadowTx{conn}, r)
+		if err := insertAwakeable(ctx, sqliteShadowTx{conn}, r); err != nil {
+			return err
+		}
+		return checkIntentScope(ctx, sqliteShadowTx{conn}, r)
 	})
 }
 
@@ -392,6 +399,9 @@ INSERT OR IGNORE INTO runs (
 				return err // the run is rolled back as well
 			}
 			if err := insertAwakeable(ctx, sqliteShadowTx{conn}, r); err != nil {
+				return err
+			}
+			if err := checkIntentScope(ctx, sqliteShadowTx{conn}, r); err != nil {
 				return err
 			}
 			if onCreated != nil {
@@ -795,15 +805,15 @@ func (s *Store) AppendEvent(ctx context.Context, id *proof.Identity, ev proof.Ev
 }
 
 // Reconcile commits a single operator decision and its signed event together.
-func (s *Store) Reconcile(ctx context.Context, id *proof.Identity, r RunRecord, ev proof.Event) error {
+func (s *Store) Reconcile(ctx context.Context, id *proof.Identity, r RunRecord, seenAt string, ev proof.Event) error {
 	if err := checkReconciled(r); err != nil {
 		return err
 	}
 	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
 		result, err := conn.ExecContext(ctx, `UPDATE runs SET state = 'RECONCILED',
             reconciliation_disposition = ?, reconciliation_reason = ?, reconciliation_actor = ?,
-            reconciled_at = ?, updated_at = ? WHERE id = ? AND state = 'UNCERTAIN'`,
-			r.ReconciliationDisposition, printable(r.ReconciliationReason), r.ReconciliationActor, r.ReconciledAt, r.UpdatedAt, r.ID)
+            reconciled_at = ?, updated_at = ? WHERE id = ? AND state = 'UNCERTAIN' AND dispatch_generation = ? AND updated_at = ?`,
+			r.ReconciliationDisposition, printable(r.ReconciliationReason), r.ReconciliationActor, r.ReconciledAt, r.UpdatedAt, r.ID, r.DispatchGeneration, seenAt)
 		if err != nil {
 			return err
 		}
@@ -812,7 +822,7 @@ func (s *Store) Reconcile(ctx context.Context, id *proof.Identity, r RunRecord, 
 			return err
 		}
 		if n != 1 {
-			return errors.New("run no longer uncertain")
+			return ErrRunChanged
 		}
 		_, err = appendEvent(ctx, conn, id, ev)
 		return err

@@ -185,6 +185,9 @@ func (e *explainer) next(now store.RunChange, first bool) error {
 		if !e.inFlight {
 			return fmt.Errorf("a failure is recorded and no answer came")
 		}
+		if e.dedupes && was.Generation > 1 {
+			return fmt.Errorf("a failure is recorded and nobody asked about the attempt before")
+		}
 		e.do("Reject")
 		e.inFlight = false
 		act, worker = "ReportFailure", was.Owner
@@ -410,6 +413,10 @@ CONSTANTS
     RateLimit = 2
     MaxGen = %d
     DedupeRuns = %s
+    \* Every target of a trace that ends as FAILED is declared atomic.
+    AtomicRuns <- TraceRuns
+    Intents = {}
+    Derived = {}
     Callbacks = {}
     None = %q
 INVARIANT SafetyInvariant

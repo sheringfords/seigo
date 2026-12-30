@@ -21,6 +21,7 @@ import (
 	"github.com/sheringfords/seigo/internal/identity"
 	"github.com/sheringfords/seigo/internal/protocol"
 	"github.com/sheringfords/seigo/internal/store"
+	"github.com/sheringfords/seigo/internal/testintent"
 )
 
 type derivedCase struct {
@@ -68,7 +69,7 @@ func derivedCases() []derivedCase {
 
 func derivedServer(t *testing.T, upstream string) *Server {
 	return v07Server(t, Options{Config: &config.Config{Version: 1, Targets: map[string]config.TargetConfig{
-		"payments": {BaseURL: upstream, RequireApproval: true},
+		"payments": {BaseURL: upstream, RequireApproval: true, EffectIdentity: config.IdentityFields{"order"}},
 	}}})
 }
 
@@ -76,8 +77,9 @@ func postAs(t *testing.T, ts *httptest.Server, path, body string) int {
 	t.Helper()
 	req, _ := http.NewRequest(http.MethodPost, ts.URL+path, bytes.NewBufferString(body))
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(testintent.None, "")
 	req.Header.Set("Authorization", "Bearer agent-test-token")
-	resp, err := ts.Client().Do(req)
+	resp, err := testintent.Do(ts.Client(), req)
 	if err != nil {
 		t.Fatal(err)
 	}

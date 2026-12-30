@@ -196,7 +196,8 @@ func TestSignoffItem2_RESTAbsentProbeRefusedBeforeQuiescence(t *testing.T) {
 
 				AllowTimedAbsentRetry: true,
 				Reconcile: &config.ReconcileConfig{
-					Driver:          "http",
+					Driver:    "http",
+					JSONField: "status", JSONEquals: "committed",
 					URL:             upstream.URL + "/status/{{.idempotency_key}}",
 					CommittedStatus: []int{200},
 					AbsentStatus:    []int{404},
@@ -385,7 +386,7 @@ func TestSignoffItem5_SecretURLTemplatesTargetAndProbe(t *testing.T) {
 		gotProbePath = r.URL.Path
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{"committed":true}`))
+		_, _ = w.Write([]byte(`{"status":"committed"}`))
 	}))
 	defer upstream.Close()
 
@@ -414,7 +415,8 @@ func TestSignoffItem5_SecretURLTemplatesTargetAndProbe(t *testing.T) {
 				BaseURL:    upstream.URL + "/hooks/{{secret.token}}",
 				SecretRefs: []config.SecretRef{secRef},
 				Reconcile: &config.ReconcileConfig{
-					Driver:          "http",
+					Driver:    "http",
+					JSONField: "status", JSONEquals: "committed",
 					URL:             upstream.URL + "/probe/{{secret.token}}/{{.idempotency_key}}",
 					SecretRefs:      []config.SecretRef{secRef},
 					CommittedStatus: []int{200},

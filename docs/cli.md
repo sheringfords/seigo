@@ -96,6 +96,7 @@ seigo show <id> [--json]
 seigo doctor [--state <dir>] [--remote --server <url>] [--verify-first-op]
 seigo policy test [--json] <policy.yaml> <fixtures.json>
 seigo config explain [--json | --yaml] [<file>] | seigo config check [<file>]
+seigo target verify-idempotency <target> (--tool <name> | --path </path>) --allow-effects [--read-tool <name> | --read-path </path>] [-- <server command>]
 seigo serve [--listen 127.0.0.1:7700] [--state <dir>] [--dsn postgres://...] [--tls-cert <pem> --tls-key <pem> [--mtls-client-ca <pem>]] [--trust-upstream-tls] [--insecure-local-dev] [--agent-uid <uid|name>] [--webhook <url>] [--allow-shell-actions] [--allow-local-shadow-verify] [--appa-default-budget-bits 64] [--authority-checkpoint <file>] [--rotate-incarnation] [--unsafe-allow-fsync-off] [--drain-timeout 15s] [--log-format text|json] [--anchor-file <log>] [--anchor-url <https://...>] [--anchor-interval 5m]
 seigo proxy [--scope <name>] [--state <dir>] [--policy-default deny|require_approval|allow] [--principal <name>] [--session-id <id> --epoch <n>] -- <mcp-cmd> [args...]
 seigo wrap <claude|codex|cursor|generic> [--scope <name>] [--policy-default deny|require_approval|allow] -- <mcp-cmd> [args...]
@@ -103,7 +104,7 @@ seigo verifier <keygen|serve|enroll|revoke|check-sandbox> [flags]
 seigo tx <begin|step|attach|commit-step|commit|compensate|repair|resolve|status|list> [args...]
 seigo run <action> [--key <key>] [--input k=v ...] [--approve]
 seigo status <run-id> | seigo list [--limit N] | seigo watch [--osc7501 --server <url>]
-seigo reconcile <run-id> [--auto | --disposition <succeeded|failed|rolled_back> --reason "..."]
+seigo reconcile <run-id> [--auto | --disposition <succeeded|failed|rolled_back> --reason "..." [--generation <n>]]
 seigo proof <run-id> | seigo receipt verify <receipt.json> --trusted-key <pub.pem>
 seigo witness export --run <run-id> [--session <id>] [--format standalone|in-toto] [--out <file>] | seigo witness verify <file> --key <key_id>=<base64> [--mod-proof]
 seigo key <show|history|rotate> [--state <dir>] | seigo key encrypt --passphrase-file <file> | seigo key compromised <key-id> --at <time> [--anchor <log>]
@@ -118,6 +119,15 @@ seigo evidence <keygen|sign> [flags]
 - `seigo key` shows, encrypts and changes the signing key, and marks one that was stolen. `seigo anchor` keeps the signed roots of the
   log outside of the server. See [signing keys and anchors](keys-and-anchors.md).
 - `seigo verify --merkle` and `--anchor` need `--key` or `--key-history`. The key inside a file proves nothing about who signed it.
+- `seigo config check` also names the targets that take writes and declare no `effect_identity`. A call to them needs a key of its own.
+  See [which write is which](config-v2.md#which-write-is-which).
+- `seigo run` needs `--key`, or an action with `effect_identity`. It ends with 0 if the action succeeded, 1 if it did not, 2 for wrong usage, 3 if the outcome is
+  unknown, 4 if it waits or is running, and 5 if an equal call without a key was made already. With 5 nothing ran: give a second effect a `--key`.
+- `seigo target verify-idempotency` sends one write twice with the same key and once with another, straight to the target. **The writes are real**, up to
+  three, so use a test account and say `--allow-effects`. With `--read-tool` or `--read-path` it compares the state of the target before and after, and without only
+  the answers. `--key-place` says where an MCP tool gets the key while `seigo.yaml` does not. For a server on stdio, give its command after `--`. Exit code 0 means confirmed, 1 not
+  confirmed, 2 wrong usage. It does not check how long the target remembers a key, or two calls at the same time.
+- `seigo reconcile --generation <n>` settles the run only if it is still at the dispatch generation that `seigo status` printed. A run that was sent again since then is refused.
 - `seigo probe verify` checks a [probe pack](probe-packs.md) and tries it on a lying server on this machine.
 - `seigo witness verify --mod-proof` also requires the [mod proof](witness-v1.md#mod-proofs) in the witness, and prints it.
 - `seigo status` also prints the [search attributes](config-v2.md#search-attributes) of the run.

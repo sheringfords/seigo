@@ -58,7 +58,7 @@ func TestV2PolicyDefault(t *testing.T) {
 		{"a pivot holds what is allowed", "    effect: pivot\n    policy: { default: allow, auto_approve_if: [\"n < 1\"] }\n", "allow", false, "always"},
 		{"a pivot allows nothing", "    effect: pivot\n    policy: { default: deny, auto_approve_if: [\"n < 1\"] }\n", "deny", false, "if n < 1, any other write is refused"},
 	} {
-		cfg, err := loadText(t, "version: 2\nproject: p\nagents: { a: { targets: [crm] } }\noperators: { o: {} }\ntargets:\n  crm:\n    designate: { http: { url: \"https://crm.example.com\" } }\n    allow: [\"POST /x\"]\n    probe: { http: { url: \"https://crm.example.com/x\" } }\n"+c.target)
+		cfg, err := loadText(t, "version: 2\nproject: p\nagents: { a: { targets: [crm] } }\noperators: { o: {} }\ntargets:\n  crm:\n    designate: { http: { url: \"https://crm.example.com\" } }\n    allow: [\"POST /x\"]\n    probe: { http: { url: \"https://crm.example.com/x\", json_field: status, json_equals: done } }\n"+c.target)
 		if err != nil {
 			t.Errorf("%s: %v", c.name, err)
 			continue

@@ -31,7 +31,7 @@ var layers = []struct {
 	{"transport", "alert broker ifc/ifchttp notify protocol reconcile speculate"},
 	{"enforcement", "admission change effectkernel engine feedback guard shadow tx witness"},
 	{"surface", "adapters/codemode adapters/effect adapters/inference adapters/workflow mcp proxy server"},
-	{"harness", "adapters/livetest conformance dst sim"},
+	{"harness", "adapters/livetest conformance dst sim testintent"},
 }
 
 const (

@@ -197,7 +197,21 @@ func TestConfigExplain(t *testing.T) {
 		t.Fatal(err)
 	}
 	do(0, "check", "compiled.yaml")
-	do(0, "check")
+	if out := do(0, "check"); !strings.Contains(out, "a write to pay without a key") || !strings.Contains(out, "effect_identity") {
+		t.Errorf("check does not say who has to send keys:\n%s", out)
+	}
+	if !strings.Contains(text, "each write brings a key of its own") {
+		t.Errorf("explain does not say how a write names its intent:\n%s", text)
+	}
+	if err := os.WriteFile("declared.yaml", []byte(v2ForCLI+"    effect_identity: [charge, amount]\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if out := do(0, "check", "declared.yaml"); strings.Contains(out, "note:") {
+		t.Errorf("a target with an identity needs no keys:\n%s", out)
+	}
+	if out := do(0, "explain", "declared.yaml"); !strings.Contains(out, "or else charge, amount") {
+		t.Errorf("explain does not name the identity:\n%s", out)
+	}
 	if err := os.WriteFile("bad.yaml", []byte(strings.Replace(v2ForCLI, "env:CLI_TEST_KEY", "sk_live_XHUSHX", 1)), 0o600); err != nil {
 		t.Fatal(err)
 	}

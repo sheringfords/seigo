@@ -235,8 +235,10 @@ func TestKeyChange(t *testing.T) {
 	if status != 200 && status != 201 {
 		t.Fatalf("lease: %d %s", status, lease)
 	}
+	amount := 3
 	withLease := func(key string) int {
-		status, _, _ := s.http("POST", "/proxy/first-op/pay", "a-token", key, `{"amount":1}`, "X-Seigo-Lease", strings.TrimSpace(string(lease)))
+		amount++ // two of the same would be near-duplicates
+		status, _, _ := s.http("POST", "/proxy/first-op/pay", "a-token", key, fmt.Sprintf(`{"amount":%d}`, amount), "X-Seigo-Lease", strings.TrimSpace(string(lease)))
 		return status
 	}
 	if status := withLease("k-lease-1"); status != 200 {

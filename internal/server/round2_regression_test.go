@@ -29,6 +29,7 @@ import (
 	"github.com/sheringfords/seigo/internal/protocol"
 	"github.com/sheringfords/seigo/internal/proxy"
 	"github.com/sheringfords/seigo/internal/store"
+	"github.com/sheringfords/seigo/internal/testintent"
 	"github.com/sheringfords/seigo/internal/tx"
 )
 
@@ -263,7 +264,7 @@ func TestRound2_H6_H7_H3_M6_PolicyNaN_TrailingJSON_MCPSSE_QueryRedaction(t *test
 				Policy:  &config.PolicyConfig{Default: config.DefaultAllow, DenyIf: config.StringList{"amount > 1000"}},
 			},
 			"open":        {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: upstream.URL},
-			"mcp_sse":     {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: upstream.URL + "/mcp-sse"},
+			"mcp_sse":     {AtomicErrors: true, Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: upstream.URL + "/mcp-sse"},
 			"mcp_garbage": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: upstream.URL + "/mcp-garbage"},
 		},
 	}
@@ -428,7 +429,7 @@ func TestRound2_C5_C1_M5_CLI_Proxy_Quarantine_LeaseLost_TxCLI(t *testing.T) {
 	dOutR, dOutW := io.Pipe()
 	_ = dInR.Close()
 	_ = dOutW.Close()
-	_ = p.Serve(context.Background(), &cIn, &cOut, dOutR, dInW)
+	_ = p.Serve(context.Background(), testintent.Lines(&cIn), &cOut, dOutR, dInW)
 	if !strings.Contains(cOut.String(), "quarantined") {
 		t.Fatalf("stdio MCP proxy bypassed quarantine! out=%s", cOut.String())
 	}

@@ -1,6 +1,7 @@
 package protocol
 
 import (
+	"encoding/json"
 	"slices"
 
 	"github.com/sheringfords/seigo/internal/canonjson"
@@ -12,12 +13,14 @@ import (
 
 type (
 	MCPMessage         = canonjson.MCPMessage
+	KeyPlace           = canonjson.KeyPlace
 	MCPMethodAllowlist = canonjson.MCPMethodAllowlist
 )
 
 const (
 	AmbiguousReplyReason = canonjson.AmbiguousReplyReason
 	MCPToolsCall         = canonjson.MCPToolsCall
+	MetaIntentKey        = canonjson.MetaIntentKey
 )
 
 var (
@@ -54,4 +57,14 @@ func NewMCPMethodAllowlist(extra []string) (MCPMethodAllowlist, error) {
 
 func ValidateMCPPassthroughMethods(extra []string) error {
 	return canonjson.ValidateMCPPassthroughMethods(extra)
+}
+
+// CallKeys is canonjson.CallKeys.
+func CallKeys(params json.RawMessage, place *KeyPlace) ([]string, error) {
+	return canonjson.CallKeys(params, place)
+}
+
+// CarryKey is canonjson.CarryKey.
+func CarryKey(body []byte, place *KeyPlace, key string) ([]byte, error) {
+	return canonjson.CarryKey(body, place, key)
 }

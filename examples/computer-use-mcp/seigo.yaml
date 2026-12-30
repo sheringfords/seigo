@@ -4,8 +4,12 @@ version: 1
 targets:
   desktop:
     base_url: "http://127.0.0.1:7811/mcp" # desktop_stub.py, or your own server
-    effect: idempotent # the stub does nothing twice under one Idempotency-Key...
-    dedupe_retention: 1h # ...for this long. Leave both out if yours has no keys.
+    effect: idempotent # the stub does nothing twice under one key...
+    dedupe_retention: 1h # ...for this long
+    # Where the stub looks for the key in a tools/call. Leave out these three settings if
+    # your server has no keys. To check it: seigo target verify-idempotency desktop
+    mcp_idempotency: { key: _meta.idempotency-key, supported: true }
+    atomic_errors: true # when the stub answers with an error, nothing was clicked
     tool_effects:
       screenshot: read_only # no approval and no budget, but quarantine stops it
       type: pivot # text can be a message or a command: always needs a person

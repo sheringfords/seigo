@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/sheringfords/seigo/internal/config"
+	"github.com/sheringfords/seigo/internal/testintent"
 )
 
 func TestV071_HTTPMCPAmbiguousEnvelopeRejected(t *testing.T) {
@@ -46,7 +47,7 @@ func TestV071_HTTPMCPAmbiguousEnvelopeRejected(t *testing.T) {
 		req.Header.Set("Authorization", "Bearer agent-test-token")
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Accept", "application/json, text/event-stream")
-		resp, err := ts.Client().Do(req)
+		resp, err := testintent.Do(ts.Client(), req)
 		if err != nil {
 			t.Fatal(err)
 		}

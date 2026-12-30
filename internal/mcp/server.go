@@ -10,6 +10,7 @@ import (
 	"io"
 
 	"github.com/sheringfords/seigo/internal/engine"
+	"github.com/sheringfords/seigo/internal/feedback"
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/protocol"
 	"github.com/sheringfords/seigo/internal/store"
@@ -206,6 +207,7 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 			"idempotency_key":   res.Run.IdempotencyKey,
 			"state":             res.Run.State,
 			"deduplicated":      res.Deduplicated,
+			"duplicate":         res.Duplicate,
 			"awaiting_approval": res.AwaitingApproval,
 			"exit_code":         res.Run.ExitCode,
 			"target_output":     output,
@@ -219,7 +221,10 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 		if res.RecordWarning != nil {
 			answer["settlement_warning"] = protocol.NotRecorded
 		}
-		return answer, !res.Succeeded()
+		if res.Duplicate {
+			answer["error"], answer["duplicate_of"] = feedback.CodeDuplicateCall, res.Run.ID
+		}
+		return answer, !res.Succeeded() || res.Duplicate
 
 	case "seigo_get_run":
 		var args struct {
@@ -303,7 +308,7 @@ func toolDefinitions() []map[string]any {
 					},
 					"idempotency_key": map[string]any{
 						"type":        "string",
-						"description": "Optional business idempotency key (auto-derived from action+inputs if omitted).",
+						"description": "Name of this one intent. The same key never runs twice, so use the same one to ask again and a new one for a new effect. Only an action with effect_identity can do without.",
 					},
 					"inputs": map[string]any{
 						"type":                 "object",

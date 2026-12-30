@@ -23,6 +23,7 @@ import (
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/server"
 	"github.com/sheringfords/seigo/internal/store"
+	"github.com/sheringfords/seigo/internal/testintent"
 )
 
 // Overload in virtual time (testing/synctest). The arrivals and service times come from
@@ -375,6 +376,7 @@ func TestDST_ControlPlaneLivenessUnderWriteStorm(t *testing.T) {
 			r.Header.Set("Content-Type", "application/json")
 			r.Header.Set("X-Seigo-Resource-Key", "ledger")
 			w := httptest.NewRecorder()
+			testintent.Add(r)
 			s.ServeHTTP(w, r)
 			return w
 		}

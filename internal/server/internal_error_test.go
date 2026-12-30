@@ -8,6 +8,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -19,6 +20,7 @@ import (
 	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/store"
+	"github.com/sheringfords/seigo/internal/testintent"
 )
 
 const hiddenText = "write /srv/seigo/private/seigo.db: no space left on device"
@@ -40,7 +42,7 @@ func TestInternalErrorsStayOnTheServer(t *testing.T) {
 	defer up.Close()
 	var log bytes.Buffer
 	s := v07Server(t, Options{Warnings: &log, Config: &config.Config{Version: 1, Targets: map[string]config.TargetConfig{
-		"pay": {BaseURL: up.URL, Policy: &config.PolicyConfig{Default: config.DefaultAllow}}}}})
+		"pay": {BaseURL: up.URL, AtomicErrors: true, Policy: &config.PolicyConfig{Default: config.DefaultAllow}}}}})
 	s.store, s.simulated = noOutcomes{s.store}, true // one try is enough
 	ts := httptest.NewServer(s)
 	defer ts.Close()
@@ -156,6 +158,7 @@ func TestProtocolHeaderIsChecked(t *testing.T) {
 			r.Header.Add("X-Seigo-Protocol", v)
 		}
 		w := httptest.NewRecorder()
+		testintent.Add(r)
 		s.ServeHTTP(w, r)
 		return w
 	}
@@ -196,12 +199,13 @@ func TestAutoReconcileHidesInternalErrors(t *testing.T) {
 		if r.Method == http.MethodPost { // applied, but the answer is lost
 			panic(http.ErrAbortHandler)
 		}
+		_, _ = io.WriteString(w, `{"status":"committed"}`)
 	}))
 	defer up.Close()
 	allow := &config.PolicyConfig{Default: config.DefaultAllow}
 	var log bytes.Buffer
 	s := v07Server(t, Options{Warnings: &log, Config: &config.Config{Version: 1, Targets: map[string]config.TargetConfig{
-		"pay":  {BaseURL: up.URL, Policy: allow, Reconcile: &config.ReconcileConfig{Driver: "http", URL: up.URL + "/{{.run_id}}"}},
+		"pay":  {BaseURL: up.URL, Policy: allow, Reconcile: &config.ReconcileConfig{Driver: "http", JSONField: "status", JSONEquals: "committed", AbsentStatus: []int{404}, URL: up.URL + "/{{.run_id}}"}},
 		"bare": {BaseURL: up.URL, Policy: allow},
 	}}})
 	ts := httptest.NewServer(s)

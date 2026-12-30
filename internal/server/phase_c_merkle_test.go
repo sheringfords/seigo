@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/sheringfords/seigo/internal/proof"
+	"github.com/sheringfords/seigo/internal/testintent"
 )
 
 func TestPhaseCProofEndpointMerkle(t *testing.T) {
@@ -19,7 +20,7 @@ func TestPhaseCProofEndpointMerkle(t *testing.T) {
 	r, _ := http.NewRequest(http.MethodPost, e.ts.URL+"/proxy/hook/notify", strings.NewReader(`{"msg":"merkle"}`))
 	r.Header.Set("Authorization", "Bearer agent-test-token")
 	r.Header.Set("X-Seigo-IFC-Session", e.session(t, "agent-test-token"))
-	resp, err := e.ts.Client().Do(r)
+	resp, err := testintent.Do(e.ts.Client(), r)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -33,7 +34,7 @@ func TestPhaseCProofEndpointMerkle(t *testing.T) {
 	get := func(q string) (int, []byte) {
 		req, _ := http.NewRequest(http.MethodGet, e.ts.URL+"/v1/runs/"+runID+"/proof"+q, nil)
 		req.Header.Set("Authorization", "Bearer operator-test-token")
-		resp, err := e.ts.Client().Do(req)
+		resp, err := testintent.Do(e.ts.Client(), req)
 		if err != nil {
 			t.Fatal(err)
 		}

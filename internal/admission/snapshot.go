@@ -166,6 +166,12 @@ func PolicyRevision(target config.TargetConfig) string {
 	if len(target.EffectIdentity)+len(target.ToolEffectIdentity)+len(target.RouteEffectIdentity) > 0 {
 		rev["effect_identity"] = []any{target.EffectIdentity, target.ToolEffectIdentity, target.RouteEffectIdentity, target.EffectIdentityWindow}
 	}
+	if target.AtomicErrors || len(target.ToolAtomicErrors) > 0 {
+		rev["atomic_errors"] = []any{target.AtomicErrors, target.ToolAtomicErrors}
+	}
+	if target.MCPIdempotency != nil {
+		rev["mcp_idempotency"] = target.MCPIdempotency
+	}
 	return Digest("pr1:", rev)
 }
 

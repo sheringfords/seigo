@@ -635,7 +635,7 @@ func TestLiveRuleBeforeRetry(t *testing.T) {
 	}))
 	t.Cleanup(lost.Close)
 	w := newLiveWorld(t, func(c *config.Config) {
-		c.Targets["mail"] = config.TargetConfig{Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: lost.URL, Effect: "idempotent", DedupeRetention: "24h"}
+		c.Targets["mail"] = config.TargetConfig{Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: lost.URL, Effect: "idempotent", AllowTools: []string{}, DedupeRetention: "24h"}
 	})
 	first := w.post("agent", "/send", `{"n":1}`)
 	if first.code == 200 || arrived.Load() != 1 {

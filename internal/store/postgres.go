@@ -132,10 +132,23 @@ func (p *PostgresStore) Close() error {
 // insertRun writes the row of a run and its search attributes in the transaction of
 // the caller. conflict says what happens when the row is there already; it reports
 // false if that left the row out.
+// pgLockKV is what UpdateKV holds while it changes an entry.
+const pgLockKV = `SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))`
+
+// createTx is for transactions that call insertRun. What they read after a lock has to be
+// what its last holder committed.
+var createTx = pgx.TxOptions{IsoLevel: pgx.ReadCommitted}
+
 func (p *PostgresStore) insertRun(ctx context.Context, tx pgx.Tx, r RunRecord, conflict string) (bool, error) {
 	inputJSON, err := json.Marshal(r.Inputs)
 	if err != nil {
 		return false, err
+	}
+	if r.Scope != nil {
+		// Before the insert: whoever ends the scope sees the run, or the run sees the end.
+		if _, err := tx.Exec(ctx, pgLockKV, IntentScopes, r.Scope.Name); err != nil {
+			return false, err
+		}
 	}
 	output, encoding := EncodeOutput(r.TargetOutput)
 	tag, err := tx.Exec(ctx, `
@@ -158,7 +171,10 @@ INSERT INTO runs (
 	if err := insertAttributes(ctx, pgShadowTx{tx}, r); err != nil {
 		return true, err
 	}
-	return true, insertAwakeable(ctx, pgShadowTx{tx}, r)
+	if err := insertAwakeable(ctx, pgShadowTx{tx}, r); err != nil {
+		return true, err
+	}
+	return true, checkIntentScope(ctx, pgShadowTx{tx}, r)
 }
 
 // It names no index: a key is unique in two of them, and a run that arrives at the same
@@ -167,7 +183,7 @@ const keepExistingRun = `
 ON CONFLICT DO NOTHING`
 
 func (p *PostgresStore) CreateRun(ctx context.Context, r RunRecord) error {
-	return pgx.BeginFunc(ctx, p.pool, func(tx pgx.Tx) error {
+	return pgx.BeginTxFunc(ctx, p.pool, createTx, func(tx pgx.Tx) error {
 		_, err := p.insertRun(ctx, tx, r, "")
 		return err
 	})
@@ -176,7 +192,7 @@ func (p *PostgresStore) CreateRun(ctx context.Context, r RunRecord) error {
 func (p *PostgresStore) CreateRunIfNotExists(ctx context.Context, r RunRecord) (RunRecord, bool, error) {
 	r.TenantID = runTenantOr(r.TenantID)
 	created := false
-	if err := pgx.BeginFunc(ctx, p.pool, func(tx pgx.Tx) (err error) {
+	if err := pgx.BeginTxFunc(ctx, p.pool, createTx, func(tx pgx.Tx) (err error) {
 		created, err = p.insertRun(ctx, tx, r, keepExistingRun)
 		return err
 	}); err != nil {
@@ -199,7 +215,7 @@ func (p *PostgresStore) CreateRunWithEventIfNotExists(ctx context.Context, id *p
 		return RunRecord{}, false, errors.New("create run with event: nil identity")
 	}
 	r.TenantID = runTenantOr(r.TenantID)
-	tx, err := p.pool.Begin(ctx)
+	tx, err := p.pool.BeginTx(ctx, createTx)
 	if err != nil {
 		return RunRecord{}, false, err
 	}
@@ -291,7 +307,7 @@ func (p *PostgresStore) UpdateKVWithRuns(ctx context.Context, namespace, key str
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	// Serialize concurrent inserts/updates for (namespace, key) via transactional advisory lock.
-	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))`, namespace, key); err != nil {
+	if _, err := tx.Exec(ctx, pgLockKV, namespace, key); err != nil {
 		return err
 	}
 	var current string
@@ -586,7 +602,7 @@ func (p *PostgresStore) AppendEvent(ctx context.Context, id *proof.Identity, ev 
 	return signed, nil
 }
 
-func (p *PostgresStore) Reconcile(ctx context.Context, id *proof.Identity, r RunRecord, ev proof.Event) error {
+func (p *PostgresStore) Reconcile(ctx context.Context, id *proof.Identity, r RunRecord, seenAt string, ev proof.Event) error {
 	if err := checkReconciled(r); err != nil {
 		return err
 	}
@@ -600,14 +616,14 @@ func (p *PostgresStore) Reconcile(ctx context.Context, id *proof.Identity, r Run
 UPDATE runs SET state = 'RECONCILED',
     reconciliation_disposition = $1, reconciliation_reason = $2, reconciliation_actor = $3,
     reconciled_at = $4, updated_at = $5
-WHERE id = $6 AND state = 'UNCERTAIN'`,
-		r.ReconciliationDisposition, printable(r.ReconciliationReason), r.ReconciliationActor, r.ReconciledAt, r.UpdatedAt, r.ID,
+WHERE id = $6 AND state = 'UNCERTAIN' AND dispatch_generation = $7 AND updated_at = $8`,
+		r.ReconciliationDisposition, printable(r.ReconciliationReason), r.ReconciliationActor, r.ReconciledAt, r.UpdatedAt, r.ID, r.DispatchGeneration, seenAt,
 	)
 	if err != nil {
 		return err
 	}
 	if tag.RowsAffected() != 1 {
-		return errors.New("run no longer uncertain")
+		return ErrRunChanged
 	}
 	if _, err := pgAppendEvent(ctx, tx, id, ev); err != nil {
 		return err

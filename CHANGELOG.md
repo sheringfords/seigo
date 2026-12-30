@@ -95,9 +95,32 @@
 35. **`seigo serve --anchor-file` does not start if the database is behind the anchor log.** After a restore that you want, begin a new file with
     `seigo anchor publish --new-log`. See [restore](docs/operations.md#restore).
 36. **An answer that is no text is base64 in the API**, and `target_output_encoding` says so.
+37. **A write needs a key of its own, or a declared `effect_identity`.** Without either it is refused with `428` and the code `intent_key_required`, and nothing
+    is sent. Seigo made the key from the call before, so a second refund that was meant looked like a repeat of the first. The key is in `X-Seigo-Key` or
+    `Idempotency-Key`, for MCP also in `_meta["io.seigo/intent-key"]`, and in `seigo run --key`. For harnesses that send no key, name the parameters in
+    `effect_identity`. `seigo config check` and `seigo serve` name the targets where neither is set up. Runs that an older version left open are still found.
+    See [which write is which](docs/config-v2.md#which-write-is-which).
+38. **An equal call without a key gets `409 duplicate_call`**, with `duplicate_of`, and no longer the old answer with a `200`. This lasts for the
+    `effect_identity_window`, 24 hours by default. After it an equal call is a new intent and is sent. `seigo run` ends with exit code 5 for a duplicate.
+    A call with the same key gets the old answer as before, now with `X-Seigo-Duplicate-Of`, or `_meta["io.seigo/duplicate_of"]` for MCP.
+    `io.seigo/occurrence` needs an `effect_identity` now, and occurrence 2 waits for an operator. A harness that repeats on purpose sends a new key instead.
+39. **An error of a target leaves the run `UNCERTAIN`** and not `FAILED`: `isError`, a JSON-RPC error, and every `4xx`. A server that failed halfway answers
+    the same way. If yours changes nothing when it answers with an error, set `atomic_errors: true` on the target, or `tool_atomic_errors` for single tools.
+40. **`effect: idempotent` on an MCP target needs `mcp_idempotency`**, and `seigo.yaml` is refused without it. An MCP server does not see the
+    `Idempotency-Key` header, so Seigo puts the key into the call, where `key` says. Check the server with `seigo target verify-idempotency` first.
+    A target that is a plain HTTP API and no MCP server says `allow_tools: []`.
+41. **An `http` probe needs `json_field` and `json_equals`**, and `seigo.yaml` is refused without them. A `200` alone proves nothing. A `404` means absent
+    only if `absent_status` names it.
+42. **`seigo reconcile` and `POST /v1/runs/{id}/reconcile` do not settle a run that has changed** since it was read. The route answers `409 run_changed`.
+    With `--generation`, or `dispatch_generation` and `updated_at` in the body, the decision is about the attempt that you looked at.
 
 ### Fixed
 
+- A decision of an operator could settle a newer attempt than the one that they had looked at.
+- The policy cut `\v`, `\f` and Unicode spaces around a body, which JSON does not allow and a target does not cut. Such a JSON body is refused now, and in a form
+  the rules see the character.
+- An error to the second attempt of an `idempotent` call ended the run as `FAILED`, although the first attempt may have taken effect. It stays `UNCERTAIN` now.
+- An `idempotent` tool was called again on MCP although its server never got the key, so the effect could happen twice.
 - On PostgreSQL, an answer with a NUL byte or with bytes that are not UTF-8, such as a PDF, could not be stored. The effect had taken place, and the caller got an
   error. Such answers are stored in base64 now, on both databases, and a repeated call gets the same bytes.
 - The outcome of a call was written with one try of 5 seconds. There are more tries now, for up to 15 seconds.

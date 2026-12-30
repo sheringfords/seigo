@@ -48,13 +48,17 @@ func TestParseEffectFailsClosed(t *testing.T) {
 		t.Fatalf("unvalidated bogus effect resolved to %q, want pivot", c)
 	}
 	tgt := TargetConfig{Effect: "idempotent", ToolEffects: map[string]string{"search": "read_only", "wire": "pivot"}}
+	if tgt.EffectFor("other") != EffectUnspecified { // nothing carries the key to it
+		t.Fatalf("a tool without a key counts as %s", tgt.EffectFor("other"))
+	}
+	tgt.MCPIdempotency = &MCPIdempotency{Key: "arguments.key", Supported: true}
 	if tgt.EffectFor("search") != EffectReadOnly || tgt.EffectFor("wire") != EffectPivot || tgt.EffectFor("other") != EffectIdempotent || tgt.EffectFor("") != EffectIdempotent {
 		t.Fatalf("EffectFor resolution wrong: %+v", tgt)
 	}
 }
 
 func TestEffectValidation(t *testing.T) {
-	rc := &ReconcileConfig{Driver: "http", URL: "http://127.0.0.1/x"}
+	rc := &ReconcileConfig{Driver: "http", JSONField: "status", JSONEquals: "committed", AbsentStatus: []int{404}, URL: "http://127.0.0.1/x"}
 	cases := []struct {
 		name    string
 		cfg     Config
@@ -90,8 +94,8 @@ func TestEffectValidation(t *testing.T) {
 		{"target-pivot-needs-reconcile", Config{Version: 1, Targets: map[string]TargetConfig{"pay": {BaseURL: "http://127.0.0.1", Effect: "pivot"}}}, "requires a reconcile driver"},
 		{"target-tool-pivot-needs-reconcile", Config{Version: 1, Targets: map[string]TargetConfig{"mcp1": {BaseURL: "http://127.0.0.1", ToolEffects: map[string]string{"wire": "pivot"}}}}, "requires a reconcile driver"},
 		{"target-tool-unknown", Config{Version: 1, Targets: map[string]TargetConfig{"mcp1": {BaseURL: "http://127.0.0.1", ToolEffects: map[string]string{"x": "nah"}}}}, "unknown effect class"},
-		{"target-valid", Config{Version: 1, Targets: map[string]TargetConfig{"mcp1": {BaseURL: "http://127.0.0.1", Effect: "idempotent", DedupeRetention: "24h", ToolEffects: map[string]string{"list": "read_only", "wire": "pivot"}, Reconcile: rc}}}, ""},
-		{"target-tool-retention-from-target", Config{Version: 1, Targets: map[string]TargetConfig{"mcp2": {BaseURL: "http://127.0.0.1", DedupeRetention: "24h", ToolEffects: map[string]string{"refund": "idempotent"}}}}, ""},
+		{"target-valid", Config{Version: 1, Targets: map[string]TargetConfig{"mcp1": {BaseURL: "http://127.0.0.1", MCPIdempotency: &MCPIdempotency{Key: "arguments.key", Supported: true}, Effect: "idempotent", DedupeRetention: "24h", ToolEffects: map[string]string{"list": "read_only", "wire": "pivot"}, Reconcile: rc}}}, ""},
+		{"target-tool-retention-from-target", Config{Version: 1, Targets: map[string]TargetConfig{"mcp2": {BaseURL: "http://127.0.0.1", MCPIdempotency: &MCPIdempotency{Key: "arguments.key", Supported: true}, DedupeRetention: "24h", ToolEffects: map[string]string{"refund": "idempotent"}}}}, ""},
 		{"target-read-only-valid", Config{Version: 1, Targets: map[string]TargetConfig{"search1": {BaseURL: "http://127.0.0.1", Effect: "read_only", ReadOnlyRoutes: []string{"POST /search", "post /v1/query/"}}}}, ""},
 	}
 	for _, tc := range cases {
@@ -223,7 +227,7 @@ func TestAbsentRetryNeedsOptIn(t *testing.T) {
 			}
 		}
 	}
-	probe := &ReconcileConfig{Driver: "http", URL: "http://127.0.0.1/x"}
+	probe := &ReconcileConfig{Driver: "http", JSONField: "status", JSONEquals: "committed", AbsentStatus: []int{404}, URL: "http://127.0.0.1/x"}
 	for name, cfg := range map[string]Config{
 		"action": {Version: 1, Actions: map[string]Action{"act": {Command: "true", VerifyCmd: "true", Effect: "pivot", AllowTimedAbsentRetry: true}}},
 		"target": {Version: 1, Targets: map[string]TargetConfig{"tgt": {BaseURL: "http://127.0.0.1", Effect: "pivot", Reconcile: probe, AllowTimedAbsentRetry: true}}},
@@ -238,12 +242,34 @@ func TestAbsentRetryNeedsOptIn(t *testing.T) {
 		t.Errorf("a pivot target with another tool: %v", err)
 	}
 	for _, line := range []string{"", "    allow_timed_absent_retry: true\n"} {
-		cfg, err := loadText(t, "version: 2\nproject: p\nagents: { a: { targets: [crm] } }\noperators: { o: {} }\ntargets:\n  crm:\n    designate: { http: { url: \"https://crm.example.com\" } }\n    allow: [\"POST /x\"]\n    probe: { http: { url: \"https://crm.example.com/x\" } }\n"+line)
+		cfg, err := loadText(t, "version: 2\nproject: p\nagents: { a: { targets: [crm] } }\noperators: { o: {} }\ntargets:\n  crm:\n    designate: { http: { url: \"https://crm.example.com\" } }\n    allow: [\"POST /x\"]\n    probe: { http: { url: \"https://crm.example.com/x\", json_field: status, json_equals: done } }\n"+line)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if got := cfg.Targets["crm"].AllowTimedAbsentRetry; got != (line != "") {
 			t.Errorf("version 2 with %q: %v", line, got)
+		}
+	}
+}
+
+// A probe that could never confirm a write is refused when the file is read, not when
+// somebody needs it.
+func TestHTTPProbeNeedsAnAssertion(t *testing.T) {
+	for name, c := range map[string]struct {
+		rc   ReconcileConfig
+		want string
+	}{
+		"complete":            {ReconcileConfig{JSONField: "status", JSONEquals: "done", AbsentStatus: []int{404}}, ""},
+		"never absent":        {ReconcileConfig{JSONField: "status", JSONEquals: "done"}, ""},
+		"status only":         {ReconcileConfig{CommittedStatus: []int{200}, AbsentStatus: []int{404}}, "json_field and reconcile.json_equals"},
+		"no value":            {ReconcileConfig{JSONField: "status"}, "json_field and reconcile.json_equals"},
+		"no field":            {ReconcileConfig{JSONEquals: "done"}, "json_field and reconcile.json_equals"},
+		"200 is both":         {ReconcileConfig{JSONField: "status", JSONEquals: "done", AbsentStatus: []int{404, 200}}, "HTTP 200 cannot be"},
+		"a named one is both": {ReconcileConfig{JSONField: "status", JSONEquals: "done", CommittedStatus: []int{201}, AbsentStatus: []int{201}}, "HTTP 201 cannot be"},
+	} {
+		c.rc.Driver, c.rc.URL = "http", "http://127.0.0.1/x"
+		if err := c.rc.Validate(); (err == nil) != (c.want == "") || err != nil && !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: %v", name, err)
 		}
 	}
 }

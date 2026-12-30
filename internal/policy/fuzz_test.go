@@ -78,7 +78,8 @@ func FuzzPolicyEval(f *testing.F) {
 // that is accepted is JSON, means the same to encoding/json, and repeats no member.
 func FuzzParamsFromJSONStrict(f *testing.F) {
 	for _, s := range []string{``, ` `, `null`, `{}`, `{"a":1}`, `{"a":1,"a":2}`, `{"a":{"b":1,"\u0062":2}}`, `{"a":[{"b":1,"b":2}]}`, `[]`, `1`, `{"a":1}{"a":2}`,
-		`{"a":1} x`, `{"a":1e999}`, `{"A":1,"a":2}`, `{"a":`, `{"a":"\ud800"}`, "{\"a\":\"\xff\"}"} {
+		`{"a":1} x`, `{"a":1e999}`, `{"A":1,"a":2}`, `{"a":`, `{"a":"\ud800"}`, "{\"a\":\"\xff\"}",
+		"\v\v{\"a\":1}", "\v\v{\"\xff\":\"\xff00\"}", "{\"a\":1}\f", "\u00a0{}", "\v", " \t\r\n{\"a\":1}\n"} {
 		f.Add([]byte(s))
 	}
 	f.Fuzz(func(t *testing.T, in []byte) {
@@ -92,7 +93,7 @@ func FuzzParamsFromJSONStrict(f *testing.F) {
 		if got == nil {
 			t.Fatalf("%q: no map and no error", in)
 		}
-		if strings.TrimSpace(string(in)) == "" {
+		if strings.Trim(string(in), " \t\r\n") == "" {
 			return
 		}
 		var want map[string]any

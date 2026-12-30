@@ -13,6 +13,7 @@ import (
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/proxy"
 	"github.com/sheringfords/seigo/internal/store"
+	"github.com/sheringfords/seigo/internal/testintent"
 )
 
 // TestApproveLocal: seigo approve releases a call that the stdio proxy holds in
@@ -48,7 +49,7 @@ func TestApproveLocal(t *testing.T) {
 			}
 		}()
 		var out bytes.Buffer
-		if err := p.Serve(t.Context(), strings.NewReader(strings.Replace(callPay, `"amount":5}`, `"amount":500}`, 1)+"\n"), &out, outR, inW); err != nil {
+		if err := p.Serve(t.Context(), testintent.Lines(strings.NewReader(strings.Replace(callPay, `"amount":5}`, `"amount":500}`, 1)+"\n")), &out, outR, inW); err != nil {
 			t.Fatal(err)
 		}
 		_ = inW.Close()

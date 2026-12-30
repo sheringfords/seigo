@@ -17,6 +17,7 @@ import (
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/proxy"
 	"github.com/sheringfords/seigo/internal/store"
+	"github.com/sheringfords/seigo/internal/testintent"
 )
 
 // exactKeyDownstream parses like a typical non-Go MCP server (exact key
@@ -77,7 +78,7 @@ func approvalSession(t *testing.T, opts proxy.Options, requests ...string) (int6
 	downOutR, downOutW := io.Pipe()
 	go down.serve(downInR, downOutW)
 	var out strings.Builder
-	if err := p.Serve(t.Context(), strings.NewReader(strings.Join(requests, "\n")+"\n"), &out, downOutR, downInW); err != nil {
+	if err := p.Serve(t.Context(), testintent.Lines(strings.NewReader(strings.Join(requests, "\n")+"\n")), &out, downOutR, downInW); err != nil {
 		t.Fatal(err)
 	}
 	_ = downInW.Close()

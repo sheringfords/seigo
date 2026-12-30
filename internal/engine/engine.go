@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/sheringfords/seigo/internal/admission"
 	"github.com/sheringfords/seigo/internal/alert"
 	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/effectkernel"
@@ -43,7 +44,9 @@ const (
 )
 
 var (
-	ErrUnknownAction       = errors.New("unknown action")
+	ErrUnknownAction = errors.New("unknown action")
+	// ErrIntentKeyRequired refuses an action that names no intent.
+	ErrIntentKeyRequired   = admission.ErrIntentKeyRequired
 	ErrMissingKey          = errors.New("idempotency key (--key) is required")
 	ErrIdempotencyConflict = errors.New("idempotency key already used for a different action or input")
 	ErrBlindReplayBlocked  = errors.New("blind replay blocked: run is in UNCERTAIN state and requires explicit human reconciliation")
@@ -89,8 +92,11 @@ type RunRequest struct {
 
 // RunResult is returned by Engine.Run.
 type RunResult struct {
-	Run                store.RunRecord
-	Deduplicated       bool
+	Run          store.RunRecord
+	Deduplicated bool
+	// Duplicate says that the caller gave no key and that an equal call was over
+	// already: Run is that one, and the caller may have meant a second effect.
+	Duplicate          bool
 	BlockedBlindReplay bool
 	AwaitingApproval   bool
 	AutoReconciled     bool
@@ -121,6 +127,11 @@ type ReconcileRequest struct {
 	Disposition string
 	Reason      string
 	Actor       string
+	// Generation and UpdatedAt are dispatch_generation and updated_at of the run that
+	// the operator looked at. A run that was sent again or changed since then is not
+	// settled (store.ErrRunChanged). Zero values stand for the run as it is now.
+	Generation int64
+	UpdatedAt  string
 }
 
 // New constructs an Engine.
