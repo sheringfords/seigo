@@ -92,6 +92,35 @@ var mutants = []mutant{
 		pkg: "./internal/server", run: "^TestRefusedCallIsNoDuplicate$",
 	},
 	{
+		name: "a decimal is longer than what can be read again", invariant: "I4",
+		file: "internal/model/decimal.go",
+		old:  "len(whole) > maxDecimalSide || d.scale() > maxDecimalSide",
+		new:  "len(whole) < 0",
+		pkg:  "./internal/model", run: "^TestDecimalHasOneFormPerValue$",
+	},
+	{
+		name: "the threshold of a stored rule is read as a float64", invariant: "I2",
+		file: "internal/rules/rules.go",
+		old: `	dec.UseNumber()
+	var got any`,
+		new: `	var got any`,
+		pkg: "./internal/server", run: "^TestLiveRuleNumbersAreExact$",
+	},
+	{
+		name: "two thresholds that a float64 cannot tell apart are one rule", invariant: "I2",
+		file: "internal/rules/rules.go",
+		old:  "if _, exact := d.Float64(); !exact {",
+		new:  "if _, exact := d.Float64(); false && !exact {",
+		pkg:  "./internal/server", run: "^TestLiveRuleNumbersAreExact$",
+	},
+	{
+		name: "the policy judges a rounded worker input", invariant: "I4",
+		file: "internal/server/effects.go",
+		old:  `"arguments": p.input}})`,
+		new:  `"arguments": json.RawMessage(arguments)}})`,
+		pkg:  "./internal/server", run: "^TestWorkerAmountIsExact$",
+	},
+	{
 		name: "a policy ignores the currency of the call", invariant: "I4",
 		file: "internal/policy/policy.go",
 		old:  "	case got != want:",
