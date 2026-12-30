@@ -95,7 +95,7 @@ func TestEveryCodeHasAVector(t *testing.T) {
 	for _, c := range f.Witnesses {
 		seen[c.Error] = true
 	}
-	for _, file := range []string{"json.go", "witness.go", "object.go", "../../tools/execution-witness-verify.mjs", "../../docs/witness-v1.md"} {
+	for _, file := range []string{"../canonjson/profile.go", "witness.go", "object.go", "../../tools/execution-witness-verify.mjs", "../../docs/witness-v1.md"} {
 		re := regexp.MustCompile(`fail\("([a-z_0-9]+)"`)
 		if file[len(file)-2:] == "md" {
 			re = regexp.MustCompile("(?m)^\\| `([a-z_0-9]+)` \\| [A-Z]")

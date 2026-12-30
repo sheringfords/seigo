@@ -30,6 +30,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/sheringfords/seigo/internal/canonjson"
 	"github.com/sheringfords/seigo/internal/proof"
 )
 
@@ -242,7 +243,7 @@ func setAt(doc any, toks []string, val any) (any, error) {
 
 // canonicalJSON encodes v with sorted object keys and numbers exactly as
 // parsed. It is the digest input for exceptions.
-func canonicalJSON(v any) ([]byte, error) { return json.Marshal(v) }
+func canonicalJSON(v any) ([]byte, error) { return canonjson.LegacyArguments(v) }
 
 // DigestAt returns the lowercase hex SHA-256 of the canonical JSON of the
 // subtree at pointer. Exceptions bind to this digest.
