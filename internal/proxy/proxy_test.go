@@ -504,7 +504,7 @@ func TestStdioCircuitCountsCallsInFlight(t *testing.T) {
 		t.Fatal(ok, err)
 	}
 	// The lease has one call: neither refusal below may cost it.
-	l, err := lease.NewManagerWithBackend(id, st).Issue(lease.Lease{AllowedActions: []string{"mcp:bank:transfer_funds"}, ResourcePrefix: "transfer_", MaxCalls: 1,
+	l, err := lease.NewManagerWithBackend(id, st).Issue(t.Context(), lease.Lease{AllowedActions: []string{"mcp:bank:transfer_funds"}, ResourcePrefix: "transfer_", MaxCalls: 1,
 		ExpiresAt: time.Now().Add(time.Hour).UTC().Format(time.RFC3339Nano)})
 	if err != nil {
 		t.Fatal(err)

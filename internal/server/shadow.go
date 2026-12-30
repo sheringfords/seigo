@@ -38,13 +38,13 @@ func (s *Server) newShadowManager() *shadow.Manager {
 		Store: sessions, Guards: guards, Identity: s.identity, Fence: s.gitFence, Config: s.cfg.Shadow, Now: s.now,
 		Dir:            filepath.Join(s.stateDir, "shadow"),
 		PolicyRevision: func(t string) string { return policyRevision(s.cfg.Targets[t]) + " " + s.cfg.Targets[t].BaseURL },
-		Admit: func(principal string) error {
+		Admit: func(ctx context.Context, principal string) error {
 			if s2, ok := s.store.(store.Stage2Store); ok {
-				if _, revoked, err := s2.IsPrincipalRevoked(context.Background(), principal); err != nil || revoked {
+				if _, revoked, err := s2.IsPrincipalRevoked(ctx, principal); err != nil || revoked {
 					return errors.New("principal " + principal + " is revoked or cannot be checked")
 				}
 			}
-			return s.guards.CheckQuarantine(guard.Request{AgentID: principal})
+			return s.guards.CheckQuarantine(guard.Request{Context: ctx, AgentID: principal})
 		},
 		CheckCall: func(in shadow.Intent) error {
 			req, err := policy.ReadRequest(in.ContentType, in.Query, []byte(in.Body))
@@ -87,12 +87,12 @@ func (s *Server) newShadowManager() *shadow.Manager {
 }
 
 // currentEnrollment identifies the device enrollment that principal has now.
-func (s *Server) currentEnrollment(principal string) (string, error) {
+func (s *Server) currentEnrollment(ctx context.Context, principal string) (string, error) {
 	s2, ok := s.store.(store.Stage2Store)
 	if !ok {
 		return "", nil
 	}
-	e, exists, err := s2.GetWorkloadEnrollment(context.Background(), principal)
+	e, exists, err := s2.GetWorkloadEnrollment(ctx, principal)
 	if err != nil {
 		return "", errors.New("the workload enrollment of " + principal + " cannot be checked")
 	}
@@ -106,15 +106,15 @@ func (s *Server) currentEnrollment(principal string) (string, error) {
 }
 
 // shadowWorker returns the enrollment that an external verifier has now.
-func (s *Server) shadowWorker(id string) (uint64, string, error) {
-	if err := errors.Join(s.shadow.Admit(id), s.shadow.Admit(shadow.VerifierPrefix+id)); err != nil {
+func (s *Server) shadowWorker(ctx context.Context, id string) (uint64, string, error) {
+	if err := errors.Join(s.shadow.Admit(ctx, id), s.shadow.Admit(ctx, shadow.VerifierPrefix+id)); err != nil {
 		return 0, "", err
 	}
 	s2, ok := s.store.(store.Stage2Store)
 	if !ok {
 		return 0, "", errors.New("this store holds no enrollments")
 	}
-	e, exists, err := s2.GetWorkloadEnrollment(context.Background(), shadow.VerifierPrefix+id)
+	e, exists, err := s2.GetWorkloadEnrollment(ctx, shadow.VerifierPrefix+id)
 	switch {
 	case err != nil:
 		return 0, "", errors.New("the enrollment of worker " + id + " cannot be checked")
@@ -165,14 +165,14 @@ func (s *Server) handleShadowEvidence(w http.ResponseWriter, r *http.Request) {
 	if !decodeWiringBody(w, r, &b) {
 		return
 	}
-	sess, err := s.shadow.SubmitEvidence(r.Context(), s.shadowCaller(p), r.PathValue("id"), b)
+	sess, err := s.shadow.SubmitEvidence(r.Context(), s.shadowCaller(r.Context(), p), r.PathValue("id"), b)
 	s.writeShadow(w, http.StatusOK, sess, err)
 }
 
 // shadowCaller derives the caller from authentication only.
-func (s *Server) shadowCaller(p authPrincipal) shadow.Caller {
+func (s *Server) shadowCaller(ctx context.Context, p authPrincipal) shadow.Caller {
 	// An error here is a revoked enrollment; the engine asks again and refuses.
-	enrollment, _ := s.currentEnrollment(p.Principal)
+	enrollment, _ := s.currentEnrollment(ctx, p.Principal)
 	return shadow.Caller{Principal: p.Principal, Tenant: s.boundTenant(p), Operator: p.Role == RoleOperator,
 		Global: s.isGlobalOperator(p), Enforced: p.Enforced, Enrollment: enrollment}
 }
@@ -195,7 +195,7 @@ func (s *Server) shadowAction(role string, do func(context.Context, shadow.Calle
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "this request takes no body"})
 			return
 		}
-		caller := s.shadowCaller(p)
+		caller := s.shadowCaller(r.Context(), p)
 		caller.SeenWitness = r.Header.Get("X-Seigo-Seen-Witness")
 		ctx, cancel := s.shadowContext(r)
 		defer cancel()
@@ -266,7 +266,7 @@ func (s *Server) handleShadowCreate(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := s.shadowContext(r)
 	defer cancel()
-	sess, access, err := s.shadow.Create(ctx, s.shadowCaller(p), req)
+	sess, access, err := s.shadow.Create(ctx, s.shadowCaller(ctx, p), req)
 	if err != nil {
 		s.writeShadow(w, 0, nil, err)
 		return
@@ -287,7 +287,7 @@ func (s *Server) handleShadowList(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	list, err := s.shadow.List(r.Context(), s.shadowCaller(p))
+	list, err := s.shadow.List(r.Context(), s.shadowCaller(r.Context(), p))
 	if err != nil {
 		s.writeShadow(w, 0, nil, err)
 		return
@@ -314,7 +314,7 @@ func (s *Server) handleShadowChanges(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid JSON body"})
 		return
 	}
-	sess, err := s.shadow.SetChanges(r.Context(), s.shadowCaller(p), r.PathValue("id"), req.Changes)
+	sess, err := s.shadow.SetChanges(r.Context(), s.shadowCaller(r.Context(), p), r.PathValue("id"), req.Changes)
 	s.writeShadow(w, http.StatusOK, sess, err)
 }
 
@@ -381,7 +381,7 @@ func (s *Server) handleShadowRehearse(w http.ResponseWriter, r *http.Request) {
 	if in.Key = key; key == "" {
 		in.Key = alt
 	}
-	res, err := s.shadow.Rehearse(r.Context(), s.shadowCaller(p), r.PathValue("id"), in, policyErr)
+	res, err := s.shadow.Rehearse(r.Context(), s.shadowCaller(r.Context(), p), r.PathValue("id"), in, policyErr)
 	if err != nil {
 		s.writeShadow(w, 0, nil, err)
 		return
@@ -484,7 +484,7 @@ func (s *Server) dispatchShadowIntent(ctx context.Context, creator, tenant, enro
 	if s.boundTenant(p) != tenant {
 		return pending("the session's creator no longer belongs to its tenant")
 	}
-	if now, err := s.currentEnrollment(creator); err != nil || now != enrollment {
+	if now, err := s.currentEnrollment(ctx, creator); err != nil || now != enrollment {
 		return pending("the author's workload enrollment changed since the session was created")
 	}
 	// The key may belong to an earlier run of another request, or of the same

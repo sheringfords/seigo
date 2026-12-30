@@ -61,7 +61,7 @@ func (m *Manager) GitRemote(ctx context.Context, c Caller, name string) (*Remote
 	if err != nil {
 		return nil, err
 	}
-	if err := m.Admit(c.Principal); err != nil {
+	if err := m.Admit(ctx, c.Principal); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrForbidden, err)
 	}
 	if err := m.granted(c.Principal, name, nil); err != nil {
@@ -118,7 +118,7 @@ func (m *Manager) Push(ctx context.Context, c Caller, name string, cmd PushComma
 	if err != nil {
 		return nil, err
 	}
-	if err := m.Admit(c.Principal); err != nil {
+	if err := m.Admit(ctx, c.Principal); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrForbidden, err)
 	}
 	branch, isBranch := strings.CutPrefix(cmd.Ref, branchPrefix)
@@ -172,7 +172,7 @@ func (m *Manager) receive(ctx context.Context, c Caller, app config.ShadowApp, i
 	if s.CreatedBy != c.Principal {
 		return nil, fmt.Errorf("%w: only the agent that created the session may change it", ErrForbidden)
 	}
-	if err := m.checkCreator(s); err != nil {
+	if err := m.checkCreator(ctx, s); err != nil {
 		return nil, err
 	}
 	s, nonce, err := m.claim(ctx, id, "push", StateOpen, PushTimeout, StateOpen, StateVerified)

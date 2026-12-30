@@ -71,7 +71,7 @@ func TestTxRepairAndResolveCommands(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		s, err := tx.NewCoordinatorWithBackend(id, be).Get("t1")
+		s, err := tx.NewCoordinatorWithBackend(id, be).Get(t.Context(), "t1")
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -40,14 +40,16 @@ func TestRestoredDatabaseDoesNotReviveAuthority(t *testing.T) {
 	}
 	_, out = e.req(t, "POST", "/v1/runs/"+id+"/approval-token", "operator-test-token", "", nil)
 	token, _ := out["approval_token"].(string)
-	l, err := e.s.leases.Issue(lease.Lease{AllowedActions: []string{"pay"}, MaxCalls: 1, ExpiresAt: time.Now().Add(time.Hour).UTC().Format(time.RFC3339Nano)})
+	l, err := e.s.leases.Issue(ctx, lease.Lease{AllowedActions: []string{"pay"}, MaxCalls: 1, ExpiresAt: time.Now().Add(time.Hour).UTC().Format(time.RFC3339Nano)})
 	if err != nil {
 		t.Fatal(err)
 	}
 	approve := func(e *phaseCEnv) (int, map[string]any) {
 		return e.req(t, "POST", "/v1/runs/"+id+"/approve", "operator-test-token", `{"approval_token":"`+token+`"}`, nil)
 	}
-	spend := func(e *phaseCEnv) error { return e.s.leases.AuthorizeAndConsume(l, "pay", "", model.MustDecimal("0")) }
+	spend := func(e *phaseCEnv) error {
+		return e.s.leases.AuthorizeAndConsume(ctx, l, "pay", "", model.MustDecimal("0"))
+	}
 
 	backup := func() string {
 		to := t.TempDir()
@@ -100,14 +102,14 @@ func TestRestoredDatabaseDoesNotReviveAuthority(t *testing.T) {
 	if err := spend(e); !errors.Is(err, lease.ErrLeaseSuperseded) {
 		t.Fatalf("a spent lease after the restore: %v", err)
 	}
-	if _, err := e.s.leases.Attenuate(l, lease.Lease{AllowedActions: []string{"pay"}, MaxCalls: 1, ExpiresAt: l.ExpiresAt}); !errors.Is(err, lease.ErrLeaseSuperseded) {
+	if _, err := e.s.leases.Attenuate(ctx, l, lease.Lease{AllowedActions: []string{"pay"}, MaxCalls: 1, ExpiresAt: l.ExpiresAt}); !errors.Is(err, lease.ErrLeaseSuperseded) {
 		t.Fatalf("a lease derived from a spent one: %v", err)
 	}
 	// The operator approves anew, and new leases work.
 	if st, out := e.approve(t, id); st != http.StatusOK {
 		t.Fatalf("a new approval: %d %v", st, out)
 	}
-	if l, err = e.s.leases.Issue(lease.Lease{AllowedActions: []string{"pay"}, MaxCalls: 1, ExpiresAt: l.ExpiresAt}); err != nil {
+	if l, err = e.s.leases.Issue(ctx, lease.Lease{AllowedActions: []string{"pay"}, MaxCalls: 1, ExpiresAt: l.ExpiresAt}); err != nil {
 		t.Fatal(err)
 	}
 	if err := spend(e); err != nil {
@@ -137,7 +139,7 @@ func TestUnwritableCheckpointStopsAuthority(t *testing.T) {
 	_, out = e.req(t, "POST", "/v1/runs/"+id+"/approval-token", "operator-test-token", "", nil)
 	token, _ := out["approval_token"].(string)
 	want := lease.Lease{AllowedActions: []string{"pay"}, MaxCalls: 1, ExpiresAt: time.Now().Add(time.Hour).UTC().Format(time.RFC3339Nano)}
-	l, err := e.s.leases.Issue(want)
+	l, err := e.s.leases.Issue(ctx, want)
 	if err != nil || token == "" {
 		t.Fatalf("control: %v %v", err, out)
 	}
@@ -152,10 +154,10 @@ func TestUnwritableCheckpointStopsAuthority(t *testing.T) {
 		st, _ := e.req(t, "POST", "/v1/runs/"+id+"/approve", "operator-test-token", `{"approval_token":"`+token+`"}`, nil)
 		return st
 	}
-	if err := e.s.leases.AuthorizeAndConsume(l, "pay", "", model.MustDecimal("0")); err == nil {
+	if err := e.s.leases.AuthorizeAndConsume(ctx, l, "pay", "", model.MustDecimal("0")); err == nil {
 		t.Error("a lease was spent")
 	}
-	if _, err := e.s.leases.Issue(want); err == nil {
+	if _, err := e.s.leases.Issue(ctx, want); err == nil {
 		t.Error("a lease was issued")
 	}
 	if st := approve(); st == http.StatusOK || applied.Load() != 0 {
@@ -167,7 +169,7 @@ func TestUnwritableCheckpointStopsAuthority(t *testing.T) {
 	if err := os.Rename(dir+".away", dir); err != nil {
 		t.Fatal(err)
 	}
-	if err := e.s.leases.AuthorizeAndConsume(l, "pay", "", model.MustDecimal("0")); err != nil {
+	if err := e.s.leases.AuthorizeAndConsume(ctx, l, "pay", "", model.MustDecimal("0")); err != nil {
 		t.Errorf("the lease with the checkpoint back: %v", err)
 	}
 	if st := approve(); st != http.StatusOK {
@@ -271,7 +273,7 @@ func TestCleanRestartPreservesAuthority(t *testing.T) {
 	}
 	first, firstToken := held(`{"n":1}`)
 	second, secondToken := held(`{"n":2}`)
-	l, err := e.s.leases.Issue(lease.Lease{AllowedActions: []string{"pay"}, MaxCalls: 1, ExpiresAt: time.Now().Add(time.Hour).UTC().Format(time.RFC3339Nano)})
+	l, err := e.s.leases.Issue(ctx, lease.Lease{AllowedActions: []string{"pay"}, MaxCalls: 1, ExpiresAt: time.Now().Add(time.Hour).UTC().Format(time.RFC3339Nano)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -299,11 +301,11 @@ func TestCleanRestartPreservesAuthority(t *testing.T) {
 	if st, out := approve(e, first, firstToken); st != http.StatusOK || applied.Load() != 1 {
 		t.Fatalf("the approval token after a clean restart: %d %v", st, out)
 	}
-	if err := e.s.leases.AuthorizeAndConsume(l, "pay", "", model.MustDecimal("0")); err != nil {
+	if err := e.s.leases.AuthorizeAndConsume(ctx, l, "pay", "", model.MustDecimal("0")); err != nil {
 		t.Fatalf("the lease after a clean restart: %v", err)
 	}
 	// What was spent stays spent.
-	if err := e.s.leases.AuthorizeAndConsume(l, "pay", "", model.MustDecimal("0")); !errors.Is(err, lease.ErrLeaseConsumed) {
+	if err := e.s.leases.AuthorizeAndConsume(ctx, l, "pay", "", model.MustDecimal("0")); !errors.Is(err, lease.ErrLeaseConsumed) {
 		t.Fatalf("second call of the lease: %v", err)
 	}
 	stop()
@@ -330,7 +332,7 @@ func TestCleanRestartPreservesAuthority(t *testing.T) {
 			t.Errorf("an approval token worked on the copy: %d %v", st, out)
 		}
 	}
-	if err := e.s.leases.AuthorizeAndConsume(l, "pay", "", model.MustDecimal("0")); !errors.Is(err, lease.ErrLeaseSuperseded) || applied.Load() != 1 {
+	if err := e.s.leases.AuthorizeAndConsume(ctx, l, "pay", "", model.MustDecimal("0")); !errors.Is(err, lease.ErrLeaseSuperseded) || applied.Load() != 1 {
 		t.Errorf("a spent lease on the copy: %v, %d calls", err, applied.Load())
 	}
 }

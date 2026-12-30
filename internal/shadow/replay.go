@@ -700,7 +700,7 @@ func (m *Manager) Traffic(ctx context.Context, c Caller, app string) ([]TrafficI
 
 // RegisterTraffic pins a fixture that a steward wrote.
 func (m *Manager) RegisterTraffic(ctx context.Context, c Caller, name string, x Exchange) (*TrafficItem, error) {
-	app, err := m.stewardApp(c, name)
+	app, err := m.stewardApp(ctx, c, name)
 	if err != nil {
 		return nil, err
 	}
@@ -723,7 +723,7 @@ func (m *Manager) RegisterTraffic(ctx context.Context, c Caller, name string, x 
 // DeleteTraffic removes a sample or a registered fixture, for example one that
 // recorded a wrong answer. A rule's fixture goes only with its rule.
 func (m *Manager) DeleteTraffic(ctx context.Context, c Caller, name, id string) error {
-	if _, err := m.stewardApp(c, name); err != nil {
+	if _, err := m.stewardApp(ctx, c, name); err != nil {
 		return err
 	}
 	if m.Guards == nil {

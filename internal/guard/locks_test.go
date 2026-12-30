@@ -51,11 +51,11 @@ func TestLocksOfAPivot(t *testing.T) {
 		if tok.ResourceKey != pivot || tok.Narrower == nil || tok.Narrower.ResourceKey != guard.LockKey("", key) {
 			t.Errorf("%s: %+v", key, tok)
 		}
-		locks.Release() // they belong to the dispatch now
-		if err := k.Concurrency.ValidateFence(*tok); err != nil {
+		locks.Release(t.Context()) // they belong to the dispatch now
+		if err := k.Concurrency.ValidateFence(t.Context(), *tok); err != nil {
 			t.Errorf("%s: %v", key, err)
 		}
-		if err := k.AbortFence(tok); err != nil {
+		if err := k.AbortFence(t.Context(), tok); err != nil {
 			t.Fatal(err)
 		}
 		// Nobody took these, so they are free after Release.
@@ -63,11 +63,11 @@ func TestLocksOfAPivot(t *testing.T) {
 		if locks, err = k.WaitForLocks(req, gp); err != nil {
 			t.Fatal(err)
 		}
-		locks.Release()
-		locks.Release()
+		locks.Release(t.Context())
+		locks.Release(t.Context())
 		if locks, err = k.WaitForLocks(req, gp); err != nil {
 			t.Fatalf("%s: after Release: %v", key, err)
 		}
-		locks.Release()
+		locks.Release(t.Context())
 	}
 }

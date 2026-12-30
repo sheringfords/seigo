@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"fmt"
 	"maps"
 	"net/http"
@@ -26,12 +27,12 @@ func (s *Server) handleRemoteProfile(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.requireRole(w, r, RoleOperator); !ok {
 		return
 	}
-	checks := s.remoteProfile()
+	checks := s.remoteProfile(r.Context())
 	ok := !slices.ContainsFunc(checks, func(c ProfileCheck) bool { return !c.OK })
 	writeJSON(w, http.StatusOK, map[string]any{"ok": ok, "checks": checks})
 }
 
-func (s *Server) remoteProfile() []ProfileCheck {
+func (s *Server) remoteProfile(ctx context.Context) []ProfileCheck {
 	var out []ProfileCheck
 	add := func(name string, ok bool, good, bad string) {
 		if !ok {
@@ -56,7 +57,7 @@ func (s *Server) remoteProfile() []ProfileCheck {
 		add("app "+name+": a steward can sign in", slices.ContainsFunc(app.Stewards, func(p string) bool { return p != "" && operators[p] }),
 			"yes", "none of its stewards is an operator of this server, so nobody can promote")
 		if app.VerifierURL != "" && s.shadow != nil {
-			inc, _, err := s.shadowWorker(app.VerifierWorkerID)
+			inc, _, err := s.shadowWorker(ctx, app.VerifierWorkerID)
 			add("app "+name+": verifier enrolled", err == nil, fmt.Sprintf("%s, incarnation %d", app.VerifierWorkerID, inc), fmt.Sprint(err))
 		}
 	}

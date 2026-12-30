@@ -26,7 +26,7 @@ func (m *Manager) SettlePromotion(ctx context.Context, c Caller, id string) (*Se
 	if !steward(c, app, s) {
 		return nil, ErrStewardOnly
 	}
-	if err := m.Admit(c.Principal); err != nil {
+	if err := m.Admit(ctx, c.Principal); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrForbidden, err)
 	}
 	s, nonce, err := m.claim(ctx, id, "settle", StatePromoting, promoteTimeout, StatePromoting)
@@ -57,7 +57,7 @@ func (m *Manager) SettlePromotion(ctx context.Context, c Caller, id string) (*Se
 		}
 		return out.view(), nil
 	}
-	return m.cleanup(s).view(), nil
+	return m.cleanup(ctx, s).view(), nil
 }
 
 // settle finds out what landed and signs the receipt for it. unchanged is true

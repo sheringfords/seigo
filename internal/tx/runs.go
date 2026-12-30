@@ -241,7 +241,7 @@ func (c *Coordinator) AttachRun(ctx context.Context, txID, stepID, runID string)
 		}
 		return st, nil
 	}
-	s, err := c.Get(txID)
+	s, err := c.Get(ctx, txID)
 	if err != nil {
 		return err
 	}
@@ -252,7 +252,7 @@ func (c *Coordinator) AttachRun(ctx context.Context, txID, stepID, runID string)
 	if _, err := check(s, facts); err != nil {
 		return err
 	}
-	if err := c.bindRun(runID, txID, stepID); err != nil {
+	if err := c.bindRun(ctx, runID, txID, stepID); err != nil {
 		return err
 	}
 	_, err = c.mutateSagaByRuns(ctx, txID, func(s *Saga, facts RunFacts) error {

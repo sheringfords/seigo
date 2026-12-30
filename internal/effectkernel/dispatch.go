@@ -66,7 +66,7 @@ func (k *Kernel) dispatch(ctx context.Context, run store.RunRecord, claim *permi
 		if permit.Unsent(err) {
 			return k.notSent(ctx, run, t, b, &admission.Refusal{Code: feedback.CodeClaimRefused, Detail: k.hide("use the dispatch claim", err), Cause: err})
 		}
-		k.settleBudget(run, b, Unknown)
+		k.settleBudget(ctx, run, b, Unknown)
 		return Outcome{Kind: Lost, Run: run, Terms: t, Err: err}
 	}
 	k.passed(ctx, run)
@@ -126,14 +126,14 @@ func (k *Kernel) settle(ctx context.Context, run store.RunRecord, t Terms, b *Bu
 		if done, ok := k.settleLate(ctx, run, rep); ok {
 			out.Run, err = done, nil
 		} else {
-			k.settleBudget(run, b, Unknown)
+			k.settleBudget(ctx, run, b, Unknown)
 			return Outcome{Kind: Lost, Run: run, Terms: t, Err: err, applied: succeeded(rep.State)}
 		}
 	}
 	if err != nil && succeeded(rep.State) {
 		fate = Unknown // the row does not say yet that it was applied
 	}
-	fenceErr := k.SettleBudget(b, fate)
+	fenceErr := k.SettleBudget(ctx, b, fate)
 	if fenceErr != nil {
 		k.notSettled(run, fenceErr)
 	}
@@ -212,7 +212,7 @@ func (k *Kernel) notSent(ctx context.Context, run store.RunRecord, t Terms, b *B
 		ev, fate = k.uncertainEvent(run, t, run.ErrorSummary), Unknown
 	}
 	out := Outcome{Kind: Refused, Run: run, Terms: t, Refusal: ref, Err: k.complete(ctx, run, ev)}
-	k.settleBudget(run, b, fate)
+	k.settleBudget(ctx, run, b, fate)
 	if state == store.StateUncertain {
 		k.alert("uncertain", run, run.ErrorSummary)
 	}

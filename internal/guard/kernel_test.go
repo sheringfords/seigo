@@ -31,7 +31,7 @@ func TestGuardKernel_WildcardTxQuarantine_DottedShadow_FenceBeforeLease_Renewer(
 	k := guard.New(st, id)
 
 	// 1. M-f: Fence is acquired BEFORE lease is charged — a transient 409 must NOT burn lease budget!
-	l, err := k.Leases.Issue(lease.Lease{
+	l, err := k.Leases.Issue(t.Context(), lease.Lease{
 		AllowedActions: []string{"pay"},
 		ResourcePrefix: "acct:",
 		MaxCalls:       1,
@@ -44,7 +44,7 @@ func TestGuardKernel_WildcardTxQuarantine_DottedShadow_FenceBeforeLease_Renewer(
 	lJSON, _ := json.Marshal(l)
 
 	// Hold lock on acct:1.
-	holderTok, err := k.Concurrency.Acquire("acct:1", "holder-run", "holder", 0, time.Minute)
+	holderTok, err := k.Concurrency.Acquire(t.Context(), "acct:1", "holder-run", "holder", 0, time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -64,7 +64,7 @@ func TestGuardKernel_WildcardTxQuarantine_DottedShadow_FenceBeforeLease_Renewer(
 		t.Fatalf("expected ErrResourceConflict while locked, got %v", err)
 	}
 	// Release lock -> same 1-call lease MUST succeed now!
-	if err := k.Concurrency.Abort(holderTok); err != nil {
+	if err := k.Concurrency.Abort(t.Context(), holderTok); err != nil {
 		t.Fatal(err)
 	}
 
@@ -82,12 +82,12 @@ func TestGuardKernel_WildcardTxQuarantine_DottedShadow_FenceBeforeLease_Renewer(
 	if err != nil {
 		t.Fatalf("expected valid nested amount to succeed, got %v", err)
 	}
-	if err := k.CommitFence(tok); err != nil {
+	if err := k.CommitFence(t.Context(), tok); err != nil {
 		t.Fatalf("commit fence: %v", err)
 	}
 
 	// 3. H-4: Tx quarantine blocks TxID without blocking unrelated agents; "*" wildcard blocks everyone.
-	if _, err := k.Airlock.Quarantine("tx_bad_1", "bad saga"); err != nil {
+	if _, err := k.Airlock.Quarantine(t.Context(), "tx_bad_1", "bad saga"); err != nil {
 		t.Fatal(err)
 	}
 	if err := k.CheckIdentityAndEpoch(guard.Request{AgentID: "clean-agent", TxID: "tx_bad_1"}, config.GuardPolicy{}); !errors.Is(err, guard.ErrQuarantined) {
@@ -96,7 +96,7 @@ func TestGuardKernel_WildcardTxQuarantine_DottedShadow_FenceBeforeLease_Renewer(
 	if err := k.CheckIdentityAndEpoch(guard.Request{AgentID: "clean-agent", TxID: "tx_good_2"}, config.GuardPolicy{}); err != nil {
 		t.Fatalf("unrelated tx should be allowed, got %v", err)
 	}
-	if _, err := k.Airlock.Quarantine("*", "emergency stop"); err != nil {
+	if _, err := k.Airlock.Quarantine(t.Context(), "*", "emergency stop"); err != nil {
 		t.Fatal(err)
 	}
 	if err := k.CheckIdentityAndEpoch(guard.Request{AgentID: "clean-agent"}, config.GuardPolicy{}); !errors.Is(err, guard.ErrQuarantined) {
@@ -145,7 +145,7 @@ func TestLeaseAmountFailsClosed(t *testing.T) {
 	const post = "http:bank:post:/refunds"
 	actions := []string{post, post + "?amount=9000", post + "?note=x&AMOUNT=1", post + "?a=%zz", post + "?note=x"}
 	issue := func(maxAmount string) string {
-		l, err := k.Leases.Issue(lease.Lease{AllowedActions: actions, MaxCalls: 2, MaxAmount: model.MustDecimal(maxAmount),
+		l, err := k.Leases.Issue(t.Context(), lease.Lease{AllowedActions: actions, MaxCalls: 2, MaxAmount: model.MustDecimal(maxAmount),
 			ExpiresAt: time.Now().UTC().Add(time.Minute).Format(time.RFC3339Nano)})
 		if err != nil {
 			t.Fatal(err)
@@ -202,7 +202,7 @@ func TestLeaseCurrencyAndTokensFailClosed(t *testing.T) {
 	k := guard.New(st, id)
 	const post = "http:llm:post:/chat"
 	actions := []string{post, post + "?currency=USD", post + "?limit=9"}
-	l, err := k.Leases.Issue(lease.Lease{AllowedActions: actions, MaxCalls: 50, MaxTotalAmount: model.MustDecimal("0.3"), Currency: "EUR", MaxTotalTokens: 300,
+	l, err := k.Leases.Issue(t.Context(), lease.Lease{AllowedActions: actions, MaxCalls: 50, MaxTotalAmount: model.MustDecimal("0.3"), Currency: "EUR", MaxTotalTokens: 300,
 		ExpiresAt: time.Now().UTC().Add(time.Minute).Format(time.RFC3339Nano)})
 	if err != nil {
 		t.Fatal(err)

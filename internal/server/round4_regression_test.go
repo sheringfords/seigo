@@ -187,9 +187,9 @@ func TestRound4_N2_CompensationNeverRotatesPastUncertainAttempt(t *testing.T) {
 		State: engine.StateFailed, ErrorSummary: "validation error", CreatedAt: now, UpdatedAt: now,
 	})
 
-	_, _ = coord.Begin("tx_n2")
-	_ = coord.AddStep("tx_n2", tx.Step{ID: "A", Action: "charge", CompensateAction: "refund"})
-	if err := coord.CommitStep("tx_n2", "A", "run_n2_stepA"); err != nil {
+	_, _ = coord.Begin(t.Context(), "tx_n2")
+	_ = coord.AddStep(t.Context(), "tx_n2", tx.Step{ID: "A", Action: "charge", CompensateAction: "refund"})
+	if err := coord.CommitStep(t.Context(), "tx_n2", "A", "run_n2_stepA"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -316,7 +316,7 @@ func TestRound4_H6_M4_M5_M6_ReconciliationRedaction_StdioRetry_QuarantineTx_DupK
 	}
 
 	// 4. M-4: Stdio MCP transient 409 RETRYABLE_CONFLICT retries cleanly once fence clears!
-	lockTok, err := srv.concurrency.Acquire("res:stdio409", "other", "other-agent", 0, time.Minute)
+	lockTok, err := srv.concurrency.Acquire(t.Context(), "res:stdio409", "other", "other-agent", 0, time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -345,7 +345,7 @@ func TestRound4_H6_M4_M5_M6_ReconciliationRedaction_StdioRetry_QuarantineTx_DupK
 	}
 
 	// Release lock -> Attempt 2 with exact same call MUST succeed!
-	if err := srv.concurrency.Abort(lockTok); err != nil {
+	if err := srv.concurrency.Abort(t.Context(), lockTok); err != nil {
 		t.Fatal(err)
 	}
 	var cIn2, cOut2 bytes.Buffer

@@ -1,11 +1,14 @@
 package effectkernel
 
 import (
+	"context"
+	"errors"
 	"testing"
 	"time"
 
 	"github.com/sheringfords/seigo/internal/concurrency"
 	"github.com/sheringfords/seigo/internal/config"
+	"github.com/sheringfords/seigo/internal/permit"
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/store"
 )
@@ -105,4 +108,91 @@ func TestAfterFinding(t *testing.T) {
 			t.Errorf("%s: %d until %v (%s), want %d until %v", name, got, until, why, c.want, c.until)
 		}
 	}
+}
+
+// moving lets the run go on in another process right when a worker settles, before the
+// store looks at the claim. The worker read the run before that.
+type moving struct {
+	store.Backend
+	move func()
+}
+
+func (m *moving) CompleteWithEvents(ctx context.Context, id *proof.Identity, owner string, generation int64, run store.RunRecord, evs ...proof.Event) error {
+	if move := m.move; move != nil {
+		m.move = nil
+		move()
+	}
+	return m.Backend.CompleteWithEvents(ctx, id, owner, generation, run, evs...)
+}
+
+// A worker knows what became of its own generation. If the call was sent again while it
+// settled, its answer says nothing about the newer generation, whatever state that is in.
+func TestWorkerSettlesItsOwnGenerationOnly(t *testing.T) {
+	const theirs, answer = `{"from":2}`, `{"from":1}`
+	store.OnEachTestBackend(t, func(t *testing.T, open func() store.Backend) {
+		ctx, be, id := context.Background(), open(), testIdentity(t)
+		terms := Terms{Worker: true, Timeout: 30 * time.Second}
+		expire := func(key string) {
+			t.Helper()
+			store.AgeClaim(t, be, runOf(t, be, key).ID, time.Hour)
+			run := runOf(t, be, key)
+			if err := process(be, id, "two", 0).Recover(ctx, &run); err != nil || run.State != store.StateUncertain {
+				t.Fatalf("%s: the run is %s, %v", key, run.State, err)
+			}
+		}
+		again := func(key string) {
+			t.Helper()
+			expire(key)
+			k, run := process(be, id, "two", 0), runOf(t, be, key)
+			if claim, err := permit.Retry(ctx, be, id, &run, k.lease(Terms{Timeout: time.Minute}, nil), 1, k.event(run, proof.EventProbeConfirmedAbsent, "test", Note{Summary: "absent"})); err != nil || claim == nil {
+				t.Fatal(claim, err)
+			}
+		}
+		for name, c := range map[string]struct {
+			move       func(key string)
+			want       string
+			generation int64
+			kind       Kind
+			output     string
+		}{
+			"the claim ended":              {expire, store.StateReconciled, 1, Sent, answer},
+			"sent again":                   {again, store.StateDispatched, 2, Lost, ""},
+			"sent again, and nobody knows": {func(key string) { again(key); expire(key) }, store.StateUncertain, 2, Lost, ""},
+			"sent again, and it was settled": {func(key string) {
+				again(key)
+				expire(key)
+				run := runOf(t, be, key)
+				if _, ok := process(be, id, "two", 0).settleLate(ctx, run, Report{State: store.StateReported, Output: theirs}); !ok {
+					t.Fatal("not settled")
+				}
+			}, store.StateReconciled, 2, Lost, theirs},
+		} {
+			slow := &moving{Backend: be}
+			k := process(slow, id, "one", 0)
+			if out := k.Submit(ctx, propose(k, name, &testCall{target: &target{}, terms: terms})); out.Err != nil {
+				t.Fatalf("%s: %+v", name, out)
+			}
+			run := runOf(t, be, name)
+			if run.State != store.StateDispatched || run.DispatchGeneration != 1 {
+				t.Fatalf("%s: %+v", name, run)
+			}
+			slow.move = func() { c.move(name) }
+			out := k.Settle(ctx, run, terms, run.DispatchOwner, 1, Report{State: store.StateReported, Output: answer})
+			if out.Kind != c.kind || out.Kind == Lost && (!errors.Is(out.Err, store.ErrLeaseLost) || out.Run.DispatchGeneration != c.generation) {
+				t.Errorf("%s: the worker hears %+v", name, out)
+			}
+			if run = runOf(t, be, name); run.State != c.want || run.DispatchGeneration != c.generation || run.TargetOutput != c.output {
+				t.Errorf("%s: the run is %s, generation %d, with %q", name, run.State, run.DispatchGeneration, run.TargetOutput)
+			}
+			events, err := be.ListEvents(ctx, run.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, ev := range events {
+				if ev.EventType == proof.EventTargetReported && !sameGeneration(ev, c.generation) {
+					t.Errorf("%s: %s %v", name, ev.Summary, ev.Details)
+				}
+			}
+		}
+	})
 }

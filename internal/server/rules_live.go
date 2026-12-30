@@ -141,7 +141,7 @@ func (s *Server) handleRuleEfficacy(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	sum, err := s.shadow.Efficacy(r.Context(), s.shadowCaller(p), r.URL.Query().Get("app"))
+	sum, err := s.shadow.Efficacy(r.Context(), s.shadowCaller(r.Context(), p), r.URL.Query().Get("app"))
 	if err != nil {
 		s.writeShadow(w, 0, nil, err)
 		return
@@ -160,7 +160,7 @@ func (s *Server) handleRuleCatches(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	out, err := s.shadow.RuleCatches(r.Context(), s.shadowCaller(p), r.PathValue("id"))
+	out, err := s.shadow.RuleCatches(r.Context(), s.shadowCaller(r.Context(), p), r.PathValue("id"))
 	s.writeShadowValue(w, http.StatusOK, map[string]any{"catches": out, "catches_kept_per_rule": rules.KeepCatches}, err)
 }
 
@@ -172,7 +172,7 @@ func (s *Server) handleRuleMode(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	rule, err := s.shadow.SetRuleMode(r.Context(), s.shadowCaller(p), r.PathValue("id"), req.Mode)
+	rule, err := s.shadow.SetRuleMode(r.Context(), s.shadowCaller(r.Context(), p), r.PathValue("id"), req.Mode)
 	s.writeShadowValue(w, http.StatusOK, rule, err)
 }
 
@@ -184,7 +184,7 @@ func (s *Server) handleRuleFalseReject(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	rule, err := s.shadow.MarkFalseReject(r.Context(), s.shadowCaller(p), r.PathValue("id"), req.Catch)
+	rule, err := s.shadow.MarkFalseReject(r.Context(), s.shadowCaller(r.Context(), p), r.PathValue("id"), req.Catch)
 	s.writeShadowValue(w, http.StatusOK, rule, err)
 }
 

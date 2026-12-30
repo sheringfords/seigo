@@ -54,7 +54,7 @@ func each(t *testing.T, fn func(t *testing.T, open func() *airlock.Airlock)) {
 func record(t *testing.T, al *airlock.Airlock, edges ...[4]string) {
 	t.Helper()
 	for _, e := range edges {
-		if err := al.RecordProvenance(e[0], e[1], e[2], e[3]); err != nil {
+		if err := al.RecordProvenance(t.Context(), e[0], e[1], e[2], e[3]); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -62,7 +62,7 @@ func record(t *testing.T, al *airlock.Airlock, edges ...[4]string) {
 
 func blocked(t *testing.T, al *airlock.Airlock, sub airlock.Subject) bool {
 	t.Helper()
-	err := al.Check(sub)
+	err := al.Check(t.Context(), sub)
 	if err != nil && !errors.Is(err, airlock.ErrQuarantined) {
 		t.Fatal(err)
 	}
@@ -87,7 +87,7 @@ func TestQuarantineStaysInItsTenant(t *testing.T) {
 			[4]string{"acme-behind", "acme-c", "globex-child", ""},
 			// A run of acme in which an agent of another tenant acted.
 			[4]string{"acme-mixed", "globex-y", "acme-root", ""})
-		rep, err := al.QuarantineWithin(airlock.KindRun, "acme-root", "loop", acme)
+		rep, err := al.QuarantineWithin(t.Context(), airlock.KindRun, "acme-root", "loop", acme)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -108,7 +108,7 @@ func TestQuarantineStaysInItsTenant(t *testing.T) {
 			}
 		}
 		// The same through a shared transaction.
-		if rep, err = al.QuarantineWithin(airlock.KindTx, "tx-shared", "loop", acme); err != nil || slices.Contains(rep.QuarantinedRuns, "globex-child") {
+		if rep, err = al.QuarantineWithin(t.Context(), airlock.KindTx, "tx-shared", "loop", acme); err != nil || slices.Contains(rep.QuarantinedRuns, "globex-child") {
 			t.Errorf("%+v %v", rep, err)
 		}
 	})
@@ -118,7 +118,7 @@ func TestQuarantineStaysInItsTenant(t *testing.T) {
 func TestQuarantineKindsDoNotMix(t *testing.T) {
 	each(t, func(t *testing.T, open func() *airlock.Airlock) {
 		al := open()
-		if _, err := al.QuarantineWithin(airlock.KindTx, "same", "r", airlock.Limits{}); err != nil {
+		if _, err := al.QuarantineWithin(t.Context(), airlock.KindTx, "same", "r", airlock.Limits{}); err != nil {
 			t.Fatal(err)
 		}
 		if blocked(t, al, airlock.Subject{AgentID: "same", RunID: "same", ParentRunID: "same"}) {
@@ -127,7 +127,7 @@ func TestQuarantineKindsDoNotMix(t *testing.T) {
 		if !blocked(t, al, airlock.Subject{TxID: "same"}) {
 			t.Error("the transaction is not fenced")
 		}
-		if _, err := al.QuarantineWithin(airlock.KindAgent, "*", "r", airlock.Limits{}); err == nil {
+		if _, err := al.QuarantineWithin(t.Context(), airlock.KindAgent, "*", "r", airlock.Limits{}); err == nil {
 			t.Error("an agent named * was taken as an ordinary one")
 		}
 		if blocked(t, al, airlock.Subject{AgentID: "anybody"}) {
@@ -144,7 +144,7 @@ func TestQuarantineFollowsTheWholeLineage(t *testing.T) {
 			[4]string{"r0", "a0", "r3", ""}, // closes a circle
 			[4]string{"r1", "a1", "r0", ""}, [4]string{"r2", "a2", "r1", ""}, [4]string{"r3", "a3", "r2", ""},
 			[4]string{"side", "a4", "r1", ""}, [4]string{"other", "a5", "", ""})
-		rep, err := al.Quarantine("r1", "bad input")
+		rep, err := al.Quarantine(t.Context(), "r1", "bad input")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -172,18 +172,18 @@ func TestFailedQuarantineWritesNothing(t *testing.T) {
 			"on a run":    {Run: func(id string) (bool, error) { return id != "r3", map[bool]error{true: broken}[id == "r3"] }},
 			"on an agent": {Agent: func(id string) (bool, error) { return id != "a3", map[bool]error{true: broken}[id == "a3"] }},
 		} {
-			if rep, err := al.QuarantineWithin(airlock.KindRun, "r1", "x", lim); !errors.Is(err, broken) || rep != nil {
+			if rep, err := al.QuarantineWithin(t.Context(), airlock.KindRun, "r1", "x", lim); !errors.Is(err, broken) || rep != nil {
 				t.Errorf("%s: %+v %v", name, rep, err)
 			}
 		}
-		if _, err := al.QuarantineWithin("saga", "r1", "x", airlock.Limits{}); err == nil {
+		if _, err := al.QuarantineWithin(t.Context(), "saga", "r1", "x", airlock.Limits{}); err == nil {
 			t.Error("an unknown kind was taken")
 		}
-		if _, err := al.QuarantineWithin(airlock.KindRun, "  ", "x", airlock.Limits{}); err == nil {
+		if _, err := al.QuarantineWithin(t.Context(), airlock.KindRun, "  ", "x", airlock.Limits{}); err == nil {
 			t.Error("a blank target was taken")
 		}
 		for _, again := range []func() *airlock.Airlock{func() *airlock.Airlock { return al }, open} { // open closes al
-			if agents, runs, err := again().Status(); err != nil || len(agents)+len(runs) != 0 {
+			if agents, runs, err := again().Status(t.Context()); err != nil || len(agents)+len(runs) != 0 {
 				t.Errorf("left behind: %v %v %v", agents, runs, err)
 			}
 		}
@@ -199,14 +199,14 @@ func TestQuarantineSurvivesRestartAndReplay(t *testing.T) {
 		// A retry of r2 that claims to come from nowhere.
 		record(t, al, [4]string{"r2", "innocent", "", ""})
 		al = open()
-		first, err := al.Quarantine("r1", "first")
+		first, err := al.Quarantine(t.Context(), "r1", "first")
 		if err != nil {
 			t.Fatal(err)
 		}
 		if want := []string{"r1", "r2"}; !slices.Equal(first.QuarantinedRuns, want) || !slices.Equal(first.QuarantinedAgents, []string{"a1", "a2"}) {
 			t.Fatalf("a replayed record changed the lineage: %+v", first)
 		}
-		second, err := al.Quarantine("r1", "second")
+		second, err := al.Quarantine(t.Context(), "r1", "second")
 		if err != nil || !slices.Equal(second.QuarantinedRuns, first.QuarantinedRuns) || !slices.Equal(second.QuarantinedAgents, first.QuarantinedAgents) {
 			t.Errorf("the same cut again: %+v %v", second, err)
 		}

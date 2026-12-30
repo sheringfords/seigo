@@ -38,7 +38,7 @@ func newRuleSaga(t *testing.T, steps ...Step) *ruleSaga {
 	}
 	t.Cleanup(func() { _ = st.Close() })
 	w := &ruleSaga{t, NewCoordinatorWithBackend(id, st), st, id}
-	if _, err := w.c.Begin("tx"); err != nil {
+	if _, err := w.c.Begin(context.Background(), "tx"); err != nil {
 		t.Fatal(err)
 	}
 	for _, s := range steps {
@@ -52,7 +52,7 @@ func (w *ruleSaga) add(s Step) {
 	if s.Action == "" {
 		s.Action = s.ID
 	}
-	if err := w.c.AddStep("tx", s); err != nil {
+	if err := w.c.AddStep(context.Background(), "tx", s); err != nil {
 		w.t.Fatal(err)
 	}
 }
@@ -70,7 +70,7 @@ func (w *ruleSaga) run(id, state, disposition string) string {
 func (w *ruleSaga) commit(ids ...string) {
 	w.t.Helper()
 	for _, id := range ids {
-		if err := w.c.CommitStep("tx", id, w.run(id, store.StateVerified, "")); err != nil {
+		if err := w.c.CommitStep(context.Background(), "tx", id, w.run(id, store.StateVerified, "")); err != nil {
 			w.t.Fatal(err)
 		}
 	}
@@ -78,7 +78,7 @@ func (w *ruleSaga) commit(ids ...string) {
 
 func (w *ruleSaga) saga() *Saga {
 	w.t.Helper()
-	s, err := w.c.Get("tx")
+	s, err := w.c.Get(context.Background(), "tx")
 	if err != nil {
 		w.t.Fatal(err)
 	}
@@ -150,19 +150,19 @@ func TestPivotOrderIsEnforcedOnExecution(t *testing.T) {
 		}
 	}
 	for _, id := range []string{"pay", "mail"} {
-		if err := w.c.CommitStep("tx", id, w.run(id, store.StateVerified, "")); err == nil {
+		if err := w.c.CommitStep(t.Context(), "tx", id, w.run(id, store.StateVerified, "")); err == nil {
 			t.Errorf("%s committed before what it was ordered after", id)
 		}
 	}
 	w.commit("peek", "book")
 	for _, id := range []string{"pay", "mail"} {
-		if err := w.c.CommitStep("tx", id, "run-"+id); err != nil {
+		if err := w.c.CommitStep(t.Context(), "tx", id, "run-"+id); err != nil {
 			t.Error(err)
 		}
 	}
 
 	w = newRuleSaga(t, Step{ID: "send"})
-	if err := w.c.AddStep("tx", Step{ID: "pay", Action: "pay", Effect: effectPivot}); !errors.Is(err, ErrPivotOrdering) {
+	if err := w.c.AddStep(t.Context(), "tx", Step{ID: "pay", Action: "pay", Effect: effectPivot}); !errors.Is(err, ErrPivotOrdering) {
 		t.Errorf("a step without an inverse was put before a pivot: %v", err)
 	}
 }
@@ -223,7 +223,7 @@ func TestStepInFlightHoldsCompensation(t *testing.T) {
 func TestAttachRun(t *testing.T) {
 	w := newRuleSaga(t, Step{ID: "a", CompensateAction: "undo"}, Step{ID: "b", CompensateAction: "undo", OperationKey: "key-b"})
 	ctx := context.Background()
-	if err := w.c.AddStep("tx", Step{ID: "c", Action: "c", OperationKey: "key-b"}); !errors.Is(err, ErrRunAlreadyBound) {
+	if err := w.c.AddStep(ctx, "tx", Step{ID: "c", Action: "c", OperationKey: "key-b"}); !errors.Is(err, ErrRunAlreadyBound) {
 		t.Errorf("two steps with one operation key: %v", err)
 	}
 	if err := w.c.AttachRun(ctx, "tx", "a", w.run("b", store.StateDispatched, "")); err == nil {
@@ -242,7 +242,7 @@ func TestAttachRun(t *testing.T) {
 	if err := w.c.AttachRun(ctx, "tx", "a", "run-a2"); !errors.Is(err, ErrRunAlreadyBound) {
 		t.Errorf("a second run hid one without an outcome: %v", err)
 	}
-	if err := w.c.CommitStep("tx", "a", "run-a2"); err == nil {
+	if err := w.c.CommitStep(ctx, "tx", "a", "run-a2"); err == nil {
 		t.Error("a second run committed the step of one without an outcome")
 	}
 	s := w.saga()

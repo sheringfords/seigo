@@ -146,6 +146,10 @@ func (k *Kernel) Settle(ctx context.Context, run store.RunRecord, t Terms, owner
 		if err != nil {
 			return fault(run, "read the run", err)
 		}
+		if now.DispatchGeneration != generation {
+			// Somebody sent the call again, and this worker knows nothing about that one.
+			return Outcome{Kind: Lost, Run: *now, Terms: t, Err: store.ErrLeaseLost}
+		}
 		run = *now
 	}
 	if run.State == store.StateUncertain && succeeded(rep.State) {
@@ -155,7 +159,7 @@ func (k *Kernel) Settle(ctx context.Context, run store.RunRecord, t Terms, owner
 		}
 	}
 	said := run.State == rep.State || run.State == store.StateReconciled && run.ReconciliationDisposition == store.DispositionSucceeded && succeeded(rep.State)
-	if run.DispatchGeneration == generation && said && run.TargetOutput == rep.Output {
+	if said && run.TargetOutput == rep.Output {
 		return Outcome{Kind: seenAs(run.State), Run: run, Terms: t, Detail: run.ErrorSummary, Repeated: true}
 	}
 	return Outcome{Kind: Lost, Run: run, Terms: t, Err: store.ErrLeaseLost}

@@ -40,7 +40,7 @@ func onEachManager(t *testing.T, test func(t *testing.T, m *Manager)) {
 // refused when it is used, whatever it widens.
 func TestForgedChildIsRefusedAtUse(t *testing.T) {
 	onEachManager(t, func(t *testing.T, m *Manager) {
-		root, err := m.Issue(payRoot())
+		root, err := m.Issue(t.Context(), payRoot())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -48,7 +48,7 @@ func TestForgedChildIsRefusedAtUse(t *testing.T) {
 			child := *root
 			child.ID, child.ParentLeaseID, child.Ancestors = id, root.ID, []string{root.ID}
 			change(&child)
-			if err := m.sign(&child); err != nil {
+			if err := m.sign(t.Context(), &child); err != nil {
 				t.Fatal(err)
 			}
 			return &child
@@ -71,13 +71,13 @@ func TestForgedChildIsRefusedAtUse(t *testing.T) {
 			"fine IFC":       func(l *Lease) { l.AllowFineGrainedIFC = true },
 			"negative total": func(l *Lease) { l.MaxTotalAmount = *dec("-1") },
 		} {
-			if err := m.AuthorizeAndConsumeWithContext(forge("lease_forged_"+name, change), payCall("10")); err == nil {
+			if err := m.AuthorizeAndConsumeWithContext(t.Context(), forge("lease_forged_"+name, change), payCall("10")); err == nil {
 				t.Errorf("%s: a child that allows more than its parent was accepted", name)
 			} else if name != "negative total" && !errors.Is(err, ErrPrivilegeEscalation) {
 				t.Errorf("%s: %v", name, err)
 			}
 		}
-		if err := m.AuthorizeAndConsumeWithContext(forge("lease_same", func(*Lease) {}), payCall("10")); err != nil {
+		if err := m.AuthorizeAndConsumeWithContext(t.Context(), forge("lease_same", func(*Lease) {}), payCall("10")); err != nil {
 			t.Errorf("a child with the limits of its parent: %v", err)
 		}
 	})
@@ -111,17 +111,17 @@ func TestChangedRowIsRefusedAtUse(t *testing.T) {
 	t.Cleanup(func() { _ = st.Close() })
 	be := &changedRow{Store: st}
 	m := NewManagerWithBackend(id, be)
-	root, err := m.Issue(payRoot())
+	root, err := m.Issue(context.Background(), payRoot())
 	if err != nil {
 		t.Fatal(err)
 	}
-	other, err := m.Issue(payRoot())
+	other, err := m.Issue(context.Background(), payRoot())
 	if err != nil {
 		t.Fatal(err)
 	}
 	spec := *root
 	spec.ID, spec.MaxCalls = "", 3
-	child, err := m.Attenuate(root, spec)
+	child, err := m.Attenuate(t.Context(), root, spec)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -150,19 +150,19 @@ func TestChangedRowIsRefusedAtUse(t *testing.T) {
 		"no lease in the root":          {root.ID, func(r *store.LeaseRow) { r.LeaseJSON = "{}" }},
 	} {
 		be.id, be.change = c.id, c.change
-		if err := m.AuthorizeAndConsumeWithContext(child, payCall("10")); !errors.Is(err, ErrLeaseCorrupt) {
+		if err := m.AuthorizeAndConsumeWithContext(t.Context(), child, payCall("10")); !errors.Is(err, ErrLeaseCorrupt) {
 			t.Errorf("%s: %v, want ErrLeaseCorrupt", name, err)
 		}
 	}
 	be.id = ""
-	if err := m.AuthorizeAndConsumeWithContext(child, payCall("10")); err != nil {
+	if err := m.AuthorizeAndConsumeWithContext(t.Context(), child, payCall("10")); err != nil {
 		t.Errorf("unchanged: %v", err)
 	}
 }
 
 func TestLeaseTotalsAndCurrency(t *testing.T) {
 	onEachManager(t, func(t *testing.T, m *Manager) {
-		root, err := m.Issue(payRoot())
+		root, err := m.Issue(t.Context(), payRoot())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -173,7 +173,7 @@ func TestLeaseTotalsAndCurrency(t *testing.T) {
 			t.Helper()
 			c := payCall("10")
 			change(&c)
-			if err := m.AuthorizeAndConsumeWithContext(l, c); !errors.Is(err, want) {
+			if err := m.AuthorizeAndConsumeWithContext(t.Context(), l, c); !errors.Is(err, want) {
 				t.Errorf("%s: %v, want %v", name, err, want)
 			}
 		}
@@ -187,34 +187,34 @@ func TestLeaseTotalsAndCurrency(t *testing.T) {
 		// Two holders of one dispatch are charged once, and the last one gives it back.
 		hold := func(h string) store.LeaseHold { return store.LeaseHold{Key: "run/1", Holder: h} }
 		for _, h := range []string{"a", "b"} {
-			if err := m.Reserve(root, payCall("50"), hold(h)); err != nil {
+			if err := m.Reserve(t.Context(), root, payCall("50"), hold(h)); err != nil {
 				t.Fatal(err)
 			}
 		}
 		spec := *root
 		spec.ID, spec.MaxCalls, spec.MaxTotalAmount, spec.MaxTotalTokens = "", 2, *dec("60"), 500
-		if _, err := m.Attenuate(root, spec); !errors.Is(err, ErrPrivilegeEscalation) {
+		if _, err := m.Attenuate(t.Context(), root, spec); !errors.Is(err, ErrPrivilegeEscalation) {
 			t.Errorf("a child got more than its parent has left: %v", err)
 		}
-		if err := m.Reserve(root, payCall("50"), store.LeaseHold{Key: "run/2", Holder: "a"}); err != nil {
+		if err := m.Reserve(t.Context(), root, payCall("50"), store.LeaseHold{Key: "run/2", Holder: "a"}); err != nil {
 			t.Fatal(err)
 		}
 		refused("over the total", root, func(c *AuthContext) { c.Amount = dec("0.01") }, ErrLeaseTotal)
 		for _, h := range []string{"a", "b"} {
-			if err := m.Settle(hold(h), false); err != nil {
+			if err := m.Settle(t.Context(), hold(h), false); err != nil {
 				t.Fatal(err)
 			}
 		}
 		// What a child spends counts for its parent.
-		child, err := m.Attenuate(root, func() Lease { s := spec; s.MaxTotalAmount = *dec("50"); return s }())
+		child, err := m.Attenuate(t.Context(), root, func() Lease { s := spec; s.MaxTotalAmount = *dec("50"); return s }())
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := m.AuthorizeAndConsumeWithContext(child, payCall("30.5")); err != nil {
+		if err := m.AuthorizeAndConsumeWithContext(t.Context(), child, payCall("30.5")); err != nil {
 			t.Fatal(err)
 		}
 		refused("over the total of the parent", root, func(c *AuthContext) { c.Amount = dec("19.51") }, ErrLeaseTotal)
-		if err := m.AuthorizeAndConsumeWithContext(root, payCall("19.5")); err != nil {
+		if err := m.AuthorizeAndConsumeWithContext(t.Context(), root, payCall("19.5")); err != nil {
 			t.Errorf("exactly the rest: %v", err)
 		}
 	})
@@ -224,7 +224,7 @@ func TestTokenTotalUnderConcurrency(t *testing.T) {
 	onEachManager(t, func(t *testing.T, m *Manager) {
 		spec := payRoot()
 		spec.MaxCalls = 100
-		root, err := m.Issue(spec)
+		root, err := m.Issue(t.Context(), spec)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -232,7 +232,7 @@ func TestTokenTotalUnderConcurrency(t *testing.T) {
 		var wg sync.WaitGroup
 		for range 24 {
 			wg.Go(func() {
-				switch err := m.AuthorizeAndConsumeWithContext(root, payCall("0.1")); {
+				switch err := m.AuthorizeAndConsumeWithContext(t.Context(), root, payCall("0.1")); {
 				case err == nil:
 					ok.Add(1)
 				case !errors.Is(err, ErrLeaseTotal):
@@ -263,7 +263,7 @@ func TestIssueRefusesUnclearTotals(t *testing.T) {
 	} {
 		spec := payRoot()
 		change(&spec)
-		if _, err := m.Issue(spec); err == nil {
+		if _, err := m.Issue(t.Context(), spec); err == nil {
 			t.Errorf("%s was accepted", name)
 		}
 	}

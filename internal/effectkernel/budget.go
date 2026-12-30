@@ -15,7 +15,7 @@ import (
 // capability lease.
 type Budget struct {
 	fence *concurrency.FenceToken
-	lease func(spent bool) error // nil when it was settled
+	lease func(ctx context.Context, spent bool) error // nil when it was settled
 }
 
 // Fate is what became of the dispatch that a Budget was reserved for.
@@ -50,24 +50,26 @@ func (k *Kernel) ReserveBudget(ctx context.Context, run store.RunRecord, req gua
 }
 
 // SettleBudget says what became of the dispatch. Each part is settled once: what
-// comes later changes nothing.
-func (k *Kernel) SettleBudget(b *Budget, f Fate) error {
+// comes later changes nothing. It belongs to the caller of ctx, and is done also when that
+// one has gone.
+func (k *Kernel) SettleBudget(ctx context.Context, b *Budget, f Fate) error {
+	ctx = context.WithoutCancel(ctx)
 	if f == GivenUp || f == Claimed {
 		if settle := b.lease; settle != nil {
 			b.lease = nil
-			if err := settle(f == Claimed); err != nil {
-				return errors.Join(fmt.Errorf("the lease stays charged for this call: %w", err), k.releaseFence(b, f))
+			if err := settle(ctx, f == Claimed); err != nil {
+				return errors.Join(fmt.Errorf("the lease stays charged for this call: %w", err), k.releaseFence(ctx, b, f))
 			}
 		}
 	}
-	return k.releaseFence(b, f)
+	return k.releaseFence(ctx, b, f)
 }
 
 // settleBudget is SettleBudget where the answer to the caller is the same either way.
 // What could not be written errs on the safe side: a lock stays until it expires, and
 // a lease keeps its charge. The operator is told, because both hold up later calls.
-func (k *Kernel) settleBudget(run store.RunRecord, b *Budget, f Fate) {
-	if err := k.SettleBudget(b, f); err != nil {
+func (k *Kernel) settleBudget(ctx context.Context, run store.RunRecord, b *Budget, f Fate) {
+	if err := k.SettleBudget(ctx, b, f); err != nil {
 		k.notSettled(run, err)
 	}
 }
@@ -76,15 +78,15 @@ func (k *Kernel) notSettled(run store.RunRecord, err error) {
 	logging.Or(k.Log).Warn("the lock or the lease of a run could not be settled", "run_id", run.ID, "error", err)
 }
 
-func (k *Kernel) releaseFence(b *Budget, f Fate) error {
+func (k *Kernel) releaseFence(ctx context.Context, b *Budget, f Fate) error {
 	fence := b.fence
 	switch f {
 	case GivenUp, NotApplied:
 		b.fence = nil
-		return k.Guards.AbortFence(fence)
+		return k.Guards.AbortFence(ctx, fence)
 	case Applied:
 		b.fence = nil
-		return k.Guards.CommitFence(fence)
+		return k.Guards.CommitFence(ctx, fence)
 	}
 	return nil
 }

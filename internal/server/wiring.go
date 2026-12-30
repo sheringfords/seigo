@@ -331,11 +331,11 @@ func (s *Server) memoryAccess(r *http.Request) (memory.Access, bool) {
 	}
 	var epochValidator func(ctx context.Context, principal, sessionID, branchID string, ep uint64) error
 	if s.epochs != nil {
-		epochValidator = func(_ context.Context, _ string, sessionID, branchID string, ep uint64) error {
+		epochValidator = func(ctx context.Context, _ string, sessionID, branchID string, ep uint64) error {
 			if strings.TrimSpace(sessionID) == "" {
 				return epoch.ErrUnknownSession
 			}
-			return s.epochs.ValidateCall(sessionID, ep, branchID, "")
+			return s.epochs.ValidateCall(ctx, sessionID, ep, branchID, "")
 		}
 	}
 	tenant := s.boundTenant(p)
@@ -659,7 +659,7 @@ func (s *Server) enforceGitIntent(w http.ResponseWriter, r *http.Request, p auth
 				}
 			}
 		}
-		if !covered || s.gitFence.Validate(&l) != nil {
+		if !covered || s.gitFence.Validate(r.Context(), &l) != nil {
 			writeJSON(w, 403, map[string]any{"error": "invalid git intent lease"})
 			return func() {}, false
 		}
@@ -671,7 +671,7 @@ func (s *Server) enforceGitIntent(w http.ResponseWriter, r *http.Request, p auth
 		return func() {}, false
 	}
 	return func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 2*time.Second)
 		defer cancel()
 		s.releaseGitFence(ctx, l)
 	}, true
@@ -710,7 +710,7 @@ func (s *Server) forwardCachedPassthrough(w http.ResponseWriter, r *http.Request
 	epoch, err := strconv.ParseUint(r.Header.Get("X-Seigo-Epoch"), 10, 64)
 	// Caching is opt-in through a valid server-tracked checkpoint; no unscoped
 	// responses or arbitrary caller epoch claims can seed the cache.
-	if !ok || !p.Enforced || session == "" || err != nil || s.epochs.ValidateCall(session, epoch, r.Header.Get("X-Seigo-Branch-Id"), "") != nil {
+	if !ok || !p.Enforced || session == "" || err != nil || s.epochs.ValidateCall(r.Context(), session, epoch, r.Header.Get("X-Seigo-Branch-Id"), "") != nil {
 		forward(w)
 		return
 	}

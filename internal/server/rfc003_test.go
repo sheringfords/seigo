@@ -168,7 +168,7 @@ func TestRFC003WorkloadBindingAndLoopbackEnforcement(t *testing.T) {
 	ts := httptest.NewServer(srv)
 	defer ts.Close()
 
-	l, err := srv.leases.Issue(lease.Lease{
+	l, err := srv.leases.Issue(t.Context(), lease.Lease{
 		AllowedActions: []string{"http:pay:post:/charges"},
 		MaxCalls:       5,
 		ExpiresAt:      time.Now().UTC().Add(5 * time.Minute).Format(time.RFC3339Nano),

@@ -141,7 +141,7 @@ func (c *Coordinator) ResolveStep(ctx context.Context, txID, stepID string, req 
 		return st, nil
 	}
 	var st Step
-	_, err := c.mutateSaga(txID, false, func(s *Saga) error {
+	_, err := c.mutateSaga(context.WithoutCancel(ctx), txID, false, func(s *Saga) error {
 		cur, err := check(s, strings.TrimSpace(req.AttemptID))
 		if err != nil {
 			return err
@@ -166,7 +166,7 @@ func (c *Coordinator) ResolveStep(ctx context.Context, txID, stepID string, req 
 	if req.Settle != nil {
 		if runs, err = req.Settle(ctx, st, applied, reason, actor); err != nil {
 			if errors.Is(err, ErrSettleRefused) {
-				_, cerr := c.mutateSaga(txID, false, func(s *Saga) error {
+				_, cerr := c.mutateSaga(context.WithoutCancel(ctx), txID, false, func(s *Saga) error {
 					if cur, err := check(s, attempt); err == nil {
 						cur.Resolving = nil
 						s.UpdatedAt = nowUTC()
@@ -179,7 +179,7 @@ func (c *Coordinator) ResolveStep(ctx context.Context, txID, stepID string, req 
 		}
 	}
 	rep := &ResolveReport{TxID: txID, StepID: stepID, AttemptID: attempt, Outcome: req.Outcome, Runs: runs}
-	_, err = c.mutateSaga(txID, false, func(s *Saga) error {
+	_, err = c.mutateSaga(context.WithoutCancel(ctx), txID, false, func(s *Saga) error {
 		st, err := check(s, attempt)
 		if err != nil {
 			return err

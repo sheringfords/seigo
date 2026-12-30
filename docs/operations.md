@@ -51,8 +51,8 @@ Seigo writes the record of a call before it sends the call. That helps only if P
   `ALTER ROLE seigo SET synchronous_commit = on`.
 
 **Connections.** A server opens up to 36 connections for agents and for its own work, and 12 more that only operators use: approvals, refusals,
-reconciliation, lists, health checks, and the short lookup of the token of each request. So an operator gets an answer also while agents hold all of theirs. The
-numbers are `overload.data_slots` and `overload.control_slots`, each plus 4. `max_connections` of PostgreSQL has to be enough for all servers
+reconciliation, lists, health checks, and the short lookup of the token of each request. So an operator gets an answer also while agents hold all of theirs. Calls under
+`/proxy`, `/mcp`, `/v1/effects` and `/v1/shadow` use the connections of agents, whoever makes them. The numbers are `overload.data_slots` and `overload.control_slots`, each plus 4. `max_connections` of PostgreSQL has to be enough for all servers
 together. `pool_max_conns` in the DSN sets the first number.
 
 **Time limits.** Opening a connection may take 5 seconds, a statement 30, and the wait for a lock in the database 10. A value that the DSN

@@ -92,13 +92,13 @@ func TestQueueIsFIFO(t *testing.T) {
 				mu.Lock()
 				order, epochs = append(order, i), append(epochs, toks[0].FenceEpoch)
 				mu.Unlock()
-				if v, err := c.Commit(toks[0]); err != nil || v != toks[0].FenceEpoch {
+				if v, err := c.Commit(t.Context(), toks[0]); err != nil || v != toks[0].FenceEpoch {
 					t.Errorf("commit: version %d, %v", v, err)
 				}
 			})
 			waiting(t, c, before+1)
 		}
-		if _, err := controllers[0].Commit(held[0]); err != nil {
+		if _, err := controllers[0].Commit(t.Context(), held[0]); err != nil {
 			t.Fatal(err)
 		}
 		wg.Wait()
@@ -171,7 +171,7 @@ func TestReleaseWakesAnotherServer(t *testing.T) {
 	}()
 	waiting(t, cs[1], 1)
 	time.Sleep(time.Second) // until it listens
-	if err := cs[0].Abort(held[0]); err != nil {
+	if err := cs[0].Abort(ctx, held[0]); err != nil {
 		t.Fatal(err)
 	}
 	if err := <-got; err != nil {
@@ -241,7 +241,7 @@ func TestQueueForgetsWhoLeaves(t *testing.T) {
 				toks, err := c.AcquireAll(ctx, by(n), locks("k"), time.Minute)
 				results <- result{n, err}
 				if err == nil {
-					_, _ = c.Commit(toks[0])
+					_, _ = c.Commit(ctx, toks[0])
 				}
 			}()
 			synctest.Wait()
@@ -261,7 +261,7 @@ func TestQueueForgetsWhoLeaves(t *testing.T) {
 			}
 			defer start(4 + i)() // the place is free again
 		}
-		if _, err := c.Commit(held[0]); err != nil {
+		if _, err := c.Commit(t.Context(), held[0]); err != nil {
 			t.Fatal(err)
 		}
 		for _, want := range []int{3, 4, 5} {
@@ -301,7 +301,7 @@ func TestLockOfACallerThatLeftIsFree(t *testing.T) {
 		t.Fatal(err)
 	}
 	be.during = nil
-	if _, err := concurrency.NewControllerWithBackend(st).Acquire("k", "run-2", "b", 0, time.Minute); err != nil {
+	if _, err := concurrency.NewControllerWithBackend(st).Acquire(t.Context(), "k", "run-2", "b", 0, time.Minute); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -330,7 +330,7 @@ func TestLocksAreTakenInOneOrder(t *testing.T) {
 				}
 				time.Sleep(time.Millisecond)
 				for _, tok := range toks {
-					if _, err := c.Commit(tok); err != nil {
+					if _, err := c.Commit(t.Context(), tok); err != nil {
 						t.Error(err)
 					}
 				}
@@ -340,7 +340,7 @@ func TestLocksAreTakenInOneOrder(t *testing.T) {
 		if took := time.Since(begun); took != calls*time.Millisecond {
 			t.Errorf("%d calls of 1ms took %s", calls, took)
 		}
-		if a, b := c.Version("A"), c.Version("B"); a != calls || b != calls {
+		if a, b := c.Version(t.Context(), "A"), c.Version(t.Context(), "B"); a != calls || b != calls {
 			t.Errorf("versions %d and %d", a, b)
 		}
 	})
@@ -365,7 +365,7 @@ func TestFirstLockOutlastsTheWaitForTheSecond(t *testing.T) {
 		toks := mustAcquire(t, c, by(1), 30*time.Second, "A", "B") // after 20 s
 		time.Sleep(25 * time.Second)
 		for _, tok := range toks {
-			if err := c.ValidateFence(tok); err != nil {
+			if err := c.ValidateFence(t.Context(), tok); err != nil {
 				t.Error(err)
 			}
 		}
@@ -383,13 +383,13 @@ func TestQueueGoesOnWhenALockEnds(t *testing.T) {
 		if took := time.Since(begun); took != 30*time.Second || next[0].FenceEpoch != dead[0].FenceEpoch+1 {
 			t.Fatalf("after %s with epoch %d", took, next[0].FenceEpoch)
 		}
-		if _, err := c.Commit(dead[0]); !errors.Is(err, concurrency.ErrInvalidFence) {
+		if _, err := c.Commit(t.Context(), dead[0]); !errors.Is(err, concurrency.ErrInvalidFence) {
 			t.Fatalf("a commit of the dead holder: %v", err)
 		}
-		if err := c.Abort(dead[0]); err != nil {
+		if err := c.Abort(t.Context(), dead[0]); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := c.Commit(next[0]); err != nil {
+		if _, err := c.Commit(t.Context(), next[0]); err != nil {
 			t.Fatal(err)
 		}
 	})
@@ -400,11 +400,11 @@ func TestQueueGoesOnWhenALockEnds(t *testing.T) {
 func TestReleaseCallsTheFirstInLine(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c := lines(concurrency.QueueOptions{Timeout: time.Minute})
-		for i, giveBack := range []func(concurrency.FenceToken) error{c.Abort, func(tok concurrency.FenceToken) error { _, err := c.Commit(tok); return err }} {
+		for i, giveBack := range []func(context.Context, concurrency.FenceToken) error{c.Abort, func(ctx context.Context, tok concurrency.FenceToken) error { _, err := c.Commit(ctx, tok); return err }} {
 			held := mustAcquire(t, c, by(2*i), 30*time.Second, "k")
 			begun := time.Now()
 			time.AfterFunc(time.Second, func() {
-				if err := giveBack(held[0]); err != nil {
+				if err := giveBack(t.Context(), held[0]); err != nil {
 					t.Error(err)
 				}
 			})
@@ -412,7 +412,7 @@ func TestReleaseCallsTheFirstInLine(t *testing.T) {
 			if took := time.Since(begun); took != time.Second {
 				t.Errorf("after %s", took)
 			}
-			if err := c.Abort(next[0]); err != nil {
+			if err := c.Abort(t.Context(), next[0]); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -478,7 +478,7 @@ func TestQueueWithCoDel(t *testing.T) {
 				served = append(served, i)
 				mu.Unlock()
 				time.Sleep(10 * time.Millisecond)
-				_, _ = c.Commit(toks[0])
+				_, _ = c.Commit(t.Context(), toks[0])
 			})
 			time.Sleep(5 * time.Millisecond)
 		}
@@ -561,7 +561,7 @@ func TestListensAgainAfterABrokenConnection(t *testing.T) {
 	go func() {
 		toks, err := c.AcquireAll(ctx, by(1), locks("k"), time.Minute)
 		if err == nil {
-			err = c.Abort(toks[0])
+			err = c.Abort(ctx, toks[0])
 		}
 		got <- err
 	}()
@@ -569,7 +569,7 @@ func TestListensAgainAfterABrokenConnection(t *testing.T) {
 	for n := 0; n != 3 && ctx.Err() == nil; n, _ = bus.counts() {
 		time.Sleep(time.Millisecond)
 	}
-	if _, err := other.Commit(held[0]); err != nil {
+	if _, err := other.Commit(ctx, held[0]); err != nil {
 		t.Fatal(err)
 	}
 	if err := <-got; err != nil {
@@ -584,5 +584,46 @@ func TestListensAgainAfterABrokenConnection(t *testing.T) {
 	time.Sleep(300 * time.Millisecond) // longer than the first pause
 	if n, ended := bus.counts(); n != 3 || ended != 1 {
 		t.Fatalf("%d connections, %d ended", n, ended)
+	}
+}
+
+type callerKey struct{}
+
+// callerBus notes whether it was asked with the context of the caller.
+type callerBus struct {
+	store.Backend
+	asked, ended bool
+}
+
+func (b *callerBus) NotifyLock(ctx context.Context, _ string) error {
+	b.asked, b.ended = ctx.Value(callerKey{}) != nil, ctx.Err() != nil
+	return nil
+}
+
+func (b *callerBus) ListenLocks(ctx context.Context, _ func(string)) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+// The context says whose connections the store uses. The others hear of the lock
+// also when the caller has gone.
+func TestReleaseIsAnnouncedForTheCaller(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	bus := &callerBus{Backend: st}
+	c := concurrency.NewControllerWithBackend(bus)
+	c.UseQueue(withDefaults(concurrency.QueueOptions{}))
+	tok, err := c.Acquire(t.Context(), "r", "run", "agent", 0, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, hangUp := context.WithCancel(context.WithValue(t.Context(), callerKey{}, true))
+	hangUp()
+	_ = c.Abort(ctx, tok)
+	if !bus.asked || bus.ended {
+		t.Errorf("asked with the context of the caller: %v, ended: %v", bus.asked, bus.ended)
 	}
 }

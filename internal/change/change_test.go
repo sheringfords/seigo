@@ -274,13 +274,13 @@ func TestFromSagaAfterRealRepairStep(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := coord.Begin(txID); err != nil {
+		if _, err := coord.Begin(ctx, txID); err != nil {
 			t.Fatal(err)
 		}
-		if err := coord.AddStep(txID, tx.Step{ID: "s1", Action: "charge", CompensateAction: "refund"}); err != nil {
+		if err := coord.AddStep(ctx, txID, tx.Step{ID: "s1", Action: "charge", CompensateAction: "refund"}); err != nil {
 			t.Fatal(err)
 		}
-		if err := coord.CommitStep(txID, "s1", "run_1"); err != nil {
+		if err := coord.CommitStep(ctx, txID, "s1", "run_1"); err != nil {
 			t.Fatal(err)
 		}
 		return coord
@@ -291,7 +291,7 @@ func TestFromSagaAfterRealRepairStep(t *testing.T) {
 	_, _ = coord.RepairStep(ctx, "tx-repair-uncertain", "s1", "boom", tx.RepairOptions{
 		Compensate: func(context.Context, tx.Step) error { return errors.New("502 bad gateway") },
 	})
-	saga, err := coord.Get("tx-repair-uncertain")
+	saga, err := coord.Get(ctx, "tx-repair-uncertain")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -305,7 +305,7 @@ func TestFromSagaAfterRealRepairStep(t *testing.T) {
 	_, _ = coord.RepairStep(ctx, "tx-repair-rejected", "s1", "boom", tx.RepairOptions{
 		Compensate: func(context.Context, tx.Step) error { return tx.ErrCompensationRejected },
 	})
-	saga, err = coord.Get("tx-repair-rejected")
+	saga, err = coord.Get(ctx, "tx-repair-rejected")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -321,10 +321,10 @@ func TestFromSagaAfterRealRepairStep(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := coord.CommitTx("tx-repair-committed"); err != nil {
+	if err := coord.CommitTx(ctx, "tx-repair-committed"); err != nil {
 		t.Fatal(err)
 	}
-	saga, err = coord.Get("tx-repair-committed")
+	saga, err = coord.Get(ctx, "tx-repair-committed")
 	if err != nil {
 		t.Fatal(err)
 	}

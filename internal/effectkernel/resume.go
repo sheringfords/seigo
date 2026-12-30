@@ -210,7 +210,7 @@ func (k *Kernel) tryRetry(ctx context.Context, run store.RunRecord, call Call, t
 		return Outcome{Kind: GuardRefused, Run: run, Terms: t, Err: err}
 	}
 	if ctx.Err() != nil { // the caller left, and the run is as it was
-		k.settleBudget(run, budget, GivenUp)
+		k.settleBudget(ctx, run, budget, GivenUp)
 		return fault(run, "claim the retry", context.Cause(ctx))
 	}
 	defer k.Active.add(run.ID)()
@@ -220,22 +220,22 @@ func (k *Kernel) tryRetry(ctx context.Context, run store.RunRecord, call Call, t
 		return permit.Retry(ctx, k.Store, k.Identity, &run, lease, store.MaxAbsentRetries, why)
 	})
 	if errors.Is(err, store.ErrKeyClosed) {
-		k.settleBudget(run, budget, GivenUp)
+		k.settleBudget(ctx, run, budget, GivenUp)
 		return k.blocked(before, t, nil, sagaUndone().Detail)
 	}
 	if err != nil {
-		k.settleBudget(run, budget, NotApplied)
+		k.settleBudget(ctx, run, budget, NotApplied)
 		return fault(before, "claim the retry", err)
 	}
 	if claim == nil {
-		k.settleBudget(run, budget, GivenUp)
+		k.settleBudget(ctx, run, budget, GivenUp)
 		out := k.look(ctx, before, t)
 		if out.Kind == Blocked {
 			return k.blocked(out.Run, t, nil, RetriesExhausted)
 		}
 		return out
 	}
-	k.settleBudget(run, budget, Claimed)
+	k.settleBudget(ctx, run, budget, Claimed)
 	run.RetryCount++
 	out := k.dispatch(ctx, run, claim, call, t, budget)
 	out.Retried = true

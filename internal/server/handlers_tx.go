@@ -39,7 +39,7 @@ func (s *Server) handleTxBegin(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	saga, err := s.txCoord.Begin(txID)
+	saga, err := s.txCoord.Begin(r.Context(), txID)
 	if err != nil {
 		writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error()})
 		return
@@ -52,7 +52,7 @@ func (s *Server) handleTxList(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	visible, err := s.txCoord.ListFiltered(func(txID string) bool {
+	visible, err := s.txCoord.ListFiltered(r.Context(), func(txID string) bool {
 		return s.canAccessScopedID(principal, txID)
 	})
 	if err != nil {
@@ -106,7 +106,7 @@ func (s *Server) handleTxAddStep(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	}
-	if err := s.txCoord.AddStep(saga.TxID, st); err != nil {
+	if err := s.txCoord.AddStep(r.Context(), saga.TxID, st); err != nil {
 		writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error()})
 		return
 	}
@@ -144,7 +144,7 @@ func (s *Server) handleTxCommitStep(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "run not found"})
 		return
 	}
-	if err := s.txCoord.CommitStep(saga.TxID, req.StepID, req.RunID); err != nil {
+	if err := s.txCoord.CommitStep(r.Context(), saga.TxID, req.StepID, req.RunID); err != nil {
 		writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error()})
 		return
 	}
@@ -199,7 +199,7 @@ func (s *Server) handleTxCompensate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rep, compErr := s.txCoord.FailStepAndCompensate(r.Context(), txID, req.FailedStepID, req.Reason, s.inverses(txID, req.AllowUnverified), tx.WithIdempotentCompensate())
-	current, getErr := s.txCoord.Get(txID)
+	current, getErr := s.txCoord.Get(r.Context(), txID)
 	if getErr != nil {
 		writeJSON(w, 500, map[string]any{"error": "cannot read compensation state"})
 		return
@@ -254,7 +254,7 @@ func (s *Server) handleQuarantine(w http.ResponseWriter, r *http.Request) {
 		s.internalError(w, "look up the quarantine target", err, nil)
 		return
 	}
-	rep, err := s.airlock.QuarantineWithin(kind, target, req.Reason, s.quarantineLimits(r.Context(), principal))
+	rep, err := s.airlock.QuarantineWithin(r.Context(), kind, target, req.Reason, s.quarantineLimits(r.Context(), principal))
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
@@ -272,7 +272,7 @@ func (s *Server) handleQuarantineStatus(w http.ResponseWriter, r *http.Request) 
 	if !ok {
 		return
 	}
-	agents, runs, err := s.airlock.Status()
+	agents, runs, err := s.airlock.Status(r.Context())
 	if err != nil { // an empty list would say that nothing is quarantined
 		s.internalError(w, "read the quarantines", err, nil)
 		return

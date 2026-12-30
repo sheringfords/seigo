@@ -156,17 +156,17 @@ func NewManagerWithBackend(id *proof.Identity, be store.Backend) *Manager {
 // UseAuthority makes a the source of the incarnation.
 func (m *Manager) UseAuthority(a *authority.Authority) { m.life = a.Life }
 
-func (m *Manager) currentLife() (store.Life, error) {
+func (m *Manager) currentLife(ctx context.Context) (store.Life, error) {
 	if m.life == nil {
 		return store.Life{}, nil // in memory: the leases do not outlive the process
 	}
-	return m.life(context.Background())
+	return m.life(ctx)
 }
 
 // checkIncarnation refuses a lease of another incarnation. What was spent of it
 // may be forgotten.
-func (m *Manager) checkIncarnation(l Lease) error {
-	life, err := m.currentLife()
+func (m *Manager) checkIncarnation(ctx context.Context, l Lease) error {
+	life, err := m.currentLife(ctx)
 	if err != nil {
 		return err
 	}
@@ -235,9 +235,9 @@ func (m *Manager) ensureLegacyMigrated(ctx context.Context) error {
 	return nil
 }
 
-func (m *Manager) withRegistry(fn func(*leaseRegistry) error) error {
+func (m *Manager) withRegistry(ctx context.Context, fn func(*leaseRegistry) error) error {
 	if m.be != nil {
-		return m.be.UpdateKV(context.Background(), kvNamespace, kvStateKey, func(cur []byte, exists bool) ([]byte, error) {
+		return m.be.UpdateKV(ctx, kvNamespace, kvStateKey, func(cur []byte, exists bool) ([]byte, error) {
 			reg := &leaseRegistry{Records: make(map[string]*leaseRecord)}
 			if exists && len(cur) > 0 {
 				if err := json.Unmarshal(cur, reg); err != nil {
@@ -258,13 +258,13 @@ func (m *Manager) withRegistry(fn func(*leaseRegistry) error) error {
 	return fn(m.reg)
 }
 
-func (m *Manager) sign(l *Lease) error {
+func (m *Manager) sign(ctx context.Context, l *Lease) error {
 	if m.identity == nil {
 		return errors.New("lease manager requires a signing identity")
 	}
 	l.KeyID = m.identity.KeyID
 	l.Version = leaseVersion
-	life, err := m.currentLife()
+	life, err := m.currentLife(ctx)
 	if err != nil {
 		return err
 	}
@@ -294,7 +294,7 @@ func (m *Manager) VerifySignature(l Lease) error {
 }
 
 // Issue creates, signs, and durably registers a new root capability lease.
-func (m *Manager) Issue(spec Lease) (*Lease, error) {
+func (m *Manager) Issue(ctx context.Context, spec Lease) (*Lease, error) {
 	if len(spec.AllowedActions) == 0 {
 		return nil, errors.New("allowed_actions must be non-empty")
 	}
@@ -311,14 +311,13 @@ func (m *Manager) Issue(spec Lease) (*Lease, error) {
 		return nil, err
 	}
 	if m.rel != nil {
-		ctx := context.Background()
 		if err := m.ensureLegacyMigrated(ctx); err != nil {
 			return nil, err
 		}
 		if strings.TrimSpace(spec.ID) == "" {
 			spec.ID = newLeaseID()
 		}
-		if err := m.sign(&spec); err != nil {
+		if err := m.sign(ctx, &spec); err != nil {
 			return nil, err
 		}
 		raw, err := json.Marshal(spec)
@@ -345,7 +344,7 @@ func (m *Manager) Issue(spec Lease) (*Lease, error) {
 		return &out, nil
 	}
 	var out Lease
-	err := m.withRegistry(func(reg *leaseRegistry) error {
+	err := m.withRegistry(ctx, func(reg *leaseRegistry) error {
 		if strings.TrimSpace(spec.ID) == "" {
 			for {
 				candidate := newLeaseID()
@@ -357,7 +356,7 @@ func (m *Manager) Issue(spec Lease) (*Lease, error) {
 		} else if _, dup := reg.Records[spec.ID]; dup {
 			return fmt.Errorf("duplicate lease id %q", spec.ID)
 		}
-		if err := m.sign(&spec); err != nil {
+		if err := m.sign(ctx, &spec); err != nil {
 			return err
 		}
 		reg.Records[spec.ID] = &leaseRecord{Lease: spec}
@@ -372,14 +371,14 @@ func (m *Manager) Issue(spec Lease) (*Lease, error) {
 
 // Attenuate derives a child lease from parent while strictly enforcing monotonic
 // attenuation, ancestor validity, and bounded delegation depth.
-func (m *Manager) Attenuate(parent *Lease, child Lease) (*Lease, error) {
+func (m *Manager) Attenuate(ctx context.Context, parent *Lease, child Lease) (*Lease, error) {
 	if parent == nil {
 		return nil, ErrLeaseInvalid
 	}
 	if err := m.VerifySignature(*parent); err != nil {
 		return nil, err
 	}
-	if err := m.checkIncarnation(*parent); err != nil {
+	if err := m.checkIncarnation(ctx, *parent); err != nil {
 		return nil, err
 	}
 	parentExp, err := time.Parse(time.RFC3339Nano, parent.ExpiresAt)
@@ -400,7 +399,6 @@ func (m *Manager) Attenuate(parent *Lease, child Lease) (*Lease, error) {
 	}
 
 	if m.rel != nil {
-		ctx := context.Background()
 		if err := m.ensureLegacyMigrated(ctx); err != nil {
 			return nil, err
 		}
@@ -430,7 +428,7 @@ func (m *Manager) Attenuate(parent *Lease, child Lease) (*Lease, error) {
 		ancestors = append(ancestors, parent.ID)
 		ancestors = append(ancestors, parent.Ancestors...)
 		child.Ancestors = ancestors
-		if err := m.sign(&child); err != nil {
+		if err := m.sign(ctx, &child); err != nil {
 			return nil, err
 		}
 		raw, err := json.Marshal(child)
@@ -458,7 +456,7 @@ func (m *Manager) Attenuate(parent *Lease, child Lease) (*Lease, error) {
 	}
 
 	var out Lease
-	err = m.withRegistry(func(reg *leaseRegistry) error {
+	err = m.withRegistry(ctx, func(reg *leaseRegistry) error {
 		// Validate entire parent ancestor chain (revocation, depth, cycle protection).
 		chain, cErr := collectAncestors(reg, parent.ID)
 		if cErr != nil {
@@ -508,7 +506,7 @@ func (m *Manager) Attenuate(parent *Lease, child Lease) (*Lease, error) {
 		ancestors = append(ancestors, parent.ID)
 		ancestors = append(ancestors, parent.Ancestors...)
 		child.Ancestors = ancestors
-		if err := m.sign(&child); err != nil {
+		if err := m.sign(ctx, &child); err != nil {
 			return err
 		}
 		reg.Records[child.ID] = &leaseRecord{Lease: child}
@@ -523,8 +521,8 @@ func (m *Manager) Attenuate(parent *Lease, child Lease) (*Lease, error) {
 
 // AuthorizeAndConsume validates signature, scope, amount, and transactionally
 // checks and charges the ENTIRE ancestor chain up to the root lease.
-func (m *Manager) AuthorizeAndConsume(l *Lease, action, resourceKey string, amount model.Decimal) error {
-	return m.AuthorizeAndConsumeWithContext(l, AuthContext{
+func (m *Manager) AuthorizeAndConsume(ctx context.Context, l *Lease, action, resourceKey string, amount model.Decimal) error {
+	return m.AuthorizeAndConsumeWithContext(ctx, l, AuthContext{
 		Action:      action,
 		ResourceKey: resourceKey,
 		Amount:      &amount,
@@ -535,26 +533,21 @@ func (m *Manager) AuthorizeAndConsume(l *Lease, action, resourceKey string, amou
 // AuthorizeAndConsumeWithContext validates signature, expiry, action, resource,
 // amount, workload binding, and all caveats, then transactionally checks and
 // charges the ENTIRE ancestor chain up to the root lease.
-func (m *Manager) AuthorizeAndConsumeWithContext(l *Lease, actx AuthContext) error {
-	return m.Reserve(l, actx, store.LeaseHold{})
+func (m *Manager) AuthorizeAndConsumeWithContext(ctx context.Context, l *Lease, actx AuthContext) error {
+	return m.Reserve(ctx, l, actx, store.LeaseHold{})
 }
 
 // Reserve does what AuthorizeAndConsumeWithContext does, once for hold.Key: who
 // reserves the same key again is checked, and not charged. End it with Settle. A
 // hold without a key cannot be given back.
-func (m *Manager) Reserve(l *Lease, actx AuthContext, hold store.LeaseHold) error {
-	return m.ReserveContext(context.Background(), l, actx, hold)
-}
-
-// ReserveContext is Reserve for work that ctx bounds.
-func (m *Manager) ReserveContext(ctx context.Context, l *Lease, actx AuthContext, hold store.LeaseHold) error {
+func (m *Manager) Reserve(ctx context.Context, l *Lease, actx AuthContext, hold store.LeaseHold) error {
 	if l == nil {
 		return ErrLeaseInvalid
 	}
 	if err := m.VerifySignature(*l); err != nil {
 		return err
 	}
-	if err := m.checkIncarnation(*l); err != nil {
+	if err := m.checkIncarnation(ctx, *l); err != nil {
 		return err
 	}
 	if actx.Now.IsZero() {
@@ -628,7 +621,7 @@ func (m *Manager) ReserveContext(ctx context.Context, l *Lease, actx AuthContext
 		return err
 	}
 
-	return m.withRegistry(func(reg *leaseRegistry) (err error) {
+	return m.withRegistry(ctx, func(reg *leaseRegistry) (err error) {
 		if _, ok := reg.Records[l.ID]; !ok {
 			reg.Records[l.ID] = &leaseRecord{Lease: *l}
 			defer func() {
@@ -694,11 +687,11 @@ func (m *Manager) ReserveContext(ctx context.Context, l *Lease, actx AuthContext
 // Settle ends the part of hold.Holder in a reserved charge. A spent call is gone.
 // Otherwise the leases get it back once the last holder has settled. Settling
 // again changes nothing.
-func (m *Manager) Settle(hold store.LeaseHold, spent bool) error {
+func (m *Manager) Settle(ctx context.Context, hold store.LeaseHold, spent bool) error {
 	if m.rel != nil {
-		return m.rel.SettleLeaseCall(context.Background(), hold, spent, m.now().UTC().Format(time.RFC3339Nano))
+		return m.rel.SettleLeaseCall(ctx, hold, spent, m.now().UTC().Format(time.RFC3339Nano))
 	}
-	return m.withRegistry(func(reg *leaseRegistry) error {
+	return m.withRegistry(ctx, func(reg *leaseRegistry) error {
 		held := reg.Holds[hold.Key]
 		if held == nil || !slices.Contains(held.Holders, hold.Holder) {
 			return nil
@@ -723,20 +716,19 @@ func (m *Manager) Settle(hold store.LeaseHold, spent bool) error {
 
 // Revoke durably revokes leaseID (and transitively invalidates all descendants),
 // advancing the durable monotonic revocation sequence number (B1-H8).
-func (m *Manager) Revoke(leaseID string) error {
+func (m *Manager) Revoke(ctx context.Context, leaseID string) error {
 	lid := strings.TrimSpace(leaseID)
 	if lid == "" {
 		return errors.New("lease_id is required")
 	}
 	if m.rel != nil {
-		ctx := context.Background()
 		if err := m.ensureLegacyMigrated(ctx); err != nil {
 			return err
 		}
 		_, err := m.rel.RevokeLease(ctx, lid, m.now().UTC().Format(time.RFC3339Nano))
 		return err
 	}
-	return m.withRegistry(func(reg *leaseRegistry) error {
+	return m.withRegistry(ctx, func(reg *leaseRegistry) error {
 		rec, ok := reg.Records[lid]
 		if !ok {
 			reg.Records[lid] = &leaseRecord{Lease: Lease{ID: lid}, Revoked: true}

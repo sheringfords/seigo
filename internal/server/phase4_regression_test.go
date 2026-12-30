@@ -277,7 +277,7 @@ func TestPhase4_H1_H2_H6_M2_DurablePersistenceAcrossReopen(t *testing.T) {
 	// H6: 3-level lease chain (root -> mid -> leaf).
 	lm1 := lease.NewManagerWithBackend(id, st1)
 	exp := time.Now().UTC().Add(time.Minute).Format(time.RFC3339Nano)
-	root, err := lm1.Issue(lease.Lease{
+	root, err := lm1.Issue(t.Context(), lease.Lease{
 		AllowedActions: []string{"deploy"},
 		ResourcePrefix: "k8s/",
 		MaxCalls:       2,
@@ -287,7 +287,7 @@ func TestPhase4_H1_H2_H6_M2_DurablePersistenceAcrossReopen(t *testing.T) {
 	if err != nil {
 		t.Fatalf("issue root: %v", err)
 	}
-	mid, err := lm1.Attenuate(root, lease.Lease{
+	mid, err := lm1.Attenuate(t.Context(), root, lease.Lease{
 		AllowedActions: []string{"deploy"},
 		ResourcePrefix: "k8s/prod",
 		MaxCalls:       2,
@@ -297,7 +297,7 @@ func TestPhase4_H1_H2_H6_M2_DurablePersistenceAcrossReopen(t *testing.T) {
 	if err != nil {
 		t.Fatalf("attenuate mid: %v", err)
 	}
-	leaf, err := lm1.Attenuate(mid, lease.Lease{
+	leaf, err := lm1.Attenuate(t.Context(), mid, lease.Lease{
 		AllowedActions: []string{"deploy"},
 		ResourcePrefix: "k8s/prod/api",
 		MaxCalls:       2,
@@ -308,45 +308,45 @@ func TestPhase4_H1_H2_H6_M2_DurablePersistenceAcrossReopen(t *testing.T) {
 		t.Fatalf("attenuate leaf: %v", err)
 	}
 	// Consume 1 call via leaf (charges leaf=1, mid=1, root=1).
-	if err := lm1.AuthorizeAndConsume(leaf, "deploy", "k8s/prod/api", model.MustDecimal("20")); err != nil {
+	if err := lm1.AuthorizeAndConsume(t.Context(), leaf, "deploy", "k8s/prod/api", model.MustDecimal("20")); err != nil {
 		t.Fatalf("leaf call 1: %v", err)
 	}
 
 	// M2: Fencing expiration & Epoch overwrite rejection.
 	cc1 := concurrency.NewControllerWithBackend(st1)
-	tok, err := cc1.Acquire("res:1", "run-1", "worker-1", 0, 15*time.Millisecond)
+	tok, err := cc1.Acquire(t.Context(), "res:1", "run-1", "worker-1", 0, 15*time.Millisecond)
 	if err != nil {
 		t.Fatalf("acquire: %v", err)
 	}
 	time.Sleep(30 * time.Millisecond)
-	if _, err := cc1.Commit(tok); err == nil {
+	if _, err := cc1.Commit(t.Context(), tok); err == nil {
 		t.Fatalf("expected expired fencing token commit to fail")
 	}
-	tok2, err := cc1.Acquire("res:1", "run-2", "worker-2", 0, time.Minute)
+	tok2, err := cc1.Acquire(t.Context(), "res:1", "run-2", "worker-2", 0, time.Minute)
 	if err != nil {
 		t.Fatalf("re-acquire after expiry: %v", err)
 	}
-	if _, err := cc1.Commit(tok2); err != nil {
+	if _, err := cc1.Commit(t.Context(), tok2); err != nil {
 		t.Fatalf("commit valid token: %v", err)
 	}
 
 	ep1 := epoch.NewTrackerWithBackend(st1)
-	if _, err := ep1.StartSession("s-persist"); err != nil {
+	if _, err := ep1.StartSession(t.Context(), "s-persist"); err != nil {
 		t.Fatalf("start session: %v", err)
 	}
-	if _, err := ep1.StartSession("s-persist"); err == nil {
+	if _, err := ep1.StartSession(t.Context(), "s-persist"); err == nil {
 		t.Fatalf("expected duplicate StartSession to fail")
 	}
-	if _, err := ep1.RollbackAndFork("s-persist", 1, "b2"); err != nil {
+	if _, err := ep1.RollbackAndFork(t.Context(), "s-persist", 1, "b2"); err != nil {
 		t.Fatalf("rollback: %v", err)
 	}
 
 	// H1/H2: Saga persisted + duplicate CommitStep rejected + timeout -> COMPENSATION_UNCERTAIN.
 	tx1 := tx.NewCoordinatorWithBackend(id, st1)
-	if _, err := tx1.Begin("tx-persist"); err != nil {
+	if _, err := tx1.Begin(t.Context(), "tx-persist"); err != nil {
 		t.Fatalf("tx begin: %v", err)
 	}
-	if err := tx1.AddStep("tx-persist", tx.Step{ID: "s1", Action: "a1", CompensateAction: "undo-a1"}); err != nil {
+	if err := tx1.AddStep(t.Context(), "tx-persist", tx.Step{ID: "s1", Action: "a1", CompensateAction: "undo-a1"}); err != nil {
 		t.Fatalf("add step: %v", err)
 	}
 	nowStr := time.Now().UTC().Format("2006-01-02T15:04:05.000000Z")
@@ -356,10 +356,10 @@ func TestPhase4_H1_H2_H6_M2_DurablePersistenceAcrossReopen(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("create step run: %v", err)
 	}
-	if err := tx1.CommitStep("tx-persist", "s1", "run_tx_s1"); err != nil {
+	if err := tx1.CommitStep(t.Context(), "tx-persist", "s1", "run_tx_s1"); err != nil {
 		t.Fatalf("commit step: %v", err)
 	}
-	if err := tx1.CommitStep("tx-persist", "s1", "run_tx_s1"); err == nil {
+	if err := tx1.CommitStep(t.Context(), "tx-persist", "s1", "run_tx_s1"); err == nil {
 		t.Fatalf("expected duplicate CommitStep to fail")
 	}
 	timeoutCtx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
@@ -386,31 +386,31 @@ func TestPhase4_H1_H2_H6_M2_DurablePersistenceAcrossReopen(t *testing.T) {
 
 	// Lease: root had max 2, 1 already consumed before restart -> 1 more succeeds, 3rd fails!
 	lm2 := lease.NewManagerWithBackend(id, st2)
-	if err := lm2.AuthorizeAndConsume(leaf, "deploy", "k8s/prod/api", model.MustDecimal("10")); err != nil {
+	if err := lm2.AuthorizeAndConsume(t.Context(), leaf, "deploy", "k8s/prod/api", model.MustDecimal("10")); err != nil {
 		t.Fatalf("leaf call 2 after reopen: %v", err)
 	}
-	if err := lm2.AuthorizeAndConsume(root, "deploy", "k8s/prod/api", model.MustDecimal("10")); err == nil {
+	if err := lm2.AuthorizeAndConsume(t.Context(), root, "deploy", "k8s/prod/api", model.MustDecimal("10")); err == nil {
 		t.Fatalf("expected root lease to be exhausted after 2 leaf calls across reopen")
 	}
 
 	// Concurrency: version 1 persisted across reopen.
 	cc2 := concurrency.NewControllerWithBackend(st2)
-	if v := cc2.Version("res:1"); v != 1 {
+	if v := cc2.Version(t.Context(), "res:1"); v != 1 {
 		t.Fatalf("persisted resource version = %d, want 1", v)
 	}
 
 	// Epoch: active epoch 2 persisted across reopen; epoch 1 still rejected.
 	ep2 := epoch.NewTrackerWithBackend(st2)
-	if err := ep2.ValidateCall("s-persist", 1, "main", ""); err == nil {
+	if err := ep2.ValidateCall(t.Context(), "s-persist", 1, "main", ""); err == nil {
 		t.Fatalf("expected stale epoch 1 to remain rejected after reopen")
 	}
-	if err := ep2.ValidateCall("s-persist", 2, "b2", ""); err != nil {
+	if err := ep2.ValidateCall(t.Context(), "s-persist", 2, "b2", ""); err != nil {
 		t.Fatalf("expected active epoch 2 to succeed after reopen: %v", err)
 	}
 
 	// Saga: COMPENSATION_UNCERTAIN persisted across reopen and can be cleanly resumed!
 	tx2 := tx.NewCoordinatorWithBackend(id, st2)
-	sRec, err := tx2.Get("tx-persist")
+	sRec, err := tx2.Get(t.Context(), "tx-persist")
 	if err != nil {
 		t.Fatalf("get persisted saga: %v", err)
 	}

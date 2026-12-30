@@ -28,11 +28,11 @@ func TestQueuedCallHasNoRun(t *testing.T) {
 			return k.Submit(ctx, p)
 		}
 		lock := func() func() {
-			tok, err := k.Guards.Concurrency.Acquire(guard.LockKey("", "account"), "other-run", "other", 0, time.Minute)
+			tok, err := k.Guards.Concurrency.Acquire(ctx, guard.LockKey("", "account"), "other-run", "other", 0, time.Minute)
 			if err != nil {
 				t.Fatalf("the lock is not free: %v", err)
 			}
-			return func() { _ = k.Guards.Concurrency.Abort(tok) }
+			return func() { _ = k.Guards.Concurrency.Abort(ctx, tok) }
 		}
 
 		unlock := lock()
@@ -107,11 +107,11 @@ func TestSlowerCallOfAKeyGivesItsLockBack(t *testing.T) {
 			to, key := &target{knowsKeys: true}, "account-"+state
 			lock := func() func() {
 				t.Helper()
-				tok, err := locks.Acquire(guard.LockKey("", key), "other-run", "other", 0, time.Minute)
+				tok, err := locks.Acquire(ctx, guard.LockKey("", key), "other-run", "other", 0, time.Minute)
 				if err != nil {
 					t.Fatalf("%s: the lock is not free: %v", state, err)
 				}
-				return func() { _ = locks.Abort(tok) }
+				return func() { _ = locks.Abort(ctx, tok) }
 			}
 			proposal := func(k *Kernel, said string) *Proposal {
 				p := propose(k, state, &testCall{target: to, state: said, terms: Terms{Effect: config.EffectIdempotent, Retention: 24 * time.Hour}})

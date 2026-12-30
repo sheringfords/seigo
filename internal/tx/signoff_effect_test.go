@@ -24,12 +24,12 @@ func TestSignoffItem3_ConfiguredPivotOverridesCallerEffect(t *testing.T) {
 		return "compensatable"
 	})
 
-	if _, err := coord.Begin("tx-pivot-1"); err != nil {
+	if _, err := coord.Begin(t.Context(), "tx-pivot-1"); err != nil {
 		t.Fatal(err)
 	}
 
 	// Caller tries to downgrade configured pivot to idempotent + attach compensation -> rejected!
-	err = coord.AddStep("tx-pivot-1", Step{
+	err = coord.AddStep(t.Context(), "tx-pivot-1", Step{
 		ID:               "s1",
 		Action:           "wire_transfer",
 		Effect:           "idempotent",
@@ -40,7 +40,7 @@ func TestSignoffItem3_ConfiguredPivotOverridesCallerEffect(t *testing.T) {
 	}
 
 	// Matching configured pivot without compensation succeeds.
-	if err := coord.AddStep("tx-pivot-1", Step{
+	if err := coord.AddStep(t.Context(), "tx-pivot-1", Step{
 		ID:     "s1",
 		Action: "wire_transfer",
 	}); err != nil {

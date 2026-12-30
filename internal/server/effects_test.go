@@ -183,7 +183,7 @@ func TestEffectFullStory(t *testing.T) {
 		e.checkReceipt(again)
 		code, out := e.claim("tok-alice", id)
 		e.expect("claim after the end", code, out, http.StatusConflict, "already_settled")
-		if v := e.srv.guards.Concurrency.Version(lockOf(t, claim)); v != 1 {
+		if v := e.srv.guards.Concurrency.Version(t.Context(), lockOf(t, claim)); v != 1 {
 			t.Errorf("the lock was committed %d times", v)
 		}
 	})
@@ -293,7 +293,7 @@ func TestEffectFenceTokensGrow(t *testing.T) {
 				t.Fatalf("settle: %d %v", code, out)
 			}
 		}
-		if v := e.srv.guards.Concurrency.Version(last.ResourceKey); v != 2 {
+		if v := e.srv.guards.Concurrency.Version(t.Context(), last.ResourceKey); v != 2 {
 			t.Errorf("the version is %d after two successes and a failure", v)
 		}
 		// Without a resource the token grows with the attempts of the run.
@@ -635,7 +635,7 @@ func TestEffectClaimOutlivesTheServer(t *testing.T) {
 		if code, out := e.settle("tok-alice", id, claim, "succeeded", ""); code != http.StatusOK || out["fence_warning"] != nil {
 			t.Errorf("settle: %d %v", code, out)
 		}
-		if v := e.srv.guards.Concurrency.Version(lockOf(t, claim)); v != 1 {
+		if v := e.srv.guards.Concurrency.Version(t.Context(), lockOf(t, claim)); v != 1 {
 			t.Errorf("the version is %d", v)
 		}
 	})

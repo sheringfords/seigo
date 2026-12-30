@@ -135,11 +135,11 @@ func TestNoSilentStateDivergenceOnStoreError(t *testing.T) {
 			}
 			f.breaks(broken)
 			m := lease.NewManagerWithBackend(id, f)
-			if err := m.Revoke("lease_other"); !errors.Is(err, errDisk) {
+			if err := m.Revoke(t.Context(), "lease_other"); !errors.Is(err, errDisk) {
 				t.Errorf("%s fails: %v", broken, err)
 			}
 			f.breaks("")
-			_ = m.Revoke("lease_other") // there is none; the move is complete now
+			_ = m.Revoke(t.Context(), "lease_other") // there is none; the move is complete now
 			row, ok, err := f.GetLease(t.Context(), l.ID)
 			if err != nil || !ok || !row.Revoked || row.UsedCalls != 3 {
 				t.Errorf("%s failed once: the lease is %+v %v %v", broken, row, ok, err)
@@ -155,14 +155,14 @@ func TestNoSilentStateDivergenceOnStoreError(t *testing.T) {
 		putKV(t, f, "airlock", "state", map[string]any{"quarantined_agents": map[string]string{"mallory": "test"}})
 		f.breaks("write airlock")
 		a := airlock.NewWithBackend(f)
-		if err := a.Check(airlock.Subject{AgentID: "alice"}); !errors.Is(err, errDisk) && !strings.Contains(err.Error(), errDisk.Error()) {
+		if err := a.Check(t.Context(), airlock.Subject{AgentID: "alice"}); !errors.Is(err, errDisk) && !strings.Contains(err.Error(), errDisk.Error()) {
 			t.Errorf("the move did not finish, and Check says %v", err)
 		}
 		f.breaks("")
-		if err := a.Check(airlock.Subject{AgentID: "alice"}); err != nil {
+		if err := a.Check(t.Context(), airlock.Subject{AgentID: "alice"}); err != nil {
 			t.Error(err)
 		}
-		if err := a.Check(airlock.Subject{AgentID: "mallory"}); !errors.Is(err, airlock.ErrQuarantined) {
+		if err := a.Check(t.Context(), airlock.Subject{AgentID: "mallory"}); !errors.Is(err, airlock.ErrQuarantined) {
 			t.Errorf("mallory: %v", err)
 		}
 	})
@@ -174,7 +174,7 @@ func TestNoSilentStateDivergenceOnStoreError(t *testing.T) {
 			t.Fatal(err)
 		}
 		f.breaks("quarantine")
-		if err := a.Check(airlock.Subject{ParentRunID: "parent", RunID: "child"}); !errors.Is(err, airlock.ErrQuarantined) || !errors.Is(err, errDisk) {
+		if err := a.Check(t.Context(), airlock.Subject{ParentRunID: "parent", RunID: "child"}); !errors.Is(err, airlock.ErrQuarantined) || !errors.Is(err, errDisk) {
 			t.Errorf("%v", err)
 		}
 	})

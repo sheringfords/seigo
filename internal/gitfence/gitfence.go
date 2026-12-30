@@ -314,7 +314,7 @@ func (c *Controller) AcquireIntents(ctx context.Context, specs []IntentSpec, run
 	release := func(tokens []concurrency.FenceToken) error {
 		var errs []error
 		for i := len(tokens) - 1; i >= 0; i-- {
-			errs = append(errs, c.exact.Abort(tokens[i]))
+			errs = append(errs, c.exact.Abort(context.WithoutCancel(ctx), tokens[i]))
 		}
 		return errors.Join(errs...)
 	}
@@ -325,7 +325,7 @@ func (c *Controller) AcquireIntents(ctx context.Context, specs []IntentSpec, run
 		}
 		var acquireErr error
 		for _, k := range keys {
-			tok, err := c.exact.AcquireContext(ctx, tenancy.Scope(c.tenant, LockPrefix+"admit/"+k), id, agentID, 0, concurrency.MaxLockTTL)
+			tok, err := c.exact.Acquire(ctx, tenancy.Scope(c.tenant, LockPrefix+"admit/"+k), id, agentID, 0, concurrency.MaxLockTTL)
 			if err != nil {
 				acquireErr = err
 				break
@@ -365,7 +365,7 @@ func (c *Controller) AcquireIntents(ctx context.Context, specs []IntentSpec, run
 		if p.spec.Mode == ModeRead {
 			lockKey = LockPrefix + "read/" + p.spec.Scope + "/" + id
 		}
-		tok, err := c.exact.AcquireContext(ctx, tenancy.Scope(c.tenant, lockKey), id, agentID, 0, ttl)
+		tok, err := c.exact.Acquire(ctx, tenancy.Scope(c.tenant, lockKey), id, agentID, 0, ttl)
 		if err != nil {
 			return nil, errors.Join(err, release(lease.Tokens))
 		}
@@ -422,12 +422,12 @@ func (c *Controller) AcquireIntents(ctx context.Context, specs []IntentSpec, run
 	return lease, nil
 }
 
-func (c *Controller) Validate(l *Lease) error {
+func (c *Controller) Validate(ctx context.Context, l *Lease) error {
 	if l == nil || len(l.Tokens) == 0 {
 		return concurrency.ErrInvalidFence
 	}
 	for _, tok := range l.Tokens {
-		if err := c.exact.ValidateFence(tok); err != nil {
+		if err := c.exact.ValidateFence(ctx, tok); err != nil {
 			return err
 		}
 	}
@@ -442,7 +442,7 @@ func (c *Controller) Release(ctx context.Context, l *Lease) error {
 	// Release exact tokens first; keeping the registry until afterwards is safe
 	// if an abort fails, and prevents a parent from entering during release.
 	for _, tok := range l.Tokens {
-		if err := c.exact.Abort(tok); err != nil {
+		if err := c.exact.Abort(ctx, tok); err != nil {
 			return err
 		}
 	}

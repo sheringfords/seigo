@@ -51,7 +51,7 @@ func TestPivotEffectForcesDefaultResourceFence(t *testing.T) {
 	if _, err := k.CheckExecutionAndAcquire(req2, gp, nil); !errors.Is(err, guard.ErrResourceConflict) {
 		t.Fatalf("concurrent pivot must conflict, got %v", err)
 	}
-	if err := k.AbortFence(tok); err != nil {
+	if err := k.AbortFence(t.Context(), tok); err != nil {
 		t.Fatal(err)
 	}
 	tok2, err := k.CheckExecutionAndAcquire(req2, gp, nil)
@@ -87,7 +87,7 @@ func TestRefundWithoutAStore(t *testing.T) {
 		t.Fatal(err)
 	}
 	k := guard.New(nil, id)
-	root, err := k.Leases.Issue(lease.Lease{AllowedActions: []string{"pay"}, MaxCalls: 1, ExpiresAt: time.Now().Add(time.Hour).UTC().Format(time.RFC3339Nano)})
+	root, err := k.Leases.Issue(t.Context(), lease.Lease{AllowedActions: []string{"pay"}, MaxCalls: 1, ExpiresAt: time.Now().Add(time.Hour).UTC().Format(time.RFC3339Nano)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -102,7 +102,7 @@ func TestRefundWithoutAStore(t *testing.T) {
 			t.Fatalf("a second call: %v", err)
 		}
 		for range 2 { // giving it back again changes nothing
-			if err := refund(false); err != nil {
+			if err := refund(t.Context(), false); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -141,16 +141,16 @@ func TestCallerKeyNeverReplacesThePivotFence(t *testing.T) {
 	if _, err := k.CheckExecutionAndAcquire(req("/note", "invoice-1"), fenced, nil); !errors.Is(err, guard.ErrResourceConflict) {
 		t.Fatalf("the caller's own key is not locked: %v", err)
 	}
-	if err := k.RenewFence(first, time.Minute); err != nil {
+	if err := k.RenewFence(t.Context(), first, time.Minute); err != nil {
 		t.Fatal(err)
 	}
-	if err := k.CommitFence(first); err != nil {
+	if err := k.CommitFence(t.Context(), first); err != nil {
 		t.Fatal(err)
 	}
-	if v := k.Concurrency.Version("effect:/wire"); v != 1 {
+	if v := k.Concurrency.Version(t.Context(), "effect:/wire"); v != 1 {
 		t.Fatalf("version of the operation %d, want 1", v)
 	}
-	if v := k.Concurrency.Version("invoice-1"); v != 1 {
+	if v := k.Concurrency.Version(t.Context(), "invoice-1"); v != 1 {
 		t.Fatalf("version of the caller's key %d, want 1", v)
 	}
 
@@ -159,7 +159,7 @@ func TestCallerKeyNeverReplacesThePivotFence(t *testing.T) {
 	if err != nil || second.FenceEpoch != 2 {
 		t.Fatalf("second pivot: %+v %v, want epoch 2", second, err)
 	}
-	if err := k.AbortFence(second); err != nil {
+	if err := k.AbortFence(t.Context(), second); err != nil {
 		t.Fatal(err)
 	}
 	// A key that is refused gives the fence of the operation back.
@@ -172,7 +172,7 @@ func TestCallerKeyNeverReplacesThePivotFence(t *testing.T) {
 	if err != nil {
 		t.Fatalf("the fence was kept after a refusal: %v", err)
 	}
-	_ = k.AbortFence(third)
+	_ = k.AbortFence(t.Context(), third)
 
 	// Nor may a caller take the fence of an operation as its own key.
 	for _, key := range []string{"effect:/other", "tenant/acme/effect:/other"} {

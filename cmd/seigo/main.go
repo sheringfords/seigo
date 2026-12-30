@@ -1668,7 +1668,7 @@ func cmdTx(args []string) int {
 
 	switch sub {
 	case "begin":
-		s, err := coord.Begin(posID)
+		s, err := coord.Begin(context.Background(), posID)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "error: %v\n", err)
 			return 1
@@ -1676,7 +1676,7 @@ func cmdTx(args []string) int {
 		fmt.Printf("Started saga %s (state=%s)\n", s.TxID, s.State)
 		return 0
 	case "step":
-		err := coord.AddStep(posID, tx.Step{
+		err := coord.AddStep(context.Background(), posID, tx.Step{
 			ID:               *stepID,
 			Action:           *action,
 			DependsOn:        splitCSV(*depends),
@@ -1698,14 +1698,14 @@ func cmdTx(args []string) int {
 		fmt.Printf("Attached run %s to step %s of saga %s\n", *runID, *stepID, posID)
 		return 0
 	case "commit-step":
-		if err := coord.CommitStep(posID, *stepID, *runID); err != nil {
+		if err := coord.CommitStep(context.Background(), posID, *stepID, *runID); err != nil {
 			fmt.Fprintf(os.Stderr, "error: %v\n", err)
 			return 1
 		}
 		fmt.Printf("Committed step %s in saga %s\n", *stepID, posID)
 		return 0
 	case "commit":
-		if err := coord.CommitTx(posID); err != nil {
+		if err := coord.CommitTx(context.Background(), posID); err != nil {
 			fmt.Fprintf(os.Stderr, "error: %v\n", err)
 			return 1
 		}
@@ -1734,7 +1734,7 @@ func cmdTx(args []string) int {
 	case "resolve":
 		return txResolve(coord, be, id, posID, *stepID, *outcome, *reason, *txActor, *attemptID)
 	case "status":
-		s, err := coord.Get(posID)
+		s, err := coord.Get(context.Background(), posID)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "error: %v\n", err)
 			return 1
@@ -1743,7 +1743,7 @@ func cmdTx(args []string) int {
 		fmt.Println(string(b))
 		return 0
 	case "list":
-		sagas, err := coord.List()
+		sagas, err := coord.List(context.Background())
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "error: %v\n", err)
 			return 1
@@ -1799,9 +1799,9 @@ func cmdQuarantine(args []string) int {
 	al := airlock.NewWithBackend(be)
 	var rep *airlock.QuarantineReport
 	if *isTx {
-		rep, err = al.QuarantineTx(target, *reason)
+		rep, err = al.QuarantineTx(context.Background(), target, *reason)
 	} else {
-		rep, err = al.Quarantine(target, *reason)
+		rep, err = al.Quarantine(context.Background(), target, *reason)
 	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)

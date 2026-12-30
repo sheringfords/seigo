@@ -414,10 +414,10 @@ func TestV07LiveGitFenceConflictOwnershipAndProxyEnforcement(t *testing.T) {
 func TestV07LeaderSweepRecoversInterruptedMemoryAndExpiredRuns(t *testing.T) {
 	s := v07DurableServer(t, Options{})
 	ctx := context.Background()
-	if _, err := s.epochs.StartSession("interrupted"); err != nil {
+	if _, err := s.epochs.StartSession(ctx, "interrupted"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.epochs.Advance("interrupted"); err != nil {
+	if _, err := s.epochs.Advance(ctx, "interrupted"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.memory.Write(ctx, memory.Entry{ID: "before-crash", Content: "pending rollback", Principal: "supervisor", Provenance: memory.TrustedUser, SessionID: "interrupted", BranchID: "main", Epoch: 2, EntryKind: memory.Fact}); err != nil {
@@ -426,7 +426,7 @@ func TestV07LeaderSweepRecoversInterruptedMemoryAndExpiredRuns(t *testing.T) {
 	if _, _, err := s.prepareMemoryRollback(ctx, "interrupted", 1); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.epochs.RollbackAndFork("interrupted", 1, "recovered"); err != nil {
+	if _, err := s.epochs.RollbackAndFork(ctx, "interrupted", 1, "recovered"); err != nil {
 		t.Fatal(err)
 	}
 	old := s.now().Add(-10 * time.Minute).Format(time.RFC3339Nano)

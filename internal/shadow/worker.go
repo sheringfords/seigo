@@ -157,8 +157,8 @@ type WorkerRef struct {
 
 // checkWorker requires that the worker is enrolled right now, with this
 // incarnation and this key.
-func (m *Manager) checkWorker(id string, incarnation uint64, thumbprint string) error {
-	now, key, err := m.Worker(id)
+func (m *Manager) checkWorker(ctx context.Context, id string, incarnation uint64, thumbprint string) error {
+	now, key, err := m.Worker(ctx, id)
 	if err != nil {
 		return err
 	}
@@ -189,7 +189,7 @@ func (m *Manager) accept(ctx context.Context, o workOrder, a *Attestation) (*Wor
 	if a.WorkerID != o.WorkerID {
 		return nil, errors.New("it comes from another worker")
 	}
-	if err := m.checkWorker(o.WorkerID, a.Incarnation, ref.Thumbprint); err != nil {
+	if err := m.checkWorker(ctx, o.WorkerID, a.Incarnation, ref.Thumbprint); err != nil {
 		return nil, err
 	}
 	if !checkSignature(pub, d, a.Signature) {
@@ -319,7 +319,7 @@ func (m *Manager) order(ctx context.Context, app config.ShadowApp, o workOrder, 
 		return nil, nil, fmt.Errorf("%w: %w", ErrVerifier, err)
 	}
 	// Before the copy of production leaves this host.
-	incarnation, _, err := m.Worker(o.WorkerID)
+	incarnation, _, err := m.Worker(ctx, o.WorkerID)
 	if err != nil {
 		return bad(err)
 	}

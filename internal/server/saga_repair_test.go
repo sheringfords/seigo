@@ -96,7 +96,7 @@ func (e *sagaEnv) begin(t *testing.T, txID string) {
 
 func (e *sagaEnv) states(t *testing.T, txID string) map[string]string {
 	t.Helper()
-	s, err := e.s.txCoord.Get(txID)
+	s, err := e.s.txCoord.Get(t.Context(), txID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -133,10 +133,10 @@ func wantSent(t *testing.T, dir string, want ...string) {
 
 func (e *sagaEnv) event(t *testing.T, txID, typ string) *proof.Event {
 	t.Helper()
-	if v, err := e.s.txCoord.VerifyProof(txID); err != nil || !v.Valid {
+	if v, err := e.s.txCoord.VerifyProof(t.Context(), txID); err != nil || !v.Valid {
 		t.Fatalf("saga event chain: %+v %v", v, err)
 	}
-	s, _ := e.s.txCoord.Get(txID)
+	s, _ := e.s.txCoord.Get(t.Context(), txID)
 	for i := len(s.Events) - 1; i >= 0; i-- {
 		if s.Events[i].EventType == typ {
 			return &s.Events[i]
@@ -210,7 +210,7 @@ func TestTxResolveHeldInverse(t *testing.T) {
 		if got := e.states(t, "t1"); got["d"] != tx.StepCompensationUncertain || got["b"] != tx.StepCommitted {
 			t.Fatalf("states %v", got)
 		}
-		s, _ := e.s.txCoord.Get("t1")
+		s, _ := e.s.txCoord.Get(t.Context(), "t1")
 		run, err := e.st.GetRunByIdempotencyKey(context.Background(), "comp:t1:d")
 		if err != nil || run.State != store.StateUncertain {
 			t.Fatalf("run %+v %v", run, err)
@@ -254,7 +254,7 @@ func TestTxResolveHeldInverse(t *testing.T) {
 		e, _, _ := hold(t)
 		// The request can still arrive: absent now is not absent for good.
 		e.must(t, 409, "POST", "/v1/tx/t1/steps/d/resolve", "op", `{"outcome":"not_applied","reason":"absent"}`)
-		if s, _ := e.s.txCoord.Get("t1"); s.Steps["d"].Resolving != nil || s.Steps["d"].State != tx.StepCompensationUncertain {
+		if s, _ := e.s.txCoord.Get(t.Context(), "t1"); s.Steps["d"].Resolving != nil || s.Steps["d"].State != tx.StepCompensationUncertain {
 			t.Fatalf("the refused resolution stayed: %+v", s.Steps["d"])
 		}
 		e.s.engine.Now = func() time.Time { return time.Now().Add(time.Hour) }
@@ -401,7 +401,7 @@ func TestTxCompensateNeedsShellActions(t *testing.T) {
 		t.Fatalf("%v", out)
 	}
 	wantSent(t, e.dir)
-	saga, err := e.s.txCoord.Get("t1")
+	saga, err := e.s.txCoord.Get(t.Context(), "t1")
 	if after := e.states(t, "t1"); err != nil || saga.State != tx.StateOpen || !maps.Equal(before, after) {
 		t.Fatalf("the refusal changed the saga: %v %v -> %v", err, before, after)
 	}

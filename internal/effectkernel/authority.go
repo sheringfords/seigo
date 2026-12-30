@@ -84,7 +84,7 @@ func (k *Kernel) claimAndSend(ctx context.Context, run store.RunRecord, call Cal
 	budget, err := k.ReserveBudget(ctx, run, *req, t)
 	if ctx.Err() != nil {
 		if err == nil {
-			k.settleBudget(run, budget, GivenUp)
+			k.settleBudget(ctx, run, budget, GivenUp)
 		}
 		return k.callerLeft(ctx, run, t)
 	}
@@ -102,7 +102,7 @@ func (k *Kernel) claimAndSend(ctx context.Context, run store.RunRecord, call Cal
 	// is not on record: a later quarantine of its parent would miss it.
 	req.Context = ctx
 	if err := k.Guards.RecordProvenance(run.ID, *req); err != nil {
-		k.settleBudget(run, budget, GivenUp)
+		k.settleBudget(ctx, run, budget, GivenUp)
 		if ctx.Err() != nil {
 			return k.callerLeft(ctx, run, t)
 		}
@@ -119,7 +119,7 @@ func (k *Kernel) claimAndSend(ctx context.Context, run store.RunRecord, call Cal
 	if claim == nil {
 		return k.notClaimed(ctx, from, t, budget, err)
 	}
-	k.settleBudget(run, budget, Claimed)
+	k.settleBudget(ctx, run, budget, Claimed)
 	return k.dispatch(ctx, run, claim, call, t, budget)
 }
 
@@ -127,22 +127,22 @@ func (k *Kernel) claimAndSend(ctx context.Context, run store.RunRecord, call Cal
 func (k *Kernel) notClaimed(ctx context.Context, run store.RunRecord, t Terms, b *Budget, why error) Outcome {
 	switch {
 	case why == nil: // somebody else was faster
-		k.settleBudget(run, b, GivenUp)
+		k.settleBudget(ctx, run, b, GivenUp)
 		return k.look(ctx, run, t)
 	case errors.Is(why, store.ErrCircuitFull): // the calls ahead may settle
-		if err := k.SettleBudget(b, GivenUp); err != nil {
+		if err := k.SettleBudget(ctx, b, GivenUp); err != nil {
 			why = fmt.Errorf("%w; %v", why, err)
 		}
 		out := k.pause(ctx, run, t, why)
 		out.Full = out.Kind == CircuitOpen
 		return out
 	case errors.Is(why, store.ErrKeyClosed):
-		k.settleBudget(run, b, GivenUp)
+		k.settleBudget(ctx, run, b, GivenUp)
 		return k.Refuse(ctx, run, t.Actor, sagaUndone())
 	}
 	// Nobody knows whether the claim is stored, so the lease stays charged. The
 	// same dispatch is not charged again.
-	k.settleBudget(run, b, NotApplied)
+	k.settleBudget(ctx, run, b, NotApplied)
 	return fault(run, "claim the run", why)
 }
 

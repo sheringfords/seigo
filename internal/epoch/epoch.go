@@ -70,9 +70,9 @@ func NewTrackerWithBackend(be store.Backend) *Tracker {
 	return &Tracker{be: be, sessions: make(map[string]*sessionState)}
 }
 
-func (t *Tracker) mutateSession(sessionID string, createOnly bool, fn func(*sessionState) error) error {
+func (t *Tracker) mutateSession(ctx context.Context, sessionID string, createOnly bool, fn func(*sessionState) error) error {
 	if t.be != nil {
-		return t.be.UpdateKV(context.Background(), kvNamespace, sessionID, func(cur []byte, exists bool) ([]byte, error) {
+		return t.be.UpdateKV(ctx, kvNamespace, sessionID, func(cur []byte, exists bool) ([]byte, error) {
 			if createOnly {
 				if exists {
 					return nil, fmt.Errorf("%w: %s", ErrSessionExists, sessionID)
@@ -128,12 +128,12 @@ func (t *Tracker) mutateSession(sessionID string, createOnly bool, fn func(*sess
 
 // StartSession initializes a new session at epoch 1 on branch "main".
 // Fails closed with ErrSessionExists if sessionID already exists (never wipes history).
-func (t *Tracker) StartSession(sessionID string) (Checkpoint, error) {
+func (t *Tracker) StartSession(ctx context.Context, sessionID string) (Checkpoint, error) {
 	sid := strings.TrimSpace(sessionID)
 	if sid == "" {
 		return Checkpoint{}, errors.New("session_id is required")
 	}
-	err := t.mutateSession(sid, true, func(_ *sessionState) error { return nil })
+	err := t.mutateSession(ctx, sid, true, func(_ *sessionState) error { return nil })
 	if err != nil {
 		return Checkpoint{}, err
 	}
@@ -141,9 +141,9 @@ func (t *Tracker) StartSession(sessionID string) (Checkpoint, error) {
 }
 
 // Advance moves the active branch to the next monotonic epoch.
-func (t *Tracker) Advance(sessionID string) (Checkpoint, error) {
+func (t *Tracker) Advance(ctx context.Context, sessionID string) (Checkpoint, error) {
 	var cp Checkpoint
-	err := t.mutateSession(sessionID, false, func(st *sessionState) error {
+	err := t.mutateSession(ctx, sessionID, false, func(st *sessionState) error {
 		parent := st.ActiveEpoch
 		st.MaxEpoch++
 		st.ActiveEpoch = st.MaxEpoch
@@ -160,9 +160,9 @@ func (t *Tracker) Advance(sessionID string) (Checkpoint, error) {
 
 // RollbackAndFork rewinds a session to toEpoch, marking the previous branch and
 // all epochs > toEpoch as superseded, and opens a clean new forked branch.
-func (t *Tracker) RollbackAndFork(sessionID string, toEpoch uint64, newBranchID string) (Checkpoint, error) {
+func (t *Tracker) RollbackAndFork(ctx context.Context, sessionID string, toEpoch uint64, newBranchID string) (Checkpoint, error) {
 	var cp Checkpoint
-	err := t.mutateSession(sessionID, false, func(st *sessionState) error {
+	err := t.mutateSession(ctx, sessionID, false, func(st *sessionState) error {
 		if toEpoch == 0 || toEpoch > st.MaxEpoch {
 			return fmt.Errorf("invalid rollback target epoch %d (max=%d)", toEpoch, st.MaxEpoch)
 		}
@@ -192,8 +192,8 @@ func (t *Tracker) RollbackAndFork(sessionID string, toEpoch uint64, newBranchID 
 }
 
 // RecordApproval binds an approval token to its issuing epoch and branch.
-func (t *Tracker) RecordApproval(sessionID, approvalID string, epoch uint64, branchID string) error {
-	return t.mutateSession(sessionID, false, func(st *sessionState) error {
+func (t *Tracker) RecordApproval(ctx context.Context, sessionID, approvalID string, epoch uint64, branchID string) error {
+	return t.mutateSession(ctx, sessionID, false, func(st *sessionState) error {
 		st.Approvals[approvalID] = approvalBinding{Epoch: epoch, BranchID: branchID}
 		return nil
 	})
@@ -201,7 +201,7 @@ func (t *Tracker) RecordApproval(sessionID, approvalID string, epoch uint64, bra
 
 // ValidateCall requires exact equality with the active checkpoint epoch and branch,
 // deterministically rejecting stale/future/superseded epochs and rolled-back approvals.
-func (t *Tracker) ValidateCall(sessionID string, callEpoch uint64, branchID string, approvalID string) error {
+func (t *Tracker) ValidateCall(ctx context.Context, sessionID string, callEpoch uint64, branchID string, approvalID string) error {
 	check := func(st *sessionState) error {
 		if st.RolledBackBr[branchID] {
 			return fmt.Errorf("%w: branch %q was rolled back (active=%q epoch=%d)", ErrStaleEpoch, branchID, st.ActiveBranch, st.ActiveEpoch)
@@ -224,7 +224,7 @@ func (t *Tracker) ValidateCall(sessionID string, callEpoch uint64, branchID stri
 	}
 
 	if t.be != nil {
-		cur, exists, err := t.be.GetKV(context.Background(), kvNamespace, sessionID)
+		cur, exists, err := t.be.GetKV(ctx, kvNamespace, sessionID)
 		if err != nil {
 			return err
 		}

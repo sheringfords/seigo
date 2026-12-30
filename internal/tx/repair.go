@@ -308,7 +308,7 @@ func (c *Coordinator) RepairStep(ctx context.Context, txID, failedStepID, reason
 	for opts.Retry != nil {
 		var snap Step
 		attempt := 0
-		_, err := c.mutateSaga(txID, false, func(s *Saga) error {
+		_, err := c.mutateSaga(context.WithoutCancel(ctx), txID, false, func(s *Saga) error {
 			if s.State != StateOpen {
 				return fmt.Errorf("%w: %s is %s", ErrTxClosed, txID, s.State)
 			}
@@ -346,7 +346,7 @@ func (c *Coordinator) RepairStep(ctx context.Context, txID, failedStepID, reason
 		runID, rerr := opts.Retry(stepCtx, snap, attempt)
 		cancel()
 		if rerr == nil {
-			if err := c.CommitStep(txID, failedStepID, runID); err != nil {
+			if err := c.CommitStep(context.WithoutCancel(ctx), txID, failedStepID, runID); err != nil {
 				return rep, err
 			}
 			rep.Recovered, rep.Complete = true, true
@@ -423,7 +423,7 @@ func (c *Coordinator) RepairStep(ctx context.Context, txID, failedStepID, reason
 	for _, stepID := range plan.Compensate {
 		var snap Step
 		skip, held := false, false
-		_, err := c.mutateSaga(txID, false, func(s *Saga) error {
+		_, err := c.mutateSaga(context.WithoutCancel(ctx), txID, false, func(s *Saga) error {
 			if s.Repair == nil || s.Repair.Owner != owner {
 				return fmt.Errorf("%w: lease lost on %s", ErrRepairInProgress, txID)
 			}
@@ -463,7 +463,7 @@ func (c *Coordinator) RepairStep(ctx context.Context, txID, failedStepID, reason
 		cancel()
 		if compErr != nil {
 			isUncertain := !notApplied(compErr)
-			if _, perr := c.mutateSaga(txID, false, func(s *Saga) error {
+			if _, perr := c.mutateSaga(context.WithoutCancel(ctx), txID, false, func(s *Saga) error {
 				st := s.Steps[stepID]
 				if err := checkCurrentAttempt(st, s.repairOwner(), owner, snap.CompAttemptID); err != nil {
 					return err
@@ -491,7 +491,7 @@ func (c *Coordinator) RepairStep(ctx context.Context, txID, failedStepID, reason
 			// step's own inverse is resolved (no orphaned dependents).
 			return rep, nil
 		}
-		if _, err := c.mutateSaga(txID, false, func(s *Saga) error {
+		if _, err := c.mutateSaga(context.WithoutCancel(ctx), txID, false, func(s *Saga) error {
 			st := s.Steps[stepID]
 			if err := checkCurrentAttempt(st, s.repairOwner(), owner, snap.CompAttemptID); err != nil {
 				return err
@@ -508,7 +508,7 @@ func (c *Coordinator) RepairStep(ctx context.Context, txID, failedStepID, reason
 	}
 
 	// 4. Close the repair: region steps are resolved, the rest untouched.
-	if _, err := c.mutateSaga(txID, false, func(s *Saga) error {
+	if _, err := c.mutateSaga(context.WithoutCancel(ctx), txID, false, func(s *Saga) error {
 		if s.Repair == nil || s.Repair.Owner != owner {
 			return fmt.Errorf("%w: lease lost on %s", ErrRepairInProgress, txID)
 		}

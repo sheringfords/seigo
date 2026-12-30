@@ -312,3 +312,21 @@ func TestDecisionsLinkNoTransport(t *testing.T) {
 		}
 	}
 }
+
+// A package that works for a request takes the context of that request. With a new
+// one, an operator would wait for the connections of agents, and nobody could
+// cancel the work.
+func TestWorkKeepsTheContextOfItsRequest(t *testing.T) {
+	packages := parseInternal(t)
+	for _, name := range strings.Fields("admission airlock authority change effectkernel engine epoch gitfence ifc lease memory permit tx") {
+		pkg, ok := packages[name]
+		if !ok {
+			t.Errorf("there is no package %s", name)
+		}
+		for _, use := range []string{"context.Background", "context.TODO"} {
+			if at := pkg.uses[use]; at != "" {
+				t.Errorf("%s: %s in a package that works for requests", at, use)
+			}
+		}
+	}
+}

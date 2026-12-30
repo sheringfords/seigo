@@ -142,7 +142,7 @@ func TestResourceLocksStayInsideTenant(t *testing.T) {
 	}
 
 	// globex holds order-1. acme works on its own order-1; globex waits.
-	held, err := e.s.concurrency.Acquire(guard.LockKey("globex", "order-1"), "other-run", "globex-worker", 0, time.Minute)
+	held, err := e.s.concurrency.Acquire(t.Context(), guard.LockKey("globex", "order-1"), "other-run", "globex-worker", 0, time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -154,7 +154,7 @@ func TestResourceLocksStayInsideTenant(t *testing.T) {
 	if a, g := version("acme-op", "order-1"), version("globex-op", "order-1"); a != 2.0 || g != 0.0 {
 		t.Fatalf("versions acme=%v globex=%v", a, g)
 	}
-	if err := e.s.concurrency.ValidateFence(held); err != nil {
+	if err := e.s.concurrency.ValidateFence(t.Context(), held); err != nil {
 		t.Fatalf("globex lost its lock: %v", err)
 	}
 
@@ -166,7 +166,7 @@ func TestResourceLocksStayInsideTenant(t *testing.T) {
 	if v := version("root-op", "tenant/acme/order-1"); v != 2.0 {
 		t.Fatalf("global operator reads %v", v)
 	}
-	if err := e.s.concurrency.Abort(held); err != nil {
+	if err := e.s.concurrency.Abort(t.Context(), held); err != nil {
 		t.Fatal(err)
 	}
 	call(200, "globex-agent", "order-1", "X-Seigo-Expected-Version", "0")
@@ -178,18 +178,18 @@ func TestApprovedRunLocksItsTenant(t *testing.T) {
 	must := tenantCaller(t, e)
 	must(202, "POST", "/proxy/gated/pay", "globex-agent", `{}`, map[string]string{"X-Seigo-Resource-Key": "order-1"})
 	run := e.only(t, "globex")
-	held, err := e.s.concurrency.Acquire(guard.LockKey("globex", "order-1"), "other-run", "x", 0, time.Minute)
+	held, err := e.s.concurrency.Acquire(t.Context(), guard.LockKey("globex", "order-1"), "other-run", "x", 0, time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}
 	must(409, "POST", "/v1/runs/"+run.ID+"/approve", "globex-op", `{}`, nil)
-	if err := e.s.concurrency.Abort(held); err != nil {
+	if err := e.s.concurrency.Abort(t.Context(), held); err != nil {
 		t.Fatal(err)
 	}
-	if held, err = e.s.concurrency.Acquire("order-1", "other-run", "x", 0, time.Minute); err != nil {
+	if held, err = e.s.concurrency.Acquire(t.Context(), "order-1", "other-run", "x", 0, time.Minute); err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = e.s.concurrency.Abort(held) }()
+	defer func() { _ = e.s.concurrency.Abort(t.Context(), held) }()
 	must(200, "POST", "/v1/runs/"+run.ID+"/approve", "globex-op", `{}`, nil)
 	if r := e.only(t, "globex"); r.State != store.StateReported {
 		t.Fatalf("run %s", r.State)

@@ -256,7 +256,7 @@ func TestRefusedDispatchCostsNoLeaseCall(t *testing.T) {
 // issueLease returns a capability lease for so many calls, as a caller sends it.
 func issueLease(t *testing.T, id *proof.Identity, be store.Backend, calls int, lasts time.Duration) string {
 	t.Helper()
-	l, err := lease.NewManagerWithBackend(id, be).Issue(lease.Lease{AllowedActions: []string{"pay"}, MaxCalls: calls, ExpiresAt: time.Now().Add(lasts).UTC().Format(time.RFC3339Nano)})
+	l, err := lease.NewManagerWithBackend(id, be).Issue(t.Context(), lease.Lease{AllowedActions: []string{"pay"}, MaxCalls: calls, ExpiresAt: time.Now().Add(lasts).UTC().Format(time.RFC3339Nano)})
 	if err != nil {
 		t.Fatal(err)
 	}

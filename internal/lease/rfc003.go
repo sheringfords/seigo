@@ -298,13 +298,12 @@ func revocationDigest(rl RevocationList) ([]byte, error) {
 
 // SignedRevocations builds and signs the current monotonic RevocationList from
 // the durable lease registry (RFC-003 §4.5, Round 5 B1-H8).
-func (m *Manager) SignedRevocations() (*RevocationList, error) {
+func (m *Manager) SignedRevocations(ctx context.Context) (*RevocationList, error) {
 	if m.identity == nil {
 		return nil, errors.New("lease manager requires a signing identity")
 	}
 	var rl RevocationList
 	if m.rel != nil {
-		ctx := context.Background()
 		if err := m.ensureLegacyMigrated(ctx); err != nil {
 			return nil, err
 		}
@@ -331,7 +330,7 @@ func (m *Manager) SignedRevocations() (*RevocationList, error) {
 			Revoked:     revoked,
 		}
 	} else {
-		err := m.withRegistry(func(reg *leaseRegistry) error {
+		err := m.withRegistry(ctx, func(reg *leaseRegistry) error {
 			var revoked []string
 			for id, rec := range reg.Records {
 				if rec != nil && rec.Revoked {

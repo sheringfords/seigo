@@ -32,10 +32,10 @@ func (m *Manager) verify(ctx context.Context, c Caller, id string, replayOnly bo
 	if err != nil {
 		return nil, err
 	}
-	if err := m.Admit(c.Principal); err != nil {
+	if err := m.Admit(ctx, c.Principal); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrForbidden, err)
 	}
-	if err := m.checkCreator(s); err != nil {
+	if err := m.checkCreator(ctx, s); err != nil {
 		return nil, err
 	}
 	app, err := m.app(s.App, s.Tenant)

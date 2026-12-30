@@ -127,7 +127,7 @@ func (i Intent) call() rules.Call {
 
 // stewardApp returns an app of the caller's tenant if the caller is one of its
 // stewards, by authentication and configuration alone.
-func (m *Manager) stewardApp(c Caller, name string) (config.ShadowApp, error) {
+func (m *Manager) stewardApp(ctx context.Context, c Caller, name string) (config.ShadowApp, error) {
 	app, err := m.app(name, c.Tenant)
 	if err != nil {
 		return app, err
@@ -135,7 +135,7 @@ func (m *Manager) stewardApp(c Caller, name string) (config.ShadowApp, error) {
 	if !c.Enforced || !c.Operator || c.Principal == "" || !slices.Contains(app.Stewards, c.Principal) {
 		return app, ErrStewardRole
 	}
-	if err := m.Admit(c.Principal); err != nil {
+	if err := m.Admit(ctx, c.Principal); err != nil {
 		return app, fmt.Errorf("%w: %v", ErrForbidden, err)
 	}
 	return app, nil
@@ -163,7 +163,7 @@ func (m *Manager) Disengage(ctx context.Context, c Caller, req DisengageRequest,
 		}
 		req.App = s.App
 	}
-	app, err := m.stewardApp(c, req.App)
+	app, err := m.stewardApp(ctx, c, req.App)
 	if err != nil {
 		return nil, err
 	}
@@ -295,7 +295,7 @@ func (m *Manager) AddRule(ctx context.Context, c Caller, id string, req RuleRequ
 	if err != nil {
 		return nil, err
 	}
-	app, err := m.stewardApp(c, row.App)
+	app, err := m.stewardApp(ctx, c, row.App)
 	if err != nil {
 		return nil, err
 	}

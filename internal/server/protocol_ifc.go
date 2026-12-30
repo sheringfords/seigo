@@ -266,9 +266,9 @@ func (s *Server) ifcSinkGuard(
 			pol.BlockedLabels = append(pol.BlockedLabels, ifc.Label(strings.TrimSpace(raw)))
 		}
 		if target.IFC.AutoQuarantine && storedRunID == "" {
-			quarantiner = tenantQuarantiner{s, r.Context(), principal}
+			quarantiner = tenantQuarantiner{s, principal}
 			if principal.Child != "" {
-				quarantiner = scopeQuarantiner{s, r.Context(), principal}
+				quarantiner = scopeQuarantiner{s, principal}
 			}
 		}
 	}

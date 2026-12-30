@@ -452,13 +452,13 @@ func TestReceiptUniquenessAcrossConcurrentWriters(t *testing.T) {
 
 func TestHTTPAuthoritativeEpochRejectsSpoofing(t *testing.T) {
 	tracker := epoch.NewTracker()
-	if _, err := tracker.StartSession("session"); err != nil {
+	if _, err := tracker.StartSession(t.Context(), "session"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := tracker.Advance("session"); err != nil {
+	if _, err := tracker.Advance(t.Context(), "session"); err != nil {
 		t.Fatal(err)
 	}
-	current, err := tracker.RollbackAndFork("session", 1, "resumed")
+	current, err := tracker.RollbackAndFork(t.Context(), "session", 1, "resumed")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -471,7 +471,7 @@ func TestHTTPAuthoritativeEpochRejectsSpoofing(t *testing.T) {
 			if principal != "principal-a" || session != "session" {
 				return ErrInvalidEntry
 			}
-			return tracker.ValidateCall(session, ep, branch, "")
+			return tracker.ValidateCall(ctx, session, ep, branch, "")
 		}}, true
 	})
 	for _, tc := range []struct {

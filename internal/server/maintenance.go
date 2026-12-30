@@ -16,12 +16,12 @@ import (
 )
 
 func (s *Server) lockCheckpoint(w http.ResponseWriter, r *http.Request, session string) (func(), bool) {
-	token, err := s.concurrency.Acquire(guard.CheckpointLockPrefix+session, newRunID(), "control-plane", 0, 30*time.Second)
+	token, err := s.concurrency.Acquire(r.Context(), guard.CheckpointLockPrefix+session, newRunID(), "control-plane", 0, 30*time.Second)
 	if err != nil {
 		writeJSON(w, http.StatusConflict, map[string]any{"error": "checkpoint update in progress"})
 		return func() {}, false
 	}
-	return func() { _ = s.concurrency.Abort(token) }, true
+	return func() { _ = s.concurrency.Abort(context.WithoutCancel(r.Context()), token) }, true
 }
 
 type checkpointState = admission.CheckpointState

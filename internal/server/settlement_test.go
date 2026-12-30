@@ -226,7 +226,7 @@ func TestOperatorActsWhileAgentsHoldTheDatabase(t *testing.T) {
 		"pay": {BaseURL: "http://127.0.0.1:1", Policy: &config.PolicyConfig{Default: config.DefaultRequireApproval}}}}})
 	ts := httptest.NewServer(s)
 	t.Cleanup(ts.Close)
-	ts.Client().Timeout = 20 * time.Second // an operator who waits for agents fails the test and does not hang it
+	ts.Client().Timeout = 5 * time.Second // an operator who waits for agents fails the test and does not hang it
 	call := func(method, path, token string, body any) (int, string) {
 		t.Helper()
 		code, h, raw := v07Request(t, ts.Client(), ts.URL, method, path, token, body, nil)
@@ -236,6 +236,11 @@ func TestOperatorActsWhileAgentsHoldTheDatabase(t *testing.T) {
 	id, _, _ := strings.Cut(out, " ")
 	if code != http.StatusAccepted || id == "" {
 		t.Fatalf("%d %s", code, out)
+	}
+	code, h, raw := v07Request(t, ts.Client(), ts.URL, "POST", "/proxy/pay/v1/pay", "agent-test-token", map[string]any{"n": 2}, map[string]string{protocol.HeaderResourceKey: "account"})
+	locked := h.Get(protocol.HeaderRunID)
+	if code != http.StatusAccepted || locked == "" {
+		t.Fatalf("%d %s", code, raw)
 	}
 
 	busy, release := context.WithCancel(ctx)
@@ -255,21 +260,62 @@ func TestOperatorActsWhileAgentsHoldTheDatabase(t *testing.T) {
 		<-held
 	}
 
-	begun := time.Now()
+	soon := time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
 	for _, c := range []struct {
 		method, path string
-		body         any
+		body         map[string]any
+		want         int
 	}{
-		{"GET", "/v1/health", nil},
-		{"GET", "/v1/runs/" + id, nil},
-		{"POST", "/v1/runs/" + id + "/deny", map[string]any{"reason": "no"}},
+		{"GET", "/v1/health", nil, 200},
+		{"GET", "/v1/runs", nil, 200},
+		{"GET", "/v1/runs/" + id, nil, 200},
+		{"GET", "/v1/changes", nil, 200},
+		{"POST", "/v1/leases", map[string]any{"allowed_actions": []string{"pay"}, "max_calls": 1, "expires_at": soon}, 201},
+		{"POST", "/v1/leases/never-made/revoke", nil, 200},
+		{"POST", "/v1/quarantine", map[string]any{"target": "agent-9", "reason": "test"}, 200},
+		{"GET", "/v1/quarantine", nil, 200},
+		{"POST", "/v1/epochs/start", map[string]any{"session_id": "s"}, 201},
+		{"POST", "/v1/epochs/advance", map[string]any{"session_id": "s"}, 200},
+		{"POST", "/v1/epochs/approvals", map[string]any{"session_id": "s", "approval_id": "a", "epoch": 2, "branch_id": "main"}, 201},
+		{"POST", "/v1/epochs/rollback", map[string]any{"session_id": "s", "to_epoch": 1}, 200},
+		{"GET", "/v1/concurrency/res", nil, 200},
+		{"POST", "/v1/tx", map[string]any{"tx_id": "t"}, 201},
+		{"GET", "/v1/tx", nil, 200},
+		{"GET", "/v1/tx/t", nil, 200},
+		{"POST", "/v1/tx/t/step", map[string]any{"id": "one", "action": "pay"}, 201},
+		{"POST", "/v1/tx/t/compensate", map[string]any{"reason": "test"}, 200},
+		{"POST", "/v1/gitfence/acquire", map[string]any{"scopes": []string{"repo:r/pkg:p"}, "run_id": "r", "ttl_seconds": 60}, 201},
+		{"POST", "/v1/principals/revoke", map[string]any{"principal": "agent-9", "reason": "test"}, 200},
+		{"POST", "/v1/runs/" + locked + "/approve", nil, 200}, // its target cannot be reached: UNCERTAIN
+		{"POST", "/v1/runs/" + id + "/deny", map[string]any{"reason": "no"}, 200},
+		// Whatever these answer, they answer soon.
+		{"POST", "/v1/runs/" + locked + "/probe", nil, 0},
+		{"POST", "/v1/runs/" + locked + "/reconcile", map[string]any{"disposition": "failed", "reason": "test"}, 0},
+		{"POST", "/v1/runs/" + locked + "/approval-token", nil, 0},
+		{"POST", "/v1/runs/" + locked + "/heartbeat", nil, 0},
+		{"GET", "/v1/runs/" + locked + "/proof", nil, 0},
+		{"GET", "/v1/runs/" + locked + "/receipt", nil, 0},
+		{"GET", "/v1/changes/" + locked, nil, 0},
+		{"GET", "/v1/remote-profile", nil, 0},
+		{"POST", "/v1/gitfence/release", map[string]any{"lease_id": "never-made"}, 0},
+		{"POST", "/v1/tx/t/steps/one/resolve", map[string]any{"outcome": "not_applied", "reason": "test"}, 0},
+		{"POST", "/v1/tx/t/repair", map[string]any{"reason": "test"}, 0},
+		{"POST", "/v1/tx/t/commit", map[string]any{}, 0},
+		{"GET", "/v1/memory", nil, 0},
+		{"POST", "/v1/memory/revoke", map[string]any{"origin": "mail"}, 0},
+		{"GET", "/v1/ifc/budget", nil, 0},
+		{"POST", "/v1/ifc/budget-grants", map[string]any{"grant_id": "g", "principal": "worker", "bits": 1, "reason": "test"}, 0},
+		{"POST", "/v1/devices/challenge", map[string]any{"principal": "worker"}, 0},
 	} {
-		if code, out := call(c.method, c.path, "operator-test-token", c.body); code != http.StatusOK {
+		begun := time.Now()
+		code, out := call(c.method, c.path, "operator-test-token", c.body)
+		t.Logf("%s %s: %d %.150s", c.method, c.path, code, out)
+		if c.want != 0 && code != c.want {
 			t.Errorf("%s %s: %d %s", c.method, c.path, code, out)
 		}
-	}
-	if took := time.Since(begun); took > 5*time.Second {
-		t.Errorf("the operator waited %s", took)
+		if took := time.Since(begun); took > 3*time.Second {
+			t.Errorf("%s %s waited %s", c.method, c.path, took)
+		}
 	}
 	run, err := pg.GetRunByID(store.ForOperators(ctx), id)
 	if err != nil || run.State != store.StateFailed {

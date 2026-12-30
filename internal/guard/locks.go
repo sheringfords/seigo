@@ -1,6 +1,7 @@
 package guard
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"sync"
@@ -35,9 +36,9 @@ func (l *Locks) take() (fence *concurrency.FenceToken, held bool) {
 }
 
 // Release gives the locks back if no dispatch took them.
-func (l *Locks) Release() {
+func (l *Locks) Release(ctx context.Context) {
 	if fence, held := l.take(); held {
-		l.k.dropFence(fence)
+		l.k.dropFence(ctx, fence)
 	}
 }
 

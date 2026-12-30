@@ -186,7 +186,7 @@ func TestCircuitRefusalCostsNoLeaseCall(t *testing.T) {
 	eng, dir := newTestEngine(t, map[string]config.Action{"wait": {
 		Command: "touch started; while [ ! -e go ]; do sleep 0.02; done", Timeout: "20s", Policy: &config.PolicyConfig{Default: config.DefaultAllow, MaxOpenUncertain: 1},
 	}})
-	l, err := lease.NewManagerWithBackend(eng.Identity, eng.Store).Issue(lease.Lease{AllowedActions: []string{"wait"}, MaxCalls: 2,
+	l, err := lease.NewManagerWithBackend(eng.Identity, eng.Store).Issue(t.Context(), lease.Lease{AllowedActions: []string{"wait"}, MaxCalls: 2,
 		ExpiresAt: time.Now().Add(time.Hour).UTC().Format(time.RFC3339Nano)})
 	if err != nil {
 		t.Fatal(err)

@@ -320,7 +320,7 @@ func (k *Kernel) Submit(ctx context.Context, p *Proposal) Outcome {
 		unknown.ID = ""
 		return Outcome{Kind: GuardRefused, Run: unknown, Terms: p.Call.Terms(p.Run), Err: err}
 	}
-	defer locks.Release()
+	defer locks.Release(ctx)
 	if d := p.Call.Terms(p.Run).TotalDeadline; d > 0 {
 		p.Run.TotalDeadlineAt = k.now().Add(d).Format(store.DeadlineTime)
 	}
@@ -334,7 +334,7 @@ func (k *Kernel) Submit(ctx context.Context, p *Proposal) Outcome {
 	if !created {
 		// Another call with the key was faster. What becomes of its run takes locks of
 		// its own, and would wait for these.
-		locks.Release()
+		locks.Release(ctx)
 		if p.Match != nil {
 			if err := p.Match(ctx, run); err != nil {
 				return Outcome{Kind: Mismatched, Run: run, Err: err}

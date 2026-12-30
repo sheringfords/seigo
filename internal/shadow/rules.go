@@ -140,7 +140,7 @@ func (m *Manager) stewardRule(ctx context.Context, c Caller, id string) (*Rule, 
 	if err != nil {
 		return nil, err
 	}
-	if _, err := m.stewardApp(c, row.App); err != nil {
+	if _, err := m.stewardApp(ctx, c, row.App); err != nil {
 		return nil, err
 	}
 	return readRule(row)

@@ -149,7 +149,7 @@ func TestStage2_T06_AttestedEnrollmentAndCloneResistance(t *testing.T) {
 // T05: a server with a new signing key refuses the leases of the old key.
 func TestStage2_T05_LeaseRefusedAfterKeyChange(t *testing.T) {
 	s := v07Server(t, Options{})
-	l, err := s.leases.Issue(lease.Lease{
+	l, err := s.leases.Issue(t.Context(), lease.Lease{
 		AllowedActions: []string{"http:pay:post:/charge"},
 		MaxCalls:       5,
 		ExpiresAt:      time.Now().UTC().Add(time.Hour).Format(time.RFC3339Nano),
@@ -157,7 +157,7 @@ func TestStage2_T05_LeaseRefusedAfterKeyChange(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.leases.AuthorizeAndConsume(l, "http:pay:post:/charge", "", model.MustDecimal("0")); err != nil {
+	if err := s.leases.AuthorizeAndConsume(t.Context(), l, "http:pay:post:/charge", "", model.MustDecimal("0")); err != nil {
 		t.Fatal(err)
 	}
 	// The same database with another signing.key, as after a rotation.
@@ -166,7 +166,7 @@ func TestStage2_T05_LeaseRefusedAfterKeyChange(t *testing.T) {
 		t.Fatal(err)
 	}
 	rotated := lease.NewManagerWithBackend(next, s.store)
-	if err := rotated.AuthorizeAndConsume(l, "http:pay:post:/charge", "", model.MustDecimal("0")); err == nil {
+	if err := rotated.AuthorizeAndConsume(t.Context(), l, "http:pay:post:/charge", "", model.MustDecimal("0")); err == nil {
 		t.Fatal("a lease of the old key was accepted")
 	}
 }

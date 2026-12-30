@@ -53,10 +53,10 @@ func isolationSaga(t *testing.T, be store.Backend, txID string) *Coordinator {
 		t.Fatal(err)
 	}
 	c := NewCoordinatorWithBackend(id, be)
-	if _, err := c.Begin(txID); err != nil {
+	if _, err := c.Begin(t.Context(), txID); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.AddStep(txID, Step{ID: "b", Action: "pay", CompensateAction: "refund", OperationKey: "key-" + txID}); err != nil {
+	if err := c.AddStep(t.Context(), txID, Step{ID: "b", Action: "pay", CompensateAction: "refund", OperationKey: "key-" + txID}); err != nil {
 		t.Fatal(err)
 	}
 	return c

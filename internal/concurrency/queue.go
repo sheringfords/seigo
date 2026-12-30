@@ -151,7 +151,7 @@ func (c *Controller) AcquireAll(ctx context.Context, who Claimant, reqs []LockRe
 	defer func() {
 		if err != nil {
 			for _, i := range order[:taken] {
-				_ = c.Abort(tokens[i])
+				_ = c.Abort(context.WithoutCancel(ctx), tokens[i])
 			}
 		}
 	}()
@@ -162,7 +162,7 @@ func (c *Controller) AcquireAll(ctx context.Context, who Claimant, reqs []LockRe
 	begun := c.now()
 	for _, i := range order {
 		if c.queue == nil {
-			tokens[i], err = c.AcquireContext(ctx, reqs[i].ResourceKey, who.RunID, who.AgentID, reqs[i].ExpectedVersion, ttl)
+			tokens[i], err = c.Acquire(ctx, reqs[i].ResourceKey, who.RunID, who.AgentID, reqs[i].ExpectedVersion, ttl)
 		} else {
 			tokens[i], err = c.acquireInTurn(ctx, who, reqs[i], ttl, late)
 		}
@@ -174,7 +174,7 @@ func (c *Controller) AcquireAll(ctx context.Context, who Claimant, reqs []LockRe
 	// The first locks lasted while the call waited for the others.
 	if n := len(order) - 1; n > 0 && c.now().Sub(begun) > tokens[order[0]].TTL/10 {
 		for _, i := range order[:n] {
-			if err := c.Renew(tokens[i], ttl); err != nil {
+			if err := c.Renew(ctx, tokens[i], ttl); err != nil {
 				return nil, fmt.Errorf("%w: %w", ErrResourceConflict, err)
 			}
 		}
@@ -226,7 +226,7 @@ func (c *Controller) acquireInTurn(ctx context.Context, who Claimant, req LockRe
 	}
 }
 
-// takeLock is AcquireContext that a caller cannot cut off in the middle: nobody would
+// takeLock is Acquire that a caller cannot cut off in the middle: nobody would
 // know then whether the lock is stored. If the caller is gone, the lock is free again.
 func (c *Controller) takeLock(ctx context.Context, who Claimant, req LockRequest, ttl time.Duration) (FenceToken, error) {
 	if err := ctx.Err(); err != nil {
@@ -234,9 +234,9 @@ func (c *Controller) takeLock(ctx context.Context, who Claimant, req LockRequest
 	}
 	bounded, cancel := context.WithTimeout(context.WithoutCancel(ctx), acquireTime)
 	defer cancel()
-	tok, err := c.AcquireContext(bounded, req.ResourceKey, who.RunID, who.AgentID, req.ExpectedVersion, ttl)
+	tok, err := c.Acquire(bounded, req.ResourceKey, who.RunID, who.AgentID, req.ExpectedVersion, ttl)
 	if err == nil && ctx.Err() != nil {
-		_ = c.Abort(tok)
+		_ = c.Abort(context.WithoutCancel(ctx), tok)
 		return FenceToken{}, ctx.Err()
 	}
 	return tok, err
@@ -368,14 +368,14 @@ func (q *lockQueue) wait(ctx context.Context, w *waiter, after func(time.Duratio
 }
 
 // released calls the first in line after a lock was given back.
-func (c *Controller) released(key string) {
+func (c *Controller) released(ctx context.Context, key string) {
 	q := c.queue
 	if q == nil {
 		return
 	}
 	q.wake(func(k string) bool { return k == key })
 	if bus, ok := c.be.(lockBus); ok {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 		defer cancel()
 		_ = bus.NotifyLock(ctx, lockName(key)) // the others look again by themselves
 	}
