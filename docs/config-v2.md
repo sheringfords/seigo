@@ -189,7 +189,8 @@ that does not say what its default is.
 ## Money
 
 Seigo compares amounts as exact decimals, never as floating-point numbers. That holds for policies, rules and leases, for numbers in YAML and JSON, and for
-texts such as `"19.99"`. A number that is too long to be kept exactly is refused.
+texts such as `"19.99"`. A number with more than 500 digits on one side of the point is refused.
+A JSON number from 2^53 on that a double does not hold exactly is refused in a call. Send it as a text.
 
 Seigo does not convert currencies or units. Write a threshold in the unit that the parameter has. To say which currency a rule means:
 

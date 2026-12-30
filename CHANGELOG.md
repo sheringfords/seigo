@@ -72,7 +72,9 @@
 ### Fixed
 
 - Amounts in policies, rules and leases were compared as `float64`. `0.1 + 0.2` was more than `0.3`, and above 2^53 two different amounts could be equal.
-  They are exact decimals now. A number above 2^53 is no longer refused.
+  They are exact decimals now, also in the thresholds of `mcp_tool` rules. A rule from before keeps the threshold that was stored: if it had more than about
+  16 digits, make it again. A bare number from 2^53 on that a `float64` does not hold is still refused in a call by canonical JSON. Send it as a text.
+- The policy judged the input of a worker effect after its fractions were rounded to a `float64`.
 - The jitter of the simulated clock overflowed for a spread above 2^62 ns.
 - `GET /v1/runs/{id}/proof?merkle=…&verify=true` and `seigo verify --merkle` checked the Merkle roots with the key inside the proof. They use the
   keys of the server and of the caller now. A run with events of two keys verifies there as well.
