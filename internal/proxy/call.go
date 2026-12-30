@@ -144,7 +144,7 @@ func (s *toolSurface) Propose(ctx context.Context) *effectkernel.Proposal {
 	now := p.nowUTC()
 	return &effectkernel.Proposal{
 		Call: &toolCall{toolSurface: s, keySource: keySource}, Guard: req, AdmittedBy: "mcp-proxy:" + p.scope,
-		Run: store.RunRecord{ID: newRunID(), TenantID: tenancy.Default, ActionName: action, IdempotencyKey: resolved.Key, Inputs: inputs, InputHash: inputHash,
+		Run: store.RunRecord{ID: newRunID(), TenantID: tenancy.Default, ActionName: action, IdempotencyKey: resolved.Key, Scope: resolved.Scope, Inputs: inputs, InputHash: inputHash,
 			State: store.StatePending, CommandRendered: "mcp tools/call " + params.Name, SemanticSnapshot: snapshot, CreatedAt: now, UpdatedAt: now},
 		Match: func(_ context.Context, run store.RunRecord) error {
 			if run.ActionName == action {

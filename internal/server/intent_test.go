@@ -14,6 +14,7 @@ import (
 
 	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/feedback"
+	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/protocol"
 	"github.com/sheringfords/seigo/internal/store"
 	"github.com/sheringfords/seigo/internal/testintent"
@@ -38,6 +39,10 @@ type sentCall struct {
 const succeeds = `{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"done"}]}}`
 
 func newIntentWorld(t *testing.T, target config.TargetConfig) *intentWorld {
+	return newIntentWorldOn(t, nil, target)
+}
+
+func newIntentWorldOn(t *testing.T, be store.Backend, target config.TargetConfig) *intentWorld {
 	w := &intentWorld{t: t, now: time.Now(), answer: func(rw http.ResponseWriter, _ string) { fmt.Fprint(rw, succeeds) }}
 	up := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(r.Body)
@@ -52,7 +57,7 @@ func newIntentWorld(t *testing.T, target config.TargetConfig) *intentWorld {
 	if target.Policy == nil {
 		target.Policy = &config.PolicyConfig{Default: config.DefaultAllow}
 	}
-	w.s = v07Server(t, Options{Now: func() time.Time { return w.now }, Config: &config.Config{Version: 1, Targets: map[string]config.TargetConfig{"svc": target}}})
+	w.s = v07Server(t, Options{Store: be, Now: func() time.Time { return w.now }, Config: &config.Config{Version: 1, Targets: map[string]config.TargetConfig{"svc": target}}})
 	return w
 }
 
@@ -411,4 +416,45 @@ func TestNoneIsNotSent(t *testing.T) {
 	if len(r.Header.Values(testintent.None)) != 0 || r.Header.Get(protocol.HeaderKey) != "" {
 		t.Errorf("%v", r.Header)
 	}
+}
+
+// pausing stops before a run is stored.
+type pausing struct {
+	store.Backend
+	before func()
+}
+
+func (p *pausing) CreateRunWithEventIfNotExists(ctx context.Context, id *proof.Identity, r store.RunRecord, ev proof.Event) (store.RunRecord, bool, error) {
+	if f := p.before; f != nil {
+		p.before = nil
+		f()
+	}
+	return p.Backend.CreateRunWithEventIfNotExists(ctx, id, r, ev)
+}
+
+// A second occurrence is looked up, and before its run is stored another caller begins a
+// new scope. The call is refused, and no run stays where nobody finds it.
+func TestDelayedOccurrenceIsNotStranded(t *testing.T) {
+	store.OnEachTestBackend(t, func(t *testing.T, open func() store.Backend) {
+		be := &pausing{Backend: open()}
+		w := newIntentWorldOn(t, be, config.TargetConfig{EffectIdentity: config.IdentityFields{"order"}, EffectIdentityWindow: "1h"})
+		first, second := payCall(`{"order":"o1"}`, ""), payCall(`{"order":"o1"}`, `{"io.seigo/occurrence":2}`)
+		w.wants("the first call", w.post("/mcp/svc", first), http.StatusOK, "", 1)
+		w.now = w.now.Add(2 * time.Hour)
+		be.before = func() { w.wants("the first call of a new scope", w.post("/mcp/svc", first), http.StatusOK, "", 2) }
+		got := w.wants("the delayed one", w.post("/mcp/svc", second), http.StatusConflict, "operation_conflict", 2)
+		if got.header.Get(protocol.HeaderRunID) != "" || !strings.Contains(got.raw, "retry_same") {
+			t.Errorf("%v\n%s", got.header, got.raw)
+		}
+		if n := len(w.runs()); n != 2 {
+			t.Errorf("%d runs, want the two first ones", n)
+		}
+		// Asked again, it is the second one of the new scope. It has the identity of the
+		// first, so a person decides, and it is found from then on.
+		held := w.post("/mcp/svc", second)
+		again := w.post("/mcp/svc", second)
+		if id := held.header.Get(protocol.HeaderRunID); held.status != http.StatusAccepted || id == "" || again.header.Get(protocol.HeaderRunID) != id || len(w.runs()) != 3 {
+			t.Errorf("asked again: %d, %d runs\n%s\n%s", held.status, len(w.runs()), held.raw, again.raw)
+		}
+	})
 }

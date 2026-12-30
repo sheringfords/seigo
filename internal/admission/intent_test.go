@@ -207,3 +207,113 @@ func TestUnreadableScopeIsAnError(t *testing.T) {
 		}
 	})
 }
+
+// racing lets another caller act at one moment of a call.
+type racing struct {
+	store.Backend
+	beforeScopeEnds func()
+}
+
+func (r racing) UpdateKVWithRuns(ctx context.Context, ns, key string, fn func(store.RunView, []byte, bool) ([]byte, error)) error {
+	r.beforeScopeEnds()
+	return r.Backend.UpdateKVWithRuns(ctx, ns, key, fn)
+}
+
+// create makes the run of an intent, as the kernel does.
+func (w *intents) create(id string, in admission.Intent, state string) error {
+	at := w.now.UTC().Format(time.RFC3339Nano)
+	_, _, err := w.be.CreateRunIfNotExists(w.t.Context(), store.RunRecord{ID: id, ActionName: "pay", IdempotencyKey: in.Key, Scope: in.Scope, InputHash: "h", State: state, CreatedAt: at, UpdatedAt: at})
+	return err
+}
+
+// Between the look for a key and the creation of its run another caller can end the
+// scope. The run is then not created, because nobody would find it again.
+func TestOccurrenceIsNotLeftInAnEndedScope(t *testing.T) {
+	onEach(t, func(w *intents) {
+		w.run("one", "a/1/1", store.StateReported, w.now.Add(-2*time.Hour))
+		delayed := w.is("the second one", "a", 2, "a/1/2", "")
+		w.is("the first one again", "a", 1, "a/2/1", "")
+		if err := w.create("two", delayed, store.StateUncertain); !errors.Is(err, store.ErrIntentScopeEnded) {
+			t.Fatalf("a run in a scope that is over: %v", err)
+		}
+		if got := w.is("the second one, asked again", "a", 2, "a/2/2", ""); got.Previous != nil {
+			t.Errorf("the one before it is %+v", got.Previous)
+		}
+
+		// The other way round: the run is there before the scope ends.
+		w.run("b-one", "b/1/1", store.StateReported, w.now.Add(-2*time.Hour))
+		delayed = w.is("the second one of b", "b", 2, "b/1/2", "")
+		be := racing{w.be, func() {
+			if err := w.create("b-two", delayed, store.StateUncertain); err != nil {
+				t.Error(err)
+			}
+		}}
+		if got, err := admission.ResolveIntent(t.Context(), be, w.now, w.call("b", 1)); err != nil || got.Key != "b/1/1" || got.Run == nil {
+			t.Errorf("the scope of an open run ended: %+v, %v", got, err)
+		}
+		w.is("the second one of b, asked again", "b", 2, "b/1/2", "b-two")
+	})
+}
+
+// Callers that come together never leave an open run where nobody looks.
+func TestNoRunIsLostBetweenScopes(t *testing.T) {
+	onEach(t, func(w *intents) {
+		for i := range 20 {
+			name := fmt.Sprint("n", i)
+			w.run(name, name+"/1/1", store.StateReported, w.now.Add(-2*time.Hour))
+			var wg sync.WaitGroup
+			var made error
+			wg.Go(func() {
+				got, err := w.resolve(name, 2)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				made = w.create(name+"-two", got, store.StateUncertain)
+			})
+			wg.Go(func() {
+				if _, err := w.resolve(name, 1); err != nil {
+					t.Error(err)
+				}
+			})
+			wg.Wait()
+			got, err := w.resolve(name, 2)
+			if err != nil || made == nil != (got.Run != nil) || made != nil && !errors.Is(made, store.ErrIntentScopeEnded) {
+				t.Errorf("%s: the run was created: %v, and is found: %+v, %v", name, made, got.Run, err)
+			}
+		}
+	})
+}
+
+// An operator can take effect_identity away, or change it. The run that is open is found
+// all the same, whatever its scope.
+func TestOpenRunIsFoundWithoutItsIdentity(t *testing.T) {
+	onEach(t, func(w *intents) {
+		w.run("one", "a/1/1", store.StateReported, w.now.Add(-2*time.Hour))
+		next := w.is("the first call of the second scope", "a", 1, "a/2/1", "")
+		if err := w.create("two", next, store.StateUncertain); err != nil {
+			t.Fatal(err)
+		}
+		declared := w.id
+		w.now = w.now.Add(100 * time.Hour)
+		w.id = config.EffectIdentity{Fields: []string{"customer"}, Window: 5 * time.Hour}
+		w.is("another identity", "a", 1, "a/2/1", "two")
+		w.id = config.EffectIdentity{}
+		w.is("no identity", "a", 1, "a/2/1", "two")
+		if got, err := w.resolve("a", 2); !errors.Is(err, admission.ErrIntentKeyRequired) {
+			t.Errorf("a new occurrence: %+v, %v", got, err)
+		}
+
+		// A scope that has no run yet: what an earlier version left open counts, and
+		// what is over does not.
+		w.id = declared
+		w.run("b-one", "b/1/1", store.StateReported, w.now.Add(-2*time.Hour))
+		w.is("the second scope of b", "b", 1, "b/2/1", "")
+		w.id = config.EffectIdentity{}
+		w.is("a recent run of the first scope", "b", 1, "b/1/1", "b-one")
+		w.now = w.now.Add(100 * time.Hour)
+		if got, err := w.resolve("b", 1); !errors.Is(err, admission.ErrIntentKeyRequired) {
+			t.Errorf("a new call: %+v, %v", got, err)
+		}
+	})
+}

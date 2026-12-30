@@ -21,19 +21,13 @@ import (
 // every run in it has been over for the effect_identity_window, and the next equal call
 // is a new intent, in the next scope. While a run is open its scope does not end, so
 // nothing that may still take effect is forgotten.
+//
+// A caller looks first and creates its run later. The store creates the run only while
+// its scope is in force, and nextScope looks at the runs again under the same lock, so a
+// run is never under a key of a scope that is over.
 
 // ErrIntentKeyRequired refuses a write that names no intent.
 var ErrIntentKeyRequired = errors.New("the write has no intent key, and no effect_identity is declared for it")
-
-// scopeNamespace is the kv_state namespace of the scopes in force. A name without an
-// entry is in its first scope, whose key is the one that has no scope at all: runs of
-// earlier versions are in it.
-const scopeNamespace = "intent_scopes"
-
-type intentScope struct {
-	V     int `json:"v"`
-	Scope int `json:"scope"`
-}
 
 // DerivedCall is a call without a key of its own.
 type DerivedCall struct {
@@ -57,6 +51,8 @@ type Intent struct {
 	Key string
 	// Run is the run that has the key already, or nil.
 	Run *store.RunRecord
+	// Scope is the condition under which a run may be created with Key.
+	Scope *store.IntentScope
 	// Legacy says that an earlier version made the key.
 	Legacy bool
 	// Previous is the run of the occurrence before this one, or nil.
@@ -65,72 +61,90 @@ type Intent struct {
 
 // ResolveIntent finds the key of a call that came without one.
 func ResolveIntent(ctx context.Context, be store.Backend, now time.Time, call DerivedCall) (Intent, error) {
-	find := func(scope, occurrence int) (Intent, error) {
-		keys, err := call.Keys(scope, occurrence)
-		if err != nil {
-			return Intent{}, err
-		}
-		for i, key := range keys {
-			run, err := be.GetRunByIdempotencyKey(ctx, key)
-			if errors.Is(err, store.ErrNotFound) {
-				continue
-			}
-			if err != nil {
-				return Intent{}, fmt.Errorf("look up the operation key: %w", err)
-			}
-			if i == 0 || call.Mine == nil || call.Mine(*run) {
-				return Intent{Key: key, Run: run, Legacy: i > 0}, nil
-			}
-		}
-		return Intent{Key: keys[0]}, nil
-	}
+	look := func(key string) (*store.RunRecord, error) { return be.GetRunByIdempotencyKey(ctx, key) }
 	occurrence := max(call.Occurrence, 1)
 	window := call.Identity.Window
 	if window <= 0 {
 		window = config.DefaultIdentityWindow
 	}
+	scope, err := currentScope(ctx, be, call.Name)
+	if err != nil {
+		return Intent{}, err
+	}
 	if len(call.Identity.Fields) == 0 && !call.ReadOnly {
-		// An earlier version may have sent this very call, and its outcome may be open.
-		found, err := find(1, occurrence)
+		// This very call may have been sent before, by an earlier version or while an
+		// identity was declared, and its outcome may be open.
+		found, err := call.find(look, scope, occurrence)
+		if err == nil && found.Run == nil && scope > 1 {
+			found, err = call.find(look, 1, occurrence)
+		}
 		if err == nil && (found.Run == nil || overFor(*found.Run, now, window)) {
 			err = ErrIntentKeyRequired
 		}
 		return found, err
 	}
-	scope, err := currentScope(ctx, be, call.Name)
-	if err != nil {
-		return Intent{}, err
-	}
 	// Only a first occurrence can begin a scope. A later one belongs to the scope of
 	// the one before it.
 	if occurrence == 1 {
-		ended, last := false, ""
-		for n := 1; ; n++ {
-			found, err := find(scope, n)
-			if err != nil {
-				return Intent{}, err
-			}
-			if found.Run == nil || found.Key == last {
-				break // the call has no such occurrence
-			}
-			last = found.Key
-			if ended = overFor(*found.Run, now, window); !ended {
-				break
-			}
+		ended, err := call.ended(look, scope, now, window)
+		if err != nil {
+			return Intent{}, err
 		}
 		if ended {
-			if scope, err = nextScope(ctx, be, call.Name, scope); err != nil {
+			if scope, err = nextScope(ctx, be, call, scope, now, window); err != nil {
 				return Intent{}, err
 			}
 		}
 	}
-	found, err := find(scope, occurrence)
+	found, err := call.find(look, scope, occurrence)
 	if err != nil || occurrence == 1 {
 		return found, err
 	}
-	previous, err := find(scope, occurrence-1)
+	previous, err := call.find(look, scope, occurrence-1)
 	found.Previous = previous.Run
 	return found, err
+}
+
+// lookup finds the run that has a key.
+type lookup func(key string) (*store.RunRecord, error)
+
+func (call DerivedCall) find(look lookup, scope, occurrence int) (Intent, error) {
+	keys, err := call.Keys(scope, occurrence)
+	if err != nil {
+		return Intent{}, err
+	}
+	found := Intent{Key: keys[0], Scope: &store.IntentScope{Name: call.Name, V: 1, Scope: scope}}
+	for i, key := range keys {
+		run, err := look(key)
+		if errors.Is(err, store.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return Intent{}, fmt.Errorf("look up the operation key: %w", err)
+		}
+		if i == 0 || call.Mine == nil || call.Mine(*run) {
+			found.Key, found.Run, found.Legacy = key, run, i > 0
+			break
+		}
+	}
+	return found, nil
+}
+
+// ended reports whether the scope has runs and all of them have been over for the window.
+func (call DerivedCall) ended(look lookup, scope int, now time.Time, window time.Duration) (ended bool, err error) {
+	for n, last := 1, ""; ; n++ {
+		found, err := call.find(look, scope, n)
+		if err != nil {
+			return false, err
+		}
+		if found.Run == nil || found.Key == last {
+			return ended, nil // the call has no such occurrence
+		}
+		last = found.Key
+		if ended = overFor(*found.Run, now, window); !ended {
+			return false, nil
+		}
+	}
 }
 
 // overFor reports whether run has been over for longer than window. A clock that went
@@ -145,40 +159,32 @@ func overFor(run store.RunRecord, now time.Time, window time.Duration) bool {
 	return err == nil && now.Sub(ended) > window
 }
 
-func readScope(raw []byte) (int, error) {
-	var at intentScope
-	if err := json.Unmarshal(raw, &at); err != nil || at.V != 1 || at.Scope < 1 {
-		return 0, errors.New("the scope of the intent cannot be read")
-	}
-	return at.Scope, nil
-}
-
 func currentScope(ctx context.Context, be store.Backend, name string) (int, error) {
-	raw, ok, err := be.GetKV(ctx, scopeNamespace, name)
+	raw, _, err := be.GetKV(ctx, store.IntentScopes, name)
 	if err != nil {
 		return 0, fmt.Errorf("read the scope of the intent: %w", err)
 	}
-	if !ok || len(raw) == 0 {
-		return 1, nil
-	}
-	return readScope(raw)
+	return store.ReadIntentScope(raw)
 }
 
-// nextScope ends the scope that was seen. Of callers that do so at once the first one
-// decides, and all get the same new scope.
-func nextScope(ctx context.Context, be store.Backend, name string, seen int) (scope int, err error) {
-	err = be.UpdateKV(ctx, scopeNamespace, name, func(cur []byte, exists bool) ([]byte, error) {
-		scope = 1
-		if exists && len(cur) > 0 {
-			var err error
-			if scope, err = readScope(cur); err != nil {
-				return nil, err
-			}
+// nextScope ends the scope that was seen, unless it has got a run since then that is not
+// over. Of callers that do so at once the first one decides, and all get the same new
+// scope.
+func nextScope(ctx context.Context, be store.Backend, call DerivedCall, seen int, now time.Time, window time.Duration) (scope int, err error) {
+	err = be.UpdateKVWithRuns(ctx, store.IntentScopes, call.Name, func(runs store.RunView, cur []byte, _ bool) (_ []byte, err error) {
+		if scope, err = store.ReadIntentScope(cur); err != nil {
+			return nil, err
 		}
 		if scope == seen {
-			scope++
+			ended, err := call.ended(func(key string) (*store.RunRecord, error) { return runs.RunByKey(ctx, key) }, seen, now, window)
+			if err != nil {
+				return nil, err
+			}
+			if ended {
+				scope++
+			}
 		}
-		return json.Marshal(intentScope{V: 1, Scope: scope})
+		return json.Marshal(store.IntentScope{V: 1, Scope: scope})
 	})
 	if err != nil {
 		return 0, fmt.Errorf("begin a new scope of the intent: %w", err)

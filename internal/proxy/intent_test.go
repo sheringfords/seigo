@@ -1,12 +1,14 @@
 package proxy_test
 
 import (
+	"context"
 	"encoding/json"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/sheringfords/seigo/internal/config"
+	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/store"
 )
 
@@ -148,5 +150,35 @@ func TestStdioIdempotentCallCarriesItsKey(t *testing.T) {
 	w.acts = map[string]config.Action{"pay": {Command: "true", Effect: "idempotent", DedupeRetention: "24h"}}
 	if a := w.session(allowed(config.TargetConfig{}), pay(`{"n":1}`))[0]; !a.says("choose_other_approach", "idempotency_key_not_carried") || len(w.sent) != 0 {
 		t.Errorf("sent %d: %s", len(w.sent), a.raw)
+	}
+}
+
+type pausing struct {
+	store.Backend
+	before func()
+}
+
+func (p *pausing) CreateRunWithEventIfNotExists(ctx context.Context, id *proof.Identity, r store.RunRecord, ev proof.Event) (store.RunRecord, bool, error) {
+	if f := p.before; f != nil {
+		p.before = nil
+		f()
+	}
+	return p.Backend.CreateRunWithEventIfNotExists(ctx, id, r, ev)
+}
+
+// A call whose scope ends before its run is stored is refused, and leaves no run.
+func TestStdioDelayedOccurrence(t *testing.T) {
+	w := newStdioWorld(t)
+	be := &pausing{Backend: w.st}
+	w.bare, w.be = true, be
+	now := time.Now()
+	w.now = func() time.Time { return now }
+	declared := allowed(config.TargetConfig{EffectIdentity: config.IdentityFields{"n"}, EffectIdentityWindow: "1h"})
+	w.session(declared, pay(`{"n":1}`))
+	now = now.Add(2 * time.Hour)
+	be.before = func() { w.session(declared, pay(`{"n":1}`)) }
+	a := w.session(declared, payWith(`{"n":1}`, `{"io.seigo/occurrence":2}`))[0]
+	if !a.says("retry_same", "operation_conflict") || len(w.sent) != 2 || len(w.states()) != 2 {
+		t.Errorf("sent %d, runs %v: %s", len(w.sent), w.states(), a.raw)
 	}
 }

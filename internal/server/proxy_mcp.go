@@ -377,7 +377,7 @@ func (p *mcpSurface) Propose(ctx context.Context) *effectkernel.Proposal {
 		return nil
 	}
 	return p.proposal(store.RunRecord{
-		ActionName: actionName, IdempotencyKey: intent.Key, Inputs: inputs, InputHash: inputHash, SemanticSnapshot: snapshot,
+		ActionName: actionName, IdempotencyKey: intent.Key, Scope: intent.Scope, Inputs: inputs, InputHash: inputHash, SemanticSnapshot: snapshot,
 		CommandRendered: "mcp-http " + p.tool,
 	}, gc.req, "mcp-http-proxy", "idempotency key already used for a different MCP tool or arguments", func(run store.RunRecord) bool {
 		return run.ActionName == actionName && sameAdmittedRequest(target, run, descriptor)

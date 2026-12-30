@@ -71,6 +71,8 @@ type RunRecord struct {
 	// CallbackURL is where a new run sends its callbacks. Only the methods that make
 	// a run use it, and no method reads it.
 	CallbackURL string `json:"-"`
+	// Scope is a condition for the creation of the run, and no method reads it.
+	Scope *IntentScope `json:"-"`
 }
 
 // Store manages durable Runs and signed Events in embedded SQLite (WAL mode).
@@ -335,7 +337,10 @@ INSERT INTO runs (
 		if err := insertAttributes(ctx, sqliteShadowTx{conn}, r); err != nil {
 			return err
 		}
-		return insertAwakeable(ctx, sqliteShadowTx{conn}, r)
+		if err := insertAwakeable(ctx, sqliteShadowTx{conn}, r); err != nil {
+			return err
+		}
+		return checkIntentScope(ctx, sqliteShadowTx{conn}, r)
 	})
 }
 
@@ -394,6 +399,9 @@ INSERT OR IGNORE INTO runs (
 				return err // the run is rolled back as well
 			}
 			if err := insertAwakeable(ctx, sqliteShadowTx{conn}, r); err != nil {
+				return err
+			}
+			if err := checkIntentScope(ctx, sqliteShadowTx{conn}, r); err != nil {
 				return err
 			}
 			if onCreated != nil {

@@ -762,6 +762,11 @@ Fresh(r) == \A i \in Intents : runOf[i] # r
 \* The caller of i sends its call.  With a key of its own it gets a run of its own.
 \* Without one it gets the run of the last equal call, for as long as the scope of the
 \* derived key lasts.  The same caller may ask again at any time; it gets the same run.
+\*
+\* This is one step here.  The program looks for the key first and creates the run later.
+\* The store makes that one step again: it creates the run only in the scope that is in
+\* force, and a scope ends only after a second look at its runs under the same lock.
+\* The tests of admission and store check that, and this spec does not.
 Ask(i) ==
     /\ runOf[i] = None
     /\ IF i \in Derived /\ current # None

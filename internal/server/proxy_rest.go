@@ -201,6 +201,7 @@ func (p *restSurface) Propose(ctx context.Context) *effectkernel.Proposal {
 		return nil
 	}
 	tenantID, scopedKey := s.tenantFromRequest(r), ""
+	var scope *store.IntentScope
 	if explicitKey != "" {
 		key, err := boundExplicitKey(principal, targetName, explicitKey)
 		if err != nil {
@@ -224,7 +225,7 @@ func (p *restSurface) Propose(ctx context.Context) *effectkernel.Proposal {
 			s.writeNoIntent(w, err)
 			return nil
 		}
-		scopedKey, p.call.derived = intent.Key, true
+		scopedKey, scope, p.call.derived = intent.Key, intent.Scope, true
 	}
 
 	inputs := map[string]string{
@@ -289,7 +290,7 @@ func (p *restSurface) Propose(ctx context.Context) *effectkernel.Proposal {
 	}
 
 	return p.proposal(store.RunRecord{
-		ActionName: actionName, IdempotencyKey: scopedKey, Inputs: inputs, InputHash: descriptorHash, SemanticSnapshot: snapshot,
+		ActionName: actionName, IdempotencyKey: scopedKey, Scope: scope, Inputs: inputs, InputHash: descriptorHash, SemanticSnapshot: snapshot,
 		CommandRendered: r.Method + " " + proof.RedactTextSecrets(upstreamURL),
 	}, gc.req, "http-proxy", "idempotency key already used for a different target, path, query, or body", func(run store.RunRecord) bool {
 		// A shadow call is verified for one address and content type.

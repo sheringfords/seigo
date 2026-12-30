@@ -74,6 +74,7 @@ func (s *actionSurface) propose(ctx context.Context) (*effectkernel.Proposal, er
 		inputs[k] = v
 	}
 	key := strings.TrimSpace(req.IdempotencyKey)
+	var scope *store.IntentScope
 	if key == "" {
 		first, err := identity.ForAction(name, inputs)
 		if err != nil {
@@ -87,7 +88,7 @@ func (s *actionSurface) propose(ctx context.Context) (*effectkernel.Proposal, er
 		if err != nil {
 			return nil, err
 		}
-		key, call.keySource, s.derived = intent.Key, "auto", true
+		key, scope, call.keySource, s.derived = intent.Key, intent.Scope, "auto", true
 	}
 	inputHash, err := proof.HashInputs(inputs)
 	if err != nil {
@@ -118,7 +119,7 @@ func (s *actionSurface) propose(ctx context.Context) (*effectkernel.Proposal, er
 	guard.PersistToInputs(inputs, gReq)
 	now := e.nowUTC()
 	p := &effectkernel.Proposal{Call: call, Guard: gReq, AdmittedBy: "engine",
-		Run: store.RunRecord{ID: newRunID(), ActionName: name, IdempotencyKey: key, Inputs: inputs, InputHash: inputHash, State: StatePending,
+		Run: store.RunRecord{ID: newRunID(), ActionName: name, IdempotencyKey: key, Scope: scope, Inputs: inputs, InputHash: inputHash, State: StatePending,
 			CommandRendered: call.command.Command, CreatedAt: now, UpdatedAt: now},
 		Match: func(_ context.Context, existing store.RunRecord) error {
 			if existing.ActionName != name || existing.InputHash != inputHash {
