@@ -202,7 +202,7 @@ func TestShadowTemplatePostgres(t *testing.T) {
 		t.Errorf("the owner of the template's tables is %s", got)
 	}
 	base, err := p.Prepare(ctx)
-	if err != nil || base != (BranchBase{Source: "gold_tpl", Point: first}) {
+	if err != nil || base.Source != "gold_tpl" || base.Point != first {
 		t.Fatalf("%+v %v", base, err)
 	}
 	a, err := p.Create(ctx, shadow, base)

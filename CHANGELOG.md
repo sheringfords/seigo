@@ -123,6 +123,11 @@
 - **`Do(key, fn, probe)`** in Go (`sdk/go`), Python and TypeScript makes these calls. After a crash it asks the probe, and does not repeat the write blindly.
 - **Custom shadow surfaces**: a build of your own can register a database that is neither PostgreSQL nor SQLite, with `driver: surface`. See
   [a database of another kind](docs/shadow-databases.md#a-database-of-another-kind).
+- **Masking of shadow copies**: `masking` replaces columns with `null`, `redact`, `hash`, `email` or a constant in each SQLite or PostgreSQL copy, before the
+  agent or a verification gets it. If that fails, there is no copy. With `sensitive: true` or `sensitive_tables`, Seigo refuses to make a copy until each
+  column of what is labeled has an entry. The witness lists what was masked. See [hide sensitive columns](docs/shadow-databases.md#hide-sensitive-columns).
+- **`isolation_mode: managed_postgres`** for shadow copies on Amazon RDS and Azure Database for PostgreSQL, where you cannot close every database to `PUBLIC`.
+  The boundary is weaker, and Seigo never chooses it itself. See [what it checks](docs/shadow-databases.md#a-managed-postgresql-server).
 - The signed event `outcome_claimed` records what a caller saw at a target. Seigo's own probes have other events.
 - `seigo serve --rotate-incarnation` ends all leases, approval tokens and callback registrations at this start.
 - `fence_token_header` on a target.

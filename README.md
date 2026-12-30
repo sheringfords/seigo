@@ -62,7 +62,7 @@ seigo verify <id>
 | :--- | :--- |
 | TLA+ model checking | 11,374,825 states of the kernel model and 0 violations, within small bounds |
 | Crash simulation | 5,000 schedules with killed processes and swarms, 0 violations |
-| Mutation tests | 1,137 deliberate bugs, each caught by a test |
+| Mutation tests | 1,199 deliberate bugs, each caught by a test |
 | Policy decision | 1.6 us for 8 rules, without an allocation ([benchmarks](docs/benchmarks.md)) |
 
 The models prove neither larger systems nor the Go code. [The evidence file](docs/conformance/evidence-v1.0.md) names every test and what it does not cover.

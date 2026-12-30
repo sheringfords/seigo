@@ -57,6 +57,8 @@ type Copy struct {
 	Name    string
 	Driver  string
 	Address string
+
+	masking *MaskingRecord // of the built-in surfaces
 }
 
 func (c *Copy) access() dbAccess { return dbAccess{Driver: c.Driver, Database: c.Address} }

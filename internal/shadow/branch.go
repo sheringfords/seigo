@@ -52,6 +52,11 @@ type BranchBase struct {
 	// Ready is false until Prepare has run. A pushed session prepares its copies
 	// when it is first verified, if it needs any.
 	Ready bool `json:"ready"`
+	// Isolation is the isolation_mode of the copies, if it is not the default.
+	// OpenDatabases are then the other databases that the login of the last copy
+	// can connect to.
+	Isolation     string   `json:"isolation,omitempty"`
+	OpenDatabases []string `json:"open_databases,omitempty"`
 }
 
 // DBBranch is a new branch. Access is not stored anywhere.
@@ -59,6 +64,8 @@ type DBBranch struct {
 	Name   string
 	Access dbAccess
 	Base   BranchBase
+	// Masking says what was masked before the branch was returned.
+	Masking *MaskingRecord
 }
 
 // BranchInfo is what a provider knows about an existing branch.
@@ -74,6 +81,8 @@ type DatabaseCopy struct {
 	Made    bool        `json:"made"`
 	Skipped string      `json:"skipped,omitempty"`
 	Base    *BranchBase `json:"base,omitempty"`
+	// Masking says what was masked in the copy, if the app has masking.
+	Masking *MaskingRecord `json:"masking,omitempty"`
 }
 
 func (c *DatabaseCopy) String() string {
@@ -85,7 +94,14 @@ func (c *DatabaseCopy) String() string {
 	case c.Base == nil:
 		return "made"
 	}
-	return strings.TrimSpace("made by " + c.Base.Provider + " " + c.Base.Source)
+	out := strings.TrimSpace("made by " + c.Base.Provider + " " + c.Base.Source)
+	if c.Base.Isolation != "" {
+		out += ", isolation " + c.Base.Isolation
+	}
+	if c.Masking != nil {
+		out += fmt.Sprintf(", %d columns masked", len(c.Masking.Columns))
+	}
+	return out
 }
 
 // openBranches returns the configured provider. snapshot is where the dump
@@ -141,11 +157,30 @@ func (s *Session) base() BranchBase {
 }
 
 // copyDatabase makes a branch for s. The first one also fixes, in s, what all
-// of the session's branches are made of.
+// of the session's branches are made of. A branch that has to be masked is
+// returned masked or not at all.
 func (m *Manager) copyDatabase(ctx context.Context, app config.ShadowApp, s *Session, name string) (*DBBranch, error) {
+	if app.Database != nil { // before anything is read from production
+		if err := app.Database.CheckMasking(); err != nil {
+			return nil, fmt.Errorf("shadow: %w", err)
+		}
+	}
 	p, err := m.branches(app, s)
 	if err != nil {
 		return nil, err
+	}
+	masking, made := app.Database.Masking, name
+	var key maskKey
+	if masking != nil {
+		if key, err = readMaskKey(masking.KeyEnv); err != nil {
+			return nil, err
+		}
+		if app.Database.Driver == "sqlite" {
+			made = m.rawCopy(s.ID, name)
+			if err := p.Drop(ctx, made); err != nil { // left by a crash
+				return nil, err
+			}
+		}
 	}
 	if !s.base().Ready {
 		db, err := openDatabase(app.Database)
@@ -162,7 +197,7 @@ func (m *Manager) copyDatabase(ctx context.Context, app config.ShadowApp, s *Ses
 		base.Provider, base.Place = s.Copies.Provider, s.Copies.Place
 		*s.Copies = base
 	}
-	b, err := p.Create(ctx, name, s.base())
+	b, err := p.Create(ctx, made, s.base())
 	if err != nil {
 		if errors.Is(err, errUnsureCopy) {
 			if s.Unsure == nil {
@@ -179,6 +214,23 @@ func (m *Manager) copyDatabase(ctx context.Context, app config.ShadowApp, s *Ses
 	if p.Kind() != config.BranchDump {
 		if err := sameSchema(ctx, app.Database, b.Access); err != nil {
 			return nil, errors.Join(err, dropBranch(context.WithoutCancel(ctx), p, b.Name))
+		}
+	}
+	if masking != nil {
+		if b.Masking, err = m.maskCopy(ctx, app.Database, b.Access, key); err == nil && made != name {
+			// A new file, which has no page of the old one.
+			if err = (sqliteDB{path: made}).snapshot(ctx, name); err == nil {
+				err = p.Drop(ctx, made)
+			}
+			b.Name, b.Access.Database = name, name
+		}
+		if err != nil {
+			gone := context.WithoutCancel(ctx)
+			err = errors.Join(err, dropBranch(gone, p, made))
+			if made != name {
+				err = errors.Join(err, dropBranch(gone, p, name))
+			}
+			return nil, err
 		}
 	}
 	if s.Copies != nil {
@@ -343,6 +395,12 @@ func (d dumpBranches) Create(ctx context.Context, name string, base BranchBase) 
 	a, err := d.db.clone(ctx, d.snapshot, name)
 	if err != nil {
 		return nil, err
+	}
+	if pg, ok := d.db.(pgDB); ok && pg.managed {
+		base.Isolation = config.IsolationManaged
+		if base.OpenDatabases, err = pg.openTo(ctx, name); err != nil {
+			return nil, errors.Join(err, pg.undo(ctx, name))
+		}
 	}
 	return &DBBranch{Name: name, Access: a, Base: base}, nil
 }

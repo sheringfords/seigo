@@ -104,7 +104,7 @@ func (d *sqlSurface) Clone(ctx context.Context, name string) (*Copy, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Copy{Name: b.Name, Driver: b.Access.Driver, Address: b.Access.Database}, nil
+	return &Copy{Name: b.Name, Driver: b.Access.Driver, Address: b.Access.Database, masking: b.Masking}, nil
 }
 
 func (d *sqlSurface) Verify(ctx context.Context, c *Copy, changes []Change) (*Checked, error) {

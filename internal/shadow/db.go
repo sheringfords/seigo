@@ -82,7 +82,7 @@ func openDatabase(c *config.ShadowDatabase) (database, error) {
 }
 
 func openPostgres(c *config.ShadowDatabase) (pgDB, error) {
-	d := pgDB{binDir: c.PGBinDir}
+	d := pgDB{binDir: c.PGBinDir, managed: c.IsolationMode == config.IsolationManaged}
 	var err error
 	if d.dsn, d.url, d.cfg, err = readDSN(c.DSNEnv); err != nil {
 		return pgDB{}, err
@@ -784,6 +784,8 @@ type pgDB struct {
 	// promotionDSN is dsn unless promotion_dsn_env names another role.
 	promotionDSN string
 	restricted   bool
+	// managed is isolation_mode managed_postgres: see managed.go.
+	managed bool
 }
 
 func (d pgDB) identity() (string, error) { return pgIdentity(d.cfg) }
@@ -946,7 +948,7 @@ func (d pgDB) restore(ctx context.Context, c *dbConn, snapshot, name string, lik
 			err = errors.Join(err, d.undo(ctx, name))
 		}
 	}()
-	password, err := c.newLogin(ctx, name)
+	password, err := d.newLogin(ctx, c, name)
 	if err != nil {
 		return dbAccess{}, err
 	}
@@ -973,7 +975,8 @@ func (d pgDB) undo(ctx context.Context, name string) error {
 }
 
 // newLogin creates the role that will own a copy, and returns its password.
-func (c *dbConn) newLogin(ctx context.Context, name string) (string, error) {
+// c is a connection of d.
+func (d pgDB) newLogin(ctx context.Context, c *dbConn, name string) (string, error) {
 	var secret [24]byte
 	if _, err := rand.Read(secret[:]); err != nil {
 		return "", err
@@ -992,8 +995,11 @@ func (c *dbConn) newLogin(ctx context.Context, name string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	if d.managed {
+		return password, d.closedEnough(ctx, c, name, password, reachable)
+	}
 	if len(reachable) > 0 {
-		return "", fmt.Errorf("shadow: a new role can connect to %s; run REVOKE CONNECT ON DATABASE ... FROM PUBLIC for each and grant CONNECT to the roles that need it", strings.Join(reachable, ", "))
+		return "", fmt.Errorf("shadow: a new role can connect to %s; run REVOKE CONNECT ON DATABASE ... FROM PUBLIC for each and grant CONNECT to the roles that need it (on a managed server that does not let you, see isolation_mode in docs/shadow-databases.md)", strings.Join(reachable, ", "))
 	}
 	return password, nil
 }
