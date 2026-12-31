@@ -140,4 +140,20 @@ if __name__ == "__main__":
             sub = pathlib.Path(folder) / test.__name__
             sub.mkdir()
             test(Target(sub))
+
+    # Signed ft2 fence token conformance vectors (both PEM and raw base64url keys).
+    import json as _json
+    vec_path = pathlib.Path(__file__).resolve().parents[2] / "protocol" / "vectors" / "fence_signed.json"
+    vec = _json.loads(vec_path.read_text())
+    from seigo import FenceSignatureError, read_fence
+    for key in (vec["public_key_pem"], vec["public_key_b64url"]):
+        for c in vec["valid"]:
+            f = read_fence(c["token"], "k-1", c["resource"], public_key=key)
+            assert f.resource == c["resource"] and f.epoch == int(c["epoch"]) and f.version == int(c["version"]), c
+        for c in vec["invalid_signature"]:
+            try:
+                read_fence(c["token"], "k-1", c["resource"], public_key=key)
+                raise AssertionError(f"expected FenceSignatureError for {c['name']}")
+            except FenceSignatureError as err:
+                assert err.status == 401 and err.code == "fence_signature_invalid", err
     print("PASS fence middleware (Python)")

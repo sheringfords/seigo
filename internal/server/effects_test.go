@@ -165,7 +165,7 @@ func TestEffectFullStory(t *testing.T) {
 			t.Errorf("the preparation left %s, generation %d", run.State, run.DispatchGeneration)
 		}
 		claim := e.claimed(id)
-		if claim["dispatch_generation"] != float64(1) || !strings.HasPrefix(claim["fence_token"].(string), "ft1.") || claim["lease_expires_at"] == "" || claim["timeout_ms"] != float64(30000) {
+		if claim["dispatch_generation"] != float64(1) || !strings.HasPrefix(claim["fence_token"].(string), "ft2.") || claim["lease_expires_at"] == "" || claim["timeout_ms"] != float64(30000) {
 			t.Errorf("the claim: %v", claim)
 		}
 		code, done := e.settle("tok-alice", id, claim, "succeeded", `,"result":{"rows": 1}`)

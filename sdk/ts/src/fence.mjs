@@ -11,7 +11,42 @@
 //
 // The token is not signed. A target has to know in another way that a request is from
 // Seigo, for example by a credential that only Seigo has.
-import { parse_fence_token } from "./protocol.mjs";
+import crypto from "node:crypto";
+import { parse_fence_token_parts } from "./protocol.mjs";
+
+const FENCE_V2_DOMAIN = "seigo.fence.v2\0";
+const ED25519_SPKI_PREFIX = Buffer.from("302a300506032b6570032100", "hex");
+
+function toEd25519Key(publicKey) {
+  if (publicKey instanceof crypto.KeyObject) {
+    if (publicKey.asymmetricKeyType !== "ed25519") throw new Error("not an ed25519 key");
+    return publicKey;
+  }
+  if (typeof publicKey === "string") {
+    const s = publicKey.trim();
+    if (s.includes("BEGIN PUBLIC KEY")) {
+      const key = crypto.createPublicKey(s);
+      if (key.asymmetricKeyType !== "ed25519") throw new Error("not an ed25519 key");
+      return key;
+    }
+    const raw = Buffer.from(s, "base64url");
+    if (raw.length !== 32) throw new Error("invalid raw ed25519 key");
+    return crypto.createPublicKey({ key: Buffer.concat([ED25519_SPKI_PREFIX, raw]), format: "der", type: "spki" });
+  }
+  if (publicKey instanceof Uint8Array) {
+    const buf = Buffer.from(publicKey);
+    if (buf.subarray(0, 26).toString("ascii") === "-----BEGIN PUBLIC KEY-----") {
+      return toEd25519Key(buf.toString("ascii"));
+    }
+    if (buf.length === 32) {
+      return crypto.createPublicKey({ key: Buffer.concat([ED25519_SPKI_PREFIX, buf]), format: "der", type: "spki" });
+    }
+    if (buf.length === ED25519_SPKI_PREFIX.length + 32 && buf.subarray(0, ED25519_SPKI_PREFIX.length).equals(ED25519_SPKI_PREFIX)) {
+      return crypto.createPublicKey({ key: buf, format: "der", type: "spki" });
+    }
+  }
+  throw new Error("unsupported Ed25519 public key");
+}
 
 export class FenceError extends Error {
   constructor(message, status, code) {
@@ -19,6 +54,14 @@ export class FenceError extends Error {
     this.name = "FenceError";
     this.status = status;
     this.code = code;
+  }
+}
+
+/** The fence token signature is missing or invalid. */
+export class FenceSignatureError extends FenceError {
+  constructor(message = "the fence token signature is missing or invalid") {
+    super(message, 401, "fence_signature_invalid");
+    this.name = "FenceSignatureError";
   }
 }
 
@@ -47,33 +90,49 @@ export function fenceRepeats(fence, last) {
 /**
  * Read the fence of a request. `resource` is what the request writes to, by the target's
  * own account: Seigo knows it only from the caller, so a token for another one proves
- * nothing.
+ * nothing. When `options.publicKey` is set, the token must be a signed ft2 token
+ * verified against that Ed25519 public key.
  */
-export function readFence(headers, resource) {
+export function readFence(headers, resource, options = undefined) {
   const invalid = (why) => new FenceError(why, 400, "fence_token_invalid");
   const token = headers.get("x-seigo-fence-token");
   if (!token) throw new FenceError("the request has no X-Seigo-Fence-Token", 428, "fence_token_required");
   let parsed;
   try {
-    parsed = parse_fence_token(token);
+    parsed = parse_fence_token_parts(token);
   } catch {
     throw invalid("the fence token cannot be read");
   }
-  const [name, epoch, version] = parsed;
+  const { resource: name, epoch, version, signature } = parsed;
   if (!resource || name !== resource) throw invalid("the fence token is for another resource");
   // The first lock has the epoch 1.
   if (BigInt(epoch) === 0n) throw invalid("the fence token has no epoch");
+  const publicKey = options && typeof options === "object" ? options.publicKey : undefined;
+  if (publicKey !== undefined && publicKey !== null) {
+    if (!signature) throw new FenceSignatureError("the fence token is unsigned");
+    let keyObj;
+    try {
+      keyObj = toEd25519Key(publicKey);
+    } catch {
+      throw new FenceSignatureError("invalid fence verification key");
+    }
+    const encRes = Buffer.from(name, "utf8").toString("base64url");
+    const msg = Buffer.from(`${FENCE_V2_DOMAIN}ft2.${encRes}.${epoch}.${version}`, "utf8");
+    if (!crypto.verify(null, msg, keyObj, signature)) {
+      throw new FenceSignatureError("the fence token signature is invalid");
+    }
+  }
   return { resource: name, epoch: BigInt(epoch), version: BigInt(version), holder: headers.get("idempotency-key") ?? "" };
 }
 
 class Rollback extends Error {}
 
 /** See fence.d.mts. */
-export function requireFence({ store, resource, write }) {
+export function requireFence({ store, resource, write, publicKey }) {
   return async (request) => {
     let answer;
     try {
-      const fence = readFence(request.headers, await resource(request));
+      const fence = readFence(request.headers, await resource(request), publicKey !== undefined ? { publicKey } : undefined);
       await store(fence, async (tx, repeated) => {
         answer = undefined;
         const made = await write(request, { tx, fence, repeated });

@@ -88,7 +88,7 @@ export {canonical_key, downstream_idempotency_key, encode_fence_token,
 export { NotApplied } from "./src/effects.mjs";
 export type { EffectClaim, EffectRef, EffectResult, EffectSpec, Finding } from "./src/effects.mjs";
 
-export {FenceError, StaleFenceError, advanceFence, fenceAdmits, fenceRepeats, fenceSchema,
+export {FenceError, FenceSignatureError, StaleFenceError, advanceFence, fenceAdmits, fenceRepeats, fenceSchema,
   readFence, requireFence} from "./src/fence.mjs";
 export type { Outcome } from "./src/problem.mjs";
-export type {Fence, FenceMark, FenceOptions, FenceStore} from "./src/fence.mjs";
+export type {Fence, FenceMark, FenceOptions, FenceStore, ReadFenceOptions} from "./src/fence.mjs";

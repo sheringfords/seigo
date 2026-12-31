@@ -339,9 +339,9 @@ func TestSignoffItem4_RFC006NamespacedKeysMCPHeadersAndFenceToken(t *testing.T) 
 	if calls.Load() != 2 {
 		t.Fatalf("expected 2 isolated upstream executions for 2 principals, got %d", calls.Load())
 	}
-	// 4b. Structured RFC-006 X-Seigo-Fence-Token ("ft1.<b64url>.<epoch>.<version>").
-	if !strings.HasPrefix(gotFence, "ft1.") {
-		t.Fatalf("expected structured ft1.* fence token, got %q", gotFence)
+	// 4b. Signed RFC-006 X-Seigo-Fence-Token ("ft2.<b64url>.<epoch>.<version>.<b64url(sig)>").
+	if !strings.HasPrefix(gotFence, "ft2.") {
+		t.Fatalf("expected signed ft2.* fence token, got %q", gotFence)
 	}
 	ft, err := protocol.ParseFenceToken(gotFence)
 	if err != nil || ft.ResourceKey != "acct:99" {

@@ -161,9 +161,26 @@ def uint(raw):
     return raw
 
 
-def parse_fence_token(raw):
+def parse_fence_token_parts(raw):
     raw = raw.strip()
-    if raw.startswith("ft1."):
+    sig = None
+    if raw.startswith("ft2."):
+        parts = raw[4:].split(".")
+        if len(parts) != 4:
+            raise ValueError("invalid ft2 fence")
+        encoded, epoch, version, sig_enc = parts
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", encoded):
+            raise ValueError("invalid base64url")
+        decoded = base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4))
+        if base64.urlsafe_b64encode(decoded).decode().rstrip("=") != encoded:
+            raise ValueError("noncanonical base64url")
+        resource = decoded.decode("utf-8")
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", sig_enc):
+            raise ValueError("invalid signature base64url")
+        sig = base64.urlsafe_b64decode(sig_enc + "=" * (-len(sig_enc) % 4))
+        if len(sig) != 64 or base64.urlsafe_b64encode(sig).decode().rstrip("=") != sig_enc:
+            raise ValueError("noncanonical signature")
+    elif raw.startswith("ft1."):
         encoded, epoch, version = raw[4:].split(".")
         if not re.fullmatch(r"[A-Za-z0-9_-]+", encoded):
             raise ValueError("invalid base64url")
@@ -175,7 +192,12 @@ def parse_fence_token(raw):
         resource, epoch, version = raw.rsplit(":", 2)
     if not resource:
         raise ValueError("empty resource")
-    return resource, uint(epoch), uint(version)
+    return resource, uint(epoch), uint(version), sig
+
+
+def parse_fence_token(raw):
+    resource, epoch, version, _ = parse_fence_token_parts(raw)
+    return resource, epoch, version
 
 
 class _ReceiptNumber(Decimal):

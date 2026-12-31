@@ -23,7 +23,7 @@ const ledger = file ?? path.join(folder, "ledger");
 const api = new SeigoClient(url, { token: "tok-alice" });
 
 const write = (claim) => {
-  assert.match(claim.fenceToken, /^ft1\./);
+  assert.match(claim.fenceToken, /^ft2\./);
   fs.appendFileSync(ledger, `${claim.operationKey}\n`);
   return { written: true };
 };

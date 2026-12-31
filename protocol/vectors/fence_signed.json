@@ -1,0 +1,43 @@
+{
+  "invalid_signature": [
+    {
+      "name": "unsigned-ft1",
+      "resource": "acct:1",
+      "token": "ft1.YWNjdDox.1.1"
+    },
+    {
+      "name": "wrong-key",
+      "resource": "acct:1",
+      "token": "ft2.YWNjdDox.1.1.2YJUCdtCIaxdpZ-uVzjhKVJ61-pPSDjr8MgdNfNJ4mrVTuRFjk3nROleyXM-RnezKaF3Wq38n3pEslgERDvkAA"
+    },
+    {
+      "name": "forged-huge-epoch",
+      "resource": "acct:1",
+      "token": "ft2.YWNjdDox.999999999999999.1.hMs7JDIHyycy9EHm52D-ZwuUrhu47ysnJ45jwpWdbiNeumKKxQ_4qJI05VAh-PIHiEFDyRrIuP0GyLg5ZBrABw"
+    },
+    {
+      "name": "forged-resource",
+      "resource": "acct:2",
+      "token": "ft2.YWNjdDoy.1.1.hMs7JDIHyycy9EHm52D-ZwuUrhu47ysnJ45jwpWdbiNeumKKxQ_4qJI05VAh-PIHiEFDyRrIuP0GyLg5ZBrABw"
+    }
+  ],
+  "public_key_b64url": "ebVWLo_mVPlAeLES6KmLp5AfhTrmlb7X4OORC60ElmQ",
+  "public_key_pem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAebVWLo/mVPlAeLES6KmLp5AfhTrmlb7X4OORC60ElmQ=\n-----END PUBLIC KEY-----\n",
+  "valid": [
+    {
+      "epoch": "1",
+      "name": "simple",
+      "resource": "acct:1",
+      "token": "ft2.YWNjdDox.1.1.hMs7JDIHyycy9EHm52D-ZwuUrhu47ysnJ45jwpWdbiNeumKKxQ_4qJI05VAh-PIHiEFDyRrIuP0GyLg5ZBrABw",
+      "version": "1"
+    },
+    {
+      "epoch": "42",
+      "name": "tenant-colon",
+      "resource": "tenant/acme/db:ledger:row-17",
+      "token": "ft2.dGVuYW50L2FjbWUvZGI6bGVkZ2VyOnJvdy0xNw.42.7.ju65SRV-sTgNFTEhCqd6TJRslMiDxlLnlxd9ZsXbg52mKBAWldrkjEkdH4K-F7ipjOAUuKfVdNSInN7ebEwICg",
+      "version": "7"
+    }
+  ],
+  "version": "seigo.fence.v2"
+}

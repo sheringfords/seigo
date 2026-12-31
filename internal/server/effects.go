@@ -512,7 +512,13 @@ func (s *Server) handleEffectClaim(w http.ResponseWriter, r *http.Request) {
 	switch out.Kind {
 	case effectkernel.Granted:
 		run := out.Run
-		extra := map[string]any{"decision": decisionClaim, "dispatch_owner": run.DispatchOwner, "fence_token": out.Token,
+		token := out.Token
+		if token != "" && s.identity != nil {
+			if ft, err := protocol.ParseFenceToken(token); err == nil {
+				token = ft.Sign(s.identity.PrivateKey)
+			}
+		}
+		extra := map[string]any{"decision": decisionClaim, "dispatch_owner": run.DispatchOwner, "fence_token": token,
 			"lease_expires_at": run.LeaseExpiresAt, "attempt_deadline_at": run.AttemptDeadlineAt, "timeout_ms": out.Terms.Timeout.Milliseconds()}
 		if run.HeartbeatTimeoutMS > 0 {
 			extra["heartbeat_timeout_ms"] = run.HeartbeatTimeoutMS
