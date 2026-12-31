@@ -37,6 +37,11 @@ const (
 	FaultStaleRead FaultKind = "stale_replica_read"
 	// FaultProbeLie: the answer to a probe is spoiled; Phase names how (ProbeLies).
 	FaultProbeLie FaultKind = "probe_lie"
+	// FaultTargetFailure: the target applied a write, and its answer is an error or
+	// cannot be read; Phase names how (TargetFailures).
+	FaultTargetFailure FaultKind = "target_failure"
+	// FaultFalseProbe: a probe gets an answer that is well formed and not true.
+	FaultFalseProbe FaultKind = "false_probe"
 	// FaultDedupeExpiry: the target has forgotten (expired) an idempotency key.
 	FaultDedupeExpiry FaultKind = "dedupe_key_expired"
 	// FaultExecCrash: a subprocess is killed (phase before/after its effect).
@@ -56,6 +61,7 @@ const (
 	DomainClock   = "clock"
 	DomainProbe   = "probe"
 	DomainDedupe  = "dedupe"
+	DomainTarget  = "target"
 	DomainExec    = "exec"
 )
 
@@ -85,6 +91,8 @@ type FaultConfig struct {
 	DedupeExpiryRate   float64 `json:"dedupe_expiry_rate"`
 	ExecCrashRate      float64 `json:"exec_crash_rate"`
 	ProbeLieRate       float64 `json:"probe_lie_rate"`
+	TargetFailureRate  float64 `json:"target_failure_rate"`
+	FalseProbeRate     float64 `json:"false_probe_rate"`
 	// DelayedDelivery is how late every FaultNetDelay request lands. 0 takes a
 	// delay from a distribution with a heavy tail for each one (lateDelivery).
 	DelayedDelivery time.Duration `json:"delayed_delivery"`
@@ -133,6 +141,7 @@ func (c FaultConfig) Validate() error {
 		"network_delay_rate": c.NetworkDelayRate, "storage_kill_rate": c.StorageKillRate,
 		"stale_read_rate": c.StaleReadRate, "dedupe_expiry_rate": c.DedupeExpiryRate,
 		"exec_crash_rate": c.ExecCrashRate, "probe_lie_rate": c.ProbeLieRate,
+		"target_failure_rate": c.TargetFailureRate, "false_probe_rate": c.FalseProbeRate,
 	}
 	for name, r := range rates {
 		if math.IsNaN(r) || r < 0 || r > 1 {
@@ -222,6 +231,7 @@ type FaultInjector struct {
 	netDrop, netTimeout, net5xx, netDelay uint64
 	stBusy, stCrash, stKill               uint64
 	skew, stale, dedupe, execCrash, lie   uint64
+	targetFails, falseProbe               uint64
 }
 
 // NewFaultInjector returns an injector seeded with seed. clock (may be nil)
@@ -255,6 +265,8 @@ func NewFaultInjector(seed uint64, cfg FaultConfig, clock Clock) (*FaultInjector
 	f.dedupe = threshold(cfg.DedupeExpiryRate)
 	f.execCrash = threshold(cfg.ExecCrashRate)
 	f.lie = threshold(cfg.ProbeLieRate)
+	f.targetFails = threshold(cfg.TargetFailureRate)
+	f.falseProbe = threshold(cfg.FalseProbeRate)
 	return f, nil
 }
 
@@ -430,6 +442,27 @@ func (f *FaultInjector) ProbeLie(op, target string) string {
 		}
 		return FaultEvent{Kind: FaultNone}
 	}).Phase
+}
+
+// TargetFailure decides how the target spoils its answer to a write that it applied, and
+// returns one of TargetFailures, or "" for a good answer.
+func (f *FaultInjector) TargetFailure(op, target string) string {
+	return f.decide(DomainTarget, op, target, func(roll, aux uint64) FaultEvent {
+		if roll < f.targetFails {
+			return FaultEvent{Kind: FaultTargetFailure, Phase: TargetFailures[aux%uint64(len(TargetFailures))]}
+		}
+		return FaultEvent{Kind: FaultNone}
+	}).Phase
+}
+
+// FalseProbe decides whether a probe is told the opposite of what is true.
+func (f *FaultInjector) FalseProbe(op, target string) bool {
+	return f.decide(DomainProbe, op, target, func(roll, _ uint64) FaultEvent {
+		if roll < f.falseProbe {
+			return FaultEvent{Kind: FaultFalseProbe}
+		}
+		return FaultEvent{Kind: FaultNone}
+	}).Kind == FaultFalseProbe
 }
 
 // DedupeExpired decides whether the target has expired the idempotency key.
