@@ -18,12 +18,13 @@ import (
 type skewStore struct {
 	store.Backend
 	between func()
+	when    func(ns, key string, next []byte) bool // nil: at the first one
 }
 
 func (s *skewStore) UpdateKVWithRuns(ctx context.Context, ns, key string, fn func(store.RunView, []byte, bool) ([]byte, error)) error {
 	return s.Backend.UpdateKVWithRuns(ctx, ns, key, func(runs store.RunView, cur []byte, exists bool) ([]byte, error) {
 		next, err := fn(runs, cur, exists)
-		if s.between != nil && err == nil {
+		if s.between != nil && err == nil && (s.when == nil || s.when(ns, key, next)) {
 			do := s.between
 			s.between = nil
 			do()

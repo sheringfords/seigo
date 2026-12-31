@@ -240,8 +240,9 @@ RETURNING dispatch_generation`,
 // pgLockKey is the transaction's lock of an operation key. READ COMMITTED: what
 // is read after it includes what the last holder committed.
 const (
-	pgLockKey      = `SELECT pg_advisory_xact_lock(hashtext('` + closedKeys + `'), hashtext($1))`
-	pgShareRunsKey = `SELECT pg_advisory_xact_lock_shared(hashtext('` + closedKeys + `'), hashtext(idempotency_key)) FROM runs WHERE id = $1`
+	pgLockKey        = `SELECT pg_advisory_xact_lock(hashtext('` + closedKeys + `'), hashtext($1))`
+	pgTryLockRunsKey = `SELECT pg_try_advisory_xact_lock(hashtext('` + closedKeys + `'), hashtext(idempotency_key)) FROM runs WHERE id = $1`
+	pgShareRunsKey   = `SELECT pg_advisory_xact_lock_shared(hashtext('` + closedKeys + `'), hashtext(idempotency_key)) FROM runs WHERE id = $1`
 )
 
 // beginClaim begins the transaction of a claim and makes sure that the key of the

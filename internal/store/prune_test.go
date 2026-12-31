@@ -175,6 +175,9 @@ func TestPruneKeepsWhatIsNeeded(t *testing.T) {
 		keep("a shadow session from before it is open", endedRun(t, be, id, "promoted", StateFailed, longAgo, func(r *RunRecord) { r.TenantID = "team" }))
 		sqlRun(`INSERT INTO shadow_sessions (id, tenant_id, created_by, app, state, live, created_at, updated_at, body_json) VALUES ('sh', 'team', 'a', 'a', 'PROMOTING', 0, $1, 'x', '{}')`,
 			longAgo.Add(-time.Hour).UTC().Format(time.RFC3339Nano))
+		// A session reads what became of its own calls. Those came after it.
+		older := endedRun(t, be, id, "older-than-the-session", StateFailed, longAgo.Add(-2*time.Hour), func(r *RunRecord) { r.TenantID = "team" })
+		runs = append(runs, older)
 		changed := endedRun(t, be, id, "changed", StateFailed, longAgo)
 		appendEvents(t, be, id, "changed", 1)
 		keep("its events are not those of the bundle", changed)
@@ -198,7 +201,7 @@ func TestPruneKeepsWhatIsNeeded(t *testing.T) {
 			return []string{ref}, err
 		}}}
 		res := mustPrune(t, be, r)
-		if res.Pruned != 1 || len(res.Kept) != len(want) {
+		if res.Pruned != 2 || len(res.Kept) != len(want) {
 			t.Errorf("%+v", res)
 		}
 		for run, why := range want {
@@ -211,8 +214,10 @@ func TestPruneKeepsWhatIsNeeded(t *testing.T) {
 				}
 			}
 		}
-		if _, err := be.GetRunByID(t.Context(), "free"); !errors.Is(err, ErrRunPruned) {
-			t.Errorf("nothing needs this one: %v", err)
+		for _, run := range []string{"free", older.ID} {
+			if _, err := be.GetRunByID(t.Context(), run); !errors.Is(err, ErrRunPruned) {
+				t.Errorf("nothing needs %s: %v", run, err)
+			}
 		}
 		r.Holds[0].Needs = func(string, []byte) ([]string, error) { return nil, errors.New("damaged") }
 		if _, err := be.(Pruner).PruneRuns(t.Context(), r); err == nil || !strings.Contains(err.Error(), "damaged") {

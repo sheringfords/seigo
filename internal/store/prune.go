@@ -123,11 +123,20 @@ func pruneRuns(ctx context.Context, r PruneRequest, lock string, write shadowRun
 		var res PruneResult
 		if err := write(ctx, func(tx shadowTx) error {
 			res = PruneResult{Kept: map[string]string{}}
+			busy, err := lockForPrune(ctx, tx, lock, batch)
+			if err != nil {
+				return err
+			}
+			// Only now, so that it has what the last holders of the locks committed.
 			p, err := newPrune(ctx, tx, r)
 			if err != nil {
 				return err
 			}
 			for _, run := range batch {
+				if busy[run.ID] {
+					res.Kept[run.ID] = "a saga or a call uses its key right now"
+					continue
+				}
 				if err := p.one(ctx, tx, lock, run, &res); err != nil {
 					return fmt.Errorf("prune run %s: %w", run.ID, err)
 				}
@@ -142,6 +151,30 @@ func pruneRuns(ctx context.Context, r PruneRequest, lock string, write shadowRun
 		}
 	}
 	return total, nil
+}
+
+// lockForPrune takes the locks of the operation keys of runs until the transaction ends.
+// Whoever writes a reference to a run, such as a step of a saga, reads the run under the
+// same lock and in the transaction of the reference (RunView). So the prune sees the
+// reference, or the other one sees that the run was pruned. A lock that somebody holds is
+// not waited for, because they can wait for one of ours. On SQLite one transaction writes
+// at a time, and there is no lock to take.
+func lockForPrune(ctx context.Context, tx shadowTx, lock string, runs []PruneRun) (busy map[string]bool, err error) {
+	busy = map[string]bool{}
+	if lock == "" {
+		return busy, nil
+	}
+	for _, run := range runs {
+		if err := tx.query(ctx, pgTryLockRunsKey, func(scan func(...any) error) error {
+			free := false
+			err := scan(&free)
+			busy[run.ID] = !free
+			return err
+		}, run.ID); err != nil {
+			return nil, fmt.Errorf("lock the key of run %s: %w", run.ID, err)
+		}
+	}
+	return busy, nil
 }
 
 // prune is one transaction of PruneRuns, with what holds runs back.
@@ -278,6 +311,8 @@ func (p *prune) keep(ctx context.Context, tx shadowTx, run PruneRun, r RunRecord
 			return nil, by + " needs it", nil
 		}
 	}
+	// A session reads the runs of its own calls, which are younger than the session. One
+	// that begins now is younger than every run that could be pruned.
 	var waits, shadows int
 	if err := tx.query(ctx, `SELECT (SELECT COUNT(*) FROM run_awakeables WHERE run_id = $1 AND state = 'armed'),
 			(SELECT COUNT(*) FROM shadow_sessions WHERE tenant_id = $2 AND created_at <= $3 AND (live = 1 OR state = 'PROMOTING'))`,

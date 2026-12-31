@@ -255,16 +255,30 @@ func (c *Coordinator) AttachRun(ctx context.Context, txID, stepID, runID string)
 	if err := c.bindRun(ctx, runID, txID, stepID); err != nil {
 		return err
 	}
-	_, err = c.mutateSagaByRuns(ctx, txID, func(s *Saga, facts RunFacts) error {
-		st, err := check(s, facts)
-		if err != nil || st.RunID == runID {
+	_, err = c.mutateSagaWithRuns(ctx, txID, func(s *Saga, runs store.RunView) error {
+		facts, err := factsOf(ctx, s, runs.RunByID, runs.RunByKey)
+		if err != nil {
 			return err
+		}
+		st, err := check(s, facts)
+		if err != nil {
+			return err
+		}
+		if st.RunID == runID {
+			return facts.closeKeys(ctx, s, runs)
+		}
+		// It can have been pruned since it was looked at. From here on it cannot.
+		if run, err = runs.RunByID(ctx, runID); err != nil {
+			return fmt.Errorf("validate run_id %q: %w", runID, err)
 		}
 		// The key was for the first run; this one is known by its ID.
 		st.RunID, st.OperationKey = runID, run.IdempotencyKey
 		s.UpdatedAt = nowUTC()
-		return c.appendSigned(s, "saga_step_run_attached", "seigo-tx", fmt.Sprintf("Attached run %s to step %s", runID, stepID),
-			map[string]any{"step_id": stepID, "run_id": runID, "run_state": run.State})
+		if err := c.appendSigned(s, "saga_step_run_attached", "seigo-tx", fmt.Sprintf("Attached run %s to step %s", runID, stepID),
+			map[string]any{"step_id": stepID, "run_id": runID, "run_state": run.State}); err != nil {
+			return err
+		}
+		return facts.closeKeys(ctx, s, runs)
 	})
 	return err
 }
