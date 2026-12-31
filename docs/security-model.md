@@ -182,7 +182,7 @@ There is no promise of "exactly once" that holds for every path. This is what ea
 
 | Path | Enforced by Seigo | Depends on something else |
 |---|---|---|
-| REST at `/proxy` | At most one send for each key, in one store. A run whose outcome is unknown is not sent again by itself | **Exactly once** needs a target that honors `Idempotency-Key`, within its `dedupe_retention`, or a verified probe driver that tells the truth. Two stores know nothing of each other |
+| REST at `/proxy` | At most one send for each key, in one store, unless the operator set `effect: idempotent` or `allow_timed_absent_retry`. A run whose outcome is unknown is not sent again by itself | **Exactly once** needs a target that honors `Idempotency-Key`, within its `dedupe_retention`, or a verified probe driver that tells the truth. Two stores know nothing of each other |
 | MCP at `/mcp`, and stdio | The same | `effect: idempotent` is accepted only with `mcp_idempotency`, where `key` names the place in the call and `supported: true` is the word of the operator. A stdio server has no transport header |
 | `/v1/effects` and `Do` in the SDKs | One claim at a time. A settled effect gives out no claim | The worker writes, and Seigo records what it reports. Seigo enforces nothing about the write while the worker holds the credential |
 | Shadow promotion | One promotion for each session. Each API call has its own key | Forward only and not atomic: code, database and APIs change one after another. A failure in the middle leaves the first changes in place |

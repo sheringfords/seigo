@@ -220,7 +220,7 @@ Each attempt that fails writes a record of the level `ERROR` and counts in `seig
 because a URL can hold a password. What counts as failed: no connection, no answer in time, a status that is not `2xx`, and a redirect, because the
 body would be lost on the way.
 
-- An alert to `--webhook` has one attempt. If it fails, it is dropped.
+- An alert to `--webhook` has one attempt. If it fails, it is dropped. When a process ends, it waits up to 2 seconds for its alerts, and counts the others as dropped.
 - Notifications and callbacks are tried again. A row counts as dropped when its attempts or its time are used up.
 - An epoch that did not reach the anchor is sent again later. It is never dropped.
 
@@ -579,8 +579,10 @@ A run moves when it has been over for `--older-than` (30 days by default). That 
 
 - a run that is not over, such as `UNCERTAIN` or `AWAITING_APPROVAL`, or that has a lease;
 - a step of a saga that is not finished;
-- a run that waits for a callback, or that is older than the start of a shadow session that is still open;
+- a run that somebody waits for;
+- a run that began after a shadow session of the same tenant that is still open, because the session reads the runs of its own calls. Older runs can go;
 - a run with an event that is in no anchored epoch, or that is not the same in the bundle and the store;
+- a run whose key a saga or a call uses at that moment. Start `prune` again later;
 - a run with events that an audit sink has not got yet. A sink that nobody uses any more holds back all pruning.
 
 **What stays of a pruned run** is one small row with its key, its action, a digest of its input, how it ended, and the digest of the bundle. It stays for good:

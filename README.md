@@ -60,12 +60,12 @@ What this means for the number of writes depends on the path:
 
 | Path | What Seigo does | What it needs from you or the target |
 | :--- | :--- | :--- |
-| REST, `/proxy/<target>/...` | Sends at most once for each key in one store | Exactly once needs a target that honors `Idempotency-Key`, within the time that it remembers keys, or a probe driver that tells the truth |
+| REST, `/proxy/<target>/...` | Sends a call at most once for each key in one store. Only two settings allow another send under the same key: `effect: idempotent`, and `allow_timed_absent_retry` after a probe found nothing | That the effect happens exactly once needs a target that honors `Idempotency-Key`, within the time that it remembers keys, or a probe driver that tells the truth |
 | MCP, `/mcp/<target>` | The same. A server on stdio sees no header | For `effect: idempotent` the tool takes the key as part of the call, and you declare that with `mcp_idempotency: {supported: true}` |
 | [Effects API](docs/effects-api.md) and `Do` in the SDKs | Gives one claim at a time and records what the worker reports | Seigo enforces nothing here while the worker holds the credential of the target |
 | [Shadow promotion](docs/shadow-production.md) | Goes forward only, and can be resumed | It is not atomic across code, database and APIs. A receipt can say `complete: false` |
 
-A target that you declare `idempotent` can get the same key more than once. So can one with `allow_timed_absent_retry`, after a probe found nothing.
+The number of sends is not the number of effects. A target can apply one request twice, or none that it confirmed. Seigo sees only its answers and probes.
 
 ## How it is verified
 
@@ -73,7 +73,7 @@ A target that you declare `idempotent` can get the same key more than once. So c
 | :--- | :--- | :--- |
 | TLA+ model checking | 11,374,825 states of the kernel model, 0 violations | Modeled: 2 runs, 2 workers, 1 retry, crashes, lost and late answers. Assumed: the store commits all or nothing, and probes and declared targets keep their word. TLC has not run on the [latest changes](docs/conformance/evidence-v1.0.md#242-intent-keys-errors-of-targets-and-decisions-about-what-was-seen) |
 | Crash simulation | 5,000 schedules, 0 violations | Modeled: stops at commits of SQLite, a network that loses and delays, swarms. Assumed: the disk keeps what it confirmed. [Other runs](docs/conformance/evidence-v1.0.md#243-pruning-alerts-and-targets-that-fail) have failing targets and false probes |
-| Mutation tests | 1,485 deliberate bugs, each caught by a test | It shows that the tests notice these bugs, and no others |
+| Mutation tests | 1,495 deliberate bugs, each caught by a test | It shows that the tests notice these bugs, and no others |
 | Policy decision | 1.6 us for 8 rules, without an allocation ([benchmarks](docs/benchmarks.md)) | One machine |
 
 The models prove neither larger systems nor the Go code. [The evidence file](docs/conformance/evidence-v1.0.md) names every test and what it does not cover.
