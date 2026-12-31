@@ -164,13 +164,15 @@ type Evidence struct {
 
 // Report is what is known after a call was sent.
 type Report struct {
-	State        string // REPORTED_SUCCESS, INDEPENDENTLY_VERIFIED, FAILED or UNCERTAIN
-	ExitCode     *int
-	Output       string
-	VerifyOutput string
-	Reason       string // why not a success
-	Actor        string // who said FAILED; Terms.Actor if empty
-	Evidence     []Evidence
+	State             string // REPORTED_SUCCESS, INDEPENDENTLY_VERIFIED, FAILED or UNCERTAIN
+	ExitCode          *int
+	Output            string
+	OutputContentType string
+	OutputTruncated   bool
+	VerifyOutput      string
+	Reason            string // why not a success
+	Actor             string // who said FAILED; Terms.Actor if empty
+	Evidence          []Evidence
 	// RetryAfter is how long the target wants to be left alone, for an UNCERTAIN run.
 	RetryAfter time.Duration
 }

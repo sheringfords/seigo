@@ -256,7 +256,7 @@ func TestV12RewritesStoredTimes(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		if err := db.migrate(migration{912, stmts}); err != nil {
+		if err := db.migrate(migration{version: 912, stmts: stmts}); err != nil {
 			t.Fatal(err)
 		}
 		for old, now := range want {

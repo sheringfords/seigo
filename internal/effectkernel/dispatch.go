@@ -105,7 +105,7 @@ func (k *Kernel) settle(ctx context.Context, run store.RunRecord, t Terms, b *Bu
 		// This attempt changed nothing. Nobody asked what became of the one before it.
 		rep.State, rep.Reason = store.StateUncertain, rep.Reason+" (an earlier attempt may have taken effect)"
 	}
-	run.State, run.ExitCode, run.TargetOutput, run.VerifyOutput, run.ErrorSummary = rep.State, rep.ExitCode, rep.Output, rep.VerifyOutput, rep.Reason
+	run.State, run.ExitCode, run.TargetOutput, run.TargetOutputContentType, run.TargetOutputTruncated, run.VerifyOutput, run.ErrorSummary = rep.State, rep.ExitCode, rep.Output, rep.OutputContentType, rep.OutputTruncated, rep.VerifyOutput, rep.Reason
 	run.DispatchPID, run.UpdatedAt = 0, k.stamp()
 	var evs []proof.Event
 	for _, e := range rep.Evidence {
@@ -189,7 +189,7 @@ func (k *Kernel) settleLate(ctx context.Context, run store.RunRecord, rep Report
 		}
 		done = *now
 		done.State, done.ReconciliationDisposition, done.ReconciliationReason, done.ReconciliationActor = store.StateReconciled, store.DispositionSucceeded, reason, actor
-		done.ExitCode, done.TargetOutput, done.VerifyOutput = rep.ExitCode, rep.Output, rep.VerifyOutput
+		done.ExitCode, done.TargetOutput, done.TargetOutputContentType, done.TargetOutputTruncated, done.VerifyOutput = rep.ExitCode, rep.Output, rep.OutputContentType, rep.OutputTruncated, rep.VerifyOutput
 		done.UpdatedAt = k.stamp()
 		done.ReconciledAt = done.UpdatedAt
 		details := map[string]any{claimGeneration: run.DispatchGeneration, "outcome": rep.State}

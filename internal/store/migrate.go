@@ -19,8 +19,10 @@ import (
 // turns: SQLite by BEGIN IMMEDIATE, PostgreSQL by an advisory lock.
 
 type migration struct {
-	version int
-	stmts   []string
+	version    int
+	stmts      []string
+	concurrent []string                                            // PostgreSQL only: CREATE/DROP INDEX CONCURRENTLY outside a tx
+	backfill   func(ctx context.Context, pool *pgxpool.Pool) error // PostgreSQL only: batched backfill outside a tx
 }
 
 // V11MigrationsSQL returns the statements of migration v11, the same for both
@@ -36,75 +38,88 @@ func V11MigrationsSQL() []string {
 
 func sqliteMigrations() []migration {
 	return []migration{
-		{1, []string{sqliteBaseSchema}},
-		{2, []string{`ALTER TABLE runs ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0`}},
-		{3, []string{
+		{version: 1, stmts: []string{sqliteBaseSchema}},
+		{version: 2, stmts: []string{`ALTER TABLE runs ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0`}},
+		{version: 3, stmts: []string{
 			`ALTER TABLE runs ADD COLUMN dispatch_owner TEXT NOT NULL DEFAULT ''`,
 			`ALTER TABLE runs ADD COLUMN dispatch_generation INTEGER NOT NULL DEFAULT 0`,
 			`ALTER TABLE runs ADD COLUMN lease_expires_at TEXT NOT NULL DEFAULT ''`,
 		}},
-		{4, []string{`CREATE TABLE IF NOT EXISTS kv_state (
+		{version: 4, stmts: []string{`CREATE TABLE IF NOT EXISTS kv_state (
 			namespace TEXT NOT NULL,
 			key TEXT NOT NULL,
 			value_json TEXT NOT NULL,
 			updated_at TEXT NOT NULL,
 			PRIMARY KEY (namespace, key)
 		);`}},
-		{5, RelationalMigrationsSQL()},
-		{6, Stage2SQLiteMigrationsSQL()},
-		{7, []string{`ALTER TABLE memory_entries ADD COLUMN meta_json TEXT NOT NULL DEFAULT ''`}},
-		{8, V8SQLiteMigrationsSQL()},
-		{9, V9SQLiteMigrationsSQL()},
-		{10, V10MigrationsSQL()},
-		{11, V11MigrationsSQL()},
-		{12, V12SQLiteMigrationsSQL()},
-		{13, v13Migrations(false)},
-		{14, V14MigrationsSQL()},
-		{15, V15MigrationsSQL()},
-		{16, V16MigrationsSQL()},
-		{17, nil}, // only for PostgreSQL
-		{18, V18SQLiteMigrationsSQL()},
-		{19, V19MigrationsSQL()},
-		{20, V20MigrationsSQL()},
-		{21, v21Migrations("")},
-		{22, v22SQLiteMigrations()},
-		{23, v23Migrations(`INTEGER`)},
-		{24, V24MigrationsSQL()},
-		{25, v25Migrations("")},
+		{version: 5, stmts: RelationalMigrationsSQL()},
+		{version: 6, stmts: Stage2SQLiteMigrationsSQL()},
+		{version: 7, stmts: []string{`ALTER TABLE memory_entries ADD COLUMN meta_json TEXT NOT NULL DEFAULT ''`}},
+		{version: 8, stmts: V8SQLiteMigrationsSQL()},
+		{version: 9, stmts: V9SQLiteMigrationsSQL()},
+		{version: 10, stmts: V10MigrationsSQL()},
+		{version: 11, stmts: V11MigrationsSQL()},
+		{version: 12, stmts: V12SQLiteMigrationsSQL()},
+		{version: 13, stmts: v13Migrations(false)},
+		{version: 14, stmts: V14MigrationsSQL()},
+		{version: 15, stmts: V15MigrationsSQL()},
+		{version: 16, stmts: V16MigrationsSQL()},
+		{version: 17, stmts: nil}, // only for PostgreSQL
+		{version: 18, stmts: V18SQLiteMigrationsSQL()},
+		{version: 19, stmts: V19MigrationsSQL()},
+		{version: 20, stmts: V20MigrationsSQL()},
+		{version: 21, stmts: v21Migrations("")},
+		{version: 22, stmts: v22SQLiteMigrations()},
+		{version: 23, stmts: v23Migrations(`INTEGER`)},
+		{version: 24, stmts: V24MigrationsSQL()},
+		{version: 25, stmts: v25Migrations("")},
+		{version: 26, stmts: V26MigrationsSQL()},
 	}
 }
 
 func postgresMigrations() []migration {
 	return []migration{
-		{1, []string{PostgresSchemaSQL()}},
-		{2, []string{`ALTER TABLE runs ADD COLUMN IF NOT EXISTS retry_count INTEGER NOT NULL DEFAULT 0`}},
-		{3, []string{
+		{version: 1, stmts: []string{PostgresSchemaSQL()}},
+		{version: 2, stmts: []string{`ALTER TABLE runs ADD COLUMN IF NOT EXISTS retry_count INTEGER NOT NULL DEFAULT 0`}},
+		{version: 3, stmts: []string{
 			`ALTER TABLE runs ADD COLUMN IF NOT EXISTS dispatch_owner TEXT NOT NULL DEFAULT ''`,
 			`ALTER TABLE runs ADD COLUMN IF NOT EXISTS dispatch_generation BIGINT NOT NULL DEFAULT 0`,
 			`ALTER TABLE runs ADD COLUMN IF NOT EXISTS lease_expires_at TEXT NOT NULL DEFAULT ''`,
 		}},
-		{4, nil}, // kv_state is part of the first schema
-		{5, RelationalMigrationsSQL()},
-		{6, Stage2PostgresMigrationsSQL()},
-		{7, []string{`ALTER TABLE memory_entries ADD COLUMN IF NOT EXISTS meta_json TEXT NOT NULL DEFAULT ''`}},
-		{8, V8PostgresMigrationsSQL()},
-		{9, V9PostgresMigrationsSQL()},
-		{10, V10MigrationsSQL()},
-		{11, V11MigrationsSQL()},
-		{12, V12PostgresMigrationsSQL()},
-		{13, v13Migrations(true)},
-		{14, V14MigrationsSQL()},
-		{15, V15MigrationsSQL()},
-		{16, V16MigrationsSQL()},
-		{17, V17PostgresMigrationsSQL()},
-		{18, V18PostgresMigrationsSQL()},
-		{19, V19MigrationsSQL()},
-		{20, V20MigrationsSQL()},
-		{21, v21Migrations(pgBytewise)},
-		{22, v22PostgresMigrations()},
-		{23, v23Migrations(`BIGINT`)},
-		{24, V24MigrationsSQL()},
-		{25, v25Migrations(pgBytewise)},
+		{version: 4, stmts: nil}, // kv_state is part of the first schema
+		{version: 5, stmts: RelationalMigrationsSQL()},
+		{version: 6, stmts: Stage2PostgresMigrationsSQL()},
+		{version: 7, stmts: []string{`ALTER TABLE memory_entries ADD COLUMN IF NOT EXISTS meta_json TEXT NOT NULL DEFAULT ''`}},
+		{version: 8, stmts: V8PostgresMigrationsSQL()},
+		{version: 9, stmts: V9PostgresMigrationsSQL()},
+		{version: 10, stmts: V10MigrationsSQL()},
+		{version: 11, concurrent: []string{
+			`CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_runs_state_action ON runs(state, action_name)`,
+			`CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_runs_action_created ON runs(action_name, created_at)`,
+			`CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_runs_tenant_created ON runs(tenant_id, created_at DESC)`,
+		}},
+		{version: 12, stmts: V12PostgresMigrationsSQL()},
+		{version: 13, stmts: v13Migrations(true)},
+		{version: 14, stmts: V14MigrationsSQL()},
+		{version: 15, stmts: []string{`ALTER TABLE runs ADD COLUMN IF NOT EXISTS dispatch_spent BIGINT NOT NULL DEFAULT 0`}, backfill: v15BackfillPostgres},
+		{version: 16, stmts: V16MigrationsSQL()},
+		{version: 17, stmts: V17PostgresMigrationsSQL()},
+		{version: 18, stmts: V18PostgresMigrationsSQL()},
+		{version: 19, stmts: V19MigrationsSQL()},
+		{version: 20, stmts: []string{
+			`ALTER TABLE runs ADD COLUMN IF NOT EXISTS attempt_deadline_at TEXT NOT NULL DEFAULT ''`,
+			`ALTER TABLE runs ADD COLUMN IF NOT EXISTS total_deadline_at TEXT NOT NULL DEFAULT ''`,
+			`ALTER TABLE runs ADD COLUMN IF NOT EXISTS heartbeat_timeout_ms BIGINT NOT NULL DEFAULT 0`,
+			`ALTER TABLE runs ADD COLUMN IF NOT EXISTS last_heartbeat_at TEXT NOT NULL DEFAULT ''`,
+		}, concurrent: []string{
+			`CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_runs_overdue ON runs(id) WHERE ` + overdueStates,
+		}},
+		{version: 21, stmts: v21TableMigrations(pgBytewise), concurrent: v21ConcurrentIndexes(pgBytewise)},
+		{version: 22, stmts: v22PostgresMigrations()},
+		{version: 23, stmts: v23Migrations(`BIGINT`)},
+		{version: 24, stmts: V24MigrationsSQL()},
+		{version: 25, stmts: v25Migrations(pgBytewise)},
+		{version: 26, stmts: V26PostgresMigrationsSQL()},
 	}
 }
 
@@ -211,11 +226,26 @@ func migratePostgres(ctx context.Context, pool *pgxpool.Pool, list []migration) 
 	if err != nil {
 		return err
 	}
+	var pending []migration
 	for _, m := range list {
-		if done[m.version] {
-			continue // no lock and no DDL rights needed when all are applied
+		if !done[m.version] {
+			pending = append(pending, m)
 		}
-		if err := pgMigrateOne(ctx, pool, m); err != nil {
+	}
+	if len(pending) == 0 {
+		return nil // no lock and no DDL rights needed when all are applied
+	}
+	// Hold pgMigrationLock on one dedicated connection outside any transaction
+	// for the whole migration pass. That way concurrent openers never hold an
+	// open transaction while waiting on pgMigrationLock, which would otherwise
+	// deadlock with CREATE INDEX CONCURRENTLY.
+	conn, release, err := acquirePGMigrationConn(ctx, pool)
+	if err != nil {
+		return err
+	}
+	defer release()
+	for _, m := range pending {
+		if err := pgMigrateOneOnConn(ctx, pool, conn, m); err != nil {
 			return fmt.Errorf("postgres migration v%d: %w", m.version, err)
 		}
 	}
@@ -239,23 +269,72 @@ func pgAppliedVersions(ctx context.Context, pool *pgxpool.Pool) (map[int]bool, e
 	return out, err
 }
 
+func acquirePGMigrationConn(ctx context.Context, pool *pgxpool.Pool) (*pgxpool.Conn, func(), error) {
+	conn, err := pool.Acquire(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	release := func() {
+		_ = conn.Conn().Close(context.Background())
+		conn.Release()
+	}
+	if _, err := conn.Exec(ctx, `SET lock_timeout = 0; SET statement_timeout = 0`); err != nil {
+		release()
+		return nil, nil, err
+	}
+	if err := acquirePGMigrationLock(ctx, conn); err != nil {
+		release()
+		return nil, nil, err
+	}
+	if _, err := conn.Exec(ctx, createMigrationsTable); err != nil {
+		release()
+		return nil, nil, err
+	}
+	return conn, release, nil
+}
+
 func pgMigrateOne(ctx context.Context, pool *pgxpool.Pool, m migration) error {
+	conn, release, err := acquirePGMigrationConn(ctx, pool)
+	if err != nil {
+		return err
+	}
+	defer release()
+	return pgMigrateOneOnConn(ctx, pool, conn, m)
+}
+
+// acquirePGMigrationLock takes pgMigrationLock using non-blocking
+// pg_try_advisory_lock polling so waiting connections never hold an active
+// PostgreSQL virtualxid that would deadlock with CREATE INDEX CONCURRENTLY.
+func acquirePGMigrationLock(ctx context.Context, conn *pgxpool.Conn) error {
+	for {
+		var got bool
+		if err := conn.QueryRow(ctx, `SELECT pg_try_advisory_lock($1)`, pgMigrationLock).Scan(&got); err != nil {
+			return err
+		}
+		if got {
+			return nil
+		}
+		timer := time.NewTimer(25 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
+func pgMigrateOneOnConn(ctx context.Context, pool *pgxpool.Pool, conn *pgxpool.Conn, m migration) error {
+	if len(m.concurrent) > 0 || m.backfill != nil {
+		return pgMigrateNonBlocking(ctx, pool, conn, m)
+	}
 	// READ COMMITTED: what is read after the lock was granted includes what
 	// its last holder committed, whatever the server's default level is.
-	tx, err := pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	tx, err := conn.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
 		return err
 	}
 	defer rollback(ctx, tx)
-	if _, err := tx.Exec(ctx, withoutTimeouts); err != nil {
-		return err
-	}
-	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, pgMigrationLock); err != nil {
-		return err
-	}
-	if _, err := tx.Exec(ctx, createMigrationsTable); err != nil {
-		return err
-	}
 	var done bool
 	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = $1)`, m.version).Scan(&done); err != nil || done {
 		return err
@@ -274,4 +353,79 @@ func pgMigrateOne(ctx context.Context, pool *pgxpool.Pool, m migration) error {
 		return err
 	}
 	return tx.Commit(ctx)
+}
+
+var createConcurrentIndex = regexp.MustCompile(`(?i)^\s*CREATE\s+INDEX\s+CONCURRENTLY\s+IF\s+NOT\s+EXISTS\s+(\w+)\s`)
+
+// pgMigrateNonBlocking runs a migration that creates or drops indexes
+// CONCURRENTLY or performs a batched backfill outside a single transaction,
+// so live writes to existing tables are not blocked. The caller holds
+// pgMigrationLock on conn outside any transaction.
+func pgMigrateNonBlocking(ctx context.Context, pool *pgxpool.Pool, conn *pgxpool.Conn, m migration) error {
+	var done bool
+	if err := conn.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = $1)`, m.version).Scan(&done); err != nil || done {
+		return err
+	}
+	if len(m.stmts) > 0 || migrationSteps[m.version] != nil {
+		tx, err := conn.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+		if err != nil {
+			return err
+		}
+		defer rollback(ctx, tx)
+		for _, stmt := range m.stmts {
+			if _, err := tx.Exec(ctx, strings.TrimSpace(stmt)); err != nil {
+				return err
+			}
+		}
+		if step := migrationSteps[m.version]; step != nil {
+			if err := step(ctx, pgShadowTx{tx}); err != nil {
+				return err
+			}
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return err
+		}
+	}
+	if m.backfill != nil {
+		if err := m.backfill(ctx, pool); err != nil {
+			return err
+		}
+	}
+	for _, stmt := range m.concurrent {
+		trimmed := strings.TrimSpace(stmt)
+		// If a prior crash left an INVALID index, drop it before recreating.
+		if match := createConcurrentIndex.FindStringSubmatch(trimmed); match != nil {
+			var invalid bool
+			if err := conn.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname = $1 AND NOT i.indisvalid)`, match[1]).Scan(&invalid); err != nil {
+				return err
+			}
+			if invalid {
+				if _, err := conn.Exec(ctx, `DROP INDEX CONCURRENTLY IF EXISTS `+match[1]); err != nil {
+					return err
+				}
+			}
+		}
+		if _, err := conn.Exec(ctx, trimmed); err != nil {
+			return err
+		}
+	}
+	_, err := conn.Exec(ctx, `INSERT INTO schema_migrations(version, applied_at) VALUES ($1, $2) ON CONFLICT (version) DO NOTHING`, m.version, time.Now().UTC().Format(time.RFC3339Nano))
+	return err
+}
+
+// v15BackfillBatchSize bounds each backfill transaction on PostgreSQL so live
+// writes are not blocked by a single table-wide UPDATE.
+const v15BackfillBatchSize = 1000
+
+func v15BackfillPostgres(ctx context.Context, pool *pgxpool.Pool) error {
+	for {
+		tag, err := pool.Exec(ctx, `UPDATE runs SET dispatch_spent = dispatch_generation
+			WHERE id IN (SELECT id FROM runs WHERE dispatch_spent < dispatch_generation LIMIT $1)`, v15BackfillBatchSize)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return nil
+		}
+	}
 }

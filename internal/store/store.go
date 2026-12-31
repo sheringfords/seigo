@@ -51,6 +51,8 @@ type RunRecord struct {
 	// TargetOutputEncoding is set where a run is shown to a person or a program:
 	// TargetOutput is what EncodeOutput made of it then.
 	TargetOutputEncoding      string `json:"target_output_encoding,omitempty"`
+	TargetOutputContentType   string `json:"target_output_content_type,omitempty"`
+	TargetOutputTruncated     bool   `json:"truncated,omitempty"`
 	VerifyOutput              string
 	ErrorSummary              string
 	ReconciliationDisposition string
@@ -324,12 +326,12 @@ INSERT INTO runs (
 	id, tenant_id, principal_id, action_name, idempotency_key, input_json, input_hash, state, dispatch_pid,
 	command_rendered, exit_code, target_output, verify_output, error_summary,
 	reconciliation_disposition, reconciliation_reason, reconciliation_actor, reconciled_at,
-	created_at, updated_at, semantic_snapshot, total_deadline_at, target_output_encoding, dispatch_host
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+	created_at, updated_at, semantic_snapshot, total_deadline_at, target_output_encoding, dispatch_host, target_output_content_type, target_output_truncated
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			r.ID, tenantID, r.PrincipalID, r.ActionName, r.IdempotencyKey, string(inputJSON), r.InputHash, r.State, r.DispatchPID,
 			printable(r.CommandRendered), r.ExitCode, output, printable(r.VerifyOutput), printable(r.ErrorSummary),
 			r.ReconciliationDisposition, printable(r.ReconciliationReason), r.ReconciliationActor, r.ReconciledAt,
-			r.CreatedAt, r.UpdatedAt, r.SemanticSnapshot, r.TotalDeadlineAt, encoding, r.DispatchHost,
+			r.CreatedAt, r.UpdatedAt, r.SemanticSnapshot, r.TotalDeadlineAt, encoding, r.DispatchHost, printable(r.TargetOutputContentType), boolInt(r.TargetOutputTruncated),
 		)
 		if err != nil {
 			return err
@@ -386,12 +388,12 @@ INSERT OR IGNORE INTO runs (
 	id, tenant_id, principal_id, action_name, idempotency_key, input_json, input_hash, state, dispatch_pid,
 	command_rendered, exit_code, target_output, verify_output, error_summary,
 	reconciliation_disposition, reconciliation_reason, reconciliation_actor, reconciled_at,
-	created_at, updated_at, semantic_snapshot, total_deadline_at, target_output_encoding, dispatch_host
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+	created_at, updated_at, semantic_snapshot, total_deadline_at, target_output_encoding, dispatch_host, target_output_content_type, target_output_truncated
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			r.ID, tenantID, r.PrincipalID, r.ActionName, r.IdempotencyKey, string(inputJSON), r.InputHash, r.State, r.DispatchPID,
 			printable(r.CommandRendered), r.ExitCode, output, printable(r.VerifyOutput), printable(r.ErrorSummary),
 			r.ReconciliationDisposition, printable(r.ReconciliationReason), r.ReconciliationActor, r.ReconciledAt,
-			r.CreatedAt, r.UpdatedAt, r.SemanticSnapshot, r.TotalDeadlineAt, encoding, r.DispatchHost,
+			r.CreatedAt, r.UpdatedAt, r.SemanticSnapshot, r.TotalDeadlineAt, encoding, r.DispatchHost, printable(r.TargetOutputContentType), boolInt(r.TargetOutputTruncated),
 		)
 		if err != nil {
 			return err
@@ -550,13 +552,15 @@ func (s *Store) TransitionWithEvent(ctx context.Context, id *proof.Identity, run
 	if err := ValidateRunTransition(fromState, toState); err != nil {
 		return false, err
 	}
+	deadline := approvalDeadlineFromEvents(toState, evs)
 	var ok bool
 	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
 		res, err := conn.ExecContext(ctx, `
 UPDATE runs
-SET state = ?, dispatch_pid = 0, error_summary = ?, updated_at = ?
+SET state = ?, dispatch_pid = 0, error_summary = ?, updated_at = ?,
+    total_deadline_at = CASE WHEN ? <> '' AND total_deadline_at = '' THEN ? ELSE total_deadline_at END
 WHERE id = ? AND state = ?`,
-			toState, printable(errorSummary), updatedAt, runID, fromState,
+			toState, printable(errorSummary), updatedAt, deadline, deadline, runID, fromState,
 		)
 		if err != nil {
 			return err
@@ -608,6 +612,8 @@ UPDATE runs SET
 	exit_code = ?,
 	target_output = ?,
 	target_output_encoding = ?,
+	target_output_content_type = ?,
+	target_output_truncated = ?,
 	verify_output = ?,
 	error_summary = ?,
 	reconciliation_disposition = ?,
@@ -616,7 +622,7 @@ UPDATE runs SET
 	reconciled_at = ?,
 	updated_at = ?
 WHERE id = ? AND state = 'DISPATCHED' AND dispatch_owner = ? AND dispatch_generation = ?`,
-			r.State, r.DispatchPID, printable(r.CommandRendered), r.ExitCode, output, encoding, printable(r.VerifyOutput), printable(r.ErrorSummary),
+			r.State, r.DispatchPID, printable(r.CommandRendered), r.ExitCode, output, encoding, printable(r.TargetOutputContentType), boolInt(r.TargetOutputTruncated), printable(r.VerifyOutput), printable(r.ErrorSummary),
 			r.ReconciliationDisposition, printable(r.ReconciliationReason), r.ReconciliationActor, r.ReconciledAt,
 			r.UpdatedAt, r.ID, ownerID, generation,
 		)
@@ -667,6 +673,8 @@ UPDATE runs SET
 	exit_code = ?,
 	target_output = ?,
 	target_output_encoding = ?,
+	target_output_content_type = ?,
+	target_output_truncated = ?,
 	verify_output = ?,
 	error_summary = ?,
 	reconciliation_disposition = ?,
@@ -676,7 +684,7 @@ UPDATE runs SET
 	updated_at = ?
 WHERE id = ? AND state IN (`+sqlPlaceholders(len(allowed))+`)`,
 			append([]any{
-				r.State, r.DispatchPID, printable(r.CommandRendered), r.ExitCode, output, encoding, printable(r.VerifyOutput), printable(r.ErrorSummary),
+				r.State, r.DispatchPID, printable(r.CommandRendered), r.ExitCode, output, encoding, printable(r.TargetOutputContentType), boolInt(r.TargetOutputTruncated), printable(r.VerifyOutput), printable(r.ErrorSummary),
 				r.ReconciliationDisposition, printable(r.ReconciliationReason), r.ReconciliationActor, r.ReconciledAt,
 				r.UpdatedAt, r.ID,
 			}, stringsToAny(allowed)...)...,
@@ -850,10 +858,10 @@ func (s *Store) AutoReconcile(ctx context.Context, id *proof.Identity, r RunReco
 	var claimed bool
 	output, encoding := EncodeOutput(r.TargetOutput)
 	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
-		result, err := conn.ExecContext(ctx, `UPDATE runs SET state = 'RECONCILED', exit_code = ?, target_output = ?, target_output_encoding = ?, verify_output = ?,
+		result, err := conn.ExecContext(ctx, `UPDATE runs SET state = 'RECONCILED', exit_code = ?, target_output = ?, target_output_encoding = ?, target_output_content_type = ?, target_output_truncated = ?, verify_output = ?,
             reconciliation_disposition = ?, reconciliation_reason = ?, reconciliation_actor = ?,
             reconciled_at = ?, updated_at = ? WHERE id = ? AND state = 'UNCERTAIN' AND dispatch_generation = ?`,
-			r.ExitCode, output, encoding, printable(r.VerifyOutput), r.ReconciliationDisposition, printable(r.ReconciliationReason), r.ReconciliationActor, r.ReconciledAt, r.UpdatedAt, r.ID, r.DispatchGeneration)
+			r.ExitCode, output, encoding, printable(r.TargetOutputContentType), boolInt(r.TargetOutputTruncated), printable(r.VerifyOutput), r.ReconciliationDisposition, printable(r.ReconciliationReason), r.ReconciliationActor, r.ReconciledAt, r.UpdatedAt, r.ID, r.DispatchGeneration)
 		if err != nil {
 			return err
 		}
@@ -1127,7 +1135,7 @@ SELECT id, action_name, idempotency_key, input_json, input_hash, state, dispatch
        reconciliation_disposition, reconciliation_reason, reconciliation_actor, reconciled_at,
        retry_count, created_at, updated_at, tenant_id, principal_id, semantic_snapshot,
        attempt_deadline_at, total_deadline_at, heartbeat_timeout_ms, last_heartbeat_at,
-       target_output_encoding, dispatch_host
+       target_output_encoding, dispatch_host, target_output_content_type, target_output_truncated
 FROM runs`
 
 type rowScanner interface {
@@ -1147,6 +1155,7 @@ func scanRunRow(row rowScanner) (*RunRecord, error) {
 	var r RunRecord
 	var inputJSON, encoding string
 	var exitCode sql.NullInt64
+	var truncated int
 	err := row.Scan(
 		&r.ID, &r.ActionName, &r.IdempotencyKey, &inputJSON, &r.InputHash, &r.State, &r.DispatchPID,
 		&r.DispatchOwner, &r.DispatchGeneration, &r.LeaseExpiresAt,
@@ -1154,7 +1163,7 @@ func scanRunRow(row rowScanner) (*RunRecord, error) {
 		&r.ReconciliationDisposition, &r.ReconciliationReason, &r.ReconciliationActor, &r.ReconciledAt,
 		&r.RetryCount, &r.CreatedAt, &r.UpdatedAt, &r.TenantID, &r.PrincipalID, &r.SemanticSnapshot,
 		&r.AttemptDeadlineAt, &r.TotalDeadlineAt, &r.HeartbeatTimeoutMS, &r.LastHeartbeatAt,
-		&encoding, &r.DispatchHost,
+		&encoding, &r.DispatchHost, &r.TargetOutputContentType, &truncated,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
@@ -1162,6 +1171,7 @@ func scanRunRow(row rowScanner) (*RunRecord, error) {
 	if err != nil {
 		return &r, fmt.Errorf("%w: %w", ErrMalformedRun, err)
 	}
+	r.TargetOutputTruncated = truncated != 0
 	if exitCode.Valid {
 		v := int(exitCode.Int64)
 		r.ExitCode = &v

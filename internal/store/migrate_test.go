@@ -98,20 +98,20 @@ func eachMigrationDB(t *testing.T, run func(*testing.T, migrationDB)) {
 func TestMigrationCommitsWithItsVersion(t *testing.T) {
 	eachMigrationDB(t, func(t *testing.T, db migrationDB) {
 		first := `CREATE TABLE half_done (a INTEGER)`
-		if err := db.migrate(migration{900, []string{first, `INSERT INTO no_such_table VALUES (1)`}}); err == nil {
+		if err := db.migrate(migration{version: 900, stmts: []string{first, `INSERT INTO no_such_table VALUES (1)`}}); err == nil {
 			t.Fatal("a failing migration was accepted")
 		}
 		if n := db.count(`SELECT COUNT(*) FROM schema_migrations WHERE version = 900`); n != 0 {
 			t.Fatal("the version of a failed migration was recorded")
 		}
-		if err := db.migrate(migration{900, []string{first}}); err != nil {
+		if err := db.migrate(migration{version: 900, stmts: []string{first}}); err != nil {
 			t.Fatalf("its first statement was left behind: %v", err)
 		}
 		if n := db.count(`SELECT COUNT(*) FROM schema_migrations WHERE version = 900`); n != 1 {
 			t.Fatal("the version was not recorded")
 		}
 		// Recorded means done: the statements do not run again.
-		if err := db.migrate(migration{900, []string{first}}); err != nil {
+		if err := db.migrate(migration{version: 900, stmts: []string{first}}); err != nil {
 			t.Fatalf("an applied migration ran again: %v", err)
 		}
 	})
@@ -138,7 +138,7 @@ func TestSQLiteMigrationSkipsOnlyPresentColumns(t *testing.T) {
 	if n := db.count(`SELECT COUNT(*) FROM pragma_table_info('runs') WHERE name = 'lease_expires_at'`); n != 1 {
 		t.Fatal("the missing column was not added")
 	}
-	if err := db.migrate(migration{901, []string{`CREATE TABLE twice (a TEXT, a TEXT)`}}); err == nil {
+	if err := db.migrate(migration{version: 901, stmts: []string{`CREATE TABLE twice (a TEXT, a TEXT)`}}); err == nil {
 		t.Fatal("a failure that reads 'duplicate column name' was ignored")
 	}
 }
@@ -225,7 +225,7 @@ func TestPostgresOpenRunsNoDDLWhenCurrent(t *testing.T) {
 
 func TestRunIndexesExistOnBothDatabases(t *testing.T) {
 	for name, list := range map[string][]migration{"sqlite": sqliteMigrations(), "postgres": postgresMigrations()} {
-		if v11 := list[10]; v11.version != 11 || len(v11.stmts) != 3 {
+		if v11 := list[10]; v11.version != 11 || len(v11.stmts)+len(v11.concurrent) != 3 {
 			t.Errorf("%s: %+v", name, v11)
 		}
 	}

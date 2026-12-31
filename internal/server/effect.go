@@ -77,6 +77,11 @@ func (p *proxySurface) proposal(run store.RunRecord, req guard.Request, admitted
 	run.CreatedAt, run.UpdatedAt, run.SearchAttributes, run.CallbackURL = now, now, p.attributes, p.callback
 	p.created = run.ID
 	traceOf(p.r).Store(run.Inputs) // a run keeps that of its first call
+	if p.call != nil {
+		if timeout := targetTimeout(p.call.target); timeout > 30*time.Second {
+			_ = http.NewResponseController(p.w).SetWriteDeadline(time.Now().Add(timeout + 15*time.Second))
+		}
+	}
 	return &effectkernel.Proposal{Run: run, AdmittedBy: admittedBy, Call: p.call, Guard: req, Admitted: p.admitted,
 		Match: func(_ context.Context, existing store.RunRecord) error {
 			// Never tell one principal what another one's call returned.
@@ -267,11 +272,19 @@ func (c *proxyCall) renderSettled(ctx context.Context, w http.ResponseWriter, ru
 			return
 		}
 	}
-	w.Header().Set("Content-Type", "application/json")
-	answered := run.ExitCode != nil && *run.ExitCode >= 200 && *run.ExitCode < 600
-	if _, encoding := store.EncodeOutput(run.TargetOutput); encoding != "" {
-		w.Header().Set("Content-Type", "application/octet-stream") // what the target called it is not stored
+	if run.TargetOutputTruncated {
+		w.Header().Set("X-Seigo-Truncated", "true")
 	}
+	ct := strings.TrimSpace(run.TargetOutputContentType)
+	if ct == "" {
+		if _, encoding := store.EncodeOutput(run.TargetOutput); encoding != "" {
+			ct = "application/octet-stream" // what the target called it is not stored
+		} else {
+			ct = "application/json"
+		}
+	}
+	w.Header().Set("Content-Type", ct)
+	answered := run.ExitCode != nil && *run.ExitCode >= 200 && *run.ExitCode < 600
 	stored := []byte(run.TargetOutput)
 	forClient := stored
 	if c.isMCP && len(c.rpcID) > 0 {
@@ -283,7 +296,11 @@ func (c *proxyCall) renderSettled(ctx context.Context, w http.ResponseWriter, ru
 			status = *run.ExitCode
 		}
 		if len(forClient) == 0 {
-			writeJSON(w, status, map[string]any{"deduplicated": true, "run_id": run.ID, "state": run.State})
+			body := map[string]any{"deduplicated": true, "run_id": run.ID, "state": run.State}
+			if run.TargetOutputTruncated {
+				body["truncated"] = true
+			}
+			writeJSON(w, status, body)
 			return
 		}
 		w.WriteHeader(status)
@@ -295,7 +312,7 @@ func (c *proxyCall) renderSettled(ctx context.Context, w http.ResponseWriter, ru
 			w.Header().Set(headerMCPWarning, warnAmbiguousResponse)
 		}
 		if forClient == nil {
-			writeTargetAnswer(w, *run.ExitCode, "application/json", stored, true)
+			writeTargetAnswer(w, *run.ExitCode, ct, stored, true)
 			return
 		}
 		w.WriteHeader(*run.ExitCode)
@@ -348,6 +365,9 @@ func (c *proxyCall) renderSent(ctx context.Context, w http.ResponseWriter, out e
 		return
 	}
 	speculate.ApplyWaitHeaders(w.Header(), speculate.ClassifyWait(run.State, protocol.EffectClass(out.Terms.Effect), 0))
+	if said.truncated || run.TargetOutputTruncated {
+		w.Header().Set("X-Seigo-Truncated", "true")
+	}
 	copyUpstreamHeaders(w.Header(), said.header, c.isMCP, said.injected)
 	if c.isMCP {
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
@@ -378,13 +398,14 @@ type proxyCall struct {
 
 // targetAnswer is what came back from the target.
 type targetAnswer struct {
-	status   int
-	header   http.Header
-	body     []byte
-	injected *broker.Injected
-	labelErr error  // the labels of the answer were not recorded
-	warning  string // about how MCP parsers read the answer
-	code     string // why nothing came back, if that is Seigo's own fault
+	status    int
+	header    http.Header
+	body      []byte
+	truncated bool
+	injected  *broker.Injected
+	labelErr  error  // the labels of the answer were not recorded
+	warning   string // about how MCP parsers read the answer
+	code      string // why nothing came back, if that is Seigo's own fault
 }
 
 func storedOr(run store.RunRecord, name, given string) string {
@@ -506,8 +527,19 @@ func (c *proxyCall) Send(ctx context.Context, run store.RunRecord, fence *concur
 	labelCtx, done := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer done()
 	said.labelErr = s.recordRunOutput(labelCtx, run, c.target)
+	contentType := said.injected.ScrubString(strings.TrimSpace(resp.Header.Get("Content-Type")))
+	is2xx := resp.StatusCode >= 200 && resp.StatusCode < 300
+	truncated := false
 	if int64(len(body)) > most {
-		return unknown(fmt.Sprintf("upstream response exceeded max size (%d bytes)", most))
+		if !is2xx || c.isMCP {
+			return unknown(fmt.Sprintf("upstream response exceeded max size (%d bytes)", most))
+		}
+		body = body[:most]
+		truncated = true
+	}
+	if readErr != nil && is2xx && !c.isMCP {
+		truncated = true
+		readErr = nil
 	}
 	if readErr != nil || outcomeUnknownStatus(resp.StatusCode) {
 		said.status = resp.StatusCode
@@ -519,19 +551,18 @@ func (c *proxyCall) Send(ctx context.Context, run store.RunRecord, fence *concur
 		rep.RetryAfter = pause
 		return rep
 	}
-	rep := effectkernel.Report{State: store.StateReported, ExitCode: &resp.StatusCode, Output: string(body), Actor: upstreamActor}
+	rep := effectkernel.Report{State: store.StateReported, ExitCode: &resp.StatusCode, Output: string(body), OutputContentType: contentType, OutputTruncated: truncated, Actor: upstreamActor}
 	// An error says that the call failed, not that it changed nothing: the target may
 	// have stopped halfway.
 	failed := store.StateUncertain
 	if c.target.AtomicErrorsFor(c.tool(run)) {
 		failed = store.StateFailed
 	}
-	badStatus := resp.StatusCode < 200 || resp.StatusCode >= 300
+	badStatus := !is2xx
 	if badStatus {
 		rep.State, rep.Reason = failed, fmt.Sprintf("upstream returned non-2xx HTTP %d", resp.StatusCode)
 	}
 	if c.isMCP {
-		contentType := resp.Header.Get("Content-Type")
 		envelope := checkMCPResponse(contentType, body)
 		switch failure, unreadable := detectMCPError(contentType, body); {
 		case badStatus:
@@ -555,11 +586,15 @@ func (c *proxyCall) Send(ctx context.Context, run store.RunRecord, fence *concur
 		said.status = resp.StatusCode
 	}
 	if rep.State != store.StateUncertain {
-		said.status, said.header, said.body = resp.StatusCode, resp.Header, body
+		said.status, said.header, said.body, said.truncated = resp.StatusCode, resp.Header, body, truncated
 	}
 	if rep.State == store.StateReported {
-		rep.Evidence = []effectkernel.Evidence{{Type: proof.EventTargetReported, Actor: upstreamActor,
-			Note: effectkernel.Note{Summary: fmt.Sprintf("Upstream returned HTTP %d", resp.StatusCode)}}}
+		note := effectkernel.Note{Summary: fmt.Sprintf("Upstream returned HTTP %d", resp.StatusCode)}
+		if truncated {
+			note.Summary = fmt.Sprintf("Upstream returned HTTP %d (response body truncated)", resp.StatusCode)
+			note.Details = map[string]any{"truncated": true}
+		}
+		rep.Evidence = []effectkernel.Evidence{{Type: proof.EventTargetReported, Actor: upstreamActor, Note: note}}
 	}
 	return rep
 }
@@ -610,8 +645,13 @@ func (c *proxyCall) request(ctx context.Context, run store.RunRecord, fence *con
 	}
 	req.Header.Set("Idempotency-Key", run.IdempotencyKey)
 	if fence != nil {
-		// RFC-006 structured fence token format ("ft1.<b64url(resource)>.<epoch>.<version>").
-		req.Header.Set(protocol.HeaderFenceToken, protocol.FenceToken{ResourceKey: fence.ResourceKey, Epoch: fence.FenceEpoch, Version: fence.Version}.String())
+		// Signed RFC-006 fence token ("ft2.<b64url(resource)>.<epoch>.<version>.<b64url(sig)>").
+		ft := protocol.FenceToken{ResourceKey: fence.ResourceKey, Epoch: fence.FenceEpoch, Version: fence.Version}
+		if s.identity != nil {
+			req.Header.Set(protocol.HeaderFenceToken, ft.Sign(s.identity.PrivateKey))
+		} else {
+			req.Header.Set(protocol.HeaderFenceToken, ft.String())
+		}
 	}
 	if run.HeartbeatTimeoutMS > 0 {
 		req.Header.Set(protocol.HeaderRunID, run.ID)
