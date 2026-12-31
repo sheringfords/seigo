@@ -164,6 +164,14 @@ func (s *Server) failCancelledIntents(ctx context.Context, session string) error
 		if errors.Is(err, store.ErrNotFound) {
 			continue
 		}
+		if errors.Is(err, store.ErrRunPruned) { // it was over
+			if in.Phase == epoch.PhaseEgressAdmitted {
+				if err := s.abandon.Settle(ctx, session, id); err != nil {
+					return err
+				}
+			}
+			continue
+		}
 		if err != nil {
 			return err
 		}

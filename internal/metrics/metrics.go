@@ -26,6 +26,14 @@ const (
 	Failed   = "failed"   // Seigo could not decide
 )
 
+// Channels on which Seigo tells somebody something.
+const (
+	Webhook      = "webhook"      // --webhook: one attempt for each alert
+	Notification = "notification" // --notify-url
+	Callback     = "callback"     // X-Seigo-Callback-URL of a caller
+	Anchor       = "anchor"       // --anchor-file and --anchor-url
+)
+
 // other is the value of a label that is not in its list.
 const other = "other"
 
@@ -33,6 +41,7 @@ var (
 	results  = []string{Sent, Held, Refused, Repeated, Failed}
 	states   = []string{"reported", "verified", "failed", "uncertain", "reconciled"}
 	verdicts = []string{"committed", "absent", "inconclusive"}
+	channels = []string{Webhook, Notification, Callback, Anchor}
 
 	// buckets are the upper bounds of the gate latency in seconds.
 	buckets = []float64{0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10}
@@ -49,12 +58,15 @@ type Registry struct {
 	gate    map[string]*histogram
 	runs    map[string]uint64
 	probes  map[string]uint64
+	failed  map[string]uint64 // attempts to deliver
+	dropped map[string]uint64 // messages that nobody sends again
 	expired uint64
 }
 
 // New returns a registry in which every series is 0.
 func New() *Registry {
-	r := &Registry{gate: map[string]*histogram{}, runs: map[string]uint64{}, probes: map[string]uint64{}}
+	r := &Registry{gate: map[string]*histogram{}, runs: map[string]uint64{}, probes: map[string]uint64{},
+		failed: map[string]uint64{}, dropped: map[string]uint64{}}
 	for _, name := range results {
 		r.gate[name] = &histogram{}
 	}
@@ -117,13 +129,35 @@ func (r *Registry) Probed(verdict string) {
 	r.probes[known(verdicts, verdict)]++
 }
 
+// AlertFailed counts an attempt to deliver a message that failed. dropped means that no
+// other attempt follows, so nobody was told.
+func (r *Registry) AlertFailed(channel string, dropped bool) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	channel = known(channels, channel)
+	r.failed[channel]++
+	if dropped {
+		r.dropped[channel]++
+	}
+}
+
+// Disk is the room on the disk of the state directory, in bytes.
+type Disk struct{ Free, Total uint64 }
+
 // Now is what is read when somebody asks, and not counted here.
 type Now struct {
 	// OpenUncertain and AuditGaps are nil when the store did not answer. Their series
 	// are then left out: 0 would say that all is well.
 	OpenUncertain *int
-	AuditGaps     *int64
-	QueueDepth    int
+	// OldestUncertain is the age of the run that is UNCERTAIN for the longest time, and 0
+	// if there is none.
+	OldestUncertain *time.Duration
+	AuditGaps       *int64
+	QueueDepth      int
+	Disk            *Disk // nil: not known
 }
 
 // Write writes everything as one exposition.
@@ -170,6 +204,10 @@ func (r *Registry) Write(w io.Writer, now Now) error {
 	fmt.Fprintf(&b, "seigo_dispatch_lease_expirations_total %d\n", r.expired)
 	family("seigo_reconcile_probes", "counter", "Questions to targets about the outcome of a run, by their answer.")
 	labelled("seigo_reconcile_probes", "verdict", verdicts, r.probes)
+	family("seigo_alert_failures", "counter", "Attempts to deliver an alert, a notification, a callback or an anchor that failed.")
+	labelled("seigo_alert_failures", "channel", channels, r.failed)
+	family("seigo_alerts_dropped", "counter", "Messages that were not delivered and that Seigo does not send again.")
+	labelled("seigo_alerts_dropped", "channel", channels, r.dropped)
 	r.mu.Unlock()
 
 	family("seigo_resource_queue_depth", "gauge", "Requests that wait in this process for a lock of a resource.")
@@ -178,13 +216,23 @@ func (r *Registry) Write(w io.Writer, now Now) error {
 		family("seigo_open_uncertain_runs", "gauge", "Runs in the store whose outcome is unknown.")
 		fmt.Fprintf(&b, "seigo_open_uncertain_runs %d\n", *now.OpenUncertain)
 	}
+	if now.OldestUncertain != nil {
+		family("seigo_oldest_uncertain_age_seconds", "gauge", "Time since the run that is UNCERTAIN for the longest time became so, or 0.")
+		fmt.Fprintf(&b, "seigo_oldest_uncertain_age_seconds %s\n", number(max(now.OldestUncertain.Seconds(), 0)))
+	}
+	if now.Disk != nil {
+		family("seigo_state_disk_free_bytes", "gauge", "Free bytes on the disk of the state directory.")
+		fmt.Fprintf(&b, "seigo_state_disk_free_bytes %d\n", now.Disk.Free)
+		family("seigo_state_disk_size_bytes", "gauge", "Size of the disk of the state directory in bytes.")
+		fmt.Fprintf(&b, "seigo_state_disk_size_bytes %d\n", now.Disk.Total)
+	}
 	if now.AuditGaps != nil {
 		family("seigo_audit_gaps", "counter", "Audit events that could not be stored.")
 		fmt.Fprintf(&b, "seigo_audit_gaps_total %d\n", *now.AuditGaps)
 	}
 	family("seigo_store_up", "gauge", "1 if the store answered this scrape.")
 	up := 0
-	if now.OpenUncertain != nil && now.AuditGaps != nil {
+	if now.OpenUncertain != nil && now.OldestUncertain != nil && now.AuditGaps != nil {
 		up = 1
 	}
 	fmt.Fprintf(&b, "seigo_store_up %d\n# EOF\n", up)

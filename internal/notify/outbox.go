@@ -6,10 +6,13 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"log/slog"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/sheringfords/seigo/internal/logging"
 	"github.com/sheringfords/seigo/internal/store"
 )
 
@@ -72,6 +75,55 @@ func EnqueueOutbox(ctx context.Context, backend store.Backend, id, targetURL str
 	})
 }
 
+// Failure is an attempt to deliver that did not work, or a message that ended without
+// one. Err never has a URL, because the path of a chat webhook is its password.
+type Failure struct {
+	Callback bool // to the URL of a caller, not to that of the operator
+	ID       string
+	EventID  string
+	Kind     string
+	Attempt  int
+	Dropped  bool // no other attempt follows
+	Err      error
+}
+
+// Report is told about each Failure. A nil Report writes to the standard log.
+type Report func(Failure)
+
+func (r Report) tell(row store.OutboxRow, dropped bool, err error) {
+	f := Failure{Callback: row.Format == store.CallbackFormat, ID: row.ID, EventID: row.EventID, Kind: row.Kind, Attempt: row.Attempts + 1, Dropped: dropped, Err: err}
+	if r == nil {
+		r = func(f Failure) { f.Log(logging.Or(nil)) }
+	}
+	r(f)
+}
+
+// Log writes f as one record.
+func (f Failure) Log(l *slog.Logger) {
+	what, level := "a notification was not delivered", slog.LevelWarn
+	if f.Callback {
+		what = "a callback was not delivered"
+	}
+	next := "it is sent again later"
+	if f.Dropped {
+		level, next = slog.LevelError, "it is not sent again"
+	}
+	l.Log(context.Background(), level, what, "id", f.ID, "event_id", f.EventID, "kind", f.Kind, "attempt", f.Attempt, "next", next, "error", f.Err)
+}
+
+// pruneOutbox deletes what is past its expiry, and reports what nobody received.
+func pruneOutbox(ctx context.Context, rel store.RelationalStore, nowUTC string, report Report) error {
+	_, lost, err := rel.PruneWebhookOutbox(ctx, nowUTC)
+	if err != nil {
+		return fmt.Errorf("delete what is expired from the webhook outbox: %w", err)
+	}
+	for _, row := range lost {
+		row.Attempts-- // no attempt was made now
+		report.tell(row, true, errors.New("it expired, and no delivery is on record"))
+	}
+	return nil
+}
+
 // DrainOutbox delivers due pending rows from webhook_outbox concurrently with
 // bounded concurrency, exponential backoff on failure, max-retry dead-lettering,
 // and TTL pruning. Designed to run inside the HA LeaderLoop sweep.
@@ -80,7 +132,7 @@ func EnqueueOutbox(ctx context.Context, backend store.Backend, id, targetURL str
 // its recorded outcome. Delivery is at least once, not exactly once. A drain
 // that stops between the send and the record leaves the row to the next one,
 // and the receiver tells the repeat by the event ID.
-func DrainOutbox(ctx context.Context, backend store.Backend, webhook *Webhook, maxConcurrency int, now time.Time) (int, error) {
+func DrainOutbox(ctx context.Context, backend store.Backend, webhook *Webhook, maxConcurrency int, now time.Time, report Report) (int, error) {
 	if backend == nil || webhook == nil {
 		return 0, nil
 	}
@@ -92,9 +144,10 @@ func DrainOutbox(ctx context.Context, backend store.Backend, webhook *Webhook, m
 		maxConcurrency = DefaultOutboxConcurrency
 	}
 	nowUTC := now.UTC().Format(time.RFC3339Nano)
-	_, _ = rel.PruneWebhookOutbox(ctx, nowUTC)
+	// What is due is sent even if this fails.
+	pruned := pruneOutbox(ctx, rel, nowUTC, report)
 
-	return outboxDrain{claim: rel.ClaimDueWebhookOutbox, most: outboxClaimBatch, atOnce: maxConcurrency, sendFor: outboxSendFor, now: now,
+	n, err := outboxDrain{claim: rel.ClaimDueWebhookOutbox, most: outboxClaimBatch, atOnce: maxConcurrency, sendFor: outboxSendFor, now: now, report: report,
 		send: func(ctx context.Context, r store.OutboxRow) error {
 			var ev Event
 			if err := json.Unmarshal([]byte(r.EventJSON), &ev); err != nil {
@@ -106,6 +159,7 @@ func DrainOutbox(ctx context.Context, backend store.Backend, webhook *Webhook, m
 			}
 			return webhook.Deliver(ctx, r.URL, format, r.ChatID, ev)
 		}}.run(ctx, rel)
+	return n, errors.Join(pruned, err)
 }
 
 const (
@@ -120,13 +174,13 @@ const (
 // DrainCallbacks sends the callbacks that are due, in the way of DrainOutbox: at least
 // once each, and with the same ID each time. It reads and writes the outbox only. No
 // run is looked at or changed, whatever a receiver answers.
-func DrainCallbacks(ctx context.Context, rel store.RelationalStore, c *Callbacks, now time.Time) (int, error) {
+func DrainCallbacks(ctx context.Context, rel store.RelationalStore, c *Callbacks, now time.Time, report Report) (int, error) {
 	ctx, cancel := context.WithTimeout(ctx, callbackDrainFor)
 	defer cancel()
-	if _, err := rel.PruneWebhookOutbox(ctx, now.UTC().Format(time.RFC3339Nano)); err != nil {
+	if err := pruneOutbox(ctx, rel, now.UTC().Format(time.RFC3339Nano), report); err != nil {
 		return 0, err
 	}
-	return outboxDrain{claim: rel.ClaimDueCallbacks, most: callbackBatch, atOnce: callbackConcurrency, sendFor: callbackSendFor, now: now,
+	return outboxDrain{claim: rel.ClaimDueCallbacks, most: callbackBatch, atOnce: callbackConcurrency, sendFor: callbackSendFor, now: now, report: report,
 		send: func(ctx context.Context, r store.OutboxRow) error {
 			return c.Send(ctx, r.URL, r.ID, []byte(r.EventJSON))
 		}}.run(ctx, rel)
@@ -145,6 +199,7 @@ type outboxDrain struct {
 	atOnce  int
 	sendFor time.Duration
 	now     time.Time
+	report  Report
 }
 
 func (d outboxDrain) run(ctx context.Context, rel store.RelationalStore) (int, error) {
@@ -210,14 +265,22 @@ func (d outboxDrain) deliver(ctx context.Context, rel store.RelationalStore, r s
 		never := errors.As(err, new(errUndeliverable))
 		dead := never || attempt >= r.MaxAttempts && r.MaxAttempts > 0
 		nextAt := d.now.UTC().Add(outboxBackoff(attempt)).Format(time.RFC3339Nano)
-		_ = record(func(ctx context.Context) error {
+		lost := record(func(ctx context.Context) error {
 			return rel.RecordWebhookOutboxFailure(ctx, r.ID, token, nextAt, err.Error(), nowUTC, dead)
 		})
+		if lost != nil { // the row is still pending, so the next sweep takes it
+			dead, err = false, errors.Join(err, fmt.Errorf("the failure is not on record: %w", lost))
+		}
+		d.report.tell(r, dead, err)
 		return false
 	}
-	return record(func(ctx context.Context) error {
+	if err := record(func(ctx context.Context) error {
 		return rel.MarkWebhookOutboxDelivered(ctx, r.ID, token, nowUTC)
-	}) == nil
+	}); err != nil {
+		d.report.tell(r, false, fmt.Errorf("the receiver has it, but that is not on record: %w", err))
+		return false
+	}
+	return true
 }
 
 func outboxBackoff(attempt int) time.Duration {

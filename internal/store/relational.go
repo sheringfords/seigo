@@ -191,7 +191,9 @@ type RelationalStore interface {
 	RetireAwakeables(ctx context.Context, now time.Time) (stale int, err error)
 	MarkWebhookOutboxDelivered(ctx context.Context, id, claimToken, nowUTC string) error
 	RecordWebhookOutboxFailure(ctx context.Context, id, claimToken, nextAttemptAtUTC, lastError, nowUTC string, dead bool) error
-	PruneWebhookOutbox(ctx context.Context, nowUTC string) (int64, error)
+	// PruneWebhookOutbox deletes the rows that are past their expiry, and returns how
+	// many. lost are those among them for which no delivery is on record.
+	PruneWebhookOutbox(ctx context.Context, nowUTC string) (deleted int64, lost []OutboxRow, err error)
 }
 
 var _ RelationalStore = (*Store)(nil)

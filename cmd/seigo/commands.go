@@ -113,7 +113,9 @@ func commands() []command {
 		{"anchor", admin, "keep signed roots of the event log outside of the server", []string{
 			"seigo anchor publish [--file <log>] [--url <https://...>] [--new-log]",
 			"seigo anchor prove <run-id>",
-			"seigo anchor check <log>... --key-history <keys.json>"}, cmdAnchor},
+			"seigo anchor check <log>... --key-history <keys.json>",
+			"seigo anchor export --file <log> --out <dir> [--older-than 720h]",
+			"seigo anchor prune <bundle>... --file <log> [--older-than 720h] [--dry-run]"}, cmdAnchor},
 		{"probe", admin, "check a probe pack against lying answers, and sign it", []string{
 			"seigo probe verify <pack.yaml> [--json] [--attest <file>] [--state <dir>]"}, cmdProbe},
 		{"receipt", admin, "verify an execution receipt", []string{

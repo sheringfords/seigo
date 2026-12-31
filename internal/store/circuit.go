@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/sheringfords/seigo/internal/model"
 )
@@ -76,6 +77,39 @@ func (p *PostgresStore) CountOpenUncertain(ctx context.Context, scope string) (n
 		return err
 	})
 	return n, err
+}
+
+// Nothing writes to a run while it is UNCERTAIN, so updated_at is when it became so.
+const oldestUncertainSQL = `SELECT COALESCE(MIN(updated_at), '') FROM runs WHERE state = 'UNCERTAIN'`
+
+func oldestUncertain(ctx context.Context, tx shadowTx) (time.Time, error) {
+	at := ""
+	if err := tx.query(ctx, oldestUncertainSQL, func(scan func(...any) error) error { return scan(&at) }); err != nil || at == "" {
+		return time.Time{}, err
+	}
+	since, err := time.Parse(time.RFC3339Nano, at)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("%w: an UNCERTAIN run has the time %q", ErrMalformedRun, at)
+	}
+	return since, nil
+}
+
+// OldestUncertain implements Backend.
+func (s *Store) OldestUncertain(ctx context.Context) (since time.Time, err error) {
+	err = retryBusy(ctx, func() error {
+		since, err = oldestUncertain(ctx, sqliteShadowTx{s.rdb})
+		return err
+	})
+	return since, err
+}
+
+// OldestUncertain implements Backend on PostgreSQL.
+func (p *PostgresStore) OldestUncertain(ctx context.Context) (since time.Time, err error) {
+	err = p.shadowRead(ctx, func(tx shadowTx) error {
+		since, err = oldestUncertain(ctx, tx)
+		return err
+	})
+	return since, err
 }
 
 // ListTenantRuns returns the most recent runs of one tenant, newest first.

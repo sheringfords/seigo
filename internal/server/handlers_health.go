@@ -26,6 +26,15 @@ func (s *Server) circuitStatus(ctx context.Context) (policy.CircuitStatus, error
 	return cs, nil
 }
 
+// oldestUncertain is for how long the oldest UNCERTAIN run is so. 0: no run is.
+func (s *Server) oldestUncertain(ctx context.Context) (time.Duration, error) {
+	since, err := s.store.OldestUncertain(ctx)
+	if err != nil || since.IsZero() {
+		return 0, err
+	}
+	return max(s.now().Sub(since), 0), nil
+}
+
 // healthPingTimeout bounds the one query of the plain health check.
 const healthPingTimeout = 3 * time.Second
 
@@ -55,8 +64,24 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	if s.insecure {
 		body["insecure_local_dev"] = true
 	}
-	writeJSON(w, http.StatusOK, body)
+	_, level, _ := s.disk()
+	writeJSON(w, diskStatus(level, body), body)
 }
+
+// diskStatus puts a disk that is almost full into body, and returns the HTTP status. The
+// plain answer has no numbers.
+func diskStatus(level diskLevel, body map[string]any) int {
+	switch level {
+	case diskLow:
+		body["status"], body["reason"] = "degraded", lowDiskSpace
+	case diskFull:
+		body["status"], body["reason"] = "unhealthy", lowDiskSpace
+		return http.StatusServiceUnavailable
+	}
+	return http.StatusOK
+}
+
+const lowDiskSpace = "low_disk_space"
 
 func (s *Server) handleDeepHealth(w http.ResponseWriter, r *http.Request) {
 	if !s.insecure {
@@ -102,10 +127,25 @@ func (s *Server) handleDeepHealth(w http.ResponseWriter, r *http.Request) {
 			resp["store_wait_ms"] = float64(wait.Microseconds()) / 1000
 		}
 	}
+	oldest, err := s.oldestUncertain(r.Context())
+	if err != nil {
+		resp["oldest_uncertain_seconds"] = "unknown: " + err.Error()
+	} else {
+		resp["oldest_uncertain_seconds"] = int64(oldest.Seconds())
+	}
+	space, level, err := s.disk()
+	switch {
+	case err == nil:
+		resp["state_disk"] = map[string]any{"free_bytes": space.Free, "size_bytes": space.Total, "wanted_free_bytes": s.minFreeDisk}
+	case level == diskUnknown:
+		resp["state_disk"] = "unknown: " + err.Error()
+	}
+	status := diskStatus(level, resp)
 	if health.QuickCheck != "" {
 		resp["quick_check"] = health.QuickCheck
 		if health.QuickCheck != "ok" {
 			resp["status"] = "unhealthy"
+			delete(resp, "reason") // the check says more
 			writeJSON(w, http.StatusServiceUnavailable, resp)
 			return
 		}
@@ -115,5 +155,5 @@ func (s *Server) handleDeepHealth(w http.ResponseWriter, r *http.Request) {
 			resp["secret_refs"] = summary
 		}
 	}
-	writeJSON(w, http.StatusOK, resp)
+	writeJSON(w, status, resp)
 }

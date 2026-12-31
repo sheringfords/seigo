@@ -82,6 +82,13 @@ func (s *toolSurface) Propose(ctx context.Context) *effectkernel.Proposal {
 		return s.refuse(map[string]any{"error": feedback.CodeInvalidOccurrence})
 	case errors.Is(err, protocol.ErrInvalidKeyInput):
 		return invalid(err)
+	case errors.Is(err, store.ErrRunPruned):
+		ref := admission.Pruned(store.PrunedRun(err), err)
+		body := map[string]any{"error": ref.Code, "detail": ref.Detail}
+		for k, v := range ref.Extras {
+			body[k] = v
+		}
+		return s.refuse(body)
 	case err != nil:
 		return s.refuse(map[string]any{"error": fmt.Sprintf("compute canonical operation identity: %v", err)})
 	}

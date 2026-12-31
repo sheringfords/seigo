@@ -217,7 +217,7 @@ func TestCallbackIsRepeatedUnchanged(t *testing.T) {
 		dueCallbacks(t, st, srv.URL+"/hook", "r1")
 		now, sent := drainNow, 0
 		for range 10 {
-			n, err := DrainCallbacks(t.Context(), st, c, now)
+			n, err := DrainCallbacks(t.Context(), st, c, now, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -251,7 +251,7 @@ func TestCallbackAsksTheListEachTime(t *testing.T) {
 	})
 	dueCallbacks(t, st, "https://127.0.0.1/hook/secret", "r1")
 	for i := range 3 {
-		if n, err := DrainCallbacks(t.Context(), st, c, drainNow.Add(time.Duration(i)*time.Hour)); n != 0 || err != nil {
+		if n, err := DrainCallbacks(t.Context(), st, c, drainNow.Add(time.Duration(i)*time.Hour), nil); n != 0 || err != nil {
 			t.Fatal(n, err)
 		}
 	}
@@ -285,7 +285,7 @@ func TestCallbackDrainIsBounded(t *testing.T) {
 	}
 	dueCallbacks(t, st, srv.URL+"/", runs...)
 	begun := time.Now()
-	if n, err := DrainCallbacks(t.Context(), st, c, drainNow); n != 0 || err != nil && !errors.Is(err, context.DeadlineExceeded) {
+	if n, err := DrainCallbacks(t.Context(), st, c, drainNow, nil); n != 0 || err != nil && !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatal(n, err)
 	}
 	if took := time.Since(begun); took > callbackDrainFor+2*time.Second {

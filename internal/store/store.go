@@ -334,6 +334,9 @@ INSERT INTO runs (
 		if err != nil {
 			return err
 		}
+		if err := checkNotPruned(ctx, sqliteShadowTx{conn}, r.IdempotencyKey); err != nil {
+			return err
+		}
 		if err := insertAttributes(ctx, sqliteShadowTx{conn}, r); err != nil {
 			return err
 		}
@@ -395,6 +398,9 @@ INSERT OR IGNORE INTO runs (
 		}
 		n, _ := res.RowsAffected()
 		if n == 1 {
+			if err := checkNotPruned(ctx, sqliteShadowTx{conn}, r.IdempotencyKey); err != nil {
+				return err // the run is rolled back as well
+			}
 			if err := insertAttributes(ctx, sqliteShadowTx{conn}, r); err != nil {
 				return err // the run is rolled back as well
 			}
@@ -728,6 +734,7 @@ func (s *Store) GetRunByID(ctx context.Context, id string) (*RunRecord, error) {
 		row := s.rdb.QueryRowContext(ctx, selectRunSQL+` WHERE id = ?`, id)
 		var err error
 		rec, err = scanRun(row)
+		rec, err = orPruned(ctx, sqliteShadowTx{s.rdb}, prunedByID, id, rec, err)
 		return err
 	})
 	return rec, err
@@ -740,6 +747,7 @@ func (s *Store) GetRunByIdempotencyKey(ctx context.Context, key string) (*RunRec
 		row := s.rdb.QueryRowContext(ctx, selectRunSQL+` WHERE idempotency_key = ?`, key)
 		var err error
 		rec, err = scanRun(row)
+		rec, err = orPruned(ctx, sqliteShadowTx{s.rdb}, prunedByKey, key, rec, err)
 		return err
 	})
 	return rec, err

@@ -39,6 +39,10 @@ func (s *Server) runToShow(w http.ResponseWriter, r *http.Request) (principal au
 			writeJSON(w, http.StatusNotFound, map[string]any{"error": "run not found"})
 			return principal, nil, false
 		}
+		if left := store.PrunedRun(err); left != nil {
+			s.showPruned(w, principal, *left, err)
+			return principal, nil, false
+		}
 		s.internalError(w, "read the run", err, nil)
 		return principal, nil, false
 	}

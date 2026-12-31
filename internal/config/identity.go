@@ -54,6 +54,38 @@ func identityWindow(s string) time.Duration {
 	return DefaultIdentityWindow
 }
 
+// LongestWindow is the longest time after its end for which some rule of c still counts a
+// run: an effect_identity_window, a dedupe_retention or the window of a policy.
+func (c *Config) LongestWindow() time.Duration {
+	longest := DefaultIdentityWindow
+	count := func(windows ...string) {
+		for _, w := range windows {
+			if d, err := time.ParseDuration(strings.TrimSpace(w)); err == nil {
+				longest = max(longest, d)
+			}
+		}
+	}
+	if c.CircuitBreaker != nil {
+		count(c.CircuitBreaker.Window)
+	}
+	for _, a := range c.Actions {
+		count(a.EffectIdentityWindow, a.DedupeRetention)
+		if a.Policy != nil {
+			count(a.Policy.Window)
+		}
+	}
+	for _, t := range c.Targets {
+		count(t.EffectIdentityWindow, t.DedupeRetention)
+		for _, d := range t.ToolDedupeRetention {
+			count(d)
+		}
+		if t.Policy != nil {
+			count(t.Policy.Window)
+		}
+	}
+	return longest
+}
+
 var identityField = regexp.MustCompile(`^[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)*$`)
 
 func (f IdentityFields) check() error {

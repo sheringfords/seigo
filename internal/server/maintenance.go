@@ -10,6 +10,7 @@ import (
 
 	"github.com/sheringfords/seigo/internal/admission"
 	"github.com/sheringfords/seigo/internal/guard"
+	"github.com/sheringfords/seigo/internal/metrics"
 	"github.com/sheringfords/seigo/internal/notify"
 	"github.com/sheringfords/seigo/internal/store"
 	"github.com/sheringfords/seigo/internal/tx"
@@ -204,6 +205,7 @@ func (s *Server) Sweep(ctx context.Context, leadership store.Leadership) error {
 		// it every lease and approval token.
 		s.warnf("authority: %v", err)
 	}
+	s.watchDisk()
 	errs := []error{
 		s.recoverOpenRuns(sweepCtx), // first: it is what callers wait for
 		s.expireApprovals(sweepCtx),
@@ -215,7 +217,7 @@ func (s *Server) Sweep(ctx context.Context, leadership store.Leadership) error {
 		errs = append(errs, s.recoverCallbacks(sweepCtx), s.moveLegacyOutbox(sweepCtx))
 		// Drain the durable relational webhook_outbox asynchronously with bounded
 		// concurrency, exponential backoff, max retries, and TTL pruning.
-		_, err := notify.DrainOutbox(sweepCtx, s.store, s.notifyWebhook, notify.DefaultOutboxConcurrency, s.now())
+		_, err := notify.DrainOutbox(sweepCtx, s.store, s.notifyWebhook, notify.DefaultOutboxConcurrency, s.now(), s.undelivered)
 		errs = append(errs, err)
 	}
 	// Last, because receivers can be slow.
@@ -238,7 +240,7 @@ func (s *Server) recoverCallbacks(ctx context.Context) error {
 		}
 		errs = append(errs, s.sweepRow(ctx, "webhook callback of run", callback.EventID, func() error {
 			run, err := s.store.GetRunByID(ctx, callback.EventID)
-			if errors.Is(err, store.ErrNotFound) {
+			if errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrRunPruned) {
 				return nil
 			}
 			if err != nil || run.State != store.StateAwaitingApproval {
@@ -269,7 +271,7 @@ func (s *Server) moveLegacyOutbox(ctx context.Context) error {
 		if !relational {
 			// Delivery failures stay in the outbox; other recovery work still runs.
 			if err := s.deliverNotification(ctx, key, delivery); err != nil {
-				s.log.Warn("a notification is not delivered yet", "event_id", delivery.Event.ID, "error", err)
+				s.undelivered(notify.Failure{ID: key, EventID: delivery.Event.ID, Kind: delivery.Event.Kind, Attempt: 1, Err: err})
 			}
 			return nil
 		}
@@ -282,6 +284,16 @@ func (s *Server) moveLegacyOutbox(ctx context.Context) error {
 		delivery.Delivered = true // handed over
 		return s.store.UpdateKV(ctx, "server_notify_outbox", key, func([]byte, bool) ([]byte, error) { return json.Marshal(delivery) })
 	})
+}
+
+// undelivered logs and counts a notification or a callback that did not arrive.
+func (s *Server) undelivered(f notify.Failure) {
+	channel := metrics.Notification
+	if f.Callback {
+		channel = metrics.Callback
+	}
+	s.metrics.AlertFailed(channel, f.Dropped)
+	f.Log(s.log)
 }
 
 // openRunPage is how many open runs a sweep reads at a time.

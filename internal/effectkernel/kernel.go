@@ -335,6 +335,11 @@ func (k *Kernel) Submit(ctx context.Context, p *Proposal) Outcome {
 		return Outcome{Kind: Refused, Run: none, Terms: p.Call.Terms(p.Run),
 			Refusal: &admission.Refusal{Code: "operation_conflict", Detail: "the time scope of this call ended while the call was being admitted, and nothing was sent"}}
 	}
+	if left := store.PrunedRun(err); left != nil {
+		none := p.Run
+		none.ID, none.State = "", ""
+		return Outcome{Kind: Refused, Run: none, Terms: p.Call.Terms(p.Run), Refusal: admission.Pruned(left, err)}
+	}
 	if err != nil {
 		unknown := p.Run // whether the row is there, so nobody is told its ID
 		unknown.ID = ""

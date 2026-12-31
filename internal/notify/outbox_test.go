@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -51,22 +52,22 @@ func TestAsyncWebhookOutboxDeliveryRetryAndDeadLetter(t *testing.T) {
 	}
 
 	// First drain hits 502 -> schedules exponential backoff, 0 delivered.
-	delivered, err := DrainOutbox(ctx, st, wh, 4, now)
+	delivered, err := DrainOutbox(ctx, st, wh, 4, now, nil)
 	if err != nil || delivered != 0 {
 		t.Fatalf("expected 0 delivered on first attempt, got %d err=%v", delivered, err)
 	}
 	// Immediately draining before backoff elapses must not retry yet.
-	delivered, err = DrainOutbox(ctx, st, wh, 4, now.Add(time.Second))
+	delivered, err = DrainOutbox(ctx, st, wh, 4, now.Add(time.Second), nil)
 	if err != nil || delivered != 0 || calls.Load() != 1 {
 		t.Fatalf("expected backoff to defer retry, got delivered=%d calls=%d err=%v", delivered, calls.Load(), err)
 	}
 	// After backoff elapses, second drain succeeds and marks row delivered.
-	delivered, err = DrainOutbox(ctx, st, wh, 4, now.Add(5*time.Second))
+	delivered, err = DrainOutbox(ctx, st, wh, 4, now.Add(5*time.Second), nil)
 	if err != nil || delivered != 1 || calls.Load() != 2 {
 		t.Fatalf("expected 1 delivered after backoff, got delivered=%d calls=%d err=%v", delivered, calls.Load(), err)
 	}
 	// Subsequent drain has nothing left to deliver.
-	delivered, err = DrainOutbox(ctx, st, wh, 4, now.Add(10*time.Second))
+	delivered, err = DrainOutbox(ctx, st, wh, 4, now.Add(10*time.Second), nil)
 	if err != nil || delivered != 0 || calls.Load() != 2 {
 		t.Fatalf("expected 0 delivered once complete, got delivered=%d calls=%d err=%v", delivered, calls.Load(), err)
 	}
@@ -127,7 +128,7 @@ func TestOverlappingDrainsSendEachRowOnce(t *testing.T) {
 			var delivered atomic.Int64
 			for range 6 {
 				wg.Go(func() {
-					n, err := DrainOutbox(t.Context(), st, wh, 4, now)
+					n, err := DrainOutbox(t.Context(), st, wh, 4, now, nil)
 					if err != nil {
 						t.Error(err)
 					}
@@ -135,7 +136,7 @@ func TestOverlappingDrainsSendEachRowOnce(t *testing.T) {
 				})
 			}
 			wg.Wait()
-			if _, err := DrainOutbox(t.Context(), st, wh, 4, now.Add(time.Minute)); err != nil {
+			if _, err := DrainOutbox(t.Context(), st, wh, 4, now.Add(time.Minute), nil); err != nil {
 				t.Fatal(err)
 			}
 			for i := range rows {
@@ -178,10 +179,10 @@ func TestDeliveryIsRecordedWhenTheSweepStops(t *testing.T) {
 	if err := EnqueueOutbox(t.Context(), st, "e", "https://example.test/", Generic, "", ev, now); err != nil {
 		t.Fatal(err)
 	}
-	if n, err := DrainOutbox(ctx, st, wh, 4, now); n != 1 {
+	if n, err := DrainOutbox(ctx, st, wh, 4, now, nil); n != 1 {
 		t.Fatalf("%d recorded, %v", n, err)
 	}
-	if n, err := DrainOutbox(t.Context(), st, wh, 4, now.Add(time.Minute)); n != 0 || err != nil || calls.Load() != 1 {
+	if n, err := DrainOutbox(t.Context(), st, wh, 4, now.Add(time.Minute), nil); n != 0 || err != nil || calls.Load() != 1 {
 		t.Fatalf("sent again: %d, %v, %d calls", n, err, calls.Load())
 	}
 }
@@ -189,3 +190,60 @@ func TestDeliveryIsRecordedWhenTheSweepStops(t *testing.T) {
 type roundTrip func(*http.Request) (*http.Response, error)
 
 func (f roundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// Whoever runs a sweep hears of each attempt that failed, of the last one, and of what
+// ran out of time before anybody got it. A nil Report writes to the standard log.
+func TestDrainReportsWhatIsNotDelivered(t *testing.T) {
+	store.OnEachTestBackend(t, func(t *testing.T, open func() store.Backend) {
+		st := open()
+		wh, err := NewWebhook(st, []byte(strings.Repeat("o", 32)), []byte(strings.Repeat("i", 32)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusBadGateway) }))
+		defer srv.Close()
+		wh.client = srv.Client()
+		now := time.Now().UTC()
+		for _, id := range []string{"tried", "late"} {
+			ev, err := wh.Prepare(t.Context(), id, ApprovalPending, "s", time.Hour)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ev.ExpiresAt = now.Add(time.Hour)
+			due := now
+			if id == "late" { // its first attempt would be after its end
+				due, ev.ExpiresAt = now.Add(30*24*time.Hour), now.Add(time.Minute)
+			}
+			if err := EnqueueOutbox(t.Context(), st, id, srv.URL+"/hook-password", Generic, "", ev, due); err != nil {
+				t.Fatal(err)
+			}
+		}
+		got := map[string][]string{}
+		var mu sync.Mutex
+		report := func(f Failure) {
+			mu.Lock()
+			defer mu.Unlock()
+			if f.Callback || f.EventID != f.ID || f.Kind != ApprovalPending || strings.Contains(f.Err.Error(), "hook-password") {
+				t.Errorf("%+v", f)
+			}
+			got[f.ID] = append(got[f.ID], fmt.Sprintf("%d %t", f.Attempt, f.Dropped))
+		}
+		for range DefaultOutboxMaxAttempts + 3 {
+			if n, err := DrainOutbox(t.Context(), st, wh, 4, now, report); n != 0 || err != nil {
+				t.Fatal(n, err)
+			}
+			now = now.Add(outboxMaxBackoff)
+		}
+		want := []string{}
+		for i := range DefaultOutboxMaxAttempts {
+			want = append(want, fmt.Sprintf("%d %t", i+1, i+1 == DefaultOutboxMaxAttempts))
+		}
+		if !slices.Equal(got["tried"], want) || !slices.Equal(got["late"], []string{"0 true"}) {
+			t.Fatalf("%v", got)
+		}
+		// The row that was given up was reported then, so its end is not news.
+		if _, err := DrainOutbox(t.Context(), st, wh, 4, now.Add(2*time.Hour), report); err != nil || len(got["tried"]) != len(want) {
+			t.Fatalf("%v %v", got, err)
+		}
+	})
+}

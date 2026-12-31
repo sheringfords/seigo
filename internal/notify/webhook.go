@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -229,7 +230,7 @@ func (w *Webhook) Deliver(ctx context.Context, endpoint string, format Format, c
 	defer response.Body.Close()
 	_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4096))
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return errors.New("webhook endpoint did not acknowledge delivery")
+		return fmt.Errorf("webhook endpoint did not acknowledge delivery: status %d", response.StatusCode)
 	}
 	return nil
 }

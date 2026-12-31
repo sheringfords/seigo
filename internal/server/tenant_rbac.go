@@ -1,11 +1,13 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"strings"
 
+	"github.com/sheringfords/seigo/internal/feedback"
 	"github.com/sheringfords/seigo/internal/store"
 )
 
@@ -44,6 +46,32 @@ func childRun(run store.RunRecord) bool {
 	return json.Unmarshal([]byte(run.Inputs[inputIFCContext]), &adm) == nil && adm.Child
 }
 
+// runOrLeft returns a run, or what is left of one that was pruned. It is for questions
+// about whose run it is.
+func (s *Server) runOrLeft(ctx context.Context, id string) (*store.RunRecord, error) {
+	run, err := s.store.GetRunByID(ctx, id)
+	if left := store.PrunedRun(err); left != nil {
+		return left, nil
+	}
+	return run, err
+}
+
+// showPruned answers who asks for a run that was pruned, if they could see it before.
+func (s *Server) showPruned(w http.ResponseWriter, p authPrincipal, left store.RunRecord, err error) {
+	agent := p.Enforced && p.Role == RoleAgent
+	if !s.canAccessRun(p, left) || agent && left.PrincipalID != p.Principal {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "run not found"})
+		return
+	}
+	if agent {
+		// It can be a run of a child scope, whose outcome is for operators. With its key the
+		// caller gets the state.
+		writeJSON(w, http.StatusGone, map[string]any{"error": feedback.CodeRunPruned})
+		return
+	}
+	writePruned(w, http.StatusGone, left, err)
+}
+
 // loadVisibleRun fetches a run and writes 404 when it does not exist or
 // belongs to a tenant the principal may not access.
 func (s *Server) loadVisibleRun(w http.ResponseWriter, r *http.Request, p authPrincipal, id string) (*store.RunRecord, bool) {
@@ -51,6 +79,10 @@ func (s *Server) loadVisibleRun(w http.ResponseWriter, r *http.Request, p authPr
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeJSON(w, http.StatusNotFound, map[string]any{"error": "run not found"})
+			return nil, false
+		}
+		if left := store.PrunedRun(err); left != nil {
+			s.showPruned(w, p, *left, err)
 			return nil, false
 		}
 		s.internalError(w, "read the run", err, nil)

@@ -338,6 +338,10 @@ func (f *FaultyBackend) ReserveRate(ctx context.Context, l model.RateLimit, now 
 	return call2(f, "ReserveRate", l.Action, func() (int, bool, error) { return f.inner.ReserveRate(ctx, l, now) })
 }
 
+func (f *FaultyBackend) OldestUncertain(ctx context.Context) (time.Time, error) {
+	return call1(f, "OldestUncertain", "", func() (time.Time, error) { return f.inner.OldestUncertain(ctx) })
+}
+
 func (f *FaultyBackend) CountOpenUncertain(ctx context.Context, actionName string) (int, error) {
 	return call1(f, "CountOpenUncertain", actionName, func() (int, error) { return f.inner.CountOpenUncertain(ctx, actionName) })
 }

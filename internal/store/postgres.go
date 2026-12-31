@@ -168,6 +168,9 @@ INSERT INTO runs (
 	if err != nil || tag.RowsAffected() != 1 {
 		return false, err
 	}
+	if err := checkNotPruned(ctx, pgShadowTx{tx}, r.IdempotencyKey); err != nil {
+		return true, err
+	}
 	if err := insertAttributes(ctx, pgShadowTx{tx}, r); err != nil {
 		return true, err
 	}
@@ -226,6 +229,7 @@ func (p *PostgresStore) CreateRunWithEventIfNotExists(ctx context.Context, id *p
 	}
 	if !created {
 		existing, err := scanPGRun(tx.QueryRow(ctx, pgSelectRunSQL+` WHERE idempotency_key = $1`, r.IdempotencyKey))
+		existing, err = orPruned(ctx, pgShadowTx{tx}, prunedByKey, r.IdempotencyKey, existing, err)
 		if err != nil {
 			return RunRecord{}, false, err
 		}
@@ -534,11 +538,13 @@ func scanPGRunRow(row pgx.Row) (*RunRecord, error) {
 }
 
 func (p *PostgresStore) GetRunByID(ctx context.Context, id string) (*RunRecord, error) {
-	return scanPGRun(p.pool.QueryRow(ctx, pgSelectRunSQL+` WHERE id = $1`, id))
+	run, err := scanPGRun(p.pool.QueryRow(ctx, pgSelectRunSQL+` WHERE id = $1`, id))
+	return orPruned(ctx, pgShadowTx{p.pool}, prunedByID, id, run, err)
 }
 
 func (p *PostgresStore) GetRunByIdempotencyKey(ctx context.Context, key string) (*RunRecord, error) {
-	return scanPGRun(p.pool.QueryRow(ctx, pgSelectRunSQL+` WHERE idempotency_key = $1`, key))
+	run, err := scanPGRun(p.pool.QueryRow(ctx, pgSelectRunSQL+` WHERE idempotency_key = $1`, key))
+	return orPruned(ctx, pgShadowTx{p.pool}, prunedByKey, key, run, err)
 }
 
 func (p *PostgresStore) ListRuns(ctx context.Context, limit int) ([]RunRecord, error) {

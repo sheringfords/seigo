@@ -140,7 +140,7 @@ func (s *Server) handleTxCommitStep(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// A step may cite only a run the operator can see.
-	if run, err := s.store.GetRunByID(r.Context(), strings.TrimSpace(req.RunID)); err == nil && !s.canAccessRun(principal, *run) {
+	if run, err := s.runOrLeft(r.Context(), strings.TrimSpace(req.RunID)); err == nil && !s.canAccessRun(principal, *run) {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "run not found"})
 		return
 	}

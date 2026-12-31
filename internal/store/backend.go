@@ -103,6 +103,9 @@ type Backend interface {
 	// database where servers can have clocks of their own.
 	ReserveRate(ctx context.Context, l model.RateLimit, now time.Time) (used int, ok bool, err error)
 	CountOpenUncertain(ctx context.Context, actionName string) (int, error)
+	// OldestUncertain returns when the run that is UNCERTAIN for the longest time became
+	// so, and the zero time if no run is.
+	OldestUncertain(ctx context.Context) (time.Time, error)
 	AppendEvent(ctx context.Context, id *proof.Identity, ev proof.Event) (proof.Event, error)
 	// Reconcile settles an UNCERTAIN run as an operator decided. The decision is about
 	// the run as it was read: under the generation of r, and last changed at seenAt. It

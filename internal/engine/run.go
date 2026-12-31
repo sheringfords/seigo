@@ -185,6 +185,9 @@ func (s *actionSurface) Render(ctx context.Context, out effectkernel.Outcome) {
 		if out.Err != nil {
 			s.err = errors.Join(s.err, out.Err)
 		}
+		if out.Refusal.Code == feedback.CodeRunPruned {
+			s.err = out.Refusal.Cause
+		}
 		if out.Refusal.Code == feedback.CodeSagaUndone {
 			s.err = fmt.Errorf("%w: run %s", store.ErrKeyClosed, run.ID)
 		}

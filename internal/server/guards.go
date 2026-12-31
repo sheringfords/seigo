@@ -112,7 +112,7 @@ func (s *Server) buildGuardRequest(r *http.Request, principal authPrincipal, act
 	// Lineage stays inside a tenant: a quarantine follows it.
 	parentRunID := strings.TrimSpace(r.Header.Get("X-Seigo-Parent-Run-Id"))
 	if parentRunID != "" && principal.Enforced && s.store != nil {
-		parent, err := s.store.GetRunByID(r.Context(), parentRunID)
+		parent, err := s.runOrLeft(r.Context(), parentRunID)
 		if err != nil && !errors.Is(err, store.ErrNotFound) {
 			return guard.Request{}, fmt.Errorf("X-Seigo-Parent-Run-Id: %w", err)
 		}

@@ -10,6 +10,7 @@ import (
 
 	"github.com/sheringfords/seigo/internal/admission"
 	"github.com/sheringfords/seigo/internal/config"
+	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/store"
 )
 
@@ -315,5 +316,43 @@ func TestOpenRunIsFoundWithoutItsIdentity(t *testing.T) {
 		if got, err := w.resolve("b", 1); !errors.Is(err, admission.ErrIntentKeyRequired) {
 			t.Errorf("a new call: %+v, %v", got, err)
 		}
+	})
+}
+
+// A run that was pruned is over, so its scope can end. Within its window, and for whoever
+// asks for a later occurrence, its key answers no call and is no new one.
+func TestPrunedRunIsNoNewIntent(t *testing.T) {
+	onEach(t, func(w *intents) {
+		id, _, err := proof.LoadOrCreateIdentity(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		at := w.now.Add(-50 * time.Hour).UTC().Format(time.RFC3339Nano)
+		for _, name := range []string{"a", "b"} {
+			r := store.RunRecord{ID: name, ActionName: "pay", IdempotencyKey: name + "/1/1", InputHash: "h", State: store.StateVerified, CreatedAt: at, UpdatedAt: at}
+			if _, _, err := w.be.CreateRunWithEventIfNotExists(t.Context(), id, r, store.AdmittedEvent(r, "test")); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := store.PruneTestRuns(t.Context(), w.be, id, w.now, "a", "b"); err != nil {
+			t.Fatal(err)
+		}
+		pruned := func(what string, occurrence int) {
+			t.Helper()
+			if got, err := w.resolve("a", occurrence); !errors.Is(err, store.ErrRunPruned) {
+				t.Errorf("%s: %+v %v", what, got, err)
+			}
+		}
+		w.id.Window = 100 * time.Hour
+		pruned("within a window that got longer", 1)
+		pruned("the occurrence after it", 2)
+		w.id.Fields = nil
+		pruned("without a declared identity", 1)
+		w.id.Window = time.Hour
+		if _, err := w.resolve("a", 1); !errors.Is(err, admission.ErrIntentKeyRequired) {
+			t.Errorf("without a declared identity, after the window: %v", err)
+		}
+		w.id.Fields = []string{"order"}
+		w.is("after the window", "a", 1, "a/2/1", "")
 	})
 }

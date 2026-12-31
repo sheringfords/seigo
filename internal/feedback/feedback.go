@@ -91,6 +91,8 @@ const (
 	// CodeClaimRefused is for a call that was ended because its single-use claim
 	// was not good any more when it was about to be sent.
 	CodeClaimRefused = "dispatch_claim_refused"
+	// CodeRunPruned is for a call whose key belongs to a run that was archived.
+	CodeRunPruned = "run_pruned"
 	// CodeSagaUndone is for a call that is a step of a saga that is being undone.
 	CodeSagaUndone = "saga_undone"
 	// CodeDeadlinePassed is for a call that was not sent before its total deadline.
@@ -166,9 +168,11 @@ var codes = map[string]entry{
 	CodeRuleDenied:       {ChooseOtherApproach, "A rule that people made after an earlier mistake forbids this call. " + sayOther},
 	CodeRulesUnavailable: {RetrySame, "Seigo could not read its rules. Nothing was sent. " + sayAgain},
 	CodeRulesLost:        {ChooseOtherApproach, "Seigo could not read its rules and ended this call. Nothing was sent. Tell the user."},
-	CodeSagaUndone:       {ChooseOtherApproach, "This call belongs to a transaction that is being undone. Nothing was sent. Do not repeat it. Tell the user."},
-	CodeDeadlinePassed:   {ChooseOtherApproach, "The time for this call is over and it was ended. Nothing was sent. Do not repeat it. Tell the user."},
-	CodeTooEarly:         {RetrySame, "The call came in TLS early data and was not taken. Nothing was sent. " + sayAgain},
+	CodeRunPruned: {ChooseOtherApproach, "The run of this operation key is over, and its records were moved to an archive. Nothing was sent now. The state says how it ended. " +
+		"Do not send the call under another key to get its answer. Tell the user."},
+	CodeSagaUndone:     {ChooseOtherApproach, "This call belongs to a transaction that is being undone. Nothing was sent. Do not repeat it. Tell the user."},
+	CodeDeadlinePassed: {ChooseOtherApproach, "The time for this call is over and it was ended. Nothing was sent. Do not repeat it. Tell the user."},
+	CodeTooEarly:       {RetrySame, "The call came in TLS early data and was not taken. Nothing was sent. " + sayAgain},
 	CodeUpstreamLimited: {RetrySame, "The target asked for a pause, and whether the call took effect is not known yet. Wait for the time in retry_after_ms, then send exactly the same call again. " +
 		"Do not change it or send others in its place. Seigo does not run it twice."},
 	CodeLeaseLost:    {OutcomeUnknown, "This worker has lost its claim on the run. Stop the work. What it did so far may have taken effect. Do not repeat it in any form. Tell the user."},

@@ -115,6 +115,22 @@ func epochLog(ctx context.Context, be Backend, create, fresh bool) (epochState, 
 	}
 }
 
+// ReadEpoch returns a stored epoch with the hashes of its events.
+func ReadEpoch(ctx context.Context, be Backend, scope string, n uint64) (proof.BundledEpoch, error) {
+	e, err := getEpoch(ctx, be, scope, n)
+	if err == nil && e == nil {
+		err = fmt.Errorf("%w (epoch %d is gone)", ErrEpochLog, n)
+	}
+	if err != nil {
+		return proof.BundledEpoch{}, err
+	}
+	out := proof.BundledEpoch{Record: e.Record}
+	for _, h := range e.leaves() {
+		out.Leaves = append(out.Leaves, hex.EncodeToString(h))
+	}
+	return out, nil
+}
+
 // NewEpochLog starts a new log, from the first event. The old one ends.
 func NewEpochLog(ctx context.Context, be Backend) error {
 	_, _, err := epochLog(ctx, be, true, true)
@@ -207,16 +223,24 @@ func CheckEpoch(ctx context.Context, be Backend, n uint64) (rec proof.AnchorReco
 	return e.Record, st.Scope, err
 }
 
-// checkCursor checks that the event at c is still the one with this hash.
-func checkCursor(ctx context.Context, be eventReader, c EventCursor, hash string) error {
+// checkCursor checks that the event at c is still the one with this hash, or that it was
+// pruned.
+func checkCursor(ctx context.Context, be Backend, c EventCursor, hash string) error {
 	at, err := be.ListEventsSince(ctx, EventCursor{c.XID, c.ID - 1}, 1)
 	if err != nil {
 		return err
 	}
-	if len(at) == 0 || at[0].Cursor != c || at[0].Event.EventHash != hash {
-		return ErrEpochLog
+	if len(at) > 0 && at[0].Cursor == c {
+		if at[0].Event.EventHash != hash {
+			return ErrEpochLog
+		}
+		return nil
 	}
-	return nil
+	_, pruned, err := be.GetKV(ctx, prunedEnds, hash)
+	if err == nil && !pruned {
+		err = ErrEpochLog
+	}
+	return err
 }
 
 // AnchoredEpochs returns the epochs after a number, in their order.

@@ -780,21 +780,3 @@ func (s *Store) EnqueueWebhookOutbox(ctx context.Context, row OutboxRow) error {
 		return err
 	})
 }
-
-func (s *Store) PruneWebhookOutbox(ctx context.Context, nowUTC string) (int64, error) {
-	if err := fixedTimes(&nowUTC); err != nil {
-		return 0, err
-	}
-	var deleted int64
-	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
-		res, err := conn.ExecContext(ctx, `
-			DELETE FROM webhook_outbox
-			WHERE expires_at <= ?`, nowUTC)
-		if err != nil {
-			return err
-		}
-		deleted, err = res.RowsAffected()
-		return err
-	})
-	return deleted, err
-}

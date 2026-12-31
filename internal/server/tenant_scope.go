@@ -141,7 +141,7 @@ func (s *Server) canActOnRunID(ctx context.Context, p authPrincipal, id string) 
 	if !p.Enforced || s.isGlobalOperator(p) {
 		return true, nil
 	}
-	run, err := s.store.GetRunByID(ctx, id)
+	run, err := s.runOrLeft(ctx, id)
 	if errors.Is(err, store.ErrNotFound) {
 		return false, nil
 	}
@@ -183,7 +183,7 @@ func (s *Server) resolveQuarantine(ctx context.Context, p authPrincipal, target 
 		return airlock.KindAll, target, nil
 	}
 	if !isTx {
-		_, err := s.store.GetRunByID(ctx, target)
+		_, err := s.runOrLeft(ctx, target)
 		if err == nil {
 			ok, err := s.canActOnRunID(ctx, p, target)
 			if err == nil && !ok {
@@ -229,7 +229,7 @@ func (s *Server) resolveQuarantine(ctx context.Context, p authPrincipal, target 
 // canSeeQuarantine reports whether p may see that id, a run or transaction,
 // is quarantined.
 func (s *Server) canSeeQuarantine(ctx context.Context, p authPrincipal, id string) (bool, error) {
-	run, err := s.store.GetRunByID(ctx, id)
+	run, err := s.runOrLeft(ctx, id)
 	switch {
 	case err == nil:
 		return s.canAccessRun(p, *run), nil
