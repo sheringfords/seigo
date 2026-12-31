@@ -3,6 +3,7 @@ package notify
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -15,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sheringfords/seigo/internal/logging"
 	"github.com/sheringfords/seigo/internal/store"
 )
 
@@ -193,6 +195,31 @@ func (f roundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f
 
 // Whoever runs a sweep hears of each attempt that failed, of the last one, and of what
 // ran out of time before anybody got it. A nil Report writes to the standard log.
+// Each failed attempt is an error, also when another one follows.
+func TestFailuresAreErrors(t *testing.T) {
+	for _, f := range []Failure{{}, {Dropped: true}, {Callback: true}, {Callback: true, Dropped: true}} {
+		var log strings.Builder
+		l, err := logging.New(&log, "json")
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.ID, f.Err = "n-1", errors.New("status 502")
+		f.Log(l)
+		what, next := "a notification was not delivered", "it is sent again later"
+		if f.Callback {
+			what = "a callback was not delivered"
+		}
+		if f.Dropped {
+			next = "it is not sent again"
+		}
+		for _, want := range []string{`"level":"ERROR"`, what, next, "status 502"} {
+			if !strings.Contains(log.String(), want) {
+				t.Errorf("%+v: no %s in %s", f, want, log.String())
+			}
+		}
+	}
+}
+
 func TestDrainReportsWhatIsNotDelivered(t *testing.T) {
 	store.OnEachTestBackend(t, func(t *testing.T, open func() store.Backend) {
 		st := open()

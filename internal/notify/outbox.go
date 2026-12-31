@@ -100,15 +100,15 @@ func (r Report) tell(row store.OutboxRow, dropped bool, err error) {
 
 // Log writes f as one record.
 func (f Failure) Log(l *slog.Logger) {
-	what, level := "a notification was not delivered", slog.LevelWarn
+	what := "a notification was not delivered"
 	if f.Callback {
 		what = "a callback was not delivered"
 	}
 	next := "it is sent again later"
 	if f.Dropped {
-		level, next = slog.LevelError, "it is not sent again"
+		next = "it is not sent again"
 	}
-	l.Log(context.Background(), level, what, "id", f.ID, "event_id", f.EventID, "kind", f.Kind, "attempt", f.Attempt, "next", next, "error", f.Err)
+	l.Error(what, "id", f.ID, "event_id", f.EventID, "kind", f.Kind, "attempt", f.Attempt, "next", next, "error", f.Err)
 }
 
 // pruneOutbox deletes what is past its expiry, and reports what nobody received.

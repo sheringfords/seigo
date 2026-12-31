@@ -121,23 +121,49 @@ func TestEveryLostAlertIsLoggedAndCounted(t *testing.T) {
 
 // A process that ends while an alert is on its way says so.
 func TestFlushSaysWhatItGivesUp(t *testing.T) {
-	hang := make(chan struct{})
-	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+	hang, ended := make(chan struct{}), make(chan struct{}, 2)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		<-hang
+		w.WriteHeader(http.StatusInternalServerError)
+		ended <- struct{}{}
 	}))
 	defer srv.Close()
-	defer close(hang)
 	var log lockedBuffer
 	logger, err := logging.New(&log, "json")
 	if err != nil {
 		t.Fatal(err)
 	}
 	n := alert.New(srv.URL)
-	n.Log = logger
-	n.Emit(alert.Payload{Event: "uncertain"})
-	n.Emit(alert.Payload{Event: "uncertain"})
-	n.Flush(100 * time.Millisecond)
-	if !strings.Contains(log.String(), `"alerts":2`) {
-		t.Error(log.String())
+	n.Log, n.Metrics = logger, metrics.New()
+	n.Timeout, n.Client = time.Minute, &http.Client{}
+	n.Emit(alert.Payload{Event: "uncertain", RunID: "run-1"})
+	n.Emit(alert.Payload{Event: "uncertain", RunID: "run-2"})
+	check := func(when string) {
+		t.Helper()
+		text := log.String()
+		if strings.Count(text, "\n") != 2 || strings.Count(text, `"level":"ERROR"`) != 2 || strings.Count(text, "the process ended before") != 2 ||
+			!strings.Contains(text, "run-1") || !strings.Contains(text, "run-2") {
+			t.Errorf("%s: %s", when, text)
+		}
+		var b strings.Builder
+		if err := n.Metrics.Write(&b, metrics.Now{}); err != nil {
+			t.Fatal(err)
+		}
+		for _, line := range []string{`seigo_alert_failures_total{channel="webhook"} 2`, `seigo_alerts_dropped_total{channel="webhook"} 2`} {
+			if !strings.Contains(b.String(), line+"\n") {
+				t.Errorf("%s: no %s", when, line)
+			}
+		}
 	}
+	n.Flush(100 * time.Millisecond)
+	check("after the flush")
+	n.Flush(time.Millisecond)
+	check("after another flush")
+
+	// Their answers come after all, and are failures of the same alerts.
+	close(hang)
+	<-ended
+	<-ended
+	n.Flush(10 * time.Second)
+	check("after the answers")
 }

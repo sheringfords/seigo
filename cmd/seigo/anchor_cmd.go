@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"slices"
 	"time"
@@ -149,26 +150,26 @@ func newAnchors(stateDir string, id *proof.Identity, file, target string) ([]not
 }
 
 // runAnchors publishes to the anchors until ctx ends, and once more then. An anchor
-// that does not answer holds back nothing else.
-func runAnchors(ctx context.Context, be store.Backend, id *proof.Identity, anchors []notify.Anchor, every time.Duration, warnings io.Writer, count *metrics.Registry) {
-	publish := func(ctx context.Context) {
+// that does not answer holds back nothing else. Each failure is logged and counted.
+func runAnchors(ctx context.Context, be store.Backend, id *proof.Identity, anchors []notify.Anchor, every time.Duration, log *slog.Logger, count *metrics.Registry) {
+	publish := func(ctx context.Context, last bool) {
 		for _, a := range anchors {
-			if _, err := notify.PublishAnchors(ctx, be, id, a, time.Now()); err != nil && ctx.Err() == nil {
+			if _, err := notify.PublishAnchors(ctx, be, id, a, time.Now()); err != nil && (last || ctx.Err() == nil) { // what a stop cuts off is tried once more
 				count.AlertFailed(metrics.Anchor, false)
-				fmt.Fprintf(warnings, "warning: new events are not anchored: %v\n", err)
+				log.Error("new events are not anchored", "anchor", a.Name(), "error", err)
 			}
 		}
 	}
 	tick := time.NewTicker(every)
 	defer tick.Stop()
 	for {
-		publish(ctx)
+		publish(ctx, false)
 		select {
 		case <-tick.C:
 		case <-ctx.Done():
 			last, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 			defer cancel()
-			publish(last)
+			publish(last, true)
 			return
 		}
 	}

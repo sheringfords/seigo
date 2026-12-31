@@ -7,12 +7,13 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -45,7 +46,8 @@ type Notifier struct {
 	Metrics *metrics.Registry // nil: not counted
 
 	wg      sync.WaitGroup
-	pending atomic.Int64
+	mu      sync.Mutex
+	pending map[*Payload]bool // on their way; whoever takes one out says what became of it
 }
 
 // New resolves the webhook URL from explicitFlag or SEIGO_WEBHOOK_URL.
@@ -99,30 +101,46 @@ func (n *Notifier) Emit(p Payload) {
 		client = &http.Client{Timeout: timeout, CheckRedirect: keepPost}
 	}
 
-	n.wg.Add(1)
-	n.pending.Add(1)
-	go func() {
-		defer n.wg.Done()
-		defer n.pending.Add(-1)
-		ctx, cancel := context.WithTimeout(context.Background(), timeout)
-		defer cancel()
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, n.URL, bytes.NewReader(body))
-		if err != nil {
-			n.failed(p, errors.New("the webhook URL cannot be used"))
-			return
-		}
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("User-Agent", "seigo-webhook")
-		resp, err := client.Do(req)
-		if err != nil {
-			n.failed(p, reason(err))
-			return
-		}
-		_ = resp.Body.Close()
-		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			n.failed(p, fmt.Errorf("the webhook answered with status %d", resp.StatusCode))
-		}
-	}()
+	n.mu.Lock()
+	if n.pending == nil {
+		n.pending = map[*Payload]bool{}
+	}
+	n.pending[&p] = true
+	n.mu.Unlock()
+	n.wg.Go(func() {
+		n.done(&p, n.send(client, timeout, body))
+	})
+}
+
+func (n *Notifier) send(client *http.Client, timeout time.Duration, body []byte) error {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, n.URL, bytes.NewReader(body))
+	if err != nil {
+		return errors.New("the webhook URL cannot be used")
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("User-Agent", "seigo-webhook")
+	resp, err := client.Do(req)
+	if err != nil {
+		return reason(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("the webhook answered with status %d", resp.StatusCode)
+	}
+	return nil
+}
+
+// done ends an alert once. Flush can have given it up before its answer came.
+func (n *Notifier) done(p *Payload, err error) {
+	n.mu.Lock()
+	mine := n.pending[p]
+	delete(n.pending, p)
+	n.mu.Unlock()
+	if mine && err != nil {
+		n.failed(*p, err)
+	}
 }
 
 func (n *Notifier) failed(p Payload, err error) {
@@ -147,6 +165,7 @@ func reason(err error) error {
 }
 
 // Flush waits up to maxWait for in-flight asynchronous alerts to finish before process exit.
+// Those that did not finish count as lost.
 func (n *Notifier) Flush(maxWait time.Duration) {
 	if n == nil {
 		return
@@ -162,6 +181,11 @@ func (n *Notifier) Flush(maxWait time.Duration) {
 	case <-done:
 	case <-timer.C:
 		// The process ends, and nobody else sends them.
-		logging.Or(n.Log).Error("alerts were not delivered before the process ended", "alerts", n.pending.Load())
+		n.mu.Lock()
+		left := slices.Collect(maps.Keys(n.pending))
+		n.mu.Unlock()
+		for _, p := range left {
+			n.done(p, errors.New("the process ended before the webhook answered"))
+		}
 	}
 }

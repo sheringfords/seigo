@@ -1574,7 +1574,7 @@ func cmdServe(args []string) int {
 		anchorsDone := make(chan struct{})
 		go func() {
 			defer close(anchorsDone)
-			runAnchors(anchorCtx, be, id, anchors, *anchorEvery, logging.Lines(logger), registry)
+			runAnchors(anchorCtx, be, id, anchors, *anchorEvery, logger, registry)
 		}()
 		defer func() { // after the last calls have ended
 			cancelAnchors()
