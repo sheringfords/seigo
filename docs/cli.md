@@ -72,6 +72,7 @@ your server listens there, pass `--server http://127.0.0.1:8787`.
 | Shadow receipt | one `--key` | `seigo shadow check-receipt` |
 | Execution receipt | `--key` or `--key-history`. `--require-terminal` refuses a run that has not ended. It needs the receipt: with an ID, or with other evidence, the command ends with exit code 2 | `seigo receipt verify` |
 | [Anchor log](keys-and-anchors.md) | `--key` or `--key-history` | `seigo anchor check` |
+| [Epoch bundle](keys-and-anchors.md#move-old-runs-to-bundles) | `--key` or `--key-history`. With `--anchor` also that its epochs are those of the log | |
 | [Probe pack](probe-packs.md) | nothing. `seigo probe verify --attest` also signs it | `seigo probe verify` |
 
 What a file says it is decides only which check runs, and each check verifies the file by itself.
@@ -97,7 +98,7 @@ seigo doctor [--state <dir>] [--remote --server <url>] [--verify-first-op]
 seigo policy test [--json] <policy.yaml> <fixtures.json>
 seigo config explain [--json | --yaml] [<file>] | seigo config check [<file>]
 seigo target verify-idempotency <target> (--tool <name> | --path </path>) --allow-effects [--read-tool <name> | --read-path </path>] [-- <server command>]
-seigo serve [--listen 127.0.0.1:7700] [--state <dir>] [--dsn postgres://...] [--tls-cert <pem> --tls-key <pem> [--mtls-client-ca <pem>]] [--trust-upstream-tls] [--insecure-local-dev] [--agent-uid <uid|name>] [--webhook <url>] [--allow-shell-actions] [--allow-local-shadow-verify] [--appa-default-budget-bits 64] [--authority-checkpoint <file>] [--rotate-incarnation] [--unsafe-allow-fsync-off] [--drain-timeout 15s] [--log-format text|json] [--anchor-file <log>] [--anchor-url <https://...>] [--anchor-interval 5m]
+seigo serve [--listen 127.0.0.1:7700] [--state <dir>] [--dsn postgres://...] [--tls-cert <pem> --tls-key <pem> [--mtls-client-ca <pem>]] [--trust-upstream-tls] [--insecure-local-dev] [--agent-uid <uid|name>] [--webhook <url>] [--allow-shell-actions] [--allow-local-shadow-verify] [--appa-default-budget-bits 64] [--authority-checkpoint <file>] [--rotate-incarnation] [--unsafe-allow-fsync-off] [--drain-timeout 15s] [--log-format text|json] [--anchor-file <log>] [--anchor-url <https://...>] [--anchor-interval 5m] [--min-free-disk-mib 1024]
 seigo proxy [--scope <name>] [--state <dir>] [--policy-default deny|require_approval|allow] [--principal <name>] [--session-id <id> --epoch <n>] -- <mcp-cmd> [args...]
 seigo wrap <claude|codex|cursor|generic> [--scope <name>] [--policy-default deny|require_approval|allow] -- <mcp-cmd> [args...]
 seigo verifier <keygen|serve|enroll|revoke|check-sandbox> [flags]
@@ -109,6 +110,8 @@ seigo proof <run-id> | seigo receipt verify <receipt.json> --trusted-key <pub.pe
 seigo witness export --run <run-id> [--session <id>] [--format standalone|in-toto] [--out <file>] | seigo witness verify <file> --key <key_id>=<base64> [--mod-proof]
 seigo key <show|history|rotate> [--state <dir>] | seigo key encrypt --passphrase-file <file> | seigo key compromised <key-id> --at <time> [--anchor <log>]
 seigo anchor publish [--file <log>] [--url <https://...>] [--new-log] | seigo anchor prove <run-id> | seigo anchor check <log>... --key-history <keys.json>
+seigo anchor export --file <log> --out <dir> [--older-than 720h] [--config <seigo.yaml>] [--state <dir>] [--dsn <dsn>]
+seigo anchor prune <bundle>... --file <log> [--older-than 720h] [--dry-run] [--config <seigo.yaml>] [--state <dir>] [--dsn <dsn>]
 seigo probe verify <pack.yaml> [--json] [--attest <file>] [--state <dir>]
 seigo quarantine <agent-or-run-id> [--tx <tx-id>] [--reason "..."]
 seigo codemode serve --server <url> [--listen <addr>]
@@ -118,6 +121,9 @@ seigo evidence <keygen|sign> [flags]
 
 - `seigo key` shows, encrypts and changes the signing key, and marks one that was stolen. `seigo anchor` keeps the signed roots of the
   log outside of the server. See [signing keys and anchors](keys-and-anchors.md).
+- `seigo anchor export` copies runs that are over into signed bundles and deletes nothing. `seigo anchor prune` checks a bundle against the anchor log and
+  then deletes its runs from the store. Both need the `seigo.yaml` of the servers. See [move old runs to bundles](operations.md#move-old-runs-to-bundles).
+- `seigo serve --min-free-disk-mib` sets the free space that the disk of the state directory needs. 0 turns the check off. See [disk space](operations.md#disk-space).
 - `seigo verify --merkle` and `--anchor` need `--key` or `--key-history`. The key inside a file proves nothing about who signed it.
 - `seigo config check` also names the targets that take writes and declare no `effect_identity`. A call to them needs a key of its own.
   See [which write is which](config-v2.md#which-write-is-which).

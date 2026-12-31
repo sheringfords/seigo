@@ -4,7 +4,7 @@
 
 **Check these before you upgrade:**
 
-1. **The database gets schema version 24.** Upgrade all servers that share a database together. An older program refuses
+1. **The database gets schema version 25.** Upgrade all servers that share a database together. An older program refuses
    the database afterwards, so make a backup first.
 2. **`seigo inference serve` no longer believes `fast_fenced` from everybody.** Set `SEIGO_PRIORITY_TOKEN` (at least 32
    characters) and let the harness send it in `X-Seigo-Priority-Token`. Without it, such a turn gets the default
@@ -113,9 +113,14 @@
     only if `absent_status` names it.
 42. **`seigo reconcile` and `POST /v1/runs/{id}/reconcile` do not settle a run that has changed** since it was read. The route answers `409 run_changed`.
     With `--generation`, or `dispatch_generation` and `updated_at` in the body, the decision is about the attempt that you looked at.
+43. **`/v1/health` says `degraded` when the disk of the state directory has less than 1 GiB free**, still with a `200`. With SQLite and less than 128 MiB it is
+    a `503`. A load balancer then takes the server away before writes fail. Set another limit with `seigo serve --min-free-disk-mib`, or 0 for none. See
+    [operations](docs/operations.md#disk-space).
 
 ### Fixed
 
+- An alert to `--webhook` that was not delivered left no trace. Each failure is logged and counted now, as are those of notifications, callbacks and the
+  anchor. A redirect counts as a failure, because the body would be lost.
 - A decision of an operator could settle a newer attempt than the one that they had looked at.
 - The policy cut `\v`, `\f` and Unicode spaces around a body, which JSON does not allow and a target does not cut. Such a JSON body is refused now, and in a form
   the rules see the character.
@@ -186,6 +191,7 @@
   `seigo admin --help`. Every command from before still works under its old name.
 - `seigo proxy` and `seigo wrap` are kept for older setups, and say so on stderr. `seigo connect --stdio` with `seigo serve` is the way to connect
   an agent that speaks stdio.
+- The README and the security model say for each path how often a write can reach its target, and what each check models and assumes.
 - The README is shorter. Its details are in [Shadow Production](docs/shadow-production.md), [benchmarks](docs/benchmarks.md),
   [the roadmap](docs/roadmap.md), [the security model](docs/security-model.md) and [operations](docs/operations.md).
 - Counts of runs and rate limits read no list and no `COUNT(*)`. The circuit breaker takes a lock for each scope that it limits, in
@@ -197,6 +203,12 @@
 
 ### Added
 
+- **Old runs can leave the store.** `seigo anchor export` writes runs that are over into signed epoch bundles, which `seigo verify` checks offline, and
+  `seigo anchor prune` deletes them after it has checked the bundle against the anchor log. Open runs, leases and every window of `seigo.yaml` are respected, and the key of a
+  pruned run stays used for good: `409 run_pruned`. See [move old runs to bundles](docs/operations.md#move-old-runs-to-bundles).
+- Metrics for the age of the oldest unknown outcome, for alerts that failed or were dropped, and for the free disk space.
+- The simulation has targets that apply a write and then fail in eleven ways, and probes that say the opposite of the truth. A test kills the real program in
+  the middle of a call, on both databases. See evidence §2.43.
 - **`GET /metrics`** in OpenMetrics 1.0: latency of the gate, runs by outcome, open unknown outcomes, audit gaps, calls that wait for a lock, lost dispatch leases and
   probes. It always needs a token, of an operator or the one in `SEIGO_METRICS_TOKEN`, which opens nothing else. See [metrics](docs/operations.md#metrics).
 - **Structured logs** (`seigo serve --log-format json`). A filter takes tokens, passwords and the secrets of the server out of each record.

@@ -1,6 +1,6 @@
 # Seigo
 
-**A deterministic transaction, rehearsal and proof engine for autonomous agents:** each write is decided by fixed rules, tried on copies of production, sent once, and signed so that anybody can check it offline.
+**A deterministic transaction, rehearsal and proof engine for autonomous agents:** each write is decided by fixed rules, tried on copies of production, sent under one key, and signed so that anybody can check it offline.
 
 [![CI](https://github.com/sheringfords/seigo/actions/workflows/ci.yml/badge.svg)](https://github.com/sheringfords/seigo/actions/workflows/ci.yml)
 [![TLC](https://github.com/sheringfords/seigo/actions/workflows/tlc.yml/badge.svg)](https://github.com/sheringfords/seigo/actions/workflows/tlc.yml)
@@ -14,7 +14,7 @@
 
 Agents retry blindly, race each other, and follow instructions in the text that they read. Seigo is one Go program between them and your APIs, databases and Git repositories. No language model takes part in its decisions.
 
-![Agents send every write through the Seigo runtime. Seigo refuses it, holds it for approval, dispatches it once, or rehearses it in Shadow Production before a steward promotes it.](docs/architecture.svg)
+![Agents send every write through the Seigo runtime. Seigo refuses it, holds it for approval, dispatches it under one claim, or rehearses it in Shadow Production before a steward promotes it.](docs/architecture.svg)
 
 An agent sends a payment, and the connection drops before the answer arrives. Did it go through?
 
@@ -51,19 +51,30 @@ seigo verify <id>
 
 | Guarantee | How |
 | :--- | :--- |
-| **No double writes** | Seigo records a write before it sends it. A caller gives each write a key, or you name [the parameters that identify it](docs/config-v2.md#which-write-is-which). A repeat is not sent again: it gets the recorded answer, or is told that it is a duplicate. If the answer was lost, a read-only probe or an operator settles the run first. |
+| **No blind repeats** | Seigo records a write under its key before it sends it. A caller gives the key, or you name [the parameters that identify a write](docs/config-v2.md#which-write-is-which). A repeat gets the recorded answer, or is told that it is a duplicate. If the answer was lost, a read-only probe or an operator settles the run first. |
 | **No secrets on agents** | Credentials stay on the server. Seigo adds them to a call after every check has passed. |
 | **Rehearse before production** | An agent works on copies of your code, database and APIs. A steward promotes exactly what was verified ([Shadow Production](docs/shadow-production.md), experimental). |
 | **Offline-verifiable proof** | Each step is in a signed hash chain. `seigo verify` needs the file and a public key, and no server. |
 
+What this means for the number of writes depends on the path:
+
+| Path | What Seigo does | What it needs from you or the target |
+| :--- | :--- | :--- |
+| REST, `/proxy/<target>/...` | Sends at most once for each key in one store | Exactly once needs a target that honors `Idempotency-Key`, within the time that it remembers keys, or a probe driver that tells the truth |
+| MCP, `/mcp/<target>` | The same. A server on stdio sees no header | For `effect: idempotent` the tool takes the key as part of the call, and you declare that with `mcp_idempotency: {supported: true}` |
+| [Effects API](docs/effects-api.md) and `Do` in the SDKs | Gives one claim at a time and records what the worker reports | Seigo enforces nothing here while the worker holds the credential of the target |
+| [Shadow promotion](docs/shadow-production.md) | Goes forward only, and can be resumed | It is not atomic across code, database and APIs. A receipt can say `complete: false` |
+
+A target that you declare `idempotent` can get the same key more than once. So can one with `allow_timed_absent_retry`, after a probe found nothing.
+
 ## How it is verified
 
-| Method | Result |
-| :--- | :--- |
-| TLA+ model checking | 11,374,825 states of the kernel model and 0 violations, within small bounds. The [latest changes of the model](docs/conformance/evidence-v1.0.md#242-intent-keys-errors-of-targets-and-decisions-about-what-was-seen) have not been checked with TLC yet |
-| Crash simulation | 5,000 schedules with killed processes and swarms, 0 violations |
-| Mutation tests | 1,429 deliberate bugs, each caught by a test |
-| Policy decision | 1.6 us for 8 rules, without an allocation ([benchmarks](docs/benchmarks.md)) |
+| Method | Result | What is modeled, and what is assumed |
+| :--- | :--- | :--- |
+| TLA+ model checking | 11,374,825 states of the kernel model, 0 violations | Modeled: 2 runs, 2 workers, 1 retry, crashes, lost and late answers. Assumed: the store commits all or nothing, and probes and declared targets keep their word. TLC has not run on the [latest changes](docs/conformance/evidence-v1.0.md#242-intent-keys-errors-of-targets-and-decisions-about-what-was-seen) |
+| Crash simulation | 5,000 schedules, 0 violations | Modeled: stops at commits of SQLite, a network that loses and delays, swarms. Assumed: the disk keeps what it confirmed. [Other runs](docs/conformance/evidence-v1.0.md#243-pruning-alerts-and-targets-that-fail) have failing targets and false probes |
+| Mutation tests | 1,485 deliberate bugs, each caught by a test | It shows that the tests notice these bugs, and no others |
+| Policy decision | 1.6 us for 8 rules, without an allocation ([benchmarks](docs/benchmarks.md)) | One machine |
 
 The models prove neither larger systems nor the Go code. [The evidence file](docs/conformance/evidence-v1.0.md) names every test and what it does not cover.
 

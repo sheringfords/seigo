@@ -21,6 +21,19 @@ script runs in `.github/workflows/tlc.yml` on GitHub.
 three rows of the kernel, its negative controls and its 13 traces are therefore about the text before §2.41. What there is for
 the new text is the Go mirror, and it is no substitute for TLC. Run `scripts/check_tlc.sh` before a release.
 
+**What "no error" means here.** Each result below holds for the bounds in its row, and under these assumptions. TLC checks none of them:
+
+| Modeled | Assumed |
+|---|---|
+| Runs, workers and retries up to the bound. Every order of their steps | Larger numbers bring nothing new. That is usual, and not proved |
+| A process that stops at any step, and leases that end at any time | A step of the spec is one transaction of the store. The store commits all of it or nothing, and keeps it |
+| Answers that are lost, late, or an error after the effect | A target declared `atomic_errors` changed nothing when it answers with an error. A target declared `idempotent` keeps each key for its `dedupe_retention` |
+| Probes that see an effect too late, or say nothing | A probe does not say the opposite of the truth. After the timeout and 5 seconds a request no longer arrives |
+| Approvals, revocations and quarantine as single facts | The policy, the parsers and the operator give the right fact. Signatures cannot be forged |
+
+The specs are not the Go code. The Go tables, the traces of §2.27 and the mirror compare the two, for the runs that they saw. The model has no pruning
+(§2.43): there a run is over and stays.
+
 | Claim | Evidence | Status |
 |---|---|---|
 | Run state machine safety (`spec/SeigoKernel.tla` before §2.41, SHA-256 `0eb848fb…73fb641d`; cfg `78797c0b…8a31dd9d`) | TLC over `spec/SeigoKernel.cfg` (2 runs, 2 workers, MaxRetries 1, RateLimit 2, MaxGen 3, DedupeRuns {r2}, Steps {s1, s2}, which are interchangeable) | **TLC: 11,374,825 distinct states, no error** (14 invariants, 3 action properties, deadlock check on). The Go mirror counted the same number with `SEIGO_MODEL_FULL=1`. |
@@ -107,6 +120,14 @@ CONFIRMED_ABSENT without looking). The test checks four things:
 3. `dst.Shrink` reduces the fault set to a 1-minimal schedule that still
    fails, twice;
 4. the unmodified kernel passes the same minimal schedule with healing.
+
+"0 violations" of `make sim` and of the DST tests means: no oracle of [RFC-005](../rfcs/RFC-005-deterministic-simulation-testing.md) failed in these schedules.
+
+- **Modeled:** the network to one target (loss, timeouts, 5xx, delay, a heavy tail), busy storage, stops before and after a commit, a
+  clock that jumps, repeated calls, approvals and probes. The targets of §2.43 also fail after the effect.
+- **Real:** the kernel, the HTTP handlers and SQLite.
+- **Assumed:** a commit is all or nothing and stays, one thing happens at a time, and the probe tells the truth, unless the
+  test is about false probes. Section 5 lists what the simulator cannot show.
 
 ### 2.3 Linearizability of the admission objects
 
@@ -517,7 +538,7 @@ returns an error in a program that is no test (`store.TestOpenTestCopyNeedsATest
 | Step with an earlier run of other arguments fails its workflow | AD2 | `workflow.TestChangedStepDoesNotFailLive` |
 | Unbound principal falls back to the default tenant | I3 | `server.TestUnboundPrincipalIsRefused` |
 | A tenant binding without a name is accepted | I3 | `server.TestAuthConfigTenantBindings` |
-| Run list applies the limit before the tenant | I3 | `server.TestBusyTenantDoesNotHideAnothersRuns` |
+| Run list applies the limit before the tenant | I3 | `store.TestTenantRunsAreCountedAlone` |
 | Event stream ignores the tenant of the event | I3 | `server.TestOperatorRBAC_EventStreamIsTenantScoped` |
 | Legacy key finds the run of another principal | I1 | `server.TestDerivedKeys_LegacyRunOfAnotherPrincipal` |
 | Failed migration commits what it did | I1 | `store.TestMigrationCommitsWithItsVersion` |
@@ -1661,7 +1682,7 @@ of the source files that changed were run, and all were killed. The other 1,078 
 | **The exposition is OpenMetrics 1.0**, the counters are those of the calls that were made, and what the store does not say is left out. | `metrics.TestExposition`, `…ExpositionWithoutTheStore`, `…CountingFromManyGoroutines`, `effectkernel.TestMetricsOfTheKernel`, `server.TestMetricsAndLogOfTheGate` | a parser in the test, `-race` | No Prometheus server has read it. |
 | **A key of `tracestate` follows W3C Trace Context Level 1**, and no other grammar. | `tracectx.TestTracestate` | the limits of each part of a key | |
 | **The trace ID of a call is in its two events**, also after a wait for an approval, and only a target with `trace_context` gets the headers. A header that is not valid stops nothing. | `server.TestTraceContext`, `tracectx.TestTraceparent`, `…Tracestate`, `…InputsAndHeaders`, `tracectx.FuzzTraceContext` | `/proxy` and `/mcp`, writes and reads | `seigo proxy` over stdio has no headers, so no trace. |
-| **Each parser of input that Seigo wrote itself has a fuzz target**, and CI runs all of them. | `conformance.TestFuzzTargets`, `make fuzz` (14 targets) | 8 seconds each for this section | Short runs. They found one defect: a fence token of the old form with a resource that is not UTF-8 was taken. |
+| **Each parser of input that Seigo wrote itself has a fuzz target**, and CI runs all of them. | `conformance.TestFuzzTargets`, `make fuzz` (14 targets then) | 8 seconds each for this section | Short runs. They found one defect: a fence token of the old form with a resource that is not UTF-8 was taken. |
 
 83 mutants were added for these properties. The suite has 1,313, of which 4 need Go 1.27. For this section the 334 mutants of the source files that changed were
 run, and all were killed. The other 979 were not run again. `mutants-nightly.yml` runs all of them in 12 shards when a person starts it, and has not run on GitHub yet.
@@ -1716,6 +1737,33 @@ For this section the 209 mutants of the source files that changed were run, and 
 those of the files that changed then. The other 1,220 were not run again. That a renewal which fails
 is not skipped has had mutants since §2.41.
 
+### 2.43 Pruning, alerts, and targets that fail
+
+| Property | Tests | Environment | Gaps |
+| :--- | :--- | :--- | :--- |
+| **A pruned run does not free its key.** A call under it is refused with `run_pruned` on every path, and nothing is sent. | `store.TestPrunedRunKeepsItsKey`, `server.TestCallUnderAPrunedKeyIsRefused`, `engine.TestActionUnderAPrunedKeyDoesNotRun`, `proxy.TestStdioCallUnderAPrunedKey`, `admission.TestPrunedRunIsNoNewIntent` | both databases in the store; REST, MCP over HTTP and stdio, actions | The row that keeps the key has no signature. Whoever can write to the database can delete it, as they can delete a run. |
+| **It does not free its declared effect either**, also when the window gets longer later. | `store.TestPrunedRunKeepsItsEffect` | both databases | |
+| **A call that arrives while its run is pruned is not sent.** | `store.TestAdmissionWaitsForPrune`, `…PruneAgainstAdmission` | PostgreSQL with a pause in the middle, and both databases at once | |
+| **What is still needed stays**: runs that are not over, live leases, young runs, steps of open sagas, callbacks, open shadow sessions, and events that an audit sink lacks. | `store.TestPruneKeepsWhatIsNeeded`, `…LogGoesOnAfterPrune`, `tx.TestPruneHold`, `config.TestLongestWindow`, `cmd/seigo.TestExportVerifyPrune` | both databases | `prune` reads the windows from the `seigo.yaml` that it is given. A server with another file is not known to it. |
+| **Only what is anchored is pruned.** The bundle is read back from the disk, verified, and compared with the anchor log and with the rows. | `archive.TestPruneNeedsTheAnchor`, `…ExportAndPrune`, `store.TestPruneRequestIsChecked`, `proof.TestEpochBundle` | both databases, real files | Whether the file is kept afterwards is up to the operator. |
+| **`seigo verify` checks a bundle without a server.** A changed run, event, hash, root, signature or order is refused. | `proof.TestEpochBundle`, `cmd/seigo.TestExportVerifyPrune` | the real program | Which runs are not in a bundle does not show. |
+| **The log goes on after a prune**: epochs, the check of the anchor at a start, and audit sinks. A prune that stops in the middle can be started again. | `store.TestLogGoesOnAfterPrune`, `…PruneGoesOnAfterAFailure`, `…EpochsOfAnotherHistory` | both databases, the last on SQLite | |
+| **Health says that the disk gets full before writes fail.** | `server.TestHealthSaysThatTheDiskGetsFull`, `…TheDiskIsWatched`, `diskspace.TestSpaceIsThatOfDf`, `cmd/seigo.TestServeShowsWhatNeedsAnOperator` | numbers given by the test, and the real disk of macOS compared with `df` | No disk was filled. The check on Linux was compiled and not run. Quotas and the disk of a PostgreSQL server are not seen. |
+| **Each alert that is not delivered is logged and counted**, without its URL. | `alert.TestEveryLostAlertIsLoggedAndCounted`, `…FlushSaysWhatItGivesUp`, `notify.TestDrainReportsWhatIsNotDelivered`, `server.TestANotificationThatCannotBeQueuedIsCounted`, `cmd/seigo.TestServeShowsWhatNeedsAnOperator` | real HTTP, and the real program with an anchor that does not answer | An alert whose process is killed before it is sent leaves no trace. |
+| **The number and the age of unknown outcomes are exposed.** | `store.TestOldestUncertain`, `server.TestOldestUncertainIsExposed` | both databases, and real scrapes | The age counts from the last change of the run. |
+| **A target that applies a write and then fails gets it once, and no run says `FAILED` for it.** Errors of six kinds, a redirect, and answers that are malformed, binary, empty or cut off. | `sim.TestTargetsThatFailAfterTheEffect`, `…TargetFailuresReplay` | DST, 500 seeds; SQLite | The control `sim.TestAFalsePromiseOfAtomicErrorsIsSeen`: with `atomic_errors` declared for such a target, runs say `FAILED` falsely. That is the assumption behind the setting. |
+| **A probe that says the opposite of the truth causes no second write**, as long as `allow_timed_absent_retry` is off. | `sim.TestProbesThatAreFalse` | DST, 500 seeds; SQLite | The record can be wrong then. With the setting on, a false probe does cause a second write, and the test shows it. |
+| **A server that is killed in the middle of a send writes once, and says what it knows.** `SIGKILL` in the middle of the request, after the effect, and in the middle of the answer. The run is `UNCERTAIN` afterwards. It is sent again only to a target that knows the key. | `cmd/seigo.TestKillInTheMiddleOfASend` | the real program and a real socket, on SQLite and PostgreSQL | One call at a time, on one machine. |
+
+There is no new model of this section: `spec/` did not change. That a run is never pruned while a rule still counts it is tested, and not checked with TLC.
+
+56 mutants were added for these properties, and 2 from before were adapted. One of the new ones needs `SEIGO_TEST_PG_DSN`. The suite has 1,485, of which 4 need Go 1.27.
+For this section all new mutants and those of the source files that changed were run, 243 together, and all are killed. The first run found gaps: four mutants survived. Three
+showed cases that the new tests lacked. The fourth was older: the filters of `GET /v1/runs` had replaced the function that `server.TestBusyTenantDoesNotHideAnothersRuns`
+was guarding, so its mutant survived since then without notice. It has `store.TestTenantRunsAreCountedAlone` now. The other 1,242 were not run again, and one of them could have the same fault.
+
+`make fuzz` has a target more, `FuzzEpochBundle`: whatever verifies says the same as the bundle that was signed.
+
 ## 3. Integration evidence
 
 **None was produced in this stage.** That covers live provider contract
@@ -1751,12 +1799,12 @@ The DST environment (`internal/dst`, `internal/sim`) does not represent:
    now fixed. Other wall-clock uses (TLS, HTTP client timeouts, SQLite
    `busy_timeout`) remain outside simulated time.
 6. **The network beyond the target model.** DST models drop, timeout, 5xx and
-   delayed delivery to one in-process target. Only the answers to a probe pack
-   are also redirected, cut off or too large (§2.34). It does not model DNS, TLS,
+   delayed delivery to one in-process target, and errors, redirects and unreadable
+   answers after the effect (§2.43). Answers to a probe pack are spoiled too (§2.34). It does not model DNS, TLS,
    redirects to other origins, or slow-loris behaviour.
 7. **Stale-read and dedupe-expiry faults.** The injector can make these
-   decisions, but `RunDST` does not route its probes through them, so
-   reconciliation against a stale replica is not simulated.
+   decisions, but `RunDST` does not route its probes through them. Probes that
+   are false at random are simulated (§2.43), and a replica that lags is not.
 8. **Subprocess and shell actions.** RunDST drives only proxy targets.
 9. **Admission atomicity below the store boundary.** The run row and its
    first signed event now commit in one transaction (§2.7), and the oracle

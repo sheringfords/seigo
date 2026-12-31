@@ -133,6 +133,7 @@ of them out of the store is a security bug.**
 | [Probe pack](probe-packs.md) and its attestation | `reconcile.ValidateProbePack`, `reconcile.OpenAttestedPack` | Whether the API answers as the pack says |
 | Merkle epoch roots | `proof.VerifyEpochRootChain` | Whether the tail is cut, unless you hold a later head |
 | [Anchored events](keys-and-anchors.md#anchor-the-log) | `proof.Keyring.VerifyAnchorLog`, `proof.AnchorLog.VerifyProof`, `witness.VerifyAnchored` | Whether the end of the log was withheld, and what is not in an epoch yet |
+| [Epoch bundle](keys-and-anchors.md#move-old-runs-to-bundles) of pruned runs | `proof.Keyring.VerifyEpochBundle` | Which runs are not in it. Without the anchor log: whether its epochs are the anchored ones |
 | Mark of a stolen key | `proof.KeyHistory`, given to you by the operator | Whether a newer history marks a key that yours trusts |
 | Two heads of one log | `proof.EpochHead.Verify`, `…Extends` with a consistency proof | Whether there is a third head that you were not shown |
 | Shadow witness, receipt and evidence bundle | `shadow.Witness.Verify`, `shadow.Receipt.Verify`, `evidence.Requirement.Verify` | Whether production still is what was tested. A bundle's age is judged by the reader's clock. |
@@ -175,6 +176,21 @@ effect passes through Seigo, where the budget is.
 `seigo serve` makes every decision about production. `seigo connect --stdio` holds no rule, no key and no record: it passes messages on to the server. The
 stdio proxy (`seigo proxy`, `seigo wrap`) uses the same kernel, but it runs as the user of the agent and knows no grants. It is kept for older setups.
 
+### How often a write reaches its target
+
+There is no promise of "exactly once" that holds for every path. This is what each one gives:
+
+| Path | Enforced by Seigo | Depends on something else |
+|---|---|---|
+| REST at `/proxy` | At most one send for each key, in one store. A run whose outcome is unknown is not sent again by itself | **Exactly once** needs a target that honors `Idempotency-Key`, within its `dedupe_retention`, or a verified probe driver that tells the truth. Two stores know nothing of each other |
+| MCP at `/mcp`, and stdio | The same | `effect: idempotent` is accepted only with `mcp_idempotency`, where `key` names the place in the call and `supported: true` is the word of the operator. A stdio server has no transport header |
+| `/v1/effects` and `Do` in the SDKs | One claim at a time. A settled effect gives out no claim | The worker writes, and Seigo records what it reports. Seigo enforces nothing about the write while the worker holds the credential |
+| Shadow promotion | One promotion for each session. Each API call has its own key | Forward only and not atomic: code, database and APIs change one after another. A failure in the middle leaves the first changes in place |
+
+By itself, Seigo sends a second time under the same key in two cases only, and both need a declaration of the operator: `effect: idempotent`, and
+`allow_timed_absent_retry` after a probe found nothing. If the declaration or the probe is false, there can be two writes.
+`sim.TestProbesThatAreFalse` shows that.
+
 ### What is not promised
 
 - Crash safety is about processes that die (`SIGKILL`). Power loss, and a disk that
@@ -213,6 +229,9 @@ stdio proxy (`seigo proxy`, `seigo wrap`) uses the same kernel, but it runs as t
 - Copies of `seigo serve` itself, each on its own copy of the store, are not
   detected. Replicas must share one PostgreSQL.
 
+- A run that was [moved to an epoch bundle](operations.md#move-old-runs-to-bundles) keeps its key, and a call under it is refused. The answer that the target gave is no longer there. The row
+  that keeps the key has no signature: whoever can write to the database can delete it, as they can delete a run.
+- The check of the free disk space sees the disk of the state directory. It sees no quota, and not the disk of a PostgreSQL server.
 - An effect through `/v1/effects` is carried out by a program that Seigo does not see. The claim keeps honest workers apart. It does not stop
   one that writes without a claim or reports a wrong outcome ([effects API](effects-api.md)).
 
