@@ -154,7 +154,10 @@ func newAnchors(stateDir string, id *proof.Identity, file, target string) ([]not
 func runAnchors(ctx context.Context, be store.Backend, id *proof.Identity, anchors []notify.Anchor, every time.Duration, log *slog.Logger, count *metrics.Registry) {
 	publish := func(ctx context.Context, last bool) {
 		for _, a := range anchors {
-			if _, err := notify.PublishAnchors(ctx, be, id, a, time.Now()); err != nil && (last || ctx.Err() == nil) { // what a stop cuts off is tried once more
+			if !last && ctx.Err() != nil {
+				return // it stops, and the last round begins with all of them
+			}
+			if _, err := notify.PublishAnchors(ctx, be, id, a, time.Now()); err != nil {
 				count.AlertFailed(metrics.Anchor, false)
 				log.Error("new events are not anchored", "anchor", a.Name(), "error", err)
 			}

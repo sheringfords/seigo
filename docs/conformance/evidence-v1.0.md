@@ -1758,8 +1758,8 @@ is not skipped has had mutants since §2.41.
 
 There is no new model of this section: `spec/` did not change. That a run is never pruned while a rule still counts it is tested, and not checked with TLC.
 
-66 mutants were added for these properties, and 2 from before were adapted. 3 of the new ones need `SEIGO_TEST_PG_DSN`. The suite has 1,495, of which 4 need Go 1.27.
-For this section all new mutants and those of the source files that changed were run, and all are killed: 243 before the review, and 65 after it, which are the new ones and those of the files that the review changed. The first run found gaps: four mutants survived. Three
+67 mutants were added for these properties, and 2 from before were adapted. 3 of the new ones need `SEIGO_TEST_PG_DSN`. The suite has 1,496, of which 4 need Go 1.27.
+For this section all new mutants and those of the source files that changed were run, and all are killed: 243 before the review, and 66 after it, which are the new ones and those of the files that the review changed. The first run found gaps: four mutants survived. Three
 showed cases that the new tests lacked. The fourth was older: the filters of `GET /v1/runs` had replaced the function that `server.TestBusyTenantDoesNotHideAnothersRuns`
 was guarding, so its mutant survived since then without notice. It has `store.TestTenantRunsAreCountedAlone` now. The others were not run again, and one of them could have the same fault.
 
