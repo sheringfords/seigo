@@ -82,6 +82,7 @@ The proposed DST harness (`sim.RunDST(seed, steps)`) must:
 | Lease monotonicity | `dispatch_generation` never decreases. No two owners complete the same generation | `MonotonicLeaseOwnership` |
 | Compensation | Inverse effects applied ≤ 1 per step | `NoUnreconciledCompensationReplay` |
 | Linearizability of the run register | The history of `CreateRunIfNotExists` / CAS calls per key is linearizable against a sequential single-register model (Wing & Gong / Porcupine-style check over the recorded history) | Jepsen-style |
+| Honest outcome | No run is `FAILED` whose write is at the target, and none says success whose write is not there | §2.43 of the evidence |
 | Proof integrity | Every run's event chain verifies, and a one-byte mutation is detected | existing |
 
 ## 5. Reproducibility contract

@@ -92,9 +92,21 @@ func (s *Server) writeNoIntent(w http.ResponseWriter, err error) {
 		writeJSON(w, http.StatusPreconditionRequired, map[string]any{"error": feedback.CodeIntentKeyRequired})
 	case errors.Is(err, protocol.ErrInvalidKeyInput):
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+	case errors.Is(err, store.ErrRunPruned):
+		writePruned(w, http.StatusConflict, *store.PrunedRun(err), err)
 	default:
 		s.internalError(w, "look up the idempotency key", err, nil)
 	}
+}
+
+// writePruned answers for a run that was pruned. The caller may see it.
+func writePruned(w http.ResponseWriter, status int, left store.RunRecord, err error) {
+	ref := admission.Pruned(&left, err)
+	body := map[string]any{"error": ref.Code, "detail": ref.Detail}
+	for k, v := range ref.Extras {
+		body[k] = v
+	}
+	writeJSON(w, status, body)
 }
 
 // restDerivedKeyInput is the RFC-006 derived key input of a REST effect. form
@@ -122,6 +134,10 @@ func mcpDerivedKeyInput(p authPrincipal, targetName, tool string, args []byte, o
 // the answer.
 func (s *Server) gateNewMCPCall(w http.ResponseWriter, ctx context.Context, targetName, tool, scopedKey string, occurrence int, previous *store.RunRecord) bool {
 	fail := func(err error) bool {
+		if left := store.PrunedRun(err); left != nil {
+			writePruned(w, http.StatusConflict, *left, err)
+			return false
+		}
 		s.internalError(w, "look up the idempotency key", err, nil)
 		return false
 	}

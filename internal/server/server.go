@@ -12,6 +12,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sheringfords/seigo/internal/airlock"
@@ -21,6 +22,7 @@ import (
 	"github.com/sheringfords/seigo/internal/broker"
 	"github.com/sheringfords/seigo/internal/concurrency"
 	"github.com/sheringfords/seigo/internal/config"
+	"github.com/sheringfords/seigo/internal/diskspace"
 	"github.com/sheringfords/seigo/internal/effectkernel"
 	"github.com/sheringfords/seigo/internal/engine"
 	"github.com/sheringfords/seigo/internal/epoch"
@@ -74,6 +76,11 @@ type Options struct {
 	OwnerID string
 	// Now overrides the clock used for timestamps (used by RFC-005 DST).
 	Now func() time.Time
+	// Metrics counts what this server does. Nil: a registry of its own.
+	Metrics *metrics.Registry
+	// MinFreeDisk is how many bytes the disk of StateDir needs. With less the health
+	// check says "degraded". 0: it is not looked at.
+	MinFreeDisk uint64
 	// NewRunID overrides run ID generation (used by RFC-005 DST for deterministic event hashes).
 	NewRunID func() string
 	// TrustedProxy allows X-Forwarded-Proto/X-Forwarded-Host when deriving canonical DPoP origin.
@@ -180,8 +187,11 @@ type Server struct {
 	ruleCatches    *backlog.Queue // counts for rules, apart from captures so that neither can starve the other
 	log            *slog.Logger
 	metrics        *metrics.Registry
-	warnings       io.Writer // log, for code that writes text
-	skippedRows    sync.Map  // rows that recovery could not read and has logged
+	minFreeDisk    uint64
+	diskSpace      func(dir string) (diskspace.Space, error)
+	diskSaid       atomic.Int32 // the diskLevel that the log has
+	warnings       io.Writer    // log, for code that writes text
+	skippedRows    sync.Map     // rows that recovery could not read and has logged
 
 	active   inFlight // requests and sweeps
 	sending  effectkernel.Active
@@ -256,8 +266,14 @@ func New(opts Options) *Server {
 	if newRunIDFn == nil {
 		newRunIDFn = newRunID
 	}
+	registry := opts.Metrics
+	if registry == nil {
+		registry = metrics.New()
+	}
 	s := &Server{
-		metrics:       metrics.New(),
+		metrics:       registry,
+		minFreeDisk:   opts.MinFreeDisk,
+		diskSpace:     diskspace.Of,
 		publicURL:     strings.TrimRight(opts.PublicURL, "/"),
 		requireDPoP:   opts.RequireDPoP,
 		allowCNOnly:   opts.AllowCNOnly,

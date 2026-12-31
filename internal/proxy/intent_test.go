@@ -182,3 +182,25 @@ func TestStdioDelayedOccurrence(t *testing.T) {
 		t.Errorf("sent %d, runs %v: %s", len(w.sent), w.states(), a.raw)
 	}
 }
+
+// The key of a pruned run is still used on stdio, too.
+func TestStdioCallUnderAPrunedKey(t *testing.T) {
+	w := newStdioWorld(t)
+	w.bare = true
+	none := allowed(config.TargetConfig{})
+	keyed := payWith(`{"n":1}`, `{"io.seigo/intent-key":"k1"}`)
+	if a := w.session(none, keyed)[0]; a.Result.IsError || len(w.sent) != 1 {
+		t.Fatal(a.raw)
+	}
+	runs, err := w.st.ListRuns(t.Context(), 10)
+	if err != nil || len(runs) != 1 {
+		t.Fatal(runs, err)
+	}
+	if err := store.PruneTestRuns(t.Context(), w.st, w.id, time.Now().Add(40*24*time.Hour), runs[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	a := w.session(none, keyed)[0]
+	if !a.Result.IsError || a.Result.Data.Seigo.Code != "run_pruned" || !strings.Contains(a.raw, runs[0].ID) || len(w.sent) != 1 {
+		t.Errorf("sent %d: %s", len(w.sent), a.raw)
+	}
+}

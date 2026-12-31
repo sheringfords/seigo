@@ -240,8 +240,9 @@ RETURNING dispatch_generation`,
 // pgLockKey is the transaction's lock of an operation key. READ COMMITTED: what
 // is read after it includes what the last holder committed.
 const (
-	pgLockKey      = `SELECT pg_advisory_xact_lock(hashtext('` + closedKeys + `'), hashtext($1))`
-	pgShareRunsKey = `SELECT pg_advisory_xact_lock_shared(hashtext('` + closedKeys + `'), hashtext(idempotency_key)) FROM runs WHERE id = $1`
+	pgLockKey        = `SELECT pg_advisory_xact_lock(hashtext('` + closedKeys + `'), hashtext($1))`
+	pgTryLockRunsKey = `SELECT pg_try_advisory_xact_lock(hashtext('` + closedKeys + `'), hashtext(idempotency_key)) FROM runs WHERE id = $1`
+	pgShareRunsKey   = `SELECT pg_advisory_xact_lock_shared(hashtext('` + closedKeys + `'), hashtext(idempotency_key)) FROM runs WHERE id = $1`
 )
 
 // beginClaim begins the transaction of a claim and makes sure that the key of the
@@ -268,11 +269,13 @@ type sqliteRunView struct {
 }
 
 func (v sqliteRunView) RunByID(ctx context.Context, id string) (*RunRecord, error) {
-	return scanRun(v.conn.QueryRowContext(ctx, selectRunSQL+` WHERE id = ?`, id))
+	run, err := scanRun(v.conn.QueryRowContext(ctx, selectRunSQL+` WHERE id = ?`, id))
+	return orPruned(ctx, sqliteShadowTx{v.conn}, prunedByID, id, run, err)
 }
 
 func (v sqliteRunView) RunByKey(ctx context.Context, key string) (*RunRecord, error) {
-	return scanRun(v.conn.QueryRowContext(ctx, selectRunSQL+` WHERE idempotency_key = ?`, key))
+	run, err := scanRun(v.conn.QueryRowContext(ctx, selectRunSQL+` WHERE idempotency_key = ?`, key))
+	return orPruned(ctx, sqliteShadowTx{v.conn}, prunedByKey, key, run, err)
 }
 
 func (v sqliteRunView) CloseKey(ctx context.Context, key, by string) error {
@@ -290,7 +293,7 @@ type pgRunView struct {
 
 func (v pgRunView) RunByID(ctx context.Context, id string) (*RunRecord, error) {
 	r, err := scanPGRun(v.tx.QueryRow(ctx, pgSelectRunSQL+` WHERE id = $1`, id))
-	if err != nil {
+	if r, err = orPruned(ctx, pgShadowTx{v.tx}, prunedByID, id, r, err); err != nil {
 		return nil, err
 	}
 	// Its key never changes, and its state counts only once the key is locked.
@@ -301,7 +304,8 @@ func (v pgRunView) RunByKey(ctx context.Context, key string) (*RunRecord, error)
 	if _, err := v.tx.Exec(ctx, pgLockKey, key); err != nil {
 		return nil, err
 	}
-	return scanPGRun(v.tx.QueryRow(ctx, pgSelectRunSQL+` WHERE idempotency_key = $1`, key))
+	run, err := scanPGRun(v.tx.QueryRow(ctx, pgSelectRunSQL+` WHERE idempotency_key = $1`, key))
+	return orPruned(ctx, pgShadowTx{v.tx}, prunedByKey, key, run, err)
 }
 
 func (v pgRunView) CloseKey(ctx context.Context, key, by string) error {

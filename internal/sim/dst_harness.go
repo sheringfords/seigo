@@ -45,6 +45,8 @@ type DSTOptions struct {
 	// Mutant deliberately removes one guard, to prove the oracle fails:
 	// "probe_always_absent" replaces the reconciliation driver with one that
 	// reports CONFIRMED_ABSENT without looking (retry without evidence, I2).
+	// "trusts_errors" declares atomic_errors for a target that is not atomic
+	// (Faults.TargetFailureRate), so an error counts as "nothing was done".
 	Mutant string
 	// TargetKnowsKeys lets the target apply a key only once, whatever arrives.
 	TargetKnowsKeys bool
@@ -89,6 +91,8 @@ type DSTReport struct {
 	// Verdicts counts what the probe pack said, and ProbeLies the spoiled answers.
 	Verdicts  map[reconcile.Verdict]int
 	ProbeLies map[string]int
+	// TargetFailures counts the bad answers to writes that were applied.
+	TargetFailures map[string]int
 	// Late counts the requests that landed after their caller gave up.
 	Late int
 }
@@ -184,6 +188,7 @@ func RunDST(ctx context.Context, opts DSTOptions) (*DSTReport, error) {
 	oracle := dst.NewEffectOracle()
 	landed := func(string) error { return nil } // notes an effect, before the answer
 	var noteErr error
+	var falseProbe func(key string) bool
 
 	targetHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
@@ -212,6 +217,9 @@ func RunDST(ctx context.Context, opts DSTOptions) (*DSTReport, error) {
 			targetMu.Lock()
 			c := applied[key]
 			targetMu.Unlock()
+			if opts.Faults != nil && opts.Faults.FalseProbeRate > 0 && falseProbe(key) {
+				c = 1 - min(c, 1)
+			}
 			if c > 0 {
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(http.StatusOK)
@@ -248,6 +256,7 @@ func RunDST(ctx context.Context, opts DSTOptions) (*DSTReport, error) {
 		return nil, fmt.Errorf("dst.NewEnv: %w", err)
 	}
 	clock = env.Clock.Now
+	falseProbe = func(key string) bool { return env.Faults.FalseProbe("GET", key) }
 	if opts.AllowFaults != nil {
 		env.Faults.AllowOnly(opts.AllowFaults...)
 	}
@@ -323,6 +332,12 @@ func RunDST(ctx context.Context, opts DSTOptions) (*DSTReport, error) {
 		Seed:  seed,
 		Steps: steps,
 	}
+	toTarget := env.HTTP
+	var failing *dst.TargetTransport
+	if faultCfg.TargetFailureRate > 0 {
+		failing = &dst.TargetTransport{Next: env.Transport, Faults: env.Faults}
+		toTarget = &http.Client{Transport: failing, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	}
 	var driver reconcile.Driver = probeDriver
 	var spoiled *dst.ProbeTransport
 	if opts.ProbePack {
@@ -349,6 +364,11 @@ func RunDST(ctx context.Context, opts DSTOptions) (*DSTReport, error) {
 		}
 	case "probe_always_absent":
 		driver = absentDriver{}
+	case "trusts_errors":
+		for name, target := range cfg.Targets {
+			target.AtomicErrors = true
+			cfg.Targets[name] = target
+		}
 	default:
 		return nil, fmt.Errorf("unknown mutant %q", opts.Mutant)
 	}
@@ -364,7 +384,7 @@ func RunDST(ctx context.Context, opts DSTOptions) (*DSTReport, error) {
 			Store:      fb,
 			Identity:   env.Identity,
 			Version:    "0.6.0-dst",
-			HTTPClient: env.HTTP,
+			HTTPClient: toTarget,
 			OwnerID:    fmt.Sprintf("dst-owner-%d", restartNum),
 			Now:        env.Clock.Now,
 			NewRunID: func() string {
@@ -634,6 +654,13 @@ func RunDST(ctx context.Context, opts DSTOptions) (*DSTReport, error) {
 				rep.Violations = append(rep.Violations, fmt.Sprintf("sound_disposition: key %s was reconciled as %s, and the target applied it %d times", r.IdempotencyKey, r.ReconciliationDisposition, n))
 			}
 		}
+		// What a run says without a probe follows from the answer of the target alone.
+		targetMu.Lock()
+		n := applied[r.IdempotencyKey]
+		targetMu.Unlock()
+		if r.State == store.StateFailed && n > 0 || (r.State == store.StateReported || r.State == store.StateVerified) && n == 0 {
+			rep.Violations = append(rep.Violations, fmt.Sprintf("honest_outcome: key %s is %s, and the target applied it %d times", r.IdempotencyKey, r.State, n))
+		}
 		if len(b.Events) == 0 || b.Events[0].EventType != proof.EventAdmitted {
 			first := "none"
 			if len(b.Events) > 0 {
@@ -662,6 +689,9 @@ func RunDST(ctx context.Context, opts DSTOptions) (*DSTReport, error) {
 		}
 	}
 
+	if failing != nil {
+		rep.TargetFailures = failing.Told()
+	}
 	if spoiled != nil {
 		rep.ProbeLies = spoiled.Told()
 	}

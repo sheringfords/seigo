@@ -270,3 +270,54 @@ func TestPostgresFloodIsRefusedWithoutALock(t *testing.T) {
 		t.Errorf("used=%d ok=%v err=%v", used, ok, err)
 	}
 }
+
+// The age of the oldest UNCERTAIN run counts from when it became so, and only runs that
+// still are UNCERTAIN count.
+func TestOldestUncertain(t *testing.T) {
+	OnEachTestBackend(t, func(t *testing.T, open func() Backend) {
+		be := open()
+		want := func(when string) {
+			t.Helper()
+			at := time.Time{}
+			if when != "" {
+				at, _ = time.Parse(time.RFC3339Nano, when)
+			}
+			if got, err := be.OldestUncertain(t.Context()); err != nil || !got.Equal(at) {
+				t.Fatalf("%v, %v, want %q", got, err, when)
+			}
+		}
+		want("")
+		for id, r := range map[string][2]string{
+			"new": {StateUncertain, "2026-02-03T00:00:00.000000Z"}, "old": {StateUncertain, "2026-02-01T00:00:00.000000Z"},
+			"done": {StateVerified, "2026-01-01T00:00:00.000000Z"}, "open": {StateDispatched, "2026-01-01T00:00:00.000000Z"}} {
+			if err := be.CreateRun(t.Context(), RunRecord{ID: id, ActionName: "a", IdempotencyKey: id, InputHash: "h", State: r[0], CreatedAt: "2025-01-01T00:00:00Z", UpdatedAt: r[1]}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		want("2026-02-01T00:00:00Z")
+	})
+}
+
+// The limit counts the runs of the tenant, and not those of a busy one beside it.
+func TestTenantRunsAreCountedAlone(t *testing.T) {
+	OnEachTestBackend(t, func(t *testing.T, open func() Backend) {
+		be := open()
+		for i, tenant := range []string{"quiet", "quiet", "busy", "busy", "busy"} {
+			at := time.Date(2026, 1, 1, 0, i, 0, 0, time.UTC).Format(time.RFC3339Nano)
+			r := RunRecord{ID: fmt.Sprint(tenant, i), ActionName: "a", IdempotencyKey: fmt.Sprint("k", i), InputHash: "h", State: StateFailed, TenantID: tenant, CreatedAt: at, UpdatedAt: at}
+			if _, _, err := be.CreateRunIfNotExists(t.Context(), r); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for tenant, want := range map[string]string{"quiet": "[quiet1 quiet0]", "busy": "[busy4 busy3]"} {
+			runs, err := be.ListTenantRuns(t.Context(), tenant, 2)
+			var ids []string
+			for _, r := range runs {
+				ids = append(ids, r.ID)
+			}
+			if err != nil || fmt.Sprint(ids) != want {
+				t.Errorf("%s has %v, want %s, %v", tenant, ids, want, err)
+			}
+		}
+	})
+}

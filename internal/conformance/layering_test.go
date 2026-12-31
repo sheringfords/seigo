@@ -23,13 +23,13 @@ var layers = []struct {
 	name     string
 	packages string
 }{
-	{"foundation", "model atomicfile backlog canonjson capped envfile evidence identity linearize logging metrics proof tenancy testpaths tracectx"},
+	{"foundation", "model atomicfile backlog canonjson capped diskspace envfile evidence identity linearize logging metrics proof tenancy testpaths tracectx"},
 	{"decision", "policy rules"},
 	{"configuration", "config statedir"},
 	{"store", "store"},
 	{"state", "airlock authority concurrency epoch gitfence ifc lease memory permit"},
 	{"transport", "alert broker ifc/ifchttp notify protocol reconcile speculate"},
-	{"enforcement", "admission change effectkernel engine feedback guard shadow tx witness"},
+	{"enforcement", "admission archive change effectkernel engine feedback guard shadow tx witness"},
 	{"surface", "adapters/codemode adapters/effect adapters/inference adapters/workflow mcp proxy server"},
 	{"harness", "adapters/livetest conformance dst sim testintent"},
 }

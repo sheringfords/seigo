@@ -102,6 +102,13 @@ func (f *faulty) CountOpenUncertain(ctx context.Context, scope string) (int, err
 	return f.Store.CountOpenUncertain(ctx, scope)
 }
 
+func (f *faulty) OldestUncertain(ctx context.Context) (time.Time, error) {
+	if err := f.check("oldest uncertain"); err != nil {
+		return time.Time{}, err
+	}
+	return f.Store.OldestUncertain(ctx)
+}
+
 func putKV(t *testing.T, be store.Backend, namespace, key string, v any) {
 	t.Helper()
 	raw, err := json.Marshal(v)

@@ -123,7 +123,28 @@ refusal stood, but the signed log lacks its reason. The [log of the server](#log
 at the database. An event that has to precede a dispatch is not among them, because the dispatch does
 not happen without it.
 
-`load` says for each limit of the next section how much is in use, how many wait, and how many requests were
+`oldest_uncertain_seconds` is the age of the oldest run whose outcome is unknown.
+
+### Disk space
+
+A full disk stops every write, because Seigo sends nothing that it cannot record. So health looks at the free space of the disk that holds the state directory:
+
+| Free space | `/v1/health` |
+| :--- | :--- |
+| less than `--min-free-disk-mib` (1024 by default) | `200` with `"status":"degraded"` and `"reason":"low_disk_space"` |
+| less than an eighth of that, with SQLite | `503` with `"status":"unhealthy"` and the same reason |
+
+- The answer without a token has no numbers. The deep one has `state_disk` with the free and the wanted bytes.
+- The server logs each change, and sends the alert `disk_low` to `--webhook` when it gets worse.
+- With PostgreSQL the check sees the disk of the state directory, and not that of the database server. Watch that one yourself.
+- Quotas are not seen. If the system does not say how much is free, health stays as it is and the log says so once.
+- `--min-free-disk-mib 0` turns the check off.
+
+What to do: move files off that disk, or [move old runs to bundles](#move-old-runs-to-bundles). Do that before the disk is full, because pruning writes too.
+
+### Load
+
+`load` says for each limit of the [overload](#overload) section how much is in use, how many wait, and how many requests were
 turned away since the start. `resource_queue` says the same of the calls that [wait for a lock](#waiting-for-a-lock). `store_wait_ms` is how long a transaction waits for its turn at the database.
 
 ## Logs
@@ -138,7 +159,7 @@ turned away since the start. `resource_queue` says the same of the calls that [w
 | :--- | :--- |
 | `INFO` | The start and the stop, and with `msg` `gate` each call that Seigo refused or that waits for an approval, with `result`, `run_id`, `action`, `code` and `took_ms` |
 | `WARN` | An outcome that nobody knows, a lock or a lease that could not be settled, an audit gap, and settings that you should look at |
-| `ERROR` | A request that Seigo could not decide or answer because something inside failed |
+| `ERROR` | A request that Seigo could not decide or answer because something inside failed, and an [alert](#alerts-that-do-not-arrive) that was not delivered |
 
 The calls that were sent are not in the log. They are in the signed events (`GET /v1/events`), and [metrics](#metrics) count them.
 
@@ -174,14 +195,36 @@ scrape_configs:
 | `seigo_resource_queue_depth` | | Calls that [wait for a lock](#waiting-for-a-lock) in this server |
 | `seigo_dispatch_lease_expirations_total` | | Calls that this server found without their sender, for example after a crash |
 | `seigo_reconcile_probes_total` | `verdict`: `committed`, `absent`, `inconclusive` | Answers of targets to the question what became of a run |
+| `seigo_oldest_uncertain_age_seconds` | | The age of the oldest run whose outcome is unknown now. 0 if there is none |
+| `seigo_alert_failures_total` | `channel`: `webhook`, `notification`, `callback`, `anchor` | Attempts to deliver an alert, a callback or an epoch that failed |
+| `seigo_alerts_dropped_total` | the same | Those that Seigo gave up. Nobody gets them any more |
+| `seigo_state_disk_free_bytes`, `seigo_state_disk_size_bytes` | | [The disk of the state directory](#disk-space). Missing if the system does not say |
 | `seigo_store_up` | | 1 if the database answered this scrape |
 
-- Open uncertain runs and audit gaps come from the database, so all servers that share it say the same. Do not add them up. The other numbers are of one server, and
+- Open uncertain runs, the age of the oldest one and audit gaps come from the database, so all servers that share it say the same. Do not add them up. The other numbers are of one server, and
   begin at 0 when it starts.
-- If the database does not answer, those two are missing and `seigo_store_up` is 0. They are not 0 then, because nobody knows them.
+- If the database does not answer, those three are missing and `seigo_store_up` is 0. They are not 0 then, because nobody knows them.
 - No label has a value that a caller can choose, so the number of series is fixed.
 
-Alert on `seigo_open_uncertain_runs > 0` for longer than your probes take, on `increase(seigo_audit_gaps_total[1h]) > 0`, and on `seigo_store_up == 0`.
+Alert on these:
+
+- `seigo_oldest_uncertain_age_seconds > 900`, or whatever is longer than your probes take. A write is stuck, and somebody has to [settle it](#settle-a-run-by-hand);
+- `increase(seigo_audit_gaps_total[1h]) > 0`;
+- `increase(seigo_alert_failures_total[1h]) > 0` and `increase(seigo_alerts_dropped_total[1h]) > 0`;
+- `seigo_state_disk_free_bytes < 2e9`;
+- `seigo_store_up == 0`.
+
+### Alerts that do not arrive
+
+Each attempt that fails writes a record of the level `ERROR` and counts in `seigo_alert_failures_total`. The record names the event, the reason and the run, and never the URL,
+because a URL can hold a password. What counts as failed: no connection, no answer in time, a status that is not `2xx`, and a redirect, because the
+body would be lost on the way.
+
+- An alert to `--webhook` has one attempt. If it fails, it is dropped. When a process ends, it waits up to 2 seconds for its alerts, and counts the others as dropped.
+- Notifications and callbacks are tried again. A row counts as dropped when its attempts or its time are used up.
+- An epoch that did not reach the anchor is sent again later. It is never dropped.
+
+Do not send the alerts about Seigo through Seigo alone. Let your monitoring read `/metrics`.
 
 ## Traces
 
@@ -512,6 +555,49 @@ the header to the target. An MCP call is a `POST`, so it always gets the 425.
 
 `<state>` is what `seigo init` printed, or `--state`.
 
+### Move old runs to bundles
+
+The store grows with each run. Runs that are over, and whose events are in [anchored epochs](keys-and-anchors.md#anchor-the-log), can move to signed files.
+The server can go on running.
+
+```bash
+seigo anchor export --file /mnt/worm/seigo-anchor.log --out /mnt/archive
+seigo verify /mnt/archive/epochs-1-12-3fa9c1d07b2e.json --key-history .seigo/keys.json --anchor /mnt/worm/seigo-anchor.log
+seigo anchor prune /mnt/archive/epochs-1-12-3fa9c1d07b2e.json --file /mnt/worm/seigo-anchor.log --dry-run
+seigo anchor prune /mnt/archive/epochs-1-12-3fa9c1d07b2e.json --file /mnt/worm/seigo-anchor.log
+```
+
+1. Take the anchor log from the anchor. If yours is a URL, fetch the log to a file first.
+2. `export` writes bundles of up to 1,000 runs and deletes nothing.
+3. Copy the bundles to storage that you back up. After `prune` they are the only place with the events of these runs.
+4. `prune` reads each file again, checks it against the log, and deletes in steps of 50 runs. If it stops in the middle, start it again.
+
+A run moves when it has been over for `--older-than` (30 days by default). That cannot be shorter than 24 hours, or than the longest window in `seigo.yaml`:
+`effect_identity_window`, `dedupe_retention` and the windows of rate limits and of the circuit breaker. Give the `seigo.yaml` of the servers in `--config`.
+
+**These runs stay,** and both commands print how many, with the reason:
+
+- a run that is not over, such as `UNCERTAIN` or `AWAITING_APPROVAL`, or that has a lease;
+- a step of a saga that is not finished;
+- a run that somebody waits for;
+- a run that began after a shadow session of the same tenant that is still open, because the session reads the runs of its own calls. Older runs can go;
+- a run with an event that is in no anchored epoch, or that is not the same in the bundle and the store;
+- a run whose key a saga or a call uses at that moment. Start `prune` again later;
+- a run with events that an audit sink has not got yet. A sink that nobody uses any more holds back all pruning.
+
+**What stays of a pruned run** is one small row with its key, its action, a digest of its input, how it ended, and the digest of the bundle. It stays for good:
+
+| Afterwards | Answer |
+| :--- | :--- |
+| A call under the same key | `409 run_pruned` with the state in which the run ended. Nothing is sent, and the answer of the target is not repeated |
+| `GET /v1/runs/{id}` | `410 run_pruned`, for whoever could read the run |
+| `seigo anchor prove <id>` | An error. The bundle has the proof |
+| A new memory entry that rests on the run | It is not accepted |
+
+- The bundle has what a [proof](keys-and-anchors.md#check-a-run-against-the-anchor) has. Redacted inputs and the full answers of targets are gone after `prune`.
+- With SQLite the file does not get smaller, but new runs use the space again. To shrink it, stop the server and run `sqlite3 .seigo/seigo.db VACUUM`. That needs as much free space as the database has.
+- Do not restore a backup from before a `prune` only to read old runs: read the bundle.
+
 ### An answer that could not be recorded
 
 If a target reports success and the database does not take the outcome, Seigo tries again for up to 15 seconds. If another process has marked the run
@@ -559,8 +645,8 @@ then, the answer is `409 run_changed` and nothing is settled. Look at the target
 
 A process that ends after it claimed a call and before it sent it leaves a run that is `FAILED` as soon as somebody finds it, because the database knows that
 the claim was not used. Nothing was sent. Send the call again under a new key. If an earlier attempt of the run was sent, it is `UNCERTAIN`. A claim that was used
-is always `UNCERTAIN`.
-
+is always `UNCERTAIN`. A call with the same key finds this at once. Without one the sweep does, which starts up to 30 seconds after the crash, when the
+lease of the dead leader is over.
 
 | | Process killed | Kernel crash or power loss |
 | :--- | :--- | :--- |
@@ -584,7 +670,7 @@ because the log is kept, and copied again as a whole, until a checkpoint succeed
 
 ## Schema version
 
-This version has schema version 24:
+This version has schema version 25:
 
 - 16 moves shadow sessions from `kv_state` into the tables `shadow_sessions` and `shadow_session_events`, in one
   transaction. Every signed event keeps its bytes.
@@ -603,6 +689,7 @@ This version has schema version 24:
   that repeats one of them is not noticed.
 - 24 adds `target_output_encoding` and `dispatch_host` to `runs`. The first is `base64` for an answer that is no text, such as a PDF. Decode
   `target_output` yourself then if you read the table directly. The second says on which machine, or in which container, the sender of a call runs.
+- 25 adds the table `pruned_runs`, which keeps the key and the outcome of each run that was moved to a bundle.
 
 Do not run an older server on the same database at the same time.
 

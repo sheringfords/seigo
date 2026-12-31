@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/sheringfords/seigo/internal/epoch"
+	"github.com/sheringfords/seigo/internal/feedback"
 	"github.com/sheringfords/seigo/internal/guard"
 	"github.com/sheringfords/seigo/internal/logging"
 	"github.com/sheringfords/seigo/internal/proof"
@@ -290,4 +291,14 @@ func (e *Epochs) frontierGate(ctx context.Context, run store.RunRecord, claim bo
 		return &Refusal{Code: CodeFrontierUnavailable, Detail: err.Error()}
 	}
 	return nil
+}
+
+// Pruned is the refusal of a call whose key belongs to a run that was pruned. err is the
+// store.PrunedError.
+func Pruned(left *store.RunRecord, err error) *Refusal {
+	extras := map[string]any{"run_id": left.ID, "state": left.State}
+	if left.ReconciliationDisposition != "" {
+		extras["reconciliation_disposition"] = left.ReconciliationDisposition
+	}
+	return &Refusal{Code: feedback.CodeRunPruned, Detail: "the run of this key is over and was moved to an epoch bundle", Extras: extras, Cause: err}
 }

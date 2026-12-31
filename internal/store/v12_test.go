@@ -93,7 +93,7 @@ func TestExpiryIsExactWithinOneSecond(t *testing.T) {
 		if rows, err := st.ClaimDueWebhookOutbox(ctx, whole, "a", time.Minute, 9); err != nil || len(rows) != 0 {
 			t.Fatalf("a row was due before its time: %v %v", rows, err)
 		}
-		if n, err := st.PruneWebhookOutbox(ctx, whole); err != nil || n != 0 {
+		if n, lost, err := st.PruneWebhookOutbox(ctx, whole); err != nil || n != 0 || len(lost) != 0 {
 			t.Fatalf("pruned %d live rows, %v", n, err)
 		}
 		if rows, err := st.ClaimDueWebhookOutbox(ctx, later, "a", time.Minute, 9); err != nil || len(rows) != 1 {

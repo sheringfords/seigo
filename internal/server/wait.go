@@ -157,8 +157,10 @@ func (s *Server) tellCallers(ctx context.Context) error {
 		retire, send = gone > 0, send || gone > 0
 	}
 	if send {
-		// Failures are in the outbox, and the next sweep goes on.
-		_, _ = notify.DrainCallbacks(ctx, rel, s.callbacks, s.now())
+		// Failures of receivers are in the outbox, and the next sweep goes on.
+		if _, err := notify.DrainCallbacks(ctx, rel, s.callbacks, s.now(), s.undelivered); err != nil && !errors.Is(err, context.DeadlineExceeded) {
+			s.log.Warn("the callbacks that are due were not all sent; the next sweep goes on", "error", err)
+		}
 	}
 	return err
 }

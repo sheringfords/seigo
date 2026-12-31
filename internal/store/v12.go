@@ -273,6 +273,45 @@ func (s *Store) RecordWebhookOutboxFailure(ctx context.Context, id, claimToken, 
 	})
 }
 
+// pruneOutbox implements PruneWebhookOutbox. The rows that are lost go first and are
+// returned by their own DELETE, so two sweepers never report the same one.
+func pruneOutbox(ctx context.Context, tx shadowTx, nowUTC string) (int64, []OutboxRow, error) {
+	if err := fixedTimes(&nowUTC); err != nil {
+		return 0, nil, err
+	}
+	var lost []OutboxRow
+	if err := tx.query(ctx, `DELETE FROM webhook_outbox WHERE expires_at <= $1 AND status = 'pending' RETURNING `+outboxColumns, func(scan func(...any) error) error {
+		var r OutboxRow
+		if err := scan(r.scanFields()...); err != nil {
+			return err
+		}
+		lost = append(lost, r)
+		return nil
+	}, nowUTC); err != nil {
+		return 0, nil, err
+	}
+	n, err := tx.exec(ctx, `DELETE FROM webhook_outbox WHERE expires_at <= $1`, nowUTC)
+	return n + int64(len(lost)), lost, err
+}
+
+// PruneWebhookOutbox implements RelationalStore.
+func (s *Store) PruneWebhookOutbox(ctx context.Context, nowUTC string) (deleted int64, lost []OutboxRow, err error) {
+	err = s.shadowWrite(ctx, func(tx shadowTx) error {
+		deleted, lost, err = pruneOutbox(ctx, tx, nowUTC)
+		return err
+	})
+	return deleted, lost, err
+}
+
+// PruneWebhookOutbox implements RelationalStore on PostgreSQL.
+func (p *PostgresStore) PruneWebhookOutbox(ctx context.Context, nowUTC string) (deleted int64, lost []OutboxRow, err error) {
+	err = p.shadowWrite(ctx, func(tx shadowTx) error {
+		deleted, lost, err = pruneOutbox(ctx, tx, nowUTC)
+		return err
+	})
+	return deleted, lost, err
+}
+
 // pgFixedTime is fixedTimeLayout on the clock of the database, so sweepers on
 // hosts whose clocks differ agree on when a claim ends.
 const pgFixedTime = `to_char(%s AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US') || '000Z'`

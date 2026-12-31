@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/sheringfords/seigo/internal/proof"
 )
 
 // errNotATest is what OpenTestCopy returns in a program that is no test.
@@ -184,4 +186,33 @@ func PassTime(t testing.TB, be Backend, d time.Duration) {
 			AgeClaim(t, be, run.ID, d)
 		}
 	}
+}
+
+// PruneTestRuns prunes these runs without a bundle, as if now were later. On PostgreSQL
+// the clock of the database counts.
+func PruneTestRuns(ctx context.Context, be Backend, id *proof.Identity, now time.Time, runs ...string) error {
+	if !testing.Testing() {
+		return errNotATest
+	}
+	scope, _, err := CutEpochs(ctx, be, id, now)
+	if err != nil {
+		return err
+	}
+	r := PruneRequest{Scope: scope, Bundle: strings.Repeat("a", 64), MinAge: MinPruneAge, Now: now}
+	for _, run := range runs {
+		evs, err := be.ListEvents(ctx, run)
+		if err != nil {
+			return err
+		}
+		p := PruneRun{ID: run, Events: len(evs)}
+		for _, ev := range evs {
+			p.Root = ev.EventHash
+		}
+		r.Runs = append(r.Runs, p)
+	}
+	res, err := be.(Pruner).PruneRuns(ctx, r)
+	if err == nil && res.Pruned != len(runs) {
+		err = fmt.Errorf("not pruned: %v", res.Kept)
+	}
+	return err
 }

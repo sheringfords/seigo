@@ -15,7 +15,7 @@ import (
 
 // anchored puts each bundle into an epoch of its own, signed by its key, and returns
 // the log and the proofs of all events.
-func anchored(t *testing.T, bundles ...proof.Bundle) (recs []proof.AnchorRecord, p proof.AnchorProof) {
+func anchored(t testing.TB, bundles ...proof.Bundle) (recs []proof.AnchorRecord, p proof.AnchorProof) {
 	t.Helper()
 	ids := map[string]*proof.Identity{}
 	for _, b := range []byte("abcx") {

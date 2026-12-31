@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"strconv"
 	"strings"
@@ -124,6 +125,10 @@ func gateErrorOf(ref *admission.Refusal) *gateError {
 		return g
 	}
 	g := &gateError{status: http.StatusConflict, code: ref.Code, detail: ref.Detail, extras: map[string]any{"detail": ref.Detail}}
+	if ref.Code == feedback.CodeRunPruned {
+		g.extras = maps.Clone(ref.Extras)
+		g.extras["detail"] = ref.Detail
+	}
 	if ref.Code == effectkernel.CodeQuarantined {
 		g.status, g.problemType, g.title = http.StatusForbidden, problemTypeQuarantined, "Quarantined"
 	}

@@ -7,10 +7,12 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"slices"
 	"time"
 
+	"github.com/sheringfords/seigo/internal/metrics"
 	"github.com/sheringfords/seigo/internal/notify"
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/statedir"
@@ -21,13 +23,17 @@ func cmdAnchor(args []string) int { return runAnchor(args, os.Stdout, os.Stderr)
 
 func runAnchor(args []string, stdout, stderr io.Writer) int {
 	usage := func() int {
-		fmt.Fprintln(stderr, `usage: seigo anchor publish [--file <log>] [--url <https://...>] [--new-log] [--state <dir>] [--dsn <dsn>]
+		fmt.Fprintln(stderr, archiveUsage)
+		fmt.Fprintln(stderr, `       seigo anchor publish [--file <log>] [--url <https://...>] [--new-log] [--state <dir>] [--dsn <dsn>]
        seigo anchor prove <run-id> [--state <dir>] [--dsn <dsn>]   (prints the anchor proof of the run's events)
        seigo anchor check <log>... --key-history <keys.json> | --key <signing.pub>`)
 		return exitUsage
 	}
 	if len(args) == 0 {
 		return usage()
+	}
+	if args[0] == "export" || args[0] == "prune" {
+		return runArchive(args, stdout, stderr)
 	}
 	fail := func(err error) int {
 		fmt.Fprintf(stderr, "error: %v\n", err)
@@ -144,25 +150,29 @@ func newAnchors(stateDir string, id *proof.Identity, file, target string) ([]not
 }
 
 // runAnchors publishes to the anchors until ctx ends, and once more then. An anchor
-// that does not answer holds back nothing else.
-func runAnchors(ctx context.Context, be store.Backend, id *proof.Identity, anchors []notify.Anchor, every time.Duration, warnings io.Writer) {
-	publish := func(ctx context.Context) {
+// that does not answer holds back nothing else. Each failure is logged and counted.
+func runAnchors(ctx context.Context, be store.Backend, id *proof.Identity, anchors []notify.Anchor, every time.Duration, log *slog.Logger, count *metrics.Registry) {
+	publish := func(ctx context.Context, last bool) {
 		for _, a := range anchors {
-			if _, err := notify.PublishAnchors(ctx, be, id, a, time.Now()); err != nil && ctx.Err() == nil {
-				fmt.Fprintf(warnings, "warning: new events are not anchored: %v\n", err)
+			if !last && ctx.Err() != nil {
+				return // it stops, and the last round begins with all of them
+			}
+			if _, err := notify.PublishAnchors(ctx, be, id, a, time.Now()); err != nil {
+				count.AlertFailed(metrics.Anchor, false)
+				log.Error("new events are not anchored", "anchor", a.Name(), "error", err)
 			}
 		}
 	}
 	tick := time.NewTicker(every)
 	defer tick.Stop()
 	for {
-		publish(ctx)
+		publish(ctx, false)
 		select {
 		case <-tick.C:
 		case <-ctx.Done():
 			last, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 			defer cancel()
-			publish(last)
+			publish(last, true)
 			return
 		}
 	}

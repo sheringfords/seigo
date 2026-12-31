@@ -140,7 +140,11 @@ func TestEpochsOfAnotherHistory(t *testing.T) {
 	appendEvents(t, st, id, "r", 1)
 	eventRun(t, st, "other")
 	appendEvents(t, st, id, "other", 1)
-	check("another event is in its place")
+	check("another event is after its place")
+	if _, err := st.db.Exec(`UPDATE events SET id = 3 WHERE id = (SELECT MAX(id) FROM events)`); err != nil {
+		t.Fatal(err)
+	}
+	check("another event has its number, as after a restore")
 
 	old, _, _, err := epochStateOf(t, st)
 	if err != nil {

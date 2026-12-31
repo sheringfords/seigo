@@ -759,14 +759,3 @@ func (p *PostgresStore) EnqueueWebhookOutbox(ctx context.Context, row OutboxRow)
 	)
 	return err
 }
-
-func (p *PostgresStore) PruneWebhookOutbox(ctx context.Context, nowUTC string) (int64, error) {
-	if err := fixedTimes(&nowUTC); err != nil {
-		return 0, err
-	}
-	tag, err := p.pool.Exec(ctx, `DELETE FROM webhook_outbox WHERE expires_at <= $1`, nowUTC)
-	if err != nil {
-		return 0, err
-	}
-	return tag.RowsAffected(), nil
-}

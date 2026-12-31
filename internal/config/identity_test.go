@@ -64,3 +64,28 @@ func TestMoneyAndIdentitySettingsAreChecked(t *testing.T) {
 		}
 	}
 }
+
+// What may be pruned is older than every window that still counts a run.
+func TestLongestWindow(t *testing.T) {
+	const day = 24 * time.Hour
+	policy := func(w string) *PolicyConfig { return &PolicyConfig{Window: w} }
+	for name, c := range map[string]struct {
+		cfg  Config
+		want time.Duration
+	}{
+		"nothing":             {Config{}, DefaultIdentityWindow},
+		"shorter":             {Config{Targets: map[string]TargetConfig{"t": {EffectIdentityWindow: "1h"}}}, DefaultIdentityWindow},
+		"breaker":             {Config{CircuitBreaker: policy("960h")}, 40 * day},
+		"action identity":     {Config{Actions: map[string]Action{"a": {EffectIdentityWindow: "984h"}}}, 41 * day},
+		"action retention":    {Config{Actions: map[string]Action{"a": {DedupeRetention: "1008h"}}}, 42 * day},
+		"action policy":       {Config{Actions: map[string]Action{"a": {Policy: policy("1032h")}}}, 43 * day},
+		"target identity":     {Config{Targets: map[string]TargetConfig{"t": {EffectIdentityWindow: "1056h"}}}, 44 * day},
+		"target retention":    {Config{Targets: map[string]TargetConfig{"t": {DedupeRetention: "1080h"}}}, 45 * day},
+		"retention of a tool": {Config{Targets: map[string]TargetConfig{"t": {ToolDedupeRetention: map[string]string{"x": "1104h"}}}}, 46 * day},
+		"target policy":       {Config{Targets: map[string]TargetConfig{"t": {Policy: policy("1128h")}}}, 47 * day},
+	} {
+		if got := c.cfg.LongestWindow(); got != c.want {
+			t.Errorf("%s: %s, want %s", name, got, c.want)
+		}
+	}
+}

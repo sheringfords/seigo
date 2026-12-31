@@ -50,7 +50,7 @@ fuzz:
 # With the 1,000 seeds of the probe packs, of which race runs 100.
 sim:
 	go run ./cmd/seigo-sim --seed 20260301 --schedules 5000
-	go test -count=1 -v -run '^TestProbePackDST' ./internal/sim
+	go test -count=1 -v -run '^(TestProbePackDST|TestTargetsThatFail|TestProbesThatAreFalse)' ./internal/sim
 
 demo:
 	bash examples/ambiguous-migration-demo.sh

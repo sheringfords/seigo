@@ -101,6 +101,22 @@ An [Execution Witness](witness-v1.md) names its events by hash. To check it too,
 seigo verify w.json --key-history keys.json --anchor anchor.log --anchor-proof p.anchor.json --bundle p.json
 ```
 
+### Move old runs to bundles
+
+`seigo anchor export` writes runs that are over, with the epochs that hold their events, into files of the form `seigo.epoch-bundle.v1`.
+Anybody with the public key can check such a file without a server:
+
+```bash
+seigo verify epochs-1-12-3fa9c1d07b2e.json --key-history keys.json --anchor anchor.log
+```
+
+The check covers the signature of the file, the signed root of each epoch, the signed chain of each run, and that each event is in one of the epochs.
+Without `--anchor` it does not show that the epochs are the ones that you anchored. As in a proof, secrets are redacted, and the answers
+of targets are there as digests only.
+
+`seigo anchor prune` deletes the runs of a bundle from the store. [Operations](operations.md#move-old-runs-to-bundles) has the steps. Afterwards
+`seigo anchor prove <run>` no longer works for those runs: the bundle has the proof. Fetch the log to a file first if your anchor is a URL.
+
 ## If a key was stolen
 
 1. Stop every server.

@@ -65,12 +65,13 @@ func ptr[T any](v T) *T { return &v }
 func TestExposition(t *testing.T) {
 	r := New()
 	var b strings.Builder
-	if err := r.Write(&b, Now{OpenUncertain: ptr(0), AuditGaps: ptr(int64(0))}); err != nil {
+	if err := r.Write(&b, Now{OpenUncertain: ptr(0), OldestUncertain: ptr(time.Duration(0)), AuditGaps: ptr(int64(0))}); err != nil {
 		t.Fatal(err)
 	}
 	empty := parse(t, b.String())
 	for _, name := range []string{`seigo_gate_latency_seconds_count{result="sent"}`, `seigo_runs_total{state="uncertain"}`, "seigo_open_uncertain_runs{}",
-		"seigo_audit_gaps_total{}", "seigo_resource_queue_depth{}", "seigo_dispatch_lease_expirations_total{}", `seigo_reconcile_probes_total{verdict="absent"}`} {
+		"seigo_audit_gaps_total{}", "seigo_resource_queue_depth{}", "seigo_dispatch_lease_expirations_total{}", `seigo_reconcile_probes_total{verdict="absent"}`,
+		"seigo_oldest_uncertain_age_seconds{}", `seigo_alert_failures_total{channel="anchor"}`, `seigo_alerts_dropped_total{channel="webhook"}`} {
 		if v, ok := empty[name]; !ok || v != 0 {
 			t.Errorf("%s is %v, there: %v", name, v, ok)
 		}
@@ -85,8 +86,11 @@ func TestExposition(t *testing.T) {
 	r.Reached("nowhere")
 	r.LeaseExpired()
 	r.Probed("absent")
+	r.AlertFailed(Notification, false)
+	r.AlertFailed(Notification, true)
+	r.AlertFailed("pigeon", false)
 	b.Reset()
-	if err := r.Write(&b, Now{OpenUncertain: ptr(4), AuditGaps: ptr(int64(5)), QueueDepth: 6}); err != nil {
+	if err := r.Write(&b, Now{OpenUncertain: ptr(4), OldestUncertain: ptr(90 * time.Second), AuditGaps: ptr(int64(5)), QueueDepth: 6, Disk: &Disk{Free: 7, Total: 8}}); err != nil {
 		t.Fatal(err)
 	}
 	got := parse(t, b.String())
@@ -108,6 +112,13 @@ func TestExposition(t *testing.T) {
 		`seigo_open_uncertain_runs{}`:                                  4,
 		`seigo_audit_gaps_total{}`:                                     5,
 		`seigo_resource_queue_depth{}`:                                 6,
+		`seigo_alert_failures_total{channel="notification"}`:           2,
+		`seigo_alerts_dropped_total{channel="notification"}`:           1,
+		`seigo_alert_failures_total{channel="other"}`:                  1,
+		`seigo_alerts_dropped_total{channel="callback"}`:               0,
+		`seigo_oldest_uncertain_age_seconds{}`:                         90,
+		`seigo_state_disk_free_bytes{}`:                                7,
+		`seigo_state_disk_size_bytes{}`:                                8,
 		`seigo_store_up{}`:                                             1,
 	} {
 		if v, ok := got[name]; !ok || v < want-1e-9 || v > want+1e-9 {
@@ -123,6 +134,11 @@ func TestExpositionWithoutTheStore(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := parse(t, b.String())
+	for _, name := range []string{"seigo_oldest_uncertain_age_seconds{}", "seigo_state_disk_free_bytes{}"} {
+		if v, ok := got[name]; ok {
+			t.Errorf("%s is %v, and nobody knows it", name, v)
+		}
+	}
 	if _, ok := got["seigo_audit_gaps_total{}"]; ok || got["seigo_store_up{}"] != 0 || got["seigo_open_uncertain_runs{}"] != 1 {
 		t.Errorf("%v", got)
 	}
@@ -134,6 +150,7 @@ func TestCountingFromManyGoroutines(t *testing.T) {
 	(*Registry)(nil).Reached("failed")
 	(*Registry)(nil).LeaseExpired()
 	(*Registry)(nil).Probed("absent")
+	(*Registry)(nil).AlertFailed(Webhook, true)
 	var wg sync.WaitGroup
 	for range 8 {
 		wg.Go(func() {

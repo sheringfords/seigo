@@ -29,7 +29,7 @@ func ed25519Remote(key ed25519.PrivateKey) remote {
 }
 
 // chain signs a run of n events, each with the key that keyOf returns.
-func chain(t *testing.T, run string, n int, keyOf func(seq int) *proof.Identity) proof.Bundle {
+func chain(t testing.TB, run string, n int, keyOf func(seq int) *proof.Identity) proof.Bundle {
 	t.Helper()
 	b := proof.Bundle{SchemaVersion: proof.SchemaVersion, Run: proof.RunSummary{RunID: run, ActionName: "a", IdempotencyKey: "k-" + run}}
 	for seq := 1; seq <= n; seq++ {
@@ -52,7 +52,7 @@ func seedKey(b byte) ed25519.PrivateKey {
 	return ed25519.NewKeyFromSeed([]byte(strings.Repeat(string(b), ed25519.SeedSize)))
 }
 
-func remoteIdentity(t *testing.T, b byte) *proof.Identity {
+func remoteIdentity(t testing.TB, b byte) *proof.Identity {
 	t.Helper()
 	id, err := proof.NewIdentity(ed25519Remote(seedKey(b)))
 	if err != nil {

@@ -26,6 +26,14 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	} else {
 		now.OpenUncertain = &n
 	}
+	if age, err := s.oldestUncertain(ctx); err != nil {
+		s.log.Error("metrics: the age of the oldest UNCERTAIN run cannot be read", "error", err)
+	} else {
+		now.OldestUncertain = &age
+	}
+	if space, _, err := s.disk(); err == nil {
+		now.Disk = &metrics.Disk{Free: space.Free, Total: space.Total}
+	}
 	if gaps, err := store.ReadAuditGaps(ctx, s.store); err != nil {
 		s.log.Error("metrics: the audit gaps cannot be read", "error", err)
 	} else {

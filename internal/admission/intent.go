@@ -57,6 +57,9 @@ type Intent struct {
 	Legacy bool
 	// Previous is the run of the occurrence before this one, or nil.
 	Previous *store.RunRecord
+
+	// pruned is the store.PrunedError of Run, which then has nothing but its state.
+	pruned error
 }
 
 // ResolveIntent finds the key of a call that came without one.
@@ -81,6 +84,9 @@ func ResolveIntent(ctx context.Context, be store.Backend, now time.Time, call De
 		if err == nil && (found.Run == nil || overFor(*found.Run, now, window)) {
 			err = ErrIntentKeyRequired
 		}
+		if err == nil {
+			err = found.pruned
+		}
 		return found, err
 	}
 	// Only a first occurrence can begin a scope. A later one belongs to the scope of
@@ -97,10 +103,16 @@ func ResolveIntent(ctx context.Context, be store.Backend, now time.Time, call De
 		}
 	}
 	found, err := call.find(look, scope, occurrence)
+	if err == nil {
+		err = found.pruned
+	}
 	if err != nil || occurrence == 1 {
 		return found, err
 	}
 	previous, err := call.find(look, scope, occurrence-1)
+	if err == nil {
+		err = previous.pruned
+	}
 	found.Previous = previous.Run
 	return found, err
 }
@@ -119,11 +131,16 @@ func (call DerivedCall) find(look lookup, scope, occurrence int) (Intent, error)
 		if errors.Is(err, store.ErrNotFound) {
 			continue
 		}
+		// A pruned run is over, so it can end its scope. It answers no call.
+		var pruned error
+		if left := store.PrunedRun(err); left != nil {
+			run, pruned, err = left, err, nil
+		}
 		if err != nil {
 			return Intent{}, fmt.Errorf("look up the operation key: %w", err)
 		}
-		if i == 0 || call.Mine == nil || call.Mine(*run) {
-			found.Key, found.Run, found.Legacy = key, run, i > 0
+		if i == 0 || pruned != nil || call.Mine == nil || call.Mine(*run) {
+			found.Key, found.Run, found.Legacy, found.pruned = key, run, i > 0, pruned
 			break
 		}
 	}

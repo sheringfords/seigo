@@ -295,6 +295,16 @@ func (c *Coordinator) mutateSaga(ctx context.Context, txID string, createOnly bo
 	return c.mutateLocal(txID, createOnly, fn)
 }
 
+// mutateSagaWithRuns is mutateSaga for a change that writes a reference to a run. It has
+// to read that run from runs, which keeps it from being pruned. runs is nil without a
+// store.
+func (c *Coordinator) mutateSagaWithRuns(ctx context.Context, txID string, fn func(*Saga, store.RunView) error) (*Saga, error) {
+	if c.be != nil {
+		return c.mutateStored(ctx, txID, false, fn)
+	}
+	return c.mutateLocal(txID, false, func(s *Saga) error { return fn(s, nil) })
+}
+
 func (c *Coordinator) mutateStored(ctx context.Context, txID string, createOnly bool, change func(*Saga, store.RunView) error) (*Saga, error) {
 	var out Saga
 	err := c.be.UpdateKVWithRuns(ctx, kvNamespace, txID, func(runs store.RunView, cur []byte, exists bool) ([]byte, error) {
@@ -473,9 +483,15 @@ func (c *Coordinator) AddStep(ctx context.Context, txID string, step Step) error
 	if step.Effect == effectPivot && strings.TrimSpace(step.CompensateAction) != "" {
 		return fmt.Errorf("%w: pivot step %q is irreversible and cannot declare compensate_action", ErrPivotOrdering, step.ID)
 	}
-	_, err := c.mutateSaga(ctx, txID, false, func(s *Saga) error {
+	_, err := c.mutateSagaWithRuns(ctx, txID, func(s *Saga, runs store.RunView) error {
 		if s.State != StateOpen {
 			return fmt.Errorf("%w: %s is %s", ErrTxClosed, txID, s.State)
+		}
+		if runs != nil && step.OperationKey != "" {
+			// The key can be that of an old run. The step holds it from here on.
+			if _, err := runs.RunByKey(ctx, step.OperationKey); err != nil && !errors.Is(err, store.ErrNotFound) {
+				return fmt.Errorf("the run of step %q: %w", step.ID, err)
+			}
 		}
 		if _, dup := s.Steps[step.ID]; dup {
 			return fmt.Errorf("duplicate step id %q in saga %s", step.ID, txID)
@@ -559,25 +575,13 @@ func (c *Coordinator) CommitStep(ctx context.Context, txID, stepID, runID string
 	runID = strings.TrimSpace(runID)
 	var validatedRun *store.RunRecord
 	if c.be != nil {
-		rid := runID
-		if rid == "" {
+		if runID == "" {
 			return errors.New("run_id is required when saga coordinator is backed by store.Backend")
 		}
-		rec, err := c.be.GetRunByID(ctx, rid)
-		if err != nil {
-			return fmt.Errorf("validate run_id %q: %w", runID, err)
+		var err error
+		if validatedRun, err = committedRun(ctx, c.be.GetRunByID, runID); err != nil {
+			return err
 		}
-		switch rec.State {
-		case "REPORTED_SUCCESS", "VERIFIED", "RECONCILED":
-			// Fail closed: a RECONCILED run without an explicit succeeded
-			// disposition is never evidence that the step's effect happened.
-			if rec.State == "RECONCILED" && rec.ReconciliationDisposition != "succeeded" {
-				return fmt.Errorf("run_id %q reconciled with non-succeeded disposition %q", runID, rec.ReconciliationDisposition)
-			}
-		default:
-			return fmt.Errorf("run_id %q is in non-committed state %q", runID, rec.State)
-		}
-		validatedRun = rec
 	}
 	check := func(s *Saga) error {
 		if s.State != StateOpen {
@@ -621,7 +625,15 @@ func (c *Coordinator) CommitStep(ctx context.Context, txID, stepID, runID string
 			return err
 		}
 	}
-	_, err := c.mutateSaga(ctx, txID, false, func(s *Saga) error {
+	_, err := c.mutateSagaWithRuns(ctx, txID, func(s *Saga, runs store.RunView) error {
+		if runs != nil {
+			// Once more, in the transaction of the reference: the run can have been
+			// pruned since. From here on it cannot.
+			var err error
+			if validatedRun, err = committedRun(ctx, runs.RunByID, runID); err != nil {
+				return err
+			}
+		}
 		if err := check(s); err != nil {
 			return err
 		}
@@ -649,6 +661,25 @@ func (c *Coordinator) CommitStep(ctx context.Context, txID, stepID, runID string
 		)
 	})
 	return err
+}
+
+// committedRun returns a run that is evidence of an effect.
+func committedRun(ctx context.Context, byID readRun, runID string) (*store.RunRecord, error) {
+	rec, err := byID(ctx, runID)
+	if err != nil {
+		return nil, fmt.Errorf("validate run_id %q: %w", runID, err)
+	}
+	switch rec.State {
+	case "REPORTED_SUCCESS", "VERIFIED", "RECONCILED":
+		// Fail closed: a RECONCILED run without an explicit succeeded
+		// disposition is never evidence that the step's effect happened.
+		if rec.State == "RECONCILED" && rec.ReconciliationDisposition != "succeeded" {
+			return nil, fmt.Errorf("run_id %q reconciled with non-succeeded disposition %q", runID, rec.ReconciliationDisposition)
+		}
+	default:
+		return nil, fmt.Errorf("run_id %q is in non-committed state %q", runID, rec.State)
+	}
+	return rec, nil
 }
 
 // CommitTx finalizes an OPEN saga once all registered steps are COMMITTED.

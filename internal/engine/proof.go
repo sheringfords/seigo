@@ -23,12 +23,16 @@ func (e *Engine) BuildProof(ctx context.Context, runID string) (*proof.Bundle, e
 		return nil, fmt.Errorf("run %s has no signed events", run.ID)
 	}
 
-	claims := buildClaims(*run, events)
-	rootHash := events[len(events)-1].EventHash
+	bundle := BundleOf(*run, events)
+	bundle.GeneratedAt, bundle.KeyID, bundle.PublicKeyPEM = e.nowUTC(), e.Identity.KeyID, e.Identity.PublicPEM
+	return &bundle, nil
+}
 
-	bundle := &proof.Bundle{
+// BundleOf puts a run and its events, of which there is at least one, into a bundle. It
+// does not say who signed it, and when it was made.
+func BundleOf(run store.RunRecord, events []proof.Event) proof.Bundle {
+	return proof.Bundle{
 		SchemaVersion: proof.SchemaVersion,
-		GeneratedAt:   e.nowUTC(),
 		Run: proof.RunSummary{
 			RunID:                     run.ID,
 			ActionName:                proof.RedactTextSecrets(run.ActionName),
@@ -44,13 +48,10 @@ func (e *Engine) BuildProof(ctx context.Context, runID string) (*proof.Bundle, e
 			CreatedAt:                 run.CreatedAt,
 			UpdatedAt:                 run.UpdatedAt,
 		},
-		KeyID:        e.Identity.KeyID,
-		PublicKeyPEM: e.Identity.PublicPEM,
-		RootHash:     rootHash,
-		Claims:       claims,
-		Events:       events,
+		RootHash: events[len(events)-1].EventHash,
+		Claims:   buildClaims(run, events),
+		Events:   events,
 	}
-	return bundle, nil
 }
 
 func buildClaims(run store.RunRecord, events []proof.Event) proof.ClaimBoundary {

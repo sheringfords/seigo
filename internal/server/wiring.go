@@ -425,9 +425,13 @@ func (s *Server) notifyEvent(ctx context.Context, w http.ResponseWriter, id, kin
 		return
 	}
 	key := kind + ":" + id
+	unsent := func(err error) { // nothing is in the outbox, so no sweep sends it
+		w.Header().Set("X-Seigo-Notify-Status", "prepare_failed")
+		s.undelivered(notify.Failure{ID: key, EventID: id, Kind: kind, Dropped: true, Err: err})
+	}
 	event, err := s.notifyWebhook.Prepare(ctx, id, kind, kind, 15*time.Minute)
 	if err != nil {
-		w.Header().Set("X-Seigo-Notify-Status", "prepare_failed")
+		unsent(err)
 		return
 	}
 	format := s.webhookFormat
@@ -437,7 +441,7 @@ func (s *Server) notifyEvent(ctx context.Context, w http.ResponseWriter, id, kin
 	// Enqueue durably into webhook_outbox without blocking the agent request path;
 	// the HA LeaderLoop drains due rows asynchronously with exponential backoff.
 	if err := notify.EnqueueOutbox(ctx, s.store, key, s.webhookURL, format, s.webhookChatID, event, s.now()); err != nil {
-		w.Header().Set("X-Seigo-Notify-Status", "prepare_failed")
+		unsent(err)
 		return
 	}
 	w.Header().Set("X-Seigo-Notify-Status", "queued")

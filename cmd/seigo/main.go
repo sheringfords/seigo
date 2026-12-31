@@ -33,6 +33,7 @@ import (
 	"github.com/sheringfords/seigo/internal/ifc"
 	"github.com/sheringfords/seigo/internal/logging"
 	"github.com/sheringfords/seigo/internal/mcp"
+	"github.com/sheringfords/seigo/internal/metrics"
 	"github.com/sheringfords/seigo/internal/notify"
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/protocol"
@@ -532,11 +533,11 @@ func (k *keyFiles) Set(path string) error {
 }
 
 // cmdVerify checks any evidence offline: a proof bundle, an Execution Witness, a
-// shadow or an execution receipt, an anchor log or a probe pack. A run's ID stands for its record in the local state directory, and a
+// shadow or an execution receipt, an anchor log, an epoch bundle or a probe pack. A run's ID stands for its record in the local state directory, and a
 // session's ID runs the session's checks on its server.
 func cmdVerify(args []string) int {
 	usage := func() int {
-		fmt.Fprintln(os.Stderr, "usage: seigo verify <proof.json | witness.json | receipt.json | anchor.log | probe-pack.yaml | run-id | session> [--key <signing.pub | key_id=base64>]... [--key-history <keys.json>] [--merkle attestation.json] [--merkle-head <hex>] [--anchor <log>]... [--anchor-proof <file>] [--bundle <proof.json>] [--require-terminal]")
+		fmt.Fprintln(os.Stderr, "usage: seigo verify <proof.json | witness.json | receipt.json | anchor.log | epoch-bundle.json | probe-pack.yaml | run-id | session> [--key <signing.pub | key_id=base64>]... [--key-history <keys.json>] [--merkle attestation.json] [--merkle-head <hex>] [--anchor <log>]... [--anchor-proof <file>] [--bundle <proof.json>] [--require-terminal]")
 		return 2
 	}
 	vfs := flag.NewFlagSet("verify", flag.ContinueOnError)
@@ -558,6 +559,18 @@ func cmdVerify(args []string) int {
 	}
 	if len(files) != 1 {
 		return usage()
+	}
+	if isEpochBundle(files[0]) {
+		if *merklePath != "" || *merkleHead != "" || *anchorProof != "" || *bundleFile != "" || *requireTerminal {
+			fmt.Fprintln(os.Stderr, "error: an epoch bundle takes --key or --key-history, and --anchor")
+			return 2
+		}
+		ring, err := trusted.keyring(*historyFile)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			return 2
+		}
+		return verifyEpochBundle(files[0], ring, anchorLogs, os.Stdout, os.Stderr)
 	}
 	if (len(anchorLogs) > 0) != (*anchorProof != "") || *bundleFile != "" && len(anchorLogs) == 0 {
 		fmt.Fprintln(os.Stderr, "error: --anchor and --anchor-proof go together, and --bundle needs both")
@@ -1171,6 +1184,9 @@ func shellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'"
 }
 
+// maxFreeDiskMiB is an exbibyte: more is a mistake, and far more does not fit in bytes.
+const maxFreeDiskMiB = 1 << 40
+
 func cmdServe(args []string) int {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	listen := fs.String("listen", "127.0.0.1:7700", "HTTP listen address")
@@ -1206,6 +1222,7 @@ func cmdServe(args []string) int {
 	anchorFile := fs.String("anchor-file", "", "append the signed epoch roots of all events to this file, outside the state directory and best on append-only storage")
 	anchorURL := fs.String("anchor-url", "", "post the signed epoch roots of all events to this HTTPS URL")
 	anchorEvery := fs.Duration("anchor-interval", 5*time.Minute, "how often new events are anchored (1s to 24h)")
+	minFreeDisk := fs.Uint("min-free-disk-mib", 1024, "free MiB that the disk of the state directory needs; with less /v1/health says degraded, and with less than an eighth of it a server with SQLite is unhealthy (0: not checked)")
 	logFormat := fs.String("log-format", "text", "how the server writes its log to standard error: text or json, one record per line")
 	drainTimeout := fs.Duration("drain-timeout", 15*time.Second, "how long calls in flight may take when the server is stopped, before they are cut off and recorded as UNCERTAIN (0s to 10m); the process ends at most 15 seconds after that")
 	if err := fs.Parse(args); err != nil {
@@ -1289,6 +1306,10 @@ func cmdServe(args []string) int {
 			fmt.Fprintln(os.Stderr, "error: --require-dpop requires --public-url with the trusted external HTTPS origin")
 			return 2
 		}
+	}
+	if *minFreeDisk > maxFreeDiskMiB {
+		fmt.Fprintf(os.Stderr, "error: --min-free-disk-mib is more than %d\n", maxFreeDiskMiB)
+		return 2
 	}
 	if *mtlsOperators != "" && !mtlsEnabled {
 		fmt.Fprintln(os.Stderr, "error: --mtls-operators requires mTLS")
@@ -1421,7 +1442,11 @@ func cmdServe(args []string) int {
 		}
 	}
 
+	registry := metrics.New()
 	notifier := alert.New(resolveWebhookFlag(*webhookFlag))
+	if notifier != nil {
+		notifier.Log, notifier.Metrics = logger, registry
+	}
 	defer func() {
 		if notifier != nil {
 			notifier.Flush(2 * time.Second)
@@ -1489,6 +1514,8 @@ func cmdServe(args []string) int {
 		InsecureLocalDev: *insecureLocalDev,
 		WorkDir:          wd,
 		StateDir:         res.Dir,
+		Metrics:          registry,
+		MinFreeDisk:      uint64(*minFreeDisk) << 20,
 		BackendKind:      backendKind,
 		Version:          version,
 		// Shell actions are unsandboxed; server.New prints a loud warning when on.
@@ -1547,7 +1574,7 @@ func cmdServe(args []string) int {
 		anchorsDone := make(chan struct{})
 		go func() {
 			defer close(anchorsDone)
-			runAnchors(anchorCtx, be, id, anchors, *anchorEvery, logging.Lines(logger))
+			runAnchors(anchorCtx, be, id, anchors, *anchorEvery, logger, registry)
 		}()
 		defer func() { // after the last calls have ended
 			cancelAnchors()

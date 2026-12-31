@@ -72,7 +72,10 @@ func registerEffect(ctx context.Context, tx shadowTx, e EffectIdentity, bytewise
 				AND r.updated_at`+bytewise+` >= $4
 			OR i.seq < mine.seq AND (r.state = 'AWAITING_APPROVAL' OR r.state IN ('PENDING', 'RETRYABLE_CONFLICT') AND i.registered_at`+bytewise+` >= $4))
 		ORDER BY i.seq LIMIT 1`, func(scan func(...any) error) error { return scan(&other) }, e.RunID, e.TenantID, e.Digest, since)
-	return other, err
+	if err != nil || other != "" {
+		return other, err
+	}
+	return prunedEffect(ctx, tx, e, since, bytewise)
 }
 
 // RegisterEffect implements Backend.
