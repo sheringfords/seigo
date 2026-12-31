@@ -161,13 +161,22 @@ func (s *Session) base() BranchBase {
 // returned masked or not at all.
 func (m *Manager) copyDatabase(ctx context.Context, app config.ShadowApp, s *Session, name string) (*DBBranch, error) {
 	if app.Database != nil { // before anything is read from production
-		if err := app.Database.CheckMasking(); err != nil {
+		if m.RequireMasking {
+			if err := app.Database.CheckMaskingStrict(); err != nil {
+				return nil, fmt.Errorf("shadow: %w", err)
+			}
+		} else if err := app.Database.CheckMasking(); err != nil {
 			return nil, fmt.Errorf("shadow: %w", err)
 		}
 	}
 	p, err := m.branches(app, s)
 	if err != nil {
 		return nil, err
+	}
+	// Delete temporary raw pg_dump archives as soon as restore and masking finish
+	// (or on error) so raw production dumps never sit on the host for the session.
+	if app.Database != nil && app.Database.Driver == "postgres" && p.Kind() == config.BranchDump {
+		defer func() { _ = os.Remove(m.snapshot(s.ID)) }()
 	}
 	masking, made := app.Database.Masking, name
 	var key maskKey
@@ -392,6 +401,14 @@ func (d dumpBranches) Prepare(ctx context.Context) (BranchBase, error) {
 }
 
 func (d dumpBranches) Create(ctx context.Context, name string, base BranchBase) (*DBBranch, error) {
+	if _, err := os.Stat(d.snapshot); errors.Is(err, os.ErrNotExist) {
+		if err := d.db.snapshot(ctx, d.snapshot); err != nil {
+			return nil, err
+		}
+	}
+	if _, ok := d.db.(pgDB); ok {
+		defer func() { _ = os.Remove(d.snapshot) }()
+	}
 	a, err := d.db.clone(ctx, d.snapshot, name)
 	if err != nil {
 		return nil, err

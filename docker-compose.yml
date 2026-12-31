@@ -1,6 +1,6 @@
 services:
   postgres:
-    image: postgres:16-alpine
+    image: postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
     environment:
       POSTGRES_USER: ${SEIGO_PG_USER:-seigo}
       POSTGRES_PASSWORD: ${SEIGO_PG_PASSWORD:?set SEIGO_PG_PASSWORD}
@@ -30,13 +30,14 @@ services:
       - "127.0.0.1:7701:7701"
     volumes:
       - seigo_state:/var/lib/seigo
+      - seigo_checkpoint:/var/lib/seigo-checkpoint
     # Plain HTTP inside the container. --trust-upstream-tls is right only while
     # the port is published on the loopback address of the host, or behind a
     # proxy that ends TLS. To publish it anywhere else, give Seigo --tls-cert and
     # --tls-key instead.
     # --drain-timeout (15s) and the time to record what was cut off.
     stop_grace_period: 35s
-    command: ["serve", "--listen", "0.0.0.0:7700", "--trust-upstream-tls", "--state", "/var/lib/seigo"]
+    command: ["serve", "--listen", "0.0.0.0:7700", "--trust-upstream-tls", "--state", "/var/lib/seigo", "--authority-checkpoint", "/var/lib/seigo-checkpoint/checkpoint.json"]
 
   seigo-inspect:
     build:
@@ -59,3 +60,4 @@ services:
 volumes:
   seigo_pgdata:
   seigo_state:
+  seigo_checkpoint:

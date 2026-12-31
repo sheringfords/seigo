@@ -90,6 +90,10 @@ Unless the file says otherwise:
 - a route or tool that is not listed is refused. `allow: ["POST /v1/orders/*"]` adds routes:
   `*` stands for one segment, and at the end for everything below;
 - the credential is not added to reads (`reads: true` adds it);
+- brokered credentials require `https://` or a loopback IP address; plaintext `http://` to a non-loopback host is refused;
+- approval holds expire after 24 hours by default when `total_deadline` is unset;
+- `read_only_routes` accepts `GET`, `HEAD`, `OPTIONS`, `POST`, `PUT`, `PATCH`, and `DELETE`; reads not in `read_only_routes` follow `allow_routes`, policy, and approval;
+- shadow databases in production mode fail closed unless sensitive tables and `masking` are configured or `allow_unmasked: true` is set;
 - the target pauses while 3 outcomes are unknown.
 
 `max_amount` and `approve_above` count in the currency's smallest unit. A call that names no

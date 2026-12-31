@@ -54,6 +54,9 @@ type Options struct {
 	// QuarantineBytes bounds what the pushes of one session take on disk; 0 is
 	// the default of 1 GiB.
 	QuarantineBytes int64
+	// RequireMasking makes shadow cloning fail closed on unlabelled databases
+	// unless allow_unmasked: true is explicitly configured.
+	RequireMasking bool
 	// PolicyRevision describes the current policy of an API target.
 	PolicyRevision func(target string) string
 	// Admit refuses quarantined principals.

@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 
-FROM golang:1.26-alpine AS builder
+FROM golang:1.26-alpine@sha256:4d2cf55d41880773be5cf6ad35fbdd53d3555d44e476a7892594482eac973bbe AS builder
 WORKDIR /src
 
 COPY go.mod go.sum ./
@@ -11,7 +11,7 @@ ARG VERSION=1.2.0-dev
 RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o /out/seigo ./cmd/seigo \
  && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/seigo-inspect ./cmd/seigo-inspect
 
-FROM alpine:3.21
+FROM alpine:3.21@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab
 RUN apk add --no-cache ca-certificates wget \
  && adduser -D -u 10001 seigo \
  && mkdir -p /var/lib/seigo \

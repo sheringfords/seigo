@@ -737,12 +737,21 @@ Capability leases and approval tokens do not come back to life. Each belongs to 
 [clean stop](#restarts-and-authority) left it. A failed maintenance sweep does not begin one. What an earlier incarnation issued is then refused (`another authority incarnation`): issue leases again, and ask for a new
 approval token.
 
-**Let the server notice a restore.** Start it with `--authority-checkpoint <file>`, on
-another disk or volume than the database, and leave the file out of the backups:
+**Let the server notice a restore.** On any non-loopback listener without `--insecure-local-dev`, `seigo serve` requires `--authority-checkpoint <file>` (unless `--unsafe-no-authority-checkpoint` is passed). Put the file on another disk or volume than the database, and leave it out of backups:
 
 ```bash
-seigo serve --state .seigo --authority-checkpoint /var/lib/seigo-anchor/checkpoint.json
+seigo serve --state /var/lib/seigo --authority-checkpoint /var/lib/seigo-anchor/checkpoint.json
 ```
+
+**State directory boundaries.** By default Seigo places its state directory in `$XDG_STATE_HOME/seigo` or `$HOME/.local/state/seigo`, never inside `.git` or the agent workspace. `seigo serve` refuses state directories inside `.git`, group- or world-writable directories, or directories writable by `--agent-uid` unless `--unsafe-allow-shared-state-dir` or `--insecure-local-dev` is set.
+
+**Non-blocking PostgreSQL migrations.** New and upgraded PostgreSQL indexes on existing tables run with `CREATE INDEX CONCURRENTLY` outside the migration transaction, and backfills commit in batches of 1,000 rows so live writes stay unblocked. If a crash leaves an `INVALID` index behind, the next start drops and rebuilds it concurrently.
+
+**Resource bounds and timeouts.** `seigo serve` enforces a bounded 60-second `WriteTimeout` and uses `http.ResponseController` to adjust per-request deadlines for `/v1/events` SSE streams, `/v1/runs/{id}/wait` long-polls, and targets with long attempt timeouts. Concurrent `/v1/events` subscribers are capped at 64 (returning `429 too_many_event_streams`), and concurrent webhook alert goroutines are capped at 64 (logging and counting excess drops).
+
+**Managed PostgreSQL shadow limits.** Shadow cloning with `isolation_mode: managed_postgres` requires a role that can create databases and roles (`CREATEDB` and `CREATEROLE`), so keep that role scoped to a dedicated shadow instance and never share it with unrelated tenant databases. Temporary raw `pg_dump` archives are deleted immediately after restore and masking. Shadow promotion is forward-only and not atomic across code, database, and APIs.
+
+**Reproducible builds.** `make build` uses `-trimpath -buildvcs=false`, and `make repro-check` builds two binaries and verifies identical bytes. All CI actions and container base images are pinned by full commit SHA or `@sha256:` digest.
 
 The file holds the last incarnation and a mark that the leader raises about once a
 minute. If the database is behind it, `seigo serve` does not start and says so. Servers

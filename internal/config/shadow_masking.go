@@ -194,6 +194,9 @@ func (d *ShadowDatabase) MaskRules() ([]MaskRule, error) {
 // known only from a copy, and is checked there.
 func (d *ShadowDatabase) CheckMasking() error {
 	labeled := d.Sensitive || len(d.SensitiveTables) > 0
+	if d.AllowUnmasked && labeled {
+		return errors.New("allow_unmasked cannot be combined with sensitive or sensitive_tables")
+	}
 	if d.Driver == DriverSurface && (labeled || d.Masking != nil) {
 		return errors.New("sensitive, sensitive_tables and masking do not work with driver surface: the surface has to mask its copies itself")
 	}
@@ -223,6 +226,21 @@ func (d *ShadowDatabase) CheckMasking() error {
 	keyed := slices.ContainsFunc(rules, func(r MaskRule) bool { return r.Kind == MaskHash || r.Kind == MaskEmail })
 	if (keyed || d.Masking.KeyEnv != "") && !reconcileEnvName.MatchString(d.Masking.KeyEnv) {
 		return errors.New("masking with hash or email needs key_env, the name of an environment variable with the key") // do not repeat the value
+	}
+	return nil
+}
+
+// CheckMaskingStrict enforces CheckMasking and also fails closed on unlabelled
+// non-surface databases unless allow_unmasked: true is explicitly set.
+func (d *ShadowDatabase) CheckMaskingStrict() error {
+	if err := d.CheckMasking(); err != nil {
+		return err
+	}
+	if d.Driver == DriverSurface {
+		return nil
+	}
+	if !d.Sensitive && len(d.SensitiveTables) == 0 && d.Masking == nil && !d.AllowUnmasked {
+		return errors.New("refusing to clone unlabelled database without masking in strict/production mode; configure sensitive/sensitive_tables and masking, or set allow_unmasked: true")
 	}
 	return nil
 }

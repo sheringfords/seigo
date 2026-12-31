@@ -1,4 +1,4 @@
-.PHONY: build test race race-server race-full mutants mutants-changed fuzz sim demo clean
+.PHONY: build repro-check test race race-server race-full mutants mutants-changed fuzz sim demo clean
 
 BIN := bin/seigo
 
@@ -9,7 +9,14 @@ SHARDS := 4
 
 build:
 	@mkdir -p bin
-	CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o $(BIN) ./cmd/seigo
+	CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" -o $(BIN) ./cmd/seigo
+
+repro-check:
+	@tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
+	CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" -o "$$tmp/seigo-1" ./cmd/seigo && \
+	CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" -o "$$tmp/seigo-2" ./cmd/seigo && \
+	if ! cmp -s "$$tmp/seigo-1" "$$tmp/seigo-2"; then echo "build is not reproducible"; exit 1; fi; \
+	echo "reproducible build verified"
 
 test:
 	go vet ./...

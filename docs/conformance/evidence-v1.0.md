@@ -1758,7 +1758,7 @@ is not skipped has had mutants since §2.41.
 
 There is no new model of this section: `spec/` did not change. That a run is never pruned while a rule still counts it is tested, and not checked with TLC.
 
-67 mutants were added for these properties, and 2 from before were adapted. 3 of the new ones need `SEIGO_TEST_PG_DSN`. The suite has 1,496, of which 4 need Go 1.27.
+67 mutants were added for these properties, and 2 from before were adapted. 3 of the new ones need `SEIGO_TEST_PG_DSN`.
 For this section all new mutants and those of the source files that changed were run, and all are killed: 243 before the review, and 66 after it, which are the new ones and those of the files that the review changed. The first run found gaps: four mutants survived. Three
 showed cases that the new tests lacked. The fourth was older: the filters of `GET /v1/runs` had replaced the function that `server.TestBusyTenantDoesNotHideAnothersRuns`
 was guarding, so its mutant survived since then without notice. It has `store.TestTenantRunsAreCountedAlone` now. The others were not run again, and one of them could have the same fault.
@@ -1766,6 +1766,21 @@ was guarding, so its mutant survived since then without notice. It has `store.Te
 The review found that on PostgreSQL a prune could delete the run of a step that a saga committed at the same moment, because the two held different locks. The tests before it looked at one after the other only.
 
 `make fuzz` has a target more, `FuzzEpochBundle`: whatever verifies says the same as the bundle that was signed.
+
+### 2.4.4 P2 safe-by-default hardening (Issue #68)
+
+| Claim | Test | Real or mocked | Limits |
+| :--- | :--- | :--- | :--- |
+| **Oversize (>4 MiB) or mid-stream truncated 2xx REST responses settle as `REPORTED_SUCCESS` with `truncated: true`.** Replays preserve upstream `Content-Type`. | `server.TestTruncated2xxResponseSettlesReported`, `server.TestReplayPreservesUpstreamContentType` | real HTTP, SQLite | MCP 2xx responses that truncate stay `UNCERTAIN` because JSON-RPC errors live in the body. |
+| **PostgreSQL index migrations and v15 backfill do not block live writes.** | `store.TestMigrationWaitsForAnotherOne`, `store.TestMigrationCommitsWithItsVersion` | real PostgreSQL and SQLite | Verified on single-node PostgreSQL; large-table load timing depends on host I/O. |
+| **Startup refuses unsafe state dirs, missing `--authority-checkpoint` on non-loopback listeners, and plaintext `http://` secret brokering to non-loopback hosts.** | `cmd/seigo.TestCheckStateDirRefusesUnsafeBoundaries`, `cmd/seigo.TestRequireAuthorityCheckpointInProduction`, `statedir.TestResolveStateDirOutsideWorkspaceAndGit`, `broker.TestBrokerRefusesNonLoopbackPlaintextHTTP` | real filesystem and config validation | Explicit `--unsafe-*` flags override the startup checks for local testing. |
+| **Approval holds expire after 24 hours by default when `total_deadline` is unset.** | `server.TestApprovalHoldExpiresByDefaultWhenTotalDeadlineUnset` | fake clock, SQLite | |
+| **Proxy `GET`/`HEAD`/`OPTIONS` honor `read_only_routes` and do not bypass policy or approval unconditionally.** `/v1/events` subscribers and webhook alert goroutines are capped. | `server.TestProxyReadRouteAllowlist`, `server.TestEventStreamSubscriberCap`, `alert.TestAlertMaxInFlightCap` | real HTTP, SQLite | |
+| **Fence tokens (`ft2.`) are Ed25519-signed and verified across Go, Python, and TypeScript SDKs.** | `sdk/go.TestSignedFenceTokenVectorsAndMiddleware`, `sdk/python/test_fence.py`, `sdk/ts/test_fence.mjs` | shared `protocol/vectors/fence_signed.json` | Targets must pass the server public key to reject unsigned `ft1.` tokens. |
+| **Shadow strict mode fails closed on unlabelled databases unless `allow_unmasked: true` is set, and raw `pg_dump` files are removed immediately after restore.** | `shadow.TestShadowStrictMaskingFailsClosed` | config and shadow manager | |
+| **All CI workflow actions and container images are pinned by SHA or digest, and builds are reproducible.** | `conformance.TestWorkflowsAndContainersArePinned`, `make repro-check` | real workflows, Dockerfile, docker-compose.yml, real Go builds | |
+
+15 mutants were added for these properties. The suite now has 1,513 mutants, of which 4 need Go 1.27. All 15 new mutants were run and killed.
 
 ## 3. Integration evidence
 

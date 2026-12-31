@@ -263,6 +263,9 @@ type ShadowDatabase struct {
 	// made unless masking decides about each column of a labeled table.
 	Sensitive       bool     `yaml:"sensitive,omitempty" json:",omitempty"`
 	SensitiveTables []string `yaml:"sensitive_tables,omitempty" json:",omitempty"`
+	// AllowUnmasked explicitly opts out of masking on an unlabelled database in
+	// production/strict mode. Cannot be combined with Sensitive or SensitiveTables.
+	AllowUnmasked bool `yaml:"allow_unmasked,omitempty" json:",omitempty"`
 	// Masking changes columns of each copy before anybody gets it.
 	Masking *ShadowMasking `yaml:"masking,omitempty" json:",omitempty"`
 	// IsolationMode is empty, or managed_postgres for a cluster whose other
