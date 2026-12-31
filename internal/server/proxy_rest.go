@@ -59,26 +59,40 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Seigo-Effect", string(effect))
 	}
 
-	// Read-only HTTP methods pass through directly, after IFC sink check.
+	// Read-only HTTP methods pass through when allowed by read_only_routes, or
+	// when no read allowlist is configured and neither allow_routes nor policy/approval
+	// restricts the target. Otherwise they enter the normal gated kernel path.
 	switch r.Method {
 	case http.MethodGet, http.MethodHead, http.MethodOptions:
-		if !s.enter(w, r, laneData) {
+		passthrough := target.AllowsReadRoute(r.Method, cleanPath)
+		if !passthrough && target.ReadOnlyRoutes == nil {
+			if !target.AllowsRoute(r.Method, cleanPath) {
+				writeJSON(w, http.StatusForbidden, map[string]any{"error": feedback.CodeRouteNotAllowed})
+				return
+			}
+			if !target.RequireApproval && (target.Policy == nil || (target.Policy.Default != config.DefaultDeny && len(target.Policy.DenyIf) == 0 && len(target.Policy.RequireApprovalIf) == 0)) {
+				passthrough = true
+			}
+		}
+		if passthrough {
+			if !s.enter(w, r, laneData) {
+				return
+			}
+			w.Header().Set(protocol.HeaderProtocol, protocol.ProtocolVersion)
+			if !s.enforceIFCSinkGuard(w, r, principal, targetName, target, cleanPath, nil) {
+				return
+			}
+			if _, ok := s.enforceIdentityAndEpochGuards(w, r, principal, target, "http:"+targetName+":read", cleanPath, config.EffectReadOnly); !ok {
+				return
+			}
+			if s.refusedByRules(w, r, principal, rules.SurfaceProxy, rules.Call{Target: targetName, Method: r.Method, Path: cleanPath, Query: canonQuery}) {
+				return
+			}
+			rec, record := s.recordForShadow(w, r, principal, targetName, upstreamURL, nil, false)
+			s.forwardCachedPassthrough(rec, r, upstreamURL, target, nil, config.EffectReadOnly, s.clientForRead(target, r.Method, cleanPath))
+			record()
 			return
 		}
-		w.Header().Set(protocol.HeaderProtocol, protocol.ProtocolVersion)
-		if !s.enforceIFCSinkGuard(w, r, principal, targetName, target, cleanPath, nil) {
-			return
-		}
-		if _, ok := s.enforceIdentityAndEpochGuards(w, r, principal, target, "http:"+targetName+":read", cleanPath, config.EffectReadOnly); !ok {
-			return
-		}
-		if s.refusedByRules(w, r, principal, rules.SurfaceProxy, rules.Call{Target: targetName, Method: r.Method, Path: cleanPath, Query: canonQuery}) {
-			return
-		}
-		rec, record := s.recordForShadow(w, r, principal, targetName, upstreamURL, nil, false)
-		s.forwardCachedPassthrough(rec, r, upstreamURL, target, nil, config.EffectReadOnly, s.clientForRead(target, r.Method, cleanPath))
-		record()
-		return
 	}
 
 	if s.refuseExclusive(w, r, targetName) {

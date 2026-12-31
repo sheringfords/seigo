@@ -756,6 +756,11 @@ func (c *Config) Validate() error {
 		if err := validateSecretRefs("target "+name, tgt.SecretRefs); err != nil {
 			return err
 		}
+		if len(tgt.SecretRefs) > 0 && strings.TrimSpace(tgt.BaseURL) != "" {
+			if u, err := url.Parse(strings.TrimSpace(tgt.BaseURL)); err == nil && strings.EqualFold(u.Scheme, "http") && !LoopbackHost(u.Hostname()) {
+				return fmt.Errorf("target %q: refusing to send brokered secrets over plaintext http:// to non-loopback host %q (use https:// or a loopback IP address)", name, u.Hostname())
+			}
+		}
 		for _, m := range tgt.MCPPassthroughMethods {
 			if m == "" || strings.TrimSpace(m) != m {
 				return fmt.Errorf("target %q: mcp_passthrough_methods entry %q must be a non-empty exact method name", name, m)

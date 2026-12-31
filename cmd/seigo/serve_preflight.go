@@ -10,9 +10,11 @@ import (
 	"net/url"
 	"os"
 	"os/user"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/ifc"
@@ -234,6 +236,76 @@ func requireRoles(auth server.AuthConfig, insecureLocalDev bool) error {
 		return nil
 	}
 	return fmt.Errorf("refusing to start: %s. Agents and operators need different tokens (openssl rand -hex 24). To try Seigo out on this machine without any: --insecure-local-dev", strings.Join(missing, "; "))
+}
+
+// requireAuthorityCheckpoint enforces --authority-checkpoint in production mode
+// (non-loopback listener without --insecure-local-dev) so a restored database is
+// detected on startup instead of silently replaying old calls.
+func requireAuthorityCheckpoint(listen, checkpointPath string, insecureLocalDev, allowNoCheckpoint bool) error {
+	if insecureLocalDev || loopbackIP(listen) || strings.TrimSpace(checkpointPath) != "" || allowNoCheckpoint {
+		return nil
+	}
+	return fmt.Errorf("refusing to listen on %q without --authority-checkpoint: pass --authority-checkpoint <file> outside the state directory (and outside database backups) so restored backups are detected, or --unsafe-no-authority-checkpoint to disable restore detection", listen)
+}
+
+// checkStateDir refuses a state directory that an agent OS user can write to, or
+// that sits inside a .git directory, unless --insecure-local-dev or
+// --unsafe-allow-shared-state-dir is passed.
+func checkStateDir(stateDir, agentUser string, serverUID int, insecureLocalDev, allowShared bool) error {
+	if insecureLocalDev || allowShared {
+		return nil
+	}
+	clean := filepath.Clean(stateDir)
+	for _, seg := range strings.Split(clean, string(filepath.Separator)) {
+		if seg == ".git" {
+			return fmt.Errorf("refusing to use state directory %q inside a .git directory: set --state to a directory outside the workspace (or pass --unsafe-allow-shared-state-dir)", stateDir)
+		}
+	}
+	agentUID := -1
+	if strings.TrimSpace(agentUser) != "" {
+		uid, err := resolveUID(agentUser)
+		if err != nil {
+			return err
+		}
+		agentUID = uid
+		if serverUID >= 0 && agentUID == serverUID {
+			return fmt.Errorf("refusing to start: --agent-uid %s matches this server's uid %d, so the agent OS user can write the state directory and signing key (run Seigo as a separate OS user, or pass --unsafe-allow-shared-state-dir)", agentUser, serverUID)
+		}
+	}
+	if info, err := os.Stat(clean); err == nil {
+		mode := info.Mode().Perm()
+		if mode&0o022 != 0 {
+			return fmt.Errorf("refusing to use state directory %q with mode %04o (group- or world-writable): chmod 0700 %s (or pass --unsafe-allow-shared-state-dir)", stateDir, mode, stateDir)
+		}
+		if st, ok := info.Sys().(*syscall.Stat_t); ok && agentUID >= 0 && int(st.Uid) == agentUID {
+			return fmt.Errorf("refusing to use state directory %q owned by agent uid %d: chown to the server user and chmod 0700 (or pass --unsafe-allow-shared-state-dir)", stateDir, agentUID)
+		}
+	}
+	if keyInfo, err := os.Stat(filepath.Join(clean, "signing.key")); err == nil {
+		mode := keyInfo.Mode().Perm()
+		if mode&0o077 != 0 {
+			return fmt.Errorf("refusing to use signing key in %q with mode %04o: chmod 0600 (or pass --unsafe-allow-shared-state-dir)", stateDir, mode)
+		}
+		if st, ok := keyInfo.Sys().(*syscall.Stat_t); ok && agentUID >= 0 && int(st.Uid) == agentUID {
+			return fmt.Errorf("refusing to use signing key in %q owned by agent uid %d (or pass --unsafe-allow-shared-state-dir)", stateDir, agentUID)
+		}
+	}
+	return nil
+}
+
+func resolveUID(agentUser string) (int, error) {
+	if uid, err := strconv.Atoi(agentUser); err == nil {
+		return uid, nil
+	}
+	u, err := user.Lookup(agentUser)
+	if err != nil {
+		return -1, fmt.Errorf("--agent-uid: there is no user %q here; give the numeric uid", agentUser)
+	}
+	uid, err := strconv.Atoi(u.Uid)
+	if err != nil {
+		return -1, fmt.Errorf("--agent-uid: invalid uid for %q", agentUser)
+	}
+	return uid, nil
 }
 
 // warnSharedUser tells the operator what is known about the OS user of the

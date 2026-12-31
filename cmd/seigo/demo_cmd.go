@@ -48,6 +48,7 @@ targets:
   billing-app: # reads through it are recorded, and replayed against changes
     designate:
       http: { url: %q }
+    read_only_routes: ["GET /"]
 shadow:
   apps:
     billing:

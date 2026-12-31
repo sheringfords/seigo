@@ -4,13 +4,16 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/sheringfords/seigo/internal/statedir"
 )
 
-func TestResolveStateDirWorktreeSharing(t *testing.T) {
+func TestResolveStateDirOutsideWorkspaceAndGit(t *testing.T) {
 	t.Setenv("SEIGO_STATE_DIR", "")
+	xdg := filepath.Join(t.TempDir(), "xdg-state")
+	t.Setenv("XDG_STATE_HOME", xdg)
 
 	tmp := t.TempDir()
 	mainRepo := filepath.Join(tmp, "repo")
@@ -41,29 +44,39 @@ func TestResolveStateDirWorktreeSharing(t *testing.T) {
 	runGit(mainRepo, "commit", "-m", "init")
 	runGit(mainRepo, "worktree", "add", "-b", "worker-1", worktreeDir)
 
-	rMain := statedir.Resolve(mainRepo, "")
-	rWT := statedir.Resolve(worktreeDir, "")
-	if rMain.Source != "git-common-dir" || rWT.Source != "git-common-dir" {
-		t.Fatalf("expected git-common-dir for both, got main=%+v wt=%+v", rMain, rWT)
+	rMain := statedir.ResolveServe(mainRepo, "")
+	rWT := statedir.ResolveServe(worktreeDir, "")
+	wantDir := filepath.Join(xdg, "seigo")
+	if rMain.Source != "env:XDG_STATE_HOME" || rMain.Dir != wantDir {
+		t.Fatalf("expected XDG state dir %s, got %+v", wantDir, rMain)
 	}
 	if rMain.Dir != rWT.Dir {
-		t.Fatalf("worktrees did not share state dir:\nmain=%s\nwt=%s", rMain.Dir, rWT.Dir)
+		t.Fatalf("expected same default state dir outside repo: main=%s wt=%s", rMain.Dir, rWT.Dir)
+	}
+	if strings.HasPrefix(rMain.Dir, mainRepo) || strings.Contains(rMain.Dir, ".git") {
+		t.Fatalf("default state dir must not be inside workspace or .git: %s", rMain.Dir)
 	}
 
-	// Explicit --state overrides git-common-dir.
+	// Explicit --state overrides XDG_STATE_HOME.
 	custom := filepath.Join(tmp, "custom-state")
-	rFlag := statedir.Resolve(worktreeDir, custom)
+	rFlag := statedir.ResolveServe(worktreeDir, custom)
 	if rFlag.Source != "flag:--state" || rFlag.Dir != custom {
 		t.Fatalf("expected flag override %s, got %+v", custom, rFlag)
 	}
 
-	// Non-git directory falls back to local .seigo.
-	nonGit := filepath.Join(tmp, "plain")
-	if err := os.MkdirAll(nonGit, 0o755); err != nil {
-		t.Fatal(err)
+	// Without XDG_STATE_HOME, falls back to ~/.local/state/seigo (still outside workspace).
+	t.Setenv("XDG_STATE_HOME", "")
+	rPlain := statedir.ResolveServe(mainRepo, "")
+	if rPlain.Source != "home:.local/state/seigo" {
+		t.Fatalf("expected home:.local/state/seigo, got %+v", rPlain)
 	}
-	rPlain := statedir.Resolve(nonGit, "")
-	if rPlain.Source != "local:.seigo" {
-		t.Fatalf("expected local:.seigo outside git, got %+v", rPlain)
+	if strings.HasPrefix(rPlain.Dir, mainRepo) || strings.Contains(rPlain.Dir, ".git") {
+		t.Fatalf("fallback state dir must not be inside workspace or .git: %s", rPlain.Dir)
+	}
+
+	// Resolve for local CLI also never defaults inside .git.
+	rLocal := statedir.Resolve(mainRepo, "")
+	if strings.Contains(rLocal.Dir, ".git") {
+		t.Fatalf("local Resolve must not default inside .git: %s", rLocal.Dir)
 	}
 }

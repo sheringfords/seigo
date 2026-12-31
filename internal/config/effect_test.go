@@ -84,7 +84,7 @@ func TestEffectValidation(t *testing.T) {
 		{"retention-must-parse", Config{Version: 1, Actions: map[string]Action{"a.b": {Command: "true", Effect: "idempotent", DedupeRetention: "soon"}}}, "positive duration"},
 		{"target-read-only-needs-routes", Config{Version: 1, Targets: map[string]TargetConfig{"search1": {BaseURL: "http://127.0.0.1", Effect: "read_only"}}}, "read_only_routes allowlist"},
 		{"target-routes-need-read-only", Config{Version: 1, Targets: map[string]TargetConfig{"search1": {BaseURL: "http://127.0.0.1", ReadOnlyRoutes: []string{"POST /search"}}}}, "requires effect read_only"},
-		{"target-route-bad-method", Config{Version: 1, Targets: map[string]TargetConfig{"search1": {BaseURL: "http://127.0.0.1", Effect: "read_only", ReadOnlyRoutes: []string{"GET /search"}}}}, "method must be"},
+		{"target-route-bad-method", Config{Version: 1, Targets: map[string]TargetConfig{"search1": {BaseURL: "http://127.0.0.1", Effect: "read_only", ReadOnlyRoutes: []string{"TRACE /search"}}}}, "method must be"},
 		{"target-route-wildcard", Config{Version: 1, Targets: map[string]TargetConfig{"search1": {BaseURL: "http://127.0.0.1", Effect: "read_only", ReadOnlyRoutes: []string{"POST /search/*"}}}}, "clean absolute path"},
 		{"target-route-dotdot", Config{Version: 1, Targets: map[string]TargetConfig{"search1": {BaseURL: "http://127.0.0.1", Effect: "read_only", ReadOnlyRoutes: []string{"POST /a/../b"}}}}, "clean absolute path"},
 		{"target-tool-idempotent-needs-retention", Config{Version: 1, Targets: map[string]TargetConfig{"mcp2": {BaseURL: "http://127.0.0.1", ToolEffects: map[string]string{"refund": "idempotent"}}}}, "requires dedupe_retention"},

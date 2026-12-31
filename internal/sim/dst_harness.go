@@ -637,6 +637,7 @@ func RunDST(ctx context.Context, opts DSTOptions) (*DSTReport, error) {
 	}
 	sort.Slice(runs, func(i, j int) bool { return runs[i].IdempotencyKey < runs[j].IdempotencyKey })
 	eng := engine.New(cfg, rawStore, env.Identity, dir)
+	eng.Now = env.Clock.Now
 	for _, r := range runs {
 		b, bErr := eng.BuildProof(ctx, r.ID)
 		if bErr != nil {

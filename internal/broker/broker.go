@@ -107,6 +107,9 @@ func (c Clearance) CheckURL(u *url.URL) error {
 		return fmt.Errorf("%w: request origin %s://%s does not match clearance %s://%s",
 			ErrOriginMismatch, u.Scheme, u.Host, expU.Scheme, expU.Host)
 	}
+	if strings.EqualFold(u.Scheme, "http") && !config.LoopbackHost(u.Hostname()) {
+		return fmt.Errorf("%w: refusing to send brokered credentials over plaintext http:// to non-loopback host %q", ErrOriginMismatch, u.Hostname())
+	}
 	prefix := strings.TrimRight(c.ExpectedPathPrefix, "/")
 	if prefix != "" && prefix != "/" {
 		reqPath := u.Path

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 
+	"github.com/sheringfords/seigo/internal/atomicfile"
 	"github.com/sheringfords/seigo/internal/proof"
 )
 
@@ -17,7 +18,7 @@ func writeMerkleAttestation(id *proof.Identity, b proof.Bundle, batch int, path 
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, append(raw, '\n'), 0o600)
+	return atomicfile.Write(path, append(raw, '\n'), 0o600)
 }
 
 func verifyMerkleAttestationFile(b proof.Bundle, path, wantHead string, keys *proof.Keyring, anchored *proof.Anchored) (proof.EpochChain, error) {

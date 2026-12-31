@@ -141,7 +141,12 @@ const EventNearDuplicate = "near_duplicate"
 
 // hold parks a run until a person approves it.
 func (k *Kernel) hold(ctx context.Context, run store.RunRecord, t Terms, res policy.Result, why []proof.Event) Outcome {
-	evs := append(why, k.event(run, proof.EventApprovalRequested, t.Actor, Note{Summary: fmt.Sprintf("Approval required (%s)", res.Reason)}))
+	note := Note{Summary: fmt.Sprintf("Approval required (%s)", res.Reason)}
+	if run.TotalDeadlineAt == "" {
+		run.TotalDeadlineAt = k.now().Add(config.DefaultApprovalDeadline).Format(store.DeadlineTime)
+		note.Details = map[string]any{"total_deadline_at": run.TotalDeadlineAt}
+	}
+	evs := append(why, k.event(run, proof.EventApprovalRequested, t.Actor, note))
 	now := k.stamp()
 	write, cancel := store.Detached(ctx)
 	defer cancel()

@@ -247,6 +247,19 @@ func ClockWentBack(recordedAt string, now time.Time) bool {
 	return err == nil && now.Before(t)
 }
 
+// AllowsReadRoute reports whether (method, cleanPath) matches an entry in
+// read_only_routes.
+func (t TargetConfig) AllowsReadRoute(method, cleanPath string) bool {
+	upper := strings.ToUpper(method)
+	for _, rt := range t.ReadOnlyRoutes {
+		m, prefix, err := parseReadOnlyRoute(rt)
+		if err == nil && m == upper && pathHasPrefix(cleanPath, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
 // parseReadOnlyRoute parses "METHOD /path/prefix".
 func parseReadOnlyRoute(s string) (method, prefix string, err error) {
 	fields := strings.Fields(s)
@@ -255,9 +268,9 @@ func parseReadOnlyRoute(s string) (method, prefix string, err error) {
 	}
 	method = strings.ToUpper(fields[0])
 	switch method {
-	case "POST", "PUT", "PATCH", "DELETE":
+	case "GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE":
 	default:
-		return "", "", fmt.Errorf("read_only_routes entry %q: method must be POST, PUT, PATCH, or DELETE (GET/HEAD/OPTIONS already pass through)", s)
+		return "", "", fmt.Errorf("read_only_routes entry %q: method must be GET, HEAD, OPTIONS, POST, PUT, PATCH, or DELETE", s)
 	}
 	prefix = fields[1]
 	if !strings.HasPrefix(prefix, "/") || strings.ContainsAny(prefix, "?#%*") || path.Clean(prefix) != strings.TrimSuffix(prefix, "/") && prefix != "/" {
@@ -422,12 +435,13 @@ func validateTargetEffect(name string, tgt TargetConfig) error {
 	if c == EffectReadOnly && len(tgt.ReadOnlyRoutes) == 0 {
 		return fmt.Errorf("target %q: effect read_only requires an explicit read_only_routes allowlist (\"METHOD /path\")", name)
 	}
-	if c != EffectReadOnly && len(tgt.ReadOnlyRoutes) > 0 {
-		return fmt.Errorf("target %q: read_only_routes requires effect read_only", name)
-	}
 	for _, rt := range tgt.ReadOnlyRoutes {
-		if _, _, err := parseReadOnlyRoute(rt); err != nil {
+		m, _, err := parseReadOnlyRoute(rt)
+		if err != nil {
 			return fmt.Errorf("target %q: %w", name, err)
+		}
+		if c != EffectReadOnly && m != "GET" && m != "HEAD" && m != "OPTIONS" {
+			return fmt.Errorf("target %q: read_only_routes with %s requires effect read_only", name, m)
 		}
 	}
 	if err := validateKeepAliveReads(name, tgt); err != nil {
