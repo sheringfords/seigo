@@ -176,6 +176,13 @@ func (m *Manager) copyDatabase(ctx context.Context, app config.ShadowApp, s *Ses
 	if err != nil {
 		return nil, err
 	}
+	if done := s.base().Masking; done != nil { // also if the configuration has no masking any more
+		if now, err := maskingRules(app.Database); err != nil {
+			return nil, err
+		} else if now != done.RulesDigest {
+			return nil, errors.New("shadow: the source of the session's database copies was made with other masking than is configured now; create a new session")
+		}
+	}
 	masking, made := app.Database.Masking, name
 	var key maskKey
 	if masking != nil {
@@ -187,13 +194,6 @@ func (m *Manager) copyDatabase(ctx context.Context, app config.ShadowApp, s *Ses
 				return m.maskCopy(ctx, app.Database, a, key)
 			}
 			p = d
-		}
-		if done := s.base().Masking; done != nil {
-			if now, err := maskingRules(app.Database); err != nil {
-				return nil, err
-			} else if now != done.RulesDigest {
-				return nil, errors.New("shadow: the source of the session's database copies was made with other masking than is configured now; create a new session")
-			}
 		}
 		if app.Database.Driver == "sqlite" {
 			made = m.rawCopy(s.ID, name)

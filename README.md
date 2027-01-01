@@ -73,7 +73,7 @@ The number of sends is not the number of effects. A target can apply one request
 | :--- | :--- | :--- |
 | TLA+ model checking | 11,374,825 states of the kernel model, 0 violations | Modeled: 2 runs, 2 workers, 1 retry, crashes, lost and late answers. Assumed: the store commits all or nothing, and probes and declared targets keep their word. TLC has not run on the [latest changes](docs/conformance/evidence-v1.0.md#242-intent-keys-errors-of-targets-and-decisions-about-what-was-seen) |
 | Crash simulation | 5,000 schedules, 0 violations | Modeled: stops at commits of SQLite, a network that loses and delays, swarms. Assumed: the disk keeps what it confirmed. [Other runs](docs/conformance/evidence-v1.0.md#243-pruning-alerts-and-targets-that-fail) have failing targets and false probes |
-| Mutation tests | 1,522 deliberate bugs, each caught by a test | It shows that the tests notice these bugs, and no others |
+| Mutation tests | 1,523 deliberate bugs, each caught by a test | It shows that the tests notice these bugs, and no others |
 | Policy decision | 1.6 us for 8 rules, without an allocation ([benchmarks](docs/benchmarks.md)) | One machine |
 
 The models prove neither larger systems nor the Go code. [The evidence file](docs/conformance/evidence-v1.0.md) names every test and what it does not cover.

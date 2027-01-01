@@ -242,10 +242,19 @@ func TestSessionBasePostgres(t *testing.T) {
 			t.Errorf("the copies differ or are raw: %s, then %s", first, second)
 		}
 		// The rows are masked already, so other rules cannot be met any more.
-		app.Database = maskDB("postgres", "people.email", "hash")
-		app.Database.DSNEnv, app.Database.PGBinDir = "BASE_DSN", os.Getenv("SEIGO_SHADOW_PG_BIN")
-		if _, err := m.copyDatabase(ctx, app, s, "seigo_other_"+s.ID); err == nil || !strings.Contains(err.Error(), "other masking") {
-			t.Errorf("a copy with changed rules: %v", err)
+		for name, cfg := range map[string]*config.ShadowDatabase{
+			"changed rules": maskDB("postgres", "people.email", "hash"),
+			"no masking":    {Driver: "postgres", AllowUnmasked: true},
+		} {
+			cfg.DSNEnv, cfg.PGBinDir = "BASE_DSN", os.Getenv("SEIGO_SHADOW_PG_BIN")
+			other := "seigo_other_" + s.ID
+			b, err := m.copyDatabase(ctx, config.ShadowApp{Database: cfg}, s, other)
+			if err == nil || !strings.Contains(err.Error(), "other masking") {
+				t.Errorf("a copy with %s: %v", name, err)
+			}
+			if b != nil {
+				root.run("DROP DATABASE "+other+" WITH (FORCE)", "DROP ROLE "+other)
+			}
 		}
 	})
 	t.Run("earlier version", func(t *testing.T) {

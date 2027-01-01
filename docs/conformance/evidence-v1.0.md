@@ -1780,7 +1780,7 @@ The review found that on PostgreSQL a prune could delete the run of a step that 
 | **Shadow strict mode fails closed on unlabelled databases unless `allow_unmasked: true` is set, and raw `pg_dump` files are removed immediately after restore.** All copies of a session have the rows of one moment. | `shadow.TestShadowStrictMaskingFailsClosed`, `…DumpBranchesPostgresStableBaselineAndImmediateDumpCleanup`, `…SessionBasePostgres` | real PostgreSQL 14, `pg_dump` and `pg_restore` | Without `masking`, the closed source database of the session holds raw rows on production's server until the session ends. |
 | **All CI workflow actions and container images are pinned by SHA or digest, and builds are reproducible.** | `conformance.TestWorkflowsAndContainersArePinned`, `make repro-check` | real workflows, Dockerfile, docker-compose.yml, real Go builds | |
 
-24 mutants were added for these properties. The suite now has 1,522 mutants, of which 4 need Go 1.27. All 24 new mutants were run and killed. Six of them need `SEIGO_SHADOW_PG_DSN`.
+25 mutants were added for these properties. The suite now has 1,523 mutants, of which 4 need Go 1.27. All 25 new mutants were run and killed. Seven of them need `SEIGO_SHADOW_PG_DSN`.
 
 ## 3. Integration evidence
 
