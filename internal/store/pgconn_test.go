@@ -251,6 +251,14 @@ func TestMigrationWaitsForAnotherOne(t *testing.T) {
 	if err != nil {
 		t.Errorf("the start did not wait: %v", err)
 	} else {
+		// A step of a migration may take longer than a statement of a request.
+		slow := migration{version: 1 << 20, stmts: []string{`SELECT pg_sleep(1)`}}
+		if err := pgMigrateOne(ctx, pg.pool.Pool, slow); err != nil {
+			t.Errorf("a long step was cut off: %v", err)
+		}
+		if _, err := pg.pool.Exec(ctx, `DELETE FROM schema_migrations WHERE version = $1`, slow.version); err != nil {
+			t.Error(err)
+		}
 		_ = pg.Close()
 	}
 	if err := <-released; err != nil {

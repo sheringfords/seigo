@@ -22,7 +22,7 @@ type migration struct {
 	version    int
 	stmts      []string
 	concurrent []string                                            // PostgreSQL only: CREATE/DROP INDEX CONCURRENTLY outside a tx
-	backfill   func(ctx context.Context, pool *pgxpool.Pool) error // PostgreSQL only: batched backfill outside a tx
+	backfill   func(ctx context.Context, conn *pgxpool.Conn) error // PostgreSQL only: batched backfill outside a tx
 }
 
 // V11MigrationsSQL returns the statements of migration v11, the same for both
@@ -245,7 +245,7 @@ func migratePostgres(ctx context.Context, pool *pgxpool.Pool, list []migration) 
 	}
 	defer release()
 	for _, m := range pending {
-		if err := pgMigrateOneOnConn(ctx, pool, conn, m); err != nil {
+		if err := pgMigrateOneOnConn(ctx, conn, m); err != nil {
 			return fmt.Errorf("postgres migration v%d: %w", m.version, err)
 		}
 	}
@@ -299,7 +299,7 @@ func pgMigrateOne(ctx context.Context, pool *pgxpool.Pool, m migration) error {
 		return err
 	}
 	defer release()
-	return pgMigrateOneOnConn(ctx, pool, conn, m)
+	return pgMigrateOneOnConn(ctx, conn, m)
 }
 
 // acquirePGMigrationLock takes pgMigrationLock using non-blocking
@@ -324,9 +324,9 @@ func acquirePGMigrationLock(ctx context.Context, conn *pgxpool.Conn) error {
 	}
 }
 
-func pgMigrateOneOnConn(ctx context.Context, pool *pgxpool.Pool, conn *pgxpool.Conn, m migration) error {
+func pgMigrateOneOnConn(ctx context.Context, conn *pgxpool.Conn, m migration) error {
 	if len(m.concurrent) > 0 || m.backfill != nil {
-		return pgMigrateNonBlocking(ctx, pool, conn, m)
+		return pgMigrateNonBlocking(ctx, conn, m)
 	}
 	// READ COMMITTED: what is read after the lock was granted includes what
 	// its last holder committed, whatever the server's default level is.
@@ -361,7 +361,7 @@ var createConcurrentIndex = regexp.MustCompile(`(?i)^\s*CREATE\s+INDEX\s+CONCURR
 // CONCURRENTLY or performs a batched backfill outside a single transaction,
 // so live writes to existing tables are not blocked. The caller holds
 // pgMigrationLock on conn outside any transaction.
-func pgMigrateNonBlocking(ctx context.Context, pool *pgxpool.Pool, conn *pgxpool.Conn, m migration) error {
+func pgMigrateNonBlocking(ctx context.Context, conn *pgxpool.Conn, m migration) error {
 	var done bool
 	if err := conn.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = $1)`, m.version).Scan(&done); err != nil || done {
 		return err
@@ -387,7 +387,7 @@ func pgMigrateNonBlocking(ctx context.Context, pool *pgxpool.Pool, conn *pgxpool
 		}
 	}
 	if m.backfill != nil {
-		if err := m.backfill(ctx, pool); err != nil {
+		if err := m.backfill(ctx, conn); err != nil {
 			return err
 		}
 	}
@@ -417,9 +417,9 @@ func pgMigrateNonBlocking(ctx context.Context, pool *pgxpool.Pool, conn *pgxpool
 // writes are not blocked by a single table-wide UPDATE.
 const v15BackfillBatchSize = 1000
 
-func v15BackfillPostgres(ctx context.Context, pool *pgxpool.Pool) error {
+func v15BackfillPostgres(ctx context.Context, conn *pgxpool.Conn) error {
 	for {
-		tag, err := pool.Exec(ctx, `UPDATE runs SET dispatch_spent = dispatch_generation
+		tag, err := conn.Exec(ctx, `UPDATE runs SET dispatch_spent = dispatch_generation
 			WHERE id IN (SELECT id FROM runs WHERE dispatch_spent < dispatch_generation LIMIT $1)`, v15BackfillBatchSize)
 		if err != nil {
 			return err

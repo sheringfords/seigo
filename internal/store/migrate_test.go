@@ -428,3 +428,31 @@ func TestNewerSchemaIsRefused(t *testing.T) {
 		_ = again.Close()
 	})
 }
+
+// TestPostgresSingleConnectionPoolMigratesWithoutDeadlock verifies that
+// OpenPostgres completes all migrations (including non-blocking v15 backfill
+// and CONCURRENTLY indexes) when pool_max_conns=1.
+func TestPostgresSingleConnectionPoolMigratesWithoutDeadlock(t *testing.T) {
+	dsn := pgSchemaDSN(t)
+	sep := "?"
+	if strings.Contains(dsn, "?") {
+		sep = "&"
+	}
+	singleConnDSN := dsn + sep + "pool_max_conns=1"
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	pg, err := OpenPostgres(ctx, singleConnDSN)
+	if err != nil {
+		t.Fatalf("OpenPostgres with pool_max_conns=1 failed: %v", err)
+	}
+	defer func() { _ = pg.Close() }()
+
+	var count int
+	if err := pg.pool.QueryRow(ctx, `SELECT COUNT(*) FROM schema_migrations`).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if want := len(postgresMigrations()); count != want {
+		t.Fatalf("schema_migrations count = %d, want %d", count, want)
+	}
+}
