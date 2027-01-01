@@ -67,9 +67,12 @@ The proposed DST harness (`sim.RunDST(seed, steps)`) must:
 3. The external target is a deterministic in-memory model that counts *applied*
    effects per operation key. This is the ground truth the TLA+ spec calls
    `applied[r]`.
-4. After every step the harness checks the oracles below. On violation it
-   prints the seed, the step index and a minimal replay command:
-   `go run ./cmd/seigo-sim --dst --seed <s> --steps <n>`.
+4. After every step the harness checks the oracles below. On a violation `seigo-sim`
+   shrinks the run: it takes out steps, faults and heal rounds as long as the same kind of
+   violation stays (`sim.ShrinkDST`). Then it prints the schedule that is left as a command:
+   `go run ./cmd/seigo-sim --dst --seed <s> --replay pay1+storage_crash@12`. In such a schedule
+   `pay1+storage_crash@12` is a payment with key 1, in which the 12th decision about the store
+   is a crash. No step depends on the random numbers of another one.
 
 ## 4. Oracles
 

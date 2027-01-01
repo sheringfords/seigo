@@ -39,6 +39,12 @@ import (
 
 const DefaultSeed int64 = 20260301
 
+// scheduleStride keeps the seeds of the schedules of one run apart from those of a run with
+// a seed close by.
+const scheduleStride = 1_000_003
+
+const mutantBlindRetry = "blind_retry"
+
 // Fault kinds injected deterministically across schedules.
 const (
 	FaultCrashBeforeWrite           = "crash_before_write"
@@ -108,6 +114,12 @@ var allSubsystems = []string{
 type Options struct {
 	Seed      int64
 	Schedules int
+	// Only, if set, runs these schedules and no others. Each has random numbers of its
+	// own, so it does the same as among all the others.
+	Only []int
+	// Mutant deliberately breaks one rule, to prove that a violation is seen and
+	// replayed: "blind_retry" sends a write again after its answer was lost.
+	Mutant string
 }
 
 // Report summarizes all injected schedules, outcomes, and hard invariant checks.
@@ -149,22 +161,20 @@ type Report struct {
 	CompResumes               int
 
 	Violations []string
+	// Only are the schedules that ran, if not all did, and Failed those that broke a rule.
+	Only   []int
+	Failed []int
+	mutant string
+}
+
+// broken counts every breach so far.
+func (r *Report) broken() int {
+	return r.DuplicateWrites + r.SilentFalseSuccess + r.UnreconciledBlindReplay + r.TamperEscapes + r.OrphanedSagaStates + r.ResourceConflictsLeaked +
+		r.TaintedSubgraphEscapes + r.HealthyBranchCollateralKills + r.LeasePrivilegeEscalations + r.StaleEpochReplays + len(r.Violations)
 }
 
 // OK reports whether all 10 hard safety invariants held with zero violations.
-func (r *Report) OK() bool {
-	return r.DuplicateWrites == 0 &&
-		r.SilentFalseSuccess == 0 &&
-		r.UnreconciledBlindReplay == 0 &&
-		r.TamperEscapes == 0 &&
-		r.OrphanedSagaStates == 0 &&
-		r.ResourceConflictsLeaked == 0 &&
-		r.TaintedSubgraphEscapes == 0 &&
-		r.HealthyBranchCollateralKills == 0 &&
-		r.LeasePrivilegeEscalations == 0 &&
-		r.StaleEpochReplays == 0 &&
-		len(r.Violations) == 0
-}
+func (r *Report) OK() bool { return r.broken() == 0 }
 
 // FormatTable renders a crisp terminal summary table for `make sim`.
 func (r *Report) FormatTable() string {
@@ -223,6 +233,9 @@ func (r *Report) FormatTable() string {
 			fmt.Fprintf(&sb, "  - %s\n", r.Violations[i])
 		}
 	}
+	if !r.OK() {
+		fmt.Fprintf(&sb, "\nReplay:      %s\n", r.Replay())
+	}
 	fmt.Fprintf(&sb, "====================================================================\n")
 	return sb.String()
 }
@@ -280,13 +293,18 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 	defer httpSrv.Close()
 
 	eng := engine.New(&config.Config{Version: 1, Actions: map[string]config.Action{}}, st, id, tmpDir)
-	rng := rand.New(rand.NewSource(opts.Seed))
-
 	rep := &Report{
 		Seed:        opts.Seed,
 		Schedules:   opts.Schedules,
 		BySubsystem: make(map[string]int),
 		ByFault:     make(map[string]int),
+		Only:        opts.Only,
+		mutant:      opts.Mutant,
+	}
+	switch opts.Mutant {
+	case "", mutantBlindRetry:
+	default:
+		return nil, fmt.Errorf("unknown mutant %q", opts.Mutant)
 	}
 
 	txCoord := tx.NewCoordinatorWithBackend(id, st)
@@ -300,12 +318,23 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 		reopenEvery = 100
 	}
 
-	for i := 0; i < opts.Schedules; i++ {
+	schedules := opts.Only
+	if len(schedules) == 0 {
+		schedules = make([]int, opts.Schedules)
+		for i := range schedules {
+			schedules[i] = i
+		}
+	}
+	for n, i := range schedules {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
+		if i < 0 || i >= opts.Schedules {
+			return nil, fmt.Errorf("there is no schedule %d: they are 0 to %d", i, opts.Schedules-1)
+		}
+		rng, before := rand.New(rand.NewSource(opts.Seed+int64(i)*scheduleStride)), rep.broken()
 		// Periodically close and reopen the SQLite store to exercise real restart durability.
-		if i > 0 && i%reopenEvery == 0 {
+		if n > 0 && i/reopenEvery != schedules[n-1]/reopenEvery {
 			if err := st.Close(); err != nil {
 				return nil, fmt.Errorf("reopen close store at schedule %d: %w", i, err)
 			}
@@ -366,6 +395,9 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 		case SubsystemCheckpointEpoch:
 			rep.ByFault[FaultCheckpointStaleEpoch]++
 			runEpochSchedule(epochTr, opID, rng, rep)
+		}
+		if rep.broken() > before {
+			rep.Failed = append(rep.Failed, i)
 		}
 	}
 
@@ -570,6 +602,9 @@ func runHTTPSchedule(
 			rep.SilentFalseSuccess++
 			rep.Violations = append(rep.Violations, fmt.Sprintf("http %s %s: expected transport/500 failure", opID, fault))
 			return
+		}
+		if rep.mutant == mutantBlindRetry {
+			_ = dispatchHTTP(opKey)
 		}
 		markRunUncertain(ctx, st, id, run, err.Error())
 		// Auto-reconcile probes HTTP GET -> CONFIRMED_COMMITTED -> RECONCILED without re-writing.

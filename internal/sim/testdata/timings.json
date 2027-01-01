@@ -1,0 +1,22 @@
+{
+  "TestAFalsePromiseOfAtomicErrorsIsSeen": 0.2,
+  "TestDeterministicCrashSimulation": 20.4,
+  "TestMultiAgentDSTReproducible": 4.3,
+  "TestMultiAgentDSTZeroAnomalies": 19.8,
+  "TestMultiAgentShrinksToItsFirstSteps": 22,
+  "TestProbePackDSTNegativeControlAndReplay": 0.3,
+  "TestProbePackDSTSoundDisposition": 49.5,
+  "TestProbesThatAreFalse": 27.8,
+  "TestRunDSTReproducibilityBitForBit": 2.1,
+  "TestRunDSTZeroViolations": 6.3,
+  "TestScheduleReplaysARun": 11.6,
+  "TestShrinkFindsTheSmallestSchedule": 3.5,
+  "TestShrinkKeepsTheKindOfFailure": 0.1,
+  "TestSimulationShrinksToOneSchedule": 9.8,
+  "TestStalledWorkerIsFencedOutInSimulation": 2.7,
+  "TestT15_ReplayTwiceAndMinimizeFailingSchedule": 11.5,
+  "TestT15_StorageFaultsThenHealSettles": 2.9,
+  "TestTargetFailuresReplay": 0.3,
+  "TestTargetsThatFailAfterTheEffect": 23.9,
+  "TestWirelessProfileNoDoubleExecution": 36.9
+}

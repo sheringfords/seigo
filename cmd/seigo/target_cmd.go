@@ -52,6 +52,8 @@ With a read, the check looks at the state of the target. Without one it can only
 compare the answers, which is weaker, and it says so. It cannot show how long the
 target remembers a key, or what it does with two calls at the same time.
 
+  --json                    print one JSON value in place of this text
+
 Exit codes: 0 confirmed, 1 not confirmed, 2 wrong usage.`
 
 func cmdTarget(args []string) int {
@@ -64,10 +66,18 @@ func cmdTarget(args []string) int {
 }
 
 func runTargetCmd(ctx context.Context, args []string, stdout, stderr io.Writer) int {
-	usage := func() int { fmt.Fprintln(stderr, targetUsage); return 2 }
-	fail := func(err error) int { fmt.Fprintf(stderr, "error: %v\n", err); return 2 }
+	a := newReply("target verify-idempotency", targetUsage, args)
+	a.stdout, a.stderr = stdout, stderr
+	fail := func(err error) int {
+		p := problemOf(err, "")
+		if p.Code == codeFailed {
+			p.Code, p.NextAction = codeUsage, a.help()
+		}
+		p.ExitCode = 2
+		return a.fail(p)
+	}
 	if len(args) == 0 || args[0] != "verify-idempotency" {
-		return usage()
+		return a.missing(nil, "verify-idempotency")
 	}
 	args = args[1:]
 	var command []string
@@ -75,7 +85,6 @@ func runTargetCmd(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		args, command = args[:i], args[i+1:]
 	}
 	fs := flag.NewFlagSet("target verify-idempotency", flag.ContinueOnError)
-	fs.SetOutput(stderr)
 	tool := fs.String("tool", "", "the MCP tool to call")
 	arguments := fs.String("arguments", "{}", "its arguments")
 	place := fs.String("key-place", "", "arguments.<name> or _meta.<name>")
@@ -88,17 +97,26 @@ func runTargetCmd(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	wait := fs.Duration("wait", time.Second, "time for a write to show in the read")
 	timeout := fs.Duration("timeout", 30*time.Second, "limit for one call")
 	allowed := fs.Bool("allow-effects", false, "the write may really happen, more than once")
-	names, err := parseAround(fs, args)
-	if err != nil {
+	names, ok := a.parse(fs, args)
+	if !ok {
 		return 2
 	}
-	if len(names) != 1 || (*tool == "") == (*path == "") || *timeout <= 0 || *wait < 0 ||
+	switch {
+	case len(names) == 0:
+		return a.missing(&nextAction{By: byAgent, Command: "seigo config explain --json", Why: "It lists the targets of seigo.yaml."}, "<target>")
+	case *tool == "" && *path == "":
+		return a.missing(nil, "--tool or --path")
+	case len(names) != 1 || *tool != "" && *path != "" || *timeout <= 0 || *wait < 0 ||
 		*path != "" && (*readTool != "" || *place != "" || command != nil) ||
-		*readPath != "" && *tool != "" || command != nil && len(command) == 0 {
-		return usage()
-	}
-	if !*allowed {
-		return fail(errors.New("this check makes real writes to the target, up to three. Say --allow-effects, and use a test account"))
+		*readPath != "" && *tool != "" || command != nil && len(command) == 0:
+		if !a.json {
+			fmt.Fprintln(stderr, targetUsage)
+			return 2
+		}
+		return a.wrong("these arguments do not go together")
+	case !*allowed:
+		return a.fail(problem{Code: codeMissing, Error: "this check makes real writes to the target, up to three. Say --allow-effects, and use a test account", ExitCode: 2,
+			Missing: []string{"--allow-effects"}, NextAction: &nextAction{By: byPerson, Why: "Somebody has to say that the target is a test account. Then add --allow-effects."}})
 	}
 	cfg, err := config.Load(filepath.Join(workDir(), config.DefaultConfigFile))
 	if err != nil {
@@ -117,7 +135,17 @@ func runTargetCmd(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}, broker: broker.New()}
 	check := idempotencyCheck{wait: *wait}
-	yaml := ""
+	out := checked{Target: names[0], Verdict: "not_confirmed", Steps: []string{}}
+	refused := func(err error, more string) int {
+		out.Error, out.Code, out.ExitCode, out.Steps = err.Error(), codeNotConfirmed, 1, append(out.Steps, check.accepted...)
+		if a.json {
+			a.print(out)
+		} else {
+			fmt.Fprintf(stdout, "NOT CONFIRMED: %v\n%s", err, more)
+		}
+		return 1
+	}
+	yaml, keyAt := "", ""
 	if *path != "" {
 		check.write = func(ctx context.Context, key string) ([]byte, error) {
 			return direct.rest(ctx, *method, *path, *body, key)
@@ -152,13 +180,11 @@ func runTargetCmd(ctx context.Context, args []string, stdout, stderr io.Writer) 
 			defer stop()
 		}
 		if err := direct.hello(ctx); err != nil {
-			fmt.Fprintf(stdout, "NOT CONFIRMED: the server could not be asked: %v\n", err)
-			return 1
+			return refused(fmt.Errorf("the server could not be asked: %w", err), "")
 		}
 		if at.Member == "arguments" {
 			if err := direct.takes(ctx, *tool, at.Name); err != nil {
-				fmt.Fprintf(stdout, "NOT CONFIRMED: %v\nNothing was written.\n", err)
-				return 1
+				return refused(err, "Nothing was written.\n")
 			}
 		}
 		check.write = func(ctx context.Context, key string) ([]byte, error) {
@@ -169,20 +195,46 @@ func runTargetCmd(ctx context.Context, args []string, stdout, stderr io.Writer) 
 				return direct.call(ctx, *readTool, *readArguments, nil, "")
 			}
 		}
+		keyAt = at.Member + "." + at.Name
 		yaml = fmt.Sprintf("\nIn seigo.yaml, under the target %s:\n  mcp_idempotency:\n    tools: { %s: %s.%s }\n    supported: true\nWith it the tool may be effect: idempotent, which also needs dedupe_retention.\n", names[0], *tool, at.Member, at.Name)
 	}
 
-	if err := check.run(ctx, stdout); err != nil {
-		fmt.Fprintf(stdout, "NOT CONFIRMED: %v\nDo not declare effect: idempotent for it. Look at the target: up to three writes may have happened.\n", err)
-		return 1
+	progress := stdout
+	if a.json {
+		progress = io.Discard
 	}
+	if err := check.run(ctx, progress); err != nil {
+		return refused(err, "Do not declare effect: idempotent for it. Look at the target: up to three writes may have happened.\n")
+	}
+	out.OK, out.Verdict, out.Steps, out.NotChecked = true, "confirmed", check.accepted, []string{"how long the target remembers a key", "two calls at the same time"}
 	if check.read == nil {
-		fmt.Fprint(stdout, "CONFIRMED BY THE ANSWERS ONLY: the same key gave the same answer, and another key gave another one.\nGive a read (--read-tool or --read-path) to see it in the state of the target.\n")
-	} else {
-		fmt.Fprint(stdout, "CONFIRMED: the second call with the same key changed nothing, and a call with another key did.\n")
+		out.Verdict = "confirmed_by_answers"
 	}
-	fmt.Fprint(stdout, "Not checked: how long the target remembers a key (dedupe_retention), and two calls at the same time.\n", yaml)
-	return 0
+	if yaml != "" {
+		out.Config = "mcp_idempotency: {tools: {" + *tool + ": " + keyAt + "}, supported: true}"
+	}
+	return a.done(out, func(w io.Writer) {
+		if check.read == nil {
+			fmt.Fprint(w, "CONFIRMED BY THE ANSWERS ONLY: the same key gave the same answer, and another key gave another one.\nGive a read (--read-tool or --read-path) to see it in the state of the target.\n")
+		} else {
+			fmt.Fprint(w, "CONFIRMED: the second call with the same key changed nothing, and a call with another key did.\n")
+		}
+		fmt.Fprint(w, "Not checked: how long the target remembers a key (dedupe_retention), and two calls at the same time.\n", yaml)
+	})
+}
+
+// checked is what --json prints about a target.
+type checked struct {
+	OK     bool   `json:"ok"`
+	Target string `json:"target"`
+	// Verdict is confirmed, confirmed_by_answers or not_confirmed.
+	Verdict    string   `json:"verdict"`
+	Steps      []string `json:"accepted"` // the writes that the target took
+	NotChecked []string `json:"not_checked,omitempty"`
+	Config     string   `json:"config,omitempty"` // for the target in seigo.yaml
+	Code       string   `json:"code,omitempty"`
+	Error      string   `json:"error,omitempty"`
+	ExitCode   int      `json:"exit_code,omitempty"`
 }
 
 // idempotencyCheck finds out whether a target applies a key only once. Anything that it
@@ -191,9 +243,11 @@ type idempotencyCheck struct {
 	write func(ctx context.Context, key string) ([]byte, error)
 	read  func(context.Context) ([]byte, error) // or nil
 	wait  time.Duration
+	// accepted are the writes that the target took.
+	accepted []string
 }
 
-func (c idempotencyCheck) run(ctx context.Context, out io.Writer) error {
+func (c *idempotencyCheck) run(ctx context.Context, out io.Writer) error {
 	state := func() ([]byte, error) {
 		if c.read == nil {
 			return nil, nil
@@ -223,6 +277,7 @@ func (c idempotencyCheck) run(ctx context.Context, out io.Writer) error {
 		if answer, err = c.write(ctx, key); err != nil {
 			return nil, nil, fmt.Errorf("%s failed: %w", what, err)
 		}
+		c.accepted = append(c.accepted, what)
 		fmt.Fprintf(out, "ok    %s was accepted\n", what)
 		after, err = state()
 		return answer, after, err

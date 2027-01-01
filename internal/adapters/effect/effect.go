@@ -234,6 +234,16 @@ func (c *Client) Observe(ctx context.Context, call Call, auth Authority, extra .
 	return r, err
 }
 
+// StatusError is the refusal of a Seigo server.
+type StatusError struct {
+	Status  int
+	Message string
+}
+
+func (e *StatusError) Error() string {
+	return fmt.Sprintf("effect: Seigo answered %d: %s", e.Status, e.Message)
+}
+
 // JSON sends a request to one of Seigo's own routes. extra are more headers, as
 // names and values.
 func (c *Client) JSON(ctx context.Context, method, path string, in any, out any, extra ...string) (int, error) {
@@ -262,7 +272,7 @@ func (c *Client) JSON(ctx context.Context, method, path string, in any, out any,
 			Error string `json:"error"`
 		}
 		_ = json.Unmarshal(raw, &e)
-		return resp.StatusCode, fmt.Errorf("effect: Seigo answered %d: %s", resp.StatusCode, e.Error)
+		return resp.StatusCode, &StatusError{Status: resp.StatusCode, Message: e.Error}
 	}
 	return resp.StatusCode, nil
 }

@@ -227,6 +227,8 @@ type FaultInjector struct {
 	replay     []FaultEvent
 	diverged   error
 	quiesced   bool
+	script     map[string]ScriptedFault // of this step, by domain and place
+	inStep     map[string]int           // decisions of this step by domain
 
 	netDrop, netTimeout, net5xx, netDelay uint64
 	stBusy, stCrash, stKill               uint64
@@ -333,7 +335,9 @@ func (f *FaultInjector) decide(domain, op, target string, choose func(roll, aux 
 	defer f.mu.Unlock()
 	f.seq++
 	var ev FaultEvent
-	if f.replay != nil {
+	if f.script != nil {
+		ev = f.scripted(domain)
+	} else if f.replay != nil {
 		idx := int(f.seq - 1)
 		if idx < len(f.replay) && f.replay[idx].Domain == domain && f.replay[idx].Op == op && f.replay[idx].Target == target {
 			ev = f.replay[idx]
@@ -571,7 +575,7 @@ func (f *FaultInjector) Divergence() error {
 	return f.diverged
 }
 
-// Shrink greedily minimizes the set of faults needed to reproduce a failure.
+// Shrink minimizes the set of faults needed to reproduce a failure.
 // faults is the FaultSeqs() of a failing run; reproduces re-runs the
 // simulation from the same seed allowing faults only at the given decision
 // sequence numbers (build a fresh injector and call AllowOnly) and reports
@@ -579,20 +583,5 @@ func (f *FaultInjector) Divergence() error {
 // remaining fault makes the failure disappear. If the full set does not
 // reproduce, it is returned unchanged.
 func Shrink(faults []uint64, reproduces func(allowed []uint64) bool) []uint64 {
-	kept := slices.Clone(faults)
-	if !reproduces(kept) {
-		return kept
-	}
-	// A fault that was needed can stop being needed when a later one is gone,
-	// so it is done only after a whole pass that removed nothing.
-	for tried, i := 0, 0; tried < len(kept); tried++ {
-		i %= len(kept)
-		trial := slices.Delete(slices.Clone(kept), i, i+1)
-		if reproduces(trial) {
-			kept, tried = trial, -1
-			continue
-		}
-		i++
-	}
-	return kept
+	return Minimize(faults, reproduces)
 }

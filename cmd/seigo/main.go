@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"cmp"
 	"context"
 	"crypto/ed25519"
 	"crypto/tls"
@@ -11,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -172,12 +175,7 @@ func openEngine() (*engine.Engine, func(), error) {
 }
 
 func cmdRun(args []string) int {
-	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
-		fmt.Fprintln(os.Stderr, "usage: seigo run <action> --key <idempotency-key> [--input k=v ...] [--approve]")
-		return 2
-	}
-	actionName := args[0]
-
+	a := newReply("run", "usage: seigo run <action> --key <idempotency-key> [--input k=v ...] [--approve] [--json]", args)
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
 	key := fs.String("key", "", "name of this one intent: the same key never runs twice. An action without effect_identity needs it")
 	approve := fs.Bool("approve", false, "explicitly approve an action requiring approval")
@@ -186,24 +184,30 @@ func cmdRun(args []string) int {
 	webhookFlag := fs.String("webhook", "", "webhook URL for UNCERTAIN/blocked replay alerts")
 	var rawInputs inputList
 	fs.Var(&rawInputs, "input", "action input as key=value (repeatable)")
-	if err := fs.Parse(args[1:]); err != nil {
+	rest, ok := a.parse(fs, args)
+	if !ok {
 		return 2
 	}
+	if len(rest) == 0 {
+		return a.missing(&nextAction{By: byAgent, Command: "seigo config explain --json", Why: "It lists the actions of seigo.yaml."}, "<action>")
+	}
+	if len(rest) > 1 {
+		return a.wrong(fmt.Sprintf("seigo run takes one action, and %q is one more argument", rest[1]))
+	}
+	actionName := rest[0]
 
 	inputs := make(map[string]string, len(rawInputs))
 	for _, item := range rawInputs {
 		k, v, ok := strings.Cut(item, "=")
 		if !ok || strings.TrimSpace(k) == "" {
-			fmt.Fprintf(os.Stderr, "error: invalid --input %q (expected key=value)\n", item)
-			return 2
+			return a.wrong(fmt.Sprintf("invalid --input %q (expected key=value)", item))
 		}
 		inputs[strings.TrimSpace(k)] = v
 	}
 
 	eng, cleanup, err := openEngineWithOptions(true, *stateFlag, *webhookFlag)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: %v\n", err)
-		return 1
+		return a.failed(err, "")
 	}
 	defer cleanup()
 
@@ -216,11 +220,17 @@ func cmdRun(args []string) int {
 	})
 	if err != nil {
 		if errors.Is(err, engine.ErrBlindReplayBlocked) && res != nil {
+			if a.json {
+				return a.fail(problem{Code: codeUncertain, Error: err.Error(), ExitCode: 3, Run: showRun(res.Run), NextAction: nextFor(res.Run)})
+			}
 			fmt.Fprintf(os.Stderr, "BLOCKED: %v\n", err)
 			return 3
 		}
-		fmt.Fprintf(os.Stderr, "error: %v\n", err)
-		return 1
+		if errors.Is(err, engine.ErrIntentKeyRequired) {
+			return a.fail(problem{Code: codeMissing, Error: err.Error(), Missing: []string{"--key"},
+				NextAction: &nextAction{By: byAgent, Command: "seigo run " + shellQuote(actionName) + " --key <name-of-this-intent> --json", Why: "Use the same key for a repeat, and another one for a second effect."}})
+		}
+		return a.failed(err, "")
 	}
 
 	r := res.Run
@@ -229,6 +239,19 @@ func cmdRun(args []string) int {
 	}
 	if res.RecordWarning != nil {
 		fmt.Fprintf(os.Stderr, "warning: the action succeeded, but that could not be recorded: %v\n", res.RecordWarning)
+	}
+	code, p := runExit(res)
+	if a.json {
+		if code != 0 {
+			p.ExitCode, p.Run = code, showRun(r)
+			return a.fail(p)
+		}
+		a.print(struct {
+			OK           bool      `json:"ok"`
+			Deduplicated bool      `json:"deduplicated"`
+			Run          *shownRun `json:"run"`
+		}{true, res.Deduplicated, showRun(r)})
+		return 0
 	}
 	if res.Duplicate {
 		fmt.Printf("Duplicate of Run %s, which was made with the same inputs. Nothing was executed. For a second effect give it a --key of its own.\n", r.ID)
@@ -251,143 +274,151 @@ func cmdRun(args []string) int {
 	if r.ErrorSummary != "" {
 		fmt.Printf("Detail:          %s\n", r.ErrorSummary)
 	}
+	if !res.Duplicate {
+		switch r.State {
+		case engine.StateAwaitingApproval:
+			fmt.Printf("\nApproval required. Re-run with `--approve` and the same `--key %s` to dispatch.\n", r.IdempotencyKey)
+		case engine.StateUncertain:
+			fmt.Printf("\nExternal effect is UNCERTAIN. Blind replay is blocked.\nInspect external state, then run:\n  seigo reconcile %s --disposition <succeeded|failed|rolled_back> --reason \"...\"\n", r.ID)
+		}
+	}
+	return code
+}
 
+// runExit is the exit code of seigo run, and what --json says if it is not 0.
+func runExit(res *engine.RunResult) (int, problem) {
+	r := res.Run
 	if res.Duplicate {
-		return 5
+		return 5, problem{Code: codeDuplicate, Error: "an equal call was made before as run " + r.ID + ", and nothing was executed now",
+			NextAction: &nextAction{By: byAgent, Command: "seigo status " + shellQuote(r.ID) + " --json", Why: "Use the result of that run. A second effect needs a --key of its own."}}
 	}
 	switch r.State {
 	case engine.StatePending, engine.StateDispatched:
-		return 4
+		return 4, problem{Code: codeRunning, Error: "the run has not ended", NextAction: &nextAction{By: byAgent, Command: "seigo status " + shellQuote(r.ID) + " --json"}}
 	case engine.StateAwaitingApproval:
-		fmt.Printf("\nApproval required. Re-run with `--approve` and the same `--key %s` to dispatch.\n", r.IdempotencyKey)
-		return 4
+		return 4, problem{Code: codeHeld, Error: "the run waits for an approval, and nothing was executed",
+			NextAction: &nextAction{By: byPerson, Command: "seigo run " + shellQuote(r.ActionName) + " --key " + shellQuote(r.IdempotencyKey) + " --approve", Why: "A person decides, and runs it with the same inputs."}}
 	case engine.StateUncertain:
-		fmt.Printf("\nExternal effect is UNCERTAIN. Blind replay is blocked.\nInspect external state, then run:\n  seigo reconcile %s --disposition <succeeded|failed|rolled_back> --reason \"...\"\n", r.ID)
-		return 3
-	default:
-		if res.Succeeded() {
-			return 0
-		}
-		return 1
+		return 3, problem{Code: codeUncertain, Error: "the outcome is unknown: the action may have taken effect", NextAction: nextFor(r)}
 	}
+	if res.Succeeded() {
+		return 0, problem{}
+	}
+	return 1, problem{Code: codeFailed, Error: cmp.Or(r.ErrorSummary, "the run ended as "+r.State)}
 }
 
 func cmdStatus(args []string) int {
-	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: seigo status <run-id> [--state <dir>]")
-		return 2
-	}
-	var runID string
-	var flagArgs []string
-	if !strings.HasPrefix(args[0], "-") {
-		runID = args[0]
-		flagArgs = args[1:]
-	} else {
-		flagArgs = args
-	}
+	a := newReply("status", "usage: seigo status <run-id> [--json] [--state <dir>]", args)
 	fs := flag.NewFlagSet("status", flag.ContinueOnError)
 	stateFlag := fs.String("state", "", "shared state directory")
-	if err := fs.Parse(flagArgs); err != nil {
+	rest, ok := a.parse(fs, args)
+	if !ok {
 		return 2
 	}
-	if runID == "" && fs.NArg() > 0 {
-		runID = fs.Arg(0)
+	if len(rest) != 1 {
+		return a.needsOne(rest, &nextAction{By: byAgent, Command: "seigo list --json", Why: "It lists the runs and their IDs."}, "<run-id>")
 	}
-	if runID == "" {
-		fmt.Fprintln(os.Stderr, "usage: seigo status <run-id> [--state <dir>]")
-		return 2
-	}
+	runID := rest[0]
 	eng, cleanup, err := openEngineWithOptions(false, *stateFlag, "")
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: %v\n", err)
-		return 1
+		return a.failed(err, runID)
 	}
 	defer cleanup()
 
 	r, err := eng.GetRun(context.Background(), runID)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: %v\n", err)
-		return 1
-	}
-	fmt.Printf("Run ID:          %s\n", r.ID)
-	fmt.Printf("Action:          %s\n", r.ActionName)
-	fmt.Printf("Idempotency Key: %s\n", r.IdempotencyKey)
-	fmt.Printf("State:           %s\n", r.State)
-	fmt.Printf("Created At:      %s\n", r.CreatedAt)
-	fmt.Printf("Updated At:      %s\n", r.UpdatedAt)
-	fmt.Printf("Generation:      %d\n", r.DispatchGeneration)
-	if r.ExitCode != nil {
-		fmt.Printf("Exit Code:       %d\n", *r.ExitCode)
-	}
-	if r.ErrorSummary != "" {
-		fmt.Printf("Error Summary:   %s\n", r.ErrorSummary)
+		return a.failed(err, runID)
 	}
 	attributes, err := eng.Store.RunAttributes(context.Background(), r.ID)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: %v\n", err)
-		return 1
+		return a.failed(err, runID)
 	}
-	for _, name := range slices.Sorted(maps.Keys(attributes)) {
-		value := attributes[name].Value()
-		if text, ok := value.(string); ok {
-			value = proof.RedactTextSecrets(text)
+	shown := map[string]any{}
+	for name, attribute := range attributes {
+		shown[name] = attribute.Value()
+		if text, ok := shown[name].(string); ok {
+			shown[name] = proof.RedactTextSecrets(text)
 		}
-		fmt.Printf("Attribute:       %s=%v\n", name, value)
 	}
-	if r.ReconciliationDisposition != "" {
-		fmt.Printf("Reconciliation:  %s by %s at %s (%s)\n", r.ReconciliationDisposition, r.ReconciliationActor, r.ReconciledAt, r.ReconciliationReason)
-	}
-	return 0
+	out := struct {
+		OK         bool        `json:"ok"`
+		Run        *shownRun   `json:"run"`
+		NextAction *nextAction `json:"next_action,omitempty"`
+	}{true, showRun(*r), nextFor(*r)}
+	out.Run.Attributes = shown
+	return a.done(out, func(w io.Writer) {
+		fmt.Fprintf(w, "Run ID:          %s\n", r.ID)
+		fmt.Fprintf(w, "Action:          %s\n", r.ActionName)
+		fmt.Fprintf(w, "Idempotency Key: %s\n", r.IdempotencyKey)
+		fmt.Fprintf(w, "State:           %s\n", r.State)
+		fmt.Fprintf(w, "Created At:      %s\n", r.CreatedAt)
+		fmt.Fprintf(w, "Updated At:      %s\n", r.UpdatedAt)
+		fmt.Fprintf(w, "Generation:      %d\n", r.DispatchGeneration)
+		if r.ExitCode != nil {
+			fmt.Fprintf(w, "Exit Code:       %d\n", *r.ExitCode)
+		}
+		if r.ErrorSummary != "" {
+			fmt.Fprintf(w, "Error Summary:   %s\n", r.ErrorSummary)
+		}
+		for _, name := range slices.Sorted(maps.Keys(shown)) {
+			fmt.Fprintf(w, "Attribute:       %s=%v\n", name, shown[name])
+		}
+		if r.ReconciliationDisposition != "" {
+			fmt.Fprintf(w, "Reconciliation:  %s by %s at %s (%s)\n", r.ReconciliationDisposition, r.ReconciliationActor, r.ReconciledAt, r.ReconciliationReason)
+		}
+	})
 }
 
 func cmdList(args []string) int {
+	a := newReply("list", "usage: seigo list [--limit N] [--json] [--state <dir>]", args)
 	fs := flag.NewFlagSet("list", flag.ContinueOnError)
 	limit := fs.Int("limit", 25, "maximum runs to display")
 	stateFlag := fs.String("state", "", "shared state directory")
-	if err := fs.Parse(args); err != nil {
+	rest, ok := a.parse(fs, args)
+	if !ok {
 		return 2
+	}
+	if len(rest) > 0 {
+		return a.wrong(fmt.Sprintf("seigo list takes no argument %q", rest[0]))
 	}
 	eng, cleanup, err := openEngineWithOptions(false, *stateFlag, "")
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: %v\n", err)
-		return 1
+		return a.failed(err, "")
 	}
 	defer cleanup()
 
 	runs, err := eng.Store.ListRuns(context.Background(), *limit)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: %v\n", err)
-		return 1
+		return a.failed(err, "")
 	}
-	if len(runs) == 0 {
-		fmt.Println("No runs recorded yet.")
-		return 0
-	}
-	fmt.Printf("%-22s %-20s %-18s %-28s %s\n", "RUN ID", "ACTION", "STATE", "IDEMPOTENCY KEY", "UPDATED (UTC)")
+	out := struct {
+		OK   bool        `json:"ok"`
+		Runs []*shownRun `json:"runs"`
+	}{true, []*shownRun{}}
 	for _, r := range runs {
-		fmt.Printf("%-22s %-20s %-18s %-28s %s\n", r.ID, r.ActionName, r.State, r.IdempotencyKey, r.UpdatedAt)
+		out.Runs = append(out.Runs, showRun(r))
 	}
-	return 0
+	return a.done(out, func(w io.Writer) {
+		if len(runs) == 0 {
+			fmt.Fprintln(w, "No runs recorded yet.")
+			return
+		}
+		fmt.Fprintf(w, "%-22s %-20s %-18s %-28s %s\n", "RUN ID", "ACTION", "STATE", "IDEMPOTENCY KEY", "UPDATED (UTC)")
+		for _, r := range runs {
+			fmt.Fprintf(w, "%-22s %-20s %-18s %-28s %s\n", r.ID, r.ActionName, r.State, r.IdempotencyKey, r.UpdatedAt)
+		}
+	})
+}
+
+// shownProbe is what the target's probe said, as --json prints it.
+type shownProbe struct {
+	Verdict string `json:"verdict"`
+	Driver  string `json:"driver"`
+	Reason  string `json:"reason"`
 }
 
 func cmdReconcile(args []string) int {
-	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: seigo reconcile <run-id> --disposition <succeeded|failed|rolled_back> --reason \"...\" [--actor \"...\"]")
-		fmt.Fprintln(os.Stderr, "   or: seigo reconcile --auto <run-id>")
-		return 2
-	}
-
-	// Support both `seigo reconcile --auto <run-id>` and `seigo reconcile <run-id> --auto`
-	// as well as `seigo reconcile <run-id> --disposition ... --reason ...`.
-	var runID string
-	var flagArgs []string
-	if !strings.HasPrefix(args[0], "-") {
-		runID = args[0]
-		flagArgs = args[1:]
-	} else {
-		flagArgs = args
-	}
-
+	a := newReply("reconcile", "usage: seigo reconcile <run-id> --disposition <succeeded|failed|rolled_back> --reason \"...\" [--actor \"...\"] [--json]\n   or: seigo reconcile --auto <run-id> [--json]", args)
 	fs := flag.NewFlagSet("reconcile", flag.ContinueOnError)
 	auto := fs.Bool("auto", false, "probe configured authoritative reconciliation driver instead of human disposition")
 	disposition := fs.String("disposition", "", "human disposition: succeeded, failed, or rolled_back")
@@ -395,43 +426,59 @@ func cmdReconcile(args []string) int {
 	actor := fs.String("actor", "", "operator label (defaults to local-operator)")
 	generation := fs.Int64("generation", 0, "dispatch_generation of the run that you looked at; refuse if it was sent again since")
 	stateFlag := fs.String("state", "", "shared state directory")
-	if err := fs.Parse(flagArgs); err != nil {
+	rest, ok := a.parse(fs, args)
+	if !ok {
 		return 2
 	}
-	if runID == "" && fs.NArg() > 0 {
-		runID = fs.Arg(0)
+	if len(rest) != 1 {
+		return a.needsOne(rest, &nextAction{By: byAgent, Command: "seigo changes --json", Why: "It lists the runs whose outcome is unknown."}, "<run-id>")
 	}
-	if runID == "" {
-		fmt.Fprintln(os.Stderr, "usage: seigo reconcile <run-id> --disposition <succeeded|failed|rolled_back> --reason \"...\" [--actor \"...\"]")
-		fmt.Fprintln(os.Stderr, "   or: seigo reconcile --auto <run-id>")
-		return 2
+	runID := rest[0]
+	var lacks []string
+	for _, f := range []struct{ name, value string }{{"--disposition", *disposition}, {"--reason", *reason}} {
+		if strings.TrimSpace(f.value) == "" {
+			lacks = append(lacks, f.name)
+		}
+	}
+	switch {
+	case *auto && len(lacks) < 2:
+		return a.wrong("--auto asks the probe, so it goes with neither --disposition nor --reason")
+	case !*auto && len(lacks) > 0:
+		return a.missing(&nextAction{By: byAgent, Command: "seigo reconcile --auto " + shellQuote(runID) + " --json", Why: "It asks the read-only probe. Only a person who looked at the target gives a disposition."}, lacks...)
 	}
 
 	eng, cleanup, err := openEngineWithOptions(false, *stateFlag, "")
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: %v\n", err)
-		return 1
+		return a.failed(err, runID)
 	}
 	defer cleanup()
 
+	type settled struct {
+		OK    bool        `json:"ok"`
+		Run   *shownRun   `json:"run"`
+		Probe *shownProbe `json:"probe,omitempty"`
+	}
 	if *auto {
 		res, err := eng.AutoReconcile(context.Background(), runID)
 		if err != nil {
 			if errors.Is(err, engine.ErrProbeInconclusive) && res != nil {
+				if a.json {
+					return a.fail(problem{Code: codeInconclusive, Error: err.Error(), ExitCode: 3, Run: showRun(res.Run), NextAction: settleByPerson(runID)})
+				}
 				fmt.Fprintf(os.Stderr, "INCONCLUSIVE (%s): %s\n", res.Probe.Driver, res.Probe.Reason)
 				fmt.Fprintf(os.Stderr, "Run %s remains UNCERTAIN; human reconciliation required.\n", res.Run.ID)
 				return 3
 			}
-			fmt.Fprintf(os.Stderr, "error: %v\n", err)
-			return 1
+			return a.failed(err, runID)
 		}
-		fmt.Printf("Auto-Reconciled Run %s\n", res.Run.ID)
-		fmt.Printf("Verdict:     %s (%s)\n", res.Probe.Verdict, res.Probe.Driver)
-		fmt.Printf("State:       %s\n", res.Run.State)
-		fmt.Printf("Disposition: %s\n", res.Run.ReconciliationDisposition)
-		fmt.Printf("Actor:       %s\n", res.Run.ReconciliationActor)
-		fmt.Printf("Reason:      %s\n", res.Run.ReconciliationReason)
-		return 0
+		return a.done(settled{true, showRun(res.Run), &shownProbe{string(res.Probe.Verdict), res.Probe.Driver, res.Probe.Reason}}, func(w io.Writer) {
+			fmt.Fprintf(w, "Auto-Reconciled Run %s\n", res.Run.ID)
+			fmt.Fprintf(w, "Verdict:     %s (%s)\n", res.Probe.Verdict, res.Probe.Driver)
+			fmt.Fprintf(w, "State:       %s\n", res.Run.State)
+			fmt.Fprintf(w, "Disposition: %s\n", res.Run.ReconciliationDisposition)
+			fmt.Fprintf(w, "Actor:       %s\n", res.Run.ReconciliationActor)
+			fmt.Fprintf(w, "Reason:      %s\n", res.Run.ReconciliationReason)
+		})
 	}
 
 	r, err := eng.Reconcile(context.Background(), engine.ReconcileRequest{
@@ -442,16 +489,15 @@ func cmdReconcile(args []string) int {
 		Generation:  *generation,
 	})
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: %v\n", err)
-		return 1
+		return a.failed(err, runID)
 	}
-
-	fmt.Printf("Reconciled Run %s\n", r.ID)
-	fmt.Printf("State:       %s\n", r.State)
-	fmt.Printf("Disposition: %s\n", r.ReconciliationDisposition)
-	fmt.Printf("Actor:       %s\n", r.ReconciliationActor)
-	fmt.Printf("Reason:      %s\n", r.ReconciliationReason)
-	return 0
+	return a.done(settled{OK: true, Run: showRun(*r)}, func(w io.Writer) {
+		fmt.Fprintf(w, "Reconciled Run %s\n", r.ID)
+		fmt.Fprintf(w, "State:       %s\n", r.State)
+		fmt.Fprintf(w, "Disposition: %s\n", r.ReconciliationDisposition)
+		fmt.Fprintf(w, "Actor:       %s\n", r.ReconciliationActor)
+		fmt.Fprintf(w, "Reason:      %s\n", r.ReconciliationReason)
+	})
 }
 
 func cmdProof(args []string) int {
@@ -536,11 +582,24 @@ func (k *keyFiles) Set(path string) error {
 // shadow or an execution receipt, an anchor log, an epoch bundle or a probe pack. A run's ID stands for its record in the local state directory, and a
 // session's ID runs the session's checks on its server.
 func cmdVerify(args []string) int {
+	a := newReply("verify", "", args)
+	if !a.json {
+		return (&verification{stdout: os.Stdout, stderr: os.Stderr}).run(args)
+	}
+	var out, errs bytes.Buffer
+	v := &verification{json: true, stdout: &out, stderr: &errs}
+	return a.verified(v, v.run(args), out.Bytes(), errs.String())
+}
+
+func (v *verification) run(args []string) int {
 	usage := func() int {
-		fmt.Fprintln(os.Stderr, "usage: seigo verify <proof.json | witness.json | receipt.json | anchor.log | epoch-bundle.json | probe-pack.yaml | run-id | session> [--key <signing.pub | key_id=base64>]... [--key-history <keys.json>] [--merkle attestation.json] [--merkle-head <hex>] [--anchor <log>]... [--anchor-proof <file>] [--bundle <proof.json>] [--require-terminal]")
+		v.missing = []string{"<file | run-id | session>"}
+		fmt.Fprintln(v.stderr, "usage: seigo verify <proof.json | witness.json | receipt.json | anchor.log | epoch-bundle.json | probe-pack.yaml | run-id | session> [--key <signing.pub | key_id=base64>]... [--key-history <keys.json>] [--merkle attestation.json] [--merkle-head <hex>] [--anchor <log>]... [--anchor-proof <file>] [--bundle <proof.json>] [--require-terminal] [--json]")
 		return 2
 	}
 	vfs := flag.NewFlagSet("verify", flag.ContinueOnError)
+	vfs.SetOutput(v.stderr)
+	vfs.Bool("json", false, "print one JSON value, also for an error")
 	merklePath := vfs.String("merkle", "", "Merkle epoch-root attestation to verify against the bundle")
 	var trusted verifyKeys
 	vfs.Var(&trusted, "key", "public key of a server that you trust: its signing.pub, or <key_id>=<base64> as seigo witness key prints it (repeat for a run that was open while the key changed)")
@@ -560,62 +619,72 @@ func cmdVerify(args []string) int {
 	if len(files) != 1 {
 		return usage()
 	}
+	v.subject = files[0]
 	if isEpochBundle(files[0]) {
+		v.kind = "epoch bundle"
 		if *merklePath != "" || *merkleHead != "" || *anchorProof != "" || *bundleFile != "" || *requireTerminal {
-			fmt.Fprintln(os.Stderr, "error: an epoch bundle takes --key or --key-history, and --anchor")
+			fmt.Fprintln(v.stderr, "error: an epoch bundle takes --key or --key-history, and --anchor")
 			return 2
 		}
 		ring, err := trusted.keyring(*historyFile)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			fmt.Fprintf(v.stderr, "error: %v\n", err)
 			return 2
 		}
-		return verifyEpochBundle(files[0], ring, anchorLogs, os.Stdout, os.Stderr)
+		if ring == nil {
+			v.missing = []string{"--key"}
+		}
+		return verifyEpochBundle(files[0], ring, anchorLogs, v.stdout, v.stderr)
 	}
 	if (len(anchorLogs) > 0) != (*anchorProof != "") || *bundleFile != "" && len(anchorLogs) == 0 {
-		fmt.Fprintln(os.Stderr, "error: --anchor and --anchor-proof go together, and --bundle needs both")
+		fmt.Fprintln(v.stderr, "error: --anchor and --anchor-proof go together, and --bundle needs both")
 		return 2
 	}
 	ring, err := trusted.keyring(*historyFile)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		fmt.Fprintf(v.stderr, "error: %v\n", err)
 		return 2
 	}
+	v.keys = "bundled"
+	if ring != nil {
+		v.keys = "trusted"
+	}
 	if ring == nil && (*merklePath != "" || len(anchorLogs) > 0) {
-		fmt.Fprintln(os.Stderr, "error: --merkle and --anchor need a --key or --key-history that you got from the operator: the key inside the file proves nothing about who signed it")
+		v.missing = []string{"--key"}
+		fmt.Fprintln(v.stderr, "error: --merkle and --anchor need a --key or --key-history that you got from the operator: the key inside the file proves nothing about who signed it")
 		return 2
 	}
 	if *merkleHead != "" && *merklePath == "" {
-		fmt.Fprintln(os.Stderr, "error: --merkle-head needs --merkle: without an attestation the head is not checked")
+		fmt.Fprintln(v.stderr, "error: --merkle-head needs --merkle: without an attestation the head is not checked")
 		return 2
 	}
 	data, err := os.ReadFile(files[0])
 	if errors.Is(err, os.ErrNotExist) && !strings.ContainsAny(files[0], `./\`) {
 		// No file has this name, so it is an ID. The checks below need the file.
 		if ring != nil {
-			fmt.Fprintf(os.Stderr, "error: there is no file %s; --key, --key-history, --merkle and --anchor need one (seigo proof %s --format json)\n", files[0], files[0])
+			fmt.Fprintf(v.stderr, "error: there is no file %s; --key, --key-history, --merkle and --anchor need one (seigo proof %s --format json)\n", files[0], files[0])
 			return 2
 		}
 		if *requireTerminal {
-			fmt.Fprintf(os.Stderr, "error: there is no file %s; --require-terminal needs the execution receipt, which GET /v1/runs/<run-id>/receipt answers\n", files[0])
+			fmt.Fprintf(v.stderr, "error: there is no file %s; --require-terminal needs the execution receipt, which GET /v1/runs/<run-id>/receipt answers\n", files[0])
 			return 2
 		}
 		if change.IsSessionID(files[0]) {
 			if *serverFlag == "" {
 				*serverFlag = defaultServer()
 			}
-			return verifySession(*serverFlag, files[0])
+			return v.verifySession(*serverFlag, files[0])
 		}
-		return verifyRun(*stateFlag, files[0])
+		return v.verifyRun(*stateFlag, files[0])
 	}
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "VERIFY FAILED: read %s: %v\n", files[0], err)
+		fmt.Fprintf(v.stderr, "VERIFY FAILED: read %s: %v\n", files[0], err)
 		return 1
 	}
 	var anchored *proof.Anchored
 	if len(anchorLogs) > 0 {
-		if anchored, err = openAnchored(anchorLogs, *anchorProof, ring, os.Stderr); err != nil {
-			fmt.Fprintf(os.Stderr, "VERIFY FAILED: %v\n", err)
+		if anchored, err = openAnchored(anchorLogs, *anchorProof, ring, v.stderr); err != nil {
+			fmt.Fprintf(v.stderr, "VERIFY FAILED: %v\n", err)
 			return 1
 		}
 	}
@@ -623,27 +692,28 @@ func cmdVerify(args []string) int {
 	if kind == kindExecutionReceipt && ring == nil && !*requireTerminal {
 		kind = "proof" // its events, against the key that it brings along
 	}
+	v.kind = kind
 	if *requireTerminal && kind != kindExecutionReceipt {
-		fmt.Fprintln(os.Stderr, "error: --require-terminal is for an execution receipt")
+		fmt.Fprintln(v.stderr, "error: --require-terminal is for an execution receipt")
 		return 2
 	}
 	if kind != "proof" {
 		if *merklePath != "" {
-			fmt.Fprintln(os.Stderr, "error: --merkle is for a proof bundle")
+			fmt.Fprintln(v.stderr, "error: --merkle is for a proof bundle")
 			return 2
 		}
 		if anchored != nil {
 			if kind != "witness" || *bundleFile == "" {
-				fmt.Fprintln(os.Stderr, "error: --anchor is for a proof bundle, or for the witness of a run with --bundle <proof.json>")
+				fmt.Fprintln(v.stderr, "error: --anchor is for a proof bundle, or for the witness of a run with --bundle <proof.json>")
 				return 2
 			}
-			return trusted.verifyAnchored(data, *bundleFile, ring, anchored)
+			return trusted.verifyAnchored(v, data, *bundleFile, ring, anchored)
 		}
-		return trusted.verify(kind, files[0], ring, *requireTerminal)
+		return trusted.verify(v, kind, files[0], ring, *requireTerminal)
 	}
 	var bundle proof.Bundle
 	if err := json.Unmarshal(data, &bundle); err != nil {
-		fmt.Fprintf(os.Stderr, "VERIFY FAILED: invalid proof JSON: %v\n", err)
+		fmt.Fprintf(v.stderr, "VERIFY FAILED: invalid proof JSON: %v\n", err)
 		return 1
 	}
 	verify, by := proof.VerifyBundle, "bundled key only"
@@ -653,15 +723,15 @@ func cmdVerify(args []string) int {
 	}
 	res, err := verify(bundle)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "VERIFY FAILED: %v\n", err)
+		fmt.Fprintf(v.stderr, "VERIFY FAILED: %v\n", err)
 		return 1
 	}
-	fmt.Printf("EVENT SIGNATURES VERIFIED (%s, excludes summary and claims)\n", by)
-	fmt.Printf("  Run ID:          %s\n", res.RunID)
-	fmt.Printf("  Action:          %s\n", res.ActionName)
-	fmt.Printf("  Events Verified: %d\n", res.EventsVerified)
-	fmt.Printf("  Signing Key:     %s\n", res.KeyID)
-	fmt.Printf("  Root Hash:       %s\n", res.RootHash)
+	fmt.Fprintf(v.stdout, "EVENT SIGNATURES VERIFIED (%s, excludes summary and claims)\n", by)
+	fmt.Fprintf(v.stdout, "  Run ID:          %s\n", oneLine(res.RunID))
+	fmt.Fprintf(v.stdout, "  Action:          %s\n", oneLine(res.ActionName))
+	fmt.Fprintf(v.stdout, "  Events Verified: %d\n", res.EventsVerified)
+	fmt.Fprintf(v.stdout, "  Signing Key:     %s\n", res.KeyID)
+	fmt.Fprintf(v.stdout, "  Root Hash:       %s\n", res.RootHash)
 	if anchored != nil {
 		var hashes []string
 		for _, ev := range bundle.Events {
@@ -669,22 +739,22 @@ func cmdVerify(args []string) int {
 		}
 		epoch, err := anchored.Require(hashes)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "VERIFY FAILED: %v\n", err)
+			fmt.Fprintf(v.stderr, "VERIFY FAILED: %v\n", err)
 			return 1
 		}
-		fmt.Printf("ANCHORED (every event is in the anchor log)\n")
-		fmt.Printf("  Last Epoch:      %d\n", epoch)
+		fmt.Fprintf(v.stdout, "ANCHORED (every event is in the anchor log)\n")
+		fmt.Fprintf(v.stdout, "  Last Epoch:      %d\n", epoch)
 	}
 	if *merklePath != "" {
 		chain, err := verifyMerkleAttestationFile(bundle, *merklePath, *merkleHead, ring, anchored)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "VERIFY FAILED: %v\n", err)
+			fmt.Fprintf(v.stderr, "VERIFY FAILED: %v\n", err)
 			return 1
 		}
-		fmt.Printf("MERKLE EPOCH ROOTS VERIFIED (trusted keys; signed at export, not anchored)\n")
-		fmt.Printf("  Epochs:          %d\n", chain.Epochs)
-		fmt.Printf("  Leaves:          %d\n", chain.Leaves)
-		fmt.Printf("  Head:            %s\n", chain.Head)
+		fmt.Fprintf(v.stdout, "MERKLE EPOCH ROOTS VERIFIED (trusted keys; signed at export, not anchored)\n")
+		fmt.Fprintf(v.stdout, "  Epochs:          %d\n", chain.Epochs)
+		fmt.Fprintf(v.stdout, "  Leaves:          %d\n", chain.Leaves)
+		fmt.Fprintf(v.stdout, "  Head:            %s\n", chain.Head)
 	}
 	return 0
 }
@@ -1187,7 +1257,11 @@ func shellQuote(s string) string {
 // maxFreeDiskMiB is an exbibyte: more is a mistake, and far more does not fit in bytes.
 const maxFreeDiskMiB = 1 << 40
 
-func cmdServe(args []string) int {
+func cmdServe(args []string) int { return serve(args, os.Stderr, nil) }
+
+// serve runs the server until it is told to stop. ready, if set, gets its address as soon
+// as it takes calls.
+func serve(args []string, stderr io.Writer, ready func(url string)) int {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	listen := fs.String("listen", "127.0.0.1:7700", "HTTP listen address")
 	stateFlag := fs.String("state", "", "shared state directory (for SQLite backend)")
@@ -1227,24 +1301,25 @@ func cmdServe(args []string) int {
 	minFreeDisk := fs.Uint("min-free-disk-mib", 1024, "free MiB that the disk of the state directory needs; with less /v1/health says degraded, and with less than an eighth of it a server with SQLite is unhealthy (0: not checked)")
 	logFormat := fs.String("log-format", "text", "how the server writes its log to standard error: text or json, one record per line")
 	drainTimeout := fs.Duration("drain-timeout", 15*time.Second, "how long calls in flight may take when the server is stopped, before they are cut off and recorded as UNCERTAIN (0s to 10m); the process ends at most 15 seconds after that")
+	fs.SetOutput(stderr)
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
 
 	if !slices.Contains(logging.Formats, *logFormat) {
-		fmt.Fprintf(os.Stderr, "error: --log-format: %v\n", logging.ErrFormat)
+		fmt.Fprintf(stderr, "error: --log-format: %v\n", logging.ErrFormat)
 		return 2
 	}
 	if *drainTimeout < 0 || *drainTimeout > config.MaxTargetTimeout {
-		fmt.Fprintf(os.Stderr, "error: --drain-timeout must be 0s to %s\n", config.MaxTargetTimeout)
+		fmt.Fprintf(stderr, "error: --drain-timeout must be 0s to %s\n", config.MaxTargetTimeout)
 		return 2
 	}
 	if *anchorEvery < time.Second || *anchorEvery > 24*time.Hour {
-		fmt.Fprintln(os.Stderr, "error: --anchor-interval must be 1s to 24h")
+		fmt.Fprintln(stderr, "error: --anchor-interval must be 1s to 24h")
 		return 2
 	}
 	if *appaBits < 0 || *appaBits > ifc.MaxGrantBits {
-		fmt.Fprintf(os.Stderr, "error: --appa-default-budget-bits must be 0..%d\n", ifc.MaxGrantBits)
+		fmt.Fprintf(stderr, "error: --appa-default-budget-bits must be 0..%d\n", ifc.MaxGrantBits)
 		return 2
 	}
 	var appaOverride *int64 // only a flag that was given overrides seigo.yaml
@@ -1257,34 +1332,34 @@ func cmdServe(args []string) int {
 	retired := false
 	fs.Visit(func(f *flag.Flag) { retired = retired || f.Name == "allow-insecure-no-auth" })
 	if retired {
-		fmt.Fprintln(os.Stderr, "error: --allow-insecure-no-auth was removed. Set SEIGO_AGENT_TOKEN and SEIGO_OPERATOR_TOKEN; behind a proxy that ends TLS add --trust-upstream-tls. To try Seigo out on this machine without tokens: --insecure-local-dev with a loopback --listen")
+		fmt.Fprintln(stderr, "error: --allow-insecure-no-auth was removed. Set SEIGO_AGENT_TOKEN and SEIGO_OPERATOR_TOKEN; behind a proxy that ends TLS add --trust-upstream-tls. To try Seigo out on this machine without tokens: --insecure-local-dev with a loopback --listen")
 		return 2
 	}
 
 	tlsEnabled := *tlsCert != "" || *tlsKey != ""
 	mtlsEnabled := *clientCA != ""
 	if mtlsEnabled && !tlsEnabled {
-		fmt.Fprintln(os.Stderr, "error: --mtls-client-ca requires --tls-cert and --tls-key")
+		fmt.Fprintln(stderr, "error: --mtls-client-ca requires --tls-cert and --tls-key")
 		return 2
 	}
 	reach := exposure{listen: *listen, tls: tlsEnabled, mtls: mtlsEnabled, trustUpstreamTLS: *trustUpstreamTLS, insecureLocalDev: *insecureLocalDev}
 	if err := reach.check(); err != nil {
-		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 2
 	}
 	if err := requireAuthorityCheckpoint(*listen, *checkpointPath, *insecureLocalDev, *unsafeNoCheckpoint); err != nil {
-		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 2
 	}
 	var tlsConfig *tls.Config
 	if tlsEnabled {
 		if *tlsCert == "" || *tlsKey == "" {
-			fmt.Fprintln(os.Stderr, "error: --tls-cert and --tls-key must be supplied together")
+			fmt.Fprintln(stderr, "error: --tls-cert and --tls-key must be supplied together")
 			return 2
 		}
 		cert, err := tls.LoadX509KeyPair(*tlsCert, *tlsKey)
 		if err != nil {
-			fmt.Fprintln(os.Stderr, "error: cannot load TLS certificate/key")
+			fmt.Fprintln(stderr, "error: cannot load TLS certificate/key")
 			return 2
 		}
 		tlsConfig = server.ServerTLSConfig(cert)
@@ -1292,33 +1367,33 @@ func cmdServe(args []string) int {
 			caPEM, err := os.ReadFile(*clientCA)
 			pool := x509.NewCertPool()
 			if err != nil || !pool.AppendCertsFromPEM(caPEM) {
-				fmt.Fprintln(os.Stderr, "error: cannot load client CA pool")
+				fmt.Fprintln(stderr, "error: cannot load client CA pool")
 				return 2
 			}
 			tlsConfig, err = server.TLSConfig(cert, pool)
 			if err != nil {
-				fmt.Fprintln(os.Stderr, "error: invalid mTLS configuration")
+				fmt.Fprintln(stderr, "error: invalid mTLS configuration")
 				return 2
 			}
 		}
 	}
 	if *requireDPoP && !mtlsEnabled {
-		fmt.Fprintln(os.Stderr, "error: --require-dpop requires mTLS for trusted device enrollment")
+		fmt.Fprintln(stderr, "error: --require-dpop requires mTLS for trusted device enrollment")
 		return 2
 	}
 	if *requireDPoP {
 		origin, err := url.Parse(*publicURL)
 		if err != nil || origin.Scheme != "https" || origin.Hostname() == "" || origin.User != nil || origin.RawQuery != "" || origin.ForceQuery || origin.Opaque != "" || origin.Fragment != "" || (origin.Path != "" && origin.Path != "/") {
-			fmt.Fprintln(os.Stderr, "error: --require-dpop requires --public-url with the trusted external HTTPS origin")
+			fmt.Fprintln(stderr, "error: --require-dpop requires --public-url with the trusted external HTTPS origin")
 			return 2
 		}
 	}
 	if *minFreeDisk > maxFreeDiskMiB {
-		fmt.Fprintf(os.Stderr, "error: --min-free-disk-mib is more than %d\n", maxFreeDiskMiB)
+		fmt.Fprintf(stderr, "error: --min-free-disk-mib is more than %d\n", maxFreeDiskMiB)
 		return 2
 	}
 	if *mtlsOperators != "" && !mtlsEnabled {
-		fmt.Fprintln(os.Stderr, "error: --mtls-operators requires mTLS")
+		fmt.Fprintln(stderr, "error: --mtls-operators requires mTLS")
 		return 2
 	}
 	wd := workDir()
@@ -1326,7 +1401,7 @@ func cmdServe(args []string) int {
 	cfg, err := config.Load(cfgPath)
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
-			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			fmt.Fprintf(stderr, "error: %v\n", err)
 			return 1
 		}
 		cfg = &config.Config{Version: 1, Actions: map[string]config.Action{}, Targets: map[string]config.TargetConfig{}}
@@ -1334,17 +1409,17 @@ func cmdServe(args []string) int {
 
 	authCfg, err := serveTokens(cfg, *agentToken, *agentTokens, *operatorToken, *operatorTokens)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 2
 	}
 
-	logger, err := logging.New(os.Stderr, *logFormat, serveSecrets(authCfg, *notifySecret, *notifyInboundSecret)...)
+	logger, err := logging.New(stderr, *logFormat, serveSecrets(authCfg, *notifySecret, *notifyInboundSecret)...)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 2
 	}
 	store.SetAuditWarnings(logging.Lines(logger))
-	var notes io.Writer = os.Stderr // for a person who starts the server
+	var notes io.Writer = stderr // for a person who starts the server
 	if *logFormat == "json" {
 		notes = logging.Lines(logger)
 	}
@@ -1365,27 +1440,27 @@ func cmdServe(args []string) int {
 		authCfg.MTLSOperators[workload] = true
 	}
 	if err := authCfg.Validate(); err != nil {
-		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 2
 	}
 	if err := server.CheckLabels(cfg); err != nil {
-		fmt.Fprintf(os.Stderr, "error: %s: %v\n", cfgPath, err)
+		fmt.Fprintf(stderr, "error: %s: %v\n", cfgPath, err)
 		return 2
 	}
 	if unbound := authCfg.UnboundPrincipals(); len(unbound) > 0 {
 		fmt.Fprintf(notes, "warning: principal_tenants does not list %s; every request from them will be refused (403 tenant_unbound)\n", strings.Join(unbound, ", "))
 	}
 	if *requireDPoP && len(authCfg.MTLSOperators) == 0 {
-		fmt.Fprintln(os.Stderr, "error: DPoP enrollment requires --mtls-operators with an explicit supervisor workload ID")
+		fmt.Fprintln(stderr, "error: DPoP enrollment requires --mtls-operators with an explicit supervisor workload ID")
 		return 2
 	}
 	if err := requireRoles(authCfg, *insecureLocalDev); err != nil {
-		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 2
 	}
 	if !*insecureLocalDev {
 		if err := warnSharedUser(*agentUser, os.Getuid(), notes); err != nil {
-			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			fmt.Fprintf(stderr, "error: %v\n", err)
 			return 2
 		}
 	}
@@ -1399,23 +1474,23 @@ func cmdServe(args []string) int {
 
 	res := statedir.ResolveServe(wd, resolveStateFlag(*stateFlag))
 	if err := checkStateDir(res.Dir, *agentUser, os.Getuid(), *insecureLocalDev, *unsafeSharedStateDir); err != nil {
-		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 2
 	}
 	id, _, err := openIdentity(res.Dir)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
 	}
 
 	keys, err := proof.ServerKeyring(res.Dir, id)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
 	}
 	anchors, err := newAnchors(res.Dir, id, *anchorFile, *anchorURL)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 2
 	}
 
@@ -1424,14 +1499,14 @@ func cmdServe(args []string) int {
 
 	limits, err := cfg.Limits()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 2
 	}
 	pg := store.PostgresOptions{AllowFsyncOff: *unsafeFsyncOff}
 	pg.Connections, pg.OperatorConnections = limits.Connections()
 	be, backendKind, err := store.OpenBackendWith(ctx, res.Dir, resolveDSNFlag(*dsnFlag), pg)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
 	}
 	defer func() { _ = be.Close() }()
@@ -1440,14 +1515,14 @@ func cmdServe(args []string) int {
 	}
 	for _, a := range anchors {
 		if err := notify.CheckAnchor(ctx, be, a); err != nil {
-			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			fmt.Fprintf(stderr, "error: %v\n", err)
 			return 1
 		}
 	}
 
 	if *checkpointPath != "" {
 		if err := outsideOf(res.Dir, *checkpointPath); err != nil {
-			fmt.Fprintf(os.Stderr, "error: --authority-checkpoint: %v\n", err)
+			fmt.Fprintf(stderr, "error: --authority-checkpoint: %v\n", err)
 			return 2
 		}
 	}
@@ -1475,21 +1550,21 @@ func cmdServe(args []string) int {
 	if *notifyURL != "" || outboundKey != "" || inboundKey != "" {
 		signedWebhook, err = notify.NewWebhook(be, []byte(outboundKey), []byte(inboundKey))
 		if err != nil {
-			fmt.Fprintln(os.Stderr, "error: signed notifications require distinct inbound/outbound keys of at least 32 bytes")
+			fmt.Fprintln(stderr, "error: signed notifications require distinct inbound/outbound keys of at least 32 bytes")
 			return 2
 		}
 		endpoint, parseErr := url.Parse(*notifyURL)
 		if parseErr != nil || endpoint.Scheme != "https" || endpoint.Hostname() == "" || endpoint.User != nil || endpoint.Fragment != "" {
-			fmt.Fprintln(os.Stderr, "error: --notify-url must be an HTTPS endpoint")
+			fmt.Fprintln(stderr, "error: --notify-url must be an HTTPS endpoint")
 			return 2
 		}
 		if _, err = notify.FormatEvent(notify.Format(*notifyFormat), notify.Event{}, *notifyChatID); err != nil {
-			fmt.Fprintln(os.Stderr, "error: invalid notification format or missing chat ID")
+			fmt.Fprintln(stderr, "error: invalid notification format or missing chat ID")
 			return 2
 		}
 	}
 	if err := shadow.CheckSurfaces(cfg.Shadow); err != nil {
-		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
 	}
 	// Leases and approval tokens from before this start end here, unless the last stop
@@ -1497,7 +1572,7 @@ func cmdServe(args []string) int {
 	auth := authority.New(be, *checkpointPath, nil)
 	auth.Rotate = *rotateIncarnation
 	if err := auth.Start(ctx, *acceptRestored); err != nil {
-		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
 	}
 	if life, why := auth.Started(); why == "" {
@@ -1538,7 +1613,7 @@ func cmdServe(args []string) int {
 
 	leader, err := store.NewLeader(be, "serve-maintenance", 30*time.Second)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "error: cannot initialize maintenance leader")
+		fmt.Fprintln(stderr, "error: cannot initialize maintenance leader")
 		return 1
 	}
 	maintenanceCtx, cancelMaintenance := context.WithCancel(ctx)
@@ -1640,12 +1715,20 @@ func cmdServe(args []string) int {
 	if tlsEnabled {
 		scheme = "https"
 	}
+	listener, err := net.Listen("tcp", *listen)
+	if err != nil {
+		logger.Error("the listener stopped unexpectedly", "error", err)
+		return 1
+	}
 	logger.Info("listening on "+scheme+"://"+*listen, "version", version, "backend", backendKind)
+	if ready != nil {
+		ready(scheme + "://" + listener.Addr().String())
+	}
 	var serveErr error
 	if tlsEnabled {
-		serveErr = httpSrv.ListenAndServeTLS("", "")
+		serveErr = httpSrv.ServeTLS(listener, "", "")
 	} else {
-		serveErr = httpSrv.ListenAndServe()
+		serveErr = httpSrv.Serve(listener)
 	}
 	if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
 		logger.Error("the listener stopped unexpectedly", "error", serveErr)

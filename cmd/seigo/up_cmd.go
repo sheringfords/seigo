@@ -1,13 +1,18 @@
 package main
 
 import (
+	"cmp"
 	"errors"
 	"flag"
 	"fmt"
+	"io"
+	"maps"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/sheringfords/seigo/internal/config"
 	"github.com/sheringfords/seigo/internal/envfile"
@@ -26,6 +31,9 @@ const upUsage = `usage: seigo up --demo [--keep] [--port <n>]
   Without a principal in seigo.yaml, as after seigo init, the first start makes a
   token for "agent" and one for "operator" in that file.
 
+  --json         print one JSON value: the address once the server takes calls, the
+                 result of --demo or --init-tokens, or what is missing
+
   --init-tokens  add a random token to that file for each agent and operator of
                  seigo.yaml that has none, and end; no token is printed`
 
@@ -35,23 +43,34 @@ const playbookURL = "https://github.com/sheringfords/seigo/blob/main/PLAYBOOK.md
 // cmdUp checks seigo.yaml, reads the tokens and serves. With --demo it shows
 // the whole way instead.
 func cmdUp(args []string) int {
+	a := newReply("up", upUsage, args)
 	if slices.ContainsFunc(args, func(a string) bool { return strings.TrimLeft(a, "-") == "demo" && a != "demo" }) {
 		fs := flag.NewFlagSet("up --demo", flag.ContinueOnError)
 		fs.Usage = func() { fmt.Fprintln(os.Stderr, upUsage) }
 		fs.Bool("demo", true, "")
 		keep := fs.Bool("keep", false, "")
 		port := fs.Int("port", 0, "")
-		if err := fs.Parse(args); err != nil {
+		rest, ok := a.parse(fs, args)
+		if !ok {
 			return 2
 		}
-		if fs.NArg() != 0 || *port < 0 || *port > 65535 {
-			fs.Usage()
-			return 2
+		if len(rest) != 0 || *port < 0 || *port > 65535 {
+			if !a.json {
+				fs.Usage()
+				return 2
+			}
+			return a.wrong("seigo up --demo takes --keep and --port <0 to 65535>")
 		}
-		return cmdDemo(*keep, *port)
+		if a.json && *keep {
+			return a.wrong("--keep waits for a person to decide, so it does not go with --json")
+		}
+		return cmdDemo(a, *keep, *port)
 	}
-	envPath, initTokens, serve, err := upFlags(args)
+	envPath, initTokens, rest, err := upFlags(args)
 	if err != nil {
+		if a.json {
+			return a.wrong(err.Error())
+		}
 		if !errors.Is(err, flag.ErrHelp) {
 			fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		}
@@ -61,29 +80,32 @@ func cmdUp(args []string) int {
 	given := envPath != ""
 	if !given {
 		if envPath, err = envfile.Default(); err != nil {
-			return fail(err)
+			return a.failed(err, "")
 		}
+	}
+	// What is only missing in the environment is for the person who has the secrets.
+	lacks := func(text string, names []string) int {
+		return a.fail(problem{Code: codeMissing, Error: text, Missing: names,
+			NextAction: &nextAction{By: byPerson, Command: "seigo up --init-tokens", Why: "It makes the tokens. The credentials of the targets go into " + envPath + " by hand."}})
 	}
 	path := filepath.Join(workDir(), config.DefaultConfigFile)
 	cfg, err := config.Load(path)
 	if errors.Is(err, os.ErrNotExist) {
-		fmt.Fprintf(os.Stderr, "error: there is no %s here.\n  See Seigo work first:   seigo up --demo\n  Let your agent write it: %s\n  Start from an example:  seigo init\n", config.DefaultConfigFile, playbookURL)
-		return 1
+		return a.fail(problem{Code: codeNoConfig, Error: fmt.Sprintf("there is no %s here.\n  See Seigo work first:   seigo up --demo\n  Let your agent write it: %s\n  Start from an example:  seigo init", config.DefaultConfigFile, playbookURL),
+			NextAction: &nextAction{By: byAgent, Command: "seigo init"}})
 	}
 	if err != nil {
-		return fail(err)
+		return a.failed(err, "")
 	}
 	if initTokens {
-		if len(serve) > 0 {
-			fmt.Fprintf(os.Stderr, "error: --init-tokens starts no server, so %s has no meaning\n", serve[0])
-			return 2
+		if len(rest) > 0 {
+			return a.wrong(fmt.Sprintf("--init-tokens starts no server, so %s has no meaning", rest[0]))
 		}
 		var names []string
 		if namesNobody(cfg) {
 			names = missingEnv(defaultTokens)
 		} else if len(cfg.AgentTokenEnv)+len(cfg.OperatorTokenEnv) == 0 {
-			fmt.Fprintln(os.Stderr, "error: seigo.yaml names no agent or operator whose token is in the environment")
-			return 1
+			return a.fail(problem{Code: codeFailed, Error: "seigo.yaml names no agent or operator whose token is in the environment"})
 		}
 		for _, m := range []map[string]string{cfg.AgentTokenEnv, cfg.OperatorTokenEnv} {
 			for _, env := range m {
@@ -95,7 +117,15 @@ func cmdUp(args []string) int {
 		slices.Sort(names)
 		added, err := envfile.AddTokens(envPath, names)
 		if err != nil {
-			return fail(err)
+			return a.failed(err, "")
+		}
+		if a.json {
+			a.print(struct {
+				OK    bool     `json:"ok"`
+				File  string   `json:"env_file"`
+				Added []string `json:"added"` // names only
+			}{true, envPath, append([]string{}, added...)})
+			return 0
 		}
 		for _, n := range added {
 			fmt.Fprintf(os.Stderr, "Added %s to %s\n", n, envPath)
@@ -104,31 +134,81 @@ func cmdUp(args []string) int {
 		return 0
 	}
 	if err := loadEnv(envPath, given); err != nil {
-		return fail(err)
+		return a.failed(err, "")
 	}
-	if err := firstTokens(cfg, envPath, serve); err != nil {
-		return fail(err)
+	if err := firstTokens(cfg, envPath, rest); err != nil {
+		return a.failed(err, "")
 	}
 	if _, _, err := cfg.Resolve(os.Getenv); err != nil {
-		fmt.Fprintf(os.Stderr, "error: %v\nPut each in %s (chmod 600), or let Seigo make them: seigo up --init-tokens\n", err, envPath)
-		return 1
+		var names []string
+		for _, m := range []map[string]string{cfg.AgentTokenEnv, cfg.OperatorTokenEnv} {
+			names = append(names, missingEnv(slices.Collect(maps.Values(m)))...)
+		}
+		slices.Sort(names)
+		return lacks(fmt.Sprintf("%v\nPut each in %s (chmod 600), or let Seigo make them: seigo up --init-tokens", err, envPath), names)
 	}
 	e, err := config.Explain(path)
 	if err != nil {
-		return fail(err)
+		return a.failed(err, "")
 	}
-	var missing []string
+	var missing, names []string
 	for _, s := range e.Secrets {
 		if s.Status == "missing" {
-			missing = append(missing, fmt.Sprintf("%s (%s)", strings.TrimPrefix(s.Source, "env:"), s.For))
+			name := strings.TrimPrefix(s.Source, "env:")
+			names = append(names, name)
+			missing = append(missing, fmt.Sprintf("%s (%s)", name, s.For))
 		}
 	}
 	if len(missing) > 0 {
-		fmt.Fprintf(os.Stderr, "error: not set: %s\nPut each in %s (chmod 600)\n", strings.Join(missing, ", "), envPath)
-		return 1
+		return lacks(fmt.Sprintf("not set: %s\nPut each in %s (chmod 600)", strings.Join(missing, ", "), envPath), names)
 	}
 	fmt.Fprintf(os.Stderr, "%s is valid. What it allows: seigo config explain\nWhat waits for you: seigo changes --server <url>\n", path)
-	return cmdServe(serve)
+	if !a.json {
+		return cmdServe(rest)
+	}
+	return a.serve(rest, path)
+}
+
+// serve is seigo up --json: one line of JSON once the server takes calls, or why it does
+// not. The log goes to standard error.
+func (a *reply) serve(args []string, config string) int {
+	said, started := &firstError{to: a.stderr}, false
+	code := serve(args, said, func(url string) {
+		started = true
+		a.print(struct {
+			OK     bool   `json:"ok"`
+			State  string `json:"state"`
+			URL    string `json:"url"`
+			Config string `json:"config"`
+			PID    int    `json:"pid"`
+		}{true, "listening", url, config, os.Getpid()})
+	})
+	if started || code == 0 {
+		return code
+	}
+	p := problem{Code: codeFailed, Error: cmp.Or(said.line, "the server did not start; standard error says why"), ExitCode: code}
+	if code == 2 {
+		p.Code, p.NextAction = codeUsage, &nextAction{By: byAgent, Command: "seigo help serve"}
+	}
+	return a.fail(p)
+}
+
+// firstError passes a log on and keeps its first line that is about an error.
+type firstError struct {
+	to   io.Writer
+	mu   sync.Mutex
+	line string
+}
+
+var errorInLog = regexp.MustCompile(`(?m)^(?:error: |FAILED: |flag provided but not defined: |invalid value |.*level=ERROR msg=)(.*)$`)
+
+func (f *firstError) Write(p []byte) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if m := errorInLog.FindStringSubmatch(string(p)); f.line == "" && m != nil {
+		f.line = strings.TrimPrefix(strings.TrimPrefix(m[0], "error: "), "FAILED: ")
+	}
+	return f.to.Write(p)
 }
 
 // defaultTokens are what seigo serve reads if seigo.yaml names nobody.
@@ -170,6 +250,7 @@ func upFlags(args []string) (envPath string, initTokens bool, rest []string, err
 	for i := 0; i < len(args); i++ {
 		name, value, has := strings.Cut(args[i], "=")
 		switch strings.TrimLeft(name, "-") {
+		case "json": // cmdUp has seen it
 		case "h", "help":
 			return "", false, nil, flag.ErrHelp
 		case "init-tokens":

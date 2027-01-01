@@ -1,0 +1,11 @@
+{
+  "TestAtomicAdmission_InjectedStorageFaults": 5.8,
+  "TestAtomicAdmission_KillBeforeAndAfter": 0.5,
+  "TestByteBudgetNoTenantStarvation": 0.6,
+  "TestCoDelGoodBurstVsStandingQueue": 0.4,
+  "TestDST_ControlPlaneLivenessUnderWriteStorm": 2.2,
+  "TestDST_CrashedHolderWakesTheFirstWaiter": 0.4,
+  "TestDST_FilteredPagesUnderWriteContention": 3.4,
+  "TestDST_KingmanBurstOverloadNoMetastability": 3.7,
+  "TestFaultyBackendSIGKILLIsNotGracefulCancel": 1.5
+}

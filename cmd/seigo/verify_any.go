@@ -87,53 +87,56 @@ func (k *verifyKeys) keyring(historyFile string) (*proof.Keyring, error) {
 }
 
 // verify checks what is not a proof bundle.
-func (k *verifyKeys) verify(kind, file string, ring *proof.Keyring, requireTerminal bool) int {
+func (k *verifyKeys) verify(v *verification, kind, file string, ring *proof.Keyring, requireTerminal bool) int {
 	switch kind {
 	case kindProbePack:
 		if ring != nil {
-			fmt.Fprintln(os.Stderr, "error: a probe pack is tried on lying answers and has no signature; its attestation is checked when seigo.yaml is loaded")
+			fmt.Fprintln(v.stderr, "error: a probe pack is tried on lying answers and has no signature; its attestation is checked when seigo.yaml is loaded")
 			return 2
 		}
-		return cmdProbe([]string{"verify", file})
+		return runProbeCmd([]string{"verify", file}, v.stdout, v.stderr)
 	case kindAnchorLog:
 		if ring == nil {
-			fmt.Fprintln(os.Stderr, "error: an anchor log needs a --key or --key-history that you got from the operator")
+			v.missing = []string{"--key"}
+			fmt.Fprintln(v.stderr, "error: an anchor log needs a --key or --key-history that you got from the operator")
 			return 2
 		}
-		return checkAnchorLog([]string{file}, ring, os.Stdout, os.Stderr)
+		return checkAnchorLog([]string{file}, ring, v.stdout, v.stderr)
 	case kindExecutionReceipt:
 		if ring == nil {
-			fmt.Fprintln(os.Stderr, "error: --require-terminal needs a --key or --key-history that you got from the operator")
+			v.missing = []string{"--key"}
+			fmt.Fprintln(v.stderr, "error: --require-terminal needs a --key or --key-history that you got from the operator")
 			return 2
 		}
-		return verifyReceipt(file, k.events(), requireTerminal)
+		return verifyReceipt(file, k.events(), requireTerminal, v.stdout, v.stderr)
 	case "receipt":
 		if len(k.paths) != 1 || len(k.pins) > 0 {
-			fmt.Fprintln(os.Stderr, "error: a shadow receipt needs one --key <signing.pub>")
+			v.missing = []string{"--key"}
+			fmt.Fprintln(v.stderr, "error: a shadow receipt needs one --key <signing.pub>")
 			return 2
 		}
-		return checkShadowReceipt(k.paths[0], file, false, os.Stdout, os.Stderr)
+		return checkShadowReceipt(k.paths[0], file, false, v.stdout, v.stderr)
 	}
-	return verifyWitness(file, k.witnessPins(), false, os.Stdout, os.Stderr)
+	return verifyWitness(file, k.witnessPins(), false, v.stdout, v.stderr)
 }
 
 // verifyAnchored checks the witness of a run against an anchor log.
-func (k *verifyKeys) verifyAnchored(data []byte, bundleFile string, ring *proof.Keyring, anchored *proof.Anchored) int {
+func (k *verifyKeys) verifyAnchored(v *verification, data []byte, bundleFile string, ring *proof.Keyring, anchored *proof.Anchored) int {
 	raw, err := os.ReadFile(bundleFile)
 	var b proof.Bundle
 	if err == nil {
 		err = json.Unmarshal(raw, &b)
 	}
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "VERIFY FAILED: %s: %v\n", bundleFile, err)
+		fmt.Fprintf(v.stderr, "VERIFY FAILED: %s: %v\n", bundleFile, err)
 		return 1
 	}
 	r, epoch, err := witness.VerifyAnchored(data, k.witnessPins(), b, ring, anchored)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "VERIFY FAILED: %v\n", err)
+		fmt.Fprintf(v.stderr, "VERIFY FAILED: %v\n", err)
 		return 1
 	}
-	fmt.Printf("WITNESS VERIFIED AND ANCHORED\n  Run ID:          %s\n  Finality:        %s\n  Last Epoch:      %d\n", r.RunID, r.Finality, epoch)
+	fmt.Fprintf(v.stdout, "WITNESS VERIFIED AND ANCHORED\n  Run ID:          %s\n  Finality:        %s\n  Last Epoch:      %d\n", oneLine(r.RunID), oneLine(fmt.Sprint(r.Finality)), epoch)
 	return 0
 }
 

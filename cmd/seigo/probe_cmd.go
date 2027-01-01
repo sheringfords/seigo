@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -27,29 +28,35 @@ Exit code: 0 every case passed, 1 the pack was refused, 2 wrong usage.`
 func cmdProbe(args []string) int { return runProbeCmd(args, os.Stdout, os.Stderr) }
 
 func runProbeCmd(args []string, stdout, stderr io.Writer) int {
-	usage := func() int { fmt.Fprintln(stderr, probeUsage); return 2 }
+	a := newReply("probe verify", probeUsage, args)
+	a.stdout, a.stderr = stdout, stderr
 	if len(args) == 0 || args[0] != "verify" {
-		return usage()
+		return a.missing(nil, "verify")
 	}
 	fs := flag.NewFlagSet("probe verify", flag.ContinueOnError)
-	fs.SetOutput(stderr)
-	asJSON := fs.Bool("json", false, "print the report as JSON")
 	attest := fs.String("attest", "", "file for the signed attestation that seigo.yaml needs")
 	state := fs.String("state", "", "shared state directory, which holds the key")
-	files, err := parseAround(fs, args[1:])
-	if err != nil || len(files) != 1 || *state != "" && *attest == "" {
-		return usage()
+	files, ok := a.parse(fs, args[1:])
+	if !ok {
+		return 2
+	}
+	if len(files) != 1 {
+		return a.missing(nil, "<pack.yaml>")
+	}
+	if *state != "" && *attest == "" {
+		return a.missing(nil, "--attest")
 	}
 	raw, err := reconcile.ReadPackFile(files[0])
 	if err != nil {
-		fmt.Fprintf(stderr, "error: %v\n", err)
-		return 2
+		return a.fail(problem{Code: codeUsage, Error: err.Error(), ExitCode: 2, NextAction: a.help()})
 	}
 
 	var out struct {
 		OK bool `json:"ok"`
 		*reconcile.GateReport
+		Code        string `json:"code,omitempty"`
 		Error       string `json:"error,omitempty"`
+		ExitCode    int    `json:"exit_code,omitempty"`
 		Attestation string `json:"attestation,omitempty"`
 		PackKey     string `json:"pack_key,omitempty"`
 	}
@@ -66,16 +73,14 @@ func runProbeCmd(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 	out.OK = err == nil && out.GateReport.Passed
-	if err != nil {
-		out.Error = err.Error()
-	}
-	if *asJSON {
-		enc := json.NewEncoder(stdout)
-		enc.SetIndent("", "  ")
-		if err := enc.Encode(out); err != nil {
-			fmt.Fprintf(stderr, "error: %v\n", err)
-			return 1
+	if !out.OK {
+		if err == nil {
+			err = errors.New("the pack did not pass the gate")
 		}
+		out.Code, out.Error, out.ExitCode = codeNotVerified, err.Error(), 1
+	}
+	if a.json {
+		a.print(out)
 	} else {
 		if r := out.GateReport; r != nil {
 			fmt.Fprintf(stdout, "pack    %s\ndigest  %s\nasks    %s %s\n", r.Pack, r.PackDigest, r.Method, r.Origin)
@@ -95,9 +100,6 @@ func runProbeCmd(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 	if !out.OK {
-		if err == nil {
-			err = fmt.Errorf("the pack did not pass the gate")
-		}
 		fmt.Fprintf(stderr, "REFUSED: %v\n", err)
 		return 1
 	}

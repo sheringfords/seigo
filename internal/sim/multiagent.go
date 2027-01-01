@@ -52,7 +52,12 @@ type MultiAgentOptions struct {
 	Seed   int64
 	Steps  int
 	Agents int
+	// Mutant deliberately breaks one rule: "hides_policy" keeps a new policy from the
+	// server, so that it sends calls which were admitted under another one.
+	Mutant string
 }
+
+const mutantHidesPolicy = "hides_policy"
 
 // MultiAgentReport is the outcome of one multi-agent simulation.
 type MultiAgentReport struct {
@@ -78,6 +83,8 @@ type MultiAgentReport struct {
 	// (v0.8 C3 trace validation).
 	Actions []MAAction
 	trace   []string
+	agents  int
+	mutant  string
 }
 
 // AnomalyFree reports whether no anomaly of any class was observed.
@@ -88,6 +95,30 @@ func (r *MultiAgentReport) AnomalyFree() bool {
 		}
 	}
 	return r.PolicyDrift == 0
+}
+
+// OK is AnomalyFree, by the name that the other reports have.
+func (r *MultiAgentReport) OK() bool { return r.AnomalyFree() }
+
+// FormatTable writes the report for a terminal.
+func (r *MultiAgentReport) FormatTable() string {
+	var b strings.Builder
+	status := "PASS"
+	if !r.OK() {
+		status = "FAIL"
+	}
+	line := strings.Repeat("=", 68)
+	fmt.Fprintf(&b, "%s\nSEIGO MULTI-AGENT SIMULATION: %s\n%s\n", line, status, line)
+	fmt.Fprintf(&b, "Seed:        %d\nSteps:       %d\nAgents:      %d\nTraceHash:   %s\n", r.Seed, r.Steps, r.agents, r.TraceHash)
+	fmt.Fprintf(&b, "Admitted:    %d\nApplied:     %d\nRollbacks:   %d\nPolicies:    %d changes\nRefusals:    %v\n", r.Admitted, r.Applied, r.Rollbacks, r.PolicyFlips, r.Refusals)
+	if !r.OK() {
+		fmt.Fprintf(&b, "\nAnomalies:   %v, and %d effects under a policy that was not admitted\n", r.Anomalies, r.PolicyDrift)
+		for _, d := range r.Details {
+			fmt.Fprintf(&b, "  - %s\n", d)
+		}
+		fmt.Fprintf(&b, "Replay:      %s\n", r.Replay())
+	}
+	return b.String() + line + "\n"
 }
 
 type maOp struct {
@@ -107,7 +138,10 @@ func RunMultiAgentDST(ctx context.Context, opts MultiAgentOptions) (*MultiAgentR
 		opts.Agents = 4
 	}
 	rng := rand.New(rand.NewSource(opts.Seed))
-	rep := &MultiAgentReport{Seed: opts.Seed, Steps: opts.Steps, Refusals: map[string]int{}}
+	rep := &MultiAgentReport{Seed: opts.Seed, Steps: opts.Steps, Refusals: map[string]int{}, agents: opts.Agents, mutant: opts.Mutant}
+	if opts.Mutant != "" && opts.Mutant != mutantHidesPolicy {
+		return nil, fmt.Errorf("unknown mutant %q", opts.Mutant)
+	}
 
 	dir, err := os.MkdirTemp("", "seigo-ma-dst-*")
 	if err != nil {
@@ -472,11 +506,14 @@ func RunMultiAgentDST(ctx context.Context, opts MultiAgentOptions) (*MultiAgentR
 			mu.Lock()
 			rep.Actions = append(rep.Actions, MAAction{Act: "Repolicy", Policy: policyIndex(policyText)})
 			mu.Unlock()
+			rep.PolicyFlips++
+			if opts.Mutant == mutantHidesPolicy {
+				continue
+			}
 			cfg.Targets["inv"] = tc
 			tc = cfg.Targets["svc"]
 			tc.Policy = cfg.Targets["inv"].Policy
 			cfg.Targets["svc"] = tc
-			rep.PolicyFlips++
 		default: // an agent replays an earlier request (same key)
 			if len(sent) == 0 {
 				continue

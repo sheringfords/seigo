@@ -4,6 +4,7 @@
 //	go run ./tools/testrun [flags] -- [build flags] packages
 //	go run ./tools/testrun -shards 4 -- [build flags] ./internal/server
 //	go run ./tools/testrun -shards 4 -shard 2 -- [build flags] ./internal/server
+//	go run ./tools/testrun -changed
 //
 // Everything after -- goes to go test. With -shards there is one package, whose
 // test binary is built once. All shards run here at the same time, or only the
@@ -13,6 +14,8 @@
 // Shards are balanced with testdata/timings.json of the package. -record writes
 // it, from a run of all tests. It only decides which shard a test is in: a test
 // that is not in the file runs all the same.
+//
+// -changed is make check-fast: see runChanged.
 package main
 
 import (
@@ -43,9 +46,15 @@ func main() {
 	flag.StringVar(&o.timeout, "timeout", "10m", "time limit of each test binary")
 	flag.IntVar(&o.top, "top", 15, "how many of the slowest tests to report")
 	flag.BoolVar(&o.record, "record", false, "write the timings of the package, after a run of all its shards that passed")
+	changed := flag.Bool("changed", false, "check only what changed since the last common commit with -since, without the slow tests")
+	since := flag.String("since", "origin/main", "what -changed compares with; the local main if it is not there")
 	flag.Parse()
 	o.args = flag.Args()
-	if err := run(o, os.Stdout); err != nil {
+	check := func() error { return run(o, os.Stdout) }
+	if *changed {
+		check = func() error { return runChanged(*since, os.Stdout) }
+	}
+	if err := check(); err != nil {
 		fmt.Fprintln(os.Stderr, "testrun:", err)
 		os.Exit(1)
 	}

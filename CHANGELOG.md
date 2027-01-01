@@ -145,6 +145,9 @@
 43. **`/v1/health` says `degraded` when the disk of the state directory has less than 1 GiB free**, still with a `200`. With SQLite and less than 128 MiB it is
     a `503`. A load balancer then takes the server away before writes fail. Set another limit with `seigo serve --min-free-disk-mib`, or 0 for none. See
     [operations](docs/operations.md#disk-space).
+44. **`seigo reconcile` without `--disposition` or `--reason` ends with exit code 2**, as other wrong usage does, and no longer with 1. `status`, `list`, `changes` and `reconcile`
+    refuse arguments that they do not take. They ignored them before.
+45. **A seed of `make sim` gives other schedules than before.** Each schedule has random numbers of its own now, so that one can run without the others.
 
 ### Fixed
 
@@ -211,6 +214,7 @@
 - A downstream MCP server that did not read its input held the session of `seigo proxy` for ever, and so did an idle client
   after a signal.
 - A command that had left a process behind with its output open was not ended by its timeout.
+- **The help and the documents name the harnesses that `seigo connect` takes**: `mcp-http` and `generic`. They named `mcp` and `http`, which it refuses.
 
 ### Changed
 
@@ -232,6 +236,13 @@
 
 ### Added
 
+- **[SKILL.md](SKILL.md) for coding agents.** It has the commands to install Seigo, describe a target, send a write with a key, verify its record offline and settle an unknown
+  outcome with a probe. A test runs every block of it with the real program.
+- **`--json` on every everyday command.** The answer is one JSON value, also for an error, with a stable `code` and often a `next_action`. No command asks a question with `--json` or without a
+  terminal. See [output for programs](docs/cli.md#output-for-programs).
+- **A failure of the simulation comes with the smallest schedule that still fails.** `seigo-sim` takes out steps and faults, and prints one command that replays the rest. Failing tests of
+  `internal/sim` print the same. New flags are `--replay`, `--schedule`, `--mutant`, `--multi-agent` and `--heal`.
+- **`make check-fast`** runs `gofmt`, a build, and `go vet` and the fast tests of the packages that you changed. `make race` stays the gate for a merge.
 - **Old runs can leave the store.** `seigo anchor export` writes runs that are over into signed epoch bundles, which `seigo verify` checks offline, and
   `seigo anchor prune` deletes them after it has checked the bundle against the anchor log. Open runs, leases and every window of `seigo.yaml` are respected, and the key of a
   pruned run stays used for good: `409 run_pruned`. See [move old runs to bundles](docs/operations.md#move-old-runs-to-bundles).

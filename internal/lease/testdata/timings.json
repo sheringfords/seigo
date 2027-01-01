@@ -1,0 +1,14 @@
+{
+  "TestChangedRowIsRefusedAtUse": 0.2,
+  "TestDPoPDurableReplayAndDeviceRotation": 0.2,
+  "TestDPoPReplayPerJTIIsolationAndPruning": 47.4,
+  "TestDPoPReplayRetainsLegacyReservations": 0.2,
+  "TestDPoPReplayWithClocksThatDiffer": 0.2,
+  "TestForgedChildIsRefusedAtUse": 0.3,
+  "TestLeaseIsBoundToTheNonce": 0.2,
+  "TestLeaseTotalsAndCurrency": 0.3,
+  "TestMissingAncestorIsRefused": 0.3,
+  "TestRefusedExternalLeaseLeavesNoRow": 0.2,
+  "TestRevocationEndsWithItsRequest": 0.2,
+  "TestTokenTotalUnderConcurrency": 0.3
+}

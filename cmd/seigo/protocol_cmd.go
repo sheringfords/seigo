@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"maps"
 	"os"
 	"path/filepath"
@@ -18,7 +19,7 @@ import (
 
 func cmdConnect(args []string) int {
 	fs := flag.NewFlagSet("connect", flag.ContinueOnError)
-	harness := fs.String("harness", protocol.HarnessClaude, "target harness: claude, codex, cursor, mcp, http")
+	harness := fs.String("harness", protocol.HarnessClaude, "target harness: "+strings.Join(protocol.SupportedHarnesses, ", "))
 	serverURL := fs.String("server", defaultServer(), "Seigo server base URL (or set SEIGO_SERVER)")
 	target := fs.String("target", "", "configured target name on the Seigo server (default: the only one in ./seigo.yaml)")
 	tokenEnv := fs.String("token-env", protocol.DefaultTokenEnvVar, "environment variable holding bearer token (token is never printed)")
@@ -143,19 +144,19 @@ func cmdReceipt(args []string) int {
 		fmt.Fprintf(os.Stderr, "error parsing trusted keys: %v\n", err)
 		return 1
 	}
-	return verifyReceipt(files[0], keys, *requireTerminal)
+	return verifyReceipt(files[0], keys, *requireTerminal, os.Stdout, os.Stderr)
 }
 
 // verifyReceipt checks an execution receipt. keys are by the ID that events carry.
-func verifyReceipt(file string, keys map[string]ed25519.PublicKey, requireTerminal bool) int {
+func verifyReceipt(file string, keys map[string]ed25519.PublicKey, requireTerminal bool, stdout, stderr io.Writer) int {
 	raw, err := os.ReadFile(file)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "error reading receipt: %v\n", err)
+		fmt.Fprintf(stderr, "error reading receipt: %v\n", err)
 		return 1
 	}
 	bundle, err := protocol.ParseReceipt(raw)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "error parsing receipt: %v\n", err)
+		fmt.Fprintf(stderr, "error parsing receipt: %v\n", err)
 		return 1
 	}
 	ver, err := protocol.VerifyReceipt(bundle, protocol.VerifyOptions{
@@ -164,12 +165,12 @@ func verifyReceipt(file string, keys map[string]ed25519.PublicKey, requireTermin
 	})
 	out, _ := json.MarshalIndent(ver, "", "  ")
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "INVALID RECEIPT: %v\n", err)
+		fmt.Fprintf(stderr, "INVALID RECEIPT: %v\n", err)
 		if len(out) > 0 && string(out) != "null" {
-			fmt.Println(string(out))
+			fmt.Fprintln(stdout, string(out))
 		}
 		return 1
 	}
-	fmt.Println(string(out))
+	fmt.Fprintln(stdout, string(out))
 	return 0
 }

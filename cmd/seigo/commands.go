@@ -45,15 +45,16 @@ func commands() []command {
 		{"up", core, "start Seigo here, or see it work with --demo", []string{
 			"seigo up --demo [--keep] [--port <n>]   (the whole way on this machine: no account, no Docker, nothing left behind)",
 			"seigo up --init-tokens [--env-file <file>]   (make the tokens that seigo.yaml names, and end)",
-			"seigo up [--env-file <file>] [serve flags]   (check seigo.yaml, read the tokens and serve)"}, cmdUp},
+			"seigo up [--json] [--env-file <file>] [serve flags]   (check seigo.yaml, read the tokens and serve)"}, cmdUp},
 		{"connect", core, "connect an agent harness to seigo serve", []string{
-			"seigo connect [--target <name>] [--harness claude|codex|cursor|mcp|http] [--server <url>] [--stdio]"}, cmdConnect},
+			"seigo connect [--target <name>] [--harness claude|codex|cursor|mcp-http|generic] [--server <url>] [--stdio]"}, cmdConnect},
 		{"approve", core, "let a held call through, or promote a shadow session", []string{
 			`seigo approve <run-id> [--actor "..."] [--state <dir>]   (a call that seigo proxy or seigo wrap holds; asks at a terminal)`,
 			"seigo approve <run-id> --server <url>   (a call that a server holds; operator token in SEIGO_TOKEN)",
-			"seigo approve <session> [--witness <signature>] [--server <url>]   (promote a verified shadow session; its stewards only; asks at a terminal, or names the witness that you looked at)"}, cmdApprove},
+			"seigo approve <session> [--witness <signature>] [--server <url>]   (promote a verified shadow session; its stewards only; asks at a terminal, or names the witness that you looked at)",
+			"seigo approve ... --json   (never asks: what needs a person is refused)"}, cmdApprove},
 		{"deny", core, "refuse a held call, or discard a shadow session", []string{
-			`seigo deny <id> [--reason "..."] [--server <url> | --state <dir>]`}, cmdDeny},
+			`seigo deny <id> [--json] [--reason "..."] [--server <url> | --state <dir>]`}, cmdDeny},
 		{"changes", core, "list what waits for you, and what happened lately", []string{
 			"seigo changes [--all] [--json] [--limit 10] [--server <url> | --state <dir>]"}, cmdChanges},
 		{"verify", core, "check any evidence offline, or verify a shadow session", []string{
@@ -64,7 +65,8 @@ func commands() []command {
 			"seigo verify <anchor.log> --key-history <keys.json>",
 			"seigo verify <probe-pack.yaml>   (against lying answers; seigo probe verify --attest signs it)",
 			"seigo verify <run-id>   (the signed record of a run in the local state directory)",
-			"seigo verify <session>   (run a shadow session's checks on its server; operators only, if the app has a verify command)"}, cmdVerify},
+			"seigo verify <session>   (run a shadow session's checks on its server; operators only, if the app has a verify command)",
+			"seigo verify ... --json   (the verdict as one JSON value)"}, cmdVerify},
 		{"shadow", core, "rehearse a change on copies of production", []string{
 			"seigo shadow <create|changes|verify|promote|status|discard|check-receipt|...>"}, cmdShadow},
 
@@ -83,12 +85,12 @@ func commands() []command {
 			"seigo config explain [--json] [--yaml] [<file>]   (who reaches what, which defaults apply, where secrets are expected)",
 			"seigo config check [<file>]"}, cmdConfig},
 		{"run", admin, "run an action of seigo.yaml", []string{
-			"seigo run <action> --key <idempotency-key> [--input k=v ...] [--approve] [--state <dir>] [--webhook <url>]"}, cmdRun},
-		{"status", admin, "print one run", []string{"seigo status <run-id> [--state <dir>]"}, cmdStatus},
-		{"list", admin, "list runs", []string{"seigo list [--limit N] [--state <dir>]"}, cmdList},
+			"seigo run <action> --key <idempotency-key> [--input k=v ...] [--approve] [--json] [--state <dir>] [--webhook <url>]"}, cmdRun},
+		{"status", admin, "print one run", []string{"seigo status <run-id> [--json] [--state <dir>]"}, cmdStatus},
+		{"list", admin, "list runs", []string{"seigo list [--json] [--limit N] [--state <dir>]"}, cmdList},
 		{"reconcile", admin, "settle a run whose outcome is unknown", []string{
-			`seigo reconcile <run-id> --disposition <succeeded|failed|rolled_back> --reason "..." [--actor "..."] [--generation N]`,
-			"seigo reconcile --auto <run-id>"}, cmdReconcile},
+			`seigo reconcile <run-id> --disposition <succeeded|failed|rolled_back> --reason "..." [--actor "..."] [--generation N] [--json]`,
+			"seigo reconcile --auto <run-id> [--json]"}, cmdReconcile},
 		{"watch", admin, "follow events", []string{
 			"seigo watch [--interval 500ms] [--json] [--from-start] [--state <dir>]",
 			"seigo watch --osc7501 [--server http://127.0.0.1:7700]   (show runs as terminal status; token in SEIGO_TOKEN)"}, cmdWatch},
@@ -121,7 +123,7 @@ func commands() []command {
 		{"receipt", admin, "verify an execution receipt", []string{
 			"seigo receipt verify <receipt.json> --trusted-key <pub.pem> [--require-terminal]"}, cmdReceipt},
 		{"target", admin, "check that a target applies a key only once", []string{
-			"seigo target verify-idempotency <target> (--tool <name> | --path </path>) --allow-effects [--read-tool <name> | --read-path </path>] [-- <server command>]   (REAL writes: use a test account)"}, cmdTarget},
+			"seigo target verify-idempotency <target> (--tool <name> | --path </path>) --allow-effects [--json] [--read-tool <name> | --read-path </path>] [-- <server command>]   (REAL writes: use a test account)"}, cmdTarget},
 		{"manifest", admin, "review and pin the tools of an MCP target", []string{
 			"seigo manifest <show|diff|approve> <target> [--digest <tm1:digest>] [--server <url> | --state <dir>]"}, cmdManifest},
 		{"memory", admin, "revoke a memory origin, or see its influence", []string{
@@ -178,6 +180,9 @@ func dispatch(args []string) int {
 		if ok && c.under(name) {
 			return c.run(rest[1:])
 		}
+		if wantsJSON(args) {
+			return unknownCommand(name + " " + rest[0])
+		}
 		fmt.Fprintf(os.Stderr, "unknown command: %s %s\n", name, rest[0])
 		if ok {
 			fmt.Fprintf(os.Stderr, "it is %s\n", c.path())
@@ -187,9 +192,18 @@ func dispatch(args []string) int {
 	if c, ok := findCommand(name); ok {
 		return c.run(rest)
 	}
+	if wantsJSON(args) {
+		return unknownCommand(name)
+	}
 	fmt.Fprintf(os.Stderr, "unknown command: %s\n\n", name)
 	printHelp(os.Stderr)
 	return 2
+}
+
+// unknownCommand is the answer with --json.
+func unknownCommand(name string) int {
+	a := newReply(name, "", []string{"--json"})
+	return a.fail(problem{Code: codeUsage, Error: "unknown command: " + name, ExitCode: 2, NextAction: &nextAction{By: byAgent, Command: "seigo help --all"}})
 }
 
 func (c command) path() string {

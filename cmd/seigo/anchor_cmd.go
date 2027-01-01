@@ -185,7 +185,7 @@ func checkAnchorLog(files []string, keys *proof.Keyring, stdout, stderr io.Write
 		return 1
 	}
 	head := log.Head()
-	fmt.Fprintf(stdout, "ANCHOR LOG VERIFIED\n  Log:    %s\n  Epochs: %d\n  Head:   %s\n", head.Scope, head.Epoch, head.Digest)
+	fmt.Fprintf(stdout, "ANCHOR LOG VERIFIED\n  Log:    %s\n  Epochs: %d\n  Head:   %s\n", oneLine(head.Scope), head.Epoch, head.Digest)
 	return 0
 }
 

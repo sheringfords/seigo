@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -105,32 +106,33 @@ func printJSON(w io.Writer, v any) int {
 	return 0
 }
 
+const changesUsage = "usage: seigo changes [--all] [--json] [--limit 10] [--server <url> | --state <dir>]"
+
 func cmdChanges(args []string) int {
+	a := newReply("changes", changesUsage, args)
 	fs := flag.NewFlagSet("changes", flag.ContinueOnError)
 	where := placeFlags(fs)
-	asJSON := fs.Bool("json", false, "print JSON")
 	all := fs.Bool("all", false, "list every settled change that the store or server hands out (up to 1000 locally, 50 from a server)")
 	limit := fs.Int("limit", 10, "how many settled changes to list after those that wait")
-	if err := fs.Parse(args); err != nil {
+	rest, ok := a.parse(fs, args)
+	if !ok {
 		return 2
 	}
-	if fs.NArg() != 0 || *limit < 0 {
-		fmt.Fprintln(os.Stderr, "usage: seigo changes [--all] [--json] [--limit 10] [--server <url> | --state <dir>]")
-		return 2
+	if len(rest) != 0 || *limit < 0 {
+		return a.wrong("seigo changes takes no argument, and --limit is 0 or more")
 	}
 	if *all {
 		*limit = 1000
 	}
 	l, err := where.list(*limit)
 	if err != nil {
-		return fail(err)
+		return a.failed(err, "")
 	}
 	l = change.NewList(l.Changes, l.Truncated, *limit)
-	if *asJSON {
-		return printJSON(os.Stdout, l)
-	}
-	printChanges(os.Stdout, l)
-	return 0
+	return a.done(struct {
+		OK bool `json:"ok"`
+		*change.List
+	}{true, l}, func(w io.Writer) { printChanges(w, l) })
 }
 
 func printChanges(w io.Writer, l *change.List) {
@@ -161,27 +163,28 @@ func printChanges(w io.Writer, l *change.List) {
 }
 
 func cmdShow(args []string) int {
+	a := newReply("show", "usage: seigo show <id> [--json] [--server <url> | --state <dir>]", args)
 	fs := flag.NewFlagSet("show", flag.ContinueOnError)
 	where := placeFlags(fs)
-	asJSON := fs.Bool("json", false, "print JSON")
-	ids, err := parseAround(fs, args)
-	if err != nil {
+	ids, ok := a.parse(fs, args)
+	if !ok {
 		return 2
 	}
 	if len(ids) != 1 {
-		fmt.Fprintln(os.Stderr, "usage: seigo show <id> [--json] [--server <url> | --state <dir>]")
-		return 2
+		return a.needsOne(ids, listChanges, "<id>")
 	}
 	d, err := where.find(ids[0])
 	if err != nil {
-		return fail(err)
+		return a.failed(err, ids[0])
 	}
-	if *asJSON {
-		return printJSON(os.Stdout, d)
-	}
-	printDetail(os.Stdout, d)
-	return 0
+	return a.done(struct {
+		OK bool `json:"ok"`
+		*change.Detail
+	}{true, d}, func(w io.Writer) { printDetail(w, d) })
 }
+
+// listChanges is the next step of a caller that has no ID.
+var listChanges = &nextAction{By: byAgent, Command: "seigo changes --json", Why: "It lists the changes and their IDs."}
 
 func printDetail(w io.Writer, d *change.Detail) {
 	line := func(name, value string) {
@@ -316,20 +319,33 @@ func clip(s string, n int) string {
 	return strings.ToValidUTF8(s[:n], "") + fmt.Sprintf(" ... (%d bytes in all, see --json)", len(s))
 }
 
+// decided is what --json prints about a decision.
+type decided struct {
+	OK      bool   `json:"ok"`
+	ID      string `json:"id"`
+	Kind    string `json:"kind"`
+	State   string `json:"state"`
+	By      string `json:"by,omitempty"`
+	Commit  string `json:"commit,omitempty"`
+	Witness string `json:"witness,omitempty"`
+	// Sent says whether the target was called now.
+	Sent bool `json:"sent"`
+}
+
 // cmdDeny refuses a held call or discards a shadow session. Both are final and
 // send nothing.
 func cmdDeny(args []string) int {
+	a := newReply("deny", `usage: seigo deny <id> [--reason "..."] [--json] [--server <url> | --state <dir>]`, args)
 	fs := flag.NewFlagSet("deny", flag.ContinueOnError)
 	where := placeFlags(fs)
 	reason := fs.String("reason", "", "why, for the signed record of a held call")
 	actor := fs.String("actor", "", "operator label for a local record (a server uses the token's name)")
-	ids, err := parseAround(fs, args)
-	if err != nil {
+	ids, ok := a.parse(fs, args)
+	if !ok {
 		return 2
 	}
 	if len(ids) != 1 {
-		fmt.Fprintln(os.Stderr, `usage: seigo deny <id> [--reason "..."] [--server <url> | --state <dir>]`)
-		return 2
+		return a.needsOne(ids, listChanges, "<id>")
 	}
 	id, srv := ids[0], where.remote()
 	if change.IsSessionID(id) {
@@ -337,33 +353,36 @@ func cmdDeny(args []string) int {
 			srv = defaultServer()
 		}
 		if *reason != "" {
-			fmt.Fprintln(os.Stderr, "error: a discarded session records no reason; seigo shadow disengage does")
-			return 2
+			return a.wrong("a discarded session records no reason; seigo shadow disengage does")
 		}
 		var s shadow.Session
 		if err := where.ask(srv, "/v1/shadow/sessions/"+id, decideTimeout, http.MethodDelete, nil, &s); err != nil {
-			return fail(err)
+			return a.failed(err, id)
 		}
 		if s.State != shadow.StateDiscarded { // the server only cleaned up
-			fmt.Fprintf(os.Stderr, "error: session %s is %s: it is too late to discard it\n", id, s.State)
-			return 1
+			return a.fail(problem{Code: codeFailed, Error: fmt.Sprintf("session %s is %s: it is too late to discard it", id, s.State)})
 		}
-		fmt.Printf("Discarded session %s. Production is unchanged.\n", id)
-		return 0
+		return a.done(decided{OK: true, ID: id, Kind: change.KindSession, State: string(s.State)}, func(w io.Writer) {
+			fmt.Fprintf(w, "Discarded session %s. Production is unchanged.\n", id)
+		})
 	}
 	if srv != "" {
 		var out struct {
-			By string `json:"denied_by"`
+			By  string `json:"denied_by"`
+			Run struct {
+				State string
+			} `json:"run"`
 		}
 		if err := where.ask(srv, "/v1/runs/"+url.PathEscape(id)+"/deny", readTimeout, http.MethodPost, map[string]string{"reason": *reason}, &out); err != nil {
-			return fail(err)
+			return a.failed(err, id)
 		}
-		fmt.Printf("Denied run %s as %s. Nothing was sent.\n", id, out.By)
-		return 0
+		return a.done(decided{OK: true, ID: id, Kind: change.KindCall, State: cmp.Or(out.Run.State, store.StateFailed), By: out.By}, func(w io.Writer) {
+			fmt.Fprintf(w, "Denied run %s as %s. Nothing was sent.\n", id, out.By)
+		})
 	}
 	eng, done, err := openEngineWithOptions(false, where.state, "")
 	if err != nil {
-		return fail(err)
+		return a.failed(err, id)
 	}
 	defer done()
 	run, err := admission.DenyLocal(context.Background(), eng.Store, eng.Identity, id, *actor, *reason)
@@ -371,27 +390,30 @@ func cmdDeny(args []string) int {
 		err = fmt.Errorf("%w. For a call that a server holds use --server <url>", err)
 	}
 	if err != nil {
-		return fail(err)
+		return a.failed(err, id)
 	}
-	fmt.Printf("Denied run %s. Nothing was sent.\n", run.ID)
-	return 0
+	return a.done(decided{OK: true, ID: run.ID, Kind: change.KindCall, State: store.StateFailed, By: *actor}, func(w io.Writer) {
+		fmt.Fprintf(w, "Denied run %s. Nothing was sent.\n", run.ID)
+	})
 }
 
 // promoteSession is seigo approve for a shadow session. seen is the signature
 // of the witness that the steward looked at. Without it this shows the session
 // and asks, and sends the witness that it showed.
-func promoteSession(server, id, seen string) int {
+func promoteSession(a *reply, server, id, seen string) int {
 	path := "/v1/shadow/sessions/" + id
 	var s shadow.Session
 	if seen == "" {
 		if err := (place{}).ask(server, path, readTimeout, http.MethodGet, nil, &s); err != nil {
-			return fail(err)
+			return a.failed(err, id)
 		}
 		// Any other state needs no decision: the server continues what was
 		// started, repeats its answer or refuses.
 		if s.State == shadow.StateVerified && s.Witness != nil {
-			if err := confirmPromotion(&s); err != nil {
-				return fail(err)
+			if err := a.confirmPromotion(&s); err != nil {
+				return a.fail(problem{Code: codeNeedsPerson, Error: err.Error(), Missing: []string{"--witness"},
+					NextAction: &nextAction{By: byPerson, Command: "seigo show " + id + " --json", Endpoint: "POST " + path + "/promote",
+						Why: "A steward looks at the verification and names it: --witness <session.witness.signature>."}})
 			}
 			seen = s.Witness.Signature
 		}
@@ -402,17 +424,18 @@ func promoteSession(server, id, seen string) int {
 	}
 	s = shadow.Session{}
 	if err := (place{}).ask(server, path+"/promote", decideTimeout, http.MethodPost, nil, &s, headers...); err != nil {
-		return fail(err)
-	}
-	fmt.Printf("Promoted session %s\nState:       %s\nSteward:     %s\n", id, s.State, s.Steward)
-	if s.Commit != "" {
-		fmt.Printf("Commit:      %s\n", s.Commit)
+		return a.failed(err, id)
 	}
 	if s.State != shadow.StatePromoted {
-		fmt.Println("An API call of the promotion failed. See: seigo show " + id)
-		return 1
+		return a.fail(problem{Code: codeFailed, Error: fmt.Sprintf("session %s is %s: an API call of the promotion failed", id, s.State),
+			NextAction: &nextAction{By: byPerson, Command: "seigo show " + id}})
 	}
-	return 0
+	return a.done(decided{OK: true, ID: id, Kind: change.KindSession, State: string(s.State), By: s.Steward, Commit: s.Commit, Witness: seen, Sent: true}, func(w io.Writer) {
+		fmt.Fprintf(w, "Promoted session %s\nState:       %s\nSteward:     %s\n", id, s.State, s.Steward)
+		if s.Commit != "" {
+			fmt.Fprintf(w, "Commit:      %s\n", s.Commit)
+		}
+	})
 }
 
 // seenWitness names the verification that a promotion is about.
@@ -420,8 +443,8 @@ const seenWitness = "X-Seigo-Seen-Witness"
 
 // confirmPromotion shows what was verified and asks a person to type the
 // session's ID.
-func confirmPromotion(s *shadow.Session) error {
-	in := approveTerminal()
+func (a *reply) confirmPromotion(s *shadow.Session) error {
+	in := a.terminal()
 	if in == nil {
 		return fmt.Errorf("a person has to confirm this promotion at a terminal. Without one, look at it with seigo show %s and name the witness that you saw: --witness <signature>", s.ID)
 	}
@@ -431,22 +454,42 @@ func confirmPromotion(s *shadow.Session) error {
 }
 
 // verifySession runs a session's checks on its server.
-func verifySession(server, id string) int {
+func (v *verification) verifySession(server, id string) int {
+	v.kind = change.KindSession
 	var s shadow.Session
 	if err := (place{}).ask(server, "/v1/shadow/sessions/"+id+"/verify", decideTimeout, http.MethodPost, nil, &s); err != nil {
-		return fail(err)
+		v.cause = err
+		fmt.Fprintf(v.stderr, "error: %v\n", err)
+		return 1
 	}
 	d := &change.Detail{Change: change.FromSession(&s), Session: &s}
-	printDetail(os.Stdout, d)
+	v.report = d
+	printDetail(v.stdout, d)
 	if s.State != shadow.StateVerified {
+		if v.json {
+			fmt.Fprintf(v.stderr, "error: the session is %s: %s\n", s.State, strings.Join(reportFailures(&s), "; "))
+		}
 		return 1
 	}
 	return 0
 }
 
+func reportFailures(s *shadow.Session) []string {
+	if s.Report == nil {
+		return nil
+	}
+	return s.Report.Failures
+}
+
 // verifyRun checks the signed record of a run in the local state directory
 // against this installation's own key.
-func verifyRun(state, id string) int {
+func (v *verification) verifyRun(state, id string) int {
+	v.kind, v.keys = "run", "own"
+	fail := func(err error) int {
+		v.cause = err
+		fmt.Fprintf(v.stderr, "error: %v\n", err)
+		return 1
+	}
 	eng, done, err := openEngineWithOptions(false, state, "")
 	if err != nil {
 		return fail(err)
@@ -466,10 +509,10 @@ func verifyRun(state, id string) int {
 	}
 	res, err := proof.VerifyBundleWithKeys(*b, keyFiles{eng.Identity.KeyID: eng.Identity.PublicKey})
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "VERIFY FAILED: %v\n", err)
+		fmt.Fprintf(v.stderr, "VERIFY FAILED: %v\n", err)
 		return 1
 	}
-	fmt.Printf("EVENT SIGNATURES VERIFIED (this installation's own key, excludes summary and claims)\n")
-	fmt.Printf("  Run ID:          %s\n  Events Verified: %d\n  Signing Key:     %s\n", res.RunID, res.EventsVerified, res.KeyID)
+	fmt.Fprintf(v.stdout, "EVENT SIGNATURES VERIFIED (this installation's own key, excludes summary and claims)\n")
+	fmt.Fprintf(v.stdout, "  Run ID:          %s\n  Events Verified: %d\n  Signing Key:     %s\n", oneLine(res.RunID), res.EventsVerified, res.KeyID)
 	return 0
 }
