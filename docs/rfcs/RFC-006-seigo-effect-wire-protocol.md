@@ -343,14 +343,14 @@ external world's state.
 ```bash
 # Generate token-free harness config (references ${SEIGO_TOKEN}, never prints secrets):
 seigo connect --harness claude --server https://seigo.internal:7700 --target tickets
-seigo connect --harness http   --server https://seigo.internal:7700 --target tickets
+seigo connect --harness mcp-http --server https://seigo.internal:7700 --target tickets
 
 # Or bridge stdio JSON-RPC directly to Streamable-HTTP using SEIGO_TOKEN from env:
 SEIGO_TOKEN=… seigo connect --stdio --server https://seigo.internal:7700 --target tickets
 ```
 
 `seigo connect` renders zero-config harness snippets (`claude`, `codex`, `cursor`,
-`mcp`, `http`) via `protocol.Render` referencing `SEIGO_TOKEN` (never printing
+`mcp-http`, `generic`) via `protocol.Render` referencing `SEIGO_TOKEN` (never printing
 raw bearer tokens to stdout), and with `--stdio` bridges line-delimited JSON-RPC
 frames over stdin/stdout to `POST <server>/mcp/<target>` via `protocol.ConnectClient`
 (refusing redirects, requiring HTTPS off-loopback, stripping agent-supplied

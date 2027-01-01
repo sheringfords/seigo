@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/ed25519"
 	"database/sql"
@@ -9,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -88,14 +90,26 @@ type demo struct {
 	steps    int
 }
 
-func cmdDemo(keep bool, port int) int {
+func cmdDemo(a *reply, keep bool, port int) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	exe, err := os.Executable()
 	if err != nil {
-		return fail(err)
+		return a.failed(err, "")
 	}
-	return runDemo(ctx, os.Stdout, exe, keep, port, nil)
+	if !a.json {
+		return runDemo(ctx, os.Stdout, exe, keep, port, nil)
+	}
+	start, told := time.Now(), &firstError{to: os.Stderr}
+	if code := runDemo(ctx, told, exe, false, port, nil); code != 0 {
+		return a.fail(problem{Code: codeFailed, Error: cmp.Or(told.line, "the demo did not end; standard error says where"), ExitCode: code})
+	}
+	a.print(struct {
+		OK      bool    `json:"ok"`
+		State   string  `json:"state"`
+		Seconds float64 `json:"seconds"`
+	}{true, "demo_passed", math.Round(time.Since(start).Seconds()*10) / 10})
+	return 0
 }
 
 // runDemo returns an exit code. With keep it calls ready, if set, and stays

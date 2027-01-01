@@ -333,7 +333,7 @@ func TestWorkKeepsTheContextOfItsRequest(t *testing.T) {
 // detachedWork are the places where work without the deadline of its caller gets its
 // limit in another way than by context.WithTimeout around context.WithoutCancel.
 var detachedWork = map[string]string{
-	"cmd/seigo/main.go cmdServe":                        "the loop of the anchors is cancelled at the end, and waited for for 10 seconds",
+	"cmd/seigo/main.go serve":                           "the loop of the anchors is cancelled at the end, and waited for for 10 seconds",
 	"internal/adapters/codemode/codemode.go handleCall": "the HTTP client has a timeout",
 	"internal/guard/kernel.go StartLeaseRenewer":        "the renewer ends with the call, and the call is cut off when its claim is not renewed",
 	"internal/server/drain.go detached":                 "it is cut off when the server stops, and the calls in it have their own limits",

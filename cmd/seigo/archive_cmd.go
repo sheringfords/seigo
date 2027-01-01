@@ -208,6 +208,6 @@ func verifyEpochBundle(file string, keys *proof.Keyring, logs []string, stdout, 
 	if log != nil {
 		title = "EPOCH BUNDLE VERIFIED AND ANCHORED"
 	}
-	fmt.Fprintf(stdout, "%s\n  Log:    %s\n  Epochs: %d, from %d to %d\n  Runs:   %d\n  Events: %d\n  Digest: %s\n", title, b.Scope, len(b.Epochs), v.First, v.Last, v.Runs, v.Events, v.Digest)
+	fmt.Fprintf(stdout, "%s\n  Log:    %s\n  Epochs: %d, from %d to %d\n  Runs:   %d\n  Events: %d\n  Digest: %s\n", title, oneLine(b.Scope), len(b.Epochs), v.First, v.Last, v.Runs, v.Events, v.Digest)
 	return 0
 }
