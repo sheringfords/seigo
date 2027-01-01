@@ -43,7 +43,7 @@ seigo verify <id>
 ```
 
 - **Another harness:** [recipes](docs/adapters/harness-recipes.md) for Codex, Cursor, T3 Code, Devin and others.
-- **Let your agent write the file:** tell it to follow [PLAYBOOK.md](PLAYBOOK.md).
+- **Let your agent set it up:** tell it "Read https://raw.githubusercontent.com/sheringfords/seigo/main/SKILL.md and set up Seigo in this project." For production it follows [PLAYBOOK.md](PLAYBOOK.md).
 - **Production:** run Seigo as another OS user than the agent ([operations](docs/operations.md)).
 - **Build it yourself:** `go install github.com/sheringfords/seigo/cmd/seigo@latest`. The install script [checks each release](SECURITY.md#check-a-release).
 
@@ -73,7 +73,7 @@ The number of sends is not the number of effects. A target can apply one request
 | :--- | :--- | :--- |
 | TLA+ model checking | 11,374,825 states of the kernel model, 0 violations | Modeled: 2 runs, 2 workers, 1 retry, crashes, lost and late answers. Assumed: the store commits all or nothing, and probes and declared targets keep their word. TLC has not run on the [latest changes](docs/conformance/evidence-v1.0.md#242-intent-keys-errors-of-targets-and-decisions-about-what-was-seen) |
 | Crash simulation | 5,000 schedules, 0 violations | Modeled: stops at commits of SQLite, a network that loses and delays, swarms. Assumed: the disk keeps what it confirmed. [Other runs](docs/conformance/evidence-v1.0.md#243-pruning-alerts-and-targets-that-fail) have failing targets and false probes |
-| Mutation tests | 1,523 deliberate bugs, each caught by a test | It shows that the tests notice these bugs, and no others |
+| Mutation tests | 1,554 deliberate bugs, each caught by a test | It shows that the tests notice these bugs, and no others |
 | Policy decision | 1.6 us for 8 rules, without an allocation ([benchmarks](docs/benchmarks.md)) | One machine |
 
 The models prove neither larger systems nor the Go code. [The evidence file](docs/conformance/evidence-v1.0.md) names every test and what it does not cover.
@@ -96,7 +96,7 @@ make race   # every test, with the race detector
 
 | | |
 | :--- | :--- |
-| [CLI](docs/cli.md) · [seigo.yaml](docs/config-v2.md) · [Playbook](PLAYBOOK.md) | Every command, the configuration, and the setup steps for an agent and its operator |
+| [CLI](docs/cli.md) · [seigo.yaml](docs/config-v2.md) · [Agent skill](SKILL.md) · [Playbook](PLAYBOOK.md) | Every command, the configuration, and the setup steps for an agent and its operator |
 | [Operations](docs/operations.md) · [Keys and anchors](docs/keys-and-anchors.md) | Start, stop, backup, restore, several servers, signing keys |
 | [Shadow Production](docs/shadow-production.md) · [Databases](docs/shadow-databases.md) · [Rules](docs/shadow-rules.md) · [Git](docs/git-remote.md) · [Verifiers](docs/remote-worker-profile.md) | Rehearse and promote changes |
 | [Effects API](docs/effects-api.md) · [Provider contracts](docs/provider-contracts.md) · [Probe packs](docs/probe-packs.md) · [Pinned manifests](docs/pinned-manifests-memory-lineage.md) | What Seigo expects of a target |

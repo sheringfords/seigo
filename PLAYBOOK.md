@@ -21,7 +21,8 @@ hands over to you. Steps with **Operator** in the title are yours, in a terminal
 4. Grant the least. If you are not sure that an agent needs a target, leave it out: what is not listed is refused.
 5. Never add `auto_approve_if`, raise `approve_above`, set `policy.default: allow` or set `require_approval: false`
    unless the person asks for exactly that.
-6. Never approve, promote or settle anything, and never start the server with `--insecure-local-dev`.
+6. Never approve or promote anything, and never start the server with `--insecure-local-dev`. You may settle a run only
+   with the read-only probe of `seigo.yaml` (`seigo reconcile --auto`), never with your own word (`--disposition`).
 7. Stop and ask where a step says **ask**.
 
 ## 1. Agent: install and see it work
@@ -160,7 +161,7 @@ SEIGO_TOKEN="$(cat ~/.config/seigo-agent-token)" claude           # start the ha
 ## 7. Agent: connect the harness
 
 ```bash
-seigo connect --target payments --harness claude  # prints the configuration; also codex, cursor, mcp, http
+seigo connect --target payments --harness claude  # prints the configuration; also codex, cursor, mcp-http, generic
 ```
 
 The harness has the agent's token as `SEIGO_TOKEN` from its environment. Do not write it down anywhere. Remove
