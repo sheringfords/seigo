@@ -41,7 +41,7 @@ func newLiveWorld(t *testing.T, change ...func(*config.Config)) *liveWorld {
 		return s.URL
 	}
 	w.cfg.Targets["mail"] = config.TargetConfig{Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: serve(&w.mail, `{"ok":true}`)}
-	w.cfg.Targets["index"] = config.TargetConfig{Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: w.cfg.Targets["mail"].BaseURL, Effect: "read_only", ReadOnlyRoutes: []string{"POST /search"}}
+	w.cfg.Targets["index"] = config.TargetConfig{Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: w.cfg.Targets["mail"].BaseURL, Effect: "read_only", ReadOnlyRoutes: []string{"POST /search", "GET /search"}}
 	w.cfg.Targets["bank"] = config.TargetConfig{Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: serve(&w.bank, `{"jsonrpc":"2.0","id":1,"result":{"content":[],"tools":[]}}`),
 		ToolEffects: map[string]string{"balance": "read_only"}, AgentFeedback: &config.AgentFeedbackConfig{Disclosure: config.DiscloseRuleID}}
 	api := []config.ShadowAPI{{Target: "mail", Allow: []string{"POST /*"}, MaxCalls: 5}, {Target: "bank", Allow: []string{"POST /", "POST /mcp"}, MaxCalls: 5}, {Target: "index", Allow: []string{"POST /search"}, MaxCalls: 5}}

@@ -44,7 +44,7 @@ func newGrantWorld(t *testing.T) *grantWorld {
 	}))
 	t.Cleanup(up.Close)
 	w.cfg = &config.Config{Version: 1, Targets: map[string]config.TargetConfig{
-		"pay":  {BaseURL: up.URL, AllowRoutes: config.AllowList{"POST /v1/refunds", "POST /v1/held/*"}, AllowTools: config.AllowList{}, Policy: &config.PolicyConfig{Default: config.DefaultAllow, RequireApprovalIf: config.StringList{"amount > 10"}}},
+		"pay":  {BaseURL: up.URL, ReadOnlyRoutes: []string{"GET /v1/x"}, AllowRoutes: config.AllowList{"POST /v1/refunds", "POST /v1/held/*"}, AllowTools: config.AllowList{}, Policy: &config.PolicyConfig{Default: config.DefaultAllow, RequireApprovalIf: config.StringList{"amount > 10"}}},
 		"mcp":  {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: up.URL, AllowRoutes: config.AllowList{}, AllowTools: config.AllowList{"ok", "look"}, ToolEffects: map[string]string{"look": "read_only"}},
 		"free": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: up.URL},
 	}, AgentTargets: config.Grants{"alice": {"pay", "mcp"}, "bob": {}}}

@@ -154,7 +154,7 @@ func TestCallerGetsTheSuccess(t *testing.T) {
 	})
 }
 
-// An answer that is no text comes back byte by byte, also the second time, and an
+// An answer that is no text comes back byte by byte and with its type, also the second time, and an
 // operator sees it in base64 and is told so.
 func TestBinaryAnswerOverHTTP(t *testing.T) {
 	store.OnEachTestBackend(t, func(t *testing.T, open func() store.Backend) {
@@ -173,7 +173,7 @@ func TestBinaryAnswerOverHTTP(t *testing.T) {
 			}
 			id := h.Get(protocol.HeaderRunID)
 			code, h, body = w.pay(name)
-			if code != http.StatusOK || string(body) != answer || h.Get("Content-Type") != "application/octet-stream" || h.Get(protocol.HeaderDeduplicated) != "true" {
+			if code != http.StatusOK || string(body) != answer || h.Get("Content-Type") != "application/x-"+name || h.Get(protocol.HeaderDeduplicated) != "true" {
 				t.Errorf("%s, again: %d %q %v", name, code, body, h)
 			}
 			code, _, body = v07Request(t, w.ts.Client(), w.ts.URL, "GET", "/v1/runs/"+id, "operator-test-token", nil, nil)

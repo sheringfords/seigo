@@ -21,8 +21,9 @@
    - A 2xx REST response that exceeds 4 MiB or fails mid-stream now settles as `REPORTED_SUCCESS` with `truncated: true`
      and `X-Seigo-Truncated: true` instead of `UNCERTAIN`. Replays preserve the upstream `Content-Type` header.
    - Proxy `GET`, `HEAD`, and `OPTIONS` requests honor `read_only_routes` and no longer bypass policy or approval
-     unconditionally. If a target has `policy: {default: deny}` or asks for approval, list its reads, for example
-     `read_only_routes: ["GET /customers"]`. Otherwise they no longer go through on their own.
+     unconditionally. If a target has `read_only_routes` already, a policy that denies, or one that asks for approval,
+     list its reads too, for example `read_only_routes: ["GET /customers"]`. Otherwise they no longer go through on
+     their own.
    - `/v1/events` caps concurrent subscribers (default 64, returning 429 when full), webhook alerts cap concurrent
      delivery goroutines (default 64, logging and counting excess drops), and `seigo serve` sets a bounded 60s
      `WriteTimeout` with per-request deadlines via `http.ResponseController`.

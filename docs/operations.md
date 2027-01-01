@@ -614,7 +614,7 @@ then settled by a probe or a person. `seigo run` prints a warning. `seigo proxy`
 is still a `409 dispatch_lease_lost` after the claim was lost.
 
 Answers can have any bytes: text is stored as text, and everything else in base64. The API and `seigo show` give an answer that is no text as base64 and say so in
-`target_output_encoding`. The content type is not stored, so a repeated call gets such an answer as `application/octet-stream`.
+`target_output_encoding`. A repeated call gets such an answer with the content type of the target, or as `application/octet-stream` if the run is from a version that did not store it.
 
 ### Writes that are refused for want of a key
 
