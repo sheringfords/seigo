@@ -102,6 +102,15 @@ jobs:
           node tools/execution-witness-verify_test.mjs
       - name: Inspector tests
         run: node cmd/seigo-inspect/app_test.mjs
+      # Before the tests that close the databases of the cluster to PUBLIC.
+      - name: seigo-once, types, real PostgreSQL and the npm package
+        working-directory: packages/once
+        env:
+          SEIGO_ONCE_PG_DSN: postgres://postgres:postgres@127.0.0.1:5432/seigo_test
+        run: |
+          npm run check
+          npm test
+          npm pack --dry-run
       - name: gofmt
         run: |
           unformatted="$(gofmt -l .)"
