@@ -1,6 +1,8 @@
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -83,5 +85,83 @@ func TestDocumentsAreTrue(t *testing.T) {
 	}
 	if agents < 5 {
 		t.Errorf("found only %d steps of the agent", agents)
+	}
+}
+
+// GitHub names a license only if every license file in the root is the same one, and has
+// the exact text. So the MIT license is in docs.
+func TestLicenseIsTheOfficialText(t *testing.T) {
+	// Of https://www.apache.org/licenses/LICENSE-2.0.txt.
+	const apache = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+	for _, name := range []string{"LICENSE", "packages/once/LICENSE"} {
+		raw, err := os.ReadFile(filepath.Join("../..", name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sum := sha256.Sum256(raw); hex.EncodeToString(sum[:]) != apache {
+			t.Errorf("%s is not the official text", name)
+		}
+	}
+	entries, err := os.ReadDir("../..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if entry.Name() != "LICENSE" && regexp.MustCompile(`(?i)licen[sc]e|copying|copyright`).MatchString(entry.Name()) {
+			t.Errorf("GitHub reads %s in the root too, and then names no license", entry.Name())
+		}
+	}
+}
+
+// The README starts with the library, and what it links to is there.
+func TestFrontDoor(t *testing.T) {
+	read := func(name string) string {
+		raw, err := os.ReadFile(filepath.Join("../..", name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(raw)
+	}
+	readme := read("README.md")
+	top, _, _ := strings.Cut(readme, "\n## ")
+	_, code, _ := strings.Cut(read("packages/once/README.md"), "```js\n")
+	code, _, _ = strings.Cut(code, "```")
+	if !strings.Contains(top, "once(pool, {") || !strings.Contains(top, "```js\n"+code+"```") {
+		t.Error("the README does not start with the example of seigo-once")
+	}
+	if regexp.MustCompile(`\|\s*(ba)?sh\b`).MatchString(readme) {
+		t.Error("the README pipes a download into a shell")
+	}
+	code = `(?s)` + "```.*?```"
+	heading := regexp.MustCompile(`(?m)^#+ (.+)$`)
+	anchors := func(text string) map[string]bool {
+		found := map[string]bool{}
+		for _, m := range heading.FindAllStringSubmatch(regexp.MustCompile(code).ReplaceAllString(text, ""), -1) {
+			slug := regexp.MustCompile(`[^\p{L}\p{N}_ -]`).ReplaceAllString(strings.ToLower(m[1]), "")
+			found[strings.ReplaceAll(slug, " ", "-")] = true
+		}
+		return found
+	}
+	links := 0
+	for _, doc := range []string{"README.md", "docs/advanced.md", "packages/once/README.md"} {
+		for _, m := range regexp.MustCompile(`\]\(([^)\s]+)\)`).FindAllStringSubmatch(regexp.MustCompile(code).ReplaceAllString(read(doc), ""), -1) {
+			if strings.Contains(m[1], "://") {
+				continue
+			}
+			links++
+			path, anchor, _ := strings.Cut(m[1], "#")
+			target := doc
+			if path != "" {
+				target = filepath.Join(filepath.Dir(doc), path)
+			}
+			if _, err := os.Stat(filepath.Join("../..", target)); err != nil {
+				t.Errorf("%s links to %s, which is not there", doc, m[1])
+			} else if anchor != "" && !anchors(read(target))[anchor] {
+				t.Errorf("%s links to %s, and no heading has that name", doc, m[1])
+			}
+		}
+	}
+	if links < 40 {
+		t.Errorf("found only %d links", links)
 	}
 }

@@ -1,39 +1,88 @@
-// The lost answer in a minute: a mail goes out, its answer does not come back, and the
-// next call does not send it again. It needs a database, and a folder with both packages:
+// The lost reply, before and after. A mail API like sendMail of Microsoft Graph accepts
+// each mail with 202 and knows no idempotency key. Its connection closes after the first
+// mail is accepted, and the job tries again:
 //
-//   npm install seigo-once pg
+//   without seigo-once  the customer gets two mails
+//   with seigo-once     the customer gets one
+//
+// It needs a PostgreSQL database, and a folder in which seigo-once and pg are installed:
+//
 //   DATABASE_URL=postgres://... node seigo-once-demo.mjs
 import { randomUUID } from "node:crypto";
+import { createServer } from "node:http";
 import pg from "pg";
-import { ensureSchema, listUnknown, once, settleUnknown, UncertainError } from "seigo-once";
+import { ensureSchema, once } from "seigo-once";
+
+if (!process.env.DATABASE_URL) {
+  console.error("Set DATABASE_URL to a PostgreSQL database. The demo makes the table seigo_once_demo there and deletes it.");
+  process.exit(2);
+}
+
+// The mail API of this demo, on this machine only.
+const sentItems = [];
+const api = createServer(async (request, response) => {
+  if (request.method === "GET") {
+    return response.end(JSON.stringify({ value: sentItems }));
+  }
+  let body = "";
+  for await (const part of request) body += part;
+  const mail = JSON.parse(body);
+  sentItems.push(mail); // accepted: from here on the customer gets it
+  if (sentItems.filter((sent) => sent.intent === mail.intent).length === 1) {
+    return request.socket.destroy(); // and the answer is lost
+  }
+  response.writeHead(202).end();
+});
+await new Promise((resolve) => api.listen(0, "127.0.0.1", resolve));
+const url = `http://127.0.0.1:${api.address().port}/v1.0/me`;
+
+const sendMail = async (intent) => {
+  const answer = await fetch(`${url}/sendMail`, { method: "POST", body: JSON.stringify({ intent, to: "customer@example.com", subject: "Invoice 42 is due" }) });
+  return { status: answer.status };
+};
+const findInSentItems = async (intent) => {
+  const { value } = await (await fetch(`${url}/mailFolders/sentItems/messages`)).json();
+  return value.some((mail) => mail.intent === intent) ? { found: true, result: { status: 202 } } : { found: false };
+};
+
+// The job: it tries, and after an error it tries again.
+const job = async (title, intent, send) => {
+  console.log(`\n${title}`);
+  for (const attempt of ["first try", "retry"]) {
+    try {
+      const { status } = await send();
+      console.log(`  ${attempt}: ${status}`);
+      break;
+    } catch (error) {
+      console.log(`  ${attempt}: ${error.name}, the answer is lost`);
+    }
+  }
+  const delivered = sentItems.filter((mail) => mail.intent === intent).length;
+  console.log(`  mails delivered: ${delivered}`);
+  return delivered;
+};
 
 const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL });
 const table = "seigo_once_demo";
-const sentItems = new Map();
-const lose = async (key) => {
-  sentItems.set(key, { id: `mail-${sentItems.size + 1}` });
-  throw new Error("the connection closed before the answer");
-};
-
 try {
   await ensureSchema(pool, { table });
-  const key = `demo-${randomUUID()}`;
-  const send = (find) => once(pool, { key, table, do: () => lose(key), find });
+  const before = `invoice-42-${randomUUID()}`;
+  const without = await job("Without seigo-once", before, () => sendMail(before));
 
-  await send().catch((error) => console.log(`1. ${error.name}: the mail may have gone out`));
-  await send(() => ({ found: false })).catch((error) => console.log(`2. ${error.name}: find does not see it yet, so nothing is sent`));
-  const mail = await send(() => ({ found: true, result: sentItems.get(key) }));
-  console.log(`3. find sees ${mail.id}, and once returns it`);
-  console.log(`4. a repeat returns ${(await send()).id}. Mails sent: ${sentItems.size}`);
+  const key = `invoice-42-${randomUUID()}`;
+  const withOnce = await job("With seigo-once", key, () => once(pool, {
+    key, table,
+    do: () => sendMail(key),
+    find: () => findInSentItems(key),
+  }));
 
-  const other = `demo-${randomUUID()}`;
-  await once(pool, { key: other, table, do: () => lose(other) }).catch((error) => {
-    if (!(error instanceof UncertainError)) throw error;
-  });
-  const held = (await listUnknown(pool, { table })).find((write) => write.key === other);
-  await settleUnknown(pool, other, { disposition: "succeeded", result: sentItems.get(other), note: "seen in Sent Items", expectedGeneration: held.generation }, { table });
-  console.log(`5. a person settles the second mail: ${(await once(pool, { key: other, table, do: () => lose(other) })).id}`);
+  if (without !== 2 || withOnce !== 1) {
+    throw new Error(`expected 2 mails without seigo-once and 1 with it, got ${without} and ${withOnce}`);
+  }
+  console.log("\nThe retry asked find, saw the mail in Sent Items, and sent nothing.");
 } finally {
   await pool.query(`DROP TABLE IF EXISTS ${table}`);
   await pool.end();
+  api.close();
+  api.closeAllConnections();
 }

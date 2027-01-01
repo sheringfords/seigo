@@ -13,6 +13,8 @@ You need Node.js 20 or newer and PostgreSQL 14 or newer. The types need TypeScri
 npm install seigo-once pg
 ```
 
+Version 0.1.0 is not on npm yet. Until then, clone the [repository](https://github.com/sheringfords/seigo) and run `npm install ../seigo/packages/once pg`.
+
 ```js
 import pg from "pg";
 import { ensureSchema, once } from "seigo-once";
@@ -30,7 +32,7 @@ const mail = await once(pool, {
 });
 ```
 
-To see a lost answer, run the [demo](https://github.com/sheringfords/seigo/blob/main/examples/seigo-once-demo.mjs) in the same folder. It uses a table of its own and deletes it.
+To see a lost answer, run the [demo](https://github.com/sheringfords/seigo/blob/main/examples/seigo-once-demo.mjs) in the same folder. It sends a mail to an API on your machine, without `once` and with it. It uses a table of its own and deletes it.
 
 ```bash
 curl -fsSLO https://raw.githubusercontent.com/sheringfords/seigo/main/examples/seigo-once-demo.mjs
@@ -121,4 +123,4 @@ An error of your database client comes through as it is. Then `do` did not run.
 
 ## License
 
-[Apache-2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT), at your option.
+[Apache-2.0](LICENSE) or [MIT](LICENSE-MIT), at your option.

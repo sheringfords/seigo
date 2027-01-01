@@ -215,6 +215,8 @@
   after a signal.
 - A command that had left a process behind with its output open was not ended by its timeout.
 - **The help and the documents name the harnesses that `seigo connect` takes**: `mcp-http` and `generic`. They named `mcp` and `http`, which it refuses.
+- **The file `LICENSE` has the official text of Apache-2.0.** `LICENSE-APACHE` had reworded clauses, so GitHub named no license. Seigo is still under Apache-2.0 or MIT, at your option. The MIT
+  license is in `docs/LICENSE-MIT`.
 
 ### Changed
 
@@ -238,7 +240,8 @@
 
 - **[seigo-once](packages/once/README.md), a package for Node.js without a server.** `once(db, { key, do, find })` commits the intent to one table in your own PostgreSQL, sends the
   write, and gives each repeat the saved result. After a crash or a lost answer it asks `find` and does not send again. `listUnknown` and `settleUnknown` are for what `find` cannot tell.
-  It is not on npm yet.
+  It is not on npm yet. A [demo](examples/seigo-once-demo.mjs) loses the answer of a mail API, and shows two mails without the package and one with it.
+- **[An index of the advanced features](docs/advanced.md)**, such as Shadow Production, witnesses and adapters. The README starts with `seigo-once` and has the gateway second.
 - **[SKILL.md](SKILL.md) for coding agents.** It has the commands to install Seigo, describe a target, send a write with a key, verify its record offline and settle an unknown
   outcome with a probe. A test runs every block of it with the real program.
 - **`--json` on every everyday command.** The answer is one JSON value, also for an error, with a stable `code` and often a `next_action`. No command asks a question with `--json` or without a

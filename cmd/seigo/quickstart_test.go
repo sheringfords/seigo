@@ -52,7 +52,7 @@ func freeAddrPair(t *testing.T) (string, string) {
 	return l1.Addr().String(), l2.Addr().String()
 }
 
-// The two blocks of the README's Quickstart, as one shell session with the real
+// The blocks of the README about the gateway, as one shell session with the real
 // program. Only the ports are others, so that the test can run beside a real server,
 // and the program is built here instead of downloaded. Between the blocks a harness
 // does what .mcp.json says.
@@ -66,23 +66,26 @@ func TestREADMEQuickstart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, section, ok := strings.Cut(string(raw), "\n## Quickstart\n")
+	_, section, ok := strings.Cut(string(raw), "\n## seigo serve, a gateway\n")
 	section, _, _ = strings.Cut(section, "\n## ")
 	var blocks []string
 	for _, b := range regexp.MustCompile("(?s)```bash\n(.*?)```").FindAllStringSubmatch(section, -1) {
 		blocks = append(blocks, b[1])
 	}
-	if !ok || len(blocks) != 2 {
-		t.Fatalf("the README's Quickstart has %d blocks", len(blocks))
+	if !ok || len(blocks) != 3 {
+		t.Fatalf("the README has %d blocks about the gateway", len(blocks))
+	}
+	if blocks[0] != "go install github.com/sheringfords/seigo/cmd/seigo@latest\n" {
+		t.Errorf("the README installs the gateway with\n%s", blocks[0])
 	}
 	server, target := freeAddrPair(t)
-	setup := strings.Split(strings.TrimSpace(blocks[0]), "\n")
+	setup := strings.Split(strings.TrimSpace(blocks[1]), "\n")
 	const start, wire = "seigo up", "seigo init --harness claude --write && "
-	if len(setup) != 3 || !strings.Contains(setup[0], "scripts/install.sh | sh") || !strings.HasPrefix(setup[1], "seigo up --demo ") || !strings.HasPrefix(setup[2], wire+start+" ") {
-		t.Fatalf("the README's Quickstart has other commands:\n%s", blocks[0])
+	if len(setup) != 2 || !strings.HasPrefix(setup[0], "seigo up --demo ") || !strings.HasPrefix(setup[1], wire+start+" ") {
+		t.Fatalf("the README has other commands to start the gateway:\n%s", blocks[1])
 	}
 	// The shell stays up for the whole test: seigo up runs in it, as in a terminal.
-	first := setup[1] + "\n" + strings.TrimSuffix(wire, "&& ") + "--server http://" + server + "\n" +
+	first := setup[0] + "\n" + strings.TrimSuffix(wire, "&& ") + "--server http://" + server + "\n" +
 		"sed -i.bak s/" + config.StarterTargetAddr + "/" + target + "/ seigo.yaml\n" +
 		"seigo example-target --listen " + target + " &\n" + start + " --listen " + server + "\n"
 
@@ -174,7 +177,7 @@ func TestREADMEQuickstart(t *testing.T) {
 		t.Fatalf("a large transfer: %q, run %q, %d calls", code, id, calls())
 	}
 
-	second := strings.NewReplacer("http://127.0.0.1:7700", "http://"+server, "<operator token>", tokens["SEIGO_OPERATOR_TOKEN"], "<id>", id).Replace(blocks[1])
+	second := strings.NewReplacer("http://127.0.0.1:7700", "http://"+server, "<operator token>", tokens["SEIGO_OPERATOR_TOKEN"], "<id>", id).Replace(blocks[2])
 	decide := exec.CommandContext(ctx, "sh", "-eu", "-c", second)
 	decide.Dir, decide.Env = dir, env
 	out, err := decide.CombinedOutput()
