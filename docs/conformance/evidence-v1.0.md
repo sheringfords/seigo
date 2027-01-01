@@ -1792,12 +1792,12 @@ The review found that on PostgreSQL a prune could delete the run of a step that 
 | **A recorded schedule is the whole run.** It gives the same violations and the same number of effects without the seed's random numbers. | `sim.TestScheduleReplaysARun`, `…TestScheduleText`, `…TestReplayCommand` | DST; four mixes of faults, of which several fail on purpose | The IDs of steps and runs are compared, and not the signed events: their hash depends on a key that each process makes. |
 | **The shrinker finds a small schedule, and the same one each time.** A kernel with a deliberate bug fails after 60 steps with 5 faults. One step with one fault is left, no part of which can go. The real kernel passes it. | `sim.TestShrinkFindsTheSmallestSchedule`, `…KeepsTheKindOfFailure`, `…TakesOutFaults`, `…TestSimulationShrinksToOneSchedule`, `…TestMultiAgentShrinksToItsFirstSteps` | DST, with a deliberate bug for each of the three simulations | Minimal means that no single part can be taken out. A smaller schedule of another form can exist. A run of several agents is only cut at its end. |
 | **The printed command replays the failure.** | `seigo-sim.TestPrintedCommandReplaysTheFailure` | the function behind the command, with the arguments that it printed | A replay takes less than a second once `seigo-sim` is built. The first `go run` builds it. |
-| **`make check-fast` sees what changed**: edits, new files, deleted ones, and commits of the branch. It runs on a clean tree too. | `testrun.TestCheckFastOnACleanTree`, `…OnADirtyTree`, `…LeavesOutSlowTests` | real `git` and `go` in a small module | It leaves out tests that take half a second or more by `testdata/timings.json`, packages that only use a changed one, and the race detector. It names changed tests that it left out. |
+| **`make check-fast` sees what changed**: edits, new files, deleted ones, and commits of the branch. It fails if a package that did not change imports a deleted one. It runs on a clean tree too. | `testrun.TestCheckFastOnACleanTree`, `…OnADirtyTree`, `…SeesTheUsersOfADeletedPackage`, `…LeavesOutSlowTests` | real `git` and `go` in a small module | It leaves out tests that take half a second or more by `testdata/timings.json`, packages that only use a changed one, and the race detector. It names changed tests that it left out. |
 
 The trace of `RunDST` did not change: for 48 runs of 12 seeds with four mixes of faults, the faults, steps, answers and states are the same as on `adf7487`.
 
-31 mutants were added for these properties, and 2 from before were adapted. The suite has 1,554 mutants, of which 4 need Go 1.27. All mutants of the files that changed, and of
-the packages whose tests changed, were run: 102, and all are killed. The others were not run again.
+33 mutants were added for these properties, and 2 from before were adapted. The suite has 1,556 mutants, of which 4 need Go 1.27. All mutants of the files that changed, and of
+the packages whose tests changed, were run: 104, and all are killed. The others were not run again.
 
 ## 3. Integration evidence
 

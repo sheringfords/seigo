@@ -110,7 +110,38 @@ func TestCheckFastOnADirtyTree(t *testing.T) {
 	t.Run("a deleted file", func(t *testing.T) {
 		_, git, check := project(t)
 		git("rm", "-q", "b/b.go", "b/b_test.go")
-		if out, err := check(); err != nil || !strings.Contains(out, "2 files in 0 packages") {
+		if out, err := check(); err != nil || !strings.Contains(out, "2 files in 0 packages") || !strings.Contains(out, "check-fast: ok in ") {
+			t.Errorf("%v\n%s", err, out)
+		}
+	})
+}
+
+// Without a file of its own, a deleted package is in no list of changed packages. Its
+// users did not change, and do not build any more.
+func TestCheckFastSeesTheUsersOfADeletedPackage(t *testing.T) {
+	for name, commit := range map[string]bool{"in the working tree": false, "in a commit": true} {
+		t.Run("a package imports it, deleted "+name, func(t *testing.T) {
+			_, git, check := project(t)
+			git("checkout", "-q", "-b", "work")
+			git("rm", "-q", "-r", "a")
+			if commit {
+				git("commit", "-q", "-m", "two")
+			}
+			out, err := check()
+			if err == nil || !strings.Contains(err.Error(), "go build") || !strings.Contains(out, "2 files in 0 packages") || !strings.Contains(out, "example.test/a") {
+				t.Errorf("%v\n%s", err, out)
+			}
+		})
+	}
+	t.Run("only a test imports it", func(t *testing.T) {
+		write, git, check := project(t)
+		write("b/b.go", "package b\n")
+		write("b/b_test.go", "package b\n\nimport _ \"example.test/a\"\n")
+		git("add", ".")
+		git("commit", "-q", "-m", "two")
+		git("rm", "-q", "-r", "a")
+		out, err := check()
+		if err == nil || !strings.Contains(err.Error(), "go vet") || !strings.Contains(out, "example.test/a") {
 			t.Errorf("%v\n%s", err, out)
 		}
 	})

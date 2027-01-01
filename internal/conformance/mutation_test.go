@@ -9109,6 +9109,14 @@ ORDER BY e.xid ASC`,
 		old: "\tif len(left) > 0 {",
 		new: "\tif false {",
 		pkg: "./tools/testrun", run: "^TestCheckFastLeavesOutSlowTests$"},
+	{name: "the fast check does not build after a package is deleted", invariant: "(check-fast sees every change)", file: "tools/testrun/changed.go",
+		old: "if !module && !deleted && len(sources) == 0 && len(packages) == 0 {",
+		new: "if !module && len(packages) == 0 {",
+		pkg: "./tools/testrun", run: "^TestCheckFastSeesTheUsersOfADeletedPackage$"},
+	{name: "the fast check does not look at the tests that used a deleted package", invariant: "(check-fast sees every change)", file: "tools/testrun/changed.go",
+		old: "\tif module || deleted {",
+		new: "\tif module {",
+		pkg: "./tools/testrun", run: "^TestCheckFastSeesTheUsersOfADeletedPackage$"},
 }
 
 func repoRoot(t *testing.T) string {

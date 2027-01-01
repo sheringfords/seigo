@@ -21,7 +21,8 @@ const slowSeconds = 0.5
 
 // runChanged checks what differs from the last common commit with since, in the working
 // tree and the commits: gofmt, a build of everything, and go vet and the fast tests of
-// the changed packages. It is for the time between two edits. It proves less than
+// the changed packages. After a deletion go vet takes every package, since only it sees
+// the tests that used what is gone. It is for the time between two edits. It proves less than
 // make race: no race detector, no slow test, and no test of a package that only uses a
 // changed one.
 func runChanged(since string, w io.Writer) error {
@@ -42,9 +43,16 @@ func runChanged(since string, w io.Writer) error {
 	}
 	var sources, docs []string
 	packages := map[string]bool{}
+	module, deleted := false, false // what can break a package that did not change
 	for _, f := range files {
-		if _, err := os.Stat(filepath.Join(root, f)); err == nil && strings.HasSuffix(f, ".go") {
+		switch _, err := os.Stat(filepath.Join(root, f)); {
+		case f == "go.mod" || f == "go.sum":
+			module = true
+		case !strings.HasSuffix(f, ".go"):
+		case err == nil:
 			sources = append(sources, f)
+		default:
+			deleted = true
 		}
 		if dir := packageOf(root, f); dir != "" {
 			packages["./"+filepath.ToSlash(dir)] = true
@@ -66,17 +74,22 @@ func runChanged(since string, w io.Writer) error {
 			return fmt.Errorf("not formatted, run gofmt -w on:\n%s", out)
 		}
 	}
-	if slices.Contains(files, "go.mod") || slices.Contains(files, "go.sum") || len(packages) > 0 {
-		if err := step(root, w, "go", "build", "./..."); err != nil {
-			return err
-		}
-	}
-	if len(packages) == 0 {
+	if !module && !deleted && len(sources) == 0 && len(packages) == 0 {
 		return nil
 	}
-	dirs := slices.Sorted(maps.Keys(packages))
-	if err := step(root, w, "go", append([]string{"vet"}, dirs...)...); err != nil {
+	// The users of a deleted package are broken, although no changed package is left.
+	if err := step(root, w, "go", "build", "./..."); err != nil {
 		return err
+	}
+	dirs := slices.Sorted(maps.Keys(packages))
+	vet := dirs
+	if module || deleted {
+		vet = []string{"./..."}
+	}
+	if len(vet) > 0 {
+		if err := step(root, w, "go", append([]string{"vet"}, vet...)...); err != nil {
+			return err
+		}
 	}
 	if err := testChanged(root, dirs, files, w); err != nil {
 		return err

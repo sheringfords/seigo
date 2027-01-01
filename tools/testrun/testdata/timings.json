@@ -1,7 +1,8 @@
 {
-  "TestCheckFastLeavesOutSlowTests": 3.3,
-  "TestCheckFastOnACleanTree": 2.7,
-  "TestCheckFastOnADirtyTree": 10,
-  "TestOneShardAndRecord": 5.5,
-  "TestRunReportsFailures": 14.2
+  "TestCheckFastLeavesOutSlowTests": 4.4,
+  "TestCheckFastOnACleanTree": 1.7,
+  "TestCheckFastOnADirtyTree": 8.2,
+  "TestCheckFastSeesTheUsersOfADeletedPackage": 0.9,
+  "TestOneShardAndRecord": 3.3,
+  "TestRunReportsFailures": 10
 }
