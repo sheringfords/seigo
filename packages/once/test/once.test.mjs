@@ -24,6 +24,16 @@ const lost = async (options = {}) => {
   await assert.rejects(once(db, { key, table, do: () => { throw new Error("socket hang up"); }, ...options }), UncertainError);
   return key;
 };
+// Sends, and returns when do has started, so that no other caller can be the first.
+const LEASE = 600;
+const start = async (key) => {
+  let finish, fail, started;
+  const running = new Promise((resolve) => { started = resolve; });
+  const first = once(db, { key, table, leaseMs: LEASE, do: () => { started(); return new Promise((resolve, reject) => { finish = resolve; fail = reject; }); } });
+  first.catch(() => {});
+  await Promise.race([running, first]);
+  return { first, finish, fail };
+};
 
 before(async () => {
   pg = await server();
@@ -249,11 +259,10 @@ describe("once", () => {
 describe("a lease that ends", () => {
   test("another caller asks find, and the first one can still save", async () => {
     const key = newKey("lease");
-    let finish;
-    const first = once(db, { key, table, leaseMs: 100, do: () => new Promise((resolve) => { finish = resolve; }) });
+    const { first, finish } = await start(key);
     await assert.rejects(once(db, { key, table, do: never }), InFlightError);
     assert.equal(await held(key), undefined);
-    await sleep(150);
+    await sleep(LEASE);
     assert.match((await held(key)).lastError, /the lease ended/);
     await assert.rejects(once(db, { key, table, do: never, find: () => ({ found: false }) }), UncertainError);
     finish("first");
@@ -267,10 +276,8 @@ describe("a lease that ends", () => {
       (key) => settleUnknown(db, key, { disposition: "failed", note: "no mail" }, { table }),
     ]) {
       const key = newKey("lease");
-      let finish;
-      const first = once(db, { key, table, leaseMs: 50, do: () => new Promise((resolve) => { finish = resolve; }) });
-      first.catch(() => {});
-      await sleep(100);
+      const { first, finish } = await start(key);
+      await sleep(LEASE);
       const seen = await settle(key);
       finish("first");
       if (seen === "find") {
@@ -286,9 +293,9 @@ describe("a lease that ends", () => {
 describe("an answer of find about an older send", () => {
   test("does not settle a newer one", async () => {
     const key = newKey("fence");
-    let fail, finish, answer;
-    const first = once(db, { key, table, leaseMs: 50, do: () => new Promise((_, reject) => { fail = reject; }) });
-    await sleep(100);
+    let finish, answer;
+    const { first, fail } = await start(key);
+    await sleep(LEASE);
     // Somebody asks about the first send. Then it turns out that nothing left, and another caller sends.
     const asked = new Promise((resolve) => { answer = resolve; });
     let asking;
@@ -357,8 +364,8 @@ describe("a result that cannot be saved", () => {
     const key = newKey("save");
     let away = false;
     const broken = { query: async (sql, params) => { if (away) throw new Error("gone"); return db.query(sql, params); } };
-    await assert.rejects(once(broken, { key, table, leaseMs: 100, do: () => { away = true; return 1; } }), ResultNotSavedError);
-    await sleep(100);
+    await assert.rejects(once(broken, { key, table, leaseMs: LEASE, do: () => { away = true; return 1; } }), ResultNotSavedError);
+    await sleep(LEASE);
     assert.ok(await held(key));
   });
 });
@@ -446,7 +453,7 @@ describe("a process that is killed", () => {
   });
   after(() => { target.closeAllConnections(); target.close(); });
 
-  const work = (key, point, leaseMs = 300) => {
+  const work = (key, point, leaseMs = 1000) => {
     const child = spawn(process.execPath, [fileURLToPath(new URL("worker.mjs", import.meta.url)), JSON.stringify({ dsn: pg.dsn, table, key, url, point, leaseMs })],
       { stdio: ["ignore", "pipe", "pipe"] });
     child.text = "";
@@ -472,7 +479,7 @@ describe("a process that is killed", () => {
       const [, signal] = await child.done;
       assert.equal(signal, "SIGKILL");
       assert.equal(writes.get(key) ?? 0, want);
-      await sleep(300);
+      await sleep(1000);
       assert.ok(await held(key), "a person can see it before anybody calls again");
       // Another process with the same key, twice.
       for (let i = 0; i < 2; i++) {
