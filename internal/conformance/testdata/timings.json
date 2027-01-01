@@ -1,0 +1,15 @@
+{
+  "TestDecisionsLinkNoTransport": 2.5,
+  "TestDetachedWorkHasALimit": 0.2,
+  "TestFuzzTargets": 0.3,
+  "TestMultiAgentDSTTracesConformToSpec": 18.5,
+  "TestMutantTargetsExist": 0.1,
+  "TestNoSilentAuditAppendFailure": 0.6,
+  "TestOneCanonicalJSON": 0.2,
+  "TestPackageLayers": 0.2,
+  "TestPackageLayersFindsViolations": 0.2,
+  "TestReplicasRefineKernelSpec": 1,
+  "TestServerRefinesKernelSpec": 4.9,
+  "TestTimeoutsRefineKernelSpec": 0.4,
+  "TestWorkKeepsTheContextOfItsRequest": 0.2
+}

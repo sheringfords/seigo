@@ -1,0 +1,7 @@
+{
+  "TestCheckFastLeavesOutSlowTests": 3.3,
+  "TestCheckFastOnACleanTree": 2.7,
+  "TestCheckFastOnADirtyTree": 10,
+  "TestOneShardAndRecord": 5.5,
+  "TestRunReportsFailures": 14.2
+}

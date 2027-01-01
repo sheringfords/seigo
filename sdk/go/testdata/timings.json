@@ -1,0 +1,9 @@
+{
+  "TestFenceIsAtomicWithTheWrite": 0.9,
+  "TestFenceOfTheOtherLanguages": 0.6,
+  "TestRedirectsAreRefused": 7.1,
+  "TestStalledAnswers": 7.3,
+  "TestTransportOfTheOtherLanguages": 51.2,
+  "TestUnreadableSettlements": 9.1,
+  "TestVectorsOfTheOtherLanguages": 1
+}

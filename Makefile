@@ -1,4 +1,4 @@
-.PHONY: build repro-check test race race-server race-full mutants mutants-changed fuzz sim demo clean
+.PHONY: build repro-check check-fast test race race-server race-full mutants mutants-changed fuzz sim demo clean
 
 BIN := bin/seigo
 
@@ -18,6 +18,11 @@ repro-check:
 	CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" -o "$$tmp/seigo-2" ./cmd/seigo && \
 	cmp -s "$$tmp/seigo-1" "$$tmp/seigo-2" && \
 	echo "reproducible build verified" || { echo "reproducible build check failed"; exit 1; }
+
+# Between two edits: gofmt, a build, and go vet and the fast tests of what changed since
+# SINCE, committed or not. It proves less than race, which is the gate for a merge.
+check-fast:
+	@go run ./tools/testrun -changed -since "$(SINCE)"
 
 test:
 	go vet ./...
