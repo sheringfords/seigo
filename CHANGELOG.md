@@ -236,6 +236,9 @@
 
 ### Added
 
+- **[seigo-once](packages/once/README.md), a package for Node.js without a server.** `once(db, { key, do, find })` commits the intent to one table in your own PostgreSQL, sends the
+  write, and gives each repeat the saved result. After a crash or a lost answer it asks `find` and does not send again. `listUnknown` and `settleUnknown` are for what `find` cannot tell.
+  It is not on npm yet.
 - **[SKILL.md](SKILL.md) for coding agents.** It has the commands to install Seigo, describe a target, send a write with a key, verify its record offline and settle an unknown
   outcome with a probe. A test runs every block of it with the real program.
 - **`--json` on every everyday command.** The answer is one JSON value, also for an error, with a stable `code` and often a `next_action`. No command asks a question with `--json` or without a

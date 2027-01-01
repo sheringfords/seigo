@@ -1,0 +1,14 @@
+{
+  "compilerOptions": {
+    "strict": true,
+    "noEmit": true,
+    "checkJs": true,
+    "noUnusedLocals": true,
+    "noImplicitReturns": true,
+    "module": "nodenext",
+    "target": "es2022",
+    "lib": ["es2022", "dom"],
+    "types": []
+  },
+  "files": ["index.mjs", "index.d.mts", "test/types.mts"]
+}

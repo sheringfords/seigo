@@ -100,6 +100,7 @@ make race   # every test, with the race detector
 | [Operations](docs/operations.md) · [Keys and anchors](docs/keys-and-anchors.md) | Start, stop, backup, restore, several servers, signing keys |
 | [Shadow Production](docs/shadow-production.md) · [Databases](docs/shadow-databases.md) · [Rules](docs/shadow-rules.md) · [Git](docs/git-remote.md) · [Verifiers](docs/remote-worker-profile.md) | Rehearse and promote changes |
 | [Effects API](docs/effects-api.md) · [Provider contracts](docs/provider-contracts.md) · [Probe packs](docs/probe-packs.md) · [Pinned manifests](docs/pinned-manifests-memory-lineage.md) | What Seigo expects of a target |
+| [seigo-once](packages/once/README.md) | A Node.js package without a server: one table in your own PostgreSQL keeps a write from going out twice |
 | [Adapters](docs/adapters/README.md) | Harnesses, workflow engines, code mode, inference |
 | [Execution Witness](docs/witness-v1.md) · [RFCs](docs/rfcs/) | File formats and the protocol |
 | [Security policy](SECURITY.md) · [Roadmap](docs/roadmap.md) · [Changelog](CHANGELOG.md) | Reports, plans and changes |

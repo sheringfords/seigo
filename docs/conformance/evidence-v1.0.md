@@ -1799,6 +1799,22 @@ The trace of `RunDST` did not change: for 48 runs of 12 seeds with four mixes of
 33 mutants were added for these properties, and 2 from before were adapted. The suite has 1,556 mutants, of which 4 need Go 1.27. All mutants of the files that changed, and of
 the packages whose tests changed, were run: 104, and all are killed. The others were not run again.
 
+### 2.46 seigo-once, one table in the application's PostgreSQL (Issue #76)
+
+| Claim | Test in `packages/once/test` | Real or mocked | Limits |
+| :--- | :--- | :--- | :--- |
+| **A process that is killed does not make the next one send again.** It is killed after the claim, in `do` before the send, after the send without an answer, and with the answer before the save. 24 more are killed at other times. | `once.test.mjs`: "a process that is killed" | real processes with `SIGKILL`, real PostgreSQL, an HTTP target of the test that counts writes | The server of PostgreSQL is not killed. A target that gets the request late is a `find` that first says no and then yes. |
+| **Of 20 callers with one key, one sends.** The others get its result, or `InFlightError`. | "20 callers with one key send once", "20 callers of an unknown write do not send, and agree" | 10 connections from one process | Callers in several processes are only in the crash tests. |
+| **A `find` that sees nothing keeps the write unknown**, and so does one that throws or answers something else. | "find that sees nothing, throws, or answers something else keeps it unknown" | real PostgreSQL | `find` itself is not checked. One that says yes falsely settles the write. |
+| **An older decision does not replace a newer state.** | "are not settled by a decision about an older send", "an answer of find about an older send", "what find saw first stays, and what a person decided too", "of two people who settle one write, one is refused" | real PostgreSQL | |
+| **Nothing is sent before the intent is committed.** In an open transaction `once` refuses. | "commits the intent before do runs", "nothing is sent in an open transaction", "a client that wraps each statement in a transaction for row security works" | real PostgreSQL with row security | With `synchronous_commit = off`, or after a failover that loses commits, the intent can be lost. |
+| **The types fit the code and its users.** | `npm run check` (`tsc --strict`, TypeScript 5.9.3) | `types.mts` has the shapes of `pg` and `postgres.js` | TypeScript refuses results that JSON changes, such as a `Date`. It cannot see `NaN`, or what is behind `any`. |
+| **The package has under 600 lines of code and installs alone.** | `package.test.mjs` | `npm pack`, `npm install --offline` of the archive, and the demo with the client of the tests in place of `pg` | Not published. |
+
+CI runs all of this on PostgreSQL 18 with Node.js 22. By hand it ran on PostgreSQL 14 with Node.js 20, and there also with `pg` 8.23.1, `postgres` 4.4.0, Drizzle and Prisma 6.
+The package has no mutants in the suite. Instead, 33 deliberate bugs were put into `index.mjs` by hand, one at a time, and the tests find each of them. The first run missed one, a `find` about an
+older send that settles a newer one, and "an answer of find about an older send" was added for it.
+
 ## 3. Integration evidence
 
 **None was produced in this stage.** That covers live provider contract
