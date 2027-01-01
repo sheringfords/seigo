@@ -86,7 +86,7 @@ func TestShadowProductionPostgres(t *testing.T) {
 	}
 	w.cfg.RegisterBrokerEnv()
 	leftovers := func() string {
-		return text(root, `SELECT coalesce((SELECT string_agg(datname, ',') FROM pg_database WHERE datname ~ '^seigo_(shadow|verify)_'),'')||coalesce((SELECT string_agg(rolname, ',') FROM pg_roles WHERE rolname ~ '^seigo_(shadow|verify)_'),'')`)
+		return text(root, `SELECT coalesce((SELECT string_agg(datname, ',') FROM pg_database WHERE datname ~ '^seigo_(shadow|verify|base)_'),'')||coalesce((SELECT string_agg(rolname, ',') FROM pg_roles WHERE rolname ~ '^seigo_(shadow|verify|base)_'),'')`)
 	}
 
 	// No database of the cluster may be open to every role.

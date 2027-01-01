@@ -162,7 +162,7 @@ func TestShadowTemplatePostgres(t *testing.T) {
 	}
 	cfg := &config.ShadowDatabase{Driver: "postgres", DSNEnv: "GOLD_SHOP", PGBinDir: os.Getenv("SEIGO_SHADOW_PG_BIN"),
 		Branch: &config.ShadowBranch{Provider: "pg_template", DSNEnv: "GOLD_ADMIN", Template: "gold_tpl", FileCopyMethod: method}}
-	p, err := openBranches(cfg, "")
+	p, err := openBranches(cfg, "", "")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -967,6 +967,78 @@ func (d pgDB) restore(ctx context.Context, c *dbConn, snapshot, name string, lik
 	return dbAccess{Driver: "postgres", Database: d.address(name, password, name)}, nil
 }
 
+// restoreBase restores a dump into the new database name, masks it if mask is not
+// nil, and closes it: from then on nobody can connect, and the server can still
+// copy it.
+func (d pgDB) restoreBase(ctx context.Context, snapshot, name string, mask func(context.Context, dbAccess) (*MaskingRecord, error)) (done *MaskingRecord, err error) {
+	c, err := d.production(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer c.close()
+	like, err := c.locale(ctx)
+	if err != nil {
+		return nil, err
+	}
+	access, err := d.restore(ctx, c, snapshot, name, like)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, d.undo(ctx, name))
+		}
+	}()
+	if mask != nil {
+		if done, err = mask(ctx, access); err != nil {
+			return nil, err
+		}
+	}
+	for _, q := range []string{
+		"ALTER DATABASE " + ident(name) + " OWNER TO CURRENT_USER",
+		"ALTER DATABASE " + ident(name) + " ALLOW_CONNECTIONS false",
+		"ALTER ROLE " + ident(name) + " NOLOGIN PASSWORD NULL",
+	} {
+		if err := c.exec(ctx, q); err != nil {
+			return nil, fmt.Errorf("shadow: close the source of the copies: %w", err)
+		}
+	}
+	return done, nil
+}
+
+// cloneBase is clone of a database that restoreBase made.
+func (d pgDB) cloneBase(ctx context.Context, base, name string) (_ dbAccess, err error) {
+	c, err := d.production(ctx)
+	if err != nil {
+		return dbAccess{}, err
+	}
+	defer c.close()
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, d.undo(ctx, name))
+		}
+	}()
+	password, err := d.newLogin(ctx, c, name)
+	if err != nil {
+		return dbAccess{}, err
+	}
+	if err := c.newDatabase(ctx, name, "TEMPLATE "+ident(base)); err != nil {
+		return dbAccess{}, err
+	}
+	inside, err := openConn(ctx, "postgres", d.address(d.cfg.User, d.cfg.Password, name))
+	if err != nil {
+		return dbAccess{}, err
+	}
+	defer inside.close()
+	if err := inside.takeOver(ctx, name, false); err != nil {
+		return dbAccess{}, err
+	}
+	if err := c.limitClone(ctx, name); err != nil {
+		return dbAccess{}, err
+	}
+	return dbAccess{Driver: "postgres", Database: d.address(name, password, name)}, nil
+}
+
 // undo drops what a failed creation left, also when ctx is over.
 func (d pgDB) undo(ctx context.Context, name string) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)

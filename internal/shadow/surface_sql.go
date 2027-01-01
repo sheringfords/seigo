@@ -51,7 +51,7 @@ func (m *Manager) copiesOf(app config.ShadowApp, s *Session) (*BranchBase, error
 		}
 		at, kind = sf, app.Database.Surface
 	} else {
-		p, err := openBranches(app.Database, m.snapshot(s.ID))
+		p, err := openBranches(app.Database, m.snapshot(s.ID), copiesBase(s.ID))
 		if err != nil {
 			return nil, err
 		}

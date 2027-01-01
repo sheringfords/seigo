@@ -482,7 +482,14 @@ func (m *Manager) dropClones(ctx context.Context, app config.ShadowApp, s *Sessi
 	if err != nil {
 		return err
 	}
-	return errors.Join(sf.Cleanup(ctx, m.dbName(app, s.ID, "shadow")), sf.Cleanup(ctx, m.dbName(app, s.ID, "verify")))
+	errs := []error{
+		sf.Cleanup(ctx, m.dbName(app, s.ID, "shadow")),
+		sf.Cleanup(ctx, m.dbName(app, s.ID, "verify")),
+	}
+	if app.Database.Driver == "postgres" && s.base().Provider == config.BranchDump {
+		errs = append(errs, sf.Cleanup(ctx, copiesBase(s.ID))) // also if a crash kept it out of the record
+	}
+	return errors.Join(errs...)
 }
 
 var errMovedDatabase = errors.New("shadow: the database, or the provider of its copies, is configured at another address than when the session was created; the copies there are neither used nor removed")

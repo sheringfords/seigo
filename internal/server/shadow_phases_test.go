@@ -474,7 +474,7 @@ func TestShadowPhasesPostgres(t *testing.T) {
 		w.failures(w.act("agent", id, "verify"), want)
 		w.want(w.act("agent", id, "discard"), 200, "")
 	}
-	if left := text(root, "SELECT count(*) FROM pg_roles WHERE rolname ~ '^seigo_(shadow|verify)_'"); left != "0" {
+	if left := text(root, "SELECT count(*) FROM pg_roles WHERE rolname ~ '^seigo_(shadow|verify|base)_'"); left != "0" {
 		t.Errorf("%s copies left behind", left)
 	}
 }
