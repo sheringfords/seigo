@@ -1,7 +1,7 @@
 // The package as an application gets it: packed, installed and used.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
@@ -17,9 +17,7 @@ let dir, pg;
 before(async () => { dir = mkdtempSync(join(tmpdir(), "seigo-once-app-")); pg = await server(); });
 after(() => { rmSync(dir, { recursive: true, force: true }); pg?.stop(); });
 
-test("the code stays small and has no dependencies", () => {
-  const lines = ["index.mjs", "index.d.mts"].map((name) => read(name).split("\n").length - 1);
-  assert.ok(lines[0] + lines[1] < 600, `${lines} lines`);
+test("the package has no dependencies", () => {
   for (const field of ["dependencies", "peerDependencies", "optionalDependencies", "devDependencies", "bundleDependencies"]) {
     assert.equal(manifest[field], undefined, field);
   }
@@ -36,11 +34,14 @@ test("the types, the code and the README name the same things", () => {
   assert.deepEqual(documented.sort(), codes.sort());
 });
 
-test("npm packs only what an application needs, and the demo works after an install", () => {
+test("npm packs under 600 lines and nothing else, and the demo works after an install", () => {
   const npm = (cwd, ...args) => execFileSync("npm", args, { cwd, encoding: "utf8", env: { ...process.env, npm_config_cache: join(dir, "cache") }, stdio: ["ignore", "pipe", "pipe"] });
   const [pack] = JSON.parse(npm(root, "pack", "--json", "--pack-destination", dir));
   assert.deepEqual(pack.files.map((file) => file.path).sort(),
-    ["LICENSE-APACHE", "LICENSE-MIT", "README.md", "demo.mjs", "index.d.mts", "index.mjs", "package.json"]);
+    ["LICENSE-APACHE", "LICENSE-MIT", "README.md", "index.d.mts", "index.mjs", "package.json"]);
+  const code = pack.files.filter((file) => /\.[cm]?[jt]s$/.test(file.path));
+  const lines = code.reduce((sum, file) => sum + read(file.path).split("\n").length - 1, 0);
+  assert.ok(code.length === 2 && lines < 600, `${lines} lines of code`);
 
   const app = join(dir, "app");
   mkdirSync(app);
@@ -51,6 +52,7 @@ test("npm packs only what an application needs, and the demo works after an inst
   writeFileSync(join(app, "node_modules", "pg", "index.js"), `
     const client = import(${JSON.stringify(new URL("pg.mjs", import.meta.url).href)}).then(({ open }) => open(process.env.DATABASE_URL));
     exports.Pool = class { async query(...args) { return (await client).query(...args); } async end() { (await client).end(); } };`);
-  const out = execFileSync(process.execPath, ["node_modules/seigo-once/demo.mjs"], { cwd: app, encoding: "utf8", env: { ...process.env, DATABASE_URL: pg.dsn } });
+  copyFileSync(join(root, "../../examples/seigo-once-demo.mjs"), join(app, "seigo-once-demo.mjs"));
+  const out = execFileSync(process.execPath, ["seigo-once-demo.mjs"], { cwd: app, encoding: "utf8", env: { ...process.env, DATABASE_URL: pg.dsn } });
   assert.match(out, /^1\. UncertainError.*\n2\. UncertainError.*\n3\. find sees mail-1.*\n4\. a repeat returns mail-1\. Mails sent: 1\n5\. .*mail-2\n$/);
 });

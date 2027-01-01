@@ -77,7 +77,7 @@ export class ResultNotSavedError extends UncertainError {
 export class FailedError extends OnceError {
   name = "FailedError";
 
-  /** @param {string} key @param {unknown} result @param {string | null} note */
+  /** @param {string} key @param {api.JsonValue | undefined} result @param {string | null} note */
   constructor(key, result, note) {
     super("FAILED", key, `the write was settled as failed${note ? `: ${note}` : ""}`);
     this.result = result;

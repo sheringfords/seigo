@@ -7,7 +7,7 @@ An agent or a job sends a mail, and the answer gets lost. Did the mail go out? A
 
 ## Start
 
-You need Node.js 20 or newer and PostgreSQL 14 or newer.
+You need Node.js 20 or newer and PostgreSQL 14 or newer. The types need TypeScript 5.4 or newer.
 
 ```bash
 npm install seigo-once pg
@@ -30,7 +30,12 @@ const mail = await once(pool, {
 });
 ```
 
-To see a lost answer, run `DATABASE_URL=postgres://... node node_modules/seigo-once/demo.mjs`. It uses a table of its own and deletes it.
+To see a lost answer, run the [demo](https://github.com/sheringfords/seigo/blob/main/examples/seigo-once-demo.mjs) in the same folder. It uses a table of its own and deletes it.
+
+```bash
+curl -fsSLO https://raw.githubusercontent.com/sheringfords/seigo/main/examples/seigo-once-demo.mjs
+DATABASE_URL=postgres://... node seigo-once-demo.mjs
+```
 
 ## What a call does
 
@@ -52,7 +57,7 @@ It is not sent again, because a request can arrive late. The next call asks `fin
 - `find` only reads.
 - Throw `NotSentError` in `do` only if nothing left the process, such as for a failed check of the input. The next call then sends. Every other error makes the write unknown.
 - `leaseMs` (60 seconds) is longer than `do` can take. After it, other callers ask `find`. They do not send.
-- Results are saved as JSON. A `Date` comes back as text, in the first call too.
+- Results are saved as JSON, and every call gets what JSON gives back. TypeScript refuses a result that changes on the way, such as a `Date`, a `Map` or a `bigint`. Return `date.toISOString()` instead.
 
 ## Settle what nobody knows
 

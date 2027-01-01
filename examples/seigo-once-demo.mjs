@@ -1,14 +1,12 @@
 // The lost answer in a minute: a mail goes out, its answer does not come back, and the
-// next call does not send it again. It needs the package pg and a database:
+// next call does not send it again. It needs a database, and a folder with both packages:
 //
-//   DATABASE_URL=postgres://... node node_modules/seigo-once/demo.mjs
+//   npm install seigo-once pg
+//   DATABASE_URL=postgres://... node seigo-once-demo.mjs
 import { randomUUID } from "node:crypto";
-import { createRequire } from "node:module";
-import { join } from "node:path";
-import { ensureSchema, listUnknown, once, settleUnknown, UncertainError } from "./index.mjs";
+import pg from "pg";
+import { ensureSchema, listUnknown, once, settleUnknown, UncertainError } from "seigo-once";
 
-// From the folder of the application, where pg is installed.
-const pg = createRequire(join(process.cwd(), "app.js"))("pg");
 const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL });
 const table = "seigo_once_demo";
 const sentItems = new Map();

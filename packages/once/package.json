@@ -23,7 +23,7 @@
     },
     "./package.json": "./package.json"
   },
-  "files": ["index.mjs", "index.d.mts", "demo.mjs", "LICENSE-APACHE", "LICENSE-MIT"],
+  "files": ["index.mjs", "index.d.mts", "LICENSE-APACHE", "LICENSE-MIT"],
   "scripts": {
     "check": "npx --yes --package typescript@5.9.3 tsc -p tsconfig.json",
     "test": "node --test test/once.test.mjs test/package.test.mjs"
