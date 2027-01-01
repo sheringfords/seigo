@@ -51,13 +51,23 @@ func TestWorkflowsAndContainersArePinned(t *testing.T) {
 		}
 	}
 
-	// Dockerfile FROM statements must be pinned by @sha256 digest.
+	// Dockerfile FROM statements and # syntax= directives must be pinned by @sha256 digest.
 	dockerRaw, err := os.ReadFile(filepath.Join(root, "Dockerfile"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, line := range strings.Split(string(dockerRaw), "\n") {
 		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "#") {
+			directive := strings.TrimSpace(strings.TrimPrefix(trimmed, "#"))
+			if strings.HasPrefix(strings.ToLower(directive), "syntax=") {
+				val := strings.TrimSpace(directive[len("syntax="):])
+				if !digestPin.MatchString(val) {
+					t.Errorf("Dockerfile syntax frontend %q is not pinned by @sha256 digest", trimmed)
+				}
+			}
+			continue
+		}
 		if strings.HasPrefix(strings.ToUpper(trimmed), "FROM ") {
 			fields := strings.Fields(trimmed)
 			if len(fields) < 2 || !digestPin.MatchString(fields[1]) {

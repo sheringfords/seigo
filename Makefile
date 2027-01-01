@@ -12,11 +12,12 @@ build:
 	CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" -o $(BIN) ./cmd/seigo
 
 repro-check:
-	@tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
+	@set -eu; \
+	tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
 	CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" -o "$$tmp/seigo-1" ./cmd/seigo && \
 	CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" -o "$$tmp/seigo-2" ./cmd/seigo && \
-	if ! cmp -s "$$tmp/seigo-1" "$$tmp/seigo-2"; then echo "build is not reproducible"; exit 1; fi; \
-	echo "reproducible build verified"
+	cmp -s "$$tmp/seigo-1" "$$tmp/seigo-2" && \
+	echo "reproducible build verified" || { echo "reproducible build check failed"; exit 1; }
 
 test:
 	go vet ./...

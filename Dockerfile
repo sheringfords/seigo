@@ -1,5 +1,3 @@
-# syntax=docker/dockerfile:1
-
 FROM golang:1.26-alpine@sha256:4d2cf55d41880773be5cf6ad35fbdd53d3555d44e476a7892594482eac973bbe AS builder
 WORKDIR /src
 
@@ -14,8 +12,8 @@ RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.version=${VERSION}"
 FROM alpine:3.21@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab
 RUN apk add --no-cache ca-certificates wget \
  && adduser -D -u 10001 seigo \
- && mkdir -p /var/lib/seigo \
- && chown -R seigo:seigo /var/lib/seigo
+ && mkdir -p /var/lib/seigo /var/lib/seigo-checkpoint \
+ && chown -R seigo:seigo /var/lib/seigo /var/lib/seigo-checkpoint
 
 COPY --from=builder /out/seigo /usr/local/bin/seigo
 COPY --from=builder /out/seigo-inspect /usr/local/bin/seigo-inspect

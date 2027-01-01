@@ -12,6 +12,7 @@
    - Default state directories now resolve to `$XDG_STATE_HOME/seigo` or `$HOME/.local/state/seigo` instead of inside
      `.git` or the workspace. `seigo serve` refuses state directories inside `.git`, group- or world-writable directories,
      or directories writable by `--agent-uid` unless `--unsafe-allow-shared-state-dir` or `--insecure-local-dev` is set.
+     The same holds for every directory above it, and for the links that lead to it.
    - Listening on a non-loopback address without `--insecure-local-dev` now requires `--authority-checkpoint` unless
      `--unsafe-no-authority-checkpoint` is passed.
    - Approval holds now receive a finite 24-hour default deadline when `total_deadline` is unset.
@@ -26,7 +27,9 @@
      `WriteTimeout` with per-request deadlines via `http.ResponseController`.
    - Effects API and proxy fence tokens are now Ed25519-signed (`ft2.`) with the server key and verified across Go,
      Python, and TypeScript SDKs so a spoofed epoch cannot lock out a resource.
-   - Shadow sessions delete temporary raw `pg_dump` files immediately after restore and masking, and strict production
+   - Shadow sessions delete temporary raw `pg_dump` files immediately after restore and masking. All copies of a session
+     are made of one closed, masked database on the same server, `seigo_base_<session>`, which is removed with the
+     session. It needs the room of one more copy. Strict production
      mode refuses unlabelled shadow databases unless `allow_unmasked: true` is configured.
    - Merkle CLI output writes through `atomicfile`. GitHub Actions workflows and container images are pinned by full
      commit SHA and `@sha256:` digest, and `make repro-check` verifies deterministic builds.
