@@ -36,6 +36,9 @@ type DSTOptions struct {
 	// AllowFaults, when non-nil, restricts injection to these decision
 	// sequence numbers (used to replay a subset and to shrink).
 	AllowFaults []uint64
+	// Schedule, if set, is the run: its steps and its faults take the place of those
+	// that Seed, Steps, Faults and AllowFaults would give.
+	Schedule Schedule
 	// HealRounds > 0 adds a heal phase after the schedule: every fault stops,
 	// connectivity is restored, and each round advances the logical clock,
 	// runs recovery and probes uncertain runs. Afterwards every run must be
@@ -93,11 +96,17 @@ type DSTReport struct {
 	ProbeLies map[string]int
 	// TargetFailures counts the bad answers to writes that were applied.
 	TargetFailures map[string]int
+	// Schedule is what ran, for DSTOptions.Schedule.
+	Schedule Schedule
+	opts     DSTOptions
 	// Late counts the requests that landed after their caller gave up.
 	Late int
 }
 
 func (r *DSTReport) OK() bool { return len(r.Violations) == 0 }
+
+// Replay is the command that runs the schedule of the report again.
+func (r *DSTReport) Replay() string { return replayCommand(r.opts, r.Schedule) }
 
 func (r *DSTReport) FormatTable() string {
 	var b strings.Builder
@@ -120,7 +129,7 @@ func (r *DSTReport) FormatTable() string {
 		for _, v := range r.Violations {
 			fmt.Fprintf(&b, "  - %s\n", v)
 		}
-		fmt.Fprintf(&b, "Replay:      go run ./cmd/seigo-sim --dst --seed %d --steps %d\n", r.Seed, r.Steps)
+		fmt.Fprintf(&b, "Schedule:    %d steps, %d faults\nReplay:      %s\n", len(r.Schedule), r.Schedule.faults(), r.Replay())
 	}
 	fmt.Fprintf(&b, "====================================================================\n")
 	return b.String()
@@ -173,6 +182,10 @@ func RunDST(ctx context.Context, opts DSTOptions) (*DSTReport, error) {
 	if seed == 0 {
 		seed = uint64(DefaultSeed)
 	}
+	if opts.Schedule != nil {
+		steps = len(opts.Schedule)
+	}
+	opts.Seed = seed
 
 	dir, err := os.MkdirTemp("", "seigo-dst-*")
 	if err != nil {
@@ -217,7 +230,7 @@ func RunDST(ctx context.Context, opts DSTOptions) (*DSTReport, error) {
 			targetMu.Lock()
 			c := applied[key]
 			targetMu.Unlock()
-			if opts.Faults != nil && opts.Faults.FalseProbeRate > 0 && falseProbe(key) {
+			if (opts.Schedule != nil || opts.Faults != nil && opts.Faults.FalseProbeRate > 0) && falseProbe(key) {
 				c = 1 - min(c, 1)
 			}
 			if c > 0 {
@@ -331,10 +344,11 @@ func RunDST(ctx context.Context, opts DSTOptions) (*DSTReport, error) {
 	rep := &DSTReport{
 		Seed:  seed,
 		Steps: steps,
+		opts:  opts,
 	}
 	toTarget := env.HTTP
 	var failing *dst.TargetTransport
-	if faultCfg.TargetFailureRate > 0 {
+	if faultCfg.TargetFailureRate > 0 || opts.Schedule != nil {
 		failing = &dst.TargetTransport{Next: env.Transport, Faults: env.Faults}
 		toTarget = &http.Client{Transport: failing, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	}
@@ -400,7 +414,7 @@ func RunDST(ctx context.Context, opts DSTOptions) (*DSTReport, error) {
 
 	traceHash := sha256.New()
 	observed := make(map[string]dstObservedRun)
-	var knownKeys []string
+	var knownKeys []int
 	keyTarget := make(map[string]string)
 	keyBody := make(map[string][]byte)
 	nextKeyIdx := 0
@@ -453,37 +467,66 @@ func RunDST(ctx context.Context, opts DSTOptions) (*DSTReport, error) {
 		}
 	}
 
+	// next draws a step of the schedule.
+	next := func() Step {
+		switch roll := env.RNG.Intn(100); {
+		case roll < 35 || len(knownKeys) == 0:
+			nextKeyIdx++
+			if env.RNG.Intn(4) == 0 {
+				return Step{Op: opWire, Key: nextKeyIdx}
+			}
+			return Step{Op: opPay, Key: nextKeyIdx}
+		case roll < 60:
+			return Step{Op: opAgain, Key: knownKeys[env.RNG.Intn(len(knownKeys))]}
+		case roll < 75:
+			return Step{Op: opApprove}
+		case roll < 88:
+			return Step{Op: opProbe}
+		case roll < 94:
+			return Step{Op: opClock, Wait: time.Duration(1+env.RNG.Intn(120)) * time.Second}
+		case roll < 98:
+			return Step{Op: opKill}
+		}
+		return Step{Op: opReopen}
+	}
+	var starts []int // the first decision about a fault in each step
+
 	for step := 1; step <= steps; step++ {
-		roll := env.RNG.Intn(100)
-		var opName, key string
+		var do Step
+		if opts.Schedule != nil {
+			do = opts.Schedule[step-1]
+			env.Faults.Script(do.Faults)
+		} else {
+			do = next()
+		}
+		starts = append(starts, len(env.Faults.Trace()))
+		rep.Schedule = append(rep.Schedule, Step{Op: do.Op, Key: do.Key, Wait: do.Wait})
+		opName := traceNames[do.Op]
+		var key string
+		if do.Key > 0 {
+			key = fmt.Sprintf("dst-key-%04d", do.Key)
+		}
 		var code int
 
-		switch {
-		case roll < 35 || len(knownKeys) == 0:
+		switch do.Op {
+		case opPay, opWire:
 			// Submit a fresh mutating call (compensatable or pivot).
-			nextKeyIdx++
-			key = fmt.Sprintf("dst-key-%04d", nextKeyIdx)
 			oracle.ExpectAtMostOnce(key)
-			if env.RNG.Intn(4) == 0 {
-				opName = "submit_pivot"
-				keyTarget[key] = "wire"
-				keyBody[key] = []byte(fmt.Sprintf(`{"amount":%d}`, 10+nextKeyIdx))
-				code, _ = doHTTP(http.MethodPost, "/proxy/wire/v1/wire", key, keyBody[key])
-			} else {
-				opName = "submit_pay"
-				keyTarget[key] = "pay"
-				keyBody[key] = []byte(fmt.Sprintf(`{"amount":%d}`, 10+nextKeyIdx))
-				code, _ = doHTTP(http.MethodPost, "/proxy/pay/v1/charges", key, keyBody[key])
-			}
-			knownKeys = append(knownKeys, key)
-
-		case roll < 60:
-			// Duplicate-submit an existing key.
-			opName = "dup_submit"
-			key = knownKeys[env.RNG.Intn(len(knownKeys))]
-			tgt := keyTarget[key]
+			keyTarget[key], keyBody[key] = do.Op, []byte(fmt.Sprintf(`{"amount":%d}`, 10+do.Key))
 			path := "/proxy/pay/v1/charges"
-			if tgt == "wire" {
+			if do.Op == opWire {
+				path = "/proxy/wire/v1/wire"
+			}
+			code, _ = doHTTP(http.MethodPost, path, key, keyBody[key])
+			knownKeys = append(knownKeys, do.Key)
+
+		case opAgain:
+			// Duplicate-submit an existing key.
+			if keyBody[key] == nil {
+				break // its first call is not in this schedule
+			}
+			path := "/proxy/pay/v1/charges"
+			if keyTarget[key] == opWire {
 				path = "/proxy/wire/v1/wire"
 			}
 			// Same key and same payload: a genuine client retry. (Before
@@ -491,9 +534,8 @@ func RunDST(ctx context.Context, opts DSTOptions) (*DSTReport, error) {
 			// mismatch and the retry/reconcile path was never simulated.)
 			code, _ = doHTTP(http.MethodPost, path, key, keyBody[key])
 
-		case roll < 75:
+		case opApprove:
 			// Approve an AWAITING_APPROVAL run if one exists.
-			opName = "approve"
 			runs, _ := rawStore.ListRuns(ctx, 200)
 			sort.Slice(runs, func(i, j int) bool { return runs[i].IdempotencyKey < runs[j].IdempotencyKey })
 			for _, r := range runs {
@@ -505,9 +547,8 @@ func RunDST(ctx context.Context, opts DSTOptions) (*DSTReport, error) {
 				}
 			}
 
-		case roll < 88:
+		case opProbe:
 			// Probe an UNCERTAIN run if one exists.
-			opName = "probe"
 			runs, _ := rawStore.ListRuns(ctx, 200)
 			sort.Slice(runs, func(i, j int) bool { return runs[i].IdempotencyKey < runs[j].IdempotencyKey })
 			for _, r := range runs {
@@ -519,21 +560,18 @@ func RunDST(ctx context.Context, opts DSTOptions) (*DSTReport, error) {
 				}
 			}
 
-		case roll < 94:
+		case opClock:
 			// Advance virtual clock.
-			opName = "clock_advance"
-			env.Clock.Advance(time.Duration(1+env.RNG.Intn(120)) * time.Second)
+			env.Clock.Advance(do.Wait)
 
-		case roll < 98:
+		case opKill:
 			// Simulate SIGKILL via FaultyBackend.Kill() and boot fresh Server instance on same store.
-			opName = "sigkill_restart"
 			fb.Kill()
 			buildServer()
 			rep.Restarts++
 
 		default:
 			// Close and reopen SQLite database from disk.
-			opName = "db_reopen"
 			_ = rawStore.Close()
 			rawStore, err = openSQLite()
 			if err != nil {
@@ -555,6 +593,19 @@ func RunDST(ctx context.Context, opts DSTOptions) (*DSTReport, error) {
 		}
 		_, _ = fmt.Fprintf(traceHash, "%d|%s|%s|%d|%s|%s\n", step, opName, key, code, curState, lastEvHash)
 		checkInvariants(step)
+	}
+
+	// Which faults struck in which step. What was decided before the first step belongs to it.
+	trace := env.Faults.Trace()
+	for i := range rep.Schedule {
+		from, to := starts[i], len(trace)
+		if i == 0 {
+			from = 0
+		}
+		if i+1 < len(starts) {
+			to = starts[i+1]
+		}
+		rep.Schedule[i].Faults = dst.ScriptOf(trace[from:to])
 	}
 
 	// Heal: stop all faults, restore connectivity, and give recovery a

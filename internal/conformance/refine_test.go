@@ -68,7 +68,7 @@ func TestServerRefinesKernelSpec(t *testing.T) {
 			t.Fatalf("seed %d: %v", seed, err)
 		}
 		if !rep.OK() {
-			t.Fatalf("seed %d: DST violations:\n%s", seed, rep.FormatTable())
+			t.Fatal(rep.Explain(t.Context()))
 		}
 		for act, n := range explained(t, fmt.Sprintf("KernelTrace_%d", seed), fmt.Sprintf("the simulation of the server, seed %d", seed), changes, false) {
 			total[act] += n

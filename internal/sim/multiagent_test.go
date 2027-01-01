@@ -17,7 +17,7 @@ func TestMultiAgentDSTZeroAnomalies(t *testing.T) {
 			t.Fatal(err)
 		}
 		if !rep.AnomalyFree() {
-			t.Fatalf("seed %d: anomalies %v policy drift %d\n%v", seed, rep.Anomalies, rep.PolicyDrift, rep.Details)
+			t.Fatal(rep.Explain(t.Context()))
 		}
 		applied += rep.Applied
 		for k, v := range rep.Refusals {

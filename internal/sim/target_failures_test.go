@@ -30,7 +30,7 @@ func runSeeds(t *testing.T, seeds uint64, run func(seed uint64) *DSTReport, see 
 				for seed := shard + 1; seed <= seeds; seed += shards {
 					rep := run(seed)
 					if !rep.OK() {
-						t.Errorf("seed %d:\n%s", seed, strings.Join(rep.Violations, "\n"))
+						t.Error(rep.Explain(t.Context()))
 					}
 					mu.Lock()
 					see(rep)

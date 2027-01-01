@@ -15,7 +15,7 @@ func TestRunDSTZeroViolations(t *testing.T) {
 			t.Fatalf("seed %d: RunDST error: %v", seed, err)
 		}
 		if !rep.OK() {
-			t.Fatalf("seed %d: DST violations:\n%s", seed, rep.FormatTable())
+			t.Fatal(rep.Explain(t.Context()))
 		}
 	}
 }

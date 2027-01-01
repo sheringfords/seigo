@@ -67,7 +67,7 @@ func TestT15_StorageFaultsThenHealSettles(t *testing.T) {
 		f := t15Faults
 		rep := runT15(t, DSTOptions{Seed: seed, Steps: 80, Faults: &f, HealRounds: 3})
 		if !rep.OK() {
-			t.Fatalf("seed %d: %d violations:\n%s", seed, len(rep.Violations), strings.Join(rep.Violations, "\n"))
+			t.Fatal(rep.Explain(t.Context()))
 		}
 		if len(rep.Faults) == 0 {
 			t.Fatalf("seed %d injected no faults", seed)

@@ -2,7 +2,6 @@ package sim
 
 import (
 	"slices"
-	"strings"
 	"testing"
 
 	"github.com/sheringfords/seigo/internal/dst"
@@ -40,7 +39,7 @@ func TestWirelessProfileNoDoubleExecution(t *testing.T) {
 				opts.Seed = seed
 				rep := wireless(t, opts)
 				if !rep.OK() {
-					t.Fatalf("seed %d:\n%s", seed, strings.Join(rep.Violations, "\n"))
+					t.Fatal(rep.Explain(t.Context()))
 				}
 				late += rep.Late
 				if i > 0 {

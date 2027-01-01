@@ -39,7 +39,7 @@ func TestProbePackDSTSoundDisposition(t *testing.T) {
 				for seed := shard + 1; seed <= seeds; seed += shards {
 					rep := probeRun(t, seed, "")
 					if !rep.OK() {
-						t.Errorf("seed %d:\n%s", seed, strings.Join(rep.Violations, "\n"))
+						t.Error(rep.Explain(t.Context()))
 					}
 					mu.Lock()
 					for k, n := range rep.Verdicts {
