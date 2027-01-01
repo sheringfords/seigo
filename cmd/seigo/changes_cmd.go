@@ -18,6 +18,7 @@ import (
 	"github.com/sheringfords/seigo/internal/change"
 	"github.com/sheringfords/seigo/internal/proof"
 	"github.com/sheringfords/seigo/internal/shadow"
+	"github.com/sheringfords/seigo/internal/statedir"
 	"github.com/sheringfords/seigo/internal/store"
 )
 
@@ -450,8 +451,16 @@ func verifyRun(state, id string) int {
 	if err != nil {
 		return fail(err)
 	}
-	defer done()
 	b, err := eng.BuildProof(context.Background(), id)
+	if errors.Is(err, store.ErrNotFound) && strings.TrimSpace(resolveStateFlag(state)) == "" {
+		done()
+		serveDir := statedir.ResolveServe(workDir(), "").Dir
+		if serveEng, serveDone, sErr := openEngineWithOptions(false, serveDir, ""); sErr == nil {
+			eng, done = serveEng, serveDone
+			b, err = eng.BuildProof(context.Background(), id)
+		}
+	}
+	defer done()
 	if err != nil {
 		return fail(err)
 	}

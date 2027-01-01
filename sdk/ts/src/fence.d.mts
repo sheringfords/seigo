@@ -20,14 +20,24 @@ export declare class FenceError extends Error {
   constructor(message: string, status: number, code: string);
 }
 
+/** The fence token signature is missing or invalid. */
+export declare class FenceSignatureError extends FenceError {
+  constructor(message?: string);
+}
+
 /** A write with a higher epoch was here already. */
 export declare class StaleFenceError extends FenceError {
   constructor(message?: string);
 }
 
+export interface ReadFenceOptions {
+  /** Ed25519 public key (PEM string, base64url 32-byte key, raw 32-byte Uint8Array, or KeyObject). */
+  publicKey?: string | Uint8Array | object;
+}
+
 export declare function fenceAdmits(fence: Fence, last: FenceMark | undefined | null): boolean;
 export declare function fenceRepeats(fence: Fence, last: FenceMark | undefined | null): boolean;
-export declare function readFence(headers: Headers, resource: string): Fence;
+export declare function readFence(headers: Headers, resource: string, options?: ReadFenceOptions): Fence;
 
 /**
  * Applies a write if the fence is not stale. In one transaction it compares the fence with
@@ -40,6 +50,8 @@ export type FenceStore<Tx> = (fence: Fence, write: (tx: Tx, repeated: boolean) =
 
 export interface FenceOptions<Tx> {
   store: FenceStore<Tx>;
+  /** Optional Ed25519 public key to verify signed ft2 fence tokens. */
+  publicKey?: string | Uint8Array | object;
   /** What a request writes to. For a caller in a tenant other than the default one, Seigo puts `tenant/<tenant>/` in front of it. */
   resource: (request: Request) => string | Promise<string>;
   /**

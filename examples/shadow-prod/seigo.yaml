@@ -20,7 +20,8 @@ targets:
 
   billing-api: # the billing app itself; reads through it are recorded
     base_url: "@BILLING@"
-    policy: { default: deny } # no writes
+    read_only_routes: ["GET /customers"] # and what is below it
+    policy: { default: deny } # no writes, and no other reads
 
 shadow:
   apps:

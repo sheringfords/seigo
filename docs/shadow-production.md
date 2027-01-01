@@ -30,7 +30,7 @@ shadow:
       api:
         - { target: stripe, allow: ["POST /v1/refunds"], max_calls: 1, exclusive: true }
       replay:
-        capture: [billing-api]
+        capture: [billing-api] # a target; list the reads to record in its read_only_routes
         serve_command: ["python3", "server.py"]
         ignore_json_paths: ["$..generated_at"]
         sensitive_fields: [email]

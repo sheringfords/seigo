@@ -21,7 +21,11 @@ import (
 	"github.com/sheringfords/seigo/internal/metrics"
 )
 
-const DefaultTimeout = 3 * time.Second
+const (
+	DefaultTimeout = 3 * time.Second
+	// DefaultMaxInFlight bounds concurrent webhook delivery goroutines.
+	DefaultMaxInFlight = 64
+)
 
 // Payload is the JSON body POSTed to a configured webhook URL when a Run enters
 // UNCERTAIN or blocks a blind replay, and when the disk of the state directory is
@@ -39,11 +43,12 @@ type Payload struct {
 // Notifier dispatches non-blocking, timeout-bounded JSON POST webhook alerts. Each
 // alert has one attempt. One that does not arrive is logged and counted.
 type Notifier struct {
-	URL     string
-	Timeout time.Duration
-	Client  *http.Client
-	Log     *slog.Logger      // nil: standard error
-	Metrics *metrics.Registry // nil: not counted
+	URL         string
+	Timeout     time.Duration
+	Client      *http.Client
+	Log         *slog.Logger      // nil: standard error
+	Metrics     *metrics.Registry // nil: not counted
+	MaxInFlight int               // 0 uses DefaultMaxInFlight
 
 	wg      sync.WaitGroup
 	mu      sync.Mutex
@@ -101,7 +106,16 @@ func (n *Notifier) Emit(p Payload) {
 		client = &http.Client{Timeout: timeout, CheckRedirect: keepPost}
 	}
 
+	limit := n.MaxInFlight
+	if limit <= 0 {
+		limit = DefaultMaxInFlight
+	}
 	n.mu.Lock()
+	if len(n.pending) >= limit {
+		n.mu.Unlock()
+		n.failed(p, errors.New("too many alerts are in flight"))
+		return
+	}
 	if n.pending == nil {
 		n.pending = map[*Payload]bool{}
 	}

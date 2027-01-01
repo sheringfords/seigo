@@ -226,5 +226,5 @@ export {canonical_key, downstream_idempotency_key, encode_fence_token,
 
 export { NotApplied } from "./src/effects.mjs";
 
-export {FenceError, StaleFenceError, advanceFence, fenceAdmits, fenceRepeats, fenceSchema,
+export {FenceError, FenceSignatureError, StaleFenceError, advanceFence, fenceAdmits, fenceRepeats, fenceSchema,
   readFence, requireFence} from "./src/fence.mjs";

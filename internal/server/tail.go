@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"sort"
 	"sync"
 	"time"
@@ -17,7 +18,11 @@ const (
 	// tailKeep is how many events a stream can be late before it reads the
 	// database itself.
 	tailKeep = 1000
+	// DefaultMaxEventSubscribers caps concurrent /v1/events SSE streams.
+	DefaultMaxEventSubscribers = 64
 )
+
+var errTooManyEventStreams = errors.New("maximum concurrent /v1/events subscribers reached")
 
 var closedChan = func() chan struct{} { c := make(chan struct{}); close(c); return c }()
 
@@ -56,8 +61,9 @@ func readTail(ctx context.Context, be store.Backend, after store.EventCursor) ([
 // eventTail reads new events once for all streams of this server. It asks the
 // database for nothing while there is no stream.
 type eventTail struct {
-	mu  sync.Mutex
-	cur *tailRun
+	mu       sync.Mutex
+	cur      *tailRun
+	maxCount int // 0 uses DefaultMaxEventSubscribers
 }
 
 // tailRun lasts from the first stream to the last one, or to an error.
@@ -74,13 +80,26 @@ type tailRun struct {
 
 // join adds a stream that wants what comes after now. The caller must leave.
 func (s *Server) joinTail(ctx context.Context) (*tailRun, store.EventCursor, error) {
+	t := &s.tail
+	t.mu.Lock()
+	limit := t.maxCount
+	if limit <= 0 {
+		limit = DefaultMaxEventSubscribers
+	}
+	if t.cur != nil && t.cur.readers >= limit {
+		t.mu.Unlock()
+		return nil, store.EventCursor{}, errTooManyEventStreams
+	}
+	t.mu.Unlock()
 	now, err := s.store.LatestEvent(ctx)
 	if err != nil {
 		return nil, now, err
 	}
-	t := &s.tail
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if t.cur != nil && t.cur.readers >= limit {
+		return nil, store.EventCursor{}, errTooManyEventStreams
+	}
 	if t.cur == nil {
 		ctx, cancel := context.WithCancel(context.Background())
 		t.cur = &tailRun{tail: t, cancel: cancel, from: now, changed: make(chan struct{})}

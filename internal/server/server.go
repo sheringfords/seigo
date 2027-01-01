@@ -100,6 +100,9 @@ type Options struct {
 	// command of a shadow app on this host. Off by default. The command is NOT
 	// sandboxed and usually runs code that an agent wrote.
 	AllowLocalShadowVerify bool
+	// StrictShadowMasking makes shadow database cloning fail closed on unlabelled
+	// databases unless allow_unmasked: true is explicitly configured.
+	StrictShadowMasking bool
 	// Logger gets the log of the server. Nil: as text on Warnings.
 	Logger *slog.Logger
 	// Warnings is where the log goes without a Logger (default os.Stderr).
@@ -127,25 +130,26 @@ type Server struct {
 	allowShell   bool
 	insecure     bool // no authentication, by --insecure-local-dev
 	// allowShadowVerify permits the unsandboxed shadow verify command.
-	allowShadowVerify bool
-	dpop              *lease.DPoPVerifier
-	notifyWebhook     *notify.Webhook
-	webhookURL        string
-	webhookFormat     notify.Format
-	webhookChatID     string
-	speculation       *speculate.Cache
-	gitFence          *gitfence.Controller
-	gitSlots          *gitSlots
-	cfg               *config.Config
-	store             store.Backend
-	identity          *proof.Identity
-	engine            *engine.Engine
-	notifier          *alert.Notifier
-	auth              AuthConfig
-	authenticator     Authenticator
-	keys              *proof.Keyring // what the server trusts for its own records
-	maxBodyBytes      int64
-	ownerID           string
+	allowShadowVerify   bool
+	strictShadowMasking bool
+	dpop                *lease.DPoPVerifier
+	notifyWebhook       *notify.Webhook
+	webhookURL          string
+	webhookFormat       notify.Format
+	webhookChatID       string
+	speculation         *speculate.Cache
+	gitFence            *gitfence.Controller
+	gitSlots            *gitSlots
+	cfg                 *config.Config
+	store               store.Backend
+	identity            *proof.Identity
+	engine              *engine.Engine
+	notifier            *alert.Notifier
+	auth                AuthConfig
+	authenticator       Authenticator
+	keys                *proof.Keyring // what the server trusts for its own records
+	maxBodyBytes        int64
+	ownerID             string
 	// after is time.After. Tests replace it to see how long an event stream waits.
 	after func(time.Duration) <-chan time.Time
 	// pendingStaleAfter bounds how long a crashed creator can hold a key in PENDING.
@@ -271,30 +275,31 @@ func New(opts Options) *Server {
 		registry = metrics.New()
 	}
 	s := &Server{
-		metrics:       registry,
-		minFreeDisk:   opts.MinFreeDisk,
-		diskSpace:     diskspace.Of,
-		publicURL:     strings.TrimRight(opts.PublicURL, "/"),
-		requireDPoP:   opts.RequireDPoP,
-		allowCNOnly:   opts.AllowCNOnly,
-		trustedProxy:  opts.TrustedProxy,
-		dpop:          lease.NewDPoPVerifier(lease.NewDPoPReplayCache(opts.Store)),
-		notifyWebhook: opts.NotifyWebhook,
-		webhookURL:    opts.WebhookURL,
-		webhookFormat: opts.WebhookFormat,
-		webhookChatID: opts.WebhookChatID,
-		speculation:   speculate.NewCache(speculate.CacheOptions{}),
-		cfg:           cfg,
-		store:         opts.Store,
-		identity:      opts.Identity,
-		engine:        eng,
-		notifier:      opts.Notifier,
-		auth:          opts.Auth,
-		insecure:      opts.InsecureLocalDev && !opts.Auth.Enabled() && !opts.RequireDPoP,
-		maxBodyBytes:  maxBody,
-		ownerID:       ownerID,
-		after:         time.After,
-		simulated:     opts.Now != nil,
+		metrics:             registry,
+		minFreeDisk:         opts.MinFreeDisk,
+		diskSpace:           diskspace.Of,
+		publicURL:           strings.TrimRight(opts.PublicURL, "/"),
+		requireDPoP:         opts.RequireDPoP,
+		allowCNOnly:         opts.AllowCNOnly,
+		trustedProxy:        opts.TrustedProxy,
+		strictShadowMasking: opts.StrictShadowMasking,
+		dpop:                lease.NewDPoPVerifier(lease.NewDPoPReplayCache(opts.Store)),
+		notifyWebhook:       opts.NotifyWebhook,
+		webhookURL:          opts.WebhookURL,
+		webhookFormat:       opts.WebhookFormat,
+		webhookChatID:       opts.WebhookChatID,
+		speculation:         speculate.NewCache(speculate.CacheOptions{}),
+		cfg:                 cfg,
+		store:               opts.Store,
+		identity:            opts.Identity,
+		engine:              eng,
+		notifier:            opts.Notifier,
+		auth:                opts.Auth,
+		insecure:            opts.InsecureLocalDev && !opts.Auth.Enabled() && !opts.RequireDPoP,
+		maxBodyBytes:        maxBody,
+		ownerID:             ownerID,
+		after:               time.After,
+		simulated:           opts.Now != nil,
 		pendingStaleAfter: func() time.Duration {
 			if opts.PendingStaleAfter > 0 {
 				return opts.PendingStaleAfter

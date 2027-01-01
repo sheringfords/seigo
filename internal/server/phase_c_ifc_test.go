@@ -55,7 +55,7 @@ func phaseCUpstream(t *testing.T) (string, *atomic.Int64) {
 // external sink; pay requires an envelope whose /to must be trusted.
 func phaseCTargets(base string) map[string]config.TargetConfig {
 	return map[string]config.TargetConfig{
-		"web":  {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: base, Effect: "read_only", ReadOnlyRoutes: []string{"POST /search"}, IFC: &config.IFCConfig{SinkClass: "internal", OutputLabels: []string{"untrusted_web"}}},
+		"web":  {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: base, Effect: "read_only", ReadOnlyRoutes: []string{"POST /search", "GET /"}, IFC: &config.IFCConfig{SinkClass: "internal", OutputLabels: []string{"untrusted_web"}}},
 		"hook": {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: base, IFC: &config.IFCConfig{SinkClass: "external_http"}},
 		"pay":  {Policy: &config.PolicyConfig{Default: config.DefaultAllow}, BaseURL: base, IFC: &config.IFCConfig{SinkClass: "external_http", RequireEnvelope: true, SensitiveFields: []string{"/to"}}},
 	}

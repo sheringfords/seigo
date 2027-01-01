@@ -54,6 +54,9 @@ type Options struct {
 	// QuarantineBytes bounds what the pushes of one session take on disk; 0 is
 	// the default of 1 GiB.
 	QuarantineBytes int64
+	// RequireMasking makes shadow cloning fail closed on unlabelled databases
+	// unless allow_unmasked: true is explicitly configured.
+	RequireMasking bool
 	// PolicyRevision describes the current policy of an API target.
 	PolicyRevision func(target string) string
 	// Admit refuses quarantined principals.
@@ -479,7 +482,14 @@ func (m *Manager) dropClones(ctx context.Context, app config.ShadowApp, s *Sessi
 	if err != nil {
 		return err
 	}
-	return errors.Join(sf.Cleanup(ctx, m.dbName(app, s.ID, "shadow")), sf.Cleanup(ctx, m.dbName(app, s.ID, "verify")))
+	errs := []error{
+		sf.Cleanup(ctx, m.dbName(app, s.ID, "shadow")),
+		sf.Cleanup(ctx, m.dbName(app, s.ID, "verify")),
+	}
+	if app.Database.Driver == "postgres" && s.base().Provider == config.BranchDump {
+		errs = append(errs, sf.Cleanup(ctx, copiesBase(s.ID))) // also if a crash kept it out of the record
+	}
+	return errors.Join(errs...)
 }
 
 var errMovedDatabase = errors.New("shadow: the database, or the provider of its copies, is configured at another address than when the session was created; the copies there are neither used nor removed")

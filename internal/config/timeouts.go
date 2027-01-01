@@ -28,6 +28,10 @@ type Timeouts struct {
 // claims because of ordinary delays.
 const MinHeartbeatTimeout = time.Second
 
+// DefaultApprovalDeadline is how long an approval hold stays open when
+// total_deadline is not set, so held runs do not wait forever.
+const DefaultApprovalDeadline = 24 * time.Hour
+
 // attempt returns the attempt timeout, or 0 when none is set. old is the value of
 // the field "timeout".
 func (t Timeouts) attempt(old string) (time.Duration, error) {

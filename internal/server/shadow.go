@@ -37,6 +37,7 @@ func (s *Server) newShadowManager() *shadow.Manager {
 	return shadow.NewManager(shadow.Options{
 		Store: sessions, Guards: guards, Identity: s.identity, Fence: s.gitFence, Config: s.cfg.Shadow, Now: s.now,
 		Dir:            filepath.Join(s.stateDir, "shadow"),
+		RequireMasking: s.strictShadowMasking,
 		PolicyRevision: func(t string) string { return policyRevision(s.cfg.Targets[t]) + " " + s.cfg.Targets[t].BaseURL },
 		Admit: func(ctx context.Context, principal string) error {
 			if s2, ok := s.store.(store.Stage2Store); ok {

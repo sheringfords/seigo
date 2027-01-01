@@ -3,6 +3,7 @@ package seigo
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
@@ -37,7 +38,11 @@ var (
 	ErrFenceMissing = errors.New("seigo: the request has no " + HeaderFenceToken)
 	// ErrFenceInvalid means that a token cannot be read, or is for another resource.
 	ErrFenceInvalid = errors.New("seigo: the fence token is not valid")
+	// ErrFenceSignature means that a signed fence token is missing or fails signature verification.
+	ErrFenceSignature = errors.New("seigo: the fence token signature is missing or invalid")
 )
+
+const fenceV2Domain = "seigo.fence.v2\x00"
 
 // Fence is the right to write to a resource, as long as no newer one was used.
 type Fence struct {
@@ -48,6 +53,8 @@ type Fence struct {
 	Version uint64
 	// Holder is the Idempotency-Key of the request.
 	Holder string
+	// Signature is the canonical base64url Ed25519 signature for ft2 tokens, or empty.
+	Signature string
 }
 
 // Admits reports whether a write with f may be applied after the one with the epoch
@@ -63,12 +70,26 @@ func (f Fence) Repeats(last uint64, holder string) bool {
 	return f.Epoch == last && f.Holder != "" && f.Holder == holder
 }
 
-// ParseFenceToken reads a token. It has no Holder.
+// ParseFenceToken reads a token (ft2 signed, ft1 structured, or legacy colon form). It has no Holder.
 func ParseFenceToken(raw string) (Fence, error) {
 	bad := func(why string) (Fence, error) { return Fence{}, fmt.Errorf("%w: %s", ErrFenceInvalid, why) }
 	raw = strings.TrimSpace(raw)
-	var resource, epoch, version string
-	if rest, ok := strings.CutPrefix(raw, "ft1."); ok {
+	var resource, epoch, version, sig string
+	if rest, ok := strings.CutPrefix(raw, "ft2."); ok {
+		parts := strings.Split(rest, ".")
+		if len(parts) != 4 {
+			return bad("signed token needs four fields")
+		}
+		name, err := base64.RawURLEncoding.Strict().DecodeString(parts[0])
+		if err != nil || base64.RawURLEncoding.EncodeToString(name) != parts[0] {
+			return bad("the resource is no base64url")
+		}
+		sigBytes, err := base64.RawURLEncoding.Strict().DecodeString(parts[3])
+		if err != nil || len(sigBytes) != ed25519.SignatureSize || base64.RawURLEncoding.EncodeToString(sigBytes) != parts[3] {
+			return bad("the signature is no canonical base64url")
+		}
+		resource, epoch, version, sig = string(name), parts[1], parts[2], parts[3]
+	} else if rest, ok := strings.CutPrefix(raw, "ft1."); ok {
 		parts := strings.Split(rest, ".")
 		if len(parts) != 3 {
 			return bad("it needs three fields")
@@ -86,13 +107,44 @@ func ParseFenceToken(raw string) (Fence, error) {
 		}
 		resource, epoch, version = raw[:i], raw[i+1:j], raw[j+1:]
 	}
-	f := Fence{Resource: resource}
+	f := Fence{Resource: resource, Signature: sig}
 	var err error
 	if f.Epoch, err = fenceNumber(epoch); err == nil {
 		f.Version, err = fenceNumber(version)
 	}
 	if err != nil || resource == "" {
 		return bad("the resource, the epoch or the version is missing")
+	}
+	return f, nil
+}
+
+// VerifySignature checks that f carries a valid Ed25519 signature created by pub.
+func (f Fence) VerifySignature(pub ed25519.PublicKey) error {
+	if len(pub) != ed25519.PublicKeySize {
+		return fmt.Errorf("%w: invalid verification key", ErrFenceSignature)
+	}
+	if f.Signature == "" {
+		return fmt.Errorf("%w: token is unsigned", ErrFenceSignature)
+	}
+	sig, err := base64.RawURLEncoding.Strict().DecodeString(f.Signature)
+	if err != nil || len(sig) != ed25519.SignatureSize || base64.RawURLEncoding.EncodeToString(sig) != f.Signature {
+		return fmt.Errorf("%w: malformed signature", ErrFenceSignature)
+	}
+	payload := fmt.Sprintf("ft2.%s.%d.%d", base64.RawURLEncoding.EncodeToString([]byte(f.Resource)), f.Epoch, f.Version)
+	if !ed25519.Verify(pub, []byte(fenceV2Domain+payload), sig) {
+		return fmt.Errorf("%w: signature mismatch", ErrFenceSignature)
+	}
+	return nil
+}
+
+// ReadSignedFence reads the fence of a request and verifies its Ed25519 signature against pub.
+func ReadSignedFence(r *http.Request, resource string, pub ed25519.PublicKey) (Fence, error) {
+	f, err := ReadFence(r, resource)
+	if err != nil {
+		return Fence{}, err
+	}
+	if err := f.VerifySignature(pub); err != nil {
+		return Fence{}, err
 	}
 	return f, nil
 }
@@ -155,12 +207,33 @@ type FencedWrite[Tx any] func(w http.ResponseWriter, r *http.Request, tx Tx, f F
 // It answers 428 without a token, 400 for one that is not valid, 409 for a stale one,
 // and 500 if the store fails. Seigo takes 409 and 500 for an unknown outcome and asks
 // its probe: an earlier attempt with the same key may have been applied.
+// RequireSignedFence is like RequireFence, and also verifies the token's Ed25519
+// signature against pub before touching the store. Unsigned or forged tokens are
+// rejected with 401 fence_signature_invalid so a spoofed epoch cannot lock out a
+// resource.
+func RequireSignedFence[Tx any](pub ed25519.PublicKey, store FenceStore[Tx], resource func(*http.Request) string, write FencedWrite[Tx]) http.Handler {
+	return requireFence(pub, store, resource, write)
+}
+
 func RequireFence[Tx any](store FenceStore[Tx], resource func(*http.Request) string, write FencedWrite[Tx]) http.Handler {
+	return requireFence(nil, store, resource, write)
+}
+
+func requireFence[Tx any](pub ed25519.PublicKey, store FenceStore[Tx], resource func(*http.Request) string, write FencedWrite[Tx]) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		f, err := ReadFence(r, resource(r))
+		var f Fence
+		var err error
+		if pub != nil {
+			f, err = ReadSignedFence(r, resource(r), pub)
+		} else {
+			f, err = ReadFence(r, resource(r))
+		}
 		switch {
 		case errors.Is(err, ErrFenceMissing):
 			fenceError(w, http.StatusPreconditionRequired, "fence_token_required")
+			return
+		case errors.Is(err, ErrFenceSignature):
+			fenceError(w, http.StatusUnauthorized, "fence_signature_invalid")
 			return
 		case err != nil:
 			fenceError(w, http.StatusBadRequest, "fence_token_invalid")

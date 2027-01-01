@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/sheringfords/seigo/internal/admission"
 	"github.com/sheringfords/seigo/internal/engine"
@@ -523,16 +524,23 @@ func (s *Server) handleEventsSSE(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	flusher := http.NewResponseController(w)
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Connection", "keep-alive")
-
 	run, cursor, err := s.joinTail(r.Context())
 	if err != nil {
+		if errors.Is(err, errTooManyEventStreams) {
+			w.Header().Set("Retry-After", "1")
+			writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "too_many_event_streams", "detail": err.Error()})
+			return
+		}
+		s.internalError(w, "open the event stream", err, nil)
 		return
 	}
 	defer run.leave()
+	flusher := http.NewResponseController(w)
+	// SSE streams stay open beyond http.Server.WriteTimeout.
+	_ = flusher.SetWriteDeadline(time.Time{})
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
 	_, _ = fmt.Fprintf(w, ": connected\n\n")
 	_ = flusher.Flush()
 

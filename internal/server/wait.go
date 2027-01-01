@@ -57,6 +57,7 @@ func (s *Server) handleWaitRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if movesByItself(run.State) && timeout > 0 {
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(timeout + 10*time.Second))
 		if err := s.waitForRun(r.Context(), run.ID, timeout); err != nil {
 			if r.Context().Err() != nil {
 				return // nobody is there to read an answer

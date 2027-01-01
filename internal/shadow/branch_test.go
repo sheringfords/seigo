@@ -70,7 +70,7 @@ func TestDatabaseCopySaysWhatItIs(t *testing.T) {
 			t.Errorf("%q, want %q", got, want)
 		}
 	}
-	if _, err := openBranches(&config.ShadowDatabase{Driver: "postgres", Branch: &config.ShadowBranch{Provider: "other"}}, ""); err == nil || !strings.Contains(err.Error(), "unknown") {
+	if _, err := openBranches(&config.ShadowDatabase{Driver: "postgres", Branch: &config.ShadowBranch{Provider: "other"}}, "", ""); err == nil || !strings.Contains(err.Error(), "unknown") {
 		t.Errorf("another provider: %v", err)
 	}
 }

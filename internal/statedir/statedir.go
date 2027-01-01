@@ -1,11 +1,11 @@
-// Package statedir finds the directory in which Seigo keeps its state. It asks
-// git, so it is not part of internal/config, which runs no programs.
+// Package statedir finds the directory in which Seigo keeps its state.
+// For `seigo serve`, it resolves to a user-owned state directory outside the
+// agent's working tree and .git directory so an agent process cannot tamper
+// with the store or signing key.
 package statedir
 
 import (
-	"bytes"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 
@@ -15,27 +15,43 @@ import (
 // Resolution describes the resolved Seigo state directory and how it was selected.
 type Resolution struct {
 	Dir    string
-	Source string // "flag:--state", "env:SEIGO_STATE_DIR", "git-common-dir", or "local:.seigo"
+	Source string // "flag:--state", "env:SEIGO_STATE_DIR", "env:XDG_STATE_HOME", "home:.local/state/seigo", "tmp:seigo-state", or "local:.seigo"
 }
 
-// Resolve determines the shared Seigo state directory:
+// ResolveServe determines the state directory for `seigo serve`, never
+// defaulting inside .git or the workspace:
 //  1. Explicit --state flag value (if non-empty)
 //  2. SEIGO_STATE_DIR environment variable (if non-empty)
-//  3. <git-common-dir>/seigo when inside a git repository or git worktree, so
-//     multiple swarm workers across worktrees automatically share one store
-//  4. <workDir>/.seigo fallback outside git
-func Resolve(workDir, explicitStateDir string) Resolution {
+//  3. $XDG_STATE_HOME/seigo (if XDG_STATE_HOME is set and non-empty)
+//  4. $HOME/.local/state/seigo
+//  5. <tempdir>/seigo-state fallback if the home directory cannot be determined
+func ResolveServe(workDir, explicitStateDir string) Resolution {
 	if s := strings.TrimSpace(explicitStateDir); s != "" {
 		return Resolution{Dir: absClean(workDir, s), Source: "flag:--state"}
 	}
 	if s := strings.TrimSpace(os.Getenv("SEIGO_STATE_DIR")); s != "" {
 		return Resolution{Dir: absClean(workDir, s), Source: "env:SEIGO_STATE_DIR"}
 	}
-	if commonDir, ok := gitCommonDir(workDir); ok {
-		return Resolution{
-			Dir:    filepath.Join(commonDir, "seigo"),
-			Source: "git-common-dir",
-		}
+	if xdg := strings.TrimSpace(os.Getenv("XDG_STATE_HOME")); xdg != "" {
+		return Resolution{Dir: absClean(workDir, filepath.Join(xdg, "seigo")), Source: "env:XDG_STATE_HOME"}
+	}
+	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
+		return Resolution{Dir: filepath.Join(home, ".local", "state", "seigo"), Source: "home:.local/state/seigo"}
+	}
+	return Resolution{Dir: filepath.Join(os.TempDir(), "seigo-state"), Source: "tmp:seigo-state"}
+}
+
+// Resolve determines the state directory for local CLI commands, never
+// defaulting inside .git:
+//  1. Explicit --state flag value (if non-empty)
+//  2. SEIGO_STATE_DIR environment variable (if non-empty)
+//  3. <workDir>/.seigo
+func Resolve(workDir, explicitStateDir string) Resolution {
+	if s := strings.TrimSpace(explicitStateDir); s != "" {
+		return Resolution{Dir: absClean(workDir, s), Source: "flag:--state"}
+	}
+	if s := strings.TrimSpace(os.Getenv("SEIGO_STATE_DIR")); s != "" {
+		return Resolution{Dir: absClean(workDir, s), Source: "env:SEIGO_STATE_DIR"}
 	}
 	base := workDir
 	if strings.TrimSpace(base) == "" {
@@ -55,26 +71,4 @@ func absClean(workDir, p string) string {
 		return filepath.Clean(abs)
 	}
 	return filepath.Clean(p)
-}
-
-func gitCommonDir(workDir string) (string, bool) {
-	if strings.TrimSpace(workDir) == "" {
-		return "", false
-	}
-	cmd := exec.Command("git", "-C", workDir, "rev-parse", "--git-common-dir")
-	var out bytes.Buffer
-	cmd.Stdout = &out
-	if err := cmd.Run(); err != nil {
-		return "", false
-	}
-	raw := strings.TrimSpace(out.String())
-	if raw == "" {
-		return "", false
-	}
-	resolved := absClean(workDir, raw)
-	// Resolve symlinks (e.g. /var vs /private/var on macOS) so worktrees match canonically.
-	if eval, err := filepath.EvalSymlinks(resolved); err == nil {
-		resolved = eval
-	}
-	return resolved, true
 }

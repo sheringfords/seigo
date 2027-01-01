@@ -122,7 +122,7 @@ Each session gets a copy for the agent, and each verification makes a fresh one.
 
 | `provider` | How | Needs |
 | :--- | :--- | :--- |
-| `dump` (default) | `pg_dump` once per session, `pg_restore` for each copy | `pg_dump` and `pg_restore` |
+| `dump` (default) | `pg_dump` and `pg_restore` once per session, into a database that nobody can connect to, and `CREATE DATABASE ... TEMPLATE` from it for each copy | `pg_dump` and `pg_restore`, and room for one more database on the server |
 | `pg_template` | `CREATE DATABASE ... TEMPLATE ... STRATEGY FILE_COPY` from a golden template | PostgreSQL 18; 15 to 17 with `file_copy_method: copy` |
 | `neon` | A branch of a Neon project, or of a service with the same API | An API key |
 
@@ -349,7 +349,8 @@ An empty partition with `FORCE ROW LEVEL SECURITY` is refused too, because its s
 - The schema: names, comments, default values, enum labels and the source of functions.
 - What the promoted code reads. It runs on production's own rows.
 - Recorded traffic for a replay. It holds answers of production: use `sensitive_fields` under `replay`.
-- The snapshot that copies are made of. It is raw, in the directory `server` of the session or in the golden template, until it is removed. Only the server opens it.
+- A golden template. It is raw until it is removed, and only the server opens it. The same is true of the snapshot of a SQLite database, in the directory `server` of the session.
+- The file that `pg_dump` writes. It is raw, and Seigo removes it as soon as it is restored. The database `seigo_base_<session>` that it is restored into is masked before any copy is made of it.
 
 A key that other tables refer to can be masked only if the reference is `ON UPDATE CASCADE`, or deferrable with the same transform on both columns.
 With a cascade, name only the column that is referred to. An invariant that reads a masked column sees the masked value on the copy.

@@ -1200,8 +1200,10 @@ func cmdServe(args []string) int {
 	insecureLocalDev := fs.Bool("insecure-local-dev", false, "run without tokens: everybody who reaches the port is an operator (loopback IP address only)")
 	fs.Bool("allow-insecure-no-auth", false, "removed: see --insecure-local-dev and --trust-upstream-tls")
 	trustUpstreamTLS := fs.Bool("trust-upstream-tls", false, "allow plain HTTP on an address that is not loopback: you vouch that a proxy in front ends TLS and that nothing else reaches the address")
-	agentUser := fs.String("agent-uid", "", "OS user (uid or name) that agents run as, to warn when this server shares it")
-	checkpointPath := fs.String("authority-checkpoint", "", "file outside the database, and outside its backups, that shows when the database was restored from a backup")
+	agentUser := fs.String("agent-uid", "", "OS user (uid or name) that agents run as, to refuse shared state directories")
+	unsafeSharedStateDir := fs.Bool("unsafe-allow-shared-state-dir", false, "allow starting even when the state directory is inside .git, group/world-writable, or writable by --agent-uid (dev/test only)")
+	checkpointPath := fs.String("authority-checkpoint", "", "file outside the database, and outside its backups, that shows when the database was restored from a backup (required when listening on a non-loopback address)")
+	unsafeNoCheckpoint := fs.Bool("unsafe-no-authority-checkpoint", false, "allow listening on a non-loopback address without --authority-checkpoint (disables restore detection)")
 	unsafeFsyncOff := fs.Bool("unsafe-allow-fsync-off", false, "start on a PostgreSQL server that runs with fsync=off, which can lose the record of calls that were sent (test databases only)")
 	rotateIncarnation := fs.Bool("rotate-incarnation", false, "begin a new authority incarnation at this start, also after a clean stop: every lease, approval token and awakeable from before ends")
 	acceptRestored := fs.Uint64("accept-restored-database", 0, "start once with a database that is behind its --authority-checkpoint; the value is in the error message")
@@ -1267,6 +1269,10 @@ func cmdServe(args []string) int {
 	}
 	reach := exposure{listen: *listen, tls: tlsEnabled, mtls: mtlsEnabled, trustUpstreamTLS: *trustUpstreamTLS, insecureLocalDev: *insecureLocalDev}
 	if err := reach.check(); err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 2
+	}
+	if err := requireAuthorityCheckpoint(*listen, *checkpointPath, *insecureLocalDev, *unsafeNoCheckpoint); err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		return 2
 	}
@@ -1391,7 +1397,11 @@ func cmdServe(args []string) int {
 		warnOpenGrants(cfg, notes)
 	}
 
-	res := statedir.Resolve(wd, resolveStateFlag(*stateFlag))
+	res := statedir.ResolveServe(wd, resolveStateFlag(*stateFlag))
+	if err := checkStateDir(res.Dir, *agentUser, os.Getuid(), *insecureLocalDev, *unsafeSharedStateDir); err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 2
+	}
 	id, _, err := openIdentity(res.Dir)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
@@ -1523,6 +1533,7 @@ func cmdServe(args []string) int {
 		APPABudgetBits:    appaOverride,
 
 		AllowLocalShadowVerify: *allowShadowVerify,
+		StrictShadowMasking:    !*insecureLocalDev && !loopbackIP(*listen),
 	})
 
 	leader, err := store.NewLeader(be, "serve-maintenance", 30*time.Second)
@@ -1591,6 +1602,7 @@ func cmdServe(args []string) int {
 		Handler:           srv,
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      60 * time.Second,
 		IdleTimeout:       60 * time.Second,
 		MaxHeaderBytes:    1 << 20,
 	}

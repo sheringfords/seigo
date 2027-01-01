@@ -298,7 +298,7 @@ func (p pgWorld) story(provider string) {
 }
 
 func (p pgWorld) leftovers() string {
-	return p.text(p.root, `SELECT coalesce((SELECT string_agg(datname, ',') FROM pg_database WHERE datname ~ '^seigo_(shadow|verify)_'),'')||coalesce((SELECT string_agg(rolname, ',') FROM pg_roles WHERE rolname ~ '^seigo_(shadow|verify)_'),'')`)
+	return p.text(p.root, `SELECT coalesce((SELECT string_agg(datname, ',') FROM pg_database WHERE datname ~ '^seigo_(shadow|verify|base)_'),'')||coalesce((SELECT string_agg(rolname, ',') FROM pg_roles WHERE rolname ~ '^seigo_(shadow|verify|base)_'),'')`)
 }
 
 func TestShadowTemplateStoryPostgres(t *testing.T) {

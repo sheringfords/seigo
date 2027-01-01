@@ -42,8 +42,7 @@ const (
 // legacyImports are the imports that break a rule below and are still there. The
 // list may only get shorter: an entry that is no longer needed fails the test.
 var legacyImports = map[string]string{
-	"memory net/http":  "the handler of /v1/memory lives beside the store of the entries",
-	"statedir os/exec": "asks git where the repository keeps its state",
+	"memory net/http": "the handler of /v1/memory lives beside the store of the entries",
 }
 
 // decisionImports is all that a package of the decision layer may import: no

@@ -29,7 +29,7 @@ const pgBytewise = ` COLLATE "C"`
 // v21Migrations returns the statements of migration v21. The table repeats tenant_id
 // and created_at of the run, so that one index has the runs with a value in their
 // order. Its two indexes cover either type of value.
-func v21Migrations(collate string) []string {
+func v21TableMigrations(collate string) []string {
 	order := func(at, id string) string { return at + collate + ` DESC, ` + id + collate + ` DESC)` }
 	return []string{
 		`CREATE TABLE IF NOT EXISTS run_attributes (
@@ -45,12 +45,29 @@ func v21Migrations(collate string) []string {
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_run_attributes_text ON run_attributes(tenant_id, name, value_text, ` + order("created_at", "run_id") + ` WHERE value_text IS NOT NULL`,
 		`CREATE INDEX IF NOT EXISTS idx_run_attributes_int ON run_attributes(tenant_id, name, type, value_int, ` + order("created_at", "run_id") + ` WHERE value_int IS NOT NULL`,
-		`CREATE INDEX IF NOT EXISTS idx_runs_tenant_newest ON runs(tenant_id, ` + order("created_at", "id"),
-		`CREATE INDEX IF NOT EXISTS idx_runs_newest ON runs(` + order("created_at", "id"),
+	}
+}
+
+func v21ConcurrentIndexes(collate string) []string {
+	order := func(at, id string) string { return at + collate + ` DESC, ` + id + collate + ` DESC)` }
+	return []string{
+		`CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_runs_tenant_newest ON runs(tenant_id, ` + order("created_at", "id"),
+		`CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_runs_newest ON runs(` + order("created_at", "id"),
+		// The new ones take their place.
+		`DROP INDEX CONCURRENTLY IF EXISTS idx_runs_tenant_created`,
+		`DROP INDEX CONCURRENTLY IF EXISTS idx_runs_created_at`,
+	}
+}
+
+func v21Migrations(collate string) []string {
+	order := func(at, id string) string { return at + collate + ` DESC, ` + id + collate + ` DESC)` }
+	return append(v21TableMigrations(collate),
+		`CREATE INDEX IF NOT EXISTS idx_runs_tenant_newest ON runs(tenant_id, `+order("created_at", "id"),
+		`CREATE INDEX IF NOT EXISTS idx_runs_newest ON runs(`+order("created_at", "id"),
 		// The new ones take their place.
 		`DROP INDEX IF EXISTS idx_runs_tenant_created`,
 		`DROP INDEX IF EXISTS idx_runs_created_at`,
-	}
+	)
 }
 
 func newestFirst(at, id, collate string) string {

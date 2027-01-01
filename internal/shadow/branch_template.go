@@ -249,6 +249,7 @@ func RefreshTemplate(ctx context.Context, cfg *config.ShadowDatabase) (generatio
 	}
 	name := "seigo_golden_" + suffix
 	access, err := t.admin.restore(ctx, c, file, name, like)
+	_ = os.Remove(file) // remove the raw pg_dump file immediately after restore
 	if err != nil {
 		return "", err
 	}

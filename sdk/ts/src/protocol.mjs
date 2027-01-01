@@ -114,10 +114,29 @@ function parseUint64(s) {
   return s;
 }
 
-export function parse_fence_token(raw) {
+export function parse_fence_token_parts(raw) {
   const s = raw.trim();
-  let resource, epoch, version;
-  if (s.startsWith("ft1.")) {
+  let resource, epoch, version, signature = null;
+  if (s.startsWith("ft2.")) {
+    const parts = s.slice(4).split(".");
+    if (parts.length !== 4) throw new Error("invalid ft2 fence");
+    const [enc, ep, ver, sigEnc] = parts;
+    if (!/^[A-Za-z0-9_-]+$/.test(enc)) throw new Error("invalid base64url");
+    const decoded = Buffer.from(enc, "base64url");
+    if (decoded.toString("base64url") !== enc)
+      throw new Error("non-canonical base64url");
+    resource = new TextDecoder("utf-8", {
+      fatal: true,
+      ignoreBOM: true,
+    }).decode(decoded);
+    if (!/^[A-Za-z0-9_-]+$/.test(sigEnc)) throw new Error("invalid signature base64url");
+    const sigBuf = Buffer.from(sigEnc, "base64url");
+    if (sigBuf.length !== 64 || sigBuf.toString("base64url") !== sigEnc)
+      throw new Error("non-canonical signature");
+    epoch = ep;
+    version = ver;
+    signature = sigBuf;
+  } else if (s.startsWith("ft1.")) {
     const parts = s.slice(4).split(".");
     if (parts.length !== 3) throw new Error("invalid ft1 fence");
     const [enc, ep, ver] = parts;
@@ -141,7 +160,12 @@ export function parse_fence_token(raw) {
   }
   if (!resource) throw new Error("empty resource");
   validString(resource);
-  return [resource, parseUint64(epoch), parseUint64(version)];
+  return { resource, epoch: parseUint64(epoch), version: parseUint64(version), signature };
+}
+
+export function parse_fence_token(raw) {
+  const { resource, epoch, version } = parse_fence_token_parts(raw);
+  return [resource, epoch, version];
 }
 
 // Domain in front of an event's digest, by event schema version. Version "1",

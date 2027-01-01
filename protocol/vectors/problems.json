@@ -364,7 +364,7 @@
       "name": "like Seigo's: /problem/200, repeated",
       "status": 200,
       "headers": {
-        "Content-Type": "application/json",
+        "Content-Type": "application/problem+json",
         "X-Seigo-Answered-By": "target",
         "X-Seigo-Run-Id": "run_1",
         "X-Seigo-State": "REPORTED_SUCCESS"
@@ -424,7 +424,7 @@
       "name": "like Seigo's: /problem/403, repeated",
       "status": 403,
       "headers": {
-        "Content-Type": "application/json",
+        "Content-Type": "application/problem+json",
         "X-Seigo-Answered-By": "target",
         "X-Seigo-Run-Id": "run_1",
         "X-Seigo-State": "FAILED"

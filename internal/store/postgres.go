@@ -157,13 +157,13 @@ INSERT INTO runs (
 	command_rendered, exit_code, target_output, verify_output, error_summary,
 	reconciliation_disposition, reconciliation_reason, reconciliation_actor, reconciled_at,
 	retry_count, created_at, updated_at, semantic_snapshot, total_deadline_at,
-	target_output_encoding, dispatch_host
-) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25)`+conflict,
+	target_output_encoding, dispatch_host, target_output_content_type, target_output_truncated
+) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27)`+conflict,
 		r.ID, runTenantOr(r.TenantID), r.PrincipalID, r.ActionName, r.IdempotencyKey, string(inputJSON), r.InputHash, r.State, r.DispatchPID,
 		printable(r.CommandRendered), r.ExitCode, output, printable(r.VerifyOutput), printable(r.ErrorSummary),
 		r.ReconciliationDisposition, printable(r.ReconciliationReason), r.ReconciliationActor, r.ReconciledAt,
 		r.RetryCount, r.CreatedAt, r.UpdatedAt, r.SemanticSnapshot, r.TotalDeadlineAt,
-		encoding, r.DispatchHost,
+		encoding, r.DispatchHost, printable(r.TargetOutputContentType), boolInt(r.TargetOutputTruncated),
 	)
 	if err != nil || tag.RowsAffected() != 1 {
 		return false, err
@@ -362,12 +362,14 @@ func (p *PostgresStore) TransitionWithEvent(ctx context.Context, id *proof.Ident
 		return false, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	deadline := approvalDeadlineFromEvents(toState, evs)
 	// The update locks the row, which also serializes the event chain.
 	tag, err := tx.Exec(ctx, `
 UPDATE runs
-SET state = $1, dispatch_pid = 0, error_summary = $2, updated_at = $3
+SET state = $1, dispatch_pid = 0, error_summary = $2, updated_at = $3,
+    total_deadline_at = CASE WHEN $6 <> '' AND total_deadline_at = '' THEN $6 ELSE total_deadline_at END
 WHERE id = $4 AND state = $5`,
-		toState, printable(errorSummary), updatedAt, runID, fromState,
+		toState, printable(errorSummary), updatedAt, runID, fromState, deadline,
 	)
 	if err != nil || tag.RowsAffected() != 1 {
 		return false, err
@@ -419,11 +421,13 @@ UPDATE runs SET
 	reconciliation_actor = $10,
 	reconciled_at = $11,
 	updated_at = $12,
-	target_output_encoding = $16
+	target_output_encoding = $16,
+	target_output_content_type = $17,
+	target_output_truncated = $18
 WHERE id = $13 AND state = 'DISPATCHED' AND dispatch_owner = $14 AND dispatch_generation = $15`,
 		r.State, r.DispatchPID, printable(r.CommandRendered), r.ExitCode, output, printable(r.VerifyOutput), printable(r.ErrorSummary),
 		r.ReconciliationDisposition, printable(r.ReconciliationReason), r.ReconciliationActor, r.ReconciledAt,
-		r.UpdatedAt, r.ID, ownerID, generation, encoding,
+		r.UpdatedAt, r.ID, ownerID, generation, encoding, printable(r.TargetOutputContentType), boolInt(r.TargetOutputTruncated),
 	)
 	if err != nil {
 		return err
@@ -461,11 +465,13 @@ UPDATE runs SET
 	reconciliation_actor = $10,
 	reconciled_at = $11,
 	updated_at = $12,
-	target_output_encoding = $15
+	target_output_encoding = $15,
+	target_output_content_type = $16,
+	target_output_truncated = $17
 WHERE id = $13 AND state = ANY($14)`,
 		r.State, r.DispatchPID, printable(r.CommandRendered), r.ExitCode, output, printable(r.VerifyOutput), printable(r.ErrorSummary),
 		r.ReconciliationDisposition, printable(r.ReconciliationReason), r.ReconciliationActor, r.ReconciledAt,
-		r.UpdatedAt, r.ID, allowed, encoding,
+		r.UpdatedAt, r.ID, allowed, encoding, printable(r.TargetOutputContentType), boolInt(r.TargetOutputTruncated),
 	)
 	if err != nil {
 		return err
@@ -493,7 +499,7 @@ SELECT id, action_name, idempotency_key, input_json, input_hash, state, dispatch
        reconciliation_disposition, reconciliation_reason, reconciliation_actor, reconciled_at,
        retry_count, created_at, updated_at, tenant_id, principal_id, semantic_snapshot,
        attempt_deadline_at, total_deadline_at, heartbeat_timeout_ms, last_heartbeat_at,
-       target_output_encoding, dispatch_host
+       target_output_encoding, dispatch_host, target_output_content_type, target_output_truncated
 FROM runs`
 
 func scanPGRun(row pgx.Row) (*RunRecord, error) {
@@ -509,6 +515,7 @@ func scanPGRunRow(row pgx.Row) (*RunRecord, error) {
 	var r RunRecord
 	var inputJSON, encoding string
 	var exitCode sql.NullInt64
+	var truncated int
 	err := row.Scan(
 		&r.ID, &r.ActionName, &r.IdempotencyKey, &inputJSON, &r.InputHash, &r.State, &r.DispatchPID,
 		&r.DispatchOwner, &r.DispatchGeneration, &r.LeaseExpiresAt,
@@ -516,7 +523,7 @@ func scanPGRunRow(row pgx.Row) (*RunRecord, error) {
 		&r.ReconciliationDisposition, &r.ReconciliationReason, &r.ReconciliationActor, &r.ReconciledAt,
 		&r.RetryCount, &r.CreatedAt, &r.UpdatedAt, &r.TenantID, &r.PrincipalID, &r.SemanticSnapshot,
 		&r.AttemptDeadlineAt, &r.TotalDeadlineAt, &r.HeartbeatTimeoutMS, &r.LastHeartbeatAt,
-		&encoding, &r.DispatchHost,
+		&encoding, &r.DispatchHost, &r.TargetOutputContentType, &truncated,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
@@ -524,6 +531,7 @@ func scanPGRunRow(row pgx.Row) (*RunRecord, error) {
 	if err != nil {
 		return nil, err
 	}
+	r.TargetOutputTruncated = truncated != 0
 	if exitCode.Valid {
 		v := int(exitCode.Int64)
 		r.ExitCode = &v
@@ -652,10 +660,11 @@ func (p *PostgresStore) AutoReconcile(ctx context.Context, id *proof.Identity, r
 UPDATE runs SET state = 'RECONCILED',
     reconciliation_disposition = $1, reconciliation_reason = $2, reconciliation_actor = $3,
     reconciled_at = $4, updated_at = $5,
-    exit_code = $8, target_output = $9, target_output_encoding = $10, verify_output = $11
+    exit_code = $8, target_output = $9, target_output_encoding = $10, verify_output = $11,
+    target_output_content_type = $12, target_output_truncated = $13
 WHERE id = $6 AND state = 'UNCERTAIN' AND dispatch_generation = $7`,
 		r.ReconciliationDisposition, printable(r.ReconciliationReason), r.ReconciliationActor, r.ReconciledAt, r.UpdatedAt, r.ID, r.DispatchGeneration,
-		r.ExitCode, output, encoding, printable(r.VerifyOutput),
+		r.ExitCode, output, encoding, printable(r.VerifyOutput), printable(r.TargetOutputContentType), boolInt(r.TargetOutputTruncated),
 	)
 	if err != nil {
 		return false, err

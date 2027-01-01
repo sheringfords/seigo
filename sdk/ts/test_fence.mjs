@@ -122,4 +122,33 @@ function target(store) {
   for (const table of ["f; DROP TABLE x", "", "1a"]) assert.throws(() => fenceSchema(table));
 }
 
+// Signed ft2 fence token conformance vectors (both PEM and raw base64url keys).
+{
+  const fs = await import("node:fs");
+  const path = await import("node:path");
+  const { fileURLToPath } = await import("node:url");
+  const { FenceSignatureError, readFence } = await import("./seigo.mjs");
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const vec = JSON.parse(fs.readFileSync(path.resolve(here, "../../protocol/vectors/fence_signed.json"), "utf8"));
+  for (const key of [vec.public_key_pem, vec.public_key_b64url]) {
+    for (const c of vec.valid) {
+      const f = readFence(new Headers({ "x-seigo-fence-token": c.token, "idempotency-key": "k-1" }), c.resource, { publicKey: key });
+      if (f.resource !== c.resource || f.epoch !== BigInt(c.epoch) || f.version !== BigInt(c.version)) {
+        throw new Error(`valid vector mismatch: ${c.name}`);
+      }
+    }
+    for (const c of vec.invalid_signature) {
+      let failed = false;
+      try {
+        readFence(new Headers({ "x-seigo-fence-token": c.token, "idempotency-key": "k-1" }), c.resource, { publicKey: key });
+      } catch (err) {
+        if (err instanceof FenceSignatureError && err.status === 401 && err.code === "fence_signature_invalid") {
+          failed = true;
+        }
+      }
+      if (!failed) throw new Error(`expected FenceSignatureError for ${c.name}`);
+    }
+  }
+}
+
 console.log("PASS fence middleware (Node/TS)");

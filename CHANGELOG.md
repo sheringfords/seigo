@@ -4,9 +4,38 @@
 
 **Check these before you upgrade:**
 
-1. **The database gets schema version 25.** Upgrade all servers that share a database together. An older program refuses
-   the database afterwards, so make a backup first.
-2. **`seigo inference serve` no longer believes `fast_fenced` from everybody.** Set `SEIGO_PRIORITY_TOKEN` (at least 32
+1. **The database gets schema version 26.** Upgrade all servers that share a database together. An older program refuses
+   the database afterwards, so make a backup first. On PostgreSQL, index creation in migrations v11, v20, and v21 uses
+   `CREATE INDEX CONCURRENTLY` outside a transaction, and the v15 backfill runs in committed batches of 1,000 rows so
+   live writes stay unblocked.
+2. **Safe-by-default startup boundaries.**
+   - Default state directories now resolve to `$XDG_STATE_HOME/seigo` or `$HOME/.local/state/seigo` instead of inside
+     `.git` or the workspace. `seigo serve` refuses state directories inside `.git`, group- or world-writable directories,
+     or directories writable by `--agent-uid` unless `--unsafe-allow-shared-state-dir` or `--insecure-local-dev` is set.
+     The same holds for every directory above it, and for the links that lead to it.
+   - Listening on a non-loopback address without `--insecure-local-dev` now requires `--authority-checkpoint` unless
+     `--unsafe-no-authority-checkpoint` is passed.
+   - Approval holds now receive a finite 24-hour default deadline when `total_deadline` is unset.
+   - Brokered secrets refuse plaintext `http://` targets on non-loopback hosts at config load and at dispatch.
+3. **Response handling, read allowlists, bounds, and signed fence tokens.**
+   - A 2xx REST response that exceeds 4 MiB or fails mid-stream now settles as `REPORTED_SUCCESS` with `truncated: true`
+     and `X-Seigo-Truncated: true` instead of `UNCERTAIN`. Replays preserve the upstream `Content-Type` header.
+   - Proxy `GET`, `HEAD`, and `OPTIONS` requests honor `read_only_routes` and no longer bypass policy or approval
+     unconditionally. If a target has `read_only_routes` already, a policy that denies, or one that asks for approval,
+     list its reads too, for example `read_only_routes: ["GET /customers"]`. Otherwise they no longer go through on
+     their own.
+   - `/v1/events` caps concurrent subscribers (default 64, returning 429 when full), webhook alerts cap concurrent
+     delivery goroutines (default 64, logging and counting excess drops), and `seigo serve` sets a bounded 60s
+     `WriteTimeout` with per-request deadlines via `http.ResponseController`.
+   - Effects API and proxy fence tokens are now Ed25519-signed (`ft2.`) with the server key and verified across Go,
+     Python, and TypeScript SDKs so a spoofed epoch cannot lock out a resource.
+   - Shadow sessions delete temporary raw `pg_dump` files immediately after restore and masking. All copies of a session
+     are made of one closed, masked database on the same server, `seigo_base_<session>`, which is removed with the
+     session. It needs the room of one more copy. Strict production
+     mode refuses unlabelled shadow databases unless `allow_unmasked: true` is configured.
+   - Merkle CLI output writes through `atomicfile`. GitHub Actions workflows and container images are pinned by full
+     commit SHA and `@sha256:` digest, and `make repro-check` verifies deterministic builds.
+4. **`seigo inference serve` no longer believes `fast_fenced` from everybody.** Set `SEIGO_PRIORITY_TOKEN` (at least 32
    characters) and let the harness send it in `X-Seigo-Priority-Token`. Without it, such a turn gets the default
    priority. `human_approval_long`, which makes a turn wait longer, needs no token.
 3. **A server that is told to stop takes up to 30 seconds**, where it took 3. Calls in flight have `--drain-timeout`

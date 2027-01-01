@@ -6,6 +6,7 @@
 package protocol
 
 import (
+	"crypto/ed25519"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -129,16 +130,54 @@ type FenceToken struct {
 	ResourceKey string
 	Epoch       uint64
 	Version     uint64
+	// Signature is the canonical unpadded base64url Ed25519 signature for ft2
+	// tokens, or empty for unsigned ft1/legacy tokens.
+	Signature string
 }
 
-// fenceV1Prefix marks the structured fence-token encoding.
+// fenceV1Prefix marks the unsigned structured fence-token encoding.
 const fenceV1Prefix = "ft1."
 
-// String renders the structured v1 form
-// "ft1.<base64url(resource)>.<epoch>.<version>". The resource key is
-// base64url-encoded (alphabet without '.'), so no agent-chosen resource
-// string can be confused with the numeric fields.
+// fenceV2Prefix marks the Ed25519-signed fence-token encoding.
+const fenceV2Prefix = "ft2."
+
+// fenceV2Domain domain-separates signed fence tokens from other Seigo signatures.
+const fenceV2Domain = "seigo.fence.v2\x00"
+
+func (f FenceToken) v2Payload() string {
+	return fmt.Sprintf("%s%s.%d.%d", fenceV2Prefix, base64.RawURLEncoding.EncodeToString([]byte(f.ResourceKey)), f.Epoch, f.Version)
+}
+
+// Sign returns the signed v2 wire form "ft2.<b64url(resource)>.<epoch>.<version>.<b64url(sig)>".
+func (f FenceToken) Sign(priv ed25519.PrivateKey) string {
+	payload := f.v2Payload()
+	sig := ed25519.Sign(priv, []byte(fenceV2Domain+payload))
+	return payload + "." + base64.RawURLEncoding.EncodeToString(sig)
+}
+
+// Verify checks that f carries a valid Ed25519 signature made by pub.
+func (f FenceToken) Verify(pub ed25519.PublicKey) error {
+	if len(pub) != ed25519.PublicKeySize {
+		return fmt.Errorf("%w: invalid fence verification key", ErrInvalidHeader)
+	}
+	if f.Signature == "" {
+		return fmt.Errorf("%w: fence token is unsigned", ErrInvalidHeader)
+	}
+	sig, err := base64.RawURLEncoding.Strict().DecodeString(f.Signature)
+	if err != nil || len(sig) != ed25519.SignatureSize || base64.RawURLEncoding.EncodeToString(sig) != f.Signature {
+		return fmt.Errorf("%w: fence token signature is not canonical base64url", ErrInvalidHeader)
+	}
+	if !ed25519.Verify(pub, []byte(fenceV2Domain+f.v2Payload()), sig) {
+		return fmt.Errorf("%w: fence token signature verification failed", ErrInvalidHeader)
+	}
+	return nil
+}
+
+// String renders the structured wire form: ft2 when signed, ft1 when unsigned.
 func (f FenceToken) String() string {
+	if f.Signature != "" {
+		return f.v2Payload() + "." + f.Signature
+	}
 	return fmt.Sprintf("%s%s.%d.%d", fenceV1Prefix, base64.RawURLEncoding.EncodeToString([]byte(f.ResourceKey)), f.Epoch, f.Version)
 }
 
@@ -156,11 +195,30 @@ func parseCanonicalUint(s string) (uint64, error) {
 	return v, nil
 }
 
-// ParseFenceToken parses the structured v1 form, and (for compatibility
-// with pre-v1 servers) the legacy colon form, whose numeric fields are taken
-// from the right.
+// ParseFenceToken parses the signed v2 form, structured v1 form, and (for
+// compatibility with pre-v1 servers) the legacy colon form.
 func ParseFenceToken(s string) (FenceToken, error) {
 	s = strings.TrimSpace(s)
+	if rest, ok := strings.CutPrefix(s, fenceV2Prefix); ok {
+		parts := strings.Split(rest, ".")
+		if len(parts) != 4 {
+			return FenceToken{}, fmt.Errorf("%w: signed fence token must have 4 fields", ErrInvalidHeader)
+		}
+		res, err := base64.RawURLEncoding.Strict().DecodeString(parts[0])
+		if err != nil || len(res) == 0 || !utf8.Valid(res) || base64.RawURLEncoding.EncodeToString(res) != parts[0] {
+			return FenceToken{}, fmt.Errorf("%w: fence token resource is not canonical base64url", ErrInvalidHeader)
+		}
+		epoch, err1 := parseCanonicalUint(parts[1])
+		ver, err2 := parseCanonicalUint(parts[2])
+		if err1 != nil || err2 != nil {
+			return FenceToken{}, fmt.Errorf("%w: fence token epoch/version", ErrInvalidHeader)
+		}
+		sig, err := base64.RawURLEncoding.Strict().DecodeString(parts[3])
+		if err != nil || len(sig) != ed25519.SignatureSize || base64.RawURLEncoding.EncodeToString(sig) != parts[3] {
+			return FenceToken{}, fmt.Errorf("%w: fence token signature is not canonical base64url", ErrInvalidHeader)
+		}
+		return FenceToken{ResourceKey: string(res), Epoch: epoch, Version: ver, Signature: parts[3]}, nil
+	}
 	if rest, ok := strings.CutPrefix(s, fenceV1Prefix); ok {
 		parts := strings.Split(rest, ".")
 		if len(parts) != 3 {

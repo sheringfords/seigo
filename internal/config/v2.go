@@ -418,8 +418,15 @@ func (t v2Target) compile(where, name string, comp *compilation) (TargetConfig, 
 		return out, fmt.Errorf("designate.%s.url must be an http or https address without a user or password", comp.Templates[name])
 	}
 
-	// What the file says itself.
+	// What the file says itself. Mutating read_only_routes also enter allow_routes
+	// (which only accepts POST, PUT, PATCH, DELETE); GET/HEAD/OPTIONS are enforced
+	// directly via read_only_routes.
 	for _, r := range t.ReadOnlyRoutes {
+		m, _, _ := strings.Cut(strings.TrimSpace(r), " ")
+		switch strings.ToUpper(m) {
+		case "GET", "HEAD", "OPTIONS":
+			continue
+		}
 		r = strings.TrimSuffix(r, "/")
 		out.AllowRoutes = append(out.AllowRoutes, r, r+"/*")
 	}

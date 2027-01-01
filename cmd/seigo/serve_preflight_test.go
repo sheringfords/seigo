@@ -344,7 +344,9 @@ func TestServeTLSWithoutMTLS(t *testing.T) {
 	_, port, _ := net.SplitHostPort(freeAddr(t))
 	base := "https://127.0.0.1:" + port
 	// A flag for the agent's token, so that its warning is seen too.
+	checkpoint := filepath.Join(t.TempDir(), "checkpoint.json")
 	stop := startServe(t, bin, client, base, []string{"SEIGO_OPERATOR_TOKEN=canary-o"}, "--listen", "0.0.0.0:"+port, "--tls-cert", cert, "--tls-key", key,
+		"--authority-checkpoint", checkpoint, "--unsafe-allow-shared-state-dir",
 		"--agent-token", "canary-a", "--agent-uid", strconv.Itoa(os.Getuid()))
 	if code, body := ask(t, client, "GET", base+"/v1/runs", "canary-o"); code != 200 {
 		t.Errorf("an operator: %d %s", code, body)
@@ -396,7 +398,8 @@ func TestServeTrustUpstreamTLS(t *testing.T) {
 	bin := buildSeigo(t)
 	_, port, _ := net.SplitHostPort(freeAddr(t))
 	base := "http://127.0.0.1:" + port
-	stop := startServe(t, bin, http.DefaultClient, base, []string{"SEIGO_AGENT_TOKEN=a", "SEIGO_OPERATOR_TOKEN=o"}, "--listen", "0.0.0.0:"+port, "--trust-upstream-tls")
+	checkpoint := filepath.Join(t.TempDir(), "checkpoint.json")
+	stop := startServe(t, bin, http.DefaultClient, base, []string{"SEIGO_AGENT_TOKEN=a", "SEIGO_OPERATOR_TOKEN=o"}, "--listen", "0.0.0.0:"+port, "--trust-upstream-tls", "--authority-checkpoint", checkpoint)
 	forwarded := []string{"X-Forwarded-For", "127.0.0.1", "X-Forwarded-Proto", "https", "X-Forwarded-User", "operator", "X-Forwarded-Client-Cert", "URI=spiffe://x/operator", "Forwarded", "for=127.0.0.1;proto=https"}
 	if code, body := ask(t, http.DefaultClient, "GET", base+"/v1/runs", "", forwarded...); code != 401 {
 		t.Errorf("no token: %d %s", code, body)

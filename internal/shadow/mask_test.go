@@ -416,7 +416,8 @@ func TestShadowMaskingFailsClosedPostgres(t *testing.T) {
 func TestShadowManagedPostgres(t *testing.T) {
 	root := openCluster(t)
 	const name = "seigo_shadow_managed"
-	root.drops("DROP DATABASE IF EXISTS "+name+" WITH (FORCE)", "DROP ROLE IF EXISTS "+name, "DROP DATABASE IF EXISTS managedprod WITH (FORCE)", "DROP DATABASE IF EXISTS neighbor WITH (FORCE)",
+	root.drops("DROP DATABASE IF EXISTS seigo_base_managed WITH (FORCE)", "DROP ROLE IF EXISTS seigo_base_managed",
+		"DROP DATABASE IF EXISTS "+name+" WITH (FORCE)", "DROP ROLE IF EXISTS "+name, "DROP DATABASE IF EXISTS managedprod WITH (FORCE)", "DROP DATABASE IF EXISTS neighbor WITH (FORCE)",
 		"DROP ROLE IF EXISTS managed_owner")
 	// No superuser, as on a managed server.
 	root.run("CREATE ROLE managed_owner LOGIN CREATEDB CREATEROLE PASSWORD 'pw'", "CREATE DATABASE managedprod OWNER managed_owner", "CREATE DATABASE neighbor")
@@ -427,14 +428,15 @@ func TestShadowManagedPostgres(t *testing.T) {
 	t.Setenv("MANAGED_DSN", root.address("managed_owner", "pw", "managedprod"))
 	create := func(mode string) (*DBBranch, error) {
 		t.Helper()
-		p, err := openBranches(&config.ShadowDatabase{Driver: "postgres", DSNEnv: "MANAGED_DSN", PGBinDir: os.Getenv("SEIGO_SHADOW_PG_BIN"), IsolationMode: mode}, filepath.Join(t.TempDir(), "snapshot"))
+		p, err := openBranches(&config.ShadowDatabase{Driver: "postgres", DSNEnv: "MANAGED_DSN", PGBinDir: os.Getenv("SEIGO_SHADOW_PG_BIN"), IsolationMode: mode}, filepath.Join(t.TempDir(), "snapshot"), "seigo_base_managed")
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := p.Prepare(t.Context()); err != nil {
-			t.Fatal(err)
+		base, err := p.Prepare(t.Context()) // its database has a login too, so this may refuse already
+		if err != nil {
+			return nil, err
 		}
-		return p.Create(t.Context(), name, BranchBase{})
+		return p.Create(t.Context(), name, base)
 	}
 	refused := func(mode, why string) {
 		t.Helper()

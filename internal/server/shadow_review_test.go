@@ -416,7 +416,7 @@ func TestShadowPostgresPrivileges(t *testing.T) {
 		t.Fatal("not cleaned up")
 	}
 	var left int
-	if err := root.QueryRow("SELECT (SELECT count(*) FROM pg_database WHERE datname ~ '^seigo_(shadow|verify)_') + (SELECT count(*) FROM pg_roles WHERE rolname ~ '^seigo_(shadow|verify)_')").Scan(&left); err != nil || left != 0 {
+	if err := root.QueryRow("SELECT (SELECT count(*) FROM pg_database WHERE datname ~ '^seigo_(shadow|verify|base)_') + (SELECT count(*) FROM pg_roles WHERE rolname ~ '^seigo_(shadow|verify|base)_')").Scan(&left); err != nil || left != 0 {
 		t.Fatalf("%d databases and roles left behind, %v", left, err)
 	}
 }
