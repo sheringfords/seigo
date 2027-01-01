@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sheringfords/seigo/internal/server"
 	"github.com/sheringfords/seigo/internal/store"
 )
 
@@ -56,7 +57,6 @@ func newSlowTarget(t *testing.T, at killPoint, knowsKeys bool) *slowTarget {
 			if err != nil {
 				return
 			}
-			_ = c.(*net.TCPConn).SetReadBuffer(4096) // so the sender has to wait for us
 			conns.Go(func() { s.serve(c) })
 		}
 	})
@@ -157,8 +157,10 @@ func killMidSend(t *testing.T, bin string, at killPoint, knowsKeys bool, db stri
 	to.mu.Unlock()
 
 	// More than the buffers of both sockets take, so the sender is still writing when
-	// the target has read the first thousand bytes.
-	body := `{"memo":"` + strings.Repeat("x", 3<<20) + `"}`
+	// the target has read the first thousand bytes. Do not make the buffers smaller
+	// instead: a segment on the loopback of Linux has 64 KiB, and with a smaller window
+	// the rest of the body takes longer than the call may.
+	body := `{"memo":"` + strings.Repeat("x", int(server.DefaultMaxBodyBytes)-1024) + `"}`
 	send := func() (int, []byte, error) {
 		req, err := http.NewRequest("POST", s.url+"/proxy/pay/charge", strings.NewReader(body))
 		if err != nil {
