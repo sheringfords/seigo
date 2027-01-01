@@ -1,12 +1,15 @@
 ---
 name: seigo
-description: Send writes to APIs, MCP tools and commands through Seigo, so that none happens twice and each leaves signed evidence. Use it to install Seigo in a project, wire a target, send a write with an intent key, verify a record offline, or settle a run whose outcome is UNCERTAIN.
+description: Send writes to APIs, MCP tools and commands through Seigo. It does not blindly repeat a write under the same intent key, and each write leaves signed evidence. Use it to install Seigo in a project, wire a target, send a write with an intent key, verify a record offline, or settle a run whose outcome is UNCERTAIN.
 ---
 
 # Seigo for coding agents
 
-Seigo stands between you and production. It records a write under a key before it sends it. A repeat with the same key is
-answered from the record. A test runs every command on this page with the real program.
+Seigo stands between you and production. It records a write under a key before it sends it. Once the outcome is
+known, a repeat with the same key is answered from the record. Seigo controls what it sends. That an effect happens exactly once
+needs a target that honors the key, or a probe that tells the truth.
+
+A test runs every command on this page with the real program.
 
 ## Rules
 

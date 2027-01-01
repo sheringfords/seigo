@@ -24,6 +24,10 @@ import (
 
 const skillFile = "../../SKILL.md"
 
+// autoExits has the exit code of seigo reconcile --auto for each code, and for no code.
+// TestPrimaryCommandsSpeakJSON gets each of them from the real program.
+var autoExits = map[string]int{"": 0, codeTooEarly: 1, codeNotUncertain: 1, codeNoProbe: 1, codeInconclusive: 3}
+
 var skillBlock = regexp.MustCompile("(?s)```(yaml|bash)\n(.*?)```")
 
 func skillText(t *testing.T) (text string, yaml, bash []string) {
@@ -123,15 +127,26 @@ func TestSkillNamesWhatExists(t *testing.T) {
 			}
 		}
 	}
-	codes := 0
-	for _, row := range regexp.MustCompile("(?m)^\\| \\d \\| `([a-z_]+)` \\|").FindAllStringSubmatch(text, -1) {
-		codes++
-		if !slices.Contains([]string{codeTooEarly, codeNotUncertain, codeNoProbe, codeInconclusive}, row[1]) {
-			t.Errorf("reconcile --auto has no code %s", row[1])
+	if directives != 8 {
+		t.Errorf("found %d directives", directives)
+	}
+	_, table, _ := strings.Cut(text, "\n| Exit code | `code` | Do this |\n| :--- | :--- | :--- |\n")
+	table, _, _ = strings.Cut(table, "\n\n")
+	var exits, want []string
+	for _, row := range strings.Split(table, "\n") {
+		if cells := strings.Split(row, "|"); len(cells) == 5 {
+			exits = append(exits, strings.TrimSpace(cells[1])+" "+strings.Trim(cells[2], " `"))
+		} else {
+			t.Errorf("no row of the table of exit codes: %q", row)
 		}
 	}
-	if directives != 8 || codes != 4 {
-		t.Errorf("found %d directives and %d codes", directives, codes)
+	for code, exit := range autoExits {
+		want = append(want, fmt.Sprintf("%d %s", exit, code))
+	}
+	slices.Sort(exits)
+	slices.Sort(want)
+	if !slices.Equal(exits, want) {
+		t.Errorf("the page has the exit codes\n%q\nand seigo reconcile --auto\n%q", exits, want)
 	}
 	// What the page lets an agent run neither makes nor names an operator token, and
 	// decides nothing that a person decides.

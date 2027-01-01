@@ -166,8 +166,8 @@ func TestPrimaryCommandsSpeakJSON(t *testing.T) {
 		{args: "reconcile " + lost, exit: 2, code: codeMissing, missing: "--disposition --reason", by: byAgent, next: "seigo reconcile --auto " + lost + " --json"},
 		{args: "reconcile " + lost + " --disposition failed", exit: 2, code: codeMissing, missing: "--reason", by: byAgent, next: "--auto"},
 		{args: "reconcile " + lost + " --auto --reason x", exit: 2, code: codeUsage, by: byAgent, next: "seigo help reconcile"},
-		{args: "reconcile --auto " + breaks, exit: 1, code: codeNoProbe, by: byPerson, next: "--disposition"},
-		{args: "reconcile --auto " + paid, exit: 1, code: codeNotUncertain, by: byAgent, next: "seigo status " + paid},
+		{args: "reconcile --auto " + breaks, exit: autoExits[codeNoProbe], code: codeNoProbe, by: byPerson, next: "--disposition"},
+		{args: "reconcile --auto " + paid, exit: autoExits[codeNotUncertain], code: codeNotUncertain, by: byAgent, next: "seigo status " + paid},
 		{args: "verify proof.json --key " + key},
 		{args: "verify proof.json"},
 		{args: "verify " + paid},
@@ -227,16 +227,16 @@ func TestPrimaryCommandsSpeakJSON(t *testing.T) {
 	}
 
 	// The probe of a lost run: it cannot tell, it is too early, and then it can tell.
-	if code, p, _ := s.json("reconcile", "--auto", lost); code != 3 || p.Code != codeInconclusive || p.NextAction.By != byPerson || p.Run == nil || p.Run.State != store.StateUncertain {
+	if code, p, _ := s.json("reconcile", "--auto", lost); code != autoExits[codeInconclusive] || p.Code != codeInconclusive || p.NextAction.By != byPerson || p.Run == nil || p.Run.State != store.StateUncertain {
 		t.Errorf("exit %d, %+v", code, p)
 	}
 	write("verdict", "4") // the target says that there is nothing
 	later := id(3, "run", "lost", "--key", "l2")
-	if code, p, _ := s.json("reconcile", "--auto", later); code != 1 || p.Code != codeTooEarly || p.RetryAfterMS <= 0 || p.RetryAfterMS > 10_000 || p.NextAction.By != byAgent {
+	if code, p, _ := s.json("reconcile", "--auto", later); code != autoExits[codeTooEarly] || p.Code != codeTooEarly || p.RetryAfterMS <= 0 || p.RetryAfterMS > 10_000 || p.NextAction.By != byAgent {
 		t.Errorf("exit %d, %+v", code, p)
 	}
 	write("found", "")
-	if got := id(0, "reconcile", "--auto", lost); got != lost {
+	if got := id(autoExits[""], "reconcile", "--auto", lost); got != lost {
 		t.Errorf("settled %s", got)
 	}
 	if code, _, all := s.json("deny", "run_held", "--reason", "no"); code != 0 || all["sent"] != false || all["state"] != store.StateFailed {
