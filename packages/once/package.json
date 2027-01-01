@@ -1,0 +1,31 @@
+{
+  "name": "seigo-once",
+  "version": "0.1.0",
+  "description": "Send a write once from Node.js, with one table in your own PostgreSQL. No server, no dependencies.",
+  "keywords": ["idempotency", "postgres", "postgresql", "once", "retry", "exactly-once"],
+  "homepage": "https://github.com/sheringfords/seigo/tree/main/packages/once#readme",
+  "bugs": "https://github.com/sheringfords/seigo/issues",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/sheringfords/seigo.git",
+    "directory": "packages/once"
+  },
+  "license": "(Apache-2.0 OR MIT)",
+  "type": "module",
+  "sideEffects": false,
+  "engines": { "node": ">=20" },
+  "main": "./index.mjs",
+  "types": "./index.d.mts",
+  "exports": {
+    ".": {
+      "types": "./index.d.mts",
+      "default": "./index.mjs"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": ["index.mjs", "index.d.mts", "demo.mjs", "LICENSE-APACHE", "LICENSE-MIT"],
+  "scripts": {
+    "check": "npx --yes --package typescript@5.9.3 tsc -p tsconfig.json",
+    "test": "node --test test/once.test.mjs test/package.test.mjs"
+  }
+}
