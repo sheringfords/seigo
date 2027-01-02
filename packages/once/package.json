@@ -2,7 +2,12 @@
   "name": "seigo-once",
   "version": "0.1.0",
   "description": "Send a write once from Node.js, with one table in your own PostgreSQL. No server, no dependencies.",
-  "keywords": ["idempotency", "postgres", "postgresql", "once", "retry", "exactly-once"],
+  "author": "Wira Mahendra <wiramahendra@proton.me>",
+  "keywords": ["idempotency", "postgres", "postgresql", "once", "retry", "at-most-once"],
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  },
   "homepage": "https://github.com/sheringfords/seigo/tree/main/packages/once#readme",
   "bugs": "https://github.com/sheringfords/seigo/issues",
   "repository": {

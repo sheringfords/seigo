@@ -7,7 +7,7 @@ An agent or a job sends a mail, and the answer gets lost. Did the mail go out? A
 
 ## Start
 
-You need Node.js 20 or newer and PostgreSQL 14 or newer. The types need TypeScript 5.4 or newer.
+You need Node.js 20 or newer (20.19+ for CommonJS `require`, or `await import("seigo-once")` on 20.0 to 20.18) and PostgreSQL 14 or newer. The types need TypeScript 5.4 or newer with `moduleResolution` set to `node16`, `nodenext`, or `bundler`.
 
 ```bash
 npm install seigo-once pg
@@ -32,11 +32,11 @@ const mail = await once(pool, {
 });
 ```
 
-To see a lost answer, run the [demo](https://github.com/sheringfords/seigo/blob/main/examples/seigo-once-demo.mjs) in the same folder. It sends a mail to an API on your machine, without `once` and with it. It uses a table of its own and deletes it.
+To see a lost answer, run the [demo](https://github.com/sheringfords/seigo/blob/main/examples/seigo-once-demo.mjs) in the same folder. It sends a mail to an API on your machine, without `once` and with it. It uses a table of its own and deletes it. If you do not have PostgreSQL running locally, start a throwaway container first (`docker run --rm -p 5432:5432 -e POSTGRES_PASSWORD=postgres postgres:18`):
 
 ```bash
 curl -fsSLO https://raw.githubusercontent.com/sheringfords/seigo/main/examples/seigo-once-demo.mjs
-DATABASE_URL=postgres://... node seigo-once-demo.mjs
+DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5432/postgres node seigo-once-demo.mjs
 ```
 
 ## What a call does
@@ -91,7 +91,7 @@ const db = drizzle.$client;                                                     
 const db = { query: async (text, params) => ({ rows: await prisma.$queryRawUnsafe(text, ...params) }) };  // Prisma
 ```
 
-Each statement must be committed when `query` returns. In an open transaction a crash would take the row away, so `once` refuses to send there (`IN_TRANSACTION`).
+Each statement must be committed when `query` returns. Pass a `Pool` or an idle `Client`, not a `Client` inside `BEGIN ... COMMIT`: in an open transaction a crash would take the row away, so `once` refuses to send there (`IN_TRANSACTION`).
 Your row security and session settings apply. A `query` that wraps each statement in a transaction of its own works.
 
 ## Options and errors
