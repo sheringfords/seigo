@@ -250,9 +250,18 @@ describe("once", () => {
 
   test("a claim that took longer than its lease sends nothing", async () => {
     const key = newKey("slow");
-    const slow = { query: async (sql, params) => { const answer = await db.query(sql, params); if (sql.startsWith("INSERT")) await sleep(60); return answer; } };
+    const slow = { query: async (sql, params) => { const answer = await db.query(sql, params); if (/\bINSERT\b/.test(sql)) await sleep(60); return answer; } };
     await assert.rejects(once(slow, { key, table, leaseMs: 50, do: never }), { code: "NOT_STARTED" });
     assert.equal(await once(db, { key, table, do: () => 1 }), 1);
+  });
+
+  test("replaying a saved key takes one database round trip", async () => {
+    const key = newKey("replay-1rtt");
+    assert.deepEqual(await once(db, { key, table, do: () => ({ ok: true }) }), { ok: true });
+    let queries = 0;
+    const counted = { query: (sql, params) => { queries++; return db.query(sql, params); } };
+    assert.deepEqual(await once(counted, { key, table, do: never }), { ok: true });
+    assert.equal(queries, 1);
   });
 });
 
