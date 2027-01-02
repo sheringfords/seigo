@@ -111,6 +111,10 @@ jobs:
           npm run check
           npm test
           npm pack --dry-run
+      - name: External-Effect Fault Lab (#21) on real PostgreSQL
+        env:
+          SEIGO_ONCE_PG_DSN: postgres://postgres:postgres@127.0.0.1:5432/seigo_test
+        run: node --test tools/fault-lab/lab.test.mjs
       - name: gofmt
         run: |
           unformatted="$(gofmt -l .)"
