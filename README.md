@@ -45,7 +45,7 @@ Each mode works on its own. Start with `seigo-once` if your own code calls the A
 
 ## seigo-once (Node.js library)
 
-Under 600 lines of TypeScript/ESM with zero runtime dependencies. It requires Node.js 20+ and PostgreSQL 14+, and works with `pg`, `postgres.js`, Drizzle, and Prisma.
+Under 600 lines of ESM JavaScript and TypeScript declarations with zero runtime dependencies. It requires Node.js 20+ and PostgreSQL 14+, and works with `pg`, `postgres.js`, Drizzle, and Prisma.
 
 Until `seigo-once` is published to npm, install it from a local clone and run the lost-reply demo:
 
