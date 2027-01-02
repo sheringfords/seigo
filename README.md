@@ -1,12 +1,15 @@
 # Seigo
 
-**Stop your agent from sending the same email, payment or other write twice** after a timeout, a crash or a restart. It uses the PostgreSQL that you already have.
+**Stop AI agents and background jobs from sending the same email, payment, or API write twice** after a timeout, crash, or restart.
 
 [![CI](https://github.com/sheringfords/seigo/actions/workflows/ci.yml/badge.svg)](https://github.com/sheringfords/seigo/actions/workflows/ci.yml)
 [![TLC](https://github.com/sheringfords/seigo/actions/workflows/tlc.yml/badge.svg)](https://github.com/sheringfords/seigo/actions/workflows/tlc.yml)
 [![License](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 
-An agent sends an email, and the connection drops before the answer arrives. Did it go out? A blind retry can send it twice.
+When an agent sends a write and the connection drops before the reply arrives, a blind retry can execute the write a second time. Seigo prevents blind retries in two ways:
+
+1. **[`seigo-once`](#seigo-once-nodejs-library):** a lightweight Node.js/TypeScript library backed by one table in your existing PostgreSQL database.
+2. **[`seigo serve`](#seigo-serve-go-gateway):** a standalone Go gateway for untrusted agents, adding credential isolation, policy rules, human approvals, and signed audit receipts.
 
 ```js
 import pg from "pg";
@@ -25,23 +28,26 @@ const mail = await once(pool, {
 });
 ```
 
-`once` commits a row to your database before it sends. A repeat gets the saved result. After a lost answer or a crash, `once` asks `find` and does not send again.
-If `find` does not see the email, the write is held for a person, because a request can arrive late.
+Before calling `do`, `once` commits a row for `key` in PostgreSQL. On a repeat, it returns the saved result. After a crash or lost reply, `once` calls `find` instead of sending again. If `find` cannot confirm the write, Seigo holds it as unknown for a human to settle, because a delayed request may still land.
 
-## Two ways to use it
+> `seigo-once` is not published on npm yet. See [below](#seigo-once-nodejs-library) to install it from this repository.
 
-| | [`seigo-once`](#seigo-once-a-library) | [`seigo serve`](#seigo-serve-a-gateway) |
+## Choose a mode
+
+Each mode works on its own. Start with `seigo-once` if your own code calls the API directly. Use `seigo serve` when you want a policy and credential boundary in front of an agent.
+
+| | [`seigo-once`](#seigo-once-nodejs-library) | [`seigo serve`](#seigo-serve-go-gateway) |
 | :--- | :--- | :--- |
-| What it is | A library for Node.js | A server between your agents and your APIs |
-| Use it if | Your own code sends the write | You do not trust the agent with the credential |
-| Needs | One table in your PostgreSQL | One Go program. It keeps its records in a file, or in PostgreSQL |
-| Gives you | No blind repeats | That, and also policy, approvals, credentials that agents never see, and signed records |
+| What it is | Node.js/TypeScript library | Standalone Go proxy for REST and MCP |
+| Best for | Your own app or agent code | Sandboxed or untrusted agents (Claude Code, Codex, Cursor) |
+| Infrastructure | One table in your existing PostgreSQL | One Go binary (SQLite or PostgreSQL) |
+| Capabilities | Safe retries and unknown-write tracking | Safe retries, secret isolation, policy rules, approvals, and signed receipts |
 
-Start with the library. The two do not need each other.
+## seigo-once (Node.js library)
 
-## seigo-once, a library
+Under 600 lines of TypeScript/ESM with zero runtime dependencies. It requires Node.js 20+ and PostgreSQL 14+, and works with `pg`, `postgres.js`, Drizzle, and Prisma.
 
-It has one table, no server and no dependencies, in under 600 lines of code. It works with `pg`, `postgres.js`, Drizzle and Prisma. See the lost answer on your machine, with Node.js 20 and any PostgreSQL 14 or newer:
+Until `seigo-once` is published to npm, install it from a local clone and run the lost-reply demo:
 
 ```bash
 git clone --depth 1 https://github.com/sheringfords/seigo
@@ -51,7 +57,7 @@ cp ../seigo/examples/seigo-once-demo.mjs .
 DATABASE_URL=postgres://... node seigo-once-demo.mjs
 ```
 
-The demo sends to a mail API on your machine that has no idempotency keys, and loses its first answer:
+The demo calls a local mock mail API with no idempotency keys and drops the first reply after the server accepts the mail:
 
 ```text
 Without seigo-once
@@ -65,30 +71,29 @@ With seigo-once
   mails delivered: 1
 ```
 
-The package is not on npm yet, so install it from a clone as above. [Its README](packages/once/README.md) has every option and error, and says what it does not do.
+See [packages/once/README.md](packages/once/README.md) for all options, error types, database adapters, and limits.
 
-## seigo serve, a gateway
+## seigo serve (Go gateway)
 
-Use it for agents that you do not trust, such as ones in a sandbox. The gateway holds the credentials, and each write passes your policy. A large one waits for a person, and every step is signed.
+Use `seigo serve` when an agent should never see your API credentials. The gateway holds the secrets, checks every write against your policy rules, pauses high-risk writes for human approval, and signs every event into an auditable receipt.
 
 ```bash
 go install github.com/sheringfords/seigo/cmd/seigo@latest
 ```
 
-- **Without Go:** each [release](https://github.com/sheringfords/seigo/releases) has binaries for macOS and Linux with checksums and build attestations. [Check what you download](SECURITY.md#check-a-release).
-- **In a container:** `docker build -t seigo .` in a clone, or use [docker-compose.yml](docker-compose.yml). No image is published yet.
+- **Prebuilt binaries:** download macOS and Linux binaries with checksums and build attestations from [GitHub Releases](https://github.com/sheringfords/seigo/releases) ([verification steps](SECURITY.md#check-a-release)).
+- **Docker:** run `docker build -t seigo .` from a clone, or use [docker-compose.yml](docker-compose.yml). No container image is published yet.
 
-Look at it, then connect Claude Code in your project:
+Try the interactive demo, or wire Seigo into Claude Code in your project:
 
 ```bash
 seigo up --demo                                    # no account, no Docker, nothing left behind
 seigo init --harness claude --write && seigo up    # in your project
 ```
 
-`seigo init` writes `seigo.yaml` and `.mcp.json`. The first `seigo up` makes one token for the agent and one for you, and prints the line that gives the agent its own.
-Put your API or MCP server into `seigo.yaml` under `targets:`, or run `seigo example-target` for a harmless one. An agent reaches only the targets that `seigo.yaml` grants to it.
+`seigo init` writes `seigo.yaml` and `.mcp.json`. On first run, `seigo up` creates separate tokens for the agent and the operator, and prints the export command for the agent token. Add your API or MCP server under `targets:` in `seigo.yaml`, or run `seigo example-target` for a local test target. Agents can reach only targets granted in `seigo.yaml`.
 
-Decide about what waits, and check the record:
+Review pending approvals and verify the signed receipt as an operator:
 
 ```bash
 export SEIGO_SERVER=http://127.0.0.1:7700 SEIGO_TOKEN=<operator token>
@@ -97,56 +102,57 @@ seigo approve <id>
 seigo verify <id>
 ```
 
-- **Another harness:** [recipes](docs/adapters/harness-recipes.md) for Codex, Cursor, T3 Code, Devin and others.
-- **Let your agent set it up:** tell it "Read https://raw.githubusercontent.com/sheringfords/seigo/main/SKILL.md and set up Seigo in this project." For production it follows [PLAYBOOK.md](PLAYBOOK.md).
-- **Production:** run Seigo as another OS user than the agent ([operations](docs/operations.md)).
+- **Other coding agents:** see [harness recipes](docs/adapters/harness-recipes.md) for Codex, Cursor, T3 Code, Devin, and others.
+- **Agent-driven setup:** tell your agent: `"Read https://raw.githubusercontent.com/sheringfords/seigo/main/SKILL.md and set up Seigo in this project."` For production rollouts, follow [PLAYBOOK.md](PLAYBOOK.md).
+- **Production:** run Seigo under a separate OS user from the agent ([operations guide](docs/operations.md)).
 
 ## What Seigo guarantees
 
-**Seigo controls what it sends, not what the target does.** That an effect happens exactly once also needs a target that honors the key, or a `find` or probe that tells the truth.
+**Seigo controls what gets sent, not what the remote target does.** Achieving an exactly-once effect also requires either a target that honors idempotency keys or a `find` check / probe that accurately reports prior writes.
 
-| Path | What Seigo does | What it needs from you or the target |
+| Path | What Seigo enforces | What the target or caller must provide |
 | :--- | :--- | :--- |
-| `once` in `seigo-once` | Runs `do` at most once for each key in one table, unless `do` says that nothing was sent | A `find` that tells the truth, and a database that keeps what it committed |
-| Gateway, REST: `/proxy/<target>/...` | Sends a call at most once for each key in one store. Only two settings allow another send under the same key: `effect: idempotent`, and `allow_timed_absent_retry` after a probe found nothing | That the effect happens exactly once needs a target that honors `Idempotency-Key`, within the time that it remembers keys, or a probe driver that tells the truth |
-| Gateway, MCP: `/mcp/<target>` | The same. A server on stdio sees no header | For `effect: idempotent` the tool takes the key as part of the call, and you declare that with `mcp_idempotency: {supported: true}` |
-| [Effects API](docs/effects-api.md) and `Do` in the SDKs | Gives one claim at a time and records what the worker reports | Seigo enforces nothing here while the worker holds the credential of the target |
+| `seigo-once` library | Runs `do` at most once per key in the table, unless `do` reports that nothing was sent | An accurate `find` function and durable PostgreSQL commits |
+| Go gateway (REST proxy) | Sends a call at most once per key in the store. Retries under the same key happen only if the target is marked idempotent or if a probe confirms absence and timed-absent retry is enabled | A target that honors `Idempotency-Key` within its retention window, or an accurate probe driver |
+| Go gateway (MCP proxy) | Same at-most-once rule (stdio MCP servers do not receive HTTP headers) | For idempotent tools, the tool must accept the key in its arguments and declare `mcp_idempotency: {supported: true}` |
+| [Effects API](docs/effects-api.md) and SDKs | Grants one lease at a time and records the outcome reported by the worker | Seigo cannot block direct calls if the worker holds the target credential |
 
-## How it is verified
+## Verification
 
-These are about the gateway. `seigo-once` has [its own tests](docs/conformance/evidence-v1.0.md#246-seigo-once-one-table-in-the-applications-postgresql-issue-76) on a real PostgreSQL, with processes that are killed in the middle of a send.
+- **`seigo-once`:** tested against real PostgreSQL with `SIGKILL` crashes mid-request and 20 concurrent callers ([evidence](docs/conformance/evidence-v1.0.md#246-seigo-once-one-table-in-the-applications-postgresql-issue-76)).
+- **Go gateway:** verified with TLA+ model checking, deterministic crash simulation, and mutation testing:
 
-| Method | Result | What is modeled, and what is assumed |
+| Method | Scope and result | Assumptions and limits |
 | :--- | :--- | :--- |
-| TLA+ model checking | 11,374,825 states of the kernel model, 0 violations | Modeled: 2 runs, 2 workers, 1 retry, crashes, lost and late answers. Assumed: the store commits all or nothing, and probes and declared targets keep their word. TLC has not run on the [latest changes](docs/conformance/evidence-v1.0.md#242-intent-keys-errors-of-targets-and-decisions-about-what-was-seen) |
-| Crash simulation | 5,000 schedules, 0 violations | Modeled: stops at commits of SQLite, a network that loses and delays, swarms. Assumed: the disk keeps what it confirmed. [Other runs](docs/conformance/evidence-v1.0.md#243-pruning-alerts-and-targets-that-fail) have failing targets and false probes |
-| Mutation tests | 1,556 deliberate bugs, each caught by a test | It shows that the tests notice these bugs, and no others |
+| TLA+ model checking | 11,374,825 states explored, 0 invariant violations | Models 2 runs, 2 workers, 1 retry, crashes, and lost or delayed replies. Assumes atomic store commits and truthful probes. TLC has not yet re-run on the [latest changes](docs/conformance/evidence-v1.0.md#242-intent-keys-errors-of-targets-and-decisions-about-what-was-seen) |
+| Crash simulation | 5,000 schedules, 0 violations | Simulates crashes at SQLite commits, packet drops, delays, and concurrent workers. Assumes durable disk flushes. [Additional suites](docs/conformance/evidence-v1.0.md#243-pruning-alerts-and-targets-that-fail) test failing targets and false probes |
+| Mutation testing | 1,556 injected bugs, all caught by tests | Measures test sensitivity to these specific mutations, not formal completeness |
 
-The models prove neither larger systems nor the Go code. [The evidence file](docs/conformance/evidence-v1.0.md) names every test and what it does not cover.
+Models do not prove larger topologies or the Go implementation itself. See [evidence-v1.0.md](docs/conformance/evidence-v1.0.md) for full test coverage and known gaps.
 
 ```bash
-make sim    # the crash simulation
-make race   # every test, with the race detector
+make sim    # run deterministic crash simulation
+make race   # run full Go test suite with -race
 ```
 
-## Boundaries of the gateway
+## Gateway security boundaries
 
-- **Trust:** the server, its store and its key are the trust boundary. An agent with a shell on that host, or with a credential of its own, goes around Seigo.
-- **Scope:** Seigo governs what passes through `seigo serve`. Writes are refused by default. Reads need a token and a grant, and no policy.
-- **Proof:** crash safety is tested for killed processes, not for power loss. A stolen key can rewrite history unless you [anchor the log](docs/keys-and-anchors.md).
+- **Trust boundary:** the gateway process, its database, and its signing key. An agent with shell access on the gateway host or its own API credentials can bypass Seigo.
+- **Scope:** Seigo governs only traffic routed through `seigo serve`. Writes are denied by default; reads require a valid token and target grant.
+- **Durability and audit:** crash safety is tested against abrupt process termination (`SIGKILL`), not power loss or disk corruption. A stolen signing key can forge history unless you [anchor the log](docs/keys-and-anchors.md).
 
-[The security model](docs/security-model.md) has the details, and says [what is hardened and what is experimental](docs/security-model.md#what-is-hardened-and-what-is-experimental).
+See the [security model](docs/security-model.md) for details, including [what is hardened and what is experimental](docs/security-model.md#what-is-hardened-and-what-is-experimental).
 
 ## Documentation
 
-| | |
+| Guide | Covers |
 | :--- | :--- |
-| [seigo-once](packages/once/README.md) | The library: options, errors, other database clients, writes that nobody can settle |
-| [CLI](docs/cli.md) · [seigo.yaml](docs/config-v2.md) · [Agent skill](SKILL.md) · [Playbook](PLAYBOOK.md) | The gateway: every command, the configuration, and the setup steps for an agent and its operator |
-| [Operations](docs/operations.md) · [Keys and anchors](docs/keys-and-anchors.md) | Start, stop, backup, restore, several servers, signing keys |
-| [Advanced features](docs/advanced.md) | Rehearsals on copies of production, files that prove what happened, adapters, RFCs |
-| [Security policy](SECURITY.md) · [Roadmap](docs/roadmap.md) · [Changelog](CHANGELOG.md) | Reports, plans and changes |
+| [seigo-once](packages/once/README.md) | Library options, error types, database clients, and settling unknown writes |
+| [CLI](docs/cli.md) · [seigo.yaml](docs/config-v2.md) · [Agent skill](SKILL.md) · [Playbook](PLAYBOOK.md) | Gateway commands, configuration reference, and setup steps for agents and operators |
+| [Operations](docs/operations.md) · [Keys and anchors](docs/keys-and-anchors.md) | Deployment, backups, multi-server setups, and signing keys |
+| [Advanced features](docs/advanced.md) | Shadow production rehearsals, offline witness verification, adapters, and RFCs |
+| [Security policy](SECURITY.md) · [Roadmap](docs/roadmap.md) · [Changelog](CHANGELOG.md) | Vulnerability reporting, roadmap, and release history |
 
 ## License
 
-[Apache-2.0](LICENSE). You can use Seigo under the [MIT license](docs/LICENSE-MIT) instead, if you prefer.
+Dual-licensed under [Apache-2.0](LICENSE) or [MIT](docs/LICENSE-MIT), at your option.

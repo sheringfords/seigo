@@ -66,7 +66,7 @@ func TestREADMEQuickstart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, section, ok := strings.Cut(string(raw), "\n## seigo serve, a gateway\n")
+	_, section, ok := strings.Cut(string(raw), "\n## seigo serve (Go gateway)\n")
 	section, _, _ = strings.Cut(section, "\n## ")
 	var blocks []string
 	for _, b := range regexp.MustCompile("(?s)```bash\n(.*?)```").FindAllStringSubmatch(section, -1) {
