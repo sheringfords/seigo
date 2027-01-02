@@ -1,21 +1,12 @@
 // Sends a write once, with one table in the application's own PostgreSQL.
-//
-// A row goes through these states:
-//
-//   pending    a caller has the lease and sends, or has crashed
-//   unknown    the write may have happened, and nothing sends it again
-//   not_sent   do() said that nothing left, so the next caller may send
-//   succeeded  final, with the result
-//   failed     final, by settleUnknown
-//
-// A pending row whose lease is over counts as unknown. Each claim raises the generation,
-// and whoever saves an outcome names the generation that it belongs to.
-//
-// index.d.mts has the types and describes the API. npm run check compares the two.
+// States: pending (leased), unknown (may have happened), not_sent (safe to retry),
+// succeeded (final), failed (final via settleUnknown). Expired pending counts as unknown.
+// index.d.mts has the types and API docs; npm run check compares the two.
 
 /** @import * as api from "./index.mjs" */
 /**
  * @typedef {object} Row
+ * @property {boolean} [claimed]
  * @property {"pending" | "unknown" | "not_sent" | "succeeded" | "failed"} state
  * @property {number} generation
  * @property {string | null} input_hash
@@ -152,13 +143,14 @@ export async function once(db, options) {
   const deadline = performance.now() + waitMs;
   for (let pause = 20; ; pause = Math.min(pause * 2, 500)) {
     const started = performance.now();
-    const generation = await write.claim(leaseMs, inputHash);
-    if (generation !== undefined) {
-      await write.checkClaim(generation, started + leaseMs);
-      return write.send(generation, options.do);
+    const hit = await write.claimOrRead(leaseMs, inputHash);
+    if (hit?.claimed) {
+      await write.checkClaim(hit.generation, started + leaseMs);
+      return write.send(hit.generation, options.do);
     }
 
-    const row = await write.read();
+    // A concurrent insert can hide from this statement's snapshot; re-read once if empty.
+    const row = hit ?? await write.read();
     if (!row) {
       throw new OnceError("NOT_VISIBLE", key, "the key is taken, and this role cannot read its row");
     }
@@ -245,20 +237,24 @@ class Write {
   }
 
   /**
-   * Takes the right to send, and returns its generation: for a new key, and for one of
-   * which nothing was sent.
-   * @param {number} leaseMs @param {string | undefined} inputHash
-   * @returns {Promise<number | undefined>}
+   * Claims a new or not_sent key, or returns the existing row in one round trip.
+   * @param {number} leaseMs @param {string | undefined} inputHash @returns {Promise<Row | undefined>}
    */
-  async claim(leaseMs, inputHash) {
-    const rows = await run(this.db, `INSERT INTO ${this.table} AS held (key, state, generation, input_hash, lease_until)
+  async claimOrRead(leaseMs, inputHash) {
+    const rows = await run(this.db, `WITH claimed AS (
+      INSERT INTO ${this.table} AS held (key, state, generation, input_hash, lease_until)
       VALUES ($1::text, 'pending', 1, $2::text, clock_timestamp() + $3::text::double precision * interval '1 millisecond')
       ON CONFLICT (key) DO UPDATE
         SET state = 'pending', generation = held.generation + 1, lease_until = excluded.lease_until,
             last_error = NULL, updated_at = clock_timestamp()
         WHERE held.state = 'not_sent' AND (excluded.input_hash IS NULL OR excluded.input_hash = held.input_hash)
-      RETURNING generation`, [this.key, inputHash ?? null, String(leaseMs)]);
-    return rows[0]?.generation;
+      RETURNING generation)
+      SELECT true AS claimed, generation, NULL::text AS state, NULL::text AS input_hash, NULL::text AS result, NULL::text AS note, NULL::double precision AS lease_ms FROM claimed
+      UNION ALL
+      SELECT false AS claimed, generation, CASE WHEN ${IS_UNKNOWN} THEN 'unknown' ELSE state END AS state, input_hash, result, note,
+        (extract(epoch FROM lease_until - clock_timestamp()) * 1000)::double precision AS lease_ms
+      FROM ${this.table} WHERE key = $1::text AND NOT EXISTS (SELECT 1 FROM claimed)`, [this.key, inputHash ?? null, String(leaseMs)]);
+    return rows[0];
   }
 
   /**
