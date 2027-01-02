@@ -59,7 +59,7 @@ func FuzzParseRequestHeaders(f *testing.F) {
 // and no other text of the new form means the same.
 func FuzzParseFenceToken(f *testing.F) {
 	for _, s := range []string{"ft1.YQ.1.2", "ft1.YQ.01.2", "ft1.YR.1.2", "ft1.YQ==.1.2", "ft1..1.2", "ft1.YQ.1", "ft1.YQ.1.2.3", "ft1.YQ.-1.2", "ft1.YQ.18446744073709551616.2",
-		"a:1:2", "a:b:1:2", ":1:2", "a:+1:2", "", "ft1.", "ft1._w.1.2", "\xe1:0:0"} {
+		"ft1.\rYQJ1.2.3", "ft1.\nYQJ1.2.3", "a:1:2", "a:b:1:2", ":1:2", "a:+1:2", "", "ft1.", "ft1._w.1.2", "\xe1:0:0"} {
 		f.Add(s)
 	}
 	f.Fuzz(func(t *testing.T, in string) {

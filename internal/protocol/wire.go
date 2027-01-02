@@ -225,7 +225,7 @@ func ParseFenceToken(s string) (FenceToken, error) {
 			return FenceToken{}, fmt.Errorf("%w: fence token must have 3 fields", ErrInvalidHeader)
 		}
 		res, err := base64.RawURLEncoding.Strict().DecodeString(parts[0])
-		if err != nil || len(res) == 0 || !utf8.Valid(res) {
+		if err != nil || len(res) == 0 || !utf8.Valid(res) || base64.RawURLEncoding.EncodeToString(res) != parts[0] {
 			return FenceToken{}, fmt.Errorf("%w: fence token resource is not canonical base64url", ErrInvalidHeader)
 		}
 		epoch, err1 := parseCanonicalUint(parts[1])
